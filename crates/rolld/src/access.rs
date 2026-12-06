@@ -338,15 +338,9 @@ pub fn event_hooks(access: &Arc<Access>, secret_key: Option<&str>) {
 
 impl roll_access::sinks::SinkTransport for SinkPost {
     fn check(&self, url: &str) -> Result<(), String> {
-        let u = reqwest::Url::parse(url).map_err(|_| "the sink isn't a URL".to_string())?;
-        let ok_scheme = u.scheme() == "https" || (self.allow_private && u.scheme() == "http");
-        if !ok_scheme || u.host_str().is_none_or(str::is_empty) {
-            return Err("a sink is an https URL".into());
-        }
-        if !self.allow_private && roll_net::literal_private_host(&u) {
-            return Err("a sink is on a public address".into());
-        }
-        Ok(())
+        // Its own words for a URL that doesn't parse; the rest are roll-otlp's ("a sink is …").
+        reqwest::Url::parse(url).map_err(|_| "the sink isn't a URL".to_string())?;
+        roll_otlp::check_url(url, self.allow_private, "a sink").map(drop)
     }
 
     fn seal(&self, id: &str, secret: &str) -> Result<String, String> {
@@ -358,26 +352,11 @@ impl roll_access::sinks::SinkTransport for SinkPost {
     }
 
     fn post(&self, url: String, headers: Vec<(String, String)>, body: Vec<u8>) -> futures::future::BoxFuture<'static, Result<Vec<u8>, String>> {
-        let client = self.client.clone();
-        let check = self.check(&url);
+        let answered = self.post_answered(url.clone(), headers, body);
         Box::pin(async move {
-            check?;
-            let host = reqwest::Url::parse(&url).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default();
-            let mut req = client.post(&url).body(body);
-            for (k, v) in headers {
-                req = req.header(k, v);
-            }
-            // Errors without the URL: its path or query may hold a token of the receiver's.
-            let mut resp = req.send().await.map_err(|e| format!("{host}: {}", e.without_url()))?;
-            let status = resp.status();
-            let mut answer = Vec::new();
-            while answer.len() < 64 << 10 {
-                match resp.chunk().await {
-                    Ok(Some(c)) => answer.extend_from_slice(&c[..c.len().min((64 << 10) - answer.len())]),
-                    _ => break,
-                }
-            }
-            if status.is_success() { Ok(answer) } else { Err(format!("{host} answered {status}")) }
+            let a = answered.await?;
+            let status = reqwest::StatusCode::from_u16(a.status).map_or_else(|_| a.status.to_string(), |s| s.to_string());
+            if (200..300).contains(&a.status) { Ok(a.body) } else { Err(format!("{} answered {status}", roll_otlp::host(&url))) }
         })
     }
 
@@ -386,23 +365,7 @@ impl roll_access::sinks::SinkTransport for SinkPost {
         let check = self.check(&url);
         Box::pin(async move {
             check?;
-            let host = reqwest::Url::parse(&url).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default();
-            let mut req = client.post(&url).body(body);
-            for (k, v) in headers {
-                req = req.header(k, v);
-            }
-            // Errors without the URL: its path or query may hold a token of the receiver's.
-            let mut resp = req.send().await.map_err(|e| format!("{host}: {}", e.without_url()))?;
-            let status = resp.status().as_u16();
-            let retry_after = resp.headers().get(reqwest::header::RETRY_AFTER).and_then(|v| v.to_str().ok()).map(|v| v.chars().take(64).collect());
-            let mut answer = Vec::new();
-            while answer.len() < 64 << 10 {
-                match resp.chunk().await {
-                    Ok(Some(c)) => answer.extend_from_slice(&c[..c.len().min((64 << 10) - answer.len())]),
-                    _ => break,
-                }
-            }
-            Ok(roll_access::sinks::Answered { status, retry_after, body: answer })
+            roll_otlp::post(&client, &url, &headers, body).await
         })
     }
 

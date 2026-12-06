@@ -64,6 +64,21 @@ pub fn private_ip(ip: IpAddr) -> bool {
 /// Resolves names, refusing private addresses.
 pub struct PublicOnly;
 
+/// [`PublicOnly`]'s refusal: `host` resolves only to private addresses. A caller tells it from
+/// other failures by its type (in the error's source chain), never by its text.
+#[derive(Debug)]
+pub struct PrivateAddress {
+    pub host: String,
+}
+
+impl std::fmt::Display for PrivateAddress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} resolves to a private address", self.host)
+    }
+}
+
+impl std::error::Error for PrivateAddress {}
+
 impl reqwest::dns::Resolve for PublicOnly {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         let host = name.as_str().to_string();
@@ -71,7 +86,7 @@ impl reqwest::dns::Resolve for PublicOnly {
             let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
             let public: Vec<SocketAddr> = addrs.into_iter().filter(|a| !private_ip(a.ip())).collect();
             if public.is_empty() {
-                return Err(format!("{host} resolves to a private address").into());
+                return Err(PrivateAddress { host }.into());
             }
             Ok(Box::new(public.into_iter()) as reqwest::dns::Addrs)
         })
@@ -95,6 +110,20 @@ pub fn literal_private_host(url: &url::Url) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The refusal is a [`PrivateAddress`] a caller can find in reqwest's error by its type.
+    #[tokio::test]
+    async fn a_refusal_is_a_private_address() {
+        let client = reqwest::Client::builder().dns_resolver(PublicOnly).no_proxy().build().unwrap();
+        let e = client.get("http://localhost:9/").send().await.unwrap_err();
+        let mut src: Option<&dyn std::error::Error> = std::error::Error::source(&e);
+        let mut found = false;
+        while let Some(c) = src {
+            found |= c.downcast_ref::<PrivateAddress>().is_some();
+            src = c.source();
+        }
+        assert!(found, "{e:?}");
+    }
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     #[test]

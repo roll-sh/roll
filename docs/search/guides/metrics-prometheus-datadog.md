@@ -3,6 +3,8 @@
 Each roll search cluster is a Prometheus scrape target. Point Prometheus, Grafana Alloy or
 Datadog's OpenMetrics check at it and the numbers from the cluster's Performance tab appear next
 to the rest of your systems: requests, errors, latency, CPU, awake time, documents and storage.
+A cluster can also push its metrics, slow log and audit log to an OpenTelemetry collector (Grafana
+Alloy, the OpenTelemetry Collector, Datadog): see [Push over OTLP](#push-over-otlp-metrics-slow-logs-and-the-audit-log).
 
 The endpoint is:
 
@@ -141,13 +143,172 @@ How to read them:
   latency).
 - **A scrape never wakes a sleeping cluster** and costs it nothing.
 
-## Slow logs and the audit log
+## Push over OTLP: metrics, slow logs and the audit log
 
-These can't be pushed out of roll yet: OTLP export of metrics, slow log entries and audit entries
-to a collector you name is planned (the README's `## Next`, gap 14). Until then:
+A cluster can also push to an OpenTelemetry collector: its metrics once a minute, and its slow
+log and security audit log as they're written, over OTLP/HTTP (JSON). Set it once per cluster with
+the collector's base URL, the one you'd give `OTEL_EXPORTER_OTLP_ENDPOINT`: roll adds
+`/v1/metrics` and `/v1/logs`.
 
-- Poll `GET …/slowlog` and `GET …/audit?from=<ms>`. Both answer JSON as Elasticsearch writes the
-  entries.
-- On your own roll, the operator's audit sinks (docs/permissions.md, "Audit") already stream
-  everything people do to clusters through roll (`roll_control` entries, product `search`) to a
-  SIEM, as signed webhooks or OTLP/HTTP logs.
+```sh
+curl -X PUT https://api.roll.sh/v1/search/clusters/srch_…/export \
+  -H "Authorization: Bearer rlt_…" -H "Content-Type: application/json" \
+  -d '{"url": "https://otlp.example.com:4318", "headers": {"Authorization": "Bearer <collector key>"}}'
+```
+
+- **Who can set it.** Setting or stopping an export takes `admin` on the cluster, since it sends
+  the slow log (queries and document sources) and the audit log out of roll. Reading its state
+  takes `read`, and a test send takes `write`.
+- **The collector** has to be on a public address over https. roll checks the URL when you set
+  it and the address it resolves to on every send, and never follows a redirect.
+- **Headers** (`headers`, at most 8) carry the collector's key. roll seals them and never answers
+  them back: `GET …/export` shows their names only, and the URL without its query. Leave
+  `headers` out when you change something else on the same collector and the ones it has stay.
+  Moving the export to another collector (another scheme, host or port) needs that collector's
+  headers in the same call (`{}` for none): a key is only ever sent where it was given for.
+- **Streams** (`streams`) are `metrics`, `slowlog` and `audit`, all three by default. A stream
+  you turn on starts from that moment.
+
+What arrives:
+
+| Stream | OTLP | What |
+| --- | --- | --- |
+| `metrics` | `roll.search.requests` (sum, delta, monotonic) | requests per finished minute, by `kind` and `outcome`, as the scrape's counter |
+| `metrics` | `roll.search.request.duration` (histogram, delta, seconds) | latency per finished minute, by `kind`, the scrape's bounds |
+| `slowlog` | log records, scope `roll.search.slowlog` | each slow log entry, its Elasticsearch fields as attributes |
+| `audit` | log records, scope `roll.search.audit` | each audit entry (`authentication_failed`, `access_denied`, …), its fields as attributes and who did it through roll as `roll.actor` |
+
+Every batch's resource has `service.name=roll-search`, `roll.search.cluster` (the name) and
+`roll.search.cluster_id`. A minute is sent two minutes after it ends, once every node has handed
+it over. Log records go after the next metering pass (about a minute).
+
+### Check that it works
+
+```sh
+curl -X POST https://api.roll.sh/v1/search/clusters/srch_…/export/test -H "Authorization: Bearer rlt_…"
+curl https://api.roll.sh/v1/search/clusters/srch_…/export -H "Authorization: Bearer rlt_…"
+```
+
+The test sends one log record (`roll search export test`) at once, and `test` in the answer says
+whether the collector took it. The export's `status` is `ok`, `failing` (a stream is held) or
+`paused`, and each stream shows its `state` (`ok`, `partial`, `error`, `paused`),
+`last_success_at`, `last_error` (the collector's own words, without your headers' values),
+`failures` in a row, `retry_at`, and the `records` and `bytes` sent so far.
+
+### When the collector fails
+
+A batch the collector refuses is held and sent again later: 30 seconds after the first failure,
+then three times longer each time, up to six hours, or as long as a 429's or 503's `Retry-After`
+asks. Nothing behind it is skipped. Setting the export again (the same body is enough) tries at
+once. A batch that can't be put together (an audit object that won't read) is held the same way,
+and its stream says why. A batch the collector took only in part (OTLP's `partialSuccess`) isn't
+sent again, as OTLP asks; `rejected` counts what it dropped.
+
+A batch the collector will never take (a 413 for its size, a 400 for its content) holds its
+stream until the cluster's admin moves it past that batch, which the collector then never gets:
+
+```sh
+curl -X POST https://api.roll.sh/v1/search/clusters/srch_…/export/streams/slowlog/skip -H "Authorization: Bearer rlt_…"
+```
+
+roll never skips a batch on its own.
+
+The export keeps its place in each stream in roll's catalog, so a restart or a move of the cluster
+to another node carries on from the last batch the collector took. Delivery is at least once: a
+node that stops between sending a batch and writing down that it was taken sends it again about
+two minutes later, so a collector may see a batch twice. What the export can miss:
+
+- roll keeps the newest 500 slow log entries per cluster, and 24 hours of minutes: an export
+  further behind than that loses the oldest;
+- the audit log keeps 7 days and 32 MiB per cluster: an export further behind loses what it
+  dropped, and an audit object that object storage took more than 10 minutes to write is past
+  the export's place;
+- a stream turned off and on again starts from then.
+
+A pass gives each cluster at most 45 seconds, so a slow collector only delays its own cluster.
+A cluster that isn't awake has its audit log looked at every 10 minutes.
+
+A sleeping cluster isn't woken to export: what it wrote before it slept goes, from the catalog and
+object storage, and nothing new comes until it wakes. If the person or token that set the export
+can no longer administer the cluster, the export pauses (`status: paused`, saying why) until they
+can again; the operator's never pauses.
+
+### OpenTelemetry Collector
+
+```yaml
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+        tls:
+          cert_file: /etc/otelcol/tls.crt
+          key_file: /etc/otelcol/tls.key
+        auth:
+          authenticator: bearertokenauth
+extensions:
+  bearertokenauth:
+    token: <collector key>
+exporters:
+  debug: {}
+service:
+  extensions: [bearertokenauth]
+  pipelines:
+    metrics: { receivers: [otlp], exporters: [debug] }
+    logs: { receivers: [otlp], exporters: [debug] }
+```
+
+Point the export at `https://<collector host>:4318` with `{"Authorization": "Bearer <collector key>"}`.
+Swap `debug` for your exporters. The metrics are deltas: a Prometheus-based backend wants
+cumulative ones, which the `deltatocumulative` processor makes.
+
+### Grafana Alloy and Grafana Cloud
+
+Grafana Cloud's OTLP endpoint takes the export directly. Use the URL and instance id from your
+stack's **OpenTelemetry** page and a Cloud access policy token:
+
+```json
+{"url": "https://otlp-gateway-prod-eu-west-2.grafana.net/otlp",
+ "headers": {"Authorization": "Basic <base64 of instance-id:token>"}}
+```
+
+Or receive in your own Alloy, and turn the deltas into the cumulative series Mimir and Prometheus
+expect:
+
+```alloy
+otelcol.receiver.otlp "roll" {
+  http {
+    endpoint = "0.0.0.0:4318"
+    tls {
+      cert_file = "/etc/alloy/tls.crt"
+      key_file  = "/etc/alloy/tls.key"
+    }
+    auth = otelcol.auth.bearer.roll.handler
+  }
+  output {
+    metrics = [otelcol.processor.deltatocumulative.roll.input]
+    logs    = [otelcol.exporter.loki.default.input]
+  }
+}
+
+otelcol.auth.bearer "roll" {
+  token = "<collector key>"
+}
+
+otelcol.processor.deltatocumulative "roll" {
+  output { metrics = [otelcol.exporter.prometheus.default.input] }
+}
+```
+
+Leave the `metrics` stream out (`"streams": ["slowlog", "audit"]`) if you already scrape the
+cluster as above. Sending both counts the same requests twice.
+
+### Datadog
+
+Datadog's OTLP intakes use one URL for logs and another for metrics, and an export has one base
+URL. So receive in the Datadog Agent (7.x, `otlp_config.receiver.protocols.http.endpoint:
+0.0.0.0:4318` in `datadog.yaml`, behind a TLS proxy) or in an OpenTelemetry Collector with the
+`datadog` exporter, and point the export there. Datadog takes the delta metrics as they are. To
+send the logs straight to Datadog's agentless OTLP logs intake instead, set `"streams": ["slowlog",
+"audit"]` with your site's OTLP logs URL and your API key as the `dd-api-key` header (Datadog's
+docs give the URL for each site), and keep the scrape for metrics.
