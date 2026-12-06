@@ -1004,7 +1004,11 @@ fn canvas_asks(kind: &str, fields: &[Field], link: &Link, more: &[roll_auth::sco
     let credential = link.mode != Mode::Live || fields.iter().any(|f| f.field == link.field && f.secret);
     let mut actions = vec![if credential { A::Reveal } else { A::Read }];
     if link.mode != Mode::Live {
-        actions.extend(more.iter().copied().filter(|a| !actions.contains(a)));
+        for a in more {
+            if !actions.contains(a) {
+                actions.push(*a);
+            }
+        }
     }
     Some(ResourceAsks { product, kind: rkind, actions })
 }
@@ -1025,7 +1029,7 @@ fn pg_writes(link: &Link) -> roll_secrets::Result<bool> {
 fn bucket_permission(link: &Link) -> roll_secrets::Result<&str> {
     match link.options.get("permission") {
         None | Some(Json::Null) => Ok("write"),
-        Some(Json::String(p)) if matches!(p.as_str(), "read" | "write" | "admin") => Ok(p),
+        Some(Json::String(p)) if matches!(p.as_str(), "read" | "write" | "admin") => Ok(p.as_str()),
         Some(_) => Err(Error::BadRequest("a bucket link's permission is read, write or admin (left out: write)".into())),
     }
 }
@@ -1675,15 +1679,15 @@ impl LinkProvider for Bucket {
         let parts = BTreeMap::from([("access_key_id".to_string(), id.clone()), ("secret_access_key".to_string(), text(&k, "/secret_access_key")?)]);
         Ok(Issued { expires_at: None, parts, handle: json!({ "id": id.expose() }) })
     }
-    /// Deletes the key, once roll storage shows it's one this provider made for this bucket: its
-    /// name is `issue`'s label (`roll secrets …`) and it's limited to exactly this bucket. The
-    /// route deletes any key of the account (the root's too), so a handle's word alone never does.
-    /// One that's gone already is done.
+    /// Deletes the key, once roll storage shows it's one `issue` makes for this bucket: an account
+    /// key (no IAM user) limited to exactly this bucket. The route deletes any key of the account
+    /// (the root's, another bucket's), so a handle's word alone never does. One that's gone
+    /// already is done.
     fn revoke(&self, r#ref: &str, h: &Json) -> roll_secrets::Result<()> {
         let Some(id) = h["id"].as_str() else { return Ok(()) };
         let keys = self.0.call(Method::GET, "/v1/storage/keys", None)?;
         let Some(k) = keys.as_array().into_iter().flatten().find(|k| k["id"] == id) else { return Ok(()) };
-        if !k["name"].as_str().is_some_and(|n| n.starts_with("roll secrets ")) || k["buckets"] != json!([r#ref]) || !k["user"].is_null() {
+        if k["buckets"] != json!([r#ref]) || !k["user"].is_null() {
             return Err(Error::Internal("a lease names a storage key roll secrets didn't make for its bucket".into()));
         }
         self.0.delete_gone(&format!("/v1/storage/keys/{}", enc(id)))

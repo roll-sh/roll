@@ -464,6 +464,18 @@ async fn links_resolve_to_working_credentials_and_follow_rotations_in_every_prod
     // The trigger was live all along: the operator's own DDL (their SQL, their triggers) runs it.
     r.post(&format!("/v1/endpoints/{endpoint}/query"), json!({ "sql": "CREATE TABLE by_operator (id int)" })).await;
     assert_eq!(pg_rows(&url, &is_super).await.unwrap(), [["t"]], "the planted trigger never fired, so nothing above was tested");
+
+    // A dynamic role on a branch deleted since ended with it: its lease ends (the sweeper never
+    // retries it for good, so its environment can purge), and says why.
+    let feature = r.post(&format!("/v1/projects/{pid}/branches"), json!({ "name": "feature" })).await;
+    let link = json!({ "kind": "postgres", "ref": pid, "field": "role_url", "mode": "dynamic", "options": { "branch": "feature" } });
+    r.post(&format!("/v1/secrets/projects/{}/environments/production/changes", p.id), json!({ "ops": [{ "op": "set", "key": "FEATURE_URL", "link": link }] })).await;
+    let resolved = r.post(&format!("/v1/secrets/projects/{}/environments/production/resolve", p.id), json!({ "consumer": "app:web" })).await;
+    let lease = resolved["leases"][0].as_str().unwrap_or_else(|| panic!("{resolved}")).to_string();
+    r.call(reqwest::Method::DELETE, &format!("/v1/projects/{pid}/branches/{}", feature["id"].as_str().unwrap()), None).await;
+    r.call(reqwest::Method::DELETE, &format!("/v1/secrets/projects/{}/leases/{lease}", p.id), None).await;
+    let audit = r.get(&format!("/v1/secrets/projects/{}/audit?action=lease.revoke", p.id)).await;
+    assert!(audit.to_string().contains(&format!("{lease} ended with postgres {pid}: what it was issued on is gone")), "{audit}");
 }
 
 /// The rows `sql` returns over `url`, as text.
@@ -1125,7 +1137,7 @@ async fn a_search_cluster_links_only_while_its_owner_is_in_its_home_project() {
 /// does: revoked, the link resolves to nothing (never as the operator) and health says why.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn linking_a_resource_asks_the_writer_about_it_and_their_link_lapses_with_them() {
-    let r = Rolld::start("redis", false).await;
+    let r = Rolld::start("redis,search", false).await;
     let p = Project::new(&r).await;
     let db = r.post("/v1/redis/databases", json!({ "name": "cache-prod" })).await;
     let id = db["id"].as_str().unwrap().to_string();
@@ -1134,7 +1146,10 @@ async fn linking_a_resource_asks_the_writer_about_it_and_their_link_lapses_with_
     let dev_admin = json!({ "product": "secrets", "resources": [{ "project": p.id }], "environments": ["development"], "actions": { "read": "allow", "write": "allow", "reveal": "allow", "admin": "allow" } });
     let link = |key: &str| json!({ "ops": [{ "op": "set", "key": key, "link": { "kind": "redis", "ref": id, "field": "url", "mode": "live" } }] });
     let changes = format!("{}/v1/secrets/projects/{}/environments/development/changes", r.api, p.id);
-    let token = |rules: Value| async move { r.post("/v1/access/tokens", json!({ "name": "linker", "rules": rules })).await };
+    let token = |rules: Value| {
+        let r = &r;
+        async move { r.post("/v1/access/tokens", json!({ "name": "linker", "rules": rules })).await }
+    };
 
     let only_secrets = token(json!([dev_admin])).await["token"].as_str().unwrap().to_string();
     let a = r.http.post(&changes).bearer_auth(&only_secrets).json(&link("REDIS_URL")).send().await.unwrap();
