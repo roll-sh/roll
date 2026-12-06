@@ -3628,6 +3628,117 @@ chain9 7.76 / 7.76, star8 76.31 / 76.37.
 Pairs 5 to 8 ran with no foreign load: b15 34,582 and n16 34,651 instructions a read (+0.2%, one arm's cells
 1.5% apart), 106,817 and 109,470 transactions a second. Level. (Pair 2's first cell is the one outlier.)
 
+## A bare count(*) counts a block's rows without making their keys: the plain dist pair (2026-12-06, agent 352)
+
+HANDOFF "A bare count(*) counts a block's rows without making their keys" has what changed. Plain dist builds
+(`tools/dist.sh`): **b98** = origin `88862ea1a1` (cand/a361-14 landed), **n98** = cand/a352-17's code on it
+(`892cae50ad`).
+
+### The count after the bulk script's DELETE (agent 362's kept table, 750,000 rows)
+
+`SELECT count(*) FROM bulk`, user instructions a statement (`cprof.sh`: perf stat over 20 runs after a warm-up;
+lane C, B / N / N / B):
+
+| b98 | n98 | n98 | b98 |
+|---:|---:|---:|---:|
+| 133,811,745 | 81,154,577 | 81,153,105 | 133,811,853 |
+
+-39.4%: 178 -> 108 instructions a row. "Analytic CPU, round 25" measured the same statement on this harness at
+0.089 G for pgrust (119 a row) and 0.285 G for PostgreSQL 18.6: roll's 0.081 G is under both.
+
+One statement under Intel PT (user instructions, by function):
+
+| | origin (99ff470fc8) | the first form (keys kept in a buffer) | cand/a352-17 |
+|---|---:|---:|---:|
+| the statement | 133.3 M | 93.6 M | 80.7 M |
+| the block walk | `run_rows_to` 105.0 M | `run_count` 66.7 M | `run_count` 53.9 M |
+| `run_rows_to` left (heads that aren't a whole block's: a chunk's last block, another source over it) | | 7.0 M | 7.0 M |
+| `partial_chunk` / `fill_live` / `decode_none` | 4.4 / 3.9 / 1.1 M | 3.8 / 3.8 / 0.9 M | 3.9 / 3.8 / 0.9 M |
+| `batch_run`, `fill_batch_rows`, `RowBatch::push_in` | 2.1 / 1.9 / 0.6 M | none | none |
+
+`run_count` walks 682,341 entries (one a row); its loop is 76 instructions an entry (HANDOFF: what they are, and
+the next attempt).
+
+### The bulk script by step (lane C, B / N / N / B; G user instructions, the same in every pass to 0.01)
+
+| step | b98 | n98 |
+|---|---|---|
+| copy_in | 6.291 / 6.291 | 6.291 / 6.291 |
+| create_index | 2.193 / 2.215 | 2.212 / 2.221 |
+| create_unique_index | 1.623 / 1.623 | 1.620 / 1.623 |
+| copy_out | 2.050 / 2.050 | 2.050 / 2.050 |
+| insert_select | 4.276 / 4.276 | 4.276 / 4.276 |
+| update_half | 9.982 / 9.983 | 9.982 / 9.983 |
+| delete_quarter | 3.619 / 3.619 | 3.619 / 3.619 |
+| vacuum | 1.307 / 1.307 | 1.308 / 1.307 |
+| analyze | 0.405 / 0.405 | 0.409 / 0.405 |
+| count_after (`count(*), sum(c)`: reads a column, today's walk) | 0.272 / 0.272 | 0.272 / 0.272 |
+| copy_pk | 17.826 / 17.823 | 17.838 / 17.825 |
+| copy_sx | 12.626 / 12.627 | 12.614 / 12.628 |
+
+The checks (`check`, `check2`, `checkp`, `checks`, the ctids' hash) the same in every pass.
+
+### count(*) of TPC-H's part and lineitem (`tq-prof.sh`, lane C, B / N / N / B; M user instructions a statement)
+
+| | b98 | n98 | n98 | b98 |
+|---|---:|---:|---:|---:|
+| part (200,000 rows) | 237.8 | 238.1 | 237.9 | 237.9 |
+| lineitem (5,999,795 rows) | 7,003.1 | 7,003.1 | 6,873.1 | 6,897.8 |
+
+Level: both run as index-only scans of the primary key (`IndexChunk`, `decode_index_value`, `partial_row` a row:
+~1,170 instructions a row), not the store's walk.
+
+### TPC-H SF1, the 22 (lane C, two passes each, b98 / n98 / n98 / b98; hashes equal in every pass)
+
+| | b98 -> n98, G user instructions |
+|---|---|
+| q01 | 6.0598 -> 6.0603 (+0.01%) |
+| q02 | 1.5336 -> 1.5339 (+0.02%) |
+| q03 | 3.2332 -> 3.2332 (-0.00%) |
+| q04 | 0.9215 -> 0.9216 (+0.02%) |
+| q05 | 1.7843 -> 1.7841 (-0.01%) |
+| q06 | 2.6919 -> 2.6920 (+0.00%) |
+| q07 | 2.2128 -> 2.2127 (-0.01%) |
+| q08 | 1.0109 -> 1.0105 (-0.04%) |
+| q09 | 6.8818 -> 6.8828 (+0.02%) |
+| q10 | 4.2511 -> 4.2522 (+0.03%) |
+| q11 | 0.4783 -> 0.4781 (-0.04%) |
+| q12 | 5.7087 -> 5.7069 (-0.03%) |
+| q13 | 3.5181 -> 3.5163 (-0.05%) |
+| q14 | 0.9666 -> 0.9673 (+0.07%) |
+| q15 | 1.0569 -> 1.0571 (+0.02%) |
+| q16 | 1.9595 -> 1.9587 (-0.04%) |
+| q17 | 1.3200 -> 1.3201 (+0.01%) |
+| q18 | 13.8973 -> 13.8895 (-0.06%) |
+| q19 | 0.3621 -> 0.3622 (+0.03%) |
+| q20 | 0.5419 -> 0.5417 (-0.04%) |
+| q21 | 4.6947 -> 4.6958 (+0.02%) |
+| q22 | 0.4455 -> 0.4455 (+0.01%) |
+| sum | 65.530 -> 65.522 (-0.01%) |
+
+No query of the 22 is a bare count(*).
+
+### Point and range reads
+
+l0probe (lane B, B / N / N / B; user instructions a read, the mean of two):
+
+| state | cell | b98 | n98 |
+|---|---|---:|---:|
+| none | point | 33,377 | 33,376 (-0.00%) |
+| none | point_cold | 43,306 | 43,324 (+0.04%) |
+| none | range100 | 264,772 | 264,666 (-0.04%) |
+| none | range1k | 1,668,507 | 1,668,524 (+0.00%) |
+| l0_30 | point | 34,019 | 34,034 (+0.05%) |
+| l0_30 | range100 | 271,415 | 271,488 (+0.03%) |
+| l0_30 | range1k | 1,709,054 | 1,709,144 (+0.01%) |
+| l0mem | point | 34,176 | 34,170 (-0.02%) |
+| l0mem | range100 | 277,330 | 277,451 (+0.04%) |
+| l0mem | range1k | 1,753,143 | 1,753,414 (+0.02%) |
+
+lsm-states (lane A, b98 / n98 then n98 / b98; the mean of two): ranges level (range100 +0.01% / 0.00%, range1k
+level in both states); the point cells -0.5% / +0.6% (state a, point_simple / point) and -1.5% / +1.1% (state b),
+within each arm's own spread between its two runs (up to 2.2%, n98's state b point 34,714 and 33,967).
+
 ## A window's Sort holds PostgreSQL's tuple, stacked casts dropped: the plain dist pair (2026-12-06, agent 361)
 
 HANDOFF "Where the LIMIT statements' time goes, stacked no-op casts dropped at planning, a window's Sort holds

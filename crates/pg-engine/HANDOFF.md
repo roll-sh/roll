@@ -26137,6 +26137,119 @@ stayed under the 70 GB floor for the hour after the dist pair.
 - The inner index scan of the LIMIT statements (64.7% of them): routed to agents 352 and 360.
 - The unread WindowAgg and the Subquery Scan's output names: next (in the working tree).
 
+## A bare count(*) counts a block's rows without making their keys; a nested loop's inner index scan measured near parity (agent 352)
+
+The coordinator's item (d): the count after the bulk script's DELETE. One bare `SELECT count(*) FROM bulk` on agent 362's
+kept table (750,000 rows after its DELETE) was 133.3 M user instructions (178 a row, Intel PT). The block run
+`Block::run_rows_to` was 105 M of it: it makes every row's key and pushes key and value into the batch, and the
+count reads neither. cand/a352-17.
+
+**What changed** (`storage/sst.rs`, `storage/mod.rs`, `storage/batch.rs`, `txn/mod.rs`, `exec/parscan.rs`).
+
+- A scan whose plan reads nothing of its rows (`Pre::counts`: no filter, probe or group key, every aggregate a
+  count(*) with a count state) asks its fill how many rows come next (`FillRows::fill_count`,
+  `Reader::next_count`, up to 4,096 at a time) once the batch has aggregated one run. The default `fill_count`
+  fills and counts, so every other source (`KeyedFill`, `DisplacedFill`, an index chunk) is as before.
+- `TxnScan::fill_count` passes it to the store when none of the transaction's writes are left in the range.
+- `Scan::fill_count`: where the next row (`position`) is the head of a row block wholly inside the range and
+  before every other source's head, the block's rows after it are counted where they lie
+  (`Block::run_count`); any other row goes `fill_batch`'s way into the reader's batch, counted there.
+- `Block::run_count` makes no key:
+  - an entry that shares all of the user key before it is an older version of it, passed (user keys are
+    prefix-free: `keys::put_bytes` ends a string with `00 01` and escapes a 0 byte as `00 FF`; an integer is a
+    tag and 8 bytes);
+  - a restart's entry stores its key whole: one that differs from the row before where that row stored its own
+    bytes is another key; one equal there stops the walk, and `position` decides with its exact compare
+    (nothing is counted on a match);
+  - a deletion, a version past the snapshot, a derived value and `max` stop it too; `pos` is put there by
+    `Block::at`. At the block's end the block's last user key is the key decided, so its older versions at the
+    next block's start are passed there.
+- The batch can't refuse a counted run (`Partials::batch_run` refuses other arguments, states, keys and sums'
+  overflow, none of which `Pre::counts` lets through). The branch is kept, unreachable: a `debug_assert`, and in
+  release the run's rows go into the part one at a time through `Partials::batch_row`, which reads no column of a
+  count(*).
+
+Test: `storage::tests::counts_without_keys_match_the_rows` (the executor's keys: "ab" then "abc" after the same
+integer, integers sharing 7 and 6 bytes; a key whose 600 versions span blocks, its newest seen in their middle at
+one snapshot; older versions keeping part of the version before; restart keys equal to the row before's own bytes
+but another key; fills of 1 to 4,096 rows against `fill_batch` and the model, also under a memtable).
+
+**The walk, measured by Intel PT** (one bare count(*), the kept table, user instructions):
+
+| | statement | a row | block walk |
+|---|---:|---:|---|
+| origin | 133.3 M | 178 | `run_rows_to` 105.0 M |
+| first form: keys kept in a buffer for the restarts | 93.6 M | 125 | `run_count` 66.7 M (~98 an entry) |
+| cand/a352-17: no key buffer | 80.7 M | 107.5 | `run_count` 53.9 M (~79 an entry) |
+
+**Next: the walk's last 76 instructions an entry.** The statement is 108 a row now, under pgrust's 119 (BENCH
+"Analytic CPU, round 25"); the estimate for this walk was 40-45 an entry. What the loop still spends: three varint bounds checks, each reloading the block's base from the stack;
+the version load and compare; the bounds check on the row's own-bytes slice; about ten stack stores and reloads
+(`tail`, `toff`, `vat`, `klen` and the limits live across the loop). Unchecked indexing inside the block (its
+entries were checked when it was read) and fewer live values are the next attempt. `count(*), sum(c)` (the bulk
+script's count step) reads a value and takes today's walk: a keyless run of values (`run_values`) needs the row
+path's odd rows (an out-of-line value, a decode error) to keep their keys.
+
+**Measured** (BENCH "A bare count(*) counts a block's rows without making their keys: the plain dist pair"; plain
+dist b98 = origin `88862ea1a1`, n98 = this candidate's code on it):
+
+- The bare count after the bulk script's DELETE: 133.8 M -> 81.2 M user instructions (-39.4%, 178 -> 108 a row;
+  pgrust 119, PostgreSQL 18.6 380), the same in all four passes.
+- The bulk script by step: level (its `count(*), sum(c)` reads a column and takes today's walk: 0.272 G on both).
+- count(*) of part and lineitem: level (index-only scans of the primary key, not the store's walk; ~1,170
+  instructions a row there, each entry through `partial_row`: a keyless count of an index's entries is the same
+  idea one level up).
+- The 22: -0.01%, every query within 0.07%, hashes equal. l0probe: every cell within 0.05%. lsm-states: ranges
+  level; point cells -1.5% to +1.1%, inside each arm's own spread between runs.
+
+**The nested loop's inner index scan, measured** (the coordinator's item from agent 361's profile, "Where the
+LIMIT statements' time goes": "about 5,400 instructions a row"). The statement is 361's `SELECT n.g, sum(n.f) FROM
+a360_n n JOIN a360_m m ON m.g = n.g WHERE m.region < 3 GROUP BY n.g LIMIT 3`, 3,000 runs (pgbench, prepared, one
+client), user instructions of the server by perf record. Plan as 18.6's: Limit, GroupAggregate, Nested Loop, inner
+Index Scan on a360_n_g.
+
+| state | roll (cand/a352-16's tip, plain dist) | PostgreSQL 18.6 |
+|---|---:|---:|
+| the tables in the memtable (as loaded) | 1.36 M | |
+| the tables in files (another table's 45 MB rotated the memtable, then CHECKPOINT) | 1.356 M | 1.185 M |
+
+- **Near parity: +14% in files.** About 1,640 instructions a fetched row (827 rows a statement). The "5,400 a row"
+  came before later landings; an older build ran the statement as a chunked hash join (4.05 M).
+- **Where roll's goes, in files:** the store's sorted point read (`get_sorted_snap` 16%, block reads ~7.5%: agent
+  360's side); `fetch_rows`' own frame 5.8%; per-rescan work: catalog key lookups (`KeyMap::find` / `asc_key`)
+  5.5%, `FuncDef` clones 3.4%, pgstat `tab` 2.9%, `bind_scan` 2.2%; the heap model's `Lps::get` 2.9%; the run's
+  sort 1.9%.
+- **CHECKPOINT flushes only frozen memtables.** A table written lately stays in the active one, and reads of it
+  search the skip list: ~30% of the statement measured that way. To read a table from files, rotate the memtable
+  first, as l0probe does.
+- **The per-rescan work doesn't generalize.** In TPC-H's nested loops (perf record, cand/a352-16's tip) no symbol
+  of it reaches 1%:
+
+| query | the largest of bind_scan, pgstat tab / ensure, KeyMap find / asc_key, ExecCtx::catalog, FuncDef / DataType clones, Deparser::expr_here |
+|---|---|
+| q21 | pgstat `ensure` + `tab` 0.59% |
+| q02 | `ensure` + `tab` 0.35% |
+| q20 | 0.12% each |
+| q17 | `tab` 0.06% |
+
+  Left as it is.
+
+**Parked.**
+
+- **The over-read under a LIMIT.** The inner scan reads every row of its last key: a run of equal keys is put in
+  root-TID order (`heap_order`) before its first row goes out, where PostgreSQL's btree has them in TID order and
+  stops inside the fourth key (827 rows read against 621, ~25% in this shape). A run could stream in TID order
+  from the model's btree (its entries are in TID order; `Heap::keys_at` gives their rows' keys).
+- **q17's runs of equal keys over a table past the model** (`scan::heap_order` 1.29% of q17). Borrowing the run's
+  keys instead of copying them (a dropped candidate) was level in its pair: the cost is `sizing::row_roots`' setup
+  for each run (`ExecCtx::catalog`, the shard's read lock twice, the visibility setup) before `heaps.get()` finds no
+  modelled heap, not the copies. The fix: remember per scan that its table isn't modelled (one bool in `ScanNode`,
+  only where it fits padding; const-assert the size). Expected about −1% on q17.
+
+**Checks** (on the candidate's code commit `892cae50ad`): the lib tests (verify), quick-check with `QC_CHECKED=1`
+all ok (494 tests, the checked build, crash, regress 51,148 / 51,150 units matching and none newly differing,
+isolation, pg_dump), crash-binary seeds 1-3 and `--power drop`. Agents 360 and 362 told the parscan lines first; neither's work meets them.
+
 ## Where the LIMIT statements' time goes, stacked no-op casts dropped at planning, a window's Sort holds PostgreSQL's tuple (agent 361)
 
 After "A plain run executes the join tree EXPLAIN shows": the profile the coordinator asked for of the
