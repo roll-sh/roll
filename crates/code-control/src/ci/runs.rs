@@ -499,17 +499,16 @@ impl Db {
                     number,
                 ],
             )?;
-            let (charged, free) = match f.charge.to {
-                "owner" => (1i64, 0i64),
-                "roll" => (0, 1),
-                _ => (0, 1),
-            };
+            // Charged to the owner, decided without running (a need blocked it), or ran or was
+            // tried at no charge to the owner (roll's failure, a probe, cancelled).
             let owner = f.charge.to == "owner";
+            let not_run = f.outcome == "not_run";
+            let (charged, unrun, free) = (owner as i64, not_run as i64, (!owner && !not_run) as i64);
             c.execute(
-                "INSERT INTO ci_usage (owner_id, repo_id, check_name, month, repo_name, runs, free_runs, preparing_ms, running_ms, billed_ms, cost_nanos, price_nanos, roll_cost_nanos) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                "INSERT INTO ci_usage (owner_id, repo_id, check_name, month, repo_name, runs, not_run, free_runs, preparing_ms, running_ms, billed_ms, cost_nanos, price_nanos, roll_cost_nanos) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
                  ON CONFLICT (owner_id, repo_id, check_name, month) DO UPDATE SET repo_name = excluded.repo_name, runs = ci_usage.runs + excluded.runs, \
-                 free_runs = ci_usage.free_runs + excluded.free_runs, preparing_ms = ci_usage.preparing_ms + excluded.preparing_ms, \
+                 not_run = ci_usage.not_run + excluded.not_run, free_runs = ci_usage.free_runs + excluded.free_runs, preparing_ms = ci_usage.preparing_ms + excluded.preparing_ms, \
                  running_ms = ci_usage.running_ms + excluded.running_ms, billed_ms = ci_usage.billed_ms + excluded.billed_ms, \
                  cost_nanos = ci_usage.cost_nanos + excluded.cost_nanos, price_nanos = ci_usage.price_nanos + excluded.price_nanos, \
                  roll_cost_nanos = ci_usage.roll_cost_nanos + excluded.roll_cost_nanos",
@@ -520,6 +519,7 @@ impl Db {
                     month,
                     usage.repo_name,
                     charged,
+                    unrun,
                     free,
                     if owner { f.preparing_ms.unwrap_or(0) } else { 0 },
                     if owner { f.running_ms.unwrap_or(0) } else { 0 },

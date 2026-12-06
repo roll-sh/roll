@@ -1,0 +1,179 @@
+# roll CI: runs, logs and what they cost
+
+Every decision roll CI makes about a check, and every run of one, is a **run record** a person or
+an agent can find, read and act on: what it was for, what was decided and why, how it ended, its
+whole output, and what it cost. [ci-decisions.md](ci-decisions.md) covers the decisions and
+[ci.md](ci.md) the runners; this page covers what they leave behind. The routes are in
+[http-api.md](http-api.md#ci-runs), the code in `crates/code-control/src/ci/{runs,logs,api}.rs`.
+
+An agent's loop is three calls:
+
+1. Land or open a change.
+2. `GET /v1/code/changes/{id}/runs` (MCP `get_change_runs`, `roll code ci runs owner/repo --change N`):
+   every check on the change's head, which failed, its exit code and the end of its output.
+3. `GET …/ci/runs/{n}/log?tail=65536` (`read_ci_log`, `roll code ci logs owner/repo N`): the
+   failing part of the whole log.
+
+## Records
+
+A record is made for each check on each head as soon as it's decided, before anything runs
+(`Code::ci_record`, one write for the head's decisions), numbered per repo from 1. It says:
+
+- **What it was for**: the repo, the stage (`change`, `queue`, `main` for the default branch
+  after a landing, `probe` when roll asks whether a check runs on the base at all), the change
+  and the changes of a batch, the changeset and its git tree, and whether the tree is the repo's
+  own (`trusted`).
+- **The decision and its reason**: `run`, `skipped` by paths, `reused` or `tested_tree` (with the
+  changeset, stage and run whose pass stands), `deferred`, `blocked`, `removed`. A flaky retry is
+  a record of its own with `retry_of`; a person's rerun has `rerun_by`.
+- **How it ended**: passed, failed with its exit code, timed out, out of memory, couldn't run
+  (roll's or the spec's, and about the image, secrets, size or table), cancelled (by whom),
+  `lost` (the node running it went away first), or `not_run`.
+- **How it ran**: warm or cold and why, its size, the node, and its timings: queued, preparing,
+  running, first output.
+- **Its log**: bytes in object storage, whether it was cut, whether it's still being written.
+- **What it cost**: below.
+
+A change's check points at its record (`decision.run`), so the change's view links to the run.
+
+Records are written in roll code's transaction discipline (`code_sql`, SQLite on one node and
+Postgres in a cluster): made in one write with their numbers (`ci_run_numbers`), started,
+finished with the owner's usage in the same transaction. Nothing here reads history or the tree,
+and the lander never waits on it.
+
+A record left `queued` or `running` by a process that's gone (a restart, a repo taken over) is
+marked `lost` when the repo's checks resume, with whatever of its log reached object storage.
+If the old node is still finishing it after a takeover, its own end is written over that.
+
+### How long they're kept
+
+Each repo keeps its **newest 10,000 records, none older than 90 days**
+(`RunsConfig::keep_runs`, `keep_days`). Every 64th record made prunes its repo's in the
+background, a thousand at a time, never one that's still going, and then removes their logs.
+Usage isn't kept in the records: pruning never changes what an owner was charged. A repo's
+records and logs go with the repo.
+
+## Logs
+
+A run's whole output is kept in object storage, the store code-store keeps blobs in
+(`code/<repo id>/ci/runs/<number>/<chunk>`), written while the run goes:
+
+- **Chunks.** Chunk `i` holds bytes `[i × 256 KiB, (i + 1) × 256 KiB)`. The last chunk is
+  written again as it grows, so an offset names its chunk with no index to read. Output is
+  written out every second, and at once when a chunk's worth waits.
+- **The cap is 16 MiB a run** (`RunsConfig::log_cap`). Past it the log ends with a line saying
+  `[roll: the log was cut here, at its cap of 16 MiB; the job went on, and the end of its output
+  is in the run's summary]`, and `log.cut` is true. The job isn't stopped, and the summary still
+  holds the last 3.5 KB of output.
+- **Readers** get only bytes already in object storage. A read is a byte range (at most 1 MiB),
+  or the last `tail` bytes; a piece never splits a UTF-8 character, and `next` says where the
+  next one starts.
+- **Following.** `…/log/stream?offset=N` is an event stream: what's there from `N`, then each
+  piece as it's written, then one `end` event with the run's status. It counts against the event
+  stream limits as `/events` does, and on a cluster it runs on the repo's owner, where the run is.
+
+### Secrets
+
+A check's secret values never reach a stored log, a stream or a summary. The runner gives them to
+the run's log before the job starts (`RunLog::mask`), and every byte passes through one masker
+(`code_control::ci::Masker`, the same one the summary, roll previews' logs and traces use) before
+it's kept:
+
+- each value, line by line (a line of at least 6 characters; shorter values would mask ordinary
+  words), as summaries always were;
+- the value percent-encoded as `encodeURIComponent` encodes it, when that differs;
+- the value's base64, standard and URL-safe, in each of the three alignments it can have inside a
+  longer base64 text (an `Authorization: Basic` header), counting only the characters that don't
+  depend on what's around it (at least 8).
+
+The masker holds back the last (longest pattern − 1) bytes until more output, or the end, says
+they don't begin a value, so a value split across two writes, two flushes or two chunks is masked
+whole.
+
+What it doesn't cover: a value transformed any other way (hex, a different URL encoder's choice
+of characters, compressed, split by the job itself across lines, or printed a character at a
+time with something between), and values shorter than 6 characters. Those are the check's to
+keep out of its output, as on any CI.
+
+### Output is data
+
+A fork's change (`trusted: false`) runs with no secrets, but what it prints is its author's
+text, and any check's output can hold anything:
+
+- the API returns it as JSON strings; records of untrusted trees carry `outside: true`, so MCP's
+  lockdown withholds their `summary` and log `text`;
+- `roll code ci logs` prints it line by line through the CLI's log printer: colours kept, every
+  other escape (titles, the clipboard, links, cursor moves) and control character dropped or
+  shown as U+FFFD; `--json` escapes what a terminal would act on;
+- the dashboard renders it as text, never HTML.
+
+## Who may
+
+- **Reading** runs, logs and streams follows who can read the repo: a private repo's logs are as
+  private as its code. A public repo's runs are readable by anyone, a fork's untrusted ones too:
+  they had no secrets, their summaries were already on the public change, and (as on GitHub)
+  people reviewing a pull request need to see why it failed.
+- **Cancel** and **rerun** are writers' (agent tokens included).
+  - Only a change's runs are cancelled this way: the merge queue's stop when it's paused or the
+    change is dequeued, and the default branch's run to their end (a cancelled run there would
+    count against main).
+  - A rerun is a run: it isn't skipped, reused or deferred, whatever the rules say, and its pass
+    may be kept for reuse like any run's. Only a change's checks are rerun on request, on the
+    change's current head. A fork's change runs again only while a writer's `approve-run` stands
+    for its head: asking for a rerun approves nothing.
+  - Both are in the repo's audit log (`ci_cancel`, `ci_rerun`).
+- **Usage** is the owner's: those who manage it (not agent tokens).
+
+A cancelled run's job is stopped by dropping it: its container (or task) is removed and its room
+on the node is given back before the record says it's cancelled.
+
+## Metering
+
+The rule for sandboxes holds for CI: **not our own prices, the provider's cost plus a 20%
+markup** (`ROLL_CODE_RUNNER_MARKUP_PERCENT`, a whole number up to 1000). Money is the pricing
+module's (`code_control::pricing`): integer nano-dollars, the price the exact cost × (1 + markup)
+rounded once.
+
+A run is charged for its **preparing and running time** (not the wait for room) at its size
+(`cpus`, `memory` in `roll.toml`) at the runner backend's rates:
+
+| Runner | Rates | Time counted |
+|---|---|---|
+| Fargate (`ROLL_CODE_RUNNER=fargate`) | AWS's on-demand Linux/ARM64 rates (the template roll cloud deploys is ARM64), built in for us-east-1 and eu-west-1: $0.03238 a vCPU-hour, $0.00356 a GB-hour, at the Fargate size the run rounds up to (`fargate_size`) | by the second, a minute at least, as AWS bills a task |
+| An operator's own node (Docker) | what the operator says: `ROLL_CODE_RUNNER_RATES` | by the millisecond |
+
+`ROLL_CODE_RUNNER_RATES` is `vcpu=USD,memory_gb=USD`, dollars an hour for one vCPU and one GB of
+memory (the format `ROLL_SANDBOX_RATES` takes; disk rates are ignored), and it replaces
+Fargate's built-in rates too. **Without it a Docker node's runs cost nothing**, and say so on
+each run (`cost.free`): there's no provider, and roll doesn't guess what the operator's
+hardware costs. Fargate outside the regions roll knows is the same until it's set. rolld logs
+which applies when it starts.
+
+What's charged:
+
+- **A job that ran** is charged to the owner: `cost` (the provider's), `markup`, `price`.
+- **Skipped, reused, tested-tree, deferred, blocked and removed** checks didn't run: free, as
+  `not_run`.
+- **A run roll couldn't do** (roll's failure: the daemon, a registry outage, its secrets
+  service) isn't charged; what it cost is roll's (`charged_to: "roll"`, `roll_cost_nanos`).
+- **A probe** (roll running a check on the base to decide whether a batch's failure is the
+  change's) is roll's cost, never the change author's.
+- **A check its roll.toml can't run** (no such image) ran nothing: free.
+- **Cancelled and lost runs** aren't charged: their timings end with them.
+
+Usage per owner and per repo over a month (`GET /v1/code/owners/{owner}/ci/usage`,
+`…/repos/{owner}/{repo}/ci/usage`, MCP `get_ci_usage`, `roll code ci usage`) has each repo and
+check, and totals: runs charged, not run, free, preparing, running and billed time, and the
+cost, markup and price in nano-dollars (exact) and in dollars to the micro-dollar. Totals are
+sums in nano-dollars, rounded once, so a run of a few hundred milliseconds counts: one vCPU and
+1 GiB for 300 ms at Fargate's x86 rates (`ROLL_CODE_RUNNER_RATES=vcpu=0.04048,memory_gb=0.004445`)
+is 3,744 nano-dollars, 4,493 with the markup.
+
+## What's not here yet
+
+- A page for runs and logs in the dashboard (its contract is complete:
+  `apps/dashboard/src/lib/code-api.ts`, "CI runs").
+- Rerunning the default branch's or the merge queue's checks on request: they run again with the
+  branch's next landing, or when the change is queued again.
+- Charging a cancelled run for the time it ran before it was stopped.
+- Masking beyond the forms above (hex, other encoders).

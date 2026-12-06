@@ -193,7 +193,9 @@ Check   = {name, status: "queued" | "running" | "success" | "failure" | "cancell
                        stage?: "change" | "queue" | "main" /* deferred: who runs it instead; reused: where the pass came from */,
                        retried?: true /* failed, flaky by its history, ran once more */,
                        errored?: true /* roll couldn't run it (its runner, not the check): never a pass, never an excuse */,
-                       unrunnable?: true /* its tree's roll.toml asks for what can't run (no such image…): the tree's failure */}
+                       unrunnable?: true /* its tree's roll.toml asks for what can't run (no such image…): the tree's failure */,
+                       run?: number /* its run record (GET …/ci/runs/{run}): the whole log, timings, cost */,
+                       from_run?: number /* reused, tested_tree: the run whose pass stands, when known */}
              /* roll CI's, on runner checks only (docs/code/ci-decisions.md); a reported check has none */,
            diagnosis?: {what, cause, look_at: [{path, why}] /* 5 at most */, model}
              /* a model's read of a failed runner check on a trusted change, with the owner's reviewer on: advice only */}
@@ -363,7 +365,96 @@ Entry = {id, change, number, title, author, position: number | null, lane, state
 AuditEntry = {id, at, actor, action: "queue_bypass" | "queue_pause" | "queue_resume" | "queue_lane" | "approve_run"
                                      | "review_bypass" | "review_dismiss" | "review_settings" | "review_app_create"
                                      | "review_app_update" | "review_app_rotate" | "review_app_delete"
-                                     | "preview_bypass" /* an admin landed over the project's previews rules */, detail: object}
+                                     | "preview_bypass" /* an admin landed over the project's previews rules */
+                                     | "ci_reset" | "ci_cancel" | "ci_rerun" /* detail: {run, check, …} */, detail: object}
+```
+
+## CI runs
+
+Every decision roll CI makes about a check on a head, and every run of one (a flaky retry and a
+person's rerun each get their own), is a record numbered per repo (docs/code/ci-runs.md). A
+repo keeps its newest 10,000 records and none older than 90 days; usage isn't pruned with them.
+
+```
+GET  /v1/code/repos/{owner}/{repo}/ci/runs?change=&check=&status=&stage=&changeset=&before=&limit= → RunList
+                                    readers of the repo; newest first; change: a number or chg_…; status: RunStatus;
+                                    stage: RunStage; before: a run number (the next page); limit 1-200 (50).
+                                    400 for a status, stage or change that isn't one; 404 for a change that isn't the repo's
+GET  /v1/code/changes/{id}/runs?all= → ChangeRuns
+                                    readers; the change's runs at its current head (every head's with all=true), newest
+                                    first, and the failed ones' summaries: which check failed and why in one call
+GET  /v1/code/repos/{owner}/{repo}/ci/runs/{number} → Run        readers; 404 when there's no such run
+GET  /v1/code/repos/{owner}/{repo}/ci/runs/{number}/log?offset=&limit=&tail= → LogPiece
+                                    readers; bytes [offset, offset + limit) of the masked log (limit default 65,536,
+                                    at most 1,048,576), or the last `tail` bytes (at most 1,048,576); 400 with both
+                                    offset and tail. A piece never splits a UTF-8 character: `next` is where the next
+                                    one starts. While the run goes it holds what's in object storage so far.
+GET  /v1/code/repos/{owner}/{repo}/ci/runs/{number}/log/stream?offset= → text/event-stream
+                                    readers; under the event streams' limits (429 past them, as /events); on a cluster
+                                    it runs on the repo's owner. Events:
+                                      log  {offset, next, text}       what's there from `offset`, then each piece as it's written
+                                      end  {size, cut, status: RunStatus | null, outcome: string | null}   once, last
+                                      error {error}                    reading the log failed; the stream ends
+POST /v1/code/repos/{owner}/{repo}/ci/runs/{number}/cancel → Run
+                                    writers (agent tokens too); stops a change's run that's queued or running: its
+                                    container goes and its room is given back; answers once its record says so
+                                    (status "cancelled", outcome {kind: "cancelled", stopped_by}). 409 when it already
+                                    ended, or for the merge queue's and the default branch's runs (pause the queue or
+                                    dequeue the change). Audited `ci_cancel`.
+POST /v1/code/repos/{owner}/{repo}/ci/runs/{number}/rerun → 202 Run (queued)
+                                    writers; runs that run's check again on its change's current head, always as a run
+                                    (no skip, reuse or deferral; decision.rerun_by says who). 409 for a run that isn't a
+                                    change's, or a change that's landed or closed; 403 for a fork's change (trusted:
+                                    false) whose head no writer approved (approve-run); 404 when the head's roll.toml
+                                    doesn't declare the check; 422 when checks don't run on this server. Audited `ci_rerun`.
+GET  /v1/code/repos/{owner}/{repo}/ci/usage?month=YYYY-MM → CiUsage   the repo's managers (not agent tokens); 400 for a bad month
+GET  /v1/code/owners/{owner}/ci/usage?month=YYYY-MM → CiUsage         those who manage the owner (not agent tokens); default:
+                                                                      this UTC month
+
+RunStatus = "queued" | "running" | "success" | "failure" | "skipped" | "cancelled"
+RunStage  = "change" /* a change's head */ | "queue" /* a batch's tip, a bisecting step, a change's deferred check */
+          | "main" /* the default branch after a landing, and finding the culprit of a red one */
+          | "probe" /* roll asking whether a check runs on the base at all: roll's cost */
+Run = {repo /* full name */, number, check, stage: RunStage,
+       change: {id, number: number | null} | null /* the change it ran for (stage change) */,
+       changes: number[] /* the change numbers the tree was for: the change's, a batch's in landing order */,
+       changeset /* cs_… */, tree: string | null /* the git tree id, when derived */,
+       trusted: bool, outside: bool /* !trusted: what it printed is a fork's text; MCP's lockdown withholds `summary` */,
+       decision: {kind: "run" | "skipped" | "blocked" | "reused" | "tested_tree" | "deferred" | "removed", reason,
+                  from: {changeset, stage: string | null, run: number | null} | null /* reused, tested_tree, a skip since main's last pass */,
+                  retry_of: number | null /* a flaky retry: the run it retried */,
+                  rerun_by: string | null /* who asked for it to run again */},
+       status: RunStatus,
+       outcome: null /* not ended */ | {kind: "passed" | "failed" | "timed_out" | "out_of_memory" | "couldnt_run"
+                                            | "cancelled" | "lost" /* its node went away before it ended */
+                                            | "not_run" /* decided without running, or blocked */,
+                                      exit_code: number | null,
+                                      whose: "roll" | "spec" | null /* couldnt_run: roll's failure, or its roll.toml's */,
+                                      about: "image" | "secrets" | "size" | "table" | null /* spec: the part of its table */,
+                                      stopped_by: string | null /* cancelled: who; "roll" when roll stopped waiting */},
+       summary: string | null /* the end of its output (masked), as the change's check */,
+       warm: {warm: bool, why: string} | null /* on the repo's kept state or a fresh copy, and why */,
+       node: string | null /* "local", or the cluster node */,
+       size: {cpus, memory_mb} | null,
+       timings: {queued_ms, preparing_ms, running_ms, first_output_ms} | null /* each number | null; null until it started */,
+       log: {bytes /* in object storage */, cut: bool /* passed the cap (16 MiB); the log says where */, live: bool /* still being written */},
+       cost: null /* not ended */ | Money & {billed_ms, charged_to: "owner" | "roll" | "none",
+                                             free: string | null /* why the owner pays nothing */},
+       created_at, started_at: number | null, finished_at: number | null}
+Money = {cost_nanos /* what the runner's provider charged, nano-dollars */, markup_nanos, price_nanos /* cost + markup */,
+         cost_usd, markup_usd, price_usd /* the same in dollars, to the micro-dollar */}
+RunList    = {repo, runs: Run[], next_before: number | null /* pass as before= for the next page */}
+ChangeRuns = {repo, change /* number */, id, head, runs: Run[],
+              failed: [{run, check, outside: bool, summary: string | null, log_bytes}]}
+LogPiece   = {repo, run, offset, next, size /* bytes so far */, done: bool /* the run ended */, cut: bool,
+              outside: bool /* a fork's text: MCP's lockdown withholds it */, text}
+CiUsage = {owner, repo: string | null, month, markup_percent,
+           repos: [UsageAmounts & {repo, checks: [UsageAmounts & {check}]}],
+           totals: UsageAmounts}
+UsageAmounts = Money & {runs /* charged to the owner */, not_run /* decided without running, or blocked by a need: free */,
+                        free_runs /* ran or tried at no charge to the owner: roll's failures, probes, cancelled runs */,
+                        preparing_ms, running_ms, billed_ms /* the owner's runs */,
+                        roll_cost_nanos /* what roll's own failures and probes cost roll */}
 ```
 
 Repo `stats.queue_depth` (and `GET /v1/code`'s) counts changes waiting for the lander and in the
