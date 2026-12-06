@@ -4747,9 +4747,9 @@ impl Store {
     /// deletes them.
     /// The link keys a move left in the folders of projects the service left, by project and
     /// environment: what its next move or delete tries to delete again.
-    pub fn left_link_keys(&self, service: &str) -> Result<BTreeMap<(String, String), BTreeMap<(LinkKind, String), Vec<String>>>> {
+    pub fn left_link_keys(&self, service: &str) -> Result<BTreeMap<(String, String), LinkNames>> {
         let rows: Vec<(String, String, String, String, String)> = self.db.query("SELECT project, env, kind, ref, names FROM left_link_keys WHERE service = ?", [service], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?;
-        let mut out: BTreeMap<(String, String), BTreeMap<(LinkKind, String), Vec<String>>> = BTreeMap::new();
+        let mut out: BTreeMap<(String, String), LinkNames> = BTreeMap::new();
         for (project, env, kind, r, names) in rows {
             let Ok(kind) = LinkKind::parse(&kind) else { continue };
             out.entry((project, env)).or_default().insert((kind, r), serde_json::from_str(&names).unwrap_or_default());
@@ -8361,6 +8361,9 @@ mod tests {
         assert!(s.switch_active(&sw(Some("dep_new"), "dep_next", 2)).unwrap());
     }
 }
+
+/// The key names roll apps wrote for each link (kind, ref) in one environment's folder.
+pub type LinkNames = BTreeMap<(LinkKind, String), Vec<String>>;
 
 /// What one link put in a service's roll secrets folder in one environment ([`Store::link_keys`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

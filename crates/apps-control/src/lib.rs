@@ -2148,7 +2148,7 @@ impl Apps {
         for env in envs.into_iter().filter(|e| !e.ephemeral) {
             let (sid, e) = (id.to_string(), env.name.clone());
             let Ok(wrote) = self.db(move |s| s.link_keys(&sid, &e)).await else { continue };
-            let names: BTreeMap<(LinkKind, String), Vec<String>> = wrote.into_iter().map(|(k, w)| (k, w.names)).collect();
+            let names: crate::store::LinkNames = wrote.into_iter().map(|(k, w)| (k, w.names)).collect();
             let log = self.logs.sink(format!("env:{id}/{}", env.name), crate::logs::Stream::System);
             // A count, never names: they were listed as roll apps, and the log's readers may not
             // read the environment in roll secrets.
@@ -2179,7 +2179,7 @@ impl Apps {
         for env in envs {
             let (sid, e) = (svc.id.clone(), env.name.clone());
             let Ok(wrote) = self.db(move |s| s.link_keys(&sid, &e)).await else { continue };
-            let names: BTreeMap<(LinkKind, String), Vec<String>> = wrote.into_iter().map(|(k, w)| (k, w.names)).filter(|(_, n)| !n.is_empty()).collect();
+            let names: crate::store::LinkNames = wrote.into_iter().map(|(k, w)| (k, w.names)).filter(|(_, n)| !n.is_empty()).collect();
             if names.is_empty() {
                 continue;
             }
@@ -2209,7 +2209,7 @@ impl Apps {
     /// Only those still there as the folder's own `no-inherit` keys linked to that resource
     /// ([`integrations::ServiceKey::link_key_of`]), never a key someone put there. How many went
     /// (0: none is there any more), or the names that stay and until when.
-    async fn delete_link_keys(&self, who: integrations::Asker<'_>, project: &str, env: &str, service: &str, wrote: &BTreeMap<(LinkKind, String), Vec<String>>, message: &str) -> std::result::Result<usize, KeysKept> {
+    async fn delete_link_keys(&self, who: integrations::Asker<'_>, project: &str, env: &str, service: &str, wrote: &crate::store::LinkNames, message: &str) -> std::result::Result<usize, KeysKept> {
         if wrote.values().all(Vec::is_empty) {
             return Ok(0);
         }
