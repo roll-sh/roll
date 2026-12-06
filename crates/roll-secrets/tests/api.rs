@@ -5203,7 +5203,7 @@ async fn a_key_read_only_through_an_import_isnt_unread() {
     assert!(s == StatusCode::OK && v["values"]["SENTRY_DSN"].is_string(), "{s} {v}");
     // Both set long ago.
     let p = api.project.clone();
-    api.db.write(move |c| c.execute("UPDATE secrets SET updated_at = updated_at - 100 * 86400000 WHERE project_id = ?", [p.as_str()])).unwrap();
+    api.db.write(move |c| c.execute("UPDATE secrets SET updated_at = updated_at - 8640000000 WHERE project_id = ?", [p.as_str()])).unwrap();
     let unread: Vec<String> = api.ok(Method::GET, "/health", None).await.as_array().unwrap().iter().filter(|f| f["issue"] == "unread").map(|f| format!("{}:{}", f["path"].as_str().unwrap(), f["key"].as_str().unwrap())).collect();
     assert_eq!(unread, ["/old:OLD_TOKEN"], "a key read through an import is read");
     // Insights in its own folder say when, too.
