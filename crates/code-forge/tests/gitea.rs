@@ -391,6 +391,8 @@ async fn reviews_are_the_hosts_reviews() {
     assert_eq!((placed.kept_body, placed.review.as_deref()), (true, Some("31")), "the review keeps the text, and its id is answered");
     // Taken back: the reviews roll's account was given are dismissed by id (the host has nothing else).
     assert!(!c.set_verdict(&repo(), 4, "abc123", Verdict::Comment, &B::new().roll(""), &["31".into()]).await.unwrap().kept_body);
+    // One given before roll kept the ids is found in the list: roll-bot's approval, 31.
+    c.set_verdict(&repo(), 4, "abc123", Verdict::Comment, &B::new(), &[]).await.unwrap();
     // Each person's verdict now: a dismissal is read here (the host sends no webhook for it).
     let now: Vec<(String, Verdict)> = c.reviews(&repo(), 4).await.unwrap().into_iter().map(|d| (d.author.unwrap(), d.verdict)).collect();
     assert_eq!(now, [("ada".to_string(), Verdict::Approve), ("roll-bot".into(), Verdict::Approve), ("eve".into(), Verdict::Comment)]);
@@ -405,7 +407,8 @@ async fn reviews_are_the_hosts_reviews() {
     assert_eq!(reviews[1]["comments"], json!([{"path": "src/a b.rs", "body": B::new().roll("because").render(code_forge::HostKind::Gitea), "new_position": 9}]));
     assert_eq!(reviews[2], json!({"event": "REQUEST_CHANGES", "body": B::new().roll("fix it").render(code_forge::HostKind::Gitea), "commit_id": "abc123"}));
     assert_eq!(reviews[3], json!({"message": "taken back in roll"}), "roll's own approval dismissed");
-    assert_eq!(reviews.len(), 4);
+    assert_eq!(reviews[4], reviews[3]);
+    assert_eq!(reviews.len(), 5);
 }
 
 /// A pull request with more reviews than roll reads (anyone who can read the repository can add

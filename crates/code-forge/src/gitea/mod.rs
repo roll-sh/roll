@@ -483,7 +483,8 @@ impl Forge for Client {
     /// whose id is answered. Neither any more: each review `given` is dismissed by its id (the host
     /// has no other taking back, and it needs the token to administer the repository, as the hook
     /// does). Never by finding them in the list: past [`MAX_REVIEW_PAGES`] it can't be read, and
-    /// roll's approval couldn't be taken back. One already dismissed is dismissed again (the host
+    /// roll's approval couldn't be taken back (only a verdict given before roll kept the ids, with
+    /// none `given`, is found there). One already dismissed is dismissed again (the host
     /// answers it as done) and one deleted is gone, so a retry after a partial failure is safe.
     async fn set_verdict(&self, repo: &RepoPath, number: u64, head: &str, verdict: Verdict, body: &crate::body::Body, given: &[String]) -> Result<crate::forge::Placed> {
         let n = number.to_string();
@@ -491,6 +492,21 @@ impl Forge for Client {
             Verdict::Approve => "APPROVED",
             Verdict::RequestChanges => "REQUEST_CHANGES",
             Verdict::Comment => {
+                // Verdicts given before roll kept their ids (it calls this only when one stands):
+                // found in the list, roll's own deciding reviews, as they were then.
+                let found: Vec<String>;
+                let given = if given.is_empty() {
+                    let me = self.me().await?.id;
+                    let all = self.all_reviews(repo, number).await?;
+                    found = all
+                        .iter()
+                        .filter(|rv| rv.user.as_ref().is_some_and(|u| u.id == me) && !rv.dismissed && matches!(rv.state.as_str(), "APPROVED" | "REQUEST_CHANGES"))
+                        .map(|rv| rv.id.to_string())
+                        .collect();
+                    &found
+                } else {
+                    given
+                };
                 for id in given {
                     let id = id.parse::<u64>().map_err(|_| ForgeError::Invalid(format!("not a review id: {id:?}")))?;
                     let url = self.repo_url(repo, &["pulls", &n, "reviews", &id.to_string(), "dismissals"], &[])?;
