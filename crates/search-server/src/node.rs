@@ -376,12 +376,12 @@ impl Loaded {
     }
 
     /// [`Loaded::pinned`] but for `roll_stream` connectors' syncs, which keep the cluster loaded
-    /// while they write but aren't a use of it: they never move its idle clock.
+    /// while they write but aren't a use of it: they never move its idle clock. Nor do the job
+    /// scheduler's runs meanwhile, which their own writes wake (each page's cursor is one).
     fn in_use_by_work(&self) -> bool {
         let syncs = &self.cluster.xpack.connector_syncs;
-        !self.cluster.tasks.is_empty()
-            || self.cluster.jobs.busy()
-            || (syncs.busy() && !syncs.only_streams())
+        let streams_only = syncs.busy() && syncs.only_streams();
+        !self.cluster.tasks.is_empty() || (self.cluster.jobs.busy() && !streams_only) || (syncs.busy() && !streams_only)
             || self.cluster.xpack.alerting_runs.busy()
             || self.cluster.xpack.watcher_runs.busy()
             // A following cluster stays loaded (a sleeping follower would lag without bound),
@@ -3059,13 +3059,16 @@ mod tests {
         assert!(n.handle(call("PUT", "/_connector/feed/_configuration", r#"{"values":{"stream":"st","topic":"t"}}"#, false)).await.status < 300);
         assert!(n.handle(call("POST", "/_connector/_sync_job", r#"{"id":"feed"}"#, false)).await.status < 300);
         // It reads, and the cluster goes to sleep all the same.
-        tokio::time::timeout(Duration::from_secs(10), async {
+        let slept = tokio::time::timeout(Duration::from_secs(10), async {
             while endless.0.load(Ordering::SeqCst) < 3 || !n.loaded().is_empty() {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
-        .await
-        .expect("an idle cluster unloads while its stream sync reads");
+        .await;
+        if slept.is_err() {
+            let jobs = n.handle(call("GET", "/_connector/_sync_job", "", false)).await;
+            panic!("still loaded {:?} after {} reads: {}", n.loaded(), endless.0.load(Ordering::SeqCst), String::from_utf8_lossy(&jobs.body));
+        }
     }
 
     #[tokio::test]

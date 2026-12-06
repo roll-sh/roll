@@ -1901,7 +1901,7 @@ async fn link_stream(State(c): State<AppState>, caller: Caller, Path(id): Path<S
     // (a person's own included), else the person's session, else the operator's own.
     let agent = ext.get::<roll_auth::AgentCall>().is_some();
     let acting = match (grant, person) {
-        (Some(g), _) if g.kind != roll_auth::GrantKind::Session => Some((g.id.clone(), agent)),
+        (Some(g), _) if g.kind != roll_auth::GrantKind::Session => Some((g.id.to_string(), agent)),
         (_, Some(u)) => Some((u.to_string(), agent)),
         _ => None,
     };
