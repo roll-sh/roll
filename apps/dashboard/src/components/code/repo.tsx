@@ -105,7 +105,7 @@ export function CodeRepo({ fullName }: { fullName: string }) {
                   Connect an agent
                 </button>
                 <CloneButton repo={r} />
-                <Link href={`/${r.full_name}`} title="View on roll.sh" aria-label="View on roll.sh" className="grid size-7 place-items-center rounded-md text-muted transition-colors hover:bg-fg/[0.06] hover:text-fg">
+                <Link href={`/${r.full_name}`} title="View its public page" aria-label="View its public page" className="grid size-7 place-items-center rounded-md text-muted transition-colors hover:bg-fg/[0.06] hover:text-fg">
                   <ExternalLink className="size-3.5" />
                 </Link>
               </div>

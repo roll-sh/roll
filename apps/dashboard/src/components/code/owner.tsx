@@ -93,7 +93,7 @@ export function CodeOwner({ name }: { name: string }) {
       crumb={crumb}
       actions={
         <Link href={`/${owner.name}`} className={btn}>
-          <ExternalLink className="size-3.5" /> View on roll.sh
+          <ExternalLink className="size-3.5" /> View public page
         </Link>
       }
     >

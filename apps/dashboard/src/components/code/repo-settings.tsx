@@ -2,6 +2,7 @@ import { GitMerge, MessagesSquare, ScrollText, SlidersHorizontal, Sparkles, Webh
 import { useEffect, useId, useState, type ReactNode } from "react";
 import { codeApi, validRepoName, type AuditEntry, type CodeInfo, type LandPolicy, type Queue, type Repo, type Visibility } from "@/lib/code-api";
 import { remoteHost } from "@/lib/hosts";
+import { useSiteHost } from "@/lib/site";
 import { auditLabel, canWrite } from "@/lib/queue";
 import { Picker } from "../agents/ui/picker";
 import { ago, btn, Confirm, Connecting, input, SaveBar } from "../ui";
@@ -150,6 +151,7 @@ function GeneralSettings({ repo, busy, run, onRenamed }: { repo: Repo; busy: str
   const [name, setName] = useState(repo.name);
   const [description, setDescription] = useState(repo.description ?? "");
   const [visibility, setVisibility] = useState<Visibility>(repo.visibility);
+  const site = useSiteHost();
   const valid = validRepoName(name);
   const dirty = name !== repo.name || description !== (repo.description ?? "") || visibility !== repo.visibility;
   return (
@@ -197,7 +199,7 @@ function GeneralSettings({ repo, busy, run, onRenamed }: { repo: Repo; busy: str
           </Row>
           <Row
             label="Visibility"
-            hint={visibility === "public" ? "Anyone can read it on roll.sh and clone it." : "Readable with a token only."}
+            hint={visibility === "public" ? `Anyone can read it on ${site} and clone it.` : "Readable with a token only."}
           >
             <div className="max-w-xs">
               <Segmented

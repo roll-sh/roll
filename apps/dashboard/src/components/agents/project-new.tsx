@@ -6,8 +6,9 @@
  * the owner's roll code repos (cloned: `project.add` with `clone`), the person's own GitHub repos
  * (through their authorization of roll's GitHub App, docs/code/http-api.md "GitHub": imported as a
  * roll repo, then cloned), a new roll code repo by the name typed (`POST
- * …/machines/{machine}/projects`), and a folder already on the machine (`fs.list`; not on a
- * sandbox, where nothing is but what roll cloned).
+ * …/machines/{machine}/projects`), a repository from any other host (the dashboard's own Connect a
+ * repository, `ConnectFlow`: imported as a roll repo, then cloned, as GitHub's are), and a folder
+ * already on the machine (`fs.list`; not on a sandbox, where nothing is but what roll cloned).
  * What's slow shows its steps with their time; it ends on the project, with "Start an agent" and
  * "Open settings".
  *
@@ -15,12 +16,13 @@
  * on its default branch, off for a folder that is someone's working checkout.
  */
 
-import { BookMarked, Check, ChevronLeft, ChevronRight, Folder, FolderOpen, Lock, Plus, Search } from "lucide-react";
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { BookMarked, Check, ChevronLeft, ChevronRight, Folder, FolderOpen, Link2, Lock, Plus, Search } from "lucide-react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { commandId, expectOk, NO_SETTINGS, reachable, type FsEntry, type Machine, type Project } from "@/lib/agents-api";
 import { setAgentsView } from "@/lib/agents-surface";
 import type { RepoChoice } from "@/lib/agents-services";
 import { ApiError, type GithubRepoChoice, type GithubRepoList } from "@/lib/code-api";
+import type { RepoPick } from "@/lib/project-repos";
 import { GitHubMark } from "../code/shared";
 import { btn, input, primary } from "../ui";
 import { MachineIcon, ProjectIcon } from "./identity";
@@ -70,7 +72,7 @@ export function AddProjectDialog({ open, onExited, machine, onClose }: { open: b
       onExited={onExited}
       onClose={onClose}
       title={project ? "Project added" : "Add a project"}
-      lead={project ? undefined : m ? `Agents work in a project: one of your repos (on roll or GitHub) cloned onto ${m.name}, a new repo${m.sandbox ? "" : ", or a folder already there"}.` : undefined}
+      lead={project ? undefined : m ? `Agents work in a project: one of your repos (on roll, GitHub or another host) cloned onto ${m.name}, a new repo${m.sandbox ? "" : ", or a folder already there"}.` : undefined}
     >
       {/* The form gives way to where it ended (and back, for another), sliding; the dialog eases to fit. */}
       <SlidePages page={project && m ? "added" : m ? "form" : "none"} direction={project ? 1 : -1}>
@@ -451,6 +453,12 @@ function useGithub(owner: string, q: string): [Github, () => void] {
 
 type Progress = { steps: string[]; now: number; since: number; note?: string };
 
+/** The dashboard's Connect a repository, loaded when someone opens it (it brings the hosts' forms). */
+const ConnectFlow = lazy(() => import("../workspace/repo-picker").then((m) => ({ default: m.ConnectFlow })));
+
+/** What a pick from another host is called, for the steps. */
+const pickLabel = (p: RepoPick) => (p.type === "host" ? p.repo.path : p.type === "git" ? p.url.replace(/^https:\/\//, "") : "the repository");
+
 /**
  * One list of everything that can become a project: the owner's roll code repos, then the
  * person's GitHub repos (imported as a roll repo, then cloned), then a new repo by the name typed,
@@ -465,6 +473,8 @@ function Picker({ machine, onAdded, onExisting, onFolder, onNew }: Step & { onFo
   const [loadError, setLoadError] = useState<string | null>(null);
   const [github, recheck] = useGithub(owner, query);
   const [connecting, setConnecting] = useState(false);
+  // Connecting a repository from another host, in the list's place.
+  const [hosts, setHosts] = useState(false);
   const [problem] = useState(() => {
     const p = githubProblem;
     githubProblem = null;
@@ -518,6 +528,23 @@ function Picker({ machine, onAdded, onExisting, onFolder, onNew }: Step & { onFo
       await clone(repo.owner, repo.name);
     }).finally(() => setProgress(null));
   };
+  const pickHost = (p: RepoPick) => {
+    const make = services?.hosts?.make;
+    if (!make) return;
+    setHosts(false);
+    const label = pickLabel(p);
+    setProgress({ steps: [`Import ${label} as one of ${owner}'s repos`, `Clone it onto ${machine.name}`, "Add it as a project"], now: 0, since: Date.now() });
+    void act(label, async () => {
+      const repo = await make(owner, p, (i) =>
+        setProgress((was) => was && { ...was, note: i.total ? `${i.commits.toLocaleString()} of ${i.total.toLocaleString()} commits` : `${i.commits.toLocaleString()} commits so far` }),
+      );
+      setRepos((list) => [repo, ...(list ?? []).filter((x) => x.full_name !== repo.full_name)]);
+      const there = here(repo.owner, repo.name);
+      if (there) return onExisting?.(there.id);
+      setProgress((was) => was && { ...was, now: 1, since: Date.now(), note: undefined });
+      await clone(repo.owner, repo.name);
+    }).finally(() => setProgress(null));
+  };
   const connect = () => {
     const gh = services?.github;
     if (!gh) return;
@@ -553,6 +580,13 @@ function Picker({ machine, onAdded, onExisting, onFolder, onNew }: Step & { onFo
         />
         <p className="font-mono text-[11px] text-subtle">into {shortPath(`${machine.info?.home ?? "~"}/roll/${owner}/…`, machine.info?.home)}</p>
       </div>
+    );
+
+  if (hosts)
+    return (
+      <Suspense fallback={<div className="h-72 rounded-lg border border-line bg-bg" aria-busy />}>
+        <ConnectFlow owner={owner} onPick={pickHost} onExit={() => setHosts(false)} className="h-72 overflow-hidden rounded-lg border border-line bg-bg" />
+      </Suspense>
     );
 
   const row = "flex w-full items-center gap-2.5 rounded-md px-2 py-1.5 text-left transition-colors hover:bg-fg/[0.05] focus-visible:bg-fg/[0.05] focus-visible:outline-none disabled:opacity-45 disabled:hover:bg-transparent";
@@ -672,6 +706,18 @@ function Picker({ machine, onAdded, onExisting, onFolder, onNew }: Step & { onFo
           )
         ) : null}
         {github.at === "connected" && github.list?.truncated && <li className="px-2 py-1 text-[11px] text-subtle">Showing the most recently pushed. Search to find the rest.</li>}
+        {services?.hosts && (
+          <li>
+            <button type="button" onClick={() => setHosts(true)} className={row}>
+              <Link2 className="size-3.5 shrink-0 text-subtle" strokeWidth={1.5} />
+              <span className="min-w-0 flex-1">
+                <span className="block truncate">Another host</span>
+                <span className="block truncate text-[11px] text-subtle">GitLab, Bitbucket, Gitea, Forgejo, Azure DevOps or any git remote</span>
+              </span>
+              <ChevronRight className="size-3.5 shrink-0 text-subtle" />
+            </button>
+          </li>
+        )}
         <li role="presentation" className="mx-1 my-1 border-t border-line" />
         <li>
           <button type="button" onClick={() => onNew(canCreate ? typedName : "")} className={row}>

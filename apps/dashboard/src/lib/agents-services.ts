@@ -26,6 +26,7 @@ import {
   type WorkItemRef,
 } from "./agents-api";
 import type { GithubMe, GithubRepoChoice, GithubRepoList, Repo, RepoImport } from "./code-api";
+import type { RepoPick } from "./project-repos";
 import { ApiError } from "./code-call";
 import { codeShell } from "./code-shell";
 import { checkEndpoint, ENDPOINT_LIMITS } from "./agents-endpoints";
@@ -80,6 +81,12 @@ export interface AgentsServices {
   repos(owner: string): Promise<RepoChoice[]>;
   /** The person's GitHub repos; unset where there's no GitHub (the demo). */
   github?: GithubServices;
+  /**
+   * A repository picked from another host (GitLab, Bitbucket, Gitea, Forgejo, Azure DevOps, any git
+   * remote: the dashboard's `ConnectFlow`) made the owner's roll code repo, answering once its
+   * history is in; unset where there are no hosts (the demo).
+   */
+  hosts?: { make(owner: string, pick: RepoPick, progress?: (p: RepoImport) => void): Promise<RepoChoice> };
   /** Create a roll code repo and clone it onto the machine as a project. */
   createProject(owner: string, machine: MachineId, req: NewRepoProject): Promise<Reply>;
   /** The thread takes a work item; `null` when there's none to claim. */
@@ -216,6 +223,18 @@ const IMPORT_POLL_MS = 1000;
 // GitHub is asked only when someone opens it, so the whole code client loads then, not with every page.
 const code = () => import("./code-api").then((m) => m.codeApi);
 
+/** `repo` once its history is in (a clone before that would be of an empty repo); `progress` hears the import. */
+async function imported(repo: Repo, progress?: (p: RepoImport) => void): Promise<Repo> {
+  const codeApi = await code();
+  while (repo.import && repo.import.state === "importing") {
+    progress?.(repo.import);
+    await new Promise((done) => setTimeout(done, IMPORT_POLL_MS));
+    repo = await codeApi.repo(repo.full_name);
+  }
+  if (repo.import?.state === "error") throw new Error(repo.import.error ?? `Importing ${repo.full_name} failed.`);
+  return repo;
+}
+
 export function httpServices(
   api: AgentsApi = agentsApi,
   sandboxes: SandboxesApi = sandboxesApi,
@@ -236,21 +255,17 @@ export function httpServices(
       repos: async (owner, q) => (await code()).githubRepos(owner, q),
       import: async (owner, r, progress) => {
         const codeApi = await code();
-        let repo = await codeApi.createRepo({
+        const repo = await codeApi.createRepo({
           owner,
           name: r.name,
           visibility: r.private ? "private" : "public",
           source: { github: { installation_id: r.installation_id, owner: r.owner, repo: r.name } },
         });
-        // A clone before the history is in would be of an empty repo.
-        while (repo.import && repo.import.state === "importing") {
-          progress?.(repo.import);
-          await new Promise((done) => setTimeout(done, IMPORT_POLL_MS));
-          repo = await codeApi.repo(repo.full_name);
-        }
-        if (repo.import?.state === "error") throw new Error(repo.import.error ?? `Importing ${r.full_name} failed.`);
-        return repo;
+        return imported(repo, progress);
       },
+    },
+    hosts: {
+      make: async (owner, pick, progress) => imported(await (await import("./project-repos")).realise(pick, owner), progress),
     },
     takeWork: api.takeWork,
     releaseWork: api.releaseWork,
