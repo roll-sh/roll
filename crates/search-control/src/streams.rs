@@ -2,23 +2,29 @@
 //! (`search_es::xpack::entsearch::sync::stream`, docs/search/guides/roll-streams.md).
 //!
 //! `POST /v1/search/clusters/{id}/connectors/roll-stream` takes `write` on the cluster at the gate
-//! and `read` on the stream here: a scoped token's own rules (`Grant::allows` on the stream), a
-//! person as roll-access decides it for them now, the operator always. It records who linked it
-//! as the connector's maker, and every page the connector reads asks roll-access again whether the
-//! maker still reads the stream (rolld's [`RollStreams`]), so a revoked token or a person who left
-//! the project stops it at once. The connector reads only the topic it was linked to.
+//! and `read` on the stream here, as roll-access decides the caller's own request to the stream's
+//! records route (`Access::acting_may`: a token's rules with their project and the policy's agent
+//! rules, a person's session as it is now; the operator always). A stream or topic that doesn't
+//! exist is refused the same way as one the caller may not read, so linking tells nobody what other
+//! tenants have. It records who linked it as the connector's maker, and every page the connector
+//! reads asks roll-access again whether the maker still reads the stream, so a revoked token or a
+//! person who left the project stops it at once. The connector reads only the topic it was linked
+//! to.
 //!
 //! rolld installs roll streams ([`crate::Control::set_streams`]); without them a link is refused
 //! and a connector's sync fails.
 
 use crate::control::{Control, ControlError, Result};
 use async_trait::async_trait;
+use futures::future::BoxFuture;
 use search_es::EsRequest;
 use search_es::xpack::entsearch::sync::stream::{Batch, LINK_HEADER, Link, Read, Record, Start};
 /// What rolld implements and returns (its crate doesn't name search-es).
 pub use search_es::xpack::entsearch::sync::stream::{Failure, RollStreams};
 use serde::Deserialize;
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
 const OFF: &str = "roll streams aren't available on this node";
@@ -26,11 +32,11 @@ const OFF: &str = "roll streams aren't available on this node";
 /// The node's roll streams: rolld's, once it installs them.
 #[derive(Default)]
 pub(crate) struct Hub {
-    pub(crate) inner: OnceLock<Arc<dyn RollStreams>>,
+    pub(crate) inner: OnceLock<Arc<Routed>>,
 }
 
 impl Hub {
-    fn get(&self) -> std::result::Result<&Arc<dyn RollStreams>, Failure> {
+    fn get(&self) -> std::result::Result<&Arc<Routed>, Failure> {
         self.inner.get().ok_or_else(|| Failure::Unavailable(OFF.into()))
     }
 }
@@ -48,6 +54,9 @@ impl RollStreams for Hub {
     }
     async fn read(&self, maker: &str, stream: &str, topic: &str, read: &Read) -> std::result::Result<Batch, Failure> {
         self.get()?.read(maker, stream, topic, read).await
+    }
+    async fn oversized(&self, maker: &str, stream: &str, topic: &str, read: &Read) -> std::result::Result<Batch, Failure> {
+        self.get()?.oversized(maker, stream, topic, read).await
     }
 }
 
@@ -82,8 +91,9 @@ pub struct NewLink {
 pub struct Linker {
     /// What the connector is kept as made by (`operator`, `usr_…`, `operator-token:<grant>`).
     pub maker: String,
-    /// The request's scoped token, asked about the stream itself.
-    pub grant: Option<roll_auth::Grant>,
+    /// Who roll-access decides the read for (a grant's id, or a person's `usr_…` for their
+    /// session), and whether an agent made the request; `None`: the operator's own.
+    pub acting: Option<(String, bool)>,
 }
 
 fn invalid(m: impl Into<String>) -> ControlError {
@@ -100,15 +110,25 @@ fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 128 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+fn enc(s: &str) -> String {
+    urlencoding::encode(s).into_owned()
+}
+
+/// The records route a link reads, as roll-access's catalogue names it.
+pub fn records_path(stream: &str, topic: &str) -> String {
+    format!("/v1/streams/{}/topics/{}/records", enc(stream), enc(topic))
+}
+
 impl Control {
     /// Installs roll streams (rolld's), once.
-    pub fn set_streams(&self, streams: Arc<dyn RollStreams>) {
+    pub fn set_streams(&self, streams: Arc<Routed>) {
         let _ = self.streams.inner.set(streams);
     }
 
     /// Links topic `b.topic` of stream `b.stream` to a new `roll_stream` connector of cluster `id`
     /// writing `b.index_name`, as `who` (who must read the stream), and starts its first sync. The
-    /// connector as `GET _connector/{id}` shows it.
+    /// connector as `GET _connector/{id}` shows it. Everything a request can get wrong is checked
+    /// before anything is made; a later step the cluster refuses takes a new connector away again.
     pub async fn link_stream(&self, id: &str, who: Linker, b: NewLink) -> Result<Value> {
         let c = self.get(id).await?;
         let start = b.start.as_deref().unwrap_or("earliest");
@@ -129,20 +149,26 @@ impl Control {
             None => format!("stream-{}", crate::control::new_id().trim_start_matches("srch_").to_ascii_lowercase()),
         };
         let interval = b.interval.unwrap_or_else(|| "0 * * * * ?".into());
-        let stream = self.streams.resolve(&b.stream, &b.topic).await.map_err(|e| match e {
-            Failure::Refused(m) => ControlError::NotFound(m),
-            Failure::Unavailable(m) => ControlError::Unavailable(m),
-        })?;
-        // The second resource: `read` on the stream, as the request's own token allows it and as
-        // roll-access decides it for the maker now (what every read asks again).
-        let resource = roll_auth::scope::Resource { product: "streams".into(), id: Some(stream.clone()), ..Default::default() };
-        let token_reads = who.grant.as_ref().is_none_or(|g| g.allows(&resource, roll_auth::scope::Action::Read) == roll_auth::scope::Outcome::Allow);
-        if !token_reads || !self.streams.reaches(&who.maker, &stream).await {
-            return Err(ControlError::Forbidden(format!("reading stream [{}] needs read on it in roll streams", b.stream)));
+        if !search_es::xpack::watcher::schedule::valid_cron(&interval) {
+            return Err(invalid(format!("[interval] isn't a Quartz cron expression: [{interval}]")));
+        }
+        // The second resource: `read` on the stream, as roll-access decides the caller's own read
+        // of it now, and for the maker (what every page asks again). A stream or topic that isn't
+        // there answers the same as one they may not read.
+        let refused = || ControlError::Forbidden(format!("stream [{}] has no topic [{}] you may read", b.stream, b.topic));
+        let hub = self.streams.get().map_err(|e| ControlError::Unavailable(e.message().to_string()))?;
+        let stream = match hub.resolve(&b.stream, &b.topic).await {
+            Ok(s) => s,
+            Err(Failure::Unavailable(m)) => return Err(ControlError::Unavailable(m)),
+            Err(_) => return Err(refused()),
+        };
+        if !hub.may_link(who.acting.as_ref(), &stream, &b.topic).await || !hub.reaches(&who.maker, &stream).await {
+            return Err(refused());
         }
         let link = Link { maker: who.maker, stream: stream.clone(), topic: b.topic.clone() };
         let name = b.name.unwrap_or_else(|| format!("{} from {}", b.topic, b.stream));
         let path = format!("/_connector/{cid}");
+        let existed = self.call_as_roll(&c, EsRequest::new("GET", &path), true).await.status < 300;
         let call = |method: &str, uri: String, body: Value, link: Option<&Link>| {
             let mut req = EsRequest::json(method, &uri, bytes::Bytes::from(body.to_string()));
             if let Some(l) = link {
@@ -157,18 +183,23 @@ impl Control {
             call("POST", "/_connector/_sync_job".into(), json!({ "id": cid, "job_type": "incremental", "trigger_method": "on_demand" }), None),
         ];
         // As roll, past `call_any`'s strip of the headers only roll says: the link is one.
-        for req in steps {
+        for (i, req) in steps.into_iter().enumerate() {
             let resp = self.call_as_roll(&c, req, true).await;
-            if resp.status >= 300 {
-                let body: Value = serde_json::from_slice(&resp.body).unwrap_or(Value::Null);
-                let why = body.pointer("/error/reason").and_then(Value::as_str).unwrap_or("refused").to_string();
-                return Err(match resp.status {
-                    400 => invalid(why),
-                    404 => ControlError::NotFound(why),
-                    409 => ControlError::Conflict(why),
-                    _ => ControlError::Unavailable(why),
-                });
+            if resp.status < 300 {
+                continue;
             }
+            // A connector this link made goes again rather than stay half made.
+            if i > 0 && !existed {
+                let _ = self.call_as_roll(&c, EsRequest::new("DELETE", &format!("{path}?hard=true&delete_sync_jobs=true")), true).await;
+            }
+            let body: Value = serde_json::from_slice(&resp.body).unwrap_or(Value::Null);
+            let why = body.pointer("/error/reason").and_then(Value::as_str).unwrap_or("refused").to_string();
+            return Err(match resp.status {
+                400 => invalid(why),
+                404 => ControlError::NotFound(why),
+                409 => ControlError::Conflict(why),
+                _ => ControlError::Unavailable(why),
+            });
         }
         let resp = self.call_as_roll(&c, EsRequest::new("GET", &path), true).await;
         Ok(serde_json::from_slice(&resp.body).unwrap_or(Value::Null))
@@ -179,6 +210,9 @@ impl Control {
 pub type ResolveFn = Arc<dyn Fn(&str, &str) -> std::result::Result<String, Failure> + Send + Sync>;
 /// Whether a maker may read stream `stream` now (rolld's: roll-access). Blocking.
 pub type ReachesFn = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
+/// Whether roll-access would let `acting` (a grant's id or a person's `usr_…`; `true`: an agent's
+/// call) make `GET path` now, as the gate decides it (rolld's: `Access::acting_may`).
+pub type MayLinkFn = Arc<dyn Fn(String, bool, String) -> BoxFuture<'static, bool> + Send + Sync>;
 
 /// roll streams read through their own records route (`GET /v1/streams/{s}/topics/{t}/records`)
 /// on every product's routes, as roll's own in-process work (the operator, `crate::audit::InProcess`),
@@ -189,12 +223,85 @@ pub struct Routed {
     pub routes: Arc<OnceLock<axum::Router>>,
     pub resolve: ResolveFn,
     pub reaches: ReachesFn,
+    pub may_link: MayLinkFn,
 }
 
 /// The most of a page's answer read: what the stream was asked to bound it by, with room for
-/// JSON's quoting; never a length the answer states.
+/// JSON's quoting; never a length the answer states. Past it, [`Failure::TooLarge`].
 fn page_answer_max(max_bytes: usize) -> usize {
     max_bytes.saturating_mul(2) + (1 << 20)
+}
+
+/// A page of the records route, its keys and values as the stream wrote them out.
+#[derive(Deserialize)]
+struct Page<'a> {
+    #[serde(borrow, default)]
+    records: Vec<Rec<'a>>,
+    #[serde(default)]
+    cursor: String,
+}
+
+#[derive(Deserialize)]
+struct Rec<'a> {
+    partition: i32,
+    offset: i64,
+    #[serde(default)]
+    timestamp: i64,
+    #[serde(borrow, default)]
+    key: Option<&'a RawValue>,
+    #[serde(default)]
+    key_encoding: Option<String>,
+    #[serde(borrow, default)]
+    value: Option<&'a RawValue>,
+    #[serde(default)]
+    value_encoding: Option<String>,
+}
+
+/// A key or value of `encoding=auto` as text: a JSON object or array as the stream wrote it out,
+/// a string as its text (base64 when the stream says so), nothing for `null`.
+fn text_of(raw: Option<&RawValue>) -> Option<String> {
+    let raw = raw?.get();
+    match raw.as_bytes().first() {
+        Some(b'"') => serde_json::from_str::<String>(raw).ok(),
+        Some(b'n') if raw == "null" => None,
+        _ => Some(raw.to_string()),
+    }
+}
+
+impl Routed {
+    /// The route's answer to `uri` as roll's own in-process call, read up to `max` bytes.
+    async fn get(&self, uri: String, max: usize) -> std::result::Result<(u16, bytes::Bytes), Failure> {
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+        let router = self.routes.get().cloned().ok_or_else(|| Failure::Unavailable("roll is still starting".into()))?;
+        let mut req = axum::http::Request::get(uri).body(axum::body::Body::empty()).map_err(|e| Failure::Unavailable(e.to_string()))?;
+        req.extensions_mut().insert(roll_auth::Operator);
+        req.extensions_mut().insert(crate::audit::InProcess);
+        let resp = router.oneshot(req).await.map_err(|e| Failure::Unavailable(e.to_string()))?;
+        let status = resp.status().as_u16();
+        let body = http_body_util::Limited::new(resp.into_body(), max).collect().await.map_err(|e| {
+            if e.downcast_ref::<http_body_util::LengthLimitError>().is_some() { Failure::TooLarge } else { Failure::Unavailable(format!("reading the stream's answer: {e}")) }
+        })?;
+        Ok((status, body.to_bytes()))
+    }
+
+    fn refusal(status: u16, body: &[u8]) -> Failure {
+        let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+        let why = v["error"].as_str().unwrap_or("refused").to_string();
+        match status {
+            401 | 403 | 404 => Failure::Refused(why),
+            _ => Failure::Unavailable(format!("{status}: {why}")),
+        }
+    }
+
+    /// Whether `acting` may read `topic` of `stream` through its records route now (the
+    /// operator's own request: always).
+    pub async fn may_link(&self, acting: Option<&(String, bool)>, stream: &str, topic: &str) -> bool {
+        match acting {
+            None => true,
+            Some((who, agent)) => (self.may_link)(who.clone(), *agent, records_path(stream, topic)).await,
+        }
+    }
 }
 
 #[async_trait]
@@ -209,49 +316,83 @@ impl RollStreams for Routed {
     }
 
     async fn read(&self, maker: &str, stream: &str, topic: &str, r: &Read) -> std::result::Result<Batch, Failure> {
-        use http_body_util::BodyExt;
-        use tower::ServiceExt;
         if !RollStreams::reaches(self, maker, stream).await {
             return Err(Failure::Refused("whoever linked this connector may no longer read the stream".into()));
         }
-        let router = self.routes.get().cloned().ok_or_else(|| Failure::Unavailable("roll is still starting".into()))?;
-        let enc = |s: &str| urlencoding::encode(s).into_owned();
         let at = match &r.cursor {
             Some(c) => format!("cursor={}", enc(c)),
             None => format!("from={}", if r.start == Start::Latest { "latest" } else { "earliest" }),
         };
-        let uri = format!("/v1/streams/{}/topics/{}/records?encoding=text&limit={}&max_bytes={}&{at}", enc(stream), enc(topic), r.limit, r.max_bytes);
-        let mut req = axum::http::Request::get(uri).body(axum::body::Body::empty()).map_err(|e| Failure::Unavailable(e.to_string()))?;
-        req.extensions_mut().insert(roll_auth::Operator);
-        req.extensions_mut().insert(crate::audit::InProcess);
-        let resp = router.oneshot(req).await.map_err(|e| Failure::Unavailable(e.to_string()))?;
-        let status = resp.status();
-        let body = http_body_util::Limited::new(resp.into_body(), page_answer_max(r.max_bytes))
-            .collect()
-            .await
-            .map_err(|e| Failure::Unavailable(format!("reading the stream's answer: {e}")))?
-            .to_bytes();
-        let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-        if !status.is_success() {
-            let why = v["error"].as_str().unwrap_or("refused").to_string();
-            return Err(match status.as_u16() {
-                401 | 403 | 404 => Failure::Refused(why),
-                _ => Failure::Unavailable(format!("{status}: {why}")),
-            });
+        // `auto`: objects and arrays as written, text as text, anything else as base64 (said so).
+        let uri = format!("{}?encoding=auto&limit={}&max_bytes={}&{at}", records_path(stream, topic), r.limit, r.max_bytes);
+        let (status, body) = self.get(uri, page_answer_max(r.max_bytes)).await?;
+        if !(200..300).contains(&status) {
+            return Err(Self::refusal(status, &body));
         }
-        let text = |x: &Value| x.as_str().map(str::to_string);
+        let page: Page = serde_json::from_slice(&body).map_err(|e| Failure::Unavailable(format!("the stream's answer doesn't parse: {e}")))?;
         // Grown as records are read, never sized from a count the answer gives.
         let mut records = Vec::new();
-        for x in v["records"].as_array().into_iter().flatten() {
+        for x in page.records {
             records.push(Record {
-                partition: x["partition"].as_i64().unwrap_or(0) as i32,
-                offset: x["offset"].as_i64().unwrap_or(0),
-                timestamp: x["timestamp"].as_i64().unwrap_or(0),
-                key: text(&x["key"]),
-                value: text(&x["value"]),
-                binary: x["value_encoding"].as_str() == Some("base64"),
+                partition: x.partition,
+                offset: x.offset,
+                timestamp: x.timestamp,
+                key: text_of(x.key),
+                key_binary: x.key_encoding.as_deref() == Some("base64"),
+                value: text_of(x.value),
+                binary: x.value_encoding.as_deref() == Some("base64"),
+                oversize: false,
             });
         }
-        Ok(Batch { records, cursor: v["cursor"].as_str().unwrap_or_default().to_string() })
+        Ok(Batch { records, cursor: page.cursor })
+    }
+
+    /// The first record past `r.cursor` that no answer can hold, found partition by partition: a
+    /// batch of it alone (`oversize`, no key or value) and the cursor just past it.
+    async fn oversized(&self, maker: &str, stream: &str, topic: &str, r: &Read) -> std::result::Result<Batch, Failure> {
+        if !RollStreams::reaches(self, maker, stream).await {
+            return Err(Failure::Refused("whoever linked this connector may no longer read the stream".into()));
+        }
+        let (status, body) = self.get(format!("/v1/streams/{}/topics/{}", enc(stream), enc(topic)), 4 << 20).await?;
+        if !(200..300).contains(&status) {
+            return Err(Self::refusal(status, &body));
+        }
+        let view: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        let given: BTreeMap<i32, i64> = r
+            .cursor
+            .iter()
+            .flat_map(|c| c.split(','))
+            .filter_map(|x| x.split_once('.'))
+            .filter_map(|(p, o)| Some((p.parse().ok()?, o.parse().ok()?)))
+            .collect();
+        // Where each partition stands: the cursor's, else where a read with this cursor starts it.
+        let mut at = BTreeMap::new();
+        let mut ends = BTreeMap::new();
+        for p in view["partitions"].as_array().into_iter().flatten() {
+            let Some(n) = p["partition"].as_i64().map(|n| n as i32) else { continue };
+            let (start, end) = (p["log_start_offset"].as_i64().unwrap_or(0), p["last_stable_offset"].as_i64().unwrap_or(0));
+            let from = match given.get(&n) {
+                Some(o) => *o,
+                None if r.cursor.is_none() && r.start == Start::Latest => end,
+                None => start,
+            };
+            at.insert(n, from.max(start));
+            ends.insert(n, end);
+        }
+        for (&p, &o) in &at {
+            if o >= ends.get(&p).copied().unwrap_or(0) {
+                continue;
+            }
+            let uri = format!("/v1/streams/{}/topics/{}/partitions/{p}/records?encoding=auto&limit=1&max_bytes={}&offset={o}", enc(stream), enc(topic), r.max_bytes);
+            if let Err(Failure::TooLarge) = self.get(uri, page_answer_max(r.max_bytes)).await {
+                let mut next = at.clone();
+                next.insert(p, o + 1);
+                let cursor = next.iter().map(|(p, o)| format!("{p}.{o}")).collect::<Vec<_>>().join(",");
+                let record = Record { partition: p, offset: o, timestamp: 0, key: None, key_binary: false, value: None, binary: false, oversize: true };
+                return Ok(Batch { records: vec![record], cursor });
+            }
+        }
+        // None of them is past the limit now: nothing skipped, the next read tries again.
+        Ok(Batch { records: Vec::new(), cursor: r.cursor.clone().unwrap_or_default() })
     }
 }

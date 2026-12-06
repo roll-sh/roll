@@ -1891,13 +1891,21 @@ async fn alert_deliveries(State(c): State<AppState>, Path((id, rule)): Path<(Str
 /// every read.
 async fn link_stream(State(c): State<AppState>, caller: Caller, Path(id): Path<String>, ext: Extensions, Json(b): Json<crate::streams::NewLink>) -> Result<(StatusCode, Json<Value>), ControlError> {
     let person = caller.user().or_else(|| ext.get::<roll_auth::SignedIn>().map(|s| s.user.as_str()));
-    let grant = ext.get::<roll_auth::Grant>().cloned();
-    let maker = match (person, &grant) {
+    let grant = ext.get::<roll_auth::Grant>();
+    let maker = match (person, grant) {
         (Some(u), _) => u.to_string(),
         (None, Some(g)) => format!("{}{}", crate::alerts::OPERATOR_TOKEN, g.id),
         (None, None) => crate::remotes::OPERATOR.to_string(),
     };
-    Ok((StatusCode::CREATED, Json(c.link_stream(&id, crate::streams::Linker { maker, grant }, b).await?)))
+    // Who roll-access decides the stream's read for, as the gate decided this request: the token
+    // (a person's own included), else the person's session, else the operator's own.
+    let agent = ext.get::<roll_auth::AgentCall>().is_some();
+    let acting = match (grant, person) {
+        (Some(g), _) if g.kind != roll_auth::GrantKind::Session => Some((g.id.clone(), agent)),
+        (_, Some(u)) => Some((u.to_string(), agent)),
+        _ => None,
+    };
+    Ok((StatusCode::CREATED, Json(c.link_stream(&id, crate::streams::Linker { maker, acting }, b).await?)))
 }
 
 /// The cluster's push export over OTLP (`crate::exports`), with each stream's state; never its

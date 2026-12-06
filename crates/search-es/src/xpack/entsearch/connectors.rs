@@ -126,9 +126,10 @@ async fn create(ctx: &Ctx<'_>, id: String) -> EsResult<(bool, String)> {
             let Value::Obj(mut c) = new_connector(&id, &body) else { return Err(not_found(&id)) };
             sync::config::fill_schema(&mut c);
             remember_user(st, &id, user, now)?;
-            sync::stream::remember_link(st, &id, link.as_deref(), now)?;
-            // Put again (on a branch, or from before roll ran syncs): the cluster's own now.
+            // Put again (on a branch, or from before roll ran syncs): the cluster's own now, with
+            // no inherited link; then the link roll's API sent with this request, if any.
             sync::adopt(st, &id, now)?;
+            sync::stream::remember_link(st, &id, link.as_deref(), now)?;
             store::put(st, CONNECTORS, &id, Value::Obj(c), now)
         })
         .await?;

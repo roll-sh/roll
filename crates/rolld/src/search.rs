@@ -904,6 +904,7 @@ pub fn streams_for_search(broker: Arc<stream_broker::Broker>, routes: Arc<std::s
             None => Failure::Refused(format!("stream {stream} doesn't exist")),
         })
     });
+    let gate = access.clone();
     let reaches: search_control::streams::ReachesFn = Arc::new(move |maker: &str, stream: &str| {
         let read = roll_auth::scope::Action::Read;
         match maker.strip_prefix(search_control::alerts::OPERATOR_TOKEN) {
@@ -912,5 +913,11 @@ pub fn streams_for_search(broker: Arc<stream_broker::Broker>, routes: Arc<std::s
             None => access.person_reaches(maker, "streams", "stream", stream, read),
         }
     });
-    search_control::streams::Routed { routes, resolve, reaches }
+    // At link time, the caller's own read of the topic as the gate would decide it: the token's
+    // rules with their project and the policy's agent rules, or the person's session now.
+    let may_link: search_control::streams::MayLinkFn = Arc::new(move |acting: String, agent: bool, path: String| {
+        let gate = gate.clone();
+        Box::pin(async move { gate.acting_may(&acting, agent, "GET", &path, None).await })
+    });
+    search_control::streams::Routed { routes, resolve, reaches, may_link }
 }
