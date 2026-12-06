@@ -139,9 +139,14 @@ There are two run tools because clients decide what to run without asking from `
 `roll_run` is destructive. A run tool appears only when there is something for it to run: a reader
 or a read-only connection has no `roll_run`.
 
-A run is the tool it names from the first check on: it reaches only a tool `tools/list` would
-have listed, then the read-only check, the gate, approvals (`approval` goes in `arguments`) and
-the audit log see that tool as if the client had called it by name. Search mode only changes what
+A run is the tool it names from the first check on: the read-only check, the gate, approvals
+(`approval` goes in `arguments`) and the audit log see that tool as if the client had called it by
+name. A tool of roll's own that the token's rules leave out of `tools/list` goes on to the gate as
+a call by its name does, and answers the gate's refusal: what it needs and where to widen it, word
+for word what the direct call gets (decided 2026-12-05, gap review 8: "no tool on this connection"
+told the agent nothing it could act on, and the refusal tells it nothing a direct call wouldn't).
+A name roll has no tool by, or an upstream's tool the rules hide (its name is the operator's), is
+still "no tool on this connection". Search mode only changes what
 `tools/list` answers. Toolsets and read-only narrow what it searches. Prompts and the instructions
 stay the same, and the instructions say to run named tools through the run tools. `GET
 /v1/mcp/toolsets` reports search mode's cost (`search`), and the connect panel has a checkbox for it.
@@ -3216,7 +3221,7 @@ previews are listed once those products are on.
 | `access_elevations` | Your person's elevations, newest first, with their state, until when, who approved and why. | `GET /v1/access/elevations` |
 | `access_end` | End one of your person's elevations now, or withdraw one still waiting (ending only narrows). | `DELETE /v1/access/elevations/{id}` |
 | `access_list_approvals` | Approvals, newest first: pending ones wait for the operator. | `GET /v1/access/approvals` |
-| `access_audit_log` | Every request made with a token, every MCP tool call and every change a person made signed in, newest first; `connection` reads one agent session's calls, `user` one person's, `source` one kind. An allowed or asked request's row names the rule that decided it. | `GET /v1/access/audit` |
+| `access_audit_log` | Every request made with a token, every MCP tool call and every change a person made signed in, newest first; `connection` reads one agent session's calls, `user` one person's, `source` one kind, `since` and `before` a time range (unix ms). An allowed or asked request's row names the rule that decided it. | `GET /v1/access/audit` |
 | `access_activity` | How agents used roll's MCP server lately: per tool (calls, refused, failed, average, median, p95 and longest duration, last call), per connection and per day. A person's are their own connections'. | `GET /v1/access/activity` |
 | `access_send_feedback` | Tell roll's operator what got in the way (what it was doing, what happened, what it expected): kept on the alert feed as `agent_feedback`, withheld in lockdown, 20 an hour per token. Changes nothing. | `POST /v1/access/feedback` |
 | `access_checkup` | The live tokens that need attention (everything, never expires, unused, narrower, roams), most serious first, each with its fix. A person's are their own. | `GET /v1/access/checkup` |
@@ -3912,10 +3917,25 @@ catalogue's.
    `roll db sql` can't send `read_only`, so a read-only token is refused and offered write; a tool
    the rules hide answers `roll_run` with "no tool on this connection" instead of the gate's
    reason; the audit page has no date range and filters by raw ids, and each MCP call writes a
-   second `POST /v1/mcp` row. Decided 2026-12-05 (safest): `roll db sql --read-only` (explicit, never
-   a silent switch) and a refusal that names it; search mode answers the gate's refusal (needs,
-   widen); a date range and name filters on the page, `--since`/`--before` in the CLI, the transport
-   row folded into its tool's.
+   second `POST /v1/mcp` row. Decided 2026-12-05 (safest), each with its reason:
+   - `roll db sql --read-only` sends `"read_only": true`; nothing switches it on by itself, because
+     SQL meant to write would then fail as a read, or worse, a person would never learn their token
+     can't write. The gate's refusal of SQL without it, from a grant that may read the endpoint,
+     names `--read-only`, `postgres_query` and `"read_only": true` and carries `retry_with`, with no
+     `widen` or step-up: offering write to a reader who only wanted to read widens grants nobody
+     meant to. Postgres still enforces the read (the read-only role), never the SQL's text
+     (docs/permissions.md, "Postgres SQL").
+   - Search mode's run tools send a tool of roll's own that the rules hide on to the gate, which
+     answers its refusal word for word as a call by name gets it (needs, widen): that call was
+     always possible, so the agent learns nothing new, and gets something it can act on. An
+     upstream's hidden tool stays "no tool": its name is the operator's ([Search mode](#search-mode)).
+   - The audit page has a day range and takes a token by name and a person by handle, name or
+     email, resolved to ids on the page (a name matching none or several shows nothing, saying
+     why, rather than every row); `roll mcp audit --since`/`--before` and `access_audit_log`'s
+     `since`/`before` read the API's range. A single `tools/call` is one row, its tool's: the MCP
+     server takes the gate's `POST /v1/mcp` row and writes it itself only when the call reached no
+     route. Only rows from then on change; nothing written is removed, so the hash chain and the
+     sinks' copies stay whole (docs/permissions.md, "Audit": "One row a tool call").
 3. **A what-if before every policy save** (next). `agents_ask`, the flow guard and unusual
    behaviour save at once, and `roll access simulate --policy` replaces a list rather than adding
    to it. Decided 2026-12-05 (safest): every policy edit shows what would change before it's saved;
