@@ -477,7 +477,7 @@ impl Secrets {
             if self.canvas_repos(project).iter().any(|r| !caller.grants.reads_code(project, r)) {
                 return Err(crate::Error::Forbidden("checking the code needs read on every repository on this project's canvas, and you can't read one of them".into()));
             }
-            Arc::new(self.health(project, true)?)
+            Arc::new(self.work_out_health(project, true)?)
         } else {
             let state = self.health_states(Some(project))?.into_iter().next().map(|(_, s)| s);
             self.health_of(project, state)?
@@ -498,12 +498,12 @@ impl Secrets {
     /// The project's [`Health`]: the cache's while `state` (read before) stands, else worked out
     /// now and kept.
     fn health_of(&self, project: &str, state: Option<HealthState>) -> Result<Arc<Health>> {
-        let Some(state) = state else { return Ok(Arc::new(self.health(project, false)?)) };
+        let Some(state) = state else { return Ok(Arc::new(self.work_out_health(project, false)?)) };
         if let Some(h) = self.health_cache.get(project, state) {
             return Ok(h);
         }
         let at = std::time::Instant::now();
-        let h = Arc::new(self.health(project, false)?);
+        let h = Arc::new(self.work_out_health(project, false)?);
         self.health_cache.put(project, state, at, h.clone());
         Ok(h)
     }
@@ -560,7 +560,7 @@ impl Secrets {
 
     /// Every finding in the project's standard environments, with what a caller needs to be told
     /// of each: no caller's answer ([`Self::answer`] makes those). With `code`, `unreferenced` too.
-    fn health(&self, project: &str, code: bool) -> Result<Health> {
+    fn work_out_health(&self, project: &str, code: bool) -> Result<Health> {
         let all = Caller::operator();
         let dek = self.project(project)?;
         let now = self.db.now_ms()?;
