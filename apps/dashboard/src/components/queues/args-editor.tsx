@@ -132,7 +132,7 @@ export function ArgumentsEditor({
                 <option value="json">json</option>
               </select>
               {r.type === "boolean" ? (
-                <select value={r.value} onChange={(e) => set(r.id, { value: e.target.value })} className={`${input} min-w-0 flex-1 font-mono text-[12px]`}>
+                <select value={r.value} onChange={(e) => set(r.id, { value: e.target.value })} aria-label="Value" className={`${input} min-w-0 flex-1 font-mono text-[12px]`}>
                   <option value="true">true</option>
                   <option value="false">false</option>
                 </select>

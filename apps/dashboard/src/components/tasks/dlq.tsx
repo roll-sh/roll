@@ -36,7 +36,7 @@ export function DlqTab() {
       }
     >
       <div className="flex flex-wrap items-center gap-2 border-b border-line px-5 py-3">
-        <select value={queue} onChange={(e) => setQueue(e.target.value)} className={`${input} text-[12px]`}>
+        <select value={queue} onChange={(e) => setQueue(e.target.value)} aria-label="Queue" className={`${input} text-[12px]`}>
           <option value="">All queues</option>
           {queues.data?.map((q) => (
             <option key={q.name} value={q.name}>
