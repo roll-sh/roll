@@ -1488,7 +1488,9 @@ marked `purged`, so history still says what changed and when. Revealing a purged
 404. A rollback that would need a purged value leaves that key as it is and says so in its
 `warnings`. A project can also keep old values for a while only
 (`PATCH /v1/secrets/projects/{project} {history_days}`, 1–3650, `null` for good): the sweeper purges
-versions older than that, never a secret's current version.
+versions older than that, never a secret's current version. `roll secrets purge` and a retention
+shorter than the project's say what they destroy and ask for the environment's or the project's
+name before they go ahead; where there's no terminal to ask on, they refuse unless `--yes`.
 - **Change requests.** A request carries its proposed values only while it can still be applied
   (open, approved) or reopened (rejected): applying, closing it or its going stale drops them in
   the same write, so what it wrote lives only in the key's history, where purge reaches it, and
@@ -1500,9 +1502,7 @@ versions older than that, never a secret's current version.
   snapshot, point-in-time recovery) still holds the ciphertext and the data key, sealed by the
   deployment key: whoever has both that copy and the deployment key that sealed its data key reads
   the purged value. It stays readable there until that copy expires or that deployment key is
-  destroyed (after a rotation, once nothing needs it as the previous key). `roll secrets purge` and a retention
-shorter than the project's say what they destroy and ask for the environment's or the project's
-name before they go ahead; where there's no terminal to ask on, they refuse unless `--yes`.
+  destroyed (after a rotation, once nothing needs it as the previous key).
 
 ### References
 
