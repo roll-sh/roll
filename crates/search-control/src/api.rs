@@ -98,6 +98,9 @@ pub fn router(control: Arc<Control>) -> Router {
         .route("/v1/search/clusters/{id}/alerts/{rule}", get(alert).delete(delete_alert))
         .route("/v1/search/clusters/{id}/alerts/{rule}/test", post(test_alert))
         .route("/v1/search/clusters/{id}/alerts/{rule}/deliveries", get(alert_deliveries))
+        .route("/v1/search/clusters/{id}/export", get(export).put(set_export).delete(delete_export))
+        .route("/v1/search/clusters/{id}/export/test", post(test_export))
+        .route("/v1/search/clusters/{id}/export/streams/{stream}/skip", post(skip_export))
         .route("/v1/search/clusters/{id}/remotes/{alias}", axum::routing::put(link_remote).delete(unlink_remote))
         .route("/v1/search/clusters/{id}/indices/{index}", get(index_get).put(index_create).delete(index_delete))
         .route("/v1/search/clusters/{id}/indices/{index}/mapping", axum::routing::put(index_mapping).get(index_mapping_get))
@@ -1880,6 +1883,42 @@ async fn test_alert(State(c): State<AppState>, Path((id, rule)): Path<(String, S
 
 async fn alert_deliveries(State(c): State<AppState>, Path((id, rule)): Path<(String, String)>) -> ApiResult<Value> {
     Ok(Json(c.alert_deliveries(&id, &rule).await?))
+}
+
+/// The cluster's push export over OTLP (`crate::exports`), with each stream's state; never its
+/// headers' values or its URL's query.
+async fn export(State(c): State<AppState>, Path(id): Path<String>) -> ApiResult<Value> {
+    Ok(Json(c.export(&id).await?))
+}
+
+/// Sets the export (the gate asks admin: it sends the cluster's slow log and audit out of roll).
+/// Whoever sets it must still administer the cluster when it sends. Without `headers`, the ones
+/// it has stay only on the same collector (scheme, host, port; a new path keeps them, so a
+/// gateway that tells tenants apart by path needs them given again); another collector needs its
+/// own.
+async fn set_export(State(c): State<AppState>, caller: Caller, Path(id): Path<String>, ext: Extensions, Json(b): Json<crate::exports::NewExport>) -> ApiResult<Value> {
+    let person = caller.user().or_else(|| ext.get::<roll_auth::SignedIn>().map(|s| s.user.as_str()));
+    let made_by = match (person, ext.get::<roll_auth::Grant>()) {
+        (Some(u), _) => u.to_string(),
+        (None, Some(g)) => format!("{}{}", crate::alerts::OPERATOR_TOKEN, g.id),
+        (None, None) => crate::remotes::OPERATOR.to_string(),
+    };
+    Ok(Json(c.set_export(&id, &made_by, b).await?))
+}
+
+async fn delete_export(State(c): State<AppState>, Path(id): Path<String>) -> Result<StatusCode, ControlError> {
+    c.delete_export(&id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The cluster admin's call: one stream past the batch it holds, which the collector never gets.
+async fn skip_export(State(c): State<AppState>, Path((id, stream)): Path<(String, String)>) -> ApiResult<Value> {
+    Ok(Json(c.skip_export(&id, &stream).await?))
+}
+
+/// Queues a test record to the collector; the export's worker sends it at once.
+async fn test_export(State(c): State<AppState>, Path(id): Path<String>) -> Result<(StatusCode, Json<Value>), ControlError> {
+    Ok((StatusCode::ACCEPTED, Json(c.test_export(&id).await?)))
 }
 
 #[derive(Deserialize)]

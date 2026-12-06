@@ -133,8 +133,12 @@ pub struct SearchConfig {
     pub metering_interval: Duration,
     /// Alerts may be sent to private addresses (local development and tests only).
     pub alerts_allow_private: bool,
-    /// The wait after an alert delivery's first failed try (tripled after each next one).
+    /// The wait after an alert delivery's first failed try (tripled after each next one), and
+    /// after an export's first failed batch (`crate::exports`).
     pub alert_retry: Duration,
+    /// Exports may be sent to private addresses and plain http (local development and tests
+    /// only).
+    pub exports_allow_private: bool,
     /// Publish Elasticsearch's test cluster features, so the YAML REST suites can run against
     /// clusters made through the API (`search-yaml run --cluster-hook`). Test deployments only.
     pub test_features: bool,
@@ -220,6 +224,7 @@ impl SearchConfig {
             metering_interval: Duration::from_secs(60),
             alerts_allow_private: false,
             alert_retry: Duration::from_secs(30),
+            exports_allow_private: false,
             test_features: false,
             node_settings: Vec::new(),
             stats_interval: Duration::from_secs(600),
@@ -1047,6 +1052,8 @@ pub struct Control {
     pub(crate) me: OnceLock<Weak<Control>>,
     /// Health alerts' chat way out, HTTP client and worker flag (`crate::alerts`).
     pub(crate) alerts: crate::alerts::Alerts,
+    /// Exports' HTTP client and worker flag (`crate::exports`).
+    pub(crate) exports: crate::exports::Exports,
     /// When each loaded cluster's figures were last read from storage (ms), by catalog id.
     refreshed: Mutex<HashMap<String, i64>>,
     /// The default window and maximum this node keeps by (seconds): its configuration's, raised
@@ -1167,6 +1174,7 @@ impl Control {
             hooks.clone(),
         );
         let alerts = crate::alerts::Alerts::new(cfg.alerts_allow_private);
+        let exports = crate::exports::Exports::new(cfg.exports_allow_private);
         let history_windows = (cfg.history_retention.as_secs() as i64, cfg.history_max.max(cfg.history_retention).as_secs() as i64);
         let control = Arc::new(Self {
             cfg,
@@ -1183,6 +1191,7 @@ impl Control {
             reloader: AtomicBool::new(false),
             me: OnceLock::new(),
             alerts,
+            exports,
             refreshed: Mutex::new(HashMap::new()),
             history_windows: Mutex::new(history_windows),
             leases: OnceLock::new(),
@@ -3731,6 +3740,9 @@ impl Control {
             tracing::warn!(error = %e, "evaluating search health alerts failed");
         }
         self.spawn_delivery();
+        // Exports of the clusters this node owns, after their minutes and slow log are in the
+        // catalog (a worker of its own: a collector that never answers holds up nothing).
+        self.spawn_exports();
         // Lists built from clicks go with their source's analytics, and after their days.
         Box::pin(self.run_judgment_lists(&cleared)).await;
         Ok(())

@@ -693,6 +693,424 @@ async fn a_prometheus_scrape_shows_the_performance_numbers() {
     assert_eq!(e.get("/v1/search/clusters/scraped").await["status"]["state"], "asleep");
 }
 
+/// A fake OTLP/HTTP collector: what it was sent (path, headers, body), and what it answers
+/// (status, `Retry-After`, body), which a test changes as it goes.
+type Collected = Arc<std::sync::Mutex<Vec<(String, axum::http::HeaderMap, Value)>>>;
+type Answer = Arc<std::sync::Mutex<(u16, Option<&'static str>, String)>>;
+
+async fn collector() -> (String, Collected, Answer) {
+    let seen: Collected = Arc::default();
+    let answer: Answer = Arc::new(std::sync::Mutex::new((200, None, "{}".to_string())));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/otlp", listener.local_addr().unwrap());
+    let (keep, says) = (seen.clone(), answer.clone());
+    let router = axum::Router::new().fallback(move |uri: axum::http::Uri, headers: axum::http::HeaderMap, body: String| {
+        let (status, retry, text) = says.lock().unwrap().clone();
+        if status == 200 {
+            keep.lock().unwrap().push((uri.path().to_string(), headers, serde_json::from_str(&body).unwrap_or(Value::Null)));
+        }
+        async move {
+            let mut r = axum::response::Response::new(axum::body::Body::from(text));
+            *r.status_mut() = axum::http::StatusCode::from_u16(status).unwrap();
+            if let Some(v) = retry {
+                r.headers_mut().insert("retry-after", v.parse().unwrap());
+            }
+            r
+        }
+    });
+    tokio::spawn(async move { axum::serve(listener, router).await });
+    (base, seen, answer)
+}
+
+/// The log records a collector was sent under `scope`, in order.
+fn otlp_logs(seen: &Collected, scope: &str) -> Vec<Value> {
+    let seen = seen.lock().unwrap();
+    let mut out = Vec::new();
+    for (_, _, body) in seen.iter().filter(|(p, _, _)| p == "/otlp/v1/logs") {
+        for rl in body["resourceLogs"].as_array().into_iter().flatten() {
+            for sl in rl["scopeLogs"].as_array().into_iter().flatten().filter(|sl| sl["scope"]["name"] == scope) {
+                out.extend(sl["logRecords"].as_array().cloned().unwrap_or_default());
+            }
+        }
+    }
+    out
+}
+
+/// The `roll.search.requests` data points a collector was sent.
+fn otlp_requests(seen: &Collected) -> Vec<Value> {
+    let seen = seen.lock().unwrap();
+    let mut out = Vec::new();
+    for (_, _, body) in seen.iter().filter(|(p, _, _)| p == "/otlp/v1/metrics") {
+        for m in body.pointer("/resourceMetrics/0/scopeMetrics/0/metrics").and_then(Value::as_array).into_iter().flatten() {
+            if m["name"] == "roll.search.requests" {
+                out.extend(m["sum"]["dataPoints"].as_array().cloned().unwrap_or_default());
+            }
+        }
+    }
+    out
+}
+
+fn attr<'a>(record: &'a Value, key: &str) -> Option<&'a Value> {
+    record["attributes"].as_array()?.iter().find(|a| a["key"] == key).map(|a| &a["value"])
+}
+
+/// Push over OTLP (search-control's `exports`): a cluster's finished minutes of request metrics,
+/// its slow log and its audit log reach a collector with its own headers, each once; a stranger
+/// can't see or set it; a collector's key is never answered, not even when the collector echoes
+/// it back in an error; a collector that fails holds its batch and says why, and the next batch
+/// after it's fixed goes; a test send is queued and its outcome shown; and each stream's read
+/// position survives a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_export_pushes_metrics_slow_logs_and_audit_over_otlp() {
+    use reqwest::Method;
+    const KEY: &str = "Bearer collector-key-0123456789";
+    let (base, seen, answer) = collector().await;
+    let e = env_with(|c| {
+        c.exports_allow_private = true;
+        c.alert_retry = Duration::from_secs(3600);
+    })
+    .await;
+    let c = e.post("/v1/search/clusters", json!({ "name": "pushed" })).await;
+    let id = c["id"].as_str().unwrap().to_string();
+    let (user, pw) = creds(&c);
+    let path = format!("/v1/search/clusters/{id}/export");
+    assert_eq!(e.get(&path).await, json!({ "export": null }));
+
+    // A stranger neither sees nor sets it.
+    let set = json!({ "url": format!("{base}?tenant=a-query-secret"), "headers": { "Authorization": KEY, "X-Scope-OrgID": "tenant-1" } });
+    for (m, body) in [(Method::GET, None), (Method::PUT, Some(set.clone())), (Method::DELETE, None)] {
+        assert_eq!(e.call_as("stranger", m, &path, body).await.0, 404);
+    }
+    // Bad streams and headers are refused, naming the header but never its value.
+    for bad in [json!({ "url": base, "streams": ["traces"] }), json!({ "url": base, "headers": { "Content-Type": "text/plain" } }), json!({ "url": base, "headers": { "x-key": "bad\nvalue-secret" } })] {
+        let (s, v) = e.call(Method::PUT, &path, Some(bad)).await;
+        assert!(s == 400 && !v.to_string().contains("value-secret"), "{s} {v}");
+    }
+    let (s, v) = e.call(Method::PUT, &path, Some(set)).await;
+    assert_eq!(s, 200, "{v}");
+    let shown = v.to_string();
+    assert!(!shown.contains("collector-key") && !shown.contains("a-query-secret") && !shown.contains("tenant-1"), "{shown}");
+    assert_eq!((&v["export"]["url"], &v["export"]["headers"]), (&json!(base), &json!(["authorization", "x-scope-orgid"])), "{v}");
+
+    // Traffic: requests (a search slow enough for its log), a failed login for the audit log.
+    let slow = json!({ "settings": { "index.search.slowlog.threshold.query.warn": "0ms" } });
+    assert_eq!(e.es(&user, &pw, Method::PUT, "/logs", Some(slow)).await.0, 200);
+    assert_eq!(e.es(&user, &pw, Method::PUT, "/logs/_doc/1?refresh=true", Some(json!({ "msg": "hello" }))).await.0, 201);
+    assert_eq!(e.es(&user, &pw, Method::POST, "/logs/_search", Some(json!({ "query": { "match": { "msg": "hello" } } }))).await.0, 200);
+    assert_eq!(e.es(&user, "not-the-password", Method::GET, "/logs/_search", None).await.0, 401);
+    e.control.sample().await.unwrap();
+    e.control.node.audit.flush_all().await;
+    // Minutes go once they're finished and settled: as if ten minutes on.
+    let later = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64 + 600_000;
+    e.control.deliver_exports_at(later()).await;
+
+    let points = otlp_requests(&seen);
+    let searched: u64 = points.iter().filter(|p| attr(p, "kind") == Some(&json!({ "stringValue": "search" }))).map(|p| p["asInt"].as_str().unwrap().parse::<u64>().unwrap()).sum();
+    assert!(searched >= 1, "{points:?}");
+    let slowlog = otlp_logs(&seen, "roll.search.slowlog");
+    assert_eq!(slowlog.len(), 1, "{slowlog:?}");
+    assert_eq!(attr(&slowlog[0], "log.logger"), Some(&json!({ "stringValue": "index.search.slowlog.query" })), "{}", slowlog[0]);
+    assert_eq!(slowlog[0]["severityText"], "WARN");
+    let audit = otlp_logs(&seen, "roll.search.audit");
+    assert!(audit.iter().any(|r| r["body"]["stringValue"] == "authentication_failed"), "{audit:?}");
+    {
+        let seen = seen.lock().unwrap();
+        for (p, h, body) in seen.iter() {
+            assert_eq!((h.get("authorization").and_then(|v| v.to_str().ok()), h.get("x-scope-orgid").and_then(|v| v.to_str().ok())), (Some(KEY), Some("tenant-1")), "{p}");
+            assert_eq!(body.pointer("/resourceLogs/0/resource/attributes/1/value/stringValue").or(body.pointer("/resourceMetrics/0/resource/attributes/1/value/stringValue")), Some(&json!("pushed")), "{p}: {body}");
+        }
+    }
+    let state = e.get(&path).await;
+    for s in ["metrics", "slowlog", "audit"] {
+        assert_eq!(state["export"]["streams"][s]["state"], "ok", "{s}: {state}");
+        assert!(state["export"]["streams"][s]["last_success_at"].is_i64(), "{s}: {state}");
+    }
+    // Again: nothing new, nothing sent twice.
+    let sent = seen.lock().unwrap().len();
+    e.control.deliver_exports_at(later()).await;
+    assert_eq!(seen.lock().unwrap().len(), sent);
+
+    // The collector fails, echoing the key it was sent: the batch is held, the stream says why
+    // without the key, and waits as the collector asked.
+    *answer.lock().unwrap() = (503, Some("120"), format!("{{\"message\":\"overloaded; key {KEY} throttled\"}}"));
+    assert_eq!(e.es(&user, &pw, Method::POST, "/logs/_search", Some(json!({ "query": { "match": { "msg": "again" } } }))).await.0, 200);
+    e.control.sample().await.unwrap();
+    e.control.deliver_exports_at(later()).await;
+    let state = e.get(&path).await;
+    let held = &state["export"]["streams"]["slowlog"];
+    assert_eq!((&held["state"], &held["failures"]), (&json!("error"), &json!(1)), "{state}");
+    let why = held["last_error"].as_str().unwrap();
+    assert!(why.contains("503") && why.contains("overloaded") && !state.to_string().contains("collector-key"), "{state}");
+    let wait = held["retry_at"].as_i64().unwrap() - held["last_error_at"].as_i64().unwrap();
+    assert!((119_000..=121_000).contains(&wait), "Retry-After's two minutes: {wait}");
+    // Fixed, and the export set again (its key kept): the held batch goes, once.
+    *answer.lock().unwrap() = (200, None, "{}".to_string());
+    assert_eq!(e.call(Method::PUT, &path, Some(json!({ "url": base }))).await.0, 200);
+    e.control.deliver_exports_at(later()).await;
+    assert_eq!(otlp_logs(&seen, "roll.search.slowlog").len(), 2);
+    assert_eq!(seen.lock().unwrap().last().unwrap().1.get("authorization").unwrap(), KEY, "the key kept");
+
+    // A test send: queued, sent by the worker, its outcome on the export; a second one at once
+    // is refused.
+    let (s, v) = e.call(Method::POST, &format!("{path}/test"), None).await;
+    assert_eq!(s, 202, "{v}");
+    assert_eq!(e.call(Method::POST, &format!("{path}/test"), None).await.0, 409);
+    e.control.deliver_exports_at(later()).await;
+    assert!(otlp_logs(&seen, "roll.search.export").iter().any(|r| r["body"]["stringValue"] == "roll search export test"));
+    assert_eq!(e.get(&path).await["export"]["test"]["ok"], true);
+    // What the calls above wrote to the audit log goes too, before the restart below.
+    e.control.node.audit.flush_all().await;
+    e.control.deliver_exports_at(later()).await;
+
+    // A restart (the catalog copied to a new node) keeps each stream's place: nothing is sent
+    // again, and only what's new goes.
+    let mut cfg = e.cfg.clone();
+    cfg.home = e.home.with_extension("restarted");
+    std::fs::create_dir_all(&cfg.home).unwrap();
+    for f in ["search.db", "search.db-wal", "search.db-shm", "key"] {
+        let _ = std::fs::copy(e.home.join(f), cfg.home.join(f));
+    }
+    let restarted_home = cfg.home.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    cfg.http_port = listener.local_addr().unwrap().port();
+    let control = Control::new(cfg, e.objects.clone()).await.unwrap();
+    let sent = seen.lock().unwrap().len();
+    control.deliver_exports_at(later()).await;
+    assert_eq!(seen.lock().unwrap().len(), sent, "nothing sent again after a restart");
+    let entry = json!({ "log.level": "WARN", "log.logger": "index.search.slowlog.query", "elasticsearch.slowlog.message": "[logs][0]", "elasticsearch.slowlog.took": "9ms" });
+    control.store.record_slowlog(&id, &[(later() - 600_000, entry.to_string())]).await.unwrap();
+    control.deliver_exports_at(later()).await;
+    let after = otlp_logs(&seen, "roll.search.slowlog");
+    assert_eq!(after.len(), 3, "{after:?}");
+    assert_eq!(after[2]["body"]["stringValue"], "[logs][0] took 9ms");
+    control.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(restarted_home);
+
+    // Stopped: its places go with it.
+    assert_eq!(e.call(Method::DELETE, &path, None).await.0, 204);
+    assert_eq!(e.get(&path).await, json!({ "export": null }));
+    assert_eq!(e.call(Method::POST, &format!("{path}/test"), None).await.0, 404);
+}
+
+fn slow_entry(ms: &str) -> String {
+    json!({ "log.level": "WARN", "log.logger": "index.search.slowlog.query", "elasticsearch.slowlog.message": "[logs][0]", "elasticsearch.slowlog.took": ms }).to_string()
+}
+
+fn later_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64 + 600_000
+}
+
+/// An export moved to another collector (scheme, host or port) without its own headers is
+/// refused, so the first collector's key never reaches a host someone else chose; `{}` sends it
+/// none, and another path on the same collector keeps the key (review of #1972).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_collector_never_gets_the_old_ones_key() {
+    use reqwest::Method;
+    let (a, seen_a, _) = collector().await;
+    let (b, seen_b, _) = collector().await;
+    let e = env_with(|c| c.exports_allow_private = true).await;
+    let c = e.post("/v1/search/clusters", json!({ "name": "moved" })).await;
+    let id = c["id"].as_str().unwrap().to_string();
+    let path = format!("/v1/search/clusters/{id}/export");
+    let set = json!({ "url": a, "headers": { "authorization": "Bearer key-of-collector-a" }, "streams": ["slowlog"] });
+    assert_eq!(e.call(Method::PUT, &path, Some(set)).await.0, 200);
+    let (s, v) = e.call(Method::PUT, &path, Some(json!({ "url": b, "streams": ["slowlog"] }))).await;
+    assert!(s == 400 && v["error"].as_str().unwrap().contains("[headers]") && !v.to_string().contains("key-of-collector-a"), "{s} {v}");
+    // Another path on the same collector keeps its key.
+    assert_eq!(e.call(Method::PUT, &path, Some(json!({ "url": format!("{a}/"), "streams": ["slowlog"] }))).await.0, 200);
+    e.control.store.record_slowlog(&id, &[(later_ms() - 600_000, slow_entry("1ms"))]).await.unwrap();
+    e.control.deliver_exports_at(later_ms()).await;
+    let sent_a: Vec<_> = seen_a.lock().unwrap().iter().map(|(_, h, _)| h.get("authorization").and_then(|v| v.to_str().ok()).map(str::to_string)).collect();
+    assert_eq!(sent_a, [Some("Bearer key-of-collector-a".to_string())]);
+    // To b with no headers: b gets the next batch, and no key.
+    assert_eq!(e.call(Method::PUT, &path, Some(json!({ "url": b, "headers": {}, "streams": ["slowlog"] }))).await.0, 200);
+    e.control.store.record_slowlog(&id, &[(later_ms() - 600_000, slow_entry("2ms"))]).await.unwrap();
+    e.control.deliver_exports_at(later_ms()).await;
+    let seen = seen_b.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert!(seen.iter().all(|(_, h, _)| h.get("authorization").is_none()), "collector b was sent collector a's key");
+}
+
+/// A batch a collector keeps refusing (a 413) holds its stream, which says so on the export, as
+/// does an audit object that won't read; the cluster's admin moves the stream past either
+/// (`…/export/streams/{stream}/skip`), never roll; and an export whose maker may no longer
+/// administer the cluster pauses, saying so, until they may again (review of #1972).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_batch_holds_its_stream_until_an_admin_skips_it() {
+    use reqwest::Method;
+    let (base, seen, answer) = collector().await;
+    let e = env_with(|c| c.exports_allow_private = true).await;
+    let admins = Arc::new(std::sync::Mutex::new(true));
+    let may = admins.clone();
+    e.control.set_export_makers(Arc::new(move |_maker: search_control::alerts::Maker<'_>, _cluster: &str| *may.lock().unwrap()));
+    let (s, c) = e.call_as("pat", Method::POST, "/v1/search/clusters", Some(json!({ "name": "refused" }))).await;
+    assert_eq!(s, 200, "{c}");
+    let (id, name) = (c["id"].as_str().unwrap().to_string(), c["name"].as_str().unwrap().to_string());
+    let path = format!("/v1/search/clusters/{id}/export");
+    let (s, v) = e.call_as("pat", Method::PUT, &path, Some(json!({ "url": base, "streams": ["slowlog"] }))).await;
+    assert_eq!(s, 200, "{v}");
+
+    // Refused for good: held, failing, and the next try waits.
+    *answer.lock().unwrap() = (413, None, "{\"message\":\"request entity too large\"}".to_string());
+    e.control.store.record_slowlog(&id, &[(later_ms() - 600_000, slow_entry("1ms"))]).await.unwrap();
+    e.control.deliver_exports_at(later_ms()).await;
+    let v = e.get(&path).await;
+    assert_eq!((&v["export"]["status"], &v["export"]["streams"]["slowlog"]["state"]), (&json!("failing"), &json!("error")), "{v}");
+    assert!(v["export"]["streams"]["slowlog"]["last_error"].as_str().unwrap().contains("413"), "{v}");
+    let skip = format!("{path}/streams/slowlog/skip");
+    assert_eq!(e.call_as("stranger", Method::POST, &skip, None).await.0, 404);
+    assert_eq!(e.call(Method::POST, &format!("{path}/streams/metrics/skip"), None).await.0, 404, "not one of its streams");
+    let (s, v) = e.call(Method::POST, &skip, None).await;
+    assert_eq!((s, &v["skipped"]), (200, &json!(1)), "{v}");
+    assert_eq!(e.call(Method::POST, &skip, None).await.0, 409, "nothing held now");
+    *answer.lock().unwrap() = (200, None, "{}".to_string());
+    e.control.store.record_slowlog(&id, &[(later_ms() - 600_000, slow_entry("2ms"))]).await.unwrap();
+    e.control.deliver_exports_at(later_ms()).await;
+    let sent = otlp_logs(&seen, "roll.search.slowlog");
+    assert_eq!(sent.len(), 1, "only what came after the skip: {sent:?}");
+    assert_eq!(sent[0]["body"]["stringValue"], "[logs][0] took 2ms");
+
+    // An audit object that won't read: the stream says so, and the admin skips it unread.
+    assert_eq!(e.call_as("pat", Method::PUT, &path, Some(json!({ "url": base, "streams": ["slowlog", "audit"] }))).await.0, 200);
+    e.control.node.audit.flush_all().await;
+    let key = search_store::keys::audit_key(&name, later_ms() - 600_000, later_ms() - 600_000, 7);
+    e.objects.put(&key, bytes::Bytes::from_static(b"not zstd")).await.unwrap();
+    e.control.deliver_exports_at(later_ms()).await;
+    let v = e.get(&path).await;
+    let audit = &v["export"]["streams"]["audit"];
+    assert!(audit["state"] == "error" && audit["last_error"].as_str().unwrap().contains("building the next batch failed"), "{v}");
+    let (s, v) = e.call(Method::POST, &format!("{path}/streams/audit/skip"), None).await;
+    assert_eq!((s, &v["skipped"]), (200, &Value::Null), "{v}");
+    assert_eq!(e.get(&path).await["export"]["streams"]["audit"]["state"], "ok");
+
+    // Its maker may no longer administer the cluster: paused, saying why, until they may again.
+    *admins.lock().unwrap() = false;
+    e.control.store.record_slowlog(&id, &[(later_ms() - 600_000, slow_entry("3ms"))]).await.unwrap();
+    e.control.deliver_exports_at(later_ms()).await;
+    let v = e.get(&path).await;
+    assert_eq!((&v["export"]["status"], &v["export"]["streams"]["slowlog"]["state"]), (&json!("paused"), &json!("ok")), "{v}");
+    assert!(v["export"]["paused"].as_str().unwrap().contains("administer"), "{v}");
+    assert_eq!(otlp_logs(&seen, "roll.search.slowlog").len(), 1, "nothing sent while paused");
+    *admins.lock().unwrap() = true;
+    e.control.deliver_exports_at(later_ms()).await;
+    assert_eq!(otlp_logs(&seen, "roll.search.slowlog").len(), 2);
+    assert_eq!(e.get(&path).await["export"]["status"], "ok");
+}
+
+/// A skip moves past the batch the collector refused, not the bigger one built now from the
+/// same position: entries recorded after the refusal were never sent, so they aren't the admin's
+/// to lose (review r2 of #1972).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_skip_drops_only_the_refused_batch() {
+    use reqwest::Method;
+    let (base, seen, answer) = collector().await;
+    let e = env_with(|c| c.exports_allow_private = true).await;
+    let c = e.post("/v1/search/clusters", json!({ "name": "skipsize" })).await;
+    let id = c["id"].as_str().unwrap().to_string();
+    let path = format!("/v1/search/clusters/{id}/export");
+    assert_eq!(e.call(Method::PUT, &path, Some(json!({ "url": base, "streams": ["slowlog"] }))).await.0, 200);
+    *answer.lock().unwrap() = (413, None, "{\"message\":\"too large\"}".to_string());
+    e.control.store.record_slowlog(&id, &[(later_ms() - 600_000, slow_entry("1ms"))]).await.unwrap();
+    e.control.deliver_exports_at(later_ms()).await;
+    assert_eq!(e.get(&path).await["export"]["streams"]["slowlog"]["state"], "error");
+    // Three more come in while the refused one is held (the next try waits its backoff).
+    for ms in ["2ms", "3ms", "4ms"] {
+        e.control.store.record_slowlog(&id, &[(later_ms() - 600_000, slow_entry(ms))]).await.unwrap();
+    }
+    let (s, v) = e.call(Method::POST, &format!("{path}/streams/slowlog/skip"), None).await;
+    assert_eq!(s, 200, "{v}");
+    *answer.lock().unwrap() = (200, None, "{}".to_string());
+    e.control.deliver_exports_at(later_ms()).await;
+    let sent = otlp_logs(&seen, "roll.search.slowlog");
+    assert_eq!((&v["skipped"], sent.len()), (&json!(1), 3), "the skip dropped entries never sent: {v} then {sent:?}");
+    assert_eq!(sent[0]["body"]["stringValue"], "[logs][0] took 2ms");
+}
+
+/// A stream that held a refused batch, then was paused (its maker lost admin) and resumed,
+/// still shows the held batch and can still be skipped: the pause is the export's (review r2 of
+/// #1972).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pause_keeps_a_held_batch_visible_and_skippable() {
+    use reqwest::Method;
+    let (base, _seen, answer) = collector().await;
+    let e = env_with(|c| c.exports_allow_private = true).await;
+    let admins = Arc::new(std::sync::Mutex::new(true));
+    let may = admins.clone();
+    e.control.set_export_makers(Arc::new(move |_maker: search_control::alerts::Maker<'_>, _cluster: &str| *may.lock().unwrap()));
+    let (s, c) = e.call_as("pat", Method::POST, "/v1/search/clusters", Some(json!({ "name": "pausedheld" }))).await;
+    assert_eq!(s, 200, "{c}");
+    let id = c["id"].as_str().unwrap().to_string();
+    let path = format!("/v1/search/clusters/{id}/export");
+    assert_eq!(e.call_as("pat", Method::PUT, &path, Some(json!({ "url": base, "streams": ["slowlog"] }))).await.0, 200);
+    *answer.lock().unwrap() = (413, None, "{\"message\":\"too large\"}".to_string());
+    e.control.store.record_slowlog(&id, &[(later_ms() - 600_000, slow_entry("1ms"))]).await.unwrap();
+    e.control.deliver_exports_at(later_ms()).await;
+    assert_eq!(e.get(&path).await["export"]["status"], "failing");
+    *admins.lock().unwrap() = false;
+    e.control.deliver_exports_at(later_ms()).await;
+    let v = e.get(&path).await;
+    assert_eq!((&v["export"]["status"], &v["export"]["streams"]["slowlog"]["state"]), (&json!("paused"), &json!("error")), "{v}");
+    *admins.lock().unwrap() = true;
+    e.control.deliver_exports_at(later_ms()).await;
+    let v = e.get(&path).await;
+    let (s, skip) = e.call(Method::POST, &format!("{path}/streams/slowlog/skip"), None).await;
+    assert!(v["export"]["status"] == "failing" && v["export"]["streams"]["slowlog"]["last_error"].as_str().is_some_and(|w| w.contains("413")) && s == 200, "resumed: {v}; skip {s} {skip}");
+}
+
+/// A batch a collector calls too large (413) is halved and sent again at once, down to what it
+/// takes, so every entry arrives once and in order without anyone skipping (review r2 of #1972).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_too_large_for_the_collector_is_halved() {
+    use reqwest::Method;
+    // Takes at most two log records a request.
+    let got: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/otlp", listener.local_addr().unwrap());
+    let keep = got.clone();
+    let router = axum::Router::new().fallback(move |body: String| {
+        let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+        let records: Vec<String> = v.pointer("/resourceLogs/0/scopeLogs/0/logRecords").and_then(Value::as_array).into_iter().flatten().map(|r| r["body"]["stringValue"].as_str().unwrap_or("").to_string()).collect();
+        let status = if records.len() > 2 {
+            axum::http::StatusCode::PAYLOAD_TOO_LARGE
+        } else {
+            keep.lock().unwrap().extend(records);
+            axum::http::StatusCode::OK
+        };
+        async move { status }
+    });
+    tokio::spawn(async move { axum::serve(listener, router).await });
+    let e = env_with(|c| c.exports_allow_private = true).await;
+    let c = e.post("/v1/search/clusters", json!({ "name": "halved" })).await;
+    let id = c["id"].as_str().unwrap().to_string();
+    let path = format!("/v1/search/clusters/{id}/export");
+    assert_eq!(e.call(Method::PUT, &path, Some(json!({ "url": base, "streams": ["slowlog"] }))).await.0, 200);
+    let entries: Vec<(i64, String)> = (1..=5).map(|i| (later_ms() - 600_000, slow_entry(&format!("{i}ms")))).collect();
+    e.control.store.record_slowlog(&id, &entries).await.unwrap();
+    e.control.deliver_exports_at(later_ms()).await;
+    let want: Vec<String> = (1..=5).map(|i| format!("[logs][0] took {i}ms")).collect();
+    assert_eq!(*got.lock().unwrap(), want);
+    let v = e.get(&path).await;
+    assert_eq!((&v["export"]["status"], &v["export"]["streams"]["slowlog"]["records"]), (&json!("ok"), &json!(5)), "{v}");
+}
+
+/// With private addresses refused (every deployment but local development), a collector at one
+/// written as an address or `localhost`, over plain http, or with credentials in its URL is
+/// refused when set (a name that resolves to one is refused when sent: the client resolves
+/// through `roll_net::PublicOnly`, whose own tests cover it), and nothing is kept.
+#[tokio::test]
+async fn an_export_to_a_private_address_is_refused() {
+    use reqwest::Method;
+    let e = env().await;
+    let c = e.post("/v1/search/clusters", json!({ "name": "private" })).await;
+    let path = format!("/v1/search/clusters/{}/export", c["id"].as_str().unwrap());
+    for url in ["https://10.0.0.8/otlp", "https://169.254.169.254", "https://[::1]:4318", "https://localhost:4318", "http://collector.example.com", "https://user:pw-secret@collector.example.com"] {
+        let (s, v) = e.call(Method::PUT, &path, Some(json!({ "url": url, "headers": { "dd-api-key": "a-datadog-key-0123" } }))).await;
+        assert_eq!(s, 400, "{url}: {v}");
+        assert!(!v.to_string().contains("pw-secret") && !v.to_string().contains("a-datadog-key"), "{v}");
+    }
+    assert_eq!(e.get(&path).await, json!({ "export": null }));
+}
+
 /// The samples of an OpenMetrics 1.0 text exposition, by name and labels (less `cluster_id`),
 /// after checking what a strict scraper checks: `# EOF` last, each family's `TYPE` before its
 /// samples and its samples together, sample names its type allows, units its name ends with,

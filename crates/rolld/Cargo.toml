@@ -31,6 +31,7 @@ code-control.workspace = true
 code-github.workspace = true
 code-review.workspace = true
 roll-net.workspace = true
+roll-otlp.workspace = true
 code-preview.workspace = true
 futures.workspace = true
 http-body.workspace = true
