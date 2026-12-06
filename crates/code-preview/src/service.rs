@@ -71,7 +71,12 @@ impl Service {
         tokio::spawn(async move {
             let _ = tokio::fs::remove_dir_all(&dir).await;
             this.runner.remove_leftovers().await;
+            // Run records past what a repo keeps go, on the repo's owner (an hourly look, so a
+            // quiet repo's old records go too).
+            this.code.start_ci_pruning();
             if !clustered {
+                // Runs the old process had going ended with it: their records say so.
+                this.code.ci_runs_lost(None).await;
                 this.recover();
             }
             loop {
@@ -103,6 +108,12 @@ impl Service {
     /// A repo this node just took over: checks that were queued or running on the node that had
     /// it run again here, and so do the default branch's if its head wasn't checked green.
     pub fn resume_repo(self: &Arc<Self>, repo_id: &str) {
+        // Runs the node that had it left going are lost, unless that node still finishes them.
+        let (code, repo) = (self.code.clone(), repo_id.to_string());
+        tokio::spawn(async move {
+            code.ci_runs_lost(Some(&repo)).await;
+            code.ci_prune(&repo).await;
+        });
         let open = match self.code.db.changes(repo_id, Some(ChangeState::Open), 10_000) {
             Ok(open) => open,
             Err(e) => return warn!(repo = %repo_id, error = %e, "listing open changes to resume their checks"),
@@ -251,7 +262,7 @@ impl Service {
         }
         let settings = self.code.settings(&r).await;
         // A fork's head (approved to run) neither reads nor keeps passes.
-        let job = Job { repo: &r, settings: &settings, stage: Stage::Change, cs, trusted: c.trusted && !c.outside, change: Some(&c), base: None, only: None, probe: false };
+        let job = Job { repo: &r, settings: &settings, stage: Stage::Change, cs, trusted: c.trusted && !c.outside, change: Some(&c), base: None, only: None, probe: false, changes: std::slice::from_ref(&c.number), rerun: None };
         let live = || self.current(&c.id, head).is_some();
         let report = |k: &Check| self.report(&c.id, head, k);
         self.code.ci_check(&job, &*self.runner, &live, &report).await?;
@@ -346,7 +357,7 @@ impl Service {
     async fn check_main(&self, repo_id: &str, cs: ChangesetId) -> anyhow::Result<Option<(String, String)>> {
         let r = self.code.repo_by_id(repo_id)?;
         let settings = self.code.settings(&r).await;
-        let job = Job { repo: &r, settings: &settings, stage: Stage::Main, cs, trusted: true, change: None, base: None, only: None, probe: false };
+        let job = Job { repo: &r, settings: &settings, stage: Stage::Main, cs, trusted: true, change: None, base: None, only: None, probe: false, changes: &[], rerun: None };
         let results = match self.code.ci_check(&job, &*self.runner, &|| true, &|_| {}).await {
             Ok(results) => results,
             // The runner couldn't plan: roll's side.

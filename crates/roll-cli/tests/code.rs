@@ -1380,3 +1380,62 @@ async fn land_falls_back_to_a_merge_request_on_another_host() {
     assert!(opened.lock().unwrap().iter().all(|(a, _)| !a.contains("glpat-for-gitlab-com")), "gitlab.com's token went to another host");
     assert!(e.ok(&["code", "queued"]).await.contains("MR #7"));
 }
+
+/// A runner whose one check, `t`, prints a line with a terminal control sequence in it (a title
+/// change, as a hostile tree's test could) and exits 2.
+struct Hostile;
+
+#[async_trait::async_trait]
+impl code_control::Runner for Hostile {
+    async fn plan(&self, _: &code_control::model::RepoRow, _: &code_control::Tree<'_>) -> anyhow::Result<Vec<code_control::model::Check>> {
+        Ok(vec![code_control::model::Check { name: "t".into(), status: code_control::model::CheckStatus::Queued, source: "runner".into(), url: None, summary: None, started_at: None, finished_at: None, decision: None, diagnosis: None }])
+    }
+    async fn run(&self, _: &code_control::model::RepoRow, _: Option<&code_control::model::Change>, _: &code_control::Tree<'_>, k: &code_control::model::Check, log: &code_control::ci::RunLog) -> anyhow::Result<code_control::Ran> {
+        // A run with no secret values arms its log with none before it prints.
+        log.mask(&[]);
+        log.write(b"compiling\n\x1b]0;pwned\x07test x ... FAILED\n");
+        let check = code_control::model::Check { status: code_control::model::CheckStatus::Failure, summary: Some("failed with exit code 2".into()), ..k.clone() };
+        Ok(code_control::Ran { check, timings: None, outcome: code_control::RunOutcome::Ran, warmth: None, end: Some(code_control::JobEnd::Exited(2)) })
+    }
+}
+
+/// `roll code ci …`: a change's failed run listed and shown, its log printed and followed to its
+/// end (the control sequence in it never reaching the terminal), run again, and what CI cost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ci_runs_show_logs_rerun_and_usage() {
+    let e = env(None).await;
+    e.ok(&["code", "owners", "create", "acme", "--org"]).await;
+    e.ok(&["code", "create", "acme/api"]).await;
+    e.write("roll.toml", "[checks.t]\nimage = \"busybox\"\nrun = \"true\"\n");
+    e.ok(&["code", "land", "acme/api", "--base", "main", "-m", "init", "roll.toml"]).await;
+    e.write("x.txt", "x\n");
+    e.ok(&["code", "change", "create", "acme/api", "-t", "x", "--base", "main", "x.txt"]).await;
+    let code = e._code.clone();
+    let r = code.find_repo("acme", "api").unwrap();
+    let c = code.db.change_by_number(&r.id, 1).unwrap().unwrap();
+    let settings = code.settings(&r).await;
+    let cs = code.store.resolve(&r.id, &c.head).unwrap().unwrap();
+    let job = code_control::ci::Job { repo: &r, settings: &settings, stage: code_control::ci::Stage::Change, cs, trusted: true, change: Some(&c), base: None, only: None, probe: false, changes: &[1], rerun: None };
+    code.ci_check(&job, &Hostile, &|| true, &|_| {}).await.unwrap();
+    code.set_runner(Arc::new(Hostile));
+
+    let runs = e.ok(&["code", "ci", "runs", "acme/api", "--change", "1"]).await;
+    assert!(runs.contains("t") && runs.contains("failure") && runs.contains("exit 2") && runs.contains("#1"), "{runs}");
+    let n = e.json(&["code", "ci", "runs", "acme/api"]).await["runs"][0]["number"].as_i64().unwrap().to_string();
+    let shown = e.ok(&["code", "ci", "show", "acme/api", &n]).await;
+    assert!(shown.contains("exit code 2") && shown.contains("change #1"), "{shown}");
+    for args in [&["code", "ci", "logs", "acme/api", &n][..], &["code", "ci", "logs", "acme/api", &n, "-f"][..]] {
+        let out = e.run(args, None).await;
+        assert!(out.status.success(), "{}", stderr(&out));
+        let text = stdout(&out);
+        assert!(text.contains("compiling\n") && text.contains("test x ... FAILED"), "{text}");
+        assert!(!text.contains('\x1b') && !text.contains('\x07'), "a control sequence reached the terminal: {text:?}");
+    }
+    assert!(stderr(&e.run(&["code", "ci", "logs", "acme/api", &n, "-f"], None).await).contains("run ended: failure"));
+    let again = e.ok(&["code", "ci", "rerun", "acme/api", &n]).await;
+    assert!(again.contains("queued"), "{again}");
+    assert!(e.fails(&["code", "ci", "cancel", "acme/api", &n], 1).await.contains("already ended"));
+    let usage = e.json(&["code", "ci", "usage", "acme"]).await;
+    assert_eq!(usage["owner"], "acme");
+    assert!(e.ok(&["code", "ci", "usage", "acme/api"]).await.contains("acme"));
+}

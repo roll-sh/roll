@@ -579,6 +579,14 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("list_agent_sandboxes", "GET", "/v1/code/agents/{owner}/sandboxes"),
     ("stop_agent_sandbox", "POST", "/v1/code/agents/{owner}/sandboxes/{id}/stop"),
     ("get_agent_sandbox_usage", "GET", "/v1/code/agents/{owner}/sandboxes/usage"),
+    ("list_ci_runs", "GET", "/v1/code/repos/{owner}/{repo}/ci/runs"),
+    ("get_change_runs", "GET", "/v1/code/changes/{id}/runs"),
+    ("get_ci_run", "GET", "/v1/code/repos/{owner}/{repo}/ci/runs/{number}"),
+    ("read_ci_log", "GET", "/v1/code/repos/{owner}/{repo}/ci/runs/{number}/log"),
+    ("cancel_ci_run", "POST", "/v1/code/repos/{owner}/{repo}/ci/runs/{number}/cancel"),
+    ("rerun_ci_check", "POST", "/v1/code/repos/{owner}/{repo}/ci/runs/{number}/rerun"),
+    ("get_ci_usage", "GET", "/v1/code/owners/{owner}/ci/usage"),
+    ("get_ci_usage", "GET", "/v1/code/repos/{owner}/{repo}/ci/usage"),
     ("list_agent_machines", "GET", "/v1/code/agents/{owner}/machines"),
     ("list_agent_threads", "GET", "/v1/code/agents/{owner}/state"),
     ("list_agent_threads", "GET", "/v1/code/agents/{owner}/machines"),
@@ -1120,6 +1128,70 @@ fn every_tool() -> Vec<Value> {
             "Read sandbox usage",
             "Each sandbox's running and stopped hours in a month (default this UTC month), what its provider charged roll (cost_usd), roll's markup and the price, with totals.",
             json!({ "owner": owner.clone(), "month": s("YYYY-MM") }),
+            &["owner"],
+            true,
+        ),
+        tool(
+            "get_change_runs",
+            "Read a change's CI runs",
+            "Every CI decision and run on a change's head (all heads with all=true), newest first: each check's decision and why, status, outcome (exit code, or why it couldn't run and whose that is), summary (the end of its output), timings, log size and cost; `failed` lists the failing runs. Read a failing run's whole output with read_ci_log.",
+            json!({ "change": change.clone(), "all": boolean("Every head's runs, not only the current head's") }),
+            &["change"],
+            true,
+        ),
+        tool(
+            "list_ci_runs",
+            "List CI runs",
+            "A repo's CI runs and decisions, newest first, 50 a page (next_before pages on): filter by change, check, status (queued, running, success, failure, skipped, cancelled) or stage (change, queue, main, probe).",
+            json!({
+                "repo": repo.clone(),
+                "change": s("Only this change's: its number or chg_…"),
+                "check": s("Only this check's"),
+                "status": s("queued, running, success, failure, skipped or cancelled"),
+                "stage": s("change, queue, main (the default branch after a landing) or probe"),
+                "changeset": s("Only runs on this changeset (cs_…)"),
+                "before": int("Runs numbered below this (a page's next_before)"),
+                "limit": int("At most this many (1-200, default 50)"),
+            }),
+            &["repo"],
+            true,
+        ),
+        tool(
+            "get_ci_run",
+            "Read a CI run",
+            "One CI run: what it was for, the decision and why, how it ended (exit code; or why it couldn't run and whether that was roll's or its roll.toml's), warm or cold, timings, the node, its log's size and its cost.",
+            json!({ "repo": repo.clone(), "run": int("The run's number in the repo") }),
+            &["repo", "run"],
+            true,
+        ),
+        tool(
+            "read_ci_log",
+            "Read a CI run's log",
+            "A run's whole output (secret values masked), a piece at a time: from offset (default 0) up to limit bytes (default 64 KiB, at most 1 MiB), or the last tail bytes. `next` is where the next piece starts; `done` says the run ended; `cut` that it passed the log's cap. While it runs, call again from `next` to follow it.",
+            json!({
+                "repo": repo.clone(),
+                "run": int("The run's number in the repo"),
+                "offset": int("Byte offset to read from"),
+                "limit": int("Bytes to read (default 65536, at most 1048576)"),
+                "tail": int("Read the last this many bytes instead"),
+            }),
+            &["repo", "run"],
+            true,
+        ),
+        tool("cancel_ci_run", "Cancel a CI run", "Stop a change's CI run that's queued or running: its container goes and its room is given back; the run says who cancelled it. Writers only; the merge queue's and the default branch's runs aren't cancelled this way.", json!({ "repo": repo.clone(), "run": int("The run's number in the repo") }), &["repo", "run"], false),
+        tool(
+            "rerun_ci_check",
+            "Run a CI check again",
+            "Run the check of a change's run again on the change's current head: always a run (never a skip or a reused pass), with a record of its own (answered queued). Writers only; a fork's change only while a writer's approve-run stands for its head.",
+            json!({ "repo": repo.clone(), "run": int("The number of a run of the check") }),
+            &["repo", "run"],
+            false,
+        ),
+        tool(
+            "get_ci_usage",
+            "Read CI usage",
+            "What CI runs cost in a month (default this UTC month), per repo and check, with totals: runs charged, decided without running (not_run, free) and roll's own (free_runs), preparing, running and billed time, what the runner's provider charged (cost), roll's markup and the price. Only runs that ran are charged. With repo, that repo only. Those who manage the owner.",
+            json!({ "owner": s("The owner"), "repo": s("Only this one of the owner's repositories: its name, or \"owner/repo\""), "month": s("YYYY-MM") }),
             &["owner"],
             true,
         ),
@@ -1834,6 +1906,51 @@ async fn run(c: &Call<'_>, name: &str, args: &Value) -> std::result::Result<Outc
         "get_agent_sandbox_usage" => {
             let owner = c.owner(args)?;
             pass(c.get(&format!("/v1/code/agents/{}/sandboxes/usage{}", seg(owner), query(&[("month", opt(args, "month"))]))).await)
+        }
+        "get_change_runs" => {
+            let id = c.change_id(args).await?;
+            pass(c.get(&format!("/v1/code/changes/{}/runs{}", seg(&id), query(&[("all", opt(args, "all"))]))).await)
+        }
+        "list_ci_runs" => {
+            let base = c.repo(args)?;
+            // A change as "owner/repo#N" or chg_…: the route takes its number or id.
+            let change = match opt(args, "change") {
+                Some(ch) if ch.contains('#') => Some(c.change_id(args).await?),
+                other => other,
+            };
+            let qs = query(&[
+                ("change", change),
+                ("check", opt(args, "check")),
+                ("status", opt(args, "status")),
+                ("stage", opt(args, "stage")),
+                ("changeset", opt(args, "changeset")),
+                ("before", opt(args, "before")),
+                ("limit", opt(args, "limit")),
+            ]);
+            pass(c.get(&format!("{base}/ci/runs{qs}")).await)
+        }
+        "get_ci_run" | "read_ci_log" | "cancel_ci_run" | "rerun_ci_check" => {
+            let base = c.repo(args)?;
+            let run = opt(args, "run").ok_or_else(|| fail("run is required (its number)"))?;
+            let path = format!("{base}/ci/runs/{}", seg(&run));
+            match name {
+                "get_ci_run" => pass(c.get(&path).await),
+                "read_ci_log" => pass(c.get(&format!("{path}/log{}", query(&[("offset", opt(args, "offset")), ("limit", opt(args, "limit")), ("tail", opt(args, "tail"))]))).await),
+                "cancel_ci_run" => pass(c.post(&format!("{path}/cancel"), json!({})).await),
+                _ => pass(c.post(&format!("{path}/rerun"), json!({})).await),
+            }
+        }
+        "get_ci_usage" => {
+            let month = query(&[("month", opt(args, "month"))]);
+            let owner = str_arg(args, "owner").ok_or_else(|| fail("owner is required"))?;
+            match str_arg(args, "repo") {
+                Some(repo) => {
+                    let full = if repo.contains('/') { repo.to_string() } else { format!("{owner}/{repo}") };
+                    let base = repo_base(&full)?;
+                    pass(c.get(&format!("{base}/ci/usage{month}")).await)
+                }
+                None => pass(c.get(&format!("/v1/code/owners/{}/ci/usage{month}", seg(owner))).await),
+            }
         }
         other => fail(format!("unknown tool {other}")),
     })

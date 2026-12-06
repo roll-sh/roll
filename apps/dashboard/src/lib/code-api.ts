@@ -537,6 +537,160 @@ export interface CheckDecision {
   errored?: boolean;
   /** Its tree's roll.toml asks for what can't run (no such image…): the tree's failure. */
   unrunnable?: boolean;
+  /** Its run record (`GET …/ci/runs/{run}`): the whole log, timings and cost. */
+  run?: number;
+  /** `reused` / `tested_tree`: the run whose pass stands for this one, when known. */
+  from_run?: number;
+}
+
+// ── CI runs (docs/code/ci-runs.md; docs/code/http-api.md "CI runs") ──
+
+export type RunStatus = "queued" | "running" | "success" | "failure" | "skipped" | "cancelled";
+/** `change`: a change's head; `queue`: a batch's tip, a bisecting step or a change's deferred check;
+ * `main`: the default branch after a landing; `probe`: roll asking whether a check runs on the base. */
+export type RunStage = "change" | "queue" | "main" | "probe";
+export type RunOutcomeKind = "passed" | "failed" | "timed_out" | "out_of_memory" | "couldnt_run" | "cancelled" | "lost" | "not_run";
+
+/** Nano-dollars (exact) and dollars to the micro-dollar: what the runner's provider charged, roll's markup, the price. */
+export interface Money {
+  cost_nanos: number;
+  markup_nanos: number;
+  price_nanos: number;
+  cost_usd: number;
+  markup_usd: number;
+  price_usd: number;
+}
+
+export interface RunCost extends Money {
+  billed_ms: number;
+  /** `roll`: roll's own failure or a probe (roll's cost); `none`: nothing ran, or it was stopped. */
+  charged_to: "owner" | "roll" | "none";
+  /** Why the owner pays nothing, when they don't. */
+  free: string | null;
+}
+
+/** One CI decision or run of a check on a head. A fork's (`outside`) summary and log are its author's
+ * text: render them as text, never markup. */
+export interface Run {
+  repo: string;
+  number: number;
+  check: string;
+  stage: RunStage;
+  change: { id: string; number: number | null } | null;
+  /** The change numbers the tree was for: the change's own, or a batch's in landing order. */
+  changes: number[];
+  changeset: string;
+  tree: string | null;
+  trusted: boolean;
+  outside: boolean;
+  decision: {
+    kind: DecisionKind;
+    reason: string;
+    from: { changeset: string; stage: string | null; run: number | null } | null;
+    /** A flaky retry: the run it retried. */
+    retry_of: number | null;
+    /** Who asked for it to run again. */
+    rerun_by: string | null;
+  };
+  status: RunStatus;
+  /** Null until it ended. */
+  outcome: {
+    kind: RunOutcomeKind;
+    exit_code: number | null;
+    /** `couldnt_run`: roll's failure, or what its roll.toml asks for. */
+    whose: "roll" | "spec" | null;
+    about: "image" | "secrets" | "size" | "table" | null;
+    /** `cancelled`: who; `roll` when roll stopped waiting for it. */
+    stopped_by: string | null;
+  } | null;
+  /** The end of its output, masked. */
+  summary: string | null;
+  warm: { warm: boolean; why: string } | null;
+  node: string | null;
+  size: { cpus: number; memory_mb: number } | null;
+  timings: { queued_ms: number | null; preparing_ms: number | null; running_ms: number | null; first_output_ms: number | null } | null;
+  /** `incomplete`: object storage refused the log's end. */
+  log: { bytes: number; cut: boolean; incomplete: boolean; live: boolean };
+  /** Null until it ended. */
+  cost: RunCost | null;
+  created_at: number;
+  started_at: number | null;
+  finished_at: number | null;
+}
+
+export interface RunList {
+  repo: string;
+  runs: Run[];
+  /** Pass as `before` for the next page. */
+  next_before: number | null;
+}
+
+export interface ChangeRuns {
+  repo: string;
+  change: number;
+  id: string;
+  head: string;
+  runs: Run[];
+  failed: { run: number; check: string; outside: boolean; summary: string | null; log_bytes: number }[];
+}
+
+/** Bytes `[offset, next)` of a run's masked log, never splitting a character. */
+export interface LogPiece {
+  repo: string;
+  run: number;
+  offset: number;
+  next: number;
+  /** Bytes in object storage so far. */
+  size: number;
+  /** The run ended. */
+  done: boolean;
+  /** It passed the log's cap (16 MiB): the log says where it was cut. */
+  cut: boolean;
+  outside: boolean;
+  text: string;
+}
+
+/** The events of `…/log/stream`: `log` pieces, then one `end` (or an `error`). */
+export type LogStreamEvent =
+  | { event: "log"; data: { offset: number; next: number; text: string } }
+  | { event: "end"; data: { size: number; cut: boolean; incomplete: boolean; status: RunStatus | null; outcome: RunOutcomeKind | null } }
+  | { event: "error"; data: { error: string } }
+  /** The run hasn't started within 5 minutes: the stream ends; follow it again. */
+  | { event: "waiting"; data: { status: "queued"; said: string } };
+
+export interface RunFilter {
+  /** A change's number or `chg_…`. */
+  change?: string | number;
+  check?: string;
+  status?: RunStatus;
+  stage?: RunStage;
+  changeset?: string;
+  before?: number;
+  /** 1-200, default 50. */
+  limit?: number;
+}
+
+export interface UsageAmounts extends Money {
+  /** Charged to the owner. */
+  runs: number;
+  /** Decided without running, or blocked by a need: free. */
+  not_run: number;
+  /** Ran or tried at no charge to the owner: roll's failures, probes. */
+  free_runs: number;
+  preparing_ms: number;
+  running_ms: number;
+  billed_ms: number;
+  /** What roll's own failures and probes cost roll. */
+  roll_cost_nanos: number;
+}
+
+export interface CiUsage {
+  owner: string;
+  repo: string | null;
+  month: string;
+  markup_percent: number;
+  repos: (UsageAmounts & { repo: string; checks: (UsageAmounts & { check: string })[] })[];
+  totals: UsageAmounts;
 }
 
 /** `GET …/ci`: what roll CI's decisions saved in a repo, each check's history, the rules in force. */
@@ -829,6 +983,9 @@ export interface AuditEntry {
     | "review_app_rotate"
     | "review_app_delete"
     | "preview_bypass"
+    | "ci_reset"
+    | "ci_cancel"
+    | "ci_rerun"
     | (string & {});
   detail: Record<string, unknown>;
 }
@@ -1720,6 +1877,23 @@ export function createCodeApi(
     /** Throw away what roll CI keeps for the repo (its build outputs and caches): managers only. */
     resetCi: (repo: string) => call<{ repo: string; reset: boolean }>("POST", `${rp(repo)}/ci/reset`),
     resumeQueue: (repo: string) => call<Queue>("POST", `${rp(repo)}/queue/resume`),
+    /** A repo's CI runs and decisions, newest first. */
+    ciRuns: (repo: string, f: RunFilter = {}) =>
+      call<RunList>("GET", `${rp(repo)}/ci/runs${qs({ change: f.change, check: f.check, status: f.status, stage: f.stage, changeset: f.changeset, before: f.before, limit: f.limit })}`),
+    /** A change's runs at its head (`all`: every head's), with the failed ones' summaries. */
+    changeRuns: (id: string, all?: boolean) => call<ChangeRuns>("GET", `${ch(id)}/runs${qs({ all: all ? "true" : undefined })}`),
+    ciRun: (repo: string, run: number) => call<Run>("GET", `${rp(repo)}/ci/runs/${run}`),
+    /** A piece of a run's log: from `offset` (`limit` bytes, at most 1 MiB), or its last `tail` bytes. */
+    ciLog: (repo: string, run: number, q: { offset?: number; limit?: number; tail?: number } = {}) =>
+      call<LogPiece>("GET", `${rp(repo)}/ci/runs/${run}/log${qs(q)}`),
+    /** Writers: stop a change's run; answers once it stopped. */
+    cancelRun: (repo: string, run: number) => call<Run>("POST", `${rp(repo)}/ci/runs/${run}/cancel`),
+    /** Writers: run that run's check again on its change's head (202, the new run queued). */
+    rerunCheck: (repo: string, run: number) => call<Run>("POST", `${rp(repo)}/ci/runs/${run}/rerun`),
+    /** The repo's managers: what its CI runs cost in a month (YYYY-MM; default this UTC month). */
+    repoCiUsage: (repo: string, month?: string) => call<CiUsage>("GET", `${rp(repo)}/ci/usage${qs({ month })}`),
+    /** Those who manage the owner: what its CI runs cost in a month. */
+    ownerCiUsage: (owner: string, month?: string) => call<CiUsage>("GET", `/v1/code/owners/${enc(owner)}/ci/usage${qs({ month })}`),
     audit: (repo: string) => call<AuditEntry[]>("GET", `${rp(repo)}/audit`),
     closeChange: (id: string) => call<Change>("POST", `${ch(id)}/close`),
     reportCheck: (id: string, check: { name: string; status: CheckStatus; url?: string; summary?: string }) =>
@@ -1864,6 +2038,8 @@ export function createCodeApi(
     /** The repo's API base, for snippets agents can copy. */
     url: (repo: string) => `${base}${rp(repo)}`,
     eventsUrl: (repo: string) => `${base}${rp(repo)}/events`,
+    /** A run's log as it's written (`LogStreamEvent`s), from byte `offset`. */
+    ciLogStreamUrl: (repo: string, run: number, offset = 0) => `${base}${rp(repo)}/ci/runs/${run}/log/stream${qs({ offset })}`,
     /** The MCP endpoint, for agent configs. */
     mcpUrl: () => `${base}/v1/code/mcp`,
     /** Headers every request carries (for the event stream). */
