@@ -106,7 +106,7 @@ export function ComparePlans({
       </div>
       <p className="px-4 py-3 text-[11.5px] leading-relaxed text-subtle">
         A plan&apos;s price comes back as included usage on any roll product. Past it, usage is list price up to your spend cap. Paid plans start through Stripe Checkout; changing or
-        cancelling one is in Stripe&apos;s billing portal. A machine&apos;s disk is also at most 16 GB per GB of its memory: a 2 vCPU / 4 GB machine takes up to 64 GB.
+        cancelling one is in Stripe&apos;s billing portal. A machine&apos;s disk also depends on its memory: up to 64 GB with 4 GB of memory or less, 128 GB with 8 GB, and 256 GB with 16 GB or more.
       </p>
     </Card>
   );
