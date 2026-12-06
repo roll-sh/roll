@@ -4256,21 +4256,23 @@ impl Binder<'_, '_> {
                     mark_opaque_records(&mut rel);
                 }
                 let mut plan = Arc::try_unwrap(plan).unwrap_or_else(|a| (*a).clone());
-                if alias.is_some() {
+                let level = alias.is_some() && self.deps.is_none() && self.refs.is_none() && !self.unplanned && !self.deparse;
+                // (A subquery with window functions is never pulled up, is_simple_subquery's
+                // hasWindowFuncs: a level of its own, with its ORDER BY, LIMIT and DISTINCT
+                // inside its scan. Where it isn't made one, its windows carry its name.)
+                let windowed = level && optimize::window_unsafe(&plan).is_some();
+                if alias.is_some() && !windowed {
                     let info = Arc::new((name.clone(), cols.iter().map(|c| c.name.clone()).collect()));
                     mark_subquery_windows(&mut plan, &info);
                 }
                 // (Grouping sets: no qual goes into the subquery; its Subquery Scan checks
                 // them. Set-returning or volatile outputs: is_simple_subquery keeps it a
                 // subquery, the clauses that don't read them going in.)
-                let plan = if alias.is_some()
-                    && (grouping_sets_subquery(&plan)
+                let plan = if level
+                    && (windowed
+                        || grouping_sets_subquery(&plan)
                         || optimize::unsafe_outputs(&plan).iter().any(|u| *u)
                         || own_query_level(rs.subquery.as_deref().unwrap(), &plan))
-                    && self.deps.is_none()
-                    && self.refs.is_none()
-                    && !self.unplanned
-                    && !self.deparse
                 {
                     // (A subquery Postgres doesn't pull up: its whole row stays a Var to
                     // it, its IS [NOT] NULL test not expanded.)
