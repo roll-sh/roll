@@ -1,7 +1,7 @@
 import { HorizonMark } from "@roll/brand";
 import { ArrowLeft, GitBranch, RotateCcw } from "lucide-react";
 import { useNavigate } from "@tanstack/react-router";
-import { useCallback, useEffect, useState } from "react";
+import { Suspense, useCallback, useEffect, useState } from "react";
 import { Link } from "@/components/link";
 import { formatCount } from "@/lib/redis-api";
 import { formatBytes } from "@/lib/roll-api";
@@ -18,12 +18,18 @@ import {
 import { AppShell } from "../app-shell";
 import { iconBtn, LoadMore, Spinner } from "../tasks/ui";
 import { btn, Connecting, CopyButton, EmptyPanel, ErrorNote, input, Offline, Panel, panel, primary, Stats, useCopy } from "../ui";
+import { SkeletonLines, SkeletonPanel } from "../loading";
+import { onDemand, useWarm } from "../on-demand";
 import { ObjectBrowser } from "./browser";
 import { StorageIdentity } from "./console";
-import { SdkSnippet } from "./keys";
-import { SettingsTab } from "./settings";
 import { PublicBadge, TabNav, useAction, useHashTab, useStorage, type Run } from "./shared";
-import { BucketUsage } from "./usage";
+
+// What only another tab shows (Settings and its panes, Usage, Connect's quickstart) loads when it
+// opens or once the page is idle.
+const SettingsTab = onDemand(() => import("./settings").then((m) => m.SettingsTab));
+const BucketUsage = onDemand(() => import("./usage").then((m) => m.BucketUsage));
+const SdkSnippet = onDemand(() => import("./keys").then((m) => m.SdkSnippet));
+const TAB_CODE = [SettingsTab, BucketUsage, SdkSnippet];
 
 const TABS = [
   { value: "objects", label: "Objects" },
@@ -52,6 +58,7 @@ export function StorageBucket({ name }: { name: string }) {
   const { info, buckets, offline, denied, refresh } = useStorage();
   const { busy, error, setError, run } = useAction(refresh);
   const [tab, setTabRaw] = useHashTab<Tab>(TAB_VALUES, "objects");
+  useWarm(TAB_CODE, !!info);
   const setTab = (t: Tab) => {
     setTabRaw(t);
     setError(null);
@@ -159,23 +166,25 @@ export function StorageBucket({ name }: { name: string }) {
       <ErrorNote error={error} />
 
       <div className="mt-6">
-        {tab === "objects" && <ObjectBrowser key={bucket.id} bucket={bucket} onChanged={refresh} />}
-        {tab === "deleted" && <TrashTab key={bucket.id} bucket={bucket} onRestored={refresh} />}
-        {tab === "branches" && <BranchesTab bucket={bucket} all={buckets} busy={busy} run={run} />}
-        {tab === "connect" && <ConnectTab bucket={bucket} info={info} />}
-        {tab === "usage" && <BucketUsage info={info} bucket={bucket.name} />}
-        {tab === "settings" && (
-          <SettingsTab
-            key={bucket.id}
-            bucket={bucket}
-            info={info}
-            buckets={buckets}
-            busy={busy}
-            run={run}
-            onChanged={refresh}
-            onDeleted={() => navigate({ href: "/app/storage" })}
-          />
-        )}
+        <Suspense fallback={<SkeletonPanel rows={4} />}>
+          {tab === "objects" && <ObjectBrowser key={bucket.id} bucket={bucket} onChanged={refresh} />}
+          {tab === "deleted" && <TrashTab key={bucket.id} bucket={bucket} onRestored={refresh} />}
+          {tab === "branches" && <BranchesTab bucket={bucket} all={buckets} busy={busy} run={run} />}
+          {tab === "connect" && <ConnectTab bucket={bucket} info={info} />}
+          {tab === "usage" && <BucketUsage info={info} bucket={bucket.name} />}
+          {tab === "settings" && (
+            <SettingsTab
+              key={bucket.id}
+              bucket={bucket}
+              info={info}
+              buckets={buckets}
+              busy={busy}
+              run={run}
+              onChanged={refresh}
+              onDeleted={() => navigate({ href: "/app/storage" })}
+            />
+          )}
+        </Suspense>
       </div>
     </AppShell>
   );
@@ -456,7 +465,9 @@ function ConnectTab({ bucket, info }: { bucket: Bucket; info: StorageInfo }) {
         </Panel>
         <Panel title="Quickstart" className="lg:col-span-3">
           <div className="p-4">
-            <SdkSnippet info={info} id="<access-key-id>" secret="<secret-access-key>" bucket={bucket.name} />
+            <Suspense fallback={<SkeletonLines rows={6} />}>
+              <SdkSnippet info={info} id="<access-key-id>" secret="<secret-access-key>" bucket={bucket.name} />
+            </Suspense>
           </div>
           {bucket.public && (
             <p className="mt-auto border-t border-line px-5 py-3 text-[12px] text-subtle">

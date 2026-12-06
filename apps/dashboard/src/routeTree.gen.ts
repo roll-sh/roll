@@ -44,6 +44,7 @@ import { Route as AppAccessNewRouteImport } from './routes/app/access/new'
 import { Route as AppAgentsIndexRouteImport } from './routes/app/agents/index'
 import { Route as AppAgentsConnectRouteImport } from './routes/app/agents/connect'
 import { Route as AppAgentsSharesRouteImport } from './routes/app/agents/shares'
+import { Route as AppAppsIndexRouteImport } from './routes/app/apps/index'
 import { Route as AppAppsIdRouteImport } from './routes/app/apps/$id'
 import { Route as AppAppsAlertsRouteImport } from './routes/app/apps/alerts'
 import { Route as AppAppsVisitRouteImport } from './routes/app/apps/visit'
@@ -265,6 +266,11 @@ const AppAgentsConnectRoute = AppAgentsConnectRouteImport.update({
 const AppAgentsSharesRoute = AppAgentsSharesRouteImport.update({
   id: '/app/agents/shares',
   path: '/app/agents/shares',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const AppAppsIndexRoute = AppAppsIndexRouteImport.update({
+  id: '/app/apps/',
+  path: '/app/apps/',
   getParentRoute: () => rootRouteImport,
 } as any)
 const AppAppsIdRoute = AppAppsIdRouteImport.update({
@@ -563,6 +569,7 @@ export interface FileRoutesByFullPath {
   '/$owner/$repo/': typeof OwnerRepoIndexRoute
   '/app/access/': typeof AppAccessIndexRoute
   '/app/agents/': typeof AppAgentsIndexRoute
+  '/app/apps/': typeof AppAppsIndexRoute
   '/app/code/': typeof AppCodeIndexRoute
   '/app/nosql/': typeof AppNosqlIndexRoute
   '/app/queues/': typeof AppQueuesIndexRoute
@@ -646,6 +653,7 @@ export interface FileRoutesByTo {
   '/$owner/$repo': typeof OwnerRepoIndexRoute
   '/app/access': typeof AppAccessIndexRoute
   '/app/agents': typeof AppAgentsIndexRoute
+  '/app/apps': typeof AppAppsIndexRoute
   '/app/code': typeof AppCodeIndexRoute
   '/app/nosql': typeof AppNosqlIndexRoute
   '/app/queues': typeof AppQueuesIndexRoute
@@ -731,6 +739,7 @@ export interface FileRoutesById {
   '/$owner/$repo/': typeof OwnerRepoIndexRoute
   '/app/access/': typeof AppAccessIndexRoute
   '/app/agents/': typeof AppAgentsIndexRoute
+  '/app/apps/': typeof AppAppsIndexRoute
   '/app/code/': typeof AppCodeIndexRoute
   '/app/nosql/': typeof AppNosqlIndexRoute
   '/app/queues/': typeof AppQueuesIndexRoute
@@ -817,6 +826,7 @@ export interface FileRouteTypes {
     | '/$owner/$repo/'
     | '/app/access/'
     | '/app/agents/'
+    | '/app/apps/'
     | '/app/code/'
     | '/app/nosql/'
     | '/app/queues/'
@@ -900,6 +910,7 @@ export interface FileRouteTypes {
     | '/$owner/$repo'
     | '/app/access'
     | '/app/agents'
+    | '/app/apps'
     | '/app/code'
     | '/app/nosql'
     | '/app/queues'
@@ -984,6 +995,7 @@ export interface FileRouteTypes {
     | '/$owner/$repo/'
     | '/app/access/'
     | '/app/agents/'
+    | '/app/apps/'
     | '/app/code/'
     | '/app/nosql/'
     | '/app/queues/'
@@ -1062,6 +1074,7 @@ export interface RootRouteChildren {
   AppStorageBucketRoute: typeof AppStorageBucketRoute
   AppAccessIndexRoute: typeof AppAccessIndexRoute
   AppAgentsIndexRoute: typeof AppAgentsIndexRoute
+  AppAppsIndexRoute: typeof AppAppsIndexRoute
   AppCodeIndexRoute: typeof AppCodeIndexRoute
   AppNosqlIndexRoute: typeof AppNosqlIndexRoute
   AppQueuesIndexRoute: typeof AppQueuesIndexRoute
@@ -1326,6 +1339,13 @@ declare module '@tanstack/react-router' {
       path: '/app/agents/shares'
       fullPath: '/app/agents/shares'
       preLoaderRoute: typeof AppAgentsSharesRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/app/apps/': {
+      id: '/app/apps/'
+      path: '/app/apps'
+      fullPath: '/app/apps/'
+      preLoaderRoute: typeof AppAppsIndexRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/app/apps/$id': {
@@ -1764,6 +1784,7 @@ const rootRouteChildren: RootRouteChildren = {
   AppStorageBucketRoute: AppStorageBucketRoute,
   AppAccessIndexRoute: AppAccessIndexRoute,
   AppAgentsIndexRoute: AppAgentsIndexRoute,
+  AppAppsIndexRoute: AppAppsIndexRoute,
   AppCodeIndexRoute: AppCodeIndexRoute,
   AppNosqlIndexRoute: AppNosqlIndexRoute,
   AppQueuesIndexRoute: AppQueuesIndexRoute,
