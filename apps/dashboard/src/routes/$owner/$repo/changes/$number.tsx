@@ -1,5 +1,6 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { Database, ExternalLink, GitMergeConflict, MemoryStick } from "lucide-react";
+import { ChangeChecks } from "@/components/code/ci-runs";
 import { DiffViewer } from "@/components/code/diff";
 import { PreviewEnvironmentView } from "@/components/code/preview-environment";
 import { ReviewStatusView, ReviewTimeline } from "@/components/code/review";
@@ -166,28 +167,9 @@ function Aside({ repo, change: c, status, checks }: { repo: string; change: Chan
         {checks.length === 0 ? (
           <p className="mt-2 text-[12px] text-subtle">No checks reported.</p>
         ) : (
-          <ul className="mt-2 space-y-2">
-            {checks.map((ck) => (
-              <li key={ck.name} className="flex items-start gap-2">
-                <span className="mt-0.5">
-                  <CheckIcon status={ck.status} />
-                </span>
-                <div className="min-w-0 flex-1">
-                  <p className="truncate font-mono text-[12px]">{ck.name}</p>
-                  {ck.summary && <p className={`truncate text-[11px] ${ck.errored ? "text-danger" : "text-subtle"}`}>{ck.summary}</p>}
-                  <p className="truncate text-[10px] text-subtle">
-                    {ck.source}
-                    {ck.creator && ` · ${ck.creator}`}
-                  </p>
-                </div>
-                {ck.url && (
-                  <a href={ck.url} target="_blank" rel="noreferrer" className="text-subtle hover:text-fg" aria-label={`Open ${ck.name}`}>
-                    <ExternalLink className="size-3.5" />
-                  </a>
-                )}
-              </li>
-            ))}
-          </ul>
+          <div className="mt-2">
+            <ChangeChecks change={c} rows={checks} writer={false} />
+          </div>
         )}
       </section>
       {c.state !== "landed" && c.state !== "closed" && (
