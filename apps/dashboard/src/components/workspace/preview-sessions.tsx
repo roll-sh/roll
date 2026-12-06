@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { duration, type Preview, type PreviewSession, previewsApi } from "@/lib/previews-api";
 import { Label } from "./inspector";
 import { FeedbackForm } from "./preview-feedback";
+import { MakeFlow } from "./preview-flows";
 import { SessionReplay } from "./preview-replay";
 import { errorText, since } from "./previews-common";
 
@@ -68,6 +69,7 @@ export function Sessions({ preview: p }: { preview: Preview }) {
               {open === s.id && (
                 <div className="px-1.5 pb-2">
                   <SessionReplay previewId={p.id} session={s.id} onNote={(at) => setNoting({ session: s, at })} />
+                  {!s.outside && <MakeFlow projectId={p.project} from={{ preview: p.id, session: s.id }} />}
                   {noting?.session.id === s.id && (
                     <div className="mt-2">
                       <FeedbackForm key={noting.at} preview={p} feedback={{ path: s.path, selector: "", note: "", session: { id: s.id, at: noting.at } }} />

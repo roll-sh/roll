@@ -1844,7 +1844,9 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
     never production's, even for a parent it didn't branch. A link made after the move goes in
     each moved environment's folder as whoever links it; unlinking deletes its keys there first,
     as the caller (refused: it stays linked), and deleting the service deletes them at once as
-    whoever deletes it (the folder goes at the purge; refused, they wait for it). Only the names
+    whoever deletes it (the folder goes at the purge; refused, they wait for it). Either way a
+    managed key's issued credential ends at once (`retire_now`), not after the grace a rotation
+    keeps. Only the names
     roll apps wrote for the link go, never a person's key; an unlink waits (409) while a change
     request for them is open. A link roll secrets refuses stays roll apps' and the variables move
     without it (`links_refused`); deploys don't ask again until linking or a move asks. Roll apps

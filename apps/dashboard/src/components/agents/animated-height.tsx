@@ -19,6 +19,10 @@ export function AnimatedHeight({ children, className = "", closed = false, onClo
   const [state, setState] = useState<{ height: number | null; clipping: boolean }>({ height: null, clipping: false });
   const done = useRef(onClosed);
   done.current = onClosed;
+  // The height last set: a measure that finds it again sets nothing. (`measure` runs after every
+  // render; a setState there, even one that keeps the same height, asks for another render, which
+  // measures again: React's "Maximum update depth exceeded", seen on `/signin`.)
+  const shown = useRef<number | null>(null);
 
   // The transition may never report its end (nothing changed, a hidden tab, reduced motion): stop
   // clipping anyway.
@@ -36,7 +40,10 @@ export function AnimatedHeight({ children, className = "", closed = false, onClo
     // Out of the document (a list kept while its sheet is closed) it measures nothing: not a height.
     if (!el?.isConnected) return;
     const h = closed ? 0 : Math.ceil(el.scrollHeight || el.getBoundingClientRect().height);
-    setState((s) => (s.height === h ? s : { height: h, clipping: s.height !== null }));
+    if (shown.current === h) return;
+    const first = shown.current === null;
+    shown.current = h;
+    setState({ height: h, clipping: !first });
   }, [closed]);
   // Every render, before paint: what React changed is measured before it shows (measured only by
   // the observer, new content overflowed the old height for a frame, then snapped to clipped).

@@ -156,7 +156,8 @@ struct Args {
     #[arg(long, env = "ROLL_CODE_GIT_URL")]
     code_git_url: Option<String>,
     /// Where the web app serves roll code's public pages.
-    #[arg(long, env = "ROLL_WEB_URL", default_value = "http://localhost:3000")]
+    /// Unset, with `ROLL_DASHBOARD_ORIGIN` set: that origin (its first), never a request's Host.
+    #[arg(long, env = "ROLL_WEB_URL", default_value = DEFAULT_WEB_URL)]
     web_url: String,
     /// Let roll code's webhooks and review apps reach loopback and private addresses (local
     /// development only). Unset: allowed only on an open daemon (no ROLL_CODE_TOKEN).
@@ -424,10 +425,29 @@ async fn run() -> anyhow::Result<()> {
     run_with(args).await
 }
 
+/// `ROLL_WEB_URL`'s default, which only a dashboard on this machine's port 3000 answers.
+const DEFAULT_WEB_URL: &str = "http://localhost:3000";
+
+/// The dashboard's address when `ROLL_WEB_URL` is left at its default and `ROLL_DASHBOARD_ORIGIN`
+/// names where the dashboard is: its first origin. The dashboard's own setting, never a guess
+/// from a request's Host (anyone sending a request chooses that).
+fn web_url_from_dashboard(web_url: &str, web_url_set: bool, dashboard: Option<&str>) -> Option<String> {
+    if web_url_set || web_url != DEFAULT_WEB_URL {
+        return None;
+    }
+    dashboard?.split(',').map(str::trim).find(|o| !o.is_empty()).map(|o| o.trim_end_matches('/').to_string())
+}
+
 async fn run_with(mut args: Args) -> anyhow::Result<()> {
     // Port-0 listeners get their ports before anything reads the flags (the edge's Kafka move too).
     listen::reserve(&mut args)?;
     edge::configure(&mut args);
+    if let Some(web) = web_url_from_dashboard(&args.web_url, std::env::var_os("ROLL_WEB_URL").is_some_and(|v| !v.is_empty()), std::env::var("ROLL_DASHBOARD_ORIGIN").ok().as_deref()) {
+        args.web_url = web;
+    }
+    // What OAuth's metadata, passkeys, invites and sign-in mails name: said once, so a first run
+    // that never set it sees where they point.
+    info!(web_url = %args.web_url, "the dashboard's address (ROLL_WEB_URL)");
     let listeners = listen::names(&mut args);
     let mut auth = auth::Auth::new(&args)?;
     let on = args.products()?;
@@ -1408,6 +1428,17 @@ async fn shutdown_signal() {
 mod tests {
     use super::*;
     use clap::CommandFactory;
+
+    /// Without `ROLL_WEB_URL`, links follow the dashboard's own origin; a set one, or the edge's,
+    /// is kept.
+    #[test]
+    fn the_web_url_follows_the_dashboards_origin_when_unset() {
+        let web = |url: &str, set: bool, dashboard: Option<&str>| web_url_from_dashboard(url, set, dashboard);
+        assert_eq!(web(DEFAULT_WEB_URL, false, Some(" https://dash.example/ , https://b.example")).as_deref(), Some("https://dash.example"));
+        assert_eq!(web(DEFAULT_WEB_URL, false, None), None);
+        assert_eq!(web(DEFAULT_WEB_URL, true, Some("https://dash.example")), None);
+        assert_eq!(web("https://roll.example", false, Some("https://dash.example")), None);
+    }
 
     /// Every flag has a unique id (clap's own checks), and the roll code cluster flags reach
     /// roll code's config.

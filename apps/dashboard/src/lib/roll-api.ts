@@ -142,6 +142,12 @@ export function call<T>(method: string, path: string, body?: unknown, headers?: 
   return headers && method === "GET" ? fresh() : viaEarly(method, `${ROLL_API}${path}`, fresh);
 }
 
+/** A GET in the background whose refusal is only "nothing for you here": a 401 or 403 never asks
+ *  anyone to sign in (the inventory's tasks tenants, which only the operator lists). */
+export async function callQuiet<T>(path: string): Promise<T> {
+  return (await answerOnce<T>("GET", path, undefined, undefined, true, true)).data;
+}
+
 /** Start the GETs a page will make (a route's `loader`: on hover, and as its navigation starts).
  *  The page polls, so a revisit shows its last answer at once (lib/prefetch.ts). */
 export function prefetch(...paths: string[]) {
@@ -175,7 +181,9 @@ async function callOnce<T>(method: string, path: string, body?: unknown, headers
   return (await answerOnce<T>(method, path, body, headers, quiet)).data;
 }
 
-async function answerOnce<T>(method: string, path: string, body?: unknown, headers?: Record<string, string>, quiet = false): Promise<{ data: T; res: Response }> {
+/** `quiet`: a 401 doesn't ask for sign-in (a GET started early); `background` also keeps a 403
+ *  from offering more access (`callQuiet`). */
+async function answerOnce<T>(method: string, path: string, body?: unknown, headers?: Record<string, string>, quiet = false, background = false): Promise<{ data: T; res: Response }> {
   let res: Response;
   try {
     res = await reaching(fetch(
@@ -200,7 +208,7 @@ async function answerOnce<T>(method: string, path: string, body?: unknown, heade
     if (res.ok) throw new Error(`${method} ${path}: the response isn't JSON`);
   }
   if (!res.ok) {
-    noteRefusal(res.status, data);
+    if (!background) noteRefusal(res.status, data);
     throw new ApiError(data?.error ?? `${res.status} ${res.statusText}`.trim(), res.status, typeof data?.code === "string" ? data.code : undefined, data);
   }
   return { data: data as T, res };

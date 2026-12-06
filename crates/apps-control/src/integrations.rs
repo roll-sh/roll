@@ -225,9 +225,12 @@ pub trait SecretSource: Send + Sync {
     /// one change made as `who` (their grant: never the operator for them), so it's audited as
     /// theirs and approved wherever a protected environment or a folder policy asks (then a change
     /// request is opened as them, [`FolderWrite::Requested`]). An error says why in words that
-    /// hold no value.
+    /// hold no value. `retire_now`: the deleted keys' issued credentials (a link's managed keys)
+    /// end at once, a previous version still in its grace too, unless a key that stays holds them
+    /// (an unlink, a deleted service, a prefix's old names); never for a rotation, whose grace
+    /// is for what still runs.
     #[allow(clippy::too_many_arguments)]
-    async fn write_folder(&self, _who: Asker<'_>, _project: &str, _env: &str, _service: &str, _set: Vec<FolderVar>, _unset: Vec<String>, _message: &str) -> anyhow::Result<FolderWrite> {
+    async fn write_folder(&self, _who: Asker<'_>, _project: &str, _env: &str, _service: &str, _set: Vec<FolderVar>, _unset: Vec<String>, _retire_now: bool, _message: &str) -> anyhow::Result<FolderWrite> {
         anyhow::bail!("roll secrets isn't on this node")
     }
 

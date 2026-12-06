@@ -2510,6 +2510,13 @@ static ROWS: &[Row] = &[
     // A deploy hook's answer is its secret URL (shown once), as the bypass's is.
     row("POST", "/v1/previews/projects/{project}/hooks", "previews", REVEAL, one(&["project"], "project")),
     row("DELETE", "/v1/previews/projects/{project}/hooks/{hook}", "previews", ADMIN, one(&["project"], "project")),
+    // A project's flows (docs/previews.md, "Flows"): read with its previews; made, edited and
+    // deleted by whoever manages its previews' rules, as the rules are (a developer writes
+    // previews but never decides what every later push replays).
+    row("GET", "/v1/previews/projects/{project}/flows", "previews", R, one(&["project"], "project")),
+    row("POST", "/v1/previews/projects/{project}/flows", "previews", ADMIN, one(&["project"], "project")),
+    row("PUT", "/v1/previews/projects/{project}/flows/{flow}", "previews", ADMIN, one(&["project"], "project")),
+    row("DELETE", "/v1/previews/projects/{project}/flows/{flow}", "previews", ADMIN, one(&["project"], "project")),
     row("GET", "/v1/previews/{id}", "previews", R, one(PG, "preview")).env(EnvFrom::Fixed("preview")).reveals(PREVIEW),
     row("DELETE", "/v1/previews/{id}", "previews", D, one(PG, "preview")).env(EnvFrom::Fixed("preview")).reveals(PREVIEW),
     row("*", "/v1/previews/{id}/", "previews", M, one(PG, "preview")).env(EnvFrom::Fixed("preview")),
@@ -2785,6 +2792,19 @@ mod tests {
     }
 
     /// Exact rows beat prefixes, the longest prefix wins, and a body decides SQL, Redis and CQL.
+    #[test]
+    fn flow_routes_are_the_project_admins() {
+        let action = |m: &str, route: &str, path: &str| find(m, route, path).map(|f| f.row.action(m, &f.params.unwrap_or_default(), None));
+        assert_eq!(action("GET", "/v1/previews/projects/{project}/flows", "/v1/previews/projects/prj_a/flows"), Some(Action::Read), "read with the project's previews");
+        for (m, route, path) in [
+            ("POST", "/v1/previews/projects/{project}/flows", "/v1/previews/projects/prj_a/flows"),
+            ("PUT", "/v1/previews/projects/{project}/flows/{flow}", "/v1/previews/projects/prj_a/flows/pvf_1"),
+            ("DELETE", "/v1/previews/projects/{project}/flows/{flow}", "/v1/previews/projects/prj_a/flows/pvf_1"),
+        ] {
+            assert_eq!(action(m, route, path), Some(Action::Admin), "{m} {route}: a developer writes previews, never what every push replays");
+        }
+    }
+
     #[test]
     fn rows_and_bodies() {
         let action = |m: &str, route: &str, path: &str| find(m, route, path).map(|f| f.row.action(m, &f.params.unwrap_or_default(), None));

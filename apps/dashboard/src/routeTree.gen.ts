@@ -21,6 +21,7 @@ import { Route as DashboardClientErrorsRouteImport } from './routes/dashboard/cl
 import { Route as DashboardDatabasesRouteImport } from './routes/dashboard/databases'
 import { Route as DashboardDeployRouteImport } from './routes/dashboard/deploy'
 import { Route as DashboardInvitesRouteImport } from './routes/dashboard/invites'
+import { Route as DashboardPeopleRouteImport } from './routes/dashboard/people'
 import { Route as DashboardStreamsRouteImport } from './routes/dashboard/streams'
 import { Route as DashboardTasksRouteImport } from './routes/dashboard/tasks'
 import { Route as DashboardTestersRouteImport } from './routes/dashboard/testers'
@@ -149,6 +150,11 @@ const DashboardDeployRoute = DashboardDeployRouteImport.update({
 const DashboardInvitesRoute = DashboardInvitesRouteImport.update({
   id: '/dashboard/invites',
   path: '/dashboard/invites',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const DashboardPeopleRoute = DashboardPeopleRouteImport.update({
+  id: '/dashboard/people',
+  path: '/dashboard/people',
   getParentRoute: () => rootRouteImport,
 } as any)
 const DashboardStreamsRoute = DashboardStreamsRouteImport.update({
@@ -524,6 +530,7 @@ export interface FileRoutesByFullPath {
   '/dashboard/databases': typeof DashboardDatabasesRoute
   '/dashboard/deploy': typeof DashboardDeployRoute
   '/dashboard/invites': typeof DashboardInvitesRoute
+  '/dashboard/people': typeof DashboardPeopleRoute
   '/dashboard/streams': typeof DashboardStreamsRoute
   '/dashboard/tasks': typeof DashboardTasksRoute
   '/dashboard/testers': typeof DashboardTestersRoute
@@ -606,6 +613,7 @@ export interface FileRoutesByTo {
   '/dashboard/databases': typeof DashboardDatabasesRoute
   '/dashboard/deploy': typeof DashboardDeployRoute
   '/dashboard/invites': typeof DashboardInvitesRoute
+  '/dashboard/people': typeof DashboardPeopleRoute
   '/dashboard/streams': typeof DashboardStreamsRoute
   '/dashboard/tasks': typeof DashboardTasksRoute
   '/dashboard/testers': typeof DashboardTestersRoute
@@ -690,6 +698,7 @@ export interface FileRoutesById {
   '/dashboard/databases': typeof DashboardDatabasesRoute
   '/dashboard/deploy': typeof DashboardDeployRoute
   '/dashboard/invites': typeof DashboardInvitesRoute
+  '/dashboard/people': typeof DashboardPeopleRoute
   '/dashboard/streams': typeof DashboardStreamsRoute
   '/dashboard/tasks': typeof DashboardTasksRoute
   '/dashboard/testers': typeof DashboardTestersRoute
@@ -775,6 +784,7 @@ export interface FileRouteTypes {
     | '/dashboard/databases'
     | '/dashboard/deploy'
     | '/dashboard/invites'
+    | '/dashboard/people'
     | '/dashboard/streams'
     | '/dashboard/tasks'
     | '/dashboard/testers'
@@ -857,6 +867,7 @@ export interface FileRouteTypes {
     | '/dashboard/databases'
     | '/dashboard/deploy'
     | '/dashboard/invites'
+    | '/dashboard/people'
     | '/dashboard/streams'
     | '/dashboard/tasks'
     | '/dashboard/testers'
@@ -940,6 +951,7 @@ export interface FileRouteTypes {
     | '/dashboard/databases'
     | '/dashboard/deploy'
     | '/dashboard/invites'
+    | '/dashboard/people'
     | '/dashboard/streams'
     | '/dashboard/tasks'
     | '/dashboard/testers'
@@ -1024,6 +1036,7 @@ export interface RootRouteChildren {
   DashboardDatabasesRoute: typeof DashboardDatabasesRoute
   DashboardDeployRoute: typeof DashboardDeployRoute
   DashboardInvitesRoute: typeof DashboardInvitesRoute
+  DashboardPeopleRoute: typeof DashboardPeopleRoute
   DashboardStreamsRoute: typeof DashboardStreamsRoute
   DashboardTasksRoute: typeof DashboardTasksRoute
   DashboardTestersRoute: typeof DashboardTestersRoute
@@ -1165,6 +1178,13 @@ declare module '@tanstack/react-router' {
       path: '/dashboard/invites'
       fullPath: '/dashboard/invites'
       preLoaderRoute: typeof DashboardInvitesRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/dashboard/people': {
+      id: '/dashboard/people'
+      path: '/dashboard/people'
+      fullPath: '/dashboard/people'
+      preLoaderRoute: typeof DashboardPeopleRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/dashboard/streams': {
@@ -1715,6 +1735,7 @@ const rootRouteChildren: RootRouteChildren = {
   DashboardDatabasesRoute: DashboardDatabasesRoute,
   DashboardDeployRoute: DashboardDeployRoute,
   DashboardInvitesRoute: DashboardInvitesRoute,
+  DashboardPeopleRoute: DashboardPeopleRoute,
   DashboardStreamsRoute: DashboardStreamsRoute,
   DashboardTasksRoute: DashboardTasksRoute,
   DashboardTestersRoute: DashboardTestersRoute,

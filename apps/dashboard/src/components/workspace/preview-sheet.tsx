@@ -1744,7 +1744,7 @@ function NoteThread({ previewId, change, review, where, onDone }: { previewId: s
         </figure>
       )}
       {requests.length > 0 && <NoteRequests previewId={previewId} requests={requests} />}
-      {recorded && <NoteReplay previewId={previewId} note={review} />}
+      {recorded && <NoteReplay previewId={previewId} note={review} projectId={where.project} />}
       {replies.map((r) => (
         <div key={r.id} className="mt-1.5 border-l border-line-2 pl-2">
           <p className="text-subtle">{r.by}</p>

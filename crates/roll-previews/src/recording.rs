@@ -84,6 +84,36 @@ pub struct Recording {
     pictures: Vec<String>,
 }
 
+/// The keys a recording names for a flow to press (`{k: "key"}`).
+pub const FLOW_KEYS: [&str; 3] = ["Enter", "Escape", "Tab"];
+
+/// A stable selector as the recorder names an element (`recorder.js`'s `selectorOf`), and the only
+/// kind a recording keeps: 200 bytes at most, 1 to 8 steps joined by ` > `, each `#id`,
+/// `[data-testid="…"]`, `[data-test="…"]`, `tag[name="…"]`, `tag` or `tag:nth-of-type(n)`. No
+/// other attribute, so it carries nothing of what a person typed, only the page's own markup.
+pub fn selector_ok(sel: &str) -> bool {
+    let ident = |s: &str, first_alpha: bool| !s.is_empty() && s.len() <= 80 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') && (!first_alpha || s.as_bytes()[0].is_ascii_alphabetic());
+    let quoted = |s: &str| s.strip_prefix('"').and_then(|s| s.strip_suffix('"')).is_some_and(|v| !v.is_empty() && v.len() <= 80 && v.bytes().all(|b| (b' '..=b'~').contains(&b) && b != b'"' && b != b'\\'));
+    let tag = |s: &str| !s.is_empty() && s.len() <= 40 && s.as_bytes()[0].is_ascii_lowercase() && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    let step = |p: &str| {
+        if let Some(id) = p.strip_prefix('#') {
+            return ident(id, true);
+        }
+        if let Some(rest) = p.strip_prefix("[data-testid=").or_else(|| p.strip_prefix("[data-test=")) {
+            return rest.strip_suffix(']').is_some_and(quoted);
+        }
+        if let Some((t, rest)) = p.split_once("[name=") {
+            return tag(t) && rest.strip_suffix(']').is_some_and(quoted);
+        }
+        match p.split_once(":nth-of-type(") {
+            Some((t, n)) => tag(t) && n.strip_suffix(')').filter(|d| !d.starts_with('0')).and_then(|d| d.parse::<u32>().ok()).is_some_and(|n| (1..=10_000).contains(&n)),
+            None => tag(p),
+        }
+    };
+    let steps: Vec<&str> = sel.split(" > ").collect();
+    !sel.is_empty() && sel.len() <= 200 && steps.len() <= 8 && steps.iter().all(|p| step(p))
+}
+
 /// A kept recording's pictures, read without the rest of it.
 #[derive(Deserialize)]
 pub struct Pictures {
@@ -113,7 +143,24 @@ enum Event {
     /// An element scrolled (`id` 0: the window).
     Scroll { t: u64, id: u32, x: i32, y: i32 },
     Move { t: u64, x: i32, y: i32 },
-    Click { t: u64, x: i32, y: i32 },
+    /// A click; `sel`: the clicked element's stable selector, when the recorder could name it
+    /// ([`selector_ok`]), what a flow replays.
+    Click {
+        t: u64,
+        x: i32,
+        y: i32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sel: Option<String>,
+    },
+    /// Typing into the field `sel` names: never what was typed. `pw`: a password field.
+    Input {
+        t: u64,
+        sel: String,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        pw: u32,
+    },
+    /// A key a flow replays (`FLOW_KEYS`) on the element `sel` names.
+    Key { t: u64, sel: String, key: String },
     Size { t: u64, w: u32, h: u32 },
     /// What canvas `id` draws, from then on: a small `data:` picture of it.
     Canvas { t: u64, id: u32, d: String },
@@ -577,7 +624,18 @@ pub fn clean(bytes: &[u8], origin: Option<&str>) -> Result<String, String> {
                     picture_bytes += d.len();
                 }
             }
-            Event::Scroll { .. } | Event::Move { .. } | Event::Click { .. } | Event::Size { .. } => {}
+            // A selector only in roll's grammar: anything else names nothing.
+            Event::Click { sel, .. } => {
+                if sel.as_deref().is_some_and(|s| !selector_ok(s)) {
+                    *sel = None;
+                }
+            }
+            Event::Input { sel, pw, .. } => {
+                *keep = selector_ok(sel);
+                *pw = (*pw != 0) as u32;
+            }
+            Event::Key { sel, key, .. } => *keep = selector_ok(sel) && FLOW_KEYS.contains(&key.as_str()),
+            Event::Scroll { .. } | Event::Move { .. } | Event::Size { .. } => {}
         }
     }
     let mut keep = keep.into_iter();

@@ -2152,7 +2152,7 @@ impl Apps {
                 continue;
             }
             let log = self.logs.sink(format!("env:{id}/{}", env.name), crate::logs::Stream::System);
-            match self.deps.secrets.write_folder(who, &svc.project, &env.name, id, Vec::new(), gone.clone(), &format!("{}'s links, deleted with the service", svc.name)).await {
+            match self.deps.secrets.write_folder(who, &svc.project, &env.name, id, Vec::new(), gone.clone(), true, &format!("{}'s links, deleted with the service", svc.name)).await {
                 // A count, never names: they were listed as roll apps, and the log's readers may
                 // not read the environment in roll secrets.
                 Ok(integrations::FolderWrite::Applied { .. }) => {
@@ -4981,7 +4981,7 @@ impl Apps {
         } else {
             let with_links: Vec<integrations::FolderVar> = set.iter().cloned().chain(plans.iter().flat_map(|p| p.write.clone())).collect();
             let stale: Vec<String> = plans.iter().flat_map(|p| p.stale.clone()).collect();
-            self.deps.secrets.write_folder(who, &svc.project, env, &svc.id, with_links, stale, &message).await
+            self.deps.secrets.write_folder(who, &svc.project, env, &svc.id, with_links, stale, true, &message).await
         };
         // Refused with its links (the caller may not link a resource, one isn't on the project's
         // canvas…): the variables again without them, and the links stay roll apps', said why.
@@ -4997,7 +4997,7 @@ impl Apps {
             self.record_links(&svc, env, &plans, Err(caller.as_str())).await?;
             log.line(format!("links: they stay roll apps': roll secrets refused putting them in {folder} ({why})"));
             link_names.clear();
-            wrote = if set.is_empty() { Ok(FolderWrite::Applied { seq: 0 }) } else { self.deps.secrets.write_folder(who, &svc.project, env, &svc.id, set, Vec::new(), &message).await };
+            wrote = if set.is_empty() { Ok(FolderWrite::Applied { seq: 0 }) } else { self.deps.secrets.write_folder(who, &svc.project, env, &svc.id, set, Vec::new(), false, &message).await };
         }
         let mut answer = match wrote {
             Ok(FolderWrite::Applied { seq }) => {
@@ -5167,7 +5167,7 @@ impl Apps {
                     return Err(Error::BadRequest(format!("{env}'s variables live in roll secrets' {folder}: set them as a person or token who may write there")));
                 };
                 let vars = to_folder.iter().map(|k| integrations::FolderVar { name: k.clone(), value: set[k].clone(), sensitive: seal.contains(k), link: None }).collect();
-                match self.deps.secrets.write_folder(who, &svc_row.project, env, service, vars, unset_folder.clone(), &format!("{}'s variables, set through roll apps", svc_row.name)).await {
+                match self.deps.secrets.write_folder(who, &svc_row.project, env, service, vars, unset_folder.clone(), false, &format!("{}'s variables, set through roll apps", svc_row.name)).await {
                     Ok(integrations::FolderWrite::Applied { .. }) => {}
                     Ok(integrations::FolderWrite::Requested { id }) => request = Some(id),
                     Err(e) => return Err(Error::Forbidden(format!("{folder} in roll secrets: {e:#}"))),
@@ -5600,7 +5600,7 @@ impl Apps {
         let unset: Vec<String> = plans.iter().flat_map(|p| p.stale.clone()).collect();
         let names: Vec<String> = set.iter().map(|k| k.name.clone()).collect();
         let folder = crate::model::service_folder(&svc.id);
-        let wrote = self.deps.secrets.write_folder(who, &svc.project, &env.name, &svc.id, set, unset.clone(), &format!("{}'s links, moved in from roll apps", svc.name)).await;
+        let wrote = self.deps.secrets.write_folder(who, &svc.project, &env.name, &svc.id, set, unset.clone(), true, &format!("{}'s links, moved in from roll apps", svc.name)).await;
         let answer = match &wrote {
             Ok(w @ FolderWrite::Applied { seq }) => {
                 let entry = Audit::service("variables.moved", &svc.id, &env.name, by, json!({ "folder": folder, "links": names, "unlinked": unset.len(), "seq": seq }));
@@ -5673,7 +5673,7 @@ impl Apps {
             let gone: Vec<String> = rec.names.iter().filter(|n| listed.iter().any(|k| k.name == **n && k.link_key_of(kind, r#ref))).cloned().collect();
             let log = self.logs.sink(format!("env:{}/{}", svc.id, env.name), crate::logs::Stream::System);
             if !gone.is_empty() {
-                match self.deps.secrets.write_folder(who, &svc.project, &env.name, &svc.id, Vec::new(), gone.clone(), &format!("{}'s {} {ref} link, unlinked through roll apps", svc.name, kind.as_str())).await {
+                match self.deps.secrets.write_folder(who, &svc.project, &env.name, &svc.id, Vec::new(), gone.clone(), true, &format!("{}'s {} {ref} link, unlinked through roll apps", svc.name, kind.as_str())).await {
                     // Counts, never names: they were listed as roll apps, and the log's and audit's
                     // readers may not read the environment in roll secrets.
                     Ok(FolderWrite::Applied { .. }) => log.line(format!("links: {} {ref}'s {} key(s) deleted from {folder} (unlinked)", kind.as_str(), gone.len())),
