@@ -1057,6 +1057,8 @@ async fn cancel_stops_a_run_and_frees_its_room_and_rerun_runs_it() {
 async fn usage_is_the_runs_cost_plus_the_markup_and_what_didnt_run_is_free() {
     let toml = format!("{TOML}[checks.docs]\nimage = \"busybox\"\nrun = \"true\"\npaths = [\"docs/**\"]\n");
     let a = app(false, &toml).await;
+    // `docs/**` names something on main, so a change that doesn't touch it skips `docs`.
+    a.land(json!({ "docs/readme": { "content": "d" } })).await;
     let iso = Arc::new(FakeIsolation::default());
     *iso.took.lock() = Duration::from_millis(300);
     // AWS Fargate's x86 on-demand rates in us-east-1, written as an operator would.
