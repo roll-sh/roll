@@ -1932,11 +1932,19 @@ impl Secrets {
         })?;
         let message = r.message.unwrap_or_else(|| format!("rolled back to #{target}"));
         names::message(&message)?;
-        let mut res = self.commit(project, slug, items, Via::Rollback, &message, None, r.bypass, caller)?;
+        // A bypass that skips a gate is audited in the change's own transaction (as applying a
+        // request without approval is): both or neither.
+        let paths: Vec<String> = items.iter().flat_map(Item::paths).map(String::from).collect();
+        let bypassed = |c: &Conn<'_>, env: &EnvRow, _: &Change, now: i64| -> Result<()> {
+            let Some(why) = &reason else { return Ok(()) };
+            let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+            if env.needs_request() || !crate::folder_policy::covering(c, &env.id, &paths)?.is_empty() {
+                audit::record(c, self.keys()?, project, caller, "approval.bypass", Some(slug), None, &[], &format!("rolled back to #{target} without approval: {why}"), now)?;
+            }
+            Ok(())
+        };
+        let mut res = self.commit_then(project, slug, items, &[], Via::Rollback, &message, None, r.bypass, caller, &bypassed)?;
         res.warnings.extend(purged.iter().map(|k| format!("{k}'s value at #{target} was purged: it stays as it is now")));
-        if let Some(why) = reason {
-            self.audit_now(project, caller, "approval.bypass", Some(slug), None, &[], &format!("rolled back to #{target} without approval: {why}"));
-        }
         Ok(res)
     }
 

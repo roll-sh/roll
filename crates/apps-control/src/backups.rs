@@ -84,8 +84,8 @@ impl Apps {
         Ok(Backup { id: at.to_string(), at, size })
     }
 
-    /// A template's consistent copy written beside its files before they're backed up (MySQL's
-    /// dump: files copied while mysqld writes can disagree), from a running instance. One that
+    /// A template's consistent copy written beside its files before they're backed up (MySQL's and MongoDB's
+    /// dumps: files copied while the server writes can disagree), from a running instance. One that
     /// fails is said in the environment's log, and the files are backed up all the same.
     async fn dump_before_backup(self: &Arc<Self>, service: &str, env: &str) {
         let sid = service.to_string();

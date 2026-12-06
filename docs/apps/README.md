@@ -1702,7 +1702,8 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
   port), checked to be the same project each time, and the links to a deleted service go with
   it. The canvas draws them like a database's. A scoped token needs `reveal` on the linked
   service, as on any linked resource. A service made from the MySQL template gives
-  `DATABASE_URL` and `MYSQL_*` instead, with no prefix unless one is asked for ("MySQL").
+  `DATABASE_URL` and `MYSQL_*` instead, and one made from the MongoDB template `MONGODB_URL` and
+  `MONGODB_*`, with no prefix unless one is asked for ("MySQL", "MongoDB").
 - **Credentials per link**: a kind whose product can make a credential per consumer does so
   once, when the link is made (`Resources::link`: a roll search API key, a native user for
   OpenSearch), instead of the resource's own password. Its variables are kept sealed with the
@@ -1831,7 +1832,7 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
     project's audit log) say which and why, in roll secrets' words (names, never a value).
     `rolld/tests/secrets.rs::each_service_reads_its_own_folder_and_its_variables_move_there_as_the_caller`.
   - **Read by other services**: a link to a template's database (MySQL's `DATABASE_URL` from its
-    `MYSQL_*`) and another service's `${{ <this>.NAME }}` read this service's own variables as its
+    `MYSQL_*`, MongoDB's `MONGODB_URL` from its `MONGO_INITDB_*`) and another service's `${{ <this>.NAME }}` read this service's own variables as its
     deploy reads them: its folder (resolved as this service, audited as it), then roll apps' own
     rows over it (`Apps::own_values`), never the environment's root or a closed environment's key
     bound to hosts, and never the service's link keys. A folder's `sensitive` key read by a reference seals the reference.
@@ -3072,9 +3073,11 @@ kind = "redis"
 kind = "bucket"            # postgres, redis, bucket, stream, nosql or search
 ```
 
-An app may be `template = "mysql"` in place of a source (`[apps.db]`, "MySQL" below): its image,
-run settings and sealed passwords are filled in when it's made, and an app that links it gets
-`DATABASE_URL` and `MYSQL_*`. `[databases]` declares what a service links by name: Postgres and Redis give their URLs, a
+An app may be `template = "mysql"` or `template = "mongodb"` in place of a source (`[apps.db]`,
+"MySQL" and "MongoDB" below): its image, run settings and sealed passwords are filled in when it's
+made, and an app that links it gets `DATABASE_URL` and `MYSQL_*`, or `MONGODB_URL` and
+`MONGODB_*`. A Compose file's `mongo` container comes in as `template = "mongodb"`, linked from
+what depends on it. `[databases]` declares what a service links by name: Postgres and Redis give their URLs, a
 bucket and a stream credentials of their own, a NoSQL database its login. A link may also name
 another app of the file, for its private and public URLs (Render's `fromService`); those are
 made after every app is, so the order doesn't matter, and a name can't be both an app and a
@@ -3118,7 +3121,8 @@ Metabase's health. That run is why Metabase stays up too: its JVM took minutes t
 after a sleep, and its heap now has three quarters of its memory (`JAVA_OPTS`). Plausible isn't one yet: its
 Elixir driver takes no `options` parameter from a URL, which a local endpoint needs. MySQL is in
 the gallery too (`mysql.toml`, a template service: "MySQL"), which is what Ghost and WordPress
-run on (that section has WordPress's file). Their variables point
+run on (that section has WordPress's file), and so is MongoDB (`mongodb.toml`: "MongoDB"), which
+Payload runs on. Their variables point
 at what roll gives them (`${{ DATABASE_URL }}`, `${{ ROLL_PUBLIC_URL }}`). They're offered on an
 empty project's canvas and in New service's "A template or a file", and listed at `/app/deploy`.
 `/app/deploy?template=umami` makes a new project from one, and `&project=<id>` applies it to
@@ -3423,8 +3427,9 @@ value:
   sleep when idle) unless it sleeps when idle there;
 - a database is a service whose image is a database's own (`imports::railway_database`: an exact
   list, so `postgrest` or an exporter isn't one). A Postgres or Redis service that a variable
-  reads is a roll database with its name, linked from each service that reads it; one nothing
-  reads, and a MySQL or MongoDB service, is a note. A database service's own variables are never
+  reads is a roll database with its name, linked from each service that reads it, and so is a
+  MongoDB service, as an app of the `mongodb` template ("MongoDB"); one nothing reads, and a MySQL
+  service, is a note. A database service's own variables are never
   asked for;
 - each custom domain is a note with its `roll domains add <host> -s <service>`; a `railway.app`
   domain is a note that the name doesn't move;
@@ -3444,13 +3449,15 @@ of a value reaches the mapping):
   (`DATABASE_URL=${{ Postgres.DATABASE_URL }}`) is left out: the link sets it;
 - a reference roll has a counterpart for is written as roll's and the variable is kept
   (`RailwayImported::rewrites`): a database's variable under another name is `${{ DATABASE_URL }}`
-  (or `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `REDIS_URL`), which reads the
+  (or `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `REDIS_URL`; a MongoDB service's
+  `MONGO_URL`, `MONGOHOST`, `MONGOPORT`, `MONGOUSER` and `MONGOPASSWORD` are `MONGODB_URL` and its
+  parts), which reads the
   link's variable; another service's variable or `PORT` keeps its shape with the service's name
   here, and its `RAILWAY_PRIVATE_DOMAIN` is `ROLL_PRIVATE_HOST`; one of Railway's own with a
   `ROLL_*` of the same meaning (`imports::RAILWAY_OWN`) is that;
 - a reference roll has nothing for leaves the variable out with a note that says what to set: a
   database's public URL, a Redis service's parts, a public domain (a hostname where
-  `ROLL_PUBLIC_URL` is a URL), a MySQL or MongoDB service, a service the environment doesn't
+  `ROLL_PUBLIC_URL` is a URL), a MySQL service, a service the environment doesn't
   have, a service that links two databases of a kind (their variables take a prefix), and
   anything that isn't `name` or `service.name`;
 - a value with no reference that holds a database service's private host
@@ -6883,6 +6890,66 @@ starts it for real: a linked worker's query through the link's variables, and a 
 Measured on ai-server (2026-12-04, load around 50, the image already pulled): live 11.4 s after
 it was made (the first start initializes the data directory), and the worker's query answered at
 12.9 s.
+
+## MongoDB
+
+MongoDB is a **template** too, made and linked as MySQL is ("MySQL"; Railway's MongoDB template,
+Render's private services). Payload, Strapi on Mongo and older Node stacks run on it. Make one:
+
+- `roll apps create db -p shop --template mongodb`
+- in roll.toml, `[apps.db]` with `template = "mongodb"`. A Compose file's `mongo` container and a
+  Railway project's MongoDB service import as one ("A project in one file", "From another
+  platform"), linked from the services that read it. The data doesn't move: use `mongodump` and
+  `mongorestore`.
+- in the dashboard, "MongoDB" in the template gallery (`/app/deploy?template=mongodb`, and among
+  the databases in the Add list)
+
+`POST …/services {template: "mongodb"}` is what all three send. The service gets:
+
+- **Its image:** `mongo:8`, pinned by its index's digest (`apps_build::templates::MONGODB_IMAGE`).
+- **Its network:** a TCP service on 27017 that's never public, at `db.<env>.internal:27017` on the
+  project's network only. `run.public: true` is a 400, at creation and in Settings. `roll apps
+  proxy -s db` reaches it from your machine.
+- **Its credentials:** `MONGO_INITDB_ROOT_USERNAME` is `root` and `MONGO_INITDB_ROOT_PASSWORD` is
+  32 random characters, made when the service is; `MONGO_INITDB_DATABASE` is `app`. All three are
+  sealed service variables that go to the instance as environment values, never on a command
+  line. The image makes the root user in `admin` on its first start.
+- **Its size, uptime and volume:** as MySQL's: 1 CPU and 1 GiB, one instance that stays up, a
+  300 s health timeout and 60 s to shut down, and 10 GB at `/data/db`, one writer.
+
+**The link.** `roll apps link service db -s web` (or `links = ["db"]`) gives `web`:
+
+- `MONGODB_URL=mongodb://root:<password>@db.production.internal:27017/app?authSource=admin` (each
+  part percent-encoded; the user is authenticated against `admin`, where the image made it)
+- `MONGODB_HOST`, `MONGODB_PORT`, `MONGODB_USER`, `MONGODB_PASSWORD` and `MONGODB_DATABASE`
+
+It reads `db`'s variables in the same environment at each deploy, from its roll secrets folder
+once they've moved there, as MySQL's link does. Payload takes `DATABASE_URI = "${{ MONGODB_URL }}"`.
+
+**Changing the password.** The image applies `MONGO_INITDB_*` only to an empty data directory:
+change it in MongoDB first (`db.getSiblingDB("admin").changeUserPassword("root", "…")` through
+`roll apps shell -s db`), then set `MONGO_INITDB_ROOT_PASSWORD` on `db` to the same value and
+redeploy the apps that link it.
+
+**Backups and restore.** The volume is backed up daily, the newest seven kept ("Volume backups").
+Before each backup, roll runs `mongodump --archive` of every database in the running instance into
+`/data/db/roll-dump.archive`, so each backup holds both the files and a consistent dump. The
+password goes to mongodump's prompt through a pipe from the instance's environment (the shell's
+own `printf`), never a command line. The environment's log says whether the dump worked.
+
+`roll apps backups -s db --restore <id>` puts the files back, and mongod starts on them as after a
+crash. If a collection reads wrong, load the dump from `roll apps shell -s db`:
+`printf '%s\n' "$MONGO_INITDB_ROOT_PASSWORD" | mongorestore -u root --authenticationDatabase admin --drop --archive=/data/db/roll-dump.archive`.
+
+**Limits:** MySQL's ("MySQL"): one instance with no replica set (so no change streams or
+transactions across documents), no point-in-time recovery, upgrades and users the app's, and one
+node.
+
+Tests: `api.rs::the_mongodb_template_makes_a_private_database_a_link_reaches` (fake runtime)
+covers the service, its sealed password, the refusal, the link, and the link after the variables
+move into the folder. `docker.rs::the_mongodb_template_answers_a_linked_service_on_docker`
+(`pnpm test:apps --docker`) starts it for real: a linked worker's insert and read through
+`MONGODB_URL`, and a backup's dump.
 
 ## Log drains
 

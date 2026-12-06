@@ -125,6 +125,7 @@ PUT /v1/code/owners/{owner}/billing
 GET /v1/code/owners/{owner}/hosts
 POST /v1/code/owners/{owner}/hosts
 DELETE /v1/code/owners/{owner}/hosts/{id}
+PUT /v1/code/owners/{owner}/hosts/{id}
 GET /v1/code/owners/{owner}/hosts/{id}/repos
 GET /v1/code/owners/{owner}/review-apps
 POST /v1/code/owners/{owner}/review-apps

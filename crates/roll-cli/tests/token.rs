@@ -474,3 +474,36 @@ async fn simulating_a_policy_file_adds_to_its_lists_unless_replace() {
     let text = roll(&api, "", &["access", "simulate", "--policy", file, "--replace", "--days", "1"]);
     assert!(String::from_utf8_lossy(&text.stdout).contains("replace the policy's"), "{text:?}");
 }
+
+/// `roll access` is one home for access (docs/permissions.md, "One CLI home"): `who-can`,
+/// `policy`, `audit` and `sinks` answer there as under their old names (`roll token …`,
+/// `roll mcp …`), with the same flags, and only the new names are in help.
+#[tokio::test(flavor = "multi_thread")]
+async fn roll_access_answers_as_the_old_names_do() {
+    let (api, _dir, access) = serve_access().await;
+    json_of(&roll(&api, "", &["--json", "token", "create", "agent", "--product", "postgres", "--allow", "read", "--expires", "7d"]));
+    for _ in 0..50 {
+        if !access.store.audit_log(&Default::default()).unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(access.store.flush_audit(std::time::Duration::from_secs(5)));
+    for (old, new) in [
+        (vec!["token", "who-can", "postgres", "prj_a", "read"], vec!["access", "who-can", "postgres", "prj_a", "read"]),
+        (vec!["token", "policy"], vec!["access", "policy"]),
+        (vec!["mcp", "audit", "--source", "access", "--limit", "5"], vec!["access", "audit", "--source", "access", "--limit", "5"]),
+        (vec!["mcp", "sinks"], vec!["access", "sinks"]),
+    ] {
+        let was = json_of(&roll(&api, "", &[&["--json"], old.as_slice()].concat()));
+        let is = json_of(&roll(&api, "", &[&["--json"], new.as_slice()].concat()));
+        assert_eq!(was, is, "{old:?} and {new:?}");
+    }
+    // A change through the new name is the one the old name reads.
+    json_of(&roll(&api, "", &["--json", "access", "policy", "--max-days", "30"]));
+    assert_eq!(json_of(&roll(&api, "", &["--json", "token", "policy"]))["max_days"], 30);
+    let help = |args: &[&str]| String::from_utf8(roll(&api, "", args).stdout).unwrap();
+    let access_help = help(&["access", "--help"]);
+    assert!(["who-can", "policy", "audit", "sinks", "simulate"].iter().all(|c| access_help.contains(&format!("  {c} "))), "{access_help}");
+    assert!(!help(&["token", "--help"]).contains("who-can") && !help(&["mcp", "--help"]).contains("  sinks "), "the old names are hidden");
+}

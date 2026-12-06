@@ -15,7 +15,8 @@ API, once, in front of every route, so no surface can do more than another.
   Each token has a page, `/app/access/tokens/<id>`: what it may do in words (resources by
   name), what approvals allow it for a while and until when, the approvals it asked for, its recent
   requests, and edit, rotate and revoke.
-- CLI: `roll token …` and `roll mcp …`.
+- CLI: `roll access …` (one home: [One CLI home](#one-cli-home)), `roll token …` and `roll mcp …`.
+- Guides: [access/](access/README.md) (getting started, steps only; this page has the rules).
 - Tests: `crates/roll-access/tests/access.rs` (scoped tokens, ask, tokens making tokens, OAuth end
   to end), `crates/roll-mcp/tests/mcp.rs`, and `crates/rolld/tests/auth.rs` (every route a real
   daemon serves is classified, and a full token works where the operator's does).
@@ -205,7 +206,7 @@ Decided (2026-12-03, the safest of each; docs/mcp.md has them too):
 - **Binding is offered, not required.** A client that sends a proof gets bound tokens; one that
   doesn't gets bearer tokens exactly as before. Why: most MCP clients don't send proofs yet, and
   refusing them would cut them off. A deployment policy that requires DPoP is a later item
-  (docs/mcp.md, "Next").
+  (docs/mcp-next.md).
 - **Once bound, always bound.** A bound token never works as a bearer token, its refresh keeps the
   binding, and nothing turns it back. Why: a fallback is exactly what a thief with a copy would use.
   (A bearer child for git is a new token, asked for with the key.)
@@ -1540,8 +1541,10 @@ type Approval = {
   secrets' change-request review, an environment's protection and approvers, a folder's policy) is
   decided only from a person's signed-in session. roll secrets asks the same of applying or rolling
   back without approval (`bypass`, a body field, so it decides it itself), and of a restore that
-  sets protection, folder policies or break-glass, a break-glass list and an environment's rename,
-  in the functions that make each change, so every path to one asks it. Every token
+  sets protection, folder policies or break-glass, a break-glass list, an environment's rename,
+  a protected folder's imports (the route's row can't tell a protected folder from any other, so
+  the product decides) and reopening someone else's rejected change request, in the functions
+  that make each change, so every path to one asks it. Every token
   (their own, `roll login`'s `rlo_…`, an agent's, a workload's) gets 403 `needs_session` with the
   dashboard page to do it in (`url`, which `roll` prints); the operator's token is unchanged. A call
   through roll's MCP server is refused too, even on the person's own session: an agent would be
@@ -1669,7 +1672,7 @@ page's "Once ▾", `roll mcp approve --remember 1h`):
 
 What matters most can need more than one approver, and named ones, as Teleport's access requests,
 Vault's control groups, Infisical's approval policies and GitHub's required reviewers do. The
-policy's `approval_rules` (`PUT /v1/access/policy`, `roll token policy --approval-rule
+policy's `approval_rules` (`PUT /v1/access/policy`, `roll access policy --approval-rule
 secrets:reveal@production=2`, the overview's "Require several approvers…"):
 
 ```json
@@ -1982,7 +1985,7 @@ type AuditEvent = {
 - **One agent session's rows** (`connection`, as Cloudflare's MCP portal logs and Kong's MCP
   traces group calls per client session): every row an MCP connection's calls write carries
   its id, so "what did this agent do in that session" is `?connection=conn_…` (the audit page:
-  a row's "this session's actions"; `access_audit_log`'s `connection`; `roll mcp audit
+  a row's "this session's actions"; `access_audit_log`'s `connection`; `roll access audit
   --connection`). That covers the gate's row for each tool call (an upstream server's tool's
   through the gateway too), the operator's calls, a refused credential, products' own events
   for those calls (`roll_auth::Actor::connection`) and MCP Events subscriptions. Two sessions of
@@ -2013,7 +2016,7 @@ type AuditEvent = {
   page has a day range (the viewer's own days: from the start of the first to the end of the
   last) and takes a token by its name and a person by their handle, name or email, resolved to
   their ids on the page from the lists the viewer may read (an id is taken as typed; a name that
-  matches none, or several, says so and shows nothing rather than every row). `roll mcp audit
+  matches none, or several, says so and shows nothing rather than every row). `roll access audit
   --since`/`--before` take RFC 3339 or a date (UTC), and `access_audit_log` takes `since` and
   `before`.
 
@@ -2180,13 +2183,13 @@ their own there (`access.rs`). It's on with `ROLL_SECRET_KEY`; without the key n
 - **`GET /v1/access/audit/digests`** (access read; a signed-in person who isn't an admin gets a 404)
   answers `{chain, chained, head: {seq, hash, at, start, signed_at, intact}, jwks: {keys, pulled},
   digests: [{seq, at, hash, digest}]}`: the head, the digest keys, the newest digests. Save it
-  (`roll --json mcp audit digests > keys.json`) somewhere roll can't write, and again after a key
+  (`roll --json access audit digests > keys.json`) somewhere roll can't write, and again after a key
   rotates.
 - **Retention** cuts the chain only at a digest older than the log's days, which is then where the
   log starts: the digest written in the cut's transaction signs the new start, and the rows before
   it go afterwards, 5,000 at a time (an export never includes them). Rows removed from the start
   any other way are a `cut`. Rows from before the chain began have no `seq` and go by age.
-- **Verifying.** `roll mcp audit verify` reads the head and keys, then the chain from where the log
+- **Verifying.** `roll access audit verify` reads the head and keys, then the chain from where the log
   starts (`GET /v1/access/audit?format=jsonl&after=<seq>&limit=10000`, page after page: `after`
   answers the chain in its order, with `seq`, `hash` and `digest` on each row), and walks it on the
   machine it runs on with roll secrets' walk: every row's hash, every digest's signature and what
@@ -2225,7 +2228,7 @@ their own there (`access.rs`). It's on with `ROLL_SECRET_KEY`; without the key n
 ### Audit sinks
 
 The operator can stream the log to a SIEM (Datadog, Splunk, a Lambda) or an OpenTelemetry
-collector: the audit page's "Stream to a SIEM", `roll mcp sinks add https://…` (or
+collector: the audit page's "Stream to a SIEM", `roll access sinks add https://…` (or
 `--otlp https://…/v1/logs --header NAME`), or
 `POST /v1/access/audit/sinks {url, from_start?, kind?, headers?}` (`roll-access/src/sinks.rs`).
 A sink's `kind` is `webhook` (the default) or `otlp`.
@@ -2256,7 +2259,7 @@ A sink's `kind` is `webhook` (the default) or `otlp`.
   `x-honeycomb-team`) authenticate it. They're sealed with `ROLL_SECRET_KEY`, bound to the sink
   (apart from any secret), sent on every batch, and never returned or logged: the sink's `headers`
   lists their names only. At most 8, 8 KiB all told, plain-text values, none roll sets itself
-  (`Content-Type`, `Host`…); a webhook takes none. `roll mcp sinks add --otlp URL --header NAME`
+  (`Content-Type`, `Host`…); a webhook takes none. `roll access sinks add --otlp URL --header NAME`
   reads the value from stdin (`NAME=VALUE` takes it from the argument).
 - A collector that answers 2xx with `partialSuccess.rejectedLogRecords` above 0 took the batch only
   in part. OTLP says a client must never send such a batch again (it would duplicate what was taken
@@ -2273,7 +2276,7 @@ A sink's `kind` is `webhook` (the default) or `otlp`.
   `error`, at most 200 characters. A 429 or 503 with `Retry-After` (seconds or a date) waits that
   long, at most 6 hours, instead of 5 minutes.
 - A receiver that refuses a batch for good: an admin skips it with "Skip this batch"
-  (`roll mcp sinks skip <id>`, `POST …/sinks/{id}/skip` → `{skipped: N}`, the rows it never gets),
+  (`roll access sinks skip <id>`, `POST …/sinks/{id}/skip` → `{skipped: N}`, the rows it never gets),
   the operator's only and in
   the audit log as `skip_sink_batch`. roll never skips one on its own. Decided 2026-12-05 (gap
   review 5: a collector refusing one batch held every later row back with no way past it).
@@ -2385,7 +2388,7 @@ MCP clients for themselves, as GitHub's fine-grained tokens act for the person w
   changes its own addresses.
 - A grant reviews and comments in roll code only as itself (`token:<name>`): the gate drops
   `X-Roll-User` and sets `X-Roll-Agent`.
-- The operator's policy (`/v1/access/policy`, `roll token policy`) caps every grant's lifetime
+- The operator's policy (`/v1/access/policy`, `roll access policy`) caps every grant's lifetime
   (`max_days`) and can require that every grant expires; a grant made or changed after must fit,
   OAuth connections included (GitHub's organisation token policies, Cloudflare's TTLs). A
   product may cap tokens that reach it more tightly (`Access::lifetime_cap`): roll secrets'
@@ -2773,7 +2776,7 @@ expected the file's entries to join it. Decided 2026-12-05 (safest):
 
 ### Who can do X
 
-`GET /v1/access/reach?product=&resource=&action=` (`roll token who-can <product> <resource>
+`GET /v1/access/reach?product=&resource=&action=` (`roll access who-can <product> <resource>
 <action>`, the MCP tool `access_who_can`, the access page's "Who can…" box) answers every
 principal that can do one action on one resource, as GCP's Policy Analyzer, AWS IAM Access
 Analyzer and OpenFGA's ListUsers do. The token list's `?product=&resource=` lists only the tokens
@@ -3249,6 +3252,29 @@ oauth_codes(hash PRIMARY KEY, client_id, grant JSON, redirect_uri, challenge, re
 quota_use(grant_id, rule /* the rule's key */, action, day /* UTC, days since 1970 */, n, PRIMARY KEY (grant_id, rule, action, day))
 ```
 
+## One CLI home
+
+`roll access` is where the CLI reads and changes access. Decided 2026-12-05 (safest: nothing
+renamed or removed):
+
+| Command | Old name, still working | Route |
+| --- | --- | --- |
+| `roll access who-can <product> <resource> <action>` | `roll token who-can` | `GET /v1/access/reach` ([Who can do X](#who-can-do-x)) |
+| `roll access simulate` | (none) | `POST /v1/access/simulate` ([What would change](#what-would-change)) |
+| `roll access audit [verify\|digests]` | `roll mcp audit` | `GET /v1/access/audit…` ([Audit](#audit), [Tamper evidence](#tamper-evidence)) |
+| `roll access sinks [add\|retry\|skip\|rm]` | `roll mcp sinks` | `/v1/access/audit/sinks` ([Audit sinks](#audit-sinks)) |
+| `roll access policy` | `roll token policy` | `GET`/`PUT /v1/access/policy` ([Managing grants](#managing-grants)) |
+| `roll access request`, `elevations`, `end` | (none) | elevations ([Time-boxed elevation for people](#time-boxed-elevation-for-people)) |
+
+- **The old names stay** as hidden aliases: the same flags, the same answers, the same routes; only
+  help lists the new ones. Scripts and docs written with the old names keep working.
+- **Nothing else moved.** Tokens stay `roll token …` (create, list, edit, tighten, narrow, test,
+  clients, enterprise); clients, approvals and the gateway stay `roll mcp …` (config, install,
+  approvals, approve, notify, upstream). `roll mcp policy export` is a client's managed settings,
+  not roll's policy, so it stays.
+- `roll-cli/tests/token.rs::roll_access_answers_as_the_old_names_do` holds both spellings to one
+  answer.
+
 ## HTTP API
 
 Under `/v1/access`. Bodies are JSON; errors are `{"error": string, "code"?: string}`.
@@ -3283,9 +3309,9 @@ Under `/v1/access`. Bodies are JSON; errors are `{"error": string, "code"?: stri
 | `GET /v1/access/approvals/decided` | any grant (its own), a person (their tokens'), the operator (all) | `{events, next}`: approvals decided after `?after=` (each decision's `seq`, given in the deciding write, so none is missed), oldest first, `?limit=` (at most 500); `?latest=1` answers only the newest place (not with `after`). Each says its `id`, `state`, `product`, `action`, `resource`, `tool`, `summary`, `decided_by` and `reason`, never the request's arguments. MCP Events' `access.approval` reads it |
 | `POST /v1/access/approvals/{id}/approve` | operator | `{remember?: "1h" \| "8h" \| "1d" \| "7d" \| "30d" \| "always"}`: also allow the same action on the same resource ("Remembered approvals") |
 | `POST /v1/access/approvals/{id}/deny` | operator | `{reason?}` |
-| `GET /v1/access/audit` | access read | `?grant=&user=&connection=&product=&action=&decision=&source=&resource=&before=&since=&after=&limit=`; `since` is rows at or after a time and `before` rows before one (unix ms; `before` also pages: the oldest row's `at`); `after` answers the chain from after that `seq` on, in its order, from where the log starts, up to 10,000 rows (`limit`), rows without a place left out; a `jsonl` export's rows carry `seq`, `hash` and a digest row's `digest` ("Tamper evidence"); `user` is who did it (a person's `usr_…`: their sessions' requests and their own tokens'); `connection` is one MCP connection's rows (`conn_…`, "Audit"); `resource` is who touched it: that resource or anything under it (`cl_1` finds `cl_1/logs-a`); `&format=jsonl` answers one event per line and `&format=csv` a row each (UTC times, every cell quoted; a formula character is defused with `'` at a cell's start and after a `;`, tab or `|` inside it, which some spreadsheets split on), as a download (the audit page and `roll mcp audit --format csv` or `jsonl`). Rows that name people (`usr_` ids: an account event's actor, a change's `by`, a resource) carry `actor_handle` and `resource_handle`, disabled and deleted people too, looked up for each answer; the CSV has them, then `user`, then `connection`, as its last columns |
+| `GET /v1/access/audit` | access read | `?grant=&user=&connection=&product=&action=&decision=&source=&resource=&before=&since=&after=&limit=`; `since` is rows at or after a time and `before` rows before one (unix ms; `before` also pages: the oldest row's `at`); `after` answers the chain from after that `seq` on, in its order, from where the log starts, up to 10,000 rows (`limit`), rows without a place left out; a `jsonl` export's rows carry `seq`, `hash` and a digest row's `digest` ("Tamper evidence"); `user` is who did it (a person's `usr_…`: their sessions' requests and their own tokens'); `connection` is one MCP connection's rows (`conn_…`, "Audit"); `resource` is who touched it: that resource or anything under it (`cl_1` finds `cl_1/logs-a`); `&format=jsonl` answers one event per line and `&format=csv` a row each (UTC times, every cell quoted; a formula character is defused with `'` at a cell's start and after a `;`, tab or `|` inside it, which some spreadsheets split on), as a download (the audit page and `roll access audit --format csv` or `jsonl`). Rows that name people (`usr_` ids: an account event's actor, a change's `by`, a resource) carry `actor_handle` and `resource_handle`, disabled and deleted people too, looked up for each answer; the CSV has them, then `user`, then `connection`, as its last columns |
 | `POST /v1/access/leaks/github` | public (GitHub's signature) | GitHub secret scanning reports: `[{token, type, url, source}]` → `[{token_hash, token_type, label}]`; live tokens are revoked |
-| `GET /v1/access/audit/digests` | access read (a person who isn't an admin: 404) | `?limit=` (default 100): `{chain, chained, head, jwks, digests}`, what `roll mcp audit verify` checks with ("Tamper evidence") |
+| `GET /v1/access/audit/digests` | access read (a person who isn't an admin: 404) | `?limit=` (default 100): `{chain, chained, head, jwks, digests}`, what `roll access audit verify` checks with ("Tamper evidence") |
 | `GET /v1/access/audit/sinks` | operator | where the log streams: `Sink[]` (`{id, kind, url, headers, status, error, last_partial_at, last_partial_rejected, cursor_at, delivered_at, created_at, created_by}`; `kind` `webhook` or `otlp`, `headers` an `otlp` sink's header names, `status` `new`, `ok`, `partial` or `error`) |
 | `POST /v1/access/audit/sinks` | operator | `{url, from_start?, kind?, headers?}` → 201 `{sink, secret}`; a webhook's secret is shown this once (`null` for `otlp`) |
 | `POST /v1/access/audit/sinks/{id}/retry` | operator | a failed sink's batch at the next sweep → 204 |
@@ -3390,4 +3416,4 @@ branch's routes before it merges, list them as `METHOD<TAB>PATTERN` lines and ru
 action and row, `NONE` for a route no grant could call, and `MISSING PARAMS` when a row's resource
 or environment parameter isn't in the route.
 
-The rest of the work list is in [mcp.md](mcp.md#next).
+The rest of the work list is in [mcp-next.md](mcp-next.md).
