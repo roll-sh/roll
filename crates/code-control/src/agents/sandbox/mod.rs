@@ -428,7 +428,7 @@ impl SandboxConfig {
         if let Some(m) = get("ROLL_SANDBOX_MARKUP_PERCENT") {
             c.markup = Some(Markup::parse(&m).ok_or_else(|| anyhow::anyhow!("ROLL_SANDBOX_MARKUP_PERCENT is a whole number of percent up to 1000, not {m:?}"))?);
         }
-        c.check_tiers(backend.as_deref()).map_err(|e| anyhow::anyhow!("ROLL_SANDBOX_SIZES: {e}"))?;
+        c.check_sizes(backend.as_deref()).map_err(|e| anyhow::anyhow!("ROLL_SANDBOX_SIZES: {e}"))?;
         c.check_no_money()?;
         if let Some(n) = get("ROLL_SANDBOX_MAX_PER_OWNER") {
             c.max_per_owner = n.parse().map_err(|_| anyhow::anyhow!("ROLL_SANDBOX_MAX_PER_OWNER is a number"))?;
@@ -487,11 +487,22 @@ impl SandboxConfig {
     }
 
     /// Only roll's machines run `vm` sizes.
-    fn check_tiers(&self, backend: Option<&str>) -> anyhow::Result<()> {
+    /// A `vm` size runs only on roll's machines, and there a size's disk is at most what machines
+    /// allows its memory (64 GB, or 16 GB per GB past 4 GB; at most 256 GB).
+    fn check_sizes(&self, backend: Option<&str>) -> anyhow::Result<()> {
+        let sizes = self.sizes();
         if backend.is_some_and(|b| b != "machines")
-            && let Some(vm) = self.sizes().iter().find(|s| s.tier == Tier::Vm)
+            && let Some(vm) = sizes.iter().find(|s| s.tier == Tier::Vm)
         {
             anyhow::bail!("size {} is a vm, which only the machines backend runs (not {})", vm.name, backend.unwrap_or_default());
+        }
+        if backend == Some("machines") {
+            for s in &sizes {
+                let max = roll_billing::machines::max_disk_gb(u64::from(s.memory_gb) * 1024);
+                if s.disk_gb > max {
+                    anyhow::bail!("size {} has a {} GB disk; on roll's machines {} GB of memory takes up to {max} GB", s.name, s.disk_gb, s.memory_gb);
+                }
+            }
         }
         Ok(())
     }
@@ -682,7 +693,7 @@ impl Sandboxes {
         };
         let sizes = config.sizes();
         if let Some(b) = &backend {
-            config.check_tiers(Some(b.name()))?;
+            config.check_sizes(Some(b.name()))?;
         }
         Ok(Sandboxes {
             backend,

@@ -1,9 +1,21 @@
 //! A project's flows (docs/previews.md, "Flows: recorded sessions as regression tests"): made from
 //! a team member's session replay, edited within it, and replayed by every screenshot run of a
-//! preview whose head may run them.
+//! preview whose head may run them, on a copy of its data ("On a copy of its data"): the first
+//! service run again as `<name>@flows` on copy-on-write copies of every branch, deleted after, so
+//! a flow's writes never reach what the preview serves and the next run starts from the same data.
 
 use super::*;
 use crate::flows::{Flow, FlowFrom, FlowRun, FlowStep};
+use super::main_on_change::{Copy, swap};
+
+/// What a screenshot run's flows were taken on, and their pictures ([`Engine::flows_shot`]).
+pub(super) struct FlowsShot {
+    /// The flows' run: `None` where the backend took none.
+    pub shot: Option<crate::ports::Shot>,
+    pub on_copy: bool,
+    /// Why they ran on the preview's own data, where they did.
+    pub own_data: Option<String>,
+}
 
 /// The runtime fact a screenshot run leaves as it starts: the flows it was asked to replay,
 /// whatever it then did (a run that fails, or takes nothing, isn't asked for again until the
@@ -98,6 +110,89 @@ impl Engine {
         self.flows_for_run(r).is_ok_and(|now| now != ran)
     }
 
+    /// A screenshot run's flows, in a browser run of their own on `first`, the preview's first
+    /// service: on a copy of every one of its branches where it can (`first` run again as
+    /// `<name>@flows` on them, shut in as a replay's run is), else on the preview's own service and
+    /// data, saying why. The run and the copies go after, whatever happened. An error (a copy the
+    /// product failed to make) is the screenshot run's: tried again, never run on the real data.
+    pub(super) async fn flows_shot(&self, r: &Row, first: &crate::Service, opts: crate::ports::ShotOptions) -> anyhow::Result<FlowsShot> {
+        let run = format!("{}@{}", first.name, crate::FLOWS_RUN);
+        let mut made: Vec<Copy> = Vec::new();
+        let onto = self.flows_onto_copies(r, first, &run, &mut made).await;
+        let (service, on_copy, own_data) = match &onto {
+            Ok(None) => (run.as_str(), true, None),
+            Ok(Some(why)) => (first.name.as_str(), false, Some(why.clone())),
+            Err(_) => ("", false, None),
+        };
+        let shot = match onto {
+            Err(e) => Err(e),
+            Ok(_) => self.apps.screenshot(&r.id, service, &opts).await,
+        };
+        if on_copy {
+            self.main_runs.lock().remove(&(r.id.clone(), run.clone()));
+            if let Err(e) = self.apps.remove(&r.id, &run).await {
+                warn!(preview = %r.id, error = %e, "previews: stopping the flows' run on a copy");
+            }
+        }
+        for Copy { b, parent, from, r#ref, kept, name } in made {
+            if let Err(e) = b.delete_snapshot(&parent, &from, &r#ref, kept.as_deref(), &name).await {
+                warn!(preview = %r.id, error = %e, "previews: deleting the copy the flows ran on");
+            }
+        }
+        let shot = shot?;
+        if let Some(why) = &own_data {
+            self.store.log(&r.id, &format!("its flows ran on the preview's own data, and what they wrote stays: {why}"))?;
+        } else if let Some(others) = self.store.services(&r.id)?.iter().skip(1).map(|s| s.name.clone()).reduce(|a, b| format!("{a}, {b}")) {
+            self.store.log(&r.id, &format!("its flows ran on a copy of {}'s data; what they wrote through {others} stays (those serve the preview's own)", first.name))?;
+        }
+        Ok(FlowsShot { shot, on_copy, own_data })
+    }
+
+    /// `first` set to run as `run` on fresh copies of every one of the preview's branches (made
+    /// into `made`): `Ok(None)`. `Ok(Some(why))` where it can't (the flows then run on the
+    /// preview's own data): its service isn't on roll's runtime, or a product can't copy its
+    /// branch. Never some copied and others shared: a run on a copy with the real queue would be
+    /// a second consumer of it, taking what the preview's own service should.
+    async fn flows_onto_copies(&self, r: &Row, first: &crate::Service, run: &str, made: &mut Vec<Copy>) -> anyhow::Result<Option<String>> {
+        let here = self.apps.live_build(&r.id, &first.name).await.is_none() && self.apps.can_swap(&r.id, &first.name).await.unwrap_or(false);
+        let Some(rev) = first.revision.clone().filter(|_| here) else {
+            return Ok(Some(format!("{} runs on roll apps, which takes no run on a copy from roll", first.name)));
+        };
+        let name = flows_copy_name(&r.id);
+        self.clear_flow_copies(r).await?;
+        let mut vars = self.resource_env(&r.id).await?;
+        for res in self.store.resources(&r.id)? {
+            let Some(branch) = &res.r#ref else { continue };
+            let b = self.brancher(res.kind)?.clone();
+            let copy = match b.snapshot(&res.parent, branch, &name).await {
+                Ok(Some(copy)) => copy,
+                // What was copied goes (the caller deletes `made`): none or all.
+                Ok(None) => return Ok(Some(format!("{}:{} can't be copied", res.kind.as_str(), res.parent))),
+                Err(e) => anyhow::bail!("copying {}:{} for its flows: {e:#}", res.kind.as_str(), res.parent),
+            };
+            made.push(Copy { b: b.clone(), parent: res.parent.clone(), from: branch.clone(), r#ref: copy.r#ref.clone(), kept: copy.kept.clone(), name: name.clone() });
+            let old = crate::names::with_standard(res.kind, b.connect(&res.parent, branch, res.kept.as_deref()).await?);
+            let new = crate::names::with_standard(res.kind, b.connect(&res.parent, &copy.r#ref, copy.kept.as_deref()).await?);
+            swap(&mut vars, &old, &new);
+        }
+        self.main_runs.lock().insert((r.id.clone(), run.to_string()), (rev, vars));
+        Ok(None)
+    }
+
+    /// The copies a flows' run makes, gone where one is left (a crash before they went), found by
+    /// their name.
+    pub(super) async fn clear_flow_copies(&self, r: &Row) -> anyhow::Result<()> {
+        let name = flows_copy_name(&r.id);
+        for res in self.store.resources(&r.id)? {
+            let Some(branch) = &res.r#ref else { continue };
+            let b = self.brancher(res.kind)?.clone();
+            if let Some(left) = b.find(&res.parent, &name).await? {
+                b.delete_snapshot(&res.parent, branch, &left, None, &name).await?;
+            }
+        }
+        Ok(())
+    }
+
     /// What a screenshot run of `r` replays: every flow of its project recorded on its repo and
     /// its first service, each up to its first step it can't replay; none on a fork's preview at
     /// a head nobody approved (its code would be driven with the team's steps before a writer
@@ -110,4 +205,10 @@ impl Engine {
         }
         Ok(self.store.flows(&r.project_id)?.iter().filter(|f| f.runs_on(&r.repo, &first.name)).map(|f| FlowRun::of(&f.name, &f.page, &f.steps)).collect())
     }
+}
+
+/// The name of the copies a flows' run makes of each branch: never the preview's own branch's
+/// (deleting a copy by it would delete what the preview serves).
+fn flows_copy_name(id: &str) -> String {
+    format!("{}-f", branch_name(id))
 }

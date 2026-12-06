@@ -99,6 +99,11 @@ export function Flows({ projectId }: { projectId: string }) {
                 {f.to_give > 0 && <span className="text-[11px] text-danger">{f.to_give} to give</span>}
                 <span className="ml-auto text-[11px] text-subtle">{lastRun(f)}</span>
               </button>
+              {f.last_run?.own_data && (
+                <span role="note" className="mt-0.5 block text-[11px] text-muted">
+                  Ran on the preview&apos;s own data, so what it wrote stays there: {f.last_run.own_data}.
+                </span>
+              )}
               {open === f.id && <FlowEditor projectId={projectId} flow={f} onSaved={put} onDeleted={() => setFlows((all) => (all ?? []).filter((x) => x.id !== f.id))} />}
             </li>
           ))}
@@ -108,7 +113,7 @@ export function Flows({ projectId }: { projectId: string }) {
       )}
       {error && <span role="alert" className="mt-1 block text-[11px] text-danger">{error}</span>}
       <span className="mt-1 block text-[11px] text-subtle">
-        Steps a team member took, from their session&apos;s replay, replayed on every push; each checkpoint is screenshotted and reviewed against main like a page. Up to 5.
+        Steps a team member took, from their session&apos;s replay, replayed on every push on a copy of the preview&apos;s data, so what they write never stays; each checkpoint is screenshotted and reviewed against main like a page. Up to 5.
       </span>
     </div>
   );
@@ -120,7 +125,7 @@ function lastRun(f: PreviewFlow): string {
   const r = f.last_run;
   if (!r) return "not run yet";
   const stopped = r.checkpoints.find((c) => c.step);
-  return `ran ${since(r.at)} at ${r.head.slice(0, 7)}${stopped ? `, stopped at ${stopped.step}` : ""}`;
+  return `ran ${since(r.at)} at ${r.head.slice(0, 7)}${r.on_copy ? " on a copy of the data" : ""}${stopped ? `, stopped at ${stopped.step}` : ""}`;
 }
 
 /** One flow opened: read again with its typed values (the list only says one is set), which only

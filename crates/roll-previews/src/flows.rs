@@ -70,13 +70,21 @@ pub struct FlowFrom {
     pub note: Option<String>,
 }
 
-/// A flow's last run: on which preview and head, when, and what each checkpoint said.
+/// A flow's last run: on which preview and head, when, what each checkpoint said, and what data
+/// it ran on (docs/previews.md, "On a copy of its data").
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LastRun {
     pub preview: String,
     pub head: String,
     pub at: i64,
     pub checkpoints: Vec<CheckpointRun>,
+    /// It ran on a copy of the preview's data, deleted after: what it wrote went with it.
+    #[serde(default)]
+    pub on_copy: bool,
+    /// Why it ran on the preview's own data instead, where it did: what it wrote stays there.
+    /// (Neither on a run kept before flows ran on copies.)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own_data: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -263,9 +271,11 @@ impl FlowRun {
     }
 
     /// What its `k`th checkpoint's picture shows, as a digest: its page and the steps replayed
-    /// up to it (where it stops short, why). A change's checkpoint is compared only with main's
-    /// of the same digest; a step edited after it, or a flow renamed, isn't the change's.
-    pub fn digest(&self, k: usize) -> String {
+    /// up to it (where it stops short, why), the flows replayed before it in the same run (`before`,
+    /// whole: the data it starts on is what they left), and whether it ran on a copy of the data.
+    /// A change's checkpoint is compared only with main's of the same digest; a step edited after
+    /// it, a flow renamed, or one before it added, edited or taken out, isn't the change's.
+    pub fn digest(&self, k: usize, before: &[FlowRun], on_copy: bool) -> String {
         use sha2::Digest as _;
         let mut shots = 0;
         let upto: Vec<&FlowStep> = self
@@ -279,7 +289,8 @@ impl FlowRun {
             })
             .collect();
         let stop = (shots < k).then_some(self.stop.as_deref()).flatten();
-        let json = serde_json::to_string(&(&self.page, upto, stop)).unwrap_or_default();
+        let earlier: Vec<_> = before.iter().map(|f| (&f.page, &f.steps, &f.stop, f.checkpoints)).collect();
+        let json = serde_json::to_string(&(&self.page, upto, stop, earlier, on_copy)).unwrap_or_default();
         hex::encode(&sha2::Sha256::digest(json.as_bytes())[..12])
     }
 

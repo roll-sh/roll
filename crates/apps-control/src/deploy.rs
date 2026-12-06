@@ -2351,9 +2351,9 @@ impl Apps {
         let (sid, en, did, data) = (svc.id.clone(), d.environment.clone(), d.id.clone(), json!({ "revision": d.revision, "trigger": d.trigger, "reused": reused.is_some() }));
         let _ = self.db(move |s| s.add_event("deploy.started", &sid, &en, Some(&did), &data)).await;
         let (reused_from, began) = (reused.as_ref().map(|(from, _)| from.clone()), code_sql::now_ms());
-        let image = if let Some((from, image)) = reused {
+        let (image, resolved) = if let Some((from, image)) = reused {
             log.line(format!("{from} was built from the same source, settings and build variables: its image goes on, no build"));
-            image
+            (image, Vec::new())
         } else {
         log.line(format!("building with {}", self.deps.builder.name()));
         // Its steps, read from the lines BuildKit writes, kept whether or not it built.
@@ -2365,7 +2365,7 @@ impl Apps {
             let _ = self.db(move |s| s.set_build_steps(&id, &j)).await;
         }
         match built {
-            Ok(i) => i,
+            Ok(b) => (b.image, b.resolved),
             // What failed, as BuildKit said it (the step, its last words), not only its exit code.
             Err(e) if !cancel.is_cancelled() => {
                 let lines: Vec<String> = self.logs.follow(&format!("build:{}", d.id), 400).0.into_iter().map(|l| l.text).collect();
@@ -2377,14 +2377,23 @@ impl Apps {
             Err(e) => return Err(e),
         }
         };
-        // Each base's digest as the registry says it now (what the build just resolved): all
-        // asked at once, ten seconds for the lot.
-        let asked = futures::future::join_all(bases.iter().map(|b| async move { (b, tokio::time::timeout(std::time::Duration::from_secs(10), self.deps.runtime.remote_digest(b, None)).await) })).await;
+        // Each base's digest: the one the build resolved it to, as the builder recorded it (the
+        // image it was built on, even if the tag has moved since); else as the registry says it
+        // now, all asked at once, ten seconds for the lot.
+        let asked = futures::future::join_all(bases.iter().map(|b| {
+            let built_on = resolved.iter().find(|(r, _)| crate::registry::same_image(r, b)).map(|(_, d)| d.clone());
+            async move {
+                if built_on.is_some() {
+                    return (b, built_on);
+                }
+                let now = tokio::time::timeout(std::time::Duration::from_secs(10), self.deps.runtime.remote_digest(b, None)).await;
+                (b, now.ok().and_then(Result::ok).and_then(|p| p.rsplit_once('@').map(|(_, d)| d.to_string())))
+            }
+        }))
+        .await;
         let mut pinned = Vec::new();
-        for (b, r) in asked {
-            if let Ok(Ok(p)) = r
-                && let Some((_, digest)) = p.rsplit_once('@')
-            {
+        for (b, digest) in asked {
+            if let Some(digest) = digest {
                 pinned.push(serde_json::json!({ "image": b, "digest": digest }));
             }
         }
