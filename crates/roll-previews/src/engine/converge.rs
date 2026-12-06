@@ -81,7 +81,7 @@ impl Engine {
     /// credentials, its secrets); when what to mask can't be read, without its details.
     async fn masked_error(&self, id: &str, e: &anyhow::Error) -> String {
         match self.masks(id).await {
-            Ok(hide) => code_preview::runner::mask(&format!("{e:#}"), &hide),
+            Ok(hide) => code_control::ci::mask(&format!("{e:#}"), &hide),
             Err(_) => "(its details are hidden: what to mask in them couldn't be read)".into(),
         }
     }
@@ -1091,7 +1091,7 @@ impl Engine {
                 // request's comment): masked as its logs are.
                 Some((status, said)) => {
                     // Masked whole, then cut: a value the cut splits isn't left half shown.
-                    let said: String = code_preview::runner::mask(&said, &self.masks(&r.id).await?).chars().take(200).collect();
+                    let said: String = code_control::ci::mask(&said, &self.masks(&r.id).await?).chars().take(200).collect();
                     anyhow::bail!("{name} answered {status} on {path}: {said}")
                 }
                 None => {}
@@ -1827,10 +1827,10 @@ impl Engine {
                 warn!(preview = %r.id, lease = %l, error = %e, "previews: revoking a job's dynamic credential (it expires by itself)");
             }
         }
-        let (code, tail) = ran.map_err(|e| anyhow::anyhow!("{what}: {}", code_preview::runner::mask(&format!("{e:#}"), &hide)))?;
-        self.drain_job(&r.project_id, &r.id, what, &code_preview::runner::mask(&tail, &hide)).await;
+        let (code, tail) = ran.map_err(|e| anyhow::anyhow!("{what}: {}", code_control::ci::mask(&format!("{e:#}"), &hide)))?;
+        self.drain_job(&r.project_id, &r.id, what, &code_control::ci::mask(&tail, &hide)).await;
         if code != 0 {
-            anyhow::bail!("the {what} command failed with exit code {code}\n\n{}", code_preview::runner::mask(tail.trim_end(), &hide));
+            anyhow::bail!("the {what} command failed with exit code {code}\n\n{}", code_control::ci::mask(tail.trim_end(), &hide));
         }
         Ok(())
     }

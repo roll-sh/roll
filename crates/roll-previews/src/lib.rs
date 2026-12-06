@@ -973,12 +973,12 @@ pub struct ErrorGroup {
     pub trace: Option<String>,
 }
 
-/// `text` with every secret value replaced by `***` (`code_preview::runner::mask`), and then, on
+/// `text` with every secret value replaced by `***` (`code_control::ci::mask`), and then, on
 /// each line, a value's start (6 characters or more) left at the line's end replaced too: text
 /// cut before it was masked (roll apps cuts a log line at 16 KiB, an error's title at 300
 /// characters and its sample at 8 KiB) can end inside a value, which masking whole can't find.
 pub fn mask_cut(text: &str, values: &[String]) -> String {
-    let masked = code_preview::runner::mask(text, values);
+    let masked = code_control::ci::mask(text, values);
     let starts: Vec<&[u8]> = values.iter().flat_map(|v| v.lines()).filter(|l| l.trim().len() >= 6).map(str::as_bytes).collect();
     if starts.is_empty() {
         return masked;

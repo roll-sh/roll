@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 agent-proto.workspace = true
+aho-corasick.workspace = true
 ammonia.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
