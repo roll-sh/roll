@@ -1,0 +1,234 @@
+> CREATE TABLE a361v (id int PRIMARY KEY, e int NOT NULL, c float8, t text) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a361v SELECT g, (g * 37) % 11, g / 7.0, 'row ' || g FROM generate_series(1, 300) g
+-- INSERT 0 300
+
+> ANALYZE a361v
+-- ANALYZE
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT id FROM (SELECT id, count(*) OVER (PARTITION BY e) c FROM a361v ORDER BY e) s
+QUERY PLAN:text
+Subquery Scan on s
+  ->  Sort
+        Sort Key: a361v.e
+        ->  Seq Scan on a361v
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT id FROM (SELECT id, count(*) OVER (PARTITION BY e) c FROM a361v LIMIT 10) s
+QUERY PLAN:text
+Subquery Scan on s
+  ->  Limit
+        ->  Seq Scan on a361v
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT id FROM (SELECT DISTINCT id, count(*) OVER (PARTITION BY e) c FROM a361v) s
+QUERY PLAN:text
+Subquery Scan on s
+  ->  HashAggregate
+        Group Key: a361v.id, count(*) OVER w1
+        ->  WindowAgg
+              Window: w1 AS (PARTITION BY a361v.e)
+              ->  Sort
+                    Sort Key: a361v.e
+                    ->  Seq Scan on a361v
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT id, c FROM (SELECT id, count(*) OVER (PARTITION BY e) c FROM a361v ORDER BY e LIMIT 5) s
+QUERY PLAN:text
+Subquery Scan on s
+  ->  Limit
+        ->  WindowAgg
+              Window: w1 AS (PARTITION BY a361v.e)
+              ->  Sort
+                    Sort Key: a361v.e
+                    ->  Seq Scan on a361v
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT * FROM (SELECT id, row_number() OVER (ORDER BY id) r FROM a361v) s WHERE r < 3
+QUERY PLAN:text
+WindowAgg
+  Window: w1 AS (ORDER BY a361v.id ROWS UNBOUNDED PRECEDING)
+  Run Condition: (row_number() OVER w1 < 3)
+  ->  Index Only Scan using a361v_pkey on a361v
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT id FROM (SELECT id, row_number() OVER (ORDER BY c) r FROM a361v) s WHERE r < 3
+QUERY PLAN:text
+Subquery Scan on s
+  ->  WindowAgg
+        Window: w1 AS (ORDER BY a361v.c ROWS UNBOUNDED PRECEDING)
+        Run Condition: (row_number() OVER w1 < 3)
+        ->  Sort
+              Sort Key: a361v.c
+              ->  Seq Scan on a361v
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT id FROM (SELECT id, row_number() OVER (ORDER BY c) r FROM a361v) s WHERE r = 3
+QUERY PLAN:text
+Subquery Scan on s
+  Filter: (s.r = 3)
+  ->  WindowAgg
+        Window: w1 AS (ORDER BY a361v.c ROWS UNBOUNDED PRECEDING)
+        Run Condition: (row_number() OVER w1 <= 3)
+        ->  Sort
+              Sort Key: a361v.c
+              ->  Seq Scan on a361v
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT * FROM (SELECT id, e, count(*) OVER (PARTITION BY e) n FROM a361v) s WHERE e = 3
+QUERY PLAN:text
+WindowAgg
+  Window: w1 AS ()
+  ->  Seq Scan on a361v
+        Filter: (e = 3)
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT * FROM (SELECT id, e, count(*) OVER (PARTITION BY e) n FROM a361v) s WHERE id = 3
+QUERY PLAN:text
+Subquery Scan on s
+  Filter: (s.id = 3)
+  ->  WindowAgg
+        Window: w1 AS (PARTITION BY a361v.e)
+        ->  Sort
+              Sort Key: a361v.e
+              ->  Seq Scan on a361v
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT * FROM (SELECT id, e, count(*) OVER (PARTITION BY e) n, rank() OVER (PARTITION BY e, id ORDER BY c) k FROM a361v) s WHERE e = 3 AND id < 50
+QUERY PLAN:text
+Subquery Scan on s
+  Filter: (s.id < 50)
+  ->  WindowAgg
+        Window: w2 AS ()
+        ->  WindowAgg
+              Window: w1 AS (PARTITION BY a361v.id ORDER BY a361v.c ROWS UNBOUNDED PRECEDING)
+              ->  Sort
+                    Sort Key: a361v.id, a361v.c
+                    ->  Seq Scan on a361v
+                          Filter: (e = 3)
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT r % 3, count(*) FROM (SELECT id, row_number() OVER (ORDER BY c) AS r FROM a361v) s GROUP BY r % 3
+QUERY PLAN:text
+HashAggregate
+  Group Key: (s.r % '3'::bigint)
+  ->  Subquery Scan on s
+        ->  WindowAgg
+              Window: w1 AS (ORDER BY a361v.c ROWS UNBOUNDED PRECEDING)
+              ->  Sort
+                    Sort Key: a361v.c
+                    ->  Seq Scan on a361v
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT sum(r), count(DISTINCT id) FROM (SELECT id, row_number() OVER (ORDER BY c) AS r FROM a361v) s
+QUERY PLAN:text
+Aggregate
+  ->  Sort
+        Sort Key: s.id
+        ->  Subquery Scan on s
+              ->  WindowAgg
+                    Window: w1 AS (ORDER BY a361v.c ROWS UNBOUNDED PRECEDING)
+                    ->  Sort
+                          Sort Key: a361v.c
+                          ->  Seq Scan on a361v
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT x.id, s.n FROM a361v x JOIN (SELECT id, count(*) OVER (PARTITION BY e) n FROM a361v) s ON s.id = x.id WHERE x.id < 20
+QUERY PLAN:text
+Hash Join
+  Hash Cond: (a361v.id = x.id)
+  ->  WindowAgg
+        Window: w1 AS (PARTITION BY a361v.e)
+        ->  Sort
+              Sort Key: a361v.e
+              ->  Seq Scan on a361v
+  ->  Hash
+        ->  Seq Scan on a361v x
+              Filter: (id < 20)
+-- EXPLAIN
+
+> SELECT id FROM (SELECT id, count(*) OVER (PARTITION BY e) c FROM a361v ORDER BY e, id) s LIMIT 4
+id:int4
+11
+22
+33
+44
+-- SELECT 4
+
+> SELECT id, c FROM (SELECT id, count(*) OVER (PARTITION BY e) c FROM a361v ORDER BY e, id LIMIT 5) s
+id:int4 | c:int8
+11 | 27
+22 | 27
+33 | 27
+44 | 27
+55 | 27
+-- SELECT 5
+
+> SELECT * FROM (SELECT id, row_number() OVER (ORDER BY id) r FROM a361v) s WHERE r < 3
+id:int4 | r:int8
+1 | 1
+2 | 2
+-- SELECT 2
+
+> SELECT * FROM (SELECT id, e, count(*) OVER (PARTITION BY e) n FROM a361v) s WHERE e = 3 ORDER BY id LIMIT 3
+id:int4 | e:int4 | n:int8
+9 | 3 | 27
+20 | 3 | 27
+31 | 3 | 27
+-- SELECT 3
+
+> SELECT * FROM (SELECT id, e, count(*) OVER (PARTITION BY e) n FROM a361v) s WHERE id = 3
+id:int4 | e:int4 | n:int8
+3 | 1 | 28
+-- SELECT 1
+
+> SELECT r % 3, count(*) FROM (SELECT id, row_number() OVER (ORDER BY c) AS r FROM a361v) s GROUP BY r % 3 ORDER BY 1
+?column?:int8 | count:int8
+0 | 100
+1 | 100
+2 | 100
+-- SELECT 3
+
+> EXPLAIN SELECT sum(id) FROM (SELECT id FROM a361v ORDER BY e) s
+QUERY PLAN:text
+Aggregate  (cost=21.84..21.85 rows=1 width=8)
+  ->  Sort  (cost=17.34..18.09 rows=300 width=8)
+        Sort Key: a361v.e
+        ->  Seq Scan on a361v  (cost=0.00..5.00 rows=300 width=8)
+-- EXPLAIN
+
+> EXPLAIN SELECT sum(id) FROM (SELECT id FROM a361v ORDER BY e LIMIT 100) s
+QUERY PLAN:text
+Aggregate  (cost=17.97..17.98 rows=1 width=8)
+  ->  Limit  (cost=16.47..16.72 rows=100 width=8)
+        ->  Sort  (cost=16.47..17.22 rows=300 width=8)
+              Sort Key: a361v.e
+              ->  Seq Scan on a361v  (cost=0.00..5.00 rows=300 width=8)
+-- EXPLAIN
+
+> EXPLAIN SELECT sum(id), sum(e) FROM (SELECT id, e FROM a361v ORDER BY c) s
+QUERY PLAN:text
+Aggregate  (cost=22.59..22.60 rows=1 width=16)
+  ->  Sort  (cost=17.34..18.09 rows=300 width=16)
+        Sort Key: a361v.c
+        ->  Seq Scan on a361v  (cost=0.00..5.00 rows=300 width=16)
+-- EXPLAIN
+
+> EXPLAIN SELECT x.id FROM a361v x JOIN (SELECT id FROM a361v ORDER BY e) s ON s.id = x.id
+QUERY PLAN:text
+Hash Join  (cost=26.09..30.64 rows=300 width=4)
+  Hash Cond: (a361v.id = x.id)
+  ->  Sort  (cost=17.34..18.09 rows=300 width=8)
+        Sort Key: a361v.e
+        ->  Seq Scan on a361v  (cost=0.00..5.00 rows=300 width=8)
+  ->  Hash  (cost=5.00..5.00 rows=300 width=4)
+        ->  Seq Scan on a361v x  (cost=0.00..5.00 rows=300 width=4)
+-- EXPLAIN
+
+> DROP TABLE a361v
+-- DROP TABLE
+
