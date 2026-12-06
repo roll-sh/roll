@@ -237,6 +237,7 @@ async fn seen_by(State(m): State<Mcp>, axum::extract::Path(id): axum::extract::P
         client: None,
         connection: None,
         names: Default::default(),
+        envelope: None,
     };
     let tools = ctx.tools();
     let cost: usize = tools.iter().map(context_tokens).sum();
@@ -267,7 +268,7 @@ async fn toolset_costs(State(m): State<Mcp>, ext: Extensions) -> Response {
     }
     let person = ext.get::<roll_auth::SignedIn>();
     let (upstream, items) = offered(&m, &Wants::All, person.map(|p| p.user.as_str()), person.and_then(gateway::request_session)).await;
-    let ctx = Ctx { m, upstream, items, fronts: false, headers: HeaderMap::new(), principal: Principal::Operator, ip: None, session: None, url_elicitation: false, form_elicitation: false, links: false, modern: false, toolsets: None, readonly: false, metadata: false, search: false, lockdown: false, pick: Default::default(), tasks: false, etags: false, resolve: false, ui: false, client: None, connection: None, as_user: false, names: Default::default() };
+    let ctx = Ctx { m, upstream, items, fronts: false, headers: HeaderMap::new(), principal: Principal::Operator, ip: None, session: None, url_elicitation: false, form_elicitation: false, links: false, modern: false, toolsets: None, readonly: false, metadata: false, search: false, lockdown: false, pick: Default::default(), tasks: false, etags: false, resolve: false, ui: false, client: None, connection: None, as_user: false, names: Default::default(), envelope: None };
     let mut by: std::collections::BTreeMap<String, (usize, usize, usize)> = Default::default();
     for t in ctx.tools() {
         let e = by.entry(t["_meta"]["roll/product"].as_str().unwrap_or("code").to_string()).or_default();
@@ -586,7 +587,12 @@ async fn handle(State(m): State<Mcp>, uri: axum::http::Uri, ext: Extensions, hea
         Some(g) if opens => g.any().await,
         _ => !upstream.is_empty(),
     };
-    let ctx = Arc::new(Ctx { m, upstream, items, fronts, headers, principal, ip, as_user, session, url_elicitation, form_elicitation, links, modern, toolsets, readonly, metadata, search, lockdown, pick, tasks, etags, resolve, ui, client, connection: Some(connection.clone()), names: Default::default() });
+    // One tool call (not a batch): its own rows are its row, so the gate writes no second one.
+    let envelope = ext.get::<roll_auth::EnvelopeRow>().cloned().filter(|_| !batch && messages.len() == 1 && messages[0]["method"] == "tools/call");
+    if let Some(e) = &envelope {
+        e.take();
+    }
+    let ctx = Arc::new(Ctx { m, upstream, items, fronts, headers, principal, ip, as_user, session, url_elicitation, form_elicitation, links, modern, toolsets, readonly, metadata, search, lockdown, pick, tasks, etags, resolve, ui, client, connection: Some(connection.clone()), names: Default::default(), envelope });
     // A call that asked for progress, from a client that takes a stream: answered as one, with
     // progress until the answer (MCP's `notifications/progress`).
     // 2026-07-28's long-lived channel for list changes (SEP-2575): an open stream of its own.
@@ -872,9 +878,19 @@ struct Ctx {
     /// The names of the tools it's offered, worked out once per request (prompts, completions and
     /// read-only checks ask for them).
     names: std::sync::OnceLock<Vec<String>>,
+    /// A token's request that is one tool call: its `POST /v1/mcp` row, which this server took from
+    /// the gate (`roll_auth::EnvelopeRow`): the call's own rows stand for it, or [`envelope_row`].
+    envelope: Option<roll_auth::EnvelopeRow>,
 }
 
 impl Ctx {
+    /// A call of the tool call whose row this server took went through the gate, which writes its row.
+    fn sent(&self) {
+        if let Some(e) = &self.envelope {
+            e.sent();
+        }
+    }
+
     /// The same request's view, as a grant is now (a subscription looks again while it's open).
     fn as_now(&self, g: roll_auth::Grant, session: Option<roll_auth::Grant>) -> Ctx {
         Ctx {
@@ -904,6 +920,7 @@ impl Ctx {
             client: self.client.clone(),
             connection: self.connection.clone(),
             names: Default::default(),
+            envelope: None,
         }
     }
 
@@ -1103,6 +1120,9 @@ impl Ctx {
 
 async fn process(ctx: &Arc<Ctx>, messages: Vec<Value>) -> Vec<Value> {
     let mut responses = Vec::new();
+    let started = std::time::Instant::now();
+    // The one tool call whose row this server took: what it called, for that row.
+    let called = ctx.envelope.as_ref().and_then(|_| messages.first()).map(envelope_call);
     for msg in messages {
         if msg.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
             responses.push(rpc_error(msg.get("id").cloned().unwrap_or(Value::Null), -32600, "jsonrpc must be \"2.0\""));
@@ -1187,7 +1207,8 @@ async fn process(ctx: &Arc<Ctx>, messages: Vec<Value>) -> Vec<Value> {
                 // the gate and the audit log see that tool.
                 let mut unwrapped = None;
                 if ctx.search && args.is_object() && (name == search::RUN || name == search::RUN_READ) {
-                    match search::unwrap(&ctx.usable_tools(), &name, &args) {
+                    // A tool of roll's own the rules hide goes on to the gate, as a call by name does.
+                    match search::unwrap(&ctx.usable_tools(), |n| tools::by_name(n).map(tools::Tool::definition_ref), &name, &args) {
                         Ok((n, a)) => (name, args) = (n, a),
                         Err(r) => unwrapped = Some(r),
                     }
@@ -1224,7 +1245,8 @@ async fn process(ctx: &Arc<Ctx>, messages: Vec<Value>) -> Vec<Value> {
                     rpc_error(id, modern::HEADER_MISMATCH, format!("Header mismatch: {why}"))
                 } else if ctx.metadata && tools::reads_data(&name) {
                     rpc_result(id, json!({ "content": [{ "type": "text", "text": format!("{name} answers stored data (rows, values, objects, logs), and this connection is metadata only (?metadata=1): plans, schemas, metrics and usage. Connect without it to read data.") }], "isError": true }))
-                } else if ctx.readonly && !tool_names(ctx).contains(&name) {
+                } else if ctx.readonly && !tool_names(ctx).contains(&name) && tools::by_name(&name).is_none_or(|t| t.definition_ref()["annotations"]["readOnlyHint"] != true) {
+                    // A read-only tool of roll's own that the rules hide isn't refused here: the gate says why.
                     rpc_result(id, json!({ "content": [{ "type": "text", "text": format!("{name} isn't read-only, and this connection is (?readonly=1): connect without it to change things") }], "isError": true }))
                 } else if ctx.pick.picks() && !ctx.pick.keeps(&name) {
                     rpc_result(id, json!({ "content": [{ "type": "text", "text": format!("{name} isn't on this connection (it picks its tools with tools= or drops some with exclude_tools=): connect with it listed") }], "isError": true }))
@@ -1376,7 +1398,56 @@ async fn process(ctx: &Arc<Ctx>, messages: Vec<Value>) -> Vec<Value> {
         };
         responses.push(if ctx.modern { modern::finish(method, resp) } else { resp });
     }
+    if let (Some(e), Some((name, args))) = (&ctx.envelope, called)
+        && e.sends() == 0
+    {
+        envelope_row(ctx, e, &name, args, started).await;
+    }
     responses
+}
+
+/// The tool a call names, and its arguments: a search-mode run's are the tool it runs.
+fn envelope_call(msg: &Value) -> (String, Value) {
+    let p = &msg["params"];
+    let name = p["name"].as_str().unwrap_or_default();
+    let (name, args) = match p["arguments"]["tool"].as_str() {
+        Some(t) if name == search::RUN || name == search::RUN_READ => (t, &p["arguments"]["arguments"]),
+        _ => (name, &p["arguments"]),
+    };
+    (name.to_string(), roll_access::redact::value(args, tool_product(name)))
+}
+
+/// A token's tool call that sent nothing through the gate (an unknown tool, a refusal on the
+/// connection, a search of the tools): its `POST /v1/mcp` row, which the gate left to this server,
+/// as the gate would have written it, naming the tool.
+async fn envelope_row(ctx: &Arc<Ctx>, e: &roll_auth::EnvelopeRow, name: &str, args: Value, started: std::time::Instant) {
+    let (Some(access), Principal::Grant(g)) = (ctx.m.config.access.clone(), &ctx.principal) else { return };
+    let row = roll_access::store::AuditEvent {
+        id: e.id().to_string(),
+        at: code_sql_now(),
+        grant_id: Some(g.id.to_string()),
+        grant_name: Some(g.name.to_string()),
+        source: "mcp".into(),
+        tool: Some(name.to_string()),
+        method: "POST".into(),
+        route: "/v1/mcp".into(),
+        product: Some("access".into()),
+        action: Some("read".into()),
+        resource: None,
+        decision: "allow".into(),
+        approval: None,
+        status: 200,
+        args: Some(args),
+        ip: ctx.ip.map(|i| i.to_string()),
+        duration_ms: started.elapsed().as_millis() as i64,
+        client: ctx.client.as_deref().map(str::to_string),
+        user: g.user.as_deref().map(str::to_string),
+        connection: ctx.connection.as_deref().map(str::to_string),
+        rule: None,
+    };
+    if let Some(row) = access.store.queue_audit(row) {
+        let _ = tokio::task::spawn_blocking(move || access.store.audit(&row)).await;
+    }
 }
 
 /// Whose an ETag is: the grant, or the operator (never shared across callers).
@@ -1905,6 +1976,7 @@ async fn call_as(ctx: &Arc<Ctx>, name: &str, args: Value, quiet: Option<&str>) -
     } else {
         let set = ctx.m.sets.iter().find(|s| s.tools().iter().any(|t| t["name"] == name))?;
         let headers = forward_headers(&ctx.headers, &args);
+        ctx.sent();
         (set.call(ctx.m.api.clone(), headers, ext, name.to_string(), args.clone()).await, "tool".to_string())
     };
     // Step-up (SEP-835): an OAuth connection's refusal names the rule it needs as a scope the
@@ -2183,6 +2255,8 @@ async fn guard_route(ctx: &Arc<Ctx>, method: &str, route: &str, body: Option<Val
 /// the value (the arguments aren't kept).
 async fn refused_audit(ctx: &Arc<Ctx>, name: &str, found: &guard::Found, started: std::time::Instant) {
     let Some(access) = ctx.m.config.access.clone() else { return };
+    // This row is the call's.
+    ctx.sent();
     let (grant_id, grant_name) = match &ctx.principal {
         Principal::Grant(g) => (Some(g.id.to_string()), Some(g.name.to_string())),
         Principal::Operator => (None, None),
@@ -2338,6 +2412,7 @@ async fn run(ctx: &Arc<Ctx>, t: &tools::Tool, args: &Value, ext: Extensions) -> 
         Err(e) => return tool_error(format!("couldn't build the request: {e}"), json!({})),
     };
     req.extensions_mut().extend(ext);
+    ctx.sent();
     let resp = match ctx.m.api.clone().oneshot(req).await {
         Ok(r) => r,
         Err(e) => match e {},
@@ -2364,6 +2439,7 @@ async fn run_upstream(ctx: &Arc<Ctx>, o: &gateway::Offered, args: &Value, ext: E
         Err(e) => return tool_error(format!("couldn't build the request: {e}"), json!({})),
     };
     req.extensions_mut().extend(ext);
+    ctx.sent();
     let resp = match ctx.m.api.clone().oneshot(req).await {
         Ok(r) => r,
         Err(e) => match e {},

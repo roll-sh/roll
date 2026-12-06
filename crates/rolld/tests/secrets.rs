@@ -1388,6 +1388,10 @@ async fn each_service_reads_its_own_folder_and_its_variables_move_there_as_the_c
         let url = format!("{secrets}/secrets?path=/services/{worker}");
         async move { r.get(&url).await.as_array().unwrap().iter().map(|s| s["key"].as_str().unwrap().to_string()).collect::<Vec<_>>() }
     };
+    // A reference into another service's folder is a way to read it: roll secrets' reveal there.
+    let blind = token("blind", json!({ "read": "allow", "write": "allow" })).await;
+    let (s, e) = as_token(blind, reqwest::Method::PATCH, format!("{}/variables", env(&web)), Some(json!({ "set": { "CACHE": "${{ worker.WORKER_ONLY }}" } }))).await;
+    assert!(s == 403 && e.contains("WORKER_ONLY"), "{s} {e}");
 
     // Someone who may only read roll secrets: refused, and nothing moves.
     let reader = token("reader", json!({ "read": "allow", "reveal": "allow" })).await;

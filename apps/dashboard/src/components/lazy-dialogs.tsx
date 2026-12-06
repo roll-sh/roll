@@ -1,4 +1,4 @@
-import { Suspense, useEffect, useState, type ComponentProps } from "react";
+import { Suspense, useEffect, useState, type ComponentProps, type ComponentType } from "react";
 import type { Dialog as DialogView, DialogSheet as DialogSheetView } from "./agents/ui/dialog";
 import { onDemand, useWarm } from "./on-demand";
 
@@ -37,4 +37,27 @@ export function ShellDialog(props: ComponentProps<typeof DialogView>) {
       <Plain {...props} />
     </Suspense>
   ) : null;
+}
+
+/**
+ * A page's dialog or drawer that's mounted closed and opened by a prop (`open`, a value to show):
+ * its code loads once the page is idle or when `opened` first says so, and it stays mounted from
+ * then on, so it plays its way out. The same props as the dialog itself.
+ */
+export function whenOpened<P extends object>(load: () => Promise<ComponentType<P>>, opened: (props: P) => boolean) {
+  const View = onDemand(load);
+  const warm = [View];
+  return function WhenOpened(props: P) {
+    useWarm(warm, true);
+    const now = opened(props);
+    const [seen, setSeen] = useState(now);
+    useEffect(() => {
+      if (now) setSeen(true);
+    }, [now]);
+    return seen || now ? (
+      <Suspense fallback={null}>
+        <View {...props} />
+      </Suspense>
+    ) : null;
+  };
 }

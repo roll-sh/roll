@@ -771,18 +771,7 @@ export function formatHeaders(rules: HeaderRule[]): string {
   return rules.flatMap((r) => Object.entries(r.set).map(([k, v]) => `${r.replace ? "!" : ""}${r.path ? `${r.path} ` : ""}${k}: ${v}`)).join("\n");
 }
 
-/** An allow list as typed, one network per line with an optional description after it. */
-export function parseAllowList(text: string): IpRule[] {
-  return text
-    .split("\n")
-    .map((l) => l.trim())
-    .filter(Boolean)
-    .map((l) => {
-      const [cidr, ...rest] = l.split(/\s+/);
-      const description = rest.join(" ").replace(/^#\s*/, "");
-      return description ? { cidr, description } : { cidr };
-    });
-}
+export { parseAllowList } from "./allow-list";
 
 /** How an environment differs from another (`GET …/diff?from=`): never a value. */
 export interface EnvironmentDiff {
@@ -1432,6 +1421,8 @@ export interface VariablesMove {
   moved?: string[];
   /** Links' keys written as roll secrets' own links in the folder (docs/apps/links-in-secrets.md). */
   links?: string[];
+  /** Why roll secrets refused the links' keys: they stay roll apps', and the variables moved without them. */
+  links_refused?: string;
   kept?: { name: string; why: string }[];
   seq?: number;
   request?: string;

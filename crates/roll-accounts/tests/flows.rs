@@ -1831,6 +1831,28 @@ async fn ssh_keys_sign_one_person_in_to_the_ssh_listener() {
     assert_eq!(env.call(&mut ada, Method::DELETE, &format!("/v1/accounts/me/ssh-keys/{id}"), None).await.status, StatusCode::NO_CONTENT);
     assert_eq!(env.accounts.ssh_key_person(&key.fingerprint(), true).unwrap(), None);
     assert!(ada_id.starts_with("usr_"));
+    // A key from before the proof (unverified) signs in until its deadline, never after; bob
+    // proving it moves it to him, and ada is told, never with the key.
+    let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(env._dir.path().join("accounts.db")), "accounts").unwrap();
+    let (fp, line) = (other.fingerprint(), other.line());
+    let public_key = line.split_whitespace().take(2).collect::<Vec<_>>().join(" ");
+    db.write(|c| c.execute("INSERT INTO ssh_keys (id, user_id, fingerprint, public_key, name, created_at) VALUES ('ssh_old', ?, ?, ?, 'old laptop', 0)", code_sql::params![ada_id, fp, public_key])).unwrap();
+    assert_eq!(env.accounts.ssh_key_person(&fp, false).unwrap().as_deref(), Some(ada_id.as_str()));
+    env.accounts.set_ssh_unverified_until(0);
+    assert_eq!(env.accounts.ssh_key_person(&fp, false).unwrap(), None);
+    let nonce = env.call(&mut bob, Method::POST, "/v1/accounts/me/ssh-keys/challenge", Some(json!({ "public_key": line }))).await.json["nonce"].as_str().unwrap().to_string();
+    assert_eq!(env.call(&mut bob, Method::POST, "/v1/accounts/me/ssh-keys", add(other.line(), other.sign(&nonce))).await.status, StatusCode::CREATED);
+    assert!(env.accounts.ssh_key_person(&fp, false).unwrap().is_some_and(|u| u != ada_id), "bob's, verified");
+    let mut told = None;
+    for _ in 0..100 {
+        told = std::fs::read_dir(&env.outbox).unwrap().filter_map(|e| e.ok()).filter(|e| !e.file_name().to_string_lossy().starts_with('.')).map(|e| serde_json::from_slice::<Value>(&std::fs::read(e.path()).unwrap()).unwrap()).find(|m| m["to"] == "ada@example.com" && m["subject"].as_str().unwrap().contains("SSH key"));
+        if told.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let told = told.expect("ada is mailed").to_string();
+    assert!(told.contains(&fp) && !told.contains(public_key.split(' ').nth(1).unwrap()) && !told.contains("bob"), "{told}");
     // Proving a key is sudo mode: an old session can't start.
     env.accounts.set_sudo_window(1);
     tokio::time::sleep(Duration::from_millis(20)).await;

@@ -946,35 +946,48 @@ pub enum Mcp {
     Audit {
         #[command(subcommand)]
         what: Option<AuditCmd>,
-        /// csv or jsonl: the matching events as that, for a spreadsheet or a log tool.
-        #[arg(long)]
-        format: Option<String>,
-        /// Only this token (tok_…).
-        #[arg(long)]
-        token: Option<String>,
-        /// Only this MCP connection (conn_…): one agent session's calls.
-        #[arg(long)]
-        connection: Option<String>,
-        /// Only what this person did (usr_…).
-        #[arg(long)]
-        user: Option<String>,
-        /// mcp, api, session, product, access, accounts or gateway.
-        #[arg(long)]
-        source: Option<String>,
-        #[arg(long)]
-        product: Option<String>,
-        /// allow, deny or ask.
-        #[arg(long)]
-        decision: Option<String>,
-        /// Who touched this resource (or anything under it: a cluster's indices).
-        #[arg(long)]
-        resource: Option<String>,
-        /// read, write, delete, reveal, deploy or admin.
-        #[arg(long)]
-        action: Option<String>,
-        #[arg(long, default_value_t = 50)]
-        limit: usize,
+        #[command(flatten)]
+        filters: Box<AuditFilters>,
     },
+}
+
+/// `roll mcp audit`'s filters (boxed in [`Mcp::Audit`]: they're the largest of its arguments).
+#[derive(clap::Args)]
+pub struct AuditFilters {
+    /// csv or jsonl: the matching events as that, for a spreadsheet or a log tool.
+    #[arg(long)]
+    format: Option<String>,
+    /// Only this token (tok_…).
+    #[arg(long)]
+    token: Option<String>,
+    /// Only this MCP connection (conn_…): one agent session's calls.
+    #[arg(long)]
+    connection: Option<String>,
+    /// Only what this person did (usr_…).
+    #[arg(long)]
+    user: Option<String>,
+    /// mcp, api, session, product, access, accounts or gateway.
+    #[arg(long)]
+    source: Option<String>,
+    #[arg(long)]
+    product: Option<String>,
+    /// allow, deny or ask.
+    #[arg(long)]
+    decision: Option<String>,
+    /// Who touched this resource (or anything under it: a cluster's indices).
+    #[arg(long)]
+    resource: Option<String>,
+    /// read, write, delete, reveal, deploy or admin.
+    #[arg(long)]
+    action: Option<String>,
+    /// Only from this time on (RFC 3339, or a date: from its start, UTC).
+    #[arg(long)]
+    since: Option<String>,
+    /// Only before this time (RFC 3339, or a date: before its start, UTC).
+    #[arg(long)]
+    before: Option<String>,
+    #[arg(long, default_value_t = 50)]
+    limit: usize,
 }
 
 #[derive(Subcommand)]
@@ -2186,9 +2199,15 @@ pub async fn mcp(api: &Api, json_out: bool, cmd: Mcp) -> anyhow::Result<()> {
                 println!("digest #{}  {}", s(&g["seq"]), when(&g["at"]));
             }
         }
-        Mcp::Audit { what: None, format, token, connection, user, source, product, decision, resource, action, limit } => {
+        Mcp::Audit { what: None, filters } => {
+            let AuditFilters { format, token, connection, user, source, product, decision, resource, action, since, before, limit } = *filters;
             let mut q = url::form_urlencoded::Serializer::new(String::new());
             q.append_pair("limit", &limit.to_string());
+            for (k, t) in [("since", since), ("before", before)] {
+                if let Some(t) = t {
+                    q.append_pair(k, &crate::secrets::parse_time(&t)?.to_string());
+                }
+            }
             for (k, v) in [("grant", token), ("connection", connection), ("user", user), ("source", source), ("product", product), ("decision", decision), ("resource", resource), ("action", action), ("format", format.clone())] {
                 if let Some(v) = v {
                     q.append_pair(k, &v);
