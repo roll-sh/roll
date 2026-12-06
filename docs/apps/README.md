@@ -3797,10 +3797,12 @@ move to the target's preview domain (a label taken there is a 409); its canvas c
 with it. Every live environment then redeploys its live deployment onto the new project's network
 and rules (its signing rule, egress, spend limits) without holding later pushes; an environment
 that didn't is in the answer's `failed`. The old project's networks go once nothing runs on them.
-Its domains, variables, environments and history go with it. Admin on the service, and admin on
-apps in the target project for a scoped token or a person's session (a rule on the service's id
-alone would match it anywhere); another owner's project is a 403.
-`api.rs::a_service_moves_to_another_project`.
+Its domains, variables, environments and history go with it. Link keys roll apps wrote in its
+folders leave the old project first, as a transfer's do (below; a move with links is refused, so
+these are only keys a refused delete left there before); what stays is in the answer's `left_out`.
+Admin on the service, and admin on apps in the target project for a scoped token or a person's
+session (a rule on the service's id alone would match it anywhere); another owner's project is a
+403. `api.rs::a_service_moves_to_another_project`.
 
 ### Moving to another owner
 
@@ -3835,6 +3837,18 @@ nothing moved), and in that same write:
   its bill until its new owner resumes an environment (`roll apps env -e production --resume`,
   `PUT … {paused: false}`), which loads its live deployment with the project's variables as they
   are then. A paused environment deploys nothing, from a push, a hook, a tag or a person.
+- **Its link keys leave the old project's folders**, just before the write, while the old project
+  still stands for the service: the keys roll apps recorded writing for its links (`link_keys`:
+  only the folder's own `no-inherit` keys linked to that resource, never a key a person put
+  there) are deleted from each environment's `/services/<id>` as whoever accepts it, with
+  roll secrets' immediate retire (#2016), so the bucket, stream, queue and search credentials it
+  issued for them end at once. Nothing reads them once the service is gone, and its new project's
+  links write their own. A delete roll secrets refuses (the acceptor can't write the old project,
+  it needs approval) never holds the transfer: the keys stay, `left_out` counts them, the old
+  side's trail names them and why, and they're kept (`left_link_keys`) for the service's next move
+  or delete to try again, which succeeds only where the old project still stands for it (an
+  operator's project); elsewhere whoever may write that project deletes them there. The old
+  folder itself stays: it holds the variables the service moved there, the old owner's.
 - **What was its old owner's is dropped**: links either way (their own credentials go to the
   revocation queue, their branches to the branch cleanup, both retried until done), `roll://`
   references, logins (Git, registry, roll's GitHub App), deploy hooks, the image tag it followed
@@ -3876,7 +3890,7 @@ isn't touched by a later finish.
 
 The answer names nothing of the old owner's: `dropped` counts its links and names what was the
 service's own, `left_out` names the `roll://` variables (the service's own names) and counts the
-old project's secrets (never copied across owners: its environments get the new project's),
+link keys left in the old project's folders and the old project's secrets (never copied across owners: its environments get the new project's),
 `domains` are the ones to prove again, `paused` its environments. Names stay on the old side:
 `service.transferred_out` in the old project's trail has them, `service.transferred` on the
 service (its new owner's from here) hasn't. Both are written in the accept's write.
