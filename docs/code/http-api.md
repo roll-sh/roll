@@ -391,9 +391,9 @@ own reviewer all leave the same records.
 ```
 Reviewer = {kind: "user" | "agent" | "app" | "roll", name, app: string | null /* the review app's id */}
 Review   = {id /* rv_… */, change, revision /* the change revision it reviewed */, head, reviewer: Reviewer,
-            verdict: "approve" | "request_changes" | "comment", body, source: "roll" | "github", url: string | null,
+            verdict: "approve" | "request_changes" | "comment", body, source: "roll" | the host's kind ("github", "gitlab", "gitea"…), url: string | null,
             outside: bool /* its author can't push to the repo (GitHub's author_association, or a roll caller without write access); MCP's lockdown withholds it */,
-            decides: bool /* its verdict counts toward the rules; false for reviews shown for information (Gitea's and Forgejo's: hosts/gitea.md) */,
+            decides: bool /* its verdict counts toward the rules; false for reviews shown for information (Gitea's, Forgejo's and Bitbucket Data Center's: hosts.md's table) */,
             stale: bool /* reviewed an older revision */, dismissed: bool, dismissed_by: string | null,
             dismiss_reason: string | null, created_at, updated_at,
             ai: null | ReviewAi /* roll's reviewer only, see "roll's reviewer" */,
@@ -1408,6 +1408,9 @@ Connection = {id /* hc_… */, kind, base_url, scheme: string | null, username: 
               product: "gitea" | "forgejo" | null /* which product a gitea-kind host is (Forgejo answers /api/forgejo/v1/version); null when unknown */,
               account_note: string | null /* why the host can't say who the token is, when it can't: until it can,
                                              comments and verdicts on its repos aren't read (no @roll, no host approvals) */,
+              refused_at: number | null /* when the host last refused the token (401: revoked, expired), noticed by a
+                                           reconcile or the picker; null again once a call with it works or it's replaced */,
+              replaced_at: number | null /* when the token was last replaced in place */,
               repos: string[] /* owner/name connected through it (in lists) */}
 GET    /v1/code/owners/{owner}/hosts → {connections: Connection[]}
 POST   /v1/code/owners/{owner}/hosts {kind, base_url? /* default the host's public one; required for gitea, and for azure
@@ -1416,6 +1419,12 @@ POST   /v1/code/owners/{owner}/hosts {kind, base_url? /* default the host's publ
        username? /* a bitbucket API token's account email; bitbucket-dc: a personal token's username, for git (roll asks the server when it's left out) */, workspace? /* required for bitbucket */, label?} → 201 Connection
        made only once the host takes the token (one page of the repositories it reaches); 422 the host refused it;
        400 github (roll's App) or git (a plain remote's login goes with the repo), or what the host needs is missing
+PUT    /v1/code/owners/{owner}/hosts/{id} {token, username?, scheme? /* left out: the connection's own */} → Connection
+       the token replaced in place, so its repos stay connected: kept only once the host takes it and it acts as the account the
+       connection was made as (by the host's id for the account, else its name; a connection that never learned its account:
+       the token must reach each of its repos, as the same repository by the host's id). Then refused_at is null and its repos
+       are woken (a look now; mirrors retry within their backoff). 409 another account's token (add it as a new connection and
+       reconnect repos through it: PUT …/remote), 422 the host refused it or can't say whose it is, 404 another owner's
 DELETE /v1/code/owners/{owner}/hosts/{id} → 204   the token is forgotten; repos connected through it stay, disconnected
        (remote.connected false, the mirror paused) until connected again (PUT …/remote)
 GET    /v1/code/owners/{owner}/hosts/{id}/repos?search=&cursor=&limit= → {repos: [{path, id, description, private, archived,
