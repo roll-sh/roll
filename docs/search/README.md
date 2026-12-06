@@ -1461,7 +1461,7 @@ through roll.
     `cluster.browser_key.create`/`.revoke`/`.rotate`/`.copy`/`.prune`,
     `cluster.remote.link`/`.unlink`, `cluster.alert.create`/`.delete`/`.test`,
     `cluster.site_verification.start`/`.delete`/`.check`, `cluster.console.request`,
-    `cluster.repository.put`, `cluster.migrate.start`, `cluster.index.create`/`.delete`/
+    `cluster.repository.put`, `cluster.connector.stream_link`, `cluster.migrate.start`, `cluster.index.create`/`.delete`/
     `.mapping.set`/`.settings.set`/`.refresh`/`.bulk`/`.delete_by_query`/`.update_by_query`,
     `cluster.doc.create`/`.put`/`.delete`, `cluster.synonyms.put`/`.delete`/`.rule.put`/
     `.rule.delete`, `cluster.query_rules.put`/`.delete`, `cluster.judgments.put`/`.delete`/
