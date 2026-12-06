@@ -50,6 +50,17 @@ pub trait FillRows: Send {
         self.fill(b, max)
     }
 
+    /// `fill` for a reader that reads nothing of the rows (a bare `count(*)`): how many rows
+    /// it would append, up to `max` (none: done), `b` its scratch (left empty). A store
+    /// `Scan` counts a row block's rows where they lie (`Scan::fill_count`).
+    fn fill_count(&mut self, b: &mut RowBatch, max: usize) -> crate::error::Result<usize> {
+        b.clear();
+        self.fill(b, max)?;
+        let n = b.len();
+        b.clear();
+        Ok(n)
+    }
+
     /// Whether `fill_lazy` may leave rows unmade: a store scan with column blocks (storage
     /// format 5) among its sources.
     fn lazy(&self) -> bool {
@@ -112,6 +123,12 @@ impl FillRows for super::Scan {
         self.fill_batch_keyed(b, max, want)
     }
 
+    fn fill_count(&mut self, b: &mut RowBatch, max: usize) -> crate::error::Result<usize> {
+        let n = self.fill_count(b, max);
+        b.clear();
+        n
+    }
+
     fn lazy(&self) -> bool {
         self.has_cols()
     }
@@ -136,6 +153,10 @@ impl<F: FillRows> FillRows for BulkFill<F> {
 
     fn fill_keyed(&mut self, b: &mut RowBatch, max: usize, want: &mut dyn WantKeys) -> crate::error::Result<()> {
         super::bulk_read(|| self.0.fill_keyed(b, max, want))
+    }
+
+    fn fill_count(&mut self, b: &mut RowBatch, max: usize) -> crate::error::Result<usize> {
+        super::bulk_read(|| self.0.fill_count(b, max))
     }
 
     fn lazy(&self) -> bool {

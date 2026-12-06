@@ -1102,6 +1102,9 @@ pub fn fill_source<F: FillRows + 'static>(f: F, bulk: bool) -> Source {
 /// Rows a fill asks for at a time.
 const FILL: usize = 256;
 
+/// Rows a count's fill counts at a time (`Reader::next_count`).
+const COUNT_FILL: usize = FILL * 16;
+
 /// A scan's batch kernels (`vector`) over a fill's rows decoded as columns
 /// (`storage::cols`): the filter's outcome per row, and the bottom hash join probe's lookup
 /// (`pipe::Probe::int_key_col`). A row they can't decide (`odd`: a value its column's
@@ -1655,6 +1658,24 @@ impl<'a> Pre<'a> {
         self.live_set = false;
     }
 
+    /// Whether the plan reads nothing of the rows and the batch aggregates them all whatever
+    /// they hold, so its rows can be counted alone (`Reader::next_count`): no filter, probe or
+    /// group key, every aggregate a count(*) whose state is a count. `Partials::batch_run` then
+    /// refuses no run (its refusals are other arguments' and states', a key's, a sum's
+    /// overflow), nor `batch_row` a row (count(*)'s value is a constant).
+    fn counts(&self, spec: &super::partial::Spec) -> bool {
+        use super::partial::Partial;
+        let p = &self.plan;
+        self.agg
+            && !p.reads
+            && p.filter.is_none()
+            && p.probe.is_none()
+            && p.keys.is_empty()
+            && spec.words.is_none()
+            && p.args.len() == spec.aggs.len()
+            && p.args.iter().zip(&spec.aggs).all(|(a, (_, _, st))| matches!((a, st), (super::vector::AggArg::Star, Partial::Count(_))))
+    }
+
     /// `live` for the run `decode` decoded (made only where read: `aggregate`, `eval_nums`).
     fn fill_live(&mut self) {
         use super::vector::Tri;
@@ -1993,6 +2014,31 @@ impl<'c> Reader<'c> {
             self.batch.advance();
         }
         Some(Ok(start..start + n))
+    }
+
+    /// Whether `next_count` may give the next runs: a fill read a batch at a time, all of it
+    /// taken, by no key and with no rows left unmade.
+    fn can_count(&self) -> bool {
+        matches!(self.src, Source::Fill(_)) && self.lazy.is_none() && self.want.is_none() && self.batch.remaining() == 0
+    }
+
+    /// `next_run` for a reader that reads nothing of the rows (`Pre::counts`): how many, none
+    /// of them in `batch` (`FillRows::fill_count`), as a run of that length.
+    fn next_count(&mut self) -> Option<Result<std::ops::Range<usize>>> {
+        let Source::Fill(f) = &mut *self.src else { return None };
+        if self.left == 0 || self.done {
+            return None;
+        }
+        let n = match f.fill_count(self.batch, self.left.min(COUNT_FILL)) {
+            Ok(n) => n,
+            Err(e) => return Some(Err(e)),
+        };
+        if n == 0 {
+            self.done = true;
+            return None;
+        }
+        self.left -= n;
+        Some(Ok(0..n))
     }
 
     /// `next_row` of a reader of column blocks' rows without `Pre` (storage format 5,
@@ -3716,12 +3762,18 @@ fn partial_chunk<'d>(
     let mut pre_off = false;
     // (What each decoded row comes to, `Pre::fates`.)
     let mut fates: Vec<u8> = Vec::new();
+    // (Rows only counted, none read (`Pre::counts`): from the second run on, once the batch
+    // aggregated one.)
+    let mut counting = false;
     loop {
         if pre_off {
             pre = None;
         }
         if let Some(pre) = &mut pre {
-            let run = scan.next_run();
+            let run = match counting {
+                true => scan.next_count(),
+                false => scan.next_run(),
+            };
             if !matches!(run, Some(Ok(_))) {
                 scan.credit_all();
             }
@@ -3745,9 +3797,26 @@ fn partial_chunk<'d>(
             let pa_run = run.len();
             // (The whole run at once where the batch decides every row; else row by row.)
             if pre.aggregate(&mut pa) {
+                counting = counting || (pre.counts(spec) && scan.can_count());
                 read += pa_run as u64;
                 pre.worth(pa_run, pa_run as u64);
                 RUN_ROWS.fetch_add(pa_run as u64, std::sync::atomic::Ordering::Relaxed);
+                if full(&pa) && !send_part(&mut pa, &mut read) {
+                    return (false, pa);
+                }
+                continue;
+            }
+            // (A counted run's rows aren't in the batch for the row path. Unreachable: `Pre::
+            // counts` takes only plans the batch aggregates whole. Were one refused, its rows go
+            // into the part one at a time as the row path's kernel adds them, which reads no
+            // column of a count(*).)
+            if counting {
+                debug_assert!(false, "a counted run the batch didn't aggregate");
+                for r in 0..pa_run {
+                    let added = pa.batch_row(&pre.plan, &pre.cols, &pre.nums, r);
+                    debug_assert!(added, "a counted row the part didn't take");
+                }
+                read += pa_run as u64;
                 if full(&pa) && !send_part(&mut pa, &mut read) {
                     return (false, pa);
                 }
