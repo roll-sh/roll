@@ -4745,10 +4745,10 @@ async fn a_leaked_key_in_an_environment_with_approvals_gets_a_change_request_ins
     let api = Api::new().await;
     sendgrid_in_production(&api).await;
     // An approver is a member who may review there.
-    let (_, inv) = api.call(Method::POST, &format!("/v1/workspace/projects/{}/invites", api.project), Some(json!({ "email": "fake_lead@example.com", "role": "admin" }))).await;
+    let (_, inv) = api.call(Method::POST, &format!("/v1/workspace/projects/{}/invites", api.project), Some(json!({ "email": "bob@example.com", "role": "admin" }))).await;
     let t = inv["url"].as_str().unwrap().split("token=").nth(1).unwrap().to_string();
-    assert_eq!(api.signed_in("fake_lead", false, Method::POST, &format!("/v1/workspace/invites/{t}/accept"), None).await.0, StatusCode::OK);
-    api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": true, "approvals": 1, "approvers": ["operator", "usr_fake_lead"] }))).await;
+    assert_eq!(api.signed_in("bob", false, Method::POST, &format!("/v1/workspace/invites/{t}/accept"), None).await.0, StatusCode::OK);
+    api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": true, "approvals": 1, "approvers": ["operator", "usr_bob"] }))).await;
     api.ok(Method::PATCH, "", Some(json!({ "leaks": { "rotate": "managed" } }))).await;
     let start = api.ok(Method::GET, "/events?latest=1", None).await["next"].as_i64().unwrap();
     leak_in_code(&api, "SG.key-1").await;
@@ -4766,7 +4766,7 @@ async fn a_leaked_key_in_an_environment_with_approvals_gets_a_change_request_ins
     api.secrets.set_notifier(mails.clone());
     api.secrets.sweep_notifications().unwrap();
     let sent = mails.mails.lock().unwrap().clone();
-    assert!(sent.len() == 1 && sent[0].0 == "usr_fake_lead" && sent[0].2.starts_with("SENDGRID_API_KEY's value leaked") && !format!("{sent:?}").contains("SG."), "{sent:?}");
+    assert!(sent.len() == 1 && sent[0].0 == "usr_bob" && sent[0].2.starts_with("SENDGRID_API_KEY's value leaked") && !format!("{sent:?}").contains("SG."), "{sent:?}");
 
     let (s, _) = api.call(Method::POST, &format!("/environments/production/requests/{id}/apply"), None).await;
     assert_eq!(s, StatusCode::CONFLICT, "not before its approvals");
