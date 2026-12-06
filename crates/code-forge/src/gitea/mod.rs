@@ -127,53 +127,58 @@ impl Client {
     ///
     /// One read ([`Client::read_reviews`]): the count (`X-Total-Count`), every page last to first
     /// at the instance's page size, the count again. It's refused when the count is missing or
-    /// changed, a page is longer than the page size, or a review is read twice, and there are
-    /// more than [`MAX_REVIEW_PAGES`] pages is [`ForgeError::TooMany`]. Two reads are accepted only
-    /// when they agree on every review's id, state, `dismissed`, `stale`, commit and `updated_at`,
-    /// in order, with the same count at both ends of both. No clock is compared.
+    /// changed, a page is longer than the page size, or a review is read twice, and more than
+    /// [`MAX_REVIEW_PAGES`] pages is [`ForgeError::TooMany`]. Two reads are accepted only when they
+    /// agree on every review's id, author (the account's id and login: both hosts load each row's
+    /// author by its current name, so a rename mid-read shows), state, `dismissed`, `stale`, commit
+    /// and `updated_at`, in order, with the same count at both ends of both. No clock is compared.
     ///
-    /// Why one read isn't enough, and two are. The list is the `review` rows of the pull
-    /// request's issue in (`created_unix`, `id`) order, paged by offset (`FindReviews`); on Forgejo
-    /// other people's pending reviews aren't rows of it (`review_list.go`, `PendingVisibleByUser`),
-    /// on Gitea they are, counted but left out of the page (`ToPullReviewList`). What writes it, on
-    /// both (`models/issues/review.go`, `services/pull`, the API):
+    /// The list is the `review` rows of the pull request's issue in (`created_unix`, `id`) order,
+    /// paged by offset (`FindReviews`). On Forgejo other people's pending reviews aren't rows of
+    /// it (`review_list.go`, `PendingVisibleByUser`); on Gitea they are, counted but left out of the
+    /// page (`ToPullReviewList`). What writes it, on both (`models/issues/review.go`,
+    /// `services/pull`, the API):
     ///
-    /// - A review created, a review requested (`AddReviewRequest`, `AddTeamReviewRequest`): a
-    ///   row added after every other (`created_unix` is now).
-    /// - A pending review submitted (`SubmitReview`): the row keeps its `created_unix` and
-    ///   changes in place (`content, type, official, commit_id, stale`), and in the same
-    ///   transaction the reviewer's request row, if any, is deleted. On Gitea the row was already
-    ///   in the list; on Forgejo it wasn't, so it appears mid-list, the one way a row is added
-    ///   anywhere but the end.
-    /// - A review dismissed or brought back (`DismissReview`, `dismissed`), marked stale on a push
-    ///   or not stale (`MarkReviewsAsStale`, `MarkReviewsAsNotStale`), the official flag
-    ///   recomputed (`official`, raw SQL): changes in place, never a move.
-    /// - A review deleted (`DeleteReview`), a request withdrawn (`RemoveReviewRequest`,
-    ///   `RemoveTeamReviewRequest`), a submit's request row: rows deleted. Nothing else removes a
-    ///   row from the list (nothing turns a review back into a pending one), and ids are never
-    ///   used again.
-    /// - A reviewer's account deleted: their reviews stay, as the ghost user's.
-    /// - `InsertReviews` writes rows with old `created_unix`, but only when a repository is
-    ///   migrated in, before anyone reads its pull requests.
+    /// - A review created or requested (`CreateReview`, `AddReviewRequest`,
+    ///   `AddTeamReviewRequest`): a row at the end (`created_unix` is now). Creating an approval or
+    ///   a request for changes deletes the reviewer's request row and dismisses their older ones,
+    ///   in the same transaction.
+    /// - A pending review submitted (`SubmitReview`): the row keeps its `created_unix` and changes
+    ///   in place (`content, type, official, commit_id, stale`). For an approval or a request for
+    ///   changes the same transaction deletes the reviewer's request row and, in an organization,
+    ///   the requests of the reviewer's teams; a comment deletes nothing. On Gitea the row was
+    ///   already in the list; on Forgejo it wasn't, so it appears mid-list: the one way a row
+    ///   enters anywhere but the end.
+    /// - A review dismissed or brought back, marked stale or not, the official flag recomputed:
+    ///   changes in place, never a move.
+    /// - A review deleted, a request withdrawn: rows deleted. Nothing else removes a row (nothing
+    ///   turns a review back into a pending one), and ids are never used again.
+    /// - A reviewer's account deleted: their reviews stay, as the ghost user's (renamed in place).
     ///
-    /// So rows move only by deletions before them (left, towards pages not yet read: the row that
-    /// crosses a page edge is read twice, and refused) and by Forgejo's mid-list submit (right,
-    /// towards pages already read). A row `r` that's in the list throughout a read is missed only
-    /// on Forgejo, if a submit put a row before it while the read was between `r`'s page and the
-    /// one above (Gitea's submits change a row in place, so its other people's pending rows, which
-    /// nobody reads, never come into this):
-    /// `r` crosses into the page already read. The count is then one more, unless a row was
-    /// deleted in the same read; a deletion before `r` moves it back (it's read), and a deletion
-    /// of a row nobody read needs a row that was added unread (one more addition). So with the
-    /// count equal at both ends, a read that missed `r` returned a row deleted during it. If the
-    /// first read missed `r`, the second can't return that deleted row; if only the second missed
-    /// it, the first returned `r`. Either way the two differ. Two reads that agree have therefore
-    /// read every review that was in the list from the first count to the last, each review's
-    /// state as both reads found it. A state that
-    /// changes in place after both reads passed its page (a dismissal, say) isn't in this answer
-    /// and is in the next read's: the host sends no webhook for a dismissal, so reconcile reads
-    /// the merge requests whose approvals decide first (docs/code/hosts/gitea.md, "A dismissal takes
-    /// up to ten minutes to reach roll").
+    /// Why two reads that agree are whole. Between two page fetches, the part of the list not yet
+    /// read (the offsets below the lowest page read) holds the same number of rows. A row that
+    /// enters it from the pages already read is read twice, and that read is refused. So in a read
+    /// that isn't refused, each review pushed out of the unread part unread (a row appeared before
+    /// it) or deleted from it was replaced by a row that became visible during this read; a read
+    /// that misses k reviews present from its start to its end returns at least k reviews that
+    /// weren't visible when it began. (Rows `[a, r, x, d]`, two a page: `d` deleted, page 2 is
+    /// `[x]`; a pending `S` from before `a` submitted, page 1 is `[S, a]`; count 4 at both ends, `r`
+    /// missed, and `S` returned.) A review that wasn't visible when the second read began was
+    /// visible at no point of the first, since a review never goes back to pending and ids aren't
+    /// reused, so the first read didn't return it: if the second read missed a review, the two
+    /// differ; if only the first did, the second returned it. Two reads that agree have read
+    /// every review that was in the list from the first count to the last, each review's state
+    /// as both reads found it.
+    ///
+    /// This assumes `created_unix` only increases. A host clock stepping back, or reviews migrated
+    /// in with future times, could place a new pending review mid-list on Gitea, where it's
+    /// counted but not shown, and push a review out unread with nothing returned in its place.
+    ///
+    /// A state that changes in place after both reads passed its page (a dismissal, say) isn't in
+    /// this answer and is in the next read's: the host sends no webhook for a dismissal, so
+    /// reconcile reads the merge requests whose approvals decide first (docs/code/hosts/gitea.md,
+    /// "A dismissal takes up to ten minutes to reach roll"). One pair is at most 85 requests: the
+    /// page size, then twice the count, 40 pages and the count.
     ///
     /// Any failure of the read but a lost connection (`Unauthorized`, `NotFound`) or a host to
     /// try again later (`Transient`, `RateLimited`) is [`ForgeError::Incomplete`]: a page that
@@ -189,7 +194,10 @@ impl Client {
         let per = self.page_size().await?;
         let (count, first) = self.read_reviews(repo, number, per).await?;
         let (again, second) = self.read_reviews(repo, number, per).await?;
-        let key = |r: &api::Review| (r.id, r.state.clone(), r.dismissed, r.stale, r.commit_id.clone(), r.updated_at.clone());
+        let key = |r: &api::Review| {
+            let author = r.user.as_ref().map(|u| (u.id, u.login.clone()));
+            (r.id, author, r.state.clone(), r.dismissed, r.stale, r.commit_id.clone(), r.updated_at.clone())
+        };
         if count != again || !first.iter().map(key).eq(second.iter().map(key)) {
             return Err(ForgeError::Incomplete(format!("pull request {number}'s reviews changed while roll read them (two reads in a row differ)")));
         }
@@ -483,9 +491,12 @@ impl Forge for Client {
     /// whose id is answered. Neither any more: each review `given` is dismissed by its id (the host
     /// has no other taking back, and it needs the token to administer the repository, as the hook
     /// does). Never by finding them in the list: past [`MAX_REVIEW_PAGES`] it can't be read, and
-    /// roll's approval couldn't be taken back (only a verdict given before roll kept the ids, with
-    /// none `given`, is found there). One already dismissed is dismissed again (the host
-    /// answers it as done) and one deleted is gone, so a retry after a partial failure is safe.
+    /// roll's approval couldn't be taken back. With none `given` (verdicts from before roll kept
+    /// the ids), a request for changes as roll takes them all back and is dismissed in turn, which
+    /// leaves "roll requested changes", dismissed, on the pull request. One already dismissed is
+    /// dismissed again (the host
+    /// answers it as done) and one deleted is gone once the pull request answers for this token,
+    /// so a retry after a partial failure is safe.
     async fn set_verdict(&self, repo: &RepoPath, number: u64, head: &str, verdict: Verdict, body: &crate::body::Body, given: &[String]) -> Result<crate::forge::Placed> {
         let n = number.to_string();
         let event = match verdict {
@@ -493,17 +504,16 @@ impl Forge for Client {
             Verdict::RequestChanges => "REQUEST_CHANGES",
             Verdict::Comment => {
                 // Verdicts given before roll kept their ids (it calls this only when one stands):
-                // found in the list, roll's own deciding reviews, as they were then.
-                let found: Vec<String>;
+                // a request for changes as roll dismisses every older approval and request for
+                // changes of roll's account in its own transaction (`CreateReview`), then it's
+                // dismissed by the id it was given. Never through the list, which may not read.
+                let made: String;
                 let given = if given.is_empty() {
-                    let me = self.me().await?.id;
-                    let all = self.all_reviews(repo, number).await?;
-                    found = all
-                        .iter()
-                        .filter(|rv| rv.user.as_ref().is_some_and(|u| u.id == me) && !rv.dismissed && matches!(rv.state.as_str(), "APPROVED" | "REQUEST_CHANGES"))
-                        .map(|rv| rv.id.to_string())
-                        .collect();
-                    &found
+                    let url = self.repo_url(repo, &["pulls", &n, "reviews"], &[])?;
+                    let text = crate::body::Body::new().roll("roll took back its earlier verdict here.").render(HostKind::Gitea);
+                    let rv: api::Review = self.send(Method::POST, url, Some(&json!({ "event": "REQUEST_CHANGES", "body": text, "commit_id": head }))).await?.json()?;
+                    made = rv.id.to_string();
+                    std::slice::from_ref(&made)
                 } else {
                     given
                 };
@@ -511,7 +521,12 @@ impl Forge for Client {
                     let id = id.parse::<u64>().map_err(|_| ForgeError::Invalid(format!("not a review id: {id:?}")))?;
                     let url = self.repo_url(repo, &["pulls", &n, "reviews", &id.to_string(), "dismissals"], &[])?;
                     match self.send(Method::POST, url, Some(&json!({ "message": "taken back in roll" }))).await {
-                        Ok(_) | Err(ForgeError::NotFound) => {}
+                        Ok(_) => {}
+                        // Gone only if the pull request is there for this token: a 404 is also
+                        // what a repository or pull request roll lost access to answers.
+                        Err(ForgeError::NotFound) => {
+                            self.pull(repo, number).await?;
+                        }
                         Err(e) => return Err(e),
                     }
                 }
@@ -524,7 +539,9 @@ impl Forge for Client {
     }
 
     /// The newest deciding review of each person, from the pull request's reviews (dismissed ones
-    /// decide nothing); the host sends no webhook for a dismissal.
+    /// decide nothing); the host sends no webhook for a dismissal. A person is their account's id,
+    /// never their login: a rename splits nobody, and the login said is the one the read gave.
+    /// The ghost user (deleted accounts, id -1) is nobody.
     async fn reviews(&self, repo: &RepoPath, number: u64) -> Result<Vec<crate::event::ReviewDraft>> {
         let all = self.all_reviews(repo, number).await?;
         let mut out: Vec<crate::event::ReviewDraft> = Vec::new();
@@ -535,12 +552,12 @@ impl Forge for Client {
                 "APPROVED" | "REQUEST_CHANGES" => Verdict::Comment,
                 _ => continue,
             };
-            let Some(user) = rv.user.filter(|u| !u.login.is_empty()) else { continue };
+            let Some(user) = rv.user.filter(|u| u.id > 0 && !u.login.is_empty()) else { continue };
             let draft = crate::event::ReviewDraft {
                 change: number,
-                id: format!("verdict:{}", user.login),
+                id: format!("verdict:{}", user.id),
                 author: Some(user.login.clone()),
-                author_id: (user.id > 0).then(|| user.id.to_string()),
+                author_id: Some(user.id.to_string()),
                 verdict,
                 body: rv.body,
                 outside: true,
@@ -548,7 +565,7 @@ impl Forge for Client {
                 url: None,
             };
             // Oldest first: a person's later review replaces their earlier one.
-            out.retain(|d| d.author != draft.author);
+            out.retain(|d| d.author_id != draft.author_id);
             out.push(draft);
         }
         Ok(out)

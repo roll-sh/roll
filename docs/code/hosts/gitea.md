@@ -48,42 +48,53 @@ served under a sub-path such as `https://example.com/git`. roll speaks to the AP
   the count (`X-Total-Count`), every page at the instance's own page size (`max_response_items`
   from `GET /api/v1/settings/api`, at most 50; `[api] MAX_RESPONSE_ITEMS` caps any larger
   `limit`) from the last to the first, then the count again. One read is refused when the count
-  is missing or changed, a page is longer than the page size, or a review is read twice (one was
-  deleted mid-read); more than 40 pages is too many to read. The two reads are accepted only when
-  they agree on every review's id, state, dismissal, staleness, commit and `updated_at`. No clock
-  is compared.
+  is missing or changed, a page is longer than the page size, or a review is read twice; more
+  than 40 pages is too many to read. The two reads are accepted only when they agree on every
+  review's id, author (the account's id and login), state, dismissal, staleness, commit and
+  `updated_at`. No clock is compared. A person is their account's id: a rename doesn't make two
+  people of one, and the name roll shows is the one the read gave.
 - **What two agreeing reads prove.** The list can change while roll reads it, and one read can
-  miss a review and still pass: on Forgejo, a pending review that's submitted keeps its place by
-  creation, so it appears mid-list and pushes the review at a page's edge into a page already
-  read, and submitting deletes the reviewer's request for review in the same transaction, so the
-  count stays the same. Reviews only move that way or by deletions (submitting, dismissing,
-  marking stale and requests for review change rows in place or add them at the end; nothing
-  turns a review back into a pending one; ids are never used again). So a read that missed a
-  review with the count unchanged returned a row deleted during it, which the next read can't
-  return: two reads that agree have every review that was there from the first count to the last.
-  The argument, against each thing in Gitea and Forgejo that writes reviews, is in the doc comment
-  of `Client::all_reviews` (`crates/code-forge/src/gitea/mod.rs`).
+  miss a review and still pass: on Forgejo a pending review that's submitted keeps its place by
+  creation, so it appears mid-list and can push a review not yet read into a page already read,
+  while a deletion elsewhere keeps the count the same. But the part of the list not yet read
+  always holds the same number of rows, and a row coming into it from pages already read is read
+  twice (refused); so every review a read misses was replaced by one that became visible during
+  that read, and the read returned it. A review that wasn't visible when the second read began
+  wasn't visible at any point of the first (a review never goes back to pending, and ids are never
+  used again), so two reads that agree missed nothing that was there throughout. This assumes the
+  host's `created_unix` only increases: a clock stepping back could put a new pending review
+  mid-list on Gitea, where it's counted but not shown. The argument, against each thing in Gitea
+  and Forgejo that writes reviews, is in the doc comment of `Client::all_reviews`
+  (`crates/code-forge/src/gitea/mod.rs`).
+- **What it costs.** One pair of reads is at most 85 requests (the page size, then twice the count,
+  40 pages and the count), made at each review event and each reconcile visit. A pull request whose
+  reviews keep changing (an outsider commenting every few seconds) reads as incomplete until they
+  stop: that's the safe direction, its approvals unknown and its requests for changes still
+  blocking.
 - **When the reviews can't be read.** A read that isn't whole (the list moved, a page couldn't be
   read, the host is down, more than 40 pages) makes the pull request's approvals from the host
   unknown at once: they stop counting, the requests for changes roll last read keep counting, and
-  a `host_verdict` notice says why. It's tried again with backoff; a pull request whose reviews
-  keep changing reads that way until they're quiet for the few seconds two reads take. More than
-  40 pages stays unknown until the pull request's next review or reconcile's rotation.
+  a `host_verdict` notice says why. It's tried again with backoff. More than 40 pages stays unknown
+  until the pull request's next review or reconcile's rotation.
 - **A dismissal takes up to ten minutes to reach roll.** Neither product sends a webhook when a
-  review is dismissed (reviews that are created or submitted are delivered, and roll reads the
-  list then). Reconcile reads the list again every ten minutes, and on these hosts it reads the
-  pull requests holding an approval that decides first, up to 50 a look in rotation, before its
-  usual rotation of every open pull request. So a dismissed approval stops counting in roll within
-  ten minutes while at most 50 open pull requests hold one (within ceil(N / 50) × 10 minutes with N
-  of them). Until then the approval counts as it did when it was given. To take it back at once,
-  dismiss it in roll too, or have someone who can push request changes on the host (that's
-  delivered).
+  review is dismissed (reviews created or submitted are delivered, and roll reads the list then).
+  Reconcile reads the list again every ten minutes, and on these hosts it first reads the pull
+  requests holding an approval that decides, 50 a look in a rotation of their own, then its usual
+  rotation of every open pull request. So an approval dismissed on the host keeps deciding in roll
+  for up to ten minutes while at most 50 open pull requests hold one, and up to ceil(A / 50) × 10
+  minutes with A of them. To take it back at once, dismiss it in roll too, or have someone who can
+  push request changes on the host (that's delivered).
 - **roll's own verdict here.** roll's account still reviews, approves and requests changes on the
   pull request. Each verdict is a review of its own, and roll keeps the id the host gave it with
-  the change. To take its approval back, roll dismisses those reviews by their ids, so it never
-  needs the list, even past 40 pages. A review deleted on the host since is nothing to take back.
-  A dismissal the host refuses is tried again and shown on the change and the repo's link until
-  it's done.
+  the change, together with the repository and pull request it's on. To take its approval back,
+  roll dismisses those reviews by their ids, so it never needs the list, even past 40 pages. A 404
+  on one counts as the review gone only when the pull request still answers for roll's token
+  (otherwise roll lost access, and the withdrawal is shown and retried). For an approval given
+  before roll kept the ids, roll requests changes as its account (the host dismisses the account's
+  older approvals and requests for changes as it makes it) and dismisses that at once: the pull
+  request then shows roll's request for changes, dismissed, saying "roll took back its earlier
+  verdict here." A dismissal the host refuses is tried again and shown on the change and the
+  repo's link until it's done.
 - **No resolving conversations over the API.** roll's line comments are reviews holding one comment
   each (a reply is another on the same lines, which the host shows as the same conversation), but
   resolving one is only in the web UI, so a thread resolved in roll stays open here. The hook's

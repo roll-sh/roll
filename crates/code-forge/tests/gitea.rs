@@ -391,7 +391,8 @@ async fn reviews_are_the_hosts_reviews() {
     assert_eq!((placed.kept_body, placed.review.as_deref()), (true, Some("31")), "the review keeps the text, and its id is answered");
     // Taken back: the reviews roll's account was given are dismissed by id (the host has nothing else).
     assert!(!c.set_verdict(&repo(), 4, "abc123", Verdict::Comment, &B::new().roll(""), &["31".into()]).await.unwrap().kept_body);
-    // One given before roll kept the ids is found in the list: roll-bot's approval, 31.
+    // Verdicts given before roll kept the ids: a request for changes as roll takes them all back
+    // (the host dismisses the account's older ones as it makes it), then it's dismissed by its id.
     c.set_verdict(&repo(), 4, "abc123", Verdict::Comment, &B::new(), &[]).await.unwrap();
     // Each person's verdict now: a dismissal is read here (the host sends no webhook for it).
     let now: Vec<(String, Verdict)> = c.reviews(&repo(), 4).await.unwrap().into_iter().map(|d| (d.author.unwrap(), d.verdict)).collect();
@@ -407,8 +408,9 @@ async fn reviews_are_the_hosts_reviews() {
     assert_eq!(reviews[1]["comments"], json!([{"path": "src/a b.rs", "body": B::new().roll("because").render(code_forge::HostKind::Gitea), "new_position": 9}]));
     assert_eq!(reviews[2], json!({"event": "REQUEST_CHANGES", "body": B::new().roll("fix it").render(code_forge::HostKind::Gitea), "commit_id": "abc123"}));
     assert_eq!(reviews[3], json!({"message": "taken back in roll"}), "roll's own approval dismissed");
-    assert_eq!(reviews[4], reviews[3]);
-    assert_eq!(reviews.len(), 5);
+    assert_eq!(reviews[4], json!({"event": "REQUEST_CHANGES", "body": B::new().roll("roll took back its earlier verdict here.").render(code_forge::HostKind::Gitea), "commit_id": "abc123"}));
+    assert_eq!(reviews[5], reviews[3]);
+    assert_eq!(reviews.len(), 6, "the list is never read to take a verdict back");
 }
 
 /// A pull request with more reviews than roll reads (anyone who can read the repository can add
@@ -422,13 +424,20 @@ async fn a_review_read_past_the_cap_is_an_error() {
     m.on("GET /api/v1/settings/api", 200, json!({"max_response_items": 50}));
     m.on_with("GET /api/v1/repos/acme/app/pulls/4/reviews", 200, vec![("x-total-count", "5000".into())], b"[]".to_vec());
     m.on("POST /api/v1/repos/acme/app/pulls/4/reviews/31/dismissals", 200, json!({"id": 31}));
-    // A review deleted on the host since: nothing left to take back.
+    // A review deleted on the host since: nothing left to take back, once the pull request
+    // answers for this token.
     m.on("POST /api/v1/repos/acme/app/pulls/4/reviews/29/dismissals", 404, json!({"message": "not found"}));
+    m.on("GET /api/v1/repos/acme/app/pulls/4", 200, pull(4, repository(1, "acme/app", &m.base()), "feature/x", &m.base()));
     let c = client(&m);
     assert!(matches!(c.reviews(&repo(), 4).await, Err(ForgeError::TooMany(_))));
     c.set_verdict(&repo(), 4, "abc123", Verdict::Comment, &B::new(), &["29".into(), "31".into()]).await.unwrap();
     assert_eq!(m.seen().iter().filter(|s| s.path.ends_with("/reviews")).count(), 1, "the count said no, and the withdrawal never read the list");
     assert_eq!(m.seen().iter().filter(|s| s.path.ends_with("/dismissals")).count(), 2);
+    // A 404 where the pull request is gone for this token too is access lost, not a review gone.
+    let m = mock().await;
+    m.on("POST /api/v1/repos/acme/app/pulls/4/reviews/31/dismissals", 404, json!({"message": "not found"}));
+    let lost = client(&m).set_verdict(&repo(), 4, "abc123", Verdict::Comment, &B::new(), &["31".into()]).await;
+    assert!(matches!(lost, Err(ForgeError::NotFound)), "{lost:?}");
     let m = mock().await;
     m.on("GET /api/v1/settings/api", 200, json!({"max_response_items": 50}));
     m.on("GET /api/v1/repos/acme/app/pulls/4/reviews", 200, json!([]));
@@ -519,6 +528,32 @@ async fn a_review_submitted_then_deleted_mid_read_is_refused() {
     let during = c.reviews(&repo(), 4).await;
     assert!(matches!(&during, Err(ForgeError::Incomplete(e)) if e.contains("read twice")), "{during:?}");
     assert_eq!(who(&c.reviews(&repo(), 4).await.unwrap()), ["u11", "u12", "u13", "u14", "u15"]);
+}
+
+/// A person is their account's id. Renamed between the pages of a read (both hosts name each row's
+/// author as they're called now), the two reads differ; renamed at rest, they're one person whose
+/// newest review decides, under the name the read gives.
+#[tokio::test]
+async fn a_renamed_reviewer_is_one_person() {
+    let rows = || -> Vec<(u64, Value)> {
+        let mut rows = six();
+        rows.push((70, review(7, 11, "REQUEST_CHANGES")));
+        rows
+    };
+    let rename: Change = Box::new(|rows| {
+        for (_, r) in rows.iter_mut().filter(|(_, r)| r["user"]["id"] == 11) {
+            r["user"]["login"] = json!("u11-new");
+        }
+    });
+    // The second read's first page (the newest reviews) is fetched, then the rename.
+    let m = listing(2, rows(), vec![(8, rename)]).await;
+    let c = client(&m);
+    let during = c.reviews(&repo(), 4).await;
+    assert!(matches!(&during, Err(ForgeError::Incomplete(_))), "{during:?}");
+    let after = c.reviews(&repo(), 4).await.unwrap();
+    let u11: Vec<_> = after.iter().filter(|d| d.author_id.as_deref() == Some("11")).collect();
+    assert_eq!(u11.len(), 1, "{after:?}");
+    assert_eq!((u11[0].author.as_deref(), u11[0].verdict, u11[0].id.as_str()), (Some("u11-new"), Verdict::RequestChanges, "verdict:11"));
 }
 
 #[tokio::test]
@@ -741,7 +776,7 @@ fn pull_requests_their_syncs_reviews_and_forks() {
     let all = gitea::parse_all(&Headers(&delivery("pull_request_approved", &body, "hook-secret", true)), &body).unwrap();
     let Some(Event::Review(r)) = all.get(1) else { panic!("{all:?}") };
     assert_eq!((r.change, r.verdict, r.outside), (1, Verdict::Approve, true));
-    assert_eq!(r.id, format!("verdict:{}", r.author.clone().unwrap()));
+    assert_eq!(r.id, format!("verdict:{}", r.author_id.clone().unwrap()), "a person is their account's id");
 }
 
 #[test]

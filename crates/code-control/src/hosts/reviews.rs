@@ -543,21 +543,36 @@ pub(crate) async fn sync_verdict(code: &Code, side: &HostSide, r: &RepoRow, chan
     // Taking back an approval roll's account gave (to nothing, or to a request for changes).
     let withdrawing = have.as_deref().is_some_and(|h| h.starts_with("approve")) && to != code_forge::Verdict::Approve;
     let body = by.map(|v| crate::github::reviews::signed(&v.reviewer, &v.body)).unwrap_or_default();
+    // The reviews roll's account was given, with the repository (by the host's id) and merge
+    // request they're on: ids kept for another one (the change points elsewhere now) take back
+    // nothing here, and nothing of roll's stands here to take back.
     let given_key = format!("{key}:given");
-    let mut given: Vec<String> = crate::github::mark(code, &given_key).map_err(wrap)?.and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default();
+    let here = Given { repo: side.remote.id.clone().unwrap_or_else(|| side.remote.path.clone()), number, ids: Vec::new() };
+    let kept_given: Option<Given> = crate::github::mark(code, &given_key).map_err(wrap)?.and_then(|v| serde_json::from_str(&v).ok());
+    let mut given = match kept_given {
+        Some(g) if g.repo == here.repo && g.number == number => g,
+        Some(_) if to == code_forge::Verdict::Comment => {
+            crate::github::clear_mark(code, &given_key).map_err(wrap)?;
+            note_withdrawal(code, r, &c.id, number, None).map_err(wrap)?;
+            crate::github::clear_mark(code, &kept_key).map_err(wrap)?;
+            set_done(code, &key, &want)?;
+            return Ok(None);
+        }
+        _ => here,
+    };
     let mut kept = None;
-    match side.forge.set_verdict(&side.remote.repo_path(), number, &head, to, &body, &given).await {
+    match side.forge.set_verdict(&side.remote.repo_path(), number, &head, to, &body, &given.ids).await {
         Ok(placed) => {
             if placed.kept_body {
                 kept = by.map(|v| v.id.clone());
             }
             // Taken back: none stands. Given: one more to take back, kept before anything else.
             match (to, placed.review) {
-                (code_forge::Verdict::Comment, _) => given.clear(),
-                (_, Some(id)) => given.push(id),
+                (code_forge::Verdict::Comment, _) => given.ids.clear(),
+                (_, Some(id)) => given.ids.push(id),
                 _ => {}
             }
-            match given.is_empty() {
+            match given.ids.is_empty() {
                 true => crate::github::clear_mark(code, &given_key).map_err(wrap)?,
                 false => set_done(code, &given_key, &serde_json::to_string(&given).unwrap_or_default())?,
             }
@@ -583,6 +598,16 @@ pub(crate) async fn sync_verdict(code: &Code, side: &HostSide, r: &RepoRow, chan
     }
     set_done(code, &key, &want)?;
     Ok(kept)
+}
+
+/// The reviews roll's account made for its verdicts on one merge request that haven't been taken
+/// back (`host-verdict:<change>:given`): Gitea takes them back by these ids.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Given {
+    /// The repository, by the host's id for it (its path where it has none).
+    repo: String,
+    number: u64,
+    ids: Vec<String>,
 }
 
 /// `why` roll's approval on the host couldn't be taken back from change `change` (merge request
