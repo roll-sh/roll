@@ -1045,15 +1045,22 @@ fn parallel_scans_of_modelled_heaps_inner() {
     assert!(serial[9][0].starts_with("ERROR: different vector dimensions 4 and 3"), "{:?}", serial[9]);
     // A bound that doesn't fit work_mem: the sort goes to tape, as PostgreSQL's, which takes
     // every row, so the workers drop none for it (its rows of equal keys come in the
-    // merge's order, the serial run's).
+    // merge's order, the serial run's). The first: twenty tuples of 4 kB, ten of which fill
+    // 64 kB, so the sort is on tape before its heap could be made, and a bound small enough
+    // for a worker's chunk to have dropped rows had the sort's heap been in use (the same
+    // statement with a short string drops them: the heap is made at the 41st row).
     s.query("SET work_mem = '64kB'").unwrap();
+    let skipped = pg_engine::exec::parscan::topk_skipped();
+    assert_eq!(out(&mut s, "SELECT id, left(s, 8) FROM vt ORDER BY v <-> '[3,1,4,1]' LIMIT 20").len(), 20);
+    assert!(pg_engine::exec::parscan::topk_skipped() > skipped, "the heap in use: workers drop rows");
     for q in [
+        "SELECT id, repeat(s, 40) FROM vt ORDER BY v <-> '[3,1,4,1]' LIMIT 20",
         "SELECT id, s FROM vt ORDER BY v <-> '[3,1,4,1]' LIMIT 600",
         "SELECT id, g FROM vt ORDER BY v <=> '[1,1,0,2]' DESC LIMIT 300 OFFSET 2000",
     ] {
         s.query("SET max_parallel_workers_per_gather = 0").unwrap();
         let want = out(&mut s, q);
-        assert!(want.len() >= 300 && !want[0].starts_with("ERROR"), "{q}: {:?}", want.first());
+        assert!(want.len() >= 20 && !want[0].starts_with("ERROR"), "{q}: {:?}", want.first().map(|r| &r[..r.len().min(80)]));
         s.query("SET max_parallel_workers_per_gather = 2").unwrap();
         let (started, skipped) = (pg_engine::exec::parscan::started(), pg_engine::exec::parscan::topk_skipped());
         assert_eq!(out(&mut s, q), want, "{q}");
