@@ -404,7 +404,9 @@ fn view_in(c: &Conn<'_>, env: &EnvRow, path: &str, owner: Option<&str>, through:
         }
     }
     let mut have: HashSet<String> = out.iter().map(|e| e.row.key.clone()).collect();
-    for imp in envs::imports_of(c, &env.id, path)? {
+    // A protected folder's imports whose maker may no longer decide them count for nothing.
+    let imports = if dead.imports.contains(&(env.id.clone(), path.to_string())) { vec![] } else { envs::imports_of(c, &env.id, path)? };
+    for imp in imports {
         let entries = match &imp.project {
             None => {
                 let Ok(from) = envs::by_slug(c, &env.project_id, &imp.environment) else { continue };
@@ -862,8 +864,9 @@ fn digest_state(c: &Conn<'_>, project: &str, dead: &crate::exports::Dead) -> Res
         [project],
         |r| {
             let (from, at, of): (String, String, Option<String>) = (r.get(3)?, r.get(4)?, r.get(5)?);
-            let row = format!("{:?}", (r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, &from, &at, &of, r.get::<_, Option<String>>(6)?, r.get::<_, Option<i64>>(7)?));
-            Ok((of, from, at, row))
+            let (env, path): (String, String) = (r.get(0)?, r.get(1)?);
+            let row = format!("{:?}", (&env, &path, r.get::<_, i64>(2)?, &from, &at, &of, r.get::<_, Option<String>>(6)?, r.get::<_, Option<i64>>(7)?));
+            Ok((of, from, at, format!("{row}\0{}", dead.imports.contains(&(env, path)))))
         },
     )?;
     for (of, from, at, row) in imports {
@@ -1052,7 +1055,7 @@ impl Secrets {
         let through = |e: &str, p: &str| caller.allows(action, &Scope::at(project, e, p).by_key());
         let passes = |p: &str, e: &str, at: &str| caller.passes_freeze(p, e, at);
         let pass: Pass<'_> = (action == Action::Reveal).then_some(&passes);
-        let dead = self.dead_exports("x.to_project = ?", project)?;
+        let dead = self.dead(project)?;
         let entries = self.db.read(|c| {
             let env = envs::by_slug(c, project, slug)?;
             view_in(c, &env, path, owner, &through, pass, caller.grants.untrusted(), ROW_COLUMNS, only, 0, &mut HashSet::new(), &dead)
@@ -1602,7 +1605,7 @@ impl Secrets {
         }
         // Read first: a digest computed after it reflects at least this state, so one kept with it
         // is never newer than what it vouches for.
-        let dead = self.dead_exports("x.to_project = ?", project)?;
+        let dead = self.dead(project)?;
         let state = self.db.read(|c| digest_state(c, project, &dead))?;
         let person = caller.owner().unwrap_or_default().to_string();
         let key = ((project.to_string(), slug.to_string(), path.clone(), person, caller.grants.untrusted()), caller.principal.clone());
@@ -1678,7 +1681,7 @@ impl Secrets {
         use std::rc::Rc;
         let owner = caller.owner();
         let untrusted = caller.grants.untrusted();
-        let dead = self.dead_exports("x.to_project = ?", project)?;
+        let dead = self.dead(project)?;
         // Every permission the digest depends on, with its answer: a kept digest is reused only
         // for a caller who gets the same answers (`still`).
         let asked: RefCell<BTreeMap<(Action, String, String), bool>> = RefCell::default();
@@ -2152,7 +2155,7 @@ impl Secrets {
         caller.need(Action::Read, &Scope::project(project))?;
         let dek = self.project(project)?;
         let owner = caller.owner();
-        let dead = self.dead_exports("x.to_project = ?", project)?;
+        let dead = self.dead(project)?;
         let (envs, views, folders, previews) = self.db.read(|c| {
             let all = envs::all(c, project)?;
             let previews = all.iter().filter(|e| e.kind == Kind::Ephemeral).count() as i64;
