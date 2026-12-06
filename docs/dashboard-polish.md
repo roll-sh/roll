@@ -539,14 +539,15 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The sweep and axe pass, then by hand what other threads changed since 01:06**: access's
-   signed-in admin and first run (#2012), its refusals that say what to do (#2003), apps' review-17
-   fixes (#2010), code CI's decisions (#1858). `review-1203/sweep.mjs` and `a11y.mjs` (both over a
-   search cluster's tabs), `axe-console.mjs` (the console's suggestions open), `axe-open.mjs` (⌘K
-   open, both schemes, desktop and phone).
-2. **Previews' sessions kept without a note (#1963), driven**: read and clean in the sweep, not
-   driven, because the local rolld predates the route. Build a rolld from main once free disk is
-   back over 70 GB (`build-rolld-paced.sh`) and play a kept session, note a moment from it.
+1. **Previews' flows and sessions (#2005, #1963), driven**: #2005 changed `previews-api.ts` and
+   `preview-recording.ts` (recorded sessions replayed as regression tests); #1963's kept sessions
+   were read and clean in the sweep, never driven, because the local rolld predates the routes.
+   Free disk is back over 70 GB: build a rolld from main (`build-rolld-paced.sh`), record a
+   session, keep it as a flow, replay it, note a moment from it; then the sweep over the pages it
+   touched.
+2. **Access's signed-in admin and first run (#2012), driven as a person**: the sweep saw it only as
+   the operator. Sign in from an admin invite through the mail outbox (`review-1205/sshproof.mjs`'s
+   first half) and walk the first run.
 3. **Tasks' and Storage's first loads**: 770 KiB and 787, the heaviest of the pages not looked at
    yet (the agents page aside). Break each down by source beyond Home's closure.
 4. Left as they are, with the reasons: the agents page, 2,185 KiB (713 gzipped), the heaviest by
@@ -555,7 +556,7 @@ Ranked by what a person notices first. The top item is in progress.
    stream decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
    `queues-api` (4; its call layer would move with its two calls), `provider-logos` on Home (12; the
    three marks shown are 5 of it, and the file is generated), `hosts.ts` on Home (4.6, for
-   `hostName`; with the hosts thread once #1905 lands). Measure with `tools/srctop.cjs` over the
+   `hostName`; the hosts thread's file). Measure with `tools/srctop.cjs` over the
    chunks the manifest says a route loads (`review-1204/closure.mjs`; a route's key is
    `src/routes/…?tsr-split=component`, so `routes/dashboard/index\.tsx` is Home).
 
@@ -810,6 +811,11 @@ own `scripts/preview-cost.sh` kept running, people signed in through a mail outb
   menus, selects and switches it shows at once. Driven on a production build before the warm-up:
   Paste .env, Link a resource, Request a value open and close on Escape, History opens. Escape
   doesn't close the History drawer, on main as before (its Close does); sent to the secrets thread.
+- The sweep and axe at 04:30 on 2026-12-06 (after access's signed-in admin #2012 and refusals
+  #2003, apps' review-17 fixes #2010, code CI's decisions #1858): every page clean at 390 and
+  1440 px but access's audit log, which hid on a phone what each call did (100 rows clipped, 100
+  cut): a row wraps there now, the action on a line of its own, whole. axe in both schemes: the
+  audit log's Decision and "Which calls" selects had no name (critical); they're labelled (#2019).
 
 Looked at and fixed on 2026-12-02:
 - Other threads' new pages this week (MCP gateway's project servers and prompts, access's "who
