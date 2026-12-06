@@ -2,73 +2,92 @@
 
 Status: design, nothing here is built. It continues [ci.md](ci.md) ("On the fleet"), which says
 the next step is to put the pool on Fargate, agent37 sandboxes and customers' own machines through
-a job-pulling agent written against `pool::Backend`.
+a job-pulling agent written against `pool::Backend`. This is the second revision. It follows an
+independent security review that ran its own experiments against the first. Every claim taken
+from that review was checked again here. The places where the result differs from the review are
+said where they come up.
 
 ## In two minutes
 
-Today every check is a container of its own, made for the run and removed after it. On this
-server that costs a few hundred milliseconds. On the fleet every check is a Fargate task of its
-own, which costs a task start, at least a minute of billing, and a cold tree, because the pool's
-blessed state does not exist there. Nothing runs several jobs in one sandbox.
+Today every check is a container of its own, made for the run and removed after it, on roll's own
+nodes. On the fleet, every check is a Fargate task of its own. That costs a task start, at least
+a minute of billing, and a cold tree, because the pool's blessed state doesn't exist there.
 
-This design adds a **runner agent**: a small roll process that lives in a long-lived sandbox (or
-on a customer's machine), pulls jobs from roll, and runs many of them, several at once, without a
-container or sandbox start per job.
+This design adds a **runner agent**: a small roll process that lives in a long-lived machine,
+pulls jobs from roll, and runs many of them there, several at once, without a sandbox start per
+job. The machine is either the customer's own or a VM roll rents.
 
-- **One runner sandbox per repo and trust class.** A runner only ever holds trusted jobs of one
-  repo, so everything that crosses between its jobs stays inside what the repo's writers could
-  already do. A fork's change (`trusted: false`) never runs in it. It gets a single-use runner of
-  its own, or today's path.
-- **Inside the sandbox, a job is a set of namespaces, not a container.** The agent starts each
-  job itself: new user, pid, mount, network, IPC, UTS and cgroup namespaces, a fresh overlay
-  writable layer over the blessed state's read-only layers (as the pool mounts them today), its own
-  `/tmp`, and a uid that isn't the agent's. The job runs with no `CAP_SYS_ADMIN` and no
-  `CAP_MKNOD`, and none of the agent's processes, files or sockets are visible to it. Measured here
-  (rough, at load 33–77): about 3 ms to start a job in fresh namespaces, about 10 ms with its
-  overlay, against 248–358 ms for a Docker container.
-- **The agent is the only reporter.** It talks to roll over one outbound link that no job can
-  reach. A job's output reaches roll as data framed by the agent, never as a result. Exit codes,
-  timeouts and out-of-memory kills come from the kernel to the agent (the pid namespace's init, the
-  cgroup's `memory.events`), not from anything the job wrote.
-- **What it rules out.** Nested namespaces need a sandbox whose seccomp profile allows them.
-  **Fargate doesn't**: its default profile blocks `unshare`, a task can't change it, and only
-  `SYS_PTRACE` can be added. So on the fleet the runner lives on **agent37** (the default gVisor
-  type if a probe passes, else agent37's VM type at 2.5× compute) and on customers' machines.
-  Fargate keeps one task per check, and can be made warm without reuse (layers fetched from object
-  storage).
-- **Cost.** At provider cost plus 20%, a 20-second, 1-vCPU check costs about $0.00079 as a Fargate
-  task today (the 1-minute minimum). On a half-busy agent37 runner it costs about $0.00005. Most
-  of that gap is agent37's rates against Fargate's; reuse itself mainly saves the start, the
-  per-minute rounding, and cold builds. For long checks at low utilisation, reuse costs *more*
-  than a sandbox per job, so runners scale to zero by a rule (below), not by hope.
-- **Build order.** P0 is a probe run on each target platform; nothing ships before it. P1 is the
-  agent running cold jobs on agent37 behind `Isolation`, which removes the per-job sandbox start.
-  P2 is warm jobs behind `pool::Backend`. P3 is customers' machines. P4 is layers shared across
-  runners. Each phase gets its own security review, with the questions listed under "Phases".
+**On cost, the honest answer comes first.** A hosted runner has to be an agent37 **VM-type**
+instance: gVisor isn't the boundary between one runner's jobs, so the default type is out. Its
+compute costs 2.5× the default type's. At provider cost plus 20%, with the arithmetic in
+"Cost":
 
-The two decisions that shape everything else are **one runner per repo and trust class** and
-**namespaces, not a VM, between a runner's jobs**. Together they mean a kernel bug in one runner
-reaches the agent and other jobs of the same repo and trust class, and nothing else.
+- **Against a Fargate task per check**, a VM-type runner is cheaper above about **7% busy** for
+  20-second checks, and above about **20% busy** for checks of two minutes or more.
+- **Against one agent37 default sandbox per check**, it is cheaper only for checks **shorter than
+  30 seconds**, and then only above about **67% busy** (at 20 s). For checks of a minute or
+  longer it is **never** cheaper, at any utilisation: reuse can't win back 2.5× compute.
+
+So a hosted runner buys start latency and warmth, not money. Both of those have cheaper routes:
+warm layers fetched into a per-check sandbox, and agent37's default type at a tenth of Fargate's
+price per short check.
+
+**Recommendation.** Build the runner **for customers' own machines first**:
+
+- It costs roll nothing to run, and gives fast, warm CI on hardware the owner already has, behind
+  NAT.
+- Inside it, each job is **today's pool on the machine's own Docker**: one container per job, the
+  isolation roll already reviewed, warm layers as on roll's nodes. A container start (248–358 ms
+  here) is cheap once there is no sandbox start to pay.
+
+Don't build hosted runners yet. Measure two starts first: an agent37 default sandbox's and a
+Fargate task's. Then decide between moving hosted checks from Fargate to **one agent37 default
+sandbox per check** (a separate `Isolation` backend; open question 1) and hosted VM-type runners
+for repos whose measured load passes the break-even.
+
+The rules that hold wherever a runner runs:
+
+- **A runner serves one owner, one repo, one trust class and one secrets environment.** It never
+  holds a fork's unapproved code. It never runs on nodes roll owns. Its age and job count are
+  capped. After a stop it boots fresh, and no process is ever resumed.
+- **The agent is the only reporter.** It talks to roll over one outbound link no job can reach.
+  Exit codes, timeouts and out-of-memory kills come from the container runtime or the kernel,
+  never from anything a job wrote.
+- **A pass carries where it ran.** A pass from a customer's runner stands only for runs on that
+  same runner. Disabling the runner voids its passes. A customer's runner never uploads layers.
+- **No weaker fallback.** If a platform can't give a job the isolation described here, its checks
+  run as today: one container or task per check.
+
+An agent that starts each job in Linux namespaces itself (about 10 ms instead of a container's few
+hundred) is kept as a later, optional mode. Its requirements are written out below; the review
+found three of them.
 
 ## Open questions for the owner (with the defaults work proceeds on)
 
-1. **Where hosted runners run on the fleet.** Fargate can't host one (see "What each platform
-   allows"). Default: agent37's default type if P0's probe passes there. If it fails, agent37's
-   `vm` type, whose compute costs 2.5× (their documentation). Fargate keeps one task per check.
-   EC2 instances roll owns with KVM would also work, but the repo holds no EC2 rates, so this
-   document doesn't price them.
-2. **The boundary: per repo or per owner.** Default: per repo and trust class. Per owner would
-   cost less idle time for owners with many small repos. But one repo's code would then share a
-   kernel, a uid range and an agent with another repo, whose writers may be different people.
-3. **Can a customer's own runner land a change?** Default: yes, for repos of that owner where a
-   manager enabled that runner. The check names the runner it ran on. Untrusted trees never go to
-   a customer's runner unless that runner opts in.
-4. **Keep-warm time.** It's billed to the owner like a sandbox's running time. Default: yes, and
-   bounded by the rule in "Scheduling" (never more than the cold start it saves), with the idle
-   share shown on the usage page.
-5. **Jobs' network.** Default: one user-mode network per job (`pasta`), egress only, no route to
-   the agent or to other jobs. The alternative is an HTTP(S) proxy only, which is tighter but
-   breaks tools that don't read proxy variables.
+1. **Hosted runners at all?** Default: **not yet**. Build customers' machines first (P1). For
+   hosted checks:
+   - measure an agent37 default sandbox's start and a Fargate task's start (P0);
+   - weigh **one agent37 default sandbox per check** as a new `Isolation` backend: $0.0000667
+     against Fargate's $0.000658 for a 20-second check, a gVisor sandbox per check, and no runner.
+     It's a separate design, not this one.
+   - Build hosted VM-type runners only if start latency, measured, is what users feel, or for
+     repos with sustained short checks above the break-even.
+2. **Where hosted runners run, if they're built.** Default: agent37's **VM type** (a kernel of
+   its own, KVM, Docker inside), each job a Docker container in it. Never gVisor's default type,
+   never Fargate, never a node roll owns.
+3. **One secrets environment per runner?** Default: **yes**. Every value a job sees passes
+   through the agent's memory, and two trusted jobs of one repo may still be allowed different
+   environments. The cost is more runners (and more idle time) for repos whose checks use several
+   environments. The alternative needs the agent to never hold two environments' values at once,
+   which this design can't show.
+4. **Can a customer's own runner land a change?** Default: yes, for repos of that owner where a
+   manager enabled that runner, with the runner named on the check. Its passes are never reused
+   by anything but itself.
+5. **Runner age and job caps.** Default: 12 hours or 500 jobs, whichever comes first; then the
+   runner is deleted and a new one starts fresh. That bounds how long a compromise lasts, and
+   costs warm state at each replacement (until P4's shared layers).
+6. **Keep-warm time.** It's billed to the owner like a sandbox's running time. Default: yes,
+   bounded by the rule in "Scheduling" and shown on the usage page.
 
 ## Where roll is, and why
 
@@ -87,9 +106,10 @@ reaches the agent and other jobs of the same repo and trust class, and nothing e
 
   The lessons kept from it: nothing a job can influence may be trusted to tell roll what the job
   did, and two jobs of different trust share no process, mount or pid namespace.
-- **What's missing.** The long-lived sandbox itself. On the fleet, a "node" is a Fargate task or
-  an agent37 sandbox, which takes seconds to tens of seconds to start and is billed by the second
-  (Fargate: a 1-minute minimum, from the image pull on) or by the minute (agent37).
+- **What's missing.** A long-lived machine that takes many jobs. On the fleet, a "node" is a
+  Fargate task or an agent37 sandbox, which takes seconds to tens of seconds to start and is
+  billed by the second (Fargate: a 1-minute minimum, from the image pull on) or by the minute
+  (agent37). Customers can't run roll's checks on their own machines at all.
 
 ## What other systems publish
 
@@ -107,7 +127,7 @@ The owner pointed at Anthropic's and OpenAI's write-ups. What they actually say 
     and nothing about test selection.
 - OpenAI, "Scaling Git at OpenAI" (2026-11-02; reported by
   [InfoQ](https://www.infoq.com/news/2026/11/openai-git-pando/)): Pando, a Git backend. "Each
-  push can in turn trigger multiple CI jobs that all fetch the same history". It answers with a
+  push can in turn trigger multiple CI jobs that all fetch the same history", answered with a
   regional pack cache. **It does not describe runners, warm environments or test selection.**
 - Anthropic's managed-agents posts ("decoupling the brain from the hands", April 2026, as
   [summarised by third parties](https://luhuidev.com/en/essays/anthropic-2026-agent-harness-managed-agents))
@@ -118,14 +138,13 @@ The owner pointed at Anthropic's and OpenAI's write-ups. What they actually say 
     snapshot a container on idle.
   - The [Kubernetes agent-sandbox docs](https://agent-sandbox.sigs.k8s.io/docs/use-cases/examples/managed-agents/openai-managed-agents/)
     claim warm sandboxes from a pool.
-  - [agent37's VM docs](https://www.agent37.com/docs/agents-api/vm-instances) save a sleeping
-    instance's memory to disk and resume its processes on wake, or cold-boot when that can't be
-    restored.
+  - [agent37](https://www.agent37.com/docs/agents-api/vm-instances) can resume a sleeping
+    instance's processes. This design deliberately doesn't use that (section 4).
 
 So the published pattern is: the server keeps state, jobs fetch only what they read, state is
 shared per node, and testing moves post-merge. roll code already has the server side and the
 post-merge path ([ci-decisions.md](ci-decisions.md)). The blessed state is roll's "snapshot", and
-every run is a fork of it. This design adds the long-lived node.
+every run is a fork of it.
 
 ## 1. What is shared and what is never shared
 
@@ -133,606 +152,674 @@ every run is a fork of it. This design adds the long-lived node.
 
 | Boundary | Separates | Rests on |
 |---|---|---|
-| **Runner sandbox** (an agent37 instance, a VM, a customer's machine) | Repos from each other, and trust classes from each other | The provider's isolation: gVisor or a VM on agent37, the customer's own on their machine |
-| **Job** (inside a runner) | Jobs of one repo and trust class from each other, and jobs from the agent | Linux namespaces, a uid that isn't the agent's, capabilities, seccomp, cgroups (below) |
+| **Runner machine** (a customer's machine, or an agent37 VM-type instance) | Owners, repos, trust classes and secrets environments from each other | The customer's own machine, or agent37's hypervisor (KVM) |
+| **Job** (inside a runner) | Jobs of one runner from each other, and jobs from the agent | Today's hardened check container (P1, P2), or later the agent's own namespaces (P3) |
 | **Agent ↔ roll** | What roll believes from what a job did | One outbound link only the agent holds; roll checks every claim against its own state |
 
-**A runner holds one repo's trusted jobs.** Its key is (owner, repo, trust class), and the only
-trust class it ever takes is `trusted`. Within one repo, the jobs a runner shares a kernel with
-all come from code the repo's writers landed or pushed. Those writers can already make any check
-read any secrets environment the repo may read (`secrets` comes from the tree under test, and
-protected environments never reach checks). So a kernel escape inside a runner reaches nothing a
-writer of that repo couldn't reach by editing `roll.toml`. Secrets environments therefore don't
-split runners. The pool's `Key` still splits blessed states by environment, as today.
+**A runner's key is (owner, repo, trust class, secrets environment).** It only ever takes trusted
+jobs. The jobs it shares a machine with come from code the repo's writers landed or pushed, and
+see the same secrets environment. Within that key, a breakout from one job reaches only what
+another job of the same key could already see. A check with no secrets environment is a key of
+its own ("none").
 
-**Untrusted trees never share a runner.** A fork's change (`trusted: false`, run only after
-`approve-run`, one head at a time) runs either on today's path (a container or Fargate task of
-its own, cold) or on a **single-use runner**: started for that head, never given a blessed layer,
-and deleted when its jobs end. Approved fork runs are rare (a writer approves each head), so
-paying a sandbox start for them costs little. Nothing a fork's job writes is ever read by a later
-job.
+**Untrusted trees never use a runner.** A fork's change (`trusted: false`, run only after
+`approve-run`, one head at a time) runs on today's path: a container on roll's node or a Fargate
+task of its own, cold. Approved fork runs are rare, so keeping them there costs little.
+
+**gVisor is not a boundary between a runner's jobs.** gVisor's security model is the sandbox
+against its host. All processes in one agent37 default instance share one Sentry, whose user
+namespaces, ptrace checks, `/proc` and overlay are its own implementation. A probe can show those
+features *work* there. It can't show they *isolate*. So a hosted runner is a VM-type instance
+running a real Linux kernel, and a default instance is only ever a sandbox for one check.
 
 Rejected boundaries:
 
-- **A runner per owner.** Cheaper when idle. But an owner's repos can have different writers (an
-  organisation's), and one repo's code would share a kernel and an agent with another's. That is
-  the open question 2 above.
-- **A VM per job.** This is the strongest boundary, but it needs KVM where runners live (below),
-  and it is the per-job start again, only smaller. It stays available for single-use runners.
-- **A runner per check or per key.** It splits warm state no further than the pool already does,
-  and multiplies idle sandboxes.
+- **A runner per owner or per repo across environments.** One environment's values would sit in
+  the same agent's memory as another's.
+- **A VM per job.** This is the strongest boundary, and it is what Fargate already gives each
+  check. It is the per-job start again, so it's no runner.
+- **Fargate as a runner host.** Its seccomp profile can't be changed, and only `SYS_PTRACE` can
+  be added ("What each platform allows"). The only "runner" possible there would be jobs sharing
+  one task's namespaces and filesystem: review break 3 again.
 
-### Inside a runner: what each job gets of its own
+### Inside a runner, P1–P2: one container per job
 
-| Resource | Per job | How |
-|---|---|---|
-| Processes | its own **pid namespace**, the agent's job-init as pid 1 (it reaps orphans, like `--init`); a fresh `/proc` | `clone(CLONE_NEWPID)`, `mount -t proc`; when pid 1 exits the kernel kills everything left in the namespace |
-| Identity | its own **user namespace**: uids 0–65535 inside map to the runner's job range (e.g. 100000–165535 outside); the agent runs outside it as another uid | `uid_map`/`gid_map` written by the agent, which needs `CAP_SETUID`/`CAP_SETGID` in the sandbox |
-| Files | its own **mount namespace**: the image's rootfs and the blessed state as read-only overlay lowers, a fresh writable layer of its own on the sandbox's disk, its own `/tmp` and `/dev/shm`, `pivot_root` into it and the old root detached | overlayfs mounted inside the job's user namespace (Linux ≥ 5.11) with `userxattr` and the pool's pinned options (`redirect_dir=nofollow,metacopy=off,index=off`) |
-| Network | its own **network namespace**, egress through a user-mode stack (`pasta`) or nothing | `clone(CLONE_NEWNET)`; abstract unix sockets are per network namespace |
-| IPC, hostname | its own **IPC and UTS** namespaces | SysV IPC and POSIX queues are per IPC namespace |
-| Limits | its own **cgroup**: `memory.max` and `memory.swap.max`, `cpu.max`, `pids.max` (1024, as today); OOM read from `memory.events`, everything killed with `cgroup.kill` | a delegated cgroup v2 subtree the agent can write (see below for where one exists) |
-| Capabilities | the CI set kept today (`CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `FSETID`, `SETUID`, `SETGID`, `KILL`), valid only inside its user namespace; **no `SYS_ADMIN`, no `MKNOD`, no `SYS_PTRACE`**; `no_new_privs` | the bounding set, dropped by job-init before `execve` |
-| Syscalls | a seccomp filter like Docker's default (no `keyctl`, `add_key`, `bpf`, `perf_event_open`, `userfaultfd`, new user namespaces…) | job-init installs it last, before `execve` |
-| Env and fds | its own env (secrets only for this job), only stdin (`/dev/null`), stdout and stderr (two pipes to the agent) | `close_range` before `execve`; the agent's own fds are `O_CLOEXEC` |
+The agent drives the machine's own Docker through today's pool (`pool::Pool` over
+`pool::docker::DockerBackend`). Each job is a **hardened container of its own**, made for the job
+and removed after it, exactly as on roll's nodes ([ci.md](ci.md), "Hardening"):
 
-What jobs of one runner share:
+- an init and no new privileges;
+- the CI capability set, without `MKNOD` or `SYS_ADMIN`;
+- memory without swap, a CPU limit, `PidsLimit` 1024;
+- a bridge network of the runner's own, with traffic between containers off;
+- the overlay volumes over the blessed state, with their pinned options and their probe.
 
-- **The kernel** (gVisor's Sentry on agent37's default type, a guest kernel on its VM type, the
-  host's on a customer machine).
-- **The image store and the blessed layers**, read-only: no job's mount namespace contains their
-  paths, only overlays over them.
-- **One job uid range.** All of a runner's jobs map to the same range, because the shared
-  read-only layers must be owned by uids that exist inside every job's user namespace. A
-  per-job range would need idmapped mounts, and those need `CAP_SYS_ADMIN` in the namespace that
-  mounted the filesystem, which the agent doesn't have on a provider's sandbox. Jobs can't reach
-  each other through the shared uid:
-  - `ptrace`, `kill`, `pidfd_open` and `/proc/<pid>` all need a pid, and a pid namespace has no
-    name for another's processes;
-  - `keyctl`'s per-uid keyring is blocked by seccomp;
-  - nothing writable is shared.
+What jobs share is what checks on one roll node share today: the kernel, the Docker daemon, the
+image store, and the blessed layers (read-only). The three historical breaks don't apply, for the
+reasons [ci.md](ci.md) "Trust" gives: a container per job, its own pid namespace, writes only into
+its own writable layer, and listings strict.
 
-  Process limits are per cgroup (`pids.max`), not `RLIMIT_NPROC`.
+This mode adds one thing over a roll node: the **agent**, which holds the link and talks to the
+Docker socket.
 
-What jobs never share with the agent:
+- The Docker socket is root on that machine. So the agent, `dockerd` and the machine are one trust
+  domain, and the machine is the runner's key alone.
+- No job container gets the socket, the agent's files or its network namespace. Each job joins
+  the runner's bridge, and the agent listens on nothing: its link is outbound.
 
-- **The uid.** The job range never includes the agent's uid. This is the fix for review break 1:
-  `ptrace_may_access` lets a same-uid process attach to a dumpable one, and a user namespace that
-  maps the job's root to the agent's uid would make every job the agent's uid. The agent also sets
-  `PR_SET_DUMPABLE=0` in case a mapping is wrong.
-- **The pid namespace.** The agent's pids don't exist in a job's `/proc`, so `/proc/<agent>/mem`
-  and `/proc/<agent>/fd/1` (breaks 1 and 2) have no path.
-- **The mount namespace.** The layer store, the runs' writable layers and the agent's binary
-  aren't under the job's root after `pivot_root` and `umount2(MNT_DETACH)` of the old root.
-- **The network namespace.** The agent's link to roll is a socket in the runner's own network
-  namespace.
+**Per-user kernel limits are shared by every job in this mode.** Under rootful Docker, every check
+container's root is the machine's uid 0, and per-user limits (inotify instances and watches, epoll
+watches, pipe buffer pages, the RLIMIT ucounts) are counted per uid. So one job can exhaust
+them for the others and for the machine's own root processes, `dockerd` and the agent included.
+Item 3 below shows the mechanism: measured across user namespaces, 128 inotify instances, then
+`EMFILE` for a neighbour. It is **not tested on Docker itself** here, because doing so would
+starve the host's own root processes while the test held them.
 
-### Why the job must not hold `CAP_SYS_ADMIN` or `CAP_MKNOD`, even inside its user namespace
+The same holds for **today's pool on roll's nodes**. It is pre-existing, and it is listed in
+"What stays out" for ci.md. On a runner machine, the agent's launcher raises those limits for the
+whole machine (it's the runner's own kernel), so starving them takes thousands of objects, not
+128. They can't be split per job in this mode. A neighbour's check going red is then roll's
+failure only if it shows as such: an `EMFILE`/`ENOSPC` from inotify in a check's output is noted
+on the check.
 
-A job's user namespace must own its mount namespace, because the overlay is mounted
-unprivileged. Its root then holds every capability *inside* it unless job-init drops them.
-Measured here, in a throwaway container: root of an unprivileged user namespace **could** make a
-whiteout (`mknod c 0 0`) directly in an overlay's tmpfs upper that it could reach. Through the
-merged view the same `mknod` was refused (`EPERM`). With `userxattr`, overlay's own markers are
-`user.overlay.*` attributes, which a file's owner may set on the upper directly. So two rules
-together keep a job from writing what roll reads as overlayfs' own (the hazard
-[ci.md](ci.md) "Hardening" guards against):
+### Inside a runner, later (P3): the agent's own namespaces
 
-- **The upper is unreachable**: it's mounted, overlaid and then left behind by `pivot_root` before
-  the job's code runs.
-- **The job can't mount or make devices**: its bounding set has no `SYS_ADMIN` or `MKNOD`, so it
-  can't remount its way back to the upper or make a device anywhere.
+An agent that starts jobs itself, without a container start, is about 10 ms against a container's
+few hundred. That only matters once nothing slower is left in a job's start. It is optional. Its
+requirements, all checked again here:
 
-A job also can't set `user.overlay.*` through the merged view: overlay refuses its own attribute
-names. P0 must confirm that on every platform. P2's promotion depends on it, as today's depends on
-`trusted.overlay.*` being out of a job's reach.
+**1. The agent and everything it runs are inside a user namespace that doesn't map the machine's
+uid 0.**
 
-Unprivileged (no user namespace) `mknod c 0 0` by uid 100000 was refused on this kernel (6.12),
-as [ci.md](ci.md) assumes.
+- `/proc/sys` and `/proc/sysrq-trigger` are guarded by uid, not by capability, once their masks
+  are off. And their masks must be off for a nested pid namespace to mount a fresh `/proc` (`systempaths=unconfined`, measured in the
+  first revision).
+- The review proposed "the agent runs as a non-zero uid holding only `SETUID`/`SETGID`". **That
+  isn't enough**: a process holding `CAP_SETUID` in the machine's own namespace can `setuid(0)`
+  whenever it likes (measured below).
+- So a launcher creates one user namespace, U0, mapping the runner's uid ranges but **not uid 0**.
+  It then execs the agent inside U0 and keeps nothing running outside. The agent is root of U0,
+  with every capability only over U0's ids. Global sysctls and `sysrq-trigger` refuse it
+  (measured).
+- The launcher is either root once at boot (the VM's init, a customer's systemd unit that execs
+  into U0), or `newuidmap`/`newgidmap` with an `/etc/subuid` range for an unprivileged runner
+  user.
+- On Docker the equivalent is rootless mode or `userns-remap`, so that the runner container's root
+  isn't the machine's.
+
+**2. Who mounts what.**
+
+- The overlay is mounted by **the job's own user namespace**, in a mount namespace that user
+  namespace owns. Its job-init is root there and mounts before dropping its capabilities.
+  Measured: run by uid 100000 with nothing else, `unshare -Urm` plus overlay over an ext4 lower
+  and an **ext4 upper** works with `userxattr` and the pinned options. Deleting a lower file and
+  renaming a lower directory through it made the kernel's own whiteouts on ext4.
+- Layers are written (files, chowns, whiteouts) by a helper in a user namespace mapped to the
+  runner's job range. Measured: root of such a namespace can `mknod c 0 0` **on ext4** too, not
+  only on a tmpfs it mounted. That's why jobs never keep `MKNOD`.
+- So `CHOWN`, `DAC_OVERRIDE`, `FOWNER` and `MKNOD` are only ever held over U0's or a job's ids,
+  never over the machine's.
+
+**3. Writing a job's uid map.** The kernel refuses a map written by a process that isn't the job
+namespace's owner and doesn't hold `CAP_SYS_ADMIN` over it.
+
+- Measured: root with Docker's default capabilities got `EPERM` for every map, even `0 <owner>
+  1`. That is consistent with `map_write`'s check for `CAP_SYS_ADMIN` over the target namespace,
+  read from the source.
+- The namespace's owner holding only `CAP_SETUID`/`CAP_SETGID` in the parent could write a range
+  that maps its root to another uid. `SETFCAP` turned out not to be needed in this test.
+- So the agent forks a small helper per job: it becomes the job's owner uid in U0, keeps those
+  two capabilities, makes the job's user namespace, and writes the map.
+
+**4. Owners per job, for per-user limits.** The review found that jobs in sibling user namespaces
+share per-user limits. Reproduced: two job namespaces owned by the same uid; A opened 128 inotify
+instances, then B got 0 (`EMFILE`).
+
+The counter a job is charged at one level up is keyed by the **owner** of its user namespace, not
+by the uid it runs as:
+
+- A third namespace **owned by another uid but mapped to the same range** (its root running as
+  the same outside uid as A's and B's) got its own 128.
+- Inside an agent namespace U0 whose root set U0's `max_inotify_instances` to 10, jobs owned by
+  1001 and 1002 each got 10 while the other held theirs. A second job owned by 1001 got 0.
+- Each job could raise its own namespace's limit to 1000, which changed nothing.
+
+So: **each concurrent job's namespace is owned by its own uid in U0**, and the agent sets U0's
+per-user limits to the runner's total divided by its concurrent jobs. The runner's total is bounded
+one level up (U0's owner at the machine level), and the launcher raises that where the platform
+allows. That splits every limit kept in ucounts: inotify instances and watches, user and other
+namespaces, and from the source the RLIMIT ucounts.
+
+**What owners can't split** (from the kernel source, not tested): limits kept per running uid in
+`user_struct`, notably pipe buffer pages. Past the soft limit, new pipes shrink to one page: a
+slowdown, not a failure, while the hard limit stays at its default 0. Processes are limited per
+job by `pids.max`, never `RLIMIT_NPROC`.
+
+**Where this differs from the review.** The review suggested a distinct outside uid range per
+concurrent job. That would split the per-uid limits too, but the shared read-only layers would
+then be unmapped (`nobody`) in every other job's namespace, and copy-up of such a file fails.
+Fixing that needs idmapped mounts of the layer store. Those need `CAP_SYS_ADMIN` over the layer
+filesystem's superblock namespace (the machine's, for ext4), so a privileged component outside
+U0 would have to make them per job. Owners per job gets the ucount split without it.
+
+**5. Overlay's own attributes under `userxattr`.** The first revision's reasoning was wrong.
+Reproduced on 6.12: root of a job's user namespace set `user.overlay.opaque`, `redirect`,
+`metacopy`, `whiteout` and `whiteouts` through the merged view, every call returning 0. The upper
+held them **escaped** (`user.overlay.overlay.*`). Stacked as a lower, that escaped upper was
+inert: nothing below was hidden or redirected.
+
+A GNU `cp -a` of the merged view wrote them **unescaped**. Stacked over a lower holding files the
+copy didn't, the unescaped copy:
+
+- **hid the lower's files** under the directory marked `opaque=y`: a real hiding;
+- made the directory with a `redirect` return `EPERM` on lookup. It was not redirected:
+  `userxattr` mounts refused every `redirect_dir=` mode tried;
+- made the file with `metacopy` return `EIO` on read;
+- left the xattr whiteouts (`opaque=x` plus `whiteout`, with or without a `whiteouts` marker on
+  the directory or the layer's root) **not honoured**. The marked files still showed. Why isn't
+  established.
+
+A busybox `cp -a` (today's flatten helper's) kept no extended attributes at all (checked). So:
+
+- Every copy, flatten, upload and unpack drops `user.overlay.*` and `trusted.overlay.*` (tar
+  writers and readers included).
+- Promotion refuses an upper that holds escaped overlay attributes (`user.overlay.overlay.*`), as
+  it refuses an unreadable listing.
+- P0 and P3's probe check that a job's attributes come out escaped and that roll's copies drop
+  them, instead of expecting a refusal.
+
+On kernels 5.11–6.6 the behaviour differs. Escaping came in 6.7, and before it overlay refused to
+set its own attribute names through the merged view. That is from the kernel's history, **not
+tested here**. The probe reads the behaviour on each machine rather than trusting the version.
+
+The same applies to **today's pool on rootless Docker**, whose overlay volumes use `userxattr`.
+There, jobs need no capability to set `user.*` attributes on their own files. Today's flatten
+happens to drop them, but promotion should refuse escaped attributes there too.
+
+**6. The rest of job-init**, as in the first revision:
+- new pid, mount, network, IPC, UTS and cgroup namespaces, with pid 1 job-init reaping;
+- `pivot_root` and the old root detached, so the upper is unreachable;
+- the CI capability set without `SYS_ADMIN`, `MKNOD` or `SYS_PTRACE`;
+- `no_new_privs`, seccomp, `close_range`;
+- a delegated cgroup per job.
+
+The "verify" checklist below lists what each implementation review confirms.
 
 ### The three historical breaks, against this design
 
-| Break | Here |
-|---|---|
-| 1. `/proc/<pid>/mem` of the supervisor | No path: the agent's pid isn't in the job's pid namespace, it runs under a uid outside the job's map, it isn't dumpable, and the job has no `SYS_PTRACE`. |
-| 2. Writing to the supervisor's stdout via `/proc/<pid>/fd/1` | No path, for the same reasons. A job's own stdout is a pipe the agent reads. Whatever arrives on it is output, framed by the agent as data, and never parsed as a result. |
-| 3. A dirty-state scan fooled by renames and ctime-less mmap writes | No scan of shared state. Every job gets a fresh writable layer that is thrown away. A promotion lists a run's layer (strictly, as today) only after the job's pid namespace is gone and its cgroup is empty, so no process is left that could write through an mmap. `redirect_dir=nofollow` makes a renamed directory's files land in the layer, as today. |
-
-What this design rests on, said plainly: **the kernel's namespace and credential checks.** A
-kernel escape in a runner reaches the agent and therefore whatever the agent holds: its link
-credential, the current jobs' secrets, the runner's blessed layers. It can forge results for that
-runner's jobs. The damage is bounded by the boundary choice: one repo, trusted code only, and a
-credential that can only report jobs roll leased to this runner (section 3). On agent37's default
-type the kernel is gVisor's Sentry, which a Linux kernel exploit doesn't reach as such. A
-customer machine's kernel is the customer's.
-
-### What the agent needs from its sandbox
-
-| Need | Why | Platform setting |
+| Break | P1–P2 (a container per job) | P3 (the agent's namespaces) |
 |---|---|---|
-| unprivileged user namespaces | everything above | seccomp must allow `unshare`/`clone` with namespace flags (Docker's default profile blocks them, as measured here); AppArmor must not restrict them (Ubuntu ≥ 23.10's `kernel.apparmor_restrict_unprivileged_userns=1` needs a profile granting `userns` to the agent's binary) |
-| a fresh `/proc` in a nested pid namespace | jobs can't see the agent's pids | the sandbox's own `/proc` must have no over-mounted masked paths (Docker: `--security-opt systempaths=unconfined`), or the kernel refuses the mount (measured) |
-| `CAP_SETUID`, `CAP_SETGID` | write a range into `uid_map`/`gid_map` and drop each job to the job range | in Docker's default set |
-| `CAP_CHOWN`, `CAP_DAC_OVERRIDE`, `CAP_FOWNER`, `CAP_MKNOD` | write layers owned by the job range, whiteouts included (what roll's helper container keeps today) | in Docker's default set |
-| a delegated, writable cgroup v2 subtree | per-job memory, CPU and pids limits, OOM, kill-all | Docker: `--cgroupns=private` plus a writable cgroup mount, or systemd `Delegate=yes` on a customer machine |
-| not needed | `CAP_SYS_ADMIN`, `--privileged`, `/dev/kvm`, a Docker socket | — |
+| 1. `/proc/<pid>/mem` of the supervisor | No supervisor in the job's container; the agent is a process of the machine, outside every container's pid namespace | The agent's pid isn't in the job's pid namespace; it runs as root of U0, a uid outside every job's map; it isn't dumpable; the job has no `SYS_PTRACE` |
+| 2. Writing to the supervisor's stdout via `/proc/<pid>/fd/1` | No path, for the same reasons. A job's output is its container's log stream, which the agent reads and sends as data | No path. A job's own stdout is a pipe the agent reads; whatever arrives is output, framed as data |
+| 3. A dirty-state scan fooled by renames and ctime-less mmap writes | No scan of shared state: a fresh writable layer per job, listed (strictly) only after its container is gone; `redirect_dir=nofollow` pinned and probed | The same, after the job's pid namespace is gone and its cgroup empty; plus the `userxattr` rules above |
 
-Without a delegated cgroup, a runner still runs jobs, but one at a time and sized to the sandbox.
-OOM then can't be told apart from other kills, and the job's summary says so. Packing several jobs
-needs cgroups.
+What this rests on, said plainly. P1–P2 rest on the container isolation roll uses on its nodes
+today, plus the machine being the runner's key alone. P3 rests on the kernel's namespace and
+credential checks between jobs of one key. Either way, an escape reaches the machine and so its
+agent: the link credential, the current jobs' secrets (one environment) and the layers. It can
+forge results for that runner's jobs. That is bounded by the key, by the link credential only
+being able to report jobs roll leased to this runner (section 3), and by the runner's age and job
+caps (section 4).
 
 ### What each platform allows
 
-**Fargate: no.**
+**Fargate: no runner.**
 - [AWS's API reference](https://docs.aws.amazon.com/AmazonECS/latest/APIReference/API_KernelCapabilities.html)
   says "Tasks launched on AWS Fargate only support adding the `SYS_PTRACE` kernel capability".
-- Privileged mode isn't available, and a task can't change its seccomp or AppArmor profile.
-- Creating a user namespace fails with `EPERM` in unprivileged containers on Fargate. The request
-  to allow it has been open for over three years
-  ([aws/containers-roadmap#2102](https://github.com/aws/containers-roadmap/issues/2102); rootless
-  Podman: [#1957](https://github.com/aws/containers-roadmap/issues/1957); a bubblewrap worker
-  failing on Fargate 1.4.0:
+- Privileged mode isn't available, a task can't change its seccomp or AppArmor profile, and
+  creating a user namespace fails with `EPERM` in unprivileged containers on Fargate
+  ([aws/containers-roadmap#2102](https://github.com/aws/containers-roadmap/issues/2102), open over
+  three years; [#1957](https://github.com/aws/containers-roadmap/issues/1957);
   [zeroae/countersign#18](https://github.com/zeroae/countersign/issues/18)).
-- I did not run a Fargate task. **The test that settles it**: P0's probe as a task of the check
-  template (`fetch` then `run` with the probe), recording `unshare -Ur` and a nested `mount -t
-  proc`.
-- Even with namespaces, a task has no writable cgroup subtree, and every container of a task is
-  fixed at its start. "One container per job slot" therefore means one image per slot, and state
-  left between jobs in that container's filesystem: break 3 again.
+- Not run here; P0 runs the probe as a task of the check template.
+- Fargate keeps one task per check (a Firecracker microVM each), and can be made warm without
+  reuse.
 
-**agent37 default instances (gVisor): unknown, plausible.**
-- agent37's documentation says the default type "cannot run a Docker daemon". It says nothing
-  about user namespaces, mounts or cgroups inside an instance.
-- What gVisor itself supports, from public reports:
-  - An unprivileged process inside gVisor can make user, pid and mount namespaces with a
-    `/proc` of their own ([0xc0-labs/gitops#498](https://github.com/0xc0-labs/gitops/issues/498),
-    tested with every capability dropped and `seccompProfile: RuntimeDefault`).
-  - `unshare -Ur` works under `runsc do` ([gvisor#13539](https://github.com/google/gvisor/pull/13539)).
-  - bubblewrap ≥ 0.12 fails under gVisor because gVisor lacks `openat2` and `mount_setattr`
-    ([openroutines#204](https://github.com/steadyspacecorp/openroutines/pull/204)).
-  - **An overlay with a tmpfs upper, mounted in a nested user namespace, returns `EPERM` on a
-    directory rename** ([gvisor#14033](https://github.com/gvisor/gvisor/issues/14033)). That is
-    exactly the copy-up `redirect_dir=nofollow` relies on.
-- gVisor's overlay is its own implementation, and whether it honours `redirect_dir`, `metacopy`,
-  `index` and `userxattr` as Linux does is unknown.
-- **The test that settles it**: run P0's probe in an agent37 default instance through their exec
-  API (`POST https://sandbox.agent37.app/v1/instances/{id}/exec`). The probe is the pool's own
-  overlay probe (`pool/docker.rs` `PROBE`), plus the nested-namespace, whiteout, `userxattr` and
-  cgroup checks below.
-- If it fails, the agent can still run single jobs there without warm layers (P1's cold path:
-  namespaces and a copied tree). If even namespaces fail, use the VM type.
+**agent37 default instances (gVisor): one check per instance at most, never a runner.** See
+"gVisor is not a boundary" above. What gVisor supports matters only for whether a single check
+runs there: user namespaces reportedly yes, and overlay in a nested user namespace has a known
+`EPERM` on directory rename ([gvisor#14033](https://github.com/gvisor/gvisor/issues/14033)).
 
-**agent37 VM instances: yes, expected.**
+**agent37 VM instances: the hosted runner, if one is built.**
 - [Their docs](https://www.agent37.com/docs/agents-api/vm-instances): "a full Linux virtual
-  machine with its own kernel and KVM hardware virtualization", `/dev/kvm` present, and
-  Docker-in-Docker works. Compute costs "2.5x the default rate", disk is unchanged, and a VM
-  "cold-boots on start".
-- With a real Linux kernel the agent can do everything above. It could also start a Firecracker
-  microVM per single-use runner, should the owner want a VM per untrusted job.
-- **Not measured**: their boot time and whether cgroups are delegated. P0 runs there too.
+  machine with its own kernel and KVM hardware virtualization", Docker-in-Docker works, compute
+  "2.5x the default rate", and it "cold-boots on start".
+- Not measured: boot time, whether cgroups are delegated, and whether the pool's overlay probe
+  passes in their Docker. P0 checks all three.
 
-**Docker (self-hosted, this server): yes, measured.** The runner is a container with
-`--security-opt seccomp=<a profile allowing user namespaces>` (measured with `unconfined`),
-`apparmor=unconfined` and `systempaths=unconfined`, and the capabilities above. That is weaker
-than today's per-check container in one respect: a job's syscalls are filtered by job-init's
-seccomp, not Docker's, and the runner container itself is less confined. On a node roll owns,
-today's pool is already cheap (a few hundred milliseconds a run), so the runner adds little there.
-Its value is on agent37 and customers' machines.
+**Customer machines: the first runner.**
+- P1–P2 need Docker (rootful or rootless) on which the pool's overlay probe passes. Otherwise the
+  runner's checks run cold there, with "why" in `Pool::cold_because`.
+- The Docker socket is root on that machine. Run the runner on a machine or VM dedicated to CI,
+  not a workstation with other users' data.
+- P3 additionally needs:
+  - Linux ≥ 5.11 (6.7+ for the attribute behaviour above);
+  - unprivileged user namespaces allowed (on Ubuntu ≥ 23.10, an AppArmor profile granting `userns`
+    to the runner's binary);
+  - `newuidmap`/`newgidmap` with an `/etc/subuid` and `/etc/subgid` range of at least 65536 ×
+    (concurrent jobs + 2) for the runner's user, or a root launcher that execs into U0 at start;
+  - a delegated cgroup v2 subtree (systemd `Delegate=yes`).
 
-**Customer machines: yes, by the customer's setup.** Linux ≥ 5.11 for overlay in a user namespace
-(≥ 5.19 if layers sit on a filesystem that needs it). The agent runs as root under systemd with
-only the capabilities above as ambient capabilities, or as a container with the settings above.
-On Ubuntu ≥ 23.10, an AppArmor profile grants it `userns`.
+**roll's own nodes: never.** A container start there costs a few hundred milliseconds and each
+check already has its own container. A runner would add a long-lived privileged process for
+nothing.
 
-## 2. How a job is isolated without a container start
-
-### The candidates
+## 2. How a job is isolated without a sandbox start
 
 Measured on ai-server (36 cores shared with other tenants, kernel 6.12.94, Docker 29.9 with runc
-1.5.2, no gVisor, overlayfs on ext4), 2026-12-06 02:50–02:56 CET, load average 77 at the first run
-falling to 33 by the last. Each figure is the median of 20 runs of a no-op job (`true`), with min
-and max. This is a rough comparison within one sitting, not a benchmark: load moves times 2–4× on
-this machine ([ci.md](ci.md), "Measured").
-
-How the in-sandbox candidates were run: in one throwaway `debian:trixie` container with
-`--cap-drop ALL --cap-add SETUID,SETGID,CHOWN`, seccomp, AppArmor and `systempaths` unconfined, as
-uid 100000 (`setpriv`), timing with `date +%s%N` in `sh`. The Docker figures were taken from the
-host with the `docker` CLI. Every container was removed afterwards.
+1.5.2, no gVisor, overlayfs on ext4), 2026-12-06 02:50–02:56 CET, at load averages that fell from
+77 to 33. Each figure is the median of 20 runs of a no-op job (`true`), with min and max. This is a
+rough comparison within one sitting, not a benchmark. How each was run: the in-sandbox candidates
+inside one throwaway `debian:trixie` container, as uid 100000 (`setpriv`), with every capability
+dropped except `SETUID`, `SETGID` and `CHOWN`, and seccomp, AppArmor and `systempaths`
+unconfined; the Docker figures from the host's `docker` CLI. Every container was removed.
 
 | Candidate | What was timed | Median (min–max) |
 |---|---|---|
 | (floor) | fork+exec of `true` | 0–1 ms |
 | (b) `unshare` by the agent | user+pid+mount+IPC+net+UTS namespaces, a fresh `/proc`, `true` | **3 ms** (2–4) |
 | (b) the same, with the job's file system | plus a tmpfs, an overlay (`userxattr`, pinned options) over a layer, a read, a write, and a directory rename copied up whole | **10 ms** (10–12) |
-| (b) a whiteout in a user namespace | `mknod c 0 0` on a tmpfs the namespace mounted | 4 ms (3–6) |
-| (a) rootless `runc run` | an Alpine rootfs bundle, `true`, no cgroups (the container's cgroup tree is read-only) | **45 ms** (44–51) |
+| (a) rootless `runc run` | an Alpine rootfs bundle, `true`, no cgroups | **45 ms** (44–51) |
 | (d) Docker, pre-created | `docker start -a` of a container made beforehand | **248 ms** (235–825) |
-| today | `docker run --rm`, hardened (`--init`, no caps, no network, limits) | **358 ms** (334–1193) |
+| **today, and P1–P2 on a runner** | `docker run --rm`, hardened (`--init`, no caps, no network, limits) | **358 ms** (334–1193) |
 | (old shared runner) | `docker exec` into a running container | 81 ms (70–95) |
 | (CLI overhead) | `docker version` | 36 ms (29–42) |
 
 Not measured:
 
-- **bubblewrap**: not installed here. It makes the same syscalls as `unshare`, so it should land
-  in the same few milliseconds.
-- **gVisor per job**: `runsc` isn't installed here.
-- **Firecracker**: not installed. `/dev/kvm` exists on this host, but no runner platform but
-  agent37's VM type and EC2 metal has it.
+- **bubblewrap**: not installed here. bwrap ≥ 0.12 fails under gVisor, which lacks `openat2` and
+  `mount_setattr`.
+- **gVisor per job** and **Firecracker**: neither is installed here. Firecracker's README
+  advertises starts "in as little as 125 ms"; that is its claim, not ours.
+- **The provider starts** (an agent37 instance, a Fargate task): not measured either. They're the
+  number the whole design turns on, and P0 measures them.
 
-Firecracker's README advertises microVM starts "in as little as 125 ms". That is its claim, not
-a measurement of ours.
-
-| | Start | Needs from the platform | Breaks 1–3 |
+| | Start | Needs from the platform | Choice |
 |---|---|---|---|
-| **(b) the agent's own `clone`/`unshare` (recommended)** | ~3 ms, ~10 ms with the overlay (measured) | user namespaces allowed by seccomp and AppArmor, an unmasked `/proc`, `SETUID`/`SETGID`, a delegated cgroup to pack jobs | not exposed: separate pid namespace and uid, no `SYS_PTRACE`, upper unreachable, nothing scanned |
-| (b') bubblewrap | same order, not measured | the same; bwrap ≥ 0.12 fails on gVisor (no `openat2`/`mount_setattr`) | as (b), but its own setup (`--uid`, cap drops) has to be set right on every call |
-| (a) rootless runc or crun | 45 ms (runc, measured) | the same, plus cgroups it can write or `--rootless` ignoring them; an extra Go binary and its `runc init` re-exec per job | as (b) when configured as (b); OCI hooks and options give more to get wrong |
-| (c) gVisor or a microVM per job | not measured; a VM is the per-job start again | `runsc` needs rootless support we'd run inside gVisor or a VM; Firecracker needs `/dev/kvm` (agent37 VM, EC2 metal; not Fargate, not agent37 default) | not exposed, and a kernel bug stays inside one job |
-| (d) a warm pool of pre-created, paused containers | 248 ms on Docker (the start stays: a container started early *is* a shared runner) | a container runtime in the sandbox: none on Fargate, none on agent37 default | not exposed (one container per job), but saves only the create (≈ 80 ms) |
-
-**Recommendation: (b), written into the agent**, as a small `job-init` that the agent's own
-binary re-execs as (so no thread state crosses a `fork`, as `runc init` does):
-
-1. The agent calls `clone3` with the namespace flags and a pidfd.
-2. The parent writes the child's `uid_map`/`gid_map` (job range) and puts it in the job's cgroup.
-3. The child mounts its tmpfs, the image's and the blessed state's overlays, `/proc` and a minimal
-   `/dev`, `pivot_root`s, detaches the old root, sets limits and `no_new_privs`, drops its
-   capabilities to the CI set, installs seccomp, closes every fd but the three, and `execve`s
-   `sh -c <run>` in `/workspace`.
-
-Reasons for (b):
-
-- **It is the cheapest**, at a few milliseconds.
-- **It has no external dependency**, so it works on gVisor, where bwrap ≥ 0.12 doesn't.
-- **It is one place a review reads.** (a) stays the fallback if writing (b) proves wrong in
-  review: crun or runc with a generated config gives the same isolation at about 45 ms.
-- **It doesn't need a VM per job.** (c) is kept for single-use runners if the owner wants that
-  boundary, on platforms with KVM.
-
-**Images without Docker.** The agent pulls a check's image itself (an OCI registry client), checks
-each layer's digest, and unpacks each layer once into a read-only directory keyed by its digest.
-It unpacks with the hostile-tree rules (`roll_fetch::unpack`'s: no escaping paths or symlinks, no
-devices but OCI whiteouts translated to overlay whiteouts). The layers are stacked as the bottom
-lowers of the job's root. The kernel's limit on lowers (`Backend::max_lowers`) counts the image's
-layers too. An image with too many layers is flattened once into a local layer.
+| **today's container per job, inside a long-lived machine** | 248–358 ms (measured) | Docker on the machine, the pool's overlay probe passing | **P1–P2**: the isolation roll already reviewed; the start is small next to the sandbox start it removes |
+| (b) the agent's own namespaces | ~3 ms, ~10 ms with the overlay (measured) | user namespaces allowed, an unmasked `/proc`, a launcher mapping U0, owners per job, a delegated cgroup | **P3, optional**, with the requirements in section 1 |
+| (a) rootless runc or crun | 45 ms (runc, measured) | the same, plus writable cgroups or `--rootless` ignoring them | fallback for (b) if writing job-init proves wrong in review |
+| (c) gVisor or a microVM per job | the per-job sandbox start again | `runsc`, or `/dev/kvm` (agent37 VM, EC2 metal; not Fargate, not agent37 default) | not a runner: it's what Fargate already does per check |
+| (d) pre-created containers | 248 ms (a container started early *is* a shared runner) | Docker | saves only the create (≈ 80 ms); not worth its states |
 
 ## 3. The job protocol
 
 ### Identity and the link
 
-- **A runner is a machine.** It's registered like an agents machine, with a token `rlm_…` (device
-  login, or minted by the reconciler for a hosted runner and handed over as sandboxes' tokens are).
-  The token opens only `GET /v1/code/ci/connect`, never `/v1/code/agents/connect`, git or the
-  API. It's stored as sha256, looked up on every connect, never cached, and revoking it closes the
-  link at once.
-- **The token never reaches a job.** As `roll agent up` does in a sandbox, the agent reads it from
-  its environment and re-execs itself without it, so the token is in no environ and no file a job
-  could read. It wouldn't be visible to a job anyway (uid, pid and mount namespaces), so this is
-  defence in depth.
+- **A runner is a machine.** It's registered like an agents machine, with a token `rlm_…`:
+  device login for a customer's machine, minted by the reconciler for a hosted one.
+  - The token opens only `GET /v1/code/ci/connect`, never `/v1/code/agents/connect`, git or the
+    API.
+  - It's stored as sha256, looked up on every connect, never cached. Revoking it closes the link
+    at once.
+  - The agent reads it from its environment and re-execs itself without it, as `roll agent up`
+    does in a sandbox, so no job container's environ or files ever hold it.
 - **The link** is one outbound WebSocket in the relay's style ([agents.md](agents.md), "The relay
-  protocol"): JSON text frames, ping every 20 s, jittered reconnect.
-  - Its frames are CI frames only: `hello` (version, capabilities, size, the probe's result), the
-    job frames below, `ack`.
-  - A runner link never carries agents' commands, and an agents link never carries jobs.
-  - Customers' machines sit behind NAT, so everything is pulled: roll never dials a runner.
-- **Not a mode of `agent-host`.** A CI runner holds different privileges (`SETUID`, user
-  namespaces), a different trust model (its jobs must not reach it, where `roll agent up`'s
-  providers and terminals run as its own user by design) and a different lifecycle (roll's
-  scheduler creates and deletes it). It's a sibling: a new crate, `crates/ci-runner`, run as
-  `roll ci runner up` from `roll-cli`. It shares the wire style and, once extracted, the link
-  client (`agent-host/src/relay.rs`'s connect, backoff and drain). It needs nothing else of
-  agent-host's: providers, the store, terminals, the model gateway.
+  protocol"): JSON frames, ping every 20 s, jittered reconnect.
+  - Its frames are CI frames only: `hello` with the runner's version, size and P0 probe result,
+    plus the job frames below.
+  - It never carries agents' commands.
+  - Everything is pulled: roll never dials a runner.
+- **Not a mode of `agent-host`.** A CI runner holds different powers (the Docker socket, or
+  later U0), a different trust model, and a different lifecycle. It's a sibling: a new crate,
+  `crates/ci-runner`, run as `roll ci runner up` from `roll-cli`. It shares the wire style and,
+  once extracted, the link client from `agent-host/src/relay.rs`.
 
 ### Jobs
 
 ```
 relay → runner   offer {job, attempt, lease_ms, size, image, deadline}
 runner → relay   claim {job, attempt}                 within room; anything else is declined
-relay → runner   start {job, attempt, grant, env, run, timeout, layers?, fresh}
+relay → runner   start {job, attempt, grant, env, run, timeout, fresh}
 runner → relay   renew {job, attempt}                 every lease_ms / 3
 runner → relay   output {job, attempt, seq, stream, bytes}   bounded; data only
 runner → relay   ended {job, attempt, end, timings, usage}   end: exited(code) | oom | timeout | couldnt(cause, about, why)
-relay → runner   cancel {job, attempt}                kill, tear down, then ended(couldnt or cancelled)
-runner → relay   upper {job, attempt, listing, usage} only when roll asked (P2: a promotion candidate)
+relay → runner   cancel {job, attempt}                kill, tear down, then ended
 ```
 
-- **The job's id is its key, and `attempt` is its fencing token.** Roll leases one attempt to
-  one runner. Roll records an attempt's `ended` only when that attempt is the live one and is
-  leased to the link that sends it: one compare-and-swap in the same `db.write` that records the
-  result (the `code-sql` rule). A duplicate `ended`, a late one from a lost lease, or one for an
-  attempt roll already gave up on is answered `ack` and dropped. A runner remembers the job ids it
-  has started (in memory, and in a small file for its lifetime) and never starts one twice: a
-  repeated `start` is answered with the stored `ended`, or `running`.
-- **Leases.** Roll fixes `lease_ms` (default 30 s). If renewals stop, roll gives up the attempt.
-  A runner that can't renew for a whole lease kills the job: it can no longer be counted, so
-  carrying on only spends money. The deadline (the check's timeout plus preparation) is enforced
-  on both sides: by job-init's timer and the agent's `cgroup.kill`, and by roll, which gives up
-  the attempt at deadline + a lease whatever the runner says.
-- **A dead runner or sandbox is roll's failure.** An attempt given up on (lease lost, link closed,
-  sandbox gone, deadline passed without `ended`) is
-  `RunOutcome::CouldntRun { cause: Roll, about: None }` with why: "the runner went away while it
-  ran". [ci-decisions.md](ci-decisions.md)'s rules apply unchanged: `ci_retry`'s 5 tries, halving
-  a batch, comparing a lone change with its base, `stalled`. The retry is a new attempt and can go
-  to any runner. A check whose job fails because its runner's platform can't do something (a
-  probe that failed after the runner registered) is `Roll` too.
-- **Results come only from the agent.** `end` is what the kernel told the agent:
-  - the job's pid 1 exit status, read with `waitid` on its pidfd;
-  - `memory.events`' `oom_kill`;
-  - the agent's own timer.
-  Nothing on the job's stdout is read as a result. `couldnt` covers only what the agent saw
-  before the job's process started: the image refused (`Spec`, `Image`), no `sh` in it (`Spec`,
-  `Image`), the size more than this runner can ever give (`Spec`, `Size`), and anything else as
-  `Roll`. These are the same causes as [ci.md](ci.md)'s table, and `ci::blame` keeps deciding
-  whose a `Spec` is.
-- **Output** is the agent reading the job's two pipes and sending numbered `output` frames. Roll
-  appends them to the check's tail (`Tail`, masked by `runner::mask` in roll, as today) and, once
-  full logs exist, to the log store. It is bounded per job (64 MiB by default). Past it the agent
-  drains and drops the rest, and sends one marker: "output past 64 MiB dropped". A job's bytes are
-  never interpreted on either side.
+- **The job's id is its key, and `attempt` is its fencing token.** Roll leases one attempt to one
+  runner. The claim, every renewal and the result are each one `db.write` in `code-sql` that
+  compares the live attempt and its lease holder before writing, so a duplicate, late or foreign
+  `ended` changes nothing. A runner never starts a job id twice: a repeated `start` is answered
+  with the stored `ended` or `running`.
+- **Leases.** Default 30 s. A runner that can't renew for a whole lease kills the job. Roll gives
+  up the attempt at its deadline plus a lease, whatever the runner says.
+- **A dead runner or machine is roll's failure.** An attempt given up on is
+  `RunOutcome::CouldntRun { cause: Roll, about: None }`: "the runner went away while it ran".
+  [ci-decisions.md](ci-decisions.md)'s retry rules apply unchanged, and the retry is a new attempt
+  that may go anywhere the run may go.
+- **Results come from the runtime, not the job.** The exit code and OOM come from Docker's
+  container state, as in `DockerBackend::run` (in P3, `waitid` on job-init's pidfd and the
+  cgroup's `memory.events`). The timeout comes from the agent's timer. `couldnt` covers only what
+  the agent saw before the job's process started, with [ci.md](ci.md)'s causes, and `ci::blame`
+  keeps deciding whose a `Spec` is.
+- **Output** is sent in numbered frames, bounded per job (64 MiB by default; past it, one marker
+  and the rest dropped), masked in roll by `runner::mask`, and never interpreted.
 
 ### The tree, layers and the grant
 
 - **Per-job grant.** `start` carries a grant in the model of agents' `rlg_…`: sha256-stored, one
-  repo, one job attempt, read-only, expiring at the attempt's deadline, looked up on every use,
-  revoked when the attempt ends or the runner is revoked. It opens only:
-  - `GET /v1/code/ci/jobs/{job}/{attempt}/tree`: P1's cold tree, or P2's delta, as the
-    `roll_fetch::pack` bundle Fargate tasks get.
-  - `GET /v1/code/ci/layers/{id}`: P4's shared layers, refused for a layer of another key.
-  - `PUT …/upper`: P4, bounded.
+  repo, **one job attempt**, read-only, expiring at the attempt's deadline, looked up on every
+  use, revoked when the attempt ends or the runner is revoked. It opens only that attempt's tree
+  (`GET /v1/code/ci/jobs/{job}/{attempt}/tree`), never git or the API. It's one row kind in the
+  agents' grant table (a `scope` column), not a new token store or prefix.
+- **The tree.** A cold run gets the `roll_fetch::pack` bundle Fargate tasks get. A warm run gets
+  `layers::delta` (files and whiteouts) computed by roll from the store. Sizes are bounded by
+  code-git's `Limits`, and the tree is written by `roll_fetch::unpack`'s rules. A job never sees
+  the grant.
+- **Layers.** In P1–P3 every runner's blessed states are its own, built from its own landed runs
+  on top of trees roll sent it, exactly as a roll node's are. A runner never uploads a layer, and
+  nothing a runner made is sent to anything else. P4 (shared layers for hosted runners only)
+  changes that, under its own review.
+- **Secrets.** Values are read by roll at `start`, only for a run about to start, and sent in
+  `start.env` over the link. The agent hands them to that job's container as Engine API `Env`
+  values. They're never in a file, a log or the agent's own environ, and they're dropped from its
+  memory when the job ends. A runner's jobs all use its key's one environment, and protected
+  environments never reach checks.
 
-  It never opens git or the API. It's one row kind in the agents' grant table (a `scope` column),
-  not a new token store or prefix.
-- **Who fetches what, with which credential.** The agent fetches with the job's grant. A job
-  never sees the grant: it is used by the agent outside the job's namespaces. Sizes are bounded by
-  code-git's `Limits` (100 MiB a file, 2 GiB in all) as `roll_fetch` bounds bundles. The tree is
-  written into the job's writable layer by the agent (in a helper user namespace of the job range,
-  before the job's own process exists), with `roll_fetch::unpack`'s rules. P2's delta is
-  `layers::delta` computed by roll from the store (O(change)) and shipped as files plus whiteouts,
-  exactly what `Backend::new_upper` receives today.
-- **Secrets.** Values are read by roll at `start` (as `CheckRunner::run` reads them now, only for
-  a run about to start), sent in `start.env` over the link (TLS), and passed by the agent only to
-  that job's `execve`. They never go in a file, a log, a frame roll stores, or the agent's own
-  environ, and they're dropped from the agent's memory when the job ends. A hosted runner holds
-  only the secrets of its running jobs. Protected environments never reach checks, as today.
+### Where a pass ran: reuse and the tested-tree rule
+
+[ci-decisions.md](ci-decisions.md) reuses a pass for any later run with the same input identity,
+and the tested-tree rule takes a landing pass for an identical tree. Neither records where a pass
+ran. A customer's runner, which roll can't check, could report a pass it never ran, and that pass
+would then stand for roll-hosted runs of the same identity for up to `reuse_hours`, even after a
+manager disabled the runner.
+
+So every stored pass carries **`runner: {class, id}`**:
+- `roll` for roll's own nodes, Fargate and hosted runners;
+- `self` with the runner's id for a customer's runner.
+
+Changes to roll code:
+
+- **Reuse and the tested-tree rule read a pass only from a runner trusted at least as much as the
+  run being decided.** A run that roll's runners would do reads only `roll` passes. A run on
+  customer runner X reads `roll` passes and X's own. Two customer runners never read each other's.
+  This is one condition in the lookups of `Code::decide` and `Code::ci_keep_pass`, and a column on
+  the passes' table.
+- **Disabling a runner for a repo, or revoking it, voids its passes** there. They are deleted in
+  the same `db.write` as the disable or revoke, so nothing reuses them afterwards.
+- `GET …/ci` and each check's `decision.from` name the runner a reused pass came from.
 
 ### A customer's own runner: trusted by its owner, not by roll
 
-- **Registration.** A manager of the owner registers it (`Code::manages`; agent tokens can't).
-  Its row stores who registered it, never their token. It serves only that owner, and only repos
-  where a manager enabled it: a repo setting, not `roll.toml`, so a change can't move its checks
-  onto a machine.
-- **What roll never sends it.** Anything of another owner's: jobs, trees, layers, images
-  resolved with another owner's registry credentials, secrets, names. Blessed layers built on a
-  roll runner are not sent either: it builds its own. Without its opt-in (`accept_untrusted`), it
-  gets no untrusted tree, since a fork's code on the owner's machine is the owner's risk to take.
-- **Secrets.** Only for an environment its registrant may read now, checked on every job
-  (`maker_reaches(by, needs)`, the rule for what a person made acting later).
-- **What its results decide.** Only checks of that owner's repos, shown with the runner's name.
-  Its "passed" is the word of a machine the owner's manager chose to trust, so it counts as a
-  completed run (`ran`, `satisfied` if success) for that repo's landings. Roll can't verify it,
-  and the check says where it ran.
-- **What its results never decide.** Anything outside that owner; a blessed state on any
-  machine but itself (its layers stay local); passes reused by another owner (passes never leave
-  their repo already).
-- Open question 3 is whether the owner wants this, or wants a customer runner's passes kept out
-  of landing decisions.
+- **Registration.** A manager of the owner registers it (`Code::manages`; agent tokens can't). Its
+  row stores who registered it, never their token. It serves only that owner, and only repos where
+  a manager enabled it: a repo setting, not `roll.toml`, so a change can't move its checks onto a
+  machine.
+- **What roll never sends it.** Anything of another owner's. No untrusted tree, ever, in this
+  design: unlike the first revision, there is no opt-in. Never a protected environment.
+- **Secrets.** Only for its key's environment, and only while its registrant may read that
+  environment now, checked on every job (`maker_reaches(by, needs)`).
+- **What its results decide.** Only checks of its owner's enabled repos, named with the runner.
+  A completed run there counts as `ran`, and as `satisfied` if it passed, for that repo's
+  landings: open question 4. Its passes are reused only by its own runs.
+- **Its warm state** is its own pool's blessed states, on its own disk, built from trees roll sent
+  it plus what its landed runs wrote. It's never promoted to, uploaded to or read by roll or any
+  other runner.
 
 ## 4. Scheduling and cost
 
-### Lifecycle
+### Lifecycle of a hosted runner (if built)
 
-- **Create.** When a trusted job of a repo has no runner with room, and no hosted runner of that
-  repo is starting. The reconciler pattern is the sandboxes' (`agents/sandbox/reconcile.rs`): a
-  desired state, idempotent creates found again by tag, a sweep for strays. It runs on the repo's
-  owner node, under `Code::while_owner`, resumed by `Code::resume_repo`.
-- **Size.** The offered size is the smallest that fits the largest check the repo declares, times
-  a packing factor (default: room for 4 of its median check). Jobs are packed by `cpus` and
-  `memory` against the runner's size, exactly as `Pool::reserve` packs them on a node. A check
-  bigger than any size is `Spec`, `Size`.
-- **Scale out.** A second runner of the same repo when jobs have waited for room longer than a
-  cold start would take. P1–P3 runners keep warm state each to their own. P4 shares layers.
-- **Keep.** After its last job a runner stays up idle for **T_keep = the cost of a cold start,
-  in runner time**: the measured start of a runner of that size plus refilling its warm state
-  (both recorded per repo from runs' `Timings`, 60 s until measured). This is the ski-rental rule.
-  A runner never spends more idle than the start it might save, so it costs at most twice the best
-  choice in hindsight, whatever the arrival pattern.
-- **Then, on agent37: sleep or delete.**
-  - Sleep keeps the disk (the blessed layers and the image store) at the disk rate, and wake
-    resumes. Deletion loses them.
-  - The rule: **sleep only if the jobs expected during the next day, times what a warm job saves
-    against a cold one, exceeds a day of the asleep rate.** Otherwise delete. "Expected jobs" is
-    the repo's trusted runs over the last 24 h. "What a warm job saves" is the measured difference
-    of its warm and cold timings at the running rate, plus the runner start it avoids.
-  - A runner asleep for the pool's `keep` (7 days) is deleted, as an unused key's state is.
-- **On Fargate**, there's no runner (section 1). On a customer machine, roll never starts or stops
-  it.
+- **Create.** When a trusted job of a key has no runner with room and none of that key is
+  starting. The reconciler follows the sandboxes' (`agents/sandbox/reconcile.rs`): a desired
+  state, idempotent creates found again by tag, a sweep for strays. It runs on the repo's owner
+  node under `Code::while_owner`.
+- **Size and packing.** The smallest offered size that fits the largest check of the key, times a
+  packing factor (room for 4 of its median check). Jobs are packed by `cpus` and `memory`, as
+  `Pool::reserve` packs them.
+- **Keep.** After its last job a runner stays up idle for **T_keep = the cost of a cold start in
+  runner time**: its measured boot plus refilling its warm state, 60 s until measured. This is the
+  ski-rental rule: never more than twice the best choice in hindsight.
+- **Then stop, or delete.**
+  - A stop keeps the disk (its layers and image store) at the disk rate, and the next start
+    **boots fresh**. agent37's VM type cold-boots on every start, and roll never uses agent37's
+    auto-sleep, whose memory restore resumes processes.
+  - So "sleep" is a stop. It costs the same as before (disk only) but wakes slower (a boot, not a
+    resume), which T_keep's measured start includes.
+  - Stop only if the jobs expected over the next day, times what a warm job saves against a cold
+    one, exceed a day of the stopped rate. Otherwise delete.
+- **Cap.** A runner is deleted, not stopped, once it reaches **12 hours of age or 500 jobs**
+  (open question 5), whichever comes first. A new one starts from nothing.
+  - A compromise of the machine (its agent, layers, image store or kernel state) therefore lasts
+    at most that long.
+  - Until P4, warm state is lost at each replacement, so the cap costs one cold build per
+    replacement.
+  - A start after a stop is the same runner's life. Its disk is kept, so the cap counts across
+    stops.
+- **Customer machines.** Roll never starts or stops them, and applies no cap: the owner's machine
+  is the owner's to recycle. The docs recommend an ephemeral VM per day.
 
-**Where reuse is worse.**
-
-- **A repo that lands twice a day.** Each landing pays a runner start plus T_keep idle. A
-  16 GB-disk runner asleep on agent37 costs $0.0474 a day (below), more than the same runs as
-  per-job sandboxes cost. The rule deletes it instead of sleeping it, so it runs cold on a fresh
-  runner each time: a sandbox start, as today's per-job model, but with its several checks sharing
-  that one start.
-- **Long checks at low utilisation.** A runner bills its whole size while half-empty. A per-job
-  sandbox bills only its job, so it wins for long jobs unless the runner stays busy (the numbers
-  below).
-
-The scheduler doesn't hide either case: the usage page shows each runner's running, idle-kept and
-asleep time.
+**Where reuse is worse.** A key that runs twice a day pays a boot plus T_keep each time, and the
+rule deletes it instead of keeping its disk. Long checks at low utilisation pay the whole VM while
+it's half-empty. Against agent37's default type per check, the VM type's 2.5× compute is never
+won back for checks of a minute or more (below). The usage page shows each runner's running,
+idle-kept and stopped time.
 
 ### The cost model (provider cost, then price at +20%)
 
 Rates in the repo:
 
 - **Fargate**, on-demand Linux/ARM64, us-east-1 (`code-preview/src/sandbox.rs`): $0.03238 a
-  vCPU-hour and $0.00356 a GB-hour. Billed per second, from the start of the image pull, with a
+  vCPU-hour and $0.00356 a GB-hour. Billed per second from the start of the image pull, with a
   **1-minute minimum** ([AWS Fargate pricing](https://aws.amazon.com/fargate/pricing/)).
 - **agent37** default instances (`ResourceRates::AGENT37`): per 730-hour month, $0.80 a vCPU,
-  $0.70 a GB of memory and $0.09 a GB of disk, **metered by the minute**. Asleep, the disk alone.
-  The VM type costs 2.5× for compute.
+  $0.70 a GB of memory and $0.09 a GB of disk, **metered by the minute**; stopped, the disk alone.
+- **agent37's VM type** is **2.5× for compute**, with disk unchanged
+  ([their docs](https://www.agent37.com/docs/agents-api/vm-instances)).
 
-Assumptions:
+Assumptions, stated:
 
 - A check of 1 vCPU and 2 GB (Fargate's smallest memory for 1 vCPU).
-- Two run times: R = 20 s and R = 120 s.
-- A hosted runner of 4 vCPU, 8 GB, 16 GB disk (the `large` size), whose busy share is u. A 1-vCPU
+- A hosted runner of 4 vCPU, 8 GB and 16 GB disk on the VM type, whose busy share is u. A 1-vCPU
   job then uses a quarter of it.
-- The start overhead of a per-job sandbox, **S, is not measured by roll on either platform**. It
-  is written as S, and at most the rounding is counted below.
+- **The per-check alternatives' start overhead S is counted as zero.** That favours them, so the
+  runner's break-even points below are the most it could need. Roll hasn't measured S on either
+  platform (P0 does).
+- A per-check agent37 sandbox is 1 vCPU, 2 GB and 8 GB disk, billed in whole minutes of run.
 
-| Per job | R = 20 s | R = 120 s |
-|---|---|---|
-| **Fargate task per job (today)**: `max(60, S+R)` s × $0.0395/h | ≥ 60 s → **$0.000658** cost, **$0.000790** price | (150 s if S = 30) → $0.001646, $0.001975 |
-| Fargate runner (not possible; for comparison): `R/u` × ($0.158/h ÷ 4) | u = 0.5: $0.000439 | u = 0.5: $0.002633 (worse than a task) |
-| **agent37 sandbox per job** (1 vCPU, 2 GB, 8 GB: $0.00400/h), by the minute, S unpaid here | ≥ 1 min → **$0.0000667** cost, $0.0000800 price | ≥ 3 min → $0.000200, $0.000240 |
-| **agent37 runner** (`large`: $0.014027/h running) | u = 0.5: **$0.0000390** cost, **$0.0000468** price; u = 0.8: $0.0000244 | u = 0.5: $0.000234 (worse); u = 0.8: $0.000146 |
-| agent37 VM-type runner (compute 2.5×: $0.03211/h) | u = 0.5: $0.0000892 | u = 0.5: $0.000536 |
+The rates per hour:
 
-The arithmetic:
+- **Fargate**, 1 vCPU + 2 GB: $0.03238 + 2 × $0.00356 = **$0.03950**, which is $0.000010972 a
+  second.
+- **agent37 default**, 1/2/8: (0.80 + 2 × 0.70 + 8 × 0.09) / 730 = **$0.004000**, which is
+  $0.0000667 a minute.
+- **agent37 VM runner**, 4/8/16: ((4 × 0.80 + 8 × 0.70) × 2.5 + 16 × 0.09) / 730 = (22.00 + 1.44)
+  / 730 = **$0.032110**. A quarter of that is $0.0000022299 per job-second at full use, so a job
+  of R seconds costs R / u × $0.0000022299.
 
-- An agent37 `large` runner is (4 × $0.80 + 8 × $0.70 + 16 × $0.09) / 730 = $0.014027 an hour.
-- A quarter of it for 20 s at u = 0.5 is $0.014027 / 4 / 3600 × 20 / 0.5 = $0.0000390.
-- A Fargate task's minute is ($0.03238 + 2 × $0.00356) / 60 = $0.000658.
+| Provider cost per check (price = × 1.2) | R = 20 s | R = 120 s | R = 600 s |
+|---|---|---|---|
+| **Fargate task per check** (≥ 60 s) | $0.000658 | $0.001317 | $0.006583 |
+| **agent37 default sandbox per check** (whole minutes) | $0.0000667 | $0.000133 | $0.000667 |
+| VM-type runner, u = 0.25 | $0.000178 | $0.001070 | $0.005352 |
+| VM-type runner, u = 0.5 | $0.0000892 | $0.000535 | $0.002676 |
+| VM-type runner, u = 0.8 | $0.0000557 | $0.000335 | $0.001673 |
+| **runner cheaper than Fargate above** | u ≈ 0.07 | u ≈ 0.20 | u ≈ 0.20 |
+| **runner cheaper than agent37 default above** | u ≈ 0.67 | never (u would be 2.0) | never (2.0) |
 
-What follows from the table:
+The break-even arithmetic:
 
-1. **The platform dominates.** For short checks, agent37 costs about a tenth of Fargate per job,
-   reused or not.
-2. **Reuse saves the start, the rounding and the cold build.** On agent37 a runner beats a
-   sandbox per job for short checks above about u = 0.3. For 2-minute checks it needs u > 0.58 to
-   win on rounding alone.
-3. **Warmth is the larger saving where builds are real.** It cuts R itself: 7.3 s to 2.3 s for
-   the `npm install` check ([ci.md](ci.md)). Fargate runs today are always cold, because the pool
-   isn't there.
-4. **Latency.** This is the users' experience, and the owner's "best experience" point. A job on
-   a running runner starts in milliseconds plus the delta's transfer, instead of a sandbox start.
+- **Against Fargate**: u* = R × 0.0000022299 / (max(60, R) × 0.000010972). That is 0.068 at
+  R = 20, and 0.203 from R = 60 on.
+- **Against agent37 default**: u* = R × 0.0000022299 / (⌈R/60⌉ × 0.0000667). That is 0.67 at
+  R = 20 and 1.00 at R = 30, so a VM-type runner is never cheaper for a check of 30 s or longer.
+  From R = 60 on, u* = 2.0: the VM type's 2.5× compute against the default type's, less the
+  rounding.
 
-Asleep on agent37, the `large` runner costs (16 × $0.09) / 730 = $0.001973 an hour, which is
-$0.0474 a day. That is the price of keeping its warm state on disk, and what the sleep-or-delete
-rule weighs.
+**Warmth** shortens R itself: 7.3 s to 2.3 s for the `npm install` check ([ci.md](ci.md)).
 
-**Metering.** A hosted runner is metered like a sandbox: each look charges its running and asleep
-time at the rates of that look, cost plus markup (`pricing::Rate::over`), to the owner, in
-`agent_sandbox_usage`'s pattern (its own table, `ci_runner_usage`). Each job's share (its cpus ×
-run time over the runner's size) is shown per check, so a person sees what a check cost. The idle
-remainder is shown as the runner's, not hidden in the checks. Customer machines are never metered.
+- With warm runs 3.2× shorter and per-check sandboxes cold, a VM-type runner beats default
+  sandboxes for 2-minute cold checks above u ≈ 0.63.
+- But warmth isn't the runner's alone. A per-check sandbox or task can fetch its key's layers
+  ("warm without reuse", below), so this is no argument for hosted runners by itself.
+
+**Customer machines** are not metered: the owner pays their own hardware, and roll's cost is the
+link and the API.
+
+**Metering, if hosted runners are built.** Like a sandbox: each look charges running and stopped
+time at that look's rates, cost plus markup (`pricing::Rate::over`), in a `ci_runner_usage`
+table. Each job's share is shown on its check, and the idle remainder on the runner.
 
 ## 5. What changes in the code
 
 | Piece | Where | Change |
 |---|---|---|
-| the agent | `crates/ci-runner` (new); `roll ci runner up` in `roll-cli` | the link, leases, job-init (namespaces, overlays, cgroups, seccomp), the image store, the layer store, listing a run's layer (strict, as `layers::parse_listing` reads it) |
+| the agent | `crates/ci-runner` (new); `roll ci runner up` in `roll-cli` | the link, leases and attempts, the local `Pool` over `DockerBackend` (P1–P2), output framing; later job-init and U0 (P3) |
 | wire types | `crates/agent-proto` (a `ci` module) | the frames above, fixtures regenerated as agents' are |
-| relay side | `crates/code-control/src/ci_runners/` (new) | runner registration and tokens, `/v1/code/ci/connect`, leases and attempts in `code-sql` (one `db.write` per claim, renewal and result), grants (`scope = ci-job`), the reconciler for hosted runners, metering |
-| `Isolation` over a runner | `crates/code-preview/src/runner_isolation.rs` (new) | P1: `prepare` sends the bundle, `attach` runs and streams. `CheckRunner::new(isolation, …)` works unchanged on top. |
-| `pool::Backend` over a runner | `crates/code-preview/src/pool/remote.rs` (new) | P2: every `Backend` method becomes a call to one runner (`new_upper`, `run`, `list_upper`, `upper_usage`, `list_merged`, `keep_upper`, `drop_upper`, `put_layer`, `flatten`, `drop_layer`, `layers`, `remove_leftovers`, `usage`, `ready` = the probe). **A runner is a node**: one `Pool` per runner, so the pool's generations, promotion, flattening, revert handling and bounds are reused as they are. `layers.rs` doesn't change: roll still computes delta and fixup from the store. |
-| choosing a runner | `CheckRunner` | maps (repo, trusted) to its runner's pool or `Isolation`; untrusted to today's path or a single-use runner |
-| shared layers | `pool` (P4) | generations' layers as immutable objects in `pg_storage::Objects`, keyed by id and fetched by runners with the job's grant. The fixup and the compare-and-swap of the generation stay on the repo's owner node. |
-| docs | `docs/code/ci.md` ("On the fleet"), this page, `docs/code/test-coverage.md`, `docs/code/http-api.md` | as each phase lands |
+| relay side | `crates/code-control/src/ci_runners/` (new) | registration and tokens, `/v1/code/ci/connect`, leases and attempts in `code-sql`, per-attempt grants (`scope = ci-job`), repo settings enabling runners, and for hosted runners the reconciler, caps and metering |
+| where a pass ran | `code-control` CI decisions | `runner {class, id}` stored with every pass; reuse and tested-tree lookups filtered by it; a disable or revoke deletes that runner's passes |
+| routing | `CheckRunner` | a check of a repo that enabled a runner goes to it (no untrusted tree, ever); everything else as today |
+| overlay attributes | `pool/layers.rs`, `pool/docker.rs` | promotion refuses an upper holding `user.overlay.overlay.*` or `trusted.overlay.overlay.*`; every copy, flatten, upload and unpack drops overlay attributes (also for today's pool on rootless Docker) |
+| shared layers | `pool` (P4, hosted only) | generations' layers as immutable objects, fetched with the attempt's grant; never from or to customers' runners |
+| docs | `ci.md` ("On the fleet", the shared per-user limits), this page, `test-coverage.md`, `http-api.md` | as each phase lands |
 
-`Isolation` and `pool::Backend` are both kept, because they're the two seams the callers already
-use. The agent implements both on its side of the link. Nothing in `pool/mod.rs`'s logic moves
-into the agent. The agent never decides promotion. It lists and measures what roll asks for and
-keeps or drops layers when told, as Docker's helper container does today.
+On the runner, the pool runs as it does on a roll node, against the machine's Docker. Roll's side
+sees a runner through a thin remote `CheckRunner`: it sends the check, the tree or the delta, and
+reads back `Ran`. The pool's promotion runs on the runner over trees and fixups roll computed
+from the store, so its layers can be trusted only as far as the runner can. That is why they never
+leave it.
 
 ### Phases
 
 Each phase lands on its own, is useful on its own, and gets an independent security review given
 the code, not this document's conclusions.
 
-**P0: the probe** (a script and a report, no product code). Run in an agent37 default instance,
-an agent37 VM, a Fargate task of the check template, an Ubuntu 24.04 host, and Docker here. It
-records:
-- nested user, pid, mount and network namespaces, with a fresh `/proc`;
-- the pool's `PROBE` overlay steps with `userxattr` and the pinned options, read back from
-  `mountinfo`;
-- a whiteout made by the agent;
-- `mknod` and `setxattr user.overlay.*` through the merged view, both refused;
-- the upper unreachable after `pivot_root`;
-- a writable cgroup v2 subtree;
-- start and wake times of the platform's sandbox;
-- for agent37, whether a woken instance resumes its processes.
+**P0: the probe and the starts** (a script and a report, no product code). On an agent37 VM
+instance, an agent37 default instance (as a single-check sandbox), a Fargate task of the check
+template, an Ubuntu 24.04 host with rootless Docker, and Docker here, it records:
 
-*Review*: none; the report decides P1's platform and is attached to P1's review.
+- the pool's overlay probe through Docker;
+- the attribute checks: a job's `user.overlay.*` set through the merged view comes out escaped
+  in the upper, roll's copy drops them, and an escaped upper is refused;
+- for P3 later: nested namespaces with a fresh `/proc`, a uid map written by the owner, a
+  writable cgroup v2 subtree, and global sysctls refused to U0's root;
+- **the start times** of an agent37 VM (create, start after stop), an agent37 default instance,
+  and a Fargate task, 20 each.
 
-**P1: cold jobs on a runner, one backend.** The agent and the link, on agent37 (the default type
-if P0 passed, else the VM type), trusted jobs only, behind `Isolation`. Each job is namespaces
-plus the tree copied into its own writable layer: no blessed state yet, so runs are `Cold` as on
-Fargate today. A runner per repo, packed, kept by the ski-rental rule, slept or deleted by the
-rule above, metered. This removes the per-job sandbox start.
+*Review*: none; the report decides P2 and open question 1.
 
-*Review asks*:
-- Can a job reach the agent's processes, fds, token, link or memory?
-- Can it read another concurrent job's env, files, sockets or output?
-- Can it leave anything in the runner that a later job reads (`/tmp`, `/dev/shm`, the image
-  store, the cgroup tree, keyrings, the network namespace)?
-- Can a frame it influences change a result?
-- Can a lost lease, a replayed `start` or a late `ended` make roll count a result twice or run a
-  job twice?
-- Do grants open anything but their job's tree?
-- Is the token absent from every environ and file?
-- Is the uid mapping such that no job uid is the agent's?
-
-**P2: warm jobs.** `pool::Backend` over the runner (`pool/remote.rs`). Runner-local blessed
-states: a runner is a node, so a runner's loss loses its states, as a node's does today.
-Promotion as today. Revert and `ci reset` reach the runner's pool.
+**P1: customers' own machines.** The agent, the link, leases and attempts, per-attempt grants,
+registration and repo settings, routing, and passes carrying their runner, with reuse filtered and
+voided as above. Each job is a container of the machine's own Docker through today's pool, warm
+on its own blessed states. No untrusted trees, no secrets but its key's one environment, no layer
+leaves it.
 
 *Review asks*:
-- With `userxattr`, can a job make anything a listing reads as overlay's own (a whiteout, an
-  opaque or redirect attribute) by any path: through the merged view, through the upper, through
-  a remount, or through its user namespace's capabilities?
-- Is a run's layer listed only after every process of the job is gone?
-- Do the pinned mount options hold on this platform (`mountinfo`, as the probe reads)?
-- Does the listing refuse what it can't read?
-- Can a run of a fork's tree ever touch a runner that holds a blessed state?
-
-**P3: customers' machines.** Registration, the repo setting enabling a runner, routing,
-`accept_untrusted`, secrets through `maker_reaches`, results shown with the runner's name. Docs
-for running it under systemd and in Docker, with the AppArmor profile.
-
-*Review asks*:
-- Can a runner be given anything of another owner's (a job, a tree, an image pulled with another
-  owner's credentials, a secret, a name in an error)?
+- Can anything of another owner's reach a runner (a job, a tree, a secret, a name in an error)?
 - Can a change move its own checks onto a machine (the setting must not be `roll.toml`'s)?
 - Can an agent token register or enable a runner?
-- Does a runner's revocation end its link and grants at once?
-- Can a result from a runner decide anything outside its owner's enabled repos?
+- Does revoking end its link and grants at once, and void its passes?
+- Can a pass from a customer's runner stand for any run outside that runner, through reuse or the
+  tested-tree rule?
+- Can a lost lease, a replayed `start` or a late `ended` count a result twice?
+- Can a job reach the agent's token, link, or the Docker socket?
 
-**P4: shared layers and scale-out.** Layers in object storage, fetched on demand by any runner
-of the repo. Promotion by the owner node with a compare-and-swap over the generation. More than
-one runner per repo. Single-use runners for approved fork runs (and Firecracker per job where the
-platform has KVM, if the owner wants it).
+**P2: hosted runners, only if open question 1 says so.** Through agent37's VM type, a container
+per job in it. A runner per (owner, repo, trust class, secrets environment), with the caps,
+T_keep, stop-or-delete, and metering above. Never on roll's nodes or Fargate.
+
+What P2 gives up against one Firecracker microVM per check on Fargate, said plainly:
+
+- Jobs of one key share a kernel, a Docker daemon and the agent, so the boundary between them is
+  a container, not a hypervisor.
+- A compromise lasts until the runner's cap, not one check.
+- Per-user kernel limits are shared across the key's jobs.
+
+What it gains: no per-check start, warm builds, and per-check cost when busy enough.
 
 *Review asks*:
-- Can a runner fetch a layer of another key, repo or owner?
-- Can an upload become a layer without the owner node's promotion?
-- Is a layer immutable once named (a new id per upload, never reused, as chunk keys in streams)?
-- Can a single-use runner ever be given a blessed layer?
+- Is the runner's key enforced everywhere: one owner, repo, trust class and environment, and
+  never an untrusted tree?
+- Are the age and job caps enforced, with deletion and not a stop?
+- Is no process resumed after a stop (agent37's auto-sleep off, a cold boot verified)?
+- Can the reconciler ever create a runner on a roll node or Fargate?
 
-**Fargate, separately: warm without reuse** (optional, independent of P1–P4). A Fargate task's
-`fetch` downloads a generation's layers and the delta instead of the whole tree, and unpacks them
-into the task's storage. It's cold-start-bound but build-warm, so the `npm install` case gets
-faster there without a long-lived task.
+**P3: the agent's own namespaces** (optional, after P1–P2, only if a job's container start is
+shown to matter). Job-init, U0, owners per job, per-job ucount limits and cgroups, `userxattr`
+rules. Same keys and caps.
+
+*Review asks*: every item of the checklist below, each tested.
+
+**P4: shared layers** (hosted only). Layers in object storage, written only by the owner node's
+promotion, fetched with the attempt's grant, new ids per upload. They're never read from or
+written by customers' runners, and never given to a single-check sandbox of an untrusted tree.
+
+**Separately: warm without reuse.** A Fargate task's `fetch` (or a single-check agent37 sandbox)
+downloads its key's layers and the delta instead of the whole tree. That makes per-check sandboxes
+build-warm without a long-lived machine. It needs no runner and may matter more for hosted cost
+than any runner does.
+
+### Checklist for each implementation review (P3, and P1–P2 where it applies)
+
+These were reported fine as designed by the review, but are to be verified in code, not on paper:
+
+- **A job's own `/proc`**: in the review's run, `core_pattern` and `sysrq-trigger` weren't
+  writable from the job and `/proc/kcore` wasn't readable. Re-test on each platform, and from U0's
+  root, not only the job's.
+- **No channel between jobs** under one outside uid but the pid namespace: no pidfd, no
+  `SCM_RIGHTS`, no shared socket or fd path between jobs, or between a job and the agent beyond
+  its two pipes (P3) or its log stream (P1–P2).
+- **job-init** is non-dumpable and holds nothing of the agent's past `execve`.
+- **seccomp** blocks new user namespaces from inside a job: `unshare` and `clone` with
+  `CLONE_NEWUSER`, and `clone3` returning `ENOSYS` (its flags can't be inspected).
+- **The job's network**: `pasta` with `--no-map-gw`. Checked here: pasta's own help says that by
+  default it maps the gateway address to the host ("`--map-host-loopback` … default: gateway
+  address"), which would contradict "no route to the agent". Link-local and the sandbox's metadata
+  addresses blocked.
+- **Limits**:
+  - per-job disk (the writable layer's size);
+  - the agent in its own cgroup with reserved memory and pids;
+  - jobs' `pids.max` and memory summing below the runner's;
+  - `RLIMIT_CORE=0`;
+  - per-job ucount limits set in U0, summing below the runner's.
+- **Attempt fencing** in one `db.write`; grants scoped to a single attempt and refused after it.
+- **Overlay attributes**: the job's come out escaped; every copy drops them; promotion refuses an
+  escaped upper.
+- **The agent's namespace** maps no uid 0 of the machine; global sysctls and `sysrq-trigger`
+  refuse its root.
+
+### Measured for this revision
+
+On ai-server, 2026-12-06 03:28–03:33 CET, load 35–42, kernel 6.12.94. Throwaway `python:3.13-alpine`
+containers (util-linux, GNU coreutils, attr, passt added inside), with seccomp, AppArmor and
+`systempaths` unconfined, plus an anonymous ext4 volume. All were removed afterwards. Opening
+`/proc` files for writing was tested with `exec 3>>` (opened, never written).
+
+| Item | Result |
+|---|---|
+| uid 0, Docker's default capabilities | `core_pattern` and `sysrq-trigger` open for writing; `kcore` refused |
+| uid 0 with no capabilities | the same: guarded by uid |
+| uid 1000, no capabilities | all refused |
+| uid 1000 holding only `SETUID`+`SETGID`, then `setuid(0)` | `core_pattern` and `sysrq-trigger` open for writing |
+| root of a user namespace made by uid 1000 | all refused |
+| a job sets `user.overlay.{opaque,redirect,metacopy,whiteout,whiteouts}` through a `userxattr` merged view | all succeed; stored escaped (`user.overlay.overlay.*`) |
+| the escaped upper as a lower | inert |
+| GNU `cp -a` of the merged view | writes them unescaped |
+| the unescaped copy over a lower | `opaque=y` hid the lower's file; `redirect` → `EPERM`; `metacopy` → `EIO`; xattr whiteouts not honoured |
+| busybox `cp -a` (today's flatten) | keeps no extended attributes |
+| root of a user namespace (made by uid 100000), `mknod c 0 0` on ext4 | allowed |
+| two job namespaces, same owner | A: 128 inotify instances; B: 0 (`EMFILE`) |
+| another owner, same mapped range | C: 128 |
+| U0 limit 10; jobs owned by 1001 and 1002 | 10 each; a second 1001-owned job: 0; jobs raising their own limit to 1000: no effect |
+| writing a job namespace's uid map | refused (`EPERM`) to root with Docker's capabilities (no `SYS_ADMIN`); allowed to the namespace's owner with `SETUID`/`SETGID` |
 
 ## 6. What stays out
 
-- **Docker inside a check** (`docker build`, compose, testcontainers). A job has no
-  `SYS_ADMIN` and no daemon. A check that needs one runs on today's path, or on an agent37
-  VM-type single-use runner, later.
-- **Service containers next to a check** (a Postgres for tests). roll's own products, reached the
-  way previews reach them, are the way.
-- **GPU jobs, Windows and macOS runners.**
-- **Sharing anything across owners**: runners, layers, images, image stores.
-- **Reusing anything for untrusted trees**: no runner, layer or image store a trusted job used.
-- **A VM per job by default.**
-- **Memory snapshots of warm processes** (forking a running test server): agent37's wake may
-  resume processes, but a job's processes never outlive it here, so there is nothing to snapshot.
-- **Previews on runners.** Previews keep their own path (`Isolation`, `roll-intercept`).
-- **The open items [ci.md](ci.md) lists for today's pool.** These are the host gateway, images
-  already on a node, and pulls to any registry host. On a runner they become:
-  - the job's network (open question 5);
-  - images resolved by the agent per repo, so nothing of another owner's is present;
-  - registry pulls from inside the sandbox's own network, never from a fleet node.
-
-  They don't carry over unchanged, and P1's review checks them.
+- **Untrusted trees on any runner**: a customer's included.
+- **Runners on roll's own nodes and on Fargate.**
+- **gVisor (agent37's default type) as a runner.** It is at most one check per instance.
+- **Resuming processes** after a stop, and agent37's auto-sleep.
+- **Docker inside a check** (`docker build`, compose, testcontainers), service containers next to
+  a check, GPU, Windows and macOS runners.
+- **Sharing anything across owners, repos, trust classes or secrets environments.**
+- **A VM per job by default.** That is Fargate's model, kept for checks that don't use a runner.
+- **Fixing today's pool**, beyond the attribute rules above. Two notes for [ci.md](ci.md),
+  outside this design:
+  - On rootful Docker every check container's root is the host's uid 0, so per-user kernel limits
+    are shared by all checks and the host's own root processes (the mechanism measured in item 3,
+    not tested on Docker itself).
+  - On rootless Docker the overlay volumes use `userxattr`, which the attribute rules cover.
+- The open items [ci.md](ci.md) lists for the pool (the host gateway, images already present,
+  pulls to any registry) carry over to a runner's Docker, scoped to its one key. P1's review
+  checks them there.
