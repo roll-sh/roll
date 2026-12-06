@@ -204,26 +204,71 @@ impl Engine {
         self.call(Method::POST, &format!("/containers/{}/start", enc(id)), empty(), None).await.map(|_| ())
     }
 
-    /// A container's stdout and stderr as they come, until it ends.
-    pub async fn logs(&self, id: &str) -> anyhow::Result<tokio::sync::mpsc::Receiver<Bytes>> {
+    /// A container's stdout and stderr as they come. Docker ends the stream once the container
+    /// has ended and its whole log was sent: the channel closes then. A stream that breaks first
+    /// (the daemon, a frame cut short) gives one error and closes: what came before it is all
+    /// there is.
+    pub async fn logs(&self, id: &str) -> anyhow::Result<tokio::sync::mpsc::Receiver<anyhow::Result<Bytes>>> {
         let res = self.send(Method::GET, &format!("/containers/{}/logs?follow=1&stdout=1&stderr=1", enc(id)), empty(), None).await?;
         if !res.status().is_success() {
             return Err(refused(res.status().as_u16(), "logs"));
         }
+        // Bounded: a reader that falls behind holds the daemon's stream back (nothing is dropped).
         let (tx, rx) = tokio::sync::mpsc::channel(64);
         let mut body = res.into_body();
         tokio::spawn(async move {
             let mut demux = Demux::default();
-            while let Some(Ok(frame)) = body.frame().await {
-                let Ok(data) = frame.into_data() else { continue };
+            while let Some(frame) = body.frame().await {
+                let data = match frame {
+                    Ok(f) => match f.into_data() {
+                        Ok(d) => d,
+                        Err(_) => continue,
+                    },
+                    Err(e) => {
+                        let _ = tx.send(Err(refused(0, format!("its log stream broke: {e}")))).await;
+                        return;
+                    }
+                };
                 for chunk in demux.push(&data) {
-                    if tx.send(chunk).await.is_err() {
+                    if tx.send(Ok(chunk)).await.is_err() {
                         return;
                     }
                 }
             }
+            if !demux.buf.is_empty() {
+                let _ = tx.send(Err(refused(0, "its log stream ended inside a frame"))).await;
+            }
         });
         Ok(rx)
+    }
+
+    /// The last `lines` lines of a container's stdout and stderr, at most the last `keep` bytes of
+    /// them: the end of an output that wasn't read to its end.
+    pub async fn logs_end(&self, id: &str, lines: usize, keep: usize) -> anyhow::Result<Vec<u8>> {
+        let path = format!("/containers/{}/logs?stdout=1&stderr=1&tail={lines}", enc(id));
+        let run = async {
+            let res = self.send(Method::GET, &path, empty(), None).await?;
+            if !res.status().is_success() {
+                return Err(refused(res.status().as_u16(), "logs"));
+            }
+            let mut body = res.into_body();
+            let mut demux = Demux::default();
+            let mut out: Vec<u8> = Vec::new();
+            while let Some(frame) = body.frame().await {
+                let Ok(data) = frame.map_err(|e| refused(0, e.to_string()))?.into_data() else { continue };
+                for chunk in demux.push(&data) {
+                    out.extend_from_slice(&chunk);
+                    if out.len() > 2 * keep.max(1) {
+                        out.drain(..out.len() - keep);
+                    }
+                }
+            }
+            if out.len() > keep {
+                out.drain(..out.len() - keep);
+            }
+            anyhow::Ok(out)
+        };
+        tokio::time::timeout(QUICK, run).await.map_err(|_| refused(0, format!("no answer to {path} within {} s", QUICK.as_secs())))?
     }
 
     /// Wait for a container to end: its exit code.

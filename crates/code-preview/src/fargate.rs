@@ -63,6 +63,9 @@ impl std::fmt::Debug for Credentials {
     }
 }
 
+/// Pages of a run's log read at most (`Fargate::log_into`).
+const MAX_LOG_PAGES: usize = 1000;
+
 #[derive(Clone, Debug)]
 pub struct FargateConfig {
     /// The ECS cluster (name or ARN).
@@ -559,7 +562,7 @@ impl Fargate {
         }
     }
 
-    /// The last lines of a container's log.
+    /// The last lines of a container's log (at most 10,000, CloudWatch's page).
     async fn log_lines(&self, template: &Template, container: &str, arn: &str, lines: usize) -> Vec<String> {
         let Some((group, stream)) = template.stream(container, arn) else { return Vec::new() };
         match self.logs.get_log_events().log_group_name(group).log_stream_name(stream).start_from_head(false).limit(lines.clamp(1, 10_000) as i32).send().await {
@@ -571,17 +574,57 @@ impl Fargate {
         }
     }
 
+    /// A stopped container's whole log into `tail`, a page at a time from its start, until
+    /// CloudWatch gives the same token back (its end) or the run's log is full. Then, or when a
+    /// page can't be read (the log says it stops short), the summary takes the log's last lines.
     async fn log_into(&self, template: &Template, container: &str, arn: &str, tail: &Mutex<Tail>) {
-        let mut lines = self.log_lines(template, container, arn, 500).await;
-        if lines.is_empty() {
-            // The last lines can reach CloudWatch a moment after the task stopped.
-            tokio::time::sleep(self.cfg.poll).await;
-            lines = self.log_lines(template, container, arn, 500).await;
+        let Some((group, stream)) = template.stream(container, arn) else { return };
+        let (mut token, mut read, mut waited) = (None::<String>, false, false);
+        let mut whole = false;
+        // A 16 MiB log is about 17 pages (CloudWatch's are up to 1 MB); this bounds a stream whose
+        // token keeps moving with nothing in its pages.
+        for _ in 0..MAX_LOG_PAGES {
+            let page = self.logs.get_log_events().log_group_name(group).log_stream_name(stream).start_from_head(true).set_next_token(token.clone()).send().await;
+            let out = match page {
+                Ok(out) => out,
+                Err(e) => {
+                    warn!(task = arn, error = %e, "reading a run's log");
+                    tail.lock().short("reading the job's output from CloudWatch Logs failed before its end");
+                    break;
+                }
+            };
+            let mut full = false;
+            for m in out.events().iter().filter_map(|e| e.message()) {
+                read = true;
+                let mut t = tail.lock();
+                t.push(m.trim_end_matches('\n').as_bytes());
+                t.push(b"\n");
+                if t.full() {
+                    full = true;
+                    break;
+                }
+            }
+            if full {
+                break;
+            }
+            let next = out.next_forward_token().map(str::to_string);
+            if next.is_none() || next == token {
+                // The last lines can reach CloudWatch a moment after the task stopped.
+                if !read && !waited {
+                    waited = true;
+                    tokio::time::sleep(self.cfg.poll).await;
+                    continue;
+                }
+                whole = true;
+                break;
+            }
+            token = next;
         }
-        for line in lines {
-            let mut t = tail.lock();
-            t.push(line.as_bytes());
-            t.push(b"\n");
+        if !whole {
+            let end = self.log_lines(template, container, arn, 200).await;
+            if !end.is_empty() {
+                tail.lock().end_with(format!("{}\n", end.join("\n")).as_bytes());
+            }
         }
     }
 

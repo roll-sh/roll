@@ -28,8 +28,9 @@ the Docker backend) and `crates/code-preview/src/runner.rs` (the checks runner o
    run's changeset into a new, empty writable layer of the run's own (below). Cold: the whole
    tree is copied into the run's container.
 4. **Run.** A container of the check's image, hardened ([Hardening](#hardening)), runs
-   `sh -c <run>` in `/workspace`. Its output streams into its summary.
-5. **End.** The container is removed, with every process it started. A warm run's writable layer
+   `sh -c <run>` in `/workspace`. Its output streams into its log and summary.
+5. **End.** Its output is read to its end ([ci-runs.md](ci-runs.md#logs), "Read to its end"),
+   then the container is removed, with every process it started. A warm run's writable layer
    is thrown away, unless the run is promoted ([Promotion](#promotion)).
 
 A check's summary says how it ran: `passed in 12.0s, warm, 3 paths written`, or

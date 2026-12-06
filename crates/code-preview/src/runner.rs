@@ -290,6 +290,7 @@ impl Runner for CheckRunner {
                 let end = match out.result {
                     Outcome::Exited(c) => End::Exited(c.into()),
                     Outcome::TimedOut => End::TimedOut,
+                    Outcome::Stopped => End::Stopped,
                     Outcome::OutOfMemory => End::OutOfMemory,
                     Outcome::CouldntRun(c) => End::Couldnt(c),
                 };
@@ -307,11 +308,17 @@ impl Runner for CheckRunner {
         // What the check took: preparing its container and running it.
         let took = secs(timings.sync + timings.run);
         let warmth = how.as_ref().map(|(warm, why)| RanWarmth { warm: *warm, why: why.clone() }).or_else(|| (self.pool.is_none()).then(|| RanWarmth { warm: false, why: "cold: every run on this node copies its tree".into() }));
+        // A person stopped it: roll CI records the run as theirs to have cancelled, not this.
+        if matches!(end, End::Stopped) {
+            let check = finished(&check.name, CheckStatus::Cancelled, with_log(format!("stopped after {took}")), started);
+            return Ok(Ran { check, timings: Some(timings), outcome: RunOutcome::Ran, warmth, end: None });
+        }
         let (status, line, job_end) = match end {
             End::Exited(0) => (CheckStatus::Success, format!("passed in {took}"), JobEnd::Exited(0)),
             End::Exited(code) => (CheckStatus::Failure, format!("failed with exit code {code} after {took}"), JobEnd::Exited(code.clamp(i32::MIN as i64, i32::MAX as i64) as i32)),
             End::TimedOut => (CheckStatus::Failure, format!("timed out after {}", secs(spec.timeout)), JobEnd::TimedOut),
             End::OutOfMemory => (CheckStatus::Failure, format!("ran out of memory (memory = {} MiB) after {took}", spec.memory_mb), JobEnd::OutOfMemory),
+            End::Stopped => unreachable!("returned above"),
             End::Couldnt(c) => {
                 let mut r = couldnt_run(&check.name, c.cause, c.about, mask(&c.why, &masks), started);
                 r.check.summary = r.check.summary.map(with_log);
@@ -337,6 +344,8 @@ pub enum Outcome {
     /// The job's process started and ended with this code.
     Exited(i32),
     TimedOut,
+    /// A person stopped it (its run log's stop) while it ran.
+    Stopped,
     /// Killed for its memory limit.
     OutOfMemory,
     /// It never started.
@@ -353,6 +362,9 @@ pub struct RunOutput {
     /// From the start to the job's first output, when it printed any.
     pub first_output: Option<Duration>,
 }
+
+/// How long a stopped job's attach is read on for what it printed up to the stop.
+const STOP_DRAIN: Duration = Duration::from_secs(5);
 
 /// Longest preparing a check's container (pulling its image, copying the tree in) may take.
 pub const PREPARE_TIMEOUT: Duration = Duration::from_secs(600);
@@ -410,11 +422,32 @@ async fn run_job<T: AsRef<Path>>(
     let (result, prepared) = match tokio::time::timeout(PREPARE_TIMEOUT, prepare).await {
         Ok(Ok(())) => {
             let prepared = start.elapsed();
-            let result = match tokio::time::timeout(spec.timeout, isolation.attach(&name, tail.clone())).await {
-                Ok(Ok(137)) if isolation.oom_killed(&name).await => Outcome::OutOfMemory,
-                Ok(Ok(code)) => Outcome::Exited(code),
-                Ok(Err(e)) => Outcome::CouldntRun(Couldnt::of(e)),
-                Err(_) => Outcome::TimedOut,
+            let attach = isolation.attach(&name, tail.clone());
+            tokio::pin!(attach);
+            let mut stopping = tail.lock().stopping();
+            let stopped = async {
+                match stopping.as_mut() {
+                    Some(rx) if rx.wait_for(|s| *s).await.is_ok() => {}
+                    _ => std::future::pending().await,
+                }
+            };
+            let attached = tokio::select! {
+                a = tokio::time::timeout(spec.timeout, &mut attach) => a.ok(),
+                () = stopped => None,
+            };
+            let result = match attached {
+                Some(Ok(137)) if isolation.oom_killed(&name).await => Outcome::OutOfMemory,
+                Some(Ok(code)) => Outcome::Exited(code),
+                Some(Err(e)) => Outcome::CouldntRun(Couldnt::of(e)),
+                // Still running: stopped where the isolation can, and its attach read on for what
+                // it printed up to then; else the attach is dropped and the log says it stops short.
+                None => {
+                    let read = isolation.stop(&name).await && tokio::time::timeout(STOP_DRAIN, &mut attach).await.is_ok();
+                    if !read {
+                        tail.lock().short("roll stopped the job and couldn't read what it printed after its output was last read");
+                    }
+                    if stopping.as_ref().is_some_and(|rx| *rx.borrow()) { Outcome::Stopped } else { Outcome::TimedOut }
+                }
             };
             (result, prepared)
         }

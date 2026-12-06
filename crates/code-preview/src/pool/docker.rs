@@ -116,6 +116,7 @@ printf '@end\0'"#;
 pub struct DockerBackend {
     engine: Engine,
     prefix: String,
+    drain: Drain,
     /// The store's directory on the daemon's host (what overlay options name).
     root: tokio::sync::OnceCell<String>,
     helper: tokio::sync::Mutex<bool>,
@@ -134,9 +135,16 @@ impl DockerBackend {
 
     /// One whose volumes and containers are all named `<prefix>-…` (tests: one each).
     pub fn with_prefix(engine: Engine, prefix: &str) -> Arc<DockerBackend> {
+        Self::with_drain(engine, prefix, Drain::default())
+    }
+
+    /// [`DockerBackend::with_prefix`], reading a job's output to its end for at most `drain`
+    /// (tests: a daemon that stalls).
+    pub fn with_drain(engine: Engine, prefix: &str, drain: Drain) -> Arc<DockerBackend> {
         Arc::new(DockerBackend {
             engine,
             prefix: prefix.to_string(),
+            drain,
             root: tokio::sync::OnceCell::new(),
             helper: tokio::sync::Mutex::new(false),
             runtime: tokio::sync::OnceCell::new(),
@@ -398,6 +406,64 @@ impl DockerBackend {
     }
 }
 
+/// How long a run reads its job's output to the end once the job has ended, before it removes the
+/// container (which ends the stream, and with it whatever Docker hadn't sent yet).
+#[derive(Clone, Copy, Debug)]
+pub struct Drain {
+    /// After the job exited. The log takes at most 16 MiB and the 64 KiB past it (and reading
+    /// stops once it has them): at 1 MiB/s, a daemon under heavy load (a local one sends a finished
+    /// container's log at hundreds of MiB/s), that's 16.1 s; 20 s leaves room. A daemon slower than
+    /// that is stuck, and a runner's slot isn't held for it.
+    pub ended: Duration,
+    /// After roll killed it (its timeout, a person's stop): what it printed up to the kill. A
+    /// person waits on the stop's answer, so this is shorter.
+    pub killed: Duration,
+}
+
+impl Default for Drain {
+    fn default() -> Drain {
+        Drain { ended: Duration::from_secs(20), killed: Duration::from_secs(5) }
+    }
+}
+
+/// How far a job's output was read.
+enum Drained {
+    /// To its end: Docker sent all of it.
+    End,
+    /// Until the run's log was full: past that only the output's end matters (the summary's).
+    Full,
+    /// The stream broke (or couldn't be opened) before its end.
+    Broke(String),
+    /// It hadn't ended within the drain's bound.
+    Late,
+}
+
+/// The job's output into its tail (and run log) until the stream ends, breaks, or the log is
+/// full. Docker's stream is read as fast as the log takes it; nothing is dropped on the way.
+async fn forward(rx: Result<tokio::sync::mpsc::Receiver<anyhow::Result<Bytes>>, String>, tail: &Mutex<Tail>) -> Drained {
+    let mut rx = match rx {
+        Ok(rx) => rx,
+        Err(e) => return Drained::Broke(e),
+    };
+    loop {
+        match rx.recv().await {
+            None => return Drained::End,
+            Some(Err(e)) => return Drained::Broke(format!("{e:#}")),
+            Some(Ok(b)) => {
+                let mut t = tail.lock();
+                t.push(&b);
+                if t.full() {
+                    return Drained::Full;
+                }
+            }
+        }
+    }
+}
+
+/// Lines and bytes of an output's end read for a summary when the stream wasn't read to its end.
+const END_LINES: usize = 200;
+const END_BYTES: usize = 64 << 10;
+
 fn volume(source: &str, target: &str, read_only: bool) -> Value {
     json!({ "Type": "volume", "Source": source, "Target": target, "ReadOnly": read_only, "VolumeOptions": { "NoCopy": true } })
 }
@@ -524,45 +590,92 @@ impl Backend for DockerBackend {
             };
             return Finished { end: End::Couldnt(c), prepare, run: Duration::ZERO };
         }
-        let forward = match self.engine.logs(&id).await {
-            Ok(mut rx) => {
-                let tail = tail.clone();
-                Some(tokio::spawn(async move {
-                    while let Some(b) = rx.recv().await {
-                        tail.lock().push(&b);
-                    }
-                }))
+        let stream = self.engine.logs(&id).await.map_err(|e| format!("roll couldn't open it: {e:#}"));
+        let forward = forward(stream, &tail);
+        tokio::pin!(forward);
+        // A person's stop, when the output goes to a run's log.
+        let mut stopping = tail.lock().stopping();
+        let stopped = async {
+            match stopping.as_mut() {
+                Some(rx) if rx.wait_for(|s| *s).await.is_ok() => {}
+                _ => std::future::pending().await,
             }
-            Err(_) => None,
         };
-        let gone = || End::Couldnt(Couldnt::roll("its container went away while it ran".into()));
-        let ended = |s: crate::engine::State| if s.oom_killed { End::OutOfMemory } else { End::Exited(s.exit_code) };
-        let end = match tokio::time::timeout(job.timeout, self.engine.wait(&id)).await {
-            Ok(Ok(code)) => match self.engine.state(&id).await {
-                Ok(Some(s)) if s.oom_killed => End::OutOfMemory,
-                // Removed under it: its code is Docker's kill, not the job's.
-                Ok(None) => gone(),
-                _ => End::Exited(code),
-            },
-            Ok(Err(e)) => match self.engine.state(&id).await {
-                Ok(None) => gone(),
-                Ok(Some(s)) if !s.running => ended(s),
-                _ => End::Couldnt(Couldnt::roll(format!("waiting for it: {e:#}"))),
-            },
-            // A timeout only when it was still running in its container.
-            Err(_) => match self.engine.state(&id).await {
-                Ok(Some(s)) if s.running => End::TimedOut,
-                Ok(Some(s)) => ended(s),
-                Ok(None) => gone(),
-                Err(e) => End::Couldnt(Couldnt::roll(format!("reading its state: {e:#}"))),
-            },
+        // The end comes from Docker's wait, never from the log stream; `true`: the container was
+        // removed under it.
+        let waited = async {
+            let gone = || (End::Couldnt(Couldnt::roll("its container went away while it ran".into())), true);
+            let ended = |s: crate::engine::State| (if s.oom_killed { End::OutOfMemory } else { End::Exited(s.exit_code) }, false);
+            let waited = tokio::select! {
+                w = tokio::time::timeout(job.timeout, self.engine.wait(&id)) => w,
+                () = stopped => return (End::Stopped, false),
+            };
+            match waited {
+                Ok(Ok(code)) => match self.engine.state(&id).await {
+                    Ok(Some(s)) if s.oom_killed => (End::OutOfMemory, false),
+                    // Removed under it: its code is Docker's kill, not the job's.
+                    Ok(None) => gone(),
+                    _ => (End::Exited(code), false),
+                },
+                Ok(Err(e)) => match self.engine.state(&id).await {
+                    Ok(None) => gone(),
+                    Ok(Some(s)) if !s.running => ended(s),
+                    _ => (End::Couldnt(Couldnt::roll(format!("waiting for it: {e:#}"))), false),
+                },
+                // A timeout only when it was still running in its container.
+                Err(_) => match self.engine.state(&id).await {
+                    Ok(Some(s)) if s.running => (End::TimedOut, false),
+                    Ok(Some(s)) => ended(s),
+                    Ok(None) => gone(),
+                    Err(e) => (End::Couldnt(Couldnt::roll(format!("reading its state: {e:#}"))), false),
+                },
+            }
+        };
+        tokio::pin!(waited);
+        let mut drained = None;
+        let (end, gone) = loop {
+            tokio::select! {
+                e = &mut waited => break e,
+                d = &mut forward, if drained.is_none() => drained = Some(d),
+            }
         };
         let run = running.elapsed();
+        // Still running (its timeout, a person's stop): killed, so its stream ends with what it
+        // printed up to the kill. Then the stream is read to its end before the container goes:
+        // removing it ends the stream, and whatever Docker hadn't sent yet with it.
+        let killed = matches!(end, End::TimedOut | End::Stopped);
+        if killed && let Err(e) = self.engine.kill(&id).await {
+            tracing::warn!(container = %name, error = %format!("{e:#}"), "roll CI: couldn't kill a check's container");
+        }
+        let drained = match drained {
+            Some(d) => d,
+            None => {
+                let bound = if killed { self.drain.killed } else { self.drain.ended };
+                tokio::time::timeout(bound, &mut forward).await.unwrap_or(Drained::Late)
+            }
+        };
+        let short = match drained {
+            _ if gone => Some("the job's container went away while it ran, so what it printed after roll last read it is gone".to_string()),
+            Drained::End | Drained::Full => None,
+            Drained::Broke(e) => Some(format!("Docker's stream of the job's output broke before its end ({e})")),
+            Drained::Late => {
+                let bound = if killed { self.drain.killed } else { self.drain.ended };
+                Some(format!("Docker hadn't sent the rest of the job's output {} s after it ended", bound.as_secs_f64()))
+            }
+        };
+        // Not read to its end: the summary takes the output's true end from Docker's copy.
+        if !gone && (short.is_some() || matches!(drained, Drained::Full)) {
+            match self.engine.logs_end(&id, END_LINES, END_BYTES).await {
+                Ok(end) => tail.lock().end_with(&end),
+                Err(e) => tracing::warn!(container = %name, error = %format!("{e:#}"), "roll CI: couldn't read the end of a check's output"),
+            }
+        }
+        if let Some(why) = short {
+            tracing::warn!(container = %name, why, "roll CI: a check's log stops short of its output");
+            tail.lock().short(&why);
+        }
         if let Err(e) = self.engine.remove(&id).await {
             tracing::warn!(container = %name, error = %format!("{e:#}"), "roll CI: couldn't remove a check's container");
-        }
-        if let Some(f) = forward {
-            let _ = tokio::time::timeout(Duration::from_secs(2), f).await;
         }
         Finished { end, prepare, run }
     }
