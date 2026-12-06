@@ -141,7 +141,7 @@ function OwnerGroup({ group: g, viewer, onChanged }: { group: Group; viewer: str
         </span>
       </div>
       <div className={`${sheet} overflow-hidden`}>
-        <div className="hidden grid-cols-[minmax(0,1fr)_200px_120px_96px_44px] items-center gap-4 border-b border-line px-4 py-2 text-[11px] font-medium text-subtle lg:grid">
+        <div className="hidden grid-cols-[minmax(0,1fr)_200px_120px_96px_44px] xl:grid-cols-[minmax(0,1fr)_256px_120px_96px_44px] items-center gap-4 border-b border-line px-4 py-2 text-[11px] font-medium text-subtle lg:grid">
           <span>Bot</span>
           <span>Runs on</span>
           <span>This month</span>
@@ -187,7 +187,7 @@ function Row({ bot: initial, ctx, viewer, onChanged }: { bot: BotRow; ctx: Retur
     }
   };
   return (
-    <li className="group relative grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 gap-y-2 px-4 py-3 transition-colors duration-150 hover:bg-fg/[0.025] lg:grid-cols-[minmax(0,1fr)_200px_120px_96px_44px]">
+    <li className="group relative grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 gap-y-2 px-4 py-3 transition-colors duration-150 hover:bg-fg/[0.025] lg:grid-cols-[minmax(0,1fr)_200px_120px_96px_44px] xl:grid-cols-[minmax(0,1fr)_256px_120px_96px_44px]">
       <Link href={href} className="flex min-w-0 items-center gap-3 outline-none after:absolute after:inset-0 focus-visible:after:rounded-lg focus-visible:after:ring-2 focus-visible:after:ring-accent/70">
         <BotAvatar owner={b.owner} handle={b.handle} avatar={b.avatar} size={34} state={display === "done" ? undefined : display} />
         <span className="min-w-0">

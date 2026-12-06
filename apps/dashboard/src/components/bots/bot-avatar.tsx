@@ -1,5 +1,5 @@
 import { useReducedMotion } from "@roll/brand";
-import { useEffect, useId, useRef } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import type { Avatar, DisplayState } from "@/lib/bots-api";
 import { botFace, type Expression } from "@/lib/bot-face";
 import { hexPath } from "@/lib/bot-hex";
@@ -127,12 +127,26 @@ export function BotAvatar({
   const expression: Expression = asleep ? "shut" : waiting ? "rest" : ((state && EYES[state]) ?? "rest");
   const face = image ? null : botFace(seed, s, expression);
   const tone = state && !waiting ? TONE[state] : undefined;
-  const ring = !!tone && s >= 24;
-  const dot = !!tone && s < 24;
+  // A ring or dot stays while the picture shows a state at all, so one that starts (Done →
+  // Working) or ends fades rather than pops, in the colour it last had.
+  const kept = useRef(tone);
+  if (tone) kept.current = tone;
+  const marked = !!state && !waiting && !!kept.current;
+  const ring = marked && s >= 24;
+  const dot = marked && s < 24;
   // The ring sits 2 px outside the hexagon (3 px from 64 px up), 1.5 px wide, drawn past the box
   // (the svg's overflow shows), so a ring never moves what's around the avatar.
   const gap = s >= 64 ? 3 : 2;
   const busy = state && !waiting ? STATES[state].busy : false;
+  // A bot that stops being busy finishes the sweep it's in (it ends with the eyes in the middle)
+  // rather than snapping back.
+  const scanning = !!busy && s >= 20;
+  const [sweep, setSweep] = useState(scanning);
+  const reduced = useReducedMotion();
+  useEffect(() => {
+    if (scanning) setSweep(true);
+    else if (reduced) setSweep(false);
+  }, [scanning, reduced]);
   const eyes = useLook(!!face && !waiting && (look ?? s >= 96) && expression === "rest", s);
   const px = (n: number) => (n * s).toFixed(2);
   // A lit head carries dark features; a dark head, lit ones.
@@ -174,9 +188,10 @@ export function BotAvatar({
                 {face.mouth && <rect x={px(face.mouth.x)} y={px(face.mouth.y)} width={px(face.mouth.w)} height={px(face.mouth.h)} rx={px(face.mouth.r)} />}
                 <g ref={eyes} className="bot-look">
                   <g
-                    className={`${busy && s >= 20 ? "bot-scan" : ""} ${s >= 36 && expression === "rest" && !waiting ? "bot-blink" : ""}`}
+                    className={`${scanning || sweep ? "bot-scan" : ""} ${s >= 36 && expression === "rest" && !waiting ? "bot-blink" : ""}`}
                     style={{ ["--bot-scan" as string]: `${px(TRAVEL)}px`, ["--bot-blink" as string]: `-${face.blink.toFixed(2)}s` }}
                     data-eyes={expression}
+                    onAnimationIteration={(e) => e.animationName === "bot-scan" && !scanning && setSweep(false)}
                   >
                     {face.eyes.map((e, i) => (
                       <rect key={i} className="bot-eye" x={px(e.x)} y={px(e.y)} width={px(e.w)} height={px(e.h)} rx={px(e.r)} />
@@ -188,24 +203,28 @@ export function BotAvatar({
           )
         )}
         {ring && (
-          <path
-            d={hexPath(s, gap + 0.75, s * 0.11)}
-            fill="none"
-            stroke="currentColor"
-            strokeWidth={1.5}
-            vectorEffect="non-scaling-stroke"
-            className={`${tone} transition-colors duration-200 ease-out ${busy ? "pulse-dot" : ""}`}
-            style={{ transformOrigin: "center" }}
-            data-ring={state}
-          />
+          <g className={`transition-opacity duration-200 ease-out motion-reduce:transition-none ${tone ? "" : "opacity-0"}`}>
+            <path
+              d={hexPath(s, gap + 0.75, s * 0.11)}
+              fill="none"
+              stroke="currentColor"
+              strokeWidth={1.5}
+              vectorEffect="non-scaling-stroke"
+              className={`${tone ?? kept.current} transition-colors duration-200 ease-out ${busy ? "pulse-dot" : ""}`}
+              style={{ transformOrigin: "center" }}
+              data-ring={tone ? state : undefined}
+            />
+          </g>
         )}
       </svg>
       {dot && (
         <span
-          data-dot={state}
-          className={`absolute block size-1.5 rounded-full bg-current shadow-[0_0_0_1.5px_var(--bg)] transition-colors duration-200 ease-out ${tone} ${busy ? "pulse-dot" : ""}`}
+          data-dot={tone ? state : undefined}
+          className={`absolute block transition-opacity duration-200 ease-out motion-reduce:transition-none ${tone ? "" : "opacity-0"}`}
           style={{ right: s < 20 ? -1 : 0, bottom: s < 20 ? -1 : 0 }}
-        />
+        >
+          <span className={`block size-1.5 rounded-full bg-current shadow-[0_0_0_1.5px_var(--bg)] transition-colors duration-200 ease-out ${tone ?? kept.current} ${busy ? "pulse-dot" : ""}`} />
+        </span>
       )}
     </span>
   );

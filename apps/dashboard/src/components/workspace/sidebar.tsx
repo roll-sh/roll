@@ -32,7 +32,7 @@ const row =
  * everything. Agents open over the page beside it, so the sidebar stays in reach; while they're
  * open theirs is the nav's current row, not the page's under them.
  */
-export function Sidebar({ onSearch }: { onSearch: () => void }) {
+export function Sidebar({ onSearch }: { onSearch: (from: HTMLElement) => void }) {
   const ws = useWorkspace();
   const pathname = useLocation({ select: (l) => l.pathname });
   const { open: agentsOpen } = useAgentsSurface();
@@ -56,7 +56,7 @@ export function Sidebar({ onSearch }: { onSearch: () => void }) {
       </div>
 
       <button
-        onClick={onSearch}
+        onClick={(e) => onSearch(e.currentTarget)}
         className="mb-4 flex h-7 items-center gap-2 rounded-lg border border-line bg-fg/[0.015] px-2 text-[12px] text-subtle transition-colors hover:border-line-2 hover:text-muted"
       >
         <Search className="size-3.5" />

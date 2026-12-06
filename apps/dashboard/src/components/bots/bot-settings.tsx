@@ -272,6 +272,35 @@ function Remove({ bot: b }: { bot: BotRow; viewer: string | null }) {
   );
 }
 
+/** The settings' fields by the names of the sections that hold them on the settings pages. */
+const OWNER_SETTING: Record<string, string> = {
+  default_credential: "the default",
+  default_endpoint: "the default",
+  unattended: "what runs when no one is waiting",
+  unattended_endpoint: "what runs when no one is waiting",
+  asker_fallback: "what an asker with no plan gets",
+  personal_bots: "members' own bots",
+  second_person: "the second-person rule",
+  digest_hour: "the daily digest",
+  tz: "the daily digest",
+};
+const POOL_SETTING: Record<string, string> = {
+  pool_for: "who can use it",
+  join_policy: "whose accounts",
+  strategy: "which account a turn uses",
+  when_limited: "what happens when every account is limited",
+  fallback_endpoint: "what happens when every account is limited",
+  max_live: "its limits",
+  monthly_usd: "its limits",
+};
+
+/** "the default and the daily digest": each field once, by its section's name. */
+function settingNames(d: Record<string, unknown>, names: Record<string, string>): string {
+  const said = [...new Set(Object.keys(d).map((k) => names[k] ?? "a setting"))];
+  if (!said.length) return "a setting";
+  return said.length === 1 ? said[0] : `${said.slice(0, -1).join(", ")} and ${said.at(-1)}`;
+}
+
 /** What an audit row says, in words. */
 export function auditLine(a: AuditEntry): string {
   const d = a.detail as Record<string, unknown>;
@@ -306,7 +335,7 @@ export function auditLine(a: AuditEntry): string {
     case "bots.estop":
       return d.on ? "stopped every bot" : "turned bots back on";
     case "bots.settings":
-      return `changed the bot settings (${Object.keys(d).join(", ")})`;
+      return `changed ${settingNames(d, OWNER_SETTING)} in the bots' settings`;
     case "pool.created":
       return `made the pool on ${s("host") === "machine" ? "a computer" : "a roll sandbox"}`;
     case "pool.removed":
@@ -320,9 +349,9 @@ export function auditLine(a: AuditEntry): string {
     case "pool.account":
       return "changed a pool account";
     case "pool.strategy":
-      return `set the pool's routing to ${s("strategy").replace("_", " ")}`;
+      return `set the pool's routing to ${({ fill_first: "fill one, then the next", round_robin: "take turns", weighted: "by weight" } as Record<string, string>)[s("strategy")] ?? s("strategy").replaceAll("_", " ")}`;
     case "pool.settings":
-      return `changed the pool (${Object.keys(d).join(", ")})`;
+      return `changed ${settingNames(d, POOL_SETTING)} in the pool`;
     default:
       return a.action.replace(/^bots?\./, "").replace(/[._]/g, " ");
   }

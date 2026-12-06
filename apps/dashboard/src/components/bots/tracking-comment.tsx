@@ -22,6 +22,9 @@ export interface ViewerSeat {
 const SHOWN_STEPS = 3;
 
 /** What the collapsed line says the bot is doing now. */
+/** A reason as one plain line: its code marks dropped (the line truncates; the turn below shows it formatted). */
+const plain = (text: string | null | undefined) => text?.replace(/`([^`]*)`/g, "$1") ?? null;
+
 function nowLine(s: SessionView, turn: Turn | null): { text: string; busy: boolean } {
   const step = s.live?.step ?? stepsOf(s, turn?.id).at(-1);
   const open = s.requests.find((r) => r.state === "open");
@@ -37,9 +40,9 @@ function nowLine(s: SessionView, turn: Turn | null): { text: string; busy: boole
     case "needs_you":
       return { text: open?.title ?? "Waiting for an answer", busy: false };
     case "blocked":
-      return { text: turn?.reason_text ?? "On hold", busy: false };
+      return { text: plain(turn?.reason_text) ?? "On hold", busy: false };
     case "failed":
-      return { text: turn?.reason_text ?? "It didn't finish", busy: false };
+      return { text: plain(turn?.reason_text) ?? "It didn't finish", busy: false };
     case "done":
       return { text: turn ? foldLine(turn, stepsOf(s, turn.id).length) : "Done", busy: false };
   }
@@ -244,7 +247,7 @@ function Turns({ session: s, going }: { session: SessionView; going: boolean }) 
           </div>
         )}
       </Collapse>
-      {last.state === "failed" || last.state === "refused" ? <p className="mt-2 text-[12.5px] text-danger">{last.reason_text ?? "It didn't finish."}</p> : null}
+      {last.state === "failed" || last.state === "refused" ? <Markdown source={last.reason_text ?? "It didn't finish."} className="mt-2 !text-[12.5px] !text-danger" /> : null}
       {turns
         .filter((t) => t.state === "queued" && t.id !== last.id)
         .map((t) => (

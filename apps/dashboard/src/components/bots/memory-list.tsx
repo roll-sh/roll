@@ -5,7 +5,7 @@ import { Markdown } from "@/components/code/markdown";
 import { Link } from "@/components/link";
 import { viewerBots, type MemoryEntry } from "@/lib/bots-api";
 import { ago } from "@/lib/time";
-import { errorText, Failed, field, ghost, Rows, sheet, solid, Tag, useLoad } from "./app-ui";
+import { DotLine, errorText, Failed, field, ghost, Rows, sheet, solid, Tag, useLoad } from "./app-ui";
 import { botAppHref } from "./bots-list";
 import { useNow } from "./clock";
 
@@ -169,25 +169,26 @@ function Entry({ entry: m, owner, handle, now, onForget, onEdited }: { entry: Me
         <div className="flex items-start gap-3">
           <div className="min-w-0 flex-1">
             <Markdown source={m.text} className="text-[13.5px] text-fg/90" />
-            <p className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px] text-subtle">
-              {m.repo ? <span className="font-mono text-[11.5px]">{m.repo}</span> : <span>Every repository</span>}
-              <span className="text-line-3">·</span>
-              {m.source.kind === "turn" ? (
-                <Link href={`${botAppHref(owner, handle)}/sessions/${encodeURIComponent(m.source.session)}`} className="hover:text-fg">
-                  Learned in a session
-                </Link>
-              ) : (
-                <span>Added by @{m.source.user}</span>
-              )}
-              {m.edited_by && <span>· edited by @{m.edited_by}</span>}
-              <span>· {ago(m.updated_at, now)}</span>
+            <div className="mt-1 flex items-center gap-2 text-[12px] text-subtle">
+              <DotLine className="min-w-0">
+                {m.repo ? <span className="font-mono text-[11.5px]">{m.repo}</span> : <span>Every repository</span>}
+                {m.source.kind === "turn" ? (
+                  <Link href={`${botAppHref(owner, handle)}/sessions/${encodeURIComponent(m.source.session)}`} className="hover:text-fg">
+                    Learned in a session
+                  </Link>
+                ) : (
+                  <span>Added by @{m.source.user}</span>
+                )}
+                {m.edited_by && <span>edited by @{m.edited_by}</span>}
+                <span>{ago(m.updated_at, now)}</span>
+              </DotLine>
               {m.private && (
                 <Tag className="gap-1">
                   <Lock className="size-3.5" aria-hidden />
                   Private
                 </Tag>
               )}
-            </p>
+            </div>
           </div>
           <span className="flex shrink-0 gap-0.5 opacity-100 transition-opacity duration-150 sm:opacity-0 sm:group-focus-within:opacity-100 sm:group-hover:opacity-100">
             <button type="button" onClick={() => setEditing(true)} aria-label="Edit" title="Edit" className="grid size-7 place-items-center rounded-md text-subtle hover:bg-fg/[0.06] hover:text-fg">

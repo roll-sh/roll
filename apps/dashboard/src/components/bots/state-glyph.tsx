@@ -1,6 +1,6 @@
 import { useReducedMotion } from "@roll/brand";
 import { CircleCheck, CircleDot, CirclePause, CircleX, LoaderCircle, MessageCircleQuestion, type LucideIcon } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import type { DisplayState } from "@/lib/bots-api";
 import { STATES } from "@/lib/bot-state";
 
@@ -39,7 +39,9 @@ export function StateGlyph({ state, word = true, label, className = "" }: { stat
   const reduced = useReducedMotion();
   const [was, setWas] = useState<DisplayState | null>(null);
   const last = useRef(state);
-  useEffect(() => {
+  // Before paint: set after it, the new glyph showed whole for a frame, then vanished and faded in,
+  // and the old one appeared a frame late.
+  useLayoutEffect(() => {
     if (last.current === state) return;
     const from = last.current;
     last.current = state;
@@ -55,7 +57,7 @@ export function StateGlyph({ state, word = true, label, className = "" }: { stat
         {was && was !== state && <Icon key={`out-${was}`} state={was} className="bot-glyph-out absolute inset-0" />}
         <Icon key={state} state={state} className={was ? "bot-glyph-in" : ""} />
       </span>
-      {word && <span className={`truncate ${WORD[state]}`}>{text}</span>}
+      {word && <span className={`truncate transition-colors duration-200 ease-out motion-reduce:transition-none ${WORD[state]}`}>{text}</span>}
     </span>
   );
 }

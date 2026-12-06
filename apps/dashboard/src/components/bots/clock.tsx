@@ -83,7 +83,10 @@ export function RollingText({ text }: { text: string }) {
             </span>
           </span>
         ) : (
-          <span key={`${text.length - i}`}>{ch}</span>
+          // The same box as a digit's, so a colon or a separator sits on the digits' line.
+          <span key={`${text.length - i}`} className="inline-block h-[1.2em] leading-[1.2em] whitespace-pre">
+            {ch}
+          </span>
         ),
       )}
     </span>

@@ -173,7 +173,8 @@ function Screen({ session: s, bot, going, onChanged }: { session: SessionView; b
     <div className="space-y-5">
       <header className={`${sheet} flex flex-wrap items-center gap-x-5 gap-y-3 px-5 py-4`}>
         <BotAvatar owner={s.owner} handle={s.handle} avatar={bot?.avatar} size={40} state={s.display} />
-        <div className="min-w-0 flex-1">
+        {/* At least this wide before the numbers move to a row of their own, so the title reads. */}
+        <div className="min-w-0 flex-1 basis-[min(100%,24rem)]">
           <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[12.5px] text-muted">
             <Link href={botAppHref(s.owner, s.handle)} className="font-medium text-fg hover:underline">
               {bot?.display_name ?? `@${s.handle}`}
@@ -194,7 +195,7 @@ function Screen({ session: s, bot, going, onChanged }: { session: SessionView; b
               </span>
             )}
           </p>
-          <h1 className="mt-0.5 truncate text-[18px] leading-tight font-semibold tracking-[-0.03em]" title={s.subject.title}>
+          <h1 className="mt-0.5 line-clamp-2 text-[18px] leading-tight font-semibold tracking-[-0.03em] text-pretty" title={s.subject.title}>
             {s.subject.title}
           </h1>
         </div>
@@ -358,7 +359,7 @@ function TurnBlock({ turn: t, branch, steps, latest, now, handle, owner, avatar 
       </div>
       <div className="flex gap-3">
         <span className="mt-0.5 shrink-0">
-          <BotAvatar owner={owner} handle={handle} avatar={avatar} size={24} state={going ? (steps.at(-1)?.status === "running" ? "working" : "thinking") : undefined} />
+          <BotAvatar owner={owner} handle={handle} avatar={avatar} size={24} state={t.state === "waiting" ? "needs_you" : going ? (steps.at(-1)?.status === "running" ? "working" : "thinking") : undefined} />
         </span>
         <div className="min-w-0 flex-1 space-y-2">
           {entries.length > 0 && !latest && (
@@ -391,7 +392,8 @@ function TurnBlock({ turn: t, branch, steps, latest, now, handle, owner, avatar 
           </Collapse>
           {going && !t.reply && (
             <p className="text-[13px]">
-              <Busy on>{t.state === "queued" ? "Queued…" : t.state === "stopping" ? "Stopping…" : steps.length ? "Working…" : "Thinking…"}</Busy>
+              {/* Waiting on someone isn't work: it says so, still, and the question is below. */}
+              {t.state === "waiting" ? <span className="text-muted">Waiting for an answer</span> : <Busy on>{t.state === "queued" ? "Queued…" : t.state === "stopping" ? "Stopping…" : steps.length ? "Working…" : "Thinking…"}</Busy>}
             </p>
           )}
           {t.reply && (
@@ -401,7 +403,7 @@ function TurnBlock({ turn: t, branch, steps, latest, now, handle, owner, avatar 
             </div>
           )}
           {!going && t.state !== "done" && t.state !== "stopped" && t.reason_text && (
-            <p className={`text-[12.5px] ${t.state === "failed" || t.state === "refused" ? "text-danger" : "text-muted"}`}>{t.reason_text}</p>
+            <Markdown source={t.reason_text} className={`!text-[12.5px] ${t.state === "failed" || t.state === "refused" ? "!text-danger" : "!text-muted"}`} />
           )}
           {!going && t.state === "stopped" && (
             <p role="status" className="text-[12.5px] text-muted">
@@ -421,7 +423,7 @@ function Entry({ entry: e }: { entry: LogEntry }) {
     const shown = e.running || open;
     return (
       <li className="bot-arrive">
-        <button type="button" onClick={() => setOpen((o) => !o)} aria-expanded={shown} className="flex w-full min-w-0 items-center gap-1.5 py-[5px] text-left text-[13px]">
+        <button type="button" onClick={() => setOpen((o) => !o)} aria-expanded={shown} className="flex w-full min-w-0 items-center gap-2.5 py-[5px] text-left text-[13px]">
           <ChevronRight className={`size-3.5 shrink-0 text-subtle transition-transform duration-200 ${shown ? "rotate-90" : ""}`} />
           <span className={e.running ? "shimmer" : "text-fg/80"}>{e.text}</span>
           {e.failed && <span className="text-[12px] text-danger">· one failed</span>}

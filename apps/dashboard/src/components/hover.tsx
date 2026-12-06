@@ -170,7 +170,7 @@ export function HoverCard({
             style={{ width }}
             onPointerEnter={() => clearTimeout(timer.current)}
             onPointerLeave={(e) => e.pointerType !== "touch" && later(false, CLOSE_AFTER)}
-            className={`fixed top-0 left-0 z-[60] pop max-w-[calc(100vw-16px)] rounded-xl p-4 text-[13px] transition-[opacity,transform] duration-150 ease-out-soft motion-reduce:transition-none ${
+            className={`fixed top-0 left-0 z-[60] pop max-w-[calc(100vw-16px)] rounded-xl p-4 text-[13px] transition-[opacity,scale] duration-150 ease-out-soft motion-reduce:transition-none ${
               shown ? "opacity-100" : "scale-[0.97] opacity-0"
             }`}
           >

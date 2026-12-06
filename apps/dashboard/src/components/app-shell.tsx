@@ -1,6 +1,6 @@
 import { LucideProvider, Menu, X } from "lucide-react";
 import { useLocation } from "@tanstack/react-router";
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { WaitingApprovals } from "./access/waiting";
 import { AgentsControl } from "./agents/agents-control";
 import { ShellDialogSheet as DialogSheet } from "./lazy-dialogs";
@@ -44,6 +44,13 @@ export function AppShell({
   children: ReactNode;
 }) {
   const [paletteOpen, setPaletteOpen] = useState(false);
+  // What opened ⌘K, so closing it gives focus back there (its field takes focus before Base UI
+  // notes what had it, which then lands on the page's body).
+  const opener = useRef<HTMLElement | null>(null);
+  const notePaletteOpener = (from?: HTMLElement | null) => {
+    const el = from ?? document.activeElement;
+    opener.current = el instanceof HTMLElement && el !== document.body ? el : null;
+  };
   const [drawer, setDrawer] = useState(false);
   const pathname = useLocation({ select: (l) => l.pathname });
   // ⌘K's Recent (lib/recent-places.ts): every page opened, with its query.
@@ -59,14 +66,24 @@ export function AppShell({
       // The agents take ⌘K for their own palette while they're showing (they call preventDefault).
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k" && !e.defaultPrevented) {
         e.preventDefault();
-        setPaletteOpen((o) => !o);
+        setPaletteOpen((o) => {
+          if (!o) notePaletteOpener();
+          return !o;
+        });
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  const sidebar = <Sidebar onSearch={() => setPaletteOpen(true)} />;
+  const sidebar = (
+    <Sidebar
+      onSearch={(from) => {
+        notePaletteOpener(from);
+        setPaletteOpen(true);
+      }}
+    />
+  );
 
   return (
     <LucideProvider strokeWidth={1.5}>
@@ -141,6 +158,7 @@ export function AppShell({
           open={paletteOpen}
           onClose={() => setPaletteOpen(false)}
           label="Ask roll"
+          finalFocus={() => (opener.current?.isConnected ? opener.current : null)}
           viewportClassName="fixed inset-0 z-[125] flex items-start justify-center overflow-y-auto px-4 pt-[18vh]"
           className="relative w-full max-w-xl"
         >

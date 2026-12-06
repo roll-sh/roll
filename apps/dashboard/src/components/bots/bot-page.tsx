@@ -7,7 +7,7 @@ import { Switch } from "@/components/ui";
 import { botHref, newKey, subjectHref, viewerBots, type BotRow, type SessionSummary, type SessionView } from "@/lib/bots-api";
 import { activeTurn, modelName } from "@/lib/bot-state";
 import { ago } from "@/lib/time";
-import { errorText, Failed, FirstRun, ghost, NoBotsHere, Rows, sheet, solid, Tabs, Tag, usd, useLoad, useWho } from "./app-ui";
+import { DotLine, errorText, Failed, FirstRun, ghost, NoBotsHere, Rows, sheet, solid, Tabs, Tag, usd, useLoad, useWho } from "./app-ui";
 import { BotAvatar } from "./bot-avatar";
 import { BotChip } from "./bot-chip";
 import { botAppHref } from "./bots-list";
@@ -57,7 +57,7 @@ export function BotPage({ owner, handle, tab }: { owner: string; handle: string;
           b && (
             <>
               <Header bot={b} viewer={who.handle} ctx={ctx} onChanged={(n) => bot.set({ ...b, ...n })} />
-              <div className="mt-6 mb-6 border-b border-line pb-1">
+              <div className="mt-6 mb-6 border-b border-line">
                 <Tabs
                   label={`@${b.handle}`}
                   current={tab}
@@ -158,20 +158,16 @@ function Header({ bot: b, viewer, ctx, onChanged }: { bot: BotRow; viewer: strin
             @{b.owner}/{b.handle}
           </p>
           <p className="mt-2 max-w-[68ch] text-[13px] leading-relaxed text-muted">{b.role}</p>
-          <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-2 text-[12.5px]">
+          <DotLine className="mt-2.5 text-[12.5px]">
             {b.busy > 0 && !stopped ? <StateGlyph state={display} label={`${b.busy} live`} /> : <span className="text-muted">{stopped ? "Stopped" : b.state === "paused" ? "Paused" : "Idle"}</span>}
-            <span className="text-line-3">·</span>
             <span className="text-muted">{modelName(b.model, b.provider)}{b.effort ? `, ${b.effort} effort` : ""}</span>
             {decision?.kind === "run" ? <RunsOn credential={decision.credential} home={b.home} handle={b.handle} org={!!ctx?.org} /> : <span className="text-subtle">{b.home.label}</span>}
             {budget ? (
-              <>
-                <span className="text-line-3">·</span>
-                <span className={spent >= budget ? "text-danger" : spent >= budget * 0.8 ? "text-fg" : "text-muted"}>
-                  <span className="font-mono tabular-nums">{usd(spent)}</span> of {usd(budget)} this month
-                </span>
-              </>
+              <span className={spent >= budget ? "text-danger" : spent >= budget * 0.8 ? "text-fg" : "text-muted"}>
+                <span className="font-mono tabular-nums">{usd(spent)}</span> of {usd(budget)} this month
+              </span>
             ) : null}
-          </div>
+          </DotLine>
         </div>
         <div className="flex shrink-0 items-center gap-2">
           <label className="flex h-7 max-sm:h-9 items-center gap-2 rounded-lg border border-line px-2.5 text-[12.5px] text-muted">

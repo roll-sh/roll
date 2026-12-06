@@ -1,5 +1,6 @@
 import { ArrowDown, ArrowUp, Check, ClipboardCopy, ExternalLink, GripVertical, LogIn, Server, Trash2, Box } from "lucide-react";
-import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
+import { useReducedMotion } from "@roll/brand";
 import { ProviderLogo } from "@/components/agents/provider-logo";
 import { confirmAction } from "@/components/confirm-dialog";
 import { Switch } from "@/components/ui";
@@ -231,6 +232,12 @@ function Stat({ label, value }: { label: string; value: string }) {
   );
 }
 
+/** How far a row's slide (see `AccountOrder`) has it from where it sits, in px. */
+const slid = (el: HTMLElement) => {
+  const t = getComputedStyle(el).transform;
+  return t === "none" ? 0 : new DOMMatrixReadOnly(t).m42;
+};
+
 /**
  * The accounts in the order bots try them: drag a row by its grip (pointer events, so a finger works
  * too; Escape puts it back), or Alt+↑/↓ on a focused row, or its arrow buttons.
@@ -241,6 +248,25 @@ function AccountOrder({ org, pool, now, viewer, onChanged, onReload }: { org: st
   const [said, setSaid] = useState("");
   const [error, setError] = useState<string | null>(null);
   const rows = useRef(new Map<string, HTMLLIElement>());
+  const reduced = useReducedMotion();
+  // Rows slide to their new place when the order changes (a drag, the arrows, a poll), from where
+  // they're seen now, so a row that's still sliding carries on from there instead of jumping.
+  const tops = useRef(new Map<string, number>());
+  useLayoutEffect(() => {
+    const was = tops.current;
+    tops.current = new Map();
+    for (const [id, el] of rows.current) {
+      if (!el.isConnected) {
+        rows.current.delete(id);
+        continue;
+      }
+      const sliding = slid(el);
+      for (const a of el.getAnimations?.() ?? []) if (a.id === "slide") a.cancel();
+      tops.current.set(id, el.offsetTop);
+      const from = (was.get(id) ?? el.offsetTop) + sliding - el.offsetTop;
+      if (from && !reduced) el.animate?.([{ transform: `translateY(${from}px)` }, { transform: "none" }], { id: "slide", duration: 180, easing: "cubic-bezier(0.23, 1, 0.32, 1)" });
+    }
+  }, [order]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     if (!drag) setOrder(pool.accounts);
     // A poll that lands mid-drag waits for the drop.
@@ -283,8 +309,11 @@ function AccountOrder({ org, pool, now, viewer, onChanged, onReload }: { org: st
     const follow = (e: globalThis.PointerEvent) => {
       const others = live.current.filter((a) => a.id !== drag.id);
       const to = others.filter((a) => {
-        const r = rows.current.get(a.id)?.getBoundingClientRect();
-        return r && e.clientY > r.top + r.height / 2;
+        const el = rows.current.get(a.id);
+        if (!el) return false;
+        const r = el.getBoundingClientRect();
+        // Where the row sits, not where its slide shows it, or a row would swap back and forth.
+        return e.clientY > r.top - slid(el) + r.height / 2;
       }).length;
       if (to === at(live.current)) return;
       live.current = [...others.slice(0, to), live.current[at(live.current)], ...others.slice(to)];

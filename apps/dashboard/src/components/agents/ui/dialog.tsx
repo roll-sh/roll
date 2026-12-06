@@ -57,6 +57,7 @@ export function DialogSheet({
   backdropClassName,
   viewportClassName,
   initialFocus,
+  finalFocus,
   children,
 }: {
   open: boolean;
@@ -77,6 +78,8 @@ export function DialogSheet({
   viewportClassName?: string;
   /** What takes focus when it opens; the default keeps a field that asked for it, else the sheet. */
   initialFocus?: () => HTMLElement | null;
+  /** What takes focus when it has closed; the default is Base UI's (what was focused when it opened). */
+  finalFocus?: () => HTMLElement | null;
   children: ReactNode;
 }) {
   const origin = useRef<{ x: number; y: number } | null>(null);
@@ -116,6 +119,7 @@ export function DialogSheet({
                 return el && active instanceof HTMLElement && el.contains(active) && active !== el ? active : el;
               })
             }
+            finalFocus={finalFocus ? () => finalFocus() ?? true : undefined}
             // In on the drawer curve over 200 ms, out on an ease-in over 170 ms (`POP_IN`/`POP_OUT`).
             className={cn(
               "outline-none transition-[scale,opacity] duration-200 ease-(--ease-drawer) data-ending-style:scale-98 data-ending-style:opacity-0 data-ending-style:duration-[170ms] data-ending-style:ease-in motion-safe:data-starting-style:scale-98 motion-safe:data-starting-style:opacity-0 motion-reduce:transition-none [-webkit-app-region:no-drag]",

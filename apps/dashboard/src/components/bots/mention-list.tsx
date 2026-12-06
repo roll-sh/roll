@@ -165,7 +165,7 @@ export function MentionTextarea({ value, onValue, repo, onBots, onKeyDown, class
           id={list}
           role="listbox"
           aria-label="Mention someone"
-          className={`pop pop-in absolute z-50 max-h-[300px] w-[320px] max-w-[calc(100vw-48px)] overflow-y-auto overscroll-contain rounded-xl p-1 ${place.up ? "origin-bottom-left -translate-y-full" : "origin-top-left"}`}
+          className={`pop pop-in absolute z-50 max-h-[300px] w-[320px] max-w-[calc(100vw-48px)] overflow-y-auto overscroll-contain rounded-xl p-1 ${place.up ? "origin-bottom-left -translate-y-full [--pop-from:4px]" : "origin-top-left"}`}
           style={{ left: place.left, top: place.top }}
           onMouseDown={(e) => e.preventDefault()}
         >

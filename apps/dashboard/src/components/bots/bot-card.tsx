@@ -18,7 +18,7 @@ export function BotCard({ bot: b }: { bot: PublicBot }) {
   return (
     <Link
       href={botHref(b.owner, b.handle)}
-      className="group flex h-full flex-col rounded-xl border border-line bg-panel p-5 outline-none transition-[border-color,transform] duration-200 ease-out-soft hover:-translate-y-0.5 hover:border-line-2 focus-visible:ring-2 focus-visible:ring-accent/70 motion-reduce:transition-none motion-reduce:hover:translate-y-0"
+      className="group flex h-full flex-col rounded-xl border border-line bg-panel p-5 outline-none transition-[border-color,translate] duration-200 ease-out-soft hover:-translate-y-0.5 hover:border-line-2 focus-visible:ring-2 focus-visible:ring-accent/70 motion-reduce:transition-none motion-reduce:hover:translate-y-0"
     >
       <div className="flex items-start gap-3.5">
         <BotAvatar owner={b.owner} handle={b.handle} avatar={b.avatar} size={40} state={b.display} />
@@ -36,7 +36,7 @@ export function BotCard({ bot: b }: { bot: PublicBot }) {
         <span className="truncate">
           Made by <span className="text-fg/85">@{b.made_by}</span>
         </span>
-        <span className="max-w-[60%] shrink-0 truncate rounded-md border border-line px-1.5 py-0.5 font-mono text-[11px] text-muted" title={modelText(b)}>
+        <span className={`max-w-[60%] shrink-0 truncate rounded-md border border-line px-1.5 py-0.5 text-muted ${b.model ? "font-mono text-[11px]" : "text-[11.5px]"}`} title={modelText(b)}>
           {modelText(b)}
         </span>
       </div>

@@ -885,11 +885,12 @@ body {
   box-shadow: var(--highlight), var(--pop-shadow);
 }
 
-/* A floating panel arriving from its trigger: set the origin where the trigger is. */
+/* A floating panel arriving from its trigger: set the origin where the trigger is. One that opens
+   upwards sets `--pop-from: 4px`, so it rises out of its trigger instead of dropping towards it. */
 @keyframes pop-in {
   from {
     opacity: 0;
-    transform: translateY(-4px) scale(0.97);
+    transform: translateY(var(--pop-from, -4px)) scale(0.97);
   }
 }
 
@@ -1418,18 +1419,28 @@ body {
   animation-delay: var(--bot-blink, 0s);
 }
 
+/* A sweep that starts and ends with the eyes in the middle (so starting and stopping never jumps)
+   and passes through it without a pause: a sine, a quarter at a time. */
 @keyframes bot-scan {
-  0%,
-  100% {
-    transform: translateX(calc(var(--bot-scan, 1px) * -1));
+  0% {
+    transform: translateX(0);
+    animation-timing-function: cubic-bezier(0.61, 1, 0.88, 1);
   }
-  50% {
+  25% {
     transform: translateX(var(--bot-scan, 1px));
+    animation-timing-function: cubic-bezier(0.37, 0, 0.63, 1);
+  }
+  75% {
+    transform: translateX(calc(var(--bot-scan, 1px) * -1));
+    animation-timing-function: cubic-bezier(0.12, 0, 0.39, 0);
+  }
+  100% {
+    transform: translateX(0);
   }
 }
 
 .bot-scan {
-  animation: bot-scan 2.4s ease-in-out infinite;
+  animation: bot-scan 2.4s infinite;
 }
 
 .bot-look {

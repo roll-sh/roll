@@ -54,7 +54,8 @@ export function keptLine(steps: readonly LiveStep[], branch: string | null): str
     const to = pushes.at(-1)!.arg || branch || "its branch";
     return `It kept what it pushed to ${to}${edited ? ` (${edited} ${edited === 1 ? "file" : "files"} edited)` : ""}. Nothing after its last push was kept.`;
   }
-  if (edited) return `It hadn't pushed: the ${edited} ${edited === 1 ? "file" : "files"} it edited weren't kept.`;
+  if (edited === 1) return "It hadn't pushed: the file it edited wasn't kept.";
+  if (edited) return `It hadn't pushed: the ${edited} files it edited weren't kept.`;
   return "It hadn't changed anything.";
 }
 

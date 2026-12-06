@@ -1,5 +1,5 @@
 import { Check } from "lucide-react";
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { Children, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { Link } from "@/components/link";
 import { useSession } from "@/lib/accounts-session";
 import { missing, unreadable } from "@/lib/bots-api";
@@ -99,6 +99,26 @@ export function ChoiceList<V extends string>({ name, value, options, onChange, l
   );
 }
 
+/**
+ * A line of facts with a dot between each, that wraps without leaving a dot at a line's start or
+ * end: every item carries its dot before it, and the row hangs one dot's width out to the left of
+ * a box that clips, so the dot of whatever starts a line is cut off.
+ */
+export function DotLine({ children, className = "" }: { children: ReactNode; className?: string }) {
+  const items = Children.toArray(children);
+  return (
+    <span className={`block overflow-hidden py-0.5 ${className}`}>
+      <span className="-ml-4 flex flex-wrap items-center gap-y-1.5">
+        {items.map((c, i) => (
+          <span key={i} className="inline-flex max-w-full min-w-0 items-center before:w-4 before:shrink-0 before:text-center before:text-line-3 before:content-['·']">
+            {c}
+          </span>
+        ))}
+      </span>
+    </span>
+  );
+}
+
 /** A small label: `Default`, `Paused`, `Yours`. */
 export function Tag({ children, tone = "muted", className = "" }: { children: ReactNode; tone?: "muted" | "accent" | "danger"; className?: string }) {
   const t = tone === "accent" ? "border-accent/35 text-accent" : tone === "danger" ? "border-danger/40 text-danger" : "border-line text-muted";
@@ -108,7 +128,10 @@ export function Tag({ children, tone = "muted", className = "" }: { children: Re
 /** Tabs that live in the address (`?tab=`), so a tab is a link someone can send. */
 export function Tabs<T extends string>({ tabs, current, href, label }: { tabs: { id: T; label: ReactNode; count?: number | null }[]; current: T; href: (t: T) => string; label: string }) {
   return (
-    <nav aria-label={label} className="scroll-fade-x -mx-1 flex gap-0.5 overflow-x-auto px-1 [scrollbar-width:none]">
+    // The first tab's words line up with the heading above (its padding hangs out to the left), and
+    // the row leaves room under it for the current tab's line: a box that scrolls sideways clips
+    // what hangs below it.
+    <nav aria-label={label} className="scroll-fade-x -mx-3.5 flex gap-0.5 overflow-x-auto px-1 pb-1.5 [scrollbar-width:none]">
       {tabs.map((t) => {
         const on = t.id === current;
         return (
@@ -120,7 +143,7 @@ export function Tabs<T extends string>({ tabs, current, href, label }: { tabs: {
           >
             {t.label}
             {!!t.count && <span className="font-mono text-[11px] text-subtle tabular-nums">{t.count}</span>}
-            <span aria-hidden className={`absolute inset-x-2.5 -bottom-[5px] h-px bg-fg transition-opacity duration-150 ${on ? "opacity-100" : "opacity-0"}`} />
+            <span aria-hidden className={`absolute inset-x-2.5 -bottom-1.5 h-px bg-fg transition-opacity duration-150 ${on ? "opacity-100" : "opacity-0"}`} />
           </Link>
         );
       })}

@@ -51,12 +51,12 @@ function BotTurn({ turn: t, steps, owner, handle, avatar }: { turn: Turn; steps:
   return (
     <div className="flex gap-3">
       <span className="mt-0.5 shrink-0">
-          <BotAvatar owner={owner} handle={handle} avatar={avatar} size={24} state={going ? (steps.at(-1)?.status === "running" ? "working" : "thinking") : undefined} />
+          <BotAvatar owner={owner} handle={handle} avatar={avatar} size={24} state={t.state === "waiting" ? "needs_you" : going ? (steps.at(-1)?.status === "running" ? "working" : "thinking") : undefined} />
         </span>
       <div className="min-w-0 flex-1 space-y-2">
         {going && !reply && (
           <p className="text-[13px]">
-            <Busy on>{t.state === "queued" ? "Queued…" : steps.length ? "Working…" : "Thinking…"}</Busy>
+            {t.state === "waiting" ? <span className="text-muted">Waiting for an answer</span> : <Busy on>{t.state === "queued" ? "Queued…" : steps.length ? "Working…" : "Thinking…"}</Busy>}
           </p>
         )}
         {shown.length > 0 && (
@@ -79,8 +79,8 @@ function BotTurn({ turn: t, steps, owner, handle, avatar }: { turn: Turn; steps:
               <Markdown source={reply} className="text-fg/90" />
             </div>
           ))}
-        {t.state === "failed" && <p className="text-[13px] text-danger">{t.reason_text ?? "It failed."}</p>}
-        {t.state === "refused" && <p className="text-[13px] text-muted">{t.reason_text ?? "It didn't run."}</p>}
+        {t.state === "failed" && <Markdown source={t.reason_text ?? "It failed."} className="!text-danger" />}
+        {t.state === "refused" && <Markdown source={t.reason_text ?? "It didn't run."} className="!text-muted" />}
         {t.state === "stopped" && !reply && <p className="text-[13px] text-muted">Stopped.</p>}
         {t.state === "held" && <p className="text-[13px] text-muted">On hold: {t.reason_text ?? "it waits."}</p>}
       </div>

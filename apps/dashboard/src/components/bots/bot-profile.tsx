@@ -1,5 +1,5 @@
 import { AtSign, CalendarDays, Check, Copy, Cpu, Eye, GitPullRequest, MessageSquare, UserRound, UsersRound, Waypoints } from "lucide-react";
-import { useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Tips } from "@/components/hover";
 import { Link } from "@/components/link";
 import { Contributions } from "@/components/owner/profile-calendar";
@@ -94,7 +94,7 @@ function Card({ bot: b, org }: { bot: PublicBot; org: boolean }) {
           </Fact>
         )}
         <Fact icon={Cpu}>
-          <span className="truncate font-mono text-[12.5px]" title={modelText(b)}>
+          <span className={`truncate ${b.model ? "font-mono text-[12.5px]" : ""}`} title={modelText(b)}>
             {modelText(b)}
           </span>
         </Fact>
@@ -186,13 +186,19 @@ function Way({ icon: Icon, title, text }: { icon: typeof Eye; title: string; tex
 
 // ── activity ──
 
+const MORE = 20;
+
 function Activity({ bot: b, activity, now }: { bot: PublicBot; activity: PublicActivity[] | null; now: number }) {
   const list = useMemo(() => activity ?? [], [activity]);
   const days = useMemo(() => activityDays(list, now), [list, now]);
   const stats = activityStats(list, now);
   const [layer, setLayer] = useState<Layer>("all");
   const [picked, setPicked] = useState<number | null>(null);
-  const shown = picked === null ? list : list.filter((a) => Math.floor(a.at / 86400) === picked);
+  const all = picked === null ? list : list.filter((a) => Math.floor(a.at / 86400) === picked);
+  // The latest twenty, then twenty more at a time: a year of work is hundreds of rows.
+  const [limit, setLimit] = useState(MORE);
+  useEffect(() => setLimit(MORE), [picked]);
+  const shown = all.slice(0, limit);
   return (
     <div className="space-y-10">
       <section aria-label="The last 30 days">
@@ -238,11 +244,18 @@ function Activity({ bot: b, activity, now }: { bot: PublicBot; activity: PublicA
             {picked === null ? `@${b.handle} hasn't worked anywhere you can see yet.` : "Nothing that day."}
           </p>
         ) : (
-          <ol className="overflow-hidden rounded-xl border border-line bg-panel">
-            {shown.map((a) => (
-              <ActivityRow key={`${a.session}:${a.at}:${a.verb}`} a={a} now={now} />
-            ))}
-          </ol>
+          <>
+            <ol className="overflow-hidden rounded-xl border border-line bg-panel">
+              {shown.map((a) => (
+                <ActivityRow key={`${a.session}:${a.at}:${a.verb}`} a={a} now={now} />
+              ))}
+            </ol>
+            {all.length > shown.length && (
+              <button type="button" onClick={() => setLimit((n) => n + MORE)} className="mt-3 inline-flex h-8 items-center rounded-lg px-2.5 text-[12.5px] text-muted outline-none transition-colors hover:bg-fg/[0.04] hover:text-fg focus-visible:ring-2 focus-visible:ring-accent/60 max-sm:h-9">
+                Show {Math.min(MORE, all.length - shown.length)} more <span className="ml-1.5 font-mono text-[11.5px] text-subtle tabular-nums">{all.length - shown.length} left</span>
+              </button>
+            )}
+          </>
         )}
       </section>
     </div>

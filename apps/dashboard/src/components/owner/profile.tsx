@@ -33,7 +33,7 @@ import { useViewer } from "@/lib/viewer";
 
 const H2 = "text-[14.5px] font-semibold tracking-[-0.02em]";
 const QUIET = "text-[12.5px] text-muted outline-none transition-colors duration-150 hover:text-fg focus-visible:text-fg focus-visible:underline";
-const LIFT = "transition-[transform,border-color] duration-200 ease-out-soft hover:-translate-y-0.5 hover:border-fg/30 motion-reduce:transition-none motion-reduce:hover:translate-y-0";
+const LIFT = "transition-[translate,border-color] duration-200 ease-out-soft hover:-translate-y-0.5 hover:border-fg/30 motion-reduce:transition-none motion-reduce:hover:translate-y-0";
 
 const host = (url: string) => url.replace(/^https?:\/\//, "").replace(/\/$/, "");
 const since = (ts: number) => new Date(ts * 1000).toLocaleDateString("en-US", { month: "short", year: "numeric", timeZone: "UTC" });
