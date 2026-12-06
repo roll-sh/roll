@@ -1731,13 +1731,14 @@ fn save_toast(
             btrees
                 .entry(toast_oid + 1)
                 .or_insert_with(|| Btree::build(toast_index_opts(), Vec::new()));
-            let heap = &heaps[&toast_oid];
+            let heap = heaps.get_mut(&toast_oid).expect("the TOAST table's heap");
             index_insert(
                 btrees,
                 heap,
                 v,
                 vec![(toast_oid + 1, toast_index_key(x.id, seq), false)],
                 tid,
+                None,
             );
         }
         out.push(x);
@@ -2436,16 +2437,33 @@ fn vis_of<'a>(xids: &'a Xids, t: &Table, ctx: &'a ExecCtx) -> Vis<'a> {
     v.with_multis(&ctx.sess.db.multis)
 }
 
-/// Add a btree entry for a new heap tuple at `tid`.
+/// Add a btree entry for a new heap tuple at `tid`. Returns the dead tuples the unique
+/// checks' heap fetches reclaimed (pgstat_update_heap_dead_tuples).
 fn index_insert(
     btrees: &mut FastMap<u32, Btree>,
-    heap: &Heap,
+    heap: &mut Heap,
     v: &Vis,
     entries: Vec<(u32, Key, bool)>,
     tid: Tid,
-) {
-    // (heap_hot_search_buffer: an entry goes when no version of its HOT chain is visible.)
-    let dead = |t: Tid| heap.chain_dead(t, v);
+    pinned: Option<u32>,
+) -> u64 {
+    // (_bt_check_unique fetches each live entry with the new entry's key from the heap,
+    // table_index_fetch_tuple_check: heapam_index_fetch_tuple prunes the entry's page first
+    // (heap_page_prune_opt), then heap_hot_search_buffer finds whether any version of its HOT
+    // chain is visible; the entry goes when none is. The prune can't take a page the
+    // statement's own scan has pinned, `pinned`: an UPDATE's row's page, whose second pin
+    // fails ConditionalLockBufferForCleanup. A row updated again then finds the page its old
+    // versions are on pruned, its freed line pointers and space reused: what puts the next
+    // moved row there.)
+    let heap = std::cell::RefCell::new(heap);
+    let reclaimed = std::cell::Cell::new(0u64);
+    let dead = |t: Tid| {
+        let mut h = heap.borrow_mut();
+        if Some(t.0) != pinned {
+            reclaimed.set(reclaimed.get() + h.prune_opt(t.0, v));
+        }
+        h.chain_dead(t, v)
+    };
     for (oid, key, unchanged) in entries {
         if let Some(bt) = btrees.get_mut(&oid) {
             bt.insert(
@@ -2458,6 +2476,7 @@ fn index_insert(
             );
         }
     }
+    reclaimed.get()
 }
 
 /// toast_save_datum / toast_delete_datum open the table's TOAST relation with
@@ -3228,7 +3247,8 @@ pub fn inserted_with(
         let tid = heap.insert(key, len, xid, cid, mode);
         heap.settle_left(&v);
         let entries = entries.into_iter().map(|(o, k)| (o, k, false)).collect();
-        index_insert(btrees, heap, &v, entries, tid);
+        let reclaimed = index_insert(btrees, heap, &v, entries, tid, None);
+        super::pgstat::count_reclaimed(ctx, t.oid, reclaimed);
         gist_log(gist_logs, &gist, tid);
         // (`check_size`, without taking the lock again.)
         big = heap.versions() > max_versions();
@@ -3480,8 +3500,10 @@ pub fn updated(
         let gist = gist_entries(t.oid, indexes, new, None, ctx)?;
         let mut rf = db.relfiles.of(t.oid).write();
         let RelFiles { heaps, btrees, gist_logs, .. } = &mut *rf;
-        if let Some(heap) = heaps.get(&t.oid) {
-            index_insert(btrees, heap, &v, ents, tid);
+        if let Some(heap) = heaps.get_mut(&t.oid) {
+            // (The scan's pin on the updated row's page: its prune can't run there.)
+            let reclaimed = index_insert(btrees, heap, &v, ents, tid, kept.map(|k| k.0.0));
+            super::pgstat::count_reclaimed(ctx, t.oid, reclaimed);
         }
         gist_log(gist_logs, &gist, tid);
     }
@@ -7179,7 +7201,7 @@ impl CopyLoad {
                     };
                     tids.push(heap.insert(&p.key, p.len, xid, cid, mode));
                 }
-                let Some(heap) = heaps.get(&table) else {
+                let Some(heap) = heaps.get_mut(&table) else {
                     return;
                 };
                 if wait {
@@ -7196,7 +7218,10 @@ impl CopyLoad {
                     }
                 } else {
                     let entries = p.entries.into_iter().map(|(o, k)| (o, k, false)).collect();
-                    index_insert(btrees, heap, &v, entries, tids[i]);
+                    let reclaimed = index_insert(btrees, heap, &v, entries, tids[i], None);
+                    if let Some(ctx) = ctx {
+                        super::pgstat::count_reclaimed(ctx, table, reclaimed);
+                    }
                 }
                 gist_log(gist_logs, &p.gist, tids[i]);
                 keys.push(p.key);
