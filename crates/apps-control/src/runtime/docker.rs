@@ -2295,16 +2295,33 @@ fn buildkitd_config() -> String {
 /// credentials file, in the builder's container.
 const LAYERS_SESSION: &str = "/run/roll-layers/credentials";
 
+/// Builders this process found as it wants them, running ([`isolated_builder`]): what they were
+/// checked for, and their container's id. While that container still runs, buildx isn't asked
+/// again (its `inspect` is a CLI start and a read of the builder's every node, each build).
+static READY: std::sync::LazyLock<Mutex<HashMap<String, (String, String)>>> = std::sync::LazyLock::new(Default::default);
+
 /// The builder on a build's network, made once for `proxy` (BuildKit pulls base images and
 /// fetches URLs through it too), its cache bounded ([`buildkitd_config`]); one for an older
 /// proxy address, or made before its cache was bounded (no `env.ROLL_CACHE`), goes. With the
 /// layer cache (`layers`), its BuildKit reads the session from [`LAYERS_SESSION`] and nothing
 /// else of AWS's (no config file, no metadata endpoint), and dials `direct` (the cache's relay)
-/// itself, not through the proxy; a builder made without those is made again.
-async fn isolated_builder(egress: &super::BuildEgress, layers: Option<&super::RemoteLayers>) -> anyhow::Result<()> {
+/// itself, not through the proxy; a builder made without those is made again. Whether its
+/// container runs already.
+async fn isolated_builder(egress: &super::BuildEgress, layers: Option<&super::RemoteLayers>) -> anyhow::Result<bool> {
     let wanted = format!("env.HTTPS_PROXY={}", egress.proxy);
     let bounded = format!("env.ROLL_CACHE={BUILDER_CACHE}");
     let direct = layers.and_then(|l| l.direct.as_deref());
+    let checked = format!("{wanted}\n{bounded}\n{direct:?}\n{}", layers.is_some());
+    let container = format!("buildx_buildkit_{}0", egress.builder);
+    // Checked before and still the same container, running: a builder removed (`buildx rm`) or
+    // made again by anyone has another, or none.
+    let known = READY.lock().get(&egress.builder).filter(|(c, _)| *c == checked).map(|(_, id)| id.clone());
+    if let Some(id) = known {
+        if docker(&["inspect", "-f", "{{.Id}} {{.State.Running}}", &container]).await.is_ok_and(|s| s == format!("{id} true")) {
+            return Ok(true);
+        }
+        READY.lock().remove(&egress.builder);
+    }
     if let Ok(info) = docker(&["buildx", "inspect", &egress.builder]).await {
         // `Driver Options: … env.HTTPS_PROXY="http://…"`.
         if info.contains(&format!("env.HTTPS_PROXY=\"{}\"", egress.proxy))
@@ -2312,8 +2329,14 @@ async fn isolated_builder(egress: &super::BuildEgress, layers: Option<&super::Re
             && direct.is_none_or(|d| info.contains(&format!("env.NO_PROXY=\"{d}\"")))
             && (layers.is_none() || info.contains(&format!("env.AWS_SHARED_CREDENTIALS_FILE=\"{LAYERS_SESSION}\"")))
         {
-            return Ok(());
+            // `Status:                running` (its one node's).
+            let running = info.lines().any(|l| l.trim_start().strip_prefix("Status:").is_some_and(|s| s.trim() == "running"));
+            if running && let Ok(id) = docker(&["inspect", "-f", "{{.Id}}", &container]).await {
+                READY.lock().insert(egress.builder.clone(), (checked, id));
+            }
+            return Ok(running);
         }
+        READY.lock().remove(&egress.builder);
         let _ = docker(&["buildx", "rm", "-f", &egress.builder]).await;
     }
     // buildx reads the file as it makes the builder.
@@ -2333,8 +2356,8 @@ async fn isolated_builder(egress: &super::BuildEgress, layers: Option<&super::Re
         args.extend(["--driver-opt", &session, "--driver-opt", "env.AWS_CONFIG_FILE=/dev/null", "--driver-opt", "env.AWS_EC2_METADATA_DISABLED=true"]);
     }
     match docker(&args).await {
-        Ok(_) => Ok(()),
-        Err(e) if e.to_string().contains("existing instance") => Ok(()),
+        Ok(_) => Ok(false),
+        Err(e) if e.to_string().contains("existing instance") => Ok(false),
         Err(e) => Err(e.context("a build's builder")),
     }
 }
@@ -2342,11 +2365,14 @@ async fn isolated_builder(egress: &super::BuildEgress, layers: Option<&super::Re
 /// The layer cache's session where `builder`'s BuildKit reads it ([`LAYERS_SESSION`], 0600 in its
 /// container, which no build step sees), through the container's stdin: never argv, a file on the
 /// host or the cache's attributes. Builds of one project on one builder share the file; each
-/// writes a session of that project's, and the newest stands.
-async fn hand_session(builder: &str, g: &crate::layer_cache::Grant) -> anyhow::Result<()> {
+/// writes a session of that project's, and the newest stands. `running`: its container runs
+/// already ([`isolated_builder`]).
+async fn hand_session(builder: &str, running: bool, g: &crate::layer_cache::Grant) -> anyhow::Result<()> {
     use tokio::io::AsyncWriteExt;
     // Its container runs from the first build on (`--bootstrap` starts it now).
-    docker(&["buildx", "inspect", "--bootstrap", builder]).await?;
+    if !running {
+        docker(&["buildx", "inspect", "--bootstrap", builder]).await?;
+    }
     let dir = LAYERS_SESSION.rsplit_once('/').map_or("/run", |(d, _)| d);
     let script = format!("umask 077 && mkdir -p {dir} && cat > {dir}/.new.$$ && mv {dir}/.new.$$ {LAYERS_SESSION}");
     let mut child = Command::new("docker")
@@ -2557,7 +2583,7 @@ impl Builder for DockerBuilder {
             // variables every package manager reads, BuildKit pulls and fetches through it, and
             // the image is loaded into the daemon's after.
             Some(e) => {
-                isolated_builder(e, job.remote_layers.as_ref()).await?;
+                let running = isolated_builder(e, job.remote_layers.as_ref()).await?;
                 cmd.args(["buildx", "build", "--builder", &e.builder, "--load", "--progress", "plain", "--file"]).arg(&dockerfile);
                 // What BuildKit resolved each image it built on to, from its own record of the
                 // build (its provenance's materials), which the build's steps can't write.
@@ -2574,7 +2600,7 @@ impl Builder for DockerBuilder {
                 // and `ignore-error` a write it can't make; a session it can't be handed skips
                 // the cache.
                 let layers = match &job.remote_layers {
-                    Some(r) => match hand_session(&e.builder, &r.grant).await {
+                    Some(r) => match hand_session(&e.builder, running, &r.grant).await {
                         Ok(()) => Some(r),
                         Err(err) => {
                             log.line(format!("the layer cache's session couldn't reach the builder ({err:#}): this build reads only this node's layers"));
