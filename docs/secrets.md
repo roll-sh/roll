@@ -9407,7 +9407,17 @@ first; reads of values, leaks, dismissals, a decoy's use and settings each write
 for at most a minute, for what writes no row of the project (the clock, members, other products'
 rights, roll's policy). A node keeps at most 200,000 findings across projects; past that the least
 recently used go. `missing` takes each folder's view once, however many required keys it has.
-RSHS_MEASURED
+Measured 2026-12-06 on ai-server with a throwaway test (not kept) on SQLite, a debug build: 200
+projects of 20 keys and two required keys each (1,000 findings), the operator's Home asked six
+times in a row, before (`b0d66ad0b`) and after.
+
+| | before | after |
+| --- | --- | --- |
+| the first load | 1.23 s | 0.60 s |
+| each load after it (median of five) | 1.23 s | 7.9 ms |
+
+The first load halves because `missing` stopped taking a view per key. The ones after it are a
+read of every project's change number and audit head, then each caller's filter.
 
 `… --example bench -- stampede 100,1000` has that many identities hold one folder's digest (9,900
 keys), then changes one key and times every identity's conditional read (a miss: the first
