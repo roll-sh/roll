@@ -25,6 +25,7 @@ pub fn router(access: Arc<Access>) -> Router {
         .route("/v1/access/simulate", post(crate::simulate::route))
         .route("/v1/access/tokens", get(list).post(create))
         .route("/v1/access/tokens/revoke", post(revoke_many))
+        .route("/v1/access/people/{user}/revoke", post(revoke_person))
         .route("/v1/access/tokens/{id}", get(get_one).patch(update).delete(revoke))
         .route("/v1/access/tokens/{id}/rotate", post(rotate))
         .route("/v1/access/tokens/{id}/suspend", post(crate::sponsors::suspend))
@@ -460,15 +461,72 @@ async fn check_held(a: &Arc<Access>, ext: &Extensions, c: &Check, held: &crate::
     Ok(Json(a.decide_held(held, req, at, with).await?.json()))
 }
 
-/// Grants, newest first, each with its last day's requests (`activity`: allowed, denied, asked).
-/// `GET /v1/access/tokens?product=&resource=`: only the tokens made for one product resource.
+/// `GET /v1/access/tokens`: a page of grants, newest first (docs/permissions.md, "Listing tokens").
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ListFilter {
+    /// Only the tokens made for one product (and with `resource`, one of its resources).
     product: Option<String>,
     resource: Option<String>,
-    /// `workload`: the workload tokens instead (the latest 500).
+    /// `workload`: the workload tokens instead.
     kind: Option<String>,
+    /// Rows in the page (500 when absent, at most [`crate::store::LIST_LIMIT_MAX`]).
+    limit: Option<usize>,
+    /// The previous page's `next`.
+    after: Option<String>,
+    /// A substring of the name, id or hint.
+    q: Option<String>,
+    /// Only this person's (`usr_…`): People's "Tokens and connections".
+    user: Option<String>,
+    /// `live`, `suspended`, `revoked` or `expired`, or several joined by commas.
+    status: Option<String>,
+    /// Exactly this hint (`rlt_…a1b2`): a pasted token's, never the token.
+    hint: Option<String>,
+}
+
+impl ListFilter {
+    fn query(&self, viewer: Option<String>) -> crate::Result<crate::store::ListQuery> {
+        use crate::store::{Cursor, LIST_LIMIT, LIST_LIMIT_MAX, Status};
+        if self.resource.is_some() && self.product.is_none() {
+            return Err(Error::BadRequest("resource needs product".into()));
+        }
+        let workloads = match self.kind.as_deref() {
+            None => false,
+            Some("workload") => true,
+            Some(k) => return Err(Error::BadRequest(format!("kind {k:?}: only workload"))),
+        };
+        let limit = self.limit.unwrap_or(LIST_LIMIT);
+        if !(1..=LIST_LIMIT_MAX).contains(&limit) {
+            return Err(Error::BadRequest(format!("limit is 1 to {LIST_LIMIT_MAX}")));
+        }
+        let after = match self.after.as_deref() {
+            None => None,
+            Some(a) => Some(Cursor::decode(a).ok_or_else(|| Error::BadRequest("after: not a cursor this list gave".into()))?),
+        };
+        let statuses = match self.status.as_deref() {
+            None => Vec::new(),
+            Some(s) => s
+                .split(',')
+                .map(|w| Status::parse(w.trim()).ok_or_else(|| Error::BadRequest(format!("status {w:?}: live, suspended, revoked or expired"))))
+                .collect::<crate::Result<Vec<_>>>()?,
+        };
+        // A pasted secret is never sent here: the caller turns it into its hint first.
+        if [&self.hint, &self.q].into_iter().flatten().any(|t| !crate::find_secrets(t).is_empty()) {
+            return Err(Error::BadRequest("send a token's hint (rlt_…a1b2), never the token".into()));
+        }
+        Ok(crate::store::ListQuery {
+            workloads,
+            viewer,
+            user: self.user.clone(),
+            q: self.q.clone(),
+            hint: self.hint.clone(),
+            statuses,
+            product: self.product.clone(),
+            resource: self.resource.clone(),
+            after,
+            limit,
+        })
+    }
 }
 
 /// Whether a rule of `g`'s is about `product` (by name, not `*`) and, with `resource`, names it
@@ -489,22 +547,23 @@ fn made_for(g: &crate::store::Grant, product: &str, resource: Option<&str>) -> b
     })
 }
 
-/// A user sees their own.
+/// A page of the grants `who` sees, each with its last 24 hours' requests (`activity`: allowed,
+/// denied, asked): `{tokens, next}`. A user sees their own and those they sponsor.
 async fn list(State(a): S, ext: Extensions, Query(f): Query<ListFilter>) -> crate::Result<Json<Value>> {
-    if f.resource.is_some() && f.product.is_none() {
-        return Err(Error::BadRequest("resource needs product".into()));
-    }
     let who = who(&a, &ext)?;
-    let workloads = match f.kind.as_deref() {
-        None => false,
-        Some("workload") => true,
-        Some(k) => return Err(Error::BadRequest(format!("kind {k:?}: only workload"))),
-    };
-    let mine = who.mine().map(str::to_string);
-    let (grants, activity) = blocking(a, move |a| Ok((if workloads { a.store.workloads(500, mine.as_deref())? } else { a.store.list()? }, a.store.activity()?))).await?;
+    let q = f.query(who.mine().map(str::to_string))?;
+    let now = code_sql::now_ms();
+    let (grants, more, activity) = blocking(a, move |a| {
+        let (grants, more) = a.store.grants_page(&q, now)?;
+        let ids: Vec<String> = grants.iter().map(|g| g.id.clone()).collect();
+        Ok((grants, more, a.store.activity(&ids, now)?))
+    })
+    .await?;
+    let next = more.then(|| grants.last().map(|g| crate::store::Cursor::of(g).encode())).flatten();
     let out: Vec<Value> = grants
         .into_iter()
         .filter(|g| sees(&who, g))
+        // `grant_names` narrowed it; a rule's own resources decide (an approval's rule doesn't).
         .filter(|g| f.product.as_deref().is_none_or(|p| made_for(g, p, f.resource.as_deref())))
         .map(|g| {
             let (allowed, denied, asked) = activity.get(&g.id).copied().unwrap_or_default();
@@ -513,7 +572,7 @@ async fn list(State(a): S, ext: Extensions, Query(f): Query<ListFilter>) -> crat
             v
         })
         .collect();
-    Ok(Json(json!(out)))
+    Ok(Json(json!({ "tokens": out, "next": next })))
 }
 
 async fn get_one(State(a): S, ext: Extensions, Path(id): Path<String>) -> crate::Result<Json<Value>> {
@@ -979,34 +1038,96 @@ impl Access {
         })
         .await
         .map_err(|e| Error::Internal(e.to_string()))??;
-        let at = code_sql::now_ms();
         for g in &revoked {
-            self.store.audit(&crate::store::AuditEvent {
-                id: crate::new_id("aud"),
-                at,
-                grant_id: Some(g.id.clone()),
-                grant_name: Some(g.name.clone()),
-                source: "access".into(),
-                tool: None,
-                method: "POST".into(),
-                route: "/v1/access/tokens/revoke".into(),
-                product: Some("access".into()),
-                action: Some("admin".into()),
-                resource: Some(format!("revoked by {by}: {why}").chars().take(300).collect()),
-                decision: "revoke".into(),
-                approval: None,
-                status: 200,
-                args: None,
-                ip: None,
-                duration_ms: 0,
-                client: None,
-                user: None,
-                connection: None,
-                rule: None,
-            });
+            self.audit_revoked(g, "/v1/access/tokens/revoke", by, &why);
         }
         Ok(revoked)
     }
+
+    /// A grant revoked in bulk (an incident's cut-off, a person's), in the audit log: who and why.
+    fn audit_revoked(&self, g: &crate::store::Grant, route: &str, by: &str, why: &str) {
+        self.store.audit(&crate::store::AuditEvent {
+            id: crate::new_id("aud"),
+            at: code_sql::now_ms(),
+            grant_id: Some(g.id.clone()),
+            grant_name: Some(g.name.clone()),
+            source: "access".into(),
+            tool: None,
+            method: "POST".into(),
+            route: route.into(),
+            product: Some("access".into()),
+            action: Some("admin".into()),
+            resource: Some(format!("revoked by {by}: {why}").chars().take(300).collect()),
+            decision: "revoke".into(),
+            approval: None,
+            status: 200,
+            args: None,
+            ip: None,
+            duration_ms: 0,
+            client: None,
+            user: None,
+            connection: None,
+            rule: None,
+        });
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RevokePerson {
+    why: String,
+    /// Their sessions end too (the default); `false` leaves them signed in.
+    #[serde(default = "yes")]
+    sessions: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// `POST /v1/access/people/{user}/revoke {why, sessions?}`: cut a person off at once
+/// (docs/permissions.md, "Cutting a person off"), as Okta's `DELETE /users/{id}/sessions?oauthTokens=true`
+/// does, without disabling them. The operator's (a roll admin is). One write revokes every live
+/// token, connection and machine client they own and closes their pending approvals; then their
+/// sessions end, and their own sign-ins to the gateway's upstreams. A second call ends nothing
+/// more and still answers 200; one that failed part way is called again.
+async fn revoke_person(State(a): S, ext: Extensions, Path(user): Path<String>, axum::Json(b): axum::Json<RevokePerson>) -> crate::Result<Json<Value>> {
+    operator_only(&a, &ext, "cut a person off")?;
+    let why = b.why.trim().to_string();
+    if why.is_empty() {
+        return Err(Error::BadRequest("say why: it's on every revoked token".into()));
+    }
+    if user.is_empty() || user.len() > 64 || !user.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+        return Err(Error::BadRequest("user is a person's id (usr_…)".into()));
+    }
+    let by = actor(&ext);
+    let (u, w) = (user.clone(), why.clone());
+    let out = blocking(a.clone(), move |a| a.store.revoke_person(&u, &w)).await?;
+    let route = format!("/v1/access/people/{user}/revoke");
+    for g in &out.revoked {
+        a.ended_cards(g);
+        a.audit_revoked(g, &route, &by, &why);
+    }
+    let mut ended = json!({ "tokens": out.tokens, "connections": out.connections, "machine_clients": out.machine_clients, "approvals": out.approvals });
+    let mut failed = Vec::new();
+    for name in a.person_hook_names() {
+        if name == "sessions" && !b.sessions {
+            continue;
+        }
+        let Some(run) = a.person_hook(name, &user, &by) else { continue };
+        match run.await {
+            Ok(n) => ended[name] = json!(n),
+            Err(e) => {
+                tracing::warn!(user = %user, hook = name, error = %e, "cutting a person off");
+                failed.push(name);
+            }
+        }
+    }
+    if !failed.is_empty() {
+        let n = out.revoked.len();
+        return Err(Error::Code(502, "incomplete", format!("{n} of their tokens and connections were revoked, but ending their {} failed: call again (nothing is revoked twice)", failed.join(" and ").replace('_', " "))));
+    }
+    Ok(Json(json!({ "user": user, "ended": ended, "revoked": out.revoked })))
 }
 
 /// Take back what an approval allowed a token for a while. The operator decides approvals, so
@@ -1976,16 +2097,11 @@ pub fn audit_csv(events: &[crate::store::AuditEvent], names: &std::collections::
 }
 
 async fn clients(State(a): S, ext: Extensions) -> crate::Result<Json<Value>> {
-    // Clients with a live connection, from the grants that name them (a user's own).
-    let who = who(&a, &ext)?;
-    let grants = blocking(a, |a| a.store.list()).await?;
-    let mut seen = std::collections::BTreeMap::new();
-    for g in grants.into_iter().filter(|g| g.revoked_at.is_none() && visible(&who, g)) {
-        if let Some(c) = g.client {
-            seen.entry(c.id.clone()).or_insert(c);
-        }
-    }
-    Ok(Json(json!(seen.into_values().collect::<Vec<_>>())))
+    // Clients with a live connection, from the grants that name them (a user's own): one row per
+    // client, read as such, never every grant.
+    let mine = who(&a, &ext)?.mine().map(str::to_string);
+    let clients = blocking(a, move |a| a.store.connected_clients(mine.as_deref())).await?;
+    Ok(Json(json!(clients)))
 }
 
 /// A client: registered here, or (an https URL) known by its metadata document. A token sees only

@@ -126,9 +126,10 @@ impl roll_accounts::audit::Audit for AccessAudit {
     }
 
     fn tokens(&self, user: &str) -> Vec<serde_json::Value> {
-        let Ok(all) = self.0.store.list() else { return Vec::new() };
-        all.into_iter()
-            .filter(|g| g.user.as_deref() == Some(user))
+        // Their own, whole (their export is all of their data): one indexed read of theirs.
+        let Ok(theirs) = self.0.store.grants_of_user(user) else { return Vec::new() };
+        theirs
+            .into_iter()
             .map(|g| {
                 serde_json::json!({
                     "id": g.id, "name": g.name, "kind": g.kind, "rules": g.rules, "client": g.client.map(|c| c.name),

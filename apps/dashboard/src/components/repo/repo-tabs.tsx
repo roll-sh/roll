@@ -1,4 +1,4 @@
-import { CircleDot, Code2, GitCommitHorizontal, GitPullRequest, ListOrdered, Search, Settings, type LucideIcon } from "lucide-react";
+import { CircleDot, CirclePlay, Code2, GitCommitHorizontal, GitPullRequest, ListOrdered, Search, Settings, type LucideIcon } from "lucide-react";
 import { useLocation } from "@tanstack/react-router";
 import { Link } from "@/components/link";
 import type { Repo } from "@/lib/code-api";
@@ -29,6 +29,7 @@ export function repoTabs(repo: Repo, writer: boolean): Tab[] {
     { label: "Work", icon: CircleDot, href: `${base}/work`, count: repo.stats.open_work, match: under("work") },
   ];
   if (repo.land_policy !== "post_merge") tabs.push({ label: "Queue", icon: ListOrdered, href: `${base}/queue`, count: repo.stats.queue_depth, busy: true, match: under("queue") });
+  tabs.push({ label: "CI", icon: CirclePlay, href: `${base}/ci`, match: under("ci") });
   tabs.push({ label: "Search", icon: Search, href: `${base}/search`, match: under("search") });
   if (writer) tabs.push({ label: "Settings", icon: Settings, href: `${base}/settings`, match: under("settings") });
   return tabs;
