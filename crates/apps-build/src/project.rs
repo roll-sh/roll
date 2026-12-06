@@ -513,14 +513,26 @@ pub fn compose_to_toml(text: &str) -> Result<(String, Vec<String>), ProjectError
             _ => Vec::new(),
         };
         // A link sets its own URL: the Compose one (`postgres://…@db:5432`) names a container
-        // that won't exist, and a service's variables would win over the link's.
-        let (vars, dropped_vars): (Vec<_>, Vec<_>) = vars.into_iter().partition(|(var, value)| {
-            !linked.iter().any(|(host, (_, kind))| {
-                var == sets(kind) || value.contains(&format!("@{host}:")) || value.contains(&format!("//{host}:")) || value.contains(&format!("@{host}/")) || value.contains(&format!("//{host}/"))
-            })
-        });
+        // that won't exist, and a service's variables would win over the link's. One of the app's
+        // own names for it (`MONGO_URL`, `MONGODB_URI`) is kept as a reference to the link's.
+        let (mut kept, mut dropped_vars, mut renamed) = (Vec::new(), Vec::new(), Vec::new());
+        for (var, value) in vars {
+            let to = |host: &str| value.contains(&format!("@{host}:")) || value.contains(&format!("//{host}:")) || value.contains(&format!("@{host}/")) || value.contains(&format!("//{host}/"));
+            match linked.iter().find(|(host, (_, kind))| var == sets(kind) || to(host)) {
+                Some((_, (_, kind))) if var == sets(kind) => dropped_vars.push(var),
+                Some((_, (n, kind))) => {
+                    renamed.push(format!("{var} = ${{{{ {} }}}} (the link to {n} sets it)", sets(kind)));
+                    kept.push((var, format!("${{{{ {} }}}}", sets(kind))));
+                }
+                None => kept.push((var, value)),
+            }
+        }
+        let vars = kept;
         if !dropped_vars.is_empty() {
-            notes.push(format!("{k}: {} left out: the link sets the database's URL", dropped_vars.iter().map(|(v, _)| v.as_str()).collect::<Vec<_>>().join(", ")));
+            notes.push(format!("{k}: {} left out: the link sets the database's URL", dropped_vars.join(", ")));
+        }
+        if !renamed.is_empty() {
+            notes.push(format!("{k}: the database's URL kept under the app's own name: {}", renamed.join(", ")));
         }
         if !vars.is_empty() {
             out.push_str(&format!("[apps.{name}.variables]\n"));
@@ -585,9 +597,11 @@ mod tests {
         assert!(!web.variables.contains_key("DATABASE_URL") && notes.iter().any(|n| n.contains("DATABASE_URL left out")), "the link sets it: {notes:?}");
         assert!(compose_to_toml("services:\n  web_1:\n    image: a\n  web-1:\n    image: b\n").is_err(), "two services, one name");
         // A MongoDB container is the mongodb template's service, linked; its URL is the link's.
-        let (text, _) = compose_to_toml("services:\n  api:\n    image: payload:3\n    environment:\n      MONGO_URL: mongodb://root:pw@mongo:27017/app\n    depends_on: [mongo]\n  mongo:\n    image: mongo:8\n").unwrap();
+        // The app's own name for its URL stays, pointing at the link's, and the note says so.
+        let (text, notes) = compose_to_toml("services:\n  api:\n    image: payload:3\n    environment:\n      MONGO_URL: mongodb://root:pw@mongo:27017/app\n    depends_on: [mongo]\n  mongo:\n    image: mongo:8\n").unwrap();
         let f = parse_project(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
-        assert_eq!((f.apps["mongo"].template.as_deref(), f.apps["api"].links.as_slice(), f.apps["api"].variables.contains_key("MONGO_URL")), (Some("mongodb"), &["mongo".to_string()][..], false), "{text}");
+        assert_eq!((f.apps["mongo"].template.as_deref(), f.apps["api"].links.as_slice(), f.apps["api"].variables["MONGO_URL"].value()), (Some("mongodb"), &["mongo".to_string()][..], Some("${{ MONGODB_URL }}")), "{text}");
+        assert!(notes.iter().any(|n| n.contains("MONGO_URL = ${{ MONGODB_URL }}")), "{notes:?}");
         // A build's Dockerfile and stage are carried.
         let (text, _) = compose_to_toml("services:\n  api:\n    build:\n      context: ./api\n      dockerfile: Dockerfile.prod\n      target: runtime\n").unwrap();
         let b = parse_project(&text).unwrap_or_else(|e| panic!("{e}\n{text}")).apps["api"].build.clone().unwrap_or_default();

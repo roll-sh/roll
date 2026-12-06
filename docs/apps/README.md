@@ -6951,14 +6951,18 @@ change it in MongoDB first (`db.getSiblingDB("admin").changeUserPassword("root",
 redeploy the apps that link it.
 
 **Backups and restore.** The volume is backed up daily, the newest seven kept ("Volume backups").
-Before each backup, roll runs `mongodump --archive` of every database in the running instance into
-`/data/db/roll-dump.archive`, so each backup holds both the files and a consistent dump. The
-password goes to mongodump's prompt through a pipe from the instance's environment (the shell's
-own `printf`), never a command line. The environment's log says whether the dump worked.
+Before each backup, roll runs `mongodump --gzip --archive` of every database in the running
+instance into `/data/db/roll-dump.archive.gz`, so each backup holds both the files and a consistent
+dump. It's in mongod's data directory because that directory is the volume the backup copies. It
+runs only when the volume has as much free space as the database's files take, else the
+environment's log says "no room for the dump" and the backup keeps the files and the last good
+dump; a failed dump leaves no partial file. The password goes to mongodump's prompt through a pipe
+from the instance's environment (the shell's own `printf`), never a command line. The
+environment's log says whether the dump worked.
 
 `roll apps backups -s db --restore <id>` puts the files back, and mongod starts on them as after a
 crash. If a collection reads wrong, load the dump from `roll apps shell -s db`:
-`printf '%s\n' "$MONGO_INITDB_ROOT_PASSWORD" | mongorestore -u root --authenticationDatabase admin --drop --archive=/data/db/roll-dump.archive`.
+`printf '%s\n' "$MONGO_INITDB_ROOT_PASSWORD" | mongorestore -u root --authenticationDatabase admin --drop --gzip --archive=/data/db/roll-dump.archive.gz`.
 
 **Limits:** MySQL's ("MySQL"): one instance with no replica set (so no change streams or
 transactions across documents), no point-in-time recovery, upgrades and users the app's, and one
