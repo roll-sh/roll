@@ -161,6 +161,14 @@ export interface AgentSees {
   live: boolean;
 }
 
+/** What cutting a person off ended (`POST /v1/access/people/{user}/revoke`). `sessions` and
+ *  `upstream_sign_ins` are there when this server ended them. */
+export interface PersonRevoked {
+  user: string;
+  ended: { tokens: number; connections: number; machine_clients: number; approvals: number; sessions?: number; upstream_sign_ins?: number };
+  revoked: Grant[];
+}
+
 export interface Grant {
   id: string;
   name: string;
@@ -1358,6 +1366,12 @@ export const accessApi = {
   removeEnterpriseApp: (id: string) => call<{ revoked: number }>("DELETE", `/v1/access/enterprise/apps/${encodeURIComponent(id)}`),
   catalog: () => call<Catalog>("GET", "/v1/access/catalog"),
   tokens: () => call<Grant[]>("GET", "/v1/access/tokens"),
+  /** One person's tokens, connections and machine clients (revoked ones too), for People. */
+  tokensOf: (user: string) => call<Grant[]>("GET", `/v1/access/tokens?user=${encodeURIComponent(user)}`),
+  /** Cut a person off at once (an admin's): every token, connection and machine client of theirs
+   *  revoked, their pending approvals closed, their sessions ended (unless `sessions: false`) and
+   *  their sign-ins to upstream MCP servers. Safe to call again. */
+  revokePerson: (user: string, why: string, sessions = true) => call<PersonRevoked>("POST", `/v1/access/people/${encodeURIComponent(user)}/revoke`, { why, sessions }),
   /** A step-up's proposal, the signed-in person's own (an error for anyone else's). */
   stepUp: (id: string) => call<StepUp>("GET", `/v1/access/oauth/step-ups/${encodeURIComponent(id)}`),
   /** The latest workload tokens (they're not in `tokens`). */

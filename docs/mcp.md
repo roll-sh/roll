@@ -3228,7 +3228,7 @@ previews are listed once those products are on.
 | `access_send_feedback` | Tell roll's operator what got in the way (what it was doing, what happened, what it expected): kept on the alert feed as `agent_feedback`, withheld in lockdown, 20 an hour per token. Changes nothing. | `POST /v1/access/feedback` |
 | `access_checkup` | The live tokens that need attention (everything, never expires, unused, narrower, roams), most serious first, each with its fix, and `computed_at`: when the hourly scan worked out the narrower ones. A person's are their own. | `GET /v1/access/checkup` |
 | `access_who_can` | Who can do one action on one resource: every token, connection, machine client, enterprise app, workload, person (by project role), admin and the operator, allow or ask, with the rule or role that gives it (names only; admin, a person sees their own). | `GET /v1/access/reach` |
-| `access_list_tokens` | Tokens and OAuth connections you may see (rules, expiry, last use; never a secret). | `GET /v1/access/tokens` |
+| `access_list_tokens` | Tokens and OAuth connections you may see (rules, expiry, last use; never a secret); `user` for one person's. | `GET /v1/access/tokens` |
 | `access_get_token` | One token. | `GET /v1/access/tokens/{id}` |
 | `access_tighten_token` | A token's rules narrowed to what it used (a proposal; applying it is the operator's). | `GET /v1/access/tokens/{id}/tighten` |
 | `access_suspend_token` | Suspend a token now, everything kept: refused with 401 `suspended` until a person resumes it ([permissions](permissions.md#suspending-a-grant)). Admin on access over a token it covers, or one its person owns or sponsors. | `POST /v1/access/tokens/{id}/suspend` |
