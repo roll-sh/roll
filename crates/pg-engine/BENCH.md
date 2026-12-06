@@ -3430,8 +3430,8 @@ within 0.2%.
 
 HANDOFF "Where the LIMIT statements' time goes, stacked no-op casts dropped at planning, a window's Sort holds
 PostgreSQL's tuple" has what changed. Plain dist builds (`tools/dist.sh`): **n13** = cand/a361-12's code
-(`97498cb219`), **n14** = cand/a361-13's code on it (`117b606cbf`); **b12** = origin before cand/a361-12
-(`9448fc735c`). PostgreSQL 18.6 is `a361-pg` with the same tables and statistics.
+(`97498cb219`), **n14** = cand/a361-13's code on it (`117b606cbf`, the commit before its rebase onto origin
+`1303d649ef`); **b12** = origin before cand/a361-12 (`9448fc735c`). PostgreSQL 18.6 is `a361-pg` with the same tables and statistics.
 
 ### User instructions a statement (M; `pinstr.sh`: `perf stat -e instructions:u` of the server over 10 or 40 runs after a warm-up pass)
 

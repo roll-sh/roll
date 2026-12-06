@@ -26001,7 +26001,10 @@ n14 = this): TPC-H's 22 with equal hashes in every pass, the sum -0.03%, no quer
 22 plans with costs unchanged; point select level by instructions (four pairs, none under the foreign-load
 limit: means 38,008 -> 37,581 a read); the planning statements level. `crash-binary` on n14: ok (seed
 2516418185, 7 rounds of kills, 84 s). The probes of the sections before on n14 (the 104 EXPLAINs of the join
-search, `fo1`-`fo8`, the grouping probes): as on n13.
+search, `fo1`-`fo8`, the grouping probes): as on n13. All of that on the change as it stood on cand/a361-12
+(`117b606cbf`); the commit here is that one rebased onto origin `1303d649ef` (no conflict; agent 362's sort
+changes of that day are in the same functions of `nodes.rs` and `extsort.rs`): on it the build and the whole
+golden suite again, nothing else.
 
 **Left.**
 
