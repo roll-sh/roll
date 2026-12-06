@@ -213,6 +213,93 @@ impl Planner<'_, '_> {
                 }
             }
         }
+        // A window function the projection above doesn't read isn't computed either
+        // (remove_unused_subquery_outputs makes that output of the subquery a NULL), and a
+        // window left without functions is not active: no WindowAgg, and no Sort for it. The
+        // rows then come as the windows' input gives them, as PostgreSQL's.
+        let mut scan_of: Option<Arc<(String, Vec<String>)>> = None;
+        if let Plan::Project { input, exprs } = p
+            && let Plan::Window { input: wi, calls } = &**input
+        {
+            let nin = crate::sql::binder::plan_width(wi);
+            let mut read = vec![false; nin + calls.len()];
+            for (i, e) in exprs.iter().enumerate() {
+                if !unused(i) || !matches!(e, Expr::Col(..)) {
+                    mark(&mut read, e);
+                }
+            }
+            // (A volatile argument keeps the function: contain_volatile_functions over the
+            // output. The window's own keys are no part of it.)
+            let runs = |c: &crate::sql::plan::WindowCall| {
+                c.args.iter().any(volatile)
+                    || matches!(&c.func, crate::sql::plan::WinFunc::Agg(a) if a.args.iter().chain(&a.filter).any(volatile))
+            };
+            let gone: Vec<usize> = (0..calls.len()).filter(|&k| !read[nin + k] && !runs(&calls[k])).collect();
+            if !gone.is_empty() {
+                let all = gone.len() == calls.len();
+                let below = wi.clone();
+                // (The subquery whose top this projection was: its scan stays, a subquery
+                // planned apart now, `Plan::Barrier`. Not one reading a value of the query
+                // above: its expressions count their levels as part of that query's.)
+                let sub = calls
+                    .first()
+                    .filter(|c| all && c.sub_top)
+                    .and_then(|c| c.subquery.clone())
+                    .filter(|info| info.1.len() == exprs.len());
+                for e in exprs.iter_mut() {
+                    // (An unread column of a dropped function: NULL.)
+                    if let Expr::Col(i, t) = e
+                        && *i >= nin
+                        && gone.contains(&(*i - nin))
+                    {
+                        *e = Expr::Const(Value::Null, t.clone());
+                        continue;
+                    }
+                    *e = std::mem::replace(e, Expr::Const(Value::Null, DataType::Unknown))
+                        .transform(&mut |x| {
+                            Ok(match x {
+                                Expr::Col(i, t) if i >= nin => {
+                                    let before = gone.iter().filter(|&&k| nin + k < i).count();
+                                    Expr::Col(i - before, t)
+                                }
+                                x => x,
+                            })
+                        })
+                        .unwrap();
+                }
+                if all {
+                    *input = below;
+                    scan_of = sub;
+                } else {
+                    let Plan::Window { calls, .. } = take(input) else { unreachable!() };
+                    // (The windows' input target stays with their first call.)
+                    let target = calls.first().and_then(|c| c.input_target.clone());
+                    for &k in gone.iter().rev() {
+                        calls.remove(k);
+                    }
+                    if let Some(c) = calls.first_mut()
+                        && c.input_target.is_none()
+                    {
+                        c.input_target = target;
+                    }
+                }
+            }
+        }
+        if let Some(info) = scan_of
+            && !crate::exec::reads_enclosing(p, 0)
+        {
+            let level = std::mem::replace(p, Plan::One);
+            *p = Plan::Barrier {
+                input: Arc::new(level),
+                alias: info.0.clone(),
+                cols: info.1.clone(),
+                secure: false,
+                sorted: None,
+                path: None,
+                rti: Default::default(),
+                copies: Vec::new(),
+            };
+        }
         let mut needs = child_needs(p, needed);
         // DISTINCT ON: its keys (the sort below has them too) and what's read.
         if let Plan::Distinct { input, on: Some(on), .. } = &*p {
