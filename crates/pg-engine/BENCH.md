@@ -4934,6 +4934,67 @@ reordered heap through a sequential scan.
 
 `tools/crash-binary.py` on n3 (seed 1, 7 rounds): ok.
 
+## Updated rows land where PostgreSQL puts them (2026-12-06, agent 352)
+
+HANDOFF "Updated rows land where PostgreSQL puts them: the unique check prunes the old versions' pages" explains
+these numbers. They come from plain dist builds (`tools/dist.sh`):
+
+- **b85** = origin's `b05c13f48`.
+- **n85** = the change on it (`2e2366dba`, the candidate's code).
+
+User instructions; sums and hashes equal in every run.
+
+### TPC-B-like write side (337's `split.sh`, 160,000 warmed, 32 clients, lane A)
+
+User instructions a transaction, all threads (connection threads / flush thread in brackets):
+
+| window | b85 | n85 | PostgreSQL 18.6 |
+|---|---|---|---|
+| 160,000 | 301,357 (277,509 / 19,098), 301,574 (269,032 / 25,117) | 307,892 (280,060 / 21,275), 305,628 (276,915 / 22,302) | 337,810 |
+| 480,000 | 336,159 (287,262 / 35,865), 334,895 (286,358 / 35,293) | 335,411 (286,179 / 37,720), 341,081 (289,966 / 37,396) | 343,381, 337,589, 338,047 |
+
+The hot tables' heap pages at the end (`pg_relation_size`):
+
+| window | table | b85 | n85 | PostgreSQL 18.6 |
+|---|---|---|---|---|
+| 160,000 | pgbench_branches | 2, 5 | 34, 12 | 15 |
+| 160,000 | pgbench_tellers | 19, 21 | 53, 30 | 29 |
+| 480,000 | pgbench_branches | 47, 7 | 24, 36 | 75, 15, 18 |
+| 480,000 | pgbench_tellers | 56, 25 | 57, 27 | 67, 22, 34 |
+
+- **What changed.** The model now prunes these tables' pages where PostgreSQL does (a non-HOT update's unique
+  check), not more. They bloat as 18.6's do: over 480,000 transactions n85 is inside 18.6's own range, where b85's
+  branches ended below it (7 pages).
+- **The cost.** Over 480,000 transactions it is +0.8% a transaction (n85's two runs differ by 1.7% themselves).
+  Over 160,000 it is +1.6%: b85 had kept the tables small for longer.
+- **Roll against 18.6.** 338.2k against 339.7k a transaction on average: roll's lead is now inside the noise.
+
+**Plans at the end state** (EXPLAIN of each table's update after each 480,000 run):
+
+- tellers: an Index Scan on every run of both engines.
+- branches: 18.6 an Index Scan at 75 / 15 / 18 pages; n85 an Index Scan at 24 pages and a Bitmap Heap Scan at 36; b85
+  a Seq Scan at 7 pages.
+- The same state built on both engines (a 32-row branches-like table of 45 pages: filled, deleted down,
+  `VACUUM (TRUNCATE false)`) prints identically: the Bitmap Heap Scan (8.29) over the Index Scan (9.28).
+
+**The next TPC-B lever.** With the lead inside the noise, the two largest shares are:
+
+- **The connection threads' per-statement work, ~286k of ~336k.** The warm point select's profile ("Point
+  selects in l0probe") has `pgstat::report` 2.8%, `Session::run_query` 2.2%, `TxnState`'s drop 1.7%, `finish_txn`
+  1.6%, `message_loop` 1.6% and `dispatch` 1.5%, outside storage. TPC-B's five statements a transaction pay that
+  five times.
+- **The flush thread, 35-38k a transaction.** The size model's estimate records are ~63% of the memtable bytes an
+  UPDATE adds (agent 290, `estkeep`). The L0 merge's second merge doesn't apply at scale 32 (parked, HANDOFF).
+
+### The rest (B / N / N / B)
+
+- **TPC-H SF1, the 22** (lane C): 65.871 -> 65.863 G (-0.01%). Hashes equal; every query within 0.2%.
+- **The bulk script:** 63.862 -> 63.904 G (+0.07%). `create_index` +1.2%, in its spread; ctids and checks equal.
+- **`tools/bench/l0probe.sh`** (lane B): point +0.01 / -0.02 / +0.01%; range100 -0.03 / -0.02 / +0.04%; range1k
+  -0.02 / -0.01 / -0.00% (none / `l0_30` / `l0mem`).
+- **`tools/bench/lsm-states.sh oltp`** (a / b): point +0.42 / -1.08%, point_simple -0.99 / -0.06%, range100 +0.02 /
+  +0.12%, range1k +0.01 / -0.04%. Hashes equal.
+
 ## Point selects: ScanNode back at its size (2026-12-05, agent 352)
 
 HANDOFF "Point selects: ScanNode back at its size" explains these numbers. They come from plain dist builds
