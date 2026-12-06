@@ -6,7 +6,6 @@ import { signOut } from "@/lib/accounts-session";
 import { appHref } from "@/lib/app-path";
 import { getToken, setToken } from "@/lib/code-token";
 import type { Org } from "@/lib/orgs-api";
-import { yourOrgs } from "@/lib/orgs-seam";
 import { useViewer, type Viewer } from "@/lib/viewer";
 import { useDismiss, walkArrows } from "../ui";
 import { Monogram } from "./avatar";
@@ -55,7 +54,9 @@ function AvatarMenu({ viewer }: { viewer: Extract<Viewer, { status: "signed_in" 
   useDismiss(open, useCallback(() => setOpen(false), []), ref, trigger);
   const { user, handle } = viewer;
   useEffect(() => {
-    if (open && orgs === null) yourOrgs(viewer).then(setOrgs, () => setOrgs([]));
+    // The orgs (and what reads them) load when the menu first opens, not with every page.
+    if (open && orgs === null)
+      import("@/lib/orgs-seam").then((m) => m.yourOrgs(viewer)).then(setOrgs, () => setOrgs([]));
   }, [open, orgs, viewer]);
 
   const name = user?.name || handle || "Operator";
