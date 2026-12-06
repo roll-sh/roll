@@ -344,6 +344,38 @@ CREATE TABLE IF NOT EXISTS hooks (
     maker TEXT
 );
 
+-- A project's flows (docs/previews.md, Flows): steps
+-- derived from a team member's session replay (`recorded`, what an edit is held to; `steps`, as
+-- edited), replayed in every screenshot run. `source`: the preview and session or note it came
+-- from; `version`: raised by each change; `last_run`: its latest run's checkpoints.
+CREATE TABLE IF NOT EXISTS flows (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    page TEXT NOT NULL,
+    steps TEXT NOT NULL,
+    recorded TEXT NOT NULL,
+    source TEXT NOT NULL,
+    by TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    changed_by TEXT,
+    changed_at INTEGER,
+    version INTEGER NOT NULL,
+    last_run TEXT,
+    UNIQUE (project_id, name)
+);
+-- Every make, change and delete of a project's flows: who, when, which version.
+CREATE TABLE IF NOT EXISTS flow_log (
+    project_id TEXT NOT NULL,
+    flow_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    what TEXT NOT NULL,
+    by TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    version INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS flow_log_project ON flow_log (project_id, at);
+
 CREATE TABLE IF NOT EXISTS project_domains (
     project_id TEXT PRIMARY KEY,
     base TEXT NOT NULL UNIQUE,
@@ -714,6 +746,36 @@ pub struct Hook {
 }
 
 /// A hook's columns, as [`hook_row`] reads them.
+const FLOW_COLUMNS: &str = "id, name, page, steps, recorded, source, by, at, changed_by, changed_at, version, last_run";
+
+fn json_of<T: serde::Serialize + ?Sized>(v: &T) -> Result<String> {
+    serde_json::to_string(v).map_err(|e| Error::Internal(e.to_string()))
+}
+
+fn flow_row(r: &code_sql::Row<'_>) -> code_sql::Result<crate::flows::Flow> {
+    fn read<T: serde::de::DeserializeOwned>(s: String) -> code_sql::Result<T> {
+        serde_json::from_str(&s).map_err(|e| code_sql::Error::Conversion(e.to_string()))
+    }
+    let json = |i: usize| -> code_sql::Result<String> { r.get(i) };
+    let steps: Vec<crate::flows::FlowStep> = read(json(3)?)?;
+    let to_give = steps.iter().filter(|s| matches!(s, crate::flows::FlowStep::Type(_, None))).count();
+    Ok(crate::flows::Flow {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        page: r.get(2)?,
+        steps,
+        recorded: read(json(4)?)?,
+        from: read(json(5)?)?,
+        by: r.get(6)?,
+        at: r.get(7)?,
+        changed_by: r.get(8)?,
+        changed_at: r.get(9)?,
+        version: r.get(10)?,
+        to_give,
+        last_run: r.get::<_, Option<String>>(11)?.and_then(|s| serde_json::from_str(&s).ok()),
+    })
+}
+
 const HOOK_COLUMNS: &str = "id, project_id, name, branches, created_at, fired_at, created_by, maker";
 
 fn hook_row(r: &code_sql::Row<'_>) -> code_sql::Result<Hook> {
@@ -1824,6 +1886,8 @@ impl Store {
             c.execute("DELETE FROM settings WHERE project_id = ?", [project])?;
             c.execute("DELETE FROM bypass WHERE project_id = ?", [project])?;
             c.execute("DELETE FROM hooks WHERE project_id = ?", [project])?;
+            c.execute("DELETE FROM flows WHERE project_id = ?", [project])?;
+            c.execute("DELETE FROM flow_log WHERE project_id = ?", [project])?;
             c.execute("DELETE FROM project_domains WHERE project_id = ?", [project])?;
             c.execute("DELETE FROM git_skips WHERE project_id = ?", [project])?;
             c.execute("DELETE FROM budget_alerts WHERE project_id = ?", [project])?;
@@ -3825,6 +3889,92 @@ impl Store {
             c.execute("DELETE FROM bypass WHERE project_id = ?", [project])?;
             Ok::<_, Error>(())
         })
+    }
+
+    // ── flows: a project's recorded sessions replayed as regression tests ──
+
+    /// A new flow in `project`: 409 for a name it has, or past [`crate::flows::MAX_FLOWS`].
+    pub fn create_flow(&self, project: &str, name: &str, page: &str, steps: &[crate::flows::FlowStep], from: &crate::flows::FlowFrom, by: &str) -> Result<crate::flows::Flow> {
+        let (id, now) = (format!("pvf_{}", crate::new_id()), self.now_ms()?);
+        let (steps_json, source) = (json_of(&steps)?, json_of(from)?);
+        self.db.write(|c| {
+            let n: i64 = c.query_row("SELECT COUNT(*) FROM flows WHERE project_id = ?", [project], |r| r.get(0))?;
+            if n as usize >= crate::flows::MAX_FLOWS {
+                return Err(Error::Conflict(format!("the project has {} flows: delete one first", crate::flows::MAX_FLOWS)));
+            }
+            if c.query_row("SELECT 1 FROM flows WHERE project_id = ? AND name = ?", [project, name], |r| r.get::<_, i64>(0)).optional()?.is_some() {
+                return Err(Error::Conflict(format!("the project has a flow named {name}")));
+            }
+            c.execute(
+                "INSERT INTO flows (id, project_id, name, page, steps, recorded, source, by, at, version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)",
+                params![id, project, name, page, steps_json, steps_json, source, by, now],
+            )?;
+            c.execute("INSERT INTO flow_log (project_id, flow_id, name, what, by, at, version) VALUES (?, ?, ?, 'made', ?, ?, 1)", params![project, id, name, by, now])?;
+            Ok(())
+        })?;
+        self.flow(project, &id)?.ok_or_else(|| Error::Internal("a flow just made is gone".into()))
+    }
+
+    /// `project`'s flows, by name.
+    pub fn flows(&self, project: &str) -> Result<Vec<crate::flows::Flow>> {
+        Ok(self.db.read(|c| c.query(&format!("SELECT {FLOW_COLUMNS} FROM flows WHERE project_id = ? ORDER BY name"), [project], flow_row))?)
+    }
+
+    pub fn flow(&self, project: &str, id: &str) -> Result<Option<crate::flows::Flow>> {
+        Ok(self.db.read(|c| c.query_row(&format!("SELECT {FLOW_COLUMNS} FROM flows WHERE project_id = ? AND id = ?"), [project, id], flow_row).optional())?)
+    }
+
+    /// A flow renamed or given new steps (checked by the caller), its version raised: 404 for one
+    /// the project hasn't, 409 when `version` isn't its own or the name is another's.
+    pub fn update_flow(&self, project: &str, id: &str, name: Option<&str>, steps: Option<&[crate::flows::FlowStep]>, version: Option<i64>, by: &str) -> Result<crate::flows::Flow> {
+        let now = self.now_ms()?;
+        let steps = steps.map(json_of).transpose()?;
+        self.db.write(|c| {
+            let Some((old_name, at)) = c.query_row("SELECT name, version FROM flows WHERE project_id = ? AND id = ?", [project, id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))).optional()? else {
+                return Err(Error::NotFound("no such flow".into()));
+            };
+            if version.is_some_and(|v| v != at) {
+                return Err(Error::Conflict(format!("the flow changed since (version {at}): read it again")));
+            }
+            let name = name.unwrap_or(&old_name);
+            if name != old_name && c.query_row("SELECT 1 FROM flows WHERE project_id = ? AND name = ?", [project, name], |r| r.get::<_, i64>(0)).optional()?.is_some() {
+                return Err(Error::Conflict(format!("the project has a flow named {name}")));
+            }
+            c.execute(
+                "UPDATE flows SET name = ?, steps = COALESCE(?, steps), changed_by = ?, changed_at = ?, version = ? WHERE project_id = ? AND id = ?",
+                params![name, steps, by, now, at + 1, project, id],
+            )?;
+            c.execute("INSERT INTO flow_log (project_id, flow_id, name, what, by, at, version) VALUES (?, ?, ?, 'changed', ?, ?, ?)", params![project, id, name, by, now, at + 1])?;
+            Ok(())
+        })?;
+        self.flow(project, id)?.ok_or_else(|| Error::NotFound("no such flow".into()))
+    }
+
+    pub fn delete_flow(&self, project: &str, id: &str, by: &str) -> Result<()> {
+        let now = self.now_ms()?;
+        self.db.write(|c| {
+            let Some((name, version)) = c.query_row("SELECT name, version FROM flows WHERE project_id = ? AND id = ?", [project, id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))).optional()? else {
+                return Err(Error::NotFound("no such flow".into()));
+            };
+            c.execute("DELETE FROM flows WHERE project_id = ? AND id = ?", [project, id])?;
+            c.execute("INSERT INTO flow_log (project_id, flow_id, name, what, by, at, version) VALUES (?, ?, ?, 'deleted', ?, ?, ?)", params![project, id, name, by, now, version])?;
+            Ok(())
+        })
+    }
+
+    /// The latest makes, changes and deletes of `project`'s flows, newest first.
+    pub fn flow_log(&self, project: &str) -> Result<Vec<crate::flows::FlowLog>> {
+        Ok(self.db.read(|c| {
+            c.query("SELECT flow_id, name, what, by, at, version FROM flow_log WHERE project_id = ? ORDER BY at DESC, version DESC LIMIT 50", [project], |r| {
+                Ok(crate::flows::FlowLog { flow: r.get(0)?, name: r.get(1)?, what: r.get(2)?, by: r.get(3)?, at: r.get(4)?, version: r.get(5)? })
+            })
+        })?)
+    }
+
+    /// A flow's latest run, by its name (one deleted meanwhile records nothing).
+    pub fn set_flow_run(&self, project: &str, name: &str, run: &crate::flows::LastRun) -> Result<()> {
+        let json = json_of(run)?;
+        self.db.write(|c| Ok::<_, Error>(c.execute("UPDATE flows SET last_run = ? WHERE project_id = ? AND name = ?", params![json, project, name]).map(drop)?))
     }
 
     // ── deploy hooks: a secret URL that rebuilds a project's previews of some branches ──

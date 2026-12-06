@@ -1096,7 +1096,7 @@ impl Engine {
 
     /// A note's kept recording (its JSON, its page's service, whose it is): only while the note
     /// is one of the preview's and nobody resolved it (one whose note is gone is dropped here).
-    async fn kept_recording(&self, id: &str, note: &str) -> Result<(String, String, String)> {
+    pub(super) async fn kept_recording(&self, id: &str, note: &str) -> Result<(String, String, String)> {
         let r = self.store.row(id)?;
         let none = || Error::NotFound("that note has no session replay".into());
         let notes = self.notes_on(&r).await?;

@@ -12,6 +12,10 @@
 // is never read at all, not for its length. No <script> or <noscript>, no event handler, no
 // javascript: URL, and none of roll's own toolbar (`skip`, its host element).
 //
+// A click, typing into a field and Enter, Escape or Tab name their element by a stable selector
+// (`selectorOf`) so a flow can do the same again (docs/previews.md, "Flows"): which field was
+// typed into, never what.
+//
 // Styles go in the recording itself, so a replay needs nothing from the preview (asleep, deleted,
 // private) and loads no stylesheet or font: every stylesheet is its rules as text (another host's
 // fetched where it allows it), with its imports in place, its relative URLs made whole, and its
@@ -651,15 +655,75 @@
   };
   const onMove = every(80, (x, y) => push({ k: "move", t: now(), x, y }));
   const onPointer = (e) => { const [x, y] = offset(e.view); onMove(Math.round(e.clientX + x), Math.round(e.clientY + y)); };
-  const onClick = (e) => { if (mine(e)) return; const [x, y] = offset(e.view); push({ k: "click", t: now(), x: Math.round(e.clientX + x), y: Math.round(e.clientY + y) }); };
+  // An element named the way a flow finds it again (docs/previews.md, "Flows"), in the grammar
+  // roll keeps (`recording::selector_ok`): `#id` or `[data-testid="…"]` (`[data-test="…"]`) or
+  // `tag[name="…"]` when it's the document's only one, else `tag:nth-of-type(n)` steps from the
+  // nearest ancestor named so (or `html`), 8 at most. Only the page's own document's elements,
+  // never a shadow root's or a frame's, never roll's toolbar; `null` when it can't be named.
+  const IDENT = /^[A-Za-z][A-Za-z0-9_-]{0,79}$/, QUOTED = /^[ -~]{1,80}$/;
+  const only = (sel) => { try { return document.querySelectorAll(sel).length === 1; } catch { return false; } };
+  const ownName = (el) => {
+    const tag = el.localName;
+    if (!/^[a-z][a-z0-9-]{0,39}$/.test(tag)) return null;
+    const id = el.getAttribute("id");
+    if (id && IDENT.test(id) && only(`#${id}`)) return `#${id}`;
+    for (const a of ["data-testid", "data-test"]) {
+      const v = el.getAttribute(a);
+      if (v && QUOTED.test(v) && !/["\\]| > /.test(v) && only(`[${a}="${v}"]`)) return `[${a}="${v}"]`;
+    }
+    const n = el.getAttribute("name");
+    if (n && QUOTED.test(n) && !/["\\]| > /.test(n) && only(`${tag}[name="${n}"]`)) return `${tag}[name="${n}"]`;
+    return null;
+  };
+  const selectorOf = (target) => {
+    let el = target && target.nodeType === 3 ? target.parentElement : target;
+    if (!el || el.nodeType !== 1 || el.ownerDocument !== document || el.getRootNode() !== document || out(el)) return null;
+    // What was clicked: its control, not a span inside it.
+    const control = el.closest("a[href],button,label,input,select,textarea,summary,[role=button],[role=link],[role=tab],[role=menuitem]");
+    if (control) el = control;
+    const steps = [];
+    for (let e = el; e; e = e.parentElement) {
+      const own = ownName(e);
+      if (own) { steps.unshift(own); break; }
+      const tag = e.localName;
+      if (!/^[a-z][a-z0-9-]{0,39}$/.test(tag)) return null;
+      if (tag === "html" || !e.parentElement) { steps.unshift(tag); break; }
+      let n = 1;
+      for (let s = e.previousElementSibling; s; s = s.previousElementSibling) if (s.localName === tag) n++;
+      steps.unshift(`${tag}:nth-of-type(${n})`);
+      if (steps.length > 8) return null;
+    }
+    const sel = steps.join(" > ");
+    return steps.length <= 8 && sel.length <= 200 ? sel : null;
+  };
+  // The last field typed into: a run of keystrokes in one is one step.
+  let typing = null;
+  const onClick = (e) => {
+    if (mine(e)) return;
+    const [x, y] = offset(e.view), sel = selectorOf(e.target);
+    typing = null;
+    push({ k: "click", t: now(), x: Math.round(e.clientX + x), y: Math.round(e.clientY + y), ...(sel ? { sel } : {}) });
+  };
+  const onKey = (e) => {
+    if (mine(e) || !["Enter", "Escape", "Tab"].includes(e.key)) return;
+    const sel = selectorOf(e.target);
+    typing = null;
+    if (sel) push({ k: "key", t: now(), sel, key: e.key });
+  };
   const onSize = every(150, () => push({ k: "size", t: now(), w: innerWidth, h: innerHeight }));
   // A field changed: how much is in it now, as dots (a password field says nothing).
   const onInput = (e) => {
     const el = e.target;
     if (mine(e) || elsewhere(e) || !el || el.nodeType !== 1 || !ids.has(el) || out(el)) return;
     const id = ids.get(el), tag = el.localName, attr = [];
+    // That a person typed here (never what), for a flow: once a run of keystrokes.
+    const type = tag === "input" ? (el.getAttribute("type") || "text").trim().toLowerCase() : "";
+    if (e.type === "input" && type !== "checkbox" && type !== "radio" && type !== "file") {
+      const sel = selectorOf(el);
+      if (sel && typing !== sel) push({ k: "input", t: now(), sel, ...(password(el) ? { pw: 1 } : {}) });
+      typing = sel;
+    }
     if (tag === "input") {
-      const type = (el.getAttribute("type") || "text").trim().toLowerCase();
       if (password(el) || type === "file") return;
       if (type === "checkbox" || type === "radio") attr.push([id, "checked", el.checked ? "" : null]);
       else attr.push([id, "value", dots(el.value.length)]);
@@ -706,6 +770,7 @@
     win[verb]("scroll", onScroll, { capture: true, passive: true });
     win[verb]("pointermove", onPointer, { capture: true, passive: true });
     win[verb]("click", onClick, true);
+    win[verb]("keydown", onKey, true);
     win[verb]("input", onInput, true);
     win[verb]("change", onInput, true);
     if (on) hearing.add(doc);

@@ -110,7 +110,7 @@ export function Audit({ grant, product, resource }: { grant?: string; product?: 
               </option>
             ))}
           </select>
-          <select value={filter.decision ?? ""} onChange={set("decision")} className={input}>
+          <select value={filter.decision ?? ""} onChange={set("decision")} className={input} aria-label="Decision">
             <option value="">Any decision</option>
             <option value="allow">Allowed</option>
             <option value="ask">Asked</option>
@@ -118,7 +118,7 @@ export function Audit({ grant, product, resource }: { grant?: string; product?: 
             <option value="ask (unusual)">Asked as unusual</option>
             <option value="deny">Denied</option>
           </select>
-          <select value={filter.source ?? ""} onChange={set("source")} className={input}>
+          <select value={filter.source ?? ""} onChange={set("source")} className={input} aria-label="Which calls">
             <option value="">Everything</option>
             <option value="mcp">MCP tool calls</option>
             <option value="api">API requests</option>
@@ -204,12 +204,13 @@ function Row({ e, onResource, onConnection }: { e: AuditEvent; onResource: (reso
   const what = auditWhat(e);
   return (
     <li>
-      <button onClick={() => setOpen((o) => !o)} aria-expanded={open} className="flex w-full items-center gap-3 px-4 py-2 text-left text-[12px] hover:bg-fg/[0.02]">
+      <button onClick={() => setOpen((o) => !o)} aria-expanded={open} className="flex w-full items-center gap-3 px-4 py-2 text-left text-[12px] hover:bg-fg/[0.02] max-sm:flex-wrap max-sm:gap-y-0.5">
         <ChevronRight className={`size-3.5 shrink-0 text-subtle transition-transform duration-150 ${open ? "rotate-90" : ""}`} />
         <span className="w-16 shrink-0 text-subtle">{relative(e.at)}</span>
         <span className={`w-24 shrink-0 truncate ${DECISION[e.decision] ?? "text-subtle"}`} title={e.decision}>{e.rule?.kind === "never" ? "deny (policy)" : e.decision}</span>
-        <span className="w-28 shrink-0 truncate">{auditWho(e)}</span>
-        <span className="min-w-0 flex-1 truncate font-mono text-[11px]">{what}</span>
+        <span className="w-28 shrink-0 truncate max-sm:w-auto max-sm:min-w-0 max-sm:flex-1 max-sm:shrink">{auditWho(e)}</span>
+        {/* On a phone the action takes a line of its own under the row: the fixed columns left it none. */}
+        <span title={what} className="min-w-0 flex-1 truncate font-mono text-[11px] max-sm:order-last max-sm:basis-full max-sm:pl-[1.625rem]">{what}</span>
         <span className="hidden w-40 shrink-0 truncate text-muted sm:block">
           {e.product ? productName(e.product) : ""} {e.resource_handle ?? e.resource ?? ""}
         </span>

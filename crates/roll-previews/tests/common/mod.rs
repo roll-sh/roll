@@ -524,6 +524,8 @@ pub struct FakeApps {
     pub shots: Mutex<Vec<String>>,
     /// The page states each screenshot was asked to reach, by name.
     pub states: Mutex<Vec<String>>,
+    /// The flows each screenshot run was asked to replay, by preview.
+    pub flows: Mutex<Vec<(String, Vec<roll_previews::flows::FlowRun>)>>,
     /// The other browsers' run fails (no `browser:` pages come back).
     pub no_browsers: std::sync::atomic::AtomicBool,
 }
@@ -733,6 +735,7 @@ impl Apps for FakeApps {
             self.stories_first.lock().push((preview.to_string(), opts.stories_first.clone()));
         }
         self.states.lock().extend(opts.states.iter().map(|s| s.name.clone()));
+        self.flows.lock().push((preview.to_string(), opts.flows.clone()));
         let pages = opts
             .pages
             .iter()

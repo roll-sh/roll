@@ -1,0 +1,204 @@
+import { useEffect, useState } from "react";
+import { type FlowStep, type PreviewFlow, previewsApi } from "@/lib/previews-api";
+import { enterSubmits } from "../ui";
+import { errorText, since } from "./previews-common";
+
+const field = "rounded-lg border border-line-2 bg-canvas px-2.5 outline-none transition-colors focus:border-accent/60";
+const btn = "h-7 rounded-md border border-line-2 px-2.5 text-[12px] text-muted transition-colors hover:text-fg disabled:opacity-50";
+const NAME = /^[a-z0-9-]{1,40}$/;
+
+/** A step as a person reads it: `click #pay`, `type #email: (give a value)`, `checkpoint`. */
+export function stepWords(s: FlowStep): string {
+  if (s === "shot") return "checkpoint";
+  if ("click" in s) return `click ${s.click}`;
+  if ("type" in s) return `type ${s.type[0]}: ${s.type[1] === null ? "(give a value)" : JSON.stringify(s.type[1])}`;
+  if ("press" in s) return `press ${s.press[1]} on ${s.press[0]}`;
+  if ("scroll" in s) return `scroll to ${s.scroll}px`;
+  return `wait ${s.wait} ms`;
+}
+
+/**
+ * "Make a flow from this" under a session's or a note's replay (docs/previews.md, "Flows:
+ * recorded sessions as regression tests"): a name, and roll derives the flow from the recording
+ * on its side, saying what it left out. Only the project's admins may; roll says so when the
+ * caller isn't one.
+ */
+export function MakeFlow({ projectId, from }: { projectId: string; from: { preview: string; session: string } | { preview: string; note: string } }) {
+  const [name, setName] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [made, setMade] = useState<{ flow: PreviewFlow; said: string[] } | null>(null);
+  const make = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      setMade(await previewsApi.makeFlow(projectId, name.trim(), from));
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  if (made) {
+    const steps = made.flow.steps.filter((s) => s !== "shot").length;
+    return (
+      <p role="status" className="mt-2 text-[11.5px] text-soft">
+        Made the flow <span className="font-mono">{made.flow.name}</span>: {steps} {steps === 1 ? "step" : "steps"}
+        {made.flow.to_give ? `; ${made.flow.to_give} typed ${made.flow.to_give === 1 ? "value" : "values"} to give in the previews settings` : ""}. Every later push replays it.
+        {made.said.length > 0 && <span className="block text-subtle">{made.said.join("; ")}.</span>}
+      </p>
+    );
+  }
+  const ok = NAME.test(name.trim());
+  return (
+    <div className="mt-2">
+      <span className="flex items-center gap-2" onKeyDown={enterSubmits(!busy && ok, () => void make())}>
+        <input value={name} onChange={(e) => setName(e.target.value)} placeholder="checkout" aria-label="Flow name" className={`${field} h-7 w-40 font-mono text-[12px]`} spellCheck={false} />
+        <button type="button" disabled={busy || !ok} className={btn} onClick={() => void make()}>
+          {busy ? "Making…" : "Make a flow from this"}
+        </button>
+      </span>
+      <span className="mt-1 block text-[11px] text-subtle">Replays these steps on every later push and reviews what it shows against main. What was typed was never kept: you give those values.</span>
+      {error && <span role="alert" className="mt-1 block text-[11px] text-danger">{error}</span>}
+    </div>
+  );
+}
+
+/**
+ * The project's flows in the previews settings: each with its page, steps, values still to give
+ * and last run; opened, its steps can be edited within what its recording gave (a typed value
+ * given, a checkpoint after a step, a step taken out), and it can be renamed or deleted.
+ */
+export function Flows({ projectId }: { projectId: string }) {
+  const [flows, setFlows] = useState<PreviewFlow[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [open, setOpen] = useState<string | null>(null);
+  useEffect(() => {
+    let live = true;
+    previewsApi.flows(projectId).then(
+      (r) => live && setFlows(r.flows),
+      (e: unknown) => live && setError(errorText(e)),
+    );
+    return () => {
+      live = false;
+    };
+  }, [projectId]);
+  const put = (f: PreviewFlow) => setFlows((all) => (all ?? []).map((x) => (x.id === f.id ? f : x)));
+  return (
+    <div className="block">
+      <span className="mb-1 block text-[12px] font-medium">Flows</span>
+      {flows?.length ? (
+        <ul className="divide-y divide-line rounded-md border border-line-2">
+          {flows.map((f) => (
+            <li key={f.id} className="px-2.5 py-1.5 text-[12px]">
+              <button type="button" aria-expanded={open === f.id} onClick={() => setOpen(open === f.id ? null : f.id)} className="flex w-full items-baseline gap-2 text-left">
+                <span className="font-mono font-medium">{f.name}</span>
+                <span className="min-w-0 truncate font-mono text-[11px] text-muted">{f.page}</span>
+                <span className="text-[11px] text-subtle">{f.steps.filter((s) => s !== "shot").length} steps</span>
+                {f.to_give > 0 && <span className="text-[11px] text-danger">{f.to_give} to give</span>}
+                <span className="ml-auto shrink-0 text-[11px] text-subtle">{lastRun(f)}</span>
+              </button>
+              {open === f.id && <FlowEditor projectId={projectId} flow={f} onSaved={put} onDeleted={() => setFlows((all) => (all ?? []).filter((x) => x.id !== f.id))} />}
+            </li>
+          ))}
+        </ul>
+      ) : (
+        flows && <span className="block text-[11.5px] text-subtle">None yet. Under a session&apos;s or a note&apos;s replay, &ldquo;Make a flow from this&rdquo; makes one.</span>
+      )}
+      {error && <span role="alert" className="mt-1 block text-[11px] text-danger">{error}</span>}
+      <span className="mt-1 block text-[11px] text-subtle">
+        Steps a team member took, from their session&apos;s replay, replayed on every push; each checkpoint is screenshotted and reviewed against main like a page. Up to 5.
+      </span>
+    </div>
+  );
+}
+
+function lastRun(f: PreviewFlow): string {
+  const r = f.last_run;
+  if (!r) return "not run yet";
+  const stopped = r.checkpoints.find((c) => c.step);
+  return `ran ${since(r.at)} at ${r.head.slice(0, 7)}${stopped ? `, stopped at ${stopped.step}` : ""}`;
+}
+
+/** One flow's steps, editable within its recording's: values given, checkpoints, steps taken out. */
+function FlowEditor({ projectId, flow, onSaved, onDeleted }: { projectId: string; flow: PreviewFlow; onSaved: (f: PreviewFlow) => void; onDeleted: () => void }) {
+  const [name, setName] = useState(flow.name);
+  const [steps, setSteps] = useState<FlowStep[]>(flow.steps);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const act = async (f: () => Promise<void>) => {
+    setBusy(true);
+    setError(null);
+    try {
+      await f();
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const shots = steps.filter((s) => s === "shot").length;
+  const checkpointAfter = (i: number) => steps[i + 1] === "shot";
+  const toggleCheckpoint = (i: number) => setSteps((all) => (checkpointAfter(i) ? all.filter((_, k) => k !== i + 1) : [...all.slice(0, i + 1), "shot", ...all.slice(i + 1)]));
+  const changed = name !== flow.name || JSON.stringify(steps) !== JSON.stringify(flow.steps);
+  return (
+    <div className="mt-2 space-y-2 pb-1">
+      <ol className="space-y-1">
+        {steps.map((s, i) =>
+          s === "shot" ? null : (
+            <li key={i} className="flex items-center gap-2">
+              <span className="min-w-0 flex-1 truncate font-mono text-[11.5px]">{"type" in s ? `type ${s.type[0]}` : stepWords(s)}</span>
+              {"type" in s && (
+                <input
+                  value={s.type[1] ?? ""}
+                  onChange={(e) => setSteps((all) => all.map((x, k) => (k === i ? { type: [s.type[0], e.target.value === "" ? null : e.target.value] } : x)))}
+                  placeholder="a value that isn't a secret"
+                  aria-label={`Value typed into ${s.type[0]}`}
+                  className={`${field} h-7 w-48 text-[12px]`}
+                />
+              )}
+              <label className="flex items-center gap-1 text-[11px] text-subtle">
+                <input type="checkbox" checked={checkpointAfter(i)} disabled={!checkpointAfter(i) && shots >= 3} onChange={() => toggleCheckpoint(i)} />
+                checkpoint
+              </label>
+              <button type="button" className={btn} aria-label={`Take out ${stepWords(s)}`} onClick={() => setSteps((all) => all.filter((_, k) => k !== i))}>
+                Take out
+              </button>
+            </li>
+          ),
+        )}
+      </ol>
+      <span className="flex items-center gap-2">
+        <input value={name} onChange={(e) => setName(e.target.value)} aria-label="Flow name" className={`${field} h-7 w-40 font-mono text-[12px]`} spellCheck={false} />
+        <button
+          type="button"
+          disabled={busy || !changed || !NAME.test(name) || shots < 1}
+          className={btn}
+          onClick={() =>
+            act(async () => {
+              const r = await previewsApi.updateFlow(projectId, flow.id, { ...(name !== flow.name ? { name } : {}), steps, version: flow.version });
+              onSaved(r.flow);
+            })
+          }
+        >
+          Save
+        </button>
+        <button
+          type="button"
+          disabled={busy}
+          className={btn}
+          onClick={() =>
+            act(async () => {
+              await previewsApi.deleteFlow(projectId, flow.id);
+              onDeleted();
+            })
+          }
+        >
+          Delete
+        </button>
+        {shots < 1 && <span className="text-[11px] text-subtle">A flow takes at least one checkpoint.</span>}
+      </span>
+      {error && <span role="alert" className="block text-[11px] text-danger">{error}</span>}
+    </div>
+  );
+}

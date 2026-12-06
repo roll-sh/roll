@@ -80,7 +80,7 @@ impl Engine {
         self.replay_picture(id, &service, json, n).await
     }
 
-    async fn kept_session(&self, id: &str, session: &str) -> Result<(String, String)> {
+    pub(super) async fn kept_session(&self, id: &str, session: &str) -> Result<(String, String)> {
         let r = self.store.row(id)?;
         let since = self.sessions_since(&r)?;
         let (store, id, session) = (self.store.clone(), id.to_string(), session.to_string());
