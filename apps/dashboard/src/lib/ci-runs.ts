@@ -11,7 +11,7 @@ const plural = (n: number, one: string, many = `${one}s`) => `${n.toLocaleString
 /** A reason from the API without the label we already show (`skipped: nothing under…` → `nothing under…`). */
 function bare(reason: string, kind: string): string {
   const r = reason.trim();
-  const prefix = new RegExp(`^${kind.replace("_", "[ _]")}\\s*(?:to\\b[^:]*)?:\\s*`, "i");
+  const prefix = new RegExp(`^${kind.replace("_", "[ _]")}s?\\s*(?:to\\b[^:]*)?:\\s*`, "i");
   return r.replace(prefix, "");
 }
 
