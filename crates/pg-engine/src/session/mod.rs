@@ -1926,6 +1926,19 @@ impl Session {
         params: &[Value],
         cursor: bool,
     ) -> Result<Arc<BoundQuery>> {
+        self.bound_with(p, stmt, params, cursor, false)
+    }
+
+    /// `bound_as`; `as_planned`: for EXPLAIN of a statement of its own (`p` is kept by nobody
+    /// else), `Binder::as_planned`.
+    pub(super) fn bound_with(
+        &mut self,
+        p: &Prepared,
+        stmt: &Node,
+        params: &[Value],
+        cursor: bool,
+        as_planned: bool,
+    ) -> Result<Arc<BoundQuery>> {
         self.ensure_txn();
         // (A binding that left its PL/pgSQL calls for planning is only an analysis: a plan
         // to run is bound again, running them. Nor is one kept or reused for a cursor, or
@@ -1989,6 +2002,8 @@ impl Session {
             let mut b = Binder::new(ctx, types);
             b.no_params = no_params;
             b.defer_procs = defer_procs;
+            // (Not an analysis that is kept to be planned again.)
+            b.as_planned = as_planned && !keep_unplanned;
             b.proc_memo = memo.clone();
             b.param_domains = domains;
             // (The query's own level: 1.)

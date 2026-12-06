@@ -967,7 +967,8 @@ impl Session {
             let bq = if !generic && !values.is_empty() && !p.param_types.is_empty() {
                 self.bound_custom(&p, q, &values, false)
             } else {
-                self.bound_as(&p, q, &values, declare)
+                // (`p` is this EXPLAIN's own: nothing else runs the plan bound here.)
+                self.bound_with(&p, q, &values, declare, true)
             };
             self.infer_params = false;
             (bq?, generic)

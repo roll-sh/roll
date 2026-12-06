@@ -144,6 +144,8 @@ pub struct Analyzed {
     /// Where its SELECT's own level placed the WHERE (`Binder::keep_site`).
     site: Option<Arc<custom::WhereSite>>,
     procs: Procs,
+    /// `Binder::as_planned`.
+    as_planned: bool,
 }
 
 /// What `Analyzed::plan` plans.
@@ -197,7 +199,10 @@ impl Analyzed {
         }
         // (A grouping that reads its join's sorted tree, as EXPLAIN shows: that tree is the
         // plan run, `explain::ordered_plan`.)
-        let plan = crate::sql::explain::ordered_plan(&plan, hidden_rtes, ctx).unwrap_or(plan);
+        let plan = match self.as_planned {
+            true => plan,
+            false => crate::sql::explain::ordered_plan(&plan, hidden_rtes, ctx).unwrap_or(plan),
+        };
         Ok(BoundQuery {
             plan,
             cols: self.cols.clone(),
@@ -235,7 +240,10 @@ impl Analyzed {
         }
         // (A grouping that reads its join's sorted tree, as EXPLAIN shows: that tree is the
         // plan run, `explain::ordered_plan`.)
-        let plan = crate::sql::explain::ordered_plan(&plan, hidden_rtes, ctx).unwrap_or(plan);
+        let plan = match self.as_planned {
+            true => plan,
+            false => crate::sql::explain::ordered_plan(&plan, hidden_rtes, ctx).unwrap_or(plan),
+        };
         Ok(BoundQuery {
             plan,
             cols: self.cols,
@@ -883,6 +891,12 @@ pub struct Binder<'b, 'a> {
     /// An analysis to be kept: where its SELECT's own level placed the WHERE is noted
     /// (`custom::WhereSite`), for custom plans made from it (`Analyzed::bind_values`).
     pub keep_site: bool,
+    /// The statement is bound to be explained, not run or kept (EXPLAIN of a statement that
+    /// isn't a prepared one's): its plan stays as the planner left it. EXPLAIN shows the same
+    /// tree for it as for the plan a run takes (`explain::ordered_plan`, which costs a build
+    /// of that tree), and EXPLAIN ANALYZE swaps in the trees it shows itself
+    /// (`explain::analyzed_plan`).
+    pub as_planned: bool,
     pub(crate) where_site: custom::Sites,
     /// Relations that exist but can't be referenced here (the other side of a MERGE NOT
     /// MATCHED clause), for errors.
@@ -1051,6 +1065,7 @@ impl<'b, 'a> Binder<'b, 'a> {
             param_consts: false,
             kept_casts: false,
             keep_site: false,
+            as_planned: false,
             where_site: custom::Sites::None,
             unreachable: Vec::new(),
             in_merge: false,
@@ -1533,6 +1548,7 @@ impl<'b, 'a> Binder<'b, 'a> {
             replannable: self.planned_in_analysis == start,
             site: None,
             procs: self.procs.clone(),
+            as_planned: self.as_planned,
         }
     }
 
@@ -2593,6 +2609,34 @@ impl<'b, 'a> Binder<'b, 'a> {
             let folded = Expr::Const(v, to);
             self.note_const_coll(&e, &folded);
             return Ok(folded);
+        }
+        // eval_const_expressions over a cast of a cast that leaves its value as it is (a
+        // RelabelType once the length coercions known to fit are dropped: varchar_support
+        // and the like, `costs::binary_coercible`): stacked RelabelTypes become the top one,
+        // or nothing when that gives the value its own type back (applyRelabelType):
+        // `v8::varchar(10)::text` is `(v8)::text`, `t::varchar::text` is `t`. And a length
+        // coercion whose input was relabeled to its type first (`v8::text::varchar(10)`: the
+        // parser hides that relabeling, coerce_type_typmod's hideInputCoercion) runs over the
+        // inner value, of a length it doesn't know. Not in a tree kept for display.
+        if !self.deparse
+            && let Expr::Cast(_, a, b, _) = &e
+            && *b == from
+            && !matches!(a, DataType::Name)
+            && crate::sql::costs::binary_coercible(a, b)
+        {
+            let relabel = crate::sql::costs::binary_coercible(&from, &to);
+            let strings = |t: &DataType| matches!(t, DataType::Text | DataType::Varchar(_));
+            let coerced = !relabel && strings(a) && strings(&from) && to.typmod() >= 0 && !from.same_base(&to) && {
+                crate::sql::costs::binary_coercible(&from, &to.without_typmod())
+            };
+            if relabel || coerced {
+                let Expr::Cast(inner, a, ..) = e else { unreachable!("matched above") };
+                return Ok(match () {
+                    _ if relabel && a == to => *inner,
+                    _ if relabel => Expr::Cast(inner, a, to, explicit),
+                    _ => Expr::Cast(inner, a.without_typmod(), to, explicit),
+                });
+            }
         }
         Ok(Expr::Cast(Box::new(e), from, to, explicit))
     }

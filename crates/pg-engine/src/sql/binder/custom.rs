@@ -261,6 +261,7 @@ impl Analyzed {
             replannable: self.replannable,
             site: None,
             procs: self.procs.clone(),
+            as_planned: self.as_planned,
         })
     }
 }

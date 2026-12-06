@@ -10,7 +10,7 @@ use crate::error::{Error, Result, code};
 use crate::sql::expr::Expr;
 use crate::sql::func::FuncDef;
 use crate::sql::plan::{
-    JoinKind, OutCol, Plan, RowMark, ScanPlan, SetOpKind, SortKey, SrfCall, Wait,
+    JoinKind, OutCol, Plan, RowMark, ScanPlan, SetOpKind, SortKey, SrfCall, Wait, WinFunc, WindowCall,
 };
 use crate::types::{DataType, Value};
 use pg_query::NodeEnum;
@@ -2764,6 +2764,10 @@ impl Binder<'_, '_> {
                     .into_iter()
                     .map(tx)
                     .collect::<Result<_>>()?;
+            }
+            let target = window_input_target(&tgt_exprs, order_exprs.iter().chain(&on_exprs), &windows, nin);
+            if let Some(w) = windows.first_mut() {
+                w.input_target = Some(target.into());
             }
             plan = Plan::Window {
                 input: Arc::new(plan),
@@ -8485,6 +8489,61 @@ fn union_alias(p: &mut Plan, name: &str) {
 
 /// A FROM subquery's own windows (below its projection, sort and limit): the alias and
 /// column names of the subquery they belong to.
+/// make_window_input_target, for a level whose select list is `tgt` and whose ORDER BY and
+/// DISTINCT ON keys are `keys`, all over the windows' input row (of `nin` columns) and their
+/// results after it. The level's target list is the select list, then a resjunk entry for
+/// each key that is no entry yet: the ORDER BY's and DISTINCT ON's, then each window's, its
+/// ORDER BY keys before its PARTITION BY ones (transformWindowDefinitions transforms them in
+/// that order). The entries that are window keys go to the windows' input whole, in the
+/// list's order; of the others, the input columns they read (pull_var_clause, into the
+/// window functions' arguments), each once.
+fn window_input_target<'a>(tgt: &'a [Expr], keys: impl Iterator<Item = &'a Expr>, windows: &'a [WindowCall], nin: usize) -> Vec<Expr> {
+    fn bare(mut e: &Expr) -> &Expr {
+        while let Expr::Collate(x, ..) | Expr::Relabel(x, _) = e {
+            e = x;
+        }
+        e
+    }
+    let mut tlist: Vec<&Expr> = tgt.iter().collect();
+    let window_keys = || windows.iter().flat_map(|w| w.order_by.iter().map(|k| &k.expr).chain(&w.partition_by));
+    for e in keys.chain(window_keys()) {
+        if !tlist.iter().any(|t| bare(t).same_as(bare(e))) {
+            tlist.push(e);
+        }
+    }
+    let mut out: Vec<Expr> = Vec::new();
+    let mut rest: Vec<&Expr> = Vec::new();
+    for e in tlist {
+        match window_keys().any(|k| bare(k).same_as(bare(e))) {
+            true if !out.iter().any(|o| o.same_as(bare(e))) => out.push(bare(e).clone()),
+            true => {}
+            false => rest.push(e),
+        }
+    }
+    fn columns(e: &Expr, windows: &[WindowCall], nin: usize, out: &mut Vec<Expr>) {
+        e.walk(&mut |x| match x {
+            Expr::Col(i, _) if *i < nin => {
+                if !out.iter().any(|o| o.same_as(x)) {
+                    out.push(x.clone());
+                }
+            }
+            Expr::Col(i, _) => {
+                if let Some(w) = windows.get(*i - nin) {
+                    w.args.iter().for_each(|a| columns(a, windows, nin, out));
+                    if let WinFunc::Agg(a) = &w.func
+                        && let Some(f) = &a.filter
+                    {
+                        columns(f, windows, nin, out);
+                    }
+                }
+            }
+            _ => {}
+        });
+    }
+    rest.into_iter().for_each(|e| columns(e, windows, nin, &mut out));
+    out
+}
+
 fn mark_subquery_windows(p: &mut Plan, info: &Arc<(String, Vec<String>)>) {
     match p {
         Plan::Project { input, .. }

@@ -492,6 +492,7 @@ fn panic_leaves_no_state() {
         ("scs::QUIET", "", "SELECT sqlv(1)"),
         ("regex::INTERRUPTS", "", "SELECT 'abc' ~ 'b'"),
         ("explain::FILTER_OVER_WINDOW", "", "EXPLAIN SELECT * FROM (SELECT a, row_number() OVER () AS r FROM t) s WHERE r < 3"),
+        ("explain::PHYSICAL_TLIST", "", "EXPLAIN SELECT sum(r) FROM (SELECT a, row_number() OVER (ORDER BY a) AS r FROM t) s"),
         ("explain::RULE_RETURNING", "", "EXPLAIN (VERBOSE, COSTS OFF) INSERT INTO rt VALUES (1) RETURNING *"),
         ("explain::WINDOW_TLIST", "", "EXPLAIN (VERBOSE, COSTS OFF) SELECT a, row_number() OVER (ORDER BY a) FROM t"),
         ("explain::MERGE_MEMBERS", "SET enable_seqscan = off", "EXPLAIN (COSTS OFF) SELECT * FROM inh_p ORDER BY a"),
