@@ -558,7 +558,7 @@ impl Secrets {
         for e in &order {
             for ArchivedFolderPolicy(path, approvals, approvers, ttl) in &e.folder_policies {
                 let p = crate::folder_policy::SetFolderPolicy { approvals: Some(*approvals), approvers: Some(approvers.clone()), approval_ttl_days: *ttl };
-                if let Err(err) = self.set_folder_policy(project, &e.slug, path, p, caller) {
+                if let Err(err) = self.set_folder_policy_as(project, &e.slug, path, p, false, caller) {
                     warnings.push(format!("{} {path} policy: {err}", e.slug));
                 }
             }
@@ -568,7 +568,7 @@ impl Secrets {
         for e in order.iter().filter(|e| e.protected) {
             let approvals = if e.slug == crate::PRODUCTION { e.approvals.max(floor) } else { e.approvals };
             let p = envs::Policy { protected: true, approvals: Some(approvals), approvers: Some(e.approvers.clone()), notify_url: None, approval_ttl_days: Some(e.approval_ttl_days), bypass: Some(e.bypass.clone()) };
-            if let Err(err) = self.set_policy(project, &e.slug, p, caller) {
+            if let Err(err) = self.set_policy_as(project, &e.slug, p, false, caller) {
                 warnings.push(format!("{} policy: {err}", e.slug));
             }
         }

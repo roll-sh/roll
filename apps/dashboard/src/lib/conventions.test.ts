@@ -286,6 +286,8 @@ it("server functions live in src/lib, and loaders import them on demand", () => 
 const SHELL_PARTS_ONLY = [
   ...["access-api", "accounts-api", "apps-api", "storage-api", "nosql-api", "redis-api", "mcp-gateway-api", "search-api", "code-api", "secrets-api"].map((c) => `lib/${c}.ts`),
   "components/workspace/elevation.tsx", // the sidebar's part: elevation-notes.tsx
+  "lib/queue.ts", // the merge queue's view logic; who may do what is lib/code-perms.ts
+  "lib/orgs-seam.ts", // the public header's account menu loads it when it opens
 ];
 
 // Every page loads the app shell's static imports first, and Home is the page most visits start
@@ -335,7 +337,8 @@ function reaching(roots: string[], bad: (spec: string, file: string | null) => b
 
 it("nothing every page or Home loads imports the motion library, Base UI or a whole product client", () => {
   const found = reaching(
-    ["components/app-shell.tsx", "routes/app/index.tsx"],
+    // The public header is in the entry too: route skeletons show it (`ENTRY_ALLOWED`).
+    ["components/app-shell.tsx", "routes/app/index.tsx", "components/repo/public-header.tsx"],
     (spec, file) => spec === "motion/react" || spec === "motion" || spec === "framer-motion" || spec.startsWith("@base-ui/") || (file !== null && SHELL_PARTS_ONLY.includes(file)),
   );
   expect(found, "Load it with the code that needs it (`onDemand`, `lazy`, `import()`), or import the shell's part (`access-approvals.ts`, `apps-services.ts`, `storage-buckets.ts`…), not where the shell can reach it statically.").toEqual([]);

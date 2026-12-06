@@ -323,7 +323,7 @@ function RequestCard({ env, request: r, name, onChanged, picked = false }: { env
           {r.state === "open" && r.yours && <span className="text-[11.5px] text-muted">You opened this: waiting for another person to approve it.</span>}
           {r.state === "rejected" && r.yours && (
             <>
-              <span className="text-[11.5px] text-muted">Rejected. Ask the reviewers again once you've answered them; their approvals stand.</span>
+              <span className="text-[11.5px] text-muted">Rejected. Ask the reviewers again once you've answered them: every approver decides again.</span>
               <button disabled={busy} className={button} onClick={() => act(() => api.reopen(env.slug, r.id))}>
                 Reopen
               </button>

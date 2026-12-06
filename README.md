@@ -64,6 +64,12 @@ the header. CORS answers `ROLL_DASHBOARD_ORIGIN` (on loopback, the local dashboa
 that don't need it are listed in `crates/rolld/src/auth.rs`; docs/cloud/README.md, "Security",
 has the rest.
 
+### Access and MCP
+
+Tokens, connecting MCP clients, approvals, the gateway and the audit log, step by step:
+[docs/access](docs/access/README.md). The contracts are [docs/permissions.md](docs/permissions.md) and
+[docs/mcp.md](docs/mcp.md).
+
 ## The marks
 
 - **Logo — Horizon** (`HorizonMark`, `RollLogo`): a banded half-globe rising over a line. Used in the
