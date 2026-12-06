@@ -136,6 +136,8 @@ export function SpendBreakdown({ statement }: { statement: Statement | null }) {
                   <td className="py-2 pl-4 align-top">
                     <span className="block font-mono text-[12px]">{r.resource}</span>
                     <span className="block text-[11px] text-subtle">{productLabel(r.product)}</span>
+                    {/* A phone has no room for the What column: what it was goes under it. */}
+                    <span className="block text-[11px] text-muted sm:hidden">{r.description}</span>
                   </td>
                   <td className="py-2 pr-3 align-top text-muted max-sm:hidden">{r.description}</td>
                   <td className="py-2 pr-4 text-right align-top font-mono text-[12px] tabular-nums">{formatUsd(usdOf(r.amount))}</td>

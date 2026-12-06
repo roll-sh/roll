@@ -304,18 +304,22 @@ function States({ summary, now, manages, onPortal }: { summary: BillingSummary; 
   }
   if (!notes.length) return null;
   return (
-    <ul className="mb-3 space-y-2">
-      {notes.map((n) => (
-        <li key={n.key} role="status" className={`rise flex flex-wrap items-start gap-3 rounded-xl border px-4 py-3 ${n.tone === "danger" ? "border-danger/40 bg-danger/[0.06]" : "border-line-2 bg-panel"}`}>
-          <span className={`mt-0.5 ${n.tone === "danger" ? "text-danger" : "text-muted"}`}>{n.icon}</span>
-          <span className="min-w-0 flex-1">
-            <span className="block text-[13px] font-medium">{n.title}</span>
-            <span className="block text-[12.5px] leading-relaxed text-muted">{n.body}</span>
-          </span>
-          {n.act}
-        </li>
-      ))}
-    </ul>
+    // The list is the live region: a `status` role on an item would take its place as an item.
+    <div role="status">
+      <ul className="mb-3 space-y-2">
+        {notes.map((n) => (
+          <li key={n.key} className={`rise flex flex-wrap items-start gap-3 rounded-xl border px-4 py-3 ${n.tone === "danger" ? "border-danger/40 bg-danger/[0.06]" : "border-line-2 bg-panel"}`}>
+            <span className={`mt-0.5 ${n.tone === "danger" ? "text-danger" : "text-muted"}`}>{n.icon}</span>
+            {/* Room for the words before the action: on a phone the button goes under them. */}
+            <span className="min-w-0 flex-1 basis-60">
+              <span className="block text-[13px] font-medium">{n.title}</span>
+              <span className="block text-[12.5px] leading-relaxed text-muted">{n.body}</span>
+            </span>
+            {n.act}
+          </li>
+        ))}
+      </ul>
+    </div>
   );
 }
 
