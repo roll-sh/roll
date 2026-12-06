@@ -933,8 +933,31 @@ export interface AuditFilter {
   user?: string;
   /** One MCP connection's rows (`conn_…`): an agent session end to end. */
   connection?: string;
+  /** Rows before this time (unix ms); also the next page's start. */
   before?: number;
+  /** Rows at or after this time (unix ms). */
+  since?: number;
   limit?: number;
+}
+
+/** A day range picked on the audit page (`YYYY-MM-DD`, the viewer's own days) as the log's `since` and `before`: from the start of `from` to the end of `to`. */
+export function auditDays(from?: string, to?: string): { since?: number; before?: number } {
+  const day = (d: string | undefined, add: number) => {
+    const m = d ? /^(\d{4})-(\d{2})-(\d{2})$/.exec(d) : null;
+    return m ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]) + add).getTime() : undefined;
+  };
+  return { since: day(from, 0), before: day(to, 1) };
+}
+
+/** What a filter box names, as the log's id: the one thing whose name (a token's, or a person's handle, name or email) it is, ignoring case; else an id as typed (`tok_…`, `usr_…`); else why it names none. */
+export function namedId(text: string, known: { id: string; names: (string | null | undefined)[] }[], what: string): { id?: string; problem?: string } {
+  const t = text.trim();
+  if (!t) return {};
+  const hits = known.filter((k) => k.id === t || k.names.some((n) => n?.toLowerCase() === t.toLowerCase()));
+  if (hits.length === 1) return { id: hits[0].id };
+  if (hits.length > 1) return { problem: `${hits.length} ${what}s are named ${t}: pick one by its id` };
+  if (/^[a-z]{2,6}_\S+$/.test(t)) return { id: t };
+  return { problem: `No ${what} named ${t}` };
 }
 
 /** One principal that can do it (`GET /v1/access/reach`; docs/permissions.md, "Who can do X"). */

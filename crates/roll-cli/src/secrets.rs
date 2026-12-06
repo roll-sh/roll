@@ -915,15 +915,25 @@ pub enum Secrets {
     /// Streams of the audit log to a SIEM: list, add, remove.
     #[command(subcommand)]
     Sinks(Sinks),
-    /// Destroy the older values of a key for good (after a leak and a rotation).
+    /// Destroy the older values of a key for good (after a leak and a rotation). Says how many
+    /// and asks for the environment's name first, unless --yes.
     Purge {
         key: String,
         /// Only versions before this one (default: every version but the current one).
         #[arg(long)]
         before: Option<i64>,
+        /// Don't ask (needed where there's no terminal to ask on).
+        #[arg(long)]
+        yes: bool,
     },
-    /// How long old values are kept: a number of days, or `forever`.
-    Retention { days: String },
+    /// How long old values are kept: a number of days, or `forever`. Shortening it asks for the
+    /// project's name first, unless --yes: the next sweep destroys everything older.
+    Retention {
+        days: String,
+        /// Don't ask (needed where there's no terminal to ask on).
+        #[arg(long)]
+        yes: bool,
+    },
     /// Whether credentials found in code (`roll secrets scan`, roll code's notices) are checked
     /// with their providers (GitHub, Stripe, Slack, OpenAI, Anthropic; roll's own tokens looked
     /// up; an AWS key's account read from its id): `on` or `off`. An admin's; it contacts each
@@ -1216,8 +1226,14 @@ pub enum Sinks {
         #[arg(long, default_value = "roll")]
         format: String,
     },
+    /// Stop a stream: it first takes the rows up to its own `sink.delete`, then goes.
     #[command(alias = "remove")]
     Rm { id: String },
+    /// Send one test event, and say whether the endpoint took it.
+    Test { id: String },
+    /// Hold a stream (after its own `sink.pause` row); `resume` sends what it held.
+    Pause { id: String },
+    Resume { id: String },
 }
 
 #[derive(Subcommand)]
@@ -3074,9 +3090,8 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                     },
                     (Some(v), None) => v,
                     (None, None) if pairs.len() == 1 => {
-                        let mut v = String::new();
-                        std::io::stdin().read_to_string(&mut v).context("reading the value from stdin")?;
-                        v.strip_suffix('\n').map(String::from).unwrap_or(v)
+                        let v = read_secret(&format!("{key}'s value (one line; `roll secrets set {key} < FILE` for more)"), false)?;
+                        v.strip_suffix('\n').unwrap_or(&v).to_string()
                     }
                     (None, None) => bail!("{key}: KEY=VALUE (or one KEY with its value on stdin)"),
                 };
@@ -3855,11 +3870,7 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
             }
             DatabasesCmd::Add { name, roles, group, ca, gateway } => {
                 // The admin URL holds a password: never an argument.
-                if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-                    eprint!("Admin URL (postgres://admin:…@host:5432/db, mysql://…, sqlserver://…, clickhouse://…, rabbitmq://…, rediss://…, mongodb+srv://…, elasticsearch://…, opensearch://… or cassandra://…), then Enter and Ctrl-D: ");
-                }
-                let mut url = String::new();
-                std::io::stdin().read_to_string(&mut url).context("reading the admin URL from stdin")?;
+                let url = read_secret("Admin URL (postgres://admin:…@host:5432/db, mysql://…, sqlserver://…, clickhouse://…, rabbitmq://…, rediss://…, mongodb+srv://…, elasticsearch://…, opensearch://… or cassandra://…)", false)?;
                 let ca = ca.map(|p| std::fs::read_to_string(&p).with_context(|| format!("reading {}", p.display()))).transpose()?;
                 let v = c.call(Method::POST, &format!("{}/outside-databases", c.base()), Some(json!({ "name": name, "url": url.trim(), "roles": roles, "group": group, "ca": ca, "gateway": gateway }))).await?;
                 if json_out {
@@ -3879,11 +3890,7 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                 }
                 if url {
                     // The admin URL holds a password: never an argument.
-                    if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-                        eprint!("New admin URL, then Enter and Ctrl-D: ");
-                    }
-                    let mut u = String::new();
-                    std::io::stdin().read_to_string(&mut u).context("reading the admin URL from stdin")?;
+                    let u = read_secret("New admin URL", false)?;
                     body["url"] = json!(u.trim());
                 }
                 let v = c.call(Method::PATCH, &format!("{}/outside-databases/{}", c.base(), enc(&id)), Some(body)).await?;
@@ -3954,11 +3961,7 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
             }
             DirectoriesCmd::Add { name, url, bind_dn, flavor, accounts, user_base_dn, groups, ca, gateway } => {
                 // The bind password: never an argument.
-                if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-                    eprint!("Bind password for {bind_dn}, then Enter and Ctrl-D: ");
-                }
-                let mut password = String::new();
-                std::io::stdin().read_to_string(&mut password).context("reading the bind password from stdin")?;
+                let password = read_secret(&format!("Bind password for {bind_dn}"), false)?;
                 let password = password.trim_end_matches(['\r', '\n']);
                 let ca = ca.map(|p| std::fs::read_to_string(&p).with_context(|| format!("reading {}", p.display()))).transpose()?;
                 let body = json!({ "name": name, "url": url, "bind_dn": bind_dn, "bind_password": password, "flavor": flavor, "managed_accounts": accounts, "user_base_dn": user_base_dn, "groups": groups, "ca": ca, "gateway": gateway });
@@ -3988,11 +3991,7 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
             }
             AtlasCmd::Add { name, group_id, client_id, managed_users, roles } => {
                 // The service account's secret: never an argument.
-                if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-                    eprint!("Client secret for {client_id}, then Enter and Ctrl-D: ");
-                }
-                let mut secret = String::new();
-                std::io::stdin().read_to_string(&mut secret).context("reading the client secret from stdin")?;
+                let secret = read_secret(&format!("Client secret for {client_id}"), false)?;
                 let body = json!({ "name": name, "group_id": group_id, "client_id": client_id, "client_secret": secret.trim(), "managed_users": managed_users, "roles": roles });
                 let v = c.call(Method::POST, &format!("{}/atlas-projects", c.base()), Some(body)).await?;
                 if json_out {
@@ -4020,13 +4019,11 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
             }
             SnowflakeCmd::Add { name, account, privatelink, admin_user, admin_role, key, auth, managed_user, roles } => {
                 // The private key: a file or stdin, never an argument.
-                let mut pem = String::new();
-                if key == "-" {
-                    std::io::stdin().read_to_string(&mut pem).context("reading the private key from stdin")?;
-                } else {
-                    pem = std::fs::read_to_string(&key).with_context(|| format!("reading {key}"))?;
-                }
-                let body = json!({ "name": name, "account": account, "privatelink": privatelink, "admin_user": admin_user, "admin_role": admin_role, "admin_private_key": pem, "auth": auth, "managed_user": managed_user, "roles": roles });
+                let pem = match key.as_str() {
+                    "-" => read_secret("The admin user's private key (PEM)", true)?,
+                    _ => zeroize::Zeroizing::new(std::fs::read_to_string(&key).with_context(|| format!("reading {key}"))?),
+                };
+                let body = json!({ "name": name, "account": account, "privatelink": privatelink, "admin_user": admin_user, "admin_role": admin_role, "admin_private_key": pem.as_str(), "auth": auth, "managed_user": managed_user, "roles": roles });
                 let v = c.call(Method::POST, &format!("{}/snowflake-accounts", c.base()), Some(body)).await?;
                 if json_out {
                     return print(&v);
@@ -4055,11 +4052,7 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                     .map(|p| p.split_once(':').map(|(k, v)| (k.trim().to_string(), json!(v.trim()))).ok_or_else(|| anyhow::anyhow!("--permission is name:level (contents:read)")))
                     .collect::<anyhow::Result<_>>()?;
                 // The private key: never an argument.
-                if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-                    eprint!("The App's private key (PEM), then Enter and Ctrl-D: ");
-                }
-                let mut key = String::new();
-                std::io::stdin().read_to_string(&mut key).context("reading the private key from stdin")?;
+                let key = read_secret("The App's private key (PEM)", true)?;
                 let v = c.call(Method::POST, &format!("{}/github-apps", c.base()), Some(json!({ "name": name, "app_id": app_id, "installation_id": installation, "private_key": key.trim(), "api_base": api_base, "repositories": repositories, "permissions": permissions }))).await?;
                 if json_out {
                     return print(&v);
@@ -4083,11 +4076,7 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
             }
             KubernetesClustersCmd::Add { name, api_url, ca, namespaces, cluster_wide } => {
                 // The admin token is a credential: never an argument.
-                if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-                    eprint!("Service account token roll manages the cluster with, then Enter and Ctrl-D: ");
-                }
-                let mut token = zeroize::Zeroizing::new(String::new());
-                std::io::stdin().read_to_string(&mut token).context("reading the admin token from stdin")?;
+                let token = read_secret("Service account token roll manages the cluster with", false)?;
                 let ca = ca.map(|p| std::fs::read_to_string(&p).with_context(|| format!("reading {}", p.display()))).transpose()?;
                 let v = c.call(Method::POST, &format!("{}/kubernetes", c.base()), Some(json!({ "name": name, "api_url": api_url, "ca_pem": ca, "token": token.trim(), "namespaces": namespaces, "cluster_wide": cluster_wide }))).await?;
                 if json_out {
@@ -4155,13 +4144,9 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                 }
                 let mut body = json!({ "name": name, "vendor": vendor, "target": target });
                 // Cognito acts as the project's AWS role: nothing to read.
-                let mut credential = zeroize::Zeroizing::new(String::new());
                 if vendor != "cognito" {
                     // The vendor credential mints keys: never an argument.
-                    if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-                        eprint!("The {vendor} credential roll issues keys with, then Enter and Ctrl-D: ");
-                    }
-                    std::io::stdin().read_to_string(&mut credential).context("reading the credential from stdin")?;
+                    let credential = read_secret(&format!("The {vendor} credential roll issues keys with"), false)?;
                     body["credential"] = json!(credential.trim());
                 }
                 if let Some(t) = credential_expires_at {
@@ -4188,12 +4173,8 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                     body["credential_expires_at"] = json!(expiry(e)?);
                 }
                 // The vendor credential mints keys: never an argument.
-                let mut credential = zeroize::Zeroizing::new(String::new());
                 if credential_stdin {
-                    if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-                        eprint!("The new credential roll issues keys with, then Enter and Ctrl-D: ");
-                    }
-                    std::io::stdin().read_to_string(&mut credential).context("reading the credential from stdin")?;
+                    let credential = read_secret("The new credential roll issues keys with", false)?;
                     body["credential"] = json!(credential.trim());
                 }
                 if body.as_object().is_some_and(|o| o.is_empty()) {
@@ -4517,8 +4498,7 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                 std::io::stdout().write_all(&plain)?;
             }
             TransitCmd::Import { name, vault_version } => {
-                let mut key = String::new();
-                std::io::stdin().read_to_string(&mut key).context("reading the key from stdin")?;
+                let key = read_secret("The key (32 bytes, base64)", false)?;
                 let body = json!({ "key": key.trim(), "vault_version": vault_version });
                 let list = c.call(Method::GET, &format!("{}/transit", c.base()), None).await?;
                 let v = if list.as_array().into_iter().flatten().any(|k| k["name"] == name.as_str()) {
@@ -5045,9 +5025,8 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                     s(&v["value"])
                 }
                 None => {
-                    let mut v = String::new();
-                    std::io::stdin().read_to_string(&mut v).context("reading the value from stdin")?;
-                    v.strip_suffix('\n').map(String::from).unwrap_or(v)
+                    let v = read_secret("The value to share (one line; pipe it in for more)", false)?;
+                    v.strip_suffix('\n').unwrap_or(&v).to_string()
                 }
             };
             let (ciphertext, secret) = share_seal(&value);
@@ -5113,7 +5092,23 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
         }
         Secrets::Syncs(cmd) => syncs(&c, cmd, json_out).await?,
         Secrets::Sinks(cmd) => sinks(&c, cmd, json_out).await?,
-        Secrets::Purge { key, before } => {
+        Secrets::Purge { key, before, yes } => {
+            if !yes {
+                // What it would destroy, as the server picks it: every stored value before `before`,
+                // never the current one.
+                let v = c.call(Method::GET, &format!("{env}/secrets/{}/versions?{}", enc(&key), c.q()), None).await?;
+                let rows = v.as_array().cloned().unwrap_or_default();
+                let latest = rows.iter().filter_map(|r| r["version"].as_i64()).max().unwrap_or(0);
+                let current = rows.iter().max_by_key(|r| r["version"].as_i64()).filter(|r| r["op"] == "set").and_then(|r| r["version"].as_i64());
+                let below = before.unwrap_or(latest + 1).min(current.unwrap_or(latest + 1));
+                let doomed: Vec<i64> = rows.iter().filter(|r| r["purged"] != true && r["op"] == "set").filter_map(|r| r["version"].as_i64()).filter(|&n| n < below).collect();
+                if let (Some(lo), Some(hi)) = (doomed.iter().min(), doomed.iter().max()) {
+                    let n = doomed.len();
+                    let which = if lo == hi { format!("version {lo}") } else { format!("versions {lo}–{hi}") };
+                    let what = format!("This destroys {n} older value{} of {key} in {}:{} for good ({which})", if n == 1 { "" } else { "s" }, c.at.env, c.at.path);
+                    confirm_typed(false, &what, &c.at.env)?;
+                }
+            }
             let body = before.map(|b| json!({ "before_version": b })).unwrap_or_else(|| json!({}));
             let v = c.call(Method::POST, &format!("{env}/secrets/{}/purge?{}", enc(&key), c.q()), Some(body)).await?;
             if json_out {
@@ -5121,11 +5116,23 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
             }
             println!("Destroyed {} older value{} of {key}", v["purged"], if v["purged"] == 1 { "" } else { "s" });
         }
-        Secrets::Retention { days } => {
+        Secrets::Retention { days, yes } => {
             let d = match days.as_str() {
                 "forever" | "off" | "none" => Value::Null,
                 n => json!(n.trim_end_matches('d').parse::<i64>().with_context(|| format!("{n}: a number of days, or forever"))?),
             };
+            // Shortening it destroys history at the next sweep: lengthening it, or keeping old
+            // values for good, doesn't.
+            if let Some(n) = d.as_i64()
+                && !yes
+            {
+                let now = c.call(Method::GET, &c.base(), None).await?;
+                if now["history_days"].as_i64().is_none_or(|h| n < h) {
+                    let project = c.at.project.clone().or_else(|| c.at.label.clone()).unwrap_or_else(|| c.project.clone());
+                    let what = format!("This destroys every older value past {n} days in every environment of {project}, for good, at the next sweep");
+                    confirm_typed(false, &what, &project)?;
+                }
+            }
             let v = c.call(Method::PATCH, &c.base(), Some(json!({ "history_days": d }))).await?;
             match v["history_days"].as_i64() {
                 Some(n) => println!("Old values are destroyed after {n} days"),
@@ -6127,11 +6134,7 @@ async fn sinks(c: &Client<'_>, cmd: Sinks, json_out: bool) -> anyhow::Result<()>
             let mut body = json!({ "url": url, "from_start": from_start });
             if format != "roll" {
                 // The SIEM's token: never an argument (it would sit in the shell's history).
-                if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-                    eprint!("The {format} token, then Enter and Ctrl-D: ");
-                }
-                let mut token = String::new();
-                std::io::Read::read_to_string(&mut std::io::stdin(), &mut token).context("reading the token from stdin")?;
+                let token = read_secret(&format!("The {format} token"), false)?;
                 body["format"] = json!(format);
                 body["token"] = json!(token.trim());
             }
@@ -6146,7 +6149,23 @@ async fn sinks(c: &Client<'_>, cmd: Sinks, json_out: bool) -> anyhow::Result<()>
         }
         Sinks::Rm { id } => {
             c.call(Method::DELETE, &format!("{base}/{}", enc(&id)), None).await?;
-            println!("Removed {id}");
+            println!("Removed {id}: it takes the rows up to its removal, then goes");
+        }
+        Sinks::Test { id } => {
+            let v = c.call(Method::POST, &format!("{base}/{}/test", enc(&id)), Some(json!({}))).await?;
+            if v["ok"].as_bool() == Some(true) {
+                println!("{id} took the test event");
+            } else {
+                anyhow::bail!("{id} didn't take the test event: {}", s(&v["error"]));
+            }
+        }
+        Sinks::Pause { id } => {
+            let v = c.call(Method::PATCH, &format!("{base}/{}", enc(&id)), Some(json!({ "paused": true }))).await?;
+            println!("{id} is {}: it holds the rows after its own pause row until you resume it", s(&v["status"]));
+        }
+        Sinks::Resume { id } => {
+            let v = c.call(Method::PATCH, &format!("{base}/{}", enc(&id)), Some(json!({ "paused": false }))).await?;
+            println!("{id} is {}: it takes every row since it paused", s(&v["status"]));
         }
     }
     Ok(())
@@ -6409,6 +6428,36 @@ async fn unseal(api: &Api, status: bool, nodes: Vec<String>) -> anyhow::Result<(
 
 /// A line read from the terminal on stdin without echoing it.
 pub(crate) fn read_hidden(prompt: &str) -> anyhow::Result<String> {
+    Ok(read_unechoed(prompt, false)?.trim_end_matches(['\r', '\n']).to_string())
+}
+
+/// What ends input typed at this platform's terminal.
+fn eof_hint() -> &'static str {
+    if cfg!(windows) { "Ctrl-Z, then Enter" } else { "Ctrl-D" }
+}
+
+/// A secret from stdin, never from argv. On a terminal it's asked for by `what` and read without
+/// echo: one line, ended by Enter, or with `multiline` everything up to the platform's end of
+/// input. Off a terminal (a pipe, a file) it's the whole of stdin, as given.
+pub(crate) fn read_secret(what: &str, multiline: bool) -> anyhow::Result<zeroize::Zeroizing<String>> {
+    if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+        let mut v = zeroize::Zeroizing::new(String::new());
+        std::io::stdin().read_to_string(&mut v).with_context(|| format!("reading {what} from stdin"))?;
+        return Ok(v);
+    }
+    let mut v = match multiline {
+        true => read_unechoed(&format!("{what} (not shown; paste it, then {}): ", eof_hint()), true)?,
+        false => read_unechoed(&format!("{what} (not shown): "), false)?,
+    };
+    if !multiline {
+        let n = v.trim_end_matches(['\r', '\n']).len();
+        v.truncate(n);
+    }
+    Ok(v)
+}
+
+/// Stdin read with the terminal's echo off: a line, or with `all` everything up to end of input.
+fn read_unechoed(prompt: &str, all: bool) -> anyhow::Result<zeroize::Zeroizing<String>> {
     use std::io::{BufRead as _, Write as _};
     eprint!("{prompt}");
     std::io::stderr().flush()?;
@@ -6436,9 +6485,44 @@ pub(crate) fn read_hidden(prompt: &str) -> anyhow::Result<String> {
         libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &t);
         Restore(was)
     };
-    let mut line = String::new();
-    std::io::stdin().lock().read_line(&mut line)?;
-    Ok(line.trim_end_matches(['\r', '\n']).to_string())
+    let mut text = zeroize::Zeroizing::new(String::new());
+    match all {
+        true => std::io::stdin().lock().read_to_string(&mut text)?,
+        false => std::io::stdin().lock().read_line(&mut text)?,
+    };
+    // Several lines pasted at a one-line prompt: the rest would reach the shell (and its history)
+    // once roll exits. Drop them, and keep nothing rather than the first line alone.
+    #[cfg(unix)]
+    if !all {
+        let mut pending: libc::c_int = 0;
+        // SAFETY: FIONREAD writes one c_int; tcflush only takes the descriptor.
+        if unsafe { libc::ioctl(libc::STDIN_FILENO, libc::FIONREAD, &mut pending) } == 0 && pending > 0 {
+            unsafe { libc::tcflush(libc::STDIN_FILENO, libc::TCIFLUSH) };
+            bail!("more than one line came in, and none of it was kept: pipe a value of several lines in from a file");
+        }
+    }
+    Ok(text)
+}
+
+/// Asks before something that can't be undone: on a terminal it says `what` and the person types
+/// `word` to go ahead; off one (a script, CI) it's refused unless `--yes` was passed.
+fn confirm_typed(yes: bool, what: &str, word: &str) -> anyhow::Result<()> {
+    use std::io::{BufRead as _, Write as _};
+    if yes {
+        return Ok(());
+    }
+    if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+        bail!("{what}: pass --yes to go ahead");
+    }
+    eprintln!("{what}.");
+    eprint!("Type {word} to go ahead: ");
+    std::io::stderr().flush()?;
+    let mut typed = String::new();
+    std::io::stdin().lock().read_line(&mut typed)?;
+    if typed.trim() != word {
+        bail!("nothing changed: that isn't {word}");
+    }
+    Ok(())
 }
 
 /// `text` into a new file at `path` that only this user can open: 0600, or on Windows an access
@@ -6677,6 +6761,18 @@ impl Relogin {
     }
 }
 
+/// Flags that keep an editor from copying the values into files of its own beside the temporary
+/// one, or after a crash (as sops does): vim's swap, backup, undo and viminfo files, emacs' backups,
+/// auto-saves and lock files. Other editors run as configured.
+fn editor_private_flags(editor: &str) -> &'static str {
+    let program = editor.split_whitespace().next().unwrap_or_default();
+    match std::path::Path::new(program).file_stem().and_then(|n| n.to_str()).unwrap_or_default() {
+        "vim" | "nvim" | "gvim" | "mvim" => " -n -i NONE --cmd \"set nobackup nowritebackup noundofile\"",
+        "emacs" => " --eval \"(setq make-backup-files nil auto-save-default nil create-lockfiles nil)\"",
+        _ => "",
+    }
+}
+
 /// `roll secrets edit`: the folder's own keys as a `.env` in `$EDITOR` (a 0600 file under
 /// `$XDG_RUNTIME_DIR` when there is one, removed afterwards), and what changed as one change.
 async fn edit(c: &Client<'_>, env: &str, request: bool, json_out: bool) -> anyhow::Result<()> {
@@ -6686,9 +6782,9 @@ async fn edit(c: &Client<'_>, env: &str, request: bool, json_out: bool) -> anyho
     std::fs::write(file.path(), &text)?;
     let editor = std::env::var("VISUAL").or_else(|_| std::env::var("EDITOR")).unwrap_or_else(|_| (if cfg!(windows) { "notepad" } else { "vi" }).into());
     #[cfg(windows)]
-    let status = crate::sys::shell(&format!("{editor} \"{}\"", file.path().display())).status().with_context(|| format!("running {editor}"))?;
+    let status = crate::sys::shell(&format!("{editor}{} \"{}\"", editor_private_flags(&editor), file.path().display())).status().with_context(|| format!("running {editor}"))?;
     #[cfg(not(windows))]
-    let status = std::process::Command::new("sh").arg("-c").arg(format!("{editor} \"$1\"")).arg("sh").arg(file.path()).status().with_context(|| format!("running {editor}"))?;
+    let status = std::process::Command::new("sh").arg("-c").arg(format!("{editor}{} \"$1\"", editor_private_flags(&editor))).arg("sh").arg(file.path()).status().with_context(|| format!("running {editor}"))?;
     anyhow::ensure!(status.success(), "{editor} exited with {status}: nothing applied");
     let edited = std::fs::read_to_string(file.path())?;
     drop(file);
@@ -8840,11 +8936,7 @@ async fn rotators(c: &Client<'_>, cmd: RotatorsCmd, json_out: bool) -> anyhow::R
         Ok(())
     };
     let url_from_stdin = || -> anyhow::Result<String> {
-        if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-            eprint!("The rotator's URL, then Enter and Ctrl-D: ");
-        }
-        let mut url = String::new();
-        std::io::stdin().read_to_string(&mut url).context("reading the URL from stdin")?;
+        let url = read_secret("The rotator's URL", false)?;
         let url = url.trim().to_string();
         if url.is_empty() {
             bail!("no URL on stdin");

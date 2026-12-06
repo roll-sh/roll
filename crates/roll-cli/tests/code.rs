@@ -418,6 +418,7 @@ async fn merge_queue_commands() {
 
     // Pause and resume print the queue.
     assert!(e.ok(&["code", "queue", "pause", "acme/api"]).await.contains("paused"));
+    assert_eq!(e.ok(&["code", "ci", "reset", "acme/api"]).await.trim(), "reset what CI keeps for acme/api");
     let v = e.json(&["code", "queue", "resume", "acme/api"]).await;
     assert_eq!(v["paused"], false);
 
@@ -1277,4 +1278,105 @@ async fn land_falls_back_to_a_github_pull_request_while_roll_is_down() {
     assert!(stderr(&out).contains("pull request #7") && stderr(&out).contains("landed"), "{}", stderr(&out));
     assert!(stdout(&out).contains("nothing queued"), "{}", stdout(&out));
     assert_eq!(e.json(&["code", "change", "show", c["id"].as_str().unwrap()]).await["state"], "landed");
+}
+
+/// GitLab, as far as the fallback uses it: merge requests opened (token, body) on its REST API,
+/// and git passed through to `git` (another roll code), so both are one origin as on a real host.
+async fn gitlab_merge_requests(git: String) -> (String, Arc<std::sync::Mutex<Vec<(String, Value)>>>) {
+    use axum::routing::post;
+    let opened: Arc<std::sync::Mutex<Vec<(String, Value)>>> = Arc::default();
+    let o = opened.clone();
+    let http = reqwest::Client::new();
+    let pass = move |method: axum::http::Method, uri: axum::http::Uri, headers: axum::http::HeaderMap, body: axum::body::Bytes| {
+        let (http, git) = (http.clone(), git.clone());
+        async move {
+            // Hop-by-hop headers and the body's framing stay with each connection.
+            use axum::http::header::{ACCEPT_ENCODING, CONNECTION, CONTENT_LENGTH, HOST, TRANSFER_ENCODING};
+            let own = |k: &axum::http::HeaderName| [HOST, CONNECTION, CONTENT_LENGTH, TRANSFER_ENCODING, ACCEPT_ENCODING].contains(k);
+            let mut req = http.request(method, format!("{git}{}", uri.path_and_query().map_or("", |p| p.as_str()))).body(body);
+            for (k, v) in headers.iter().filter(|(k, _)| !own(k)) {
+                req = req.header(k, v);
+            }
+            let res = req.send().await.unwrap();
+            let mut out = axum::http::Response::builder().status(res.status());
+            for (k, v) in res.headers().iter().filter(|(k, _)| !own(k)) {
+                out = out.header(k, v);
+            }
+            out.body(axum::body::Body::from(res.bytes().await.unwrap())).unwrap()
+        }
+    };
+    let router = axum::Router::new().fallback(pass).route(
+        "/api/v4/projects/{project}/merge_requests",
+        post(move |headers: axum::http::HeaderMap, axum::Json(b): axum::Json<Value>| {
+            let o = o.clone();
+            async move {
+                let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+                o.lock().unwrap().push((auth, b.clone()));
+                axum::Json(json!({
+                    "iid": 7, "state": "opened", "title": b["title"], "source_branch": b["source_branch"], "target_branch": b["target_branch"],
+                    "source_project_id": 1, "target_project_id": 1, "web_url": "https://gitlab.example/acme/app/-/merge_requests/7",
+                }))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (url, opened)
+}
+
+/// roll is down, and acme/app is connected to GitLab: `land` pushes a branch there and opens a
+/// merge request with the login git's credential helper has for the host (never asked for, never
+/// sent to roll), and queues the land as it does for GitHub.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn land_falls_back_to_a_merge_request_on_another_host() {
+    // GitLab: its git side is another roll code with real history, its REST API a stub.
+    let gl = env(None).await;
+    gl.ok(&["code", "owners", "create", "acme", "--org"]).await;
+    gl.ok(&["code", "create", "acme/app"]).await;
+    let token = gl.ok(&["code", "token", "create", "acme", "me"]).await.trim().to_string();
+    let seed = gl._dir.path().join("seed");
+    std::fs::create_dir_all(&seed).unwrap();
+    git_in(&seed, &["init", "-q", "-b", "main"]);
+    std::fs::write(seed.join("README.md"), "# app\n").unwrap();
+    git_in(&seed, &["add", "-A"]);
+    git_in(&seed, &["commit", "-qm", "initial"]);
+    git_in(&seed, &["push", "-q", &format!("{}/git/acme/app.git", gl.api), "main"]);
+    let (rest, opened) = gitlab_merge_requests(gl.api.clone()).await;
+
+    let e = env(None).await;
+    e.ok(&["code", "owners", "create", "acme", "--org"]).await;
+    e.ok(&["code", "create", "acme/app"]).await;
+    let remote = json!({
+        "kind": "gitlab", "connection": "hc_1", "base_url": rest, "path": "acme/app", "id": "1",
+        "web_url": format!("{rest}/acme/app"), "clone_url": format!("{rest}/git/acme/app.git"),
+        "mirror": { "state": "ok", "last_push_at": null, "behind": 0, "error": null }, "connected": true,
+    });
+    e._code.db.sql().execute("UPDATE repos SET source = 'gitlab', remote = ? WHERE name = 'app'", [remote.to_string()]).unwrap();
+    e.ok(&["code", "repo", "acme/app"]).await;
+
+    e.down.store(true, std::sync::atomic::Ordering::SeqCst);
+    e.write("new.txt", "written while roll was down\n");
+    let helper = format!("!f() {{ test \"$1\" = get && echo username=oauth2 && echo password={token}; }}; f");
+    let out = e
+        .cmd(&["code", "land", "acme/app", "new.txt", "-m", "while roll was down", "--base", "main"])
+        // A GITLAB_TOKEN is gitlab.com's (no GITLAB_HOST): never sent to this host.
+        .env("GITLAB_TOKEN", "glpat-for-gitlab-com")
+        .env_remove("GITLAB_HOST")
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "credential.helper")
+        .env("GIT_CONFIG_VALUE_0", &helper)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}\n{}", stdout(&out), stderr(&out));
+    assert!(stdout(&out).contains("queued on GitLab as merge request #7"), "{}", stdout(&out));
+    let (auth, mr) = opened.lock().unwrap()[0].clone();
+    assert_eq!(auth, format!("Bearer {token}"));
+    assert_eq!(mr["target_branch"], "main");
+    let branch = mr["source_branch"].as_str().unwrap().to_string();
+    assert!(branch.starts_with("roll/queued-"), "{branch}");
+    assert_eq!(gl.ok(&["code", "cat", &format!("acme/app@{branch}"), "new.txt"]).await, "written while roll was down\n");
+    assert!(!e.auth_seen.lock().unwrap().iter().any(|a| a.contains(&token)), "the host's token went to roll");
+    assert!(opened.lock().unwrap().iter().all(|(a, _)| !a.contains("glpat-for-gitlab-com")), "gitlab.com's token went to another host");
+    assert!(e.ok(&["code", "queued"]).await.contains("MR #7"));
 }

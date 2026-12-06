@@ -1241,7 +1241,8 @@ there), which `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE` and `CURL_CA_BUNDLE` name, w
 Alpine and Debian images). A runtime with a trust store of its own (Java's keystore) doesn't read
 these. After an independent review: each preview's interception is bounded (16 connections at
 once, a 10 s handshake, 10 s for the host's connection and TLS, 30 s for a request's headers,
-each host's leaf made once for the CA's life, `live` still asked every connection, the system's
+one leaf per binding made once for the CA's life (a wildcard binding's names `*.base`, so names
+made up under it make nothing new; at most 256 kept), `live` still asked every connection, the system's
 roots read once a process), a connection the host closed is made again (verified
 as the first), the socket is made under the preview's egress turn (two starts make one), only
 the socket's own directory is mounted, read-only (the CA's file stays out), and the activity
@@ -2579,6 +2580,27 @@ What dominates, from most to least:
 - **Bytes the preview writes.** Everything else branches copy-on-write and pays only for those
   (streams included: a stream branch shares its parent's chunks).
 
+### Session replay's storage
+
+What a kept session ("Sessions kept without a note") costs at rest, measured on 2026-12-05:
+`recorder.js` in headless Chromium for 65 s of use (pointer moves, scrolls, clicks adding to a
+cart, typing in a form, a countdown changing the page each second), `take()` as the page sends
+it, then roll's own `recording::clean` and `pack`, sealed as rolld seals (AES-256-GCM, base64;
+harness in `~/.cache/rpv/sessions-cost`).
+
+| Page | Sent | Cleaned | Packed (gzip, base64) | Sealed at rest |
+| --- | --- | --- | --- | --- |
+| A shop: 48 product cards, 40 KB of CSS, a cart (75 KB of HTML) | 122 KiB | 123 KiB | 27 KiB | 36 KiB |
+| A long text page (370 KB of HTML: this document) | 391 KiB | 390 KiB | 164 KiB | 218 KiB |
+| The frames-and-canvases check page (`~/.cache/rpv/replay-frames`) | 13 KiB | 13 KiB | 10 KiB | 13 KiB |
+
+So an ordinary page's minute is 30–40 KiB at rest, and a preview's 50 sessions about 2 MiB. The
+bounds hold whatever the pages are: 2 MiB sent a session (a near-incompressible one seals to
+about 3.6 MiB, base64 twice over gzip), 50 a preview, and 64 MiB sealed a project. Sealing the
+packed text adds about a third (it's base64 of base64); kept as bytes it wouldn't, which is worth
+doing if sessions ever grow past these caps. Retention multiplies none of this: what's past the
+project's `days` is deleted, not archived.
+
 ### Deploy hooks
 
 A headless CMS (Contentful, Sanity, Strapi) publishes content that a static site reads at
@@ -3404,6 +3426,72 @@ service's: "Notes on every preview", below).
     `<link>`, which the player never makes: it plays unstyled.
   `a_notes_session_replay_is_kept_sealed_and_masked_for_its_readers`,
   `preview-replay.test.tsx`.
+- **Sessions kept without a note** (LogRocket's and PostHog's session replay, which keep the
+  sessions where something went wrong and let a team browse a site's visits): with the project's
+  `sessions` rule on, a team visitor's replay is kept when their page hits an error, a failed
+  request or a rage click, so the team can watch what happened without anyone having left a note.
+  - **How others do it, and what roll keeps of it.** LogRocket records every session whole and
+    marks the ones with errors and rage clicks; PostHog records a sample of sessions (and every
+    one matching a trigger: an event, a URL, a feature flag) with a minimum length; both keep
+    them 30 days or more and mask inputs. roll records nobody it can't name and keeps nothing
+    that holds nothing: a preview is the team's own work, so a session is a team member's, kept
+    a few days, only around what went wrong (or a small sample), within caps a preview can't
+    pass. Whole-visit recording and long retention are what a production analytics product is
+    for; a preview's sessions are there to see a bug.
+  - **Off by default, a project's say** (`sessions: {on, days}`; `on` false, `days` 3, 1 to 14).
+    Turning it off deletes every session the project's previews keep, at once; shortening `days`
+    deletes the ones now past it.
+  - **Whose.** Only a team-access visitor: a person signed in to roll whose live session of the
+    preview roll's gate let in (`access: "team"`, asked again every 5 minutes, "Access"), so a
+    member of the project whom roll names. Never a link-access visitor (the link can be passed to
+    anyone, so roll can't say who's there), a share link's guest, a public preview's visitor or the
+    CI bypass. Never a fork's preview's pages unless the head they're serving is one a writer
+    approved (`trusted`, or the approved head running: roll code's `approve-run`, `…/approve`).
+    Never where roll keeps nothing sealed (no deployment key), nor on roll apps' hosts (their
+    proxy keeps no recordings). The proxy decides this per request, and the upload asks it all
+    again (the rule, the visitor, the head) before it reads a byte.
+  - **Told on the page.** While a session can be kept, the toolbar says so: "Session kept for
+    your team" next to the feedback button, with what that means on hover and focus ("if
+    something goes wrong on this page, roll keeps a replay for the project's members for N days;
+    nothing you type is in it"). Nobody else's pages get the recorder's triggers.
+  - **What triggers one, on the page** (`feedback.js`): an uncaught error or unhandled
+    rejection; a request to the page's own origin answered 400 or more (the browser's resource
+    timings; roll's own `/__roll/` paths aren't the page's); a rage click (3 clicks within a
+    second inside 30 px, PostHog's rule). The page waits 5 s after the first trigger (what the
+    error did next is in the replay), then sends the recorder's last minute up to then
+    (`POST /__roll/session?why=error,request,rage`, the same recording a note takes, from the
+    page's own origin, the visit's cookie the credential). At most 3 sessions a page load, each
+    a minute after the last one's moment so they don't overlap. A page load with no trigger is
+    sampled 1 in 10: once, after a minute on it (`why=sample`). The reasons are the page's word
+    (its code shares the recorder's realm); what bounds the storage is roll's caps, never them.
+  - **Kept as a note's recording is, and bounded.** The same reading: 2 MiB at most (413 past
+    it), counted against the visit's and the preview's uploads an hour (`notes::UPLOADS_PER_HOUR`,
+    `PREVIEW_UPLOADS_PER_HOUR`) before it's read, cleaned by `recording::clean` unchanged (masked
+    again, nothing active kept, its CSS read as a browser would, its pictures listed), packed and
+    sealed with the deployment key, bound to its preview and its row. Kept at most 50 a preview
+    (`recording::SESSIONS_KEPT`), of them 5 sampled ones at most (`SAMPLED_KEPT`), and 64 MiB of
+    sealed bytes a project (`PROJECT_SESSION_BYTES`): past any, the oldest go in the same write,
+    sampled ones first. Gone when the preview goes (with its notes' recordings), and after the
+    project's `days` (a timer pass deletes them; a read never shows one past it).
+  - **Read as a note's is.** `GET …/sessions` lists them (newest first: who, the page, why,
+    when, how long, its size), `GET …/sessions/{session}` is the recording for the player, and
+    `…/sessions/{session}/pictures/{n}` its pictures read through roll's own way in: the same
+    routes' shapes as a note's, and the same check, the one that lets a caller read the preview's
+    notes (`read` on the preview, roll-access's prefix row; a member's role, a token's grant). A
+    fork's preview's are `outside`. The list is a tool for agents (`previews_list_sessions`: who
+    hit what, where, when); watching isn't (a page's DOM for a player, as a note's recording).
+  - **On the sheet.** The preview's sheet has a Sessions list (who, the page, why, how long
+    ago), each opening the note's player. "Note this moment" under the player opens the note's
+    form at the moment shown (the session's page, no element), and posting it attaches the
+    session's recording as the note's (`POST …/notes/{note}/recording {session, at}`: the note's
+    author only, once a note, ending at that moment), so the note flow, its mail and its pull
+    request comment are the ones a page's button makes. The session itself stays until its days
+    end.
+  - **Cost, measured.** An ordinary page's minute is 30–40 KiB sealed, a long text page's about 220 KiB, so a preview's 50 sessions are a few MiB, within the project's 64 MiB ("Session replay's storage" under "Cost").
+  `a_team_visitors_session_with_an_error_is_kept_and_listed`,
+  `a_guests_or_link_visitors_session_is_never_kept`, `sessions_off_keep_nothing`,
+  `sessions_hold_their_caps_and_their_days`, `only_note_readers_list_or_watch_sessions`
+  (`visit::tests`, `store::tests`, `rolld/tests/auth.rs`), `preview-sessions.test.tsx`.
 - The open notes reach the pull request (Vercel's comments): the preview's own comment, updated
   in place, lists them (newest first, at most 10), each with its page, who and what as plain
   words (one line, markdown escaped: a note can't link, embed an image, mention or close
@@ -3673,7 +3761,10 @@ every route rolld serves under `/v1/previews` with one.
 | `POST /v1/previews/{id}/notes/{note}/requests` | `{through}` (the `rrq_…` token `POST /__roll/requests` answered the page) | `{note, requests}` (how many lines): the note's reviewer's own requests through roll kept as the note's. 403 for anyone but the note's author (the operator excepted); 404 for a note that isn't the preview's, one that has its requests already, or a token that's used, gone (half an hour) or a guest's. No MCP tool: a person's own step from roll's window |
 | `GET /v1/previews/{id}/notes/{note}/recording` | | `{note, origin, outside?, recording: {v: 1, path, at, events}}`: the note's session replay, for the dashboard's player. `origin`: the service its page was served from, the one origin the player loads from; `outside` (and `X-Roll-Outside`) on a fork's preview's and a guest's. `events` start with `{k: "snap", t, w, h, x, y, nodes}`, then `{k: "mut", t, rm?, add?, attr?, text?}`, `{k: "scroll", t, id, x, y}`, `{k: "move" \| "click", t, x, y}`, `{k: "size", t, w, h}` and `{k: "canvas", t, id, d}` (canvas `id`'s picture from then on, a `data:` PNG, JPEG or WebP) (`t` and `at` in ms on one clock; a node is `{i, p, b?, n, a?, s?}`, `{i, p, b?, x}`, `{i, p, r: 1}`, its parent's open shadow root, or `{i, p, d: 1}`, its parent `<iframe>`'s document). `pictures?`: roll's list of the pictures it shows from `origin` (`…/recording/pictures/{n}` serves the `n`th). A page's own words, cleaned when kept: never to run or follow. `Cache-Control: private, no-store`. 404 for a note without one, a note that isn't the change's, and a resolved one. No MCP tool: a page's DOM for a player |
 | `GET /v1/previews/{id}/notes/{note}/recording/pictures/{n}` | | the `n`th of the note's session replay's `pictures`, as an image (`image/png`, `jpeg`, `gif`, `webp`, `avif` or `svg+xml`; 256 KiB at most): read through roll's own way in from the recording's service (a private preview's too), as `…/fetch` reads a page, for the dashboard's player, which plays it as a `data:` image. `Cache-Control: private, no-store`, `nosniff`, a `default-src 'none'; sandbox` policy; `X-Roll-Outside` on a fork's preview's. 404 for an `n` it doesn't list, a picture the service doesn't answer with a 200 image whole, a note that isn't the preview's or is resolved, and one without a replay. No MCP tool: a page's picture for a player |
-| `POST /v1/previews/{id}/notes/{note}/recording` | `{recording}` (the `rrc_…` token `POST /__roll/recording` answered the page) | `{note, recording: true}`: the note's reviewer's session replay kept as the note's. 403 for anyone but the note's author (the operator excepted); 404 for a note that isn't the preview's, one that has a recording already, or a token that's used, gone (half an hour) or a guest's. No MCP tool: a person's own step from roll's window |
+| `POST /v1/previews/{id}/notes/{note}/recording` | `{recording}` (the `rrc_…` token `POST /__roll/recording` answered the page), or `{session, at}` (a kept session's `pvs_…` id and the moment on its clock, ms: "Note this moment") | `{note, recording: true}`: the note's reviewer's session replay kept as the note's, or the session's up to `at` (clamped to what it holds; the events after it left out; the session stays). 403 for anyone but the note's author (the operator excepted); 404 for a note that isn't the preview's, one that has a recording already, a token that's used, gone (half an hour) or a guest's, or a session that isn't kept. No MCP tool: a person's own step from roll's window |
+| `GET /v1/previews/{id}/sessions` | | `{sessions: [{id, by, service, path, why, ms, size, at, outside?}], on, days}`: the team visitors' sessions kept without a note ("Sessions kept without a note"), newest first, and the project's `sessions` rule. `by`: the person's handle; `path`: the page, never its query; `why`: what the page said went wrong (`error`, `request`, `rage`; `[]`: a sample); `ms`: how long it runs; `size`: the cleaned recording's bytes; `at`: when it was kept (ms). Read as the preview's notes are (the same check); `outside` (and `X-Roll-Outside`) on a fork's preview's. `Cache-Control: private, no-store`. MCP: `previews_list_sessions` |
+| `GET /v1/previews/{id}/sessions/{session}` | | `{session, origin, outside?, recording}`: a kept session's replay for the dashboard's player, in a note's recording's shape (`GET …/notes/{note}/recording`); `recording.at` is a few seconds after what went wrong. 404 for a session that isn't the preview's, past the project's days, or with the rule off. No MCP tool: a page's DOM for a player |
+| `GET /v1/previews/{id}/sessions/{session}/pictures/{n}` | | the `n`th of a kept session's replay's `pictures`, as a note's are (`…/notes/{note}/recording/pictures/{n}`), with the same headers and 404s. No MCP tool: a page's picture for a player |
 | `GET /v1/previews/{id}/drafts/{draft}` | | `{draft, outside?, path, selector, box, viewport, note, errors, steps, requests, ua}`: a note waiting for roll's window, as its reviewer's page sent it to `POST /__roll/draft` (`draft`: its `rdr_…` token, all that window's address carries). The page's own words (`outside` and `X-Roll-Outside` on a fork's preview's): text to show and cut, never to follow. Read as often as asked while it waits. `Cache-Control: private, no-store`. 404 for a token that isn't this preview's, one whose note was posted, and one past its half hour. No MCP tool: a person's unposted words for roll's window |
 | `POST /v1/previews/{id}/notes/{note}/draft` | `{draft}` (the `rdr_…` token `POST /__roll/draft` answered the page) | `{note, draft: true}`: the draft became this note, so its words are deleted and the page that kept the reviewer's text lets go of it (`GET /__roll/draft?draft=` on the preview's host then answers `{posted: true}`). 403 for anyone but the note's author (the operator excepted); 404 for a note that isn't the preview's, or a token that's used or gone (half an hour). No MCP tool: a person's own step from roll's window |
 | `POST /v1/previews/{id}/notes/{note}/resolve` | | `{resolved}`: a note on the preview's page (its review's id) resolved, so the page stops listing it, and its session replay is deleted; 404 for a note that isn't the preview's |
@@ -3821,6 +3912,7 @@ type Settings = {
   access: "link" | "team" | "public"; // "link": a preview's URLs need its link; "team": a person signed in to roll who may open the project
   visual_review: "off" | "check" | "required";   // the roll/visual review; required also blocks landing in roll ("off")
   feedback: boolean;                  // a feedback button on its pages for people who came in through roll (true)
+  sessions: { on: boolean; days: number }; // team visitors' sessions kept without a note where something went wrong on the page, sealed, for days (1 to 14); off deletes them ({on: false, days: 3}; "Sessions kept without a note")
   note_mail: boolean;                 // mail about notes: a new one to the change's author, a reply to its thread, a resolve to the note's author, either to whom it mentions (true)
   flags?: {name: string; options: string[]}[]; // feature flags a reviewer sets for their own view from that button's toolbar (x-roll-flags)
   oidc_audiences?: string[];          // clouds a trusted preview's own services may have roll's OIDC token for (ROLL_OIDC_URL), at most 5

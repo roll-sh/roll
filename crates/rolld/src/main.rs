@@ -189,7 +189,7 @@ struct Args {
     #[arg(long, env = "ROLL_PREVIEWS_NETWORKS", default_value = "10.253.0.0/16")]
     previews_networks: roll_net::subnets::Pool,
     /// roll code checks running at once from this node on Fargate (each its own task;
-    /// `ROLL_CODE_RUNNER`, see `isolation.rs`). On Docker, checks run in warm runners bounded by
+    /// `ROLL_CODE_RUNNER`, see `isolation.rs`). On Docker, checks run in containers packed within
     /// `ROLL_CODE_NODE_CPUS` and `ROLL_CODE_NODE_MEMORY_MB` instead (docs/code/ci.md).
     #[arg(long, env = "ROLL_CODE_RUNNER_CONCURRENCY", default_value_t = 2)]
     code_runner_concurrency: usize,

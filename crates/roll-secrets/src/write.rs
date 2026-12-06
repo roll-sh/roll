@@ -954,11 +954,15 @@ pub(crate) fn apply_approved(c: &Conn<'_>, dek: &Dek, mac: &crate::Keyring, env:
         steps.in_list("DELETE FROM key_hosts WHERE secret_id", &[], &gone);
         let recheck = format!("{}secret_id", crate::intercept::RECHECK_HOLDERS);
         steps.in_list_then(&recheck, &[], &gone, ")");
-        // A key's row keeps its id: an existing one is updated in place.
+        // A key's row keeps its id: an existing one is updated in place. A failed rotation's mark
+        // (health's `rotation_failing`) ends with the value or link it was about: set by hand,
+        // unlinked or linked elsewhere, there's nothing failing any more.
         steps.insert(
             "INSERT INTO secrets (id, project_id, env_id, path, key, owner, version, value, fp, comment, tags, link, link_state, refs, updated_at, updated_by, expires_at, weak, public, linked_by)",
             " ON CONFLICT (id) DO UPDATE SET path = excluded.path, version = excluded.version, value = excluded.value, fp = excluded.fp, comment = excluded.comment, tags = excluded.tags, link = excluded.link,
-               link_state = excluded.link_state, refs = excluded.refs, updated_at = excluded.updated_at, updated_by = excluded.updated_by, expires_at = excluded.expires_at, weak = excluded.weak, public = excluded.public, linked_by = excluded.linked_by",
+               link_state = excluded.link_state, refs = excluded.refs, updated_at = excluded.updated_at, updated_by = excluded.updated_by, expires_at = excluded.expires_at, weak = excluded.weak, public = excluded.public, linked_by = excluded.linked_by,
+               rotation_error = CASE WHEN excluded.fp = secrets.fp AND COALESCE(excluded.link, '') = COALESCE(secrets.link, '') THEN secrets.rotation_error ELSE NULL END,
+               rotation_failed_at = CASE WHEN excluded.fp = secrets.fp AND COALESCE(excluded.link, '') = COALESCE(secrets.link, '') THEN secrets.rotation_failed_at ELSE NULL END",
             20,
             &sets,
             |w, v| {

@@ -272,3 +272,20 @@ mod tests {
         assert!(!wip_title("é"));
     }
 }
+
+/// A pull request review.
+#[derive(Debug, Deserialize)]
+pub(super) struct Review {
+    pub id: u64,
+    #[serde(default)]
+    pub user: Option<User>,
+    /// `APPROVED`, `REQUEST_CHANGES`, `COMMENT`, `PENDING`, `REQUEST_REVIEW`.
+    #[serde(default, deserialize_with = "nullable")]
+    pub state: String,
+    #[serde(default)]
+    pub dismissed: bool,
+    #[serde(default)]
+    pub commit_id: Option<String>,
+    #[serde(default, deserialize_with = "nullable")]
+    pub body: String,
+}

@@ -15,6 +15,7 @@ use std::io::{BufRead, IsTerminal, Read, Write};
 use std::path::{Component, Path};
 
 mod fallback;
+mod host_login;
 mod ops;
 mod review;
 mod reviewer;
@@ -153,6 +154,9 @@ pub enum Code {
         #[arg(long)]
         watch: bool,
     },
+    /// What roll CI keeps for a repo: `reset` throws it away (its build outputs and caches).
+    #[command(subcommand)]
+    Ci(CiCmd),
     /// API tokens.
     #[command(subcommand)]
     Token(Token),
@@ -236,7 +240,7 @@ pub enum Code {
         /// chg_… or owner/repo#number
         change: String,
     },
-    /// What `land` and `change create` queued on GitHub while roll was unreachable (each lands
+    /// What `land` and `change create` queued on a repo's host while roll was unreachable (each lands
     /// through roll, or opens its change, once roll is back).
     Queued,
     /// Search a repository's code (default branch).
@@ -294,6 +298,13 @@ pub struct EditArgs {
     /// (`{"base", "message", "files"}`).
     #[arg(long)]
     stdin_json: bool,
+}
+
+#[derive(Subcommand)]
+pub enum CiCmd {
+    /// Throw away what CI keeps for owner/repo (build outputs and caches of landed runs): the next
+    /// checks start from the default branch's tree. Whoever manages the repo.
+    Reset { repo: String },
 }
 
 #[derive(Subcommand)]
@@ -433,16 +444,18 @@ pub enum Hosts {
     /// Connect an owner to a host with a token of theirs, checked with the host first.
     Add {
         owner: String,
-        /// gitlab, bitbucket, gitea or azure.
+        /// gitlab, bitbucket, bitbucket-dc (Bitbucket Data Center), gitea or azure.
         kind: String,
-        /// The host's web address (default its public one; required for gitea).
+        /// The host's web address (default its public one; required for gitea, bitbucket-dc and
+        /// azure).
         #[arg(long)]
         base_url: Option<String>,
         /// How the host takes the token, in its words (gitlab: access or oauth; bitbucket:
         /// access or api).
         #[arg(long)]
         scheme: Option<String>,
-        /// The account's username or email, where the host needs one (bitbucket).
+        /// The account's username or email, where the host needs one (bitbucket; bitbucket-dc: a
+        /// personal token's username, for git).
         #[arg(long)]
         username: Option<String>,
         /// Bitbucket's workspace.
@@ -1136,7 +1149,7 @@ fn land_result(json_out: bool, status: StatusCode, v: &Value) -> anyhow::Result<
 
 pub async fn run(api: &Api, json_out: bool, cmd: Code) -> anyhow::Result<()> {
     let c = Client { api, retry_after: Default::default() };
-    // What was queued on GitHub while roll was down goes through roll now, if it's back.
+    // What was queued on a host while roll was down goes through roll now, if it's back.
     fallback::replay(&c).await;
     let out = match cmd {
         Code::Owners { cmd: None } => {
@@ -1445,6 +1458,14 @@ pub async fn run(api: &Api, json_out: bool, cmd: Code) -> anyhow::Result<()> {
         }
         Code::Work(cmd) => return work(&c, json_out, cmd).await,
         Code::Watch { repo } => return watch(&c, json_out, &Spec::parse(&repo)?).await,
+        Code::Ci(CiCmd::Reset { repo }) => {
+            let v = c.post(&format!("{}/ci/reset", Spec::parse(&repo)?.path()), json!({})).await?;
+            if !json_out {
+                println!("reset what CI keeps for {}", s(&v["repo"]));
+                return Ok(());
+            }
+            v
+        }
         Code::Queue { cmd: Some(cmd), .. } => {
             let (repo, action) = match cmd {
                 QueueCmd::Pause { repo } => (repo, "pause"),

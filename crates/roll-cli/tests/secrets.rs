@@ -1650,6 +1650,25 @@ async fn envs_rm_previews_and_says_what_happened_and_envs_recover_brings_one_bac
     assert!(ok(&api, &[], &["secrets", "-p", "shop", "-e", "staging", "get", "HOST"], None).await.contains("db.internal"));
 }
 
+/// `purge` and a shorter `retention` destroy history: off a terminal (a script, CI) they refuse
+/// without `--yes`, saying what they'd destroy, and go ahead with it; a longer retention just goes.
+#[tokio::test]
+async fn purge_and_a_shorter_retention_refuse_off_a_terminal_without_yes() {
+    let Server { api, .. } = start().await;
+    let at = ["secrets", "-p", "shop", "-e", "staging"];
+    let run = |rest: &'static [&'static str]| [&at[..], rest].concat();
+    ok(&api, &[], &run(&["set", "FAKE_KEY=fake-one"]), None).await;
+    ok(&api, &[], &run(&["set", "FAKE_KEY=fake-two"]), None).await;
+    let refused = roll(&api, &[], &run(&["purge", "FAKE_KEY"]), None).await;
+    assert!(refused.code != Some(0) && refused.stderr.contains("destroys 1 older value of FAKE_KEY") && refused.stderr.contains("--yes"), "{}", refused.stderr);
+    assert!(!refused.stderr.contains("fake-one"), "{}", refused.stderr);
+    assert!(ok(&api, &[], &run(&["purge", "FAKE_KEY", "--yes"]), None).await.contains("Destroyed 1 older value of FAKE_KEY"));
+    let refused = roll(&api, &[], &run(&["retention", "30"]), None).await;
+    assert!(refused.code != Some(0) && refused.stderr.contains("past 30 days") && refused.stderr.contains("--yes"), "{}", refused.stderr);
+    assert!(ok(&api, &[], &run(&["retention", "30", "--yes"]), None).await.contains("after 30 days"));
+    assert!(ok(&api, &[], &run(&["retention", "60"]), None).await.contains("after 60 days"));
+}
+
 /// A fake vendor API on a local port, answering only `Bearer <token>`.
 async fn fake_api(token: &'static str, routes: axum::Router) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

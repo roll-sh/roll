@@ -1,7 +1,7 @@
 import { Fingerprint, LoaderCircle, Mail } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { onReauthRequired } from "@/lib/reauth";
-import { Dialog } from "./agents/ui/dialog";
+import { ShellDialog as Dialog } from "./lazy-dialogs";
 import { credentialJSON, passkeyProblem, passkeysSupported, requestOptions } from "@/lib/webauthn";
 
 const btn = "flex h-8 items-center justify-center gap-2 rounded-lg border border-line-2 bg-raised px-3 text-[12.5px] font-medium inset-shadow-highlight transition-colors hover:border-line-3 disabled:opacity-50";

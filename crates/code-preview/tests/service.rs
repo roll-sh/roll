@@ -1,10 +1,11 @@
 //! What triggers checks and previews, with a fake runner (no Docker): checks on every change
 //! head with stale results dropped, post-merge runs that coalesce, `broken-main` items opening
 //! once and closing on green, a broken roll.toml, repos without roll.toml, previews created and
-//! removed with their change, and checks resumed after a restart.
+//! removed with their change, checks resumed after a restart, and roll CI's decisions (a tree
+//! the queue tested, paths, rules from main, reuse, deferring).
 
 use async_trait::async_trait;
-use code_control::model::{Change, Check, CheckStatus, Preview, PreviewState, RepoRow};
+use code_control::model::{Change, Check, CheckStatus, DecisionKind, Preview, PreviewState, RepoRow};
 use code_control::{Code, Config, PreviewBackend, Ran, Runner, Tree};
 use code_preview::Service;
 use parking_lot::Mutex;
@@ -24,6 +25,8 @@ struct FakeRunner {
     plans: Mutex<usize>,
     runs: Mutex<Vec<(Option<String>, String)>>,
     untrusted: Mutex<Vec<String>>,
+    /// roll's runner can't run anything (an `Err` from `run`).
+    broken: std::sync::atomic::AtomicBool,
 }
 
 async fn read(tree: &Tree<'_>, name: &str) -> String {
@@ -34,13 +37,35 @@ async fn read(tree: &Tree<'_>, name: &str) -> String {
 impl Runner for FakeRunner {
     async fn plan(&self, _repo: &RepoRow, tree: &Tree<'_>) -> anyhow::Result<Vec<Check>> {
         *self.plans.lock() += 1;
+        // A roll.toml the runner can't use: a failed check, as the real runner plans it.
         if read(tree, "roll.toml").await.contains("broken-config") {
-            anyhow::bail!("roll.toml: unknown key `broken-config`");
+            let summary = Some("roll.toml: unknown key `broken-config`".to_string());
+            return Ok(vec![Check { name: "roll.toml".into(), status: CheckStatus::Failure, source: "runner".into(), url: None, summary, started_at: None, finished_at: None, decision: None, diagnosis: None }]);
         }
-        Ok(vec![Check { name: "test".into(), status: CheckStatus::Queued, source: "runner".into(), url: None, summary: None, started_at: None, finished_at: None }])
+        let queued = |name: &str| Check { name: name.into(), status: CheckStatus::Queued, source: "runner".into(), url: None, summary: None, started_at: None, finished_at: None, decision: None, diagnosis: None };
+        let mut plan = vec![queued("test")];
+        if read(tree, "roll.toml").await.contains("[checks.lint]") {
+            plan.push(queued("lint"));
+        }
+        Ok(plan)
     }
 
     async fn run(&self, _repo: &RepoRow, change: Option<&Change>, tree: &Tree<'_>, check: &Check) -> anyhow::Result<Ran> {
+        if self.broken.load(std::sync::atomic::Ordering::SeqCst) {
+            anyhow::bail!("couldn't pull the image");
+        }
+        // `lint` can't be run by roll's runner while the tree has `lint-broken`.
+        if check.name == "lint" {
+            if !read(tree, "lint-broken").await.is_empty() {
+                anyhow::bail!("couldn't pull lint's image");
+            }
+            return Ok(Check { status: CheckStatus::Success, summary: Some("ok".into()), ..check.clone() }.into());
+        }
+        // The registry says the check's image doesn't exist: the runner reports `Spec` about it.
+        if read(tree, "unrunnable").await == "image" {
+            let k = Check { status: CheckStatus::Failure, summary: Some("manifest unknown".into()), ..check.clone() };
+            return Ok(Ran::couldnt_run(k, code_control::Cause::Spec, Some(code_control::About::Image)));
+        }
         if let Ok(ms) = read(tree, "delay").await.parse::<u64>() {
             tokio::time::sleep(Duration::from_millis(ms)).await;
         }
@@ -88,7 +113,10 @@ struct App {
 async fn app(start: bool, toml: &str) -> App {
     let dir = tempfile::tempdir().unwrap();
     let objects = Objects::new(&StorageConfig::Local(dir.path().join("objects"))).unwrap();
-    let code = Code::open(Config::local(dir.path().to_path_buf()), objects).unwrap();
+    let mut config = Config::local(dir.path().to_path_buf());
+    // roll's own failures are tried again quickly here.
+    config.ci_retry = code_control::ci::Retry { first: Duration::from_millis(50), attempts: 2, probe: Duration::from_millis(200) };
+    let code = Code::open(config, objects).unwrap();
     let runner = Arc::new(FakeRunner::default());
     code.create_owner(&code_control::Caller::Admin, "acme", code_control::model::OwnerKind::Org, None).unwrap();
     let repo = code.create_repo(&code_control::Caller::Admin, &json!({ "owner": "acme", "name": "web" })).await.unwrap();
@@ -98,7 +126,7 @@ async fn app(start: bool, toml: &str) -> App {
     }
     let a = App { code, runner, repo, _dir: dir };
     if !toml.is_empty() {
-        a.land(json!({ "roll.toml": { "content": toml }, "status": { "content": "pass" } })).await;
+        a.land(json!({ "roll.toml": { "content": toml }, "status": { "content": "pass" }, "src/main": { "content": "main" } })).await;
     }
     a
 }
@@ -123,6 +151,51 @@ impl App {
     fn main_runs(&self) -> Vec<String> {
         self.runner.runs.lock().iter().filter(|(c, _)| c.is_none()).map(|(_, n)| n.clone()).collect()
     }
+
+    fn runs(&self) -> usize {
+        self.runner.runs.lock().len()
+    }
+
+    /// The repo as it is now (its land policy).
+    fn repo(&self) -> RepoRow {
+        self.code.repo_by_id(&self.repo.id).unwrap()
+    }
+
+    /// Land through the merge queue, tested by the same fake runner.
+    async fn queue(&self) {
+        self.code.set_runner(self.runner.clone());
+        self.code.update_repo(&code_control::Caller::Admin, "acme", "web", &json!({ "land_policy": "queue" })).await.unwrap();
+        self.code.start_queues().unwrap();
+    }
+
+    async fn enqueue(&self, c: &Change) {
+        self.code.enqueue(&self.repo(), &self.get(&c.id), code_control::model::Lane::Normal, &code_control::Caller::Admin).await.unwrap();
+    }
+
+    fn landed(&self, c: &Change) -> Option<()> {
+        (self.get(&c.id).state == code_control::model::ChangeState::Landed).then_some(())
+    }
+
+    /// The post-merge run of main's head finished green (its decisions and history kept).
+    fn main_green(&self) -> Option<()> {
+        let head = code_control::cs_id(&self.code.head(&self.repo).unwrap()?);
+        (self.code.db.repo_queue(&self.repo.id).unwrap().last_green.as_deref() == Some(head.as_str())).then_some(())
+    }
+
+    /// The default branch's last pass of `test`, as roll CI recorded it.
+    fn last_main_pass(&self) -> Option<String> {
+        let settings = code_control::settings::Settings::default();
+        let v = self.code.ci_view(&self.repo, &settings).unwrap();
+        v["checks"].as_array()?.iter().find(|k| k["name"] == "test")?["last_main_pass"].as_str().map(str::to_string)
+    }
+
+    fn check(&self, c: &Change) -> Option<Check> {
+        self.get(&c.id).checks.into_iter().find(|k| k.name == "test" && k.status.finished())
+    }
+}
+
+fn decided(k: &Check) -> DecisionKind {
+    k.decision.as_ref().map(|d| d.kind).unwrap_or_else(|| panic!("{k:?} has no decision"))
 }
 
 async fn until<T>(what: &str, secs: u64, mut f: impl FnMut() -> Option<T>) -> T {
@@ -258,8 +331,9 @@ async fn interrupted_checks_resume_after_a_restart() {
     let interrupted = a.change(json!({ "x": { "content": "1" }, "n": { "content": "i" } })).await;
     let finished = a.change(json!({ "y": { "content": "1" }, "n": { "content": "f" } })).await;
     let external = a.change(json!({ "z": { "content": "1" }, "n": { "content": "e" } })).await;
-    a.code.report_check(&interrupted, &json!({ "name": "test", "status": "running", "source": "runner" })).unwrap();
-    a.code.report_check(&finished, &json!({ "name": "test", "status": "success", "source": "runner" })).unwrap();
+    let runner_check = |status| Check { name: "test".into(), status, source: "runner".into(), url: None, summary: None, started_at: None, finished_at: None, decision: None, diagnosis: None };
+    a.code.put_check(&interrupted, None, &runner_check(CheckStatus::Running)).unwrap();
+    a.code.put_check(&finished, None, &runner_check(CheckStatus::Success)).unwrap();
     a.code.report_check(&external, &json!({ "name": "ci", "status": "running" })).unwrap();
 
     Service::new(a.code.clone(), a.runner.clone()).recover();
@@ -268,8 +342,11 @@ async fn interrupted_checks_resume_after_a_restart() {
     })
     .await;
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let ran: Vec<String> = a.runner.runs.lock().iter().map(|(_, n)| n.clone()).collect();
+    let ran: Vec<String> = a.runner.runs.lock().iter().filter(|(c, _)| c.is_some()).map(|(_, n)| n.clone()).collect();
     assert_eq!(ran, ["i"], "finished checks and external checks aren't re-run");
+    // The default branch's head wasn't checked green before the restart: it runs again.
+    until("the default branch's head checked", 10, || a.main_green()).await;
+    assert_eq!(a.main_runs().len(), 1, "{:?}", a.main_runs());
     assert_eq!(a.get(&external.id).checks[0].status, CheckStatus::Running, "an external check is the reporter's to finish");
 }
 
@@ -346,7 +423,8 @@ impl code_preview::pool::Backend for Counting {
     async fn ensure_image(&self, _image: &str) -> Result<(), code_preview::isolation::Couldnt> {
         Ok(())
     }
-    async fn run(&self, job: &code_preview::pool::Job, _fs: code_preview::pool::Fs<'_>, _tail: Arc<Mutex<code_preview::docker::Tail>>) -> code_preview::pool::Finished {
+    async fn abort(&self, _: &str) {}
+    async fn run(&self, _name: &str, job: &code_preview::pool::Job, _fs: code_preview::pool::Fs<'_>, _tail: Arc<Mutex<code_preview::docker::Tail>>) -> code_preview::pool::Finished {
         use std::sync::atomic::Ordering::SeqCst;
         let now = self.running.fetch_add(1, SeqCst) + 1;
         self.most.fetch_max(now, SeqCst);
@@ -378,10 +456,10 @@ impl code_preview::pool::Backend for Counting {
         Ok(Vec::new())
     }
     async fn remove_leftovers(&self) {}
-    async fn upper_bytes(&self, _: &str) -> anyhow::Result<u64> {
+    async fn upper_usage(&self, _: &str) -> anyhow::Result<code_preview::pool::Usage> {
         unreachable!()
     }
-    async fn usage_mb(&self) -> Option<u64> {
+    async fn usage(&self) -> Option<code_preview::pool::Usage> {
         None
     }
 }
@@ -394,7 +472,7 @@ async fn checks_pack_onto_the_node_by_what_they_ask_for() {
                 [checks.c]\nimage = \"busybox\"\nrun = \"300\"\n[checks.big]\nimage = \"busybox\"\nrun = \"300\"\ncpus = 2\n";
     let a = app(false, toml).await;
     let backend = Arc::new(Counting::default());
-    let config = code_preview::PoolConfig { node: Size { millicpus: 3000, memory_mb: 65536 }, disk_mb: 1 << 10, promote_every: Duration::ZERO, max_layers: 16, keep: Duration::from_secs(3600), promote_max_mb: 8 << 10 };
+    let config = code_preview::PoolConfig { node: Size { millicpus: 3000, memory_mb: 65536 }, disk_mb: 1 << 10, promote_every: Duration::ZERO, max_layers: 16, keep: Duration::from_secs(3600), promote_max_mb: 8 << 10, promote_max_entries: 600_000, disk_max_entries: 5_000_000 };
     let pool = code_preview::Pool::new(backend.clone(), config);
     let runner = code_preview::CheckRunner::pooled(Arc::new(code_preview::docker::Docker), pool.clone());
     let cs = a.code.head(&a.repo).unwrap().unwrap();
@@ -565,4 +643,225 @@ async fn secrets_unavailable_are_rolls() {
     assert_eq!(couldnt(&r), (code_control::Cause::Roll, None));
     let r = run_on(Arc::new(FakeIsolation::default()), None, SECRETS_TOML).await;
     assert_eq!(couldnt(&r), (code_control::Cause::Roll, None));
+}
+
+/// roll CI: a tree the merge queue tested green lands without its post-merge run running it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tree_the_queue_tested_isnt_run_again_after_landing() {
+    let a = app(true, TOML).await;
+    until("the first post-merge run", 10, || (a.main_runs().len() == 1).then_some(())).await;
+    a.queue().await;
+    // Two changes in one batch: its tip is a tree neither change's head had, so the queue runs it.
+    a.code.set_queue_paused(&a.repo(), &code_control::Caller::Admin, true).unwrap();
+    let x = a.change(json!({ "x": { "content": "1" } })).await;
+    let y = a.change(json!({ "y": { "content": "1" } })).await;
+    until("both changes' checks", 10, || (a.check(&x).is_some() && a.check(&y).is_some()).then_some(())).await;
+    a.enqueue(&x).await;
+    a.enqueue(&y).await;
+    let before = a.runs();
+    a.code.set_queue_paused(&a.repo(), &code_control::Caller::Admin, false).unwrap();
+    until("the batch to land", 10, || a.landed(&x).and(a.landed(&y))).await;
+    let head = code_control::cs_id(&a.code.head(&a.repo).unwrap().unwrap());
+    until("the post-merge run of the tip", 10, || (a.last_main_pass().as_deref() == Some(head.as_str())).then_some(())).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(a.runs(), before + 1, "the queue ran the tip once; the post-merge run took its pass");
+    assert!(a.code.db.ci_counters(&a.repo.id).unwrap().tested_tree >= 1);
+}
+
+/// roll CI: a check whose `paths` didn't change is skipped, says why, and counts for the rule that
+/// requires it, so the change lands without a run anywhere.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_check_whose_paths_didnt_change_is_skipped_and_the_change_still_lands() {
+    let toml = format!("{TOML}paths = [\"src/**\"]\n[queue]\nrequire_change_checks = true\n");
+    let a = app(true, &toml).await;
+    until("the first post-merge run", 10, || (a.main_runs().len() == 1).then_some(())).await;
+    a.queue().await;
+    let c = a.change(json!({ "docs/a.md": { "content": "hi" } })).await;
+    let k = until("the change's check", 10, || a.check(&c)).await;
+    assert_eq!((k.status, decided(&k)), (CheckStatus::Skipped, DecisionKind::Skipped));
+    assert!(k.summary.as_deref().unwrap().starts_with("skipped: nothing under src/** changed since its merge base cs_"), "{k:?}");
+    a.enqueue(&c).await;
+    until("the change to land", 10, || a.landed(&c)).await;
+    until("the post-merge decision", 10, || (a.code.db.ci_counters(&a.repo.id).unwrap().skipped == 3).then_some(())).await;
+    assert_eq!(a.runs(), 1, "skipped on the change, in the queue and after landing");
+}
+
+/// roll CI: the rules are the default branch's. A change that edits roll.toml runs everything, and
+/// a change carrying an older roll.toml (one that would skip) gets the default branch's rules.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_rules_are_the_default_branchs_and_editing_roll_toml_runs_everything() {
+    let scoped = format!("{TOML}paths = [\"src/**\"]\n");
+    let a = app(true, &scoped).await;
+    until("the first post-merge run", 10, || (a.main_runs().len() == 1).then_some(())).await;
+    let edits = a.change(json!({ "roll.toml": { "content": format!("{scoped}# tuned\n") } })).await;
+    let k = until("the roll.toml change's check", 10, || a.check(&edits)).await;
+    assert_eq!((k.status, decided(&k)), (CheckStatus::Success, DecisionKind::Run));
+    assert!(k.decision.unwrap().reason.starts_with("runs: roll.toml changed, so every check runs"));
+
+    // main drops `paths`; a change branched before that still has them in its tree.
+    let old_main = code_control::cs_id(&a.code.head(&a.repo).unwrap().unwrap());
+    a.land(json!({ "roll.toml": { "content": TOML } })).await;
+    let input = json!({ "title": "docs", "message": "docs", "base": old_main, "files": { "docs/a.md": { "content": "hi" } } });
+    let c = a.code.create_change(&a.repo, &code_control::Caller::Admin, &input, None).await.unwrap();
+    let k = until("the old-based change's check", 10, || a.check(&c)).await;
+    assert_eq!((k.status, decided(&k)), (CheckStatus::Success, DecisionKind::Run), "main's rule has no paths: it runs");
+}
+
+/// roll CI: a pass on the same inputs stands for a run (and says where it came from); a fork's
+/// head reads none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_passed_result_is_reused_and_an_untrusted_head_gets_none() {
+    let a = app(true, &format!("{TOML}paths = [\"src/**\"]\n")).await;
+    until("the first post-merge run", 10, || (a.main_runs().len() == 1).then_some(())).await;
+    let first = a.change(json!({ "src/a": { "content": "1" } })).await;
+    until("the first change's check", 10, || a.check(&first)).await;
+    let runs = a.runs();
+    let same = a.change(json!({ "src/a": { "content": "1" }, "docs/b.md": { "content": "x" } })).await;
+    let k = until("the second change's check", 10, || a.check(&same)).await;
+    assert_eq!((k.status, decided(&k)), (CheckStatus::Success, DecisionKind::Reused));
+    let d = k.decision.unwrap();
+    assert_eq!(d.from.as_deref(), Some(a.get(&first.id).head.as_str()));
+    assert!(d.reason.starts_with("reused: passed on the same inputs (src/** and its spec)"), "{}", d.reason);
+    assert_eq!(a.runs(), runs);
+
+    let input = json!({ "title": "fork", "message": "fork", "files": { "src/a": { "content": "1" }, "n": { "content": "fork" } } });
+    let fork = a.code.create_change_as(&a.repo, &code_control::Caller::Admin, &input, None, false).await.unwrap();
+    a.code.approve_run(&a.repo, &code_control::Caller::Admin, &fork).unwrap();
+    let k = until("the fork's check", 10, || a.check(&fork)).await;
+    assert_eq!((k.status, decided(&k)), (CheckStatus::Success, DecisionKind::Run));
+    assert_eq!(a.runs(), runs + 1);
+}
+
+/// roll CI: with `[ci] select = "auto"`, a check history says won't fail is left to the merge
+/// queue, which still tests the tree before it lands: a change that breaks it never lands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_opted_in_deferral_still_runs_before_the_tree_lands_on_a_queue_repo() {
+    let a = app(true, &format!("{TOML}[ci]\nselect = \"auto\"\n")).await;
+    until("the first post-merge run", 10, || a.main_green()).await;
+    a.queue().await;
+    a.code
+        .db
+        .update_ci_stats(&a.repo.id, "test", |s| {
+            s.runs = 200;
+            s.failures = 1;
+            s.prefixes.insert("status".into(), [40, 0]);
+        })
+        .unwrap();
+    let c = a.change(json!({ "status": { "content": "fail" } })).await;
+    let k = until("the change's check", 10, || a.check(&c)).await;
+    assert_eq!((k.status, decided(&k)), (CheckStatus::Skipped, DecisionKind::Deferred));
+    let d = k.decision.unwrap();
+    assert_eq!(d.stage.as_deref(), Some("queue"));
+    assert!(d.reason.starts_with("deferred to the merge queue, which tests it before it lands: it failed 1 of its last 200 runs"), "{}", d.reason);
+    assert_eq!(a.runs(), 1, "nothing ran on the change");
+
+    a.enqueue(&c).await;
+    until("the queue to eject it", 10, || (a.get(&c.id).queue.as_ref().map(|q| q.state.as_str()) == Some("ejected")).then_some(())).await;
+    assert!(a.runs() >= 2, "the queue ran it");
+    let head = a.code.head(&a.repo).unwrap().unwrap();
+    assert_eq!(&a.code.store.read_file(&a.repo.id, &head, "status").await.unwrap().unwrap().data[..], b"pass", "the change that breaks it never landed");
+}
+
+/// roll CI: when roll couldn't run the post-merge checks itself (its runner failed), nothing is
+/// blamed: no broken-main item, no revert. It tries again, shows it on the repo, and clears once
+/// a run works.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_post_merge_run_roll_couldnt_do_reverts_nothing() {
+    let a = app(true, &format!("{TOML}[main]\nauto_revert = true\n")).await;
+    until("the first post-merge run", 10, || a.main_green()).await;
+    a.runner.broken.store(true, std::sync::atomic::Ordering::SeqCst);
+    a.land(json!({ "n": { "content": "2" } })).await;
+    let t = until("roll's trouble shown", 10, || a.code.ci_trouble(&a.repo.id).into_iter().find(|t| t.scope == "main" && t.state == "stalled")).await;
+    assert!(t.said().contains("couldn't run test") && t.why.contains("couldn't pull the image"), "{t:?}");
+    assert!(a.broken().is_empty(), "no broken-main item");
+    assert!(a.code.db.changes(&a.repo.id, None, 50).unwrap().iter().all(|c| !c.title.starts_with("Revert")), "nothing reverted");
+    a.runner.broken.store(false, std::sync::atomic::Ordering::SeqCst);
+    until("a run that works", 10, || a.code.ci_trouble(&a.repo.id).is_empty().then_some(())).await;
+    until("main green again", 10, || a.main_green()).await;
+}
+
+/// roll CI: after a merge, an image gone upstream (the runner says `Spec`, about the image) on a
+/// landing that only edited another field of the check's table is roll's: retried and shown,
+/// nothing reverted, no broken-main item.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_vanished_image_after_a_merge_is_rolls() {
+    let a = app(true, &format!("{TOML}[main]\nauto_revert = true\n")).await;
+    until("the first post-merge run", 10, || a.main_green()).await;
+    a.land(json!({ "roll.toml": { "content": format!("{TOML}timeout = 60\n[main]\nauto_revert = true\n") }, "unrunnable": { "content": "image" } })).await;
+    let t = until("roll's trouble shown", 10, || a.code.ci_trouble(&a.repo.id).into_iter().find(|t| t.scope == "main")).await;
+    assert!(t.why.contains("manifest unknown"), "{t:?}");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(a.broken().is_empty(), "no broken-main item");
+    assert!(a.code.db.changes(&a.repo.id, None, 50).unwrap().iter().all(|c| !c.title.starts_with("Revert")), "nothing reverted");
+}
+
+/// roll CI: one check roll couldn't run after a merge doesn't hide another's real failure on the
+/// same head: the failure is reported, the head is never green, and the other is retried.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_errored_post_merge_check_hides_no_real_failure() {
+    let lint = "[checks.lint]\nimage = \"busybox\"\nrun = \"true\"\n";
+    let a = app(true, &format!("{TOML}{lint}")).await;
+    until("the first post-merge run", 10, || a.main_green()).await;
+    a.land(json!({ "status": { "content": "fail" }, "lint-broken": { "content": "x" } })).await;
+    let item = until("a broken-main item", 10, || a.broken().into_iter().next()).await;
+    assert!(item.body.contains("test"), "{}", item.body);
+    let t = until("lint retried", 10, || a.code.ci_trouble(&a.repo.id).into_iter().find(|t| t.scope == "main")).await;
+    assert_eq!(t.check, "lint");
+    assert!(a.main_green().is_none());
+}
+
+/// roll secrets that count how often they're read.
+#[derive(Default)]
+struct CountingSecrets(std::sync::atomic::AtomicUsize);
+
+#[async_trait]
+impl code_control::SecretEnv for CountingSecrets {
+    async fn for_repo(&self, _: &str, _: &str, _: &str) -> anyhow::Result<Vec<(String, String)>> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(vec![("TOKEN".into(), "s3cr3t-value".into())])
+    }
+    async fn for_owner(&self, _: &str, _: &str, _: &str, _: &str, _: code_control::Asker<'_>) -> anyhow::Result<code_control::Revealed> {
+        anyhow::bail!("not in this test")
+    }
+    async fn leaks(&self, _: &str, _: Vec<String>) -> anyhow::Result<Vec<code_control::FoundLeak>> {
+        Ok(Vec::new())
+    }
+}
+
+/// A check's secrets are read only once it has room to run: a size the node never has refuses
+/// it without reading any, and a check waiting behind another holds none while it waits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn secrets_are_read_only_for_a_run_about_to_start() {
+    use code_preview::pool::Size;
+    use std::sync::atomic::Ordering::SeqCst;
+    let toml = "[checks.hog]\nimage = \"busybox\"\nrun = \"800\"\ncpus = 2\n\
+                [checks.waits]\nimage = \"busybox\"\nrun = \"10\"\nsecrets = \"staging\"\n\
+                [checks.huge]\nimage = \"busybox\"\nrun = \"10\"\nsecrets = \"staging\"\ncpus = 4\n";
+    let a = app(false, toml).await;
+    let backend = Arc::new(Counting::default());
+    let config = code_preview::PoolConfig { node: Size { millicpus: 2000, memory_mb: 65536 }, disk_mb: 1 << 10, promote_every: Duration::ZERO, max_layers: 16, keep: Duration::from_secs(3600), promote_max_mb: 8 << 10, promote_max_entries: 600_000, disk_max_entries: 5_000_000 };
+    let pool = code_preview::Pool::new(backend.clone(), config);
+    let secrets = Arc::new(CountingSecrets::default());
+    let runner = Arc::new(code_preview::CheckRunner::pooled(Arc::new(code_preview::docker::Docker), pool).with_secrets(secrets.clone()));
+    let cs = a.code.head(&a.repo).unwrap().unwrap();
+    let run = |n: &'static str| {
+        let (runner, code, repo) = (runner.clone(), a.code.clone(), a.repo.clone());
+        tokio::spawn(async move {
+            let tree = Tree { code: &code, repo: &repo.id, cs, stage: code_control::Stage::Change, trusted: true };
+            runner.run(&repo, None, &tree, &code_preview::runner::queued(n)).await.unwrap()
+        })
+    };
+    // Past the node: refused for its size, no secret read.
+    let huge = run("huge").await.unwrap();
+    assert_eq!(huge.outcome, code_control::RunOutcome::CouldntRun { cause: code_control::Cause::Spec, about: Some(code_control::About::Size) });
+    assert_eq!(secrets.0.load(SeqCst), 0);
+    // Behind a check holding the whole node: nothing read while it waits, read once it runs.
+    let hog = run("hog");
+    until("the hog to run", 10, || (backend.running.load(SeqCst) == 1).then_some(())).await;
+    let waits = run("waits");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(secrets.0.load(SeqCst), 0, "a check waiting for room read its secrets");
+    let (hog, waits) = (hog.await.unwrap(), waits.await.unwrap());
+    assert_eq!((hog.check.status, waits.check.status), (CheckStatus::Success, CheckStatus::Success), "{:?}", waits.check.summary);
+    assert_eq!(secrets.0.load(SeqCst), 1);
 }

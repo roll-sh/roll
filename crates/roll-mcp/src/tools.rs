@@ -874,6 +874,8 @@ static TOOLS: &[Tool] = &[
             q("source", Ty::Str, "Only rows of this kind: mcp (tool calls), api (token requests), session (people's changes), product (products' events), access (changes to tokens), accounts (sign-ins), gateway (sign-ins to MCP servers)"),
             q("product", Ty::Str, "Only this product"),
             q("decision", Ty::Str, "allow, deny or ask"),
+            q("since", Ty::Int, "Only rows at or after this time (unix ms)"),
+            q("before", Ty::Int, "Only rows before this time (unix ms); also the next page: the oldest row's at"),
             q("limit", Ty::Int, "At most (default 100)"),
         ],
     ),
@@ -2071,6 +2073,7 @@ static TOOLS: &[Tool] = &[
     t("previews_list_mail", "A preview's mail (the emails it sent)", "The mail a preview's services sent, caught and never delivered: who to, subject, when (for checking a sign-up or receipt flow). It can hold production's data: reveal.", "previews", "GET", "/v1/previews/{id}/mail", &[req("id", "Preview id")]),
     t("previews_read_mail", "Read a preview's mail", "One caught message as text.", "previews", "GET", "/v1/previews/{id}/mail/{mail}", &[req("id", "Preview id"), req("mail", "Message id from previews_list_mail")]),
     t("previews_list_notes", "A preview's notes", "Notes people left on a preview's pages through its feedback button and nobody has resolved yet: page, element, what they said, who, when (the latest 500), and each reviewer's own requests through roll in the 2 minutes before their note (requests: method, path, status, ms, and trace for previews_get_trace).", "previews", "GET", "/v1/previews/{id}/notes", &[req("id", "Preview id")]),
+    t("previews_list_sessions", "A preview's kept sessions", "Team members' visits to a preview's pages that roll kept because something went wrong on them (the project's sessions rule): who, which page, why (error: an uncaught error; request: a request answered 400 or more; rage: repeated clicks; none: a sample), when, how long, newest first. Watching one is the dashboard's (a page's DOM for its player); a note left on one carries it.", "previews", "GET", "/v1/previews/{id}/sessions", &[req("id", "Preview id")]),
     t("previews_project_notes", "A project's open preview notes", "The notes people left on the pages of every preview of a project that nobody has resolved yet, newest first, a page at a time: each with its preview (preview, title, change, repo, number), page, element, what they said, who, when, its replies, and unanswered when nobody but its author has said anything under it. Only the previews this token reads. next is the after of the page that follows (null: the last). previews_list_notes has one preview's, with its reviewer's requests.", "previews", "GET", "/v1/previews/projects/{project}/notes", &[req("project", "Workspace project"), q("state", Ty::Choice(&["open", "unanswered"]), "open (the default), or only the notes nobody has answered"), q("limit", Ty::Int, "Notes a page, 1 to 100 (50)"), q("after", Ty::Str, "The next of the page before")]),
     t("previews_note_crop", "A note's element, as its reviewer saw it", "The picture of the element a preview note is about, cropped from the page by roll's own browser at the reviewer's viewport after their last steps (previews_list_notes says crop and crop_as when there's one), as an image you can look at: what the note means by \"this\". 404 until a screenshot run has taken it.", "previews", "GET", "/v1/previews/{id}/notes/{note}/crop", &[req("id", "Preview id"), req("note", "Note id from previews_list_notes")]),
     t("previews_resolve_note", "Resolve a preview note", "Mark a note left on a preview page's feedback button as dealt with, so the page stops listing it (after fixing what it asked).", "previews", "POST", "/v1/previews/{id}/notes/{note}/resolve", &[req("id", "Preview id"), req("note", "Note id from previews_list_notes")]),
@@ -3110,6 +3113,8 @@ mod tests {
             // A share link's guests' notes (`by` `guest:…`); across a project, every note and reply
             // on a fork's preview too (`a_projects_open_notes_across_its_previews`).
             "previews_list_notes", "previews_project_notes",
+            // A kept session's page path, as its page's recording names it.
+            "previews_list_sessions",
         ];
         const NONE: &[(&str, &str)] = &[
             ("previews_delete", "roll's state of it"),

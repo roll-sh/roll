@@ -165,6 +165,7 @@ fn review_row(r: &Row<'_>) -> code_sql::Result<Review> {
         seq: r.get(17)?,
         ai: r.get::<_, Option<String>>(18)?.and_then(|a| serde_json::from_str(&a).ok()),
         outside: r.get::<_, i64>(19)? != 0,
+        decides: super::decides(&r.get::<_, String>(9)?),
         stale: false,
         threads: None,
     })

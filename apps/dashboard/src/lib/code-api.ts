@@ -101,7 +101,7 @@ export interface GithubLink {
 }
 
 /** The hosts roll code connects to (docs/code/hosts.md). */
-export type HostKind = "github" | "gitlab" | "bitbucket" | "gitea" | "azure" | "git";
+export type HostKind = "github" | "gitlab" | "bitbucket" | "bitbucket-dc" | "gitea" | "azure" | "git";
 
 export interface HostFeatures {
   issues: boolean;
@@ -146,6 +146,10 @@ export interface Remote {
   hook_id: string | null;
   /** Set while roll is still reading the host's merge requests and issues, a budget a look. */
   catching_up: string | null;
+  /** What roll couldn't do on the host that a person should know, by merge request ("#12: …"). */
+  notes?: string[];
+  /** Which product a gitea-kind host is, as its connection learned; absent when unknown. */
+  product?: "gitea" | "forgejo";
   installation_id?: number;
 }
 
@@ -160,6 +164,12 @@ export interface HostConnection {
   label: string | null;
   created_by: string | null;
   created_at: number;
+  /** Who the token acts as on the host, as its records name them; null until the host says. */
+  account: string | null;
+  /** Why the host can't say who the token is, when it can't: its comments and approvals aren't read. */
+  account_note: string | null;
+  /** Which product a gitea-kind host is (Gitea or Forgejo); null when unknown. */
+  product: "gitea" | "forgejo" | null;
   /** `owner/name` of the repos connected through it. */
   repos: string[];
 }
@@ -377,6 +387,8 @@ export interface Blocker {
     | "state"
     | "draft"
     | "untrusted"
+    | "settings"
+    | "ci"
     | "checks"
     | "needs_approval"
     | "needs_codeowner"
@@ -388,6 +400,7 @@ export interface Blocker {
     | "secret_leak"
     | "secret_missing"
     | "secret_unstored"
+    | "host_verdict"
     | (string & {});
   message: string;
   /** `secret_leak`, `secret_missing`: the roll secrets key, and the environments it's about. */
@@ -478,6 +491,80 @@ export interface Check {
   summary: string | null;
   started_at: number | null;
   finished_at: number | null;
+  /** What roll CI decided for a runner check, and why (docs/code/ci-decisions.md). */
+  decision?: CheckDecision;
+  /** A model's read of a failed check (the owner's model features on): advice, never a verdict. */
+  diagnosis?: CheckDiagnosis;
+}
+
+export interface CheckDiagnosis {
+  what: string;
+  cause: string;
+  look_at: { path: string; why: string }[];
+  model: string;
+}
+
+/** `POST …/ci/suggest`: a model's `paths` rules, as the roll.toml they'd make. Nothing is applied. */
+export interface CiSuggestion {
+  suggestions: { check: string; paths: string[]; why: string }[];
+  /** A change's `files` input (`roll.toml`); null when nothing usable came back. */
+  files: Record<string, { content: string }> | null;
+  model: string | null;
+  note: string;
+}
+
+export type DecisionKind = "run" | "skipped" | "blocked" | "reused" | "tested_tree" | "deferred" | "removed";
+
+export interface CheckDecision {
+  kind: DecisionKind;
+  reason: string;
+  /** `reused` / `tested_tree`: the changeset whose pass stands for this run (`cs_…`). */
+  from?: string;
+  /** `deferred`: the stage that runs it instead; `reused`: where the pass came from. */
+  stage?: "change" | "queue" | "main";
+  /** It failed, its history says it's flaky, and it ran once more. */
+  retried?: boolean;
+  /** roll couldn't run it (its runner, not the check): never a pass. */
+  errored?: boolean;
+  /** Its tree's roll.toml asks for what can't run (no such image…): the tree's failure. */
+  unrunnable?: boolean;
+}
+
+/** `GET …/ci`: what roll CI's decisions saved in a repo, each check's history, the rules in force. */
+export interface CiView {
+  repo: string;
+  counters: {
+    ran: number;
+    skipped: number;
+    reused: number;
+    tested_tree: number;
+    deferred: number;
+    retried: number;
+    /** The runs avoided, at each check's average run time. */
+    saved_ms: number;
+    since: number | null;
+  };
+  checks: {
+    name: string;
+    runs: number;
+    failures: number;
+    flakes: number;
+    mean_ms: number;
+    flaky: boolean;
+    last_main_pass: string | null;
+    /** The path prefixes changes touched, most failures first (20 at most). */
+    prefixes: { prefix: string; runs: number; failures: number }[];
+  }[];
+  rules: {
+    select: "all" | "auto";
+    reuse_hours: number;
+    checks: Record<string, { paths: string[]; needs: string[]; reuse: boolean }>;
+  };
+  /** roll.toml on the default branch couldn't be read; defaults apply. */
+  error: string | null;
+  trouble: CiTrouble[];
+  /** `paths` patterns that name nothing on the default branch (their checks always run) or match no file there. */
+  problems: string[];
 }
 
 export type PreviewState = "creating" | "running" | "sleeping" | "failed";
@@ -635,7 +722,21 @@ export type ChangeInput = { title: string; body?: string; work_item?: string; au
 
 // ── merge queue ──
 
-export type QueueState = "idle" | "paused" | "testing" | "bisecting" | "landing";
+export type QueueState = "idle" | "paused" | "held" | "retrying" | "stalled" | "testing" | "bisecting" | "landing";
+
+/** roll couldn't run a check itself (its runner): retried, shown, never blamed on a change. */
+export interface CiTrouble {
+  scope: "queue" | "main";
+  state: "retrying" | "stalled";
+  check: string;
+  attempt: number;
+  of: number;
+  why: string;
+  since: number;
+  /** The queue's: the batch's change numbers, in landing order (empty for the default branch). */
+  changes: number[];
+  said: string;
+}
 
 export interface QueueBatch {
   id: string;
@@ -698,6 +799,7 @@ export interface Queue {
   settings: QueueSettings;
   /** Newest default-branch head whose checks all passed. */
   last_green: string | null;
+  trouble?: CiTrouble | null;
 }
 
 export interface AuditEntry {
@@ -728,6 +830,8 @@ export interface QueueEvent {
   paused: boolean;
   depth: number;
   batch: QueueBatch | null;
+  /** roll couldn't run a check itself: what it says (`Queue.trouble.said`). */
+  trouble: string | null;
 }
 
 // ── reviews ──
@@ -759,6 +863,9 @@ export interface Review {
   url: string | null;
   /** Its author can't push to the repo (MCP's lockdown withholds it). */
   outside?: boolean;
+  /** Its verdict counts toward the rules; false for reviews shown for information (Gitea's and
+   * Forgejo's). Absent on older servers: counts. */
+  decides?: boolean;
   /** It reviewed an older revision. */
   stale: boolean;
   dismissed: boolean;
@@ -1595,7 +1702,11 @@ export function createCodeApi(
     moveLane: (id: string, lane: Lane) => call<Change>("PATCH", `${ch(id)}/enqueue`, { lane }),
     dequeue: (id: string) => call<Change>("DELETE", `${ch(id)}/enqueue`),
     queue: (repo: string) => call<Queue>("GET", `${rp(repo)}/queue`),
+    ci: (repo: string) => call<CiView>("GET", `${rp(repo)}/ci`),
+    ciSuggest: (repo: string) => call<CiSuggestion>("POST", `${rp(repo)}/ci/suggest`),
     pauseQueue: (repo: string) => call<Queue>("POST", `${rp(repo)}/queue/pause`),
+    /** Throw away what roll CI keeps for the repo (its build outputs and caches): managers only. */
+    resetCi: (repo: string) => call<{ repo: string; reset: boolean }>("POST", `${rp(repo)}/ci/reset`),
     resumeQueue: (repo: string) => call<Queue>("POST", `${rp(repo)}/queue/resume`),
     audit: (repo: string) => call<AuditEntry[]>("GET", `${rp(repo)}/audit`),
     closeChange: (id: string) => call<Change>("POST", `${ch(id)}/close`),

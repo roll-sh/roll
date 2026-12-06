@@ -750,9 +750,14 @@ pub fn open(args: &crate::Args, home: &Path, workspace: Arc<roll_workspace::Work
     }
     secrets.watch_workspace();
     // Two sweepers: work in roll (expired leases and environments, due rotations, old audit
-    // rows), and deliveries outside it (notices, syncs, sinks), so a slow platform holds up neither.
+    // rows), and deliveries outside it (notices, syncs, backups), so a slow platform holds up neither.
     sweeper(secrets.clone(), "local", Secrets::sweep_local);
     sweeper(secrets.clone(), "outbound", Secrets::sweep_outbound);
+    // Audit sinks: a few tasks of their own, every 5 s, each sink claimed in a write: a slow SIEM
+    // holds up one of them, never notices, syncs, backups or another tenant's sinks.
+    for _ in 0..roll_secrets::sinks::SINK_WORKERS {
+        sweeper_every(secrets.clone(), "audit sinks", Secrets::sweep_sinks, 5);
+    }
     // Rotations that wait on a product (a leaked live link's: roll apps may redeploy for 15
     // minutes): tasks of their own, so neither of the others waits for them, and often, so a
     // leak's rotation starts within seconds. Rotations whose node stopped midway are recorded and

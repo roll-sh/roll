@@ -4659,18 +4659,6 @@ impl Store {
         Ok(self.db.query_row("SELECT COUNT(*) FROM link_keys WHERE service = ? AND kind = ? AND ref = ? AND (names <> '[]' OR request IS NOT NULL)", [service, kind.as_str(), r#ref], |r| r.get::<_, i64>(0))? > 0)
     }
 
-    /// The services other than `service` whose keys for a link to `kind` `ref` in `env` are in
-    /// their own folder (written, no request open), with that link's options (JSON): roll
-    /// secrets may share one credential between them.
-    pub fn others_moved(&self, service: &str, env: &str, kind: LinkKind, r#ref: &str) -> Result<Vec<(String, String)>> {
-        let rows: Vec<(String, String, Option<String>, String)> = self.db.query(
-            "SELECT k.service, k.names, k.request, COALESCE(l.options, '{}') FROM link_keys k JOIN links l ON l.service = k.service AND l.kind = k.kind AND l.ref = k.ref JOIN services s ON s.id = k.service WHERE k.env = ? AND k.kind = ? AND k.ref = ? AND k.service <> ? AND s.deleted_at IS NULL",
-            params![env, kind.as_str(), r#ref, service],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )?;
-        Ok(rows.into_iter().filter(|(_, names, request, _)| request.is_none() && names != "[]").map(|(s, _, _, o)| (s, o)).collect())
-    }
-
     /// A link's [`LinkKeys`] in `env` kept; nothing to keep (no name, no request, no refusal)
     /// deletes them.
     pub fn put_link_keys(&self, service: &str, env: &str, kind: LinkKind, r#ref: &str, keys: &LinkKeys) -> Result<()> {

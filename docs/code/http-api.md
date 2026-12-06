@@ -69,10 +69,10 @@ PATCH /v1/code/owners/{owner} {display_name?, bio?, url?} → Owner the owner's 
 Repo = {
   id, owner, name, full_name /* "owner/name" */, description: string | null,
   visibility: "public" | "private",
-  source: "native" | "github" | "gitlab" | "bitbucket" | "gitea" | "azure" | "git" /* the host it's connected to */, default_branch,
+  source: "native" | "github" | "gitlab" | "bitbucket" | "bitbucket-dc" | "gitea" | "azure" | "git" /* the host it's connected to */, default_branch,
   head: cs id | null, head_git: sha | null, generation, created_at, updated_at,
   land_policy: "post_merge" | "queue" /* "required_checks" is accepted as an old name for "queue" */,
-  required_checks: string[] /* checks every change must have passed before it's queued (any source) */,
+  required_checks: string[] /* checks every change must have passed before it's queued: roll's own check when roll runs one, an outside report only for a check roll doesn't run */,
   clone_url /* https://roll.sh/owner/name.git */, web_url /* https://roll.sh/owner/name */,
   remote: null | Remote /* where else it's kept, for every connected repo (GitHub's App too): read this */,
   github: null | {installation_id, owner, repo, url,  /* the GitHub App's link, as before `remote`; kept until clients read `remote` */
@@ -88,7 +88,7 @@ Repo = {
           merges_daily: number[] /* 30 daily counts, oldest first */,
           queue_batch: number /* changes in the merge queue's batch being tested now; 0 when none */}
 }
-Remote = {kind: "github" | "gitlab" | "bitbucket" | "gitea" | "azure" | "git",
+Remote = {kind: "github" | "gitlab" | "bitbucket" | "bitbucket-dc" | "gitea" | "azure" | "git",
           connection: string | null /* the owner's host connection (hc_…); null for a plain git remote and for GitHub's App */,
           base_url /* the host's web address, or a plain remote's origin */, path /* on the host: group/sub/project */,
           id: string | null /* the host's own id for the repository: a rename never hands it to someone else */,
@@ -98,6 +98,9 @@ Remote = {kind: "github" | "gitlab" | "bitbucket" | "gitea" | "azure" | "git",
           default_branch_protected: bool | null, hook_id: string | null /* roll's webhook on the host; null: roll polls */,
           catching_up: string | null /* set while roll is still reading the host's merge requests and issues: a look reads
             at most a budget of them, page by page, and the next goes on from the host's cursor */,
+          notes?: string[] /* what roll couldn't do on the host that a person should know, by merge request ("#12: roll's approval on
+            Gitea could not be withdrawn: …"); absent when none */,
+          product?: "gitea" | "forgejo" /* which product a gitea-kind host is, as its connection learned; absent when unknown */,
           installation_id?: number /* GitHub only */}
 GET    /v1/code/repos?owner= → Repo[]
 POST   /v1/code/repos {owner, name, description?, visibility?, default_branch?, source} → Repo   409 name taken, or the old name of a renamed repo a project's required previews rules hold (the error names it); a GitHub source needs the admin token, or the owner's own GitHub authorization (see GitHub); a host or git source needs someone who manages the owner (see Hosts)
@@ -184,7 +187,16 @@ POST /land  {base, message, files…, ref?, bypass?} | {changeset, ref?, bypass?
 ```
 Check   = {name, status: "queued" | "running" | "success" | "failure" | "cancelled" | "skipped",
            source: "runner" | "external" | "github", url: string | null, summary: string | null,
-           started_at: number | null, finished_at: number | null}
+           started_at: number | null, finished_at: number | null,
+           decision?: {kind: "run" | "skipped" | "blocked" | "reused" | "tested_tree" | "deferred" | "removed", reason: string,
+                       from?: string /* reused, tested_tree: the changeset whose pass stands (cs_…) */,
+                       stage?: "change" | "queue" | "main" /* deferred: who runs it instead; reused: where the pass came from */,
+                       retried?: true /* failed, flaky by its history, ran once more */,
+                       errored?: true /* roll couldn't run it (its runner, not the check): never a pass, never an excuse */,
+                       unrunnable?: true /* its tree's roll.toml asks for what can't run (no such image…): the tree's failure */}
+             /* roll CI's, on runner checks only (docs/code/ci-decisions.md); a reported check has none */,
+           diagnosis?: {what, cause, look_at: [{path, why}] /* 5 at most */, model}
+             /* a model's read of a failed runner check on a trusted change, with the owner's reviewer on: advice only */}
 Preview = {state: "creating" | "running" | "sleeping" | "failed", url: string | null,
            postgres: {project_id, branch_id} | null, redis: {db_id} | null, error: string | null, created_at,
            environment?: {id /* pv_… */, slug, state /* roll previews' Preview.state */,
@@ -220,7 +232,7 @@ Change  = {id, repo_id, repo /* full name */, number /* per-repo, from 1 */, tit
            state: "open" | "queued" | "landed" | "conflict" | "closed",
            base, head, revision, work_item: string | null, branch: string | null /* git branch it was pushed as */,
            github_pr: number | null, github_url: string | null /* the merge request's number and URL on any host */,
-           origin: null | {host: "github" | "gitlab" | "bitbucket" | "gitea" | "azure", number, url: string | null} /* the host's merge request */,
+           origin: null | {host: "github" | "gitlab" | "bitbucket" | "bitbucket-dc" | "gitea" | "azure", number, url: string | null} /* the host's merge request */,
            trusted: bool /* false for a pull request from a fork: no automatic checks or preview */,
            run_approved: bool /* a writer approved running this untrusted change's current head */,
            outside: bool /* !trusted: written by someone outside the repo; MCP's lockdown withholds its text */,
@@ -233,11 +245,13 @@ Change  = {id, repo_id, repo /* full name */, number /* per-repo, from 1 */, tit
            notices?: Blocker[] /* what it should know but needn't block on: secret_missing (it reads an environment variable a roll secrets environment doesn't set), secret_unstored (a credential roll secrets doesn't hold, unless roll.toml makes it a blocker); absent when none */,
            review: ReviewSummary /* see Reviews */,
            created_at, updated_at}
-Blocker   = {kind: "state" | "draft" | "untrusted" | "checks" | "needs_approval" | "needs_codeowner" | "changes_requested"
+Blocker   = {kind: "state" | "draft" | "untrusted" | "checks" | "settings" /* queue repos: the default branch's roll.toml can't be used, the queue holds */
+                   | "ci" /* queue repos: roll couldn't run the queue's checks lately; holds the queue, keeps no change out of line */ | "needs_approval" | "needs_codeowner" | "changes_requested"
                    | "unresolved_threads" | "review_pending" | "review_required"
                    | "visual" /* its preview's pages differ from main's and nobody accepted them (visual_review = "required") */
                    | "secret_leak" /* it adds a roll secrets value; names keys, never values (docs/secrets.md) */
                    | "secret_missing" /* a notice, on a trusted change in a repo that isn't public: it reads an environment variable some roll secrets environment doesn't set (the key only) */
+                   | "host_verdict" /* a notice, on a change from a host's merge request: roll's account's approval there couldn't be taken back (why), retried */
                    | "secret_unstored" /* a notice, or a blocker with roll.toml's [secrets] unstored_credentials = "block": it adds a credential
                                           roll secrets doesn't hold (kind, path and line, never the value; the first 20, then one counting the rest);
                                           one its provider said is revoked or invalid (validity.result "invalid") stays a notice */
@@ -274,7 +288,11 @@ PATCH /v1/code/changes/{id}/enqueue {lane: "urgent" | "normal"} → Change     w
      the batch being tested moves for the next batch. Recorded in the audit log (`queue_lane`).
 DELETE /v1/code/changes/{id}/enqueue → Change (back to "open"; 409 if it isn't queued)
 POST /v1/code/changes/{id}/close → Change
-POST /v1/code/changes/{id}/checks {name, status, url?, summary?, head?} → Change
+POST /v1/code/changes/{id}/checks {name, status, url?, summary?, head?, source?: "external" | "github"} → Change
+     /* a reported check is its own row (keyed by source): it never overwrites or stands for roll's runner's
+        check of the same name, and its `skipped` passes nothing; source "runner" is refused (400).
+        Outside CI that filters by path reports a check it didn't need to run as `success`, with a
+        summary saying so ("no changes under src/"): `skipped` keeps a required check unmet */
      head: the changeset the check ran on (any unique prefix); 409 if the change has moved past it
 POST /v1/code/changes/{id}/preview → Change · DELETE → Change
 GET  /v1/code/changes/{id}/unstored/{fingerprint} → UnstoredTarget            writers
@@ -305,9 +323,17 @@ GET  /v1/code/repos/{owner}/{repo}/queue → Queue          readable by whoever 
 POST /v1/code/repos/{owner}/{repo}/queue/pause → Queue    writers; the batch being tested finishes
 POST /v1/code/repos/{owner}/{repo}/queue/resume → Queue
 GET  /v1/code/repos/{owner}/{repo}/audit → AuditEntry[]   writers; newest first, 200 at most
+GET  /v1/code/repos/{owner}/{repo}/ci → Ci                readable by whoever can read the repo
+POST /v1/code/repos/{owner}/{repo}/ci/suggest → {suggestions: [{check, paths, why}], files: {"roll.toml": {content}} | null, model, note}
+                                                          writers; a model's paths rules for checks without one, as a change's
+                                                          `files`; nothing applied. 422: the reviewer is off, no roll.toml, no model, past the cap
+POST /v1/code/repos/{owner}/{repo}/ci/reset → {repo, reset: true}
+                                                         managers (not agent tokens); throws away what roll CI
+                                                         keeps for the repo (docs/code/ci.md); audited `ci_reset`
 
 Queue = {repo /* full name */, policy: "post_merge" | "queue",
-         state: "idle" | "paused" | "testing" | "bisecting" | "landing", paused: bool,
+         state: "idle" | "paused" | "held" /* the default branch's roll.toml can't be used (settings.error) */
+                | "retrying" | "stalled" /* roll couldn't run a check itself: see trouble */ | "testing" | "bisecting" | "landing", paused: bool,
          batch: null | {id /* qb_… */, changes: string[] /* change ids, landing order */, tip: string | null,
                         started_at, state: "testing" | "bisecting" | "landing",
                         testing_prefix: number | null /* how many of `changes` (from the first) the test running
@@ -319,7 +345,19 @@ Queue = {repo /* full name */, policy: "post_merge" | "queue",
          settings: {checks: string[] | null /* [queue] checks; null: every [checks.*] */, change_checks: string[],
                     batch_size, timeout_s, require_change_checks: bool, auto_revert: bool,
                     error: string | null /* roll.toml on the default branch couldn't be read; defaults apply */},
-         last_green: string | null /* newest default-branch head whose checks all passed */}
+         last_green: string | null /* newest default-branch head whose checks all passed */,
+         trouble: null | {scope: "queue", state: "retrying" | "stalled", check, attempt, of, why, since,
+                          changes: number[] /* the batch's change numbers, in landing order */, said}
+                  /* roll couldn't run a check (its runner, or a base that couldn't answer): retried, a batch
+                     past the bound halved, never blamed on a change; over when a batch lands or ejects one */}
+Ci    = {repo, counters: {ran, skipped, reused, tested_tree, deferred, retried,
+                         saved_ms /* the avoided runs at each check's average */, since: number | null},
+         checks: [{name, runs, failures, flakes, mean_ms, flaky: bool, last_main_pass: string | null,
+                   prefixes: [{prefix, runs, failures}] /* most failures first, 20 at most */}],
+         rules: {select: "all" | "auto", reuse_hours, checks: {[name]: {paths: string[], needs: string[], reuse: bool}}},
+         error: string | null,
+         trouble: [{scope: "queue" | "main", state: "retrying" | "stalled", check, attempt, of, why, since, changes: number[] /* queue only */, said}],
+         problems: string[] /* paths patterns that name nothing on the default branch (their checks always run) or match no file there */}    /* docs/code/ci-decisions.md */
 Entry = {id, change, number, title, author, position: number | null, lane, state: EntryState, error: string | null,
          output: string | null, batch: string | null, enqueued_at, enqueued_by: string | null, finished_at: number | null}
 AuditEntry = {id, at, actor, action: "queue_bypass" | "queue_pause" | "queue_resume" | "queue_lane" | "approve_run"
@@ -341,6 +379,7 @@ Reviewer = {kind: "user" | "agent" | "app" | "roll", name, app: string | null /*
 Review   = {id /* rv_… */, change, revision /* the change revision it reviewed */, head, reviewer: Reviewer,
             verdict: "approve" | "request_changes" | "comment", body, source: "roll" | "github", url: string | null,
             outside: bool /* its author can't push to the repo (GitHub's author_association, or a roll caller without write access); MCP's lockdown withholds it */,
+            decides: bool /* its verdict counts toward the rules; false for reviews shown for information (Gitea's and Forgejo's: hosts/gitea.md) */,
             stale: bool /* reviewed an older revision */, dismissed: bool, dismissed_by: string | null,
             dismiss_reason: string | null, created_at, updated_at,
             ai: null | ReviewAi /* roll's reviewer only, see "roll's reviewer" */,
@@ -637,7 +676,7 @@ same slots.
 landed  = {changeset, git_commit: sha | null, ref, generation, message, author, change: string | null, files: number, at, count}
 change  = Change      work = WorkItem      preview = {change, preview: Preview, became?: ("ready" | "failed" | "visual_change" | "regressions")[]}
 check   = {change, check: Check}  |  {changeset, status: Status} /* a commit status was posted */
-queue   = {state, paused, depth, batch: Queue.batch}   a summary: refetch GET …/queue for the entries
+queue   = {state, paused, depth, batch: Queue.batch, trouble: string | null /* Queue.trouble.said */}   a summary: refetch GET …/queue for the entries
 review  = Review      thread = Thread
 push    = {ref /* refs/heads/… */, before: sha | null /* null: created */, after: sha | null /* null: deleted */,
            pusher: string | null, accepted: bool, reason: string | null /* why it was rejected (or queued) */}
@@ -1336,12 +1375,18 @@ GET    /v1/code/hosts → {hosts: [{kind, name, available /* this server can con
 # or the admin); writes are 401 anonymous and 403 to agent tokens, review apps and other owners;
 # reads are 404 to them. Tokens are sealed with ROLL_SECRET_KEY (422 without it) and never answered.
 Connection = {id /* hc_… */, kind, base_url, scheme: string | null, username: string | null, workspace: string | null,
-              label: string | null, created_by: string | null, created_at, repos: string[] /* owner/name connected through it (in lists) */}
+              label: string | null, created_by: string | null, created_at,
+              account: string | null /* who the token acts as on the host, as its records name them (GitLab's and Gitea's
+                                        username, Bitbucket's {uuid}, Azure's unique name); null until the host says */,
+              product: "gitea" | "forgejo" | null /* which product a gitea-kind host is (Forgejo answers /api/forgejo/v1/version); null when unknown */,
+              account_note: string | null /* why the host can't say who the token is, when it can't: until it can,
+                                             comments and verdicts on its repos aren't read (no @roll, no host approvals) */,
+              repos: string[] /* owner/name connected through it (in lists) */}
 GET    /v1/code/owners/{owner}/hosts → {connections: Connection[]}
 POST   /v1/code/owners/{owner}/hosts {kind, base_url? /* default the host's public one; required for gitea, and for azure
        (https://dev.azure.com/<organization>) */, token,
        scheme? /* how the host takes the token, its own words: gitlab access | oauth, bitbucket access | api, azure pat | entra */,
-       username? /* a bitbucket API token's account email */, workspace? /* required for bitbucket */, label?} → 201 Connection
+       username? /* a bitbucket API token's account email; bitbucket-dc: a personal token's username, for git (roll asks the server when it's left out) */, workspace? /* required for bitbucket */, label?} → 201 Connection
        made only once the host takes the token (one page of the repositories it reaches); 422 the host refused it;
        400 github (roll's App) or git (a plain remote's login goes with the repo), or what the host needs is missing
 DELETE /v1/code/owners/{owner}/hosts/{id} → 204   the token is forgotten; repos connected through it stay, disconnected
