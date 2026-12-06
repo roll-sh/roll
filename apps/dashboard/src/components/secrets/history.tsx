@@ -1,5 +1,5 @@
 import { ArrowLeft, Columns2, Download, Flame, History as HistoryIcon, RotateCcw, X } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { needsApproval, type Change, type Environment, type SecretType, type Version } from "@/lib/secrets-api";
 import { Dialog } from "../agents/ui/dialog";
 import { ItemWhat } from "./requests";
@@ -30,14 +30,23 @@ export function HistoryDrawer({ env, drawer, onClose, onDrawer, onChanged }: { e
   useEffect(() => {
     if (drawer) setShown(drawer);
   }, [drawer]);
+  const close = useRef(onClose);
+  close.current = onClose;
+  // Escape closes it from wherever the keyboard is, first: in the capture phase, so the canvas's
+  // panel around it (`workspace/inspector.tsx`) and the list's own Escape see it handled and wait
+  // for the next one. Subscribed once per opening: a listener swapped while an Escape is being
+  // dispatched (another handler re-rendering the page) would miss that Escape. An open dialog or
+  // menu has its own Escape.
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !e.defaultPrevented && !(e.target as HTMLElement | null)?.closest("[role=dialog], [role=menu]")) onClose();
+      if (e.key !== "Escape" || e.defaultPrevented || (e.target as HTMLElement | null)?.closest?.("[role=dialog], [role=menu]")) return;
+      e.preventDefault();
+      close.current();
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [open]);
   // In the flow beside the list on a very wide screen (the list narrows as it slides in); over it
   // below that, where narrowing squeezed the list and wrapped its buttons, and full width on a phone.
   return (

@@ -63,6 +63,11 @@ pub enum Issue {
     Expired,
     /// Its scheduled rotation fails (the database, vendor or rotator refused or didn't answer).
     RotationFailing,
+    /// A link to another product's resource (a database, a bucket) whose writer may no longer do
+    /// what it hands out there (they left, were narrowed, or their token ended): it reads and
+    /// issues nothing, and its managed credential isn't rotated, until someone who may links it
+    /// again. `detail` names who wrote it and what it asks.
+    LinkLapsed,
     /// A retired or expired credential roll can't revoke yet (it keeps trying), or a public
     /// certificate's revocation the CA hasn't taken (`key` its name, `environment` empty).
     RevokeFailing,
@@ -152,7 +157,7 @@ impl Issue {
     pub fn level(self) -> Level {
         match self {
             Issue::Leaked | Issue::DecoyUsed => Level::Critical,
-            Issue::Expired | Issue::Missing | Issue::Exposed | Issue::Public | Issue::SyncStopped | Issue::SyncHoldsSensitive | Issue::BackupFailing | Issue::SinkFailing | Issue::SyncsFaked => Level::Serious,
+            Issue::Expired | Issue::Missing | Issue::Exposed | Issue::Public | Issue::LinkLapsed | Issue::SyncStopped | Issue::SyncHoldsSensitive | Issue::BackupFailing | Issue::SinkFailing | Issue::SyncsFaked => Level::Serious,
             _ => Level::Warning,
         }
     }
@@ -553,6 +558,35 @@ impl Secrets {
                 .collect(),
             ))
         })?;
+        // Links whose writer may no longer do what they hand out of another product's resource:
+        // they read and issue nothing (`linker_reaches`, asked once per writer and link).
+        let linked: Vec<(String, String, String, String, String)> = self.db.read(|c| {
+            c.query(
+                "SELECT env_id, path, key, link, COALESCE(linked_by, updated_by) FROM secrets WHERE project_id = ? AND owner = '' AND link IS NOT NULL ORDER BY path, key",
+                [project],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+        })?;
+        let mut lapsed: HashMap<(String, String), bool> = HashMap::new();
+        for (env_id, path, key, link, by) in linked {
+            let Some(e) = slug.get(env_id.as_str()) else { continue };
+            let Ok(l) = serde_json::from_str::<crate::Link>(&link) else { continue };
+            if !caller.allows(Action::Read, &Scope::at(project, &e.slug, &path)) || self.links.get(&l.kind).ok().and_then(|p| p.link_asks(&l)).is_none() {
+                continue;
+            }
+            let memo = (by.clone(), link);
+            let gone = match lapsed.get(&memo) {
+                Some(g) => *g,
+                None => {
+                    let g = !self.linker_reaches(&by, &l)?;
+                    lapsed.insert(memo, g);
+                    g
+                }
+            };
+            if gone {
+                out.push(Finding { issue: Issue::LinkLapsed, environment: e.slug.clone(), path, key, detail: crate::read::lapsed(&by, &l), owner: None, decoy: None, leak: None, dismissed: None, version: None });
+            }
+        }
         for (issue, rows) in [(Issue::RotationFailing, failing), (Issue::RevokeFailing, unrevoked)] {
             for (env_id, path, key, why) in rows {
                 let Some(e) = slug.get(env_id.as_str()) else { continue };

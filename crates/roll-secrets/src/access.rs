@@ -146,6 +146,13 @@ pub trait Grants: Send + Sync + std::fmt::Debug {
     fn hook(&self) -> Option<&str> {
         None
     }
+    /// Whether `f` holds for every roll-access grant this is made of (a person's token: its own
+    /// and their session's), which is how another product's resource is asked about
+    /// ([`Workloads::grant_allows`]). The operator: yes. Anything made of no grant: no.
+    fn each_grant(&self, f: &dyn Fn(&roll_auth::Grant) -> bool) -> bool {
+        let _ = f;
+        self.everything()
+    }
 }
 
 /// Whether `repo` (`owner/name`) is under a person's own roll code owner.
@@ -256,6 +263,9 @@ impl Grants for Within {
             (Some(a), Some(b)) => Some(a.intersection(&b).cloned().collect()),
             (a, b) => a.or(b),
         }
+    }
+    fn each_grant(&self, f: &dyn Fn(&roll_auth::Grant) -> bool) -> bool {
+        self.0.each_grant(f) && self.1.each_grant(f)
     }
 }
 
@@ -400,6 +410,30 @@ pub trait Workloads: Send + Sync {
     }
     /// Those of [`Workloads::grants`] with a rule that can name `project` ([`rule_may_name`]): the
     /// only ones that may reach it. An implementation narrows before resolving each. Blocking.
+    /// Whether `grant` (a request's as rolld's gate handed it over, or a person's session grant)
+    /// may `action` `product`'s resource `kind` `id`, as roll-access decides a request about it:
+    /// the resource resolved as the gate resolves one (its projects by the canvas rule, its
+    /// environment), and a person's session with what they own of the product too. An `ask` is a
+    /// no, and so is a lookup that fails. What a link hands out of another product's resource asks
+    /// this of its writer ([`crate::links::LinkProvider::link_asks`]). Blocking; never cached.
+    fn grant_allows(&self, grant: &roll_auth::Grant, product: &str, kind: &str, id: &str, action: roll_auth::scope::Action) -> bool {
+        let _ = (grant, product, kind, id, action);
+        false
+    }
+    /// Whether person `user`, as they are now, may `action` `product`'s resource `kind` `id`: they
+    /// can still sign in and their session allows it (an admin account always). What a person
+    /// linked acts only while this holds. Blocking; never cached.
+    fn person_reaches(&self, user: &str, product: &str, kind: &str, id: &str, action: roll_auth::scope::Action) -> bool {
+        let _ = (user, product, kind, id, action);
+        false
+    }
+    /// Whether roll-access's grant `id` (a token with no person behind it), as it is now, may
+    /// `action` `product`'s resource `kind` `ref`: the gate would honour it and its rules allow it.
+    /// Blocking; never cached.
+    fn token_reaches(&self, grant: &str, product: &str, kind: &str, id: &str, action: roll_auth::scope::Action) -> bool {
+        let _ = (grant, product, kind, id, action);
+        false
+    }
     fn grants_naming(&self, project: &str) -> crate::Result<Vec<roll_auth::Grant>> {
         Ok(self.grants()?.into_iter().filter(|g| g.scope.0.iter().any(|r| rule_may_name(r, project))).collect())
     }
@@ -581,6 +615,10 @@ impl Grants for GrantGrants {
             names.extend(r.keys.as_ref()?.iter().cloned());
         }
         Some(names)
+    }
+
+    fn each_grant(&self, f: &dyn Fn(&roll_auth::Grant) -> bool) -> bool {
+        f(&self.0)
     }
 
     /// Code read on the repository, as it sits on `project`'s canvas.

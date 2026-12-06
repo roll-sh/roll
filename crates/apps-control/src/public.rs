@@ -1037,6 +1037,8 @@ async fn gate_access(apps: &Arc<Apps>, service: &str, env: &str, req: &mut Reque
         Err(_) => return Some(page(StatusCode::SERVICE_UNAVAILABLE, "Unavailable", "This environment's access couldn't be checked. Try again in a few seconds.")),
     };
     let preview = env.starts_with("pv-");
+    // The browser's visit cookie, roll's alone whichever way it's let in ([`TeamVisit`]).
+    let link_visit = if preview { take_cookie(req, &host_only(apps, link_visit_cookie(env))).filter(|v| link_visit_ok(v)) } else { None };
     // A fork's preview: its code registers no service worker, and CI's token never opens it.
     let fork = preview && (access.untrusted || apps.gate(&apps.live(service, env)).await.map_or(true, |g| g.fork_csp.is_some()));
     if preview {
@@ -1247,7 +1249,12 @@ async fn gate_access(apps: &Arc<Apps>, service: &str, env: &str, req: &mut Reque
             return Some(denied(apps, service, env).await);
         }
         return Some(match enter(apps, req, "roll_access", &name, &t, None) {
-            Some(r) => r,
+            Some(mut r) => {
+                if preview && link_visit.is_none() {
+                    set_link_visit(apps, env, &mut r);
+                }
+                r
+            }
             None => denied(apps, service, env).await,
         });
     }
@@ -1284,10 +1291,37 @@ async fn gate_access(apps: &Arc<Apps>, service: &str, env: &str, req: &mut Reque
         req.headers_mut().insert(header::COOKIE, v);
     }
     if preview {
-        req.extensions_mut().insert(TeamVisit(format!("link:{}", &token_hash(&format!("recording:{token}"))[..32])));
+        // Each browser its own visitor (its visit cookie, set where the link was redeemed); one
+        // from before visit cookies shares the link's until it redeems the link again.
+        let seen = match link_visit {
+            Some(visit) => format!("recording:{token}:{visit}"),
+            None => format!("recording:{token}"),
+        };
+        req.extensions_mut().insert(TeamVisit(format!("link:{}", &token_hash(&seen)[..32])));
         return crate::preview_gate::admitted(apps, service, env, req, Some(crate::preview_gate::Came::Link(token))).await;
     }
     None
+}
+
+/// The cookie that tells one browser let in through a preview's access link from another
+/// ([`TeamVisit`]): random, never logged, and roll's alone (the app never sees it).
+fn link_visit_cookie(env: &str) -> String {
+    format!("roll_link_visit_{env}")
+}
+
+/// A visit cookie's value as roll makes them: 32 characters of [`crate::model::random`]'s.
+fn link_visit_ok(v: &str) -> bool {
+    v.len() == 32 && v.bytes().all(|b| b.is_ascii_lowercase() || (b'2'..=b'7').contains(&b))
+}
+
+/// On the response to a redeemed access link of a preview whose browser has none: a visit cookie
+/// (host-only, `HttpOnly`, `Secure` on HTTPS).
+fn set_link_visit(apps: &Apps, env: &str, r: &mut Response) {
+    let name = host_only(apps, link_visit_cookie(env));
+    let secure = if apps.cfg.scheme == "https" { "; Secure" } else { "" };
+    if let Ok(c) = HeaderValue::from_str(&format!("{name}={}; Path=/; HttpOnly; SameSite=Lax{secure}", crate::model::random(32))) {
+        r.headers_mut().append(header::SET_COOKIE, c);
+    }
 }
 
 /// A visitor with no session of a sign-in-gated environment's: a page load goes to roll's
@@ -1471,7 +1505,8 @@ struct RollPerson;
 
 /// A preview's team visitor as its gate let them in, not as a cookie's name says: through the
 /// access link (its cookie checked) or a roll person's session. Who sends a note's session
-/// replay ([`crate::feedback::recording`]): `link:<hash of the token>` or `person:<usr_…>`.
+/// replay ([`crate::feedback::recording`]): `link:<hash of the token and the browser's visit
+/// cookie>` (of the token alone for a browser without one) or `person:<usr_…>`.
 #[derive(Clone)]
 struct TeamVisit(String);
 

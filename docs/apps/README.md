@@ -1910,7 +1910,8 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
 - Same-environment references kept before makers were (roll secrets' 70th review, §2) are bound
   by the first deploy after the upgrade to the person the audit log says last set the variable
   (a `PATCH …/variables` entry by a `usr_…`; never a token or the operator, and never a guess),
-  as their write would be now (`SecretSource::bind_ref_person`). The rest still read as the
+  as their write would be now (`SecretSource::bind_ref_person`), each in the audit trail as
+  roll's (`audit.variables.bound`, no actor, naming the variable and the person). The rest still read as the
   service (`resolve_ref`, roll secrets' `resolve_for`) for 14 days from the first start of that
   version (`UNBOUND_REF_WINDOW_MS`, `state`'s `unbound-refs-since`), while the environment lists
   `VAR (roll://…): re-save this reference to keep it working…` in its `notices` and each deploy's
@@ -2062,6 +2063,8 @@ carries a session replay as on previews' proxy: where roll previews keeps record
 `POST /__roll/recording` from their page is read in chunks up to 2 MiB (a 413 past it) and handed
 to previews (`FeedbackNotes::keep_recording`), answered `201 {"recording": …}` or `{}`; anyone
 else, and any other method, gets a 404 (`api.rs::a_team_visitors_note_carries_a_session_replay`).
+Each browser a link lets in is its own visitor for previews' replay limits: redeeming the link
+sets a random host-only `HttpOnly` visit cookie (roll's alone, never logged) when it has none.
 
 roll previews' share links (someone outside the team, until the link ends) open a preview
 environment too, through a port roll previews fills (`integrations::PreviewShares`,

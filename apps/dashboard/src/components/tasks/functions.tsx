@@ -264,7 +264,7 @@ function Runs({ fn, setFn }: { fn: string; setFn: (f: string) => void }) {
   return (
     <Panel title="Runs" meta={runs.data ? `${items.length}${runs.data.cursor ? "+" : ""}` : undefined}>
       <div className="flex flex-wrap items-center gap-2 border-b border-line px-5 py-3">
-        <select value={fn} onChange={(e) => setFn(e.target.value)} className={`${input} text-[12px]`}>
+        <select value={fn} onChange={(e) => setFn(e.target.value)} aria-label="Function" className={`${input} text-[12px]`}>
           <option value="">All functions</option>
           {fns.data?.map((f) => (
             <option key={f.id} value={f.id}>
