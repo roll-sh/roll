@@ -8,6 +8,8 @@ publish.workspace = true
 
 [dependencies]
 agent-proto.workspace = true
+# A CI runner's tree: the bundle Fargate's tasks get (`ci_runners/api.rs`).
+roll-fetch.workspace = true
 aho-corasick.workspace = true
 ammonia.workspace = true
 anyhow.workspace = true

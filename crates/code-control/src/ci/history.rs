@@ -63,6 +63,10 @@ pub struct Stats {
     pub main_key: Option<String>,
     #[serde(default)]
     pub main_cs: Option<String>,
+    /// The customer's runner that pass ran on (`None`: roll's own): it stands only for runs that
+    /// may take that runner's passes, and goes when the runner is disabled or revoked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_runner: Option<String>,
 }
 
 /// The prefixes a set of changed paths counts under: a file's first two directories

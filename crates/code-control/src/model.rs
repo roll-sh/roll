@@ -339,6 +339,10 @@ pub struct Decision {
     /// `reused`, `tested_tree`: the run whose pass stands for this one, when it's still known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_run: Option<u64>,
+    /// `reused`, `tested_tree` (and a skip since the default branch's last pass): the owner's own
+    /// runner that pass ran on (its id); none: roll's own (docs/code/ci-runners.md).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_runner: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

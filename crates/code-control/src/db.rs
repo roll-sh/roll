@@ -574,6 +574,9 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("changes", "host", "TEXT"),
     // Databases from before roll CI's runs were records: a kept pass names its run.
     ("ci_results", "run", "INTEGER"),
+    // Databases from before runs could go to an owner's own runner: the record names it.
+    ("ci_runs", "runner", "TEXT"),
+    ("ci_runs", "runner_name", "TEXT"),
     // Host connections from before roll noticed a refused token and a token could be replaced.
     ("host_connections", "refused_at", "INTEGER"),
     ("host_connections", "replaced_at", "INTEGER"),
@@ -594,6 +597,7 @@ impl Db {
             crate::broken::SCHEMA,
             crate::ci::SCHEMA,
             crate::ci::runs::SCHEMA,
+            crate::ci_runners::SCHEMA,
             crate::mcp::SCHEMA,
             crate::agents::SCHEMA,
             crate::agents::share::SCHEMA,

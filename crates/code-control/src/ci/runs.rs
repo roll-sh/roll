@@ -66,6 +66,8 @@ CREATE TABLE IF NOT EXISTS ci_runs (
     charged_to TEXT,
     free_why TEXT,
     stopped_by TEXT,
+    runner TEXT,
+    runner_name TEXT,
     created_at INTEGER NOT NULL,
     started_at INTEGER,
     finished_at INTEGER,
@@ -187,6 +189,8 @@ pub struct Finished {
     pub log: LogProgress,
     pub charge: Charge,
     pub stopped_by: Option<String>,
+    /// The owner's own runner it ran on; none: roll's.
+    pub runner: Option<crate::RanOn>,
 }
 
 /// What a run is charged, and to whom.
@@ -320,6 +324,8 @@ pub struct RunRow {
     pub charged_to: Option<String>,
     pub free_why: Option<String>,
     pub stopped_by: Option<String>,
+    /// The owner's own runner it ran on (its id and name); none: roll's.
+    pub runner: Option<(String, String)>,
     pub created_at: i64,
     pub started_at: Option<i64>,
     pub finished_at: Option<i64>,
@@ -327,7 +333,7 @@ pub struct RunRow {
 
 const COLUMNS: &str = "repo_id, number, check_name, stage, change_id, changes, changeset, tree, trusted, decision, reason, from_changeset, from_stage, from_run, retry_of, rerun_by, \
     status, outcome, exit_code, whose, about, summary, warm, warm_why, node, process, cpus, memory_mb, queued_ms, preparing_ms, running_ms, first_output_ms, log_bytes, log_cut, \
-    billed_ms, cost_nanos, price_nanos, charged_to, free_why, stopped_by, created_at, started_at, finished_at, log_incomplete";
+    billed_ms, cost_nanos, price_nanos, charged_to, free_why, stopped_by, created_at, started_at, finished_at, log_incomplete, runner, runner_name";
 
 fn row(r: &code_sql::Row<'_>) -> code_sql::Result<RunRow> {
     Ok(RunRow {
@@ -375,6 +381,10 @@ fn row(r: &code_sql::Row<'_>) -> code_sql::Result<RunRow> {
         started_at: r.get(41)?,
         finished_at: r.get(42)?,
         log_incomplete: r.get::<_, i64>(43)? != 0,
+        runner: match (r.get::<_, Option<String>>(44)?, r.get::<_, Option<String>>(45)?) {
+            (Some(id), name) => Some((id, name.unwrap_or_default())),
+            _ => None,
+        },
     })
 }
 
@@ -501,7 +511,7 @@ impl Db {
             c.execute(
                 "UPDATE ci_runs SET status = ?, outcome = ?, exit_code = ?, whose = ?, about = ?, summary = COALESCE(?, summary), warm = ?, warm_why = ?, cpus = ?, memory_mb = ?, \
                  queued_ms = ?, preparing_ms = ?, running_ms = ?, first_output_ms = ?, log_bytes = ?, log_cut = ?, log_incomplete = ?, billed_ms = ?, cost_nanos = ?, price_nanos = ?, charged_to = ?, \
-                 free_why = ?, stopped_by = ?, finished_at = ? WHERE repo_id = ? AND number = ?",
+                 free_why = ?, stopped_by = ?, runner = ?, runner_name = ?, finished_at = ? WHERE repo_id = ? AND number = ?",
                 params![
                     status,
                     f.outcome,
@@ -526,6 +536,8 @@ impl Db {
                     f.charge.to,
                     f.charge.free,
                     f.stopped_by,
+                    f.runner.as_ref().map(|r| r.id.clone()),
+                    f.runner.as_ref().map(|r| r.name.clone()),
                     t,
                     repo_id,
                     number,
@@ -766,6 +778,11 @@ impl RunRow {
             "summary": self.summary,
             "warm": self.warm.map(|w| json!({ "warm": w, "why": self.warm_why })),
             "node": self.node,
+            // Where it ran: roll's own runner, or the owner's (`self`).
+            "runner": match &self.runner {
+                Some((id, name)) => json!({ "class": "self", "id": id, "name": name }),
+                None => json!({ "class": "roll" }),
+            },
             "size": self.cpus.map(|c| json!({ "cpus": c, "memory_mb": self.memory_mb })),
             "timings": timings,
             "log": log,

@@ -2,7 +2,7 @@
 //! the design in docs/code/ci-agent.md, phase P1).
 //!
 //! - **The link.** One outbound WebSocket to `/v1/code/ci/connect`, opened with the runner's
-//!   token (`rlr_…`): `hello`, then offers of the owner's jobs that a manager enabled this runner
+//!   token (`rlci_…`): `hello`, then offers of the owner's jobs that a manager enabled this runner
 //!   for. Nothing listens on the machine; roll never dials it. Jittered reconnects; a refused
 //!   token stops it for good.
 //! - **A job.** Claimed by its attempt (the fencing token roll checks on every call), its tree
@@ -52,7 +52,7 @@ pub enum Engine {
 pub struct Config {
     /// The roll API (`https://api.roll.sh`, `http://127.0.0.1:7070`).
     pub api: String,
-    /// The runner's token (`rlr_…`).
+    /// The runner's token (`rlci_…`).
     pub token: String,
     /// Jobs at once.
     pub slots: u32,

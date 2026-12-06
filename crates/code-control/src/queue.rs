@@ -1336,7 +1336,7 @@ impl Code {
             for name in required.iter().filter(|n| !declared.contains(*n)) {
                 let k = match under.removed.and_then(|m| m.get(name)) {
                     Some(Removal { credited: true, why, .. }) => {
-                        let d = crate::model::Decision { kind: crate::model::DecisionKind::Removed, reason: why.clone(), from: None, stage: None, retried: false, errored: false, unrunnable: false, run: None, from_run: None };
+                        let d = crate::model::Decision { kind: crate::model::DecisionKind::Removed, reason: why.clone(), from: None, stage: None, retried: false, errored: false, unrunnable: false, run: None, from_run: None, from_runner: None };
                         Check { name: name.clone(), status: CheckStatus::Skipped, source: "runner".into(), url: None, summary: Some(why.clone()), started_at: None, finished_at: Some(now()), decision: Some(d), diagnosis: None }
                     }
                     Some(Removal { credited: false, why, .. }) => failure(name.clone(), format!("required by the merge queue (the default branch declares it): {why}")),
@@ -1568,7 +1568,7 @@ impl Code {
 
 /// A check roll couldn't run (its side, never the tree's): it excuses, accuses and passes nothing.
 fn errored(name: &str, summary: String) -> Check {
-    let decision = crate::model::Decision { kind: crate::model::DecisionKind::Run, reason: summary.clone(), from: None, stage: None, retried: false, errored: true, unrunnable: false, run: None, from_run: None };
+    let decision = crate::model::Decision { kind: crate::model::DecisionKind::Run, reason: summary.clone(), from: None, stage: None, retried: false, errored: true, unrunnable: false, run: None, from_run: None, from_runner: None };
     Check { name: name.into(), status: CheckStatus::Failure, source: "runner".into(), url: None, summary: Some(summary), started_at: None, finished_at: Some(now()), decision: Some(decision), diagnosis: None }
 }
 

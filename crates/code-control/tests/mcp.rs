@@ -1652,7 +1652,7 @@ impl code_control::Runner for FailsTwoLines {
         log.mask(&[]);
         log.write(b"line one\nline two\n");
         let check = code_control::model::Check { status: code_control::model::CheckStatus::Failure, summary: Some("failed with exit code 2".into()), ..k.clone() };
-        Ok(code_control::Ran { check, timings: None, outcome: code_control::RunOutcome::Ran, warmth: None, end: Some(code_control::JobEnd::Exited(2)) })
+        Ok(code_control::Ran { check, timings: None, outcome: code_control::RunOutcome::Ran, warmth: None, end: Some(code_control::JobEnd::Exited(2)), runner: None })
     }
 }
 

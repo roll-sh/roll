@@ -12,6 +12,7 @@ use crate::pool::{self, Cold, End, Key, Pool, Size, Warmth};
 use async_trait::async_trait;
 use code_control::agents::sandbox::ResourceRates;
 use code_control::ci::{RunLog, mask, mask_tail};
+use code_control::ci_runners::{Dispatched, RunnerEnd, RunnerRun};
 use code_control::db::now;
 use code_control::model::{Change, Check, CheckStatus, RepoRow};
 use code_control::{About, Billing, Cause, JobEnd, Ran, Refused, RunOutcome, Runner, SecretEnv, Timings, Tree, Warmth as RanWarmth};
@@ -198,6 +199,35 @@ impl Runner for CheckRunner {
             return Ok(finished(&check.name, CheckStatus::Skipped, format!("{FILE} no longer declares this check"), now()).into());
         };
         let begun = Instant::now();
+        // A trusted tree of a repo whose managers enabled a runner of the owner's goes to it
+        // (docs/code/ci-runners.md): its values are read, and its log armed, there.
+        if tree.trusted {
+            let env: Vec<(String, String)> = spec.env.iter().map(|(k, v)| (k.clone(), v.clone())).chain(roll_env(repo, check, change)).collect();
+            let tail = Arc::new(Mutex::new(Tail::new(SUMMARY_BYTES).logging(log.clone())));
+            let push = |b: &[u8]| tail.lock().push(b);
+            let job = code_control::ci_runners::RunnerJob {
+                repo,
+                cs: tree.cs,
+                check: &check.name,
+                trusted: tree.trusted,
+                environment: spec.secrets.as_deref(),
+                image: &spec.image,
+                command: &spec.run,
+                env,
+                cpus: spec.cpus,
+                memory_mb: spec.memory_mb,
+                timeout: spec.timeout,
+            };
+            match tree.code.ci_on_runner(job, log, &push, self.secrets.as_ref()).await {
+                Dispatched::Here => {}
+                Dispatched::Couldnt { cause, about, why, runner } => {
+                    let mut r = couldnt_run(&check.name, cause, about, why, now());
+                    r.runner = runner;
+                    return Ok(r);
+                }
+                Dispatched::Ran(rr) => return Ok(on_runner(&check.name, &spec, rr, &tail, begun)),
+            }
+        }
         // Room first, and on the pool the image: every refusal that needs no secret is decided
         // before one is read, and values are read only for a run about to start (a run waiting
         // for room holds none: a protected or unlinked environment, a rotated value, isn't missed).
@@ -243,15 +273,7 @@ impl Runner for CheckRunner {
                 }
             }
         }
-        let mut env = vec![
-            ("CI".to_string(), "true".to_string()),
-            ("ROLL_REPO".into(), repo.full_name()),
-            ("ROLL_CHECK".into(), check.name.clone()),
-        ];
-        if let Some(c) = change {
-            env.push(("ROLL_CHANGE".into(), c.id.clone()));
-            env.push(("ROLL_CHANGESET".into(), c.head.clone()));
-        }
+        let env = roll_env(repo, check, change);
         // Values roll can't mask (too many, too long) mean the job doesn't run: never unmasked.
         if let Some(why) = code_control::ci::logs::too_many_to_mask(&masks) {
             return Ok(couldnt_run(&check.name, Cause::Spec, Some(About::Secrets), why, now()));
@@ -324,8 +346,49 @@ impl Runner for CheckRunner {
             Some((_, h)) => format!("{line}, {h}"),
             None => line,
         };
-        Ok(Ran { check: finished(&check.name, status, with_log(line), started), timings: Some(timings), outcome: RunOutcome::Ran, warmth, end: Some(job_end) })
+        Ok(Ran { check: finished(&check.name, status, with_log(line), started), timings: Some(timings), outcome: RunOutcome::Ran, warmth, end: Some(job_end), runner: None })
     }
+}
+
+/// roll's own variables for a check's job.
+fn roll_env(repo: &RepoRow, check: &Check, change: Option<&Change>) -> Vec<(String, String)> {
+    let mut env = vec![("CI".to_string(), "true".to_string()), ("ROLL_REPO".into(), repo.full_name()), ("ROLL_CHECK".into(), check.name.clone())];
+    if let Some(c) = change {
+        env.push(("ROLL_CHANGE".into(), c.id.clone()));
+        env.push(("ROLL_CHANGESET".into(), c.head.clone()));
+    }
+    env
+}
+
+/// A check one of the owner's runners ran, as roll's own runs say it: its summary names the
+/// runner, it's cold (the runner copies its tree), and it costs nothing (no rates).
+fn on_runner(name: &str, spec: &CheckSpec, rr: RunnerRun, tail: &Arc<Mutex<Tail>>, begun: Instant) -> Ran {
+    let first = tail.lock().first().map(|t| t.saturating_duration_since(begun));
+    let timings = Timings { queued: rr.queued, sync: rr.prepare, run: rr.run, first_output: first, cpus: spec.cpus, memory_mb: spec.memory_mb, billing: None };
+    let log = {
+        let t = tail.lock();
+        mask_tail(&t.text(), &rr.masks, t.cut())
+    };
+    let with_log = |line: String| if log.is_empty() { line } else { format!("{line}\n\n{log}") };
+    let took = secs(rr.prepare + rr.run);
+    let on = format!("on runner {}", rr.runner.name);
+    let warmth = Some(RanWarmth { warm: false, why: format!("cold: {on}, which copies each job's tree") });
+    let started = now();
+    let (status, line, end) = match rr.end {
+        RunnerEnd::Exited(0) => (CheckStatus::Success, format!("passed in {took}, {on}"), JobEnd::Exited(0)),
+        RunnerEnd::Exited(code) => (CheckStatus::Failure, format!("failed with exit code {code} after {took}, {on}"), JobEnd::Exited(code)),
+        RunnerEnd::TimedOut => (CheckStatus::Failure, format!("timed out after {}, {on}", secs(spec.timeout)), JobEnd::TimedOut),
+        RunnerEnd::OutOfMemory => (CheckStatus::Failure, format!("ran out of memory (memory = {} MiB) after {took}, {on}", spec.memory_mb), JobEnd::OutOfMemory),
+        RunnerEnd::Couldnt { cause, about, why } => {
+            let mut r = couldnt_run(name, cause, about, mask(&why, &rr.masks), started);
+            r.check.summary = r.check.summary.map(with_log);
+            r.timings = Some(timings);
+            r.warmth = warmth;
+            r.runner = Some(rr.runner);
+            return r;
+        }
+    };
+    Ran { check: finished(name, status, with_log(line), started), timings: Some(timings), outcome: RunOutcome::Ran, warmth, end: Some(end), runner: Some(rr.runner) }
 }
 
 fn secs(d: Duration) -> String {

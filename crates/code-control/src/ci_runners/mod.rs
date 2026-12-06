@@ -1,0 +1,491 @@
+//! roll CI on owners' own machines (docs/code/ci-runners.md; the design is docs/code/ci-agent.md,
+//! phase P1): runners registered to an owner, enabled per repo by its managers, that pull the
+//! repo's jobs over an outbound link and run each as a hardened container of their own Docker.
+//!
+//! A runner is untrusted by roll. What that means here:
+//!
+//! - **What it gets.** Only jobs of its owner's repos whose managers enabled it (a repo setting,
+//!   never `roll.toml`), never a tree with code from outside the repo, and of the repo's secrets
+//!   only the environments its enablement lists, read for one attempt about to start and sent
+//!   in that attempt's `start`. Its token only opens the link and its jobs' calls; each attempt's
+//!   tree needs that attempt's own grant (`rlg_…`), which dies with the attempt.
+//! - **What it can claim.** A job's id is its key and its attempt the fencing token: a claim,
+//!   every renewal and the end are each one `db.write` that compares the live attempt and its
+//!   holder first, so a duplicate, late or foreign `ended` changes nothing and nothing is counted
+//!   twice. A lease not renewed is lost: the run is roll's failure (`CouldntRun { Roll }`) and is
+//!   retried as ci-decisions' rules say.
+//! - **What it can make roll store.** Output only after the run's log is armed with the
+//!   attempt's values (`RunLog::mask`), in numbered calls bounded in size, into the run's capped
+//!   log. Output is data.
+//! - **What its passes decide.** Its own runs' only: a pass carries its runner, reuse and the
+//!   tested-tree rule read it only for a run that would go to that same runner, and disabling or
+//!   revoking the runner voids them.
+//!
+//! The link is `link.rs`, the routes `api.rs`, the tables `store.rs`.
+
+pub mod api;
+mod link;
+pub mod store;
+
+use crate::ci::RunLog;
+use crate::model::RepoRow;
+use crate::{About, Cause, Code, Error, RanOn, SecretEnv};
+use agent_proto::ci::{Ended, Start};
+use code_store::ChangesetId;
+use parking_lot::Mutex;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use store::JobRow;
+use tokio::sync::{mpsc, oneshot};
+use tracing::warn;
+
+pub use store::SCHEMA;
+
+/// How long leases last and how long a job waits for a runner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RunnerConfig {
+    /// A lease not renewed for this long is lost (30 s).
+    pub lease: Duration,
+    /// With the repo's fallback on, how long a job waits for one of its runners to take it before
+    /// it runs on roll's own runner (60 s).
+    pub claim_wait: Duration,
+    /// Without it, how long it waits before roll gives up on it as its own failure (an hour).
+    pub wait: Duration,
+}
+
+impl Default for RunnerConfig {
+    fn default() -> Self {
+        RunnerConfig { lease: Duration::from_secs(30), claim_wait: Duration::from_secs(60), wait: Duration::from_secs(3600) }
+    }
+}
+
+/// The most a job may take to prepare on its runner (the tree, the image), beyond its timeout.
+const PREPARE: Duration = Duration::from_secs(600);
+/// How long a claim waits for the run's start (its values read, its grant made).
+const START_WAIT: Duration = Duration::from_secs(30);
+
+/// What the link and the job calls hand a run waiting on this node.
+pub(crate) enum Event {
+    Claimed { runner: store::RunnerRow, attempt: i64, reply: oneshot::Sender<Result<Start, Error>> },
+    Output { attempt: i64, seq: u64, data: bytes::Bytes, reply: oneshot::Sender<Result<(), Error>> },
+    Renewed { attempt: i64 },
+    Ended { attempt: i64, ended: Ended },
+}
+
+/// This node's runners state: runs waiting on their runners here, and the links open here.
+#[derive(Default)]
+pub struct Runners {
+    waiters: Mutex<HashMap<String, mpsc::Sender<Event>>>,
+    /// Open links: runner id → (the link's number, its stop).
+    links: Mutex<HashMap<String, (u64, tokio::sync::watch::Sender<Option<u16>>)>>,
+    next_link: std::sync::atomic::AtomicU64,
+    /// A job started waiting here: links here look at once.
+    wake: tokio::sync::Notify,
+}
+
+impl Runners {
+    pub(crate) fn waiter(&self, job: &str) -> Option<mpsc::Sender<Event>> {
+        self.waiters.lock().get(job).cloned()
+    }
+
+    /// Close a runner's link here (revoked: 4401).
+    pub(crate) fn kick(&self, runner: &str, code: u16) {
+        if let Some((_, tx)) = self.links.lock().remove(runner) {
+            let _ = tx.send(Some(code));
+        }
+    }
+}
+
+/// Where a check of a repo goes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Route {
+    /// roll's own runner: no runner is enabled, or the tree holds code from outside the repo.
+    Roll,
+    /// The repo's runners that may receive its environment.
+    Runners { ids: Vec<String>, fallback: bool },
+    /// Runners are enabled, but none may receive the check's environment (and the repo doesn't
+    /// fall back).
+    NoneMay { environment: String },
+}
+
+/// A check to run on one of its repo's runners.
+pub struct RunnerJob<'a> {
+    pub repo: &'a RepoRow,
+    pub cs: ChangesetId,
+    pub check: &'a str,
+    pub trusted: bool,
+    /// Its `secrets` environment.
+    pub environment: Option<&'a str>,
+    pub image: &'a str,
+    pub command: &'a str,
+    /// Its `roll.toml` env and roll's own variables (no secret values).
+    pub env: Vec<(String, String)>,
+    pub cpus: f64,
+    pub memory_mb: u32,
+    pub timeout: Duration,
+}
+
+/// How a job ended on its runner, as Docker told the runner.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RunnerEnd {
+    Exited(i32),
+    TimedOut,
+    OutOfMemory,
+    Couldnt { cause: Cause, about: Option<About>, why: String },
+}
+
+/// A job a runner ran (or tried to).
+pub struct RunnerRun {
+    pub runner: RanOn,
+    pub end: RunnerEnd,
+    /// Waiting for a runner to take it.
+    pub queued: Duration,
+    pub prepare: Duration,
+    pub run: Duration,
+    /// The values the run's log was armed with (for the summary's tail).
+    pub masks: Vec<String>,
+}
+
+/// What [`Code::ci_on_runner`] did.
+pub enum Dispatched {
+    /// Run it on roll's own runner: no runner of the repo's takes it (or it falls back).
+    Here,
+    /// It can't run (no runner may receive its environment, its values refused, too many to
+    /// mask), or roll gave it up (its lease lost, no runner took it): never started.
+    Couldnt { cause: Cause, about: Option<About>, why: String, runner: Option<RanOn> },
+    Ran(RunnerRun),
+}
+
+fn environment_of(spec: &str) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(spec).ok()?.get("secrets")?.as_str().map(str::to_string)
+}
+
+impl Code {
+    /// Where a check of `repo_id` with secrets `environment` goes: a tree holding code from
+    /// outside the repo always runs on roll's own runner.
+    pub fn ci_runner_route(&self, repo_id: &str, environment: Option<&str>, trusted: bool) -> crate::Result<Route> {
+        if !trusted {
+            return Ok(Route::Roll);
+        }
+        let enabled = store::enabled(self.db.sql(), repo_id)?;
+        if enabled.is_empty() {
+            return Ok(Route::Roll);
+        }
+        let fallback = store::fallback(self.db.sql(), repo_id)?;
+        let ids: Vec<String> = enabled.into_iter().filter(|e| environment.is_none_or(|env| e.environments.iter().any(|x| x == env))).map(|e| e.runner.id).collect();
+        Ok(match (ids.is_empty(), environment) {
+            (false, _) => Route::Runners { ids, fallback },
+            // None of them may receive it: roll's own runner when the repo falls back.
+            (true, Some(env)) if !fallback => Route::NoneMay { environment: env.to_string() },
+            (true, _) => Route::Roll,
+        })
+    }
+
+    /// The customer's runner whose passes may stand for a check decided here (its table `spec`,
+    /// as JSON): the one runner a run of it would go to. With several the run could go to, or
+    /// none, only roll's own passes count. Errors count as none.
+    pub(crate) fn ci_runner_scope(&self, repo_id: &str, spec: Option<&str>, trusted: bool) -> Option<String> {
+        let env = spec.and_then(environment_of);
+        match self.ci_runner_route(repo_id, env.as_deref(), trusted) {
+            Ok(Route::Runners { ids, .. }) if ids.len() == 1 => ids.into_iter().next(),
+            _ => None,
+        }
+    }
+
+    /// Whether any of `ids` has its link up somewhere (heard within the last minute).
+    fn any_online(&self, owner_id: &str, ids: &[String]) -> bool {
+        let now = code_sql::now_ms();
+        store::runners(self.db.sql(), owner_id).map(|rs| rs.iter().any(|r| ids.contains(&r.id) && r.seen_until > now)).unwrap_or(false)
+    }
+
+    /// Run a check on one of its repo's runners, when it goes to one ([`Code::ci_runner_route`]).
+    /// The run's log is armed here, with the values of the attempt that starts, before any output
+    /// is taken; `out` hears the output as it comes (the summary's tail, which writes the log).
+    /// Dropping the future gives the job up: its runner hears it at its next call.
+    pub async fn ci_on_runner(&self, job: RunnerJob<'_>, log: &RunLog, out: &(dyn Fn(&[u8]) + Send + Sync), secrets: Option<&Arc<dyn SecretEnv>>) -> Dispatched {
+        let route = match self.ci_runner_route(&job.repo.id, job.environment, job.trusted) {
+            Ok(r) => r,
+            Err(e) => return Dispatched::Couldnt { cause: Cause::Roll, about: None, why: format!("reading the repo's runners: {e}"), runner: None },
+        };
+        let (ids, fallback) = match route {
+            Route::Roll => return Dispatched::Here,
+            Route::NoneMay { environment } => {
+                return Dispatched::Couldnt {
+                    cause: Cause::Spec,
+                    about: Some(About::Secrets),
+                    why: format!("no runner enabled for {} may receive the secrets environment {environment} (its managers list the environments each runner may receive)", job.repo.full_name()),
+                    runner: None,
+                };
+            }
+            Route::Runners { ids, fallback } => (ids, fallback),
+        };
+        // With the fallback on, a check whose runners are all away runs on roll's own at once.
+        if fallback && !self.any_online(&job.repo.owner_id, &ids) {
+            return Dispatched::Here;
+        }
+        let cfg = self.config.ci_runners;
+        let id = crate::new_id("cij");
+        let row = JobRow {
+            id: id.clone(),
+            repo_id: job.repo.id.clone(),
+            owner_id: job.repo.owner_id.clone(),
+            run: log.number(),
+            check: job.check.to_string(),
+            changeset: crate::cs_id(&job.cs),
+            environment: job.environment.map(str::to_string),
+            runners: ids.clone(),
+            image: job.image.to_string(),
+            cpus: job.cpus,
+            memory_mb: i64::from(job.memory_mb),
+            attempt: 0,
+            runner_id: None,
+            lease_until: None,
+            state: "waiting".into(),
+            grant_hash: None,
+            deadline: code_sql::now_ms() + (job.timeout + PREPARE + cfg.wait).as_millis() as i64,
+            end: None,
+        };
+        let (tx, rx) = mpsc::channel(16);
+        self.ci_runners.waiters.lock().insert(id.clone(), tx);
+        let guard = Giveup { code: self, id: id.clone(), armed: true };
+        if let Err(e) = store::insert_job(self.db.sql(), &row) {
+            return Dispatched::Couldnt { cause: Cause::Roll, about: None, why: format!("queueing it for a runner: {e}"), runner: None };
+        }
+        self.ci_runners.wake.notify_waiters();
+        let r = self.ci_runner_job(&job, &row, rx, fallback, log, out, secrets).await;
+        drop(guard);
+        r
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn ci_runner_job(
+        &self,
+        job: &RunnerJob<'_>,
+        row: &JobRow,
+        mut rx: mpsc::Receiver<Event>,
+        fallback: bool,
+        log: &RunLog,
+        out: &(dyn Fn(&[u8]) + Send + Sync),
+        secrets: Option<&Arc<dyn SecretEnv>>,
+    ) -> Dispatched {
+        let cfg = self.config.ci_runners;
+        let begun = Instant::now();
+        // Waiting for a runner to claim it: each claim is one attempt, fenced in the database.
+        let (runner, attempt, masks) = loop {
+            let ev = tokio::select! {
+                ev = rx.recv() => ev,
+                _ = tokio::time::sleep(Duration::from_secs(1)) => None,
+            };
+            match ev {
+                Some(Event::Claimed { runner, attempt, reply }) => match self.ci_runner_start(job, row, &runner, attempt, log, secrets).await {
+                    Ok((start, masks)) => {
+                        let _ = reply.send(Ok(start));
+                        break (runner, attempt, masks);
+                    }
+                    Err(Startless::Declined(why)) => {
+                        let _ = store::unclaim(self.db.sql(), &row.id, attempt, &runner.id);
+                        let _ = reply.send(Err(Error::Conflict(why)));
+                    }
+                    Err(Startless::Couldnt(cause, about, why)) => {
+                        let _ = store::cancel(self.db.sql(), &row.id);
+                        let _ = reply.send(Err(Error::Conflict("the job can't start".into())));
+                        return Dispatched::Couldnt { cause, about, why, runner: Some(RanOn { id: runner.id, name: runner.name }) };
+                    }
+                },
+                // Output, renewals and ends before a start: nothing of this run is taken.
+                Some(Event::Output { reply, .. }) => {
+                    let _ = reply.send(Err(Error::Conflict("the job hasn't started".into())));
+                }
+                Some(_) => {}
+                None => {
+                    let waited = begun.elapsed();
+                    let away = fallback && (waited >= cfg.claim_wait || !self.any_online(&job.repo.owner_id, &row.runners));
+                    if away && store::cancel_waiting(self.db.sql(), &row.id).unwrap_or(false) {
+                        return Dispatched::Here;
+                    }
+                    if waited >= cfg.wait && store::cancel_waiting(self.db.sql(), &row.id).unwrap_or(false) {
+                        let why = format!("no runner took it within {} minutes: is `roll ci runner up` running for {}?", cfg.wait.as_secs() / 60, job.repo.full_name());
+                        return Dispatched::Couldnt { cause: Cause::Roll, about: None, why, runner: None };
+                    }
+                }
+            }
+        };
+        let queued = begun.elapsed();
+        let on = RanOn { id: runner.id.clone(), name: runner.name.clone() };
+        // Running: output in order, renewals, its end; or its lease lapses.
+        let mut lease_until = Instant::now() + cfg.lease;
+        let hard = Instant::now() + job.timeout + PREPARE + cfg.lease;
+        let mut seq = 0u64;
+        let mut looked = Instant::now();
+        loop {
+            let ev = tokio::select! {
+                ev = rx.recv() => ev,
+                _ = tokio::time::sleep_until(lease_until.min(hard).min(looked + Duration::from_secs(2)).into()) => None,
+            };
+            match ev {
+                Some(Event::Output { attempt: a, seq: n, data, reply }) => {
+                    let r = if a != attempt {
+                        Err(Error::Conflict("not this job's live attempt".into()))
+                    } else if n <= seq {
+                        // Sent again (a retry): taken once.
+                        Ok(())
+                    } else if n != seq + 1 {
+                        Err(Error::Conflict(format!("output {n} came before {}", seq + 1)))
+                    } else {
+                        seq = n;
+                        out(&data);
+                        Ok(())
+                    };
+                    let _ = reply.send(r);
+                }
+                Some(Event::Renewed { attempt: a }) if a == attempt => lease_until = Instant::now() + cfg.lease,
+                Some(Event::Ended { attempt: a, ended }) if a == attempt => {
+                    let end = match ended.end {
+                        agent_proto::ci::End::Exited { code } => RunnerEnd::Exited(code),
+                        agent_proto::ci::End::TimedOut => RunnerEnd::TimedOut,
+                        agent_proto::ci::End::OutOfMemory => RunnerEnd::OutOfMemory,
+                        agent_proto::ci::End::Couldnt { whose, about, why } => {
+                            let about = about.map(|a| match a {
+                                agent_proto::ci::About::Image => About::Image,
+                                agent_proto::ci::About::Size => About::Size,
+                            });
+                            let cause = match whose {
+                                agent_proto::ci::Whose::Spec if about.is_some() => Cause::Spec,
+                                _ => Cause::Roll,
+                            };
+                            // The runner's words are untrusted text: masked like output, and short.
+                            let why: String = log.mask_text(&why).chars().take(500).collect();
+                            RunnerEnd::Couldnt { cause, about: if cause == Cause::Spec { about } else { None }, why: format!("on runner {}: {why}", runner.name) }
+                        }
+                    };
+                    return Dispatched::Ran(RunnerRun {
+                        runner: on,
+                        end,
+                        queued,
+                        prepare: Duration::from_millis(ended.prepare_ms.min(u64::MAX >> 1)),
+                        run: Duration::from_millis(ended.run_ms.min(u64::MAX >> 1)),
+                        masks,
+                    });
+                }
+                Some(Event::Claimed { reply, .. }) => {
+                    let _ = reply.send(Err(Error::Conflict("it isn't waiting for that attempt".into())));
+                }
+                Some(_) => {}
+                None => {
+                    let now = Instant::now();
+                    if now >= lease_until.min(hard) && store::lose(self.db.sql(), &row.id, attempt, code_sql::now_ms(), cfg.lease.as_millis() as i64).unwrap_or(false) {
+                        let why = format!("runner {} went away while it ran (its lease of {} s wasn't renewed)", runner.name, cfg.lease.as_secs());
+                        return Dispatched::Couldnt { cause: Cause::Roll, about: None, why, runner: Some(on) };
+                    }
+                    if now >= looked + Duration::from_secs(2) {
+                        looked = now;
+                        // Revoked or disabled meanwhile (on any node): its attempt is lost.
+                        if let Ok(Some(j)) = store::job(self.db.sql(), &row.id)
+                            && (j.state == "lost" || j.attempt != attempt)
+                        {
+                            let why = format!("runner {} was disabled or revoked while it ran", runner.name);
+                            return Dispatched::Couldnt { cause: Cause::Roll, about: None, why, runner: Some(on) };
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A claimed attempt starts: the runner may still receive the check's environment, its values
+    /// are read (for this attempt only), the log is armed with them, and the attempt gets its
+    /// grant.
+    async fn ci_runner_start(&self, job: &RunnerJob<'_>, row: &JobRow, runner: &store::RunnerRow, attempt: i64, log: &RunLog, secrets: Option<&Arc<dyn SecretEnv>>) -> Result<(Start, Vec<String>), Startless> {
+        let enabled = store::enabled(self.db.sql(), &row.repo_id).map_err(|e| Startless::Couldnt(Cause::Roll, None, format!("reading the repo's runners: {e}")))?;
+        let Some(e) = enabled.iter().find(|e| e.runner.id == runner.id) else { return Err(Startless::Declined("the runner isn't enabled for the repo any more".into())) };
+        let mut env = job.env.clone();
+        let mut masks = Vec::new();
+        if let Some(environment) = job.environment {
+            if !e.environments.iter().any(|x| x == environment) {
+                return Err(Startless::Declined(format!("the runner may not receive {environment}")));
+            }
+            let consumer = format!("check:{}#{}@runner:{}", job.repo.full_name(), job.check, runner.id);
+            let got = match secrets {
+                Some(s) => s.for_repo(&job.repo.full_name(), environment, &consumer).await,
+                None => Err(anyhow::anyhow!("roll secrets isn't on this server")),
+            };
+            match got {
+                Ok(values) => {
+                    for (k, v) in values {
+                        // Short values would mask ordinary words.
+                        if v.len() >= 6 {
+                            masks.push(v.clone());
+                        }
+                        // roll.toml's own env wins, as on roll's runner.
+                        if !env.iter().any(|(n, _)| *n == k) {
+                            env.push((k, v));
+                        }
+                    }
+                }
+                Err(err) => {
+                    let (cause, about) = match err.downcast_ref::<crate::Refused>() {
+                        Some(_) => (Cause::Spec, Some(About::Secrets)),
+                        None => (Cause::Roll, None),
+                    };
+                    return Err(Startless::Couldnt(cause, about, format!("couldn't get the secrets of {environment}: {err}")));
+                }
+            }
+        }
+        if let Some(why) = crate::ci::logs::too_many_to_mask(&masks) {
+            return Err(Startless::Couldnt(Cause::Spec, Some(About::Secrets), why));
+        }
+        // Armed before the runner can send anything: output taken from here on is masked.
+        log.mask(&masks);
+        let grant = format!("rlg_{}", crate::chatops::random_hex(24));
+        let lease = self.config.ci_runners.lease;
+        let until = code_sql::now_ms() + lease.as_millis() as i64;
+        match store::start(self.db.sql(), &row.id, attempt, &runner.id, &crate::hash_token(&grant), until) {
+            Ok(true) => {}
+            Ok(false) => return Err(Startless::Couldnt(Cause::Roll, None, format!("runner {}'s attempt was lost before it started", runner.name))),
+            Err(e) => return Err(Startless::Couldnt(Cause::Roll, None, format!("starting its attempt: {e}"))),
+        }
+        let start = Start {
+            job: row.id.clone(),
+            attempt: attempt as u32,
+            repo: job.repo.full_name(),
+            check: job.check.to_string(),
+            lease_ms: lease.as_millis() as u64,
+            grant,
+            image: job.image.to_string(),
+            run: job.command.to_string(),
+            env,
+            cpus: job.cpus,
+            memory_mb: job.memory_mb,
+            timeout_ms: job.timeout.as_millis() as u64,
+        };
+        Ok((start, masks))
+    }
+}
+
+/// Why a claimed attempt didn't start.
+enum Startless {
+    /// Not for this runner after all: the job waits for another claim.
+    Declined(String),
+    /// The run can't happen.
+    Couldnt(Cause, Option<About>, String),
+}
+
+/// A run's job given up when its run stops waiting (it ended, or was dropped).
+struct Giveup<'a> {
+    code: &'a Code,
+    id: String,
+    armed: bool,
+}
+
+impl Drop for Giveup<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.code.ci_runners.waiters.lock().remove(&self.id);
+        if let Err(e) = store::cancel(self.code.db.sql(), &self.id) {
+            warn!(job = %self.id, error = %e, "giving up a runner's job");
+        }
+    }
+}
