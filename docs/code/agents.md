@@ -1556,12 +1556,12 @@ first time its daemon connects: a sandbox that never reaches roll is never bille
   integer nano-dollars, the price the exact cost × (1 + markup) rounded once. Each backend says what
   an hour of a size costs (`SandboxBackend::hourly_cost`), running and stopped:
   - **machines**: roll billing's list prices (`roll_billing::machines::Prices`, docs/billing.md),
-    per 730-hour month: `shared` $0.64 a vCPU, $0.85 a GB of memory, `vm` $1.44 and $2.20, and
-    $0.04 a GB of disk in every state, so asleep or stopped it's the disk alone. No price is kept
+    per 730-hour month: `shared` $0.44 a vCPU, $0.85 a GB of memory, `vm` $1.24 and $2.20, and
+    $0.09 a GB of disk in every state, so asleep or stopped it's the disk alone. No price is kept
     in the machines backend: `machines::list_price` asks roll billing's `Prices::hour` (a size's
     month added up, then made an hour once, to the nano-dollar): a `standard` is $5.00 a month
     ($0.006849 an hour; 730 of them come to $4.99999995), a `vm` $12.00 ($0.016438), the disk of
-    either $0.32 ($0.000438). What's charged is roll billing's, from machines' own usage feed (per
+    either $0.72 ($0.000986). What's charged is roll billing's, from machines' own usage feed (per
     millisecond, to the account); these figures are what the canvas shows. The list price holds
     roll's margin, so there's no markup: `ROLL_SANDBOX_MARKUP_PERCENT`, `ROLL_SANDBOX_RATES` or a
     size's cost with this backend is a config error.

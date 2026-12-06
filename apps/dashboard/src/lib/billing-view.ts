@@ -204,7 +204,7 @@ export interface PlanRow {
 
 const size = (s: { vcpus: number; memory_gb: number } | undefined) => (s ? `${s.vcpus} vCPU / ${s.memory_gb} GB` : "—");
 const count = (n: number | undefined) => (n == null ? "Unlimited" : n.toLocaleString("en-US"));
-/** The largest disk on roll's machines, whatever the plan; a machine's memory can hold it lower (16 GB per GB). */
+/** The largest disk on roll's machines, whatever the plan; a machine's memory can hold it lower (64 GB, or 16 GB per GB past 4 GB). */
 export const MAX_DISK_GB = 256;
 const disk = (gb: number | undefined) => `${Math.min(gb ?? MAX_DISK_GB, MAX_DISK_GB)} GB`;
 const memory = (gb: number | undefined) => (gb == null ? "Unlimited" : gb === 0 ? "—" : gb >= 1024 && gb % 1024 === 0 ? `${gb / 1024} TB` : `${gb} GB`);
