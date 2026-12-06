@@ -17,7 +17,8 @@ export function StreamLink({ cluster, onCreated }: { cluster: SearchCluster; onC
   const [idFrom, setIdFrom] = useState<"offset" | "key">("offset");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const indexName = index.trim() || topic.trim();
+  // Elastic's managed connectors write `content-` indices only (roll's API defaults to this one).
+  const indexName = index.trim() || (topic.trim() ? `content-${topic.trim().toLowerCase().replace(/[^a-z0-9_-]/g, "-")}` : "");
   const ready = stream.trim() !== "" && topic.trim() !== "" && indexName !== "";
 
   const link = async () => {
@@ -48,7 +49,7 @@ export function StreamLink({ cluster, onCreated }: { cluster: SearchCluster; onC
       <div className="grid gap-2 sm:grid-cols-3">
         <input value={stream} onChange={(e) => setStream(e.target.value)} placeholder="Stream" aria-label="Stream" className={`${input} min-w-0 font-mono`} />
         <input value={topic} onChange={(e) => setTopic(e.target.value)} placeholder="Topic" aria-label="Topic" className={`${input} min-w-0 font-mono`} />
-        <input value={index} onChange={(e) => setIndex(e.target.value)} placeholder={topic.trim() || "Index"} aria-label="Index" className={`${input} min-w-0 font-mono`} />
+        <input value={index} onChange={(e) => setIndex(e.target.value)} placeholder={indexName || "content-…"} aria-label="Index" className={`${input} min-w-0 font-mono`} />
       </div>
       <div className="flex flex-wrap items-center gap-2">
         <select value={start} onChange={(e) => setStart(e.target.value as "earliest" | "latest")} aria-label="Start from" className={input}>

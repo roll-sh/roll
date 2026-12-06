@@ -455,7 +455,7 @@ export interface SearchKeyInfo {
 export interface StreamLinkSpec {
   stream: string;
   topic: string;
-  index_name: string;
+  index_name?: string;
   id?: string;
   name?: string;
   start?: "earliest" | "latest";

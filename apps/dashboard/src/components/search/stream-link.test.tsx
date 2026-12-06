@@ -21,7 +21,7 @@ it("links a stream's topic to an index named after it, and shows roll's refusal 
   await user.type(screen.getByLabelText("Topic"), "orders");
   await user.selectOptions(screen.getByLabelText("Document id from"), "key");
   await user.click(screen.getByRole("button", { name: /link/i }));
-  expect(linkStream).toHaveBeenCalledWith("c1", { stream: "shop", topic: "orders", index_name: "orders", start: "earliest", id_from: "key" });
+  expect(linkStream).toHaveBeenCalledWith("c1", { stream: "shop", topic: "orders", index_name: "content-orders", start: "earliest", id_from: "key" });
   expect(await screen.findByText(/needs read on it in roll streams/)).toBeInTheDocument();
   expect(onCreated).not.toHaveBeenCalled();
 

@@ -104,7 +104,7 @@ async fn a_roll_stream_topic_lands_in_an_index() {
         { "key": "o-4", "value": { "item": "jam", "qty": 3 } },
     ]))
     .await;
-    let link = json!({ "stream": "shop", "topic": "orders", "index_name": "orders", "id": "orders-feed" });
+    let link = json!({ "stream": "shop", "topic": "orders", "id": "orders-feed" });
     let path = format!("/v1/search/clusters/{id}/connectors/roll-stream");
 
     // A token with write on the cluster but nothing on the stream: refused, nothing made.
@@ -119,10 +119,13 @@ async fn a_roll_stream_topic_lands_in_an_index() {
     .to_string();
     let r = e.http.post(format!("{}{path}", e.api)).header("x-test-grant", both.clone()).json(&link).send().await.unwrap();
     assert_eq!(r.status().as_u16(), 403);
+    // An index without Elastic's `content-` prefix for managed connectors: refused as Elasticsearch does.
+    let (code, v) = e.call(reqwest::Method::POST, &path, Some(json!({ "stream": "shop", "topic": "orders", "index_name": "orders", "id": "orders-feed" }))).await;
+    assert!(code == 400 && v.to_string().contains("content-"), "{code} {v}");
     let none = e.console(&id, "GET", "/_connector/orders-feed", None).await;
     assert_eq!(none["error"]["type"], "resource_not_found_exception", "{none}");
     // A connector made through the cluster's own endpoint, naming the stream: it never reads it.
-    e.console(&id, "PUT", "/_connector/sneaky", Some(json!({ "index_name": "sneaky", "service_type": "roll_stream", "is_native": true }))).await;
+    e.console(&id, "PUT", "/_connector/sneaky", Some(json!({ "index_name": "content-sneaky", "service_type": "roll_stream", "is_native": true }))).await;
     e.console(&id, "PUT", "/_connector/sneaky/_configuration", Some(json!({ "values": { "stream": sid, "topic": "orders" } }))).await;
     e.console(&id, "POST", "/_connector/_sync_job", Some(json!({ "id": "sneaky" }))).await;
     let j = e.job_done(&id, "sneaky").await;
@@ -136,11 +139,11 @@ async fn a_roll_stream_topic_lands_in_an_index() {
     let j = e.job_done(&id, "orders-feed").await;
     assert_eq!(j["status"], "completed", "{j}");
     assert_eq!((j["indexed_document_count"].as_i64(), j["metadata"]["dead_lettered_count"].as_i64()), (Some(3), Some(1)), "{j}");
-    assert_eq!(e.count(&id, "orders").await, 3);
+    assert_eq!(e.count(&id, "content-orders").await, 3);
     // Ids are partition-offset: the poison's offset is the one missing.
-    let doc = e.console(&id, "GET", "/orders/_search", Some(json!({ "query": { "term": { "item.keyword": "jam" } } }))).await;
+    let doc = e.console(&id, "GET", "/content-orders/_search", Some(json!({ "query": { "term": { "item.keyword": "jam" } } }))).await;
     assert_eq!(doc["hits"]["hits"][0]["_source"]["qty"], 3, "{doc}");
-    let dead = e.console(&id, "GET", "/orders-dead-letter/_search", None).await;
+    let dead = e.console(&id, "GET", "/content-orders-dead-letter/_search", None).await;
     let d = &dead["hits"]["hits"][0]["_source"];
     assert_eq!((d["key"].as_str(), d["value"].as_str(), d["topic"].as_str()), (Some("o-3"), Some("not json at all"), Some("orders")), "{dead}");
     assert!(d["error"].as_str().is_some_and(|e| !e.is_empty()), "{dead}");
@@ -151,13 +154,13 @@ async fn a_roll_stream_topic_lands_in_an_index() {
     e.console(&id, "POST", "/_connector/_sync_job", Some(json!({ "id": "orders-feed", "job_type": "incremental" }))).await;
     let j = e.job_done(&id, "orders-feed").await;
     assert_eq!((j["status"].as_str(), j["indexed_document_count"].as_i64(), j["metadata"]["dead_lettered_count"].as_i64()), (Some("completed"), Some(2), None), "{j}");
-    assert_eq!(e.count(&id, "orders").await, 5);
+    assert_eq!(e.count(&id, "content-orders").await, 5);
     // Nothing new: the job leaves no record, and the count stays.
     let before = e.console(&id, "GET", "/_connector/_sync_job?connector_id=orders-feed", None).await["count"].as_i64();
     e.console(&id, "POST", "/_connector/_sync_job", Some(json!({ "id": "orders-feed" }))).await;
     e.job_done(&id, "orders-feed").await;
     assert_eq!(e.console(&id, "GET", "/_connector/_sync_job?connector_id=orders-feed", None).await["count"].as_i64(), before);
-    assert_eq!(e.count(&id, "orders").await, 5);
+    assert_eq!(e.count(&id, "content-orders").await, 5);
 
     // The maker loses read on the stream: the next page is refused, and nothing more lands.
     s.readers.lock().unwrap().clear();
@@ -166,5 +169,5 @@ async fn a_roll_stream_topic_lands_in_an_index() {
     let j = e.job_done(&id, "orders-feed").await;
     assert_eq!(j["status"], "error", "{j}");
     assert!(j["error"].as_str().unwrap().contains("may no longer read"), "{j}");
-    assert_eq!(e.count(&id, "orders").await, 5);
+    assert_eq!(e.count(&id, "content-orders").await, 5);
 }

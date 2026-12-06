@@ -58,8 +58,10 @@ pub struct NewLink {
     /// The stream, by id or name.
     pub stream: String,
     pub topic: String,
-    /// The index documents go to (made when missing).
-    pub index_name: String,
+    /// The index documents go to (made when missing): `content-<topic>` by default. Elastic's
+    /// managed connectors write only `content-` indices, so another name is refused.
+    #[serde(default)]
+    pub index_name: Option<String>,
     /// The connector's id; generated when absent.
     #[serde(default)]
     pub id: Option<String>,
@@ -88,6 +90,11 @@ fn invalid(m: impl Into<String>) -> ControlError {
     ControlError::Invalid(m.into())
 }
 
+/// A topic's name as part of an index name: lowercase, anything an index name can't hold a `-`.
+fn index_part(topic: &str) -> String {
+    topic.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c.to_ascii_lowercase() } else { '-' }).collect()
+}
+
 /// A connector id as Elasticsearch takes one in a path: letters, digits, `-` and `_`.
 fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 128 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
@@ -112,9 +119,10 @@ impl Control {
         if !matches!(id_from, "offset" | "key") {
             return Err(invalid("[id_from] is offset or key"));
         }
-        if b.topic.is_empty() || b.stream.is_empty() || b.index_name.is_empty() {
-            return Err(invalid("[stream], [topic] and [index_name] are required"));
+        if b.topic.is_empty() || b.stream.is_empty() {
+            return Err(invalid("[stream] and [topic] are required"));
         }
+        let index_name = b.index_name.filter(|i| !i.is_empty()).unwrap_or_else(|| format!("content-{}", index_part(&b.topic)));
         let cid = match b.id {
             Some(i) if valid_id(&i) => i,
             Some(_) => return Err(invalid("[id] is 1 to 128 letters, digits, - or _")),
@@ -143,7 +151,7 @@ impl Control {
             req
         };
         let steps = [
-            call("PUT", path.clone(), json!({ "index_name": b.index_name, "name": name, "service_type": search_es::xpack::entsearch::sync::stream::SERVICE, "is_native": true }), Some(&link)),
+            call("PUT", path.clone(), json!({ "index_name": index_name, "name": name, "service_type": search_es::xpack::entsearch::sync::stream::SERVICE, "is_native": true }), Some(&link)),
             call("PUT", format!("{path}/_configuration"), json!({ "values": { "stream": stream, "topic": b.topic, "start": start, "id_from": id_from } }), None),
             call("PUT", format!("{path}/_scheduling"), json!({ "scheduling": { "incremental": { "enabled": true, "interval": interval } } }), None),
             call("POST", "/_connector/_sync_job".into(), json!({ "id": cid, "job_type": "incremental", "trigger_method": "on_demand" }), None),

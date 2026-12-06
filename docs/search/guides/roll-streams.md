@@ -31,11 +31,11 @@ export TOKEN=rlt_...
 ```sh
 curl -s -X POST "$ROLL/v1/search/clusters/books/connectors/roll-stream" \
   -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  -d '{"stream": "shop", "topic": "orders", "index_name": "orders", "id": "orders-feed"}'
+  -d '{"stream": "shop", "topic": "orders", "id": "orders-feed"}'
 ```
 
 roll checks your rights on both sides, makes the connector `orders-feed`, makes the index
-`orders` if it doesn't exist, and starts the first sync at once. The answer is the connector, as
+`content-orders` if it doesn't exist, and starts the first sync at once. The answer is the connector, as
 `GET _connector/orders-feed` shows it.
 
 The body takes:
@@ -44,7 +44,7 @@ The body takes:
 | --- | --- | --- |
 | `stream` | (required) | The stream, by id or name. |
 | `topic` | (required) | The topic. The connector reads this topic and no other. |
-| `index_name` | (required) | The index documents go to. |
+| `index_name` | `content-<topic>` | The index documents go to. As in Elasticsearch, a managed connector's index name starts with `content-`; another name is refused with 400. |
 | `id` | `stream-<random>` | The connector's id. |
 | `name` | `<topic> from <stream>` | A name for people. |
 | `start` | `earliest` | `earliest` reads the topic from its beginning. `latest` reads only what is produced after the first sync. |
@@ -71,16 +71,16 @@ curl -s -X POST "$ROLL/v1/streams/shop/topics/orders/records" \
 Link the topic as above. After the first sync, search the index with any Elasticsearch client:
 
 ```sh
-curl -s -u "$USER:$PASSWORD" "$CLUSTER_URL/orders/_search?q=item:jam"
+curl -s -u "$USER:$PASSWORD" "$CLUSTER_URL/content-orders/_search?q=item:jam"
 ```
 
 The index holds three documents. Each `_id` is `<partition>-<offset>`, so you can find the record
 a document came from.
 
-The broken record is in `orders-dead-letter`:
+The broken record is in `content-orders-dead-letter`:
 
 ```sh
-curl -s -u "$USER:$PASSWORD" "$CLUSTER_URL/orders-dead-letter/_search"
+curl -s -u "$USER:$PASSWORD" "$CLUSTER_URL/content-orders-dead-letter/_search"
 ```
 
 ```json
@@ -106,7 +106,7 @@ and a record with a key and no value (a tombstone) deletes it. This mirrors a co
 ```sh
 curl -s -X POST "$ROLL/v1/search/clusters/books/connectors/roll-stream" \
   -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  -d '{"stream": "shop", "topic": "customers", "index_name": "customers", "id_from": "key"}'
+  -d '{"stream": "shop", "topic": "customers", "id_from": "key"}'
 ```
 
 A record without a key goes to the dead letter, since it has no document to be. Within one page of
