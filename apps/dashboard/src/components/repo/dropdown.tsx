@@ -30,7 +30,7 @@ export function Dropdown({
       </button>
       <div
         inert={!open}
-        className={`absolute top-[calc(100%+8px)] pop z-30 rounded-xl p-4 transition-[opacity,transform] duration-150 ease-out-soft motion-reduce:transition-none ${
+        className={`absolute top-[calc(100%+8px)] pop z-30 rounded-xl p-4 transition-[opacity,scale] duration-150 ease-out-soft motion-reduce:transition-none ${
           align === "end" ? "right-0 origin-top-right" : "left-0 origin-top-left"
         } ${open ? "scale-100 opacity-100" : "pointer-events-none scale-95 opacity-0"} ${panelClassName}`}
       >

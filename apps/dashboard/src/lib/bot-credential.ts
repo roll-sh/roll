@@ -46,7 +46,8 @@ const label = (mode: CredentialMode, ctx: CredentialContext, provider: string, p
     case "asker_plan":
       return `${plan_of ? `@${plan_of}'s` : "a"} ${providerName(provider)} plan`;
     case "endpoint":
-      return endpoint ? (ctx.endpoints?.[endpoint] ?? endpoint) : "no key chosen";
+      // As the server words it: "the key 'acme-anthropic'".
+      return endpoint ? `the key '${ctx.endpoints?.[endpoint] ?? endpoint}'` : "no key chosen";
   }
 };
 
@@ -57,9 +58,12 @@ const label = (mode: CredentialMode, ctx: CredentialContext, provider: string, p
  * pool limited (hold, or the org's fallback key), an asker with no plan (refused, with the org's
  * offer), no key chosen.
  */
+/** Who can change it: an org's admin; a person's own settings are theirs alone (the server says "An admin" to both). */
+const canSet = (ctx: Pick<CredentialContext, "org">) => (ctx.org ? "An admin can" : "You can");
+
 export function decideCredential(bot: BotForCredential, ctx: CredentialContext, ask: TurnAsk): Decision {
   // 1. Stops.
-  if (ctx.settings.estop || bot.estop) return { kind: "refuse", reason: "estop", text: "Bots are stopped here. An admin can turn them back on in Settings → Bots." };
+  if (ctx.settings.estop || bot.estop) return { kind: "refuse", reason: "estop", text: `Bots are stopped here. ${canSet(ctx)} turn them back on in Settings → Bots.` };
   if (bot.state === "stopped") return { kind: "refuse", reason: "bot_stopped", text: `@${bot.handle} is stopped.` };
   if (bot.state === "paused") return { kind: "hold", reason: "paused", text: `@${bot.handle} is paused. It picks this up when it's resumed.` };
 
@@ -73,14 +77,14 @@ export function decideCredential(bot: BotForCredential, ctx: CredentialContext, 
     const u = ctx.settings.unattended;
     const decided: DecidedBy = "owner.unattended";
     if (u === "pool" || (u === "auto" && poolReady)) {
-      if (!poolReady) return { kind: "hold", reason: "no_unattended", text: "No credential for work no one is waiting for. An admin can set one in Settings → Bots.", decided_by: decided };
+      if (!poolReady) return { kind: "hold", reason: "no_unattended", text: `No credential for work no one is waiting for. ${canSet(ctx)} set one in Settings → Bots.`, decided_by: decided };
       return resolve(bot, ctx, ask, "pool", decided, null, null);
     }
     const key = u === "endpoint" ? (ctx.settings.unattended_endpoint ?? ctx.settings.default_endpoint) : ctx.settings.default_endpoint;
     if (key) return resolve(bot, ctx, ask, "endpoint", decided, null, key);
     // A person's own bot may do their unattended work on their own plan (paced at 80%, §5.8).
     if (u === "auto" && bot.personal && bot.owner_user) return resolve(bot, ctx, ask, "owner_plan", decided, bot.owner_user, null);
-    return { kind: "hold", reason: "no_unattended", text: "No credential for work no one is waiting for. An admin can set one in Settings → Bots.", decided_by: decided };
+    return { kind: "hold", reason: "no_unattended", text: `No credential for work no one is waiting for. ${canSet(ctx)} set one in Settings → Bots.`, decided_by: decided };
   }
 
   // 4. Someone other than its person asks a personal bot.
@@ -113,7 +117,7 @@ export function effectiveDefault(ctx: Pick<CredentialContext, "org" | "settings"
 function resolve(bot: BotForCredential, ctx: CredentialContext, ask: TurnAsk, mode: CredentialMode, decided_by: DecidedBy, plan_of: string | null, endpoint: string | null): Decision {
   const run = (m: CredentialMode, d: DecidedBy, of: string | null, ep: string | null): Decision => ({
     kind: "run",
-    credential: { mode: m, decided_by: d, label: label(m, ctx, bot.provider, of, ep), provider: bot.provider, endpoint_id: m === "endpoint" ? ep : null, plan_of: m === "owner_plan" || m === "asker_plan" ? of : null },
+    credential: { mode: m, decided_by: d, label: label(m, ctx, bot.provider, of, ep), provider: bot.provider, endpoint_id: m === "endpoint" ? ep : null, plan_of: m === "owner_plan" || m === "asker_plan" ? of : null, pool_account: null },
   });
   switch (mode) {
     case "pool": {
@@ -153,7 +157,7 @@ function resolve(bot: BotForCredential, ctx: CredentialContext, ask: TurnAsk, mo
 export function decisionLine(d: Decision): string {
   switch (d.kind) {
     case "run":
-      return d.credential.mode === "endpoint" ? `Runs on key '${d.credential.label}'.` : `Runs on ${d.credential.label}.`;
+      return `Runs on ${d.credential.label}.`;
     case "hold":
       return `Waits: ${lower(d.text)}`;
     case "refuse":

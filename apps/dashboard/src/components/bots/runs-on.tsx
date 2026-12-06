@@ -1,7 +1,7 @@
 import { Cpu, KeyRound, Users } from "lucide-react";
 import { HoverCard } from "@/components/hover";
 import type { BotRequest, Home, TurnCredential } from "@/lib/bots-api";
-import { decidedBy, homeText, providerName, runsOn } from "@/lib/bot-state";
+import { decidedBy, homeText, keyName, providerName, runsOn } from "@/lib/bot-state";
 
 const ICON = { pool: Users, owner_plan: Cpu, asker_plan: Cpu, endpoint: KeyRound } as const;
 
@@ -27,7 +27,7 @@ export function RunsOn({
 }) {
   const text = runsOn(credential, home);
   const chip = `relative inline-flex h-[22px] max-w-full min-w-0 items-center pointer-coarse:after:absolute pointer-coarse:after:-inset-y-2 pointer-coarse:after:inset-x-0 pointer-coarse:after:content-[''] gap-1.5 rounded-md border border-line px-1.5 text-[11.5px] text-muted transition-colors duration-150 hover:border-line-2 hover:text-fg outline-none focus-visible:ring-2 focus-visible:ring-accent/70 ${className}`;
-  if (!credential) return <span className={chip}>{text}</span>;
+  if (!credential || !credential.mode) return <span className={chip}>{text}</span>;
   const Icon = ICON[credential.mode];
   const why = decidedBy(credential.decided_by, { handle, org, requests });
   return (
@@ -63,12 +63,14 @@ export function RunsOn({
 /** What paid, as the card's title. */
 function label(c: TurnCredential): string {
   switch (c.mode) {
+    case null:
+      return "Nothing set for unattended work";
     case "pool":
       return "The org's pool";
     case "owner_plan":
     case "asker_plan":
       return `${c.plan_of ? `@${c.plan_of}'s` : "A"} ${providerName(c.provider)} plan`;
     case "endpoint":
-      return `Key '${c.label}'`;
+      return `Key '${keyName(c)}'`;
   }
 }

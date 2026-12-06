@@ -192,7 +192,7 @@ function HowBotsPay({ owner, org, admin, settings, pool, options, onSaved }: { o
             : "Until an admin makes a pool or adds a key, a bot runs only for people who set up their own plan for bots, so it can run for you once you have."}
         </FirstRun>
       )}
-      <EmergencyStop owner={owner} admin={admin} settings={saved} onChanged={(s) => setSaved(s)} now={now} />
+      <EmergencyStop owner={owner} org={org} admin={admin} settings={saved} onChanged={(s) => setSaved(s)} now={now} />
       {!admin && <p className="rounded-lg border border-line bg-fg/[0.02] px-3.5 py-2.5 text-[12.5px] text-muted">Only {org ? "the org's admins" : "you"} change these. You can read them.</p>}
       <fieldset disabled={!admin} className="space-y-10">
         <Section title="Default" lead="What a bot set to Inherit runs on when someone asks it.">
@@ -280,8 +280,8 @@ function Toggle({ label, means, checked, onChange }: { label: string; means: str
   );
 }
 
-/** Every bot of the owner stopped at once: any writer turns it on, only an admin turns it off. */
-function EmergencyStop({ owner, admin, settings, onChanged, now }: { owner: string; admin: boolean; settings: OwnerBotSettings; onChanged: (s: OwnerBotSettings) => void; now: number }) {
+/** Every bot of the owner stopped at once: any member turns it on, only an admin turns it off (a person's own: they do both). */
+function EmergencyStop({ owner, org, admin, settings, onChanged, now }: { owner: string; org: boolean; admin: boolean; settings: OwnerBotSettings; onChanged: (s: OwnerBotSettings) => void; now: number }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const on = settings.estop;
@@ -302,7 +302,11 @@ function EmergencyStop({ owner, admin, settings, onChanged, now }: { owner: stri
       <span className="min-w-0 flex-1">
         <span className="block text-[13px] font-medium">{on ? "Every bot is stopped" : "Emergency stop"}</span>
         <span className="mt-0.5 block text-[12.5px] leading-snug text-muted">
-          {on ? `@${settings.estop_by ?? "someone"} stopped them${settings.estop_at ? ` ${ago(settings.estop_at, now)}` : ""}. Running turns ended; nothing starts until an admin turns this off.` : "Stops every bot here at once: running turns end and nothing new starts. Any writer can turn it on; only an admin turns it off."}
+          {on
+            ? `@${settings.estop_by ?? "someone"} stopped them${settings.estop_at ? ` ${ago(settings.estop_at, now)}` : ""}. Running turns ended; nothing starts until ${org ? "an admin turns" : "you turn"} this off.`
+            : org
+              ? "Stops every bot here at once: running turns end and nothing new starts. Any member can turn it on; only an admin turns it off."
+              : "Stops every bot of yours at once, and any bot working in your repositories: running turns end and nothing new starts until you turn it off."}
         </span>
         {error && <span className="mt-1 block text-[12px] text-danger">{error}</span>}
       </span>

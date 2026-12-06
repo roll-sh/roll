@@ -16,7 +16,7 @@ import { Composer, useSuccessWhenDone } from "./chat";
 import { Clock, useNow } from "./clock";
 import { InboxCard } from "./needs-you";
 import { RunsOn } from "./runs-on";
-import { Busy, PlanList, StepRow } from "./session-parts";
+import { Busy, PlanList, StepRow, TurnWhy } from "./session-parts";
 import { StateGlyph } from "./state-glyph";
 
 /** How many of a turn's work log entries show before "Show N earlier steps". */
@@ -70,7 +70,7 @@ const asPublic = (b: BotRow): PublicBot => ({
  * what it's on, its state, how long and what it cost; the plan, sticky beside the work as it ticks
  * off; every turn with its work log folded the way T3 Code folds one (a run of reads is a sentence;
  * a command opens to its raw output) and its answer; a composer that stays live while it works
- * (Enter queues a message for after the current step, ⌘Enter interrupts with it); Stop, which says
+ * (a message steers it: it reads it at its next step); Stop, which says
  * "Stopping…" until the bot confirms and then what it kept. Beside it, what it changed, its
  * terminal and its checks.
  */
@@ -81,13 +81,15 @@ export function SessionScreen({ owner, handle, id }: { owner: string; handle: st
   const v = s.data;
   const active = v ? activeTurn(v.turns) : null;
   const going = !!active && GOING.has(active.state);
-  // Read again every second while it works, every ten otherwise (a reload keeps what's shown).
+  // Read again every second while it works, every five while a turn holds (it starts on its own:
+  // no event says so), every ten otherwise. A reload keeps what's shown.
+  const held = !!active && active.state === "held";
   const reload = s.reload;
   useEffect(() => {
     if (s.status !== "ready") return;
-    const t = window.setInterval(() => document.visibilityState === "visible" && void reload(), going ? 1000 : 10_000);
+    const t = window.setInterval(() => document.visibilityState === "visible" && void reload(), going ? 1000 : held ? 5000 : 10_000);
     return () => window.clearInterval(t);
-  }, [going, s.status, reload]);
+  }, [going, held, s.status, reload]);
   useMarkBusy(going);
   useSuccessWhenDone(going);
 
@@ -150,7 +152,7 @@ function Screen({ session: s, bot, going, onChanged }: { session: SessionView; b
   const onKey = turns.some((t) => t.usage.usd !== null);
   const tokens = turns.reduce((a, t) => a + t.usage.tokens, 0);
   const subject = subjectHref(s.subject);
-  const writable = s.open && s.subject.kind !== "test";
+  const writable = s.open;
   const stop = async () => {
     setStopping(true);
     setError(null);
@@ -186,7 +188,7 @@ function Screen({ session: s, bot, going, onChanged }: { session: SessionView; b
                 <ArrowUpRight className="size-3.5" />
               </Link>
             ) : (
-              <span>{s.subject.kind === "chat" ? "a chat" : "a test run"}</span>
+              <span>{s.subject.kind === "chat" ? "a chat" : "a test chat"}</span>
             )}
             {s.branch && (
               <span className="hidden min-w-0 items-center gap-1 font-mono text-[11.5px] text-subtle sm:inline-flex" title={s.branch}>
@@ -270,13 +272,9 @@ function Screen({ session: s, bot, going, onChanged }: { session: SessionView; b
               <Composer
                 running={going}
                 label={`Message @${s.handle}`}
-                placeholder={going ? `Message @${s.handle}: Enter queues it, ⌘Enter interrupts` : `Ask @${s.handle} to do more here`}
+                placeholder={going ? `Message @${s.handle}: it reads it at its next step` : `Ask @${s.handle} to do more here`}
                 disabled={!!bot && (bot.estop || bot.state !== "active")}
                 onSend={send}
-                onInterrupt={async (m) => {
-                  await viewerBots.stop(s.owner, s.handle, s.id);
-                  await send(m);
-                }}
               />
               </div>
             </div>
@@ -355,6 +353,12 @@ function TurnBlock({ turn: t, branch, steps, latest, now, handle, owner, avatar 
           <div className="mt-1 rounded-xl border border-line bg-fg/[0.03] px-3.5 py-2.5 text-[13.5px] leading-relaxed">
             <Markdown source={t.message} />
           </div>
+          {t.steers.map((m, i) => (
+            <div key={i} className="mt-1.5 rounded-xl border border-line bg-fg/[0.03] px-3.5 py-2.5 text-[13.5px] leading-relaxed">
+              <p className="mb-0.5 text-[11.5px] text-subtle">{m.by ? `@${m.by}` : "Said"} while it worked</p>
+              <Markdown source={m.text} />
+            </div>
+          ))}
         </div>
       </div>
       <div className="flex gap-3">
@@ -402,12 +406,16 @@ function TurnBlock({ turn: t, branch, steps, latest, now, handle, owner, avatar 
               {going && <span aria-hidden className="caret" />}
             </div>
           )}
-          {!going && t.state !== "done" && t.state !== "stopped" && t.reason_text && (
-            <Markdown source={t.reason_text} className={`!text-[12.5px] ${t.state === "failed" || t.state === "refused" ? "!text-danger" : "!text-muted"}`} />
+          {(t.state === "held" || t.state === "refused" || t.state === "failed") && (
+            <p role="status" className={`text-[12.5px] leading-relaxed ${t.state === "failed" ? "text-danger" : "text-muted"}`}>
+              <span className={`font-medium ${t.state === "failed" ? "" : "text-fg/85"}`}>{t.state === "held" ? "On hold." : t.state === "refused" ? "Didn't run." : "Failed."}</span>{" "}
+              <TurnWhy turn={t} owner={owner} handle={handle} />
+            </p>
           )}
+          {!going && t.state === "done" && t.reason_text && <Markdown source={t.reason_text} className="!text-[12.5px] !text-muted" />}
           {!going && t.state === "stopped" && (
-            <p role="status" className="text-[12.5px] text-muted">
-              <span className="font-medium text-fg/85">Stopped.</span> {t.reason_text ?? (latest ? keptLine(steps, branch) : null)}
+            <p role="status" className="text-[12.5px] leading-relaxed text-muted">
+              {t.reason_text ? <TurnWhy turn={t} owner={owner} handle={handle} /> : <span className="font-medium text-fg/85">Stopped.</span>} {latest ? keptLine(steps, branch) : null}
             </p>
           )}
         </div>
@@ -443,7 +451,7 @@ function Entry({ entry: e }: { entry: LogEntry }) {
   return (
     <li className="bot-arrive">
       <button type="button" onClick={() => setOpen((o) => !o)} aria-expanded={open} aria-label={`${open ? "Hide" : "Show"} the output of ${x.arg}`} className="group/out -ml-4 flex w-[calc(100%+1rem)] min-w-0 items-center gap-0.5 text-left">
-        <ChevronRight className={`size-3.5 shrink-0 text-subtle opacity-60 transition-[transform,opacity] duration-200 group-hover/out:opacity-100 ${open ? "rotate-90" : ""}`} />
+        <ChevronRight className={`size-3.5 shrink-0 text-subtle opacity-60 transition-[rotate,opacity] duration-200 group-hover/out:opacity-100 ${open ? "rotate-90" : ""}`} />
         <ol className="min-w-0 flex-1">
           <StepRow step={x} />
         </ol>

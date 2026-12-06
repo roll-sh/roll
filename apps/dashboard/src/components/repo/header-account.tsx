@@ -77,7 +77,7 @@ function AvatarMenu({ viewer }: { viewer: Extract<Viewer, { status: "signed_in" 
       <div
         role="menu"
         inert={!open}
-        className={`absolute top-[calc(100%+8px)] right-0 z-50 pop w-64 origin-top-right rounded-xl p-1.5 transition-[opacity,transform] duration-150 ease-out-soft motion-reduce:transition-none ${
+        className={`absolute top-[calc(100%+8px)] right-0 z-50 pop w-64 origin-top-right rounded-xl p-1.5 transition-[opacity,scale] duration-150 ease-out-soft motion-reduce:transition-none ${
           open ? "scale-100 opacity-100" : "pointer-events-none scale-95 opacity-0"
         }`}
       >

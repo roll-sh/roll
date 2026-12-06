@@ -62,7 +62,7 @@ export function OrgSwitcher() {
         role="menu"
         aria-label="Switch context"
         inert={!open}
-        className={`absolute top-[calc(100%-4px)] inset-x-0 z-30 origin-top rounded-xl border border-line-2 bg-popover p-1 shadow-pop inset-shadow-highlight transition-[opacity,transform] duration-150 ease-out-soft motion-reduce:transition-none ${
+        className={`absolute top-[calc(100%-4px)] inset-x-0 z-30 origin-top rounded-xl border border-line-2 bg-popover p-1 shadow-pop inset-shadow-highlight transition-[opacity,scale] duration-150 ease-out-soft motion-reduce:transition-none ${
           open ? "scale-100 opacity-100" : "pointer-events-none scale-95 opacity-0"
         }`}
       >

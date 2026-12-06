@@ -328,7 +328,7 @@ function Event({ icon: Icon, color, children, more, open: start = false }: { ico
           className="group flex w-full items-center gap-3 rounded-md py-1 text-left text-[14.5px] outline-none focus-visible:ring-2 focus-visible:ring-accent/70"
         >
           {line}
-          <ChevronDown className={`ml-auto size-4 shrink-0 text-subtle transition-[transform,color] duration-200 ease-out-soft group-hover:text-fg motion-reduce:transition-none ${open ? "rotate-180" : ""}`} />
+          <ChevronDown className={`ml-auto size-4 shrink-0 text-subtle transition-[rotate,color] duration-200 ease-out-soft group-hover:text-fg motion-reduce:transition-none ${open ? "rotate-180" : ""}`} />
         </button>
       ) : (
         <p className="py-1 text-[14.5px]">{line}</p>

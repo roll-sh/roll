@@ -1,5 +1,5 @@
 import { Plus, X } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Link } from "@/components/link";
 import { Portrait } from "@/components/repo/avatar";
 import { useDismiss } from "@/components/ui";
@@ -126,6 +126,13 @@ function Picker({ repo, onPick, disabled }: { repo: string; onPick: (b: Picked) 
   const root = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   useDismiss(open, () => setOpen(false), root, trigger);
+  // Under its button, moved left only as far as it must to stay 16px inside the screen.
+  const [shift, setShift] = useState(0);
+  useLayoutEffect(() => {
+    if (!open || !root.current || !trigger.current) return;
+    const at = (trigger.current.parentElement ?? trigger.current).getBoundingClientRect().left;
+    setShift(Math.min(0, window.innerWidth - 16 - (at + root.current.offsetWidth)));
+  }, [open]);
   useEffect(() => {
     if (!open || bots !== undefined) return;
     viewerBots.mentionable(repo, "").then(
@@ -139,8 +146,9 @@ function Picker({ repo, onPick, disabled }: { repo: string; onPick: (b: Picked) 
     onPick({ id: o.id!, owner: o.owner ?? repo.split("/")[0], handle: o.name.split("/").pop()! });
   };
   return (
-    // The list hangs from the field's right edge (the page's), so it never runs off a narrow aside.
+    // The list hangs from its button, opening under it; it's never wider than the screen.
     <div
+      className="relative inline-block"
       onKeyDown={(e) => {
         if (!open) return;
         if (e.key === "Escape") {
@@ -167,7 +175,13 @@ function Picker({ repo, onPick, disabled }: { repo: string; onPick: (b: Picked) 
         <Plus className="size-3.5" /> Delegate to a bot
       </button>
       {open && (
-        <div ref={root} role="listbox" aria-label="Delegate to a bot" className="pop pop-in absolute top-full right-0 z-50 mt-1 w-[min(300px,calc(100vw-32px))] origin-top-right rounded-xl p-1">
+        <div
+          ref={root}
+          role="listbox"
+          aria-label="Delegate to a bot"
+          style={{ left: shift, transformOrigin: `${12 - shift}px top` }}
+          className="pop pop-in absolute top-full z-50 mt-1 w-[min(300px,calc(100vw-32px))] rounded-xl p-1"
+        >
           {bots === undefined ? (
             <p className="px-2.5 py-2 text-[12.5px] text-subtle">
               <span className="shimmer">Finding bots…</span>

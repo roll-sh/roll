@@ -13,6 +13,7 @@ export const credential = (over: Partial<TurnCredential> = {}): TurnCredential =
   provider: "claude",
   endpoint_id: null,
   plan_of: null,
+  pool_account: null,
   ...over,
 });
 
@@ -31,11 +32,14 @@ export const turn = (over: Partial<Turn> = {}): Turn => ({
   reason_text: null,
   resume_at: null,
   credential: credential(),
-  home: { kind: "sandbox", id: "sbx_1", size: "small", label: "its own sandbox" },
+  home: { kind: "sandbox", id: null, size: "small", label: "A private sandbox (small)" },
   thread_id: "thr_1",
   run_id: "run_1",
   loaded: { instructions_rev: 1, memory: [], repo_files: [], skipped: [] },
   usage: { tokens: 0, minutes: 0, usd: null },
+  report: null,
+  reply: null,
+  steers: [],
   created_at: T0,
   started_at: T0 + 1,
   ended_at: null,
@@ -73,6 +77,8 @@ export const step = (over: Partial<LiveStep> = {}): LiveStep => ({
   status: "done",
   started_at: T0 + 2,
   ended_at: T0 + 3,
+  output: null,
+  lines: null,
   ...over,
 });
 

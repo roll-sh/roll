@@ -244,7 +244,7 @@ export function MarketingHeader() {
               }}
               onKeyDown={onPanelKey(m.id)}
               onClick={(e) => (e.target as HTMLElement).closest("a") && close()}
-              className={`absolute inset-x-0 top-0 transition-[opacity,transform,visibility] duration-200 ease-out-soft motion-reduce:transform-none motion-reduce:transition-none ${
+              className={`absolute inset-x-0 top-0 transition-[opacity,translate,visibility] duration-200 ease-out-soft motion-reduce:translate-none motion-reduce:transition-none ${
                 open === m.id ? "visible translate-y-0 opacity-100" : "invisible -translate-y-1.5 opacity-0"
               }`}
             >

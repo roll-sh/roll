@@ -5,7 +5,7 @@ import { confirmAction } from "@/components/confirm-dialog";
 import { Link } from "@/components/link";
 import { Switch } from "@/components/ui";
 import { botHref, newKey, subjectHref, viewerBots, type BotRow, type SessionSummary, type SessionView } from "@/lib/bots-api";
-import { activeTurn, modelName } from "@/lib/bot-state";
+import { activeTurn, budgetOf, modelName } from "@/lib/bot-state";
 import { ago } from "@/lib/time";
 import { DotLine, errorText, Failed, FirstRun, ghost, NoBotsHere, Rows, sheet, solid, Tabs, Tag, usd, useLoad, useWho } from "./app-ui";
 import { BotAvatar } from "./bot-avatar";
@@ -115,7 +115,10 @@ function Header({ bot: b, viewer, ctx, onChanged }: { bot: BotRow; viewer: strin
   const stopped = b.estop || !!ctx?.settings.estop;
   const display = stopped ? "blocked" : b.display;
   const decision = predict(b, ctx, viewer);
-  const budget = b.budget.monthly_usd;
+  // Pausing, resuming and turning a stopped bot back on are an admin's; anyone here can stop it.
+  const admin = !!ctx?.options?.manage;
+  const limit = budgetOf(b, decision?.kind === "run" && decision.credential.mode === "endpoint");
+  const budget = limit?.usd ?? null;
   const spent = b.usd_month ?? 0;
   const run = async (f: () => Promise<Partial<BotRow>>) => {
     setBusy(true);
@@ -135,9 +138,9 @@ function Header({ bot: b, viewer, ctx, onChanged }: { bot: BotRow; viewer: strin
           <OctagonX aria-hidden className="size-4 shrink-0 text-danger" />
           <span className="min-w-0 flex-1">
             <span className="font-medium">{ctx?.settings.estop ? `Every ${b.owner} bot is stopped.` : `@${b.handle} is stopped.`}</span>{" "}
-            <span className="text-muted">Its sessions ended; what it pushed stays. It takes no work until an admin turns it back on.</span>
+            <span className="text-muted">Its sessions ended; what it pushed stays. It takes no work until {ctx && !ctx.org ? "you turn" : "an admin turns"} it back on.</span>
           </span>
-          {b.estop && (
+          {b.estop && admin && (
             <button type="button" disabled={busy} onClick={() => void run(() => viewerBots.estop(b.owner, b.handle, false))} className={ghost}>
               Turn back on
             </button>
@@ -164,15 +167,15 @@ function Header({ bot: b, viewer, ctx, onChanged }: { bot: BotRow; viewer: strin
             {decision?.kind === "run" ? <RunsOn credential={decision.credential} home={b.home} handle={b.handle} org={!!ctx?.org} /> : <span className="text-subtle">{b.home.label}</span>}
             {budget ? (
               <span className={spent >= budget ? "text-danger" : spent >= budget * 0.8 ? "text-fg" : "text-muted"}>
-                <span className="font-mono tabular-nums">{usd(spent)}</span> of {usd(budget)} this month
+                <span className="font-mono tabular-nums">{usd(spent)}</span> of {usd(budget)} this month{limit?.fallback ? " (the default on a key)" : ""}
               </span>
             ) : null}
           </DotLine>
         </div>
         <div className="flex shrink-0 items-center gap-2">
-          <label className="flex h-7 max-sm:h-9 items-center gap-2 rounded-lg border border-line px-2.5 text-[12.5px] text-muted">
+          <label title={admin ? undefined : "Only an admin pauses or resumes it."} className="flex h-7 max-sm:h-9 items-center gap-2 rounded-lg border border-line px-2.5 text-[12.5px] text-muted">
             {b.state === "active" ? "On" : "Paused"}
-            <Switch checked={b.state === "active"} disabled={busy || stopped} onChange={(v) => void run(() => (v ? viewerBots.resume(b.owner, b.handle) : viewerBots.pause(b.owner, b.handle)))} aria-label={`@${b.handle} takes work`} />
+            <Switch checked={b.state === "active"} disabled={busy || stopped || !admin} onChange={(v) => void run(() => (v ? viewerBots.resume(b.owner, b.handle) : viewerBots.pause(b.owner, b.handle)))} aria-label={`@${b.handle} takes work`} />
           </label>
           {!b.estop && (
             <button
@@ -181,7 +184,7 @@ function Header({ bot: b, viewer, ctx, onChanged }: { bot: BotRow; viewer: strin
               onClick={async () => {
                 if (await confirmAction(`Stop @${b.handle} now?`, { action: "Stop now", danger: true, keep: "Keep it running" }).then((ok) => ok)) void run(() => viewerBots.estop(b.owner, b.handle, true));
               }}
-              title="Ends its sessions at once and takes no more work. Only an admin turns it back on."
+              title={ctx && !ctx.org ? "Ends its sessions at once and takes no more work until you turn it back on." : "Ends its sessions at once and takes no more work. Any member can stop it; only an admin turns it back on."}
               className="inline-flex h-7 max-sm:h-9 items-center gap-1.5 rounded-lg border border-danger/40 px-2.5 text-[12.5px] text-danger transition-colors duration-150 hover:bg-danger/[0.08] disabled:opacity-40 outline-none focus-visible:ring-2 focus-visible:ring-accent/60"
             >
               <OctagonX className="size-3.5" />
@@ -198,9 +201,9 @@ function Header({ bot: b, viewer, ctx, onChanged }: { bot: BotRow; viewer: strin
 function Sessions({ bot: b }: { bot: BotRow }) {
   const list = useLoad(() => viewerBots.botSessions(b.owner, b.handle), [b.owner, b.handle], 10_000);
   const now = useNow(true, Math.floor(Date.now() / 1000));
-  const budget = b.budget.monthly_usd;
+  const limit = budgetOf(b, false);
   const spent = b.usd_month ?? 0;
-  const alert = budget && spent >= budget * 0.8;
+  const alert = !!limit && spent >= limit.usd * 0.8;
   if (list.status === "loading") return <Rows n={4} />;
   if (list.status === "error") return <Failed what="its sessions" error={list.error} onRetry={() => void list.reload()} />;
   const rows = (list.data ?? []).filter((s) => s.subject.kind !== "test");
@@ -208,7 +211,7 @@ function Sessions({ bot: b }: { bot: BotRow }) {
   const past = rows.filter((s) => !s.open);
   return (
     <div className="space-y-6">
-      {alert && <BudgetAlert spent={spent} budget={budget} handle={b.handle} href={botAppHref(b.owner, b.handle, "settings") + "#budget"} />}
+      {alert && <BudgetAlert spent={spent} budget={limit.usd} fallback={limit.fallback} handle={b.handle} href={botAppHref(b.owner, b.handle, "settings") + "#budget"} />}
       {!rows.length ? (
         <FirstRun
           face={b}
@@ -232,17 +235,18 @@ function Sessions({ bot: b }: { bot: BotRow }) {
   );
 }
 
-export function BudgetAlert({ spent, budget, handle, href }: { spent: number; budget: number; handle: string; href?: string }) {
+export function BudgetAlert({ spent, budget, fallback = false, handle, href }: { spent: number; budget: number; fallback?: boolean; handle: string; href?: string }) {
   const over = spent >= budget;
+  const of = fallback ? `${usd(budget)} (the default on a key)` : usd(budget);
   return (
     <div role="status" className={`flex flex-wrap items-center gap-3 rounded-xl border px-4 py-2.5 text-[13px] ${over ? "border-danger/40 bg-danger/[0.05]" : "border-line-2 bg-fg/[0.03]"}`}>
       <span className="min-w-0 flex-1">
-        <span className="font-medium">{over ? `@${handle} has spent its ${usd(budget)} for this month.` : `@${handle} has spent ${Math.round((spent / budget) * 100)}% of its budget.`}</span>{" "}
-        <span className="text-muted">{over ? "New work waits until the 1st, or until its budget is raised." : `${usd(spent)} of ${usd(budget)}. At 100% new work waits.`}</span>
+        <span className="font-medium">{over ? `@${handle} has spent its ${of} for this month.` : `@${handle} has spent ${Math.round((spent / budget) * 100)}% of its budget.`}</span>{" "}
+        <span className="text-muted">{over ? "Work on a key waits until the 1st, or until its budget is raised." : `${usd(spent)} of ${of}. At 100% work on a key waits.`}</span>
       </span>
       {href && (
         <Link href={href} className={ghost}>
-          Budget
+          {over ? "Raise the budget" : "Budget"}
         </Link>
       )}
     </div>
@@ -311,11 +315,13 @@ function Chat({ bot: b }: { bot: BotRow }) {
     if (chat) void viewerBots.session(b.owner, b.handle, chat.id).then(setSession, () => null);
   }, [list.status, list.data, b.owner, b.handle]);
   const going = !!session && !!activeTurn(session.turns) && ["queued", "dispatching", "running", "waiting", "stopping"].includes(activeTurn(session.turns)!.state);
+  // A held turn starts on its own (no event says so): read it again every five seconds.
+  const held = !!session && activeTurn(session.turns)?.state === "held";
   useEffect(() => {
-    if (!going || !session) return;
-    const t = window.setInterval(() => void viewerBots.session(b.owner, b.handle, session.id).then(setSession, () => null), 1000);
+    if ((!going && !held) || !session) return;
+    const t = window.setInterval(() => void viewerBots.session(b.owner, b.handle, session.id).then(setSession, () => null), going ? 1000 : 5000);
     return () => window.clearInterval(t);
-  }, [going, session?.id, b.owner, b.handle]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [going, held, session?.id, b.owner, b.handle]); // eslint-disable-line react-hooks/exhaustive-deps
   const send = async (message: string) => {
     if (!session || fresh) {
       const s = await viewerBots.startSession(b.owner, b.handle, { subject: { kind: "chat" }, message, key: newKey() });
@@ -366,10 +372,6 @@ function Chat({ bot: b }: { bot: BotRow }) {
           placeholder={stopped ? `@${b.handle} is ${b.estop ? "stopped" : "paused"}` : going ? `Message @${b.handle}` : `Ask @${b.handle}`}
           disabled={stopped}
           onSend={send}
-          onInterrupt={async (m) => {
-            if (session) await viewerBots.stop(b.owner, b.handle, session.id);
-            await send(m);
-          }}
           stopping={stopping}
           onStop={() => {
             if (!session) return;

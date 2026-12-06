@@ -1,12 +1,11 @@
-import { useNavigate } from "@tanstack/react-router";
-import { Check, ImageUp, LoaderCircle, Shuffle, X } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { ArrowUpRight, Check, LoaderCircle, Shuffle, X } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
 import { Select } from "@/components/agents/ui/select";
 import { AppShell } from "@/components/app-shell";
 import { Link } from "@/components/link";
-import { newKey, viewerBots, type Avatar, type BotAccess, type BotCreate, type BotCredential, type HomeInput, type SessionView, type Teammates } from "@/lib/bots-api";
+import { newKey, viewerBots, type Avatar, type BotAccess, type BotCreate, type BotCredential, type BotRow, type HomeInput, type HomeOption, type SessionView, type Teammates } from "@/lib/bots-api";
 import { BLANK, handleFrom, handleProblem, TEMPLATES } from "@/lib/bot-templates";
-import { providerName } from "@/lib/bot-state";
+import { activeTurn, providerName } from "@/lib/bot-state";
 import { useOrgs } from "@/lib/org-scope";
 import { useWho, errorText, field, ghost, H1, NoBotsHere, Rows, sheet, solid } from "./app-ui";
 import { BotAvatar } from "./bot-avatar";
@@ -18,8 +17,9 @@ import { botAppHref } from "./bots-list";
 /**
  * New bot (`/app/bots/new`, docs/code/bots.md §10.2.3): a page, not a dialog. The form on the left
  * (only a name is needed: the handle follows it until edited, the face is drawn from it, the
- * instructions start from a template, and everything else has a default) and a test run on the
- * right that tries the draft as it stands, saving and posting nothing.
+ * instructions start from a template, and everything else has a default). Make makes it; then the
+ * right side is a test chat with it (`subject: {kind: "test"}`): a chat like any other, on what it
+ * runs on and in a repo it may work in, that posts nothing anywhere (it pushes only to its own branch).
  */
 export function NewBot({ owner: asked, template }: { owner?: string; template?: string }) {
   const who = useWho();
@@ -73,7 +73,6 @@ type Ctx = NonNullable<ReturnType<typeof useOwnerContext>>;
 type Seat = { owner: string; org: boolean; label: string; admin: boolean };
 
 function Form({ owner, owners, onOwner, seat, ctx, me, template }: { owner: string; owners: Seat[]; onOwner: (o: string) => void; seat: Seat; ctx: Ctx; me: string | null; template?: string }) {
-  const navigate = useNavigate();
   const start = TEMPLATES.find((t) => t.id === template) ?? null;
   const [name, setName] = useState(start?.name ?? "");
   const [handle, setHandle] = useState(start ? handleFrom(start.name) : "");
@@ -82,12 +81,10 @@ function Form({ owner, owners, onOwner, seat, ctx, me, template }: { owner: stri
   const [instructions, setInstructions] = useState(start?.instructions ?? BLANK);
   const [templateId, setTemplateId] = useState<string>(start?.id ?? "blank");
   const [seed, setSeed] = useState<string | null>(null);
-  const [image, setImage] = useState<{ blob: Blob; url: string } | null>(null);
-  const [imageError, setImageError] = useState<string | null>(null);
   const homes = ctx.options?.homes ?? [];
   const [homeIx, setHomeIx] = useState(() => Math.max(0, homes.findIndex((h) => h.online && h.home.kind === "machine")));
   const home = homes[homeIx] ?? null;
-  const providers = home?.providers ?? [];
+  const providers = providersOf(home, homes);
   const [provider, setProvider] = useState(providers.find((p) => p.auth === "ready")?.id ?? providers[0]?.id ?? "claude");
   const prov = providers.find((p) => p.id === provider) ?? providers[0] ?? null;
   const [model, setModel] = useState<string | null>(prov?.models.find((m) => m.default)?.id ?? null);
@@ -102,6 +99,7 @@ function Form({ owner, owners, onOwner, seat, ctx, me, template }: { owner: stri
   const [free, setFree] = useState<"unknown" | "checking" | "free" | "taken">("unknown");
   const [making, setMaking] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [made, setMade] = useState<BotRow | null>(null);
 
   // The handle follows the name until someone edits it.
   useEffect(() => {
@@ -131,19 +129,12 @@ function Form({ owner, owners, onOwner, seat, ctx, me, template }: { owner: stri
   useEffect(() => {
     if (mdl && !mdl.efforts.includes(effort)) setEffort(mdl.efforts.includes("medium") ? "medium" : mdl.efforts[0]);
   }, [mdl, effort]);
-  useEffect(
-    () => () => {
-      if (image) URL.revokeObjectURL(image.url);
-    },
-    [image],
-  );
-
-  const avatar: Avatar = image ? { kind: "image", url: image.url } : { kind: "generated", seed };
+  const avatar: Avatar = { kind: "generated", seed };
   const homeInput: HomeInput = home?.home ?? { kind: "sandbox", size: "medium" };
   const draft: BotCreate = {
     handle,
     display_name: name.trim(),
-    avatar: image ? undefined : seed ? { kind: "generated", seed } : undefined,
+    avatar: seed ? { kind: "generated", seed } : undefined,
     role: role.trim(),
     visibility,
     provider,
@@ -163,25 +154,31 @@ function Form({ owner, owners, onOwner, seat, ctx, me, template }: { owner: stri
     setMaking(true);
     setError(null);
     try {
-      const b = await viewerBots.create(owner, draft);
-      if (image) await viewerBots.avatar(owner, b.handle, image.blob).catch(() => null);
-      void navigate({ href: botAppHref(owner, b.handle) });
+      setMade(await viewerBots.create(owner, draft));
     } catch (e) {
       setError(errorText(e));
+    } finally {
       setMaking(false);
     }
   };
 
-  const pick = (f: File | undefined) => {
-    setImageError(null);
-    if (!f) return;
-    if (!/^image\/(png|webp)$/.test(f.type)) return setImageError("A PNG or WebP image.");
-    if (f.size > 512 * 1024) return setImageError("At most 512 KB.");
-    setImage({ blob: f, url: URL.createObjectURL(f) });
-  };
-
   const ownerHomeLabel = home?.label ?? null;
   const botForPicker = { handle: handle || "bot", state: "active" as const, personal: personal || !seat.org, owner_user: personal || !seat.org ? me : null, credential: cred.credential, endpoint_id: cred.endpoint_id, teammates: cred.teammates, provider, estop: false };
+
+  if (made)
+    return (
+      <Made
+        bot={made}
+        onAnother={() => {
+          setMade(null);
+          setName("");
+          setHandle("");
+          setHandleEdited(false);
+          setRole("");
+          setSeed(null);
+        }}
+      />
+    );
 
   return (
     <div className="grid gap-8 lg:grid-cols-[minmax(0,1fr)_minmax(340px,440px)] xl:gap-10">
@@ -203,23 +200,12 @@ function Form({ owner, owners, onOwner, seat, ctx, me, template }: { owner: stri
             </p>
           </div>
           <div className="flex shrink-0 gap-1.5">
-            <button type="button" onClick={() => (setImage(null), setSeed(Math.random().toString(36).slice(2, 10)))} className={ghost} aria-label="Draw another face" title="Draw another face">
+            <button type="button" disabled={!!made} onClick={() => setSeed(Math.random().toString(36).slice(2, 10))} className={ghost} aria-label="Draw another face" title="Draw another face">
               <Shuffle className="size-3.5" />
               <span className="max-sm:hidden">Shuffle</span>
             </button>
-            <label className={`${ghost} cursor-pointer`} title="Upload a square PNG or WebP, at most 512 KB">
-              <ImageUp className="size-3.5" />
-              <span className="max-sm:hidden">Upload</span>
-              <input type="file" accept="image/png,image/webp" className="sr-only" onChange={(e) => pick(e.target.files?.[0])} />
-            </label>
-            {image && (
-              <button type="button" onClick={() => setImage(null)} className={ghost} aria-label="Remove the image">
-                <X className="size-3.5" />
-              </button>
-            )}
           </div>
         </header>
-        {imageError && <p className="-mt-5 text-[12px] text-danger">{imageError}</p>}
 
         <Block title="Who it is">
           {owners.length > 1 && (
@@ -385,7 +371,7 @@ function Form({ owner, owners, onOwner, seat, ctx, me, template }: { owner: stri
 
         <div className="sticky bottom-0 z-10 -mx-1 flex flex-wrap items-center justify-between gap-3 border-t border-line bg-canvas/90 px-1 py-3 backdrop-blur">
           <span className="text-[12px] text-subtle" aria-live="polite">
-            {error ? <span className="text-danger">{error}</span> : ready ? `Makes @${handle} in ${owner}. Nothing runs until someone asks it.` : !name.trim() ? "A name is all it needs." : (problem ?? (free === "taken" ? "Choose another handle." : "Choose a key."))}
+            {error ? <span className="text-danger">{error}</span> : ready ? `Makes @${handle} in ${owner}. Then you can try it here in a test chat.` : !name.trim() ? "A name is all it needs." : (problem ?? (free === "taken" ? "Choose another handle." : "Choose a key."))}
           </span>
           <span className="flex gap-2">
             <Link href="/app/bots" className={ghost}>
@@ -399,7 +385,7 @@ function Form({ owner, owners, onOwner, seat, ctx, me, template }: { owner: stri
       </form>
 
       <aside className="min-w-0 lg:sticky lg:top-16 lg:self-start">
-        <TestRun owner={owner} draft={draft} avatar={avatar} />
+        <TryAfter owner={owner} handle={handle} name={name.trim()} avatar={avatar} />
       </aside>
     </div>
   );
@@ -453,43 +439,105 @@ export function LevelToggle({ value, max, onChange, disabled, label }: { value: 
   );
 }
 
+/** What a home offers; a sandbox lists none (the server's gap), so it offers what the computers do, or Claude and Codex. */
+function providersOf(home: HomeOption | null, homes: HomeOption[]): HomeOption["providers"] {
+  if (home?.providers.length) return home.providers;
+  const seen = new Map<string, HomeOption["providers"][number]>();
+  for (const h of homes) for (const p of h.providers) if (!seen.has(p.id)) seen.set(p.id, { ...p, auth: "unknown" });
+  if (seen.size) return [...seen.values()];
+  return ["claude", "codex"].map((id) => ({ id, name: providerName(id), auth: "unknown" as const, models: [] }));
+}
+
+/** Before it's made: where the test chat will be. */
+function TryAfter({ owner, handle, name, avatar }: { owner: string; handle: string; name: string; avatar: Avatar }) {
+  return (
+    <section className={`${sheet} flex min-h-[420px] flex-col items-center justify-center gap-3 px-6 py-10 text-center`}>
+      <BotAvatar owner={owner} handle={handle || "new-bot"} avatar={avatar} size={44} />
+      <p className="text-[13.5px] font-medium">Try {name || "it"} once it&apos;s made</p>
+      <p className="max-w-[34ch] text-[12.5px] leading-relaxed text-muted">Make it, and a test chat opens here: ask it something and watch it work. It posts nothing anywhere; it pushes only to its own branch.</p>
+    </section>
+  );
+}
+
+/** Made: where to go next, and a test chat with it beside. */
+function Made({ bot: b, onAnother }: { bot: BotRow; onAnother: () => void }) {
+  return (
+    <div className="grid gap-8 lg:grid-cols-[minmax(0,1fr)_minmax(340px,520px)] xl:gap-10">
+      <section className="min-w-0 space-y-5">
+        <header className="bot-arrive flex items-center gap-4">
+          <BotAvatar owner={b.owner} handle={b.handle} avatar={b.avatar} size={64} />
+          <div className="min-w-0 flex-1">
+            <h1 className={H1}>{b.display_name} is made</h1>
+            <p className="mt-1 truncate font-mono text-[12.5px] text-subtle">
+              @{b.owner}/{b.handle}
+            </p>
+          </div>
+        </header>
+        <p className="max-w-[60ch] text-[13px] leading-relaxed text-muted">
+          Mention @{b.handle} on a pull request or an issue, or hand it an issue, and it starts. Try it first in the test chat: it runs as any ask does, on what it runs on and in a repo it may work in. It posts nothing anywhere, and pushes only to its own branch.
+        </p>
+        <div className="flex flex-wrap gap-2">
+          <Link href={botAppHref(b.owner, b.handle)} className={solid}>
+            Open @{b.handle}
+            <ArrowUpRight className="size-3.5" />
+          </Link>
+          <Link href={botAppHref(b.owner, b.handle, "settings")} className={ghost}>
+            Its settings
+          </Link>
+          <button type="button" onClick={onAnother} className={ghost}>
+            Make another
+          </button>
+        </div>
+      </section>
+      <aside className="min-w-0 lg:sticky lg:top-16 lg:self-start">
+        <TestChat bot={b} />
+      </aside>
+    </div>
+  );
+}
+
+const GOING = new Set(["queued", "dispatching", "running", "waiting", "stopping"]);
+
 /**
- * The test run: the draft as it stands now, one message at a time, on the caller's own credential.
- * Nothing is saved, posted or remembered, and each message tries the draft as it is then.
+ * The test chat: a session with the made bot whose subject is `test`, then each message a turn in
+ * it. It runs like any chat (the bot's credential, home and best repo), posts nothing, and is
+ * read again every second while it works (every five while a turn holds).
  */
-function TestRun({ owner, draft, avatar }: { owner: string; draft: BotCreate; avatar: Avatar }) {
+export function TestChat({ bot: b }: { bot: BotRow }) {
   const [session, setSession] = useState<SessionView | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const going = !!session && session.turns.some((t) => ["queued", "dispatching", "running", "waiting", "stopping"].includes(t.state));
-  const id = useRef<string | null>(null);
+  const active = session ? activeTurn(session.turns) : null;
+  const going = !!active && GOING.has(active.state);
+  const held = active?.state === "held";
+  const id = session?.id ?? null;
   useEffect(() => {
-    if (!going || !id.current) return;
+    if ((!going && !held) || !id) return;
     const t = window.setInterval(() => {
-      viewerBots.testSession(owner, id.current!).then(setSession, (e) => setError(errorText(e)));
-    }, 900);
+      viewerBots.session(b.owner, b.handle, id).then(setSession, (e) => setError(errorText(e)));
+    }, going ? 1000 : 5000);
     return () => window.clearInterval(t);
-  }, [going, owner]);
+  }, [going, held, id, b.owner, b.handle]);
   const send = async (message: string) => {
     setError(null);
-    const s = await viewerBots.test(owner, { draft, message, session: id.current, key: newKey() });
-    id.current = s.id;
-    setSession(s);
+    try {
+      if (!id || !session?.open) {
+        setSession(await viewerBots.startSession(b.owner, b.handle, { subject: { kind: "test" }, message, key: newKey() }));
+        return;
+      }
+      await viewerBots.message(b.owner, b.handle, id, { message, key: newKey() });
+      setSession(await viewerBots.session(b.owner, b.handle, id));
+    } catch (e) {
+      setError(errorText(e));
+    }
   };
   return (
     <section className={`${sheet} flex max-h-[calc(100svh-6rem)] min-h-[420px] flex-col overflow-hidden`}>
       <div className="flex items-center justify-between gap-3 border-b border-line px-4 py-2.5">
         <p className="text-[13px] font-medium">
-          Test run <span className="font-normal text-subtle">· nothing is saved or posted</span>
+          Test chat <span className="font-normal text-subtle">· posts nothing</span>
         </p>
         {session && (
-          <button
-            type="button"
-            onClick={() => {
-              id.current = null;
-              setSession(null);
-            }}
-            className="text-[12px] text-muted hover:text-fg"
-          >
+          <button type="button" onClick={() => setSession(null)} className="text-[12px] text-muted hover:text-fg">
             Start over
           </button>
         )}
@@ -497,16 +545,16 @@ function TestRun({ owner, draft, avatar }: { owner: string; draft: BotCreate; av
       <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4">
         <ChatTranscript
           session={session}
-          owner={owner}
-          handle={draft.handle || "new-bot"}
-          avatar={avatar}
+          owner={b.owner}
+          handle={b.handle}
+          avatar={b.avatar}
           empty={
             <div className="flex h-full flex-col items-center justify-center gap-3 py-10 text-center">
-              <BotAvatar owner={owner} handle={draft.handle || "new-bot"} avatar={avatar} size={40} />
-              <p className="max-w-[30ch] text-[13px] leading-relaxed text-muted">Ask {draft.display_name || "it"} something to see how the instructions read. It runs on your own plan, on {draft.home.kind === "machine" ? "your computer" : "a sandbox"}.</p>
+              <BotAvatar owner={b.owner} handle={b.handle} avatar={b.avatar} size={40} />
+              <p className="max-w-[32ch] text-[13px] leading-relaxed text-muted">Ask @{b.handle} something to see how its instructions read.</p>
               <div className="flex flex-wrap justify-center gap-1.5">
                 {["What would you do with a failing test?", "How do you review a pull request?"].map((q) => (
-                  <button key={q} type="button" onClick={() => void send(q).catch((e) => setError(errorText(e)))} className="rounded-full border border-line px-2.5 py-1 text-[12px] text-muted transition-colors hover:border-line-2 hover:text-fg">
+                  <button key={q} type="button" onClick={() => void send(q)} className="rounded-full border border-line px-2.5 py-1 text-[12px] text-muted transition-colors hover:border-line-2 hover:text-fg">
                     {q}
                   </button>
                 ))}
@@ -516,8 +564,8 @@ function TestRun({ owner, draft, avatar }: { owner: string; draft: BotCreate; av
         />
       </div>
       <div className="border-t border-line px-3 pt-3 pb-1.5">
-        {error && <p className="mb-2 text-[12px] text-danger">{error.includes("404") || error.includes("not found") ? "Test runs aren't on this roll yet." : error}</p>}
-        <Composer running={going} onSend={send} label="Message the test run" placeholder={going ? "It's answering…" : `Message ${draft.display_name || "the draft"}`} disabled={!draft.display_name} />
+        {error && <p className="mb-2 text-[12px] text-danger">{error}</p>}
+        <Composer running={going} onSend={send} label={`Message @${b.handle}`} placeholder={going ? `Message @${b.handle}: it reads it at its next step` : `Ask @${b.handle}`} />
       </div>
     </section>
   );

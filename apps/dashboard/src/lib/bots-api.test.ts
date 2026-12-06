@@ -24,17 +24,74 @@ describe("the bots client", () => {
     const api = createBotsApi("http://roll.test");
     await api.ownerBots("acme");
     await api.sessions({ kind: "work", id: "wi_1" });
-    await api.mentionable("acme/web", "re");
+    await api.comments({ kind: "change", id: "chg_1" });
     await api.answer("acme", "brq_1", { option: "keep" });
+    await api.answer("acme", "brq_2", { text: "use the staging bucket" });
     await api.delegate("wi_1", "bot_rev");
-    const asked = fetch.mock.calls.map(([url, init]) => `${init?.method} ${String(url).replace("http://roll.test", "")}`);
+    await api.bots("acme");
+    await api.options("acme");
+    await api.create("acme", { handle: "rev", display_name: "Rev", avatar: { kind: "generated", seed: "x" } } as Parameters<typeof api.create>[1]);
+    await api.patch("acme", "rev", { budget: { monthly_usd: null, session_usd: null, turn_minutes: 60 } });
+    await api.startSession("acme", "rev", { subject: { kind: "test" }, message: "hi", key: "k1" });
+    await api.message("acme", "rev", "bss_1", { message: "also the docs", key: "k2" });
+    await api.stop("acme", "rev", "bss_1");
+    await api.pause("acme", "rev");
+    await api.resume("acme", "rev");
+    await api.estop("acme", "rev", true);
+    await api.estopAll("acme", false);
+    await api.revision("acme", "rev", 3);
+    await api.setInstructions("acme", "rev", "Be brief.", 3);
+    await api.usage("acme", "rev", "2026-12");
+    await api.audit("acme", "rev", 120);
+    await api.ownerAudit("acme");
+    await api.settings("acme");
+    await api.me("acme");
+    await api.seats("acme", "2026-12");
+    await api.inbox();
+    const asked = fetch.mock.calls.map(([url, init]) => `${init?.method} ${String(url).replace("http://roll.test", "")}${init?.body ? ` ${init.body}` : ""}`);
     expect(asked).toEqual([
       "GET /v1/code/owners/acme/bots",
       "GET /v1/code/work/wi_1/bot-sessions",
-      "GET /v1/code/repos/acme/web/mentionable?q=re",
-      "POST /v1/code/agents/acme/bots/requests/brq_1/answer",
-      "PATCH /v1/code/work/wi_1",
+      "GET /v1/code/changes/chg_1/comments",
+      'POST /v1/code/agents/acme/bots/requests/brq_1/answer {"option":"keep"}',
+      // A request without options takes words alone.
+      'POST /v1/code/agents/acme/bots/requests/brq_2/answer {"text":"use the staging bucket"}',
+      'PATCH /v1/code/work/wi_1 {"delegate":"bot_rev"}',
+      "GET /v1/code/agents/acme/bots",
+      "GET /v1/code/agents/acme/bots/options",
+      'POST /v1/code/agents/acme/bots {"handle":"rev","display_name":"Rev","avatar":{"kind":"generated","seed":"x"}}',
+      'PATCH /v1/code/agents/acme/bots/rev {"budget":{"monthly_usd":null,"session_usd":null,"turn_minutes":60}}',
+      // New bot's test chat is a session on the made bot.
+      'POST /v1/code/agents/acme/bots/rev/sessions {"subject":{"kind":"test"},"message":"hi","key":"k1"}',
+      'POST /v1/code/agents/acme/bots/rev/sessions/bss_1/messages {"message":"also the docs","key":"k2"}',
+      "POST /v1/code/agents/acme/bots/rev/sessions/bss_1/stop {}",
+      "POST /v1/code/agents/acme/bots/rev/pause {}",
+      "POST /v1/code/agents/acme/bots/rev/resume {}",
+      'POST /v1/code/agents/acme/bots/rev/estop {"on":true}',
+      'POST /v1/code/agents/acme/bots/estop {"on":false}',
+      "GET /v1/code/agents/acme/bots/rev/instructions/3",
+      'PUT /v1/code/agents/acme/bots/rev/instructions {"text":"Be brief.","base_rev":3}',
+      "GET /v1/code/agents/acme/bots/rev/usage?month=2026-12",
+      // Older audit rows are those before an id.
+      "GET /v1/code/agents/acme/bots/rev/audit?before=120",
+      "GET /v1/code/agents/acme/bots/audit",
+      "GET /v1/code/agents/acme/bots/settings",
+      "GET /v1/code/agents/acme/bots/me",
+      "GET /v1/code/agents/acme/bots/seats?month=2026-12",
+      "GET /v1/code/bots/inbox",
     ]);
+  });
+
+  it("offers the owner's bots to mention where the server has no mention list", async () => {
+    const bots = [
+      { id: "bot_rev", owner: "acme", handle: "rev", display_name: "Rev", role: "Reviews", avatar: { kind: "generated", seed: null } },
+      { id: "bot_fix", owner: "acme", handle: "fixer", display_name: "Fixer", role: "Fixes", avatar: { kind: "generated", seed: null } },
+    ];
+    const fetch = vi.fn(async (url: string) => (url.includes("/mentionable") ? new Response(JSON.stringify({ error: "not found" }), { status: 404 }) : new Response(JSON.stringify(bots), { status: 200 })));
+    vi.stubGlobal("fetch", fetch);
+    const got = await createBotsApi("http://roll.test").mentionable("acme/web", "re");
+    expect(got?.map((o) => [o.kind, o.id, o.name])).toEqual([["bot", "bot_rev", "rev"]]);
+    expect(String(fetch.mock.calls.at(-1)?.[0])).toBe("http://roll.test/v1/code/owners/acme/bots");
   });
 });
 

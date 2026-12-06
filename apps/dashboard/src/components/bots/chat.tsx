@@ -6,10 +6,10 @@ import { useMarkActions, useMarkBusy } from "@/components/mark-state";
 import type { LiveStep, SessionView, Turn } from "@/lib/bots-api";
 import { activeTurn, duration, stepsOf } from "@/lib/bot-state";
 import { BotAvatar } from "./bot-avatar";
-import { Busy, StepRow } from "./session-parts";
+import { Busy, StepRow, TurnWhy } from "./session-parts";
 
 /**
- * A chat with a bot, as the bot's Chat tab and New bot's test run show it (docs/code/bots.md
+ * A chat with a bot, as the bot's Chat tab and New bot's test chat show it (docs/code/bots.md
  * §10.2.3, §10.2.5): the person's message, then the bot's work as it happens (its last steps,
  * shimmering while they run) and its answer streaming in with a caret, the way the AI thinking
  * UI does it (AGENTS.md): the mark thinks while it works and plays success when the answer is in.
@@ -35,6 +35,12 @@ export function ChatTranscript({ session: s, empty, owner, handle, avatar }: { s
           <div className="bot-arrive flex justify-end">
             <p className="max-w-[85%] rounded-2xl rounded-br-md border border-line bg-fg/[0.045] px-3.5 py-2 text-[13.5px] leading-relaxed whitespace-pre-wrap text-fg">{t.message}</p>
           </div>
+          {/* What was said while it worked: it read each between steps. */}
+          {t.steers.map((m, i) => (
+            <div key={i} className="bot-arrive flex justify-end">
+              <p className="max-w-[85%] rounded-2xl rounded-br-md border border-line bg-fg/[0.045] px-3.5 py-2 text-[13.5px] leading-relaxed whitespace-pre-wrap text-fg">{m.text}</p>
+            </div>
+          ))}
           <BotTurn turn={t} steps={s && t === last ? stepsOf(s, t.id) : []} owner={owner} handle={handle} avatar={avatar} />
         </li>
       ))}
@@ -79,10 +85,15 @@ function BotTurn({ turn: t, steps, owner, handle, avatar }: { turn: Turn; steps:
               <Markdown source={reply} className="text-fg/90" />
             </div>
           ))}
-        {t.state === "failed" && <Markdown source={t.reason_text ?? "It failed."} className="!text-danger" />}
-        {t.state === "refused" && <Markdown source={t.reason_text ?? "It didn't run."} className="!text-muted" />}
-        {t.state === "stopped" && !reply && <p className="text-[13px] text-muted">Stopped.</p>}
-        {t.state === "held" && <p className="text-[13px] text-muted">On hold: {t.reason_text ?? "it waits."}</p>}
+        {t.state === "failed" && <p className="text-[13px] leading-relaxed text-danger">{t.reason_text ? <TurnWhy turn={t} owner={owner} handle={handle} /> : "It failed."}</p>}
+        {t.state === "refused" && <p className="text-[13px] leading-relaxed text-muted">{t.reason_text || t.reason ? <TurnWhy turn={t} owner={owner} handle={handle} /> : "It didn't run."}</p>}
+        {t.state === "stopped" && (t.reason_text ? <p className="text-[13px] leading-relaxed text-muted"><TurnWhy turn={t} owner={owner} handle={handle} /></p> : !reply && <p className="text-[13px] text-muted">Stopped.</p>)}
+        {t.state === "held" && (
+          <p className="text-[13px] leading-relaxed text-muted">
+            <span className="text-fg/80">On hold. </span>
+            <TurnWhy turn={t} owner={owner} handle={handle} />
+          </p>
+        )}
       </div>
     </div>
   );
@@ -105,15 +116,14 @@ export function useSuccessWhenDone(going: boolean) {
 }
 
 /**
- * The composer (docs/code/bots.md §10.2.5): live while the bot runs. Enter sends, or queues the
- * message for after the current step while it runs; ⌘Enter (Ctrl+Enter) interrupts the run and
- * sends this instead; Shift+Enter is a new line. Stop sits beside it while it runs and says
- * "Stopping…" until the run says it stopped.
+ * The composer (docs/code/bots.md §10.2.5): live while the bot runs. Enter sends; while it works on
+ * your turn the message steers it (it reads it at its next step), and on someone else's it waits
+ * for its own turn. Shift+Enter is a new line. Stop sits beside it while it runs and says
+ * "Stopping…" until the run says it stopped. There's no interrupt: a stop ends the session.
  */
 export function Composer({
   running,
   onSend,
-  onInterrupt,
   onStop,
   stopping = false,
   placeholder,
@@ -123,7 +133,6 @@ export function Composer({
 }: {
   running: boolean;
   onSend: (text: string) => Promise<void> | void;
-  onInterrupt?: (text: string) => Promise<void> | void;
   onStop?: () => void;
   stopping?: boolean;
   placeholder: string;
@@ -142,16 +151,15 @@ export function Composer({
     a.style.height = "auto";
     a.style.height = `${Math.min(a.scrollHeight, 200)}px`;
   }, [text]);
-  const go = async (interrupt: boolean) => {
+  const go = async () => {
     const message = text.trim();
     if (!message || sending || disabled) return;
     setSending(true);
     setError(null);
     try {
-      if (interrupt && running && onInterrupt) await onInterrupt(message);
-      else await onSend(message);
+      await onSend(message);
       setText("");
-      setNote(running ? (interrupt && onInterrupt ? "Interrupted. It reads this now." : "Queued. It reads this after the current step.") : null);
+      setNote(running ? "Sent. It reads this when it's done with the step it's on." : null);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -161,14 +169,14 @@ export function Composer({
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key !== "Enter" || e.shiftKey || e.nativeEvent.isComposing) return;
     e.preventDefault();
-    void go(e.metaKey || e.ctrlKey);
+    void go();
   };
   return (
     <div>
       <form
         onSubmit={(e) => {
           e.preventDefault();
-          void go(false);
+          void go();
         }}
         className="flex items-end gap-2 rounded-xl border border-line-2 bg-panel px-3 py-2 shadow-[0_1px_0_var(--line)] transition-colors duration-150 focus-within:border-line-3"
       >
@@ -198,7 +206,7 @@ export function Composer({
             {stopping ? <Busy on>Stopping…</Busy> : "Stop"}
           </button>
         )}
-        <button type="submit" disabled={!text.trim() || sending || disabled} aria-label={running ? "Queue message" : "Send"} className="grid size-7 max-sm:size-9 shrink-0 place-items-center rounded-lg bg-fg text-bg transition-opacity duration-150 disabled:opacity-25 outline-none focus-visible:ring-2 focus-visible:ring-accent/60">
+        <button type="submit" disabled={!text.trim() || sending || disabled} aria-label="Send" className="grid size-7 max-sm:size-9 shrink-0 place-items-center rounded-lg bg-fg text-bg transition-opacity duration-150 disabled:opacity-25 outline-none focus-visible:ring-2 focus-visible:ring-accent/60">
           <ArrowUp className="size-4" />
         </button>
       </form>
@@ -207,22 +215,10 @@ export function Composer({
           {error ?? note ?? ""}
         </span>
         <span className="hidden items-center gap-2 sm:flex">
-          {running && onInterrupt ? (
-            <>
-              <span className="inline-flex items-center gap-1">
-                <CornerDownLeft className="size-3.5" aria-hidden /> queues
-              </span>
-              <span>
-                <kbd className="font-mono">⌘</kbd>
-                <CornerDownLeft className="inline size-3.5 align-[-3px]" aria-hidden /> interrupts
-              </span>
-            </>
-          ) : (
-            <span className="inline-flex items-center gap-1">
-              <CornerDownLeft className="size-3.5" aria-hidden /> sends · <kbd className="font-mono">⇧</kbd>
-              <CornerDownLeft className="size-3.5" aria-hidden /> new line
-            </span>
-          )}
+          <span className="inline-flex items-center gap-1">
+            <CornerDownLeft className="size-3.5" aria-hidden /> sends · <kbd className="font-mono">⇧</kbd>
+            <CornerDownLeft className="size-3.5" aria-hidden /> new line
+          </span>
         </span>
       </div>
     </div>

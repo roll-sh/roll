@@ -56,7 +56,7 @@ export function HistoryDrawer({ env, drawer, onClose, onDrawer, onChanged }: { e
         aria-hidden={!open}
         aria-label="History"
         inert={!open}
-        className={`sticky top-2 flex h-[calc(100svh-7.5rem)] w-[400px] 2xl:ml-2 flex-col overflow-hidden rounded-xl border border-line-2 bg-sheet shadow-sheet inset-shadow-highlight transition-[transform,opacity] duration-[260ms] ease-drawer motion-reduce:transition-none max-2xl:fixed max-2xl:top-24 max-2xl:right-2 max-2xl:bottom-2 max-2xl:z-30 max-2xl:h-auto max-md:w-[calc(100vw-1rem)] ${
+        className={`sticky top-2 flex h-[calc(100svh-7.5rem)] w-[400px] 2xl:ml-2 flex-col overflow-hidden rounded-xl border border-line-2 bg-sheet shadow-sheet inset-shadow-highlight transition-[translate,opacity] duration-[260ms] ease-drawer motion-reduce:transition-none max-2xl:fixed max-2xl:top-24 max-2xl:right-2 max-2xl:bottom-2 max-2xl:z-30 max-2xl:h-auto max-md:w-[calc(100vw-1rem)] ${
           open ? "translate-x-0 opacity-100" : "pointer-events-none translate-x-8 opacity-0"
         }`}
       >

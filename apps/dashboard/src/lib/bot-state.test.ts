@@ -32,7 +32,7 @@ describe("the runs on chip", () => {
     expect(runsOn(credential(), null)).toBe("runs on the org's pool");
     expect(runsOn(credential({ mode: "owner_plan", plan_of: "ana", label: "" }), mac)).toBe("runs on @ana's Claude plan · @ana's Mac");
     expect(runsOn(credential({ mode: "asker_plan", plan_of: "bo", provider: "codex" }), null)).toBe("runs on @bo's ChatGPT plan");
-    expect(runsOn(credential({ mode: "endpoint", label: "acme-anthropic", decided_by: "pool.when_limited" }), null)).toBe("runs on key 'acme-anthropic' (the pool was limited)");
+    expect(runsOn(credential({ mode: "endpoint", label: "the key 'acme-anthropic'", endpoint_id: "ep_1", decided_by: "pool.when_limited" }), null)).toBe("runs on key 'acme-anthropic' (the pool was limited)");
     expect(runsOn(null, null)).toBe("not started yet");
 
     expect(decidedBy("owner.default_credential", { handle: "rev", org: true }).why).toBe("The org's default for bots");
@@ -65,7 +65,7 @@ describe("the acknowledgement", () => {
     expect(ackText(null)).toBe("on it");
     expect(ackText({ display: "needs_you", turns: [turn({ state: "queued" })], requests: [request({ kind: "credential", for_user: "ana" })] })).toBe("asking @ana");
     expect(ackText({ display: "blocked", turns: [turn({ state: "held", reason_text: "Waiting for @ana's Mac to come online." })], requests: [] })).toBe("on hold: waiting for @ana's Mac to come online.");
-    expect(ackText({ display: "failed", turns: [turn({ state: "refused", reason_text: "@rev is stopped." })], requests: [] })).toBe("didn't run: @rev is stopped.");
+    expect(ackText({ display: "failed", turns: [turn({ state: "refused", reason: "bot_stopped", reason_text: "Can't start: @rev is stopped." })], requests: [] })).toBe("didn't run: @rev is stopped.");
   });
 
   it("is answered by the person a request names, or any writer when it names none", () => {

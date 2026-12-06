@@ -15,9 +15,9 @@ export { CLIPBOARD_MS, copySecret };
 
 /** The Secrets surface's controls, on the dashboard frame's tokens (docs/code/agents-design.md). */
 export const button =
-  "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md border border-line-2 bg-raised px-2.5 text-[12px] font-medium inset-shadow-highlight transition-[border-color,transform] duration-150 hover:border-line-3 active:scale-[0.97] disabled:pointer-events-none disabled:opacity-40 motion-reduce:transition-none";
+  "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md border border-line-2 bg-raised px-2.5 text-[12px] font-medium inset-shadow-highlight transition-[border-color,scale] duration-150 hover:border-line-3 active:scale-[0.97] disabled:pointer-events-none disabled:opacity-40 motion-reduce:transition-none";
 export const primary =
-  "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md bg-fg px-2.5 text-[12px] font-medium text-bg shadow-card inset-shadow-highlight transition-[opacity,transform] duration-150 hover:opacity-90 active:scale-[0.97] disabled:pointer-events-none disabled:opacity-40 motion-reduce:transition-none";
+  "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md bg-fg px-2.5 text-[12px] font-medium text-bg shadow-card inset-shadow-highlight transition-[opacity,scale] duration-150 hover:opacity-90 active:scale-[0.97] disabled:pointer-events-none disabled:opacity-40 motion-reduce:transition-none";
 export const ghost =
   "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-[12px] text-muted transition-colors duration-150 hover:bg-fg/[0.05] hover:text-fg disabled:pointer-events-none disabled:opacity-40";
 export const dangerButton =

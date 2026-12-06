@@ -1,8 +1,9 @@
 import { useReducedMotion } from "@roll/brand";
 import { Circle, CircleCheck, Eye, FileText, Globe, LoaderCircle, MessageSquare, Pencil, Search, Terminal, Upload, Dot, type LucideIcon } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import type { LiveStep, PlanItem, StepKind } from "@/lib/bots-api";
-import { planProgress, stepLine } from "@/lib/bot-state";
+import { Link } from "@/components/link";
+import type { LiveStep, PlanItem, StepKind, Turn } from "@/lib/bots-api";
+import { budgetHref, planProgress, startsAgain, stepLine, turnWhy } from "@/lib/bot-state";
 
 const STEP_ICON: Record<StepKind, LucideIcon> = {
   read: FileText,
@@ -61,8 +62,10 @@ export function PlanList({ plan }: { plan: PlanItem[] }) {
     <div>
       <p className="mb-1.5 flex items-baseline justify-between text-[12px] text-subtle">
         <span className="font-medium">Plan</span>
-        <span className="font-mono tabular-nums">
-          {p.done} / {p.total}
+        <span className="font-mono tabular-nums" aria-label={`${p.done} of ${p.total} done`}>
+          {p.done}
+          <span className="px-[1px] text-subtle/60">/</span>
+          {p.total}
         </span>
       </p>
       <ol className="space-y-[3px]">
@@ -91,4 +94,29 @@ export function PlanList({ plan }: { plan: PlanItem[] }) {
 export function Busy({ on, children, className = "" }: { on: boolean; children: ReactNode; className?: string }) {
   const reduced = useReducedMotion();
   return <span className={`${on && !reduced ? "shimmer" : on ? "text-muted" : ""} ${className}`}>{children}</span>;
+}
+
+/**
+ * Why a turn holds, didn't run or stopped, in plain words (`turnWhy`), with when a held one starts
+ * again in the viewer's own time, and "Raise the budget" on a turn held on its budget: editing it
+ * wakes the turn at once (no request is opened for a budget).
+ */
+export function TurnWhy({ turn, owner, handle, className = "" }: { turn: Pick<Turn, "state" | "reason" | "reason_text" | "resume_at">; owner: string; handle: string; className?: string }) {
+  const why = turnWhy(turn, handle);
+  if (!why) return null;
+  const now = Math.floor(Date.now() / 1000);
+  return (
+    <span className={className}>
+      {why.text}
+      {why.resume_at != null && why.resume_at > now && <span className="text-subtle"> It {startsAgain(why.resume_at, now)}.</span>}
+      {why.raise && (
+        <>
+          {" "}
+          <Link href={budgetHref(owner, handle)} className="whitespace-nowrap text-accent hover:underline">
+            Raise the budget
+          </Link>
+        </>
+      )}
+    </span>
+  );
 }

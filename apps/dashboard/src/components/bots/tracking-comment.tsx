@@ -4,13 +4,13 @@ import { Collapse } from "@/components/agents/animated-height";
 import { Markdown } from "@/components/code/markdown";
 import { Link } from "@/components/link";
 import { botHref, newKey, viewerBots, type BotRequest, type Comment, type SessionView, type Turn } from "@/lib/bots-api";
-import { activeTurn, answersRequest, duration, foldLine, latestTurn, live, planOf, planProgress, stateWord, stepLine, stepsOf } from "@/lib/bot-state";
+import { activeTurn, answersRequest, duration, foldLine, latestTurn, live, planOf, planProgress, startsAgain, stateWord, stepLine, stepsOf, turnWhy } from "@/lib/bot-state";
 import { ago } from "@/lib/time";
 import { BotAvatar } from "./bot-avatar";
 import { BotChip } from "./bot-chip";
 import { Clock, useNow } from "./clock";
 import { RunsOn } from "./runs-on";
-import { Busy, PlanList, StepRow } from "./session-parts";
+import { Busy, PlanList, StepRow, TurnWhy } from "./session-parts";
 import { StateGlyph } from "./state-glyph";
 
 export interface ViewerSeat {
@@ -21,9 +21,16 @@ export interface ViewerSeat {
 
 const SHOWN_STEPS = 3;
 
+/** A reason as one plain line: its code marks dropped (the line truncates; the turn below shows it with its link). */
+function whyLine(turn: Turn | null, handle: string): string | null {
+  const why = turn ? turnWhy(turn, handle) : null;
+  if (!why) return null;
+  const now = Math.floor(Date.now() / 1000);
+  const again = why.resume_at != null && why.resume_at > now ? ` It ${startsAgain(why.resume_at, now)}.` : "";
+  return (why.text + again).replace(/`([^`]*)`/g, "$1");
+}
+
 /** What the collapsed line says the bot is doing now. */
-/** A reason as one plain line: its code marks dropped (the line truncates; the turn below shows it formatted). */
-const plain = (text: string | null | undefined) => text?.replace(/`([^`]*)`/g, "$1") ?? null;
 
 function nowLine(s: SessionView, turn: Turn | null): { text: string; busy: boolean } {
   const step = s.live?.step ?? stepsOf(s, turn?.id).at(-1);
@@ -40,9 +47,9 @@ function nowLine(s: SessionView, turn: Turn | null): { text: string; busy: boole
     case "needs_you":
       return { text: open?.title ?? "Waiting for an answer", busy: false };
     case "blocked":
-      return { text: plain(turn?.reason_text) ?? "On hold", busy: false };
+      return { text: whyLine(turn, s.handle) ?? "On hold", busy: false };
     case "failed":
-      return { text: plain(turn?.reason_text) ?? "It didn't finish", busy: false };
+      return { text: whyLine(turn, s.handle) ?? "It didn't finish", busy: false };
     case "done":
       return { text: turn ? foldLine(turn, stepsOf(s, turn.id).length) : "Done", busy: false };
   }
@@ -247,7 +254,12 @@ function Turns({ session: s, going }: { session: SessionView; going: boolean }) 
           </div>
         )}
       </Collapse>
-      {last.state === "failed" || last.state === "refused" ? <Markdown source={last.reason_text ?? "It didn't finish."} className="mt-2 !text-[12.5px] !text-danger" /> : null}
+      {last.state === "failed" || last.state === "refused" || last.state === "held" || (last.state === "stopped" && last.reason_text) ? (
+        <p className={`mt-2 text-[12.5px] leading-relaxed ${last.state === "failed" ? "text-danger" : "text-muted"}`}>
+          {last.state === "held" && <span className="text-fg/80">On hold. </span>}
+          {turnWhy(last, s.handle) ? <TurnWhy turn={last} owner={s.owner} handle={s.handle} /> : "It didn't finish."}
+        </p>
+      ) : null}
       {turns
         .filter((t) => t.state === "queued" && t.id !== last.id)
         .map((t) => (
@@ -290,17 +302,20 @@ const until = (deadline: number, now: number) => (deadline <= now ? "now" : `in 
 /**
  * A question, plan or approval the bot opened (docs/code/bots.md §2.1 `bot_requests`), inline: to
  * the person it's for (or any writer when it names no one), its options as buttons (the primary
- * one in the accent) and a line to answer in their own words; to everyone else, who it waits for.
+ * one in the accent) with an optional note, or, with no options, a line to answer in their own
+ * words; to everyone else, who it waits for.
  */
 function RequestCard({ request: r, owner, handle, viewer, now, onChanged }: { request: BotRequest; owner: string; handle: string; viewer: ViewerSeat; now: number; onChanged: () => void }) {
   const [text, setText] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const answer = async (option: string, words?: string) => {
-    setBusy(option);
+  const choices = r.options.length > 0;
+  const answer = async (option: string | null) => {
+    const words = text.trim() || null;
+    setBusy(option ?? "text");
     setError(null);
     try {
-      await viewerBots.answer(owner, r.id, { option, text: words ?? null });
+      await viewerBots.answer(owner, r.id, option ? { option, text: words } : { text: words });
       onChanged();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -348,19 +363,21 @@ function RequestCard({ request: r, owner, handle, viewer, now, onChanged }: { re
         className="mt-2.5 ml-[22px] flex items-center gap-1.5 rounded-lg border border-line bg-bg/40 pr-1 pl-2.5 transition-colors focus-within:border-line-2"
         onSubmit={(e) => {
           e.preventDefault();
-          if (text.trim()) void answer("text", text.trim());
+          if (text.trim() && !choices) void answer(null);
         }}
       >
         <input
           value={text}
           onChange={(e) => setText(e.target.value)}
-          aria-label={`Answer @${handle} in your own words`}
-          placeholder={`Or tell @${handle} in your own words`}
+          aria-label={choices ? `A note to @${handle} with your choice` : `Answer @${handle}`}
+          placeholder={choices ? "Add a note to go with your choice (optional)" : `Answer @${handle}`}
           className="h-8 min-w-0 flex-1 bg-transparent text-[13px] outline-none placeholder:text-subtle"
         />
-        <button type="submit" disabled={!text.trim() || busy !== null} aria-label="Send" className="grid size-6 max-sm:size-9 place-items-center rounded-md bg-fg text-bg transition disabled:opacity-30 outline-none focus-visible:ring-2 focus-visible:ring-accent/60">
-          <ArrowUp className="size-3.5" />
-        </button>
+        {!choices && (
+          <button type="submit" disabled={!text.trim() || busy !== null} aria-label="Send" className="grid size-6 max-sm:size-9 place-items-center rounded-md bg-fg text-bg transition disabled:opacity-30 outline-none focus-visible:ring-2 focus-visible:ring-accent/60">
+            <ArrowUp className="size-3.5" />
+          </button>
+        )}
       </form>
       {error && <p className="mt-2 ml-[22px] text-[12px] text-danger">{error}</p>}
     </div>

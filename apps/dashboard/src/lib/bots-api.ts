@@ -1,8 +1,10 @@
 /**
  * Client for roll bots (docs/code/bots.md): named teammates under an owner that people mention,
- * delegate issues to and ask for reviews. The types under "§10.6" are the design's, field for
- * field, and match §8's routes; change both together. What the dashboard needs that §10.6 doesn't
- * give yet is under "Proposed", each saying why, for the server to take or answer.
+ * delegate issues to and ask for reviews. The types and routes are the server's as built
+ * (docs/code/http-api.md, "Bots"; bots.md §8.6), field for field; change both together. What the
+ * dashboard needs that the server doesn't give yet is marked "Proposed", each saying why, and every
+ * reader of it lives without it (a 404 reads as none). The pool and leads' goals are being built:
+ * their types are the design's (§10.6) until then.
  *
  * In the browser, calls go out as the viewer (their session or saved token), quietly: a public page
  * never asks anyone to sign in. Public pages (an owner's Bots tab, a bot's profile) read on the
@@ -28,12 +30,14 @@ export type Home =
   | { kind: "sandbox"; id: string | null; size: "small" | "medium" | "large"; label: string };
 export type HomeInput = { kind: "machine"; id: string } | { kind: "sandbox"; size: "small" | "medium" | "large" };
 /**
- * `seed` is proposed: the generated face is seeded by the bot's name, and New bot's Shuffle picks
- * another (any string; the face is drawn from it). Absent, the name seeds it, as §10.1 says.
+ * A generated face, seeded by `seed` (New bot's Shuffle: up to 64 of a-z, A-Z, 0-9, - and _), or by
+ * the bot's owner and handle when it's null (§10.1). `image` is proposed with the avatar upload
+ * (`PUT …/avatar`), which the server hasn't built: nothing offers an upload until it has.
  */
 export type Avatar = { kind: "generated"; seed?: string | null } | { kind: "image"; url: string };
 
 export interface BotBudget {
+  /** On a key, null is $50 a month (`KEY_MONTHLY_USD`); plans cost nothing per turn. */
   monthly_usd: number | null;
   session_usd: number | null;
   turn_minutes: number;
@@ -74,12 +78,17 @@ export interface Bot {
   created_by: string;
   created_at: number;
   updated_at: number;
+  /** This month's turns' `usage.usd` (keys only). */
+  usd_month: number;
+  last_activity: number | null;
+  /** Always null until schedules (slice 11); `BotSchedule` is proposed. */
+  schedule: BotSchedule | null;
 }
 export interface BotCreate {
   handle: string;
   display_name: string;
-  /** Proposed: a generated face's seed (Shuffle). */
-  avatar?: Avatar;
+  /** A generated face's seed (Shuffle); null or absent, a face with no seed. */
+  avatar?: Avatar | null;
   role?: string;
   visibility?: "public" | "members";
   can_lead?: boolean;
@@ -97,6 +106,7 @@ export interface BotCreate {
 export interface BotPatch {
   handle?: string;
   display_name?: string;
+  avatar?: Avatar | null;
   role?: string;
   visibility?: "public" | "members";
   can_lead?: boolean;
@@ -179,26 +189,32 @@ export interface Session extends SessionSummary {
   thread_id: string | null;
   turns: Turn[];
   requests: BotRequest[];
-  /** What the running turn is doing now; null when no turn runs (the next server slice: read it when present). */
-  live?: SessionLive | null;
-  /** Proposed: the latest turn's work log, kept after it ends (members only). */
-  log?: WorkLog | null;
+  /** What the running turn is doing now; null when no turn runs. */
+  live: SessionLive | null;
+  /** The latest turn's work log, kept after it ends (members only; null for anyone else). */
+  log: WorkLog | null;
 }
 export type TurnState = "queued" | "dispatching" | "running" | "waiting" | "held" | "stopping" | "done" | "failed" | "stopped" | "refused";
 export type DecidedBy = "owner.unattended" | "bot.teammates" | "bot.credential" | "owner.default_credential" | "pool.when_limited" | `request:${string}`;
+/** Recorded on the turn whatever it decided, held and refused turns too. */
 export interface TurnCredential {
-  mode: CredentialMode;
+  /** null: nothing is set for work no one waits for (the turn holds `no_unattended`). */
+  mode: CredentialMode | null;
   decided_by: DecidedBy;
+  /** Words for it: "@ana's plan", "the key 'acme-anthropic'", "the org's pool". */
   label: string;
   provider: string;
   endpoint_id: string | null;
+  /** Whose plan, by name. */
   plan_of: string | null;
+  /** Which pool account served it: roll doesn't know (always null). */
+  pool_account: string | null;
 }
 export interface Loaded {
   instructions_rev: number;
   memory: string[];
   repo_files: { path: string; blob: string }[];
-  skipped: { what: string; why: "private" | "size" | "other_repo" }[];
+  skipped: { what: string; why: "private" | "size" }[];
 }
 export interface Turn {
   id: string;
@@ -211,24 +227,33 @@ export interface Turn {
   message: string;
   model: string | null;
   state: TurnState;
+  /**
+   * Why it holds, was refused, failed or stopped: `paused`, `plan_busy`, `plan_paced`, `budget`,
+   * `no_unattended`, `asking`, `home_offline`, `no_pool`; `estop`, `bot_stopped`, `cap`,
+   * `declined`, `asker_no_plan`, `personal_bots_off`, `no_access`, `no_home`; `turn_minutes`,
+   * `stopped`; `no_report`, `home_refused`, `clone_failed`; `needs_input` on a done turn
+   * (`turnWhy` in bot-state.ts says each).
+   */
   reason: string | null;
+  /** The words its end or hold showed (a chat has no tracking comment). */
   reason_text: string | null;
+  /** A held turn's: when it looks again (`plan_paced`: the window's reset). Unix seconds. */
   resume_at: number | null;
   credential: TurnCredential | null;
   home: Home | null;
   thread_id: string | null;
   run_id: string | null;
   loaded: Loaded;
-  usage: { tokens: number; minutes: number; usd: number | null };
+  /** Kept as the run goes. `usd` on a key only; `input`, `output` and `cache_read` once it has run. */
+  usage: { tokens: number; minutes: number; usd: number | null; input?: number; output?: number; cache_read?: number };
+  report: Report | null;
+  /** Its report's summary; while it runs, what it has written so far (64 KiB at most). */
+  reply: string | null;
+  /** Messages sent while it ran, delivered on its next step. */
+  steers: { text: string; by: string | null; at: number }[];
   created_at: number;
   started_at: number | null;
   ended_at: number | null;
-  /**
-   * Proposed: what the turn answered, as text: its report's summary once it's done, the answer so
-   * far while it streams. A chat (the bot's page, the New bot test run) has no tracking comment to
-   * read the answer from.
-   */
-  reply?: string | null;
 }
 export interface Report {
   status: "done" | "failed" | "needs_input";
@@ -236,7 +261,12 @@ export interface Report {
   changed: { branch: string; commits: number; pushed: boolean } | null;
   left: string[];
 }
-export type RequestKind = "question" | "plan" | "approve_run" | "access" | "credential" | "review_ready" | "budget" | "blocked";
+/**
+ * The server opens `question`, `credential` and `blocked`; `plan` comes with leads (slice 10), and
+ * `approve_run`, `access` and `review_ready` are the design's (§2.1). A turn over its budget opens
+ * none: it holds (`reason: "budget"`).
+ */
+export type RequestKind = "question" | "plan" | "approve_run" | "access" | "credential" | "review_ready" | "blocked";
 export interface BotRequest {
   id: string;
   session: string;
@@ -245,17 +275,21 @@ export interface BotRequest {
   for_user: string | null;
   title: string;
   body: string;
+  /** None: the answer is words. */
   options: { id: string; label: string; primary: boolean }[];
   state: "open" | "answered" | "expired" | "withdrawn";
-  answer: { option: string; text: string | null } | null;
+  /** `option` is null for an answer in words. */
+  answer: { option: string | null; text: string | null } | null;
   answered_by: string | null;
   deadline: number | null;
+  /** What happens at the deadline: one of its options' ids (`decline`), `default:<id>`, or null. */
   on_deadline: string | null;
   created_at: number;
   answered_at: number | null;
 }
+/** One of its options, or words when it has none (400 `bad_option` otherwise). */
 export interface RequestAnswer {
-  option: string;
+  option?: string;
   text?: string | null;
 }
 
@@ -480,10 +514,9 @@ export interface Digest {
 
 /**
  * A step of the live turn, as the tracking comment and the session row show it: one tool call,
- * named by kind, with the argument to show (a path, a command) and what it came to. The daemon's
- * mirror holds this for members (agents' nodes); a public subject's reader gets it only through
- * the session, so `Session` carries it as `live`. Verbs come from `kind` (`bot-state.ts`), never
- * from the server, so present and past tense always agree.
+ * named by kind, with the argument to show (a path, a command) and what it came to. It comes from
+ * the home's mirror, so it's gone when the mirror forgets the run. Verbs come from `kind`
+ * (`bot-state.ts`), never from the server, so present and past tense always agree.
  */
 export type StepKind = "read" | "search" | "edit" | "command" | "test" | "push" | "comment" | "review" | "web" | "other";
 export interface LiveStep {
@@ -498,25 +531,25 @@ export interface LiveStep {
   status: "running" | "done" | "failed";
   started_at: number;
   ended_at: number | null;
-  /** Proposed: the raw output's tail (a command's, a test run's; at most 16 KiB), for the work log's expand. Members only. */
-  output?: string | null;
-  /** Proposed: lines changed, for an edit: shown as `+12 −3`. */
-  lines?: { added: number; removed: number } | null;
+  /** A command's output, its last 16 KiB, for the work log's expand. Members only (null for anyone else). */
+  output: string | null;
+  /** Lines changed, for an edit with diffs: shown as `+12 −3`. */
+  lines: { added: number; removed: number } | null;
 }
 export interface PlanItem {
   text: string;
   status: "pending" | "in_progress" | "completed" | "cancelled";
 }
-/** `Session.live` (http-api.md, with the next server slice): the running turn's step and plan. */
+/** `Session.live`: the running turn's step and plan. */
 export interface SessionLive {
+  /** The step it's running; null while it thinks or writes. */
   step: LiveStep | null;
   /** The plan as the agent last wrote it (agents' `Todo`). */
   plan: PlanItem[];
 }
 /**
- * Proposed: a turn's work log, the steps the work log and a finished tracking comment fold, which
- * `live` (null once the turn ends) doesn't keep. The daemon's mirror holds it for members; a public
- * subject's reader would get it only through the session.
+ * `Session.log`: the latest turn's work log, the steps the work log and a finished tracking comment
+ * fold, which `live` (null once the turn ends) doesn't keep. Members only.
  */
 export interface WorkLog {
   turn: string;
@@ -529,13 +562,13 @@ export interface WorkLog {
 /** `GET …/sessions/{id}` as the dashboard reads it. */
 export type SessionView = Session;
 
-/** The mention list's row is §10.6's `Mentionable`. */
+/**
+ * The mention list's row is §10.6's `Mentionable`. Proposed: `GET /v1/code/repos/{owner}/{repo}/
+ * mentionable` isn't built; without it the list offers the bots the viewer can read (`ownerBots`).
+ */
 export type MentionOption = Mentionable;
 
-/**
- * One revision of a bot's instructions with its text. §10.6's `Instructions` lists revisions
- * without their text, and a diff between two needs both. Proposed: `GET …/instructions/{rev}`.
- */
+/** One revision of a bot's instructions with its text (`GET …/instructions/{rev}`). */
 export interface InstructionsRevision {
   rev: number;
   text: string;
@@ -544,9 +577,8 @@ export interface InstructionsRevision {
 }
 
 /**
- * When a bot takes work (the research's "Schedule": on/off by hours, pause until). §2.1 has no
- * place for it; proposed as `bots.schedule` (JSON), `Bot.schedule` and `BotPatch.schedule`. Work
- * that arrives outside the hours is held (`off_hours`) until they start, like a plan's reset.
+ * Proposed (slice 11): when a bot takes work (on/off by hours, pause until). `Bot.schedule` is null
+ * until then. Work that arrives outside the hours would be held (`off_hours`) until they start.
  */
 export interface BotSchedule {
   mode: "always" | "hours";
@@ -561,12 +593,10 @@ export interface BotSchedule {
 }
 
 /**
- * What the New bot form and the credential picker may choose from, for one owner, in one read:
- * the homes (the caller's own online machines for a personal bot, the org's for an org bot, and
- * "a private sandbox"), each with its providers' sign-in state and models; the endpoints by name
- * (never a key); and the repos the caller can grant (§4.1: never past their own rights). Three
- * products otherwise (agents' machines and endpoints, code's repos), and only the server knows
- * which of them §5.1 accepts. Proposed: `GET /v1/code/agents/{owner}/bots/options`.
+ * What the New bot form and the credential picker may choose from, for one owner, in one read
+ * (`GET …/bots/options`): the owner's machines and, when this server runs them, a sandbox (whose
+ * providers aren't known until it's made: its list is empty), each with its providers' sign-in
+ * state and models; the endpoints by name (never a key); and the repos the caller can grant.
  */
 export interface BotOptions {
   homes: HomeOption[];
@@ -580,20 +610,6 @@ export interface HomeOption {
   label: string;
   online: boolean;
   providers: { id: string; name: string; auth: "ready" | "missing" | "unknown"; models: { id: string; name: string; default: boolean; efforts: string[] }[] }[];
-}
-
-/**
- * A test run before the bot exists (§5.1's test chat, moved ahead of "Make"): the draft and a
- * message, run as one unattended-free turn with nothing saved, posted or remembered, on the
- * caller's own credential and home. §8.1's test session needs a bot; the page lets people try
- * the instructions first. Proposed: `POST /v1/code/agents/{owner}/bots/test`; `session` continues
- * one, and `GET …/bots/test/{session}` reads it while it runs.
- */
-export interface BotTestRun {
-  draft: BotCreate;
-  message: string;
-  session: string | null;
-  key: string;
 }
 
 /**
@@ -677,13 +693,8 @@ export interface ScheduledAskInput {
   enabled: boolean;
 }
 
-/** A bot as `/app/bots` lists it: §10.6's `Bot` plus what the row shows. Proposed: `GET …/bots` carries these. */
-export type BotRow = Bot & {
-  /** This month's spend (keys only; plans cost nothing per turn). */
-  usd_month?: number;
-  last_activity?: number | null;
-  schedule?: BotSchedule | null;
-};
+/** A bot as `/app/bots` and its page read it. */
+export type BotRow = Bot;
 
 // ── paths ──
 
@@ -745,8 +756,22 @@ export function createBotsApi(base: string, token?: string | (() => string | und
     stop: (owner: string, handle: string, id: string) => send<Session>("POST", `${botBase(owner, handle)}/sessions/${e(id)}/stop`, {}),
     answer: (owner: string, request: string, body: RequestAnswer) => send<BotRequest>("POST", `/v1/code/agents/${e(owner)}/bots/requests/${e(request)}/answer`, body),
 
-    /** People and the bots the caller may summon in a repo (20); null where this roll has no list. */
-    mentionable: (repo: string, q: string) => list<MentionOption>(`/v1/code/repos/${repo.split("/").map(e).join("/")}/mentionable?q=${e(q)}`),
+    /**
+     * Who the mention list offers in a repo. The route is proposed; where this roll doesn't answer it
+     * (404, 401 or 403, as rolld does), the repo owner's bots the caller may see (`ownerBots`), filtered
+     * by the word typed.
+     */
+    mentionable: async (repo: string, q: string): Promise<MentionOption[] | null> => {
+      const got = await list<MentionOption>(`/v1/code/repos/${repo.split("/").map(e).join("/")}/mentionable?q=${e(q)}`);
+      if (got) return got;
+      const owner = repo.split("/")[0];
+      const bots = await list<PublicBot>(ownerBotsPath(owner));
+      if (!bots) return null;
+      const word = q.toLowerCase();
+      return bots
+        .filter((b) => !word || b.handle.toLowerCase().includes(word) || b.display_name.toLowerCase().includes(word))
+        .map((b) => ({ kind: "bot", id: b.id, name: b.handle, owner: b.owner, display_name: b.display_name, role: b.role, avatar: b.avatar, busy: null, hold: null }));
+    },
     /** Set or clear an issue's delegate (a bot's id); the person stays its assignee. */
     delegate: (work: string, bot: string | null) => send<unknown>("PATCH", `/v1/code/work/${e(work)}`, { delegate: bot }),
 
@@ -767,13 +792,17 @@ export function createBotsApi(base: string, token?: string | (() => string | und
     },
     options: (owner: string) => get<BotOptions>(`/v1/code/agents/${e(owner)}/bots/options`),
     create: (owner: string, body: BotCreate) => send<Bot>("POST", `/v1/code/agents/${e(owner)}/bots`, body),
-    patch: (owner: string, handle: string, body: BotPatch & { schedule?: BotSchedule }) => send<BotRow>("PATCH", botBase(owner, handle), body),
+    patch: (owner: string, handle: string, body: BotPatch) => send<BotRow>("PATCH", botBase(owner, handle), body),
     remove: (owner: string, handle: string) => send<null>("DELETE", botBase(owner, handle)),
-    /** A square PNG or WebP, at most 512 KiB. */
+    /** Proposed (not built): a square PNG or WebP, at most 512 KiB. Nothing calls it until the server has it. */
     avatar: (owner: string, handle: string, image: Blob) => sendBlob<Bot>("PUT", `${botBase(owner, handle)}/avatar`, image),
+    /** Admins: new turns hold (`paused`); a running one finishes. */
     pause: (owner: string, handle: string) => send<Bot>("POST", `${botBase(owner, handle)}/pause`, {}),
+    /** Admins: held turns look again at once. */
     resume: (owner: string, handle: string) => send<Bot>("POST", `${botBase(owner, handle)}/resume`, {}),
+    /** On: any member; off: an admin (403 a member). On stops each of its open sessions. */
     estop: (owner: string, handle: string, on: boolean) => send<Bot>("POST", `${botBase(owner, handle)}/estop`, { on }),
+    /** As `estop`, for every bot of the owner and any bot in its repos. */
     estopAll: (owner: string, on: boolean) => send<OwnerBotSettings>("POST", `/v1/code/agents/${e(owner)}/bots/estop`, { on }),
 
     instructions: (owner: string, handle: string) => get<Instructions>(`${botBase(owner, handle)}/instructions`),
@@ -788,15 +817,14 @@ export function createBotsApi(base: string, token?: string | (() => string | und
     usage: (owner: string, handle: string, month?: string) => get<BotUsage>(`${botBase(owner, handle)}/usage${month ? `?month=${e(month)}` : ""}`),
     audit: (owner: string, handle: string, before?: number) => get<AuditEntry[]>(`${botBase(owner, handle)}/audit${before ? `?before=${before}` : ""}`),
     botSessions: (owner: string, handle: string, open = false) => list<SessionSummary>(`${botBase(owner, handle)}/sessions${open ? "?open=1" : ""}`),
+    /** A chat, a test chat (New bot's, once the bot is made) or a session on a change or an issue. */
     startSession: (owner: string, handle: string, body: SessionCreate) => send<SessionView>("POST", `${botBase(owner, handle)}/sessions`, body),
-    /** Proposed: a bot's scheduled asks; null where this roll has none. */
+    /** Proposed (slice 11): a bot's scheduled asks; null where this roll has none (none has yet). */
     schedules: (owner: string, handle: string) => list<ScheduledAsk>(`${botBase(owner, handle)}/schedules`),
     addSchedule: (owner: string, handle: string, body: ScheduledAskInput) => send<ScheduledAsk>("POST", `${botBase(owner, handle)}/schedules`, body),
     editSchedule: (owner: string, handle: string, id: string, body: Partial<ScheduledAskInput>) => send<ScheduledAsk>("PATCH", `${botBase(owner, handle)}/schedules/${e(id)}`, body),
     removeSchedule: (owner: string, handle: string, id: string) => send<null>("DELETE", `${botBase(owner, handle)}/schedules/${e(id)}`),
     runSchedule: (owner: string, handle: string, id: string) => send<SessionView>("POST", `${botBase(owner, handle)}/schedules/${e(id)}/run`, { key: newKey() }),
-    test: (owner: string, body: BotTestRun) => send<SessionView>("POST", `/v1/code/agents/${e(owner)}/bots/test`, body),
-    testSession: (owner: string, id: string) => get<SessionView>(`/v1/code/agents/${e(owner)}/bots/test/${e(id)}`),
 
     settings: (owner: string) => get<OwnerBotSettings>(`/v1/code/agents/${e(owner)}/bots/settings`),
     saveSettings: (owner: string, s: Partial<OwnerBotSettings>) => send<OwnerBotSettings>("PUT", `/v1/code/agents/${e(owner)}/bots/settings`, s),
@@ -824,8 +852,9 @@ export function createBotsApi(base: string, token?: string | (() => string | und
     patchAccount: (org: string, id: string, body: PoolAccountPatch) => send<PoolAccount>("PATCH", `/v1/code/agents/${e(org)}/bots/pool/accounts/${e(id)}`, body),
     removeAccount: (org: string, id: string) => send<null>("DELETE", `/v1/code/agents/${e(org)}/bots/pool/accounts/${e(id)}`),
 
-    /** The viewer's Needs you across every owner; null where this roll has no bots. */
+    /** The viewer's Needs you across every owner, newest first (at most 200); null where this roll has no bots. */
     inbox: () => list<InboxItem>("/v1/code/bots/inbox"),
+    /** Proposed with leads (slice 10): the morning digest. */
     digest: (date?: string) => get<Digest>(`/v1/code/bots/digest${date ? `?date=${e(date)}` : ""}`),
     goal: (work: string) => get<Goal>(`/v1/code/work/${e(work)}/goal`),
     plan: (work: string) => get<Plan>(`/v1/code/work/${e(work)}/plan`),

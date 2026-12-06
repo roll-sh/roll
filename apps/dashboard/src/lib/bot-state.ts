@@ -21,7 +21,7 @@ export const STATES: Record<DisplayState, StateMeta> = {
   thinking: { label: "Thinking", busy: true, tone: "accent" },
   working: { label: "Working", busy: true, tone: "accent" },
   needs_you: { label: "Needs you", busy: false, tone: "accent" },
-  blocked: { label: "Blocked", busy: false, tone: "muted" },
+  blocked: { label: "On hold", busy: false, tone: "muted" },
   done: { label: "Done", busy: false, tone: "muted" },
   failed: { label: "Failed", busy: false, tone: "danger" },
 };
@@ -117,6 +117,8 @@ export function runsOn(credential: TurnCredential | null, home: Home | null): st
   if (!credential) return "not started yet";
   const where = homeText(home);
   switch (credential.mode) {
+    case null:
+      return "nothing set for unattended work";
     case "pool":
       return "runs on the org's pool";
     case "owner_plan":
@@ -125,9 +127,12 @@ export function runsOn(credential: TurnCredential | null, home: Home | null): st
       return `runs on ${plan}${where ? ` · ${where}` : ""}`;
     }
     case "endpoint":
-      return `runs on key '${credential.label}'${credential.decided_by === "pool.when_limited" ? " (the pool was limited)" : ""}`;
+      return `runs on key '${keyName(credential)}'${credential.decided_by === "pool.when_limited" ? " (the pool was limited)" : ""}`;
   }
 }
+
+/** A key's name from its credential's label, which the server words "the key 'acme-anthropic'". */
+export const keyName = (c: Pick<TurnCredential, "label" | "endpoint_id">) => /^the key '(.*)'$/.exec(c.label)?.[1] ?? (c.label || c.endpoint_id || "a key");
 
 /**
  * Why that credential (§3.4), from `decided_by`, for the chip's hover card: the setting and where
@@ -246,8 +251,9 @@ export function ackText(session: Pick<SessionView, "turns" | "requests" | "displ
   const turn = activeTurn(session.turns) ?? latestTurn(session.turns);
   if (!turn) return "on it";
   if (turn.state === "queued") return "queued";
-  if (turn.state === "held") return turn.reason_text ? `on hold: ${lowerFirst(turn.reason_text)}` : "on hold";
-  if (turn.state === "refused") return turn.reason_text ? `didn't run: ${lowerFirst(turn.reason_text)}` : "didn't run";
+  const why = turnWhy(turn, "");
+  if (turn.state === "held") return why && why.text !== "It waits." ? `on hold: ${lowerFirst(why.text)}` : "on hold";
+  if (turn.state === "refused") return why ? `didn't run: ${lowerFirst(why.text)}` : "didn't run";
   if (turn.state === "stopped") return "stopped";
   if (turn.state === "failed") return "failed";
   if (turn.state === "done") return "done";
@@ -255,6 +261,89 @@ export function ackText(session: Pick<SessionView, "turns" | "requests" | "displ
 }
 
 const lowerFirst = (s: string) => (/^[A-Z][a-z]/.test(s) ? s[0].toLowerCase() + s.slice(1) : s);
+const upperFirst = (s: string) => (s ? s[0].toUpperCase() + s.slice(1) : s);
+
+// ── why a turn holds, didn't run or stopped ──
+
+/** Words for a reason the server gave no text for (its own words come first). */
+const REASON: Record<string, (handle: string) => string> = {
+  paused: (h) => `@${h} is paused. It picks this up when it's resumed.`,
+  plan_busy: () => "Its plan already has two bot sessions running. It starts when one of them ends.",
+  plan_paced: () => "Its plan is near its limit, and work no one is waiting for pauses at 80% of it.",
+  budget: (h) => `@${h} has used its budget for this month.`,
+  cap: (h) => `@${h} has taken 50 turns on this today. It picks up tomorrow, or when you ask.`,
+  turn_minutes: () => "Stopped at its time limit. Say 'continue' to go on.",
+  estop: () => "Bots are stopped here: an emergency stop is on.",
+  bot_stopped: (h) => `@${h} is stopped.`,
+  home_offline: (h) => `@${h}'s home is offline. It starts when it's back.`,
+  no_unattended: () => "Nothing is set to pay for work no one is waiting for. An admin can set it in Settings → Bots.",
+  no_repo: (h) => `@${h} has no repo it may work in here.`,
+  no_access: (h) => `@${h} can't work in this repo.`,
+  no_home: (h) => `@${h} has no home to run on.`,
+  declined: () => "The plan's owner said no.",
+  asker_no_plan: () => "You haven't said which plan pays for your asks.",
+  personal_bots_off: () => "Personal bots are off here.",
+  home_refused: () => "Its home wouldn't take the work.",
+  clone_failed: () => "It couldn't check out the repo.",
+  no_report: () => "It ended without saying what it did.",
+  bot_deleted: (h) => `@${h} was deleted.`,
+};
+
+export interface Why {
+  /** One or two plain sentences. */
+  text: string;
+  /** A held turn's: when it looks again. */
+  resume_at: number | null;
+  /** Held on its budget: offer "Raise the budget". */
+  raise: boolean;
+}
+
+/**
+ * Why a turn holds, was refused, failed or stopped, in plain words: the server's own (`reason_text`,
+ * without the tracking comment's "Can't start:" or "Failed:" and, for a paced plan, the "until
+ * 14:20:" the server writes in its own time zone: `resume_at` says when, in the viewer's), else a
+ * sentence for its `reason`. A turn held on its budget offers raising it: it looks again at once
+ * when the budget is edited (and every ten minutes); no request is opened for it.
+ */
+export function turnWhy(t: Pick<Turn, "state" | "reason" | "reason_text" | "resume_at">, handle: string): Why | null {
+  if (t.state !== "held" && t.state !== "refused" && t.state !== "failed" && t.state !== "stopped") return null;
+  let text = (t.reason_text ?? "").trim().replace(/^(Can't start|Failed):\s*/i, "");
+  if (t.reason === "plan_paced") text = text.replace(/^until [^:]*\d:\d\d:\s*/i, "");
+  const raise = t.state === "held" && t.reason === "budget";
+  // The button says it; the server's sentence names where.
+  if (raise) text = text.replace(/\s*An admin can raise it in [^.]*\.$/, "");
+  if (!text) text = REASON[t.reason ?? ""]?.(handle) ?? "";
+  if (!text && t.state === "held") text = "It waits.";
+  if (!text) return null;
+  return { text: upperFirst(text), resume_at: t.state === "held" ? t.resume_at : null, raise };
+}
+
+/** "starts again at 14:05" in the viewer's own time; another day, "starts again Mon 14:05". */
+export function startsAgain(at: number, now: number): string {
+  const d = new Date(at * 1000);
+  const time = d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
+  if (new Date(now * 1000).toDateString() === d.toDateString()) return `starts again at ${time}`;
+  if (at - now < 6 * 86_400) return `starts again ${d.toLocaleDateString(undefined, { weekday: "short" })} ${time}`;
+  return `starts again ${d.toLocaleDateString(undefined, { month: "short", day: "numeric" })}`;
+}
+
+/** A bot's monthly budget on a key when none is set (the server's `KEY_MONTHLY_USD`). */
+export const KEY_MONTHLY_USD = 50;
+
+/**
+ * What a bot may spend a month: its own budget, or $50 when it has none and runs on a key. A
+ * budget only counts turns on a key (a plan costs nothing per turn), so a bot that runs only on
+ * plans has none to show.
+ */
+export function budgetOf(b: { budget: { monthly_usd: number | null }; usd_month?: number | null }, onKey: boolean): { usd: number; fallback: boolean } | null {
+  if (b.budget.monthly_usd != null) return { usd: b.budget.monthly_usd, fallback: false };
+  if (onKey || (b.usd_month ?? 0) > 0) return { usd: KEY_MONTHLY_USD, fallback: true };
+  return null;
+}
+
+/** Where a bot's budget is set: its page's Settings. */
+export const budgetHref = (owner: string, handle: string) => `/app/bots/${encodeURIComponent(owner)}/${encodeURIComponent(handle)}?tab=settings#budget`;
+
 
 /**
  * Whether the viewer is who a request waits for: the person it names, or, when it names nobody,

@@ -8,7 +8,7 @@ import { useInbox } from "@/lib/bots-inbox";
 import { TEMPLATES } from "@/lib/bot-templates";
 import { useOrgs } from "@/lib/org-scope";
 import { ago } from "@/lib/time";
-import { modelName } from "@/lib/bot-state";
+import { activeTurn, budgetHref, budgetOf, modelName, startsAgain, turnWhy, type Why } from "@/lib/bot-state";
 import { useWho, errorText, Failed, ghost, H1, LEAD, NoBotsHere, Rows, sheet, solid, Tag, usd } from "./app-ui";
 import { BotAvatar } from "./bot-avatar";
 import { useNow } from "./clock";
@@ -158,6 +158,29 @@ function OwnerGroup({ group: g, viewer, onChanged }: { group: Group; viewer: str
   );
 }
 
+/**
+ * Why a bot that's on hold waits, in its server's words: read from its first open session on hold
+ * (a bot's row doesn't carry its turns' reasons), only while the row says it's blocked.
+ */
+function useHoldWhy(b: BotRow, blocked: boolean): Why | null {
+  const [why, setWhy] = useState<Why | null>(null);
+  useEffect(() => {
+    if (!blocked) return setWhy(null);
+    let on = true;
+    void (async () => {
+      const open = await viewerBots.botSessions(b.owner, b.handle, true).catch(() => []);
+      const held = (open ?? []).find((x) => x.display === "blocked") ?? null;
+      const s = held ? await viewerBots.session(b.owner, b.handle, held.id).catch(() => null) : null;
+      const t = s ? activeTurn(s.turns) : null;
+      if (on) setWhy(t ? turnWhy(t, b.handle) : null);
+    })();
+    return () => {
+      on = false;
+    };
+  }, [blocked, b.owner, b.handle]);
+  return why;
+}
+
 function Row({ bot: initial, ctx, viewer, onChanged }: { bot: BotRow; ctx: ReturnType<typeof useOwnerContext>; viewer: string | null; onChanged: () => void }) {
   const [b, setB] = useState(initial);
   useEffect(() => setB(initial), [initial]);
@@ -167,9 +190,17 @@ function Row({ bot: initial, ctx, viewer, onChanged }: { bot: BotRow; ctx: Retur
   const decision = predict(b, ctx, viewer);
   const on = b.state === "active";
   const display = b.estop || ctx?.settings.estop ? "blocked" : b.display;
-  const budget = b.budget.monthly_usd;
+  // Pausing and resuming are an admin's.
+  const admin = !!ctx?.options?.manage;
+  const limit = budgetOf(b, decision?.kind === "run" && decision.credential.mode === "endpoint");
+  const budget = limit?.usd ?? null;
   const spent = b.usd_month ?? 0;
   const pct = budget ? Math.min(100, (spent / budget) * 100) : 0;
+  const why = useHoldWhy(b, display === "blocked" && !b.estop && !ctx?.settings.estop && on);
+  // Held on its budget: the server's words say so; with none read yet, a spent budget on a key does.
+  const raise = why ? why.raise : !!budget && spent >= budget && b.busy > 0;
+  const nowSec = Math.floor(Date.now() / 1000);
+  const again = why?.resume_at && why.resume_at > nowSec ? ` It ${startsAgain(why.resume_at, nowSec)}.` : "";
   const href = botAppHref(b.owner, b.handle);
   const toggle = async (v: boolean) => {
     setBusy(true);
@@ -202,6 +233,11 @@ function Row({ bot: initial, ctx, viewer, onChanged }: { bot: BotRow; ctx: Retur
               <span className="text-danger">Stopped</span>
             ) : !on ? (
               <span>Paused</span>
+            ) : why ? (
+              <span className="truncate" title={why.text + again}>
+                On hold: {why.text.charAt(0).toLowerCase() + why.text.slice(1)}
+                {again}
+              </span>
             ) : b.busy > 0 ? (
               <StateGlyph state={display} label={`${b.busy} live`} />
             ) : (
@@ -215,7 +251,11 @@ function Row({ bot: initial, ctx, viewer, onChanged }: { bot: BotRow; ctx: Retur
         </span>
       </Link>
       <span className="relative z-10 col-span-2 flex min-w-0 lg:col-span-1">
-        {decision && decision.kind !== "run" ? (
+        {raise ? (
+          <Link href={budgetHref(b.owner, b.handle)} className="inline-flex h-[22px] max-w-full min-w-0 items-center rounded-md border border-danger/40 px-1.5 text-[11.5px] text-danger transition-colors duration-150 hover:bg-danger/[0.08]">
+            <span className="truncate">Budget spent · Raise the budget</span>
+          </Link>
+        ) : decision && decision.kind !== "run" ? (
           <span title={decisionLine(decision)} className="inline-flex h-[22px] max-w-full min-w-0 items-center rounded-md border border-dashed border-line px-1.5 text-[11.5px] text-subtle">
             <span className="truncate">{decision.kind === "hold" && decision.reason === "paused" ? "waits while paused" : decision.kind === "ask" ? `asks @${decision.person} whose plan` : decisionLine(decision)}</span>
           </span>
@@ -223,9 +263,9 @@ function Row({ bot: initial, ctx, viewer, onChanged }: { bot: BotRow; ctx: Retur
           <RunsOn credential={decision?.kind === "run" ? decision.credential : null} home={decision?.kind === "run" ? b.home : null} handle={b.handle} org={!!ctx?.org} />
         )}
       </span>
-      <span className="hidden min-w-0 text-[12px] lg:block" title={budget ? `${usd(spent)} of ${usd(budget)} this month` : "Plans cost nothing per turn"}>
+      <span className="hidden min-w-0 text-[12px] lg:block" title={budget ? `${usd(spent)} of ${usd(budget)} this month${limit?.fallback ? " (the default on a key)" : ""}` : "Plans cost nothing per turn"}>
         <span className="font-mono tabular-nums">{usd(spent)}</span>
-        {budget ? <span className="text-subtle"> / {usd(budget)}</span> : <span className="text-subtle"> · no budget</span>}
+        {budget ? <span className="text-subtle"> / {usd(budget)}</span> : <span className="text-subtle"> · on plans</span>}
         {budget ? (
           <span className="mt-1 block h-[3px] overflow-hidden rounded-full bg-line">
             <span className={`block h-full rounded-full transition-[width] duration-500 ease-out motion-reduce:transition-none ${pct >= 100 ? "bg-danger" : pct >= 80 ? "bg-fg/70" : "bg-fg/35"}`} style={{ width: `${pct}%` }} />
@@ -234,7 +274,9 @@ function Row({ bot: initial, ctx, viewer, onChanged }: { bot: BotRow; ctx: Retur
       </span>
       <span className="hidden text-right text-[12px] text-subtle tabular-nums lg:block">{b.last_activity ? ago(b.last_activity, now) : "Never"}</span>
       <span className="relative z-10 col-start-2 row-start-1 flex justify-end lg:col-start-auto lg:row-start-auto">
-        <Switch checked={on} disabled={busy || b.estop} onChange={(v) => void toggle(v)} aria-label={`@${b.handle} takes work`} />
+        <span title={admin ? undefined : "Only an admin pauses or resumes it."}>
+          <Switch checked={on} disabled={busy || b.estop || !admin} onChange={(v) => void toggle(v)} aria-label={`@${b.handle} takes work`} />
+        </span>
       </span>
       {error && <p className="col-span-full text-[12px] text-danger">{error}</p>}
     </li>
@@ -247,7 +289,7 @@ function Empty({ owner }: { owner: string }) {
       <div className="flex flex-col items-center px-6 pt-10 pb-6 text-center">
         <BotAvatar owner={owner || "you"} handle="first" avatar={{ kind: "generated", seed: "first-bot" }} size={96} />
         <p className="mt-5 text-[15px] font-semibold tracking-[-0.02em]">Make your first bot</p>
-        <p className="mx-auto mt-1.5 max-w-md text-[13px] leading-relaxed text-pretty text-muted">Your bots will be listed here, with what each is doing. Start from one of these or from nothing; you can try it before it&apos;s made.</p>
+        <p className="mx-auto mt-1.5 max-w-md text-[13px] leading-relaxed text-pretty text-muted">Your bots will be listed here, with what each is doing. Start from one of these or from nothing; once it&apos;s made, you can try it in a test chat.</p>
       </div>
       <ul className="grid gap-px border-t border-line bg-line sm:grid-cols-3">
         {TEMPLATES.map((t) => {

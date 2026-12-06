@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { ApiError } from "@/lib/code-call";
 import { publicBot, request, T0 } from "@/test/bots";
 
 const bots = vi.hoisted(() => ({ answer: vi.fn(), inbox: vi.fn(), schedules: vi.fn(), addSchedule: vi.fn(), editSchedule: vi.fn() }));
@@ -42,7 +43,7 @@ describe("Needs you", () => {
   });
 
   it("keeps the card, saying why, when the answer fails", async () => {
-    bots.answer.mockRejectedValue(new Error("request already answered"));
+    bots.answer.mockRejectedValue(new ApiError("This request was already answered.", 409, { error: "This request was already answered.", code: "answered" }));
     const onAnswered = vi.fn();
     render(<InboxCard item={item()} now={T0 + 60} onAnswered={onAnswered} />);
     await userEvent.click(screen.getByRole("button", { name: /^Keep it/ }));
@@ -52,19 +53,16 @@ describe("Needs you", () => {
 });
 
 describe("the composer while a bot works", () => {
-  it("queues on Enter and interrupts on ⌘Enter", async () => {
+  it("sends on Enter, which steers it at its next step (there's no interrupt)", async () => {
     const onSend = vi.fn();
-    const onInterrupt = vi.fn();
-    render(<Composer running onSend={onSend} onInterrupt={onInterrupt} placeholder="Message" label="Message @rev" />);
+    render(<Composer running onSend={onSend} placeholder="Message" label="Message @rev" />);
     const box = screen.getByRole("textbox", { name: "Message @rev" });
     await userEvent.type(box, "also check the docs{Enter}");
     expect(onSend).toHaveBeenCalledWith("also check the docs");
-    expect(onInterrupt).not.toHaveBeenCalled();
-    expect(await screen.findByText(/Queued/)).toBeInTheDocument();
-    await userEvent.type(box, "stop, wrong branch{Meta>}{Enter}{/Meta}");
-    expect(onInterrupt).toHaveBeenCalledWith("stop, wrong branch");
-    expect(onSend).toHaveBeenCalledTimes(1);
-    expect(await screen.findByText(/Interrupted/)).toBeInTheDocument();
+    expect(await screen.findByText(/reads this when it's done with the step/)).toBeInTheDocument();
+    await userEvent.type(box, "wrong branch{Meta>}{Enter}{/Meta}");
+    expect(onSend).toHaveBeenLastCalledWith("wrong branch");
+    expect(onSend).toHaveBeenCalledTimes(2);
   });
 });
 

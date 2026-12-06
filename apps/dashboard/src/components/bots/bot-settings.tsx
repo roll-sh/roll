@@ -2,7 +2,8 @@ import { useNavigate } from "@tanstack/react-router";
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { confirmAction } from "@/components/confirm-dialog";
 import { Switch } from "@/components/ui";
-import { viewerBots, type AuditEntry, type BotAccess, type BotCredential, type BotRow, type BotSchedule, type Teammates } from "@/lib/bots-api";
+import { viewerBots, type AuditEntry, type BotAccess, type BotCredential, type BotRow, type Teammates } from "@/lib/bots-api";
+import { KEY_MONTHLY_USD } from "@/lib/bot-state";
 import { ago, formatDateTime } from "@/lib/time";
 import { errorText, Failed, field, ghost, Rows, SavedNote, Section, sheet, solid, useLoad } from "./app-ui";
 import { BudgetAlert } from "./bot-page";
@@ -14,7 +15,8 @@ import { Schedules } from "./schedules";
 
 /**
  * A bot's settings (docs/code/bots.md §10.2.4): what its turns run on (the picker, §10.3), what it
- * may touch, when it works, and what it may spend, each saved on its own; then removing it.
+ * may touch, its schedules (where the server has them) and what it may spend, each saved on its own;
+ * then removing it.
  */
 export function BotSettings({ bot: b, ctx, viewer, onChanged }: { bot: BotRow; ctx: OwnerContext | null; viewer: string | null; onChanged: (b: BotRow) => void }) {
   const patch = async (body: Parameters<typeof viewerBots.patch>[2]) => onChanged({ ...b, ...(await viewerBots.patch(b.owner, b.handle, body)) });
@@ -26,13 +28,8 @@ export function BotSettings({ bot: b, ctx, viewer, onChanged }: { bot: BotRow; c
       <Section id="access" title="What it may touch" lead="Repositories it can read, and those it can push its own branches to. Never more than the person who grants it can.">
         <AccessForm bot={b} repos={ctx?.options?.repos ?? null} />
       </Section>
-      <Section id="schedule" title="When it works" lead="Outside these hours new work waits until they start, as it does when a plan's limit resets.">
-        <ScheduleForm bot={b} onSave={(schedule) => patch({ schedule })} />
-      </Section>
-      <Section id="schedules" title="Schedules" lead={`Things @${b.handle} is asked on a schedule. Each run is a chat of its own that no one waits on, so it runs on the owner's setting for unattended work.`}>
-        <Schedules bot={b} />
-      </Section>
-      <Section id="budget" title="What it may spend" lead="Keys cost money per turn; plans don't. At 80% its admins are told; at 100% new work waits until the 1st.">
+      <Schedules bot={b} />
+      <Section id="budget" title="What it may spend" lead="Keys cost money per turn; plans don't. With no monthly budget set, a bot on a key may spend $50 a month. When it's spent, work on a key waits until the 1st or until the budget is raised.">
         <BudgetForm bot={b} onSave={(budget) => patch({ budget })} />
       </Section>
       <Section title="Remove it" lead={`Its sessions end, its memory and instructions go, and @${b.handle} is free to use again. What it pushed stays.`}>
@@ -117,69 +114,6 @@ function AccessForm({ bot: b, repos }: { bot: BotRow; repos: { repo: string; lev
   );
 }
 
-const DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-const BLANK_SCHEDULE: BotSchedule = { mode: "always", days: [1, 2, 3, 4, 5], from: "09:00", to: "18:00", tz: typeof Intl !== "undefined" ? Intl.DateTimeFormat().resolvedOptions().timeZone : "UTC", pause_until: null };
-
-function ScheduleForm({ bot: b, onSave }: { bot: BotRow; onSave: (s: BotSchedule) => Promise<void> }) {
-  const base = b.schedule ?? BLANK_SCHEDULE;
-  const [v, setV] = useState<BotSchedule>(base);
-  const s = useSave();
-  const dirty = JSON.stringify(v) !== JSON.stringify(base);
-  const now = useNow(false, Math.floor(Date.now() / 1000));
-  const pausedFor = v.pause_until && v.pause_until > now ? v.pause_until : null;
-  return (
-    <form onSubmit={s.run(() => onSave(v))} className={`${sheet} space-y-4 px-4 py-4`}>
-      <div className="flex flex-wrap gap-2" role="radiogroup" aria-label="When it works">
-        {(["always", "hours"] as const).map((m) => (
-          <button key={m} type="button" role="radio" aria-checked={v.mode === m} onClick={() => setV({ ...v, mode: m })} className={`rounded-xl border px-3.5 py-2 text-left transition-colors duration-150 ${v.mode === m ? "border-line-3 bg-fg/[0.04]" : "border-line hover:border-line-2"}`}>
-            <span className="block text-[13px] font-medium">{m === "always" ? "Any time" : "Set hours"}</span>
-            <span className="block text-[12px] text-muted">{m === "always" ? "It takes work whenever it's asked." : "Only on the days and hours below."}</span>
-          </button>
-        ))}
-      </div>
-      {v.mode === "hours" && (
-        <div className="bot-arrive flex flex-wrap items-center gap-3">
-          <span className="flex gap-1" role="group" aria-label="Days">
-            {DAYS.map((d, i) => {
-              const on = v.days.includes(i);
-              return (
-                <button key={d} type="button" aria-pressed={on} onClick={() => setV({ ...v, days: on ? v.days.filter((x) => x !== i) : [...v.days, i].sort() })} className={`h-7 w-10 rounded-lg border text-[12px] transition-colors duration-150 ${on ? "border-line-3 bg-fg/[0.06] text-fg" : "border-line text-subtle hover:text-fg"}`}>
-                  {d}
-                </button>
-              );
-            })}
-          </span>
-          <span className="flex items-center gap-2 text-[12.5px] text-muted">
-            <input type="time" aria-label="From" value={v.from} onChange={(e) => setV({ ...v, from: e.target.value })} className={`${field} !w-auto font-mono`} />
-            to
-            <input type="time" aria-label="To" value={v.to} onChange={(e) => setV({ ...v, to: e.target.value })} className={`${field} !w-auto font-mono`} />
-          </span>
-          <span className="font-mono text-[12px] text-subtle">{v.tz}</span>
-        </div>
-      )}
-      <div className="flex flex-wrap items-center gap-3 border-t border-line pt-3 text-[12.5px]">
-        <span className="text-muted">{pausedFor ? `Paused until ${formatDateTime(pausedFor)}.` : "Pause it for a while:"}</span>
-        {pausedFor ? (
-          <button type="button" onClick={() => setV({ ...v, pause_until: null })} className={ghost}>
-            Resume now
-          </button>
-        ) : (
-          [
-            ["1 hour", 3600],
-            ["Until tomorrow", 86_400],
-            ["A week", 7 * 86_400],
-          ].map(([l, sec]) => (
-            <button key={l} type="button" onClick={() => setV({ ...v, pause_until: now + (sec as number) })} className={ghost}>
-              {l}
-            </button>
-          ))
-        )}
-      </div>
-      <SaveRow dirty={dirty} {...s} />
-    </form>
-  );
-}
-
 const money = (s: string) => (s.trim() === "" ? null : Math.max(0, Number(s)));
 
 function BudgetForm({ bot: b, onSave }: { bot: BotRow; onSave: (budget: BotRow["budget"]) => Promise<void> }) {
@@ -188,19 +122,24 @@ function BudgetForm({ bot: b, onSave }: { bot: BotRow; onSave: (budget: BotRow["
   const [minutes, setMinutes] = useState(String(b.budget.turn_minutes));
   const usage = useLoad(() => viewerBots.usage(b.owner, b.handle), [b.owner, b.handle]);
   const s = useSave();
-  const next = { monthly_usd: money(monthly), session_usd: money(session), turn_minutes: Math.max(1, Math.min(240, Number(minutes) || 30)) };
+  const next = { monthly_usd: money(monthly), session_usd: money(session), turn_minutes: Math.max(1, Math.min(240, Number(minutes) || 60)) };
   const dirty = next.monthly_usd !== b.budget.monthly_usd || next.session_usd !== b.budget.session_usd || next.turn_minutes !== b.budget.turn_minutes;
   const spent = usage.status === "ready" ? usage.data.usd : (b.usd_month ?? 0);
-  const cap = next.monthly_usd;
-  const pct = cap ? Math.min(100, (spent / cap) * 100) : 0;
+  // No budget set: $50 a month on a key (a plan's turns cost nothing, so they count for none).
+  const cap = next.monthly_usd ?? KEY_MONTHLY_USD;
+  const fallback = next.monthly_usd == null;
+  const pct = Math.min(100, (spent / cap) * 100);
   return (
     <form onSubmit={s.run(() => onSave(next))} className="space-y-4">
-      {cap && spent >= cap * 0.8 ? <BudgetAlert spent={spent} budget={cap} handle={b.handle} /> : null}
+      {spent >= cap * 0.8 ? <BudgetAlert spent={spent} budget={cap} fallback={fallback} handle={b.handle} /> : null}
       <div className={`${sheet} px-4 py-4`}>
         <div className="flex flex-wrap items-baseline justify-between gap-3">
           <p className="text-[13px]">
             <span className="font-mono text-[18px] font-semibold tracking-[-0.02em] tabular-nums">${spent.toFixed(2)}</span>
-            <span className="text-muted"> {cap ? `of $${cap.toFixed(0)}` : "spent"} this month</span>
+            <span className="text-muted">
+              {" "}
+              of ${cap.toFixed(0)} this month{fallback ? " (the default on a key)" : ""}
+            </span>
           </p>
           {usage.status === "ready" && (
             <p className="text-[12px] text-subtle">
@@ -209,14 +148,12 @@ function BudgetForm({ bot: b, onSave }: { bot: BotRow; onSave: (budget: BotRow["
             </p>
           )}
         </div>
-        {cap ? (
-          <div className="relative mt-3 h-1.5 overflow-hidden rounded-full bg-line" role="meter" aria-valuemin={0} aria-valuemax={cap} aria-valuenow={spent} aria-label="Spent this month">
-            <div className={`h-full rounded-full transition-[width] duration-500 ease-out motion-reduce:transition-none ${pct >= 100 ? "bg-danger" : pct >= 80 ? "bg-fg/75" : "bg-fg/40"}`} style={{ width: `${pct}%` }} />
-            <span aria-hidden className="absolute inset-y-0 left-[80%] w-px bg-bg" />
-          </div>
-        ) : null}
+        <div className="relative mt-3 h-1.5 overflow-hidden rounded-full bg-line" role="meter" aria-valuemin={0} aria-valuemax={cap} aria-valuenow={spent} aria-label="Spent this month">
+          <div className={`h-full rounded-full transition-[width] duration-500 ease-out motion-reduce:transition-none ${pct >= 100 ? "bg-danger" : pct >= 80 ? "bg-fg/75" : "bg-fg/40"}`} style={{ width: `${pct}%` }} />
+          <span aria-hidden className="absolute inset-y-0 left-[80%] w-px bg-bg" />
+        </div>
         <div className="mt-4 grid gap-3 sm:grid-cols-3">
-          <Money label="A month" value={monthly} onChange={setMonthly} hint="Blank: no limit." />
+          <Money label="A month" value={monthly} onChange={setMonthly} placeholder="50" hint="Blank: $50 on a key." />
           <Money label="A session" value={session} onChange={setSession} hint="Blank: no limit." />
           <label className="block space-y-1">
             <span className="block text-[11.5px] text-subtle">Minutes a turn</span>
@@ -230,13 +167,13 @@ function BudgetForm({ bot: b, onSave }: { bot: BotRow; onSave: (budget: BotRow["
   );
 }
 
-function Money({ label, value, onChange, hint }: { label: string; value: string; onChange: (v: string) => void; hint: ReactNode }) {
+function Money({ label, value, onChange, hint, placeholder = "none" }: { label: string; value: string; onChange: (v: string) => void; hint: ReactNode; placeholder?: string }) {
   return (
     <label className="block space-y-1">
       <span className="block text-[11.5px] text-subtle">{label}</span>
       <span className="relative block">
         <span className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 font-mono text-[13px] text-subtle">$</span>
-        <input inputMode="decimal" value={value} onChange={(e) => onChange(e.target.value.replace(/[^\d.]/g, ""))} placeholder="none" className={`${field} pl-6 font-mono`} />
+        <input inputMode="decimal" value={value} onChange={(e) => onChange(e.target.value.replace(/[^\d.]/g, ""))} placeholder={placeholder} className={`${field} pl-6 font-mono`} />
       </span>
       <span className="block text-[11.5px] text-subtle">{hint}</span>
     </label>
@@ -293,67 +230,124 @@ const POOL_SETTING: Record<string, string> = {
   max_live: "its limits",
   monthly_usd: "its limits",
 };
+/** A bot's fields (`edited`'s `fields`) by the words its pages use for them. */
+const BOT_FIELD: Record<string, string> = {
+  handle: "its handle",
+  display_name: "its name",
+  role: "its role",
+  avatar: "its face",
+  visibility: "who sees it",
+  can_lead: "whether it leads",
+  provider: "its model",
+  model: "its model",
+  effort: "its effort",
+  credential: "what it runs on",
+  endpoint_id: "what it runs on",
+  teammates: "what it runs on",
+  home: "where it runs",
+  allow: "what it may do",
+  fix_checks: "whether failed checks wake it",
+  budget: "its budget",
+};
 
 /** "the default and the daily digest": each field once, by its section's name. */
-function settingNames(d: Record<string, unknown>, names: Record<string, string>): string {
-  const said = [...new Set(Object.keys(d).map((k) => names[k] ?? "a setting"))];
+function fieldNames(fields: unknown, names: Record<string, string>): string {
+  const keys = Array.isArray(fields) ? fields.map(String) : [];
+  const said = [...new Set(keys.map((k) => names[k] ?? "a setting"))];
   if (!said.length) return "a setting";
   return said.length === 1 ? said[0] : `${said.slice(0, -1).join(", ")} and ${said.at(-1)}`;
 }
 
-/** What an audit row says, in words. */
-export function auditLine(a: AuditEntry): string {
+/** Who did it: a person's name, a bot's "@handle", or "roll" for roll itself. */
+export const auditActor = (actor: string) => (actor.startsWith("@") || actor === "roll" ? actor : `@${actor}`);
+
+/** What an audit row says, in words (the server's actions, docs/code/http-api.md "Audit"). */
+/** Why a turn didn't run, as an audit row says it. */
+const REFUSED: Record<string, string> = {
+  estop: "an emergency stop was on",
+  paused: "it was paused",
+  bot_stopped: "it was stopped",
+  budget: "its budget was spent",
+  cap: "it had taken its 50 turns for the day",
+  personal_bots_off: "personal bots are off",
+  no_access: "it can't work in that repo",
+  no_repo: "it has no repo to work in",
+  no_home: "it has no home to run on",
+  home_offline: "its home was offline",
+  declined: "the plan's owner said no",
+  asker_no_plan: "the asker hadn't said which plan pays",
+  no_unattended: "nothing pays for work no one is waiting for",
+};
+
+/** The bot-only actions, which an owner's log (every bot's rows, none saying which) words as "a bot". */
+const BOT_ACTIONS = new Set(["edited", "access", "instructions", "memory.add", "memory.edit", "memory.delete", "paused", "resumed", "turn.credential", "turn.refused"]);
+
+/**
+ * One audit row in words. `owner`: the owner's log, where a bot's rows don't say which bot it was
+ * (the row has no bot), so "it" becomes "a bot".
+ */
+export function auditLine(a: AuditEntry, owner = false): string {
+  const line = auditWords(a);
+  if (!owner || !BOT_ACTIONS.has(a.action)) return line;
+  if (a.action === "instructions") return line.replace("instructions", "a bot's instructions,");
+  if (a.action === "turn.credential" || a.action === "turn.refused") return line.replace("a turn", "a bot's turn").replace(/\bit (was|had|has|can't)\b/, "the bot $1");
+  return line.replace(/\bits\b/g, "a bot's").replace(/\bit\b/g, "a bot");
+}
+
+function auditWords(a: AuditEntry): string {
   const d = a.detail as Record<string, unknown>;
   const s = (k: string) => (d[k] === null || d[k] === undefined ? "" : String(d[k]));
   switch (a.action) {
-    case "bot.created":
-      return `made @${s("handle")}`;
-    case "bot.instructions":
+    case "created":
+      return `made @${s("handle")}${Number(d.repos) > 0 ? ` with ${s("repos")} ${Number(d.repos) === 1 ? "repository" : "repositories"}` : ""}`;
+    case "edited":
+      return `changed ${fieldNames(d.fields, BOT_FIELD)}`;
+    case "deleted":
+      return `removed @${s("handle")}`;
+    case "access": {
+      const n = Array.isArray(d.repos) ? d.repos.length : 0;
+      return n ? `changed what it may touch (${n} ${n === 1 ? "repository" : "repositories"})` : "took away every repository it could touch";
+    }
+    case "instructions":
       return `saved instructions version ${s("rev")}`;
-    case "bot.memory.add":
-      return `added to its memory: “${s("text")}”`;
-    case "bot.memory.edit":
-      return `edited a memory: “${s("text")}”`;
-    case "bot.memory.forget":
-      return `made it forget “${s("text")}”`;
-    case "bot.model":
-      return `changed its model from ${s("from")} to ${s("to")}`;
-    case "bot.access":
-      return d.repo ? `gave it ${s("level")} access to ${s("repo")}` : `changed what it may touch (${s("repos")} repositories)`;
-    case "bot.budget":
-      return d.monthly_usd !== undefined ? `set its budget to $${s("monthly_usd")} a month` : "changed its budget";
-    case "bot.budget.alert":
-      return `told its admins it reached ${s("percent")}% of its budget`;
-    case "bot.budget.spent":
-      return `held its work: its $${s("usd")} for the month is spent`;
-    case "bot.pause":
+    case "memory.add":
+      return "added to its memory";
+    case "memory.edit":
+      return "edited a memory";
+    case "memory.delete":
+      return "made it forget a memory";
+    case "estop.on":
+      return "turned on the emergency stop";
+    case "estop.off":
+      return "turned the emergency stop off";
+    case "paused":
       return "paused it";
-    case "bot.resume":
+    case "resumed":
       return "resumed it";
-    case "bot.estop":
-      return d.on ? "pressed its emergency stop" : "turned it back on after an emergency stop";
-    case "bots.estop":
-      return d.on ? "stopped every bot" : "turned bots back on";
-    case "bots.settings":
-      return `changed ${settingNames(d, OWNER_SETTING)} in the bots' settings`;
-    case "pool.created":
-      return `made the pool on ${s("host") === "machine" ? "a computer" : "a roll sandbox"}`;
-    case "pool.removed":
+    case "settings":
+      return `changed ${fieldNames(d.fields, OWNER_SETTING)} in the bots' settings`;
+    case "member.plan":
+      return d.set ? "said which plan pays for their asks" : "stopped paying for their asks with their plan";
+    case "turn.credential": {
+      const mode = s("mode");
+      return `ran a turn on ${mode === "pool" ? "the pool" : mode === "endpoint" ? "a key" : mode === "owner_plan" || mode === "asker_plan" ? "a plan" : (mode.replaceAll("_", " ") || "nothing")}`;
+    }
+    case "turn.refused":
+      return `didn't run a turn: ${REFUSED[s("reason")] ?? s("reason").replaceAll("_", " ")}`;
+    case "pool.create":
+      return "made the pool";
+    case "pool.remove":
       return "removed the pool and every sign-in in it";
-    case "pool.account.added":
+    case "pool.account.add":
       return "added an account to the pool";
-    case "pool.account.removed":
-      return "took an account out of the pool";
-    case "pool.account.cap":
-      return `capped an account at ${s("cap_percent")}%`;
-    case "pool.account":
+    case "pool.account.remove":
+      return d.why ? `took an account out of the pool (${s("why")})` : "took an account out of the pool";
+    case "pool.account.edit":
       return "changed a pool account";
-    case "pool.strategy":
-      return `set the pool's routing to ${({ fill_first: "fill one, then the next", round_robin: "take turns", weighted: "by weight" } as Record<string, string>)[s("strategy")] ?? s("strategy").replaceAll("_", " ")}`;
     case "pool.settings":
-      return `changed ${settingNames(d, POOL_SETTING)} in the pool`;
+      return `changed ${fieldNames(d.fields, POOL_SETTING)} in the pool`;
     default:
-      return a.action.replace(/^bots?\./, "").replace(/[._]/g, " ");
+      return a.action.replace(/[._]/g, " ");
   }
 }
 
@@ -366,7 +360,7 @@ export function AuditLog({ owner, handle, read }: { owner: string; handle?: stri
   const [busy, setBusy] = useState(false);
   const now = useNow(false, Math.floor(Date.now() / 1000));
   if (first.status === "loading") return <Rows n={5} />;
-  if (first.status === "absent") return <p className="text-[13px] text-muted">Only its admins and its person read its audit log.</p>;
+  if (first.status === "absent") return <p className="text-[13px] text-muted">Only an admin reads the audit log.</p>;
   if (first.status === "error") return <Failed what="the audit log" error={first.error} onRetry={() => void first.reload()} />;
   const rows = [...first.data, ...more];
   if (!rows.length) return <div className={`${sheet} px-6 py-8 text-center text-[13px] text-muted`}>Nothing yet.</div>;
@@ -376,7 +370,7 @@ export function AuditLog({ owner, handle, read }: { owner: string; handle?: stri
         {rows.map((a) => (
           <li key={a.id} className="flex items-baseline gap-3 px-4 py-2.5 text-[13px]">
             <span className="min-w-0 flex-1">
-              <span className="font-medium">{a.actor === "roll" ? "roll" : `@${a.actor}`}</span> <span className="text-fg/80">{auditLine(a)}</span>
+              <span className="font-medium">{auditActor(a.actor)}</span> <span className="text-fg/80">{auditLine(a, !handle)}</span>
             </span>
             <time dateTime={new Date(a.at * 1000).toISOString()} title={formatDateTime(a.at)} className="shrink-0 text-[12px] text-subtle tabular-nums">
               {ago(a.at, now)}
@@ -390,7 +384,7 @@ export function AuditLog({ owner, handle, read }: { owner: string; handle?: stri
           disabled={busy}
           onClick={async () => {
             setBusy(true);
-            const next = await reader(rows.at(-1)!.at).catch(() => []);
+            const next = await reader(rows.at(-1)!.id).catch(() => []);
             setMore((m) => [...m, ...next]);
             if (next.length < 50) setDone(true);
             setBusy(false);

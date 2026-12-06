@@ -8,7 +8,7 @@ import { cronText } from "@/lib/automations-ui";
 import { viewerBots, type BotRow, type ScheduledAsk, type ScheduledAskInput } from "@/lib/bots-api";
 import { sessionHref } from "@/lib/bots-palette";
 import { ago, formatDateTime } from "@/lib/time";
-import { errorText, Failed, ghost, Rows, solid, useLoad } from "./app-ui";
+import { errorText, Failed, ghost, Rows, Section, solid, useLoad } from "./app-ui";
 import { useNow } from "./clock";
 import { StateGlyph } from "./state-glyph";
 
@@ -33,17 +33,26 @@ function nextText(at: number, now: number): string {
  * A bot's scheduled asks (docs/code/bots.md §11, "a schedule"): what it's asked and when, in words,
  * when it runs next, on or off; each edited in place, with Run now. Each run is a chat session of
  * its own, unattended. The when is the automations' schedule field (`ScheduleField`), so a bot's
- * schedule and an automation's read and parse the same.
+ * schedule and an automation's read and parse the same. Proposed: a server without the routes
+ * (404) hides the whole section.
  */
 export function Schedules({ bot: b }: { bot: BotRow }) {
   const list = useLoad(() => viewerBots.schedules(b.owner, b.handle), [b.owner, b.handle], 60_000);
+  if (list.status === "absent") return null;
+  return (
+    <Section id="schedules" title="Schedules" lead={`Things @${b.handle} is asked on a schedule. Each run is a chat of its own that no one waits on, so it runs on the owner's setting for unattended work.`}>
+      <ScheduleList bot={b} list={list} />
+    </Section>
+  );
+}
+
+function ScheduleList({ bot: b, list }: { bot: BotRow; list: ReturnType<typeof useLoad<ScheduledAsk[]>> }) {
   const [adding, setAdding] = useState(false);
   const addButton = useRef<HTMLButtonElement>(null);
   const now = useNow(false, Math.floor(Date.now() / 1000));
   if (list.status === "loading") return <Rows n={2} />;
-  if (list.status === "absent") return <p className="text-[12.5px] text-subtle">Schedules aren&apos;t on this roll yet.</p>;
   if (list.status === "error") return <Failed what="its schedules" error={list.error} onRetry={() => void list.reload()} />;
-  const rows = list.data;
+  const rows = list.data ?? [];
   const put = (x: ScheduledAsk) => list.set(rows.some((r) => r.id === x.id) ? rows.map((r) => (r.id === x.id ? x : r)) : [...rows, x]);
   const drop = (id: string) => list.set(rows.filter((r) => r.id !== id));
   return (

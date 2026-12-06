@@ -56,3 +56,22 @@ describe("summoning a bot", () => {
     expect(onChanged).toHaveBeenCalled();
   });
 });
+
+describe("a turn held on its budget", () => {
+  it("says why in the bot's words and offers raising the budget, which opens its budget setting", async () => {
+    const held = turn({
+      state: "held",
+      reason: "budget",
+      reason_text: "@rev has used its $50.00 for December. An admin can raise it in @rev → Budget.",
+      resume_at: null,
+      started_at: null,
+    });
+    const s = session({ display: "blocked", turns: [held], tracking: "cmt_t" });
+    const own = comment({ id: "cmt_t", author: { kind: "bot", bot: "bot_rev", handle: "rev", owner: "acme" }, tracking: true });
+    render(<TrackingComment comment={own} session={s} now={s.created_at + 30} viewer={{ handle: "ada", writer: true }} org onChanged={() => {}} />);
+    // The line says why; opened, the turn offers raising it.
+    const line = screen.getByRole("button", { name: /has used its \$50\.00 for December/ });
+    if (line.getAttribute("aria-expanded") === "false") await userEvent.click(line);
+    expect(await screen.findByRole("link", { name: "Raise the budget" })).toHaveAttribute("href", "/app/bots/acme/rev?tab=settings#budget");
+  });
+});

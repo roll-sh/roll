@@ -544,7 +544,7 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
                       setAdding(null);
                       setConnecting((was) => (was?.key === c.key ? null : { key: c.key, screen: { x: from.right - (box?.left ?? 0) + 8, y: from.top - (box?.top ?? 0) - 8 } }));
                     }}
-                    className={`absolute top-1/2 -right-3 grid size-6 -translate-y-1/2 place-items-center rounded-full border bg-sheet shadow-card transition-[opacity,transform,color,border-color] duration-150 hover:scale-110 hover:border-accent/60 hover:text-accent focus-visible:opacity-100 motion-reduce:transition-none ${
+                    className={`absolute top-1/2 -right-3 grid size-6 -translate-y-1/2 place-items-center rounded-full border bg-sheet shadow-card transition-[opacity,scale,color,border-color] duration-150 hover:scale-110 hover:border-accent/60 hover:text-accent focus-visible:opacity-100 motion-reduce:transition-none ${
                       on || connecting?.key === c.key ? "border-accent/60 text-accent opacity-100" : "border-line-3 text-muted opacity-0 group-hover:opacity-100"
                     }`}
                   >
@@ -877,7 +877,7 @@ function Pop({ open, at, width = MENU_W, onClose, children }: { open: boolean; a
       aria-hidden={!open}
       inert={!open}
       style={spot ? { left, top, width } : { width }}
-      className={`z-30 overflow-hidden rounded-xl border border-line-2 bg-popover shadow-pop inset-shadow-highlight transition-[opacity,transform] duration-150 ease-out-soft motion-reduce:transition-none ${spot ? "absolute origin-top-left" : "origin-bottom"} ${
+      className={`z-30 overflow-hidden rounded-xl border border-line-2 bg-popover shadow-pop inset-shadow-highlight transition-[opacity,scale] duration-150 ease-out-soft motion-reduce:transition-none ${spot ? "absolute origin-top-left" : "origin-bottom"} ${
         open ? "pointer-events-auto scale-100 opacity-100" : "pointer-events-none scale-95 opacity-0"
       }`}
       onKeyDown={(e) => e.key === "Escape" && (e.stopPropagation(), onClose())}

@@ -4,6 +4,7 @@ import { AnimatedHeight } from "@/components/agents/animated-height";
 import { AppShell } from "@/components/app-shell";
 import { Markdown } from "@/components/code/markdown";
 import { Link } from "@/components/link";
+import { ApiError } from "@/lib/code-call";
 import { subjectHref, viewerBots, type InboxItem, type RequestKind } from "@/lib/bots-api";
 import { dropInboxItem, refreshInbox, restoreInboxItem, useInbox } from "@/lib/bots-inbox";
 import { duration } from "@/lib/bot-state";
@@ -21,19 +22,26 @@ const KIND: Record<RequestKind, string> = {
   access: "Access",
   credential: "Whose plan",
   review_ready: "Ready for review",
-  budget: "Budget",
   blocked: "Blocked",
 };
 
-/** What happens at the deadline (`on_deadline`: `expire` or `default:<option>`). */
+/** What happens at the deadline (`on_deadline`: `expire`, or an option's id, with or without `default:`). */
 const deadlineWord = (r: InboxItem["request"]) => {
   const d = r.on_deadline ?? "expire";
-  if (d.startsWith("default:")) {
-    const o = r.options.find((x) => x.id === d.slice(8));
-    return o ? `, it goes with “${o.label}”.` : ".";
-  }
+  const o = d === "expire" ? undefined : r.options.find((x) => x.id === d.replace(/^default:/, ""));
+  if (o) return `, it goes with “${o.label}”.`;
   return ", it stops waiting and the bot goes on without an answer.";
 };
+
+/** An answer that didn't go, in words: someone was first, it ran out, or it isn't this person's to answer. */
+function answerError(e: unknown): string {
+  if (e instanceof ApiError) {
+    if (e.status === 409) return "Someone answered it already.";
+    if (e.status === 410) return "It expired before it was answered.";
+    if (e.status === 404) return "It isn't yours to answer any more.";
+  }
+  return errorText(e);
+}
 
 /** How long an answered card stays to say what was sent, before it folds away. */
 const SAID_MS = 1400;
@@ -151,16 +159,19 @@ export function InboxCard({ item, now, onAnswered }: { item: InboxItem; now: num
   const [error, setError] = useState<string | null>(null);
   const subject = subjectHref(item.subject);
   const session = `${botAppHref(item.owner, item.bot.handle)}/sessions/${encodeURIComponent(r.session)}`;
-  const answer = async (option: string, said: string, words?: string) => {
+  // With choices, one is the answer and words go with it as a note; without, the words are the answer.
+  const choices = r.options.length > 0;
+  const answer = async (option: string | null, said: string) => {
     if (busy) return;
-    setBusy(option);
+    const words = text.trim() || null;
+    setBusy(option ?? "text");
     setError(null);
     try {
-      await viewerBots.answer(item.owner, r.id, { option, text: words ?? null });
-      onAnswered(item, said);
+      await viewerBots.answer(item.owner, r.id, option ? { option, text: words } : { text: words });
+      onAnswered(item, words && option ? `${said}: “${words}”` : said);
     } catch (e) {
       restoreInboxItem(item);
-      setError(errorText(e).includes("answered") || errorText(e).includes("expired") ? "Someone answered it already, or it expired." : errorText(e));
+      setError(answerError(e));
       setBusy(null);
     }
   };
@@ -172,7 +183,7 @@ export function InboxCard({ item, now, onAnswered }: { item: InboxItem; now: num
     e.preventDefault();
     void answer(o.id, o.label);
   };
-  const subjectWord = item.subject.kind === "change" ? "Pull request" : item.subject.kind === "work" ? "Issue" : item.subject.kind === "chat" ? "A chat" : "A test run";
+  const subjectWord = item.subject.kind === "change" ? "Pull request" : item.subject.kind === "work" ? "Issue" : item.subject.kind === "chat" ? "A chat" : "A test chat";
   return (
     <article
       tabIndex={0}
@@ -246,19 +257,19 @@ export function InboxCard({ item, now, onAnswered }: { item: InboxItem; now: num
           onSubmit={(e) => {
             e.preventDefault();
             const words = text.trim();
-            if (words) void answer("text", `“${words}”`, words);
+            if (words && !choices) void answer(null, `“${words}”`);
           }}
         >
           <input
             value={text}
             onChange={(e) => setText(e.target.value)}
-            aria-label={`Answer @${item.bot.handle} in your own words`}
-            placeholder={`Or tell @${item.bot.handle} in your own words`}
+            aria-label={choices ? `A note to @${item.bot.handle} with your choice` : `Answer @${item.bot.handle}`}
+            placeholder={choices ? "Add a note to go with your choice (optional)" : `Answer @${item.bot.handle}`}
             className="h-8 min-w-0 flex-1 bg-transparent text-[13px] outline-none placeholder:text-subtle"
           />
-          <button type="submit" disabled={!text.trim() || busy !== null} aria-label="Send" className="grid size-6 max-sm:size-9 place-items-center rounded-md bg-fg text-bg transition disabled:opacity-30 outline-none focus-visible:ring-2 focus-visible:ring-accent/60">
+          {!choices && <button type="submit" disabled={!text.trim() || busy !== null} aria-label="Send" className="grid size-6 max-sm:size-9 place-items-center rounded-md bg-fg text-bg transition disabled:opacity-30 outline-none focus-visible:ring-2 focus-visible:ring-accent/60">
             {busy === "text" ? <span className="size-1.5 animate-pulse rounded-full bg-bg motion-reduce:animate-none" /> : <ArrowUp className="size-3.5" />}
-          </button>
+          </button>}
         </form>
         {error && (
           <p role="alert" className="mt-2 text-[12px] text-danger">
