@@ -777,6 +777,11 @@ own `scripts/preview-cost.sh` kept running, people signed in through a mail outb
   `components/apps/plan-details.tsx`, its rows and labels `workspace/sheet-rows.tsx` (the Inspector
   re-exports them). The page: 1,020 KiB (350) became 889 (301). Driven on a production build: every
   tab renders, and New service's plan step still shows.
+- Account (809 KiB, 276 gzipped) loaded access', apps' and previews' whole clients for SSH's address,
+  a person's note mail and an admin's enterprise sign-in. `sshInfo` is apps' shell part now
+  (`apps-services.ts`), the mail calls `previews-mail.ts` (each client holds the same functions),
+  and the enterprise section loads when an admin's page shows it. Account: 809 KiB (276) became 735
+  (251). Driven signed in (a mail outbox): SSH keys and Preview notes mail show; no errors.
 - Every page's first load, measured together after #2000 (`vite build --manifest`, each route's
   own key, KiB minified / gzipped): agents 2,185 / 713; secrets 1,186 / 411; search's cluster
   1,077 / 363; apps' service 1,020 / 350; access 874 / 291; previews 857 / 283; the canvas 846 / 296;
