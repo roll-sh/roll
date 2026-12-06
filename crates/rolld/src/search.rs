@@ -894,7 +894,7 @@ pub fn fix_links(c: &search_control::Control, ws: &roll_workspace::Workspace, se
 /// work after roll-access says the connector's maker still reads the stream, on every page
 /// (`search_control::streams::Routed`).
 pub fn streams_for_search(broker: Arc<stream_broker::Broker>, routes: Arc<std::sync::OnceLock<axum::Router>>, access: Arc<roll_access::Access>) -> search_control::streams::Routed {
-    use search_es::xpack::entsearch::sync::stream::Failure;
+    use search_control::streams::Failure;
     let resolve: search_control::streams::ResolveFn = Arc::new(move |stream: &str, topic: &str| {
         let b = &broker;
         let find = || b.find_stream(stream).filter(|s| s.topic(topic).is_some()).map(|s| s.id.clone());

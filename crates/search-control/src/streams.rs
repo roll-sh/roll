@@ -14,7 +14,9 @@
 use crate::control::{Control, ControlError, Result};
 use async_trait::async_trait;
 use search_es::EsRequest;
-use search_es::xpack::entsearch::sync::stream::{Batch, Failure, LINK_HEADER, Link, Read, Record, RollStreams, Start};
+use search_es::xpack::entsearch::sync::stream::{Batch, LINK_HEADER, Link, Read, Record, Start};
+/// What rolld implements and returns (its crate doesn't name search-es).
+pub use search_es::xpack::entsearch::sync::stream::{Failure, RollStreams};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::{Arc, OnceLock};

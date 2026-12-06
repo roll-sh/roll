@@ -18,6 +18,8 @@ async fn streams(e: &Env) -> Streams {
     let dir = e.home.join("streams");
     std::fs::create_dir_all(&dir).unwrap();
     let broker = stream_broker::Broker::new(stream_broker::Config::local(dir.clone())).await.unwrap();
+    // Its background work: group-committed fsyncs (acknowledged writes), uploads.
+    tokio::spawn(broker.clone().run());
     let router = stream_broker::http::router(broker.clone());
     let routes = Arc::new(std::sync::OnceLock::new());
     let _ = routes.set(router.clone());
@@ -26,7 +28,7 @@ async fn streams(e: &Env) -> Streams {
     e.control.set_streams(Arc::new(search_control::streams::Routed {
         routes,
         resolve: Arc::new(move |s: &str, t: &str| {
-            b.find_stream(s).filter(|x| x.topic(t).is_some()).map(|x| x.id.clone()).ok_or_else(|| search_es::xpack::entsearch::sync::stream::Failure::Refused(format!("no topic {t} in {s}")))
+            b.find_stream(s).filter(|x| x.topic(t).is_some()).map(|x| x.id.clone()).ok_or_else(|| search_control::streams::Failure::Refused(format!("no topic {t} in {s}")))
         }),
         reaches: Arc::new(move |maker: &str, _stream: &str| r.lock().unwrap().contains(maker)),
     }));
