@@ -50,8 +50,10 @@ impl BuildSteps {
         if self.seen.len() >= MAX * 2 {
             return;
         }
-        // A vertex's first line names it.
-        let kept = (rest.starts_with('[') && !rest.starts_with("[internal]") && !rest.starts_with("[auth]")) || rest == "[internal] load build context" || rest == "exporting to image";
+        // A vertex's first line names it. Exporting is the image (`exporting to image`, or the
+        // tarball `--load` sends: `exporting to oci image format`) and the layer cache's write
+        // (`exporting cache to Amazon S3`).
+        let kept = (rest.starts_with('[') && !rest.starts_with("[internal]") && !rest.starts_with("[auth]")) || rest == "[internal] load build context" || rest.starts_with("exporting ");
         let mut name = match rest.split_once("@sha256:") {
             Some((image, _)) => image.to_string(),
             None => rest.to_string(),

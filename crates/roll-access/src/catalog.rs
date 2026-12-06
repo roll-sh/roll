@@ -2668,6 +2668,21 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/code/repos/{owner}/{repo}/queue/pause", "code", ADMIN, one(REPO, "repo")),
     // What CI keeps for the repo, thrown away: the repo's managers'.
     row("POST", "/v1/code/repos/{owner}/{repo}/ci/reset", "code", ADMIN, one(REPO, "repo")),
+    // roll CI's runs and their logs: the repo's readers'. A log is what a check printed with its
+    // secret values masked (a fork's approved head runs with the environment its roll.toml names,
+    // masked the same), so it's read like the repo's code, never
+    // a reveal; a fork's output is its author's text (MCP's lockdown withholds it).
+    row("GET", "/v1/code/repos/{owner}/{repo}/ci/runs", "code", R, one(REPO, "repo")),
+    row("GET", "/v1/code/repos/{owner}/{repo}/ci/runs/{number}", "code", R, one(REPO, "repo")),
+    row("GET", "/v1/code/repos/{owner}/{repo}/ci/runs/{number}/log", "code", R, one(REPO, "repo")),
+    row("GET", "/v1/code/repos/{owner}/{repo}/ci/runs/{number}/log/stream", "code", R, one(REPO, "repo")),
+    // Stopping a change's run and running a check again: a writer's (a fork's change still needs
+    // approve-run, the owner's).
+    row("POST", "/v1/code/repos/{owner}/{repo}/ci/runs/{number}/cancel", "code", W, one(REPO, "repo")),
+    row("POST", "/v1/code/repos/{owner}/{repo}/ci/runs/{number}/rerun", "code", W, one(REPO, "repo")),
+    // What the repo's runs cost: spend, read like the owner's usage (roll code asks for the repo's
+    // managers too).
+    row("GET", "/v1/code/repos/{owner}/{repo}/ci/usage", "code", R, one(REPO, "repo")),
     row("POST", "/v1/code/repos/{owner}/{repo}/queue/resume", "code", ADMIN, one(REPO, "repo")),
     row("*", "/v1/code/repos/{owner}/{repo}/webhooks", "code", ADMIN, one(REPO, "repo")),
     // Connecting a repo to its host again: the owner's connection (its token) or a remote's login.
@@ -2682,6 +2697,8 @@ static ROWS: &[Row] = &[
     row("PATCH", "/v1/code/changes/{id}/enqueue", "code", DEPLOY, one(PG, "change")),
     // Running a fork's code with the repo's data is the repo's owner's call.
     row("POST", "/v1/code/changes/{id}/approve-run", "code", ADMIN, one(PG, "change")),
+    // A change's CI runs (as the repo's `…/ci/runs`): read.
+    row("GET", "/v1/code/changes/{id}/runs", "code", R, one(PG, "change")),
     // "Store in roll": a change's credential into roll secrets. A writer's (roll secrets then asks
     // the same grant for `write` in the folder); the target lists the project's environments, so
     // it's a writer's too.
@@ -2697,6 +2714,8 @@ static ROWS: &[Row] = &[
     row("PATCH", "/v1/code/owners/{owner}", "code", ADMIN, Tgt::Product),
     row("*", "/v1/code/owners/{owner}/", "code", ADMIN, Tgt::Product),
     row("GET", "/v1/code/owners/{owner}/usage", "code", R, Tgt::Product),
+    // What the owner's CI runs cost: spend, as their review usage (roll code asks for a manager).
+    row("GET", "/v1/code/owners/{owner}/ci/usage", "code", R, Tgt::Product),
     row("*", "/v1/code/review-apps/{id}", "code", ADMIN, Tgt::Product),
     row("*", "/v1/code/review-apps/{id}/", "code", ADMIN, Tgt::Product),
     row("GET", "/v1/code/github", "code", R, Tgt::Product),

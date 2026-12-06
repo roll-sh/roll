@@ -1,6 +1,6 @@
 import { HorizonMark } from "@roll/brand";
 import { AlertTriangle, ArrowUpRight, CreditCard, Moon } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { Link } from "@/components/link";
 import { useSession } from "@/lib/accounts-session";
 import { billingApi, formatUsd, type BillingOwner, type BillingSummary, type CheckoutPlan, type Plan, type PlansAndPrices, type Statement } from "@/lib/billing-api";
@@ -14,6 +14,7 @@ import { btn, Connecting, EmptyPanel, ErrorNote, LoadError } from "../ui";
 import { Card, SpendBreakdown, SpendCap, ThisMonth } from "./billing-month";
 import { Statements } from "./billing-statements";
 import { ComparePlans } from "./compare-plans";
+import { useFollowScope } from "@/lib/org-scope";
 
 /** How many past months the statements list reads. */
 const PAST_MONTHS = 12;
@@ -56,6 +57,30 @@ export function BillingPage({ owner }: { owner: BillingOwner }) {
     if (owner === "me" && session.status !== "signed_in") return;
     void load();
   }, [load, owner, session.status]);
+  // Whose billing this is is the context: the sidebar's spend card and Home follow it here.
+  useFollowScope(state.status !== "ready" ? null : owner === "me" ? "me" : (state.org?.id ?? null));
+
+  // Back from Checkout (`?checkout=done`, docs/billing.md): read after mount, so the server's page
+  // and the first render agree, and taken out of the address so a reload doesn't say it again.
+  const [returned, setReturned] = useState(false);
+  useEffect(() => {
+    const url = new URL(window.location.href);
+    if (url.searchParams.get("checkout") !== "done") return;
+    setReturned(true);
+    url.searchParams.delete("checkout");
+    window.history.replaceState(window.history.state, "", url.pathname + url.search + url.hash);
+  }, []);
+  // Stripe's webhook can trail its redirect: while the plan still reads free, read it again.
+  const waiting = returned && state.status === "ready" && state.summary.plan === "free";
+  const [tries, setTries] = useState(0);
+  useEffect(() => {
+    if (!waiting || tries >= 15) return;
+    const t = setTimeout(() => {
+      setTries((n) => n + 1);
+      void load();
+    }, 2000);
+    return () => clearTimeout(t);
+  }, [waiting, tries, load]);
 
   if (owner === "me" && (session.status === "anonymous" || session.status === "offline")) {
     return <Frame title="Billing" lead="Your own plan and usage.">{<EmptyPanel>Sign in to see your billing.</EmptyPanel>}</Frame>;
@@ -71,7 +96,24 @@ export function BillingPage({ owner }: { owner: BillingOwner }) {
         </div>
       </Frame>
     );
-  return <Ready owner={owner} {...state} onSummary={(summary) => setState({ ...state, summary })} />;
+  return (
+    <Ready
+      owner={owner}
+      {...state}
+      onSummary={(summary) => setState({ ...state, summary })}
+      notice={
+        !returned ? null : waiting ? (
+          tries >= 15 ? (
+            "Payment received. Stripe hasn't told roll yet: the plan changes here as soon as it does, so look again in a minute."
+          ) : (
+            <span className="shimmer">Payment received. Switching the plan…</span>
+          )
+        ) : (
+          `You're on ${state.summary.plan_name} now.`
+        )
+      }
+    />
+  );
 }
 
 function Ready({
@@ -81,6 +123,7 @@ function Ready({
   org,
   manages,
   onSummary,
+  notice,
 }: {
   owner: BillingOwner;
   plans: PlansAndPrices;
@@ -88,6 +131,8 @@ function Ready({
   org: Org | null;
   manages: boolean;
   onSummary: (s: BillingSummary) => void;
+  /** What a return from Checkout says, above everything else. */
+  notice: ReactNode;
 }) {
   const [now] = useState(() => Date.now());
   const [current, setCurrent] = useState<Statement | null>(null);
@@ -128,6 +173,11 @@ function Ready({
       who={org ? <Monogram name={org.name} size={36} org /> : null}
       aside={org && <Link href={`/${org.name}?tab=settings`} className="text-[12.5px] text-muted hover:text-fg">Organisation settings</Link>}
     >
+      {notice && (
+        <p role="status" className="rise mb-3 rounded-xl border border-accent/30 bg-accent/[0.06] px-4 py-2.5 text-[13px] text-fg">
+          {notice}
+        </p>
+      )}
       <States summary={summary} now={now} manages={manages} onPortal={portal} />
       <div className="grid items-start gap-3 lg:grid-cols-12">
         <div className="flex min-w-0 flex-col gap-3 lg:col-span-8">
@@ -254,18 +304,22 @@ function States({ summary, now, manages, onPortal }: { summary: BillingSummary; 
   }
   if (!notes.length) return null;
   return (
-    <ul className="mb-3 space-y-2">
-      {notes.map((n) => (
-        <li key={n.key} role="status" className={`rise flex flex-wrap items-start gap-3 rounded-xl border px-4 py-3 ${n.tone === "danger" ? "border-danger/40 bg-danger/[0.06]" : "border-line-2 bg-panel"}`}>
-          <span className={`mt-0.5 ${n.tone === "danger" ? "text-danger" : "text-muted"}`}>{n.icon}</span>
-          <span className="min-w-0 flex-1">
-            <span className="block text-[13px] font-medium">{n.title}</span>
-            <span className="block text-[12.5px] leading-relaxed text-muted">{n.body}</span>
-          </span>
-          {n.act}
-        </li>
-      ))}
-    </ul>
+    // The list is the live region: a `status` role on an item would take its place as an item.
+    <div role="status">
+      <ul className="mb-3 space-y-2">
+        {notes.map((n) => (
+          <li key={n.key} className={`rise flex flex-wrap items-start gap-3 rounded-xl border px-4 py-3 ${n.tone === "danger" ? "border-danger/40 bg-danger/[0.06]" : "border-line-2 bg-panel"}`}>
+            <span className={`mt-0.5 ${n.tone === "danger" ? "text-danger" : "text-muted"}`}>{n.icon}</span>
+            {/* Room for the words before the action: on a phone the button goes under them. */}
+            <span className="min-w-0 flex-1 basis-60">
+              <span className="block text-[13px] font-medium">{n.title}</span>
+              <span className="block text-[12.5px] leading-relaxed text-muted">{n.body}</span>
+            </span>
+            {n.act}
+          </li>
+        ))}
+      </ul>
+    </div>
   );
 }
 

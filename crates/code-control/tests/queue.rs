@@ -90,7 +90,7 @@ impl Runner for QueueRunner {
             .collect())
     }
 
-    async fn run(&self, _repo: &RepoRow, _change: Option<&Change>, tree: &Tree<'_>, check: &Check) -> anyhow::Result<Ran> {
+    async fn run(&self, _repo: &RepoRow, _change: Option<&Change>, tree: &Tree<'_>, check: &Check, _log: &code_control::ci::RunLog) -> anyhow::Result<Ran> {
         if let Some(g) = &self.gate {
             g.acquire().await?.forget();
         }
@@ -1764,7 +1764,7 @@ async fn land_files(a: &App, r: &RepoRow, files: Value) -> code_store::Changeset
 async fn check_change_head(a: &App, r: &RepoRow, runner: &QueueRunner, c: &Change) {
     let settings = a.code.settings(r).await;
     let cs = a.code.store.resolve(&r.id, &c.head).unwrap().unwrap();
-    let job = code_control::ci::Job { repo: r, settings: &settings, stage: code_control::ci::Stage::Change, cs, trusted: c.trusted, change: Some(c), base: None, only: None, probe: false };
+    let job = code_control::ci::Job { repo: r, settings: &settings, stage: code_control::ci::Stage::Change, cs, trusted: c.trusted, change: Some(c), base: None, only: None, probe: false, changes: &[], rerun: None };
     let report = |k: &Check| {
         a.code.put_check(c, Some(&c.head), k).unwrap();
     };
@@ -1772,7 +1772,7 @@ async fn check_change_head(a: &App, r: &RepoRow, runner: &QueueRunner, c: &Chang
 }
 
 fn queue_stage(base: code_store::ChangesetId, trusted: bool) -> code_control::queue::Under<'static> {
-    code_control::queue::Under { stage: code_control::ci::Stage::Queue, base: Some(base), trusted, removed: None, probe: false }
+    code_control::queue::Under { stage: code_control::ci::Stage::Queue, base: Some(base), trusted, removed: None, probe: false, changes: &[] }
 }
 
 /// roll CI: a check skipped because what it `needs` failed never passes. On a change's head it

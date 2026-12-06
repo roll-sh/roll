@@ -53,6 +53,8 @@ pub struct Pass {
     pub changeset: String,
     pub stage: String,
     pub at: i64,
+    /// The run record of the pass, when it has one.
+    pub run: Option<i64>,
 }
 
 /// What a repo's decisions did (`GET …/ci`).
@@ -81,10 +83,10 @@ impl Db {
         Ok(self
             .sql()
             .query_row(
-                "SELECT tree, changeset, stage, at, landing FROM ci_results WHERE repo_id = ? AND check_name = ? AND inputs = ? AND at >= ? AND landing >= ? \
+                "SELECT tree, changeset, stage, at, landing, run FROM ci_results WHERE repo_id = ? AND check_name = ? AND inputs = ? AND at >= ? AND landing >= ? \
                  ORDER BY landing DESC, at DESC LIMIT 1",
                 params![repo, check, inputs, newer_than, landing_only as i64],
-                |r| Ok(Pass { tree: r.get(0)?, changeset: r.get(1)?, stage: r.get(2)?, at: r.get(3)?, landing: r.get::<_, i64>(4)? != 0 }),
+                |r| Ok(Pass { tree: r.get(0)?, changeset: r.get(1)?, stage: r.get(2)?, at: r.get(3)?, landing: r.get::<_, i64>(4)? != 0, run: r.get(5)? }),
             )
             .optional()?)
     }
@@ -93,9 +95,9 @@ impl Db {
     pub(crate) fn put_ci_pass(&self, repo: &str, check: &str, inputs: &str, p: &Pass) -> Result<()> {
         Ok(self.write(|c| {
             c.execute(
-                "INSERT INTO ci_results (repo_id, check_name, landing, inputs, tree, changeset, stage, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
-                 ON CONFLICT (repo_id, check_name, landing, inputs) DO UPDATE SET tree = excluded.tree, changeset = excluded.changeset, stage = excluded.stage, at = excluded.at",
-                params![repo, check, p.landing as i64, inputs, p.tree, p.changeset, p.stage, p.at],
+                "INSERT INTO ci_results (repo_id, check_name, landing, inputs, tree, changeset, stage, at, run) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                 ON CONFLICT (repo_id, check_name, landing, inputs) DO UPDATE SET tree = excluded.tree, changeset = excluded.changeset, stage = excluded.stage, at = excluded.at, run = excluded.run",
+                params![repo, check, p.landing as i64, inputs, p.tree, p.changeset, p.stage, p.at, p.run],
             )?;
             Ok(())
         })?)

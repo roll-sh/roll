@@ -333,6 +333,12 @@ pub struct Decision {
     /// run (bisected, reverted), but never retried, learned from or kept for reuse.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unrunnable: bool,
+    /// The run record of this decision (`GET …/ci/runs/{run}`): its whole log, timings and cost.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<u64>,
+    /// `reused`, `tested_tree`: the run whose pass stands for this one, when it's still known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_run: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

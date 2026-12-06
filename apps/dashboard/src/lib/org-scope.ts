@@ -151,3 +151,17 @@ export function inContext(all: WorkspaceProject[], inventory: Map<string, Resour
     shows: (project: string) => scoped.has(project) || (personal && !known.has(project)),
   };
 }
+
+/**
+ * A page about one owner selects its context (Vercel's team in the URL): an org's project or
+ * billing is that org's, so the sidebar, its spend card and Home follow; `owner` is `usr_…` (or
+ * `"me"`) for the person's own (`"personal"`), `org_…` for an org they're in; `null` says nothing yet. Anything else
+ * (an org they aren't in, still loading) leaves the context as it is.
+ */
+export function useFollowScope(owner: string | null | undefined) {
+  const orgs = useOrgs();
+  const want: Scope | null = owner == null ? null : owner.startsWith("org_") ? (orgs.orgs.some((o) => o.id === owner) ? (owner as Scope) : null) : "personal";
+  useEffect(() => {
+    if (want && want !== state.scope) setScope(want);
+  }, [want]);
+}
