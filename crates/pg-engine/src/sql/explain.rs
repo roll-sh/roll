@@ -6751,6 +6751,14 @@ impl Builder<'_, '_> {
                         Some(r) => self.fold_filter(c, &r, key, false),
                         // (Every clause a run condition: the subquery's scan stays when it
                         // projects.)
+                        // (Under a node that takes the scan's physical target list it is
+                        // trivial after all, its charge made: the Project arm's twin.)
+                        None if self.sub_alias.is_some() && !self.trivial_subquery(input, key) && PHYSICAL_TLIST.get() == key => {
+                            let x = c.node.rows * costs::CPU_TUPLE_COST;
+                            c.node.total_cost += x;
+                            c.node.hidden_cost += x;
+                            c
+                        }
                         None if self.sub_alias.is_some() && !self.trivial_subquery(input, key) => {
                             self.subquery_scan(c, key)
                         }
@@ -7515,6 +7523,17 @@ impl Builder<'_, '_> {
                     && !under_filter
                     && !self.trivial_subquery(p, addr(p))
                 {
+                    // (Under a node that takes its input's physical target list, the scan
+                    // returns the subquery's columns as they are and is trivial after all.
+                    // Its charge was made before that: cost_subqueryscan's "edge cases where
+                    // createplan.c will apply a different targetlist".)
+                    if PHYSICAL_TLIST.get() == addr(p) {
+                        let mut built = built;
+                        let x = built.node.rows * costs::CPU_TUPLE_COST;
+                        built.node.total_cost += x;
+                        built.node.hidden_cost += x;
+                        return built;
+                    }
                     let saved = self.sub_alias.replace(info);
                     let b = self.subquery_scan(built, addr(p));
                     self.sub_alias = saved;
@@ -14212,7 +14231,15 @@ impl Builder<'_, '_> {
             key_ids.extend(sq.iter().map(|s| s.id));
         }
         let saved_keys = std::mem::replace(&mut self.key_sub_ids, key_ids);
-        let mut c = self.node(input);
+        let mut c = {
+            // (A plain aggregate reading its input as it comes: with group keys, or an
+            // aggregate's own DISTINCT or ORDER BY, a Sort may stand between, which asks for
+            // a small target list, CP_SMALL_TLIST; a hashed grouping on plain columns would
+            // take the physical one too, which isn't known here yet.)
+            let physical = groups.is_empty() && sets.is_none() && !aggs.iter().any(|a| a.distinct || !a.order_by.is_empty());
+            let _physical = crate::scoped::set(&PHYSICAL_TLIST, if physical { addr(input) } else { 0 }, "explain::PHYSICAL_TLIST");
+            self.node(input)
+        };
         self.agg_input = saved_input;
         // (The join group's tree sorted on some group keys, `JoinMeta::ord_alt`: an input
         // of the sorted grouping too.)
@@ -18582,6 +18609,7 @@ pub(crate) fn pop_cte_estimates(n: usize) {
 /// Per-statement scratch back at rest (`scoped::reset_statement_scratch`).
 pub(crate) fn reset_scratch() {
     FILTER_OVER_WINDOW.set(false);
+    PHYSICAL_TLIST.set(0);
     MERGE_MEMBERS.set(false);
     UNDER_PW.set(false);
     UNDER_LOCK_ROWS.set(0);
@@ -18602,6 +18630,7 @@ pub(crate) fn unsettled(out: &mut Vec<&'static str>) {
         ("explain::CTE_ESTIMATES", CTE_ESTIMATES.with_borrow(|m| !m.is_empty())),
         ("explain::CTE_ORDERS", CTE_ORDERS.with_borrow(|m| !m.is_empty())),
         ("explain::FILTER_OVER_WINDOW", FILTER_OVER_WINDOW.get()),
+        ("explain::PHYSICAL_TLIST", PHYSICAL_TLIST.get() != 0),
         ("explain::MERGE_MEMBERS", MERGE_MEMBERS.get()),
         ("explain::UNDER_PW", UNDER_PW.get()),
         ("explain::INH_SCANS", INH_SCANS.with_borrow(|m| !m.is_empty())),
@@ -18713,6 +18742,10 @@ thread_local! {
     static CTE_ORDERS: std::cell::RefCell<Vec<(String, Vec<SortKey>)>> = const { std::cell::RefCell::new(Vec::new()) };
     /// Converting a filter's input that is a FROM subquery's windows.
     static FILTER_OVER_WINDOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Converting the input of a node that asks it for no exact target list (an Aggregate:
+    /// create_agg_plan's CP_LABEL_TLIST): that input's address (0: none). A FROM subquery's
+    /// scan there takes its physical target list (use_physical_tlist).
+    static PHYSICAL_TLIST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Converting the projection under a top one that only drops resjunk columns, over a
     /// foreign join or upper relation: it is the level's top (`foreign_junk`).
     static FOREIGN_TOP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
