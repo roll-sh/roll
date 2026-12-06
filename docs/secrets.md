@@ -2062,8 +2062,10 @@ A link is `{kind, ref, field, mode, options}`:
   holds it: it keeps working for `grace_minutes`, then the sweeper revokes it. A delete meant to end
   what the key reaches (an unlinked resource; a deleted service, whose folder roll apps' purge
   deletes so) asks for `retire_now` (an op's
-  field, `?retire_now=true` on a key's or a folder's `DELETE`, `Secrets::delete_folder_as_maker`'s
-  argument): with the delete's own permission, every credential the key held ends now, the
+  field, `?retire_now=true` on a key's or a folder's `DELETE`, the argument of
+  `Secrets::delete_folder_as_maker` and of `Secrets::delete_keys_as_maker`, which takes only the named
+  keys out of a folder as their stored maker may now, as roll apps does with a moved service's
+  link keys): with the delete's own permission, every credential the key held ends now, the
   current one and a previous version's still in its grace, each once no remaining key holds it
   (a pair's other key, a key of the same folder: a folder's delete takes them all). They're
   revoked after the change commits (a failed revoke is the sweeper's, at once), and a
