@@ -779,6 +779,9 @@ impl Secrets {
     }
 
     pub fn review_request(&self, project: &str, slug: &str, id: &str, v: Verdict, caller: &Caller) -> Result<Request> {
+        // A review decides for others: a person's own signed-in call (or the operator's), never a
+        // token nor a call through roll MCP, here as at the gate, whatever path calls it.
+        self.needs_session(caller, project, slug, "reviewing a change request")?;
         let mut st = self.standing_for(project, slug, caller)?;
         // Reviews from before `person` are read as their reviewer's person now, and stored so.
         // Nothing is told from this read: the write below decides.
@@ -934,6 +937,7 @@ impl Secrets {
             "approved" | "open" => return Err(Error::Conflict("approval_required", format!("{id} doesn't have the approvals what it changes needs ({} so far)", approvals(&gates, &from_json::<Vec<Review>>(&r.reviews), r.author(&st), &st)))),
             s => return Err(Error::Conflict("conflict", format!("{id} is {s}"))),
         }
+        self.author_still_may(project, slug, &r)?;
         if r.action.as_deref() == Some(DELETE_ENVIRONMENT) {
             return self.apply_env_delete(project, slug, r, bypass.then(|| without(id)), &st, caller);
         }
@@ -1012,6 +1016,33 @@ impl Secrets {
         self.settle(&prepared);
         self.revoke_retired_now(project, slug, &prepared.items);
         self.request(project, slug, id, caller)
+    }
+
+    /// Whether whoever opened `r` may still make each change it carries, as they are now (their
+    /// person, a person's token standing for them even once it ends: `registration_reaches`): the
+    /// approvers vouched for a change from someone on the team. One who left, was narrowed or
+    /// demoted, or whose token (with no person) was revoked: 409 `stale`, and the request is marked
+    /// so, whatever its approvals or a bypass. What roll itself opened (a leak's rotation) stands.
+    fn author_still_may(&self, project: &str, slug: &str, r: &RequestRow) -> Result<()> {
+        if r.action.as_deref() == Some(ROTATE) {
+            return Ok(());
+        }
+        let delete = r.action.as_deref() == Some(DELETE_ENVIRONMENT);
+        let ops: Vec<StoredOp> = if delete { vec![] } else { serde_json::from_slice(&r.ops).map_err(|_| Error::Internal("a request's operations aren't JSON".into()))? };
+        let mut needs: Vec<(Action, Scope<'_>)> = ops.iter().flat_map(|o| std::iter::once(o.path.as_str()).chain(o.moved_from.as_deref()).map(move |p| (Action::Write, Scope::at(project, slug, p).key(&o.key)))).collect();
+        if delete {
+            needs.push((Action::Delete, Scope::env(project, slug)));
+        }
+        if needs.is_empty() {
+            return Ok(());
+        }
+        let author = r.person.as_deref().unwrap_or(&r.by);
+        if self.registration_reaches(author, &needs)? {
+            return Ok(());
+        }
+        let id = &r.id;
+        self.db.write(|c| c.execute("UPDATE requests SET state = 'stale' WHERE id = ? AND state = ?", [id.as_str(), r.state.as_str()]))?;
+        Err(Error::Conflict("stale", format!("{author}, who opened {id}, may no longer make the changes it carries in {slug} (they left the project, or their role there was narrowed): it isn't applied on their word; someone who may opens a new request")))
     }
 
     /// With a `bypass` list on the environment's protection, only those on it apply without
@@ -1368,7 +1399,7 @@ impl Secrets {
     }
 
     /// Group `g`'s members now (a `group:` approver), at most 5,000; none when it's gone.
-    fn group_members_now(&self, g: &str) -> std::collections::HashSet<String> {
+    pub(crate) fn group_members_now(&self, g: &str) -> std::collections::HashSet<String> {
         let mut out = std::collections::HashSet::new();
         let mut after = String::new();
         for _ in 0..10 {

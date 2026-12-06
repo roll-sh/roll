@@ -293,12 +293,13 @@ After the write, it acts on what the person made:
 | syncs they made | stop pushing what they no longer reveal | each push runs as them, as they are then (`person_caller`) |
 | references bound to them (#407's `bind_ref`, `resolve_as`) | stop resolving | the maker no longer reaches; health reports `maker_gone` on each, so an admin rebinds |
 | dynamic leases they hold, one-time shares they made | revoked and ended | `Secrets::member_changed(project, user)` on the event, outside the workspace write |
-| folders they shared with other projects | stop being shared once they may no longer manage the project | the same hook |
+| folders they shared with other projects | stop being shared once they may no longer manage the project, on their standing role | the same hook; `dead_exports` asks `maker_stands` on every read |
 | backups, gateways, ACME bindings, sinks, notify URLs, rotators, outside databases and directories they set up | stop | `maker_reaches(by, [admin on the project])` on every use |
 | keys they bound to hosts, placeholders made for their consumers | stop swapping (a read still gets a placeholder, never the value) | each swap asks again: the binding's `set_by` may still `admin` its folder, a placeholder's maker may still `reveal` there |
 | their pending invites | revoked, or those their new role no longer gives | in the same write |
 | their personal overrides | stay (only they read them) | not v1 |
 | approvals they gave on open change requests | no longer count | gates are checked as they are when applied |
+| change requests they opened, approved or not | refused when applied (409 `stale`), and marked stale | `apply_request` asks again whether the author may still make each change, as they are then |
 
 **Adopt.** An admin can adopt an identity, sync or bound reference that a former member made:
 `POST …/identities/{id}/adopt` and its siblings. The admin becomes its maker, within their own

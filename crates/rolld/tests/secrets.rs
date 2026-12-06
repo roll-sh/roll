@@ -1162,8 +1162,13 @@ async fn linking_a_resource_asks_the_writer_about_it_and_their_link_lapses_with_
     assert!(a.status().is_success(), "{}", a.text().await.unwrap());
     let values = format!("/v1/secrets/projects/{}/environments/development/values?path=/", p.id);
     assert_eq!(r.get(&values).await["values"]["REDIS_URL"].as_str(), Some(url.as_str()));
+    let digest = format!("/v1/secrets/projects/{}/environments/development/digest?path=/", p.id);
+    let before = r.get(&digest).await["digest"].clone();
 
     r.call(reqwest::Method::DELETE, &format!("/v1/access/tokens/{grant}"), None).await;
+    // Its digest moves with it (72nd review's leftover), so `roll run --watch` and syncs see it.
+    let after = r.get(&digest).await["digest"].clone();
+    assert!(before.is_string() && after != before, "{before} {after}");
     let v = r.get(&values).await;
     let problem = v["problems"].as_array().into_iter().flatten().find(|p| p["key"] == "REDIS_URL").map(|p| p["problem"].to_string()).unwrap_or_default();
     assert!(v["values"]["REDIS_URL"].as_str() == Some("") && problem.contains("may no longer reach") && !v.to_string().contains(&url), "{v}");
