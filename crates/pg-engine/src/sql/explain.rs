@@ -2292,6 +2292,39 @@ pub(crate) fn subquery_grouped_outputs(input: &Plan, ncols: usize) -> Option<Vec
     Some(map.iter().map(|m| matches!((unique, m), (Some(u), Some(i)) if u == *i)).collect())
 }
 
+/// A subquery level's windows (under its projections, sort, LIMIT, DISTINCT and filters)
+/// have a PARTITION BY or ORDER BY key that the projection right over them doesn't return:
+/// a resjunk column of the subquery's target list, which its scan's lacks
+/// (trivial_subqueryscan's lengths differ, and trivial_pathtarget's).
+fn window_junk(input: &Plan) -> bool {
+    let mut over: Option<&Vec<Expr>> = None;
+    let mut p = input;
+    loop {
+        match p {
+            Plan::Project { input, exprs } => {
+                over = Some(exprs);
+                p = input;
+            }
+            Plan::Sort { input, .. }
+            | Plan::Limit { input, .. }
+            | Plan::Distinct { input, .. }
+            | Plan::Filter { input, .. }
+            | Plan::Context { input, .. } => p = input,
+            Plan::Window { calls, .. } => {
+                return calls.iter().any(|c| {
+                    c.partition_by.iter().chain(c.order_by.iter().map(|k| &k.expr)).any(|e| {
+                        !super::binder::optimize::pseudo_constant(e)
+                            && !over.is_some_and(|exprs| {
+                                exprs.iter().any(|x| x.same_as(e) || matches!((x, e), (Expr::Col(a, _), Expr::Col(b, _)) if a == b))
+                            })
+                    })
+                });
+            }
+            _ => return false,
+        }
+    }
+}
+
 fn barrier_junk(input: &Plan, sorted: Option<usize>) -> Option<(&Arc<Plan>, &Vec<Expr>)> {
     match input {
         Plan::Project { input: pin, exprs }
@@ -2385,7 +2418,8 @@ fn shown_subqueries(root: &Plan, needed: &HashMap<usize, Vec<bool>>) -> HashMap<
                 };
                 // (Its plan's row marks are resjunk entries of its target list, which the
                 // scan's (physical or not) lacks: trivial_subqueryscan's lengths differ.)
-                if (demand && (barrier_junk(input, *sorted).is_some() || partial)) || locked {
+                // (And its windows' keys that its select list lacks.)
+                if (demand && (barrier_junk(input, *sorted).is_some() || window_junk(input) || partial)) || locked {
                     out.insert(addr(p), true);
                 }
                 match barrier_junk(input, *sorted) {
@@ -6167,7 +6201,7 @@ impl Builder<'_, '_> {
                     // a window function nothing reads, `paths::unused`). Not modelled: a
                     // plain column left unread, and columns all read in another order than
                     // the subquery's, are charged by PostgreSQL too.)
-                    let unread = self.needed.get(&key).is_some_and(|m| {
+                    let unread = window_junk(input) || self.needed.get(&key).is_some_and(|m| {
                         !m.is_empty()
                             && (m.iter().all(|x| !x)
                                 || matches!(&**input, Plan::Project { exprs, .. }
@@ -6759,8 +6793,12 @@ impl Builder<'_, '_> {
                 let saved = std::mem::replace(&mut self.sub_alias, subquery_of(input));
                 // (A clause on a monotonic window function: the WindowAgg's run condition.)
                 let out = if let Some(rest) = self.run_conditions(input, pred, &mut c) {
+                    // (A subquery planned apart: its Subquery Scan checks what is left; with
+                    // nothing left, a scan the filter alone kept is trivial after all.)
+                    let apart = matches!(&**input, Plan::Barrier { secure: false, .. });
                     match rest {
-                        Some(r) => self.fold_filter(c, &r, key, false),
+                        Some(r) => self.fold_filter(c, &r, key, apart),
+                        None if apart => self.unfiltered_scan(input, c),
                         // (Every clause a run condition: the subquery's scan stays when it
                         // projects.)
                         // (Under a node that takes the scan's physical target list it is
@@ -13686,6 +13724,12 @@ impl Builder<'_, '_> {
     }
 
     fn run_conditions(&mut self, input: &Arc<Plan>, pred: &Expr, c: &mut Built) -> Option<Option<Expr>> {
+        // (Through a subquery planned apart, to its level's windows: find_window_run_conditions
+        // works on the subquery's own target list. Its Subquery Scan may be over them.)
+        let (input, apart) = match &**input {
+            Plan::Barrier { input: level, secure: false, .. } => (level, true),
+            _ => (input, false),
+        };
         // (Over the windows' projection, or the windows themselves when it is theirs.)
         let ident: Vec<Expr>;
         let (win_in, calls, exprs) = match &**input {
@@ -13700,9 +13744,13 @@ impl Builder<'_, '_> {
             }
             _ => return None,
         };
-        if c.node.node_type != "WindowAgg" {
-            return None;
-        }
+        let node: &mut ExNode = match c.node.node_type {
+            "WindowAgg" => &mut c.node,
+            "Subquery Scan" if apart && c.node.children.len() == 1 && c.node.children[0].node_type == "WindowAgg" => {
+                &mut c.node.children[0]
+            }
+            _ => return None,
+        };
         let iw = super::binder::plan_width(win_in);
         let mut parts = Vec::new();
         conjuncts(pred, &mut parts);
@@ -13743,9 +13791,9 @@ impl Builder<'_, '_> {
                 };
                 let at_top = found
                     .as_ref()
-                    .is_some_and(|f| c.node.win_calls.iter().any(|(ci, _)| *ci == f.0));
+                    .is_some_and(|f| node.win_calls.iter().any(|(ci, _)| *ci == f.0));
                 let shown_at = |k: usize| -> Option<String> {
-                    let mut n = &c.node;
+                    let mut n: &ExNode = &*node;
                     loop {
                         if let Some((_, s)) = n.win_calls.iter().find(|(ci, _)| *ci == k) {
                             return Some(s.clone());
@@ -13871,10 +13919,10 @@ impl Builder<'_, '_> {
                 .map_or(n.details.len(), |p| p + 1);
             n.details.insert(pos, Detail::Text("Run Condition", text));
         }
-        add_run_condition(&mut c.node, conds);
+        add_run_condition(node, conds);
         // (Each lower WindowAgg: its own calls' conditions.)
         {
-            let mut n = &mut c.node;
+            let mut n: &mut ExNode = &mut *node;
             loop {
                 if !matches!(n.node_type, "WindowAgg" | "Sort" | "Incremental Sort") || n.children.len() != 1 {
                     break;
@@ -13891,24 +13939,42 @@ impl Builder<'_, '_> {
             }
         }
         if !top_filter.is_empty() {
-            let pos = c
-                .node
+            let pos = node
                 .details
                 .iter()
                 .rposition(|d| matches!(d, Detail::Text("Run Condition" | "Window", _)))
-                .map_or(c.node.details.len(), |p| p + 1);
+                .map_or(node.details.len(), |p| p + 1);
             let text = if top_filter.len() == 1 {
                 top_filter.pop().unwrap()
             } else {
                 and_text(top_filter).unwrap_or_default()
             };
-            c.node.details.insert(pos, Detail::Text("Filter", text));
+            node.details.insert(pos, Detail::Text("Filter", text));
         }
         Some(match rest.len() {
             0 => None,
             1 => rest.pop(),
             _ => Some(Expr::And(rest)),
         })
+    }
+
+    /// `c`, the scan of the subquery planned apart `barrier` under a filter whose clauses all
+    /// became run conditions of its windows: without its Subquery Scan when only the filter
+    /// kept that (`shown_subqueries`: no resjunk column, no column left unread under a node
+    /// that wants an exact target list).
+    fn unfiltered_scan(&self, barrier: &Arc<Plan>, mut c: Built) -> Built {
+        let Plan::Barrier { input, sorted, cols, .. } = &**barrier else { return c };
+        let demand = self.shown.get(&addr(barrier)).copied().unwrap_or(false);
+        let partial = self.needed.get(&addr(barrier)).is_some_and(|m| m.iter().take(cols.len()).any(|x| !x));
+        let kept = demand && (barrier_junk(input, *sorted).is_some() || window_junk(input) || partial);
+        if !kept && c.node.node_type == "Subquery Scan" && c.node.children.len() == 1 {
+            let scan = std::mem::take(&mut c.node);
+            let relationship = scan.relationship;
+            let mut level = scan.children.into_iter().next().expect("checked");
+            level.relationship = relationship;
+            c.node = level;
+        }
+        c
     }
 
     /// Whether `e` reads a value of a LATERAL join of the current query level (a Var of

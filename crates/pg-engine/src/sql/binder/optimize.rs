@@ -1176,6 +1176,13 @@ fn add_filter_as(cat: &Catalog, plan: Plan, pred: Expr, index: bool) -> Plan {
                     *u |= x;
                 }
             }
+            // (Nor does a level with window functions on anything but the columns every
+            // window partitions by.)
+            if !secure && let Some(w) = window_unsafe(&input) {
+                for (u, x) in unsafe_out.iter_mut().zip(w) {
+                    *u |= x;
+                }
+            }
             // (qual_is_pushdown_safe: an operator of another btree family than the
             // grouping's equality — record_image_ops, text_pattern_ops — can tell apart
             // rows the subquery's DISTINCT or GROUP BY merged.)
@@ -1353,6 +1360,19 @@ fn push_into_level(cat: &Catalog, plan: Plan, parts: Vec<Expr>) -> Plan {
             match and_all(above) {
                 Some(p) => add_filter(cat, agg, p),
                 None => agg,
+            }
+        }
+        // (Below the windows: the clauses read columns every window partitions by, of the
+        // windows' input.)
+        Plan::Window { input, calls } => {
+            let iw = width(&input);
+            let (below, above): (Vec<Expr>, Vec<Expr>) = parts.into_iter().partition(|p| p.columns().iter().all(|&c| c < iw));
+            let i = Arc::try_unwrap(input).unwrap_or_else(|a| (*a).clone());
+            let input = if below.is_empty() { i } else { add_filter(cat, i, Expr::And(below)) };
+            let w = Plan::Window { input: Arc::new(input), calls };
+            match and_all(above) {
+                Some(p) => add_filter(cat, w, p),
+                None => w,
             }
         }
         plan => add_filter(cat, plan, Expr::And(parts)),
@@ -1620,6 +1640,48 @@ pub(crate) fn unsafe_outputs(p: &Plan) -> Vec<bool> {
             groups.iter().map(|g| bad(g, &below)).chain(aggs.iter().map(|_| false)).collect()
         }
         p => vec![false; width(p)],
+    }
+}
+
+/// A subquery level with window functions (under its projection, sort, DISTINCT and
+/// filters): per output column, whether a clause reading it can't go into the level
+/// (check_output_expressions: a window function's value, and any column that isn't a
+/// PARTITION BY key of every window, targetIsInAllPartitionLists). None: no windows.
+pub(crate) fn window_unsafe(p: &Plan) -> Option<Vec<bool>> {
+    match p {
+        Plan::Project { input, exprs } => {
+            let below = window_unsafe(input)?;
+            Some(
+                exprs
+                    .iter()
+                    .map(|e| match e {
+                        Expr::Col(j, _) => below.get(*j).copied().unwrap_or(true),
+                        e => !e.columns().is_empty(),
+                    })
+                    .collect(),
+            )
+        }
+        Plan::Sort { input, .. }
+        | Plan::Filter { input, .. }
+        | Plan::Distinct { input, .. }
+        | Plan::Limit { input, .. }
+        | Plan::Context { input, .. } => window_unsafe(input),
+        Plan::Window { input, calls } => {
+            let key = |e: &Expr, j: usize| {
+                let mut e = e;
+                while let Expr::Relabel(x, _) | Expr::Collate(x, ..) = e {
+                    e = x;
+                }
+                matches!(e, Expr::Col(k, _) if *k == j)
+            };
+            Some(
+                (0..width(input))
+                    .map(|j| !calls.iter().all(|w| w.partition_by.iter().any(|e| key(e, j))))
+                    .chain(calls.iter().map(|_| true))
+                    .collect(),
+            )
+        }
+        _ => None,
     }
 }
 
