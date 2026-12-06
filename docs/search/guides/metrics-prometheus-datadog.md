@@ -165,7 +165,10 @@ curl -X PUT https://api.roll.sh/v1/search/clusters/srch_…/export \
   them back: `GET …/export` shows their names only, and the URL without its query. Leave
   `headers` out when you change something else on the same collector and the ones it has stay.
   Moving the export to another collector (another scheme, host or port) needs that collector's
-  headers in the same call (`{}` for none): a key is only ever sent where it was given for.
+  headers in the same call (`{}` for none): a key is only ever sent where it was given for. A
+  new path on the same host keeps them, which suits collectors that tell tenants apart by host
+  or key. Behind a gateway that tells tenants apart by path, give the headers again whenever you
+  change the path.
 - **Streams** (`streams`) are `metrics`, `slowlog` and `audit`, all three by default. A stream
   you turn on starts from that moment.
 
@@ -204,13 +207,17 @@ once. A batch that can't be put together (an audit object that won't read) is he
 and its stream says why. A batch the collector took only in part (OTLP's `partialSuccess`) isn't
 sent again, as OTLP asks; `rejected` counts what it dropped.
 
-A batch the collector will never take (a 413 for its size, a 400 for its content) holds its
-stream until the cluster's admin moves it past that batch, which the collector then never gets:
+A batch the collector calls too large (413) is halved and sent again at once, down to a single
+record, and batches grow back to full size as the collector takes them. A batch the collector
+will never take (a 400 for its content, or a single record it still calls too large) holds its
+stream until the cluster's admin moves it past exactly that batch, which the collector then
+never gets (whatever came in after it is sent as usual):
 
 ```sh
 curl -X POST https://api.roll.sh/v1/search/clusters/srch_…/export/streams/slowlog/skip -H "Authorization: Bearer rlt_…"
 ```
 
+The answer, and the cluster's audit log, say how many records were skipped and up to where.
 roll never skips a batch on its own.
 
 The export keeps its place in each stream in roll's catalog, so a restart or a move of the cluster
@@ -225,13 +232,16 @@ two minutes later, so a collector may see a batch twice. What the export can mis
   the export's place;
 - a stream turned off and on again starts from then.
 
-A pass gives each cluster at most 45 seconds, so a slow collector only delays its own cluster.
+A pass gives each cluster about 45 seconds (plus the send under way when they run out), so a
+slow collector only delays its own cluster, and the stream that goes first changes every minute,
+so one stream's backlog doesn't hold the others back.
 A cluster that isn't awake has its audit log looked at every 10 minutes.
 
 A sleeping cluster isn't woken to export: what it wrote before it slept goes, from the catalog and
 object storage, and nothing new comes until it wakes. If the person or token that set the export
-can no longer administer the cluster, the export pauses (`status: paused`, saying why) until they
-can again; the operator's never pauses.
+can no longer administer the cluster, the export pauses (`status: paused`, and `paused` says why)
+until they can again; each stream keeps what it holds meanwhile, a batch held for a skip too.
+The operator's never pauses.
 
 ### OpenTelemetry Collector
 

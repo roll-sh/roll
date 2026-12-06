@@ -45,15 +45,19 @@
 //!   short, with the headers' values taken out of the whole text first), and so does a batch
 //!   that can't be built (an audit object that won't read). A batch the collector took only in
 //!   part (`partialSuccess`) is never sent again (OTLP's rule): the stream shows how many records
-//!   it rejected. A batch the collector will never take (a 413, a 400) is the cluster admin's to
-//!   skip ([`Control::skip_export`]), as an audit sink's is the operator's; roll never skips one
-//!   on its own.
-//! - **One cluster gets at most [`CLUSTER_BUDGET`]** of a pass: a collector that's slow to answer
-//!   only delays its own cluster's streams to the next pass.
+//!   it rejected. A batch a collector calls too large (413) is halved and sent again at once,
+//!   down to one record, and the size grows back as batches are taken. A batch the collector
+//!   will never take (a 400, a 413 of one record) is the cluster admin's to skip
+//!   ([`Control::skip_export`]), as an audit sink's is the operator's: the skip moves exactly past
+//!   the batch that was refused (where it ended is kept when it's refused), and an audit object
+//!   that won't read goes whole, unread. roll never skips one on its own.
+//! - **One cluster gets at most [`CLUSTER_BUDGET`]** of a pass (and one send over): a collector
+//!   that's slow to answer only delays its own cluster's streams to the next pass, and the stream
+//!   that goes first turns each minute, so one stream's backlog can't take every pass.
 //! - **Whoever set it** must still administer the cluster when it sends (setting it takes admin;
 //!   asked on every pass through [`Control::set_export_makers`]' hook, roll-access's answer now):
-//!   a person demoted or removed, or a revoked token, pauses it (each stream says so) until they
-//!   have it back. The operator's never pauses.
+//!   a person demoted or removed, or a revoked token, pauses it (the export says so; each stream
+//!   keeps what it holds) until they have it back. The operator's never pauses.
 
 use crate::control::{Control, ControlError, Result};
 use crate::store::SearchCluster;
@@ -148,8 +152,10 @@ pub struct NewExport {
     /// The collector's base URL (`…/v1/metrics` and `…/v1/logs` are added).
     pub url: String,
     /// The collector's headers (`Authorization`, `DD-API-KEY`…): sealed, never answered. Absent
-    /// on a change to the same collector (scheme, host and port): the ones it has stay; a change
-    /// to another collector must give them (`{}` for none), so a key is never sent elsewhere.
+    /// on a change to the same collector (scheme, host and port): the ones it has stay, a new
+    /// path included (a gateway that tells tenants apart by path needs them given again); a
+    /// change to another collector must give them (`{}` for none), so a key is never sent to
+    /// another host.
     pub headers: Option<BTreeMap<String, String>>,
     /// Which streams (default all three).
     pub streams: Option<Vec<String>>,
@@ -167,9 +173,12 @@ struct Row {
     updated_at: i64,
     test_asked: Option<i64>,
     test: Option<Value>,
+    /// Why it's paused (its maker may no longer administer the cluster); each stream keeps its
+    /// own state meanwhile.
+    paused: Option<String>,
 }
 
-const COLS: &str = "cluster_id, url, headers, header_names, streams, made_by, created_at, updated_at, test_asked, test";
+const COLS: &str = "cluster_id, url, headers, header_names, streams, made_by, created_at, updated_at, test_asked, test, paused";
 
 fn row(r: &code_sql::Row<'_>) -> code_sql::Result<Row> {
     let names: String = r.get(3)?;
@@ -186,6 +195,7 @@ fn row(r: &code_sql::Row<'_>) -> code_sql::Result<Row> {
         updated_at: r.get(7)?,
         test_asked: r.get(8)?,
         test: test.and_then(|t| serde_json::from_str(&t).ok()),
+        paused: r.get(10)?,
     })
 }
 
@@ -202,9 +212,16 @@ struct StreamRow {
     records: i64,
     bytes: i64,
     rejected: i64,
+    /// Where the batch the collector refused ends, and its records: what an admin's skip moves
+    /// past, exactly (`None` when no refused batch is held).
+    held_cursor: Option<String>,
+    held_records: Option<i64>,
+    /// Records a batch holds at most, after a collector refused a bigger one as too large (413);
+    /// `None`: the full size.
+    batch_limit: Option<i64>,
 }
 
-const STREAM_COLS: &str = "signal, cursor, state, error, error_at, delivered_at, failures, retry_at, records, bytes, rejected";
+const STREAM_COLS: &str = "signal, cursor, state, error, error_at, delivered_at, failures, retry_at, records, bytes, rejected, held_cursor, held_records, batch_limit";
 
 fn stream_row(r: &code_sql::Row<'_>) -> code_sql::Result<Option<StreamRow>> {
     let name: String = r.get(0)?;
@@ -221,6 +238,9 @@ fn stream_row(r: &code_sql::Row<'_>) -> code_sql::Result<Option<StreamRow>> {
         records: r.get(8)?,
         bytes: r.get(9)?,
         rejected: r.get(10)?,
+        held_cursor: r.get(11)?,
+        held_records: r.get(12)?,
+        batch_limit: r.get(13)?,
     }))
 }
 
@@ -274,6 +294,8 @@ struct Batch {
     cursor: String,
     /// More may be waiting (the batch was full).
     full: bool,
+    /// What it spans in its source (minutes, rows or lines): what a smaller batch is a share of.
+    span: usize,
 }
 
 impl Control {
@@ -290,14 +312,16 @@ impl Control {
         let mut status = "ok";
         for s in e.streams.iter().filter_map(|t| streams.iter().find(|r| r.stream == *t)) {
             by.insert(s.stream.name().into(), s.to_value());
-            status = match (status, s.state.as_str()) {
-                ("paused", _) | (_, "paused") => "paused",
-                ("failing", _) | (_, "error") => "failing",
-                (st, _) => st,
-            };
+            if s.state == "error" {
+                status = "failing";
+            }
+        }
+        if e.paused.is_some() {
+            status = "paused";
         }
         Ok(json!({ "export": {
             "status": status,
+            "paused": e.paused,
             "url": shown(&e.url),
             "headers": e.header_names,
             "streams": by,
@@ -495,20 +519,31 @@ impl Control {
         if e.test_asked.is_some() {
             self.send_test(&c, &e, &headers, maker).await;
         }
-        // Paused while its maker may not administer the cluster; going again once they may.
-        let (cid, db_now) = (c.id.clone(), self.store.db().now_ms().unwrap_or(now_ms));
-        let noted = self.store.db().write(move |x| match maker {
-            true => x.execute("UPDATE search_export_streams SET state = 'ok', error = NULL WHERE cluster_id = ?1 AND state = 'paused'", params![cid]),
-            false => x.execute("UPDATE search_export_streams SET state = 'paused', error = ?2, error_at = ?3 WHERE cluster_id = ?1 AND state <> 'paused'", params![cid, MAKER_LOST, db_now]),
-        });
-        if let Err(err) = noted {
-            tracing::warn!(cluster = c.name, error = %err, "recording a search export's maker failed");
+        // Paused while its maker may not administer the cluster, going again once they may: on the
+        // export, written only when it changes, so each stream keeps what it holds.
+        let change = match (maker, &e.paused) {
+            (false, None) => Some(Some(MAKER_LOST)),
+            (true, Some(_)) => Some(None),
+            _ => None,
+        };
+        if let Some(paused) = change {
+            let cid = c.id.clone();
+            if let Err(err) = self.store.db().write(move |x| x.execute("UPDATE search_exports SET paused = ?2 WHERE cluster_id = ?1", params![cid, paused])) {
+                tracing::warn!(cluster = c.name, error = %err, "recording a search export's pause failed");
+            }
         }
         if !maker {
             return;
         }
+        // The stream that goes first turns each minute, so one stream's backlog can't take every
+        // pass's budget.
         let deadline = tokio::time::Instant::now() + CLUSTER_BUDGET;
-        for s in e.streams.iter().copied() {
+        let mut order = e.streams.clone();
+        if !order.is_empty() {
+            let turn = (now_ms.max(0) / 60_000) as usize % order.len();
+            order.rotate_left(turn);
+        }
+        for s in order {
             for _ in 0..ROUNDS {
                 if tokio::time::Instant::now() >= deadline {
                     return;
@@ -560,25 +595,32 @@ impl Control {
         if st.state != "error" {
             return Err(ControlError::Conflict(format!("the {name} stream holds no failed batch")));
         }
-        let now = crate::meter::now_ms();
-        let (next, skipped) = match s {
-            Stream::Metrics => self.metrics_batch(&c, &st.cursor, now).await.map_err(ControlError::Internal)?.map(|b| (b.cursor, Some(b.records))),
-            Stream::Slowlog => self.slowlog_batch(&c, &st.cursor).await.map_err(ControlError::Internal)?.map(|b| (b.cursor, Some(b.records))),
-            Stream::Audit => self.audit_skip(&c, &st.cursor).await.map_err(ControlError::Internal)?.map(|cursor| (cursor, None)),
-        }
-        .ok_or_else(|| ControlError::Conflict(format!("the {name} stream holds no failed batch")))?;
+        // Past exactly the batch the collector refused (what came in since goes as usual); an
+        // audit object that wouldn't read goes whole, unread.
+        let (next, skipped) = match (&st.held_cursor, s) {
+            (Some(held), _) => (held.clone(), st.held_records),
+            (None, Stream::Audit) => match self.audit_skip(&c, &st.cursor).await.map_err(ControlError::Internal)? {
+                Some(cursor) => (cursor, None),
+                None => return Err(ControlError::Conflict(format!("the {name} stream holds no failed batch"))),
+            },
+            (None, _) => return Err(ControlError::Conflict(format!("the {name} stream holds no refused batch (one that couldn't be read from the catalog is tried again on its own)"))),
+        };
         let db_now = self.store.db().now_ms()?;
-        let (cid, old) = (c.id.clone(), st.cursor.clone());
+        let (cid, old, held, to) = (c.id.clone(), st.cursor.clone(), st.held_cursor.clone().unwrap_or_default(), next.clone());
         let moved = self.store.db().write(move |x| {
             x.execute(
-                "UPDATE search_export_streams SET cursor = ?3, state = 'ok', error = NULL, failures = 0, retry_at = 0 WHERE cluster_id = ?1 AND signal = ?2 AND cursor = ?4 AND running_until <= ?5",
-                params![cid, name, next, old, db_now],
+                "UPDATE search_export_streams SET cursor = ?3, state = 'ok', error = NULL, failures = 0, retry_at = 0, held_cursor = NULL, held_records = NULL
+                 WHERE cluster_id = ?1 AND signal = ?2 AND cursor = ?4 AND COALESCE(held_cursor, '') = ?5 AND running_until <= ?6",
+                params![cid, name, to, old, held, db_now],
             )
         })?;
         if moved != 1 {
             return Err(ControlError::Conflict(format!("the {name} stream is sending its batch now: wait for the answer")));
         }
-        Ok(json!({ "stream": name, "skipped": skipped }))
+        // The cluster's audit entry says what the collector never got.
+        let through = skipped_through(s, &next);
+        crate::audit::note("cluster.export.skip", Some(json!({ "stream": name, "skipped": skipped, "through": through })));
+        Ok(json!({ "stream": name, "skipped": skipped, "through": through }))
     }
 
     /// The test record: sent, and how it went recorded on the export.
@@ -596,8 +638,8 @@ impl Control {
             json!({ "at": at, "ok": false, "error": MAKER_LOST })
         } else {
             match self.post(&e.url, Signal::Logs, headers, body, 1, at).await {
-                (Outcome::Taken(_), _) => json!({ "at": at, "ok": true }),
-                (Outcome::Held(why, _), _) => json!({ "at": at, "ok": false, "error": why }),
+                (Outcome::Taken(_), _, _) => json!({ "at": at, "ok": true }),
+                (Outcome::Held(why, _), _, _) => json!({ "at": at, "ok": false, "error": why }),
             }
         };
         let (cid, text) = (c.id.clone(), result.to_string());
@@ -606,23 +648,25 @@ impl Control {
         }
     }
 
-    /// POSTs a batch: what became of it, and its body's size.
-    async fn post(&self, base: &str, signal: Signal, headers: &std::result::Result<Headers, String>, body: Vec<u8>, records: usize, now: i64) -> (Outcome, usize) {
+    /// POSTs a batch: what became of it, its body's size, and whether the collector called it too
+    /// large (413).
+    async fn post(&self, base: &str, signal: Signal, headers: &std::result::Result<Headers, String>, body: Vec<u8>, records: usize, now: i64) -> (Outcome, usize, bool) {
         let h = match headers {
             Ok(h) => h,
-            Err(why) => return (Outcome::Held(why.clone(), None), 0),
+            Err(why) => return (Outcome::Held(why.clone(), None), 0, false),
         };
         let url = roll_otlp::endpoint(base, signal);
         let host = roll_otlp::host(&url);
         // The URL as set was checked; a literal private address is refused again here.
         if let Err(why) = roll_otlp::check_url(&url, self.exports.allow_private, "the collector") {
-            return (Outcome::Held(why, None), 0);
+            return (Outcome::Held(why, None), 0, false);
         }
         let size = body.len();
         let mut pairs = vec![("content-type".to_string(), "application/json".to_string())];
         pairs.extend(h.pairs().iter().cloned());
         let sent = roll_otlp::post(&self.exports.http, &url, &pairs, body).await;
-        (roll_otlp::outcome(sent, Some((signal, records)), &host, now, h), size)
+        let too_large = matches!(&sent, Ok(a) if a.status == 413);
+        (roll_otlp::outcome(sent, Some((signal, records)), &host, now, h), size, too_large)
     }
 
     /// One batch of one stream, if it's due: claimed, sent, recorded. Whether another may wait.
@@ -636,10 +680,12 @@ impl Control {
         .flatten() else {
             return Ok(false);
         };
+        let full_size = if s == Stream::Metrics { METRIC_MINUTES } else { RECORDS };
+        let limit = st.batch_limit.map_or(full_size, |l| (l.max(1) as usize).min(full_size));
         let built = match s {
-            Stream::Metrics => self.metrics_batch(c, &st.cursor, now_ms).await,
-            Stream::Slowlog => self.slowlog_batch(c, &st.cursor).await,
-            Stream::Audit => self.audit_batch(c, &st.cursor, now_ms).await,
+            Stream::Metrics => self.metrics_batch(c, &st.cursor, now_ms, limit).await,
+            Stream::Slowlog => self.slowlog_batch(c, &st.cursor, limit).await,
+            Stream::Audit => self.audit_batch(c, &st.cursor, now_ms, limit).await,
         };
         let b = match built {
             // Nothing new; the audit watermark may still have moved.
@@ -653,7 +699,8 @@ impl Control {
                 tracing::warn!(cluster = c.name, stream = name, "a search export batch couldn't be built: {why}");
                 db.write(move |x| {
                     x.execute(
-                        "UPDATE search_export_streams SET state = 'error', error = ?4, error_at = ?5, failures = failures + 1, retry_at = ?6 WHERE cluster_id = ?1 AND signal = ?2 AND cursor = ?3 AND running_until <= ?5",
+                        "UPDATE search_export_streams SET state = 'error', error = ?4, error_at = ?5, failures = failures + 1, retry_at = ?6, held_cursor = NULL, held_records = NULL
+                         WHERE cluster_id = ?1 AND signal = ?2 AND cursor = ?3 AND running_until <= ?5",
                         params![cid, name, cursor, why, done, retry],
                     )
                 })?;
@@ -668,10 +715,20 @@ impl Control {
         if claimed != 1 {
             return Ok(false);
         }
-        let (outcome, size) = self.post(&e.url, s.signal(), headers, b.body, b.records, db_now).await;
+        // What a batch spans in the source: minutes, rows, or lines (its records may be fewer).
+        let span = b.span;
+        let (outcome, size, too_large) = self.post(&e.url, s.signal(), headers, b.body, b.records, db_now).await;
         let (records, next, full) = (b.records, b.cursor, b.full);
         let done = db.now_ms()?;
         let cid = c.id.clone();
+        // Too large for the collector: half the size, tried again at once, down to one record.
+        if too_large && span > 1 {
+            let half = (span / 2) as i64;
+            db.write(move |x| x.execute("UPDATE search_export_streams SET batch_limit = ?3, running_until = 0 WHERE cluster_id = ?1 AND signal = ?2 AND running_until = ?4", params![cid, name, half, hold]))?;
+            return Ok(true);
+        }
+        // A batch taken lets the size grow back, doubling up to the full size.
+        let grown = (limit < full_size).then(|| (limit * 2).min(full_size) as i64).filter(|l| *l < full_size as i64);
         let wait = |w: Option<i64>| w.unwrap_or_else(|| crate::alerts::wait_ms(self.cfg.alert_retry, st.failures + 1));
         let more = match &outcome {
             Outcome::Taken(partial) => {
@@ -683,19 +740,21 @@ impl Control {
                 db.write(move |x| {
                     x.execute(
                         "UPDATE search_export_streams SET cursor = ?3, state = ?4, error = COALESCE(?5, error), error_at = CASE WHEN ?5 IS NULL THEN error_at ELSE ?6 END, delivered_at = ?6, failures = 0, retry_at = 0, running_until = 0,
-                         records = records + ?7, bytes = bytes + ?8, rejected = rejected + ?9 WHERE cluster_id = ?1 AND signal = ?2 AND running_until = ?10",
-                        params![cid, name, next, state, why, done, records, size, rejected, hold],
+                         records = records + ?7, bytes = bytes + ?8, rejected = rejected + ?9, held_cursor = NULL, held_records = NULL, batch_limit = ?11 WHERE cluster_id = ?1 AND signal = ?2 AND running_until = ?10",
+                        params![cid, name, next, state, why, done, records, size, rejected, hold, grown],
                     )
                 })?;
                 full
             }
             Outcome::Held(why, w) => {
-                let (why, retry) = (why.clone(), done + wait(*w));
+                let (why, retry, held_records) = (why.clone(), done + wait(*w), records as i64);
                 tracing::info!(cluster = c.name, stream = name, host = %roll_otlp::host(&e.url), "a search export batch was held: {why}");
+                // Where the refused batch ends: what an admin's skip moves past.
                 db.write(move |x| {
                     x.execute(
-                        "UPDATE search_export_streams SET state = 'error', error = ?3, error_at = ?4, failures = failures + 1, retry_at = ?5, running_until = 0 WHERE cluster_id = ?1 AND signal = ?2 AND running_until = ?6",
-                        params![cid, name, why, done, retry, hold],
+                        "UPDATE search_export_streams SET state = 'error', error = ?3, error_at = ?4, failures = failures + 1, retry_at = ?5, running_until = 0, held_cursor = ?7, held_records = ?8
+                         WHERE cluster_id = ?1 AND signal = ?2 AND running_until = ?6",
+                        params![cid, name, why, done, retry, hold, next, held_records],
                     )
                 })?;
                 false
@@ -718,34 +777,34 @@ impl Control {
     }
 
     /// The finished minutes after the stream's position, as OTLP metrics.
-    async fn metrics_batch(&self, c: &SearchCluster, cursor: &str, now_ms: i64) -> anyhow::Result<Option<Batch>> {
+    async fn metrics_batch(&self, c: &SearchCluster, cursor: &str, now_ms: i64, limit: usize) -> anyhow::Result<Option<Batch>> {
         let after = serde_json::from_str::<Value>(cursor).ok().and_then(|v| v["minute"].as_i64()).unwrap_or(0);
         let ready = now_ms / 1000 - METRICS_SETTLE_S - 60;
         let minutes: Vec<(i64, Stats)> = self.store.metrics_since(&c.id, 60, after + 60).await?.into_iter().filter(|(at, s)| *at <= ready && !s.is_empty()).collect();
         if minutes.is_empty() {
             return Ok(None);
         }
-        let full = minutes.len() > METRIC_MINUTES;
-        let minutes = &minutes[..minutes.len().min(METRIC_MINUTES)];
+        let full = minutes.len() > limit;
+        let minutes = &minutes[..minutes.len().min(limit)];
         let last = minutes.last().map_or(after, |(at, _)| *at);
         let (body, points) = metrics_body(c, minutes);
         let body = serde_json::to_vec(&body)?;
-        Ok(Some(Batch { body, records: points, cursor: json!({ "minute": last }).to_string(), full }))
+        Ok(Some(Batch { body, records: points, cursor: json!({ "minute": last }).to_string(), full, span: minutes.len() }))
     }
 
     /// The slow log rows after the stream's position.
-    async fn slowlog_batch(&self, c: &SearchCluster, cursor: &str) -> anyhow::Result<Option<Batch>> {
+    async fn slowlog_batch(&self, c: &SearchCluster, cursor: &str, limit: usize) -> anyhow::Result<Option<Batch>> {
         let after = serde_json::from_str::<Value>(cursor).ok().and_then(|v| v["row"].as_i64()).unwrap_or(0);
         let cid = c.id.clone();
         let rows: Vec<(i64, i64, String)> = self.store.db().read(move |x| {
-            x.query("SELECT rowid, at, data FROM search_slowlog WHERE cluster_id = ?1 AND rowid > ?2 ORDER BY rowid LIMIT ?3", params![cid, after, RECORDS as i64 + 1], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            x.query("SELECT rowid, at, data FROM search_slowlog WHERE cluster_id = ?1 AND rowid > ?2 ORDER BY rowid LIMIT ?3", params![cid, after, limit as i64 + 1], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         })?;
         if rows.is_empty() {
             return Ok(None);
         }
         let mut records = Vec::new();
         let (mut bytes, mut last) = (0, after);
-        for (rowid, at, data) in rows.iter().take(RECORDS) {
+        for (rowid, at, data) in rows.iter().take(limit) {
             let r = slowlog_record(*at, data);
             let n = r.to_string().len();
             if !records.is_empty() && bytes + n > BODY_MAX {
@@ -758,12 +817,12 @@ impl Control {
         let full = records.len() < rows.len();
         let n = records.len();
         let body = serde_json::to_vec(&logs_body(c, "roll.search.slowlog", records))?;
-        Ok(Some(Batch { body, records: n, cursor: json!({ "row": last }).to_string(), full }))
+        Ok(Some(Batch { body, records: n, cursor: json!({ "row": last }).to_string(), full, span: n }))
     }
 
     /// The audit entries after the stream's position: the rest of the current object, or the
     /// next one's first lines.
-    async fn audit_batch(&self, c: &SearchCluster, cursor: &str, now_ms: i64) -> anyhow::Result<Option<Batch>> {
+    async fn audit_batch(&self, c: &SearchCluster, cursor: &str, now_ms: i64, limit: usize) -> anyhow::Result<Option<Batch>> {
         let mut cur: AuditCursor = serde_json::from_str(cursor).unwrap_or_default();
         // A cluster that isn't loaded here writes few objects: listed in at most one pass every
         // AUDIT_IDLE_LIST_MS (each round of that pass lists), unless an object is half sent.
@@ -807,7 +866,7 @@ impl Control {
         let lines: Vec<&[u8]> = raw.split(|b| *b == b'\n').filter(|l| !l.is_empty()).collect();
         let mut records = Vec::new();
         let (mut bytes, mut taken) = (0, skip);
-        for line in lines.iter().skip(skip).take(RECORDS) {
+        for line in lines.iter().skip(skip).take(limit) {
             let r = audit_record(line);
             let n = r.as_ref().map_or(0, |r| r.to_string().len());
             if !records.is_empty() && bytes + n > BODY_MAX {
@@ -825,7 +884,22 @@ impl Control {
         }
         let n = records.len();
         let body = serde_json::to_vec(&logs_body(c, "roll.search.audit", records))?;
-        Ok(Some(Batch { body, records: n, cursor: serde_json::to_string(&cur)?, full: true }))
+        Ok(Some(Batch { body, records: n, cursor: serde_json::to_string(&cur)?, full: true, span: taken - skip }))
+    }
+}
+
+/// Where a skip moved a stream to, as its audit entry says it: the minute, the slow log row, or
+/// the audit object (and line, when it stopped inside one).
+fn skipped_through(s: Stream, cursor: &str) -> Value {
+    let v: Value = serde_json::from_str(cursor).unwrap_or(Value::Null);
+    match s {
+        Stream::Metrics => json!({ "minute": v["minute"] }),
+        Stream::Slowlog => json!({ "row": v["row"] }),
+        Stream::Audit => match serde_json::from_value::<AuditCursor>(v).ok() {
+            Some(AuditCursor { current: Some((key, line)), .. }) => json!({ "object": key, "line": line }),
+            Some(c) => json!({ "object": c.sent.last().map(|(k, _)| k.clone()) }),
+            None => Value::Null,
+        },
     }
 }
 

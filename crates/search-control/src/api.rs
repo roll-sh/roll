@@ -1892,7 +1892,10 @@ async fn export(State(c): State<AppState>, Path(id): Path<String>) -> ApiResult<
 }
 
 /// Sets the export (the gate asks admin: it sends the cluster's slow log and audit out of roll).
-/// Whoever sets it must still read the cluster when it sends.
+/// Whoever sets it must still administer the cluster when it sends. Without `headers`, the ones
+/// it has stay only on the same collector (scheme, host, port; a new path keeps them, so a
+/// gateway that tells tenants apart by path needs them given again); another collector needs its
+/// own.
 async fn set_export(State(c): State<AppState>, caller: Caller, Path(id): Path<String>, ext: Extensions, Json(b): Json<crate::exports::NewExport>) -> ApiResult<Value> {
     let person = caller.user().or_else(|| ext.get::<roll_auth::SignedIn>().map(|s| s.user.as_str()));
     let made_by = match (person, ext.get::<roll_auth::Grant>()) {

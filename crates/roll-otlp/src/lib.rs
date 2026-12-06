@@ -119,15 +119,27 @@ impl Headers {
     }
 
     /// `text` with every header value of at least 4 characters taken out, as sent and with its
-    /// whitespace runs made single spaces, and a credential echoed without its scheme
-    /// (`Bearer …`'s token): a collector may echo what it was sent. Run on a collector's whole
-    /// text, before anything cuts it ([`outcome`] does), so no part of a value is left.
+    /// whitespace runs made single spaces, a credential echoed without its scheme (`Bearer …`'s
+    /// token), and a `Basic` credential decoded (`user:secret`, and the secret alone): a collector
+    /// may echo what it was sent. Run on a collector's whole text, before anything cuts it
+    /// ([`outcome`] does), so no part of a value is left.
     pub fn redact(&self, text: &str) -> String {
+        use base64::Engine as _;
         let mut out = text.to_string();
         for (_, v) in &self.0 {
             let single = v.split_whitespace().collect::<Vec<_>>().join(" ");
-            let mut forms = vec![v.as_str(), single.as_str()];
-            forms.extend(v.split_once(' ').map(|(_, rest)| rest.trim()));
+            let rest = v.split_once(' ').map(|(_, rest)| rest.trim());
+            let decoded = v
+                .split_once(' ')
+                .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("basic"))
+                .and_then(|(_, b64)| base64::engine::general_purpose::STANDARD.decode(b64.trim()).ok())
+                .and_then(|d| String::from_utf8(d).ok())
+                .unwrap_or_default();
+            let mut forms = vec![v.as_str(), single.as_str(), decoded.as_str()];
+            forms.extend(rest);
+            forms.extend(decoded.split_once(':').map(|(_, secret)| secret));
+            // Longest first, so a form inside another doesn't leave the rest of the longer one.
+            forms.sort_by_key(|f| std::cmp::Reverse(f.len()));
             for f in forms.into_iter().filter(|f| f.len() >= 4) {
                 out = out.replace(f, "[redacted]");
             }
@@ -369,6 +381,10 @@ mod tests {
             let Outcome::Held(why, _) = outcome(Ok(Answered { status: 401, retry_after: None, body: body.into_bytes() }), Some((Signal::Logs, 1)), "c.example", 0, &h) else { panic!("held") };
             assert!(!why.contains("eyJA") && !why.contains("words-secret") && why.contains("[redacted]"), "a key's part is shown: {why}");
         }
+        // A `Basic` key echoed decoded.
+        let basic = Headers::check(&given(&[("authorization", "Basic aW5zdGFuY2UtNDI6Z2xjX3NlY3JldC10b2tlbg==")])).unwrap();
+        let Outcome::Held(why, _) = outcome(Ok(Answered { status: 401, retry_after: None, body: b"bad user instance-42:glc_secret-token or glc_secret-token".to_vec() }), Some((Signal::Logs, 1)), "c.example", 0, &basic) else { panic!("held") };
+        assert!(!why.contains("glc_secret") && !why.contains("instance-42:"), "{why}");
         let partial = format!(r#"{{"partialSuccess":{{"rejectedLogRecords":1,"errorMessage":"{}{key}"}}}}"#, "x".repeat(190));
         let Outcome::Taken(Some((1, why))) = outcome(Ok(Answered { status: 200, retry_after: None, body: partial.into_bytes() }), Some((Signal::Logs, 2)), "c.example", 0, &h) else { panic!("taken in part") };
         assert!(!why.contains("eyJ") && !why.contains("Bearer"), "{why}");

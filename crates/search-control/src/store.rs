@@ -836,6 +836,12 @@ impl Store {
         db.ensure_schema(
             "CREATE TABLE IF NOT EXISTS search_export_streams (cluster_id TEXT NOT NULL, signal TEXT NOT NULL, cursor TEXT NOT NULL, state TEXT NOT NULL, error TEXT, error_at INTEGER, delivered_at INTEGER, failures INTEGER NOT NULL, retry_at INTEGER NOT NULL, running_until INTEGER NOT NULL, records INTEGER NOT NULL, bytes INTEGER NOT NULL, rejected INTEGER NOT NULL, PRIMARY KEY (cluster_id, signal))",
         )?;
+        // Why an export is paused; where a stream's refused batch ends (what a skip moves past)
+        // and its records; the smaller batch size after a collector's 413.
+        db.add_column("search_exports", "paused", "TEXT")?;
+        db.add_column("search_export_streams", "held_cursor", "TEXT")?;
+        db.add_column("search_export_streams", "held_records", "INTEGER")?;
+        db.add_column("search_export_streams", "batch_limit", "INTEGER")?;
         // Browser keys' usage, in the metrics' rings (`record_browser_usage`).
         db.ensure_schema(
             "CREATE TABLE IF NOT EXISTS search_browser_usage (cluster_id TEXT NOT NULL, key_id TEXT NOT NULL, res INTEGER NOT NULL, slot INTEGER NOT NULL, at INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY (cluster_id, key_id, res, slot))",

@@ -1446,8 +1446,9 @@ search and indexing slow logs, in the dashboard's Performance tab and through
   stream was off. Delivery runs on the cluster's owner after each metering pass, in a worker the
   pass doesn't await, at most 45 s per cluster a pass; it reads the catalog and object storage
   only, so a sleeping cluster stays asleep. A refused batch, or one that can't be built, is held
-  and retried threefold from `alert_retry`, or as a 429's or 503's `Retry-After` asks; only the
-  cluster's admin moves a stream past one (`…/export/streams/{stream}/skip`). An export runs
+  and retried threefold from `alert_retry`, or as a 429's or 503's `Retry-After` asks (a 413
+  halves the batch first, down to one record); only the cluster's admin moves a stream past
+  one, exactly to where the refused batch ended (`…/export/streams/{stream}/skip`). An export runs
   while whoever set it may still administer the cluster (roll-access, asked each pass). URL and header rules and the bounded POST are `roll-otlp`'s,
   shared with roll-access's audit sinks.
 - **On a fleet** the owner records (requests run there), and every node's pass writes to the

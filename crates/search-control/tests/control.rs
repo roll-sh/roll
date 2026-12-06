@@ -988,13 +988,109 @@ async fn a_refused_batch_holds_its_stream_until_an_admin_skips_it() {
     e.control.store.record_slowlog(&id, &[(later_ms() - 600_000, slow_entry("3ms"))]).await.unwrap();
     e.control.deliver_exports_at(later_ms()).await;
     let v = e.get(&path).await;
-    assert_eq!((&v["export"]["status"], &v["export"]["streams"]["slowlog"]["state"]), (&json!("paused"), &json!("paused")), "{v}");
-    assert!(v["export"]["streams"]["slowlog"]["last_error"].as_str().unwrap().contains("administer"), "{v}");
+    assert_eq!((&v["export"]["status"], &v["export"]["streams"]["slowlog"]["state"]), (&json!("paused"), &json!("ok")), "{v}");
+    assert!(v["export"]["paused"].as_str().unwrap().contains("administer"), "{v}");
     assert_eq!(otlp_logs(&seen, "roll.search.slowlog").len(), 1, "nothing sent while paused");
     *admins.lock().unwrap() = true;
     e.control.deliver_exports_at(later_ms()).await;
     assert_eq!(otlp_logs(&seen, "roll.search.slowlog").len(), 2);
     assert_eq!(e.get(&path).await["export"]["status"], "ok");
+}
+
+/// A skip moves past the batch the collector refused, not the bigger one built now from the
+/// same position: entries recorded after the refusal were never sent, so they aren't the admin's
+/// to lose (review r2 of #1972).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_skip_drops_only_the_refused_batch() {
+    use reqwest::Method;
+    let (base, seen, answer) = collector().await;
+    let e = env_with(|c| c.exports_allow_private = true).await;
+    let c = e.post("/v1/search/clusters", json!({ "name": "skipsize" })).await;
+    let id = c["id"].as_str().unwrap().to_string();
+    let path = format!("/v1/search/clusters/{id}/export");
+    assert_eq!(e.call(Method::PUT, &path, Some(json!({ "url": base, "streams": ["slowlog"] }))).await.0, 200);
+    *answer.lock().unwrap() = (413, None, "{\"message\":\"too large\"}".to_string());
+    e.control.store.record_slowlog(&id, &[(later_ms() - 600_000, slow_entry("1ms"))]).await.unwrap();
+    e.control.deliver_exports_at(later_ms()).await;
+    assert_eq!(e.get(&path).await["export"]["streams"]["slowlog"]["state"], "error");
+    // Three more come in while the refused one is held (the next try waits its backoff).
+    for ms in ["2ms", "3ms", "4ms"] {
+        e.control.store.record_slowlog(&id, &[(later_ms() - 600_000, slow_entry(ms))]).await.unwrap();
+    }
+    let (s, v) = e.call(Method::POST, &format!("{path}/streams/slowlog/skip"), None).await;
+    assert_eq!(s, 200, "{v}");
+    *answer.lock().unwrap() = (200, None, "{}".to_string());
+    e.control.deliver_exports_at(later_ms()).await;
+    let sent = otlp_logs(&seen, "roll.search.slowlog");
+    assert_eq!((&v["skipped"], sent.len()), (&json!(1), 3), "the skip dropped entries never sent: {v} then {sent:?}");
+    assert_eq!(sent[0]["body"]["stringValue"], "[logs][0] took 2ms");
+}
+
+/// A stream that held a refused batch, then was paused (its maker lost admin) and resumed,
+/// still shows the held batch and can still be skipped: the pause is the export's (review r2 of
+/// #1972).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pause_keeps_a_held_batch_visible_and_skippable() {
+    use reqwest::Method;
+    let (base, _seen, answer) = collector().await;
+    let e = env_with(|c| c.exports_allow_private = true).await;
+    let admins = Arc::new(std::sync::Mutex::new(true));
+    let may = admins.clone();
+    e.control.set_export_makers(Arc::new(move |_maker: search_control::alerts::Maker<'_>, _cluster: &str| *may.lock().unwrap()));
+    let (s, c) = e.call_as("pat", Method::POST, "/v1/search/clusters", Some(json!({ "name": "pausedheld" }))).await;
+    assert_eq!(s, 200, "{c}");
+    let id = c["id"].as_str().unwrap().to_string();
+    let path = format!("/v1/search/clusters/{id}/export");
+    assert_eq!(e.call_as("pat", Method::PUT, &path, Some(json!({ "url": base, "streams": ["slowlog"] }))).await.0, 200);
+    *answer.lock().unwrap() = (413, None, "{\"message\":\"too large\"}".to_string());
+    e.control.store.record_slowlog(&id, &[(later_ms() - 600_000, slow_entry("1ms"))]).await.unwrap();
+    e.control.deliver_exports_at(later_ms()).await;
+    assert_eq!(e.get(&path).await["export"]["status"], "failing");
+    *admins.lock().unwrap() = false;
+    e.control.deliver_exports_at(later_ms()).await;
+    let v = e.get(&path).await;
+    assert_eq!((&v["export"]["status"], &v["export"]["streams"]["slowlog"]["state"]), (&json!("paused"), &json!("error")), "{v}");
+    *admins.lock().unwrap() = true;
+    e.control.deliver_exports_at(later_ms()).await;
+    let v = e.get(&path).await;
+    let (s, skip) = e.call(Method::POST, &format!("{path}/streams/slowlog/skip"), None).await;
+    assert!(v["export"]["status"] == "failing" && v["export"]["streams"]["slowlog"]["last_error"].as_str().is_some_and(|w| w.contains("413")) && s == 200, "resumed: {v}; skip {s} {skip}");
+}
+
+/// A batch a collector calls too large (413) is halved and sent again at once, down to what it
+/// takes, so every entry arrives once and in order without anyone skipping (review r2 of #1972).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_too_large_for_the_collector_is_halved() {
+    use reqwest::Method;
+    // Takes at most two log records a request.
+    let got: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/otlp", listener.local_addr().unwrap());
+    let keep = got.clone();
+    let router = axum::Router::new().fallback(move |body: String| {
+        let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+        let records: Vec<String> = v.pointer("/resourceLogs/0/scopeLogs/0/logRecords").and_then(Value::as_array).into_iter().flatten().map(|r| r["body"]["stringValue"].as_str().unwrap_or("").to_string()).collect();
+        let status = if records.len() > 2 {
+            axum::http::StatusCode::PAYLOAD_TOO_LARGE
+        } else {
+            keep.lock().unwrap().extend(records);
+            axum::http::StatusCode::OK
+        };
+        async move { status }
+    });
+    tokio::spawn(async move { axum::serve(listener, router).await });
+    let e = env_with(|c| c.exports_allow_private = true).await;
+    let c = e.post("/v1/search/clusters", json!({ "name": "halved" })).await;
+    let id = c["id"].as_str().unwrap().to_string();
+    let path = format!("/v1/search/clusters/{id}/export");
+    assert_eq!(e.call(Method::PUT, &path, Some(json!({ "url": base, "streams": ["slowlog"] }))).await.0, 200);
+    let entries: Vec<(i64, String)> = (1..=5).map(|i| (later_ms() - 600_000, slow_entry(&format!("{i}ms")))).collect();
+    e.control.store.record_slowlog(&id, &entries).await.unwrap();
+    e.control.deliver_exports_at(later_ms()).await;
+    let want: Vec<String> = (1..=5).map(|i| format!("[logs][0] took {i}ms")).collect();
+    assert_eq!(*got.lock().unwrap(), want);
+    let v = e.get(&path).await;
+    assert_eq!((&v["export"]["status"], &v["export"]["streams"]["slowlog"]["records"]), (&json!("ok"), &json!(5)), "{v}");
 }
 
 /// With private addresses refused (every deployment but local development), a collector at one
