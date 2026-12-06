@@ -602,9 +602,11 @@ mod tests {
             "abcdefghij abcdefgh cdefghij abcdefghcdefghij x".to_string(),
             "plain text with no values in it at all".to_string(),
         ];
-        let whole = |t: &str| mask(t, &values).into_bytes();
+        // One matcher for every stream, and each text's whole-text result once: building an
+        // automaton per split is what would make this slow, not the splits.
+        let matcher = Matcher::new(&values).expect("values long enough to mask");
         let streamed = |t: &[u8], cuts: &[usize]| {
-            let mut m = Masker::new(&values);
+            let mut m = Masker::of(Some(matcher.clone()));
             let (mut out, mut at) = (Vec::new(), 0);
             for &c in cuts {
                 out.extend(m.push(&t[at..c]));
@@ -616,19 +618,22 @@ mod tests {
         };
         for t in &texts {
             let b = t.as_bytes();
+            let want = matcher.mask_all(b);
+            assert_eq!(want, mask(t, &values).into_bytes(), "the one masker, whole");
             // Every one and two split points.
             for i in 0..=b.len() {
-                assert_eq!(streamed(b, &[i]), whole(t), "split at {i} of {t}");
+                assert_eq!(streamed(b, &[i]), want, "split at {i} of {t}");
                 for j in i..=b.len() {
-                    assert_eq!(streamed(b, &[i, j]), whole(t), "splits {i}, {j} of {t}");
+                    assert_eq!(streamed(b, &[i, j]), want, "splits {i}, {j} of {t}");
                 }
             }
             // Byte by byte.
             let all: Vec<usize> = (1..b.len()).collect();
-            assert_eq!(streamed(b, &all), whole(t));
+            assert_eq!(streamed(b, &all), want);
         }
         // A long text, a seeded sample of splits.
         let long: String = (0..2000).map(|i| match i % 7 { 0 => "password-123-and-more ", 3 => "abcdefghij ", 5 => b64.as_str(), _ => "filler " }).collect();
+        let want = matcher.mask_all(long.as_bytes());
         let mut seed: u64 = 42;
         for _ in 0..200 {
             let mut cuts = Vec::new();
@@ -640,7 +645,7 @@ mod tests {
                     cuts.push(at);
                 }
             }
-            assert!(streamed(long.as_bytes(), &cuts) == whole(&long));
+            assert!(streamed(long.as_bytes(), &cuts) == want);
         }
     }
 
