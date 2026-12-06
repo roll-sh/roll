@@ -3,7 +3,7 @@
 //! the canvas shows also rewrites the machine's `sandbox` column under a new owner cursor, in the
 //! same transaction, so the `machine` event and the record never disagree.
 
-use super::{Desired, HourlyCost, SandboxRates, Size};
+use super::{Desired, HourlyCost, PlanLimit, SandboxRates, Size, Tier};
 use crate::pricing::{Amount, Markup};
 use crate::agents::store::{self as machines, MachineRow};
 use agent_proto::{SandboxInfo, SandboxStatus, StopReason};
@@ -55,7 +55,17 @@ CREATE TABLE IF NOT EXISTS agent_sandboxes (
     secrets_dropped TEXT,
     -- Which copied variables it last started without, as they don't resolve for secrets_by, and
     -- why (names only); NULL while they all do.
-    secrets_unset TEXT
+    secrets_unset TEXT,
+    -- shared | vm: what its size runs as (NULL: shared, from before tiers).
+    tier TEXT,
+    -- The billing account its machine is in on roll's machines (org_…, usr_…, roll), as last
+    -- made or moved; NULL until then (or from before accounts: the next look moves it).
+    account TEXT,
+    -- The workspace project it was made for (prj_…): its namespace pays while it's there.
+    project TEXT,
+    -- The plan limit that refused its last create, start or move, with its error (JSON:
+    -- {code, limit, account, retry_after}).
+    plan_limit TEXT
 );
 CREATE INDEX IF NOT EXISTS agent_sandboxes_owner ON agent_sandboxes (owner_id, deleted_at);
 CREATE INDEX IF NOT EXISTS agent_sandboxes_machine ON agent_sandboxes (machine_id);
@@ -101,6 +111,12 @@ pub struct SandboxRow {
     pub secrets_from: Option<SecretsFrom>,
     pub secrets_dropped: Option<String>,
     pub secrets_unset: Option<String>,
+    /// The billing account its machine is in (roll's machines), as last made or moved.
+    pub account: Option<String>,
+    /// The workspace project it was made for.
+    pub project: Option<String>,
+    /// The plan limit behind `error`, when it was one.
+    pub plan_limit: Option<PlanLimit>,
 }
 
 /// The roll secrets environment a sandbox's env has values of, and which of its variables they
@@ -117,6 +133,7 @@ impl SandboxRow {
         SandboxInfo {
             backend: self.backend.clone(),
             size: self.size.name.clone(),
+            tier: self.size.tier,
             status: self.status,
             hourly: self.rates.map(|r| r.info()),
             stopped_reason: self.stopped_reason(),
@@ -135,7 +152,7 @@ impl SandboxRow {
 
 const COLS: &str = "id, owner_id, machine_id, name, backend, backend_id, size, cpu, memory_gb, disk_gb, status, desired, sealed, error, \
                     created_at, updated_at, metered_at, deleted_at, last_active_at, secrets_by, secrets_from, secrets_dropped, secrets_unset, \
-                    running_cost_nanos, stopped_cost_nanos, markup_percent";
+                    running_cost_nanos, stopped_cost_nanos, markup_percent, tier, account, project, plan_limit";
 
 pub(crate) fn status_str(s: SandboxStatus) -> &'static str {
     match s {
@@ -168,7 +185,7 @@ fn row(r: &Row<'_>) -> code_sql::Result<SandboxRow> {
         name: r.get(3)?,
         backend: r.get(4)?,
         backend_id: r.get(5)?,
-        size: Size::new(&r.get::<_, String>(6)?, u(7)?, u(8)?, u(9)?),
+        size: Size { tier: if r.get::<_, Option<String>>(26)?.as_deref() == Some("vm") { Tier::Vm } else { Tier::Shared }, ..Size::new(&r.get::<_, String>(6)?, u(7)?, u(8)?, u(9)?) },
         status: parse_status(&r.get::<_, String>(10)?),
         desired: Desired::parse(&r.get::<_, String>(11)?),
         sealed: r.get(12)?,
@@ -186,6 +203,9 @@ fn row(r: &Row<'_>) -> code_sql::Result<SandboxRow> {
             (Some(running), Some(stopped), Some(markup)) => Some(SandboxRates { cost: HourlyCost { running, stopped }, markup: Markup(markup.clamp(0, u32::MAX as i64) as u32) }),
             _ => None,
         },
+        account: r.get(27)?,
+        project: r.get(28)?,
+        plan_limit: r.get::<_, Option<String>>(29)?.and_then(|j| serde_json::from_str(&j).ok()),
     })
 }
 
@@ -224,6 +244,17 @@ pub fn owners_with_live(db: &code_sql::Db) -> code_sql::Result<Vec<String>> {
     db.query("SELECT DISTINCT owner_id FROM agent_sandboxes WHERE deleted_at IS NULL", (), |r| r.get(0))
 }
 
+/// Owners with a sandbox that isn't deleted made for workspace project `project`.
+pub fn owners_on_project(db: &code_sql::Db, project: &str) -> code_sql::Result<Vec<String>> {
+    db.query("SELECT DISTINCT owner_id FROM agent_sandboxes WHERE deleted_at IS NULL AND project = ?", [project], |r| r.get(0))
+}
+
+/// Its machine is in `account` now (made or moved there).
+pub fn set_account(db: &code_sql::Db, id: &str, account: &str) -> code_sql::Result<()> {
+    db.execute("UPDATE agent_sandboxes SET account = ? WHERE id = ?", [account, id])?;
+    Ok(())
+}
+
 /// Point the machine's `sandbox` column at the sandbox's state under a new cursor.
 fn sync_machine(c: &Conn<'_>, s: &SandboxRow) -> code_sql::Result<Option<MachineRow>> {
     let cursor = machines::take_cursors(c, &s.owner_id, 1)?;
@@ -256,6 +287,7 @@ pub struct NewSandbox<'a> {
     pub max: u32,
     pub secrets_by: Option<&'a str>,
     pub secrets_from: Option<&'a SecretsFrom>,
+    pub project: Option<&'a str>,
 }
 
 /// A sandbox and its machine, at once.
@@ -270,7 +302,7 @@ pub fn create(db: &code_sql::Db, n: &NewSandbox<'_>) -> code_sql::Result<Created
             return Ok(Created::TooManyMachines);
         }
         c.execute(
-            &format!("INSERT INTO agent_sandboxes ({COLS}) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, 'creating', 'running', ?, NULL, ?, ?, NULL, NULL, ?, ?, ?, NULL, NULL, ?, ?, ?)"),
+            &format!("INSERT INTO agent_sandboxes ({COLS}) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, 'creating', 'running', ?, NULL, ?, ?, NULL, NULL, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, NULL, ?, NULL)"),
             params![
                 n.id,
                 n.owner_id,
@@ -289,7 +321,9 @@ pub fn create(db: &code_sql::Db, n: &NewSandbox<'_>) -> code_sql::Result<Created
                 n.secrets_from.map(|f| serde_json::to_string(f).unwrap_or_default()),
                 n.rates.cost.running,
                 n.rates.cost.stopped,
-                n.rates.markup.0 as i64
+                n.rates.markup.0 as i64,
+                n.size.tier.as_str(),
+                n.project
             ],
         )?;
         let s = get(c, n.id)?.expect("just inserted");
@@ -332,6 +366,8 @@ fn meter(c: &Conn<'_>, s: &SandboxRow, now: Option<SandboxRates>, from: i64, to:
 pub struct Observed<'a> {
     pub status: SandboxStatus,
     pub error: Option<&'a str>,
+    /// The plan limit behind `error`, when it was one.
+    pub plan_limit: Option<&'a PlanLimit>,
     /// The backend's id, when it was just learned.
     pub backend_id: Option<&'a str>,
     /// The sealed secrets went to the backend (or never will): drop them.
@@ -355,12 +391,13 @@ pub fn observe(db: &code_sql::Db, id: &str, o: &Observed<'_>, rates: SandboxRate
             meter(c, &s, Some(rates), from, now)?;
         }
         let metered_at = matches!(status, SandboxStatus::Running | SandboxStatus::Stopped).then_some(now.max(s.metered_at.unwrap_or(0)));
-        let changed = status != s.status || o.error != s.error.as_deref() || s.rates != Some(rates);
+        let changed = status != s.status || o.error != s.error.as_deref() || o.plan_limit != s.plan_limit.as_ref() || s.rates != Some(rates);
+        let plan_limit = o.plan_limit.map(|l| serde_json::to_string(l).unwrap_or_default());
         // Coming up is activity: its idle window starts once it runs, however long it took.
         let active = if status == SandboxStatus::Running && s.status != SandboxStatus::Running { Some(now.max(s.last_active_at.unwrap_or(0))) } else { s.last_active_at };
         c.execute(
             "UPDATE agent_sandboxes SET status = ?, error = ?, metered_at = ?, updated_at = ?, backend_id = COALESCE(?, backend_id), \
-             sealed = CASE WHEN ? THEN NULL ELSE sealed END, last_active_at = ?, running_cost_nanos = ?, stopped_cost_nanos = ?, markup_percent = ? WHERE id = ?",
+             sealed = CASE WHEN ? THEN NULL ELSE sealed END, last_active_at = ?, running_cost_nanos = ?, stopped_cost_nanos = ?, markup_percent = ?, plan_limit = ? WHERE id = ?",
             params![
                 status_str(status),
                 o.error,
@@ -372,6 +409,7 @@ pub fn observe(db: &code_sql::Db, id: &str, o: &Observed<'_>, rates: SandboxRate
                 rates.cost.running,
                 rates.cost.stopped,
                 rates.markup.0 as i64,
+                plan_limit,
                 id
             ],
         )?;

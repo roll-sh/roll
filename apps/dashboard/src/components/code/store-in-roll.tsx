@@ -167,7 +167,7 @@ function Stored({ stored, onClose }: { stored: UnstoredStored; onClose: () => vo
       </p>
       <div className="mt-4 flex flex-wrap items-center justify-end gap-2">
         <Link
-          href={`/dashboard/projects/${stored.project}/secrets?env=${encodeURIComponent(stored.environment)}&key=${encodeURIComponent(stored.key)}`}
+          href={`/app/projects/${stored.project}/secrets?env=${encodeURIComponent(stored.environment)}&key=${encodeURIComponent(stored.key)}`}
           className="mr-auto text-[12px] text-accent hover:underline"
         >
           Open in roll secrets

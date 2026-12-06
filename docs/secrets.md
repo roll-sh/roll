@@ -882,8 +882,12 @@ by the project's ExternalId), whose policy allows `iam:ListAccessKeys`, `iam:Cre
 - **Two key slots take turns.** Each issue (linking, every `rotate_days`, `…/rotate`) creates a key,
   and the key it replaces is deleted when its grace period ends.
 - **Nothing is pruned to make room.** A user that already holds two keys is refused (409 `in_use`,
-  naming both): one may be in use (a key of the customer's, the previous one still in its grace,
-  another environment's). Rotating twice within one grace period is refused the same way.
+  naming both): one may be in use (a key of the customer's, the previous one still in its grace).
+  Rotating twice within one grace period is refused the same way.
+- **One credential per user in the project**, as a Cognito app client's: every folder of the
+  environment that links it shares the one key (and rotates it together), and linking it in a
+  second environment is a 409 (`in_use`). Two holders would each take a slot and leave none to
+  rotate into, so both rotations would be refused for good.
 - A user keys still link to, or with a retired key still to delete, can't be deleted, nor a role
   that users act as. Nor can it move to a role in another AWS account (409 `in_use`): its keys are
   deleted where they were made.
@@ -1739,6 +1743,10 @@ key past its `expires_at`, or a SaaS rotator whose registered credential has end
 database, vendor, product or rotator refused or didn't answer; the detail says why, the old
 credential keeps working, and the sweeper tries again; cleared by the next rotation that works, or
 when the key's value or link changes: set by hand or unlinked, nothing is failing any more),
+`link_lapsed` (serious: a link to another product's resource, a database, bucket, stream, queue or
+search cluster, whose writer may no longer do on that resource what the link hands out, "Who links
+a resource": it reads and issues nothing, and its managed credential isn't rotated, until someone
+who may links it again; the detail names the writer),
 `revoke_failing` (a credential roll retired, or a lease that ended, that it couldn't revoke yet: it
 still works until roll can; cleared once it does; also a public certificate whose revocation the CA
 hasn't taken yet, `environment` empty, `key` the registration's name; `GET …/rotations`, `roll secrets rotations` and
@@ -1961,6 +1969,8 @@ pub trait LinkProvider: Send + Sync {
     // live: the resource's own credential, asked of the product as `caller`; notes for them, or
     // None. A failure says whether the credential may have changed anyway (SourceFailed::changed).
     fn rotate_source(&self, r#ref: &str, link: &Link, caller: &Caller) -> Result<Option<Vec<String>>, SourceFailed>;
+    // another product's resource: the actions linking it asks on the resource ("Who links a resource")
+    fn link_asks(&self, link: &Link) -> Option<ResourceAsks>;
 }
 ```
 
@@ -2050,10 +2060,15 @@ A link is `{kind, ref, field, mode, options}`:
 - **`dynamic`** (short-lived credentials): each resolve that asks for it (`roll run`, an app's
   start) issues a fresh credential with a TTL (`ttl_minutes`, default 60, at least 15 minutes, at most 7 days), recorded
   as a **lease**. Leases are revoked when they expire, or at once with `DELETE …/leases/{id}`, and
-  when the person they were issued to leaves the project or their account is disabled. A
+  when the person they were issued to leaves the project or their account is disabled. A person
+  who stays but is narrowed (a developer limited to `development`, an admin made viewer, an
+  elevation ended) loses at once the leases issued to them, or through a token of theirs, in the
+  folders they may no longer reveal, each a `lease.revoke` row naming them (`member_changed`, after
+  the role's change, outside any transaction); the ones their role still reveals keep working. A
   long-running consumer renews instead of restarting: `POST …/leases/{id}/renew` pushes the expiry
   out by the link's TTL (at most 30 days from issue), and the provider follows where the product
-  enforces its own expiry (a Postgres role's `VALID UNTIL`). `roll run --watch` renews its leases
+  enforces its own expiry (a Postgres role's `VALID UNTIL`). A resource no longer the project's (moved
+  to another project, or off the canvas) isn't renewed: 409, and its lease ends when it's due. `roll run --watch` renews its leases
   every 10 minutes. `Values.dynamic` names the keys that hold one, for a consumer that can't renew
   (a service that scales to zero refuses them). Only
   the lease's metadata is stored, never the credential.
@@ -2170,12 +2185,39 @@ and in the table below.
 
 | Kind | Live fields | Issued (managed or dynamic) | Rotate the resource |
 | --- | --- | --- | --- |
-| `postgres` | `url`, `host`, `port`, `user`, `password`, `database` (option `branch`, default `main`): the branch's own role, never the project's superuser (below) | a role of its own, credential `role`: `role_url`, `role_user`, `role_password` (`CREATE ROLE … VALID UNTIL` through the console's query route; option `permission` `read` or `write`) | no |
+| `postgres` | `url`, `host`, `port`, `user`, `password`, `database` (option `branch`, default `main`): the branch's own role, never the project's superuser (below) | a role of its own, credential `role`: `role_url`, `role_user`, `role_password` (`CREATE ROLE … VALID UNTIL` through the console's query route; option `permission` `read` or `write`, the default; anything else is a 400 when the link is written, never a write role). A lease whose project or branch was deleted ended with it (its role was on that endpoint): its revocation answers so, the lease ends with a `lease.revoke` row saying what's gone, and the environment or project it belongs to purges | no |
 | `redis` | `url`, `host`, `port`, `password`, `rest_url`, `rest_token` | no (ACL users don't survive an unload) | yes: a new password (`admin` and `reveal` on the database: it cuts every client using the old one) |
 | `stream` | `bootstrap`, `security_protocol` | an API key, credential `key`: `username`, `password`, `properties` | no |
-| `bucket` | `bucket`, `endpoint`, `region` | an access key limited to the bucket, credential `key`: `access_key_id`, `secret_access_key` (option `permission` `read`, `write` or `admin`) | no |
+| `bucket` | `bucket`, `endpoint`, `region` | an access key limited to the bucket, credential `key`: `access_key_id`, `secret_access_key` (option `permission` `read`, `write`, the default, or `admin`; anything else is a 400 when the link is written). Revoking deletes the key only once roll storage shows it's one a link makes for that bucket (an account key limited to exactly that bucket, no IAM user): the route deletes any key of the account, the root's too | no |
 | `nosql` | `cql`, `username`, `password`, `http_token`, `alternator` | no | yes: a new password (`admin` and `reveal` on the database, as Redis) |
 | `queue` (a roll queues vhost, by name) | `host`, `port`, `vhost` | a user of its own on that vhost only, credential `user`: `url` (the AMQP URL with it), `username`, `password` (`PUT /v1/queues/users/{name}` with no tags, so no management sign-in, then `PUT /v1/queues/permissions/{vhost}/{name}`; option `permission` `read` (consume), `write` (publish and consume) or `configure`, the default: also declare and delete queues, exchanges and bindings). Rotating makes a new user and deletes the old one after the grace; revoking deletes it, which closes its connections. roll queues enforces no expiry of its own: a dynamic user lives until its lease is revoked | no (the vhost's own user is never readable: `…/credentials` shows a password once) |
+
+**Who links a resource.** Writing a link takes `write` and `admin` on the key's folder, and, for a
+resource of another of roll's products (`postgres`, `redis`, `stream`, `bucket`, `nosql`, `queue`,
+`search`), what the link hands out on the resource itself, as roll-access decides that product's
+own request for it (the resource resolved as the gate resolves one, a person's session with what
+they own of the product, `LinkProvider::link_asks`). Being an admin of a folder, or of one
+environment, isn't being anyone on the project's databases, so a token or an elevation limited to
+`development` can't take production's owner URL into `development`. A link asks:
+
+- `read` on the resource for a field that's no credential (a host, a port, a bucket's name);
+- `reveal` for a credential, live or issued, as linking it to a roll apps service does;
+- beside it, for an issued key that does more than read and write data: `write` for a bucket's
+  `write` key and `admin` for its `admin` key (it configures and deletes the bucket); `write` for
+  a search `append` key and `delete` for a `data` key (it deletes indices and sets lifecycle
+  policies), as making that key on roll search asks.
+
+A refusal is a 403 that names the actions and the product, never a value. The resource must also be
+one the project stands for (`Workspace::trusts`), as for every link. The link keeps its writer
+(`linked_by`, a person, never their token: `Caller::made_by`), and asks again of them, as they are
+now, at every live read, every dynamic issue and every managed rotation, scheduled or asked: a
+person while they can sign in and their session allows it (an admin account always), a person's
+token as its person even once it ends, a token with no person by its own rules while roll-access
+honours it, the operator always. A writer who left, was narrowed or whose token ended stops the
+link: a live or dynamic key resolves to nothing, with a problem saying who linked it (never as the
+operator for them); a managed one isn't rotated (`relink`, 409, and `rotation_failing`) and keeps its
+last credential until someone who may links it again. A leak's rotation goes on regardless: ending
+a leaked credential comes first. Health lists each such key (`link_lapsed`).
 
 Secrets of one folder linked to the same resource and credential, with the same options, share
 one issue: linking `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` gives one access key, and
@@ -2184,8 +2226,9 @@ that link the same resource get a credential of their own, so two roll apps serv
 (`/services/a` and `/services/b`) linking bucket `assets` hold different access keys. Rotating one
 service's keys, or retiring its previous credential early (roll apps' `retire_previous_now`),
 never touches the other's. The exception is a resource that has one credential per project
-(a database outside roll with its two roles, a directory, Snowflake, MongoDB Atlas, and SaaS
-vendors that end or block another key: 409 in a second environment). Its keys share the
+(a database outside roll with its two roles, a directory, Snowflake, MongoDB Atlas, an AWS IAM
+user with its two key slots, and SaaS vendors that end or block another key: 409 in a second
+environment). Its keys share the
 credential across every folder of the environment, as before.
 
 **Credentials shared across folders before this change** keep working as they are. Nothing is
@@ -4887,7 +4930,9 @@ secrets when the service starts. rolld's `ForApps` (`crates/rolld/src/secrets.rs
 `SecretSource`: the service's own project's environment of the same name, resolved as
 `app:<svc>`, only where the project stands for the service (`Workspace::trusts`). A project or
 environment roll secrets doesn't have is no variables (a service needn't use secrets); an
-unresolved reference or a dynamic credential fails the deploy, saying which. It uses one call:
+unresolved reference or a dynamic credential fails the deploy, saying which: roll apps reads with
+`dynamic = false`, so a dynamic key is named in `Values.dynamic` and refuses the deploy before
+anything is issued (no role made, no lease kept for a deploy that's refused). It uses one call:
 
 - **In process**: `Secrets::values(project, env, path, true, Some("app:<service>"), &caller)`
   returns `Values`: a map of `Value`s (redacted in `Debug`, zeroized on drop), `problems` (fail a
@@ -7503,8 +7548,12 @@ and the operator always pass):
   read by hand (`maker-not-did.txt` lists those known);
 - a link to a CA (a TLS or an SSH CA) issues only while whoever wrote it (`linked_by`) may still
   link it: each dynamic lease, and each rotation of a managed certificate, scheduled or asked (a
-  refused one stays on Health, `rotation_failing`). Other managed links keep rotating after their
-  writer leaves: their credential is the resource's own, and stopping would only leave it stale;
+  refused one stays on Health, `rotation_failing`);
+- a link to another product's resource (a database, a bucket, a stream, a queue, a search cluster)
+  reads, issues and rotates only while whoever wrote it (`linked_by`, the person behind a token)
+  may still do on the resource what it hands out ("Who links a resource"): health lists the rest
+  (`link_lapsed`). A link to a registration (a rotator, an outside database…) follows the
+  registration's maker instead (`provider_for`, above);
 - a workload identity logs in only while its maker's session allows every action of its rule in
   each of its environments and folders, and the token it gets runs within that session too (it's
   the maker's, so `Within` caps it on each request);

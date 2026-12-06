@@ -147,7 +147,7 @@ export function StorageHome() {
                       );
                       if (b) {
                         setCreating(false);
-                        navigate({ href: `/dashboard/storage/${encodeURIComponent(b.name)}` });
+                        navigate({ href: `/app/storage/${encodeURIComponent(b.name)}` });
                       }
                     }}
                   />
@@ -236,7 +236,7 @@ function BucketList({ buckets, info, mtd }: { buckets: Bucket[]; info: StorageIn
         {buckets.map((b) => (
           <li key={b.id} className="rise border-b border-line last:border-0">
             <Link
-              href={`/dashboard/storage/${encodeURIComponent(b.name)}`}
+              href={`/app/storage/${encodeURIComponent(b.name)}`}
               className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 gap-y-1 px-5 py-3.5 transition hover:bg-panel-2/60 md:grid-cols-[minmax(0,1.6fr)_minmax(0,0.7fr)_minmax(0,0.7fr)_minmax(0,0.6fr)_auto]"
             >
               <div className="min-w-0">

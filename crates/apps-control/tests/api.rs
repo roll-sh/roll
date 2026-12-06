@@ -1127,7 +1127,7 @@ async fn a_signed_in_person_gets_into_a_gated_environment() {
     let q = |v: &str| percent_encoding::utf8_percent_encode(v, percent_encoding::NON_ALPHANUMERIC).to_string();
     let location = hd["location"].to_str().unwrap().to_string();
     let (head, binding) = location.split_once("&state=").unwrap();
-    assert_eq!(head, format!("https://roll.test/dashboard/apps/visit?service={}&env=production&to={}", q(&id), q(&to)));
+    assert_eq!(head, format!("https://roll.test/app/apps/visit?service={}&env=production&to={}", q(&id), q(&to)));
     // The browser this began in holds the state whose SHA-256 the ticket is bound to.
     let state = hd["set-cookie"].to_str().unwrap().split(';').next().unwrap().to_string();
     assert!(state.starts_with("roll_visit_state_production=") && binding.len() == 64, "{state} {binding}");
@@ -6837,7 +6837,7 @@ async fn on_call_targets_open_and_close_incidents() {
     let sent = sent.expect("the escalation was delivered");
     assert_eq!((sent["escalated"].as_bool(), sent["alert"].as_str()), (Some(true), Some(again.as_str())), "{sent}");
     assert!(sent["title"].as_str().unwrap().starts_with("Escalated: "), "{sent}");
-    assert!(sent["ack_url"].as_str().unwrap().starts_with(&format!("https://roll.example/dashboard/apps/alerts?project={}&alert={again}", w.project)), "{sent}");
+    assert!(sent["ack_url"].as_str().unwrap().starts_with(&format!("https://roll.example/app/apps/alerts?project={}&alert={again}", w.project)), "{sent}");
     assert!(call(&w.api, "GET", &alerts, None).await.1[0]["escalated_at"].is_i64());
     // Whoever it was escalated to hears it close.
     event("alert.resolved", json!({"alert": "alert.memory"})).await;
@@ -7387,7 +7387,7 @@ async fn a_previews_share_link_lets_its_guest_in_until_it_ends() {
         }
     };
     let (st, js) = as_link("/__roll/feedback.js").await;
-    assert!(st == StatusCode::OK && js.contains("https://roll.test/dashboard/projects/") && js.contains("previews?preview=abc"), "{st}");
+    assert!(st == StatusCode::OK && js.contains("https://roll.test/app/projects/") && js.contains("previews?preview=abc"), "{st}");
     struct Said(Mutex<Vec<(String, String)>>);
     #[async_trait]
     impl apps_control::integrations::FeedbackNotes for Said {
@@ -7532,6 +7532,16 @@ async fn a_team_visitors_note_carries_a_session_replay() {
     let chunks = futures::stream::iter((0..33).map(|_| Ok::<_, std::io::Error>(bytes::Bytes::from(vec![b' '; 64 << 10]))));
     assert_eq!(send("pv-team", "POST", "/__roll/recording", &team, Body::from_stream(chunks)).await.unwrap().status(), StatusCode::PAYLOAD_TOO_LARGE);
     assert_eq!(kept.0.lock().len(), 1);
+    // Each browser the link lets in is its own visitor (the visit cookie its redeeming set), so
+    // one person's uploads don't use up the team's replays.
+    let mut seen = Vec::new();
+    for _ in 0..2 {
+        let r = send("pv-team", "GET", "/?roll_access=tttttttttttttttttttttttttttttttt", "", Body::empty()).await.unwrap();
+        let visit = r.headers().get_all("set-cookie").iter().find_map(|c| c.to_str().ok()?.split(';').next()?.strip_prefix("roll_link_visit_pv-team=").map(str::to_string)).expect("a visit cookie");
+        send("pv-team", "POST", "/__roll/recording", &format!("{team}; roll_link_visit_pv-team={visit}"), Body::from("{}")).await.unwrap();
+        seen.push(kept.0.lock().last().unwrap().1.clone());
+    }
+    assert!(seen[0] != seen[1] && !seen.contains(&kept.0.lock()[0].1), "{seen:?}");
 }
 
 /// A worker that follows its work: its instances follow a stream group's lag within its bounds,
@@ -9163,6 +9173,9 @@ async fn a_roll_reference_variable_reads_its_environments_secret() {
     assert_eq!(settled(&w, &id, "production", d["id"].as_str().unwrap()).await["status"], "active");
     let notices = call(&w.api, "GET", &base, None).await.1["notices"].clone();
     assert!(notices.as_array().is_some_and(|n| n.len() == 1 && n[0].as_str().unwrap().starts_with("OLD (roll://production/db/URL): re-save this reference to keep it working")), "{notices}");
+    // Roll's binding is in the audit trail as roll's (no actor), naming the variable and the person.
+    let trail = call(&w.api, "GET", &format!("/v1/apps/services/{id}/activity"), None).await.1;
+    assert!(trail.as_array().unwrap().iter().any(|e| e["kind"] == "audit.variables.bound" && e["data"]["variable"] == "MINE" && e["data"]["person"] == "usr_ada" && e["data"]["actor"].is_null()), "{trail}");
 }
 
 /// roll secrets as the env store, roll apps' side: a deploy asks to move the environment's

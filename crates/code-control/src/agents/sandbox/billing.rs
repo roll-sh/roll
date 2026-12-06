@@ -1,0 +1,221 @@
+//! Who pays for a sandbox on roll's machines, and what their plan lets it do (docs/billing.md;
+//! docs/code/agents.md, "Billing on roll's machines"). Only backends whose machines are in a
+//! billing account ([`SandboxBackend::bills_accounts`]: roll's machines) take part.
+//!
+//! - **The account** a sandbox's machine is in is a namespace's, from
+//!   `roll_workspace::Namespace::of`: its workspace project's while it was made for one, else its
+//!   owner's, where an org's roll code owner is the org's (`org_…`) and a person's own is theirs
+//!   (`usr_…`). The operator's namespace is roll's own ([`ROLL_ACCOUNT`]), which isn't billed.
+//!   rolld says whose namespace an owner or a project is ([`Namespaces`]); without it every
+//!   sandbox is roll's.
+//! - **Before each create** roll billing is asked: a reached spend cap answers the API's create
+//!   402 `spend_cap_reached` and fails a create the reconciler still had to make; and
+//!   `ensure_account` sets the account's quotas at machines before its machine is made there.
+//! - **Moves.** Each look resolves the account again; when it's another than the one the machine
+//!   is in (its project moved into an org), the new account is ensured and the machine moved
+//!   (`PUT /v1/machines/{id}/account`). rolld kicks the looks of a project that moved.
+//! - **Plan limits** ([`PlanLimit`]): machines' 429 `limit_reached` / `rate_limited` (tried again
+//!   at the next look, no sooner than its `Retry-After`), 403 `size_not_allowed` /
+//!   `account_suspended` and 402, and billing's spend cap, kept on the sandbox with the limit
+//!   named, for the canvas to say and link to the account's billing.
+//!
+//! No price is kept in the machines backend: its list prices are roll billing's.
+//!
+//! [`SandboxBackend::bills_accounts`]: super::SandboxBackend::bills_accounts
+
+use super::store;
+use crate::Code;
+use roll_workspace::Namespace;
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+
+/// The account of what the operator's namespace makes on roll's machines: roll's own, not billed
+/// (roll billing ignores an account that's neither `org_…` nor `usr_…`).
+pub const ROLL_ACCOUNT: &str = "roll";
+
+/// Whose namespace an owner or a project is, now (rolld answers from the workspace and accounts;
+/// docs/orgs.md, "The billing seam"). Asked at each create and look, never cached.
+pub trait Namespaces: Send + Sync {
+    /// Roll code owner `owner_id`'s: the org's id (`org_…`) for an org's owner, the person's
+    /// (`usr_…`) for their own, `""` (the operator's) for any other.
+    fn owner(&self, owner_id: &str) -> Result<String, String>;
+    /// Workspace project `project`'s (its `owner`); `None` when there's no such project.
+    fn project(&self, project: &str) -> Result<Option<String>, String>;
+}
+
+/// The billing account a namespace's machines go in.
+pub fn account_of(namespace: &str) -> String {
+    match Namespace::of(namespace) {
+        Namespace::Org(id) | Namespace::Person(id) => id,
+        Namespace::Operator => ROLL_ACCOUNT.into(),
+    }
+}
+
+/// A plan limit that refused a sandbox: machines' quota on its account, or roll billing's spend
+/// cap. Kept on the sandbox (`plan_limit`) and in a 402's body, so the person is told which limit
+/// it was and where to change the plan.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanLimit {
+    /// `limit_reached`, `rate_limited` (429s: tried again), `size_not_allowed`,
+    /// `account_suspended` (403s) or `spend_cap_reached` (402): permanent until the plan changes.
+    pub code: String,
+    /// The limit: machines' quota (`awake`, `machines`, `vm_memory_gb`, `tiers`, `max_shared`,
+    /// `max_vm`, `max_disk_gb`, `creates_per_minute`, `creates_per_day`), or `spend_cap`.
+    #[serde(default)]
+    pub limit: Option<String>,
+    /// Whose plan: the billing account (`org_…`, `usr_…`).
+    #[serde(default)]
+    pub account: Option<String>,
+    /// A 429's `Retry-After`, in seconds.
+    #[serde(default)]
+    pub retry_after: Option<u64>,
+}
+
+impl PlanLimit {
+    /// Roll billing's spend cap, reached this month.
+    pub fn spend_cap(account: &str) -> PlanLimit {
+        PlanLimit { code: "spend_cap_reached".into(), limit: Some("spend_cap".into()), account: Some(account.into()), retry_after: None }
+    }
+
+    /// A 429: tried again. A 403 or 402 holds until the plan (or the cap) changes.
+    pub fn transient(&self) -> bool {
+        matches!(self.code.as_str(), "limit_reached" | "rate_limited")
+    }
+
+    /// In the person's words, naming the limit and what to do.
+    pub fn describe(&self) -> String {
+        let what = self.what();
+        let then = if self.transient() {
+            match self.retry_after {
+                Some(s) => format!("tried again in {s} s"),
+                None => "tried again shortly".into(),
+            }
+        } else if self.limit.as_deref() == Some("spend_cap") {
+            "raise the cap or wait for the month to turn".into()
+        } else {
+            "change the plan, then make it again".into()
+        };
+        match self.limit.as_deref() {
+            Some(l) => format!("{what} ({l}); {then}"),
+            None => format!("{what}; {then}"),
+        }
+    }
+
+    /// Which limit, in the person's words.
+    pub fn what(&self) -> &'static str {
+        match self.limit.as_deref() {
+            Some("awake") => "the plan's limit on machines awake at once is reached",
+            Some("machines") => "the plan's limit on machines is reached",
+            Some("vm_memory_gb") => "the plan's limit on VM memory awake at once is reached",
+            Some("tiers") => "the plan doesn't include this tier (VMs)",
+            Some("max_shared" | "max_vm") => "this size is larger than the plan allows",
+            Some("max_disk_gb") => "this disk is larger than the plan allows",
+            Some("creates_per_minute") => "the plan's limit on machines made a minute is reached",
+            Some("creates_per_day") => "the plan's limit on machines made a day is reached",
+            Some("spend_cap") => "this month's spend cap is reached",
+            _ if self.code == "account_suspended" => "the account is suspended (its spend cap, or a payment that failed)",
+            _ => "the plan refused it",
+        }
+    }
+}
+
+impl Code {
+    /// Plug in whose namespace owners and projects are, and roll billing when it's on (rolld).
+    pub fn set_sandbox_billing(&self, namespaces: Arc<dyn Namespaces>, billing: Option<Arc<roll_billing::Billing>>) {
+        let _ = self.sandboxes.namespaces.set(namespaces);
+        if let Some(b) = billing {
+            let _ = self.sandboxes.billing.set(b);
+        }
+    }
+
+    /// The account a sandbox of owner `owner_id` (made for `project`, if it was) bills now: the
+    /// project's namespace while it has one, else the owner's.
+    pub(crate) fn sandbox_account(&self, owner_id: &str, project: Option<&str>) -> Result<String, String> {
+        let Some(ns) = self.sandboxes.namespaces.get() else { return Ok(ROLL_ACCOUNT.into()) };
+        if let Some(p) = project
+            && let Some(namespace) = ns.project(p)?
+        {
+            return Ok(account_of(&namespace));
+        }
+        Ok(account_of(&ns.owner(owner_id)?))
+    }
+
+    /// Whether a new sandbox of owner `owner_id` may go on workspace project `project`: only one
+    /// of the owner's own namespace (an org's sandboxes on the org's projects, a person's on their
+    /// own), so who manages the owner never bills a namespace they don't. A project that isn't
+    /// there and one of another namespace answer the same.
+    pub(crate) fn check_sandbox_project(&self, owner_id: &str, owner: &str, project: &str) -> crate::Result<()> {
+        let ns = self.sandboxes.namespaces.get().ok_or_else(|| crate::Error::Unavailable("sandboxes go on projects only where the workspace is".into()))?;
+        let theirs = ns.project(project).map_err(|e| crate::Error::Unavailable(format!("reading the project: {e}")))?;
+        let mine = ns.owner(owner_id).map_err(|e| crate::Error::Unavailable(format!("reading {owner}'s namespace: {e}")))?;
+        if theirs.as_deref() != Some(mine.as_str()) {
+            return Err(crate::Error::Unprocessable(format!("project {project} isn't one of {owner}'s: a sandbox goes on a project of its owner's (an org's on the org's projects, a person's on their own)")));
+        }
+        Ok(())
+    }
+
+    /// Roll billing's spend cap for `account`: the limit when it's reached this month. Nothing
+    /// without roll billing.
+    pub(crate) fn spend_capped(&self, account: &str) -> Result<Option<PlanLimit>, String> {
+        let Some(b) = self.sandboxes.billing.get() else { return Ok(None) };
+        match b.check_spend(account) {
+            Ok(()) => Ok(None),
+            Err(roll_billing::Error::SpendCap(_)) => Ok(Some(PlanLimit::spend_cap(account))),
+            Err(e) => Err(format!("asking roll billing about {account}: {e}")),
+        }
+    }
+
+    /// Roll billing makes `account` (on `free`) and sets its quotas at machines, if it hasn't yet:
+    /// before a machine is made or moved there.
+    pub(crate) async fn ensure_account(&self, account: &str) -> Result<(), String> {
+        let Some(b) = self.sandboxes.billing.get() else { return Ok(()) };
+        b.ensure_account(account).await.map_err(|e| format!("setting up {account} in roll billing: {e}"))
+    }
+
+    /// Whether a 429 still holds sandbox `id` back (its `Retry-After` hasn't passed).
+    pub(crate) fn held_back(&self, id: &str) -> bool {
+        let mut held = self.sandboxes.held.lock();
+        match held.get(id) {
+            Some(&until) if until > code_sql::now_ms() => true,
+            Some(_) => {
+                held.remove(id);
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// A 429 refused sandbox `id`: hold it back for its `Retry-After`.
+    pub(crate) fn hold_back(&self, id: &str, limit: &PlanLimit) {
+        if let Some(secs) = limit.retry_after.filter(|_| limit.transient()) {
+            self.sandboxes.held.lock().insert(id.to_string(), code_sql::now_ms() + secs.min(3600) as i64 * 1000);
+        }
+    }
+
+    /// Workspace project `project` moved (into an org): the reconcilers of the owners with
+    /// sandboxes on it look now, so their machines move to its new account.
+    pub fn sandbox_project_moved(&self, project: &str) {
+        match store::owners_on_project(self.db.sql(), project) {
+            Ok(owners) => owners.iter().for_each(|o| self.kick_sandboxes(o)),
+            Err(e) => tracing::warn!(project, error = %e, "finding the sandboxes of a project that moved"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn namespaces_are_accounts_and_limits_say_which() {
+        assert_eq!((account_of("org_acme").as_str(), account_of("usr_ada").as_str(), account_of("")), ("org_acme", "usr_ada", ROLL_ACCOUNT.to_string()));
+        let awake = PlanLimit { code: "limit_reached".into(), limit: Some("awake".into()), account: Some("org_acme".into()), retry_after: Some(30) };
+        assert!(awake.transient());
+        assert_eq!(awake.describe(), "the plan's limit on machines awake at once is reached (awake); tried again in 30 s");
+        let cap = PlanLimit::spend_cap("usr_ada");
+        assert!(!cap.transient());
+        assert!(cap.describe().contains("spend cap"), "{}", cap.describe());
+        let vm = PlanLimit { code: "size_not_allowed".into(), limit: Some("tiers".into()), account: None, retry_after: None };
+        assert!(!vm.transient() && vm.describe().contains("VMs"));
+    }
+}

@@ -23,10 +23,12 @@ pub mod elevation;
 pub mod events;
 pub mod groups;
 pub mod members;
+pub mod orgs;
 
 pub use events::{EventPage, EventsQuery, FeedEvent};
 pub use groups::{Counts, Group, GroupMember, GroupOp, GroupRole};
 pub use members::{Actor, HomeRow, Homed, Invite, Member, MemberEvent, People, Person, TrustBasis};
+pub use orgs::{Namespace, Org, OrgChange, OrgInvite, OrgMember, OrgOwners, OrgReach, OrgRole};
 
 use code_sql::{Db, OptionalExtension, Target, params};
 use serde::Serialize;
@@ -132,6 +134,9 @@ pub enum Error {
     /// A product refused a delete ([`Workspace::before_delete`]).
     #[error("{}", .0.message)]
     Refused(Refusal),
+    /// An org by a name it had: it is called this now (301 `{redirect}`).
+    #[error("the org is called {0} now")]
+    Moved(String),
     #[error("workspace database: {0}")]
     Db(#[from] code_sql::Error),
     #[error("{0}")]
@@ -296,6 +301,7 @@ pub struct Workspace {
     on_canvas: std::sync::RwLock<Vec<OnCanvas>>,
     owners: std::sync::OnceLock<std::sync::Arc<dyn Owners>>,
     people: std::sync::OnceLock<std::sync::Arc<dyn People>>,
+    org_owners: std::sync::OnceLock<std::sync::Arc<dyn OrgOwners>>,
     /// roll-access's grants as they are now, for an invite's inviter at accept time.
     grants: std::sync::OnceLock<std::sync::Arc<dyn roll_auth::Grants>>,
     web_url: std::sync::OnceLock<String>,
@@ -327,6 +333,7 @@ impl Workspace {
         db.ensure_schema(members::SCHEMA)?;
         db.ensure_schema(groups::SCHEMA)?;
         db.ensure_schema(events::SCHEMA)?;
+        db.ensure_schema(orgs::SCHEMA)?;
         // A project's elevation policy (docs/members-v1-1.md): moves with it when it's deleted.
         db.add_column("projects", "elevation", "TEXT")?;
         db.add_column("deleted_projects", "elevation", "TEXT")?;
@@ -344,7 +351,7 @@ impl Workspace {
         })?;
         // Members came after owners: every project's maker is its owner.
         db.migrate("workspace-members", members::migrate)?;
-        Ok(Workspace { db, before_delete: Default::default(), on_delete: Default::default(), on_canvas: Default::default(), owners: Default::default(), people: Default::default(), grants: Default::default(), web_url: Default::default(), on_event: Default::default(), on_homed: Default::default(), in_delete: Default::default(), in_restore: Default::default() })
+        Ok(Workspace { db, before_delete: Default::default(), on_delete: Default::default(), on_canvas: Default::default(), owners: Default::default(), people: Default::default(), org_owners: Default::default(), grants: Default::default(), web_url: Default::default(), on_event: Default::default(), on_homed: Default::default(), in_delete: Default::default(), in_restore: Default::default() })
     }
 
     /// Every project `scope` sees, with its resources, oldest first.
@@ -354,11 +361,15 @@ impl Workspace {
             let projects: Vec<Project> = match scope {
                 Scope::All => projects,
                 Scope::Member(user) => {
-                    // Their highest role in each project, their own or a group's.
+                    // Their highest role in each project, their own, a group's or an org's.
                     let mut roles: HashMap<String, roll_auth::roles::Role> = HashMap::new();
                     let rows: Vec<(String, String, i64)> = c.query(
-                        "SELECT project_id, role, 0 FROM members WHERE user_id = ?1 UNION ALL \
-                         SELECT gr.project_id, gr.role, 1 FROM group_members gm JOIN group_roles gr ON gr.group_id = gm.group_id WHERE gm.user_id = ?1",
+                        &format!(
+                            "SELECT project_id, role, 0 FROM members WHERE user_id = ?1 UNION ALL \
+                             SELECT gr.project_id, gr.role, 1 FROM group_members gm JOIN group_roles gr ON gr.group_id = gm.group_id WHERE gm.user_id = ?1 UNION ALL \
+                             SELECT x.*, 0 FROM ({}) x",
+                            orgs::PROJECT_ROLES
+                        ),
                         [user],
                         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                     )?;
@@ -406,8 +417,10 @@ impl Workspace {
         })
     }
 
-    /// A new project of `owner` (a user's id, or empty for the operator's).
+    /// A new project of `owner` (a user's id, an org's, or empty for the operator's). A person's
+    /// project has them as its owner; an org's has its owners and admins through the org.
     pub fn create(&self, owner: &str, name: &str, description: &str, icon: Option<&Value>) -> Result<Project> {
+        let person = !owner.is_empty() && !owner.starts_with(roll_auth::roles::ORG_PREFIX);
         check_name(name)?;
         check_description(description)?;
         let icon = icon.map(check_icon).transpose()?;
@@ -421,13 +434,13 @@ impl Workspace {
             let last: Option<i64> = c.query_row("SELECT MAX(created_at) FROM projects", (), |r| r.get(0))?;
             let at = last.map_or(now, |l| now.max(l + 1));
             c.execute("INSERT INTO projects (id, owner, name, description, icon, created_at) VALUES (?, ?, ?, ?, ?, ?)", params![id, owner, name, description, icon, at])?;
-            members::first_owner(c, &id, owner, at)?;
-            if !owner.is_empty() {
+            if person {
+                members::first_owner(c, &id, owner, at)?;
                 let data = serde_json::json!({ "user": owner, "handle": handle, "role": "owner", "environments": null, "via": "created" });
                 events::emit(c, &id, at, events::Kind::MemberAdded, owner, owner, data)?;
             }
             let mut p = load(c, &id)?;
-            p.role = (!owner.is_empty()).then_some(roll_auth::roles::Role::Owner);
+            p.role = person.then_some(roll_auth::roles::Role::Owner);
             Ok(p)
         })
     }
@@ -779,7 +792,7 @@ fn resource_row(r: &code_sql::Row<'_>, at: usize) -> code_sql::Result<Resource> 
     Ok(Resource { kind, r#ref: r.get(at + 1)?, x: r.get(at + 2)?, y: r.get(at + 3)?, added_at: r.get(at + 4)? })
 }
 
-fn load(c: &code_sql::Conn<'_>, id: &str) -> Result<Project> {
+pub(crate) fn load(c: &code_sql::Conn<'_>, id: &str) -> Result<Project> {
     let project = c.query_row(&format!("SELECT {PROJECT_COLUMNS} FROM projects WHERE id = ?"), [id], project_row).optional()?;
     let mut project = project.ok_or_else(|| not_found(id))?;
     project.resources = c.query(
@@ -807,7 +820,7 @@ pub(crate) fn owner_of(c: &code_sql::Conn<'_>, scope: Scope<'_>, id: &str) -> Re
 }
 
 /// No project of `owner` but `except` is named `name`.
-fn name_free(c: &code_sql::Conn<'_>, owner: &str, name: &str, except: Option<&str>) -> Result<()> {
+pub(crate) fn name_free(c: &code_sql::Conn<'_>, owner: &str, name: &str, except: Option<&str>) -> Result<()> {
     let taken = c.query_row("SELECT id FROM projects WHERE owner = ? AND name = ?", [owner, name], |r| r.get::<_, String>(0)).optional()?;
     match taken {
         Some(other) if Some(other.as_str()) != except => Err(Error::Conflict(format!("a project named {name} exists"))),

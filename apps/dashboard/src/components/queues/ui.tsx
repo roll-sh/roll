@@ -245,7 +245,7 @@ export function VhostSelect({
   className?: string;
 }) {
   return (
-    <select value={value} onChange={(e) => onChange(e.target.value)} className={`${input} font-mono text-[12px] ${className}`}>
+    <select value={value} onChange={(e) => onChange(e.target.value)} aria-label="Vhost" className={`${input} font-mono text-[12px] ${className}`}>
       {all && <option value="">{all}</option>}
       {vhosts.map((v) => (
         <option key={v} value={v}>

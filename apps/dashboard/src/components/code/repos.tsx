@@ -6,6 +6,7 @@ import { codeApi, cloneCommand, languageShares, type CodeInfo, type Repo } from 
 import type { WorkspaceProject } from "@/lib/workspace-api";
 import { freeSpot, resourceKey } from "@/lib/workspace-resources";
 import { useWorkspace, workspace } from "@/lib/workspace-store";
+import { repoInScope, useOrgs } from "@/lib/org-scope";
 import { CodeShell } from "./shell";
 import { ago, Connecting, CopyButton, ErrorNote, Offline, useCopy, useDismiss, walkArrows } from "../ui";
 import { useShownOwner } from "../agents/use-connection";
@@ -58,18 +59,23 @@ const PROSE = new Set(["Markdown", "JSON", "YAML", "TOML", "Text", "XML", "reStr
 const FILTER_FROM = 9;
 
 /**
- * `/dashboard/code`: every repository on this roll as a card, each with the project it's in. It's
+ * `/app/code`: every repository on this roll as a card, each with the project it's in. It's
  * where to find one, not where they're made: a repository is connected or started from its project
  * (the New project dialog, or the canvas's Add), so this page has no form of its own, only the way there.
  */
 export function CodeRepos() {
   const ws = useWorkspace();
-  const { info, repos: every, offline } = useRepoList();
+  const { info, repos: listed, offline } = useRepoList();
+  const orgs = useOrgs();
   const [error, setError] = useState<string | null>(null);
   const [q, setQ] = useState("");
   // An admin sees every owner's repositories; the owner they picked (the crumb's) shows first,
   // and "All owners" shows the rest.
   const shown = useShownOwner();
+  // The switcher's context (lib/org-scope.ts): an org's repositories, or (personal) those under
+  // none of the person's orgs. An admin's personal context keeps every owner's.
+  const ctx = orgs.scope !== "personal" || !shown?.admin;
+  const every = listed && ctx ? listed.filter((r) => repoInScope(r, orgs.scope, orgs.orgs)) : listed;
   const [allOwners, setAllOwners] = useState(false);
   const scope = shown?.admin && shown.owner ? shown.owner : null;
   const outside = every && scope ? every.filter((r) => r.owner !== scope).length : 0;
@@ -196,7 +202,7 @@ function RepoCard({ repo: r, project, projects, onAdd }: { repo: Repo; project: 
         <RepoMark host={r.source} size={32} />
         <div className="min-w-0 flex-1 leading-tight">
           {/* The link covers the card; what else can be pressed sits above it. */}
-          <Link href={`/dashboard/code/${r.full_name}`} title={r.full_name} className="block truncate text-[13px] font-semibold tracking-[-0.015em] outline-none after:absolute after:inset-0 after:rounded-xl focus-visible:after:ring-2 focus-visible:after:ring-accent/60">
+          <Link href={`/${r.full_name}`} title={r.full_name} className="block truncate text-[13px] font-semibold tracking-[-0.015em] outline-none after:absolute after:inset-0 after:rounded-xl focus-visible:after:ring-2 focus-visible:after:ring-accent/60">
             {r.name}
           </Link>
           <div className="truncate text-[11px] text-subtle">{r.remote ? `${r.remote.path} on ${remoteHost(r.remote)}` : r.owner}</div>
@@ -239,7 +245,7 @@ function RepoCard({ repo: r, project, projects, onAdd }: { repo: Repo; project: 
         <span className="relative z-10 ml-auto flex min-w-0 shrink-0">
           {project ? (
             <Link
-              href={`/dashboard/projects/${project.id}`}
+              href={`/app/projects/${project.id}`}
               title={`On ${project.name}'s canvas`}
               className="flex h-6 min-w-0 items-center gap-1.5 rounded-md px-1.5 text-[11.5px] text-muted transition-colors hover:bg-fg/[0.06] hover:text-fg"
             >
@@ -269,11 +275,11 @@ function AddRepository({ projects, className, bare = false, children }: { projec
   );
   if (projects.length === 1)
     return (
-      <Link href={`/dashboard/projects/${projects[0]!.id}?add=repo`} className={className}>
+      <Link href={`/app/projects/${projects[0]!.id}?add=repo`} className={className}>
         {label}
       </Link>
     );
-  return <ProjectMenu projects={projects} label={label} className={className} bare={bare} href={(p) => `/dashboard/projects/${p.id}?add=repo`} />;
+  return <ProjectMenu projects={projects} label={label} className={className} bare={bare} href={(p) => `/app/projects/${p.id}?add=repo`} />;
 }
 
 /**

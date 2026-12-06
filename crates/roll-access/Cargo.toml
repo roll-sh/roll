@@ -27,6 +27,7 @@ roll-auth.workspace = true
 roll-oidc.workspace = true
 roll-cluster.workspace = true
 roll-net.workspace = true
+roll-otlp.workspace = true
 reqwest = { workspace = true, features = ["rustls"] }
 roll-workspace.workspace = true
 ring.workspace = true

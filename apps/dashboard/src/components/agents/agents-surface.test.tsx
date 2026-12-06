@@ -35,7 +35,7 @@ function setup() {
 
 beforeEach(() => {
   resetAgentsSurface();
-  window.history.replaceState(null, "", "/dashboard");
+  window.history.replaceState(null, "", "/app");
 });
 afterEach(() => {
   setActiveClient(null);
@@ -184,11 +184,11 @@ describe("the canvas under a trackpad", () => {
   });
 });
 
-describe("the agents page (/dashboard/agents)", () => {
+describe("the agents page (/app/agents)", () => {
   it("follows #agents links as the popup does: where it opens, and one followed later", async () => {
     const h = agentsHarness({ entities, follow: ["thr_1", "thr_2"] });
     conn = { client: h.client, services: fakeServices(), error: null };
-    window.history.replaceState(null, "", "/dashboard/agents#agents/thr_2");
+    window.history.replaceState(null, "", "/app/agents#agents/thr_2");
     renderAgents(
       <MarkStateProvider>
         <AgentsPage />

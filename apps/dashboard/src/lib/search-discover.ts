@@ -313,7 +313,7 @@ export function appLogsHref(a: AppLogs): string {
   const pill = (field: string, value: string): DiscoverFilter => ({ field, value, negate: false });
   const filters = [pill("roll.service_id", a.service), ...(a.environment ? [pill("service.environment", a.environment)] : []), ...(a.deployment ? [pill("roll.deployment", a.deployment)] : [])];
   const s: DiscoverState = { view: a.stream, timeField: "@timestamp", mode: "kql", query: "", filters, range: { last: "15m" }, columns: ["log.level", "message"], sort: null };
-  return `/dashboard/search/${encodeURIComponent(a.cluster)}${stateToHash(s, null, true)}`;
+  return `/app/search/${encodeURIComponent(a.cluster)}${stateToHash(s, null, true)}`;
 }
 
 /** [`stateToHash`] read back, what it doesn't hold (or holds wrongly) taken from `base`. */

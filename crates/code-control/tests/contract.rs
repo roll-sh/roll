@@ -150,7 +150,12 @@ async fn auth_matrix() {
         let (s, v) = a.req("GET", "/v1/code", None, token).await;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(v["auth"]["required"], true);
-        assert_eq!(v["auth"]["caller"], json!({ "kind": kind, "owner": owner, "reviewer": reviewer }), "{token:?}");
+        let mut caller = json!({ "kind": kind, "owner": owner, "reviewer": reviewer });
+        // An owner's token also says its reach into orgs' owners (none here).
+        if kind == "owner" {
+            caller["orgs"] = json!({});
+        }
+        assert_eq!(v["auth"]["caller"], caller, "{token:?}");
     }
 
     // The default branch can move to another branch; landings and HEAD follow it.

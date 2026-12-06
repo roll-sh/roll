@@ -187,9 +187,18 @@ fn on(product: &str, project: &str, actions: &[Action]) -> Rule {
     Rule { product: product.into(), resources: Resources::Some(vec![Selector::Project { project: project.into() }]), environments: None, paths: None, unprotected: false, keys: None, hours: None, quota: None, within: None, actions: allow(actions) }
 }
 
+/// What an org's id starts with (docs/orgs.md). A membership whose `project` is an org is an org
+/// role: `member` is [`Role::Viewer`], `admin` [`Role::Admin`], `owner` [`Role::Owner`], and its rules
+/// are the workspace product's on the org alone (no other product has anything in an org itself;
+/// what an org's projects give is their own memberships).
+pub const ORG_PREFIX: &str = "org_";
+
 /// The rules of one membership: the project itself, and each member product in it.
 pub fn rules(m: &Membership) -> Vec<Rule> {
     let p = m.project.as_str();
+    if p.starts_with(ORG_PREFIX) {
+        return vec![on("workspace", p, m.role.workspace())];
+    }
     let mut out = vec![on("workspace", p, m.role.workspace()), on("mcp", p, m.role.mcp())];
     for product in MEMBER_PRODUCTS.iter().filter(|p| !matches!(**p, "workspace" | "mcp")) {
         let viewer: &[Action] = if decisions::VIEWER_REVEALS { &[Action::Read, Action::Reveal] } else { &[Action::Read] };
@@ -350,6 +359,20 @@ mod tests {
             assert_eq!(admin.outcome(&secret("production", true), Action::Admin), Outcome::Allow, "every environment");
             assert_eq!(admin.outcome(&project, Action::Read), Outcome::Deny, "no workspace rule");
             assert!(!may_grant(&admin, "prj_a", Role::Developer, None));
+        }
+        {
+            // An org role (docs/orgs.md): the workspace rule on the org, nothing else; an admin
+            // grants up to admin, never owner.
+            let org = |role| session_scope(&[Membership { project: "org_a".into(), role, environments: None }]);
+            let (member, admin, owner) = (org(Role::Viewer), org(Role::Admin), org(Role::Owner));
+            let it = Target::One(Resource { project: Some("org_a".into()), ..Resource::new("workspace", "org_a") });
+            assert_eq!(member.outcome(&it, Action::Read), Outcome::Allow);
+            assert_eq!(member.outcome(&it, Action::Admin), Outcome::Deny);
+            assert_eq!(admin.outcome(&it, Action::Admin), Outcome::Allow);
+            assert_eq!(admin.outcome(&it, Action::Delete), Outcome::Deny);
+            assert_eq!(owner.outcome(&it, Action::Delete), Outcome::Allow);
+            assert!(owner.0.iter().all(|r| r.product == "workspace"), "no other product's rules");
+            assert!(may_grant(&admin, "org_a", Role::Admin, None) && !may_grant(&admin, "org_a", Role::Owner, None));
         }
     }
 }

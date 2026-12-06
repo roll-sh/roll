@@ -557,7 +557,7 @@ fn notify_landed(c: &Conn<'_>, web: Option<&str>, project: &str, env_id: &str, s
     if notify.is_none() {
         return Ok(());
     }
-    let link = web.map(|w| format!("{}/dashboard/projects/{project}/secrets?env={slug}", w.trim_end_matches('/')));
+    let link = web.map(|w| format!("{}/app/projects/{project}/secrets?env={slug}", w.trim_end_matches('/')));
     let at = if path == "/" { slug.to_string() } else { format!("{slug}{path}") };
     let mut text = format!("roll secrets: secret request {id}, asked by {requester}, was answered: {} set in {at} (change #{seq}).", keys.join(", "));
     if let Some(l) = &link {

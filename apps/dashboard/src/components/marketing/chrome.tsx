@@ -208,7 +208,7 @@ export function MarketingHeader() {
               Sign in
             </Link>
             <Link
-              href="/dashboard"
+              href="/app"
               data-nav-item
               className={`flex h-9 items-center rounded-lg bg-fg px-3.5 text-[14px] font-medium text-bg transition duration-150 hover:opacity-85 active:scale-[0.98] ${FOCUS} ring-offset-2 ring-offset-bg`}
             >

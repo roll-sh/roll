@@ -1,0 +1,297 @@
+//! Billing's tables (docs/billing.md, "Tables"): on one node `billing.db`, in a cluster the system
+//! database's `billing` schema. Every read-then-write is one `code_sql` write, and write closures
+//! touch only the database.
+
+use crate::money::{Nanos, Rate};
+use crate::{Error, Usage};
+use code_sql::{Conn, OptionalExtension, params};
+
+pub const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS billing_accounts (
+    id TEXT PRIMARY KEY,
+    plan TEXT NOT NULL DEFAULT 'free',
+    price_nanos INTEGER,
+    included_nanos INTEGER,
+    quotas TEXT,
+    cap_nanos INTEGER,
+    big_vms INTEGER NOT NULL DEFAULT 0,
+    stripe_customer TEXT,
+    stripe_subscription TEXT,
+    past_due_since INTEGER,
+    fell_back INTEGER NOT NULL DEFAULT 0,
+    suspended INTEGER NOT NULL DEFAULT 0,
+    pushed TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS billing_accounts_customer ON billing_accounts (stripe_customer);
+CREATE TABLE IF NOT EXISTS billing_usage (
+    key TEXT PRIMARY KEY,
+    account TEXT NOT NULL,
+    period TEXT NOT NULL,
+    product TEXT NOT NULL,
+    resource TEXT NOT NULL,
+    description TEXT NOT NULL,
+    quantity REAL NOT NULL,
+    unit TEXT NOT NULL,
+    amount_nanos INTEGER NOT NULL,
+    at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS billing_usage_account ON billing_usage (account, period);
+CREATE INDEX IF NOT EXISTS billing_usage_period ON billing_usage (period);
+CREATE TABLE IF NOT EXISTS billing_floors (
+    key TEXT PRIMARY KEY,
+    account TEXT NOT NULL,
+    period TEXT NOT NULL,
+    product TEXT NOT NULL,
+    resource TEXT NOT NULL,
+    description TEXT NOT NULL,
+    quantity INTEGER NOT NULL,
+    minimum INTEGER NOT NULL,
+    rate_num INTEGER NOT NULL,
+    rate_den INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS billing_floors_account ON billing_floors (account, period);
+CREATE TABLE IF NOT EXISTS billing_cursors (
+    product TEXT PRIMARY KEY,
+    cursor TEXT NOT NULL,
+    at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS billing_stripe_events (
+    id TEXT PRIMARY KEY,
+    type TEXT NOT NULL,
+    at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS billing_settled (
+    account TEXT NOT NULL,
+    period TEXT NOT NULL,
+    plan TEXT NOT NULL,
+    price_nanos INTEGER NOT NULL,
+    included_nanos INTEGER NOT NULL,
+    cap_nanos INTEGER,
+    overage_nanos INTEGER NOT NULL,
+    due_cents INTEGER NOT NULL,
+    state TEXT NOT NULL,
+    stripe_item TEXT,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (account, period)
+);
+"#;
+
+#[derive(Clone, Debug, Default)]
+pub struct AccountRow {
+    pub id: String,
+    pub plan: String,
+    pub price_nanos: Option<Nanos>,
+    pub included_nanos: Option<Nanos>,
+    pub quotas: Option<String>,
+    pub cap_nanos: Option<Nanos>,
+    pub big_vms: bool,
+    pub stripe_customer: Option<String>,
+    pub stripe_subscription: Option<String>,
+    pub past_due_since: Option<i64>,
+    pub fell_back: bool,
+    pub suspended: bool,
+    pub pushed: Option<String>,
+    pub created_at: i64,
+}
+
+const ACCOUNT_COLS: &str = "id, plan, price_nanos, included_nanos, quotas, cap_nanos, big_vms, stripe_customer, stripe_subscription, past_due_since, fell_back, suspended, pushed, created_at";
+
+fn account_row(r: &code_sql::Row<'_>) -> code_sql::Result<AccountRow> {
+    Ok(AccountRow {
+        id: r.get(0)?,
+        plan: r.get(1)?,
+        price_nanos: r.get(2)?,
+        included_nanos: r.get(3)?,
+        quotas: r.get(4)?,
+        cap_nanos: r.get(5)?,
+        big_vms: r.get::<_, i64>(6)? != 0,
+        stripe_customer: r.get(7)?,
+        stripe_subscription: r.get(8)?,
+        past_due_since: r.get(9)?,
+        fell_back: r.get::<_, i64>(10)? != 0,
+        suspended: r.get::<_, i64>(11)? != 0,
+        pushed: r.get(12)?,
+        created_at: r.get(13)?,
+    })
+}
+
+pub fn account(c: &Conn<'_>, id: &str) -> code_sql::Result<Option<AccountRow>> {
+    c.query_row(
+        &format!("SELECT {ACCOUNT_COLS} FROM billing_accounts WHERE id = ?"),
+        params![id],
+        account_row,
+    )
+    .optional()
+}
+
+pub fn account_by_customer(c: &Conn<'_>, customer: &str) -> code_sql::Result<Option<AccountRow>> {
+    c.query_row(
+        &format!("SELECT {ACCOUNT_COLS} FROM billing_accounts WHERE stripe_customer = ?"),
+        params![customer],
+        account_row,
+    )
+    .optional()
+}
+
+pub fn accounts(c: &Conn<'_>) -> code_sql::Result<Vec<AccountRow>> {
+    c.query(
+        &format!("SELECT {ACCOUNT_COLS} FROM billing_accounts ORDER BY id"),
+        (),
+        account_row,
+    )
+}
+
+/// Makes the account's row (on `free`) unless it has one: whether it was made.
+pub fn ensure(c: &Conn<'_>, id: &str, now: i64) -> code_sql::Result<bool> {
+    Ok(c.execute("INSERT INTO billing_accounts (id, created_at, updated_at) VALUES (?, ?, ?) ON CONFLICT (id) DO NOTHING", params![id, now, now])? == 1)
+}
+
+pub fn settled(c: &Conn<'_>, account: &str, period: &str) -> code_sql::Result<Option<Settled>> {
+    c.query_row(
+        "SELECT plan, price_nanos, included_nanos, cap_nanos, overage_nanos, due_cents, state, stripe_item FROM billing_settled WHERE account = ? AND period = ?",
+        params![account, period],
+        |r| Ok(Settled { plan: r.get(0)?, price_nanos: r.get(1)?, included_nanos: r.get(2)?, cap_nanos: r.get(3)?, overage_nanos: r.get(4)?, due_cents: r.get(5)?, state: r.get(6)?, stripe_item: r.get(7)? }),
+    )
+    .optional()
+}
+
+#[derive(Clone, Debug)]
+pub struct Settled {
+    pub plan: String,
+    pub price_nanos: Nanos,
+    pub included_nanos: Nanos,
+    pub cap_nanos: Option<Nanos>,
+    pub overage_nanos: Nanos,
+    pub due_cents: i64,
+    /// `none` (nothing to charge), `manual` (no Stripe customer), `pending` or `sent`.
+    pub state: String,
+    pub stripe_item: Option<String>,
+}
+
+/// Records line items, each once (by key): usage for a period already settled goes on `open`,
+/// the period in progress, marked late. The accounts it made rows for.
+pub fn record(c: &Conn<'_>, items: &[Usage], open: &str, now: i64) -> Result<Vec<String>, Error> {
+    let mut made = Vec::new();
+    for u in items {
+        u.check()?;
+        // roll's own (the operator's namespace, account `roll`) and machines from before accounts
+        // (`default`) aren't billed: no account, no line items.
+        if crate::kind_of(&u.account) == "other" {
+            continue;
+        }
+        if ensure(c, &u.account, now)? {
+            made.push(u.account.clone());
+        }
+        let mut period = crate::period_of(u.at_ms);
+        let mut description = u.description.clone();
+        if period.as_str() < open && settled(c, &u.account, &period)?.is_some() {
+            period = open.to_string();
+            description.push_str(" (late)");
+        }
+        let n = c.execute(
+            "INSERT INTO billing_usage (key, account, period, product, resource, description, quantity, unit, amount_nanos, at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (key) DO NOTHING",
+            params![u.key, u.account, period, u.product, u.resource, description, u.quantity, u.unit, u.amount_nanos, u.at_ms],
+        )?;
+        if let (1, Some(f)) = (n, &u.floor) {
+            // A minimum already settled stays as it was charged.
+            let held: Option<String> = c
+                .query_row(
+                    "SELECT period FROM billing_floors WHERE key = ?",
+                    params![f.key],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(p) = held
+                && settled(c, &u.account, &p)?.is_some()
+            {
+                continue;
+            }
+            c.execute(
+                "INSERT INTO billing_floors (key, account, period, product, resource, description, quantity, minimum, rate_num, rate_den) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT (key) DO UPDATE SET quantity = billing_floors.quantity + excluded.quantity",
+                params![f.key, u.account, period, u.product, u.resource, f.description, f.quantity, f.minimum, f.rate.num, f.rate.den],
+            )?;
+        }
+    }
+    Ok(made)
+}
+
+/// One line of a statement.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Line {
+    pub product: String,
+    pub resource: String,
+    pub description: String,
+    pub quantity: f64,
+    pub unit: String,
+    pub amount_nanos: Nanos,
+}
+
+/// A period's lines: usage summed per product, resource and description, then each minimum still
+/// owed (a floor whose quantity is under its minimum: the rest of it, priced once).
+pub fn lines(c: &Conn<'_>, account: &str, period: &str) -> code_sql::Result<Vec<Line>> {
+    let mut out = c.query(
+        "SELECT product, resource, description, unit, SUM(quantity), SUM(amount_nanos) FROM billing_usage WHERE account = ? AND period = ?
+         GROUP BY product, resource, description, unit ORDER BY product, resource, description",
+        params![account, period],
+        |r| Ok(Line { product: r.get(0)?, resource: r.get(1)?, description: r.get(2)?, unit: r.get(3)?, quantity: r.get(4)?, amount_nanos: r.get(5)? }),
+    )?;
+    let floors = c.query(
+        "SELECT product, resource, description, quantity, minimum, rate_num, rate_den FROM billing_floors WHERE account = ? AND period = ? AND quantity < minimum ORDER BY key",
+        params![account, period],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?, r.get::<_, i64>(4)?, Rate { num: r.get(5)?, den: r.get(6)? })),
+    )?;
+    for (product, resource, description, quantity, minimum, rate) in floors {
+        let short = minimum - quantity;
+        out.push(Line {
+            product,
+            resource,
+            description,
+            quantity: short as f64 / 3_600_000.0,
+            unit: "hours".into(),
+            amount_nanos: rate.amount(short),
+        });
+    }
+    Ok(out)
+}
+
+pub fn usage_total(c: &Conn<'_>, account: &str, period: &str) -> code_sql::Result<Nanos> {
+    Ok(lines(c, account, period)?
+        .iter()
+        .map(|l| l.amount_nanos)
+        .sum())
+}
+
+pub fn cursor(c: &Conn<'_>, product: &str) -> code_sql::Result<String> {
+    Ok(c.query_row(
+        "SELECT cursor FROM billing_cursors WHERE product = ?",
+        params![product],
+        |r| r.get(0),
+    )
+    .optional()?
+    .unwrap_or_default())
+}
+
+pub fn set_cursor(c: &Conn<'_>, product: &str, cursor: &str, now: i64) -> code_sql::Result<()> {
+    c.execute(
+        "INSERT INTO billing_cursors (product, cursor, at) VALUES (?, ?, ?) ON CONFLICT (product) DO UPDATE SET cursor = excluded.cursor, at = excluded.at",
+        params![product, cursor, now],
+    )?;
+    Ok(())
+}
+
+/// Periods before `before` with usage and no settlement yet, per account.
+pub fn unsettled(c: &Conn<'_>, before: &str) -> code_sql::Result<Vec<(String, String)>> {
+    c.query(
+        "SELECT DISTINCT u.account, u.period FROM billing_usage u WHERE u.period < ?
+         AND NOT EXISTS (SELECT 1 FROM billing_settled s WHERE s.account = u.account AND s.period = u.period) ORDER BY u.period, u.account",
+        params![before],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+}
+
+pub fn pending_invoices(c: &Conn<'_>) -> code_sql::Result<Vec<(String, String, i64)>> {
+    c.query("SELECT account, period, due_cents FROM billing_settled WHERE state = 'pending' ORDER BY period, account", (), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+}

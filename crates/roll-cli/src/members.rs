@@ -99,7 +99,9 @@ pub enum Access {
     /// What a change would do to the last days' requests (admin): each request whose decision
     /// would differ. Changes nothing.
     ///   roll access simulate --token tok_x --rules rules.json --days 14
-    ///   roll access simulate --policy policy.json      (any of never, agents_ask, flow_guard)
+    ///   roll access simulate --policy policy.json      (any of never, agents_ask, flow_guard, unusual)
+    ///   roll access simulate --policy policy.json --replace
+    /// A policy file's lists (never, agents_ask) are added to the policy's; --replace replaces them.
     Simulate {
         /// The token whose rules change (with --rules).
         #[arg(long, requires = "rules", conflicts_with = "policy")]
@@ -107,9 +109,13 @@ pub enum Access {
         /// A JSON file of the token's new rules.
         #[arg(long, requires = "token")]
         rules: Option<std::path::PathBuf>,
-        /// A JSON file of the policy's new never, agents_ask or flow_guard.
+        /// A JSON file of a policy change: never, agents_ask, flow_guard or unusual. Its lists'
+        /// entries are added to the policy's (with --replace, they replace them).
         #[arg(long, required_unless_present = "token")]
         policy: Option<std::path::PathBuf>,
+        /// The policy file's lists replace the policy's (removals included), rather than adding to them.
+        #[arg(long, requires = "policy")]
+        replace: bool,
         /// Days of requests to replay (1-90).
         #[arg(long, default_value_t = 7)]
         days: i64,
@@ -230,8 +236,8 @@ fn invites_page(api: &Api, token: Option<&str>) -> String {
     let web = std::env::var("ROLL_WEB_URL").ok().filter(|u| !u.trim().is_empty()).unwrap_or_else(|| api.base.clone());
     let web = web.trim_end_matches('/');
     match token {
-        Some(t) => format!("{web}/dashboard/invites?token={t}"),
-        None => format!("{web}/dashboard/invites"),
+        Some(t) => format!("{web}/app/invites?token={t}"),
+        None => format!("{web}/app/invites"),
     }
 }
 
@@ -401,7 +407,7 @@ pub async fn access(api: &Api, as_json: bool, cmd: Access) -> anyhow::Result<()>
             if let Some(e) = &env {
                 q.append_pair("env", e);
             }
-            let url = format!("{}/dashboard/projects/{p}/members?{}", web(api), q.finish());
+            let url = format!("{}/app/projects/{p}/members?{}", web(api), q.finish());
             let started = chrono::Utc::now().timestamp_millis() - 5_000;
             if as_json && !wait {
                 println!("{}", json!({ "url": url }));
@@ -465,14 +471,14 @@ pub async fn access(api: &Api, as_json: bool, cmd: Access) -> anyhow::Result<()>
                 println!("ended {id}");
             }
         }
-        Access::Simulate { token, rules, policy, days, max } => {
+        Access::Simulate { token, rules, policy, replace, days, max } => {
             let file = |p: &std::path::Path| -> anyhow::Result<Value> {
                 let text = std::fs::read_to_string(p).map_err(|e| anyhow::anyhow!("reading {}: {e}", p.display()))?;
                 serde_json::from_str(&text).map_err(|e| anyhow::anyhow!("{} isn't JSON: {e}", p.display()))
             };
             let mut body = match (token, rules, policy) {
                 (Some(t), Some(r), None) => json!({ "token": t, "rules": file(&r)? }),
-                (None, None, Some(p)) => json!({ "policy": file(&p)? }),
+                (None, None, Some(p)) => json!({ "policy": file(&p)?, "replace": replace }),
                 _ => bail!("--token with --rules, or --policy"),
             };
             body["days"] = json!(days);
@@ -490,8 +496,14 @@ pub async fn access(api: &Api, as_json: bool, cmd: Access) -> anyhow::Result<()>
     Ok(())
 }
 
-/// A what-if's answer: each request whose decision would change, then the totals.
+/// A what-if's answer: how a policy file's lists were applied, each request whose decision would
+/// change, then the totals.
 fn print_simulation(out: &Value) {
+    match out["lists"].as_str() {
+        Some("added") => println!("never and agents_ask: the file's entries are added to the policy's (--replace replaces the lists)"),
+        Some("replaced") => println!("never and agents_ask: the file's lists replace the policy's"),
+        _ => {}
+    }
     for r in out["rows"].as_array().into_iter().flatten() {
         let who = r["grant"].as_str().or(r["user"].as_str()).unwrap_or("-");
         let resource = r["resource"].as_str().map(|x| format!(" {x}")).unwrap_or_default();

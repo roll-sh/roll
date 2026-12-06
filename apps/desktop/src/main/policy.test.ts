@@ -6,14 +6,14 @@ const origins: Origins = { app: "https://roll.sh", extra: ["https://github.com"]
 
 describe("navigation policy", () => {
   it("keeps the app's own origin in the window", () => {
-    expect(decideNavigation(origins, "https://roll.sh/dashboard/agents?thread=t1", false)).toEqual({ action: "allow" });
+    expect(decideNavigation(origins, "https://roll.sh/app/agents?thread=t1", false)).toEqual({ action: "allow" });
     expect(decideNavigation(origins, "https://github.com/login/oauth/authorize", false)).toEqual({ action: "allow" });
   });
 
   it("sends other web pages to the system browser", () => {
     for (const url of [
       "https://evil.example/",
-      "http://roll.sh/dashboard", // a different scheme is a different origin
+      "http://roll.sh/app", // a different scheme is a different origin
       "https://roll.sh.evil.example/",
       "https://roll.sh:8443/",
       "https://api.roll.sh/v1/code",
@@ -24,7 +24,7 @@ describe("navigation policy", () => {
   });
 
   it("never opens new windows: the app's own pages show in the main window, the rest outside", () => {
-    expect(decideNavigation(origins, "https://roll.sh/dashboard/code/ada/site/changes/2", true)).toEqual({ action: "main", url: "https://roll.sh/dashboard/code/ada/site/changes/2" });
+    expect(decideNavigation(origins, "https://roll.sh/app/code/ada/site/changes/2", true)).toEqual({ action: "main", url: "https://roll.sh/app/code/ada/site/changes/2" });
     expect(decideNavigation(origins, "https://github.com/ada/site/pull/2", true)).toEqual({ action: "external", url: "https://github.com/ada/site/pull/2" });
   });
 
@@ -43,7 +43,7 @@ describe("navigation policy", () => {
 
 describe("permissions", () => {
   it("grants only notifications, clipboard writes and fullscreen, to the app's top frame", () => {
-    expect(permissionAllowed(origins, "notifications", "https://roll.sh/dashboard/agents", true)).toBe(true);
+    expect(permissionAllowed(origins, "notifications", "https://roll.sh/app/agents", true)).toBe(true);
     expect(permissionAllowed(origins, "clipboard-sanitized-write", "https://roll.sh/x", true)).toBe(true);
     expect(permissionAllowed(origins, "fullscreen", "https://roll.sh/x", true)).toBe(true);
   });
@@ -89,10 +89,10 @@ describe("deep links", () => {
   });
 
   it("maps links to dashboard paths with escaped values", () => {
-    expect(deepLinkPath({ kind: "agents" })).toBe("/dashboard/agents");
-    expect(deepLinkPath({ kind: "thread", thread: "t_1" })).toBe("/dashboard/agents?focus=t%3At_1");
-    expect(deepLinkPath({ kind: "new" })).toBe("/dashboard/agents?new");
-    expect(deepLinkPath({ kind: "connect", code: "AB-CD" })).toBe("/dashboard/agents/connect?code=AB-CD");
+    expect(deepLinkPath({ kind: "agents" })).toBe("/app/agents");
+    expect(deepLinkPath({ kind: "thread", thread: "t_1" })).toBe("/app/agents?focus=t%3At_1");
+    expect(deepLinkPath({ kind: "new" })).toBe("/app/agents?new");
+    expect(deepLinkPath({ kind: "connect", code: "AB-CD" })).toBe("/app/agents/connect?code=AB-CD");
   });
 
   it("finds the link in a second instance's argv", () => {

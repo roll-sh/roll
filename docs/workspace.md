@@ -29,6 +29,9 @@ id), or empty for one made with the operator token. Its maker is also its first 
 - Names are unique per namespace, and a resource's place is per namespace: two people can each put
   the same resource on their own project's canvas. A shared project's canvas is one canvas.
 - A project lists the caller's `role` in it when they're a member.
+- A project can also be an **org's** (`owner` is its `org_…`, docs/orgs.md): made there with
+  `org` or moved in with `transfer`. It has no owner of its own: the org's owners and admins are
+  its admins, its members get the org's base project role, and roles anyone is given on it add up.
 
 ### What a canvas stands for
 
@@ -70,7 +73,7 @@ on its own. The New project dialog and the canvas's **Add → Repository** share
 (`components/workspace/repo-picker.tsx`) and one way of making the pick real
 (`lib/project-repos.ts`): a repository roll code already has is placed as it is; one roll's GitHub
 App can see is connected first (roll code imports and mirrors it); a new one is made empty. A
-project takes as many as it has. `/dashboard/code` only shows every repository as a card with its
+project takes as many as it has. `/app/code` only shows every repository as a card with its
 project (and puts a loose one in a project); a repository's own pages lead back to the project in
 their crumb. A repository's first page (`components/code/repo-overview.tsx`) is what's in it: the
 files at the default branch's head and the README, with what it is and its latest landings beside
@@ -149,7 +152,8 @@ Bodies are JSON. Every error is `{"error": string}`, plus a `code` when a produc
 | Route | Body | Answer |
 | --- | --- | --- |
 | `GET /v1/workspace/projects` | | `Project[]`, oldest first |
-| `POST /v1/workspace/projects` | `{name, description?, icon?}` | 201 `Project` |
+| `POST /v1/workspace/projects` | `{name, description?, icon?, org?}` | 201 `Project`; with `org` (a name or `org_…`) it's the org's, made by one of its admins (docs/orgs.md) |
+| `POST /v1/workspace/projects/{id}/transfer` | `{org}` | `Project`: moved into the org, by an admin of both (docs/orgs.md, "Transfer") |
 | `GET /v1/workspace/projects/{id}` | | `Project` |
 | `PATCH /v1/workspace/projects/{id}` | `{name?, description?, icon?}` | `Project` |
 | `DELETE /v1/workspace/projects/{id}?confirm=` | | 204 |
@@ -168,6 +172,7 @@ Bodies are JSON. Every error is `{"error": string}`, plus a `code` when a produc
 | `GET /v1/workspace/invites` | | the signed-in person's pending `Invite[]` |
 | `POST /v1/workspace/invites/{token}/accept` | | `Member` |
 | `POST /v1/workspace/invites/{token}/decline` | | 204 |
+| `/v1/orgs…`, `/v1/org-invites…` | | orgs, their members, invites and base permissions: docs/orgs.md |
 | `GET /v1/workspace/projects/{id}/groups` | | `GroupRole[]` |
 | `PUT /v1/workspace/projects/{id}/groups/{group}` | `{role, environments?}` | `GroupRole` |
 | `DELETE /v1/workspace/projects/{id}/groups/{group}` | | 204 |
@@ -219,7 +224,7 @@ docs/members.md is the design; these are its v1 routes.
   every environment that isn't protected, D3); `inactive` is a person who can't sign in now.
 - `Invite`: `{id, project, project_name, email, role, environments, state, created_by,
   created_at, expires_at}`. `POST …/invites` answers it with `url` once
-  (`<web>/dashboard/invites?token=rlv_…`, checksummed so leak scanning knows it), mails it to the address when it has an account, and
+  (`<web>/app/invites?token=rlv_…`, checksummed so leak scanning knows it), mails it to the address when it has an account, and
   stores only the token's hash. The link works for 7 days, once, for that address only; a new
   invite to the same address replaces the old one. The answer is the same whether or not the
   address has an account (D5: one without waits until roll's operator or an admin makes it).

@@ -174,10 +174,10 @@ async fn https_routes_by_host_and_tells_handlers_the_client() {
     let (_, body) = request(addr, "203.0.113.7:1", "roll.test", "/o/r.git/info/refs", &[], &c).await;
     assert_eq!(body, "git /git/o/r.git/info/refs 203.0.113.7");
     // Cloudflare's CF-Connecting-IP counts on a proxied hostname from a Cloudflare address…
-    let (_, body) = request(addr, "198.51.100.7:1", "roll.test", "/dashboard", &[("CF-Connecting-IP", "192.0.2.44")], &c).await;
-    assert_eq!(body, "dashboard /dashboard 192.0.2.44");
-    let (_, body) = request(addr, "203.0.113.7:1", "roll.test", "/dashboard", &[("CF-Connecting-IP", "192.0.2.44")], &c).await;
-    assert_eq!(body, "dashboard /dashboard 203.0.113.7", "not from anyone else");
+    let (_, body) = request(addr, "198.51.100.7:1", "roll.test", "/app", &[("CF-Connecting-IP", "192.0.2.44")], &c).await;
+    assert_eq!(body, "dashboard /app 192.0.2.44");
+    let (_, body) = request(addr, "203.0.113.7:1", "roll.test", "/app", &[("CF-Connecting-IP", "192.0.2.44")], &c).await;
+    assert_eq!(body, "dashboard /app 203.0.113.7", "not from anyone else");
     let (_, body) = request(addr, "198.51.100.7:1", "git.roll.test", "/o/r.git/info/refs", &[("CF-Connecting-IP", "192.0.2.44")], &direct).await;
     assert_eq!(body, "git /git/o/r.git/info/refs 198.51.100.7", "nor on a DNS-only hostname");
     let (s, _) = request(addr, "203.0.113.7:1", "ep1.pg.r1.roll.test", "/", &[], &c).await;

@@ -1,0 +1,113 @@
+import { ArrowUpRight } from "lucide-react";
+import type { BillingSummary, CheckoutPlan, Plan } from "@/lib/billing-api";
+import { contract, planRows } from "@/lib/billing-view";
+import { btn, primary } from "../ui";
+import { Card } from "./billing-month";
+
+/** What a plan's column offers the viewer: buy it, change to it in the portal, or nothing. */
+export type PlanAction = { kind: "current" } | { kind: "checkout"; plan: CheckoutPlan } | { kind: "portal"; label: string } | { kind: "none"; label?: string };
+
+/**
+ * One plan's action for an account: Checkout while there's no subscription; once there is, every
+ * change (up, down, cancelling to free) is the portal's. Enterprise is roll's to set up.
+ */
+export function planAction(p: Plan, s: Pick<BillingSummary, "plan" | "subscribed">, manages: boolean): PlanAction {
+  if (p.id === s.plan) return { kind: "current" };
+  if (contract(p)) return { kind: "none", label: "Talk to us" };
+  if (!manages) return { kind: "none" };
+  if (s.subscribed) return { kind: "portal", label: p.id === "free" ? "Cancel in portal" : "Switch in portal" };
+  if (p.checkout) return { kind: "checkout", plan: p.id as CheckoutPlan };
+  return { kind: "none" };
+}
+
+/**
+ * Every plan side by side (`GET /v1/billing/plans`): its price, included usage, default cap and
+ * its limits on machines. The current plan's column is marked; owners and admins act from the
+ * row under it. The first column stays put while a phone scrolls the rest.
+ */
+export function ComparePlans({
+  plans,
+  summary,
+  manages,
+  busy,
+  onCheckout,
+  onPortal,
+}: {
+  plans: Plan[];
+  summary: Pick<BillingSummary, "plan" | "subscribed">;
+  manages: boolean;
+  busy: string | null;
+  onCheckout: (plan: CheckoutPlan) => void;
+  onPortal: () => void;
+}) {
+  const rows = planRows(plans);
+  const current = (p: Plan) => p.id === summary.plan;
+  const cell = (p: Plan) => (current(p) ? "bg-fg/[0.03]" : "");
+  return (
+    <Card id="plans" title="Compare plans" aside="list prices, no discounts">
+      <div className="scroll-fade-x overflow-x-auto border-t border-line">
+        <table className="w-full min-w-[720px] border-collapse text-[12.5px]">
+          <thead>
+            <tr>
+              <th className="sticky left-0 z-10 w-40 bg-panel px-4 py-3 text-left align-bottom text-[11px] font-medium text-subtle">Plan</th>
+              {plans.map((p) => (
+                <th key={p.id} scope="col" className={`px-3 py-3 text-left align-bottom ${cell(p)}`}>
+                  <span className="flex items-center gap-1.5 text-[13.5px] font-semibold tracking-[-0.02em]">
+                    {p.name}
+                    {current(p) && (
+                      <span className="flex items-center gap-1 text-[11px] font-medium text-accent">
+                        <i aria-hidden className="size-1.5 rounded-full bg-accent" />
+                        Current
+                      </span>
+                    )}
+                  </span>
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((r) => (
+              <tr key={r.label} className="border-t border-line">
+                <th scope="row" className="sticky left-0 z-10 bg-panel px-4 py-2 text-left font-normal text-muted">
+                  {r.label}
+                </th>
+                {r.values.map((v, i) => (
+                  <td key={plans[i].id} className={`px-3 py-2 font-mono text-[12px] whitespace-nowrap tabular-nums ${cell(plans[i])} ${v === "—" || v === "Per contract" ? "text-subtle" : ""}`}>
+                    {v}
+                  </td>
+                ))}
+              </tr>
+            ))}
+            <tr className="border-t border-line">
+              <th scope="row" className="sticky left-0 z-10 bg-panel px-4 py-3" />
+              {plans.map((p) => {
+                const a = planAction(p, summary, manages);
+                return (
+                  <td key={p.id} className={`px-3 py-3 ${cell(p)}`}>
+                    {a.kind === "current" ? (
+                      <span className="text-[12px] text-muted">Your plan</span>
+                    ) : a.kind === "checkout" ? (
+                      <button type="button" className={`${primary} h-8 text-[12.5px]`} disabled={busy !== null} onClick={() => onCheckout(a.plan)}>
+                        {busy === `checkout:${a.plan}` ? "Opening…" : `Choose ${p.name}`}
+                      </button>
+                    ) : a.kind === "portal" ? (
+                      <button type="button" className={`${btn} h-8`} disabled={busy !== null} onClick={onPortal}>
+                        {a.label} <ArrowUpRight className="size-3.5" strokeWidth={1.5} />
+                      </button>
+                    ) : a.label ? (
+                      <span className="text-[12px] text-muted">{a.label}</span>
+                    ) : null}
+                  </td>
+                );
+              })}
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p className="px-4 py-3 text-[11.5px] leading-relaxed text-subtle">
+        A plan&apos;s price comes back as included usage on any roll product. Past it, usage is list price up to your spend cap. Paid plans start through Stripe Checkout; changing or
+        cancelling one is in Stripe&apos;s billing portal.
+      </p>
+    </Card>
+  );
+}

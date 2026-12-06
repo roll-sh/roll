@@ -7,7 +7,7 @@ import { Builder } from "./builder";
 import { ConnectPanel } from "./overview";
 import { AccessShell } from "./shell";
 
-/** `/dashboard/access/new`: the permission builder, then the token, shown once. */
+/** `/app/access/new`: the permission builder, then the token, shown once. */
 export function NewToken() {
   const [catalog, setCatalog] = useState<Catalog | null>(null);
   // The name takes focus without the page jumping to it: the heading and "What it may do" stay in
@@ -152,7 +152,7 @@ export function NewToken() {
                 <button type="submit" disabled={busy || problems.length > 0} className={primary}>
                   {busy ? <span className="shimmer">Creating…</span> : "Create token"}
                 </button>
-                <Link href="/dashboard/access" className={btn}>
+                <Link href="/app/access" className={btn}>
                   Cancel
                 </Link>
                 {problems.length > 0 && <span className="text-[12px] text-subtle">{problems[0]}</span>}
@@ -191,7 +191,7 @@ function Made({ made }: { made: { grant: Grant; token: string } }) {
           </div>
         </section>
         <ConnectPanel token={made.token} />
-        <Link href="/dashboard/access" className={btn}>
+        <Link href="/app/access" className={btn}>
           Done
         </Link>
       </div>

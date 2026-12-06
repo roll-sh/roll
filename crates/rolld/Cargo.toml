@@ -31,6 +31,7 @@ code-control.workspace = true
 code-github.workspace = true
 code-review.workspace = true
 roll-net.workspace = true
+roll-otlp.workspace = true
 code-preview.workspace = true
 futures.workspace = true
 http-body.workspace = true
@@ -76,6 +77,7 @@ roll-dns-update.workspace = true
 # roll secrets' public certificates: the edge's ACME client, over a guarded HTTP client of rolld's.
 instant-acme.workspace = true
 roll-workspace.workspace = true
+roll-billing.workspace = true
 roll-secrets.workspace = true
 # The deployment key wrapped by a cloud KMS: the interface, its settings and Google Cloud KMS.
 roll-secrets-wrap.workspace = true

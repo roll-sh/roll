@@ -12,7 +12,7 @@
 use axum::body::Body;
 use axum::http::{Method, Request};
 use http_body_util::BodyExt;
-use roll_secrets::links::{Field, Issued, Link, LinkProvider, Links, Mode, Planted, ReadMemo, SourceFailed};
+use roll_secrets::links::{Field, Issued, Link, LinkProvider, Links, Mode, Planted, ReadMemo, ResourceAsks, SourceFailed};
 use roll_secrets::{Error, KeySource, Keyring, Secrets, Value};
 use serde_json::{Value as Json, json};
 use std::collections::BTreeMap;
@@ -729,12 +729,12 @@ pub fn open(args: &crate::Args, home: &Path, workspace: Arc<roll_workspace::Work
     // the project's DNS provider credential.
     secrets.set_public_ca(Arc::new(public_ca::RollPublicCa::new(allow_private, &args.edge.cloudflare_api)?));
     // A member removed, demoted or gone (docs/members.md), or narrowed by a group change (one
-    // `group.lost` per person, naming the projects, docs/members-v1-1.md): their shared folders, one-time
+    // `group.lost` per person, naming the projects, docs/members-v1-1.md; an org's `org.lost`, docs/orgs.md): their shared folders, one-time
     // shares and leases end once they no longer hold what those need.
     let s = secrets.clone();
     workspace.on_event(Box::new(move |e| match (e.action.as_str(), &e.subject) {
         ("member.remove" | "member.leave" | "member.role", Some(user)) => s.member_changed(&e.project, user).map_err(|e| e.to_string()),
-        ("group.lost", Some(user)) => e.lost_projects().iter().try_for_each(|p| s.member_changed(p, user)).map_err(|e| e.to_string()),
+        ("group.lost" | "org.lost", Some(user)) => e.lost_projects().iter().filter(|p| !p.starts_with(roll_auth::roles::ORG_PREFIX)).try_for_each(|p| s.member_changed(p, user)).map_err(|e| e.to_string()),
         _ => Ok(()),
     }));
     // A workspace project that holds secrets goes only when a secrets admin confirms; then its
@@ -993,6 +993,47 @@ const fn issued(field: &'static str, label: &'static str, secret: bool, suggest:
     Field { field, label, modes: ISSUED, secret, suggest, credential: Some(credential) }
 }
 
+/// What linking `link` to a resource of one of roll's products asks of its writer on that resource
+/// ([`LinkProvider::link_asks`]), named as roll apps' links name it (`catalog::link_target`):
+/// `read` for where it is (a host, a bucket's name), `reveal` for a credential, live or issued, as
+/// a roll apps link does, and `more` beside it for an issued one that may do more than read and
+/// write the data (a bucket's admin key, a search key that deletes indices).
+fn canvas_asks(kind: &str, fields: &[Field], link: &Link, more: &[roll_auth::scope::Action]) -> Option<ResourceAsks> {
+    use roll_auth::scope::Action as A;
+    let (product, rkind) = roll_access::catalog::link_target(kind)?;
+    let credential = link.mode != Mode::Live || fields.iter().any(|f| f.field == link.field && f.secret);
+    let mut actions = vec![if credential { A::Reveal } else { A::Read }];
+    if link.mode != Mode::Live {
+        for a in more {
+            if !actions.contains(a) {
+                actions.push(*a);
+            }
+        }
+    }
+    Some(ResourceAsks { product, kind: rkind, actions })
+}
+
+/// A Postgres link's `permission`: `read`, or `write` (the default), which also has the branch's
+/// own role's rights. Anything else is refused, never taken for write.
+fn pg_writes(link: &Link) -> roll_secrets::Result<bool> {
+    match link.options.get("permission") {
+        None | Some(Json::Null) => Ok(true),
+        Some(Json::String(p)) if p == "read" => Ok(false),
+        Some(Json::String(p)) if p == "write" => Ok(true),
+        Some(_) => Err(Error::BadRequest("a postgres link's permission is read or write (left out: write)".into())),
+    }
+}
+
+/// A bucket link's `permission`: `read`, `write` (the default) or `admin`, as roll storage's keys
+/// take it. Anything else is refused when the link is written.
+fn bucket_permission(link: &Link) -> roll_secrets::Result<&str> {
+    match link.options.get("permission") {
+        None | Some(Json::Null) => Ok("write"),
+        Some(Json::String(p)) if matches!(p.as_str(), "read" | "write" | "admin") => Ok(p.as_str()),
+        Some(_) => Err(Error::BadRequest("a bucket link's permission is read, write or admin (left out: write)".into())),
+    }
+}
+
 /// Postgres: the branch's connection string (live), and roles of their own (managed or dynamic,
 /// made with `CREATE ROLE … VALID UNTIL` through the console's query route). Option `branch`
 /// (default `main`); option `permission` `read` or `write` (default) for a role.
@@ -1032,17 +1073,24 @@ impl Postgres {
 
     /// A lease's handle, checked before any SQL runs on its word as the superuser: its role is
     /// one `issue` makes ([`issued_role`]) and its endpoint is a branch's of the linked project.
-    /// `None`: it names neither, so nothing was issued.
-    fn handle<'a>(&self, project: &str, h: &'a Json) -> roll_secrets::Result<Option<(&'a str, &'a str)>> {
-        let (Some(role), Some(endpoint)) = (h["role"].as_str(), h["endpoint"].as_str()) else { return Ok(None) };
+    /// [`Held::Nothing`]: it names neither, so nothing was issued. [`Held::Gone`]: the project
+    /// (404) or the branch is gone, and its endpoint with every role on it, so there's nothing
+    /// left to end. A role name roll didn't make is refused whatever else is gone.
+    fn handle<'a>(&self, project: &str, h: &'a Json) -> roll_secrets::Result<Held<'a>> {
+        let (Some(role), Some(endpoint)) = (h["role"].as_str(), h["endpoint"].as_str()) else { return Ok(Held::Nothing) };
         if !issued_role(role) {
             return Err(Error::Internal("a lease names a role roll didn't make".into()));
         }
-        let p = self.0.call(Method::GET, &format!("/v1/projects/{}", enc(project)), None)?;
+        let path = format!("/v1/projects/{}", enc(project));
+        let p = match self.0.call_status(Method::GET, &path, None)? {
+            (s, _) if s == axum::http::StatusCode::NOT_FOUND => return Ok(Held::Gone),
+            (s, v) if !s.is_success() => return Err(Error::Link(format!("GET /v1/projects/{{id}}: {} {}", s.as_u16(), v.get("error").and_then(Json::as_str).unwrap_or(s.as_str())))),
+            (_, v) => v,
+        };
         if !p["branches"].as_array().into_iter().flatten().any(|b| b["endpoint"]["id"] == endpoint) {
-            return Err(Error::Internal("a lease names an endpoint that isn't its database's".into()));
+            return Ok(Held::Gone);
         }
-        Ok(Some((role, endpoint)))
+        Ok(Held::Role(role, endpoint))
     }
 
     /// A data copy's role on the link's branch, by the name it was given before it exists
@@ -1068,6 +1116,16 @@ impl Postgres {
         );
         Ok((endpoint, sql, url))
     }
+}
+
+/// What a Postgres lease's handle names now ([`Postgres::handle`]).
+enum Held<'a> {
+    /// No role: nothing was issued.
+    Nothing,
+    /// Its project or branch is gone, and the role with its endpoint.
+    Gone,
+    /// The role, on this endpoint of the linked project.
+    Role(&'a str, &'a str),
 }
 
 /// Whether `role` is a name `issue` makes: `roll_` and 12 lowercase letters and digits, which
@@ -1299,6 +1357,15 @@ impl LinkProvider for Postgres {
     fn name(&self, r#ref: &str) -> Option<String> {
         self.0.call(Method::GET, &format!("/v1/projects/{}", enc(r#ref)), None).ok()?["name"].as_str().map(Into::into)
     }
+    fn link_asks(&self, link: &Link) -> Option<ResourceAsks> {
+        canvas_asks(self.kind(), self.fields(), link, &[])
+    }
+    fn check(&self, link: &Link) -> roll_secrets::Result<()> {
+        if link.options.get("branch").is_some_and(|b| !b.is_string()) {
+            return Err(Error::BadRequest("a postgres link's branch is a branch's name or id".into()));
+        }
+        pg_writes(link).map(|_| ())
+    }
     fn read(&self, r#ref: &str, field: &str, link: &Link) -> roll_secrets::Result<Value> {
         self.read_in(r#ref, field, link, &mut ReadMemo::default())
     }
@@ -1336,9 +1403,9 @@ impl LinkProvider for Postgres {
         // not its name (`SET FALSE`): what this role makes is its own until it's revoked.
         // A role that only reads needs no owner: the branch's own role isn't made (or asked to
         // take the superuser's tables) for it.
-        let grants = match link.options.get("permission").and_then(Json::as_str) {
-            Some("read") => "GRANT pg_read_all_data TO {r};".to_string(),
-            _ => {
+        let grants = match pg_writes(link)? {
+            false => "GRANT pg_read_all_data TO {r};".to_string(),
+            true => {
                 let owner = url_part(&self.app_uri(r#ref, &b, true)?, "user")?;
                 let owner = format!("\"{}\"", owner.expose().replace('"', "\"\""));
                 format!("GRANT pg_read_all_data, pg_write_all_data TO {{r}}; GRANT ALL ON SCHEMA public TO {{r}}; GRANT {owner} TO {{r}} WITH INHERIT TRUE, SET FALSE;")
@@ -1374,7 +1441,11 @@ impl LinkProvider for Postgres {
     }
     /// A renewed lease: the role's `VALID UNTIL` follows (with the same 5 minutes of slack).
     fn renew(&self, r#ref: &str, h: &Json, until: i64) -> roll_secrets::Result<()> {
-        let Some((role, endpoint)) = self.handle(r#ref, h)? else { return Ok(()) };
+        let (role, endpoint) = match self.handle(r#ref, h)? {
+            Held::Nothing => return Ok(()),
+            Held::Gone => return Err(Error::Link(format!("postgres {ref}: the lease's branch is gone, and its role with it"))),
+            Held::Role(role, endpoint) => (role, endpoint),
+        };
         let at = chrono::DateTime::from_timestamp_millis(until + 5 * 60_000).ok_or_else(|| Error::BadRequest("a time out of range".into()))?.to_rfc3339();
         self.0.call(Method::POST, &format!("/v1/endpoints/{}/query", enc(endpoint)), Some(json!({ "sql": format!("{CATALOG_ONLY} ALTER ROLE {role} VALID UNTIL '{at}'") }))).map(|_| ())
     }
@@ -1386,13 +1457,21 @@ impl LinkProvider for Postgres {
     /// would run as it for a role that may only read. The branch's role is a member of
     /// `roll_owner` ([`OWNER_ROLE`]), so the tables stay the app's to change.
     fn revoke(&self, r#ref: &str, h: &Json) -> roll_secrets::Result<()> {
-        let Some((role, endpoint)) = self.handle(r#ref, h)? else { return Ok(()) };
+        self.revoke_or_gone(r#ref, h).map(|_| ())
+    }
+    /// A lease whose project or branch is gone ended with it: its role was on that endpoint.
+    fn revoke_or_gone(&self, r#ref: &str, h: &Json) -> roll_secrets::Result<bool> {
+        let (role, endpoint) = match self.handle(r#ref, h)? {
+            Held::Nothing => return Ok(false),
+            Held::Gone => return Ok(true),
+            Held::Role(role, endpoint) => (role, endpoint),
+        };
         let sql = format!(
             "{CATALOG_ONLY} \
              SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = '{role}'; \
              DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{role}') THEN {OWNER_ROLE} EXECUTE 'REASSIGN OWNED BY {role} TO roll_owner'; EXECUTE 'DROP OWNED BY {role}'; EXECUTE 'DROP ROLE {role}'; END IF; END $$;"
         );
-        self.0.call(Method::POST, &format!("/v1/endpoints/{}/query", enc(endpoint)), Some(json!({ "sql": sql }))).map(|_| ())
+        self.0.call(Method::POST, &format!("/v1/endpoints/{}/query", enc(endpoint)), Some(json!({ "sql": sql }))).map(|_| false)
     }
     /// A new password for the link's branch's own role, which `url`, `user` and `password` then
     /// read, asked as the caller (roll-access decides it on the product, as their own request).
@@ -1509,6 +1588,9 @@ impl LinkProvider for Redis {
     fn name(&self, r#ref: &str) -> Option<String> {
         self.0.call(Method::GET, &format!("/v1/redis/databases/{}", enc(r#ref)), None).ok()?["name"].as_str().map(Into::into)
     }
+    fn link_asks(&self, link: &Link) -> Option<ResourceAsks> {
+        canvas_asks(self.kind(), self.fields(), link, &[])
+    }
     fn read(&self, r#ref: &str, field: &str, _: &Link) -> roll_secrets::Result<Value> {
         let d = self.0.call(Method::GET, &format!("/v1/redis/databases/{}", enc(r#ref)), None)?;
         match field {
@@ -1551,6 +1633,9 @@ impl LinkProvider for Stream {
     }
     fn name(&self, r#ref: &str) -> Option<String> {
         self.0.call(Method::GET, &format!("/v1/streams/{}", enc(r#ref)), None).ok()?["name"].as_str().map(Into::into)
+    }
+    fn link_asks(&self, link: &Link) -> Option<ResourceAsks> {
+        canvas_asks(self.kind(), self.fields(), link, &[])
     }
     fn read(&self, r#ref: &str, field: &str, _: &Link) -> roll_secrets::Result<Value> {
         let s = self.0.call(Method::GET, &format!("/v1/streams/{}", enc(r#ref)), None)?;
@@ -1604,15 +1689,37 @@ impl LinkProvider for Bucket {
         text(&s, &format!("/{field}"))
     }
     fn issue(&self, r#ref: &str, _: &str, link: &Link, label: &str, _: Option<u64>) -> roll_secrets::Result<Issued> {
-        let permission = link.options.get("permission").and_then(Json::as_str).unwrap_or("write");
+        let permission = bucket_permission(link)?;
         let k = self.0.call(Method::POST, "/v1/storage/keys", Some(json!({ "name": label.chars().take(64).collect::<String>(), "permission": permission, "buckets": [r#ref] })))?;
         let id = text(&k, "/id")?;
         let parts = BTreeMap::from([("access_key_id".to_string(), id.clone()), ("secret_access_key".to_string(), text(&k, "/secret_access_key")?)]);
         Ok(Issued { expires_at: None, parts, handle: json!({ "id": id.expose() }) })
     }
-    fn revoke(&self, _: &str, h: &Json) -> roll_secrets::Result<()> {
+    /// Deletes the key, once roll storage shows it's one `issue` makes for this bucket: an account
+    /// key (no IAM user) limited to exactly this bucket. The route deletes any key of the account
+    /// (the root's, another bucket's), so a handle's word alone never does. One that's gone
+    /// already is done.
+    fn revoke(&self, r#ref: &str, h: &Json) -> roll_secrets::Result<()> {
         let Some(id) = h["id"].as_str() else { return Ok(()) };
+        let keys = self.0.call(Method::GET, "/v1/storage/keys", None)?;
+        let Some(k) = keys.as_array().into_iter().flatten().find(|k| k["id"] == id) else { return Ok(()) };
+        if k["buckets"] != json!([r#ref]) || !k["user"].is_null() {
+            return Err(Error::Internal("a lease names a storage key roll secrets didn't make for its bucket".into()));
+        }
         self.0.delete_gone(&format!("/v1/storage/keys/{}", enc(id)))
+    }
+    fn check(&self, link: &Link) -> roll_secrets::Result<()> {
+        bucket_permission(link).map(|_| ())
+    }
+    /// An admin key configures and deletes the bucket; a write key changes its objects.
+    fn link_asks(&self, link: &Link) -> Option<ResourceAsks> {
+        use roll_auth::scope::Action as A;
+        let more: &[A] = match bucket_permission(link) {
+            Ok("read") => &[],
+            Ok("write") => &[A::Write],
+            _ => &[A::Admin],
+        };
+        canvas_asks(self.kind(), self.fields(), link, more)
     }
 }
 
@@ -1639,6 +1746,9 @@ impl LinkProvider for Nosql {
     }
     fn name(&self, r#ref: &str) -> Option<String> {
         self.0.call(Method::GET, &format!("/v1/nosql/databases/{}", enc(r#ref)), None).ok()?["name"].as_str().map(Into::into)
+    }
+    fn link_asks(&self, link: &Link) -> Option<ResourceAsks> {
+        canvas_asks(self.kind(), self.fields(), link, &[])
     }
     fn read(&self, r#ref: &str, field: &str, _: &Link) -> roll_secrets::Result<Value> {
         let d = self.0.call(Method::GET, &format!("/v1/nosql/databases/{}", enc(r#ref)), None)?;
@@ -1774,6 +1884,9 @@ impl LinkProvider for Queue {
             return Err(Error::Internal("a lease names a queue user roll didn't make".into()));
         }
         self.0.delete_gone(&format!("/v1/queues/users/{}", enc(user)))
+    }
+    fn link_asks(&self, link: &Link) -> Option<ResourceAsks> {
+        canvas_asks(self.kind(), self.fields(), link, &[])
     }
     fn check(&self, link: &Link) -> roll_secrets::Result<()> {
         if link.mode != Mode::Live && Self::patterns(Self::permission(link)).is_none() {
@@ -1924,6 +2037,19 @@ impl LinkProvider for Search {
     }
     fn name(&self, r#ref: &str) -> Option<String> {
         self.0.call(Method::GET, &format!("/v1/search/clusters/{}", enc(r#ref)), None).ok()?["name"].as_str().map(Into::into)
+    }
+    /// What making its key asks on roll search (catalog's `search_key_action`): `write` for an
+    /// append key, `delete` for a data key (it deletes indices and sets lifecycle policies), and
+    /// `admin` for anything `key_options` refuses.
+    fn link_asks(&self, link: &Link) -> Option<ResourceAsks> {
+        use roll_auth::scope::Action as A;
+        let more: &[A] = match Self::key_options(link) {
+            Ok(("read", _)) => &[],
+            Ok(("append", _)) => &[A::Write],
+            Ok(("data", _)) => &[A::Delete],
+            _ => &[A::Admin],
+        };
+        canvas_asks(self.kind(), SEARCH_FIELDS, link, more)
     }
     fn read(&self, r#ref: &str, field: &str, link: &Link) -> roll_secrets::Result<Value> {
         self.read_in(r#ref, field, link, &mut ReadMemo::default())
@@ -2084,6 +2210,18 @@ pub struct People {
     pub accounts: Arc<roll_accounts::Accounts>,
     pub code: Option<Arc<code_control::Code>>,
     pub search: Option<Arc<search_control::Control>>,
+    /// The workspace, for an org's own resources (docs/orgs.md): weak, as the workspace holds
+    /// this.
+    pub workspace: std::sync::Weak<roll_workspace::Workspace>,
+}
+
+impl People {
+    /// The name of org `org`'s roll code owner (`org_…`), now.
+    fn org_code_owner(&self, org: &str) -> Option<String> {
+        let ws = self.workspace.upgrade()?;
+        let id = ws.org(roll_workspace::Scope::All, org).ok()?.code_owner?;
+        self.code.as_ref()?.db.owner_by_id(&id).ok()??.name.into()
+    }
 }
 
 impl roll_secrets::People for People {
@@ -2159,6 +2297,10 @@ impl roll_workspace::People for People {
         Some(roll_workspace::Person { handle: u.handle, email: Some(u.email).filter(|e| !e.is_empty()), admin: u.admin })
     }
 
+    fn user_by_handle(&self, handle: &str) -> Option<String> {
+        self.accounts.user_by_handle(handle).ok().flatten()
+    }
+
     fn scim_groups_on(&self, connection: &str) -> bool {
         self.accounts.scim_groups_on(connection)
     }
@@ -2185,6 +2327,10 @@ impl roll_workspace::People for People {
 /// A failed lookup is a no.
 impl roll_workspace::Owners for People {
     fn trusts(&self, user: &str, kind: roll_workspace::Kind, r#ref: &str) -> bool {
+        // An org's projects stand for its own repos (docs/orgs.md).
+        if user.starts_with(roll_auth::roles::ORG_PREFIX) {
+            return kind == roll_workspace::Kind::Repo && roll_secrets::access::owns_repo(self.org_code_owner(user).as_deref(), r#ref);
+        }
         let Ok(Some(p)) = roll_secrets::People::person(self, user) else { return false };
         p.admin || self.owns(user, kind, r#ref)
     }
@@ -2422,8 +2568,10 @@ impl apps_control::integrations::SecretSource for ForApps {
                 Err(e) => return Err(e.into()),
             };
             // roll secrets narrows an untrusted environment's reader itself (no protected
-            // environment, no sensitive key); dynamic keys are left out here.
-            let (mut v, own) = read_service(&service, |path| secrets.values_for(&project, &env, path, true, Some(&consumer), !untrusted, &caller))?;
+            // environment, no sensitive key). Dynamic keys are never issued here: a service's
+            // credential can't end with a lease, so one refuses the deploy below, and nothing is
+            // minted (a role made, a lease kept) for a deploy that's refused.
+            let (mut v, own) = read_service(&service, |path| secrets.values_for(&project, &env, path, true, Some(&consumer), false, &caller))?;
             not_app_links(&secrets, &project, &env, &service, &mut v);
             if untrusted {
                 for p in &v.problems {
@@ -3501,6 +3649,27 @@ impl roll_secrets::Workloads for Workloads {
         Ok(states.into_iter().map(|s| roll_secrets::ChainState { chain: s.chain, state: s.state, refreshed_at: s.refreshed_at, expires_at: s.expires_at, revoked_at: s.revoked_at, revoked_why: s.revoked_why }).collect())
     }
 
+    /// As the gate decides a request about the resource: resolved as one (`Access::resource_as`), a
+    /// person's session with what they own of the product (`Access::own_rule`), as its `judge` adds.
+    fn grant_allows(&self, g: &roll_auth::Grant, product: &str, kind: &str, id: &str, action: roll_auth::scope::Action) -> bool {
+        let mut scope = (*g.scope).clone();
+        if g.kind == roll_auth::GrantKind::Session
+            && let Some(user) = g.user.as_deref()
+        {
+            scope.0.extend(self.0.own_rule(product, user));
+        }
+        let r = self.0.resource_as(g.user.is_some(), product, kind, id);
+        scope.outcome(&roll_auth::scope::Target::One(r), action) == roll_auth::scope::Outcome::Allow
+    }
+
+    fn person_reaches(&self, user: &str, product: &str, kind: &str, id: &str, action: roll_auth::scope::Action) -> bool {
+        self.0.person_reaches(user, product, kind, id, action)
+    }
+
+    fn token_reaches(&self, grant: &str, product: &str, kind: &str, id: &str, action: roll_auth::scope::Action) -> bool {
+        self.0.grant_reaches(grant, product, kind, id, action)
+    }
+
     /// Only tokens whose rules (and rules approved for a while) can name `project` are read
     /// (`Store::naming`, one indexed read whatever the number of tokens) and resolved.
     fn grants_naming(&self, project: &str) -> roll_secrets::Result<Vec<roll_auth::Grant>> {
@@ -4267,7 +4436,7 @@ mod tests {
         let (_, invite, _) = accounts.invite("operator", "dev@example.com", false, None).unwrap();
         let mail = accounts.email_start("chal-test", "dev@example.com", Some(&invite), None, None).unwrap().unwrap();
         let (user, _) = accounts.email_verify("chal-test", mail.subject.split(' ').next().unwrap()).unwrap();
-        let q = Queues::start(Some(super::People { accounts: accounts.clone(), code: None, search: None })).await;
+        let q = Queues::start(Some(super::People { accounts: accounts.clone(), code: None, search: None, workspace: std::sync::Weak::new() })).await;
         let mine = q.ws.create(&user, "side-project", "", None).unwrap().id;
         q.ws.place(roll_workspace::Scope::Member(&user), &mine, roll_workspace::Kind::Queue, "orders", 0.0, 0.0).unwrap();
         let path = format!("/v1/secrets/projects/{mine}/environments/production/secrets/AMQP_URL");

@@ -34,7 +34,7 @@ describe("roll code on a thread", () => {
     await userEvent.click(within(form).getByRole("button", { name: "Publish" }));
     const done = await screen.findByRole("status", { name: "Published" });
     expect(h.command).toHaveBeenLastCalledWith("mch_1", expect.any(String), { type: "thread.publish", thread: "thr_1", message: "Fix the flaky queue test", land: true });
-    expect(within(done).getByRole("link", { name: /change #42/ })).toHaveAttribute("href", "/dashboard/code/acme/roll/changes/42");
+    expect(within(done).getByRole("link", { name: /change #42/ })).toHaveAttribute("href", "/acme/roll/changes/42");
     expect(within(done).getByRole("list", { name: "Blockers" })).toHaveTextContent("check `test` hasn't passed");
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });

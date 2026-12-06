@@ -52,6 +52,7 @@ import {
 import { useWorkspace } from "@/lib/workspace-store";
 import { Link } from "../link";
 import { btn, Connecting, CopyButton, danger, EmptyPanel, enterSubmits, ErrorNote, input, Panel, primary, useCopy } from "../ui";
+import { PolicyReview, type PendingEdit } from "./policy-review";
 import { WhatWouldChange } from "./what-would-change";
 import { MachineClients } from "./machine-clients";
 import { McpServers } from "./mcp-servers";
@@ -65,7 +66,7 @@ const Builder = onDemand(() => import("./builder").then((m) => m.Builder));
 const EnterprisePanel = onDemand(() => import("./enterprise").then((m) => m.EnterprisePanel));
 const LATER = [Builder, EnterprisePanel];
 
-/** `/dashboard/access`: how to connect a client, and every token and connection with what it may do. */
+/** `/app/access`: how to connect a client, and every token and connection with what it may do. */
 export function AccessOverview() {
   useWarm(LATER, true);
   const { data: grants, error, refresh } = usePoll(() => accessApi.tokens(), 10_000);
@@ -271,7 +272,7 @@ export function ConnectPanel({ token }: { token?: string }) {
         {!token && (
           <p className="text-[12px] text-subtle">
             With OAuth you choose what the client may do when it connects, and can narrow or revoke it here. For CI or a client
-            without OAuth, <Link href="/dashboard/access/new" className="text-accent hover:underline">make a token</Link> and send it as{" "}
+            without OAuth, <Link href="/app/access/new" className="text-accent hover:underline">make a token</Link> and send it as{" "}
             <code className="font-mono">Authorization: Bearer</code>.
           </p>
         )}
@@ -302,7 +303,7 @@ function Attention({ list, refresh }: { list: Checkup[]; refresh: () => Promise<
       <ul className="divide-y divide-line">
         {shown.map((c) => (
           <li key={c.grant.id} className="space-y-1 px-5 py-3 text-[12px]">
-            <Link href={`/dashboard/access/tokens/${encodeURIComponent(c.grant.id)}`} className="text-[13px] font-medium hover:underline">
+            <Link href={`/app/access/tokens/${encodeURIComponent(c.grant.id)}`} className="text-[13px] font-medium hover:underline">
               {c.grant.name}
             </Link>
             {c.findings.map((f) => (
@@ -313,7 +314,7 @@ function Attention({ list, refresh }: { list: Checkup[]; refresh: () => Promise<
                     {FIX_LABEL[f.fix]}
                   </button>
                 ) : (
-                  <Link href={`/dashboard/access/tokens/${encodeURIComponent(c.grant.id)}`} className={btn}>
+                  <Link href={`/app/access/tokens/${encodeURIComponent(c.grant.id)}`} className={btn}>
                     {FIX_LABEL[f.fix]}
                   </Link>
                 )}
@@ -416,7 +417,7 @@ function Alerts({ list }: { list: Alert[] }) {
             <li key={a.seq} className="flex flex-wrap items-baseline gap-x-3 gap-y-1 px-5 py-2.5 text-[12px]">
               <span className="min-w-0 flex-1">{text}</span>
               {grant && (
-                <Link href={`/dashboard/access/tokens/${encodeURIComponent(grant)}`} className="text-accent hover:underline">
+                <Link href={`/app/access/tokens/${encodeURIComponent(grant)}`} className="text-accent hover:underline">
                   Open token
                 </Link>
               )}
@@ -449,7 +450,7 @@ function Grants({ grants, refresh }: { grants: Grant[]; refresh: () => Promise<v
           A token gives an agent, a CI job or a script exactly what you choose: which products, which projects, which actions, and
           for how long. Connections from MCP clients show up here too.
         </p>
-        <Link href="/dashboard/access/new" className={btn}>
+        <Link href="/app/access/new" className={btn}>
           Make a token
         </Link>
       </EmptyPanel>
@@ -631,7 +632,7 @@ export function GrantRow({ g, refresh, linked = true, kindLabel }: { g: Grant; r
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
             {linked ? (
-              <Link title={g.name} href={`/dashboard/access/tokens/${encodeURIComponent(g.id)}`} className="truncate text-[14px] font-medium hover:underline">
+              <Link title={g.name} href={`/app/access/tokens/${encodeURIComponent(g.id)}`} className="truncate text-[14px] font-medium hover:underline">
                 {g.name}
               </Link>
             ) : (
@@ -797,7 +798,7 @@ export function GrantRow({ g, refresh, linked = true, kindLabel }: { g: Grant; r
             <TryIt grant={g.id} />
           </li>
           <li className="pt-1">
-            <Link href={`/dashboard/access/audit?grant=${encodeURIComponent(g.id)}`} className="text-[12px] text-accent hover:underline">
+            <Link href={`/app/access/audit?grant=${encodeURIComponent(g.id)}`} className="text-[12px] text-accent hover:underline">
               What it did →
             </Link>
           </li>
@@ -910,7 +911,6 @@ function PolicyPanel({ removesGuardrails }: { removesGuardrails: boolean }) {
   const [days, setDays] = useState("");
   const [idle, setIdle] = useState("");
   const [wait, setWait] = useState("");
-  const [error, setError] = useState<string | null>(null);
   useEffect(() => {
     accessApi
       .policy()
@@ -928,15 +928,35 @@ function PolicyPanel({ removesGuardrails }: { removesGuardrails: boolean }) {
     const t = setTimeout(() => setSaved(0), 2000);
     return () => clearTimeout(t);
   }, [saved]);
+  const [pending, setPending] = useState<PendingEdit | null>(null);
   if (!p) return null;
-  const save = async (next: Policy) => {
-    setError(null);
-    try {
-      setP(await accessApi.setPolicy(next));
-      setSaved(Date.now());
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    }
+  // The fields typed into show the policy as it is again when an edit isn't saved.
+  const reset = (v: Policy) => {
+    setDays(v.max_days ? String(v.max_days) : "");
+    setIdle(v.max_idle_days ? String(v.max_idle_days) : "");
+    setWait(v.approval_wait_minutes ? String(v.approval_wait_minutes) : "");
+  };
+  // Every edit goes through the review first (what it changes, and its what-if): saved only from
+  // there. Answers whether it was saved, so a form closes only then.
+  const save = (next: Policy) =>
+    new Promise<boolean>((answer) => {
+      if (JSON.stringify(next) === JSON.stringify(p)) return answer(false);
+      pending?.done(false);
+      setPending({
+        before: p,
+        after: next,
+        done: (yes) => {
+          setPending(null);
+          if (!yes) reset(p);
+          answer(yes);
+        },
+      });
+    });
+  const apply = async (next: Policy) => {
+    const stored = await accessApi.setPolicy(next);
+    setP(stored);
+    reset(stored);
+    setSaved(Date.now());
   };
   const days_ = (value: string, set: (v: string) => void, commit: (v: number | null) => void, label: string, placeholder = "∞") => (
     <input
@@ -1015,12 +1035,8 @@ function PolicyPanel({ removesGuardrails }: { removesGuardrails: boolean }) {
           <Guardrails list={p.never ?? []} save={(never) => save({ ...p, never })} removes={removesGuardrails} />
           <OAuthClients list={p.oauth_clients ?? []} save={(oauth_clients) => save({ ...p, oauth_clients })} />
         </div>
-        {error && (
-          <div className="px-5 py-3">
-            <ErrorNote error={error} />
-          </div>
-        )}
       </div>
+      <PolicyReview pending={pending} save={apply} />
     </Panel>
   );
 }
@@ -1047,7 +1063,7 @@ function PolicyRow({ title, note, children }: { title: string; note: string; chi
  * Stripe's confirmation before refunds. Only calls through roll's MCP server; CI calling the API
  * isn't an agent.
  */
-function AgentAsks({ rules, save }: { rules: AskRule[]; save: (next: AskRule[]) => Promise<void> }) {
+function AgentAsks({ rules, save }: { rules: AskRule[]; save: (next: AskRule[]) => Promise<boolean> }) {
   const [adding, setAdding] = useState(false);
   const [product, setProduct] = useState("apps");
   const [action, setAction] = useState("deploy");
@@ -1057,8 +1073,7 @@ function AgentAsks({ rules, save }: { rules: AskRule[]; save: (next: AskRule[]) 
     const rule: AskRule = { product };
     if (action !== "any") rule.actions = [action as Action];
     if (list.length) rule.environments = list;
-    await save([...rules, rule]);
-    setAdding(false);
+    if (await save([...rules, rule])) setAdding(false);
   };
   return (
     <div className="flex flex-wrap items-center gap-2 text-[12px] text-muted">
@@ -1112,7 +1127,7 @@ function AgentAsks({ rules, save }: { rules: AskRule[]; save: (next: AskRule[]) 
  * AWS's control policies say it. Admins add them; only the operator's own token removes one, so
  * a signed-in admin isn't offered a Remove that would only be refused (`removes`).
  */
-function Guardrails({ list, save, removes }: { list: Never[]; save: (next: Never[]) => Promise<void>; removes: boolean }) {
+function Guardrails({ list, save, removes }: { list: Never[]; save: (next: Never[]) => Promise<boolean>; removes: boolean }) {
   const [adding, setAdding] = useState(false);
   const [product, setProduct] = useState("postgres");
   const [action, setAction] = useState<Action>("delete");
@@ -1126,8 +1141,7 @@ function Guardrails({ list, save, removes }: { list: Never[]; save: (next: Never
     return entry;
   };
   const add = async () => {
-    await save([...list, draft()]);
-    setAdding(false);
+    if (await save([...list, draft()])) setAdding(false);
   };
   return (
     <div className="flex flex-wrap items-center gap-2 text-[12px] text-muted">
@@ -1171,9 +1185,6 @@ function Guardrails({ list, save, removes }: { list: Never[]; save: (next: Never
           <button onClick={() => setAdding(false)} className="text-subtle hover:text-fg">
             Cancel
           </button>
-          <span className="w-full">
-            <WhatWouldChange change={{ policy: { never: [...list, draft()] } }} />
-          </span>
         </span>
       ) : (
         <button onClick={() => setAdding(true)} className="text-accent hover:underline">
@@ -1188,13 +1199,12 @@ function Guardrails({ list, save, removes }: { list: Never[]; save: (next: Never
  * The OAuth clients that may connect (the policy's oauth_clients): Atlassian's allowlist of AI
  * clients. Empty: any client a person consents to.
  */
-function OAuthClients({ list, save }: { list: string[]; save: (next: string[]) => Promise<void> }) {
+function OAuthClients({ list, save }: { list: string[]; save: (next: string[]) => Promise<boolean> }) {
   const [entry, setEntry] = useState("");
   const add = async () => {
     const e = entry.trim();
     if (!e || list.includes(e)) return;
-    await save([...list, e]);
-    setEntry("");
+    if (await save([...list, e])) setEntry("");
   };
   return (
     <div className="flex flex-wrap items-center gap-2 text-[12px] text-muted">
@@ -1228,7 +1238,7 @@ function OAuthClients({ list, save }: { list: string[]; save: (next: string[]) =
   );
 }
 
-function ApprovalRules({ rules, save }: { rules: ApprovalRule[]; save: (next: ApprovalRule[]) => Promise<void> }) {
+function ApprovalRules({ rules, save }: { rules: ApprovalRule[]; save: (next: ApprovalRule[]) => Promise<boolean> }) {
   const [adding, setAdding] = useState(false);
   const [product, setProduct] = useState("secrets");
   const [action, setAction] = useState("reveal");
@@ -1241,8 +1251,7 @@ function ApprovalRules({ rules, save }: { rules: ApprovalRule[]; save: (next: Ap
     if (action !== "any") rule.actions = [action as Action];
     if (list(env).length) rule.environments = list(env);
     if (list(approvers).length) rule.approvers = list(approvers);
-    await save([...rules, rule]);
-    setAdding(false);
+    if (await save([...rules, rule])) setAdding(false);
   };
   return (
     <div className="flex flex-wrap items-center gap-2 text-[12px] text-muted">

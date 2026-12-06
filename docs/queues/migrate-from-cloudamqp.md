@@ -133,7 +133,7 @@ step 4.
 
 ## Cost
 
-**Queues → Usage** in the dashboard (`/dashboard/queues/usage`) and `roll queues usage` price
+**Queues → Usage** in the dashboard (`/app/queues/usage`) and `roll queues usage` price
 your metered workload on roll. They also show the CloudAMQP plan that fits it: a shared plan
 for small workloads, otherwise a dedicated 3-node cluster. Read the figures there, because
 they follow the code's current price tables.

@@ -6,7 +6,10 @@
 //! An IAM user holds at most two keys, which take turns: each issue (`managed` links: linking,
 //! every `rotate_days`, `…/rotate`) creates a key, and the one it replaces is deleted when its
 //! grace period ends. A user that already has two keys is refused, never pruned: one of them may be
-//! in use (a key of the customer's, the previous one still in its grace, another environment's).
+//! in use (a key of the customer's, the previous one still in its grace). So a user's credential is
+//! the project's one (`exclusive`): the folders of one environment share it, and another
+//! environment's link is refused, as each holder would otherwise take a slot and leave none to
+//! rotate into.
 
 use crate::access::{Action, Caller, Scope};
 use crate::aws::{Sts, external_id};
@@ -106,6 +109,14 @@ impl LinkProvider for Provider {
 
     fn maker(&self, r#ref: &str) -> Option<(String, String)> {
         self.db.read(|c| c.query_row("SELECT project_id, created_by FROM aws_users WHERE id = ?", [r#ref], |r| Ok((r.get(0)?, r.get(1)?))).optional()).ok().flatten()
+    }
+
+    /// An IAM user has two key slots: a rotation needs the free one while the old key's grace
+    /// runs. Two holders (folders or environments) would each take one, and every rotation of
+    /// either would be refused `in_use` for good, so the project has one credential per user,
+    /// as a Cognito app client does.
+    fn exclusive(&self) -> bool {
+        true
     }
 
     /// The user's keys are made and deleted as the project's AWS role: that role's maker counts too.

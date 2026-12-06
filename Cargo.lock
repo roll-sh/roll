@@ -2145,6 +2145,7 @@ dependencies = [
  "rand 0.8.8",
  "reqwest",
  "roll-auth",
+ "roll-billing",
  "roll-cluster",
  "roll-net",
  "roll-secrets",
@@ -8010,6 +8011,7 @@ dependencies = [
  "roll-cluster",
  "roll-net",
  "roll-oidc",
+ "roll-otlp",
  "roll-secrets-chain",
  "roll-secrets-ref",
  "roll-workspace",
@@ -8089,6 +8091,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "roll-billing"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "bytes",
+ "chrono",
+ "code-sql",
+ "hex",
+ "hmac 0.12.1",
+ "http-body-util",
+ "reqwest",
+ "roll-auth",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tower",
+ "tracing",
+ "url",
+]
+
+[[package]]
 name = "roll-cli"
 version = "0.1.0"
 dependencies = [
@@ -8138,6 +8165,7 @@ dependencies = [
  "roll-access",
  "roll-accounts",
  "roll-auth",
+ "roll-billing",
  "roll-cluster",
  "roll-fetch",
  "roll-gateway",
@@ -8372,6 +8400,18 @@ dependencies = [
  "ring",
  "serde_json",
  "tracing",
+]
+
+[[package]]
+name = "roll-otlp"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "reqwest",
+ "roll-net",
+ "serde_json",
+ "url",
 ]
 
 [[package]]
@@ -8622,6 +8662,7 @@ dependencies = [
  "roll-access",
  "roll-accounts",
  "roll-auth",
+ "roll-billing",
  "roll-cluster",
  "roll-dns-update",
  "roll-edge",
@@ -8631,6 +8672,7 @@ dependencies = [
  "roll-mcp",
  "roll-net",
  "roll-oidc",
+ "roll-otlp",
  "roll-previews",
  "roll-secrets",
  "roll-secrets-wrap",
@@ -9506,6 +9548,7 @@ dependencies = [
  "roll-auth",
  "roll-cluster",
  "roll-net",
+ "roll-otlp",
  "roll-secrets",
  "rsa 0.9.10",
  "rusqlite",
