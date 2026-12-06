@@ -571,6 +571,10 @@ CREATE TABLE IF NOT EXISTS restore_points (
 );
 ";
 
+/// A page against the baseline's at its path: how much differs (basis points), the change's
+/// signature, and why it wasn't compared when it wasn't.
+type PageAgainstBase = (String, Option<i64>, Option<String>, Option<&'static str>);
+
 /// [`Store::set_page_shots`]'s rows, prepared: path, PNG, errors, the one before, change, report.
 type PageShotRow = (String, String, i64, Option<(String, String)>, Option<i64>, Option<String>);
 
@@ -2910,7 +2914,7 @@ impl Store {
                 _ => Some("no baseline yet: main hasn't replayed this flow at the change's merge base"),
             }
         };
-        let page_bps: Vec<(String, Option<i64>, Option<String>, Option<&str>)> = ours
+        let page_bps: Vec<PageAgainstBase> = ours
             .pages
             .iter()
             .map(|(path, png)| match unlike(path) {
