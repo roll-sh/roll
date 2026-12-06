@@ -20,7 +20,7 @@
 //!   conflict), goes to `<index>-dead-letter` with its partition, offset, key, the value's text (at
 //!   most [`DEAD_VALUE_MAX`] bytes) and why, and the pipe goes on. The job counts them
 //!   (`metadata.dead_lettered_count`) and names the last (`metadata.last_dead_letter`).
-//! - **Backpressure.** A bulk the cluster refuses with 429 (whole, or any item) keeps the cursor
+//! - **Backpressure.** A bulk the cluster refuses with 429 or can't take now (5xx; whole, or any item) keeps the cursor
 //!   where it was and is sent again after a backoff (1 s, doubling, at most 30 s); after
 //!   [`MAX_RETRIES`] the job ends in error with the cursor unmoved, and the next one retries.
 //! - **Bounds.** A page is at most [`PAGE_RECORDS`] records and [`PAGE_BYTES`] bytes (the stream
@@ -178,7 +178,7 @@ struct Planned {
 /// cursor.
 pub async fn sync(cluster: &crate::cluster::Cluster, cid: &str, values: &super::config::Values, sink: &mut Sink<'_>, cursor: &Value) -> Result<Value, Stop> {
     let link = link_of(&cluster.state(), cid).ok_or_else(|| {
-        Stop::Failed(format!("this roll_stream connector wasn't linked through roll's API (POST /v1/search/clusters/{{id}}/connectors/roll-stream), which checks the right to read the stream"))
+        Stop::Failed("this roll_stream connector wasn't linked through roll's API (POST /v1/search/clusters/{id}/connectors/roll-stream), which checks the right to read the stream".into())
     })?;
     // The configuration shows the link; one changed through the cluster's endpoint doesn't
     // redirect it.
@@ -285,9 +285,9 @@ fn plan(sink: &mut Sink<'_>, records: &[Record], by_key: bool) -> Result<Planned
     Ok(p)
 }
 
-/// Whether an answer is the cluster pushing back.
-fn pushed_back(e: &crate::error::EsError) -> bool {
-    e.status == 429
+/// Whether a status is the cluster pushing back (429), or unable to take a write now (5xx).
+fn pushed_back(status: i64) -> bool {
+    status == 429 || status >= 500
 }
 
 /// Indexes a page's documents and deletes its tombstoned keys, sending again while the cluster
@@ -307,11 +307,13 @@ async fn send(sink: &mut Sink<'_>, plan: &Planned) -> Result<Vec<(usize, String)
             let resp = internal::index_only(sink.index.clone(), internal::call_ndjson(sink.cluster, "POST", &uri, plan.body.clone())).await;
             drop(held);
             let items = match resp {
-                Err(e) if e.status == 429 => None,
+                Err(e) if pushed_back(e.status.into()) => None,
                 Err(e) => return Err(Stop::Failed(format!("indexing into [{}] failed: {}", sink.index, e.reason()))),
+                // An item the cluster couldn't take now (429, or a shard's 5xx) is sent again, never
+                // dead-lettered: only a refusal of the document itself is poison.
                 Ok(r) => {
                     let items = r.get("items").and_then(Value::as_array).cloned().unwrap_or_default();
-                    (!items.iter().any(|i| i.pointer(&["index", "status"]).and_then(Value::as_i64) == Some(429))).then_some(items)
+                    (!items.iter().any(|i| i.pointer(&["index", "status"]).and_then(Value::as_i64).is_some_and(pushed_back))).then_some(items)
                 }
             };
             if let Some(items) = items {
@@ -367,8 +369,9 @@ async fn dead_letter(sink: &mut Sink<'_>, index: &str, dead: &[(usize, String)],
     for (i, why) in dead {
         let r = &records[*i];
         let value = r.value.as_deref().map(|v| cut(v, DEAD_VALUE_MAX));
+        let at = chrono::DateTime::from_timestamp_millis(r.timestamp).map_or(Value::Null, |t| Value::from(t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)));
         let doc = obj! {
-            "@timestamp" => r.timestamp, "stream" => link.stream.clone(), "topic" => link.topic.clone(),
+            "@timestamp" => at, "stream" => link.stream.clone(), "topic" => link.topic.clone(),
             "partition" => r.partition, "offset" => r.offset, "key" => r.key.clone().map_or(Value::Null, Value::from),
             "value" => value.map_or(Value::Null, Value::from), "value_truncated" => r.value.as_ref().is_some_and(|v| v.len() > DEAD_VALUE_MAX),
             "value_encoding" => if r.binary { "base64" } else { "text" }, "error" => capped(why.clone()),

@@ -125,7 +125,8 @@ order would.
 - **Bad records never stop the pipe.** A value that isn't one JSON object, or a document the index
   refuses (a mapping conflict, say), goes to `<index>-dead-letter`, and the sync goes on. The dead
   letter keeps the value's text up to 32 KiB (`value_truncated` says when it kept less).
-- **A busy cluster slows the connector down.** When the cluster refuses writes with 429, the
+- **A busy cluster slows the connector down.** When the cluster refuses writes with 429 (or can't
+  take them now, a 5xx), the
   connector waits (1 s, doubling to 30 s) and sends the same page again, without moving its
   position. After 8 tries the sync ends in error and the next one sends the page again.
 - **Retention.** Records the stream deleted before the connector read them are skipped.
@@ -157,6 +158,8 @@ order would.
 - One sync reads at most 1,000,000 records or runs at most 10 minutes. The next sync goes on from
   there.
 - A page is at most 500 records or 4 MiB.
+- A connector reads at most 1,000 records and 10 MiB a second, the node's connector limits
+  (`roll.connectors.max_docs_per_second`, `roll.connectors.max_bytes_per_second`).
 - Values must be JSON objects. Avro, Protobuf and other binary values go to the dead letter.
 
 ## Troubleshooting
