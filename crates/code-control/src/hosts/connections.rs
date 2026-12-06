@@ -217,7 +217,7 @@ impl Code {
     pub async fn create_host_connection(&self, caller: &Caller, owner: &str, input: &Value) -> Result<Connection> {
         let o = self.host_owner(caller, owner, true)?;
         let s = |k: &str| input.get(k).and_then(Value::as_str).map(str::trim).filter(|v| !v.is_empty());
-        let kind = s("kind").and_then(HostKind::parse).ok_or_else(|| Error::Invalid("kind must be gitlab, bitbucket, gitea or azure".into()))?;
+        let kind = s("kind").and_then(HostKind::parse).ok_or_else(|| Error::Invalid("kind must be gitlab, bitbucket, bitbucket-dc, gitea or azure".into()))?;
         if !kind.takes_token() || kind == HostKind::Git {
             return Err(Error::Invalid(match kind {
                 HostKind::GitHub => "GitHub connects through roll's GitHub App (source.github when creating a repo)".into(),
