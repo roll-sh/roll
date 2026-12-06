@@ -22,6 +22,7 @@ import {
   type OrgRole,
 } from "@/lib/orgs-api";
 import { loadOrgs } from "@/lib/org-scope";
+import { confirmAction } from "../confirm-dialog";
 import { NameHint, useOwnerName } from "../code/names";
 import { btn, Connecting, CopyButton, danger, ErrorNote, input, primary, useCopy } from "../ui";
 
@@ -126,13 +127,16 @@ export function Members({ org, members, reload }: { org: Org; members: OrgMember
                     aria-label={`Remove ${m.handle}`}
                     title={`Remove ${m.handle}`}
                     disabled={busy !== null}
-                    onClick={() => void run(`remove:${m.user}`, () => orgsApi.removeMember(org.id, m.user))}
+                    onClick={async () => {
+                      if (!(await confirmAction(`Remove ${m.handle} from ${org.name}? They lose its projects and repositories, and their tokens confined to them stop working.`, { action: "Remove" }))) return;
+                      void run(`remove:${m.user}`, () => orgsApi.removeMember(org.id, m.user));
+                    }}
                     className="grid size-8 place-items-center rounded-lg text-subtle transition-colors hover:bg-fg/[0.05] hover:text-danger disabled:opacity-40"
                   >
                     <UserMinus className="size-4" strokeWidth={1.5} />
                   </button>
                 )}
-                {mine && <LeaveButton org={org} />}
+                {mine && <LeaveButton org={org} onlyOwner={m.role === "owner" && members.filter((x) => x.role === "owner").length === 1} />}
               </li>
             );
           })}
@@ -143,11 +147,12 @@ export function Members({ org, members, reload }: { org: Org; members: OrgMember
   );
 }
 
-/** Leaving the org: any member, unless they're its last owner (the API's 409 says so). */
-export function LeaveButton({ org }: { org: Org }) {
+/** Leaving the org, asked first: any member but its only owner, who's told what to do instead (the API refuses with 409 too). */
+export function LeaveButton({ org, onlyOwner }: { org: Org; onlyOwner: boolean }) {
   const navigate = useNavigate();
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  if (onlyOwner) return <span className="text-[12px] text-subtle">Make another owner to leave</span>;
   return (
     <span className="flex items-center gap-2">
       {error && <span className="max-w-56 text-[12px] text-danger">{error}</span>}
@@ -156,6 +161,8 @@ export function LeaveButton({ org }: { org: Org }) {
         className={btn}
         disabled={busy}
         onClick={async () => {
+          const name = org.display_name || org.name;
+          if (!(await confirmAction(`Leave ${name}? You lose its projects and repositories, and your tokens confined to them stop working.`, { action: "Leave", danger: true }))) return;
           setBusy(true);
           setError(null);
           try {
@@ -216,7 +223,7 @@ function Invitations({ org, invites, reload }: { org: Org; invites: OrgInvite[] 
             Invited <span className="text-fg">{link.to}</span>. They&apos;re emailed when they have an account; this link shows only now:
           </p>
           <p className="mt-2 flex items-center gap-2 rounded-lg border border-line bg-bg px-2.5 py-1.5 font-mono text-[12px]">
-            <span className="min-w-0 flex-1 truncate">{link.url}</span>
+            <span className="min-w-0 flex-1 break-all">{link.url}</span>
             <CopyButton id="invite" text={link.url} copied={copied} onCopy={copy} />
           </p>
         </div>
