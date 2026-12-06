@@ -15,13 +15,13 @@ import { ago, formatDate } from "@/lib/time";
 export const Route = createFileRoute("/$owner/$repo/commits/$rev")({
   loaderDeps: ({ search }) => ({ path: search.path || undefined, cursor: search.cursor }),
   loader: async ({ context: { repo }, params: { rev }, deps }) => {
-    const { loadCommits } = await import("@/lib/repo-server");
-    const { page, now } = await loadCommits({ data: { repo: repo.full_name, rev, ...deps } });
+    const data = await import("@/lib/repo-data");
+    const { page, now } = await data.commits(repo, rev, deps.path, deps.cursor);
     return { page: or404(page), now };
   },
   head: ({ match, params: { rev } }) => {
     const path = match.search.path;
-    return repoHead(match.context.repo, path ? `History of ${path}` : `Commits on ${rev}`);
+    return repoHead(match, path ? `History of ${path}` : `Commits on ${rev}`);
   },
   component: Commits,
   pendingComponent: () => <TableSkeleton rows={10} />,

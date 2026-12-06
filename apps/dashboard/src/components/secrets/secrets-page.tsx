@@ -63,9 +63,9 @@ export function useSecrets(): Ctx {
   return c;
 }
 
-export const secretsHref = (project: string, search: Search = {}) => `/dashboard/projects/${project}/secrets${stringifySearch(search)}`;
+export const secretsHref = (project: string, search: Search = {}) => `/app/projects/${project}/secrets${stringifySearch(search)}`;
 
-/** `/dashboard/projects/$id/secrets`: the project's secrets and environment variables (docs/secrets.md). */
+/** `/app/projects/$id/secrets`: the project's secrets and environment variables (docs/secrets.md). */
 // The tabs past the overview and an environment: most of the page's code.
 const HealthView = onDemand(() => import("./health").then((m) => m.HealthView));
 const CompareView = onDemand(() => import("./compare").then((m) => m.CompareView));
@@ -210,7 +210,7 @@ function Surface({ project, search }: { project: WorkspaceProject; search: Searc
         bleed
         crumb={
           <>
-            <Link href={`/dashboard/projects/${project.id}`} className="flex min-w-0 items-center gap-2 rounded-md py-0.5 pr-1.5 pl-0.5 transition-colors hover:bg-fg/[0.05]" title="The project's canvas">
+            <Link href={`/app/projects/${project.id}`} className="flex min-w-0 items-center gap-2 rounded-md py-0.5 pr-1.5 pl-0.5 transition-colors hover:bg-fg/[0.05]" title="The project's canvas">
               <ProjectIcon project={project} className="size-5" />
               <span title={project.name} className="truncate">{project.name}</span>
             </Link>

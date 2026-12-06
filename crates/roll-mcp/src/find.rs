@@ -22,21 +22,21 @@ pub struct Kind {
 }
 
 pub const KINDS: &[Kind] = &[
-    Kind { kind: "project", list: "workspace_list_projects", read: "workspace_get_project", param: "id", id: &["id"], page: Some("/dashboard/projects/{}") },
-    Kind { kind: "service", list: "apps_list_services", read: "apps_get_service", param: "service", id: &["id"], page: Some("/dashboard/apps/{}") },
-    Kind { kind: "repo", list: "code_list_repos", read: "code_list_changes", param: "repo", id: &["full_name"], page: Some("/dashboard/code/{}") },
-    Kind { kind: "postgres", list: "postgres_list_projects", read: "postgres_get_project", param: "project", id: &["id"], page: Some("/dashboard/databases?project={}") },
-    Kind { kind: "redis", list: "redis_list_databases", read: "redis_get_database", param: "database", id: &["id"], page: Some("/dashboard/redis/{}") },
-    Kind { kind: "nosql", list: "nosql_list_databases", read: "nosql_get_database", param: "database", id: &["id"], page: Some("/dashboard/nosql/{}") },
-    Kind { kind: "search", list: "search_list_clusters", read: "search_get_cluster", param: "cluster", id: &["id"], page: Some("/dashboard/search/{}") },
-    Kind { kind: "bucket", list: "storage_list_buckets", read: "storage_get_bucket", param: "bucket", id: &["name"], page: Some("/dashboard/storage/{}") },
-    Kind { kind: "stream", list: "streams_list", read: "streams_get", param: "stream", id: &["id"], page: Some("/dashboard/streams?stream={}") },
-    Kind { kind: "vhost", list: "queues_list_vhosts", read: "queues_list_queues", param: "vhost", id: &["name"], page: Some("/dashboard/queues/queues?vhost={}") },
+    Kind { kind: "project", list: "workspace_list_projects", read: "workspace_get_project", param: "id", id: &["id"], page: Some("/app/projects/{}") },
+    Kind { kind: "service", list: "apps_list_services", read: "apps_get_service", param: "service", id: &["id"], page: Some("/app/apps/{}") },
+    Kind { kind: "repo", list: "code_list_repos", read: "code_list_changes", param: "repo", id: &["full_name"], page: Some("/{}") },
+    Kind { kind: "postgres", list: "postgres_list_projects", read: "postgres_get_project", param: "project", id: &["id"], page: Some("/app/databases?project={}") },
+    Kind { kind: "redis", list: "redis_list_databases", read: "redis_get_database", param: "database", id: &["id"], page: Some("/app/redis/{}") },
+    Kind { kind: "nosql", list: "nosql_list_databases", read: "nosql_get_database", param: "database", id: &["id"], page: Some("/app/nosql/{}") },
+    Kind { kind: "search", list: "search_list_clusters", read: "search_get_cluster", param: "cluster", id: &["id"], page: Some("/app/search/{}") },
+    Kind { kind: "bucket", list: "storage_list_buckets", read: "storage_get_bucket", param: "bucket", id: &["name"], page: Some("/app/storage/{}") },
+    Kind { kind: "stream", list: "streams_list", read: "streams_get", param: "stream", id: &["id"], page: Some("/app/streams?stream={}") },
+    Kind { kind: "vhost", list: "queues_list_vhosts", read: "queues_list_queues", param: "vhost", id: &["name"], page: Some("/app/queues/queues?vhost={}") },
     Kind { kind: "function", list: "tasks_list_functions", read: "tasks_get_function", param: "id", id: &["id"], page: None },
     Kind { kind: "task queue", list: "tasks_list_queues", read: "tasks_get_queue", param: "name", id: &["name"], page: None },
     Kind { kind: "topic", list: "tasks_list_topics", read: "tasks_get_topic", param: "name", id: &["name"], page: None },
     Kind { kind: "preview", list: "previews_list", read: "previews_get", param: "id", id: &["id"], page: None },
-    Kind { kind: "token", list: "access_list_tokens", read: "access_get_token", param: "id", id: &["id"], page: Some("/dashboard/access/tokens/{}") },
+    Kind { kind: "token", list: "access_list_tokens", read: "access_get_token", param: "id", id: &["id"], page: Some("/app/access/tokens/{}") },
 ];
 
 /// The tools whose answer is one resource of a kind with a page: its read and the tool that makes
@@ -89,14 +89,14 @@ fn text<'a>(v: &'a Value, f: &str) -> Option<&'a str> {
 /// A deployment: its service's page in its environment, where the deployments are.
 fn deploy_page(d: &Value) -> Option<(String, String, String)> {
     let (id, service, env) = (text(d, "id")?, text(d, "service")?, text(d, "environment")?);
-    Some((format!("/dashboard/apps/{}?env={}", seg(service), seg(env)), id.into(), format!("deploy {id} of {service} ({env})")))
+    Some((format!("/app/apps/{}?env={}", seg(service), seg(env)), id.into(), format!("deploy {id} of {service} ({env})")))
 }
 
-/// A change: `/dashboard/code/<owner>/<repo>/changes/<n>`.
+/// A change: its public page, `/<owner>/<repo>/changes/<n>`.
 fn change_page(c: &Value) -> Option<(String, String, String)> {
     let (repo, n) = (text(c, "repo")?, c["number"].as_u64()?);
     let (owner, name) = repo.split_once('/')?;
-    Some((format!("/dashboard/code/{}/{}/changes/{n}", seg(owner), seg(name)), format!("{repo}#{n}"), format!("{repo}#{n}")))
+    Some((format!("/{}/{}/changes/{n}", seg(owner), seg(name)), format!("{repo}#{n}"), format!("{repo}#{n}")))
 }
 
 /// The dashboard page of the resource `tool` answered with `answer`, as MCP's `resource_link`
@@ -128,7 +128,7 @@ pub struct Page {
     pub args: fn(&[String], &Query) -> Option<Value>,
     /// How the page reads, for a person (the error that lists the pages it knows).
     pub shape: &'static str,
-    /// First segments that are the dashboard's own pages there, never an id (`/dashboard/apps/visit`).
+    /// First segments that are the dashboard's own pages there, never an id (`/app/apps/visit`).
     pub not: &'static [&'static str],
 }
 
@@ -136,32 +136,42 @@ pub struct Page {
 pub type Query = std::collections::HashMap<String, String>;
 
 pub static PAGES: &[Page] = &[
-    Page { path: "/dashboard/projects/", exact: false, kind: "project", read: "workspace_get_project", args: |s, _| Some(json!({ "id": s.first()? })), shape: "/dashboard/projects/<id>", not: &[] },
-    Page { path: "/dashboard/apps/", exact: false, kind: "service", read: "apps_get_service", args: |s, _| Some(json!({ "service": s.first()? })), shape: "/dashboard/apps/<id>", not: &["visit"] },
-    // A change's page reads the change (`owner/repo#N`); a repo's, its changes.
+    Page { path: "/app/projects/", exact: false, kind: "project", read: "workspace_get_project", args: |s, _| Some(json!({ "id": s.first()? })), shape: "/app/projects/<id>", not: &[] },
+    Page { path: "/app/apps/", exact: false, kind: "service", read: "apps_get_service", args: |s, _| Some(json!({ "service": s.first()? })), shape: "/app/apps/<id>", not: &["visit"] },
+    Page { path: "/app/redis/", exact: false, kind: "redis", read: "redis_get_database", args: |s, _| Some(json!({ "database": s.first()? })), shape: "/app/redis/<id>", not: &[] },
+    Page { path: "/app/nosql/", exact: false, kind: "nosql", read: "nosql_get_database", args: |s, _| Some(json!({ "database": s.first()? })), shape: "/app/nosql/<id>", not: &[] },
+    Page { path: "/app/search/", exact: false, kind: "search", read: "search_get_cluster", args: |s, _| Some(json!({ "cluster": s.first()? })), shape: "/app/search/<id>", not: &[] },
+    Page { path: "/app/storage/", exact: false, kind: "bucket", read: "storage_get_bucket", args: |s, _| Some(json!({ "bucket": s.first()? })), shape: "/app/storage/<bucket>", not: &["-"] },
+    Page { path: "/app/access/tokens/", exact: false, kind: "token", read: "access_get_token", args: |s, _| Some(json!({ "id": s.first()? })), shape: "/app/access/tokens/<id>", not: &[] },
+    // A token's audit names it in the query; an approval's page too (read now, no wait).
+    Page { path: "/app/access/audit", exact: true, kind: "token", read: "access_get_token", args: |_, q| Some(json!({ "id": q.get("grant")? })), shape: "/app/access/audit?grant=<id>", not: &[] },
+    Page { path: "/app/access/approvals", exact: true, kind: "approval", read: "access_wait_approval", args: |_, q| Some(json!({ "approval_id": q.get("id")?, "wait": 0 })), shape: "/app/access/approvals?id=<id>", not: &[] },
+    Page { path: "/app/queues/queues/", exact: false, kind: "queue", read: "queues_get_queue", args: |s, _| (s.len() >= 2).then(|| json!({ "vhost": s[0], "queue": s[1] })), shape: "/app/queues/queues/<vhost>/<queue>", not: &[] },
+    // Postgres and streams keep their selection in the query (`?project=`, `?stream=`).
+    Page { path: "/app/databases", exact: true, kind: "postgres", read: "postgres_get_project", args: |_, q| Some(json!({ "project": q.get("project")? })), shape: "/app/databases?project=<id>", not: &[] },
+    Page { path: "/app/streams", exact: true, kind: "stream", read: "streams_get", args: |_, q| Some(json!({ "stream": q.get("stream")? })), shape: "/app/streams?stream=<id>", not: &[] },
+    Page { path: "/app/queues/queues", exact: true, kind: "vhost", read: "queues_list_queues", args: |_, q| Some(json!({ "vhost": q.get("vhost")? })), shape: "/app/queues/queues?vhost=<vhost>", not: &[] },
+    // Repositories are public pages at the top level (`/<owner>/<repo>/…`), last: the app's own
+    // routes there are never an owner. A change's page reads the change (`owner/repo#N`); any other
+    // page of a repo, its changes.
     Page {
-        path: "/dashboard/code/",
+        path: "/",
         exact: false,
         kind: "change",
         read: "code_get_change",
-        args: |s, _| (s.len() >= 4 && s[2] == "changes" && s[3].bytes().all(|b| b.is_ascii_digit())).then(|| json!({ "change": format!("{}/{}#{}", s[0], s[1], s[3]) })),
-        shape: "/dashboard/code/<owner>/<repo>/changes/<n>", not: &[],
+        args: |s, _| (owner_seg(s) && s.len() >= 4 && s[2] == "changes" && s[3].bytes().all(|b| b.is_ascii_digit())).then(|| json!({ "change": format!("{}/{}#{}", s[0], s[1], s[3]) })),
+        shape: "/<owner>/<repo>/changes/<n>", not: APP_ROUTES,
     },
-    Page { path: "/dashboard/code/", exact: false, kind: "repo", read: "code_list_changes", args: |s, _| (s.len() >= 2).then(|| json!({ "repo": format!("{}/{}", s[0], s[1]) })), shape: "/dashboard/code/<owner>/<repo>", not: &[] },
-    Page { path: "/dashboard/redis/", exact: false, kind: "redis", read: "redis_get_database", args: |s, _| Some(json!({ "database": s.first()? })), shape: "/dashboard/redis/<id>", not: &[] },
-    Page { path: "/dashboard/nosql/", exact: false, kind: "nosql", read: "nosql_get_database", args: |s, _| Some(json!({ "database": s.first()? })), shape: "/dashboard/nosql/<id>", not: &[] },
-    Page { path: "/dashboard/search/", exact: false, kind: "search", read: "search_get_cluster", args: |s, _| Some(json!({ "cluster": s.first()? })), shape: "/dashboard/search/<id>", not: &[] },
-    Page { path: "/dashboard/storage/", exact: false, kind: "bucket", read: "storage_get_bucket", args: |s, _| Some(json!({ "bucket": s.first()? })), shape: "/dashboard/storage/<bucket>", not: &["-"] },
-    Page { path: "/dashboard/access/tokens/", exact: false, kind: "token", read: "access_get_token", args: |s, _| Some(json!({ "id": s.first()? })), shape: "/dashboard/access/tokens/<id>", not: &[] },
-    // A token's audit names it in the query; an approval's page too (read now, no wait).
-    Page { path: "/dashboard/access/audit", exact: true, kind: "token", read: "access_get_token", args: |_, q| Some(json!({ "id": q.get("grant")? })), shape: "/dashboard/access/audit?grant=<id>", not: &[] },
-    Page { path: "/dashboard/access/approvals", exact: true, kind: "approval", read: "access_wait_approval", args: |_, q| Some(json!({ "approval_id": q.get("id")?, "wait": 0 })), shape: "/dashboard/access/approvals?id=<id>", not: &[] },
-    Page { path: "/dashboard/queues/queues/", exact: false, kind: "queue", read: "queues_get_queue", args: |s, _| (s.len() >= 2).then(|| json!({ "vhost": s[0], "queue": s[1] })), shape: "/dashboard/queues/queues/<vhost>/<queue>", not: &[] },
-    // Postgres and streams keep their selection in the query (`?project=`, `?stream=`).
-    Page { path: "/dashboard/databases", exact: true, kind: "postgres", read: "postgres_get_project", args: |_, q| Some(json!({ "project": q.get("project")? })), shape: "/dashboard/databases?project=<id>", not: &[] },
-    Page { path: "/dashboard/streams", exact: true, kind: "stream", read: "streams_get", args: |_, q| Some(json!({ "stream": q.get("stream")? })), shape: "/dashboard/streams?stream=<id>", not: &[] },
-    Page { path: "/dashboard/queues/queues", exact: true, kind: "vhost", read: "queues_list_queues", args: |_, q| Some(json!({ "vhost": q.get("vhost")? })), shape: "/dashboard/queues/queues?vhost=<vhost>", not: &[] },
+    Page { path: "/", exact: false, kind: "repo", read: "code_list_changes", args: |s, _| (owner_seg(s) && s.len() >= 2).then(|| json!({ "repo": format!("{}/{}", s[0], s[1]) })), shape: "/<owner>/<repo>", not: APP_ROUTES },
 ];
+
+/// The dashboard's own top-level routes (apps/dashboard/src/routes), which no owner can be named.
+const APP_ROUTES: &[&str] = &["app", "agents", "brand", "oauth", "products", "request", "share", "signin"];
+
+/// Whether a path's first segment can be an owner: no file (`icon.svg`) or internal path (`_serverfn`).
+fn owner_seg(s: &[String]) -> bool {
+    s.first().is_some_and(|o| !o.starts_with('_') && !o.contains('.'))
+}
 
 /// The fields a name is matched on.
 const NAMES: &[&str] = &["name", "full_name", "title", "id"];
@@ -369,20 +379,22 @@ mod tests {
                 assert!(k.id.iter().any(|f| schemas[*tool]["properties"].get(*f).is_some()), "{tool}'s answer has no {:?}", k.id);
             }
             let link = page_link("apps_create_service", &json!({ "id": "svc_1", "name": "web" }), "https://roll.sh/").unwrap();
-            assert_eq!(link, json!({ "type": "resource_link", "uri": "https://roll.sh/dashboard/apps/svc_1", "name": "svc_1", "title": "web (service) in the roll dashboard", "mimeType": "text/html" }));
+            assert_eq!(link, json!({ "type": "resource_link", "uri": "https://roll.sh/app/apps/svc_1", "name": "svc_1", "title": "web (service) in the roll dashboard", "mimeType": "text/html" }));
             assert_eq!(resolve(link["uri"].as_str().unwrap()).map(|(p, a)| (p.read, a)), Some(("apps_get_service", json!({ "service": "svc_1" }))));
             let bucket = page_link("storage_get_bucket", &json!({ "name": "logs" }), "https://roll.sh").unwrap();
-            assert_eq!(bucket["uri"], "https://roll.sh/dashboard/storage/logs");
+            assert_eq!(bucket["uri"], "https://roll.sh/app/storage/logs");
             assert!(page_link("apps_list_services", &json!({ "id": "svc_1" }), "https://roll.sh").is_none());
             assert!(page_link("apps_get_service", &json!({ "error": "no" }), "https://roll.sh").is_none());
             assert!(page_link("apps_get_service", &json!({ "id": "svc_1" }), "").is_none());
             // A deploy links to its service's page in its environment; a change to its own page, which
             // reads back as that change.
             let deploy = page_link("apps_rollback", &json!({ "id": "dpl_1", "service": "svc_1", "environment": "pr 7", "status": "building" }), "https://roll.sh").unwrap();
-            assert_eq!((&deploy["uri"], &deploy["name"]), (&json!("https://roll.sh/dashboard/apps/svc_1?env=pr%207"), &json!("dpl_1")));
+            assert_eq!((&deploy["uri"], &deploy["name"]), (&json!("https://roll.sh/app/apps/svc_1?env=pr%207"), &json!("dpl_1")));
             assert_eq!(resolve(deploy["uri"].as_str().unwrap()).map(|(p, a)| (p.read, a)), Some(("apps_get_service", json!({ "service": "svc_1" }))));
             let change = page_link("code_get_change", &json!({ "repo": "acme/api", "number": 12, "title": "x" }), "https://roll.sh").unwrap();
-            assert_eq!(change["uri"], "https://roll.sh/dashboard/code/acme/api/changes/12");
+            assert_eq!(change["uri"], "https://roll.sh/acme/api/changes/12");
+            let repo = KINDS.iter().find(|k| k.kind == "repo").unwrap();
+            assert_eq!(page_url(repo, "acme/api", "https://roll.sh").as_deref(), Some("https://roll.sh/acme/api"));
             assert_eq!(resolve(change["uri"].as_str().unwrap()).map(|(p, a)| (p.read, a)), Some(("code_get_change", json!({ "change": "acme/api#12" }))));
             assert!(page_link("code_get_change", &json!({ "repo": "acme/api" }), "https://roll.sh").is_none());
             // Each tool exists: roll's own, or one roll code fronts (docs/code/mcp.md lists them without
@@ -395,15 +407,16 @@ mod tests {
         }
         {
             let read = |link: &str| resolve(link).map(|(p, a)| (p.read, a));
-            assert_eq!(read("https://roll.sh/dashboard/apps/svc_1?env=production"), Some(("apps_get_service", json!({ "service": "svc_1" }))));
-            assert_eq!(read("http://127.0.0.1:3000/dashboard/code/acme/api/changes/12"), Some(("code_get_change", json!({ "change": "acme/api#12" }))));
-            assert_eq!(read("https://roll.sh/dashboard/code/acme/api#settings"), Some(("code_list_changes", json!({ "repo": "acme/api" }))));
-            assert_eq!(read("https://roll.sh/dashboard/storage/my%20bucket"), Some(("storage_get_bucket", json!({ "bucket": "my bucket" }))));
-            assert_eq!(read("https://roll.sh/dashboard/access/approvals?id=apr_1"), Some(("access_wait_approval", json!({ "approval_id": "apr_1", "wait": 0 }))));
-            assert_eq!(read("https://roll.sh/dashboard/access/audit?grant=tok_1&product=x"), Some(("access_get_token", json!({ "id": "tok_1" }))));
-            assert_eq!(read("https://roll.sh/dashboard/queues/queues/%2F/orders"), Some(("queues_get_queue", json!({ "vhost": "/", "queue": "orders" }))));
-            assert_eq!(read("https://roll.sh/dashboard/queues/queues?vhost=prod"), Some(("queues_list_queues", json!({ "vhost": "prod" }))));
-            for nothing in ["https://roll.sh/dashboard/apps/visit?service=svc_1", "https://roll.sh/dashboard/storage/-/iam", "https://roll.sh/dashboard/code/acme", "https://roll.sh/dashboard/access", "https://roll.sh/dashboard/access/approvals", "https://roll.sh/dashboard/access/approvalsx?id=a", "file:///dashboard/apps/x"] {
+            assert_eq!(read("https://roll.sh/app/apps/svc_1?env=production"), Some(("apps_get_service", json!({ "service": "svc_1" }))));
+            assert_eq!(read("http://127.0.0.1:3000/acme/api/changes/12"), Some(("code_get_change", json!({ "change": "acme/api#12" }))));
+            assert_eq!(read("https://roll.sh/acme/api/settings#landing"), Some(("code_list_changes", json!({ "repo": "acme/api" }))));
+            assert_eq!(read("https://roll.sh/acme/api/blob/main/src/a.rs"), Some(("code_list_changes", json!({ "repo": "acme/api" }))));
+            assert_eq!(read("https://roll.sh/app/storage/my%20bucket"), Some(("storage_get_bucket", json!({ "bucket": "my bucket" }))));
+            assert_eq!(read("https://roll.sh/app/access/approvals?id=apr_1"), Some(("access_wait_approval", json!({ "approval_id": "apr_1", "wait": 0 }))));
+            assert_eq!(read("https://roll.sh/app/access/audit?grant=tok_1&product=x"), Some(("access_get_token", json!({ "id": "tok_1" }))));
+            assert_eq!(read("https://roll.sh/app/queues/queues/%2F/orders"), Some(("queues_get_queue", json!({ "vhost": "/", "queue": "orders" }))));
+            assert_eq!(read("https://roll.sh/app/queues/queues?vhost=prod"), Some(("queues_list_queues", json!({ "vhost": "prod" }))));
+            for nothing in ["https://roll.sh/app/apps/visit?service=svc_1", "https://roll.sh/app/storage/-/iam", "https://roll.sh/acme", "https://roll.sh/app/code/acme/api", "https://roll.sh/agents/s/shr_1", "https://roll.sh/_serverfn/x", "https://roll.sh/app/access", "https://roll.sh/app/access/approvals", "https://roll.sh/app/access/approvalsx?id=a", "file:///app/apps/x"] {
                 assert!(resolve(nothing).is_none(), "{nothing}");
             }
         }

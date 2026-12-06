@@ -268,7 +268,7 @@ impl Code {
             )?;
             Ok(())
         })?;
-        Ok(format!("{}/dashboard/chat-link?code={code}", self.config.web_url.trim_end_matches('/')))
+        Ok(format!("{}/app/chat-link?code={code}", self.config.web_url.trim_end_matches('/')))
     }
 }
 
@@ -482,7 +482,7 @@ async fn link(State(code): S, ext: axum::http::Extensions, crate::api::Body(b): 
     let ip = ext.get::<roll_auth::ClientIp>().map(|c| c.0);
     (accounts.record)(ChatLinkEvent { action: "chat.link", account: me.user.clone(), link: id.clone(), install: i.id.clone(), platform: i.platform.as_str(), team: i.team_name.clone(), chat_user: user.clone(), ip });
     let (place, who) = (format!("{} {} \"{}\"", platform_name(&i), if i.platform == Platform::Slack { "workspace" } else { "server" }, mail_name(&i.team_name)), format!("{} ({user})", mail_name(&name)));
-    let page = format!("{}/dashboard/chat-link", code.config.web_url.trim_end_matches('/'));
+    let page = format!("{}/app/chat-link", code.config.web_url.trim_end_matches('/'));
     let text = format!(
         "The chat user {who} in the {place} was linked to your roll account. Buttons that chat user presses on roll's cards there (approving a deploy, rolling one back) now act as you, with what you may do signed in.\n\nIf that wasn't you, unlink it and look at your account's sessions: {page}\n"
     );

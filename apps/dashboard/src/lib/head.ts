@@ -21,13 +21,15 @@ export interface PageMeta {
   description?: string;
   /** Kept out of search results; `nofollow` also asks crawlers not to follow its links. */
   noindex?: boolean | "nofollow";
+  /** The page's one URL, for search engines (`<link rel="canonical">`). */
+  canonical?: string;
   og?: { title: string; description: string; type: "website" | "article" | "profile"; url?: string; image?: Image };
   twitter?: { card: "summary" | "summary_large_image"; title?: string; description?: string };
 }
 
 export const titled = (title: string) => `${title} · roll`;
 
-export function pageHead(m: PageMeta): { meta: MetaTag[] } {
+export function pageHead(m: PageMeta): { meta: MetaTag[]; links?: { rel: string; href: string }[] } {
   const meta: MetaTag[] = [];
   if (m.title !== undefined) meta.push({ title: titled(m.title) });
   if (m.description !== undefined) meta.push({ name: "description", content: m.description });
@@ -49,7 +51,7 @@ export function pageHead(m: PageMeta): { meta: MetaTag[] } {
     if (description !== undefined) meta.push({ name: "twitter:description", content: description });
     if (og?.image) meta.push(...imageTags("name", "twitter:image", og.image));
   }
-  return { meta };
+  return m.canonical ? { meta, links: [{ rel: "canonical", href: m.canonical }] } : { meta };
 }
 
 function imageTags(key: "property" | "name", prefix: string, i: Image): MetaTag[] {

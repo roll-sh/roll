@@ -154,7 +154,7 @@ asks for them.
     pages already did).
 
 - A page that breaks is roll's own page, not TanStack's "Something went wrong!" with a raw red box
-  (seen on roll.sh/dashboard/code during a deploy, 2026-11-29; `components/error-page.tsx`):
+  (seen on roll.sh/app/code during a deploy, 2026-11-29; `components/error-page.tsx`):
   - The sidebar and the header stay; only the content area says "This page didn't load", with
     Try again (`router.invalidate()`) and Reload. Every Horizon mark shows `error` while it's up
     (`MarkStateProvider`). What the error said, the page and the first lines of its stack are
@@ -170,11 +170,11 @@ asks for them.
     already show as an error, so it needs nothing more.
   - The crumb names the page that broke ("Code", "Project"), from the route's own head, which is in
     the route tree rather than the code that didn't arrive.
-  - Off `/dashboard` (a repo, a share, sign-in), the error page sits under the public header and
+  - Off `/app` (a repo, a share, sign-in), the error page sits under the public header and
     above its footer, as those pages' 404 does.
   - Errors reach someone (chosen 2026-11-29; the watchdog: a reversible choice, so pick and
     write it down). The error page and the agents popup's failure note send one report per
-    error to the dashboard's own server (`POST /dashboard/client-errors`, `lib/client-errors.ts`),
+    error to the dashboard's own server (`POST /app/client-errors`, `lib/client-errors.ts`),
     which writes one JSON line (`"event":"dashboard_client_error"`: kind, page, error name,
     message, the first stack lines, whether it was a replaced build) on stderr. On the fleet that
     is the `NodeLogs` group, stream `dashboard/…`, beside the server's own logs. Chosen over a rolld
@@ -558,7 +558,7 @@ Ranked by what a person notices first. The top item is in progress.
    three marks shown are 5 of it, and the file is generated), `hosts.ts` on Home (4.6, for
    `hostName`; the hosts thread's file). Measure with `tools/srctop.cjs` over the
    chunks the manifest says a route loads (`review-1204/closure.mjs`; a route's key is
-   `src/routes/…?tsr-split=component`, so `routes/dashboard/index\.tsx` is Home).
+   `src/routes/…?tsr-split=component`, so `routes/app/index\.tsx` is Home).
 
 Looked at and fixed on 2026-12-05, driving the last of the 12-04 flows on real daemons (previews'
 own `scripts/preview-cost.sh` kept running, people signed in through a mail outbox):
@@ -944,7 +944,7 @@ Looked at and fixed on 2026-12-02:
 - What the dashboard's own server answers with, against Vercel's and Linear's: only `/oauth/`
   refused framing, so any site could overlay an approval's Allow, a token's Revoke or a secret's
   reveal in an invisible iframe and steal a click (shown: a page on another origin rendered
-  `/dashboard/access` inside its frame). Every answer now says `frame-ancestors 'none'` and
+  `/app/access` inside its frame). Every answer now says `frame-ancestors 'none'` and
   `X-Frame-Options: DENY` (the same page is refused), `nosniff`, and a referrer policy that keeps
   a page's path from the sites it links to (#1752).
 - A full Content-Security-Policy, reported but not enforced yet: scripts only with a nonce made per

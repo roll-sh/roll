@@ -1,6 +1,6 @@
 /**
  * The app's two windows: the main window (the dashboard and roll code, `settings.url`) and the
- * Agents window (the canvas, `/dashboard/agents`). Pure decisions about which window a link goes
+ * Agents window (the canvas, `/app/agents`). Pure decisions about which window a link goes
  * to and how a target reaches the Agents window; main.ts does the Electron side.
  */
 import type { AgentsTarget, DeepLink } from "../shared/bridge.ts";

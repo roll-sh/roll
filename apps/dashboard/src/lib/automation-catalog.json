@@ -1232,7 +1232,7 @@
             "preview": {
               "created_at": 1762000000000,
               "environment": {
-                "dashboard_url": "https://roll.sh/dashboard/projects/prj_0123456789ab/previews?preview=pv_0123456789ab",
+                "dashboard_url": "https://roll.sh/app/projects/prj_0123456789ab/previews?preview=pv_0123456789ab",
                 "id": "pv_0123456789ab",
                 "issues": [
                   "ENG-123"

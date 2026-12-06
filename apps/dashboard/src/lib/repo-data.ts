@@ -1,0 +1,115 @@
+/**
+ * Where a public page's data comes from. The server reads anonymously (`code-server.ts`,
+ * `repo-server.ts`), so every page renders for everyone, crawlers included. A signed-in viewer's
+ * browser asks again with their session (the cookie only the API's host gets) or saved token: a
+ * repo they can read but the world can't is found that way, and its pages read through the same
+ * readers (`repo-read.ts`) in the browser. Loaders `await import()` this module.
+ */
+
+import { ApiError, createCodeApi, isNotFound, type CodeApi, type Owner, type Repo } from "./code-api";
+import type { RepoLookup } from "./code-server";
+import { getToken } from "./code-token";
+import { ROLL_API } from "./roll-api";
+import * as read from "./repo-read";
+import { hintIn } from "./signed-in-hint";
+
+/** Whether this browser reads as someone (a session, or a saved token). Never on the server. */
+export function asSomeone(): boolean {
+  return typeof document !== "undefined" && (hintIn(document.cookie) || Boolean(getToken()));
+}
+
+let browser: CodeApi | null = null;
+/** roll code from the browser, as the viewer; quiet: a 401 here never opens a sign-in prompt. */
+const viewerCode = () => (browser ??= createCodeApi(ROLL_API, getToken));
+
+/** Whether a repo's pages read in the browser: only a repo the world can't read. */
+const inBrowser = (repo: Repo) => repo.visibility !== "public" && typeof document !== "undefined";
+
+/**
+ * A repo by owner and name, as this viewer sees it: anonymously on the server (only public repos),
+ * and with the viewer's session in a signed-in browser, so a private repo they can read is there
+ * and stays a 404 for everyone else.
+ */
+export async function findRepo(owner: string, name: string): Promise<RepoLookup> {
+  if (asSomeone()) {
+    try {
+      const repo = await viewerCode().repo(`${owner}/${name}`);
+      // The API answers a renamed repo by following it: the name it ends on is where it lives now.
+      if (repo.full_name.toLowerCase() !== `${owner}/${name}`.toLowerCase()) return { redirect: repo.full_name };
+      return { repo };
+    } catch (e) {
+      if (isNotFound(e)) return null;
+      // A token that stopped working reads as nobody: ask as the world does.
+      if (!(e instanceof ApiError && e.status === 401)) throw e;
+    }
+  }
+  const { lookupRepo } = await import("./code-server");
+  return lookupRepo({ data: { owner, repo: name } });
+}
+
+/** An owner and the repos this viewer can see of theirs; the server's anonymous answer otherwise. */
+export async function findOwner(name: string): Promise<{ owner: (Owner & { repos: Repo[] }) | null; now: number }> {
+  if (asSomeone()) {
+    try {
+      return { owner: await read.orNull(viewerCode().owner(name)), now: read.nowSeconds() };
+    } catch (e) {
+      if (!(e instanceof ApiError && e.status === 401)) throw e;
+    }
+  }
+  const { loadOwner } = await import("./code-server");
+  return loadOwner({ data: name });
+}
+
+export async function home(repo: Repo, rev: string) {
+  if (inBrowser(repo)) return read.readHome(viewerCode(), repo.full_name, rev);
+  const { loadHome } = await import("./repo-server");
+  return loadHome({ data: { repo: repo.full_name, rev } });
+}
+
+export async function directory(repo: Repo, rev: string, path: string) {
+  if (inBrowser(repo)) return read.readDirectory(viewerCode(), repo.full_name, rev, path);
+  const { loadDirectory } = await import("./code-server");
+  return loadDirectory({ data: { repo: repo.full_name, rev, path } });
+}
+
+export async function blob(repo: Repo, rev: string, path: string, plain: boolean) {
+  if (inBrowser(repo)) return read.readBlob(viewerCode(), repo.full_name, rev, path, plain);
+  const { loadBlob } = await import("./repo-server");
+  return loadBlob({ data: { repo: repo.full_name, rev, path, plain } });
+}
+
+export async function commits(repo: Repo, rev: string, path?: string, cursor?: string) {
+  if (inBrowser(repo)) return read.readCommits(viewerCode(), repo.full_name, rev, path, cursor);
+  const { loadCommits } = await import("./repo-server");
+  return loadCommits({ data: { repo: repo.full_name, rev, path, cursor } });
+}
+
+export async function changeset(repo: Repo, id: string) {
+  if (inBrowser(repo)) return read.readChangeset(viewerCode(), repo.full_name, id);
+  const { loadChangeset } = await import("./repo-server");
+  return loadChangeset({ data: { repo: repo.full_name, id } });
+}
+
+export async function changes(repo: Repo) {
+  if (inBrowser(repo)) return read.readChanges(viewerCode(), repo.full_name);
+  const { loadChanges } = await import("./repo-server");
+  return loadChanges({ data: repo.full_name });
+}
+
+export async function change(repo: Repo, number: string) {
+  if (inBrowser(repo)) return read.readChange(viewerCode(), repo.full_name, number);
+  const { loadChange } = await import("./repo-server");
+  return loadChange({ data: { repo: repo.full_name, number } });
+}
+
+export async function work(repo: Repo) {
+  if (inBrowser(repo)) return read.readWork(viewerCode(), repo.full_name);
+  const { loadWork } = await import("./repo-server");
+  return loadWork({ data: repo.full_name });
+}
+
+export async function search(repo: Repo, query: read.Query) {
+  if (inBrowser(repo)) return read.runSearch(viewerCode(), repo.full_name, query);
+  const { search: run } = await import("./repo-server");
+  return run({ data: { repo: repo.full_name, query } });
+}

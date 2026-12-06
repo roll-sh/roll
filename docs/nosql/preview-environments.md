@@ -105,7 +105,7 @@ roll nosql branch app-prod --name pr-482 --schema-only             # schema and 
 
 ## Inspect and debug
 
-- **Dashboard.** The `/dashboard/nosql` pages provide:
+- **Dashboard.** The `/app/nosql` pages provide:
   - a schema browser (keyspaces, tables, types, views, indexes, with `DESCRIBE` output)
   - a table data browser with paging
   - a CQL console with completion, tracing and `DESCRIBE`

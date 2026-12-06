@@ -1,0 +1,284 @@
+import { HorizonMark } from "@roll/brand";
+import { AlertTriangle, ArrowUpRight, CreditCard, Moon } from "lucide-react";
+import { useCallback, useEffect, useState } from "react";
+import { Link } from "@/components/link";
+import { useSession } from "@/lib/accounts-session";
+import { billingApi, formatUsd, type BillingOwner, type BillingSummary, type CheckoutPlan, type Plan, type PlansAndPrices, type Statement } from "@/lib/billing-api";
+import { refreshBilling } from "@/lib/billing-summary";
+import { graceLeft, hasStatement, monthsBefore, planRows } from "@/lib/billing-view";
+import { managesOrg, orgsApi, type Org } from "@/lib/orgs-api";
+import { ApiError } from "@/lib/roll-api";
+import { useAction } from "../code/shared";
+import { Monogram } from "../repo/avatar";
+import { btn, Connecting, EmptyPanel, ErrorNote, LoadError } from "../ui";
+import { Card, SpendBreakdown, SpendCap, ThisMonth } from "./billing-month";
+import { Statements } from "./billing-statements";
+import { ComparePlans } from "./compare-plans";
+
+/** How many past months the statements list reads. */
+const PAST_MONTHS = 12;
+
+/** Where Checkout and the portal go: a module object, so tests watch it instead of leaving the page. */
+export const leave = { to: (url: string) => window.location.assign(url) };
+
+type Loaded =
+  | { status: "loading" }
+  | { status: "off" }
+  | { status: "missing"; what: string }
+  | { status: "error"; error: string }
+  | { status: "ready"; plans: PlansAndPrices; summary: BillingSummary; org: Org | null; manages: boolean };
+
+/**
+ * An account's billing (docs/billing.md): an org's at `/app/orgs/<org>/billing`, the signed-in
+ * person's own at `/app/settings/billing`. Everyone who reaches it reads the plan and this month;
+ * owners and admins (and a person for their own) also see where the money went, the statements,
+ * and change the plan and the cap. The API decides either way.
+ */
+export function BillingPage({ owner }: { owner: BillingOwner }) {
+  const session = useSession();
+  const [state, setState] = useState<Loaded>({ status: "loading" });
+  const key = owner === "me" ? "me" : owner.org;
+
+  const load = useCallback(async () => {
+    try {
+      const org = owner === "me" ? null : await orgsApi.get(owner.org);
+      const [plans, summary] = await Promise.all([billingApi.plans(), billingApi.summary(owner)]);
+      setState({ status: "ready", plans, summary, org, manages: owner === "me" || managesOrg(org?.role) });
+    } catch (e) {
+      if (e instanceof ApiError && (e.code === "billing_off" || e.status === 503)) setState({ status: "off" });
+      else if (e instanceof ApiError && e.status === 404) setState({ status: "missing", what: owner === "me" ? "your account" : owner.org });
+      else setState({ status: "error", error: e instanceof Error ? e.message : String(e) });
+    }
+    // `key` names the owner; the object itself is new on every render.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [key]);
+  useEffect(() => {
+    if (owner === "me" && session.status !== "signed_in") return;
+    void load();
+  }, [load, owner, session.status]);
+
+  if (owner === "me" && (session.status === "anonymous" || session.status === "offline")) {
+    return <Frame title="Billing" lead="Your own plan and usage.">{<EmptyPanel>Sign in to see your billing.</EmptyPanel>}</Frame>;
+  }
+  if (state.status === "loading") return <Frame title="Billing">{<Connecting shape="detail" label="Loading billing…" />}</Frame>;
+  if (state.status === "off") return <Frame title="Billing">{<NotSetUp />}</Frame>;
+  if (state.status === "missing") return <Frame title="Billing">{<EmptyPanel>There&apos;s no {state.what} here, or it isn&apos;t yours to see.</EmptyPanel>}</Frame>;
+  if (state.status === "error")
+    return (
+      <Frame title="Billing">
+        <div className="rounded-xl border border-line bg-panel">
+          <LoadError what="billing" error={state.error} onRetry={() => void load()} />
+        </div>
+      </Frame>
+    );
+  return <Ready owner={owner} {...state} onSummary={(summary) => setState({ ...state, summary })} />;
+}
+
+function Ready({
+  owner,
+  plans,
+  summary,
+  org,
+  manages,
+  onSummary,
+}: {
+  owner: BillingOwner;
+  plans: PlansAndPrices;
+  summary: BillingSummary;
+  org: Org | null;
+  manages: boolean;
+  onSummary: (s: BillingSummary) => void;
+}) {
+  const [now] = useState(() => Date.now());
+  const [current, setCurrent] = useState<Statement | null>(null);
+  const [past, setPast] = useState<Statement[] | null>(null);
+  const { busy, error, run } = useAction(async () => {});
+
+  useEffect(() => {
+    if (!manages) return;
+    let live = true;
+    billingApi.statement(owner, summary.period).then(
+      (s) => live && setCurrent(s),
+      () => live && setCurrent(null),
+    );
+    // Months the account has anything for: settled ones, or ones with lines.
+    Promise.all(monthsBefore(summary.period, PAST_MONTHS).map((p) => billingApi.statement(owner, p).catch(() => null))).then(
+      (all) => live && setPast(all.filter((s): s is Statement => !!s && hasStatement(s))),
+    );
+    return () => {
+      live = false;
+    };
+    // A change of cap or plan reads the month again (`summary`).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [manages, summary]);
+
+  const plan = plans.plans.find((p) => p.id === summary.plan);
+  const checkout = (p: CheckoutPlan) => void run(`checkout:${p}`, async () => leave.to((await billingApi.checkout(owner, p)).url));
+  const portal = () => void run("portal", async () => leave.to((await billingApi.portal(owner)).url));
+  const changed = (s: BillingSummary) => {
+    onSummary(s);
+    void refreshBilling();
+  };
+  const name = org ? org.display_name || org.name : "Your account";
+
+  return (
+    <Frame
+      title="Billing"
+      lead={org ? `${name}'s plan, this month's usage and its statements.` : "Your own plan, this month's usage and your statements. Organisations are billed on their own."}
+      who={org ? <Monogram name={org.name} size={36} org /> : null}
+      aside={org && <Link href={`/${org.name}?tab=settings`} className="text-[12.5px] text-muted hover:text-fg">Organisation settings</Link>}
+    >
+      <States summary={summary} now={now} manages={manages} onPortal={portal} />
+      <div className="grid items-start gap-3 lg:grid-cols-12">
+        <div className="flex min-w-0 flex-col gap-3 lg:col-span-8">
+          <ThisMonth summary={summary} now={now} />
+          {manages ? (
+            <>
+              <SpendBreakdown statement={current} />
+              <Statements statements={past} />
+            </>
+          ) : (
+            <p className="rounded-xl border border-line px-4 py-3 text-[12.5px] text-muted">
+              {name}&apos;s owners and admins see where the money goes and its statements, and change its plan and cap.
+            </p>
+          )}
+        </div>
+        <div className="flex min-w-0 flex-col gap-3 lg:col-span-4">
+          <PlanCard plan={plan} summary={summary} manages={manages} busy={busy} onPortal={portal} />
+          <SpendCap owner={owner} summary={summary} manages={manages} onChanged={changed} />
+        </div>
+      </div>
+      <ErrorNote error={error} />
+      <div className="mt-3">
+        <ComparePlans plans={plans.plans} summary={summary} manages={manages} busy={busy} onCheckout={checkout} onPortal={portal} />
+      </div>
+    </Frame>
+  );
+}
+
+/** The page's heading and column. */
+function Frame({ title, lead, who, aside, children }: { title: string; lead?: string; who?: React.ReactNode; aside?: React.ReactNode; children: React.ReactNode }) {
+  return (
+    <div className="mx-auto w-full">
+      <header className="mb-5 flex flex-wrap items-end gap-x-4 gap-y-2">
+        <div className="flex min-w-0 flex-1 items-center gap-3">
+          {who}
+          <div className="min-w-0">
+            <h1 className="text-[24px] leading-8 font-semibold tracking-[-0.045em]">{title}</h1>
+            {lead && <p className="text-[13px] text-muted">{lead}</p>}
+          </div>
+        </div>
+        {aside}
+      </header>
+      {children}
+    </div>
+  );
+}
+
+/** The plan as it stands: what it costs, what it includes, its main limits; the portal for a subscription. */
+function PlanCard({ plan, summary, manages, busy, onPortal }: { plan: Plan | undefined; summary: BillingSummary; manages: boolean; busy: string | null; onPortal: () => void }) {
+  const limits = plan ? planRows([plan]).filter((r) => ["Machines awake", "Machines", "Largest shared", "Largest VM"].includes(r.label)) : [];
+  return (
+    <Card title="Plan" aside={summary.custom ? "terms set by roll" : summary.subscribed ? "via Stripe" : undefined}>
+      <div className="px-4 pb-4">
+        <div className="flex items-baseline justify-between gap-3">
+          <span className="text-[20px] font-semibold tracking-[-0.04em]">{summary.plan_name}</span>
+          <span className="font-mono text-[13px] text-muted tabular-nums">{summary.plan === "enterprise" ? "per contract" : `${formatUsd(summary.price_usd)} / mo`}</span>
+        </div>
+        <p className="mt-1 text-[12.5px] leading-relaxed text-muted">
+          {summary.plan === "free"
+            ? `Includes ${formatUsd(summary.included_usd)} of usage a month, about 20 awake hours of a small machine. It stops there.`
+            : `Includes ${formatUsd(summary.included_usd)} of usage on any product each month, then list price up to your spend cap.`}
+        </p>
+        {limits.length > 0 && (
+          <dl className="mt-3 space-y-1.5 border-t border-line pt-3 text-[12.5px]">
+            {limits.map((r) => (
+              <div key={r.label} className="flex justify-between gap-3">
+                <dt className="text-muted">{r.label}</dt>
+                <dd className="font-mono text-[12px] tabular-nums">{r.values[0]}</dd>
+              </div>
+            ))}
+          </dl>
+        )}
+        {manages && (
+          <div className="mt-4 flex flex-wrap gap-2">
+            <a href="#plans" className={btn}>
+              {summary.plan === "free" ? "Upgrade" : "Change plan"}
+            </a>
+            {summary.subscribed && (
+              <button type="button" className={btn} disabled={busy !== null} onClick={onPortal}>
+                <CreditCard className="size-3.5" strokeWidth={1.5} /> {busy === "portal" ? "Opening…" : "Payment and invoices"}
+                <ArrowUpRight className="size-3.5" strokeWidth={1.5} />
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+    </Card>
+  );
+}
+
+/** What needs saying before anything else: past due (and how long is left), at the cap, on free's limits. */
+function States({ summary, now, manages, onPortal }: { summary: BillingSummary; now: number; manages: boolean; onPortal: () => void }) {
+  const left = graceLeft(summary.past_due_since, now);
+  const notes: { key: string; tone: "danger" | "quiet"; icon: React.ReactNode; title: string; body: string; act?: React.ReactNode }[] = [];
+  if (summary.past_due_since != null) {
+    notes.push({
+      key: "past_due",
+      tone: "danger",
+      icon: <AlertTriangle className="size-4" strokeWidth={1.5} />,
+      title: summary.on_free_limits ? "Payment failed: on free's limits" : `Payment failed: ${left ?? "less than an hour"} left on ${summary.plan_name}`,
+      body: summary.on_free_limits
+        ? "The last payment didn't go through, so this account is held to free's limits and its machines are asleep. Nothing is deleted; paying the invoice brings the plan back at once."
+        : "The last payment didn't go through. The plan stays for 7 days after that; then the account falls to free's limits and its machines sleep. Nothing is deleted.",
+      act: manages ? (
+        <button type="button" onClick={onPortal} className={btn}>
+          Pay in the portal <ArrowUpRight className="size-3.5" strokeWidth={1.5} />
+        </button>
+      ) : undefined,
+    });
+  }
+  if (summary.capped) {
+    notes.push({
+      key: "capped",
+      tone: "quiet",
+      icon: <Moon className="size-4" strokeWidth={1.5} />,
+      title: "At the spend cap: machines are asleep",
+      body: "This month's usage reached the included amount plus the cap, so machines went to sleep and nothing new starts. Nothing was deleted. Raise the cap, or wait for the month to turn, and they can wake again.",
+      act: manages ? (
+        <a href="#cap" className={btn}>
+          Raise the cap
+        </a>
+      ) : undefined,
+    });
+  }
+  if (!notes.length) return null;
+  return (
+    <ul className="mb-3 space-y-2">
+      {notes.map((n) => (
+        <li key={n.key} role="status" className={`rise flex flex-wrap items-start gap-3 rounded-xl border px-4 py-3 ${n.tone === "danger" ? "border-danger/40 bg-danger/[0.06]" : "border-line-2 bg-panel"}`}>
+          <span className={`mt-0.5 ${n.tone === "danger" ? "text-danger" : "text-muted"}`}>{n.icon}</span>
+          <span className="min-w-0 flex-1">
+            <span className="block text-[13px] font-medium">{n.title}</span>
+            <span className="block text-[12.5px] leading-relaxed text-muted">{n.body}</span>
+          </span>
+          {n.act}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+/** Billing isn't on here (503 `billing_off`): said calmly, with what turns it on for whoever runs roll. */
+function NotSetUp() {
+  return (
+    <EmptyPanel>
+      <HorizonMark state="sleep" size={36} />
+      <h2 className="text-[15px] font-medium">Billing isn&apos;t set up on this server</h2>
+      <p className="max-w-lg text-[13px] leading-relaxed text-muted">
+        Everything here runs without a plan. Whoever runs this roll turns billing on with Stripe keys (<span className="font-mono text-[12px]">ROLL_STRIPE_SECRET_KEY</span> and{" "}
+        <span className="font-mono text-[12px]">ROLL_STRIPE_WEBHOOK_SECRET</span>); docs/billing.md has the rest.
+      </p>
+    </EmptyPanel>
+  );
+}

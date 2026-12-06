@@ -964,6 +964,12 @@ impl Accounts {
         Ok(self.db.read(|c| c.query_row("SELECT code_owner_id FROM users WHERE id = ?", [user], |r| r.get::<_, Option<String>>(0)).optional())?.flatten())
     }
 
+    /// The user whose own roll code owner `owner_id` is, if any (whose namespace that owner's
+    /// sandboxes bill).
+    pub fn user_of_code_owner(&self, owner_id: &str) -> Result<Option<String>> {
+        Ok(self.db.read(|c| c.query_row("SELECT id FROM users WHERE code_owner_id = ?", [owner_id], |r| r.get::<_, String>(0)).optional())?)
+    }
+
     /// The handles of the people `ids` name (at most 500), whatever their state.
     pub fn handles(&self, ids: &[String]) -> Result<Vec<(String, String)>> {
         let ids = &ids[..ids.len().min(500)];
@@ -1355,7 +1361,7 @@ impl Accounts {
         let hash = twofactor::hash_code(&code)?;
         let token = link.map(|_| zeroize::Zeroizing::new(new_token("rll")));
         let (browser, return_to) = link.unwrap_or_default();
-        let return_to = return_to.map(|r| oauth::safe_return(Some(r), "/dashboard"));
+        let return_to = return_to.map(|r| oauth::safe_return(Some(r), "/app"));
         let now = self.db.now_ms()?;
         self.db.write(|c| {
             // Codes that expired go with each new one.
@@ -1447,7 +1453,7 @@ impl Accounts {
             return Err(bad());
         }
         let (user, made) = self.proved_address(&email, user, invite)?;
-        Ok(LinkOpened::SignedIn { user, made, return_to: return_to.unwrap_or_else(|| "/dashboard".into()) })
+        Ok(LinkOpened::SignedIn { user, made, return_to: return_to.unwrap_or_else(|| "/app".into()) })
     }
 
     /// `email` just proved itself (its code or link came back): the account it signs in, made now
