@@ -4456,8 +4456,13 @@ impl Narrow {
     /// For rows of `width` columns: None when too few columns would go (the copies cost
     /// more than they save).
     pub(super) fn of(need: &[bool], width: usize) -> Option<Narrow> {
+        Narrow::dropping(need, width, 4)
+    }
+
+    /// `of` when at least `min` columns would go.
+    pub(super) fn dropping(need: &[bool], width: usize, min: usize) -> Option<Narrow> {
         let cols: Box<[u32]> = (0..width).filter(|&i| need.get(i).copied().unwrap_or(false)).map(|i| i as u32).collect();
-        (width - cols.len() >= 4).then_some(Narrow { cols, width })
+        (width - cols.len() >= min.max(1)).then_some(Narrow { cols, width })
     }
 
     /// The columns a narrowed row keeps.
@@ -8174,7 +8179,7 @@ impl HashJoinNode {
         }
         // (The inner columns the output and condition read, and the keys': the inner rows are
         // read with only those, the keys over them.)
-        let narrow = self.inner_narrow(ctx);
+        let narrow = self.inner_narrow(4, ctx);
         let rows = match &narrow {
             Some((n, need, _)) => super::collect_need(&self.right_plan, Some(need.clone()), ctx, |r| n.shrink(r))?,
             // (Still told the columns read: a Sort below counts its tuples by them.)
@@ -8211,14 +8216,15 @@ impl HashJoinNode {
 
 impl HashJoinNode {
     /// The inner rows narrowed to the columns the join's output, its condition and its keys
-    /// read (`Narrow`), the mask the inner side is opened with, and the keys over the
-    /// narrowed rows. None: whole rows (under EXPLAIN ANALYZE, whose sizes read them).
-    fn inner_narrow(&self, ctx: &ExecCtx) -> Option<(Narrow, Vec<bool>, Vec<Expr>)> {
+    /// read (`Narrow`, when `min` columns or more go), the mask the inner side is opened with,
+    /// and the keys over the narrowed rows. None: whole rows (under EXPLAIN ANALYZE, whose
+    /// sizes read them).
+    fn inner_narrow(&self, min: usize, ctx: &ExecCtx) -> Option<(Narrow, Vec<bool>, Vec<Expr>)> {
         if ctx.instrumented() {
             return None;
         }
         let inner = self.inner_cols()?;
-        let n = Narrow::of(&inner, self.nright)?;
+        let n = Narrow::dropping(&inner, self.nright, min)?;
         let keys = self.rkeys.iter().map(|e| n.expr(e)).collect::<Option<Vec<_>>>()?;
         Some((n, inner, keys))
     }
@@ -8473,7 +8479,18 @@ impl HashJoinNode {
     /// A planned hash join's build: the inner rows go into PostgreSQL's table as its Hash
     /// puts them there (`hashjoin::HashTable`), into batches past hash_mem.
     fn build_hashed(&mut self, est: (f64, u32), ctx: &ExecCtx) -> Result<()> {
-        let narrow = self.inner_narrow(ctx);
+        // (create_hashjoin_plan's skew column: one clause, over an outer column.)
+        let useskew = skew_column(&self.lkeys).is_some_and(|c| crate::sql::explain::pwagg::origin(&self.left_plan, c).is_some());
+        // (A Parallel Hash's table is shared by the participants: their combined hash_mem
+        // when it holds the table whole.)
+        let ph = ctx.parallel_hashes.borrow().iter().find(|p| p.inner == Arc::as_ptr(&self.right_plan) as usize).copied();
+        let shared = ph.as_ref().and_then(|p| super::hashjoin::HashTable::new_shared(p, ctx));
+        let mut hj = shared.unwrap_or_else(|| super::hashjoin::HashTable::new(est.0, est.1, useskew, ctx));
+        // (A table in batches, or a Parallel Hash's, narrowed for any column that goes: each
+        // batch's table would keep only the others anyway (`Built::compact`, a copy a row at
+        // each batch's load), the batch files hold only those, and a Parallel Hash's scan
+        // workers make the narrowed rows. Other builds: when four or more go.)
+        let narrow = self.inner_narrow(if ph.is_some() || hj.batched() { 1 } else { 4 }, ctx);
         let cols = self.inner_cols();
         let types = crate::sql::paths::analyzejoins::col_types(&self.right_plan);
         // (The Hash's tuple has the columns of its target list: a narrowed row's all.)
@@ -8491,13 +8508,6 @@ impl HashJoinNode {
         let rkeys = narrow.as_ref().map_or_else(|| self.rkeys.clone(), |(_, _, k)| k.clone());
         let ktypes = key_types(&rkeys);
         let keep_nulls = matches!(self.kind, JoinKind::Right | JoinKind::Full);
-        // (create_hashjoin_plan's skew column: one clause, over an outer column.)
-        let useskew = skew_column(&self.lkeys).is_some_and(|c| crate::sql::explain::pwagg::origin(&self.left_plan, c).is_some());
-        // (A Parallel Hash's table is shared by the participants: their combined hash_mem
-        // when it holds the table whole.)
-        let ph = ctx.parallel_hashes.borrow().iter().find(|p| p.inner == Arc::as_ptr(&self.right_plan) as usize).copied();
-        let shared = ph.as_ref().and_then(|p| super::hashjoin::HashTable::new_shared(p, ctx));
-        let mut hj = shared.unwrap_or_else(|| super::hashjoin::HashTable::new(est.0, est.1, useskew, ctx));
         if useskew && hj.wants_skew() {
             hj.build_skew(&skew_mcvs(&self.left_plan, &self.lkeys, ctx));
         }
