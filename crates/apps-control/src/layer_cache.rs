@@ -208,8 +208,8 @@ impl LayerCache {
         })
     }
 
-    /// Everything under `project`'s prefix (at most [`MAX_LISTED`]).
-    pub async fn objects(&self, project: &str) -> anyhow::Result<Vec<Object>> {
+    /// Everything under `project`'s prefix (at most [`MAX_LISTED`]), and whether there's more.
+    pub async fn objects(&self, project: &str) -> anyhow::Result<(Vec<Object>, bool)> {
         let prefix = Self::prefix(project)?;
         let mut out = Vec::new();
         let mut cursor: Option<String> = None;
@@ -219,7 +219,7 @@ impl LayerCache {
                 path.push_str(&format!("&cursor={}", enc(c)));
             }
             let page = match self.call("GET", &path, None).await? {
-                (404, _) => return Ok(Vec::new()),
+                (404, _) => return Ok((Vec::new(), false)),
                 (s, v) if !(200..300).contains(&s) => anyhow::bail!("listing the layer cache: {s} {}", v.get("error").and_then(Value::as_str).unwrap_or("")),
                 (_, v) => v,
             };
@@ -230,7 +230,7 @@ impl LayerCache {
             }
             cursor = page.get("next_cursor").and_then(Value::as_str).filter(|c| !c.is_empty()).map(str::to_string);
             if cursor.is_none() || out.len() >= MAX_LISTED {
-                return Ok(out);
+                return Ok((out, cursor.is_some()));
             }
         }
     }
@@ -258,9 +258,15 @@ impl LayerCache {
     }
 
     /// `project`'s cache brought within its bounds ([`evictions`]), reading the manifests that
-    /// may stay to learn the layers they name: the bytes it holds after.
+    /// may stay to learn the layers they name: the bytes it holds after. Nothing goes when the
+    /// listing was cut ([`MAX_LISTED`]): keys list in order, `blobs/` before `manifests/`, so the
+    /// manifests that name the layers listed may be the part left out.
     pub async fn evict(&self, project: &str, now: i64, uses: &Use) -> anyhow::Result<u64> {
-        let objects = self.objects(project).await?;
+        let (objects, more) = self.objects(project).await?;
+        if more {
+            tracing::warn!(project, listed = objects.len(), "apps: the project's layer cache has more objects than a pass lists: nothing is evicted from it");
+            return Ok(objects.iter().map(|o| o.size).sum());
+        }
         let keep = KEEP_DAYS * 86_400_000;
         let mut named = std::collections::HashMap::new();
         for m in objects.iter().filter(|o| manifest(&o.key) && (o.modified >= now - keep.max(uses.hold) || uses.reading.contains(manifest_name(&o.key)))) {
@@ -370,12 +376,17 @@ pub fn evictions(objects: &[Object], named: &std::collections::HashMap<String, O
     Eviction { keys, left: bytes(&kept, &left) }
 }
 
+/// A build's longest read of its cache (ms): its session lasts its timeout plus 15 minutes
+/// (`deploy.rs`), so no build reads longer.
+fn build_hold(timeout: Duration) -> i64 {
+    (timeout + Duration::from_secs(15 * 60)).as_millis() as i64
+}
+
 impl crate::Apps {
     /// What the project's builds use of its cache ([`Use`]): the manifests its builds in progress
     /// import, and its lasting environments'.
     async fn layer_uses(self: &std::sync::Arc<Self>, services: &[&crate::store::ServiceRow], envs: &[crate::store::EnvRow]) -> crate::Result<Use> {
-        // A build's session lasts its timeout plus 15 minutes (`deploy.rs`): no build reads longer.
-        let mut uses = Use { hold: (self.cfg.build_timeout + Duration::from_secs(15 * 60)).as_millis() as i64, ..Use::default() };
+        let mut uses = Use { hold: build_hold(self.cfg.build_timeout), ..Use::default() };
         for svc in services {
             let ephemeral = |env: &str| envs.iter().find(|e| e.service == svc.id && e.name == env).is_none_or(|e| e.ephemeral);
             for e in envs.iter().filter(|e| e.service == svc.id && !e.ephemeral) {
@@ -387,6 +398,19 @@ impl crate::Apps {
             }
         }
         Ok(uses)
+    }
+
+    /// Whether `project`'s cache is a gone project's, asked again just before it's emptied: the
+    /// pass's list of services was read before it, so a project made since (its first build
+    /// writing layers now) isn't in it. Nothing written within a build's run is a gone project's.
+    async fn layer_cache_gone(self: &std::sync::Arc<Self>, cache: &LayerCache, project: &str, now: i64) -> bool {
+        let p = project.to_string();
+        let Ok(services) = self.db(move |s| s.services(Some(&p))).await else { return false };
+        if !services.is_empty() {
+            return false;
+        }
+        let hold = build_hold(self.cfg.build_timeout);
+        matches!(cache.objects(project).await, Ok((objects, _)) if !objects.iter().any(|o| o.modified >= now - hold))
     }
 
     /// Each project's layer cache within its bounds, and metered (`stored_gb_hours`, as `layers`,
@@ -405,6 +429,7 @@ impl crate::Apps {
             ours.sort_by(|a, b| a.id.cmp(&b.id));
             let Some(first) = ours.first() else {
                 if !deleted.iter().any(|(s, _)| s.project == project)
+                    && self.layer_cache_gone(&cache, &project, now).await
                     && let Err(e) = cache.purge(&project).await
                 {
                     tracing::warn!(project, error = %e, "apps: a gone project's layer cache couldn't be emptied");
@@ -493,5 +518,27 @@ mod tests {
         let unread: std::collections::HashMap<String, Option<Vec<String>>> = [("p/manifests/svc.production".to_string(), None)].into();
         assert_eq!(evictions(&objects, &unread, now, keep, 1, &reading).keys, keys(&["p/manifests/svc.pv-2"]));
         assert_eq!(evictions(&[], &m, now, keep, 50, &uses), Eviction { keys: Vec::new(), left: 0 });
+    }
+
+    /// A listing cut short may have left out the manifests that name the layers it has: nothing
+    /// goes, however old and over the bound.
+    #[tokio::test]
+    async fn a_cut_listing_evicts_nothing() {
+        struct Endless(Arc<std::sync::atomic::AtomicUsize>);
+        #[async_trait]
+        impl StorageControl for Endless {
+            async fn call(&self, method: &str, _path: &str, _body: Option<Value>) -> anyhow::Result<(u16, Value)> {
+                if method == "POST" {
+                    self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    return Ok((200, json!({})));
+                }
+                let objects: Vec<Value> = (0..1000).map(|i| json!({ "key": format!("p/blobs/sha256:{i}"), "size": 1 << 20, "last_modified": 0 })).collect();
+                Ok((200, json!({ "objects": objects, "next_cursor": "more" })))
+            }
+        }
+        let deletes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cache = LayerCache::new(Arc::new(Endless(deletes.clone())), "http://storage.invalid").with_max_bytes(1);
+        cache.evict("p", 100 * 86_400_000, &Use::default()).await.unwrap();
+        assert_eq!(deletes.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 }

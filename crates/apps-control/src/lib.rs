@@ -873,8 +873,14 @@ type HostAnswer = (Instant, u64, Option<HostTarget>);
 /// and another of the app's ports when it's a custom domain sent there.
 pub type HostTarget = (String, String, Option<String>, Option<u16>);
 
-/// Another service's values a reference may read, and which of them are sealed.
-type ServiceValues = (HashMap<String, String>, BTreeSet<String>);
+/// Another service's values a reference may read: which of them are sealed, and which come from
+/// its roll secrets folder (what reading them asks roll secrets for, as that service).
+struct ServiceValues {
+    id: String,
+    values: HashMap<String, String>,
+    sealed: BTreeSet<String>,
+    folder: BTreeSet<String>,
+}
 
 /// An environment's snippets joined for the proxy: before `</head>`, before `</body>`.
 fn snippets_of(all: &[model::Snippet]) -> Option<(bytes::Bytes, bytes::Bytes)> {
@@ -888,11 +894,15 @@ struct Shown {
     keys: Vec<String>,
     folder: Vec<String>,
     refs: Vec<String>,
+    /// Another service's folder keys its references read, by that service's id, and the
+    /// variables that read them.
+    others: BTreeMap<String, BTreeSet<String>>,
+    via: Vec<String>,
 }
 
 impl Shown {
     fn is_empty(&self) -> bool {
-        self.keys.is_empty() && self.folder.is_empty() && self.refs.is_empty()
+        self.keys.is_empty() && self.folder.is_empty() && self.refs.is_empty() && self.others.is_empty()
     }
 
     fn reveal(&self, sensitive: bool) -> integrations::Reveal<'_> {
@@ -930,6 +940,9 @@ pub struct ResolvedVars {
     /// A Postgres link's parts ([`integrations::pg_parts`]): its `DATABASE_URL` says them, so
     /// their arrival isn't a change to deploy.
     pub derived: BTreeSet<String>,
+    /// References (`${{ svc.NAME }}`) that read another service's roll secrets folder: each
+    /// variable's (service id, key). Showing them is as revealing that key.
+    pub reads_folders: BTreeMap<String, Vec<(String, String)>>,
 }
 
 impl ResolvedVars {
@@ -968,8 +981,9 @@ impl ResolvedVars {
     pub fn is_secret(&self, k: &str) -> bool {
         let credential = ["PASSWORD", "SECRET", "TOKEN", "API_KEY", "PRIVATE_KEY", "ACCESS_KEY"].iter().any(|w| k.to_ascii_uppercase().contains(w));
         let source = self.sources.get(k).copied();
-        // What roll secrets gave, unless the service's own variable took the name since.
-        let secret = source == Some("secret") && self.from_secrets.contains(k);
+        // What roll secrets gave (or a reference that read it), unless the service's own variable
+        // took the name since.
+        let secret = matches!(source, Some("secret" | "reference")) && self.from_secrets.contains(k);
         self.sealed.contains(k) || (secret && !self.plain_secrets.contains(k)) || (credential && source == Some("link"))
     }
 
@@ -979,6 +993,15 @@ impl ResolvedVars {
     fn secrets_shown(&self, sealed: bool) -> Shown {
         let mut shown = Shown::default();
         for (k, v) in &self.vars {
+            if let Some(reads) = self.reads_folders.get(k) {
+                if sealed || !self.sealed.contains(k) {
+                    shown.via.push(k.clone());
+                    for (id, key) in reads {
+                        shown.others.entry(id.clone()).or_default().insert(key.clone());
+                    }
+                }
+                continue;
+            }
             // A Postgres URL's parts aren't keys of roll secrets: the URL they come from is asked.
             if self.sources.get(k) != Some(&"secret") || (!sealed && self.sealed.contains(k)) || self.derived.contains(k) {
                 continue;
@@ -4391,7 +4414,7 @@ impl Apps {
         // A sensitive secret is as a sealed variable (unless the service's own takes its name).
         sealed.extend(sensitive.into_iter().filter(|k| vars.get(k).is_some_and(|(_, s)| *s == "secret")));
         // Reference variables, one level deep: against what resolved above, and other services'.
-        let unresolved = self.fill_references(svc, &env.name, &mut vars, &mut sealed).await;
+        let (unresolved, reads_folders) = self.fill_references(svc, &env.name, &mut vars, &mut sealed, &mut from_secrets).await;
         // A Node build with source maps: its stacks name the source's lines (joined to the app's
         // own `NODE_OPTIONS`; the agent's below joins after it).
         if !deployment.is_empty() {
@@ -4481,17 +4504,21 @@ impl Apps {
                 self.logs.sink(format!("env:{}/{}", svc.id, env.name), crate::logs::Stream::System).line(format!("variables: resolved from roll secrets' {}; roll apps' own copies of the moved ones are deleted", crate::model::service_folder(&svc.id)));
             }
         }
-        Ok(ResolvedVars { vars: vars.into_iter().map(|(k, (v, _))| (k, v)).collect(), sources, unresolved, refused, ref_texts, sealed, from_secrets, plain_secrets, in_folder, notices, placeholders, derived })
+        Ok(ResolvedVars { vars: vars.into_iter().map(|(k, (v, _))| (k, v)).collect(), sources, unresolved, refused, ref_texts, sealed, from_secrets, plain_secrets, in_folder, notices, placeholders, derived, reads_folders })
     }
 
-    /// Fill the `${{ … }}` in the service's own variables ([`refs`]); what named nothing. A
-    /// reference that reads a sealed value is sealed too (`sealed`): it would show it.
-    async fn fill_references(self: &Arc<Self>, svc: &ServiceRow, env: &str, vars: &mut BTreeMap<String, (String, &'static str)>, sealed: &mut BTreeSet<String>) -> Vec<String> {
+    /// Fill the `${{ … }}` in the service's own variables ([`refs`]); what named nothing, and what
+    /// each read of another service's roll secrets folder ([`ResolvedVars::reads_folders`]). A
+    /// reference that reads a sealed value is sealed too (`sealed`): it would show it. One that
+    /// reads a value from roll secrets is one of `from_secrets`: a secret as that value is.
+    async fn fill_references(self: &Arc<Self>, svc: &ServiceRow, env: &str, vars: &mut BTreeMap<String, (String, &'static str)>, sealed: &mut BTreeSet<String>, from_secrets: &mut BTreeSet<String>) -> (Vec<String>, BTreeMap<String, Vec<(String, String)>>) {
+        let mut reads_folders = BTreeMap::new();
         let referring: Vec<String> = vars.iter().filter(|(_, (v, s))| *s == "service" && v.contains("${{")).map(|(k, _)| k.clone()).collect();
         if referring.is_empty() {
-            return Vec::new();
+            return (Vec::new(), reads_folders);
         }
         let own: HashMap<String, String> = vars.iter().map(|(k, (v, _))| (k.clone(), v.clone())).collect();
+        let own_secret: BTreeSet<String> = vars.iter().filter(|(k, (_, s))| *s == "secret" && from_secrets.contains(*k)).map(|(k, _)| k.clone()).collect();
         // Another service's: by name in this project, the same environment.
         let mut others: HashMap<String, Option<ServiceValues>> = HashMap::new();
         for k in &referring {
@@ -4505,19 +4532,39 @@ impl Apps {
         let mut unresolved = Vec::new();
         let own_sealed = sealed.clone();
         for k in referring {
-            let mut reads_sealed = false;
+            let (mut reads_sealed, mut reads_secret, mut folders) = (false, false, Vec::new());
             let (filled, missing) = refs::fill(&vars[&k].0, |r| match r.service {
-                None => own.get(r.var).cloned().inspect(|_| reads_sealed |= own_sealed.contains(r.var)),
-                Some(n) if n == svc.name => own.get(r.var).cloned().inspect(|_| reads_sealed |= own_sealed.contains(r.var)),
-                Some(n) => others.get(n).and_then(|o| o.as_ref()).and_then(|(o, s)| o.get(r.var).cloned().inspect(|_| reads_sealed |= s.contains(r.var))),
+                Some(n) if n != svc.name => {
+                    let o = others.get(n).and_then(|o| o.as_ref())?;
+                    let v = o.values.get(r.var).cloned()?;
+                    reads_sealed |= o.sealed.contains(r.var);
+                    if o.folder.contains(r.var) {
+                        folders.push((o.id.clone(), r.var.to_string()));
+                    }
+                    Some(v)
+                }
+                _ => {
+                    let v = own.get(r.var).cloned()?;
+                    reads_sealed |= own_sealed.contains(r.var);
+                    reads_secret |= own_secret.contains(r.var);
+                    Some(v)
+                }
             });
             unresolved.extend(missing.into_iter().map(|m| format!("{k}: {m}")));
             if reads_sealed {
                 sealed.insert(k.clone());
             }
+            // The service's own variable took the name: a secret only by what it reads.
+            from_secrets.remove(&k);
+            if reads_secret || !folders.is_empty() {
+                from_secrets.insert(k.clone());
+            }
+            if !folders.is_empty() {
+                reads_folders.insert(k.clone(), folders);
+            }
             vars.insert(k, (filled, "reference"));
         }
-        unresolved
+        (unresolved, reads_folders)
     }
 
     /// What another service of `project` offers a reference in `env`: its own variables (as its
@@ -4534,7 +4581,7 @@ impl Apps {
             .await
             .ok()
             .flatten()?;
-        let (own, sealed) = match self.own_values(&svc, Some(&row)).await {
+        let (own, sealed, folder) = match self.own_values(&svc, Some(&row)).await {
             Ok(v) => v,
             Err(e) => {
                 // Said where it's read: the reference names nothing, and the deploy's log says so.
@@ -4552,7 +4599,7 @@ impl Apps {
         if svc.run.public {
             out.insert("ROLL_PUBLIC_URL".into(), self.url(&row.slug));
         }
-        Some((out, sealed))
+        Some(ServiceValues { id: svc.id, values: out, sealed, folder })
     }
 
     /// `svc`'s own variables in `row`'s environment as its own deploy reads them: its roll secrets
@@ -4560,9 +4607,9 @@ impl Apps {
     /// then roll apps' own rows over it. What another service reads of it (a template's link, a
     /// `${{ svc.NAME }}`): once its variables move, roll apps' rows no longer hold them. Never the
     /// environment's root (the reader gets that itself), never a closed environment's key bound to
-    /// hosts (a placeholder only its own instances may swap). And which are sealed: roll apps'
-    /// sealed ones and the folder's `sensitive` keys.
-    async fn own_values(self: &Arc<Self>, svc: &ServiceRow, row: Option<&EnvRow>) -> anyhow::Result<(BTreeMap<String, String>, BTreeSet<String>)> {
+    /// hosts (a placeholder only its own instances may swap). And which are sealed (roll apps'
+    /// sealed ones and the folder's `sensitive` keys), and which come from the folder.
+    async fn own_values(self: &Arc<Self>, svc: &ServiceRow, row: Option<&EnvRow>) -> anyhow::Result<(BTreeMap<String, String>, BTreeSet<String>, BTreeSet<String>)> {
         let Some(row) = row else { return Ok(Default::default()) };
         let (sid, e) = (svc.id.clone(), row.name.clone());
         let (own, own_sealed) = self.db(move |s| Ok((s.variables(&sid, &e)?, s.sealed_variables(&sid, &e)?))).await.map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -4570,31 +4617,37 @@ impl Apps {
             true => self.deps.secrets.resolve_closed(&svc.project, &row.name, &svc.id, row.egress_by.as_deref(), false).await?.vars,
             false => self.deps.secrets.resolve(&svc.project, &row.name, &svc.id).await?,
         };
-        let (mut out, mut sealed) = (BTreeMap::new(), BTreeSet::new());
+        let (mut out, mut sealed, mut from_folder) = (BTreeMap::new(), BTreeSet::new(), BTreeSet::new());
         // A link's keys aren't the service's own variables: another service reads its links' only
         // through links of its own (they'd be a credential no one asked roll secrets for).
         for s in folder.into_iter().filter(|s| s.folder && s.binding.is_none() && s.link.is_none()) {
             if s.sensitive {
                 sealed.insert(s.name.clone());
             }
+            from_folder.insert(s.name.clone());
             out.insert(s.name, s.value);
         }
         for (k, v) in own {
             sealed.remove(&k);
+            from_folder.remove(&k);
             out.insert(k, v);
         }
         sealed.extend(own_sealed);
-        Ok((out, sealed))
+        Ok((out, sealed, from_folder))
     }
 
     /// Before values with references are stored: every other service they name is the
     /// project's, and the caller may see its values (a token's `reveal` on it, as reading them
-    /// would need): a reference is a way to read them.
+    /// would need, and roll secrets' own reveal of what they read of its folder): a reference is
+    /// a way to read them.
     pub async fn check_references(self: &Arc<Self>, project: &str, own: &str, env: &str, values: &[&str], who: integrations::Asker<'_>) -> Result<()> {
-        let mut names: Vec<&str> = values.iter().flat_map(|v| refs::refs(v)).filter_map(|(r, _)| r.service).filter(|n| *n != own).collect();
-        names.sort();
-        names.dedup();
-        for name in names {
+        let mut names: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        for (r, _) in values.iter().flat_map(|v| refs::refs(v)) {
+            if let Some(n) = r.service.filter(|n| *n != own) {
+                names.entry(n).or_default().insert(r.var);
+            }
+        }
+        for (name, read) in names {
             let (p, n) = (project.to_string(), name.to_string());
             let Some(target) = self.db(move |s| Ok(s.services(Some(&p))?.into_iter().find(|x| x.name == n))).await? else {
                 return Err(Error::BadRequest(format!("${{{{ {name}.… }}}} names no service of this project")));
@@ -4607,8 +4660,34 @@ impl Apps {
                     return Err(Error::Forbidden(format!("a reference to {name}'s variables needs reveal on {name}")));
                 }
             }
+            // What it reads of the target's folder (roll apps' own variable of a name wins), as
+            // revealing them there would ask roll secrets. Names only: no value is read.
+            let (tid, e) = (target.id.clone(), env.to_string());
+            let own_names = self.db(move |s| s.variables(&tid, &e)).await?;
+            let keys = self.deps.secrets.service_keys(project, env, &target.id).await.map_err(|e| Error::Unavailable(format!("roll secrets couldn't list {name}'s keys: {e}")))?;
+            let folder: Vec<String> = keys.into_iter().filter(|k| k.folder && k.link.is_none() && read.contains(k.name.as_str()) && !own_names.contains_key(&k.name)).map(|k| k.name).collect();
+            let ask = integrations::Reveal { keys: &[], folder_keys: &folder, refs: &[], sensitive: true };
+            if !folder.is_empty() && !self.deps.secrets.may_reveal(who, project, env, &target.id, ask).await {
+                return Err(Error::Forbidden(format!("a reference to {name}'s {} reads roll secrets, which you may not reveal in {env}", folder.join(", "))));
+            }
         }
         Ok(())
+    }
+
+    /// Whether `who` may see what `shown` names in the clear: `service`'s own from roll secrets,
+    /// and each other service's folder keys its references read, as that service.
+    async fn may_reveal_shown(self: &Arc<Self>, who: integrations::Asker<'_>, project: &str, env: &str, service: &str, shown: &Shown, sensitive: bool) -> bool {
+        let own = !shown.keys.is_empty() || !shown.folder.is_empty() || !shown.refs.is_empty();
+        if own && !self.deps.secrets.may_reveal(who, project, env, service, shown.reveal(sensitive)).await {
+            return false;
+        }
+        for (id, keys) in &shown.others {
+            let folder: Vec<String> = keys.iter().cloned().collect();
+            if !self.deps.secrets.may_reveal(who, project, env, id, integrations::Reveal { keys: &[], folder_keys: &folder, refs: &[], sensitive }).await {
+                return false;
+            }
+        }
+        true
     }
 
     /// The web service named `name` in `service`'s project (a site's `service:` rewrite), looked
@@ -4645,7 +4724,7 @@ impl Apps {
         let (svc, row) = self.service_env(service, env).await?;
         let r = self.listed_vars(&svc, &row, row.active.as_deref().unwrap_or("")).await?;
         let shown = r.secrets_shown(true);
-        if !shown.is_empty() && !self.deps.secrets.may_reveal(who, &svc.project, env, &svc.id, shown.reveal(true)).await {
+        if !shown.is_empty() && !self.may_reveal_shown(who, &svc.project, env, &svc.id, &shown, true).await {
             return Err(Error::Forbidden(format!("this environment's values come from roll secrets, which you may not reveal in {env} (a shell or a job's output shows them)")));
         }
         Ok(())
@@ -4662,8 +4741,8 @@ impl Apps {
             // leave; every other one, as roll secrets would show it to them.
             let mut shown = r.secrets_shown(false);
             shown.refs.clear();
-            if !shown.is_empty() && !self.deps.secrets.may_reveal(who, &svc.project, env, &svc.id, shown.reveal(false)).await {
-                let names: Vec<&String> = shown.keys.iter().chain(&shown.folder).collect();
+            if !shown.is_empty() && !self.may_reveal_shown(who, &svc.project, env, &svc.id, &shown, false).await {
+                let names: Vec<&String> = shown.keys.iter().chain(&shown.folder).chain(&shown.via).collect();
                 return Err(Error::Forbidden(format!("{} come from roll secrets, which you may not reveal in {env}", names.iter().map(|n| n.as_str()).collect::<Vec<_>>().join(", "))));
             }
             // A sealed one is never in the clear, to anyone.
@@ -5206,7 +5285,7 @@ impl Apps {
         // as its own deploy reads them (from its folder once they moved).
         if let Some(t) = target.template.as_deref().and_then(|t| template::Template::parse(t).ok()) {
             anyhow::ensure!(row.is_some(), "{} has no {env} environment", target.name);
-            let (own, _) = self.own_values(&target, row.as_ref()).await?;
+            let (own, ..) = self.own_values(&target, row.as_ref()).await?;
             let port = target.run.port.unwrap_or(3306);
             return t.link_vars(&format!("{}.{env}.internal", target.name), port, &own).map_err(|e| anyhow::anyhow!("{}: {e}", target.name));
         }

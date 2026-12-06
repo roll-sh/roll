@@ -3299,6 +3299,14 @@ impl Apps {
                 }
                 let this = self.clone();
                 tokio::spawn(async move { this.prune().await });
+                // Egress proxies no instance here uses any more (every environment's, owned or
+                // not: a proxy serves this node's instances).
+                let mut used = crate::runtime::egress::InUse::default();
+                for l in self.lives() {
+                    l.egress_in_use(&mut used);
+                }
+                let runtime = self.deps.runtime.clone();
+                tokio::spawn(async move { runtime.reap_egress(&used).await });
             }
             if n.is_multiple_of(60) {
                 self.sweep_uploads().await;

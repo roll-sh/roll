@@ -1089,7 +1089,10 @@ async fn add_ssh_key(State(a): S, me: Me, b: Bytes) -> Result<(StatusCode, Json<
     let u = signed_in(me)?;
     sudo(&a, &u).await?;
     let NewSshKey { public_key, name, signature } = body(&b)?;
-    let made = blocking(&a, move |a| a.ssh_key_add(&u.user, name.as_deref(), &public_key, &signature)).await?;
+    let (made, moved) = blocking(&a, move |a| a.ssh_key_add(&u.user, name.as_deref(), &public_key, &signature)).await?;
+    if let Some(mail) = moved {
+        a.send_later(mail, "SSH key moved");
+    }
     Ok((StatusCode::CREATED, Json(json!(made))))
 }
 

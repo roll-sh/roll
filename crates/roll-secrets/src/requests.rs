@@ -34,6 +34,9 @@ struct StoredOp {
     /// A move's `replace`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     replace: bool,
+    /// A delete's `retire_now` ([`crate::Op::Delete`]): what its reviewers approve.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    retire_now: bool,
 }
 
 /// Never the value an op carries.
@@ -49,6 +52,7 @@ impl std::fmt::Debug for StoredOp {
             .field("tags", &self.tags)
             .field("link", &self.link)
             .field("expires_at", &self.expires_at)
+            .field("retire_now", &self.retire_now)
             .finish()
     }
 }
@@ -420,8 +424,8 @@ pub(crate) fn plan(c: &Conn<'_>, dek: &Dek, env: &EnvRow, items: &[Item]) -> Res
             .optional()?;
         let kind = if i.owner.is_empty() { SecretType::Shared } else { SecretType::Personal };
         let (what, to_fp) = match (&i.action, &cur) {
-            (ItemAction::Delete, None) => return Err(Error::NotFound(format!("no secret {} in {}:{}", i.key, env.slug, i.path))),
-            (ItemAction::Delete, Some(_)) => (vec!["deleted".to_string()], None),
+            (ItemAction::Delete { .. }, None) => return Err(Error::NotFound(format!("no secret {} in {}:{}", i.key, env.slug, i.path))),
+            (ItemAction::Delete { .. }, Some(_)) => (vec!["deleted".to_string()], None),
             (ItemAction::Move { replace: false, .. }, Some(_)) => return Err(Error::Conflict("exists", format!("{} is in {}:{} already: replace it, or move it elsewhere", i.key, env.slug, i.path))),
             (ItemAction::Move { from, .. }, _) => {
                 // Where it is now: its fingerprint goes along (not a sensitive one's).
@@ -658,13 +662,13 @@ impl Secrets {
             )));
         }
         for i in &own {
-            caller.need(if matches!(i.action, ItemAction::Delete) { Action::Delete } else { Action::Write }, &Scope::at(project, slug, &i.path).key(&i.key))?;
+            caller.need(if matches!(i.action, ItemAction::Delete { .. }) { Action::Delete } else { Action::Write }, &Scope::at(project, slug, &i.path).key(&i.key))?;
         }
         let st = self.standing(project, slug, None);
         let path = path.to_string();
         let members = if items.iter().any(|i| matches!(i.action, ItemAction::Set { link: Some(Some(_)), .. })) { self.members(project)? } else { Default::default() };
         for i in &items {
-            caller.need(if matches!(i.action, ItemAction::Delete) { Action::Delete } else { Action::Write }, &Scope::at(project, slug, &i.path))?;
+            caller.need(if matches!(i.action, ItemAction::Delete { .. }) { Action::Delete } else { Action::Write }, &Scope::at(project, slug, &i.path))?;
             if let ItemAction::Set { link: Some(Some(l)), .. } = &i.action {
                 // The project's own resource before the product is asked about it.
                 if !members.contains(&(l.kind.clone(), l.r#ref.clone())) {
@@ -683,8 +687,8 @@ impl Secrets {
             .iter()
             .enumerate()
             .map(|(n, i)| match &i.action {
-                ItemAction::Delete => StoredOp { path: i.path.clone(), key: i.key.clone(), owner: i.owner.clone(), delete: true, value: None, comment: None, tags: None, link: None, expires_at: None, moved_from: None, replace: false },
-                ItemAction::Move { from, replace } => StoredOp { path: i.path.clone(), key: i.key.clone(), owner: i.owner.clone(), delete: false, value: None, comment: None, tags: None, link: None, expires_at: None, moved_from: Some(from.clone()), replace: *replace },
+                ItemAction::Delete { retire_now } => StoredOp { path: i.path.clone(), key: i.key.clone(), owner: i.owner.clone(), delete: true, value: None, comment: None, tags: None, link: None, expires_at: None, moved_from: None, replace: false, retire_now: *retire_now },
+                ItemAction::Move { from, replace } => StoredOp { path: i.path.clone(), key: i.key.clone(), owner: i.owner.clone(), delete: false, value: None, comment: None, tags: None, link: None, expires_at: None, moved_from: Some(from.clone()), replace: *replace, retire_now: false },
                 ItemAction::Set { value, comment, tags, link, expires_at, .. } => StoredOp {
                     path: i.path.clone(),
                     key: i.key.clone(),
@@ -697,6 +701,7 @@ impl Secrets {
                     expires_at: *expires_at,
                     moved_from: None,
                     replace: false,
+                    retire_now: false,
                 },
             })
             .collect();
@@ -900,7 +905,7 @@ impl Secrets {
         let mut items = Vec::with_capacity(ops.len());
         for (n, o) in ops.iter().enumerate() {
             let action = if o.delete {
-                ItemAction::Delete
+                ItemAction::Delete { retire_now: o.retire_now }
             } else if let Some(from) = &o.moved_from {
                 ItemAction::Move { from: from.clone(), replace: o.replace }
             } else {
@@ -966,6 +971,7 @@ impl Secrets {
             return Err(e);
         }
         self.settle(&prepared);
+        self.revoke_retired_now(project, slug, &prepared.items);
         self.request(project, slug, id, caller)
     }
 

@@ -192,7 +192,7 @@ export function VariablesTab({
     setMoveNote(
       out.state === "requested"
         ? (out.message ?? `Waiting for roll secrets' change request ${out.request}.`)
-        : `${out.moved?.length ? `${out.moved.join(", ")} moved into ${folder}.` : `New variables go into ${folder}.`}${kept.length ? ` Kept in roll apps: ${kept.join(", ")}.` : ""}`,
+        : `${out.moved?.length ? `${out.moved.join(", ")} moved into ${folder}.` : `New variables go into ${folder}.`}${kept.length ? ` Kept in roll apps: ${kept.join(", ")}.` : ""}${out.links_refused ? ` Links stay in roll apps: ${out.links_refused}` : ""}`,
     );
     setValues(null);
     await load();
