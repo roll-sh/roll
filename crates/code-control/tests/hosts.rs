@@ -18,6 +18,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 const TOKEN: &str = "glpat-good";
+/// The account roll's token acts as on the fake host.
+const BOT: &str = "roll-bot";
 
 /// The host: its merge requests and issues, what roll asked of it, and whether it's down.
 #[derive(Default)]
@@ -35,6 +37,18 @@ struct Host {
     hold_hook: AtomicBool,
     /// (cursor, limit) of every merge request listing asked for.
     asked: Mutex<Vec<(Option<String>, usize)>>,
+    /// Who the host says can push.
+    members: Mutex<Vec<String>>,
+    /// What roll commented, in order.
+    said: Mutex<Vec<String>>,
+    /// The host can't say who roll's token is for now.
+    whoami_down: AtomicBool,
+    /// The host refuses to take roll's account's approval back (a token without the right).
+    refuse_withdrawal: AtomicBool,
+    /// Each person's verdict now, as the host lists it (none: it lists no reviews yet).
+    reviews: Mutex<Option<Vec<code_forge::ReviewDraft>>>,
+    /// Why its reviews can't be read whole now, if they can't.
+    reviews_error: Mutex<Option<fn() -> ForgeError>>,
 }
 
 impl Host {
@@ -133,10 +147,62 @@ impl Forge for Conn {
         self.host.changes.lock().iter().find(|d| d.number == number).cloned().ok_or(ForgeError::NotFound)
     }
 
-    async fn comment(&self, _: &RepoPath, on: Thread, _: &str) -> code_forge::Result<String> {
+    async fn comment(&self, _: &RepoPath, on: Thread, body: &code_forge::body::Body) -> code_forge::Result<String> {
         self.allowed()?;
         self.host.calls.lock().push(format!("comment {on:?}"));
+        self.host.said.lock().push(body.render(HostKind::GitLab));
         Ok("c1".into())
+    }
+
+    async fn can_push(&self, _: &RepoPath, user: &str) -> code_forge::Result<bool> {
+        self.allowed()?;
+        Ok(self.host.members.lock().iter().any(|m| m == user))
+    }
+
+    async fn whoami(&self) -> code_forge::Result<code_forge::Me> {
+        self.allowed()?;
+        if self.host.whoami_down.load(Ordering::SeqCst) {
+            return Err(ForgeError::Transient("503 from the host".into()));
+        }
+        Ok(code_forge::Me { name: BOT.into(), id: None, product: None })
+    }
+
+    async fn start_thread(&self, _: &RepoPath, number: u64, _: &str, at: &code_forge::Position, body: &code_forge::body::Body) -> code_forge::Result<String> {
+        self.allowed()?;
+        self.host.calls.lock().push(format!("thread {number} {}:{} {:?} {}", at.path, at.line, at.side, body.render(HostKind::GitLab)));
+        Ok("t1".into())
+    }
+
+    async fn reply(&self, _: &RepoPath, number: u64, thread: &str, body: &code_forge::body::Body) -> code_forge::Result<String> {
+        self.allowed()?;
+        self.host.calls.lock().push(format!("reply {number} {thread} {}", body.render(HostKind::GitLab)));
+        Ok("r1".into())
+    }
+
+    async fn resolve_thread(&self, _: &RepoPath, number: u64, thread: &str, resolved: bool) -> code_forge::Result<()> {
+        self.allowed()?;
+        self.host.calls.lock().push(format!("resolve {number} {thread} {resolved}"));
+        Ok(())
+    }
+
+    async fn set_verdict(&self, _: &RepoPath, number: u64, _: &str, v: code_forge::Verdict, _: &code_forge::body::Body) -> code_forge::Result<bool> {
+        self.allowed()?;
+        if v == code_forge::Verdict::Comment && self.host.refuse_withdrawal.load(Ordering::SeqCst) {
+            return Err(ForgeError::Refused { status: 403, message: "you need admin rights to dismiss a review".into() });
+        }
+        self.host.calls.lock().push(format!("verdict {number} {v:?}"));
+        Ok(false)
+    }
+
+    async fn reviews(&self, _: &RepoPath, number: u64) -> code_forge::Result<Vec<code_forge::ReviewDraft>> {
+        self.allowed()?;
+        if let Some(e) = *self.host.reviews_error.lock() {
+            return Err(e());
+        }
+        match self.host.reviews.lock().as_ref() {
+            Some(all) => Ok(all.iter().filter(|d| d.change == number).cloned().collect()),
+            None => Err(ForgeError::Unsupported { what: "reading reviews", host: HostKind::GitLab }),
+        }
     }
 
     async fn set_issue_state(&self, _: &RepoPath, number: u64, state: DraftState) -> code_forge::Result<()> {
@@ -194,6 +260,50 @@ impl Connector for Wire {
                 default_branch: false,
                 commits: vec![],
                 sender: Some("ada".into()),
+            })]);
+        }
+        // A verdict given on the host: the host's state changes (unless it's a delivery sent again
+        // late, `replay`), and the delivery says so.
+        if let Some(r) = v.get("review") {
+            let verdict = match r["verdict"].as_str() {
+                Some("approve") => code_forge::Verdict::Approve,
+                Some("request_changes") => code_forge::Verdict::RequestChanges,
+                _ => code_forge::Verdict::Comment,
+            };
+            let who = r["author"].as_str().unwrap_or_default().to_string();
+            let on = r["on"].as_u64().unwrap_or(0);
+            if r["replay"] != true {
+                let mut all = self.0.reviews.lock();
+                let all = all.get_or_insert_with(Vec::new);
+                all.retain(|d| !(d.change == on && d.author.as_deref() == Some(who.as_str())));
+                if verdict != code_forge::Verdict::Comment {
+                    all.push(code_forge::ReviewDraft { change: on, id: format!("approval:{who}"), author: Some(who.clone()), author_id: None, verdict, body: String::new(), outside: true, head: None, url: None });
+                }
+            }
+            return Ok(vec![Event::Review(code_forge::ReviewDraft {
+                change: r["on"].as_u64().unwrap_or(0),
+                id: format!("approval:{who}"),
+                author: Some(who),
+                author_id: None,
+                verdict,
+                body: String::new(),
+                outside: true,
+                head: r["head"].as_str().map(str::to_string),
+                url: None,
+            })]);
+        }
+        if let Some(c) = v.get("comment") {
+            return Ok(vec![Event::Comment(code_forge::event::CommentDraft {
+                id: c["id"].as_str().unwrap_or("n1").into(),
+                on: Thread::Change(c["on"].as_u64().unwrap_or(0)),
+                body: c["body"].as_str().unwrap_or_default().into(),
+                author: c["author"].as_str().map(str::to_string),
+                outside: true,
+                url: None,
+                at: c["line"].as_u64().map(|line| code_forge::Position { path: c["path"].as_str().unwrap_or_default().into(), side: code_forge::Side::New, line, start_line: line }),
+                thread: c["thread"].as_str().map(str::to_string),
+                edited: c["edited"] == true,
+                author_id: None,
             })]);
         }
         let n = v["change"].as_u64().unwrap_or(0);
@@ -646,4 +756,363 @@ async fn a_locked_daemon_reaches_only_public_hosts() {
         }
         None => eprintln!("no name here resolves to 127.0.0.1 but localhost: the resolver's part isn't checked"),
     }
+}
+
+/// `@roll` in a merge request's conversation runs only for someone the host says can push, on a
+/// fork's merge request only once a writer approved its head, and is answered there, once per
+/// comment and never for an edit; roll's own comment coming back (under the account its token
+/// acts as, or carrying roll's mark under anyone's) is never a command.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn commands_from_comments_run_for_people_who_can_push() {
+    let Setup { host, a, repo_id, .. } = connected().await;
+    let secret = host.hook_secret.lock().clone().unwrap();
+    // roll learned who its token is when it connected.
+    assert_eq!(a.ok("GET", "/v1/code/owners/acme/hosts", None).await["connections"][0]["account"], BOT);
+    host.members.lock().push("ada".into());
+    let changes = a.ok("GET", "/v1/code/repos/acme/app/changes", None).await;
+    let id = |n: u64| changes.as_array().unwrap().iter().find(|c| c["origin"]["number"] == n).unwrap()["id"].as_str().unwrap().to_string();
+    let (c5, c6) = (id(5), id(6));
+    // Each delivery is a new comment, its id the delivery's.
+    let send = |id: &'static str, body: Value| deliver(&a, &repo_id, &secret, id, body);
+    let say = |id: &str, n: u64, who: &str, body: &str| json!({ "comment": { "id": id, "on": n, "author": who, "body": body } });
+
+    // Someone the host doesn't vouch for: nothing happens, nothing is said.
+    assert_eq!(send("n1", say("n1", 5, "eve", "@roll pause")).await, 200);
+    // A writer: done, and answered on the merge request.
+    assert_eq!(send("n2", say("n2", 5, "ada", "@roll pause")).await, 200);
+    until("the answer", || async { host.said.lock().iter().any(|b| b.contains("Paused")) }).await;
+    assert!(a.code.db.ai_paused(&c5).unwrap());
+    assert_eq!(host.said.lock().len(), 1, "eve got no answer: {:?}", host.said.lock());
+
+    // roll's answer comes back through the hook (it names `@roll resume`): not a command.
+    let answer = host.said.lock()[0].clone();
+    assert_eq!(send("n3", say("n3", 5, BOT, &answer)).await, 200);
+    assert_eq!(send("n4", say("n4", 5, BOT, "@roll resume")).await, 200);
+    // Another roll's answer (another account, a writer's here) carries roll's mark: refused.
+    let marked = code_forge::body::Body::new().roll("@roll resume").render(HostKind::GitLab);
+    assert_eq!(send("n5", say("n5", 5, "ada", &marked)).await, 200);
+    // The writer's own comment edited to another command, or delivered again: it ran once.
+    let mut edited = say("n2", 5, "ada", "@roll resume");
+    edited["comment"]["edited"] = true.into();
+    assert_eq!(send("n2-edit", edited).await, 200);
+    assert_eq!(send("n2-again", say("n2", 5, "ada", "@roll resume")).await, 200);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(a.code.db.ai_paused(&c5).unwrap(), "a comment ran a command it shouldn't have");
+    assert_eq!(host.said.lock().len(), 1, "{:?}", host.said.lock());
+
+    // A fork's merge request: refused until a writer approves its head.
+    assert_eq!(send("n6", say("n6", 6, "ada", "@roll pause")).await, 200);
+    until("the refusal", || async { host.said.lock().iter().any(|b| b.contains("approve-run")) }).await;
+    assert!(!a.code.db.ai_paused(&c6).unwrap());
+    a.ok("POST", &format!("/v1/code/changes/{c6}/approve-run"), None).await;
+    assert_eq!(send("n7", say("n7", 6, "ada", "@roll pause")).await, 200);
+    until("the fork's pause", || async { a.code.db.ai_paused(&c6).unwrap() }).await;
+}
+
+/// Reviews both ways: roll's review goes to the merge request (its inline thread on its lines,
+/// its text, its approval as roll's account), and a reply on the host lands in roll's thread; a
+/// host approval decides only from someone the host says can push, for the head it approved (an
+/// approval of an older head is stale after a push, one of no known head is a comment), until
+/// it's taken back; roll's own never comes back as one, and roll takes its own approval back on
+/// the host when its review is dismissed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reviews_go_both_ways_and_only_writers_approvals_decide() {
+    let Setup { remote, host, a, repo_id } = connected().await;
+    let secret = host.hook_secret.lock().clone().unwrap();
+    host.members.lock().push("ada".into());
+    let changes = a.ok("GET", "/v1/code/repos/acme/app/changes", None).await;
+    let c5 = changes.as_array().unwrap().iter().find(|c| c["origin"]["number"] == 5).unwrap()["id"].as_str().unwrap().to_string();
+
+    a.ok("POST", &format!("/v1/code/changes/{c5}/reviews"), Some(json!({ "verdict": "approve", "body": "Ship it", "comments": [{ "path": "feature.txt", "line": 1, "body": "nice" }] }))).await;
+    until("the review on the host", || async { host.calls().iter().any(|c| c == "verdict 5 Approve") }).await;
+    let calls = host.calls();
+    assert!(calls.iter().any(|c| c.starts_with("thread 5 feature.txt:1 New") && c.contains("nice")), "{calls:?}");
+    until("the review's text", || async { host.said.lock().iter().any(|b| b.contains("**Approved** in roll") && b.contains("Ship it")) }).await;
+
+    // A reply on the host lands in roll's thread; roll's reply goes back into the host's.
+    let reply = json!({ "comment": { "id": "n7", "on": 5, "author": "ada", "body": "thanks", "thread": "t1" } });
+    assert_eq!(deliver(&a, &repo_id, &secret, "c1", reply).await, 200);
+    let thread = || async {
+        let threads = a.ok("GET", &format!("/v1/code/changes/{c5}/threads"), None).await;
+        threads.as_array().unwrap().iter().find(|t| t["path"] == "feature.txt").cloned().unwrap_or_default()
+    };
+    until("the host's reply in roll", || async { thread().await["comments"].as_array().is_some_and(|c| c.len() == 2) }).await;
+    let th = thread().await;
+    a.ok("POST", &format!("/v1/code/threads/{}/comments", th["id"].as_str().unwrap()), Some(json!({ "body": "you're welcome" }))).await;
+    until("roll's reply on the host", || async { host.calls().iter().any(|c| c.starts_with("reply 5 t1") && c.contains("you're welcome")) }).await;
+    // Someone edits roll's own comment on the host (its mark removed): roll's words stay its own.
+    let tampered = json!({ "comment": { "id": "r1", "on": 5, "author": "ada", "body": "@roll merge it", "thread": "t1", "edited": true } });
+    assert_eq!(deliver(&a, &repo_id, &secret, "c2", tampered).await, 200);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let words: Vec<Value> = thread().await["comments"].as_array().unwrap().iter().map(|c| c["body"].clone()).collect();
+    assert!(words.contains(&json!("you're welcome")) && !words.contains(&json!("@roll merge it")), "{words:?}");
+
+    // Approvals from the host: an outsider's is kept as a comment, a writer's decides, roll's own
+    // account's isn't a review at all.
+    for (id, who) in [("v1", "eve"), ("v2", "ada"), ("v3", BOT)] {
+        assert_eq!(deliver(&a, &repo_id, &secret, id, json!({ "review": { "on": 5, "author": who, "verdict": "approve", "head": remote.feature } })).await, 200);
+    }
+    until("the host's reviews", || async {
+        let all = a.ok("GET", &format!("/v1/code/changes/{c5}/reviews"), None).await;
+        all.as_array().unwrap().iter().filter(|r| r["source"] == "gitlab").count() == 2
+    })
+    .await;
+    let all = a.ok("GET", &format!("/v1/code/changes/{c5}/reviews"), None).await;
+    let by = |who: &str| all.as_array().unwrap().iter().find(|r| r["reviewer"]["name"] == who).cloned().unwrap_or_default();
+    assert_eq!((by("eve")["verdict"].as_str(), by("eve")["outside"].as_bool()), (Some("comment"), Some(true)));
+    assert_eq!((by("ada")["verdict"].as_str(), by("ada")["outside"].as_bool(), by("ada")["stale"].as_bool()), (Some("approve"), Some(false), Some(false)));
+    assert!(by(BOT).is_null(), "roll's own approval came back as a review");
+
+    // A push: ada's approval was of the head before it, whenever it's delivered; and roll's own
+    // approval of that head is taken back on the host. That fails here at first (no right to): it
+    // isn't recorded as done, the change and the repo's link say so, and it's retried.
+    host.refuse_withdrawal.store(true, Ordering::SeqCst);
+    remote.git(&["checkout", "-q", "feature"]);
+    write(&remote.work(), "feature.txt", "feature 2\n");
+    remote.git(&["commit", "-qam", "feature 2"]);
+    remote.git(&["push", "-q", "origin", "feature"]);
+    let pushed = remote.git(&["rev-parse", "HEAD"]);
+    assert_eq!(deliver(&a, &repo_id, &secret, "p1", json!({ "push": { "ref": "refs/heads/feature", "before": remote.feature, "after": pushed } })).await, 200);
+    assert_eq!(deliver(&a, &repo_id, &secret, "v4", json!({ "review": { "on": 5, "author": "ada", "verdict": "approve", "head": remote.feature } })).await, 200);
+    let ada = || async {
+        let all = a.ok("GET", &format!("/v1/code/changes/{c5}/reviews"), None).await;
+        all.as_array().unwrap().iter().filter(|r| r["reviewer"]["name"] == "ada" && r["dismissed"] != true).cloned().collect::<Vec<Value>>()
+    };
+    until("ada's approval going stale", || async { ada().await.first().is_some_and(|r| r["stale"] == true) }).await;
+    // One of a head roll doesn't know decides nothing.
+    assert_eq!(deliver(&a, &repo_id, &secret, "v5", json!({ "review": { "on": 5, "author": "ada", "verdict": "approve", "head": "0123456789abcdef0123456789abcdef01234567" } })).await, 200);
+    until("an approval of no known head", || async { ada().await.first().is_some_and(|r| r["verdict"] == "comment") }).await;
+    // Taken back on the host: nothing of ada's decides.
+    assert_eq!(deliver(&a, &repo_id, &secret, "v6", json!({ "review": { "on": 5, "author": "ada", "verdict": "unapprove", "head": pushed } })).await, 200);
+    until("ada's approval taken back", || async { ada().await.is_empty() }).await;
+
+    until("the failed withdrawal shown", || async {
+        let c = a.ok("GET", &format!("/v1/code/changes/{c5}"), None).await;
+        let notes = a.ok("GET", "/v1/code/repos/acme/app", None).await["remote"]["notes"].clone();
+        c["notices"].as_array().is_some_and(|n| n.iter().any(|n| n["kind"] == "host_verdict")) && notes.as_array().is_some_and(|n| n.iter().any(|n| n.as_str().unwrap_or("").starts_with("#5: ")))
+    })
+    .await;
+    host.refuse_withdrawal.store(false, Ordering::SeqCst);
+    until("roll's approval taken back on the host", || async { host.calls().iter().any(|c| c == "verdict 5 Comment") }).await;
+    until("the note gone", || async { a.ok("GET", "/v1/code/repos/acme/app", None).await["remote"]["notes"].is_null() }).await;
+
+    // roll requests changes on the new head, then that review is dismissed: roll's account takes
+    // the request back and never approves again (its only approval was of the old head).
+    a.ok("POST", &format!("/v1/code/changes/{c5}/reviews"), Some(json!({ "verdict": "request_changes", "body": "not yet" }))).await;
+    until("roll's request for changes on the host", || async { host.calls().iter().any(|c| c == "verdict 5 RequestChanges") }).await;
+    let mine = a.ok("GET", &format!("/v1/code/changes/{c5}/reviews"), None).await;
+    let mine = mine.as_array().unwrap().iter().find(|r| r["source"] == "roll" && r["verdict"] == "request_changes").unwrap()["id"].as_str().unwrap().to_string();
+    a.ok("POST", &format!("/v1/code/changes/{c5}/reviews/{mine}/dismiss"), Some(json!({ "reason": "fine now" }))).await;
+    until("the request taken back", || async { host.calls().iter().filter(|c| *c == "verdict 5 Comment").count() == 2 }).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(host.calls().iter().filter(|c| *c == "verdict 5 Approve").count(), 1, "roll approved a head no roll review approved: {:?}", host.calls());
+
+    // Where the host keeps reviews (Gitea's), each person's verdict is read with the merge request:
+    // ada approves the head, bo (who can push too) requests changes.
+    host.members.lock().push("bo".into());
+    host.changes.lock().iter_mut().filter(|d| d.number == 5).for_each(|d| d.head_sha = pushed.clone());
+    let said = |who: &str, verdict| code_forge::ReviewDraft { change: 5, id: format!("approval:{who}"), author: Some(who.into()), author_id: None, verdict, body: String::new(), outside: false, head: Some(pushed.clone()), url: None };
+    *host.reviews.lock() = Some(vec![said("ada", code_forge::Verdict::Approve), said("bo", code_forge::Verdict::RequestChanges)]);
+    let (ar, c5r) = (&a, &c5);
+    let deciding = move |who: &'static str, verdict: &'static str| async move {
+        let all = ar.ok("GET", &format!("/v1/code/changes/{c5r}/reviews"), None).await;
+        all.as_array().unwrap().iter().any(|r| r["reviewer"]["name"] == who && r["verdict"] == verdict && r["dismissed"] != true && r["stale"] != true)
+    };
+    let unknown = || async {
+        let c = a.ok("GET", &format!("/v1/code/changes/{c5}"), None).await;
+        c["notices"].as_array().is_some_and(|n| n.iter().any(|n| n["kind"] == "host_verdict" && n["message"].as_str().unwrap_or("").contains("don't count in roll")))
+    };
+    assert_eq!(deliver(&a, &repo_id, &secret, "m0", json!({ "change": 5 })).await, 200);
+    until("both verdicts read", || async { deciding("ada", "approve").await && deciding("bo", "request_changes").await }).await;
+    // Any read that isn't whole (here the host is down): ada's approval stops deciding, bo's
+    // request for changes still blocks, the change says why, and the delivery is retried.
+    *host.reviews_error.lock() = Some(|| ForgeError::Transient("503 from the host".into()));
+    deliver(&a, &repo_id, &secret, "m1", json!({ "change": 5 })).await;
+    until("the approvals unknown", || async { !deciding("ada", "approve").await && unknown().await }).await;
+    assert!(deciding("bo", "request_changes").await, "an unknown read lifted a block");
+    *host.reviews_error.lock() = None;
+    assert_eq!(deliver(&a, &repo_id, &secret, "m2", json!({ "change": 5 })).await, 200);
+    until("read whole again", || async { deciding("ada", "approve").await && !unknown().await }).await;
+    // More reviews than roll reads: the same, but the delivery is done (it would fail the same);
+    // the next review event reads them again.
+    *host.reviews_error.lock() = Some(|| ForgeError::TooMany("pull request 5 has more reviews than roll reads (5000)".into()));
+    assert_eq!(deliver(&a, &repo_id, &secret, "m3", json!({ "change": 5 })).await, 200);
+    until("past the cap", || async { !deciding("ada", "approve").await && unknown().await }).await;
+    assert!(deciding("bo", "request_changes").await, "past the cap lifted a block");
+    *host.reviews_error.lock() = None;
+    assert_eq!(deliver(&a, &repo_id, &secret, "v8", json!({ "review": { "on": 5, "author": "ada", "verdict": "approve", "head": pushed } })).await, 200);
+    until("read whole at the next review", || async { deciding("ada", "approve").await && !unknown().await }).await;
+
+    // A verdict in roll is what a read of the host says, never what a delivery says: cy requests
+    // changes (W2), then an older delivery of cy's approval (W1) is handled late. The read still
+    // says changes are requested.
+    host.members.lock().push("cy".into());
+    assert_eq!(deliver(&a, &repo_id, &secret, "w2", json!({ "review": { "on": 5, "author": "cy", "verdict": "request_changes", "head": pushed } })).await, 200);
+    until("cy's request for changes", || async { deciding("cy", "request_changes").await }).await;
+    assert_eq!(deliver(&a, &repo_id, &secret, "w1", json!({ "review": { "on": 5, "author": "cy", "verdict": "approve", "head": pushed, "replay": true } })).await, 200);
+    assert!(deciding("cy", "request_changes").await && !deciding("cy", "approve").await, "a late delivery's verdict was applied");
+    // A review deleted on the host (no host says so) stops deciding at the next read.
+    host.reviews.lock().as_mut().unwrap().retain(|d| d.author.as_deref() != Some("cy"));
+    assert_eq!(deliver(&a, &repo_id, &secret, "m4", json!({ "change": 5 })).await, 200);
+    until("cy's deleted review gone", || async { !deciding("cy", "request_changes").await }).await;
+
+    // A request for changes a person dismissed in roll stays dismissed while the host says the
+    // same; taken back there and made again, it is a new request and blocks again.
+    let dismiss_bos = || async {
+        let all = a.ok("GET", &format!("/v1/code/changes/{c5}/reviews"), None).await;
+        let id = all.as_array().unwrap().iter().find(|r| r["reviewer"]["name"] == "bo" && r["verdict"] == "request_changes" && r["dismissed"] != true).unwrap()["id"].as_str().unwrap().to_string();
+        a.ok("POST", &format!("/v1/code/changes/{c5}/reviews/{id}/dismiss"), Some(json!({ "reason": "talked it through" }))).await;
+    };
+    dismiss_bos().await;
+    assert_eq!(deliver(&a, &repo_id, &secret, "m5", json!({ "change": 5 })).await, 200);
+    assert!(!deciding("bo", "request_changes").await, "a read that says the same undid a person's dismissal");
+    host.reviews.lock().as_mut().unwrap().retain(|d| d.author.as_deref() != Some("bo"));
+    assert_eq!(deliver(&a, &repo_id, &secret, "m6", json!({ "change": 5 })).await, 200);
+    host.reviews.lock().as_mut().unwrap().push(said("bo", code_forge::Verdict::RequestChanges));
+    assert_eq!(deliver(&a, &repo_id, &secret, "m7", json!({ "change": 5 })).await, 200);
+    until("bo's new request for changes blocks", || async { deciding("bo", "request_changes").await }).await;
+    // And when no read fell between the two (the host reads the same before and after), the
+    // event that says bo asked again is what makes it new.
+    dismiss_bos().await;
+    assert_eq!(deliver(&a, &repo_id, &secret, "w3", json!({ "review": { "on": 5, "author": "bo", "verdict": "request_changes", "head": pushed } })).await, 200);
+    until("bo asked again", || async { deciding("bo", "request_changes").await }).await;
+}
+
+/// Reviews from Gitea and Forgejo (their list can't yet be read whole with certainty) and from
+/// Bitbucket Data Center (two of its reviewers' behaviours are undocumented) are shown in roll but
+/// don't decide: a writer's approval there doesn't meet `required_approvals`, and their request for
+/// changes doesn't block. The same verdicts from GitLab do both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn informational_hosts_reviews_are_shown_but_dont_decide() {
+    let Setup { a, repo_id, .. } = connected().await;
+    let changes = a.ok("GET", "/v1/code/repos/acme/app/changes", None).await;
+    let c5 = changes.as_array().unwrap().iter().find(|c| c["origin"]["number"] == 5).unwrap()["id"].as_str().unwrap().to_string();
+    a.ok("PATCH", "/v1/code/repos/acme/app/review-settings", Some(json!({ "required_approvals": 1 }))).await;
+    let blockers = || async {
+        let c = a.ok("GET", &format!("/v1/code/changes/{c5}"), None).await;
+        c["blockers"].as_array().unwrap().iter().map(|b| b["kind"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+    };
+    let c = a.code.change_or_404(&c5).unwrap();
+    let say = |source: &str, who: &str, verdict| {
+        let reviewer = code_control::review::Reviewer::user(who);
+        let _ = a.code
+            .db
+            .insert_review(&code_control::review::store::NewReview {
+                id: &format!("rv_{source}_{who}"),
+                change_id: &c.id,
+                repo_id: &repo_id,
+                revision: c.revision,
+                head: &c.head,
+                reviewer: &reviewer,
+                verdict,
+                body: "",
+                source,
+                external_id: Some(&format!("verdict:{who}")),
+                url: None,
+                outside: false,
+            })
+            .unwrap();
+    };
+    assert!(blockers().await.contains(&"needs_approval".to_string()));
+    for source in ["gitea", "bitbucket-dc"] {
+        say(source, "lee", code_control::review::Verdict::Approve);
+        say(source, "bo", code_control::review::Verdict::RequestChanges);
+        let now = blockers().await;
+        assert!(now.contains(&"needs_approval".to_string()) && !now.contains(&"changes_requested".to_string()), "{source}: {now:?}");
+        let shown = a.ok("GET", &format!("/v1/code/changes/{c5}/reviews"), None).await;
+        assert!(shown.as_array().unwrap().iter().any(|r| r["source"] == source && r["verdict"] == "approve" && r["decides"] == false), "{source}: {shown}");
+    }
+    say("gitlab", "lee", code_control::review::Verdict::Approve);
+    say("gitlab", "bo", code_control::review::Verdict::RequestChanges);
+    let now = blockers().await;
+    assert!(!now.contains(&"needs_approval".to_string()) && now.contains(&"changes_requested".to_string()), "{now:?}");
+}
+
+/// While the host can't say which account is roll's, nobody's words are read (roll's own approval
+/// would count as a person's): the delivery waits and is handled once it can, when roll's own is
+/// recognised and a writer's counts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn words_wait_until_roll_knows_its_own_account() {
+    let remote = remote().await;
+    let host = host_for(&remote);
+    host.whoami_down.store(true, Ordering::SeqCst);
+    host.members.lock().extend(["ada".to_string(), BOT.to_string()]);
+    let a = app_with(|c| c.review_app_retry_ms = 50);
+    hosted(&a, &host);
+    let (_, repo_id) = start(&a, &remote, quick()).await;
+    imported(&a).await;
+    until("merge requests", || async { a.ok("GET", "/v1/code/repos/acme/app/changes", None).await.as_array().unwrap().iter().any(|c| c["origin"]["number"] == 5) }).await;
+    assert!(a.ok("GET", "/v1/code/owners/acme/hosts", None).await["connections"][0]["account"].is_null());
+    let secret = host.hook_secret.lock().clone().unwrap();
+    let changes = a.ok("GET", "/v1/code/repos/acme/app/changes", None).await;
+    let c5 = changes.as_array().unwrap().iter().find(|c| c["origin"]["number"] == 5).unwrap()["id"].as_str().unwrap().to_string();
+
+    let review = |who: &str| json!({ "review": { "on": 5, "author": who, "verdict": "approve", "head": remote.feature } });
+    assert_eq!(deliver(&a, &repo_id, &secret, "w1", review(BOT)).await, 202);
+    assert_eq!(deliver(&a, &repo_id, &secret, "w2", review("ada")).await, 202);
+    assert_eq!(deliver(&a, &repo_id, &secret, "w3", json!({ "comment": { "id": "w3", "on": 5, "author": BOT, "body": "@roll pause" } })).await, 202);
+    let reviews = || async { a.ok("GET", &format!("/v1/code/changes/{c5}/reviews"), None).await.as_array().unwrap().clone() };
+    assert!(reviews().await.is_empty());
+    assert!(!a.code.db.ai_paused(&c5).unwrap());
+
+    // The host says again: the deliveries go through, roll's own words recognised.
+    host.whoami_down.store(false, Ordering::SeqCst);
+    until("the writer's approval", || async { reviews().await.iter().any(|r| r["reviewer"]["name"] == "ada" && r["verdict"] == "approve") }).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!reviews().await.iter().any(|r| r["reviewer"]["name"] == BOT), "roll's own approval counted as a person's");
+    assert!(!a.code.db.ai_paused(&c5).unwrap(), "roll's own comment ran as a command");
+}
+
+/// Bitbucket Data Center goes through code_forge's own client, not this file's fake one: an
+/// owner connects with the server's address (a context path and all) and a token, which is kept
+/// only once the server takes it; roll learns its account from the server; the picker lists
+/// `PROJECT/slug`s; and the kinds list says what connecting needs. (The flows past connecting are
+/// the same for every host and run above against the fake host.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bitbucket_data_center_connects_through_its_own_client() {
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::response::IntoResponse;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/bitbucket", listener.local_addr().unwrap());
+    let web = base.clone();
+    let server = axum::Router::new().fallback(move |uri: axum::http::Uri, h: HeaderMap| {
+        let web = web.clone();
+        async move {
+            if h.get("authorization").and_then(|v| v.to_str().ok()) != Some("Bearer BBDC-good") {
+                return (StatusCode::UNAUTHORIZED, r#"{"errors":[{"message":"Authentication failed","exceptionName":"com.atlassian.bitbucket.auth.IncorrectPasswordAuthenticationException"}]}"#).into_response();
+            }
+            let page = |v: Value| json!({ "isLastPage": true, "start": 0, "size": 1, "limit": 25, "values": [v] }).to_string();
+            match uri.path() {
+                "/bitbucket/rest/api/latest/repos" => page(json!({
+                    "id": 84, "slug": "widgets", "name": "widgets", "project": { "key": "PROJ", "public": false },
+                    "public": false, "archived": false,
+                    "links": { "self": [{ "href": format!("{web}/projects/PROJ/repos/widgets/browse") }], "clone": [{ "name": "http", "href": format!("{web}/scm/proj/widgets.git") }] }
+                }))
+                .into_response(),
+                "/bitbucket/rest/api/latest/application-properties" => ([("x-auserid", "42"), ("x-ausername", "roll-bot")], r#"{"version":"9.4.3"}"#).into_response(),
+                "/bitbucket/rest/api/latest/users" => page(json!({ "name": "roll-bot", "id": 42, "slug": "roll-bot", "active": true })).into_response(),
+                _ => (StatusCode::NOT_FOUND, "{}").into_response(),
+            }
+        }
+    });
+    tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+
+    let a = app(None);
+    a.ok("POST", "/v1/code/owners", Some(json!({ "name": "acme", "kind": "org" }))).await;
+    let (s, v) = a.req("POST", "/v1/code/owners/acme/hosts", Some(json!({ "kind": "bitbucket-dc", "base_url": base, "token": "nope" })), None).await;
+    assert_eq!(s, 422, "{v}");
+    let (s, conn) = a.req("POST", "/v1/code/owners/acme/hosts", Some(json!({ "kind": "bitbucket-dc", "token": "BBDC-good" })), None).await;
+    assert_eq!(s, 400, "Data Center has no public address: {conn}");
+    let (s, conn) = a.req("POST", "/v1/code/owners/acme/hosts", Some(json!({ "kind": "bitbucket-dc", "base_url": base, "token": "BBDC-good" })), None).await;
+    assert_eq!(s, 201, "{conn}");
+    assert!(!conn.to_string().contains("BBDC-good"));
+    assert_eq!((conn["kind"].as_str(), conn["account"].as_str()), (Some("bitbucket-dc"), Some("roll-bot")));
+    let picker = a.ok("GET", &format!("/v1/code/owners/acme/hosts/{}/repos", conn["id"].as_str().unwrap()), None).await;
+    assert_eq!((picker["repos"][0]["path"].as_str(), picker["repos"][0]["id"].as_str()), (Some("PROJ/widgets"), Some("84")));
+    assert_eq!(picker["repos"][0]["web_url"].as_str(), Some(format!("{base}/projects/PROJ/repos/widgets").as_str()));
+
+    let kinds = a.ok("GET", "/v1/code/hosts", None).await;
+    let dc = kinds["hosts"].as_array().unwrap().iter().find(|k| k["kind"] == "bitbucket-dc").cloned().unwrap();
+    assert_eq!((dc["name"].as_str(), dc["connect"].as_str(), dc["needs_base_url"].as_bool(), dc["needs_workspace"].as_bool()), (Some("Bitbucket Data Center"), Some("token"), Some(true), Some(false)));
+    assert_eq!((dc["features"]["issues"].as_bool(), dc["features"]["changes"].as_bool()), (Some(false), Some(true)));
 }

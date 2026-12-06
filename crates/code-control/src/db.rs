@@ -460,6 +460,12 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("changes", "preview_hold", "TEXT"),
     // Databases from before a change kept the login GitHub says opened its pull request.
     ("changes", "github_author", "TEXT"),
+    // Host connections from before roll kept the account their token acts as.
+    ("host_connections", "account", "TEXT"),
+    ("host_connections", "account_note", "TEXT"),
+    ("host_connections", "account_id", "TEXT"),
+    ("host_connections", "product", "TEXT"),
+    ("host_connections", "learned_at", "INTEGER"),
     // Databases from before a project's previews rules held a repo's changes from their first head.
     ("repos", "preview_rules", "TEXT"),
     // Databases from before queue entries kept a failure's output apart from its reason.

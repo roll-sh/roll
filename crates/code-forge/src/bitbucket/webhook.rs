@@ -5,8 +5,8 @@
 
 use super::model::{Account, Comment, PullRequest, RefChange, Repository};
 use crate::error::ForgeError;
-use crate::event::{CommentDraft, Event, Headers, RepositoryChange};
-use crate::forge::Thread;
+use crate::event::{CommentDraft, Event, Headers, RepositoryChange, ReviewDraft};
+use crate::forge::{Thread, Verdict};
 use crate::Result;
 use hmac::{Hmac, Mac};
 use serde::Deserialize;
@@ -14,7 +14,7 @@ use sha2::Sha256;
 
 /// What roll subscribes a repository's hook to. Issue events aren't here: Atlassian removed
 /// Bitbucket Cloud's issue tracker on 2026-08-20.
-pub const HOOK_EVENTS: [&str; 9] = [
+pub const HOOK_EVENTS: [&str; 15] = [
     "repo:push",
     "repo:updated",
     "repo:transfer",
@@ -24,6 +24,12 @@ pub const HOOK_EVENTS: [&str; 9] = [
     "pullrequest:fulfilled",
     "pullrequest:rejected",
     "pullrequest:comment_created",
+    "pullrequest:comment_resolved",
+    "pullrequest:comment_reopened",
+    "pullrequest:approved",
+    "pullrequest:unapproved",
+    "pullrequest:changes_request_created",
+    "pullrequest:changes_request_removed",
 ];
 
 /// The delivery's id, for de-duplication: `X-Request-UUID`.
@@ -113,6 +119,41 @@ pub fn parse_all(headers: &Headers, body: &[u8]) -> Result<Vec<Event>> {
                 // A comment says nothing of its author's rights: the caller asks `can_push`.
                 outside: true,
                 url: c.url(),
+                at: c.inline.as_ref().and_then(|i| i.at()),
+                // A reply names the comment it answers; the caller finds that one's thread.
+                thread: c.parent.as_ref().map(|p| p.id.to_string()),
+                // roll subscribes to new comments only.
+                edited: false,
+                // The author is the account's uuid already.
+                author_id: None,
+            }))
+        }
+        "pullrequest:comment_resolved" | "pullrequest:comment_reopened" => {
+            let pr = d.pullrequest.ok_or_else(|| missing(key, "pullrequest"))?;
+            let c = d.comment.ok_or_else(|| missing(key, "comment"))?;
+            one(Event::Resolved { change: pr.id, thread: c.id.to_string(), resolved: key.ends_with("resolved"), by: d.actor.as_ref().and_then(Account::id) })
+        }
+        // Bitbucket keeps one approval and one request for changes per person: the verdict is
+        // named after them, so the next replaces it.
+        "pullrequest:approved" | "pullrequest:unapproved" | "pullrequest:changes_request_created" | "pullrequest:changes_request_removed" => {
+            let pr = d.pullrequest.ok_or_else(|| missing(key, "pullrequest"))?;
+            let Some(who) = d.actor.as_ref().and_then(Account::id) else { return one(Event::Ignored(key.into())) };
+            let verdict = match key {
+                "pullrequest:approved" => Verdict::Approve,
+                "pullrequest:changes_request_created" => Verdict::RequestChanges,
+                _ => Verdict::Comment,
+            };
+            one(Event::Review(ReviewDraft {
+                change: pr.id,
+                id: format!("verdict:{who}"),
+                author: Some(who),
+                author_id: None,
+                verdict,
+                body: String::new(),
+                outside: true,
+                // A 12-character hash: the caller compares it with the change's head.
+                head: Some(pr.source.hash().to_string()).filter(|h| !h.is_empty()),
+                url: pr.links.html(),
             }))
         }
         // Only the details Bitbucket lists (name, description, website, language) send this; a

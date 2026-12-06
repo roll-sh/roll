@@ -9,7 +9,7 @@
 //! - [`event`]: a webhook delivery, verified and read into an [`Event`].
 //! - [`Mirror`]: when to push roll's landed head to a host, so thousands of landings become one
 //!   fast-forward push.
-//! - [`gitlab`], [`bitbucket`], [`gitea`] (Forgejo and Codeberg too), [`azure`]: the hosts;
+//! - [`gitlab`], [`bitbucket`] (Cloud), [`bitbucket_dc`] (Data Center), [`gitea`] (Forgejo and Codeberg too), [`azure`]: the hosts;
 //!   [`git`]: any git remote over HTTPS, with no API.
 //! - [`connect()`]: one way from a connection to an `Arc<dyn Forge>`, and a delivery to its
 //!   host's `verify` and `parse`.
@@ -26,6 +26,8 @@
 
 pub mod azure;
 pub mod bitbucket;
+pub mod bitbucket_dc;
+pub mod body;
 pub mod connect;
 pub mod draft;
 pub mod error;
@@ -39,11 +41,11 @@ pub mod mirror;
 pub use draft::{ChangeDraft, ChangeState, DraftState, PushCommit, PushDraft, WorkItemDraft};
 pub use connect::{available, connect, delivery_id, delivery_repository, features, kept_headers, parse, verify};
 pub use error::ForgeError;
-pub use event::{Event, Headers};
+pub use event::{CommentDraft, Event, Headers, ReviewDraft};
 pub use mirror::{Ancestry, Blocked, BlockedKind, Mirror, MirrorAction, MirrorConfig, MirrorStatus, PushFailure};
 pub use forge::{
-    CommitState, CommitStatus, Features, Forge, GitCredentials, HookSpec, HostKind, Login, NewChange, Page, PageRequest, RemoteRepo, RepoPath, Secret,
-    Thread,
+    CommitState, CommitStatus, Features, Forge, GitCredentials, HookSpec, HostKind, Login, Me, NewChange, Page, PageRequest, Position, RemoteRepo, RepoPath, Secret,
+    Side, Thread, Verdict,
 };
 
 /// The most of one response body a host client reads.

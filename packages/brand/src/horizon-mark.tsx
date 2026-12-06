@@ -1,7 +1,8 @@
 "use client";
 
 import { useEffect, useRef, useState, type CSSProperties } from "react";
-import { resolveColor, type MarkState } from "./engine";
+import { resolveColor } from "./color";
+import type { MarkState } from "./engine";
 import { horizonBands, horizonSvg } from "./geometry";
 import { colors } from "./tokens";
 import { useReducedMotion } from "./use-reduced-motion";

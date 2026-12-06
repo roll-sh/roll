@@ -15,6 +15,7 @@ use std::io::{BufRead, IsTerminal, Read, Write};
 use std::path::{Component, Path};
 
 mod fallback;
+mod host_login;
 mod ops;
 mod review;
 mod reviewer;
@@ -239,7 +240,7 @@ pub enum Code {
         /// chg_… or owner/repo#number
         change: String,
     },
-    /// What `land` and `change create` queued on GitHub while roll was unreachable (each lands
+    /// What `land` and `change create` queued on a repo's host while roll was unreachable (each lands
     /// through roll, or opens its change, once roll is back).
     Queued,
     /// Search a repository's code (default branch).
@@ -443,16 +444,18 @@ pub enum Hosts {
     /// Connect an owner to a host with a token of theirs, checked with the host first.
     Add {
         owner: String,
-        /// gitlab, bitbucket, gitea or azure.
+        /// gitlab, bitbucket, bitbucket-dc (Bitbucket Data Center), gitea or azure.
         kind: String,
-        /// The host's web address (default its public one; required for gitea).
+        /// The host's web address (default its public one; required for gitea, bitbucket-dc and
+        /// azure).
         #[arg(long)]
         base_url: Option<String>,
         /// How the host takes the token, in its words (gitlab: access or oauth; bitbucket:
         /// access or api).
         #[arg(long)]
         scheme: Option<String>,
-        /// The account's username or email, where the host needs one (bitbucket).
+        /// The account's username or email, where the host needs one (bitbucket; bitbucket-dc: a
+        /// personal token's username, for git).
         #[arg(long)]
         username: Option<String>,
         /// Bitbucket's workspace.
@@ -1146,7 +1149,7 @@ fn land_result(json_out: bool, status: StatusCode, v: &Value) -> anyhow::Result<
 
 pub async fn run(api: &Api, json_out: bool, cmd: Code) -> anyhow::Result<()> {
     let c = Client { api, retry_after: Default::default() };
-    // What was queued on GitHub while roll was down goes through roll now, if it's back.
+    // What was queued on a host while roll was down goes through roll now, if it's back.
     fallback::replay(&c).await;
     let out = match cmd {
         Code::Owners { cmd: None } => {

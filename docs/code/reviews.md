@@ -155,6 +155,23 @@ repo (409).
     (`resolveReviewThread` / `unresolveReviewThread`). The thread's node id comes from GitHub's
     thread webhooks, or is looked up once by the thread's first comment. Each state is sent once,
     and resolutions that came from GitHub aren't sent back.
+- **Repos on GitLab, Bitbucket, Gitea, Forgejo and Azure DevOps** (`hosts/reviews.rs`; what each
+  host can do is in [hosts.md](hosts.md), "Working on the host"):
+  - The host's verdicts (GitLab's approvals, Bitbucket's approvals and requests for changes,
+    Gitea's and Forgejo's reviews, Azure's votes) become reviews with `source` the host's kind,
+    keyed by the host's id for them. Hosts keep one verdict per person, so the key names the
+    person, and their next verdict dismisses the last and takes its place. One taken back leaves
+    the last dismissed.
+  - Only people the host says can push decide (hosts.md, "Who counts as inside"); anyone else's
+    verdict is kept as a `comment`. Azure can't say, so its votes never decide.
+  - Comments on lines (GitLab's diff notes, Bitbucket's inline comments) become threads, keyed by
+    the host's thread; replies there, and replies in threads roll started, land in the thread.
+    Bitbucket's resolving and reopening a comment resolves the thread, when a writer does it.
+  - Reviews made in roll go to the merge request as roll's account: threads on the diff, the text
+    as one comment, and the verdict where the host has one for the account (never for a review
+    from outside the repo). A line the host's diff doesn't have goes in the conversation. Each
+    part goes once (marks), through the delivery queue.
+  - roll's own account's comments and verdicts coming back are recognised and ignored.
 - **Native repos:** the review-app API. An owner registers a review app with `POST
   /v1/code/owners/{owner}/review-apps {name, webhook_url, events}`, which returns `{id,
   token, secret}`. The app then:
@@ -312,7 +329,11 @@ A crate with no HTTP routes of its own. code-control drives it (`src/ai/`), and 
   preview through its backend (roll previews: as the commenter, in the preview's activity), and
   answers with what it did; one it doesn't know lists them.
 - **Who can command roll:** only writers. A command from anyone else is ignored, because replies
-  cost the owner money. `review`, `pause`, `resume`, `resolve` and `don't flag` act at once.
+  cost the owner money. On a connected repo that's whoever the host says can push (GitHub, and
+  every other host through one implementation, `hosts/commands.rs`; hosts.md, "Who counts as
+  inside"), in a merge request's conversation or a thread on its lines. On a change whose code
+  comes from outside the repo (a fork's), roll answers that a writer must approve its head
+  (`approve-run`) and runs nothing until then. `review`, `pause`, `resume`, `resolve` and `don't flag` act at once.
   `explain`, `fix` and questions become `command` jobs. `fix` applies the thread's suggestion, or
   roll writes one, as a new revision; roll then reviews that revision incrementally.
 - **roll approves only what it read.** The verdict follows the findings: blocking findings mean

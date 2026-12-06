@@ -101,7 +101,7 @@ export interface GithubLink {
 }
 
 /** The hosts roll code connects to (docs/code/hosts.md). */
-export type HostKind = "github" | "gitlab" | "bitbucket" | "gitea" | "azure" | "git";
+export type HostKind = "github" | "gitlab" | "bitbucket" | "bitbucket-dc" | "gitea" | "azure" | "git";
 
 export interface HostFeatures {
   issues: boolean;
@@ -146,6 +146,10 @@ export interface Remote {
   hook_id: string | null;
   /** Set while roll is still reading the host's merge requests and issues, a budget a look. */
   catching_up: string | null;
+  /** What roll couldn't do on the host that a person should know, by merge request ("#12: …"). */
+  notes?: string[];
+  /** Which product a gitea-kind host is, as its connection learned; absent when unknown. */
+  product?: "gitea" | "forgejo";
   installation_id?: number;
 }
 
@@ -160,6 +164,12 @@ export interface HostConnection {
   label: string | null;
   created_by: string | null;
   created_at: number;
+  /** Who the token acts as on the host, as its records name them; null until the host says. */
+  account: string | null;
+  /** Why the host can't say who the token is, when it can't: its comments and approvals aren't read. */
+  account_note: string | null;
+  /** Which product a gitea-kind host is (Gitea or Forgejo); null when unknown. */
+  product: "gitea" | "forgejo" | null;
   /** `owner/name` of the repos connected through it. */
   repos: string[];
 }
@@ -388,6 +398,7 @@ export interface Blocker {
     | "secret_leak"
     | "secret_missing"
     | "secret_unstored"
+    | "host_verdict"
     | (string & {});
   message: string;
   /** `secret_leak`, `secret_missing`: the roll secrets key, and the environments it's about. */
@@ -759,6 +770,9 @@ export interface Review {
   url: string | null;
   /** Its author can't push to the repo (MCP's lockdown withholds it). */
   outside?: boolean;
+  /** Its verdict counts toward the rules; false for reviews shown for information (Gitea's and
+   * Forgejo's). Absent on older servers: counts. */
+  decides?: boolean;
   /** It reviewed an older revision. */
   stale: boolean;
   dismissed: boolean;

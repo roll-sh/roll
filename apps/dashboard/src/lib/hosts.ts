@@ -90,8 +90,8 @@ export const HOSTS: Record<HostKind, Host> = {
   bitbucket: {
     kind: "bitbucket",
     issues: false,
-    name: "Bitbucket",
-    blurb: "Bitbucket Cloud",
+    name: "Bitbucket Cloud",
+    blurb: "bitbucket.org, by workspace",
     change: "pull request",
     sigil: "#",
     workspace: true,
@@ -121,6 +121,30 @@ export const HOSTS: Record<HostKind, Host> = {
         ],
         note: "A higher scope doesn't include a lower one: tick each.",
         placeholder: "ATATT3…",
+      },
+    ],
+  },
+  "bitbucket-dc": {
+    kind: "bitbucket-dc",
+    // Its issues are Jira's.
+    issues: false,
+    name: "Bitbucket Data Center",
+    blurb: "Your own Bitbucket server",
+    change: "pull request",
+    sigil: "#",
+    base: {
+      label: "Server address",
+      placeholder: "https://bitbucket.example.com",
+      hint: "The address you open it at, with its context path if it has one (https://example.com/bitbucket).",
+    },
+    credentials: [
+      {
+        label: "HTTP access token",
+        page: ({ base }) => (trim(base) ? `${trim(base)}/plugins/servlet/access-tokens/manage` : "https://confluence.atlassian.com/bitbucketserver/http-access-tokens-939515499.html"),
+        create: "An HTTP access token: a project's or a repository's (its settings → HTTP access tokens), or a personal one on an account made for roll.",
+        scopes: ["Repository admin"],
+        note: "Admin lets roll add its webhook and read branch permissions. Approving as roll needs the personal kind.",
+        placeholder: "HTTP access token",
       },
     ],
   },
@@ -178,7 +202,7 @@ export const HOSTS: Record<HostKind, Host> = {
 };
 
 /** The order the connect list offers them: GitHub first (most people have it), a plain remote last. */
-export const HOST_ORDER: HostKind[] = ["github", "gitlab", "bitbucket", "gitea", "azure", "git"];
+export const HOST_ORDER: HostKind[] = ["github", "gitlab", "bitbucket", "bitbucket-dc", "gitea", "azure", "git"];
 
 /** A host's name inside a sentence, for a kind the server may know and this dashboard doesn't yet. */
 export const hostName = (kind: string) => (kind in HOSTS ? (HOSTS[kind as HostKind].short ?? HOSTS[kind as HostKind].name) : kind);
@@ -187,13 +211,28 @@ const codeberg = (base: string) => hostOf(base).toLowerCase() === "codeberg.org"
 
 /**
  * What a connection's or a remote's host is, as a person calls it: `Codeberg` by its address, the
- * host's name otherwise. A Gitea-family server elsewhere stays "Gitea or Forgejo": the API's kind
- * is `gitea` for both, and nothing it returns says which.
+ * host's name otherwise. The API's kind is `gitea` for Gitea and Forgejo alike: a server roll
+ * learned the product of (`product`, from its version routes) is named as it is, and one it didn't
+ * stays "Gitea or Forgejo".
  */
-export const hostLabel = (h: { kind: HostKind; base_url: string }) => (h.kind === "gitea" && codeberg(h.base_url) ? "Codeberg" : hostName(h.kind));
+export const hostLabel = (h: { kind: HostKind; base_url: string; product?: "gitea" | "forgejo" | null }) => {
+  if (h.kind !== "gitea") return hostName(h.kind);
+  if (codeberg(h.base_url)) return "Codeberg";
+  if (h.product === "forgejo") return "Forgejo";
+  if (h.product === "gitea") return "Gitea";
+  return hostName(h.kind);
+};
 
-/** Where a connected repository is kept, by name: a self-hosted server and a plain remote by their address (`git.example.com`). */
-export const remoteHost = (r: Pick<Remote, "kind" | "base_url">) => (r.kind === "git" || (r.kind === "gitea" && !codeberg(r.base_url)) ? hostOf(r.base_url) : hostLabel(r));
+/**
+ * Where a connected repository is kept, by name: a plain remote by its address (`git.example.com`),
+ * a self-hosted Gitea-family server by its address too, after its product when roll learned it
+ * (`Forgejo · git.example.com`).
+ */
+export const remoteHost = (r: { kind: HostKind; base_url: string; product?: "gitea" | "forgejo" | null }) => {
+  if (r.kind === "git") return hostOf(r.base_url);
+  if (r.kind === "gitea" && !codeberg(r.base_url)) return r.product ? `${hostLabel(r)} · ${hostOf(r.base_url)}` : hostOf(r.base_url);
+  return hostLabel(r);
+};
 
 /** The host part of a URL (`gitlab.example.com`), or the URL as it is when it doesn't parse. */
 export function hostOf(url: string): string {
