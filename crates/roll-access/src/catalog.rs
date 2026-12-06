@@ -2554,6 +2554,11 @@ static ROWS: &[Row] = &[
     // grant that names some previews answers theirs and no others. The handler narrows by the
     // same decision before it pages them; this filters what it answers too.
     row("GET", "/v1/previews/projects/{project}/notes", "previews", R, Tgt::List { items: Some("notes"), id_field: "preview", kind: None }),
+    // A project's kept sessions across its previews (docs/previews.md, "Sessions kept without a
+    // note"): each is its preview's (`preview`), read by whoever reads that preview's notes, so a
+    // grant that names some previews answers theirs and no others. The handler narrows by the same
+    // decision before it pages them; this filters what it answers too.
+    row("GET", "/v1/previews/projects/{project}/sessions", "previews", R, Tgt::List { items: Some("sessions"), id_field: "preview", kind: None }),
     // A project's CI bypass secret for private previews: made (and shown once) is reveal.
     row("POST", "/v1/previews/projects/{project}/bypass", "previews", REVEAL, one(&["project"], "project")),
     row("GET", "/v1/previews/projects/{project}/bypass", "previews", ADMIN, one(&["project"], "project")),
