@@ -6162,8 +6162,20 @@ impl Builder<'_, '_> {
                     // (cost_subqueryscan charges cpu_tuple_cost a row unless the query reads
                     // the subquery's columns as they are, trivial_pathtarget; setrefs drops
                     // the scan either way when it returns the physical target list. Taken
-                    // here when the query reads none of them: `count(*)` over it.)
-                    if self.needed.get(&key).is_some_and(|m| !m.is_empty() && m.iter().all(|x| !x)) {
+                    // here when the query reads none of them (`count(*)` over it), or not
+                    // those the planner made NULLs for that (remove_unused_subquery_outputs:
+                    // a window function nothing reads, `paths::unused`). Not modelled: a
+                    // plain column left unread, and columns all read in another order than
+                    // the subquery's, are charged by PostgreSQL too.)
+                    let unread = self.needed.get(&key).is_some_and(|m| {
+                        !m.is_empty()
+                            && (m.iter().all(|x| !x)
+                                || matches!(&**input, Plan::Project { exprs, .. }
+                                    if exprs.len() == cols.len()
+                                        && exprs.iter().zip(m).any(|(e, x)| !x && matches!(e, Expr::Const(Value::Null, _)))
+                                        && exprs.iter().zip(m).all(|(e, x)| *x || matches!(e, Expr::Const(Value::Null, _)))))
+                    });
+                    if unread {
                         let x = b.node.rows * costs::CPU_TUPLE_COST;
                         b.node.total_cost += x;
                         b.node.hidden_cost += x;

@@ -25882,6 +25882,96 @@ expectation's relpartbound) and the three sqlbody goldens above; fixed as descri
 - New suites: Knex 3.3.0 (523, identical) and TypeORM 1.1.2 (3,078: 12 differ, all pgvector
   tests that fail on the reference image, which lacks the extension) are in `compat.sh`'s list.
 
+## A plain run finds the tree EXPLAIN shows without an EXPLAIN build of its own (agent 361)
+
+The coordinator's first item after "Where the LIMIT statements' time goes": cand/a361-12 made the plan a
+statement runs the tree EXPLAIN shows, by building EXPLAIN's text once as the statement is bound
+(`explain::ordered_plan`). Every plain run of a statement whose join group keeps a sorted tree beside its
+cheapest paid that build, with the tree it ran unchanged: TPC-H's q10 +10.9 M user instructions, q13 +5.7 M,
+q03 +5.0 M, q11 +3.2 M. cand/a361-14.
+
+**What changed.** A run of a plan that may have a Gather already builds the plan's EXPLAIN tree once, for its
+Gathers and its cost (`explain::total_and_gathers`: the builder's same choices, without the names and the
+text; kept with the plan, `BoundQuery::gathers`). The tree shown is read off that tree:
+
+- `explain::run_plan` (`explain/parallel.rs`) builds it once as the statement is bound, for a plan that keeps a
+  sorted tree (`has_alt`; nothing is built for the others, as before), notes the plan nodes it shows
+  (`shown_keys`), swaps the join groups whose sorted tree is among them (`swapped`, what `shown_plan` did), and
+  hands back the tree's total and Gathers.
+- `binder::Analyzed::run_plan` (both bindings, `plan` and `into_bound`) takes the swapped plan; where the plan
+  stays as planned it keeps the total and the Gathers found with it (`BoundQuery::cost`, `BoundQuery::found`).
+- `exec::parallel_part::start` makes the plan's Gathers of them the first time it runs (`of_explain` in the
+  run's own context, where its estimates are kept; none for a plan no Gather can be part of, as
+  `parallel_part::gathers` has it) instead of building the tree again.
+
+So a statement whose plan stays as planned builds that tree once, as before cand/a361-12; one whose plan is
+swapped (TPC-H's q18) builds it once more, for the plan it runs. A statement over tables too small for a
+Gather built nothing at run time before cand/a361-12 and builds the tree once now, where it built EXPLAIN's
+text since (the grouped LIMIT statements: under "Left").
+
+**The guarantee, pinned twice.**
+
+- Debug builds assert, where a statement is bound, that the plan to run is the one a build of EXPLAIN's own
+  tree gives (`ordered_plan`), unless the sizes or statistics changed between the two builds. quick-check's
+  checked stage runs the golden and wire suites through it.
+- `tests/sql/a361_run_tree.sql`, recorded from PostgreSQL 18.6: after plain runs of six statements (a hashed
+  grouping over the cheapest tree, the sorted tree under a GroupAggregate, under a LIMIT, the other table's
+  key over a merge join, a DISTINCT, a prepared statement twice) `pg_stat_user_tables` shows the scans the run
+  started: PostgreSQL's plan's. A build made to run the plan as planned fails five of its six checks (a
+  sequential scan of the 20,000-row table counted each time, no index scan).
+
+**Measured** (BENCH "A plain run finds the tree EXPLAIN shows without a build of its own: the plain dist
+pair"; plain dist builds, b15 = origin `5cede999e9`, n16 = this on it). TPC-H SF1, four passes an arm, hashes
+equal in every pass, the 582 plan lines and the scans each query's run starts unchanged:
+
+| | b15 -> n16 | cand/a361-12 had added |
+|---|---|---|
+| q10 | 4.2613 -> 4.2521 G user instructions (-9.2 M) | +10.9 M |
+| q03 | 3.2373 -> 3.2330 G (-4.3 M) | +5.0 M |
+| q11 | 0.4810 -> 0.4785 G (-2.5 M) | +3.2 M |
+| q13 | its lowest passes 3.5174 -> 3.5137 G (-3.7 M; passes up to 35 M apart on one binary) | +5.7 M |
+| the 22 | 65.538 -> 65.517 G (-0.03%) | |
+
+The build is gone from the run; 0.7 to 2 M a query of what cand/a361-12 added stays (under "Left"). q18, the
+one query whose plan is swapped, is level. Point select: level (four pairs with no foreign load: 34,582 ->
+34,651 instructions a read, +0.2%, 106,817 -> 109,470 transactions a second). The grouped LIMIT statements
+over the small join: 6.95 -> 6.91 M and 7.22 -> 7.18 M (PostgreSQL 2.10 and 2.11). EXPLAIN statements and the
+planning statements: level.
+
+**Agent 362's window case on the 1M-row table** (asked again by the coordinator; fixed in cand/a361-13, checked
+there on 30,000 rows). On this build, `EXPLAIN ANALYZE SELECT sum(r) FROM (SELECT row_number() OVER (PARTITION
+BY a % 1000 ORDER BY c) AS r FROM bulk) t` over `bulk1m.tsv`: Aggregate over WindowAgg over Sort over Seq Scan,
+no Subquery Scan, `Sort Method: external merge  Disk: 21616kB`: PostgreSQL 18.6's lines; the sum 500500000.
+
+**Gates.** quick-check with `QC_CHECKED=1` on the code commit as it stood on origin `5cede999e9`
+(`309383df3c`): all ok (106 tests in 5 binaries, the same on the checked build with the assertion above,
+regress 51148/51150 with 0 newly differing, isolation 1647/1648, pg_dump 14609; clippy with nothing new in
+the changed files). The whole golden suite (761 files; `golden`, `golden_shuffled`, `golden_wire`) passes,
+`a361_run_tree` recorded from PostgreSQL 18.6. The plain dist pair above. `crash-binary` on n16: ok (seed
+1721672413, 7 rounds of kills, 44 s). On n16: the 104 EXPLAINs of the join search all PostgreSQL's, the probes
+of the sections before (`fo1`-`fo8`, `c4`, `w3`) as on b15. All of that on `309383df3c`;
+the commit here is that one rebased onto origin `99ff470fc8` (no conflict: agent 352's change there is in
+`exec/sizing.rs`, with two new goldens). **Not built and not run on the rebased tip** when handed in: free disk
+stayed under the 70 GB floor for the hour after the dist pair.
+
+**Left.**
+
+- 0.7 to 2 M user instructions a query of what cand/a361-12 added to q10, q03, q11 and q13 stay. The tree is
+  built in the binding's context now, and the run's own estimates read the sizes and statistics again that the
+  build read; building it at the first run instead (the plan to run kept beside the plan as planned) would
+  give that back. Not tried.
+- A statement whose join group keeps a sorted tree, over tables too small for a Gather, builds the tree once
+  as it is bound (it built nothing at run time before cand/a361-12), and a grouping under a LIMIT builds two
+  more as it opens (`note_limit_grouping`): about 15% of the grouped LIMIT statement over the small join. The
+  tree built at bind has the answers of both; the estimates are kept by plan node in the run's context
+  (`ExecCtx::agg_estimates`), which the binding doesn't have.
+- A statement whose plan is swapped builds the tree twice (q18: +3.7 M of 13.9 G): the Gathers found are of
+  the plan as planned, whose nodes above the swapped join are copies in the plan run.
+- A grouping over a join inside a sub-select (an expression's subquery) is not looked at: `run_plan` swaps
+  in the statement's own tree only, as `ordered_plan` did.
+- The inner index scan of the LIMIT statements (64.7% of them): routed to agents 352 and 360.
+- The unread WindowAgg and the Subquery Scan's output names: next (in the working tree).
+
 ## Where the LIMIT statements' time goes, stacked no-op casts dropped at planning, a window's Sort holds PostgreSQL's tuple (agent 361)
 
 After "A plain run executes the join tree EXPLAIN shows": the profile the coordinator asked for of the
@@ -28227,6 +28317,130 @@ either way (plain dist, one binary with a run-time switch, one run each; lane C 
 into further: on cand/a360 the nested loop under q11's aggregate is read through `Ahead`, whose rows are made from
 the outer row and the batch's values, which may be where the saving went. Dropped, not handed in (`wip/a360-work`, commit "a projection's input
 rows of the columns it reads").
+
+## Updated rows land where PostgreSQL puts them: the unique check prunes the old versions' pages (agent 352)
+
+**What was wrong.** Agent 361 found `string_agg(id)` and `stddev(f)` over a nested loop differing from 18.6
+after updates (HANDOFF "A grouping over a join ... read in order", "Left"). Two causes:
+
+- **A plain run executed another tree.** It ran the planner's cheapest tree (a hash join over a heap-ordered seq
+  scan) while EXPLAIN showed the sorted alternative (`JoinMeta::ord_alt`). EXPLAIN ANALYZE ran the shown one. That
+  is 361's, fixed by cand/a361-12. Through the real nested loop, roll's index scan gives 18.6's order: equal keys by
+  index-entry TID, the HOT chain's root (`heap_order(.., roots: true)`).
+- **The TIDs themselves, after repeated updates (this section).** 360's setup, then a VACUUM and three more
+  UPDATEs of some of the same rows. ctids equal 18.6's on all 20,000 rows after every statement until the third
+  update, then 158 differ.
+
+**Why.** Before it, row 15847's old versions sit on page 148: a redirect, a dead heap-only tuple at line pointer
+97, and one more dead version at 36. The third update moves 15847 off its page (non-HOT), so its new entry goes
+into the primary key.
+
+- `_bt_check_unique` fetches every live entry with that key from the heap (`table_index_fetch_tuple_check`).
+  `heapam_index_fetch_tuple` prunes the entry's page first (`heap_page_prune_opt`).
+- Page 148 is pruned there: 36 and 97 become unused, the space comes back.
+- Two rows later, the free space map offers page 148 for a moved row. 18.6 puts 10919 and 10980 into 36 and 97.
+- The model's unique check only asked whether each entry's chain was dead: page 148 still looked full, the rows
+  went to page 149, and every later row on pages 149 and 150 was a line pointer or two off.
+- Found by bisection in 18.6 with `pageinspect`, then its hio.c (which never prunes the target page).
+
+**What changed** (`exec/sizing.rs`; cand/a352-16):
+
+- `index_insert` prunes each checked entry's page (`Heap::prune_opt`, heap_page_prune_opt's tests) before
+  `chain_dead`, as the unique check's heap fetch does.
+- It skips the page the statement's own scan has pinned: an UPDATE's row's page. That second pin fails
+  ConditionalLockBufferForCleanup in PostgreSQL.
+- It returns the dead tuples reclaimed. Inserts, updates and bulk inserts count them (`pgstat::count_reclaimed`,
+  as the scans' prunes do).
+- The deferred entries of a long bulk load (`place_waiting`) keep their plain check: the load's own keys are new.
+
+**Swap survey** (the coordinator's question: run-time stand-ins for a displayed index scan or nested loop, and
+the order of their rows):
+
+- `merge_as_parallel_hash` (a Merge Join run as a Parallel Hash) and `whole_index_as_seq` (a Parallel Hash's
+  whole-index inner as a seq scan) run only under a Gather. There PostgreSQL's row order isn't deterministic either.
+- `lookup::Lookup` (a nested loop's inner index scans read ahead, serial or in workers) refuses a modelled heap's
+  non-unique index: its stored order isn't PostgreSQL's TID order.
+- Tables past the model have no TIDs: equal keys come in stored order (pre-existing, documented).
+- A plain run executing the planner's cheapest tree instead of the displayed sorted alternative: 361's
+  `ord_alt`, fixed by cand/a361-12.
+
+**Measured** (BENCH "Updated rows land where PostgreSQL puts them" has the tables; plain dist, **b85** = origin's
+`b05c13f48`, **n85** = the change on it; B / N / N / B):
+
+- **TPC-B-like, 480,000 transactions at 32 clients.** 336.2k / 334.9k -> 335.4k / 341.1k user instructions a
+  transaction (+0.8%, inside n85's own 1.7% spread). 18.6 averages 339.7k over three runs, so roll's lead is inside
+  the noise.
+- **Why it moves.** The model's hot tables now bloat as 18.6's do. Branches end at 24 / 36 pages, tellers at 57 /
+  27, inside 18.6's own range (75 / 15 / 18, 67 / 22 / 34). b85's branches ended below it (7).
+- **Plans.** At the end state they are 18.6's: the same state built on both engines (a 45-page, 32-row table)
+  prints identical plans and costs.
+- **The rest is level.** The 22 -0.01% (hashes equal), the bulk script +0.07%, l0probe -0.03 to +0.04%, lsm-states
+  in its spread.
+- **The next TPC-B lever.** Named in BENCH: the connection threads' per-statement work, or the flush thread's
+  estimate records.
+
+**Parked this round** (measured, not built):
+
+**The L0 merge's bound, measured and dropped** (round 23's "Left" (1); measuring build only, `A352_L0_BOUND`, not
+handed in):
+
+- **What was tried.** The plan was to raise `merge_l0`'s bound from half a target file (32 MB) to a whole one, to
+  allow a second merge between compactions. On the write side (337's `split.sh`, 480,000 TPC-B-like transactions at
+  32 clients, scale 32) both arms ran the same events: 2 merges and 3 compactions each, merges at 13.8-16.2 MB of L0.
+  341,694 against 341,509 user instructions a transaction; flush thread 36,876 against 36,965.
+- **Why it changes nothing.** At this scale the merge's other test stops the second merge, not the bound: the L1
+  files it would join must hold more than `L0_MERGE_RATIO` (2) times L0's bytes. pgbench_accounts' L1 is 32-46 MB,
+  so one merge plus two flushes (~24 MB) is already past it.
+- **The read harness needs a longer cycle.** 313's `cycle.sh` (34 rounds) no longer reaches a merge at all: 6
+  flushes, 0 merges and 2 compactions a run, the compactions at two L0 files. To judge a merge change it needs
+  about 100 rounds.
+- **Dropped.** A second merge would need the ratio loosened too. Its best case is about -2% of a transaction's
+  instructions, with reads paying for a fuller merged file. The per-fetch cost of newer sources comes first.
+
+**Per-fetch sides across reseeks, parked** (round 23's "Left" (1); measured, not built):
+
+- **What a newer version costs now.** l0probe's 1,000-row read (plain dist, cand/a352-14's code, n51):
+  - 1,667k instructions with nothing newer;
+  - 1,708k with 30 newer versions over the range in an L0 file (+41k, ~1.4k a version);
+  - 1,752k with 30 more in the memtable (+44k, ~1.5k a version).
+
+  A plain row costs ~1.67k here, so a newer version already costs about a row, within the brief's "no more than
+  about twice".
+- **What the item could still save.** The per-fetch part (each reseek of the table's scan from `fetch_dense_ref`
+  positions every newer source again and rebuilds the sides) is a share of the +41k. Round 23 estimated a third,
+  ~14k a read, which is ≤ ~0.8% of a range read in the one-L0-file state and nothing where no source is newer. A
+  perf-record profile (lp4) can't split it: the states' totals barely move.
+- **Who owns what** (agreed with agent 360, 2026-12-05):
+  - Agent 352, this item: a range scan's newer-source merge state. That is `Scan::reseek`, `Scan::sides`,
+    `Scan::sides_ok`, `Scan::fill_keyed_sides` and the fills that call them, `Merge::scan`, `Cursor::reseek`'s logic
+    for keeping a level cursor in place, `sst::Sides` (`apply` / `apply_keyed`), and the run functions' sides
+    arguments.
+  - Agent 360: PointReader::get_sorted_in, SstReader::find_block / BlockIndex::find, block_with, Block::first_restart
+    / restart_for / seek / seek_from / seek_on / read, and their key compares.
+  - A new positioning primitive (seek forward from a BlockPos) is agreed with 360 first.
+
+**Checks.**
+
+- `tests/sql/a352_heap_reuse.sql` (golden, recorded from 18.6 in my own container): the statements with no read
+  between them and the moved rows' places, the same statements with the ctids read after each, and the nested
+  loop's string_agg / stddev with seq scans off. Origin's code fails it: the rows at (149,92-94), two groups'
+  aggregates.
+- `tests/sql/a352_eqkey_order.sql` (golden, from 18.6): 360's setup with HOT updates after the index, the
+  grouping over the nested loop PostgreSQL plans, seq scans on (a plain run executes it since cand/a361-12) and off.
+- On the candidate's code (`89bf9a496`, on `a5b2b9359`):
+  - the pg-engine lib tests (290 passed, 5 ignored);
+  - the golden `a352_*`, `explain` and `stat` files;
+  - `tools/quick-check.sh` with `QC_CHECKED=1` and `QC_TESTS="parallel_scan crash_bulk storage_linked_gc
+    crash_ctids big_tables heap_order_scan pk_clustered stored_filters disk_full index_key_format storage_format
+    storage_read_once"`. Results: clippy 16 warnings, none new in a changed file; tests 184 passed in 17 binaries;
+    checked 184 passed (verify-checked); regress 51,148 / 51,150 (0 newly differing); isolation 1,647 / 1,648;
+    pg_dump 14,609 passed.
+- `tools/crash-binary.py` seeds 1-3 and `--power drop` seed 1 against n85 (the same code on `b05c13f48`): ok.
+- The commit applies cleanly onto cand/a362-18 too (cherry-picked).
+
+**Left.** (1) The next TPC-B lever (BENCH): the connection threads' per-statement work or the flush thread's
+estimate records. (2) The per-fetch sides, parked above. (3) The deferred entries of a long bulk load keep the
+plain unique check (`place_waiting`).
 
 ## Point selects: ScanNode back at its size (agent 352)
 
