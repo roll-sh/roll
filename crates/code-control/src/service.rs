@@ -721,6 +721,7 @@ impl Code {
         c.blockers = self.blockers(&r, &c, &settings);
         c.notices = self.env_notices(&r, &c);
         c.notices.extend(self.unstored_findings(&r, &c, &settings, false));
+        c.notices.extend(crate::hosts::reviews::notices(self, &c));
         c.review = self.review_summary(&r, &c);
         Ok(c)
     }
@@ -1114,22 +1115,49 @@ impl Code {
             .and_then(CheckStatus::parse)
             .ok_or_else(|| Error::Invalid("status is one of queued, running, success, failure, cancelled, skipped".into()))?;
         let t = now();
+        // `runner` is roll's own: a reported check is never one, so it can't stand for (or erase)
+        // what roll's runner decided.
+        if s("source") == Some("runner") {
+            return Err(Error::Invalid("source \"runner\" is roll's own checks runner's: report as \"external\" (or \"github\")".into()));
+        }
         let check = Check {
             name: name.into(),
             status,
-            source: s("source").filter(|v| ["runner", "external", "github"].contains(v)).unwrap_or("external").into(),
+            source: s("source").filter(|v| ["external", "github"].contains(v)).unwrap_or("external").into(),
             url: s("url").map(Into::into),
             summary: s("summary").map(|v| v.chars().take(4000).collect()),
             started_at: (status != CheckStatus::Queued).then_some(t),
             finished_at: status.finished().then_some(t),
+            // Decisions are roll CI's own (`put_check`); a reported check carries none.
+            decision: None,
+            diagnosis: None,
         };
         // `head`: the changeset the check ran on. Without it the check counts for whatever the
         // change is now, which is fine for a status that doesn't outlive a revision.
         let head = s("head").map(|h| self.store.resolve(&c.repo_id, h).ok().flatten().map(|cs| cs_id(&cs)).unwrap_or_else(|| h.to_string()));
-        let Some(mut promised) = self.db.upsert_check(&c.id, head.as_deref(), &check)? else {
+        self.put_check(c, head.as_deref(), &check)
+    }
+
+    /// Record a check as roll's runner decided and ran it (its decision kept), while the change
+    /// is still at `head`: a conflict otherwise.
+    pub fn put_check(&self, c: &Change, head: Option<&str>, check: &Check) -> Result<Change> {
+        let mut check = check.clone();
+        let t = now();
+        if check.status != CheckStatus::Queued && check.started_at.is_none() {
+            check.started_at = Some(t);
+        }
+        if check.status.finished() && check.finished_at.is_none() {
+            check.finished_at = Some(t);
+        }
+        if let Some(s) = &check.summary
+            && s.chars().count() > 4000
+        {
+            check.summary = Some(s.chars().take(4000).collect());
+        }
+        let Some(mut promised) = self.db.upsert_check(&c.id, head, &check)? else {
             return Err(Error::Conflict(format!("change {} moved past {}; report the check for its current head", c.number, head.unwrap_or_default())));
         };
-        let check = self.db.checks(&c.id)?.into_iter().find(|k| k.name == name).unwrap_or(check);
+        let check = self.db.checks(&c.id)?.into_iter().find(|k| k.name == check.name && k.source == check.source).unwrap_or(check);
         self.emit_kept(&mut promised, &c.repo_id, "check", json!({ "change": c.id, "check": check }));
         let c = self.change_or_404(&c.id)?;
         self.emit_change_kept(&mut promised, &c);

@@ -63,10 +63,9 @@ pub fn parse(headers: &Headers, body: &[u8]) -> Result<Event> {
         "push" => Event::Push(decode::<PushHook>(body)?.draft()),
         "merge_request" => {
             let hook: MergeRequestHook = decode(body)?;
-            match hook.object_attributes.action.as_deref() {
-                // Approvals change nothing roll keeps.
-                Some(action @ ("approval" | "approved" | "unapproval" | "unapproved")) => Event::Ignored(format!("merge_request {action}")),
-                _ => Event::Change(hook.draft()),
+            match hook.review() {
+                Some(review) => Event::Review(review),
+                None => Event::Change(hook.draft()),
             }
         }
         // Confidential issues stay on GitLab: roll's hook doesn't ask for them, and one made

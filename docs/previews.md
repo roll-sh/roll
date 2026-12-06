@@ -1241,7 +1241,8 @@ there), which `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE` and `CURL_CA_BUNDLE` name, w
 Alpine and Debian images). A runtime with a trust store of its own (Java's keystore) doesn't read
 these. After an independent review: each preview's interception is bounded (16 connections at
 once, a 10 s handshake, 10 s for the host's connection and TLS, 30 s for a request's headers,
-each host's leaf made once for the CA's life, `live` still asked every connection, the system's
+one leaf per binding made once for the CA's life (a wildcard binding's names `*.base`, so names
+made up under it make nothing new; at most 256 kept), `live` still asked every connection, the system's
 roots read once a process), a connection the host closed is made again (verified
 as the first), the socket is made under the preview's egress turn (two starts make one), only
 the socket's own directory is mounted, read-only (the CA's file stays out), and the activity

@@ -279,7 +279,14 @@ enum Db {
         days: i64,
     },
     /// Run SQL on an endpoint.
-    Sql { endpoint: String, sql: String },
+    Sql {
+        endpoint: String,
+        sql: String,
+        /// Run it read-only: as a role that can only read, so Postgres refuses any write. What a
+        /// token that may only read needs (never switched on for you).
+        #[arg(long)]
+        read_only: bool,
+    },
 }
 
 /// An answer that wasn't a success: its message, its status for whoever needs to tell a
@@ -1041,8 +1048,12 @@ async fn main() -> anyhow::Result<()> {
             }
             u
         }
-        Db::Sql { endpoint, sql } => {
-            let v = api.post(&format!("/v1/endpoints/{endpoint}/query"), json!({ "sql": sql })).await?;
+        Db::Sql { endpoint, sql, read_only } => {
+            let mut body = json!({ "sql": sql });
+            if read_only {
+                body["read_only"] = json!(true);
+            }
+            let v = api.post(&format!("/v1/endpoints/{endpoint}/query"), body).await?;
             if !cli.json {
                 // What roll did to the database before the SQL ran (an event trigger it disabled).
                 for n in v["notices"].as_array().into_iter().flatten() {

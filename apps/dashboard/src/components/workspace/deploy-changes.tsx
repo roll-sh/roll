@@ -4,7 +4,7 @@ import { appsApi, describePending } from "@/lib/apps-api";
 import { KIND_LABEL, resourceKey } from "@/lib/workspace-resources";
 import { refreshInventory, workspace, type WorkspaceState } from "@/lib/workspace-store";
 import type { WorkspaceProject } from "@/lib/workspace-api";
-import { Dialog } from "../agents/ui/dialog";
+import { ShellDialog as Dialog } from "../lazy-dialogs";
 
 /** One service environment with changes its live deployment doesn't run with. */
 interface Change {

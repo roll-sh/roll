@@ -17,17 +17,17 @@
 //! restart re-tests whatever was in flight; a batch that was landing when the process died is
 //! recognized as landed if its tip is on the default branch.
 
+use crate::ci::{Job, Stage};
 use crate::db::{EntryRow, now};
 use crate::model::*;
 use crate::service::short_ref;
 use crate::settings::{FILE, Settings};
 use crate::{Caller, Code, Error, Result, cs_id, new_id, webhooks};
 use code_store::{ChangesetId, Conflict, Expect, LandError};
-use futures::future::join_all;
 use parking_lot::Mutex;
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -68,6 +68,8 @@ pub struct Worker {
     view: Mutex<Option<BatchView>>,
     /// The task running it (aborted when the repo moves to another node).
     task: Mutex<Option<tokio::task::AbortHandle>>,
+    /// Held: the default branch's settings can't be used (said once on entering and leaving).
+    held: AtomicBool,
 }
 
 #[derive(Default)]
@@ -82,12 +84,74 @@ pub struct Queues {
 #[derive(Clone, Debug, Default)]
 pub struct TestResult {
     pub checks: Vec<Check>,
+    /// It didn't finish (the queue's timeout ran out): it fails, and it excuses nothing.
+    pub incomplete: bool,
+}
+
+/// How a tree is tested, for roll CI's decisions ([`crate::ci`]): its stage, the head a batch is
+/// built on (its paths are every member's), and whether all of its code is trusted.
+#[derive(Clone, Copy, Debug)]
+pub struct Under<'a> {
+    pub stage: Stage,
+    pub base: Option<ChangesetId>,
+    pub trusted: bool,
+    /// Checks of the default branch's that changes in this tree removed from `roll.toml`: the
+    /// tree may lack those that are `credited`; any other required check it lacks fails (saying
+    /// which change removed it, when one did).
+    pub removed: Option<&'a BTreeMap<String, Removal>>,
+    /// Run what's asked afresh, taking no substitute (no skip, reuse or tested tree): a question
+    /// about now (the base answering for a batch's failure).
+    pub probe: bool,
+}
+
+/// A required check a batch's change removed from `roll.toml` ([`Under::removed`]).
+#[derive(Clone, Debug)]
+pub struct Removal {
+    /// It may be missing: a trusted change removed it and no member owes it.
+    pub credited: bool,
+    /// "removed by change #12", or why that doesn't count.
+    pub why: String,
+    /// The number of the change that removed it.
+    pub by: u64,
+}
+
+impl Under<'static> {
+    /// A head of the default branch (a batch's base, bisecting a broken main).
+    pub fn main() -> Under<'static> {
+        Under { stage: Stage::Main, base: None, trusted: true, removed: None, probe: false }
+    }
+
+    /// The head a batch is built on, answering now whether a check the batch failed fails there
+    /// too: run afresh, never from an earlier pass or a skip.
+    pub fn base_now() -> Under<'static> {
+        Under { probe: true, ..Under::main() }
+    }
 }
 
 impl TestResult {
+    /// Every check that didn't pass: failed, cancelled, left unfinished, or skipped for any
+    /// reason but untouched inputs. An empty or partial result is never a pass.
     pub fn failed(&self) -> BTreeSet<String> {
-        self.checks.iter().filter(|k| k.status == CheckStatus::Failure).map(|k| k.name.clone()).collect()
+        self.checks.iter().filter(|k| !k.satisfied()).map(|k| k.name.clone()).collect()
     }
+}
+
+/// What a batch's failures come to, judged against the head it's built on.
+enum Judged {
+    /// The failures that count against the batch (none: it may land).
+    Against(BTreeSet<String>),
+    /// The base had to answer for a check the tip failed, and roll couldn't run it there (or the
+    /// run didn't finish): no answer, so nobody is blamed; the batch is retried as roll's.
+    BaseCouldntRun(Box<Check>),
+}
+
+/// Whether a check runs on a tree now ([`Code::runs_on`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RunsNow {
+    Runs,
+    Not,
+    /// roll couldn't ask (its runner failed to plan, the timeout): no answer either way.
+    Unknown,
 }
 
 /// One change in the batch: its entry, the change, and the changeset its rebased copy ends at.
@@ -109,37 +173,44 @@ impl Code {
         {
             return s.clone();
         }
-        let s = match head {
-            None => Settings::default(),
-            Some(h) => match self.store.read_file(&r.id, &h, FILE).await {
-                Ok(None) => Settings::default(),
-                Ok(Some(f)) if f.mode != code_store::Mode::Regular => {
-                    Settings { error: Some(format!("{FILE} must be a regular file")), ..Settings::default() }
+        let (s, keep) = self.settings_at(&r.id, head.as_ref()).await;
+        let s = Arc::new(s);
+        // A store that didn't answer isn't the head's settings: never kept, read again next time.
+        if keep {
+            self.settings_cache.lock().insert(r.id.clone(), (head, s.clone()));
+        }
+        s
+    }
+
+    /// The landing settings `roll.toml` at `head` makes: what [`Code::settings`] reads once
+    /// `head` is the default branch's (the merge queue reads a batch's tip the same way, so no
+    /// change can land settings that would hold the queue). `false`: not to be kept (the store
+    /// didn't answer).
+    pub async fn settings_at(&self, repo: &str, head: Option<&ChangesetId>) -> (Settings, bool) {
+        let Some(h) = head else { return (Settings::default(), true) };
+        let mut keep = true;
+        let mut s = match self.roll_toml_at(repo, h).await {
+            Ok(crate::ci::RollTomlAt::None) => Settings::default(),
+            Ok(crate::ci::RollTomlAt::Unreadable(why)) => Settings { error: Some(why), ..Settings::default() },
+            Ok(crate::ci::RollTomlAt::Text(text)) => match crate::settings::parse(&text) {
+                Ok(mut s) => {
+                    s.error = self.runner.read().as_ref().and_then(|r| r.validate(&text));
+                    s
                 }
-                Ok(Some(f)) => {
-                    let text = String::from_utf8_lossy(&f.data);
-                    match crate::settings::parse(&text) {
-                        Ok(mut s) => {
-                            s.error = self.runner.read().as_ref().and_then(|r| r.validate(&text));
-                            s
-                        }
-                        Err(e) => Settings { error: Some(e), ..Settings::default() },
-                    }
-                }
-                Err(e) => Settings { error: Some(format!("{FILE}: {e}")), ..Settings::default() },
+                Err(e) => Settings { error: Some(e), ..Settings::default() },
             },
+            Err(e) => {
+                keep = false;
+                Settings { error: Some(format!("{FILE} couldn't be read: {e}")), ..Settings::default() }
+            }
         };
-        let mut s = s;
         // The allow-list for credentials, from the same head (never the change's).
-        if let Some(h) = &head
-            && let Ok(Some(f)) = self.store.read_file(&r.id, h, roll_auth::credentials::ALLOW_FILE).await
+        if let Ok(Some(f)) = self.store.read_file(repo, h, roll_auth::credentials::ALLOW_FILE).await
             && f.mode == code_store::Mode::Regular
         {
             s.secrets_allow = roll_auth::credentials::Allow::parse(&String::from_utf8_lossy(&f.data));
         }
-        let s = Arc::new(s);
-        self.settings_cache.lock().insert(r.id.clone(), (head, s.clone()));
-        s
+        (s, keep)
     }
 
     /// The settings last read for a repo (defaults before the first read).
@@ -152,6 +223,12 @@ impl Code {
     /// [`mergeable`](Self::mergeable) reads them first).
     pub fn blockers(&self, r: &RepoRow, c: &Change, settings: &Settings) -> Vec<Blocker> {
         let mut out = Self::base_blockers(r, c, settings);
+        // roll couldn't run the queue's checks lately: said on each change waiting for it.
+        if r.land_policy == LandPolicy::Queue
+            && let Some(t) = self.ci_trouble(&r.id).into_iter().find(|t| t.scope == "queue")
+        {
+            out.push(Blocker::new("ci", format!("the merge queue is {}", t.said())));
+        }
         out.extend(self.review_blockers(r, c));
         out.extend(self.leak_blockers(r, c));
         out.extend(self.unstored_findings(r, c, settings, true));
@@ -194,12 +271,21 @@ impl Code {
             Some(e) => out.extend(rules.iter().filter_map(|rule| Self::preview_rule(c, e, rule))),
             None => out.extend(Self::preview_held(c, c.preview_hold.as_ref().and_then(|h| h.last.as_ref()), &rules)),
         }
+        // What a batch must pass comes from the default branch's roll.toml: while it can't be
+        // read, the queue holds rather than test against defaults (an admin's bypass lands the fix).
+        if r.land_policy == LandPolicy::Queue
+            && let Some(e) = &settings.error
+        {
+            out.push(Blocker::new("settings", format!("the merge queue holds: {FILE} on the default branch can't be used ({e}); an admin can bypass the queue to land a fix")));
+        }
         if r.land_policy == LandPolicy::Queue {
             let pending: Vec<String> = settings
                 .change_checks(&r.required_checks)
                 .into_iter()
-                .filter_map(|name| match c.checks.iter().find(|k| k.name == name) {
-                    Some(k) if matches!(k.status, CheckStatus::Success | CheckStatus::Skipped) => None,
+                .filter_map(|name| match c.check(&name) {
+                    // A skip counts only because the paths it reads are untouched; a check left to
+                    // the queue hasn't passed anything yet.
+                    Some(k) if k.satisfied() => None,
                     Some(k) => Some(format!("{name} ({})", k.status.as_str())),
                     None => Some(format!("{name} (not run)")),
                 })
@@ -355,7 +441,11 @@ impl Code {
             ChangeState::Closed => return Err(Error::Conflict(format!("change {} is closed", c.number))),
             _ => {}
         }
-        if let Err(blockers) = self.mergeable(r, c).await {
+        // What holds the whole queue (its settings, roll's own trouble) doesn't keep a change out
+        // of line: it waits there with the rest.
+        if let Err(blockers) = self.mergeable(r, c).await
+            && blockers.iter().any(|b| !queue_wide(&b.kind))
+        {
             return Err(Error::Blocked(blockers));
         }
         let e = self.db.enqueue(&new_id("qe"), &r.id, &c.id, lane, by)?;
@@ -488,10 +578,12 @@ impl Code {
         let recent = self.db.finished_entries(&r.id, RECENT)?.iter().map(|e| entry(e, None)).collect::<Result<Vec<_>>>()?;
         let (landed_1h, avg_wait_s) = self.db.queue_throughput(&r.id)?;
         let max = settings.queue.batch_size;
+        let trouble = self.ci_trouble(&r.id).into_iter().find(|t| t.scope == "queue");
         let state = match (&batch, q.paused) {
             (Some(b), _) => b.state,
             (None, true) => "paused",
-            (None, false) => "idle",
+            (None, false) if settings.error.is_some() => "held",
+            (None, false) => trouble.as_ref().map_or("idle", |t| t.state),
         };
         // A batch with a fork's change in it ran its code: what its checks said is its author's too
         // (MCP's lockdown).
@@ -525,6 +617,7 @@ impl Code {
                 "error": settings.error,
             },
             "last_green": q.last_green,
+            "trouble": trouble.map(|t| t.view()),
         }))
     }
 
@@ -533,12 +626,16 @@ impl Code {
         let paused = self.db.repo_queue(&r.id).map(|q| q.paused).unwrap_or(false);
         let depth = self.db.active_entries(&r.id).map(|a| a.len()).unwrap_or(0);
         let batch = self.queues.workers.lock().get(&r.id).and_then(|w| w.view.lock().clone());
+        let held = self.settings_cached(&r.id).error.is_some();
+        let trouble = self.ci_trouble(&r.id).into_iter().find(|t| t.scope == "queue");
         let state = match (&batch, paused) {
             (Some(b), _) => b.state,
             (None, true) => "paused",
-            (None, false) => "idle",
+            (None, false) if held => "held",
+            (None, false) => trouble.as_ref().map_or("idle", |t| t.state),
         };
-        self.emit(&r.id, "queue", json!({ "state": state, "paused": paused, "depth": depth, "batch": batch }));
+        let trouble = trouble.map(|t| t.said());
+        self.emit(&r.id, "queue", json!({ "state": state, "paused": paused, "depth": depth, "batch": batch, "trouble": trouble }));
     }
 
     // ── workers ──
@@ -572,6 +669,7 @@ impl Code {
         {
             t.abort();
         }
+        self.set_ci_trouble(repo_id, "queue", None);
     }
 
     fn recover_queue(&self, repo_id: &str) -> Result<()> {
@@ -651,6 +749,7 @@ impl Code {
                 let mut workers = self.queues.workers.lock();
                 if workers.get(&repo_id).is_some_and(|x| Arc::ptr_eq(x, &w)) {
                     workers.remove(&repo_id);
+                    self.set_ci_trouble(&repo_id, "queue", None);
                 }
                 return;
             };
@@ -686,6 +785,7 @@ impl Code {
                     let idle = self.db.waiting_entries(&repo_id, 1).map(|e| e.is_empty()).unwrap_or(false);
                     if idle && workers.get(&repo_id).is_some_and(|x| Arc::ptr_eq(x, &w)) {
                         workers.remove(&repo_id);
+                        self.set_ci_trouble(&repo_id, "queue", None);
                         return;
                     }
                 }
@@ -703,12 +803,33 @@ impl Code {
         if q.paused {
             return Ok(false);
         }
+        // Before the settings are read: a landing after this point wakes a held queue.
+        let mut landed = self.store.subscribe(repo_id);
         let settings = self.settings(&r).await;
         let max = settings.queue.batch_size;
         let size = q.batch_size.unwrap_or(max).clamp(1, max);
         let waiting = self.db.waiting_entries(repo_id, size)?;
         if waiting.is_empty() {
+            // Nothing waits (the batch roll couldn't test was dequeued): nothing is in trouble.
+            self.trouble_over(&r);
             return Ok(false);
+        }
+        // The default branch's roll.toml can't be used: nothing is tested or landed against
+        // defaults. Waiting changes stay (their blocker says why); the worker waits to be woken
+        // (a landing on the default branch wakes it) and says so on entering and leaving.
+        if settings.error.is_some() {
+            if !w.held.swap(true, Ordering::SeqCst) {
+                self.emit_queue(&r);
+            }
+            tokio::select! {
+                _ = w.notify.notified() => {}
+                _ = landed.recv() => {}
+                _ = tokio::time::sleep(IDLE) => {}
+            }
+            return Ok(true);
+        }
+        if w.held.swap(false, Ordering::SeqCst) {
+            self.emit_queue(&r);
         }
         w.dirty.store(false, Ordering::SeqCst);
         let head = self.head(&r)?;
@@ -721,7 +842,9 @@ impl Code {
                 continue;
             };
             let c = self.change_view(c)?;
-            if let Err(blockers) = self.mergeable(&r, &c).await {
+            if let Err(blockers) = self.mergeable(&r, &c).await
+                && blockers.iter().any(|b| !queue_wide(&b.kind))
+            {
                 let why = blockers.iter().map(|b| b.message.as_str()).collect::<Vec<_>>().join("; ");
                 self.eject(&r, &e, &c, &format!("can't land: {why}"), None)?;
                 continue;
@@ -781,16 +904,83 @@ impl Code {
         }
         self.emit_queue(&r);
 
-        // A prefix of the batch is the repo's own only when every change in it is.
+        // A tree holding a fork's change (approved to run) is tested alone, sharing nothing, and
+        // neither reads nor keeps passes or history; a bisect's prefix without it is the repo's own.
         let trusted = |upto: usize| members[..upto].iter().all(|m| m.change.trusted && !m.change.outside);
-        let result = self.test_at(&r, &settings, &tip, trusted(members.len()), None, Some(w)).await?;
+        // A check a member deferred to the queue that this batch's tip no longer declares (a
+        // batch-mate removed it) is run for that member now, on its own head: the queue still
+        // tests what it was promised, and the member answers for its own result.
+        let tip_declared = self.declared_checks(&r.id, &tip).await?;
+        let removals = self.removed_by(&r, head, &members, &BTreeSet::new()).await?;
+        let mut paid = BTreeSet::new();
+        for (i, m) in members.iter().enumerate() {
+            let owed: BTreeSet<String> = self
+                .db
+                .checks(&m.change.id)?
+                .into_iter()
+                .filter(|k| k.decision.as_ref().is_some_and(|d| d.kind == crate::model::DecisionKind::Deferred))
+                .map(|k| k.name)
+                .filter(|n| tip_declared.as_ref().is_some_and(|d| !d.contains(n)))
+                .collect();
+            if owed.is_empty() {
+                continue;
+            }
+            // What was deferred is a change-stage run of the change's own head (its class
+            // `change`: a landing never takes a pass from it), shown in the batch while it runs.
+            let cs = self.store.resolve_or_404(repo_id, &m.change.head)?;
+            let own = Under { stage: Stage::Change, base: None, trusted: m.change.trusted && !m.change.outside, removed: None, probe: false };
+            let res = self.test_at(&r, &settings, &cs, Some(&owed), Some(w), own).await?;
+            let failed = res.failed();
+            // Only a run answers for the change: an owed check roll couldn't run, that timed out
+            // or whose plan failed is retried like any check roll couldn't run, never ejected.
+            if let Some(k) = res.checks.iter().find(|k| k.errored()).or_else(|| res.checks.iter().find(|k| failed.contains(&k.name) && !k.ran())) {
+                return self.couldnt_run(&r, head, &members, w, k, &res.checks).await;
+            }
+            if !failed.is_empty() {
+                let names = failed.iter().cloned().collect::<Vec<_>>().join(", ");
+                let output: String = res.checks.iter().filter(|k| failed.contains(&k.name)).filter_map(|k| k.summary.as_deref().map(|s| format!("{}:\n{s}", k.name))).collect::<Vec<_>>().join("\n\n");
+                let by: BTreeSet<String> = failed.iter().filter_map(|n| removals.get(n)).map(|rm| format!("#{}", rm.by)).collect();
+                let by = if by.is_empty() { "the batch".to_string() } else { format!("change {}", by.into_iter().collect::<Vec<_>>().join(", ")) };
+                let why = format!("failed the checks it deferred to the merge queue ({names}), run on its own head because {by} removed them from {FILE}");
+                self.eject_with(&r, &m.entry, &m.change, &why, Some(&output).filter(|o| !o.is_empty()).map(|o| o.as_str()), None)?;
+                self.trouble_over(&r);
+                for (j, other) in members.iter().enumerate() {
+                    if j != i {
+                        self.db.set_entry(&other.entry.id, EntryState::Waiting, None, None)?;
+                    }
+                }
+                *w.view.lock() = None;
+                self.emit_queue(&r);
+                return Ok(true);
+            }
+            paid.extend(owed);
+        }
+        // Checks the default branch requires that this batch removes from roll.toml itself.
+        let removed = self.removed_by(&r, head, &members, &paid).await?;
+        let under = Under { stage: Stage::Queue, base: head, trusted: trusted(members.len()), removed: Some(&removed), probe: false };
+        let result = self.test_at(&r, &settings, &tip, None, Some(w), under).await?;
         if self.restart_if_dirty(&r, &members, w)? {
             return Ok(true);
         }
-        let regressions = self.regressions(&r, &settings, head.as_ref(), &result).await?;
+        // roll couldn't run a check (its runner, not the change): no one is blamed. The batch
+        // goes back in line and is tried again a little later.
+        if let Some(k) = result.checks.iter().find(|k| k.errored()) {
+            return self.couldnt_run(&r, head, &members, w, k, &result.checks).await;
+        }
+        // The base's answers, for this batch only: its tip and its bisecting steps ask the base
+        // the same thing within moments; a batch tried again later asks again.
+        let mut answers: BTreeMap<String, bool> = BTreeMap::new();
+        let regressions = match self.regressions(&r, &settings, head.as_ref(), &result, &mut answers).await? {
+            Judged::Against(failed) => failed,
+            Judged::BaseCouldntRun(k) => return self.couldnt_run(&r, head, &members, w, &k, std::slice::from_ref(&*k)).await,
+        };
         if regressions.is_empty() {
-            if self.land_members(&r, head, &members, &batch_id, w).await? {
+            // Green only when nothing was excused, the result is whole, and every check is known
+            // to pass on this tree.
+            let green = self.green(&r, head.as_ref(), &result)?;
+            if self.land_members(&r, head, &members, &batch_id, w, green).await? {
                 self.db.set_batch_size(repo_id, (size * 2).min(max))?;
+                self.trouble_over(&r);
             }
             *w.view.lock() = None;
             self.emit_queue(&r);
@@ -807,6 +997,7 @@ impl Code {
         }
         self.emit_queue(&r);
         let (mut lo, mut hi) = (0usize, members.len());
+        let mut lo_green = false;
         let mut failure = result;
         while hi - lo > 1 {
             let mid = (lo + hi) / 2;
@@ -815,19 +1006,28 @@ impl Code {
                 v.tip = Some(cs_id(&members[mid - 1].tip));
             }
             self.emit_queue(&r);
-            let result = self.test_at(&r, &settings, &members[mid - 1].tip, trusted(mid), None, Some(w)).await?;
+            let removed = self.removed_by(&r, head, &members[..mid], &paid).await?;
+            let result = self.test_at(&r, &settings, &members[mid - 1].tip, None, Some(w), Under { trusted: trusted(mid), removed: Some(&removed), ..under }).await?;
+            if let Some(k) = result.checks.iter().find(|k| k.errored()) {
+                return self.couldnt_run(&r, head, &members, w, k, &result.checks).await;
+            }
             if self.restart_if_dirty(&r, &members, w)? {
                 return Ok(true);
             }
-            if self.regressions(&r, &settings, head.as_ref(), &result).await?.is_empty() {
+            let against = match self.regressions(&r, &settings, head.as_ref(), &result, &mut answers).await? {
+                Judged::Against(failed) => failed,
+                Judged::BaseCouldntRun(k) => return self.couldnt_run(&r, head, &members, w, &k, std::slice::from_ref(&*k)).await,
+            };
+            if against.is_empty() {
                 lo = mid;
+                lo_green = self.green(&r, head.as_ref(), &result)?;
             } else {
                 hi = mid;
                 failure = result;
             }
         }
         // The changes before the culprit were tested together (prefix `lo` passed).
-        if lo > 0 && !self.land_members(&r, head, &members[..lo], &batch_id, w).await? {
+        if lo > 0 && !self.land_members(&r, head, &members[..lo], &batch_id, w, lo_green).await? {
             // The branch moved: everything is rebuilt and tested again.
             for m in &members {
                 self.db.set_entry(&m.entry.id, EntryState::Waiting, None, None)?;
@@ -837,7 +1037,10 @@ impl Code {
             return Ok(true);
         }
         let culprit = &members[hi - 1];
-        let failed = self.regressions(&r, &settings, head.as_ref(), &failure).await?;
+        let failed = match self.regressions(&r, &settings, head.as_ref(), &failure, &mut answers).await? {
+            Judged::Against(failed) => failed,
+            Judged::BaseCouldntRun(k) => return self.couldnt_run(&r, head, &members, w, &k, std::slice::from_ref(&*k)).await,
+        };
         let why = format!("failed the queue's checks: {}", failed.iter().cloned().collect::<Vec<_>>().join(", "));
         let mut output = String::new();
         for k in failure.checks.iter().filter(|k| failed.contains(&k.name)) {
@@ -854,10 +1057,116 @@ impl Code {
             self.db.set_entry(&m.entry.id, EntryState::Waiting, None, None)?;
         }
         self.db.set_batch_size(repo_id, (size / 2).max(1))?;
+        self.trouble_over(&r);
         info!(repo = %r.full_name(), change = culprit.change.number, "merge queue ejected a change that failed checks");
         *w.view.lock() = None;
         self.emit_queue(&r);
         Ok(true)
+    }
+
+    /// roll couldn't run `k` (its runner, not the change): nobody is blamed or landed. The
+    /// batch goes back in line; the queue says so (state, event, a blocker on each waiting change)
+    /// and tries again, `[ci_retry]` attempts apart and doubling. Past the bound a batch of more
+    /// than one is halved and tried again (a tree-specific failure the runner took for roll's ends
+    /// up alone, naming its change, and the changes before it land). A change alone past the
+    /// bound is compared with the batch's base: when the same check runs there, what roll can't
+    /// run is the change's (a registry host it misspelled fails like an outage) and it's ejected
+    /// saying so; when it can't run on the base either, the queue is `stalled`, probing until a
+    /// run works. A wake-up doesn't cut the wait short: only time does.
+    async fn couldnt_run(&self, r: &RepoRow, base: Option<ChangesetId>, members: &[Member], w: &Worker, k: &Check, all: &[Check]) -> anyhow::Result<bool> {
+        // The default branch's (cached): what the base and the change are run with.
+        let settings = self.settings(r).await;
+        let settings: &Settings = &settings;
+        for m in members {
+            self.db.set_entry(&m.entry.id, EntryState::Waiting, None, None)?;
+        }
+        *w.view.lock() = None;
+        let retry = self.config.ci_retry;
+        let changes: Vec<u64> = members.iter().map(|m| m.change.number).collect();
+        // The count belongs to the change at the front of the line and the check: changes
+        // queued or dequeued behind it don't start it again (a halved batch keeps its front, and
+        // starts at 1 below), a new front or another check does. It only says when to compare: a
+        // change is ejected only by fresh runs, of the base and then of that change alone.
+        let before = self.ci_trouble(&r.id).into_iter().find(|t| t.scope == "queue" && t.check == k.name && t.changes.first() == changes.first());
+        let since = before.as_ref().map_or(now(), |t| t.since);
+        let mut attempt = before.as_ref().map_or(1, |t| t.attempt + 1);
+        if let ([m], Some(base)) = (members, base)
+            && attempt > retry.attempts
+        {
+            let why: String = k.summary.as_deref().unwrap_or("").chars().take(1500).collect();
+            let eject = |message: String| -> anyhow::Result<bool> {
+                self.eject_with(r, &m.entry, &m.change, &message, Some(&why).filter(|w| !w.is_empty()).map(|w| w.as_str()), None)?;
+                info!(repo = %r.full_name(), change = m.change.number, check = %k.name, "merge queue: {message}");
+                self.trouble_over(r);
+                Ok(true)
+            };
+            let declared = self.declared_checks(&r.id, &base).await?.unwrap_or_default();
+            let errored: BTreeSet<&str> = all.iter().filter(|c| c.errored()).map(|c| c.name.as_str()).chain([k.name.as_str()]).collect();
+            if errored.iter().all(|n| !declared.contains(*n)) {
+                // Only checks the default branch doesn't declare couldn't run: they can't be
+                // compared with it, so making them runnable is the change's to do (as `blame`
+                // holds for `Spec`), but only while roll demonstrably runs checks: one of the
+                // base's own, afresh, now. Otherwise it's an outage, and the queue stalls.
+                if let Some(own) = declared.iter().next()
+                    && self.runs_on(r, settings, &base, own, Stage::Main, true).await? == RunsNow::Runs
+                {
+                    let names = errored.iter().copied().collect::<Vec<_>>().join(", ");
+                    return eject(format!("roll couldn't run {names}, which this change adds; it can't be compared with {}, which doesn't declare it, while {own} runs there", r.default_branch));
+                }
+            } else if self.runs_on(r, settings, &base, &k.name, Stage::Main, true).await? == RunsNow::Runs {
+                // Both fresh, in this order: the check runs on the base, and then still can't
+                // run on the change. A partial outage that ended meanwhile ejects nobody: the
+                // change goes back in line. Nor does roll failing to ask (its runner couldn't
+                // plan, the timeout): that is one more failure of roll's own, waited out below
+                // like the others, never tried again at once (each try runs the base afresh).
+                let trusted = m.change.trusted && !m.change.outside;
+                match self.runs_on(r, settings, &m.tip, &k.name, Stage::Queue, trusted).await? {
+                    RunsNow::Not => return eject(format!("roll couldn't run {} on this change, while it runs on {}", k.name, r.default_branch)),
+                    RunsNow::Runs => {
+                        info!(repo = %r.full_name(), change = m.change.number, check = %k.name, "merge queue: the check runs again; the change goes back in line");
+                        return Ok(true);
+                    }
+                    RunsNow::Unknown => {}
+                }
+            }
+        }
+        let mut why: String = k.summary.as_deref().unwrap_or("").chars().take(300).collect();
+        if attempt > retry.attempts && members.len() > 1 {
+            let half = (members.len() / 2).max(1);
+            self.db.set_batch_size(&r.id, half)?;
+            attempt = 1;
+            why = format!("{why}; trying the batch of {} in halves of {half} to find the change it's about", members.len());
+        }
+        let state = if attempt <= retry.attempts { "retrying" } else { "stalled" };
+        let t = crate::ci::Trouble { scope: "queue", state, check: k.name.clone(), attempt: attempt.min(retry.attempts), of: retry.attempts, why, since, changes };
+        warn!(repo = %r.full_name(), "{}", t.said());
+        self.set_ci_trouble(&r.id, "queue", Some(t));
+        self.emit_queue(r);
+        tokio::time::sleep(retry.wait(attempt)).await;
+        Ok(true)
+    }
+
+    /// Whether `check` runs on `cs` now, run there afresh (an earlier pass, a skip or a reuse
+    /// proves nothing about now): it ran to an end, passing or failing; it didn't (roll's runner
+    /// couldn't run it, or its table makes it impossible); or roll couldn't even ask (no runner,
+    /// the runner failed to plan, the queue's timeout).
+    async fn runs_on(&self, r: &RepoRow, settings: &Settings, cs: &ChangesetId, check: &str, stage: Stage, trusted: bool) -> anyhow::Result<RunsNow> {
+        let Some(runner) = self.runner.read().clone() else { return Ok(RunsNow::Unknown) };
+        let only: BTreeSet<String> = [check.to_string()].into();
+        let job = Job { repo: r, settings, stage, cs: *cs, trusted, change: None, base: None, only: Some(&only), probe: true };
+        let timeout = Duration::from_secs(settings.queue.timeout_s);
+        let Ok(Ok(checks)) = tokio::time::timeout(timeout, self.ci_check(&job, &*runner, &|| true, &|_| {})).await else { return Ok(RunsNow::Unknown) };
+        Ok(if checks.iter().any(|k| k.name == check && k.ran() && !k.decision.as_ref().is_some_and(|d| d.unrunnable)) { RunsNow::Runs } else { RunsNow::Not })
+    }
+
+    /// A batch ended (it landed, a change was ejected, or nothing waits any more): whatever roll
+    /// couldn't run for it is over. A tip that merely ran isn't the end: its bisect may still be
+    /// roll's to retry.
+    fn trouble_over(&self, r: &RepoRow) {
+        if self.ci_trouble(&r.id).iter().any(|t| t.scope == "queue") {
+            self.set_ci_trouble(&r.id, "queue", None);
+            self.emit_queue(r);
+        }
     }
 
     /// The batch went stale while it tested: its changes go back in line, untouched.
@@ -875,7 +1184,7 @@ impl Code {
 
     /// Land `members` (a tested prefix of the chain) with one compare-and-swap from `head`.
     /// `false` if the default branch moved meanwhile: they go back in line to be rebuilt.
-    async fn land_members(&self, r: &RepoRow, head: Option<ChangesetId>, members: &[Member], batch: &str, w: &Worker) -> anyhow::Result<bool> {
+    async fn land_members(&self, r: &RepoRow, head: Option<ChangesetId>, members: &[Member], batch: &str, w: &Worker, green: bool) -> anyhow::Result<bool> {
         let tip = members.last().map(|m| m.tip).expect("non-empty");
         let settings = self.settings(r).await;
         // Each one must still be queued, at the head that was tested, and still mergeable (a
@@ -920,7 +1229,10 @@ impl Code {
                 self.mark_landed_as(&c, &tip)?;
             }
         }
-        self.db.set_last_green(&r.id, &cs_id(&tip))?;
+        // The tip is green only when its result was whole and nothing in it was excused.
+        if green {
+            self.db.set_last_green(&r.id, &cs_id(&tip))?;
+        }
         self.db.touch_repo(&r.id)?;
         Ok(true)
     }
@@ -957,59 +1269,34 @@ impl Code {
 
     // ── testing trees ──
 
-    /// Run checks on `cs` at the landing stage: the queue's required checks (or, with `only`,
-    /// just those). `trusted`: everything in it is the repo's own (a tree holding a fork's change
-    /// isn't). Without a runner (or a `roll.toml` and an explicit list) there's nothing to run: a
-    /// pass.
+    /// Run checks on `cs`, where a landing is decided: the queue's required checks (or, with
+    /// `only`, just those), as roll CI decides them ([`Code::ci_check`]: a check whose paths
+    /// didn't change is skipped, a pass on the same inputs stands). `under.trusted`: everything
+    /// in it is the repo's own (a tree holding a fork's change isn't). Without a runner (or a
+    /// `roll.toml` and an explicit list) there's nothing to run: a pass.
     pub async fn test_at(
         &self,
         r: &RepoRow,
         settings: &Settings,
         cs: &ChangesetId,
-        trusted: bool,
         only: Option<&BTreeSet<String>>,
         progress: Option<&Worker>,
+        under: Under<'_>,
     ) -> anyhow::Result<TestResult> {
-        let Some(runner) = self.runner.read().clone() else { return Ok(TestResult::default()) };
-        let required: Option<BTreeSet<String>> = match only {
+        let Some(runner) = self.runner.read().clone() else {
+            // Nothing to run, but no change lands settings that would hold the queue.
+            let checks: Vec<Check> = self.tip_settings_guard(r, cs, under).await.into_iter().collect();
+            let incomplete = checks.iter().any(Check::errored);
+            return Ok(TestResult { checks, incomplete });
+        };
+        // What runs: `only`, `[queue] checks`, or every check the tree declares. What must pass:
+        // the same, but from the default branch: without `[queue] checks`, every check it
+        // declares (a batch can't drop a check it's held to by leaving it out of its roll.toml).
+        let run_only: Option<BTreeSet<String>> = match only {
             Some(only) => Some(only.clone()),
             None => settings.queue.checks.as_ref().map(|c| c.iter().cloned().collect()),
         };
-        // Most trees have no roll.toml: nothing to plan.
-        if self.store.entry(&r.id, cs, FILE)?.is_none() && required.as_ref().is_none_or(|r| r.is_empty()) {
-            return Ok(TestResult::default());
-        }
-        let tree = crate::Tree { code: self, repo: &r.id, cs: *cs, stage: crate::Stage::Landing, trusted };
-        self.run_planned(r, settings, &tree, required.as_ref(), progress, &*runner).await
-    }
-
-    async fn run_planned(
-        &self,
-        r: &RepoRow,
-        settings: &Settings,
-        tree: &crate::Tree<'_>,
-        required: Option<&BTreeSet<String>>,
-        progress: Option<&Worker>,
-        runner: &dyn crate::Runner,
-    ) -> anyhow::Result<TestResult> {
-        let plan = runner.plan(r, tree).await?;
-        // A broken roll.toml shows up as an already failed check: it always counts.
-        let mut checks: Vec<Check> =
-            plan.into_iter().filter(|k| k.status != CheckStatus::Queued || required.is_none_or(|r| r.contains(&k.name))).collect();
-        if let Some(required) = required {
-            let missing: Vec<String> = required.iter().filter(|n| !checks.iter().any(|k| &k.name == *n)).cloned().collect();
-            for name in missing {
-                checks.push(Check {
-                    name,
-                    status: CheckStatus::Failure,
-                    source: "runner".into(),
-                    url: None,
-                    summary: Some(format!("required by the merge queue, but {FILE} doesn't declare it")),
-                    started_at: None,
-                    finished_at: Some(now()),
-                });
-            }
-        }
+        let required: BTreeSet<String> = run_only.clone().unwrap_or_else(|| settings.batch_checks().into_iter().collect());
         let set_view = |checks: &[Check]| {
             if let Some(w) = progress
                 && let Some(v) = w.view.lock().as_mut()
@@ -1017,67 +1304,226 @@ impl Code {
                 v.checks = checks.to_vec();
             }
         };
-        set_view(&checks);
-        let running = Arc::new(Mutex::new(checks.clone()));
-        let set_view = &set_view;
-        let runs = checks.iter().filter(|k| k.status == CheckStatus::Queued).cloned().map(|k| {
-            let running = running.clone();
-            async move {
-                let done = match runner.run(r, None, tree, &k).await {
-                    Ok(done) => done.check,
-                    Err(e) => Check { status: CheckStatus::Failure, summary: Some(format!("the runner failed: {e:#}")), ..k.clone() },
-                };
-                let mut all = running.lock();
-                if let Some(slot) = all.iter_mut().find(|x| x.name == done.name) {
-                    *slot = done;
-                }
-                set_view(&all);
-            }
-        });
-        let timeout = Duration::from_secs(settings.queue.timeout_s);
-        if tokio::time::timeout(timeout, join_all(runs)).await.is_err() {
+        let running: Mutex<Vec<Check>> = Mutex::new(Vec::new());
+        let report = |k: &Check| {
             let mut all = running.lock();
-            for k in all.iter_mut().filter(|k| !k.status.finished()) {
-                k.status = CheckStatus::Failure;
-                k.summary = Some(format!("the merge queue's timeout ({}s) ran out", settings.queue.timeout_s));
-                k.finished_at = Some(now());
+            match all.iter_mut().find(|x| x.name == k.name) {
+                Some(slot) => *slot = k.clone(),
+                None => all.push(k.clone()),
+            }
+            set_view(&all);
+        };
+        let ran_out = format!("the merge queue's timeout ({}s) ran out", settings.queue.timeout_s);
+        let failure = |name: String, summary: String| Check {
+            name,
+            status: CheckStatus::Failure,
+            source: "runner".into(),
+            url: None,
+            summary: Some(summary),
+            started_at: None,
+            finished_at: Some(now()),
+            decision: None,
+            diagnosis: None,
+        };
+        // A required check this tree no longer declares: removed by a change in it (said so),
+        // or a failure of the batch. Shown before anything runs.
+        let declared = self.declared_checks(&r.id, cs).await?;
+        let mut absent: Vec<Check> = Vec::new();
+        if let Some(declared) = &declared {
+            for name in required.iter().filter(|n| !declared.contains(*n)) {
+                let k = match under.removed.and_then(|m| m.get(name)) {
+                    Some(Removal { credited: true, why, .. }) => {
+                        let d = crate::model::Decision { kind: crate::model::DecisionKind::Removed, reason: why.clone(), from: None, stage: None, retried: false, errored: false, unrunnable: false };
+                        Check { name: name.clone(), status: CheckStatus::Skipped, source: "runner".into(), url: None, summary: Some(why.clone()), started_at: None, finished_at: Some(now()), decision: Some(d), diagnosis: None }
+                    }
+                    Some(Removal { credited: false, why, .. }) => failure(name.clone(), format!("required by the merge queue (the default branch declares it): {why}")),
+                    None => failure(name.clone(), format!("required by the merge queue (the default branch declares it), but this tree's {FILE} doesn't")),
+                };
+                report(&k);
+                absent.push(k);
             }
         }
-        let checks = running.lock().clone();
-        Ok(TestResult { checks })
+        let job = Job { repo: r, settings, stage: under.stage, cs: *cs, trusted: under.trusted, change: None, base: under.base, only: run_only.as_ref(), probe: under.probe };
+        let timeout = Duration::from_secs(settings.queue.timeout_s);
+        let mut incomplete = false;
+        let mut checks = match tokio::time::timeout(timeout, self.ci_check(&job, &*runner, &|| true, &report)).await {
+            Ok(Ok(checks)) => checks,
+            // The runner couldn't plan at all (a plan the tree's roll.toml fails is a failed
+            // check, not this): roll's side, retried.
+            Ok(Err(e)) => vec![errored(FILE, format!("roll's runner couldn't plan this tree's checks: {e:#}"))],
+            // An empty or partial result is never a pass: what didn't finish fails, and so does
+            // a timeout that came before any check was even planned.
+            Err(_) => {
+                incomplete = true;
+                let mut all = running.lock().clone();
+                all.retain(|k| !absent.iter().any(|a| a.name == k.name));
+                for k in all.iter_mut().filter(|k| !k.status.finished()) {
+                    k.status = CheckStatus::Failure;
+                    k.summary = Some(ran_out.clone());
+                    k.finished_at = Some(now());
+                    // It never finished: not a run (`ran()` false by construction).
+                    k.decision = None;
+                }
+                // Required checks it never got to fail with the timeout, not as undeclared.
+                let unrun: Vec<String> = required.iter().filter(|n| !all.iter().any(|k| &k.name == *n) && !absent.iter().any(|a| &a.name == *n)).cloned().collect();
+                for name in unrun {
+                    all.push(failure(name, format!("{ran_out} before it ran")));
+                }
+                if !all.iter().any(|k| k.status == CheckStatus::Failure) {
+                    all.push(failure("timeout".into(), format!("{ran_out} before its checks finished")));
+                }
+                all
+            }
+        };
+        checks.extend(absent);
+        let missing: Vec<String> = required.iter().filter(|n| !checks.iter().any(|k| &k.name == *n)).cloned().collect();
+        for name in missing {
+            checks.push(failure(name, format!("required by the merge queue, but {FILE} doesn't declare it")));
+        }
+        if let Some(k) = self.tip_settings_guard(r, cs, under).await
+            && !checks.iter().any(|x| x.name == FILE && x.status == CheckStatus::Failure && !k.errored())
+        {
+            checks.retain(|x| x.name != FILE);
+            checks.push(k);
+        }
+        set_view(&checks);
+        // A check roll couldn't run makes the whole result unusable: it excuses nothing and isn't
+        // kept as a baseline.
+        let incomplete = incomplete || checks.iter().any(Check::errored);
+        Ok(TestResult { checks, incomplete })
+    }
+
+    /// The tip's settings, read the way the default branch's will be once it lands, at the
+    /// queue: a failure when they'd hold the queue (no change may land that), and roll's own
+    /// (`errored`, retried) when the store didn't answer.
+    async fn tip_settings_guard(&self, r: &RepoRow, cs: &ChangesetId, under: Under<'_>) -> Option<Check> {
+        if under.stage != Stage::Queue {
+            return None;
+        }
+        let (at_tip, keep) = self.settings_at(&r.id, Some(cs)).await;
+        let e = at_tip.error?;
+        Some(if keep {
+            Check { decision: None, ..errored(FILE, format!("this tree's {FILE} would hold the merge queue once it lands: {e}")) }
+        } else {
+            errored(FILE, format!("couldn't read this tree's {FILE} (the store didn't answer): {e}"))
+        })
+    }
+
+    /// Whether a batch's tip (built on `base`) may be recorded as the default branch's last green
+    /// head: its result is whole, nothing failed, and every check passed on evidence about this
+    /// tree (it ran, or a pass on the same inputs, or the tested-tree rule), or was skipped for
+    /// unchanged paths on a base that is itself the recorded green (a skip only says the tip
+    /// behaves like its base). A check a batch removed is the tip's own table's business. Not
+    /// green, the batch still lands: `last_green` just doesn't move.
+    fn green(&self, r: &RepoRow, base: Option<&ChangesetId>, result: &TestResult) -> Result<bool> {
+        if result.incomplete || !result.failed().is_empty() {
+            return Ok(false);
+        }
+        let path_skip = |k: &Check| k.status == CheckStatus::Skipped && k.decision.as_ref().is_some_and(|d| d.kind == crate::model::DecisionKind::Skipped);
+        if !result.checks.iter().any(path_skip) {
+            return Ok(true);
+        }
+        let last = self.db.repo_queue(&r.id)?.last_green;
+        Ok(base.is_some_and(|b| last.as_deref() == Some(cs_id(b).as_str())))
     }
 
     /// Checks that fail in `result` but pass on `base` (the head a batch is built on): only
-    /// those count against the batch. The base is tested only when needed, once per head.
-    async fn regressions(
-        &self,
-        r: &RepoRow,
-        settings: &Settings,
-        base: Option<&ChangesetId>,
-        result: &TestResult,
-    ) -> anyhow::Result<BTreeSet<String>> {
+    /// those count against the batch. Only checks the tip failed are asked of the base, each
+    /// once per batch (`known`: the batch's own answers, its tip's and its bisecting steps';
+    /// never kept past it). A failure on the tip is excused only by the same check having run and
+    /// failed on the base; a base that couldn't answer (roll couldn't run the check there, or
+    /// the run didn't finish) decides nothing, and the batch is retried as roll's.
+    async fn regressions(&self, r: &RepoRow, settings: &Settings, base: Option<&ChangesetId>, result: &TestResult, known: &mut BTreeMap<String, bool>) -> anyhow::Result<Judged> {
         let failed = result.failed();
-        if failed.is_empty() {
-            return Ok(failed);
+        // A tip that didn't finish is excused nothing.
+        if failed.is_empty() || result.incomplete {
+            return Ok(Judged::Against(failed));
         }
-        let Some(base) = base else { return Ok(failed) };
-        if self.db.repo_queue(&r.id)?.last_green.as_deref() == Some(cs_id(base).as_str()) {
-            return Ok(failed);
-        }
-        let key = (r.id.clone(), *base);
-        let base_failed = match self.baselines.get(&key) {
-            Some(b) => b,
-            None => {
-                // The default branch's head: landed, so the repo's own.
-                let b = Arc::new(self.test_at(r, settings, base, true, Some(&failed), None).await?.failed());
-                if b.is_empty() {
-                    self.db.set_last_green(&r.id, &cs_id(base))?;
-                }
-                self.baselines.put(key, b.clone());
-                b
+        // Even a recorded green base is asked: a check can start failing everywhere since (a
+        // mutable image tag moved), and only a run now says so.
+        let Some(base) = base else { return Ok(Judged::Against(failed)) };
+        let ask: BTreeSet<String> = failed.iter().filter(|n| !known.contains_key(*n)).cloned().collect();
+        if !ask.is_empty() {
+            // Never green from here: a run of only the tip's failed checks isn't the base's
+            // required checks.
+            let b = self.test_at(r, settings, base, Some(&ask), None, Under::base_now()).await?;
+            if let Some(k) = b.checks.iter().find(|k| k.errored()) {
+                return Ok(Judged::BaseCouldntRun(Box::new(k.clone())));
             }
+            if b.incomplete {
+                let k = b.checks.iter().find(|k| k.status == CheckStatus::Failure && !k.ran()).cloned();
+                return Ok(Judged::BaseCouldntRun(Box::new(k.unwrap_or_else(|| errored("timeout", "the base's run didn't finish".into())))));
+            }
+            // A synthetic failure on the base (a check it doesn't declare, a plan that failed)
+            // says nothing of the check: it excuses nothing.
+            for n in ask {
+                let ran_failed = b.checks.iter().any(|k| k.name == n && k.status == CheckStatus::Failure && k.ran());
+                known.insert(n, ran_failed);
+            }
+        }
+        let excused = |n: &String| known.get(n) == Some(&true) && result.checks.iter().any(|k| &k.name == n && k.status == CheckStatus::Failure && k.ran());
+        Ok(Judged::Against(failed.into_iter().filter(|n| !excused(n)).collect()))
+    }
+
+    /// The `[checks.*]` names of `cs`'s `roll.toml`: none without one, `None` when it can't be read.
+    async fn declared_checks(&self, repo: &str, cs: &ChangesetId) -> anyhow::Result<Option<BTreeSet<String>>> {
+        Ok(match self.roll_toml_at(repo, cs).await? {
+            crate::ci::RollTomlAt::None => Some(BTreeSet::new()),
+            crate::ci::RollTomlAt::Text(t) => t.parse::<toml::Table>().ok().map(|t| t.get("checks").and_then(|c| c.as_table()).map(|c| c.keys().cloned().collect()).unwrap_or_default()),
+            crate::ci::RollTomlAt::Unreadable(_) => None,
+        })
+    }
+
+    /// The checks the default branch requires that `members` (a batch, or a prefix of one, in
+    /// landing order) remove from `roll.toml`, each with the change that did. The tip may lack a
+    /// removal that's `credited`: by a trusted change, of a check no member still owes (deferred
+    /// from its head to the queue and not yet run for it: `paid` ones were).
+    async fn removed_by(&self, r: &RepoRow, base: Option<ChangesetId>, members: &[Member], paid: &BTreeSet<String>) -> anyhow::Result<BTreeMap<String, Removal>> {
+        // Checks the owner named (the repo's required checks, the default branch's
+        // `[queue] checks`) are delisted first, in a change or setting of their own.
+        let settings = self.settings(r).await;
+        let listed = |n: &str| r.required_checks.iter().any(|x| x == n) || settings.queue.checks.as_ref().is_some_and(|c| c.iter().any(|x| x == n));
+        let mut prev = match base {
+            Some(b) => self.declared_checks(&r.id, &b).await?.unwrap_or_default(),
+            None => BTreeSet::new(),
         };
-        Ok(failed.difference(&base_failed).cloned().collect())
+        let mut owed: BTreeMap<String, u64> = BTreeMap::new();
+        let mut out = BTreeMap::new();
+        // After a member whose roll.toml couldn't be read, or one from outside the repo, the table
+        // isn't one trusted changes made: nothing removed from then on is credited.
+        let mut tainted: Option<String> = None;
+        for m in members {
+            for k in self.db.checks(&m.change.id)? {
+                if k.decision.as_ref().is_some_and(|d| d.kind == crate::model::DecisionKind::Deferred) && !paid.contains(&k.name) {
+                    owed.entry(k.name).or_insert(m.change.number);
+                }
+            }
+            let Some(now) = self.declared_checks(&r.id, &m.tip).await? else {
+                tainted.get_or_insert_with(|| format!("change #{}'s {FILE} can't be read", m.change.number));
+                continue;
+            };
+            let trusted = m.change.trusted && !m.change.outside;
+            for n in prev.difference(&now) {
+                let why = match (&tainted, trusted) {
+                    _ if listed(n) => format!("change #{} removed it from {FILE}, but it's listed as required (the repo's required checks or [queue] checks): delist it first, on its own", m.change.number),
+                    (None, true) => format!("removed by change #{}: this batch's {FILE} no longer declares it", m.change.number),
+                    (None, false) => format!("change #{} removed it from {FILE}, but a change from outside the repo can't remove a check", m.change.number),
+                    (Some(t), _) => format!("change #{} removed it from {FILE}, but no removal counts after {t}", m.change.number),
+                };
+                out.entry(n.clone()).or_insert(Removal { credited: trusted && tainted.is_none() && !listed(n), why, by: m.change.number });
+            }
+            if !trusted {
+                tainted.get_or_insert_with(|| format!("change #{} from outside the repo", m.change.number));
+            }
+            prev = now;
+        }
+        for (n, by) in owed {
+            if let Some(rm) = out.get_mut(&n) {
+                rm.credited = false;
+                rm.why = format!("{}, but change #{by} still owes it (deferred from its head to the merge queue)", rm.why.split(':').next().unwrap_or(&rm.why));
+            }
+        }
+        Ok(out)
     }
 
     // ── landing policy ──
@@ -1115,6 +1561,18 @@ impl Code {
         warn!(repo = %r.full_name(), changeset = %cs_id(cs), "landed around the merge queue");
         Ok(())
     }
+}
+
+/// A check roll couldn't run (its side, never the tree's): it excuses, accuses and passes nothing.
+fn errored(name: &str, summary: String) -> Check {
+    let decision = crate::model::Decision { kind: crate::model::DecisionKind::Run, reason: summary.clone(), from: None, stage: None, retried: false, errored: true, unrunnable: false };
+    Check { name: name.into(), status: CheckStatus::Failure, source: "runner".into(), url: None, summary: Some(summary), started_at: None, finished_at: Some(now()), decision: Some(decision), diagnosis: None }
+}
+
+/// Blockers that hold the whole queue (the default branch's settings can't be used, roll
+/// couldn't run a check): they keep nothing out of the queue and eject nobody.
+fn queue_wide(kind: &str) -> bool {
+    matches!(kind, "settings" | "ci")
 }
 
 /// Whether a preview's head (roll previews names a changeset by its bare id) is the change's

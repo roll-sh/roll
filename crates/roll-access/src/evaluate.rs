@@ -1518,9 +1518,12 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         Outcome::Deny => {
             ctx.audit_decided(Some(row), Some(action), resource.clone(), "deny", None, StatusCode::FORBIDDEN, crate::decided::with_unmet(None, &unmet));
             let what = resource.as_deref().map_or_else(|| about.to_string(), |r| format!("{about} {r}"));
+            // A body that decides between reading and writing (Postgres SQL), from a grant that may
+            // read there: the fix is to send it as a read, never to widen the grant to write.
+            let reads = row.reads_with.filter(|_| action != Action::Read && lent.is_none() && asked_env.is_none() && weakest(&[Action::Read], &scope, &target).0 != Outcome::Deny);
             // Where a person can allow it: the token's page with this rule proposed (they decide;
             // nothing widens by itself). Not for a workload's token, which is fixed.
-            let widen = (ctx.grant.kind != "workload").then(|| {
+            let widen = (ctx.grant.kind != "workload" && reads.is_none()).then(|| {
                 let (id, index) = match (&lent, &target) {
                     (Some((_, id)), _) => (Some(id.clone()), None),
                     // As a rule can hold it: a tool's value no rule names exactly proposes the
@@ -1596,9 +1599,10 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
             } else {
                 None
             };
-            let mut message = match keys_only(&scope, &target, &needs, own_outcome, lent.is_some() || asked_env.is_some(), &ctx.route) {
-                Some(m) => m,
-                None => format!("this token can't {action} {what}"),
+            let mut message = match (keys_only(&scope, &target, &needs, own_outcome, lent.is_some() || asked_env.is_some(), &ctx.route), reads) {
+                (Some(m), _) => m,
+                (None, Some(r)) => format!("this token can't {action} {what}, but it may read there: send it read-only ({})", r.how),
+                (None, None) => format!("this token can't {action} {what}"),
             };
             // A rule would have allowed it within the operator's constraints: which, and how the
             // arguments missed them (never their values).
@@ -1608,6 +1612,10 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
             let mut extra = json!({ "needs": { "product": about, "action": action, "resource": resource }, "widen": widen, "request": request, "step_up": step_up });
             if !unmet.is_empty() {
                 extra["unmet"] = json!(unmet);
+            }
+            // The same request as a read, which the grant allows (or may ask for).
+            if let Some(r) = reads {
+                extra["retry_with"] = json!({ r.field: true });
             }
             return deny(StatusCode::FORBIDDEN, "forbidden", message, extra);
         }
@@ -1845,6 +1853,12 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     if let Some(id) = &row_id {
         parts.extensions.insert(roll_auth::AuditRow(id.clone()));
     }
+    // A token's request to roll's MCP server: one that is a tool call, the server takes this row
+    // (roll_auth::EnvelopeRow), so the call is one row, its tool's, not that and this one.
+    let envelope = row_id.as_ref().filter(|_| !session && ctx.method == "POST" && ctx.route == "/v1/mcp").map(|id| roll_auth::EnvelopeRow::new(id.clone()));
+    if let Some(e) = &envelope {
+        parts.extensions.insert(e.clone());
+    }
     let resp = next.run(Request::from_parts(parts, body)).await;
     let status = resp.status();
     let resp = if status.is_success() && (filter_list || redact_fields || redact_items || place.is_some()) {
@@ -1865,7 +1879,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     {
         resp.headers_mut().insert("roll-token-expiration", v);
     }
-    if !decided_before {
+    if !decided_before && !envelope.is_some_and(|e| e.taken()) {
         // A request this approval let run is "ask"; one a remembered rule allowed is "allow", with
         // the approval named all the same.
         let decision = match approved.as_ref().is_some_and(|a| a.until.is_none()) {

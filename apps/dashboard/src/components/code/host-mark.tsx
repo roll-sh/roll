@@ -24,6 +24,7 @@ export function HostIcon({ kind, className = "size-3.5" }: { kind: HostKind | st
     case "gitlab":
       return <GitMerge {...props} />;
     case "bitbucket":
+    case "bitbucket-dc":
       return <GitPullRequestArrow {...props} />;
     case "gitea":
       return <Server {...props} />;

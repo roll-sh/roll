@@ -49,18 +49,14 @@ impl PreviewAction {
     pub const HELP: &'static str = "`@roll preview redeploy` (build and deploy it again), `@roll preview reset` (its data branched again from the parents), `@roll preview wake`, `@roll preview sleep`, `@roll preview keep [hours]` (past its TTL, 24 hours unless said)";
 }
 
-/// The command in a comment, if it mentions `@roll` (not `@rollbar`, not inside code).
+/// The command in a comment, if it mentions `@roll` (not `@rollbar`, not inside code: a code
+/// block or an inline code span, as roll's own answers quote commands). What's code is what
+/// comrak parses as code, the parser roll's bodies on hosts are built with (`code_forge::body`),
+/// so the two never disagree about where code ends.
 pub fn parse(body: &str) -> Option<Command> {
-    let mut in_code = false;
-    for line in body.lines() {
+    let text = without_code(body);
+    for line in text.lines() {
         let t = line.trim();
-        if t.starts_with("```") {
-            in_code = !in_code;
-            continue;
-        }
-        if in_code {
-            continue;
-        }
         let lower = t.to_ascii_lowercase();
         let mut from = 0;
         while let Some(i) = lower[from..].find("@roll") {
@@ -75,6 +71,38 @@ pub fn parse(body: &str) -> Option<Command> {
         }
     }
     None
+}
+
+/// `body` with its code (code blocks and inline code spans, as comrak parses them) blanked out,
+/// line breaks kept.
+fn without_code(body: &str) -> String {
+    use comrak::nodes::NodeValue;
+    let text = body.replace("\r\n", "\n").replace('\r', "\n");
+    let starts: Vec<usize> = std::iter::once(0).chain(text.match_indices('\n').map(|(i, _)| i + 1)).collect();
+    let at = |line: usize, col: usize| starts.get(line.saturating_sub(1)).map(|s| s + col.saturating_sub(1));
+    let mut code: Vec<(usize, usize)> = Vec::new();
+    {
+        let arena = comrak::Arena::new();
+        let root = comrak::parse_document(&arena, &text, &comrak::Options::default());
+        for node in root.descendants() {
+            let data = node.data.borrow();
+            let p = data.sourcepos;
+            match data.value {
+                NodeValue::CodeBlock(_) => {
+                    if let (Some(a), Some(b)) = (at(p.start.line, 1), starts.get(p.end.line).copied().or(Some(text.len()))) {
+                        code.push((a, b));
+                    }
+                }
+                NodeValue::Code(_) => {
+                    if let (Some(a), Some(b)) = (at(p.start.line, p.start.column), at(p.end.line, p.end.column)) {
+                        code.push((a, b + 1));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    text.char_indices().map(|(i, c)| if c != '\n' && code.iter().any(|(a, b)| (*a..*b).contains(&i)) { ' ' } else { c }).collect()
 }
 
 fn command(rest: &str) -> Command {
@@ -145,6 +173,15 @@ mod tests {
         assert_eq!(parse("cc @rollbar"), None);
         assert_eq!(parse("me@roll.sh"), None);
         assert_eq!(parse("```\n@roll review\n```"), None);
+        // roll's own answers quote commands in code: never commands themselves.
+        assert_eq!(parse("Paused: I won't review new revisions until someone says `@roll resume`."), None);
+        assert_eq!(parse("I know these: `@roll preview redeploy` (build it again)."), None);
+        assert_eq!(parse("~~~\n@roll review\n~~~"), None);
+        assert_eq!(parse("`code` then @roll resume"), Some(Command::Resume));
+        assert_eq!(parse("an unclosed ` then @roll resume"), Some(Command::Resume));
+        // A `~~~` inside a backtick fence doesn't end it (one parser decides, comrak's).
+        assert_eq!(parse("````\n~~~\n@roll resume\n````"), None);
+        assert_eq!(parse("- a\n  ```\n  @roll resume\n  ```"), None);
         assert_eq!(parse("no mention"), None);
     }
 }

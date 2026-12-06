@@ -37,7 +37,8 @@ pub fn envelope(s: &Value, url: bool) -> Option<Value> {
         // Sent again, it asks again: the model can, nothing here lets the client.
         "approval_used" | "approval_expired" | "approval_mismatch" => "undisclosed",
         "forbidden" if s["step_up"].is_string() => "available",
-        "forbidden" if s["widen"].is_string() || s["request"].is_object() => "undisclosed",
+        // Sent again as a read (`retry_with`): the model can.
+        "forbidden" if s["widen"].is_string() || s["request"].is_object() || s["retry_with"].is_object() => "undisclosed",
         "forbidden" | "denied" | "operator_only" | "would_ask" | "unfilterable" | "rotated_secret" | "ip_not_allowed" => "unavailable",
         _ => return None,
     };
