@@ -5134,6 +5134,115 @@ read's path but its projection's open.
 
 `tools/crash-binary.py` on n11 (seed 1, 7 rounds): ok.
 
+## Sorts and aggregations over a scan, round 31: fixed-width sort keys as numbers, the rows from the scan's chunks; a scouting pass outside TPC-H (2026-12-05, agent 362)
+
+HANDOFF "Sorts and aggregations over a scan, round 31" has what it means. Lane C, a server on
+four CPUs, user instructions of the server's cgroup (G a statement unless said), one perf stat
+window a statement; every server with the bulk script's 1M rows `bulk(id int, a int, b text,
+c float8)` (`a` 100,000 values, `b` and `c` 1,000 each), `work_mem` its default 4 MB.
+
+### The scouting pass (one run each; roll plain dist of `ed3e47c5b7`, PostgreSQL 18.6, pgrust's published PGO image)
+
+Cells the standing tables don't have. `x`: roll against the better of the two.
+
+| cell | statement | roll | PostgreSQL | pgrust | x |
+|---|---|---|---|---|---|
+| join_1m | `bulk x JOIN bulk y ON x.id = y.id WHERE x.c > 1`, count and sum | 10.149 | 4.734 | 1.767 | 5.74 |
+| group_100k | `count(*), sum(c) ... GROUP BY a % 100000` (100,000 groups) | 2.958 | 1.410 | 0.604 | 4.90 |
+| wide_scan | `sum(c37), count(c50), max(c2)` over a 50-column table, 200,000 rows | 0.934 | 0.559 | 0.331 | 2.82 |
+| window | `row_number() OVER (PARTITION BY a % 1000 ORDER BY c)` | 11.135 | 4.307 | 4.628 | 2.59 |
+| sort_two | `SELECT id ... ORDER BY a % 1000, c DESC OFFSET 999999` | 7.001 | 2.755 | 3.491 (another row) | 2.54 |
+| sort_int | `SELECT a ... ORDER BY a OFFSET 999999` | 4.909 | 1.948 | 3.059 | 2.52 |
+| distinct_text | `count(DISTINCT b)` | 6.215 | 5.146 | 2.895 | 2.15 |
+| insert_1 | one-row INSERT, 5,000 transactions (instructions a transaction) | 74,361 | 57,296 | 70,911 | 1.30 |
+| index_expr | CREATE INDEX on an expression | 10.117 | 9.830 | 8.156 | 1.24 |
+| wide_in | COPY of the 50-column table in | 5.784 | 5.049 | 5.017 | 1.15 |
+| sort_text | `SELECT b ... ORDER BY b OFFSET 999999` | 4.914 | 4.713 | 6.634 | 1.04 |
+| index_two | CREATE INDEX on two columns | 3.371 | 3.396 | 3.271 | 1.03 |
+| delete_1 | one-row DELETE (a transaction) | 94,606 | 96,053 | 120,548 | 0.98 |
+| upsert_1 | INSERT ... ON CONFLICT DO UPDATE (a transaction) | 83,588 | 92,680 | 111,075 | 0.90 |
+| update_1 | one-row UPDATE (a transaction) | 93,907 | 107,469 | 122,761 | 0.87 |
+| wide_out | COPY of the 50-column table out | 1.746 | 4.110 | 2.348 | 0.74 |
+| index_text | CREATE INDEX on text | 4.408 | 8.865 | 7.189 | 0.61 |
+| group_text | `GROUP BY b` (1,000 groups) | 0.888 | 1.652 | 3.249 | 0.54 |
+| like | `count(*) ... WHERE b LIKE '%value 12%7'` | 0.464 | 1.141 | 3.442 | 0.41 |
+
+Peak anon + shmem over the whole pass: roll 456 MB, PostgreSQL 279 MB (2 GB `shared_buffers`
+mostly untouched), pgrust 483 MB; a step: roll the lowest in every cell but index_two (313 MB
+against PostgreSQL's 263 MB).
+
+### Where the int sort and the 100,000 groups spent their instructions (the base; G)
+
+| `SELECT a FROM bulk ORDER BY a OFFSET 999999` (4.91) | |
+|---|---|
+| reading the rows: `ScanNode::next` 1.42, the projection 0.34 | 1.76 |
+| the runs: `ExtSort::dump`, of it Rust's quicksort of indexes over nine-byte slices 1.09 | 1.54 |
+| the merge: `Merge::next_entry` 0.82 (`read_sized_row` 0.36, `compare_values` 0.26) | 0.93 |
+| putting rows (lengths, the packed run), frees, the rest | 0.68 |
+
+| the 100,000 groups (2.96) | |
+|---|---|
+| reading the rows: `ScanNode::next` | 1.47 |
+| `eval_here`: `a % 100000` and the arguments | 0.59 |
+| the aggregation (lookups, states, the spill's model), the outer aggregate | 0.90 |
+
+### The pair (plain dist of `037ad00386` b10, the two commits on it m21 `2b0f27a72f`; b10 m21 b10 m21 in one hold; both passes within 0.0006 G)
+
+| cell | b10 | m21 | | PostgreSQL | pgrust | x before -> after |
+|---|---|---|---|---|---|---|
+| sort_int | 4.909 | 2.463 | -49.8% | 1.948 | 3.059 | 2.52 -> 1.26 |
+| sort_two | 7.001 | 5.149 | -26.5% | 2.755 | 3.491 | 2.54 -> 1.87 |
+| sort_text | 4.914 | 3.781 | -23.1% | 4.713 | 6.634 | 1.04 -> 0.80 |
+| group_100k | 2.958 | 2.536 | -14.3% | 1.410 | 0.604 | 4.90 -> 4.20 |
+| distinct_text | 6.217 | 5.342 | -14.1% | 5.146 | 2.895 | 2.15 -> 1.85 |
+| window | 11.142 | 9.804 | -12.0% | 4.307 | 4.628 | 2.59 -> 2.28 |
+
+Results equal in every cell; the pass's peak anon + shmem 455 / 456 MB (b10), 445 / 450 MB (m21).
+
+### The first commit alone: the same statements under EXPLAIN ANALYZE (the scan serial in both builds; same hold)
+
+| statement under EXPLAIN (ANALYZE, TIMING OFF) | b10 | m21 | |
+|---|---|---|---|
+| sort_int | 6.479 | 5.212 | -19.6% (-1.27 G) |
+| sort_two | 8.384 | 7.388 | -11.9% (-1.00 G) |
+| window | 14.243 | 13.324 | -6.4% (-0.92 G) |
+| sort_text | 6.294 | 6.313 | +0.3% |
+| distinct_text | 6.807 | 6.805 | -0.0% |
+| group_100k | 3.859 | 3.857 | -0.1% |
+
+(An earlier build, n19, compared a merge's heap through one function for packed and unpacked
+keys: text sorts 6.294 -> 6.386 and 6.807 -> 6.878 here, +1.5% and +1.0%, the merge 0.92 ->
+1.04 G in the profile. `replace_top` keeps its loop over the rows' values as it was and the
+packed keys have their own.)
+
+### Where they go now (n19, the build before the merge's loop was split: 2.542 against m21's 2.463 for the int sort; G)
+
+| the int sort (2.54) | |
+|---|---|
+| reading the rows: the chunks' rows of `a` alone (`run_rows_proj` 0.44), a batch at a call | 0.65 |
+| putting rows and the runs: the packed sort 0.29 | 0.90 |
+| the merge and its output (`read_sized_row` 0.37, `Merge::pack` 0.07, `cmp_at` 0.06) | 0.95 |
+
+| the 100,000 groups (2.52) | |
+|---|---|
+| reading the rows: the chunks' rows at the table's width (`run_rows` 0.81) | 1.01 |
+| `eval_here` | 0.66 |
+| the aggregation and the outer aggregate | 0.85 |
+
+Two keys (5.19): the projection 2.24 (`project_moving` 0.95 with `eval_here` of `a % 1000`,
+the scan 0.72), putting rows and the runs 2.10 (the packed sort and PostgreSQL's quicksort for
+the ties of 1,000 key pairs of 1,000 rows each, 0.95), the merge 1.04. `count(DISTINCT b)` (5.43): the sort of
+1M strings 2.62 (reading them 0.92, from 1.66), the merge 1.08, the aggregate's feed 1.04.
+
+### TPC-H SF1 and point selects
+
+The 22 (a warm-up pass, then each query in its own window; b10 against m21): 65.836 -> 65.837 G
+(+0.00%), every result hash equal. The largest: q03 -0.26%, q10 +0.22%, q13 +0.19%, q21 -0.09%.
+
+pgbench select-only, 8 clients, scale 32, state b (both arms `l0=1,[61kB/2016],l1=5`), user
+instructions a read, b10 n19 b10 n19 (n19: the same scan-side code): 34,914, 33,740, 35,566, 34,541, with 5.1 foreign cores on
+the lane (not a precise read at that load; the two b10 runs are 1.9% apart).
+
 ## Analytic CPU, round 29: a scan's workers send a hash join's inner rows as one buffer a batch, unique integer keys mapped in one pass (2026-12-05, agent 362)
 
 HANDOFF "Analytic CPU, round 29" has what changed and why. Lane C, `~/.cache/a362/bench/pair22.sh`.

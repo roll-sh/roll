@@ -28530,6 +28530,145 @@ part's processes each run once were not measured on PostgreSQL and are not count
 by the executor's shape they would be, as a plain Hash's input is. The cases above that vary on
 PostgreSQL itself stay the engine's one count.
 
+## Sorts and aggregations over a scan, round 31: fixed-width sort keys as numbers, the rows from the scan's chunks; a scouting pass outside TPC-H (`cand/a362-18`, agent 362)
+
+`cand/a362-18`: two code commits and this section on origin's `9448fc735c`; BENCH "Sorts and
+aggregations over a scan, round 31" has the tables. The coordinator asked for the largest gap
+to pgrust or PostgreSQL outside TPC-H's query CPU. A scouting pass of 19 cells (BENCH: one run
+each, small sizes) put a `work_mem`-bounded sort first (`SELECT a FROM bulk ORDER BY a` over 1M
+rows, 4.91 G against PostgreSQL's 1.95 G and pgrust's 3.06 G) and a GROUP BY of 100,000 groups
+second (2.96 G against 1.41 G and 0.60 G). The 1M x 1M hash join (5.7x pgrust) went to agent
+360, the 50-column scan (2.8x) to agents 356 / 352.
+
+**Where the int sort's 4.91 G went** (all on the connection thread; the plan and EXPLAIN
+ANALYZE's `Sort Method: external merge  Disk: 11768kB` are PostgreSQL's): reading the rows
+1.76 G (`ScanNode::next` 1.42 G, the projection of `a` 0.34 G), the run sorts about 1.25 G
+(`fastsort::order_with`: Rust's quicksort of indexes comparing nine-byte slices through them,
+0.55 G of it in libc's memcmp), the merge 0.93 G (`read_sized_row` 0.36 G, `compare_values`
+0.26 G), putting rows and freeing them about 0.5 G.
+
+**What changed.**
+1. *Fixed-width keys sorted as numbers* (`exec/fastsort.rs`: `fixed_width`, `fixed_bits`,
+   `packing`, `pack`, `order_packed`; first commit). When every key's values are of a
+   fixed-width class (integers, floats, dates, times and timestamps, booleans) and the keys
+   take 16 bytes or fewer together, each item's keys are packed into one `u64` or `u128` that
+   orders as `encode`'s bytes do, and `(number, index)` pairs are sorted with Rust's sort. An
+   integer packs at the widest width its key's values have (two, four or eight bytes, where
+   `encode` gives every integer eight), and a key has its marker byte only when one of its
+   values is NULL: `int4, float8` is 12 bytes, 14 with NULLs; two eight-byte keys with NULLs
+   are 18 and keep the bytes' path. The tie rule is `order_with`'s: when two items with equal
+   keys differ, PostgreSQL's sort runs from the items' order (`pgsort::tuplesort`), comparing
+   the numbers. Every caller of `fastsort::order` / `order_with` gets it: a spilling sort's
+   runs, in-memory sorts, bounded sorts, window partitions.
+2. *A merge's heap compares numbers* (`exec/extsort.rs` `Merge::packed`, `fastsort::Packer`;
+   first commit). `Packer::of` takes the merge's keys when they are columns of those types
+   (each with its marker: a NULL may come in any run) of 16 bytes or fewer; the heap keeps
+   each entry's number beside it and `begin_borrowed` / `replace_top_packed` compare those. A
+   row whose value isn't of its column's class or is wider than its type ends the packing for
+   the merge (`Merge::pack`), and the rows' values are compared from there by `replace_top`'s
+   loop as it was. (Keys that don't pack, text: that loop from the start. A first version
+   compared through one function for both and cost a text sort's merge 0.12 G in 1.0.)
+3. *A reader of every row takes the scan's chunks* (second commit). `Computed::whole`
+   (`exec/mod.rs`) asks a sequential scan for nothing but its rows, read by the chunk reader
+   on the executor's thread (`ParScan::start_inline`), with workers on or off; with
+   `Computed::proj`, rows made of those columns alone (round 27's `run_rows_proj`).
+   `nodes::read_in_chunks` makes the request for a full sort's input (`SortNode`, not a
+   bounded one), for the sort an aggregation runs for DISTINCT / ORDER BY arguments
+   (`sort_counted`: the held columns, when they are in the table's order) and for a hash or
+   plain aggregation that reads its rows one by one (`AggNode::run` when the parts path
+   refused). A projection between them (`Node::whole_in_order` -> `ProjectNode::whole`) asks
+   for the columns its expressions read, maps the expressions onto the narrowed rows
+   (`plain`), passes the rows through when they are those columns in order, and takes the
+   scan's rows a batch at a call (`Node::next_run`).
+   In `exec/scan.rs` (agent 352's file; 352 was told the lines and saw no collision):
+   `start_parallel` has a local `rows_only` (the request with no aggregation, stage, computed
+   value or filter, `serial_inline()` on) that lifts the two refusals it would have met (a
+   serial plan without an aggregation; "would only decode rows"), forces `inline`, and is
+   refused on a table whose rows the estimate places out of key order (`EstOrder::Placed`),
+   where the serial scan reads in heap order. `compute_in_workers` refuses a whole request on
+   an index, key-list or point scan. `ScanNode` has no new field.
+
+**The order is the serial scan's.** The request never changes which rows come or their order:
+the inline reader takes the chunks in key order on one thread; a modelled heap not stored in
+heap order goes through `DisplacedFill` or is refused (`listed`), as a filter's scan; a
+`Placed` table is refused. Under EXPLAIN ANALYZE, with tracked reads, a row mark, system
+columns or a scan-level limit the scan stays serial as before (`start_parallel`'s first
+checks), so EXPLAIN ANALYZE's lines are unchanged. The scan counts as the serial one in
+`pg_stat_*_tables`.
+
+**Why the 100,000-group query isn't aggregated in parts.** It is refused twice, both for
+good reason: its hash table spills (`may_spill`: `Batches: 5 ... Disk Usage: 208kB`), and
+which groups spill follows the rows' order one by one (`hashspill`); and `sum(float8)` adds
+in the rows' order. So it reads rows, and the gain here is only the cheaper read (1.47 ->
+1.01 G). What is left is `eval_here` of `a % 100000` and the arguments (0.66 G) and the
+aggregation itself.
+
+**Measured** (plain `--profile dist`, `037ad00386` b10 against the two commits on it m21
+(`2b0f27a72f`), alternated twice, user instructions; BENCH has the tables): the int sort 4.909
+-> 2.463 G (-49.8%, 1.26x PostgreSQL from 2.52x, under pgrust's 3.06 G), two keys 7.001 ->
+5.149 G (-26.5%), a text sort 4.914 -> 3.781 G (-23.1%), 100,000 groups 2.958 -> 2.536 G
+(-14.3%), `count(DISTINCT text)` 6.217 -> 5.342 G (-14.1%), the window query 11.142 -> 9.804 G
+(-12.0%). Results and peak memory unchanged. The first commit alone, read from the same
+statements under EXPLAIN ANALYZE, where the scan stays serial in both builds: the int sort
+6.479 -> 5.212 G (-1.27 G), two keys 8.384 -> 7.388 G (-1.00 G), the window 14.243 -> 13.324 G
+(-0.92 G); text keys level (6.294 -> 6.313 G, +0.3%; `count(DISTINCT text)` 6.807 -> 6.805 G).
+TPC-H SF1: the 22 65.836 -> 65.837 G, every hash equal, no query over 0.26% either way.
+pgbench select-only, 8 clients, state b (an earlier build of the same scan-side code, n19):
+34,914 / 35,566 -> 33,740 / 34,541 instructions a read with 5 foreign cores on the lane (not
+a precise read; nothing on its path changed but `ProjectNode`'s size). `crash-binary.py` on
+m21: ok.
+
+**Checks.** Unit tests `packed_keys_order_as_their_bytes` (every pair of rows of two keys
+against the bytes and `compare_values`: with and without NULLs, each direction and NULL
+place, integers of mixed widths; 52 of 56 combinations pack) and
+`a_rows_packed_keys_order_as_its_values`. `tests/parallel_scan.rs`
+`a_sort_reads_its_scans_chunks_in_the_serial_scans_order`: 12 statements (sorts with ties,
+LIMIT / OFFSET, a window, row-order-sensitive aggregations) over five tables (in heap order;
+updated; rows put in freed space after a VACUUM; past the model; past the model and updated)
+with workers 0 and 2 and `work_mem` 4MB and 64kB, each run with the chunks and with
+`without_serial_inline`: the same rows in the same order and the same `seq_scan` /
+`seq_tup_read`, and the sorts and aggregations that must take the chunks did. Golden
+`a362_sort_scan` recorded from PostgreSQL 18.6: ties in memory and merged from runs, LIMIT /
+OFFSET, NaN and -0, NULLS FIRST / LAST, DESC, a 420,000-row table past the model before and
+after an UPDATE with no checkpoint, the statistics. Mutants, each failing the golden: a tie of different rows left in Rust's order, a merge's
+packed keys ignoring DESC, a projection's batch of the scan's rows taken backwards, the merge
+heap's new top keeping the old top's number, a run's packed keys ignoring NULLS FIRST.
+Checked quick-check on `3f79688071`, the code head `7eeb36bb5b`'s tree before the commit
+messages took the final numbers: all ok (453 tests in 12 binaries, the
+same under `verify-checked`, regress 51148/51150 with none newly differing, isolation
+1647/1648, pg_dump 14609).
+
+**Dropped.** An aggregation's rows made of the columns it reads and widened back
+(`ChunkRows`): 2.605 G against 2.536 G reading the chunks at the table's width; patch
+`~/.cache/a362/patches/agg-chunk-rows-narrowed-dropped.patch`.
+
+**Found, not fixed (results differ from PostgreSQL 18.6 on origin too; b10 and n19 give the
+same rows).**
+- *A bounded sort whose bound doesn't fit `work_mem`.* PostgreSQL switches to the bounded heap
+  only once more than `bound` tuples came and memory ran out, or more than twice the bound
+  came (puttuple_common); when memory runs out at `bound` tuples or fewer it sorts on tape.
+  The engine always takes the bounded path (`sort_input_bounded`, `bounded_stats`), so
+  `SELECT k, id FROM t ORDER BY k LIMIT 12 OFFSET 2000` at `work_mem = '64kB'` shows
+  `top-N heapsort  Memory: 175kB` for PostgreSQL's `external merge  Disk: 576kB`, and rows of
+  equal keys come in another order. Repro: `~/.cache/a362/runs/bounded-sort-gap.sql`,
+  `gap-pg.out`, `gap-roll.out`. The fix needs `SortMem`'s count in the bounded path (the
+  first LACKMEM decides), `pgsort::Bounded` switched at that row, and the workers' top-k
+  pruning off while the sort may still go to tape. The golden keeps its LIMIT / OFFSET
+  statements to bounds `work_mem` holds.
+- *A window's sort row is wider than PostgreSQL's* (the extra `Subquery Scan`; agent 361 has
+  `~/.cache/a362/runs/window-explain-diff.txt`): once that sort spills, its runs are cut
+  elsewhere and rows of equal keys are numbered differently (`row_number()` over 30,000 rows
+  at 64kB: sum 450056163 in PostgreSQL, 450066339 here).
+
+**Left** (profiles of n19, the build before the merge's loop was split; BENCH): the int sort
+is reading 0.65 G, putting rows and sorting runs about 0.9 G, the merge and its output about
+0.9 G (`read_sized_row` 0.37 G: a vector a row read back from the tape). Two keys: `project_moving` with `eval_here` of
+`a % 1000` 0.95 G, and PostgreSQL's quicksort for the runs' ties (1,000 key pairs of 1,000 rows each). 100,000
+groups: `eval_here` 0.66 G; a kernel for an aggregation's keys and arguments on the row path
+would take most of it. A Sort directly over a scan (no projection) reads the chunks at the
+table's width. The pgrust gap on `count(DISTINCT text)` (1.85x) is the sort of 1M strings of
+1,000 values, where pgrust hashes.
+
 ## Analytic CPU, round 29: a scan's workers send a hash join's inner rows as one buffer a batch, unique integer keys mapped in one pass; q14's build side (`cand/a362-12`, agent 362)
 
 `cand/a362-12`: one code commit on `cand/a362-11` (`cda872676f`: rounds 27 and 28 as straight
