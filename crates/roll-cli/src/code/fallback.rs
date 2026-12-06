@@ -1,15 +1,18 @@
-//! When roll can't be reached, work on a GitHub-connected repo isn't lost (docs/code/architecture.md,
+//! When roll can't be reached, work on a connected repo isn't lost (docs/code/architecture.md,
 //! "When roll is down"): `roll code land` and `roll code change create` push their files to a new
-//! branch on GitHub and open a pull request, with the user's own GitHub credentials on this
-//! machine (`agent_host::github`: `GH_TOKEN`/`GITHUB_TOKEN`, `gh auth token`, or git's credential helper). The
-//! credentials go to GitHub only: never to roll, never to disk, never to a log. What was meant
-//! (land it, or just open the change) is recorded in `<config>/roll/code/queued.json`; the next
-//! `roll code` command that reaches roll finds the pull request's change (roll ingests it by
-//! webhook or reconcile) and replays it: a land goes through roll's rules (on a queue repo, the
-//! merge queue). The default branch stays roll's: nothing is ever pushed to it from here.
+//! branch on the repo's host and open a pull request (merge request) there, with the user's own
+//! credentials on this machine: for GitHub `agent_host::github` (`GH_TOKEN`/`GITHUB_TOKEN`,
+//! `gh auth token`, or git's credential helper), for GitLab, Bitbucket, Gitea and Azure DevOps
+//! [`super::host_login`] (`glab`'s or `tea`'s token, or git's credential helper). The credentials
+//! go to the host only: never to roll, never to disk, never to a log. What was meant (land it, or
+//! just open the change) is recorded in `<config>/roll/code/queued.json`; the next `roll code`
+//! command that reaches roll finds the merge request's change (roll ingests it by webhook or
+//! reconcile) and replays it: a land goes through roll's rules (on a queue repo, the merge
+//! queue). The default branch stays roll's: nothing is ever pushed to it from here.
 //!
 //! Which repos are connected is remembered from roll's answers (`repos.json`): a repo this
-//! machine hasn't seen, or a native one, has no fallback.
+//! machine hasn't seen, a native one, or one on a plain git remote (no merge requests) has no
+//! fallback.
 
 use super::{Client, Spec, enc};
 use anyhow::{Context, bail};
@@ -75,24 +78,64 @@ pub(super) fn unreachable(e: &anyhow::Error) -> Option<&Unreachable> {
     e.downcast_ref::<Unreachable>()
 }
 
-/// A connected repo's GitHub side, as roll last described it.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// A connected repo's host side, as roll last described it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct Linked {
+    /// `github`, or the host's kind (`gitlab`, `bitbucket`, `gitea`, `azure`).
+    #[serde(default = "github_kind")]
+    kind: String,
+    /// GitHub's owner and repository; empty for other hosts (their `path`).
     owner: String,
     repo: String,
-    /// `https://github.com/owner/repo`.
+    /// The repository's web page: `https://github.com/owner/repo`.
     url: String,
     default_branch: String,
+    /// Other hosts: the host's address, the repository's path there, and where git reaches it.
+    #[serde(default)]
+    base_url: String,
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    clone_url: String,
 }
 
-/// What a fallback queued on GitHub, to replay through roll.
+fn github_kind() -> String {
+    "github".into()
+}
+
+impl Linked {
+    fn github(&self) -> bool {
+        self.kind == "github"
+    }
+
+    /// The host's name for people: `GitHub`, `GitLab`, …
+    fn host(&self) -> &'static str {
+        code_forge::HostKind::parse(&self.kind).map_or("the host", |k| k.display())
+    }
+
+    /// What the host calls one: GitLab's are merge requests.
+    fn noun(&self) -> &'static str {
+        if self.kind == "gitlab" { "merge request" } else { "pull request" }
+    }
+
+    /// The repository as the host names it.
+    fn name(&self) -> String {
+        if self.github() { format!("{}/{}", self.owner, self.repo) } else { self.path.clone() }
+    }
+}
+
+/// What a fallback queued on a host, to replay through roll.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Intent {
     pub id: String,
     pub api: String,
     /// roll's `owner/repo`.
     pub repo: String,
+    /// The repository as its host names it (`owner/repo`, GitLab's `group/project`, …).
     pub github: String,
+    /// The host, when it isn't GitHub.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
     pub branch: String,
     pub pr: u64,
     pub url: String,
@@ -126,19 +169,40 @@ fn key(api: &str, repo: &str) -> String {
     format!("{api} {repo}")
 }
 
-/// Remember whether a repo (roll's JSON for it) is connected to GitHub.
+/// Remember whether a repo (roll's JSON for it) is connected to a host with merge requests.
 pub(super) fn remember(api: &str, v: &Value) {
     let Some(full) = v["full_name"].as_str() else { return };
     let mut repos: BTreeMap<String, Option<Linked>> = read("repos.json");
-    let g = &v["github"];
-    let linked = (g["connected"] != false && g["owner"].is_string()).then(|| Linked {
-        owner: g["owner"].as_str().unwrap_or_default().to_string(),
-        repo: g["repo"].as_str().unwrap_or_default().to_string(),
-        url: g["url"].as_str().unwrap_or_default().trim_end_matches('/').to_string(),
-        default_branch: v["default_branch"].as_str().unwrap_or("main").to_string(),
-    });
+    let (g, rm) = (&v["github"], &v["remote"]);
+    let s = |v: &Value| v.as_str().unwrap_or_default().trim_end_matches('/').to_string();
+    let default_branch = v["default_branch"].as_str().unwrap_or("main").to_string();
+    let linked = if g["connected"] != false && g["owner"].is_string() {
+        Some(Linked {
+            kind: github_kind(),
+            owner: s(&g["owner"]),
+            repo: s(&g["repo"]),
+            url: s(&g["url"]),
+            default_branch,
+            base_url: String::new(),
+            path: String::new(),
+            clone_url: String::new(),
+        })
+    } else if rm["connected"] != false && rm["kind"].as_str().is_some_and(|k| !matches!(k, "github" | "git")) {
+        Some(Linked {
+            kind: s(&rm["kind"]),
+            owner: String::new(),
+            repo: String::new(),
+            url: s(&rm["web_url"]),
+            default_branch,
+            base_url: s(&rm["base_url"]),
+            path: s(&rm["path"]),
+            clone_url: rm["clone_url"].as_str().unwrap_or_default().to_string(),
+        })
+    } else {
+        None
+    };
     let k = key(api, full);
-    if repos.get(&k).map(|l| l.as_ref().map(|l| (&l.url, &l.default_branch))) != Some(linked.as_ref().map(|l| (&l.url, &l.default_branch))) {
+    if repos.get(&k) != Some(&linked) {
         repos.insert(k, linked);
         let _ = write("repos.json", &repos);
     }
@@ -157,42 +221,47 @@ pub(super) async fn learn(c: &Client<'_>, spec: &Spec) {
     }
 }
 
-/// roll is unreachable: queue `body` (an edit: `{message, author?, files}`) on GitHub as a pull
-/// request, or explain why there's no fallback.
+/// roll is unreachable: queue `body` (an edit: `{message, author?, files}`) on the repo's host as a
+/// pull request (merge request), or explain why there's no fallback.
 pub(super) async fn queue(c: &Client<'_>, json_out: bool, spec: &Spec, land: bool, title: &str, body: &Map<String, Value>, down: &Unreachable) -> anyhow::Result<()> {
     let repos: BTreeMap<String, Option<Linked>> = read("repos.json");
     let linked = match repos.get(&key(&c.api.base, &spec.full())) {
         Some(Some(l)) => l.clone(),
         Some(None) => bail!("{down}. {} is a native roll repo, so there's nothing to fall back to: try again once roll is back", spec.full()),
-        None => bail!("{down}. This machine hasn't seen {} reach roll yet, so it doesn't know whether it's on GitHub: try again once roll is back", spec.full()),
+        None => bail!("{down}. This machine hasn't seen {} reach roll yet, so it doesn't know where else it's kept: try again once roll is back", spec.full()),
     };
-    let token = github::token(&github::host(&linked.url)).await?;
     let mut b = [0u8; 4];
     getrandom::fill(&mut b).expect("system randomness");
     let id = hex_id(b);
     let branch = format!("roll/queued-{id}");
     let message = body.get("message").and_then(Value::as_str).unwrap_or(title).to_string();
-    let commit = push_branch(&linked, &token, &branch, &message, body).await?;
-    let pr_body = format!(
-        "roll ({}) was unreachable, so `roll code` queued this here. It lands through roll once roll is back{}.\n\nCommit {commit}.",
-        c.api.base,
-        if land { "" } else { " and someone lands it" }
-    );
-    let pr = github::PullRequest {
-        web_url: &linked.url,
-        owner: &linked.owner,
-        repo: &linked.repo,
-        head: &branch,
-        base: &linked.default_branch,
-        title,
-        body: &pr_body,
+    let pr_body = |commit: &str| {
+        format!(
+            "roll ({}) was unreachable, so `roll code` queued this here. It lands through roll once roll is back{}.\n\nCommit {commit}.",
+            c.api.base,
+            if land { "" } else { " and someone lands it" }
+        )
     };
-    let (pr, url) = github::open_pull_request(&token, &pr).await?;
+    // The user's login for the host, git's environment for it, then the branch and the pull
+    // request; only the last step is the host's own.
+    let (pr, url) = if linked.github() {
+        let token = github::token(&github::host(&linked.url)).await?;
+        let commit = push_branch(format!("{}.git", linked.url), github::git_env(&token), &linked.default_branch, &branch, &message, body).await?;
+        let text = pr_body(&commit);
+        let pr = github::PullRequest { web_url: &linked.url, owner: &linked.owner, repo: &linked.repo, head: &branch, base: &linked.default_branch, title, body: &text };
+        github::open_pull_request(&token, &pr).await?
+    } else {
+        let kind = code_forge::HostKind::parse(&linked.kind).with_context(|| format!("{} is on a host this roll doesn't know ({})", spec.full(), linked.kind))?;
+        let login = super::host_login::find(kind, &linked.base_url, &linked.clone_url).await?;
+        let commit = push_branch(linked.clone_url.clone(), login.git_env(), &linked.default_branch, &branch, &message, body).await?;
+        super::host_login::open(&login, &linked.base_url, &linked.path, &branch, &linked.default_branch, title, &pr_body(&commit)).await?
+    };
     let intent = Intent {
         id,
         api: c.api.base.clone(),
         repo: spec.full(),
-        github: format!("{}/{}", linked.owner, linked.repo),
+        github: linked.name(),
+        host: (!linked.github()).then(|| linked.kind.clone()),
         branch: branch.clone(),
         pr,
         url: url.clone(),
@@ -204,26 +273,27 @@ pub(super) async fn queue(c: &Client<'_>, json_out: bool, spec: &Spec, land: boo
     queued.push(intent.clone());
     write("queued.json", &queued)?;
     if json_out {
-        println!("{}", serde_json::to_string_pretty(&json!({ "status": "queued_on_github", "intent": intent }))?);
+        let status = if linked.github() { "queued_on_github" } else { "queued_on_host" };
+        println!("{}", serde_json::to_string_pretty(&json!({ "status": status, "intent": intent }))?);
     } else {
         println!("⧗ {down}");
-        println!("  queued on GitHub as pull request #{pr} ({url}), branch {branch}");
+        println!("  queued on {} as {} #{pr} ({url}), branch {branch}", linked.host(), linked.noun());
         println!("  it {} through roll once roll is back · roll code queued", if land { "lands" } else { "becomes a change" });
     }
     Ok(())
 }
 
-/// Git, authenticated to GitHub by a header in its environment (never its arguments or a file),
-/// with no hooks and no prompts.
-fn git(dir: &Path, token: &str, args: &[&str], stdin: Option<&[u8]>, env: &[(&str, &str)]) -> anyhow::Result<String> {
+/// Git, authenticated to the host by a header in its environment (`auth`: never its arguments or
+/// a file), with no hooks and no prompts.
+fn git(dir: &Path, auth: &[(&'static str, String)], args: &[&str], stdin: Option<&[u8]>, env: &[(&str, &str)]) -> anyhow::Result<String> {
     let mut cmd = std::process::Command::new("git");
-    cmd.current_dir(dir).args(args).envs(github::git_env(token)).env("GIT_CONFIG_NOSYSTEM", "1").stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
+    cmd.current_dir(dir).args(args).envs(auth.iter().map(|(k, v)| (*k, v.as_str()))).env("GIT_CONFIG_NOSYSTEM", "1").stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     for (k, v) in env {
         cmd.env(k, v);
     }
-    let mut child = cmd.spawn().context("running git (the GitHub fallback needs it)")?;
+    let mut child = cmd.spawn().context("running git (the fallback while roll is down needs it)")?;
     if let Some(data) = stdin {
         use std::io::Write as _;
         child.stdin.take().context("git's stdin")?.write_all(data)?;
@@ -236,25 +306,25 @@ fn git(dir: &Path, token: &str, args: &[&str], stdin: Option<&[u8]>, env: &[(&st
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-/// Commit `body`'s files on GitHub's default branch and push it as `branch`. Built with git's
-/// plumbing in a scratch repository (no checkout, blobs fetched lazily), so nothing is written
-/// to the user's working tree. Returns the commit.
-async fn push_branch(linked: &Linked, token: &str, branch: &str, message: &str, body: &Map<String, Value>) -> anyhow::Result<String> {
-    let (linked, token, branch, message, body) = (linked.clone(), token.to_string(), branch.to_string(), message.to_string(), body.clone());
+/// Commit `body`'s files on the host's default branch and push it as `branch`, to `remote` with
+/// git's environment `auth`. Built with git's plumbing in a scratch repository (no checkout,
+/// blobs fetched lazily), so nothing is written to the user's working tree. Returns the commit.
+async fn push_branch(remote: String, auth: Vec<(&'static str, String)>, default_branch: &str, branch: &str, message: &str, body: &Map<String, Value>) -> anyhow::Result<String> {
+    let (default_branch, branch, message, body) = (default_branch.to_string(), branch.to_string(), message.to_string(), body.clone());
     tokio::task::spawn_blocking(move || {
         let scratch = dir()?.join("tmp");
         std::fs::create_dir_all(&scratch)?;
         let tmp = tempfile::tempdir_in(&scratch)?;
         let d = tmp.path();
-        let remote = format!("{}.git", linked.url);
-        git(d, &token, &["init", "-q"], None, &[])?;
-        git(d, &token, &["fetch", "-q", "--no-tags", "--filter=blob:none", &remote, &format!("refs/heads/{}", linked.default_branch)], None, &[])?;
-        let base = git(d, &token, &["rev-parse", "FETCH_HEAD"], None, &[])?;
-        git(d, &token, &["read-tree", &base], None, &[])?;
+        let auth = auth.as_slice();
+        git(d, auth, &["init", "-q"], None, &[])?;
+        git(d, auth, &["fetch", "-q", "--no-tags", "--filter=blob:none", &remote, &format!("refs/heads/{default_branch}")], None, &[])?;
+        let base = git(d, auth, &["rev-parse", "FETCH_HEAD"], None, &[])?;
+        git(d, auth, &["read-tree", &base], None, &[])?;
         let files = body.get("files").and_then(Value::as_object).context("files")?;
         for (path, f) in files {
             if f.is_null() || f["delete"] == true {
-                git(d, &token, &["update-index", "--force-remove", "--", path], None, &[])?;
+                git(d, auth, &["update-index", "--force-remove", "--", path], None, &[])?;
                 continue;
             }
             let data = match (f["content"].as_str(), f["content_b64"].as_str()) {
@@ -262,11 +332,11 @@ async fn push_branch(linked: &Linked, token: &str, branch: &str, message: &str, 
                 (None, Some(b)) => base64::engine::general_purpose::STANDARD.decode(b).context("content_b64")?,
                 _ => bail!("{path}: no content"),
             };
-            let blob = git(d, &token, &["hash-object", "-w", "--stdin"], Some(&data), &[])?;
+            let blob = git(d, auth, &["hash-object", "-w", "--stdin"], Some(&data), &[])?;
             let mode = f["mode"].as_str().unwrap_or("100644");
-            git(d, &token, &["update-index", "--add", "--cacheinfo", &format!("{mode},{blob},{path}")], None, &[])?;
+            git(d, auth, &["update-index", "--add", "--cacheinfo", &format!("{mode},{blob},{path}")], None, &[])?;
         }
-        let tree = git(d, &token, &["write-tree"], None, &[])?;
+        let tree = git(d, auth, &["write-tree"], None, &[])?;
         let author = body.get("author").cloned().unwrap_or_default();
         let (name, email) = match (author["name"].as_str(), author["email"].as_str()) {
             (Some(n), Some(e)) => (n.to_string(), e.to_string()),
@@ -276,14 +346,14 @@ async fn push_branch(linked: &Linked, token: &str, branch: &str, message: &str, 
             }
         };
         let ident = [("GIT_AUTHOR_NAME", name.as_str()), ("GIT_AUTHOR_EMAIL", email.as_str()), ("GIT_COMMITTER_NAME", name.as_str()), ("GIT_COMMITTER_EMAIL", email.as_str())];
-        let commit = git(d, &token, &["commit-tree", &tree, "-p", &base, "-F", "-"], Some(message.as_bytes()), &ident)?;
-        git(d, &token, &["push", "-q", &remote, &format!("{commit}:refs/heads/{branch}")], None, &[])?;
+        let commit = git(d, auth, &["commit-tree", &tree, "-p", &base, "-F", "-"], Some(message.as_bytes()), &ident)?;
+        git(d, auth, &["push", "-q", &remote, &format!("{commit}:refs/heads/{branch}")], None, &[])?;
         Ok(commit)
     })
     .await?
 }
 
-/// Replay what was queued on GitHub while roll was down, for the roll at `c` (best effort: if
+/// Replay what was queued on a host while roll was down, for the roll at `c` (best effort: if
 /// roll can't be reached it waits for the next command). A pull request roll hasn't ingested yet
 /// stays queued.
 pub(super) async fn replay(c: &Client<'_>) {
@@ -306,7 +376,7 @@ pub(super) async fn replay(c: &Client<'_>) {
             Ok(None) => kept.push(i),
             Err(e) => {
                 if unreachable(&e).is_none() {
-                    eprintln!("! replaying pull request #{} of {}: {e:#}", i.pr, i.repo);
+                    eprintln!("! replaying {} #{} of {}: {e:#}", i.noun(), i.pr, i.repo);
                 }
                 kept.push(i);
             }
@@ -325,7 +395,7 @@ async fn replay_one(c: &Client<'_>, i: &Intent) -> anyhow::Result<Option<String>
         return Ok(None);
     }
     let Some(ch) = v.as_array().into_iter().flatten().find(|ch| ch["github_pr"].as_u64() == Some(i.pr)) else { return Ok(None) };
-    let label = format!("pull request #{} (queued while roll was down) is {} #{}", i.pr, i.repo, ch["number"]);
+    let label = format!("{} #{} (queued while roll was down) is {} #{}", i.noun(), i.pr, i.repo, ch["number"]);
     if !i.land || ch["state"] == "landed" || ch["state"] == "queued" {
         return Ok(Some(format!("{label} ({})", ch["state"].as_str().unwrap_or("open"))));
     }
@@ -339,7 +409,7 @@ async fn replay_one(c: &Client<'_>, i: &Intent) -> anyhow::Result<Option<String>
     }))
 }
 
-/// `roll code queued`: what's waiting on GitHub for roll.
+/// `roll code queued`: what's waiting on hosts for roll.
 pub(super) fn list(api: &str, json_out: bool) -> anyhow::Result<()> {
     let queued: Vec<Intent> = read::<Vec<Intent>>("queued.json").into_iter().filter(|i| i.api == api).collect();
     if json_out {
@@ -347,13 +417,20 @@ pub(super) fn list(api: &str, json_out: bool) -> anyhow::Result<()> {
         return Ok(());
     }
     if queued.is_empty() {
-        println!("nothing queued on GitHub");
+        println!("nothing queued");
     }
     for i in &queued {
         let what = if i.land { "lands" } else { "opens a change" };
-        println!("{}  PR #{}  {}  {what} when roll is back · {}", i.repo, i.pr, i.url, crate::ago(i.created_at));
+        let short = if i.noun() == "merge request" { "MR" } else { "PR" };
+        println!("{}  {short} #{}  {}  {what} when roll is back · {}", i.repo, i.pr, i.url, crate::ago(i.created_at));
     }
     Ok(())
+}
+
+impl Intent {
+    fn noun(&self) -> &'static str {
+        if self.host.as_deref() == Some("gitlab") { "merge request" } else { "pull request" }
+    }
 }
 
 fn hex_id(b: [u8; 4]) -> String {

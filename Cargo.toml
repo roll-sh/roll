@@ -243,6 +243,7 @@ http-body-util = "0.1"
 ignore = "0.4"
 http-body = "1"
 comrak = { version = "0.56", default-features = false }
+entities = "1.0.1"
 ammonia = "4"
 cssparser = { version = "0.38", default-features = false }
 # roll storage (S3-compatible object storage).
