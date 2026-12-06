@@ -1,11 +1,11 @@
 import { Check, Copy, ExternalLink, MoreHorizontal, X } from "lucide-react";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { Suspense, useEffect, useRef, useState, type ReactNode } from "react";
 import { Link } from "@/components/link";
 import { KIND_BLURB, KIND_LABEL, metered, monthOf, projectMonth, tenantKey, usd, type ResourceView } from "@/lib/workspace-resources";
 import type { Staged } from "@/lib/workspace-store";
 import type { ResourceKind } from "@/lib/workspace-api";
 import { SkeletonList } from "../loading";
-import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../agents/ui/menu";
+import { onDemand } from "../on-demand";
 import { KindTile } from "./kind";
 import { copyPlain } from "@/lib/clipboard";
 
@@ -185,6 +185,9 @@ function TenantKey({ tenant }: { tenant: string }) {
   );
 }
 
+/** A sheet's More menu (resource-menu.tsx), loaded with the canvas's other on-demand parts. */
+export const ResourceMenu = onDemand(() => import("./resource-menu").then((m) => m.ResourceMenu));
+
 export function CopyField({ shown, value }: { shown: string; value: string }) {
   const [done, setDone] = useState(false);
   return (
@@ -248,19 +251,16 @@ export function ResourceSheet({
                 Open <ExternalLink className="size-3.5" />
               </Link>
             )}
-            <Menu>
-              <MenuTrigger className="grid size-6 place-items-center rounded-md text-muted hover:bg-fg/[0.06] hover:text-fg" aria-label={`More for ${view.name}`}>
-                <MoreHorizontal className="size-3.5" />
-              </MenuTrigger>
-              <MenuPopup align="end" className="w-60">
-                <MenuItem onClick={onRemove}>
-                  <span className="leading-tight">
-                    Remove from project
-                    <span className="block text-[11px] text-subtle">The {KIND_LABEL[view.kind].toLowerCase()} itself stays</span>
-                  </span>
-                </MenuItem>
-              </MenuPopup>
-            </Menu>
+            {/* The same button, inert, for the moment before the menu's code is here. */}
+            <Suspense
+              fallback={
+                <span aria-hidden className="grid size-6 place-items-center rounded-md text-muted">
+                  <MoreHorizontal className="size-3.5" />
+                </span>
+              }
+            >
+              <ResourceMenu view={view} onRemove={onRemove} />
+            </Suspense>
           </>
         }
         onClose={onClose}

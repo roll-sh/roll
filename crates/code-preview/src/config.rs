@@ -5,6 +5,9 @@
 //! image = "rust:1"
 //! run = "cargo test"
 //! timeout = 900          # seconds, default 600
+//! paths = ["crates/**", "/Cargo.lock"] # roll CI: runs only when these change (code_control::settings)
+//! needs = ["build"]      # after build; skipped when build failed
+//! reuse = true           # a pass on the same inputs may stand for a run
 //!
 //! [preview]
 //! image = "node:22"
@@ -29,7 +32,7 @@
 //! Parsing is strict (unknown keys are errors), and every error names the key at fault, because
 //! it ends up as the summary of a failed check or preview.
 
-use code_control::settings::{MainSettings, QueueSettings, RawMain, RawQueue, RawSecrets};
+use code_control::settings::{MainSettings, QueueSettings, RawCi, RawMain, RawQueue, RawSecrets};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -228,6 +231,8 @@ struct RawFile {
     /// roll apps' section (`apps_control::config`): read there; here only its
     /// `previews.screenshots`, roll previews'.
     app: Option<toml::Table>,
+    /// roll CI's decisions (`code_control::settings::ci`).
+    ci: Option<RawCi>,
 }
 
 #[derive(Deserialize)]
@@ -242,6 +247,13 @@ struct RawCheck {
     env: BTreeMap<String, String>,
     secrets: Option<String>,
     fresh: Option<bool>,
+    /// roll CI's keys, checked by `code_control::settings::ci` (read from the default branch).
+    #[serde(rename = "paths")]
+    _paths: Option<toml::Value>,
+    #[serde(rename = "needs")]
+    _needs: Option<toml::Value>,
+    #[serde(rename = "reuse")]
+    _reuse: Option<toml::Value>,
 }
 
 #[derive(Deserialize)]
@@ -286,20 +298,16 @@ impl RollToml {
         Self::parse(&text).map(Some)
     }
 
-    /// The same from a tree in the store, before anything is checked out. The outer error is
-    /// the store's (roll's); the inner one is the tree's `roll.toml`.
+    /// The same from a tree in the store, before anything is checked out, read the one way roll
+    /// reads it everywhere (`code_control::Code::roll_toml_at`: the settings and CI's decisions
+    /// read it the same). The outer error is the store's (roll's); the inner one is the tree's
+    /// `roll.toml`.
     pub async fn load_at(tree: &code_control::Tree<'_>) -> anyhow::Result<Result<Option<RollToml>, String>> {
-        let Some(entry) = tree.code.store.entry(tree.repo, &tree.cs, FILE)? else { return Ok(Ok(None)) };
-        if !matches!(entry.file_mode(), Some(code_store::Mode::Regular | code_store::Mode::Executable)) {
-            return Ok(Err(format!("{FILE} must be a regular file")));
-        }
-        // Its size first: a big blob is never read.
-        if tree.code.store.blob_size(tree.repo, &entry.oid)?.is_none_or(|n| n as usize > MAX_BYTES) {
-            return Ok(Err(format!("{FILE} is larger than {} KiB", MAX_BYTES >> 10)));
-        }
-        let data = tree.code.store.get_blob(tree.repo, &entry.oid).await?.unwrap_or_default();
-        let Ok(text) = String::from_utf8(data.to_vec()) else { return Ok(Err(format!("{FILE} isn't valid UTF-8"))) };
-        Ok(Self::parse(&text).map(Some))
+        Ok(match tree.code.roll_toml_at(tree.repo, &tree.cs).await? {
+            code_control::ci::RollTomlAt::None => Ok(None),
+            code_control::ci::RollTomlAt::Text(text) => Self::parse(&text).map(Some),
+            code_control::ci::RollTomlAt::Unreadable(why) => Err(why),
+        })
     }
 
     pub fn parse(text: &str) -> Result<RollToml, String> {
@@ -396,6 +404,9 @@ impl RollToml {
         }
         let main = raw.main.map(code_control::settings::main).unwrap_or_default();
         raw.secrets.map(code_control::settings::secrets).transpose()?;
+        let tables: toml::Table = toml::from_str(text).map_err(|e| format!("{FILE}: {}", e.to_string().trim()))?;
+        let check_tables = tables.get("checks").and_then(|c| c.as_table()).cloned().unwrap_or_default();
+        code_control::settings::ci(&check_tables, raw.ci)?;
         // roll apps' `[app.previews.screenshots]`, the rest of `[app]` left to roll apps.
         let app_screenshots = match raw.app.as_ref().and_then(|a| a.get("previews")).and_then(|p| p.get("screenshots")) {
             None => None,

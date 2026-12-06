@@ -6582,7 +6582,8 @@ roll and nothing else, so a fork's preview can't send its branched data anywhere
   secrets' filter, and re-dial with real verification (`crates/roll-intercept`, shared with roll
   previews, and rolld's `CaInterception`), through the network's one `roll_intercept::Interceptor`,
   bounded as a preview's is: 16 intercepted connections at once (more are closed at once and
-  counted as refused), each host's leaf made once for the CA's life, the system's roots read once
+  counted as refused), one leaf per binding made once for the CA's life (a wildcard binding's
+  names `*.base`, so made-up names under it make nothing new; at most 256 kept), the system's roots read once
   a process, and 10 s for the host's connection and TLS. Its instances trust the CA: a file of the host's roots
   and the CA at `/etc/roll/intercept-ca.pem`, named by `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`,
   `REQUESTS_CA_BUNDLE` and `CURL_CA_BUNDLE` (the app's own win). That covers Node, Python

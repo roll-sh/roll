@@ -91,7 +91,7 @@ pub struct RepoRow {
     pub description: Option<String>,
     pub visibility: Visibility,
     /// `native`, `github`, or the host kind of a repo connected to another host
-    /// (`code_forge::HostKind`: `gitlab`, `bitbucket`, `gitea`, `azure`, `git`).
+    /// (`code_forge::HostKind`: `gitlab`, `bitbucket`, `bitbucket-dc`, `gitea`, `azure`, `git`).
     pub source: String,
     pub default_branch: String,
     pub land_policy: LandPolicy,
@@ -252,6 +252,123 @@ pub struct Check {
     pub summary: Option<String>,
     pub started_at: Option<i64>,
     pub finished_at: Option<i64>,
+    /// What roll CI decided for a runner check, and why (docs/code/ci-decisions.md).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<Decision>,
+    /// A model's read of a failure (the owner's model features on): advice for people, never
+    /// what decides anything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnosis: Option<Diagnosis>,
+}
+
+/// What a model made of a failed check, from its output's tail and the change's diff. Model
+/// output: untrusted data, bounded when it's kept.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Diagnosis {
+    /// What failed, in a sentence.
+    pub what: String,
+    /// The likely cause.
+    pub cause: String,
+    /// Where to look: paths with why.
+    pub look_at: Vec<LookAt>,
+    pub model: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LookAt {
+    pub path: String,
+    pub why: String,
+}
+
+impl Check {
+    /// Whether it counts for a rule that requires it: passed, or skipped because the rule proves
+    /// the paths it reads are untouched. A check left to a later stage, or not run because a
+    /// check it needs failed, hasn't passed anything.
+    pub fn satisfied(&self) -> bool {
+        match self.status {
+            CheckStatus::Success => true,
+            // Only roll's own proof skips: a `skipped` with no decision (an external report, a
+            // check the tree no longer declares) passes nothing.
+            CheckStatus::Skipped => self.decision.as_ref().is_some_and(|d| matches!(d.kind, DecisionKind::Skipped | DecisionKind::Removed)),
+            _ => false,
+        }
+    }
+
+    /// Whether its result is the tree's own answer (roll CI decided to run it, and it passed,
+    /// failed, or couldn't run because of what the tree's `roll.toml` asks for): not a timeout,
+    /// a plan's failure, "required but not declared", or a run roll itself couldn't do, which say
+    /// nothing of the tree. Only these excuse, are excused and blame a change.
+    pub fn ran(&self) -> bool {
+        matches!(self.status, CheckStatus::Success | CheckStatus::Failure) && self.decision.as_ref().is_some_and(|d| d.kind == DecisionKind::Run && !d.errored)
+    }
+
+    /// roll's runner couldn't run it (see [`Decision::errored`]).
+    pub fn errored(&self) -> bool {
+        self.decision.as_ref().is_some_and(|d| d.errored)
+    }
+}
+
+/// roll CI's decision for one check on one head.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Decision {
+    pub kind: DecisionKind,
+    /// Why, for people and agents ("skipped: nothing under crates/** changed since …").
+    pub reason: String,
+    /// `reused`: the changeset whose pass stands for this run (`cs_…`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    /// `deferred`: the stage that runs it instead (`queue` or `main`); `reused`: the stage the
+    /// pass came from (`change`, `queue` or `main`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    /// It failed once and ran again, its history saying it's flaky.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retried: bool,
+    /// roll couldn't run it (the runner, an image pull, its secrets): its result says nothing of
+    /// the check, so it neither passes, excuses nor is excused.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub errored: bool,
+    /// It couldn't run because of what its tree's own `roll.toml` asks for (an image that doesn't
+    /// exist, a secrets environment it may not have): the tree's failure, blamed like a failed
+    /// run (bisected, reverted), but never retried, learned from or kept for reuse.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unrunnable: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionKind {
+    /// It runs (the reason says what made it).
+    Run,
+    /// Nothing it reads changed: the only skip that counts as passed.
+    Skipped,
+    /// Not run on a change's head because a check it needs didn't pass. Never passed: where a
+    /// landing is decided (the queue, the default branch) it runs anyway.
+    Blocked,
+    /// A pass on the same inputs stands for it.
+    Reused,
+    /// This exact tree already passed it (the merge queue's batch, or a change's head).
+    TestedTree,
+    /// Left to a later stage that runs before (the merge queue) or right after (post-merge,
+    /// with auto-revert) the tree lands.
+    Deferred,
+    /// The merge queue's batch no longer declares it, because a trusted change in that batch
+    /// removed it from `roll.toml` (and no change in it owes the check as a deferral).
+    Removed,
+}
+
+impl DecisionKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DecisionKind::Run => "run",
+            DecisionKind::Skipped => "skipped",
+            DecisionKind::Blocked => "blocked",
+            DecisionKind::Reused => "reused",
+            DecisionKind::TestedTree => "tested_tree",
+            DecisionKind::Deferred => "deferred",
+            DecisionKind::Removed => "removed",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1151,6 +1268,14 @@ pub struct Change {
     pub review: Option<crate::review::ReviewSummary>,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+impl Change {
+    /// Its check named `name`: roll's runner's when there is one (an external report of the
+    /// same name never stands for it), else another source's.
+    pub fn check(&self, name: &str) -> Option<&Check> {
+        self.checks.iter().find(|k| k.name == name && k.source == "runner").or_else(|| self.checks.iter().find(|k| k.name == name))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

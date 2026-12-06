@@ -158,6 +158,19 @@ pub struct Row {
     /// anything else that would ask (an agent's policy, a quota, unusual use) refuses or lets it
     /// through instead. Clients don't make a person approve a poll.
     pub never_asks: bool,
+    /// How the same request only reads (Postgres SQL's `"read_only": true`), when its body decides
+    /// between reading and writing: a grant that may read there but not what was asked is told to
+    /// send that, never offered the write (docs/permissions.md, "Postgres SQL").
+    pub reads_with: Option<ReadsWith>,
+}
+
+/// The read form of a request whose body decides its action ([`Row::reads_with`]).
+#[derive(Clone, Copy, Debug)]
+pub struct ReadsWith {
+    /// The body field that makes it a read, set to `true`.
+    pub field: &'static str,
+    /// How a person and an agent send it, for the refusal.
+    pub how: &'static str,
 }
 
 /// What a route writes as the caller in another product ([`Row::writes_too`]).
@@ -431,7 +444,7 @@ impl Row {
 }
 
 const fn row(method: &'static str, route: &'static str, product: &'static str, act: Act, target: Tgt) -> Row {
-    Row { method, route, product, act, target, env: EnvFrom::None, path_query: None, reveals: &[], copies_from: None, index: None, index_prefix: "", lends: None, filters_itself: false, filters_index: false, secret_key: false, filters_keys: false, admin_if: None, admin_if_field: None, capable: &[], project_in_body: None, path_body: None, array_body: false, needs_too: None, standing: false, session_only: None, writes_too: None, never_asks: false }
+    Row { method, route, product, act, target, env: EnvFrom::None, path_query: None, reveals: &[], copies_from: None, index: None, index_prefix: "", lends: None, filters_itself: false, filters_index: false, secret_key: false, filters_keys: false, admin_if: None, admin_if_field: None, capable: &[], project_in_body: None, path_body: None, array_body: false, needs_too: None, standing: false, session_only: None, writes_too: None, never_asks: false, reads_with: None }
 }
 
 const R: Act = Act::Is(Action::Read);
@@ -525,6 +538,11 @@ impl Row {
 
     const fn never_asks(mut self) -> Row {
         self.never_asks = true;
+        self
+    }
+    /// See [`Row::reads_with`].
+    const fn reads_with(mut self, field: &'static str, how: &'static str) -> Row {
+        self.reads_with = Some(ReadsWith { field, how });
         self
     }
     /// See [`Row::secret_key`].
@@ -1559,7 +1577,9 @@ static ROWS: &[Row] = &[
     // SQL that isn't read-only runs as a role that owns the database's objects but is never the
     // superuser (pg-control's `SqlAs::Writer`), unless the grant may `admin` the endpoint; it
     // drops objects only if the grant may `delete` there.
-    row("POST", "/v1/endpoints/{id}/query", "postgres", Act::Body(sql_action), one(PG, "endpoint")).capable(&[Action::Admin, Action::Delete]),
+    row("POST", "/v1/endpoints/{id}/query", "postgres", Act::Body(sql_action), one(PG, "endpoint"))
+        .capable(&[Action::Admin, Action::Delete])
+        .reads_with("read_only", "`roll db sql --read-only`, the postgres_query tool, or `\"read_only\": true` in the body"),
     // Makes one of roll's short list of extensions that need a superuser (pg_stat_statements), as
     // roll's own SQL: a schema change, never the superuser in the caller's hands.
     row("POST", "/v1/endpoints/{id}/extensions", "postgres", W, one(PG, "endpoint")),
@@ -2161,6 +2181,9 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/secrets/projects/{project}/audit/verify", "secrets", R, one(&["project"], "project")),
     row("*", "/v1/secrets/projects/{project}/audit/sinks", "secrets", ADMIN, one(&["project"], "project")).reveals(&["secret"]),
     row("*", "/v1/secrets/projects/{project}/audit/sinks/", "secrets", ADMIN, one(&["project"], "project")),
+    // Pausing a sink or sending it a test event: where the audit log goes is the project admin's.
+    row("PATCH", "/v1/secrets/projects/{project}/audit/sinks/{id}", "secrets", ADMIN, one(&["project"], "project")),
+    row("POST", "/v1/secrets/projects/{project}/audit/sinks/{id}/test", "secrets", ADMIN, one(&["project"], "project")),
     row("PUT", "/v1/secrets/projects/{project}/required", "secrets", ADMIN, one(&["project"], "project")),
     // Identities mint tokens, as `tokens` does: seeing or changing them is the project admin's.
     row("*", "/v1/secrets/projects/{project}/identities", "secrets", ADMIN, one(&["project"], "project")),

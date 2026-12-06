@@ -90,8 +90,8 @@ export const HOSTS: Record<HostKind, Host> = {
   bitbucket: {
     kind: "bitbucket",
     issues: false,
-    name: "Bitbucket",
-    blurb: "Bitbucket Cloud",
+    name: "Bitbucket Cloud",
+    blurb: "bitbucket.org, by workspace",
     change: "pull request",
     sigil: "#",
     workspace: true,
@@ -121,6 +121,30 @@ export const HOSTS: Record<HostKind, Host> = {
         ],
         note: "A higher scope doesn't include a lower one: tick each.",
         placeholder: "ATATT3…",
+      },
+    ],
+  },
+  "bitbucket-dc": {
+    kind: "bitbucket-dc",
+    // Its issues are Jira's.
+    issues: false,
+    name: "Bitbucket Data Center",
+    blurb: "Your own Bitbucket server",
+    change: "pull request",
+    sigil: "#",
+    base: {
+      label: "Server address",
+      placeholder: "https://bitbucket.example.com",
+      hint: "The address you open it at, with its context path if it has one (https://example.com/bitbucket).",
+    },
+    credentials: [
+      {
+        label: "HTTP access token",
+        page: ({ base }) => (trim(base) ? `${trim(base)}/plugins/servlet/access-tokens/manage` : "https://confluence.atlassian.com/bitbucketserver/http-access-tokens-939515499.html"),
+        create: "An HTTP access token: a project's or a repository's (its settings → HTTP access tokens), or a personal one on an account made for roll.",
+        scopes: ["Repository admin"],
+        note: "Admin lets roll add its webhook and read branch permissions. Approving as roll needs the personal kind.",
+        placeholder: "HTTP access token",
       },
     ],
   },
@@ -178,7 +202,7 @@ export const HOSTS: Record<HostKind, Host> = {
 };
 
 /** The order the connect list offers them: GitHub first (most people have it), a plain remote last. */
-export const HOST_ORDER: HostKind[] = ["github", "gitlab", "bitbucket", "gitea", "azure", "git"];
+export const HOST_ORDER: HostKind[] = ["github", "gitlab", "bitbucket", "bitbucket-dc", "gitea", "azure", "git"];
 
 /** A host's name inside a sentence, for a kind the server may know and this dashboard doesn't yet. */
 export const hostName = (kind: string) => (kind in HOSTS ? (HOSTS[kind as HostKind].short ?? HOSTS[kind as HostKind].name) : kind);

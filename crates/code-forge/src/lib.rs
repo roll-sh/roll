@@ -9,7 +9,7 @@
 //! - [`event`]: a webhook delivery, verified and read into an [`Event`].
 //! - [`Mirror`]: when to push roll's landed head to a host, so thousands of landings become one
 //!   fast-forward push.
-//! - [`gitlab`], [`bitbucket`], [`gitea`] (Forgejo and Codeberg too), [`azure`]: the hosts;
+//! - [`gitlab`], [`bitbucket`] (Cloud), [`bitbucket_dc`] (Data Center), [`gitea`] (Forgejo and Codeberg too), [`azure`]: the hosts;
 //!   [`git`]: any git remote over HTTPS, with no API.
 //! - [`connect()`]: one way from a connection to an `Arc<dyn Forge>`, and a delivery to its
 //!   host's `verify` and `parse`.
@@ -26,6 +26,7 @@
 
 pub mod azure;
 pub mod bitbucket;
+pub mod bitbucket_dc;
 pub mod body;
 pub mod connect;
 pub mod draft;

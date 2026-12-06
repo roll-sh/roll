@@ -874,6 +874,8 @@ static TOOLS: &[Tool] = &[
             q("source", Ty::Str, "Only rows of this kind: mcp (tool calls), api (token requests), session (people's changes), product (products' events), access (changes to tokens), accounts (sign-ins), gateway (sign-ins to MCP servers)"),
             q("product", Ty::Str, "Only this product"),
             q("decision", Ty::Str, "allow, deny or ask"),
+            q("since", Ty::Int, "Only rows at or after this time (unix ms)"),
+            q("before", Ty::Int, "Only rows before this time (unix ms); also the next page: the oldest row's at"),
             q("limit", Ty::Int, "At most (default 100)"),
         ],
     ),

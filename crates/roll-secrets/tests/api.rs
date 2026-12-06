@@ -3887,6 +3887,44 @@ async fn the_audit_log_exports_and_streams_to_a_sink_without_values() {
     assert_eq!((b["status"].as_str(), b["error"].as_str().is_some_and(|e| e.contains("isn't on this project's canvas"))), (Some("error"), true), "{b}");
     assert_eq!(api.sent.0.lock().unwrap().iter().skip(before).filter(|x| x["sink"] == bucket["id"]).count(), 0);
 
+    let sweep = || async {
+        let s = api.secrets.clone();
+        tokio::task::spawn_blocking(move || s.sweep().unwrap()).await.unwrap();
+    };
+    let id = sink["id"].as_str().unwrap().to_string();
+    let batches = |id: &str| api.sent.0.lock().unwrap().iter().filter(|b| b["sink"] == id && b.get("test").is_none()).cloned().collect::<Vec<_>>();
+    // Made with the operator's token, as an admin's session's were before sinks recorded the
+    // person: health says so, by its host.
+    let health = api.ok(Method::GET, "/health", None).await;
+    assert!(health.as_array().unwrap().iter().any(|f| f["issue"] == "operator_made" && f["key"] == id.as_str() && f["detail"].as_str().unwrap().contains("siem.example")), "{health}");
+    // A test event goes as a batch does, and says whether it was taken.
+    let t = api.ok(Method::POST, &format!("/audit/sinks/{id}/test"), Some(json!({}))).await;
+    assert_eq!(t["ok"], true, "{t}");
+    assert!(api.sent.0.lock().unwrap().iter().any(|b| b["sink"] == id.as_str() && b["test"] == true && b["events"][0]["action"] == "sink.test"));
+    // Paused, it holds its rows (after its own sink.pause); resumed, it takes them.
+    assert_eq!(api.ok(Method::PATCH, &format!("/audit/sinks/{id}"), Some(json!({ "paused": true }))).await["status"], "paused");
+    sweep().await;
+    let held = batches(&id).len();
+    api.set("production", "HELD", "x-held").await;
+    api.db.write(|c| c.execute("UPDATE audit SET at = at - 60000", ())).unwrap();
+    sweep().await;
+    assert_eq!(batches(&id).last().unwrap()["events"].as_array().unwrap().last().unwrap()["action"], "sink.pause");
+    assert_eq!(batches(&id).len(), held, "nothing after its pause");
+    api.ok(Method::PATCH, &format!("/audit/sinks/{id}"), Some(json!({ "paused": false }))).await;
+    api.db.write(|c| c.execute("UPDATE audit SET at = at - 60000", ())).unwrap();
+    sweep().await;
+    assert!(batches(&id).last().unwrap()["events"].as_array().unwrap().iter().any(|e| e["action"] == "secrets.write" && e["keys"] == json!(["HELD"])));
+    // Deleted, it first takes every row up to its own sink.delete (the ones just written too,
+    // without waiting for them to settle), then goes.
+    api.set("production", "LAST", "x-last").await;
+    api.ok(Method::DELETE, &format!("/audit/sinks/{id}"), None).await;
+    let listed = api.ok(Method::GET, "/audit/sinks", None).await;
+    assert_eq!(listed.as_array().unwrap().iter().find(|x| x["id"] == id.as_str()).unwrap()["status"], "closing");
+    sweep().await;
+    let last: Vec<String> = batches(&id).last().unwrap()["events"].as_array().unwrap().iter().map(|e| e["action"].as_str().unwrap().to_string()).collect();
+    assert_eq!(last[last.len() - 2..], ["secrets.write", "sink.delete"], "{last:?}");
+    assert!(!api.ok(Method::GET, "/audit/sinks", None).await.to_string().contains(&id), "gone once it took them");
+
     let (_, csv) = api.call(Method::GET, "/audit?format=csv", None).await;
     let csv = csv.as_str().unwrap();
     assert!(csv.starts_with("id,at,actor,action,") && csv.contains("\"secrets.export\"") && !csv.contains("sk_live"));
@@ -5115,6 +5153,32 @@ async fn datadog_keys_rotate_and_a_refused_rotation_is_rotation_failed() {
     assert_eq!(events["events"][0]["key"], "DD_API_KEY", "{events}");
     assert!(events.to_string().contains("datadog answered 403"), "{events}");
     assert_eq!(api.values("production", "/").await["values"]["DD_API_KEY"], "fake-dd-api_keys-3", "the key in use stays");
+    let failing = async || api.ok(Method::GET, "/health", None).await.as_array().unwrap().iter().filter(|f| f["issue"] == "rotation_failing" && f["key"] == "DD_API_KEY").count();
+    assert_eq!(failing().await, 1);
+    // Given up on: unlinked and set by hand, nothing is failing any more.
+    api.sent.10.refuse.store(false, std::sync::atomic::Ordering::Relaxed);
+    api.ok(Method::PUT, "/environments/production/secrets/DD_API_KEY", Some(json!({ "value": "fake-static-dd-key", "link": null }))).await;
+    assert_eq!(failing().await, 0);
+}
+
+#[tokio::test]
+async fn a_key_read_only_through_an_import_isnt_unread() {
+    let api = Api::new().await;
+    api.ok(Method::PUT, "/environments/staging/secrets/SENTRY_DSN?path=/shared", Some(json!({ "value": "https://fake-dsn@sentry.example/1" }))).await;
+    api.ok(Method::PUT, "/environments/staging/secrets/OLD_TOKEN?path=/old", Some(json!({ "value": "fake-old-token" }))).await;
+    api.ok(Method::PUT, "/environments/staging/imports?path=/api", Some(json!([{ "environment": "staging", "path": "/shared" }]))).await;
+    // The api folder's service reads it; nobody reads /shared itself, nor /old.
+    let token = api.token(json!({ "name": "api", "environments": ["staging"], "actions": ["read", "reveal"] }));
+    let (s, v) = api.req(Method::GET, "/environments/staging/values?path=/api", None, Some(token.as_str())).await;
+    assert!(s == StatusCode::OK && v["values"]["SENTRY_DSN"].is_string(), "{s} {v}");
+    // Both set long ago.
+    let p = api.project.clone();
+    api.db.write(move |c| c.execute("UPDATE secrets SET updated_at = updated_at - 100 * 86400000 WHERE project_id = ?", [p.as_str()])).unwrap();
+    let unread: Vec<String> = api.ok(Method::GET, "/health", None).await.as_array().unwrap().iter().filter(|f| f["issue"] == "unread").map(|f| format!("{}:{}", f["path"].as_str().unwrap(), f["key"].as_str().unwrap())).collect();
+    assert_eq!(unread, ["/old:OLD_TOKEN"], "a key read through an import is read");
+    // Insights in its own folder say when, too.
+    let i = api.ok(Method::GET, "/environments/staging/insights?path=/shared", None).await;
+    assert!(i["keys"].as_array().unwrap().iter().any(|k| k["key"] == "SENTRY_DSN" && k["last_read_at"].is_i64()), "{i}");
 }
 
 #[tokio::test]

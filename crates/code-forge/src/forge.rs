@@ -15,7 +15,11 @@ use serde::{Deserialize, Serialize};
 pub enum HostKind {
     GitHub,
     GitLab,
+    /// Bitbucket Cloud.
     Bitbucket,
+    /// Bitbucket Data Center (formerly Bitbucket Server): someone's own server.
+    #[serde(rename = "bitbucket-dc")]
+    BitbucketDc,
     /// Gitea, Forgejo and Codeberg: one API.
     Gitea,
     Azure,
@@ -23,7 +27,8 @@ pub enum HostKind {
 }
 
 impl HostKind {
-    pub const ALL: [HostKind; 6] = [HostKind::GitHub, HostKind::GitLab, HostKind::Bitbucket, HostKind::Gitea, HostKind::Azure, HostKind::Git];
+    pub const ALL: [HostKind; 7] =
+        [HostKind::GitHub, HostKind::GitLab, HostKind::Bitbucket, HostKind::BitbucketDc, HostKind::Gitea, HostKind::Azure, HostKind::Git];
 
     /// The name in the API, in `repos.source` and before `#` in a draft's `external_id`.
     pub fn as_str(self) -> &'static str {
@@ -31,6 +36,8 @@ impl HostKind {
             HostKind::GitHub => "github",
             HostKind::GitLab => "gitlab",
             HostKind::Bitbucket => "bitbucket",
+            // The product's name since Bitbucket Server ended (2024): what its people search for.
+            HostKind::BitbucketDc => "bitbucket-dc",
             HostKind::Gitea => "gitea",
             HostKind::Azure => "azure",
             HostKind::Git => "git",
@@ -47,6 +54,7 @@ impl HostKind {
         match self {
             HostKind::GitHub | HostKind::Gitea => Some(format!("refs/pull/{number}/head")),
             HostKind::GitLab => Some(format!("refs/merge-requests/{number}/head")),
+            HostKind::BitbucketDc => Some(format!("refs/pull-requests/{number}/from")),
             // Azure only keeps the would-be merge (`refs/pull/N/merge`), Bitbucket Cloud nothing.
             HostKind::Azure | HostKind::Bitbucket | HostKind::Git => None,
         }

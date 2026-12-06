@@ -1,4 +1,4 @@
-import { Check, Copy, Download, Plus, Radio, ShieldAlert, ShieldCheck, Trash2 } from "lucide-react";
+import { Check, Copy, Download, Pause, Play, Plus, Radio, Send, ShieldAlert, ShieldCheck, Trash2 } from "lucide-react";
 import { copySecret } from "@/lib/clipboard";
 import { useEffect, useState } from "react";
 import type { AuditEntry, AuditFilter, AuditFormat, Sink, SinkFormat } from "@/lib/secrets-api";
@@ -230,6 +230,8 @@ export function Streams() {
   const [made, setMade] = useState<{ host: string; secret: string } | null>(null);
   const [copied, setCopied] = useState(false);
   const [deleting, setDeleting] = useState<string | null>(null);
+  // A test event's answer, by sink.
+  const [tested, setTested] = useState<Record<string, string>>({});
   // An HTTPS endpoint, or a roll bucket, search index or stream topic of this project's canvas.
   // A SIEM's own format is an HTTPS endpoint with its token.
   const urlOk = format === "roll" ? /^https:\/\/[^\s/]+/.test(url.trim()) || /^bucket:[a-z0-9][a-z0-9.-]{1,62}$/.test(url.trim()) || /^search:[^\s/]+\/[a-z0-9][a-z0-9._-]{0,254}$/.test(url.trim()) || /^stream:[^\s/]+\/[A-Za-z0-9._-]{1,249}$/.test(url.trim()) : /^https:\/\/[^\s/]+/.test(url.trim()) && token.trim() !== "";
@@ -258,6 +260,17 @@ export function Streams() {
       () => (setDeleting(null), sinks.reload()),
       (e) => setError(errorText(e)),
     );
+  const pause = (s: Sink) =>
+    api.pauseSink(s.id, s.status !== "paused").then(
+      () => sinks.reload(),
+      (e) => setError(errorText(e)),
+    );
+  const test = (s: Sink) =>
+    api.testSink(s.id).then(
+      (t) => (setTested((m) => ({ ...m, [s.id]: t.ok ? "took the test event" : `didn't take the test event: ${t.error ?? ""}` })), sinks.reload()),
+      (e) => setError(errorText(e)),
+    );
+  const statusText = (s: Sink) => (s.status === "new" ? "nothing sent yet" : s.status === "closing" ? "deleted: taking its last rows" : s.status === "error" && s.failing_since ? `failing, first ${ago(s.failing_since)}` : s.status);
 
   return (
     <Section
@@ -268,7 +281,7 @@ export function Streams() {
         </button>
       }
     >
-      <p className="mb-2 text-[11.5px] text-muted">New audit rows go to each HTTPS endpoint in order, in batches of up to 200; a failed batch is sent again 5 minutes later.</p>
+      <p className="mb-2 text-[11.5px] text-muted">New audit rows go to each HTTPS endpoint in order, in batches of up to 200; a failed batch is sent again, waiting longer after each failure (up to an hour). A paused or deleted stream first takes the row that says so.</p>
       <ErrorNote error={error ?? sinks.error} onDismiss={error ? () => setError(null) : undefined} className="mb-2" />
       {made && (
         <div className="fade-in mb-3 rounded-xl border border-accent/40 bg-panel p-3 shadow-card inset-shadow-highlight" role="status">
@@ -356,15 +369,30 @@ export function Streams() {
                   {host(s.url)}
                 </span>
                 {s.format !== "roll" && <span className="rounded-full border border-line-2 px-1.5 text-[10.5px] text-muted">{{ splunk: "Splunk", datadog: "Datadog", bearer: "bearer" }[s.format]}</span>}
-                <span className={`text-[11.5px] ${s.status === "error" ? "text-danger" : "text-muted"}`}>{s.status === "new" ? "nothing sent yet" : s.status}</span>
+                <span className={`text-[11.5px] ${s.status === "error" ? "text-danger" : "text-muted"}`}>{statusText(s)}</span>
                 {s.error && (
                   <span className="min-w-0 basis-full truncate pl-6.5 text-[11.5px] text-danger" title={s.error}>
                     {s.error}
                   </span>
                 )}
+                {tested[s.id] && (
+                  <span className="min-w-0 basis-full truncate pl-6.5 text-[11.5px] text-muted" role="status">
+                    {host(s.url)} {tested[s.id]}
+                  </span>
+                )}
                 <span className="ml-auto text-[11px] text-subtle">
                   {s.delivered_at ? `last delivered ${ago(s.delivered_at)}` : `added ${ago(s.created_at)}`} · <ActorMark who={s.created_by} />
                 </span>
+                {s.status !== "closing" && (
+                  <span className="flex gap-1">
+                    <button className={ghost} onClick={() => void test(s)} aria-label={`Send a test event to ${host(s.url)}`} title="Send a test event">
+                      <Send className="size-3.5" />
+                    </button>
+                    <button className={ghost} onClick={() => void pause(s)} aria-label={`${s.status === "paused" ? "Resume" : "Pause"} the stream to ${host(s.url)}`} title={s.status === "paused" ? "Resume: it takes every row since it paused" : "Pause: it holds the rows until you resume it"}>
+                      {s.status === "paused" ? <Play className="size-3.5" /> : <Pause className="size-3.5" />}
+                    </button>
+                  </span>
+                )}
                 {deleting === s.id ? (
                   <span className="flex gap-1">
                     <button className={dangerButton} onClick={() => del(s)}>
