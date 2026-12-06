@@ -25,6 +25,7 @@ import { loadOrgs } from "@/lib/org-scope";
 import { confirmAction } from "../confirm-dialog";
 import { NameHint, useOwnerName } from "../code/names";
 import { btn, Connecting, CopyButton, danger, ErrorNote, input, primary, useCopy } from "../ui";
+import { useSiteHost } from "@/lib/site";
 
 /** The org-only settings sections, in the settings nav's order (`OwnerSettings`). */
 export const ORG_SECTIONS = [
@@ -309,11 +310,12 @@ function BasePermissions({ org, onChanged }: { org: Org; onChanged: () => void }
 /** A new name: the old one keeps leading here (301 at the API, 308 for pages) until someone takes it. */
 function Rename({ org }: { org: Org }) {
   const navigate = useNavigate();
+  const site = useSiteHost();
   const [name, setName] = useState("");
   const status = useOwnerName(name === org.name ? "" : name);
   const { busy, error, run } = useAction(async () => {});
   return (
-    <Section id="rename" title="Rename" lead={`roll.sh/${org.name} and its repositories' old addresses redirect to the new name until someone takes the old one.`}>
+    <Section id="rename" title="Rename" lead={`${site}/${org.name} and its repositories' old addresses redirect to the new name until someone takes the old one.`}>
       <form
         className="flex flex-wrap items-start gap-2 rounded-xl border border-line bg-panel p-4"
         onSubmit={(e) => {
@@ -329,7 +331,7 @@ function Rename({ org }: { org: Org }) {
         <span className="min-w-0 flex-1">
           <input aria-label="New name" className={`${input} h-8 w-full font-mono`} value={name} placeholder={org.name} onChange={(e) => setName(e.target.value.toLowerCase())} spellCheck={false} autoComplete="off" />
           <span className="mt-1 block">
-            <NameHint status={status} available={`roll.sh/${name} is free`} />
+            <NameHint status={status} available={`${site}/${name} is free`} />
           </span>
         </span>
         <button type="submit" className={`${btn} h-8`} disabled={status.state !== "available" || busy !== null}>
