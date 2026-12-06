@@ -539,11 +539,13 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Other threads' dashboard work as it lands**: roll CI's runs and live logs (#2030), previews'
+1. **Billing and the org pages with real data, on a phone and in light mode**: driven only at 1440
+   px in dark; the sweep sees billing off ("not set up"). With the stand-ins on: a person's and an
+   org's billing (usage past included, past due), the compare table, org settings and the switcher,
+   at 390 px and in light, then axe on them.
+2. **Other threads' dashboard work as it lands**: roll CI's runs and live logs (#2030), previews'
    flows on their own data (fix/roll-previews-flow-data), the code hosts' agents' Add a project
    (#2015, swept; it needs a connected host to drive). Sweep, axe and drive each.
-2. **An org's billing as its owner**: a person's is driven (#2058); an org's Checkout and portal,
-   and a member's read-only view, wait on sign-in codes (an address gets a few an hour).
 3. **"Make a flow from this" under a real session replay (#2005, #1963)**: the settings side is
    driven (#2024, #2035). No one has a local recipe for a recorded session yet: the upload needs a
    team visitor's ticket through the proxy (docs/previews.md, "Sessions kept without a note"); the
@@ -892,6 +894,15 @@ own `scripts/preview-cost.sh` kept running, people signed in through a mail outb
 - Moving a project into an org or out of one was a click, though either changes who reaches it
   (org members get its base role; leaving ends their leases and confined tokens). Both ask and say
   so (#2059).
+- An org's billing as its owner, and billing's whole lifecycle, on the stand-ins (bea's org: Team
+  through Checkout; usage fed through the machines feed past the included $100; a failed payment,
+  the invoice paid, the subscription cancelled): overage, a projection held at the cap, the day the
+  cap is reached, spend by machine, a settled statement, the past-due banner and the fall back to
+  free all hold. Reached from an org's settings, its billing kept the person's own context (the
+  sidebar's card said their own Pro beside the org's Team); billing follows the page's owner now,
+  as projects did (`useFollowScope`, #2062). A failed payment showed only on billing and Home; the
+  sidebar's card says it on every page (#2064). The drives keep each person's session now
+  (`review-1206/lib-head.mjs.txt`), so sign-in codes aren't spent.
 
 Looked at and fixed on 2026-12-02:
 - Other threads' new pages this week (MCP gateway's project servers and prompts, access's "who
