@@ -60,23 +60,23 @@ export function OwnerHero({
             </h1>
             <p className="mt-1 font-mono text-[13px] text-subtle">@{o.name}</p>
             {o.bio && <p className="mt-3 max-w-2xl text-[14px] leading-relaxed text-pretty text-muted">{o.bio}</p>}
-            <dl className="mt-4 flex flex-wrap items-center gap-x-5 gap-y-1.5 text-[13px] text-muted">
+            <ul className="mt-4 flex flex-wrap items-center gap-x-5 gap-y-1.5 text-[13px] text-muted">
               {o.url && (
-                <div className="flex min-w-0 items-center gap-1.5">
+                <li className="flex min-w-0 items-center gap-1.5">
                   <Link2 className="size-3.5 shrink-0 text-subtle" />
                   <a href={o.url} rel="nofollow noreferrer" target="_blank" className="truncate text-accent hover:underline">
                     {o.url.replace(/^https?:\/\//, "")}
                   </a>
-                </div>
+                </li>
               )}
-              <div className="text-subtle">Joined {formatDate(o.created_at)}</div>
-              <div>
+              <li className="text-subtle">Joined {formatDate(o.created_at)}</li>
+              <li>
                 <span className="font-mono text-fg tabular-nums">{formatCount(repos)}</span> {repos === 1 ? "repository" : "repositories"}
-              </div>
-              <div>
+              </li>
+              <li>
                 <span className="font-mono text-fg tabular-nums">{formatCount(merges)}</span> {merges === 1 ? "merge" : "merges"} today
-              </div>
-            </dl>
+              </li>
+            </ul>
           </div>
         </div>
         <nav className="mt-8 -mb-px flex gap-1 overflow-x-auto scroll-fade-x [scrollbar-width:none]" aria-label="Owner">
