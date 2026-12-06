@@ -182,7 +182,15 @@ it("lucide icons are 14-16 px, never 12", () => {
  * canvas's cards (keys of their own), the drawer's backdrop, wrappers that stop a click reaching
  * the row they sit in, and tasks' error line, which a click dismisses.
  */
-const CLICK_ONLY_ALLOWED = new Set(["app-shell.tsx <div>", "apps/deployments.tsx <div>", "tasks/messages.tsx <span>", "tasks/schedules.tsx <div>", "tasks/tasks.tsx <p>"]);
+const CLICK_ONLY_ALLOWED = new Set([
+  "app-shell.tsx <div>",
+  "apps/deployments.tsx <div>",
+  "tasks/messages.tsx <span>",
+  "tasks/schedules.tsx <div>",
+  "tasks/tasks.tsx <p>",
+  // A README's body catches its own links' clicks (an Enter on a link is a click too).
+  "repo/sections.tsx <div>",
+]);
 
 it("rows and cells that open something on a click take the keyboard too", () => {
   const tags = new Set(["li", "tr", "td", "div", "span", "p", "section", "article", "img", "header", "footer", "label", "h2", "h3"]);

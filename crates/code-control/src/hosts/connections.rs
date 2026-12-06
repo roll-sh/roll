@@ -47,9 +47,14 @@ pub struct Connection {
     /// When the host was last asked who the token is (`None`: not yet).
     #[serde(skip)]
     pub learned_at: Option<i64>,
+    /// When the host last refused the token (401: revoked, expired), until a call with it works
+    /// again or it's replaced ([`Code::replace_host_token`]).
+    pub refused_at: Option<i64>,
+    /// When the token was last replaced in place.
+    pub replaced_at: Option<i64>,
 }
 
-const COLS: &str = "id, owner_id, kind, base_url, scheme, username, workspace, label, created_by, created_at, account, account_note, account_id, product, learned_at";
+const COLS: &str = "id, owner_id, kind, base_url, scheme, username, workspace, label, created_by, created_at, account, account_note, account_id, product, learned_at, refused_at, replaced_at";
 
 fn row(r: &code_sql::Row<'_>) -> code_sql::Result<Option<Connection>> {
     let Some(kind) = HostKind::parse(&r.get::<_, String>(2)?) else { return Ok(None) };
@@ -69,6 +74,8 @@ fn row(r: &code_sql::Row<'_>) -> code_sql::Result<Option<Connection>> {
         account_id: r.get(12)?,
         product: r.get(13)?,
         learned_at: r.get(14)?,
+        refused_at: r.get(15)?,
+        replaced_at: r.get(16)?,
     }))
 }
 
@@ -105,15 +112,17 @@ pub(crate) fn login(code: &Code, id: &str, owner_id: &str) -> Result<Login> {
     Ok(Login { scheme, username, token: Secret::new(token), workspace })
 }
 
-/// What the host said the connection's token acts as (`Ok`), or why it can't say (`Err`).
-pub(crate) fn set_account(code: &Code, id: &str, account: std::result::Result<&code_forge::Me, &str>) -> Result<()> {
+/// What the host said the connection's token acts as (`Ok`), or why it can't say (`Err`), asked at
+/// `asked`: an answer about a token replaced since is the old token's, and is dropped.
+pub(crate) fn set_account(code: &Code, id: &str, asked: i64, account: std::result::Result<&code_forge::Me, &str>) -> Result<()> {
     let (name, account_id, product, note) = match account {
         Ok(me) => (Some(me.name.chars().take(200).collect::<String>()), me.id.clone(), me.product.clone(), None),
         Err(why) => (None, None, None, Some(why.to_string())),
     };
     code.db.sql().execute(
-        "UPDATE host_connections SET account = ?, account_id = ?, product = COALESCE(?, product), account_note = ?, learned_at = ? WHERE id = ?",
-        params![name, account_id, product, note, crate::db::now(), id],
+        "UPDATE host_connections SET account = ?, account_id = ?, product = COALESCE(?, product), account_note = ?, learned_at = ? \
+         WHERE id = ? AND COALESCE(replaced_at, 0) < ?",
+        params![name, account_id, product, note, crate::db::now(), id, asked],
     )?;
     Ok(())
 }
@@ -124,6 +133,42 @@ pub(crate) fn never_note(e: &code_forge::ForgeError) -> String {
         "the host doesn't say which account this token is ({e}), so roll can't tell its own comments and approvals there from a person's: \
          @roll commands from the host's comments and the host's approvals aren't read for its repos"
     )
+}
+
+/// What the host said of a call made with connection `id`'s token, begun at `asked`: a 401 marks
+/// the token refused (unless it was replaced since the call began: the refusal was the old
+/// token's), and a call that worked clears that (unless the refusal came after the call began: a
+/// slow answer from before the token was revoked says nothing about it now).
+pub(crate) fn heard<T>(code: &Code, id: &str, asked: i64, answer: &code_forge::Result<T>) {
+    let done = match answer {
+        Ok(_) => code.db.sql().execute("UPDATE host_connections SET refused_at = NULL WHERE id = ? AND refused_at IS NOT NULL AND refused_at <= ?", params![id, asked]),
+        Err(code_forge::ForgeError::Unauthorized) => code.db.sql().execute(
+            "UPDATE host_connections SET refused_at = ? WHERE id = ? AND refused_at IS NULL AND COALESCE(replaced_at, 0) < ?",
+            params![crate::db::now(), id, asked],
+        ),
+        Err(_) => return,
+    };
+    if let Err(e) = done {
+        tracing::warn!(connection = %id, error = %e, "noting whether the host took a connection's token");
+    }
+}
+
+/// A host's refusal of a token being checked, in words for the person who gave it.
+fn checked(kind: HostKind, e: code_forge::ForgeError) -> Error {
+    match e {
+        code_forge::ForgeError::Unauthorized | code_forge::ForgeError::NotFound => Error::Unprocessable(format!("{} refused the token", kind.display())),
+        e @ (code_forge::ForgeError::Transient(_) | code_forge::ForgeError::RateLimited { .. }) => Error::Unprocessable(format!("couldn't reach {}: {e}", kind.display())),
+        e => forge_error(e),
+    }
+}
+
+/// Whether the host's account `me` is the one connection `c` was made as: by the host's id for it
+/// when both have one, else by name. `None`: the connection never learned its account.
+fn same_account(c: &Connection, me: &code_forge::Me) -> Option<bool> {
+    match (&c.account_id, &me.id) {
+        (Some(a), Some(b)) => Some(a == b),
+        _ => c.account.as_ref().map(|a| a.eq_ignore_ascii_case(me.name.chars().take(200).collect::<String>().as_str())),
+    }
 }
 
 /// A plain remote's own login, if it was given one.
@@ -240,11 +285,7 @@ impl Code {
         // The host's word that the token works, before anything is kept.
         let login = Login { scheme: scheme.clone(), username: username.clone(), token: Secret::new(token), workspace: workspace.clone() };
         let forge = self.host_forge(kind, &base, Some(login))?;
-        forge.repositories(PageRequest { limit: 1, ..Default::default() }).await.map_err(|e| match e {
-            code_forge::ForgeError::Unauthorized | code_forge::ForgeError::NotFound => Error::Unprocessable(format!("{} refused the token", kind.display())),
-            e @ (code_forge::ForgeError::Transient(_) | code_forge::ForgeError::RateLimited { .. }) => Error::Unprocessable(format!("couldn't reach {}: {e}", kind.display())),
-            e => forge_error(e),
-        })?;
+        forge.repositories(PageRequest { limit: 1, ..Default::default() }).await.map_err(|e| checked(kind, e))?;
         // Who it acts as, so what roll writes there is recognised when it comes back. A host that
         // can't answer now is asked again when it's needed; one that can't say at all is noted.
         let (me, account_note, learned_at) = match forge.whoami().await {
@@ -268,6 +309,8 @@ impl Code {
             account_id: me.as_ref().and_then(|m| m.id.clone()),
             product: me.and_then(|m| m.product),
             learned_at,
+            refused_at: None,
+            replaced_at: None,
         };
         let sealed = sealer.seal(&token_scope(&c.id), token);
         self.db.write(|db| {
@@ -301,6 +344,111 @@ impl Code {
         Ok(())
     }
 
+    /// `PUT /v1/code/owners/{owner}/hosts/{id}` `{token, username?, scheme?}`: the connection's
+    /// token replaced in place (one the host refused, or rotated), so its repositories stay
+    /// connected. The host must take the new token, and it must act as the account the connection
+    /// was made as (by the host's id for it, else its name): a token of another account would
+    /// silently re-point every repository connected through it, so that is a new connection and
+    /// `PUT …/remote` repo by repo. A connection that never learned its account (its host couldn't
+    /// say) needs the new token to reach each of its repositories instead, as the same repository
+    /// by the host's id. Bitbucket's workspace and the base URL stay. Then the repositories are
+    /// woken: their next look runs now, and their mirrors retry within their backoff.
+    pub async fn replace_host_token(self: &std::sync::Arc<Self>, caller: &Caller, owner: &str, id: &str, input: &Value) -> Result<Connection> {
+        let o = self.host_owner(caller, owner, true)?;
+        let c = get(self, id)?.filter(|c| c.owner_id == o.id).ok_or_else(|| Error::NotFound(format!("host connection {id}")))?;
+        let s = |k: &str| input.get(k).and_then(Value::as_str).map(str::trim).filter(|v| !v.is_empty());
+        let token = s("token").ok_or_else(|| Error::Invalid("token is required".into()))?;
+        let username = s("username").map(str::to_string).or_else(|| c.username.clone());
+        let scheme = s("scheme").map(|v| v.to_ascii_lowercase()).filter(|v| v.len() <= 20).or_else(|| c.scheme.clone());
+        let sealer = sealer(self)?;
+        let host = match c.product.as_deref() {
+            Some("forgejo") => "Forgejo",
+            _ => c.kind.display(),
+        };
+        let login = Login { scheme: scheme.clone(), username: username.clone(), token: Secret::new(token), workspace: c.workspace.clone() };
+        let forge = self.host_forge(c.kind, &c.base_url, Some(login))?;
+        forge.repositories(PageRequest { limit: 1, ..Default::default() }).await.map_err(|e| checked(c.kind, e))?;
+        let (me, never) = match forge.whoami().await {
+            Ok(me) => (Some(me), None),
+            Err(e @ (code_forge::ForgeError::Transient(_) | code_forge::ForgeError::RateLimited { .. })) => {
+                return Err(Error::Unprocessable(format!("couldn't ask {host} which account the token is ({e}): try again")));
+            }
+            Err(e) => (None, Some(never_note(&e))),
+        };
+        let was = c.account.as_deref().unwrap_or("the account it was made as");
+        match (me.as_ref().map(|m| same_account(&c, m)), c.account.is_some() || c.account_id.is_some()) {
+            (Some(Some(true)), _) => {}
+            (Some(Some(false)), _) => {
+                let now = me.as_ref().map(|m| m.name.as_str()).unwrap_or_default();
+                return Err(Error::Conflict(format!(
+                    "this token is {now}'s on {host}, and the connection is {was}'s: replacing it would move every repository connected through it to \
+                     another account. Add it as a new connection and reconnect the repositories you mean to move through it"
+                )));
+            }
+            (None, true) => {
+                return Err(Error::Unprocessable(format!("{host} doesn't say which account this token is, so roll can't tell it's {was}'s")));
+            }
+            // The connection never learned its account: the new token must reach every repository
+            // connected through it, as the same repository.
+            _ => {
+                let repos: Vec<Remote> = remote_repos(self)?
+                    .iter()
+                    .filter(|r| r.owner_id == o.id)
+                    .filter_map(remote_of)
+                    .filter(|rm| rm.connected && rm.connection.as_deref() == Some(id))
+                    .collect();
+                for rm in repos {
+                    let by = rm.id.clone().unwrap_or_else(|| rm.path.clone());
+                    let found = match forge.repository(&code_forge::RepoPath(by)).await {
+                        Err(code_forge::ForgeError::Unsupported { .. }) => forge.repository(&rm.repo_path()).await,
+                        found => found,
+                    };
+                    match found {
+                        Ok(r) if rm.id.as_deref().is_none_or(|i| i == r.id) => {}
+                        Ok(_) | Err(code_forge::ForgeError::NotFound | code_forge::ForgeError::Unauthorized) => {
+                            return Err(Error::Conflict(format!(
+                                "this token doesn't reach {} on {host} as the connection did, so it may be another account's: add it as a new connection",
+                                rm.path
+                            )));
+                        }
+                        Err(e) => return Err(checked(c.kind, e)),
+                    }
+                }
+            }
+        }
+        let (account, account_id, product) = match &me {
+            Some(m) => (Some(m.name.chars().take(200).collect::<String>()), m.id.clone(), m.product.clone()),
+            None => (None, None, None),
+        };
+        let sealed = sealer.seal(&token_scope(id), token);
+        let now = crate::db::now();
+        self.db.write(|db| {
+            db.execute(
+                "UPDATE host_connections SET token = ?, scheme = ?, username = ?, account = COALESCE(?, account), account_id = COALESCE(?, account_id), \
+                 product = COALESCE(?, product), account_note = ?, learned_at = ?, refused_at = NULL, replaced_at = ? WHERE id = ? AND owner_id = ?",
+                params![sealed, scheme, username, account, account_id, product, never, now, now, id, o.id],
+            )?;
+            Ok(())
+        })?;
+        for r in remote_repos(self)?.into_iter().filter(|r| remote_of(r).is_some_and(|rm| rm.connected && rm.connection.as_deref() == Some(id))) {
+            super::trust::forget(self, &r.id);
+            if self.cluster().is_some() && !self.owns_repo(&r.id) {
+                self.kick_owner(&r.id);
+                continue;
+            }
+            super::resume(self, &r);
+            if r.import.as_ref().and_then(|i| i["state"].as_str()) == Some("done") && tokio::runtime::Handle::try_current().is_ok() {
+                let (code, repo) = (self.clone(), r.id.clone());
+                tokio::spawn(async move {
+                    if let Some(Err(e)) = code.while_owner(&repo, super::sync::reconcile(&code, &repo)).await {
+                        tracing::warn!(repo = %repo, error = %e, "reconciling with the host after its token was replaced");
+                    }
+                });
+            }
+        }
+        get(self, id)?.ok_or_else(|| Error::NotFound(format!("host connection {id}")))
+    }
+
     /// `GET /v1/code/owners/{owner}/hosts/{id}/repos?cursor=&search=&limit=`: what the connection
     /// reaches, for the picker, each with the roll repo it's connected to.
     pub async fn host_connection_repos(&self, caller: &Caller, owner: &str, id: &str, q: &std::collections::HashMap<String, String>) -> Result<Value> {
@@ -308,10 +456,10 @@ impl Code {
         let c = get(self, id)?.filter(|c| c.owner_id == o.id).ok_or_else(|| Error::NotFound(format!("host connection {id}")))?;
         let forge = self.host_forge(c.kind, &c.base_url, Some(login(self, id, &o.id)?))?;
         let limit = q.get("limit").and_then(|l| l.parse().ok()).unwrap_or(30).clamp(1, code_forge::MAX_PAGE);
-        let page = forge
-            .repositories(PageRequest { cursor: q.get("cursor").cloned(), limit, search: q.get("search").cloned().filter(|s| !s.trim().is_empty()) })
-            .await
-            .map_err(forge_error)?;
+        let asked = crate::db::now();
+        let page = forge.repositories(PageRequest { cursor: q.get("cursor").cloned(), limit, search: q.get("search").cloned().filter(|s| !s.trim().is_empty()) }).await;
+        heard(self, id, asked, &page);
+        let page = page.map_err(forge_error)?;
         // The owner's own repos only: another owner's connection of the same repository is theirs.
         let connected: Vec<(Remote, String)> =
             remote_repos(self)?.iter().filter(|r| r.owner_id == o.id).filter_map(|r| remote_of(r).filter(|rm| rm.connected).map(|rm| (rm, r.full_name()))).collect();

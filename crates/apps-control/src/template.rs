@@ -1,4 +1,4 @@
-//! Services made from a template (docs/apps/README.md, "MySQL"; Railway's MySQL template,
+//! Services made from a template (docs/apps/README.md, "MySQL" and "MongoDB"; Railway's templates,
 //! Render's private services): a database roll has no product for, run as an image service of
 //! the project. `POST …/services {template}` fills in the image, run settings and generated
 //! variables; the service keeps its template's name, which is what makes it private for good
@@ -12,17 +12,21 @@ use std::collections::BTreeMap;
 pub enum Template {
     /// MySQL 8.4 on a volume, on the project's network only (`<name>.<env>.internal:3306`).
     Mysql,
+    /// MongoDB 8 on a volume, on the project's network only (`<name>.<env>.internal:27017`).
+    Mongodb,
 }
 
 /// The volume's mount: the official image's data directory.
 const MYSQL_DATA: &str = "/var/lib/mysql";
 /// A consistent dump, written beside the data files before each volume backup.
 pub const MYSQL_DUMP: &str = "/var/lib/mysql/roll-dump.sql";
+const MONGODB_DATA: &str = "/data/db";
 
 impl Template {
     pub fn parse(name: &str) -> Result<Template> {
         match name {
             "mysql" => Ok(Template::Mysql),
+            "mongodb" => Ok(Template::Mongodb),
             _ => Err(Error::BadRequest(format!("template is one of {}", apps_build::templates::TEMPLATES.join(", ")))),
         }
     }
@@ -30,6 +34,15 @@ impl Template {
     pub fn name(self) -> &'static str {
         match self {
             Template::Mysql => "mysql",
+            Template::Mongodb => "mongodb",
+        }
+    }
+
+    /// The port it listens on, on the project's network.
+    pub fn port(self) -> u16 {
+        match self {
+            Template::Mysql => 3306,
+            Template::Mongodb => 27017,
         }
     }
 
@@ -38,27 +51,30 @@ impl Template {
         apps_build::templates::image(self.name()).expect("a template has an image")
     }
 
-    /// Its run settings, under whatever the request gives. MySQL speaks TCP on the private
+    /// Its run settings, under whatever the request gives. A database speaks TCP on the private
     /// network only, never sleeps (a database woken by its first query makes that query wait
-    /// for InnoDB's start, and a frozen mysqld drops its clients' pings), and keeps its data on a
+    /// for its start, and a frozen server drops its clients' pings), and keeps its data on a
     /// volume backed up daily (the newest seven kept), one writer at a time.
     pub fn run(self) -> Value {
-        match self {
-            Template::Mysql => json!({
-                "port": 3306,
-                "tcp": true,
-                "public": false,
-                "min_instances": 1,
-                "max_instances": 1,
-                "cpu": 1,
-                "memory_mb": 1024,
-                // The first start initializes the data directory before it listens.
-                "health_timeout_s": 300,
-                // A clean shutdown flushes InnoDB, so the next start has nothing to recover.
-                "drain_s": 60,
-                "volume": { "mount": MYSQL_DATA, "size_gb": 10, "backups": { "every_hours": 24, "keep": 7 } },
-            }),
-        }
+        let data = match self {
+            Template::Mysql => MYSQL_DATA,
+            Template::Mongodb => MONGODB_DATA,
+        };
+        json!({
+            "port": self.port(),
+            "tcp": true,
+            "public": false,
+            "min_instances": 1,
+            "max_instances": 1,
+            "cpu": 1,
+            "memory_mb": 1024,
+            // The first start initializes the data directory before it listens.
+            "health_timeout_s": 300,
+            // A clean shutdown flushes InnoDB's (WiredTiger's) writes, so the next start has
+            // nothing to recover.
+            "drain_s": 60,
+            "volume": { "mount": data, "size_gb": 10, "backups": { "every_hours": 24, "keep": 7 } },
+        })
     }
 
     /// Its variables, made now, every one sealed: the official image reads them on its first
@@ -71,28 +87,39 @@ impl Template {
                 ("MYSQL_USER", "app".into()),
                 ("MYSQL_PASSWORD", crate::model::random(32)),
             ],
+            // The root user lives in `admin`; the URL's database is the app's.
+            Template::Mongodb => vec![
+                ("MONGO_INITDB_ROOT_USERNAME", "root".into()),
+                ("MONGO_INITDB_ROOT_PASSWORD", crate::model::random(32)),
+                ("MONGO_INITDB_DATABASE", "app".into()),
+            ],
         }
     }
 
     /// Whether `run` is one this template's service may have: never public (a TCP service's
     /// public port is on the internet).
     pub fn check_run(self, name: &str, run: &crate::model::Run) -> Result<()> {
-        match self {
-            Template::Mysql if run.public => Err(Error::BadRequest(format!("{name} is a MySQL service: it stays on the project's private network (run.public is false); `roll apps proxy` reaches it from your machine"))),
-            Template::Mysql => Ok(()),
+        let what = match self {
+            Template::Mysql => "MySQL",
+            Template::Mongodb => "MongoDB",
+        };
+        match run.public {
+            true => Err(Error::BadRequest(format!("{name} is a {what} service: it stays on the project's private network (run.public is false); `roll apps proxy` reaches it from your machine"))),
+            false => Ok(()),
         }
     }
 
     /// What a service that links this one gets in `env`, read from its variables there at each
-    /// deploy (so a password set anew is in the next deploy): `DATABASE_URL` and the parts of it.
+    /// deploy (so a password set anew is in the next deploy): a URL and the parts of it
+    /// (MySQL's `DATABASE_URL`, MongoDB's `MONGODB_URL`).
     pub fn link_vars(self, host: &str, port: u16, own: &BTreeMap<String, String>) -> anyhow::Result<Vec<(String, String)>> {
+        let get = |k: &str| own.get(k).filter(|v| !v.is_empty()).ok_or_else(|| anyhow::anyhow!("{k} isn't set on it"));
+        // Everything but RFC 3986's unreserved characters, as drivers decode a URL's parts.
+        const PART: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_').remove(b'~');
+        let enc = |s: &str| percent_encoding::utf8_percent_encode(s, PART).to_string();
         match self {
             Template::Mysql => {
-                let get = |k: &str| own.get(k).filter(|v| !v.is_empty()).ok_or_else(|| anyhow::anyhow!("{k} isn't set on it"));
                 let (user, password, db) = (get("MYSQL_USER")?, get("MYSQL_PASSWORD")?, get("MYSQL_DATABASE")?);
-                // Everything but RFC 3986's unreserved characters, as drivers decode a URL's parts.
-                const PART: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_').remove(b'~');
-                let enc = |s: &str| percent_encoding::utf8_percent_encode(s, PART).to_string();
                 Ok(vec![
                     ("DATABASE_URL".into(), format!("mysql://{}:{}@{host}:{port}/{}", enc(user), enc(password), enc(db))),
                     ("MYSQL_HOST".into(), host.to_string()),
@@ -102,17 +129,36 @@ impl Template {
                     ("MYSQL_DATABASE".into(), db.clone()),
                 ])
             }
+            // The root user, authenticated against `admin` where the image made it.
+            Template::Mongodb => {
+                let (user, password) = (get("MONGO_INITDB_ROOT_USERNAME")?, get("MONGO_INITDB_ROOT_PASSWORD")?);
+                let db = own.get("MONGO_INITDB_DATABASE").filter(|v| !v.is_empty()).map_or("app", String::as_str);
+                Ok(vec![
+                    ("MONGODB_URL".into(), format!("mongodb://{}:{}@{host}:{port}/{}?authSource=admin", enc(user), enc(password), enc(db))),
+                    ("MONGODB_HOST".into(), host.to_string()),
+                    ("MONGODB_PORT".into(), port.to_string()),
+                    ("MONGODB_USER".into(), user.clone()),
+                    ("MONGODB_PASSWORD".into(), password.clone()),
+                    ("MONGODB_DATABASE".into(), db.to_string()),
+                ])
+            }
         }
     }
 
     /// A command run in a running instance before its volume is backed up: a consistent copy
-    /// (files copied while mysqld writes can disagree). The password goes in by the instance's
-    /// own environment, never on a command line.
+    /// (files copied while the server writes can disagree). The password goes in by the
+    /// instance's own environment, never on a command line: `MYSQL_PWD` for mysqldump, and
+    /// mongodump's prompt read from a pipe (`printf` is the shell's own, so no process has it in
+    /// its arguments).
     pub fn before_backup(self) -> &'static str {
         match self {
             Template::Mysql => concat!(
                 "MYSQL_PWD=\"$MYSQL_ROOT_PASSWORD\" mysqldump -uroot --single-transaction --routines --events --triggers --all-databases --set-gtid-purged=OFF ",
                 "> /var/lib/mysql/roll-dump.sql.tmp && mv /var/lib/mysql/roll-dump.sql.tmp /var/lib/mysql/roll-dump.sql",
+            ),
+            Template::Mongodb => concat!(
+                "printf '%s\\n' \"$MONGO_INITDB_ROOT_PASSWORD\" | mongodump --quiet --username \"$MONGO_INITDB_ROOT_USERNAME\" --authenticationDatabase admin ",
+                "--archive=/data/db/roll-dump.archive.tmp && mv /data/db/roll-dump.archive.tmp /data/db/roll-dump.archive",
             ),
         }
     }
@@ -132,5 +178,13 @@ mod tests {
         let run = crate::model::Run::default().merged(Some(&Template::Mysql.run())).unwrap();
         assert!(run.tcp && !run.public && run.volume.is_some());
         assert!(Template::Mysql.image().contains("@sha256:"));
+    }
+
+    #[test]
+    fn a_mongodb_link_is_a_url_against_admin() {
+        let own: BTreeMap<String, String> = [("MONGO_INITDB_ROOT_USERNAME", "root"), ("MONGO_INITDB_ROOT_PASSWORD", "p@ss/w:rd"), ("MONGO_INITDB_DATABASE", "app")].into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let v: BTreeMap<String, String> = Template::Mongodb.link_vars("db.production.internal", 27017, &own).unwrap().into_iter().collect();
+        assert_eq!(v["MONGODB_URL"], "mongodb://root:p%40ss%2Fw%3Ard@db.production.internal:27017/app?authSource=admin");
+        assert_eq!((v["MONGODB_PORT"].as_str(), v["MONGODB_PASSWORD"].as_str()), ("27017", "p@ss/w:rd"));
     }
 }

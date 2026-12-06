@@ -1541,8 +1541,10 @@ type Approval = {
   secrets' change-request review, an environment's protection and approvers, a folder's policy) is
   decided only from a person's signed-in session. roll secrets asks the same of applying or rolling
   back without approval (`bypass`, a body field, so it decides it itself), and of a restore that
-  sets protection, folder policies or break-glass, a break-glass list and an environment's rename,
-  in the functions that make each change, so every path to one asks it. Every token
+  sets protection, folder policies or break-glass, a break-glass list, an environment's rename,
+  a protected folder's imports (the route's row can't tell a protected folder from any other, so
+  the product decides) and reopening someone else's rejected change request, in the functions
+  that make each change, so every path to one asks it. Every token
   (their own, `roll login`'s `rlo_…`, an agent's, a workload's) gets 403 `needs_session` with the
   dashboard page to do it in (`url`, which `roll` prints); the operator's token is unchanged. A call
   through roll's MCP server is refused too, even on the person's own session: an agent would be
