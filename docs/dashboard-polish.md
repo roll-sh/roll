@@ -539,20 +539,19 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Orgs and billing, driven with their APIs (#1996)**: swept and scanned, but the local rolld
-   predates their routes, so New organisation, an org's settings and billing, and the context
-   switcher haven't been used. Build a rolld from main once disk allows, then make an org, invite
-   someone, switch to it, transfer a project and read billing.
+1. **This install's own address, not `roll.sh/`**: #2015 landed `useSiteHost` (lib/site.ts). New
+   organisation and an org's rename (`orgs/new-org.tsx`, `owner/org-settings.tsx`) still say
+   `roll.sh/name` on a self-hosted install; use it there too, and `conventions.test.ts` fails a
+   literal `roll.sh/${…}` in a component outside marketing.
 2. **"Make a flow from this" under a real session replay (#2005, #1963)**: the settings side is
    driven (#2024); the replay side needs a team visitor's recorded session. Run previews' e2e kept
-   (`pv-run.sh`) on a rolld from main, sign in through its outbox, browse the preview, then keep
-   the session as a flow, replay it, note a moment from it.
-3. **This install's own address, not `roll.sh/`**: once #2015 lands with `useSiteHost`
-   (lib/site.ts), New organisation and an org's rename (`orgs/new-org.tsx`,
-   `owner/org-settings.tsx`, from #1996) use it too, and `conventions.test.ts` fails a literal
-   `roll.sh/${…}` in a component outside marketing.
-4. **Other threads' dashboard work as it lands**: code hosts (#2015, #2018), roll CI's runs and
-   live logs (#2030). Sweep, axe and drive each.
+   (`pv-run.sh`) on a rolld from main (Docker; wait for disk), sign in through its outbox, browse
+   the preview, then keep the session as a flow, replay it, note a moment from it.
+3. **Other threads' dashboard work as it lands**: code hosts' token replace and the agents' Add a
+   project (#2015, landed), roll CI's runs and live logs (#2030). Sweep, axe and drive each.
+4. **Orgs, what's left**: a project's transfer into an org, and billing with billing on. An invite
+   link's card on /app/invites names neither the org nor the role while the list under it shows the
+   same invite with both (the page can't tell which; the orgs thread's to decide).
 5. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
    groups and dialogs show at first render; the secrets thread's UI, mid-review); storage's pages
    borrowing tasks' `ui.tsx` (Drawer, `iconBtn`, `LoadMore`, `Spinner`) and with it `tasks-api`
@@ -865,6 +864,21 @@ own `scripts/preview-cost.sh` kept running, people signed in through a mail outb
   (`review-1206/whatif.mjs`): Save waits for the replay, Escape puts the field back unsaved, Save
   saves. On a phone a changed request's route ran out of the review's panel and lost its last
   segment; it wraps (#2039).
+- Orgs as people use them (#1996), driven on a rolld from main (another thread's build, linked, on
+  a copy of the home) with a mail outbox (`review-1206/orgs.mjs`, `orgs-check.mjs`): grace made an
+  org, invited bea by email, bea accepted from her own browser, grace switched to it. An org's Home
+  still read every project for its secrets to fix (grace's own `shop` key), its setup checklist,
+  attention, ideas and recently deleted; they read the context's projects now (`inContext()`,
+  tested). Leave and Remove a member were one click though they end leases and confined tokens;
+  they ask in roll's own dialog (the public frame mounts its own `ConfirmHost`). The only owner was
+  offered Leave the API refuses; same-named orgs read alike in the switcher; an invite's link was
+  cut (#2048). Billing answers 503 `billing_off` here, so its pages weren't driven.
+- The entry every page loads grew 433 KiB to 473 with #1996, by source against the commit before:
+  the public header (in the entry for route skeletons) took an account menu that imported the orgs
+  seam and through it the merge queue's whole view logic for two permission helpers. Those are
+  `lib/code-perms.ts`, the menu loads its orgs when it opens, and the shell guard covers the public
+  header: 462 KiB, Home 782 to 772 (#2049). The billing month on Home, the sidebar's billing view
+  and the switcher show at once and stay.
 
 Looked at and fixed on 2026-12-02:
 - Other threads' new pages this week (MCP gateway's project servers and prompts, access's "who
