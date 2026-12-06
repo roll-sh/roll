@@ -9,8 +9,8 @@
 use super::wire::{self, PullRequest, Repo};
 use crate::draft::{sha_side, PushCommit, PushDraft};
 use crate::error::ForgeError;
-use crate::event::{CommentDraft, Event, Headers, RepositoryChange};
-use crate::forge::Thread;
+use crate::event::{CommentDraft, Event, Headers, RepositoryChange, ReviewDraft};
+use crate::forge::{Thread, Verdict};
 use crate::Result;
 use base64::Engine as _;
 use serde::Deserialize;
@@ -129,7 +129,47 @@ pub fn parse_all(headers: &Headers, body: &[u8]) -> Result<Vec<Event>> {
         let all: Vec<Event> = pushes(p).into_iter().map(Event::Push).collect();
         return Ok(if all.is_empty() { vec![no_refs()] } else { all });
     }
-    Ok(vec![one(headers, env)?])
+    let pr: Option<PullRequest> = matches!(env.event_type.as_str(), "git.pullrequest.created" | "git.pullrequest.updated").then(|| serde_json::from_value(env.resource.clone()).ok()).flatten();
+    let mut out = vec![one(headers, env)?];
+    // Every reviewer's vote as it is now: a reason to read them.
+    if let Some(pr) = pr {
+        let head = pr.last_merge_source_commit.as_ref().map(|c| c.commit_id.clone()).filter(|s| !s.is_empty());
+        out.extend(votes(&pr).into_iter().map(|mut d| {
+            d.head = head.clone();
+            Event::Review(d)
+        }));
+    }
+    Ok(out)
+}
+
+/// Every reviewer's vote on `pr` as it is now, each named after its reviewer (one vote per
+/// person), with no head (a vote names none).
+pub(crate) fn votes(pr: &super::wire::PullRequest) -> Vec<ReviewDraft> {
+    pr.reviewers
+        .iter()
+        .filter(|r| !r.is_container)
+        .take(crate::MAX_PAGE)
+        .filter_map(|r| {
+            let who = r.unique_name.clone().filter(|n| !n.is_empty())?;
+            let verdict = match r.vote {
+                v if v > 0 => Verdict::Approve,
+                v if v < 0 => Verdict::RequestChanges,
+                _ => Verdict::Comment,
+            };
+            Some(ReviewDraft {
+                change: pr.pull_request_id,
+                id: format!("vote:{}", who.to_lowercase()),
+                author: Some(who),
+                author_id: None,
+                verdict,
+                body: String::new(),
+                // Azure can't say who may push: a vote never decides in roll.
+                outside: true,
+                head: None,
+                url: None,
+            })
+        })
+        .collect()
 }
 
 /// Azure sends no event header: the kind is the body's `eventType`.
@@ -302,12 +342,16 @@ struct HookComment {
     comment_type: Option<String>,
     #[serde(default)]
     is_deleted: bool,
+    #[serde(default)]
+    published_date: Option<String>,
+    #[serde(default)]
+    last_content_updated_date: Option<String>,
     #[serde(rename = "_links", default)]
     links: Value,
 }
 
 fn comment(c: CommentResource) -> Result<Event> {
-    let HookComment { id, content, author, comment_type, is_deleted, links } = c.comment;
+    let HookComment { id, content, author, comment_type, is_deleted, links, published_date: published, last_content_updated_date: content_updated } = c.comment;
     if is_deleted || comment_type.as_deref() == Some("system") {
         return Ok(Event::Ignored("a deleted or system pull request comment".into()));
     }
@@ -331,6 +375,13 @@ fn comment(c: CommentResource) -> Result<Event> {
         // namespaces, readable only for the caller): every commenter is outside.
         outside: true,
         url,
+        // The event doesn't carry the thread's file and lines: a reply in a thread roll started
+        // finds it by its id.
+        at: None,
+        thread: Some(thread.to_string()),
+        // Azure sends this event for an edit too: its content changed after it was published.
+        edited: matches!((&published, &content_updated), (Some(p), Some(u)) if p != u),
+        author_id: None,
     }))
 }
 

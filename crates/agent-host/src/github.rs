@@ -71,11 +71,14 @@ pub fn git_env(token: &str) -> Vec<(&'static str, String)> {
     let basic = base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{token}"));
     vec![
         ("GIT_TERMINAL_PROMPT", "0".into()),
-        ("GIT_CONFIG_COUNT", "2".into()),
+        ("GIT_CONFIG_COUNT", "3".into()),
         ("GIT_CONFIG_KEY_0", "http.extraHeader".into()),
         ("GIT_CONFIG_VALUE_0", format!("Authorization: Basic {basic}")),
         ("GIT_CONFIG_KEY_1", "core.hooksPath".into()),
         ("GIT_CONFIG_VALUE_1", "/dev/null".into()),
+        // The header never follows a redirect to another host.
+        ("GIT_CONFIG_KEY_2", "http.followRedirects".into()),
+        ("GIT_CONFIG_VALUE_2", "false".into()),
     ]
 }
 

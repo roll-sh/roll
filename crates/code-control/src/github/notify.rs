@@ -450,7 +450,7 @@ pub(super) async fn preview(code: &Code, hub: &Hub, c: &Change) -> Result<()> {
 }
 
 /// FNV-1a: a stable digest of what was last sent (not a security boundary).
-fn fnv(b: &[u8]) -> u64 {
+pub(crate) fn fnv(b: &[u8]) -> u64 {
     b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, x| (h ^ *x as u64).wrapping_mul(0x0100_0000_01b3))
 }
 
@@ -755,7 +755,7 @@ fn unstable_line(v: &crate::model::PreviewVisualReview) -> String {
 }
 
 /// The git commit a change's preview statuses go on: the head its preview runs (else the change's).
-fn preview_sha(code: &Code, r: &RepoRow, c: &Change) -> Option<String> {
+pub(crate) fn preview_sha(code: &Code, r: &RepoRow, c: &Change) -> Option<String> {
     let head = c.preview.as_ref().and_then(|p| p.environment.as_ref()).and_then(|e| e.head.clone()).unwrap_or_else(|| c.head.clone());
     code.store.resolve(&r.id, &head).ok().flatten().and_then(|cs| code.store.git_of(&r.id, &cs).ok().flatten()).map(|(commit, _)| commit.hex())
 }
@@ -786,7 +786,7 @@ pub(super) async fn visual_action(code: &Code, hub: &Hub, r: &RepoRow, link: &Li
 }
 
 /// The visual review's check run, and its button.
-pub(super) const VISUAL: &str = "roll/visual";
+pub(crate) const VISUAL: &str = "roll/visual";
 pub(super) const ACCEPT: &str = "accept";
 
 /// The `roll/visual` status for a visual review: its state and description.
@@ -1095,6 +1095,37 @@ fn output_fence(text: &str) -> String {
 
 fn preview_comment(c: &Change, teardown: Option<&str>) -> String {
     preview_comment_for(c.preview.as_ref(), &format!("<!-- roll-preview:{} -->", c.id), teardown)
+}
+
+/// A change's preview as commit statuses on a host without check runs (every host but GitHub):
+/// `(context, state, description)`, the ones GitHub gets plus `roll/visual` (accepted in roll,
+/// where GitHub has a button). `roll/preview` is missing once the preview is gone.
+pub(crate) fn preview_statuses(c: &Change) -> Vec<(&'static str, &'static str, String)> {
+    let env = c.preview.as_ref().and_then(|p| p.environment.as_ref());
+    let (status, _, description) = preview_states(c.preview.as_ref());
+    let mut out = Vec::new();
+    if let Some(s) = status {
+        out.push(("roll/preview", s, description));
+    }
+    let Some(e) = env else { return out };
+    for (context, found) in [
+        (VISUAL, e.visual_review.as_ref().map(visual_status)),
+        ("roll/speed", speed_status(e)),
+        ("roll/regressions", regressions_status(e)),
+        ("roll/browser-checks", browser_checks_status(e)),
+        ("roll/notes", e.open_notes.as_ref().map(notes_status)),
+    ] {
+        if let Some((state, why)) = found {
+            out.push((context, state, why));
+        }
+    }
+    out
+}
+
+/// The preview's comment for a host: the pull request's, ended by `marker`.
+pub(crate) fn preview_comment_on_host(code: &Code, c: &Change, marker: &str) -> Result<String> {
+    let teardown = if c.preview.is_none() { mark(code, &format!("pv-teardown:{}", c.id))?.filter(|t| !t.is_empty()) } else { None };
+    Ok(preview_comment_for(c.preview.as_ref(), marker, teardown.as_deref()))
 }
 
 /// The preview's pull request comment, for a change's preview or another one's (a Git URL

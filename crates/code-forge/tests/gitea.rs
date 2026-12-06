@@ -11,11 +11,12 @@ use axum::Router;
 use axum::body::Bytes;
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
-use code_forge::forge::{CommitState, CommitStatus, Forge, HookSpec, NewChange, PageRequest, RepoPath, Secret, Thread};
+use code_forge::forge::{CommitState, CommitStatus, Forge, HookSpec, NewChange, PageRequest, Position, RepoPath, Secret, Side, Thread, Verdict};
 use code_forge::gitea::{self, Client};
 use code_forge::{ChangeState, DraftState, Event, ForgeError, Headers, MAX_BODY, MAX_PAGE};
 use code_forge::event::RepositoryChange;
 use hmac::{Hmac, Mac};
+use code_forge::body::Body as B;
 use serde_json::{Value, json};
 use sha2::Sha256;
 use std::collections::HashMap;
@@ -329,6 +330,140 @@ async fn issues_leave_out_pull_requests() {
     assert_eq!(s.query.get("since").map(String::as_str), Some("2026-11-30T00:00:00+01:00"));
 }
 
+/// roll's review: a line comment is a review holding it (a reply joins it on the same lines), the
+/// verdict is a review that keeps its text, and resolving has no API.
+#[tokio::test]
+async fn reviews_are_the_hosts_reviews() {
+    let m = mock().await;
+    let base = m.base();
+    m.on("POST /api/v1/repos/acme/app/pulls/4/reviews", 200, json!({"id": 31}));
+    m.on("GET /api/v1/repos/acme/app/pulls/4", 200, pull(4, repository(1, "acme/app", &base), "feature/x", &base));
+    m.on("GET /api/v1/user", 200, json!({"id": 3, "login": "roll-bot"}));
+    m.on("GET /api/v1/settings/api", 200, json!({"max_response_items": 50}));
+    m.on_with("GET /api/v1/repos/acme/app/pulls/4/reviews", 200, vec![("x-total-count", "4".into())], serde_json::to_vec(&json!([
+        {"id": 30, "user": {"id": 9, "login": "ada"}, "state": "APPROVED", "dismissed": false, "commit_id": "abc123", "body": ""},
+        {"id": 31, "user": {"id": 3, "login": "roll-bot"}, "state": "APPROVED", "dismissed": false},
+        {"id": 32, "user": {"id": 9, "login": "ada"}, "state": "COMMENT", "dismissed": false},
+        {"id": 33, "user": {"id": 7, "login": "eve"}, "state": "REQUEST_CHANGES", "dismissed": true},
+    ])).unwrap());
+    m.on("POST /api/v1/repos/acme/app/pulls/4/reviews/31/dismissals", 200, json!({"id": 31}));
+    let c = client(&m);
+    let at = Position { path: "src/a b.rs".into(), side: Side::New, line: 9, start_line: 9 };
+    let thread = c.start_thread(&repo(), 4, "abc123", &at, &B::new().roll("why?")).await.unwrap();
+    assert_eq!(c.reply(&repo(), 4, &thread, &B::new().roll("because")).await.unwrap(), "31");
+    assert!(c.set_verdict(&repo(), 4, "abc123", Verdict::RequestChanges, &B::new().roll("fix it")).await.unwrap(), "the review keeps the text");
+    // Taken back: the account's own deciding reviews are dismissed (the host has nothing else).
+    assert!(!c.set_verdict(&repo(), 4, "abc123", Verdict::Comment, &B::new().roll("")).await.unwrap());
+    // Each person's verdict now: a dismissal is read here (the host sends no webhook for it).
+    let now: Vec<(String, Verdict)> = c.reviews(&repo(), 4).await.unwrap().into_iter().map(|d| (d.author.unwrap(), d.verdict)).collect();
+    assert_eq!(now, [("ada".to_string(), Verdict::Approve), ("roll-bot".into(), Verdict::Approve), ("eve".into(), Verdict::Comment)]);
+    assert!(matches!(c.resolve_thread(&repo(), 4, &thread, true).await, Err(ForgeError::Unsupported { .. })));
+    // Which product: Forgejo answers its own version route, Gitea's 404s.
+    let me = c.whoami().await.unwrap();
+    assert_eq!((me.name.as_str(), me.id.as_deref(), me.product.as_deref()), ("roll-bot", Some("3"), Some("gitea")));
+    m.on("GET /api/forgejo/v1/version", 200, json!({"version": "11.0.16+gitea-1.22.0"}));
+    assert_eq!(client(&m).whoami().await.unwrap().product.as_deref(), Some("forgejo"));
+    let reviews: Vec<Value> = m.seen().into_iter().filter(|s| s.method == Method::POST).map(|s| s.body).collect();
+    assert_eq!(reviews[0], json!({"event": "COMMENT", "body": "", "commit_id": "abc123", "comments": [{"path": "src/a b.rs", "body": B::new().roll("why?").render(code_forge::HostKind::Gitea), "new_position": 9}]}));
+    assert_eq!(reviews[1]["comments"], json!([{"path": "src/a b.rs", "body": B::new().roll("because").render(code_forge::HostKind::Gitea), "new_position": 9}]));
+    assert_eq!(reviews[2], json!({"event": "REQUEST_CHANGES", "body": B::new().roll("fix it").render(code_forge::HostKind::Gitea), "commit_id": "abc123"}));
+    assert_eq!(reviews[3], json!({"message": "taken back in roll"}), "roll's own approval dismissed");
+    assert_eq!(reviews.len(), 4);
+}
+
+/// A pull request with more reviews than roll reads (anyone who can read the repository can add
+/// them) is too many to read, never a partial read: taking roll's approval back fails rather than
+/// passing over it, and the verdicts read are unknown. An instance that doesn't say how many there
+/// are, or how many it serves a page, or a page that can't be read, is an incomplete read.
+#[tokio::test]
+async fn a_review_read_past_the_cap_is_an_error() {
+    let m = mock().await;
+    m.on("GET /api/v1/settings/api", 200, json!({"max_response_items": 50}));
+    m.on_with("GET /api/v1/repos/acme/app/pulls/4/reviews", 200, vec![("x-total-count", "5000".into())], b"[]".to_vec());
+    m.on("GET /api/v1/user", 200, json!({"id": 3, "login": "roll-bot"}));
+    let c = client(&m);
+    assert!(matches!(c.reviews(&repo(), 4).await, Err(ForgeError::TooMany(_))));
+    assert!(matches!(c.set_verdict(&repo(), 4, "abc123", Verdict::Comment, &B::new()).await, Err(ForgeError::TooMany(_))));
+    assert_eq!(m.seen().iter().filter(|s| s.path.ends_with("/reviews")).count(), 2, "one page each, then the count said no");
+    let m = mock().await;
+    m.on("GET /api/v1/settings/api", 200, json!({"max_response_items": 50}));
+    m.on("GET /api/v1/repos/acme/app/pulls/4/reviews", 200, json!([]));
+    assert!(matches!(client(&m).reviews(&repo(), 4).await, Err(ForgeError::Incomplete(_))), "no X-Total-Count");
+    let m = mock().await;
+    m.on("GET /api/v1/settings/api", 200, json!({}));
+    assert!(matches!(client(&m).reviews(&repo(), 4).await, Err(ForgeError::Incomplete(_))), "no page size");
+    let m = mock().await;
+    m.on("GET /api/v1/settings/api", 200, json!({"max_response_items": 50}));
+    m.on_with("GET /api/v1/repos/acme/app/pulls/4/reviews", 200, vec![("x-total-count", "1".into())], b"[{\"id\": ".to_vec());
+    assert!(matches!(client(&m).reviews(&repo(), 4).await, Err(ForgeError::Incomplete(_))), "a page that isn't JSON");
+}
+
+fn review(id: u64, user: u64, state: &str) -> Value {
+    json!({"id": id, "user": {"id": user, "login": if user == 3 { "roll-bot".to_string() } else { format!("u{user}") }}, "state": state, "dismissed": false})
+}
+
+/// The page size is the instance's (`[api] MAX_RESPONSE_ITEMS`, read from its settings), so roll's
+/// approval on a later page is found and taken back.
+#[tokio::test]
+async fn reviews_are_paged_at_the_instances_page_size() {
+    let m = mock().await;
+    m.on("GET /api/v1/user", 200, json!({"id": 3, "login": "roll-bot"}));
+    m.on("GET /api/v1/settings/api", 200, json!({"max_response_items": 30}));
+    let route = "GET /api/v1/repos/acme/app/pulls/4/reviews";
+    let count = || vec![("x-total-count", "40".to_string())];
+    let page1: Vec<Value> = (1..=30).map(|i| review(i, 9, "COMMENT")).collect();
+    let mut page2: Vec<Value> = (31..=39).map(|i| review(i, 9, "COMMENT")).collect();
+    page2.push(review(40, 3, "APPROVED"));
+    // The count, pages newest first, the count again.
+    m.on_with(route, 200, count(), b"[]".to_vec());
+    m.on_with(route, 200, count(), serde_json::to_vec(&page2).unwrap());
+    m.on_with(route, 200, count(), serde_json::to_vec(&page1).unwrap());
+    m.on_with(route, 200, count(), b"[]".to_vec());
+    m.on("POST /api/v1/repos/acme/app/pulls/4/reviews/40/dismissals", 200, json!({"id": 40}));
+    assert!(!client(&m).set_verdict(&repo(), 4, "abc123", Verdict::Comment, &B::new()).await.unwrap());
+    let pages: Vec<(Option<String>, Option<String>)> = m.seen().into_iter().filter(|s| s.path.ends_with("/reviews")).map(|s| (s.query.get("page").cloned(), s.query.get("limit").cloned())).collect();
+    let q = |p: &str, l: &str| (Some(p.to_string()), Some(l.to_string()));
+    assert_eq!(pages, [q("1", "1"), q("2", "30"), q("1", "30"), q("1", "1")]);
+    assert_eq!(m.seen().iter().filter(|s| s.path.ends_with("/dismissals")).count(), 1, "roll's approval on page 2 dismissed");
+}
+
+/// Five reviews, two a page, read last page first. `script` is what each page answers during
+/// the read; then the list is quiet and a read gets all five.
+async fn read_while(script: [Vec<Value>; 3]) -> (code_forge::Result<Vec<code_forge::ReviewDraft>>, Vec<String>) {
+    let m = mock().await;
+    m.on("GET /api/v1/settings/api", 200, json!({"max_response_items": 2}));
+    let route = "GET /api/v1/repos/acme/app/pulls/4/reviews";
+    let five = || vec![("x-total-count", "5".to_string())];
+    let page = |items: &[Value]| serde_json::to_vec(&items).unwrap();
+    m.on_with(route, 200, five(), b"[]".to_vec());
+    for items in &script {
+        m.on_with(route, 200, five(), page(items));
+    }
+    let quiet: Vec<Value> = (1..=5).map(|i| review(i, 10 + i, "APPROVED")).collect();
+    m.on_with(route, 200, five(), b"[]".to_vec());
+    for p in [&quiet[4..], &quiet[2..4], &quiet[..2]] {
+        m.on_with(route, 200, five(), page(p));
+    }
+    m.on_with(route, 200, five(), b"[]".to_vec());
+    let c = client(&m);
+    let during = c.reviews(&repo(), 4).await;
+    let after = c.reviews(&repo(), 4).await.unwrap().into_iter().map(|d| d.author.unwrap_or_default()).collect();
+    (during, after)
+}
+
+/// A review that appears below the read and is deleted before its page is read leaves the count
+/// as it was; but the page above was read shifted and the page below isn't, so one review is read
+/// twice, and the read is refused.
+#[tokio::test]
+async fn a_review_added_then_deleted_mid_read_makes_the_read_incomplete() {
+    let r = |i| review(i, 10 + i, "APPROVED");
+    // Page 3 read first ([5]); then one appears first: page 2 is [2, 3]; then it's deleted: page
+    // 1 is [1, 2]. 4 is never read, 2 is read twice.
+    let (during, after) = read_while([vec![r(5)], vec![r(2), r(3)], vec![r(1), r(2)]]).await;
+    assert!(matches!(&during, Err(ForgeError::Incomplete(m)) if m.contains("read twice")), "{during:?}");
+    assert_eq!(after.len(), 5, "{after:?}");
+}
+
 #[tokio::test]
 async fn comments_issue_states_and_pull_requests_are_written_through_the_api() {
     let m = mock().await;
@@ -347,13 +482,13 @@ async fn comments_issue_states_and_pull_requests_are_written_through_the_api() {
     m.on("POST /api/v1/repos/acme/app/statuses/abc123", 201, json!({}));
     let c = client(&m);
 
-    assert_eq!(c.comment(&repo(), Thread::Change(7), "hi").await.unwrap(), "55");
-    c.edit_comment(&repo(), Thread::Change(7), "55", "hi again").await.unwrap();
+    assert_eq!(c.comment(&repo(), Thread::Change(7), &B::new().roll("hi")).await.unwrap(), "55");
+    c.edit_comment(&repo(), Thread::Change(7), "55", &B::new().roll("hi again")).await.unwrap();
     c.set_issue_state(&repo(), 3, DraftState::NotPlanned).await.unwrap();
     c.set_issue_state(&repo(), 3, DraftState::Open).await.unwrap();
     c.close_change(&repo(), 4).await.unwrap();
     c.close_change(&repo(), 6).await.unwrap();
-    let new = NewChange { title: "Add x".into(), body: "why".into(), head: "feature/x".into(), base: "main".into(), draft: true };
+    let new = NewChange { title: "Add x".into(), body: B::new().roll("why"), head: "feature/x".into(), base: "main".into(), draft: true };
     assert_eq!(c.open_change(&repo(), &new).await.unwrap().number, 10);
     // Asked again: the one already open.
     assert_eq!(c.open_change(&repo(), &new).await.unwrap().number, 10);
@@ -366,11 +501,11 @@ async fn comments_issue_states_and_pull_requests_are_written_through_the_api() {
     let body = |method: &str, path: &str| -> Vec<Value> {
         seen.iter().filter(|s| s.method == method && s.path == format!("/api/v1/repos/acme/app/{path}")).map(|s| s.body.clone()).collect()
     };
-    assert_eq!(body("POST", "issues/7/comments"), [json!({"body": "hi"})]);
-    assert_eq!(body("PATCH", "issues/comments/55"), [json!({"body": "hi again"})]);
+    assert_eq!(body("POST", "issues/7/comments"), [json!({"body": B::new().roll("hi").render(code_forge::HostKind::Gitea)})]);
+    assert_eq!(body("PATCH", "issues/comments/55"), [json!({"body": B::new().roll("hi again").render(code_forge::HostKind::Gitea)})]);
     assert_eq!(body("PATCH", "issues/3"), [json!({"state": "closed"}), json!({"state": "open"})]);
     assert_eq!(body("PATCH", "pulls/4"), [json!({"state": "closed"})]);
-    assert_eq!(body("POST", "pulls")[0], json!({"title": "WIP: Add x", "body": "why", "head": "feature/x", "base": "main"}));
+    assert_eq!(body("POST", "pulls")[0], json!({"title": "WIP: Add x", "body": B::new().roll("why").render(code_forge::HostKind::Gitea), "head": "feature/x", "base": "main"}));
     let states: Vec<Value> = body("POST", "statuses/abc123").iter().map(|b| b["state"].clone()).collect();
     assert_eq!(states, [json!("pending"), json!("success"), json!("failure"), json!("error")]);
     assert_eq!(body("POST", "statuses/abc123")[0], json!({"context": "roll/test", "state": "pending", "description": "d", "target_url": "https://roll.example/r/1"}));
@@ -541,9 +676,15 @@ fn pull_requests_their_syncs_reviews_and_forks() {
     let Event::Change(merged) = receive("pull_request", "pull_request_merged.json", false) else { panic!() };
     assert_eq!(merged.state, ChangeState::Merged);
 
-    // A review's event is its own name; the pull request comes with it.
+    // A review's event is its own name; the pull request comes with it, then the reviewer's
+    // verdict.
     let Event::Change(approved) = receive("pull_request_approved", "pull_request_approved.json", true) else { panic!() };
     assert_eq!((approved.number, approved.state), (1, ChangeState::Open));
+    let body = fixture("pull_request_approved.json");
+    let all = gitea::parse_all(&Headers(&delivery("pull_request_approved", &body, "hook-secret", true)), &body).unwrap();
+    let Some(Event::Review(r)) = all.get(1) else { panic!("{all:?}") };
+    assert_eq!((r.change, r.verdict, r.outside), (1, Verdict::Approve, true));
+    assert_eq!(r.id, format!("verdict:{}", r.author.clone().unwrap()));
 }
 
 #[test]

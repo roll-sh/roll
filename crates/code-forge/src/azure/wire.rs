@@ -96,6 +96,20 @@ pub(crate) struct PullRequest {
     pub labels: Vec<Tag>,
     pub fork_source: Option<ForkRef>,
     pub repository: Option<Repo>,
+    #[serde(default)]
+    pub reviewers: Vec<Reviewer>,
+}
+
+/// A pull request's reviewer and their vote: 10 approved, 5 approved with suggestions, 0 none,
+/// -5 waiting for the author, -10 rejected. A group (`isContainer`) votes for nobody.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Reviewer {
+    pub unique_name: Option<String>,
+    #[serde(default)]
+    pub vote: i32,
+    #[serde(default)]
+    pub is_container: bool,
 }
 
 /// Azure's list answers: `{"count": n, "value": [...]}`.

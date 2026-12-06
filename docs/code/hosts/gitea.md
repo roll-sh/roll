@@ -42,6 +42,35 @@ served under a sub-path such as `https://example.com/git`. roll speaks to the AP
   therefore reads every page of an incremental sync before it moves its cursor.
 - **Pull requests can't be listed by update time.** roll finds the pull requests updated since
   its last sync through the issues list, then reads each one.
+- **Reviews here are shown, not deciding.** Approvals and requests for changes made on Gitea or
+  Forgejo appear on the change in roll (`decides: false`, marked as being on the host), with a
+  `host_verdict` notice saying so, but they don't count toward `required_approvals` and don't
+  block. Approve or request changes in roll (the dashboard, the API, `roll code`); `@roll`
+  commands from someone who can push work as on every host. The reason: roll can't yet read a pull
+  request's reviews whole with certainty. A pending review that's submitted keeps its place by
+  creation (Forgejo lists other people's pending reviews nowhere, so it appears mid-list), and a
+  read can miss a row that appears mid-list while the count stays the same; a missed review could
+  leave a person's older verdict standing. A read that two consecutive whole reads confirm, and
+  taking roll's own approval back by the review id its POST returned, are a follow-up pull request.
+- **How the reviews are read.** There's no webhook for a dismissed review, so roll reads each
+  person's verdict from the pull request's reviews at the pull request's next event and in
+  reconcile's rotation. It reads every page at the instance's own page size (`max_response_items`
+  from `GET /api/v1/settings/api`, at most 50; `[api] MAX_RESPONSE_ITEMS` caps any larger `limit`),
+  as many pages as `X-Total-Count` says, last page first, and refuses the read when the count is
+  missing, a page is longer than the page size, a review is read twice (one was deleted mid-read),
+  the count changed by the end, or there are more than 40 pages. A refused read, or a page that
+  couldn't be read, shows the pull request's reviews as unknown (a `host_verdict` notice) until a
+  whole read; more than 40 pages stays that way until the pull request's next review or
+  reconcile's rotation, rather than being retried in a loop.
+- **roll's own verdict here.** roll's account still reviews, approves and requests changes on the
+  pull request, and takes its approval back by dismissing its own deciding reviews, which it finds
+  by reading the list: past 40 pages, or while the list can't be read whole, that fails and is
+  shown on the change and the repo's link until it's done (the follow-up takes it back by id).
+- **No resolving conversations over the API.** roll's line comments are reviews holding one comment
+  each (a reply is another on the same lines, which the host shows as the same conversation), but
+  resolving one is only in the web UI, so a thread resolved in roll stays open here. The hook's
+  review deliveries don't carry their comments' lines, so line comments made here aren't read
+  into roll; approvals and requests for changes are.
 - **AGit-flow pull requests count as outside code.** People who can only read a repository can
   still propose a change with `git push origin HEAD:refs/for/main/<topic>`. Its head lives in the
   base repository with no branch of its own. roll treats it like a fork: it never runs the code
@@ -52,7 +81,10 @@ served under a sub-path such as `https://example.com/git`. roll speaks to the AP
 Create the token as an account that **administers the repository**: the repository's owner, an
 organization owner, or a team member with admin access to it. Managing webhooks needs admin
 access. So does asking whether *another* person can push: an account without admin access can
-ask only about itself, and the host answers 403.
+ask only about itself, and the host answers 403. So does taking roll's approval back: the host has
+no withdrawing a review, only a dismissal, which needs admin access; without it roll's approval
+of an older head stays on the pull request, and the change and the repo's link say so until it's
+taken back.
 
 On Gitea or Forgejo, go to **Settings → Applications → Generate New Token** (on Codeberg,
 <https://codeberg.org/user/settings/applications>). Choose these scopes:
