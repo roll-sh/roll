@@ -260,8 +260,8 @@ const antigravity: ProviderInfo = {
 };
 
 /**
- * roll's machines' list price for an hour of a size, per 730-hour month: shared $0.64 a vCPU and
- * $0.85 a GB of memory, a VM $1.44 and $2.20, $0.04 a GB of disk either way (asleep, the disk
+ * roll's machines' list price for an hour of a size, per 730-hour month: shared $0.44 a vCPU and
+ * $0.85 a GB of memory, a VM $1.24 and $2.20, $0.09 a GB of disk either way (asleep, the disk
  * alone). Their margin is in it: no markup.
  */
 function machinesPrice(tier: SandboxTier, cpu: number, memory_gb: number, disk_gb: number): SandboxPrice {
@@ -269,8 +269,8 @@ function machinesPrice(tier: SandboxTier, cpu: number, memory_gb: number, disk_g
     const usd = Math.round((monthly / 730) * 1e6) / 1e6;
     return { cost_usd: usd, price_usd: usd };
   };
-  const [vcpu, memory] = tier === "vm" ? [1.44, 2.2] : [0.64, 0.85];
-  return { markup_percent: 0, running: hour(cpu * vcpu + memory_gb * memory + disk_gb * 0.04), stopped: hour(disk_gb * 0.04) };
+  const [vcpu, memory] = tier === "vm" ? [1.24, 2.2] : [0.44, 0.85];
+  return { markup_percent: 0, running: hour(cpu * vcpu + memory_gb * memory + disk_gb * 0.09), stopped: hour(disk_gb * 0.09) };
 }
 
 const size = (name: string, cpu: number, memory_gb: number, disk_gb: number, tier: SandboxTier = "shared"): SandboxOffer => ({ name, cpu, memory_gb, disk_gb, tier, hourly: machinesPrice(tier, cpu, memory_gb, disk_gb) });
