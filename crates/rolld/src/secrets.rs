@@ -2234,7 +2234,11 @@ fn changed_source(path: &str) -> Option<(&'static str, String)> {
 /// roll secrets for roll apps' deploys (`apps_control::integrations::SecretSource`), set once the
 /// store is open (it opens after roll apps starts).
 #[derive(Clone, Default)]
-pub struct ForApps(Arc<OnceLock<(Arc<Secrets>, Arc<roll_workspace::Workspace>)>>, Arc<std::sync::Mutex<std::collections::HashMap<String, roll_secrets::intercept::InterceptCa>>>);
+pub struct ForApps(Arc<OnceLock<(Arc<Secrets>, Arc<roll_workspace::Workspace>)>>, Arc<std::sync::Mutex<std::collections::HashMap<String, roll_secrets::intercept::InterceptCa>>>, Arc<OnceLock<AppsPeople>>);
+
+/// Who people are now, for binding a reference to a person outside their request
+/// ([`ForApps::bind_ref_person`]): their account, and their session's grant.
+type AppsPeople = (Arc<roll_accounts::Accounts>, Arc<roll_access::Access>);
 
 /// A closed environment's placeholders' consumer: one a project environment (its services share
 /// the network and the project's secrets there), so one interception CA covers them.
@@ -2358,6 +2362,11 @@ const CA_RENEW_MS: i64 = 3 * 3_600_000;
 impl ForApps {
     pub fn set(&self, secrets: Arc<Secrets>, workspace: Arc<roll_workspace::Workspace>) {
         let _ = self.0.set((secrets, workspace));
+    }
+
+    /// roll's accounts and roll-access, once both are open.
+    pub fn set_people(&self, accounts: Arc<roll_accounts::Accounts>, access: Arc<roll_access::Access>) {
+        let _ = self.2.set((accounts, access));
     }
 }
 
@@ -2937,6 +2946,34 @@ impl apps_control::integrations::SecretSource for ForApps {
         tokio::task::spawn_blocking(move || {
             let r = roll_secrets::ResourceRef::new(roll_workspace::Kind::Service, &service);
             let maker = secrets.bind_ref_runtime(&r, &reference, &caller, &runtime_env).map_err(|e| anyhow::anyhow!("{e}"))?;
+            Ok(serde_json::to_value(&maker)?.as_str().unwrap_or_default().to_string())
+        })
+        .await?
+    }
+
+    /// A reference kept before roll apps bound its own environment's, bound as `user` (who the
+    /// audit log says set it) would be writing it now: their account as roll's accounts have it
+    /// now (gone, disabled or outside the allowed domains refuses), their session's rules as
+    /// roll-access builds them now. With deploy on the service in `env` (an admin always), a
+    /// runtime binding (`Secrets::bind_ref_runtime`), else `Secrets::bind_ref`.
+    async fn bind_ref_person(&self, user: &str, project: &str, service: &str, reference: &str, env: &str) -> anyhow::Result<String> {
+        let (secrets, _) = self.0.get().cloned().ok_or_else(|| anyhow::anyhow!("roll secrets is starting: try again in a moment"))?;
+        let (accounts, access) = self.2.get().cloned().ok_or_else(|| anyhow::anyhow!("roll's accounts aren't open yet"))?;
+        let (user, project, service, reference, env) = (user.to_string(), project.to_string(), service.to_string(), reference.to_string(), env.to_string());
+        tokio::task::spawn_blocking(move || {
+            let person = accounts.person(&user).map_err(|e| anyhow::anyhow!("{e}"))?.ok_or_else(|| anyhow::anyhow!("{user} can no longer sign in"))?;
+            let deploys = person.admin || {
+                let grant = access.session_grant(&user, None).map_err(|e| anyhow::anyhow!("{e}"))?;
+                grant.allows(&apps_control::gate_resource(&project, Some(&service), &env, false), roll_auth::scope::Action::Deploy) == roll_auth::scope::Outcome::Allow
+            };
+            // As their request would be: a signed-in person, their session's grant built now.
+            let caller = secrets.caller_of(false, Some(&person), None).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let r = roll_secrets::ResourceRef::new(roll_workspace::Kind::Service, &service);
+            let maker = match deploys {
+                true => secrets.bind_ref_runtime(&r, &reference, &caller, &env),
+                false => secrets.bind_ref(&r, &reference, &caller),
+            }
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
             Ok(serde_json::to_value(&maker)?.as_str().unwrap_or_default().to_string())
         })
         .await?
