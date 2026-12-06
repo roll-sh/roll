@@ -11881,6 +11881,10 @@ async fn an_approver_who_left_is_mailed_nothing() {
     let policy = at("/environments/production/policy");
     let (s, e) = api.as_ada(Method::PUT, &policy, Some(json!({ "protected": true, "approvals": 1, "approvers": ["usr_zed_fake"] }))).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "not a member: {e}");
+    // Nor a group with nobody in it: its gate could never be met (72nd round, 71st 2.1's leftover).
+    let (_, g) = api.call(Method::POST, "/v1/workspace/groups", Some(json!({ "name": "fake-empty" }))).await;
+    let (s, e) = api.as_ada(Method::PUT, &policy, Some(json!({ "protected": true, "approvals": 1, "approvers": [format!("group:{}", g["id"].as_str().unwrap())] }))).await;
+    assert!(s == StatusCode::BAD_REQUEST && e["error"].as_str().is_some_and(|m| m.contains("nobody")), "{s} {e}");
     let (s, e) = api.as_ada(Method::PUT, &policy, Some(json!({ "protected": true, "approvals": 1, "approvers": ["usr_bob", "usr_cat"] }))).await;
     assert!(s.is_success(), "{e}");
     let (s, r) = api.as_ada(Method::POST, &at("/environments/production/requests"), Some(json!({ "ops": [{ "op": "set", "key": "API_TOKEN", "value": "fake-token-1" }] }))).await;
