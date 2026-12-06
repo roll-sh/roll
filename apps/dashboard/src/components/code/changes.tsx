@@ -94,7 +94,7 @@ export function ChangesTab({ repo, tick }: { repo: Repo; tick: number }) {
           {shown.map((c) => (
             <li key={c.id} className="rise border-b border-line last:border-0">
               <Link
-                href={`/dashboard/code/${repo.full_name}/changes/${c.number}`}
+                href={`/${repo.full_name}/changes/${c.number}`}
                 className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-4 gap-y-1 px-5 py-3 transition-colors duration-150 hover:bg-fg/[0.04] md:grid-cols-[auto_minmax(0,1fr)_auto_auto]"
               >
                 <ChangeStateIcon state={c.state} />
@@ -245,7 +245,7 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                 <HorizonMark state="sleep" size={40} />
                 <h2 className="text-[15px] font-medium">No change {id}</h2>
                 <p className="max-w-md text-[13px] text-muted">It may belong to another repository, or the link is wrong.</p>
-                <Link href={`/dashboard/code/${r.full_name}#changes`} className={btn}>
+                <Link href={`/${r.full_name}/changes`} className={btn}>
                   <ArrowLeft className="size-3.5" /> All changes
                 </Link>
               </EmptyPanel>
@@ -327,12 +327,12 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
               ))}
             </div>
           ) : project && b.key ? (
-            <Link href={`/dashboard/projects/${project.id}/secrets?${b.environments?.length ? `env=${encodeURIComponent(b.environments[0])}&` : ""}key=${encodeURIComponent(b.key)}`} className="mt-1 inline-block text-[12px] text-accent hover:underline">
+            <Link href={`/app/projects/${project.id}/secrets?${b.environments?.length ? `env=${encodeURIComponent(b.environments[0])}&` : ""}key=${encodeURIComponent(b.key)}`} className="mt-1 inline-block text-[12px] text-accent hover:underline">
               {b.kind === "secret_leak" ? `Rotate ${b.key} in roll secrets` : `Add ${b.key} in roll secrets`}
             </Link>
           ) : project && b.validity?.result === "live" && b.validity.rotator ? (
             // A live credential roll can rotate: where its rotation is set up (no new rotation here).
-            <Link href={`/dashboard/projects/${project.id}/secrets?view=syncs`} className="mt-1 inline-block text-[12px] text-accent hover:underline">
+            <Link href={`/app/projects/${project.id}/secrets?view=syncs`} className="mt-1 inline-block text-[12px] text-accent hover:underline">
               {b.validity.rotator === "aws-iam" ? "Rotate it: let roll secrets manage this IAM user's keys" : "Rotate it: use a GitHub App's short-lived tokens instead"}
             </Link>
           ) : null;
@@ -807,7 +807,7 @@ function PreviewPart({ change, busy, run }: { change: Change; busy: string | nul
               {p.postgres && (
                 <li className="flex items-center gap-2">
                   <Database className="size-3.5 text-subtle" />
-                  <Link href="/dashboard/databases" className="font-mono hover:text-fg">
+                  <Link href="/app/databases" className="font-mono hover:text-fg">
                     {p.postgres.branch_id}
                   </Link>
                   <span className="text-subtle">Postgres branch</span>
@@ -816,7 +816,7 @@ function PreviewPart({ change, busy, run }: { change: Change; busy: string | nul
               {p.redis && (
                 <li className="flex items-center gap-2">
                   <MemoryStick className="size-3.5 text-subtle" />
-                  <Link href={`/dashboard/redis/${p.redis.db_id}`} className="font-mono hover:text-fg">
+                  <Link href={`/app/redis/${p.redis.db_id}`} className="font-mono hover:text-fg">
                     {p.redis.db_id}
                   </Link>
                   <span className="text-subtle">Redis branch</span>

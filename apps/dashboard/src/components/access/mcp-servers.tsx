@@ -212,7 +212,7 @@ function UpstreamRow({
         <span className="min-w-0 truncate font-mono text-[12px] text-subtle">{u.origin}</span>
         <span className="font-mono text-[12px] text-subtle">{offering(u)}</span>
         {project && u.project && (
-          <a href={`/dashboard/projects/${encodeURIComponent(u.project)}`} className="rounded border border-line px-1.5 py-0.5 text-[11.5px] text-muted hover:text-fg" title="Its project's members reach it as their roles there allow">
+          <a href={`/app/projects/${encodeURIComponent(u.project)}`} className="rounded border border-line px-1.5 py-0.5 text-[11.5px] text-muted hover:text-fg" title="Its project's members reach it as their roles there allow">
             {project}
           </a>
         )}

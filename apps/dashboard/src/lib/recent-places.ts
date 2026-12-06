@@ -23,7 +23,7 @@ function read(): readonly string[] {
   return recent;
 }
 
-/** A page just opened: its path and query (`/dashboard/streams?stream=…`). */
+/** A page just opened: its path and query (`/app/streams?stream=…`). */
 export function rememberPlace(href: string) {
   const now = read();
   if (now[0] === href) return;

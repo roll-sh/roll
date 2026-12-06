@@ -1,5 +1,5 @@
 /**
- * The demo owner's automations (`/dashboard?demo#agents/automations`): `AutomationsApi` answered in
+ * The demo owner's automations (`/app?demo#agents/automations`): `AutomationsApi` answered in
  * memory, with believable automations and a week of runs, and runs that really go: an
  * `agent.start` step starts a thread on the demo canvas, `agent.wait` follows it, a `notify` step
  * sends a notice. Every change is an `automation`/`automation_run` event on the demo's stream, as

@@ -2,8 +2,9 @@
 //! a container running `roll agent up` with a machine token of its own, so it shows up on the canvas
 //! like any other machine (`Machine.sandbox`).
 //!
-//! - A [`SandboxBackend`] creates, starts, stops and deletes them: [`agent37`] (the hosted
-//!   product) or [`docker`] (self-hosted and development).
+//! - A [`SandboxBackend`] creates, starts, stops, sleeps and deletes them: [`machines`] (roll's
+//!   own fleet, the hosted product), [`agent37`] (the hosted product before it) or [`docker`]
+//!   (self-hosted and development).
 //! - Requests record what the owner wants (`desired`); the owner's reconciler ([`reconcile`])
 //!   makes the backend match, syncs what it reports into the sandbox and its machine (a `machine`
 //!   event), and meters running time for billing. It runs on the node holding the lease
@@ -11,9 +12,12 @@
 //! - A sandbox costs what its provider charges roll for it plus roll's markup
 //!   ([`crate::pricing`]; docs/code/agents.md, "Metering"): each backend says what an hour of a
 //!   size costs ([`SandboxBackend::hourly_cost`]), from the provider's rates ([`ResourceRates`]),
-//!   and the reconciler charges each look's time at the rate then.
+//!   and the reconciler charges each look's time at the rate then. On roll's machines the price
+//!   is roll billing's list price and the bill is roll billing's: the sandbox's machine is in its
+//!   namespace's account, held to that account's plan ([`billing`]).
 //! - Sandboxes run only while their agents work ([`wake`]): the reconciler puts one to sleep
-//!   (stops it) when its machine has been idle for `idle_stop`, and a command to it wakes it.
+//!   ([`SandboxBackend::sleep`]: a stop, or a memory checkpoint on roll's machines) when its
+//!   machine has been idle for `idle_stop`, and a command to it wakes it.
 //! - What a sandbox needs to start (its machine token and the provider env the owner gave) is
 //!   sealed with `ROLL_SECRET_KEY` until the backend has it, then dropped. It goes to the backend
 //!   and nowhere else: never into a response, a log or an error.
@@ -29,7 +33,9 @@
 
 pub mod agent37;
 pub mod api;
+pub mod billing;
 pub mod docker;
+pub mod machines;
 mod reconcile;
 pub mod store;
 mod wake;
@@ -45,6 +51,9 @@ use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 use tokio::sync::Notify;
 
+pub use agent_proto::SandboxTier as Tier;
+pub use billing::{Namespaces, PlanLimit, ROLL_ACCOUNT};
+
 /// A size owners pick.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Size {
@@ -52,19 +61,26 @@ pub struct Size {
     pub cpu: u32,
     pub memory_gb: u32,
     pub disk_gb: u32,
+    /// What it runs as: `shared` everywhere, `vm` (its own kernel) on roll's machines only.
+    pub tier: Tier,
     /// What a running hour of it costs the operator (nano-dollars), when they said
-    /// (`ROLL_SANDBOX_SIZES`): it wins over the backend's rates.
+    /// (`ROLL_SANDBOX_SIZES`): it wins over the backend's rates. Never on roll's machines, whose
+    /// prices are roll billing's.
     #[serde(skip)]
     pub cost: Option<i64>,
 }
 
 impl Size {
     pub fn new(name: &str, cpu: u32, memory_gb: u32, disk_gb: u32) -> Size {
-        Size { name: name.into(), cpu, memory_gb, disk_gb, cost: None }
+        Size { name: name.into(), cpu, memory_gb, disk_gb, tier: Tier::Shared, cost: None }
+    }
+
+    pub fn vm(name: &str, cpu: u32, memory_gb: u32, disk_gb: u32) -> Size {
+        Size { tier: Tier::Vm, ..Size::new(name, cpu, memory_gb, disk_gb) }
     }
 
     fn same_shape(&self, other: &Size) -> bool {
-        (self.cpu, self.memory_gb, self.disk_gb) == (other.cpu, other.memory_gb, other.disk_gb)
+        (self.cpu, self.memory_gb, self.disk_gb, self.tier) == (other.cpu, other.memory_gb, other.disk_gb, other.tier)
     }
 }
 
@@ -195,13 +211,15 @@ impl Desired {
 pub struct SandboxConfig {
     /// Where sandboxes run; `None` turns them off (creating one is a 503).
     pub backend: Option<BackendConfig>,
-    /// What owners may pick from; the first is the default.
-    pub sizes: Vec<Size>,
+    /// What owners may pick from; the first is the default. `None`: the backend's
+    /// ([`default_sizes`], or [`machines_sizes`] on roll's machines).
+    pub sizes: Option<Vec<Size>>,
     /// The provider's rates, in place of the backend's built-in ones (`ROLL_SANDBOX_RATES`; needed
-    /// on Fargate in a region roll has none for).
+    /// on Fargate in a region roll has none for). Never on roll's machines.
     pub rates: Option<ResourceRates>,
-    /// roll's markup on what the provider charges (`ROLL_SANDBOX_MARKUP_PERCENT`, 20).
-    pub markup: Markup,
+    /// roll's markup on what the provider charges (`ROLL_SANDBOX_MARKUP_PERCENT`). `None`: 20%.
+    /// Never on roll's machines: they're charged at roll billing's list prices, nothing on top.
+    pub markup: Option<Markup>,
     /// Sandboxes one owner may have.
     pub max_per_owner: u32,
     /// How often an owner's reconciler looks at the backend (and meters).
@@ -221,6 +239,8 @@ pub struct SandboxConfig {
 
 #[derive(Clone, Debug)]
 pub enum BackendConfig {
+    /// roll's own machine fleet (machines.roll.sh): the hosted product.
+    Machines(machines::MachinesConfig),
     Agent37(agent37::Agent37Config),
     Docker(docker::DockerConfig),
     /// `ROLL_SANDBOX_BACKEND=fargate`: each sandbox its own Fargate task. The embedding (rolld)
@@ -245,9 +265,9 @@ impl Default for SandboxConfig {
     fn default() -> Self {
         SandboxConfig {
             backend: None,
-            sizes: default_sizes(),
+            sizes: None,
             rates: None,
-            markup: Markup::default(),
+            markup: None,
             max_per_owner: 5,
             reconcile_every: Duration::from_secs(30),
             create_timeout: Duration::from_secs(15 * 60),
@@ -281,13 +301,28 @@ pub fn default_sizes() -> Vec<Size> {
     vec![Size::new("standard", 2, 4, 8), Size::new("large", 4, 8, 16), Size::new("xlarge", 4, 16, 32)]
 }
 
-/// `name=cpu:memory_gb:disk_gb[:cost],…`: `cost` is what a running hour of it costs the operator,
-/// in US cents (decimals allowed: `0.5`).
+/// On roll's machines: the 2 vCPU / 4 GB and the larger shapes as `shared` machines, and the same
+/// first two as `vm` machines (their own kernel: Docker runs in them natively).
+pub fn machines_sizes() -> Vec<Size> {
+    let mut sizes = default_sizes();
+    sizes.extend([Size::vm("vm", 2, 4, 8), Size::vm("vm-large", 4, 8, 16)]);
+    sizes
+}
+
+/// `name=cpu:memory_gb:disk_gb[:cost][@tier],…`: `cost` is what a running hour of it costs the
+/// operator, in US cents (decimals allowed: `0.5`); `tier` is `shared` (the default) or `vm`
+/// (roll's machines only).
 pub fn parse_sizes(s: &str) -> anyhow::Result<Vec<Size>> {
-    const FORM: &str = "expected name=cpu:memory_gb:disk_gb[:cost], cost in cents an hour";
+    const FORM: &str = "expected name=cpu:memory_gb:disk_gb[:cost][@shared|@vm], cost in cents an hour";
     let mut out: Vec<Size> = Vec::new();
     for part in s.split(',').map(str::trim).filter(|p| !p.is_empty()) {
         let (name, rest) = part.split_once('=').ok_or_else(|| anyhow::anyhow!("size {part:?}: {FORM}"))?;
+        let (rest, tier) = match rest.split_once('@') {
+            None => (rest, Tier::Shared),
+            Some((rest, "shared")) => (rest, Tier::Shared),
+            Some((rest, "vm")) => (rest, Tier::Vm),
+            Some(_) => anyhow::bail!("size {part:?}: {FORM}"),
+        };
         let fields: Vec<&str> = rest.split(':').map(str::trim).collect();
         if !(3..=4).contains(&fields.len()) {
             anyhow::bail!("size {part:?}: {FORM}");
@@ -304,7 +339,7 @@ pub fn parse_sizes(s: &str) -> anyhow::Result<Vec<Size>> {
         if out.iter().any(|s| s.name == name) {
             anyhow::bail!("size {name} is named twice");
         }
-        out.push(Size { cost, ..Size::new(name, n[0], n[1], n[2]) });
+        out.push(Size { cost, tier, ..Size::new(name, n[0], n[1], n[2]) });
     }
     if out.is_empty() {
         anyhow::bail!("no sizes");
@@ -314,16 +349,20 @@ pub fn parse_sizes(s: &str) -> anyhow::Result<Vec<Size>> {
 
 impl SandboxConfig {
     /// From the environment:
-    /// - `ROLL_SANDBOX_BACKEND`: `agent37` (the default when `ROLL_AGENT37_API_KEY` is set), `docker`
-    ///   or `fargate` (rolld, with `ROLL_CODE_RUNNER=fargate`; docs/cloud/README.md, "Isolated work")
+    /// - `ROLL_SANDBOX_BACKEND`: `machines` (the default when `ROLL_MACHINES_API_KEY` is set),
+    ///   `agent37` (the default when only `ROLL_AGENT37_API_KEY` is), `docker` or `fargate` (rolld,
+    ///   with `ROLL_CODE_RUNNER=fargate`; docs/cloud/README.md, "Isolated work")
+    /// - machines: `ROLL_MACHINES_API_KEY`, `ROLL_MACHINES_IMAGE` (digest-pinned), `ROLL_MACHINES_URL`
+    ///   (no region: machines places them; no prices: roll billing's)
     /// - agent37: `ROLL_AGENT37_API_KEY`, `ROLL_AGENT37_URL`, `ROLL_AGENT37_TEMPLATE`, `ROLL_AGENT37_REGION`
     /// - docker: `ROLL_SANDBOX_IMAGE`, `ROLL_SANDBOX_RUNTIME` (`auto`: `runsc` when Docker has it),
     ///   `ROLL_SANDBOX_DOCKER_NETWORK` (default: `roll-sandboxes`, made on first use),
     ///   `ROLL_SANDBOX_DOCKER_HOST_GATEWAY` (`1`: `host.docker.internal`), `ROLL_SANDBOX_DOCKER_DISK_LIMIT`
     ///   (`1`: `--storage-opt size=`)
-    /// - `ROLL_SANDBOX_SIZES` (`name=cpu:memory_gb:disk_gb[:cost],…`, cost in cents a running
-    ///   hour), `ROLL_SANDBOX_MAX_PER_OWNER`, `ROLL_SANDBOX_API_URL`
-    /// - `ROLL_SANDBOX_RATES` (the provider's, [`ResourceRates::parse`]), `ROLL_SANDBOX_MARKUP_PERCENT` (`20`)
+    /// - `ROLL_SANDBOX_SIZES` (`name=cpu:memory_gb:disk_gb[:cost][@tier],…`, cost in cents a running
+    ///   hour, tier `shared` or `vm`), `ROLL_SANDBOX_MAX_PER_OWNER`, `ROLL_SANDBOX_API_URL`
+    /// - `ROLL_SANDBOX_RATES` (the provider's, [`ResourceRates::parse`]), `ROLL_SANDBOX_MARKUP_PERCENT`
+    ///   (`20`); neither (nor a size's cost) on machines, whose prices are roll billing's
     /// - `ROLL_SANDBOX_IDLE_STOP` (`5m`; `0` keeps sandboxes up), `ROLL_SANDBOX_WAKE_TIMEOUT` (`180s`):
     ///   seconds, or with `s`, `m` or `h`
     pub fn from_env() -> anyhow::Result<SandboxConfig> {
@@ -333,9 +372,20 @@ impl SandboxConfig {
     pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> anyhow::Result<SandboxConfig> {
         let mut c = SandboxConfig::default();
         let key = get("ROLL_AGENT37_API_KEY");
-        let backend = get("ROLL_SANDBOX_BACKEND").or_else(|| key.as_ref().map(|_| "agent37".into()));
+        let machines_key = get("ROLL_MACHINES_API_KEY");
+        // Hosted sandboxes run on roll's own fleet: its key wins over agent37's.
+        let backend = get("ROLL_SANDBOX_BACKEND").or_else(|| machines_key.as_ref().map(|_| "machines".into())).or_else(|| key.as_ref().map(|_| "agent37".into()));
         c.backend = match backend.as_deref() {
             None | Some("none") => None,
+            Some("machines") => {
+                let api_key = machines_key.ok_or_else(|| anyhow::anyhow!("ROLL_SANDBOX_BACKEND=machines needs ROLL_MACHINES_API_KEY"))?;
+                let image = get("ROLL_MACHINES_IMAGE").ok_or_else(|| anyhow::anyhow!("the machines backend needs ROLL_MACHINES_IMAGE, the agent sandbox image pinned by digest (registry/repo@sha256:…)"))?;
+                let mut m = machines::MachinesConfig::new(api_key, image).map_err(|e| anyhow::anyhow!("ROLL_MACHINES_IMAGE: {e}"))?;
+                if let Some(u) = get("ROLL_MACHINES_URL") {
+                    m.url = u;
+                }
+                Some(BackendConfig::Machines(m))
+            }
             Some("agent37") => {
                 let api_key = key.ok_or_else(|| anyhow::anyhow!("ROLL_SANDBOX_BACKEND=agent37 needs ROLL_AGENT37_API_KEY"))?;
                 let mut a = agent37::Agent37Config::new(api_key);
@@ -367,17 +417,19 @@ impl SandboxConfig {
                 Some(BackendConfig::Docker(d))
             }
             Some("fargate") => Some(BackendConfig::Fargate),
-            Some(other) => anyhow::bail!("ROLL_SANDBOX_BACKEND is agent37, docker, fargate or none, not {other}"),
+            Some(other) => anyhow::bail!("ROLL_SANDBOX_BACKEND is machines, agent37, docker, fargate or none, not {other}"),
         };
         if let Some(s) = get("ROLL_SANDBOX_SIZES") {
-            c.sizes = parse_sizes(&s).map_err(|e| anyhow::anyhow!("ROLL_SANDBOX_SIZES: {e}"))?;
+            c.sizes = Some(parse_sizes(&s).map_err(|e| anyhow::anyhow!("ROLL_SANDBOX_SIZES: {e}"))?);
         }
         if let Some(r) = get("ROLL_SANDBOX_RATES") {
             c.rates = Some(ResourceRates::parse(&r).map_err(|e| anyhow::anyhow!("ROLL_SANDBOX_RATES: {e}"))?);
         }
         if let Some(m) = get("ROLL_SANDBOX_MARKUP_PERCENT") {
-            c.markup = Markup::parse(&m).ok_or_else(|| anyhow::anyhow!("ROLL_SANDBOX_MARKUP_PERCENT is a whole number of percent up to 1000, not {m:?}"))?;
+            c.markup = Some(Markup::parse(&m).ok_or_else(|| anyhow::anyhow!("ROLL_SANDBOX_MARKUP_PERCENT is a whole number of percent up to 1000, not {m:?}"))?);
         }
+        c.check_tiers(backend.as_deref()).map_err(|e| anyhow::anyhow!("ROLL_SANDBOX_SIZES: {e}"))?;
+        c.check_no_money()?;
         if let Some(n) = get("ROLL_SANDBOX_MAX_PER_OWNER") {
             c.max_per_owner = n.parse().map_err(|_| anyhow::anyhow!("ROLL_SANDBOX_MAX_PER_OWNER is a number"))?;
         }
@@ -392,6 +444,57 @@ impl SandboxConfig {
         }
         Ok(c)
     }
+
+    fn on_machines(&self) -> bool {
+        matches!(self.backend, Some(BackendConfig::Machines(_)))
+    }
+
+    /// The sizes on offer: the operator's, else the backend's.
+    pub fn sizes(&self) -> Vec<Size> {
+        match &self.sizes {
+            Some(s) => s.clone(),
+            None if self.on_machines() => machines_sizes(),
+            None => default_sizes(),
+        }
+    }
+
+    /// roll's markup: 0% on roll's machines (roll billing's list prices are what's charged), else
+    /// the operator's, or 20% on a provider's.
+    pub fn markup(&self) -> Markup {
+        if self.on_machines() {
+            return Markup(0);
+        }
+        self.markup.unwrap_or_default()
+    }
+
+    /// Roll's machines hold no money: their prices are roll billing's (docs/billing.md), so a
+    /// rate, a markup or a size's cost set for them is a config error rather than ignored.
+    fn check_no_money(&self) -> anyhow::Result<()> {
+        if !self.on_machines() {
+            return Ok(());
+        }
+        let what = if self.rates.is_some() {
+            Some("ROLL_SANDBOX_RATES")
+        } else if self.markup.is_some() {
+            Some("ROLL_SANDBOX_MARKUP_PERCENT")
+        } else {
+            self.sizes.iter().flatten().any(|s| s.cost.is_some()).then_some("a size's cost in ROLL_SANDBOX_SIZES")
+        };
+        match what {
+            Some(w) => anyhow::bail!("{w} doesn't apply to roll's machines: their prices are roll billing's list prices (docs/billing.md)"),
+            None => Ok(()),
+        }
+    }
+
+    /// Only roll's machines run `vm` sizes.
+    fn check_tiers(&self, backend: Option<&str>) -> anyhow::Result<()> {
+        if backend.is_some_and(|b| b != "machines")
+            && let Some(vm) = self.sizes().iter().find(|s| s.tier == Tier::Vm)
+        {
+            anyhow::bail!("size {} is a vm, which only the machines backend runs (not {})", vm.name, backend.unwrap_or_default());
+        }
+        Ok(())
+    }
 }
 
 /// What a backend needs to create a sandbox. `env` holds secrets (the machine token, the owner's
@@ -404,11 +507,14 @@ pub struct SandboxSpec {
     pub name: String,
     pub size: Size,
     pub env: BTreeMap<String, String>,
+    /// The billing account its machine goes in (`org_…`, `usr_…`, or [`ROLL_ACCOUNT`]): set for a
+    /// backend that [bills accounts](SandboxBackend::bills_accounts), empty for the others.
+    pub account: String,
 }
 
 impl std::fmt::Debug for SandboxSpec {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SandboxSpec").field("id", &self.id).field("name", &self.name).field("size", &self.size).field("env", &self.env.keys().collect::<Vec<_>>()).finish()
+        f.debug_struct("SandboxSpec").field("id", &self.id).field("name", &self.name).field("size", &self.size).field("env", &self.env.keys().collect::<Vec<_>>()).field("account", &self.account).finish()
     }
 }
 
@@ -456,6 +562,22 @@ pub enum BackendError {
     /// Won't work as asked (refused, misconfigured).
     #[error("{0}")]
     Permanent(String),
+    /// The account's plan refused it (roll's machines' quotas, or roll billing's spend cap): the
+    /// limit, and what the person reads. Tried again while it's a 429
+    /// ([`PlanLimit::transient`]); otherwise it holds until the plan changes.
+    #[error("{1}")]
+    Limited(PlanLimit, String),
+}
+
+impl BackendError {
+    /// Worth trying again at the next look.
+    pub fn transient(&self) -> bool {
+        match self {
+            BackendError::Transient(_) => true,
+            BackendError::Permanent(_) => false,
+            BackendError::Limited(l, _) => l.transient(),
+        }
+    }
 }
 
 /// A sandbox a backend holds that roll made: its id there, and roll's id it's tagged with.
@@ -468,7 +590,7 @@ pub struct Tagged {
 /// Where sandboxes run. Every call is idempotent: the reconciler repeats them.
 #[async_trait]
 pub trait SandboxBackend: Send + Sync {
-    /// `agent37`, `docker` or `fargate` (`SandboxInfo.backend`).
+    /// `machines`, `agent37`, `docker` or `fargate` (`SandboxInfo.backend`).
     fn name(&self) -> &'static str;
     /// What the provider charges roll for an hour of a sandbox of `size`, running and stopped.
     fn hourly_cost(&self, size: &Size) -> HourlyCost;
@@ -492,8 +614,24 @@ pub trait SandboxBackend: Send + Sync {
         Ok(false)
     }
     async fn stop(&self, backend_id: &str) -> Result<(), BackendError>;
+    /// Put it to sleep while it's idle; [`SandboxBackend::start`] wakes it. A stop, unless the
+    /// backend has something cheaper to wake (roll's machines checkpoint its memory).
+    async fn sleep(&self, backend_id: &str) -> Result<(), BackendError> {
+        self.stop(backend_id).await
+    }
     /// Delete it and its data. One that's already gone counts as deleted.
     async fn delete(&self, backend_id: &str) -> Result<(), BackendError>;
+    /// Whether what it makes is in a billing account (roll's machines): then the reconciler picks
+    /// the account ([`SandboxSpec::account`]), asks roll billing before each create, and moves a
+    /// machine whose account changed ([`SandboxBackend::move_account`]).
+    fn bills_accounts(&self) -> bool {
+        false
+    }
+    /// Put it in `account` from now on (its usage too), where it stays running.
+    async fn move_account(&self, backend_id: &str, account: &str) -> Result<(), BackendError> {
+        let _ = (backend_id, account);
+        Ok(())
+    }
 }
 
 /// Sandboxes' live state on this node: the backend and the owners' reconcilers.
@@ -510,6 +648,12 @@ pub struct Sandboxes {
     /// The link each machine had when the reconciler stopped its sandbox, by machine: a wake
     /// waits for a newer one (that link belongs to a daemon on its way down).
     stopped_links: Mutex<HashMap<String, Option<u64>>>,
+    /// Whose namespace owners and projects are (rolld, through `Code::set_sandbox_billing`).
+    namespaces: std::sync::OnceLock<Arc<dyn Namespaces>>,
+    /// Roll billing, when it's on: spend caps and accounts' quotas.
+    billing: std::sync::OnceLock<Arc<roll_billing::Billing>>,
+    /// Sandboxes a 429 held back, by id: not tried again before then (ms; its `Retry-After`).
+    held: Mutex<HashMap<String, i64>>,
 }
 
 struct Reconciler {
@@ -525,6 +669,10 @@ impl Sandboxes {
     pub fn new(config: &SandboxConfig) -> anyhow::Result<Sandboxes> {
         let backend: Option<Arc<dyn SandboxBackend>> = match &config.backend {
             None => None,
+            Some(BackendConfig::Machines(c)) => {
+                config.check_no_money()?;
+                Some(Arc::new(machines::Machines::new(c.clone())?))
+            }
             Some(BackendConfig::Agent37(c)) => Some(Arc::new(agent37::Agent37::new(c.clone(), config.rates.unwrap_or(ResourceRates::AGENT37))?)),
             Some(BackendConfig::Docker(c)) => Some(Arc::new(docker::Docker::new(c.clone(), config.rates))),
             Some(BackendConfig::External(b)) => Some(b.0.clone()),
@@ -532,12 +680,37 @@ impl Sandboxes {
                 anyhow::bail!("ROLL_SANDBOX_BACKEND=fargate runs sandboxes as Fargate tasks: it needs ROLL_CODE_RUNNER=fargate and its settings")
             }
         };
-        Ok(Sandboxes { backend, sizes: config.sizes.clone(), markup: config.markup, reconcilers: Mutex::default(), locks: Mutex::default(), sweeping: AtomicBool::new(false), stopped_links: Mutex::default() })
+        let sizes = config.sizes();
+        if let Some(b) = &backend {
+            config.check_tiers(Some(b.name()))?;
+        }
+        Ok(Sandboxes {
+            backend,
+            sizes,
+            markup: config.markup(),
+            reconcilers: Mutex::default(),
+            locks: Mutex::default(),
+            sweeping: AtomicBool::new(false),
+            stopped_links: Mutex::default(),
+            namespaces: std::sync::OnceLock::new(),
+            billing: std::sync::OnceLock::new(),
+            held: Mutex::default(),
+        })
     }
 
-    /// `agent37` or `docker`; `None` when sandboxes are off.
+    /// `machines`, `agent37`, `docker` or `fargate`; `None` when sandboxes are off.
     pub fn backend_name(&self) -> Option<&'static str> {
         self.backend.as_ref().map(|b| b.name())
+    }
+
+    /// The sizes on offer; the first is the default.
+    pub fn sizes(&self) -> &[Size] {
+        &self.sizes
+    }
+
+    /// roll's markup on what the provider charges.
+    pub fn markup(&self) -> Markup {
+        self.markup
     }
 
     /// What a sandbox of `size` is charged an hour now: what the operator said a running hour of
@@ -594,7 +767,10 @@ mod tests {
         // A size's cost is the operator's, in cents a running hour; without one the backend's.
         let s = parse_sizes("small=2:4:8:0.36, big=4:16:32").unwrap();
         assert_eq!((s[0].cost, s[1].cost), (Some(3_600_000), None));
-        for bad in ["", "x=1:2", "x=0:2:3:4", "=1:2:3:4", "a=1:1:1:1,a=1:1:1:1", "a b=1:1:1:1", "x=1:2:3:-1", "x=1:2:3:4:5"] {
+        // A tier after the numbers; none is `shared`.
+        let s = parse_sizes("small=2:4:8:0.36@shared, vm=2:4:8@vm, big=4:16:32").unwrap();
+        assert_eq!((s[0].tier, s[0].cost, s[1].tier, s[1].cost, s[2].tier), (Tier::Shared, Some(3_600_000), Tier::Vm, None, Tier::Shared));
+        for bad in ["", "x=1:2", "x=0:2:3:4", "=1:2:3:4", "a=1:1:1:1,a=1:1:1:1", "a b=1:1:1:1", "x=1:2:3:-1", "x=1:2:3:4:5", "x=1:2:3@gpu", "x=1:2:3@"] {
             assert!(parse_sizes(bad).is_err(), "{bad}");
         }
         // agent37's rates: the standard size is $5.12 a 730-hour month running, its disk $0.72.
@@ -609,9 +785,10 @@ mod tests {
         assert!(SandboxConfig::from_lookup(env(&[])).unwrap().backend.is_none());
         let c = SandboxConfig::from_lookup(env(&[("ROLL_AGENT37_API_KEY", "sk_live_x"), ("ROLL_SANDBOX_MAX_PER_OWNER", "2")])).unwrap();
         assert!(matches!(c.backend, Some(BackendConfig::Agent37(_))));
-        assert_eq!((c.max_per_owner, c.markup, c.rates), (2, Markup(20), None));
+        assert_eq!((c.max_per_owner, c.markup(), c.rates), (2, Markup(20), None));
+        assert_eq!(c.sizes(), default_sizes());
         let c = SandboxConfig::from_lookup(env(&[("ROLL_SANDBOX_MARKUP_PERCENT", "35"), ("ROLL_SANDBOX_RATES", "vcpu=0.001,memory_gb=0.001")])).unwrap();
-        assert_eq!((c.markup, c.rates.map(|r| r.vcpu)), (Markup(35), Some(1_000_000)));
+        assert_eq!((c.markup(), c.rates.map(|r| r.vcpu)), (Markup(35), Some(1_000_000)));
         assert!(SandboxConfig::from_lookup(env(&[("ROLL_SANDBOX_MARKUP_PERCENT", "20%")])).is_err());
         // The key never shows in Debug output.
         assert!(!format!("{c:?}").contains("sk_live_x"));
@@ -630,7 +807,7 @@ mod tests {
             assert!(SandboxConfig::from_lookup(move |k: &str| (k == bad.0).then(|| bad.1.to_string())).is_err(), "{bad:?}");
         }
         // A spec's env values never show in Debug output either.
-        let spec = SandboxSpec { id: "sbx_1".into(), name: "n".into(), size: default_sizes()[0].clone(), env: [("ROLL_AGENT_TOKEN".to_string(), "rlm_secret".to_string())].into() };
+        let spec = SandboxSpec { id: "sbx_1".into(), name: "n".into(), size: default_sizes()[0].clone(), env: [("ROLL_AGENT_TOKEN".to_string(), "rlm_secret".to_string())].into(), account: String::new() };
         let d = format!("{spec:?}");
         assert!(d.contains("ROLL_AGENT_TOKEN") && !d.contains("rlm_secret"), "{d}");
     }

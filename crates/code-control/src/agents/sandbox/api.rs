@@ -54,6 +54,9 @@ pub fn sandbox_json(s: &SandboxRow) -> Value {
         "secrets_by": s.secrets_by,
         "secrets_dropped": s.secrets_dropped,
         "secrets_unset": s.secrets_unset,
+        "project": s.project,
+        "account": s.account,
+        "plan_limit": s.plan_limit,
     })
 }
 
@@ -106,29 +109,47 @@ async fn list(State(code): S, caller: Caller, Path(owner): Path<String>) -> Resu
     let cfg = &code.config.sandboxes;
     Ok(Json(json!({
         "sandboxes": rows.iter().map(sandbox_json).collect::<Vec<_>>(),
-        "sizes": cfg.sizes.iter().map(|s| size_json(&code, s)).collect::<Vec<_>>(),
-        "markup_percent": cfg.markup.0,
+        "sizes": code.sandboxes.sizes().iter().map(|s| size_json(&code, s)).collect::<Vec<_>>(),
+        "markup_percent": code.sandboxes.markup().0,
         "max": cfg.max_per_owner,
         "backend": code.sandboxes.backend_name(),
     })))
 }
 
-/// `POST …/sandboxes {name?, size?, env?, secrets?}`: a machine and its sandbox, created in the background
-/// (`status: creating` until the backend runs it).
+/// `POST …/sandboxes {name?, size?, env?, secrets?, project?}`: a machine and its sandbox, created
+/// in the background (`status: creating` until the backend runs it). On roll's machines it bills
+/// its project's namespace (one of the owner's own), else the owner's: a 402 `spend_cap_reached`
+/// when that account's spend cap is reached.
 async fn create(State(code): S, caller: Caller, ext: axum::http::Extensions, Path(owner): Path<String>, Body(b): Body) -> Result<(StatusCode, Json<Value>)> {
     let o = manageable(&code, &caller, &owner)?;
     let name = machine_name(b.get("name"), "sandbox")?;
     let cfg = &code.config.sandboxes;
+    let sizes = code.sandboxes.sizes();
     let size = match b.get("size") {
-        None | Some(Value::Null) => cfg.sizes.first(),
-        Some(Value::String(s)) => cfg.sizes.iter().find(|x| &x.name == s),
+        None | Some(Value::Null) => sizes.first(),
+        Some(Value::String(s)) => sizes.iter().find(|x| &x.name == s),
         Some(_) => return Err(Error::Invalid("size is a string".into())),
     }
-    .ok_or_else(|| Error::Invalid(format!("size is one of {}", cfg.sizes.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", "))))?
+    .ok_or_else(|| Error::Invalid(format!("size is one of {}", sizes.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", "))))?
     .clone();
     let env = parse_env(b.get("env"))?;
+    let project = match b.get("project") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(p)) if !p.is_empty() && p.len() <= 64 => Some(p.clone()),
+        Some(_) => return Err(Error::Invalid("project is a workspace project's id".into())),
+    };
     let backend = code.sandboxes.backend.clone().ok_or_else(|| Error::Unavailable("sandboxes aren't set up on this server".into()))?;
     let sealer = code.ai.sealer.as_ref().ok_or_else(|| Error::Unprocessable("sandboxes need ROLL_SECRET_KEY on the server".into()))?;
+    if let Some(p) = &project {
+        code.check_sandbox_project(&o.id, &o.name, p)?;
+    }
+    // Roll's machines: the account that would pay hasn't reached its spend cap.
+    if backend.bills_accounts() {
+        let account = code.sandbox_account(&o.id, project.as_deref()).map_err(|e| Error::Unavailable(format!("reading whose account it bills: {e}")))?;
+        if let Some(limit) = code.spend_capped(&account).map_err(Error::Unavailable)? {
+            return Err(Error::PlanLimited(Box::new(limit)));
+        }
+    }
     let (id, machine_id, token) = (crate::new_id("sbx"), crate::new_id("mch"), new_machine_token());
     // `secrets: {project, environment}`: an environment of a project with one of the owner's
     // repos on its canvas (docs/secrets.md), under the env given explicitly. Managing the owner
@@ -182,6 +203,7 @@ async fn create(State(code): S, caller: Caller, ext: axum::http::Extensions, Pat
         max: cfg.max_per_owner,
         secrets_by: secrets_by.as_deref(),
         secrets_from: secrets_from.as_ref(),
+        project: project.as_deref(),
     };
     let (s, m) = match store::create(code.db.sql(), &new)? {
         Created::Ok(s, m) => (s, m),
@@ -290,7 +312,7 @@ async fn usage(State(code): S, caller: Caller, Path(owner): Path<String>, Q(q): 
     Ok(Json(json!({
         "owner": o.name,
         "month": month,
-        "markup_percent": code.config.sandboxes.markup.0,
+        "markup_percent": code.sandboxes.markup().0,
         "sandboxes": sandboxes,
         "totals": amounts(running, stopped, cost, price),
     })))

@@ -186,7 +186,7 @@ function UsageAcross() {
                     {c.name} <span className="text-[11px] text-subtle">{c.purged ? "purged" : "deleted"}</span>
                   </span>
                 ) : (
-                  <Link href={`/dashboard/search/${c.cluster_id}`} className="hover:underline">
+                  <Link href={`/app/search/${c.cluster_id}`} className="hover:underline">
                     {c.name}
                   </Link>
                 )}
@@ -231,7 +231,7 @@ function ClusterList({
           return (
             <li key={c.id} className="rise group relative border-b border-line last:border-0">
               <Link
-                href={`/dashboard/search/${c.id}`}
+                href={`/app/search/${c.id}`}
                 className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-4 gap-y-2 px-5 py-3.5 transition hover:bg-panel-2/60 md:grid-cols-[auto_minmax(0,1.4fr)_minmax(0,1fr)_minmax(0,0.8fr)_auto]"
               >
                 <SearchStateDot state={c.status.state} />

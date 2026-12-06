@@ -54,7 +54,7 @@ export function ContentBoundary({ children }: { children: ReactNode }) {
  * load (the deploy case), the page stands alone.
  */
 export function InFrame({ crumb, children }: { crumb: string; children: ReactNode }) {
-  const dashboard = useLocation({ select: (l) => l.pathname === "/dashboard" || l.pathname.startsWith("/dashboard/") });
+  const dashboard = useLocation({ select: (l) => l.pathname === "/app" || l.pathname.startsWith("/app/") });
   const alone = <div className="flex min-h-svh flex-1 items-center justify-center bg-bg px-4 py-16">{children}</div>;
   if (!dashboard)
     return (

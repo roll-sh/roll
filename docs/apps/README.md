@@ -15,8 +15,8 @@ another platform](moving-from.md) maps Heroku, Railway, Render, Fly.io and Verce
 - Contract: [http-api.md](http-api.md), with `apps/dashboard/src/lib/apps-api.ts`. Change both
   together.
 - CLI: `roll up`, `roll deploy`, `roll logs`, `roll domains`, `roll apps …` (`crates/roll-cli/src/apps.rs`).
-- Dashboard: services on the project canvas (`/dashboard/projects/$id`) and a service page at
-  `/dashboard/apps/$id` (deployments, logs, metrics, variables, jobs, shell, domains, usage,
+- Dashboard: services on the project canvas (`/app/projects/$id`) and a service page at
+  `/app/apps/$id` (deployments, logs, metrics, variables, jobs, shell, domains, usage,
   settings).
 
 ```
@@ -1891,20 +1891,31 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
   roll secrets for that key as the other service, its logs redact it, and a closed
   environment's build doesn't get it. The listing shows the
   template (names, never a value), and the dashboard edits that, not what it resolves to.
-- A variable may name one of roll secrets' keys in its own environment
-  (`DATABASE_URL=roll://production/db/URL`). Each deploy, it's read as the service
-  (`SecretSource::resolve_ref`, which is roll secrets' `resolve_for` with
-  `ResourceRef::new(Kind::Service, id)`, audited as the service) and sealed. It's never kept,
-  and it's shown only as roll secrets reveals it. This is how a key gets its own name or comes
-  from a folder; it reaches nothing the service's environment doesn't already. One that names
-  another environment (`roll://staging/API`) is bound to whoever sets it (roll secrets' maker
-  references, `SecretSource::bind_ref`: a 403 unless they may reveal it for the service now; the
-  maker, who chose it and never a credential, kept beside the variable), and each deploy reads it
-  as them (`resolve_as`, which checks again that they can sign in, reach the project and reveal
-  the folder). Its folder's digest, read as the maker (`digest_as`), is part of what the
-  environment goes live with, so a change there, or the maker losing it, reads as needing a
-  deploy. Without a person (a template's variables) it's refused, and a variable copied into
-  another environment loses its maker: setting it again binds it. One that names a project
+- A variable may name one of roll secrets' keys (`DATABASE_URL=roll://production/db/URL`). It's
+  bound to whoever sets it (roll secrets' maker references: a 403 unless they may reveal it for
+  the service now; the maker, who chose it and never a credential, kept beside the variable), and
+  each deploy reads it as them (`resolve_as`, which checks again that they can sign in, reach the
+  project and reveal the folder), sealed. It's never kept, and it's shown only as roll secrets
+  reveals it. This is how a key gets its own name or comes from a folder. One in its own
+  environment, set by someone who may deploy the service there, is a runtime read
+  (`SecretSource::bind_ref_runtime`: sensitive keys too, as the service reads them, while its
+  maker may still reveal the folder); anyone else's, and any other environment's
+  (`roll://staging/API`), reads only as they may (`bind_ref`: no sensitive key). Never as the
+  service's runtime alone: a writer whose reveal stops at the service's folder can't reach
+  `/admin` of its environment through a variable. Its folder's digest, read as the maker
+  (`digest_as`), is part of what the environment goes live with, so a change there, or the maker
+  losing it, reads as needing a deploy. Without a person (an internal write) it's refused, and a
+  variable copied into another environment, or restored by a rollback, loses its maker: setting
+  it again binds it.
+- Same-environment references kept before makers were (roll secrets' 70th review, §2) are bound
+  by the first deploy after the upgrade to the person the audit log says last set the variable
+  (a `PATCH …/variables` entry by a `usr_…`; never a token or the operator, and never a guess),
+  as their write would be now (`SecretSource::bind_ref_person`). The rest still read as the
+  service (`resolve_ref`, roll secrets' `resolve_for`) for 14 days from the first start of that
+  version (`UNBOUND_REF_WINDOW_MS`, `state`'s `unbound-refs-since`), while the environment lists
+  `VAR (roll://…): re-save this reference to keep it working…` in its `notices` and each deploy's
+  log says it. Past the window they're refused with the same words, so the deploy fails naming
+  them. Saving the variable again binds it. One that names a project
   (`roll://acme@production/…`) is a 400, and so is one that reads as a reference only once
   trimmed or lowercased (` roll://…`, `ROLL://…`): roll secrets' parser trims, so only the exact
   form is let through, read the same everywhere. A reference that doesn't
@@ -1919,7 +1930,8 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
   the move says so and changes nothing. Listings and the staleness check never read a reference's
   value (no read audited as the service for a page view): a deploy does, and it's judged stale
   by its text and the environment's secrets digest.
-  `api.rs::a_roll_reference_variable_reads_its_environments_secret`.
+  `api.rs::a_roll_reference_variable_reads_its_environments_secret`,
+  `rolld/tests/secrets.rs::a_variables_reference_reads_only_what_its_setter_may_reveal`.
 - The variables panel edits one at a time, stages a pasted `.env` for review, copies another
   environment's (as a reveal there), or edits them all as one `.env` text (Railway's raw editor:
   `toEnv` writes what `parseEnv` reads back exactly, quotes and line breaks included; saved as
@@ -2559,7 +2571,7 @@ for its kind; it's looked at again each minute, and goes once the silence is ove
 open. Deleting a target clears escalations to it.
 
 Slack, Discord, Teams, Google Chat and email messages of an open alert carry an "Acknowledge"
-link to the dashboard (`https://<dashboard>/dashboard/apps/alerts?project=…&alert=…`), and a
+link to the dashboard (`https://<dashboard>/app/apps/alerts?project=…&alert=…`), and a
 webhook's body its `alert` and `ack_url`: the page asks the person to sign in and acknowledges as
 them, so a link holds no token and a forwarded one acknowledges nothing by itself. An open alert
 is kept however long it's open (its ack link keeps working), unless its environment or service is
@@ -3074,7 +3086,7 @@ export writes them back without values. Import, export, the dashboard's "From a 
 (`project.rs::a_file_links_buckets_streams_and_other_apps`).
 
 **A "deploy to roll" link** (Heroku's button and `app.json`, Render's `generateValue`,
-Railway's templates): `/dashboard/deploy?repo=owner/name` reads that repo's root `roll.toml`
+Railway's templates): `/app/deploy?repo=owner/name` reads that repo's root `roll.toml`
 from roll code (`POST /v1/apps/import {repo, revision?}`, its default branch's head), makes a
 new project of yours and applies the file with New service's import: its databases, services and
 links, a `generate = "secret"` variable made in the browser once, an `ask` one asked on the page
@@ -3105,8 +3117,8 @@ Elixir driver takes no `options` parameter from a URL, which a local endpoint ne
 the gallery too (`mysql.toml`, a template service: "MySQL"), which is what Ghost and WordPress
 run on (that section has WordPress's file). Their variables point
 at what roll gives them (`${{ DATABASE_URL }}`, `${{ ROLL_PUBLIC_URL }}`). They're offered on an
-empty project's canvas and in New service's "A template or a file", and listed at `/dashboard/deploy`.
-`/dashboard/deploy?template=umami` makes a new project from one, and `&project=<id>` applies it to
+empty project's canvas and in New service's "A template or a file", and listed at `/app/deploy`.
+`/app/deploy?template=umami` makes a new project from one, and `&project=<id>` applies it to
 a project you have. The page shows the file before anything is made, and applies it with the same
 import as a repo's (`ImportPane`), so the generated secrets and asked values work the same way.
 `a_compose_file_is_read_as_a_project_without_making_anything` reads each template through `/v1/apps/import` and checks its run
@@ -5452,7 +5464,7 @@ Authentication, Cloud Run's IAM invoker and Netlify's team access do, instead of
 shares (`visit.rs`):
 
 - **Sent to sign in.** A page load with no session of the environment's own goes to
-  `/dashboard/apps/visit` on roll's dashboard, before anything wakes; anything else is a 401. The
+  `/app/apps/visit` on roll's dashboard, before anything wakes; anything else is a 401. The
   app's host never sees roll's session cookie (another site), so the dashboard asks
   `POST …/visit` as the person for a one-use ticket (a minute) to the page they wanted. It's
   only for a URL at one of the environment's names (its hostname, an active custom domain), and
@@ -6768,7 +6780,7 @@ older Rails apps run on it. Make one:
 - `roll apps create db -p shop --template mysql`
 - in roll.toml, `[apps.db]` with `template = "mysql"` (`roll up --all`, the dashboard's import)
 - in the dashboard, "MySQL" in the template gallery (an empty project's canvas, New service's "A
-  template or a file", `/dashboard/deploy?template=mysql`)
+  template or a file", `/app/deploy?template=mysql`)
 
 `POST …/services {template: "mysql"}` is what all three send (`apps_control::template`). The
 service gets:

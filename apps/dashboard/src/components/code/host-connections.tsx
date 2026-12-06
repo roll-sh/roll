@@ -167,7 +167,7 @@ export function HostConnections({ owner, repos = [], onMade }: { owner: string; 
                     {c.repos.map((full) => {
                       const im = imports.get(full);
                       return (
-                        <Link key={full} href={`/dashboard/code/${full}`} className="rounded-md border border-line-2 px-1.5 py-0.5 font-mono text-[11px] text-muted transition-colors hover:border-line-3 hover:text-fg">
+                        <Link key={full} href={`/${full}`} className="rounded-md border border-line-2 px-1.5 py-0.5 font-mono text-[11px] text-muted transition-colors hover:border-line-3 hover:text-fg">
                           {full}
                           {im?.state === "importing" && (
                             <span className="shimmer ml-1.5 font-sans">
@@ -278,7 +278,7 @@ function BringIn({ owner, connection, onClose, onMade }: { owner: string; connec
             owner={owner}
             connection={connection}
             className="min-h-0 flex-1"
-            onPick={(repo) => (repo.connected_repo ? void navigate({ href: `/dashboard/code/${repo.connected_repo}` }) : setPick({ type: "host", owner, connection, repo }))}
+            onPick={(repo) => (repo.connected_repo ? void navigate({ href: `/${repo.connected_repo}` }) : setPick({ type: "host", owner, connection, repo }))}
           />
         </>
       )}

@@ -25,7 +25,7 @@ export function offerOf(body: unknown): ElevationOffer | null {
 export function offerHref(o: ElevationOffer): string {
   const q = new URLSearchParams({ elevate: o.role });
   if (o.environments?.[0]) q.set("env", o.environments[0]);
-  return `/dashboard/projects/${o.project}/members?${q}`;
+  return `/app/projects/${o.project}/members?${q}`;
 }
 
 let current: ElevationOffer | null = null;

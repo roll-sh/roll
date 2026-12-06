@@ -1,6 +1,6 @@
 # roll code agents: design system
 
-The visual system of the agents surface: the popup over every dashboard page, `/dashboard/agents`,
+The visual system of the agents surface: the popup over every dashboard page, `/app/agents`,
 and the desktop app's Agents window. Everything else in the dashboard follows AGENTS.md's
 "Aesthetics" (quiet, flat, no shadows). The agents surface is the one place that has depth,
 because the user asked for it: "better designed than Linear", with T3 Code's look and motion.

@@ -1,6 +1,6 @@
 /**
  * Sharing a thread (docs/code/agents.md, "Shares"): the Share button in a session's header makes a
- * read-only link to a frozen copy of the thread, and `/dashboard/agents/shares` lists an owner's
+ * read-only link to a frozen copy of the thread, and `/app/agents/shares` lists an owner's
  * links and revokes them.
  */
 
@@ -193,7 +193,7 @@ function useShareOwner(param: string | undefined) {
   return { owner, error };
 }
 
-/** `/dashboard/agents/shares`: an owner's links, newest first, each revocable. */
+/** `/app/agents/shares`: an owner's links, newest first, each revocable. */
 export function SharesList({ owner: param }: { owner?: string }) {
   const { owner, error: ownerError } = useShareOwner(param);
   return (

@@ -2,7 +2,7 @@ import { BookOpen, GitCommitHorizontal, History } from "lucide-react";
 import { Link } from "@/components/link";
 import type { ChangesetSummary, Repo } from "@/lib/code-api";
 import { firstLine, shortId } from "@/lib/code-names";
-import type { DirectoryData, Doc } from "@/lib/code-server";
+import type { DirectoryData, Doc } from "@/lib/repo-read";
 import { formatCount } from "@/lib/redis-api";
 import { ago } from "@/lib/time";
 import { FileTable } from "./file-table";

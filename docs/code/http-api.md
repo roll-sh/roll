@@ -21,6 +21,8 @@ GET /v1/code → {storage, git_url /* e.g. "https://roll.sh" or "http://127.0.0.
                        operator: bool /* the token is rolld's operator token (ROLL_ADMIN_TOKEN): every product's API takes it */,
                        caller: {kind: "admin" | "owner" | "app" | "anonymous" | "invalid", owner: string | null,
                                 app?: string /* kind app */,
+                                orgs?: {[owner: string]: {repos: "read" | "write" | "admin" | null, manages: bool}}
+                                       /* kind owner: a signed-in person's reach into their orgs' owners (docs/orgs.md) */,
                                 reviewer: {kind: "user" | "agent" | "app", name} | null /* who it reviews and comments as,
                                            with the request's X-Roll-Agent / X-Roll-User; null when anonymous or invalid */}}}
                 The caller is whoever the request's Bearer token is; the dashboard checks a token with it, and
@@ -59,9 +61,18 @@ Owner = {name, kind: "user" | "org", display_name, bio: string | null, url: stri
 GET  /v1/code/owners → Owner[]
 POST /v1/code/owners {name, kind, display_name?} → Owner          admin only (401 without a token, 403 with another);
                                                                   409 when the name is taken, 422 when reserved or invalid
-GET  /v1/code/owners/{owner} → Owner & {repos: Repo[]}            only public repos without a token
+GET  /v1/code/owners/{owner} → Owner & {repos: Repo[]}            the repos the caller reads: public ones to everyone, private ones to
+                                                                  the owner and, for an org, its members as its base permission allows;
+                                                                  a renamed org's old name answers 301 with Location
+                                                                  /v1/code/owners/{new} and {redirect: "new"}
 PATCH /v1/code/owners/{owner} {display_name?, bio?, url?} → Owner the owner's own token or admin (401 without a token, 403 others)
 ```
+
+An org's owner (kind `org`) is made, renamed and deleted with its org (docs/orgs.md): `POST
+/v1/orgs`, not here. A signed-in person's reach into an org's owner is asked of the workspace on
+every request: its owners and admins manage it (`Code::manages`; never an agent token) and are
+admins of its repos; its members get the org's base repo permission (`none`, `read`, `write`,
+`admin`). A private repo is a 404 to anyone it gives nothing.
 
 ## Repos
 
@@ -108,6 +119,9 @@ GET    /v1/code/repos/{owner}/{repo} → Repo     an old name answers 301 with L
 PATCH  /v1/code/repos/{owner}/{repo} {name?, description?, visibility?, land_policy?, required_checks?, default_branch?} → Repo
        409 when `name` is taken, as for POST
 DELETE /v1/code/repos/{owner}/{repo} → 204
+POST   /v1/code/repos/{owner}/{repo}/transfer {owner} → Repo   the repo moves to another owner (an org, docs/orgs.md): who
+       manages both (403 otherwise, and to agent tokens), 400 no `owner`, 404 no such owner, 409 the name is taken there;
+       the old name answers 301 as a rename's does. Its history, changes and work items go with it
 GET    /v1/code/search?q=&kinds=&limit= → {results: [{id /* chg_… | wi_… */, title, url, kind: "change" | "work_item", repo, number, state,
                                                text /* a snippet */, outside, updated_at}
                                              | {id /* f.… */, title, url, kind: "file", repo, path, line, text /* the line */, outside: false}],
@@ -766,7 +780,7 @@ times in these shapes are **milliseconds** (`Millis`), unlike the rest of this A
 ```
 POST /v1/code/agents/login {name?, hostname?, os? /* what the machine says about itself, one line, ≤ 64 */}
        → DeviceLogin {device_code /* rld_… */, user_code /* "BCDF-GHJK" */,
-       verification_uri /* {web}/dashboard/agents/connect?code=… */, interval: 5, expires_in: 900}
+       verification_uri /* {web}/app/agents/connect?code=… */, interval: 5, expires_in: 900}
        No caller needed. 429 (Retry-After) while 20 logins from the client's address (an IPv6 address's
        /64; `X-Forwarded-For` only with trust_forwarded_for, as for event streams) are waiting; when
        10,000 are waiting in all, the oldest pending login of the address with the most goes to make
@@ -1023,19 +1037,23 @@ shows is a `machine` event. Times are milliseconds.
 ```
 GET    /v1/code/agents/{owner}/sandboxes → {sandboxes: [Sandbox] /* oldest first */, sizes: [Size & {hourly: SandboxPrice}]
        /* the first is the default; hourly: what an hour of it is charged now */, markup_percent /* roll's */,
-       max /* per owner */, backend: "agent37" | "docker" | "fargate" | null /* null: sandboxes are off */}
+       max /* per owner */, backend: "machines" | "agent37" | "docker" | "fargate" | null /* null: sandboxes are off */}
 POST   /v1/code/agents/{owner}/sandboxes {name?, size? /* a Size name */, env?: {NAME: "value"},
-       secrets?: {project /* id or name */, environment /* "development" or "staging:/api" */}}
+       secrets?: {project /* id or name */, environment /* "development" or "staging:/api" */},
+       project?: string /* a workspace project (prj_…) of the owner's own namespace: its namespace pays */}
        → 201 {sandbox: Sandbox /* status "creating" */, machine: Machine}
        env is passed to the sandbox only (e.g. ANTHROPIC_API_KEY, OPENAI_API_KEY): sealed with ROLL_SECRET_KEY
        until the backend has it, then dropped; never returned. At most 32 names (uppercase, digits, _),
-       values one line of at most 4096 characters, 32 KiB in all; ROLL_*, AGENT37_*, HOME, USER, PATH,
+       values one line of at most 4096 characters, 32 KiB in all; ROLL_*, AGENT37_*, OPENCLAW_*, HOME, USER, PATH,
        SHELL and IS_SANDBOX are reserved. secrets adds a roll secrets environment's values under env (docs/secrets.md):
        the project must have one of the owner's repos on its canvas, the environment can't be protected, the
        caller must be able to reveal it in roll secrets (a session, a roll token's rules or the operator; never
        a code owner token), and its values follow env's rules. 400 bad name, size, env or secrets; 403 the
-       caller can't reveal secrets.environment (nothing is made); 422 at the owner's limit (deleting
-       ones count until gone) or without ROLL_SECRET_KEY on the server; 503 sandboxes are off.
+       caller can't reveal secrets.environment (nothing is made); 402 {error, code: "spend_cap_reached",
+       plan_limit: PlanLimit} the account that would pay (roll's machines) has reached its spend cap (nothing
+       is made); 422 at the owner's limit (deleting ones count until gone), without ROLL_SECRET_KEY on the
+       server, or a project that isn't of the owner's namespace (an org's owner on the org's projects, a
+       person's on their own); 503 sandboxes are off, or project without the workspace.
 POST   /v1/code/agents/{owner}/sandboxes/{id}/start → Sandbox   desired "running" (asleep ones too: a wake now);
        409 while it's being deleted
 POST   /v1/code/agents/{owner}/sandboxes/{id}/stop  → Sandbox   desired "stopped" (billed from then at its stopped
@@ -1062,11 +1080,20 @@ Sandbox = {id /* sbx_… */, name, machine /* mch_… */, backend, size: Size, h
            created_at, updated_at, last_active_at? /* its machine last did something; it sleeps a window after */,
            secrets_by? /* who copied secrets into its env: roll secrets' maker (usr_…, token:…, operator; an admin's session is the person) */,
            secrets_dropped? /* why the copied secrets were taken out: secrets_by may no longer reveal them */,
-           secrets_unset? /* the copied variables it last started without, as they don't resolve for secrets_by, and why (names only) */}
-SandboxInfo = {backend, size /* a Size name */, status /* as Sandbox.status */, hourly?: SandboxPrice,
+           secrets_unset? /* the copied variables it last started without, as they don't resolve for secrets_by, and why (names only) */,
+           project? /* the workspace project it was made for */,
+           account? /* roll's machines: the billing account its machine is in (org_…, usr_…, roll), as last made or moved */,
+           plan_limit?: PlanLimit /* the plan limit behind error, when it was one */}
+PlanLimit = {code: "limit_reached" | "rate_limited" /* 429s: tried again, no sooner than retry_after */
+                   | "size_not_allowed" | "account_suspended" /* 403s */ | "spend_cap_reached" /* 402 */,
+             limit?: "awake" | "machines" | "vm_memory_gb" | "creates_per_minute" | "creates_per_day" | "tiers"
+                     | "max_shared" | "max_vm" | "max_disk_gb" | "spend_cap",
+             account? /* whose plan: org_… or usr_… */, retry_after? /* seconds */}
+SandboxInfo = {backend, size /* a Size name */, tier /* as Size.tier */, status /* as Sandbox.status */, hourly?: SandboxPrice,
                stopped_reason? /* as Sandbox.stopped_reason */}   (Machine.sandbox)
-Size = {name /* "standard" */, cpu, memory_gb, disk_gb}
-SandboxPrice = {markup_percent /* roll's, on the provider's cost */,
+Size = {name /* "standard" */, cpu, memory_gb, disk_gb, tier: "shared" | "vm" /* vm: a microVM with its own kernel (Docker
+        runs natively), on the machines backend only; "shared" when a client reads one from before tiers */}
+SandboxPrice = {markup_percent /* roll's, on the provider's cost (0 on the machines backend: roll billing's list price is the price) */,
                 running: {cost_usd /* what the provider charges roll an hour */, price_usd /* cost + markup */},
                 stopped: {cost_usd, price_usd} /* stopped or asleep: the provider's charge for its disk, or 0 */}
                /* dollars to the micro-dollar; unset for one look after an upgrade from roll's own prices */
@@ -1190,7 +1217,7 @@ DELETE /v1/code/agents/{owner}/linear → 204 /* revokes roll's OAuth token, or 
 POST   /v1/code/agents/{owner}/linear/oauth {return_to?} → {url}
        Linear's authorize URL (scopes read,write,issues:create,comments:create,app:assignable,app:mentionable,
        actor=app, PKCE S256, a state good for 15 minutes and once). `return_to`: a dashboard path (default
-       /dashboard). 400 not a path; 422 no OAuth app on the server, or no ROLL_SECRET_KEY.
+       /app). 400 not a path; 422 no OAuth app on the server, or no ROLL_SECRET_KEY.
 GET    /v1/code/linear/oauth/callback?code&state[&error]  (no token: the state is the credential)
        → 303 to {web_url}{return_to}?linear=connected, or ?linear=error&reason=… (a used or expired state,
        Linear refused, the workspace is another owner's). Installs the "Linear agent" automation once.
@@ -1312,7 +1339,7 @@ its platform isn't configured, and 401 on a missing, wrong or stale signature (m
 minutes off).
 
 ```
-GET  /v1/code/chat/slack/oauth?code&state      → 303 to {web}/dashboard/agents?owner=…&settings=integrations&integration=slack&connected=<team>
+GET  /v1/code/chat/slack/oauth?code&state      → 303 to {web}/app/agents?owner=…&settings=integrations&integration=slack&connected=<team>
                                                   (or &error=expired | <why>, e.g. the workspace belongs to another owner)
 GET  /v1/code/chat/discord/oauth?code&state     → the same for Discord (the guild from the token exchange, not the query)
 POST /v1/code/chat/slack/events                 Events API: {challenge} for url_verification; else 200, recorded once per event_id
@@ -1435,7 +1462,7 @@ GET  /v1/code/github → {configured, app_slug: string | null, install_url: stri
 GET  /v1/code/github/installations → [{id, account, account_type: "User" | "Organization",
        repos: [{owner, name, full_name, private, default_branch, connected_repo: "owner/name" | null}]}]
 POST /v1/code/github/webhook          X-Hub-Signature-256 verified; 401 on a bad signature, 202 when processing outlives GitHub's timeout
-GET  /v1/code/github/setup            the App's setup URL: 302 to {web}/dashboard/code?github=installed
+GET  /v1/code/github/setup            the App's setup URL: 302 to {web}/app/code?github=installed
 
 # A person's own GitHub authorization, per roll owner: the owner's own sign-in or token, or the
 # admin (Code::manages); 401 anonymous, 403 agent tokens, review apps and other owners, 404 no

@@ -54,7 +54,7 @@ export function SearchLogsLink({ project, service, env, deployment }: { project:
   if (!target) return null;
   if (!target.cluster)
     return (
-      <Link href="/dashboard/search" className={btn} title={`These logs are in ${target.stream} on one of the project's search clusters`}>
+      <Link href="/app/search" className={btn} title={`These logs are in ${target.stream} on one of the project's search clusters`}>
         <Telescope className="size-3.5" strokeWidth={1.5} /> Search
       </Link>
     );

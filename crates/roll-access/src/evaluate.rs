@@ -1203,8 +1203,8 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         let moved = tokio::task::spawn_blocking(move || a.resource(product2, product2, &r2)).await.ok();
         // A person's grant (their session, or a token of theirs) proves nothing here: a token's rules
         // can name any product's resources, whatever the person reaches. A person places only what
-        // `Owners` says is theirs (their repo, their cluster), or moves on its canvas what's already
-        // at home in the project.
+        // `Owners` says is theirs (their repo, their cluster), an org's own repo onto its project as
+        // one of its owners or admins, or moves on its canvas what's already at home in the project.
         // Taking a resource off a person's own canvas is theirs to do (the project's write): only
         // putting one on, or making a project its home, needs it to be theirs.
         let taking_off = as_user && ctx.method == "DELETE";
@@ -1217,7 +1217,10 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
                 let a = access.clone();
                 tokio::task::spawn_blocking(move || {
                     a.workspace.get().is_some_and(|ws| {
-                        ws.owned_by(&u, k, &r#ref) || (roll_workspace::members::HOME_KINDS.contains(&k) && ws.home_of(k, &r#ref).ok().flatten().as_deref() == Some(p.as_str()))
+                        ws.owned_by(&u, k, &r#ref)
+                            || (roll_workspace::members::HOME_KINDS.contains(&k) && ws.home_of(k, &r#ref).ok().flatten().as_deref() == Some(p.as_str()))
+                            // An org's owners and admins put the org's own repos on its projects.
+                            || ws.places_for_org(&u, &p, k, &r#ref)
                     })
                 })
                 .await
@@ -1539,7 +1542,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
                 if let Some(ix) = &index {
                     q.append_pair("index", ix);
                 }
-                format!("{}/dashboard/access/tokens/{}?{}", access.web_url(), ctx.grant.id, q.finish())
+                format!("{}/app/access/tokens/{}?{}", access.web_url(), ctx.grant.id, q.finish())
             });
             // What the token itself may ask for (an access request), when it was made to ask people
             // and it's not about tokens and approvals.
@@ -2353,7 +2356,7 @@ async fn ask(ctx: &Ctx, row: &Row, action: Action, resource: Option<String>, req
     if decided.state == "approved" {
         decided_again(ctx, &GateRequest { method: &ctx.method, path: path_and_query, headers, body: serde_json::from_slice::<Value>(body).ok().as_ref(), agent }).await?;
     }
-    let url = format!("{}/dashboard/access/approvals?id={}", access.config.web_url.trim_end_matches('/'), decided.id);
+    let url = format!("{}/app/access/approvals?id={}", access.config.web_url.trim_end_matches('/'), decided.id);
     match decided.state.as_str() {
         "approved" => {
             let (a, id, g, h) = (access.clone(), decided.id.clone(), ctx.grant.id.clone(), decided.request_hash.clone());

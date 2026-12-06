@@ -2450,6 +2450,11 @@ pub struct Environment {
     /// The issuers whose CI tokens open a preview (`access.bypass_issuers`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub bypass_issuers: Vec<BypassIssuer>,
+    /// What its owner should act on: each of its own environment's `roll://` references kept
+    /// before roll apps bound them to who chose them, as `VAR (roll://…): re-save this reference
+    /// to keep it working…` (read as the service until a date, refused after).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<String>,
     /// Visitors may type its password (`access.password`; never returned).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub password: bool,

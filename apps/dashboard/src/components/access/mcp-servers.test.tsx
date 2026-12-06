@@ -60,7 +60,7 @@ describe("the MCP servers panel", () => {
       list = [upstream("github", null), upstream("linear", null)];
       return null;
     });
-    window.history.replaceState(null, "", "/dashboard/access?mcp_connect=connected&mcp_upstream=github&keep=1");
+    window.history.replaceState(null, "", "/app/access?mcp_connect=connected&mcp_upstream=github&keep=1");
     render(<McpServers admin={false} />);
 
     // The landing is said once and taken out of the address; what else was there stays.
@@ -76,7 +76,7 @@ describe("the MCP servers panel", () => {
     // Connect asks roll where to go, and the browser goes there.
     await userEvent.click(within(row("linear")).getByRole("button", { name: "Connect" }));
     await waitFor(() => expect(fake.leave).toHaveBeenCalledWith("https://auth.linear.example/authorize?state=s"));
-    expect(fake.connect).toHaveBeenCalledWith("mcpu_linear", "/dashboard/access");
+    expect(fake.connect).toHaveBeenCalledWith("mcpu_linear", "/app/access");
 
     await userEvent.click(within(row("github")).getByRole("button", { name: "Disconnect" }));
     await waitFor(() => expect(within(row("github")).getByText("Not connected")).toBeInTheDocument());
@@ -94,7 +94,7 @@ describe("the MCP servers panel", () => {
       return made;
     });
     fake.upstream.mockResolvedValue({ ...made, reachable: true, error: null, tools: [], unpinned: [{ name: "search", reason: "new", now: { name: "search", inputSchema: { type: "object" } }, now_hash: "h-search", action: "read" }] });
-    window.history.replaceState(null, "", "/dashboard/access");
+    window.history.replaceState(null, "", "/app/access");
     render(<McpServers admin={false} />);
 
     // Not the operator: only the project they're an admin of is offered, and it's where it goes.
@@ -112,7 +112,7 @@ describe("the MCP servers panel", () => {
     // Nothing is offered before a review: theirs opens, as a project admin's.
     expect(await screen.findByRole("checkbox", { name: "Offer docs__search" })).not.toBeChecked();
     expect(fake.upstream).toHaveBeenCalledWith("mcpu_docs");
-    expect(screen.getByRole("link", { name: "shop" })).toHaveAttribute("href", "/dashboard/projects/prj_shop");
+    expect(screen.getByRole("link", { name: "shop" })).toHaveAttribute("href", "/app/projects/prj_shop");
   });
 
   it("registers one of the project's roll apps services as a server, by its id and path, with no URL", async () => {
@@ -124,7 +124,7 @@ describe("the MCP servers panel", () => {
     const made: Upstream = { ...upstream("tracker", undefined), auth: "shared", oauth: null, origin: "apps-service://svc_tracker/production", reviewed_at: null, reviewed_by: null, tools: [], project: "prj_shop" };
     fake.register.mockResolvedValue(made);
     fake.upstream.mockResolvedValue({ ...made, reachable: true, error: null, tools: [], unpinned: [] });
-    window.history.replaceState(null, "", "/dashboard/access");
+    window.history.replaceState(null, "", "/app/access");
     render(<McpServers admin={false} />);
 
     await userEvent.click(await screen.findByRole("button", { name: "Add a server" }));
@@ -150,7 +150,7 @@ describe("the MCP servers panel", () => {
     fake.projects.mockResolvedValue([shop]);
     fake.upstreams.mockResolvedValue([]);
     fake.services.mockRejectedValue(new Error("roll apps isn't on this server"));
-    window.history.replaceState(null, "", "/dashboard/access");
+    window.history.replaceState(null, "", "/app/access");
     render(<McpServers admin={false} />);
 
     await userEvent.click(await screen.findByRole("button", { name: "Add a server" }));
@@ -163,7 +163,7 @@ describe("the MCP servers panel", () => {
     fake.upstreams.mockResolvedValue([]);
     fake.register.mockImplementation(async () => ({ ...upstream("gh", null), reviewed_at: null, reviewed_by: null, tools: [] }));
     fake.upstream.mockResolvedValue({ ...upstream("gh", null), reachable: false, error: "not connected", tools: [], unpinned: [] });
-    window.history.replaceState(null, "", "/dashboard/access");
+    window.history.replaceState(null, "", "/app/access");
     render(<McpServers admin />);
 
     await userEvent.click(await screen.findByRole("button", { name: "Add a server" }));
