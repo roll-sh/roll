@@ -9165,7 +9165,7 @@ async fn a_roll_reference_variable_reads_its_environments_secret() {
     let back = w.apps.rollback(&id, "production", &d1, Some("usr_bob".into()), false, false, None).await.unwrap();
     assert_eq!(settled(&w, &id, "production", &back.id).await["status"], "active");
     assert_eq!(w.apps.store.variable_makers(&id, "production").unwrap().get("DATABASE_URL").map(String::as_str), Some("operator@runtime:production"));
-    assert_eq!(call(&w.api, "GET", &base, None).await.1["notices"], json!([]));
+    assert!(call(&w.api, "GET", &base, None).await.1["notices"].is_null(), "nothing to re-save");
     // One that doesn't resolve: the deploy fails, saying which.
     let (st, r) = set(json!({"OTHER": "roll://production/missing"})).await;
     assert!(st.is_success(), "{st} {r}");

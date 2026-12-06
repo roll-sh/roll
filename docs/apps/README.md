@@ -468,8 +468,12 @@ another platform](moving-from.md) maps Heroku, Railway, Render, Fly.io and Verce
     delete path, and the hourly pass empties the prefix of any project with no service left
     (asked again just before, and never one with an object written within a build's run: a
     project made during the pass is having its first build). A pass lists at most 200,000
-    objects of a prefix; past that it evicts nothing from it and logs so (keys list in order,
-    `blobs/` before `manifests/`, so the manifests naming the listed layers may be left out).
+    objects of a prefix at once. Past that it lists `manifests/` on its own (one per
+    environment and preview), so what they name is known whole, lets the old ones go, then reads
+    `blobs/` a page at a time: a layer no manifest left names goes once nobody touched it for a
+    week, and, if the cache is still past its bound, once nobody touched it within a build's
+    run. At that size manifests go by age only (dropping them by size needs every layer's size
+    at once), and a cache still past its bound is logged.
     What a cache holds is metered hourly as `stored_gb_hours` (`layers`), shared by the
     project's services.
   - BuildKit's S3 cache works with roll storage as it is: path-style requests, SigV4 with a
@@ -1906,18 +1910,27 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
   `/admin` of its environment through a variable. Its folder's digest, read as the maker
   (`digest_as`), is part of what the environment goes live with, so a change there, or the maker
   losing it, reads as needing a deploy. Without a person (an internal write) it's refused, and a
-  variable copied into another environment, or restored by a rollback, loses its maker: setting
-  it again binds it.
+  variable copied into another environment loses its maker: setting it again binds it. A
+  rollback restores a reference with the maker it had then (each deployment's variables snapshot
+  keeps its makers, sealed with it), read as them again. One from a snapshot that kept none (made
+  before makers were kept, or before a move to another project) is bound to whoever rolls back,
+  as their `PATCH …/variables` would bind it: a 403 naming it when they may not reveal it. A
+  rollback without a person (one with its data, finishing later) leaves it to the deploy, which
+  binds it to whoever the restore's audit entry names, as below.
 - Same-environment references kept before makers were (roll secrets' 70th review, §2) are bound
   by the first deploy after the upgrade to the person the audit log says last set the variable
-  (a `PATCH …/variables` entry by a `usr_…`; never a token or the operator, and never a guess),
+  (a `PATCH …/variables` entry or a rollback's restore, by a `usr_…`; never a token or the
+  operator, and never a guess),
   as their write would be now (`SecretSource::bind_ref_person`), each in the audit trail as
   roll's (`audit.variables.bound`, no actor, naming the variable and the person). The rest still read as the
   service (`resolve_ref`, roll secrets' `resolve_for`) for 14 days from the first start of that
   version (`UNBOUND_REF_WINDOW_MS`, `state`'s `unbound-refs-since`), while the environment lists
   `VAR (roll://…): re-save this reference to keep it working…` in its `notices` and each deploy's
-  log says it. Past the window they're refused with the same words, so the deploy fails naming
-  them. Saving the variable again binds it. One that names a project
+  log says it. Past the window they're refused (`…it's refused since <date>`), so the deploy fails
+  naming them. Saving the variable again binds it. `notices` leave out one the next deploy binds
+  on its own (never tried, and the audit log names a person). One a deploy couldn't bind (nobody
+  named, or roll secrets refused them) is recorded (`variable_bind_tries`) and not tried again
+  until the variable is written, so no deploy reads the audit log for it again. One that names a project
   (`roll://acme@production/…`) is a 400, and so is one that reads as a reference only once
   trimmed or lowercased (` roll://…`, `ROLL://…`): roll secrets' parser trims, so only the exact
   form is let through, read the same everywhere. A reference that doesn't
@@ -2066,6 +2079,8 @@ to previews (`FeedbackNotes::keep_recording`), answered `201 {"recording": …}`
 else, and any other method, gets a 404 (`api.rs::a_team_visitors_note_carries_a_session_replay`).
 Each browser a link lets in is its own visitor for previews' replay limits: redeeming the link
 sets a random host-only `HttpOnly` visit cookie (roll's alone, never logged) when it has none.
+It's taken out of every request to a `pv-` environment before anything else, so the app never
+sees it, even once the preview is open to all.
 
 roll previews' share links (someone outside the team, until the link ends) open a preview
 environment too, through a port roll previews fills (`integrations::PreviewShares`,
@@ -2737,7 +2752,9 @@ A built service learns when what it builds on gets fixes (Railway's automatic se
 Heroku's stack updates). Each build keeps the digests of its Dockerfile's base images (its
 `FROM`s, not its own stages, `scratch` or a pinned one; `apps_build::base_images`) in the plan's
 `bases`: the digest BuildKit resolved the tag to and built on, read from its own record of the
-build (the provenance's materials in `buildx --metadata-file`, which no build step can write),
+build (the provenance's materials in `buildx --metadata-file`, which no build step can write;
+never a pinned `FROM tag@sha256:…`'s material, whose purl keeps the tag, and the registry's
+answer instead when two materials of one tag disagree),
 or, where the builder can't say (CodeBuild, an image reused without a build), as the registry
 says it right after (a manifest `HEAD`). Both are the tag's digest in its registry (an index's,
 for a multi-platform image), so the hourly comparison reads them alike. Each hour the owner asks the
@@ -3081,7 +3098,10 @@ An app may be `template = "mysql"` or `template = "mongodb"` in place of a sourc
 "MySQL" and "MongoDB" below): its image, run settings and sealed passwords are filled in when it's
 made, and an app that links it gets `DATABASE_URL` and `MYSQL_*`, or `MONGODB_URL` and
 `MONGODB_*`. A Compose file's `mongo` container comes in as `template = "mongodb"`, linked from
-what depends on it. `[databases]` declares what a service links by name: Postgres and Redis give their URLs, a
+what depends on it. A variable of the app's that pointed at a linked container under a name of
+its own (`MONGO_URL`, `MONGODB_URI`, `DATABASE_URI`) is kept as a reference to the link's URL
+(`MONGO_URL = "${{ MONGODB_URL }}"`), and the import's note names it; one of the link's own name
+(`DATABASE_URL` for Postgres) is left out, as the link sets it. `[databases]` declares what a service links by name: Postgres and Redis give their URLs, a
 bucket and a stream credentials of their own, a NoSQL database its login. A link may also name
 another app of the file, for its private and public URLs (Render's `fromService`); those are
 made after every app is, so the order doesn't matter, and a name can't be both an app and a
@@ -3841,16 +3861,19 @@ nothing moved), and in that same write:
   its bill until its new owner resumes an environment (`roll apps env -e production --resume`,
   `PUT … {paused: false}`), which loads its live deployment with the project's variables as they
   are then. A paused environment deploys nothing, from a push, a hook, a tag or a person.
-- **Its link keys leave the old project's folders**, just before the write, while the old project
-  still stands for the service: the keys roll apps recorded writing for its links (`link_keys`:
-  only the folder's own `no-inherit` keys linked to that resource, never a key a person put
-  there) are deleted from each environment's `/services/<id>` as whoever accepts it, with
-  roll secrets' immediate retire (#2016), so the bucket, stream, queue and search credentials it
-  issued for them end at once. Nothing reads them once the service is gone, and its new project's
-  links write their own. A delete roll secrets refuses (the acceptor can't write the old project,
-  it needs approval) never holds the transfer: the keys stay, `left_out` counts them, the old
-  side's trail names them and why, and they're kept (`left_link_keys`) for the service's next move
-  or delete to try again, which succeeds only where the old project still stands for it (an
+- **Its link keys leave the old project's folders**, right after the write, while the old project
+  still stands for the service (its home moves with its card, after): the keys roll apps recorded
+  writing for its links (`link_keys`: only the folder's own `no-inherit` keys linked to that
+  resource, never a key a person put there) are deleted from each environment's
+  `/services/<id>` as whoever accepts it, with roll secrets' immediate retire (#2016), so the
+  bucket, stream, queue and search credentials it issued for them end at once. Nothing reads them
+  once the service has moved, and its new project's links write their own. An accept the write
+  refuses (cancelled or expired meanwhile, a name or a route taken in the target, something new
+  on the old side) deletes nothing, so the service keeps running on working credentials. A delete
+  roll secrets refuses (the acceptor can't write the old project, it needs approval) never holds
+  the transfer: the keys stay, `left_out` counts them, the old side's trail names them and why
+  (`service.transfer_keys_left`), and they're kept (`left_link_keys`) for the service's next
+  move or delete to try again, which succeeds only where the old project still stands for it (an
   operator's project); elsewhere whoever may write that project deletes them there. The old
   folder itself stays: it holds the variables the service moved there, the old owner's.
 - **What was its old owner's is dropped**: links either way (their own credentials go to the

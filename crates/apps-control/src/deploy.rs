@@ -389,6 +389,7 @@ impl Apps {
     /// reference keeps the maker it had then; one from a snapshot that kept none is bound to `who`
     /// as `PATCH …/variables` would (refused with a 403 when they may not), or, with no `who`, to
     /// whoever the restore's audit entry names at the deploy ([`Apps::bind_kept_refs`]).
+    #[allow(clippy::too_many_arguments)]
     pub async fn rollback(self: &Arc<Self>, service: &str, env: &str, dep: &str, actor: Option<String>, keep_variables: bool, over: bool, who: Option<crate::integrations::Asker<'_>>) -> Result<Deployment> {
         self.refuse_capped(service)?;
         self.refuse_paused(service, env).await?;
