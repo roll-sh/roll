@@ -4358,8 +4358,8 @@ impl Apps {
         for (k, v) in own {
             vars.insert(k, (v, "service"));
         }
-        // `roll://` references to its own environment's secrets, read as the service (audited
-        // there), sealed: a value from roll secrets is shown only as they reveal it. One that
+        // `roll://` references to roll secrets' keys, read as whoever chose them (audited there),
+        // sealed: a value from roll secrets is shown only as they reveal it. One that
         // doesn't resolve fails the deploy; a preview's (copied from its base, naming the base's
         // environment) is left out, as an untrusted preview's secrets are.
         let mut refused = Vec::new();
@@ -4529,8 +4529,6 @@ impl Apps {
         Ok(ResolvedVars { vars: vars.into_iter().map(|(k, (v, _))| (k, v)).collect(), sources, unresolved, refused, ref_texts, sealed, from_secrets, plain_secrets, in_folder, notices, placeholders, derived })
     }
 
-    /// Fill the `${{ … }}` in the service's own variables ([`refs`]); what named nothing. A
-    /// reference that reads a sealed value is sealed too (`sealed`): it would show it.
     /// `svc`'s references to `env`'s own secrets that nobody is bound to (kept before roll apps
     /// bound them), each bound to the person the audit log says last set it
     /// ([`crate::store::Store::variable_setter`]: a `usr_…`, never a token or the operator) as their
@@ -4565,6 +4563,8 @@ impl Apps {
         }
     }
 
+    /// Fill the `${{ … }}` in the service's own variables ([`refs`]); what named nothing. A
+    /// reference that reads a sealed value is sealed too (`sealed`): it would show it.
     async fn fill_references(self: &Arc<Self>, svc: &ServiceRow, env: &str, vars: &mut BTreeMap<String, (String, &'static str)>, sealed: &mut BTreeSet<String>) -> Vec<String> {
         let referring: Vec<String> = vars.iter().filter(|(_, (v, s))| *s == "service" && v.contains("${{")).map(|(k, _)| k.clone()).collect();
         if referring.is_empty() {
