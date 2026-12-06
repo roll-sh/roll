@@ -278,8 +278,11 @@ pub(crate) struct Raw {
     unrevealed: Option<String>,
     /// The folders its detail names, between its two halves: each only to a caller who may read
     /// it (by environment), and the finding only while one is.
-    also: Option<(String, Vec<(String, String)>, String)>,
+    also: Option<Also>,
 }
+
+/// A detail's first half, the folders (environment, path) it names between, and its second half.
+type Also = (String, Vec<(String, String)>, String);
 
 impl Raw {
     fn new(finding: Finding, needs: Vec<Need>) -> Raw {
@@ -470,7 +473,10 @@ impl Secrets {
     /// staleness as any key's, so nothing is learned there by elimination.
     pub(crate) fn findings(&self, project: &str, caller: &Caller, code: bool, exempt: bool) -> Result<Vec<Finding>> {
         caller.need(Action::Read, &Scope::project(project))?;
-        let health = if code && self.code_refs.get().is_some() {
+        let health = if !exempt {
+            // Reminders (daily): worked out now, whatever this node kept.
+            Arc::new(self.work_out_health(project, false)?)
+        } else if code && self.code_refs.get().is_some() {
             // Whether a name appears in a repository says something about its contents: only for
             // a caller who may read every one of them.
             // Never naming it: that would tell a caller who can't see the canvas that it's there.

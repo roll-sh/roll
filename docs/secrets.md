@@ -9405,8 +9405,8 @@ folders or keys, an untrusted consumer) gets it worked out again from their own 
 is reused while the project's change number and audit head stand still (every write moves the
 first; reads of values, leaks, dismissals, a decoy's use and settings each write an audit row), and
 for at most a minute, for what writes no row of the project (the clock, members, other products'
-rights, roll's policy). A node keeps at most 200,000 findings across projects; past that the least
-recently used go. `missing` takes each folder's view once, however many required keys it has.
+rights, roll's policy). The daily reminders work Health out afresh. A node keeps at most 200,000
+findings across projects; past that the least recently used go. `missing` takes each folder's view once, however many required keys it has.
 Measured 2026-12-06 on ai-server with a throwaway test (not kept) on SQLite, a debug build: 200
 projects of 20 keys and two required keys each (1,000 findings), the operator's Home asked six
 times in a row, before (`b0d66ad0b`) and after.
