@@ -309,6 +309,16 @@ impl Secrets {
     /// operator always). Asked on every use, so removing or demoting someone stops what they made,
     /// or narrows it, at once.
     pub(crate) fn maker_reaches(&self, by: &str, needs: &[(Action, Scope<'_>)]) -> Result<bool> {
+        self.maker_reaches_as(by, needs, false)
+    }
+
+    /// As [`Secrets::maker_reaches`], on the person's standing rules alone (D16): for what a
+    /// standing admin decided for others, which an elevation of theirs never keeps alive.
+    pub(crate) fn maker_stands(&self, by: &str, needs: &[(Action, Scope<'_>)]) -> Result<bool> {
+        self.maker_reaches_as(by, needs, true)
+    }
+
+    fn maker_reaches_as(&self, by: &str, needs: &[(Action, Scope<'_>)], standing: bool) -> Result<bool> {
         match self.maker(by)? {
             Origin::Gone => Ok(false),
             Origin::Operator => Ok(true),
@@ -317,7 +327,7 @@ impl Secrets {
                 if p.admin {
                     return Ok(true);
                 }
-                let session = self.session_grants_now(&user)?;
+                let session = if standing { self.standing_grants_now(&user)? } else { self.session_grants_now(&user)? };
                 Ok(!needs.is_empty() && needs.iter().all(|(a, at)| crate::access::Grants::allows(&session, *a, at)))
             }
         }
@@ -351,7 +361,29 @@ impl Secrets {
         let mut dead = crate::exports::Dead::default();
         for (env, path, to, by, project, slug) in rows {
             if !self.maker_reaches(&by, &[(Action::Admin, Scope::at(&project, &slug, &path))])? {
-                dead.insert((env, path, to));
+                dead.exports.insert((env, path, to));
+            }
+        }
+        Ok(dead)
+    }
+
+    /// What counts for nothing on a read of `project`: [`Secrets::dead_exports`] into it, and its
+    /// protected folders' imports whose maker (`imports.created_by`, a standing admin there when
+    /// they set them: `Secrets::set_imports`) isn't one now, on their standing rules (D16): an
+    /// admin removed or demoted, or an account that can't sign in, ends what they chose at once.
+    /// Imports set where nobody had to decide them (no maker) count as they are.
+    pub(crate) fn dead(&self, project: &str) -> Result<crate::exports::Dead> {
+        let mut dead = self.dead_exports("x.to_project = ?", project)?;
+        let rows: Vec<(String, String, String, String)> = self.db.read(|c| {
+            c.query(
+                "SELECT DISTINCT i.env_id, i.path, i.created_by, e.slug FROM imports i JOIN environments e ON e.id = i.env_id WHERE e.project_id = ? AND i.created_by IS NOT NULL",
+                [project],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+        })?;
+        for (env, path, by, slug) in rows {
+            if !self.maker_stands(&by, &[(Action::Admin, Scope::at(project, &slug, &path))])? {
+                dead.imports.insert((env, path));
             }
         }
         Ok(dead)

@@ -23,6 +23,7 @@ pub mod api;
 pub mod audit;
 pub mod cluster;
 pub mod control;
+pub mod exports;
 pub mod meter;
 pub mod migrate;
 pub mod openmetrics;

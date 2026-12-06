@@ -541,18 +541,19 @@ Ranked by what a person notices first. The top item is in progress.
 
 1. **"Make a flow from this" under a real session replay (#2005, #1963)**: the settings side is
    driven (#2024); the replay side needs a team visitor's recorded session. Run previews' e2e kept
-   (`pv-run.sh`) on a rolld from main, sign in through its outbox, browse the preview, then keep
-   the session as a flow, replay it, note a moment from it.
-2. **Other threads' dashboard work as it lands**: access's what-if before a policy save (#2023),
-   code hosts' token replace and Gitea reviews (#2015, #2018), roll CI's runs and live logs
-   (#2030), orgs and billing (#1988, #1996, #1989: a context switcher and owner pickers touch the
-   shell). Sweep, axe and drive each, and add their pages to `sweep.mjs` and `a11y.mjs`.
-3. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
+   (`pv-run.sh`) on a rolld from main (Docker; wait for disk), sign in through its outbox, browse
+   the preview, then keep the session as a flow, replay it, note a moment from it.
+2. **Other threads' dashboard work as it lands**: code hosts' agents' Add a project (#2015, swept;
+   not driven: it needs a connected host), roll CI's runs and live logs (#2030). Sweep, axe and drive each.
+3. **Orgs, what's left**: a project's transfer into an org, and billing with billing on. An invite
+   link's card on /app/invites names neither the org nor the role while the list under it shows the
+   same invite with both (the page can't tell which; the orgs thread's to decide).
+4. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
    groups and dialogs show at first render; the secrets thread's UI, mid-review); storage's pages
    borrowing tasks' `ui.tsx` (Drawer, `iconBtn`, `LoadMore`, `Spinner`) and with it `tasks-api`
    (6 KiB) on a bucket; ⌘K putting a service ahead of the Services page for "services" (it ranks
    the same way for every kind).
-4. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
+5. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
    far: Base UI 194 KiB and the motion library 126 beyond Home, which its design calls for
    (docs/code/agents-design.md; the agents thread's); `agents-api` on every page (21 KiB, mostly the
    stream decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
@@ -847,6 +848,38 @@ own `scripts/preview-cost.sh` kept running, people signed in through a mail outb
   Postgres's version and branch, an argument's value) and `conventions.test.ts` fails a native
   `<select>` with no name: no `aria-label`, `aria-labelledby` or `id`, and no `<label>` (or a
   `Field` that renders one) around it (#2032).
+- Orgs, billing, `/app` and the GitHub-like pages (#1996), swept and scanned the hour they landed
+  (the harnesses moved to `/app` and took in the new org, billing, owner and repo pages): every
+  page holds at 390 and 1440 px. `/dashboard/…` is a 404 now, by the stack's own choice (roll
+  isn't released, so no redirects). axe found an owner's header facts in a `<dl>` with no terms (a
+  list now, #2037), and an empty, nameless link in every README heading whose `#x` went nowhere: the
+  API renders heading ids as `user-content-x`. The code-hosting thread is fixing the heading
+  anchors in `render.rs`; a README's own `[Install](#install)` links reach their headings in the
+  dashboard, on a click, on load and on back and forward (#2038).
+- Access's review before a policy save (#2023), driven with the what-if answered from a fixture
+  (`review-1206/whatif.mjs`): Save waits for the replay, Escape puts the field back unsaved, Save
+  saves. On a phone a changed request's route ran out of the review's panel and lost its last
+  segment; it wraps (#2039).
+- Orgs as people use them (#1996), driven on a rolld from main (another thread's build, linked, on
+  a copy of the home) with a mail outbox (`review-1206/orgs.mjs`, `orgs-check.mjs`): grace made an
+  org, invited bea by email, bea accepted from her own browser, grace switched to it. An org's Home
+  still read every project for its secrets to fix (grace's own `shop` key), its setup checklist,
+  attention, ideas and recently deleted; they read the context's projects now (`inContext()`,
+  tested). Leave and Remove a member were one click though they end leases and confined tokens;
+  they ask in roll's own dialog (the public frame mounts its own `ConfirmHost`). The only owner was
+  offered Leave the API refuses; same-named orgs read alike in the switcher; an invite's link was
+  cut (#2048). Billing answers 503 `billing_off` here, so its pages weren't driven.
+- The entry every page loads grew 433 KiB to 473 with #1996, by source against the commit before:
+  the public header (in the entry for route skeletons) took an account menu that imported the orgs
+  seam and through it the merge queue's whole view logic for two permission helpers. Those are
+  `lib/code-perms.ts`, the menu loads its orgs when it opens, and the shell guard covers the public
+  header: 462 KiB, Home 782 to 772 (#2049). The billing month on Home, the sidebar's billing view
+  and the switcher show at once and stay.
+- New organisation and an org's rename said `roll.sh/name` on a self-hosted install; they use #2015's
+  `useSiteHost`, and `conventions.test.ts` fails a `roll.sh/` in a component outside marketing
+  (#2053). The sweep and axe on main at 11:50 (after #2015, #2048, #2049, search's #1972): every
+  page clean at both widths and in both schemes, but the README heading anchor the code-hosting
+  thread fixed in `render.rs` (#2050; the local rolld predates it).
 
 Looked at and fixed on 2026-12-02:
 - Other threads' new pages this week (MCP gateway's project servers and prompts, access's "who

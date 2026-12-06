@@ -1888,6 +1888,19 @@ static ROWS: &[Row] = &[
     row("DELETE", "/v1/search/clusters/{id}/alerts/{rule}", "search", D, one(PG, "cluster")),
     row("POST", "/v1/search/clusters/{id}/alerts/{rule}/test", "search", W, one(PG, "cluster")),
     row("GET", "/v1/search/clusters/{id}/alerts/{rule}/deliveries", "search", R, one(PG, "cluster")),
+    // The cluster's push export over OTLP (search-control's `exports`): it sends the cluster's
+    // metrics, slow log (queries' and documents' sources) and audit log to a URL the caller
+    // chooses, with a collector's key in its headers (sealed, never answered), so setting it is
+    // admin, as an outside integration's setup is; stopping it too (it silences the audit
+    // log's copy). Reading it (state, never the headers' values or the URL's query) is a read; a
+    // test send to where it already points, a write, as a health alert's is.
+    row("GET", "/v1/search/clusters/{id}/export", "search", R, one(PG, "cluster")),
+    row("PUT", "/v1/search/clusters/{id}/export", "search", ADMIN, one(PG, "cluster")),
+    row("DELETE", "/v1/search/clusters/{id}/export", "search", ADMIN, one(PG, "cluster")),
+    row("POST", "/v1/search/clusters/{id}/export/test", "search", W, one(PG, "cluster")),
+    // Past a batch the collector keeps refusing: what the export never sends is the admin's call,
+    // as an audit sink's skip is the operator's.
+    row("POST", "/v1/search/clusters/{id}/export/streams/{stream}/skip", "search", ADMIN, one(PG, "cluster")),
     // Inference endpoints keyed by a project's secret: making one changes the cluster as the
     // console does; roll secrets checks `reveal` on the secret itself, as the caller.
     row("GET", "/v1/search/clusters/{id}/inference/secrets", "search", R, one(PG, "cluster")),
@@ -2545,8 +2558,10 @@ static ROWS: &[Row] = &[
     row("DELETE", "/v1/previews/projects/{project}/hooks/{hook}", "previews", ADMIN, one(&["project"], "project")),
     // A project's flows (docs/previews.md, "Flows"): read with its previews; made, edited and
     // deleted by whoever manages its previews' rules, as the rules are (a developer writes
-    // previews but never decides what every later push replays).
+    // previews but never decides what every later push replays). The list says a typed value is
+    // given without it; one flow's read, with its values, is its editors'.
     row("GET", "/v1/previews/projects/{project}/flows", "previews", R, one(&["project"], "project")),
+    row("GET", "/v1/previews/projects/{project}/flows/{flow}", "previews", ADMIN, one(&["project"], "project")),
     row("POST", "/v1/previews/projects/{project}/flows", "previews", ADMIN, one(&["project"], "project")),
     row("PUT", "/v1/previews/projects/{project}/flows/{flow}", "previews", ADMIN, one(&["project"], "project")),
     row("DELETE", "/v1/previews/projects/{project}/flows/{flow}", "previews", ADMIN, one(&["project"], "project")),
@@ -2834,6 +2849,7 @@ mod tests {
         assert_eq!(action("GET", "/v1/previews/projects/{project}/flows", "/v1/previews/projects/prj_a/flows"), Some(Action::Read), "read with the project's previews");
         for (m, route, path) in [
             ("POST", "/v1/previews/projects/{project}/flows", "/v1/previews/projects/prj_a/flows"),
+            ("GET", "/v1/previews/projects/{project}/flows/{flow}", "/v1/previews/projects/prj_a/flows/pvf_1"),
             ("PUT", "/v1/previews/projects/{project}/flows/{flow}", "/v1/previews/projects/prj_a/flows/pvf_1"),
             ("DELETE", "/v1/previews/projects/{project}/flows/{flow}", "/v1/previews/projects/prj_a/flows/pvf_1"),
         ] {

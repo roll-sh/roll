@@ -51,7 +51,8 @@ export function SimulationResult({ sim }: { sim: Simulation }) {
             <li key={r.audit_id} className="flex flex-wrap gap-x-2 text-muted">
               <span className="text-subtle">{relative(r.at)}</span>
               <span>{r.grant ?? r.user}</span>
-              <span className="text-fg">
+              {/* A route and resource run longer than a phone's row: they wrap rather than run out. */}
+              <span className="min-w-0 text-fg [overflow-wrap:anywhere]">
                 {r.route}
                 {r.resource ? ` ${r.resource}` : ""}
               </span>
