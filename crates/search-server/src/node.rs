@@ -3045,7 +3045,8 @@ mod tests {
             }
         }
         let endless = Arc::new(Endless(Default::default()));
-        let cfg = NodeConfig { idle_unload: Some(Duration::from_millis(300)), streams: Some(Streams(endless.clone())), ..NodeConfig::default() };
+        // In memory only here: the node may let what it indexed go when the cluster sleeps.
+        let cfg = NodeConfig { idle_unload: Some(Duration::from_millis(300)), streams: Some(Streams(endless.clone())), unload_memory_only: true, ..NodeConfig::default() };
         let (n, _) = node(cfg);
         let call = |method: &str, uri: &str, body: &str, link: bool| {
             let mut r = EsRequest::json(method, uri, body.to_string());
