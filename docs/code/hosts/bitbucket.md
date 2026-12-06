@@ -1,4 +1,4 @@
-# Connecting Bitbucket
+# Connecting Bitbucket Cloud
 
 roll code connects to Bitbucket Cloud (bitbucket.org) through its REST API 2.0. roll keeps the
 repository and lands changes itself; Bitbucket keeps a copy. The client is
@@ -121,7 +121,5 @@ that id after a rename or a transfer.
 
 ## Bitbucket Data Center
 
-The self-hosted product has a different API (REST 1.0 under `/rest/api/latest`, projects and
-repository slugs instead of workspaces, HTTP access tokens, and its own webhook payloads). It keeps
-a pull request's head at `refs/pull-requests/<id>/from`. Supporting it would take a second client
-beside this one, sharing the drafts, and its own webhook parser. roll doesn't support it yet.
+The self-hosted product is its own kind of connection, `bitbucket-dc`: see
+[bitbucket-dc.md](bitbucket-dc.md).

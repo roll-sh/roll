@@ -92,7 +92,7 @@ beforeEach(() => {
   vi.useFakeTimers({ shouldAdvanceTime: true });
   api.repos.mockResolvedValue([]);
   api.github.mockResolvedValue({ configured: false, app_slug: null, install_url: null, user_auth: false });
-  api.hosts.mockResolvedValue({ hosts: (["github", "gitlab", "bitbucket", "gitea", "azure", "git"] as const).map((k) => host(k)) });
+  api.hosts.mockResolvedValue({ hosts: (["github", "gitlab", "bitbucket", "bitbucket-dc", "gitea", "azure", "git"] as const).map((k) => host(k)) });
   api.hostConnections.mockResolvedValue({ connections: [] });
 });
 afterEach(() => vi.useRealTimers());

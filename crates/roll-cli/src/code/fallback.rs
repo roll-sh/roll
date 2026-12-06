@@ -81,7 +81,7 @@ pub(super) fn unreachable(e: &anyhow::Error) -> Option<&Unreachable> {
 /// A connected repo's host side, as roll last described it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct Linked {
-    /// `github`, or the host's kind (`gitlab`, `bitbucket`, `gitea`, `azure`).
+    /// `github`, or the host's kind (`gitlab`, `bitbucket`, `bitbucket-dc`, `gitea`, `azure`).
     #[serde(default = "github_kind")]
     kind: String,
     /// GitHub's owner and repository; empty for other hosts (their `path`).

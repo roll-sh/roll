@@ -91,7 +91,7 @@ pub struct RepoRow {
     pub description: Option<String>,
     pub visibility: Visibility,
     /// `native`, `github`, or the host kind of a repo connected to another host
-    /// (`code_forge::HostKind`: `gitlab`, `bitbucket`, `gitea`, `azure`, `git`).
+    /// (`code_forge::HostKind`: `gitlab`, `bitbucket`, `bitbucket-dc`, `gitea`, `azure`, `git`).
     pub source: String,
     pub default_branch: String,
     pub land_policy: LandPolicy,

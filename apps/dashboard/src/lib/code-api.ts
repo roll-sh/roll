@@ -101,7 +101,7 @@ export interface GithubLink {
 }
 
 /** The hosts roll code connects to (docs/code/hosts.md). */
-export type HostKind = "github" | "gitlab" | "bitbucket" | "gitea" | "azure" | "git";
+export type HostKind = "github" | "gitlab" | "bitbucket" | "bitbucket-dc" | "gitea" | "azure" | "git";
 
 export interface HostFeatures {
   issues: boolean;
