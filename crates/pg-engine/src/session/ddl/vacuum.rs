@@ -2042,155 +2042,187 @@ impl Ddl<'_, '_> {
         let sizing_all = modelled.is_none() && kept_live.is_none() && estimated.is_none();
         let fast = scan.has_cols() && need.is_some() && (toast_frozen.is_none() || sizing_all);
         let (mut lz, mut lens) = (crate::storage::batch::LazyRows::default(), Vec::<Option<usize>>::new());
-        loop {
-            if batch.pos() >= batch.len() {
-                batch.clear();
-                lens.clear();
-                match fast {
-                    true => {
-                        lz.clear();
-                        scan.fill_batch_lazy(&mut batch, &mut lz, 256)?;
-                        lens.resize(batch.len(), None);
-                        for run in lz.runs() {
-                            let blk = lz.block(run.buf);
-                            let dir = blk.col_dir().expect("a column block");
-                            for j in 0..run.n {
-                                lens[(run.at + j) as usize] = dir.tuple_len(blk.data(), (run.row + j) as usize, &types, &virt_mask);
-                            }
-                        }
-                        // (Debug builds make them whole: the sizing's check decodes the row.)
-                        let mask = need.as_deref().filter(|_| !cfg!(debug_assertions));
-                        let small = |i: usize| lens[i].is_some_and(|l| l <= crate::exec::sizing::TOAST_THRESHOLD);
-                        if !lz.is_empty() {
-                            lz.make_cols(&mut batch, 0, &small, mask);
-                        }
-                        if !lz.is_empty() {
-                            lz.make_cols(&mut batch, 0, &|_| true, None);
-                        }
-                    }
-                    false => scan.fill_batch(&mut batch, 256)?,
-                }
-                if batch.is_empty() {
-                    break;
-                }
-            }
-            let at = batch.pos();
-            batch.advance();
-            let (dkey, bytes) = batch.get(at);
-            self.ctx.check()?;
-            rows += 1;
-            if let Some(old) = frozen {
-                let x = crate::exec::scan::row_xmin(bytes)?;
-                if x >= old {
-                    oldest_xmin = oldest_xmin.min(x);
-                }
-                xmins = (xmins.0.min(x), xmins.1.max(x));
-            }
-            if let Some(p) = &progress
-                && rows.is_multiple_of(per_page)
-            {
-                if p.command.load(std::sync::atomic::Ordering::Relaxed) == crate::session::state::Progress::VACUUM {
-                    p.set(2, (rows / per_page) as i64);
-                }
-                self.vacuum_delay_point(1)?;
-            }
-            let sizing = modelled.is_none() && kept_live.is_none() && (estimated.is_none() || rows <= SIZED_SAMPLE);
-            let stored = match sizing {
-                // (Format 5: the length its block gave, `lens`.)
-                true if fast => match lens.get(at).copied().flatten() {
-                    Some(len) => {
-                        debug_assert_eq!(Some(len), crate::storage::row::stored_tuple_len(crate::exec::scan::row_data(bytes)?, &types, &virt_mask));
-                        Some(len)
-                    }
-                    None => crate::storage::row::stored_tuple_len(crate::exec::scan::row_data(bytes)?, &types, &virt_mask),
-                },
-                true => {
-                    crate::storage::row::stored_tuple_len(crate::exec::scan::row_data(bytes)?, &types, &virt_mask)
-                }
-                _ => None,
-            };
-            may_toast |= stored.is_none_or(|len| len > crate::exec::sizing::TOAST_THRESHOLD);
-            if let Some(floor) = toast_frozen {
-                let x = crate::exec::scan::row_xmin(bytes)?;
-                if x >= floor
-                    && x < oldest_toast
-                    && stored.is_none_or(|len| len > crate::exec::sizing::TOAST_THRESHOLD)
-                    && !crate::exec::sizing::layout(t, &crate::exec::scan::decode_table_row(t, bytes)?, self.ctx, &unpinned)
-                        .1
-                        .is_empty()
-                {
-                    oldest_toast = x;
-                }
-            }
-            let mut row = match &need {
-                Some(need) if !sizing || stored.is_some_and(|len| len <= crate::exec::sizing::TOAST_THRESHOLD) => {
-                    crate::exec::scan::decode_table_row_need(t, bytes, need)?
-                }
-                _ => crate::exec::scan::decode_table_row(t, bytes)?,
-            };
-            // The row's heap tuple, packed (its TID: where it went), or with the heap's kept
-            // measure, a TID as if its rows were spread evenly over its pages.
-            let mut tid = (0, 0);
-            if modelled.is_none() {
-                match kept_live {
-                    Some((live, kept_rows)) => {
-                        let per = kept_rows.div_ceil(live.max(1) as usize).max(1);
-                        tid = (((rows - 1) / per) as u32, ((rows - 1) % per + 1) as u16);
-                    }
-                    None if !sizing => {
-                        // (Past the sample: its tuples' mean size, as many a page as fit.)
-                        let (first, per) = *sampled.get_or_insert_with(|| {
-                            let mean = (sample_bytes / SIZED_SAMPLE).max(1);
-                            (packer.pages() as u32, (relsize::HEAP_PAGE_ROOM / mean).clamp(1, relsize::MAX_HEAP_TUPLES))
-                        });
-                        let i = rows - 1 - SIZED_SAMPLE;
-                        let last = estimated.map_or(u32::MAX, |n| (n.max(1) - 1) as u32);
-                        tid = ((first + (i / per) as u32).min(last), (i % per + 1) as u16);
-                    }
-                    None => {
-                        let size;
-                        if let Some(len) = stored.filter(|&len| len <= crate::exec::sizing::TOAST_THRESHOLD) {
-                            // (Debug builds check it against the size of the row decoded.)
-                            #[cfg(debug_assertions)]
-                            {
-                                let mut full = crate::exec::scan::decode_table_row(t, &bytes)?;
-                                for &i in &virt {
-                                    if i < full.len() {
-                                        full[i] = Value::Null;
+        // (`decode_table_row_need_block`'s buffer for a value it decodes through its bytes.)
+        let mut scratch = Vec::new();
+        // (The loop twice: for a scan with column blocks whose rows it decodes from them
+        // (`fast`, storage format 5) and for one without, format 4's, in which every format 5
+        // branch folds away and its code is as it was.)
+        macro_rules! measure_loop {
+            ($fast:expr) => {
+                loop {
+                    if batch.pos() >= batch.len() {
+                        batch.clear();
+                        lens.clear();
+                        match $fast {
+                            true => {
+                                lz.clear();
+                                scan.fill_batch_lazy(&mut batch, &mut lz, 256)?;
+                                lens.resize(batch.len(), None);
+                                for run in lz.runs() {
+                                    let blk = lz.block(run.buf);
+                                    let dir = blk.col_dir().expect("a column block");
+                                    for j in 0..run.n {
+                                        lens[(run.at + j) as usize] = dir.tuple_len(blk.data(), (run.row + j) as usize, &types, &virt_mask);
                                     }
                                 }
-                                debug_assert_eq!(relsize::heap_tuple_of_len(len), relsize::heap_tuple(&types, &full, &text));
+                                // (A row sized so is left unmade: its indexed columns are decoded from the
+                                // block below, `decode_table_row_need_block`, and its xmin read there. The
+                                // others are made whole. Debug builds make every row whole: the sizing's
+                                // check decodes the row.)
+                                let small = |i: usize| lens[i].is_some_and(|l| l <= crate::exec::sizing::TOAST_THRESHOLD);
+                                if !lz.is_empty() {
+                                    match cfg!(debug_assertions) {
+                                        false => {
+                                            lz.make_cols(&mut batch, 0, &|i| !small(i), None);
+                                            crate::exec::scan::NEED_BLOCK_ROWS.fetch_add(lz.rows() as u64, std::sync::atomic::Ordering::Relaxed);
+                                        }
+                                        true => lz.make_cols(&mut batch, 0, &|_| true, None),
+                                    }
+                                }
                             }
-                            size = relsize::heap_tuple_of_len(len);
-                        } else {
-                            size = self.row_tuple_size(t, &types, &virt, &mut row);
+                            false => scan.fill_batch(&mut batch, 256)?,
                         }
-                        packer.push(size);
-                        sample_bytes += size;
-                        tid = packer.last();
+                        if batch.is_empty() {
+                            break;
+                        }
+                    }
+                    let at = batch.pos();
+                    batch.advance();
+                    // (A row of a column block left unmade above: its block and row, and no bytes: only
+                    // its key is read from the batch.)
+                    let unmade = match $fast {
+                        true => lz.row_of(at),
+                        false => None,
+                    };
+                    let (dkey, bytes): (&[u8], &[u8]) = match unmade {
+                        Some(_) => (batch.key(at), &[]),
+                        None => batch.get(at),
+                    };
+                    let xmin = || match unmade {
+                        Some((blk, r)) => Ok(block_xmin(blk, r)),
+                        None => crate::exec::scan::row_xmin(bytes),
+                    };
+                    self.ctx.check()?;
+                    rows += 1;
+                    if let Some(old) = frozen {
+                        let x = xmin()?;
+                        if x >= old {
+                            oldest_xmin = oldest_xmin.min(x);
+                        }
+                        xmins = (xmins.0.min(x), xmins.1.max(x));
+                    }
+                    if let Some(p) = &progress
+                        && rows.is_multiple_of(per_page)
+                    {
+                        if p.command.load(std::sync::atomic::Ordering::Relaxed) == crate::session::state::Progress::VACUUM {
+                            p.set(2, (rows / per_page) as i64);
+                        }
+                        self.vacuum_delay_point(1)?;
+                    }
+                    let sizing = modelled.is_none() && kept_live.is_none() && (estimated.is_none() || rows <= SIZED_SAMPLE);
+                    let stored = match sizing {
+                        // (Format 5: the length its block gave, `lens`.)
+                        true if $fast => match lens.get(at).copied().flatten() {
+                            Some(len) => {
+                                debug_assert_eq!(Some(len), crate::storage::row::stored_tuple_len(crate::exec::scan::row_data(bytes)?, &types, &virt_mask));
+                                Some(len)
+                            }
+                            None => crate::storage::row::stored_tuple_len(crate::exec::scan::row_data(bytes)?, &types, &virt_mask),
+                        },
+                        true => {
+                            crate::storage::row::stored_tuple_len(crate::exec::scan::row_data(bytes)?, &types, &virt_mask)
+                        }
+                        _ => None,
+                    };
+                    may_toast |= stored.is_none_or(|len| len > crate::exec::sizing::TOAST_THRESHOLD);
+                    if let Some(floor) = toast_frozen {
+                        let x = xmin()?;
+                        if x >= floor
+                            && x < oldest_toast
+                            && stored.is_none_or(|len| len > crate::exec::sizing::TOAST_THRESHOLD)
+                            && !crate::exec::sizing::layout(t, &crate::exec::scan::decode_table_row(t, bytes)?, self.ctx, &unpinned)
+                                .1
+                                .is_empty()
+                        {
+                            oldest_toast = x;
+                        }
+                    }
+                    let mut row = match &need {
+                        Some(need) if !sizing || stored.is_some_and(|len| len <= crate::exec::sizing::TOAST_THRESHOLD) => match unmade {
+                            Some((blk, r)) => crate::exec::scan::decode_table_row_need_block(t, blk, r as usize, need, &mut scratch)?,
+                            None => crate::exec::scan::decode_table_row_need(t, bytes, need)?,
+                        },
+                        _ => crate::exec::scan::decode_table_row(t, bytes)?,
+                    };
+                    // The row's heap tuple, packed (its TID: where it went), or with the heap's kept
+                    // measure, a TID as if its rows were spread evenly over its pages.
+                    let mut tid = (0, 0);
+                    if modelled.is_none() {
+                        match kept_live {
+                            Some((live, kept_rows)) => {
+                                let per = kept_rows.div_ceil(live.max(1) as usize).max(1);
+                                tid = (((rows - 1) / per) as u32, ((rows - 1) % per + 1) as u16);
+                            }
+                            None if !sizing => {
+                                // (Past the sample: its tuples' mean size, as many a page as fit.)
+                                let (first, per) = *sampled.get_or_insert_with(|| {
+                                    let mean = (sample_bytes / SIZED_SAMPLE).max(1);
+                                    (packer.pages() as u32, (relsize::HEAP_PAGE_ROOM / mean).clamp(1, relsize::MAX_HEAP_TUPLES))
+                                });
+                                let i = rows - 1 - SIZED_SAMPLE;
+                                let last = estimated.map_or(u32::MAX, |n| (n.max(1) - 1) as u32);
+                                tid = ((first + (i / per) as u32).min(last), (i % per + 1) as u16);
+                            }
+                            None => {
+                                let size;
+                                if let Some(len) = stored.filter(|&len| len <= crate::exec::sizing::TOAST_THRESHOLD) {
+                                    // (Debug builds check it against the size of the row decoded.)
+                                    #[cfg(debug_assertions)]
+                                    {
+                                        let mut full = crate::exec::scan::decode_table_row(t, &bytes)?;
+                                        for &i in &virt {
+                                            if i < full.len() {
+                                                full[i] = Value::Null;
+                                            }
+                                        }
+                                        debug_assert_eq!(relsize::heap_tuple_of_len(len), relsize::heap_tuple(&types, &full, &text));
+                                    }
+                                    size = relsize::heap_tuple_of_len(len);
+                                } else {
+                                    size = self.row_tuple_size(t, &types, &virt, &mut row);
+                                }
+                                packer.push(size);
+                                sample_bytes += size;
+                                tid = packer.last();
+                            }
+                        }
+                    }
+                    for ix in &mut ixs {
+                        let Some(mut vals) = super::table::index_values(&ix.bix, &row, self)? else {
+                            continue;
+                        };
+                        if let Some(f) = each.as_mut() {
+                            f(dkey, &vals, &row)?;
+                        }
+                        ix.tuples += 1;
+                        if let Some(own) = &mut ix.own {
+                            own.row(&vals, tid);
+                        } else if let Some(keys) = &mut ix.btree_keys {
+                            keys.push((crate::exec::sizing::btree_key(t, &ix.bix, vals, &row, self.ctx), dkey.to_vec()));
+                        } else if let Some(big) = &mut ix.big {
+                            big.add(&vals);
+                        } else if ix.modelled.is_none() {
+                            let sort = super::table::key_bytes(&vals);
+                            vals.extend(ix.bix.index.include.iter().map(|&i| row[i].clone()));
+                            ix.keys.push(measure_key(&sort, relsize::index_tuple(&ix.types, &vals, &text)));
+                        }
                     }
                 }
-            }
-            for ix in &mut ixs {
-                let Some(mut vals) = super::table::index_values(&ix.bix, &row, self)? else {
-                    continue;
-                };
-                if let Some(f) = each.as_mut() {
-                    f(dkey, &vals, &row)?;
-                }
-                ix.tuples += 1;
-                if let Some(own) = &mut ix.own {
-                    own.row(&vals, tid);
-                } else if let Some(keys) = &mut ix.btree_keys {
-                    keys.push((crate::exec::sizing::btree_key(t, &ix.bix, vals, &row, self.ctx), dkey.to_vec()));
-                } else if let Some(big) = &mut ix.big {
-                    big.add(&vals);
-                } else if ix.modelled.is_none() {
-                    let sort = super::table::key_bytes(&vals);
-                    vals.extend(ix.bix.index.include.iter().map(|&i| row[i].clone()));
-                    ix.keys.push(measure_key(&sort, relsize::index_tuple(&ix.types, &vals, &text)));
-                }
-            }
+            };
+        }
+        match fast {
+            true => measure_loop!(true),
+            false => measure_loop!(false),
         }
         if let Some(old) = frozen {
             self.measured_xmin.set(Some((t.oid, old, oldest_xmin, toast_frozen.map(|f| (f, oldest_toast)))));
@@ -2602,4 +2634,11 @@ pub fn apply_rewrite_views(ctx: &crate::exec::ExecCtx, table: Option<u32>) -> Re
         }
     }
     Ok(())
+}
+
+/// Row `r`'s xmin from its column block (`measure_rows_with`, a row left unmade). Out of line: the
+/// loop's code for rows made, format 4's, stays as it was.
+#[inline(never)]
+fn block_xmin(blk: &crate::storage::sst::Block, r: u32) -> u64 {
+    blk.col_dir().expect("a column block").xmin_of(&blk.data()[..], r as usize)
 }

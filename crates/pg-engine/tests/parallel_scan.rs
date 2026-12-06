@@ -515,7 +515,14 @@ fn probe_keys_read_from_an_index_inner() {
     // The table's files written again (VACUUM: in a store writing column blocks, storage
     // format 5, as column blocks, whose rows of other keys a scan passes over by their key
     // columns, `Scan::pass_keys`): the same rows, and every row counted as read still.
+    let need0 = pg_engine::exec::scan::NEED_BLOCK_ROWS.load(Relaxed);
     s.query("VACUUM bigk").unwrap();
+    if std::env::var("ROLL_COLBLOCKS").is_ok_and(|v| v == "1") {
+        // (VACUUM's measure of a table in column blocks: the rows' indexed columns decoded from
+        // the blocks, `decode_table_row_need_block`, no row made; debug builds make them all.)
+        let decoded = pg_engine::exec::scan::NEED_BLOCK_ROWS.load(Relaxed) - need0;
+        assert!(cfg!(debug_assertions) || decoded > 0, "VACUUM's rows decoded from the columns: {decoded}");
+    }
     let blocks = || pg_engine::exec::parscan::KEYED_BLOCK_PASSED.load(Relaxed);
     let col_rows = || pg_engine::exec::parscan::COL_ROWS.load(Relaxed);
     let passed_cols = || pg_engine::exec::parscan::PASSED_COL_ROWS.load(Relaxed);

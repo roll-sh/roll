@@ -518,8 +518,8 @@ impl PointReader {
                 match st.l1 {
                     L1::Block(..) => colrows.push((st.i, plan[pi - 1].0, bpos.index() as u32)),
                     _ => {
-                        let (mut v, mut ends) = (Vec::new(), Vec::new());
-                        block.rows_into(&[bpos.index() as u32], cols, &mut v, &mut ends);
+                        let mut v = Vec::new();
+                        block.row_into(bpos.index() as u32, cols, &mut v);
                         out[st.i] = Some(Bytes::from(v));
                     }
                 }

@@ -687,6 +687,11 @@ fn encode_in(rows: &[&[u8]], keys: &[&[u8]], whole: Option<&[u8]>, vbase: usize,
     true
 }
 
+thread_local! {
+    /// `ColDir::row_vec`'s buffer.
+    static ROW: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// A block's buffer the encoder's check keeps between blocks, at most.
 const CHECK_KEEP: usize = 1 << 20;
 
@@ -1335,8 +1340,48 @@ impl ColDir {
         debug_assert!(at.iter().zip(&ends[ends.len() - rows.len()..]).all(|(a, e)| a == e));
     }
 
+    /// Row `r` as `rows_into` makes it, onto `out`, with no end pushed: a row taken alone (a
+    /// lookup's, a keyed fetch's) into a buffer the caller keeps.
+    pub fn row_into(&self, d: &[u8], r: usize, mask: Option<&[bool]>, out: &mut Vec<u8>) {
+        self.row_one(d, r, mask, out);
+    }
+
+    /// Row `r` as `rows_into` makes it, in a buffer of its length: a row kept on its own
+    /// (ANALYZE's sample), made in a thread's buffer kept for it and copied out once, not grown
+    /// a value at a time.
+    pub fn row_vec(&self, d: &[u8], r: usize) -> Vec<u8> {
+        ROW.with(|b| {
+            let mut b = b.borrow_mut();
+            b.clear();
+            self.row_one(d, r, None, &mut b);
+            b.to_vec()
+        })
+    }
+
+    /// Row `r`'s values as `row::decode_row_need` decodes the row made (`rows_into`): the
+    /// columns `need` marks decoded (`decoded`), the others NULL, none read after the last one
+    /// marked; as many values as the row has columns.
+    pub fn decode_need(&self, d: &[u8], r: usize, need: &[bool], scratch: &mut Vec<u8>) -> crate::error::Result<Vec<crate::types::Value>> {
+        use crate::types::Value;
+        let n = self.ncols as usize;
+        let mut row = Vec::with_capacity(n.max(need.len()));
+        let last = need[..need.len().min(n)].iter().rposition(|&x| x).map_or(0, |i| i + 1);
+        for (c, &want) in need[..last].iter().enumerate() {
+            row.push(if want { self.decoded(d, c, r, scratch)? } else { Value::Null });
+        }
+        row.resize(n, Value::Null);
+        Ok(row)
+    }
+
+    /// Row `r`'s xmin, as its header holds it (`exec::scan::row_xmin` of the row made).
+    pub fn xmin_of(&self, d: &[u8], r: usize) -> u64 {
+        self.xmin.get(d, r)
+    }
+
     /// `rows_into` of one row (a keyed fetch's, often alone in its block): its header, then each
     /// column's value onto `out` as it goes (`value`), with no pass for the lengths first.
+    /// (Inlined in `rows_into` as before `row_into` and `row_vec` called it too.)
+    #[inline(always)]
     fn row_one(&self, d: &[u8], r: usize, mask: Option<&[bool]>, out: &mut Vec<u8>) {
         out.push(if self.tid { ROW_HEADER_TID } else { ROW_HEADER });
         put_varint(out, self.xmin.get(d, r));
@@ -1538,6 +1583,19 @@ mod tests {
                 let want: Vec<u8> = b"ab".iter().copied().chain(pick.iter().flat_map(|&r| enc[r as usize].iter().copied())).collect();
                 assert_eq!(got, want);
                 assert_eq!(*ends.last().unwrap(), want.len());
+                // (Each row's columns decoded straight from the section as `decode_row_need`
+                // decodes the row made, for masks of all, some, none and more than its columns;
+                // and its xmin.)
+                let ncols = rows[0].len();
+                let masks: Vec<Vec<bool>> = vec![vec![true; ncols], (0..ncols).map(|c| c % 3 == 1).collect(), vec![false; ncols], vec![true; ncols + 2], vec![false, true]];
+                let mut scratch = Vec::new();
+                for (r, row_vals) in rows.iter().enumerate() {
+                    let data = row::encode_row(row_vals);
+                    for m in &masks {
+                        assert_eq!(d.decode_need(&out, r, m, &mut scratch).unwrap(), row::decode_row_need(&data, m).unwrap(), "n {n} row {r} mask {m:?}");
+                    }
+                    assert_eq!(d.xmin_of(&out, r), 1000 + r as u64 * 7);
+                }
             }
         }
         // (Rows of two column counts, or a row with values stored out of line: not a section.)

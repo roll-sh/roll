@@ -3082,6 +3082,20 @@ impl Block {
         c.dir.rows_into(&self.data, rows, mask, out, ends);
     }
 
+    /// Row `row` of a column block onto `out` (`ColDir::row_into`).
+    pub fn row_into(&self, row: u32, mask: Option<&[bool]>, out: &mut Vec<u8>) {
+        let c = self.cols.as_ref().expect("a column block");
+        c.dir.row_into(&self.data, row as usize, mask, out);
+    }
+
+    /// Row `row` of a column block in a buffer of its length (`ColDir::row_vec`). Out of line:
+    /// its caller (ANALYZE's `stored_row`) stays as small as it was for rows of other blocks.
+    #[inline(never)]
+    pub fn row_vec(&self, row: u32) -> Vec<u8> {
+        let c = self.cols.as_ref().expect("a column block");
+        c.dir.row_vec(&self.data, row as usize)
+    }
+
     /// `run_rows`, with (`STOP`) or without a stop, of a column block's rows (`COL`) or not; `DER`:
     /// a row block's derived index entries taken too (`Block::derived`: a loop of their own, so a
     /// table's rows run the one they had).
