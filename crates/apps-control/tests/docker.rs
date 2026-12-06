@@ -153,7 +153,7 @@ impl World {
         cfg.live.probe_every = Duration::from_millis(5);
         let deps = Deps {
             runtime: Arc::new(Docker::new(self._dir.path().join("scratch")).with_link_ports(ANY_PORT)),
-            builder: Arc::new(DockerBuilder::new(2)),
+            builder: Arc::new(DockerBuilder::new(2).with_layouts(apps_control::runtime::docker::layouts_beside(&self._dir.path().join("scratch")))),
             sources: None,
             secrets: Arc::new(NoSecrets),
             resources: Arc::new(LoopbackDb),
@@ -277,7 +277,7 @@ async fn docker_world_on(docker: impl FnOnce(std::path::PathBuf) -> Docker, setu
     let dns = Arc::new(StaticDns::default());
     let deps = Deps {
         runtime: Arc::new(docker(dir.path().join("scratch")).with_link_ports(ANY_PORT)),
-        builder: Arc::new(DockerBuilder::new(2)),
+        builder: Arc::new(DockerBuilder::new(2).with_layouts(apps_control::runtime::docker::layouts_beside(&dir.path().join("scratch")))),
         sources: None,
         secrets,
         resources: Arc::new(LoopbackDb),
@@ -559,6 +559,61 @@ impl Phases {
             answer: m(|p| p.answer),
         }
     }
+}
+
+/// An image goes into the daemon from a builder's OCI layout only whole: with one of its layers
+/// missing from the layout, the pull fails and leaves no image, by its name or the pull's. With
+/// the layer back, it's pulled and named. (A `docker load` of the same layout exits 0 with an
+/// image that can't run.) The image is made here, with a layer of random bytes no daemon has.
+#[tokio::test]
+async fn a_layout_missing_a_layer_puts_no_image_in_the_daemon() {
+    use sha2::{Digest, Sha256};
+    if std::env::var("ROLL_APPS_DOCKER").ok().as_deref() != Some("1") || !apps_control::runtime::docker::available().await {
+        eprintln!("skipped: set ROLL_APPS_DOCKER=1 with Docker running");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let put = |bytes: &[u8]| {
+        let hex = hex::encode(Sha256::digest(bytes));
+        std::fs::create_dir_all(dir.path().join("blobs/sha256")).unwrap();
+        std::fs::write(dir.path().join("blobs/sha256").join(&hex), bytes).unwrap();
+        (format!("sha256:{hex}"), bytes.len())
+    };
+    let mut tar = tar::Builder::new(Vec::new());
+    let mut h = tar::Header::new_gnu();
+    let body = apps_control::model::random(32);
+    h.set_size(body.len() as u64);
+    h.set_mode(0o644);
+    tar.append_data(&mut h, "roll-layout-test", body.as_bytes()).unwrap();
+    let tar = tar.into_inner().unwrap();
+    let diff_id = format!("sha256:{}", hex::encode(Sha256::digest(&tar)));
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    std::io::Write::write_all(&mut gz, &tar).unwrap();
+    let (layer, layer_size) = put(&gz.finish().unwrap());
+    let config = json!({"architecture": "amd64", "os": "linux", "config": {}, "rootfs": {"type": "layers", "diff_ids": [diff_id]}});
+    let (config, config_size) = put(config.to_string().as_bytes());
+    let manifest = json!({"schemaVersion": 2, "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": config, "size": config_size},
+        "layers": [{"mediaType": "application/vnd.oci.image.layer.v1.tar+gzip", "digest": layer, "size": layer_size}]});
+    let (manifest, _) = put(manifest.to_string().as_bytes());
+    let tag = format!("roll-apps-layout-test-{}:x", apps_control::model::random(8));
+    let docker = apps_control::runtime::docker::docker;
+    let pulls = async || docker(&["image", "ls", "--format", "{{.Repository}}"]).await.unwrap().lines().filter(|r| r.contains(apps_control::runtime::layout::REPOSITORY_PREFIX)).count();
+    let left = pulls().await;
+    let blob = dir.path().join("blobs/sha256").join(layer.strip_prefix("sha256:").unwrap());
+    let kept = std::fs::read(&blob).unwrap();
+    std::fs::remove_file(&blob).unwrap();
+    let missing = apps_control::runtime::layout::into_daemon(dir.path(), &manifest, &tag, Duration::from_secs(120)).await;
+    assert!(missing.is_err(), "a pull missing a layer succeeded");
+    assert!(docker(&["image", "inspect", &tag]).await.is_err(), "{tag} was made without its layer");
+    assert_eq!(pulls().await, left, "the failed pull left an image under its own name");
+    std::fs::write(&blob, kept).unwrap();
+    apps_control::runtime::layout::into_daemon(dir.path(), &manifest, &tag, Duration::from_secs(120)).await.unwrap();
+    let layers = docker(&["image", "inspect", "-f", "{{json .RootFS.Layers}}", &tag]).await;
+    let _ = docker(&["image", "rm", &tag]).await;
+    assert_eq!(layers.unwrap(), json!([diff_id]).to_string());
+    assert_eq!(pulls().await, left, "the pull's own name stayed");
+    assert!(docker(&["image", "inspect", &tag]).await.is_err());
 }
 
 fn unix_ms() -> i64 {
