@@ -1,0 +1,269 @@
+//! One job on the runner: claim its attempt, fetch its tree with the attempt's grant, run its
+//! container, send its output as it comes, keep its lease, report its end, remove what it made.
+
+use crate::{Engine, Event, Shared, container, docker};
+use agent_proto::ci::{End, Ended, Offer, Renewed, Start, Whose};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, watch};
+
+/// What one output call carries at most (roll takes up to 1 MiB).
+const OUTPUT_BATCH: usize = 256 << 10;
+const OUTPUT_EVERY: Duration = Duration::from_millis(250);
+/// What one job sends at most: past it, one line says so and the rest is dropped (roll keeps
+/// 16 MiB of a run's log; the summary has the end).
+const OUTPUT_CAP: u64 = 64 << 20;
+/// The largest tree bundle taken (roll_fetch's own bound on what it unpacks is the same).
+const MAX_BUNDLE: u64 = 2 << 30;
+
+fn url(shared: &Shared, job: &str, attempt: u32, what: &str) -> String {
+    format!("{}/v1/code/ci/jobs/{}/{attempt}/{what}", shared.cfg.api.trim_end_matches('/'), urlencode(job))
+}
+
+fn urlencode(s: &str) -> String {
+    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+/// Why a job stopped before its end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Halt {
+    /// roll said to stop (a person cancelled it, or roll gave the attempt up).
+    Cancelled,
+    /// The lease couldn't be renewed for a whole lease: roll has given the attempt up.
+    Lost,
+}
+
+pub(crate) async fn run(shared: &Arc<Shared>, offer: Offer) {
+    let said = |s: String| (shared.on)(Event::Job { repo: offer.repo.clone(), check: offer.check.clone(), job: offer.job.clone(), said: s });
+    let claim = shared.http.post(url(shared, &offer.job, offer.attempt, "claim")).bearer_auth(&shared.cfg.token).json(&serde_json::json!({})).send().await;
+    let start: Start = match claim {
+        Ok(r) if r.status().is_success() => match r.json().await {
+            Ok(s) => s,
+            Err(e) => return said(format!("roll's answer to the claim didn't parse: {e}")),
+        },
+        // Another runner took it, or it isn't waiting any more.
+        Ok(_) => return,
+        Err(e) => return said(format!("claiming it: {e}")),
+    };
+    let name = format!("roll-ci-{}", docker::random_suffix());
+    shared.running.lock().await.insert(offer.job.clone(), name.clone());
+    said(format!("started (attempt {}) as {name}", start.attempt));
+    let dir = shared.cfg.state.join("jobs").join(format!("{}-{}", sanitize(&start.job), start.attempt));
+    let (halt_tx, halt_rx) = watch::channel(None::<Halt>);
+    let renewer = tokio::spawn(renew(shared.clone(), start.job.clone(), start.attempt, start.lease_ms, halt_tx.clone()));
+    let began = Instant::now();
+    let ended = execute(shared, &start, &name, &dir, halt_rx, halt_tx).await;
+    renewer.abort();
+    if shared.cfg.engine == Engine::Docker {
+        container::remove(&name).await;
+    }
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    let report = match &ended.end {
+        End::Exited { code } => format!("exited with {code} after {:.1}s", began.elapsed().as_secs_f64()),
+        End::OutOfMemory => "ran out of memory".into(),
+        End::TimedOut => "timed out".into(),
+        End::Couldnt { why, .. } => format!("couldn't run: {why}"),
+    };
+    // Its end, tried a few times: roll counts it once whatever arrives twice.
+    let mut wait = Duration::from_millis(500);
+    for _ in 0..5 {
+        match shared.http.post(url(shared, &start.job, start.attempt, "ended")).bearer_auth(&shared.cfg.token).json(&ended).send().await {
+            Ok(r) if r.status().is_success() => break,
+            // roll gave the attempt up (its lease, a cancel): nothing to report to.
+            Ok(r) if r.status().is_client_error() => break,
+            _ => {
+                tokio::time::sleep(wait).await;
+                wait *= 2;
+            }
+        }
+    }
+    shared.running.lock().await.remove(&start.job);
+    said(report);
+}
+
+fn sanitize(s: &str) -> String {
+    s.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').take(64).collect()
+}
+
+/// Keep the attempt's lease: every third of it. roll may answer "stop"; a lease not renewed for
+/// a whole lease is lost, and the job stops too.
+async fn renew(shared: Arc<Shared>, job: String, attempt: u32, lease_ms: u64, halt: watch::Sender<Option<Halt>>) {
+    let lease = Duration::from_millis(lease_ms.max(3_000));
+    let mut ok = Instant::now();
+    loop {
+        tokio::time::sleep(lease / 3).await;
+        let r = shared.http.post(url(&shared, &job, attempt, "renew")).bearer_auth(&shared.cfg.token).json(&serde_json::json!({})).timeout(lease / 3).send().await;
+        match r {
+            Ok(r) if r.status().is_success() => {
+                ok = Instant::now();
+                if r.json::<Renewed>().await.is_ok_and(|r| r.cancel) {
+                    let _ = halt.send(Some(Halt::Cancelled));
+                    return;
+                }
+            }
+            // roll refuses the attempt: it was given up.
+            Ok(r) if r.status().is_client_error() => {
+                let _ = halt.send(Some(Halt::Cancelled));
+                return;
+            }
+            _ if ok.elapsed() >= lease => {
+                let _ = halt.send(Some(Halt::Lost));
+                return;
+            }
+            _ => {}
+        }
+    }
+}
+
+fn couldnt(whose: Whose, why: String) -> End {
+    End::Couldnt { whose, about: None, why }
+}
+
+async fn execute(shared: &Arc<Shared>, start: &Start, name: &str, dir: &Path, mut halt: watch::Receiver<Option<Halt>>, halt_tx: watch::Sender<Option<Halt>>) -> Ended {
+    let t0 = Instant::now();
+    let fail = |end: End| Ended { end, prepare_ms: t0.elapsed().as_millis() as u64, run_ms: 0 };
+    // The tree, with this attempt's grant (never the runner's token).
+    let tree = dir.join("tree");
+    if let Err(e) = fetch_tree(shared, start, dir, &tree).await {
+        return fail(couldnt(Whose::Runner, format!("fetching the tree: {e:#}")));
+    }
+    let spec = container::Spec { name, runner: shared.runner.get().map(String::as_str).unwrap_or("unknown"), image: &start.image, run: &start.run, env: &start.env, cpus: start.cpus, memory_mb: start.memory_mb };
+    if shared.cfg.engine == Engine::Docker
+        && let Err(c) = tokio::select! {
+            r = container::prepare(&spec, &tree) => r,
+            _ = halt.wait_for(Option::is_some) => Err(container::Couldnt { whose: Whose::Runner, about: None, why: "stopped before it started".into() }),
+        }
+    {
+        return fail(End::Couldnt { whose: c.whose, about: c.about, why: c.why });
+    }
+    let prepared = t0.elapsed();
+    let (tx, rx) = mpsc::channel::<Vec<u8>>(64);
+    let pump = tokio::spawn(send_output(shared.clone(), start.job.clone(), start.attempt, rx, halt_tx));
+    let timeout = Duration::from_millis(start.timeout_ms.max(1));
+    let job = async {
+        match shared.cfg.engine {
+            Engine::Docker => container::attach(name, tx).await,
+            Engine::Fake => Ok(fake(start, tx).await),
+        }
+    };
+    let end = tokio::select! {
+        r = tokio::time::timeout(timeout, job) => match r {
+            Ok(Ok(137)) if shared.cfg.engine == Engine::Docker && container::oom_killed(name).await => End::OutOfMemory,
+            Ok(Ok(code)) => End::Exited { code },
+            Ok(Err(c)) => End::Couldnt { whose: c.whose, about: c.about, why: c.why },
+            Err(_) => End::TimedOut,
+        },
+        h = halt.wait_for(Option::is_some) => {
+            let why = match h.ok().and_then(|h| *h) {
+                Some(Halt::Lost) => "its lease couldn't be renewed, so the runner stopped it",
+                _ => "roll stopped it",
+            };
+            couldnt(Whose::Runner, why.into())
+        }
+    };
+    if shared.cfg.engine == Engine::Docker {
+        container::remove(name).await;
+    }
+    // Every byte it printed goes before its end.
+    let _ = pump.await;
+    Ended { end, prepare_ms: prepared.as_millis() as u64, run_ms: t0.elapsed().saturating_sub(prepared).as_millis() as u64 }
+}
+
+async fn fetch_tree(shared: &Shared, start: &Start, dir: &Path, tree: &Path) -> anyhow::Result<()> {
+    use futures_util::StreamExt;
+    use tokio::io::AsyncWriteExt;
+    tokio::fs::create_dir_all(dir).await?;
+    let bundle = dir.join("bundle");
+    let r = shared.http.get(url(shared, &start.job, start.attempt, "tree")).bearer_auth(&start.grant).timeout(Duration::from_secs(600)).send().await?;
+    anyhow::ensure!(r.status().is_success(), "roll answered {}", r.status());
+    let mut f = tokio::fs::File::create(&bundle).await?;
+    let mut n = 0u64;
+    let mut body = r.bytes_stream();
+    while let Some(chunk) = body.next().await {
+        let chunk = chunk?;
+        n += chunk.len() as u64;
+        anyhow::ensure!(n <= MAX_BUNDLE, "the tree is larger than {} GiB", MAX_BUNDLE >> 30);
+        f.write_all(&chunk).await?;
+    }
+    f.flush().await?;
+    drop(f);
+    let (bundle, tree, env) = (bundle.clone(), tree.to_path_buf(), dir.join("env"));
+    tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        let file = std::fs::File::open(&bundle)?;
+        roll_fetch::unpack(std::io::BufReader::new(file), &tree, &env, roll_fetch::Limits::default())?;
+        let _ = std::fs::remove_file(&bundle);
+        let _ = std::fs::remove_file(&env);
+        Ok(())
+    })
+    .await??;
+    Ok(())
+}
+
+/// The job's output to roll in numbered calls, batched; past [`OUTPUT_CAP`] one line says so and
+/// the rest is dropped. roll may answer "stop".
+async fn send_output(shared: Arc<Shared>, job: String, attempt: u32, mut rx: mpsc::Receiver<Vec<u8>>, halt: watch::Sender<Option<Halt>>) {
+    let mut seq = 0u64;
+    let mut sent = 0u64;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut open = true;
+    while open || !buf.is_empty() {
+        if open && buf.len() < OUTPUT_BATCH {
+            match tokio::time::timeout(OUTPUT_EVERY, rx.recv()).await {
+                Ok(Some(b)) => {
+                    buf.extend_from_slice(&b);
+                    if buf.len() < OUTPUT_BATCH {
+                        continue;
+                    }
+                }
+                Ok(None) => open = false,
+                Err(_) => {}
+            }
+        }
+        if buf.is_empty() {
+            continue;
+        }
+        let take = buf.len().min(OUTPUT_BATCH);
+        let mut piece: Vec<u8> = buf.drain(..take).collect();
+        if sent >= OUTPUT_CAP {
+            continue;
+        }
+        if sent + piece.len() as u64 > OUTPUT_CAP {
+            piece.truncate((OUTPUT_CAP - sent) as usize);
+            piece.extend_from_slice(b"\n[roll ci runner: the job printed more than 64 MiB; the rest wasn't sent]\n");
+        }
+        sent += piece.len() as u64;
+        seq += 1;
+        for attempt_n in 0..3 {
+            let r = shared.http.post(format!("{}?seq={seq}", url(&shared, &job, attempt, "output"))).bearer_auth(&shared.cfg.token).body(piece.clone()).send().await;
+            match r {
+                Ok(r) if r.status().is_success() => {
+                    if r.json::<Renewed>().await.is_ok_and(|r| r.cancel) {
+                        let _ = halt.send(Some(Halt::Cancelled));
+                    }
+                    break;
+                }
+                Ok(r) if r.status().is_client_error() => {
+                    let _ = halt.send(Some(Halt::Cancelled));
+                    return;
+                }
+                _ => tokio::time::sleep(Duration::from_millis(300 << attempt_n)).await,
+            }
+        }
+    }
+}
+
+/// [`Engine::Fake`]: prints its command with `$NAME`s replaced by the job's environment, and
+/// exits with a trailing `exit N`'s code.
+async fn fake(start: &Start, out: mpsc::Sender<Vec<u8>>) -> i32 {
+    let mut text = start.run.clone();
+    let mut env: Vec<&(String, String)> = start.env.iter().collect();
+    // Longest names first: `$TOKEN_X` before `$TOKEN`.
+    env.sort_by_key(|(k, _)| std::cmp::Reverse(k.len()));
+    for (k, v) in env {
+        text = text.replace(&format!("${k}"), v);
+    }
+    let code = text.rsplit_once("exit ").and_then(|(_, c)| c.trim().trim_end_matches(';').parse().ok()).unwrap_or(0);
+    let _ = out.send(format!("{text}\n").into_bytes()).await;
+    code
+}
