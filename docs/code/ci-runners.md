@@ -1,0 +1,215 @@
+# roll CI on your own machines
+
+A **runner** is one of your machines that runs your repositories' checks for roll CI: a build
+box, a VM, a spare server, behind NAT or not. Each check runs there as **one hardened container
+of that machine's Docker**, made for the check and removed after it, exactly as roll's own nodes
+run it ([ci.md](ci.md), "Hardening"). There's no sandbox to start per check, and nothing it runs
+costs anything from roll.
+
+This is phase P1 of the runner design ([ci-agent.md](ci-agent.md)). The routes are in
+[http-api.md](http-api.md#ci-runners); the code is `crates/ci-runner` (the runner),
+`crates/code-control/src/ci_runners/` (roll's side) and `code-preview`'s runner, which sends a
+check to a runner when its repository enabled one.
+
+## Setting one up
+
+1. **Register the runner** (someone who manages the owner; an agent's token can't):
+
+   ```sh
+   roll ci runner add acme build-box
+   ```
+
+   It prints the runner's token (`rlci_…`) **once**. Put it in a file only the runner's user can
+   read (`chmod 600`).
+
+2. **Run it on the machine** (Linux or macOS, with Docker):
+
+   ```sh
+   roll ci runner up --token-file ~/.config/roll/ci-runner.token
+   ```
+
+   It connects out to roll and waits for jobs. `--slots N` (default 2, at most 16) is how many
+   jobs it runs at once. `roll ci runner status --token-file …` says which runner a token is.
+
+3. **Enable it for a repository** (the repository's managers):
+
+   ```sh
+   roll ci runner enable acme/api build-box                 # no secrets environments
+   roll ci runner enable acme/api build-box --env staging   # may receive staging's values
+   ```
+
+   From then on, every check of `acme/api` on code the repository's writers pushed or landed
+   goes to that runner (or one of its runners). `roll ci runner show acme/api` lists them.
+   `roll ci runner disable acme/api build-box` stops it.
+
+Enabling is a **repository setting**, never something in `roll.toml`: a change can't move its own
+checks onto a machine, or off one.
+
+## Running it unattended
+
+`roll ci runner up` runs until it's stopped (Ctrl-C or SIGTERM), reconnects by itself (with
+jittered backoff) when the network or roll goes away, and stops for good only when roll refuses
+its token (the runner was revoked). A systemd unit:
+
+```ini
+# /etc/systemd/system/roll-ci-runner.service
+[Unit]
+Description=roll CI runner
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+User=ci
+# The `docker` group (or rootless Docker's socket for this user): the runner needs no root.
+SupplementaryGroups=docker
+ExecStart=/usr/local/bin/roll ci runner up --token-file /etc/roll/ci-runner.token --state /var/lib/roll-ci-runner
+Environment=ROLL_API_URL=https://api.roll.sh
+Restart=always
+RestartSec=5
+# A stop tears down the jobs going here; roll runs them again.
+KillSignal=SIGTERM
+TimeoutStopSec=60
+
+[Install]
+WantedBy=multi-user.target
+```
+
+When roll first welcomes it, it removes every container a previous process of it left (they carry the label `sh.roll.ci-runner=<runner id>`; nothing else is touched, roll's
+own containers on the same machine included) and its job directory (`--state`, default
+`~/.local/state/roll/ci-runner`). When it stops, it tears down the jobs going there: their leases
+lapse and roll runs them again.
+
+On Windows, `roll ci runner up` says to run it in WSL or on a Linux machine; the other `roll ci
+runner` commands work everywhere.
+
+## What the machine needs, and what it's exposed to
+
+- **Docker** (rootful or rootless) and its CLI. The runner's user must be able to use the
+  daemon: the `docker` group, or rootless Docker. **The runner itself never needs root.** It
+  drives Docker through the `docker` CLI: it makes, starts, inspects and removes its jobs'
+  containers, pulls their images, and makes a bridge network for them (`roll-code-checks`, with
+  traffic between its containers off).
+- **Access to the Docker daemon is root on that machine** (that's Docker's model, and the reason
+  the `docker` group is root-equivalent). So the runner, its Docker daemon and the machine are
+  one trust domain. Rootless Docker narrows that to the runner's user.
+- **What runs there**: the code of the repositories that enabled the runner, as their writers
+  pushed or landed it, with the values of the secrets environments those repositories let the
+  runner receive. Each job is a hardened container (an init, no new privileges, only the
+  capabilities a check needs, memory without swap, a CPU limit, 1024 processes; no
+  `host.docker.internal` name is added), but a container is not a VM: a job that breaks out of
+  it reaches the machine, and with it the runner's token, the jobs going at the time and their
+  values. As on roll's own nodes ([ci.md](ci.md), "On the fleet"), a job can still reach
+  whatever listens on the machine's own address on the jobs' bridge network.
+- So: **run a runner on a machine (or VM) dedicated to CI**, not a workstation with other
+  people's data or credentials, and enable it only for repositories whose writers you'd let run
+  code on it. Recycling the machine now and then (a fresh VM a day) bounds how long anything a
+  job left behind can last.
+- What the machine's network can reach, its jobs can reach (other hosts on your LAN included).
+  Put it where that's acceptable.
+
+## What roll sends a runner, and what it never does
+
+A runner is untrusted by roll: roll checks every claim it makes against its own records.
+
+- **Only its owner's jobs, of repositories that enabled it.** A runner of another owner, or one
+  the repository didn't enable, is offered nothing, and every call it makes about a job that
+  isn't its own is a 404, like one that doesn't exist.
+- **Never code from outside the repository.** A fork's change, even after a writer's
+  `approve-run`, and a merge-queue batch holding one, always run on roll's own runner.
+- **The tree** of a job comes from roll with that job attempt's own **grant** (`rlg_…`): it opens
+  that attempt's tree only, dies when the attempt ends, and is looked up on every use. The
+  runner's token can't fetch a tree; the grant can't do anything else.
+- **Secrets.** A job's secret values go only to the job attempt they are for, over the runner's
+  connection, to a machine the owner chose to trust with them. They're read by roll when that
+  attempt is about to start, never earlier, and only for a secrets environment the repository's
+  managers let this runner receive (`--env`; **none by default**). A protected environment
+  never reaches a check, a runner's included. On the machine they reach the job's container as
+  Docker `--env NAME` values from the `docker` CLI's own environment, never on a command line (a
+  value whose name the `docker` CLI reads itself, such as `HTTP_PROXY`, goes through a private
+  env file removed once the container is made), and the runner drops them when the job ends. Each read is in roll secrets' audit log as
+  `check:<owner/repo>#<check>@runner:<id>`.
+- **The runner's token** only opens its link and its jobs' calls: never git, the API, or another
+  runner's jobs. It's stored by roll as a hash and looked up on every call; revoking the runner
+  stops it at once and closes its link.
+
+## What its results decide
+
+- A completed run on a runner counts as the check's result for that repository, landings
+  included, as a run on roll's own runner does: a manager enabled the runner for exactly that.
+  The run's record names the runner (`runner: {class: "self", id, name}`), and its summary ends
+  `on runner build-box`.
+- **A pass carries where it ran.** Reuse and the tested-tree rule
+  ([ci-decisions.md](ci-decisions.md#reusing-a-result)) take a pass only from a runner trusted at
+  least as much as the run being decided: roll's own passes stand for any run; a runner's passes
+  stand only for runs that would go to that same runner (with two runners enabled, a run could
+  go to either, so neither's passes stand for it, and two runners never read each other's). The
+  default branch's "nothing changed since its last pass" skip follows the same rule.
+- **Disabling the runner for a repository, or revoking it, voids its passes there** in the same
+  transaction: nothing reuses them afterwards.
+- **Its warm state stays its own.** Nothing a runner produced is ever sent to roll's own runners
+  or another runner, and a runner never uploads anything but its jobs' output and ends.
+
+## When a runner goes away
+
+Every job is **leased**: the job's id is its key, and each claim takes the next **attempt**, the
+fencing token every later call is checked against in one database write. A runner renews its
+lease every 10 s (a third of the lease, 30 s); a lease not renewed for a whole lease is lost, and
+the runner kills the job if it can't renew. So:
+
+- **A dead runner, machine or link is roll's failure**: the run is `couldnt_run`, `whose: roll`,
+  and is retried as roll's own failures are ([ci-decisions.md](ci-decisions.md#liveness)): the
+  merge queue and the default branch retry it; a change's check shows it as roll's failure, which
+  a rerun repeats. A retry is a new job, which may go to any runner the repository enabled (or
+  roll's own, with the fallback on).
+- **A late result is refused.** Once roll gave an attempt up, that attempt's `ended`, renewals and
+  output are refused (409); its result is never counted. The same `ended` sent twice is answered
+  and counted once.
+- **The fallback** (`roll ci runner fallback acme/api on`, the repository's managers; **off by
+  default**): with it on, a check runs on roll's own runner at once when none of its runners has
+  its link up, after a minute when none takes it, and when no enabled runner may receive its
+  secrets environment. Off, it waits for one of its runners (an hour at most, then it's roll's
+  failure), and a check whose environment no enabled runner may receive can't run (its failure
+  says why). A run on roll's own runner is charged as any.
+
+## Logs
+
+A job's output goes to its run's log ([ci-runs.md](ci-runs.md#logs)) as on roll's own runner:
+the same 16 MiB cap, the same masker, and the log is **armed with the attempt's values before any
+output is taken**. Output a runner sends before its attempt started is refused, so a runner can't
+make roll store output unmasked by sending it early. Output comes in numbered calls (at most
+1 MiB each; a number sent again is taken once), and the runner sends at most 64 MiB of a job's
+output (past it, a line says so). What a job prints, and what a runner says about why a job
+couldn't run, are data: masked, shown as text, never interpreted.
+
+## Cost
+
+A run on a runner **costs nothing from roll and says so**: its record's `cost.free` reads "it ran
+on build-box, the owner's own runner: roll doesn't charge for it", and the owner's usage counts it
+as a free run. You pay for your own machine.
+
+## Limits
+
+| What | Limit |
+| --- | --- |
+| Runners per owner | 100 |
+| Jobs a runner holds at once | its `--slots`, 16 at most |
+| A lease | 30 s, renewed every 10 s |
+| A link frame from a runner | 64 KiB |
+| One output call | 1 MiB |
+| A job's output sent by a runner | 64 MiB (the log keeps 16 MiB) |
+| A job's tree | 2 GiB, 1,000,000 entries (code-git's limits) |
+| Secrets environments a runner may receive per repository | 20 |
+
+## What's not here yet
+
+- **Warm state on the runner.** P1 runs each job over a fresh copy of its tree (as roll's own
+  runner does for a fork's change): the pool's blessed state (ci.md) reads the store directly, so
+  running it on a runner needs roll to send layers and deltas (ci-agent.md, "The tree, layers and
+  the grant"). A runner's Docker still keeps its pulled images.
+- **Device login** (`roll ci runner login` with a code to confirm in the dashboard, as `roll agent
+  login` does): today a manager registers the runner and hands its token over.
+- **A leaked runner token** isn't revoked on sight yet (roll-access's `revoke_leaked` for
+  `rlci_`); revoke it with `roll ci runner revoke`.
+- A section in the repository's settings page to enable runners (the contract is complete:
+  `apps/dashboard/src/lib/code-api.ts`, "CI runners").
+- Hosted runners (P2) and the namespace-per-job mode (P3) of ci-agent.md.

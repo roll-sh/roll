@@ -541,6 +541,9 @@ export interface CheckDecision {
   run?: number;
   /** `reused` / `tested_tree`: the run whose pass stands for this one, when known. */
   from_run?: number;
+  /** `reused` / `tested_tree` / a skip since main's last pass: the owner's own runner (`run_…`) that
+   *  pass ran on; absent: roll's own. */
+  from_runner?: string;
 }
 
 // ── CI runs (docs/code/ci-runs.md; docs/code/http-api.md "CI runs") ──
@@ -607,6 +610,8 @@ export interface Run {
   summary: string | null;
   warm: { warm: boolean; why: string } | null;
   node: string | null;
+  /** Where it ran: roll's own runner, or one of the owner's own machines (free). */
+  runner: { class: "roll" } | { class: "self"; id: string; name: string };
   size: { cpus: number; memory_mb: number } | null;
   timings: { queued_ms: number | null; preparing_ms: number | null; running_ms: number | null; first_output_ms: number | null } | null;
   /** `incomplete`: object storage refused the log's end. */
@@ -691,6 +696,51 @@ export interface CiUsage {
   markup_percent: number;
   repos: (UsageAmounts & { repo: string; checks: (UsageAmounts & { check: string })[] })[];
   totals: UsageAmounts;
+}
+
+/** What a runner's last hello said about its machine. */
+export interface RunnerMachine {
+  protocol: number;
+  version: string;
+  os: string;
+  arch: string;
+  slots: number;
+  cpus: number;
+  memory_mb: number;
+  docker?: string;
+  docker_error?: string;
+}
+
+/** One of an owner's CI runners (docs/code/ci-runners.md): a machine of theirs that runs their
+ *  repos' checks. */
+export interface CiRunner {
+  /** `run_…`. */
+  id: string;
+  name: string;
+  owner: string;
+  registered_by: string;
+  created_at: number;
+  /** Its link was heard within the last minute. */
+  online: boolean;
+  machine: RunnerMachine | null;
+  /** Full names of the repos that enabled it. */
+  repos: string[];
+}
+
+/** The runners a repo's checks go to (`GET …/ci/runners`). */
+export interface RepoRunners {
+  repo: string;
+  /** Checks run on roll's own runner when none of these takes them (off: they wait). */
+  fallback: boolean;
+  runners: {
+    id: string;
+    name: string;
+    online: boolean;
+    /** The secrets environments it may receive for the repo's checks. */
+    environments: string[];
+    enabled_by: string;
+    enabled_at: number;
+  }[];
 }
 
 /** `GET …/ci`: what roll CI's decisions saved in a repo, each check's history, the rules in force. */
@@ -1894,6 +1944,22 @@ export function createCodeApi(
     repoCiUsage: (repo: string, month?: string) => call<CiUsage>("GET", `${rp(repo)}/ci/usage${qs({ month })}`),
     /** Those who manage the owner: what its CI runs cost in a month. */
     ownerCiUsage: (owner: string, month?: string) => call<CiUsage>("GET", `/v1/code/owners/${enc(owner)}/ci/usage${qs({ month })}`),
+    /** Those who manage the owner: its CI runners (its own machines). */
+    ciRunners: (owner: string) => call<{ runners: CiRunner[] }>("GET", `/v1/code/owners/${enc(owner)}/ci/runners`),
+    /** Those who manage the owner: register a runner; its token is answered once. */
+    addCiRunner: (owner: string, name: string) => call<{ runner: CiRunner; token: string }>("POST", `/v1/code/owners/${enc(owner)}/ci/runners`, { name }),
+    /** Those who manage the owner: revoke a runner (its token, link and passes). */
+    revokeCiRunner: (owner: string, runner: string) => call<null>("DELETE", `/v1/code/owners/${enc(owner)}/ci/runners/${enc(runner)}`),
+    /** The repo's writers: the runners its checks go to. */
+    repoCiRunners: (repo: string) => call<RepoRunners>("GET", `${rp(repo)}/ci/runners`),
+    /** The repo's managers: run its checks on one of the owner's runners, which may receive these
+     *  secrets environments (none by default). */
+    enableCiRunner: (repo: string, runner: string, environments: string[] = []) =>
+      call<RepoRunners>("PUT", `${rp(repo)}/ci/runners/${enc(runner)}`, { environments }),
+    /** The repo's managers: stop its checks going to a runner (its passes there stop counting). */
+    disableCiRunner: (repo: string, runner: string) => call<null>("DELETE", `${rp(repo)}/ci/runners/${enc(runner)}`),
+    /** The repo's managers: whether its checks fall back to roll's own runner. */
+    setCiRunnerFallback: (repo: string, fallback: boolean) => call<RepoRunners>("PATCH", `${rp(repo)}/ci/runners`, { fallback }),
     audit: (repo: string) => call<AuditEntry[]>("GET", `${rp(repo)}/audit`),
     closeChange: (id: string) => call<Change>("POST", `${ch(id)}/close`),
     reportCheck: (id: string, check: { name: string; status: CheckStatus; url?: string; summary?: string }) =>

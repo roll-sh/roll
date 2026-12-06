@@ -168,6 +168,7 @@ impl std::fmt::Debug for Config {
             sandboxes,
             ci_retry,
             ci_runs,
+            ci_runners,
         } = self;
         f.debug_struct("Config")
             .field("home", home)
@@ -198,6 +199,7 @@ impl std::fmt::Debug for Config {
             .field("repo_idle_release", repo_idle_release)
             .field("sandboxes", sandboxes)
             .field("ci_retry", ci_retry)
+            .field("ci_runners", ci_runners)
             .field("ci_runs", ci_runs)
             .finish()
     }

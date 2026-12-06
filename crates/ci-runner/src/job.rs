@@ -169,8 +169,7 @@ async fn execute(shared: &Arc<Shared>, start: &Start, name: &str, dir: &Path, mu
 
 /// Until roll says stop (or the lease is lost): why.
 async fn halted(rx: &mut watch::Receiver<Option<Halt>>) -> Option<Halt> {
-    let h = rx.wait_for(Option::is_some).await.ok().and_then(|h| *h);
-    h
+    rx.wait_for(Option::is_some).await.ok().and_then(|h| *h)
 }
 
 async fn fetch_tree(shared: &Shared, start: &Start, dir: &Path, tree: &Path) -> anyhow::Result<()> {
