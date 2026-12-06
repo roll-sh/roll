@@ -6751,6 +6751,14 @@ impl Builder<'_, '_> {
                         Some(r) => self.fold_filter(c, &r, key, false),
                         // (Every clause a run condition: the subquery's scan stays when it
                         // projects.)
+                        // (Under a node that takes the scan's physical target list it is
+                        // trivial after all, its charge made: the Project arm's twin.)
+                        None if self.sub_alias.is_some() && !self.trivial_subquery(input, key) && PHYSICAL_TLIST.get() == key => {
+                            let x = c.node.rows * costs::CPU_TUPLE_COST;
+                            c.node.total_cost += x;
+                            c.node.hidden_cost += x;
+                            c
+                        }
                         None if self.sub_alias.is_some() && !self.trivial_subquery(input, key) => {
                             self.subquery_scan(c, key)
                         }
@@ -14224,9 +14232,11 @@ impl Builder<'_, '_> {
         }
         let saved_keys = std::mem::replace(&mut self.key_sub_ids, key_ids);
         let mut c = {
-            // (use_physical_tlist: not where the scan labels a group key that is no plain
-            // column of its own.)
-            let physical = groups.iter().all(|g| matches!(g, Expr::Col(..)));
+            // (A plain aggregate reading its input as it comes: with group keys, or an
+            // aggregate's own DISTINCT or ORDER BY, a Sort may stand between, which asks for
+            // a small target list, CP_SMALL_TLIST; a hashed grouping on plain columns would
+            // take the physical one too, which isn't known here yet.)
+            let physical = groups.is_empty() && sets.is_none() && !aggs.iter().any(|a| a.distinct || !a.order_by.is_empty());
             let _physical = crate::scoped::set(&PHYSICAL_TLIST, if physical { addr(input) } else { 0 }, "explain::PHYSICAL_TLIST");
             self.node(input)
         };

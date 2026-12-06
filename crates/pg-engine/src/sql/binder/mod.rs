@@ -2618,10 +2618,24 @@ impl<'b, 'a> Binder<'b, 'a> {
         // coercion whose input was relabeled to its type first (`v8::text::varchar(10)`: the
         // parser hides that relabeling, coerce_type_typmod's hideInputCoercion) runs over the
         // inner value, of a length it doesn't know. Not in a tree kept for display.
+        // (Among the built-in types whose modifier is the type's own here: a user-defined
+        // base type's length coercion is its own function's, a domain's cast checks.)
+        let modelled = |t: &DataType| {
+            use DataType as T;
+            matches!(
+                t,
+                T::Text | T::Varchar(_) | T::Bpchar(_) | T::Xml | T::Numeric(_) | T::Timestamp(_) | T::Timestamptz(_)
+                    | T::Time(_) | T::Timetz(_) | T::Interval(_) | T::Bit(_) | T::Varbit(_) | T::Int4 | T::Oid | T::Cidr
+                    | T::Inet | T::Regclass | T::Regtype | T::Regproc | T::Regprocedure | T::Regnamespace | T::Regrole
+                    | T::Regconfig | T::Regdictionary | T::Regoper | T::Regoperator | T::Regcollation
+            )
+        };
         if !self.deparse
             && let Expr::Cast(_, a, b, _) = &e
             && *b == from
-            && !matches!(a, DataType::Name)
+            && modelled(a)
+            && modelled(b)
+            && modelled(&to)
             && crate::sql::costs::binary_coercible(a, b)
         {
             let relabel = crate::sql::costs::binary_coercible(&from, &to);

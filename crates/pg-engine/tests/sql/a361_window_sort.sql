@@ -26,3 +26,14 @@ SELECT sum(r * (id % 5)) FROM (SELECT id, rank() OVER (PARTITION BY a % 5 ORDER 
 SELECT sum(r * (id % 7)) FROM (SELECT id, row_number() OVER (PARTITION BY a % 5 ORDER BY (c::int % 100)) AS r FROM a361w) t;
 SELECT sum(r * (id % 7)) FROM (SELECT id, row_number() OVER (PARTITION BY a % 1000 ORDER BY d) AS r FROM a361w) t;
 SELECT sum(r * (id % 7)), min(b) FROM (SELECT id, b, row_number() OVER (ORDER BY (c::int % 50)) AS r FROM a361w) t;
+-- A window subquery read whole by a plain aggregate has no Subquery Scan (use_physical_tlist under the
+-- Aggregate's CP_LABEL_TLIST, then trivial_subqueryscan), its charge kept; read by the query's own target
+-- list it stays.
+RESET work_mem;
+EXPLAIN (COSTS OFF) SELECT sum(r) FROM (SELECT row_number() OVER (ORDER BY c) AS r FROM a361w) t;
+EXPLAIN (COSTS OFF) SELECT sum(r), max(id) FROM (SELECT id, b, row_number() OVER (ORDER BY c) AS r FROM a361w) t;
+EXPLAIN (COSTS OFF) SELECT r FROM (SELECT row_number() OVER (ORDER BY c) AS r FROM a361w) t;
+EXPLAIN (COSTS OFF) SELECT sum(r) FROM (SELECT row_number() OVER (ORDER BY c) AS r FROM a361w) t WHERE r < 10;
+EXPLAIN SELECT sum(r), max(id) FROM (SELECT id, row_number() OVER (ORDER BY c) AS r FROM a361w) t;
+EXPLAIN SELECT sum(r), max(id) FROM (SELECT id, row_number() OVER (ORDER BY c) AS r FROM a361w) t WHERE r < 10;
+EXPLAIN SELECT r, id FROM (SELECT id, row_number() OVER (ORDER BY c) AS r FROM a361w) t;
