@@ -1330,17 +1330,19 @@ thread_local! {
 
 /// Notes the plan nodes `n` shows, when `analyzed_plan` asks.
 pub(super) fn note_shown(n: &ExNode) {
-    fn walk(n: &ExNode, set: &mut std::collections::HashSet<usize>) {
-        set.extend(n.key);
-        for c in n.children.iter().chain(&n.subplans) {
-            walk(c, set);
-        }
-    }
     SHOWN_KEYS.with(|s| {
         if let Some(set) = s.borrow_mut().as_mut() {
-            walk(n, set);
+            shown_keys(n, set);
         }
     });
+}
+
+/// The plan nodes the tree `n` shows, into `set`.
+pub(super) fn shown_keys(n: &ExNode, set: &mut std::collections::HashSet<usize>) {
+    set.extend(n.key);
+    for c in n.children.iter().chain(&n.subplans) {
+        shown_keys(c, set);
+    }
 }
 
 /// The plan EXPLAIN ANALYZE runs: the statement's plan with each join group whose
@@ -1368,23 +1370,48 @@ pub fn ordered_plan(plan: &Arc<Plan>, hidden_rtes: usize, ctx: &ExecCtx) -> Opti
     shown_plan(plan, hidden_rtes, &super::estimate_options(), ctx, &[], false)
 }
 
-fn shown_plan(
-    plan: &Arc<Plan>,
-    hidden_rtes: usize,
-    o: &Options,
-    ctx: &ExecCtx,
-    params: &[crate::types::Value],
-    parallel: bool,
-) -> Option<Arc<Plan>> {
-    let alts = |meta: &crate::sql::plan::JoinMeta| -> Vec<Arc<Plan>> {
-        [meta.par_alt.0.clone().filter(|_| parallel), meta.ord_alt.0.clone(), meta.ord_alt_start.0.clone()]
-            .into_iter()
-            .flatten()
-            .collect()
-    };
-    fn has_alt(p: &Plan, alts: &dyn Fn(&crate::sql::plan::JoinMeta) -> Vec<Arc<Plan>>) -> bool {
-        matches!(p, Plan::Join { meta, .. } if !alts(meta).is_empty()) || plan_inputs(p).into_iter().any(|c| has_alt(c, alts))
+/// What binding a statement takes from one build of its EXPLAIN tree (`run_plan`).
+pub struct RunPlan {
+    /// `ordered_plan`'s: the plan to run, when it isn't the plan as planned.
+    pub plan: Option<Arc<Plan>>,
+    /// `total_and_gathers` of the plan as planned: its run's, when `plan` is None.
+    pub total: f64,
+    pub gathers: Vec<super::GatherAt>,
+}
+
+/// `ordered_plan` without an EXPLAIN build of its own: the tree shown is read off the tree a
+/// run builds for its Gathers anyway (`total_and_gathers`, the builder's same choices without
+/// the names and the text), built here once as the statement is bound; its total and Gathers
+/// come back with it, so a run of the plan as planned builds nothing more
+/// (`BoundQuery::gathers`). None, and nothing built: a plan with no sorted tree kept beside a
+/// join group's cheapest. Debug builds check the plan against `ordered_plan`'s where it is
+/// bound (`binder::Analyzed::bound_plan`).
+pub fn run_plan(plan: &Arc<Plan>, ctx: &ExecCtx) -> Option<RunPlan> {
+    if !has_alt(plan, &ordered_alts) {
+        return None;
     }
+    let mut shown = std::collections::HashSet::new();
+    let (total, gathers) = super::tree_total_gathers(plan, ctx, Some(&mut shown));
+    Some(RunPlan { plan: swapped(plan, &shown, &ordered_alts), total, gathers })
+}
+
+/// A join group's trees kept beside its plan that a run takes when EXPLAIN shows them: the
+/// sorted ones.
+fn ordered_alts(meta: &crate::sql::plan::JoinMeta) -> Vec<Arc<Plan>> {
+    [meta.ord_alt.0.clone(), meta.ord_alt_start.0.clone()].into_iter().flatten().collect()
+}
+
+fn has_alt(p: &Plan, alts: &dyn Fn(&crate::sql::plan::JoinMeta) -> Vec<Arc<Plan>>) -> bool {
+    matches!(p, Plan::Join { meta, .. } if !alts(meta).is_empty()) || plan_inputs(p).into_iter().any(|c| has_alt(c, alts))
+}
+
+/// `plan` with each join group one of whose kept trees (`alts`) the explained tree shows
+/// (`shown`: its plan nodes) running that tree. None: none is shown.
+fn swapped(
+    plan: &Arc<Plan>,
+    shown: &std::collections::HashSet<usize>,
+    alts: &dyn Fn(&crate::sql::plan::JoinMeta) -> Vec<Arc<Plan>>,
+) -> Option<Arc<Plan>> {
     fn keys(p: &Plan, out: &mut Vec<usize>) {
         out.push(addr(p));
         for c in plan_inputs(p) {
@@ -1414,6 +1441,21 @@ fn shown_plan(
         }
         any
     }
+    let mut p = (**plan).clone();
+    swap(&mut p, shown, alts).then(|| Arc::new(p))
+}
+
+fn shown_plan(
+    plan: &Arc<Plan>,
+    hidden_rtes: usize,
+    o: &Options,
+    ctx: &ExecCtx,
+    params: &[crate::types::Value],
+    parallel: bool,
+) -> Option<Arc<Plan>> {
+    let alts = |meta: &crate::sql::plan::JoinMeta| -> Vec<Arc<Plan>> {
+        meta.par_alt.0.clone().filter(|_| parallel).into_iter().chain(ordered_alts(meta)).collect()
+    };
     if !has_alt(plan, &alts) {
         return None;
     }
@@ -1423,6 +1465,5 @@ fn shown_plan(
     SHOWN_KEYS.with(|s| *s.borrow_mut() = Some(Default::default()));
     let _ = explain(plan, hidden_rtes, &o, ctx, params, None, 0.0, 0.0);
     let shown = SHOWN_KEYS.with(|s| s.borrow_mut().take())?;
-    let mut p = (**plan).clone();
-    swap(&mut p, &shown, &alts).then(|| Arc::new(p))
+    swapped(plan, &shown, &alts)
 }
