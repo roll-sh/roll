@@ -92,10 +92,11 @@ export function OwnerPeople({ org }: { org: Org }) {
       </p>
       <ul className="divide-y divide-line rounded-xl border border-line bg-panel">
         {people.map((p) => (
-          <li key={p.user} className="flex items-center gap-3 px-4 py-3">
+          <li key={p.user} className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3">
             <Monogram name={p.handle} size={32} />
-            <span className="min-w-0 flex-1">
-              <Link href={`/${p.handle}`} className="block truncate text-[14px] font-medium hover:text-accent">
+            {/* Room for the name before the role and Leave: they wrap under it on a phone. */}
+            <span className="min-w-0 flex-1 basis-36">
+              <Link href={`/${p.handle}`} title={p.handle} className="block truncate text-[14px] font-medium hover:text-accent">
                 {p.handle}
                 {p.user === me && <span className="ml-1.5 text-[12px] font-normal text-subtle">you</span>}
               </Link>

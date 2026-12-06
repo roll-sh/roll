@@ -104,11 +104,11 @@ export function Members({ org, members, reload }: { org: Org; members: OrgMember
               <li key={m.user} className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3">
                 <Monogram name={m.handle} size={30} />
                 <span className="min-w-0 flex-1">
-                  <Link href={`/${m.handle}`} className="block truncate text-[14px] font-medium hover:text-accent">
+                  <Link href={`/${m.handle}`} title={m.handle} className="block truncate text-[14px] font-medium hover:text-accent">
                     {m.handle}
                     {mine && <span className="ml-1.5 text-[12px] font-normal text-subtle">you</span>}
                   </Link>
-                  <span className="block truncate font-mono text-[12px] text-subtle">{m.inactive ? "can't sign in" : (m.email ?? `@${m.handle}`)}</span>
+                  <span title={m.inactive ? undefined : (m.email ?? undefined)} className="block truncate font-mono text-[12px] text-subtle">{m.inactive ? "can't sign in" : (m.email ?? `@${m.handle}`)}</span>
                 </span>
                 {may ? (
                   <Select
