@@ -37,14 +37,26 @@ enum Halt {
 pub(crate) async fn run(shared: &Arc<Shared>, offer: Offer) {
     let said = |s: String| (shared.on)(Event::Job { repo: offer.repo.clone(), check: offer.check.clone(), job: offer.job.clone(), said: s });
     let claim = shared.http.post(url(shared, &offer.job, offer.attempt, "claim")).bearer_auth(&shared.cfg.token).json(&serde_json::json!({})).send().await;
+    // Not claimed: its slot is free again, and the offer may come again (another attempt, or the
+    // same one once roll has room for this runner).
+    let unclaimed = || async {
+        shared.running.lock().await.remove(&offer.job);
+        shared.claimed.lock().await.remove(&(offer.job.clone(), offer.attempt));
+    };
     let start: Start = match claim {
         Ok(r) if r.status().is_success() => match r.json().await {
             Ok(s) => s,
-            Err(e) => return said(format!("roll's answer to the claim didn't parse: {e}")),
+            Err(e) => {
+                unclaimed().await;
+                return said(format!("roll's answer to the claim didn't parse: {e}"));
+            }
         },
-        // Another runner took it, or it isn't waiting any more.
-        Ok(_) => return,
-        Err(e) => return said(format!("claiming it: {e}")),
+        // Another runner took it, it isn't waiting any more, or roll has no room for this runner.
+        Ok(_) => return unclaimed().await,
+        Err(e) => {
+            unclaimed().await;
+            return said(format!("claiming it: {e}"));
+        }
     };
     let name = format!("roll-ci-{}", docker::random_suffix());
     shared.running.lock().await.insert(offer.job.clone(), name.clone());
@@ -175,7 +187,8 @@ async fn halted(rx: &mut watch::Receiver<Option<Halt>>) -> Option<Halt> {
 async fn fetch_tree(shared: &Shared, start: &Start, dir: &Path, tree: &Path) -> anyhow::Result<()> {
     use futures_util::StreamExt;
     use tokio::io::AsyncWriteExt;
-    tokio::fs::create_dir_all(dir).await?;
+    // An empty directory for the tree: unpacking refuses one that holds anything.
+    tokio::fs::create_dir_all(tree).await?;
     let bundle = dir.join("bundle");
     let r = shared.http.get(url(shared, &start.job, start.attempt, "tree")).bearer_auth(&start.grant).timeout(Duration::from_secs(600)).send().await?;
     anyhow::ensure!(r.status().is_success(), "roll answered {}", r.status());

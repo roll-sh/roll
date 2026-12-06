@@ -288,10 +288,13 @@ async fn link(shared: &Arc<Shared>) -> Result<bool, LinkEnd> {
             Ok(In::Frame(Ok(LinkFrame::Welcome { .. }))) => {}
             Ok(In::Frame(Ok(LinkFrame::Offer(offer)))) => {
                 {
-                    let running = shared.running.lock().await;
+                    // A claim in flight holds its slot (with no container yet): roll leases a
+                    // runner no more jobs than its slots, and a claim it declines is lost.
+                    let mut running = shared.running.lock().await;
                     if running.len() as u32 >= shared.cfg.slots || running.contains_key(&offer.job) {
                         continue;
                     }
+                    running.insert(offer.job.clone(), String::new());
                 }
                 {
                     let mut claimed = shared.claimed.lock().await;
@@ -300,6 +303,7 @@ async fn link(shared: &Arc<Shared>) -> Result<bool, LinkEnd> {
                         claimed.clear();
                     }
                     if !claimed.insert((offer.job.clone(), offer.attempt)) {
+                        shared.running.lock().await.remove(&offer.job);
                         continue;
                     }
                 }

@@ -383,10 +383,10 @@ async fn a_runners_passes_stand_only_for_its_own_runs_and_go_when_it_is_disabled
     let o = offer(&mut ws, 10).await.unwrap();
     run_offered(&w, &token, &o, "ok\n", 0).await;
     assert_eq!(the(&checks.await.unwrap()).status, CheckStatus::Success);
-    // The same inputs again, going to the same runner: its pass stands, and says whose it was.
+    // The same tree again, going to the same runner: its pass stands, and says whose it was.
     let checks = check_change(&w, &via, files.clone(), true).await.unwrap();
     let d = the(&checks).decision.clone().unwrap();
-    assert_eq!(d.kind, DecisionKind::Reused, "{d:?}");
+    assert_eq!(d.kind, DecisionKind::TestedTree, "{d:?}");
     assert!(d.from_runner.as_deref().is_some_and(|r| r.starts_with("run_")), "{d:?}");
     // With a second runner enabled the run could go to either: neither's pass stands for it.
     let other = register(&w, "other").await;

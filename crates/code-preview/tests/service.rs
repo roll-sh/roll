@@ -1336,7 +1336,7 @@ async fn a_batch_runs_on_the_owners_runner_and_lands() {
     assert!(r.status().is_success());
     let state = tempfile::tempdir().unwrap();
     let cfg = ci_runner::Config { api: api.clone(), token, slots: 2, state: state.path().to_path_buf(), version: "test".into(), engine: ci_runner::Engine::Fake };
-    tokio::spawn(async move { ci_runner::up(cfg, |_| {}, std::future::pending()).await });
+    tokio::spawn(async move { ci_runner::up(cfg, |e| eprintln!("runner: {e:?}"), std::future::pending()).await });
     let iso = Arc::new(FakeIsolation::default());
     let runner = Arc::new(code_preview::CheckRunner::new(iso.clone(), 2));
     a.code.set_runner(runner.clone());
@@ -1350,7 +1350,16 @@ async fn a_batch_runs_on_the_owners_runner_and_lands() {
     a.code.start_queues().unwrap();
     let c = a.change(json!({ "src/main": { "content": "two" } })).await;
     a.enqueue(&c).await;
-    until("the change to land", 30, || a.landed(&c)).await;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while a.landed(&c).is_none() {
+        if Instant::now() > deadline {
+            let runs = a.code.db.ci_runs(&a.repo.id, &code_control::ci::RunFilter { limit: 100, ..Default::default() }).unwrap();
+            let runs: Vec<String> = runs.iter().map(|r| format!("{} {} {} {:?} {:?} {:?}", r.number, r.stage, r.status, r.outcome, r.runner, r.summary)).collect();
+            let jobs: Vec<(String, String, i64, String)> = a.code.db.sql().query("SELECT id, state, attempt, check_name FROM ci_runner_jobs", (), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap();
+            panic!("the change never landed: {:?}\nruns: {runs:#?}\njobs: {jobs:?}", a.get(&c.id).state);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     assert_eq!(iso.attaches.load(std::sync::atomic::Ordering::SeqCst), 0, "nothing ran on roll's own runner");
     let runs = a.code.db.ci_runs(&a.repo.id, &code_control::ci::RunFilter { limit: 100, ..Default::default() }).unwrap();
     let ran = runs.iter().find(|r| r.outcome.as_deref() == Some("passed")).expect("a run that passed");
