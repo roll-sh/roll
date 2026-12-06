@@ -632,6 +632,9 @@ pub struct Merge {
     packed: Vec<u128>,
     packer: Option<super::fastsort::Packer>,
     srcs: Vec<RowReader>,
+    /// Each source's rows read ahead of the heap's need (`RowReader::read_sized_rows`: a few
+    /// that lay whole in its buffer), the next one first.
+    ahead: Vec<VecDeque<(u32, Row)>>,
     keys: Vec<SortKey>,
     width: usize,
     /// Keeps the runs' file open while they're read.
@@ -648,6 +651,11 @@ fn cmp(a: &Row, b: &Row, keys: &[SortKey], ctx: &ExecCtx) -> Result<Ordering> {
     }
     Ok(Ordering::Equal)
 }
+
+/// The most rows, and encoded bytes of rows, a merge's source reads ahead at a call
+/// (`Merge::ahead`).
+const AHEAD_ROWS: usize = 32;
+const AHEAD_BYTES: usize = 4096;
 
 impl Merge {
     fn begin(file: TempFile, srcs: Vec<RowReader>, keys: Vec<SortKey>, width: usize, ctx: &ExecCtx) -> Result<(Merge, Vec<Option<u32>>)> {
@@ -666,6 +674,7 @@ impl Merge {
             packed: Vec::with_capacity(srcs.len()),
             packer: super::fastsort::Packer::of(keys),
             srcs: Vec::new(),
+            ahead: Vec::new(),
             keys: Vec::new(),
             width: usize::MAX,
             _file: None,
@@ -693,6 +702,7 @@ impl Merge {
                 }
             }
         }
+        m.ahead = srcs.iter().map(|_| VecDeque::new()).collect();
         m.srcs = srcs;
         Ok((m, firsts))
     }
@@ -737,7 +747,14 @@ impl Merge {
             return Ok(None);
         }
         let src = self.heap[0].1;
-        let read = self.srcs[src].read_sized_row()?;
+        // (The source's next row: read with a few after it, up to 4 kB of them.)
+        let read = match self.ahead[src].pop_front() {
+            Some(r) => Some(r),
+            None => {
+                self.srcs[src].read_sized_rows(&mut self.ahead[src], AHEAD_ROWS, AHEAD_BYTES)?;
+                self.ahead[src].pop_front()
+            }
+        };
         let got = read.as_ref().map(|r| r.0);
         let next = match read {
             Some((w, r)) => (r, src, w),
