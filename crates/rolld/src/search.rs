@@ -155,6 +155,10 @@ pub struct SearchArgs {
     /// could otherwise point one at the node's own network).
     #[arg(long = "search-alerts-allow-private", env = "ROLL_SEARCH_ALERTS_ALLOW_PRIVATE", value_parser = clap::builder::BoolishValueParser::new(), default_value_t = false, num_args = 0..=1, default_missing_value = "true")]
     pub search_alerts_allow_private: bool,
+    /// Let clusters' OTLP exports reach private addresses and plain http (local development with
+    /// a collector on this machine: a tenant could otherwise point one at the node's own network).
+    #[arg(long = "search-exports-allow-private", env = "ROLL_SEARCH_EXPORTS_ALLOW_PRIVATE", value_parser = clap::builder::BoolishValueParser::new(), default_value_t = false, num_args = 0..=1, default_missing_value = "true")]
+    pub search_exports_allow_private: bool,
     /// Let inference endpoints reach private addresses (local development with a model server
     /// on this machine, tests).
     #[arg(long = "search-inference-allow-private", env = "ROLL_SEARCH_INFERENCE_ALLOW_PRIVATE", value_parser = clap::builder::BoolishValueParser::new(), default_value_t = false, num_args = 0..=1, default_missing_value = "true")]
@@ -363,6 +367,7 @@ impl Search {
             cfg.node_settings.push((search_control::CONNECTORS_ALLOW_PRIVATE.to_string(), "true".to_string()));
         }
         cfg.alerts_allow_private = args.search_alerts_allow_private;
+        cfg.exports_allow_private = args.search_exports_allow_private;
         cfg.audit.retention = Duration::from_secs(args.search_audit_retention_days.max(1) * 86_400);
         cfg.audit.max_bytes = args.search_audit_max_mb.max(1) << 20;
         cfg.node_settings.push((search_control::SEARCH_REQUEST_MAX_LIMIT.to_string(), args.search_request_memory_max.trim().to_string()));
