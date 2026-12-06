@@ -416,7 +416,7 @@ export function Streams() {
                     </span>
                   )
                 )}
-                {deleting === s.id ? (
+                {pausing === s.id && s.status !== "paused" ? null : deleting === s.id ? (
                   <span className="flex gap-1">
                     <button className={dangerButton} disabled={inFlight.has(s.id)} onClick={() => del(s)}>
                       Delete
