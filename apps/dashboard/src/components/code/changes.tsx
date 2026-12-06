@@ -39,6 +39,7 @@ import {
   useAction,
   useRepoEvents,
 } from "./shared";
+import { RepoConversation } from "@/components/bots/comments";
 
 type Filter = "active" | ChangeState | "all";
 
@@ -460,6 +461,7 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                     <p className="text-[13.5px] leading-relaxed whitespace-pre-wrap">{c.body}</p>
                   </section>
                 )}
+                <RepoConversation repo={r} kind="change" id={c.id} />
                 <section aria-label="Files">
                   {diffError ? (
                     <p className="text-[13px] text-danger">{diffError}</p>

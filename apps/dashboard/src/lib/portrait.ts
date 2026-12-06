@@ -14,7 +14,7 @@ export interface PortraitDot {
 
 const FULL = 9;
 /** Radius (as a share of the grid's step) and opacity, by weight. */
-const WEIGHTS: [number, number][] = [
+export const WEIGHTS: [number, number][] = [
   [0.09, 0.22],
   [0.09, 0.22],
   [0.2, 0.6],
@@ -23,7 +23,7 @@ const WEIGHTS: [number, number][] = [
 ];
 
 /** FNV-1a, then mulberry32: small, deterministic, the same on the server and in the browser. */
-function random(seed: string): () => number {
+export function random(seed: string): () => number {
   let h = 0x811c9dc5;
   for (let i = 0; i < seed.length; i++) h = Math.imul(h ^ seed.charCodeAt(i), 0x01000193);
   return () => {

@@ -26,7 +26,7 @@ const stateLabel: Record<WorkItem["state"], string> = {
 };
 
 /** Work items (≈ issues): what agents pull, who holds what, and what it became. */
-export const Route = createFileRoute("/$owner/$repo/work")({
+export const Route = createFileRoute("/$owner/$repo/work/")({
   loader: async ({ context: { repo } }) => {
     const data = await import("@/lib/repo-data");
     return data.work(repo);
@@ -96,7 +96,9 @@ function WorkList() {
                     </span>
                     <div className="min-w-0 flex-1">
                       <p className="flex flex-wrap items-center gap-2 text-[14px] font-medium">
-                        <span className="min-w-0">{w.title}</span>
+                        <Link href={`/${repo}/work/${w.number}`} className="min-w-0 outline-none hover:underline focus-visible:underline">
+                          {w.title}
+                        </Link>
                         {w.labels.map((l) => (
                           <span key={l} className="rounded-full border border-line px-2 py-px text-[11px] font-normal text-muted">
                             {l}

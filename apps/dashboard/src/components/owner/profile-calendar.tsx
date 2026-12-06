@@ -72,6 +72,7 @@ export function Contributions({
   picked,
   onPick,
   busy,
+  kinds,
 }: {
   days: ProfileDayCount[];
   /** Whether the days end today (a past year has no today and no current streak). */
@@ -89,6 +90,8 @@ export function Contributions({
   onPick: (day: number | null) => void;
   /** Another year is on its way. */
   busy: boolean;
+  /** The layers to offer, where some never apply (a bot's landings are never "by an agent"). */
+  kinds?: Layer[];
 }) {
   const words = LAYERS.find((l) => l.key === layer) ?? LAYERS[0];
   const values = days.map((d) => dayValue(d, layer));
@@ -130,7 +133,7 @@ export function Contributions({
             {sum === 1 ? words.one : words.many} {year === null ? "in the last year" : `in ${year}`}
           </span>
         </h2>
-        {layers && <Seg label="What to count" items={LAYERS} value={layer} onChange={onLayer} />}
+        {layers && <Seg label="What to count" items={kinds ? LAYERS.filter((l) => kinds.includes(l.key)) : LAYERS} value={layer} onChange={onLayer} />}
         {years.length > 0 && (
           <span className="sm:ml-auto">
             <Seg

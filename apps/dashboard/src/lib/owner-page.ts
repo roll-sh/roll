@@ -6,16 +6,19 @@
 
 import { languageShares, type Owner, type Repo } from "./code-api";
 
-export type OwnerTab = "overview" | "repositories" | "packages" | "stars" | "projects" | "people" | "settings";
+export type OwnerTab = "overview" | "repositories" | "bots" | "packages" | "stars" | "projects" | "people" | "settings";
 
 /**
  * The tabs this viewer sees: everyone reads Overview and Repositories, and a person's Stars; the
  * owner's members see its projects and an org's People (the API shows members to members only),
  * its managers the settings. Packages is there for everyone where this roll runs the registry
- * (`packages`: `GET /v1/packages/owners/<owner>` answered).
+ * (`packages`: `GET /v1/packages/owners/<owner>` answered). Bots is there where the owner has bots
+ * this viewer can see (`bots`: how many), and for its managers where this roll runs bots at all
+ * (`bots` 0, not null), so they find where to make the first one.
  */
-export function ownerTabs(owner: Pick<Owner, "kind">, viewer: { member: boolean; manager: boolean }, packages = false): OwnerTab[] {
+export function ownerTabs(owner: Pick<Owner, "kind">, viewer: { member: boolean; manager: boolean }, packages = false, bots: number | null = null): OwnerTab[] {
   const tabs: OwnerTab[] = ["overview", "repositories"];
+  if (bots !== null && (bots > 0 || viewer.manager)) tabs.push("bots");
   if (packages) tabs.push("packages");
   if (owner.kind === "user") tabs.push("stars");
   if (viewer.member) tabs.push("projects");

@@ -1,5 +1,5 @@
 import { useNavigate } from "@tanstack/react-router";
-import { BookMarked, FolderKanban, LayoutGrid, Package, Search, Settings, Star, Users, type LucideIcon } from "lucide-react";
+import { BookMarked, Bot, FolderKanban, LayoutGrid, Package, Search, Settings, Star, Users, type LucideIcon } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { Link } from "@/components/link";
 import { tabLink } from "@/components/tab-link";
@@ -8,6 +8,7 @@ import { filterQuery, type OwnerTab } from "@/lib/owner-page";
 const TAB: Record<OwnerTab, { label: string; icon: LucideIcon }> = {
   overview: { label: "Overview", icon: LayoutGrid },
   repositories: { label: "Repositories", icon: BookMarked },
+  bots: { label: "Bots", icon: Bot },
   packages: { label: "Packages", icon: Package },
   stars: { label: "Stars", icon: Star },
   projects: { label: "Projects", icon: FolderKanban },
@@ -16,8 +17,8 @@ const TAB: Record<OwnerTab, { label: string; icon: LucideIcon }> = {
 };
 
 /** The owner page's tabs, in the header's second row; they scroll sideways on a phone. */
-export function OwnerTabs({ owner, tabs, tab, repos, stars = 0, packages = 0 }: { owner: string; tabs: OwnerTab[]; tab: OwnerTab; repos: number; stars?: number; packages?: number }) {
-  const counts: Partial<Record<OwnerTab, number>> = { repositories: repos, stars, packages };
+export function OwnerTabs({ owner, tabs, tab, repos, stars = 0, packages = 0, bots = 0 }: { owner: string; tabs: OwnerTab[]; tab: OwnerTab; repos: number; stars?: number; packages?: number; bots?: number }) {
+  const counts: Partial<Record<OwnerTab, number>> = { repositories: repos, stars, packages, bots };
   return (
     <nav className="-mb-px -ml-2.5 flex min-w-0 flex-1 gap-1 overflow-x-auto scroll-fade-x [scrollbar-width:none]" aria-label="Owner">
       {tabs.map((t) => {

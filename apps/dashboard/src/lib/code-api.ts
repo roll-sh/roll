@@ -1584,6 +1584,10 @@ export interface WorkItem {
   outside?: boolean;
   claimed_by: string | null;
   lease_until: number | null;
+  /** The person who answers for it (roll bots, docs/code/bots.md §2.1); absent from an API without bots. */
+  assignee?: string | null;
+  /** The bot (`bot_…`) that does it, under the assignee; absent from an API without bots. */
+  delegate?: string | null;
   /** Change ids. */
   changes: string[];
   created_at: number;

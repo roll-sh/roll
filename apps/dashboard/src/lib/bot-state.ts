@@ -1,0 +1,300 @@
+/**
+ * What a bot's session says on screen, derived and never stored (docs/code/bots.md §2.3): its
+ * display state, the "runs on" text and why, its steps in the present or the past tense, the
+ * clocks, and what the acknowledgement under a person's comment says. Pure, so the server's
+ * `display` and what the page shows between two reads can't disagree.
+ */
+
+import type { BotRequest, DecidedBy, DisplayState, Home, LiveSession, LiveStep, SessionView, StepKind, Turn, TurnCredential } from "./bots-api";
+
+// ── the six states ──
+
+export interface StateMeta {
+  label: string;
+  /** Busy states move and use the accent; the rest are still. */
+  busy: boolean;
+  /** How it's coloured: the accent (busy or asking), muted, or danger. */
+  tone: "accent" | "muted" | "danger";
+}
+
+export const STATES: Record<DisplayState, StateMeta> = {
+  thinking: { label: "Thinking", busy: true, tone: "accent" },
+  working: { label: "Working", busy: true, tone: "accent" },
+  needs_you: { label: "Needs you", busy: false, tone: "accent" },
+  blocked: { label: "Blocked", busy: false, tone: "muted" },
+  done: { label: "Done", busy: false, tone: "muted" },
+  failed: { label: "Failed", busy: false, tone: "danger" },
+};
+
+/** Whether a session is still going: something a person may watch change. */
+export const live = (d: DisplayState) => d !== "done" && d !== "failed";
+
+const ACTIVE: ReadonlySet<Turn["state"]> = new Set(["queued", "dispatching", "running", "waiting", "held", "stopping"]);
+
+/** The turn that's going on now, if any: the newest one that hasn't ended. */
+export function activeTurn(turns: readonly Turn[]): Turn | null {
+  let best: Turn | null = null;
+  for (const t of turns) if (ACTIVE.has(t.state) && (!best || t.seq > best.seq)) best = t;
+  return best;
+}
+
+/** The newest turn. */
+export function latestTurn(turns: readonly Turn[]): Turn | null {
+  let best: Turn | null = null;
+  for (const t of turns) if (!best || t.seq > best.seq) best = t;
+  return best;
+}
+
+/**
+ * A session's display state, in §2.3's order: an open request is Needs you; a held turn is
+ * Blocked; a running turn whose latest activity is a tool call is Working, and one that has
+ * started but is between tools (or hasn't done anything yet) is Thinking; with nothing going on,
+ * a last turn that failed or was refused is Failed, and anything else is Done. A turn waiting for
+ * the thread's own request (the mirror's) is Needs you too. A queued or stopping turn is still
+ * going: it reads as Thinking.
+ */
+export function displayState(s: { turns: readonly Turn[]; requests: readonly BotRequest[]; live?: LiveSession | null }): DisplayState {
+  if (s.requests.some((r) => r.state === "open")) return "needs_you";
+  const active = activeTurn(s.turns);
+  if (active) {
+    if (active.state === "held") return "blocked";
+    if (active.state === "waiting") return "needs_you";
+    const last = s.live && (!s.live.turn || s.live.turn === active.id) ? s.live.steps.at(-1) : undefined;
+    if (active.state === "running" && last?.status === "running") return "working";
+    return "thinking";
+  }
+  const latest = latestTurn(s.turns);
+  return latest && (latest.state === "failed" || latest.state === "refused") ? "failed" : "done";
+}
+
+/** What the state's word should say for this turn, where the word alone is too little. */
+export function stateWord(display: DisplayState, turn: Turn | null): string {
+  if (turn?.state === "queued") return "Queued";
+  if (turn?.state === "stopping") return "Stopping";
+  if (turn?.state === "stopped" && display === "done") return "Stopped";
+  return STATES[display].label;
+}
+
+// ── runs on ──
+
+const PROVIDERS: Record<string, string> = { claude: "Claude", codex: "ChatGPT", gemini: "Gemini" };
+/** A provider as its plan is called: Claude, ChatGPT. */
+export const providerName = (p: string) => PROVIDERS[p] ?? (p ? p[0].toUpperCase() + p.slice(1) : "");
+
+/** Where a turn ran: "@ana's Mac", "its own sandbox". */
+export function homeText(home: Home | null): string | null {
+  if (!home) return null;
+  return home.label || (home.kind === "sandbox" ? "a private sandbox" : "a machine");
+}
+
+/**
+ * The "runs on" chip's text (§10.2.6): which credential paid and where it ran. A non-admin is
+ * never told which pool account served a turn; roll doesn't know that either.
+ */
+export function runsOn(credential: TurnCredential | null, home: Home | null): string {
+  if (!credential) return "not started yet";
+  const where = homeText(home);
+  switch (credential.mode) {
+    case "pool":
+      return "runs on the org's pool";
+    case "owner_plan":
+    case "asker_plan": {
+      const plan = `${credential.plan_of ? `@${credential.plan_of}'s` : "a"} ${providerName(credential.provider)} plan`;
+      return `runs on ${plan}${where ? ` · ${where}` : ""}`;
+    }
+    case "endpoint":
+      return `runs on key '${credential.label}'${credential.decided_by === "pool.when_limited" ? " (the pool was limited)" : ""}`;
+  }
+}
+
+/**
+ * Why that credential (§3.4), from `decided_by`, for the chip's hover card: the setting and where
+ * it's changed, or the person who chose it for this turn.
+ */
+export function decidedBy(d: DecidedBy, ctx: { handle: string; org: boolean; requests?: readonly BotRequest[] }): { why: string; where: string | null } {
+  const owner = ctx.org ? "The org's" : "Its owner's";
+  switch (d) {
+    case "owner.default_credential":
+      return { why: `${owner} default for bots`, where: "Settings → Bots → How bots pay" };
+    case "owner.unattended":
+      return { why: "No one was waiting for this, so the setting for unattended work chose", where: "Settings → Bots → When no one is waiting" };
+    case "bot.credential":
+      return { why: `@${ctx.handle}'s own setting`, where: `@${ctx.handle} → Settings → How it pays` };
+    case "bot.teammates":
+      return { why: `@${ctx.handle}'s person chose this for teammates' asks`, where: `@${ctx.handle} → Settings → When teammates ask` };
+    case "pool.when_limited":
+      return { why: "The pool was limited, so the org's fallback key ran it", where: "Settings → Bots → Pool" };
+    default: {
+      const id = d.slice("request:".length);
+      const by = ctx.requests?.find((r) => r.id === id)?.answered_by;
+      return { why: by ? `@${by} chose this for this turn` : "A person chose this for this turn", where: null };
+    }
+  }
+}
+
+// ── steps ──
+
+interface Tense {
+  present: string;
+  past: string;
+  /** "file" or "commit": how a count reads. */
+  unit?: string;
+}
+
+/** Each kind of step as a verb, both tenses. A running step says the present, a finished one the past. */
+export const VERBS: Record<StepKind, Tense> = {
+  read: { present: "Reading", past: "Read", unit: "file" },
+  search: { present: "Searching", past: "Searched" },
+  edit: { present: "Editing", past: "Edited", unit: "file" },
+  command: { present: "Running", past: "Ran" },
+  test: { present: "Running", past: "Ran" },
+  push: { present: "Pushing to", past: "Pushed to" },
+  comment: { present: "Writing", past: "Wrote" },
+  review: { present: "Reviewing", past: "Reviewed" },
+  web: { present: "Reading", past: "Read" },
+  other: { present: "Working on", past: "Worked on" },
+};
+
+const plural = (n: number, unit: string) => `${n} ${unit}${n === 1 ? "" : "s"}`;
+
+/**
+ * One step as a line: its verb in the tense its status calls for, what it acted on (a count, or
+ * the argument), and what it came to. "Read 12 files", "Running `pnpm test`", "Ran `pnpm test`"
+ * with "2 failed".
+ */
+export function stepLine(s: Pick<LiveStep, "kind" | "arg" | "count" | "result" | "status">): { verb: string; arg: string; code: boolean; result: string | null } {
+  const v = VERBS[s.kind] ?? VERBS.other;
+  const verb = s.status === "running" ? v.present : v.past;
+  const counted = v.unit && s.count && s.count > 1;
+  return {
+    verb,
+    arg: counted ? plural(s.count!, v.unit!) : s.arg,
+    code: !counted && (s.kind === "command" || s.kind === "test" || s.kind === "push"),
+    result: s.status === "running" ? null : s.result,
+  };
+}
+
+/** The plan's progress: how many items are done, of how many, and the one in progress. */
+export function planProgress(plan: LiveSession["plan"]): { done: number; total: number; current: number | null } {
+  const counted = plan.filter((p) => p.status !== "cancelled");
+  const current = plan.findIndex((p) => p.status === "in_progress");
+  return { done: counted.filter((p) => p.status === "completed").length, total: counted.length, current: current < 0 ? null : current };
+}
+
+// ── time ──
+
+/** Elapsed time on a running clock: `0:05`, `4:12`, `1:02:09`. */
+export function clock(seconds: number): string {
+  const s = Math.max(0, Math.floor(seconds));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const ss = String(s % 60).padStart(2, "0");
+  return h ? `${h}:${String(m).padStart(2, "0")}:${ss}` : `${m}:${ss}`;
+}
+
+/** A finished duration in words: `38s`, `4m 12s`, `1h 4m`. */
+export function duration(seconds: number): string {
+  const s = Math.max(0, Math.round(seconds));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return s % 60 ? `${m}m ${s % 60}s` : `${m}m`;
+  const h = Math.floor(m / 60);
+  return m % 60 ? `${h}h ${m % 60}m` : `${h}h`;
+}
+
+/** A finished turn folded to one line: "12 steps · 4m 12s". */
+export function foldLine(turn: Pick<Turn, "started_at" | "ended_at" | "created_at">, steps: number): string {
+  const took = turn.ended_at != null ? duration(turn.ended_at - (turn.started_at ?? turn.created_at)) : null;
+  return [steps ? plural(steps, "step") : "No steps", took].filter(Boolean).join(" · ");
+}
+
+// ── the acknowledgement and who it waits for ──
+
+/**
+ * What the row under a person's comment says once a bot took it (§10.2.5): "on it", "asking @ana"
+ * while a personal bot's person decides whose plan it runs on, "queued", why it's on hold, or that
+ * it didn't run.
+ */
+export function ackText(session: Pick<SessionView, "turns" | "requests" | "display"> | null): string {
+  if (!session) return "on it";
+  // Waiting on a person, for consent to their plan or for an answer: it says who.
+  const asking = session.requests.find((r) => r.state === "open" && r.for_user);
+  if (asking) return `asking @${asking.for_user}`;
+  if (session.requests.some((r) => r.state === "open")) return "has a question";
+  const turn = activeTurn(session.turns) ?? latestTurn(session.turns);
+  if (!turn) return "on it";
+  if (turn.state === "queued") return "queued";
+  if (turn.state === "held") return turn.reason_text ? `on hold: ${lowerFirst(turn.reason_text)}` : "on hold";
+  if (turn.state === "refused") return turn.reason_text ? `didn't run: ${lowerFirst(turn.reason_text)}` : "didn't run";
+  if (turn.state === "stopped") return "stopped";
+  if (turn.state === "failed") return "failed";
+  if (turn.state === "done") return "done";
+  return "on it";
+}
+
+const lowerFirst = (s: string) => (/^[A-Z][a-z]/.test(s) ? s[0].toLowerCase() + s.slice(1) : s);
+
+/**
+ * Whether the viewer is who a request waits for: the person it names, or, when it names nobody,
+ * anyone who can write to the subject.
+ */
+export function answersRequest(r: Pick<BotRequest, "for_user" | "state">, viewer: { handle: string | null; writer: boolean }): boolean {
+  if (r.state !== "open") return false;
+  if (r.for_user) return !!viewer.handle && r.for_user.toLowerCase() === viewer.handle.toLowerCase();
+  return viewer.writer;
+}
+
+/**
+ * The handles a comment mentions, as `bots::mentions` reads them (§5.2): `@handle` and
+ * `@owner/handle`, not inside code, a quote or a link, and not an email address.
+ */
+export function mentions(body: string): string[] {
+  const text = body
+    .replace(/```[\s\S]*?(```|$)/g, " ")
+    .replace(/`[^`\n]*`/g, " ")
+    .replace(/^\s*>.*$/gm, " ")
+    .replace(/\[[^\]]*\]\([^)]*\)/g, " ")
+    .replace(/https?:\/\/\S+/g, " ");
+  const out: string[] = [];
+  for (const m of text.matchAll(/(^|[^\w@/.])@([a-z0-9][a-z0-9-]{0,38}(?:\/[a-z0-9][a-z0-9-]{0,38})?)(?![\w-])/gi)) {
+    const name = m[2].toLowerCase();
+    if (!out.includes(name)) out.push(name);
+  }
+  return out;
+}
+
+// ── a bot's profile ──
+
+/** What an activity row counts as in the calendar: a pull request it opened, a review, a landing. */
+export function activityKind(verb: string): "changes" | "reviews" | "landings" | null {
+  const v = verb.trim().toLowerCase();
+  if (v.startsWith("opened")) return "changes";
+  if (v.startsWith("reviewed")) return "reviews";
+  if (/^(landed|fixed|pushed|merged)\b/.test(v)) return "landings";
+  return null;
+}
+
+/**
+ * A profile's calendar from its activity: the last `days` days up to today (UTC), each counting
+ * the pull requests the bot opened, its reviews and its landings, in a person's calendar's shape
+ * (a bot's landings are its own, so none count as "by an agent").
+ */
+export function activityDays(activity: readonly { verb: string; at: number }[], now: number, days = 365): { day: number; landings: number; agents: number; changes: number; reviews: number }[] {
+  const today = Math.floor(now / 86400);
+  const first = today - days + 1;
+  const out = Array.from({ length: days }, (_, i) => ({ day: first + i, landings: 0, agents: 0, changes: 0, reviews: 0 }));
+  for (const a of activity) {
+    const kind = activityKind(a.verb);
+    const i = Math.floor(a.at / 86400) - first;
+    if (kind && i >= 0 && i < out.length) out[i][kind] += 1;
+  }
+  return out;
+}
+
+/** The profile's numbers over the last `days` days: sessions, pull requests opened, reviews, landings. */
+export function activityStats(activity: readonly { session: string; verb: string; at: number }[], now: number, days = 30) {
+  const since = now - days * 86400;
+  const recent = activity.filter((a) => a.at >= since);
+  const count = (k: ReturnType<typeof activityKind>) => recent.filter((a) => activityKind(a.verb) === k).length;
+  return { sessions: new Set(recent.map((a) => a.session)).size, changes: count("changes"), reviews: count("reviews"), landings: count("landings") };
+}

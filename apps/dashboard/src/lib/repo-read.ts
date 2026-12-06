@@ -165,6 +165,11 @@ export async function readWork(code: CodeApi, repo: string) {
   return { items: (await orNull(code.work(repo))) ?? [], now: nowSeconds() };
 }
 
+/** One issue by its number; null where there's none. */
+export async function readWorkItem(code: CodeApi, repo: string, number: number) {
+  return { item: await orNull(code.workItem(repo, number)), now: nowSeconds() };
+}
+
 export type Query = { q: string; regex: boolean; case: boolean; path: string; rev: string };
 
 export async function runSearch(code: CodeApi, repo: string, query: Query) {

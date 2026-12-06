@@ -1,0 +1,221 @@
+import { useRef, useState } from "react";
+import { Markdown } from "@/components/code/markdown";
+import { Link } from "@/components/link";
+import { Portrait } from "@/components/repo/avatar";
+import { LoadError } from "@/components/ui";
+import type { SessionView } from "@/lib/bots-api";
+import { botHref } from "@/lib/bots-api";
+import type { Repo } from "@/lib/code-api";
+import { ago } from "@/lib/time";
+import { canChange, useViewer } from "@/lib/viewer";
+import { AckRow } from "./ack-row";
+import { BotAvatar } from "./bot-avatar";
+import { BotChip } from "./bot-chip";
+import { MentionTextarea } from "./mention-list";
+import { TrackingComment, type ViewerSeat } from "./tracking-comment";
+import { useConversation, type ConvSubject, type Shown } from "./use-conversation";
+
+type Conv = ReturnType<typeof useConversation>;
+
+const MAX = 64 * 1024;
+
+/**
+ * A pull request's conversation or an issue's comments (docs/code/bots.md §2.1 `comments`, §5.2):
+ * people's comments with, under each, the row of every bot it summoned; a bot's one tracking
+ * comment, kept up to date while it works; its answers; and the box to comment in, which knows
+ * mentions. Read in the browser as the viewer, again every 2 s while a bot works. Where this roll
+ * has no comments yet it shows nothing at all.
+ */
+export function Conversation(props: { subject: ConvSubject; viewer: ViewerSeat; signedIn: boolean; org: boolean; title?: string }) {
+  const conv = useConversation(props.subject, props.viewer.handle);
+  return <ConversationView conv={conv} {...props} />;
+}
+
+/** The conversation over a `useConversation` the page holds (an issue's page shares it with its delegate). */
+export function ConversationView({
+  conv,
+  subject,
+  viewer,
+  signedIn,
+  org,
+  title = "Conversation",
+}: {
+  conv: Conv;
+  subject: ConvSubject;
+  viewer: ViewerSeat;
+  signedIn: boolean;
+  /** Whether the repo's owner is an organisation (what "the org's default" reads as). */
+  org: boolean;
+  title?: string;
+}) {
+  const { state, mine, post, drop, refresh } = conv;
+  const bots = useRef(new Map<string, { owner: string; handle: string }>());
+  if (state.status === "absent") return null;
+  if (state.status === "loading") return null;
+  if (state.status === "error")
+    return (
+      <section className="rounded-xl border border-line bg-panel">
+        <LoadError what="the conversation" error={state.error} onRetry={refresh} />
+      </section>
+    );
+  const now = Math.floor(Date.now() / 1000);
+  const comments: Shown[] = [...state.comments, ...mine].sort((a, b) => a.created_at - b.created_at || (a.pending ? 1 : 0) - (b.pending ? 1 : 0));
+  const byTracking = new Map(state.sessions.filter((s) => s.tracking).map((s) => [s.tracking!, s]));
+  // A session whose tracking comment isn't in the list yet (it was just made) still shows.
+  const loose = state.sessions.filter((s) => !s.tracking || !comments.some((c) => c.id === s.tracking));
+  const people = comments.filter((c) => !c.tracking).length;
+  return (
+    <section aria-labelledby={`conv-${subject.id}`} className="arrive">
+      <h2 id={`conv-${subject.id}`} className="mb-3.5 flex items-baseline gap-2 text-[15px] font-semibold tracking-[-0.02em]">
+        {title}
+        {people > 0 && <span className="font-mono text-[12px] font-normal text-subtle tabular-nums">{people}</span>}
+      </h2>
+      <ol className="space-y-3">
+        {comments.map((c) =>
+          c.tracking ? (
+            <li key={c.id} className="bot-arrive">
+              <TrackingComment comment={c} session={byTracking.get(c.id) ?? null} now={now} viewer={viewer} org={org} onChanged={refresh} />
+            </li>
+          ) : (
+            <li key={c.id} className={c.pending ? "" : "bot-arrive"}>
+              <CommentCard comment={c} sessions={state.sessions} now={now} onDrop={() => drop(c.id)} />
+            </li>
+          ),
+        )}
+        {loose.map((s) => (
+          <li key={s.id} className="bot-arrive">
+            <TrackingComment comment={null} session={s} now={now} viewer={viewer} org={org} onChanged={refresh} />
+          </li>
+        ))}
+      </ol>
+      {comments.length === 0 && loose.length === 0 && (
+        <p className="rounded-xl border border-dashed border-line px-4 py-5 text-center text-[13px] text-subtle">
+          No comments yet.{signedIn ? " Mention a bot to hand it the work." : ""}
+        </p>
+      )}
+      <div className="mt-4">
+        {signedIn ? (
+          <Composer repo={subject.repo} kind={subject.kind} onBots={(m) => (bots.current = m)} onPost={(body) => post(body, bots.current)} />
+        ) : (
+          <p className="rounded-xl border border-line bg-panel px-4 py-3 text-[13px] text-muted">
+            <Link href={`/signin?return_to=${encodeURIComponent(typeof location === "undefined" ? "/" : location.pathname)}`} className="text-accent">
+              Sign in
+            </Link>{" "}
+            to comment, or to mention a bot.
+          </p>
+        )}
+      </div>
+    </section>
+  );
+}
+
+/** A repo page's conversation, seated as the viewer: who they are and whether they write here. */
+export function RepoConversation({ repo, kind, id, title }: { repo: Pick<Repo, "owner" | "owner_kind" | "full_name">; kind: "change" | "work"; id: string; title?: string }) {
+  const viewer = useViewer();
+  const signedIn = viewer.status === "signed_in";
+  return (
+    <Conversation
+      subject={{ kind, id, repo: repo.full_name }}
+      viewer={{ handle: signedIn ? viewer.handle : null, writer: canChange(viewer, repo) }}
+      signedIn={signedIn}
+      org={repo.owner_kind === "org"}
+      title={title}
+    />
+  );
+}
+
+function CommentCard({ comment: c, sessions, now, onDrop }: { comment: Shown; sessions: SessionView[]; now: number; onDrop: () => void }) {
+  const bot = c.author.kind === "bot" ? c.author : null;
+  const person = c.author.kind === "person" ? c.author.name : "";
+  return (
+    <article id={c.id.startsWith("tmp_") ? undefined : c.id} className={`rounded-xl border bg-panel transition-opacity duration-200 ${c.failed ? "border-danger/40" : "border-line"} ${c.pending ? "opacity-80" : ""}`}>
+      <header className="flex min-w-0 items-center gap-2 px-4 pt-3 text-[13px]">
+        {bot ? (
+          <>
+            <BotAvatar owner={bot.owner} handle={bot.handle} size={20} />
+            <Link href={botHref(bot.owner, bot.handle)} className="font-medium text-fg outline-none hover:underline focus-visible:underline">
+              @{bot.handle}
+            </Link>
+            <BotChip />
+          </>
+        ) : (
+          <>
+            <Portrait name={person} size={20} />
+            <Link href={`/${encodeURIComponent(person)}`} className="truncate font-medium text-fg outline-none hover:underline focus-visible:underline">
+              {person}
+            </Link>
+          </>
+        )}
+        <span className="ml-auto shrink-0 font-mono text-[11.5px] text-subtle">
+          {c.pending ? "sending…" : c.failed ? "not sent" : `${ago(c.created_at, now)}${c.edited_at ? " · edited" : ""}`}
+        </span>
+      </header>
+      <Markdown source={c.body} className="px-4 pt-1.5 pb-3 text-[13.5px]" />
+      {c.failed && (
+        <p className="flex items-center gap-3 px-4 pb-3 text-[12.5px] text-danger">
+          {c.failed}
+          <button type="button" onClick={onDrop} className="text-muted underline-offset-2 hover:text-fg hover:underline">
+            Dismiss
+          </button>
+        </p>
+      )}
+      {c.acks.length > 0 && !c.failed && (
+        <ul className="space-y-1.5 border-t border-line px-4 py-2.5" aria-label="Bots on it">
+          {c.acks.map((a) => (
+            <AckRow key={a.handle} comment={c} ack={a} sessions={sessions} now={now} />
+          ))}
+        </ul>
+      )}
+    </article>
+  );
+}
+
+/** The box at the end: markdown, mentions with their list, ⌘↵ to send. */
+function Composer({ repo, kind, onBots, onPost }: { repo: string; kind: "change" | "work"; onBots: (m: Map<string, { owner: string; handle: string }>) => void; onPost: (body: string) => Promise<boolean> }) {
+  const [body, setBody] = useState("");
+  const [sending, setSending] = useState(false);
+  const ready = body.trim().length > 0 && body.length <= MAX && !sending;
+  const send = async () => {
+    if (!ready) return;
+    const text = body;
+    setSending(true);
+    setBody("");
+    const ok = await onPost(text);
+    setSending(false);
+    if (!ok) setBody((b) => b || text);
+  };
+  return (
+    <form
+      onSubmit={(e) => {
+        e.preventDefault();
+        void send();
+      }}
+      className="rounded-xl border border-line bg-panel transition-colors focus-within:border-line-2"
+    >
+      <MentionTextarea
+        value={body}
+        onValue={setBody}
+        repo={repo}
+        onBots={onBots}
+        rows={3}
+        aria-label="Comment"
+        placeholder={`Comment on this ${kind === "change" ? "pull request" : "issue"}. Type @ to mention a person or a bot.`}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+            e.preventDefault();
+            void send();
+          }
+        }}
+        className="block min-h-[84px] w-full resize-y rounded-t-xl bg-transparent px-4 py-3 text-[13.5px] leading-[1.5] outline-none placeholder:text-subtle"
+      />
+      <div className="flex items-center justify-between gap-3 border-t border-line px-3 py-2">
+        <p className="truncate text-[12px] text-subtle">
+          Markdown · <kbd className="font-mono text-[11px]">@</kbd> to mention · <kbd className="font-mono text-[11px]">⌘↵</kbd> to send
+        </p>
+        <button type="submit" disabled={!ready} className="inline-flex h-7 shrink-0 items-center rounded-lg bg-fg px-3 text-[12.5px] font-medium text-bg transition hover:opacity-85 disabled:opacity-40">
+          Comment
+        </button>
+      </div>
+    </form>
+  );
+}

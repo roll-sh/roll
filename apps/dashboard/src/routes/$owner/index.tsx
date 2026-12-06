@@ -20,7 +20,8 @@ import { useReadAgainAsViewer, useViewer } from "@/lib/viewer";
  * repositories (a signed-in member sees the private ones too, read in the browser with their
  * session). The tabs are in the header. Overview is the page's face and differs by kind: an
  * organisation's name on a horizon of its landings, a person's profile (components/owner/profile.tsx).
- * Packages (what they've pushed to roll's registry) is a tab for everyone where the registry runs.
+ * Packages (what they've pushed to roll's registry) is a tab for everyone where the registry runs,
+ * and Bots (the owner's AI teammates, components/bots/owner-bots.tsx) where they have some.
  * The owner's own people get their tabs in the same page: Projects, an org's People, Settings. The
  * tab and the Repositories filter are in the query (`?tab=repositories&q=…`).
  */
@@ -29,10 +30,11 @@ export const Route = createFileRoute("/$owner/")({
     ownerOr404(params.owner);
     const { findOwner } = await import("@/lib/repo-data");
     const { findOwnerPackages } = await import("@/lib/packages-data");
-    const [{ owner, landings, profile, now }, packages] = await Promise.all([findOwner(params.owner), findOwnerPackages(params.owner)]);
+    const { findOwnerBots } = await import("@/lib/bots-data");
+    const [{ owner, landings, profile, now }, packages, bots] = await Promise.all([findOwner(params.owner), findOwnerPackages(params.owner), findOwnerBots(params.owner)]);
     // A renamed org: the API answers its old name with the org under its new one (a 308 here).
     ownerMoved(or404(owner).name, params.owner, location.searchStr);
-    return { owner: or404(owner), landings, profile, now, packages };
+    return { owner: or404(owner), landings, profile, now, packages, bots };
   },
   head: ({ loaderData, match }) => {
     const o = loaderData?.owner;
@@ -49,17 +51,18 @@ export const Route = createFileRoute("/$owner/")({
 const OwnerProjects = lazy(() => import("@/components/owner/owner-member").then((m) => ({ default: m.OwnerProjects })));
 const OwnerPeople = lazy(() => import("@/components/owner/owner-member").then((m) => ({ default: m.OwnerPeople })));
 const OwnerPackagesTab = lazy(() => import("@/components/owner/owner-packages").then((m) => ({ default: m.OwnerPackagesTab })));
+const OwnerBotsTab = lazy(() => import("@/components/bots/owner-bots").then((m) => ({ default: m.OwnerBotsTab })));
 const OwnerSettings = lazy(() => import("@/components/owner/owner-member").then((m) => ({ default: m.OwnerSettings })));
 
 function OwnerPage() {
-  const { owner: o, landings, profile, now, packages } = Route.useLoaderData();
+  const { owner: o, landings, profile, now, packages, bots } = Route.useLoaderData();
   const search = Route.useSearch();
   const viewer = useViewer();
   // Read on the server as nobody: a member's private repositories come with a second read, as them.
   useReadAgainAsViewer();
   const info = viewer.status === "signed_in" ? viewer.info : null;
   const org = useOwnerOrg(o, viewer.status === "signed_in" ? viewer : null);
-  const tabs = ownerTabs(o, { member: isOwnerMember(info, o, org), manager: canManageOwner(info, o, org) }, packages !== null);
+  const tabs = ownerTabs(o, { member: isOwnerMember(info, o, org), manager: canManageOwner(info, o, org) }, packages !== null, bots?.length ?? null);
   // A tab the viewer may get once the browser knows them: keep it asked for rather than flashing Overview.
   const asked = search.tab;
   const waiting =
@@ -75,7 +78,7 @@ function OwnerPage() {
         </span>
       }
       search={o.repos.length > 0 && <OwnerSearch owner={o.name} q={tab === "repositories" ? readFilter(search).q : ""} />}
-      tabs={<OwnerTabs owner={o.name} tabs={tabs} tab={tab} repos={o.repos.length} stars={profile?.stars} packages={packages?.packages} />}
+      tabs={<OwnerTabs owner={o.name} tabs={tabs} tab={tab} repos={o.repos.length} stars={profile?.stars} packages={packages?.packages} bots={bots?.length} />}
     >
       {waiting ? (
         <main className={`${PAGE} py-8`}>{loading}</main>
@@ -87,6 +90,10 @@ function OwnerPage() {
         <main className={`${PAGE} py-8`}>
           {tab === "repositories" ? (
             <OwnerRepositories owner={o.name} repos={o.repos} filter={readFilter(search)} now={now} />
+          ) : tab === "bots" && bots ? (
+            <Suspense fallback={loading}>
+              <OwnerBotsTab owner={o.name} bots={bots} manager={canManageOwner(info, o, org)} />
+            </Suspense>
           ) : tab === "packages" && packages ? (
             <Suspense fallback={loading}>
               <OwnerPackagesTab owner={o.name} summary={packages} filter={readPackagesFilter(search)} member={isOwnerMember(info, o, org)} />

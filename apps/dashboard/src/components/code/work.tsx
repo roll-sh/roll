@@ -148,7 +148,9 @@ function WorkCard({
         >
           P{item.priority}
         </span>
-        <p className="min-w-0 flex-1 text-[13px] leading-snug">{item.title}</p>
+        <Link href={`/${repo.full_name}/work/${item.number}`} className="min-w-0 flex-1 text-[13px] leading-snug outline-none hover:underline focus-visible:underline">
+          {item.title}
+        </Link>
       </div>
       {item.body && <p className="mt-1 line-clamp-2 text-[12px] text-subtle">{item.body}</p>}
       <div className="mt-2 flex flex-wrap items-center gap-1.5">

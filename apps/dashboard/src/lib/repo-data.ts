@@ -108,6 +108,12 @@ export async function work(repo: Repo) {
   return loadWork({ data: repo.full_name });
 }
 
+export async function workItem(repo: Repo, number: number) {
+  if (inBrowser(repo)) return read.readWorkItem(viewerCode(), repo.full_name, number);
+  const { loadWorkItem } = await import("./repo-server");
+  return loadWorkItem({ data: { repo: repo.full_name, number } });
+}
+
 export async function search(repo: Repo, query: read.Query) {
   if (inBrowser(repo)) return read.runSearch(viewerCode(), repo.full_name, query);
   const { search: run } = await import("./repo-server");

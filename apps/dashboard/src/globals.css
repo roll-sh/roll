@@ -1335,3 +1335,61 @@ body {
   }
 }
 /* end marketing: header & hero */
+
+/* bots (docs/code/bots.md §10.4): what a summons, a glyph, a finished step and a number do when
+   they change. 150–300 ms, ease-out or out-expo, nothing loops here (the busy glyph's turn and a
+   ring's breath are `animate-spin` and `.pulse-dot`); reduced motion shows the end at once. */
+@keyframes bot-arrive {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+}
+.bot-arrive {
+  animation: bot-arrive 0.18s cubic-bezier(0.16, 1, 0.3, 1) backwards;
+}
+@keyframes bot-glyph-in {
+  from {
+    opacity: 0;
+    transform: scale(0.8);
+  }
+}
+@keyframes bot-glyph-out {
+  to {
+    opacity: 0;
+    transform: scale(0.8);
+  }
+}
+.bot-glyph-in {
+  animation: bot-glyph-in 0.2s ease-out backwards;
+}
+.bot-glyph-out {
+  animation: bot-glyph-out 0.2s ease-out forwards;
+}
+/* A step that finished: its past-tense words settle in where the shimmer was. */
+@keyframes bot-settle {
+  from {
+    opacity: 0.35;
+  }
+}
+.bot-settle {
+  animation: bot-settle 0.24s ease-out backwards;
+}
+/* A number that changes rolls each digit to its new place. */
+.bot-digit {
+  transition: transform 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+}
+@media (prefers-reduced-motion: reduce) {
+  .bot-arrive,
+  .bot-glyph-in,
+  .bot-settle {
+    animation: none;
+  }
+  .bot-glyph-out {
+    animation: none;
+    opacity: 0;
+  }
+  .bot-digit {
+    transition: none;
+  }
+}

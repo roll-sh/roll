@@ -5,6 +5,7 @@ import { PreviewEnvironmentView } from "@/components/code/preview-environment";
 import { ReviewStatusView, ReviewTimeline } from "@/components/code/review";
 import { SearchForm } from "@/components/code/search";
 import { BlockerList, ChangeStateBadge, changeOrigin, CheckIcon, ChecksSummary, OriginLink, QueuePill } from "@/components/code/shared";
+import { RepoConversation } from "@/components/bots/comments";
 import { Link } from "@/components/link";
 import { KeysTarget } from "@/components/repo/finder";
 import { changeHref, changesetHref } from "@/components/repo/paths";
@@ -51,7 +52,8 @@ function ChangePage() {
 }
 
 function ChangeView() {
-  const repo = Route.useRouteContext().repo.full_name;
+  const repoRecord = Route.useRouteContext().repo;
+  const repo = repoRecord.full_name;
   const { c, diff, reviews, threads, status, statuses, now } = Route.useLoaderData();
   const checks = checkRows(c.checks, statuses?.statuses);
   return (
@@ -107,6 +109,7 @@ function ChangeView() {
               <p className="text-[14px] leading-relaxed whitespace-pre-wrap text-muted">{c.body}</p>
             </section>
           )}
+          <RepoConversation repo={repoRecord} kind="change" id={c.id} />
           {diff ? (
             <DiffViewer files={diff.files} review={threads ? { threads } : undefined} />
           ) : (
