@@ -2558,8 +2558,10 @@ static ROWS: &[Row] = &[
     row("DELETE", "/v1/previews/projects/{project}/hooks/{hook}", "previews", ADMIN, one(&["project"], "project")),
     // A project's flows (docs/previews.md, "Flows"): read with its previews; made, edited and
     // deleted by whoever manages its previews' rules, as the rules are (a developer writes
-    // previews but never decides what every later push replays).
+    // previews but never decides what every later push replays). The list says a typed value is
+    // given without it; one flow's read, with its values, is its editors'.
     row("GET", "/v1/previews/projects/{project}/flows", "previews", R, one(&["project"], "project")),
+    row("GET", "/v1/previews/projects/{project}/flows/{flow}", "previews", ADMIN, one(&["project"], "project")),
     row("POST", "/v1/previews/projects/{project}/flows", "previews", ADMIN, one(&["project"], "project")),
     row("PUT", "/v1/previews/projects/{project}/flows/{flow}", "previews", ADMIN, one(&["project"], "project")),
     row("DELETE", "/v1/previews/projects/{project}/flows/{flow}", "previews", ADMIN, one(&["project"], "project")),
@@ -2866,6 +2868,7 @@ mod tests {
         assert_eq!(action("GET", "/v1/previews/projects/{project}/flows", "/v1/previews/projects/prj_a/flows"), Some(Action::Read), "read with the project's previews");
         for (m, route, path) in [
             ("POST", "/v1/previews/projects/{project}/flows", "/v1/previews/projects/prj_a/flows"),
+            ("GET", "/v1/previews/projects/{project}/flows/{flow}", "/v1/previews/projects/prj_a/flows/pvf_1"),
             ("PUT", "/v1/previews/projects/{project}/flows/{flow}", "/v1/previews/projects/prj_a/flows/pvf_1"),
             ("DELETE", "/v1/previews/projects/{project}/flows/{flow}", "/v1/previews/projects/prj_a/flows/pvf_1"),
         ] {

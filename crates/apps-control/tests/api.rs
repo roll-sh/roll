@@ -7526,7 +7526,7 @@ async fn a_team_visitors_note_carries_a_session_replay() {
     }
     assert_eq!(send("pv-team", "GET", "/__roll/recording", &team, Body::empty()).await.unwrap().status(), StatusCode::NOT_FOUND, "nothing of one goes out");
     let anyone = "roll_access_pv-open=junk";
-    assert!(text(send("pv-open", "GET", "/__roll/feedback.js", anyone, Body::empty()).await.unwrap()).await.contains("recorder = null(host)"), "an outsider's button records nothing");
+    assert!(text(send("pv-open", "GET", "/__roll/feedback.js", anyone, Body::empty()).await.unwrap()).await.contains("recorder = null(host, CANVAS)"), "an outsider's button records nothing");
     assert_eq!(send("pv-open", "POST", "/__roll/recording", anyone, Body::from("{}")).await.unwrap().status(), StatusCode::NOT_FOUND, "nor uploads");
     // Past 2 MiB, in chunks with no length said: refused, nothing handed on.
     let chunks = futures::stream::iter((0..33).map(|_| Ok::<_, std::io::Error>(bytes::Bytes::from(vec![b' '; 64 << 10]))));

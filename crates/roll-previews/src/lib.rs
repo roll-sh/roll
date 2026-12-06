@@ -1281,6 +1281,11 @@ pub struct PageCheck {
     /// with the same one changed the same way.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_group: Option<String>,
+    /// Why it wasn't compared with the baseline, when it has nothing there to be compared with
+    /// that shows the same (a flow's checkpoint whose steps main hasn't replayed at the change's
+    /// merge base): never under review for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_none: Option<String>,
 }
 
 /// What a page's session found besides its picture: the first page's checks, for another page.
@@ -1309,6 +1314,10 @@ pub struct PageReport {
     /// Storybook's interactions log.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub play_step: Option<String>,
+    /// A flow's checkpoint: what it shows, as a digest of its flow's page and steps up to it
+    /// ([`crate::flows::FlowRun::digest`]). Compared only with main's of the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow: Option<String>,
 }
 
 /// How a story's interaction test went (Chromatic's interaction tests): its `play` function ran

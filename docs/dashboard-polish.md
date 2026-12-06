@@ -539,25 +539,22 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **This install's own address, not `roll.sh/`**: #2015 landed `useSiteHost` (lib/site.ts). New
-   organisation and an org's rename (`orgs/new-org.tsx`, `owner/org-settings.tsx`) still say
-   `roll.sh/name` on a self-hosted install; use it there too, and `conventions.test.ts` fails a
-   literal `roll.sh/${…}` in a component outside marketing.
-2. **"Make a flow from this" under a real session replay (#2005, #1963)**: the settings side is
-   driven (#2024); the replay side needs a team visitor's recorded session. Run previews' e2e kept
-   (`pv-run.sh`) on a rolld from main (Docker; wait for disk), sign in through its outbox, browse
-   the preview, then keep the session as a flow, replay it, note a moment from it.
-3. **Other threads' dashboard work as it lands**: code hosts' token replace and the agents' Add a
-   project (#2015, landed), roll CI's runs and live logs (#2030). Sweep, axe and drive each.
-4. **Orgs, what's left**: a project's transfer into an org, and billing with billing on. An invite
-   link's card on /app/invites names neither the org nor the role while the list under it shows the
-   same invite with both (the page can't tell which; the orgs thread's to decide).
-5. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
+1. **Other threads' dashboard work as it lands**: roll CI's runs and live logs (#2030), previews'
+   flows on their own data (fix/roll-previews-flow-data), the code hosts' agents' Add a project
+   (#2015, swept; it needs a connected host to drive). Sweep, axe and drive each.
+2. **An org's billing as its owner**: a person's is driven (#2058); an org's Checkout and portal,
+   and a member's read-only view, wait on sign-in codes (an address gets a few an hour).
+3. **"Make a flow from this" under a real session replay (#2005, #1963)**: the settings side is
+   driven (#2024, #2035). No one has a local recipe for a recorded session yet: the upload needs a
+   team visitor's ticket through the proxy (docs/previews.md, "Sessions kept without a note"); the
+   previews thread's `~/.cache/rpv/flows-hand/record.js` records a page without uploading. A
+   `flows` row inserted in the previews store is the shortcut for the replay side.
+4. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
    groups and dialogs show at first render; the secrets thread's UI, mid-review); storage's pages
    borrowing tasks' `ui.tsx` (Drawer, `iconBtn`, `LoadMore`, `Spinner`) and with it `tasks-api`
    (6 KiB) on a bucket; ⌘K putting a service ahead of the Services page for "services" (it ranks
    the same way for every kind).
-6. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
+5. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
    far: Base UI 194 KiB and the motion library 126 beyond Home, which its design calls for
    (docs/code/agents-design.md; the agents thread's); `agents-api` on every page (21 KiB, mostly the
    stream decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
@@ -879,6 +876,22 @@ own `scripts/preview-cost.sh` kept running, people signed in through a mail outb
   `lib/code-perms.ts`, the menu loads its orgs when it opens, and the shell guard covers the public
   header: 462 KiB, Home 782 to 772 (#2049). The billing month on Home, the sidebar's billing view
   and the switcher show at once and stay.
+- New organisation and an org's rename said `roll.sh/name` on a self-hosted install; they use #2015's
+  `useSiteHost`, and `conventions.test.ts` fails a `roll.sh/` in a component outside marketing
+  (#2053). The sweep and axe on main at 11:50 (after #2015, #2048, #2049, search's #1972): every
+  page clean at both widths and in both schemes, but the README heading anchor the code-hosting
+  thread fixed in `render.rs` (#2050; the local rolld predates it).
+- Previews' 26th review (#2035) reworked the flows editor (a flow read again with its values when
+  opened, "(a value is set)" in the list): driven again at both widths, nothing to change.
+- Billing with billing on, for the first time (`scripts/billing-fakes.mjs`, the local Stripe and
+  machines stand-ins, `sk_test_` only): bea and ada upgraded Free to Pro through its Checkout and
+  the plan, cap, table and the sidebar's card followed. Back from Checkout (`?checkout=done`) the
+  page said nothing, kept the parameter, and would have read Free if Stripe's webhook trailed the
+  redirect; it says "You're on Pro now", reads again until the plan changes, and drops the
+  parameter (#2058, tested).
+- Moving a project into an org or out of one was a click, though either changes who reaches it
+  (org members get its base role; leaving ends their leases and confined tokens). Both ask and say
+  so (#2059).
 
 Looked at and fixed on 2026-12-02:
 - Other threads' new pages this week (MCP gateway's project servers and prompts, access's "who

@@ -1143,7 +1143,7 @@ impl Engine {
         // 6. A screenshot of the first service, once per head (best effort; it wakes the service):
         // taken after the pass, never in a converge slot. A default branch's again at its head
         // for the stories the open changes took and it hasn't.
-        if ready && s.github.screenshot && (self.store.screenshot_head(&r.id)?.as_deref() != Some(r.build()) || self.stories_due(r).await || self.flows_due(r)) {
+        if ready && s.github.screenshot && (self.store.screenshot_head(&r.id)?.as_deref() != Some(r.build()) || self.stories_due(r).await || self.flows_due(r).await) {
             self.shots_wanted.lock().insert(r.id.clone());
         }
         Ok(())
@@ -1324,6 +1324,10 @@ impl Engine {
         first_paths.extend(flow_keys.iter().cloned());
         let own_keys: Vec<String> = own_keys.into_iter().chain(flow_keys).collect();
         let ran_flows = flows.clone();
+        // Asked for, whatever comes of it: a run that fails or takes nothing doesn't start again
+        // at every converge (a failure is tried once more below, as any screenshot is, and then
+        // waits for the flows or the head to change).
+        let _ = self.store.set_runtime_fact(&r.id, super::flows::FLOWS_RAN, Some(&ran_flows));
         // The open notes' elements not cropped yet, on the first service's pages (a note's link
         // is the preview's first URL and its path): what each note is about, as a picture.
         let crops = self.crops_wanted(r).await;
@@ -1386,7 +1390,7 @@ impl Engine {
                 // `<first>:/` is the screenshot itself (which service is first isn't the person's to know).
                 if let Some(e) = entries.iter().find(|e| crate::settings::page_entry(e) == Some((Some(first.name.as_str()), "/"))) {
                     let errors = shot.health.as_ref().map_or(0, |h| h.errors + h.failed);
-                    let report = crate::PageReport { a11y: shot.a11y.clone(), links: shot.links.clone(), text: shot.text.clone(), unstable: shot.health.as_ref().is_some_and(|h| h.unstable), step: None, step_ms: None, play: None, play_error: None, play_step: None };
+                    let report = crate::PageReport { a11y: shot.a11y.clone(), links: shot.links.clone(), text: shot.text.clone(), unstable: shot.health.as_ref().is_some_and(|h| h.unstable), step: None, step_ms: None, play: None, play_error: None, play_step: None, flow: None };
                     pages.push(crate::ports::PageShot { path: e.clone(), png: shot.png.clone(), errors, report });
                 }
                 pages.extend(self.other_services_pages(r, &first.name, &entries, &hide, storybook.as_ref()).await);
@@ -1405,8 +1409,15 @@ impl Engine {
                         warn!(preview = %r.id, error = %e, "previews: keeping a note's crop");
                     }
                 }
-                // Each flow's run: what each of its checkpoints said.
-                let _ = self.store.set_runtime_fact(&r.id, super::flows::FLOWS_RAN, Some(&ran_flows));
+                // Each checkpoint with what it shows (its flow's steps up to it), so it's compared
+                // only with main's of the same steps; and each flow's run, what its checkpoints said.
+                for p in pages.iter_mut() {
+                    if let Some((name, k)) = crate::flows::flow_entry(&p.path)
+                        && let Some(f) = ran_flows.iter().find(|f| f.name == name)
+                    {
+                        p.report.flow = Some(f.digest(k));
+                    }
+                }
                 let at = self.store.now_ms().unwrap_or_default();
                 for f in &ran_flows {
                     let checkpoints = f.pages().into_iter().map(|page| crate::flows::CheckpointRun { step: pages.iter().find(|p| p.path == page).and_then(|p| p.report.step.clone()), page }).collect();
@@ -1462,6 +1473,8 @@ impl Engine {
                 let again = if first_try { " (trying again)" } else { "" };
                 let _ = self.store.log(&r.id, &format!("couldn't take a screenshot of {}{again}: {e:#}", first.name));
                 if first_try {
+                    // Its flows are still to replay on the one more try.
+                    let _ = self.store.set_runtime_fact::<Vec<crate::flows::FlowRun>>(&r.id, super::flows::FLOWS_RAN, None);
                     self.shots_wanted.lock().insert(r.id.clone());
                 } else {
                     let _ = self.store.set_screenshot_tried(&r.id, r.build());
@@ -1545,7 +1558,7 @@ impl Engine {
                     }
                     if paths.contains(&"/") {
                         let errors = shot.health.as_ref().map_or(0, |h| h.errors + h.failed);
-                        let report = crate::PageReport { a11y: shot.a11y.clone(), links: shot.links.clone(), text: shot.text.clone(), unstable: shot.health.as_ref().is_some_and(|h| h.unstable), step: None, step_ms: None, play: None, play_error: None, play_step: None };
+                        let report = crate::PageReport { a11y: shot.a11y.clone(), links: shot.links.clone(), text: shot.text.clone(), unstable: shot.health.as_ref().is_some_and(|h| h.unstable), step: None, step_ms: None, play: None, play_error: None, play_step: None, flow: None };
                         out.push(crate::ports::PageShot { path: format!("{svc}:/"), png: shot.png.clone(), errors, report });
                     }
                     // A story is a story whichever service serves it (`story:<id>`).
@@ -1601,16 +1614,22 @@ impl Engine {
     /// head: the open changes keep ones it hasn't, and one of them it hasn't been asked for at it
     /// (a story main's Storybook doesn't have, one the change added, is asked for once).
     pub(super) async fn stories_due(&self, r: &Row) -> bool {
-        if r.change_id.is_some() {
-            return false;
-        }
-        let default = self.source.default_branch(&r.repo).await.ok().flatten();
-        if !(r.is_baseline() || (default.is_some() && r.branch == default)) {
+        if !self.is_main(r).await {
             return false;
         }
         let want = self.stories_wanted(r);
         let asked = self.store.runtime_fact::<StoriesWanted>(&r.id, "stories_wanted").ok().flatten().filter(|f| f.head == r.build()).map(|f| f.ids).unwrap_or_default();
         want.iter().any(|id| !asked.contains(id))
+    }
+
+    /// Whether `r` is main's preview: its repo's default branch's, or the project's baseline.
+    /// What a change's pages are compared with, so what takes stories and flows for them.
+    pub(super) async fn is_main(&self, r: &Row) -> bool {
+        if r.change_id.is_some() {
+            return false;
+        }
+        let default = self.source.default_branch(&r.repo).await.ok().flatten();
+        r.is_baseline() || (default.is_some() && r.branch == default)
     }
 
     pub(super) async fn compare_with_default_branch(&self, r: &Row) {

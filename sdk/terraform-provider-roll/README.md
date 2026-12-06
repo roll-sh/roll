@@ -396,6 +396,7 @@ resource "roll_access_policy" "tokens" {
   approve_people = ["reveal", "admin"]
   approval_rules = jsonencode([{ product = "secrets", actions = ["reveal"], environments = ["production"], approvals = 2 }])
   mcp_lockdown   = true
+  reviews_every_days = 90   # sponsors confirm the grants they sponsor every 90 days
 }
 
 # Another MCP server behind roll's gateway (docs/mcp.md). Its credential is write-only.
@@ -569,8 +570,12 @@ provider "elasticstack" {
   the file it's read at plan, so a change that grants too much fails before anything is applied.
   It decides against what exists in the roll it asks (a path names a real resource).
 - `roll_access_policy` is roll's token policy (the operator's token; one per server, imported by
-  `policy`). It owns every setting it has: one left out is off, and destroying it turns them all
-  off. A setting of a newer roll that this provider doesn't have is left as it is.
+  `policy`). It owns every setting roll's policy has: one left out is off, and each is read back,
+  so a change made outside Terraform shows as drift. `reviews_every_days` turns on access reviews
+  (1 to 365; their clock keeps running through an apply that keeps them on). Destroying it changes
+  nothing on roll: the policy stays as last applied, guardrails and reviews on (a warning says so).
+  To turn a setting off, leave it out and apply before removing the resource. A setting of a newer
+  roll that this provider doesn't have is left as it is.
   `approval_rules`, `agents_ask` and `never` (guardrails) are JSON, as `PUT /v1/access/policy`
   takes them. Removing or changing a guardrail, or setting `exempt_admins`, takes the operator's
   own token (`ROLL_ADMIN_TOKEN`), not an admin's.

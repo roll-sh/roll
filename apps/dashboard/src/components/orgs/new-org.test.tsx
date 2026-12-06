@@ -47,7 +47,8 @@ describe("making an organisation", () => {
     expect(button).toBeDisabled();
 
     fireEvent.change(screen.getByLabelText("Organisation name"), { target: { value: "Acme" } });
-    expect(await screen.findByText("roll.sh/acme is free")).toBeInTheDocument();
+    // This install's own address (lib/site.ts), never roll.sh on a self-hosted one.
+    expect(await screen.findByText(`${window.location.host}/acme is free`)).toBeInTheDocument();
     fireEvent.change(screen.getByLabelText("Display name"), { target: { value: "Acme, Inc." } });
     fireEvent.click(button);
 

@@ -112,10 +112,13 @@ function BilledMonth({ summary, href }: { summary: BillingSummary; href: string 
   const v = monthView(summary, Date.now());
   const label = monthName(summary.period).split(" ")[0];
   const over = v.overage > 0n;
+  // A failed payment is said on every page, not only on billing's (it falls back in days).
+  const failed = summary.past_due_since != null;
+  const alarm = failed || summary.capped;
   return (
     <Link
       href={href}
-      title={`${formatUsd(summary.usage_usd)} of ${formatUsd(summary.included_usd)} included on ${summary.plan_name} · ≈ ${formatUsd(usdOf(v.projected))} by the month's end${summary.capped ? " · at the spend cap" : ""}`}
+      title={`${formatUsd(summary.usage_usd)} of ${formatUsd(summary.included_usd)} included on ${summary.plan_name} · ≈ ${formatUsd(usdOf(v.projected))} by the month's end${failed ? " · the last payment failed" : ""}${summary.capped ? " · at the spend cap" : ""}`}
       className={MONTH_CARD}
     >
       <div className="flex h-[18px] items-center justify-between gap-2 text-[11px] text-muted">
@@ -130,12 +133,14 @@ function BilledMonth({ summary, href }: { summary: BillingSummary; href: string 
           style={{ width: `${Math.min(1, ratio(v.usage, v.included || 1n)) * 100}%` }}
         />
       </div>
-      <div className={`mt-1.5 truncate text-[10.5px] ${summary.capped ? "text-danger" : "text-subtle"}`}>
-        {summary.capped
-          ? "At the spend cap: machines asleep"
-          : over
-            ? `${formatUsd(summary.overage_usd)} past included`
-            : `≈ ${formatUsd(usdOf(v.projected))} by the month's end`}
+      <div className={`mt-1.5 truncate text-[10.5px] ${alarm ? "text-danger" : "text-subtle"}`}>
+        {failed
+          ? "Payment failed: pay in billing"
+          : summary.capped
+            ? "At the spend cap: machines asleep"
+            : over
+              ? `${formatUsd(summary.overage_usd)} past included`
+              : `≈ ${formatUsd(usdOf(v.projected))} by the month's end`}
       </div>
     </Link>
   );
