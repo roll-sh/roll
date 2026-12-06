@@ -1393,3 +1393,55 @@ body {
     transition: none;
   }
 }
+
+/* A bot's face (components/bots/bot-avatar.tsx): the eyes blink now and then, each bot on its own
+   beat (--bot-blink), travel side to side while the bot is busy (--bot-scan, in the picture's own
+   units), and ease toward the pointer on a large picture. Calm: one short blink in 5.6 s. */
+.bot-eye {
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+@keyframes bot-blink {
+  0%,
+  95.5%,
+  100% {
+    transform: scaleY(1);
+  }
+  97.75% {
+    transform: scaleY(0.12);
+  }
+}
+
+.bot-blink .bot-eye {
+  animation: bot-blink 5.6s ease-in-out infinite;
+  animation-delay: var(--bot-blink, 0s);
+}
+
+@keyframes bot-scan {
+  0%,
+  100% {
+    transform: translateX(calc(var(--bot-scan, 1px) * -1));
+  }
+  50% {
+    transform: translateX(var(--bot-scan, 1px));
+  }
+}
+
+.bot-scan {
+  animation: bot-scan 2.4s ease-in-out infinite;
+}
+
+.bot-look {
+  transition: transform 180ms ease-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .bot-blink .bot-eye,
+  .bot-scan {
+    animation: none;
+  }
+  .bot-look {
+    transition: none;
+  }
+}

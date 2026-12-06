@@ -1686,15 +1686,17 @@ Everywhere:
 ### 10.1 The bot avatar
 
 A person is round and an org is a rounded square (`components/repo/avatar.tsx`, `Portrait`;
-`rounded-[24%]` for orgs). **A bot is a hexagon**, pointy at the top and bottom with vertical
-sides, drawn by a new `BotAvatar`:
-- The generated face is the person portrait's dots (`lib/portrait.ts` `portraitDots`), seeded
-  by the bot id and clipped to the hexagon.
+`rounded-[24%]` for orgs), both a field of dots. **A bot is a face in a hexagon** (pointy at the
+top and bottom, vertical sides), drawn by `BotAvatar`, so "that's a bot" never rests on the
+outline alone:
+- The generated face (`lib/bot-face.ts` `botFace`) is two eyes and, from 28px, a small mouth,
+  with a forehead light or cheeks on some at larger sizes. The seed (the bot, or its shuffled
+  `avatar.seed`) picks a lit head with dark features or a dark head with lit ones, the eyes'
+  shape and spacing, and the mouth. Two eyes read as a face at 16px.
+- It's alive, calmly: from 36px the eyes blink now and then (each bot on its own beat); while
+  the bot is busy they travel side to side; from 96px they follow the pointer. Blocked
+  half-shuts them; failed, or a bot that's off, shuts them. Reduced motion stops all of it.
 - An uploaded image is clipped to the same hexagon.
-
-At 20px, the vertical sides and the points read as different from both a circle and a rounded
-square. I checked this against the two existing shapes' geometry; it needs a look at 1×
-before merging.
 
 - From 24px up, the bot's display state is a 1.5px ring around the hexagon: accent while
   Working, muted while Blocked, danger when Failed, none when Done.
@@ -2294,7 +2296,8 @@ a 429." with:
 **4. Brand, a line under the avatars' rule** (wherever person and org avatars are described
 when this lands):
 
-> A bot's avatar is a hexagon (`BotAvatar`) and always has the "bot" chip beside its name.
+> A bot's avatar is a face in a hexagon (`BotAvatar`, `lib/bot-face.ts`), never a field of dots
+> like a person's or an org's, and always has the "bot" chip beside its name.
 
 docs/code/agents.md says roll never pools at lines 533, 1261 and 1698. Those lines change with
 amendment 1, when slice 9 lands.
