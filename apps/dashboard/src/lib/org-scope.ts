@@ -12,6 +12,7 @@ import { useEffect, useSyncExternalStore } from "react";
 import type { Repo } from "./code-api";
 import { orgsApi, type Org } from "./orgs-api";
 import type { WorkspaceProject } from "./workspace-api";
+import { resourceKey, type ResourceView } from "./workspace-resources";
 
 /** `personal`, or an org's id (`org_…`). */
 export type Scope = "personal" | `org_${string}`;
@@ -128,4 +129,25 @@ export function projectInScope(p: Pick<WorkspaceProject, "owner">, scope: Scope)
 export function repoInScope(r: Pick<Repo, "owner">, scope: Scope, orgs: Pick<Org, "id" | "name">[]): boolean {
   if (scope === "personal") return !orgs.some((o) => o.name === r.owner);
   return orgs.find((o) => o.id === scope)?.name === r.owner;
+}
+
+/**
+ * What a context's Home reads: its projects, the resources on them (and, in the person's own, what's
+ * on no project), what's on no project, and whether a project's secrets are its to list (one the
+ * workspace doesn't know, such as a deleted one, is the person's own). An org's Home shows nothing
+ * of a person's own, and theirs nothing of an org's.
+ */
+export function inContext(all: WorkspaceProject[], inventory: Map<string, ResourceView>, scope: Scope) {
+  const personal = scope === "personal";
+  const projects = all.filter((p) => projectInScope(p, scope));
+  const placed = new Set(all.flatMap((p) => p.resources.map(resourceKey)));
+  const ours = new Set(projects.flatMap((p) => p.resources.map(resourceKey)));
+  const known = new Set(all.map((p) => p.id));
+  const scoped = new Set(projects.map((p) => p.id));
+  return {
+    projects,
+    inventory: new Map([...inventory].filter(([k]) => ours.has(k) || (personal && !placed.has(k)))),
+    loose: personal ? [...inventory.values()].filter((v) => !placed.has(resourceKey(v))) : [],
+    shows: (project: string) => scoped.has(project) || (personal && !known.has(project)),
+  };
 }

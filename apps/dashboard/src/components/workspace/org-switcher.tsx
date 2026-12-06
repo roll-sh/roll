@@ -79,6 +79,13 @@ export function OrgSwitcher() {
               <Monogram name={o.name} size={18} org />
               <span title={o.name} className="min-w-0 flex-1 truncate">
                 {o.display_name || o.name}
+                {/* Two orgs can share a display name: their handles tell them apart. */}
+                {o.display_name && o.display_name !== o.name && s.orgs.some((x) => x.id !== o.id && (x.display_name || x.name) === o.display_name) && (
+                  <span className="ml-1.5 font-mono text-[10.5px] text-subtle">
+                    <span className="sr-only">, </span>
+                    {o.name}
+                  </span>
+                )}
               </span>
               {o.role && <span className="text-[10.5px] text-subtle">{o.role}</span>}
               <Check className={`size-3.5 text-accent ${org?.id === o.id ? "" : "invisible"}`} strokeWidth={1.5} />
