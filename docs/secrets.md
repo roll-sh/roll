@@ -5838,8 +5838,10 @@ agents' sandboxes). Each one does exactly this:
    `CONNECT` tunnel untouched: no termination, no logging of its bytes. If it covers the host, check
    `Secrets::intercept_ca_stands(id)` (never cached: an ended consumer stops the next connection;
    a stale CA still stands, so a newly bound host doesn't cut the hosts it names before the
-   consumer swaps it), then serve `InterceptCa::leaf(host)`, a certificate for exactly that name that lives as long as
-   the CA. One label under a wildcard binding, never deeper.
+   consumer swaps it), then serve `InterceptCa::leaf(host)`, a certificate for the name as bound
+   (`InterceptCa::leaf_name`: the host itself, or a wildcard binding's `*.base`, which a client
+   matches for one label, never deeper) that lives as long as the CA. Keep leaves by that name, so
+   names made up under a wildcard binding cost no new key.
 4. **Filter each request** with `roll_secrets::proxy::filter`, which calls `Secrets::substitute`
    for every placeholder. Pass the CA's `consumer` (rolld's `CaInterception` does), never one the
    request or the client names, and the host it terminated TLS for, never the request's `Host`
