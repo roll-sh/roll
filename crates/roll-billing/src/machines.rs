@@ -73,6 +73,20 @@ pub struct Size {
     pub disk_gb: u32,
 }
 
+/// The largest disk any machine may have, whatever its plan (machines' own limit).
+pub const MAX_DISK_GB: u32 = 256;
+/// GB of disk a machine may have per GB of its memory: a 2/4 takes up to 64 GB, a 4/8 128 GB,
+/// and 16 GB of memory or more reaches [`MAX_DISK_GB`].
+pub const DISK_GB_PER_MEMORY_GB: u32 = 16;
+
+/// The largest disk machines lets a machine of `memory_mb` have: [`DISK_GB_PER_MEMORY_GB`] per
+/// GB of memory (a part GB counts whole), never past [`MAX_DISK_GB`]. The plan's
+/// `max_disk_gb` can hold it lower.
+pub fn max_disk_gb(memory_mb: u64) -> u32 {
+    let gb = u32::try_from(memory_mb.div_ceil(1024).max(1)).unwrap_or(u32::MAX);
+    gb.saturating_mul(DISK_GB_PER_MEMORY_GB).min(MAX_DISK_GB)
+}
+
 impl Prices {
     /// The exact monthly price of `size` as a fraction of nano-dollars: compute and disk, or the
     /// disk alone (asleep or stopped).
