@@ -8662,13 +8662,22 @@ impl HashJoinNode {
         // (A Parallel Hash's table is shared by the participants: their combined hash_mem
         // when it holds the table whole.)
         let ph = ctx.parallel_hashes.borrow().iter().find(|p| p.inner == Arc::as_ptr(&self.right_plan) as usize).copied();
+        // (A Parallel Hash Join EXPLAIN shows the other way round, hashing this join's outer
+        // side: the rows hashed here are its Parallel Seq Scan's, read by its participants in
+        // no set order too.)
+        let parallel = ph.is_some()
+            || ctx
+                .parallel_hashes
+                .borrow()
+                .iter()
+                .any(|p| p.outer_seq && p.outer == Some(Arc::as_ptr(&self.right_plan) as usize));
         let shared = ph.as_ref().and_then(|p| super::hashjoin::HashTable::new_shared(p, ctx));
         let mut hj = shared.unwrap_or_else(|| super::hashjoin::HashTable::new(est.0, est.1, useskew, ctx));
         // (A table in batches, or a Parallel Hash's, narrowed for any column that goes: each
         // batch's table would keep only the others anyway (`Built::compact`, a copy a row at
         // each batch's load), the batch files hold only those, and a Parallel Hash's scan
         // workers make the narrowed rows. Other builds: when four or more go.)
-        let narrow = self.inner_narrow(if ph.is_some() || hj.batched() { 1 } else { 4 }, ctx);
+        let narrow = self.inner_narrow(if parallel || hj.batched() { 1 } else { 4 }, ctx);
         let cols = self.inner_cols();
         let types = crate::sql::paths::analyzejoins::col_types(&self.right_plan);
         // (The Hash's tuple has the columns of its target list: a narrowed row's all.)
@@ -8712,8 +8721,8 @@ impl HashJoinNode {
             // A Parallel Hash's inner rows: PostgreSQL's participants scan and insert them
             // in no set order, so the scan's workers read them as stored, their keys computed
             // there (after each row's columns).
-            let base = match (&ph, &*inner_plan) {
-                (Some(_), Plan::Scan(_)) if st.is_none() => match self.rkeys.iter().map(super::kernel::compile).collect::<Option<Vec<_>>>() {
+            let base = match &*inner_plan {
+                Plan::Scan(_) if parallel && st.is_none() => match self.rkeys.iter().map(super::kernel::compile).collect::<Option<Vec<_>>>() {
                     // (The rows wanted narrowed, of the columns the table keeps.)
                     Some(extra) => {
                         let proj = narrow.as_ref().map(|(n, ..)| n.cols.clone());
