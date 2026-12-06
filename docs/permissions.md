@@ -2994,6 +2994,15 @@ applied. The provider (`sdk/terraform-provider-roll`, its README) manages tokens
 (`roll_access_policy`) and the MCP gateway's upstreams (`roll_mcp_upstream`; reviewing and
 curating their tools stays a person's).
 
+`roll_access_policy` takes over every setting of the policy, since `PUT /v1/access/policy` replaces
+it whole: one left out of the file is off, and roll's reading of each is read back, so a setting
+changed outside Terraform shows as drift. Access reviews are `reviews_every_days`; their `since`
+stays roll's, so an apply that keeps them on never restarts their clock. roll-access's
+`tests/terraform_policy.rs` fails when the policy gains a setting the provider doesn't take over, as
+access reviews once were (turned off by every apply, unseen). Destroying the resource writes
+nothing: roll's policy stays as last applied, guardrails and reviews on, since a destroy is also a
+moved state or a renamed resource. Turning a setting off is a change in the file, applied first.
+
 ## Revoking at once
 
 An incident's cut-off revokes many tokens in one write: `POST /v1/access/tokens/revoke {ids, why}`

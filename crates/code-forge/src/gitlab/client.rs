@@ -492,20 +492,20 @@ impl Forge for Client {
 
     /// GitLab's verdict is an approval, of `head` only. It has no request for changes over REST, so
     /// that takes the approval back. Taking back one that isn't there is fine.
-    async fn set_verdict(&self, repo: &RepoPath, number: u64, head: &str, verdict: Verdict, _body: &crate::body::Body) -> Result<bool> {
+    async fn set_verdict(&self, repo: &RepoPath, number: u64, head: &str, verdict: Verdict, _body: &crate::body::Body, _given: &[String]) -> Result<crate::forge::Placed> {
         match verdict {
             Verdict::Approve => {
                 self.call(Method::POST, self.thread(repo, Thread::Change(number), &["approve"])?, Some(&json!({ "sha": head }))).await?;
-                Ok(false)
+                Ok(crate::forge::Placed::default())
             }
             Verdict::Comment => match self.call(Method::POST, self.thread(repo, Thread::Change(number), &["unapprove"])?, None).await {
-                Ok(_) | Err(ForgeError::NotFound) => Ok(false),
+                Ok(_) | Err(ForgeError::NotFound) => Ok(crate::forge::Placed::default()),
                 Err(e) => Err(e),
             },
             // No request for changes over REST: the approval is taken back, and the caller's text
             // says it.
             Verdict::RequestChanges => match self.call(Method::POST, self.thread(repo, Thread::Change(number), &["unapprove"])?, None).await {
-                Ok(_) | Err(ForgeError::NotFound) => Ok(false),
+                Ok(_) | Err(ForgeError::NotFound) => Ok(crate::forge::Placed::default()),
                 Err(e) => Err(e),
             },
         }

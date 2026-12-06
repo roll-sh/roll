@@ -6,7 +6,7 @@ import { Flows, MakeFlow } from "./preview-flows";
 
 vi.mock("@/lib/previews-api", async (orig) => {
   const real = await orig<typeof import("@/lib/previews-api")>();
-  return { ...real, previewsApi: { ...real.previewsApi, makeFlow: vi.fn(), flows: vi.fn(), updateFlow: vi.fn() } };
+  return { ...real, previewsApi: { ...real.previewsApi, makeFlow: vi.fn(), flows: vi.fn(), flow: vi.fn(), updateFlow: vi.fn() } };
 });
 
 const SESSION = `pvs_${"a".repeat(24)}`;
@@ -39,10 +39,11 @@ it("makes a flow from a replay, then gives its typed value", async () => {
   expect(await screen.findByRole("status")).toHaveTextContent("3 steps; 1 typed value to give");
 
   vi.mocked(previewsApi.flows).mockResolvedValue({ flows: [flow], log: [] });
+  vi.mocked(previewsApi.flow).mockResolvedValue({ flow });
   vi.mocked(previewsApi.updateFlow).mockResolvedValue({ flow: { ...flow, steps: [flow.steps[0], { type: [EMAIL, "ada@example.com"] }, flow.steps[2], "shot"], to_give: 0, version: 2 } });
   render(<Flows projectId="prj_1" />);
   await userEvent.click(await screen.findByRole("button", { name: /checkout.*1 to give/ }));
-  await userEvent.type(screen.getByRole("textbox", { name: `Value typed into ${EMAIL}` }), "ada@example.com");
+  await userEvent.type(await screen.findByRole("textbox", { name: `Value typed into ${EMAIL}` }), "ada@example.com");
   await userEvent.click(screen.getByRole("button", { name: "Save" }));
   expect(previewsApi.updateFlow).toHaveBeenCalledWith("prj_1", "pvf_1", { steps: [{ click: "#add" }, { type: [EMAIL, "ada@example.com"] }, { press: [EMAIL, "Enter"] }, "shot"], version: 1 });
   expect(await screen.findByRole("button", { name: /checkout.*3 steps/ })).not.toHaveTextContent("to give");

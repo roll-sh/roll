@@ -1316,10 +1316,11 @@ function PageChecks({ page, branch }: { page: PageCheck; branch: string }) {
   const seo = page.a11y?.seo ? seoWords(page.a11y.seo) : [];
   const broken = page.links?.broken ?? [];
   const slow = stepSlower(page.step_ms, page.against?.step_ms);
-  if (!page.step && !page.play && !slow && !a11y.length && !seo.length && !broken.length && !page.against?.text?.added_n && !page.against?.text?.removed_n) return null;
+  if (!page.step && !page.base_none && !page.play && !slow && !a11y.length && !seo.length && !broken.length && !page.against?.text?.added_n && !page.against?.text?.removed_n) return null;
   return (
     <div className="mb-1.5 space-y-0.5 text-[11.5px]">
       {page.step && <p className="break-words text-danger">Its steps stopped at {page.step}: taken as it was then.</p>}
+      {page.base_none && <p className="break-words text-muted">{page.base_none.charAt(0).toUpperCase() + page.base_none.slice(1)}. It isn&apos;t reviewed against {branch} until there is one.</p>}
       {page.play === "failed" && (
         <p className="break-words text-danger">
           Its interaction test failed{page.against?.play_broke ? ", where main's passes" : ""}

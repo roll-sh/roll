@@ -54,10 +54,16 @@ impl FlowStep {
     }
 }
 
-/// Where a flow was made from: a kept session or a note's replay, on one of the project's previews.
+/// Where a flow was made from: a kept session or a note's replay, on one of the project's
+/// previews, of one repo's service. It runs only on that repo's previews, on that service (a
+/// flow made before these were kept runs on every preview's first service, as it did).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FlowFrom {
     pub preview: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -103,6 +109,29 @@ pub struct Flow {
     pub last_run: Option<LastRun>,
 }
 
+impl Flow {
+    /// Whether it runs on a preview of `repo` whose first service is `service`: the repo and
+    /// service its recording came from.
+    pub fn runs_on(&self, repo: &str, service: &str) -> bool {
+        self.from.repo.as_deref().is_none_or(|r| r == repo) && self.from.service.as_deref().is_none_or(|s| s == service)
+    }
+
+    /// As anyone who reads the project's previews lists it: a typed step's value, when one was
+    /// given, is only said to be (`{"set": true}`). The project's admins read the values with
+    /// the flow itself (`GET …/flows/{flow}`).
+    pub fn listed(&self) -> serde_json::Value {
+        let mut v = serde_json::to_value(self).unwrap_or_default();
+        for list in ["steps", "recorded"] {
+            for step in v.get_mut(list).and_then(|s| s.as_array_mut()).into_iter().flatten() {
+                if let Some(value) = step.get_mut("type").and_then(|t| t.get_mut(1)).filter(|v| v.is_string()) {
+                    *value = serde_json::json!({ "set": true });
+                }
+            }
+        }
+        v
+    }
+}
+
 /// A make, change or delete of a flow.
 #[derive(Clone, Debug, Serialize)]
 pub struct FlowLog {
@@ -139,8 +168,11 @@ pub fn derive(json: &str) -> Result<Derived, String> {
                 unnamed += 1;
                 continue;
             }
-            (Some("input"), Some(sel)) if e["pw"].as_u64().unwrap_or(0) != 0 => {
-                said.push(format!("it stops before the password field {sel}: signing in is github.login's"));
+            // A password field, named or not (the recorder says one it couldn't name, with no
+            // selector), ends the steps for good.
+            (Some("input"), sel) if e["pw"].as_u64().unwrap_or(0) != 0 => {
+                let field = sel.map_or_else(|| "a password field".to_string(), |sel| format!("the password field {sel}"));
+                said.push(format!("it stops before {field}: signing in is github.login's"));
                 break;
             }
             // A run of keystrokes in one field is one step.
@@ -230,6 +262,27 @@ impl FlowRun {
         (1..=self.checkpoints).map(|k| format!("flow:{}.{k}", self.name)).collect()
     }
 
+    /// What its `k`th checkpoint's picture shows, as a digest: its page and the steps replayed
+    /// up to it (where it stops short, why). A change's checkpoint is compared only with main's
+    /// of the same digest; a step edited after it, or a flow renamed, isn't the change's.
+    pub fn digest(&self, k: usize) -> String {
+        use sha2::Digest as _;
+        let mut shots = 0;
+        let upto: Vec<&FlowStep> = self
+            .steps
+            .iter()
+            .take_while(|s| {
+                if **s == FlowStep::Shot {
+                    shots += 1;
+                }
+                shots < k
+            })
+            .collect();
+        let stop = (shots < k).then_some(self.stop.as_deref()).flatten();
+        let json = serde_json::to_string(&(&self.page, upto, stop)).unwrap_or_default();
+        hex::encode(&sha2::Sha256::digest(json.as_bytes())[..12])
+    }
+
     pub fn of(name: &str, page: &str, steps: &[FlowStep]) -> FlowRun {
         let checkpoints = steps.iter().filter(|s| **s == FlowStep::Shot).count().min(MAX_CHECKPOINTS);
         let mut run = FlowRun { name: name.to_string(), page: page.to_string(), steps: Vec::new(), stop: None, checkpoints };
@@ -244,3 +297,37 @@ impl FlowRun {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    /// A password field the recorder couldn't name still ends a flow there (signing in is
+    /// `github.login`'s): the cleaner keeps it unnamed, and nothing after it is a step.
+    #[test]
+    fn an_unnamed_password_field_ends_the_flow() {
+        let rec = serde_json::json!({ "v": 1, "path": "/login", "at": 3000, "events": [
+            { "k": "snap", "t": 0, "w": 1280, "h": 800, "x": 0, "y": 0, "nodes": [{ "i": 1, "p": 0, "n": "html" }, { "i": 2, "p": 1, "n": "body" }] },
+            { "k": "click", "t": 500, "x": 1, "y": 1, "sel": "#user" },
+            // As the recorder sends one it can't name, and as a recorder that sent words would.
+            { "k": "input", "t": 1000, "sel": "", "pw": 1 },
+            { "k": "input", "t": 1100, "sel": "[aria-label=\"secret\"]", "pw": 1 },
+            { "k": "click", "t": 2000, "x": 1, "y": 1, "sel": "#after-the-password" },
+        ] });
+        let json = crate::recording::clean(rec.to_string().as_bytes(), None, false).unwrap();
+        let d = super::derive(&json).unwrap();
+        assert_eq!(d.steps, vec![super::FlowStep::Click("#user".into()), super::FlowStep::Shot]);
+        assert!(d.said.iter().any(|s| s.contains("a password field")), "{:?}", d.said);
+    }
+
+    /// Whoever reads the project's previews lists its flows without the values given to their
+    /// typed steps: only that one is set.
+    #[test]
+    fn a_listed_flow_says_a_given_value_is_set_without_it() {
+        use super::FlowStep::*;
+        let from = super::FlowFrom { preview: "pv_1".into(), repo: None, service: None, session: None, note: None };
+        let steps = vec![Type("#email".into(), Some("ada@example.com".into())), Type("#name".into(), None), Shot];
+        let flow = super::Flow { id: "pvf_1".into(), name: "checkout".into(), page: "/".into(), recorded: steps.clone(), steps, from, by: "ada".into(), at: 0, changed_by: None, changed_at: None, version: 2, to_give: 1, last_run: None };
+        let listed = flow.listed();
+        assert!(!listed.to_string().contains("ada@example.com"), "{listed}");
+        assert_eq!(listed["steps"], serde_json::json!([{ "type": ["#email", { "set": true }] }, { "type": ["#name", null] }, "shot"]));
+    }
+}
