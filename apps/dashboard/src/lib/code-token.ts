@@ -5,6 +5,7 @@
  * `GET /v1/code` and remembers which it is. Components follow changes with `subscribeToken`, and
  * anything that gets a 401 calls `requestSignIn` to open the prompt.
  */
+import { useSyncExternalStore } from "react";
 import { forgetEarly } from "./prefetch";
 
 const KEY = "roll.code.token";
@@ -61,6 +62,15 @@ export function operatorHeaders(): Record<string, string> {
   return t && storage()?.getItem(OPERATOR) === "1" ? { authorization: `Bearer ${t}` } : {};
 }
 
+/** Whether this browser keeps the operator's token (a page for roll's admins opens to it). */
+export function useOperatorToken(): boolean {
+  return useSyncExternalStore(
+    subscribeToken,
+    () => Boolean(operatorHeaders().authorization),
+    () => false,
+  );
+}
+
 /** Calls `fn` when the token changes, here or in another tab. Returns the unsubscribe function. */
 export function subscribeToken(fn: () => void) {
   if (typeof window === "undefined") return () => {};
@@ -91,9 +101,33 @@ export function withSession(init: RequestInit = {}): RequestInit {
   return { ...init, headers, credentials: "include" };
 }
 
-/** Ask the sign-in prompt to open (after a 401). */
+/** Forget a saved operator token (a roll code token stays): a person signing in is who this
+ *  browser acts as from then on, never the operator's token they pasted before. */
+export function forgetOperatorToken() {
+  if (storage()?.getItem(OPERATOR) === "1") setToken(null);
+}
+
+/** Whether a person is signed in, asked of the API again (`accounts-session` sets it). */
+let signedIn: (() => Promise<boolean>) | null = null;
+export function setSignedInCheck(check: () => Promise<boolean>) {
+  signedIn = check;
+}
+
+/**
+ * Ask the sign-in prompt to open (after a 401). A 401 means nobody is signed in only when the
+ * session says so: asked again, a person still signed in stays where they are (the route refused
+ * them, which its caller shows), never sent to `/signin`, which would send them straight back.
+ */
 export function requestSignIn() {
   if (typeof window === "undefined") return;
+  if (!signedIn) return openSignIn();
+  void signedIn().then(
+    (yes) => yes || openSignIn(),
+    () => openSignIn(),
+  );
+}
+
+function openSignIn() {
   // In the dashboard, the sign-in page (it also takes an admin token); elsewhere, the token prompt.
   const { pathname, search } = window.location;
   if (pathname.startsWith("/dashboard")) {

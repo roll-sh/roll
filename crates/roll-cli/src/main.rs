@@ -1,4 +1,5 @@
 mod access;
+mod accounts;
 mod token_test;
 mod mcp_install;
 mod mcp_adopt;
@@ -157,6 +158,9 @@ enum Cmd {
     /// Invites to projects waiting for you (accepting one takes signing in, in the dashboard).
     #[command(subcommand, alias = "invite")]
     Invites(members::Invites),
+    /// roll's own accounts: invite people to sign in (the operator's, or an admin's).
+    #[command(subcommand, alias = "account")]
+    Accounts(accounts::Accounts),
     /// Time-boxed elevation: ask for more on a project for a while, see and end your elevations
     /// (docs/members-v1-1.md). Your sessions and `roll login` use one; your other tokens don't.
     #[command(subcommand)]
@@ -879,6 +883,7 @@ async fn main() -> anyhow::Result<()> {
         Cmd::Preview(cmd) => return preview::run(&api, cli.json, cmd).await,
         Cmd::Projects(cmd) => return members::projects(&api, cli.json, cmd).await,
         Cmd::Invites(cmd) => return members::invites(&api, cli.json, cmd).await,
+        Cmd::Accounts(cmd) => return accounts::run(&api, cli.json, cmd).await,
         Cmd::Access(cmd) => return members::access(&api, cli.json, cmd).await,
         Cmd::Token(cmd) => return access::token(&api, cli.json, cmd, &credential).await,
         Cmd::Mcp(cmd) => return access::mcp(&api, cli.json, cmd).await,

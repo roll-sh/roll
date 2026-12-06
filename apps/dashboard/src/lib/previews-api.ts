@@ -11,6 +11,7 @@ import type { NoteRecording, ReplayData } from "./preview-recording";
 const PICTURE_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp", "image/avif", "image/svg+xml"];
 import { followScreen, type ScreenHandlers } from "./sse";
 import { apiHeaders, call, onApiStatus, ROLL_API } from "./roll-api";
+import { myMail, setMyMail } from "./previews-mail";
 
 export const PREVIEW_STATES = ["queued", "awaiting_approval", "creating", "ready", "sleeping", "updating", "failed", "deleting"] as const;
 export type PreviewState = (typeof PREVIEW_STATES)[number];
@@ -1087,8 +1088,8 @@ export const previewsApi = {
   activity: (id: string) => call<PreviewActivity[]>("GET", `${one(id)}/activity`),
   visitors: (id: string) => call<PreviewVisitor[]>("GET", `${one(id)}/visitors`),
   /** Your own setting for previews' mail about notes, in every project (a signed-in person's; the operator has none). */
-  myMail: () => call<{ note_mail: NoteMail }>("GET", "/v1/previews/mail/me"),
-  setMyMail: (note_mail: NoteMail) => call<{ note_mail: NoteMail }>("PUT", "/v1/previews/mail/me", { note_mail }),
+  myMail,
+  setMyMail,
   settings: (projectId: string) => call<PreviewSettings>("GET", `${project(projectId)}/settings`),
   putSettings: (projectId: string, patch: SettingsPatch) => call<PreviewSettings>("PUT", `${project(projectId)}/settings`, patch),
   usage: (projectId: string) => call<PreviewUsage>("GET", `${project(projectId)}/usage`),

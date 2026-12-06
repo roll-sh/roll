@@ -1,9 +1,8 @@
-import { createFileRoute } from "@tanstack/react-router";
-import { TestersPage } from "@/components/testers";
-import { pageHead } from "@/lib/head";
+import { createFileRoute, redirect } from "@tanstack/react-router";
 
-/** Admins: whose addresses sign in while roll is tested, and the people added to test it. */
+/** People's page was Testers: an old link lands on it. */
 export const Route = createFileRoute("/dashboard/testers")({
-  head: () => pageHead({ title: "Testers" }),
-  component: TestersPage,
+  beforeLoad: () => {
+    throw redirect({ to: "/dashboard/people", statusCode: 308 });
+  },
 });
