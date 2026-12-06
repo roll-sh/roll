@@ -1,25 +1,28 @@
 //! What triggers checks and previews.
 //!
-//! - **Changes**: every new head of an open change runs the repo's checks against that head.
+//! - **Changes**: every new head of an open change runs the repo's checks against that head, as
+//!   roll CI decides them (`code_control::ci`, docs/code/ci-decisions.md: skipped when nothing
+//!   they read changed, a pass on the same inputs reused, left to a later stage by history).
 //!   Results land on the change, and a result for a head the change has moved past is dropped.
 //!   With `[preview] auto`, the change also gets a preview, which sleeps until visited.
 //! - **Post-merge**: landings on a repo's default branch run its checks on the new head. While a
 //!   run is going, later landings coalesce into one more run on the latest head, so a repo
 //!   landing thousands of changes an hour runs checks back to back, not thousands of times. A
-//!   failure opens one `broken-main` work item (P0) for an agent to pick up. The item closes
-//!   itself when checks pass again, unless an agent already claimed it.
+//!   tree the merge queue (or a change's head) already passed isn't run again. A failure opens
+//!   one `broken-main` work item (P0) for an agent to pick up. The item closes itself when checks
+//!   pass again, unless an agent already claimed it.
 //! - A change that lands or closes loses its preview (and its data branches).
 
 use crate::config::{FILE, RollToml};
-use futures::future::join_all;
 use code_control::Code;
+use code_control::ci::{Job, RollTomlAt, Stage};
 use code_control::broken::Source;
-use code_control::{Runner, Stage, Tree};
+use code_control::Runner;
 use code_control::cluster::RepoOwnership;
 use code_control::model::{Change, ChangeState, Check, CheckStatus, RepoRow};
 use code_store::{ChangesetId, Landed};
 use parking_lot::Mutex;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -113,6 +116,12 @@ impl Service {
                 self.on_change(&data);
             }
         }
+        self.resume_main(repo_id);
+    }
+
+    /// The default branch's head runs its checks again unless it was checked green: its run (or
+    /// roll's retries of it) didn't outlive the process or the move.
+    fn resume_main(self: &Arc<Self>, repo_id: &str) {
         let Ok(r) = self.code.repo_by_id(repo_id) else { return };
         let Ok(Some(head)) = self.code.head(&r) else { return };
         let last_green = self.code.db.repo_queue(repo_id).ok().and_then(|q| q.last_green);
@@ -135,6 +144,19 @@ impl Service {
                 info!(change = %c.id, "resuming checks interrupted by a restart");
                 self.on_change(&data);
             }
+        }
+        // A default branch whose head wasn't checked green (roll was retrying it, or it was
+        // still running) is checked again, as on a takeover; a red one already has its item.
+        match self.code.db.repos(None) {
+            Ok(repos) => {
+                for r in repos {
+                    let open = self.code.open_broken_main(&r, Source::Runner).map(|o| !o.is_empty()).unwrap_or(false);
+                    if !open {
+                        self.resume_main(&r.id);
+                    }
+                }
+            }
+            Err(e) => warn!(error = %e, "listing repos to resume their default branch's checks"),
         }
     }
 
@@ -197,8 +219,8 @@ impl Service {
         if !self.code.owns_repo(&c.repo_id) {
             return;
         }
-        let body = json!({ "name": k.name, "status": k.status.as_str(), "source": "runner", "url": k.url, "summary": k.summary, "head": head });
-        match self.code.report_check(&c, &body) {
+        let k = Check { source: "runner".into(), ..k.clone() };
+        match self.code.put_check(&c, Some(head), &k) {
             // The change moved on while the check ran: its result is for an old head.
             Ok(_) | Err(code_control::Error::Conflict(_)) => {}
             Err(e) => warn!(change = %id, check = %k.name, error = %e, "recording a check"),
@@ -210,13 +232,12 @@ impl Service {
         let r = self.code.repo_by_id(&c.repo_id)?;
         let cs = self.code.store.resolve_or_404(&r.id, head)?;
         // Most trees have no roll.toml.
-        if self.code.store.entry(&r.id, &cs, FILE)?.is_none() {
-            return Ok(());
-        }
-        // A fork's change (approved to run) isn't the repo's own code.
-        let trusted = c.trusted && !c.outside;
-        let tree = Tree { code: &self.code, repo: &r.id, cs, stage: Stage::Change, trusted };
-        if let Ok(Ok(Some(RollToml { preview: Some(p), .. }))) = RollToml::load_at(&tree).await
+        let text = match self.code.roll_toml_at(&r.id, &cs).await? {
+            RollTomlAt::None => return Ok(()),
+            RollTomlAt::Text(t) => t,
+            RollTomlAt::Unreadable(_) => String::new(),
+        };
+        if let Ok(RollToml { preview: Some(p), .. }) = RollToml::parse(&text)
             && p.auto
             && self.code.previews.read().is_some()
         {
@@ -228,30 +249,12 @@ impl Service {
                 }
             });
         }
-        let plan = self.runner.plan(&r, &tree).await?;
-        for k in &plan {
-            self.report(&c.id, head, k);
-        }
-        // The runner's capacity bounds how many actually run at once.
-        let runs = plan.into_iter().filter(|k| k.status == CheckStatus::Queued).map(|k| {
-            let this = self.clone();
-            let (r, c, head) = (r.clone(), c.clone(), head.to_string());
-            async move {
-                // Revised or landed while queued: this head doesn't matter any more.
-                if this.current(&c.id, &head).is_none() {
-                    return;
-                }
-                let running = Check { status: CheckStatus::Running, ..k.clone() };
-                this.report(&c.id, &head, &running);
-                let tree = Tree { code: &this.code, repo: &r.id, cs, stage: Stage::Change, trusted };
-                let done = match this.runner.run(&r, Some(&c), &tree, &k).await {
-                    Ok(done) => done.check,
-                    Err(e) => Check { status: CheckStatus::Failure, summary: Some(format!("the runner failed: {e:#}")), ..k },
-                };
-                this.report(&c.id, &head, &done);
-            }
-        });
-        join_all(runs).await;
+        let settings = self.code.settings(&r).await;
+        // A fork's head (approved to run) neither reads nor keeps passes.
+        let job = Job { repo: &r, settings: &settings, stage: Stage::Change, cs, trusted: c.trusted && !c.outside, change: Some(&c), base: None, only: None, probe: false };
+        let live = || self.current(&c.id, head).is_some();
+        let report = |k: &Check| self.report(&c.id, head, k);
+        self.code.ci_check(&job, &*self.runner, &live, &report).await?;
         Ok(())
     }
 
@@ -263,7 +266,10 @@ impl Service {
         if l.ref_name.strip_prefix("refs/heads/").unwrap_or(&l.ref_name) != r.default_branch {
             return;
         }
-        self.run_main(r, l.changeset);
+        // The branch's head now: a batch lands as one move that announces each of its changesets,
+        // and only its tip (the tree the queue tested) needs checking.
+        let head = self.code.head(&r).ok().flatten().unwrap_or(l.changeset);
+        self.run_main(r, head);
     }
 
     /// Post-merge checks on `cs`, coalesced with a run already going.
@@ -280,13 +286,51 @@ impl Service {
         let this = self.clone();
         tokio::spawn(async move {
             let mut cs = cs;
+            let mut attempt = 0u32;
             loop {
-                if let Err(e) = this.check_main(&r.id, cs).await {
-                    warn!(repo = %r.full_name(), error = %format!("{e:#}"), "post-merge checks");
+                match this.check_main(&r.id, cs).await {
+                    Ok(None) => {
+                        attempt = 0;
+                        this.code.set_ci_trouble(&r.id, "main", None);
+                    }
+                    // roll couldn't run a check itself: no broken-main item and no blame. The head
+                    // is tried again (doubling, then probing), shown on the repo meanwhile; a
+                    // newer head takes its place.
+                    Ok(Some((check, why))) => {
+                        attempt += 1;
+                        let retry = this.code.config.ci_retry;
+                        let since = this.code.ci_trouble(&r.id).into_iter().find(|t| t.scope == "main").map_or_else(code_control::db::now, |t| t.since);
+                        let t = code_control::ci::Trouble {
+                            changes: Vec::new(),
+                            scope: "main",
+                            state: if attempt <= retry.attempts { "retrying" } else { "stalled" },
+                            check,
+                            attempt: attempt.min(retry.attempts),
+                            of: retry.attempts,
+                            why: why.chars().take(300).collect(),
+                            since,
+                        };
+                        warn!(repo = %r.full_name(), changeset = %code_control::cs_id(&cs), "post-merge checks: {}", t.said());
+                        this.code.set_ci_trouble(&r.id, "main", Some(t));
+                        tokio::time::sleep(retry.wait(attempt)).await;
+                        let mut main = this.main.lock();
+                        let run = main.entry(r.id.clone()).or_default();
+                        if let Some(next) = run.pending.take() {
+                            cs = next;
+                            attempt = 0;
+                        }
+                        continue;
+                    }
+                    Err(e) => warn!(repo = %r.full_name(), error = %format!("{e:#}"), "post-merge checks"),
                 }
                 let mut main = this.main.lock();
                 let run = main.entry(r.id.clone()).or_default();
                 match run.pending.take() {
+                    // The same head again (one batch's landings): it was just checked.
+                    Some(next) if next == cs => {
+                        run.running = false;
+                        return;
+                    }
                     Some(next) => cs = next,
                     None => {
                         run.running = false;
@@ -297,41 +341,28 @@ impl Service {
         });
     }
 
-    async fn check_main(&self, repo_id: &str, cs: ChangesetId) -> anyhow::Result<()> {
-        if self.code.store.entry(repo_id, &cs, FILE)?.is_none() {
-            return Ok(());
-        }
+    /// Check the default branch at `cs`: `Some((check, why))` when roll couldn't run one itself
+    /// (its runner, an image pull): that isn't the head's result, so nothing is decided from it.
+    async fn check_main(&self, repo_id: &str, cs: ChangesetId) -> anyhow::Result<Option<(String, String)>> {
         let r = self.code.repo_by_id(repo_id)?;
-        // What landed is the repo's own, whoever wrote it.
-        let tree = Tree { code: &self.code, repo: repo_id, cs, stage: Stage::Landing, trusted: true };
-        let plan = self.runner.plan(&r, &tree).await;
-        let results = match plan {
-            Ok(plan) => {
-                let runs = plan.into_iter().map(|k| {
-                    let (r, tree) = (&r, &tree);
-                    async move {
-                        if k.status != CheckStatus::Queued {
-                            return k;
-                        }
-                        match self.runner.run(r, None, tree, &k).await {
-                            Ok(done) => done.check,
-                            Err(e) => Check { status: CheckStatus::Failure, summary: Some(format!("the runner failed: {e:#}")), ..k },
-                        }
-                    }
-                });
-                join_all(runs).await
-            }
-            Err(e) => vec![Check {
-                name: FILE.into(),
-                status: CheckStatus::Failure,
-                source: "runner".into(),
-                url: None,
-                summary: Some(format!("{e:#}")),
-                started_at: None,
-                finished_at: None,
-            }],
+        let settings = self.code.settings(&r).await;
+        let job = Job { repo: &r, settings: &settings, stage: Stage::Main, cs, trusted: true, change: None, base: None, only: None, probe: false };
+        let results = match self.code.ci_check(&job, &*self.runner, &|| true, &|_| {}).await {
+            Ok(results) => results,
+            // The runner couldn't plan: roll's side.
+            Err(e) => return Ok(Some((FILE.into(), format!("{e:#}")))),
         };
-        self.after_main(&r, &cs, &results).await
+        if let Some(k) = results.iter().find(|k| k.errored()) {
+            // What did run and fail here still counts (reported, and bisected); the head is
+            // never green, and the check roll couldn't run is retried.
+            let ran: Vec<Check> = results.iter().filter(|k| !k.satisfied() && k.ran()).cloned().collect();
+            if !ran.is_empty() {
+                self.after_main(&r, &cs, &ran).await?;
+            }
+            return Ok(Some((k.name.clone(), k.summary.clone().unwrap_or_default())));
+        }
+        self.after_main(&r, &cs, &results).await?;
+        Ok(None)
     }
 
     /// Open a `broken-main` item for failures (one at a time), or close it when main is green.
@@ -345,7 +376,9 @@ impl Service {
             return Ok(());
         }
         let open = self.code.open_broken_main(r, Source::Runner)?;
-        let failed: Vec<&Check> = results.iter().filter(|k| k.status == CheckStatus::Failure).collect();
+        // Anything that didn't pass counts against main (a cancelled or unfinished run too): only
+        // passes and skips the rules prove safe make it green.
+        let failed: Vec<&Check> = results.iter().filter(|k| !k.satisfied()).collect();
         if failed.is_empty() {
             if results.is_empty() {
                 return Ok(());
@@ -359,12 +392,19 @@ impl Service {
             return Ok(());
         }
         let failing: BTreeSet<String> = failed.iter().map(|k| k.name.clone()).collect();
-        let culprit = match self.code.find_culprit(r, cs, &failing).await {
-            Ok(c) => c,
-            Err(e) => {
-                warn!(repo = %r.full_name(), error = %format!("{e:#}"), "bisecting a broken default branch");
-                None
+        // Bisect, blame and revert only when every failing check actually ran and failed here:
+        // a failure the tree's own roll.toml caused (a table that doesn't load, a check it no
+        // longer declares) is main's, but says nothing about which landing to revert.
+        let culprit = if failed.iter().all(|k| k.ran()) {
+            match self.code.find_culprit(r, cs, &failing).await {
+                Ok(c) => c,
+                Err(e) => {
+                    warn!(repo = %r.full_name(), error = %format!("{e:#}"), "bisecting a broken default branch");
+                    None
+                }
             }
+        } else {
+            None
         };
         let failed: Vec<(String, Option<String>)> = failed.iter().map(|k| (k.name.clone(), k.summary.clone())).collect();
         self.code.report_broken_main(r, cs, Source::Runner, &failed, culprit, None).await?;

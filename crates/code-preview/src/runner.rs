@@ -57,7 +57,7 @@ impl CheckRunner {
 }
 
 pub fn queued(name: &str) -> Check {
-    Check { name: name.into(), status: CheckStatus::Queued, source: "runner".into(), url: None, summary: None, started_at: None, finished_at: None }
+    Check { name: name.into(), status: CheckStatus::Queued, source: "runner".into(), url: None, summary: None, started_at: None, finished_at: None, decision: None, diagnosis: None }
 }
 
 fn finished(name: &str, status: CheckStatus, summary: String, started: i64) -> Check {
@@ -69,6 +69,8 @@ fn finished(name: &str, status: CheckStatus, summary: String, started: i64) -> C
         summary: Some(summary),
         started_at: Some(started),
         finished_at: Some(now()),
+        decision: None,
+        diagnosis: None,
     }
 }
 
