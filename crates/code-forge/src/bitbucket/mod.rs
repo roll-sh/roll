@@ -467,7 +467,7 @@ impl Forge for Client {
         Ok(verdicts)
     }
 
-    async fn set_verdict(&self, repo: &RepoPath, number: u64, _head: &str, verdict: Verdict, _body: &crate::body::Body) -> Result<bool> {
+    async fn set_verdict(&self, repo: &RepoPath, number: u64, _head: &str, verdict: Verdict, _body: &crate::body::Body, _given: &[String]) -> Result<crate::forge::Placed> {
         let n = number.to_string();
         let url = |what: &str| self.repo_url(repo, &["pullrequests", &n, what]);
         let gone = |r: Result<bytes::Bytes>| match r {
@@ -488,7 +488,7 @@ impl Forge for Client {
                 gone(self.call(Method::DELETE, url("request-changes")?, None).await)?;
             }
         }
-        Ok(false)
+        Ok(crate::forge::Placed::default())
     }
 
     /// Bitbucket calls closing without merging "declining".

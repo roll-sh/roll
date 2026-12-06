@@ -510,7 +510,9 @@ pub(crate) async fn post_review(code: &Code, side: &HostSide, r: &RepoRow, id: &
 /// head (or requesting changes, whichever head). Anything else takes back what roll's account
 /// approved (GitLab unapproves, Gitea dismisses roll's own review, Bitbucket and Azure withdraw).
 /// `host-verdict:<change>` holds what the host has, by head (`approve@<sha>`), so an approval the
-/// host cleared on a push goes back up only once roll approved the new head. A withdrawal that
+/// host cleared on a push goes back up only once roll approved the new head; `…:given` the ids of
+/// the reviews roll's account made for its verdicts that haven't been taken back (Gitea's), which
+/// a withdrawal takes back by id, never by finding them in the host's list. A withdrawal that
 /// fails is never recorded as done: it's retried from the queue, and until it's done the change
 /// and the repo's remote say so. The review whose text the host kept with the verdict (Gitea's).
 pub(crate) async fn sync_verdict(code: &Code, side: &HostSide, r: &RepoRow, change: &str) -> Result<Option<String>, Failure> {
@@ -541,10 +543,25 @@ pub(crate) async fn sync_verdict(code: &Code, side: &HostSide, r: &RepoRow, chan
     // Taking back an approval roll's account gave (to nothing, or to a request for changes).
     let withdrawing = have.as_deref().is_some_and(|h| h.starts_with("approve")) && to != code_forge::Verdict::Approve;
     let body = by.map(|v| crate::github::reviews::signed(&v.reviewer, &v.body)).unwrap_or_default();
+    let given_key = format!("{key}:given");
+    let mut given: Vec<String> = crate::github::mark(code, &given_key).map_err(wrap)?.and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default();
     let mut kept = None;
-    match side.forge.set_verdict(&side.remote.repo_path(), number, &head, to, &body).await {
-        Ok(true) => kept = by.map(|v| v.id.clone()),
-        Ok(false) => {}
+    match side.forge.set_verdict(&side.remote.repo_path(), number, &head, to, &body, &given).await {
+        Ok(placed) => {
+            if placed.kept_body {
+                kept = by.map(|v| v.id.clone());
+            }
+            // Taken back: none stands. Given: one more to take back, kept before anything else.
+            match (to, placed.review) {
+                (code_forge::Verdict::Comment, _) => given.clear(),
+                (_, Some(id)) => given.push(id),
+                _ => {}
+            }
+            match given.is_empty() {
+                true => crate::github::clear_mark(code, &given_key).map_err(wrap)?,
+                false => set_done(code, &given_key, &serde_json::to_string(&given).unwrap_or_default())?,
+            }
+        }
         Err(e) if withdrawing => {
             let why = format!("roll's approval on {} could not be withdrawn: {e}", side.remote.kind.display());
             note_withdrawal(code, r, &c.id, number, Some(&why)).map_err(wrap)?;
@@ -593,7 +610,7 @@ fn note_withdrawal(code: &Code, r: &RepoRow, change: &str, number: u64, why: Opt
 
 /// What a change on a host should know about its verdicts there: an approval roll's account
 /// couldn't take back, verdicts the host's reviews couldn't be read whole for, and, where the
-/// host's reviews are only shown (Gitea, Forgejo), that they don't decide.
+/// host's reviews are only shown (Bitbucket Data Center), that they don't decide.
 pub(crate) fn notices(code: &Code, c: &Change) -> Vec<crate::model::Blocker> {
     let Some(origin) = &c.origin else { return Vec::new() };
     let mut out: Vec<crate::model::Blocker> = ["host-withdraw", "host-unknown"]

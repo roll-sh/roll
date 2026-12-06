@@ -487,38 +487,67 @@ fn repository_changed(code: &Arc<Code>, r: &RepoRow, c: RepositoryChange) -> Res
     Ok(())
 }
 
-/// How many open merge requests' verdicts one reconcile reads again.
+/// How many open merge requests' verdicts one reconcile reads again (and as many again of those
+/// whose approvals from the host decide, on Gitea).
 const VERDICTS_A_LOOK: usize = 50;
 
 /// Each person's verdict on open merge requests, read again from the host in rotation: what no
 /// webhook announces (a dismissal on Gitea, a review deleted on any host) or a delivery that never
 /// arrived. Every open merge request in turn, by change id, [`VERDICTS_A_LOOK`] a look, going on
 /// where the last look stopped (a cursor in memory: a restart starts over), so each is read again
-/// at least every ceil(N / 50) looks with N open merge requests. Only once roll knows its own
-/// account, so its own approval never counts.
+/// at least every ceil(N / 50) looks with N open merge requests. On Gitea and Forgejo, whose
+/// dismissals send no webhook, the merge requests holding an approval from the host that decides
+/// (a writer's, not dismissed) are read first, in a rotation of their own: a dismissal there stops
+/// deciding in roll within one look while at most 50 hold one (docs/code/hosts/gitea.md). Only
+/// once roll knows its own account, so its own approval never counts.
 async fn verdicts_again(code: &Arc<Code>, side: &HostSide, r: &RepoRow) {
     if side.account.is_none() {
         return;
     }
-    let after = code.hosts.verdict_cursor.lock().get(&r.id).cloned().unwrap_or_default();
+    let mut read = std::collections::HashSet::new();
+    if side.kind() == HostKind::Gitea {
+        let approved = "AND EXISTS (SELECT 1 FROM reviews v WHERE v.change_id = changes.id AND v.source = 'gitea' AND v.verdict = 'approve' \
+                        AND v.dismissed_at IS NULL AND v.outside = 0)";
+        read = rotate(code, side, r, &format!("{}#approved", r.id), approved, &read).await.into_iter().collect();
+    }
+    rotate(code, side, r, &r.id, "", &read).await;
+}
+
+/// One rotation's next [`VERDICTS_A_LOOK`] open merge requests matching `filter` (SQL on
+/// `changes`), read again from `cursor`'s place, but those already `read` this look: the numbers
+/// it read.
+async fn rotate(code: &Arc<Code>, side: &HostSide, r: &RepoRow, cursor: &str, filter: &str, read: &std::collections::HashSet<u64>) -> Vec<u64> {
+    let after = code.hosts.verdict_cursor.lock().get(cursor).cloned().unwrap_or_default();
     let found = code.db.sql().query(
-        "SELECT id, github_pr FROM changes WHERE repo_id = ? AND state NOT IN ('landed', 'closed') AND github_pr IS NOT NULL AND id > ? \
-         ORDER BY id LIMIT ?",
+        &format!(
+            "SELECT id, github_pr FROM changes WHERE repo_id = ? AND state NOT IN ('landed', 'closed') AND github_pr IS NOT NULL AND id > ? {filter} \
+             ORDER BY id LIMIT ?"
+        ),
         code_sql::params![r.id, after, VERDICTS_A_LOOK as i64],
         |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
     );
     let page = match found {
         Ok(p) => p,
-        Err(e) => return tracing::warn!(repo = %r.full_name(), error = %e, "listing open merge requests to read their verdicts"),
+        Err(e) => {
+            tracing::warn!(repo = %r.full_name(), error = %e, "listing open merge requests to read their verdicts");
+            return Vec::new();
+        }
     };
     // A short page is the end of the rotation: the next look starts over.
     let next = if page.len() < VERDICTS_A_LOOK { String::new() } else { page.last().map(|(id, _)| id.clone()).unwrap_or_default() };
-    code.hosts.verdict_cursor.lock().insert(r.id.clone(), next);
+    code.hosts.verdict_cursor.lock().insert(cursor.to_string(), next);
+    let mut done = Vec::new();
     for (_, number) in page {
-        if let Err(e) = super::reviews::read_verdicts(code, side, r, number as u64, &[]).await {
+        let number = number as u64;
+        if read.contains(&number) {
+            continue;
+        }
+        done.push(number);
+        if let Err(e) = super::reviews::read_verdicts(code, side, r, number, &[]).await {
             tracing::warn!(repo = %r.full_name(), number, error = %e, "reading a merge request's reviews; the next look tries again");
         }
     }
+    done
 }
 
 // ── reconciling ──

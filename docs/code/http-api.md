@@ -379,7 +379,7 @@ Reviewer = {kind: "user" | "agent" | "app" | "roll", name, app: string | null /*
 Review   = {id /* rv_… */, change, revision /* the change revision it reviewed */, head, reviewer: Reviewer,
             verdict: "approve" | "request_changes" | "comment", body, source: "roll" | "github", url: string | null,
             outside: bool /* its author can't push to the repo (GitHub's author_association, or a roll caller without write access); MCP's lockdown withholds it */,
-            decides: bool /* its verdict counts toward the rules; false for reviews shown for information (Gitea's and Forgejo's: hosts/gitea.md) */,
+            decides: bool /* its verdict counts toward the rules; false for reviews shown for information (Bitbucket Data Center's: hosts.md's table) */,
             stale: bool /* reviewed an older revision */, dismissed: bool, dismissed_by: string | null,
             dismiss_reason: string | null, created_at, updated_at,
             ai: null | ReviewAi /* roll's reviewer only, see "roll's reviewer" */,

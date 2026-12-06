@@ -45,6 +45,35 @@ struct Mock {
     base: Mutex<String>,
     replies: Mutex<HashMap<String, Vec<Reply>>>,
     seen: Mutex<Vec<Seen>>,
+    /// Pull request 4's reviews as the host keeps them, when a test lists them that way.
+    reviews: Mutex<Option<Reviews>>,
+}
+
+/// A change to the review rows, made by someone else while roll reads.
+type Change = Box<dyn Fn(&mut Vec<(u64, Value)>) + Send>;
+
+/// Pull request 4's reviews as Forgejo keeps them: rows by (`created_unix`, `id`), a page of them
+/// by offset at `limit`, counted in the same query (`FindReviews`, `CountReviews`). Other people's
+/// pending reviews aren't rows until they're submitted. Before the list's `n`-th request (from 0),
+/// `script`'s changes for `n` happen.
+struct Reviews {
+    rows: Vec<(u64, Value)>,
+    script: Vec<(usize, Change)>,
+    asked: usize,
+}
+
+impl Reviews {
+    fn answer(&mut self, page: usize, limit: usize) -> Response {
+        for (_, change) in self.script.iter().filter(|(n, _)| *n == self.asked) {
+            change(&mut self.rows);
+        }
+        self.asked += 1;
+        self.rows.sort_by_key(|(created, r)| (*created, r["id"].as_u64()));
+        let items: Vec<&Value> = self.rows.iter().map(|(_, r)| r).skip((page - 1) * limit).take(limit).collect();
+        let mut res = axum::Json(items).into_response();
+        res.headers_mut().insert("x-total-count", self.rows.len().to_string().parse().unwrap());
+        res
+    }
 }
 
 impl Mock {
@@ -77,6 +106,13 @@ async fn answer(axum::extract::State(m): axum::extract::State<Arc<Mock>>, method
         body: serde_json::from_slice(&body).unwrap_or(Value::Null),
     });
     let route = format!("{method} {}", uri.path());
+    if route == "GET /api/v1/repos/acme/app/pulls/4/reviews"
+        && let Some(list) = m.reviews.lock().unwrap().as_mut()
+    {
+        let q: HashMap<String, String> = uri.query().map(|q| url::form_urlencoded::parse(q.as_bytes()).into_owned().collect()).unwrap_or_default();
+        let n = |k: &str| q.get(k).and_then(|v| v.parse().ok()).unwrap_or(1);
+        return list.answer(n("page"), n("limit"));
+    }
     let reply = {
         let mut replies = m.replies.lock().unwrap();
         match replies.get_mut(&route) {
@@ -351,9 +387,10 @@ async fn reviews_are_the_hosts_reviews() {
     let at = Position { path: "src/a b.rs".into(), side: Side::New, line: 9, start_line: 9 };
     let thread = c.start_thread(&repo(), 4, "abc123", &at, &B::new().roll("why?")).await.unwrap();
     assert_eq!(c.reply(&repo(), 4, &thread, &B::new().roll("because")).await.unwrap(), "31");
-    assert!(c.set_verdict(&repo(), 4, "abc123", Verdict::RequestChanges, &B::new().roll("fix it")).await.unwrap(), "the review keeps the text");
-    // Taken back: the account's own deciding reviews are dismissed (the host has nothing else).
-    assert!(!c.set_verdict(&repo(), 4, "abc123", Verdict::Comment, &B::new().roll("")).await.unwrap());
+    let placed = c.set_verdict(&repo(), 4, "abc123", Verdict::RequestChanges, &B::new().roll("fix it"), &[]).await.unwrap();
+    assert_eq!((placed.kept_body, placed.review.as_deref()), (true, Some("31")), "the review keeps the text, and its id is answered");
+    // Taken back: the reviews roll's account was given are dismissed by id (the host has nothing else).
+    assert!(!c.set_verdict(&repo(), 4, "abc123", Verdict::Comment, &B::new().roll(""), &["31".into()]).await.unwrap().kept_body);
     // Each person's verdict now: a dismissal is read here (the host sends no webhook for it).
     let now: Vec<(String, Verdict)> = c.reviews(&repo(), 4).await.unwrap().into_iter().map(|d| (d.author.unwrap(), d.verdict)).collect();
     assert_eq!(now, [("ada".to_string(), Verdict::Approve), ("roll-bot".into(), Verdict::Approve), ("eve".into(), Verdict::Comment)]);
@@ -372,19 +409,23 @@ async fn reviews_are_the_hosts_reviews() {
 }
 
 /// A pull request with more reviews than roll reads (anyone who can read the repository can add
-/// them) is too many to read, never a partial read: taking roll's approval back fails rather than
-/// passing over it, and the verdicts read are unknown. An instance that doesn't say how many there
-/// are, or how many it serves a page, or a page that can't be read, is an incomplete read.
+/// them) is too many to read, never a partial read: the verdicts read are unknown. roll's own
+/// approval is taken back all the same, by the id its review was given. An instance that doesn't
+/// say how many there are, or how many it serves a page, or a page that can't be read, is an
+/// incomplete read.
 #[tokio::test]
 async fn a_review_read_past_the_cap_is_an_error() {
     let m = mock().await;
     m.on("GET /api/v1/settings/api", 200, json!({"max_response_items": 50}));
     m.on_with("GET /api/v1/repos/acme/app/pulls/4/reviews", 200, vec![("x-total-count", "5000".into())], b"[]".to_vec());
-    m.on("GET /api/v1/user", 200, json!({"id": 3, "login": "roll-bot"}));
+    m.on("POST /api/v1/repos/acme/app/pulls/4/reviews/31/dismissals", 200, json!({"id": 31}));
+    // A review deleted on the host since: nothing left to take back.
+    m.on("POST /api/v1/repos/acme/app/pulls/4/reviews/29/dismissals", 404, json!({"message": "not found"}));
     let c = client(&m);
     assert!(matches!(c.reviews(&repo(), 4).await, Err(ForgeError::TooMany(_))));
-    assert!(matches!(c.set_verdict(&repo(), 4, "abc123", Verdict::Comment, &B::new()).await, Err(ForgeError::TooMany(_))));
-    assert_eq!(m.seen().iter().filter(|s| s.path.ends_with("/reviews")).count(), 2, "one page each, then the count said no");
+    c.set_verdict(&repo(), 4, "abc123", Verdict::Comment, &B::new(), &["29".into(), "31".into()]).await.unwrap();
+    assert_eq!(m.seen().iter().filter(|s| s.path.ends_with("/reviews")).count(), 1, "the count said no, and the withdrawal never read the list");
+    assert_eq!(m.seen().iter().filter(|s| s.path.ends_with("/dismissals")).count(), 2);
     let m = mock().await;
     m.on("GET /api/v1/settings/api", 200, json!({"max_response_items": 50}));
     m.on("GET /api/v1/repos/acme/app/pulls/4/reviews", 200, json!([]));
@@ -402,66 +443,79 @@ fn review(id: u64, user: u64, state: &str) -> Value {
     json!({"id": id, "user": {"id": user, "login": if user == 3 { "roll-bot".to_string() } else { format!("u{user}") }}, "state": state, "dismissed": false})
 }
 
-/// The page size is the instance's (`[api] MAX_RESPONSE_ITEMS`, read from its settings), so roll's
-/// approval on a later page is found and taken back.
+/// The host with pull request 4's review `rows` ((`created_unix`, review)), `per` a page, and
+/// `script`'s changes made while roll reads (see [`Reviews`]).
+async fn listing(per: u32, rows: Vec<(u64, Value)>, script: Vec<(usize, Change)>) -> Arc<Mock> {
+    let m = mock().await;
+    m.on("GET /api/v1/settings/api", 200, json!({"max_response_items": per}));
+    *m.reviews.lock().unwrap() = Some(Reviews { rows, script, asked: 0 });
+    m
+}
+
+/// Each person's verdict in a read, by login.
+fn who(read: &[code_forge::ReviewDraft]) -> Vec<String> {
+    let mut all: Vec<String> = read.iter().map(|d| d.author.clone().unwrap_or_default()).collect();
+    all.sort();
+    all
+}
+
+/// The page size is the instance's (`[api] MAX_RESPONSE_ITEMS`, read from its settings): a read is
+/// the count, every page last first, the count again, twice.
 #[tokio::test]
 async fn reviews_are_paged_at_the_instances_page_size() {
-    let m = mock().await;
-    m.on("GET /api/v1/user", 200, json!({"id": 3, "login": "roll-bot"}));
-    m.on("GET /api/v1/settings/api", 200, json!({"max_response_items": 30}));
-    let route = "GET /api/v1/repos/acme/app/pulls/4/reviews";
-    let count = || vec![("x-total-count", "40".to_string())];
-    let page1: Vec<Value> = (1..=30).map(|i| review(i, 9, "COMMENT")).collect();
-    let mut page2: Vec<Value> = (31..=39).map(|i| review(i, 9, "COMMENT")).collect();
-    page2.push(review(40, 3, "APPROVED"));
-    // The count, pages newest first, the count again.
-    m.on_with(route, 200, count(), b"[]".to_vec());
-    m.on_with(route, 200, count(), serde_json::to_vec(&page2).unwrap());
-    m.on_with(route, 200, count(), serde_json::to_vec(&page1).unwrap());
-    m.on_with(route, 200, count(), b"[]".to_vec());
-    m.on("POST /api/v1/repos/acme/app/pulls/4/reviews/40/dismissals", 200, json!({"id": 40}));
-    assert!(!client(&m).set_verdict(&repo(), 4, "abc123", Verdict::Comment, &B::new()).await.unwrap());
+    let rows = (1..=40).map(|i| (i, review(i, 100 + i, "APPROVED"))).collect();
+    let m = listing(30, rows, vec![]).await;
+    assert_eq!(client(&m).reviews(&repo(), 4).await.unwrap().len(), 40);
     let pages: Vec<(Option<String>, Option<String>)> = m.seen().into_iter().filter(|s| s.path.ends_with("/reviews")).map(|s| (s.query.get("page").cloned(), s.query.get("limit").cloned())).collect();
     let q = |p: &str, l: &str| (Some(p.to_string()), Some(l.to_string()));
-    assert_eq!(pages, [q("1", "1"), q("2", "30"), q("1", "30"), q("1", "1")]);
-    assert_eq!(m.seen().iter().filter(|s| s.path.ends_with("/dismissals")).count(), 1, "roll's approval on page 2 dismissed");
+    let read = [q("1", "1"), q("2", "30"), q("1", "30"), q("1", "1")];
+    assert_eq!(pages, [read.clone(), read].concat());
 }
 
-/// Five reviews, two a page, read last page first. `script` is what each page answers during
-/// the read; then the list is quiet and a read gets all five.
-async fn read_while(script: [Vec<Value>; 3]) -> (code_forge::Result<Vec<code_forge::ReviewDraft>>, Vec<String>) {
-    let m = mock().await;
-    m.on("GET /api/v1/settings/api", 200, json!({"max_response_items": 2}));
-    let route = "GET /api/v1/repos/acme/app/pulls/4/reviews";
-    let five = || vec![("x-total-count", "5".to_string())];
-    let page = |items: &[Value]| serde_json::to_vec(&items).unwrap();
-    m.on_with(route, 200, five(), b"[]".to_vec());
-    for items in &script {
-        m.on_with(route, 200, five(), page(items));
-    }
-    let quiet: Vec<Value> = (1..=5).map(|i| review(i, 10 + i, "APPROVED")).collect();
-    m.on_with(route, 200, five(), b"[]".to_vec());
-    for p in [&quiet[4..], &quiet[2..4], &quiet[..2]] {
-        m.on_with(route, 200, five(), page(p));
-    }
-    m.on_with(route, 200, five(), b"[]".to_vec());
+/// Five approvals and a request for review (u16's), two a page; u16's own review is pending, so
+/// on Forgejo it isn't in the list yet. Changes from `script`; then the list is quiet.
+fn six() -> Vec<(u64, Value)> {
+    let mut rows: Vec<(u64, Value)> = (1..=5).map(|i| (i * 10, review(i, 10 + i, "APPROVED"))).collect();
+    rows.push((60, review(6, 16, "REQUEST_REVIEW")));
+    rows
+}
+
+/// u16 submits their pending review (created before the request for review, so it keeps its place
+/// third) after roll read the last page, and the same transaction deletes their request for
+/// review: the count stays six. u14's approval crossed into the page roll had already read, and
+/// one read alone would have taken five reviews and a deleted request for all of them; the second
+/// read differs, so the pair is refused. The next pair, on a quiet list, has all six.
+#[tokio::test]
+async fn a_review_submitted_mid_read_is_read_by_the_next_pair() {
+    let submit: Change = Box::new(|rows| {
+        rows.retain(|(_, r)| r["id"] != 6);
+        rows.push((25, review(9, 16, "APPROVED")));
+    });
+    let m = listing(2, six(), vec![(2, submit)]).await;
     let c = client(&m);
     let during = c.reviews(&repo(), 4).await;
-    let after = c.reviews(&repo(), 4).await.unwrap().into_iter().map(|d| d.author.unwrap_or_default()).collect();
-    (during, after)
+    assert!(matches!(&during, Err(ForgeError::Incomplete(e)) if e.contains("two reads in a row differ")), "{during:?}");
+    assert_eq!(who(&c.reviews(&repo(), 4).await.unwrap()), ["u11", "u12", "u13", "u14", "u15", "u16"]);
 }
 
-/// A review that appears below the read and is deleted before its page is read leaves the count
-/// as it was; but the page above was read shifted and the page below isn't, so one review is read
-/// twice, and the read is refused.
+/// u16's pending review is submitted first in the list and deleted again before its page is read,
+/// with a new request for review balancing the count: the rows above shifted right and back, so
+/// one is read twice, and the read is refused. The next pair, on a quiet list, succeeds.
 #[tokio::test]
-async fn a_review_added_then_deleted_mid_read_makes_the_read_incomplete() {
-    let r = |i| review(i, 10 + i, "APPROVED");
-    // Page 3 read first ([5]); then one appears first: page 2 is [2, 3]; then it's deleted: page
-    // 1 is [1, 2]. 4 is never read, 2 is read twice.
-    let (during, after) = read_while([vec![r(5)], vec![r(2), r(3)], vec![r(1), r(2)]]).await;
-    assert!(matches!(&during, Err(ForgeError::Incomplete(m)) if m.contains("read twice")), "{during:?}");
-    assert_eq!(after.len(), 5, "{after:?}");
+async fn a_review_submitted_then_deleted_mid_read_is_refused() {
+    let submit: Change = Box::new(|rows| {
+        rows.retain(|(_, r)| r["id"] != 6);
+        rows.push((5, review(9, 16, "APPROVED")));
+    });
+    let delete: Change = Box::new(|rows| {
+        rows.retain(|(_, r)| r["id"] != 9);
+        rows.push((70, review(7, 17, "REQUEST_REVIEW")));
+    });
+    let m = listing(2, six(), vec![(2, submit), (3, delete)]).await;
+    let c = client(&m);
+    let during = c.reviews(&repo(), 4).await;
+    assert!(matches!(&during, Err(ForgeError::Incomplete(e)) if e.contains("read twice")), "{during:?}");
+    assert_eq!(who(&c.reviews(&repo(), 4).await.unwrap()), ["u11", "u12", "u13", "u14", "u15"]);
 }
 
 #[tokio::test]
