@@ -1297,7 +1297,9 @@ impl Runner for PrintsFirst {
         log.write(b"late misused-secret-1\n");
         log.mask(&["misused-secret-1".to_string()]);
         log.write(b"later misused-secret-1\n");
-        Ok(Check { status: CheckStatus::Success, summary: Some("ok".into()), ..check.clone() }.into())
+        // A refused log still has the values that came after: an error it masks masks them.
+        let said = log.mask_text("ok, said misused-secret-1");
+        Ok(Check { status: CheckStatus::Success, summary: Some(said), ..check.clone() }.into())
     }
 }
 
@@ -1312,5 +1314,6 @@ async fn output_before_the_values_is_never_stored() {
     let n = run["number"].as_i64().unwrap();
     let (_, log) = api(&a.code, "GET", &format!("/v1/code/repos/acme/web/ci/runs/{n}/log")).await;
     assert!(!log["text"].as_str().unwrap().contains("misused-secret"), "{log}");
+    assert_eq!(run["summary"], "ok, said ***", "{run}");
     assert_eq!((run["log"]["incomplete"].as_bool(), a.code.stored_log_bytes(&a.repo.id, n).await), (Some(true), 0), "{run}");
 }

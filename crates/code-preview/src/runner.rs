@@ -252,6 +252,10 @@ impl Runner for CheckRunner {
             env.push(("ROLL_CHANGE".into(), c.id.clone()));
             env.push(("ROLL_CHANGESET".into(), c.head.clone()));
         }
+        // Values roll can't mask (too many, too long) mean the job doesn't run: never unmasked.
+        if let Some(why) = code_control::ci::logs::too_many_to_mask(&masks) {
+            return Ok(couldnt_run(&check.name, Cause::Spec, Some(About::Secrets), why, now()));
+        }
         // The whole output goes to the run's log, masked there as the summary is here.
         log.mask(&masks);
         let billing = self.rates.map(|r| r.billing(spec.cpus, spec.memory_mb));

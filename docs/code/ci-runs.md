@@ -115,12 +115,21 @@ leave nothing of either. A stream holds back its last raw bytes (the longest pat
 and further back to the start of a span that reaches into them, until more output or the end
 settles it: what's kept is byte for byte what masking the whole output at once gives, however it
 was split into writes, flushes or chunks (`Masker::push` states why). A job printing values that
-overlap without end is held back until it stops or reaches the log's cap. Masking happens on the log's writer task, never under the
+overlap without end is held back until it stops or reaches the log's cap: what's held is the
+span's start, not its bytes, and each piece of output is scanned once with the look-back before
+it, so a run's masking work is linear in what it wrote, whatever its values (`Scan`). Masking happens on the log's writer task, never under the
 lock the runner's output reader takes. An error from the runner is masked too.
 
 The values are the ones roll secrets resolved for the check's environment (`SecretEnv::for_repo`
 answers resolved values: references, links and derived credentials as the job gets them), the
 same values the job's environment holds.
+
+Limits: a check's environment may hold at most 500 values to mask, none longer than 16 KiB, 64 KiB
+in all (`MAX_VALUES`, `MAX_VALUE_BYTES`, `MAX_VALUES_BYTES`). They bound the masker's automaton
+(its patterns are about twelve times the values' bytes) and its look-back (the longest pattern).
+Past any of them the runner refuses the run before the job starts, as its spec's failure about
+its secrets (`too_many_to_mask`): it never runs unmasked. Anything else masked with such values
+(a summary, an error) is withheld whole.
 
 What it doesn't cover:
 

@@ -7,10 +7,12 @@
 //!   so a byte offset names its chunk without an index. They sit under the repo's prefix, which
 //!   code-store removes with the repo.
 //! - **Masking.** Every byte goes through one [`Masker`] before it's kept, shown or sent: the
-//!   check's secret values, line by line (trimmed), and their base64 and percent-encoded forms,
-//!   matched leftmost-longest in one pass. The stream holds back its last raw bytes (the longest
-//!   pattern but one) until more output, or the end, says where the next match starts, so what's
-//!   kept is byte for byte what masking the whole output at once would give.
+//!   check's secret values, line by line (trimmed), and their base64 and percent-encoded forms;
+//!   every match is found, overlapping ones too, and overlapping matches are masked as one span.
+//!   The stream holds back its last raw bytes (the longest pattern but one, and back to the start
+//!   of a span reaching into them) until more output, or the end, settles them, so what's kept is
+//!   byte for byte what masking the whole output at once would give; each piece is scanned once,
+//!   with the look-back before it, and what's held is bounded ([`Scan`]).
 //! - **The cap** applies to masked output: a value straddling it was masked before the cut, so
 //!   no part of it is kept.
 //! - **Durable bytes.** A reader is given only bytes already in object storage
@@ -84,19 +86,53 @@ fn base64_forms(value: &[u8]) -> Vec<Vec<u8>> {
     out
 }
 
+/// The most values a check's environment may hold, the longest one, and all of them together,
+/// for roll to mask its output: past any of them the run is refused as its spec's
+/// ([`too_many_to_mask`], checked by the runner before the job starts), never run unmasked. They
+/// bound the automaton (its patterns are about twelve times the values' bytes: each line, the
+/// percent-encoded form and six base64 forms) and the stream's look-back (the longest pattern).
+pub const MAX_VALUES: usize = 500;
+pub const MAX_VALUE_BYTES: usize = 16 << 10;
+pub const MAX_VALUES_BYTES: usize = 64 << 10;
+
+/// What a log or a text holds instead, when its values are past the limits and nothing could
+/// be masked.
+const WITHHELD: &[u8] = b"[roll: withheld: the check's secret values are more or longer than roll can mask]";
+
+/// Why roll can't mask these values, when it can't.
+pub fn too_many_to_mask(values: &[String]) -> Option<String> {
+    if values.len() > MAX_VALUES {
+        return Some(format!("its secrets environment has {} values: roll masks at most {MAX_VALUES} in a check's output", values.len()));
+    }
+    if values.iter().any(|v| v.len() > MAX_VALUE_BYTES) {
+        return Some(format!("a value in its secrets environment is longer than {} KiB: roll masks values up to that in a check's output", MAX_VALUE_BYTES >> 10));
+    }
+    let total: usize = values.iter().map(String::len).sum();
+    if total > MAX_VALUES_BYTES {
+        return Some(format!("its secrets environment's values add up to more than {} KiB: roll masks up to that in a check's output", MAX_VALUES_BYTES >> 10));
+    }
+    None
+}
+
 /// A check's secret values as patterns. Every match is found, overlapping ones too, and
 /// overlapping matches are masked as one span: `abcdefgh` and `efghijklmn` in `abcdefghijklmn`
 /// leave nothing of either.
 pub struct Matcher {
-    ac: AhoCorasick,
+    /// `None`: the values are past the limits, and everything is withheld.
+    ac: Option<AhoCorasick>,
     patterns: Vec<Vec<u8>>,
     /// The longest pattern's length.
     max: usize,
 }
 
 impl Matcher {
-    /// `None` when no value is long enough to mask.
+    /// `None` when no value is long enough to mask. Values past the limits give a matcher that
+    /// withholds everything.
     pub fn new(values: &[String]) -> Option<Arc<Matcher>> {
+        let withhold = || Some(Arc::new(Matcher { ac: None, patterns: Vec::new(), max: 1 }));
+        if too_many_to_mask(values).is_some() {
+            return withhold();
+        }
         let mut patterns: Vec<Vec<u8>> = Vec::new();
         for v in values {
             // Each line as it'd be printed trimmed: a trailing space or `\r` in the stored value
@@ -117,35 +153,17 @@ impl Matcher {
         if patterns.is_empty() {
             return None;
         }
-        let ac = AhoCorasick::builder().match_kind(MatchKind::Standard).build(&patterns).ok()?;
-        let max = patterns.iter().map(Vec::len).max().unwrap_or(0);
-        Some(Arc::new(Matcher { ac, patterns, max }))
+        let Ok(ac) = AhoCorasick::builder().match_kind(MatchKind::Standard).build(&patterns) else { return withhold() };
+        let max = patterns.iter().map(Vec::len).max().unwrap_or(1);
+        Some(Arc::new(Matcher { ac: Some(ac), patterns, max }))
     }
 
-    /// The spans of `data` to mask, in order: every match, overlapping ones merged.
-    fn spans(&self, data: &[u8]) -> Vec<(usize, usize)> {
-        let mut found: Vec<(usize, usize)> = self.ac.find_overlapping_iter(data).map(|m| (m.start(), m.end())).collect();
-        found.sort_unstable();
-        let mut out: Vec<(usize, usize)> = Vec::with_capacity(found.len());
-        for (s, e) in found {
-            match out.last_mut() {
-                Some(last) if s < last.1 => last.1 = last.1.max(e),
-                _ => out.push((s, e)),
-            }
-        }
-        out
-    }
-
-    /// `data` with every span replaced.
+    /// `data` with every span replaced: the stream's own rule, in one piece.
     pub fn mask_all(&self, data: &[u8]) -> Vec<u8> {
+        let mut scan = Scan::default();
         let mut out = Vec::with_capacity(data.len());
-        let mut at = 0;
-        for (s, e) in self.spans(data) {
-            out.extend_from_slice(&data[at..s]);
-            out.extend_from_slice(MASK);
-            at = e;
-        }
-        out.extend_from_slice(&data[at..]);
+        scan.push(self, data, &mut out);
+        scan.finish(self, &mut out);
         out
     }
 
@@ -156,64 +174,161 @@ impl Matcher {
     }
 }
 
+/// A stream's masking state, between pieces. Positions are the stream's raw byte offsets.
+///
+/// Matches come from the automaton in ascending order of their end, so spans are merged as they
+/// come on a stack of open spans: a match pops every open span it overlaps (one starting before
+/// its end) and is pushed as their union. A span no later match can reach is given out at once:
+/// a later match ends at or after this one, so it starts at `end − max` or after. So the open
+/// spans all end within the last `max` bytes: at most `max` of them, one of which may reach far
+/// back (a chain of overlapping values), and nothing else is held. Each piece scans only its own
+/// bytes plus the `max − 1` before them, keeping only the matches that end in the new bytes (the
+/// others were seen): a run's work is linear in what it wrote.
+#[derive(Default)]
+struct Scan {
+    /// Raw bytes taken.
+    pos: u64,
+    /// Raw bytes accounted for in what was given out.
+    given: u64,
+    /// The last (longest − 1) raw bytes: a match ending in the next piece starts in them.
+    window: Vec<u8>,
+    /// Spans not given out yet, disjoint, in order.
+    open: Vec<(u64, u64)>,
+    /// Bytes scanned, and the most spans open at once (tests check they stay bounded).
+    #[cfg(test)]
+    scanned: u64,
+    #[cfg(test)]
+    peak: usize,
+}
+
+impl Scan {
+    /// Give out the first `n` open spans, and the raw bytes before each.
+    fn give(&mut self, n: usize, scan: &[u8], from: u64, out: &mut Vec<u8>) {
+        for (s, e) in self.open.drain(..n) {
+            if s > self.given {
+                out.extend_from_slice(&scan[(self.given - from) as usize..(s - from) as usize]);
+            }
+            out.extend_from_slice(MASK);
+            self.given = e;
+        }
+    }
+
+    /// Take the next piece and give out what's settled.
+    ///
+    /// Why it's exact: with `safe` = what's here less the last (longest − 1) bytes, a match not
+    /// yet seen ends after what's here, so it starts at `safe` or after. A span ending at `safe`
+    /// or before can't grow, and a byte before `safe` in no span never will be in one. Output goes
+    /// up to `safe`, or back to the start of the one open span that crosses it. What's given out
+    /// is what masking the whole output at once gives.
+    fn push(&mut self, m: &Matcher, data: &[u8], out: &mut Vec<u8>) {
+        if data.is_empty() {
+            return;
+        }
+        let Some(ac) = &m.ac else {
+            self.pos += data.len() as u64;
+            return;
+        };
+        let hold = m.max - 1;
+        let from = self.pos - self.window.len() as u64;
+        let seen = self.pos;
+        let mut scan = std::mem::take(&mut self.window);
+        scan.extend_from_slice(data);
+        self.pos += data.len() as u64;
+        #[cfg(test)]
+        {
+            self.scanned += scan.len() as u64;
+        }
+        for hit in ac.find_overlapping_iter(&scan) {
+            let (s, e) = (from + hit.start() as u64, from + hit.end() as u64);
+            if e <= seen {
+                continue;
+            }
+            let mut start = s;
+            while let Some(&(ts, te)) = self.open.last() {
+                if s >= te {
+                    break;
+                }
+                start = start.min(ts);
+                self.open.pop();
+            }
+            let reach = e.saturating_sub(m.max as u64);
+            let done = self.open.iter().take_while(|(_, te)| *te <= reach).count();
+            self.give(done, &scan, from, out);
+            self.open.push((start, e));
+            #[cfg(test)]
+            {
+                self.peak = self.peak.max(self.open.len());
+            }
+        }
+        let safe = self.pos.saturating_sub(hold as u64);
+        let done = self.open.iter().take_while(|(_, te)| *te <= safe).count();
+        self.give(done, &scan, from, out);
+        let upto = match self.open.first() {
+            Some(&(s, _)) if s < safe => s,
+            _ => safe,
+        };
+        if upto > self.given {
+            out.extend_from_slice(&scan[(self.given - from) as usize..(upto - from) as usize]);
+            self.given = upto;
+        }
+        self.window = scan[scan.len().saturating_sub(hold)..].to_vec();
+    }
+
+    /// The end of the stream: everything left, settled.
+    fn finish(&mut self, m: &Matcher, out: &mut Vec<u8>) {
+        if m.ac.is_none() {
+            if self.pos > 0 {
+                out.extend_from_slice(WITHHELD);
+            }
+            return;
+        }
+        let from = self.pos - self.window.len() as u64;
+        let window = std::mem::take(&mut self.window);
+        let n = self.open.len();
+        self.give(n, &window, from, out);
+        if self.pos > self.given {
+            out.extend_from_slice(&window[(self.given - from) as usize..]);
+            self.given = self.pos;
+        }
+    }
+}
+
 /// A stream masked piece by piece, exactly as [`Matcher::mask_all`] would mask it whole.
 #[derive(Default)]
 pub struct Masker {
     m: Option<Arc<Matcher>>,
-    /// Raw bytes not given out yet: a match may start in them that the next piece ends.
-    carry: Vec<u8>,
+    scan: Scan,
 }
 
 impl Masker {
     pub fn new(values: &[String]) -> Masker {
-        Masker { m: Matcher::new(values), carry: Vec::new() }
+        Masker::of(Matcher::new(values))
     }
 
     fn of(m: Option<Arc<Matcher>>) -> Masker {
-        Masker { m, carry: Vec::new() }
+        Masker { m, scan: Scan::default() }
     }
 
-    /// The next piece: what can be given out masked now, exactly as the whole text would be.
-    ///
-    /// Why it's exact: the carry starts where no match crosses (below). With `safe` = what's here
-    /// less the last (longest − 1) bytes, every match starting before `safe` ends within what's
-    /// here, so it's found. Output goes up to `safe`, or back to the start of the one span that
-    /// crosses it. Every match overlapping a span given out starts before that span's end, so
-    /// before `safe`: it's found, and the span is the whole text's. A byte given out unmasked has
-    /// no match over it, for one would start before `safe` and be found. And no match crosses the
-    /// new cut: one would start before `safe`, be found, and belong to a span the cut is inside,
-    /// which the cut was moved back from. The rest waits for the next piece.
+    /// The next piece: what can be given out masked now ([`Scan::push`] says why it's exact).
+    /// A piece with nothing in it does nothing.
     pub fn push(&mut self, data: &[u8]) -> Vec<u8> {
         let Some(m) = &self.m else { return data.to_vec() };
-        self.carry.extend_from_slice(data);
-        let buf = std::mem::take(&mut self.carry);
-        let safe = buf.len().saturating_sub(m.max - 1);
-        let spans = m.spans(&buf);
-        let upto = spans.iter().find(|(s, e)| *s < safe && *e > safe).map_or(safe, |(s, _)| *s);
-        let mut out = Vec::with_capacity(buf.len());
-        let mut at = 0;
-        for &(s, e) in spans.iter().take_while(|(_, e)| *e <= upto) {
-            out.extend_from_slice(&buf[at..s]);
-            out.extend_from_slice(MASK);
-            at = e;
-        }
-        out.extend_from_slice(&buf[at..upto]);
-        self.carry = buf[upto..].to_vec();
+        let mut out = Vec::with_capacity(data.len());
+        self.scan.push(m, data, &mut out);
         out
     }
 
     /// The end of the stream: whatever was held back, masked.
     pub fn finish(&mut self) -> Vec<u8> {
-        let rest = std::mem::take(&mut self.carry);
-        match &self.m {
-            Some(m) => m.mask_all(&rest),
-            None => rest,
-        }
+        let Some(m) = &self.m else { return Vec::new() };
+        let mut out = Vec::new();
+        self.scan.finish(m, &mut out);
+        out
     }
 
     /// The stream was cut: what was held back goes unseen (it may begin a value).
     fn discard(&mut self) {
-        self.carry.clear();
+        self.scan = Scan::default();
     }
 }
 
@@ -393,6 +508,9 @@ impl RunLog {
         let mut arm = self.0.arm.lock();
         *arm = match std::mem::replace(&mut *arm, Arm::Unarmed) {
             Arm::Unarmed => Arm::Armed(Matcher::new(values)),
+            // Refused for output that came first: nothing more is taken, but the values are kept,
+            // so an error masked later (`mask_text`) still masks them.
+            Arm::Refused(None) => Arm::Refused(Matcher::new(values)),
             Arm::Armed(m) | Arm::Refused(m) => {
                 tracing::error!(repo = %self.0.repo, run = self.0.number, "a run's secret values were given twice: the rest of its log is refused");
                 self.0.progress.send_modify(|p| p.incomplete = true);
@@ -724,6 +842,48 @@ mod tests {
             }
             assert!(streamed(long.as_bytes(), &cuts) == want);
         }
+    }
+
+    /// Values that chain without end (`a`×6 to `a`×55) over output of nothing but `a`, in small
+    /// pieces: each byte is scanned a bounded number of times, the open spans stay few, and
+    /// nothing is given out until the chain ends.
+    #[test]
+    fn chained_overlaps_cost_work_linear_in_the_output() {
+        let values: Vec<String> = (6..=55).map(|n| "a".repeat(n)).collect();
+        let m = Matcher::new(&values).unwrap();
+        let mut s = Masker::of(Some(m.clone()));
+        let (piece, pieces) = (64usize, 4096usize);
+        let mut out = Vec::new();
+        for _ in 0..pieces {
+            out.extend(s.push(&[b'a'; 64]));
+        }
+        out.extend(s.finish());
+        let n = (piece * pieces) as u64;
+        // Each piece scans itself and the look-back before it (the longest pattern but one).
+        assert!(s.scan.scanned <= n + pieces as u64 * (m.max as u64 - 1), "scanned {} for {n}", s.scan.scanned);
+        assert!(s.scan.peak <= m.max + 1, "{} spans open at once", s.scan.peak);
+        assert!(s.scan.window.is_empty() && s.scan.open.is_empty());
+        assert_eq!(out, b"***", "one span, given out at the end");
+        assert!(s.push(b"").is_empty(), "a piece with nothing in it does nothing");
+    }
+
+    /// Values past what roll masks: the runner refuses the run; anything masked with them is
+    /// withheld whole, never shown.
+    #[test]
+    fn values_past_the_limits_withhold_everything() {
+        let many: Vec<String> = (0..=MAX_VALUES).map(|i| format!("value-{i:06}")).collect();
+        let long = vec!["x".repeat(MAX_VALUE_BYTES + 1)];
+        let big: Vec<String> = (0..5).map(|i| format!("{i}{}", "y".repeat(MAX_VALUE_BYTES - 10))).collect();
+        for values in [&many, &long, &big] {
+            assert!(too_many_to_mask(values).is_some());
+            let text = format!("printed {}", values[0]);
+            assert_eq!(mask(&text, values).as_bytes(), WITHHELD);
+            let mut s = Masker::new(values);
+            let mut out = s.push(text.as_bytes());
+            out.extend(s.finish());
+            assert_eq!(out, WITHHELD);
+        }
+        assert!(too_many_to_mask(&["ok-value-1".to_string()]).is_none());
     }
 
     #[test]
