@@ -16,6 +16,7 @@ export const ISSUE_TITLE: Record<Finding["issue"], string> = {
   sink_failing: "Audit streams failing",
   expired: "Expired",
   rotation_failing: "Rotation failing",
+  link_lapsed: "Links whose writer lost the resource",
   revoke_failing: "Not revoked yet",
   missing: "Missing",
   exposed: "Exposed",

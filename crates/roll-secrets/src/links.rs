@@ -207,6 +207,12 @@ pub trait LinkProvider: Send + Sync {
         let _ = (r#ref, handle);
         Ok(())
     }
+    /// As [`LinkProvider::revoke`], saying whether the credential had ended already with what it
+    /// lived on (`Ok(true)`: a Postgres role whose project or branch was deleted), so the lease
+    /// ends and says so rather than being retried for good. Whatever `revoke` says by default.
+    fn revoke_or_gone(&self, r#ref: &str, handle: &Json) -> Result<bool> {
+        self.revoke(r#ref, handle).map(|()| false)
+    }
     /// Whether revoking ends `link`'s credential at the product. `false`: it works until its own
     /// expiry (a bound Kubernetes token for an existing service account), and revoking only ends
     /// the lease, as its audit row says.
@@ -282,6 +288,33 @@ pub trait LinkProvider: Send + Sync {
     fn link_needs(&self, link: &Link, env: &str) -> Result<Option<LinkNeeds>> {
         let _ = (link, env);
         Ok(None)
+    }
+    /// What `link` hands out of a resource another of roll's products owns (a Postgres project's
+    /// owner URL, a bucket's admin key), as roll-access names that resource: linking it asks the
+    /// writer these actions on it (their grant, as the product's own request would be decided),
+    /// and whoever wrote the link again, as they are now, at every live read, dynamic issue and
+    /// managed rotation (`Secrets::linker_reaches`). Being on the project's canvas proves nothing
+    /// about who may read a resource's credentials. `None`: the resource is roll secrets' own
+    /// registration (its maker is asked instead, [`LinkProvider::maker`]).
+    fn link_asks(&self, link: &Link) -> Option<ResourceAsks> {
+        let _ = link;
+        None
+    }
+}
+
+/// What [`LinkProvider::link_asks`] answers: `actions` on `product`'s resource of `kind` (as
+/// roll-access's rules name them: `postgres` and `postgres-project`), by the link's ref.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResourceAsks {
+    pub product: &'static str,
+    pub kind: &'static str,
+    pub actions: Vec<roll_auth::scope::Action>,
+}
+
+impl ResourceAsks {
+    /// The actions, as a person reads them (`reveal and admin`).
+    pub fn says(&self) -> String {
+        self.actions.iter().map(|a| a.as_str()).collect::<Vec<_>>().join(" and ")
     }
 }
 

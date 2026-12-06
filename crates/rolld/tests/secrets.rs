@@ -1119,6 +1119,43 @@ async fn a_search_cluster_links_only_while_its_owner_is_in_its_home_project() {
     assert!(!status.is_success() && !body.contains(&url), "an apps link: {status} {body}");
 }
 
+/// Linking a canvas resource asks the writer's grant about the resource itself, as roll-access
+/// decides it for the product: an admin of development alone can't take production's database
+/// into development. A token that also reveals it may, and its link reads only while that token
+/// does: revoked, the link resolves to nothing (never as the operator) and health says why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn linking_a_resource_asks_the_writer_about_it_and_their_link_lapses_with_them() {
+    let r = Rolld::start("redis", false).await;
+    let p = Project::new(&r).await;
+    let db = r.post("/v1/redis/databases", json!({ "name": "cache-prod" })).await;
+    let id = db["id"].as_str().unwrap().to_string();
+    let url = db["redis_url"].as_str().unwrap().to_string();
+    r.call(reqwest::Method::PUT, &format!("/v1/workspace/projects/{}/resources/redis/{id}", p.id), Some(json!({ "x": 0, "y": 0 }))).await;
+    let dev_admin = json!({ "product": "secrets", "resources": [{ "project": p.id }], "environments": ["development"], "actions": { "read": "allow", "write": "allow", "reveal": "allow", "admin": "allow" } });
+    let link = |key: &str| json!({ "ops": [{ "op": "set", "key": key, "link": { "kind": "redis", "ref": id, "field": "url", "mode": "live" } }] });
+    let changes = format!("{}/v1/secrets/projects/{}/environments/development/changes", r.api, p.id);
+    let token = |rules: Value| async move { r.post("/v1/access/tokens", json!({ "name": "linker", "rules": rules })).await };
+
+    let only_secrets = token(json!([dev_admin])).await["token"].as_str().unwrap().to_string();
+    let a = r.http.post(&changes).bearer_auth(&only_secrets).json(&link("REDIS_URL")).send().await.unwrap();
+    let (status, body) = (a.status().as_u16(), a.text().await.unwrap());
+    assert!(status == 403 && body.contains("reveal on it in redis") && !body.contains(&url), "{status} {body}");
+
+    let made = token(json!([dev_admin, { "product": "redis", "resources": "*", "actions": { "read": "allow", "reveal": "allow" } }])).await;
+    let (with_redis, grant) = (made["token"].as_str().unwrap().to_string(), made["grant"]["id"].as_str().unwrap().to_string());
+    let a = r.http.post(&changes).bearer_auth(&with_redis).json(&link("REDIS_URL")).send().await.unwrap();
+    assert!(a.status().is_success(), "{}", a.text().await.unwrap());
+    let values = format!("/v1/secrets/projects/{}/environments/development/values?path=/", p.id);
+    assert_eq!(r.get(&values).await["values"]["REDIS_URL"].as_str(), Some(url.as_str()));
+
+    r.call(reqwest::Method::DELETE, &format!("/v1/access/tokens/{grant}"), None).await;
+    let v = r.get(&values).await;
+    let problem = v["problems"].as_array().into_iter().flatten().find(|p| p["key"] == "REDIS_URL").map(|p| p["problem"].to_string()).unwrap_or_default();
+    assert!(v["values"]["REDIS_URL"].as_str() == Some("") && problem.contains("may no longer reach") && !v.to_string().contains(&url), "{v}");
+    let health = r.get(&format!("/v1/secrets/projects/{}/health", p.id)).await;
+    assert!(health.as_array().unwrap().iter().any(|f| f["issue"] == "link_lapsed" && f["key"] == "REDIS_URL" && f["environment"] == "development"), "{health}");
+}
+
 /// A link by name (as the provider once took them) is kept by id at the next start (the control),
 /// but only for a cluster the project trusts that existed when the link was written: once the name is freed, a project developer's own cluster that takes it (on the
 /// canvas, not at home there) isn't trusted, and a cluster at home there that was made, or

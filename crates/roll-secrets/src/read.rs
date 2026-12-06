@@ -2324,6 +2324,12 @@ type IssuedDynamic = (BTreeMap<String, Value>, Json, Link, (String, String), Str
 
 /// Resolves values: decrypts, reads live links, issues dynamic ones (once per credential), and
 /// follows references with cycle detection.
+/// Why a link whose writer may no longer do what it hands out reads and issues nothing
+/// ([`Secrets::linker_reaches`]).
+pub(crate) fn lapsed(by: &str, l: &Link) -> String {
+    format!("{} {}: {by} linked it and may no longer reach what it hands out there: someone who may links it again", l.kind, l.r#ref)
+}
+
 pub(crate) struct Resolver<'a> {
     s: &'a Secrets,
     project: &'a str,
@@ -2369,6 +2375,9 @@ pub(crate) struct Resolver<'a> {
     /// The rows read (`(id, project)`), referenced ones too: noted on them at `finish`
     /// ([`Secrets::note_read`]).
     read: Vec<(String, String)>,
+    /// Whether each link's writer may still do what it hands out of another product's resource
+    /// ([`Secrets::linker_reaches`]), by (writer, link): asked once per resolve.
+    linkers: HashMap<(String, String), bool>,
 }
 
 /// How a read answers keys bound to hosts.
@@ -2390,7 +2399,7 @@ impl<'a> Resolver<'a> {
         // resolve, one key's reveal).
         let no_dynamic = caller.grants.untrusted();
         let branches = s.db.read(|c| envs::by_slug(c, project, slug))?.branches;
-        Ok(Resolver { s, project, dek, caller, resolve, consumer: consumer.into(), envs: HashMap::new(), views: HashMap::new(), done: HashMap::new(), stack: vec![], tainted: Default::default(), members: None, issued: BTreeMap::new(), capped: BTreeMap::new(), no_dynamic, deks: HashMap::new(), branches, withhold_bound: false, through_bound: HashMap::new(), by_key: false, keyed: HashMap::new(), opted_in: false, read: Vec::new() })
+        Ok(Resolver { s, project, dek, caller, resolve, consumer: consumer.into(), envs: HashMap::new(), views: HashMap::new(), done: HashMap::new(), stack: vec![], tainted: Default::default(), members: None, issued: BTreeMap::new(), capped: BTreeMap::new(), no_dynamic, deks: HashMap::new(), branches, withhold_bound: false, through_bound: HashMap::new(), by_key: false, keyed: HashMap::new(), opted_in: false, read: Vec::new(), linkers: HashMap::new() })
     }
 
     /// `e`'s link, when it names a resource the read environment branched.
@@ -2506,6 +2515,23 @@ impl<'a> Resolver<'a> {
             }
             if !self.members.as_ref().is_some_and(|m| m.contains(&(l.kind.clone(), l.r#ref.clone()))) {
                 return Err(format!("{} {} isn't in this project any more", l.kind, l.r#ref));
+            }
+        }
+        // A link that hands out another product's resource (a database's owner URL, a bucket's
+        // key) reads or issues only while whoever wrote it may still do that on the resource, as
+        // they are now: never as the operator for someone who's left or been narrowed.
+        if let Some(l) = e.row.link.as_ref().filter(|l| l.mode != Mode::Managed) {
+            let memo = (e.row.linked_by.clone(), json(l));
+            let ok = match self.linkers.get(&memo) {
+                Some(ok) => *ok,
+                None => {
+                    let ok = self.s.linker_reaches(&e.row.linked_by, l).map_err(|err| err.to_string())?;
+                    self.linkers.insert(memo, ok);
+                    ok
+                }
+            };
+            if !ok {
+                return Err(lapsed(&e.row.linked_by, l));
             }
         }
         match &e.row.link {

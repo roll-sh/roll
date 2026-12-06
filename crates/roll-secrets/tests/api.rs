@@ -7472,6 +7472,13 @@ async fn an_iam_users_access_keys_take_turns() {
     assert_eq!(keys(), ["AKIA2"]);
     api.ok(Method::POST, "/environments/production/secrets/AWS_ACCESS_KEY_ID/rotate", None).await;
     assert_eq!(key().await, "AKIA3");
+    // Another folder linking the same user shares this key rather than taking the free slot
+    // (which would leave neither able to rotate), and another environment is refused.
+    let slots = keys().len();
+    api.ok(Method::POST, "/environments/production/changes", Some(json!({ "path": "/services/b", "ops": [{ "op": "set", "key": "AWS_ACCESS_KEY_ID", "link": link("access_key_id") }] }))).await;
+    assert_eq!((api.values("production", "/services/b").await["values"]["AWS_ACCESS_KEY_ID"].as_str(), keys().len()), (Some("AKIA3"), slots));
+    let (s, e) = api.call(Method::POST, "/environments/staging/changes", Some(json!({ "ops": [{ "op": "set", "key": "AWS_ACCESS_KEY_ID", "link": link("access_key_id") }] }))).await;
+    assert!(s == StatusCode::CONFLICT && e.to_string().contains("one environment per resource"), "{s} {e}");
     // What's in use stays.
     assert_eq!(api.call(Method::DELETE, &format!("/aws-roles/{}", role["id"].as_str().unwrap()), None).await.0, StatusCode::CONFLICT);
     assert_eq!(api.call(Method::DELETE, &format!("/aws-users/{}", user["id"].as_str().unwrap()), None).await.0, StatusCode::CONFLICT);
@@ -9909,6 +9916,37 @@ async fn a_removed_members_token_sync_and_identity_stop() {
     assert_eq!(api.sync.pushes.lock().unwrap().len(), pushed, "his sync stopped");
     let (s, e) = api.call(Method::POST, "/v1/secrets/login", Some(login)).await;
     assert!(!s.is_success(), "his identity's logins are refused: {s} {e}");
+}
+
+/// A member demoted but still in the project: the dynamic credentials issued to them where their
+/// new role no longer reveals end at once (audited); the one it still allows keeps working.
+#[tokio::test]
+async fn a_demotion_revokes_the_dynamic_credentials_the_new_role_no_longer_reveals() {
+    let api = Api::new().await;
+    let p = api.project.clone();
+    api.ok(Method::PUT, &format!("/v1/workspace/projects/{p}/resources/bucket/assets"), Some(json!({ "x": 0, "y": 0 }))).await;
+    for env in ["production", "development"] {
+        api.ok(Method::PUT, &format!("/environments/{env}/secrets/TEMP_KEY"), Some(json!({ "link": { "kind": "bucket", "ref": "assets", "field": "access_key_id", "mode": "dynamic" } }))).await;
+    }
+    let (s, inv) = api.call(Method::POST, &format!("/v1/workspace/projects/{p}/invites"), Some(json!({ "email": "bob@example.com", "role": "admin" }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{inv}");
+    let token = inv["url"].as_str().unwrap().split("token=").nth(1).unwrap().to_string();
+    assert_eq!(api.signed_in("bob", false, Method::POST, &format!("/v1/workspace/invites/{token}/accept"), None).await.0, StatusCode::OK);
+    let mut issued = vec![];
+    for env in ["production", "development"] {
+        let (s, v) = api.signed_in("bob", false, Method::POST, &format!("/v1/secrets/projects/{p}/environments/{env}/resolve"), Some(json!({ "consumer": "app:web" }))).await;
+        assert!(s.is_success() && v["leases"].as_array().is_some_and(|l| l.len() == 1), "{s} {v}");
+        issued.push(v["leases"][0].as_str().unwrap().to_string());
+    }
+    let live = api.fake.live_keys.lock().unwrap().len();
+
+    assert_eq!(api.call(Method::PATCH, &format!("/v1/workspace/projects/{p}/members/usr_bob"), Some(json!({ "role": "developer" }))).await.0, StatusCode::OK);
+    let leases = api.ok(Method::GET, "/leases", None).await;
+    let ended = |id: &str| leases.as_array().unwrap().iter().find(|l| l["id"] == id).is_some_and(|l| !l["revoked_at"].is_null());
+    assert!(ended(&issued[0]) && !ended(&issued[1]), "production's ended, development's didn't: {leases}");
+    assert_eq!(api.fake.live_keys.lock().unwrap().len(), live - 1);
+    let audit = api.ok(Method::GET, "/audit?action=lease.revoke", None).await;
+    assert!(audit.to_string().contains("usr_bob may no longer reveal production"), "{audit}");
 }
 
 /// docs/members-v1-1.md, "When a group loses a role": bob is an admin only through a group. What he
