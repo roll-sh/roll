@@ -978,11 +978,12 @@ async fn reviews_go_both_ways_and_only_writers_approvals_decide() {
     until("bo asked again", || async { deciding("bo", "request_changes").await }).await;
 }
 
-/// Reviews from Gitea and Forgejo are shown in roll but don't decide (their list can't yet be read
-/// whole with certainty): a writer's approval there doesn't meet `required_approvals`, and their
-/// request for changes doesn't block. The same verdicts from GitLab do both.
+/// Reviews from Gitea and Forgejo (their list can't yet be read whole with certainty) and from
+/// Bitbucket Data Center (two of its reviewers' behaviours are undocumented) are shown in roll but
+/// don't decide: a writer's approval there doesn't meet `required_approvals`, and their request for
+/// changes doesn't block. The same verdicts from GitLab do both.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn gitea_reviews_are_shown_but_dont_decide() {
+async fn informational_hosts_reviews_are_shown_but_dont_decide() {
     let Setup { a, repo_id, .. } = connected().await;
     let changes = a.ok("GET", "/v1/code/repos/acme/app/changes", None).await;
     let c5 = changes.as_array().unwrap().iter().find(|c| c["origin"]["number"] == 5).unwrap()["id"].as_str().unwrap().to_string();
@@ -1013,12 +1014,14 @@ async fn gitea_reviews_are_shown_but_dont_decide() {
             .unwrap();
     };
     assert!(blockers().await.contains(&"needs_approval".to_string()));
-    say("gitea", "lee", code_control::review::Verdict::Approve);
-    say("gitea", "bo", code_control::review::Verdict::RequestChanges);
-    let now = blockers().await;
-    assert!(now.contains(&"needs_approval".to_string()) && !now.contains(&"changes_requested".to_string()), "{now:?}");
-    let shown = a.ok("GET", &format!("/v1/code/changes/{c5}/reviews"), None).await;
-    assert!(shown.as_array().unwrap().iter().any(|r| r["source"] == "gitea" && r["verdict"] == "approve" && r["decides"] == false), "{shown}");
+    for source in ["gitea", "bitbucket-dc"] {
+        say(source, "lee", code_control::review::Verdict::Approve);
+        say(source, "bo", code_control::review::Verdict::RequestChanges);
+        let now = blockers().await;
+        assert!(now.contains(&"needs_approval".to_string()) && !now.contains(&"changes_requested".to_string()), "{source}: {now:?}");
+        let shown = a.ok("GET", &format!("/v1/code/changes/{c5}/reviews"), None).await;
+        assert!(shown.as_array().unwrap().iter().any(|r| r["source"] == source && r["verdict"] == "approve" && r["decides"] == false), "{source}: {shown}");
+    }
     say("gitlab", "lee", code_control::review::Verdict::Approve);
     say("gitlab", "bo", code_control::review::Verdict::RequestChanges);
     let now = blockers().await;
@@ -1058,4 +1061,58 @@ async fn words_wait_until_roll_knows_its_own_account() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!reviews().await.iter().any(|r| r["reviewer"]["name"] == BOT), "roll's own approval counted as a person's");
     assert!(!a.code.db.ai_paused(&c5).unwrap(), "roll's own comment ran as a command");
+}
+
+/// Bitbucket Data Center goes through code_forge's own client, not this file's fake one: an
+/// owner connects with the server's address (a context path and all) and a token, which is kept
+/// only once the server takes it; roll learns its account from the server; the picker lists
+/// `PROJECT/slug`s; and the kinds list says what connecting needs. (The flows past connecting are
+/// the same for every host and run above against the fake host.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bitbucket_data_center_connects_through_its_own_client() {
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::response::IntoResponse;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/bitbucket", listener.local_addr().unwrap());
+    let web = base.clone();
+    let server = axum::Router::new().fallback(move |uri: axum::http::Uri, h: HeaderMap| {
+        let web = web.clone();
+        async move {
+            if h.get("authorization").and_then(|v| v.to_str().ok()) != Some("Bearer BBDC-good") {
+                return (StatusCode::UNAUTHORIZED, r#"{"errors":[{"message":"Authentication failed","exceptionName":"com.atlassian.bitbucket.auth.IncorrectPasswordAuthenticationException"}]}"#).into_response();
+            }
+            let page = |v: Value| json!({ "isLastPage": true, "start": 0, "size": 1, "limit": 25, "values": [v] }).to_string();
+            match uri.path() {
+                "/bitbucket/rest/api/latest/repos" => page(json!({
+                    "id": 84, "slug": "widgets", "name": "widgets", "project": { "key": "PROJ", "public": false },
+                    "public": false, "archived": false,
+                    "links": { "self": [{ "href": format!("{web}/projects/PROJ/repos/widgets/browse") }], "clone": [{ "name": "http", "href": format!("{web}/scm/proj/widgets.git") }] }
+                }))
+                .into_response(),
+                "/bitbucket/rest/api/latest/application-properties" => ([("x-auserid", "42"), ("x-ausername", "roll-bot")], r#"{"version":"9.4.3"}"#).into_response(),
+                "/bitbucket/rest/api/latest/users" => page(json!({ "name": "roll-bot", "id": 42, "slug": "roll-bot", "active": true })).into_response(),
+                _ => (StatusCode::NOT_FOUND, "{}").into_response(),
+            }
+        }
+    });
+    tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+
+    let a = app(None);
+    a.ok("POST", "/v1/code/owners", Some(json!({ "name": "acme", "kind": "org" }))).await;
+    let (s, v) = a.req("POST", "/v1/code/owners/acme/hosts", Some(json!({ "kind": "bitbucket-dc", "base_url": base, "token": "nope" })), None).await;
+    assert_eq!(s, 422, "{v}");
+    let (s, conn) = a.req("POST", "/v1/code/owners/acme/hosts", Some(json!({ "kind": "bitbucket-dc", "token": "BBDC-good" })), None).await;
+    assert_eq!(s, 400, "Data Center has no public address: {conn}");
+    let (s, conn) = a.req("POST", "/v1/code/owners/acme/hosts", Some(json!({ "kind": "bitbucket-dc", "base_url": base, "token": "BBDC-good" })), None).await;
+    assert_eq!(s, 201, "{conn}");
+    assert!(!conn.to_string().contains("BBDC-good"));
+    assert_eq!((conn["kind"].as_str(), conn["account"].as_str()), (Some("bitbucket-dc"), Some("roll-bot")));
+    let picker = a.ok("GET", &format!("/v1/code/owners/acme/hosts/{}/repos", conn["id"].as_str().unwrap()), None).await;
+    assert_eq!((picker["repos"][0]["path"].as_str(), picker["repos"][0]["id"].as_str()), (Some("PROJ/widgets"), Some("84")));
+    assert_eq!(picker["repos"][0]["web_url"].as_str(), Some(format!("{base}/projects/PROJ/repos/widgets").as_str()));
+
+    let kinds = a.ok("GET", "/v1/code/hosts", None).await;
+    let dc = kinds["hosts"].as_array().unwrap().iter().find(|k| k["kind"] == "bitbucket-dc").cloned().unwrap();
+    assert_eq!((dc["name"].as_str(), dc["connect"].as_str(), dc["needs_base_url"].as_bool(), dc["needs_workspace"].as_bool()), (Some("Bitbucket Data Center"), Some("token"), Some(true), Some(false)));
+    assert_eq!((dc["features"]["issues"].as_bool(), dc["features"]["changes"].as_bool()), (Some(false), Some(true)));
 }

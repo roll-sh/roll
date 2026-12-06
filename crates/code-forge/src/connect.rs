@@ -14,7 +14,8 @@ impl HostKind {
         match self {
             HostKind::GitHub => "GitHub",
             HostKind::GitLab => "GitLab",
-            HostKind::Bitbucket => "Bitbucket",
+            HostKind::Bitbucket => "Bitbucket Cloud",
+            HostKind::BitbucketDc => "Bitbucket Data Center",
             HostKind::Gitea => "Gitea",
             HostKind::Azure => "Azure DevOps",
             HostKind::Git => "the git remote",
@@ -30,7 +31,7 @@ impl HostKind {
             HostKind::GitLab => Some("https://gitlab.com"),
             HostKind::Bitbucket => Some("https://bitbucket.org"),
             // Azure DevOps's names the organization: `https://dev.azure.com/<organization>`.
-            HostKind::Azure | HostKind::Gitea | HostKind::Git => None,
+            HostKind::Azure | HostKind::BitbucketDc | HostKind::Gitea | HostKind::Git => None,
         }
     }
 
@@ -57,8 +58,9 @@ pub fn features(kind: HostKind) -> Features {
     match kind {
         HostKind::Git => Features::default(),
         HostKind::GitHub | HostKind::GitLab | HostKind::Gitea => Features { issues: true, changes: true, hooks: true, statuses: true, listing: true },
-        // Bitbucket Cloud's issue tracker is gone; Azure Boards' work items belong to a project.
-        HostKind::Bitbucket | HostKind::Azure => Features { issues: false, changes: true, hooks: true, statuses: true, listing: true },
+        // Bitbucket Cloud's issue tracker is gone, Data Center's issues are Jira's, and Azure
+        // Boards' work items belong to a project.
+        HostKind::Bitbucket | HostKind::BitbucketDc | HostKind::Azure => Features { issues: false, changes: true, hooks: true, statuses: true, listing: true },
     }
 }
 
@@ -70,6 +72,8 @@ pub fn features(kind: HostKind) -> Features {
 /// - GitLab: `scheme` `oauth` sends the token as a Bearer, anything else as `PRIVATE-TOKEN`.
 /// - Bitbucket: `workspace` (required); `scheme` `api` or a `username` (the account's email)
 ///   makes it an API token, else an access token.
+/// - Bitbucket Data Center: the token (a person's, a project's or a repository's, sent as a
+///   Bearer); `username` is the person's, for git with a personal token.
 /// - Gitea and Forgejo: the token.
 /// - Azure DevOps: `scheme` `entra` sends a Microsoft Entra token as a Bearer, else a personal
 ///   access token.
@@ -101,6 +105,10 @@ pub fn connect(kind: HostKind, http: reqwest::Client, base: &str, login: Option<
                 Ok(Arc::new(crate::bitbucket::Client::with_api(http, base, workspace, credentials)?))
             }
         }
+        HostKind::BitbucketDc => {
+            let l = login.ok_or_else(|| needs("a token"))?;
+            Ok(Arc::new(crate::bitbucket_dc::Client::new(http, base, l.token, l.username)?))
+        }
         HostKind::Gitea => {
             let l = login.ok_or_else(|| needs("a token"))?;
             Ok(Arc::new(crate::gitea::Client::new(http, base, l.token)?))
@@ -126,6 +134,7 @@ pub fn verify(kind: HostKind, headers: &Headers<'_>, body: &[u8], secret: &str) 
     match kind {
         HostKind::GitLab => crate::gitlab::verify(headers, body, secret),
         HostKind::Bitbucket => crate::bitbucket::verify(headers, body, secret),
+        HostKind::BitbucketDc => crate::bitbucket_dc::verify(headers, body, secret),
         HostKind::Gitea => crate::gitea::verify(headers, body, secret),
         HostKind::Azure => crate::azure::verify(headers, body, secret),
         HostKind::GitHub | HostKind::Git => Err(no_hooks(kind)),
@@ -139,6 +148,7 @@ pub fn kept_headers(kind: HostKind) -> &'static [&'static str] {
     match kind {
         HostKind::GitLab => crate::gitlab::PARSE_HEADERS,
         HostKind::Bitbucket => crate::bitbucket::PARSE_HEADERS,
+        HostKind::BitbucketDc => crate::bitbucket_dc::PARSE_HEADERS,
         HostKind::Gitea => crate::gitea::PARSE_HEADERS,
         HostKind::Azure => crate::azure::PARSE_HEADERS,
         HostKind::GitHub | HostKind::Git => &[],
@@ -150,6 +160,7 @@ pub fn parse(kind: HostKind, headers: &Headers<'_>, body: &[u8]) -> Result<Vec<E
     match kind {
         HostKind::GitLab => crate::gitlab::parse_all(headers, body),
         HostKind::Bitbucket => crate::bitbucket::parse_all(headers, body),
+        HostKind::BitbucketDc => crate::bitbucket_dc::parse_all(headers, body),
         HostKind::Gitea => crate::gitea::parse_all(headers, body),
         HostKind::Azure => crate::azure::parse_all(headers, body),
         HostKind::GitHub | HostKind::Git => Err(no_hooks(kind)),
@@ -162,6 +173,7 @@ pub fn delivery_repository(kind: HostKind, headers: &Headers<'_>, body: &[u8]) -
     match kind {
         HostKind::GitLab => crate::gitlab::repository_id(headers, body),
         HostKind::Bitbucket => crate::bitbucket::repository_id(headers, body),
+        HostKind::BitbucketDc => crate::bitbucket_dc::repository_id(headers, body),
         HostKind::Gitea => crate::gitea::repository_id(headers, body),
         HostKind::Azure => crate::azure::repository_id(headers, body),
         HostKind::GitHub | HostKind::Git => None,
@@ -175,6 +187,7 @@ pub fn delivery_id(kind: HostKind, headers: &Headers<'_>, body: &[u8]) -> String
     let id = match kind {
         HostKind::GitLab => crate::gitlab::delivery_id(headers, body),
         HostKind::Bitbucket => crate::bitbucket::delivery_id(headers, body),
+        HostKind::BitbucketDc => crate::bitbucket_dc::delivery_id(headers, body),
         HostKind::Gitea => crate::gitea::delivery_id(headers, body),
         HostKind::Azure => crate::azure::delivery_id(headers, body),
         HostKind::GitHub => headers.get("x-github-delivery").map(str::to_owned),
@@ -209,6 +222,8 @@ mod tests {
         assert!(connect(HostKind::Azure, http.clone(), "https://dev.azure.com/acme", token(None, None)).is_ok());
         assert!(connect(HostKind::Bitbucket, http.clone(), "https://bitbucket.org", token(None, Some("acme"))).is_ok());
         assert!(connect(HostKind::Bitbucket, http.clone(), "https://bitbucket.org", token(None, None)).is_err(), "Bitbucket needs the workspace");
+        assert!(connect(HostKind::BitbucketDc, http.clone(), "https://git.example.com/bitbucket", token(None, None)).is_ok());
+        assert!(connect(HostKind::BitbucketDc, http.clone(), "https://git.example.com", None).is_err());
         assert!(connect(HostKind::GitLab, http.clone(), "https://gitlab.com", None).is_err());
         assert!(connect(HostKind::GitHub, http.clone(), "https://github.com", token(None, None)).is_err());
         assert!(connect(HostKind::Git, http, "https://example.com", None).is_ok());

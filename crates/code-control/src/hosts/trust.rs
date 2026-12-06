@@ -18,9 +18,11 @@ use std::time::{Duration, Instant};
 /// How long the host's answer about one account is kept.
 pub(crate) const FOR: Duration = Duration::from_secs(60);
 
-/// Answers the host gave: `(repo id, account)` → (can push, when asked). The account is the
-/// host's stable id for it where the delivery names one (`id:…`, GitLab's and Gitea's user ids: a
-/// username can change hands), else its name in lower case (`name:…`).
+/// Answers the host gave: `(repo id, account)` → (can push, when asked). The account is what the
+/// host was asked about, its name in lower case (`name:…`: every host's `can_push` is asked by
+/// name), with the host's stable id for it where the delivery names one (`id:…/name:…`): an answer
+/// is reused only for the same account under the same name, so one about a name that changed
+/// hands is never someone else's.
 pub(crate) type Vouched = parking_lot::Mutex<std::collections::HashMap<(String, String), (bool, Instant)>>;
 
 /// Whether `author` (with the host's id for them, `author_id`, where it says) speaks for the repo,
@@ -34,11 +36,7 @@ pub(crate) async fn inside(code: &Code, side: &HostSide, repo_id: &str, author: 
     if !outside {
         return true;
     }
-    let who = match author_id.map(str::trim).filter(|i| !i.is_empty()) {
-        Some(id) => format!("id:{id}"),
-        None => format!("name:{}", author.to_lowercase()),
-    };
-    let key = (repo_id.to_string(), who);
+    let key = (repo_id.to_string(), asked_about(author, author_id));
     if let Some((yes, at)) = code.hosts.vouched.lock().get(&key).copied()
         && at.elapsed() < FOR
     {
@@ -61,6 +59,15 @@ pub(crate) async fn inside(code: &Code, side: &HostSide, repo_id: &str, author: 
             tracing::debug!(repo = %repo_id, error = %e, "the host couldn't say whether an account can push; outside");
             false
         }
+    }
+}
+
+/// What an answer about `author` is kept under ([`Vouched`]): the name the host is asked about,
+/// with the account's id where the delivery names one.
+fn asked_about(author: &str, author_id: Option<&str>) -> String {
+    match author_id.map(str::trim).filter(|i| !i.is_empty()) {
+        Some(id) => format!("id:{id}/name:{}", author.to_lowercase()),
+        None => format!("name:{}", author.to_lowercase()),
     }
 }
 
@@ -123,5 +130,20 @@ pub(crate) async fn account(code: &Code, side: &HostSide) -> Result<Account> {
             super::connections::set_account(code, conn, Err(&why))?;
             Ok(Account::Never(why))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `can_push` is asked by name: an answer about a name is never reused for the same account
+    /// under another name, nor for another account under that name.
+    #[test]
+    fn an_answer_is_kept_for_the_name_it_was_asked_about() {
+        assert_eq!(asked_about("Ada", Some("7")), asked_about("ada", Some("7")));
+        assert_ne!(asked_about("ada", Some("7")), asked_about("grace", Some("7")), "renamed: asked again");
+        assert_ne!(asked_about("ada", Some("7")), asked_about("ada", Some("8")), "the name changed hands: asked again");
+        assert_eq!(asked_about("ada", Some(" ")), asked_about("ada", None));
     }
 }
