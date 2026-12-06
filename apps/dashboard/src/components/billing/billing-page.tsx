@@ -180,7 +180,7 @@ function Frame({ title, lead, who, aside, children }: { title: string; lead?: st
 
 /** The plan as it stands: what it costs, what it includes, its main limits; the portal for a subscription. */
 function PlanCard({ plan, summary, manages, busy, onPortal }: { plan: Plan | undefined; summary: BillingSummary; manages: boolean; busy: string | null; onPortal: () => void }) {
-  const limits = plan ? planRows([plan]).filter((r) => ["Machines awake", "Machines", "Largest shared", "Largest VM"].includes(r.label)) : [];
+  const limits = plan ? planRows([plan]).filter((r) => ["Machines awake", "Machines", "Largest shared", "Largest VM", "Largest disk"].includes(r.label)) : [];
   return (
     <Card title="Plan" aside={summary.custom ? "terms set by roll" : summary.subscribed ? "via Stripe" : undefined}>
       <div className="px-4 pb-4">
