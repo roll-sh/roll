@@ -6903,6 +6903,7 @@ impl Binder<'_, '_> {
                 (!w.name.is_empty() && w.partition_clause.is_empty() && w.order_clause.is_empty() && w.refname.is_empty())
                     .then(|| w.name.clone())
             }),
+            input_target: None,
         })
     }
 

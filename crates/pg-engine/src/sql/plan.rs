@@ -970,6 +970,13 @@ pub struct WindowCall {
     pub subquery: Option<Arc<(String, Vec<String>)>>,
     /// The named window it is computed over (`OVER w`): EXPLAIN shows the window by it.
     pub name: Option<String>,
+    /// On a query level's first call: the target list PostgreSQL's planner gives the windows'
+    /// input (make_window_input_target), as expressions over the input's row: the level's
+    /// target entries that are window keys, whole and in the target list's order (resjunk
+    /// ones: a window's ORDER BY keys before its PARTITION BY ones), then the input columns
+    /// the other entries read. The tuple the Sort below a WindowAgg holds, in this order
+    /// (`exec::window::sort_tuple`).
+    pub input_target: Option<Arc<[Expr]>>,
 }
 
 #[derive(Clone, Debug)]

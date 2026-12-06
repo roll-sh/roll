@@ -1,0 +1,247 @@
+> CREATE TABLE a361w (id int NOT NULL, a int NOT NULL, b text, c float8, d int)
+-- CREATE TABLE
+
+> INSERT INTO a361w SELECT g, 7919 * g, 'some text value ' || (g % 1000), g / 7.0, g % 13 FROM generate_series(1, 30000) g
+-- INSERT 0 30000
+
+> ANALYZE a361w
+-- ANALYZE
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> SET work_mem = '64kB'
+-- SET
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT row_number() OVER (PARTITION BY a % 1000 ORDER BY c) FROM a361w
+QUERY PLAN:text
+WindowAgg (actual rows=30000.00 loops=1)
+  Window: w1 AS (PARTITION BY ((a % 1000)) ORDER BY c ROWS UNBOUNDED PRECEDING)
+  Storage: Memory  Maximum Storage: 17kB
+  ->  Sort (actual rows=30000.00 loops=1)
+        Sort Key: ((a % 1000)), c
+        Sort Method: external merge  Disk: 672kB
+        ->  Seq Scan on a361w (actual rows=30000.00 loops=1)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT id, row_number() OVER (PARTITION BY a % 1000 ORDER BY c) FROM a361w
+QUERY PLAN:text
+WindowAgg (actual rows=30000.00 loops=1)
+  Window: w1 AS (PARTITION BY ((a % 1000)) ORDER BY c ROWS UNBOUNDED PRECEDING)
+  Storage: Memory  Maximum Storage: 17kB
+  ->  Sort (actual rows=30000.00 loops=1)
+        Sort Key: ((a % 1000)), c
+        Sort Method: external merge  Disk: 800kB
+        ->  Seq Scan on a361w (actual rows=30000.00 loops=1)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT id, b, row_number() OVER (PARTITION BY a % 10 ORDER BY c) FROM a361w
+QUERY PLAN:text
+WindowAgg (actual rows=30000.00 loops=1)
+  Window: w1 AS (PARTITION BY ((a % 10)) ORDER BY c ROWS UNBOUNDED PRECEDING)
+  Storage: Memory  Maximum Storage: 17kB
+  ->  Sort (actual rows=30000.00 loops=1)
+        Sort Key: ((a % 10)), c
+        Sort Method: external merge  Disk: 1376kB
+        ->  Seq Scan on a361w (actual rows=30000.00 loops=1)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT b, id, row_number() OVER (PARTITION BY d ORDER BY c) FROM a361w
+QUERY PLAN:text
+WindowAgg (actual rows=30000.00 loops=1)
+  Window: w1 AS (PARTITION BY d ORDER BY c ROWS UNBOUNDED PRECEDING)
+  Storage: Memory  Maximum Storage: 17kB
+  ->  Sort (actual rows=30000.00 loops=1)
+        Sort Key: d, c
+        Sort Method: external merge  Disk: 1376kB
+        ->  Seq Scan on a361w (actual rows=30000.00 loops=1)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT d, row_number() OVER (PARTITION BY d ORDER BY c) FROM a361w
+QUERY PLAN:text
+WindowAgg (actual rows=30000.00 loops=1)
+  Window: w1 AS (PARTITION BY d ORDER BY c ROWS UNBOUNDED PRECEDING)
+  Storage: Memory  Maximum Storage: 17kB
+  ->  Sort (actual rows=30000.00 loops=1)
+        Sort Key: d, c
+        Sort Method: external merge  Disk: 800kB
+        ->  Seq Scan on a361w (actual rows=30000.00 loops=1)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT c, d, id, row_number() OVER (PARTITION BY d ORDER BY c) FROM a361w
+QUERY PLAN:text
+WindowAgg (actual rows=30000.00 loops=1)
+  Window: w1 AS (PARTITION BY d ORDER BY c ROWS UNBOUNDED PRECEDING)
+  Storage: Memory  Maximum Storage: 17kB
+  ->  Sort (actual rows=30000.00 loops=1)
+        Sort Key: d, c
+        Sort Method: external merge  Disk: 800kB
+        ->  Seq Scan on a361w (actual rows=30000.00 loops=1)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT id + d, row_number() OVER (PARTITION BY a % 7 ORDER BY c DESC) FROM a361w
+QUERY PLAN:text
+WindowAgg (actual rows=30000.00 loops=1)
+  Window: w1 AS (PARTITION BY ((a % 7)) ORDER BY c ROWS UNBOUNDED PRECEDING)
+  Storage: Memory  Maximum Storage: 17kB
+  ->  Sort (actual rows=30000.00 loops=1)
+        Sort Key: ((a % 7)), c DESC
+        Sort Method: external merge  Disk: 912kB
+        ->  Seq Scan on a361w (actual rows=30000.00 loops=1)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT sum(id) OVER (PARTITION BY a % 1000 ORDER BY c) FROM a361w
+QUERY PLAN:text
+WindowAgg (actual rows=30000.00 loops=1)
+  Window: w1 AS (PARTITION BY ((a % 1000)) ORDER BY c)
+  Storage: Memory  Maximum Storage: 17kB
+  ->  Sort (actual rows=30000.00 loops=1)
+        Sort Key: ((a % 1000)), c
+        Sort Method: external merge  Disk: 800kB
+        ->  Seq Scan on a361w (actual rows=30000.00 loops=1)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT rank() OVER (ORDER BY d), id FROM a361w
+QUERY PLAN:text
+WindowAgg (actual rows=30000.00 loops=1)
+  Window: w1 AS (ORDER BY d ROWS UNBOUNDED PRECEDING)
+  Storage: Memory  Maximum Storage: 17kB
+  ->  Sort (actual rows=30000.00 loops=1)
+        Sort Key: d
+        Sort Method: external merge  Disk: 584kB
+        ->  Seq Scan on a361w (actual rows=30000.00 loops=1)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT row_number() OVER (ORDER BY d % 5) FROM a361w
+QUERY PLAN:text
+WindowAgg (actual rows=30000.00 loops=1)
+  Window: w1 AS (ORDER BY ((d % 5)) ROWS UNBOUNDED PRECEDING)
+  Storage: Memory  Maximum Storage: 17kB
+  ->  Sort (actual rows=30000.00 loops=1)
+        Sort Key: ((d % 5))
+        Sort Method: external merge  Disk: 392kB
+        ->  Seq Scan on a361w (actual rows=30000.00 loops=1)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT sum(r) FROM (SELECT id, row_number() OVER (ORDER BY c) AS r FROM a361w) t
+QUERY PLAN:text
+Aggregate (actual rows=1.00 loops=1)
+  ->  WindowAgg (actual rows=30000.00 loops=1)
+        Window: w1 AS (ORDER BY a361w.c ROWS UNBOUNDED PRECEDING)
+        Storage: Memory  Maximum Storage: 17kB
+        ->  Sort (actual rows=30000.00 loops=1)
+              Sort Key: a361w.c
+              Sort Method: external merge  Disk: 392kB
+              ->  Seq Scan on a361w (actual rows=30000.00 loops=1)
+-- EXPLAIN
+
+> SELECT sum(r * (id % 7)) FROM (SELECT id, row_number() OVER (PARTITION BY a % 5 ORDER BY d) AS r FROM a361w) t
+sum:numeric
+270027935
+-- SELECT 1
+
+> SELECT sum(r * (id % 11)) FROM (SELECT id, b, row_number() OVER (PARTITION BY d ORDER BY a % 3) AS r FROM a361w) t
+sum:numeric
+173130775
+-- SELECT 1
+
+> SELECT sum(r * (id % 7)), max(b) FROM (SELECT id, b, row_number() OVER (ORDER BY d) AS r FROM a361w) t
+sum:numeric | max:text
+1349948200 | some text value 999
+-- SELECT 1
+
+> SELECT sum(r * (id % 5)) FROM (SELECT id, rank() OVER (PARTITION BY a % 5 ORDER BY d) + row_number() OVER (PARTITION BY a % 5 ORDER BY d) AS r FROM a361w) t
+sum:numeric
+346243830
+-- SELECT 1
+
+> SELECT sum(r * (id % 7)) FROM (SELECT id, row_number() OVER (PARTITION BY a % 5 ORDER BY (c::int % 100)) AS r FROM a361w) t
+sum:numeric
+269914017
+-- SELECT 1
+
+> SELECT sum(r * (id % 7)) FROM (SELECT id, row_number() OVER (PARTITION BY a % 1000 ORDER BY d) AS r FROM a361w) t
+sum:numeric
+1394826
+-- SELECT 1
+
+> SELECT sum(r * (id % 7)), min(b) FROM (SELECT id, b, row_number() OVER (ORDER BY (c::int % 50)) AS r FROM a361w) t
+sum:numeric | min:text
+1350111375 | some text value 0
+-- SELECT 1
+
+> RESET work_mem
+-- RESET
+
+> EXPLAIN (COSTS OFF) SELECT sum(r) FROM (SELECT row_number() OVER (ORDER BY c) AS r FROM a361w) t
+QUERY PLAN:text
+Aggregate
+  ->  WindowAgg
+        Window: w1 AS (ORDER BY a361w.c ROWS UNBOUNDED PRECEDING)
+        ->  Sort
+              Sort Key: a361w.c
+              ->  Seq Scan on a361w
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT sum(r), max(id) FROM (SELECT id, b, row_number() OVER (ORDER BY c) AS r FROM a361w) t
+QUERY PLAN:text
+Aggregate
+  ->  WindowAgg
+        Window: w1 AS (ORDER BY a361w.c ROWS UNBOUNDED PRECEDING)
+        ->  Sort
+              Sort Key: a361w.c
+              ->  Seq Scan on a361w
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT r FROM (SELECT row_number() OVER (ORDER BY c) AS r FROM a361w) t
+QUERY PLAN:text
+Subquery Scan on t
+  ->  WindowAgg
+        Window: w1 AS (ORDER BY a361w.c ROWS UNBOUNDED PRECEDING)
+        ->  Sort
+              Sort Key: a361w.c
+              ->  Seq Scan on a361w
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT sum(r) FROM (SELECT row_number() OVER (ORDER BY c) AS r FROM a361w) t WHERE r < 10
+QUERY PLAN:text
+Aggregate
+  ->  WindowAgg
+        Window: w1 AS (ORDER BY a361w.c ROWS UNBOUNDED PRECEDING)
+        Run Condition: (row_number() OVER w1 < 10)
+        ->  Sort
+              Sort Key: a361w.c
+              ->  Seq Scan on a361w
+-- EXPLAIN
+
+> EXPLAIN SELECT sum(r), max(id) FROM (SELECT id, row_number() OVER (ORDER BY c) AS r FROM a361w) t
+QUERY PLAN:text
+Aggregate  (cost=3786.90..3786.91 rows=1 width=36)
+  ->  WindowAgg  (cost=2811.92..3336.90 rows=30000 width=20)
+        Window: w1 AS (ORDER BY a361w.c ROWS UNBOUNDED PRECEDING)
+        ->  Sort  (cost=2811.90..2886.90 rows=30000 width=12)
+              Sort Key: a361w.c
+              ->  Seq Scan on a361w  (cost=0.00..581.00 rows=30000 width=12)
+-- EXPLAIN
+
+> EXPLAIN SELECT sum(r), max(id) FROM (SELECT id, row_number() OVER (ORDER BY c) AS r FROM a361w) t WHERE r < 10
+QUERY PLAN:text
+Aggregate  (cost=3786.90..3786.91 rows=1 width=36)
+  ->  WindowAgg  (cost=2811.92..3336.90 rows=30000 width=20)
+        Window: w1 AS (ORDER BY a361w.c ROWS UNBOUNDED PRECEDING)
+        Run Condition: (row_number() OVER w1 < 10)
+        ->  Sort  (cost=2811.90..2886.90 rows=30000 width=12)
+              Sort Key: a361w.c
+              ->  Seq Scan on a361w  (cost=0.00..581.00 rows=30000 width=12)
+-- EXPLAIN
+
+> EXPLAIN SELECT r, id FROM (SELECT id, row_number() OVER (ORDER BY c) AS r FROM a361w) t
+QUERY PLAN:text
+Subquery Scan on t  (cost=2811.92..3636.90 rows=30000 width=12)
+  ->  WindowAgg  (cost=2811.92..3336.90 rows=30000 width=20)
+        Window: w1 AS (ORDER BY a361w.c ROWS UNBOUNDED PRECEDING)
+        ->  Sort  (cost=2811.90..2886.90 rows=30000 width=12)
+              Sort Key: a361w.c
+              ->  Seq Scan on a361w  (cost=0.00..581.00 rows=30000 width=12)
+-- EXPLAIN
+

@@ -85,6 +85,9 @@ pub struct ExtSort {
     /// aren't columns (resjunk); and the ones read above (the others count as NULLs).
     types: Vec<DataType>,
     mask: Option<Vec<bool>>,
+    /// The sorted tuple's columns where a target list says them (`layout`), in its order:
+    /// places in a row with its appended keys. The tuple is counted over these.
+    order: Option<Vec<usize>>,
     /// tuplesort_begin_datum (PostgreSQL's sort input is one column, the one read): that
     /// column; its values aren't counted in memory.
     datum: Option<usize>,
@@ -176,6 +179,7 @@ impl ExtSort {
                 if let [c] = cols[..] { Some(c) } else { None }
             },
             mask,
+            order: None,
             types,
             mem: SortMem::new(workmem::work_mem(ctx)),
             rows: Vec::new(),
@@ -184,6 +188,36 @@ impl ExtSort {
             tapes: None,
             random,
             narrowed: false,
+        }
+    }
+
+    /// The sorted tuple is `target`: expressions over the input's row, each one of its columns
+    /// or a key of the sort, as PostgreSQL's plan has the Sort's target list (a window's
+    /// input: `window::sort_tuple`). Alignment padding follows the list's order, and a column
+    /// only a computed key reads is no column of it. Before the first row; nothing changes
+    /// when an entry is neither a column nor a key.
+    pub(super) fn layout(&mut self, target: &[Expr]) {
+        fn bare(mut e: &Expr) -> &Expr {
+            while let Expr::Collate(x, ..) | Expr::Relabel(x, _) = e {
+                e = x;
+            }
+            e
+        }
+        let order: Option<Vec<usize>> = target
+            .iter()
+            .map(|e| match bare(e) {
+                Expr::Col(i, _) => (*i < self.full).then_some(*i),
+                e => self
+                    .given
+                    .iter()
+                    .zip(&self.cols)
+                    .find(|(k, c)| **c >= self.width && bare(&k.expr).same_as(e))
+                    .map(|(_, c)| self.full + (c - self.width)),
+            })
+            .collect();
+        if let Some(order) = order.filter(|o| !o.is_empty()) {
+            self.datum = if let [c] = order[..] { Some(c) } else { None };
+            self.order = Some(order);
         }
     }
 
@@ -236,7 +270,10 @@ impl ExtSort {
             };
             return (0, 4 + n + trail);
         }
-        let len = workmem::minimal_tuple_len_of(row, &self.types, self.mask.as_deref(), ctx);
+        let len = match &self.order {
+            Some(order) => workmem::minimal_tuple_len_order(row, &self.types, order, ctx),
+            None => workmem::minimal_tuple_len_of(row, &self.types, self.mask.as_deref(), ctx),
+        };
         (workmem::maxalign(len), len - workmem::MINIMAL_TUPLE_DATA_OFFSET + 4 + trail)
     }
 

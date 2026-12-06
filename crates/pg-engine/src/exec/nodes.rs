@@ -469,6 +469,7 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
             key: 0,
             need: None,
             narrow: None,
+            target: None,
         }),
         Plan::Barrier { input, .. } => return open(input, ctx),
         Plan::Context {
@@ -687,6 +688,8 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
             };
             if over_scan && let Some(keys) = super::window::sort_keys_for(calls, ctx) {
                 let sort = Arc::new(Plan::Sort { input: input.clone(), keys: keys.clone() });
+                // (Its tuple is the one PostgreSQL's Sort holds: the windows' input target.)
+                ctx.sort_target.set(super::window::sort_tuple(calls, need.as_deref()));
                 let node = super::window::WindowNode::new(open_need(&sort, need.clone(), ctx)?, calls.clone());
                 return Ok(Box::new(node.presorted(&keys).holding(sort).counted(plan, input, need, ctx)));
             }
@@ -698,6 +701,7 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
         }
         Plan::Sort { input, keys } => {
             let bound = ctx.sort_bound.take();
+            let target = ctx.sort_target.take();
             // (A grouping's rows in the sort's order already, as they're made: PostgreSQL's
             // plan has no Sort, and its rows go up as the grouping makes them.)
             if super::pghash::sort_elided(plan, ctx) {
@@ -726,6 +730,7 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
                     bound,
                     need: need.map(Box::from),
                     narrow: None,
+                    target,
                 }));
             }
             if let Some(d) = distinct_presort(plan, ctx) {
@@ -740,6 +745,7 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
                     bound,
                     need: None,
                     narrow: None,
+                    target,
                 }));
             }
             let need = nd::add(need.map(<[bool]>::to_vec), nd::keys(keys));
@@ -758,6 +764,7 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
                 bound,
                 need: need.map(Box::from),
                 narrow: None,
+                target,
             })
         }
         Plan::Limit {
@@ -4223,6 +4230,8 @@ struct SortNode {
     /// The full sort held its rows narrowed to `need` (`Narrow`; its keys over them): they
     /// come out widened.
     narrow: Option<(Narrow, Vec<SortKey>)>,
+    /// The tuple PostgreSQL's Sort holds, where the node above said (`ExecCtx::sort_target`).
+    target: Option<Rc<[Expr]>>,
 }
 
 /// Rows held with only the columns read of them: a full sort's (the columns read above it
@@ -4521,6 +4530,7 @@ fn sort_presorted_node(
         bound: None,
         need: None,
         narrow: None,
+        target: None,
     })
 }
 
@@ -4621,14 +4631,18 @@ impl Node for SortNode {
                                 Some(s) => s,
                                 None => {
                                     self.narrow = narrow_sort(self.need.as_deref(), r.len(), &self.keys);
-                                    sort.insert(super::extsort::ExtSort::new(
+                                    let s = sort.insert(super::extsort::ExtSort::new(
                                         &self.keys,
                                         self.types.clone(),
                                         self.mask.clone(),
                                         self.narrow.as_ref(),
                                         false,
                                         ctx,
-                                    ))
+                                    ));
+                                    if let Some(t) = &self.target {
+                                        s.layout(t);
+                                    }
+                                    s
                                 }
                             };
                             s.put(r, self.narrow.as_ref().map(|(n, _)| n), ctx)?;

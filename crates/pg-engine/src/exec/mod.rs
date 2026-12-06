@@ -601,6 +601,10 @@ pub struct ExecCtx<'a> {
     /// `need` under EXPLAIN ANALYZE (which reads whole rows): what a Sort counts its
     /// tuples by all the same (`extsort`), set and taken as `need` is.
     pub logical_need: Cell<Option<Rc<[bool]>>>,
+    /// Set right before opening a Sort the executor puts under a window, taken as it opens:
+    /// the tuple PostgreSQL's Sort holds there (`window::sort_tuple`), which it counts its
+    /// tuples by (`extsort::ExtSort::layout`).
+    pub sort_target: Cell<Option<Rc<[crate::sql::expr::Expr]>>>,
     /// Planner estimates the executor sizes hash tables by, per plan node.
     pub estimates: RefCell<HashMap<usize, f64>>,
     /// The planner's view of aggregation and grouping nodes (`pghash::agg_estimate`).
@@ -1174,6 +1178,7 @@ impl<'a> ExecCtx<'a> {
             scan_bound: Cell::new(None),
             need: Cell::new(None),
             logical_need: Cell::new(None),
+            sort_target: Cell::new(None),
             estimates: RefCell::default(),
             agg_estimates: RefCell::default(),
             exists_hash: RefCell::default(),
@@ -1309,6 +1314,7 @@ impl<'a> ExecCtx<'a> {
             scan_bound: Cell::new(None),
             need: Cell::new(None),
             logical_need: Cell::new(None),
+            sort_target: Cell::new(None),
             estimates: RefCell::default(),
             agg_estimates: RefCell::default(),
             exists_hash: RefCell::default(),
