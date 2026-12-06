@@ -765,6 +765,12 @@ own `scripts/preview-cost.sh` kept running, people signed in through a mail outb
   (296). `conventions.test.ts` checks the canvas's first load for Base UI too (one import walk now
   serves both checks), proved on the old menu import. Driven on a production build: a card's More
   opens its menu (Remove from project), its chunk loaded on demand.
+- An app's service page (1,020 KiB, 350 gzipped, the fourth heaviest) loaded New service, its
+  import panel, the Inspector and code's, storage's and search's clients: the deployments tab took
+  `PlanDetails` (a build plan's rows) from `new-service.tsx`. The plan is
+  `components/apps/plan-details.tsx`, its rows and labels `workspace/sheet-rows.tsx` (the Inspector
+  re-exports them). The page: 1,020 KiB (350) became 889 (301). Driven on a production build: every
+  tab renders, and New service's plan step still shows.
 - Every page's first load, measured together after #2000 (`vite build --manifest`, each route's
   own key, KiB minified / gzipped): agents 2,185 / 713; secrets 1,186 / 411; search's cluster
   1,077 / 363; apps' service 1,020 / 350; access 874 / 291; previews 857 / 283; the canvas 846 / 296;
