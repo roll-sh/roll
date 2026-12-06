@@ -11,11 +11,18 @@
 pub(crate) mod api;
 pub(crate) mod authority;
 pub(crate) mod comments;
+pub(crate) mod credential;
 pub(crate) mod inbox;
+pub(crate) mod limits;
+pub(crate) mod memory;
 pub mod mentions;
 pub(crate) mod prompt;
+pub(crate) mod requests;
 pub(crate) mod sessions;
+pub(crate) mod settings;
+pub(crate) mod stops;
 pub(crate) mod turn;
+pub(crate) mod ways;
 
 /// The automations engine's source for bots' turns: each bot's hidden automation (one run per
 /// turn), its events and its steps (`bot.prepare`, `bot.report`).
@@ -181,6 +188,88 @@ CREATE TABLE IF NOT EXISTS comments (
 );
 CREATE INDEX IF NOT EXISTS comments_subject ON comments (subject_kind, subject_id, created_at);
 CREATE UNIQUE INDEX IF NOT EXISTS comments_key ON comments (subject_kind, subject_id, author, key) WHERE key IS NOT NULL;
+-- "Needs you": something a bot needs from a person (§2.1). `payload` is {title, body, options,
+-- data}; `key` is its source's id, so a re-run write opens it once.
+CREATE TABLE IF NOT EXISTS bot_requests (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    turn_id TEXT,
+    kind TEXT NOT NULL,
+    for_user TEXT,
+    payload TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'open',
+    answer TEXT,
+    answered_by TEXT,
+    deadline INTEGER,
+    on_deadline TEXT,
+    key TEXT NOT NULL UNIQUE,
+    created_at INTEGER NOT NULL,
+    answered_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS bot_requests_session ON bot_requests (session_id, created_at);
+CREATE INDEX IF NOT EXISTS bot_requests_open ON bot_requests (state, for_user);
+-- A failed check on a session's change, in a row (§5.5): `head` is the last head it counted, so
+-- a check that fails twice on one head counts once.
+CREATE TABLE IF NOT EXISTS bot_checks (
+    session_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    fails INTEGER NOT NULL,
+    head TEXT NOT NULL,
+    PRIMARY KEY (session_id, name)
+);
+-- Memory: the bot writes; people list, edit and delete (§7.8).
+CREATE TABLE IF NOT EXISTS bot_memory (
+    id TEXT PRIMARY KEY,
+    bot_id TEXT NOT NULL,
+    repo_id TEXT,
+    text TEXT NOT NULL,
+    private INTEGER NOT NULL,
+    source TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    edited_by TEXT
+);
+CREATE INDEX IF NOT EXISTS bot_memory_bot ON bot_memory (bot_id, created_at);
+-- An owner's settings for its bots (§3.1); no row means the defaults.
+CREATE TABLE IF NOT EXISTS owner_bot_settings (
+    owner_id TEXT PRIMARY KEY,
+    default_credential TEXT NOT NULL DEFAULT 'auto',
+    default_endpoint TEXT,
+    unattended TEXT NOT NULL DEFAULT 'auto',
+    unattended_endpoint TEXT,
+    asker_fallback TEXT,
+    personal_bots INTEGER NOT NULL DEFAULT 1,
+    second_person INTEGER NOT NULL DEFAULT 0,
+    estop INTEGER NOT NULL DEFAULT 0,
+    estop_by TEXT,
+    estop_at INTEGER,
+    digest_hour INTEGER NOT NULL DEFAULT 9,
+    tz TEXT NOT NULL DEFAULT 'UTC',
+    updated_by TEXT,
+    updated_at INTEGER
+);
+-- A member's plan for bots (§3.3): the home their turns run on and the providers they offer.
+CREATE TABLE IF NOT EXISTS bot_member_homes (
+    owner_id TEXT NOT NULL,
+    member TEXT NOT NULL,
+    home TEXT NOT NULL,
+    providers TEXT NOT NULL DEFAULT '[]',
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (owner_id, member)
+);
+-- Money reserved before a turn on a key is dispatched (§7.4). `expires_at` is in ms.
+CREATE TABLE IF NOT EXISTS bot_reservations (
+    id TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL,
+    bot_id TEXT NOT NULL,
+    turn_id TEXT NOT NULL UNIQUE,
+    goal_id TEXT,
+    month TEXT NOT NULL,
+    usd REAL NOT NULL,
+    expires_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS bot_reservations_bot ON bot_reservations (bot_id, month);
 "#;
 
 /// The columns bots add to tables: which bot and turn an owner token belongs to, and when a
@@ -195,6 +284,14 @@ pub(crate) const COLUMNS: &[(&str, &str, &str)] = &[
     ("bot_turns", "stopped_by", "TEXT"),
     ("bot_turns", "reason_text", "TEXT"),
     ("agent_grants", "bot_id", "TEXT"),
+    // An issue's person who answers for it and the bot that does it (§5.3).
+    ("work_items", "assignee", "TEXT"),
+    ("work_items", "delegate", "TEXT"),
+    // A credential a person picked for a turn by answering a request (§3.4, step 2).
+    ("bot_turns", "choice", "TEXT"),
+    // A bot's own emergency stop (§5.9), and when it takes work (`BotSchedule`).
+    ("bots", "estop", "INTEGER NOT NULL DEFAULT 0"),
+    ("bots", "schedule", "TEXT"),
 ];
 
 /// The longest instructions are (16 KiB).
@@ -233,10 +330,14 @@ pub struct BotRow {
     pub created_by: String,
     pub created_at: i64,
     pub updated_at: i64,
+    /// Its own emergency stop (§5.9): no turn starts while it's on.
+    pub estop: bool,
+    /// JSON `BotSchedule`, or `None`: it takes work at any hour.
+    pub schedule: Option<String>,
 }
 
 pub(crate) const BOT_COLS: &str = "id, owner_id, handle, display_name, role, avatar, visibility, state, can_lead, provider, model, effort, credential, \
-     endpoint_id, teammates, home, owner_user, allow, fix_checks, budget, created_by, created_at, updated_at";
+     endpoint_id, teammates, home, owner_user, allow, fix_checks, budget, created_by, created_at, updated_at, estop, schedule";
 
 pub(crate) fn bot_row(r: &Row<'_>) -> code_sql::Result<BotRow> {
     Ok(BotRow {
@@ -263,6 +364,8 @@ pub(crate) fn bot_row(r: &Row<'_>) -> code_sql::Result<BotRow> {
         created_by: r.get(20)?,
         created_at: r.get(21)?,
         updated_at: r.get(22)?,
+        estop: r.get::<_, i64>(23)? != 0,
+        schedule: r.get(24)?,
     })
 }
 

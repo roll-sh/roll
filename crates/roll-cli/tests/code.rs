@@ -811,7 +811,8 @@ async fn webhooks_statuses_blame_jobs_and_tokens() {
     assert!(got.lock().unwrap().iter().any(|ev| ev == "ping"));
 }
 
-/// `roll code bot list|create|show|edit|delete`: an org's bots, their access and renames.
+/// `roll code bot list|create|show|edit|delete|instructions|memory`: an org's bots, their access,
+/// renames, instructions and memory.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bots_are_made_changed_and_deleted() {
     let e = env(None).await;
@@ -836,19 +837,39 @@ async fn bots_are_made_changed_and_deleted() {
     assert!(e.fails(&["code", "bot", "create", "acme/bad-"], 1).await.contains("handle"));
     assert!(e.fails(&["code", "bot", "edit", "acme/reviewer"], 1).await.contains("nothing to change"));
 
+    // Its instructions: a new revision from stdin, then printed.
+    let out = e.run(&["code", "bot", "instructions", "acme/reviewer", "--file", "-"], Some("Be brief. Say what you ran.")).await;
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(e.ok(&["code", "bot", "instructions", "acme/reviewer"]).await.contains("Say what you ran."));
+    assert_eq!(e.json(&["code", "bot", "instructions", "acme/reviewer"]).await["rev"], 2);
+    // Its memory: added, listed, forgotten.
+    let m = e.json(&["code", "bot", "memory", "acme/reviewer", "add", "Prefer small commits.", "--repo", "acme/web"]).await;
+    assert_eq!((m["repo"].as_str(), m["source"]["kind"].as_str()), (Some("acme/web"), Some("person")), "{m}");
+    assert!(e.ok(&["code", "bot", "memory", "acme/reviewer", "--repo", "acme/web"]).await.contains("Prefer small commits."));
+    e.ok(&["code", "bot", "memory", "acme/reviewer", "rm", m["id"].as_str().unwrap()]).await;
+    assert!(e.ok(&["code", "bot", "memory", "acme/reviewer"]).await.contains("nothing remembered yet"));
+
     e.ok(&["code", "bot", "delete", "acme/reviewer"]).await;
     assert_eq!(e.json(&["code", "bot", "list", "acme"]).await, json!([]));
 }
 
-/// `roll code bot ask|sessions|stop`: a chat opens a session and the CLI follows its turn to its
-/// end (here refused: a sandbox home on a server without sandboxes, which it says, exit 1);
-/// `--no-wait` prints the session; sessions are listed; a stop answers with the session.
+/// `roll code bot settings|ask|sessions|stop|estop`: the owner's settings are read and set; a chat opens
+/// a session and the CLI follows its turn to its end (here refused: a sandbox home on a server
+/// without sandboxes, which it says, exit 1);
+/// `--no-wait` prints the session; sessions are listed; a stop answers with the session; an
+/// emergency stop (a bot's, an owner's) refuses the next ask until it's off.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_bot_is_asked_listed_and_stopped() {
     let e = env(None).await;
     e.ok(&["code", "owners", "create", "acme", "--org"]).await;
     e.ok(&["code", "create", "acme/web"]).await;
     e.ok(&["code", "bot", "create", "acme/rev", "--repo", "acme/web"]).await;
+    // An org's bots run on each asker's own plan by default; roll's operator has none, so acme's
+    // own plan pays here.
+    assert!(e.ok(&["code", "bot", "settings", "acme"]).await.contains("effective_default: asker_plan"));
+    let set = e.json(&["code", "bot", "settings", "acme", "--set", "default_credential=owner_plan", "--set", "digest_hour=8"]).await;
+    assert_eq!((set["default_credential"].as_str(), set["digest_hour"].as_i64()), (Some("owner_plan"), Some(8)), "{set}");
+    assert!(e.fails(&["code", "bot", "settings", "acme", "--set", "default_credential=pool"], 1).await.contains("no pool"));
     let session = e.ok(&["code", "bot", "ask", "acme/rev", "what does main do?", "--no-wait"]).await.trim().to_string();
     assert!(session.starts_with("bss_"), "{session}");
     let err = e.fails(&["code", "bot", "ask", "acme/rev", "and the tests?"], 1).await;
@@ -857,6 +878,15 @@ async fn a_bot_is_asked_listed_and_stopped() {
     assert!(listed.contains(&session) && listed.lines().count() == 2, "{listed}");
     let stopped = e.json(&["code", "bot", "stop", "acme/rev", &session]).await;
     assert_eq!((stopped["id"].as_str(), stopped["open"].as_bool()), (Some(session.as_str()), Some(false)), "{stopped}");
+    // The emergency stop: rev's own, then all of acme's; a turn is refused while one is on.
+    assert_eq!(e.json(&["code", "bot", "estop", "acme/rev"]).await["estop"].as_bool(), Some(true));
+    let err = e.fails(&["code", "bot", "ask", "acme/rev", "still there?"], 1).await;
+    assert!(err.contains("its emergency stop is on"), "{err}");
+    assert_eq!(e.json(&["code", "bot", "estop", "acme/rev", "--off"]).await["estop"].as_bool(), Some(false));
+    assert!(e.ok(&["code", "bot", "estop", "acme"]).await.contains("acme's bots: stopped"));
+    let err = e.fails(&["code", "bot", "ask", "acme/rev", "and now?"], 1).await;
+    assert!(err.contains("Bots are stopped for acme"), "{err}");
+    assert_eq!(e.json(&["code", "bot", "estop", "acme", "--off"]).await["estop"].as_bool(), Some(false));
 }
 
 /// `roll code … | head`: a reader that goes away must end `roll` quietly, not with a panic.

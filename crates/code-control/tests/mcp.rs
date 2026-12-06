@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 const MCP: &str = "/v1/code/mcp";
 
 /// The tools docs/code/mcp.md lists.
-const TOOLS: [&str; 83] = [
+const TOOLS: [&str; 84] = [
     "list_repos", "search", "fetch", "search_code", "read_file", "list_tree", "log", "blame", "get_changeset", "compare", "create_change", "revise_change", "land", "get_change",
     "list_changes", "claim_work", "heartbeat_work", "release_work", "complete_work", "list_work", "create_work", "comment", "review", "queue_status",
     "request_ai_review", "list_agent_machines", "list_agent_threads", "create_agent_thread", "send_agent_message", "respond_agent_request",
@@ -26,11 +26,12 @@ const TOOLS: [&str; 83] = [
     "test_agent_automation",
     "list_agent_sandboxes", "stop_agent_sandbox", "get_agent_sandbox_usage",
     "comment_change", "comment_work", "list_bots", "bot_session", "ask_bot", "message_bot", "stop_bot_session", "report",
+    "remember",
 ];
 /// The agents tools (not repo-scoped: `agent_tools_drive_a_machine_like_their_routes`,
 /// `agent_tools_work_in_roll_code_like_their_routes`, `automation_tools_map_onto_their_routes` and
 /// `bot_tools_map_onto_their_routes`).
-const AGENT_TOOLS: usize = 31;
+const AGENT_TOOLS: usize = 32;
 /// The ones that only read (`readOnlyHint`).
 const READ_ONLY: [&str; 34] = [
     "list_repos", "search", "fetch", "search_code", "read_file", "list_tree", "log", "blame", "get_changeset", "compare", "get_change", "list_changes", "list_work", "queue_status", "list_refs",
@@ -1282,6 +1283,8 @@ async fn bot_tools_map_onto_their_routes() {
     assert_eq!((chat["subject"]["kind"].as_str(), chat["turns"][0]["origin"].as_str()), (Some("chat"), Some("chat")), "{chat}");
     let refused = person.tool_err("report", json!({ "owner": "ada", "bot": "rev", "session": chat["id"], "status": "done", "summary": "x" })).await;
     assert!(refused.contains("Only a bot's turn reports"), "{refused}");
+    let kept = person.tool("remember", json!({ "owner": "ada", "bot": "rev", "text": "ada likes small commits", "repo": "ada/app" })).await;
+    assert_eq!((kept["repo"].as_str(), kept["private"].as_bool(), kept["source"]["kind"].as_str()), (Some("ada/app"), Some(true), Some("person")), "{kept}");
     // acme's bot isn't one of ada's: the routes' 404s.
     let mut acme_bot = c;
     assert!(acme_bot.tool_err("bot_session", json!({ "owner": "ada", "bot": "rev", "session": session })).await.starts_with("not found"));
@@ -1691,6 +1694,7 @@ fn every_tool_says_whether_it_holds_an_outsiders_words() {
         ("message_bot", "the caller's own words, and only a writer's start a turn (docs/code/bots.md §7.2)"),
         ("stop_bot_session", "the session as it ends"),
         ("report", "nothing: the bot's own report goes in"),
+        ("remember", "the note as kept, from the bot or its admins"),
     ];
     let mut tools: Vec<&str> = code_control::mcp::ROUTES.iter().map(|r| r.0).collect();
     tools.dedup();

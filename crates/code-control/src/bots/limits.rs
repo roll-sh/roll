@@ -1,0 +1,246 @@
+//! What holds or refuses a turn once its credential is decided (docs/code/bots.md §6.6, 8 to 18):
+//! two live sessions per plan account (`plan_busy`), unattended work pausing at 80% of a plan's
+//! window until it resets (`plan_paced`, §5.8), money reserved before a turn on a key is
+//! dispatched (`budget`, §7.4), and the turns-per-session-per-day cap (`cap`, §7.5). Each reads
+//! now; the reservation is made in the same write that checks the budget.
+
+use super::turn::TurnRow;
+use super::{BotRow, parse_json};
+use crate::agents::store::MachineRow;
+use crate::db::now;
+use crate::{Code, Result, new_id};
+use code_sql::{Conn, OptionalExtension, params};
+use serde_json::{Value, json};
+
+/// Live sessions one plan account runs at once (§6.6, 8).
+pub(crate) const PLAN_LIVE: usize = 2;
+/// Unattended work stops at this share of any plan window (§5.8).
+pub(crate) const PACE_PERCENT: f64 = 80.0;
+/// Turns one session takes a day before it waits for a person (§7.5).
+pub(crate) const TURNS_A_DAY: i64 = 50;
+/// A turn on a key reserves at least this (§7.4).
+pub(crate) const MIN_ESTIMATE_USD: f64 = 0.5;
+/// A bot on a key with no monthly budget set has this one (§3.2).
+pub(crate) const KEY_MONTHLY_USD: f64 = 50.0;
+/// A turn's longest run when its bot sets none (§7.4).
+pub(crate) const TURN_MINUTES: i64 = 60;
+
+/// A provider's name as people read it: `claude` → `Claude`.
+fn provider_name(id: &str) -> String {
+    let mut c = id.chars();
+    c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+}
+
+fn is_plan(credential: &Value) -> bool {
+    matches!(credential["mode"].as_str(), Some("owner_plan" | "asker_plan"))
+}
+
+/// The start of today and of this month (UTC), in Unix seconds; and the month as `2026-12`.
+fn today_and_month() -> (i64, i64, String, String) {
+    use chrono::{Datelike, Utc};
+    let d = Utc::now().date_naive();
+    let day = d.and_hms_opt(0, 0, 0).map_or(0, |t| t.and_utc().timestamp());
+    let month = chrono::NaiveDate::from_ymd_opt(d.year(), d.month(), 1).and_then(|m| m.and_hms_opt(0, 0, 0)).map_or(0, |t| t.and_utc().timestamp());
+    (day, month, format!("{:04}-{:02}", d.year(), d.month()), d.format("%B").to_string())
+}
+
+/// §7.5: an unattended turn past the session's turns today is refused; a person's ask isn't.
+pub(crate) fn cap(code: &Code, bot: &BotRow, t: &TurnRow) -> Result<Option<String>> {
+    if t.attended {
+        return Ok(None);
+    }
+    let (day, ..) = today_and_month();
+    let n: i64 = code.db.sql().query_row("SELECT COUNT(*) FROM bot_turns WHERE session_id = ? AND created_at >= ? AND id != ?", params![t.session, day, t.id], |r| r.get(0))?;
+    Ok((n >= TURNS_A_DAY).then(|| format!("@{} has taken {TURNS_A_DAY} turns on this today. It picks up tomorrow, or when you ask.", bot.handle)))
+}
+
+/// §6.6, 8: a plan account already running [`PLAN_LIVE`] sessions holds the next.
+pub(crate) fn plan_busy(code: &Code, t: &TurnRow, credential: &Value) -> Result<Option<String>> {
+    if !is_plan(credential) {
+        return Ok(None);
+    }
+    let rows: Vec<(String, Option<String>)> = code.db.sql().query(
+        "SELECT session_id, credential FROM bot_turns WHERE state IN ('dispatching', 'running', 'waiting', 'stopping') AND session_id != ? AND credential IS NOT NULL",
+        [t.session.as_str()],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let mut live = std::collections::BTreeSet::new();
+    for (session, c) in rows {
+        let c = parse_json(c.as_deref().unwrap_or("{}"), Value::Null);
+        if is_plan(&c) && c["plan_of"] == credential["plan_of"] && c["provider"] == credential["provider"] {
+            live.insert(session);
+        }
+    }
+    let whose = credential["plan_of"].as_str().unwrap_or("its");
+    let provider = provider_name(credential["provider"].as_str().unwrap_or_default());
+    Ok((live.len() >= PLAN_LIVE).then(|| format!("@{whose}'s {provider} plan already has {PLAN_LIVE} bot sessions running.")))
+}
+
+/// §5.8: an unattended turn on a plan whose window on the home is at [`PACE_PERCENT`] or more
+/// waits until it resets: `(resets_at in seconds, the words)`. A window whose reset has passed
+/// says nothing any more.
+pub(crate) fn paced(bot: &BotRow, t: &TurnRow, credential: &Value, m: &MachineRow) -> Option<(i64, String)> {
+    if t.attended || !is_plan(credential) {
+        return None;
+    }
+    let p = m.info.as_ref()?.providers.iter().find(|p| p.id.0 == bot.provider)?;
+    let now_ms = code_sql::now_ms().max(0) as u64;
+    let w = p
+        .usage_limits
+        .as_ref()?
+        .windows
+        .iter()
+        .filter(|w| w.used_percent >= PACE_PERCENT && w.resets_at.is_some_and(|r| r > now_ms))
+        .max_by_key(|w| w.resets_at)?;
+    let resets = (w.resets_at? / 1000) as i64;
+    let whose = credential["plan_of"].as_str().map_or_else(|| "the".to_string(), |p| format!("@{p}'s"));
+    let at = chrono::DateTime::from_timestamp(resets, 0).map(|d| d.format("%H:%M").to_string()).unwrap_or_default();
+    Some((
+        resets,
+        format!(
+            "until {at}: {whose} {} plan is at {:.0}% of its {} window, and work no one is waiting for stops at {PACE_PERCENT:.0}%.",
+            p.name,
+            w.used_percent,
+            w.label.to_lowercase()
+        ),
+    ))
+}
+
+/// A turn's real cost, its usage's `usd` (keys only).
+fn usd_of(usage: &str) -> f64 {
+    parse_json(usage, json!({}))["usd"].as_f64().unwrap_or(0.0)
+}
+
+/// §7.4: before a turn on a key is dispatched, its estimate (the bot's last 10 turns' median, at
+/// least [`MIN_ESTIMATE_USD`]) is reserved in the same write that checks the session's, the bot's
+/// month's and the owner's month's budgets. `Some(words)` holds the turn (`budget`). A turn
+/// already holding a reservation keeps it.
+pub(crate) fn reserve(code: &Code, bot: &BotRow, t: &TurnRow, credential: &Value) -> Result<Option<String>> {
+    if credential["mode"] != "endpoint" {
+        return Ok(None);
+    }
+    let budget = parse_json(&bot.budget, json!({}));
+    let monthly = budget["monthly_usd"].as_f64().unwrap_or(KEY_MONTHLY_USD);
+    let session_cap = budget["session_usd"].as_f64();
+    let minutes = budget["turn_minutes"].as_i64().unwrap_or(TURN_MINUTES);
+    let (_, month_start, month, month_name) = today_and_month();
+    let owner_name = code.owner_name_of(&bot.owner_id);
+    let held = code.db.sql().write(|c| -> code_sql::Result<Option<String>> {
+        let now_ms = code_sql::now_ms();
+        if c.query_row("SELECT COUNT(*) FROM bot_reservations WHERE turn_id = ?", [t.id.as_str()], |r| r.get::<_, i64>(0))? > 0 {
+            return Ok(None);
+        }
+        let last: Vec<String> = c.query(
+            "SELECT t.usage FROM bot_turns t JOIN bot_sessions s ON s.id = t.session_id WHERE s.bot_id = ? AND t.ended_at IS NOT NULL ORDER BY t.ended_at DESC LIMIT 10",
+            [bot.id.as_str()],
+            |r| r.get(0),
+        )?;
+        let mut costs: Vec<f64> = last.iter().map(|u| usd_of(u)).filter(|u| *u > 0.0).collect();
+        costs.sort_by(f64::total_cmp);
+        let estimate = costs.get(costs.len() / 2).copied().unwrap_or(0.0).max(MIN_ESTIMATE_USD);
+        // What's spent this month, and what's reserved and not lapsed, by the bot, its session
+        // and its owner's bots.
+        let spent = |c: &Conn<'_>, filter: &str, arg: &str| -> code_sql::Result<f64> {
+            let usages: Vec<String> = c.query(
+                &format!("SELECT t.usage FROM bot_turns t JOIN bot_sessions s ON s.id = t.session_id JOIN bots b ON b.id = s.bot_id WHERE {filter} = ? AND t.created_at >= ?"),
+                params![arg, month_start],
+                |r| r.get(0),
+            )?;
+            let reserved: Vec<f64> = c.query(
+                &format!(
+                    "SELECT v.usd FROM bot_reservations v JOIN bot_turns t ON t.id = v.turn_id JOIN bot_sessions s ON s.id = t.session_id JOIN bots b ON b.id = s.bot_id \
+                     WHERE {filter} = ? AND v.expires_at > ?"
+                ),
+                params![arg, now_ms],
+                |r| r.get(0),
+            )?;
+            Ok(usages.iter().map(|u| usd_of(u)).sum::<f64>() + reserved.iter().sum::<f64>())
+        };
+        if let Some(cap) = session_cap
+            && spent(c, "s.id", &t.session)? + estimate > cap
+        {
+            return Ok(Some(format!("@{} has used this session's ${cap:.2}. An admin can raise it in @{} → Budget.", bot.handle, bot.handle)));
+        }
+        if spent(c, "b.id", &bot.id)? + estimate > monthly {
+            return Ok(Some(format!("@{} has used its ${monthly:.2} for {month_name}. An admin can raise it in @{} → Budget.", bot.handle, bot.handle)));
+        }
+        let owner_cap: Option<f64> =
+            c.query_row("SELECT monthly_cap_usd FROM owner_billing WHERE owner_id = ?", [bot.owner_id.as_str()], |r| r.get(0)).optional()?.flatten();
+        if let Some(cap) = owner_cap
+            && spent(c, "b.owner_id", &bot.owner_id)? + estimate > cap
+        {
+            return Ok(Some(format!("{owner_name}'s bots have used its ${cap:.2} for {month_name}. An admin can raise it in Settings → Billing.")));
+        }
+        c.execute(
+            "INSERT INTO bot_reservations (id, owner_id, bot_id, turn_id, goal_id, month, usd, expires_at, created_at) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?) ON CONFLICT (turn_id) DO NOTHING",
+            params![new_id("brs"), bot.owner_id, bot.id, t.id, month, estimate, now_ms + (minutes + 10) * 60_000, now()],
+        )?;
+        c.execute("UPDATE bot_turns SET reserved_usd = ? WHERE id = ?", params![estimate, t.id])?;
+        Ok(None)
+    })?;
+    Ok(held)
+}
+
+/// While a turn runs its reservation is kept alive (it lapses if roll stops following it): renewed
+/// when it has less than ten minutes left.
+pub(crate) fn renew(code: &Code, turn: &str, minutes: i64) -> Result<()> {
+    let now_ms = code_sql::now_ms();
+    code.db.sql().execute(
+        "UPDATE bot_reservations SET expires_at = ? WHERE turn_id = ? AND expires_at < ?",
+        params![now_ms + (minutes + 10) * 60_000, turn, now_ms + 10 * 60_000],
+    )?;
+    Ok(())
+}
+
+/// A turn's usage as `bot_turns.usage` keeps it (§10.6 `TurnUsage`): tokens and minutes from the
+/// run, and dollars only on a key (a plan's turns cost no money per turn). Written when it changed.
+pub(crate) fn record_usage(code: &Code, t: &TurnRow, run: &agent_proto::Run, credential: &Value) -> Result<()> {
+    let started = t.started_at.unwrap_or(t.created_at);
+    let usd = if credential["mode"] == "endpoint" { run.usage.cost_usd } else { None };
+    let u = &run.usage;
+    let usage = json!({
+        "tokens": u.input_tokens + u.output_tokens,
+        "minutes": ((now() - started).max(0) + 59) / 60,
+        "usd": usd,
+        "input": u.input_tokens, "output": u.output_tokens, "cache_read": u.cached_tokens,
+    })
+    .to_string();
+    code.db.sql().execute("UPDATE bot_turns SET usage = ? WHERE id = ? AND usage != ?", params![usage, t.id, usage])?;
+    Ok(())
+}
+
+impl Code {
+    /// Wake the held turns waiting for `reason` (a plan's session ending wakes `plan_busy`).
+    pub(crate) fn wake_reason(&self, reason: &str) -> Result<()> {
+        let owners = self.db.sql().write(|c| -> code_sql::Result<std::collections::BTreeSet<String>> {
+            let rows: Vec<(String, String)> = c.query(
+                "SELECT t.automation_run, b.owner_id FROM bot_turns t JOIN bot_sessions s ON s.id = t.session_id JOIN bots b ON b.id = s.bot_id \
+                 WHERE t.state = 'held' AND t.reason = ? AND t.automation_run IS NOT NULL",
+                [reason],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let mut woke = std::collections::BTreeSet::new();
+            for (run, owner) in rows {
+                if crate::agents::automations::registry::wake_run(c, &run)? {
+                    woke.insert(owner);
+                }
+            }
+            Ok(woke)
+        })?;
+        for o in owners {
+            self.wake_automations(&o);
+        }
+        Ok(())
+    }
+}
+
+/// Inside a write: a turn's reservation goes (it ended: its real cost is its `usage`).
+pub(crate) fn release(c: &Conn<'_>, turn: &str) -> code_sql::Result<()> {
+    c.execute("DELETE FROM bot_reservations WHERE turn_id = ?", [turn])?;
+    Ok(())
+}
+
+/// A turn's longest run, in minutes (`budget.turn_minutes`).
+pub(crate) fn turn_minutes(bot: &BotRow) -> i64 {
+    parse_json(&bot.budget, json!({}))["turn_minutes"].as_i64().filter(|m| *m > 0).unwrap_or(TURN_MINUTES)
+}

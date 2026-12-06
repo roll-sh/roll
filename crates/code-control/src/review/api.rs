@@ -123,7 +123,10 @@ async fn request(State(code): S, caller: Caller, Path(id): Path<String>, B(b): B
         Some(Value::Bool(v)) => *v,
         Some(_) => return Err(Error::Invalid("required must be true or false".into())),
     };
-    code.request_review(&r, &c, &reviewer, required)?;
+    // A bot reviewer opens its session in the same write as the request (bots.md §5.4).
+    if code.request_bot_review(&caller, &r, &c, &reviewer, required)?.is_none() {
+        code.request_review(&r, &c, &reviewer, required)?;
+    }
     Ok((StatusCode::CREATED, Json(code.review_requests_view(&c)?)))
 }
 

@@ -80,7 +80,8 @@ async fn world() -> World {
         let (s, v) = w.a.req("POST", &format!("/v1/code/repos/{owner}/{name}/land"), Some(json!({ "message": "init", "files": files })), A).await;
         assert_eq!(s, StatusCode::OK, "{v}");
     }
-    let body = json!({ "handle": "rev", "display_name": "Rev", "provider": "claude", "home": { "kind": "sandbox" }, "instructions": "Review carefully.",
+    // On acme's own plan: an org's default (`auto`) is each asker's, which slice 7's tests set up.
+    let body = json!({ "handle": "rev", "display_name": "Rev", "provider": "claude", "home": { "kind": "sandbox" }, "instructions": "Review carefully.", "credential": "owner_plan",
         "access": [{ "repo": "acme/web", "level": "write" }, { "repo": "acme/infra", "level": "read" }] });
     let (s, v) = w.a.req("POST", "/v1/code/agents/acme/bots", Some(body), A).await;
     assert_eq!(s, StatusCode::CREATED, "{v}");
@@ -306,6 +307,7 @@ const PATIENCE: std::time::Duration = std::time::Duration::from_secs(60);
 /// `bot.start` (a new thread, or the session's own on a later turn), and ends a run when the
 /// test says (`finish`) or when it's interrupted.
 struct Home {
+    machine: String,
     commands: Arc<Mutex<Vec<(String, Command)>>>,
     out: mpsc::UnboundedSender<DaemonFrame>,
     seq: Arc<AtomicU64>,
@@ -333,8 +335,17 @@ fn send(out: &mpsc::UnboundedSender<DaemonFrame>, seq: &AtomicU64, es: Vec<Value
 }
 
 impl Home {
+    /// acme's machine, as rev's home.
     async fn start(w: &World, url: &str) -> Home {
-        let (s, v) = w.a.req("POST", "/v1/code/agents/acme/machines", Some(json!({ "name": "box" })), A).await;
+        let home = Home::connect(w, url, "acme").await;
+        let (s, v) = w.a.req("PATCH", "/v1/code/agents/acme/bots/rev", Some(json!({ "home": { "kind": "machine", "id": home.machine } })), A).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        home
+    }
+
+    /// A machine of `owner`'s, online.
+    async fn connect(w: &World, url: &str, owner: &str) -> Home {
+        let (s, v) = w.a.req("POST", &format!("/v1/code/agents/{owner}/machines"), Some(json!({ "name": format!("{owner}-box") })), A).await;
         assert_eq!(s, StatusCode::CREATED, "{v}");
         let machine = v["machine"]["id"].as_str().unwrap().to_string();
         let token = v["token"].as_str().unwrap().to_string();
@@ -349,7 +360,7 @@ impl Home {
         let (out, mut outq) = mpsc::unbounded_channel::<DaemonFrame>();
         let commands = Arc::new(Mutex::new(Vec::new()));
         let seq = Arc::new(AtomicU64::new(10));
-        let home = Home { commands: commands.clone(), out: out.clone(), seq: seq.clone() };
+        let home = Home { machine: machine.clone(), commands: commands.clone(), out: out.clone(), seq: seq.clone() };
         send(&out, &seq, vec![json!({ "kind": "project", "id": "prj_web", "name": "web", "path": "/src/web", "repo": { "owner": "acme", "repo": "web" }, "created_at": 1, "updated_at": 1 })]);
         tokio::spawn(async move {
             // Each thread's runs so far.
@@ -394,15 +405,13 @@ impl Home {
         });
         let deadline = tokio::time::Instant::now() + PATIENCE;
         loop {
-            let (_, v) = w.a.req("GET", "/v1/code/agents/acme/machines", None, A).await;
+            let (_, v) = w.a.req("GET", &format!("/v1/code/agents/{owner}/machines"), None, A).await;
             if v.as_array().unwrap().iter().any(|m| m["id"] == machine.as_str() && m["online"] == true) {
                 break;
             }
             assert!(tokio::time::Instant::now() < deadline, "the home never came online");
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
-        let (s, v) = w.a.req("PATCH", "/v1/code/agents/acme/bots/rev", Some(json!({ "home": { "kind": "machine", "id": machine } })), A).await;
-        assert_eq!(s, StatusCode::OK, "{v}");
         home
     }
 
@@ -448,9 +457,15 @@ fn started(c: &(String, Command)) -> (String, Option<String>, String, String, St
 impl World {
     /// The session `id`, as the admin reads it, once `f` holds.
     async fn session_until(&self, id: &str, what: &str, f: impl Fn(&Value) -> bool) -> Value {
+        self.bot_session_until("acme/rev", id, what, f).await
+    }
+
+    /// A session of the bot `owner/handle`, as the admin reads it, once `f` holds.
+    async fn bot_session_until(&self, bot: &str, id: &str, what: &str, f: impl Fn(&Value) -> bool) -> Value {
+        let (owner, handle) = bot.split_once('/').unwrap();
         let deadline = tokio::time::Instant::now() + PATIENCE;
         loop {
-            let (_, v) = self.a.req("GET", &format!("/v1/code/agents/acme/bots/rev/sessions/{id}"), None, A).await;
+            let (_, v) = self.a.req("GET", &format!("/v1/code/agents/{owner}/bots/{handle}/sessions/{id}"), None, A).await;
             if f(&v) {
                 return v;
             }
@@ -600,4 +615,575 @@ async fn a_run_without_its_report_fails_visibly() {
         (Some("no_report"), Some("Failed: @rev stopped without saying what it did. Its last step was: I looked around the retry loop."), Some("failed")),
         "{v}"
     );
+}
+
+// ── slice 5: delegating, reviews, checks ──
+
+/// §5.3: a writer delegates an issue to a bot: in one write the item names the bot (and the
+/// writer answers for it), the bot's session opens with its tracking comment and a `delegate`
+/// turn, and its inbox has the wake-up. The same delegate again is nothing new; a bot that
+/// can't reach the repo, or a name that's no bot, is refused; clearing it stops the session.
+#[tokio::test]
+async fn delegating_an_issue_opens_a_session() {
+    let w = world().await;
+    let (_, item) = w.a.req("POST", "/v1/code/repos/acme/web/work", Some(json!({ "title": "the retry test is flaky" })), A).await;
+    let id = item["id"].as_str().unwrap().to_string();
+    let path = format!("/v1/code/work/{id}");
+    assert_eq!(w.as_person("bo", "PATCH", &path, Some(json!({ "delegate": "rev" }))).await.0, StatusCode::FORBIDDEN, "a reader doesn't delegate");
+    let (s, e) = w.as_person("ana", "PATCH", &path, Some(json!({ "delegate": "ghost" }))).await;
+    assert_eq!((s, e["code"].as_str()), (StatusCode::BAD_REQUEST, Some("not_a_bot")), "{e}");
+
+    let (s, v) = w.as_person("ana", "PATCH", &path, Some(json!({ "delegate": "rev" }))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!((v["assignee"]["kind"].as_str(), v["assignee"]["name"].as_str()), (Some("person"), Some("ana")), "the delegator answers for it: {v}");
+    assert_eq!((v["delegate"]["kind"].as_str(), v["delegate"]["name"].as_str(), v["delegate"]["display_name"].as_str()), (Some("bot"), Some("rev"), Some("Rev")), "{v}");
+    let sessions = w.a.req("GET", &format!("{path}/bot-sessions"), None, A).await.1;
+    let s0 = &sessions[0];
+    assert_eq!((sessions.as_array().unwrap().len(), s0["started_by"].as_str(), s0["turns"][0]["origin"].as_str(), s0["turns"][0]["state"].as_str()), (1, Some("ana"), Some("delegate"), Some("queued")), "{sessions}");
+    assert!(s0["turns"][0]["message"].as_str().is_some_and(|m| m.contains("request_review") && m.contains("@ana")), "{sessions}");
+    let (_, comments) = w.as_person("ana", "GET", &format!("{path}/comments"), None).await;
+    assert_eq!((comments[0]["tracking"].as_bool(), comments[0]["body"].as_str()), (Some(true), Some("Queued.")), "{comments}");
+    let inbox = |kind: &str| w.a.code.db.sql().query_row("SELECT COUNT(*) FROM bot_inbox WHERE kind = ?", [kind], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!(inbox("delegate"), 1);
+    // Again: nothing new.
+    assert_eq!(w.as_person("ana", "PATCH", &path, Some(json!({ "delegate": "acme/rev" }))).await.0, StatusCode::OK);
+    assert_eq!((inbox("delegate"), w.a.req("GET", &format!("{path}/bot-sessions"), None, A).await.1[0]["turn_count"].as_i64()), (1, Some(1)));
+    // Ana's notes: rev has no access there.
+    let (_, note) = w.as_person("ana", "POST", "/v1/code/repos/ana/notes/work", Some(json!({ "title": "todo" }))).await;
+    let (s, e) = w.as_person("ana", "PATCH", &format!("/v1/code/work/{}", note["id"].as_str().unwrap()), Some(json!({ "delegate": "acme/rev" }))).await;
+    assert_eq!((s, e["code"].as_str()), (StatusCode::FORBIDDEN, Some("cannot_summon")), "{e}");
+    // Taken back: the session stops; Ana still answers for it.
+    let (s, v) = w.as_person("ana", "PATCH", &path, Some(json!({ "delegate": null }))).await;
+    assert_eq!((s, v["delegate"].clone(), v["assignee"]["name"].as_str()), (StatusCode::OK, Value::Null, Some("ana")), "{v}");
+    let s0 = &w.a.req("GET", &format!("{path}/bot-sessions"), None, A).await.1[0];
+    assert_eq!((s0["open"].as_bool(), s0["ended"].as_str(), s0["turns"][0]["state"].as_str()), (Some(false), Some("stopped"), Some("stopped")), "{s0}");
+}
+
+/// §5.5: a failed check on the head a bot pushed wakes it, unattended, on the same session and
+/// branch, with the check's output fenced; the same head failing again adds nothing; after three
+/// tries it stops and opens a `blocked` request instead of a fourth turn.
+#[tokio::test]
+async fn a_failed_check_wakes_the_bot_at_most_three_times() {
+    let w = world().await;
+    w.a.code.automations.set_tick(std::time::Duration::from_millis(50));
+    let url = w.a.serve().await;
+    let home = Home::start(&w, &url).await;
+    let change = w.change("acme/web").await;
+    let (_, c) = w.as_person("ana", "POST", &format!("/v1/code/changes/{change}/comments"), Some(json!({ "body": "@rev make the retry test pass" }))).await;
+    let session = c["acks"][0]["session"].as_str().unwrap().to_string();
+    let thread = "thr_bot1";
+    let fail = json!({ "name": "test", "status": "failure", "summary": "running 3 tests\nFAILED retry::backoff\nassertion failed: left == right" });
+    let check_turns = || w.a.code.db.sql().query_row("SELECT COUNT(*) FROM bot_turns WHERE origin = ?", ["check"], |r| r.get::<_, i64>(0)).unwrap();
+    for n in 1..=4u32 {
+        // The bot's turn n pushes a revision with its token, reports and ends.
+        let (_, _, _, _, token) = started(&home.nth("bot.start", n as usize).await);
+        let body = json!({ "message": format!("try {n}"), "files": { "retry.rs": { "content": format!("// try {n}\n") } } });
+        let (s, v) = w.a.req("POST", &format!("/v1/code/changes/{change}/revise"), Some(body), Some(&token)).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(w.report(&session, &token, json!({ "status": "done", "summary": format!("Pushed try {n}.") })).await, StatusCode::NO_CONTENT);
+        home.finish(thread, n, "completed");
+        w.session_until(&session, "the turn done", |v| v["turns"][n as usize - 1]["state"] == "done").await;
+        // Its head fails.
+        let (s, v) = w.a.req("POST", &format!("/v1/code/changes/{change}/checks"), Some(fail.clone()), A).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        if n == 4 {
+            break;
+        }
+        let (_, _, prompt, branch, _) = started(&home.nth("bot.start", n as usize + 1).await);
+        assert!(prompt.contains("## Why you're running") && prompt.contains("kind=\"message\"") && prompt.contains("FAILED retry::backoff"), "the check's output, fenced: {prompt}");
+        assert!(!branch.starts_with("bot/") || branch.starts_with("bot/rev/"), "{branch}");
+        let v = w.session_until(&session, "the check turn", |v| v["turns"][n as usize]["origin"] == "check").await;
+        assert_eq!((v["turns"][n as usize]["principal"].as_str(), v["turns"][n as usize]["asked_by"].clone()), (Some("ana"), Value::Null), "unattended, within Ana's rights: {v}");
+        // The same head again: nothing more.
+        w.a.req("POST", &format!("/v1/code/changes/{change}/checks"), Some(fail.clone()), A).await;
+        assert_eq!(check_turns(), n as i64);
+    }
+    // The fourth failure: no turn, a blocked request.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!((check_turns(), home.sent("bot.start").len()), (3, 4));
+    let (kind, payload): (String, String) = w.a.code.db.sql().query_row("SELECT kind, payload FROM bot_requests WHERE session_id = ?", [session.as_str()], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    let payload: Value = serde_json::from_str(&payload).unwrap();
+    assert_eq!((kind.as_str(), payload["body"].as_str()), ("blocked", Some("I couldn't get `test` green after 3 tries. Last error: assertion failed: left == right")));
+}
+
+// ── slice 6: instructions and memory ──
+
+/// §7.8: what a bot learns in a private repo is private and never loads once it works in a public
+/// one (the turn's `loaded` lists it as skipped); what its people wrote for everywhere loads. Its
+/// instructions are revisions: an edit against an old one is `stale_rev`, and the next turn reads
+/// the latest.
+#[tokio::test]
+async fn private_memory_never_loads_in_a_public_repo() {
+    let w = world().await;
+    w.a.code.automations.set_tick(std::time::Duration::from_millis(50));
+    let url = w.a.serve().await;
+    let home = Home::start(&w, &url).await;
+    let bot = "/v1/code/agents/acme/bots/rev";
+    // In acme/web, private: the bot remembers two things with its turn's token.
+    let change = w.change("acme/web").await;
+    let (_, c) = w.as_person("ana", "POST", &format!("/v1/code/changes/{change}/comments"), Some(json!({ "body": "@rev look at the retry loop" }))).await;
+    let session = c["acks"][0]["session"].as_str().unwrap().to_string();
+    let (_, _, _, _, token) = started(&home.nth("bot.start", 1).await);
+    let t = Some(token.as_str());
+    let (s, web) = w.a.req("POST", &format!("{bot}/memory"), Some(json!({ "text": "web's tests need `just db` first", "repo": "acme/web" })), t).await;
+    assert_eq!((s, web["private"].as_bool(), web["source"]["kind"].as_str(), web["source"]["session"].as_str()), (StatusCode::CREATED, Some(true), Some("turn"), Some(session.as_str())), "{web}");
+    let (s, learned) = w.a.req("POST", &format!("{bot}/memory"), Some(json!({ "text": "the billing service is down on Fridays", "repo": null })), t).await;
+    assert_eq!((s, learned["private"].as_bool(), learned["repo"].clone()), (StatusCode::CREATED, Some(true), Value::Null), "learned in a private repo: {learned}");
+    assert_eq!(w.a.req("POST", &format!("{bot}/memory"), Some(json!({ "text": "x", "repo": "ana/notes" })), t).await.0, StatusCode::BAD_REQUEST, "not its repo");
+    assert_eq!(w.as_person("bo", "POST", &format!("{bot}/memory"), Some(json!({ "text": "x" }))).await.0, StatusCode::FORBIDDEN, "a member who doesn't manage it");
+    // Its admin writes one for everywhere, and edits the instructions.
+    let (_, mine) = w.a.req("POST", &format!("{bot}/memory"), Some(json!({ "text": "Prefer small commits." })), A).await;
+    assert_eq!((mine["private"].as_bool(), mine["source"]["kind"].as_str()), (Some(false), Some("person")), "{mine}");
+    let (s, i) = w.a.req("PUT", &format!("{bot}/instructions"), Some(json!({ "text": "Review carefully. Say what you ran.", "base_rev": 1 })), A).await;
+    assert_eq!((s, i["rev"].as_i64(), i["revisions"].as_array().map(Vec::len)), (StatusCode::OK, Some(2), Some(2)), "{i}");
+    let (s, e) = w.a.req("PUT", &format!("{bot}/instructions"), Some(json!({ "text": "Be quick.", "base_rev": 1 })), A).await;
+    assert_eq!((s, e["code"].as_str()), (StatusCode::CONFLICT, Some("stale_rev")), "{e}");
+    assert_eq!(w.as_person("bo", "GET", &format!("{bot}/instructions/1"), None).await.1["text"].as_str(), Some("Review carefully."));
+    assert_eq!(w.as_person("bo", "GET", &format!("{bot}/memory?repo=acme/web"), None).await.1.as_array().map(Vec::len), Some(1));
+    assert_eq!(w.report(&session, &token, json!({ "status": "done", "summary": "Looked." })).await, StatusCode::NO_CONTENT);
+    home.finish("thr_bot1", 1, "completed");
+    w.session_until(&session, "the first turn done", |v| v["turns"][0]["state"] == "done").await;
+
+    // acme/web goes public: the private notes stay out of the next turn, and say so.
+    let (s, v) = w.a.req("PATCH", "/v1/code/repos/acme/web", Some(json!({ "visibility": "public" })), A).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    w.as_person("ana", "POST", &format!("/v1/code/changes/{change}/comments"), Some(json!({ "body": "@rev and the backoff" }))).await;
+    let (_, _, prompt, _, _) = started(&home.nth("bot.start", 2).await);
+    assert!(prompt.contains("Prefer small commits.") && prompt.contains("revision 2)\n\nReview carefully. Say what you ran."), "{prompt}");
+    assert!(!prompt.contains("just db") && !prompt.contains("billing service"), "private memory in a public repo: {prompt}");
+    let v = w.session_until(&session, "the second turn running", |v| v["turns"][1]["state"] == "running").await;
+    let loaded = &v["turns"][1]["loaded"];
+    assert_eq!((loaded["instructions_rev"].as_i64(), loaded["memory"].clone()), (Some(2), json!([mine["id"]])), "{loaded}");
+    let skipped: Vec<(&str, &str)> = loaded["skipped"].as_array().unwrap().iter().map(|s| (s["what"].as_str().unwrap(), s["why"].as_str().unwrap())).collect();
+    assert!(skipped.contains(&(web["id"].as_str().unwrap(), "private")) && skipped.contains(&(learned["id"].as_str().unwrap(), "private")), "{loaded}");
+    // Its admins edit and delete; the provenance says who.
+    let one = format!("{bot}/memory/{}", web["id"].as_str().unwrap());
+    let (_, edited) = w.a.req("PATCH", &one, Some(json!({ "text": "web's tests need `just db up` first" })), A).await;
+    assert_eq!((edited["edited_by"].as_str(), edited["source"]["kind"].as_str()), (Some("roll"), Some("turn")), "{edited}");
+    assert_eq!(w.a.req("DELETE", &one, None, A).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(w.a.req("DELETE", &one, None, A).await.0, StatusCode::NOT_FOUND);
+}
+
+// ── slice 7: settings and each asker's plan ──
+
+impl World {
+    /// `person`'s own machine, set up as their plan for bots in acme (§3.3).
+    async fn plan_on(&self, url: &str, person: &str) -> Home {
+        let home = Home::connect(self, url, person).await;
+        let body = json!({ "home": { "kind": "machine", "id": home.machine }, "providers": ["claude"] });
+        let (s, v) = self.as_person(person, "PUT", "/v1/code/agents/acme/bots/me", Some(body)).await;
+        assert_eq!((s, v["home"]["id"].as_str(), v["home_online"].as_bool()), (StatusCode::OK, Some(home.machine.as_str()), Some(true)), "{v}");
+        home
+    }
+
+    /// acme's key, as the endpoint `ep`.
+    async fn org_key(&self) {
+        let body = json!({ "name": "Org key", "kind": "anthropic", "base_url": "https://llm.example" });
+        let (s, v) = self.a.req("PUT", "/v1/code/agents/acme/endpoints/ep", Some(body), A).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+    }
+
+    async fn settings(&self, body: Value) {
+        let (s, v) = self.a.req("PUT", "/v1/code/agents/acme/bots/settings", Some(body), A).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+    }
+
+    /// `who` mentions `body` on a new change in acme/web: the change and the first ack's session.
+    async fn mention(&self, who: &str, body: &str) -> (String, String) {
+        let change = self.change("acme/web").await;
+        let (s, c) = self.as_person(who, "POST", &format!("/v1/code/changes/{change}/comments"), Some(json!({ "body": body }))).await;
+        assert_eq!(s, StatusCode::CREATED, "{c}");
+        (change, c["acks"][0]["session"].as_str().unwrap_or_default().to_string())
+    }
+}
+
+/// §3.4: every turn records the setting that chose its credential, whatever it chose: the bot's
+/// own, the owner's default (`auto` in an org is each asker's own plan, on their own home), a key
+/// the owner picked, and the pool, which holds the turn while the org has none. Each choice is in
+/// the audit log under its setting's name. (`owner.unattended`, `bot.teammates` and `request:…`
+/// are the next three tests'.)
+#[tokio::test]
+async fn every_turn_records_the_setting_that_chose_its_credential() {
+    let w = world().await;
+    w.a.code.automations.set_tick(std::time::Duration::from_millis(50));
+    let url = w.a.serve().await;
+    let home = Home::start(&w, &url).await;
+    let ana = w.plan_on(&url, "ana").await;
+    w.org_key().await;
+    let bot = "/v1/code/agents/acme/bots/rev";
+    // (the bot's credential, acme's settings, the mode, what decided it, the turn's state, where it runs)
+    let cases = [
+        ("owner_plan", json!({}), "owner_plan", "bot.credential", "running", Some(&home.machine)),
+        ("inherit", json!({ "default_credential": "auto" }), "asker_plan", "owner.default_credential", "running", Some(&ana.machine)),
+        ("inherit", json!({ "default_credential": "endpoint", "default_endpoint": "ep" }), "endpoint", "owner.default_credential", "running", Some(&home.machine)),
+        ("pool", json!({ "default_credential": "auto", "default_endpoint": null }), "pool", "bot.credential", "held", None),
+    ];
+    for (i, (credential, settings, mode, by, state, on)) in cases.into_iter().enumerate() {
+        assert_eq!(w.a.req("PATCH", bot, Some(json!({ "credential": credential })), A).await.0, StatusCode::OK);
+        w.settings(settings).await;
+        let body = json!({ "subject": { "kind": "chat" }, "message": "what does the retry loop do?", "key": format!("case{i}") });
+        let (s, v) = w.as_person("ana", "POST", &format!("{bot}/sessions"), Some(body)).await;
+        assert_eq!(s, StatusCode::CREATED, "{v}");
+        let session = v["id"].as_str().unwrap().to_string();
+        let v = w.session_until(&session, &format!("case {i} {state}"), |v| v["turns"][0]["state"] == state).await;
+        let t = &v["turns"][0];
+        assert_eq!((t["credential"]["mode"].as_str(), t["credential"]["decided_by"].as_str()), (Some(mode), Some(by)), "case {i}: {v}");
+        assert_eq!(t["home"]["id"].as_str(), on.map(String::as_str), "case {i}: {v}");
+        if state == "running" {
+            assert_eq!(w.as_person("ana", "POST", &format!("{bot}/sessions/{session}/stop"), Some(json!({}))).await.0, StatusCode::OK);
+            w.session_until(&session, "stopped", |v| v["turns"][0]["state"] == "stopped").await;
+        } else {
+            assert_eq!((t["reason"].as_str(), v["display"].as_str()), (Some("no_pool"), Some("blocked")), "{v}");
+        }
+    }
+    assert_eq!(w.a.req("PUT", "/v1/code/agents/acme/bots/settings", Some(json!({ "default_credential": "pool" })), A).await.1["code"].as_str(), Some("no_pool"));
+    let (_, log) = w.a.req("GET", &format!("{bot}/audit"), None, A).await;
+    let said: Vec<(&str, &str)> =
+        log.as_array().unwrap().iter().filter(|e| e["action"] == "turn.credential").map(|e| (e["detail"]["mode"].as_str().unwrap(), e["detail"]["decided_by"].as_str().unwrap())).collect();
+    for case in [("owner_plan", "bot.credential"), ("asker_plan", "owner.default_credential"), ("endpoint", "owner.default_credential"), ("pool", "bot.credential")] {
+        assert!(said.contains(&case), "{case:?}: {log}");
+    }
+}
+
+/// §5.6: a teammate who mentions a member's own bot doesn't spend the member's plan unasked. The
+/// member gets a `credential` request in their Needs you (Bo's own plan offered only once Bo has
+/// one), and their answer decides the turn (`request:…`): their plan on their home, or Bo's on
+/// his. Declining refuses it, saying so, and a request is answered once. `teammates: owner_plan`
+/// runs at once (`bot.teammates`); an org that turns members' bots off gets no ack.
+#[tokio::test]
+async fn a_teammate_on_a_personal_bot_asks_its_person() {
+    let w = world().await;
+    w.a.code.automations.set_tick(std::time::Duration::from_millis(50));
+    let url = w.a.serve().await;
+    w.set("bo", RepoPermission::Write);
+    let ana = Home::connect(&w, &url, "ana").await;
+    let body = json!({ "handle": "helper", "provider": "claude", "home": { "kind": "machine", "id": ana.machine }, "access": [{ "repo": "acme/web", "level": "write" }] });
+    let (s, v) = w.as_person("ana", "POST", "/v1/code/agents/ana/bots", Some(body)).await;
+    assert_eq!((s, v["personal"].as_bool(), v["teammates"].as_str()), (StatusCode::CREATED, Some(true), Some("ask_owner")), "{v}");
+    let bot = "ana/helper";
+    let answer = |id: &str| format!("/v1/code/agents/ana/bots/requests/{id}/answer");
+
+    // Bo asks: Ana is asked first.
+    let (_, session) = w.mention("bo", "@ana/helper fix the lint").await;
+    let v = w.bot_session_until(bot, &session, "asking", |v| v["requests"][0]["state"] == "open").await;
+    let (t, r) = (&v["turns"][0], &v["requests"][0]);
+    assert_eq!((t["state"].as_str(), t["reason"].as_str(), v["display"].as_str(), v["waiting_for"].as_str()), (Some("held"), Some("asking"), Some("needs_you"), Some("ana")), "{v}");
+    let options: Vec<&str> = r["options"].as_array().unwrap().iter().map(|o| o["id"].as_str().unwrap()).collect();
+    assert_eq!((r["kind"].as_str(), r["for_user"].as_str(), options), (Some("credential"), Some("ana"), vec!["mine", "decline"]), "Bo has no plan to offer: {r}");
+    let id = r["id"].as_str().unwrap().to_string();
+    let (_, inbox) = w.as_person("ana", "GET", "/v1/code/bots/inbox", None).await;
+    assert_eq!((inbox[0]["request"]["id"].as_str(), inbox[0]["bot"]["handle"].as_str(), inbox[0]["subject"]["kind"].as_str()), (Some(id.as_str()), Some("helper"), Some("change")), "{inbox}");
+    assert_eq!(w.as_person("bo", "GET", "/v1/code/bots/inbox", None).await.1, json!([]));
+    assert_eq!(w.as_person("bo", "POST", &answer(&id), Some(json!({ "option": "mine" }))).await.0, StatusCode::NOT_FOUND, "it isn't Bo's to answer");
+    let (s, a) = w.as_person("ana", "POST", &answer(&id), Some(json!({ "option": "mine" }))).await;
+    assert_eq!((s, a["state"].as_str(), a["answered_by"].as_str()), (StatusCode::OK, Some("answered"), Some("ana")), "{a}");
+    let (s, a) = w.as_person("ana", "POST", &answer(&id), Some(json!({ "option": "decline" }))).await;
+    assert_eq!((s, a["code"].as_str()), (StatusCode::CONFLICT, Some("answered")), "{a}");
+    ana.nth("bot.start", 1).await;
+    let v = w.bot_session_until(bot, &session, "running on Ana's plan", |v| v["turns"][0]["state"] == "running").await;
+    let c = &v["turns"][0]["credential"];
+    assert_eq!((c["decided_by"].as_str(), c["plan_of"].as_str(), v["turns"][0]["home"]["id"].as_str()), (Some(format!("request:{id}").as_str()), Some("ana"), Some(ana.machine.as_str())), "{v}");
+    w.as_person("bo", "POST", &format!("/v1/code/agents/ana/bots/helper/sessions/{session}/stop"), Some(json!({}))).await;
+
+    // Bo has a plan now: Ana may run it on his.
+    let bo = w.plan_on(&url, "bo").await;
+    let (_, session) = w.mention("bo", "@ana/helper and the docs").await;
+    let v = w.bot_session_until(bot, &session, "asking again", |v| v["requests"][0]["state"] == "open").await;
+    let r = &v["requests"][0];
+    assert_eq!(r["options"][1]["label"].as_str(), Some("Run on bo's plan"), "{r}");
+    w.as_person("ana", "POST", &answer(r["id"].as_str().unwrap()), Some(json!({ "option": "asker" }))).await;
+    bo.nth("bot.start", 1).await;
+    let v = w.bot_session_until(bot, &session, "running on Bo's plan", |v| v["turns"][0]["state"] == "running").await;
+    assert_eq!((v["turns"][0]["credential"]["plan_of"].as_str(), v["turns"][0]["home"]["id"].as_str()), (Some("bo"), Some(bo.machine.as_str())), "{v}");
+    w.as_person("bo", "POST", &format!("/v1/code/agents/ana/bots/helper/sessions/{session}/stop"), Some(json!({}))).await;
+
+    // Declined: refused, and the thread says so.
+    let (change, session) = w.mention("bo", "@ana/helper one more").await;
+    let v = w.bot_session_until(bot, &session, "asking a third time", |v| v["requests"][0]["state"] == "open").await;
+    w.as_person("ana", "POST", &answer(v["requests"][0]["id"].as_str().unwrap()), Some(json!({ "option": "decline" }))).await;
+    w.tracking_until(&change, "Can't start: @ana didn't run this. Mention a @acme bot instead.").await;
+    assert_eq!(w.bot_session_until(bot, &session, "refused", |v| v["turns"][0]["state"] == "refused").await["turns"][0]["reason"].as_str(), Some("declined"));
+
+    // Running teammates' asks on her plan without asking.
+    assert_eq!(w.as_person("ana", "PATCH", "/v1/code/agents/ana/bots/helper", Some(json!({ "teammates": "owner_plan" }))).await.0, StatusCode::OK);
+    let (_, session) = w.mention("bo", "@ana/helper last one").await;
+    ana.nth("bot.start", 2).await;
+    let v = w.bot_session_until(bot, &session, "running at once", |v| v["turns"][0]["state"] == "running").await;
+    assert_eq!((v["turns"][0]["credential"]["decided_by"].as_str(), v["requests"].clone()), (Some("bot.teammates"), json!([])), "{v}");
+
+    // acme turns members' bots off: no ack.
+    w.settings(json!({ "personal_bots": false })).await;
+    let change = w.change("acme/web").await;
+    let (_, c) = w.as_person("bo", "POST", &format!("/v1/code/changes/{change}/comments"), Some(json!({ "body": "@ana/helper again" }))).await;
+    assert_eq!(c["acks"], json!([]), "{c}");
+}
+
+/// §6.4: in an org whose bots run on each asker's own plan, an asker who has none is refused
+/// with the way to set one up, and never run on another member's (Ana's is set up and never used
+/// for Bo). Once the org offers a key the refusal offers it too, and Bo taking it runs the ask on
+/// the bot's own home, decided by his answer.
+#[tokio::test]
+async fn an_asker_without_a_plan_is_offered_setup_never_another_plan() {
+    let w = world().await;
+    w.a.code.automations.set_tick(std::time::Duration::from_millis(50));
+    let url = w.a.serve().await;
+    let home = Home::start(&w, &url).await;
+    let ana = w.plan_on(&url, "ana").await;
+    w.set("bo", RepoPermission::Write);
+    assert_eq!(w.a.req("PATCH", "/v1/code/agents/acme/bots/rev", Some(json!({ "credential": "inherit" })), A).await.0, StatusCode::OK);
+    let setup = "Can't start: You haven't set up a plan for bots in acme. **Set it up** (about 2 minutes)";
+    let (change, session) = w.mention("bo", "@rev fix the lint").await;
+    let t = w.tracking_until(&change, setup).await;
+    assert!(!t["body"].as_str().unwrap().contains("key"), "no key is offered: {t}");
+    let v = w.session_until(&session, "refused", |v| v["turns"][0]["state"] == "refused").await;
+    let c = &v["turns"][0]["credential"];
+    assert_eq!((v["turns"][0]["reason"].as_str(), c["mode"].as_str(), c["plan_of"].as_str()), (Some("asker_no_plan"), Some("asker_plan"), Some("bo")), "{v}");
+    assert_eq!(v["requests"], json!([]), "nothing to answer without a key: {v}");
+
+    // The org offers its key.
+    w.org_key().await;
+    w.settings(json!({ "asker_fallback": "ep" })).await;
+    let (change, session) = w.mention("bo", "@rev fix the lint, please").await;
+    let t = w.tracking_until(&change, setup).await;
+    assert!(t["body"].as_str().unwrap().ends_with(" · **Run on the org's key 'Org key'**"), "{t}");
+    let (_, inbox) = w.as_person("bo", "GET", "/v1/code/bots/inbox", None).await;
+    let r = &inbox[0]["request"];
+    assert_eq!((r["kind"].as_str(), r["options"][0]["id"].as_str(), r["session"].as_str()), (Some("credential"), Some("fallback"), Some(session.as_str())), "{inbox}");
+    let (s, a) = w.as_person("bo", "POST", &format!("/v1/code/agents/acme/bots/requests/{}/answer", r["id"].as_str().unwrap()), Some(json!({ "option": "fallback" }))).await;
+    assert_eq!(s, StatusCode::OK, "{a}");
+    home.nth("bot.start", 1).await;
+    let v = w.session_until(&session, "the ask again, on the key", |v| v["turns"][1]["state"] == "running").await;
+    let c = &v["turns"][1]["credential"];
+    assert_eq!(
+        (c["mode"].as_str(), c["endpoint_id"].as_str(), c["decided_by"].as_str(), v["turns"][1]["asked_by"].as_str()),
+        (Some("endpoint"), Some("ep"), Some(format!("request:{}", r["id"].as_str().unwrap()).as_str()), Some("bo")),
+        "{v}"
+    );
+    assert!(ana.sent("bot.start").is_empty(), "never on Ana's plan");
+}
+
+/// §6.4: work no one is waiting for never runs on an asker's plan. Ana's ask runs on her plan and
+/// home; the failed check that wakes the bot afterwards is unattended, so it waits
+/// (`no_unattended`) instead of spending her plan, and runs on the org's key once an admin sets
+/// one for unattended work (`owner.unattended`), on the bot's own home.
+#[tokio::test]
+async fn unattended_work_never_runs_on_an_askers_plan() {
+    let w = world().await;
+    w.a.code.automations.set_tick(std::time::Duration::from_millis(50));
+    let url = w.a.serve().await;
+    let home = Home::start(&w, &url).await;
+    let ana = w.plan_on(&url, "ana").await;
+    w.org_key().await;
+    assert_eq!(w.a.req("PATCH", "/v1/code/agents/acme/bots/rev", Some(json!({ "credential": "inherit" })), A).await.0, StatusCode::OK);
+    let (change, session) = w.mention("ana", "@rev make the retry test pass").await;
+    let (_, _, _, _, token) = started(&ana.nth("bot.start", 1).await);
+    let (s, v) = w.a.req("POST", &format!("/v1/code/changes/{change}/revise"), Some(json!({ "message": "try", "files": { "retry.rs": { "content": "// try\n" } } })), Some(&token)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(w.report(&session, &token, json!({ "status": "done", "summary": "Pushed a fix." })).await, StatusCode::NO_CONTENT);
+    ana.finish("thr_bot1", 1, "completed");
+    let v = w.session_until(&session, "Ana's turn done", |v| v["turns"][0]["state"] == "done").await;
+    assert_eq!(v["turns"][0]["credential"]["mode"].as_str(), Some("asker_plan"), "{v}");
+    let fail = json!({ "name": "test", "status": "failure", "summary": "FAILED retry::backoff" });
+    assert_eq!(w.a.req("POST", &format!("/v1/code/changes/{change}/checks"), Some(fail), A).await.0, StatusCode::OK);
+    let v = w.session_until(&session, "the check turn held", |v| v["turns"][1]["state"] == "held").await;
+    let t = &v["turns"][1];
+    assert_eq!(
+        (t["origin"].as_str(), t["reason"].as_str(), t["reason_text"].as_str(), t["credential"]["decided_by"].as_str()),
+        (Some("check"), Some("no_unattended"), Some("No credential for work no one is waiting for. An admin can set one in Settings → Bots."), Some("owner.unattended")),
+        "{v}"
+    );
+    // A key for unattended work: the held turn runs on it, on rev's home.
+    w.settings(json!({ "unattended": "endpoint", "unattended_endpoint": "ep" })).await;
+    home.nth("bot.start", 1).await;
+    let v = w.session_until(&session, "the check turn running", |v| v["turns"][1]["state"] == "running").await;
+    let t = &v["turns"][1];
+    assert_eq!((t["credential"]["mode"].as_str(), t["credential"]["decided_by"].as_str(), t["home"]["id"].as_str()), (Some("endpoint"), Some("owner.unattended"), Some(home.machine.as_str())), "{v}");
+    assert_eq!(ana.sent("bot.start").len(), 1, "the check never ran on Ana's plan");
+}
+
+// ── slice 8: pacing, budgets, caps, stops ──
+
+impl Home {
+    /// The home says again who it is (`provider.refresh`), its Claude plan's 5-hour window at
+    /// `percent`, resetting at `resets_at` (ms); back once the relay has saved it.
+    async fn plan_window(&self, w: &World, owner: &str, percent: f64, resets_at: u64) {
+        let mut info = common::daemon::info();
+        let mut claude = ProviderInfo::new(ProviderId("claude".into()), "Claude".into(), Default::default());
+        claude.usage_limits = Some(agent_proto::UsageLimits {
+            checked_at: resets_at.saturating_sub(5 * 3600 * 1000),
+            windows: vec![agent_proto::UsageWindow {
+                id: "five_hour".into(),
+                kind: agent_proto::UsageWindowKind::Session,
+                label: "5-hour".into(),
+                used_percent: percent,
+                resets_at: Some(resets_at),
+                window_minutes: Some(300),
+            }],
+            plan: Some("max".into()),
+        });
+        info.providers = vec![claude];
+        let _ = self.out.send(DaemonFrame::Hello { protocol: agent_proto::PROTOCOL, info });
+        let deadline = tokio::time::Instant::now() + PATIENCE;
+        loop {
+            let (_, v) = w.a.req("GET", &format!("/v1/code/agents/{owner}/machines"), None, A).await;
+            if v.to_string().contains("used_percent") {
+                return;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "the home's limits never arrived: {v}");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    /// The run ends, having cost `usd` as its provider reports it.
+    fn finish_costing(&self, thread: &str, ordinal: u32, usd: f64) {
+        let r = format!("run_{thread}_{ordinal}");
+        let mut run = run_json(&r, thread, ordinal, "completed");
+        run["usage"] = json!({ "input_tokens": 1000, "output_tokens": 200, "cost_usd": usd });
+        send(&self.out, &self.seq, vec![run, thread_json(thread, "idle", None, ordinal)]);
+    }
+}
+
+impl World {
+    /// A chat with rev, asked by `who`: its session.
+    async fn chat(&self, who: &str, key: &str) -> String {
+        let body = json!({ "subject": { "kind": "chat" }, "message": "what does the retry loop do?", "key": key });
+        let (s, v) = self.as_person(who, "POST", "/v1/code/agents/acme/bots/rev/sessions", Some(body)).await;
+        assert_eq!(s, StatusCode::CREATED, "{v}");
+        v["id"].as_str().unwrap().to_string()
+    }
+}
+
+/// §5.8: work no one is waiting for stops at 80% of a plan's window. Ana's ask runs although
+/// acme's Claude plan is at 82% of its 5-hour window; the failed check that wakes the bot after it
+/// is held (`plan_paced`, `resume_at` the window's reset), saying so, and runs once the window has
+/// reset.
+#[tokio::test]
+async fn unattended_turns_wait_at_80_percent_until_the_reset() {
+    let w = world().await;
+    w.a.code.automations.set_tick(std::time::Duration::from_millis(50));
+    let url = w.a.serve().await;
+    let home = Home::start(&w, &url).await;
+    let resets = (code_control::db::now_ms() + 6_000) as u64;
+    home.plan_window(&w, "acme", 82.0, resets).await;
+    let (change, session) = w.mention("ana", "@rev make the retry test pass").await;
+    let (_, _, _, _, token) = started(&home.nth("bot.start", 1).await);
+    let (s, v) = w.a.req("POST", &format!("/v1/code/changes/{change}/revise"), Some(json!({ "message": "try", "files": { "retry.rs": { "content": "// try\n" } } })), Some(&token)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(w.report(&session, &token, json!({ "status": "done", "summary": "Pushed a fix." })).await, StatusCode::NO_CONTENT);
+    home.finish("thr_bot1", 1, "completed");
+    w.session_until(&session, "Ana's turn done", |v| v["turns"][0]["state"] == "done").await;
+    let fail = json!({ "name": "test", "status": "failure", "summary": "FAILED retry::backoff" });
+    assert_eq!(w.a.req("POST", &format!("/v1/code/changes/{change}/checks"), Some(fail), A).await.0, StatusCode::OK);
+    let v = w.session_until(&session, "the check turn paced", |v| v["turns"][1]["reason"] == "plan_paced").await;
+    let t = &v["turns"][1];
+    assert_eq!((t["state"].as_str(), t["resume_at"].as_i64()), (Some("held"), Some((resets / 1000) as i64)), "{v}");
+    let said = "plan is at 82% of its 5-hour window, and work no one is waiting for stops at 80%.";
+    assert!(t["reason_text"].as_str().is_some_and(|r| r.starts_with("until ") && r.ends_with(&format!("@acme's Claude {said}"))), "{v}");
+    let tracking = w.tracking_until(&change, "Waiting until ").await;
+    assert!(tracking["body"].as_str().unwrap().ends_with(said), "{tracking}");
+    assert_eq!(home.sent("bot.start").len(), 1, "held, not started");
+    // The window resets: the turn runs.
+    home.nth("bot.start", 2).await;
+    let v = w.session_until(&session, "the check turn running", |v| v["turns"][1]["state"] == "running").await;
+    assert_eq!((v["turns"][1]["reason"].clone(), v["turns"][1]["resume_at"].clone()), (Value::Null, Value::Null), "{v}");
+    assert!(code_control::db::now_ms() as u64 >= resets, "not before the reset");
+}
+
+/// §7.4: on a key, a turn's estimate (at least $0.50) is reserved in the write that checks the
+/// budget, before it's dispatched; a turn that would go past the bot's month waits (`budget`),
+/// saying so; the real cost replaces the reservation when a turn ends, and raising the budget
+/// starts the held turn, reserving the median of what turns cost.
+#[tokio::test]
+async fn money_is_reserved_before_dispatch() {
+    let w = world().await;
+    w.a.code.automations.set_tick(std::time::Duration::from_millis(50));
+    let url = w.a.serve().await;
+    let home = Home::start(&w, &url).await;
+    w.org_key().await;
+    let bot = "/v1/code/agents/acme/bots/rev";
+    let (s, v) = w.a.req("PATCH", bot, Some(json!({ "credential": "endpoint", "endpoint_id": "ep", "budget": { "monthly_usd": 0.75 } })), A).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let reserved = |turn: &str| -> Option<f64> { w.a.code.db.sql().query_row("SELECT usd FROM bot_reservations WHERE turn_id = ?", [turn], |r| r.get(0)).ok() };
+    let first = w.chat("ana", "one").await;
+    let (_, _, _, _, token) = started(&home.nth("bot.start", 1).await);
+    let v = w.session_until(&first, "the first running", |v| v["turns"][0]["state"] == "running").await;
+    let turn1 = v["turns"][0]["id"].as_str().unwrap().to_string();
+    assert_eq!(reserved(&turn1), Some(0.5), "reserved before it was dispatched");
+    // A second would pass $0.75 with the first's $0.50 reserved: it waits.
+    let second = w.chat("ana", "two").await;
+    let v = w.session_until(&second, "the second held", |v| v["turns"][0]["reason"] == "budget").await;
+    let month = chrono::Utc::now().format("%B").to_string();
+    assert_eq!(
+        (v["turns"][0]["state"].as_str(), v["turns"][0]["reason_text"].as_str()),
+        (Some("held"), Some(format!("@rev has used its $0.75 for {month}. An admin can raise it in @rev → Budget.").as_str())),
+        "{v}"
+    );
+    let turn2 = v["turns"][0]["id"].as_str().unwrap().to_string();
+    assert_eq!(reserved(&turn2), None);
+    // The first ends having cost $0.60: its reservation goes, its cost stays.
+    assert_eq!(w.a.req("POST", &format!("{bot}/sessions/{first}/report"), Some(json!({ "status": "done", "summary": "It backs off." })), Some(&token)).await.0, StatusCode::NO_CONTENT);
+    home.finish_costing("thr_bot1", 1, 0.6);
+    let v = w.session_until(&first, "the first done", |v| v["turns"][0]["state"] == "done").await;
+    assert_eq!(reserved(&turn1), None, "{v}");
+    let (_, b) = w.a.req("GET", bot, None, A).await;
+    assert_eq!(b["usd_month"].as_f64(), Some(0.6), "{b}");
+    // Raised: the held turn starts, reserving what turns cost.
+    assert_eq!(w.a.req("PATCH", bot, Some(json!({ "budget": { "monthly_usd": 5.0 } })), A).await.0, StatusCode::OK);
+    home.nth("bot.start", 2).await;
+    w.session_until(&second, "the second running", |v| v["turns"][0]["state"] == "running").await;
+    assert_eq!(reserved(&turn2), Some(0.6));
+    // The month's usage: both turns ran on the key, the first's cost and tokens counted.
+    let (_, u) = w.a.req("GET", &format!("{bot}/usage"), None, A).await;
+    assert_eq!((u["turns"].as_u64(), u["usd"].as_f64(), u["tokens"]["input"].as_u64(), u["tokens"]["output"].as_u64()), (Some(2), Some(0.6), Some(1000), Some(200)), "{u}");
+    assert_eq!((u["by_credential"][0]["mode"].as_str(), u["by_credential"][0]["turns"].as_u64()), (Some("endpoint"), Some(2)), "{u}");
+}
+
+/// §5.9, §6.6: one plan account runs two sessions at once (a third waits, `plan_busy`). A member's
+/// emergency stop for acme stops every open session (the running ones interrupted on the home)
+/// and refuses new turns, saying so; only an admin turns it off. The bot's own stop does the same
+/// for it alone, and pausing holds its turns until it's resumed.
+#[tokio::test]
+async fn emergency_stop_stops_every_session() {
+    let w = world().await;
+    w.a.code.automations.set_tick(std::time::Duration::from_millis(50));
+    let url = w.a.serve().await;
+    let home = Home::start(&w, &url).await;
+    let sessions = [w.chat("ana", "one").await, w.chat("ana", "two").await];
+    home.nth("bot.start", 2).await;
+    let third = w.chat("ana", "three").await;
+    let v = w.session_until(&third, "the third waits for acme's plan", |v| v["turns"][0]["reason"] == "plan_busy").await;
+    assert_eq!(v["turns"][0]["reason_text"].as_str(), Some("@acme's Claude plan already has 2 bot sessions running."), "{v}");
+    // Bo (a reader) pulls acme's emergency stop.
+    let (s, v) = w.as_person("bo", "POST", "/v1/code/agents/acme/bots/estop", Some(json!({ "on": true }))).await;
+    assert_eq!((s, v["estop"].as_bool(), v["estop_by"].as_str()), (StatusCode::OK, Some(true), Some("bo")), "{v}");
+    home.nth("run.interrupt", 2).await;
+    for s in sessions.iter().chain([&third]) {
+        let v = w.session_until(s, "stopped", |v| v["turns"][0]["state"] == "stopped").await;
+        assert_eq!((v["open"].as_bool(), v["ended"].as_str()), (Some(false), Some("stopped")), "{v}");
+    }
+    let refused = w.chat("ana", "four").await;
+    let v = w.session_until(&refused, "refused", |v| v["turns"][0]["state"] == "refused").await;
+    assert_eq!(v["turns"][0]["reason"].as_str(), Some("estop"), "{v}");
+    assert!(v["turns"][0]["reason_text"].as_str().unwrap().contains("Bots are stopped for acme. An admin can turn them back on in Settings → Bots."), "{v}");
+    let (s, v) = w.as_person("bo", "POST", "/v1/code/agents/acme/bots/estop", Some(json!({ "on": false }))).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    assert_eq!(w.a.req("POST", "/v1/code/agents/acme/bots/estop", Some(json!({ "on": false })), A).await.1["estop"].as_bool(), Some(false));
+    // rev's own stop.
+    let running = w.chat("ana", "five").await;
+    home.nth("bot.start", 3).await;
+    let (s, v) = w.as_person("bo", "POST", "/v1/code/agents/acme/bots/rev/estop", Some(json!({ "on": true }))).await;
+    assert_eq!((s, v["estop"].as_bool()), (StatusCode::OK, Some(true)), "{v}");
+    w.session_until(&running, "stopped by rev's stop", |v| v["turns"][0]["state"] == "stopped").await;
+    let refused = w.chat("ana", "six").await;
+    let v = w.session_until(&refused, "refused by rev's stop", |v| v["turns"][0]["state"] == "refused").await;
+    assert_eq!(v["turns"][0]["reason"].as_str(), Some("estop"), "{v}");
+    assert_eq!(w.as_person("bo", "POST", "/v1/code/agents/acme/bots/rev/estop", Some(json!({ "on": false }))).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(w.a.req("POST", "/v1/code/agents/acme/bots/rev/estop", Some(json!({ "on": false })), A).await.0, StatusCode::OK);
+    // Paused, its turns wait; resumed, they start.
+    assert_eq!(w.a.req("POST", "/v1/code/agents/acme/bots/rev/pause", None, A).await.1["state"].as_str(), Some("paused"));
+    let held = w.chat("ana", "seven").await;
+    w.session_until(&held, "held while paused", |v| v["turns"][0]["reason"] == "paused").await;
+    assert_eq!(w.a.req("POST", "/v1/code/agents/acme/bots/rev/resume", None, A).await.1["state"].as_str(), Some("active"));
+    home.nth("bot.start", 4).await;
+    w.session_until(&held, "running once resumed", |v| v["turns"][0]["state"] == "running").await;
 }

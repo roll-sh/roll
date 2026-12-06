@@ -1,4 +1,4 @@
-//! `roll code bot list|create|show|edit|delete|ask|sessions|stop`: an owner's bots over the HTTP
+//! `roll code bot list|create|show|edit|delete|ask|sessions|stop|instructions|memory|settings`: an owner's bots over the HTTP
 //! API (docs/code/http-api.md, "Bots"; the design is docs/code/bots.md §11).
 
 use super::{Client, enc, pretty};
@@ -116,6 +116,101 @@ pub enum BotCmd {
         /// The session (`bss_…`).
         session: String,
     },
+    /// Emergency stop (§5.9): every open session of a bot (`owner/handle`) or of all an owner's
+    /// bots (`owner`) stops, and no new turn starts until it's off. Any member pulls it; only an
+    /// admin turns it off (`--off`).
+    Estop {
+        /// owner/handle, or owner
+        target: String,
+        /// Turn it off.
+        #[arg(long)]
+        off: bool,
+    },
+    /// A bot's instructions: prints them, or puts a new revision (`--edit` opens $EDITOR).
+    Instructions {
+        /// owner/handle
+        bot: String,
+        /// Edit them in $EDITOR and save a new revision.
+        #[arg(long, conflicts_with = "file")]
+        edit: bool,
+        /// Save a new revision from a file (`-` for stdin).
+        #[arg(long)]
+        file: Option<PathBuf>,
+    },
+    /// What a bot remembers, newest first; `rm` forgets one, `add` adds one.
+    Memory {
+        /// owner/handle
+        bot: String,
+        /// Only this repo's (`owner/repo`).
+        #[arg(long)]
+        repo: Option<String>,
+        #[command(subcommand)]
+        act: Option<MemoryCmd>,
+    },
+    /// An owner's bot settings (§3.1): how its bots pay, and its rules. `--set key=value` changes
+    /// one (its admins), e.g. `--set default_credential=endpoint --set default_endpoint=ep`.
+    Settings {
+        owner: String,
+        #[arg(long = "set", value_name = "KEY=VALUE")]
+        set: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum MemoryCmd {
+    /// Forget one (`bmm_…`).
+    Rm { id: String },
+    /// Add a note (its admins).
+    Add {
+        text: String,
+        /// The repo it's about (`owner/repo`); everywhere without.
+        #[arg(long)]
+        repo: Option<String>,
+    },
+}
+
+/// `--set key=value`s as a settings body: `true`/`false`, `null` and numbers as themselves.
+fn settings_body(set: &[String]) -> anyhow::Result<Value> {
+    let mut body = Map::new();
+    for kv in set {
+        let Some((k, v)) = kv.split_once('=') else { bail!("--set takes key=value, not {kv}") };
+        let v = match v {
+            "true" => json!(true),
+            "false" => json!(false),
+            "null" | "" => Value::Null,
+            n if n.parse::<i64>().is_ok() => json!(n.parse::<i64>()?),
+            other => json!(other),
+        };
+        body.insert(k.trim().to_string(), v);
+    }
+    Ok(Value::Object(body))
+}
+
+/// `text` edited in $EDITOR (or $VISUAL, else vi): what was saved.
+fn edit_in_editor(text: &str) -> anyhow::Result<String> {
+    let editor = std::env::var("VISUAL").or_else(|_| std::env::var("EDITOR")).unwrap_or_else(|_| "vi".into());
+    let file = std::env::temp_dir().join(format!("roll-instructions-{}.md", std::process::id()));
+    std::fs::write(&file, text).with_context(|| format!("writing {}", file.display()))?;
+    let mut words = editor.split_whitespace();
+    let program = words.next().context("$EDITOR is empty")?;
+    let status = std::process::Command::new(program).args(words).arg(&file).status().with_context(|| format!("running {editor}"));
+    let saved = std::fs::read_to_string(&file);
+    let _ = std::fs::remove_file(&file);
+    if !status?.success() {
+        bail!("{editor} exited with an error: nothing saved");
+    }
+    Ok(saved?)
+}
+
+fn memory_line(m: &Value) {
+    let source = match m["source"]["kind"].as_str() {
+        Some("turn") => format!("from {}", s(&m["source"]["session"])),
+        _ => format!("by {}", s(&m["source"]["user"])),
+    };
+    let edited = m["edited_by"].as_str().map(|e| format!(", edited by {e}")).unwrap_or_default();
+    let place = m["repo"].as_str().unwrap_or("everywhere");
+    let private = if m["private"] == true { " (private)" } else { "" };
+    println!("{}  {place}{private}  {source}{edited}\n  {}", s(&m["id"]), s(&m["text"]).replace('\n', "\n  "));
 }
 
 fn split(bot: &str) -> anyhow::Result<(&str, &str)> {
@@ -372,6 +467,88 @@ pub async fn bot(c: &Client<'_>, json_out: bool, cmd: BotCmd) -> anyhow::Result<
                 return pretty(&v);
             }
             session_line(&v);
+        }
+        BotCmd::Estop { target, off } => {
+            let p = match target.contains('/') {
+                true => format!("{}/estop", path(&target)?),
+                false => format!("/v1/code/agents/{}/bots/estop", enc(&target)),
+            };
+            let v = c.post(&p, json!({ "on": !off })).await?;
+            if json_out {
+                return pretty(&v);
+            }
+            match (off, target.contains('/')) {
+                (true, _) => println!("{target}: emergency stop off; new turns start again"),
+                (false, true) => println!("{target}: stopped; its sessions are stopping and nothing new starts"),
+                (false, false) => println!("{target}'s bots: stopped; their sessions are stopping and nothing new starts"),
+            }
+        }
+        BotCmd::Instructions { bot, edit, file } => {
+            let p = format!("{}/instructions", path(&bot)?);
+            let now = c.get(&p).await?;
+            let text = match (edit, file) {
+                (true, _) => Some(edit_in_editor(now["text"].as_str().unwrap_or_default())?),
+                (false, Some(f)) if f.as_os_str() == "-" => {
+                    let mut t = String::new();
+                    std::io::stdin().read_to_string(&mut t).context("reading the instructions from stdin")?;
+                    Some(t)
+                }
+                (false, Some(f)) => Some(std::fs::read_to_string(&f).with_context(|| format!("reading {}", f.display()))?),
+                (false, None) => None,
+            };
+            let v = match text {
+                Some(t) => c.call(Method::PUT, &p, Some(json!({ "text": t, "base_rev": now["rev"] }))).await?,
+                None => now,
+            };
+            if json_out {
+                return pretty(&v);
+            }
+            eprintln!("revision {} by {}, {}", s(&v["rev"]), s(&v["edited_by"]), ago(v["created_at"].as_i64().unwrap_or(0)));
+            print!("{}", s(&v["text"]));
+        }
+        BotCmd::Memory { bot, repo, act } => {
+            let p = format!("{}/memory", path(&bot)?);
+            match act {
+                Some(MemoryCmd::Rm { id }) => {
+                    c.call(Method::DELETE, &format!("{p}/{}", enc(&id)), None).await?;
+                    if json_out {
+                        return pretty(&json!({ "deleted": id }));
+                    }
+                    println!("forgot {id}");
+                }
+                Some(MemoryCmd::Add { text, repo }) => {
+                    let v = c.post(&p, json!({ "text": text, "repo": repo })).await?;
+                    if json_out {
+                        return pretty(&v);
+                    }
+                    memory_line(&v);
+                }
+                None => {
+                    let q = repo.map(|r| format!("?repo={}", enc(&r))).unwrap_or_default();
+                    let v = c.get(&format!("{p}{q}")).await?;
+                    if json_out {
+                        return pretty(&v);
+                    }
+                    let list = v.as_array().cloned().unwrap_or_default();
+                    if list.is_empty() {
+                        println!("nothing remembered yet");
+                    }
+                    list.iter().for_each(memory_line);
+                }
+            }
+        }
+        BotCmd::Settings { owner, set } => {
+            let p = format!("/v1/code/agents/{}/bots/settings", enc(&owner));
+            let v = match set.is_empty() {
+                true => c.get(&p).await?,
+                false => c.call(Method::PUT, &p, Some(settings_body(&set)?)).await?,
+            };
+            if json_out {
+                return pretty(&v);
+            }
+            for (k, val) in v.as_object().into_iter().flatten() {
+                println!("{k}: {}", if val.is_null() { "-".to_string() } else { s(val) });
+            }
         }
     }
     Ok(())

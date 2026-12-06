@@ -1588,7 +1588,7 @@ above decide a scoped token.
 - Relay commands carry the turn id as their command id, so a daemon never runs one twice
   (AGENTS.md, "Command ids are idempotency keys").
 
-### 8.6 As built (slices 1 to 4)
+### 8.6 As built (slices 1 to 8)
 
 Where the build differs from this design, both here and in `http-api.md`:
 
@@ -1603,9 +1603,52 @@ Where the build differs from this design, both here and in `http-api.md`:
   The inbox is taken in the automations engine's round on the owner's agents node. A steer and a
   stop wake the turn's run; `bot.report` sends them (command ids `bot_<turn>_steer_<n>`,
   `bot_stop_<turn>`), so a home that's offline gets them when it's back.
-- The credential (§3.4) is decided by one function, `decide_credential`, which slices 7–9 extend:
-  for now `inherit` means `owner_plan`, `endpoint` relies on the endpoint the home has set (roll
-  doesn't send one), and anything else is refused with what to change.
+- The credential (§3.4) is decided by one function, `bots::credential::decide`, reading every setting
+  on every turn; `endpoint` relies on the endpoint the home has set (roll doesn't send one). The
+  credential is recorded on the turn whatever it decides (held and refused turns too), and a new
+  one or a refusal goes in the audit log (`turn.credential`, `turn.refused`).
+- `unattended: auto` with no pool and no `default_endpoint` runs on the bot's own `owner_plan` or
+  key when that's what it runs on anyway (never an asker's plan), before holding `no_unattended`:
+  the slice-5 check fixes of an `owner_plan` bot keep running. `decided_by` is then the setting
+  that named that mode. A hold with nothing to run on records `mode: null`.
+- Stops refuse with `estop` for the bot's owner, the repo's owner (a personal bot in an org) and the
+  bot's own switch; a paused bot holds (`paused`). An org's `personal_bots` off refuses a member's
+  own bot (`personal_bots_off`) and its mentions get no ack.
+- `asker_plan` asked by no person (roll's operator, a bot) is refused `asker_no_plan`, saying no
+  person asked. An asker with no plan is offered the org's key (when `asker_fallback` is set) as a
+  `credential` request; taking it queues the same ask again (key `answer:<brq>`) with the choice on
+  it. `Run on Bo's plan` uses Bo's plan for bots in the repo's owner (the org).
+- A teammate's ask holds the turn `asking` with an open `credential` request (4 hours); the answer
+  wakes the turn's run. Past the deadline the request is `expired` and the turn refused `declined`
+  with §5.6's words ("Mention a @acme bot instead": `a` for every owner name).
+- A member's plan for bots (`PUT …/bots/me`) is one of their own machines only: the private sandbox
+  for it isn't built (400 `not_your_home`). A turn on a member's plan runs on their machine (its
+  thread is in their mirror).
+- `PUT …/bots/settings` wakes the owner's held turns (and those in its repos), so a key set for
+  unattended work runs them at once. `estop` is set only through its own route.
+- Requests: an answer acts in its own write (a `credential` choice on the waiting turn, the ask
+  again on the org's key, or a question's or blocked bot's words as the session's next turn, asked
+  by whoever answered); a stop or a closed session withdraws its open ones. `needs_input` opens a
+  `question` for whoever asked (else the session's starter). `{owner}` in the answer's path is the
+  bot's owner or the session repo's. Answers in words have `answer.option: null`.
+- `GET …/bots/me` for a bot, an org's token or the operator answers an empty `MemberSetup`.
+- `GET …/bots/options` lists the owner's machines (no sandbox machines) and a sandbox when this
+  server runs them; a person's repos include those of the orgs they reach.
+- Not built: `POST …/bots/test` and `GET …/bots/test/{session}` (the proposed `BotTestRun`). A turn's
+  token, rights and audit all hang off a bot's row, and a test that saves nothing would need a
+  bot that doesn't exist; the test chat runs after Make, as `POST …/sessions` with
+  `subject: {kind: "test"}`.
+- Seats: one row per org member (and whoever asked), turns of the org's bots or in its repos;
+  `pool_accounts` is `[]` until the pool. `usd_month` sums turns' `usage.usd`; `schedule` is null
+  until schedules.
+- Delegation (§5.3): a bot can't assign or delegate (403 `cannot_summon`) until leads (slice 10); the
+  assignee is a person who can read the repo; the tracking comment doesn't link the change (the
+  change links the issue). A review request names a bot as `agent:<handle>` (the repo owner's) or
+  by id. Failed checks are counted from any check source, inside the check's own write
+  (`Db::upsert_check` → `bots::ways::on_check`), not a consumer after a cursor; the `blocked`
+  request is for the session's starter.
+- Memory (§7.8): an entry is private when it names a private repo, or the bot learned it in one or
+  in a members-only bot's chat; instructions saved with the same text add no revision.
 - A sandbox home needs this server to run sandboxes; it's made the first time a turn needs it and
   stored as the bot's home (`machine` from then on). Without a sandbox backend the turn is refused
   with "an admin can give it a machine as its home".
@@ -1617,8 +1660,8 @@ Where the build differs from this design, both here and in `http-api.md`:
   through the daemon.
 - A turn made by `POST …/sessions` or `…/messages` has the origin `chat`, whatever its subject.
 - A chat's repo is the bot's best one: the repo it may write first, then by name.
-- `needs_input` ends the turn as `done` with the reason `needs_input`; the question is its answer
-  (requests are slice 7).
+- `needs_input` ends the turn as `done` with the reason `needs_input`; the question is its answer,
+  and a `question` request.
 - `reason_text` is stored: a chat has no tracking comment, so it's where the end's words are.
 - `409 session_open` names the open session in its message (there's no field for it).
 - `live.step` is the step it's running, or null while it thinks or writes; `display` is `working`
@@ -1631,11 +1674,33 @@ Where the build differs from this design, both here and in `http-api.md`:
 - The agents stream carries `bot_session` only, the whole `Session` as an admin sees it, with no
   SSE `id:` (the newest `updated_at` wins; a reconnect reads the session again). Turns ride in it;
   `bot_turn` and `bot_request` aren't separate kinds (§9.2).
-- Not built yet: the comments' 429, the avatar upload, instructions and memory routes, settings,
-  the pool, the `bot` and `bot_request` events, `mentionable`, requests, budgets and
-  `turn_minutes`, and delegation, reviews and checks as ways in (slice 5). A personal bot is made
-  whatever `personal_bots` says until settings exist (slice 7). The second-person setting
-  (`bot_authored` needing someone other than the bot's asker) is off and not settable yet.
+- Limits (slice 8, `bots::limits`), checked in `bot.prepare` after the credential: `plan_busy`
+  counts other sessions' live turns (dispatching to stopping) whose recorded credential names the
+  same plan (`plan_of` and provider), and a plan turn's end wakes the turns held on it; `plan_paced`
+  reads the home's `usage_limits` as the relay last saved them (a window whose reset has passed
+  counts for nothing) and looks again at the reset (at most an hour later); the turns cap (§7.5)
+  comes before the budget, so a capped turn reserves nothing; the budget's goal and pool checks
+  wait for goals (slice 10) and the pool (slice 9). Spent is this month's (UTC) `usage.usd` plus
+  unlapsed reservations; a reservation lapses `turn_minutes` plus 10 minutes after it's made or
+  renewed (renewed while the turn runs, when under 10 minutes are left). A turn held on its budget
+  looks again every 10 minutes, and at once when the bot is edited.
+- `usage` is written while the turn runs: `tokens` is input plus output, `minutes` rounds up from
+  its start, `usd` is the provider's reported cost on a key and null on a plan; it also keeps
+  `input`, `output` and `cache_read` for `BotUsage` (`GET …/bots/{handle}/usage`, built), which counts
+  the turns that started. A turn held on its budget opens no `budget` request (§6.6 holds it; no
+  request is specified).
+- `bot.prepare` waits up to 8 days (a weekly window, a budget); past that the turn fails visibly.
+- A turn past `turn_minutes` is interrupted as a stop is, and ends `stopped` with the reason
+  `turn_minutes` and §7.4's words.
+- An emergency stop is stored on the bot (`bots.estop`) or the owner's settings (`estop`,
+  `estop_by`, `estop_at`); turning one on stops each open session it covers in the same write
+  (§5.9's stop, `stopped_by` the person who pulled it), the owner's covering its bots and any bot
+  in its repos. Pause and resume set the bot's `state`; resuming wakes its held turns. All four
+  are in the audit log (`estop.on`, `estop.off`, `paused`, `resumed`). The CLI's `roll code bot
+  estop` takes `owner/handle` for a bot or `owner` for all of an owner's bots.
+- Not built yet: the comments' 429, the avatar upload, the pool, the `bot` and `bot_request`
+  events, `mentionable`, the test run, a turn's `plan_limit` during a run (§5.8, 2: the CLI's
+  limit error isn't on the wire yet), and the per-lead and per-goal caps (slice 10).
 - `GET …/comments` has no MCP tool yet (`no-tool.txt`); `comment_change`, `comment_work`,
   `list_bots`, `bot_session`, `ask_bot`, `message_bot`, `stop_bot_session` and `report` are tools.
 
@@ -1994,8 +2059,9 @@ export type DecidedBy =
   | "owner.unattended" | "bot.teammates" | "bot.credential" | "owner.default_credential"
   | "pool.when_limited" | `request:${string}`;
 export interface TurnCredential {
-  mode: CredentialMode; decided_by: DecidedBy; label: string; provider: string;
-  endpoint_id: string | null; plan_of: string | null;
+  mode: CredentialMode | null;  // null: held `no_unattended`, nothing set for unattended work
+  decided_by: DecidedBy; label: string; provider: string;
+  endpoint_id: string | null; plan_of: string | null; pool_account: null;
 }
 export interface Loaded {
   instructions_rev: number; memory: string[]; repo_files: { path: string; blob: string }[];
@@ -2035,7 +2101,7 @@ export interface BotRequest {
   id: string; session: string; turn: string | null; kind: RequestKind; for_user: string | null;
   title: string; body: string; options: { id: string; label: string; primary: boolean }[];
   state: "open" | "answered" | "expired" | "withdrawn";
-  answer: { option: string; text: string | null } | null; answered_by: string | null;
+  answer: { option: string | null; text: string | null } | null; answered_by: string | null;  // option null: answered in words
   deadline: number | null; on_deadline: string | null; created_at: number; answered_at: number | null;
 }
 export interface RequestAnswer { option: string; text?: string | null }

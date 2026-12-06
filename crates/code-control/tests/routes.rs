@@ -369,8 +369,38 @@ async fn bot_routes_follow_the_auth_matrix() {
     let bots = "/v1/code/agents/acme/bots";
     let made = json!({ "handle": "spare", "provider": "claude", "home": { "kind": "sandbox" } });
     assert_eq!(call(a, "POST", bots, Some(&made), Some(ADMIN)).await, StatusCode::CREATED);
-    let reads = [bots.to_string(), format!("{bots}/bot"), format!("{bots}/bot/access"), format!("{bots}/bot/sessions")];
-    let changes = [("PATCH", format!("{bots}/spare")), ("PUT", format!("{bots}/spare/access")), ("DELETE", format!("{bots}/spare")), ("POST", bots.to_string())];
+    let reads = [
+        bots.to_string(),
+        format!("{bots}/bot"),
+        format!("{bots}/bot/access"),
+        format!("{bots}/bot/sessions"),
+        format!("{bots}/bot/instructions"),
+        format!("{bots}/bot/instructions/1"),
+        format!("{bots}/bot/memory"),
+        format!("{bots}/settings"),
+        format!("{bots}/options"),
+        format!("{bots}/me"),
+        format!("{bots}/bot/usage"),
+    ];
+    // The admins' own reads: a bot manages nothing.
+    let admin_reads = [format!("{bots}/seats"), format!("{bots}/audit"), format!("{bots}/bot/audit")];
+    let changes = [
+        ("PATCH", format!("{bots}/spare")),
+        ("PUT", format!("{bots}/spare/access")),
+        ("PUT", format!("{bots}/spare/instructions")),
+        ("POST", format!("{bots}/spare/memory")),
+        ("PATCH", format!("{bots}/spare/memory/bmm_nope")),
+        ("DELETE", format!("{bots}/spare/memory/bmm_nope")),
+        ("PUT", format!("{bots}/settings")),
+        ("PUT", format!("{bots}/me")),
+        ("POST", format!("{bots}/requests/brq_nope/answer")),
+        ("POST", format!("{bots}/estop")),
+        ("POST", format!("{bots}/spare/estop")),
+        ("POST", format!("{bots}/spare/pause")),
+        ("POST", format!("{bots}/spare/resume")),
+        ("DELETE", format!("{bots}/spare")),
+        ("POST", bots.to_string()),
+    ];
     for (who, token, read, change) in [
         ("admin", Some(ADMIN), OK, None),
         ("owner", acme, OK, None),
@@ -381,6 +411,9 @@ async fn bot_routes_follow_the_auth_matrix() {
     ] {
         for p in &reads {
             assert_eq!(call(a, "GET", p, None, token).await, read, "{who}: GET {p}");
+        }
+        for p in &admin_reads {
+            assert_eq!(call(a, "GET", p, None, token).await, change.filter(|_| read == OK).unwrap_or(read), "{who}: GET {p}");
         }
         let want_session = if read == OK { NOT_FOUND } else { read };
         assert_eq!(call(a, "GET", &format!("{bots}/bot/sessions/bss_nope"), None, token).await, if read == UNAUTHORIZED { NOT_FOUND } else { want_session }, "{who}: a session");
@@ -394,8 +427,18 @@ async fn bot_routes_follow_the_auth_matrix() {
     assert_eq!(call(a, "PATCH", &format!("{bots}/spare"), Some(&json!({ "role": "spare hands" })), acme).await, OK);
     assert_eq!(call(a, "PUT", &format!("{bots}/spare/access"), Some(&json!([{ "repo": "acme/pub", "level": "read" }])), acme).await, OK);
     assert_eq!(call(a, "POST", bots, Some(&json!({ "handle": "x y" })), acme).await, StatusCode::BAD_REQUEST);
+    // Stops: the owner pulls and releases them; a bad body is the body's fault.
+    assert_eq!(call(a, "POST", &format!("{bots}/spare/estop"), Some(&json!({ "on": true })), acme).await, OK);
+    assert_eq!(call(a, "POST", &format!("{bots}/spare/estop"), Some(&json!({ "on": false })), acme).await, OK);
+    assert_eq!(call(a, "POST", &format!("{bots}/estop"), Some(&json!({})), acme).await, StatusCode::BAD_REQUEST);
+    assert_eq!(call(a, "POST", &format!("{bots}/spare/pause"), None, acme).await, OK);
+    assert_eq!(call(a, "POST", &format!("{bots}/spare/resume"), None, acme).await, OK);
     assert_eq!(call(a, "DELETE", &format!("{bots}/spare"), None, acme).await, StatusCode::NO_CONTENT);
     assert_eq!(call(a, "GET", &format!("{bots}/spare"), None, acme).await, NOT_FOUND);
+    // A person's Needs you: anyone signed in reads their own (none here); nobody else.
+    for (token, want) in [(Some(ADMIN), OK), (acme, OK), (agent, OK), (other, OK), (None, UNAUTHORIZED)] {
+        assert_eq!(call(a, "GET", "/v1/code/bots/inbox", None, token).await, want, "{token:?}: the inbox");
+    }
     // Public: everyone, anonymous included.
     for token in [Some(ADMIN), acme, agent, app_in, other, None] {
         for p in ["/v1/code/owners/acme/bots", "/v1/code/owners/acme/bots/bot", "/v1/code/owners/acme/bots/bot/activity"] {

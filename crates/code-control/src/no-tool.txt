@@ -152,6 +152,27 @@ GET /v1/code/agents/{owner}/bots/{handle}                                       
 PATCH /v1/code/agents/{owner}/bots/{handle}                                     a person's: a bot's settings
 GET /v1/code/agents/{owner}/bots/{handle}/access                                the dashboard's bot settings: what a bot may reach
 PUT /v1/code/agents/{owner}/bots/{handle}/access                                a person's: what a bot may reach, within their own rights
+GET /v1/code/agents/{owner}/bots/{handle}/instructions                          the dashboard's bot settings: the prompt reads them for the bot
+PUT /v1/code/agents/{owner}/bots/{handle}/instructions                          a person's: what a bot is told, by the people who manage it
+GET /v1/code/agents/{owner}/bots/{handle}/instructions/{rev}                    the dashboard's revision diff
+GET /v1/code/agents/{owner}/bots/{handle}/memory                                the prompt carries what a turn loads; the list is the dashboard's
+PATCH /v1/code/agents/{owner}/bots/{handle}/memory/{id}                         a person's: editing what a bot remembered
+DELETE /v1/code/agents/{owner}/bots/{handle}/memory/{id}                        a person's: making a bot forget
+GET /v1/code/agents/{owner}/bots/{handle}/audit                                 a person's: the admins' audit log, read in the dashboard
+GET /v1/code/agents/{owner}/bots/{handle}/usage                                 the dashboard's Budget tab: a month's totals
+GET /v1/code/agents/{owner}/bots/settings                                       the dashboard's Settings → Bots; a turn reads them itself
+PUT /v1/code/agents/{owner}/bots/settings                                       a person's: how an owner's bots pay is its admins' call
+GET /v1/code/agents/{owner}/bots/me                                             a person's own plan for bots, set up in the dashboard
+PUT /v1/code/agents/{owner}/bots/me                                             a person's: only they offer their own plan, never an agent for them
+GET /v1/code/agents/{owner}/bots/seats                                          the admins' seat usage page
+GET /v1/code/agents/{owner}/bots/audit                                          a person's: the admins' audit log, read in the dashboard
+GET /v1/code/agents/{owner}/bots/options                                        the dashboard's New bot form
+POST /v1/code/agents/{owner}/bots/requests/{id}/answer                          a person's call: whose plan pays and what a bot is told back is never an agent's
+GET /v1/code/bots/inbox                                                         a person's Needs you, in the dashboard
+POST /v1/code/agents/{owner}/bots/estop                                         a person's: stopping every bot is a person's call, never an agent's
+POST /v1/code/agents/{owner}/bots/{handle}/estop                                a person's: stopping a bot is a person's call, never an agent's
+POST /v1/code/agents/{owner}/bots/{handle}/pause                                a person's: pausing a bot is its admins' call
+POST /v1/code/agents/{owner}/bots/{handle}/resume                               a person's: resuming a bot is its admins' call
 GET /v1/code/agents/{owner}/bots/{handle}/sessions                              no tool yet (bot_session reads one; slice 3 adds ask_bot)
 GET /v1/code/changes/{id}/bot-sessions                                          no tool yet (bot_session reads one)
 GET /v1/code/changes/{id}/comments                                              no tool yet (comment_change posts)

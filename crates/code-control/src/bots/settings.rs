@@ -1,0 +1,501 @@
+//! An owner's bot settings and what its admins read (docs/code/bots.md §3, §6.7, §7.7): the
+//! owner's settings (`…/bots/settings`), a member's own plan for bots (`…/bots/me`), seat usage
+//! (`…/bots/seats`), the audit log (`…/bots/audit`, `…/bots/{handle}/audit`) and what the New bot
+//! form may choose from (`…/bots/options`). Every read is fresh: a turn reads the same rows.
+
+use super::api::{admin_owner, bot_or_404, member_owner};
+use super::credential::{OwnerSettings, SETTINGS_COLS, effective_default, endpoint_name, has_pool, member_home, owner_settings};
+use super::{audit, parse_json};
+use crate::agents::automations::registry::wake_run;
+use crate::api::{Body, Q};
+use crate::db::now;
+use crate::model::{Owner, OwnerKind};
+use crate::{Caller, Code, Error, Result};
+use agent_proto::{AuthStatus, ModelOption, OptionRole};
+use axum::extract::{Path, State};
+use axum::routing::get;
+use axum::{Json, Router};
+use code_sql::params;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+type S = State<Arc<Code>>;
+
+/// Audit entries a page answers.
+const AUDIT_PAGE: i64 = 50;
+
+pub(crate) fn routes() -> Router<Arc<Code>> {
+    Router::new()
+        .route("/v1/code/agents/{owner}/bots/settings", get(show).put(save))
+        .route("/v1/code/agents/{owner}/bots/me", get(me).put(set_me))
+        .route("/v1/code/agents/{owner}/bots/seats", get(seats))
+        .route("/v1/code/agents/{owner}/bots/audit", get(owner_audit))
+        .route("/v1/code/agents/{owner}/bots/options", get(options))
+        .route("/v1/code/agents/{owner}/bots/{handle}/audit", get(bot_audit))
+        .route("/v1/code/agents/{owner}/bots/{handle}/usage", get(bot_usage))
+}
+
+// ── the owner's settings (§3.1) ──
+
+/// `OwnerBotSettings` (§10.6).
+pub(crate) fn settings_json(code: &Code, owner_id: &str, s: &OwnerSettings) -> Value {
+    json!({
+        "default_credential": s.default_credential, "default_endpoint": s.default_endpoint, "unattended": s.unattended,
+        "unattended_endpoint": s.unattended_endpoint, "asker_fallback": s.asker_fallback, "personal_bots": s.personal_bots,
+        "second_person": s.second_person, "estop": s.estop, "estop_by": s.estop_by.as_deref().map(|u| code.owner_name_of(u)), "estop_at": s.estop_at,
+        "digest_hour": s.digest_hour, "tz": s.tz, "effective_default": effective_default(code, owner_id),
+        "updated_by": s.updated_by.as_deref().map(|u| code.owner_name_of(u)), "updated_at": s.updated_at,
+    })
+}
+
+async fn show(State(code): S, caller: Caller, Path(owner): Path<String>) -> Result<Json<Value>> {
+    let o = member_owner(&code, &caller, &owner)?;
+    Ok(Json(settings_json(&code, &o.id, &owner_settings(code.db.sql(), &o.id)?)))
+}
+
+fn no_endpoint(m: String) -> Error {
+    Error::Coded(400, "no_endpoint", m)
+}
+
+/// An endpoint field: null, or one of the owner's endpoint profiles.
+fn endpoint_field(code: &Code, o: &Owner, v: &Value, what: &str) -> Result<Option<String>> {
+    match v {
+        Value::Null => Ok(None),
+        Value::String(id) if endpoint_name(code, &o.id, id).is_some() => Ok(Some(id.clone())),
+        Value::String(id) => Err(no_endpoint(format!("{id} isn't one of {}'s endpoints.", o.name))),
+        _ => Err(Error::Invalid(format!("{what} is an endpoint's id or null"))),
+    }
+}
+
+fn word(v: &Value, what: &str, allowed: &[&str]) -> Result<String> {
+    v.as_str().filter(|s| allowed.contains(s)).map(str::to_string).ok_or_else(|| Error::Invalid(format!("{what} is one of {}", allowed.join(", "))))
+}
+
+/// `PUT …/bots/settings` (admins): the fields given change; `estop` has its own route, and the
+/// read-only fields are ignored.
+async fn save(State(code): S, caller: Caller, Path(owner): Path<String>, Body(b): Body) -> Result<Json<Value>> {
+    let o = admin_owner(&code, &caller, &owner)?;
+    let mut s = owner_settings(code.db.sql(), &o.id)?;
+    let mut changed = Vec::new();
+    for (k, v) in b.as_object().ok_or_else(|| Error::Invalid("the body is an object".into()))? {
+        match k.as_str() {
+            "default_credential" => s.default_credential = word(v, k, &["auto", "pool", "asker_plan", "endpoint", "owner_plan"])?,
+            "default_endpoint" => s.default_endpoint = endpoint_field(&code, &o, v, k)?,
+            "unattended" => s.unattended = word(v, k, &["auto", "pool", "endpoint"])?,
+            "unattended_endpoint" => s.unattended_endpoint = endpoint_field(&code, &o, v, k)?,
+            "asker_fallback" => s.asker_fallback = endpoint_field(&code, &o, v, k)?,
+            "personal_bots" => s.personal_bots = v.as_bool().ok_or_else(|| Error::Invalid("personal_bots is true or false".into()))?,
+            "second_person" => s.second_person = v.as_bool().ok_or_else(|| Error::Invalid("second_person is true or false".into()))?,
+            "digest_hour" => s.digest_hour = v.as_i64().filter(|h| (0..24).contains(h)).ok_or_else(|| Error::Invalid("digest_hour is 0 to 23".into()))?,
+            "tz" => {
+                let tz = v.as_str().ok_or_else(|| Error::Invalid("tz is a time zone's name".into()))?;
+                tz.parse::<chrono_tz::Tz>().map_err(|_| Error::Invalid(format!("{tz} isn't a time zone")))?;
+                s.tz = tz.to_string();
+            }
+            "estop" | "estop_by" | "estop_at" | "effective_default" | "updated_by" | "updated_at" => continue,
+            other => return Err(Error::Invalid(format!("{other} isn't a setting"))),
+        }
+        changed.push(k.clone());
+    }
+    let pool = has_pool(code.db.sql(), &o.id);
+    if (s.default_credential == "pool" || s.unattended == "pool") && !pool {
+        return Err(Error::Coded(400, "no_pool", format!("{} has no pool: make one first, or choose another way to pay.", o.name)));
+    }
+    if s.default_credential == "endpoint" && s.default_endpoint.is_none() {
+        return Err(no_endpoint("default_credential endpoint needs default_endpoint.".into()));
+    }
+    if s.unattended == "endpoint" && s.unattended_endpoint.is_none() {
+        return Err(no_endpoint("unattended endpoint needs unattended_endpoint.".into()));
+    }
+    if o.kind != OwnerKind::Org && (s.default_credential == "asker_plan" || s.default_credential == "pool") {
+        return Err(Error::Invalid(format!("{} is a person: their bots run on their own plan or a key.", o.name)));
+    }
+    let by = code.bot_actor(&caller);
+    code.db.sql().write(|c| -> code_sql::Result<()> {
+        let at = now();
+        c.execute(
+            &format!(
+                "INSERT INTO owner_bot_settings (owner_id, {SETTINGS_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                 ON CONFLICT (owner_id) DO UPDATE SET default_credential = excluded.default_credential, default_endpoint = excluded.default_endpoint, \
+                 unattended = excluded.unattended, unattended_endpoint = excluded.unattended_endpoint, asker_fallback = excluded.asker_fallback, \
+                 personal_bots = excluded.personal_bots, second_person = excluded.second_person, digest_hour = excluded.digest_hour, tz = excluded.tz, \
+                 updated_by = excluded.updated_by, updated_at = excluded.updated_at"
+            ),
+            params![
+                o.id,
+                s.default_credential,
+                s.default_endpoint,
+                s.unattended,
+                s.unattended_endpoint,
+                s.asker_fallback,
+                s.personal_bots as i64,
+                s.second_person as i64,
+                s.estop as i64,
+                s.estop_by,
+                s.estop_at,
+                s.digest_hour,
+                s.tz,
+                by,
+                at
+            ],
+        )?;
+        audit(c, &o.id, None, &by, "settings", &json!({ "fields": changed }))
+    })?;
+    code.wake_held(&o.id)?;
+    Ok(Json(settings_json(&code, &o.id, &owner_settings(code.db.sql(), &o.id)?)))
+}
+
+impl Code {
+    /// Held turns of the owner's bots, or in its repos, look again now: a setting changed that
+    /// may let them run (or refuse them).
+    pub(crate) fn wake_held(&self, owner_id: &str) -> Result<()> {
+        let owners = self.db.sql().write(|c| -> code_sql::Result<BTreeSet<String>> {
+            let rows: Vec<(String, String)> = c.query(
+                "SELECT t.automation_run, b.owner_id FROM bot_turns t JOIN bot_sessions s ON s.id = t.session_id JOIN bots b ON b.id = s.bot_id \
+                 LEFT JOIN repos r ON r.id = s.repo_id WHERE t.state = 'held' AND t.automation_run IS NOT NULL AND (b.owner_id = ? OR r.owner_id = ?)",
+                params![owner_id, owner_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let mut woke = BTreeSet::new();
+            for (run, owner) in rows {
+                if wake_run(c, &run)? {
+                    woke.insert(owner);
+                }
+            }
+            Ok(woke)
+        })?;
+        for o in owners {
+            self.wake_automations(&o);
+        }
+        Ok(())
+    }
+}
+
+// ── a member's plan for bots (§3.3) ──
+
+/// `MemberSetup` (§10.6) for `member` in `o`.
+fn setup_json(code: &Code, o: &Owner, member: &str) -> Result<Value> {
+    let Some(h) = member_home(code.db.sql(), &o.id, member)? else {
+        return Ok(json!({ "home": null, "providers": [], "home_online": false, "auth": [] }));
+    };
+    let id = h.home["id"].as_str().unwrap_or_default();
+    let m = crate::agents::store::machine(code.db.sql(), id)?.filter(|m| !m.revoked && m.owner_id == member);
+    let label = m.as_ref().map_or_else(|| "a removed machine".to_string(), |m| m.name.clone());
+    let online = m.is_some() && code.agents.online(id);
+    let infos = m.and_then(|m| m.info).map(|i| i.providers).unwrap_or_default();
+    let auth: Vec<Value> = h
+        .providers
+        .iter()
+        .map(|p| {
+            let a = infos.iter().find(|i| &i.id.0 == p).map_or("unknown", |i| auth_word(&i.auth));
+            json!({ "provider": p, "auth": a })
+        })
+        .collect();
+    Ok(json!({ "home": { "kind": "machine", "id": id, "label": label }, "providers": h.providers, "home_online": online, "auth": auth }))
+}
+
+fn auth_word(a: &AuthStatus) -> &'static str {
+    match a {
+        AuthStatus::Ready => "ready",
+        AuthStatus::Missing => "missing",
+        AuthStatus::Unknown => "unknown",
+    }
+}
+
+/// The person behind `caller`, for their own setup: never a bot, an org's token or the operator.
+fn person_of(code: &Code, caller: &Caller) -> Result<String> {
+    match caller {
+        Caller::Owner { id, bot: None, .. } if code.db.owner_by_id(id)?.is_some_and(|o| o.kind == OwnerKind::User) => Ok(id.clone()),
+        Caller::Anonymous => Err(Error::Unauthorized),
+        _ => Err(Error::Forbidden("a plan for bots is a person's own: sign in as them".into())),
+    }
+}
+
+/// `GET …/bots/me`: the caller's own plan for bots here (none for whoever isn't a person).
+async fn me(State(code): S, caller: Caller, Path(owner): Path<String>) -> Result<Json<Value>> {
+    let o = member_owner(&code, &caller, &owner)?;
+    match person_of(&code, &caller) {
+        Ok(who) => Ok(Json(setup_json(&code, &o, &who)?)),
+        Err(_) => Ok(Json(json!({ "home": null, "providers": [], "home_online": false, "auth": [] }))),
+    }
+}
+
+/// `PUT …/bots/me`: `{home, providers}`, the member's own. `home` is one of their own machines
+/// (`null` takes the plan away); a private sandbox for it isn't built yet.
+async fn set_me(State(code): S, caller: Caller, Path(owner): Path<String>, Body(b): Body) -> Result<Json<Value>> {
+    let o = member_owner(&code, &caller, &owner)?;
+    let who = person_of(&code, &caller)?;
+    let not_yours = |m: String| Error::Coded(400, "not_your_home", m);
+    let home = match b.get("home") {
+        None | Some(Value::Null) => None,
+        Some(h) if h["kind"] == "machine" => {
+            let id = h["id"].as_str().unwrap_or_default();
+            let m = crate::agents::store::machine(code.db.sql(), id)?.filter(|m| !m.revoked && m.owner_id == who);
+            let m = m.ok_or_else(|| not_yours(format!("{id} isn't one of your machines.")))?;
+            Some((json!({ "kind": "machine", "id": m.id }), m))
+        }
+        Some(_) => return Err(not_yours("Pick one of your own machines: a private sandbox for your plan isn't built yet.".into())),
+    };
+    let providers: Vec<String> = match b.get("providers") {
+        None | Some(Value::Null) => vec![],
+        Some(Value::Array(l)) => l.iter().map(|p| p.as_str().map(str::to_string).ok_or_else(|| Error::Invalid("providers is a list of provider ids".into()))).collect::<Result<_>>()?,
+        Some(_) => return Err(Error::Invalid("providers is a list of provider ids".into())),
+    };
+    let providers: Vec<String> = providers.into_iter().collect::<BTreeSet<_>>().into_iter().collect();
+    if let Some((_, m)) = &home {
+        if providers.is_empty() {
+            return Err(Error::Invalid("providers names at least one provider you offer".into()));
+        }
+        let known: Vec<String> = m.info.as_ref().map(|i| i.providers.iter().map(|p| p.id.0.clone()).collect()).unwrap_or_default();
+        if let Some(p) = providers.iter().find(|p| !known.contains(p)) {
+            return Err(Error::Invalid(format!("{} has no {p}.", m.name)));
+        }
+    }
+    code.db.sql().write(|c| -> code_sql::Result<()> {
+        match &home {
+            Some((h, _)) => {
+                c.execute(
+                    "INSERT INTO bot_member_homes (owner_id, member, home, providers, updated_at) VALUES (?, ?, ?, ?, ?) \
+                     ON CONFLICT (owner_id, member) DO UPDATE SET home = excluded.home, providers = excluded.providers, updated_at = excluded.updated_at",
+                    params![o.id, who, h.to_string(), json!(providers).to_string(), now()],
+                )?;
+            }
+            None => {
+                c.execute("DELETE FROM bot_member_homes WHERE owner_id = ? AND member = ?", params![o.id, who])?;
+            }
+        }
+        audit(c, &o.id, None, &who, "member.plan", &json!({ "set": home.is_some(), "providers": providers }))
+    })?;
+    Ok(Json(setup_json(&code, &o, &who)?))
+}
+
+// ── seats (§6.7) ──
+
+#[derive(Deserialize)]
+struct MonthQuery {
+    month: Option<String>,
+}
+
+/// A month's bounds in Unix seconds (UTC): `2026-12`, or this month.
+fn month_bounds(month: Option<&str>) -> Result<(i64, i64)> {
+    use chrono::{Datelike, NaiveDate, Utc};
+    let (y, m) = match month {
+        Some(s) => {
+            let (y, m) = s.split_once('-').ok_or_else(|| Error::Invalid("month is YYYY-MM".into()))?;
+            (y.parse::<i32>().map_err(|_| Error::Invalid("month is YYYY-MM".into()))?, m.parse::<u32>().map_err(|_| Error::Invalid("month is YYYY-MM".into()))?)
+        }
+        None => {
+            let d = Utc::now().date_naive();
+            (d.year(), d.month())
+        }
+    };
+    let start = NaiveDate::from_ymd_opt(y, m, 1).ok_or_else(|| Error::Invalid("month is YYYY-MM".into()))?;
+    let end = if m == 12 { NaiveDate::from_ymd_opt(y + 1, 1, 1) } else { NaiveDate::from_ymd_opt(y, m + 1, 1) }.ok_or_else(|| Error::Invalid("month is YYYY-MM".into()))?;
+    let ts = |d: NaiveDate| d.and_hms_opt(0, 0, 0).map(|t| t.and_utc().timestamp()).unwrap_or_default();
+    Ok((ts(start), ts(end)))
+}
+
+#[derive(Default)]
+struct Seat {
+    asked: u64,
+    own_plan: u64,
+    pool: u64,
+    seconds: i64,
+    tokens: u64,
+    bots: BTreeSet<String>,
+}
+
+/// `GET …/bots/seats?month=` (an org's admins): one row per member, from the turns they asked of
+/// the org's bots or in its repos. It reads no message, transcript or mirror record.
+async fn seats(State(code): S, caller: Caller, Path(owner): Path<String>, Q(q): Q<MonthQuery>) -> Result<Json<Vec<Value>>> {
+    let o = admin_owner(&code, &caller, &owner)?;
+    let (from, to) = month_bounds(q.month.as_deref())?;
+    // (asked_by, credential, started_at, ended_at, usage, handle)
+    type SeatRow = (Option<String>, Option<String>, Option<i64>, Option<i64>, String, String);
+    let rows: Vec<SeatRow> = code.db.sql().query(
+        "SELECT t.asked_by, t.credential, t.started_at, t.ended_at, t.usage, b.handle FROM bot_turns t JOIN bot_sessions s ON s.id = t.session_id \
+         JOIN bots b ON b.id = s.bot_id LEFT JOIN repos r ON r.id = s.repo_id WHERE (b.owner_id = ? OR r.owner_id = ?) AND t.created_at >= ? AND t.created_at < ?",
+        params![o.id, o.id, from, to],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+    )?;
+    let mut seats: BTreeMap<String, Seat> = BTreeMap::new();
+    if let Some(reach) = code.org_reach.get()
+        && o.kind == OwnerKind::Org
+    {
+        let people = reach.people(&o.id, true, 10_000).map_err(|e| Error::Unavailable(format!("reading {}'s people: {e}", o.name)))?;
+        for p in people.members {
+            seats.entry(p.code_owner).or_default();
+        }
+    }
+    for (asked_by, credential, started, ended, usage, handle) in rows {
+        let Some(who) = asked_by.filter(|a| !a.starts_with("bot_")) else { continue };
+        let seat = seats.entry(who.clone()).or_default();
+        let cr = credential.map(|c| parse_json(&c, Value::Null)).unwrap_or(Value::Null);
+        seat.asked += 1;
+        if cr["mode"] == "pool" {
+            seat.pool += 1;
+        }
+        if matches!(cr["mode"].as_str(), Some("asker_plan" | "owner_plan")) && cr["plan_of"].as_str() == Some(code.owner_name_of(&who).as_str()) {
+            seat.own_plan += 1;
+        }
+        if let (Some(s), Some(e)) = (started, ended) {
+            seat.seconds += (e - s).max(0);
+        }
+        seat.tokens += parse_json(&usage, json!({}))["tokens"].as_u64().unwrap_or(0);
+        seat.bots.insert(handle);
+    }
+    Ok(Json(
+        seats
+            .into_iter()
+            .map(|(who, s)| {
+                json!({
+                    "member": code.owner_name_of(&who), "turns_asked": s.asked, "turns_own_plan": s.own_plan, "turns_pool": s.pool,
+                    "minutes": s.seconds / 60, "tokens": s.tokens, "bots": s.bots, "pool_accounts": [],
+                })
+            })
+            .collect(),
+    ))
+}
+
+// ── the audit log (§7.7) ──
+
+#[derive(Deserialize)]
+struct Before {
+    before: Option<i64>,
+}
+
+fn audit_rows(code: &Code, column: &str, id: &str, before: Option<i64>) -> Result<Vec<Value>> {
+    let rows: Vec<(i64, String, String, String, i64)> = code.db.sql().query(
+        &format!("SELECT id, actor, action, detail, at FROM bot_audit WHERE {column} = ? AND (? IS NULL OR id < ?) ORDER BY id DESC LIMIT ?"),
+        params![id, before, before, AUDIT_PAGE],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    )?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, actor, action, detail, at)| {
+            let actor = match actor.strip_prefix("bot_").and_then(|_| super::bot_by_id(code.db.sql(), &actor).ok().flatten()) {
+                Some(b) => format!("@{}", b.handle),
+                None => code.owner_name_of(&actor),
+            };
+            json!({ "id": id, "actor": actor, "action": action, "detail": parse_json(&detail, json!({})), "at": at })
+        })
+        .collect())
+}
+
+async fn owner_audit(State(code): S, caller: Caller, Path(owner): Path<String>, Q(q): Q<Before>) -> Result<Json<Vec<Value>>> {
+    let o = admin_owner(&code, &caller, &owner)?;
+    Ok(Json(audit_rows(&code, "owner_id", &o.id, q.before)?))
+}
+
+async fn bot_audit(State(code): S, caller: Caller, Path((owner, handle)): Path<(String, String)>, Q(q): Q<Before>) -> Result<Json<Vec<Value>>> {
+    let o = admin_owner(&code, &caller, &owner)?;
+    let b = bot_or_404(&code, &o, &handle)?;
+    Ok(Json(audit_rows(&code, "bot_id", &b.id, q.before)?))
+}
+
+/// `GET …/bots/{handle}/usage?month=` (members) → `BotUsage`: the month's turns that ran (they
+/// started), their minutes, dollars (keys only) and tokens, and the same by credential mode.
+async fn bot_usage(State(code): S, caller: Caller, Path((owner, handle)): Path<(String, String)>, Q(q): Q<MonthQuery>) -> Result<Json<Value>> {
+    let o = member_owner(&code, &caller, &owner)?;
+    let b = bot_or_404(&code, &o, &handle)?;
+    let (from, to) = month_bounds(q.month.as_deref())?;
+    let month = chrono::DateTime::from_timestamp(from, 0).map(|d| d.format("%Y-%m").to_string()).unwrap_or_default();
+    let rows: Vec<(Option<String>, String)> = code.db.sql().query(
+        "SELECT t.credential, t.usage FROM bot_turns t JOIN bot_sessions s ON s.id = t.session_id \
+         WHERE s.bot_id = ? AND t.started_at IS NOT NULL AND t.created_at >= ? AND t.created_at < ?",
+        params![b.id, from, to],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let (mut turns, mut minutes, mut usd, mut input, mut output, mut cache_read) = (0u64, 0u64, 0.0f64, 0u64, 0u64, 0u64);
+    let mut by: BTreeMap<String, (u64, u64, f64)> = BTreeMap::new();
+    for (credential, usage) in rows {
+        let u = parse_json(&usage, json!({}));
+        let (m, d) = (u["minutes"].as_u64().unwrap_or(0), u["usd"].as_f64().unwrap_or(0.0));
+        turns += 1;
+        minutes += m;
+        usd += d;
+        input += u["input"].as_u64().unwrap_or(0);
+        output += u["output"].as_u64().unwrap_or(0);
+        cache_read += u["cache_read"].as_u64().unwrap_or(0);
+        let mode = credential.as_deref().map(|c| parse_json(c, Value::Null)).and_then(|c| c["mode"].as_str().map(str::to_string));
+        if let Some(mode) = mode {
+            let e = by.entry(mode).or_default();
+            e.0 += 1;
+            e.1 += m;
+            e.2 += d;
+        }
+    }
+    let by_credential: Vec<Value> = by.into_iter().map(|(mode, (turns, minutes, usd))| json!({ "mode": mode, "turns": turns, "minutes": minutes, "usd": usd })).collect();
+    Ok(Json(json!({
+        "month": month, "turns": turns, "minutes": minutes, "usd": usd,
+        "tokens": { "input": input, "output": output, "cache_read": cache_read }, "by_credential": by_credential,
+    })))
+}
+
+// ── what the New bot form may choose (proposed `BotOptions`) ──
+
+/// The effort choices a model takes: its reasoning option's.
+fn efforts(options: &[ModelOption]) -> Vec<String> {
+    options
+        .iter()
+        .find_map(|o| match o {
+            ModelOption::Select { id, role, choices, .. } if *role == Some(OptionRole::Reasoning) || id == "effort" => Some(choices.iter().map(|c| c.id.clone()).collect()),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+/// `GET …/bots/options` (members): the owner's homes with their providers' sign-in state and
+/// models, its endpoints by name (never a key), the repos the caller may grant, and whether they
+/// manage the owner's bots.
+async fn options(State(code): S, caller: Caller, Path(owner): Path<String>) -> Result<Json<Value>> {
+    let o = member_owner(&code, &caller, &owner)?;
+    let mut homes: Vec<Value> = crate::agents::store::machines(code.db.sql(), &o.id)?
+        .into_iter()
+        .filter(|m| !m.revoked && m.sandbox.is_none())
+        .map(|m| {
+            let providers: Vec<Value> = m
+                .info
+                .as_ref()
+                .map(|i| i.providers.as_slice())
+                .unwrap_or_default()
+                .iter()
+                .filter(|p| p.installed)
+                .map(|p| {
+                    let models: Vec<Value> = p.models.iter().map(|md| json!({ "id": md.id, "name": md.name, "default": md.default, "efforts": efforts(&md.options) })).collect();
+                    json!({ "id": p.id.0, "name": p.name, "auth": auth_word(&p.auth), "models": models })
+                })
+                .collect();
+            json!({ "home": { "kind": "machine", "id": m.id }, "label": m.name, "online": code.agents.online(&m.id), "providers": providers })
+        })
+        .collect();
+    if code.sandboxes.backend.is_some() {
+        homes.push(json!({ "home": { "kind": "sandbox", "size": "small" }, "label": "A private sandbox", "online": true, "providers": [] }));
+    }
+    let endpoints: Vec<Value> = crate::agents::endpoints::list(code.db.sql(), &o.id)?
+        .into_iter()
+        .map(|p| {
+            let kind = serde_json::to_value(p.spec.kind).ok().and_then(|k| k.as_str().map(str::to_string)).unwrap_or_default();
+            let keys_only = matches!(kind.as_str(), "anthropic" | "openai");
+            json!({ "id": p.spec.id, "name": p.spec.name, "kind": kind, "keys_only": keys_only })
+        })
+        .collect();
+    // The owner's repos, and for a person the repos of the orgs they reach, at the caller's level.
+    let mut owners = vec![o.id.clone()];
+    if o.kind == OwnerKind::User
+        && let Caller::Owner { orgs, .. } = &caller
+    {
+        owners.extend(orgs.0.keys().cloned());
+    }
+    let mut repos = Vec::new();
+    for owner_id in owners {
+        for r in code.db.repos(Some(&owner_id))? {
+            if let Some(p) = Code::permission_on(&caller, &r) {
+                repos.push(json!({ "repo": r.full_name(), "level": super::level_name(p) }));
+            }
+        }
+    }
+    Ok(Json(json!({ "homes": homes, "endpoints": endpoints, "repos": repos, "manage": Code::manages(&caller, &o.id) })))
+}

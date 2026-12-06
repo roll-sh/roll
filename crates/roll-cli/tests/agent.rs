@@ -997,7 +997,7 @@ async fn a_bots_turn_runs_on_its_home_and_reports_through_mcp() {
         assert!(Instant::now() < deadline, "never online with its providers: {:?}", e.machines().await);
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let bot = json!({ "handle": "rev", "provider": "echo", "home": { "kind": "machine", "id": machine }, "instructions": "", "access": [{ "repo": "acme/web", "level": "write" }] });
+    let bot = json!({ "handle": "rev", "provider": "echo", "home": { "kind": "machine", "id": machine }, "instructions": "", "credential": "owner_plan", "access": [{ "repo": "acme/web", "level": "write" }] });
     let (s, v) = e.req("POST", "/v1/code/agents/acme/bots", Some(bot)).await;
     assert_eq!(s, 201, "{v}");
     let (s, v) = e.req("POST", "/v1/code/agents/acme/bots/rev/sessions", Some(json!({ "subject": { "kind": "chat" }, "message": "say hello", "key": "k1" }))).await;

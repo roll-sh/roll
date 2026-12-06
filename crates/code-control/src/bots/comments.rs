@@ -180,6 +180,10 @@ fn summoner(code: &Code, caller: &Caller, author: &Author, bot: &BotRow, r: &Rep
             }
         }
     };
+    // A member's own bot in an org that doesn't take them (§3.1, `personal_bots`): no ack.
+    if bot.personal() && r.owner_id != bot.owner_id && !super::credential::owner_settings(code.db.sql(), &r.owner_id)?.personal_bots {
+        return Ok(None);
+    }
     let rights = code.bot_caller_with(bot.clone(), None, Some(principal.clone()))?;
     Ok(rights.repos.contains_key(&r.id).then_some((principal, attended)))
 }

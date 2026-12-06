@@ -1336,9 +1336,30 @@ pub struct WorkItem {
     pub outside: bool,
     pub claimed_by: Option<String>,
     pub lease_until: Option<i64>,
+    /// The person who answers for it (roll bots, docs/code/bots.md §5.3).
+    pub assignee: Option<WorkPerson>,
+    /// The bot that does it, under the assignee.
+    pub delegate: Option<WorkPerson>,
+    /// `assignee` as stored: the person's owner (`own_…`).
+    #[serde(skip)]
+    pub assignee_id: Option<String>,
+    /// `delegate` as stored: the bot's id.
+    #[serde(skip)]
+    pub delegate_id: Option<String>,
     pub changes: Vec<String>,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+/// Who answers for an issue, or does it (`WorkItem.assignee`, `.delegate`): a person by their
+/// owner name, a bot by its id.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct WorkPerson {
+    pub kind: &'static str,
+    pub id: String,
+    /// What follows the @: a person's name, a bot's handle (`owner/handle` from another owner).
+    pub name: String,
+    pub display_name: String,
 }
 
 /// Where a change or work item came from: a merge request or an issue on the repo's host.

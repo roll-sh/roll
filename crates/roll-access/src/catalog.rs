@@ -2713,6 +2713,8 @@ static ROWS: &[Row] = &[
     // An owner's public bots and what they did (docs/code/bots.md §8.4): roll code shows each
     // caller only the bots and the repos' sessions they may see.
     row("GET", "/v1/code/owners/{owner}/bots", "code", R, Tgt::Product),
+    // A person's Needs you across every owner: only what they may answer.
+    row("GET", "/v1/code/bots/inbox", "code", R, Tgt::Product),
     row("GET", "/v1/code/owners/{owner}/bots/{handle}", "code", R, Tgt::Product),
     row("GET", "/v1/code/owners/{owner}/bots/{handle}/activity", "code", R, Tgt::Product),
     row("*", "/v1/code/review-apps/{id}", "code", ADMIN, Tgt::Product),
@@ -2761,6 +2763,35 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/code/agents/{owner}/bots/{handle}", "agents", R, one(&["owner"], "owner")),
     row("*", "/v1/code/agents/{owner}/bots/{handle}/access", "agents", ADMIN, one(&["owner"], "owner")),
     row("GET", "/v1/code/agents/{owner}/bots/{handle}/access", "agents", R, one(&["owner"], "owner")),
+    // What a bot is told (every edit a revision) and what it remembers (§7.8): reading them is
+    // read; its admins edit both. A bot adds to its own memory from a turn: write.
+    row("GET", "/v1/code/agents/{owner}/bots/{handle}/instructions", "agents", R, one(&["owner"], "owner")),
+    row("PUT", "/v1/code/agents/{owner}/bots/{handle}/instructions", "agents", ADMIN, one(&["owner"], "owner")),
+    row("GET", "/v1/code/agents/{owner}/bots/{handle}/instructions/{rev}", "agents", R, one(&["owner"], "owner")),
+    row("GET", "/v1/code/agents/{owner}/bots/{handle}/memory", "agents", R, one(&["owner"], "owner")),
+    row("POST", "/v1/code/agents/{owner}/bots/{handle}/memory", "agents", W, one(&["owner"], "owner")),
+    row("*", "/v1/code/agents/{owner}/bots/{handle}/memory/{id}", "agents", ADMIN, one(&["owner"], "owner")),
+    // Its audit log is its admins' (§7.7).
+    row("GET", "/v1/code/agents/{owner}/bots/{handle}/audit", "agents", ADMIN, one(&["owner"], "owner")),
+    // What a bot used this month: its members read it (no message, no transcript).
+    row("GET", "/v1/code/agents/{owner}/bots/{handle}/usage", "agents", R, one(&["owner"], "owner")),
+    // An owner's bot settings (§3): reading them is read; which credential its bots use is its
+    // admins'. A member's own plan for bots is theirs to set: write. Seats and the audit log are
+    // the admins'. Answering a request a bot made (a credential choice, a question) is write.
+    row("GET", "/v1/code/agents/{owner}/bots/settings", "agents", R, one(&["owner"], "owner")),
+    row("PUT", "/v1/code/agents/{owner}/bots/settings", "agents", ADMIN, one(&["owner"], "owner")),
+    row("GET", "/v1/code/agents/{owner}/bots/me", "agents", R, one(&["owner"], "owner")),
+    row("PUT", "/v1/code/agents/{owner}/bots/me", "agents", W, one(&["owner"], "owner")),
+    row("GET", "/v1/code/agents/{owner}/bots/seats", "agents", ADMIN, one(&["owner"], "owner")),
+    row("GET", "/v1/code/agents/{owner}/bots/audit", "agents", ADMIN, one(&["owner"], "owner")),
+    row("GET", "/v1/code/agents/{owner}/bots/options", "agents", R, one(&["owner"], "owner")),
+    row("POST", "/v1/code/agents/{owner}/bots/requests/{id}/answer", "agents", W, one(&["owner"], "owner")),
+    // Stopping (§5.9): any member pulls an emergency stop (write; the route lets only an admin
+    // turn one off); pausing and resuming a bot is its admins'.
+    row("POST", "/v1/code/agents/{owner}/bots/estop", "agents", W, one(&["owner"], "owner")),
+    row("POST", "/v1/code/agents/{owner}/bots/{handle}/estop", "agents", W, one(&["owner"], "owner")),
+    row("POST", "/v1/code/agents/{owner}/bots/{handle}/pause", "agents", ADMIN, one(&["owner"], "owner")),
+    row("POST", "/v1/code/agents/{owner}/bots/{handle}/resume", "agents", ADMIN, one(&["owner"], "owner")),
     row("GET", "/v1/code/agents/{owner}/bots/{handle}/sessions", "agents", R, one(&["owner"], "owner")),
     row("GET", "/v1/code/agents/{owner}/bots/{handle}/sessions/{id}", "agents", R, one(&["owner"], "owner")),
     // Asking a bot for work, steering and stopping it are write (its turn runs at no more than

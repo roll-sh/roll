@@ -105,10 +105,10 @@ impl Code {
         None
     }
 
-    /// `owner_bot_settings.second_person` (§4.3): the approver can't be the one who asked. Off
-    /// until the owner's bot settings exist (slice 7).
-    fn second_person(&self, _owner_id: &str) -> bool {
-        false
+    /// `owner_bot_settings.second_person` (§4.3) of the repo's owner, read now: the approver
+    /// can't be the one who asked.
+    fn second_person(&self, owner_id: &str) -> bool {
+        super::credential::owner_settings(self.db.sql(), owner_id).is_ok_and(|s| s.second_person)
     }
 
     /// `bot_authored` (§4.3): a bot wrote a changeset of `c` since its base, and no person with

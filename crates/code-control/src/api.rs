@@ -1010,7 +1010,10 @@ async fn get_work(State(code): S, caller: Caller, Path(id): Path<String>) -> Res
 }
 
 async fn update_work(State(code): S, caller: Caller, Path(id): Path<String>, Body(b): Body) -> Result<Json<WorkItem>> {
-    let (_, w) = code.writable_work(&caller, &id)?;
+    let (r, w) = code.writable_work(&caller, &id)?;
+    if b.get("assignee").is_some() || b.get("delegate").is_some() {
+        code.assign_work(&caller, &r, &w, &b).await?;
+    }
     Ok(Json(code.update_work(&w, &b)?))
 }
 

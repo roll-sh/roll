@@ -42,6 +42,10 @@ pub(crate) fn routes() -> Router<Arc<Code>> {
         .route("/v1/code/owners/{owner}/bots", get(public_list))
         .route("/v1/code/owners/{owner}/bots/{handle}", get(public_show))
         .route("/v1/code/owners/{owner}/bots/{handle}/activity", get(public_activity))
+        .merge(super::memory::routes())
+        .merge(super::requests::routes())
+        .merge(super::settings::routes())
+        .merge(super::stops::routes())
 }
 
 // ── who ──
@@ -58,7 +62,7 @@ pub(crate) fn member_owner(code: &Code, caller: &Caller, owner: &str) -> Result<
 }
 
 /// The owner, for its admins: members who don't manage it get a 403.
-fn admin_owner(code: &Code, caller: &Caller, owner: &str) -> Result<Owner> {
+pub(crate) fn admin_owner(code: &Code, caller: &Caller, owner: &str) -> Result<Owner> {
     let o = member_owner(code, caller, owner)?;
     match caller.bot() {
         _ if Code::manages(caller, &o.id) => Ok(o),
@@ -127,8 +131,9 @@ fn budget_json(budget: &str) -> Value {
 
 /// A session's display state (§2.3) from its turns and the live step the mirror shows (`working`
 /// while that's a tool call). A turn waiting to start reads as thinking: the bot has it.
-pub(crate) fn display_of(active: Option<&str>, last: Option<&str>, live: &Value) -> &'static str {
+pub(crate) fn display_of(active: Option<&str>, last: Option<&str>, live: &Value, asking: bool) -> &'static str {
     match active {
+        _ if asking => "needs_you",
         Some("waiting") => "needs_you",
         Some("held") => "blocked",
         Some("running") if live["step"]["status"] == "running" => "working",
@@ -166,7 +171,8 @@ fn bot_activity(code: &Code, bot_id: &str) -> Result<(u64, &'static str)> {
     for id in open {
         let (active, last) = turn_states(code, &id)?;
         busy += u64::from(active.is_some());
-        let d = display_of(active.as_deref(), last.as_deref(), &super::turn::live_of_session(code, &id, false));
+        let asking = super::requests::waiting_for(code, &id)?.is_some();
+        let d = display_of(active.as_deref(), last.as_deref(), &super::turn::live_of_session(code, &id, false), asking);
         if urgency(d) > urgency(display) {
             display = d;
         }
@@ -178,15 +184,30 @@ pub(crate) fn bot_json(code: &Code, b: &BotRow) -> Result<Value> {
     let (home, home_online) = home_json(code, &b.home);
     let rev: i64 = code.db.sql().query_row("SELECT COALESCE(MAX(rev), 0) FROM bot_instructions WHERE bot_id = ?", [b.id.as_str()], |r| r.get(0))?;
     let (busy, display) = bot_activity(code, &b.id)?;
+    let last_activity: Option<i64> = code.db.sql().query_row("SELECT MAX(updated_at) FROM bot_sessions WHERE bot_id = ?", [b.id.as_str()], |r| r.get(0))?;
     Ok(json!({
         "id": b.id, "owner": code.owner_name_of(&b.owner_id), "handle": b.handle, "display_name": b.display_name, "role": b.role,
-        "avatar": avatar_json(&b.avatar), "visibility": b.visibility, "state": b.state, "estop": false, "can_lead": b.can_lead,
+        "avatar": avatar_json(&b.avatar), "visibility": b.visibility, "state": b.state, "estop": b.estop, "can_lead": b.can_lead,
         "personal": b.personal(), "owner_user": b.owner_user.as_deref().map(|u| code.owner_name_of(u)),
         "provider": b.provider, "model": b.model, "effort": b.effort, "credential": b.credential, "endpoint_id": b.endpoint_id,
         "teammates": b.teammates, "home": home, "home_online": home_online, "allow": json_list(&b.allow), "fix_checks": b.fix_checks,
         "budget": budget_json(&b.budget), "instructions_rev": rev, "busy": busy, "display": display,
         "created_by": code.owner_name_of(&b.created_by), "created_at": b.created_at, "updated_at": b.updated_at,
+        "usd_month": usd_month(code, &b.id)?, "last_activity": last_activity, "schedule": b.schedule.as_deref().map(|s| parse_json(s, Value::Null)),
     }))
+}
+
+/// What a bot spent this month (`BotRow.usd_month`): its turns' `usage.usd` (keys only; plans
+/// cost nothing per turn).
+fn usd_month(code: &Code, bot_id: &str) -> Result<f64> {
+    use chrono::{Datelike, Utc};
+    let d = Utc::now().date_naive();
+    let from = chrono::NaiveDate::from_ymd_opt(d.year(), d.month(), 1).and_then(|d| d.and_hms_opt(0, 0, 0)).map_or(0, |t| t.and_utc().timestamp());
+    let usages: Vec<String> = code
+        .db
+        .sql()
+        .query("SELECT t.usage FROM bot_turns t JOIN bot_sessions s ON s.id = t.session_id WHERE s.bot_id = ? AND t.created_at >= ?", params![bot_id, from], |r| r.get(0))?;
+    Ok(usages.iter().filter_map(|u| parse_json(u, json!({}))["usd"].as_f64()).sum())
 }
 
 /// Where a bot runs, in words a visitor may see: never a machine's own name.
@@ -294,9 +315,10 @@ fn summary_json(code: &Code, caller: &Caller, b: &BotRow, s: &SessionRow) -> Res
     let (active, last) = turn_states(code, &s.id)?;
     let turns: i64 = code.db.sql().query_row("SELECT COUNT(*) FROM bot_turns WHERE session_id = ?", [s.id.as_str()], |r| r.get(0))?;
     let live = super::turn::live_of_session(code, &s.id, false);
+    let waiting = super::requests::waiting_for(code, &s.id)?;
     Ok(Some(json!({
         "id": s.id, "bot": s.bot_id, "handle": b.handle, "owner": code.owner_name_of(&b.owner_id), "subject": subject, "open": s.open,
-        "ended": s.ended, "display": display_of(active.as_deref(), last.as_deref(), &live), "waiting_for": null, "branch": s.branch,
+        "ended": s.ended, "display": display_of(active.as_deref(), last.as_deref(), &live, waiting.is_some()), "waiting_for": waiting.flatten(), "branch": s.branch,
         "change_id": s.change_id, "turn_count": turns, "started_by": code.owner_name_of(&s.started_by),
         "created_at": s.created_at, "updated_at": s.updated_at,
     })))
@@ -313,8 +335,7 @@ pub(crate) fn session_json(code: &Code, caller: &Caller, b: &BotRow, s: &Session
     v["live"] = super::turn::live_of_session(code, &s.id, members);
     v["log"] = if members { super::turn::log_of_session(code, &s.id) } else { Value::Null };
     v["turns"] = json!(turns_json(code, &s.id, None)?);
-    // Requests arrive with the turns that ask them (a later slice).
-    v["requests"] = json!([]);
+    v["requests"] = json!(super::requests::of_session(code, &s.id)?.iter().map(|r| super::requests::request_json(code, r)).collect::<Vec<_>>());
     Ok(Some(v))
 }
 
@@ -438,6 +459,9 @@ const CREDENTIALS: &[&str] = &["inherit", "owner_plan", "pool", "asker_plan", "e
 const TEAMMATES: &[&str] = &["owner_plan", "ask_owner", "asker_plan"];
 const SIZES: &[&str] = &["small", "medium", "large"];
 
+/// The words after `…/bots/` that are routes of their own, so never a handle.
+const ROUTE_WORDS: &[&str] = &["settings", "me", "seats", "audit", "options", "test", "estop", "requests", "pool", "inbox", "digest"];
+
 fn no_bot_handle(msg: String) -> Error {
     Error::Coded(400, "bad_handle", msg)
 }
@@ -448,7 +472,7 @@ fn check_handle(code: &Code, o: &Owner, handle: &str) -> Result<()> {
     if !valid_handle(handle) {
         return Err(no_bot_handle("A handle is 1–39 of a-z, 0-9 and -, starting with a letter or digit and not ending in -.".into()));
     }
-    if crate::names::RESERVED.contains(&handle) {
+    if crate::names::RESERVED.contains(&handle) || ROUTE_WORDS.contains(&handle) {
         return Err(no_bot_handle(format!("{handle} is a reserved name.")));
     }
     if o.name == handle {
@@ -778,6 +802,10 @@ async fn edit(State(code): S, caller: Caller, Path((owner, handle)): Path<(Strin
         audit(c, &o.id, Some(&b.id), &actor, "edited", &json!({ "fields": changed }))?;
         Ok::<_, Error>(())
     })?;
+    // A raised budget: turns held on it look again now (§7.4).
+    if changed.contains(&"budget") {
+        code.wake_held(&o.id)?;
+    }
     let bot = super::bot_by_id(code.db.sql(), &b.id)?.ok_or_else(|| Error::NotFound(format!("bot {}", b.id)))?;
     Ok(Json(bot_json(&code, &bot)?))
 }
@@ -794,7 +822,9 @@ async fn remove(State(code): S, caller: Caller, Path((owner, handle)): Path<(Str
         c.execute("DELETE FROM owner_tokens WHERE bot_id = ?", [b.id.as_str()])?;
         c.execute("DELETE FROM bot_access WHERE bot_id = ?", [b.id.as_str()])?;
         c.execute("DELETE FROM bot_instructions WHERE bot_id = ?", [b.id.as_str()])?;
+        c.execute("DELETE FROM bot_memory WHERE bot_id = ?", [b.id.as_str()])?;
         c.execute("DELETE FROM bot_inbox WHERE bot_id = ?", [b.id.as_str()])?;
+        c.execute("DELETE FROM bot_reservations WHERE bot_id = ?", [b.id.as_str()])?;
         c.execute("DELETE FROM bots WHERE id = ?", [b.id.as_str()])?;
         audit(c, &o.id, Some(&b.id), &actor, "deleted", &json!({ "handle": b.handle }))?;
         Ok::<_, Error>(())

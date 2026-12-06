@@ -30,14 +30,14 @@ fn cannot_summon(m: String) -> Error {
 }
 
 /// Who asks, and within whose rights the turn acts (§7.2).
-struct Asker {
+pub(crate) struct Asker {
     /// `own_…`, or a bot's id.
-    by: String,
-    principal: String,
-    attended: bool,
+    pub by: String,
+    pub principal: String,
+    pub attended: bool,
 }
 
-fn asker(code: &Code, caller: &Caller, bot: &BotRow) -> Result<Asker> {
+pub(crate) fn asker(code: &Code, caller: &Caller, bot: &BotRow) -> Result<Asker> {
     if let Some(me) = caller.bot() {
         let allowed = json_list(&bot.allow);
         let named = format!("{}/{}", code.owner_name_of(&me.bot.owner_id), me.bot.handle);

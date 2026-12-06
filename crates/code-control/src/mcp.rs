@@ -539,6 +539,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("message_bot", "POST", "/v1/code/agents/{owner}/bots/{handle}/sessions/{id}/messages"),
     ("stop_bot_session", "POST", "/v1/code/agents/{owner}/bots/{handle}/sessions/{id}/stop"),
     ("report", "POST", "/v1/code/agents/{owner}/bots/{handle}/sessions/{id}/report"),
+    ("remember", "POST", "/v1/code/agents/{owner}/bots/{handle}/memory"),
     ("heartbeat_work", "POST", "/v1/code/work/{id}/heartbeat"),
     ("heartbeat_work", "GET", "/v1/code/repos/{owner}/{repo}/work/{number}"),
     ("complete_work", "POST", "/v1/code/work/{id}/complete"),
@@ -793,8 +794,13 @@ fn every_tool() -> Vec<Value> {
         tool(
             "update_work",
             "Update a work item",
-            "Change a work item's title, body, labels or priority. Only what's given changes. Its state moves through claim_work, release_work and complete_work, which hold to who claimed it.",
-            json!({ "work": work.clone(), "title": s("New title"), "body": s("New body (markdown)"), "labels": json!({ "type": "array", "items": { "type": "string" }, "description": "The labels it should have (replaces them)" }), "priority": int("0 (P0, most urgent) to 3") }),
+            "Change a work item's title, body, labels or priority, who answers for it (assignee) or the bot it's delegated to (delegate: the bot starts on it; null stops it). Only what's given changes. Its state moves through claim_work, release_work and complete_work, which hold to who claimed it.",
+            json!({
+                "work": work.clone(), "title": s("New title"), "body": s("New body (markdown)"),
+                "labels": json!({ "type": "array", "items": { "type": "string" }, "description": "The labels it should have (replaces them)" }), "priority": int("0 (P0, most urgent) to 3"),
+                "assignee": json!({ "type": ["string", "null"], "description": "The person who answers for it (their name), or null for nobody" }),
+                "delegate": json!({ "type": ["string", "null"], "description": "The bot that does it (its handle, owner/handle or id), or null to take it back" }),
+            }),
             &["work"],
             false,
         ),
@@ -878,6 +884,14 @@ fn every_tool() -> Vec<Value> {
                 "left": json!({ "type": "array", "items": { "type": "string" }, "description": "What's not done" }),
             }),
             &["owner", "bot", "session", "status", "summary"],
+            false,
+        ),
+        tool(
+            "remember",
+            "Remember",
+            "For a bot, with its turn's token (or its admins): keep a short note for its later turns (at most 2 KiB, 500 notes). With repo, it loads only in that repo; without, everywhere. Learned in a private repo, it never loads in a public one. Never a secret.",
+            json!({ "owner": s("Owner of the bot"), "bot": s("The bot's handle"), "text": s("The note"), "repo": json!({ "type": ["string", "null"], "description": "\"owner/name\" it's about, or null for everywhere" }) }),
+            &["owner", "bot", "text"],
             false,
         ),
         tool(
@@ -1699,6 +1713,11 @@ async fn run(c: &Call<'_>, name: &str, args: &Value) -> std::result::Result<Outc
                 _ => "report",
             };
             pass(c.post(&format!("/v1/code/agents/{}/bots/{}/sessions/{}/{verb}", seg(owner), seg(bot), seg(session)), body_of(args, &["owner", "bot", "session"])).await)
+        }
+        "remember" => {
+            let owner = c.owner(args)?;
+            let bot = str_arg(args, "bot").ok_or_else(|| fail("bot is required (its handle)"))?;
+            pass(c.post(&format!("/v1/code/agents/{}/bots/{}/memory", seg(owner), seg(bot)), body_of(args, &["owner", "bot"])).await)
         }
         "review" => {
             let id = c.change_id(args).await?;

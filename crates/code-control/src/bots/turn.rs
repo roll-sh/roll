@@ -118,6 +118,12 @@ pub(crate) struct TurnRow {
     pub run_id: Option<String>,
     pub created_at: i64,
     pub started_at: Option<i64>,
+    /// `mention`, `chat`, `delegate`, `review`, `check`…
+    pub origin: String,
+    /// A person's answer that picked the credential (§3.4, step 2): `{mode, request, …}`.
+    pub choice: Option<String>,
+    /// The credential it was decided to run on (§3.4's JSON).
+    pub credential: Option<String>,
 }
 
 /// A session's row, as the steps read it.
@@ -134,7 +140,7 @@ pub(crate) struct SessionRow {
 }
 
 const TURN_COLS: &str =
-    "t.id, t.session_id, t.asked_by, t.principal, t.attended, t.message, t.model, t.state, t.report, t.steers, t.stopped_by, t.automation_run, t.thread_id, t.run_id, t.created_at, t.started_at";
+    "t.id, t.session_id, t.asked_by, t.principal, t.attended, t.message, t.model, t.state, t.report, t.steers, t.stopped_by, t.automation_run, t.thread_id, t.run_id, t.created_at, t.started_at, t.origin, t.choice, t.credential";
 
 fn turn_row(r: &code_sql::Row<'_>) -> code_sql::Result<TurnRow> {
     Ok(TurnRow {
@@ -154,6 +160,9 @@ fn turn_row(r: &code_sql::Row<'_>) -> code_sql::Result<TurnRow> {
         run_id: r.get(13)?,
         created_at: r.get(14)?,
         started_at: r.get(15)?,
+        origin: r.get(16)?,
+        choice: r.get(17)?,
+        credential: r.get(18)?,
     })
 }
 
@@ -194,37 +203,6 @@ fn load(code: &Code, turn: &str) -> code_sql::Result<Option<(TurnRow, SessionRow
 
 fn turn_of(ctx: &StepContext) -> String {
     ctx.context()["event"]["data"]["turn"].as_str().unwrap_or_default().to_string()
-}
-
-// ── the credential ──
-
-/// How a turn's credential is decided (§3.4): the one place later slices extend (the owner's
-/// settings, teammates on personal bots, the pool, each asker's plan, pacing). Slice 3 runs
-/// `owner_plan` and `endpoint`; `inherit` means the owner's plan until owner settings exist.
-/// `Err((reason, text))` refuses the turn with a visible reply.
-pub(crate) fn decide_credential(code: &Code, bot: &BotRow, _turn: &TurnRow) -> std::result::Result<Value, (&'static str, String)> {
-    let (mode, decided_by) = match bot.credential.as_str() {
-        "inherit" => ("owner_plan", "owner.default_credential"),
-        m => (m, "bot.credential"),
-    };
-    let owner = code.owner_name_of(bot.owner_user.as_deref().unwrap_or(&bot.owner_id));
-    match mode {
-        "owner_plan" => Ok(json!({
-            "mode": "owner_plan", "decided_by": decided_by, "label": format!("{owner}'s plan, on @{}'s home", bot.handle),
-            "provider": bot.provider, "endpoint_id": null, "plan_of": owner,
-        })),
-        "endpoint" => match &bot.endpoint_id {
-            Some(e) => Ok(json!({
-                "mode": "endpoint", "decided_by": decided_by, "label": format!("the endpoint {e}, on @{}'s home", bot.handle),
-                "provider": bot.provider, "endpoint_id": e, "plan_of": null,
-            })),
-            None => Err(("no_endpoint", format!("@{} is set to run on an endpoint, and none is chosen: an admin can pick one in its settings.", bot.handle))),
-        },
-        other => Err((
-            "mode_unavailable",
-            format!("@{} is set to run on {}, which roll doesn't run yet: an admin can switch it to the owner's plan or an endpoint.", bot.handle, other.replace('_', " ")),
-        )),
-    }
 }
 
 // ── live state ──
@@ -528,10 +506,19 @@ impl Code {
                 c.execute("UPDATE bot_turns SET report = ? WHERE id = ? AND report IS NULL", params![r, t.id])?;
             }
             c.execute("UPDATE owner_tokens SET expires_at = ? WHERE turn_id = ? AND (expires_at IS NULL OR expires_at > ?)", params![at + TURN_TOKEN_GRACE_S, t.id, at + TURN_TOKEN_GRACE_S])?;
+            // Its real cost (`usage`) replaces what was reserved (§7.4).
+            super::limits::release(c, &t.id)?;
             c.execute("DELETE FROM owner_tokens WHERE turn_id IS NOT NULL AND expires_at < ?", [at - 86_400])?;
             let mut kept = Vec::new();
             if let Some(tc) = &s.tracking {
                 kept.extend(edit_tracking(self, c, &mut promised, tc, &end.tracking)?);
+            }
+            // A question (§2.1): the person who asked answers it, else whoever started the session.
+            if end.reason.as_deref() == Some("needs_input") {
+                let started_by: String = c.query_row("SELECT started_by FROM bot_sessions WHERE id = ?", [s.id.as_str()], |r| r.get(0))?;
+                let who = t.asked_by.clone().filter(|a| !a.starts_with("bot_") && a != super::OPERATOR).unwrap_or(started_by);
+                let payload = json!({ "title": format!("@{} needs your answer", bot.handle), "body": end.answer.clone().unwrap_or_default(), "options": [], "data": {} });
+                super::requests::open(c, &s.id, Some(&t.id), "question", Some(&who), &payload, None, None, &format!("question:{}", t.id))?;
             }
             if let (Some(answer), Some(repo)) = (&end.answer, &s.repo_id)
                 && matches!(s.subject_kind.as_str(), "change" | "work")
@@ -542,6 +529,7 @@ impl Code {
             let last: Vec<String> = c.query("SELECT state FROM bot_turns WHERE session_id = ? ORDER BY seq DESC LIMIT ?", params![s.id, FAILS_CLOSE as i64], |r| r.get(0))?;
             if last.len() == FAILS_CLOSE && last.iter().all(|st| matches!(st.as_str(), "failed" | "refused")) {
                 c.execute("UPDATE bot_sessions SET open = 0, ended = 'failed' WHERE id = ? AND open = 1", [s.id.as_str()])?;
+                super::requests::withdraw(c, &s.id)?;
                 c.execute("UPDATE bot_turns SET state = 'stopped', reason = 'session_failed', ended_at = ? WHERE session_id = ? AND state IN ('queued', 'held')", params![at, s.id])?;
             }
             c.execute("UPDATE bot_sessions SET updated_at = ? WHERE id = ?", params![at, s.id])?;
@@ -555,17 +543,31 @@ impl Code {
             emit_comments(self, &mut promised, kept);
             self.wake_automations(&bot.owner_id);
             self.push_bot_session(&s.id);
+            // A plan's session ended: one waiting for it may start (§6.6, 8).
+            if t.credential.as_deref().is_some_and(|c| matches!(parse_json(c, Value::Null)["mode"].as_str(), Some("owner_plan" | "asker_plan"))) {
+                self.wake_reason("plan_busy")?;
+            }
         }
         Ok(())
     }
 
-    /// Hold a turn (§6.6): it waits for its home, saying so on the tracking comment.
+    /// Hold a turn (§6.6): it waits, saying why on the tracking comment.
     fn hold_turn(&self, t: &TurnRow, s: &SessionRow, reason: &str, text: &str) -> Result<()> {
+        self.hold_until(t, s, reason, text, None)
+    }
+
+    /// Hold a turn until `resume_at` (Unix seconds), when its text starts "until 14:20: …".
+    fn hold_until(&self, t: &TurnRow, s: &SessionRow, reason: &str, text: &str, resume_at: Option<i64>) -> Result<()> {
         let mut promised = Promises::default();
+        let line = if resume_at.is_some() { format!("Waiting {text}") } else { format!("Waiting: {text}") };
         let kept = self.db.sql().write(|c| -> code_sql::Result<Vec<Kept>> {
-            let n = c.execute("UPDATE bot_turns SET state = 'held', reason = ?, reason_text = ? WHERE id = ? AND state = 'dispatching'", params![reason, text, t.id])?;
+            let n = c.execute(
+                "UPDATE bot_turns SET state = 'held', reason = ?, reason_text = ?, resume_at = ? WHERE id = ? \
+                 AND (state = 'dispatching' OR (state = 'held' AND (COALESCE(reason, '') != ? OR COALESCE(resume_at, 0) != ?)))",
+                params![reason, text, resume_at, t.id, reason, resume_at.unwrap_or(0)],
+            )?;
             match (&s.tracking, n) {
-                (Some(tc), 1) => Ok(edit_tracking(self, c, &mut promised, tc, &format!("Waiting: {text}"))?.into_iter().collect()),
+                (Some(tc), 1) => Ok(edit_tracking(self, c, &mut promised, tc, &line)?.into_iter().collect()),
                 _ => Ok(vec![]),
             }
         })?;
@@ -573,6 +575,66 @@ impl Code {
             emit_comments(self, &mut promised, kept);
             self.push_bot_session(&s.id);
         }
+        Ok(())
+    }
+
+    /// The credential step of `bot.prepare` (§3.4, §6.6): [`super::credential::decide`], then
+    /// what it means for the turn. The credential is recorded on the turn whatever happens, and
+    /// a new one (or a refusal) goes in the audit log with the setting that chose it (§7.7).
+    fn credential_for(&self, bot: &BotRow, t: &TurnRow, s: &SessionRow, repo: &RepoRow) -> Result<Chosen> {
+        use super::credential::Decision;
+        // A request of this turn past its deadline has expired (§5.6: that's a decline).
+        self.db.sql().write(|c| super::requests::expire_turn(c, &t.id))?;
+        let wait = Chosen::Done(StepOutcome::Wait { after: HELD_RETRY });
+        match super::credential::decide(self, bot, t, repo)? {
+            Decision::Run { credential, home } => {
+                self.record_credential(bot, t, Some(&credential), None)?;
+                Ok(Chosen::Run(credential, home))
+            }
+            Decision::Hold { credential, reason, text } => {
+                self.record_credential(bot, t, credential.as_ref(), None)?;
+                self.hold_turn(t, s, reason, &text)?;
+                Ok(wait)
+            }
+            Decision::Refuse { credential, reason, text, offer } => {
+                self.record_credential(bot, t, credential.as_ref(), Some(reason))?;
+                if let (Some(endpoint), Some(asker)) = (offer, t.asked_by.as_deref()) {
+                    let owner = if bot.personal() { repo.owner_id.clone() } else { bot.owner_id.clone() };
+                    let payload = super::credential::offer_payload(self, &owner, &endpoint);
+                    self.db.sql().write(|c| super::requests::open(c, &s.id, Some(&t.id), "credential", Some(asker), &payload, None, None, &format!("offer:{}", t.id)))?;
+                }
+                Ok(Chosen::Done(match refused(self, t, reason, text) {
+                    Ok(o) | Err(o) => o,
+                }))
+            }
+            Decision::Ask { credential, person, asker, asker_has_plan } => {
+                self.record_credential(bot, t, Some(&credential), None)?;
+                let payload = super::credential::ask_payload(self, bot, t, &asker, asker_has_plan);
+                let deadline = super::credential::ask_deadline();
+                self.db.sql().write(|c| super::requests::open(c, &s.id, Some(&t.id), "credential", Some(&person), &payload, Some(deadline), Some("decline"), &format!("credential:{}", t.id)))?;
+                let text = format!("asking @{} whether to run this on their plan.", self.owner_name_of(&person));
+                self.hold_turn(t, s, "asking", &text)?;
+                self.push_bot_session(&s.id);
+                Ok(wait)
+            }
+        }
+    }
+
+    /// Record a turn's credential when it's new, and in the audit log (§7.7): ids and setting
+    /// names only. `refused`: the turn is refused for this reason.
+    fn record_credential(&self, bot: &BotRow, t: &TurnRow, credential: Option<&Value>, refused: Option<&str>) -> Result<()> {
+        self.db.sql().write(|c| -> code_sql::Result<()> {
+            if let Some(cr) = credential {
+                let n = c.execute("UPDATE bot_turns SET credential = ? WHERE id = ? AND (credential IS NULL OR credential != ?)", params![cr.to_string(), t.id, cr.to_string()])?;
+                if n == 1 {
+                    super::audit(c, &bot.owner_id, Some(&bot.id), super::OPERATOR, "turn.credential", &json!({ "turn": t.id, "mode": cr["mode"], "decided_by": cr["decided_by"] }))?;
+                }
+            }
+            if let Some(reason) = refused {
+                super::audit(c, &bot.owner_id, Some(&bot.id), super::OPERATOR, "turn.refused", &json!({ "turn": t.id, "reason": reason }))?;
+            }
+            Ok(())
+        })?;
         Ok(())
     }
 
@@ -600,6 +662,19 @@ impl Code {
         Ok((b, caller))
     }
 }
+
+/// What the credential step left `prepare` to do.
+enum Chosen {
+    /// Run with this credential, on a member's home when it's their plan.
+    Run(Value, Option<(Value, String)>),
+    /// The turn waits, or ended.
+    Done(StepOutcome),
+}
+
+/// How soon a held turn looks again (an answer or a resume wakes it sooner).
+const HELD_RETRY: Duration = Duration::from_secs(30);
+/// How soon a turn held on its budget looks again (raising the budget wakes it sooner).
+const BUDGET_RETRY: Duration = Duration::from_secs(600);
 
 fn refused(code: &Code, t: &TurnRow, reason: &str, text: String) -> Step<StepOutcome> {
     code.end_turn(&t.id, End { state: "refused", reason: Some(reason.into()), tracking: format!("Can't start: {text}"), answer: None }).map_err(retry)?;
@@ -669,9 +744,9 @@ impl StepKind for Prepare {
         Retry { attempts: 5, backoff_s: 15 }
     }
 
-    /// A home may be offline for a day; the turn waits held.
+    /// A turn may wait held this long: a home offline, a plan's weekly window (§5.8), a budget.
     fn default_timeout(&self) -> Duration {
-        Duration::from_secs(24 * 3600)
+        Duration::from_secs(8 * 86_400)
     }
 
     async fn run(&self, ctx: &mut StepContext) -> StepOutcome {
@@ -725,29 +800,49 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
     let Some(repo) = s.repo_id.as_deref().and_then(|r| code.db.repo_by_id(r).ok().flatten()) else {
         return refused(code, &t, "no_repo", "the repository this is about is gone.".into());
     };
-    if bot.state != "active" {
-        return refused(code, &t, "bot_paused", format!("@{} is paused.", bot.handle));
-    }
     let (rights, caller) = code.turn_caller(&bot, &t).map_err(retry)?;
     if !rights.repos.contains_key(&repo.id) {
         let who = code.owner_name_of(&t.principal);
         return refused(code, &t, "no_access", format!("@{} can't reach {} within @{who}'s rights.", bot.handle, repo.full_name()));
     }
-    // 2. The credential (§3.4).
-    let credential = match decide_credential(code, &bot, &t) {
-        Ok(c) => c,
-        Err((reason, text)) => return refused(code, &t, reason, text),
+    // 2. The credential (§3.4), every setting read now.
+    let (credential, member) = match code.credential_for(&bot, &t, &s, &repo).map_err(retry)? {
+        Chosen::Run(c, member) => (c, member),
+        Chosen::Done(o) => return Ok(o),
     };
-    // 3. The home (§6.2).
-    let Some(m) = home(code, ctx, &bot, &t).await? else {
-        return refused(code, &t, "no_home", format!("@{}'s home machine was removed: an admin can choose another.", bot.handle));
+    // One plan account runs two sessions at once (§6.6, 8).
+    if let Some(text) = super::limits::plan_busy(code, &t, &credential).map_err(retry)? {
+        code.hold_turn(&t, &s, "plan_busy", &text).map_err(retry)?;
+        return Ok(StepOutcome::Wait { after: HELD_RETRY });
+    }
+    // 3. The home (§6.2): a member's when it runs on their plan.
+    let Some(m) = home(code, ctx, &bot, &t, member.as_ref()).await? else {
+        let text = match &member {
+            Some((_, who)) => format!("@{}'s plan for bots is on a machine that's gone: they can set it up again in Settings → Bots → You.", code.owner_name_of(who)),
+            None => format!("@{}'s home machine was removed: an admin can choose another.", bot.handle),
+        };
+        return refused(code, &t, "no_home", text);
     };
+    // Unattended work stops at 80% of a plan's window, until it resets (§5.8).
+    if let Some((resets, text)) = super::limits::paced(&bot, &t, &credential, &m) {
+        code.hold_until(&t, &s, "plan_paced", &text, Some(resets)).map_err(retry)?;
+        let left = (resets - now()).max(0) as u64;
+        return Ok(StepOutcome::Wait { after: Duration::from_secs(left.min(3600) + 1) });
+    }
     if m.sandbox.is_none() && !code.agents.online(&m.id) {
         code.hold_turn(&t, &s, "home_offline", &format!("@{}'s home, {}, is offline. The turn starts when it's back.", bot.handle, m.name)).map_err(retry)?;
         return Ok(StepOutcome::Wait { after: Duration::from_secs(30) });
     }
+    // Caps (§7.5), then money on a key reserved in the write that checks the budgets (§7.4).
+    if let Some(text) = super::limits::cap(code, &bot, &t).map_err(retry)? {
+        return refused(code, &t, "cap", text);
+    }
+    if let Some(text) = super::limits::reserve(code, &bot, &t, &credential).map_err(retry)? {
+        code.hold_turn(&t, &s, "budget", &text).map_err(retry)?;
+        return Ok(StepOutcome::Wait { after: BUDGET_RETRY });
+    }
     if t.state == "held" {
-        code.db.sql().execute("UPDATE bot_turns SET state = 'dispatching', reason = NULL, reason_text = NULL WHERE id = ? AND state = 'held'", [t.id.as_str()]).map_err(retry)?;
+        code.db.sql().execute("UPDATE bot_turns SET state = 'dispatching', reason = NULL, reason_text = NULL, resume_at = NULL WHERE id = ? AND state = 'held'", [t.id.as_str()]).map_err(retry)?;
     }
     // 4. The repo on the home.
     let Some(project) = project_on(code, ctx, &m, &repo, &caller, &t).await? else { return Ok(StepOutcome::Wait { after: Duration::from_secs(2) }) };
@@ -777,6 +872,7 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
         asked_by,
         message: &t.message,
         message_untrusted: !t.attended,
+        origin: &t.origin,
     };
     let (prompt, loaded) = super::prompt::build(code, &ask).await.map_err(retry)?;
     // 7. The turn's token: the bot's API and MCP credential, until its end plus the grace.
@@ -840,7 +936,11 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
 
 /// The bot's home machine: its machine, or its sandbox (made the first time and kept in the
 /// bot's `home`). `None` when its machine was removed.
-async fn home(code: &Code, ctx: &mut StepContext, bot: &BotRow, t: &TurnRow) -> Step<Option<MachineRow>> {
+async fn home(code: &Code, ctx: &mut StepContext, bot: &BotRow, t: &TurnRow, member: Option<&(Value, String)>) -> Step<Option<MachineRow>> {
+    if let Some((h, who)) = member {
+        let id = h["id"].as_str().unwrap_or_default();
+        return crate::agents::store::machine(code.db.sql(), id).map(|m| m.filter(|m| &m.owner_id == who && !m.revoked)).map_err(retry);
+    }
     let h = parse_json(&bot.home, json!({}));
     let machine = |id: &str| crate::agents::store::machine(code.db.sql(), id).map(|m| m.filter(|m| m.owner_id == bot.owner_id && !m.revoked)).map_err(retry);
     match h["kind"].as_str() {
@@ -974,7 +1074,8 @@ async fn report(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
         st = json!({ "turn": t.id });
     }
     let at_ms = code_sql::now_ms();
-    let Some((_, th)) = crate::agents::store::thread_of(code.db.sql(), &bot.owner_id, &thread).map_err(retry)? else {
+    let machine_owner = crate::agents::store::machine(code.db.sql(), &machine).map_err(retry)?.map_or_else(|| bot.owner_id.clone(), |m| m.owner_id);
+    let Some((_, th)) = crate::agents::store::thread_of(code.db.sql(), &machine_owner, &thread).map_err(retry)? else {
         return failed(code, &t, "thread_gone", "its thread was deleted on the home.".into());
     };
     let runs: Vec<agent_proto::Run> = runs_of(code, &machine, &thread).into_iter().filter(|r| r.ordinal > base).collect();
@@ -1003,6 +1104,20 @@ async fn report(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
         st["steered"] = json!(sent);
     }
     let run_over = run.as_ref().is_some_and(|r| r.status.is_terminal()) && !th.status.is_busy() && th.active_run.is_none();
+    // What it has used so far, and its money kept reserved while it runs (§7.4).
+    let credential = t.credential.as_deref().map_or(Value::Null, |c| parse_json(c, Value::Null));
+    let minutes = super::limits::turn_minutes(&bot);
+    if let Some(r) = &run {
+        super::limits::record_usage(code, &t, r, &credential).map_err(retry)?;
+    }
+    super::limits::renew(code, &t.id, minutes).map_err(retry)?;
+    // A turn past its `turn_minutes` is interrupted (§7.4).
+    let mut t = t;
+    if matches!(t.state.as_str(), "running" | "waiting") && !run_over && now() - t.started_at.unwrap_or(t.created_at) >= minutes * 60 {
+        code.db.sql().execute("UPDATE bot_turns SET state = 'stopping' WHERE id = ? AND state IN ('running', 'waiting')", [t.id.as_str()]).map_err(retry)?;
+        st["overtime"] = json!(true);
+        t.state = "stopping".into();
+    }
     // Stop (§5.9): interrupt once; stopped when the mirror shows it, or after ABANDON_MS.
     if t.state == "stopping" {
         if st["stopping_since"].is_null() {
@@ -1024,7 +1139,12 @@ async fn report(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
         }
         let since = st["stopping_since"].as_i64().unwrap_or(at_ms);
         if run_over || run.is_none() && !th.status.is_busy() || at_ms - since >= ABANDON_MS {
-            code.end_turn(&t.id, End { state: "stopped", reason: Some("stopped".into()), tracking: stopped_text(code, &s, &t), answer: None }).map_err(retry)?;
+            let end = if st["overtime"].as_bool() == Some(true) {
+                End { state: "stopped", reason: Some("turn_minutes".into()), tracking: format!("Stopped after {minutes} minutes. Say 'continue' to go on."), answer: None }
+            } else {
+                End { state: "stopped", reason: Some("stopped".into()), tracking: stopped_text(code, &s, &t), answer: None }
+            };
+            code.end_turn(&t.id, end).map_err(retry)?;
             return Ok(StepOutcome::Done(json!({ "state": "stopped" })));
         }
         ctx.set_state(st);
@@ -1105,7 +1225,9 @@ pub(crate) fn stop_on(c: &Conn<'_>, session: &str, by: &str) -> code_sql::Result
     }
     let at = now();
     c.execute("UPDATE bot_sessions SET open = 0, ended = 'stopped', updated_at = ? WHERE id = ?", params![at, session])?;
+    super::requests::withdraw(c, session)?;
     c.execute("UPDATE bot_turns SET state = 'stopped', reason = 'stopped', stopped_by = ?, ended_at = ? WHERE session_id = ? AND state IN ('queued', 'held')", params![by, at, session])?;
+    c.execute("DELETE FROM bot_reservations WHERE turn_id IN (SELECT id FROM bot_turns WHERE session_id = ? AND state = 'stopped')", [session])?;
     let active: Option<String> =
         c.query_row("SELECT id FROM bot_turns WHERE session_id = ? AND state IN ('dispatching', 'running', 'waiting') ORDER BY seq LIMIT 1", [session], |r| r.get(0)).optional()?;
     if let Some(turn) = &active {
