@@ -1638,3 +1638,67 @@ fn every_tool_says_whether_it_holds_an_outsiders_words() {
         assert!(tools.contains(n), "{n} isn't a roll code tool any more");
     }
 }
+
+/// A runner whose one check, `t`, prints two lines and exits 2.
+struct FailsTwoLines;
+
+#[async_trait::async_trait]
+impl code_control::Runner for FailsTwoLines {
+    async fn plan(&self, _: &code_control::model::RepoRow, _: &code_control::Tree<'_>) -> anyhow::Result<Vec<code_control::model::Check>> {
+        Ok(vec![code_control::model::Check { name: "t".into(), status: code_control::model::CheckStatus::Queued, source: "runner".into(), url: None, summary: None, started_at: None, finished_at: None, decision: None, diagnosis: None }])
+    }
+    async fn run(&self, _: &code_control::model::RepoRow, _: Option<&code_control::model::Change>, _: &code_control::Tree<'_>, k: &code_control::model::Check, log: &code_control::ci::RunLog) -> anyhow::Result<code_control::Ran> {
+        log.write(b"line one\nline two\n");
+        let check = code_control::model::Check { status: code_control::model::CheckStatus::Failure, summary: Some("failed with exit code 2".into()), ..k.clone() };
+        Ok(code_control::Ran { check, timings: None, outcome: code_control::RunOutcome::Ran, warmth: None, end: Some(code_control::JobEnd::Exited(2)) })
+    }
+}
+
+/// The CI tools answer what their routes answer: a change's runs, a repo's (filtered), one run,
+/// its log's tail, a rerun (queued) and the owner's and the repo's usage; an ended run isn't
+/// cancelled, and an agent token doesn't read what CI costs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ci_tools_map_onto_their_routes() {
+    let a = app(Some("root"));
+    let root = Some("root");
+    a.req("POST", "/v1/code/owners", Some(json!({ "name": "acme", "kind": "org" })), root).await;
+    a.req("POST", "/v1/code/repos", Some(json!({ "owner": "acme", "name": "web" })), root).await;
+    let toml = "[checks.t]\nimage = \"busybox\"\nrun = \"true\"\n";
+    a.req("POST", "/v1/code/repos/acme/web/land", Some(json!({ "message": "init", "files": { "roll.toml": { "content": toml } } })), root).await;
+    let (_, c) = a.req("POST", "/v1/code/repos/acme/web/changes", Some(json!({ "title": "c", "message": "c", "files": { "x": { "content": "1" } } })), root).await;
+    let r = a.code.repo_by_id(c["repo_id"].as_str().unwrap()).unwrap();
+    let change = a.code.change_or_404(c["id"].as_str().unwrap()).unwrap();
+    let settings = a.code.settings(&r).await;
+    let cs = a.code.store.resolve(&r.id, &change.head).unwrap().unwrap();
+    let job = code_control::ci::Job { repo: &r, settings: &settings, stage: code_control::ci::Stage::Change, cs, trusted: true, change: Some(&change), base: None, only: None, probe: false, changes: &[change.number], rerun: None };
+    a.code.ci_check(&job, &FailsTwoLines, &|| true, &|_| {}).await.unwrap();
+    a.code.set_runner(std::sync::Arc::new(FailsTwoLines));
+    let mut tokens = Vec::new();
+    for name in ["me", "agent:bot"] {
+        let (_, t) = a.req("POST", "/v1/code/owners/acme/tokens", Some(json!({ "name": name })), root).await;
+        tokens.push(t["token"].as_str().unwrap().to_string());
+    }
+    let mut owner = Client::new(&a, Some(&tokens[0]));
+    owner.initialize("2025-11-25").await;
+    let me = Some(tokens[0].as_str());
+    let p = "/v1/code/repos/acme/web";
+    let runs = owner.tool("get_change_runs", json!({ "change": "acme/web#1" })).await;
+    assert_eq!(runs, a.req("GET", &format!("/v1/code/changes/{}/runs", change.id), None, me).await.1);
+    assert_eq!((runs["failed"][0]["check"].as_str(), runs["runs"][0]["outcome"]["exit_code"].as_i64()), (Some("t"), Some(2)), "{runs}");
+    let n = runs["failed"][0]["run"].as_i64().unwrap();
+    assert_eq!(owner.tool("list_ci_runs", json!({ "repo": "acme/web", "check": "t", "change": "acme/web#1" })).await, a.req("GET", &format!("{p}/ci/runs?change={}&check=t", change.id), None, me).await.1);
+    assert_eq!(owner.tool("get_ci_run", json!({ "repo": "acme/web", "run": n })).await, a.req("GET", &format!("{p}/ci/runs/{n}"), None, me).await.1);
+    let tail = owner.tool("read_ci_log", json!({ "repo": "acme/web", "run": n, "tail": 9 })).await;
+    assert_eq!(tail, a.req("GET", &format!("{p}/ci/runs/{n}/log?tail=9"), None, me).await.1);
+    assert_eq!((tail["text"].as_str(), tail["done"].as_bool()), (Some("line two\n"), Some(true)), "{tail}");
+    assert_eq!(owner.tool("get_ci_usage", json!({ "owner": "acme" })).await, a.req("GET", "/v1/code/owners/acme/ci/usage", None, me).await.1);
+    assert_eq!(owner.tool("get_ci_usage", json!({ "repo": "acme/web" })).await, a.req("GET", &format!("{p}/ci/usage"), None, me).await.1);
+    let err = owner.tool_err("cancel_ci_run", json!({ "repo": "acme/web", "run": n })).await;
+    assert!(err.contains("already ended"), "{err}");
+    let again = owner.tool("rerun_ci_check", json!({ "repo": "acme/web", "run": n })).await;
+    assert_eq!((again["status"].as_str(), again["decision"]["kind"].as_str()), (Some("queued"), Some("run")), "{again}");
+    let mut agent = Client::new(&a, Some(&tokens[1]));
+    agent.initialize("2025-11-25").await;
+    let err = agent.tool_err("get_ci_usage", json!({ "owner": "acme" })).await;
+    assert!(err.contains("not allowed"), "{err}");
+}

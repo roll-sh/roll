@@ -493,14 +493,21 @@ async fn checks_pack_onto_the_node_by_what_they_ask_for() {
 
 // ── the check runner on a fake isolation ──
 
-/// Containers that start at once: `prepare` fails with `fail` when set, and `attach` waits for
-/// `release` (and says when it's begun) before the job exits 0.
+/// Containers that start at once: `prepare` fails with `fail` when set; `attach` prints `before`
+/// (or `ran`), waits for `release` with `hold` (and says when it's begun), prints `after`, takes
+/// `took` and exits with `exit`. `gap` passes between the pieces of `before`.
 #[derive(Default)]
 struct FakeIsolation {
     fail: Mutex<Option<fn() -> anyhow::Error>>,
     attached: tokio::sync::Notify,
     release: tokio::sync::Notify,
     hold: std::sync::atomic::AtomicBool,
+    before: Mutex<Vec<Vec<u8>>>,
+    after: Mutex<Vec<Vec<u8>>>,
+    took: Mutex<Duration>,
+    /// Between the pieces of `before`.
+    gap: Mutex<Duration>,
+    exit: std::sync::atomic::AtomicI32,
 }
 
 #[async_trait]
@@ -516,12 +523,27 @@ impl code_preview::Isolation for FakeIsolation {
         }
     }
     async fn attach(&self, _name: &str, tail: Arc<Mutex<code_preview::docker::Tail>>) -> anyhow::Result<i32> {
-        tail.lock().push(b"ran\n");
+        let before = self.before.lock().clone();
+        if before.is_empty() {
+            tail.lock().push(b"ran\n");
+        }
+        let gap = *self.gap.lock();
+        for (i, piece) in before.iter().enumerate() {
+            if i > 0 {
+                tokio::time::sleep(gap).await;
+            }
+            tail.lock().push(piece);
+        }
         if self.hold.load(std::sync::atomic::Ordering::SeqCst) {
             self.attached.notify_one();
             self.release.notified().await;
         }
-        Ok(0)
+        for piece in self.after.lock().clone() {
+            tail.lock().push(&piece);
+        }
+        let took = *self.took.lock();
+        tokio::time::sleep(took).await;
+        Ok(self.exit.load(std::sync::atomic::Ordering::SeqCst))
     }
     async fn start(&self, _name: &str, _port: u16) -> anyhow::Result<std::net::SocketAddr> {
         anyhow::bail!("no previews here")
@@ -864,4 +886,204 @@ async fn secrets_are_read_only_for_a_run_about_to_start() {
     let (hog, waits) = (hog.await.unwrap(), waits.await.unwrap());
     assert_eq!((hog.check.status, waits.check.status), (CheckStatus::Success, CheckStatus::Success), "{:?}", waits.check.summary);
     assert_eq!(secrets.0.load(SeqCst), 1);
+}
+
+// ── runs as records: logs, cancel, rerun, metering (docs/code/ci-runs.md) ──
+
+/// The API's answer to `method path` (open mode: no token).
+async fn api(code: &Arc<Code>, method: &str, path: &str) -> (u16, Value) {
+    use tower::ServiceExt;
+    let req = axum::http::Request::builder().method(method).uri(path).header("content-type", "application/json").body(axum::body::Body::from(if method == "POST" { "{}" } else { "" })).unwrap();
+    let res = code_control::api::router(code.clone()).oneshot(req).await.unwrap();
+    let status = res.status().as_u16();
+    let bytes = axum::body::to_bytes(res.into_body(), 64 << 20).await.unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+/// Check `change`'s head through `runner` as the checks service does (no post-merge runs).
+fn check_change(a: &App, runner: Arc<dyn Runner>, c: &Change) -> tokio::task::JoinHandle<Vec<Check>> {
+    let (code, repo, c) = (a.code.clone(), a.repo.clone(), a.get(&c.id));
+    tokio::spawn(async move {
+        let settings = code.settings(&repo).await;
+        let cs = code.store.resolve(&repo.id, &c.head).unwrap().unwrap();
+        let numbers = [c.number];
+        let job = code_control::ci::Job { repo: &repo, settings: &settings, stage: code_control::ci::Stage::Change, cs, trusted: true, change: Some(&c), base: None, only: None, probe: false, changes: &numbers, rerun: None };
+        let head = c.head.clone();
+        let report = |k: &Check| {
+            let _ = code.put_check(&code.change_or_404(&c.id).unwrap(), Some(&head), k);
+        };
+        code.ci_check(&job, &*runner, &|| true, &report).await.unwrap()
+    })
+}
+
+/// The change's newest run of `check`.
+async fn run_of(a: &App, c: &Change, check: &str) -> Value {
+    let (_, v) = api(&a.code, "GET", &format!("/v1/code/changes/{}/runs", c.id)).await;
+    v["runs"].as_array().unwrap().iter().find(|r| r["check"] == check).cloned().unwrap_or(Value::Null)
+}
+
+async fn until_run(a: &App, c: &Change, check: &str, what: &str, ok: impl Fn(&Value) -> bool) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let r = run_of(a, c, check).await;
+        if ok(&r) {
+            return r;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {what}: {r}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// A failed check's whole output is kept, every piece of it masked, a secret split across two
+/// writes and across the log's first two objects included; a reader that starts following while
+/// it runs gets what's there, the rest as it comes, and the end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_checks_whole_log_is_kept_masked_and_followed_to_its_end() {
+    const SECRET: &str = "s3cr3t-token-value-0123";
+    let a = app(false, SECRETS_TOML).await;
+    let iso = Arc::new(FakeIsolation::default());
+    let chunk = code_control::ci::logs::CHUNK as usize;
+    let mut head = b"x".repeat(chunk - 10);
+    head.extend_from_slice(&SECRET.as_bytes()[..5]);
+    *iso.before.lock() = vec![head.clone(), format!("{}\nmore\n", &SECRET[5..]).into_bytes()];
+    *iso.after.lock() = vec![b"FAILED: 1 test\n".to_vec()];
+    // Longer than the log's writer waits: the first half is written out before the second comes.
+    *iso.gap.lock() = Duration::from_millis(1300);
+    iso.exit.store(3, std::sync::atomic::Ordering::SeqCst);
+    iso.hold.store(true, std::sync::atomic::Ordering::SeqCst);
+    let runner = Arc::new(code_preview::CheckRunner::new(iso.clone(), 2).with_secrets(Arc::new(FakeSecrets(|| Ok(vec![("TOKEN".into(), SECRET.into())])))));
+    let c = a.change(json!({ "src/x": { "content": "1" } })).await;
+    let checking = check_change(&a, runner, &c);
+    tokio::time::timeout(Duration::from_secs(20), iso.attached.notified()).await.expect("the check to start");
+    let run = until_run(&a, &c, "test", "the first chunk in object storage", |r| r["log"]["bytes"].as_u64().unwrap_or(0) > 0).await;
+    let number = run["number"].as_i64().unwrap();
+    assert_eq!((run["status"].as_str(), run["log"]["live"].as_bool()), (Some("running"), Some(true)), "{run}");
+    // Follow it from the start while it runs.
+    let path = format!("/v1/code/repos/acme/web/ci/runs/{number}/log/stream?offset=0");
+    let req = axum::http::Request::builder().uri(&path).body(axum::body::Body::empty()).unwrap();
+    let res = tower::ServiceExt::oneshot(code_control::api::router(a.code.clone()), req).await.unwrap();
+    assert_eq!(res.status(), 200);
+    let follower = tokio::spawn(async move {
+        use futures::StreamExt;
+        let (mut text, mut buf, mut end) = (String::new(), String::new(), Value::Null);
+        let mut body = res.into_body().into_data_stream();
+        while let Some(chunk) = body.next().await {
+            buf.push_str(&String::from_utf8_lossy(&chunk.unwrap()));
+            while let Some(i) = buf.find("\n\n") {
+                let ev: String = buf.drain(..i + 2).collect();
+                let kind = ev.lines().find_map(|l| l.strip_prefix("event: ")).unwrap_or("").to_string();
+                let data: Value = ev.lines().find_map(|l| l.strip_prefix("data: ")).map(|d| serde_json::from_str(d).unwrap()).unwrap_or(Value::Null);
+                match kind.as_str() {
+                    "log" => text.push_str(data["text"].as_str().unwrap()),
+                    "end" => end = data,
+                    _ => {}
+                }
+            }
+            if !end.is_null() {
+                break;
+            }
+        }
+        (text, end)
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    iso.release.notify_one();
+    let checks = tokio::time::timeout(Duration::from_secs(20), checking).await.unwrap().unwrap();
+    assert_eq!(checks[0].status, CheckStatus::Failure);
+    let (followed, end) = tokio::time::timeout(Duration::from_secs(20), follower).await.unwrap().unwrap();
+    let mut want = String::from_utf8(b"x".repeat(chunk - 10)).unwrap();
+    want.push_str("***\nmore\nFAILED: 1 test\n");
+    assert!(!followed.contains("s3cr3t") && !followed.contains("token-value"), "the secret reached a follower");
+    assert_eq!(followed.len(), want.len());
+    assert!(followed == want, "the follower got the whole log, masked");
+    assert_eq!((end["status"].as_str(), end["outcome"].as_str(), end["size"].as_u64()), (Some("failure"), Some("failed"), Some(want.len() as u64)), "{end}");
+    // Read again whole, a piece at a time, after it ended.
+    let (mut read, mut offset) = (String::new(), 0);
+    loop {
+        let (s, v) = api(&a.code, "GET", &format!("/v1/code/repos/acme/web/ci/runs/{number}/log?offset={offset}&limit=100000")).await;
+        assert_eq!(s, 200, "{v}");
+        read.push_str(v["text"].as_str().unwrap());
+        offset = v["next"].as_u64().unwrap();
+        if offset >= v["size"].as_u64().unwrap() {
+            assert_eq!((v["done"].as_bool(), v["cut"].as_bool()), (Some(true), Some(false)));
+            break;
+        }
+    }
+    assert!(read == want, "the log read back whole");
+    let (_, run) = api(&a.code, "GET", &format!("/v1/code/repos/acme/web/ci/runs/{number}")).await;
+    assert_eq!((run["outcome"]["kind"].as_str(), run["outcome"]["exit_code"].as_i64()), (Some("failed"), Some(3)), "{run}");
+    assert!(!run["summary"].as_str().unwrap().contains("s3cr3t"), "the summary is masked as the log is");
+    assert_eq!(run["cost"]["charged_to"], "none", "no runner rates here: {run}");
+    // The change's check points at its run.
+    assert_eq!(a.check(&c).unwrap().decision.unwrap().run, Some(number as u64));
+}
+
+/// A person cancels a change's running check: its record says who, its room on the node is given
+/// back, and running it again runs it (on that freed room) to an end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancel_stops_a_run_and_frees_its_room_and_rerun_runs_it() {
+    let a = app(false, TOML).await;
+    let iso = Arc::new(FakeIsolation::default());
+    iso.hold.store(true, std::sync::atomic::Ordering::SeqCst);
+    // One run at a time on this node.
+    let runner = Arc::new(code_preview::CheckRunner::new(iso.clone(), 1));
+    a.code.set_runner(runner.clone());
+    let c = a.change(json!({ "src/x": { "content": "1" } })).await;
+    let checking = check_change(&a, runner, &c);
+    tokio::time::timeout(Duration::from_secs(20), iso.attached.notified()).await.expect("the check to start");
+    let run = until_run(&a, &c, "test", "the run to start", |r| r["status"] == "running").await;
+    let number = run["number"].as_i64().unwrap();
+    let (s, v) = api(&a.code, "POST", &format!("/v1/code/repos/acme/web/ci/runs/{number}/cancel")).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!((v["status"].as_str(), v["outcome"]["kind"].as_str()), (Some("cancelled"), Some("cancelled")), "{v}");
+    assert!(v["outcome"]["stopped_by"].is_string(), "{v}");
+    let checks = tokio::time::timeout(Duration::from_secs(20), checking).await.unwrap().unwrap();
+    assert_eq!(checks[0].status, CheckStatus::Cancelled);
+    let (s, _) = api(&a.code, "POST", &format!("/v1/code/repos/acme/web/ci/runs/{number}/cancel")).await;
+    assert_eq!(s, 409, "an ended run isn't cancelled again");
+    // Run it again: the one slot is free, so it runs, and the change's check passes.
+    iso.hold.store(false, std::sync::atomic::Ordering::SeqCst);
+    let (s, again) = api(&a.code, "POST", &format!("/v1/code/repos/acme/web/ci/runs/{number}/rerun")).await;
+    assert_eq!(s, 202, "{again}");
+    let n2 = again["number"].as_i64().unwrap();
+    assert!(n2 > number && again["decision"]["kind"] == "run" && again["decision"]["rerun_by"].is_string(), "{again}");
+    until_run(&a, &c, "test", "the rerun to pass", |r| r["number"] == n2 && r["status"] == "success").await;
+    until("the change's check to pass", 10, || a.check(&c).filter(|k| k.status == CheckStatus::Success)).await;
+}
+
+/// A run is charged its provider's cost for its size and time, plus roll's markup, to the
+/// nano-dollar: a run of a few hundred milliseconds costs something. A check decided without
+/// running, and one roll couldn't run, cost the owner nothing; the usage adds up to the runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn usage_is_the_runs_cost_plus_the_markup_and_what_didnt_run_is_free() {
+    let toml = format!("{TOML}[checks.docs]\nimage = \"busybox\"\nrun = \"true\"\npaths = [\"docs/**\"]\n");
+    let a = app(false, &toml).await;
+    let iso = Arc::new(FakeIsolation::default());
+    *iso.took.lock() = Duration::from_millis(300);
+    // AWS Fargate's x86 on-demand rates in us-east-1, written as an operator would.
+    let rates = code_control::agents::sandbox::ResourceRates::parse("vcpu=0.04048,memory_gb=0.004445").unwrap();
+    let runner = Arc::new(code_preview::CheckRunner::new(iso.clone(), 2).with_rates(code_preview::RunnerRates { rates, fargate: false }));
+    let c1 = a.change(json!({ "src/x": { "content": "1" } })).await;
+    check_change(&a, runner.clone(), &c1).await.unwrap();
+    // roll's runner fails the next one.
+    *iso.fail.lock() = Some(|| anyhow::anyhow!("the daemon went away"));
+    let c2 = a.change(json!({ "src/y": { "content": "2" } })).await;
+    check_change(&a, runner, &c2).await.unwrap();
+    let ran = run_of(&a, &c1, "test").await;
+    let cost = &ran["cost"];
+    assert_eq!(cost["charged_to"], "owner", "{ran}");
+    let (c, p) = (cost["cost_nanos"].as_i64().unwrap(), cost["price_nanos"].as_i64().unwrap());
+    assert!(c > 0 && cost["billed_ms"].as_i64().unwrap() >= 300, "{ran}");
+    assert!((p - c * 12 / 10).abs() <= 1 && cost["markup_nanos"].as_i64() == Some(p - c), "the price is the cost plus 20%: {cost}");
+    for (k, ch, to) in [("docs", &c1, "none"), ("docs", &c2, "none"), ("test", &c2, "roll")] {
+        let r = run_of(&a, ch, k).await;
+        assert_eq!((r["cost"]["charged_to"].as_str(), r["cost"]["price_nanos"].as_i64()), (Some(to), Some(0)), "{r}");
+    }
+    let (s, u) = api(&a.code, "GET", "/v1/code/owners/acme/ci/usage").await;
+    assert_eq!(s, 200, "{u}");
+    let t = &u["totals"];
+    assert_eq!((t["runs"].as_i64(), t["not_run"].as_i64(), t["free_runs"].as_i64()), (Some(1), Some(2), Some(1)), "{u}");
+    assert_eq!((t["cost_nanos"].as_i64(), t["price_nanos"].as_i64(), t["markup_nanos"].as_i64()), (Some(c), Some(p), Some(p - c)), "{u}");
+    assert_eq!(u["markup_percent"], 20);
+    let (_, r) = api(&a.code, "GET", "/v1/code/repos/acme/web/ci/usage").await;
+    assert_eq!(r["totals"], u["totals"], "one repo: the repo's usage is the owner's");
 }

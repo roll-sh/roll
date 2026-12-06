@@ -14,6 +14,7 @@ use serde_json::{Map, Value, json};
 use std::io::{BufRead, IsTerminal, Read, Write};
 use std::path::{Component, Path};
 
+mod ci;
 mod fallback;
 mod host_login;
 mod ops;
@@ -154,9 +155,10 @@ pub enum Code {
         #[arg(long)]
         watch: bool,
     },
-    /// What roll CI keeps for a repo: `reset` throws it away (its build outputs and caches).
+    /// roll CI: runs, show, logs [-f], cancel, rerun, usage; reset throws away what it keeps for a
+    /// repo (its build outputs and caches).
     #[command(subcommand)]
-    Ci(CiCmd),
+    Ci(ci::CiCmd),
     /// API tokens.
     #[command(subcommand)]
     Token(Token),
@@ -298,13 +300,6 @@ pub struct EditArgs {
     /// (`{"base", "message", "files"}`).
     #[arg(long)]
     stdin_json: bool,
-}
-
-#[derive(Subcommand)]
-pub enum CiCmd {
-    /// Throw away what CI keeps for owner/repo (build outputs and caches of landed runs): the next
-    /// checks start from the default branch's tree. Whoever manages the repo.
-    Reset { repo: String },
 }
 
 #[derive(Subcommand)]
@@ -1458,14 +1453,7 @@ pub async fn run(api: &Api, json_out: bool, cmd: Code) -> anyhow::Result<()> {
         }
         Code::Work(cmd) => return work(&c, json_out, cmd).await,
         Code::Watch { repo } => return watch(&c, json_out, &Spec::parse(&repo)?).await,
-        Code::Ci(CiCmd::Reset { repo }) => {
-            let v = c.post(&format!("{}/ci/reset", Spec::parse(&repo)?.path()), json!({})).await?;
-            if !json_out {
-                println!("reset what CI keeps for {}", s(&v["repo"]));
-                return Ok(());
-            }
-            v
-        }
+        Code::Ci(cmd) => return ci::ci(&c, json_out, cmd).await,
         Code::Queue { cmd: Some(cmd), .. } => {
             let (repo, action) = match cmd {
                 QueueCmd::Pause { repo } => (repo, "pause"),
