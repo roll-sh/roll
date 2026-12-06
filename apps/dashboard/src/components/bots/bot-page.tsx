@@ -1,0 +1,385 @@
+import { ArrowUpRight, OctagonX, Plus } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { AppShell } from "@/components/app-shell";
+import { confirmAction } from "@/components/confirm-dialog";
+import { Link } from "@/components/link";
+import { Switch } from "@/components/ui";
+import { botHref, newKey, subjectHref, viewerBots, type BotRow, type SessionSummary, type SessionView } from "@/lib/bots-api";
+import { activeTurn, modelName } from "@/lib/bot-state";
+import { ago } from "@/lib/time";
+import { errorText, Failed, ghost, NoBotsHere, Rows, sheet, Tabs, Tag, usd, useLoad, useWho } from "./app-ui";
+import { BotAvatar } from "./bot-avatar";
+import { BotChip } from "./bot-chip";
+import { botAppHref } from "./bots-list";
+import { ChatTranscript, Composer } from "./chat";
+import { useNow } from "./clock";
+import { AuditLog, BotSettings } from "./bot-settings";
+import { InstructionsEditor } from "./instructions-editor";
+import { MemoryList } from "./memory-list";
+import { predict, useOwnerContext } from "./owner-context";
+import { RunsOn } from "./runs-on";
+import { StateGlyph } from "./state-glyph";
+
+import type { BotPageTab } from "@/lib/bots-tabs";
+
+/**
+ * A bot in the app (`/app/bots/{owner}/{handle}`, docs/code/bots.md §10.2.4): who it is and what
+ * it's doing, on and off and the emergency stop in its header, then its sessions, a direct chat,
+ * its instructions (versions and what changed), its memory, its settings (what it runs on, what it
+ * may touch, when it works, its budget) and its audit log. A bot's profile (`/{owner}/@{handle}`)
+ * is what anyone sees; this is what its members work with.
+ */
+export function BotPage({ owner, handle, tab }: { owner: string; handle: string; tab: BotPageTab }) {
+  const who = useWho();
+  const bot = useLoad(who.status === "in" ? () => viewerBots.appBot(owner, handle) : null, [owner, handle, who.status], 15_000);
+  const b = bot.data;
+  const ctx = useOwnerContext(b ? owner : null, !!b && !(b.owner === who.handle));
+  const crumb = (
+    <span className="flex min-w-0 items-center gap-1.5">
+      <Link href="/app/bots" className="text-muted hover:text-fg">
+        Bots
+      </Link>
+      <span className="text-line-3">/</span>
+      <span className="truncate">{b?.display_name ?? `@${handle}`}</span>
+    </span>
+  );
+  if (who.status === "out") return <AppShell crumb={crumb}><div className={`${sheet} px-6 py-8 text-[13px] text-muted`}>Sign in to see this bot.</div></AppShell>;
+  return (
+    <AppShell crumb={crumb} actions={b ? <Link href={botHref(b.owner, b.handle)} className={ghost}>Profile<ArrowUpRight className="size-3.5" /></Link> : undefined}>
+      <div className="mx-auto max-w-5xl">
+        {bot.status === "loading" ? (
+          <Rows n={4} />
+        ) : bot.status === "absent" ? (
+          <NoSuchBot owner={owner} handle={handle} />
+        ) : bot.status === "error" ? (
+          <Failed what={`@${handle}`} error={bot.error} onRetry={() => void bot.reload()} />
+        ) : (
+          b && (
+            <>
+              <Header bot={b} viewer={who.handle} ctx={ctx} onChanged={(n) => bot.set({ ...b, ...n })} />
+              <div className="mt-6 mb-6 border-b border-line pb-1">
+                <Tabs
+                  label={`@${b.handle}`}
+                  current={tab}
+                  href={(t) => botAppHref(owner, handle, t === "sessions" ? undefined : t)}
+                  tabs={[
+                    { id: "sessions", label: "Sessions", count: b.busy || null },
+                    { id: "chat", label: "Chat" },
+                    { id: "instructions", label: "Instructions" },
+                    { id: "memory", label: "Memory" },
+                    { id: "settings", label: "Settings" },
+                    { id: "audit", label: "Audit log" },
+                  ]}
+                />
+              </div>
+              <div key={tab} className="bot-arrive">
+                {tab === "sessions" ? (
+                  <Sessions bot={b} />
+                ) : tab === "chat" ? (
+                  <Chat bot={b} />
+                ) : tab === "instructions" ? (
+                  <InstructionsEditor owner={owner} handle={handle} onSaved={(rev) => bot.set({ ...b, instructions_rev: rev })} />
+                ) : tab === "memory" ? (
+                  <MemoryList owner={owner} handle={handle} />
+                ) : tab === "settings" ? (
+                  <BotSettings bot={b} ctx={ctx} viewer={who.handle} onChanged={(n) => bot.set(n)} />
+                ) : (
+                  <AuditLog owner={owner} handle={handle} />
+                )}
+              </div>
+            </>
+          )
+        )}
+      </div>
+    </AppShell>
+  );
+}
+
+function NoSuchBot({ owner, handle }: { owner: string; handle: string }) {
+  return (
+    <div className={`${sheet} px-6 py-10 text-center`}>
+      <p className="text-[14px] font-medium">
+        No bot @{handle} in {owner}
+      </p>
+      <p className="mx-auto mt-1.5 max-w-sm text-[12.5px] text-muted">It may have been renamed or removed, or this roll doesn&apos;t serve bots yet.</p>
+      <Link href="/app/bots" className={`${ghost} mt-4`}>
+        All bots
+      </Link>
+    </div>
+  );
+}
+
+function Header({ bot: b, viewer, ctx, onChanged }: { bot: BotRow; viewer: string | null; ctx: ReturnType<typeof useOwnerContext>; onChanged: (b: Partial<BotRow>) => void }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const stopped = b.estop || !!ctx?.settings.estop;
+  const display = stopped ? "blocked" : b.display;
+  const decision = predict(b, ctx, viewer);
+  const budget = b.budget.monthly_usd;
+  const spent = b.usd_month ?? 0;
+  const run = async (f: () => Promise<Partial<BotRow>>) => {
+    setBusy(true);
+    setError(null);
+    try {
+      onChanged(await f());
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <header className="space-y-4">
+      {stopped && (
+        <div role="status" className="bot-arrive flex flex-wrap items-center gap-3 rounded-xl border border-danger/40 bg-danger/[0.06] px-4 py-2.5 text-[13px]">
+          <OctagonX aria-hidden className="size-4 shrink-0 text-danger" />
+          <span className="min-w-0 flex-1">
+            <span className="font-medium">{ctx?.settings.estop ? `Every ${b.owner} bot is stopped.` : `@${b.handle} is stopped.`}</span>{" "}
+            <span className="text-muted">Its sessions ended; what it pushed stays. It takes no work until an admin turns it back on.</span>
+          </span>
+          {b.estop && (
+            <button type="button" disabled={busy} onClick={() => void run(() => viewerBots.estop(b.owner, b.handle, false))} className={ghost}>
+              Turn back on
+            </button>
+          )}
+        </div>
+      )}
+      <div className="flex flex-wrap items-start gap-4">
+        <BotAvatar owner={b.owner} handle={b.handle} avatar={b.avatar} size={56} state={display === "done" ? undefined : display} />
+        <div className="min-w-0 flex-1">
+          <h1 className="flex flex-wrap items-center gap-2 text-[22px] leading-tight font-semibold tracking-[-0.04em]">
+            {b.display_name}
+            <BotChip />
+            {b.personal && <Tag>{b.owner_user === viewer ? "Yours" : `@${b.owner_user}'s`}</Tag>}
+            {b.can_lead && <Tag>Lead</Tag>}
+          </h1>
+          <p className="mt-0.5 font-mono text-[12.5px] text-subtle">
+            @{b.owner}/{b.handle}
+          </p>
+          <p className="mt-2 max-w-[68ch] text-[13px] leading-relaxed text-muted">{b.role}</p>
+          <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-2 text-[12.5px]">
+            {b.busy > 0 && !stopped ? <StateGlyph state={display} label={`${b.busy} live`} /> : <span className="text-muted">{stopped ? "Stopped" : b.state === "paused" ? "Paused" : "Idle"}</span>}
+            <span className="text-line-3">·</span>
+            <span className="text-muted">{modelName(b.model, b.provider)}{b.effort ? `, ${b.effort} effort` : ""}</span>
+            <span className="text-line-3">·</span>
+            {decision?.kind === "run" ? <RunsOn credential={decision.credential} home={b.home} handle={b.handle} org={!!ctx?.org} /> : <span className="text-subtle">{b.home.label}</span>}
+            {budget ? (
+              <>
+                <span className="text-line-3">·</span>
+                <span className={spent >= budget ? "text-danger" : spent >= budget * 0.8 ? "text-fg" : "text-muted"}>
+                  <span className="font-mono tabular-nums">{usd(spent)}</span> of {usd(budget)} this month
+                </span>
+              </>
+            ) : null}
+          </div>
+        </div>
+        <div className="flex shrink-0 items-center gap-2">
+          <label className="flex h-7 items-center gap-2 rounded-lg border border-line px-2.5 text-[12.5px] text-muted">
+            {b.state === "active" ? "On" : "Paused"}
+            <Switch checked={b.state === "active"} disabled={busy || stopped} onChange={(v) => void run(() => (v ? viewerBots.resume(b.owner, b.handle) : viewerBots.pause(b.owner, b.handle)))} aria-label={`@${b.handle} takes work`} />
+          </label>
+          {!b.estop && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={async () => {
+                if (await confirmAction(`Stop @${b.handle} now?`, { action: "Stop now", danger: true, keep: "Keep it running" }).then((ok) => ok)) void run(() => viewerBots.estop(b.owner, b.handle, true));
+              }}
+              title="Ends its sessions at once and takes no more work. Only an admin turns it back on."
+              className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-danger/40 px-2.5 text-[12.5px] text-danger transition-colors duration-150 hover:bg-danger/[0.08] disabled:opacity-40"
+            >
+              <OctagonX className="size-3.5" />
+              Emergency stop
+            </button>
+          )}
+        </div>
+      </div>
+      {error && <p className="text-[12px] text-danger">{error}</p>}
+    </header>
+  );
+}
+
+function Sessions({ bot: b }: { bot: BotRow }) {
+  const list = useLoad(() => viewerBots.botSessions(b.owner, b.handle), [b.owner, b.handle], 10_000);
+  const now = useNow(true, Math.floor(Date.now() / 1000));
+  const budget = b.budget.monthly_usd;
+  const spent = b.usd_month ?? 0;
+  const alert = budget && spent >= budget * 0.8;
+  if (list.status === "loading") return <Rows n={4} />;
+  if (list.status === "error") return <Failed what="its sessions" error={list.error} onRetry={() => void list.reload()} />;
+  const rows = (list.data ?? []).filter((s) => s.subject.kind !== "test");
+  const open = rows.filter((s) => s.open);
+  const past = rows.filter((s) => !s.open);
+  return (
+    <div className="space-y-6">
+      {alert && <BudgetAlert spent={spent} budget={budget} handle={b.handle} href={botAppHref(b.owner, b.handle, "settings") + "#budget"} />}
+      {!rows.length ? (
+        <div className={`${sheet} px-6 py-10 text-center`}>
+          <p className="text-[13.5px] font-medium">No sessions yet</p>
+          <p className="mx-auto mt-1.5 max-w-sm text-[12.5px] leading-relaxed text-muted">
+            Mention <span className="font-mono text-fg/85">@{b.handle}</span> on a pull request or an issue, hand it an issue, or start a chat.
+          </p>
+          <Link href={botAppHref(b.owner, b.handle, "chat")} className={`${ghost} mt-4`}>
+            <Plus className="size-3.5" />
+            New chat
+          </Link>
+        </div>
+      ) : (
+        <>
+          {open.length > 0 && <SessionGroup title="Open" rows={open} now={now} bot={b} />}
+          {past.length > 0 && <SessionGroup title="Earlier" rows={past} now={now} bot={b} />}
+        </>
+      )}
+    </div>
+  );
+}
+
+export function BudgetAlert({ spent, budget, handle, href }: { spent: number; budget: number; handle: string; href?: string }) {
+  const over = spent >= budget;
+  return (
+    <div role="status" className={`flex flex-wrap items-center gap-3 rounded-xl border px-4 py-2.5 text-[13px] ${over ? "border-danger/40 bg-danger/[0.05]" : "border-line-2 bg-fg/[0.03]"}`}>
+      <span className="min-w-0 flex-1">
+        <span className="font-medium">{over ? `@${handle} has spent its ${usd(budget)} for this month.` : `@${handle} has spent ${Math.round((spent / budget) * 100)}% of its budget.`}</span>{" "}
+        <span className="text-muted">{over ? "New work waits until the 1st, or until its budget is raised." : `${usd(spent)} of ${usd(budget)}. At 100% new work waits.`}</span>
+      </span>
+      {href && (
+        <Link href={href} className={ghost}>
+          Budget
+        </Link>
+      )}
+    </div>
+  );
+}
+
+function SessionGroup({ title, rows, now, bot }: { title: string; rows: SessionSummary[]; now: number; bot: BotRow }) {
+  return (
+    <section>
+      <h2 className="mb-2 px-1 text-[12px] font-medium text-subtle">{title}</h2>
+      <ul className={`${sheet} divide-y divide-line overflow-hidden`}>
+        {rows.map((s) => {
+          const where = subjectHref(s.subject);
+          return (
+            <li key={s.id} className="relative flex items-center gap-3 px-4 py-3 transition-colors duration-150 hover:bg-fg/[0.025]">
+              <StateGlyph state={s.display} word={false} />
+              <Link href={`${botAppHref(bot.owner, bot.handle)}/sessions/${encodeURIComponent(s.id)}`} className="min-w-0 flex-1 outline-none after:absolute after:inset-0 focus-visible:after:ring-2 focus-visible:after:ring-accent/70">
+                <span className="block truncate text-[13.5px]">
+                  {s.subject.kind === "chat" ? "Chat: " : ""}
+                  {s.subject.title}
+                </span>
+                <span className="mt-0.5 block truncate text-[12px] text-muted">
+                  {s.subject.repo ? (
+                    <span className="font-mono text-[11.5px]">
+                      {s.subject.repo}#{s.subject.number}
+                    </span>
+                  ) : (
+                    "Direct chat"
+                  )}
+                  <span className="text-subtle">
+                    {" "}
+                    · asked by @{s.started_by} · {s.turn_count} {s.turn_count === 1 ? "turn" : "turns"}
+                    {s.waiting_for && ` · waiting for @${s.waiting_for}`}
+                  </span>
+                </span>
+              </Link>
+              {bot.can_lead && s.subject.kind === "work" && (
+                <Link href={`${botAppHref(bot.owner, bot.handle)}/goals/${encodeURIComponent(s.subject.id)}`} className="relative z-10 text-[12px] text-subtle hover:text-fg">
+                  Team
+                </Link>
+              )}
+              {where && (
+                <Link href={where} className="relative z-10 hidden text-[12px] text-subtle hover:text-fg sm:block">
+                  {s.subject.kind === "change" ? "Pull request" : "Issue"}
+                </Link>
+              )}
+              <span className="w-16 shrink-0 text-right text-[12px] text-subtle tabular-nums">{ago(s.updated_at, now)}</span>
+            </li>
+          );
+        })}
+      </ul>
+    </section>
+  );
+}
+
+/** A direct chat: the latest open one, or a new one with the first message. */
+function Chat({ bot: b }: { bot: BotRow }) {
+  const list = useLoad(() => viewerBots.botSessions(b.owner, b.handle), [b.owner, b.handle]);
+  const [session, setSession] = useState<SessionView | null>(null);
+  const [fresh, setFresh] = useState(false);
+  const picked = useRef(false);
+  useEffect(() => {
+    if (picked.current || list.status !== "ready") return;
+    picked.current = true;
+    const chat = list.data.find((s) => s.subject.kind === "chat" && s.open);
+    if (chat) void viewerBots.session(b.owner, b.handle, chat.id).then(setSession, () => null);
+  }, [list.status, list.data, b.owner, b.handle]);
+  const going = !!session && !!activeTurn(session.turns) && ["queued", "dispatching", "running", "waiting", "stopping"].includes(activeTurn(session.turns)!.state);
+  useEffect(() => {
+    if (!going || !session) return;
+    const t = window.setInterval(() => void viewerBots.session(b.owner, b.handle, session.id).then(setSession, () => null), 1000);
+    return () => window.clearInterval(t);
+  }, [going, session?.id, b.owner, b.handle]); // eslint-disable-line react-hooks/exhaustive-deps
+  const send = async (message: string) => {
+    if (!session || fresh) {
+      const s = await viewerBots.startSession(b.owner, b.handle, { subject: { kind: "chat" }, message, key: newKey() });
+      setFresh(false);
+      setSession(s);
+      return;
+    }
+    await viewerBots.message(b.owner, b.handle, session.id, { message, key: newKey() });
+    setSession(await viewerBots.session(b.owner, b.handle, session.id));
+  };
+  const [stopping, setStopping] = useState(false);
+  useEffect(() => {
+    if (!going) setStopping(false);
+  }, [going]);
+  if (list.status === "absent") return <NoBotsHere what="Chats" />;
+  const stopped = b.estop || b.state !== "active";
+  return (
+    <section className={`${sheet} flex min-h-[520px] flex-col overflow-hidden`}>
+      <div className="flex items-center justify-between gap-3 border-b border-line px-4 py-2.5">
+        <p className="text-[13px] font-medium">
+          {session && !fresh ? session.subject.title : "New chat"}
+          <span className="font-normal text-subtle"> · only you see this</span>
+        </p>
+        {session && !fresh && (
+          <button type="button" onClick={() => setFresh(true)} className="text-[12px] text-muted hover:text-fg">
+            New chat
+          </button>
+        )}
+      </div>
+      <div className="min-h-0 flex-1 overflow-y-auto px-4 py-5 sm:px-6">
+        <ChatTranscript
+          session={fresh ? null : session}
+          owner={b.owner}
+          handle={b.handle}
+          avatar={b.avatar}
+          empty={
+            <div className="flex flex-col items-center justify-center gap-3 py-16 text-center">
+              <BotAvatar owner={b.owner} handle={b.handle} avatar={b.avatar} size={44} />
+              <p className="max-w-[40ch] text-[13px] leading-relaxed text-muted">Ask @{b.handle} anything about the repositories it can read. A chat posts nothing anywhere; it pushes only to its own branch.</p>
+            </div>
+          }
+        />
+      </div>
+      <div className="border-t border-line px-3 pt-3 pb-1.5 sm:px-4">
+        <Composer
+          running={going && !fresh}
+          label={`Message @${b.handle}`}
+          placeholder={stopped ? `@${b.handle} is ${b.estop ? "stopped" : "paused"}` : going ? `Message @${b.handle}` : `Ask @${b.handle}`}
+          disabled={stopped}
+          onSend={send}
+          onInterrupt={async (m) => {
+            if (session) await viewerBots.stop(b.owner, b.handle, session.id);
+            await send(m);
+          }}
+          stopping={stopping}
+          onStop={() => {
+            if (!session) return;
+            setStopping(true);
+            void viewerBots.stop(b.owner, b.handle, session.id).then(setSession, () => setStopping(false));
+          }}
+        />
+      </div>
+    </section>
+  );
+}

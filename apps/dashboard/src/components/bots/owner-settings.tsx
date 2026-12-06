@@ -1,0 +1,511 @@
+import { useNavigate } from "@tanstack/react-router";
+import { OctagonX, Users } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import { AppShell } from "@/components/app-shell";
+import { Select } from "@/components/agents/ui/select";
+import { Link } from "@/components/link";
+import { Switch } from "@/components/ui";
+import { viewerBots, type BotOptions, type MemberSetup, type OwnerBotSettings, type Pool, type Seat } from "@/lib/bots-api";
+import { effectiveDefault, type BotForCredential } from "@/lib/bot-credential";
+import { providerName } from "@/lib/bot-state";
+import { useOrgs } from "@/lib/org-scope";
+import { ago } from "@/lib/time";
+import { ChoiceList, errorText, Failed, field, H1, LEAD, NoBotsHere, Rows, SavedNote, Section, sheet, solid, Tabs, Tag, useLoad, useWho, type ChoiceOption } from "./app-ui";
+import { AuditLog } from "./bot-settings";
+import { useNow } from "./clock";
+import { EndpointSelect, MEANS, Preview } from "./credential-picker";
+import { readOwnerContext } from "./owner-context";
+import { CreatePool, PoolView, POOL_TERMS } from "./pool";
+
+import type { OwnerTab } from "@/lib/bots-tabs";
+
+const settingsHref = (owner: string, tab?: OwnerTab) => `/app/bots/settings?owner=${encodeURIComponent(owner)}${tab && tab !== "pay" ? `&tab=${tab}` : ""}`;
+
+/** A turn of an org's bot left on "Inherit": what the owner's choices come to, decided the way a turn is. */
+const INHERITING: BotForCredential = { handle: "bot", state: "active", personal: false, owner_user: null, credential: "inherit", endpoint_id: null, teammates: "ask_owner", provider: "claude", estop: false };
+
+/**
+ * Bots' settings for one owner (docs/code/bots.md §3.1, §3.3, §6): how its bots pay (the default,
+ * what unattended work runs on, what an asker with no plan is offered, members' own bots, a
+ * second person, the daily digest, the emergency stop), its pool, the member's own part ("You"),
+ * seat usage and the owner's audit log. Admins change them; everyone else reads them.
+ */
+export function OwnerSettings({ owner: asked, tab }: { owner: string | undefined; tab: OwnerTab }) {
+  const who = useWho();
+  const navigate = useNavigate();
+  const { orgs, status: orgStatus } = useOrgs();
+  const owners = useMemo(() => [...(who.handle ? [{ name: who.handle, label: `@${who.handle}`, org: false, admin: true }] : []), ...orgs.map((o) => ({ name: o.name, label: o.display_name || o.name, org: true, admin: o.role === "admin" || o.role === "owner" }))], [who.handle, orgs]);
+  const owner = asked ?? owners.find((o) => o.org)?.name ?? who.handle ?? "";
+  const me = owners.find((o) => o.name.toLowerCase() === owner.toLowerCase());
+  const org = me ? me.org : owner !== who.handle;
+  const [version, setVersion] = useState(0);
+  const ctx = useLoad(who.status === "in" && owner && orgStatus !== "loading" ? () => readOwnerContext(owner, org, version > 0) : null, [owner, org, who.status, orgStatus, version]);
+  const admin = ctx.data?.options?.manage ?? me?.admin ?? false;
+  const tabs: { id: OwnerTab; label: string }[] = [
+    { id: "pay", label: "How bots pay" },
+    ...(org ? [{ id: "pool" as const, label: "Pool" }, { id: "you" as const, label: "You" }] : []),
+    ...(org && admin ? [{ id: "seats" as const, label: "Seats" }] : []),
+    ...(admin ? [{ id: "audit" as const, label: "Audit log" }] : []),
+  ];
+  const current = tabs.some((t) => t.id === tab) ? tab : "pay";
+  const refresh = () => setVersion((v) => v + 1);
+
+  const crumb = (
+    <span className="flex min-w-0 items-center gap-1.5">
+      <Link href="/app/bots" className="text-muted hover:text-fg">
+        Bots
+      </Link>
+      <span className="text-line-3">/</span>
+      <span className="truncate">Settings</span>
+    </span>
+  );
+  if (who.status === "out")
+    return (
+      <AppShell crumb={crumb}>
+        <div className={`${sheet} mx-auto max-w-3xl px-6 py-8 text-[13px] text-muted`}>Sign in to see bots&apos; settings.</div>
+      </AppShell>
+    );
+  return (
+    <AppShell crumb={crumb}>
+      <div className="mx-auto max-w-3xl space-y-6">
+        <header className="flex flex-wrap items-end justify-between gap-4">
+          <div className="min-w-0">
+            <h1 className={H1}>Bots&apos; settings</h1>
+            <p className={`${LEAD} mt-1.5 max-w-[60ch]`}>{org ? `What ${me?.label ?? owner}'s bots run on and who pays for it. A bot can override the default in its own settings.` : "What your own bots run on. A bot can override this in its own settings."}</p>
+          </div>
+          {owners.length > 1 && (
+            <Select
+              label="Whose settings"
+              value={me?.name ?? owner}
+              onChange={(o) => void navigate({ href: settingsHref(o, current === "audit" ? "audit" : "pay") })}
+              options={owners.map((o) => ({ value: o.name, label: o.label, hint: o.org ? (o.admin ? "An org · you're an admin" : "An org") : "Yours" }))}
+              className="w-56"
+            />
+          )}
+        </header>
+        <Tabs tabs={tabs} current={current} href={(t) => settingsHref(owner, t)} label="Settings" />
+        <div key={`${owner}:${current}`} className="bot-arrive">
+          {who.status === "loading" || ctx.status === "loading" ? (
+            <Rows n={5} />
+          ) : ctx.status === "absent" ? (
+            <NoBotsHere />
+          ) : ctx.status === "error" ? (
+            <Failed what="the settings" error={ctx.error} onRetry={refresh} />
+          ) : !ctx.data ? (
+            <NoBotsHere />
+          ) : current === "pay" ? (
+            <HowBotsPay owner={owner} org={org} admin={admin} settings={ctx.data.settings} pool={ctx.data.pool} options={ctx.data.options} onSaved={refresh} />
+          ) : current === "pool" ? (
+            <PoolTab owner={owner} label={me?.label ?? owner} admin={admin} pool={ctx.data.pool} options={ctx.data.options} viewer={who.handle} onChanged={refresh} />
+          ) : current === "you" ? (
+            <YouTab owner={owner} viewer={who.handle} label={me?.label ?? owner} pool={ctx.data.pool} options={ctx.data.options} />
+          ) : current === "seats" ? (
+            <Seats owner={owner} />
+          ) : (
+            <AuditLog owner={owner} read={(before) => viewerBots.ownerAudit(owner, before)} />
+          )}
+        </div>
+      </div>
+    </AppShell>
+  );
+}
+
+// ── How bots pay ──
+
+type PayFields = Pick<OwnerBotSettings, "default_credential" | "default_endpoint" | "unattended" | "unattended_endpoint" | "asker_fallback" | "personal_bots" | "second_person" | "digest_hour" | "tz">;
+const PAY_KEYS: (keyof PayFields)[] = ["default_credential", "default_endpoint", "unattended", "unattended_endpoint", "asker_fallback", "personal_bots", "second_person", "digest_hour", "tz"];
+
+function HowBotsPay({ owner, org, admin, settings, pool, options, onSaved }: { owner: string; org: boolean; admin: boolean; settings: OwnerBotSettings; pool: Pool | null; options: BotOptions | null; onSaved: () => void }) {
+  const pick = (s: OwnerBotSettings) => Object.fromEntries(PAY_KEYS.map((k) => [k, s[k]])) as PayFields;
+  const [saved, setSaved] = useState(settings);
+  const [v, setV] = useState<PayFields>(() => pick(settings));
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [savedAt, setSavedAt] = useState<number | null>(null);
+  const now = useNow(false, Math.floor(Date.now() / 1000));
+  const dirty = PAY_KEYS.some((k) => v[k] !== saved[k]);
+  const draft: OwnerBotSettings = { ...saved, ...v };
+  const auto = effectiveDefault({ org, settings: { ...draft, default_credential: "auto" }, pool });
+  const autoText = auto === "pool" ? "the org's pool" : auto === "asker_plan" ? "each asker's own plan" : "your own plan";
+  const set = (p: Partial<PayFields>) => setV((x) => ({ ...x, ...p }));
+
+  const defaults: ChoiceOption<OwnerBotSettings["default_credential"]>[] = [
+    { value: "auto", label: "Automatic", badge: <Tag>Recommended</Tag>, means: org ? `The pool when the org has one, else each asker's own plan. Now: ${autoText}.` : "Your own plan, on your computer or sandbox." },
+    ...(org
+      ? [
+          { value: "pool" as const, label: "The org's pool", means: MEANS.pool, disabled: !pool, why: "This org has no pool yet. Make one in Pool." },
+          { value: "asker_plan" as const, label: "Each asker's plan", means: MEANS.asker_plan },
+        ]
+      : [{ value: "owner_plan" as const, label: "Your plan", means: MEANS.owner_plan(null) }]),
+    {
+      value: "endpoint",
+      label: "A key or endpoint",
+      means: MEANS.endpoint,
+      more: (
+        <span className="block space-y-2">
+          <EndpointSelect value={v.default_endpoint} onChange={(id) => set({ default_endpoint: id })} options={options} />
+          <span className="block text-[12px] leading-snug text-subtle">{MEANS.credits}</span>
+        </span>
+      ),
+    },
+  ];
+
+  return (
+    <form
+      className="space-y-10"
+      onSubmit={async (e) => {
+        e.preventDefault();
+        setBusy(true);
+        setError(null);
+        try {
+          const s = await viewerBots.saveSettings(owner, v);
+          setSaved(s);
+          setV(pick(s));
+          setSavedAt(Date.now());
+          onSaved();
+        } catch (err) {
+          setError(errorText(err) === "no_pool" ? "This org has no pool. Make one first, or pick something else." : errorText(err));
+        } finally {
+          setBusy(false);
+        }
+      }}
+    >
+      <EmergencyStop owner={owner} admin={admin} settings={saved} onChanged={(s) => setSaved(s)} now={now} />
+      {!admin && <p className="rounded-lg border border-line bg-fg/[0.02] px-3.5 py-2.5 text-[12.5px] text-muted">Only {org ? "the org's admins" : "you"} change these. You can read them.</p>}
+      <fieldset disabled={!admin} className="space-y-10">
+        <Section title="Default" lead="What a bot set to Inherit runs on when someone asks it.">
+          <ChoiceList name="default-credential" label="What bots run on by default" value={v.default_credential} onChange={(d) => set({ default_credential: d, default_endpoint: d === "endpoint" ? (v.default_endpoint ?? options?.endpoints[0]?.id ?? null) : v.default_endpoint })} options={defaults} />
+        </Section>
+        <Section title="When no one is waiting" lead="Schedules, checks that failed, a lead's sweep. These never run on a person's plan.">
+          <ChoiceList
+            name="unattended"
+            label="What unattended work runs on"
+            value={v.unattended}
+            onChange={(u) => set({ unattended: u, unattended_endpoint: u === "endpoint" ? (v.unattended_endpoint ?? v.default_endpoint ?? options?.endpoints[0]?.id ?? null) : v.unattended_endpoint })}
+            options={[
+              { value: "auto", label: "Automatic", badge: <Tag>Recommended</Tag>, means: org ? "The pool when the org has one, else the default key, else it waits until someone asks." : "The default key if there is one, else it waits until you ask." },
+              ...(org ? [{ value: "pool" as const, label: "The org's pool", means: "Runs on the pool. When every account is limited, the pool's own rule decides.", disabled: !pool, why: "This org has no pool yet." }] : []),
+              { value: "endpoint", label: "A key or endpoint", means: "Every unattended turn costs money on the key.", more: <EndpointSelect value={v.unattended_endpoint} onChange={(id) => set({ unattended_endpoint: id })} options={options} /> },
+            ]}
+          />
+        </Section>
+        {org && (
+          <Section title="An asker with no plan" lead="Set to Each asker's plan, a turn from someone who hasn't set up a plan for bots doesn't run.">
+            <div className="space-y-2">
+              <Select
+                label="A key offered to them"
+                value={v.asker_fallback ?? ""}
+                onChange={(id) => set({ asker_fallback: id || null })}
+                options={[{ value: "", label: "Offer nothing", hint: "They set up their plan in You first" }, ...(options?.endpoints ?? []).map((e) => ({ value: e.id, label: `Offer key '${e.name}'`, hint: e.kind }))]}
+                className="max-w-sm"
+              />
+              <p className="text-[12px] text-subtle">They&apos;re offered it once, and it&apos;s only used if they pick it.</p>
+            </div>
+          </Section>
+        )}
+        <Section title="What it comes to" lead="A bot set to Inherit, as these settings stand. Each line says which setting decided.">
+          <Preview bot={{ ...INHERITING, personal: false }} ctx={{ org, settings: draft, pool, options, home: null, settingsHref: settingsHref(owner) }} />
+        </Section>
+        {org && (
+          <Section title="Rules" lead="For every bot in this org.">
+            <div className={`${sheet} divide-y divide-line`}>
+              <Toggle label="Members' own bots" means="Members' personal bots may work in this org's repositories, with what each member may do there." checked={v.personal_bots} onChange={(b) => set({ personal_bots: b })} />
+              <Toggle label="A second person" means="A bot's change lands only after a writer other than whoever asked for it approves it." checked={v.second_person} onChange={(b) => set({ second_person: b })} />
+            </div>
+          </Section>
+        )}
+        <Section title="Daily digest" lead="One message a day for what bots did and what's waiting, to each member who uses them.">
+          <div className="flex flex-wrap items-center gap-3 text-[12.5px]">
+            <span>At</span>
+            <Select label="Hour of the digest" value={String(v.digest_hour)} onChange={(h) => set({ digest_hour: Number(h) })} options={Array.from({ length: 24 }, (_, h) => ({ value: String(h), label: `${String(h).padStart(2, "0")}:00` }))} className="w-28" />
+            <span>in</span>
+            <span className="w-48">
+              <input aria-label="Time zone" value={v.tz} onChange={(e) => set({ tz: e.target.value })} spellCheck={false} className={`${field} font-mono text-[12px]`} />
+            </span>
+          </div>
+        </Section>
+      </fieldset>
+      {admin && (
+        <div className={`sticky bottom-4 z-10 flex items-center justify-between gap-3 rounded-xl border border-line-2 bg-sheet/95 px-4 py-2.5 shadow-pop backdrop-blur transition-[opacity,translate] duration-200 ease-out ${dirty || error ? "translate-y-0 opacity-100" : "pointer-events-none translate-y-2 opacity-0"}`}>
+          <span className={`text-[12.5px] ${error ? "text-danger" : "text-muted"}`}>{error ?? "Unsaved changes. Turns that start after you save use them."}</span>
+          <span className="flex items-center gap-2">
+            <button type="button" onClick={() => (setV(pick(saved)), setError(null))} className="h-7 rounded-lg px-2.5 text-[12.5px] text-muted hover:text-fg">
+              Discard
+            </button>
+            <button type="submit" disabled={busy || !dirty} className={solid}>
+              {busy ? <span className="shimmer">Saving…</span> : "Save"}
+            </button>
+          </span>
+        </div>
+      )}
+      <div className="flex items-center justify-between text-[12px] text-subtle">
+        <span>{saved.updated_by && saved.updated_at ? `Last changed by @${saved.updated_by}, ${ago(saved.updated_at, now)}` : ""}</span>
+        <SavedNote at={savedAt} />
+      </div>
+    </form>
+  );
+}
+
+function Toggle({ label, means, checked, onChange }: { label: string; means: string; checked: boolean; onChange: (b: boolean) => void }) {
+  return (
+    <label className="flex items-start gap-4 px-4 py-3.5">
+      <span className="min-w-0 flex-1">
+        <span className="block text-[13px] font-medium">{label}</span>
+        <span className="mt-0.5 block text-[12.5px] leading-snug text-muted">{means}</span>
+      </span>
+      <Switch checked={checked} onChange={onChange} aria-label={label} />
+    </label>
+  );
+}
+
+/** Every bot of the owner stopped at once: any writer turns it on, only an admin turns it off. */
+function EmergencyStop({ owner, admin, settings, onChanged, now }: { owner: string; admin: boolean; settings: OwnerBotSettings; onChanged: (s: OwnerBotSettings) => void; now: number }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const on = settings.estop;
+  const flip = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      onChanged(await viewerBots.estopAll(owner, !on));
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className={`flex flex-wrap items-center gap-4 rounded-xl border px-4 py-3.5 transition-colors duration-200 ${on ? "border-danger/45 bg-danger/[0.06]" : "border-line-2 bg-sheet"}`}>
+      <OctagonX className={`size-4 shrink-0 ${on ? "text-danger" : "text-subtle"}`} />
+      <span className="min-w-0 flex-1">
+        <span className="block text-[13px] font-medium">{on ? "Every bot is stopped" : "Emergency stop"}</span>
+        <span className="mt-0.5 block text-[12.5px] leading-snug text-muted">
+          {on ? `@${settings.estop_by ?? "someone"} stopped them${settings.estop_at ? ` ${ago(settings.estop_at, now)}` : ""}. Running turns ended; nothing starts until an admin turns this off.` : "Stops every bot here at once: running turns end and nothing new starts. Any writer can turn it on; only an admin turns it off."}
+        </span>
+        {error && <span className="mt-1 block text-[12px] text-danger">{error}</span>}
+      </span>
+      <button
+        type="button"
+        disabled={busy || (on && !admin)}
+        onClick={() => void flip()}
+        className={`inline-flex h-7 items-center rounded-lg px-2.5 text-[12.5px] font-medium transition-colors duration-150 disabled:opacity-50 ${on ? "border border-line-2 text-fg hover:bg-fg/[0.05]" : "bg-danger-fill text-white hover:opacity-90"}`}
+      >
+        {busy ? <span className="shimmer">{on ? "Starting…" : "Stopping…"}</span> : on ? "Turn bots back on" : "Stop every bot"}
+      </button>
+    </div>
+  );
+}
+
+// ── Pool ──
+
+function PoolTab({ owner, label, admin, pool, options, viewer, onChanged }: { owner: string; label: string; admin: boolean; pool: Pool | null; options: BotOptions | null; viewer: string | null; onChanged: () => void }) {
+  const [p, setP] = useState(pool);
+  useEffect(() => setP(pool), [pool]);
+  if (!p)
+    return admin ? (
+      <CreatePool org={owner} options={options} onMade={(n) => (setP(n), onChanged())} />
+    ) : (
+      <div className={`${sheet} px-6 py-8 text-center`}>
+        <Users className="mx-auto size-4 text-subtle" />
+        <p className="mt-2 text-[13.5px] font-medium">No pool here</p>
+        <p className="mx-auto mt-1 max-w-sm text-[12.5px] leading-relaxed text-muted">An admin can make one. Then you can add your own account to it, if you want to.</p>
+      </div>
+    );
+  return <PoolView org={owner} label={label} pool={p} admin={admin} viewer={viewer} options={options} onGone={() => (setP(null), onChanged())} />;
+}
+
+// ── You ──
+
+function YouTab({ owner, viewer, label, pool, options }: { owner: string; viewer: string | null; label: string; pool: Pool | null; options: BotOptions | null }) {
+  const me = useLoad(() => viewerBots.me(owner), [owner]);
+  const mine = (pool?.accounts ?? []).filter((a) => a.member === viewer).length;
+  if (me.status === "loading") return <Rows n={3} />;
+  if (me.status === "absent") return <NoBotsHere />;
+  if (me.status === "error") return <Failed what="your setup" error={me.error} onRetry={() => void me.reload()} />;
+  return (
+    <div className="space-y-10">
+      <Section title="Your plan for bots" lead={`When ${label}'s bots run on each asker's plan, your turns run here: the official app, signed in as you. roll never sees or stores your sign-in.`}>
+        <MyPlan owner={owner} setup={me.data} options={options} onSaved={(s) => me.set(s)} />
+      </Section>
+      <Section title="Your accounts in the pool" lead={pool ? "Add your own account, set how much of it bots may use, or take it out." : "This org has no pool."}>
+        {pool ? (
+          <p className="text-[13px]">
+            {mine ? `${mine} of yours.` : "None of yours yet."}{" "}
+            <Link href={settingsHref(owner, "pool")} className="text-accent hover:underline">
+              Open the pool
+            </Link>
+          </p>
+        ) : (
+          <p className="text-[13px] text-muted">An admin can make one in Pool.</p>
+        )}
+        {pool && !mine && <p className="mt-2 max-w-[62ch] text-[12px] leading-snug text-subtle">{POOL_TERMS}</p>}
+      </Section>
+    </div>
+  );
+}
+
+function MyPlan({ owner, setup, options, onSaved }: { owner: string; setup: MemberSetup; options: BotOptions | null; onSaved: (s: MemberSetup) => void }) {
+  const homes = options?.homes ?? [];
+  const keyOf = (h: MemberSetup["home"] | BotOptions["homes"][number]["home"] | null) => (!h ? "" : h.kind === "machine" ? `machine:${h.id}` : `sandbox:${"size" in h ? h.size : "medium"}`);
+  const [home, setHome] = useState(keyOf(setup.home));
+  const [providers, setProviders] = useState(setup.providers);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [savedAt, setSavedAt] = useState<number | null>(null);
+  const picked = homes.find((h) => keyOf(h.home) === home);
+  const dirty = home !== keyOf(setup.home) || providers.join() !== setup.providers.join();
+  const save = async (stop = false) => {
+    setBusy(true);
+    setError(null);
+    try {
+      const s = await viewerBots.setMe(owner, stop || !picked ? { home: null, providers: [] } : { home: picked.home, providers });
+      onSaved(s);
+      setHome(keyOf(s.home));
+      setProviders(s.providers);
+      setSavedAt(Date.now());
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className={`${sheet} space-y-4 px-4 py-4`}>
+      <div className="flex flex-wrap items-center gap-3">
+        <Select
+          label="Where your turns run"
+          value={home}
+          onChange={(k) => {
+            setHome(k);
+            const h = homes.find((x) => keyOf(x.home) === k);
+            setProviders((h?.providers ?? []).filter((p) => p.auth === "ready").map((p) => p.id).slice(0, 1));
+          }}
+          placeholder="Not set up"
+          options={homes.map((h) => ({ value: keyOf(h.home), label: h.label, hint: h.online ? (h.home.kind === "machine" ? "Your computer · online" : "A private sandbox") : "Offline" }))}
+          className="w-72"
+        />
+        {setup.home && !setup.home_online && <Tag>Offline now</Tag>}
+      </div>
+      {picked && (
+        <fieldset className="space-y-2">
+          <legend className="mb-1.5 text-[12.5px] font-medium">Which of your plans bots may use</legend>
+          {picked.providers.map((p) => (
+            <label key={p.id} className="flex items-center gap-3 text-[13px]">
+              <input type="checkbox" checked={providers.includes(p.id)} disabled={p.auth !== "ready"} onChange={(e) => setProviders((xs) => (e.target.checked ? [...xs, p.id] : xs.filter((x) => x !== p.id)))} className="accent-[var(--fg)]" />
+              <span className={p.auth === "ready" ? "" : "text-muted"}>{providerName(p.id)}</span>
+              <span className="text-[12px] text-subtle">{p.auth === "ready" ? "Signed in" : p.auth === "missing" ? "Not signed in there. Sign in with the app on that computer first." : "Not checked yet"}</span>
+            </label>
+          ))}
+        </fieldset>
+      )}
+      <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line pt-3">
+        <span className={`text-[12px] ${error ? "text-danger" : "text-subtle"}`}>{error ?? (setup.home ? "Teammates' bots can ask to run on it; your own bots use it as their person's plan." : "Without one, a turn you ask for on Each asker's plan doesn't run.")}</span>
+        <span className="flex items-center gap-2">
+          <SavedNote at={savedAt} />
+          {setup.home && (
+            <button type="button" disabled={busy} onClick={() => void save(true)} className="h-7 rounded-lg px-2.5 text-[12.5px] text-muted hover:text-danger">
+              Stop offering it
+            </button>
+          )}
+          <button type="button" disabled={busy || !dirty || !picked || !providers.length} onClick={() => void save()} className={solid}>
+            {busy ? <span className="shimmer">Saving…</span> : setup.home ? "Save" : "Use it for bots"}
+          </button>
+        </span>
+      </div>
+    </div>
+  );
+}
+
+// ── Seats ──
+
+const month = (offset: number) => {
+  const d = new Date();
+  d.setUTCDate(1);
+  d.setUTCMonth(d.getUTCMonth() - offset);
+  return d.toISOString().slice(0, 7);
+};
+const monthLabel = (m: string) => new Date(`${m}-01T00:00:00Z`).toLocaleDateString("en-US", { month: "long", year: "numeric", timeZone: "UTC" });
+const compact = (n: number) => (n >= 1_000_000 ? `${(n / 1_000_000).toFixed(1)}M` : n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
+
+function Seats({ owner }: { owner: string }) {
+  const [m, setM] = useState(month(0));
+  const seats = useLoad(() => viewerBots.seats(owner, m), [owner, m]);
+  const rows: Seat[] = seats.data ?? [];
+  const total = rows.reduce((a, s) => a + s.turns_asked, 0);
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <p className="max-w-[56ch] text-[12.5px] text-muted">Per member: turns they asked for, what those ran on, time and tokens. No message or transcript is read for this.</p>
+        <Select label="Month" value={m} onChange={setM} options={[0, 1, 2].map((i) => ({ value: month(i), label: monthLabel(month(i)) }))} className="w-44" />
+      </div>
+      {seats.status === "loading" ? (
+        <Rows n={3} />
+      ) : seats.status === "absent" ? (
+        <p className="text-[13px] text-muted">Only the org&apos;s admins see seat usage.</p>
+      ) : seats.status === "error" ? (
+        <Failed what="seat usage" error={seats.error} onRetry={() => void seats.reload()} />
+      ) : !rows.length ? (
+        <div className={`${sheet} px-6 py-8 text-center text-[13px] text-muted`}>No one asked a bot for anything in {monthLabel(m)}.</div>
+      ) : (
+        <div className={`${sheet} scroll-fade-x overflow-x-auto`}>
+          <table className="w-full min-w-[640px] border-collapse text-[12.5px]">
+            <thead>
+              <tr className="border-b border-line text-left text-[11.5px] text-subtle">
+                <th className="px-4 py-2 font-normal">Member</th>
+                <th className="px-3 py-2 text-right font-normal">Turns</th>
+                <th className="px-3 py-2 font-normal">Ran on</th>
+                <th className="px-3 py-2 text-right font-normal">Minutes</th>
+                <th className="px-3 py-2 text-right font-normal">Tokens</th>
+                <th className="px-3 py-2 font-normal">Bots</th>
+                <th className="px-4 py-2 font-normal">Pool accounts</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-line">
+              {rows.map((s) => {
+                const other = Math.max(0, s.turns_asked - s.turns_own_plan - s.turns_pool);
+                return (
+                  <tr key={s.member}>
+                    <td className="px-4 py-2.5 font-medium">@{s.member}</td>
+                    <td className="px-3 py-2.5 text-right font-mono tabular-nums">{s.turns_asked}</td>
+                    <td className="px-3 py-2.5">
+                      <span className="flex items-center gap-2" title={`${s.turns_own_plan} on their own plan, ${s.turns_pool} on the pool${other ? `, ${other} on a key` : ""}`}>
+                        <span className="flex h-1.5 w-20 overflow-hidden rounded-full bg-line">
+                          <span className="bg-fg/70" style={{ width: `${(s.turns_own_plan / Math.max(1, s.turns_asked)) * 100}%` }} />
+                          <span className="bg-fg/35" style={{ width: `${(s.turns_pool / Math.max(1, s.turns_asked)) * 100}%` }} />
+                        </span>
+                        <span className="text-[11.5px] whitespace-nowrap text-subtle">
+                          {s.turns_own_plan} own · {s.turns_pool} pool
+                        </span>
+                      </span>
+                    </td>
+                    <td className="px-3 py-2.5 text-right font-mono tabular-nums">{s.minutes}</td>
+                    <td className="px-3 py-2.5 text-right font-mono tabular-nums">{compact(s.tokens)}</td>
+                    <td className="px-3 py-2.5 font-mono text-[11.5px] text-muted">{s.bots.length ? s.bots.map((b) => `@${b}`).join(" ") : "—"}</td>
+                    <td className="px-4 py-2.5">
+                      {s.pool_accounts.length ? (
+                        <span className="flex gap-1">
+                          {s.pool_accounts.map((a) => (
+                            <span key={a.id} title={a.state.replace("_", " ")} className={`size-2 rounded-full ${a.state === "ready" ? "bg-ok" : a.state === "signed_out" ? "bg-danger" : "bg-fg/40"}`} />
+                          ))}
+                        </span>
+                      ) : (
+                        <span className="text-subtle">—</span>
+                      )}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+            <tfoot>
+              <tr className="border-t border-line text-[12px] text-muted">
+                <td className="px-4 py-2">{rows.length} members</td>
+                <td className="px-3 py-2 text-right font-mono tabular-nums">{total}</td>
+                <td colSpan={5} />
+              </tr>
+            </tfoot>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+}

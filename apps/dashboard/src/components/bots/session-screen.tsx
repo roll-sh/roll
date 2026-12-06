@@ -1,0 +1,530 @@
+import { ArrowUpRight, ChevronRight, CircleCheck, CircleX, FileDiff, GitBranch, ListChecks, Square, SquareTerminal } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Collapse } from "@/components/agents/animated-height";
+import { AppShell } from "@/components/app-shell";
+import { Markdown } from "@/components/code/markdown";
+import { Link } from "@/components/link";
+import { useMarkBusy } from "@/components/mark-state";
+import { newKey, subjectHref, viewerBots, type BotRow, type InboxItem, type LiveStep, type PublicBot, type SessionView, type Turn } from "@/lib/bots-api";
+import { activeTurn, foldLine, planOf, planProgress, stateWord, stepsOf } from "@/lib/bot-state";
+import { changedFiles, foldSteps, keptLine, type LogEntry } from "@/lib/bot-worklog";
+import { ago, formatDateTime } from "@/lib/time";
+import { errorText, Failed, Rows, sheet, Tag, useLoad, useWho } from "./app-ui";
+import { BotAvatar } from "./bot-avatar";
+import { botAppHref } from "./bots-list";
+import { Composer, useSuccessWhenDone } from "./chat";
+import { Clock, useNow } from "./clock";
+import { InboxCard } from "./needs-you";
+import { RunsOn } from "./runs-on";
+import { Busy, PlanList, StepRow } from "./session-parts";
+import { StateGlyph } from "./state-glyph";
+
+/** How many of a turn's work log entries show before "Show N earlier steps". */
+const RECENT = 12;
+
+const GOING: ReadonlySet<Turn["state"]> = new Set(["queued", "dispatching", "running", "waiting", "stopping"]);
+
+/** How a turn came in: "@ada mentioned it", or with no person, "Its schedule started it". */
+const ORIGIN: Record<Turn["origin"], [person: string, none: string]> = {
+  mention: ["mentioned it", "A mention started it"],
+  delegate: ["gave it an issue", "An issue was given to it"],
+  review: ["asked for a review", "A review request started it"],
+  check: ["'s check failed", "A failed check started it"],
+  chat: ["asked in a chat", "A chat started it"],
+  palette: ["asked from the command palette", "The command palette started it"],
+  schedule: ["scheduled it", "Its schedule started it"],
+  webhook: ["sent a webhook", "A webhook started it"],
+  slack: ["asked in Slack", "A Slack message started it"],
+  discord: ["asked in Discord", "A Discord message started it"],
+  lead: ["asked through its lead", "Its lead gave it this"],
+  sweep: ["asked through its lead's sweep", "Its lead's sweep gave it this"],
+};
+
+const originLine = (t: Turn) => {
+  const [person, none] = ORIGIN[t.origin];
+  if (!t.asked_by) return none;
+  return person.startsWith("'") ? `@${t.asked_by}${person}` : `@${t.asked_by} ${person}`;
+};
+
+/** For a request card: the bot as the inbox names it. */
+const asPublic = (b: BotRow): PublicBot => ({
+  id: b.id,
+  owner: b.owner,
+  handle: b.handle,
+  display_name: b.display_name,
+  role: b.role,
+  avatar: b.avatar,
+  can_lead: b.can_lead,
+  personal: b.personal,
+  made_by: b.created_by,
+  provider: b.provider,
+  model: b.model,
+  home: { kind: b.home.kind, label: b.home.label },
+  display: b.display,
+  stats: { sessions: 0, done: 0, changes: 0, last_at: null },
+  created_at: b.created_at,
+});
+
+/**
+ * A session full screen (`/app/bots/{owner}/{handle}/sessions/{id}`, docs/code/bots.md §10.2.6):
+ * what it's on, its state, how long and what it cost; the plan, sticky beside the work as it ticks
+ * off; every turn with its work log folded the way T3 Code folds one (a run of reads is a sentence;
+ * a command opens to its raw output) and its answer; a composer that stays live while it works
+ * (Enter queues a message for after the current step, ⌘Enter interrupts with it); Stop, which says
+ * "Stopping…" until the bot confirms and then what it kept. Beside it, what it changed, its
+ * terminal and its checks.
+ */
+export function SessionScreen({ owner, handle, id }: { owner: string; handle: string; id: string }) {
+  const who = useWho();
+  const s = useLoad(who.status === "in" ? () => viewerBots.session(owner, handle, id) : null, [owner, handle, id, who.status]);
+  const bot = useLoad(who.status === "in" ? () => viewerBots.appBot(owner, handle) : null, [owner, handle, who.status]);
+  const v = s.data;
+  const active = v ? activeTurn(v.turns) : null;
+  const going = !!active && GOING.has(active.state);
+  // Read again every second while it works, every ten otherwise (a reload keeps what's shown).
+  const reload = s.reload;
+  useEffect(() => {
+    if (s.status !== "ready") return;
+    const t = window.setInterval(() => document.visibilityState === "visible" && void reload(), going ? 1000 : 10_000);
+    return () => window.clearInterval(t);
+  }, [going, s.status, reload]);
+  useMarkBusy(going);
+  useSuccessWhenDone(going);
+
+  const crumb = (
+    <span className="flex min-w-0 items-center gap-1.5">
+      <Link href="/app/bots" className="shrink-0 text-muted hover:text-fg">
+        Bots
+      </Link>
+      <span className="text-line-3">/</span>
+      <Link href={botAppHref(owner, handle)} className="shrink-0 text-muted hover:text-fg">
+        @{handle}
+      </Link>
+      <span className="text-line-3">/</span>
+      <span className="truncate">{v?.subject.title ?? "Session"}</span>
+    </span>
+  );
+  if (who.status === "out")
+    return (
+      <AppShell crumb={crumb}>
+        <div className={`${sheet} mx-auto max-w-3xl px-6 py-8 text-[13px] text-muted`}>Sign in to see this session.</div>
+      </AppShell>
+    );
+  return (
+    <AppShell crumb={crumb} wide>
+      {s.status === "loading" || who.status === "loading" ? (
+        <Rows n={5} />
+      ) : s.status === "absent" ? (
+        <div className={`${sheet} px-6 py-10 text-center`}>
+          <p className="text-[14px] font-medium">No session here</p>
+          <p className="mx-auto mt-1.5 max-w-sm text-[12.5px] leading-relaxed text-muted">There&apos;s no such session, you can&apos;t see it, or this roll doesn&apos;t run bots yet.</p>
+        </div>
+      ) : s.status === "error" ? (
+        <Failed what="the session" error={s.error} onRetry={() => void s.reload()} />
+      ) : (
+        v && <Screen session={v} bot={bot.data} going={going} onChanged={(n) => (n ? s.set(n) : void s.reload())} />
+      )}
+    </AppShell>
+  );
+}
+
+type Panel = "changes" | "terminal" | "checks";
+
+function Screen({ session: s, bot, going, onChanged }: { session: SessionView; bot: BotRow | null; going: boolean; onChanged: (s?: SessionView) => void }) {
+  const now = useNow(going, Math.floor(Date.now() / 1000));
+  const turns = useMemo(() => [...s.turns].sort((a, b) => a.seq - b.seq), [s.turns]);
+  const last = turns.at(-1) ?? null;
+  const steps = last ? stepsOf(s, last.id) : [];
+  const plan = planOf(s);
+  const [stopping, setStopping] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [panel, setPanel] = useState<Panel>("changes");
+  // Stopping holds until the bot confirms: its turn is no longer going. The turn then says what it kept.
+  useEffect(() => {
+    if (!going) setStopping(false);
+  }, [going]);
+  const first = turns[0];
+  const from = first?.started_at ?? first?.created_at ?? s.created_at;
+  const to = going ? null : (last?.ended_at ?? s.updated_at);
+  const usd = turns.reduce((a, t) => a + (t.usage.usd ?? 0), 0);
+  const onKey = turns.some((t) => t.usage.usd !== null);
+  const tokens = turns.reduce((a, t) => a + t.usage.tokens, 0);
+  const subject = subjectHref(s.subject);
+  const writable = s.open && s.subject.kind !== "test";
+  const stop = async () => {
+    setStopping(true);
+    setError(null);
+    try {
+      onChanged(await viewerBots.stop(s.owner, s.handle, s.id));
+    } catch (e) {
+      setStopping(false);
+      setError(errorText(e));
+    }
+  };
+  const send = async (message: string) => {
+    await viewerBots.message(s.owner, s.handle, s.id, { message, key: newKey() });
+    onChanged();
+  };
+  const files = changedFiles(steps);
+  const outputs = steps.filter((x) => x.output && (x.kind === "command" || x.kind === "test" || x.kind === "push"));
+  const checks = steps.filter((x) => x.kind === "test");
+
+  return (
+    <div className="space-y-5">
+      <header className={`${sheet} flex flex-wrap items-center gap-x-5 gap-y-3 px-5 py-4`}>
+        <BotAvatar owner={s.owner} handle={s.handle} avatar={bot?.avatar} size={40} state={s.display} />
+        <div className="min-w-0 flex-1">
+          <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[12.5px] text-muted">
+            <Link href={botAppHref(s.owner, s.handle)} className="font-medium text-fg hover:underline">
+              {bot?.display_name ?? `@${s.handle}`}
+            </Link>
+            <span>on</span>
+            {subject ? (
+              <Link href={subject} className="inline-flex items-center gap-1 hover:text-fg">
+                {s.subject.kind === "change" ? "Pull request" : "Issue"} <span className="font-mono text-[12px]">{s.subject.repo}#{s.subject.number}</span>
+                <ArrowUpRight className="size-3.5" />
+              </Link>
+            ) : (
+              <span>{s.subject.kind === "chat" ? "a chat" : "a test run"}</span>
+            )}
+            {s.branch && (
+              <span className="hidden min-w-0 items-center gap-1 font-mono text-[11.5px] text-subtle sm:inline-flex" title={s.branch}>
+                <GitBranch className="size-3.5 shrink-0" />
+                <span className="truncate">{s.branch}</span>
+              </span>
+            )}
+          </p>
+          <h1 className="mt-0.5 truncate text-[18px] leading-tight font-semibold tracking-[-0.03em]" title={s.subject.title}>
+            {s.subject.title}
+          </h1>
+        </div>
+        <dl className="flex flex-wrap items-center gap-x-5 gap-y-2 text-[12.5px]">
+          <div>
+            <dt className="sr-only">State</dt>
+            <dd>
+              <StateGlyph state={s.display} label={stopping ? "Stopping" : stateWord(s.display, active(turns))} />
+            </dd>
+          </div>
+          <div className="flex items-baseline gap-1.5">
+            <dt className="text-subtle">Time</dt>
+            <dd>
+              <Clock from={from} to={to} running={going} now={now} className="text-fg/85" />
+            </dd>
+          </div>
+          <div className="flex items-baseline gap-1.5">
+            <dt className="text-subtle">Cost</dt>
+            <dd className="font-mono tabular-nums text-fg/85" title={`${tokens.toLocaleString()} tokens`}>
+              {onKey ? `$${usd.toFixed(2)}` : "on a plan"}
+            </dd>
+          </div>
+          {last && (
+            <div>
+              <dt className="sr-only">Runs on</dt>
+              <dd>
+                <RunsOn credential={last.credential} home={last.home} handle={s.handle} org={!bot?.personal} requests={s.requests} />
+              </dd>
+            </div>
+          )}
+        </dl>
+        {going && writable && (
+          <button
+            type="button"
+            disabled={stopping}
+            onClick={() => void stop()}
+            className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-line-2 px-3 text-[12.5px] font-medium text-fg/90 transition-colors duration-150 hover:border-danger/50 hover:text-danger disabled:opacity-60"
+          >
+            <Square className="size-3.5" />
+            {stopping ? <Busy on>Stopping…</Busy> : "Stop"}
+          </button>
+        )}
+      </header>
+
+      <Collapse open={!!error}>
+        <p role="alert" className="rounded-xl border border-danger/40 px-4 py-2.5 text-[13px] text-danger">
+          {error}
+        </p>
+      </Collapse>
+
+      <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_360px]">
+        <div className="min-w-0 space-y-5">
+          {plan.length > 0 && (
+            <div className={`${sheet} px-4 py-3.5 lg:hidden`}>
+              <PlanList plan={plan} />
+            </div>
+          )}
+          <ol className="space-y-5">
+            {turns.map((t) => (
+              <TurnBlock key={t.id} turn={t} branch={s.branch} steps={t === last ? steps : []} latest={t === last} now={now} handle={s.handle} owner={s.owner} avatar={bot?.avatar} />
+            ))}
+          </ol>
+          {s.requests
+            .filter((r) => r.state === "open")
+            .map((r) => {
+              const item: InboxItem | null = bot ? { owner: s.owner, bot: asPublic(bot), request: r, subject: s.subject } : null;
+              return item ? <InboxCard key={r.id} item={item} now={now} onAnswered={() => onChanged()} /> : null;
+            })}
+          {writable && (
+            <div className="pointer-events-none sticky bottom-0 z-10 -mb-6 bg-canvas pt-2 pb-4 before:absolute before:inset-x-0 before:-top-8 before:h-8 before:bg-linear-to-t before:from-canvas before:to-transparent md:pb-6">
+              <div className="pointer-events-auto">
+              <Composer
+                running={going}
+                label={`Message @${s.handle}`}
+                placeholder={going ? `Message @${s.handle}: Enter queues it, ⌘Enter interrupts` : `Ask @${s.handle} to do more here`}
+                disabled={!!bot && (bot.estop || bot.state !== "active")}
+                onSend={send}
+                onInterrupt={async (m) => {
+                  await viewerBots.stop(s.owner, s.handle, s.id);
+                  await send(m);
+                }}
+              />
+              </div>
+            </div>
+          )}
+          {!s.open && <p className="text-center text-[12.5px] text-subtle">This session ended{s.ended ? ` (${s.ended})` : ""}. Mention @{s.handle} again to start another.</p>}
+        </div>
+
+        <aside className="min-w-0">
+          <div className="space-y-4 lg:sticky lg:top-4">
+            {plan.length > 0 && (
+              <div className={`${sheet} hidden px-4 py-3.5 lg:block`}>
+                <PlanList plan={plan} />
+                {going && planProgress(plan).current !== null && <div aria-hidden className="mt-3 h-px overflow-hidden bg-line"><div className="h-full bg-accent/70 transition-[width] duration-500 ease-out" style={{ width: `${(planProgress(plan).done / Math.max(1, planProgress(plan).total)) * 100}%` }} /></div>}
+              </div>
+            )}
+            <div className={`${sheet} overflow-hidden`}>
+              <div role="tablist" aria-label="What it did" className="flex border-b border-line px-1.5">
+                {(
+                  [
+                    ["changes", "Changes", FileDiff, files.length],
+                    ["terminal", "Terminal", SquareTerminal, outputs.length],
+                    ["checks", "Checks", ListChecks, checks.length],
+                  ] as const
+                ).map(([k, label, Icon, n]) => (
+                  <button
+                    key={k}
+                    type="button"
+                    role="tab"
+                    aria-selected={panel === k}
+                    onClick={() => setPanel(k)}
+                    className={`relative inline-flex h-9 items-center gap-1.5 px-2.5 text-[12.5px] transition-colors duration-150 ${panel === k ? "text-fg" : "text-muted hover:text-fg"}`}
+                  >
+                    <Icon className="size-3.5" />
+                    {label}
+                    {n > 0 && <span className="font-mono text-[10.5px] text-subtle tabular-nums">{n}</span>}
+                    <span aria-hidden className={`absolute inset-x-2 -bottom-px h-px bg-fg transition-opacity duration-150 ${panel === k ? "opacity-100" : "opacity-0"}`} />
+                  </button>
+                ))}
+              </div>
+              <div role="tabpanel" className="max-h-[60vh] overflow-y-auto">
+                {panel === "changes" ? (
+                  <Changes files={files} subject={subject} kind={s.subject.kind} />
+                ) : panel === "terminal" ? (
+                  <Terminal steps={outputs} />
+                ) : (
+                  <Checks steps={checks} />
+                )}
+              </div>
+            </div>
+          </div>
+        </aside>
+      </div>
+    </div>
+  );
+}
+
+const active = (turns: Turn[]) => activeTurn(turns) ?? turns.at(-1) ?? null;
+
+function TurnBlock({ turn: t, branch, steps, latest, now, handle, owner, avatar }: { turn: Turn; branch: string | null; steps: LiveStep[]; latest: boolean; now: number; handle: string; owner: string; avatar?: BotRow["avatar"] }) {
+  const going = GOING.has(t.state);
+  const entries = useMemo(() => foldSteps(steps), [steps]);
+  const [open, setOpen] = useState(latest);
+  const [all, setAll] = useState(false);
+  const hidden = all ? 0 : Math.max(0, entries.length - RECENT);
+  return (
+    <li className="space-y-3">
+      <div className="flex items-start gap-3">
+        <span className="mt-0.5 grid size-6 shrink-0 place-items-center rounded-full border border-line-2 font-mono text-[10.5px] text-subtle">{t.seq}</span>
+        <div className="min-w-0 flex-1">
+          <p className="text-[12px] text-subtle">
+            {originLine(t)} ·{" "}
+            <time dateTime={new Date(t.created_at * 1000).toISOString()} title={formatDateTime(t.created_at)}>
+              {ago(t.created_at, now)}
+            </time>
+          </p>
+          <div className="mt-1 rounded-xl border border-line bg-fg/[0.03] px-3.5 py-2.5 text-[13.5px] leading-relaxed">
+            <Markdown source={t.message} />
+          </div>
+        </div>
+      </div>
+      <div className="flex gap-3">
+        <span className="mt-0.5 shrink-0">
+          <BotAvatar owner={owner} handle={handle} avatar={avatar} size={24} state={going ? (steps.at(-1)?.status === "running" ? "working" : "thinking") : undefined} />
+        </span>
+        <div className="min-w-0 flex-1 space-y-2">
+          {entries.length > 0 && !latest && (
+            <button type="button" onClick={() => setOpen((o) => !o)} aria-expanded={open} className="inline-flex items-center gap-1 text-[12.5px] text-muted hover:text-fg">
+              <ChevronRight className={`size-3.5 transition-transform duration-200 ${open ? "rotate-90" : ""}`} />
+              {foldLine(t, steps.length)}
+            </button>
+          )}
+          {latest && !going && entries.length > 0 && (
+            <button type="button" onClick={() => setOpen((o) => !o)} aria-expanded={open} className="inline-flex items-center gap-1 text-[12.5px] text-muted hover:text-fg">
+              <ChevronRight className={`size-3.5 transition-transform duration-200 ${open ? "rotate-90" : ""}`} />
+              {foldLine(t, steps.length)}
+            </button>
+          )}
+          <Collapse open={going || open}>
+            {entries.length > 0 && (
+              <ol aria-label="Work log" className="border-l border-line pl-3">
+                {hidden > 0 && (
+                  <li>
+                    <button type="button" onClick={() => setAll(true)} className="py-1 text-[12.5px] text-muted hover:text-fg">
+                      Show {hidden} earlier {hidden === 1 ? "step" : "steps"}
+                    </button>
+                  </li>
+                )}
+                {entries.slice(hidden).map((e) => (
+                  <Entry key={e.kind === "group" ? `g${e.id}` : e.step.id} entry={e} />
+                ))}
+              </ol>
+            )}
+          </Collapse>
+          {going && !t.reply && (
+            <p className="text-[13px]">
+              <Busy on>{t.state === "queued" ? "Queued…" : t.state === "stopping" ? "Stopping…" : steps.length ? "Working…" : "Thinking…"}</Busy>
+            </p>
+          )}
+          {t.reply && (
+            <div className="text-[13.5px] leading-relaxed">
+              <Markdown source={t.reply} />
+              {going && <span aria-hidden className="caret" />}
+            </div>
+          )}
+          {!going && t.state !== "done" && t.state !== "stopped" && t.reason_text && (
+            <p className={`text-[12.5px] ${t.state === "failed" || t.state === "refused" ? "text-danger" : "text-muted"}`}>{t.reason_text}</p>
+          )}
+          {!going && t.state === "stopped" && (
+            <p role="status" className="text-[12.5px] text-muted">
+              <span className="font-medium text-fg/85">Stopped.</span> {t.reason_text ?? (latest ? keptLine(steps, branch) : null)}
+            </p>
+          )}
+        </div>
+      </div>
+    </li>
+  );
+}
+
+/** One entry of the work log: a group that opens to its steps (open while live), or a step that opens to its raw output. */
+function Entry({ entry: e }: { entry: LogEntry }) {
+  const [open, setOpen] = useState(false);
+  if (e.kind === "group") {
+    const shown = e.running || open;
+    return (
+      <li className="bot-arrive">
+        <button type="button" onClick={() => setOpen((o) => !o)} aria-expanded={shown} className="flex w-full min-w-0 items-center gap-1.5 py-[5px] text-left text-[13px]">
+          <ChevronRight className={`size-3.5 shrink-0 text-subtle transition-transform duration-200 ${shown ? "rotate-90" : ""}`} />
+          <span className={e.running ? "shimmer" : "text-fg/80"}>{e.text}</span>
+          {e.failed && <span className="text-[12px] text-danger">· one failed</span>}
+        </button>
+        <Collapse open={shown}>
+          <ol className="ml-[7px] border-l border-line pl-3">
+            {(e.running ? e.steps.slice(-3) : e.steps).map((x) => (
+              <StepRow key={x.id} step={x} />
+            ))}
+          </ol>
+        </Collapse>
+      </li>
+    );
+  }
+  const x = e.step;
+  if (!x.output && !x.lines) return <StepRow step={x} />;
+  return (
+    <li className="bot-arrive">
+      <button type="button" onClick={() => setOpen((o) => !o)} aria-expanded={open} aria-label={`${open ? "Hide" : "Show"} the output of ${x.arg}`} className="group/out -ml-4 flex w-[calc(100%+1rem)] min-w-0 items-center gap-0.5 text-left">
+        <ChevronRight className={`size-3.5 shrink-0 text-subtle opacity-60 transition-[transform,opacity] duration-200 group-hover/out:opacity-100 ${open ? "rotate-90" : ""}`} />
+        <ol className="min-w-0 flex-1">
+          <StepRow step={x} />
+        </ol>
+        {x.lines && (
+          <span className="ml-2 shrink-0 font-mono text-[11.5px]">
+            <span className="text-ok">+{x.lines.added}</span> <span className="text-danger">−{x.lines.removed}</span>
+          </span>
+        )}
+      </button>
+      <Collapse open={open && !!x.output}>
+        <pre className="scroll-fade-x mt-1 mb-2 max-h-72 overflow-auto rounded-lg border border-line bg-bg/60 px-3 py-2 font-mono text-[11.5px] leading-relaxed whitespace-pre text-fg/80">{x.output}</pre>
+      </Collapse>
+    </li>
+  );
+}
+
+function Changes({ files, subject, kind }: { files: ReturnType<typeof changedFiles>; subject: string | null; kind: string }) {
+  if (!files.length) return <p className="px-4 py-6 text-center text-[12.5px] text-muted">Nothing changed yet.</p>;
+  return (
+    <div>
+      <ul className="divide-y divide-line">
+        {files.map((f) => (
+          <li key={f.path} className="flex items-center gap-2 px-4 py-2 text-[12.5px]">
+            <FileDiff className="size-3.5 shrink-0 text-subtle" />
+            <span className="min-w-0 flex-1 truncate font-mono text-[12px]" title={f.path}>
+              {f.path}
+            </span>
+            {f.known && (
+              <span className="shrink-0 font-mono text-[11.5px]">
+                <span className="text-ok">+{f.added}</span> <span className="text-danger">−{f.removed}</span>
+              </span>
+            )}
+          </li>
+        ))}
+      </ul>
+      {subject && kind === "change" && (
+        <Link href={`${subject}/files`} className="flex items-center justify-between border-t border-line px-4 py-2.5 text-[12.5px] text-muted hover:text-fg">
+          The pull request&apos;s files
+          <ArrowUpRight className="size-3.5" />
+        </Link>
+      )}
+    </div>
+  );
+}
+
+function Terminal({ steps }: { steps: LiveStep[] }) {
+  const end = useRef<HTMLDivElement>(null);
+  useEffect(() => end.current?.scrollIntoView({ block: "nearest" }), [steps.length]);
+  if (!steps.length) return <p className="px-4 py-6 text-center text-[12.5px] text-muted">No commands yet.</p>;
+  return (
+    <div className="bg-bg/50 px-3 py-2.5 font-mono text-[11.5px] leading-relaxed">
+      {steps.map((x) => (
+        <pre key={x.id} className={`border-b border-line/60 py-2 whitespace-pre-wrap last:border-0 ${x.status === "failed" ? "text-danger/90" : "text-fg/80"}`}>
+          {x.output}
+        </pre>
+      ))}
+      <div ref={end} />
+    </div>
+  );
+}
+
+function Checks({ steps }: { steps: LiveStep[] }) {
+  if (!steps.length) return <p className="px-4 py-6 text-center text-[12.5px] text-muted">It hasn&apos;t run tests yet.</p>;
+  return (
+    <ul className="divide-y divide-line">
+      {steps.map((x) => (
+        <li key={x.id} className="flex items-center gap-2.5 px-4 py-2.5 text-[12.5px]">
+          {x.status === "running" ? (
+            <span aria-hidden className="pulse-dot size-2 shrink-0 rounded-full bg-accent" />
+          ) : x.status === "failed" ? (
+            <CircleX className="size-3.5 shrink-0 text-danger" />
+          ) : (
+            <CircleCheck className="size-3.5 shrink-0 text-ok" />
+          )}
+          <span className="min-w-0 flex-1 truncate font-mono text-[12px]">{x.arg}</span>
+          <span className={`shrink-0 ${x.status === "failed" ? "text-danger" : "text-subtle"}`}>{x.status === "running" ? <Busy on>running</Busy> : x.result}</span>
+        </li>
+      ))}
+      {steps.some((x) => x.status === "failed") && (
+        <li className="px-4 py-2.5">
+          <Tag tone="danger">A run failed</Tag>
+        </li>
+      )}
+    </ul>
+  );
+}

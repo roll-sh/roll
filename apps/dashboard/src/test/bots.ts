@@ -2,7 +2,7 @@
  * roll bots' records for tests (docs/code/bots.md §10.6), each a valid record with what a test
  * changes passed in. Times are Unix seconds around `T0`.
  */
-import type { BotRequest, Comment, LiveSession, LiveStep, MentionOption, PublicBot, SessionView, Turn, TurnCredential } from "@/lib/bots-api";
+import type { BotRequest, Comment, GoalChild, LiveStep, MentionOption, PlanItem, PublicBot, SessionLive, SessionView, Turn, TurnCredential, WorkLog } from "@/lib/bots-api";
 
 export const T0 = 1_796_600_000;
 
@@ -76,7 +76,8 @@ export const step = (over: Partial<LiveStep> = {}): LiveStep => ({
   ...over,
 });
 
-export const liveOf = (steps: LiveStep[], over: Partial<LiveSession> = {}): LiveSession => ({ turn: "btn_1", plan: [], steps, activity_at: T0 + 5, ...over });
+export const liveOf = (step: LiveStep | null, plan: PlanItem[] = []): SessionLive => ({ step, plan });
+export const logOf = (steps: LiveStep[], over: Partial<WorkLog> = {}): WorkLog => ({ turn: "btn_1", plan: [], steps, activity_at: T0 + 5, ...over });
 
 export const session = (over: Partial<SessionView> = {}): SessionView => ({
   id: "bss_1",
@@ -98,14 +99,15 @@ export const session = (over: Partial<SessionView> = {}): SessionView => ({
   thread_id: "thr_1",
   turns: [turn()],
   requests: [],
-  live: liveOf([]),
+  live: liveOf(null),
+  log: logOf([]),
   ...over,
 });
 
 export const comment = (over: Partial<Comment> = {}): Comment => ({
   id: "cmt_1",
   subject: { kind: "change", id: "chg_1", repo: "acme/web" },
-  author: { kind: "person", user: "usr_ada", name: "ada" },
+  author: { kind: "person", user: "ada", name: "ada" },
   body: "@rev the retry test is flaky, can you look?",
   tracking: false,
   acks: [],
@@ -115,6 +117,7 @@ export const comment = (over: Partial<Comment> = {}): Comment => ({
 });
 
 export const publicBot = (over: Partial<PublicBot> = {}): PublicBot => ({
+  id: "bot_rev",
   owner: "acme",
   handle: "rev",
   display_name: "Rev",
@@ -125,7 +128,9 @@ export const publicBot = (over: Partial<PublicBot> = {}): PublicBot => ({
   made_by: "ada",
   provider: "claude",
   model: "claude-opus-5-5",
+  home: { kind: "sandbox", label: "its own sandbox" },
   display: "done",
+  stats: { sessions: 0, done: 0, changes: 0, last_at: null },
   created_at: T0 - 86_400 * 30,
   ...over,
 });
@@ -140,5 +145,19 @@ export const mentionable = (over: Partial<MentionOption> = {}): MentionOption =>
   owner: "acme",
   role: "Reviews pull requests",
   busy: 0,
+  ...over,
+});
+
+export const goalChild = (number: number, handle: string, over: Partial<GoalChild> = {}): GoalChild => ({
+  work: { id: `wi_${number}`, number, title: `Part ${number}`, state: "open" },
+  bot: publicBot({ id: `bot_${handle}`, handle }),
+  display: "working",
+  session: null,
+  blocked_by: [],
+  change: null,
+  usd: 0,
+  started_at: T0,
+  ended_at: null,
+  quiet_since: null,
   ...over,
 });

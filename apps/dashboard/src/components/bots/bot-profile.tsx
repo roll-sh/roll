@@ -336,6 +336,20 @@ function About({ bot: b, org }: { bot: PublicBot; org: boolean }) {
           </dd>
           <dt className="text-muted">Model</dt>
           <dd className="truncate font-mono text-[12.5px]">{modelText(b)}</dd>
+          {b.home && (
+            <>
+              <dt className="text-muted">Runs on</dt>
+              <dd className="truncate">{b.home.label}</dd>
+            </>
+          )}
+          {b.stats && (
+            <>
+              <dt className="text-muted">All told</dt>
+              <dd>
+                {b.stats.sessions} {b.stats.sessions === 1 ? "session" : "sessions"} · {b.stats.done} done · {b.stats.changes} {b.stats.changes === 1 ? "pull request" : "pull requests"}
+              </dd>
+            </>
+          )}
           <dt className="text-muted">Leads goals</dt>
           <dd>{b.can_lead ? "Yes: it can plan a goal and hand its parts to other bots" : "No"}</dd>
           <dt className="text-muted">Made</dt>

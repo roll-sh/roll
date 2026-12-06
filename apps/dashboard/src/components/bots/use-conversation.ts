@@ -42,11 +42,10 @@ export function useConversation(subject: ConvSubject, viewer: string | null) {
     loading.current = true;
     try {
       const at = subj.current;
-      const [comments, summaries] = await Promise.all([viewerBots.comments(at), viewerBots.sessions(at).catch(() => null)]);
+      const [comments, sessions] = await Promise.all([viewerBots.comments(at), viewerBots.sessions(at).catch(() => null)]);
       if (!alive.current) return;
       if (comments === null) return setState({ status: "absent" });
-      const sessions = await details(summaries ?? []);
-      if (alive.current) setState({ status: "ready", comments, sessions });
+      setState({ status: "ready", comments, sessions: sessions ?? [] });
     } catch (e) {
       if (!alive.current) return;
       // Once it has shown something, a failed read keeps it on screen and tries again.
@@ -97,7 +96,7 @@ export function useConversation(subject: ConvSubject, viewer: string | null) {
       const acks = mentions(body)
         .map((m) => bots.get(m))
         .filter((b): b is { owner: string; handle: string } => !!b)
-        .map((b) => ({ bot: `pending:${b.owner}/${b.handle}`, handle: b.handle, at: now }));
+        .map((b) => ({ bot: `pending:${b.owner}/${b.handle}`, handle: b.handle, session: "", turn: "", at: now }));
       const shown: Shown = {
         id,
         subject: { kind: at.kind, id: at.id, repo: at.repo },
@@ -132,15 +131,4 @@ export function useConversation(subject: ConvSubject, viewer: string | null) {
   const refresh = load;
 
   return { state, mine, post, drop, refresh };
-}
-
-/** Each session on the subject, read whole (turns, requests, the live turn); one that can't be read keeps its summary. */
-async function details(summaries: SessionSummary[]): Promise<SessionView[]> {
-  return Promise.all(
-    summaries.map((s) =>
-      viewerBots.session(s.owner, s.handle, s.id).catch(
-        (): SessionView => ({ ...s, tracking: null, thread_id: null, turns: [], requests: [], live: null }),
-      ),
-    ),
-  );
 }

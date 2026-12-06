@@ -1,7 +1,7 @@
 import { useReducedMotion } from "@roll/brand";
 import { Circle, CircleCheck, Eye, FileText, Globe, LoaderCircle, MessageSquare, Pencil, Search, Terminal, Upload, Dot, type LucideIcon } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import type { LiveSession, LiveStep, StepKind } from "@/lib/bots-api";
+import type { LiveStep, PlanItem, StepKind } from "@/lib/bots-api";
 import { planProgress, stepLine } from "@/lib/bot-state";
 
 const STEP_ICON: Record<StepKind, LucideIcon> = {
@@ -47,7 +47,7 @@ export function StepRow({ step }: { step: LiveStep }) {
   );
 }
 
-const PLAN_ICON: Record<LiveSession["plan"][number]["status"], { icon: LucideIcon; className: string }> = {
+const PLAN_ICON: Record<PlanItem["status"], { icon: LucideIcon; className: string }> = {
   pending: { icon: Circle, className: "text-subtle" },
   in_progress: { icon: LoaderCircle, className: "text-accent animate-[spin_1.6s_linear_infinite] motion-reduce:animate-none" },
   completed: { icon: CircleCheck, className: "text-muted" },
@@ -55,7 +55,7 @@ const PLAN_ICON: Record<LiveSession["plan"][number]["status"], { icon: LucideIco
 };
 
 /** The plan as a checklist that ticks off in place: a ring to do, the turning circle on the one in progress, a check when done, struck through when dropped. */
-export function PlanList({ plan }: { plan: LiveSession["plan"] }) {
+export function PlanList({ plan }: { plan: PlanItem[] }) {
   const p = planProgress(plan);
   return (
     <div>

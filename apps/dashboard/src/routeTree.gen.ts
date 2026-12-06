@@ -51,6 +51,10 @@ import { Route as AppAppsIndexRouteImport } from './routes/app/apps/index'
 import { Route as AppAppsIdRouteImport } from './routes/app/apps/$id'
 import { Route as AppAppsAlertsRouteImport } from './routes/app/apps/alerts'
 import { Route as AppAppsVisitRouteImport } from './routes/app/apps/visit'
+import { Route as AppBotsIndexRouteImport } from './routes/app/bots/index'
+import { Route as AppBotsInboxRouteImport } from './routes/app/bots/inbox'
+import { Route as AppBotsNewRouteImport } from './routes/app/bots/new'
+import { Route as AppBotsSettingsRouteImport } from './routes/app/bots/settings'
 import { Route as AppCodeIndexRouteImport } from './routes/app/code/index'
 import { Route as AppNosqlIndexRouteImport } from './routes/app/nosql/index'
 import { Route as AppNosqlIdRouteImport } from './routes/app/nosql/$id'
@@ -97,7 +101,10 @@ import { Route as AppStorageChar91Char93IamRouteImport } from './routes/app/stor
 import { Route as AppStorageChar91Char93SigninRouteImport } from './routes/app/storage/[-]/signin'
 import { Route as OwnerRepoBlobRevSplatRouteImport } from './routes/$owner/$repo/blob/$rev/$'
 import { Route as OwnerRepoTreeRevSplatRouteImport } from './routes/$owner/$repo/tree/$rev/$'
+import { Route as AppBotsOwnerHandleIndexRouteImport } from './routes/app/bots/$owner/$handle/index'
 import { Route as AppQueuesQueuesVhostNameRouteImport } from './routes/app/queues/queues/$vhost/$name'
+import { Route as AppBotsOwnerHandleGoalsWorkRouteImport } from './routes/app/bots/$owner/$handle/goals/$work'
+import { Route as AppBotsOwnerHandleSessionsIdRouteImport } from './routes/app/bots/$owner/$handle/sessions/$id'
 
 const IndexRoute = IndexRouteImport.update({
   id: '/',
@@ -308,6 +315,26 @@ const AppAppsAlertsRoute = AppAppsAlertsRouteImport.update({
 const AppAppsVisitRoute = AppAppsVisitRouteImport.update({
   id: '/app/apps/visit',
   path: '/app/apps/visit',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const AppBotsIndexRoute = AppBotsIndexRouteImport.update({
+  id: '/app/bots/',
+  path: '/app/bots/',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const AppBotsInboxRoute = AppBotsInboxRouteImport.update({
+  id: '/app/bots/inbox',
+  path: '/app/bots/inbox',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const AppBotsNewRoute = AppBotsNewRouteImport.update({
+  id: '/app/bots/new',
+  path: '/app/bots/new',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const AppBotsSettingsRoute = AppBotsSettingsRouteImport.update({
+  id: '/app/bots/settings',
+  path: '/app/bots/settings',
   getParentRoute: () => rootRouteImport,
 } as any)
 const AppCodeIndexRoute = AppCodeIndexRouteImport.update({
@@ -544,10 +571,27 @@ const OwnerRepoTreeRevSplatRoute = OwnerRepoTreeRevSplatRouteImport.update({
   path: '/tree/$rev/$',
   getParentRoute: () => OwnerRepoRouteRoute,
 } as any)
+const AppBotsOwnerHandleIndexRoute = AppBotsOwnerHandleIndexRouteImport.update({
+  id: '/app/bots/$owner/$handle/',
+  path: '/app/bots/$owner/$handle/',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const AppQueuesQueuesVhostNameRoute =
   AppQueuesQueuesVhostNameRouteImport.update({
     id: '/app/queues/queues/$vhost/$name',
     path: '/app/queues/queues/$vhost/$name',
+    getParentRoute: () => rootRouteImport,
+  } as any)
+const AppBotsOwnerHandleGoalsWorkRoute =
+  AppBotsOwnerHandleGoalsWorkRouteImport.update({
+    id: '/app/bots/$owner/$handle/goals/$work',
+    path: '/app/bots/$owner/$handle/goals/$work',
+    getParentRoute: () => rootRouteImport,
+  } as any)
+const AppBotsOwnerHandleSessionsIdRoute =
+  AppBotsOwnerHandleSessionsIdRouteImport.update({
+    id: '/app/bots/$owner/$handle/sessions/$id',
+    path: '/app/bots/$owner/$handle/sessions/$id',
     getParentRoute: () => rootRouteImport,
   } as any)
 
@@ -589,6 +633,9 @@ export interface FileRoutesByFullPath {
   '/app/apps/$id': typeof AppAppsIdRoute
   '/app/apps/alerts': typeof AppAppsAlertsRoute
   '/app/apps/visit': typeof AppAppsVisitRoute
+  '/app/bots/inbox': typeof AppBotsInboxRoute
+  '/app/bots/new': typeof AppBotsNewRoute
+  '/app/bots/settings': typeof AppBotsSettingsRoute
   '/app/nosql/$id': typeof AppNosqlIdRoute
   '/app/orgs/new': typeof AppOrgsNewRoute
   '/app/previews/note': typeof AppPreviewsNoteRoute
@@ -611,6 +658,7 @@ export interface FileRoutesByFullPath {
   '/app/access/': typeof AppAccessIndexRoute
   '/app/agents/': typeof AppAgentsIndexRoute
   '/app/apps/': typeof AppAppsIndexRoute
+  '/app/bots/': typeof AppBotsIndexRoute
   '/app/code/': typeof AppCodeIndexRoute
   '/app/nosql/': typeof AppNosqlIndexRoute
   '/app/queues/': typeof AppQueuesIndexRoute
@@ -641,6 +689,9 @@ export interface FileRoutesByFullPath {
   '/$owner/$repo/blob/$rev/$': typeof OwnerRepoBlobRevSplatRoute
   '/$owner/$repo/tree/$rev/$': typeof OwnerRepoTreeRevSplatRoute
   '/app/queues/queues/$vhost/$name': typeof AppQueuesQueuesVhostNameRoute
+  '/app/bots/$owner/$handle/': typeof AppBotsOwnerHandleIndexRoute
+  '/app/bots/$owner/$handle/goals/$work': typeof AppBotsOwnerHandleGoalsWorkRoute
+  '/app/bots/$owner/$handle/sessions/$id': typeof AppBotsOwnerHandleSessionsIdRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
@@ -679,6 +730,9 @@ export interface FileRoutesByTo {
   '/app/apps/$id': typeof AppAppsIdRoute
   '/app/apps/alerts': typeof AppAppsAlertsRoute
   '/app/apps/visit': typeof AppAppsVisitRoute
+  '/app/bots/inbox': typeof AppBotsInboxRoute
+  '/app/bots/new': typeof AppBotsNewRoute
+  '/app/bots/settings': typeof AppBotsSettingsRoute
   '/app/nosql/$id': typeof AppNosqlIdRoute
   '/app/orgs/new': typeof AppOrgsNewRoute
   '/app/previews/note': typeof AppPreviewsNoteRoute
@@ -701,6 +755,7 @@ export interface FileRoutesByTo {
   '/app/access': typeof AppAccessIndexRoute
   '/app/agents': typeof AppAgentsIndexRoute
   '/app/apps': typeof AppAppsIndexRoute
+  '/app/bots': typeof AppBotsIndexRoute
   '/app/code': typeof AppCodeIndexRoute
   '/app/nosql': typeof AppNosqlIndexRoute
   '/app/queues': typeof AppQueuesIndexRoute
@@ -731,6 +786,9 @@ export interface FileRoutesByTo {
   '/$owner/$repo/blob/$rev/$': typeof OwnerRepoBlobRevSplatRoute
   '/$owner/$repo/tree/$rev/$': typeof OwnerRepoTreeRevSplatRoute
   '/app/queues/queues/$vhost/$name': typeof AppQueuesQueuesVhostNameRoute
+  '/app/bots/$owner/$handle': typeof AppBotsOwnerHandleIndexRoute
+  '/app/bots/$owner/$handle/goals/$work': typeof AppBotsOwnerHandleGoalsWorkRoute
+  '/app/bots/$owner/$handle/sessions/$id': typeof AppBotsOwnerHandleSessionsIdRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
@@ -771,6 +829,9 @@ export interface FileRoutesById {
   '/app/apps/$id': typeof AppAppsIdRoute
   '/app/apps/alerts': typeof AppAppsAlertsRoute
   '/app/apps/visit': typeof AppAppsVisitRoute
+  '/app/bots/inbox': typeof AppBotsInboxRoute
+  '/app/bots/new': typeof AppBotsNewRoute
+  '/app/bots/settings': typeof AppBotsSettingsRoute
   '/app/nosql/$id': typeof AppNosqlIdRoute
   '/app/orgs/new': typeof AppOrgsNewRoute
   '/app/previews/note': typeof AppPreviewsNoteRoute
@@ -793,6 +854,7 @@ export interface FileRoutesById {
   '/app/access/': typeof AppAccessIndexRoute
   '/app/agents/': typeof AppAgentsIndexRoute
   '/app/apps/': typeof AppAppsIndexRoute
+  '/app/bots/': typeof AppBotsIndexRoute
   '/app/code/': typeof AppCodeIndexRoute
   '/app/nosql/': typeof AppNosqlIndexRoute
   '/app/queues/': typeof AppQueuesIndexRoute
@@ -823,6 +885,9 @@ export interface FileRoutesById {
   '/$owner/$repo/blob/$rev/$': typeof OwnerRepoBlobRevSplatRoute
   '/$owner/$repo/tree/$rev/$': typeof OwnerRepoTreeRevSplatRoute
   '/app/queues/queues/$vhost/$name': typeof AppQueuesQueuesVhostNameRoute
+  '/app/bots/$owner/$handle/': typeof AppBotsOwnerHandleIndexRoute
+  '/app/bots/$owner/$handle/goals/$work': typeof AppBotsOwnerHandleGoalsWorkRoute
+  '/app/bots/$owner/$handle/sessions/$id': typeof AppBotsOwnerHandleSessionsIdRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
@@ -864,6 +929,9 @@ export interface FileRouteTypes {
     | '/app/apps/$id'
     | '/app/apps/alerts'
     | '/app/apps/visit'
+    | '/app/bots/inbox'
+    | '/app/bots/new'
+    | '/app/bots/settings'
     | '/app/nosql/$id'
     | '/app/orgs/new'
     | '/app/previews/note'
@@ -886,6 +954,7 @@ export interface FileRouteTypes {
     | '/app/access/'
     | '/app/agents/'
     | '/app/apps/'
+    | '/app/bots/'
     | '/app/code/'
     | '/app/nosql/'
     | '/app/queues/'
@@ -916,6 +985,9 @@ export interface FileRouteTypes {
     | '/$owner/$repo/blob/$rev/$'
     | '/$owner/$repo/tree/$rev/$'
     | '/app/queues/queues/$vhost/$name'
+    | '/app/bots/$owner/$handle/'
+    | '/app/bots/$owner/$handle/goals/$work'
+    | '/app/bots/$owner/$handle/sessions/$id'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/'
@@ -954,6 +1026,9 @@ export interface FileRouteTypes {
     | '/app/apps/$id'
     | '/app/apps/alerts'
     | '/app/apps/visit'
+    | '/app/bots/inbox'
+    | '/app/bots/new'
+    | '/app/bots/settings'
     | '/app/nosql/$id'
     | '/app/orgs/new'
     | '/app/previews/note'
@@ -976,6 +1051,7 @@ export interface FileRouteTypes {
     | '/app/access'
     | '/app/agents'
     | '/app/apps'
+    | '/app/bots'
     | '/app/code'
     | '/app/nosql'
     | '/app/queues'
@@ -1006,6 +1082,9 @@ export interface FileRouteTypes {
     | '/$owner/$repo/blob/$rev/$'
     | '/$owner/$repo/tree/$rev/$'
     | '/app/queues/queues/$vhost/$name'
+    | '/app/bots/$owner/$handle'
+    | '/app/bots/$owner/$handle/goals/$work'
+    | '/app/bots/$owner/$handle/sessions/$id'
   id:
     | '__root__'
     | '/'
@@ -1045,6 +1124,9 @@ export interface FileRouteTypes {
     | '/app/apps/$id'
     | '/app/apps/alerts'
     | '/app/apps/visit'
+    | '/app/bots/inbox'
+    | '/app/bots/new'
+    | '/app/bots/settings'
     | '/app/nosql/$id'
     | '/app/orgs/new'
     | '/app/previews/note'
@@ -1067,6 +1149,7 @@ export interface FileRouteTypes {
     | '/app/access/'
     | '/app/agents/'
     | '/app/apps/'
+    | '/app/bots/'
     | '/app/code/'
     | '/app/nosql/'
     | '/app/queues/'
@@ -1097,6 +1180,9 @@ export interface FileRouteTypes {
     | '/$owner/$repo/blob/$rev/$'
     | '/$owner/$repo/tree/$rev/$'
     | '/app/queues/queues/$vhost/$name'
+    | '/app/bots/$owner/$handle/'
+    | '/app/bots/$owner/$handle/goals/$work'
+    | '/app/bots/$owner/$handle/sessions/$id'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
@@ -1132,6 +1218,9 @@ export interface RootRouteChildren {
   AppAppsIdRoute: typeof AppAppsIdRoute
   AppAppsAlertsRoute: typeof AppAppsAlertsRoute
   AppAppsVisitRoute: typeof AppAppsVisitRoute
+  AppBotsInboxRoute: typeof AppBotsInboxRoute
+  AppBotsNewRoute: typeof AppBotsNewRoute
+  AppBotsSettingsRoute: typeof AppBotsSettingsRoute
   AppNosqlIdRoute: typeof AppNosqlIdRoute
   AppOrgsNewRoute: typeof AppOrgsNewRoute
   AppPreviewsNoteRoute: typeof AppPreviewsNoteRoute
@@ -1153,6 +1242,7 @@ export interface RootRouteChildren {
   AppAccessIndexRoute: typeof AppAccessIndexRoute
   AppAgentsIndexRoute: typeof AppAgentsIndexRoute
   AppAppsIndexRoute: typeof AppAppsIndexRoute
+  AppBotsIndexRoute: typeof AppBotsIndexRoute
   AppCodeIndexRoute: typeof AppCodeIndexRoute
   AppNosqlIndexRoute: typeof AppNosqlIndexRoute
   AppQueuesIndexRoute: typeof AppQueuesIndexRoute
@@ -1170,6 +1260,9 @@ export interface RootRouteChildren {
   AgentsSIdIndexRoute: typeof AgentsSIdIndexRoute
   AppQueuesQueuesIndexRoute: typeof AppQueuesQueuesIndexRoute
   AppQueuesQueuesVhostNameRoute: typeof AppQueuesQueuesVhostNameRoute
+  AppBotsOwnerHandleIndexRoute: typeof AppBotsOwnerHandleIndexRoute
+  AppBotsOwnerHandleGoalsWorkRoute: typeof AppBotsOwnerHandleGoalsWorkRoute
+  AppBotsOwnerHandleSessionsIdRoute: typeof AppBotsOwnerHandleSessionsIdRoute
 }
 
 declare module '@tanstack/react-router' {
@@ -1466,6 +1559,34 @@ declare module '@tanstack/react-router' {
       path: '/app/apps/visit'
       fullPath: '/app/apps/visit'
       preLoaderRoute: typeof AppAppsVisitRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/app/bots/': {
+      id: '/app/bots/'
+      path: '/app/bots'
+      fullPath: '/app/bots/'
+      preLoaderRoute: typeof AppBotsIndexRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/app/bots/inbox': {
+      id: '/app/bots/inbox'
+      path: '/app/bots/inbox'
+      fullPath: '/app/bots/inbox'
+      preLoaderRoute: typeof AppBotsInboxRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/app/bots/new': {
+      id: '/app/bots/new'
+      path: '/app/bots/new'
+      fullPath: '/app/bots/new'
+      preLoaderRoute: typeof AppBotsNewRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/app/bots/settings': {
+      id: '/app/bots/settings'
+      path: '/app/bots/settings'
+      fullPath: '/app/bots/settings'
+      preLoaderRoute: typeof AppBotsSettingsRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/app/code/': {
@@ -1790,11 +1911,32 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof OwnerRepoTreeRevSplatRouteImport
       parentRoute: typeof OwnerRepoRouteRoute
     }
+    '/app/bots/$owner/$handle/': {
+      id: '/app/bots/$owner/$handle/'
+      path: '/app/bots/$owner/$handle'
+      fullPath: '/app/bots/$owner/$handle/'
+      preLoaderRoute: typeof AppBotsOwnerHandleIndexRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/app/queues/queues/$vhost/$name': {
       id: '/app/queues/queues/$vhost/$name'
       path: '/app/queues/queues/$vhost/$name'
       fullPath: '/app/queues/queues/$vhost/$name'
       preLoaderRoute: typeof AppQueuesQueuesVhostNameRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/app/bots/$owner/$handle/goals/$work': {
+      id: '/app/bots/$owner/$handle/goals/$work'
+      path: '/app/bots/$owner/$handle/goals/$work'
+      fullPath: '/app/bots/$owner/$handle/goals/$work'
+      preLoaderRoute: typeof AppBotsOwnerHandleGoalsWorkRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/app/bots/$owner/$handle/sessions/$id': {
+      id: '/app/bots/$owner/$handle/sessions/$id'
+      path: '/app/bots/$owner/$handle/sessions/$id'
+      fullPath: '/app/bots/$owner/$handle/sessions/$id'
+      preLoaderRoute: typeof AppBotsOwnerHandleSessionsIdRouteImport
       parentRoute: typeof rootRouteImport
     }
   }
@@ -1891,6 +2033,9 @@ const rootRouteChildren: RootRouteChildren = {
   AppAppsIdRoute: AppAppsIdRoute,
   AppAppsAlertsRoute: AppAppsAlertsRoute,
   AppAppsVisitRoute: AppAppsVisitRoute,
+  AppBotsInboxRoute: AppBotsInboxRoute,
+  AppBotsNewRoute: AppBotsNewRoute,
+  AppBotsSettingsRoute: AppBotsSettingsRoute,
   AppNosqlIdRoute: AppNosqlIdRoute,
   AppOrgsNewRoute: AppOrgsNewRoute,
   AppPreviewsNoteRoute: AppPreviewsNoteRoute,
@@ -1912,6 +2057,7 @@ const rootRouteChildren: RootRouteChildren = {
   AppAccessIndexRoute: AppAccessIndexRoute,
   AppAgentsIndexRoute: AppAgentsIndexRoute,
   AppAppsIndexRoute: AppAppsIndexRoute,
+  AppBotsIndexRoute: AppBotsIndexRoute,
   AppCodeIndexRoute: AppCodeIndexRoute,
   AppNosqlIndexRoute: AppNosqlIndexRoute,
   AppQueuesIndexRoute: AppQueuesIndexRoute,
@@ -1929,6 +2075,9 @@ const rootRouteChildren: RootRouteChildren = {
   AgentsSIdIndexRoute: AgentsSIdIndexRoute,
   AppQueuesQueuesIndexRoute: AppQueuesQueuesIndexRoute,
   AppQueuesQueuesVhostNameRoute: AppQueuesQueuesVhostNameRoute,
+  AppBotsOwnerHandleIndexRoute: AppBotsOwnerHandleIndexRoute,
+  AppBotsOwnerHandleGoalsWorkRoute: AppBotsOwnerHandleGoalsWorkRoute,
+  AppBotsOwnerHandleSessionsIdRoute: AppBotsOwnerHandleSessionsIdRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)

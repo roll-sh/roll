@@ -4,7 +4,7 @@ import { Collapse } from "@/components/agents/animated-height";
 import { Markdown } from "@/components/code/markdown";
 import { Link } from "@/components/link";
 import { botHref, newKey, viewerBots, type BotRequest, type Comment, type SessionView, type Turn } from "@/lib/bots-api";
-import { activeTurn, answersRequest, duration, foldLine, latestTurn, live, planProgress, stateWord, stepLine } from "@/lib/bot-state";
+import { activeTurn, answersRequest, duration, foldLine, latestTurn, live, planOf, planProgress, stateWord, stepLine, stepsOf } from "@/lib/bot-state";
 import { ago } from "@/lib/time";
 import { BotAvatar } from "./bot-avatar";
 import { BotChip } from "./bot-chip";
@@ -23,7 +23,7 @@ const SHOWN_STEPS = 3;
 
 /** What the collapsed line says the bot is doing now. */
 function nowLine(s: SessionView, turn: Turn | null): { text: string; busy: boolean } {
-  const step = s.live?.steps.at(-1);
+  const step = s.live?.step ?? stepsOf(s, turn?.id).at(-1);
   const open = s.requests.find((r) => r.state === "open");
   switch (s.display) {
     case "working":
@@ -41,7 +41,7 @@ function nowLine(s: SessionView, turn: Turn | null): { text: string; busy: boole
     case "failed":
       return { text: turn?.reason_text ?? "It didn't finish", busy: false };
     case "done":
-      return { text: turn ? foldLine(turn, s.live && s.live.turn === turn.id ? s.live.steps.length : 0) : "Done", busy: false };
+      return { text: turn ? foldLine(turn, stepsOf(s, turn.id).length) : "Done", busy: false };
   }
 }
 
@@ -88,7 +88,8 @@ export function TrackingComment({
   }
 
   const line = nowLine(s, turn);
-  const progress = s.live?.plan.length ? planProgress(s.live.plan) : null;
+  const plan = planOf(s);
+  const progress = plan.length ? planProgress(plan) : null;
   const request = s.requests.find((r) => r.state === "open") ?? null;
   const from = turn?.started_at ?? turn?.created_at ?? s.created_at;
   return (
@@ -136,7 +137,7 @@ export function TrackingComment({
               About @{handle}
             </Link>
           </div>
-          {s.live && s.live.plan.length > 0 && <PlanList plan={s.live.plan} />}
+          {going && plan.length > 0 && <PlanList plan={plan} />}
           <Turns session={s} going={going} />
           {viewer.writer && s.open && <SmallComposer session={s} going={going} onChanged={onChanged} />}
         </div>
@@ -165,7 +166,7 @@ function Head({ owner, handle, state, sub }: { owner: string; handle: string; st
 function Turns({ session: s, going }: { session: SessionView; going: boolean }) {
   const turns = [...s.turns].sort((a, b) => a.seq - b.seq);
   const last = turns.at(-1)!;
-  const steps = s.live && (!s.live.turn || s.live.turn === last.id) ? s.live.steps : [];
+  const steps = stepsOf(s, last.id);
   const [all, setAll] = useState(false);
   const [unfolded, setUnfolded] = useState(false);
   // A turn that ends while watched folds; opening it again is the person's.
@@ -311,7 +312,7 @@ function RequestCard({ request: r, owner, handle, viewer, now, onChanged }: { re
             disabled={busy !== null}
             onClick={() => answer(o.id)}
             className={`inline-flex h-7 items-center rounded-lg px-2.5 text-[12.5px] font-medium transition outline-none focus-visible:ring-2 focus-visible:ring-accent/70 disabled:opacity-50 ${
-              o.primary ? "bg-accent text-bg hover:opacity-90" : "border border-line text-fg/85 hover:border-line-2 hover:text-fg"
+              o.primary ? "bg-fg text-bg hover:opacity-90" : "border border-line text-fg/85 hover:border-line-2 hover:text-fg"
             }`}
           >
             {busy === o.id ? <Busy on>{o.label}…</Busy> : o.label}

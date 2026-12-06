@@ -5,7 +5,7 @@
  * `display` and what the page shows between two reads can't disagree.
  */
 
-import type { BotRequest, DecidedBy, DisplayState, Home, LiveSession, LiveStep, SessionView, StepKind, Turn, TurnCredential } from "./bots-api";
+import type { ActivityKind, BotRequest, DecidedBy, DisplayState, Home, LiveStep, PlanItem, SessionLive, SessionView, StepKind, Turn, TurnCredential, WorkLog } from "./bots-api";
 
 // ── the six states ──
 
@@ -53,18 +53,31 @@ export function latestTurn(turns: readonly Turn[]): Turn | null {
  * the thread's own request (the mirror's) is Needs you too. A queued or stopping turn is still
  * going: it reads as Thinking.
  */
-export function displayState(s: { turns: readonly Turn[]; requests: readonly BotRequest[]; live?: LiveSession | null }): DisplayState {
+export function displayState(s: { turns: readonly Turn[]; requests: readonly BotRequest[]; live?: SessionLive | null; log?: WorkLog | null }): DisplayState {
   if (s.requests.some((r) => r.state === "open")) return "needs_you";
   const active = activeTurn(s.turns);
   if (active) {
     if (active.state === "held") return "blocked";
     if (active.state === "waiting") return "needs_you";
-    const last = s.live && (!s.live.turn || s.live.turn === active.id) ? s.live.steps.at(-1) : undefined;
+    const last = s.live ? s.live.step : s.log?.turn === active.id ? s.log.steps.at(-1) : undefined;
     if (active.state === "running" && last?.status === "running") return "working";
     return "thinking";
   }
   const latest = latestTurn(s.turns);
   return latest && (latest.state === "failed" || latest.state === "refused") ? "failed" : "done";
+}
+
+/**
+ * A turn's steps, oldest first: its work log (proposed `Session.log`) when that's this turn's, else
+ * the live step `Session.live` carries while it runs. `turn` absent: the latest turn's.
+ */
+export function stepsOf(s: { live?: SessionLive | null; log?: WorkLog | null }, turn?: string | null): LiveStep[] {
+  if (s.log && (!turn || s.log.turn === turn)) return s.log.steps;
+  return s.live?.step ? [s.live.step] : [];
+}
+/** The plan as the agent last wrote it: the live turn's, else the work log's. */
+export function planOf(s: { live?: SessionLive | null; log?: WorkLog | null }): PlanItem[] {
+  return s.live?.plan.length ? s.live.plan : (s.log?.plan ?? []);
 }
 
 /** What the state's word should say for this turn, where the word alone is too little. */
@@ -80,6 +93,15 @@ export function stateWord(display: DisplayState, turn: Turn | null): string {
 const PROVIDERS: Record<string, string> = { claude: "Claude", codex: "ChatGPT", gemini: "Gemini" };
 /** A provider as its plan is called: Claude, ChatGPT. */
 export const providerName = (p: string) => PROVIDERS[p] ?? (p ? p[0].toUpperCase() + p.slice(1) : "");
+
+/** A model as people say it: `claude-opus-5-5` → "Opus 5.5"; anything else as it is. */
+export function modelName(id: string | null, provider: string): string {
+  if (!id) return `${providerName(provider)}'s default`;
+  const m = /^claude-([a-z]+)-(\d+)-(\d+)$/.exec(id);
+  if (m) return `${m[1][0].toUpperCase()}${m[1].slice(1)} ${m[2]}.${m[3]}`;
+  const g = /^gpt-(.+)$/.exec(id);
+  return g ? `GPT-${g[1]}` : id;
+}
 
 /** Where a turn ran: "@ana's Mac", "its own sandbox". */
 export function homeText(home: Home | null): string | null {
@@ -175,7 +197,7 @@ export function stepLine(s: Pick<LiveStep, "kind" | "arg" | "count" | "result" |
 }
 
 /** The plan's progress: how many items are done, of how many, and the one in progress. */
-export function planProgress(plan: LiveSession["plan"]): { done: number; total: number; current: number | null } {
+export function planProgress(plan: PlanItem[]): { done: number; total: number; current: number | null } {
   const counted = plan.filter((p) => p.status !== "cancelled");
   const current = plan.findIndex((p) => p.status === "in_progress");
   return { done: counted.filter((p) => p.status === "completed").length, total: counted.length, current: current < 0 ? null : current };
@@ -265,13 +287,9 @@ export function mentions(body: string): string[] {
 
 // ── a bot's profile ──
 
-/** What an activity row counts as in the calendar: a pull request it opened, a review, a landing. */
-export function activityKind(verb: string): "changes" | "reviews" | "landings" | null {
-  const v = verb.trim().toLowerCase();
-  if (v.startsWith("opened")) return "changes";
-  if (v.startsWith("reviewed")) return "reviews";
-  if (/^(landed|fixed|pushed|merged)\b/.test(v)) return "landings";
-  return null;
+/** What an activity row counts as in the calendar, by its `kind`: a pull request it opened, a review, a landing (a comment counts as none). */
+export function activityKind(kind: ActivityKind): "changes" | "reviews" | "landings" | null {
+  return kind === "change" ? "changes" : kind === "review" ? "reviews" : kind === "landed" ? "landings" : null;
 }
 
 /**
@@ -279,12 +297,12 @@ export function activityKind(verb: string): "changes" | "reviews" | "landings" |
  * the pull requests the bot opened, its reviews and its landings, in a person's calendar's shape
  * (a bot's landings are its own, so none count as "by an agent").
  */
-export function activityDays(activity: readonly { verb: string; at: number }[], now: number, days = 365): { day: number; landings: number; agents: number; changes: number; reviews: number }[] {
+export function activityDays(activity: readonly { kind: ActivityKind; at: number }[], now: number, days = 365): { day: number; landings: number; agents: number; changes: number; reviews: number }[] {
   const today = Math.floor(now / 86400);
   const first = today - days + 1;
   const out = Array.from({ length: days }, (_, i) => ({ day: first + i, landings: 0, agents: 0, changes: 0, reviews: 0 }));
   for (const a of activity) {
-    const kind = activityKind(a.verb);
+    const kind = activityKind(a.kind);
     const i = Math.floor(a.at / 86400) - first;
     if (kind && i >= 0 && i < out.length) out[i][kind] += 1;
   }
@@ -292,9 +310,9 @@ export function activityDays(activity: readonly { verb: string; at: number }[], 
 }
 
 /** The profile's numbers over the last `days` days: sessions, pull requests opened, reviews, landings. */
-export function activityStats(activity: readonly { session: string; verb: string; at: number }[], now: number, days = 30) {
+export function activityStats(activity: readonly { session: string; kind: ActivityKind; at: number }[], now: number, days = 30) {
   const since = now - days * 86400;
   const recent = activity.filter((a) => a.at >= since);
-  const count = (k: ReturnType<typeof activityKind>) => recent.filter((a) => activityKind(a.verb) === k).length;
+  const count = (k: ReturnType<typeof activityKind>) => recent.filter((a) => activityKind(a.kind) === k).length;
   return { sessions: new Set(recent.map((a) => a.session)).size, changes: count("changes"), reviews: count("reviews"), landings: count("landings") };
 }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { credential, liveOf, request, step, T0, turn } from "@/test/bots";
+import { credential, liveOf, logOf, request, step, T0, turn } from "@/test/bots";
 import { ackText, activityDays, activityStats, answersRequest, clock, decidedBy, displayState, duration, foldLine, mentions, runsOn, stepLine } from "./bot-state";
 
 describe("a session's display state (bots.md §2.3)", () => {
@@ -8,8 +8,8 @@ describe("a session's display state (bots.md §2.3)", () => {
     const cases: [string, Parameters<typeof displayState>[0], string][] = [
       ["an open request wins over a hold", { turns: [turn({ state: "held" })], requests: [request()] }, "needs_you"],
       ["a held turn", { turns: [turn({ state: "held" })], requests: [] }, "blocked"],
-      ["a tool call running", { turns: [running], requests: [], live: liveOf([step({ status: "running" })]) }, "working"],
-      ["between tools", { turns: [running], requests: [], live: liveOf([step({ status: "done" })]) }, "thinking"],
+      ["a tool call running", { turns: [running], requests: [], live: liveOf(step({ status: "running" })) }, "working"],
+      ["between tools", { turns: [running], requests: [], live: liveOf(step({ status: "done" })) }, "thinking"],
       ["nothing done yet", { turns: [turn({ state: "dispatching" })], requests: [] }, "thinking"],
       ["the thread's own request", { turns: [turn({ state: "waiting" })], requests: [] }, "needs_you"],
       ["the last turn failed", { turns: [turn({ state: "failed" })], requests: [] }, "failed"],
@@ -21,7 +21,7 @@ describe("a session's display state (bots.md §2.3)", () => {
   });
 
   it("reads steps of an older turn as no activity for the active one", () => {
-    const s = { turns: [turn({ id: "btn_2", seq: 2, state: "running" })], requests: [], live: liveOf([step({ status: "running" })], { turn: "btn_1" }) };
+    const s = { turns: [turn({ id: "btn_2", seq: 2, state: "running" })], requests: [], log: logOf([step({ status: "running" })], { turn: "btn_1" }) };
     expect(displayState(s)).toBe("thinking");
   });
 });
@@ -84,12 +84,12 @@ it("finds mentions outside code, quotes, links and email addresses", () => {
 it("counts a bot's profile from its activity: pull requests opened, reviews and landings, by day", () => {
   const now = 200 * 86400 + 3600;
   const rows = [
-    { session: "a", verb: "opened", at: now - 60 },
-    { session: "a", verb: "landed", at: now - 50 },
-    { session: "b", verb: "reviewed", at: now - 86400 },
-    { session: "c", verb: "fixed `test` on", at: now - 2 * 86400 },
-    { session: "d", verb: "answered", at: now - 3 * 86400 },
-    { session: "e", verb: "reviewed", at: now - 40 * 86400 },
+    { session: "a", kind: "change" as const, at: now - 60 },
+    { session: "a", kind: "landed" as const, at: now - 50 },
+    { session: "b", kind: "review" as const, at: now - 86400 },
+    { session: "c", kind: "landed" as const, at: now - 2 * 86400 },
+    { session: "d", kind: "comment" as const, at: now - 3 * 86400 },
+    { session: "e", kind: "review" as const, at: now - 40 * 86400 },
   ];
   expect(activityStats(rows, now)).toEqual({ sessions: 4, changes: 1, reviews: 1, landings: 2 });
   const days = activityDays(rows, now);

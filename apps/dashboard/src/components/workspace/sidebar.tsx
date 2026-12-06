@@ -1,8 +1,10 @@
-import { Bot, House, Plus, Search } from "lucide-react";
+import { Bot, BotMessageSquare, House, Plus, Search } from "lucide-react";
 import { useLocation } from "@tanstack/react-router";
 import type { ReactNode } from "react";
 import { Link } from "@/components/link";
 import { requestSignIn } from "@/lib/code-token";
+import { useInbox } from "@/lib/bots-inbox";
+import { useViewer } from "@/lib/viewer";
 import { hideAgents, showAgents, useAgentsSurface } from "@/lib/agents-surface";
 import { monthOf, projectMonth, usd } from "@/lib/workspace-resources";
 import type { WorkspaceProject } from "@/lib/workspace-api";
@@ -66,6 +68,7 @@ export function Sidebar({ onSearch }: { onSearch: () => void }) {
         Home
       </SideLink>
       <AgentsLink open={agentsOpen} />
+      <BotsLink active={!agentsOpen && pathname.startsWith("/app/bots")} />
 
       <Projects pathname={pathname} covered={agentsOpen} />
       <SidebarAgents />
@@ -194,6 +197,37 @@ function AgentsLink({ open }: { open: boolean }) {
       >
         <Plus className="size-3.5" />
       </button>
+    </div>
+  );
+}
+
+/**
+ * Bots' row in the nav (docs/code/bots.md §10.2.4): every bot the viewer can use, and how many
+ * questions and approvals wait on them (accent, and Needs you is where the count leads). Hidden
+ * where this roll serves no bots.
+ */
+function BotsLink({ active }: { active: boolean }) {
+  const viewer = useViewer();
+  const inbox = useInbox(viewer.status === "signed_in");
+  if (inbox.status === "absent") return null;
+  const waiting = inbox.items.length;
+  return (
+    <div className={`${navRow(active)} pr-1`}>
+      <Link href="/app/bots" onClick={() => hideAgents()} aria-current={active ? "page" : undefined} className="flex h-full min-w-0 flex-1 items-center gap-2">
+        <BotMessageSquare className="size-3.5" />
+        Bots
+      </Link>
+      {waiting > 0 && (
+        <Link
+          href="/app/bots/inbox"
+          onClick={() => hideAgents()}
+          aria-label={`${waiting} waiting for you`}
+          title={`${waiting} waiting for you`}
+          className="grid h-5 min-w-5 shrink-0 place-items-center rounded-md px-1 font-mono text-[10.5px] text-accent tabular-nums transition-colors hover:bg-fg/[0.06]"
+        >
+          {waiting}
+        </Link>
+      )}
     </div>
   );
 }

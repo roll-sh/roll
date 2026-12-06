@@ -9,6 +9,7 @@
 import { getToken, requestSignIn } from "./code-token";
 import { ApiError, codeCall } from "./code-call";
 import { ROLL_API } from "./roll-api";
+import type { WorkPerson } from "./bots-api";
 import { streamSse } from "./sse";
 
 // ── owners and names ──
@@ -1585,9 +1586,9 @@ export interface WorkItem {
   claimed_by: string | null;
   lease_until: number | null;
   /** The person who answers for it (roll bots, docs/code/bots.md §2.1); absent from an API without bots. */
-  assignee?: string | null;
-  /** The bot (`bot_…`) that does it, under the assignee; absent from an API without bots. */
-  delegate?: string | null;
+  assignee?: WorkPerson | null;
+  /** The bot that does it, under the assignee; absent from an API without bots. */
+  delegate?: WorkPerson | null;
   /** Change ids. */
   changes: string[];
   created_at: number;

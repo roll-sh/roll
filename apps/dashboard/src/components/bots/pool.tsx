@@ -1,0 +1,662 @@
+import { ArrowDown, ArrowUp, Check, ClipboardCopy, ExternalLink, GripVertical, LogIn, Server, Trash2, Box } from "lucide-react";
+import { useEffect, useRef, useState, type DragEvent, type KeyboardEvent } from "react";
+import { ProviderLogo } from "@/components/agents/provider-logo";
+import { confirmAction } from "@/components/confirm-dialog";
+import { Switch } from "@/components/ui";
+import { sealTo } from "@/lib/agents-seal";
+import { viewerBots, type BotOptions, type Pool, type PoolAccount, type PoolHealth, type PoolPatch, type PoolSignin } from "@/lib/bots-api";
+import { copyPlain } from "@/lib/clipboard";
+import { duration, providerName } from "@/lib/bot-state";
+import { ChoiceList, errorText, field, ghost, Section, sheet, solid, Tag } from "./app-ui";
+import { useNow } from "./clock";
+import { EndpointSelect } from "./credential-picker";
+
+/**
+ * An org's pool (docs/code/bots.md §6.3): made in a few steps by an admin; then its accounts
+ * (whose, healthy or limited or signed out, how much of each window is used, the order bots try
+ * them in, dragged or moved with the keyboard), how it routes and what happens when every account
+ * is limited. A member adds their own account by signing in, pastes back the address their
+ * browser lands on (sealed in the browser to the pool, never kept here), sets how much of it bots
+ * may use, and can take it out.
+ */
+
+/** §6.3's one line, where the pool is made and where an account is added: small and plain. */
+export const POOL_TERMS = "Pooled subscription sign-ins are outside the providers' terms (read 2026-12-06), and a provider can limit or close an account in the pool.";
+
+const HEALTH: Record<PoolHealth["state"], { word: string; tone: string; dot: string }> = {
+  ready: { word: "Ready", tone: "text-fg/85", dot: "bg-ok" },
+  limited: { word: "Limited", tone: "text-fg/85", dot: "bg-fg/50" },
+  capped: { word: "At its cap", tone: "text-muted", dot: "bg-fg/40" },
+  signed_out: { word: "Signed out", tone: "text-danger", dot: "bg-danger" },
+  off: { word: "Off", tone: "text-subtle", dot: "bg-subtle/60" },
+  unknown: { word: "Not checked yet", tone: "text-subtle", dot: "bg-subtle/60" },
+};
+
+function HealthWord({ account: a, now }: { account: PoolAccount; now: number }) {
+  const state = a.enabled ? a.health.state : "off";
+  const h = HEALTH[state];
+  const reset = a.health.windows.filter((w) => w.used_percent >= 100 && w.resets_at).sort((x, y) => (x.resets_at ?? 0) - (y.resets_at ?? 0))[0];
+  return (
+    <span className={`inline-flex items-center gap-1.5 text-[12px] ${h.tone}`}>
+      <span aria-hidden className={`size-1.5 rounded-full ${h.dot}`} />
+      {h.word}
+      {state === "limited" && reset?.resets_at ? <span className="text-subtle">· frees in {duration(Math.max(0, reset.resets_at - now))}</span> : null}
+      {state === "capped" ? <span className="text-subtle">· {a.cap_percent}% used</span> : null}
+    </span>
+  );
+}
+
+function Windows({ account: a }: { account: PoolAccount }) {
+  if (!a.health.windows.length) return null;
+  return (
+    <span className="flex items-center gap-3">
+      {a.health.windows.map((w) => {
+        const capped = w.used_percent >= a.cap_percent;
+        return (
+          <span key={w.id} className="flex items-center gap-1.5 text-[11.5px] text-subtle" title={`${w.id === "5h" ? "The 5-hour window" : "The week"}: ${w.used_percent}% used`}>
+            <span className="font-mono">{w.id}</span>
+            <span className="relative h-[3px] w-14 overflow-hidden rounded-full bg-line">
+              <span className={`absolute inset-y-0 left-0 rounded-full transition-[width] duration-500 ease-out ${w.used_percent >= 100 ? "bg-fg/70" : capped ? "bg-fg/55" : "bg-fg/35"}`} style={{ width: `${Math.min(100, w.used_percent)}%` }} />
+              {a.cap_percent < 100 && <span aria-hidden className="absolute inset-y-0 w-px bg-fg/70" style={{ left: `${a.cap_percent}%` }} />}
+            </span>
+            <span className="w-8 font-mono tabular-nums">{w.used_percent}%</span>
+          </span>
+        );
+      })}
+    </span>
+  );
+}
+
+// ── making one ──
+
+export function CreatePool({ org, options, onMade }: { org: string; options: BotOptions | null; onMade: (p: Pool) => void }) {
+  const machines = (options?.homes ?? []).filter((h) => h.home.kind === "machine" && h.online);
+  const [host, setHost] = useState<string>("sandbox");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  return (
+    <div className={`${sheet} overflow-hidden`}>
+      <div className="border-b border-line px-5 py-4">
+        <p className="text-[14px] font-semibold tracking-[-0.02em]">Make a pool</p>
+        <p className="mt-1 max-w-[62ch] text-[12.5px] leading-relaxed text-muted">
+          A pool is a proxy roll runs for {org}: members sign their own Claude or ChatGPT accounts in to it, and bots set to the pool run on them, one after another as each fills up. roll never sees the sign-ins.
+        </p>
+      </div>
+      <ol className="divide-y divide-line">
+        <li className="px-5 py-4">
+          <p className="mb-2.5 text-[12.5px] font-medium">
+            <span className="mr-2 font-mono text-subtle">1</span>Where it runs
+          </p>
+          <ChoiceList
+            name="pool-host"
+            label="Where the pool runs"
+            value={host}
+            onChange={setHost}
+            options={[
+              { value: "sandbox", label: "A roll sandbox", badge: <Tag>Recommended</Tag>, means: "Always on, small, and only the pool runs in it. It costs nothing while no bot is running." },
+              ...machines.map((m) => ({ value: m.home.kind === "machine" ? m.home.id : "", label: m.label, means: "Runs on that computer. The pool is offline whenever it is." })),
+            ]}
+          />
+        </li>
+        <li className="px-5 py-4">
+          <p className="mb-1 text-[12.5px] font-medium">
+            <span className="mr-2 font-mono text-subtle">2</span>Members add their accounts
+          </p>
+          <p className="text-[12.5px] leading-relaxed text-muted">Each member adds their own from Settings → Bots → Pool, and decides how much of it bots may use. You set the order bots try them in.</p>
+        </li>
+      </ol>
+      <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line px-5 py-3">
+        <p className="max-w-[60ch] text-[12px] leading-snug text-subtle">{POOL_TERMS}</p>
+        <span className="flex items-center gap-3">
+          {error && <span className="text-[12px] text-danger">{error}</span>}
+          <button
+            type="button"
+            disabled={busy}
+            onClick={async () => {
+              setBusy(true);
+              setError(null);
+              try {
+                onMade(await viewerBots.createPool(org, { host: host === "sandbox" ? { kind: "sandbox" } : { kind: "machine", id: host } }));
+              } catch (e) {
+                setError(errorText(e));
+                setBusy(false);
+              }
+            }}
+            className={solid}
+          >
+            {busy ? <span className="shimmer">Making…</span> : "Make the pool"}
+          </button>
+        </span>
+      </div>
+    </div>
+  );
+}
+
+// ── the pool ──
+
+export function PoolView({ org, label = org, pool: initial, admin, viewer, options, onGone }: { org: string; label?: string; pool: Pool; admin: boolean; viewer: string | null; options: BotOptions | null; onGone: () => void }) {
+  const [pool, setPool] = useState(initial);
+  useEffect(() => setPool(initial), [initial]);
+  const now = useNow(true, Math.floor(Date.now() / 1000));
+  // A pool being made, or a sign-in about to land: read it again shortly.
+  useEffect(() => {
+    if (pool.state !== "creating") return;
+    const t = window.setInterval(() => void viewerBots.pool(org).then((p) => p && setPool(p)), 1500);
+    return () => window.clearInterval(t);
+  }, [pool.state, org]);
+  const reload = () => void viewerBots.pool(org).then((p) => (p ? setPool(p) : onGone()));
+  const mine = pool.accounts.filter((a) => a.member === viewer);
+  const healthy = pool.accounts.filter((a) => a.enabled && a.health.state === "ready").length;
+  return (
+    <div className="space-y-10">
+      <div className={`${sheet} flex flex-wrap items-center gap-x-6 gap-y-3 px-5 py-4`}>
+        <span className="flex items-center gap-2.5">
+          <span className="grid size-8 place-items-center rounded-lg border border-line-2 text-muted">{pool.host.kind === "sandbox" ? <Box className="size-4" /> : <Server className="size-4" />}</span>
+          <span>
+            <span className="block text-[13.5px] font-medium">{pool.state === "creating" ? <span className="shimmer">Starting the pool…</span> : pool.state === "unreachable" ? "The pool isn't reachable" : pool.state === "removing" ? "Removing the pool…" : `${label}'s pool`}</span>
+            <span className="block text-[12px] text-muted">
+              On {pool.host.label} · {pool.proxy_version}
+            </span>
+          </span>
+        </span>
+        <Stat label="Accounts" value={admin ? `${healthy} of ${pool.accounts.length} ready` : `${mine.length} yours`} />
+        <Stat label="Running now" value={`${pool.live} of ${pool.live_limit}`} />
+        <Stat label="Order" value={pool.strategy === "fill_first" ? "Fill one, then the next" : pool.strategy === "round_robin" ? "Take turns" : "By weight"} />
+      </div>
+
+      {admin ? (
+        <Section title="Accounts" lead="Bots try them from the top. Drag a row, or focus it and press Alt with an arrow, to change the order.">
+          <AccountOrder org={org} pool={pool} now={now} viewer={viewer} onChanged={setPool} onReload={reload} />
+        </Section>
+      ) : (
+        <Section title="Your accounts in the pool" lead="Only you and the org's admins see them. Bots use them up to the cap you set.">
+          {mine.length ? (
+            <ul className={`${sheet} divide-y divide-line overflow-hidden`}>
+              {mine.map((a) => (
+                <MyAccount key={a.id} org={org} account={a} now={now} onChanged={reload} />
+              ))}
+            </ul>
+          ) : (
+            <p className="text-[13px] text-muted">None yet.</p>
+          )}
+        </Section>
+      )}
+
+      {admin && mine.length > 0 && (
+        <Section title="Your own" lead="How much of your own accounts bots may use.">
+          <ul className={`${sheet} divide-y divide-line overflow-hidden`}>
+            {mine.map((a) => (
+              <MyAccount key={a.id} org={org} account={a} now={now} onChanged={reload} />
+            ))}
+          </ul>
+        </Section>
+      )}
+
+      {(pool.join_policy === "own_choice" || admin) && (
+        <Section title="Add your account" lead={pool.join_policy === "org_accounts" ? "This pool takes the org's own accounts; admins add them." : "Sign in with your own Claude or ChatGPT account. It stays yours: you can cap it or take it out at any time."}>
+          <AddAccount org={org} pool={pool} onAdded={reload} />
+        </Section>
+      )}
+
+      {admin && (
+        <Section title="How it routes" lead="What bots set to the pool do when an account fills up, and when every account has.">
+          <PoolSettings org={org} pool={pool} options={options} onSaved={setPool} />
+        </Section>
+      )}
+
+      {admin && (
+        <Section title="Remove the pool" lead="The pool deletes every sign-in in it. Bots set to the pool stop until you choose something else for them.">
+          <button
+            type="button"
+            onClick={async () => {
+              if (!(await confirmAction(`Remove ${label}'s pool? Every sign-in in it is deleted.`, { action: "Remove", danger: true }))) return;
+              await viewerBots.removePool(org).then(onGone, () => null);
+            }}
+            className="inline-flex h-7 items-center rounded-lg border border-danger/40 px-2.5 text-[12.5px] text-danger transition-colors duration-150 hover:bg-danger/[0.08]"
+          >
+            Remove the pool
+          </button>
+        </Section>
+      )}
+    </div>
+  );
+}
+
+function Stat({ label, value }: { label: string; value: string }) {
+  return (
+    <span className="min-w-0">
+      <span className="block text-[11.5px] text-subtle">{label}</span>
+      <span className="block text-[13px]">{value}</span>
+    </span>
+  );
+}
+
+/** The accounts in the order bots try them: drag a row, or Alt+↑/↓ on a focused one (or its buttons). */
+function AccountOrder({ org, pool, now, viewer, onChanged, onReload }: { org: string; pool: Pool; now: number; viewer: string | null; onChanged: (p: Pool) => void; onReload: () => void }) {
+  const [order, setOrder] = useState(pool.accounts);
+  const [drag, setDrag] = useState<string | null>(null);
+  const [over, setOver] = useState<string | null>(null);
+  const [said, setSaid] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const rows = useRef(new Map<string, HTMLLIElement>());
+  useEffect(() => setOrder(pool.accounts), [pool.accounts]);
+  const move = async (id: string, to: number, focus = false) => {
+    const from = order.findIndex((a) => a.id === id);
+    if (from < 0 || to < 0 || to >= order.length || from === to) return;
+    const next = [...order];
+    const [a] = next.splice(from, 1);
+    next.splice(to, 0, a);
+    setOrder(next);
+    setSaid(`${a.label} moved to ${to + 1} of ${next.length}.`);
+    if (focus) requestAnimationFrame(() => rows.current.get(id)?.focus());
+    setError(null);
+    try {
+      await viewerBots.patchAccount(org, id, { priority: to + 1 });
+      onChanged({ ...pool, accounts: next.map((x, i) => ({ ...x, priority: i + 1 })) });
+    } catch (e) {
+      setOrder(order);
+      setError(errorText(e));
+    }
+  };
+  const onKey = (e: KeyboardEvent<HTMLLIElement>, id: string, i: number) => {
+    if (!e.altKey || (e.key !== "ArrowUp" && e.key !== "ArrowDown")) return;
+    e.preventDefault();
+    void move(id, e.key === "ArrowUp" ? i - 1 : i + 1, true);
+  };
+  const onDrop = (e: DragEvent, i: number) => {
+    e.preventDefault();
+    if (drag) void move(drag, i);
+    setDrag(null);
+    setOver(null);
+  };
+  if (!order.length) return <p className="text-[13px] text-muted">No accounts yet. Members add their own below.</p>;
+  return (
+    <div className="space-y-2">
+      <ol className={`${sheet} divide-y divide-line overflow-hidden`} aria-label="Accounts, in the order bots try them">
+        {order.map((a, i) => (
+          <li
+            key={a.id}
+            ref={(el) => {
+              if (el) rows.current.set(a.id, el);
+            }}
+            tabIndex={0}
+            draggable
+            onDragStart={(e) => {
+              setDrag(a.id);
+              e.dataTransfer.effectAllowed = "move";
+            }}
+            onDragOver={(e) => {
+              e.preventDefault();
+              setOver(a.id);
+            }}
+            onDragLeave={() => setOver((o) => (o === a.id ? null : o))}
+            onDragEnd={() => (setDrag(null), setOver(null))}
+            onDrop={(e) => onDrop(e, i)}
+            onKeyDown={(e) => onKey(e, a.id, i)}
+            aria-label={`${i + 1}. ${a.label}`}
+            className={`group relative flex flex-wrap items-center gap-x-3 gap-y-1.5 px-3 py-3 outline-none transition-[background-color,opacity] duration-150 focus-visible:bg-fg/[0.04] focus-visible:ring-2 focus-visible:ring-accent/60 focus-visible:ring-inset sm:flex-nowrap ${drag === a.id ? "opacity-40" : ""} ${over === a.id && drag !== a.id ? "bg-fg/[0.05]" : ""}`}
+          >
+            <GripVertical aria-hidden className="size-4 shrink-0 cursor-grab text-subtle/70 group-hover:text-subtle active:cursor-grabbing" />
+            <span className="w-4 shrink-0 font-mono text-[12px] text-subtle tabular-nums">{i + 1}</span>
+            <ProviderLogo provider={{ id: a.provider, name: providerName(a.provider) }} className="size-4 shrink-0" />
+            <span className="min-w-0 flex-1">
+              <span className="flex items-center gap-2">
+                <span className="truncate text-[13px] font-medium">{a.label}</span>
+                {a.member === viewer && <Tag>Yours</Tag>}
+                {!a.member && <Tag>The org&apos;s</Tag>}
+              </span>
+              <span className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-1">
+                <HealthWord account={a} now={now} />
+                <span className="text-[11.5px] text-subtle">{a.member ? `@${a.member}` : `added by @${a.added_by}`}{a.cap_percent < 100 ? ` · capped at ${a.cap_percent}%` : ""}{a.requests_today !== null ? ` · ${a.requests_today} today` : ""}</span>
+              </span>
+            </span>
+            <span className="order-last w-full pl-[52px] sm:order-none sm:w-auto sm:pl-0">
+              <Windows account={a} />
+            </span>
+            <span className="flex shrink-0 items-center gap-1">
+              <button type="button" aria-label={`Move ${a.label} up`} disabled={i === 0} onClick={() => void move(a.id, i - 1, true)} className="grid size-6 place-items-center rounded-md text-subtle hover:bg-fg/[0.06] hover:text-fg disabled:opacity-25">
+                <ArrowUp className="size-3.5" />
+              </button>
+              <button type="button" aria-label={`Move ${a.label} down`} disabled={i === order.length - 1} onClick={() => void move(a.id, i + 1, true)} className="grid size-6 place-items-center rounded-md text-subtle hover:bg-fg/[0.06] hover:text-fg disabled:opacity-25">
+                <ArrowDown className="size-3.5" />
+              </button>
+              <Switch
+                checked={a.enabled}
+                aria-label={`Bots use ${a.label}`}
+                onChange={(v) => {
+                  setOrder((o) => o.map((x) => (x.id === a.id ? { ...x, enabled: v } : x)));
+                  void viewerBots.patchAccount(org, a.id, { enabled: v }).catch((e) => setError(errorText(e)));
+                }}
+              />
+            </span>
+          </li>
+        ))}
+      </ol>
+      <p className="sr-only" aria-live="polite">
+        {said}
+      </p>
+      {error && <p className="text-[12px] text-danger">{error}</p>}
+      {order.some((a) => a.health.state === "signed_out") && (
+        <p className="text-[12.5px] text-muted">
+          A signed-out account is skipped until its member signs it in again.{" "}
+          <button type="button" onClick={onReload} className="text-fg/80 underline decoration-line-3 underline-offset-2 hover:decoration-fg/60">
+            Check again
+          </button>
+        </p>
+      )}
+    </div>
+  );
+}
+
+/** One of the member's own accounts: its cap, on and off, and taking it out. */
+function MyAccount({ org, account: a, now, onChanged }: { org: string; account: PoolAccount; now: number; onChanged: () => void }) {
+  const [cap, setCap] = useState(a.cap_percent);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => setCap(a.cap_percent), [a.cap_percent]);
+  const saveCap = (v: number) => void viewerBots.patchAccount(org, a.id, { cap_percent: v }).then(onChanged, (e) => setError(errorText(e)));
+  return (
+    <li className="space-y-3 px-4 py-3.5">
+      <div className="flex flex-wrap items-center gap-3">
+        <ProviderLogo provider={{ id: a.provider, name: providerName(a.provider) }} className="size-4 shrink-0" />
+        <span className="min-w-0 flex-1">
+          <span className="block truncate text-[13px] font-medium">{a.label}</span>
+          <HealthWord account={a} now={now} />
+        </span>
+        <Windows account={a} />
+        <Switch checked={a.enabled} aria-label={`Bots use ${a.label}`} onChange={(v) => void viewerBots.patchAccount(org, a.id, { enabled: v }).then(onChanged, (e) => setError(errorText(e)))} />
+      </div>
+      <div className="flex flex-wrap items-center gap-3 pl-7">
+        <label htmlFor={`cap-${a.id}`} className="text-[12.5px] text-muted">
+          Bots may use
+        </label>
+        <input
+          id={`cap-${a.id}`}
+          type="range"
+          min={10}
+          max={100}
+          step={10}
+          value={cap}
+          onChange={(e) => setCap(Number(e.target.value))}
+          onPointerUp={() => cap !== a.cap_percent && saveCap(cap)}
+          onKeyUp={() => cap !== a.cap_percent && saveCap(cap)}
+          className="w-40 accent-[var(--fg)]"
+        />
+        <span className="text-[12.5px]">
+          <span className="inline-block w-10 font-mono tabular-nums">{cap}%</span>
+          <span className="text-subtle">of each window. The rest stays yours.</span>
+        </span>
+        <button
+          type="button"
+          onClick={async () => {
+            if (!(await confirmAction(`Take ${a.label} out of the pool? Its sign-in is deleted from the pool.`, { action: "Take it out", danger: true }))) return;
+            await viewerBots.removeAccount(org, a.id).then(onChanged, (e) => setError(errorText(e)));
+          }}
+          className="ml-auto inline-flex h-7 items-center gap-1.5 rounded-lg px-2 text-[12.5px] text-muted transition-colors hover:bg-fg/[0.05] hover:text-danger"
+        >
+          <Trash2 className="size-3.5" />
+          Take it out
+        </button>
+      </div>
+      {error && <p className="pl-7 text-[12px] text-danger">{error}</p>}
+    </li>
+  );
+}
+
+/**
+ * Adding one's own account: pick the provider, open its sign-in page, then paste back the address
+ * the browser lands on (an error page, by design: the proxy's callback isn't reachable from the
+ * browser). The address holds a one-time code, so it's sealed here to the pool's own key before it
+ * goes anywhere, and the field is cleared the moment it's sent.
+ */
+export function AddAccount({ org, pool, onAdded }: { org: string; pool: Pick<Pool, "seal_key">; onAdded: () => void }) {
+  const [signin, setSignin] = useState<PoolSignin | null>(null);
+  const [phase, setPhase] = useState<"pick" | "starting" | "open" | "sending" | "waiting" | "done" | "failed">("pick");
+  const [error, setError] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
+  const field_ = useRef<HTMLInputElement>(null);
+  // Waiting for the pool to finish the sign-in.
+  useEffect(() => {
+    if (phase !== "waiting" || !signin) return;
+    const t = window.setInterval(async () => {
+      try {
+        const s = await viewerBots.signin(org, signin.id);
+        setSignin(s);
+        if (s.state === "ok") {
+          setPhase("done");
+          onAdded();
+        } else if (s.state === "error") {
+          setPhase("failed");
+          setError(s.error ?? "The provider didn't accept the sign-in.");
+        }
+      } catch (e) {
+        setPhase("failed");
+        setError(errorText(e));
+      }
+    }, 1000);
+    return () => window.clearInterval(t);
+  }, [phase, signin, org, onAdded]);
+  const start = async (provider: string) => {
+    setPhase("starting");
+    setError(null);
+    try {
+      setSignin(await viewerBots.startSignin(org, provider));
+      setPhase("open");
+    } catch (e) {
+      setPhase("failed");
+      setError(errorText(e));
+    }
+  };
+  const finish = async () => {
+    const el = field_.current;
+    const pasted = el?.value.trim() ?? "";
+    if (!signin || !pasted) return;
+    setPhase("sending");
+    setError(null);
+    try {
+      // Sealed here: the plain address never leaves this function, and the field is emptied now.
+      const sealed = await sealTo(pool.seal_key, `roll-pool-signin:${signin.id}`, pasted);
+      if (el) el.value = "";
+      setSignin(await viewerBots.finishSignin(org, signin.id, { sealed }));
+      setPhase("waiting");
+    } catch (e) {
+      if (el) el.value = "";
+      setPhase("open");
+      setError(errorText(e).includes("expired") ? "That sign-in expired (they last five minutes). Start again." : errorText(e));
+    }
+  };
+  const cancel = () => {
+    if (signin && phase !== "done") void viewerBots.cancelSignin(org, signin.id).catch(() => null);
+    setSignin(null);
+    setPhase("pick");
+    setError(null);
+  };
+  return (
+    <div className={`${sheet} overflow-hidden`}>
+      {phase === "pick" || phase === "starting" ? (
+        <div className="flex flex-wrap gap-2 px-4 py-4">
+          {[
+            { id: "claude", name: "Claude" },
+            { id: "codex", name: "ChatGPT" },
+          ].map((p) => (
+            <button key={p.id} type="button" disabled={phase === "starting"} onClick={() => void start(p.id)} className={`${ghost} h-9 px-3`}>
+              <ProviderLogo provider={p} className="size-4" />
+              Sign in with {p.name}
+            </button>
+          ))}
+        </div>
+      ) : phase === "done" ? (
+        <div className="bot-arrive flex items-center gap-3 px-4 py-4">
+          <span className="grid size-7 place-items-center rounded-full border border-line-2 text-ok">
+            <Check className="size-3.5" />
+          </span>
+          <span className="min-w-0 flex-1 text-[13px]">
+            <span className="font-medium">{signin?.account?.label ?? "Your account"} is in the pool.</span> <span className="text-muted">Bots may use up to {signin?.account?.cap_percent ?? 80}% of it; change that above.</span>
+          </span>
+          <button type="button" onClick={cancel} className={ghost}>
+            Add another
+          </button>
+        </div>
+      ) : (
+        <ol className="divide-y divide-line">
+          <li className="flex flex-wrap items-center gap-3 px-4 py-3.5">
+            <span className="font-mono text-[12px] text-subtle">1</span>
+            <span className="min-w-0 flex-1 text-[13px]">Open the sign-in page and sign in with your own {providerName(signin?.provider ?? "claude")} account.</span>
+            <a href={signin?.url} target="_blank" rel="noreferrer noopener" className={solid}>
+              <LogIn className="size-3.5" />
+              Open sign-in
+              <ExternalLink className="size-3.5 opacity-60" />
+            </a>
+            <button
+              type="button"
+              onClick={() => {
+                if (signin) void copyPlain(signin.url).then(() => (setCopied(true), window.setTimeout(() => setCopied(false), 1500)));
+              }}
+              className={ghost}
+              aria-label="Copy the sign-in link"
+            >
+              {copied ? <Check className="size-3.5" /> : <ClipboardCopy className="size-3.5" />}
+            </button>
+          </li>
+          <li className="space-y-2 px-4 py-3.5">
+            <p className="flex gap-3 text-[13px]">
+              <span className="font-mono text-[12px] text-subtle">2</span>
+              <span>Your browser will show an error page. Copy its whole address and paste it here.</span>
+            </p>
+            <form
+              className="flex gap-2 pl-6"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void finish();
+              }}
+            >
+              <input
+                ref={field_}
+                type="password"
+                autoComplete="off"
+                spellCheck={false}
+                aria-label="The address your browser landed on"
+                placeholder="http://localhost:54545/callback?code=…"
+                disabled={phase !== "open"}
+                className={`${field} min-w-0 flex-1 font-mono text-[12px]`}
+              />
+              <button type="submit" disabled={phase !== "open"} className={solid}>
+                {phase === "sending" ? <span className="shimmer">Sealing…</span> : phase === "waiting" ? <span className="shimmer">Signing in…</span> : "Add it"}
+              </button>
+            </form>
+            <p className="pl-6 text-[12px] text-subtle">Paste the address your browser landed on. roll seals it so only the pool can read it.</p>
+          </li>
+        </ol>
+      )}
+      <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line px-4 py-2.5">
+        <p className="max-w-[62ch] text-[12px] leading-snug text-subtle">{POOL_TERMS}</p>
+        {phase !== "pick" && phase !== "done" && (
+          <button type="button" onClick={cancel} className="text-[12px] text-muted hover:text-fg">
+            Cancel
+          </button>
+        )}
+      </div>
+      {error && <p className="border-t border-line px-4 py-2.5 text-[12px] text-danger">{error}</p>}
+    </div>
+  );
+}
+
+function PoolSettings({ org, pool, options, onSaved }: { org: string; pool: Pool; options: BotOptions | null; onSaved: (p: Pool) => void }) {
+  const keys = ["pool_for", "strategy", "when_limited", "fallback_endpoint", "join_policy", "max_live", "monthly_usd"] as const;
+  const [v, setV] = useState<PoolPatch>(() => Object.fromEntries(keys.map((k) => [k, pool[k]])));
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const dirty = keys.some((k) => v[k] !== pool[k]);
+  return (
+    <form
+      className="space-y-6"
+      onSubmit={async (e) => {
+        e.preventDefault();
+        setBusy(true);
+        setError(null);
+        try {
+          onSaved(await viewerBots.patchPool(org, v));
+        } catch (err) {
+          setError(errorText(err));
+        } finally {
+          setBusy(false);
+        }
+      }}
+    >
+      <div>
+        <p className="mb-2 text-[12.5px] font-medium">Which account a turn uses</p>
+        <ChoiceList
+          name="strategy"
+          label="Which account a turn uses"
+          value={v.strategy!}
+          onChange={(strategy) => setV({ ...v, strategy })}
+          options={[
+            { value: "fill_first", label: "Fill one, then the next", means: "Bots use the first account until it reaches its cap, then the second. Fewest accounts touched." },
+            { value: "round_robin", label: "Take turns", means: "Each turn goes to the next account in order. Use spreads evenly." },
+            { value: "weighted", label: "By weight", means: "Accounts with a higher weight take more of the turns." },
+          ]}
+        />
+      </div>
+      <div>
+        <p className="mb-2 text-[12.5px] font-medium">When every account is limited</p>
+        <ChoiceList
+          name="when-limited"
+          label="When every account is limited"
+          value={v.when_limited!}
+          onChange={(when_limited) => setV({ ...v, when_limited, fallback_endpoint: v.fallback_endpoint ?? options?.endpoints[0]?.id ?? null })}
+          options={[
+            { value: "hold", label: "Wait", means: "Turns wait and start when the first account frees up. Nothing costs money." },
+            { value: "fallback", label: "Use the org's key", means: "Turns run on a key until an account frees up. Keys cost money per turn.", more: <EndpointSelect value={v.fallback_endpoint ?? null} onChange={(id) => setV({ ...v, fallback_endpoint: id })} options={options} /> },
+          ]}
+        />
+      </div>
+      <div>
+        <p className="mb-2 text-[12.5px] font-medium">Whose accounts</p>
+        <ChoiceList
+          name="join"
+          label="Whose accounts"
+          value={v.join_policy!}
+          onChange={(join_policy) => setV({ ...v, join_policy })}
+          options={[
+            { value: "own_choice", label: "Members choose to add their own", means: "Each member decides whether to add theirs, and how much of it bots may use." },
+            { value: "org_accounts", label: "Only the org's own accounts", means: "Admins add accounts the org pays for. Members add none." },
+          ]}
+        />
+      </div>
+      <div>
+        <p className="mb-2 text-[12.5px] font-medium">Who can use it</p>
+        <ChoiceList
+          name="pool-for"
+          label="Who can use the pool"
+          value={v.pool_for!}
+          onChange={(pool_for) => setV({ ...v, pool_for })}
+          options={[
+            { value: "bots", label: "Bots only", means: "Only bots' turns run on the pool. Members use their own accounts for their own work." },
+            { value: "bots_and_members", label: "Bots and members' own agents", means: "Members' agents may run on the pool too, when they choose it on their computer." },
+          ]}
+        />
+      </div>
+      <div className="space-y-3">
+      <p className="text-[12.5px] font-medium">Limits</p>
+      <label className="flex flex-wrap items-center gap-3 text-[12.5px]">
+        <span>At most</span>
+        <input inputMode="numeric" value={v.max_live ?? ""} onChange={(e) => setV({ ...v, max_live: e.target.value ? Math.max(1, Number(e.target.value.replace(/\D/g, ""))) : null })} placeholder="no limit" className={`${field} !w-20 font-mono`} />
+        <span className="text-muted">turns on the pool at once. More wait their turn. Empty: two for each ready account.</span>
+      </label>
+      <label className="flex flex-wrap items-center gap-3 text-[12.5px]">
+        <span>Stop spending at</span>
+        <span className="relative">
+          <span className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 font-mono text-subtle">$</span>
+          <input inputMode="decimal" value={v.monthly_usd ?? ""} onChange={(e) => setV({ ...v, monthly_usd: e.target.value ? Math.max(0, Number(e.target.value.replace(/[^\d.]/g, "")) || 0) : null })} placeholder="no cap" className={`${field} !w-24 pl-5 font-mono`} />
+        </span>
+        <span className="text-muted">a month on the fallback key. Subscriptions cost nothing per turn.</span>
+      </label>
+      </div>
+      <div className="flex items-center justify-end gap-3">
+        {error && <span className="mr-auto text-[12px] text-danger">{error}</span>}
+        <button type="submit" disabled={!dirty || busy} className={solid}>
+          {busy ? <span className="shimmer">Saving…</span> : "Save"}
+        </button>
+      </div>
+    </form>
+  );
+}

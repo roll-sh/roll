@@ -1,0 +1,79 @@
+/**
+ * The viewer's Needs you (docs/code/bots.md §10.2.7) as one store: the inbox page shows it, the
+ * sidebar's Bots row counts it. Read every 30 s while someone is signed in and the tab is visible,
+ * and at once after an answer. Where this roll has no bots the count is 0 and nothing shows.
+ */
+
+import { useEffect, useSyncExternalStore } from "react";
+import type { InboxItem } from "./bots-api";
+
+export interface InboxState {
+  status: "idle" | "loading" | "ready" | "absent" | "error";
+  items: InboxItem[];
+  error: string | null;
+}
+
+let state: InboxState = { status: "idle", items: [], error: null };
+const listeners = new Set<() => void>();
+const set = (next: Partial<InboxState>) => {
+  state = { ...state, ...next };
+  listeners.forEach((l) => l());
+};
+let users = 0;
+let timer: ReturnType<typeof setInterval> | undefined;
+let reading: Promise<void> | null = null;
+
+/** Read it again now. */
+export function refreshInbox(): Promise<void> {
+  reading ??= import("./bots-api")
+    .then((m) => m.viewerBots.inbox())
+    .then(
+      (items) => set(items === null ? { status: "absent", items: [], error: null } : { status: "ready", items: oldestFirst(items), error: null }),
+      (e: unknown) => set({ status: state.status === "ready" ? "ready" : "error", error: e instanceof Error ? e.message : String(e) }),
+    )
+    .finally(() => {
+      reading = null;
+    });
+  return reading;
+}
+
+/** Take an answered item out at once (the page's collapse), before the next read says so. */
+export function dropInboxItem(request: string) {
+  set({ items: state.items.filter((i) => i.request.id !== request) });
+}
+/** Put it back (the answer failed, or Undo). */
+export function restoreInboxItem(item: InboxItem) {
+  if (state.items.some((i) => i.request.id === item.request.id)) return;
+  set({ items: oldestFirst([...state.items, item]) });
+}
+
+export const oldestFirst = (items: InboxItem[]) => [...items].sort((a, b) => a.request.created_at - b.request.created_at);
+
+const subscribe = (l: () => void) => {
+  listeners.add(l);
+  return () => listeners.delete(l);
+};
+
+/** The inbox, read while `on` (someone signed in). */
+export function useInbox(on: boolean): InboxState {
+  const s = useSyncExternalStore(subscribe, () => state, () => state);
+  useEffect(() => {
+    if (!on) return;
+    users++;
+    if (users === 1) {
+      void refreshInbox();
+      timer = setInterval(() => document.visibilityState === "visible" && void refreshInbox(), 30_000);
+    }
+    return () => {
+      users--;
+      if (!users) clearInterval(timer);
+    };
+  }, [on]);
+  return s;
+}
+
+/** For tests. */
+export function resetInbox(next: Partial<InboxState> = {}) {
+  state = { status: "idle", items: [], error: null, ...next };
+  listeners.forEach((l) => l());
+}

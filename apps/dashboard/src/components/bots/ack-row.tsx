@@ -5,10 +5,17 @@ import { BotAvatar } from "./bot-avatar";
 import { Clock } from "./clock";
 
 /**
- * The turn a person's comment started for a bot: that bot's first turn asked at or after the
- * comment (a second or two of clock between them allowed), and its session.
+ * The turn a person's comment started for a bot: the ack names its session and turn. One shown
+ * before the API answered names none yet: that bot's first turn asked at or after the comment (a
+ * second or two of clock between them allowed).
  */
-export function turnFor(comment: Pick<Comment, "created_at">, handle: string, sessions: readonly SessionView[]): { session: SessionView; turn: Turn } | null {
+export function turnFor(comment: Pick<Comment, "created_at">, ack: Pick<Comment["acks"][number], "handle" | "session" | "turn">, sessions: readonly SessionView[]): { session: SessionView; turn: Turn } | null {
+  if (ack.session) {
+    const session = sessions.find((s) => s.id === ack.session);
+    const turn = session?.turns.find((t) => t.id === ack.turn);
+    return session && turn ? { session, turn } : null;
+  }
+  const handle = ack.handle;
   let best: { session: SessionView; turn: Turn } | null = null;
   for (const s of sessions) {
     if (s.handle.toLowerCase() !== handle.toLowerCase()) continue;
@@ -25,8 +32,8 @@ export function turnFor(comment: Pick<Comment, "created_at">, handle: string, se
  * request (or at once from the page, before the API answers). It links to the bot's own comment.
  */
 export function AckRow({ comment, ack, sessions, now }: { comment: Comment; ack: Comment["acks"][number]; sessions: readonly SessionView[]; now: number }) {
-  const found = turnFor(comment, ack.handle, sessions);
-  const own = found ? { turns: [found.turn], requests: found.session.requests.filter((r) => r.turn === found.turn.id || !r.turn), live: found.session.live } : null;
+  const found = turnFor(comment, ack, sessions);
+  const own = found ? { turns: [found.turn], requests: found.session.requests.filter((r) => r.turn === found.turn.id || !r.turn), live: found.session.live, log: found.session.log } : null;
   // Not found a while after the comment: the session isn't readable here; say it was taken, no clock.
   const lost = !own && now - comment.created_at > 30;
   const state = own ? displayState(own) : lost ? "done" : "thinking";

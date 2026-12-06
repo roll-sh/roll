@@ -23,7 +23,9 @@ export function OwnerBotsTab({ owner, bots, manager }: { owner: string; bots: Pu
       <EmptyPanel>
         <span className="flex items-center gap-2" aria-hidden>
           {["rev", "fixer", "docs"].map((h, i) => (
-            <BotAvatar key={h} owner={owner} handle={h} size={i === 1 ? 40 : 32} className={i === 1 ? "" : "opacity-60"} />
+            <span key={h} className={i === 1 ? "" : "opacity-60"}>
+              <BotAvatar owner={owner} handle={h} size={i === 1 ? 40 : 32} />
+            </span>
           ))}
         </span>
         <h2 className="mt-1 text-[15px] font-medium">No bots yet</h2>

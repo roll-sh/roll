@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { Link } from "@/components/link";
 import { Portrait } from "@/components/repo/avatar";
 import { useDismiss } from "@/components/ui";
-import { botHref, viewerBots, type MentionOption, type SessionSummary } from "@/lib/bots-api";
+import { botHref, viewerBots, type MentionOption, type SessionSummary, type WorkPerson } from "@/lib/bots-api";
 import { BotAvatar } from "./bot-avatar";
 import { BotChip } from "./bot-chip";
 import { StateGlyph } from "./state-glyph";
@@ -25,9 +25,8 @@ export function DelegateField({
 }: {
   work: string;
   repo: string;
-  assignee: string | null;
-  /** The delegate bot's id. */
-  delegate: string | null;
+  assignee: WorkPerson | null;
+  delegate: WorkPerson | null;
   /** The issue's bot sessions: who the delegate is and what it's doing. */
   sessions: readonly SessionSummary[];
   writer: boolean;
@@ -37,11 +36,12 @@ export function DelegateField({
   const [picked, setPicked] = useState<{ bot: Pick<Picked, "id" | "owner" | "handle"> | null } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const fromSession = delegate ? sessions.find((s) => s.bot === delegate && s.open) ?? sessions.find((s) => s.bot === delegate) : undefined;
-  const known = delegate && fromSession ? { id: delegate, owner: fromSession.owner, handle: fromSession.handle } : null;
+  const delegateId = delegate?.id ?? null;
+  const fromSession = delegateId ? sessions.find((s) => s.bot === delegateId && s.open) ?? sessions.find((s) => s.bot === delegateId) : undefined;
+  const known = delegateId && fromSession ? { id: delegateId, owner: fromSession.owner, handle: fromSession.handle } : null;
   useEffect(() => {
-    if (picked && !busy && (picked.bot ? picked.bot.id === delegate && known : delegate === null)) setPicked(null);
-  }, [picked, busy, delegate, known]);
+    if (picked && !busy && (picked.bot ? picked.bot.id === delegateId && known : delegateId === null)) setPicked(null);
+  }, [picked, busy, delegateId, known]);
   const current = picked ? picked.bot : known;
   // Just handed over, before its session is read: it's starting.
   const state = current && fromSession && fromSession.bot === current.id ? fromSession.display : current ? "thinking" : null;
@@ -67,9 +67,9 @@ export function DelegateField({
       <div className="mt-2 flex min-w-0 items-center gap-2">
         {assignee ? (
           <>
-            <Portrait name={assignee} size={20} />
-            <Link href={`/${encodeURIComponent(assignee)}`} className="truncate text-fg/90 hover:underline">
-              {assignee}
+            <Portrait name={assignee.name} size={20} />
+            <Link href={`/${encodeURIComponent(assignee.name)}`} className="truncate text-fg/90 hover:underline">
+              {assignee.name}
             </Link>
           </>
         ) : (
@@ -103,8 +103,8 @@ export function DelegateField({
               )}
             </>
           ) : delegate && !picked ? (
-            // A delegate whose session this reader can't see: its id is all there is.
-            <span className="truncate font-mono text-[12px] text-muted">{delegate}</span>
+            // A delegate whose session this reader can't see: its name is all there is.
+            <span className="truncate font-medium text-fg/80">@{delegate.name}</span>
           ) : writer ? (
             <Picker repo={repo} onPick={set} disabled={busy} />
           ) : (
