@@ -112,15 +112,17 @@ pub(crate) fn login(code: &Code, id: &str, owner_id: &str) -> Result<Login> {
     Ok(Login { scheme, username, token: Secret::new(token), workspace })
 }
 
-/// What the host said the connection's token acts as (`Ok`), or why it can't say (`Err`).
-pub(crate) fn set_account(code: &Code, id: &str, account: std::result::Result<&code_forge::Me, &str>) -> Result<()> {
+/// What the host said the connection's token acts as (`Ok`), or why it can't say (`Err`), asked at
+/// `asked`: an answer about a token replaced since is the old token's, and is dropped.
+pub(crate) fn set_account(code: &Code, id: &str, asked: i64, account: std::result::Result<&code_forge::Me, &str>) -> Result<()> {
     let (name, account_id, product, note) = match account {
         Ok(me) => (Some(me.name.chars().take(200).collect::<String>()), me.id.clone(), me.product.clone(), None),
         Err(why) => (None, None, None, Some(why.to_string())),
     };
     code.db.sql().execute(
-        "UPDATE host_connections SET account = ?, account_id = ?, product = COALESCE(?, product), account_note = ?, learned_at = ? WHERE id = ?",
-        params![name, account_id, product, note, crate::db::now(), id],
+        "UPDATE host_connections SET account = ?, account_id = ?, product = COALESCE(?, product), account_note = ?, learned_at = ? \
+         WHERE id = ? AND COALESCE(replaced_at, 0) < ?",
+        params![name, account_id, product, note, crate::db::now(), id, asked],
     )?;
     Ok(())
 }
@@ -135,10 +137,11 @@ pub(crate) fn never_note(e: &code_forge::ForgeError) -> String {
 
 /// What the host said of a call made with connection `id`'s token, begun at `asked`: a 401 marks
 /// the token refused (unless it was replaced since the call began: the refusal was the old
-/// token's), and a call that worked clears that.
+/// token's), and a call that worked clears that (unless the refusal came after the call began: a
+/// slow answer from before the token was revoked says nothing about it now).
 pub(crate) fn heard<T>(code: &Code, id: &str, asked: i64, answer: &code_forge::Result<T>) {
     let done = match answer {
-        Ok(_) => code.db.sql().execute("UPDATE host_connections SET refused_at = NULL WHERE id = ? AND refused_at IS NOT NULL", [id]),
+        Ok(_) => code.db.sql().execute("UPDATE host_connections SET refused_at = NULL WHERE id = ? AND refused_at IS NOT NULL AND refused_at <= ?", params![id, asked]),
         Err(code_forge::ForgeError::Unauthorized) => code.db.sql().execute(
             "UPDATE host_connections SET refused_at = ? WHERE id = ? AND refused_at IS NULL AND COALESCE(replaced_at, 0) < ?",
             params![crate::db::now(), id, asked],
@@ -358,7 +361,10 @@ impl Code {
         let username = s("username").map(str::to_string).or_else(|| c.username.clone());
         let scheme = s("scheme").map(|v| v.to_ascii_lowercase()).filter(|v| v.len() <= 20).or_else(|| c.scheme.clone());
         let sealer = sealer(self)?;
-        let host = c.kind.display();
+        let host = match c.product.as_deref() {
+            Some("forgejo") => "Forgejo",
+            _ => c.kind.display(),
+        };
         let login = Login { scheme: scheme.clone(), username: username.clone(), token: Secret::new(token), workspace: c.workspace.clone() };
         let forge = self.host_forge(c.kind, &c.base_url, Some(login))?;
         forge.repositories(PageRequest { limit: 1, ..Default::default() }).await.map_err(|e| checked(c.kind, e))?;
