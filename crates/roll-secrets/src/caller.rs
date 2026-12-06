@@ -347,9 +347,10 @@ impl Secrets {
     }
 
     /// The exports (`(env_id, path, to_project)`) matching `filter` whose maker may no longer manage
-    /// the folder they share: they count for nothing (`crate::exports::exported`). An export is
-    /// bound to whoever made it (a token: until it ends, or its person leaves), checked on every
-    /// read that crosses it.
+    /// the folder they share, on their standing rules (D16: sharing decides who reads it, so an
+    /// elevation never keeps one alive, nor brings one back on a later elevation): they count for
+    /// nothing (`crate::exports::exported`). An export is bound to whoever made it (a person, a
+    /// token with no person until it ends), checked on every read that crosses it.
     pub(crate) fn dead_exports(&self, filter: &str, arg: &str) -> Result<crate::exports::Dead> {
         let rows: Vec<(String, String, String, String, String, String)> = self.db.read(|c| {
             c.query(
@@ -360,7 +361,7 @@ impl Secrets {
         })?;
         let mut dead = crate::exports::Dead::default();
         for (env, path, to, by, project, slug) in rows {
-            if !self.maker_reaches(&by, &[(Action::Admin, Scope::at(&project, &slug, &path))])? {
+            if !self.maker_stands(&by, &[(Action::Admin, Scope::at(&project, &slug, &path))])? {
                 dead.exports.insert((env, path, to));
             }
         }

@@ -1542,9 +1542,11 @@ type Approval = {
   decided only from a person's signed-in session. roll secrets asks the same of applying or rolling
   back without approval (`bypass`, a body field, so it decides it itself), and of a restore that
   sets protection, folder policies or break-glass, a break-glass list, an environment's rename,
-  a protected folder's imports (the route's row can't tell a protected folder from any other, so
-  the product decides) and reopening someone else's rejected change request, in the functions
-  that make each change, so every path to one asks it. Every token
+  a protected folder's imports and sharing a protected folder with another project (the routes'
+  rows can't tell a protected folder from any other, and unsharing stays any admin's, so the
+  product decides) and reopening someone else's rejected change request, in the functions
+  that make each change, so every path to one asks it; review's `session_only` row is asked again
+  in the product too. Every token
   (their own, `roll login`'s `rlo_…`, an agent's, a workload's) gets 403 `needs_session` with the
   dashboard page to do it in (`url`, which `roll` prints); the operator's token is unchanged. A call
   through roll's MCP server is refused too, even on the person's own session: an agent would be
@@ -1860,7 +1862,8 @@ not a second system:
   are decided by the person's standing rules alone; roll secrets' bypass, `role:`
   approvers and decoys ask `Grants::try_standing`, as do the changes it decides by their body (a
   restore that sets protection, folder policies or break-glass, a break-glass list, an
-  environment's rename: rules name environments by slug); members, invites and groups are
+  environment's rename: rules name environments by slug, sharing a folder with another project:
+  every reader of the other side reads it); members, invites and groups are
   workspace rules, which an elevation never has.
 - `GET /v1/access/elevations?project=&state=&mine=1` (their own, plus what they may decide; the
   operator every one), `GET …/{id}`, and `DELETE …/{id} {why?}` to end it early (its requester,

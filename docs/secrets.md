@@ -1517,6 +1517,18 @@ shared with the others, with both sides' consent:
 
 1. The owning project's admin **exports** a folder to a project: `PUT …/environments/{env}/exports?path=`
    `[{project}]` (admin on that folder; audited `exports.set`). `roll secrets exports add <project>`.
+   Sharing with a project it isn't shared with yet decides who reads the folder, so it's an admin's
+   on their standing role (D16: 403 for a time-boxed elevation; an admin's token acts on its
+   person's standing role). From a protected environment, or a folder under a change policy, it's
+   also their own signed-in call, as that folder's imports are (403 `needs_session` for any token,
+   an admin's or `roll login`'s, and for a call through roll's MCP server; the operator's token
+   is unchanged). The route's catalogue row stays `admin`: it can't tell a protected folder from
+   any other, and unsharing (a shorter list) is any admin's, a token's too, so an incident can end
+   a share at once. Each export is bound to who made it (`created_by`, their person, as
+   `Caller::made_by` records it) and counts on every read only while they're still an admin of
+   the folder on their standing role: removed, demoted, or only elevated there, it stops (and an
+   elevation later never brings it back). Exports that stay keep their maker when the list
+   changes.
 2. That project's admin **imports** it like any folder, naming the project:
    `{"project": "<id>", "environment": "production", "path": "/shared"}` (admin on the importing
    folder, since every reader of it will read the shared values; refused with 403 unless the folder
@@ -2064,7 +2076,13 @@ A link is `{kind, ref, field, mode, options}`:
   who stays but is narrowed (a developer limited to `development`, an admin made viewer, an
   elevation ended) loses at once the leases issued to them, or through a token of theirs, in the
   folders they may no longer reveal, each a `lease.revoke` row naming them (`member_changed`, after
-  the role's change, outside any transaction); the ones their role still reveals keep working. A
+  the role's change, outside any transaction); the ones their role still reveals keep working. The
+  same goes when the environment changes under them: protecting it (a developer's role reaches
+  only environments that aren't protected) or renaming it (rules name environments by slug)
+  revokes, after the change commits, each live lease there whose holder (the person or token it
+  was issued to, as they are now) may no longer reveal its key, with a `lease.revoke` row saying
+  why ("…, it was protected"). Folder policies decide approvals, not who reads, so they narrow
+  nothing. A
   long-running consumer renews instead of restarting: `POST …/leases/{id}/renew` pushes the expiry
   out by the link's TTL (at most 30 days from issue), and the provider follows where the product
   enforces its own expiry (a Postgres role's `VALID UNTIL`). A resource no longer the project's (moved
@@ -2215,7 +2233,9 @@ person while they can sign in and their session allows it (an admin account alwa
 token as its person even once it ends, a token with no person by its own rules while roll-access
 honours it, the operator always. A writer who left, was narrowed or whose token ended stops the
 link: a live or dynamic key resolves to nothing, with a problem saying who linked it (never as the
-operator for them); a managed one isn't rotated (`relink`, 409, and `rotation_failing`) and keeps its
+operator for them), and a live one's part of its folder's digest moves to "lapsed" at once (the
+resource isn't read for the digest either), so `roll run --watch`, syncs and every watcher see the
+change; a managed one isn't rotated (`relink`, 409, and `rotation_failing`) and keeps its
 last credential until someone who may links it again. A leak's rotation goes on regardless: ending
 a leaked credential comes first. Health lists each such key (`link_lapsed`).
 
@@ -7484,6 +7504,9 @@ maker both reach `admin` there. An admin account's review is recorded as the per
 so it counts while they're still an admin (or their session has `admin` there); only the
 operator's own (`ROLL_ADMIN_TOKEN`, no session) is recorded as `operator` and counts as
 recorded. An approver list names an admin by their `usr_…` (or a role), not as `operator`.
+Reviewing is itself a person's signed-in call (or the operator's token): any other token, and a
+call through roll's MCP server, gets 403 `needs_session`, asked by `review_request` as well as at
+the gate, so the tokens' and logins' approvals above are ones recorded before that.
 
 Approvals are counted **per person**, and kept from the request's author by person: a request
 and each review record the person behind their principal (`person`: a session's user, an admin
@@ -7578,7 +7601,10 @@ they read them, and they can't). When their account is disabled (an admin, SCIM)
 admin's or is deleted, rolld calls `Secrets::person_offboarded`, which runs the same hook in every
 project holding an open share, a live lease, a shared folder or a key bound to hosts they made
 (themselves, or a token or identity of theirs) and in their memberships' projects, never one only
-others made things in (`SecretsMemberRechecks` counts them): a disabled person counts as no
+others made things in (`SecretsMemberRechecks` counts them). It looks only at what's theirs:
+roll-access lists every grant they own, ended ones too (`Grants::try_grants_of`), and the
+identities those or they made, so it reads their rows alone, never every token's in the
+deployment; a lookup that fails is an error (rolld logs it), never "they made nothing". A disabled person counts as no
 member anywhere (docs/accounts.md, "Offboarding"). Enabled again, they get nothing back.
 
 So removing or demoting a member stops or narrows what they made at once. rolld asks roll-accounts
@@ -8214,7 +8240,10 @@ approval). A request:
   environment's `approvers`, a folder policy's) is checked when it's written: each is a member of
   the project who may review there now (an admin of it on their standing role, `usr_…`), a group
   that exists, a role (`role:admin`, `role:owner`…), `operator`, or a `token:`/`identity:` id; 400
-  for anything else, so a typo or someone outside the project is never named. A restore keeps an
+  for anything else, so a typo or someone outside the project is never named. A list must also
+  name someone who could approve now (a group with an admin of the project in it, a role someone
+  here has with admin there): one that names nobody is a 400 too, since its gate could never be
+  met and only a bypass would move a request; an empty list is by design (any admin). A restore keeps an
   archive's lists as they were (one who isn't a member here never approves, and is never mailed);
 - **mails each person who may approve it** when it opens (every kind: a change, an environment's
   delete, a leak's rotation), and again when it's reopened after a reject: the project's members
@@ -8253,7 +8282,11 @@ approval). A request:
   roll's MCP server): it discards others' reviews. Withdrawing it is still `…/close` (its author,
   or an admin there on their standing role);
 - applies as one change when approved (`…/apply`), and only if no key it touches changed since it
-  was opened (otherwise it is `stale` and must be refreshed);
+  was opened (otherwise it is `stale` and must be refreshed), and only while its author may still
+  make each change it carries, as they are now (their person; a person's token stands for them even
+  once it ends): one who left the project, was narrowed or demoted, or whose token with no person
+  was revoked makes it `stale` (409 naming them), whatever its approvals or a bypass: the
+  approvers vouched for a change from someone on the team;
 - can be applied without approvals by a caller with `admin` passing `{"bypass": true, "reason":
   "…"}` (`roll secrets requests apply ID --bypass --reason …`). With a **`bypass` list** on the
   environment's protection (`{"bypass": ["usr_…", "group:<id>", "role:owner"]}`, at most 50; a role

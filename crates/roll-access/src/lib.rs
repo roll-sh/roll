@@ -2552,6 +2552,10 @@ impl roll_auth::Grants for Access {
         self.store.get(id).ok().map(|g| g.user)
     }
 
+    fn try_grants_of(&self, user: &str) -> std::result::Result<Vec<String>, String> {
+        self.store.grant_ids_of(user).map(|ids| ids.into_iter().collect()).map_err(|e| e.to_string())
+    }
+
     fn session(&self, user: &str) -> Option<roll_auth::Grant> {
         self.try_session(user).ok().flatten()
     }

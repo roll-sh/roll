@@ -2244,6 +2244,10 @@ static ROWS: &[Row] = &[
     // Ending a credential only takes access away: whoever could reveal it may.
     row("DELETE", "/v1/secrets/projects/{project}/leases/{id}", "secrets", REVEAL, one(&["project"], "project")),
     // Exporting an environment's folder shares it with another project.
+    // Sharing a folder with another project decides who reads it: roll secrets asks a standing
+    // admin for any new share, and their own signed-in session for a protected folder or one under
+    // a folder policy (D16). Not `.standing().session_only()` here: the row can't tell a protected
+    // folder from any other, and unsharing stays any admin's (a token ends a share in an incident).
     row("PUT", "/v1/secrets/projects/{project}/environments/{env}/exports", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")),
     // Who and what can read a folder: the project's credentials, as the tokens list (a project admin's).
     row("GET", "/v1/secrets/projects/{project}/environments/{env}/reach", "secrets", ADMIN, one(&["project"], "project")),

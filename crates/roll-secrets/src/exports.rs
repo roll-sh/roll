@@ -88,16 +88,43 @@ impl Secrets {
     }
 
     /// Replace the projects `slug`'s `path` is shared with (an admin's: it hands the folder's
-    /// values to every reader of those projects' importing folders).
+    /// values to every reader of those projects' importing folders). Sharing it with a project it
+    /// isn't shared with yet decides who reads it, so it's a standing admin's (D16: an elevation
+    /// does the work, never decides for others), and the export is theirs (`created_by`, re-checked
+    /// on every read on their standing role: `Secrets::dead_exports`). A protected folder, or one
+    /// under a folder policy, is shared only from that admin's own signed-in session
+    /// ([`Secrets::decides_for_others`]), as its imports are set. Unsharing is any admin's: a token
+    /// ends a share at once in an incident. Exports that stay are left as they were.
     pub fn set_exports(&self, project: &str, slug: &str, path: &str, list: Vec<Export>, caller: &Caller) -> Result<Vec<Export>> {
         let path = names::path(path)?;
-        caller.need(Action::Admin, &Scope::at(project, slug, &path))?;
+        let at = Scope::at(project, slug, &path);
+        caller.need(Action::Admin, &at)?;
         if list.len() > EXPORTS_MAX {
             return Err(Error::BadRequest(format!("a folder is shared with at most {EXPORTS_MAX} projects")));
         }
         let mut to: Vec<String> = list.into_iter().map(|e| e.project).collect();
         to.sort();
         to.dedup();
+        self.project(project)?;
+        // Protected, or under a folder policy: checked again in the write, so one set meanwhile counts.
+        let guarded = |c: &Conn<'_>, env: &envs::EnvRow| -> Result<bool> { Ok(env.protected || !crate::folder_policy::covering(c, &env.id, &[path.as_str()])?.is_empty()) };
+        let (was_guarded, had) = self.db.read(|c| {
+            let env = envs::by_slug(c, project, slug)?;
+            Ok::<_, Error>((guarded(c, &env)?, shared(c, &env.id, &path)?))
+        })?;
+        // Decided before anything is told of the projects named.
+        let adds = to.iter().any(|p| !had.contains(p));
+        let by = if adds {
+            let what = format!("sharing {slug}:{path} with other projects (every reader of their importing folders reads it)");
+            if was_guarded {
+                self.decides_for_others(caller, &at, &format!("/app/projects/{project}/secrets?env={slug}"), &what)?;
+            } else if !self.standing_allows(caller, Action::Admin, &at)? {
+                return Err(Error::Forbidden(format!("{what} takes an admin's own role here: a time-boxed elevation does the work, never decides for others")));
+            }
+            Some(self.maker_of(caller)?)
+        } else {
+            None
+        };
         for p in &to {
             if p == project {
                 return Err(Error::BadRequest("a folder is shared with other projects (its own environments import it directly)".into()));
@@ -108,13 +135,22 @@ impl Secrets {
             }
             self.workspace.get(roll_workspace::Scope::All, p).map_err(|_| Error::BadRequest(format!("no project {p}")))?;
         }
-        self.project(project)?;
         let now = self.db.now_ms()?;
         self.db.write(|c| {
             let env = envs::by_slug(c, project, slug)?;
-            c.execute("DELETE FROM exports WHERE env_id = ? AND path = ?", [&env.id, &path])?;
-            for p in &to {
-                c.execute("INSERT INTO exports (env_id, path, to_project, created_at, created_by) VALUES (?, ?, ?, ?, ?)", params![env.id, path, p, now, caller.did()])?;
+            let have = shared(c, &env.id, &path)?;
+            for p in have.iter().filter(|p| !to.contains(*p)) {
+                c.execute("DELETE FROM exports WHERE env_id = ? AND path = ? AND to_project = ?", [&env.id, &path, p])?;
+            }
+            let added: Vec<&String> = to.iter().filter(|p| !have.contains(*p)).collect();
+            if !added.is_empty() {
+                let Some(by) = &by else { return Err(Error::Conflict("conflict", format!("{slug}:{path} was shared meanwhile: try again"))) };
+                if !was_guarded && guarded(c, &env)? {
+                    return Err(Error::Conflict("conflict", format!("{slug}:{path} was protected meanwhile: sharing it is a standing admin's, from their session")));
+                }
+                for p in added {
+                    c.execute("INSERT INTO exports (env_id, path, to_project, created_at, created_by) VALUES (?, ?, ?, ?, ?)", params![env.id, path, p, now, by])?;
+                }
             }
             let summary = if to.is_empty() { "shared with no project".to_string() } else { format!("shared with {}", to.join(", ")) };
             audit::record(c, self.keys()?, project, caller, "exports.set", Some(slug), Some(&path), &[], &summary, now)?;
@@ -123,4 +159,9 @@ impl Secrets {
             })?)
         })
     }
+}
+
+/// The projects `env_id`'s `path` is shared with now.
+fn shared(c: &Conn<'_>, env_id: &str, path: &str) -> Result<Vec<String>> {
+    Ok(c.query("SELECT to_project FROM exports WHERE env_id = ? AND path = ?", [env_id, path], |r| r.get(0))?)
 }
