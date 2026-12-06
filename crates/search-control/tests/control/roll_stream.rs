@@ -143,6 +143,7 @@ async fn a_roll_stream_topic_lands_in_an_index() {
     // Ids are partition-offset: the poison's offset is the one missing.
     let doc = e.console(&id, "GET", "/content-orders/_search", Some(json!({ "query": { "term": { "item.keyword": "jam" } } }))).await;
     assert_eq!(doc["hits"]["hits"][0]["_source"]["qty"], 3, "{doc}");
+    assert_eq!(e.count(&id, "content-orders-dead-letter").await, 1);
     let dead = e.console(&id, "GET", "/content-orders-dead-letter/_search", None).await;
     let d = &dead["hits"]["hits"][0]["_source"];
     assert_eq!((d["key"].as_str(), d["value"].as_str(), d["topic"].as_str()), (Some("o-3"), Some("not json at all"), Some("orders")), "{dead}");
