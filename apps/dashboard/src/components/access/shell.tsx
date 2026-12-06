@@ -11,9 +11,9 @@ export { usePoll } from "./use-access";
 export type AccessTab = "overview" | "approvals" | "audit" | "new";
 
 const TABS: { id: AccessTab; label: string; href: string }[] = [
-  { id: "overview", label: "Connect & tokens", href: "/dashboard/access" },
-  { id: "approvals", label: "Approvals", href: "/dashboard/access/approvals" },
-  { id: "audit", label: "Audit log", href: "/dashboard/access/audit" },
+  { id: "overview", label: "Connect & tokens", href: "/app/access" },
+  { id: "approvals", label: "Approvals", href: "/app/access/approvals" },
+  { id: "audit", label: "Audit log", href: "/app/access/audit" },
 ];
 
 /** The "MCP & access" frame: its tabs, and a "New token" button on every view but the builder. */
@@ -22,7 +22,7 @@ export function AccessShell({ tab, children }: { tab: AccessTab; children: React
   const crumb = (
     <>
       <KeyRound className="size-3.5 text-muted" />
-      <Link href="/dashboard/access" className={tab === "overview" ? "" : "text-muted hover:text-fg"}>
+      <Link href="/app/access" className={tab === "overview" ? "" : "text-muted hover:text-fg"}>
         MCP &amp; access
       </Link>
       {tab === "new" && (
@@ -34,7 +34,7 @@ export function AccessShell({ tab, children }: { tab: AccessTab; children: React
   );
   const actions =
     tab === "new" ? undefined : (
-      <Link href="/dashboard/access/new" className={primary}>
+      <Link href="/app/access/new" className={primary}>
         <Plus className="size-3.5" /> New token
       </Link>
     );

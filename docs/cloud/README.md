@@ -124,7 +124,7 @@ written once in SQLite's dialect), as roll code's did.
 
 | hostname | what | Cloudflare |
 | --- | --- | --- |
-| `roll.sh` | the site and dashboard (`/dashboard`), public repo pages (`/<owner>/<repo>`) | proxied |
+| `roll.sh` | the site and dashboard (`/app`), public repo pages (`/<owner>/<repo>`) | proxied |
 | `roll.sh/<owner>/<repo>.git` | git smart HTTP; the edge sends `.git` paths straight to code, not through the dashboard | proxied |
 | `git.roll.sh/<owner>/<repo>.git` | the same, without Cloudflare's 100 MB request limit (big first pushes) | DNS only |
 | `api.roll.sh` | every product's HTTP API, MCP, agents' WebSocket | proxied |

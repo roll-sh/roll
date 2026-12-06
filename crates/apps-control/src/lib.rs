@@ -6570,7 +6570,7 @@ impl Apps {
         let preview = env.strip_prefix("pv-")?.to_string();
         let (sid, e) = (service.to_string(), env.to_string());
         let (svc, row) = self.db(move |s| Ok((s.service(&sid)?, s.environment(&sid, &e)?))).await.ok()?;
-        (row.ephemeral && row.feedback).then(|| format!("{}/dashboard/projects/{}/previews?preview={preview}", web.trim_end_matches('/'), svc.project))
+        (row.ephemeral && row.feedback).then(|| format!("{}/app/projects/{}/previews?preview={preview}", web.trim_end_matches('/'), svc.project))
     }
 
     /// What a deployment's own URL runs: that deployment of a web service, built and not

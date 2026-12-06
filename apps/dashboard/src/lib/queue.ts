@@ -14,11 +14,20 @@ export function isAdmin(info: Pick<CodeInfo, "auth"> | null | undefined) {
   return !info.auth.required || info.auth.caller.kind === "admin";
 }
 
-/** Admins and the repo owner's tokens can write. */
+/** Admins, the repo owner's tokens, and an org's members whose permission there is write or admin can write. */
 export function canWrite(info: Pick<CodeInfo, "auth"> | null | undefined, repo: Pick<Repo, "owner">) {
   if (isAdmin(info)) return true;
   const c = info?.auth.caller;
-  return c?.kind === "owner" && c.owner === repo.owner;
+  if (c?.kind !== "owner") return false;
+  const org = c.orgs?.[repo.owner]?.repos;
+  return c.owner === repo.owner || org === "write" || org === "admin";
+}
+
+/** Who changes a repo's settings: admins, its owner, and an org's members with admin there (docs/orgs.md). */
+export function canManageRepo(info: Pick<CodeInfo, "auth"> | null | undefined, repo: Pick<Repo, "owner">) {
+  if (isAdmin(info)) return true;
+  const c = info?.auth.caller;
+  return c?.kind === "owner" && (c.owner === repo.owner || c.orgs?.[repo.owner]?.repos === "admin");
 }
 
 // ── blockers ──

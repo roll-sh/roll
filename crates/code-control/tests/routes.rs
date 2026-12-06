@@ -210,6 +210,7 @@ fn manages() -> Vec<(&'static str, String)> {
         repo("POST", "/queue/resume"),
         repo("POST", "/ci/reset"),
         repo("PUT", "/remote"),
+        repo("POST", "/transfer"),
         ("POST", "/v1/code/changes/{change}/approve-run".into()),
     ]
 }
@@ -1194,7 +1195,7 @@ async fn github_people_routes_follow_the_auth_matrix() {
     let w = world().await;
     let a = &w.a;
     let (acme, agent, other, app_in) = (Some(w.acme.as_str()), Some(w.agent.as_str()), Some(w.other.as_str()), Some(w.app_in.as_str()));
-    let authorize = json!({ "owner": "acme", "return_to": "/dashboard/projects/new" });
+    let authorize = json!({ "owner": "acme", "return_to": "/app/projects/new" });
     // GitHub isn't configured: reading says so (`enabled: false`), the rest are 404.
     assert_eq!(a.req("GET", "/v1/code/github/me?owner=acme", None, acme).await, (OK, json!({ "connected": false, "enabled": false })));
     for (method, path, body) in [("POST", "/v1/code/github/me/authorize", Some(&authorize)), ("GET", "/v1/code/github/me/repos?owner=acme", None), ("DELETE", "/v1/code/github/me?owner=acme", None)] {

@@ -1,0 +1,30 @@
+[package]
+name = "roll-billing"
+description = "Billing: plans per org, included usage across roll's products, pay as you go above it, spend caps and Stripe (/v1/billing)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+axum.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+code-sql.workspace = true
+hex.workspace = true
+hmac.workspace = true
+reqwest = { workspace = true, features = ["rustls"] }
+roll-auth.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+http-body-util.workspace = true
+tempfile.workspace = true
+tower.workspace = true

@@ -296,8 +296,8 @@ export type ChangeRequest = {
   yours: boolean;
   /** It waits on the caller: open (or rejected), a gate they may approve still needs approvals, and they haven't approved it. */
   waiting_on_you: boolean;
-  /** The caller may review it now, as the server decides (not its author, an approver of one of its gates on their standing role): Approve and Reject show only on it. */
-  may_review: boolean;
+  /** The caller's review would count (a standing approver of one of its gates, not the author); absent from a server before it. */
+  may_review?: boolean;
   at: number;
   state: RequestState;
   items: Item[];

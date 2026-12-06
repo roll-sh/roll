@@ -1,7 +1,7 @@
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
-import type { Checkup } from "@/lib/access-api";
+import type { Checkup, Policy, Simulation } from "@/lib/access-api";
 import { AccessOverview } from "./overview";
 
 const checkup: Checkup[] = [
@@ -18,6 +18,10 @@ const checkup: Checkup[] = [
   },
 ];
 const revoke = vi.fn(async (_id: string) => ({}));
+// The what-if answers when the test says so; a save answers with what it was given.
+let replayed: (s: Simulation) => void = () => {};
+const simulate = vi.fn((_change: unknown) => new Promise<Simulation>((answer) => (replayed = answer)));
+const setPolicy = vi.fn(async (p: Policy) => p);
 
 vi.mock("@/lib/access-api", async (orig) => ({
   ...(await orig<typeof import("@/lib/access-api")>()),
@@ -34,6 +38,8 @@ vi.mock("@/lib/access-api", async (orig) => ({
     catalog: async () => ({ products: ["postgres", "redis", "apps", "access"], actions: [], presets: [], routes: [], operator_only: [], api_url: "" }),
     revoke: (id: string) => revoke(id),
     policy: async () => ({ max_days: null, require_expiry: false, max_idle_days: null }),
+    simulate: (change: unknown) => simulate(change),
+    setPolicy: (p: Policy) => setPolicy(p),
     notify: async () => ({ chat: null }),
   },
 }));
@@ -68,4 +74,24 @@ describe("the access page", () => {
     await userEvent.click(within(screen.getByRole("group", { name: "Apps areas" })).getByRole("button", { name: "Observe" }));
     expect(screen.getAllByText(/toolsets=apps\.observe,redis/).length).toBeGreaterThan(0);
   });
+});
+
+/**
+ * An edit to the policy (here the flow guard) isn't saved where it's made: the review shows what it
+ * changes and replays it against the last week's requests, and Save waits for that answer.
+ */
+it("a policy edit is saved only from its review, once the what-if has answered", async () => {
+  render(<AccessOverview />);
+  await userEvent.selectOptions(await screen.findByRole("combobox", { name: "Flow guard" }), "refuse");
+  const dialog = await screen.findByRole("dialog");
+  expect(within(dialog).getByText(/ask a person →/)).toBeTruthy();
+  expect(simulate).toHaveBeenCalledWith({ policy: { flow_guard: "refuse" }, replace: true });
+  const save = within(dialog).getByRole("button", { name: "Save" });
+  expect((save as HTMLButtonElement).disabled).toBe(true);
+  expect(setPolicy).not.toHaveBeenCalled();
+
+  replayed({ days: 7, since: 0, rows: [], totals: { replayed: 3, changed: 1, gained: 0, lost: 1, may: 0, skipped: 0 }, capped: false });
+  await within(dialog).findByText(/1 that went through would be refused or asked/);
+  await userEvent.click(save);
+  await waitFor(() => expect(setPolicy).toHaveBeenCalledWith(expect.objectContaining({ flow_guard: "refuse" })));
 });

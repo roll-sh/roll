@@ -12,7 +12,8 @@ import { TableSkeleton } from "@/components/repo/table-skeleton";
 import { codeApi } from "@/lib/code-api";
 import { repoHead } from "@/lib/code-meta";
 import { or404 } from "@/lib/public-pages";
-import { MARKDOWN } from "@/lib/repo-server";
+import { MARKDOWN } from "@/lib/repo-read";
+import { FileTree } from "@/components/repo/file-tree";
 import { formatBytes } from "@/lib/roll-api";
 
 /** One file: highlighted with line selection, rendered for markdown, shown for images. */
@@ -21,10 +22,10 @@ export const Route = createFileRoute("/$owner/$repo/blob/$rev/$")({
   loader: async ({ context: { repo }, params: { rev, _splat: path = "" }, deps: { plain } }) => {
     // A file needs a path: `/blob/<rev>` alone is nothing.
     if (!path) throw notFound();
-    const { loadBlob } = await import("@/lib/repo-server");
-    return or404(await loadBlob({ data: { repo: repo.full_name, rev, path, plain } }));
+    const data = await import("@/lib/repo-data");
+    return or404(await data.blob(repo, rev, path, plain));
   },
-  head: ({ match, params: { rev, _splat: path } }) => repoHead(match.context.repo, `${path} at ${rev}`),
+  head: ({ match, params: { rev, _splat: path } }) => repoHead(match, `${path} at ${rev}`),
   component: BlobPage,
   pendingComponent: () => <TableSkeleton />,
 });
@@ -33,12 +34,15 @@ function BlobPage() {
   const { repo: r } = Route.useRouteContext();
   const { rev, _splat: path = "" } = Route.useParams();
   return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-center gap-3">
-        <RefPicker repo={r.full_name} rev={rev} kind="blob" path={path} />
-        <Breadcrumbs repo={r.full_name} rev={rev} path={path} />
+    <div className="flex gap-6">
+      <FileTree repo={r.full_name} rev={rev} path={path} dir={false} />
+      <div className="min-w-0 flex-1 space-y-4">
+        <div className="sticky top-16 z-10 -mx-1 flex flex-wrap items-center gap-3 bg-bg/90 px-1 py-2.5 backdrop-blur">
+          <RefPicker repo={r.full_name} rev={rev} kind="blob" path={path} />
+          <Breadcrumbs repo={r.full_name} rev={rev} path={path} />
+        </div>
+        <File repo={r.full_name} rev={rev} path={path} />
       </div>
-      <File repo={r.full_name} rev={rev} path={path} />
     </div>
   );
 }

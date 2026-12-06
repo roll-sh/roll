@@ -1,6 +1,7 @@
 import { Check, GitPullRequestArrow, Lock, ShieldAlert, X } from "lucide-react";
-import { useState } from "react";
-import type { Batch, ChangeRequest, Environment, Item, RequestState, RequestValue } from "@/lib/secrets-api";
+import { useReducedMotion } from "@roll/brand";
+import { useEffect, useRef, useState } from "react";
+import type { Batch, ChangeRequest, Environment, Item, RequestState, RequestValue, SecretsApi } from "@/lib/secrets-api";
 import { type Member, workspaceApi } from "@/lib/workspace-api";
 import { Dialog } from "../agents/ui/dialog";
 import { Segmented } from "../agents/ui/toggle-group";
@@ -66,15 +67,35 @@ const STATE_TONE: Record<RequestState, string> = {
   stale: "text-danger",
 };
 
-/** An environment's change requests: review, apply (or bypass, as an admin), close. */
-export function RequestsPanel({ env, onChanged }: { env: Environment; onChanged: () => void }) {
+/** What the Open tab holds: every request still waiting on someone (a review, an Apply, a Reopen). */
+const OPEN: RequestState[] = ["open", "approved", "rejected"];
+
+/** An environment's open requests (`OPEN`), the approved ones first (an Apply away), then newest first. */
+export async function openRequests(api: SecretsApi, env: string): Promise<ChangeRequest[]> {
+  const lists = await Promise.all(OPEN.map((s) => api.requests(env, s)));
+  return lists.flat().sort((a, b) => Number(b.state === "approved") - Number(a.state === "approved") || b.at - a.at || (a.id < b.id ? 1 : -1));
+}
+
+/**
+ * An environment's change requests: review, apply (or bypass, as an admin), close. `focus`: the
+ * request a link names (`?request=`, the approvers' mail), shown first and picked out whatever its
+ * state, on either tab.
+ */
+export function RequestsPanel({ env, focus, onChanged }: { env: Environment; focus?: string; onChanged: () => void }) {
   const { api, project } = useSecrets();
   const [state, setState] = useState<"open" | "all">("open");
-  const list = useLoad(() => api.requests(env.slug, state === "open" ? "open" : undefined), [api, env.slug, state]);
-  const rows = list.data ?? [];
+  const list = useLoad(() => (state === "open" ? openRequests(api, env.slug) : api.requests(env.slug)), [api, env.slug, state]);
+  const linked = useLoad(() => (focus ? api.request(env.slug, focus) : Promise.resolve(null)), [api, env.slug, focus]);
+  const pinned = linked.data;
+  const rows = (list.data ?? []).filter((r) => r.id !== pinned?.id);
   // The project's people by id, to name an author or a reviewer (only ids without it).
   const members = useLoad(() => workspaceApi.members(project.id).catch((): Member[] => []), [project.id]);
   const name = (who: string) => members.data?.find((m) => m.user === who)?.handle ?? who;
+  const changed = (next: ChangeRequest) => {
+    if (list.data) list.set(list.data.map((x) => (x.id === next.id ? next : x)));
+    if (pinned?.id === next.id) linked.set(next);
+    onChanged();
+  };
   return (
     <div className="space-y-3 px-3 pt-3 pb-8">
       <div className="flex items-center gap-2">
@@ -83,13 +104,16 @@ export function RequestsPanel({ env, onChanged }: { env: Environment; onChanged:
           value={state}
           onChange={setState}
           options={[
-            { value: "open", label: <span className="px-1.5 text-[11.5px]">Open</span> },
-            { value: "all", label: <span className="px-1.5 text-[11.5px]">All</span> },
+            { value: "open", label: <span className="px-1.5 text-[11.5px]">Open</span>, title: "Waiting for approval, approved and ready to apply, or rejected" },
+            { value: "all", label: <span className="px-1.5 text-[11.5px]">All</span>, title: "Every request, applied, closed and stale ones too" },
           ]}
         />
+        <span className="text-[11.5px] text-subtle max-sm:hidden">{state === "open" ? "Waiting for approval, ready to apply, or rejected" : "Applied, closed and stale ones too"}</span>
       </div>
       <ErrorNote error={list.error} />
-      {list.data && rows.length === 0 && (
+      {focus && <ErrorNote error={linked.error && `The request in the link, ${focus}, didn't load: ${linked.error}`} />}
+      {pinned && <RequestCard key={pinned.id} env={env} request={pinned} name={name} onChanged={changed} picked />}
+      {list.data && rows.length === 0 && !pinned && (
         <Teach title={state === "open" ? "No open change requests" : "No change requests yet"} cli={[`roll secrets envs ls -p ${project.name}`]}>
           {env.protected
             ? `Writes to ${env.name} open a request here instead of applying. Someone other than the author approves it, then it applies as one change.`
@@ -102,10 +126,7 @@ export function RequestsPanel({ env, onChanged }: { env: Environment; onChanged:
           env={env}
           request={r}
           name={name}
-          onChanged={(next) => {
-            list.set(rows.map((x) => (x.id === next.id ? next : x)));
-            onChanged();
-          }}
+          onChanged={changed}
         />
       ))}
     </div>
@@ -199,8 +220,15 @@ export function BypassDialog({ open, onClose, title, what, onConfirm }: { open: 
 /** An approval older than its gate's `approval_ttl_days` doesn't count any more. */
 const expired = (at: number, days: number) => Date.now() - at > days * 86_400_000;
 
-function RequestCard({ env, request: r, name, onChanged }: { env: Environment; request: ChangeRequest; name: (who: string) => string; onChanged: (r: ChangeRequest) => void }) {
+function RequestCard({ env, request: r, name, onChanged, picked = false }: { env: Environment; request: ChangeRequest; name: (who: string) => string; onChanged: (r: ChangeRequest) => void; picked?: boolean }) {
   const { api } = useSecrets();
+  const el = useRef<HTMLElement>(null);
+  const reduced = useReducedMotion();
+  // The request a link named: brought into view once, where the panel scrolled.
+  useEffect(() => {
+    if (picked) el.current?.scrollIntoView?.({ block: "nearest", behavior: reduced ? "auto" : "smooth" });
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- once, when it's first shown
+  }, [picked]);
   const [comment, setComment] = useState("");
   const [busy, setBusy] = useState(false);
   const [bypassing, setBypassing] = useState(false);
@@ -219,7 +247,9 @@ function RequestCard({ env, request: r, name, onChanged }: { env: Environment; r
   };
   const live = r.state === "open" || r.state === "approved";
   // A reject is a review like any other: a rejected request can still be reviewed, or asked again.
-  const reviewable = r.state === "open" || r.state === "rejected";
+  // Offered to those whose review would count (the API's `may_review`; a server without it says
+  // only `waiting_on_you`), never to every reader: the server refuses the rest.
+  const reviewable = (r.state === "open" || r.state === "rejected") && (r.may_review ?? r.waiting_on_you);
   const ttl = Math.min(...r.gates.map((g) => g.approval_ttl_days ?? 7));
   // One item's values, now and after, for a reviewer who may reveal it (it has fingerprints):
   // revealed and audited alone, masked again like Reveal.
@@ -229,11 +259,11 @@ function RequestCard({ env, request: r, name, onChanged }: { env: Environment; r
     return sides(i, v);
   };
   return (
-    <article className={`${card} p-3`}>
+    <article ref={el} aria-current={picked || undefined} className={`${card} p-3 ${picked ? "ring-1 ring-accent/50" : ""}`}>
       <header className="flex flex-wrap items-center gap-x-2 gap-y-1">
         <span className="font-mono text-[11px] text-subtle">{r.id}</span>
         <span className="min-w-0 flex-1 truncate text-[13px] font-medium">{r.message || "No message"}</span>
-        {r.waiting_on_you && <span className="rounded border border-accent/40 px-1 text-[10.5px] font-medium text-accent">waiting on you</span>}
+        {r.waiting_on_you && r.may_review !== false && <span className="rounded border border-accent/40 px-1 text-[10.5px] font-medium text-accent">waiting on you</span>}
         <span className={`text-[11.5px] font-medium ${STATE_TONE[r.state]}`}>{r.state}</span>
         <span className="font-mono text-[11px] text-muted tabular-nums" title="Approvals">
           {r.approvals}/{r.approvals_needed}
@@ -288,7 +318,7 @@ function RequestCard({ env, request: r, name, onChanged }: { env: Environment; r
       {r.state === "stale" && <p className="mt-2 text-[11.5px] text-danger">A key it touches changed since it was opened. Close it and open a fresh one.</p>}
       {/* Said where it matters: once the request has an approval that could run out. */}
       {live && r.reviews.some((v) => v.verdict === "approve") && <p className="mt-2 text-[11px] text-subtle">An approval counts for {ttl} days: an older one doesn't when it's applied.</p>}
-      {(live || r.state === "rejected") && (
+      {(live || r.state === "rejected" || r.state === "stale") && (
         <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
           {r.state === "open" && r.yours && <span className="text-[11.5px] text-muted">You opened this: waiting for another person to approve it.</span>}
           {r.state === "rejected" && r.yours && (
@@ -299,7 +329,7 @@ function RequestCard({ env, request: r, name, onChanged }: { env: Environment; r
               </button>
             </>
           )}
-          {reviewable && r.may_review && (
+          {reviewable && (
             <>
               <input value={comment} onChange={(e) => setComment(e.target.value)} placeholder="Comment (optional)" className={`${field} h-7 w-full min-w-40 flex-1 sm:max-w-xs`} />
               <button disabled={busy} className={button} onClick={() => act(() => api.review(env.slug, r.id, "approve", comment || undefined))}>
@@ -320,7 +350,7 @@ function RequestCard({ env, request: r, name, onChanged }: { env: Environment; r
               <ShieldAlert className="size-3.5" /> Apply without approval…
             </button>
           ) : null}
-          <button disabled={busy} className={ghost} onClick={() => act(() => api.close(env.slug, r.id))}>
+          <button disabled={busy} className={r.state === "stale" ? button : ghost} onClick={() => act(() => api.close(env.slug, r.id))}>
             Close
           </button>
         </div>

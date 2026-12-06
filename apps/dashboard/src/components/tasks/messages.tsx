@@ -106,6 +106,7 @@ export function MessagesTab() {
             setQueue(e.target.value);
             reset();
           }}
+          aria-label="Queue"
           className={`${input} text-[12px]`}
         >
           <option value="">All queues</option>

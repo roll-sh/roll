@@ -11,7 +11,7 @@ const PAGE = 100;
 type Named = { id: string; names: (string | null | undefined)[] };
 
 /**
- * `/dashboard/access/audit`: every request a token made, every MCP tool call and every change a
+ * `/app/access/audit`: every request a token made, every MCP tool call and every change a
  * signed-in person made, newest first, with the decision, the resource, and the arguments as
  * stored (secrets redacted). Tokens and people are picked by name (or id), and a day range.
  */
@@ -202,17 +202,19 @@ const DECISION: Record<string, string> = { allow: "text-muted", sign_in: "text-m
 function Row({ e, onResource, onConnection }: { e: AuditEvent; onResource: (resource: string) => void; onConnection: (connection: string) => void }) {
   const [open, setOpen] = useState(false);
   const what = auditWhat(e);
+  const who = auditWho(e);
+  const resource = `${e.product ? productName(e.product) : ""} ${e.resource_handle ?? e.resource ?? ""}`.trim();
   return (
     <li>
       <button onClick={() => setOpen((o) => !o)} aria-expanded={open} className="flex w-full items-center gap-3 px-4 py-2 text-left text-[12px] hover:bg-fg/[0.02] max-sm:flex-wrap max-sm:gap-y-0.5">
         <ChevronRight className={`size-3.5 shrink-0 text-subtle transition-transform duration-150 ${open ? "rotate-90" : ""}`} />
         <span className="w-16 shrink-0 text-subtle">{relative(e.at)}</span>
         <span className={`w-24 shrink-0 truncate ${DECISION[e.decision] ?? "text-subtle"}`} title={e.decision}>{e.rule?.kind === "never" ? "deny (policy)" : e.decision}</span>
-        <span className="w-28 shrink-0 truncate max-sm:w-auto max-sm:min-w-0 max-sm:flex-1 max-sm:shrink">{auditWho(e)}</span>
+        <span title={who} className="w-28 shrink-0 truncate max-sm:w-auto max-sm:min-w-0 max-sm:flex-1 max-sm:shrink">{who}</span>
         {/* On a phone the action takes a line of its own under the row: the fixed columns left it none. */}
         <span title={what} className="min-w-0 flex-1 truncate font-mono text-[11px] max-sm:order-last max-sm:basis-full max-sm:pl-[1.625rem]">{what}</span>
-        <span className="hidden w-40 shrink-0 truncate text-muted sm:block">
-          {e.product ? productName(e.product) : ""} {e.resource_handle ?? e.resource ?? ""}
+        <span title={resource || undefined} className="hidden w-40 shrink-0 truncate text-muted sm:block">
+          {resource}
         </span>
         <span className={`w-10 shrink-0 text-right font-mono ${e.status >= 400 ? "text-danger" : "text-subtle"}`}>{e.status}</span>
       </button>
