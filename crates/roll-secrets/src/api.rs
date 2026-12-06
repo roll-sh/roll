@@ -567,7 +567,8 @@ async fn create_folder(State(s): S, Who(c): Who, Path((project, env)): Path<(Str
 
 async fn delete_folder(State(s): S, Who(c): Who, Path((project, env)): Path<(String, String)>, Query(q): Q) -> crate::Result<Response> {
     let path = q.get("path").cloned().ok_or_else(|| Error::BadRequest("deleting a folder takes ?path=".into()))?;
-    Ok(ok(json!({ "change": blocking(s, move |s| s.delete_folder(&project, &env, &path, &c)).await? })))
+    let retire_now = flag(&q, "retire_now", false);
+    Ok(ok(json!({ "change": blocking(s, move |s| s.delete_folder(&project, &env, &path, retire_now, &c)).await? })))
 }
 
 async fn imports(State(s): S, Who(c): Who, Path((project, env)): Path<(String, String)>, Query(q): Q) -> crate::Result<Response> {
@@ -696,7 +697,8 @@ async fn set_secret(State(s): S, Who(c): Who, Path((project, env, key)): Path<(S
 async fn delete_secret(State(s): S, Who(c): Who, Path((project, env, key)): Path<(String, String, String)>, Query(q): Q) -> crate::Result<Response> {
     let kind = kind_of(&q)?;
     let if_version = q.get("if_version").map(|v| v.parse::<i64>().map_err(|_| crate::Error::BadRequest("if_version is a number".into()))).transpose()?;
-    Ok(ok(blocking(s, move |s| s.delete_secret(&project, &env, &path_of(&q), &key, kind, if_version, &c)).await?))
+    let retire_now = flag(&q, "retire_now", false);
+    Ok(ok(blocking(s, move |s| s.delete_secret(&project, &env, &path_of(&q), &key, kind, if_version, retire_now, &c)).await?))
 }
 
 async fn reveal(State(s): S, Who(c): Who, Path((project, env, key)): Path<(String, String, String)>, Query(q): Q) -> crate::Result<Response> {
@@ -1195,7 +1197,7 @@ async fn import_dotenv(State(s): S, Who(c): Who, Path((project, env)): Path<(Str
             })
         };
         let removed: Vec<Op> = if i.replace {
-            own.iter().filter(|x| x.link.is_none() && !in_file.contains(&x.key)).map(|x| Op::Delete { key: x.key.clone(), kind: None, path: None, if_version: None }).collect()
+            own.iter().filter(|x| x.link.is_none() && !in_file.contains(&x.key)).map(|x| Op::Delete { key: x.key.clone(), kind: None, path: None, if_version: None, retire_now: false }).collect()
         } else {
             vec![]
         };

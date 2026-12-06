@@ -5,7 +5,7 @@
 
 import { operatorHeaders, withSession } from "./code-token";
 import { readDotenv } from "./dotenv";
-import { deployStatus, enc, env, PRODUCTION, qs, servicesApi, svc } from "./apps-services";
+import { deployStatus, enc, env, PRODUCTION, qs, servicesApi, sshInfo, svc } from "./apps-services";
 import { ApiError, apiHeaders, call, onApiStatus, ROLL_API } from "./roll-api";
 
 export { deployStatus, hostOf, instanceStateLabel, instanceTone, mainEnvironment, PRODUCTION, servicesApi, sourceLabel } from "./apps-services";
@@ -2177,7 +2177,7 @@ export const appsApi = {
   plan: (req: PlanRequest) => call<Plan>("POST", "/v1/apps/plan", req),
   quote: (run: Partial<Run>) => call<Quote>("POST", "/v1/apps/quote", { run }),
   /** The SSH listener's address and host key. */
-  sshInfo: () => call<SshInfo>("GET", "/v1/apps/ssh"),
+  sshInfo,
   /** The folders of a repo's or a Git URL's tree that build on their own (a monorepo's apps). */
   roots: (req: { repo: string } | { git: string; branch?: string; git_login?: { username: string; password: string } }) => call<{ roots: RootCandidate[] }>("POST", "/v1/apps/plan", { ...req, roots: true }),
   /** The project as roll.toml: `databases` names what its services link (`{"postgres:<id>": "db"}`). */
