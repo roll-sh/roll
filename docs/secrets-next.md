@@ -4,6 +4,49 @@ The ranked work list and the log of roll secrets' review rounds. It's internal: 
 
 ## Next
 
+**State, 2026-12-06 16:40 CET (after #2028's entry).** The seventieth, seventy-first and seventy-second reviews are done, and every finding from them is fixed on main. Landed since #2028, each with main's CI green:
+- #2034 (the 71st's dashboard items): change-request links open any request, the clipboard clear survives switching windows, Escape closes History.
+- #2036, security (the 70th's link and lease items):
+  - linking a resource asks the caller's rights on it, and its maker is re-checked at every use;
+  - Postgres permissions parse strictly and AWS IAM users are exclusive;
+  - leases on deleted Postgres branches end;
+  - a demotion revokes dynamic credentials.
+- #2046, security (the 71st's server items): imports onto protected environments are a standing admin's and follow their maker; a reopened request asks every approver again; environment deletes respect folder policies; approver mail goes only to people who may read.
+- #2056: rolld's bucket link test answers the key list that #2036's revoke reads first (main's `rolld --bin rolld` was red).
+- #2070, security (the 72nd's §1, §2.1, §5.2 and leftovers):
+  - sharing a protected folder with another project is a standing admin's (`decides_for_others`); unsharing stays any admin's, a token's too;
+  - protecting or renaming an environment revokes leases whose holder can no longer reveal them (`revoke_unreaching_leases`);
+  - a request whose author may no longer make every change in it is `stale` at apply;
+  - offboarding reads only the person's own rows, tokens and identities (roll-auth's `try_grants_of`);
+  - a live link whose writer lapsed shows `lapsed` in the digest;
+  - an approver list naming nobody who could approve is refused;
+  - reviewing a request needs a session.
+- #2071 (the 72nd's §2.2-2.4 and §5.1):
+  - shares, secret requests and leases made through any of a person's sessions or tokens are theirs (`Caller::person_behind`), across `roll login` and `roll logout`;
+  - find reads only the caller's projects, by a `(project_id, key)` range, keyset-paged, case-sensitive everywhere, 30 a minute per caller, and answers `{places, truncated}` (1836 ms to 0.47 ms on 200k fake rows in SQLite);
+  - three roll MCP descriptions say what each call does and who may make it.
+
+In flight: the seventy-third review (cold, read only). FIPS past step 1 waits on the user's four decisions:
+- MD5 and SHA-1 for non-security uses;
+- argon2 or PBKDF2;
+- Ed25519 or P-256;
+- the P-256 sealed box in all six clients at once.
+
+Ranked next:
+1. The seventy-third review (cold, read only): the key hierarchy and crypto (data keys, `ROLL_SECRET_KEY` rotation, every KMS wrapper, backups); the audit log's chain, digests and completeness; versions, retention, purge, recovery and promote across environments; background work on several nodes.
+2. Fix what it finds.
+3. Follow-ups:
+   - honouring `Retry-After` for sinks;
+   - Health and Home caching (69th §11);
+   - other registrations made as `operator`;
+   - GitHub App pushes to repos not linked to a secrets project;
+   - a Health warning for loose GitHub identities;
+   - .NET's handler.
+4. The 65th's remaining gaps:
+   - transit RSA and ECDSA P-256 keys and `auto_rotate_period`;
+   - renewing a root CA.
+5. FIPS past step 1, once the user decides.
+
 **State, 2026-12-06 16:45.** The sixty-ninth review is done, and every finding from it is fixed on main. So is roll apps' review 17. The seventieth review's import and resolve findings are fixed; its link and lease findings are in flight. Landed since 01:45, each with main's CI green:
 - #1990 (the 69th's CLI items):
   - every secret the CLI reads at a terminal is read without echo (`read_secret`), with Windows prompts and leftover pasted lines discarded on Unix;

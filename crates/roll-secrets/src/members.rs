@@ -17,6 +17,14 @@ use crate::caller::Origin;
 use crate::{Result, Secrets, audit};
 use code_sql::{OptionalExtension, params};
 
+/// How many makers one offboarding read binds.
+const MAKERS_PER_READ: usize = 100;
+
+/// `?1, ?2, …, ?n`: one list bound once and named in several places of a statement.
+fn numbered(n: usize) -> String {
+    (1..=n).map(|i| format!("?{i}")).collect::<Vec<_>>().join(", ")
+}
+
 impl Secrets {
     /// `user` lost rights in roll (docs/accounts.md, "Offboarding"): disabled, no longer an admin,
     /// or deleted. [`Secrets::member_changed`] for every project holding something they made that
@@ -30,36 +38,38 @@ impl Secrets {
         if !is_person(user) {
             return Ok(());
         }
-        // Who made each, by project: rows naming them, or naming a token or an identity (whose
-        // chain may end with them: `made_by`, asked once for each). Others' own rows and the
-        // operator's are never read.
-        let made: Vec<(String, String)> = self.db.read(|c| {
-            c.query(
-                "SELECT project_id, created_by FROM shares WHERE ciphertext IS NOT NULL AND (created_by = ?1 OR created_by LIKE 'token:%' OR created_by LIKE 'identity:%')
-                 UNION SELECT project_id, issued_by FROM leases WHERE revoked_at IS NULL AND (issued_by = ?1 OR issued_by LIKE 'token:%' OR issued_by LIKE 'identity:%')
-                 UNION SELECT project_id, consumer FROM leases WHERE revoked_at IS NULL AND (consumer = ?1 OR consumer LIKE 'token:%' OR consumer LIKE 'identity:%')
-                 UNION SELECT e.project_id, x.created_by FROM exports x JOIN environments e ON e.id = x.env_id WHERE x.created_by = ?1 OR x.created_by LIKE 'token:%' OR x.created_by LIKE 'identity:%'
-                 UNION SELECT project_id, set_by FROM key_hosts WHERE set_by = ?1 OR set_by LIKE 'token:%' OR set_by LIKE 'identity:%'
-                 UNION SELECT project_id, COALESCE(taken_by, actor) FROM audit WHERE action = 'project.backup' AND (taken_by = ?1 OR actor = ?1 OR actor LIKE 'token:%' OR actor LIKE 'identity:%')
-                 UNION SELECT project_id, created_by FROM backup_schedules WHERE created_by = ?1 OR created_by LIKE 'token:%' OR created_by LIKE 'identity:%'",
-                [user],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-        })?;
-        let mut theirs: std::collections::HashMap<String, bool> = Default::default();
+        // What they made: rows naming them, a token of theirs (roll-access lists every grant they
+        // own, ended ones too) or an identity one of those made. Only theirs is read, never every
+        // token's or identity's rows in the deployment.
+        let mut makers = vec![user.to_string()];
+        if let Some(grants) = &self.grants {
+            let ids = grants.try_grants_of(user).map_err(|e| crate::Error::Internal(format!("listing an offboarded person's tokens: {e}")))?;
+            makers.extend(ids.into_iter().map(|id| format!("token:{id}")));
+        }
+        let mut identities = vec![];
+        for chunk in makers.chunks(MAKERS_PER_READ) {
+            let ids: Vec<String> = self.db.read(|c| c.query(&format!("SELECT id FROM identities WHERE created_by IN ({})", numbered(chunk.len())), chunk.iter().map(String::as_str).collect::<Vec<_>>(), |r| r.get(0)))?;
+            identities.extend(ids.into_iter().map(|id| format!("identity:{id}")));
+        }
+        makers.extend(identities);
         let mut projects = std::collections::BTreeSet::new();
-        for (project, by) in made {
-            let mine = match theirs.get(&by) {
-                Some(m) => *m,
-                None => {
-                    let m = self.made_by(&by, user)?;
-                    theirs.insert(by, m);
-                    m
-                }
-            };
-            if mine {
-                projects.insert(project);
-            }
+        for chunk in makers.chunks(MAKERS_PER_READ) {
+            let list = numbered(chunk.len());
+            let found: Vec<String> = self.db.read(|c| {
+                c.query(
+                    &format!(
+                        "SELECT project_id FROM shares WHERE ciphertext IS NOT NULL AND created_by IN ({list})
+                         UNION SELECT project_id FROM leases WHERE revoked_at IS NULL AND (issued_by IN ({list}) OR consumer IN ({list}))
+                         UNION SELECT e.project_id FROM exports x JOIN environments e ON e.id = x.env_id WHERE x.created_by IN ({list})
+                         UNION SELECT project_id FROM key_hosts WHERE set_by IN ({list})
+                         UNION SELECT project_id FROM audit WHERE action = 'project.backup' AND COALESCE(taken_by, actor) IN ({list})
+                         UNION SELECT project_id FROM backup_schedules WHERE created_by IN ({list})"
+                    ),
+                    chunk.iter().map(String::as_str).collect::<Vec<_>>(),
+                    |r| r.get(0),
+                )
+            })?;
+            projects.extend(found);
         }
         let memberships = self.workspace.memberships_of(user).map_err(|e| crate::Error::Internal(format!("reading an offboarded person's memberships: {e}")))?;
         projects.extend(memberships.into_iter().map(|m| m.project));
@@ -139,34 +149,72 @@ impl Secrets {
         Ok(matches!(self.maker(by)?, Origin::Person(p) if p == user))
     }
 
-    /// The dynamic leases issued to `user` (or through a token of theirs) in `project` whose folder
-    /// they may no longer reveal, as they are now (a developer narrowed to `development`, an admin
-    /// made viewer): revoked at once, each audited, rather than left working until they expire.
-    /// Outside any transaction; one that can't be revoked now goes back to the sweeper.
-    fn revoke_narrowed_leases(&self, project: &str, user: &str) -> Result<()> {
-        let leases: Vec<(String, Option<String>, String, String, String)> = self.db.read(|c| {
+    /// The live dynamic leases of `of` in `project` whose holder may no longer reveal their key, as
+    /// they are now (a developer narrowed to `development`, an admin made viewer, an environment
+    /// protected or renamed under a rule that named it): revoked at once, each audited
+    /// (`lease.revoke`), rather than left working until they expire. Outside any transaction; one
+    /// that can't be revoked now goes back to the sweeper.
+    pub(crate) fn revoke_unreaching_leases(&self, project: &str, of: Holders<'_>) -> Result<()> {
+        let env = match of {
+            Holders::Person(_) => None,
+            Holders::Env { id, .. } => Some(id),
+        };
+        let leases: Vec<(String, Option<String>, String, String, String, String)> = self.db.read(|c| {
             c.query(
-                "SELECT l.id, l.issued_by, l.consumer, e.slug, COALESCE(l.path, '/') FROM leases l JOIN environments e ON e.id = l.env_id WHERE l.project_id = ? AND l.kind = 'dynamic' AND l.revoked_at IS NULL",
-                [project],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                "SELECT l.id, l.issued_by, l.consumer, e.slug, COALESCE(l.path, '/'), l.key FROM leases l JOIN environments e ON e.id = l.env_id
+                 WHERE l.project_id = ? AND l.kind = 'dynamic' AND l.revoked_at IS NULL AND (CAST(? AS TEXT) IS NULL OR l.env_id = ?)",
+                params![project, env, env],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
             )
         })?;
-        let roll = Caller::consumer("roll:members");
-        for (id, issued_by, consumer, env, path) in leases {
-            if !(issued_by.as_deref().map(|b| self.made_by(b, user)).transpose()?.unwrap_or(false) || self.made_by(&consumer, user)?) {
-                continue;
-            }
-            if self.maker_reaches(user, &[(Action::Reveal, Scope::at(project, &env, &path))])? {
+        let roll = Caller::consumer(match of {
+            Holders::Person(_) => "roll:members",
+            Holders::Env { .. } => "roll:environments",
+        });
+        for (id, issued_by, consumer, env, path, key) in leases {
+            let (reaches, who, why) = match of {
+                Holders::Person(user) => {
+                    if !(issued_by.as_deref().map(|b| self.made_by(b, user)).transpose()?.unwrap_or(false) || self.made_by(&consumer, user)?) {
+                        continue;
+                    }
+                    (self.maker_reaches(user, &[(Action::Reveal, Scope::at(project, &env, &path))])?, user.to_string(), "")
+                }
+                Holders::Env { why, .. } => {
+                    // Whoever it was issued to: a person or a roll-access token, as they are now.
+                    // The operator, roll itself and a named consumer with no issuer aren't narrowed.
+                    let holder = issued_by.unwrap_or(consumer);
+                    if !(is_person(&holder) || holder.starts_with("token:")) {
+                        continue;
+                    }
+                    let reaches = match self.maker_caller(&holder, "roll:environments") {
+                        Ok(c) => c.allows(Action::Reveal, &Scope::at(project, &env, &path).key(&key)),
+                        // Gone (a token revoked, a person who can't sign in): reaches nothing.
+                        Err(crate::Error::Forbidden(_)) => false,
+                        Err(e) => return Err(e),
+                    };
+                    (reaches, holder, why)
+                }
+            };
+            if reaches {
                 continue;
             }
             match self.revoke_one(&id) {
-                Ok(true) => self.audit_now(project, &roll, "lease.revoke", Some(&env), Some(&path), &[], &format!("revoked {id}: {user} may no longer reveal {env}:{path}")),
+                Ok(true) => self.audit_now(project, &roll, "lease.revoke", Some(&env), Some(&path), &[], &format!("revoked {id}: {who} may no longer reveal {env}:{path}{why}")),
                 Ok(false) => {}
                 // The sweeper tries again.
-                Err(e) => tracing::warn!(lease = %id, "revoking a narrowed member's lease: {e}"),
+                Err(e) => tracing::warn!(lease = %id, "revoking a narrowed lease: {e}"),
             }
         }
         Ok(())
+    }
+
+    /// [`Secrets::revoke_unreaching_leases`] after a change to environment `env_id` narrowed who
+    /// reaches it (`why`: what changed, for the audit row), after its write: a failure is logged,
+    /// never the change's (the sweeper ends each lease at its expiry regardless).
+    pub(crate) fn env_narrowed(&self, project: &str, env_id: &str, why: &str) {
+        if let Err(e) = self.revoke_unreaching_leases(project, Holders::Env { id: env_id, why }) {
+            tracing::warn!(%project, "revoking leases an environment's change narrowed: {e}");
+        }
     }
 
     /// `user`'s rights in `project` are what their session grant says now. Whatever they made,
@@ -184,7 +232,7 @@ impl Secrets {
         }
         let member = self.session_grants_now(user)?.sees(project);
         if member {
-            self.revoke_narrowed_leases(project, user)?;
+            self.revoke_unreaching_leases(project, Holders::Person(user))?;
         }
         let manages = self.maker_reaches(user, &[(Action::Admin, Scope::whole(project))])?;
         if manages && member {
@@ -259,4 +307,15 @@ impl Secrets {
         }
         Ok(())
     }
+}
+
+/// Whose leases [`Secrets::revoke_unreaching_leases`] looks at.
+#[derive(Clone, Copy)]
+pub(crate) enum Holders<'a> {
+    /// Those issued to this person, or through a token of theirs, anywhere in the project: checked
+    /// on their session now (a member removed, narrowed or demoted, an elevation's end).
+    Person(&'a str),
+    /// Every one in environment `id`, each checked as whoever it was issued to is now: a change
+    /// to the environment narrowed who reaches it (`why`, for the audit row: `", it was protected"`).
+    Env { id: &'a str, why: &'a str },
 }

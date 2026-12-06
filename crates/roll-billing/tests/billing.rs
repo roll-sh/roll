@@ -357,7 +357,7 @@ async fn prices_to_the_nanodollar() {
     assert_eq!(usd(p.month(size(true, 2, 4, 8), true)), "12.000000000");
     assert_eq!(
         usd(p.month(size(true, 32, 128, 256), true)),
-        "370.688000000",
+        "376.448000000",
         "the ×1.10 premium on vCPU and memory, not disk"
     );
     let (nov, mid) = (at("2026-12", 0), at("2026-12", 15 * 24 * HOUR));
@@ -400,7 +400,7 @@ async fn prices_to_the_nanodollar() {
     assert_eq!(line(&st, "m_run", "running")["amount_usd"], "5.000000000");
     assert_eq!(
         line(&st, "m_sleep", "disk only")["amount_usd"],
-        "0.320000000",
+        "0.720000000",
         "asleep pays its disk"
     );
     assert_eq!(
@@ -408,12 +408,12 @@ async fn prices_to_the_nanodollar() {
         "5.000000000",
         "reserved pays list whatever its state"
     );
-    assert_eq!(line(&st, "m_vm", "running")["amount_usd"], "370.688000000");
+    assert_eq!(line(&st, "m_vm", "running")["amount_usd"], "376.448000000");
     // $5 a month is 5e9 / 2,628,000 s = 1902.587… nano-dollars a second.
     assert_eq!(line(&st, "m_sec", "running")["amount_usd"], "0.000001903");
     // 360 of 730 hours of $5: 2.4657534246…
     assert_eq!(line(&st, "m_late", "reserved")["amount_usd"], "2.465753425");
-    assert_eq!(st["usage_usd"], "383.473755328", "{st}");
+    assert_eq!(st["usage_usd"], "389.633755328", "{st}");
     // An interval over a month's end is split: each part its own month's.
     w.feed(vec![iv(
         7,
@@ -652,7 +652,7 @@ async fn a_big_vm_pays_ten_minutes_a_start_counted_by_run() {
         [("m_big", 5), ("m_big", 9)],
         "one minimum per run, a move inside a run counts once: {st}"
     );
-    // A 16/64 VM is $177.152 a month: 5 minutes of it, rounded once.
+    // A 16/64 VM is $180.192 a month: 5 minutes of it, rounded once.
     let five = line(&st, "m_big", "minimum")["amount_usd"]
         .as_str()
         .unwrap()
@@ -846,9 +846,10 @@ async fn plan_quotas_are_pushed_on_change_and_at_boot() {
             q["awake"].as_u64(),
             q["machines"].as_u64(),
             q["tiers"].clone(),
-            q["idle_sleep_secs"].as_u64()
+            q["idle_sleep_secs"].as_u64(),
+            q["max_disk_gb"].as_u64()
         ),
-        (Some(1), Some(2), json!(["shared"]), Some(300)),
+        (Some(1), Some(2), json!(["shared"]), Some(300), Some(8)),
         "{q}"
     );
     w.set_plan("org_acme", "team").await;
@@ -857,9 +858,10 @@ async fn plan_quotas_are_pushed_on_change_and_at_boot() {
         (
             q["awake"].as_u64(),
             q["creates_per_minute"].as_u64(),
-            q["vm_memory_gb"].as_u64()
+            q["vm_memory_gb"].as_u64(),
+            q["max_disk_gb"].as_u64()
         ),
-        (Some(150), Some(30), Some(512)),
+        (Some(150), Some(30), Some(512), Some(256)),
         "{q}"
     );
     assert_eq!(
@@ -880,6 +882,22 @@ async fn plan_quotas_are_pushed_on_change_and_at_boot() {
         machines.lock().unwrap().quotas["org_acme"]["max_vm"],
         json!({ "vcpus": 16, "memory_gb": 64 })
     );
+    // Enterprise before its contract: machines' largest disk, nothing else held.
+    w.set_plan("org_new", "enterprise").await;
+    assert_eq!(
+        machines.lock().unwrap().quotas["org_new"],
+        json!({ "max_disk_gb": 256, "max_vm": { "vcpus": 16, "memory_gb": 32 } })
+    );
+    // No disk past machines' 256 GB, which machines would refuse.
+    let (s, v) = w
+        .call(
+            "PATCH",
+            "/v1/billing/accounts/org_big",
+            Some(json!({ "quotas": { "max_disk_gb": 512 } })),
+            None,
+        )
+        .await;
+    assert_eq!(s, 400, "{v}");
     // Enterprise: the operator's own quotas and price.
     let (s, v) = w.call("PATCH", "/v1/billing/accounts/org_big", Some(json!({ "plan": "enterprise", "price_usd": "5000", "included_usd": "5000", "quotas": { "awake": 5000 }, "big_vms": true })), None).await;
     assert_eq!(
@@ -923,7 +941,12 @@ async fn plan_quotas_are_pushed_on_change_and_at_boot() {
         .keys()
         .cloned()
         .collect::<std::collections::BTreeSet<_>>();
-    assert_eq!(held, ["org_acme".to_string(), "org_big".to_string()].into());
+    assert_eq!(
+        held,
+        ["org_acme", "org_big", "org_new"]
+            .map(String::from)
+            .into()
+    );
 }
 
 #[tokio::test]

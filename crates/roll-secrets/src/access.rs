@@ -100,6 +100,12 @@ pub trait Grants: Send + Sync + std::fmt::Debug {
     fn project(&self) -> Option<&str> {
         None
     }
+    /// Every project it could reach, when each of its rules about secrets names its projects: a
+    /// search across projects (`find`) reads those projects' rows alone, not every tenant's. More
+    /// than it reaches is fine (each row is asked again); fewer never is. `None`: any project.
+    fn projects(&self) -> Option<std::collections::BTreeSet<String>> {
+        None
+    }
     /// A consumer running code nobody vetted (`Secrets::untrusted`): not even a folder another
     /// project shares reaches it from a protected environment.
     fn untrusted(&self) -> bool {
@@ -246,6 +252,12 @@ impl Grants for Within {
     fn project(&self) -> Option<&str> {
         self.0.project().or_else(|| self.1.project())
     }
+    fn projects(&self) -> Option<std::collections::BTreeSet<String>> {
+        match (self.0.projects(), self.1.projects()) {
+            (Some(a), Some(b)) => Some(a.intersection(&b).cloned().collect()),
+            (a, b) => a.or(b),
+        }
+    }
     fn reads_code(&self, project: &str, repo: &str) -> bool {
         self.1.reads_code(project, repo) && self.0.reads_code(project, repo)
     }
@@ -312,6 +324,9 @@ impl Grants for Narrowed {
     }
     fn project(&self) -> Option<&str> {
         self.0.project()
+    }
+    fn projects(&self) -> Option<std::collections::BTreeSet<String>> {
+        self.0.projects()
     }
     fn untrusted(&self) -> bool {
         true
@@ -606,6 +621,21 @@ impl Grants for GrantGrants {
 
     fn limits_keys(&self) -> bool {
         self.0.scope.0.iter().any(|r| r.keys.is_some())
+    }
+
+    /// A project is reached only through a rule about secrets (or `*`) that names it, by name or by
+    /// id (a secrets resource's id is its project's), or one about every resource.
+    fn projects(&self) -> Option<std::collections::BTreeSet<String>> {
+        use roll_auth::scope::{Resources, Selector};
+        let mut found = std::collections::BTreeSet::new();
+        for r in self.0.scope.0.iter().filter(|r| r.product == "secrets" || r.product == "*") {
+            let Resources::Some(sel) = &r.resources else { return None };
+            found.extend(sel.iter().map(|s| match s {
+                Selector::Project { project } => project.clone(),
+                Selector::Id { id, .. } => id.clone(),
+            }));
+        }
+        Some(found)
     }
 
     /// A key is reached only through a rule about secrets (or `*`) that lists it, or one that lists none.
@@ -908,6 +938,17 @@ impl Caller {
     /// admin's session or a person's own token, else the principal.
     pub fn made_by(&self) -> &str {
         self.maker.as_deref().unwrap_or(&self.principal)
+    }
+
+    /// The person this caller is (`usr_…`): their session, or a token of theirs (`roll login`'s
+    /// connection, one they made) acting as them. Never an admin's session (the operator), a token
+    /// with no person, a workload identity's login, or something roll runs as someone: what's
+    /// theirs to decide stays the person's own call.
+    pub(crate) fn person_behind(&self) -> Option<&str> {
+        if is_person(&self.principal) {
+            return Some(&self.principal);
+        }
+        self.maker.as_deref().filter(|m| self.principal.starts_with("token:") && is_person(m))
     }
 
     /// Who to record as having done something that acts later as them (a folder shared with

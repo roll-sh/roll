@@ -712,7 +712,7 @@ impl Secrets {
         }
         let dek = self.project(project)?;
         let now = self.db.now_ms()?;
-        self.db.write(|c| {
+        let env = self.db.write(|c| {
             let mut env = by_slug(c, project, slug)?;
             if let Some(n) = &change.name {
                 c.execute("UPDATE environments SET name = ? WHERE id = ?", [n, &env.id])?;
@@ -750,7 +750,13 @@ impl Secrets {
                 audit::record(c, self.keys()?, project, caller, "environment.rename", Some(new), None, &[], &format!("renamed {slug} to {new}"), now)?;
             }
             one(c, env)
-        })
+        })?;
+        // Rules name environments by slug: whoever reached it only by its old name (or reaches no
+        // `production`) has their dynamic leases there end now (members.rs).
+        if let Some(new) = change.slug.as_deref().filter(|s| *s != slug) {
+            self.env_narrowed(project, &env.id, &format!(", it was renamed from {slug} to {new}"));
+        }
+        Ok(env)
     }
 
     pub fn order_environments(&self, project: &str, order: &[String], caller: &Caller) -> Result<Vec<Environment>> {
@@ -804,7 +810,7 @@ impl Secrets {
         let now = self.db.now_ms()?;
         // Whether the URL may hear a decoy was used: set by someone who sees decoys.
         let session = self.sees_decoys(project, caller);
-        self.db.write(|c| {
+        let (out, narrowed) = self.db.write(|c| {
             let env = by_slug(c, project, slug)?;
             match &p.notify_url {
                 Some(Some(u)) => {
@@ -843,9 +849,17 @@ impl Secrets {
                 Some(event) => audit::record_event(c, self.keys()?, project, caller, "environment.policy", Some(slug), None, &[], &summary, now, event)?,
                 None => audit::record(c, self.keys()?, project, caller, "environment.policy", Some(slug), None, &[], &summary, now)?,
             }
+            // Protecting it takes it from every rule that reaches only unprotected environments
+            // (a developer's by default).
+            let narrowed = (p.protected && !env.protected).then(|| env.id.clone());
             let env = by_id(c, &env.id)?;
-            one(c, env)
-        })
+            Ok((one(c, env)?, narrowed))
+        })?;
+        // Their dynamic leases there end now, not when they expire (members.rs).
+        if let Some(id) = narrowed {
+            self.env_narrowed(project, &id, ", it was protected");
+        }
+        Ok(out)
     }
 
     /// Delete an environment. An ephemeral one goes at once, with everything in it (its leases

@@ -96,7 +96,7 @@ describe("sandboxes api", () => {
   });
 
   it("names roll's own machines and shows their list price without a markup", () => {
-    const list: SandboxPrice = { markup_percent: 0, running: { cost_usd: 0.006849, price_usd: 0.006849 }, stopped: { cost_usd: 0.000438, price_usd: 0.000438 } };
+    const list: SandboxPrice = { markup_percent: 0, running: { cost_usd: 0.006849, price_usd: 0.006849 }, stopped: { cost_usd: 0.000986, price_usd: 0.000986 } };
     expect([formatHourly(list), breakdown(list), formatBreakdown(list, "machines")]).toEqual(["0.68¢/h", null, "roll's own machines' list price"]);
     expect(providerOf("machines")).toBe("roll's own machines'");
   });

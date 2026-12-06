@@ -58,8 +58,9 @@ impl Row {
 const ROW_COLUMNS: &str = "id, env_id, path, key, owner, version, value, fp, comment, tags, link, updated_at, updated_by, refs, project_id, expires_at, weak, COALESCE(linked_by, updated_by)";
 /// [`ROW_COLUMNS`] as a digest reads them: what goes into its hash (key, id, version, link, the
 /// references), the tags (whether a key is sensitive, for its [`Stamps`]), and the value only of a
-/// row from before references were kept. The rest are blank.
-const DIGEST_COLUMNS: &str = "id, env_id, path, key, owner, version, CASE WHEN refs IS NULL THEN value END, '', '', tags, link, updated_at, '', refs, project_id, expires_at, NULL, ''";
+/// row from before references were kept, and a link's writer (whether it still may: a lapsed live
+/// link moves the digest, `Secrets::live_mark`). The rest are blank.
+const DIGEST_COLUMNS: &str = "id, env_id, path, key, owner, version, CASE WHEN refs IS NULL THEN value END, '', '', tags, link, updated_at, '', refs, project_id, expires_at, NULL, CASE WHEN link IS NULL THEN '' ELSE COALESCE(linked_by, updated_by) END";
 
 fn row(r: &code_sql::Row<'_>) -> code_sql::Result<Row> {
     Ok(Row {
@@ -504,8 +505,9 @@ pub(crate) struct Digested {
     /// Every frozen folder it read past (project, environment, folder): the caller passed each
     /// freeze ([`Caller::passes_freeze`]).
     passed: BTreeSet<(String, String, String)>,
-    /// Every live link stamped, with its generation and its value's fingerprint then.
-    live: Vec<(Link, i64, String)>,
+    /// Every live link stamped, with who wrote it, its generation and its mark then
+    /// ([`Secrets::live_mark`]).
+    live: Vec<(Link, String, i64, String)>,
     /// Whether it may be reused: nothing it read failed.
     keep: bool,
     /// Each key's stamp, for a watcher's delta read; `None` where it couldn't be proven exact.
@@ -929,6 +931,18 @@ impl Secrets {
     /// stored with it for leak matching when this node hasn't stored that one yet: read first, a
     /// rotation in between leaves the new value under the old generation, which matching skips,
     /// never the old value under the new one.
+    /// A live link's mark in a digest: `lapsed` once whoever wrote it may no longer do what it
+    /// reads ([`Secrets::linker_reaches`]: a read refuses it then, so its digest moves and a
+    /// watcher, `roll run --watch` or a sync, sees the change, and the resource isn't read on their
+    /// behalf); else its value's fingerprint ([`Secrets::live_fp`]).
+    #[allow(clippy::too_many_arguments)]
+    fn live_mark(&self, project: &str, dek: &Dek, l: &Link, by: &str, generation: i64, members: Option<&BTreeSet<(String, String)>>, reads: &mut crate::links::ReadMemo) -> Result<String> {
+        if !self.linker_reaches(by, l)? {
+            return Ok("lapsed".into());
+        }
+        Ok(self.live_fp(project, dek, l, generation, members, reads))
+    }
+
     fn live_fp(&self, project: &str, dek: &Dek, l: &Link, generation: i64, members: Option<&BTreeSet<(String, String)>>, reads: &mut crate::links::ReadMemo) -> String {
         if members.is_some_and(|m| !m.contains(&(l.kind.clone(), l.r#ref.clone()))) {
             return "gone".into();
@@ -1669,10 +1683,15 @@ impl Secrets {
         if d.live.is_empty() {
             return Ok(true);
         }
-        let generations = self.db.read(|c| d.live.iter().map(|(l, _, _)| generation(c, l)).collect::<Result<Vec<i64>>>())?;
+        let generations = self.db.read(|c| d.live.iter().map(|(l, _, _, _)| generation(c, l)).collect::<Result<Vec<i64>>>())?;
         let members = self.members(project).ok();
         let mut reads = crate::links::ReadMemo::default();
-        Ok(d.live.iter().zip(generations).all(|((l, generation, fp), now)| now == *generation && self.live_fp(project, dek, l, now, members.as_ref(), &mut reads) == *fp))
+        for ((l, by, generation, fp), now) in d.live.iter().zip(generations) {
+            if now != *generation || self.live_mark(project, dek, l, by, now, members.as_ref(), &mut reads)? != *fp {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     fn compute_digest(&self, project: &str, slug: &str, path: &str, dek: &Dek, caller: &Caller) -> Result<Digested> {
@@ -1742,7 +1761,7 @@ impl Secrets {
         let reaches = |k: &str| crate::access::reaches(caller, Action::Read, &Scope::at(project, slug, path), k);
         let mut h = Sha256::new();
         let mut dynamic = false;
-        let mut live: Vec<(Link, i64, String)> = vec![];
+        let mut live: Vec<(Link, String, i64, String)> = vec![];
         let mut keep = true;
         let members = OnceCell::new();
         // Each row's line in the hash, by row id, worked out once (its stamp reads it again).
@@ -1771,9 +1790,9 @@ impl Secrets {
                     if generation > 0 {
                         rotated = format!("\0{generation}");
                     }
-                    let fp = self.live_fp(project, dek, l, generation, members.get_or_init(|| self.members(project).ok()).as_ref(), &mut reads);
+                    let fp = self.live_mark(project, dek, l, &e.row.linked_by, generation, members.get_or_init(|| self.members(project).ok()).as_ref(), &mut reads)?;
                     now = format!("\0live:{fp}");
-                    live.push((l.clone(), generation, fp));
+                    live.push((l.clone(), e.row.linked_by.clone(), generation, fp));
                 }
                 format!("{}\0{}\0{}\0{}\0{}{rotated}{now}\n", e.row.key, e.env, e.row.id, e.row.version, e.row.link.as_ref().map(json).unwrap_or_default())
             };
