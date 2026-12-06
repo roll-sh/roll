@@ -581,6 +581,12 @@ pub struct Pending {
     wal_pending: (i64, i64, i64),
     /// SLRU pages zeroed since the last report, by SLRU.
     slru_zeroed: HashMap<String, i64>,
+    /// The tables a running statement's parallel workers each read whole beside the
+    /// leader (`Whole`; empty: none), and the rows counted for those workers so far, by
+    /// table: not the backend's own counts (pg_stat_xact_*_tables doesn't show them); they
+    /// go to the shared statistics when the workers exit (`end_whole`).
+    whole: Vec<Whole>,
+    whole_rows: Vec<(u32, i64)>,
     /// pg_stat_force_next_flush was called.
     force_next: bool,
     /// pgstat_report_stat's last_flush and pending_since.
@@ -624,6 +630,19 @@ impl Pending {
     /// `returned_run` into `tabs`: before anything reads them.
     pub fn flush_returned(&mut self) {
         if let Some((rel, [returned, fetched, blocks])) = self.returned_run.take() {
+            // (A table every process of a Gather's part reads whole: the rows this one
+            // scan read are each worker's too, and the leader's only if it takes part.)
+            let returned = match self.whole.iter().rev().find(|w| w.rel == rel) {
+                Some(w) if returned > 0 => {
+                    let (leader, each) = (w.leader, returned * w.workers);
+                    match self.whole_rows.iter_mut().find(|r| r.0 == rel) {
+                        Some(r) => r.1 += each,
+                        None => self.whole_rows.push((rel, each)),
+                    }
+                    if leader { returned } else { 0 }
+                }
+                _ => returned,
+            };
             let t = self.tabs.entry(rel).or_default();
             t.tuples_returned += returned;
             t.tuples_fetched += fetched;
@@ -846,7 +865,81 @@ fn ensure(ctx: &ExecCtx, rel: u32) {
 pub fn count_seqscan(ctx: &ExecCtx, rel: u32) {
     if counting(ctx) {
         ensure(ctx, rel);
-        ctx.sess.pgstat.borrow_mut().tab(rel).numscans += 1;
+        let mut p = ctx.sess.pgstat.borrow_mut();
+        // (A scan only a Gather's workers run, each its own: theirs, counted at their
+        // launch; the leader, taking no part, starts none.)
+        if p.whole.iter().rev().find(|w| w.rel == rel).is_some_and(|w| !w.leader) {
+            return;
+        }
+        p.tab(rel).numscans += 1;
+    }
+}
+
+/// A table every process running a Gather's part reads whole (a plain Seq Scan below a
+/// Hash that isn't parallel): the `workers` launched for the part each read what the
+/// executor's one scan of it reads; `leader`: the leader takes part, so that scan's counts
+/// are its own too (else they are the workers' alone).
+#[derive(Clone, Copy, Debug)]
+pub struct Whole {
+    pub rel: u32,
+    pub leader: bool,
+    pub workers: i64,
+}
+
+/// Parallel workers started `n` sequential scans of `rel` (each its own
+/// pgstat_count_heap_scan): straight into the shared statistics, as the workers report
+/// them at their exit, before the leader's statement ends and not among the leader's own
+/// counts.
+pub fn count_worker_scans(ctx: &ExecCtx, rel: u32, n: i64) {
+    if n > 0 && counting(ctx) {
+        ensure(ctx, rel);
+        let mut s = ctx.sess.db.pgstat.lock();
+        let e = s.table(rel);
+        e.numscans += n;
+        e.lastscan = Some(now());
+    }
+}
+
+/// A statement's Gathers start with these tables read whole by each process (`Whole`),
+/// after those of a statement it runs inside (a function's query): how many there were, for
+/// `end_whole`.
+pub fn begin_whole(sess: &crate::session::state::SessionState, whole: Vec<Whole>) -> usize {
+    let had = sess.pgstat.borrow().whole.len();
+    if whole.is_empty() || !sess.settings.borrow().track_counts() {
+        return had;
+    }
+    let mut p = sess.pgstat.borrow_mut();
+    // (Rows counted before belong to none of these workers.)
+    p.flush_returned();
+    p.whole.extend(whole);
+    had
+}
+
+/// The statement's workers exit (`keep`: `begin_whole`'s count): scans from here on are the
+/// backend's own again, and once no statement has workers the rows counted for them go to
+/// the shared statistics.
+pub fn end_whole(sess: &crate::session::state::SessionState, keep: usize) {
+    let Ok(mut p) = sess.pgstat.try_borrow_mut() else { return };
+    if p.whole.len() <= keep && (keep > 0 || p.whole_rows.is_empty()) {
+        return;
+    }
+    p.flush_returned();
+    p.whole.truncate(keep);
+    if keep > 0 {
+        return;
+    }
+    let rows = std::mem::take(&mut p.whole_rows);
+    drop(p);
+    if rows.is_empty() {
+        return;
+    }
+    // (Not of a table dropped since: its entry stays gone, as `flush` leaves it.)
+    let cat = sess.db.catalog();
+    let mut s = sess.db.pgstat.lock();
+    for (rel, n) in rows {
+        if rel < crate::catalog::FIRST_USER_OID || in_catalog(&cat, rel) {
+            s.table(rel).tuples_returned += n;
+        }
     }
 }
 

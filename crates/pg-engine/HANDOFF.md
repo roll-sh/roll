@@ -3342,8 +3342,6 @@ Earlier snapshot at `e890fb0` (2026-10-21), plus server-side files and rounds 13
       (`Scan::position` / `Merge::min` / `Cursor::fill`, `Block::seek`); q20's SubPlan runs and
       q09 / q07's workers' key lookups are the same point fetches; q06's count of the l_shipdate
       index's 973,000 entries on the executor's thread is now mostly `TxnScan` iteration.
-    - pg_stat (coordinator to route): PostgreSQL counts a parallel sequential scan once per
-      participant (lineitem's and orders' seq_scan +3 per q12 run), the engine once.
     - Initplans under a Gather (executor and EXPLAIN's plan shape; not changed here):
       PostgreSQL's Gather evaluates the initplans its workers read before starting them, even
       when an earlier condition drops every row: `SELECT count(*) FROM t WHERE v < 0 AND v >
@@ -27838,6 +27836,63 @@ into further: on cand/a360 the nested loop under q11's aggregate is read through
 the outer row and the batch's values, which may be where the saving went. Dropped, not handed in (`wip/a360-work`, commit "a projection's input
 rows of the columns it reads").
 
+## Point selects: ScanNode back at its size (agent 352)
+
+BENCH "Point selects: ScanNode back at its size" has the tables. cand/a352-14 left l0probe's point cells at +0.34 /
++0.45 / +0.16% (about +110 instructions a select). The point path ran no new work: the tables are past the model's
+size and their scans have no `Kills`. Intel PT found the select's session-thread code equal; only mimalloc's slow
+paths had moved (+24 a select).
+
+**Why.** Sizes measured with const asserts under `cargo check`, one line a type:
+
+| type | before (cand/a352-13) | cand/a352-14 | here |
+|---|---:|---:|---:|
+| `ScanNode` | 2,256 | 2,288 | 2,256 |
+| `sizing::Kills` | 240 | 264 | 240 |
+| `IosEntries` | 80 | 88 | 80 |
+
+`ScanNode` holds both inline. It grew 32 bytes: Kills' three new u64 counters and IosEntries' `rows`. The node is
+allocated each time a statement runs, so a point select met a different allocation, while every function on its
+path did the same work.
+
+**What changed** (`exec/sizing.rs`, `exec/scan.rs`; cand/a352-15):
+
+- **Kills:** `walked`, `rows` and `counted` are one i64, `pending`: the entries its marks walked, less the rows
+  reported and the entries counted. `take_read` returns max(pending, 0) and takes it. That is the value
+  max(walked − rows − counted, 0) gave, saturating the same way. `since` and `every` are u32 (`every` stops at 1024).
+- **IosEntries:** `next` and `rows` are u32. A modelled index's entries are far below 4G; `new` has a
+  debug_assert.
+
+**Measured** (plain dist; **b48** = cand/a352-13's code (`d32935164`), **n51** = this change on cand/a352-14's code
+(`c69167a4b`); B / N / N / B; sums and hashes equal in every run):
+
+- **l0probe point:** -0.10 / -0.04 / +0.13% (none / `l0_30` / `l0mem`). cand/a352-14 against the same b48: +0.34 /
+  +0.45 / +0.16%.
+- **l0probe ranges:** range100 +0.04 to +0.07%, range1k +0.05 to +0.08%.
+- **lsm-states** (a / b): point -0.05 / +0.09%, range1k +0.06 / +0.07%, range100 -0.03 / +0.19%. point_simple +0.21
+  / -1.40%; that cell moves about 1% between runs.
+- **The rest:**
+  - the 22 +0.02% (hashes equal; every query within 0.2%);
+  - the bulk script +0.00% (checks equal);
+  - `SELECT count(*) FROM part` -0.03%;
+  - the probe table's counters and Heap Fetches still 18.6's at every step.
+
+**Checks.**
+
+- `size_of` const asserts on both commits (above).
+- On n51's code (`c69167a4b`): the golden `a352_ios_counts`, `explain` and `stat` files, `parallel_scan` (15
+  passed) and `exec::` lib (37 passed), verify profile.
+- On the candidate's code (`2c5eca74e`, on `037ad0038`): the pg-engine lib tests (289 passed, 5 ignored), the golden
+  `a352_ios_counts`, `explain` and `stat` files, and `tools/quick-check.sh` with `QC_CHECKED=1` and
+  `QC_TESTS="parallel_scan crash_bulk storage_linked_gc crash_ctids big_tables heap_order_scan pk_clustered
+  stored_filters disk_full index_key_format storage_format storage_read_once"`. Results: clippy 16 warnings, none
+  new in a changed file; tests 200 passed in 18 binaries (QC's selection against this base leaves out `lib`, run
+  above); checked 200 passed (verify-checked); regress 51,148 / 51,150 (0 newly differing); isolation 1,647 /
+  1,648; pg_dump 14,609 passed.
+
+**Left.** Anything held inline in `ScanNode` (Kills, IosEntries, Bound) is on every point select's allocation: a
+field added there should keep the node's size (padding, narrower counters, or a box for rare state).
+
 ## Index-only scans' pg_stat counters and Heap Fetches as PostgreSQL 18.6 counts them, on both paths (agent 352)
 
 BENCH "Index-only scans' pg_stat counters and Heap Fetches" has the tables. After cand/a352-13, three counts of an
@@ -27902,7 +27957,7 @@ worker's Heap Fetches.
 - **lsm-states** (states a / b): range1k +0.07 / +0.10%, range100 +0.10 / +0.15%, point -0.15 / +0.09%, point_simple
   +0.47 / -0.18%.
 
-**The point cells, not explained.** l0probe's point cells read +55 to +150 instructions a select in each pair (n48,
+**The point cells** (explained and fixed by cand/a352-15, "Point selects: ScanNode back at its size", above: `ScanNode` grew 32 bytes). l0probe's point cells read +55 to +150 instructions a select in each pair (n48,
 n49 and n50), while b48's two runs agree within 0.1%. lsm-states' point cells are mixed (above).
 
 - These tables are past the model's size: their scans have no `Kills`. Their path through this change is
@@ -28152,6 +28207,90 @@ isolation 1,647 / 1,648, pg_dump 14,609; on `cand/a360-7`'s head (`d312b05896`, 
 pair's ratio. The rest of q11 (h7's profile): the lookup's multi-get and row decode (33%), the aggregate and its
 spill (17%), the InitPlan's second run of the same join (35% of the query: not approved). The HashAggregate's
 EXPLAIN ANALYZE batches (above) are agent 362's area.
+
+## pg_stat_*_tables: a parallel sequential scan counted once for each process that runs it (`cand/a362-17`, agent 362)
+
+`cand/a362-17`: one code commit on origin's `11cb893b8b` and this section. The difference these
+notes listed under "pg_stat (coordinator to route)" (PostgreSQL counts a parallel sequential scan
+once a participant, the engine once; round 29's golden met it on a hash join's build side) is
+closed, and that line is gone. No performance change is meant or measured: the hot paths gain
+two looks at an empty vector a statement (`Pending::flush_returned`, `count_seqscan`).
+
+**What PostgreSQL 18.6 counts** (the pinned image, forced parallel plans, each case three times,
+`pg_stat_force_next_flush()` before every reading):
+
+| plan | seq_scan | seq_tup_read |
+|---|---|---|
+| Parallel Seq Scan under a Gather or Gather Merge, w workers launched | 1 + w | the rows, once |
+| the same, `parallel_leader_participation = off` | 1 + w (the leader starts its scan in ExecSeqScanInitializeDSM all the same) | the rows, once |
+| the same, no worker launched (`max_parallel_workers = 0`) | 1 | the rows, once |
+| both sides of a Parallel Hash Join; each member of a Parallel Append | 1 + w each | each one's rows, once |
+| a plain Seq Scan below a Hash that isn't parallel, in the Gather's part | one for each process running the part: w, and the leader if it takes part | the table's rows for each of them |
+| inside a transaction, before the leader reports | pg_stat_xact_user_tables: 1 (the leader's); pg_stat_user_tables already has the workers' w | |
+| EXPLAIN ANALYZE | as the statement run | |
+
+Not constant on PostgreSQL itself, so not matched and not in the golden: a plain Hash's input
+when its outer side is small (a process that gets no outer row never builds its table: 20,000
+outer rows gave one scan of the inner table, 60,000 gave three, every time); the rows read under
+a LIMIT above a Gather; and index scans: a full parallel index-only scan and a parallel bitmap
+heap scan add idx_scan 1 (the engine's already), a ranged Parallel Index Scan or Index Only Scan
+added 3 in one run and 2 in the next three (idx_tup_read 49,903 then 49,902). idx_scan is
+untouched; agent 352's `cand/a352-14` pins the index-only counts.
+
+**How the engine counts it now.**
+- `sql/explain.rs`: `gather_nodes` lists, for each Gather, the Seq Scan nodes of its part
+  (`GatherAt::seq_scans`, `SeqScanAt { rel, whole }`): the parallel ones, and (`whole`) the
+  plain ones below a Hash that isn't parallel. A plain scan elsewhere in a part is a nested
+  loop's inner side, rescanned a row of the outer side whoever has it: its scans add up to the
+  outer rows however many processes there are, and it is left out. Not past another Gather.
+- `exec/parallel_part.rs`: `of_explain` keeps them by table (`Gather::seq_scans`; the table
+  comes from EXPLAIN's node, `ExNode::seq_rel`, not from the executor's plan: EXPLAIN's tree of
+  a join order made again has nodes the executor's plan doesn't, which is how three plans of
+  `parallel_scan`'s joins went uncounted at first).
+  `count_scans`, called by `launch` with the workers each Gather got, counts one scan a worker
+  for each of them (`pgstat::count_worker_scans`: straight into the shared entry, with its
+  last_seq_scan, as the workers report at their exit before the leader's statement ends) and
+  notes the `whole` tables (`pgstat::Whole`). The leader's own scan is the one the executor
+  counts when it opens its scan, as before.
+- `exec/pgstat.rs`: for a `Whole` table, `Pending::flush_returned` counts the rows the executor's
+  one scan read for each worker too, in `Pending::whole_rows`, apart from the backend's own
+  counts (pg_stat_xact_*_tables shows the leader's); with the leader taking no part the scan
+  and its rows are the workers' alone (`count_seqscan` skips, the rows go to the workers
+  only). `WorkerScans`, held by `Launched`, ends this when the workers exit (`end_whole`: the
+  rows into the shared entries). A statement run inside another (a function's query) adds its
+  tables after the outer one's and takes them off again.
+- A table's rows are counted so only when every scan of it in the statement's plan tree is
+  such a `whole` scan (`Gather::seq_scans`' third field): the rows are counted by table, not
+  by plan node. A statement that also reads the table another way gets the scans right and
+  the rows as before (the one scan's). Scans inside expressions' sub-selects are not looked at.
+- Sessions without a backend of their own (`Cluster::has_backend`, new; the golden harness's,
+  an embedded session's) launch no worker processes (pg_stat_activity and pg_stat_database
+  have none, as before), but their plans' parts run as planned and EXPLAIN ANALYZE shows the
+  workers launched: `launch` counts for them the workers planned that max_parallel_workers
+  allows. EXPLAIN ANALYZE, which never launches, counts the planned ones
+  (`count_scans_planned`, called beside `parallel_part::prepare` in `session/utility.rs` and
+  `session/explain_spi.rs`).
+
+**Tests.** Golden `a362_parallel_scan_stats` (recorded from PostgreSQL 18.6): the table's cases
+with EXPLAIN (COSTS OFF) of each plan shape, last_seq_scan stamped, and both views inside a
+transaction. `a362_hash_build` reads seq_scan again (3 and 24,202 for the build side).
+`parallel_scan::parallel_workers_use_execution_context_after_parse` (a registered backend, two
+workers launched an execution) checks seq_scan +3 beside the workers' counts. Three tests of
+`parallel_scan` compared a parallel run's seq_scan with the serial run's as equal
+(`parallel_scans_match_serial`, `parallel_joins_match_serial`, `probe_keys_read_from_an_index`):
+they now expect the workers' scans on top (`worker_scans`: the workers planned for each
+Parallel Seq Scan of the table their plans show); the rows read are equal as before. Five mutants fail
+the golden: a worker's scan left out, the workers' rows not multiplied, the leader's scan
+counted when it takes no part, a plain Hash's input not found, max_parallel_workers ignored for
+a session without a backend. A sixth passes it: `end_whole` taking the workers' tables off
+before the rows still waiting in `Pending::returned_run` are counted. That matters only when
+the table read whole is the last one the statement reads rows of, and a hash join reads its
+build side first: no query was found that makes it so, and no test covers the order.
+
+**Left.** A nested loop's inner Materialize, a merge join's inner Sort and other subtrees a
+part's processes each run once were not measured on PostgreSQL and are not counted a process;
+by the executor's shape they would be, as a plain Hash's input is. The cases above that vary on
+PostgreSQL itself stay the engine's one count.
 
 ## Analytic CPU, round 29: a scan's workers send a hash join's inner rows as one buffer a batch, unique integer keys mapped in one pass; q14's build side (`cand/a362-12`, agent 362)
 
@@ -30209,6 +30348,10 @@ format 4's alone), format 5 not.
 check without its overhead); against format 4 DELETE +15.6%, VACUUM +4.5%, ANALYZE +8.2%, the rest as
 `cand/a356-9` below. The default stays off.
 
+**`cand/a356-13`** (plain dist, **r35** on `07ca513eca`; the encoder, -2.3% / -4.4% a block): the
+TPC-H SF1 load with format 5 -0.55%, format 5's DELETE -0.35% with the rewrite writing columns;
+nothing else in the table moves. The default stays off.
+
 **`cand/a356-12`** (plain dist, **r34** on `643b19381a`; the encoder, -3.4% a block): format 5's
 DELETE -0.8% with the rewrite writing columns; nothing else in the table moves. The default stays off.
 
@@ -30331,6 +30474,63 @@ unit tests and `parallel_scan`, switch off and on: pass.
 **Left**: format 5's DELETE +15.6%, ANALYZE +8.2% and VACUUM +4.5% against format 4. How to go on
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
+
+## Storage format 5: the column encoder reads a string's one-byte length and a numeric's bytes without a copy call (`cand/a356-13`, agent 356)
+
+Measured on origin's `07ca513eca` (`cand/a356-12` in; the bulk DELETE's rewrite there still writes
+columns); handed in rebased onto `037ad00386`, which doesn't touch `storage/colblock.rs` (the patch
+applied as it was). Builds, plain dist: **h16** that head, **r35** this candidate on it (`d8b89cc48a`). BENCH
+"Storage format 5, cand/a356-13" has every cell. This is the second of the coordinator's (A)
+candidates; format 5 only, and the same blocks.
+
+**Where it was.** A profile of the encoder on a block of TPC-H lineitem's rows (the example's
+`LINE=1`: ints, four numerics, three dates, short strings and a comment; about 4.4k instructions a
+row):
+- the string dictionary's key (`str_key`) copied up to 8 bytes into a word twice per string, with a
+  call to `memcpy` each time: about 14% of `encode_in`;
+- `num_parts` copied a numeric's 1-8 bytes into a word, a `memcpy` call per numeric: about 8%;
+- `str_body` parsed every string's length as a varint and checked its encoding.
+
+**What changed.**
+- `str_body` takes a length under 128 from its one byte, and the body is the rest. That is the same
+  answer the varint parse gives for those.
+- `str_key` loads its two words where the string has 8 bytes, and a shorter one a byte at a time.
+  The keys are the same as before.
+- `num_parts` reads the numeric's value with one load of the value's last 8 bytes, shifted and
+  sign-extended, or a byte at a time when the value is shorter than 8 bytes. The parts are the same.
+- Tried and dropped: one pass over a column's tags instead of three. It was +5.6% on the bulk block:
+  the three passes vectorize, and the one branchy pass doesn't.
+
+**Measured.**
+- Blocks under `perf stat` (user instructions, 20,000 blocks, per block):
+  - the bulk table's 200 rows: 201.3k -> 196.6k (-2.3%);
+  - lineitem's 80 rows: 359.2k -> 343.3k (-4.4%).
+- The TPC-H SF1 load with format 5 (`load2.sh`, two alternating pairs, the clean close counted):
+  h16 691.74 / 692.36 G, r35 688.17 / 688.29 G, -0.55%.
+- Gate (r35 against h16, two alternating pairs):
+  - Format 5: DELETE -0.34 / -0.35%, the 22 -0.04 / +0.01%, the other bulk steps within their
+    spread.
+  - Switch off: within the spread (point selects +0.69 / +0.69% with 2-3 cores of foreign load;
+    nothing of format 4's changed).
+
+**Checks** on `d8b89cc48a` (this code):
+- Quick-check (`QC_CHECKED=1`) with the switch off: 430 tests in 20 binaries, verify-checked,
+  regress, isolation, pg_dump, crash seeds 1-3 x 2.
+- Quick-check with the switch on (the diagnostic commit: 2,671 of 7,175 blocks written as column
+  blocks in regress): the same. The disk guard stopped the first switch-on run at 52 GB free; it
+  was run again whole.
+- With the switch on, `disk_full`, the full-disk power cut with column blocks and the L0 merge's:
+  pass.
+- `tools/crash-binary.py` on r35 with `ROLL_COLBLOCKS=1`: seeds 1-5, `--power drop` seeds 1-5 and
+  `--kinds rewrite` seeds 1-5: pass.
+- The storage unit tests and `parallel_scan`, switch off and on: pass.
+
+On the commit rebased onto `ed3e47c5b7` (before `037ad00386`'s four commits, which touch other files), the all-targets check (`--features powerloss`) and the
+storage unit tests, switch off and on: pass.
+
+**Next in (A)**: the split's span and tag stores, a column at a time with a cursor a row (about a
+quarter of the encoder). The round-trip check is a third of the encoder, and how far it may be
+trimmed is the user's call.
 
 ## Storage format 5: the column encoder's split steps by each column's first tag; its string dictionary compares a word before the bytes (`cand/a356-12`, agent 356)
 

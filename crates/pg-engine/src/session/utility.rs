@@ -981,6 +981,7 @@ impl Session {
             let _frac = crate::scoped::set(&crate::sql::explain::CURSOR_FRACTION, frac, "explain::CURSOR_FRACTION");
             let mut run = None;
             let mut plan = (bq.plan.clone(), bq.hidden_rtes);
+            let mut worker_scans = None;
             if o.analyze {
                 // (The join trees whose parallel plans EXPLAIN shows are the ones run.)
                 if ctas.is_none()
@@ -991,6 +992,8 @@ impl Session {
                 if ctas.is_none() {
                     let gathers = crate::exec::parallel_part::gathers(&plan.0, &bq.perms.locks, ctx);
                     crate::exec::parallel_part::prepare(&gathers, &[], ctx);
+                    // (The workers' scans in pg_stat_*_tables, until the statement ends.)
+                    worker_scans = Some(crate::exec::parallel_part::count_scans_planned(&gathers, ctx));
                 }
                 let instr = std::rc::Rc::new(crate::exec::Instr::default());
                 *ctx.instr.borrow_mut() = Some(instr.clone());
@@ -1004,6 +1007,7 @@ impl Session {
                     Some(node) => crate::session::ddl::execute(ctx, node, "").map(|_| ()),
                     None => crate::exec::run_discard(&plan.0, ctx),
                 };
+                drop(worker_scans.take());
                 *ctx.instr.borrow_mut() = None;
                 r?;
                 if let Some(ran) = ctx.explained.borrow_mut().take() {

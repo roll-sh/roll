@@ -4296,8 +4296,10 @@ pub struct Kills {
     /// The key columns of the last row returned in the first range, and keys returned
     /// since the last marking.
     at: Option<Vec<u8>>,
-    since: usize,
-    every: usize,
+    /// (u32s: `every` stops at 1024. With `pending` one word, the marker is the size it was
+    /// before `pending`: `ScanNode` holds it inline.)
+    since: u32,
+    every: u32,
     /// Every heap page all-visible when the scan began, if it was found so: no entry can
     /// be dead while that holds, so there is nothing to mark.
     visible: Option<crate::catalog::heapsim::VisWatch>,
@@ -4308,11 +4310,9 @@ pub struct Kills {
     queued: Option<(Option<Vec<u8>>, Option<Vec<u8>>)>,
     queued_once: bool,
     /// The entries its marks walked (those not LP_DEAD already: what _bt_readpage returns,
-    /// idx_tup_read), the rows the scan reported (`passed`, `rows_read`), and the entries
+    /// idx_tup_read) less the rows the scan reported (`passed`, `rows_read`) and the entries
     /// past those rows it has counted (`take_read`).
-    walked: u64,
-    rows: u64,
-    counted: u64,
+    pending: i64,
 }
 
 impl Kills {
@@ -4345,7 +4345,7 @@ impl Kills {
             .then(|| ctx.txn.borrow().xid_if_assigned());
         let strip = |k: &[u8]| k.strip_prefix(prefix).map(<[u8]>::to_vec);
         let ranges = ranges.iter().map(|(lo, hi)| (strip(lo), strip(hi))).collect();
-        let mut k = Kills { db: ctx.sess.db.clone(), table, index, prefix: prefix.to_vec(), temp, rev, ranges, from: None, at: None, since: 0, every: 1, visible, queued: None, queued_once: false, walked: 0, rows: 0, counted: 0 };
+        let mut k = Kills { db: ctx.sess.db.clone(), table, index, prefix: prefix.to_vec(), temp, rev, ranges, from: None, at: None, since: 0, every: 1, visible, queued: None, queued_once: false, pending: 0 };
         k.from = k.start();
         Some(k)
     }
@@ -4380,7 +4380,7 @@ impl Kills {
                 k.since = 0;
                 k.every = 1;
                 k.queued_once = false;
-                (k.walked, k.rows, k.counted) = (0, 0, 0);
+                k.pending = 0;
                 if k.temp.is_some() {
                     k.temp = Some(ctx.txn.borrow().xid_if_assigned());
                 }
@@ -4412,7 +4412,7 @@ impl Kills {
     /// A row whose entry's key columns are `key` (a storage key, the index's prefix first)
     /// comes out: the entries before it were passed.
     pub fn passed(&mut self, key: &[u8]) {
-        self.rows += 1;
+        self.pending -= 1;
         if self.visible.as_ref().is_some_and(crate::catalog::heapsim::VisWatch::holds) {
             return;
         }
@@ -4489,7 +4489,7 @@ impl Kills {
 
     /// `n` rows the scan returned without `passed` (a parallel scan's chunks').
     pub fn rows_read(&mut self, n: u64) {
-        self.rows += n;
+        self.pending -= n as i64;
     }
 
     /// The index tuples its marks walked past the rows the scan returned, not taken yet:
@@ -4497,9 +4497,9 @@ impl Kills {
     /// new ones), which PostgreSQL's index scan reads and counts in idx_tup_read too. (The
     /// rows whose entries no mark has walked yet count against them: never more than were.)
     pub fn take_read(&mut self) -> u64 {
-        let n = self.walked.saturating_sub(self.rows).saturating_sub(self.counted);
-        self.counted += n;
-        n
+        let n = self.pending.max(0);
+        self.pending -= n;
+        n as u64
     }
 
     /// Nothing left to mark: dropping it now or later does nothing (a scan that ended,
@@ -4523,7 +4523,7 @@ impl Kills {
             None => Vis::new(xids).with_multis(&self.db.multis),
         };
         let walked = mark_passed(&self.db, self.table, self.index, &v, &[(lo.as_deref(), hi.as_deref())], true, false);
-        self.walked += walked.map_or(0, |e| e.len() as u64);
+        self.pending += walked.map_or(0, |e| e.len() as i64);
     }
 }
 

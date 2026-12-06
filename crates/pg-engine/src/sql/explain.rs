@@ -530,6 +530,8 @@ struct ExNode {
     win_seq: usize,
     /// A CTE Scan: its CTE's id (its tuplestore's counters, `exec::cte_key`).
     cte_id: Option<usize>,
+    /// A Seq Scan of a table: the table (0: not one). For `gather_nodes`.
+    seq_rel: u32,
     /// An Append member's columns as a node above names them (a set operation's sort).
     out_names: Vec<String>,
     node_type: &'static str,
@@ -13137,7 +13139,11 @@ impl Builder<'_, '_> {
                 n.operation = Some("Select");
                 n
             }
-            _ => ExNode::new("Seq Scan"),
+            _ => {
+                let mut n = ExNode::new("Seq Scan");
+                n.seq_rel = t.oid;
+                n
+            }
         };
         let schema = self.ctx.catalog().schema_name(t.schema).to_string();
         self.target(
@@ -21590,6 +21596,20 @@ pub struct GatherAt {
     pub workers: usize,
     /// The Parallel Hash Joins of its part.
     pub parallel_hashes: Vec<ParallelHash>,
+    /// The sequential scans of its part every process running the part starts (`SeqScanAt`).
+    pub seq_scans: Vec<SeqScanAt>,
+}
+
+/// A Seq Scan of a Gather's part, as the processes running the part run it: a Parallel Seq
+/// Scan, which the leader and each worker start once and read between them; or (`whole`) a
+/// plain one below a Hash that isn't parallel, which every process running the part reads
+/// to its end for its own table. (pg_stat_*_tables counts each process's scan.)
+#[derive(Clone, Copy, Debug)]
+pub struct SeqScanAt {
+    /// Its table. (Not its plan node: EXPLAIN's tree may be of a plan made again, whose
+    /// nodes aren't the executor's.)
+    pub rel: u32,
+    pub whole: bool,
 }
 
 /// A Parallel Hash Join: its inner side's plan node (the Parallel Hash's) and what
@@ -21688,11 +21708,30 @@ fn gather_nodes(n: &ExNode, leader: bool, out: &mut Vec<GatherAt>) {
         }
         n.children.iter().for_each(|c| parallel_hashes(c, leader, out));
     }
+    // (The Seq Scans of a Gather's part, not past another Gather: the parallel ones, and
+    // the plain ones below a Hash that isn't parallel. A plain scan elsewhere in the part is
+    // a nested loop's inner side, run again for each outer row whoever has it: its scans
+    // add up to the outer rows however many processes there are.)
+    fn seq_scans(n: &ExNode, hashed: bool, out: &mut Vec<SeqScanAt>) {
+        if matches!(n.node_type, "Gather" | "Gather Merge") {
+            return;
+        }
+        if n.node_type == "Seq Scan" {
+            if n.seq_rel != 0 && (n.parallel_aware || hashed) {
+                out.push(SeqScanAt { rel: n.seq_rel, whole: !n.parallel_aware });
+            }
+            return;
+        }
+        let hashed = hashed || (n.node_type == "Hash" && !n.parallel_aware);
+        n.children.iter().for_each(|c| seq_scans(c, hashed, out));
+    }
     if matches!(n.node_type, "Gather" | "Gather Merge") {
         let workers = n.details.iter().map(|d| if let Detail::Workers(w) = d { *w } else { 0 }).sum();
         let mut parallel = Vec::new();
         n.children.iter().for_each(|c| parallel_hashes(c, leader, &mut parallel));
-        out.push(GatherAt { part: n.children.first().and_then(first_key), workers, parallel_hashes: parallel });
+        let mut scans = Vec::new();
+        n.children.iter().for_each(|c| seq_scans(c, false, &mut scans));
+        out.push(GatherAt { part: n.children.first().and_then(first_key), workers, parallel_hashes: parallel, seq_scans: scans });
     }
     n.children.iter().for_each(|c| gather_nodes(c, leader, out));
 }
