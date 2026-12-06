@@ -3350,6 +3350,50 @@ async fn a_flow_edited_after_a_change_branched_is_no_false_diff() {
     passes_until(&e, "the new steps compared", || checkpoint().is_some_and(|p| p.base_percent == Some(0.0) && p.base_none.is_none())).await;
 }
 
+/// A flow whose step can't run on a change's preview fails there, at that step and saying why:
+/// its last run says so, and the change's visual review lists it failed and holds its checkpoint
+/// for someone, whatever its picture (`required`: what roll code's landing reads). A flow that
+/// fails the same way on main is main's: broken on main, and nothing holds the change.
+#[tokio::test]
+async fn a_failed_flow_holds_the_change_unless_main_fails_the_same_way() {
+    use roll_previews::flows::{FlowFailure, FlowState};
+    let e = env(json!({ "enabled": true, "visual_review": "required", "github": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
+    *e.apps.shot.lock() = Some(grey(0));
+    e.code.open(change("chg_ff", 1));
+    let chg = || e.engine.store.row_by_change("chg_ff").unwrap().unwrap();
+    let review = || e.engine.store.preview(&chg().id).unwrap().visual_review;
+    passes_until(&e, "the change's first review", || e.engine.store.row_by_change("chg_ff").unwrap().is_some() && review().is_some()).await;
+    let base = e.engine.store.rows(Some(&e.project)).unwrap().into_iter().find(|r| r.change_id.is_none()).unwrap();
+    let session = keep_checkout_session(&e, &chg().id);
+    let (flow, _) = e.engine.make_flow(&e.project, &chg().id, "checkout", roll_previews::engine::flows::FlowSource::Session(session), "ada").await.unwrap();
+    passes_until(&e, "main's checkpoint", || e.engine.store.page_checks(&base.id).unwrap().iter().any(|p| p.path == "flow:checkout.1")).await;
+    // The change's next push took "#add" away: the flow's first step can't run there.
+    let gone = FlowFailure { step: 1, why: "click #add: nothing matched".into() };
+    let report = roll_previews::PageReport { step: Some(gone.why.clone()), step_at: Some(gone.step), ..Default::default() };
+    e.apps.page_report.lock().insert("flow:checkout.1".into(), report);
+    e.code.edit("chg_ff", |c| c.head = "cs_ff2".into());
+    let result = || review().and_then(|v| v.flows.into_iter().find(|f| f.name == "checkout"));
+    passes_until(&e, "the change's flow failed", || result().is_some_and(|f| f.state == FlowState::Failed)).await;
+    assert_eq!(result().unwrap().failed.as_ref(), Some(&gone));
+    let v = review().unwrap();
+    let page = v.pages.iter().find(|p| p.path == "flow:checkout.1").expect("its checkpoint under review");
+    assert_eq!((page.percent, page.failed.as_ref()), (0.0, Some(&gone)), "under review for the failure alone: its picture is main's");
+    assert!(v.required && v.state == VisualState::Changed, "{v:?}");
+    let ran = e.engine.store.flow(&e.project, &flow.id).unwrap().unwrap().last_run.unwrap();
+    assert_eq!((ran.preview.as_str(), ran.failed.as_ref()), (chg().id.as_str(), Some(&gone)));
+    // Main fails the same way: the flow edited (a wait first), main replays it at once and it
+    // fails there too. The change's next push is no longer held by it.
+    let mut steps = flow.steps.clone();
+    steps.insert(0, roll_previews::flows::FlowStep::Wait(100));
+    e.engine.update_flow(&e.project, &flow.id, None, Some(&steps), Some(1), "ada").await.unwrap();
+    let main_failed = || e.engine.store.page_checks(&base.id).unwrap().into_iter().any(|p| p.path == "flow:checkout.1" && p.step_at == Some(1));
+    passes_until(&e, "main's replay of the new steps failing", main_failed).await;
+    e.code.edit("chg_ff", |c| c.head = "cs_ff3".into());
+    passes_until(&e, "the change's flow broken on main", || result().is_some_and(|f| f.state == FlowState::BrokenOnMain)).await;
+    let v = review().unwrap();
+    assert!(!v.pages.iter().any(|p| p.path == "flow:checkout.1") && v.state == VisualState::Unchanged, "nothing holds it: {v:?}");
+}
+
 /// A flow made or edited wakes only main's preview (what the changes are compared with), never a
 /// branch's; and a run that fails is tried once more, then waits for the flows or the head to
 /// change instead of starting a browser at every converge.

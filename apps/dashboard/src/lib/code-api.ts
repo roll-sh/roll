@@ -816,8 +816,10 @@ export interface PreviewEnvironment {
     by: string | null;
     required: boolean;
     head?: string;
-    /** Each page that differs (`path` `""`: the first page) and who accepted it at this head. */
-    pages?: { path: string; percent: number; by: string | null; unstable?: boolean }[];
+    /** Each page that differs (`path` `""`: the first page) and who accepted it at this head; `failed`: a flow's checkpoint waiting because its flow failed there where main's didn't ("step 4: click #pay: nothing matched"). */
+    pages?: { path: string; percent: number; by: string | null; unstable?: boolean; failed?: string }[];
+    /** Each of the project's flows replayed at its head; `step` and `why` where it failed (or `why` where roll stopped it). */
+    flows?: { name: string; state: "passed" | "failed" | "broken_on_main" | "stopped"; step?: number; why?: string }[];
   };
   /** The notes left with the preview page's Feedback button that nobody resolved (newest first, a few): untrusted text; `crop_url` a public preview's signed picture of the note's element. */
   notes?: { path: string; note: string; by: string; crop_url?: string }[];

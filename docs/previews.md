@@ -3617,6 +3617,16 @@ service's: "Notes on every preview", below).
     - `{"wait": ms}` (up to 5 s): never derived; the editor can add one.
     - `"shot"`: a checkpoint, where the flow takes a screenshot. A derived flow has one at its
       end; the editor can add more after any step, 3 at most.
+    - Assertions, never derived: the team adds them in the editor, at any point before the last
+      checkpoint (one after it would never run, so it's a 400). `{"text": words}`: the words are
+      on the page (its rendered text, spaces collapsed; 1 to 100 characters, no control
+      characters); `{"present": selector}` and `{"absent": selector}`: an element the selector
+      matches is shown (it has a box: `display: none` and a detached one aren't), or none is;
+      `{"path": path}`: the page's URL path is it (a page path, no query). Selectors are the
+      recorder's grammar (below), and an assertion's words and selector go into the browser as
+      JSON string literals, only ever compared: nothing a page, a recording or the team supplies
+      is run. Each is waited for up to 5 s, as a step's element is (the page may still be
+      answering the step before), then fails the flow at its step.
 
     A recording is one page load (the recorder starts again on each), so a flow starts with
     loading its page. A click that navigates (a link, a form) is replayed as the click, and the
@@ -3637,8 +3647,11 @@ service's: "Notes on every preview", below).
     service again (below), against each new head of every
     preview of the repo its recording came from, on that service (a project with several repos
     runs each flow only where it was recorded), main's preview too. Each checkpoint is a page of
-    its own, `flow:<name>.<n>`: the run loads the flow's page and replays its steps up to that
-    checkpoint, then takes the picture and its checks as it does a state's. They're
+    its own, `flow:<name>.<n>`, taken on one replay of the flow: the run loads the flow's page,
+    replays its steps to its first checkpoint and takes the picture and its checks as it does a
+    state's, then goes on from that page to the next checkpoint, and so on. A flow with three
+    checkpoints places its order once, as the person who recorded it did, not once a checkpoint.
+    They're
     screenshotted, checked, compared with main's same checkpoint, grouped, reviewed and accepted
     as every other page, so a required `visual_review` holds the change on them. A flow made, or
     its steps changed, is replayed at once by main's preview only (its repo's default branch's,
@@ -3649,7 +3662,8 @@ service's: "Notes on every preview", below).
     flows or the head to change instead of starting a browser at every converge. A checkpoint is
     one of the flows' run's 10 pages, and the ones past them are said as pages are (`skipped`).
   - **Compared only with the same steps.** Each checkpoint's picture keeps a digest of what it
-    shows: the flow's page and its steps up to that checkpoint (and why it stopped, where it
+    shows: the flow's page and its steps up to that checkpoint (its earlier checkpoints among
+    them: the one replay took every step before it, assertions too, and why it stopped, where it
     stopped short), the flows replayed before it in the same run, whole (the data it starts on is
     what they left on the copy), and whether it ran on a copy or on the preview's own data. A change's checkpoint is compared with main's at the change's merge base
     only when the digests match, so a flow edited after a change branched (the change still on
@@ -3686,10 +3700,10 @@ service's: "Notes on every preview", below).
       Taking a point only when nobody visited since the last run would leave main's preview,
       which people use, drifting. A copy costs what saving a point does plus one cold start, and
       it never touches what serves.
-    - **Within a run.** Flows run one after another, by name, on the one copy, and each
-      checkpoint replays its flow from the page's load: so a checkpoint starts from the copy plus
-      what its own earlier checkpoints and the flows before it did. Its digest covers all of that
-      (above), so it's compared only with main's checkpoint that started the same way. A fresh
+    - **Within a run.** Flows run one after another, by name, on the one copy, each replayed once
+      from its page's load: so a checkpoint shows the copy plus what the flows before it did and
+      its own flow's steps up to it, each once. Its digest covers all of that (above), so it's
+      compared only with main's checkpoint that got there the same way. A fresh
       copy and run per flow would cost about 12 s a flow more (the copies, a cold start, a
       browser run and the deletes, measured below), up to a minute for a project's 5, for
       comparisons the digest already keeps honest.
@@ -3732,14 +3746,47 @@ service's: "Notes on every preview", below).
       sleep and cold start on top, in front of the people using the preview.
   - **Bounds.** 5 flows a project, 30 steps a flow, 3 checkpoints. A replay waits for each step's
     element up to 5 s (the page may still be loading what the click asked for) and has 20 s for
-    all of its steps. The first step that fails ends it, and is said (`step`), as a state's is.
-    A flow stays on the preview's own origin: before each step, a page that has left it (a link
-    to another host, a redirect) ends the replay there, with the step said, and nothing is
-    clicked or typed on it. A checkpoint is checked too, after its picture: a page another
-    origin serves then (a click that navigated away just before it) is replaced by a blank page,
-    its picture and checks with it, and the step says "the page left the preview's origin". A replay types and clicks only what the recording held: the editor
-    may remove steps, fill a typed step's value, and add waits and checkpoints, but a click,
-    typing or key on an element the recording didn't name is a 400.
+    all of its steps, the whole flow's. The first step that fails ends it, and fails the flow
+    there (below). A flow stays on the preview's own origin: before each step, a page that has
+    left it (a link to another host, a redirect) ends the replay there, failing at that step,
+    and nothing is clicked or typed on it. A checkpoint is checked too, after its picture: a page
+    another origin serves then (a click that navigated away just before it) is replaced by a
+    blank page, its picture and checks with it, and the flow fails at the checkpoint, saying "the
+    page left the preview's origin". A replay types and clicks only what the recording held: the
+    editor may remove steps, fill a typed step's value, and add waits, checkpoints and assertions,
+    but a click, typing or key on an element the recording didn't name is a 400.
+  - **A failed flow is its own result**, not only a picture (Meticulous flags a replay that
+    diverges; Chromatic's interaction tests fail on their own). A replay fails at its first step
+    that can't run (an element that never appears, a key on nothing, a page that left the
+    origin, the 20 s spent) or assertion that doesn't hold, and says which: `step_at` (1 on, of
+    the flow's steps as listed, checkpoints counted) and why (`step`: `click #pay: nothing
+    matched`, `text "Order placed" isn't on the page`, `path is /orders: it's /cart`). The
+    checkpoint after it is taken where it stopped, and so are the ones after that (the flow
+    goes no further). roll stopping it before a typed step without its value isn't a failure:
+    that checkpoint says only `step`, and the flow is `stopped`.
+    - **Each flow's result** on a change's preview is in its visual review
+      (`visual_review.flows[]`: `{name, state, failed?: {step, why}, page?, stop?}`): `passed`,
+      `failed`, `broken_on_main` or `stopped`; and on the flow's last run (`last_run.failed`).
+      Main's result for the same steps is the checkpoint's `against.flow_main` (`null`: it
+      passed there), read from main's run at the change's merge base, else from main's latest
+      run (which replays a flow at once when it's made or edited), whichever replayed the same
+      steps (the digest above).
+    - **It holds the change** through the project's `visual_review` rule, as a page under review
+      does: a flow failed on the change and not the same way on main (main's same steps pass,
+      fail at another step or for another reason, or main hasn't replayed them) puts its failing
+      checkpoint in `visual_review.pages` with `failed`, whatever its picture, and the review is
+      `changed` until someone accepts that page (not the change's author, as for any page) or a
+      push fixes it. `roll/visual` fails ("Flow checkout failed at step 1: click #add: nothing
+      matched: fix it, or accept it in roll"), the comment says it, and with `required` roll
+      code's landing waits ("its flow checkout failed at step 1: click #add: nothing matched,
+      where main's doesn't: fix it, or someone else accepts it on its preview"). A rule of its own
+      (`flows: off | check | required`) was the other way; the flows' checkpoints are already
+      the visual review's pages, accepted, refused and carried forward there, so a failure joins
+      them rather than needing a second rule, status and setting for the same pages.
+    - **Broken on main.** A flow that fails at the same step for the same reason on main's same
+      steps is main's, not the change's: `broken_on_main`, said in the sheet, on the change and
+      under the checkpoint ("fails the same way on main"), and it holds nothing.
+
   - **Whose recordings.** Only a team visitor's: a session (only ever kept for a team visitor), or
     a note's recording that a team visitor's page sent (never a share link's guest's). Never from
     a fork's preview, whose page is a stranger's code, and so are its selectors. Only the
@@ -3762,14 +3809,24 @@ service's: "Notes on every preview", below).
     run), each opening its steps: give a typed step's value, put a checkpoint after a step, take
     a step out, rename it, delete it. A flow's checkpoints show in the visual review as
     "checkout flow · 1", with the step it stopped at, in the sheet's States row. A flow whose last
-    run was on the preview's own data says so under it in the list, and why.
+    run was on the preview's own data says so under it in the list, and why. A flow's last run
+    says "passed" or "failed at step 3: …" in the list, and the editor marks that step. The
+    editor adds a check after any step or first ("text is visible", "element is shown",
+    "element isn't shown", "URL path is"). The preview's sheet and the change's preview panel list
+    each flow that didn't pass: failed (red), broken on main, or stopped; a failed checkpoint in
+    the review says "failed at step 1" where a page says its percent.
   `a_flow_from_a_recording_replays_and_its_checkpoint_is_reviewed`,
   `a_typed_step_without_its_value_is_never_replayed`, `a_forks_preview_runs_no_flow_before_approval`,
   `a_flow_edited_after_a_change_branched_is_no_false_diff`,
-  `a_flow_edit_rescreenshots_only_main_and_a_failed_run_waits` (`tests/engine.rs`),
+  `a_flow_edit_rescreenshots_only_main_and_a_failed_run_waits`,
+  `a_failed_flow_holds_the_change_unless_main_fails_the_same_way` (`tests/engine.rs`),
+  `a_flow_with_several_checkpoints_replays_once`,
+  `an_assertion_that_doesnt_hold_fails_the_flow_at_its_step` (`tests/shot.rs`: the real `shot.js`
+  in Playwright's image, skipped without it), `assertions_go_anywhere_and_stay_bounded`,
   `an_unnamed_password_field_ends_the_flow`, `a_listed_flow_says_a_given_value_is_set_without_it`
   (`flows::tests`), `flow_routes_are_the_project_admins` (`roll-access`'s catalogue),
-  `preview-flows.test.tsx`; on a copy of its data:
+  `blockers_keep_changes_out_of_the_queue` (code-control's `tests/queue.rs`: a failed flow's
+  blocker), `preview-flows.test.tsx`; on a copy of its data:
   `a_flows_writes_never_reach_the_data_the_next_run_starts_from`,
   `data_a_person_wrote_isnt_lost_to_a_flows_run`,
   `a_branch_that_cant_be_copied_runs_flows_on_the_previews_own_data_and_says_so`
@@ -4097,10 +4154,10 @@ every route rolld serves under `/v1/previews` with one.
 | `GET /v1/previews/projects/{project}/hooks` | | `{hooks: [{id, name, branches, created_at, fired_at, made_by}]}` (never their secrets) |
 | `POST /v1/previews/projects/{project}/hooks` | `{name, branches?}` (1–64 characters; globs, `["*"]` by default; at most 20 hooks a project) | 201 `{hook, path}`: `path` is `/v1/previews/hooks/rlb_…`, shown only here (kept as its SHA-256). It's the caller's, as the bypass secret is |
 | `DELETE /v1/previews/projects/{project}/hooks/{hook}` | | 204 |
-| `GET /v1/previews/projects/{project}/flows` | | `{flows: [{id, name, page, steps, recorded, from: {preview, repo?, service?, session?, note?}, by, at, changed_by, changed_at, version, to_give, last_run?: {preview, head, at, checkpoints: [{page, step?}], on_copy, own_data?}}], log: [{flow, name, what, by, at, version}]}` ("Flows: recorded sessions as regression tests"): the project's flows by name, and the latest 50 makes, changes and deletes (`what`: `made`, `changed` or `deleted`). A typed step's given value is only said to be (`{"type": [selector, {"set": true}]}`). `from.repo` and `from.service`: where it runs (none on a flow made before they were kept: every preview's first service). `to_give`: its typed steps still without a value. `last_run.on_copy`: it ran on a copy of the preview's data, deleted after; `own_data`: why it ran on the preview's own data instead, where what it wrote stays (neither on a run from before flows ran on copies). Read as the project's previews are. MCP: `previews_list_flows` |
+| `GET /v1/previews/projects/{project}/flows` | | `{flows: [{id, name, page, steps, recorded, from: {preview, repo?, service?, session?, note?}, by, at, changed_by, changed_at, version, to_give, last_run?: {preview, head, at, failed?: {step, why}, checkpoints: [{page, step?}], on_copy, own_data?}}], log: [{flow, name, what, by, at, version}]}` ("Flows: recorded sessions as regression tests"): the project's flows by name, and the latest 50 makes, changes and deletes (`what`: `made`, `changed` or `deleted`). A typed step's given value is only said to be (`{"type": [selector, {"set": true}]}`). `from.repo` and `from.service`: where it runs (none on a flow made before they were kept: every preview's first service). `to_give`: its typed steps still without a value. `last_run.failed`: the step it failed at (1 on, checkpoints counted) and why, none when it passed or roll stopped it before a value to give. `last_run.on_copy`: it ran on a copy of the preview's data, deleted after; `own_data`: why it ran on the preview's own data instead, where what it wrote stays (neither on a run from before flows ran on copies). Read as the project's previews are. MCP: `previews_list_flows` |
 | `GET /v1/previews/projects/{project}/flows/{flow}` | | `{flow}`: one flow as the list has it, with its typed steps' values, for its editor. 404 for a flow the project hasn't. The project's admins only (roll-access `admin`), as editing it is. No MCP tool: a person's, in the dashboard |
 | `POST /v1/previews/projects/{project}/flows` | `{name, preview, session}` or `{name, preview, note}` (a kept session's `pvs_…` id, or a note with a session replay, on one of the project's previews) | 201 `{flow, said}`: the flow derived from that recording on the server (`said`: what it left out, in words: clicks it couldn't name, a password field it stopped at, steps past 30). 400 for a recording of a fork's preview, a guest's, or another service's than the first, and a name outside `a-z 0-9 -`; 404 for a session or note that isn't the preview's or has no replay; 409 for a name the project has, or a sixth flow. The project's admins only (roll-access `admin`). No MCP tool: a person's step from a replay they watched |
-| `PUT /v1/previews/projects/{project}/flows/{flow}` | `{name?, steps?, version?}` | `{flow}`: renamed, or its steps replaced whole, within what its recording gave (steps taken out, typed values given, waits and checkpoints added; a click, typing or key on an element the recording didn't name is a 400); its `version` raised. 409 when `version` isn't the flow's. The project's admins only. No MCP tool: a person's edit in the flow's editor |
+| `PUT /v1/previews/projects/{project}/flows/{flow}` | `{name?, steps?, version?}` | `{flow}`: renamed, or its steps replaced whole, within what its recording gave (steps taken out, typed values given, waits, checkpoints and assertions (`{"text"}`, `{"present"}`, `{"absent"}`, `{"path"}`, bounded as "What a flow holds" says) added; a click, typing or key on an element the recording didn't name, or an assertion after the last checkpoint, is a 400); its `version` raised. 409 when `version` isn't the flow's. The project's admins only. No MCP tool: a person's edit in the flow's editor |
 | `DELETE /v1/previews/projects/{project}/flows/{flow}` | | 204; its checkpoints leave the visual review at each preview's next screenshot run. The project's admins only. No MCP tool: a person's call |
 | `POST /v1/previews/hooks/{secret}` | any (ignored: a CMS's own payload) | 202 `{rebuilt: [preview ids], coalesced}`: every active preview of the hook's project whose branch a glob matches is built again at its head with nothing cached (roll apps' `no_cache`; the runtime builds at each start), each said in its activity with the caller's address. At most once a minute per hook (`coalesced: true`, nothing done). No token: the secret is the credential (rolld's gate lets `/v1/previews/hooks` through); anything but a live hook is a 404, one whose maker may no longer open the project's previews included (it's deleted at that call). A leaked `rlb_` secret is revoked like a token (`Access::on_leaked`) |
 | `DELETE /v1/previews/projects/{project}/bypass` | | 204 |
@@ -4153,7 +4210,7 @@ type Preview = {
   phone_screenshot?: boolean;
   base_change?: { branch: string; percent: number; phone_percent: number | null; head?: string | null; load_ms?: number | null; lcp_ms?: number | null; a11y_added?: number | null; errors_added?: number | null; text?: TextDiff | null; links_added?: number | null; seo_added?: number | null; api?: TextDiff | null; api_breaking?: string[]; api_unread?: boolean; endpoints?: EndpointTime[] /* {path, ms, status, main_ms, shape_changes?: {path, main, now: string | null}[]} */ } | null;
   pages?: PageCheck[];
-  visual_review?: { state: "unchanged" | "changed" | "accepted" | "refused"; reason?: string /* refused: why */; branch: string; percent: number; by: string | null; at: number | null; required: boolean; head: string; pages: { path: string; percent: number; by: string | null; at: number | null; unstable?: boolean }[]; untaken?: number /* stories the change touched its run didn't take: one more page, `stories:untaken` */ } | null;
+  visual_review?: { state: "unchanged" | "changed" | "accepted" | "refused"; reason?: string /* refused: why */; branch: string; percent: number; by: string | null; at: number | null; required: boolean; head: string; pages: { path: string; percent: number; by: string | null; at: number | null; unstable?: boolean; failed?: { step: number; why: string } /* a flow failed at this checkpoint where main's same steps didn't */ }[]; untaken?: number /* stories the change touched its run didn't take: one more page, `stories:untaken` */; flows?: { name: string; state: "passed" | "failed" | "broken_on_main" | "stopped"; failed?: { step: number; why: string }; page?: string; stop?: string }[] } | null;
   page_speed?: { now: PageSpeed; before: PageSpeed | null } | null;
   page_health?: { errors: number; first_error: string | null; failed: number; first_failed: string | null } | null;
   page_a11y?: { issues: A11yIssue[]; lang: boolean; title: boolean; seo?: PageSeo | null } | null;
@@ -4550,6 +4607,9 @@ type Settings = {
     taken", `path` `stories:untaken`, or accepting all). That holds at its head only: each run
     leaves its own. The status says "3 stories the change touched weren't taken: accept them as not
     taken in roll", the comment the same.
+    A flow that failed on the change where main's same steps don't is under review the same way,
+    at its failing checkpoint (`visual_review.pages[].failed`), whatever its picture: "Flows",
+    "A failed flow is its own result".
     Pages changed the same way are grouped (Percy's grouped diffs: one header change shows on
     every page, width, browser, state and story): each other page's change against the
     baseline's is the area that differs, as it was and as it is, each an 8 × 8 average hash with
