@@ -652,6 +652,21 @@ pub(super) fn sort_keys_for(calls: &[WindowCall], ctx: &ExecCtx) -> Option<Vec<S
     (!out.is_empty()).then_some(out)
 }
 
+/// The tuple PostgreSQL's Sort below these windows holds: their input's target list
+/// (`WindowCall::input_target`), without the plain columns nothing reads (`need`: the input's
+/// columns the windows and what is above them read; an output of a FROM subquery that the
+/// query doesn't read is a NULL in PostgreSQL's plan, remove_unused_subquery_outputs, and
+/// its column no column of the windows' input).
+pub(super) fn sort_tuple(calls: &[WindowCall], need: Option<&[bool]>) -> Option<std::rc::Rc<[crate::sql::expr::Expr]>> {
+    use crate::sql::expr::Expr;
+    let target = calls.first()?.input_target.as_ref()?;
+    let read = |e: &&Expr| match e {
+        Expr::Col(i, _) => need.is_none_or(|n| n.get(*i).copied().unwrap_or(false)),
+        _ => true,
+    };
+    Some(target.iter().filter(read).cloned().collect())
+}
+
 /// The partition keys to read the input a partition at a time by, when that computes what
 /// the whole input would (as WindowAgg reads its input): every call has one window (the
 /// same partitioning, ordering and frame), it has partition keys, and the input is sorted
