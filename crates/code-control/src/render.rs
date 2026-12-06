@@ -24,6 +24,9 @@ pub fn markdown(md: &str, base: &LinkBase) -> String {
     opts.extension.tasklist = true;
     opts.extension.footnotes = true;
     opts.extension.header_id_prefix = Some("user-content-".into());
+    // A heading's own link goes to the id the heading has (the prefixed one), and keeps the
+    // name comrak gives it (`aria-label`, allowed below): an empty, nameless link otherwise.
+    opts.extension.header_id_prefix_in_href = true;
     // Raw HTML is common in READMEs (centered logos, badges); ammonia sanitizes it below.
     opts.render.r#unsafe = true;
     let arena = comrak::Arena::new();
@@ -76,7 +79,7 @@ pub fn markdown(md: &str, base: &LinkBase) -> String {
         .add_tag_attributes("th", ["align"])
         .add_tag_attributes("code", ["class"])
         .add_tag_attributes("pre", ["lang"])
-        .add_tag_attributes("a", ["id", "aria-hidden"])
+        .add_tag_attributes("a", ["id", "aria-hidden", "aria-label"])
         .add_generic_attributes(["id"])
         .link_rel(Some("noopener noreferrer nofollow"))
         .clean(&html)
@@ -261,6 +264,8 @@ mod tests {
         assert!(html.contains("href=\"https://x.dev\""), "{html}");
         assert!(html.contains("src=\"https://api/v1/code/repos/o/r/blob/main/img/logo.png\""), "{html}");
         assert!(html.contains("id=\"user-content-hi\""), "{html}");
+        // The heading's link resolves (to the heading's own id) and has a name.
+        assert!(html.contains("href=\"#user-content-hi\"") && html.contains("aria-label=\"Link to heading 'Hi'\""), "{html}");
         assert!(html.contains("type=\"checkbox\""), "{html}");
     }
 
