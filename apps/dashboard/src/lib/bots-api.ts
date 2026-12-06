@@ -609,6 +609,11 @@ export interface Goal {
   plan: Plan | null;
   /** The open plan request, while the plan waits for approval. */
   request: BotRequest | null;
+  /**
+   * Proposed: the last "Ask for changes" on the current revision, until the lead writes the next one
+   * and asks again. Without it, a plan being revised reads the same as one no one was asked about.
+   */
+  changes_asked?: { by: string; text: string; at: number } | null;
   children: GoalChild[];
   usd: number;
   budget_usd: number | null;
@@ -639,6 +644,37 @@ export interface GoalChild {
    * is in a sentence. Absent or null: nothing said yet.
    */
   digest?: string | null;
+}
+
+/**
+ * Something a bot is asked on a schedule (§11, "a schedule" among the ways in; turns with origin
+ * `schedule`): what it's asked, when (a cron line in a time zone, as automations' schedule trigger
+ * takes it), on or off, and when it runs next. Each run is a chat session of its own, unattended
+ * (§6.4: unattended work runs on the owner's `unattended` setting). §8 has no route for these;
+ * proposed: `GET|POST …/bots/{handle}/schedules`, `PATCH|DELETE …/schedules/{id}`, and
+ * `POST …/schedules/{id}/run` (Run now, with an idempotency key) answering the session it started.
+ * The server works out `next_run_at`; the dashboard never evaluates cron itself.
+ */
+export interface ScheduledAsk {
+  id: string;
+  bot: string;
+  message: string;
+  cron: string;
+  timezone: string;
+  enabled: boolean;
+  /** Unix seconds; null while it's off. */
+  next_run_at: number | null;
+  /** The last run: when, its session and how it went. */
+  last: { at: number; session: string; display: DisplayState } | null;
+  created_by: string;
+  created_at: number;
+  updated_at: number;
+}
+export interface ScheduledAskInput {
+  message: string;
+  cron: string;
+  timezone: string;
+  enabled: boolean;
 }
 
 /** A bot as `/app/bots` lists it: §10.6's `Bot` plus what the row shows. Proposed: `GET …/bots` carries these. */
@@ -753,6 +789,12 @@ export function createBotsApi(base: string, token?: string | (() => string | und
     audit: (owner: string, handle: string, before?: number) => get<AuditEntry[]>(`${botBase(owner, handle)}/audit${before ? `?before=${before}` : ""}`),
     botSessions: (owner: string, handle: string, open = false) => list<SessionSummary>(`${botBase(owner, handle)}/sessions${open ? "?open=1" : ""}`),
     startSession: (owner: string, handle: string, body: SessionCreate) => send<SessionView>("POST", `${botBase(owner, handle)}/sessions`, body),
+    /** Proposed: a bot's scheduled asks; null where this roll has none. */
+    schedules: (owner: string, handle: string) => list<ScheduledAsk>(`${botBase(owner, handle)}/schedules`),
+    addSchedule: (owner: string, handle: string, body: ScheduledAskInput) => send<ScheduledAsk>("POST", `${botBase(owner, handle)}/schedules`, body),
+    editSchedule: (owner: string, handle: string, id: string, body: Partial<ScheduledAskInput>) => send<ScheduledAsk>("PATCH", `${botBase(owner, handle)}/schedules/${e(id)}`, body),
+    removeSchedule: (owner: string, handle: string, id: string) => send<null>("DELETE", `${botBase(owner, handle)}/schedules/${e(id)}`),
+    runSchedule: (owner: string, handle: string, id: string) => send<SessionView>("POST", `${botBase(owner, handle)}/schedules/${e(id)}/run`, { key: newKey() }),
     test: (owner: string, body: BotTestRun) => send<SessionView>("POST", `/v1/code/agents/${e(owner)}/bots/test`, body),
     testSession: (owner: string, id: string) => get<SessionView>(`/v1/code/agents/${e(owner)}/bots/test/${e(id)}`),
 

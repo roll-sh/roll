@@ -10,6 +10,7 @@ import { BotCredentialPicker } from "./credential-picker";
 import { LevelToggle } from "./new-bot";
 import type { OwnerContext } from "./owner-context";
 import { useNow } from "./clock";
+import { Schedules } from "./schedules";
 
 /**
  * A bot's settings (docs/code/bots.md §10.2.4): what its turns run on (the picker, §10.3), what it
@@ -27,6 +28,9 @@ export function BotSettings({ bot: b, ctx, viewer, onChanged }: { bot: BotRow; c
       </Section>
       <Section id="schedule" title="When it works" lead="Outside these hours new work waits until they start, as it does when a plan's limit resets.">
         <ScheduleForm bot={b} onSave={(schedule) => patch({ schedule })} />
+      </Section>
+      <Section id="schedules" title="Schedules" lead={`Things @${b.handle} is asked on a schedule. Each run is a chat of its own that no one waits on, so it runs on the owner's setting for unattended work.`}>
+        <Schedules bot={b} />
       </Section>
       <Section id="budget" title="What it may spend" lead="Keys cost money per turn; plans don't. At 80% its admins are told; at 100% new work waits until the 1st.">
         <BudgetForm bot={b} onSave={(budget) => patch({ budget })} />

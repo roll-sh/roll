@@ -4,6 +4,8 @@ import { Link } from "@/components/link";
 import { useSession } from "@/lib/accounts-session";
 import { missing, unreadable } from "@/lib/bots-api";
 import { useViewer } from "@/lib/viewer";
+import type { Avatar, DisplayState } from "@/lib/bots-api";
+import { BotAvatar } from "./bot-avatar";
 
 /**
  * The bots app's shared parts (`/app/bots…`, docs/code/bots.md §10.2): a page's sheets and their
@@ -18,9 +20,9 @@ export const H1 = "text-[22px] leading-tight font-semibold tracking-[-0.04em]";
 export const H2 = "text-[14px] font-semibold tracking-[-0.02em]";
 export const LEAD = "text-[13px] leading-relaxed text-pretty text-muted";
 export const ghost =
-  "inline-flex h-7 items-center gap-1.5 rounded-lg border border-line px-2.5 text-[12.5px] text-fg/85 transition-colors duration-150 hover:border-line-2 hover:text-fg outline-none focus-visible:ring-2 focus-visible:ring-accent/70 disabled:opacity-40";
+  "inline-flex h-7 max-sm:h-9 items-center gap-1.5 rounded-lg border border-line px-2.5 text-[12.5px] text-fg/85 transition-colors duration-150 hover:border-line-2 hover:text-fg outline-none focus-visible:ring-2 focus-visible:ring-accent/70 disabled:opacity-40";
 export const solid =
-  "inline-flex h-7 items-center gap-1.5 rounded-lg bg-fg px-3 text-[12.5px] font-medium text-bg transition-opacity duration-150 hover:opacity-85 outline-none focus-visible:ring-2 focus-visible:ring-accent/70 disabled:opacity-40";
+  "inline-flex h-7 max-sm:h-9 items-center gap-1.5 rounded-lg bg-fg px-3 text-[12.5px] font-medium text-bg transition-opacity duration-150 hover:opacity-85 outline-none focus-visible:ring-2 focus-visible:ring-accent/70 disabled:opacity-40";
 export const field =
   "w-full rounded-lg border border-line bg-bg/40 px-2.5 py-1.5 text-[13px] outline-none transition-colors duration-150 placeholder:text-subtle focus:border-line-2";
 
@@ -114,7 +116,7 @@ export function Tabs<T extends string>({ tabs, current, href, label }: { tabs: {
             key={t.id}
             href={href(t.id)}
             aria-current={on ? "page" : undefined}
-            className={`relative inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md px-2.5 text-[13px] transition-colors duration-150 ${on ? "text-fg" : "text-muted hover:bg-fg/[0.04] hover:text-fg"}`}
+            className={`relative inline-flex h-8 max-sm:h-9 shrink-0 items-center gap-1.5 rounded-md px-2.5 text-[13px] outline-none transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-accent/60 ${on ? "text-fg" : "text-muted hover:bg-fg/[0.04] hover:text-fg"}`}
           >
             {t.label}
             {!!t.count && <span className="font-mono text-[11px] text-subtle tabular-nums">{t.count}</span>}
@@ -194,6 +196,21 @@ export function Rows({ n = 3, className = "" }: { n?: number; className?: string
       {Array.from({ length: n }, (_, i) => (
         <div key={i} className="h-12 animate-pulse rounded-lg bg-fg/[0.035] motion-reduce:animate-none" style={{ animationDelay: `${i * 90}ms` }} />
       ))}
+    </div>
+  );
+}
+
+/**
+ * A first run (nothing here yet): a bot's face, large (from 96 px its eyes follow the pointer), what
+ * will be here in a sentence or two, and the one thing to do next. No other picture.
+ */
+export function FirstRun({ face, size = 96, state, title, children, action, className = "" }: { face: { owner: string; handle: string; avatar?: Avatar | null }; size?: number; state?: DisplayState; title: ReactNode; children: ReactNode; action?: ReactNode; className?: string }) {
+  return (
+    <div className={`${sheet} bot-arrive flex flex-col items-center px-6 py-10 text-center sm:py-12 ${className}`}>
+      <BotAvatar owner={face.owner} handle={face.handle} avatar={face.avatar} size={size} state={state} />
+      <p className="mt-5 text-[15px] font-semibold tracking-[-0.02em] text-balance">{title}</p>
+      <p className="mt-1.5 max-w-md text-[13px] leading-relaxed text-pretty text-muted">{children}</p>
+      {action && <div className="mt-5 flex flex-wrap items-center justify-center gap-2">{action}</div>}
     </div>
   );
 }

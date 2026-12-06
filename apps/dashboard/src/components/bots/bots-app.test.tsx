@@ -3,11 +3,12 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { publicBot, request, T0 } from "@/test/bots";
 
-const bots = vi.hoisted(() => ({ answer: vi.fn(), inbox: vi.fn() }));
+const bots = vi.hoisted(() => ({ answer: vi.fn(), inbox: vi.fn(), schedules: vi.fn(), addSchedule: vi.fn(), editSchedule: vi.fn() }));
 vi.mock("@/lib/bots-api", async (orig) => ({ ...(await orig()), viewerBots: bots }));
 
 const { InboxCard } = await import("./needs-you");
 const { Composer } = await import("./chat");
+const { Schedules } = await import("./schedules");
 
 beforeEach(() => {
   bots.answer.mockReset();
@@ -64,5 +65,27 @@ describe("the composer while a bot works", () => {
     expect(onInterrupt).toHaveBeenCalledWith("stop, wrong branch");
     expect(onSend).toHaveBeenCalledTimes(1);
     expect(await screen.findByText(/Interrupted/)).toBeInTheDocument();
+  });
+});
+
+describe("a bot's schedules", () => {
+  const rev = { owner: "acme", handle: "rev", estop: false } as import("@/lib/bots-api").BotRow;
+  const made = (over: Partial<import("@/lib/bots-api").ScheduledAsk> = {}) => ({ id: "bsc_1", bot: "bot_rev", message: "List the flaky tests", cron: "0 9 * * 1-5", timezone: "UTC", enabled: true, next_run_at: T0 + 3600, last: null, created_by: "ada", created_at: T0, updated_at: T0, ...over });
+
+  it("adds one that asks on weekdays by default, then switches it off", async () => {
+    bots.schedules.mockResolvedValue([]);
+    bots.addSchedule.mockResolvedValue(made());
+    bots.editSchedule.mockResolvedValue(made({ enabled: false, next_run_at: null }));
+    render(<Schedules bot={rev} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Add a schedule" }));
+    await userEvent.type(screen.getByRole("textbox", { name: "What it's asked" }), "List the flaky tests");
+    await userEvent.click(screen.getByRole("button", { name: "Add schedule" }));
+    expect(bots.addSchedule).toHaveBeenCalledWith("acme", "rev", expect.objectContaining({ message: "List the flaky tests", cron: "0 9 * * 1-5", enabled: true }));
+    expect(await screen.findByText(/Weekdays at 09:00, UTC/)).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("switch", { name: "On: List the flaky tests" }));
+    expect(bots.editSchedule).toHaveBeenCalledWith("acme", "rev", "bsc_1", { enabled: false });
+    await waitFor(() => expect(screen.getByRole("switch", { name: "On: List the flaky tests" })).toHaveAttribute("aria-checked", "false"));
+    expect(screen.getByText("Off")).toBeInTheDocument();
   });
 });

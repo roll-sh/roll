@@ -198,7 +198,7 @@ export function Composer({
             {stopping ? <Busy on>Stopping…</Busy> : "Stop"}
           </button>
         )}
-        <button type="submit" disabled={!text.trim() || sending || disabled} aria-label={running ? "Queue message" : "Send"} className="grid size-7 shrink-0 place-items-center rounded-lg bg-fg text-bg transition-opacity duration-150 disabled:opacity-25">
+        <button type="submit" disabled={!text.trim() || sending || disabled} aria-label={running ? "Queue message" : "Send"} className="grid size-7 max-sm:size-9 shrink-0 place-items-center rounded-lg bg-fg text-bg transition-opacity duration-150 disabled:opacity-25 outline-none focus-visible:ring-2 focus-visible:ring-accent/60">
           <ArrowUp className="size-4" />
         </button>
       </form>

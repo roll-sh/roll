@@ -1,4 +1,4 @@
-import { ArrowUp, ArrowUpRight, Check, Inbox } from "lucide-react";
+import { ArrowUp, ArrowUpRight, Check } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { AnimatedHeight } from "@/components/agents/animated-height";
 import { AppShell } from "@/components/app-shell";
@@ -8,7 +8,7 @@ import { subjectHref, viewerBots, type InboxItem, type RequestKind } from "@/lib
 import { dropInboxItem, refreshInbox, restoreInboxItem, useInbox } from "@/lib/bots-inbox";
 import { duration } from "@/lib/bot-state";
 import { ago, formatDateTime } from "@/lib/time";
-import { errorText, Failed, H1, LEAD, NoBotsHere, Rows, sheet, Tag, useWho } from "./app-ui";
+import { errorText, Failed, FirstRun, ghost, H1, LEAD, NoBotsHere, Rows, sheet, Tag, useWho } from "./app-ui";
 import { BotAvatar } from "./bot-avatar";
 import { botAppHref } from "./bots-list";
 import { useNow } from "./clock";
@@ -102,13 +102,18 @@ export function NeedsYou() {
         ) : inbox.status === "error" && !rows.length ? (
           <Failed what="what's waiting on you" error={inbox.error ?? ""} onRetry={() => void refreshInbox()} />
         ) : !rows.length ? (
-          <div className={`${sheet} bot-arrive px-6 py-12 text-center`}>
-            <span className="mx-auto grid size-9 place-items-center rounded-full border border-line-2 text-subtle">
-              <Inbox className="size-4" />
-            </span>
-            <p className="mt-3 text-[14px] font-medium">Nothing waits on you</p>
-            <p className="mx-auto mt-1 max-w-sm text-[12.5px] leading-relaxed text-muted">When a bot asks you something or needs an approval, it shows here and on the Bots row in the sidebar.</p>
-          </div>
+          <FirstRun
+            face={{ owner: "inbox", handle: "inbox", avatar: { kind: "generated", seed: "needs-you" } }}
+            size={64}
+            title="Nothing waits on you"
+            action={
+              <Link href="/app/bots" className={ghost}>
+                See your bots
+              </Link>
+            }
+          >
+            When a bot asks you something or needs an approval, it shows here and as a count on Bots in the sidebar.
+          </FirstRun>
         ) : (
           <ol className="space-y-3" aria-label="Waiting on you, oldest first">
             {rows.map((r) => (
@@ -251,7 +256,7 @@ export function InboxCard({ item, now, onAnswered }: { item: InboxItem; now: num
             placeholder={`Or tell @${item.bot.handle} in your own words`}
             className="h-8 min-w-0 flex-1 bg-transparent text-[13px] outline-none placeholder:text-subtle"
           />
-          <button type="submit" disabled={!text.trim() || busy !== null} aria-label="Send" className="grid size-6 place-items-center rounded-md bg-fg text-bg transition disabled:opacity-30">
+          <button type="submit" disabled={!text.trim() || busy !== null} aria-label="Send" className="grid size-6 max-sm:size-9 place-items-center rounded-md bg-fg text-bg transition disabled:opacity-30 outline-none focus-visible:ring-2 focus-visible:ring-accent/60">
             {busy === "text" ? <span className="size-1.5 animate-pulse rounded-full bg-bg motion-reduce:animate-none" /> : <ArrowUp className="size-3.5" />}
           </button>
         </form>

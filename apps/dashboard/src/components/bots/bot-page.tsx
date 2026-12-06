@@ -7,7 +7,7 @@ import { Switch } from "@/components/ui";
 import { botHref, newKey, subjectHref, viewerBots, type BotRow, type SessionSummary, type SessionView } from "@/lib/bots-api";
 import { activeTurn, modelName } from "@/lib/bot-state";
 import { ago } from "@/lib/time";
-import { errorText, Failed, ghost, NoBotsHere, Rows, sheet, Tabs, Tag, usd, useLoad, useWho } from "./app-ui";
+import { errorText, Failed, FirstRun, ghost, NoBotsHere, Rows, sheet, solid, Tabs, Tag, usd, useLoad, useWho } from "./app-ui";
 import { BotAvatar } from "./bot-avatar";
 import { BotChip } from "./bot-chip";
 import { botAppHref } from "./bots-list";
@@ -146,7 +146,8 @@ function Header({ bot: b, viewer, ctx, onChanged }: { bot: BotRow; viewer: strin
       )}
       <div className="flex flex-wrap items-start gap-4">
         <BotAvatar owner={b.owner} handle={b.handle} avatar={b.avatar} size={56} state={display === "done" ? undefined : display} />
-        <div className="min-w-0 flex-1">
+        {/* At least 15rem for the words: narrower, the switch and the stop wrap under them. */}
+        <div className="min-w-0 flex-1 basis-60">
           <h1 className="flex flex-wrap items-center gap-2 text-[22px] leading-tight font-semibold tracking-[-0.04em]">
             {b.display_name}
             <BotChip />
@@ -161,7 +162,6 @@ function Header({ bot: b, viewer, ctx, onChanged }: { bot: BotRow; viewer: strin
             {b.busy > 0 && !stopped ? <StateGlyph state={display} label={`${b.busy} live`} /> : <span className="text-muted">{stopped ? "Stopped" : b.state === "paused" ? "Paused" : "Idle"}</span>}
             <span className="text-line-3">·</span>
             <span className="text-muted">{modelName(b.model, b.provider)}{b.effort ? `, ${b.effort} effort` : ""}</span>
-            <span className="text-line-3">·</span>
             {decision?.kind === "run" ? <RunsOn credential={decision.credential} home={b.home} handle={b.handle} org={!!ctx?.org} /> : <span className="text-subtle">{b.home.label}</span>}
             {budget ? (
               <>
@@ -174,7 +174,7 @@ function Header({ bot: b, viewer, ctx, onChanged }: { bot: BotRow; viewer: strin
           </div>
         </div>
         <div className="flex shrink-0 items-center gap-2">
-          <label className="flex h-7 items-center gap-2 rounded-lg border border-line px-2.5 text-[12.5px] text-muted">
+          <label className="flex h-7 max-sm:h-9 items-center gap-2 rounded-lg border border-line px-2.5 text-[12.5px] text-muted">
             {b.state === "active" ? "On" : "Paused"}
             <Switch checked={b.state === "active"} disabled={busy || stopped} onChange={(v) => void run(() => (v ? viewerBots.resume(b.owner, b.handle) : viewerBots.pause(b.owner, b.handle)))} aria-label={`@${b.handle} takes work`} />
           </label>
@@ -186,7 +186,7 @@ function Header({ bot: b, viewer, ctx, onChanged }: { bot: BotRow; viewer: strin
                 if (await confirmAction(`Stop @${b.handle} now?`, { action: "Stop now", danger: true, keep: "Keep it running" }).then((ok) => ok)) void run(() => viewerBots.estop(b.owner, b.handle, true));
               }}
               title="Ends its sessions at once and takes no more work. Only an admin turns it back on."
-              className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-danger/40 px-2.5 text-[12.5px] text-danger transition-colors duration-150 hover:bg-danger/[0.08] disabled:opacity-40"
+              className="inline-flex h-7 max-sm:h-9 items-center gap-1.5 rounded-lg border border-danger/40 px-2.5 text-[12.5px] text-danger transition-colors duration-150 hover:bg-danger/[0.08] disabled:opacity-40 outline-none focus-visible:ring-2 focus-visible:ring-accent/60"
             >
               <OctagonX className="size-3.5" />
               Emergency stop
@@ -214,16 +214,18 @@ function Sessions({ bot: b }: { bot: BotRow }) {
     <div className="space-y-6">
       {alert && <BudgetAlert spent={spent} budget={budget} handle={b.handle} href={botAppHref(b.owner, b.handle, "settings") + "#budget"} />}
       {!rows.length ? (
-        <div className={`${sheet} px-6 py-10 text-center`}>
-          <p className="text-[13.5px] font-medium">No sessions yet</p>
-          <p className="mx-auto mt-1.5 max-w-sm text-[12.5px] leading-relaxed text-muted">
-            Mention <span className="font-mono text-fg/85">@{b.handle}</span> on a pull request or an issue, hand it an issue, or start a chat.
-          </p>
-          <Link href={botAppHref(b.owner, b.handle, "chat")} className={`${ghost} mt-4`}>
-            <Plus className="size-3.5" />
-            New chat
-          </Link>
-        </div>
+        <FirstRun
+          face={b}
+          title="No sessions yet"
+          action={
+            <Link href={botAppHref(b.owner, b.handle, "chat")} className={solid}>
+              <Plus className="size-3.5" />
+              Start a chat
+            </Link>
+          }
+        >
+          What @{b.handle} works on shows here. Mention it on a pull request or an issue, hand it an issue, or start a chat to try it.
+        </FirstRun>
       ) : (
         <>
           {open.length > 0 && <SessionGroup title="Open" rows={open} now={now} bot={b} />}

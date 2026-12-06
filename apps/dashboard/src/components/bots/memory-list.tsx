@@ -80,7 +80,7 @@ export function MemoryList({ owner, handle }: { owner: string; handle: string })
               type="button"
               aria-pressed={repo === r}
               onClick={() => setRepo(r)}
-              className={`h-7 shrink-0 rounded-lg border px-2.5 text-[12px] transition-colors duration-150 ${repo === r ? "border-line-3 bg-fg/[0.05] text-fg" : "border-line text-muted hover:text-fg"} ${r && r !== "all" ? "font-mono" : ""}`}
+              className={`h-7 max-sm:h-9 shrink-0 rounded-lg border px-2.5 text-[12px] transition-colors duration-150 outline-none focus-visible:ring-2 focus-visible:ring-accent/60 ${repo === r ? "border-line-3 bg-fg/[0.05] text-fg" : "border-line text-muted hover:text-fg"} ${r && r !== "all" ? "font-mono" : ""}`}
             >
               {r === "all" ? `All · ${items?.length ?? 0}` : r || "Every repository"}
             </button>

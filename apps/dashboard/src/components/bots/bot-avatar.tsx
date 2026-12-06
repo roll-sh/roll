@@ -17,6 +17,9 @@ const TONE: Partial<Record<DisplayState, string>> = {
 /** What the eyes do in a state: half shut while blocked, shut when it failed. */
 const EYES: Partial<Record<DisplayState, Expression>> = { blocked: "low", failed: "shut" };
 
+/** Whether a class list sets the box's size (`size-24`, `lg:w-64`), so the picture scales to it rather than to `size`. */
+const sizedBy = (className?: string) => !!className && /(^|\s)([\w-]+:)*(size|w|h)-/.test(className);
+
 /** A name for the face: the same bot is the same face everywhere it appears. */
 export const botSeed = (owner: string, handle: string) => `bot:${owner.toLowerCase()}/${handle.toLowerCase()}`;
 
@@ -87,8 +90,11 @@ function useLook(on: boolean, size: number) {
  * danger when failed, none when done) and breathes only while busy; below 24 px it's a 6 px dot at
  * the lower right. The "bot" chip goes beside its name wherever it's named.
  *
- * `size` is in px; a `className` that sizes it (`size-24 lg:size-64`) draws it at `size` and lets it
- * scale, its hairline staying one pixel.
+ * `waiting`: a part that hasn't started (a goal's child before its turn): dimmed, the eyes at rest
+ * and still (no blink, no travel, no look), and no ring or dot whatever `state` says.
+ *
+ * `size` is in px. A `className` may carry spacing or opacity; one that sizes it (`size-24
+ * lg:size-64`) draws it at `size` and lets it scale, its hairline staying one pixel.
  */
 export function BotAvatar({
   owner,
@@ -97,6 +103,7 @@ export function BotAvatar({
   size = 40,
   state,
   asleep = false,
+  waiting = false,
   look,
   className,
 }: {
@@ -107,6 +114,8 @@ export function BotAvatar({
   state?: DisplayState;
   /** The bot is off: eyes shut, dimmed. */
   asleep?: boolean;
+  /** A part that hasn't started: dimmed, eyes at rest and still, no ring. */
+  waiting?: boolean;
   /** The eyes follow the pointer. On from 96 px unless said otherwise. */
   look?: boolean;
   className?: string;
@@ -115,16 +124,16 @@ export function BotAvatar({
   const s = size;
   const image = avatar?.kind === "image" ? avatar.url : null;
   const seed = avatar?.kind === "generated" && avatar.seed ? `bot:${avatar.seed}` : botSeed(owner, handle);
-  const expression: Expression = asleep ? "shut" : ((state && EYES[state]) ?? "rest");
+  const expression: Expression = asleep ? "shut" : waiting ? "rest" : ((state && EYES[state]) ?? "rest");
   const face = image ? null : botFace(seed, s, expression);
-  const tone = state ? TONE[state] : undefined;
+  const tone = state && !waiting ? TONE[state] : undefined;
   const ring = !!tone && s >= 24;
   const dot = !!tone && s < 24;
   // The ring sits 2 px outside the hexagon (3 px from 64 px up), 1.5 px wide, drawn past the box
   // (the svg's overflow shows), so a ring never moves what's around the avatar.
   const gap = s >= 64 ? 3 : 2;
-  const busy = state ? STATES[state].busy : false;
-  const eyes = useLook(!!face && (look ?? s >= 96) && expression === "rest", s);
+  const busy = state && !waiting ? STATES[state].busy : false;
+  const eyes = useLook(!!face && !waiting && (look ?? s >= 96) && expression === "rest", s);
   const px = (n: number) => (n * s).toFixed(2);
   // A lit head carries dark features; a dark head, lit ones.
   const ink = face?.lit ? "fill-bg" : "fill-fg";
@@ -132,10 +141,11 @@ export function BotAvatar({
     <span
       aria-hidden
       data-bot-avatar
+      data-waiting={waiting || undefined}
       className={`relative block shrink-0 ${className ?? ""}`}
-      style={className ? undefined : { width: s, height: s }}
+      style={sizedBy(className) ? undefined : { width: s, height: s }}
     >
-      <svg viewBox={`0 0 ${s} ${s}`} className={`block size-full overflow-visible ${asleep ? "opacity-60" : ""}`}>
+      <svg viewBox={`0 0 ${s} ${s}`} className={`block size-full overflow-visible transition-opacity duration-200 ease-out ${asleep ? "opacity-60" : waiting ? "opacity-45" : ""}`}>
         {image ? (
           <>
             <defs>
@@ -164,7 +174,7 @@ export function BotAvatar({
                 {face.mouth && <rect x={px(face.mouth.x)} y={px(face.mouth.y)} width={px(face.mouth.w)} height={px(face.mouth.h)} rx={px(face.mouth.r)} />}
                 <g ref={eyes} className="bot-look">
                   <g
-                    className={`${busy && s >= 20 ? "bot-scan" : ""} ${s >= 36 && expression === "rest" ? "bot-blink" : ""}`}
+                    className={`${busy && s >= 20 ? "bot-scan" : ""} ${s >= 36 && expression === "rest" && !waiting ? "bot-blink" : ""}`}
                     style={{ ["--bot-scan" as string]: `${px(TRAVEL)}px`, ["--bot-blink" as string]: `-${face.blink.toFixed(2)}s` }}
                     data-eyes={expression}
                   >

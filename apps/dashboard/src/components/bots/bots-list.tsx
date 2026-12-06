@@ -244,9 +244,10 @@ function Row({ bot: initial, ctx, viewer, onChanged }: { bot: BotRow; ctx: Retur
 function Empty({ owner }: { owner: string }) {
   return (
     <div className={`${sheet} overflow-hidden`}>
-      <div className="px-6 pt-8 pb-5 text-center">
-        <p className="text-[15px] font-semibold tracking-[-0.02em]">Make your first bot</p>
-        <p className="mx-auto mt-1.5 max-w-md text-[13px] leading-relaxed text-muted">Start from one of these or from nothing. You can change everything, and try it before it&apos;s made.</p>
+      <div className="flex flex-col items-center px-6 pt-10 pb-6 text-center">
+        <BotAvatar owner={owner || "you"} handle="first" avatar={{ kind: "generated", seed: "first-bot" }} size={96} />
+        <p className="mt-5 text-[15px] font-semibold tracking-[-0.02em]">Make your first bot</p>
+        <p className="mx-auto mt-1.5 max-w-md text-[13px] leading-relaxed text-pretty text-muted">Your bots will be listed here, with what each is doing. Start from one of these or from nothing; you can try it before it&apos;s made.</p>
       </div>
       <ul className="grid gap-px border-t border-line bg-line sm:grid-cols-3">
         {TEMPLATES.map((t) => {

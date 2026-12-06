@@ -1,5 +1,5 @@
 import { ArrowDown, ArrowUp, Check, ClipboardCopy, ExternalLink, GripVertical, LogIn, Server, Trash2, Box } from "lucide-react";
-import { useEffect, useRef, useState, type DragEvent, type KeyboardEvent } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
 import { ProviderLogo } from "@/components/agents/provider-logo";
 import { confirmAction } from "@/components/confirm-dialog";
 import { Switch } from "@/components/ui";
@@ -165,7 +165,7 @@ export function PoolView({ org, label = org, pool: initial, admin, viewer, optio
       </div>
 
       {admin ? (
-        <Section title="Accounts" lead="Bots try them from the top. Drag a row, or focus it and press Alt with an arrow, to change the order.">
+        <Section title="Accounts" lead="Bots try them from the top. Drag a row by its grip, or focus it and press Alt with an arrow, to change the order.">
           <AccountOrder org={org} pool={pool} now={now} viewer={viewer} onChanged={setPool} onReload={reload} />
         </Section>
       ) : (
@@ -231,43 +231,96 @@ function Stat({ label, value }: { label: string; value: string }) {
   );
 }
 
-/** The accounts in the order bots try them: drag a row, or Alt+↑/↓ on a focused one (or its buttons). */
+/**
+ * The accounts in the order bots try them: drag a row by its grip (pointer events, so a finger works
+ * too; Escape puts it back), or Alt+↑/↓ on a focused row, or its arrow buttons.
+ */
 function AccountOrder({ org, pool, now, viewer, onChanged, onReload }: { org: string; pool: Pool; now: number; viewer: string | null; onChanged: (p: Pool) => void; onReload: () => void }) {
   const [order, setOrder] = useState(pool.accounts);
-  const [drag, setDrag] = useState<string | null>(null);
-  const [over, setOver] = useState<string | null>(null);
+  const [drag, setDrag] = useState<{ id: string; from: number; before: PoolAccount[] } | null>(null);
   const [said, setSaid] = useState("");
   const [error, setError] = useState<string | null>(null);
   const rows = useRef(new Map<string, HTMLLIElement>());
-  useEffect(() => setOrder(pool.accounts), [pool.accounts]);
-  const move = async (id: string, to: number, focus = false) => {
-    const from = order.findIndex((a) => a.id === id);
-    if (from < 0 || to < 0 || to >= order.length || from === to) return;
-    const next = [...order];
-    const [a] = next.splice(from, 1);
-    next.splice(to, 0, a);
+  useEffect(() => {
+    if (!drag) setOrder(pool.accounts);
+    // A poll that lands mid-drag waits for the drop.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pool.accounts]);
+  const save = async (id: string, next: PoolAccount[], before: PoolAccount[]) => {
+    const to = next.findIndex((a) => a.id === id);
     setOrder(next);
-    setSaid(`${a.label} moved to ${to + 1} of ${next.length}.`);
-    if (focus) requestAnimationFrame(() => rows.current.get(id)?.focus());
+    setSaid(`${next[to].label} moved to ${to + 1} of ${next.length}.`);
     setError(null);
     try {
       await viewerBots.patchAccount(org, id, { priority: to + 1 });
       onChanged({ ...pool, accounts: next.map((x, i) => ({ ...x, priority: i + 1 })) });
     } catch (e) {
-      setOrder(order);
+      setOrder(before);
       setError(errorText(e));
     }
   };
+  const move = (id: string, to: number, focus = false) => {
+    const from = order.findIndex((a) => a.id === id);
+    if (from < 0 || to < 0 || to >= order.length || from === to) return;
+    const next = [...order];
+    next.splice(to, 0, ...next.splice(from, 1));
+    if (focus) requestAnimationFrame(() => rows.current.get(id)?.focus());
+    void save(id, next, order);
+  };
+  // A drag lives on the window: moving a row in the list drops its focus and its pointer capture.
+  const live = useRef(order);
+  live.current = order;
+  useEffect(() => {
+    if (!drag) return;
+    const at = (list: PoolAccount[]) => list.findIndex((a) => a.id === drag.id);
+    const end = (keep: boolean) => {
+      setDrag(null);
+      requestAnimationFrame(() => rows.current.get(drag.id)?.focus({ preventScroll: true }));
+      if (!keep) return setOrder(drag.before);
+      if (at(live.current) !== drag.from) void save(drag.id, live.current, drag.before);
+    };
+    // The row goes where the pointer is: past the middle of the rows it's passed.
+    const follow = (e: globalThis.PointerEvent) => {
+      const others = live.current.filter((a) => a.id !== drag.id);
+      const to = others.filter((a) => {
+        const r = rows.current.get(a.id)?.getBoundingClientRect();
+        return r && e.clientY > r.top + r.height / 2;
+      }).length;
+      if (to === at(live.current)) return;
+      live.current = [...others.slice(0, to), live.current[at(live.current)], ...others.slice(to)];
+      setOrder(live.current);
+    };
+    const drop = () => end(true);
+    const cancel = () => end(false);
+    const key = (e: globalThis.KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      e.stopPropagation();
+      end(false);
+    };
+    window.addEventListener("pointermove", follow);
+    window.addEventListener("pointerup", drop);
+    window.addEventListener("pointercancel", cancel);
+    window.addEventListener("keydown", key, true);
+    return () => {
+      window.removeEventListener("pointermove", follow);
+      window.removeEventListener("pointerup", drop);
+      window.removeEventListener("pointercancel", cancel);
+      window.removeEventListener("keydown", key, true);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [drag]);
   const onKey = (e: KeyboardEvent<HTMLLIElement>, id: string, i: number) => {
     if (!e.altKey || (e.key !== "ArrowUp" && e.key !== "ArrowDown")) return;
     e.preventDefault();
-    void move(id, e.key === "ArrowUp" ? i - 1 : i + 1, true);
+    move(id, e.key === "ArrowUp" ? i - 1 : i + 1, true);
   };
-  const onDrop = (e: DragEvent, i: number) => {
+  const grab = (e: PointerEvent<HTMLSpanElement>, id: string, i: number) => {
+    if (e.button !== 0 || drag) return;
     e.preventDefault();
-    if (drag) void move(drag, i);
-    setDrag(null);
-    setOver(null);
+    rows.current.get(id)?.focus({ preventScroll: true });
+    setError(null);
+    setDrag({ id, from: i, before: order });
   };
   if (!order.length) return <p className="text-[13px] text-muted">No accounts yet. Members add their own below.</p>;
   return (
@@ -280,23 +333,17 @@ function AccountOrder({ org, pool, now, viewer, onChanged, onReload }: { org: st
               if (el) rows.current.set(a.id, el);
             }}
             tabIndex={0}
-            draggable
-            onDragStart={(e) => {
-              setDrag(a.id);
-              e.dataTransfer.effectAllowed = "move";
-            }}
-            onDragOver={(e) => {
-              e.preventDefault();
-              setOver(a.id);
-            }}
-            onDragLeave={() => setOver((o) => (o === a.id ? null : o))}
-            onDragEnd={() => (setDrag(null), setOver(null))}
-            onDrop={(e) => onDrop(e, i)}
             onKeyDown={(e) => onKey(e, a.id, i)}
             aria-label={`${i + 1}. ${a.label}`}
-            className={`group relative flex flex-wrap items-center gap-x-3 gap-y-1.5 px-3 py-3 outline-none transition-[background-color,opacity] duration-150 focus-visible:bg-fg/[0.04] focus-visible:ring-2 focus-visible:ring-accent/60 focus-visible:ring-inset sm:flex-nowrap ${drag === a.id ? "opacity-40" : ""} ${over === a.id && drag !== a.id ? "bg-fg/[0.05]" : ""}`}
+            className={`group relative flex flex-wrap items-center gap-x-3 gap-y-1.5 px-3 py-3 outline-none transition-[background-color,opacity] duration-150 focus-visible:bg-fg/[0.04] focus-visible:ring-2 focus-visible:ring-accent/60 focus-visible:ring-inset sm:flex-nowrap ${drag?.id === a.id ? "z-10 bg-fg/[0.06]" : ""}`}
           >
-            <GripVertical aria-hidden className="size-4 shrink-0 cursor-grab text-subtle/70 group-hover:text-subtle active:cursor-grabbing" />
+            <span
+              aria-hidden
+              onPointerDown={(e) => grab(e, a.id, i)}
+              className={`-my-2 -ml-1 grid h-9 w-6 shrink-0 touch-none place-items-center rounded-md select-none ${drag?.id === a.id ? "cursor-grabbing text-fg" : "cursor-grab text-subtle/70 group-hover:text-subtle"}`}
+            >
+              <GripVertical className="size-4" />
+            </span>
             <span className="w-4 shrink-0 font-mono text-[12px] text-subtle tabular-nums">{i + 1}</span>
             <ProviderLogo provider={{ id: a.provider, name: providerName(a.provider) }} className="size-4 shrink-0" />
             <span className="min-w-0 flex-1">
@@ -314,10 +361,10 @@ function AccountOrder({ org, pool, now, viewer, onChanged, onReload }: { org: st
               <Windows account={a} />
             </span>
             <span className="flex shrink-0 items-center gap-1">
-              <button type="button" aria-label={`Move ${a.label} up`} disabled={i === 0} onClick={() => void move(a.id, i - 1, true)} className="grid size-6 place-items-center rounded-md text-subtle hover:bg-fg/[0.06] hover:text-fg disabled:opacity-25">
+              <button type="button" aria-label={`Move ${a.label} up`} disabled={i === 0} onClick={() => move(a.id, i - 1, true)} className="grid size-9 place-items-center rounded-md text-subtle transition-colors duration-150 outline-none hover:bg-fg/[0.06] hover:text-fg focus-visible:ring-2 focus-visible:ring-accent/60 disabled:opacity-25 sm:size-7">
                 <ArrowUp className="size-3.5" />
               </button>
-              <button type="button" aria-label={`Move ${a.label} down`} disabled={i === order.length - 1} onClick={() => void move(a.id, i + 1, true)} className="grid size-6 place-items-center rounded-md text-subtle hover:bg-fg/[0.06] hover:text-fg disabled:opacity-25">
+              <button type="button" aria-label={`Move ${a.label} down`} disabled={i === order.length - 1} onClick={() => move(a.id, i + 1, true)} className="grid size-9 place-items-center rounded-md text-subtle transition-colors duration-150 outline-none hover:bg-fg/[0.06] hover:text-fg focus-visible:ring-2 focus-visible:ring-accent/60 disabled:opacity-25 sm:size-7">
                 <ArrowDown className="size-3.5" />
               </button>
               <Switch
@@ -414,27 +461,44 @@ export function AddAccount({ org, pool, onAdded }: { org: string; pool: Pick<Poo
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const field_ = useRef<HTMLInputElement>(null);
-  // Waiting for the pool to finish the sign-in.
+  const openLink = useRef<HTMLAnchorElement>(null);
+  const another = useRef<HTMLButtonElement>(null);
+  // Focus follows the steps: the sign-in link once it's made, "Add another" once it's in.
   useEffect(() => {
-    if (phase !== "waiting" || !signin) return;
+    if (phase === "open" && !field_.current?.value) openLink.current?.focus();
+    if (phase === "done") another.current?.focus();
+  }, [phase]);
+  // Waiting for the pool to finish the sign-in. Keyed on the sign-in alone: the parent re-renders
+  // every second (its clock), and a new `onAdded` each time would restart the wait before it asks.
+  const added = useRef(onAdded);
+  added.current = onAdded;
+  const waitingFor = phase === "waiting" ? signin?.id : undefined;
+  useEffect(() => {
+    if (!waitingFor) return;
+    let gone = false;
     const t = window.setInterval(async () => {
       try {
-        const s = await viewerBots.signin(org, signin.id);
+        const s = await viewerBots.signin(org, waitingFor);
+        if (gone) return;
         setSignin(s);
         if (s.state === "ok") {
           setPhase("done");
-          onAdded();
+          added.current();
         } else if (s.state === "error") {
           setPhase("failed");
           setError(s.error ?? "The provider didn't accept the sign-in.");
         }
       } catch (e) {
+        if (gone) return;
         setPhase("failed");
         setError(errorText(e));
       }
     }, 1000);
-    return () => window.clearInterval(t);
-  }, [phase, signin, org, onAdded]);
+    return () => {
+      gone = true;
+      window.clearInterval(t);
+    };
+  }, [waitingFor, org]);
   const start = async (provider: string) => {
     setPhase("starting");
     setError(null);
@@ -442,7 +506,7 @@ export function AddAccount({ org, pool, onAdded }: { org: string; pool: Pick<Poo
       setSignin(await viewerBots.startSignin(org, provider));
       setPhase("open");
     } catch (e) {
-      setPhase("failed");
+      setPhase("pick");
       setError(errorText(e));
     }
   };
@@ -472,7 +536,7 @@ export function AddAccount({ org, pool, onAdded }: { org: string; pool: Pick<Poo
   };
   return (
     <div className={`${sheet} overflow-hidden`}>
-      {phase === "pick" || phase === "starting" ? (
+      {phase === "pick" || phase === "starting" || phase === "failed" ? (
         <div className="flex flex-wrap gap-2 px-4 py-4">
           {[
             { id: "claude", name: "Claude" },
@@ -492,7 +556,7 @@ export function AddAccount({ org, pool, onAdded }: { org: string; pool: Pick<Poo
           <span className="min-w-0 flex-1 text-[13px]">
             <span className="font-medium">{signin?.account?.label ?? "Your account"} is in the pool.</span> <span className="text-muted">Bots may use up to {signin?.account?.cap_percent ?? 80}% of it; change that above.</span>
           </span>
-          <button type="button" onClick={cancel} className={ghost}>
+          <button ref={another} type="button" onClick={cancel} className={ghost}>
             Add another
           </button>
         </div>
@@ -501,7 +565,7 @@ export function AddAccount({ org, pool, onAdded }: { org: string; pool: Pick<Poo
           <li className="flex flex-wrap items-center gap-3 px-4 py-3.5">
             <span className="font-mono text-[12px] text-subtle">1</span>
             <span className="min-w-0 flex-1 text-[13px]">Open the sign-in page and sign in with your own {providerName(signin?.provider ?? "claude")} account.</span>
-            <a href={signin?.url} target="_blank" rel="noreferrer noopener" className={solid}>
+            <a ref={openLink} href={signin?.url} target="_blank" rel="noreferrer noopener" className={solid}>
               <LogIn className="size-3.5" />
               Open sign-in
               <ExternalLink className="size-3.5 opacity-60" />
@@ -549,7 +613,7 @@ export function AddAccount({ org, pool, onAdded }: { org: string; pool: Pick<Poo
       )}
       <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line px-4 py-2.5">
         <p className="max-w-[62ch] text-[12px] leading-snug text-subtle">{POOL_TERMS}</p>
-        {phase !== "pick" && phase !== "done" && (
+        {phase !== "pick" && phase !== "done" && phase !== "failed" && (
           <button type="button" onClick={cancel} className="text-[12px] text-muted hover:text-fg">
             Cancel
           </button>

@@ -1,0 +1,74 @@
+import { useLocation, useNavigate } from "@tanstack/react-router";
+import { useMemo, useState } from "react";
+import { useSession } from "@/lib/accounts-session";
+import { showAgents } from "@/lib/agents-surface";
+import { askBot, usePaletteBots } from "@/lib/bots-palette";
+import { useInbox } from "@/lib/bots-inbox";
+import { botJumps, findJumps, jumpTargets, type BotJump, type JumpAction } from "@/lib/jump";
+import { useKnownEnvs } from "@/lib/known-envs";
+import { recentJumps, useRecentPlaces } from "@/lib/recent-places";
+import { useWorkspace } from "@/lib/workspace-store";
+import { AskPanel, type AskTo } from "./ask";
+import { BotAvatar } from "./bots/bot-avatar";
+import { signOutHere } from "./workspace/account";
+import { openNewProject } from "./workspace/new-project-open";
+
+/**
+ * ⌘K: go to a page, a project's page or a resource by name, or do one of the shell's actions
+ * (lib/jump.ts), or ask roll. Bots are a group of it (docs/code/bots.md §10.2.13): `@` or a bot's
+ * name lists the viewer's bots with their faces and states; picking one turns the line into an ask
+ * to it, and Enter starts a chat with it and opens that session.
+ */
+export function PaletteAsk({ onClose }: { onClose: () => void }) {
+  const ws = useWorkspace();
+  const session = useSession();
+  const navigate = useNavigate();
+  const envs = useKnownEnvs();
+  const bots = usePaletteBots(true);
+  const inbox = useInbox(session.status === "signed_in");
+  const waiting = inbox.items.length;
+  const targets = useMemo(() => {
+    const all = jumpTargets(ws.projects, ws.inventory, ws.kinds, envs);
+    return bots.status === "ready" ? [...all, ...botJumps(bots.bots, waiting)] : all;
+  }, [ws.projects, ws.inventory, ws.kinds, envs, bots, waiting]);
+  const places = useRecentPlaces();
+  const here = useLocation({ select: (l) => l.pathname + (l.searchStr ?? "") });
+  const [asking, setAsking] = useState<BotJump["bot"] | null>(null);
+  const act: Record<JumpAction, () => void> = {
+    "new-project": openNewProject,
+    "agent-settings": () => showAgents({ kind: "settings", target: "owner" }),
+    "sign-out": () => void signOutHere(session.status === "signed_in").then(() => navigate({ href: "/signin" })),
+  };
+  const to: AskTo | null = asking
+    ? {
+        name: `@${asking.handle}`,
+        chip: (
+          <>
+            <BotAvatar owner={asking.owner} handle={asking.handle} avatar={asking.avatar} size={18} state={asking.display} />
+            <span className="font-medium">@{asking.handle}</span>
+          </>
+        ),
+        send: async (text) => {
+          const href = await askBot(asking.owner, asking.handle, text);
+          onClose();
+          void navigate({ href });
+        },
+        clear: () => setAsking(null),
+      }
+    : null;
+  return (
+    <AskPanel
+      autoFocus
+      jumps={(q) => (q.trim() ? findJumps(targets, q) : recentJumps(targets, places, here))}
+      onEscape={onClose}
+      icon={(j) => ("bot" in j ? <BotAvatar owner={j.bot.owner} handle={j.bot.handle} avatar={j.bot.avatar} size={16} state={j.bot.display === "done" ? undefined : j.bot.display} asleep={j.bot.estop || j.bot.state !== "active"} /> : null)}
+      to={to}
+      onJump={(j) => {
+        if ("bot" in j) return setAsking(j.bot);
+        onClose();
+        if ("href" in j) void navigate({ href: j.href });
+        else act[j.action]();
+      }}
+    />
+  );
+}

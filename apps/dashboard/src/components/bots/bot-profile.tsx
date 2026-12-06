@@ -142,7 +142,7 @@ function AskButton({ bot: b }: { bot: PublicBot }) {
         aria-expanded={open}
         aria-haspopup="dialog"
         onClick={() => setOpen((o) => !o)}
-        className="inline-flex h-8 w-full items-center justify-center gap-2 rounded-lg border border-line-2 bg-panel text-[13px] font-medium transition-colors duration-150 hover:bg-panel-2"
+        className="inline-flex h-8 w-full items-center justify-center gap-2 rounded-lg border border-line-2 bg-panel text-[13px] font-medium outline-none transition-colors duration-150 hover:bg-panel-2 focus-visible:ring-2 focus-visible:ring-accent/60 max-sm:h-9"
       >
         <AtSign className="size-3.5 text-muted" /> Ask @{b.handle}
       </button>

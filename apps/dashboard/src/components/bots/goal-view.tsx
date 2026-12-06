@@ -1,4 +1,4 @@
-import { ArrowUpRight, ChevronRight, CircleDashed, CornerDownRight, GitMerge, GitPullRequest } from "lucide-react";
+import { ArrowUpRight, ChevronRight, CornerDownRight, GitMerge, GitPullRequest } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Collapse } from "@/components/agents/animated-height";
 import { AppShell } from "@/components/app-shell";
@@ -6,18 +6,17 @@ import { Markdown } from "@/components/code/markdown";
 import { Link } from "@/components/link";
 import { useMarkBusy } from "@/components/mark-state";
 import { viewerBots, type BotRow, type Goal, type GoalChild, type Plan } from "@/lib/bots-api";
-import { childState, goalBoard, goalSummary, laneState, type GoalBoard } from "@/lib/bot-goal";
+import { childState, goalBoard, laneState, planLine, planWaits, type GoalBoard } from "@/lib/bot-goal";
 import { duration } from "@/lib/bot-state";
 import { ago, formatDateTime } from "@/lib/time";
-import { errorText, Failed, ghost, Rows, sheet, solid, Tag, usd, useLoad, useWho } from "./app-ui";
+import { errorText, Failed, FirstRun, ghost, Rows, sheet, solid, Tag, usd, useLoad, useWho } from "./app-ui";
 import { BotAvatar } from "./bot-avatar";
 import { botAppHref } from "./bots-list";
 import { useNow } from "./clock";
 import { Busy } from "./session-parts";
+import { GOAL_WORD, MOVING, Spent, TeamLine, WaitingFace } from "./goal-parts";
 import { StateGlyph } from "./state-glyph";
 
-const GOAL_WORD: Record<Goal["state"], string> = { planning: "Planning", approved: "Approved", running: "Running", done: "Done", stopped: "Stopped" };
-const MOVING: ReadonlySet<Goal["state"]> = new Set(["planning", "approved", "running"]);
 
 const workHref = (repo: string, n: number) => `/${repo}/work/${n}`;
 const list = (ns: readonly (number | string)[]) => (ns.length < 2 ? ns.join("") : `${ns.slice(0, -1).join(", ")} and ${ns.at(-1)}`);
@@ -100,11 +99,9 @@ export function GoalView({ owner, handle, work }: { owner: string; handle: strin
 
 function Screen({ goal, bots, viewer, onChanged }: { goal: Goal; bots: BotRow[]; viewer: string | null; onChanged: () => void }) {
   const board = useMemo(() => goalBoard(goal.children), [goal.children]);
-  const summary = goalSummary(goal.children);
   const running = goal.children.some((c) => c.display === "working" || c.display === "thinking");
   const now = useNow(running, Math.floor(Date.now() / 1000));
   const lead = goal.lead;
-  const spent = goal.budget_usd ? Math.min(1, goal.usd / goal.budget_usd) : null;
   return (
     <div className="space-y-5">
       <header className={`${sheet} flex flex-wrap items-center gap-x-5 gap-y-3 px-5 py-4`}>
@@ -135,6 +132,25 @@ function Screen({ goal, bots, viewer, onChanged }: { goal: Goal; bots: BotRow[];
 
       <PlanCard goal={goal} bots={bots} viewer={viewer} onChanged={onChanged} />
 
+      {!goal.plan && goal.state === "planning" && (
+        <FirstRun
+          face={lead}
+          state="thinking"
+          title={<Busy on>@{lead.handle} is writing a plan</Busy>}
+          action={
+            <Link href={workHref(goal.work.repo, goal.work.number)} className={ghost}>
+              Read the issue
+            </Link>
+          }
+        >
+          It reads the issue and the code, splits the work into parts with a bot for each, and asks you to approve the plan. Nothing starts before someone does.
+        </FirstRun>
+      )}
+
+      {goal.children.length === 0 && goal.plan && !goal.plan.approved_by && (
+        <p className="bot-arrive px-1 text-[13px] leading-relaxed text-muted">No parts yet. Once the plan is approved, @{lead.handle} opens each part as an issue and hands it to its bot, and the team shows here.</p>
+      )}
+
       {goal.children.length === 0 && goal.plan?.approved_by && (goal.state === "approved" || goal.state === "running") && (
         <p className={`${sheet} rise px-5 py-4 text-[13px] text-muted`}>
           <Busy on>@{lead.handle} is opening the issues and handing them out.</Busy> They show here as it does.
@@ -144,26 +160,8 @@ function Screen({ goal, bots, viewer, onChanged }: { goal: Goal; bots: BotRow[];
       {goal.children.length > 0 && (
         <section aria-label="The team" className="space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-2">
-            <p role="status" className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[13px]">
-              {summary.map((x) => (
-                <span key={x.key} className="inline-flex items-center gap-1.5">
-                  {x.key === "waiting" ? <CircleDashed aria-hidden className="size-3.5 text-subtle" strokeWidth={1.5} /> : <StateGlyph state={x.key} word={false} />}
-                  <span className={x.key === "needs_you" ? "text-fg" : "text-fg/80"}>{x.text}</span>
-                </span>
-              ))}
-            </p>
-            <div className="flex items-center gap-2.5 text-[12.5px]">
-              <span className="text-subtle">Spent</span>
-              <span className="font-mono tabular-nums">
-                {usd(goal.usd)}
-                {goal.budget_usd !== null && <span className="text-subtle"> of {usd(goal.budget_usd)}</span>}
-              </span>
-              {spent !== null && (
-                <span aria-hidden className="relative h-1 w-20 overflow-hidden rounded-full bg-fg/[0.08]">
-                  <span className={`absolute inset-y-0 left-0 rounded-full transition-[width] duration-300 ease-out ${spent >= 0.9 ? "bg-danger" : "bg-fg/50"}`} style={{ width: `${spent * 100}%` }} />
-                </span>
-              )}
-            </div>
+            <TeamLine className="text-[13px]">{goal.children}</TeamLine>
+            <Spent goal={goal} className="text-[12.5px]" />
           </div>
 
           {goal.digest && (
@@ -206,8 +204,9 @@ function PlanCard({ goal, bots, viewer, onChanged }: { goal: Goal; bots: BotRow[
   const [asking, setAsking] = useState(false);
   const [busy, setBusy] = useState<"approve" | "changes" | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [sent, setSent] = useState(false);
   const words = useRef<HTMLTextAreaElement>(null);
+  const head = useRef<HTMLButtonElement>(null);
+  const askButton = useRef<HTMLButtonElement>(null);
   const was = useRef(pending);
   useEffect(() => {
     // It folds itself once approved (here or elsewhere), and opens if a new revision waits.
@@ -216,8 +215,8 @@ function PlanCard({ goal, bots, viewer, onChanged }: { goal: Goal; bots: BotRow[
   }, [pending]);
   if (!p) return null;
   const req = goal.request;
-  const mine = !!req && (!req.for_user || req.for_user === viewer);
-  const waitsFor = req?.for_user && req.for_user !== viewer ? `@${req.for_user}` : null;
+  const waits = planWaits(goal, viewer);
+  const mine = waits?.who === "you";
   const revise = req?.options.find((o) => !o.primary)?.id ?? "revise";
 
   const approve = async () => {
@@ -234,15 +233,17 @@ function PlanCard({ goal, bots, viewer, onChanged }: { goal: Goal; bots: BotRow[
   };
   const askChanges = async () => {
     const text = words.current?.value.trim();
-    if (!req || !text) return;
+    if (!text) return words.current?.focus();
+    if (!req) return setError("The plan doesn't wait on anyone now. Reload to see where it is.");
     setBusy("changes");
     setError(null);
     try {
       await viewerBots.answer(goal.lead.owner, req.id, { option: revise, text });
       if (words.current) words.current.value = "";
       setAsking(false);
-      setSent(true);
       onChanged();
+      // The buttons go once it's answered; the plan's own line says what happens next.
+      head.current?.focus();
     } catch (e) {
       setError(errorText(e));
     } finally {
@@ -250,13 +251,13 @@ function PlanCard({ goal, bots, viewer, onChanged }: { goal: Goal; bots: BotRow[
     }
   };
 
-  const line = `Plan v${p.rev}${p.approved_by ? ` approved by @${p.approved_by}` : ""} · ${p.children.length} ${p.children.length === 1 ? "issue" : "issues"}${p.budget_usd !== null ? ` · ${usd(p.budget_usd)} ${p.approved_by ? "reserved" : "estimated"}` : ""}`;
+  const line = planLine(p);
   return (
     <section aria-label="The plan" className={`${sheet} ${pending ? "lg:sticky lg:top-14 lg:z-10" : ""}`}>
-      <button type="button" onClick={() => setOpen((o) => !o)} aria-expanded={open} className="flex w-full items-center gap-2 px-5 py-3.5 text-left">
+      <button ref={head} type="button" onClick={() => setOpen((o) => !o)} aria-expanded={open} className="flex w-full items-center gap-2 rounded-xl px-5 py-3.5 text-left outline-none focus-visible:ring-2 focus-visible:ring-accent/60 focus-visible:ring-inset">
         <ChevronRight className={`size-4 shrink-0 text-subtle transition-transform duration-200 ease-out ${open ? "rotate-90" : ""}`} />
         <span className="min-w-0 flex-1 text-[13.5px] font-medium sm:truncate">{line}</span>
-        {pending && <StateGlyph state="needs_you" label={waitsFor ? `Waits for ${waitsFor}` : sent ? "Changes asked" : "Waits for your approval"} className="shrink-0 text-[12.5px]" />}
+        {waits && <StateGlyph state={waits.state} label={waits.text} className="shrink-0 text-[12.5px]" />}
       </button>
       <Collapse open={open}>
         <div className="space-y-4 border-t border-line px-5 pt-4 pb-5">
@@ -279,10 +280,20 @@ function PlanCard({ goal, bots, viewer, onChanged }: { goal: Goal; bots: BotRow[
                 <button type="button" onClick={() => void approve()} disabled={!!busy} className={solid}>
                   {busy === "approve" ? "Approving…" : `Approve plan v${p.rev}`}
                 </button>
-                <button type="button" onClick={() => setAsking((a) => !a)} aria-expanded={asking} disabled={!!busy} className={ghost}>
+                <button
+                  ref={askButton}
+                  type="button"
+                  onClick={() => {
+                    setAsking((a) => !a);
+                    if (!asking) requestAnimationFrame(() => words.current?.focus());
+                  }}
+                  aria-expanded={asking}
+                  aria-controls="plan-changes"
+                  disabled={!!busy}
+                  className={ghost}
+                >
                   Ask for changes
                 </button>
-                {sent && !asking && <span className="text-[12.5px] text-muted">Sent. @{goal.lead.handle} writes the next revision.</span>}
               </div>
               <Collapse open={asking}>
                 <div className="space-y-2 pt-1">
@@ -297,6 +308,10 @@ function PlanCard({ goal, bots, viewer, onChanged }: { goal: Goal; bots: BotRow[
                       if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
                         e.preventDefault();
                         void askChanges();
+                      } else if (e.key === "Escape") {
+                        e.preventDefault();
+                        setAsking(false);
+                        askButton.current?.focus();
                       }
                     }}
                     className="block w-full max-w-2xl resize-y rounded-lg border border-line-2 bg-canvas px-3 py-2 text-[13px] leading-relaxed outline-none placeholder:text-subtle focus:border-line-3"
@@ -309,7 +324,6 @@ function PlanCard({ goal, bots, viewer, onChanged }: { goal: Goal; bots: BotRow[
               </Collapse>
             </div>
           )}
-          {pending && !req && <p className="text-[12.5px] text-muted">No one has been asked to approve it yet.</p>}
           {error && (
             <p role="alert" className="text-[12.5px] text-danger">
               {error}
@@ -388,7 +402,7 @@ function PartState({ c }: { c: GoalChild }) {
   const st = childState(c);
   return st === "waiting" ? (
     <span className="inline-flex items-center gap-1.5 text-subtle">
-      <CircleDashed aria-hidden className="size-3.5" strokeWidth={1.5} />
+      <WaitingFace bot={c.bot} />
       Waiting
     </span>
   ) : (

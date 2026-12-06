@@ -39,6 +39,7 @@ export function ConversationView({
   signedIn,
   org,
   title = "Conversation",
+  team,
 }: {
   conv: Conv;
   subject: ConvSubject;
@@ -47,6 +48,8 @@ export function ConversationView({
   /** Whether the repo's owner is an organisation (what "the org's default" reads as). */
   org: boolean;
   title?: string;
+  /** On a lead's goal: the lead's bot id and its team view, which the lead's tracking comment links to. */
+  team?: { bot: string; href: string } | null;
 }) {
   const { state, mine, post, drop, refresh } = conv;
   const bots = useRef(new Map<string, { owner: string; handle: string }>());
@@ -64,6 +67,7 @@ export function ConversationView({
   // A session whose tracking comment isn't in the list yet (it was just made) still shows.
   const loose = state.sessions.filter((s) => !s.tracking || !comments.some((c) => c.id === s.tracking));
   const people = comments.filter((c) => !c.tracking).length;
+  const teamOf = (s: SessionView | undefined, c: Shown | null) => (team && (s?.bot === team.bot || (c?.author.kind === "bot" && c.author.bot === team.bot)) ? team.href : undefined);
   return (
     <section aria-labelledby={`conv-${subject.id}`} className="arrive">
       <h2 id={`conv-${subject.id}`} className="mb-3.5 flex items-baseline gap-2 text-[15px] font-semibold tracking-[-0.02em]">
@@ -74,7 +78,7 @@ export function ConversationView({
         {comments.map((c) =>
           c.tracking ? (
             <li key={c.id} className="bot-arrive">
-              <TrackingComment comment={c} session={byTracking.get(c.id) ?? null} now={now} viewer={viewer} org={org} onChanged={refresh} />
+              <TrackingComment comment={c} session={byTracking.get(c.id) ?? null} now={now} viewer={viewer} org={org} onChanged={refresh} teamHref={teamOf(byTracking.get(c.id), c)} />
             </li>
           ) : (
             <li key={c.id} className={c.pending ? "" : "bot-arrive"}>
@@ -84,7 +88,7 @@ export function ConversationView({
         )}
         {loose.map((s) => (
           <li key={s.id} className="bot-arrive">
-            <TrackingComment comment={null} session={s} now={now} viewer={viewer} org={org} onChanged={refresh} />
+            <TrackingComment comment={null} session={s} now={now} viewer={viewer} org={org} onChanged={refresh} teamHref={teamOf(s, null)} />
           </li>
         ))}
       </ol>

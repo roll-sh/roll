@@ -198,7 +198,7 @@ function Form({ owner, owners, onOwner, seat, ctx, me, template }: { owner: stri
           </div>
           <div className="min-w-0 flex-1">
             <h1 className={H1}>{name.trim() || "New bot"}</h1>
-            <p className="mt-1 truncate font-mono text-[12.5px] text-subtle">
+            <p className={`mt-1 text-[12.5px] text-subtle ${handle ? "truncate font-mono" : ""}`}>
               {handle ? `@${seat.org ? `${owner}/` : ""}${handle}` : "Name it to give it a handle"}
             </p>
           </div>

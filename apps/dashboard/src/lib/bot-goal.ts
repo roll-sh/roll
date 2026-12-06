@@ -4,7 +4,35 @@
  * edges; and the line that sums the team up ("2 working · 1 needs you").
  */
 
-import type { DisplayState, GoalChild } from "./bots-api";
+import type { DisplayState, Goal, GoalChild, Plan } from "./bots-api";
+
+/** The team view of a lead's goal: `/app/bots/{owner}/{lead}/goals/{work}`. */
+export const goalHref = (owner: string, lead: string, work: string) => `/app/bots/${encodeURIComponent(owner)}/${encodeURIComponent(lead)}/goals/${encodeURIComponent(work)}`;
+
+const money = (n: number) => (n === 0 ? "$0" : `$${n.toFixed(n >= 100 || Number.isInteger(n) ? 0 : 2)}`);
+
+/** The plan in a line (§10.2.8): "Plan v2 approved by @ana · 6 issues · $18 reserved". */
+export function planLine(p: Plan): string {
+  const n = p.children.length;
+  const budget = p.budget_usd !== null ? ` · ${money(p.budget_usd)} ${p.approved_by ? "reserved" : "estimated"}` : "";
+  return `Plan v${p.rev}${p.approved_by ? ` approved by @${p.approved_by}` : ""} · ${n} ${n === 1 ? "issue" : "issues"}${budget}`;
+}
+
+/**
+ * Who an unapproved plan waits for: the viewer (theirs to approve), someone else, or no one asked
+ * yet; null once it's approved, or with no plan.
+ */
+export function planWaits(g: Pick<Goal, "plan" | "request" | "changes_asked" | "lead">, viewer: string | null): { who: "you" | "other" | "lead" | "none"; state: DisplayState; text: string } | null {
+  if (!g.plan || g.plan.approved_by) return null;
+  const req = g.request;
+  if (!req && g.changes_asked) return { who: "lead", state: "working", text: `${g.changes_asked.by === viewer ? "You" : `@${g.changes_asked.by}`} asked for changes · @${g.lead.handle} is writing v${g.plan.rev + 1}` };
+  if (!req) return { who: "none", state: "blocked", text: "No one has been asked to approve it yet" };
+  if (req.for_user && req.for_user !== viewer) return { who: "other", state: "needs_you", text: `Waits for @${req.for_user}` };
+  return { who: "you", state: "needs_you", text: "Waits for your approval" };
+}
+
+/** Spend against the budget, 0–1; null without a budget. */
+export const spentShare = (g: Pick<Goal, "usd" | "budget_usd">) => (g.budget_usd ? Math.min(1, g.usd / g.budget_usd) : null);
 
 /** A child's place on the board: what it follows, and whether it's still waiting for it. */
 export interface GoalEdge {

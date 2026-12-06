@@ -1,3 +1,5 @@
+import type { Avatar, Bot, DisplayState } from "./bots-api";
+import { STATES } from "./bot-state";
 import type { ResourceKind, WorkspaceProject } from "./workspace-api";
 import type { KnownEnv } from "./known-envs";
 import { KIND_LABEL, type ResourceView } from "./workspace-resources";
@@ -23,7 +25,31 @@ export type JumpAction = "new-project" | "agent-settings" | "sign-out";
 export interface Act extends JumpRow {
   action: JumpAction;
 }
-export type Jump = Place | Act;
+/**
+ * A bot to ask (docs/code/bots.md §10.2.13): Enter opens a one-line ask to it in the palette,
+ * which starts a chat with it and goes to that session. `label` is `@handle`, so typing `@` lists
+ * the bots and nothing else.
+ */
+export interface BotJump extends JumpRow {
+  bot: { owner: string; handle: string; display_name: string; avatar: Avatar; display: DisplayState; state: Bot["state"]; estop: boolean };
+}
+export type Jump = Place | Act | BotJump;
+
+/** The bots the viewer can ask, as ⌘K rows; with the bots' own pages ("New bot", "Needs you (2)"). */
+export function botJumps(bots: BotJump["bot"][], waiting: number): Jump[] {
+  const out: Jump[] = bots.map((b) => ({
+    id: `bot:${b.owner}/${b.handle}`,
+    label: `@${b.handle}`,
+    hint: `${b.estop ? "Stopped" : b.state !== "active" ? "Paused" : b.display === "done" ? "Free" : STATES[b.display].label} · ${b.owner}`,
+    bot: b,
+  }));
+  out.push(
+    { id: "page:/app/bots/new", label: "New bot", hint: "Bots", href: "/app/bots/new" },
+    { id: "page:/app/bots/inbox", label: waiting ? `Needs you (${waiting})` : "Needs you", hint: "Bots", href: "/app/bots/inbox" },
+    { id: "page:/app/bots/settings", label: "Bots' settings", hint: "Bots", href: "/app/bots/settings" },
+  );
+  return out;
+}
 
 const ACTIONS: { action: JumpAction; label: string }[] = [
   { action: "new-project", label: "New project" },
@@ -107,10 +133,12 @@ function wordStart(text: string, token: string): number {
 export function findJumps(targets: Jump[], query: string, max = 6): Jump[] {
   const tokens = query.toLowerCase().split(/\s+/).filter(Boolean);
   if (!tokens.length) return [];
+  // "@" alone lists every bot (a team is rarely more than a screenful).
+  if (tokens.length === 1 && tokens[0] === "@") return targets.filter((j) => "bot" in j).slice(0, 12);
   const q = tokens.join(" ");
   const scored: { j: Jump; score: number; at: number }[] = [];
   targets.forEach((j, at) => {
-    const hay = `${j.label} ${j.hint}`;
+    const hay = "bot" in j ? `${j.label} ${j.bot.display_name} ${j.hint}` : `${j.label} ${j.hint}`;
     if (!tokens.every((t) => wordStart(hay, t) !== -1)) return;
     const label = j.label.toLowerCase();
     const score = label.startsWith(q) ? 0 : tokens.every((t) => wordStart(j.label, t) !== -1) ? 1 : 2;

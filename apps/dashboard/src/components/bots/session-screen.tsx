@@ -213,7 +213,7 @@ function Screen({ session: s, bot, going, onChanged }: { session: SessionView; b
           </div>
           <div className="flex items-baseline gap-1.5">
             <dt className="text-subtle">Cost</dt>
-            <dd className="font-mono tabular-nums text-fg/85" title={`${tokens.toLocaleString()} tokens`}>
+            <dd className={`text-fg/85 ${onKey ? "font-mono tabular-nums" : ""}`} title={`${tokens.toLocaleString()} tokens`}>
               {onKey ? `$${usd.toFixed(2)}` : "on a plan"}
             </dd>
           </div>

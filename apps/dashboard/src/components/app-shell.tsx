@@ -1,9 +1,8 @@
 import { LucideProvider, Menu, X } from "lucide-react";
-import { useLocation, useNavigate } from "@tanstack/react-router";
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useLocation } from "@tanstack/react-router";
+import { useEffect, useState, type ReactNode } from "react";
 import { WaitingApprovals } from "./access/waiting";
 import { AgentsControl } from "./agents/agents-control";
-import { AskPanel } from "./ask";
 import { ShellDialogSheet as DialogSheet } from "./lazy-dialogs";
 import { ContentBoundary } from "./error-page";
 import { GoKeys } from "./go-keys";
@@ -12,16 +11,12 @@ import { MarkLogo } from "./mark-state";
 import { ReauthDialog } from "./reauth-dialog";
 import { Link } from "@/components/link";
 import { useSession } from "@/lib/accounts-session";
-import { findJumps, jumpTargets, type JumpAction } from "@/lib/jump";
-import { useKnownEnvs } from "@/lib/known-envs";
-import { recentJumps, rememberPlace, useRecentPlaces } from "@/lib/recent-places";
-import { showAgents } from "@/lib/agents-surface";
+import { rememberPlace } from "@/lib/recent-places";
 import { useUnreachableSince } from "@/lib/reach";
-import { useWorkspace } from "@/lib/workspace-store";
 import { ROLL_API } from "@/lib/roll-api";
 import { ConfirmHost } from "./confirm-dialog";
-import { NewProjectHost, openNewProject } from "./workspace/new-project-open";
-import { signOutHere } from "./workspace/account";
+import { NewProjectHost } from "./workspace/new-project-open";
+import { PaletteAsk } from "./palette-ask";
 import { Sidebar } from "./workspace/sidebar";
 
 /**
@@ -198,30 +193,3 @@ function SecondFactorNotice() {
   );
 }
 
-/** ⌘K: go to a page, a project's page or a resource by name, or do one of the shell's actions (lib/jump.ts), or ask roll. */
-function PaletteAsk({ onClose }: { onClose: () => void }) {
-  const ws = useWorkspace();
-  const session = useSession();
-  const navigate = useNavigate();
-  const envs = useKnownEnvs();
-  const targets = useMemo(() => jumpTargets(ws.projects, ws.inventory, ws.kinds, envs), [ws.projects, ws.inventory, ws.kinds, envs]);
-  const places = useRecentPlaces();
-  const here = useLocation({ select: (l) => l.pathname + (l.searchStr ?? "") });
-  const act: Record<JumpAction, () => void> = {
-    "new-project": openNewProject,
-    "agent-settings": () => showAgents({ kind: "settings", target: "owner" }),
-    "sign-out": () => void signOutHere(session.status === "signed_in").then(() => navigate({ href: "/signin" })),
-  };
-  return (
-    <AskPanel
-      autoFocus
-      jumps={(q) => (q.trim() ? findJumps(targets, q) : recentJumps(targets, places, here))}
-      onEscape={onClose}
-      onJump={(j) => {
-        onClose();
-        if ("href" in j) void navigate({ href: j.href });
-        else act[j.action]();
-      }}
-    />
-  );
-}

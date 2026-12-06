@@ -3,8 +3,10 @@ import type { ReactNode } from "react";
 import { CircleCheck, CircleDot, CircleSlash, GitPullRequest, LoaderCircle, type LucideIcon } from "lucide-react";
 import { ConversationView } from "@/components/bots/comments";
 import { DelegateField } from "@/components/bots/delegate-field";
+import { GoalStrip, useGoal } from "@/components/bots/goal-strip";
 import { useConversation } from "@/components/bots/use-conversation";
 import { Markdown } from "@/components/code/markdown";
+import { goalHref } from "@/lib/bot-goal";
 import { SourceBadge } from "@/components/code/shared";
 import { Link } from "@/components/link";
 import { changeHref } from "@/components/repo/paths";
@@ -57,6 +59,8 @@ function IssuePage() {
   const conv = useConversation({ kind: "work", id: w.id, repo: repo.full_name }, handle);
   const sessions = conv.state.status === "ready" ? conv.state.sessions : [];
   const bots = conv.state.status !== "absent";
+  // A lead's goal: its strip above the comments, and the lead's comment links to the team view.
+  const goal = useGoal(w.id, signedIn && conv.state.status === "ready");
   const { label, icon: Icon } = STATE[w.state];
   return (
     <div className="space-y-8">
@@ -82,8 +86,10 @@ function IssuePage() {
           <section className="rounded-xl border border-line bg-panel px-6 py-5">
             {w.body.trim() ? <Markdown source={w.body} className="text-[14px]" /> : <p className="text-[13px] text-subtle">No description.</p>}
           </section>
+          {goal && <GoalStrip goal={goal} viewer={handle} />}
           <ConversationView
             conv={conv}
+            team={goal ? { bot: goal.lead.id, href: goalHref(goal.lead.owner, goal.lead.handle, goal.work.id) } : null}
             subject={{ kind: "work", id: w.id, repo: repo.full_name }}
             viewer={{ handle, writer }}
             signedIn={signedIn}

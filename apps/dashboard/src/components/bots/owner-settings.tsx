@@ -10,7 +10,7 @@ import { effectiveDefault, type BotForCredential } from "@/lib/bot-credential";
 import { providerName } from "@/lib/bot-state";
 import { useOrgs } from "@/lib/org-scope";
 import { ago } from "@/lib/time";
-import { ChoiceList, errorText, Failed, field, H1, LEAD, NoBotsHere, Rows, SavedNote, Section, sheet, solid, Tabs, Tag, useLoad, useWho, type ChoiceOption } from "./app-ui";
+import { ChoiceList, errorText, Failed, field, FirstRun, H1, LEAD, NoBotsHere, Rows, SavedNote, Section, sheet, solid, Tabs, Tag, useLoad, useWho, type ChoiceOption } from "./app-ui";
 import { AuditLog } from "./bot-settings";
 import { useNow } from "./clock";
 import { EndpointSelect, MEANS, Preview } from "./credential-picker";
@@ -170,6 +170,28 @@ function HowBotsPay({ owner, org, admin, settings, pool, options, onSaved }: { o
         }
       }}
     >
+      {org && !pool && !options?.endpoints.length && (
+        <FirstRun
+          face={{ owner, handle: "pay", avatar: { kind: "generated", seed: `${owner}-pay` } }}
+          size={64}
+          title="Nothing pays for this org's bots yet"
+          action={
+            admin ? (
+              <Link href={settingsHref(owner, "pool")} className={solid}>
+                Make a pool
+              </Link>
+            ) : (
+              <Link href={settingsHref(owner, "you")} className={solid}>
+                Set up your plan
+              </Link>
+            )
+          }
+        >
+          {admin
+            ? "Until the org has a pool of its members' plans or a key, a bot runs only for people who set up their own plan for bots. A pool is the quickest way to start."
+            : "Until an admin makes a pool or adds a key, a bot runs only for people who set up their own plan for bots, so it can run for you once you have."}
+        </FirstRun>
+      )}
       <EmergencyStop owner={owner} admin={admin} settings={saved} onChanged={(s) => setSaved(s)} now={now} />
       {!admin && <p className="rounded-lg border border-line bg-fg/[0.02] px-3.5 py-2.5 text-[12.5px] text-muted">Only {org ? "the org's admins" : "you"} change these. You can read them.</p>}
       <fieldset disabled={!admin} className="space-y-10">
@@ -288,7 +310,7 @@ function EmergencyStop({ owner, admin, settings, onChanged, now }: { owner: stri
         type="button"
         disabled={busy || (on && !admin)}
         onClick={() => void flip()}
-        className={`inline-flex h-7 items-center rounded-lg px-2.5 text-[12.5px] font-medium transition-colors duration-150 disabled:opacity-50 ${on ? "border border-line-2 text-fg hover:bg-fg/[0.05]" : "bg-danger-fill text-white hover:opacity-90"}`}
+        className={`inline-flex h-7 max-sm:h-9 items-center rounded-lg px-2.5 text-[12.5px] font-medium transition-colors duration-150 disabled:opacity-50 outline-none focus-visible:ring-2 focus-visible:ring-accent/60 ${on ? "border border-line-2 text-fg hover:bg-fg/[0.05]" : "bg-danger-fill text-white hover:opacity-90"}`}
       >
         {busy ? <span className="shimmer">{on ? "Starting…" : "Stopping…"}</span> : on ? "Turn bots back on" : "Stop every bot"}
       </button>

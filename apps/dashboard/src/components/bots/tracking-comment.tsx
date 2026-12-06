@@ -60,6 +60,7 @@ export function TrackingComment({
   viewer,
   org,
   onChanged,
+  teamHref,
 }: {
   comment: Comment | null;
   session: SessionView | null;
@@ -67,6 +68,8 @@ export function TrackingComment({
   viewer: ViewerSeat;
   org: boolean;
   onChanged: () => void;
+  /** A lead's comment on its goal: the team view. */
+  teamHref?: string;
 }) {
   const author = comment?.author.kind === "bot" ? comment.author : null;
   const owner = s?.owner ?? author?.owner ?? "";
@@ -81,7 +84,7 @@ export function TrackingComment({
   if (!s || s.turns.length === 0) {
     return (
       <article id={comment?.id} className="rounded-xl border border-line bg-panel">
-        <Head owner={owner} handle={handle} state={s?.display ?? "done"} sub={comment ? ago(comment.edited_at ?? comment.created_at, now) : null} />
+        <Head owner={owner} handle={handle} state={s?.display ?? "done"} sub={comment ? ago(comment.edited_at ?? comment.created_at, now) : null} teamHref={teamHref} />
         {comment?.body.trim() && <Markdown source={comment.body} className="border-t border-line px-4 py-3" />}
       </article>
     );
@@ -123,6 +126,11 @@ export function TrackingComment({
           <Clock from={from} to={turn?.ended_at} running={going} now={now} className="shrink-0 text-subtle" />
           <ChevronDown aria-hidden className={`size-4 shrink-0 text-subtle transition-transform duration-200 ease-out group-hover:text-fg motion-reduce:transition-none ${open ? "rotate-180" : ""}`} />
         </button>
+        {teamHref && (
+          <Link href={teamHref} className="inline-flex h-7 shrink-0 items-center rounded-md px-1.5 text-[12px] text-accent outline-none hover:underline focus-visible:ring-2 focus-visible:ring-accent/70 max-sm:hidden">
+            Team view
+          </Link>
+        )}
         {going && viewer.writer && <StopButton session={s} onChanged={onChanged} />}
       </div>
 
@@ -133,9 +141,16 @@ export function TrackingComment({
           <div className="flex flex-wrap items-center gap-2 text-[12px] text-subtle">
             <RunsOn credential={turn?.credential ?? null} home={turn?.home ?? null} handle={handle} org={org} requests={s.requests} />
             {s.branch && <span className="truncate font-mono text-[11.5px]">{s.branch}</span>}
-            <Link href={botHref(owner, handle)} className="ml-auto text-[12px] text-muted outline-none hover:text-fg focus-visible:underline">
-              About @{handle}
-            </Link>
+            <span className="ml-auto flex items-center gap-3">
+              {teamHref && (
+                <Link href={teamHref} className="text-[12px] text-accent outline-none hover:underline focus-visible:underline sm:hidden">
+                  Open the team view
+                </Link>
+              )}
+              <Link href={botHref(owner, handle)} className="text-[12px] text-muted outline-none hover:text-fg focus-visible:underline">
+                About @{handle}
+              </Link>
+            </span>
           </div>
           {going && plan.length > 0 && <PlanList plan={plan} />}
           <Turns session={s} going={going} />
@@ -146,14 +161,21 @@ export function TrackingComment({
   );
 }
 
-function Head({ owner, handle, state, sub }: { owner: string; handle: string; state: SessionView["display"]; sub: string | null }) {
+function Head({ owner, handle, state, sub, teamHref }: { owner: string; handle: string; state: SessionView["display"]; sub: string | null; teamHref?: string }) {
   return (
     <div className="flex items-center gap-2.5 px-4 py-2.5 text-[13px]">
       <BotAvatar owner={owner} handle={handle} size={20} state={state} />
       <span className="font-medium">@{handle}</span>
       <BotChip />
       <StateGlyph state={state} className="text-[12.5px]" />
-      {sub && <span className="ml-auto font-mono text-[11.5px] text-subtle">{sub}</span>}
+      <span className="ml-auto flex items-center gap-3">
+        {teamHref && (
+          <Link href={teamHref} className="text-[12px] text-accent outline-none hover:underline focus-visible:underline">
+            Open the team view
+          </Link>
+        )}
+        {sub && <span className="font-mono text-[11.5px] text-subtle">{sub}</span>}
+      </span>
     </div>
   );
 }
@@ -333,7 +355,7 @@ function RequestCard({ request: r, owner, handle, viewer, now, onChanged }: { re
           placeholder={`Or tell @${handle} in your own words`}
           className="h-8 min-w-0 flex-1 bg-transparent text-[13px] outline-none placeholder:text-subtle"
         />
-        <button type="submit" disabled={!text.trim() || busy !== null} aria-label="Send" className="grid size-6 place-items-center rounded-md bg-fg text-bg transition disabled:opacity-30">
+        <button type="submit" disabled={!text.trim() || busy !== null} aria-label="Send" className="grid size-6 max-sm:size-9 place-items-center rounded-md bg-fg text-bg transition disabled:opacity-30 outline-none focus-visible:ring-2 focus-visible:ring-accent/60">
           <ArrowUp className="size-3.5" />
         </button>
       </form>
@@ -378,7 +400,7 @@ function SmallComposer({ session: s, going, onChanged }: { session: SessionView;
           placeholder={going ? `Message @${s.handle} · it reads this after the current step` : `Ask @${s.handle} for more`}
           className="h-8 min-w-0 flex-1 bg-transparent text-[13px] outline-none placeholder:text-subtle"
         />
-        <button type="submit" disabled={!text.trim() || state === "sending"} aria-label="Send" className="grid size-6 place-items-center rounded-md bg-fg text-bg transition disabled:opacity-30">
+        <button type="submit" disabled={!text.trim() || state === "sending"} aria-label="Send" className="grid size-6 max-sm:size-9 place-items-center rounded-md bg-fg text-bg transition disabled:opacity-30 outline-none focus-visible:ring-2 focus-visible:ring-accent/60">
           <ArrowUp className="size-3.5" />
         </button>
       </form>

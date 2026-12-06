@@ -26,7 +26,7 @@ export function RunsOn({
   className?: string;
 }) {
   const text = runsOn(credential, home);
-  const chip = `inline-flex h-[22px] max-w-full min-w-0 items-center gap-1.5 rounded-md border border-line px-1.5 text-[11.5px] text-muted transition-colors duration-150 hover:border-line-2 hover:text-fg outline-none focus-visible:ring-2 focus-visible:ring-accent/70 ${className}`;
+  const chip = `relative inline-flex h-[22px] max-w-full min-w-0 items-center pointer-coarse:after:absolute pointer-coarse:after:-inset-y-2 pointer-coarse:after:inset-x-0 pointer-coarse:after:content-[''] gap-1.5 rounded-md border border-line px-1.5 text-[11.5px] text-muted transition-colors duration-150 hover:border-line-2 hover:text-fg outline-none focus-visible:ring-2 focus-visible:ring-accent/70 ${className}`;
   if (!credential) return <span className={chip}>{text}</span>;
   const Icon = ICON[credential.mode];
   const why = decidedBy(credential.decided_by, { handle, org, requests });
