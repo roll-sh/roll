@@ -59,11 +59,13 @@ resources.
    no tag, but it hard-codes apps' path into roll secrets. We recommend the tag.
 
 3. **roll secrets issues, rotates and revokes. apps decides when.**
-   - **Unlinking** deletes the keys in every environment's folder as the caller. roll secrets
-     revokes what it issued when a key goes.
-   - **Deleting a service** deletes its link keys at once, as the person. Deleted for good, its
-     whole folder goes (#1850: roll secrets' folder delete as whoever deleted it). roll secrets
-     revokes what it issued.
+   - **Unlinking** deletes the keys in every environment's folder as the caller, with
+     `retire_now` (#2011): roll secrets ends what it issued for them at once, a previous version
+     still in its grace too, unless a key that stays holds it. The grace is for rotations only.
+   - **Deleting a service** deletes its link keys at once, as the person, the same way. Deleted
+     for good, its whole folder goes (#1850: roll secrets' folder delete as whoever deleted it,
+     with `retire_now` from rolld's purge). A prefix change's old names go the same way (the new
+     names hold the same credential, so it stays).
    - **Postgres's rotation** is `live`: roll secrets' rotate already calls apps' rotation, which
      redeploys first, so nothing changes there.
    - **A managed key's rotation:** apps' "revoke only when nothing that may hold it runs" is
@@ -178,8 +180,8 @@ test. The managed kinds and B's use came next (below).
   (`link_unresolved`), never the problem's words, which can name a host. A managed link with some
   keys left out has all its keys left out, with a notice. The rule stays in rolld until a second
   product needs it (then roll secrets makes it an option, `partial_links`). A managed key whose
-  resource is deleted still resolves its stored value: roll secrets revokes what it issued when
-  the key is deleted (unlink, the service's delete).
+  resource is deleted still resolves its stored value: roll secrets ends what it issued, at once,
+  when the key is deleted (unlink, the service's delete).
 - **Saying it.** An environment's view lists `credentials_ending`: each deployment (or an instance
   or template, no deployment named) still holding a rotated credential whose grace ends within a
   day, with the time. The dashboard shows it among the environment's conditions, with Redeploy.

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { sponsorOf, describeAlert, describeAskRule, redirectRegistered, stepUpId, broadRule, installLink, accessRequest, approversText, parseApprovers, deciderName, describeApprovalRule, gateProgress, rememberable, proposedRule, approvableTogether, byConcern, catalogFor, denyRedirect, draftOf, expiringSoon, grantMatches, mcpConfig, parseAuthorize, githubIdentity, githubStep, presetFor, presetRules, publicJwk, rulesOf, trustedLabel, statusOf, toolsetCost, pickArea, waitsForAdmin, withToolsets, type Approval, type Preset, idpFromForm, tieForAgents, untieForAgents } from "./access-api";
+import { auditDays, namedId, sponsorOf, describeAlert, describeAskRule, redirectRegistered, stepUpId, broadRule, installLink, accessRequest, approversText, parseApprovers, deciderName, describeApprovalRule, gateProgress, rememberable, proposedRule, approvableTogether, byConcern, catalogFor, denyRedirect, draftOf, expiringSoon, grantMatches, mcpConfig, parseAuthorize, githubIdentity, githubStep, presetFor, presetRules, publicJwk, rulesOf, trustedLabel, statusOf, toolsetCost, pickArea, waitsForAdmin, withToolsets, type Approval, type Preset, idpFromForm, tieForAgents, untieForAgents } from "./access-api";
 
 const presets: Preset[] = [
   { id: "read-only", name: "Read only", description: "", rules: [{ product: "*", resources: "*", actions: { read: "allow" } }] },
@@ -8,6 +8,24 @@ const presets: Preset[] = [
 ];
 
 describe("access", () => {
+  it("filters the audit log by names and days, resolved to the log's ids and times", () => {
+    const tokens = [
+      { id: "tok_a", names: ["deploy"] },
+      { id: "tok_b", names: ["ci"] },
+      { id: "tok_c", names: ["ci"] },
+    ];
+    expect(namedId(" Deploy ", tokens, "token")).toEqual({ id: "tok_a" });
+    expect(namedId("tok_b", tokens, "token")).toEqual({ id: "tok_b" });
+    expect(namedId("tok_zz", tokens, "token")).toEqual({ id: "tok_zz" });
+    expect(namedId("ci", tokens, "token").problem).toContain("2 tokens are named ci");
+    expect(namedId("nobody", tokens, "token").problem).toBe("No token named nobody");
+    expect(namedId("", tokens, "token")).toEqual({});
+    const { since, before } = auditDays("2026-12-01", "2026-12-02");
+    expect(since).toBe(new Date(2026, 11, 1).getTime());
+    expect(before).toBe(new Date(2026, 11, 3).getTime());
+    expect(auditDays("", "not a day")).toEqual({ since: undefined, before: undefined });
+  });
+
   it("connects clients with OAuth unless a token is given, and never puts a token in an OAuth config", () => {
     const url = "https://api.roll.sh/v1/mcp";
     expect(mcpConfig("claude-code", url).text).toBe(`claude mcp add --transport http roll ${url}`);

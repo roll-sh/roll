@@ -177,6 +177,47 @@ impl AuditTo {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuditRow(pub String);
 
+/// A grant's request to roll's MCP server whose own row (`POST /v1/mcp`) the gate would write, in
+/// its extensions with that row's id. When the request is one tool call, the MCP server takes it
+/// ([`EnvelopeRow::take`]) and the gate writes no row of its own: the call's requests through the
+/// gate each write theirs, naming the tool, so a call is one row, not two. A call that sent none (an
+/// unknown tool, a refusal on the connection, a search of the tools) is written by the MCP server
+/// under this id, naming the tool. Nothing already written changes (docs/permissions.md, "Audit").
+#[derive(Clone, Debug)]
+pub struct EnvelopeRow(std::sync::Arc<EnvelopeState>);
+
+#[derive(Debug)]
+struct EnvelopeState {
+    id: String,
+    taken: std::sync::atomic::AtomicBool,
+    sent: std::sync::atomic::AtomicUsize,
+}
+
+impl EnvelopeRow {
+    pub fn new(id: String) -> EnvelopeRow {
+        EnvelopeRow(std::sync::Arc::new(EnvelopeState { id, taken: Default::default(), sent: Default::default() }))
+    }
+    /// The row's id.
+    pub fn id(&self) -> &str {
+        &self.0.id
+    }
+    /// The MCP server writes the row (or the call's own rows stand for it).
+    pub fn take(&self) {
+        self.0.taken.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    pub fn taken(&self) -> bool {
+        self.0.taken.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    /// The call sent a request through the gate, which writes that request's row.
+    pub fn sent(&self) {
+        self.0.sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    /// How many it sent.
+    pub fn sends(&self) -> usize {
+        self.0.sent.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
 /// A request's way into the audit log: who it is, and where events go. Taken from the request's
 /// extensions at the start of a handler and kept for as long as the handler runs (it's `Clone`,
 /// `Send` and `'static`: a task the handler spawns may record too).

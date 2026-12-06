@@ -465,7 +465,11 @@ another platform](moving-from.md) maps Heroku, Railway, Render, Fly.io and Verce
 
     Manifests go before layers, so a build never reads a manifest whose layers are gone. A
     project's prefix goes with its last service (purged or moved away), through storage's own
-    delete path, and the hourly pass empties the prefix of any project with no service left.
+    delete path, and the hourly pass empties the prefix of any project with no service left
+    (asked again just before, and never one with an object written within a build's run: a
+    project made during the pass is having its first build). A pass lists at most 200,000
+    objects of a prefix; past that it evicts nothing from it and logs so (keys list in order,
+    `blobs/` before `manifests/`, so the manifests naming the listed layers may be left out).
     What a cache holds is metered hourly as `stored_gb_hours` (`layers`), shared by the
     project's services.
   - BuildKit's S3 cache works with roll storage as it is: path-style requests, SigV4 with a
@@ -1840,7 +1844,9 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
     never production's, even for a parent it didn't branch. A link made after the move goes in
     each moved environment's folder as whoever links it; unlinking deletes its keys there first,
     as the caller (refused: it stays linked), and deleting the service deletes them at once as
-    whoever deletes it (the folder goes at the purge; refused, they wait for it). Only the names
+    whoever deletes it (the folder goes at the purge; refused, they wait for it). Either way a
+    managed key's issued credential ends at once (`retire_now`), not after the grace a rotation
+    keeps. Only the names
     roll apps wrote for the link go, never a person's key; an unlink waits (409) while a change
     request for them is open. A link roll secrets refuses stays roll apps' and the variables move
     without it (`links_refused`); deploys don't ask again until linking or a move asks. Roll apps
@@ -1878,8 +1884,12 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
   `ROLL_PRIVATE_HOST`, `ROLL_PUBLIC_URL`), filled in at each deploy one level deep (`refs.rs`).
   One naming nothing is empty, and the deploy's log says so; one naming a service the project
   doesn't have is refused when it's set. A reference reads another service's values, so setting
-  one needs what reading them would (a token's `reveal` on that service); once set, the value is
-  part of this service's own (its reveal shows it, as with a link). The listing shows the
+  one needs what reading them would (a token's `reveal` on that service, and for a name in its
+  roll secrets folder, roll secrets' own reveal there, as revealing it on that service asks);
+  once set, the value is part of this service's own (its reveal shows it, as with a link). One
+  that reads a folder key is a secret as that key is: its reveal, a shell and a job's output ask
+  roll secrets for that key as the other service, its logs redact it, and a closed
+  environment's build doesn't get it. The listing shows the
   template (names, never a value), and the dashboard edits that, not what it resolves to.
 - A variable may name one of roll secrets' keys in its own environment
   (`DATABASE_URL=roll://production/db/URL`). Each deploy, it's read as the service
@@ -6537,7 +6547,11 @@ roll and nothing else, so a fork's preview can't send its branched data anywhere
   or 80, connects only to public addresses and never the machine's own (a listed name that
   resolves privately is refused like an unlisted one), and keeps the hosts it refused, which the environment shows
   (`egress_refused`). A proxy is its network's own (named by the SHA-256 of the network and the
-  list). A plain HTTP request goes alone: its `Host` is the checked URL's, it's closed after, and
+  list). A network's proxies hold at most 256 connections at once between them, whatever their
+  lists (past it a caller is closed). A list no live template on the node names any more (it
+  changed, its service went) loses its proxy, socket and relay an hour after it was last asked
+  for (the reaper's ten-minute pass); a network that goes takes its proxies with it. An accept
+  that fails (out of file descriptors) waits 100 ms before the next. A plain HTTP request goes alone: its `Host` is the checked URL's, it's closed after, and
   nothing else on the connection is sent; a chunked body is refused (411). An HTTPS tunnel is
   checked by the name it asks for (CONNECT), not its TLS SNI, which the proxy can't read. A
   project environment's closed services share its network, so their lists add up: what one may
@@ -6570,7 +6584,8 @@ roll and nothing else, so a fork's preview can't send its branched data anywhere
   secrets' filter, and re-dial with real verification (`crates/roll-intercept`, shared with roll
   previews, and rolld's `CaInterception`), through the network's one `roll_intercept::Interceptor`,
   bounded as a preview's is: 16 intercepted connections at once (more are closed at once and
-  counted as refused), each host's leaf made once for the CA's life, the system's roots read once
+  counted as refused), one leaf per binding made once for the CA's life (a wildcard binding's
+  names `*.base`, so made-up names under it make nothing new; at most 256 kept), the system's roots read once
   a process, and 10 s for the host's connection and TLS. Its instances trust the CA: a file of the host's roots
   and the CA at `/etc/roll/intercept-ca.pem`, named by `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`,
   `REQUESTS_CA_BUNDLE` and `CURL_CA_BUNDLE` (the app's own win). That covers Node, Python

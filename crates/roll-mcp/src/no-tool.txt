@@ -68,6 +68,9 @@ DELETE /v1/previews/projects/{project}/bypass                                  a
 GET /v1/previews/projects/{project}/bypass                                     answers or sets a credential
 POST /v1/previews/projects/{project}/bypass                                    answers or sets a credential
 POST /v1/previews/projects/{project}/hooks                                     answers or sets a credential (a deploy hook's secret)
+POST /v1/previews/projects/{project}/flows                                     a person's call (a flow from a replay they watched, in the dashboard)
+PUT /v1/previews/projects/{project}/flows/{flow}                               a person's call (a flow's steps, edited in the dashboard)
+DELETE /v1/previews/projects/{project}/flows/{flow}                            a person's call (a flow, deleted in the dashboard)
 POST /v1/previews/{id}/webhooks                                                answers or sets a credential (a webhook URL's token)
 POST /v1/previews/{id}/approve                                                 a person's call (approving, accepting, cutting off)
 PUT /v1/previews/{id}/env                                                      answers or sets a credential (a preview's env is reveal: the answer's vars are hidden from a grant that can't reveal)
@@ -136,6 +139,8 @@ POST /v1/secrets/projects/{project}/atlas-projects                             a
 DELETE /v1/secrets/projects/{project}/atlas-projects/{id}                      an outside integration's setup: an admin's, with its credentials
 * /v1/secrets/projects/{project}/audit/sinks                                   an outside integration's setup: an admin's, with its credentials
 DELETE /v1/secrets/projects/{project}/audit/sinks/{id}                         an outside integration's setup: an admin's, with its credentials
+PATCH /v1/secrets/projects/{project}/audit/sinks/{id}                          an outside integration's setup: an admin's (pausing what the audit log's receiver gets)
+POST /v1/secrets/projects/{project}/audit/sinks/{id}/test                      an outside integration's setup: an admin's (a call to the receiver it names)
 POST /v1/secrets/projects/{project}/aws-roles                                  an outside integration's setup: an admin's, with its credentials
 DELETE /v1/secrets/projects/{project}/aws-roles/{id}                           an outside integration's setup: an admin's, with its credentials
 PATCH /v1/secrets/projects/{project}/aws-roles/{id}                            an outside integration's setup: an admin's, with its credentials

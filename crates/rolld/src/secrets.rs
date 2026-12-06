@@ -750,9 +750,14 @@ pub fn open(args: &crate::Args, home: &Path, workspace: Arc<roll_workspace::Work
     }
     secrets.watch_workspace();
     // Two sweepers: work in roll (expired leases and environments, due rotations, old audit
-    // rows), and deliveries outside it (notices, syncs, sinks), so a slow platform holds up neither.
+    // rows), and deliveries outside it (notices, syncs, backups), so a slow platform holds up neither.
     sweeper(secrets.clone(), "local", Secrets::sweep_local);
     sweeper(secrets.clone(), "outbound", Secrets::sweep_outbound);
+    // Audit sinks: a few tasks of their own, every 5 s, each sink claimed in a write: a slow SIEM
+    // holds up one of them, never notices, syncs, backups or another tenant's sinks.
+    for _ in 0..roll_secrets::sinks::SINK_WORKERS {
+        sweeper_every(secrets.clone(), "audit sinks", Secrets::sweep_sinks, 5);
+    }
     // Rotations that wait on a product (a leaked live link's: roll apps may redeploy for 15
     // minutes): tasks of their own, so neither of the others waits for them, and often, so a
     // leak's rotation starts within seconds. Rotations whose node stopped midway are recorded and
@@ -2664,7 +2669,7 @@ impl apps_control::integrations::SecretSource for ForApps {
     /// grant, never the operator for them): written where they may write; a change request opened
     /// as them where the environment or a folder policy needs approval; else refused, in roll
     /// secrets' words (a value is never in them: `Op`'s `Debug` redacts it).
-    async fn write_folder(&self, who: apps_control::integrations::Asker<'_>, project: &str, env: &str, service: &str, set: Vec<apps_control::integrations::FolderVar>, unset: Vec<String>, message: &str) -> anyhow::Result<apps_control::integrations::FolderWrite> {
+    async fn write_folder(&self, who: apps_control::integrations::Asker<'_>, project: &str, env: &str, service: &str, set: Vec<apps_control::integrations::FolderVar>, unset: Vec<String>, retire_now: bool, message: &str) -> anyhow::Result<apps_control::integrations::FolderWrite> {
         use apps_control::integrations::FolderWrite;
         let (secrets, ws) = self.0.get().cloned().ok_or_else(|| anyhow::anyhow!("roll secrets is starting: try again in a moment"))?;
         let caller = secrets.caller_of(who.operator, who.user, who.grant).map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -2688,7 +2693,9 @@ impl apps_control::integrations::SecretSource for ForApps {
                         }
                         None => roll_secrets::Op::Set { key: v.name.clone(), value: Some(v.value.clone()), comment: None, tags: v.sensitive.then(|| vec![roll_secrets::names::SENSITIVE.to_string()]), kind: None, link: None, path: None, expires_at: None, if_version: None },
                     })
-                    .chain(unset.iter().map(|k| roll_secrets::Op::Delete { key: k.clone(), kind: None, path: None, if_version: None }))
+                    // Deleted links' issued credentials end at once where asked (an unlink, a
+                    // deleted service), not after the grace kept for rotations.
+                    .chain(unset.iter().map(|k| roll_secrets::Op::Delete { key: k.clone(), kind: None, path: None, if_version: None, retire_now }))
                     .collect(),
                 if_seq: None,
                 confirm: None,
@@ -2740,7 +2747,8 @@ impl apps_control::integrations::SecretSource for ForApps {
     /// the service at their rights now (`Secrets::delete_folder_as_maker`, audited as the purge
     /// `apps:purge:<id>` acting for them). Its syncs pause in the same write. Where they can't, or
     /// the project no longer stands for the service, the folder stays and roll secrets' refusal
-    /// (never a value) says why.
+    /// (never a value) says why. The service is gone, so what roll secrets issued for its keys
+    /// ends with the folder (`retire_now`), not after their grace.
     async fn delete_folders(&self, who: apps_control::integrations::Deleter<'_>, project: &str, service: &str) -> anyhow::Result<Vec<apps_control::integrations::FolderGone>> {
         use apps_control::integrations::{Deleter, FolderGone};
         let (secrets, ws) = self.0.get().cloned().ok_or_else(|| anyhow::anyhow!("roll secrets is starting"))?;
@@ -2774,7 +2782,7 @@ impl apps_control::integrations::SecretSource for ForApps {
                 _ if !stands => Err(format!("project {project} doesn't stand for {service}, so nothing deletes its folder through it")),
                 By::Caller(c) => c,
                 By::Maker(m) => {
-                    let done = secrets.delete_folder_as_maker(&project, &folder, &m, &format!("apps:purge:{service}"))?;
+                    let done = secrets.delete_folder_as_maker(&project, &folder, &m, &format!("apps:purge:{service}"), true)?;
                     let deleted = done.deleted.into_iter().map(|environment| FolderGone { environment, kept: None });
                     let kept = done.kept.into_iter().map(|k| FolderGone { kept: Some(format!("{}: {}", k.kept.name(), k.kept.why())), environment: k.environment });
                     return Ok(deleted.chain(kept).collect());
@@ -2785,7 +2793,7 @@ impl apps_control::integrations::SecretSource for ForApps {
             for slug in present {
                 let kept = match &caller {
                     Err(why) => Some(why.clone()),
-                    Ok(c) => match secrets.delete_folder(&project, &slug, &folder, c) {
+                    Ok(c) => match secrets.delete_folder(&project, &slug, &folder, true, c) {
                         Ok(_) => None,
                         // Gone meanwhile; else the caller can't see the project (its 404).
                         Err(roll_secrets::Error::NotFound(_)) if !there(&slug) => continue,

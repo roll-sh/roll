@@ -1,6 +1,7 @@
 import { Copy, UserPlus } from "lucide-react";
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { accountsApi, atDomains, testers, useSession, type DomainPolicy, type Invite, type Tester, type User } from "@/lib/accounts-api";
+import { useOperatorToken } from "@/lib/code-token";
 import { AppShell } from "./app-shell";
 import { Link } from "./link";
 import { LoadFailed } from "./loading";
@@ -27,15 +28,16 @@ function Section({ title, lead, children }: { title: string; lead?: ReactNode; c
 /** "roll.sh, @roll.dev" as domains (the API checks them). */
 const parseDomains = (text: string) => [...new Set(text.split(/[\s,]+/).map((d) => d.trim().toLowerCase().replace(/^@/, "")).filter(Boolean))];
 
-/** `/dashboard/testers` (admins): whose addresses sign in while roll is tested, the people added,
- *  and everyone with an account. */
-export function TestersPage() {
+/** `/dashboard/people` (admins, or the operator's token): whose addresses sign in, the people
+ *  added, and everyone with an account. The operator's token invites the first person here. */
+export function PeoplePage() {
   const session = useSession();
+  const operator = useOperatorToken();
   const [users, setUsers] = useState<User[] | null>(null);
   const [invites, setInvites] = useState<Invite[]>([]);
   const [policy, setPolicy] = useState<DomainPolicy | null>(null);
   const [failed, setFailed] = useState<string | null>(null);
-  const admin = session.status === "signed_in" && session.user.admin;
+  const admin = (session.status === "signed_in" && session.user.admin) || operator;
   const load = useCallback(
     () =>
       Promise.all([accountsApi.users(), accountsApi.invites(), accountsApi.domainPolicy()]).then(
@@ -54,21 +56,21 @@ export function TestersPage() {
   }, [admin, load]);
 
   return (
-    <AppShell crumb="Testers">
+    <AppShell crumb="People">
       <div className="mx-auto max-w-3xl">
-        {session.status === "loading" || (admin && !users && !failed) ? (
+        {(session.status === "loading" && !operator) || (admin && !users && !failed) ? (
           <Connecting shape="rows" rows={4} />
         ) : !admin ? (
           <EmptyPanel>
-            <h2 className="text-[15px] font-medium">Testers</h2>
-            <p className="max-w-md text-[13px] leading-relaxed text-muted">Who can sign in to roll, and the people added to test it, are its admins&apos; to manage. Sign in as an admin to see them.</p>
+            <h2 className="text-[15px] font-medium">People</h2>
+            <p className="max-w-md text-[13px] leading-relaxed text-muted">Who can sign in to roll, and the people added, are its admins&apos; to manage. Sign in as an admin, or with the admin token, to see them.</p>
           </EmptyPanel>
         ) : !users || !policy ? (
-          <LoadFailed what="Testers" error={failed ?? ""} onRetry={() => void load()} />
+          <LoadFailed what="People" error={failed ?? ""} onRetry={() => void load()} />
         ) : (
           <div className="space-y-10">
             <WhoCanSignIn policy={policy} users={users} mine={session.status === "signed_in" ? session.user.email : ""} onSaved={setPolicy} />
-            <People users={users} invites={invites} policy={policy} me={session.status === "signed_in" ? session.user.id : ""} reload={load} />
+            <PeopleList users={users} invites={invites} policy={policy} me={session.status === "signed_in" ? session.user.id : ""} reload={load} />
           </div>
         )}
       </div>
@@ -125,7 +127,7 @@ function WhoCanSignIn({ policy, users, mine, onSaved }: { policy: DomainPolicy; 
           <input type="radio" name="join" className="mt-0.5" checked={!open || domains.length === 0} onChange={() => setOpen(false)} />
           <span>
             <span className="block font-medium">Only people added below</span>
-            <span className="block text-muted">An admin adds each tester by their address first.</span>
+            <span className="block text-muted">An admin adds each person by their address first.</span>
           </span>
         </label>
         <label className={`${choice} border-t border-line ${domains.length === 0 ? "opacity-50" : ""}`}>
@@ -164,7 +166,7 @@ const STATE: Record<Tester["state"], { label: string; tone: string }> = {
   off: { label: "Turned off", tone: "text-subtle" },
 };
 
-function People({ users, invites, policy, me, reload }: { users: User[]; invites: Invite[]; policy: DomainPolicy; me: string; reload: () => Promise<void> }) {
+function PeopleList({ users, invites, policy, me, reload }: { users: User[]; invites: Invite[]; policy: DomainPolicy; me: string; reload: () => Promise<void> }) {
   const [email, setEmail] = useState("");
   const [asAdmin, setAsAdmin] = useState(false);
   const [added, setAdded] = useState<{ email: string; url: string } | null>(null);
@@ -184,7 +186,7 @@ function People({ users, invites, policy, me, reload }: { users: User[]; invites
   };
   return (
     <Section
-      title="Testers"
+      title="People"
       lead={
         <>
           {users.length} {users.length === 1 ? "person has" : "people have"} an account{still > 0 ? `, and ${still} ${still === 1 ? "is" : "are"} still to sign in` : ""}. Someone you add signs in with their address alone: a link we
@@ -208,12 +210,12 @@ function People({ users, invites, policy, me, reload }: { users: User[]; invites
         }}
       >
         <UserPlus className="size-4 text-muted" strokeWidth={1.5} />
-        <input type="email" required value={email} onChange={(e) => setEmail(e.target.value)} placeholder={policy.domains.length === 1 ? `name@${policy.domains[0]}` : "their@email.com"} aria-label="A tester's email address" className={`${field} min-w-48 flex-1`} />
+        <input type="email" required value={email} onChange={(e) => setEmail(e.target.value)} placeholder={policy.domains.length === 1 ? `name@${policy.domains[0]}` : "their@email.com"} aria-label="Their email address" className={`${field} min-w-48 flex-1`} />
         <label className="flex items-center gap-1.5 text-[12px] text-muted">
           <input type="checkbox" checked={asAdmin} onChange={(e) => setAsAdmin(e.target.checked)} /> Admin
         </label>
         <button type="submit" disabled={!email.includes("@")} className={primary}>
-          Add tester
+          Add person
         </button>
       </form>
       {added && (
@@ -232,9 +234,9 @@ function People({ users, invites, policy, me, reload }: { users: User[]; invites
           {error}
         </p>
       )}
-      {all.length > 8 && <input type="search" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Find by name, handle or address" aria-label="Find testers" className={`${field} mt-3 w-full`} />}
+      {all.length > 8 && <input type="search" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Find by name, handle or address" aria-label="Find people" className={`${field} mt-3 w-full`} />}
       {shown.length === 0 ? (
-        <p className="mt-3 text-[12.5px] text-subtle">{all.length === 0 ? "Nobody yet. Add the first tester above." : "Nobody matches."}</p>
+        <p className="mt-3 text-[12.5px] text-subtle">{all.length === 0 ? "Nobody yet. Add the first person above." : "Nobody matches."}</p>
       ) : (
         <div className={`${card} mt-3`}>
           {shown.map((t) => (

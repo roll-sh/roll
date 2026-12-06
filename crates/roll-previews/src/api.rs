@@ -110,6 +110,8 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .route("/v1/previews/projects/{project}/bypass", get(bypass).post(rotate_bypass).delete(delete_bypass))
         .route("/v1/previews/projects/{project}/hooks", get(hooks).post(create_hook))
         .route("/v1/previews/projects/{project}/hooks/{hook}", axum::routing::delete(delete_hook))
+        .route("/v1/previews/projects/{project}/flows", get(flows).post(make_flow))
+        .route("/v1/previews/projects/{project}/flows/{flow}", axum::routing::put(update_flow).delete(delete_flow))
         .route_layer(axum::middleware::from_fn_with_state(engine.clone(), scoped))
         // A deploy hook: the secret in its path is the credential (rolld's gate lets it through).
         .route("/v1/previews/hooks/{secret}", axum::routing::post(run_hook))
@@ -2026,6 +2028,71 @@ async fn delete_hook(AxState(e): S, Path((project, hook)): Path<(String, String)
     blocking(e, move |e| {
         e.workspace_project(&project)?;
         e.store.delete_hook(&project, &hook)
+    })
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `GET …/flows`: the project's flows by name, and the latest makes, changes and deletes of them.
+async fn flows(AxState(e): S, Path(project): Path<String>) -> crate::Result<Json<Value>> {
+    let (flows, log) = blocking(e, move |e| {
+        e.workspace_project(&project)?;
+        Ok::<_, Error>((e.store.flows(&project)?, e.store.flow_log(&project)?))
+    })
+    .await?;
+    Ok(Json(json!({ "flows": flows, "log": log })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewFlow {
+    name: String,
+    preview: String,
+    session: Option<String>,
+    note: Option<String>,
+}
+
+/// `{name, preview, session | note}` → 201 `{flow, said}`: a flow derived from that recording.
+async fn make_flow(AxState(e): S, Path(project): Path<String>, who: Option<axum::Extension<roll_auth::SignedIn>>, grant: Option<axum::Extension<roll_auth::Grant>>, b: Bytes) -> crate::Result<Response> {
+    let b: NewFlow = serde_json::from_slice(&b).map_err(|err| Error::BadRequest(format!("expected {{name, preview, session or note}}: {err}")))?;
+    check_id(&b.preview)?;
+    let source = match (b.session, b.note) {
+        (Some(s), None) if session_id_ok(&s) => crate::engine::flows::FlowSource::Session(s),
+        (None, Some(n)) if !n.is_empty() && n.len() <= 64 => crate::engine::flows::FlowSource::Note(n),
+        _ => return Err(Error::BadRequest("one of session (a kept session's id) or note".into())),
+    };
+    let (_, by) = maker_of(who, grant);
+    let p = project.clone();
+    blocking(e.clone(), move |e| e.workspace_project(&p).map(drop)).await?;
+    let (flow, said) = e.make_flow(&project, &b.preview, &b.name, source, &by).await?;
+    Ok((StatusCode::CREATED, Json(json!({ "flow": flow, "said": said }))).into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FlowEdit {
+    name: Option<String>,
+    steps: Option<Vec<crate::flows::FlowStep>>,
+    version: Option<i64>,
+}
+
+/// `{name?, steps?, version?}` → `{flow}`: renamed, or its steps replaced within its recording's.
+async fn update_flow(AxState(e): S, Path((project, flow)): Path<(String, String)>, who: Option<axum::Extension<roll_auth::SignedIn>>, grant: Option<axum::Extension<roll_auth::Grant>>, b: Bytes) -> crate::Result<Json<Value>> {
+    let b: FlowEdit = serde_json::from_slice(&b).map_err(|err| Error::BadRequest(format!("expected {{name?, steps?, version?}}: {err}")))?;
+    let (_, by) = maker_of(who, grant);
+    let flow = blocking(e, move |e| {
+        e.workspace_project(&project)?;
+        e.update_flow(&project, &flow, b.name.as_deref(), b.steps.as_deref(), b.version, &by)
+    })
+    .await?;
+    Ok(Json(json!({ "flow": flow })))
+}
+
+async fn delete_flow(AxState(e): S, Path((project, flow)): Path<(String, String)>, who: Option<axum::Extension<roll_auth::SignedIn>>, grant: Option<axum::Extension<roll_auth::Grant>>) -> crate::Result<StatusCode> {
+    let (_, by) = maker_of(who, grant);
+    blocking(e, move |e| {
+        e.workspace_project(&project)?;
+        e.store.delete_flow(&project, &flow, &by)
     })
     .await?;
     Ok(StatusCode::NO_CONTENT)
