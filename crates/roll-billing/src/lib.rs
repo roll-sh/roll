@@ -836,6 +836,8 @@ impl Billing {
             Some(v) => Some(Some(
                 serde_json::to_string(
                     &serde_json::from_value::<Quotas>(v.clone())
+                        .map_err(|e| e.to_string())
+                        .and_then(|q| q.check().map(|()| q))
                         .map_err(|e| Error::BadRequest(format!("quotas: {e}")))?,
                 )
                 .unwrap_or_default(),

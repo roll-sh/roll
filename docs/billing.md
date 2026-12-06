@@ -58,14 +58,21 @@ for what's left.
 
 A plan's limits on roll's machines (pushed to machines on every plan change and at boot):
 
-| plan | awake | machines | creates / min, / day | largest shared | largest VM | VM memory awake |
-| --- | --- | --- | --- | --- | --- | --- |
-| free | 1 | 2 | 2 / 20 | 2 vCPU / 4 GB | none | 0 |
-| pro | 25 | 100 | 10 / 500 | 4 / 16 GB | 4 / 8 GB | 32 GB |
-| team | 150 | 1,000 | 30 / 3,000 | 8 / 32 GB | 16 / 64 GB | 512 GB |
-| scale | 750 | 10,000 | 100 / 20,000 | 8 / 32 GB | 32 / 128 GB | 2 TB |
+| plan | awake | machines | creates / min, / day | largest shared | largest VM | largest disk | VM memory awake |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| free | 1 | 2 | 2 / 20 | 2 vCPU / 4 GB | none | 8 GB | 0 |
+| pro | 25 | 100 | 10 / 500 | 4 / 16 GB | 4 / 8 GB | 64 GB | 32 GB |
+| team | 150 | 1,000 | 30 / 3,000 | 8 / 32 GB | 16 / 64 GB | 256 GB | 512 GB |
+| scale | 750 | 10,000 | 100 / 20,000 | 8 / 32 GB | 32 / 128 GB | 256 GB | 2 TB |
 
-Free's idle machines sleep after five minutes. Enterprise's limits are the operator's, per account.
+Free's idle machines sleep after five minutes. Enterprise's limits are the operator's, per account;
+until they're set, only its largest disk is held (256 GB).
+
+Under the plan's largest disk, machines hold every machine to 16 GB of disk per GB of its memory (a
+part GB counts whole), and no disk is ever over 256 GB: a 2/4 takes up to 64 GB, a 4/8 up to
+128 GB, and 16 GB of memory or more 256 GB. A size past that is machines' `400 invalid_spec`; a disk
+past the plan's is `403 size_not_allowed` (`"limit": "max_disk_gb"`). Quotas with a `max_disk_gb`
+over 256, in `ROLL_BILLING_PLANS` or the operator's terms, are refused.
 
 The defaults live in `crates/roll-billing/src/plans.rs`. `ROLL_BILLING_PLANS` names a JSON file of
 `Plan`s that replaces them (an operator running their own roll).
