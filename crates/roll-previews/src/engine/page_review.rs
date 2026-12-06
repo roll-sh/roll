@@ -1,7 +1,7 @@
 //! The toolbar's Review (Vercel's toolbar, Chromatic's UI Review on the page): for the page a team
 //! visitor is on, what the change's record already says against main's preview, page by page (the
 //! first page with its widths, modes and browsers at `/`, another page by its path, a state by
-//! the page it starts on). Read from the same view the sheet reads, so the page's words are
+//! the page it starts on, a flow's checkpoint by its flow's). Read from the same view the sheet reads, so the page's words are
 //! masked as they are there; accepting stays in roll. A problem that names an element says where
 //! (a kind's first one by its selector, a broken link by its path), so the panel outlines it on
 //! the page the visitor is on.
@@ -27,6 +27,7 @@ impl Engine {
         let r = self.store.row(id)?;
         let trusted = r.trusted;
         let states = self.store.settings(&r.project_id)?.github.states;
+        let flows = self.store.flows(&r.project_id)?;
         let p = self.store.view(r)?;
         let first = p.services.first().map(|s| s.name.as_str()) == Some(service);
         let (Some(review), Some(base)) = (&p.visual_review, &p.base_change) else {
@@ -39,6 +40,9 @@ impl Engine {
             }
             if path == "/" && (key.starts_with('@') || key.starts_with("mode:") || key.starts_with("browser:")) {
                 return true;
+            }
+            if let Some((name, _)) = crate::flows::flow_entry(key) {
+                return flows.iter().any(|f| f.name == name && f.page == path);
             }
             match key.strip_prefix("state:") {
                 Some(name) => states.iter().any(|s| s.name == name && s.page.split('?').next() == Some(path)),

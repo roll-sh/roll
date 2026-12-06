@@ -3795,6 +3795,7 @@ previews are listed once those products are on.
 | `previews_visitors` | The last people signed in to roll who opened a preview. | `GET /v1/previews/{id}/visitors` |
 | `previews_list_hooks` | A project's preview deploy hooks (never their secrets). | `GET /v1/previews/projects/{project}/hooks` |
 | `previews_delete_hook` | Delete a preview deploy hook. | `DELETE /v1/previews/projects/{project}/hooks/{hook}` |
+| `previews_list_flows` | A project's flows (steps from team members' session replays, replayed in every screenshot run): pages, steps, makers, versions, last runs, and the latest makes, changes and deletes (read; making and editing them is the dashboard's). | `GET /v1/previews/projects/{project}/flows` |
 | `previews_list_shares` | Who a preview is shared with outside the team (never the links' tokens). | `GET /v1/previews/{id}/shares` |
 | `previews_list_webhooks` | A preview's webhook URLs for outside services (never their tokens; making one is a person's). | `GET /v1/previews/{id}/webhooks` |
 | `previews_revoke_webhook` | Revoke a preview's webhook URL. | `DELETE /v1/previews/{id}/webhooks/{webhook}` |
