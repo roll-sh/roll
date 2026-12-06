@@ -25953,6 +25953,100 @@ expectation's relpartbound) and the three sqlbody goldens above; fixed as descri
 - New suites: Knex 3.3.0 (523, identical) and TypeORM 1.1.2 (3,078: 12 differ, all pgvector
   tests that fail on the reference image, which lacks the extension) are in `compat.sh`'s list.
 
+## A window function nothing reads is not computed; a window subquery's Subquery Scan names its columns (agent 361)
+
+The coordinator's items after "A plain run finds the tree EXPLAIN shows without an EXPLAIN build of its own":
+first the test of where that section's remaining 0.7 to 2 M a query go (a negative result, below), then the
+unread WindowAgg with the Subquery Scan's output names, left from "Where the LIMIT statements' time goes".
+cand/a361-15.
+
+**The tree built at the first run instead of at bind: nothing comes back.** The section before guessed that
+the instructions cand/a361-12 added to TPC-H's q10, q03 and q11 and that cand/a361-14 did not give back were
+the run's estimates reading again what the bind-time build had read. One experimental dist build (the tree
+built at the first run, in the run's context; plans that stay as planned only), against cand/a361-14's on the
+same origin, four passes an arm: q03 3.2338 -> 3.2338 G user instructions, q10 4.2520 -> 4.2501 G (three of
+four passes at the other arm's figures), q11 0.4784 -> 0.4777 G. It is not the context. Not pursued (the
+coordinator's limit: one build pair); the patch is `~/.cache/a361/patches/tree-at-first-run.patch`.
+
+**An unread window function** (`paths/unused.rs` `drop_unused_outputs`, beside the unread aggregates).
+PostgreSQL's remove_unused_subquery_outputs makes an output of a FROM subquery that the query doesn't read a
+NULL, unless it is volatile, set-returning or a sort / group / DISTINCT key; a window clause left without
+functions is not active, so no WindowAgg and no Sort is made for it. roll computed every window.
+
+- A call of a `Plan::Window` that the projection over it doesn't read, and whose arguments (and an aggregate's
+  filter) aren't volatile, is dropped; the projection's output of it is a NULL. A Window left without calls is
+  gone, with the Sort the executor put under it: the rows come as its input gives them. `SELECT id FROM
+  (SELECT id, count(*) OVER (PARTITION BY e) c FROM t) s LIMIT 5` returns the scan's first five rows, as
+  PostgreSQL 18.6; it returned five rows of the window's sort.
+- Where that projection was the subquery's top node when it was bound (`WindowCall::sub_top`: `binder/select.rs`
+  `mark_level_windows`, `mark_subquery_windows` counting the nodes it passes) and the subquery reads nothing
+  of the query above, the level becomes a subquery planned apart (`Plan::Barrier`, its alias and columns from
+  the windows' mark), so its Subquery Scan shows by the rules of any such subquery (`explain.rs`
+  `shown_subqueries`): `Subquery Scan on s -> Seq Scan on t` under the query's own target list, nothing under
+  an aggregate or a join's outer side.
+- With several windows the calls read stay; the windows' input target (`WindowCall::input_target`) stays with
+  the first call left.
+
+**The Subquery Scan's columns** (`explain.rs`). Above the Subquery Scan a window subquery shows, the columns
+are the subquery's own, by its alias, and the order its rows come in is given in them
+(convert_subquery_pathkeys, `subquery_order`): `Group Key: (s.r % '3'::bigint)`, `Sort Key: s.id`, `Filter:
+((s.id % 2) = 0)`. They were shown by the inner names (`row_number() OVER w1`, `t.id`). In the Project arm's
+window case (the lines after cand/a361-13's `PHYSICAL_TLIST` test) and in `fold_filter_own` (the names are
+set for any Subquery Scan it makes, not a set operation's only).
+
+**A dropped scan's charge.** A subquery planned apart whose Subquery Scan setrefs drops is still charged
+cpu_tuple_cost a row unless the query reads its columns as they are (cost_subqueryscan's trivial_pathtarget,
+decided before createplan's physical target list). roll charged it when the query read none of them; it does
+now also when what it doesn't read are the NULLs the planner made (the Barrier arm's unshown case): the join
+over the subquery with a dropped window is `Hash Join  (cost=8.75..17.55)`, PostgreSQL's; was 14.55. Measured
+on PostgreSQL 18.6 with a plain `OFFSET 0` subquery (`~/.cache/a361/sq1.sql`): the charge is made for any
+column left unread and for columns all read in another order than the subquery's (`SELECT e, sum(id) FROM
+(SELECT id, e ...) s GROUP BY e`: 9.50 for 6.50). roll's masks of what is read don't tell a semi join's own
+condition apart there (a first version charged `a7_partial_joins`' IN subquery, which PostgreSQL doesn't), so
+those two stay uncharged: under "Left".
+
+**Measured** (BENCH "A window function nothing reads is not computed: the plain dist pair"; plain dist builds,
+b18 = origin `88862ea1a1`, n19 = this on it). `SELECT id FROM (SELECT id, count(*) OVER (PARTITION BY a % 1000)
+c FROM a361w) s` over 30,000 rows: 219.41 -> 85.44 M user instructions a statement (PostgreSQL 18.6: 44.02).
+The statements of the sections before: level. TPC-H SF1, two passes an arm: hashes equal, the 582 plan lines
+unchanged, the 22 65.512 -> 65.524 G (+0.02%; no query has a window). Point select: no cell under the
+foreign-load limit; by instructions within the cells' spread.
+
+**Tests.** `tests/sql/a361_unread_window.sql`, recorded from PostgreSQL 18.6: 12 plans (unread windows alone,
+beside a window that is read, with a volatile argument, under an aggregate and under a join; the names above
+the scan under a grouping, over a DISTINCT aggregate's sort, an ORDER BY, a run condition's remaining filter)
+and 4 results (the rows' order once no window is computed).
+
+**Gates.** quick-check with `QC_CHECKED=1` on the code commit (`ec66cbce70`, on origin `88862ea1a1`): all ok
+(173 tests in 10 binaries, the same on the checked build, regress 51148/51150 with 0 newly differing,
+isolation 1647/1648, pg_dump 14609; clippy with nothing new in the changed files). The whole golden suite (764
+files; `golden`, `golden_shuffled`, `golden_wire`) passes; a first version of the scan charge failed one file
+there (`a7_partial_joins`, above). The plain dist pair above. `crash-binary` on n19: ok (seed 3039572946, 7
+rounds of kills, 120 s). On n19: the golden's statements, `c4`, `w3` and the grouping probes as on the verify
+build.
+
+**Left.**
+
+- Widths and VERBOSE target lists of a subquery with a dropped window: PostgreSQL keeps the dropped window's
+  PARTITION BY / ORDER BY key as a junk column of the subquery (`Output: t.id, NULL::bigint, t.e`, width 16;
+  roll `t.id, NULL::bigint`, 12) and shows a NULL for an unread plain column (`NULL::integer`); roll's
+  projection keeps the column. With several windows of which some go, the Sort left under the others holds
+  PostgreSQL's tuple less those junk keys (its `Disk:` may differ; not measured).
+- A window subquery with an ORDER BY, LIMIT or DISTINCT of its own: its Subquery Scan is shown under them
+  where PostgreSQL has them inside it (`~/.cache/a361/w1.sql`: 5 of 12 plans), and with its windows all
+  dropped it shows no Subquery Scan at all. The mark on the windows (`WindowCall::subquery`) says whose they
+  are, not where the subquery ends; the fix is to bind a subquery with window functions as a level of its own
+  (`Plan::Barrier`), as the other subqueries PostgreSQL doesn't pull up are. That moves the run conditions
+  (`explain.rs` `run_conditions` matches a Filter right over the windows' projection) and the pushdown rule
+  (`optimize.rs` `window_pushable`) behind the Barrier, which the regress suite's window tests cover: the next
+  candidate, with its regress result.
+- The scan charge for a plain column left unread, and for columns read in another order than the subquery's
+  (above); the unshown subquery's top node's width (PostgreSQL's is its physical target list's: every column).
+- From the section before: 0.7 to 2 M a query of cand/a361-12's cost on q10, q03, q11, q13, cause unknown (not
+  the context the tree is built in); the tree built at bind for statements over small tables; a sub-select's
+  grouping over a join.
+- The window statement's own cost (2.1 times PostgreSQL's), the small figures, planning time: not started.
+
 ## A plain run finds the tree EXPLAIN shows without an EXPLAIN build of its own (agent 361)
 
 The coordinator's first item after "Where the LIMIT statements' time goes": cand/a361-12 made the plan a
