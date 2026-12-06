@@ -435,6 +435,19 @@ const STATES = (() => {
     return {};
   }
 })();
+// The project's flows ($FLOWS: name → {page, steps, stop?}; docs/previews.md, "Flows"): steps a
+// team member took, from their session replay, replayed from the page's load to each checkpoint
+// (`"shot"`; the page `flow:<name>.<n>` is its nth). Steps roll cut at one it can't replay come
+// with why (`stop`). Each element is waited for up to 5 s, all of them 20 s; the replay stays on
+// the preview's own origin.
+const FLOWS = (() => {
+  try {
+    const f = JSON.parse(process.env.FLOWS || "{}");
+    return f && typeof f === "object" ? f : {};
+  } catch {
+    return {};
+  }
+})();
 // The project's modes ($MODES: name → {color_scheme, locale, timezone}; Chromatic's Modes): the
 // first page taken again in each (`mode:<name>`), the emulation undone after.
 const MODES = (() => {
@@ -491,6 +504,52 @@ const step = async (sessionId, s, until) => {
     return null;
   }
   return "a step roll doesn't know";
+};
+// One step of a flow: its element waited for (5 s at most), then done as a state's step is. A
+// typed step without its value is never typed.
+const flowStep = async (sessionId, s, until) => {
+  const target = typeof s.click === "string" ? s.click : Array.isArray(s.type) ? s.type[0] : Array.isArray(s.press) ? s.press[0] : null;
+  if (typeof target === "string") {
+    const by = Math.min(until, Date.now() + 5000);
+    while (Date.now() < by) {
+      const r = await checkIn({ expression: `!!document.querySelector(${JSON.stringify(target)})`, returnByValue: true }, sessionId).catch(() => null);
+      if (r?.result?.value === true) break;
+      await sleep(100);
+    }
+  }
+  if (typeof s.click === "string") return step(sessionId, { click: s.click }, until);
+  if (Array.isArray(s.type) && s.type.length === 2) return typeof s.type[1] === "string" ? step(sessionId, { type: s.type }, until) : `type ${s.type[0]}: its value wasn't kept; give one in the flow`;
+  if (Array.isArray(s.press) && s.press.length === 2 && typeof s.press[0] === "string") {
+    const r = await checkIn({ expression: `(() => { const el = document.querySelector(${JSON.stringify(s.press[0])}); if (!el) return false; el.focus(); return true; })()`, returnByValue: true }, sessionId).catch(() => null);
+    return r?.result?.value === true ? step(sessionId, { press: s.press[1] }, until) : `press ${s.press[0]}: nothing matched`;
+  }
+  if (typeof s.scroll === "number") {
+    await checkIn({ expression: `scrollTo(0, ${Math.max(0, Math.min(Math.floor(s.scroll), 100000))})`, returnByValue: true }, sessionId).catch(() => null);
+    await sleep(150);
+    return null;
+  }
+  if (typeof s.wait === "number") return step(sessionId, { wait: s.wait }, until);
+  return "a step roll doesn't know";
+};
+// A flow's steps from its page's load to its `k`th checkpoint: what stopped them, or null.
+const replayFlow = async (sessionId, flow, k) => {
+  const origin = new URL(process.env.URL).origin;
+  const until = Date.now() + 20000;
+  let shots = 0;
+  for (const s of (Array.isArray(flow.steps) ? flow.steps : []).slice(0, 30)) {
+    if (s === "shot") {
+      if (++shots === k) return null;
+      continue;
+    }
+    if (Date.now() > until) return "its 20 s were up";
+    // Never a step on a page another origin serves (a link away, a redirect).
+    const here = await checkIn({ expression: "location.origin", returnByValue: true }, sessionId).catch(() => null);
+    if (here?.result?.value !== origin) return "the page left the preview's origin";
+    const failed = await flowStep(sessionId, s || {}, until);
+    if (failed) return failed;
+    await sleep(150);
+  }
+  return typeof flow.stop === "string" ? flow.stop.slice(0, 200) : "its steps ended before this checkpoint";
 };
 const still = async (sessionId) => {
   await send("Runtime.evaluate", { expression: STILL }, sessionId).catch(() => null);
@@ -919,12 +978,15 @@ const tryIt = async (sessionId) => {
         if (mode.timezone) await send("Emulation.setTimezoneOverride", { timezoneId: mode.timezone }, sessionId).catch(() => null);
       }
       const state = /^state:[a-z0-9-]{1,40}$/.test(path) ? STATES[path.slice(6)] : null;
-      const at = state && typeof state.page === "string" && /^\/(?!\/)[^\s#"'`\\]{0,199}$/.test(state.page) ? state.page : null;
+      const flowAt = /^flow:([a-z0-9-]{1,40})\.([1-3])$/.exec(path);
+      const flow = flowAt && FLOWS[flowAt[1]] && typeof FLOWS[flowAt[1]] === "object" ? FLOWS[flowAt[1]] : null;
+      const from = state || flow;
+      const at = from && typeof from.page === "string" && /^\/(?!\/)[^\s#"'`\\]{0,199}$/.test(from.page) ? from.page : null;
       if (width) await send("Emulation.setDeviceMetricsOverride", { width, height: 900, deviceScaleFactor: 1, mobile: width < 600 }, sessionId);
       else await send("Emulation.clearDeviceMetricsOverride", {}, sessionId);
       const before = errors.length + failed.length;
       const done = once("Page.loadEventFired");
-      await send("Page.navigate", { url: width || mode ? process.env.URL : new URL(at || path, process.env.URL).href }, sessionId);
+      await send("Page.navigate", { url: width || mode ? process.env.URL : new URL(at || (flowAt ? "/" : path), process.env.URL).href }, sessionId);
       await Promise.race([done, sleep(10000)]);
       await sleep(300);
       // A state's steps, at most 10, 15 s in all; the first that fails ends them.
@@ -942,6 +1004,9 @@ const tryIt = async (sessionId) => {
         await sleep(300);
         const slowest = await checkIn({ expression: "globalThis.__rollStepMs || 0", returnByValue: true }, sessionId).catch(() => null);
         if (typeof slowest?.result?.value === "number" && slowest.result.value > 0) stepMs = Math.round(slowest.result.value);
+      } else if (flowAt) {
+        stepFailed = flow ? await replayFlow(sessionId, flow, Number(flowAt[2])) : "its flow wasn't given";
+        await sleep(300);
       }
       await still(sessionId);
       const shot = await send("Page.captureScreenshot", { format: "png" }, sessionId);

@@ -11,7 +11,8 @@ import { CodeChange } from "./changes";
 
 vi.mock("@/lib/code-api", async (orig) => ({ ...(await orig<typeof import("@/lib/code-api")>()), ...(await import("@/test/api")).apiModule }));
 // The page frame (sidebar, ⌘K palette, sign-in) isn't under test.
-vi.mock("./shell", () => ({
+vi.mock("./shell", async (orig) => ({
+  ...(await orig<typeof import("./shell")>()),
   CodeShell: ({ actions, children }: { crumb: ReactNode; actions?: ReactNode; children: ReactNode }) => (
     <div>
       <header>{actions}</header>

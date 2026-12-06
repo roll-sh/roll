@@ -110,6 +110,8 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .route("/v1/previews/projects/{project}/bypass", get(bypass).post(rotate_bypass).delete(delete_bypass))
         .route("/v1/previews/projects/{project}/hooks", get(hooks).post(create_hook))
         .route("/v1/previews/projects/{project}/hooks/{hook}", axum::routing::delete(delete_hook))
+        .route("/v1/previews/projects/{project}/flows", get(flows).post(make_flow))
+        .route("/v1/previews/projects/{project}/flows/{flow}", axum::routing::put(update_flow).delete(delete_flow))
         .route_layer(axum::middleware::from_fn_with_state(engine.clone(), scoped))
         // A deploy hook: the secret in its path is the credential (rolld's gate lets it through).
         .route("/v1/previews/hooks/{secret}", axum::routing::post(run_hook))
@@ -2031,6 +2033,71 @@ async fn delete_hook(AxState(e): S, Path((project, hook)): Path<(String, String)
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// `GET …/flows`: the project's flows by name, and the latest makes, changes and deletes of them.
+async fn flows(AxState(e): S, Path(project): Path<String>) -> crate::Result<Json<Value>> {
+    let (flows, log) = blocking(e, move |e| {
+        e.workspace_project(&project)?;
+        Ok::<_, Error>((e.store.flows(&project)?, e.store.flow_log(&project)?))
+    })
+    .await?;
+    Ok(Json(json!({ "flows": flows, "log": log })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewFlow {
+    name: String,
+    preview: String,
+    session: Option<String>,
+    note: Option<String>,
+}
+
+/// `{name, preview, session | note}` → 201 `{flow, said}`: a flow derived from that recording.
+async fn make_flow(AxState(e): S, Path(project): Path<String>, who: Option<axum::Extension<roll_auth::SignedIn>>, grant: Option<axum::Extension<roll_auth::Grant>>, b: Bytes) -> crate::Result<Response> {
+    let b: NewFlow = serde_json::from_slice(&b).map_err(|err| Error::BadRequest(format!("expected {{name, preview, session or note}}: {err}")))?;
+    check_id(&b.preview)?;
+    let source = match (b.session, b.note) {
+        (Some(s), None) if session_id_ok(&s) => crate::engine::flows::FlowSource::Session(s),
+        (None, Some(n)) if !n.is_empty() && n.len() <= 64 => crate::engine::flows::FlowSource::Note(n),
+        _ => return Err(Error::BadRequest("one of session (a kept session's id) or note".into())),
+    };
+    let (_, by) = maker_of(who, grant);
+    let p = project.clone();
+    blocking(e.clone(), move |e| e.workspace_project(&p).map(drop)).await?;
+    let (flow, said) = e.make_flow(&project, &b.preview, &b.name, source, &by).await?;
+    Ok((StatusCode::CREATED, Json(json!({ "flow": flow, "said": said }))).into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FlowEdit {
+    name: Option<String>,
+    steps: Option<Vec<crate::flows::FlowStep>>,
+    version: Option<i64>,
+}
+
+/// `{name?, steps?, version?}` → `{flow}`: renamed, or its steps replaced within its recording's.
+async fn update_flow(AxState(e): S, Path((project, flow)): Path<(String, String)>, who: Option<axum::Extension<roll_auth::SignedIn>>, grant: Option<axum::Extension<roll_auth::Grant>>, b: Bytes) -> crate::Result<Json<Value>> {
+    let b: FlowEdit = serde_json::from_slice(&b).map_err(|err| Error::BadRequest(format!("expected {{name?, steps?, version?}}: {err}")))?;
+    let (_, by) = maker_of(who, grant);
+    let flow = blocking(e, move |e| {
+        e.workspace_project(&project)?;
+        e.update_flow(&project, &flow, b.name.as_deref(), b.steps.as_deref(), b.version, &by)
+    })
+    .await?;
+    Ok(Json(json!({ "flow": flow })))
+}
+
+async fn delete_flow(AxState(e): S, Path((project, flow)): Path<(String, String)>, who: Option<axum::Extension<roll_auth::SignedIn>>, grant: Option<axum::Extension<roll_auth::Grant>>) -> crate::Result<StatusCode> {
+    let (_, by) = maker_of(who, grant);
+    blocking(e, move |e| {
+        e.workspace_project(&project)?;
+        e.store.delete_flow(&project, &flow, &by)
+    })
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// The person a request is, for their own settings: a signed-in person's session, never the
 /// operator or a token (rolld's gate lets no token reach these routes).
 fn person(who: Option<axum::Extension<roll_auth::SignedIn>>) -> crate::Result<String> {
@@ -2079,7 +2146,7 @@ fn unsubscribe_html(status: StatusCode, heading: &str, lead: &str, form: Option<
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><meta name=\"robots\" content=\"noindex\"><title>roll</title>\
          <style>body{{margin:0;font:14px/1.6 -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;background:#000;color:#ededed}}main{{max-width:420px;margin:12vh auto;padding:0 16px}}h1{{font-size:20px;font-weight:600;letter-spacing:-0.04em;margin:0 0 8px}}p{{color:#a1a1a1;margin:0 0 20px}}button{{font:inherit;background:#ededed;color:#000;border:0;border-radius:8px;padding:9px 16px;cursor:pointer}}a{{color:#4c8dff}}form{{margin:0 0 20px}}\
          @media (prefers-color-scheme:light){{body{{background:#fff;color:#0a0a0a}}p{{color:#525252}}button{{background:#0a0a0a;color:#fff}}a{{color:#2065df}}}}</style></head>\
-         <body><main><h1>{}</h1><p>{}</p>{form}<p><a href=\"/dashboard/account\">Your previews mail settings</a></p></main></body></html>",
+         <body><main><h1>{}</h1><p>{}</p>{form}<p><a href=\"/app/account\">Your previews mail settings</a></p></main></body></html>",
         esc(heading),
         esc(lead)
     );

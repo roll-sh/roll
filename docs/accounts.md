@@ -13,6 +13,9 @@ signs up unless an admin added their address, or their address's domain is open 
   operator route refuses a non-admin session with 403).
 - Phase 1 is the backend and this contract. The dashboard's sign-in screen and account settings
   are built against it.
+- Orgs (docs/orgs.md): anyone signed in makes one. An org's name shares one namespace with
+  people's handles and roll code's owners, and a person's own handle is their personal namespace
+  (`Namespace::Person`, where billing will attach).
 
 Why a crate of its own: accounts need a database, HTTP clients, SES and crypto. `roll-auth` is the
 gate every product links, so it stays free of all that and only defines what a session looks like
@@ -213,7 +216,17 @@ The 403 is:
 ```
 
 A route that takes a product's own credential (storage console sessions, tasks and stream API
-keys) still passes with that credential in `Authorization`.
+keys) still passes with that credential in `Authorization`. An admin's session passes there too,
+as the operator: a product that rebuilds a request (roll tasks, for its cell's leader) keeps the
+gate's `Operator`, as it keeps a grant's (`rolld/tests/auth.rs` asks every such route with an
+admin's session).
+
+The dashboard treats a 401 as signed out only when the session, asked again, says nobody is
+signed in: a signed-in person refused by one route stays where they are (a background call, the
+tasks tenants for one, answers "none for you" quietly). It acts as one caller at a time: a
+person's own sign-in (on `/signin`, or before it leaves for GitHub, Google or SSO) forgets an
+operator token the browser kept, and a sign-in with the admin token goes on to `return_to`, a path
+on the dashboard's own origin (anything a browser would read as another host goes to `/app`).
 
 Every user gets a roll code owner of kind `user` named after their handle, created when the
 account is (or on the next sign-in if roll code was off on that node). The handle is the invite's
@@ -263,9 +276,11 @@ parallel (to any node) can't get past a limit.
 
 ### Invite
 
-1. The operator or an admin adds a person by their email ("Add tester" on `/dashboard/testers`,
+1. The operator or an admin adds a person by their email ("Add person" on `/app/people`,
+   which opens to the operator's token as to an admin's session; `roll accounts invite <email>`;
    `POST /v1/accounts/invites`). roll mails a link `<web>/signin?invite=<token>` and returns the
-   token once.
+   token once. The CLI prints where to sign in, never the token: `--link` prints the link (it holds
+   the token), for a roll with no mail, to hand on privately.
 2. The person signs in with that address, with or without the link: the account is created when
    a sign-in proves the invite's email (a mail arrived there, or GitHub's primary verified email
    or Google's verified email is it). Proving the address is all an invite asks, so the newest
@@ -301,7 +316,7 @@ The code that confirms it's you (sudo mode) is a mail with a code alone: nothing
 ### Who can sign in
 
 While roll is tested inside one company, only its addresses have accounts that work
-(`src/domains.rs`; "Who can sign in" on `/dashboard/testers`; `PUT /v1/accounts/domain-policy
+(`src/domains.rs`; "Who can sign in" on `/app/people`; `PUT /v1/accounts/domain-policy
 {domains, open}`, sudo mode).
 
 - **`domains`**: the only email domains that sign in (`["roll.sh"]`; none listed: any address).
@@ -345,7 +360,7 @@ While roll is tested inside one company, only its addresses have accounts that w
      (received directly over TLS, so its signature isn't checked; `iss`, `aud`, `exp` and the
      nonce are), with `email_verified` true.
 3. It then redirects (303), with the session cookie set, to `<web><return_to>` (default
-   `/dashboard`), or to `<web>/signin?step=second_factor&return_to=<return_to, encoded>` when
+   `/app`), or to `<web>/signin?step=second_factor&return_to=<return_to, encoded>` when
    the user owes a second factor. A failed sign-in goes to `<web>/signin?error=<code>`; a failed
    link goes to `<web><return_to>` with `error=<code>` added to its query:
 
@@ -366,7 +381,7 @@ While roll is tested inside one company, only its addresses have accounts that w
 A sign-in with an identity no account has never joins an existing account by email: linking
 needs the person signed in (`intent: "link"`).
 
-`return_to` must be a path starting with `/` (not `//`); anything else becomes `/dashboard`.
+`return_to` must be a path starting with `/` (not `//`); anything else becomes `/app`.
 
 ### Visitors
 
@@ -676,8 +691,12 @@ instance). Only public keys come to roll.
     nonce, the signature or the key.
   - Proving a key already on the person's account marks it verified (201 with it). Proving one
     another account holds unverified moves it to the prover: the other account couldn't prove it.
+    That account's person is told: an `ssh_key.removed` row in their security log (by `roll`)
+    and a mail, both with the key's name and fingerprint only (never the key, never who proved
+    it).
 - Keys added before the proof existed stay, with `verified: false`, and the listener still
-  accepts them, deprecated: from **2027-03-01** it will sign in with verified keys only. The
+  accepts them, deprecated: from **2027-03-01** it signs in with verified keys only
+  (`ssh_keys::UNVERIFIED_UNTIL_MS`, checked on every connection). The
   account page marks them and proves one with "Prove" (a challenge for that key, then its
   signature).
 - Ed25519, ECDSA (P-256/384/521) and RSA of 2048 bits or more; not DSA, not certificates, and
@@ -1019,7 +1038,7 @@ type MfaRequired = { status: "mfa_required"; methods: ("totp" | "recovery")[]; c
 | `DELETE /v1/accounts/me/passkeys/{id}` | | 204; 404 if it isn't yours |
 
 Linking: `POST /v1/accounts/oauth/{provider}/start {intent: "link"}` with the session, then the
-same callback; on success it redirects to `return_to` (default `/dashboard/account`).
+same callback; on success it redirects to `return_to` (default `/app/account`).
 
 ### Admin (operator token or an admin's session)
 
@@ -1058,7 +1077,7 @@ A non-admin session on these is 403 `{code: "admin_only"}`; no credentials at al
 
 ## Audit
 
-People's accounts are in roll's audit log (`/dashboard/access/audit`, `GET /v1/access/audit?product=accounts`,
+People's accounts are in roll's audit log (`/app/access/audit`, `GET /v1/access/audit?product=accounts`,
 and the SIEM sinks), as Okta's System Log and GitHub's audit log keep them:
 
 - every write to an accounts route, once answered: its method and route (`PATCH
@@ -1076,7 +1095,7 @@ Never a body: no code, token, secret or password is in an event. Starting a sign
 recorded (its end is).
 
 The sign-in report, as Okta's and Google Workspace's: an admin's account page links the People
-section to the audit log narrowed to accounts (`/dashboard/access/audit?product=accounts`),
+section to the audit log narrowed to accounts (`/app/access/audit?product=accounts`),
 which downloads as CSV for a spreadsheet or JSON lines for a log tool. An admin's session reads
 it as the operator does (an admin carries `Operator`); its downloads send the session like every
 other call (`withSession`: `lib/session-fetch.test.ts` fails on a fetch to rolld without it).
@@ -1121,7 +1140,7 @@ account has yet, is the operator's log only.
 | `ROLL_SECRET_KEY` | seals TOTP seeds and SSO client secrets; TOTP and SSO are off without it |
 | `ROLL_ACCOUNTS_SSO_ALLOW_PRIVATE` | `1`: SSO providers on private addresses and plain http (local development and tests only) |
 | `ROLL_ACCOUNTS_DOH` | the DNS-over-HTTPS endpoint (`application/dns-json`) SSO domains' TXT records are read from (default Cloudflare's) |
-| `ROLL_CODE_PUBLIC_URL`, `ROLL_WEB_URL` | the API's and the dashboard's public URLs (the edge sets `https://api.<domain>` and `https://<domain>`) |
+| `ROLL_CODE_PUBLIC_URL`, `ROLL_WEB_URL` | the API's and the dashboard's public URLs (the edge sets `https://api.<domain>` and `https://<domain>`). `ROLL_WEB_URL` unset with `ROLL_DASHBOARD_ORIGIN` set is that list's first origin (never a request's Host), and rolld logs the one in effect at start: invites, sign-in mails, passkeys and OAuth's metadata name it |
 | `ROLL_DASHBOARD_ORIGIN` | the origins CORS and the CSRF check accept |
 
 A provider is on when both its id and secret are set.

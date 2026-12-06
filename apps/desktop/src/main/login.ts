@@ -16,7 +16,7 @@ export interface LoginPrompt {
 
 export type LoginResult = { ok: true } | { ok: false; reason: string };
 
-const CONNECT_URL = /https?:\/\/[^\s"'<>]+\/dashboard\/agents\/connect\?code=([A-Za-z0-9-]{1,32})/;
+const CONNECT_URL = /https?:\/\/[^\s"'<>]+\/app\/agents\/connect\?code=([A-Za-z0-9-]{1,32})/;
 const MAX_LINE = 64 * 1024;
 
 /**

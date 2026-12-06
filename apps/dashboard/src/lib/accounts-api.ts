@@ -209,7 +209,7 @@ export const atDomains = (domains: string[]) => domains.map((d) => `@${d}`).join
  * didn't ask for the mail, whose sign-in it is to confirm first. */
 export type LinkAnswer = (SignInAnswer & { return_to?: string }) | { status: "confirm"; email: string };
 
-/** Someone who can use roll, or was added and hasn't signed in yet: one row of the Testers list. */
+/** Someone who can use roll, or was added and hasn't signed in yet: one row of the People page's list. */
 export interface Tester {
   key: string;
   email: string;
@@ -354,7 +354,7 @@ export const accountsApi = {
   /** Sign in through the SSO connection for the email's domain (`no_sso` when none answers). */
   ssoStart: (email: string, opts: { invite?: string; return_to?: string } = {}) => call<{ url: string }>("POST", "/sso/start", { email, ...opts }),
   /** Link the signed-in account through the SSO connection for its own email. */
-  ssoLink: () => call<{ url: string }>("POST", "/sso/start", { intent: "link", return_to: "/dashboard/account" }),
+  ssoLink: () => call<{ url: string }>("POST", "/sso/start", { intent: "link", return_to: "/app/account" }),
   ...sessionApi,
   peekInvite: (token: string) => call<{ email: string; expires_at: number }>("POST", "/invites/peek", { token }),
   /** Mail a sign-in link and a code to `email` (if it may sign in); `return_to` is where the link lands. */

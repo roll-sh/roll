@@ -88,10 +88,12 @@ export type Runner = ReturnType<typeof useRunner>;
 
 /** What a deploy's `variables_move` says, as a toast: its words, its dot, and where to look in roll secrets. */
 export function moveNote(project: string, { environment, move: m }: DeployMove): { text: string; tone: Tone; href?: string; link?: string } | null {
-  const at = (more: Record<string, string> = {}) => `/dashboard/projects/${project}/secrets${stringifySearch({ env: environment, path: m.folder, ...more })}`;
+  const at = (more: Record<string, string> = {}) => `/app/projects/${project}/secrets${stringifySearch({ env: environment, path: m.folder, ...more })}`;
   switch (m.state) {
     case "moved":
-      return { text: `Variables moved to roll secrets (${m.folder})`, tone: "ok", href: at(), link: "Open in roll secrets" };
+      return m.links_refused
+        ? { text: `Variables moved to roll secrets (${m.folder}); links stay in roll apps: ${m.links_refused}`, tone: "muted", href: at(), link: "Open in roll secrets" }
+        : { text: `Variables moved to roll secrets (${m.folder})`, tone: "ok", href: at(), link: "Open in roll secrets" };
     case "requested":
       return { text: m.moved ? `Change request ${m.request} opened` : `Change request ${m.request} is waiting for approval`, tone: "busy", href: at({ tab: "requests" }), link: "Open the request" };
     case "declined":

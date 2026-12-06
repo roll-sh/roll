@@ -111,7 +111,7 @@ function Tokens() {
                   <KeyRound className="size-3.5 text-muted" />
                   <span className="min-w-0 leading-tight">
                     <span className="block text-[12.5px] font-medium">{t.name}</span>
-                    <Link to="/dashboard/access/tokens/$id" params={{ id: t.id }} className="block font-mono text-[10.5px] text-subtle hover:text-fg">
+                    <Link to="/app/access/tokens/$id" params={{ id: t.id }} className="block font-mono text-[10.5px] text-subtle hover:text-fg">
                       {t.id}
                     </Link>
                   </span>

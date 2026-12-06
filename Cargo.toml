@@ -195,6 +195,7 @@ roll-cluster = { path = "crates/roll-cluster" }
 roll-accounts = { path = "crates/roll-accounts" }
 roll-auth = { path = "crates/roll-auth" }
 roll-workspace = { path = "crates/roll-workspace" }
+roll-billing = { path = "crates/roll-billing" }
 roll-previews = { path = "crates/roll-previews" }
 roll-gateway = { path = "crates/roll-gateway" }
 apps-build = { path = "crates/apps-build" }

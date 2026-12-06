@@ -140,7 +140,7 @@ pub(crate) async fn set_sponsor(State(a): S, ext: Extensions, Path(id): Path<Str
         Some(&sponsor),
         None,
         format!("You sponsor the roll token \"{name}\""),
-        format!("An admin named you the sponsor of \"{name}\" ({}): you answer for what it does, and confirm it still needs what it has when roll asks. Its page: {}/dashboard/access/tokens/{}\n", g.id, a.web_url(), g.id),
+        format!("An admin named you the sponsor of \"{name}\" ({}): you answer for what it does, and confirm it still needs what it has when roll asks. Its page: {}/app/access/tokens/{}\n", g.id, a.web_url(), g.id),
     );
     Ok(Json(json!(g)))
 }
@@ -170,7 +170,7 @@ impl Access {
         self.alert_for("suspended", json!({ "grant": g.id, "name": g.name, "why": s.why, "fix": "resume" }), to);
         if let Some(user) = to {
             let name = mail_name(&g.name);
-            self.tell(Some(user), None, format!("The roll token \"{name}\" was suspended"), format!("\"{name}\" ({}) was suspended: it's refused until someone resumes it, and nothing about it was lost. Its page: {}/dashboard/access/tokens/{}\n", g.id, self.web_url(), g.id));
+            self.tell(Some(user), None, format!("The roll token \"{name}\" was suspended"), format!("\"{name}\" ({}) was suspended: it's refused until someone resumes it, and nothing about it was lost. Its page: {}/app/access/tokens/{}\n", g.id, self.web_url(), g.id));
         }
     }
 
@@ -223,14 +223,14 @@ impl Access {
                 g.sponsor.as_deref(),
                 None,
                 format!("Confirm the roll token \"{name}\" still needs its access"),
-                format!("You sponsor \"{name}\" ({}). Confirm it still needs what it has, or revoke it: {}/dashboard/access/tokens/{}\nNot confirmed within {} days, it's suspended until someone resumes it.\n", g.id, self.web_url(), g.id, r.grace_ms() / 86_400_000),
+                format!("You sponsor \"{name}\" ({}). Confirm it still needs what it has, or revoke it: {}/app/access/tokens/{}\nNot confirmed within {} days, it's suspended until someone resumes it.\n", g.id, self.web_url(), g.id, r.grace_ms() / 86_400_000),
             );
         }
         for g in &found.suspended {
             self.audit_suspended(g, SUSPENDED_REVIEW);
             self.alert_for("suspended", json!({ "grant": g.id, "name": g.name, "why": SUSPENDED_REVIEW, "sponsor": g.sponsor, "fix": "resume" }), g.sponsor.as_deref());
             let name = mail_name(&g.name);
-            let text = format!("Nobody confirmed \"{name}\" ({}) in its access review, so it's suspended: refused until someone resumes it, with nothing lost. Its page: {}/dashboard/access/tokens/{}\n", g.id, self.web_url(), g.id);
+            let text = format!("Nobody confirmed \"{name}\" ({}) in its access review, so it's suspended: refused until someone resumes it, with nothing lost. Its page: {}/app/access/tokens/{}\n", g.id, self.web_url(), g.id);
             self.tell(g.sponsor.as_deref(), None, format!("The roll token \"{name}\" was suspended: its review was missed"), text.clone());
             self.tell_admins(&format!("review_missed:{}", g.id), format!("The roll token \"{name}\" was suspended: its review was missed"), text);
         }
@@ -256,7 +256,7 @@ impl Access {
             self.tell_admins(
                 &format!("sponsor_offboarded:{user}"),
                 format!("{} roll token(s) suspended: their sponsor was offboarded", suspended.len()),
-                format!("Their sponsor can no longer sign in, so these are suspended until an admin names a new sponsor (which resumes them) or resumes them: {}.\n\n{}/dashboard/access\n", names.join(", "), self.web_url()),
+                format!("Their sponsor can no longer sign in, so these are suspended until an admin names a new sponsor (which resumes them) or resumes them: {}.\n\n{}/app/access\n", names.join(", "), self.web_url()),
             );
         }
         Ok(suspended.len())

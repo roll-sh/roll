@@ -999,7 +999,7 @@ function OwnRun({ service, env, runner }: { service: Service; env: Environment; 
     return v == null ? "" : k === "memory_mb" ? mb(v) : k === "cpu" ? `${v} vCPU` : String(v);
   };
   const select = (k: EnvRunField, options: number[], show: (n: number) => string) => (
-    <select value={own[k] ?? ""} onChange={(e) => setOwn((o) => ({ ...o, [k]: e.target.value }))} className={`${input} w-full`}>
+    <select value={own[k] ?? ""} onChange={(e) => setOwn((o) => ({ ...o, [k]: e.target.value }))} aria-label={OWN.find((f) => f.key === k)?.label} className={`${input} w-full`}>
       <option value="">service's ({ofService(k)})</option>
       {options.map((n) => (
         <option key={n} value={String(n)}>

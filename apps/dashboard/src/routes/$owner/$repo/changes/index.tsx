@@ -18,10 +18,10 @@ const FILTERS = [
 /** Changes (≈ pull requests): what agents and people have proposed, and what landed. */
 export const Route = createFileRoute("/$owner/$repo/changes/")({
   loader: async ({ context: { repo } }) => {
-    const { loadChanges } = await import("@/lib/repo-server");
-    return loadChanges({ data: repo.full_name });
+    const data = await import("@/lib/repo-data");
+    return data.changes(repo);
   },
-  head: ({ match }) => repoHead(match.context.repo, "Changes"),
+  head: ({ match }) => repoHead(match, "Changes"),
   component: Changes,
   pendingComponent: () => <TableSkeleton rows={8} />,
 });

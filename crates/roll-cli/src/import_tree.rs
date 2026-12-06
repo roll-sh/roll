@@ -198,9 +198,12 @@ pub async fn read(req: &Request) -> anyhow::Result<Plan> {
             }
             if !flatten.is_empty() {
                 // What it computes to today, read only for the keys roll can't reference.
-                let computed = src.computed(&project, name, &f.path, &flatten).await?;
+                let mut computed = std::collections::HashMap::new();
+                for (n, v) in src.computed(&project, name, &f.path, &flatten).await? {
+                    computed.entry(n).or_insert(v);
+                }
                 for k in keys.iter_mut().filter(|k| !k.flattened.is_empty()) {
-                    k.value = computed.iter().find(|(n, _)| *n == k.key).map(|(_, v)| v.clone()).with_context(|| format!("{vendor} {name}: {} has no computed value the token can read", k.key))?;
+                    k.value = computed.get(&k.key).cloned().with_context(|| format!("{vendor} {name}: {} has no computed value the token can read", k.key))?;
                     k.refs.clear();
                 }
             }

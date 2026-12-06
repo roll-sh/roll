@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { createSandboxesApi, formatBreakdown, formatHourly, formatRate, sandboxListD, type Sandbox } from "./sandboxes-api";
+import { breakdown, createSandboxesApi, formatBreakdown, formatHourly, formatRate, providerOf, sandboxListD, type Sandbox } from "./sandboxes-api";
 import type { SandboxPrice } from "./agents-api";
 import { decode } from "./decode";
 
@@ -11,7 +11,7 @@ const sandbox = (over: Partial<Sandbox> = {}): Sandbox => ({
   name: "box",
   machine: "mch_1",
   backend: "agent37",
-  size: { name: "standard", cpu: 2, memory_gb: 4, disk_gb: 8 },
+  size: { name: "standard", cpu: 2, memory_gb: 4, disk_gb: 8, tier: "shared" },
   hourly,
   status: "running",
   desired: "running",
@@ -20,6 +20,9 @@ const sandbox = (over: Partial<Sandbox> = {}): Sandbox => ({
   created_at: 1,
   updated_at: 2,
   last_active_at: 2,
+  project: null,
+  account: null,
+  plan_limit: null,
   ...over,
 });
 
@@ -86,6 +89,15 @@ describe("sandboxes api", () => {
     const wire = { sandboxes: [sandbox({ error: "agent37: no_capacity" })], sizes: [{ ...sandbox().size, hourly }], markup_percent: 20, max: 5, backend: null };
     expect(decode(sandboxListD, wire, { strict: true }).sandboxes[0].error).toBe("agent37: no_capacity");
     expect(() => decode(sandboxListD, { ...wire, sandboxes: [{ ...sandbox(), status: "asleep" }] })).toThrow();
+    // A size's tier: `shared` from a server from before tiers; a tier this client doesn't know is refused.
+    const { tier: _, ...untiered } = sandbox().size;
+    expect(decode(sandboxListD, { ...wire, sizes: [{ ...untiered, hourly }] }).sizes[0].tier).toBe("shared");
+    expect(() => decode(sandboxListD, { ...wire, sizes: [{ ...untiered, tier: "gpu", hourly }] })).toThrow();
   });
 
+  it("names roll's own machines and shows their list price without a markup", () => {
+    const list: SandboxPrice = { markup_percent: 0, running: { cost_usd: 0.006849, price_usd: 0.006849 }, stopped: { cost_usd: 0.000438, price_usd: 0.000438 } };
+    expect([formatHourly(list), breakdown(list), formatBreakdown(list, "machines")]).toEqual(["0.68¢/h", null, "roll's own machines' list price"]);
+    expect(providerOf("machines")).toBe("roll's own machines'");
+  });
 });

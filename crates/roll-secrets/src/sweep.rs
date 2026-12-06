@@ -311,6 +311,11 @@ impl Secrets {
         if until <= expires_at {
             return Err(Error::Conflict("conflict", format!("{id} can't outlive the approval that lets you renew it: it ends when that does")));
         }
+        // A resource moved to another project (or off the canvas) is no longer this project's to
+        // keep a credential alive on: as a read refuses it, so does a renewal.
+        if !self.members(project)?.contains(&(link.kind.clone(), link.r#ref.clone())) {
+            return Err(Error::Conflict("conflict", format!("{} {} isn't in this project any more: {id} ends when it's due", link.kind, link.r#ref)));
+        }
         let handle: Json = handle.and_then(|h| serde_json::from_str(&h).ok()).unwrap_or_default();
         // The product first: if recording fails, the old expiry stands and the sweeper revokes then.
         self.provider_for(&link.kind, &link.r#ref)?.renew(&link.r#ref, &handle, until)?;
@@ -355,17 +360,31 @@ impl Secrets {
     /// Claim and revoke one lease. `Ok(false)`: someone else did.
     pub(crate) fn revoke_one(&self, id: &str) -> Result<bool> {
         let now = self.db.now_ms()?;
-        let claimed: Option<(String, String)> = self.db.write(|c| {
-            let row = c.query_row("SELECT link, handle FROM leases WHERE id = ? AND revoked_at IS NULL", [id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).optional()?;
+        type Claimed = (String, String, String, Option<String>, Option<String>);
+        let claimed: Option<Claimed> = self.db.write(|c| {
+            let row = c
+                .query_row(
+                    "SELECT l.link, l.handle, l.project_id, e.slug, l.path FROM leases l LEFT JOIN environments e ON e.id = l.env_id WHERE l.id = ? AND l.revoked_at IS NULL",
+                    [id],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<String>>(3)?, r.get::<_, Option<String>>(4)?)),
+                )
+                .optional()?;
             if row.is_some() {
                 c.execute("UPDATE leases SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL", params![now, id])?;
             }
             Ok::<_, Error>(row)
         })?;
-        let Some((link, handle)) = claimed else { return Ok(false) };
+        let Some((link, handle, project, env, path)) = claimed else { return Ok(false) };
         let link: Link = serde_json::from_str(&link).map_err(|_| Error::Internal("a lease's link isn't JSON".into()))?;
         let handle: Json = serde_json::from_str(&handle).unwrap_or_default();
-        if let Err(e) = self.links.get(&link.kind).and_then(|p| p.revoke(&link.r#ref, &handle)) {
+        let revoked = self.links.get(&link.kind).and_then(|p| p.revoke_or_gone(&link.r#ref, &handle));
+        // Its resource went first, and the credential with it: ended, and said so (a deleted
+        // environment or project then purges, which waits for its last lease).
+        if let Ok(true) = revoked {
+            let roll = Caller::consumer("roll:leases");
+            self.audit_now(&project, &roll, "lease.revoke", env.as_deref(), path.as_deref(), &[], &format!("{id} ended with {} {}: what it was issued on is gone", link.kind, link.r#ref));
+        }
+        if let Err(e) = revoked {
             // Give it back to the sweeper, which tries again.
             // Kept for health (`revoke_failing`) while the sweeper retries.
             let why: String = e.to_string().chars().take(300).collect();
@@ -846,6 +865,14 @@ impl Secrets {
                 let needs = self.link_needs(project, slug, &link)?;
                 if !needs.is_empty() && !self.maker_reaches(&linked_by, &needs)? {
                     let why = format!("{linked_by} linked {key} to {} {} and may no longer link it: no new certificate is issued until someone who may links it again", link.kind, link.r#ref);
+                    self.note_rotation(project, slug, &path, key, Some(&why), leak);
+                    return Err(Error::Conflict("relink", why));
+                }
+                // Another product's resource (a bucket's key, a database's role): issued again only
+                // while whoever linked it may still do that on the resource, as they are now. A
+                // leak's rotation goes on: ending a leaked credential comes first.
+                if !leak && !self.linker_reaches(&linked_by, &link)? {
+                    let why = crate::read::lapsed(&linked_by, &link);
                     self.note_rotation(project, slug, &path, key, Some(&why), leak);
                     return Err(Error::Conflict("relink", why));
                 }

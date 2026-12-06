@@ -39,9 +39,14 @@ pub struct Simulate {
     pub token: Option<String>,
     #[serde(default)]
     pub rules: Option<Scope>,
-    /// A policy change: any of `never`, `agents_ask`, `flow_guard`, `unusual`, each replacing the policy's.
+    /// A policy change: any of `never`, `agents_ask`, `flow_guard`, `unusual`. A list's entries are
+    /// added to the policy's (one it has already isn't added twice), unless `replace`.
     #[serde(default)]
     pub policy: Option<PolicyChange>,
+    /// The policy change's lists replace the policy's instead of adding to them (the dashboard
+    /// sends a whole edited list, so a removal is replayed too).
+    #[serde(default)]
+    pub replace: bool,
     /// An upstream tool's pin: its action, or that its constraint sets change.
     #[serde(default)]
     pub upstream: Option<UpstreamChange>,
@@ -77,6 +82,20 @@ pub struct UpstreamChange {
     /// Its constraint sets would change: calls of it are decided by arguments a row doesn't keep.
     #[serde(default)]
     pub constraints: bool,
+}
+
+/// A policy change's list: replacing the policy's, or its entries added to it (one already there
+/// isn't added twice, so adding what's there changes nothing).
+fn merge<T: PartialEq>(list: &mut Vec<T>, change: Vec<T>, replace: bool) {
+    if replace {
+        *list = change;
+        return;
+    }
+    for entry in change {
+        if !list.contains(&entry) {
+            list.push(entry);
+        }
+    }
 }
 
 /// One audit row as a replay reads it.
@@ -150,6 +169,10 @@ impl Access {
         let since = now - days * 24 * 3600 * 1000;
         let current = self.policy_now();
         let mut proposed = current.clone();
+        let replace = s.replace;
+        if replace && s.policy.is_none() {
+            return Err(Error::BadRequest("replace goes with a policy change: it says whether its lists replace the policy's or add to them".into()));
+        }
         let change = match (s.token, s.rules, s.policy, s.upstream) {
             (Some(id), Some(rules), None, None) => {
                 crate::store::check_rules(&rules)?;
@@ -167,10 +190,10 @@ impl Access {
                     return Err(Error::BadRequest("policy names never, agents_ask, flow_guard or unusual: what would replace the policy's".into()));
                 }
                 if let Some(n) = p.never {
-                    proposed.never = n;
+                    merge(&mut proposed.never, n, replace);
                 }
                 if let Some(x) = p.agents_ask {
-                    proposed.agents_ask = x;
+                    merge(&mut proposed.agents_ask, x, replace);
                 }
                 if let Some(f) = p.flow_guard {
                     proposed.flow_guard = f;
@@ -340,13 +363,17 @@ impl Access {
                 last["also"] = json!(also.iter().map(|c| json!({ "product": c.of.product, "action": c.of.action, "resource": c.of.resource, "was": c.was, "would_be": if c.may { json!("may") } else { json!(c.would) } })).collect::<Vec<_>>());
             }
         }
-        Ok(json!({
+        let mut out = json!({
             "days": days,
             "since": since,
             "rows": changed,
             "totals": { "replayed": replayed, "changed": changed.len(), "gained": gained, "lost": lost, "may": may, "skipped": skipped },
             "capped": capped,
-        }))
+        });
+        if matches!(change, Change::Policy) {
+            out["lists"] = json!(if replace { "replaced" } else { "added" });
+        }
+        Ok(out)
     }
 
     /// An audit row's request as the decision reads it: the route's row, what it was about and its

@@ -827,6 +827,22 @@ impl EnvLive {
         self.insts.lock().clone()
     }
 
+    /// What its instances use of its closed network's egress proxies: those its templates name
+    /// (the live one, a canary's, a viewed deployment's), or every one of the network while
+    /// instances of another deployment still run (whose list isn't here).
+    pub(crate) fn egress_in_use(&self, used: &mut crate::runtime::egress::InUse) {
+        let mut templates: Vec<Arc<Template>> = self.template().into_iter().collect();
+        templates.extend(self.canary.lock().as_ref().map(|(t, _)| t.clone()));
+        templates.extend(self.viewed.lock().values().map(|(t, _)| t.clone()));
+        let Some(network) = templates.iter().find(|t| t.spec.closed).and_then(|t| t.spec.network.clone()) else { return };
+        for t in &templates {
+            used.digests.extend(t.spec.vars.iter().filter_map(|(_, v)| crate::runtime::egress::digest_of_url(v)).map(str::to_string));
+        }
+        if self.insts.lock().iter().any(|i| !templates.iter().any(|t| t.deployment == i.deployment)) {
+            used.networks.insert(network);
+        }
+    }
+
     /// Whether this process made instance `name` (not one it adopted from an earlier one).
     pub fn made_here(&self, name: &str) -> bool {
         self.mine.lock().contains(name)

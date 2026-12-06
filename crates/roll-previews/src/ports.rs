@@ -531,6 +531,9 @@ pub struct ShotOptions {
     pub endpoints: Vec<String>,
     /// The first service's page states (`github.states`), by name: `state:<name>` in `pages`.
     pub states: Vec<crate::settings::StateRule>,
+    /// The project's flows, replayed in the first service's run: each checkpoint a page,
+    /// `flow:<name>.<n>` in `pages`.
+    pub flows: Vec<crate::flows::FlowRun>,
     /// More browsers the first page is taken in (`github.browsers`): `browser:<name>` pages.
     pub browsers: Vec<String>,
     /// The open notes' elements to crop in the first service's run (Vercel's comments show what

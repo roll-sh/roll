@@ -96,7 +96,7 @@ async fn a_token_from_the_cli_is_held_to_its_rules() {
     assert!(roll(&api, "", &["mcp", "approve", &approval]).status.success());
     let deleted = delete.join().unwrap();
     let said = String::from_utf8_lossy(&deleted.stderr);
-    assert!(deleted.status.success() && said.contains(&format!("approve it ({approval})")) && said.contains("/dashboard/access/approvals?id="), "{deleted:?}");
+    assert!(deleted.status.success() && said.contains(&format!("approve it ({approval})")) && said.contains("/app/access/approvals?id="), "{deleted:?}");
 
     // Tightened to what it used: read as before (a list names no project), delete only on prj_a,
     // still asking.
@@ -160,7 +160,7 @@ async fn a_read_only_token_runs_sql_read_only() {
     let (token, id) = (made["token"].as_str().unwrap(), made["grant"]["id"].as_str().unwrap());
     let refused = roll(&api, token, &["db", "sql", "ep_a", "select 1"]);
     let said = String::from_utf8_lossy(&refused.stderr);
-    assert!(!refused.status.success() && said.contains("--read-only") && !said.contains("/dashboard/access/tokens/"), "{said}");
+    assert!(!refused.status.success() && said.contains("--read-only") && !said.contains("/app/access/tokens/"), "{said}");
     assert_eq!(json_of(&roll(&api, token, &["--json", "db", "sql", "--read-only", "ep_a", "select 1"]))["read_only"], true);
     let rows = |range: &[&str]| {
         let mut args = vec!["--json", "mcp", "audit", "--token", id];
@@ -430,4 +430,47 @@ async fn suspending_from_the_cli_stops_a_token_until_it_is_resumed() {
 
     assert!(json_of(&roll(&api, "", &["--json", "token", "resume", &id]))["suspended"].is_null());
     assert!(roll(&api, &token, &["db", "list"]).status.success());
+}
+
+/// `roll access simulate --policy <file>` adds the file's list entries to the policy's, and says
+/// so; `--replace` replaces the lists, so the what-if of a file without a guardrail the policy has
+/// is that guardrail removed.
+#[tokio::test(flavor = "multi_thread")]
+async fn simulating_a_policy_file_adds_to_its_lists_unless_replace() {
+    let (api, _dir, access) = serve_access().await;
+    let made = json_of(&roll(&api, "", &["--json", "token", "create", "agent", "--product", "postgres", "--allow", "read", "--expires", "7d"]));
+    let token = made["token"].as_str().unwrap().to_string();
+    assert!(roll(&api, &token, &["db", "list"]).status.success());
+    for _ in 0..50 {
+        if access.store.audit_log(&Default::default()).unwrap().iter().any(|e| e.route == "GET /v1/projects") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(access.store.flush_audit(std::time::Duration::from_secs(5)));
+    // Since then, a guardrail refuses reading postgres; the file names another one.
+    let put = reqwest::Client::new()
+        .put(format!("{api}/v1/access/policy"))
+        .bearer_auth(OPERATOR)
+        .json(&json!({ "never": [{ "product": "postgres", "actions": ["read"] }] }))
+        .send()
+        .await
+        .unwrap();
+    assert!(put.status().is_success(), "{}", put.text().await.unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("policy.json");
+    std::fs::write(&file, json!({ "never": [{ "product": "redis", "actions": ["delete"] }] }).to_string()).unwrap();
+    let file = file.to_str().unwrap();
+
+    let added = json_of(&roll(&api, "", &["--json", "access", "simulate", "--policy", file, "--days", "1"]));
+    assert_eq!((&added["lists"], &added["totals"]["changed"]), (&json!("added"), &json!(0)), "the guardrail stays: {added}");
+    let text = roll(&api, "", &["access", "simulate", "--policy", file, "--days", "1"]);
+    assert!(String::from_utf8_lossy(&text.stdout).contains("added to the policy's"), "{text:?}");
+
+    let replaced = json_of(&roll(&api, "", &["--json", "access", "simulate", "--policy", file, "--replace", "--days", "1"]));
+    assert_eq!(replaced["lists"], "replaced", "{replaced}");
+    let rows = replaced["rows"].as_array().unwrap();
+    assert!(rows.iter().any(|r| r["route"] == "GET /v1/projects" && r["was"] == "deny" && r["would_be"] == "allow"), "the read goes through without the guardrail: {replaced}");
+    let text = roll(&api, "", &["access", "simulate", "--policy", file, "--replace", "--days", "1"]);
+    assert!(String::from_utf8_lossy(&text.stdout).contains("replace the policy's"), "{text:?}");
 }

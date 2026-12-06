@@ -2878,6 +2878,36 @@ async fn two_folders_linking_one_resource_get_credentials_of_their_own() {
 }
 
 #[tokio::test]
+async fn a_delete_with_retire_now_ends_its_credential_at_once_and_a_plain_one_waits_out_the_grace() {
+    let api = Api::new().await;
+    api.ok(Method::PUT, &format!("/v1/workspace/projects/{}/resources/bucket/assets", api.project), Some(json!({ "x": 0, "y": 0 }))).await;
+    // As roll apps links: a 7-day grace, so a rotation keeps the old key working for its instances.
+    let link = |field: &str| json!({ "kind": "bucket", "ref": "assets", "field": field, "mode": "managed", "options": { "grace_minutes": 7 * 24 * 60 } });
+    let pair = |path: &str| json!([{ "op": "set", "path": path, "key": "AWS_ACCESS_KEY_ID", "link": link("access_key_id") }, { "op": "set", "path": path, "key": "AWS_SECRET_ACCESS_KEY", "link": link("secret_access_key") }]);
+    let ops: Vec<Value> = [pair("/services/web"), pair("/services/worker")].iter().flat_map(|p| p.as_array().unwrap().clone()).collect();
+    api.ok(Method::POST, "/environments/production/changes", Some(json!({ "ops": ops }))).await;
+    api.ok(Method::POST, "/environments/production/secrets/AWS_ACCESS_KEY_ID/rotate?path=/services/web", None).await;
+    let live = || api.fake.live_keys.lock().unwrap().clone();
+    assert_eq!(live(), ["AK1", "AK2", "AK3"], "web's AK1 in its grace, worker's AK2, web's AK3");
+
+    // A plain delete: worker's key keeps working for its grace.
+    let plain = json!({ "ops": [{ "op": "delete", "path": "/services/worker", "key": "AWS_ACCESS_KEY_ID" }, { "op": "delete", "path": "/services/worker", "key": "AWS_SECRET_ACCESS_KEY" }] });
+    api.ok(Method::POST, "/environments/production/changes", Some(plain)).await;
+    assert!(live().contains(&"AK2".to_string()));
+
+    // retire_now on one key of web's pair: its other key still holds AK3, so it stays.
+    api.ok(Method::DELETE, "/environments/production/secrets/AWS_ACCESS_KEY_ID?path=/services/web&retire_now=true", None).await;
+    assert_eq!(live(), ["AK1", "AK2", "AK3"]);
+    // The folder's delete takes the last holder: AK3 ends now, and AK1, still in its grace, too.
+    api.ok(Method::DELETE, "/environments/production/folders?path=/services/web&retire_now=true", None).await;
+    assert_eq!(live(), ["AK2"]);
+    let audit = api.ok(Method::GET, "/audit?env=production", None).await;
+    let ended: Vec<&Value> = audit.as_array().unwrap().iter().filter(|r| r["action"] == "secrets.rotate" && r["summary"].as_str().unwrap().contains("ended the credential")).collect();
+    assert_eq!(ended.len(), 1, "{audit}");
+    assert_eq!(ended[0]["keys"], json!(["AWS_SECRET_ACCESS_KEY"]), "the last holder, which the folder's delete took");
+}
+
+#[tokio::test]
 async fn links_read_live_values_issue_managed_credentials_rotate_and_lease_dynamic_ones() {
     let api = Api::new().await;
     let (s, e) = api.call(Method::PUT, "/environments/production/secrets/BUCKET_URL", Some(json!({ "link": { "kind": "bucket", "ref": "assets", "field": "url", "mode": "live" } }))).await;
@@ -3709,7 +3739,7 @@ async fn a_folder_deleted_as_its_maker_goes_only_where_they_may_now() {
     }
     let sync = api.ok(Method::POST, "/syncs", Some(json!({ "environment": "staging", "path": "/services/web", "kind": "fake", "target": { "name": "web" } }))).await;
     let (_, id) = api.gate.grant("purger", roll_secrets::access::rule(&api.project, Some(vec!["staging".into()]), None, &[Action::Read, Action::Delete]), None);
-    let done = api.secrets.delete_folder_as_maker(&api.project, "/services/web", &format!("token:{id}"), "apps:purge:svc_web").unwrap();
+    let done = api.secrets.delete_folder_as_maker(&api.project, "/services/web", &format!("token:{id}"), "apps:purge:svc_web", false).unwrap();
     assert_eq!(done.deleted, ["staging"], "{done:?}");
     assert!(matches!(&done.kept[..], [k] if k.environment == "production" && k.kept.name() == "forbidden"), "{done:?}");
     assert!(!format!("{done:?}").contains("fake-web-value"), "never a value: {done:?}");
@@ -3719,17 +3749,17 @@ async fn a_folder_deleted_as_its_maker_goes_only_where_they_may_now() {
     let audit = api.ok(Method::GET, "/audit?env=staging", None).await;
     assert!(audit.as_array().unwrap().iter().any(|r| r["action"] == "folder.delete" && r["actor"] == "apps:purge:svc_web"), "{audit}");
     // A maker that's gone keeps it; a protected environment keeps it for a change request.
-    let gone = api.secrets.delete_folder_as_maker(&api.project, "/services/web", "usr_gone", "apps:purge:svc_web").unwrap();
+    let gone = api.secrets.delete_folder_as_maker(&api.project, "/services/web", "usr_gone", "apps:purge:svc_web", false).unwrap();
     assert!(gone.deleted.is_empty() && gone.kept.iter().map(|k| (k.environment.as_str(), k.kept.name())).eq([("production", "forbidden")]), "{gone:?}");
     api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": true, "approvals": 1 }))).await;
-    let held = api.secrets.delete_folder_as_maker(&api.project, "/services/web", "operator", "apps:purge:svc_web").unwrap();
+    let held = api.secrets.delete_folder_as_maker(&api.project, "/services/web", "operator", "apps:purge:svc_web", false).unwrap();
     assert!(held.deleted.is_empty() && held.kept.iter().map(|k| (k.environment.as_str(), k.kept.name())).eq([("production", "approval_required")]), "{held:?}");
     assert_eq!(api.values("production", "/services/web").await["values"]["WEB_KEY"], "fake-web-value");
     // Nowhere left to delete it: nothing to say.
     api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": false }))).await;
-    let rest = api.secrets.delete_folder_as_maker(&api.project, "/services/web", "operator", "apps:purge:svc_web").unwrap();
+    let rest = api.secrets.delete_folder_as_maker(&api.project, "/services/web", "operator", "apps:purge:svc_web", false).unwrap();
     assert_eq!(rest.deleted, ["production"]);
-    assert_eq!(api.secrets.delete_folder_as_maker(&api.project, "/services/web", "operator", "apps:purge:svc_web").unwrap(), roll_secrets::FolderDeleted::default());
+    assert_eq!(api.secrets.delete_folder_as_maker(&api.project, "/services/web", "operator", "apps:purge:svc_web", false).unwrap(), roll_secrets::FolderDeleted::default());
 }
 
 #[tokio::test]
@@ -5173,7 +5203,7 @@ async fn a_key_read_only_through_an_import_isnt_unread() {
     assert!(s == StatusCode::OK && v["values"]["SENTRY_DSN"].is_string(), "{s} {v}");
     // Both set long ago.
     let p = api.project.clone();
-    api.db.write(move |c| c.execute("UPDATE secrets SET updated_at = updated_at - 100 * 86400000 WHERE project_id = ?", [p.as_str()])).unwrap();
+    api.db.write(move |c| c.execute("UPDATE secrets SET updated_at = updated_at - 8640000000 WHERE project_id = ?", [p.as_str()])).unwrap();
     let unread: Vec<String> = api.ok(Method::GET, "/health", None).await.as_array().unwrap().iter().filter(|f| f["issue"] == "unread").map(|f| format!("{}:{}", f["path"].as_str().unwrap(), f["key"].as_str().unwrap())).collect();
     assert_eq!(unread, ["/old:OLD_TOKEN"], "a key read through an import is read");
     // Insights in its own folder say when, too.
@@ -7472,6 +7502,13 @@ async fn an_iam_users_access_keys_take_turns() {
     assert_eq!(keys(), ["AKIA2"]);
     api.ok(Method::POST, "/environments/production/secrets/AWS_ACCESS_KEY_ID/rotate", None).await;
     assert_eq!(key().await, "AKIA3");
+    // Another folder linking the same user shares this key rather than taking the free slot
+    // (which would leave neither able to rotate), and another environment is refused.
+    let slots = keys().len();
+    api.ok(Method::POST, "/environments/production/changes", Some(json!({ "path": "/services/b", "ops": [{ "op": "set", "key": "AWS_ACCESS_KEY_ID", "link": link("access_key_id") }] }))).await;
+    assert_eq!((api.values("production", "/services/b").await["values"]["AWS_ACCESS_KEY_ID"].as_str(), keys().len()), (Some("AKIA3"), slots));
+    let (s, e) = api.call(Method::POST, "/environments/staging/changes", Some(json!({ "ops": [{ "op": "set", "key": "AWS_ACCESS_KEY_ID", "link": link("access_key_id") }] }))).await;
+    assert!(s == StatusCode::CONFLICT && e.to_string().contains("one environment per resource"), "{s} {e}");
     // What's in use stays.
     assert_eq!(api.call(Method::DELETE, &format!("/aws-roles/{}", role["id"].as_str().unwrap()), None).await.0, StatusCode::CONFLICT);
     assert_eq!(api.call(Method::DELETE, &format!("/aws-users/{}", user["id"].as_str().unwrap()), None).await.0, StatusCode::CONFLICT);
@@ -9909,6 +9946,37 @@ async fn a_removed_members_token_sync_and_identity_stop() {
     assert_eq!(api.sync.pushes.lock().unwrap().len(), pushed, "his sync stopped");
     let (s, e) = api.call(Method::POST, "/v1/secrets/login", Some(login)).await;
     assert!(!s.is_success(), "his identity's logins are refused: {s} {e}");
+}
+
+/// A member demoted but still in the project: the dynamic credentials issued to them where their
+/// new role no longer reveals end at once (audited); the one it still allows keeps working.
+#[tokio::test]
+async fn a_demotion_revokes_the_dynamic_credentials_the_new_role_no_longer_reveals() {
+    let api = Api::new().await;
+    let p = api.project.clone();
+    api.ok(Method::PUT, &format!("/v1/workspace/projects/{p}/resources/bucket/assets"), Some(json!({ "x": 0, "y": 0 }))).await;
+    for env in ["production", "development"] {
+        api.ok(Method::PUT, &format!("/environments/{env}/secrets/TEMP_KEY"), Some(json!({ "link": { "kind": "bucket", "ref": "assets", "field": "access_key_id", "mode": "dynamic" } }))).await;
+    }
+    let (s, inv) = api.call(Method::POST, &format!("/v1/workspace/projects/{p}/invites"), Some(json!({ "email": "bob@example.com", "role": "admin" }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{inv}");
+    let token = inv["url"].as_str().unwrap().split("token=").nth(1).unwrap().to_string();
+    assert_eq!(api.signed_in("bob", false, Method::POST, &format!("/v1/workspace/invites/{token}/accept"), None).await.0, StatusCode::OK);
+    let mut issued = vec![];
+    for env in ["production", "development"] {
+        let (s, v) = api.signed_in("bob", false, Method::POST, &format!("/v1/secrets/projects/{p}/environments/{env}/resolve"), Some(json!({ "consumer": "app:web" }))).await;
+        assert!(s.is_success() && v["leases"].as_array().is_some_and(|l| l.len() == 1), "{s} {v}");
+        issued.push(v["leases"][0].as_str().unwrap().to_string());
+    }
+    let live = api.fake.live_keys.lock().unwrap().len();
+
+    assert_eq!(api.call(Method::PATCH, &format!("/v1/workspace/projects/{p}/members/usr_bob"), Some(json!({ "role": "developer" }))).await.0, StatusCode::OK);
+    let leases = api.ok(Method::GET, "/leases", None).await;
+    let ended = |id: &str| leases.as_array().unwrap().iter().find(|l| l["id"] == id).is_some_and(|l| !l["revoked_at"].is_null());
+    assert!(ended(&issued[0]) && !ended(&issued[1]), "production's ended, development's didn't: {leases}");
+    assert_eq!(api.fake.live_keys.lock().unwrap().len(), live - 1);
+    let audit = api.ok(Method::GET, "/audit?action=lease.revoke", None).await;
+    assert!(audit.to_string().contains("usr_bob may no longer reveal production"), "{audit}");
 }
 
 /// docs/members-v1-1.md, "When a group loses a role": bob is an admin only through a group. What he

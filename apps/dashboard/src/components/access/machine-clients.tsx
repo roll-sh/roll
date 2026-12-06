@@ -1,5 +1,5 @@
 import { Bot } from "lucide-react";
-import { useEffect, useState } from "react";
+import { Suspense, useEffect, useState } from "react";
 import {
   accessApi,
   catalogFor,
@@ -17,7 +17,10 @@ import {
   type Rule,
 } from "@/lib/access-api";
 import { btn, CopyButton, enterSubmits, ErrorNote, input, Panel, primary, useCopy } from "../ui";
-import { Builder } from "./builder";
+import { onDemand } from "../on-demand";
+
+// The rules builder opens with a new client's form: loaded then (overview.tsx warms it too).
+const Builder = onDemand(() => import("./builder").then((m) => m.Builder));
 import { GrantRow } from "./overview";
 import { relative } from "./shell";
 
@@ -225,7 +228,9 @@ function NewClient({ onMade, onCancel }: { onMade: (m: MadeMachineClient) => Pro
   if (!catalog) return error ? <div className="p-5"><ErrorNote error={error} /></div> : null;
   return (
     <div className="rise space-y-4 border-b border-line p-5">
-      <Builder catalog={catalog} rules={rules} onChange={setRules} />
+      <Suspense fallback={null}>
+        <Builder catalog={catalog} rules={rules} onChange={setRules} />
+      </Suspense>
       {/* Enter in a field creates the client, as the button does; the rules builder's fields don't. */}
       <div className="grid gap-4 sm:grid-cols-2" onKeyDown={enterSubmits(!busy && problems.length === 0, () => void create())}>
         <label className="block space-y-1.5">

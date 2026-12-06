@@ -8,6 +8,7 @@ import { SkeletonList } from "../loading";
 import { onDemand } from "../on-demand";
 import { KindTile } from "./kind";
 import { copyPlain } from "@/lib/clipboard";
+import { Label, Rows } from "./sheet-rows";
 
 /**
  * The sheet that slides in over the canvas's right side for the selected card: a resource's
@@ -116,22 +117,9 @@ export function Tabs<T extends string>({ tabs, value, onChange }: { tabs: readon
   );
 }
 
-export const Label = ({ children }: { children: ReactNode }) => (
-  <div className="mt-4 mb-1.5 flex justify-between text-[11px] font-medium text-subtle first:mt-0">{children}</div>
-);
-
-export function Rows({ rows }: { rows: [string, ReactNode][] }) {
-  return (
-    <div className="rounded-lg border border-line-2 bg-raised inset-shadow-highlight">
-      {rows.map(([k, v]) => (
-        <div key={k} className="flex items-center gap-3 border-t border-line px-2.5 py-1.5 first:border-t-0">
-          <span className="w-24 shrink-0 font-mono text-[11px] text-muted">{k}</span>
-          <span className="min-w-0 flex-1 truncate font-mono text-[11px]">{v}</span>
-        </div>
-      ))}
-    </div>
-  );
-}
+// A sheet's labels and key-value rows: their own module, so a sheet elsewhere (a build plan) uses
+// them without loading the Inspector.
+export { Label, Rows };
 
 /**
  * A tasks tenant the dashboard can't show (its API takes only its own keys, never a person's

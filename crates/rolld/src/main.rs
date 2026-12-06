@@ -19,6 +19,7 @@ mod access;
 mod accounts;
 mod apps;
 mod auth;
+mod billing;
 mod cluster;
 mod code;
 mod edge;
@@ -156,7 +157,8 @@ struct Args {
     #[arg(long, env = "ROLL_CODE_GIT_URL")]
     code_git_url: Option<String>,
     /// Where the web app serves roll code's public pages.
-    #[arg(long, env = "ROLL_WEB_URL", default_value = "http://localhost:3000")]
+    /// Unset, with `ROLL_DASHBOARD_ORIGIN` set: that origin (its first), never a request's Host.
+    #[arg(long, env = "ROLL_WEB_URL", default_value = DEFAULT_WEB_URL)]
     web_url: String,
     /// Let roll code's webhooks and review apps reach loopback and private addresses (local
     /// development only). Unset: allowed only on an open daemon (no ROLL_CODE_TOKEN).
@@ -424,10 +426,29 @@ async fn run() -> anyhow::Result<()> {
     run_with(args).await
 }
 
+/// `ROLL_WEB_URL`'s default, which only a dashboard on this machine's port 3000 answers.
+const DEFAULT_WEB_URL: &str = "http://localhost:3000";
+
+/// The dashboard's address when `ROLL_WEB_URL` is left at its default and `ROLL_DASHBOARD_ORIGIN`
+/// names where the dashboard is: its first origin. The dashboard's own setting, never a guess
+/// from a request's Host (anyone sending a request chooses that).
+fn web_url_from_dashboard(web_url: &str, web_url_set: bool, dashboard: Option<&str>) -> Option<String> {
+    if web_url_set || web_url != DEFAULT_WEB_URL {
+        return None;
+    }
+    dashboard?.split(',').map(str::trim).find(|o| !o.is_empty()).map(|o| o.trim_end_matches('/').to_string())
+}
+
 async fn run_with(mut args: Args) -> anyhow::Result<()> {
     // Port-0 listeners get their ports before anything reads the flags (the edge's Kafka move too).
     listen::reserve(&mut args)?;
     edge::configure(&mut args);
+    if let Some(web) = web_url_from_dashboard(&args.web_url, std::env::var_os("ROLL_WEB_URL").is_some_and(|v| !v.is_empty()), std::env::var("ROLL_DASHBOARD_ORIGIN").ok().as_deref()) {
+        args.web_url = web;
+    }
+    // What OAuth's metadata, passkeys, invites and sign-in mails name: said once, so a first run
+    // that never set it sees where they point.
+    info!(web_url = %args.web_url, "the dashboard's address (ROLL_WEB_URL)");
     let listeners = listen::names(&mut args);
     let mut auth = auth::Auth::new(&args)?;
     let on = args.products()?;
@@ -586,6 +607,10 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     }
     // Workspace projects: always on; the operator's, and each signed-in user's own.
     router = router.merge(roll_workspace::router(workspace.clone()));
+    // Billing (docs/billing.md): on with Stripe, else its routes answer 503.
+    let billing = billing::start(&args, &home, workspace.clone(), cluster.clone())?;
+    router = router.merge(billing.router);
+    let billing = billing.billing;
     // roll previews: an environment per change of a project's repos (needs roll code).
     let mut previews_engine: Option<std::sync::Arc<roll_previews::Engine>> = None;
     let preview_hosts = match &code {
@@ -733,8 +758,27 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     // SCIM's groups are the workspace's (docs/members-v1-1.md): a person's grant reads their
     // group roles in the same query as their memberships.
     accounts.set_directory(std::sync::Arc::new(workspace::Directory(workspace.clone())));
-    let people = secrets::People { accounts, code: code.as_ref().map(|c| c.code.clone()), search: search.as_ref().map(|s| s.control.clone()) };
+    // roll apps binds a reference kept before makers were as the person who set it.
+    apps_secrets.set_people(accounts.clone(), access.clone());
+    let people = secrets::People { accounts, code: code.as_ref().map(|c| c.code.clone()), search: search.as_ref().map(|s| s.control.clone()), workspace: std::sync::Arc::downgrade(&workspace) };
     workspace.set_owners(std::sync::Arc::new(people.clone()));
+    // Orgs (docs/orgs.md): each has a roll code owner of its name, and roll code reads what a
+    // person reaches of their orgs on every request.
+    workspace.set_org_owners(std::sync::Arc::new(workspace::OrgOwners { code: code.as_ref().map(|c| c.code.clone()), accounts: people.accounts.clone() }));
+    if let Some(c) = &code {
+        c.code.set_org_reach(std::sync::Arc::new(workspace::OrgReach(workspace.clone())));
+        // Sandboxes on roll's machines bill their project's namespace, else their owner's
+        // (docs/billing.md), held to its plan by roll billing when it's on; a project that moved
+        // into an org moves its sandboxes' machines to the org's account at once.
+        c.code.set_sandbox_billing(std::sync::Arc::new(workspace::SandboxNamespaces { workspace: workspace.clone(), accounts: people.accounts.clone() }), billing.clone());
+        let code = c.code.clone();
+        workspace.on_event(Box::new(move |e| {
+            if e.action == "project.transfer" {
+                code.sandbox_project_moved(&e.project);
+            }
+            Ok(())
+        }));
+    }
     // The homes and links passes run on one node of a fleet at a time (a singleton lease).
     let search_leads: search::Leads = {
         let (cl, clustered) = (cluster.clone(), cluster.backend_name() != "memory");
@@ -1413,6 +1457,17 @@ async fn shutdown_signal() {
 mod tests {
     use super::*;
     use clap::CommandFactory;
+
+    /// Without `ROLL_WEB_URL`, links follow the dashboard's own origin; a set one, or the edge's,
+    /// is kept.
+    #[test]
+    fn the_web_url_follows_the_dashboards_origin_when_unset() {
+        let web = |url: &str, set: bool, dashboard: Option<&str>| web_url_from_dashboard(url, set, dashboard);
+        assert_eq!(web(DEFAULT_WEB_URL, false, Some(" https://dash.example/ , https://b.example")).as_deref(), Some("https://dash.example"));
+        assert_eq!(web(DEFAULT_WEB_URL, false, None), None);
+        assert_eq!(web(DEFAULT_WEB_URL, true, Some("https://dash.example")), None);
+        assert_eq!(web("https://roll.example", false, Some("https://dash.example")), None);
+    }
 
     /// Every flag has a unique id (clap's own checks), and the roll code cluster flags reach
     /// roll code's config.

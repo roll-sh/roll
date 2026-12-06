@@ -43,7 +43,7 @@ function configured(set: MachineSettings = {}, over: Partial<Machine> = {}, refu
 
 beforeEach(() => {
   resetAgentsSurface();
-  window.history.replaceState(null, "", "/dashboard");
+  window.history.replaceState(null, "", "/app");
 });
 afterEach(() => setActiveClient(null));
 

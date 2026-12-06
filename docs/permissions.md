@@ -10,9 +10,9 @@ API, once, in front of every route, so no surface can do more than another.
   `crates/roll-access` (the store, the catalogue, the evaluator, `/v1/access`, OAuth), wired in by
   `crates/rolld/src/access.rs`. The MCP server is `crates/roll-mcp` ([mcp.md](mcp.md)).
 - Client: `apps/dashboard/src/lib/access-api.ts`. Change it and the [HTTP API](#http-api) together.
-- Dashboard: `/dashboard/access` ("MCP & access"), the consent screen at `/oauth/authorize`, and
+- Dashboard: `/app/access` ("MCP & access"), the consent screen at `/oauth/authorize`, and
   `/oauth/device`, where a code a device shows is entered.
-  Each token has a page, `/dashboard/access/tokens/<id>`: what it may do in words (resources by
+  Each token has a page, `/app/access/tokens/<id>`: what it may do in words (resources by
   name), what approvals allow it for a while and until when, the approvals it asked for, its recent
   requests, and edit, rotate and revoke.
 - CLI: `roll token …` and `roll mcp …`.
@@ -455,7 +455,7 @@ roll token acting as that person, with no consent screen and no roll sign-in.
 
 A refused request's answer says what it needed (`needs: {product, action, resource}`) and where a
 person can allow it: `widen`, the token's own page with that one rule proposed
-(`/dashboard/access/tokens/{id}?add=postgres:delete&id=prj_a`). MCP's refusal text carries the
+(`/app/access/tokens/{id}?add=postgres:delete&id=prj_a`). MCP's refusal text carries the
 link, so the agent can hand it to the person. The page shows the rule and asks: "Allow", "Ask me
 each time" or "Not now". Nothing widens until they choose, the edit is theirs (the same route as
 any change to the token, audited as one), and a link never proposes a wildcard product. A workload's
@@ -1532,7 +1532,7 @@ type Approval = {
   together from the header's waiting list, each once; delete, deploy, reveal and admin are
   approved one by one.
 - The person decides on the dashboard (a notification in the header, and the list under
-  `/dashboard/access/approvals`), with `roll mcp approvals` / `roll mcp approve <id>`, or through the
+  `/app/access/approvals`), with `roll mcp approvals` / `roll mcp approve <id>`, or through the
   API. Only the operator (or an admin) decides, and a person decides their own tokens' requests
   unless the policy asks for someone else ("Two-person approvals"). A grant never approves its own request, not even with `admin` on
   `access`.
@@ -2673,14 +2673,18 @@ Decided 2026-12-03 (safest):
 ### What would change
 
 `POST /v1/access/simulate` (`roll access simulate`, the MCP tool `access_simulate`, the "What would
-change" panel on a token's editor and on the access policy) replays the last days' requests against
+change" panel on a token's editor, and the review every access policy edit goes through on the
+dashboard) replays the last days' requests against
 a proposed change, as GCP's Policy Simulator replays recent access. The change is one of:
 
 - a token's new rules (`token` and `rules`): its rows, and its children's (tokens exchanged from it
   are honoured only while its rules cover theirs);
-- a policy change (`policy`): any of `never`, `agents_ask`, `flow_guard` and `unusual`, each replacing the
-  policy's (the other fields stay as they are), held to `PUT /v1/access/policy`'s checks: everyone's
-  rows;
+- a policy change (`policy`): any of `never`, `agents_ask`, `flow_guard` and `unusual` (the other
+  fields stay as they are), held to `PUT /v1/access/policy`'s checks: everyone's rows. A list's
+  entries (`never`, `agents_ask`) are added to the policy's, one it has already not twice; with
+  `replace: true` the lists replace the policy's (how a removal is replayed). `flow_guard` and
+  `unusual` are one value each, so they replace. The answer says which (`lists: "added"` or
+  `"replaced"`), and so does `roll access simulate --policy <file>` (`--replace`);
 - an upstream tool's pin (`upstream: {id, tool, action?, constraints?}`): the calls of that tool, at
   its new action, or `constraints: true` when its constraint sets would change.
 
@@ -2694,7 +2698,7 @@ as its caller") lists that write as `also: [{product, action, resource, was, wou
 whose only change is there is listed too (its `was` and `would_be` the same, counted in `gained`,
 `lost` or `may` by the write). Its row keeps no environment, so `resource` is
 `<project>:<folder>`, and a change to rules about that product's environments makes it `may`. Then `totals: {replayed, changed, gained, lost,
-may, skipped}` and `capped` (more rows than `max` in the window). `skipped`: rows with nothing to
+may, skipped}` and `capped` (more rows than `max` in the window), and for a policy change `lists`. `skipped`: rows with nothing to
 decide them by any more (a deleted token, a route no row classifies).
 
 **Deciding as the gate.** Both decisions are `Access::decide_as_gate`'s (`roll_access::decide`),
@@ -2737,6 +2741,35 @@ Decided 2026-12-03 (the safest choice each time):
   lost. So is an agent's call that could send data out when `flow_guard` changes: the guard reads
   what the token read in the hour before, which no row keeps. So is a token's allowed request when
   `unusual` changes: whether it was unusual reads the token's month before it.
+
+#### A what-if before every policy save
+
+From a 2026-12-05 review of a new person's first hour (docs/mcp.md's gap review 8): on the
+dashboard, guardrails showed a what-if but `agents_ask`, the flow guard and unusual behaviour saved
+the moment they were changed, and `roll access simulate --policy` replaced a list where the reviewer
+expected the file's entries to join it. Decided 2026-12-05 (safest):
+
+- **Every policy edit on the dashboard is reviewed before it's saved, in one shared step.** Each
+  control of the access policy (lifetimes, approvals, agents through MCP, the flow guard, unusual
+  behaviour, agents' asks, guardrails, OAuth clients) opens the same review (`PolicyReview`) instead
+  of saving: what the edit changes in words, and the what-if of it. Nothing is written until Save
+  there; Cancel leaves the policy and the fields as they were. Why: a setting that changes how
+  requests are decided shouldn't take effect on a stray click, and one step everywhere is one
+  thing to learn, with no page left behind.
+- **Save waits for the what-if's answer.** When the edit touches what requests are decided by
+  (`never`, `agents_ask`, `flow_guard`, `unusual`), the replay runs as the review opens and Save stays
+  off until it has answered; if it fails, the review says so and offers to try again rather than
+  saving blind. Settings the replay doesn't decide (lifetimes, approvals, MCP connections, OAuth
+  clients) say there's nothing to replay, and save from the same review. Why: "never applied
+  without the preview" is the point; the evaluator is the one `/check` and the gate use, never a
+  second one in the dashboard.
+- **`roll access simulate --policy` adds; `--replace` replaces.** A file's `never` and `agents_ask`
+  entries join the policy's lists (one already there isn't added twice), and the output's first line
+  says so; `--replace` makes the file's lists the policy's, which is how removing an entry is
+  replayed. The route takes the same `replace` (the MCP tool's `replace` argument), and the
+  dashboard sends whole edited lists with `replace: true`. Why: a file naming one new guardrail
+  meaning "drop all the others" surprised the reviewer, and a what-if that quietly removed
+  guardrails would look safer than the change really is.
 
 ### Who can do X
 
@@ -3228,7 +3261,7 @@ Under `/v1/access`. Bodies are JSON; errors are `{"error": string, "code"?: stri
 | `POST /v1/access/tokens/revoke` | operator | `{ids, why}`: every listed token revoked at once, all or none (404 for an unknown id), `why` on each → `{revoked: Grant[]}` |
 | `POST /v1/access/requests` | the token itself | `{product, action, resource?, environment?, path?, index?, for, reason}`: ask for one more rule for a while ("Access requests"); `202` the pending approval |
 | `DELETE /v1/access/tokens/{id}/temporary/{approval}` | operator | take back what an approval allowed it for a while, and the approval if its request hasn't used it |
-| `POST /v1/access/simulate` | access admin | `{token, rules}`, `{policy: {never?, agents_ask?, flow_guard?, unusual?}}` or `{upstream: {id, tool, action?, constraints?}}`, with `days?` (1-90, 7) and `max?` (1-20,000, 5,000) → `{days, since, rows: [{audit_id, at, grant, user?, route, product, resource, action, was, would_be, rule_was, rule_would_be}], totals: {replayed, changed, gained, lost, may, skipped}, capped}`: the last days' requests replayed against a proposed change; read-only, no values ("What would change") |
+| `POST /v1/access/simulate` | access admin | `{token, rules}`, `{policy: {never?, agents_ask?, flow_guard?, unusual?}, replace?}` (lists added to the policy's unless `replace`) or `{upstream: {id, tool, action?, constraints?}}`, with `days?` (1-90, 7) and `max?` (1-20,000, 5,000) → `{days, since, rows: [{audit_id, at, grant, user?, route, product, resource, action, was, would_be, rule_was, rule_would_be}], totals: {replayed, changed, gained, lost, may, skipped}, capped, lists?}`: the last days' requests replayed against a proposed change; read-only, no values ("What would change") |
 | `POST /v1/access/tokens/{id}/tighten` | operator | `{from, days?}`: apply the proposal, made again now, if its rules are still `from` (else 409) → the grant |
 | `GET /v1/access/checkup` | access read | the live tokens that need attention: `[{grant, findings: [{kind, why, fix}]}]` ("Checkup") |
 | `GET /v1/access/reach` | access admin (a person: their own lines) | `?product=&resource=&action=&index=&environment=&limit=&after=&at=` → `{product, resource, action, lines: [{kind, id, name, user?, handle?, outcome, rule?, role?, ask_otherwise?, expires_at?, last_used_at?}], total, next, people?, never?, agents_never?}`: every principal that can ("Who can do X") |
@@ -3335,6 +3368,7 @@ classify, so the check skips them):
 | `/v1/code/review-apps` | review apps' own tokens |
 | `/v1/accounts` | people's accounts (docs/accounts.md): sign-in, sessions and invites are a person's, never a token's |
 | `/v1/workspace/invites` | a person's own project invites (docs/members.md): listing, accepting and declining take their session, never a token |
+| `/v1/org-invites` | a person's own org invites (docs/orgs.md): listing, accepting and declining take their session, never a token |
 | `/v1/workspace/groups` | groups (docs/members-v1-1.md): making, changing and filling them is the operator's and roll's admins' (D12); a person's session lists the groups it's in and those with a role on a project it manages; never a token |
 | `/v1/code/mcp` | roll code's MCP server calls roll code without the gate; grants use `/v1/mcp` |
 | `/v1/access/elevations/{id}/confirm` | a person confirms an elevation their token asked for, in their own session; never a token |

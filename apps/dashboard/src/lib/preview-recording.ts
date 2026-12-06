@@ -58,7 +58,12 @@ export type RecordedEvent =
   | { k: "snap"; t: number; w: number; h: number; x: number; y: number; nodes: RecordedNode[] }
   | { k: "mut"; t: number; rm?: number[]; add?: RecordedNode[]; attr?: [number, string, string | null][]; text?: [number, string][] }
   | { k: "scroll"; t: number; id: number; x: number; y: number }
-  | { k: "move" | "click"; t: number; x: number; y: number }
+  | { k: "move"; t: number; x: number; y: number }
+  /** `sel`: the element's stable selector, when the recorder named it (what a flow replays). */
+  | { k: "click"; t: number; x: number; y: number; sel?: string }
+  /** Typing into the field `sel` names (never what; `pw`: a password field), and a key on it: a flow's, nothing the player shows. */
+  | { k: "input"; t: number; sel: string; pw?: 1 }
+  | { k: "key"; t: number; sel: string; key: string }
   | { k: "size"; t: number; w: number; h: number }
   | { k: "canvas"; t: number; id: number; d: string };
 

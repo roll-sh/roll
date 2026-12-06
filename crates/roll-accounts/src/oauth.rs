@@ -174,7 +174,7 @@ impl Accounts {
         };
         let (state, verifier, nonce, browser) = (hex::encode(random::<32>()), b64url(&random::<32>()), hex::encode(random::<16>()), hex::encode(random::<32>()));
         let intent = if link_user.is_some() { "link" } else { "signin" };
-        let return_to = safe_return(return_to, if link_user.is_some() { "/dashboard/account" } else { "/dashboard" });
+        let return_to = safe_return(return_to, if link_user.is_some() { "/app/account" } else { "/app" });
         let now = self.db.now_ms()?;
         self.db.write(|c| {
             // Old, unused states go with each new one: the table stays small without a sweeper.
@@ -473,7 +473,7 @@ mod tests {
 
     #[test]
     fn return_paths_stay_on_the_dashboard() {
-        assert_eq!(safe_return(Some("/dashboard/code?x=1"), "/d"), "/dashboard/code?x=1");
+        assert_eq!(safe_return(Some("/app/code?x=1"), "/d"), "/app/code?x=1");
         for bad in ["//evil.example", "https://evil.example", "/\\evil.example", "dashboard", ""] {
             assert_eq!(safe_return(Some(bad), "/d"), "/d", "{bad}");
         }

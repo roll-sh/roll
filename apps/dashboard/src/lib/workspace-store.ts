@@ -145,7 +145,8 @@ export async function refreshInventory() {
 }
 
 export const workspace = {
-  async createProject(name: string, look: { description?: string; icon?: WorkspaceIcon | null } = {}) {
+  /** `org` (`org_…`): in the org's namespace (docs/orgs.md). */
+  async createProject(name: string, look: { description?: string; icon?: WorkspaceIcon | null; org?: string } = {}) {
     const p = await workspaceApi.create(name, look);
     set({ projects: [...state.projects, p] });
     return p;

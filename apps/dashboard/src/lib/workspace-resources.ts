@@ -18,7 +18,7 @@ import type { RedisDb } from "./redis-api";
 import { redisDatabasesApi } from "./redis-databases";
 import type { SearchCluster } from "./search-api";
 import { clustersApi, formatCount } from "./search-clusters";
-import { api, call, formatBytes, maskUri, streams, type Product, type Project as PgProject, type StreamInfo } from "./roll-api";
+import { api, call, callQuiet, formatBytes, maskUri, streams, type Product, type Project as PgProject, type StreamInfo } from "./roll-api";
 import { qapi, type VHost } from "./queues-api";
 import type { Bucket } from "./storage-api";
 import { groupDigits } from "./digits";
@@ -112,7 +112,7 @@ function pg(p: PgProject): ResourceView {
     connect: uri ? maskUri(uri) : undefined,
     copy: uri ?? undefined,
     // The page opens the project in its address, as roll MCP's links do.
-    href: `/dashboard/databases?project=${encodeURIComponent(p.id)}`,
+    href: `/app/databases?project=${encodeURIComponent(p.id)}`,
     facts: [
       ["region", p.region],
       ["compute", ep ? `${ep.min_cu} – ${ep.max_cu} CU` : "—"],
@@ -140,7 +140,7 @@ function redis(d: RedisDb): ResourceView {
     ],
     connect: maskRedis(d.redis_url),
     copy: d.redis_url,
-    href: `/dashboard/redis/${encodeURIComponent(d.id)}`,
+    href: `/app/redis/${encodeURIComponent(d.id)}`,
     facts: [
       ["region", d.region],
       ["memory", `${d.max_memory_mb} MB max`],
@@ -166,7 +166,7 @@ function stream(s: StreamInfo): ResourceView {
       ["in", formatBytes(s.throughput.total_in_bytes)],
     ],
     connect: s.bootstrap,
-    href: `/dashboard/streams?stream=${encodeURIComponent(s.id)}`,
+    href: `/app/streams?stream=${encodeURIComponent(s.id)}`,
     facts: [
       ["region", s.region],
       ["topics", String(s.topics)],
@@ -192,7 +192,7 @@ function bucket(b: Bucket): ResourceView {
       ["trash", `${b.recover_days} d`],
     ],
     connect: b.endpoint,
-    href: `/dashboard/storage/${encodeURIComponent(b.name)}`,
+    href: `/app/storage/${encodeURIComponent(b.name)}`,
     facts: [
       ["region", b.region],
       ["objects", groupDigits(b.objects)],
@@ -220,7 +220,7 @@ function nosql(d: NosqlDb): ResourceView {
       ["datacenter", d.datacenter],
     ],
     connect: d.endpoints.cql,
-    href: `/dashboard/nosql/${encodeURIComponent(d.id)}`,
+    href: `/app/nosql/${encodeURIComponent(d.id)}`,
     facts: [
       ["engine", DIALECT_LABEL[d.dialect]],
       ["datacenter", d.datacenter],
@@ -247,7 +247,7 @@ function search(c: SearchCluster): ResourceView {
       ["stored", formatBytes(c.stored_bytes)],
     ],
     connect: c.url,
-    href: `/dashboard/search/${encodeURIComponent(c.id)}`,
+    href: `/app/search/${encodeURIComponent(c.id)}`,
     facts: [
       ["engine", engine],
       ["user", c.username],
@@ -278,7 +278,7 @@ export function repo(r: Repo): ResourceView {
     ],
     connect: r.clone_url,
     copy: `git clone ${r.clone_url}`,
-    href: `/dashboard/code/${r.full_name}`,
+    href: `/${r.full_name}`,
     facts: [
       ["default branch", r.default_branch],
       ["source", r.source === "native" ? "roll" : `${r.remote ? hostLabel(r.remote) : hostName(r.source)}, mirrored`],
@@ -306,7 +306,7 @@ function vhost(v: VHost): ResourceView {
       ["connections", String(v.connections)],
     ],
     connect: maskUri(v.amqp_url),
-    href: `/dashboard/queues/queues?vhost=${encodeURIComponent(v.name)}`,
+    href: `/app/queues/queues?vhost=${encodeURIComponent(v.name)}`,
     facts: [
       ["queues", String(v.queues)],
       ["messages", String(v.messages_ready + v.messages_unacked)],
@@ -345,7 +345,7 @@ export function service(s: Service): ResourceView {
       ["memory", `${s.run.memory_mb} MB`],
     ],
     connect: env?.url ?? undefined,
-    href: `/dashboard/apps/${encodeURIComponent(s.id)}`,
+    href: `/app/apps/${encodeURIComponent(s.id)}`,
     toDeploy: s.environments.filter((e) => e.needs_deploy && e.active && !e.ephemeral).map((e) => e.name),
     facts: [
       ["source", sourceLabel(s.source)],
@@ -372,7 +372,7 @@ export function mcpUpstream(u: Upstream): ResourceView {
       ["calls carry", u.auth === "oauth" ? "each sign-in" : "project key"],
     ],
     // Opened in MCP & access: its review for the project's admins, its tools for its members.
-    href: `/dashboard/access?mcp=${encodeURIComponent(u.id)}`,
+    href: `/app/access?mcp=${encodeURIComponent(u.id)}`,
     facts: [
       ["origin", u.origin],
       ["calls carry", auth],
@@ -393,7 +393,7 @@ function tenant(id: string): ResourceView {
     stateLabel: "Tenant",
     meta: "",
     stats: [],
-    href: own ? "/dashboard/tasks" : undefined,
+    href: own ? "/app/tasks" : undefined,
     facts: [["api", `/t/${id}/v1/tasks`]],
   };
 }
@@ -409,7 +409,7 @@ export function missing(p: { kind: ResourceKind; ref: string }): ResourceView {
     stateLabel: "Missing",
     meta: "",
     stats: [],
-    href: "/dashboard",
+    href: "/app",
     facts: [],
   };
 }
@@ -439,7 +439,8 @@ export async function loadInventory(): Promise<Inventory> {
     on("nosql") ? nosqlDatabasesApi.list().then((l) => l.map(nosql), () => []) : [],
     on("search") ? clustersApi.list().then((l) => l.map(search), () => []) : [],
     on("queue") ? qapi.vhosts().then((l) => l.map(vhost), () => []) : [],
-    on("tasks") ? call<{ tenants: string[] }>("GET", "/_roll/tenants").then((t) => t.tenants.map(tenant), () => []) : [],
+    // Only the operator (or an admin's session) lists tenants: a refusal is "none for you", quietly.
+    on("tasks") ? callQuiet<{ tenants: string[] }>("/_roll/tenants").then((t) => t.tenants.map(tenant), () => []) : [],
     on("repo") ? codeShell.repos().then((l) => l.map(repo), () => []) : [],
     on("service") ? servicesApi.services().then((l) => l.map(service), () => []) : [],
     // Only a project's upstreams are its resources: the deployment's stay the operator's registry.

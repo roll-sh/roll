@@ -7,9 +7,12 @@
  */
 
 import { notFound, redirect } from "@tanstack/react-router";
+import { getGlobalStartContext } from "@tanstack/react-start";
+import { appHref } from "./app-path";
 import type { Repo } from "./code-api";
 import type { RepoLookup } from "./code-server";
 import { RESERVED_NAMES } from "./reserved-names";
+import { hintIn } from "./signed-in-hint";
 
 const reserved = new Set<string>(RESERVED_NAMES);
 
@@ -45,17 +48,35 @@ export function repoOr404(found: RepoLookup, pathname: string, search: string): 
   return found.repo;
 }
 
-/** A repo dashboard page's tabs (`#changes`). */
-const REPO_TABS = new Set(["overview", "work", "changes", "queue", "code", "settings"]);
+/**
+ * Whether this browser says it's signed in (lib/signed-in-hint.ts): its cookie in a browser, what
+ * start.ts read from the request on the server. A hint for what to render first, never access.
+ */
+export function signedInHint(): boolean {
+  if (typeof document !== "undefined") return hintIn(document.cookie);
+  try {
+    return (getGlobalStartContext() as { signedIn?: boolean } | undefined)?.signedIn === true;
+  } catch {
+    // Outside a request (a test, a router made early): signed out.
+    return false;
+  }
+}
 
 /**
- * A repo's tab typed or linked as a path (`/dashboard/code/o/r/changes`): a 307 to the repo page
- * with that tab open (`#changes`). Only the change pages under `changes/<n>` are real routes, so
- * any other segment is a 404.
+ * roll.sh itself: someone signed in goes straight to the app (a 307, decided before anything
+ * renders); everyone else gets the marketing page. Every other public page stays readable signed in.
  */
-export function repoTab(owner: string, repo: string, tab: string): never {
-  if (!REPO_TABS.has(tab)) throw notFound();
-  throw redirect({ href: `/dashboard/code/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}#${tab}`, statusCode: 307 });
+export function homeOrApp(signedIn: boolean) {
+  if (signedIn) throw redirect({ href: appHref(), statusCode: 307 });
+}
+
+/**
+ * A renamed owner (an org, docs/orgs.md): the API answers its old name with the owner under its
+ * new one, so the page moves there with a 308, keeping the query (`search`, with its `?`).
+ */
+export function ownerMoved(found: string, asked: string, search = "") {
+  if (found.toLowerCase() === asked.toLowerCase()) return;
+  throw redirect({ href: `/${encodeURIComponent(found)}${search}`, statusCode: 308 });
 }
 
 /** The value, or a 404 when there's none. */

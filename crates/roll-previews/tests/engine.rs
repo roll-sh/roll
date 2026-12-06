@@ -306,7 +306,7 @@ async fn a_required_rule_holds_a_change_whose_preview_goes() {
     assert!(blockers[1].message.starts_with("1 open note on its preview: resolve them there; it has no preview: wait for its preview, take `[skip preview]` out of its title"), "{}", blockers[1].message);
 
     // Only an admin lands over the rules, and nothing else does.
-    let writer = code_control::Caller::Owner { id: repo.owner_id.clone(), name: "acme".into(), token: "t".into() };
+    let writer = code_control::Caller::Owner { id: repo.owner_id.clone(), name: "acme".into(), token: "t".into(), orgs: Default::default() };
     let refused = code.land_change(&repo, &writer, &now, true, code_control::model::Lane::Normal).await.unwrap_err();
     assert!(matches!(refused, code_control::Error::Forbidden(_)), "{refused:?}");
     code.land_change(&repo, &admin, &code.change_or_404(&never.id).unwrap(), true, code_control::model::Lane::Normal).await.expect("an admin lands it over the rules");
@@ -2905,7 +2905,7 @@ async fn a_branch_previews_notes_are_its_own() {
     assert_eq!(status, 201, "a branch's preview takes its team's notes too: {kept}");
     let draft = serde_json::from_str::<serde_json::Value>(&kept).unwrap()["draft"].as_str().unwrap().to_string();
     let (_, script) = on_page("GET", "/__roll/feedback.js", true, "").await;
-    assert!(script.contains(&format!("https://roll.test/dashboard/projects/{}/previews?preview={}", e.project, p.id)), "{script}");
+    assert!(script.contains(&format!("https://roll.test/app/projects/{}/previews?preview={}", e.project, p.id)), "{script}");
     // roll's window reads the draft and posts the note on the preview itself.
     let (status, seen) = api("GET", format!("/v1/previews/{}/drafts/{draft}", p.id), json!(null), None).await;
     assert!(status == 200 && seen["note"] == "The total is cut off", "{seen}");
@@ -3212,4 +3212,149 @@ async fn a_projects_own_preview_domain_serves_only_its_previews() {
     assert!(url.starts_with(&format!("http://{}.preview.acme.dev/__roll/visit?ticket=rlv_", web.host)) && url.ends_with("&to=%2Fcart%3Fx%3D1"), "{url}");
     assert!(matches!(ticket(format!("http://{}.preview.other.dev/", web.host)), Err(roll_previews::Error::BadRequest(_))), "another project's domain");
     assert!(matches!(ticket("http://nothing.preview.acme.dev/".into()), Err(roll_previews::Error::BadRequest(_))));
+}
+
+/// What a team member's page sends when something went wrong on it, as a recorder that masked
+/// nothing would: a click on a named button, scrolls, typing into a named field (its value in the
+/// clear, as if the recorder failed), Enter there, a click it couldn't name, one with a selector
+/// outside roll's grammar (an attribute carrying words), then a password field, then more.
+fn checkout_recording() -> Vec<u8> {
+    json!({ "v": 1, "path": "/checkout?coupon=in_the_query", "at": 5000, "events": [
+        { "k": "snap", "t": 0, "w": 1280, "h": 800, "x": 0, "y": 0, "nodes": [
+            { "i": 1, "p": 0, "n": "html" }, { "i": 2, "p": 1, "n": "body" },
+            { "i": 3, "p": 2, "n": "button", "a": { "id": "add" } }, { "i": 4, "p": 3, "x": "Add" },
+            { "i": 5, "p": 2, "n": "input", "a": { "name": "email", "value": "ada@typed.example" } },
+        ] },
+        { "k": "click", "t": 1000, "x": 10, "y": 10, "sel": "#add" },
+        { "k": "scroll", "t": 1200, "id": 0, "x": 0, "y": 300 },
+        { "k": "scroll", "t": 1300, "id": 0, "x": 0, "y": 420 },
+        { "k": "click", "t": 1500, "x": 10, "y": 40, "sel": "input[name=\"email\"]" },
+        { "k": "input", "t": 1600, "sel": "input[name=\"email\"]" },
+        { "k": "mut", "t": 1600, "attr": [[5, "value", "ada+more@typed.example"]] },
+        { "k": "input", "t": 1700, "sel": "input[name=\"email\"]" },
+        { "k": "key", "t": 1800, "sel": "input[name=\"email\"]", "key": "Enter" },
+        { "k": "click", "t": 2000, "x": 50, "y": 50 },
+        { "k": "click", "t": 2100, "x": 50, "y": 50, "sel": "[aria-label=\"Ada Lovelace\"]" },
+        { "k": "input", "t": 2500, "sel": "input[name=\"pw\"]", "pw": 1 },
+        { "k": "click", "t": 3000, "x": 1, "y": 1, "sel": "#after-the-password" },
+    ] })
+    .to_string()
+    .into_bytes()
+}
+
+/// `checkout_recording` kept as a team member's session on `preview` (its first service's page),
+/// cleaned as `POST /__roll/session` cleans it: the session's id.
+fn keep_checkout_session(e: &Env, preview: &str) -> String {
+    let row = e.engine.store.row(preview).unwrap();
+    let first = e.engine.store.services(preview).unwrap()[0].name.clone();
+    let json = roll_previews::recording::clean(&checkout_recording(), None).unwrap();
+    let k = roll_previews::store::NewSession { preview, project: &row.project_id, user: "usr_ada", handle: "ada", service: &first, path: "/checkout", why: &["error"], ms: 5000, days: 3 };
+    e.engine.store.keep_session(&k, &json).unwrap().expect("kept")
+}
+
+/// Passes until `done` holds (and no screenshot run is still going), 30 s at most.
+async fn passes_until(e: &Env, what: &str, done: impl Fn() -> bool) {
+    for _ in 0..3000 {
+        if done() && !e.engine.shooting() {
+            return;
+        }
+        e.engine.pass().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("{what} never happened");
+}
+
+/// A flow made from a team member's session (Meticulous's recorded flows) replays on main's
+/// preview at once and on the change's at its next push, and its checkpoint is a page of the
+/// change's visual review: compared with main's and waiting for someone when it differs. Its last
+/// run is on the flow.
+#[tokio::test]
+async fn a_flow_from_a_recording_replays_and_its_checkpoint_is_reviewed() {
+    let e = env(json!({ "enabled": true, "visual_review": "check", "github": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
+    let png = |v: u8| {
+        let mut out = Vec::new();
+        image::RgbaImage::from_pixel(8, 8, image::Rgba([v, v, v, 255])).write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).unwrap();
+        out
+    };
+    *e.apps.shot.lock() = Some(png(0));
+    e.code.open(change("chg_fl", 1));
+    let chg = || e.engine.store.row_by_change("chg_fl").unwrap().unwrap();
+    let review = || e.engine.store.preview(&chg().id).unwrap().visual_review;
+    passes_until(&e, "the change's first review", || e.engine.store.row_by_change("chg_fl").unwrap().is_some() && review().is_some()).await;
+    let base = e.engine.store.rows(Some(&e.project)).unwrap().into_iter().find(|r| r.change_id.is_none()).unwrap();
+    // Made from Ada's session on the change's preview: its steps, on the server.
+    let session = keep_checkout_session(&e, &chg().id);
+    let (flow, said) = e.engine.make_flow(&e.project, &chg().id, "checkout", roll_previews::engine::flows::FlowSource::Session(session), "ada").await.unwrap();
+    use roll_previews::flows::FlowStep::*;
+    let email = "input[name=\"email\"]".to_string();
+    assert_eq!(flow.page, "/checkout", "its page, never its query");
+    assert_eq!(flow.steps, vec![Click("#add".into()), Scroll(420), Click(email.clone()), Type(email.clone(), None), Press(email.clone(), "Enter".into()), Shot]);
+    assert!(said.iter().any(|s| s.contains("2 clicks")) && said.iter().any(|s| s.contains("password")), "{said:?}");
+    // Its typed value given in the editor; a step its recording didn't have is refused.
+    let mut steps = flow.steps.clone();
+    steps[3] = Type(email.clone(), Some("ada@example.com".into()));
+    let mut stray = steps.clone();
+    stray.insert(0, Click("#elsewhere".into()));
+    assert!(matches!(e.engine.update_flow(&e.project, &flow.id, None, Some(&stray), None, "ada"), Err(roll_previews::Error::BadRequest(_))), "only what was recorded");
+    e.engine.update_flow(&e.project, &flow.id, None, Some(&steps), Some(1), "ada").unwrap();
+    // Main's preview replays it at its own head at once.
+    passes_until(&e, "main's checkpoint", || e.engine.store.page_checks(&base.id).unwrap().iter().any(|p| p.path == "flow:checkout.1")).await;
+    // The change's next push replays it too, and its page looks different.
+    *e.apps.shot.lock() = Some(png(255));
+    e.code.edit("chg_fl", |c| c.head = "cs_1b".into());
+    let checkpoint = || review().and_then(|v| v.pages.into_iter().find(|p| p.path == "flow:checkout.1"));
+    passes_until(&e, "the change's checkpoint in its review", || checkpoint().is_some()).await;
+    let page = checkpoint().unwrap();
+    assert!(page.percent > 50.0 && page.by.is_none(), "compared with main's, waiting for someone: {page:?}");
+    let asked = e.apps.flows.lock().iter().rev().find(|(p, _)| *p == chg().id).map(|(_, f)| f.clone()).unwrap();
+    assert_eq!(asked[0].steps[3], Type(email, Some("ada@example.com".into())), "replayed with the value given");
+    let ran = e.engine.store.flow(&e.project, &flow.id).unwrap().unwrap().last_run.unwrap();
+    assert_eq!((ran.preview.as_str(), ran.checkpoints.len()), (chg().id.as_str(), 1));
+}
+
+/// A typed step comes from a recording without its value (roll never keeps one, even from a
+/// recorder that sent it), and a replay never types it: the flow's run stops before it, saying
+/// why, and nothing typed or masked is in what the run is given. A password field ends the
+/// steps for good, and a selector that carries words is no step.
+#[tokio::test]
+async fn a_typed_step_without_its_value_is_never_replayed() {
+    let e = env(json!({ "enabled": true, "github": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
+    e.code.open(change("chg_ty", 1));
+    passes_until(&e, "the change's preview", || e.engine.store.row_by_change("chg_ty").unwrap().is_some_and(|r| r.state == State::Ready)).await;
+    let row = e.engine.store.row_by_change("chg_ty").unwrap().unwrap();
+    let session = keep_checkout_session(&e, &row.id);
+    let (flow, _) = e.engine.make_flow(&e.project, &row.id, "checkout", roll_previews::engine::flows::FlowSource::Session(session), "ada").await.unwrap();
+    let kept = serde_json::to_string(&flow).unwrap();
+    for gone in ["typed.example", "•", "Ada Lovelace", "after-the-password", "in_the_query"] {
+        assert!(!kept.contains(gone), "{gone}: {kept}");
+    }
+    let runs = e.engine.flows_for_run(&row).unwrap();
+    let run = &runs[0];
+    assert!(!run.steps.iter().any(|s| matches!(s, roll_previews::flows::FlowStep::Type(..))), "never typed: {run:?}");
+    assert_eq!(run.stop.as_deref(), Some("type input[name=\"email\"]: its value wasn't kept; give one in the flow"));
+    assert_eq!(run.pages(), ["flow:checkout.1"], "its checkpoint is still taken, where it stopped");
+}
+
+/// A fork's preview replays no flow until a writer approved the head it serves: its code would
+/// be driven with the team's steps (and values) first. Its own recordings make no flow either.
+#[tokio::test]
+async fn a_forks_preview_runs_no_flow_before_approval() {
+    let e = env(json!({ "enabled": true, "github": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
+    e.code.open(change("chg_own", 1));
+    e.code.open(ChangeInfo { trusted: false, ..change("chg_fork", 2) });
+    passes_until(&e, "both previews", || {
+        e.engine.store.row_by_change("chg_own").unwrap().is_some_and(|r| r.state == State::Ready) && e.engine.store.row_by_change("chg_fork").unwrap().is_some_and(|r| r.state == State::AwaitingApproval)
+    })
+    .await;
+    let own = e.engine.store.row_by_change("chg_own").unwrap().unwrap();
+    let session = keep_checkout_session(&e, &own.id);
+    e.engine.make_flow(&e.project, &own.id, "checkout", roll_previews::engine::flows::FlowSource::Session(session), "ada").await.unwrap();
+    let fork = || e.engine.store.row_by_change("chg_fork").unwrap().unwrap();
+    assert!(e.engine.flows_for_run(&fork()).unwrap().is_empty(), "nobody approved its head");
+    assert!(matches!(e.engine.make_flow(&e.project, &fork().id, "theirs", roll_previews::engine::flows::FlowSource::Session("pvs_theirs".into()), "ada").await, Err(roll_previews::Error::BadRequest(_))), "a fork's page makes no flow");
+    // A writer approves the head: it runs, and so do the flows.
+    e.code.edit("chg_fork", |c| c.approved = true);
+    passes_until(&e, "the approved fork running", || fork().state == State::Ready).await;
+    assert_eq!(e.engine.flows_for_run(&fork()).unwrap().len(), 1);
+    assert!(e.apps.flows.lock().iter().filter(|(p, _)| *p == fork().id).all(|(_, f)| f.len() == 1), "its screenshot runs replay it only once approved");
 }

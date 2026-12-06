@@ -531,6 +531,8 @@ pub struct Accounts {
     offboarding_claim_ms: std::sync::atomic::AtomicI64,
     /// When [`Accounts::ssh_failed`] last removed stale SSH throttle rows (unix ms).
     ssh_pruned: std::sync::atomic::AtomicI64,
+    /// When unverified SSH keys stop signing in ([`ssh_keys::UNVERIFIED_UNTIL_MS`]).
+    ssh_unverified_until: std::sync::atomic::AtomicI64,
     /// Where SCIM's groups are kept (rolld: the workspace); none until it's set, and `/Groups`
     /// stays a SCIM 404 until then.
     directory: std::sync::RwLock<Option<Arc<dyn scim_groups::Directory>>>,
@@ -641,7 +643,7 @@ impl Accounts {
         }
         let doh = std::env::var("ROLL_ACCOUNTS_DOH").ok().filter(|u| !u.trim().is_empty()).unwrap_or_else(|| "https://cloudflare-dns.com/dns-query".into());
         let txt: Arc<dyn sso::TxtLookup> = Arc::new(sso::Doh { client: sso_http.clone(), url: doh });
-        Ok(Accounts { db, config, mailer, http, sso_http, sso_discovery: Default::default(), txt: std::sync::RwLock::new(txt), audit: Default::default(), owners, on_deleted: Default::default(), on_offboarded: Default::default(), on_sso_ended: Default::default(), sso_grant_locks: Default::default(), sudo_ms: std::sync::atomic::AtomicI64::new(sudo::SUDO_MS), offboarding_claim_ms: std::sync::atomic::AtomicI64::new(offboarding::CLAIM_MS), ssh_pruned: Default::default(), directory: Default::default(), visit_gate: Default::default() })
+        Ok(Accounts { db, config, mailer, http, sso_http, sso_discovery: Default::default(), txt: std::sync::RwLock::new(txt), audit: Default::default(), owners, on_deleted: Default::default(), on_offboarded: Default::default(), on_sso_ended: Default::default(), sso_grant_locks: Default::default(), sudo_ms: std::sync::atomic::AtomicI64::new(sudo::SUDO_MS), offboarding_claim_ms: std::sync::atomic::AtomicI64::new(offboarding::CLAIM_MS), ssh_pruned: Default::default(), ssh_unverified_until: std::sync::atomic::AtomicI64::new(ssh_keys::UNVERIFIED_UNTIL_MS), directory: Default::default(), visit_gate: Default::default() })
     }
 
     /// Where SSO domains' TXT records are read (tests answer from a table).
@@ -960,6 +962,12 @@ impl Accounts {
     /// The roll code owner a user has (its id), if any.
     pub fn code_owner_id(&self, user: &str) -> Result<Option<String>> {
         Ok(self.db.read(|c| c.query_row("SELECT code_owner_id FROM users WHERE id = ?", [user], |r| r.get::<_, Option<String>>(0)).optional())?.flatten())
+    }
+
+    /// The user whose own roll code owner `owner_id` is, if any (whose namespace that owner's
+    /// sandboxes bill).
+    pub fn user_of_code_owner(&self, owner_id: &str) -> Result<Option<String>> {
+        Ok(self.db.read(|c| c.query_row("SELECT id FROM users WHERE code_owner_id = ?", [owner_id], |r| r.get::<_, String>(0)).optional())?)
     }
 
     /// The handles of the people `ids` name (at most 500), whatever their state.
@@ -1353,7 +1361,7 @@ impl Accounts {
         let hash = twofactor::hash_code(&code)?;
         let token = link.map(|_| zeroize::Zeroizing::new(new_token("rll")));
         let (browser, return_to) = link.unwrap_or_default();
-        let return_to = return_to.map(|r| oauth::safe_return(Some(r), "/dashboard"));
+        let return_to = return_to.map(|r| oauth::safe_return(Some(r), "/app"));
         let now = self.db.now_ms()?;
         self.db.write(|c| {
             // Codes that expired go with each new one.
@@ -1445,7 +1453,7 @@ impl Accounts {
             return Err(bad());
         }
         let (user, made) = self.proved_address(&email, user, invite)?;
-        Ok(LinkOpened::SignedIn { user, made, return_to: return_to.unwrap_or_else(|| "/dashboard".into()) })
+        Ok(LinkOpened::SignedIn { user, made, return_to: return_to.unwrap_or_else(|| "/app".into()) })
     }
 
     /// `email` just proved itself (its code or link came back): the account it signs in, made now
