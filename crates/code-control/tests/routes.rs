@@ -222,6 +222,7 @@ fn owner_writes() -> Vec<(&'static str, String)> {
         ("DELETE", "/v1/code/owners/acme/tokens/{token}".into()),
         ("POST", "/v1/code/owners/acme/hosts".into()),
         ("DELETE", "/v1/code/owners/acme/hosts/hc_x".into()),
+        ("PUT", "/v1/code/owners/acme/hosts/hc_x".into()),
     ]
 }
 

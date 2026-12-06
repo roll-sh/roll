@@ -559,6 +559,9 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("repos", "remote", "TEXT"),
     // Databases from before a change said which host its merge request is on.
     ("changes", "host", "TEXT"),
+    // Host connections from before roll noticed a refused token and a token could be replaced.
+    ("host_connections", "refused_at", "INTEGER"),
+    ("host_connections", "replaced_at", "INTEGER"),
 ];
 
 impl Db {

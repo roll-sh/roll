@@ -51,6 +51,8 @@ CREATE TABLE IF NOT EXISTS host_connections (
     account_id TEXT,
     product TEXT,
     learned_at INTEGER,
+    refused_at INTEGER,
+    replaced_at INTEGER,
     label TEXT,
     created_by TEXT,
     created_at INTEGER NOT NULL
