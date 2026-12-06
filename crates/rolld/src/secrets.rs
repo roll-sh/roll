@@ -12,7 +12,7 @@
 use axum::body::Body;
 use axum::http::{Method, Request};
 use http_body_util::BodyExt;
-use roll_secrets::links::{Field, Issued, Link, LinkProvider, Links, Mode, Planted, SourceFailed};
+use roll_secrets::links::{Field, Issued, Link, LinkProvider, Links, Mode, Planted, ReadMemo, SourceFailed};
 use roll_secrets::{Error, KeySource, Keyring, Secrets, Value};
 use serde_json::{Value as Json, json};
 use std::collections::BTreeMap;
@@ -1008,7 +1008,11 @@ struct Postgres(Api, Option<AppsAt>);
 
 impl Postgres {
     fn branch(&self, project: &str, link: &Link) -> roll_secrets::Result<Json> {
-        let p = self.0.call(Method::GET, &format!("/v1/projects/{}", enc(project)), None)?;
+        Self::branch_of(&self.0.call(Method::GET, &format!("/v1/projects/{}", enc(project)), None)?, project, link)
+    }
+
+    /// The link's branch in `p`, the project as `GET /v1/projects/{project}` answers it.
+    fn branch_of(p: &Json, project: &str, link: &Link) -> roll_secrets::Result<Json> {
         let want = link.options.get("branch").and_then(Json::as_str).unwrap_or("main");
         p["branches"].as_array().into_iter().flatten().find(|b| b["name"] == want || b["id"] == want).cloned().ok_or_else(|| Error::Link(format!("postgres {project} has no branch {want}")))
     }
@@ -1296,13 +1300,22 @@ impl LinkProvider for Postgres {
         self.0.call(Method::GET, &format!("/v1/projects/{}", enc(r#ref)), None).ok()?["name"].as_str().map(Into::into)
     }
     fn read(&self, r#ref: &str, field: &str, link: &Link) -> roll_secrets::Result<Value> {
-        let b = self.branch(r#ref, link)?;
+        self.read_in(r#ref, field, link, &mut ReadMemo::default())
+    }
+    /// A folder's `url`, `host`, `user`… read in one resolve ask for the project (and the
+    /// branch's role) once.
+    fn read_in(&self, r#ref: &str, field: &str, link: &Link, reads: &mut ReadMemo) -> roll_secrets::Result<Value> {
+        let p = reads.get(format!("GET /v1/projects/{ref}"), || self.0.call(Method::GET, &format!("/v1/projects/{}", enc(r#ref)), None))?;
+        let b = Self::branch_of(&p, r#ref, link)?;
         match field {
             // Where the branch is, which names no role: read as it is, and no role is made for it.
             "host" | "port" | "database" => url_part(b["connection_uri"].as_str().ok_or_else(|| Error::Link(format!("postgres {ref}'s branch has no endpoint")))?, field),
             // Who to be: the branch's own role, never the project's superuser.
-            "url" => Ok(Value::new(self.app_uri(r#ref, &b, false)?)),
-            "user" | "password" => url_part(&self.app_uri(r#ref, &b, false)?, field),
+            "url" | "user" | "password" => {
+                let uri = reads.get(format!("app role {ref} {}", b["id"]), || self.app_uri(r#ref, &b, false).map(Json::String))?;
+                let uri = uri.as_str().unwrap_or_default();
+                if field == "url" { Ok(Value::new(uri)) } else { url_part(uri, field) }
+            }
             f => Err(Error::BadRequest(format!("postgres has no field {f}"))),
         }
     }
@@ -1580,11 +1593,14 @@ impl LinkProvider for Bucket {
     fn suggested(&self) -> &[(&'static str, Mode)] {
         &[("bucket", Mode::Live), ("endpoint", Mode::Live), ("region", Mode::Live), ("access_key_id", Mode::Managed), ("secret_access_key", Mode::Managed)]
     }
-    fn read(&self, r#ref: &str, field: &str, _: &Link) -> roll_secrets::Result<Value> {
+    fn read(&self, r#ref: &str, field: &str, link: &Link) -> roll_secrets::Result<Value> {
+        self.read_in(r#ref, field, link, &mut ReadMemo::default())
+    }
+    fn read_in(&self, r#ref: &str, field: &str, _: &Link, reads: &mut ReadMemo) -> roll_secrets::Result<Value> {
         if field == "bucket" {
             return Ok(Value::new(r#ref));
         }
-        let s = self.0.call(Method::GET, "/v1/storage", None)?;
+        let s = reads.get("GET /v1/storage".into(), || self.0.call(Method::GET, "/v1/storage", None))?;
         text(&s, &format!("/{field}"))
     }
     fn issue(&self, r#ref: &str, _: &str, link: &Link, label: &str, _: Option<u64>) -> roll_secrets::Result<Issued> {
@@ -1909,11 +1925,17 @@ impl LinkProvider for Search {
     fn name(&self, r#ref: &str) -> Option<String> {
         self.0.call(Method::GET, &format!("/v1/search/clusters/{}", enc(r#ref)), None).ok()?["name"].as_str().map(Into::into)
     }
-    fn read(&self, r#ref: &str, field: &str, _: &Link) -> roll_secrets::Result<Value> {
-        if let Some(g) = &self.2 {
-            g.check(r#ref)?;
-        }
-        let c = self.0.call(Method::GET, &format!("/v1/search/clusters/{}", enc(r#ref)), None)?;
+    fn read(&self, r#ref: &str, field: &str, link: &Link) -> roll_secrets::Result<Value> {
+        self.read_in(r#ref, field, link, &mut ReadMemo::default())
+    }
+    /// The guard and the cluster asked once for every field one resolve reads.
+    fn read_in(&self, r#ref: &str, field: &str, _: &Link, reads: &mut ReadMemo) -> roll_secrets::Result<Value> {
+        let c = reads.get(format!("GET /v1/search/clusters/{ref}"), || {
+            if let Some(g) = &self.2 {
+                g.check(r#ref)?;
+            }
+            self.0.call(Method::GET, &format!("/v1/search/clusters/{}", enc(r#ref)), None)
+        })?;
         match field {
             "port" => Ok(Value::new(c["port"].to_string())),
             f => text(&c, &format!("/{f}")),
