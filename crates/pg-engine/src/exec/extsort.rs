@@ -10,7 +10,7 @@ use super::spill::{RowReader, TempFile};
 use super::workmem::{self, BLCKSZ, SortMem, TAPE_BLOCK_DATA};
 use super::{ExecCtx, Row};
 use crate::error::Result;
-use crate::sql::expr::{Expr, eval};
+use crate::sql::expr::Expr;
 use crate::sql::plan::SortKey;
 use crate::types::{DataType, Value};
 use std::cmp::Ordering;
@@ -103,6 +103,8 @@ pub struct ExtSort {
     /// Rows were held narrowed: their tape bytes can't be counted again from them, so merge
     /// passes aren't followed block by block (`TapeSim`).
     narrowed: bool,
+    /// The appended keys that are arithmetic, as kernels (`nodes::arith_kernels`; by key).
+    kernels: Option<Box<[Option<super::kernel::K>]>>,
     /// A bounded sort's (a LIMIT above the Sort: nodeSort's TUPLESORT_ALLOWBOUNDED). Its
     /// tuples are aset.c chunks, counted with their headers and rounding, where an unbounded
     /// sort's are a bump context's (`sizes`); gone to tape, it is a sort like any other.
@@ -192,6 +194,7 @@ impl ExtSort {
             tapes: None,
             random,
             narrowed: false,
+            kernels: super::nodes::arith_kernels(keys.iter().map(|k| &k.expr)),
             bounded: false,
         }
     }
@@ -271,9 +274,9 @@ impl ExtSort {
         if self.appended > 0 {
             row.reserve_exact(self.appended);
         }
-        for (k, &c) in self.given.iter().zip(&self.cols) {
+        for (i, (k, &c)) in self.given.iter().zip(&self.cols).enumerate() {
             if c >= self.width {
-                let v = eval(&k.expr, &row, ctx)?;
+                let v = super::nodes::eval_with(self.kernels.as_ref().and_then(|ks| ks[i].as_ref()), &k.expr, &row, ctx)?;
                 row.push(v);
             }
         }
@@ -286,9 +289,9 @@ impl ExtSort {
         if self.appended > 0 {
             row.reserve_exact(self.appended);
         }
-        for (k, &c) in self.given.iter().zip(&self.cols) {
+        for (i, (k, &c)) in self.given.iter().zip(&self.cols).enumerate() {
             if c >= self.width {
-                let v = eval(&k.expr, row, ctx)?;
+                let v = super::nodes::eval_with(self.kernels.as_ref().and_then(|ks| ks[i].as_ref()), &k.expr, row, ctx)?;
                 row.push(v);
             }
         }

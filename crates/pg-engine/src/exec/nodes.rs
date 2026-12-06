@@ -625,6 +625,7 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
                 plain: None,
                 whole: false,
                 run: None,
+                kernels: None,
             })
         }
         Plan::ProjectSet { input, exprs, srfs } => Box::new(ProjectSetNode {
@@ -2819,6 +2820,8 @@ struct ProjectNode {
     /// The scan's rows a batch at a call (`Node::next_run`) once it reads its chunks so, in
     /// reverse: taken from the end.
     run: Option<Vec<Row>>,
+    /// The arithmetic among `exprs` as kernels (`arith_kernels`), made at the first row.
+    kernels: Option<Box<[Option<super::kernel::K>]>>,
 }
 
 /// Before `input`'s first row, for a reader of all its rows in their order (a sort, an
@@ -2885,12 +2888,42 @@ fn projected_item(p: &mut ProjectNode, ctx: &ExecCtx) -> Result<Option<super::pi
         Some(Item::Part(x)) => Some(Item::Part(x)),
         Some(Item::Row(r, l)) => Some(Item::Row(
             match &p.moves {
-                Some(m) => project_moving(&p.exprs, m, r, ctx)?,
+                Some(m) => project_moving(&p.exprs, m, p.kernels.as_deref(), r, ctx)?,
                 None => eval_all(&p.exprs, &r, ctx)?,
             },
             l,
         )),
     })
+}
+
+/// The arithmetic among `exprs` as kernels (`kernel::K::Int`, `K::Num`: integer + − × % and
+/// numeric + − × computed as numbers), for a node that evaluates its expressions a row at a
+/// time (a projection's outputs, a grouping's keys, a sort's keys that aren't columns);
+/// None: there is none. `eval` of `a % 1000` made a value of each operand, checked the
+/// call's strictness and called the function through its definition, about 600
+/// instructions; the kernel reads the column's number and makes the result.
+pub(super) fn arith_kernels<'a>(exprs: impl Iterator<Item = &'a Expr>) -> Option<Box<[Option<super::kernel::K>]>> {
+    use super::kernel::K;
+    let ks: Box<[Option<K>]> = exprs
+        .map(|e| match e {
+            Expr::Call(..) => super::kernel::compile(e).filter(|k| matches!(k, K::Int { .. } | K::Num { .. })),
+            _ => None,
+        })
+        .collect();
+    ks.iter().any(Option::is_some).then_some(ks)
+}
+
+/// `eval` of `e` over `row`: by its kernel `k` (`arith_kernels`) where it has one and the
+/// kernel computes the value (it leaves a zero divisor, an overflow and whatever else isn't
+/// plain numbers to `eval`, which reports it).
+#[inline]
+pub(super) fn eval_with(k: Option<&super::kernel::K>, e: &Expr, row: &[Value], ctx: &ExecCtx) -> Result<Value> {
+    if let Some(k) = k
+        && let Some(v) = k.run(row)
+    {
+        return Ok(v);
+    }
+    eval(e, row, ctx)
 }
 
 /// `ProjectNode::moves` of `exprs`: None when no column can move.
@@ -2920,7 +2953,7 @@ fn project_moves(exprs: &[Expr]) -> Option<Box<[u32]>> {
 /// The projection of `r` with `moves`: the evaluated expressions first, in order (they read
 /// the row whole), then the moved columns taken out of it.
 #[inline(never)]
-fn project_moving(exprs: &[Expr], moves: &[u32], mut r: Row, ctx: &ExecCtx) -> Result<Row> {
+fn project_moving(exprs: &[Expr], moves: &[u32], kernels: Option<&[Option<super::kernel::K>]>, mut r: Row, ctx: &ExecCtx) -> Result<Row> {
     // Bound retained slot storage when a narrow result comes from a wide input.
     if r.capacity() <= moves.len().saturating_mul(3) && moves.iter().enumerate().all(|(i, &m)| {
         m != NOT_MOVED && (m as usize) < r.len() && (i == 0 || moves[i - 1] < m)
@@ -2934,11 +2967,11 @@ fn project_moving(exprs: &[Expr], moves: &[u32], mut r: Row, ctx: &ExecCtx) -> R
         return Ok(r);
     }
     let mut out = Vec::with_capacity(exprs.len());
-    for (e, &m) in exprs.iter().zip(moves) {
+    for (i, (e, &m)) in exprs.iter().zip(moves).enumerate() {
         out.push(match e {
             // (An output nothing reads, `open_node`'s NULL: no call to `eval`.)
             Expr::Const(Value::Null, _) => Value::Null,
-            _ if m == NOT_MOVED || m as usize >= r.len() => eval(e, &r, ctx)?,
+            _ if m == NOT_MOVED || m as usize >= r.len() => eval_with(kernels.and_then(|k| k[i].as_ref()), e, &r, ctx)?,
             _ => Value::Null,
         });
     }
@@ -2988,7 +3021,7 @@ mod projection_tests {
                 let want: Vec<_> = moves.iter().map(|&i| values[i as usize].clone()).collect();
                 let row = Vec::from(values);
                 let (ptr, cap) = (row.as_ptr(), row.capacity());
-                let out = project_moving(&exprs, &moves, row, ctx).unwrap();
+                let out = project_moving(&exprs, &moves, None, row, ctx).unwrap();
                 assert_eq!(out, want);
                 if cap <= moves.len().saturating_mul(3) {
                     assert_eq!((out.as_ptr(), out.capacity()), (ptr, cap));
@@ -3001,7 +3034,7 @@ mod projection_tests {
             let (kept, discarded) = (Arc::downgrade(&keep), Arc::downgrade(&discard));
             let mut row = vec![Value::Text(discard), Value::Null, Value::Text(keep)];
             row.resize(128, Value::Null);
-            let out = project_moving(&[col(1), col(2)], &[1, 2], row, ctx).unwrap();
+            let out = project_moving(&[col(1), col(2)], &[1, 2], None, row, ctx).unwrap();
             assert_eq!(out, vec![Value::Null, Value::text("keep")]);
             assert_eq!(out.capacity(), 2, "wide input storage is not retained");
             assert!(discarded.upgrade().is_none(), "unselected values dropped before returning");
@@ -3059,7 +3092,7 @@ mod projection_tests {
                 let row = vec![Value::text("zero"), Value::Null, Value::text("two")];
                 let moves = project_moves(&exprs).unwrap();
                 let want = eval_all(&exprs, &row, ctx);
-                let got = project_moving(&exprs, &moves, row, ctx);
+                let got = project_moving(&exprs, &moves, None, row, ctx);
                 match (got, want) {
                     (Ok(g), Ok(w)) => assert_eq!(g, w),
                     (Err(g), Err(w)) => assert_eq!((g.code, &g.message), (w.code, &w.message)),
@@ -3087,7 +3120,7 @@ mod projection_tests {
             let mut p = ProjectNode {
                 input: Box::new(Items([Item::Part(part), Item::Row(row, 2)].into())),
                 exprs: vec![col(0), col(2)], moves: Some(vec![0, 2].into_boxed_slice()),
-                computed: None, tried: true, topk: None, piped: true, passed: false, plain: None, whole: false, run: None,
+                computed: None, tried: true, topk: None, piped: true, passed: false, plain: None, whole: false, run: None, kernels: None,
             };
             match projected_item(&mut p, ctx).unwrap().unwrap() {
                 Item::Part(part) => {
@@ -3381,10 +3414,11 @@ impl Node for ProjectNode {
     }
 
     fn restart(&mut self, ctx: &ExecCtx) -> Result<()> {
-        let ProjectNode { input, exprs, computed, tried, topk, moves, piped, passed, plain, whole, run } = self;
+        let ProjectNode { input, exprs, computed, tried, topk, moves, piped, passed, plain, whole, run, kernels } = self;
         if let Some(p) = plain.take() {
             *exprs = p;
         }
+        *kernels = None;
         *whole = false;
         *run = None;
         *computed = None;
@@ -3399,6 +3433,9 @@ impl Node for ProjectNode {
     fn next(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
         if !self.tried {
             self.compute_below(ctx)?;
+            // (Of the expressions as they are evaluated from here: over the rows the input
+            // makes for them.)
+            self.kernels = arith_kernels(self.exprs.iter());
         }
         let r = match &mut self.run {
             None => self.input.next(ctx)?,
@@ -3433,9 +3470,16 @@ impl Node for ProjectNode {
             return Ok(Some(out));
         }
         if let Some(m) = &self.moves {
-            return project_moving(&self.exprs, m, r, ctx).map(Some);
+            return project_moving(&self.exprs, m, self.kernels.as_deref(), r, ctx).map(Some);
         }
-        Ok(Some(eval_all(&self.exprs, &r, ctx)?))
+        let Some(ks) = &self.kernels else {
+            return Ok(Some(eval_all(&self.exprs, &r, ctx)?));
+        };
+        let mut out = Vec::with_capacity(self.exprs.len());
+        for (e, k) in self.exprs.iter().zip(ks.iter()) {
+            out.push(eval_with(k.as_ref(), e, &r, ctx)?);
+        }
+        Ok(Some(out))
     }
 
     /// (Only when the projection is the input's columns as they are.)
