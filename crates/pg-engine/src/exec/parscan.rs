@@ -152,9 +152,10 @@ pub struct Decode {
     /// NULL in a row the filter passed where it was read (`Lazy::into_row_passed`), not
     /// decoded (a comment a LIKE reads, then a string made per row only to be dropped).
     pub late: Option<Arc<[bool]>>,
-    /// A bounded sort's wish over computed value `topk.col` (`Node::topk_below`): each
-    /// chunk's rows its own bounded heap discards are dropped (`Top`).
-    pub topk: Option<super::TopK>,
+    /// A bounded sort's wish over computed value `topk.t.col` (`Node::topk_below`): each
+    /// chunk's rows its own bounded heap discards are dropped (`Top`), once the sort's
+    /// heap is in use (`TopWish::heap`).
+    pub topk: Option<super::TopWish>,
     /// The rows come as stored (`TxnScan::raw`): the out-of-line values of the columns
     /// read come from here, read by each worker for the rows it keeps (`LazyBuf::reader`).
     pub toast: Option<Arc<crate::txn::toast::Source>>,
@@ -311,10 +312,13 @@ pub fn late_cols(need: Option<&[bool]>, above: Option<&[bool]>, types: &[crate::
 /// A chunk's bounded heap of a bounded sort's keys (`Decode::topk`). A row its heap
 /// discards, once the chunk has had more than twice the bound of the scan's rows, the
 /// sort's own heap would discard too: the chunk's rows before it are rows of the sort's input
-/// before it, so the sort's heap holds keys no greater than this one's then, and the sort
-/// uses its heap at all (more than twice the bound of rows). So it needn't be sent.
+/// before it, so the sort's heap holds keys no greater than this one's then. So it needn't
+/// be sent, once the sort uses its heap at all, which the sort says (`on`: it may still go
+/// to tape instead, its bound not fitting work_mem, or quicksort every row).
 struct Top {
     t: super::TopK,
+    /// `TopWish::heap` (None: a heap in use from the start, for tests).
+    on: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// The scan's rows (filtered) of the chunk so far.
     seen: usize,
     /// The bound's smallest keys so far, the greatest first.
@@ -349,6 +353,22 @@ impl Ord for TopKey {
 }
 
 impl Top {
+    /// Whether the sort above has its bounded heap in use (`on`: asked until it has, never
+    /// after).
+    #[inline]
+    fn heap_in_use(&mut self) -> bool {
+        match &self.on {
+            None => true,
+            Some(on) => {
+                let set = on.load(std::sync::atomic::Ordering::Relaxed);
+                if set {
+                    self.on = None;
+                }
+                set
+            }
+        }
+    }
+
     /// Whether the scan's row with key `key` can be dropped (else it is kept in the heap).
     fn drops(&mut self, key: &Value) -> bool {
         self.seen += 1;
@@ -359,6 +379,7 @@ impl Top {
                 std::cmp::Ordering::Equal => !self.t.keep_ties,
                 std::cmp::Ordering::Less => false,
             })
+            && self.heap_in_use()
         {
             return true;
         }
@@ -3246,13 +3267,13 @@ fn run_rows_in<'d, const C: bool>(
         let mut read = 0u32;
         let mut n = 0u32;
         let mut err = None;
-        let mut top = d.topk.map(|t| Top { t, seen: 0, heap: std::collections::BinaryHeap::new() });
+        let mut top = d.topk.as_ref().map(|w| Top { t: w.t, on: Some(w.heap.clone()), seen: 0, heap: std::collections::BinaryHeap::new() });
         let mut skipped = 0u32;
         // (A row's length before its computed values.)
         let base = d.missing.len() + usize::from(d.with_key);
         // Column-only projections can inspect the first key before making a row.
         let mut top_col = if d.ios.is_none() && d.need_raw.is_none() && d.raw.is_empty() && d.extra.iter().all(|k| matches!(k, K::Col(_))) {
-            d.topk.and_then(|t| match d.extra.get(t.col) {
+            d.topk.as_ref().and_then(|w| match d.extra.get(w.t.col) {
                 Some(K::Col(col)) => Some(*col),
                 _ => None,
             })
@@ -4269,7 +4290,7 @@ mod tests {
                             let mut sort = Bounded::new(bound);
                             let mut cmp = Cmp::new(&mut f);
                             for part in items.chunks(chunk) {
-                                let mut top = Top { t, seen: 0, heap: std::collections::BinaryHeap::new() };
+                                let mut top = Top { t, on: None, seen: 0, heap: std::collections::BinaryHeap::new() };
                                 for row in part {
                                     if top.drops(&row.0) {
                                         skipped += 1;

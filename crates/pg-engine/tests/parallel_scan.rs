@@ -1043,6 +1043,24 @@ fn parallel_scans_of_modelled_heaps_inner() {
     }
     assert!(serial[0].len() > 100 && serial[3].len() == 12, "{:?} {:?}", serial[0].len(), serial[3]);
     assert!(serial[9][0].starts_with("ERROR: different vector dimensions 4 and 3"), "{:?}", serial[9]);
+    // A bound that doesn't fit work_mem: the sort goes to tape, as PostgreSQL's, which takes
+    // every row, so the workers drop none for it (its rows of equal keys come in the
+    // merge's order, the serial run's).
+    s.query("SET work_mem = '64kB'").unwrap();
+    for q in [
+        "SELECT id, s FROM vt ORDER BY v <-> '[3,1,4,1]' LIMIT 600",
+        "SELECT id, g FROM vt ORDER BY v <=> '[1,1,0,2]' DESC LIMIT 300 OFFSET 2000",
+    ] {
+        s.query("SET max_parallel_workers_per_gather = 0").unwrap();
+        let want = out(&mut s, q);
+        assert!(want.len() >= 300 && !want[0].starts_with("ERROR"), "{q}: {:?}", want.first());
+        s.query("SET max_parallel_workers_per_gather = 2").unwrap();
+        let (started, skipped) = (pg_engine::exec::parscan::started(), pg_engine::exec::parscan::topk_skipped());
+        assert_eq!(out(&mut s, q), want, "{q}");
+        assert!(pg_engine::exec::parscan::started() > started, "workers ran: {q}");
+        assert_eq!(pg_engine::exec::parscan::topk_skipped(), skipped, "a sort on tape takes every row: {q}");
+    }
+    s.query("RESET work_mem").unwrap();
     // After an update the heap isn't in key order: serial scans, in the model's order.
     s.query("UPDATE vt SET g = g + 1 WHERE id % 1000 = 0").unwrap();
     let started = pg_engine::exec::parscan::started();

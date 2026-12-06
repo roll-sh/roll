@@ -225,6 +225,17 @@ pub fn tuplesort<T>(items: Vec<T>, bound: Option<usize>, cmp: &mut Cmp<T>) -> Ve
     }
 }
 
+/// What became of an item a bounded heap doesn't keep, for the sort's memory count.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Gone {
+    /// free_sort_tuple: an item make_bounded_heap or a later put discarded, or the heap's
+    /// top a later put replaced.
+    Freed,
+    /// The heap's top replaced while make_bounded_heap built the heap: tuplesort.c
+    /// overwrites it there without freeing it, so it stays counted to the sort's end.
+    Leaked,
+}
+
 /// A bounded tuplesort fed an item at a time (a LIMIT's sort reading its input), keeping
 /// only what may still be among the first `bound`: `finish` returns what `tuplesort` of
 /// all the items put returns.
@@ -248,6 +259,62 @@ impl<T> Bounded<T> {
     /// result is the same without them: a discarded item changes nothing.
     pub fn skip(&mut self, n: usize) {
         self.skipped += n;
+    }
+
+    /// An item put while the sort's caller follows tuplesort's TSS_INITIAL itself
+    /// (`workmem::SortMem::put_bounded`): kept as it came, until `heapify` or the end.
+    pub fn push_initial(&mut self, t: T) {
+        debug_assert!(!self.heap);
+        self.items.push(t);
+    }
+
+    /// The items put so far in their order, of a sort that made no heap (it goes to tape).
+    pub fn into_initial(self) -> Vec<T> {
+        debug_assert!(!self.heap);
+        self.items
+    }
+
+    /// Whether the bounded heap is in use.
+    pub fn is_heap(&self) -> bool {
+        self.heap
+    }
+
+    /// make_bounded_heap now, of the items put so far in their order (memory ran out with
+    /// more than the bound of them, or more than twice the bound came). `gone`: each item
+    /// it doesn't keep.
+    pub fn heapify(&mut self, cmp: &mut Cmp<T>, gone: &mut dyn FnMut(&T, Gone)) {
+        if self.heap {
+            return;
+        }
+        self.heap = true;
+        let items = std::mem::replace(&mut self.items, Vec::with_capacity(self.bound.min(1 << 20)));
+        for t in items {
+            if let Some(t) = self.feed_seen(t, cmp, &mut |old| gone(old, Gone::Leaked)) {
+                gone(&t, Gone::Freed);
+            }
+        }
+    }
+
+    /// `put` once the heap is in use, `gone` told of the top it replaces (freed). The
+    /// item itself comes back when discarded, as from `put`.
+    pub fn put_seen(&mut self, t: T, cmp: &mut Cmp<T>, gone: &mut dyn FnMut(&T, Gone)) -> Option<T> {
+        debug_assert!(self.heap);
+        self.feed_seen(t, cmp, &mut |old| gone(old, Gone::Freed))
+    }
+
+    /// `feed`, `replaced` shown the heap's top before `t` takes its place.
+    fn feed_seen(&mut self, t: T, cmp: &mut Cmp<T>, replaced: &mut dyn FnMut(&T)) -> Option<T> {
+        let heap = &mut self.items;
+        if heap.len() < self.bound {
+            heap_insert(heap, t, cmp);
+        } else if self.bound == 0 || -cmp.cmp(&t, &heap[0]) <= 0 {
+            return Some(t);
+        } else {
+            replaced(&heap[0]);
+            let n = heap.len();
+            heap_replace_top(heap, n, t, cmp);
+        }
+        None
     }
 
     /// tuplesort_puttuple. An item the bounded heap discards at once comes back (its
@@ -726,6 +793,76 @@ mod tests {
                 }
             }
             assert_eq!(s.finish(&mut c), want, "round {round}: bound {bound}, chunks of {chunk}");
+        }
+    }
+
+    /// A heap made early (`heapify`, as when memory runs out with more than the bound of
+    /// tuples) holds what the heap made at twice the bound holds: the first `bound` rows
+    /// come out the same, ties and all. Every item is kept, freed or leaked, once; the
+    /// leaked ones are the tops replaced while the heap is made (none for rising keys,
+    /// every item past the bound for falling ones).
+    #[test]
+    fn a_heap_made_early_keeps_the_same_rows() {
+        let mut x = 99991u64;
+        let mut next = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        for round in 0..300 {
+            let len = 1 + next(400) as usize;
+            let keys = 1 + next(if round % 2 == 0 { 5 } else { 1000 });
+            let items: Vec<(u64, usize)> = (0..len).map(|i| (next(keys), i)).collect();
+            let bound = 1 + next(30) as usize;
+            if len <= bound {
+                continue;
+            }
+            // (The heap is made once more than the bound came, at twice the bound and one
+            // at the latest.)
+            let at = (bound + 1 + next(bound as u64 + 1) as usize).min(len);
+            let mut f = |a: &(u64, usize), b: &(u64, usize)| Ok(a.0.cmp(&b.0));
+            let want = {
+                let mut s = Bounded::new(bound);
+                let mut c = Cmp::new(&mut f);
+                for &t in &items {
+                    s.put(t, &mut c);
+                }
+                s.heapify(&mut c, &mut |_, _| {});
+                s.finish(&mut c)
+            };
+            let mut s = Bounded::new(bound);
+            let mut c = Cmp::new(&mut f);
+            let (mut freed, mut leaked) = (Vec::new(), Vec::new());
+            for &t in &items[..at] {
+                s.push_initial(t);
+            }
+            assert!(!s.is_heap());
+            s.heapify(&mut c, &mut |t, g| if g == Gone::Leaked { leaked.push(t.1) } else { freed.push(t.1) });
+            assert!(s.is_heap() && leaked.len() + freed.len() == at - bound, "round {round}");
+            for &t in &items[at..] {
+                if let Some(t) = s.put_seen(t, &mut c, &mut |t, g| {
+                    assert_eq!(g, Gone::Freed);
+                    freed.push(t.1)
+                }) {
+                    freed.push(t.1);
+                }
+            }
+            let got = s.finish(&mut c);
+            assert_eq!(got, want, "round {round}: bound {bound}, heap made at {at} of {len}");
+            let mut all: Vec<usize> = got.iter().map(|t| t.1).chain(freed).chain(leaked).collect();
+            all.sort_unstable();
+            assert_eq!(all, (0..len).collect::<Vec<_>>(), "round {round}: every item once");
+        }
+        let mut f = |a: &i64, b: &i64| Ok(a.cmp(b));
+        for (falling, want) in [(false, 0), (true, 21)] {
+            let mut s = Bounded::new(20);
+            for i in 0..41i64 {
+                s.push_initial(if falling { -i } else { i });
+            }
+            let mut leaked = 0;
+            s.heapify(&mut Cmp::new(&mut f), &mut |_, g| leaked += usize::from(g == Gone::Leaked));
+            assert_eq!(leaked, want);
         }
     }
 

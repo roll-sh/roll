@@ -257,6 +257,26 @@ pub fn merge_order(allowed: i64) -> usize {
     (allowed / (2 * TAPE_BUFFER_OVERHEAD + MERGE_BUFFER_SIZE)).clamp(6, 500) as usize
 }
 
+/// Whether a bounded sort (`bound` rows wanted, `allowed` bytes of work_mem) of tuples of at
+/// most `max_len` bytes (t_len) is sure to make its bounded heap once more than twice its
+/// bound of rows came, whatever the rows: twice the bound and one of the largest tuples,
+/// with the tuple array doubled to hold them, take half of work_mem or less. Then every
+/// doubling of the array is granted (grow_memtuples doubles while the memory in use is no
+/// more than what is left) and memory never runs out before the heap is made, so the sort
+/// can't go to tape (`SortMem::put_bounded`).
+pub fn bounded_heap_sure(allowed: i64, bound: usize, max_len: i64) -> bool {
+    let Some(n) = bound.checked_mul(2).and_then(|n| n.checked_add(1)) else { return false };
+    let mut size = INITIAL_MEMTUPSIZE;
+    while size <= n {
+        let Some(s) = size.checked_mul(2) else { return false };
+        size = s;
+    }
+    (n as i64)
+        .checked_mul(aset_chunk(max_len))
+        .and_then(|t| t.checked_add((size as i64).checked_mul(SORT_TUPLE)?.checked_add(CHUNK_HDR + 8)?))
+        .is_some_and(|total| total <= allowed / 2)
+}
+
 /// tuplesort's memory accounting (USEMEM / LACKMEM, grow_memtuples) as tuples arrive:
 /// when the tuples so far must go to tape as a run.
 #[derive(Clone, Debug)]
@@ -336,6 +356,40 @@ impl SortMem {
         if self.count < self.memtupsize && self.avail >= 0 {
             return false;
         }
+        self.dump_run();
+        true
+    }
+
+    /// `put` of a bounded sort's tuple (tuplesort_set_bound(`bound`): a LIMIT above) while
+    /// every tuple so far is in memory (TSS_INITIAL). None: the sort makes its bounded heap
+    /// of the tuples so far, this one with them (make_bounded_heap: more than twice the
+    /// bound came, or more than the bound and memory ran out); nothing is asked of this
+    /// count after it. Else `put`'s answer: once it is true the tuples go to tape, where
+    /// the bound is not looked at again.
+    pub fn put_bounded(&mut self, tuplen: i64, bound: usize) -> Option<bool> {
+        self.avail -= tuplen;
+        self.tuple_mem += tuplen;
+        if self.tapes.is_none() && self.count + 1 >= self.memtupsize {
+            self.grow_memtuples();
+        }
+        self.count += 1;
+        if self.tapes.is_none() && (self.count > bound.saturating_mul(2) || (self.count > bound && self.avail < 0)) {
+            return None;
+        }
+        if self.count < self.memtupsize && self.avail >= 0 {
+            return Some(false);
+        }
+        self.dump_run();
+        Some(true)
+    }
+
+    /// The memtuples array's bytes as counted now.
+    pub fn array(&self) -> i64 {
+        array_space(self.memtupsize)
+    }
+
+    /// dumptuples (after inittapes at the first): the tuples counted since the last run go.
+    fn dump_run(&mut self) {
         if self.tapes.is_none() {
             // inittapes: the tapes' buffers, when they fit.
             let n = merge_order(self.allowed);
@@ -348,7 +402,6 @@ impl SortMem {
         self.avail += self.tuple_mem;
         self.tuple_mem = 0;
         self.count = 0;
-        true
     }
 
     /// grow_memtuples.
@@ -971,5 +1024,74 @@ impl HashAggMem {
         self.tvals.reset();
         self.tfree = [0; 11];
         self.ngroups = 0;
+    }
+}
+
+#[cfg(test)]
+mod sort_mem_tests {
+    use super::*;
+
+    /// A bounded sort's first tuples at work_mem = 64 kB, as PostgreSQL 18.6 takes them
+    /// (the golden a362_bounded_sort has its EXPLAIN ANALYZE lines). Tuples of two integers
+    /// (a 40-byte chunk): 1,024 fill the memory, so a bound under that makes the heap (by
+    /// the count at twice the bound and one, else as memory runs out) and a bound from
+    /// there goes to tape. Datums passed by value (nothing counted): the array doubles to
+    /// 2,048 slots, grows once more to 2,730 and is full, so the heap is made for bounds
+    /// up to 1,364 and the sort goes to tape from 1,365.
+    #[test]
+    fn a_bounded_sorts_first_tuples() {
+        let run = |chunk: i64, bound: usize| {
+            let mut m = SortMem::new(64 * 1024);
+            let mut n = 0;
+            loop {
+                n += 1;
+                match m.put_bounded(chunk, bound) {
+                    Some(false) => {}
+                    Some(true) => return (n, false, m.array()),
+                    None => return (n, true, m.array()),
+                }
+            }
+        };
+        assert_eq!(run(40, 400), (801, true, 24584));
+        assert_eq!(run(40, 511), (1023, true, 24584));
+        assert_eq!(run(40, 512), (1024, true, 24584));
+        assert_eq!(run(40, 1023), (1024, true, 24584));
+        assert_eq!(run(40, 1024).0, 1024);
+        assert!(!run(40, 1024).1 && !run(40, 2012).1);
+        assert_eq!(run(0, 1023), (2047, true, 49160));
+        assert_eq!(run(0, 1024), (2049, true, 65528));
+        assert_eq!(run(0, 1364), (2729, true, 65528));
+        assert_eq!(run(0, 1365), (2730, false, 65528));
+        // An unbounded sort's count is the same one until the heap or the tape.
+        let (mut a, mut b) = (SortMem::new(64 * 1024), SortMem::new(64 * 1024));
+        for _ in 0..5000 {
+            assert_eq!(Some(a.put(40)), b.put_bounded(40, usize::MAX));
+        }
+    }
+
+    /// `bounded_heap_sure`: where it holds, tuples of that size and smaller reach the heap
+    /// at twice the bound and one, never the tape.
+    #[test]
+    fn a_sure_heap_is_made() {
+        let mut sure = 0;
+        for allowed in [64 << 10, 256 << 10, 4 << 20, 64 << 20] {
+            for bound in [1usize, 7, 100, 511, 512, 1000, 5000, 40_000, 300_000] {
+                for len in [24i64, 32, 100, 700, 9000] {
+                    if !bounded_heap_sure(allowed, bound, len) {
+                        continue;
+                    }
+                    sure += 1;
+                    for chunk in [aset_chunk(len), aset_chunk(len / 2), 0] {
+                        let mut m = SortMem::new(allowed);
+                        for n in 1..=2 * bound + 1 {
+                            let put = m.put_bounded(chunk, bound);
+                            assert_eq!(put, if n == 2 * bound + 1 { None } else { Some(false) }, "{allowed} {bound} {len} at {n}");
+                        }
+                    }
+                }
+            }
+        }
+        assert!(sure > 40, "{sure}");
+        assert!(bounded_heap_sure(4 << 20, 10, 64) && !bounded_heap_sure(64 << 10, 1024, 24) && !bounded_heap_sure(4 << 20, usize::MAX, 24));
     }
 }

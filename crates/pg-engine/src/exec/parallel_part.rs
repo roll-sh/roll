@@ -156,7 +156,7 @@ impl Node for WorkerPart {
     }
 
     fn projection(&self) -> Option<&[Expr]> { self.inner.projection() }
-    fn topk_below(&mut self, t: super::TopK) -> bool { self.inner.topk_below(t) }
+    fn topk_below(&mut self, t: super::TopWish) -> bool { self.inner.topk_below(t) }
     fn take_skipped(&mut self) -> usize { self.inner.take_skipped() }
     fn restrict_keys(&mut self, col: usize, keys: &[u32], ctx: &ExecCtx) -> Result<()> { self.inner.restrict_keys(col, keys, ctx) }
     fn prefetch(&mut self, ctx: &ExecCtx) -> Result<()> { self.start(ctx)?; self.inner.prefetch(ctx) }

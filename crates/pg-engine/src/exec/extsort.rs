@@ -103,6 +103,10 @@ pub struct ExtSort {
     /// Rows were held narrowed: their tape bytes can't be counted again from them, so merge
     /// passes aren't followed block by block (`TapeSim`).
     narrowed: bool,
+    /// A bounded sort's (a LIMIT above the Sort: nodeSort's TUPLESORT_ALLOWBOUNDED). Its
+    /// tuples are aset.c chunks, counted with their headers and rounding, where an unbounded
+    /// sort's are a bump context's (`sizes`); gone to tape, it is a sort like any other.
+    bounded: bool,
 }
 
 /// What a sort's rows come out of.
@@ -188,6 +192,7 @@ impl ExtSort {
             tapes: None,
             random,
             narrowed: false,
+            bounded: false,
         }
     }
 
@@ -221,6 +226,45 @@ impl ExtSort {
         }
     }
 
+    /// This sort as a bounded one's (`bounded`), before its first row.
+    pub(super) fn bounded(mut self) -> ExtSort {
+        self.bounded = true;
+        self
+    }
+
+    /// Whether the key at `i` is appended to the rows (not a column of them).
+    pub(super) fn is_appended(&self, i: usize) -> bool {
+        self.cols[i] >= self.width
+    }
+
+    /// What a bounded sort counts of the tuple `row` (with its appended keys, `extend`) when
+    /// it comes, and gives back when it frees it (free_sort_tuple): its aset.c chunk both
+    /// times; for a sort of one column's datums nothing when it comes (tuplesort_putdatum
+    /// counts none), and its copy's chunk when freed if it is passed by reference (so such
+    /// a sort's count goes down with every tuple it discards).
+    pub(super) fn bounded_sizes(&self, row: &[Value], ctx: &ExecCtx) -> (i64, i64) {
+        match self.datum {
+            None => {
+                let m = self.sizes(row, ctx).0;
+                (m, m)
+            }
+            Some(c) => {
+                let (v, ty) = (&row[c], &self.types[c]);
+                let l = crate::catalog::relsize::typlen(ty);
+                if v.is_null() || (l > 0 && l <= 8) {
+                    return (0, 0);
+                }
+                let text = |v: &Value, t: &DataType| crate::types::text::format_value(v, t, ctx.fmt());
+                (0, workmem::aset_chunk(crate::catalog::relsize::datum_width(v, ty, &text) as i64))
+            }
+        }
+    }
+
+    /// PostgreSQL's sort is of one column's datums (`datum`).
+    pub(super) fn is_datum(&self) -> bool {
+        self.datum.is_some()
+    }
+
     /// An input row (of the input's columns), narrowed by `narrow` to be held.
     pub(super) fn put(&mut self, mut row: Row, narrow: Option<&super::nodes::Narrow>, ctx: &ExecCtx) -> Result<()> {
         // (Room for exactly the keys: a push past a full row's capacity would double it.)
@@ -233,6 +277,32 @@ impl ExtSort {
                 row.push(v);
             }
         }
+        self.put_sized(row, narrow, ctx)
+    }
+
+    /// The keys that aren't columns of `row` evaluated and put after its columns, as `put`
+    /// puts them (a bounded sort sizes its tuples before it knows where they go).
+    pub(super) fn extend(&self, row: &mut Row, ctx: &ExecCtx) -> Result<()> {
+        if self.appended > 0 {
+            row.reserve_exact(self.appended);
+        }
+        for (k, &c) in self.given.iter().zip(&self.cols) {
+            if c >= self.width {
+                let v = eval(&k.expr, row, ctx)?;
+                row.push(v);
+            }
+        }
+        Ok(())
+    }
+
+    /// `put` of a row that has its appended keys (`extend`).
+    pub(super) fn put_extended(&mut self, row: Row, narrow: Option<&super::nodes::Narrow>, ctx: &ExecCtx) -> Result<()> {
+        self.put_sized(row, narrow, ctx)
+    }
+
+    /// (`put`'s and `put_extended`'s: the row with its keys counted and held.)
+    #[inline(always)]
+    fn put_sized(&mut self, mut row: Row, narrow: Option<&super::nodes::Narrow>, ctx: &ExecCtx) -> Result<()> {
         let (tuplen, tape) = self.sizes(&row, ctx);
         if let Some(n) = narrow {
             self.narrowed = true;
@@ -274,7 +344,8 @@ impl ExtSort {
             Some(order) => workmem::minimal_tuple_len_order(row, &self.types, order, ctx),
             None => workmem::minimal_tuple_len_of(row, &self.types, self.mask.as_deref(), ctx),
         };
-        (workmem::maxalign(len), len - workmem::MINIMAL_TUPLE_DATA_OFFSET + 4 + trail)
+        let mem = if self.bounded { workmem::aset_chunk(len) } else { workmem::maxalign(len) };
+        (mem, len - workmem::MINIMAL_TUPLE_DATA_OFFSET + 4 + trail)
     }
 
     /// dumptuples: the rows so far sorted and written as the next run.
@@ -736,47 +807,6 @@ impl Merge {
         (old.0, old.2)
     }
 }
-
-/// tuplesort_get_stats of a bounded sort (a LIMIT above) that read `n` rows and kept `kept`
-/// (the first `bound`): the bounded heap once more than twice the bound came, else a
-/// quicksort of all of them; its tuples counted by their aset.c chunks.
-pub fn bounded_stats(
-    kept: &[Row],
-    n: usize,
-    bound: usize,
-    keys: &[SortKey],
-    types: &[DataType],
-    ctx: &ExecCtx,
-) -> (SortMethod, u64) {
-    let held = n.min(2 * bound + 1);
-    let mut size = 1024usize;
-    for c in 0..held {
-        if c + 1 >= size {
-            size *= 2;
-        }
-    }
-    // (A text first key: its value copied per tuple as well, as measured on PostgreSQL 18.6.)
-    let text_key = keys.first().is_some_and(|k| {
-        matches!(k.expr.ty(), DataType::Text | DataType::Varchar(_) | DataType::Bpchar(_))
-    });
-    let per = |r: &Row| -> i64 {
-        let mut b = workmem::aset_chunk(workmem::minimal_tuple_len(r, types, ctx));
-        if text_key && let Ok(Value::Text(s)) = eval(&keys[0].expr, r, ctx) {
-            b += workmem::maxalign(s.len() as i64 + 4) + 8;
-        }
-        b
-    };
-    let sum: i64 = kept.iter().map(per).sum();
-    let array = workmem::aset_chunk(size as i64 * 24);
-    let (method, tuples) = if n > 2 * bound {
-        (SortMethod::TopN, sum)
-    } else {
-        let avg = if kept.is_empty() { 0 } else { sum / kept.len() as i64 };
-        (SortMethod::Quicksort, avg * n as i64)
-    };
-    (method, ((array + tuples) as u64).div_ceil(1024))
-}
-
 
 /// A run's rows packed as they come in (`spill::put_row`, one buffer) and their keys' values
 /// beside them: the run is sorted by the keys and written in its order without reaching rows
