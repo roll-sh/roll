@@ -3551,7 +3551,10 @@ service's: "Notes on every preview", below).
     `flow:<name>.<n>`: the run loads the flow's page and replays its steps up to that checkpoint,
     then takes the picture and its checks as it does a state's. They're screenshotted, checked,
     compared with main's same checkpoint, grouped, reviewed and accepted as every other page, so a
-    required `visual_review` holds the change on them. A checkpoint is a page of the run's 10, and
+    required `visual_review` holds the change on them. A flow made, or its steps changed, is
+    replayed by the project's main preview at once, at the head it serves (its screenshots taken
+    again: it keeps which flows it last replayed), so a change has main's checkpoint to be
+    compared with; the changes' previews replay it at their next push. A checkpoint is a page of the run's 10, and
     the ones past it are said as pages are (`skipped`).
   - **Bounds.** 5 flows a project, 30 steps a flow, 3 checkpoints. A replay waits for each step's
     element up to 5 s (the page may still be loading what the click asked for) and has 20 s for

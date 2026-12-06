@@ -1143,7 +1143,7 @@ impl Engine {
         // 6. A screenshot of the first service, once per head (best effort; it wakes the service):
         // taken after the pass, never in a converge slot. A default branch's again at its head
         // for the stories the open changes took and it hasn't.
-        if ready && s.github.screenshot && (self.store.screenshot_head(&r.id)?.as_deref() != Some(r.build()) || self.stories_due(r).await) {
+        if ready && s.github.screenshot && (self.store.screenshot_head(&r.id)?.as_deref() != Some(r.build()) || self.stories_due(r).await || self.flows_due(r)) {
             self.shots_wanted.lock().insert(r.id.clone());
         }
         Ok(())

@@ -69,10 +69,14 @@ impl Engine {
 
     /// A flow made or changed: the project's main previews (its baselines) replay the flows again
     /// at their heads, so its changes' checkpoints have main's to be compared with. The changes'
-    /// own previews replay them at their next push.
+    /// own previews replay them at their next push. Each is asked of its holder: converged now,
+    /// which asks for its screenshot ([`Engine::flows_due`]).
     fn flows_changed(&self, project: &str) {
-        let rows = self.store.rows(Some(project)).unwrap_or_default();
-        self.shots_wanted.lock().extend(rows.into_iter().filter(|r| r.change_id.is_none()).map(|r| r.id));
+        for r in self.store.rows(Some(project)).unwrap_or_default().into_iter().filter(|r| r.change_id.is_none()) {
+            if let Err(e) = self.store.update(&r.id, |row| row.next_at = 0) {
+                warn!(preview = %r.id, error = %e, "previews: asking main's preview to replay its project's flows");
+            }
+        }
         self.kick();
     }
 
