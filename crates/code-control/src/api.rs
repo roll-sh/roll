@@ -138,6 +138,8 @@ pub fn router(code: Arc<Code>) -> Router {
         .route(&repo("/work/{number}"), get(work_by_number))
         .route(&repo("/events"), get(events))
         .route(&repo("/queue"), get(queue))
+        .route(&repo("/ci"), get(ci))
+        .route(&repo("/ci/suggest"), post(ci_suggest))
         .route(&repo("/queue/pause"), post(pause_queue))
         .route(&repo("/queue/resume"), post(resume_queue))
         .route(&repo("/ci/reset"), post(reset_ci))
@@ -973,6 +975,25 @@ async fn queue(State(code): S, caller: Caller, Path((owner, repo)): Path<(String
     let r = code.readable(&caller, &owner, &repo)?;
     code.settings(&r).await;
     Ok(Json(code.queue_view(&r)?))
+}
+
+/// roll CI's decisions in a repo: what they saved, each check's history, the rules in force.
+async fn ci(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>) -> Result<Json<Value>> {
+    let r = code.readable(&caller, &owner, &repo)?;
+    let settings = code.settings(&r).await;
+    let mut view = code.ci_view(&r, &settings)?;
+    let unmatched = code.ci_unmatched(&r, &settings).await?;
+    if let Some(p) = view["problems"].as_array_mut() {
+        p.extend(unmatched.into_iter().map(Value::String));
+    }
+    Ok(Json(view))
+}
+
+/// `paths` rules a model suggests for the default branch's checks, as a `roll.toml` to open as a
+/// change: writers only (it spends the owner's model budget); nothing is applied.
+async fn ci_suggest(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>) -> Result<Json<Value>> {
+    let r = code.writable(&caller, &owner, &repo)?;
+    Ok(Json(code.ci_suggest(&r).await?))
 }
 
 async fn pause_queue(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>) -> Result<Json<Value>> {
