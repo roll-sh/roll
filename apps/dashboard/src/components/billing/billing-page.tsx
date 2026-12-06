@@ -14,6 +14,7 @@ import { btn, Connecting, EmptyPanel, ErrorNote, LoadError } from "../ui";
 import { Card, SpendBreakdown, SpendCap, ThisMonth } from "./billing-month";
 import { Statements } from "./billing-statements";
 import { ComparePlans } from "./compare-plans";
+import { useFollowScope } from "@/lib/org-scope";
 
 /** How many past months the statements list reads. */
 const PAST_MONTHS = 12;
@@ -56,6 +57,8 @@ export function BillingPage({ owner }: { owner: BillingOwner }) {
     if (owner === "me" && session.status !== "signed_in") return;
     void load();
   }, [load, owner, session.status]);
+  // Whose billing this is is the context: the sidebar's spend card and Home follow it here.
+  useFollowScope(state.status !== "ready" ? null : owner === "me" ? "me" : (state.org?.id ?? null));
 
   // Back from Checkout (`?checkout=done`, docs/billing.md): read after mount, so the server's page
   // and the first render agree, and taken out of the address so a reload doesn't say it again.
