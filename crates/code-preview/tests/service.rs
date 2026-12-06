@@ -1310,7 +1310,7 @@ impl Runner for PrintsFirst {
 }
 
 /// Output before the values (a runner's bug) can't be masked: none of it, nor what follows, is
-/// stored, and the log says it's incomplete.
+/// stored, and the log says it's incomplete, and why, in its one line.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn output_before_the_values_is_never_stored() {
     let a = app(false, TOML).await;
@@ -1321,5 +1321,7 @@ async fn output_before_the_values_is_never_stored() {
     let (_, log) = api(&a.code, "GET", &format!("/v1/code/repos/acme/web/ci/runs/{n}/log")).await;
     assert!(!log["text"].as_str().unwrap().contains("misused-secret"), "{log}");
     assert_eq!(run["summary"], "ok, said ***", "{run}");
-    assert_eq!((run["log"]["incomplete"].as_bool(), a.code.stored_log_bytes(&a.repo.id, n).await), (Some(true), 0), "{run}");
+    let said = code_control::ci::logs::short_marker(run["log"]["short_why"].as_str().unwrap());
+    assert_eq!((run["log"]["incomplete"].as_bool(), log["text"].as_str()), (Some(true), Some(said.as_str())), "{run}");
+    assert_eq!(a.code.stored_log_bytes(&a.repo.id, n).await, said.len() as u64);
 }

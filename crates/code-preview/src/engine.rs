@@ -22,6 +22,8 @@ use tokio::net::UnixStream;
 
 /// Bytes read from one ordinary answer.
 const ANSWER_MAX: usize = 8 << 20;
+/// The most of a job's output that goes on as one piece ([`Engine::logs`]).
+const LOG_PIECE: usize = 256 << 10;
 /// How long a call that should be quick may take.
 const QUICK: Duration = Duration::from_secs(60);
 
@@ -217,21 +219,52 @@ impl Engine {
         let (tx, rx) = tokio::sync::mpsc::channel(64);
         let mut body = res.into_body();
         tokio::spawn(async move {
+            use futures::FutureExt;
             let mut demux = Demux::default();
-            while let Some(frame) = body.frame().await {
-                let data = match frame {
-                    Ok(f) => match f.into_data() {
-                        Ok(d) => d,
-                        Err(_) => continue,
-                    },
-                    Err(e) => {
-                        let _ = tx.send(Err(refused(0, format!("its log stream broke: {e}")))).await;
-                        return;
+            let mut next = body.frame().await;
+            loop {
+                // Docker writes a line at a time, often a chunk each: what has already come goes
+                // on as one piece (up to `LOG_PIECE`), not a send, a lock and a write per line.
+                let mut piece = Vec::new();
+                let mut ended = false;
+                loop {
+                    match next {
+                        None => {
+                            ended = true;
+                            break;
+                        }
+                        Some(Err(e)) => {
+                            if !piece.is_empty() {
+                                let _ = tx.send(Ok(piece.into())).await;
+                            }
+                            let _ = tx.send(Err(refused(0, format!("its log stream broke: {e}")))).await;
+                            return;
+                        }
+                        Some(Ok(f)) => {
+                            if let Ok(d) = f.into_data() {
+                                demux.push_into(&d, &mut piece);
+                            }
+                        }
                     }
-                };
-                let chunk = demux.push(&data);
-                if !chunk.is_empty() && tx.send(Ok(chunk)).await.is_err() {
+                    if piece.len() >= LOG_PIECE {
+                        next = body.frame().await;
+                        break;
+                    }
+                    match body.frame().now_or_never() {
+                        Some(f) => next = f,
+                        None => {
+                            if !piece.is_empty() && tx.send(Ok(std::mem::take(&mut piece).into())).await.is_err() {
+                                return;
+                            }
+                            next = body.frame().await;
+                        }
+                    }
+                }
+                if !piece.is_empty() && tx.send(Ok(piece.into())).await.is_err() {
                     return;
+                }
+                if ended {
+                    break;
                 }
             }
             if !demux.buf.is_empty() {
@@ -446,8 +479,13 @@ impl Demux {
     /// bounds how fast a job's output is read.
     fn push(&mut self, data: &[u8]) -> Bytes {
         let mut out = Vec::with_capacity(data.len());
-        self.frames(data, |_, payload| out.extend_from_slice(payload));
+        self.push_into(data, &mut out);
         out.into()
+    }
+
+    /// [`Demux::push`] onto the end of `out`.
+    fn push_into(&mut self, data: &[u8], out: &mut Vec<u8>) {
+        self.frames(data, |_, payload| out.extend_from_slice(payload));
     }
 
     fn push_tagged(&mut self, data: &[u8]) -> Vec<(u8, Bytes)> {
