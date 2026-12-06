@@ -2,13 +2,17 @@ import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Command, Machine, Reply } from "@/lib/agents-api";
-import type { GithubRepoChoice } from "@/lib/code-api";
+import type { GithubRepoChoice, HostConnection } from "@/lib/code-api";
+import type { RepoPick } from "@/lib/project-repos";
 import { openProjectDialog, resetProjectDialogs } from "@/lib/agents-project-dialogs";
 import { resetAgentsSurface } from "@/lib/agents-surface";
 import { ProjectDialogs } from "./project-actions";
 import { repoNameProblem } from "./project-new";
 import { mirrored, project } from "@/test/agents";
 import { agentsHarness, fakeServices, renderAgents, type AgentsHarness } from "@/test/agents-render";
+import { api, resetApi } from "@/test/api";
+
+vi.mock("@/lib/code-api", async (orig) => ({ ...(await orig<typeof import("@/lib/code-api")>()), ...(await import("@/test/api")).apiModule }));
 
 const repos = [
   { owner: "acme", name: "roll", full_name: "acme/roll", description: "keep the code rolling", visibility: "public" as const, updated_at: 2 },
@@ -135,6 +139,25 @@ describe("adding a project (one dialog)", () => {
     expect(await within(sheet()).findByRole("status")).toHaveTextContent("acme/blog");
     expect(imported).toHaveBeenCalledWith("acme", expect.objectContaining({ full_name: "ada/blog", installation_id: 7 }), expect.any(Function));
     expect(h.command).toHaveBeenCalledWith("mch_1", expect.any(String), { type: "project.add", path: "", clone: { owner: "acme", repo: "blog" } });
+  });
+
+  it("imports a repository from another of the owner's hosts through the dashboard's own picker, then clones it", async () => {
+    resetApi();
+    const forgejo: HostConnection = {
+      id: "hc_9", kind: "gitea", base_url: "https://git.example.com", scheme: null, username: null, workspace: null, label: null,
+      created_by: "acme", created_at: 0, account: "ada", account_note: null, product: "forgejo", repos: [],
+    };
+    api.hosts.mockResolvedValue({ hosts: [{ kind: "gitea", name: "Gitea", available: true, connect: "token", default_base_url: null, needs_base_url: true, needs_workspace: false, features: { issues: true, changes: true, hooks: true, statuses: true, listing: true } }] });
+    api.hostConnections.mockResolvedValue({ connections: [forgejo] });
+    api.hostRepos.mockResolvedValue({ repos: [{ path: "ada/site", id: "7", description: null, private: true, archived: false, default_branch: "main", web_url: "https://git.example.com/ada/site", can_push: true, connected_repo: null }], next: null });
+    const make = vi.fn(async (owner: string, p: RepoPick) => ({ owner, name: "site", full_name: `${owner}/site`, description: null, visibility: "private" as const, updated_at: 3, pick: p }));
+    const { h } = dialog({ reply: () => ({ type: "created", id: "prj_site" }), services: { repos: vi.fn(async () => repos), hosts: { make } } });
+    await userEvent.click(within(within(sheet()).getByRole("list", { name: "Repos" })).getByRole("button", { name: /^Another host/ }));
+    await userEvent.click(await within(sheet()).findByRole("button", { name: /^Forgejo/ }));
+    await userEvent.click(await within(sheet()).findByRole("button", { name: /ada\/site/ }));
+    expect(await within(sheet()).findByRole("status")).toHaveTextContent("acme/site");
+    expect(make).toHaveBeenCalledWith("acme", expect.objectContaining({ type: "host", owner: "acme", connection: forgejo, repo: expect.objectContaining({ path: "ada/site" }) }), expect.any(Function));
+    expect(h.command).toHaveBeenCalledWith("mch_1", expect.any(String), { type: "project.add", path: "", clone: { owner: "acme", repo: "site" } });
   });
 
   it("repo names: what the server takes", () => {

@@ -176,7 +176,7 @@ function Form({ onDone }: { onDone: () => void }) {
                   taken={new Set(picks.map(pickKey))}
                   autoFocus
                   className="h-[232px] bg-canvas"
-                  flowClassName="max-h-[min(540px,64vh)] bg-canvas"
+                  flowClassName="max-h-[min(540px,64vh,calc(100dvh-20rem))] bg-canvas"
                   onPick={(p) => {
                     setPicks((l) => (l.some((x) => pickKey(x) === pickKey(p)) ? l : [...l, p]));
                     setPicking(false);
@@ -231,7 +231,8 @@ function Form({ onDone }: { onDone: () => void }) {
 
       {error && <p className="rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-[12px] text-danger">{error}</p>}
 
-      <div className="flex justify-end gap-2 border-t border-line pt-3">
+      {/* Kept at the sheet's foot while its body scrolls: a tall list never buries them (a phone). */}
+      <div className="sticky -bottom-5 z-10 -mx-5 -mb-5 flex justify-end gap-2 rounded-b-2xl border-t border-line bg-sheet px-5 py-3">
         <button type="button" onClick={onDone} className="h-8 rounded-lg px-3 text-[12.5px] text-muted hover:bg-fg/[0.05] hover:text-fg">
           Cancel
         </button>
