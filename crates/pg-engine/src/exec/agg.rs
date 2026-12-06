@@ -3545,6 +3545,10 @@ impl AggNode {
                     input = super::nodes::whole_scan(self.plan.as_deref(), input, ctx);
                 }
                 input.read_whole(ctx);
+                // (And in the input's order, row by row: a sequential scan's from its chunks.
+                // At the table's width: made of the columns read alone and widened again here,
+                // the 100,000-group query below took 2.61 G against 2.54 G.)
+                super::nodes::read_in_chunks(&mut input, ctx)?;
             }
             // (A batch of spilled rows being aggregated.)
             let mut batch: Option<super::hashspill::Batch> = None;

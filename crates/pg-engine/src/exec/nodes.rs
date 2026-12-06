@@ -622,6 +622,8 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
                 piped: false,
                 passed: false,
                 plain: None,
+                whole: false,
+                run: None,
             })
         }
         Plan::ProjectSet { input, exprs, srfs } => Box::new(ProjectSetNode {
@@ -2804,6 +2806,21 @@ struct ProjectNode {
     /// Its plan's expressions, when the input makes its rows of the columns they read alone
     /// (`Node::project_columns`) and `exprs` are those over such rows (`compute_below`).
     plain: Option<Vec<Expr>>,
+    /// Every row is read (`Node::whole_in_order`): a sequential scan below is asked for its
+    /// rows made of the columns read, from its chunks (`compute_below`).
+    whole: bool,
+    /// The scan's rows a batch at a call (`Node::next_run`) once it reads its chunks so, in
+    /// reverse: taken from the end.
+    run: Option<Vec<Row>>,
+}
+
+/// Before `input`'s first row, for a reader of all its rows in their order (a sort, an
+/// aggregation that reads its input whole): a sequential scan reads its chunks on this
+/// thread (`Computed::whole`), and a projection over one asks it for the columns it reads.
+pub(super) fn read_in_chunks(input: &mut BoxNode, ctx: &ExecCtx) -> Result<()> {
+    input.whole_in_order(ctx);
+    input.compute_in_workers(super::Computed { whole: true, ..Default::default() }, ctx)?;
+    Ok(())
 }
 
 const NOT_MOVED: u32 = u32::MAX;
@@ -3063,7 +3080,7 @@ mod projection_tests {
             let mut p = ProjectNode {
                 input: Box::new(Items([Item::Part(part), Item::Row(row, 2)].into())),
                 exprs: vec![col(0), col(2)], moves: Some(vec![0, 2].into_boxed_slice()),
-                computed: None, tried: true, topk: None, piped: true, passed: false, plain: None,
+                computed: None, tried: true, topk: None, piped: true, passed: false, plain: None, whole: false, run: None,
             };
             match projected_item(&mut p, ctx).unwrap().unwrap() {
                 Item::Part(part) => {
@@ -3126,11 +3143,36 @@ impl ProjectNode {
             let mapped = self.exprs.iter().map(|e| n.expr(e)).collect::<Option<Vec<_>>>();
             // (Not when they read every column up to their last: nothing before it to leave out.)
             if n.cols.len() < need.len()
-                && let Some(mapped) = mapped
+                && let Some(mapped) = &mapped
                 && self.input.project_columns(&n.cols, ctx)
             {
-                self.plain = Some(std::mem::replace(&mut self.exprs, mapped));
+                self.plain = Some(std::mem::replace(&mut self.exprs, mapped.clone()));
                 self.moves = project_moves(&self.exprs);
+            } else if self.whole
+                && !n.cols.is_empty()
+                && let Some(mapped) = mapped
+                // (Not when the scan's workers may compute one of them, below.)
+                && !self.exprs.iter().any(|e| matches!(super::kernel::compile(e), Some(super::kernel::K::Dist(..))))
+            {
+                // (Every row read: a sequential scan's chunks read on this thread, each row
+                // made of those columns where the scan can (it says so by the rows' length).
+                // As projected already where the expressions are those columns in their order.)
+                let c = super::Computed { proj: Some(n.cols.clone()), whole: true, ..Default::default() };
+                match self.input.compute_in_workers(c, ctx)? {
+                    // (That many columns: those, or every column of the table when they are.)
+                    Some(w) if w == n.cols.len() => {
+                        self.passed = mapped.len() == w && mapped.iter().enumerate().all(|(i, e)| matches!(e, Expr::Col(c, _) if *c == i));
+                        self.plain = Some(std::mem::replace(&mut self.exprs, mapped));
+                        self.moves = if self.passed { None } else { project_moves(&self.exprs) };
+                        self.run = Some(Vec::new());
+                        return Ok(());
+                    }
+                    Some(_) => {
+                        self.run = Some(Vec::new());
+                        return Ok(());
+                    }
+                    None => {}
+                }
             }
         }
         // Large bounds build worker heaps without discarding rows. Their shallow slots
@@ -3176,7 +3218,7 @@ impl ProjectNode {
             .collect();
         // (The sort's key among the computed values.)
         let topk = self.topk.and_then(|t| Some(super::TopK { col: (*places.get(t.col)?)?, ..t }));
-        if let Some(base) = self.input.compute_in_workers(super::Computed { extra: kernels, drop, raw, topk, any_order: false, proj: None }, ctx)? {
+        if let Some(base) = self.input.compute_in_workers(super::Computed { extra: kernels, drop, raw, topk, any_order: false, proj: None, whole: false }, ctx)? {
             self.computed = Some((base, places));
         }
         Ok(())
@@ -3255,14 +3297,15 @@ impl Node for ProjectNode {
     /// (What the first row decided stays: the input rescanned is the same node, making the
     /// same columns; not when a parallel scan below computes its expressions.)
     fn rescan(&mut self, ctx: &ExecCtx) -> Result<bool> {
-        if self.computed.is_some() || self.piped {
+        // (Nor when the scan's chunks are read for it, `run`.)
+        if self.computed.is_some() || self.piped || self.run.is_some() {
             return Ok(false);
         }
         self.input.rescan(ctx)
     }
 
     fn can_rescan(&self) -> bool {
-        self.computed.is_none() && !self.piped && self.input.can_rescan()
+        self.computed.is_none() && !self.piped && self.run.is_none() && self.input.can_rescan()
     }
 
     /// (Its expressions are its plan's, merged as `merge_moves` merges them again; what the
@@ -3331,10 +3374,12 @@ impl Node for ProjectNode {
     }
 
     fn restart(&mut self, ctx: &ExecCtx) -> Result<()> {
-        let ProjectNode { input, exprs, computed, tried, topk, moves, piped, passed, plain } = self;
+        let ProjectNode { input, exprs, computed, tried, topk, moves, piped, passed, plain, whole, run } = self;
         if let Some(p) = plain.take() {
             *exprs = p;
         }
+        *whole = false;
+        *run = None;
         *computed = None;
         *passed = false;
         *tried = false;
@@ -3348,7 +3393,18 @@ impl Node for ProjectNode {
         if !self.tried {
             self.compute_below(ctx)?;
         }
-        let Some(mut r) = self.input.next(ctx)? else {
+        let r = match &mut self.run {
+            None => self.input.next(ctx)?,
+            Some(run) => match run.pop() {
+                Some(r) => Some(r),
+                None => {
+                    self.input.next_run(run, ctx)?;
+                    run.reverse();
+                    run.pop()
+                }
+            },
+        };
+        let Some(mut r) = r else {
             return Ok(None);
         };
         if self.passed {
@@ -3402,7 +3458,8 @@ impl Node for ProjectNode {
         if !self.tried {
             self.compute_below(ctx)?;
         }
-        if !self.passed {
+        // (Not a sort's rows, `whole`: read by `next`.)
+        if !self.passed || self.whole {
             return Ok(None);
         }
         self.input.each_picked(f, ctx)
@@ -3428,6 +3485,10 @@ impl Node for ProjectNode {
     /// (A projection reads a row of its input for each of its own.)
     fn read_whole(&mut self, ctx: &ExecCtx) {
         self.input.read_whole(ctx);
+    }
+
+    fn whole_in_order(&mut self, _ctx: &ExecCtx) {
+        self.whole = !self.tried;
     }
 
     fn next_item(&mut self, ctx: &ExecCtx) -> Result<Option<super::pipe::Item>> {
@@ -4304,6 +4365,20 @@ fn sort_counted(
             .collect()
     });
     let held = held.filter(|_| held_keys.is_some());
+    // Every row is read, in order: a sequential scan's from its chunks (`read_in_chunks`),
+    // made of the held columns alone where those are in the table's order (`picked`: the
+    // scan says so by the rows' length).
+    let mut picked = false;
+    match &held {
+        Some(cols) if !cols.is_empty() && cols.len() < width && cols.windows(2).all(|w| w[0] < w[1]) => {
+            let c = super::Computed { proj: Some(cols.iter().map(|&c| c as u32).collect()), whole: true, ..Default::default() };
+            match input.compute_in_workers(c, ctx)? {
+                Some(w) => picked = w == cols.len(),
+                None => read_in_chunks(&mut input, ctx)?,
+            }
+        }
+        _ => read_in_chunks(&mut input, ctx)?,
+    }
     let mut sort: Option<super::extsort::ExtSort> = None;
     let mut fits = false;
     while let Some(mut r) = input.next(ctx)? {
@@ -4312,7 +4387,7 @@ fn sort_counted(
             Some(s) => s,
             None => {
                 // (Rows of another width than the plan's types: held whole.)
-                fits = held.is_some() && r.len() == width;
+                fits = held.is_some() && (picked || r.len() == width);
                 sort.insert(match (fits, &held, &held_keys) {
                     (true, Some(cols), Some(k)) => {
                         let t = cols.iter().map(|&c| types[c].clone()).collect();
@@ -4322,7 +4397,7 @@ fn sort_counted(
                 })
             }
         };
-        if fits && let Some(cols) = &held {
+        if fits && !picked && let Some(cols) = &held {
             r = cols.iter().map(|&c| std::mem::replace(&mut r[c], Value::Null)).collect();
         }
         s.put(r, None, ctx)?;
@@ -4539,6 +4614,7 @@ impl Node for SortNode {
                         // disk merged as they're read; the rows held narrowed to the columns
                         // read (`Narrow`), decided at the first.
                         let mut sort: Option<super::extsort::ExtSort> = None;
+                        read_in_chunks(&mut input, ctx)?;
                         while let Some(r) = input.next(ctx)? {
                             ctx.check()?;
                             let s = match &mut sort {

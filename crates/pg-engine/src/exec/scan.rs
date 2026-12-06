@@ -5867,7 +5867,19 @@ impl ScanNode {
         // 2,545 -> 1,654 instructions a row). The plan stays serial; parts of exact
         // aggregates combine to what the serial path gives.
         let serial = workers == 0;
-        if serial && (spec.is_none() || !stages.is_empty() || !super::parscan::serial_inline()) {
+        // A reader of every row asking for nothing but the rows (`Computed::whole`: a sort's
+        // input, an aggregation's), no filter on them: the chunks read on this thread too,
+        // with workers on or off, their rows in the serial scan's order. (The serial path
+        // costs more a row: `SELECT a FROM t ORDER BY a` over 1M rows of four columns, 1,760
+        // instructions a row read and projected.)
+        let rows_only = computed.whole
+            && spec.is_none()
+            && stages.is_empty()
+            && computed.extra.is_empty()
+            && computed.topk.is_none()
+            && p.filter.is_none()
+            && super::parscan::serial_inline();
+        if serial && ((spec.is_none() && !rows_only) || !stages.is_empty() || !super::parscan::serial_inline()) {
             return Ok(None);
         }
         // (Decided as `next_raw` decides it.)
@@ -5885,7 +5897,7 @@ impl ScanNode {
         // (A filter whose first condition reads initplans: compiled with their values once
         // the scan has a row, `initplans_put_in`.)
         let initplans = filter.is_none() && p.filter.as_ref().is_some_and(|f| initplans_first(f, ctx));
-        if filter.is_none() && !initplans && spec.is_none() && stages.is_empty() && computed.extra.is_empty() && computed.topk.is_none() {
+        if filter.is_none() && !initplans && spec.is_none() && stages.is_empty() && computed.extra.is_empty() && computed.topk.is_none() && !rows_only {
             return Ok(None);
         }
         // A modelled heap whose rows aren't all stored in heap order (some went into an
@@ -5911,8 +5923,9 @@ impl ScanNode {
             // float sum) reads them in heap order, on the serial path, as PostgreSQL's
             // serial scan gives them. Workers read chunks as stored: a parallel scan's
             // rows come in no fixed order in PostgreSQL either.
-            if serial
-                && spec.as_ref().is_some_and(|s| !s.unordered)
+            // (So do rows read for their order, `rows_only`: `heap_mode` puts the serial scan's
+            // in heap order.)
+            if ((serial && spec.as_ref().is_some_and(|s| !s.unordered)) || (rows_only && !computed.any_order))
                 && matches!(super::sizing::estimated_order(&p.table, ctx), Some((super::sizing::EstOrder::Placed, _)))
             {
                 return Ok(None);
@@ -5925,7 +5938,7 @@ impl ScanNode {
         // serial path's, and threads wouldn't pay; a reordered one too when its displaced rows
         // are known (else it stays serial). So does any aggregating scan with workers off
         // (`serial`), modelled or not.
-        let inline = serial || self.nblocks.is_some_and(|n| n < INLINE_MAX_PAGES);
+        let inline = serial || rows_only || self.nblocks.is_some_and(|n| n < INLINE_MAX_PAGES);
         let (start, end) = self.ranges[0].clone();
         if self.reads_little(&start, &end, Some(&index_prefix(p.table.oid, 0)), ctx) {
             return Ok(None);
@@ -6904,6 +6917,10 @@ impl Node for ScanNode {
 
     fn compute_in_workers(&mut self, mut c: super::Computed, ctx: &ExecCtx) -> Result<Option<usize>> {
         if self.par_tried || self.emitted > 0 || self.sorted.is_some() || self.streamed || self.plan.limit.is_some() {
+            return Ok(None);
+        }
+        // (Rows asked for whole, `Computed::whole`: a sequential scan's.)
+        if c.whole && (self.secondary || self.keys.is_some() || self.point) {
             return Ok(None);
         }
         // (A column the filter reads is decoded.)

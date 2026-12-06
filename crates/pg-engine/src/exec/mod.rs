@@ -79,6 +79,11 @@ pub struct Computed {
     /// them: a hash join's inner rows as its table holds them (`nodes::Narrow`). A scan that
     /// makes them so says it by the length it returns (`Node::compute_in_workers`).
     pub proj: Option<Box<[u32]>>,
+    /// Nothing but the rows is asked for, by a reader of every one of them in the scan's
+    /// order (a sort, an aggregation of them all; `nodes::read_in_chunks`): an unfiltered
+    /// sequential scan reads its chunks on this thread, with workers on or off, where its
+    /// serial path makes each row at a higher cost. With `proj`, of those columns alone.
+    pub whole: bool,
 }
 
 /// What a bounded sort wants of the rows below it (`Node::topk_below`): its bound, and its
@@ -338,6 +343,12 @@ pub trait Node {
     /// it gives, where that shows in nothing (a nested loop its outer rows, a batch's inner
     /// index scans read together: `NestLoopNode::ahead`).
     fn read_whole(&mut self, _ctx: &ExecCtx) {}
+
+    /// Before its first row: every row of this node will be read, in its order
+    /// (`nodes::read_in_chunks`). A projection over a sequential scan then has the scan make
+    /// its rows of the columns the expressions read, a chunk at a time on this thread
+    /// (`Computed::whole` with `proj`): the same rows in the same order.
+    fn whole_in_order(&mut self, _ctx: &ExecCtx) {}
 
     /// A projection's expressions, before its first row: an aggregation above may read its
     /// rows through them (`pipeline_projected`).

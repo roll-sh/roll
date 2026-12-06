@@ -1853,3 +1853,110 @@ fn modelled_index_only_counts_inner() {
     assert_eq!(scan.join().unwrap(), ["[Int8(200000)]"]);
     assert_eq!(delta(a, ios_stats(&mut s)), [1, 200084, 4888, 4888]);
 }
+
+/// A sort reads its scan's chunks on the session's thread, each row made of the columns the
+/// projection below the sort reads (`nodes::read_in_chunks`), and so does an aggregation that
+/// reads its rows one by one: the rows the serial scan gives, in its order, so rows of equal
+/// keys leave the sort as they did (sorted in memory and merged from runs), a float sum adds
+/// in the same order, and the scan is counted as the serial one's. Tables stored in heap order
+/// and not (updated; rows put in freed space), modelled and past the model, with workers on
+/// and off.
+#[test]
+fn a_sort_reads_its_scans_chunks_in_the_serial_scans_order() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(move || {
+            pg_engine::stack::set_limit(60 << 20);
+            pg_engine::exec::sizing::with_max_versions(30_000, sorts_over_chunks)
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn sorts_over_chunks() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    let make = |s: &mut Session, name: &str, rows: usize| {
+        s.query(&format!("CREATE TABLE {name} (id int, k int, f float8, d date, b bool, t text, pad text)")).unwrap();
+        s.query(&format!(
+            "INSERT INTO {name} SELECT i, CASE WHEN i % 53 = 0 THEN NULL ELSE (i * 7919) % 40 END, \
+             CASE WHEN i % 61 = 0 THEN 'NaN'::float8 WHEN i % 67 = 0 THEN '-0'::float8 ELSE ((i % 9) / 4.0)::float8 END, \
+             DATE '2020-01-01' + (i % 5), i % 3 = 0, 't' || (i % 7), repeat('p', 40) FROM generate_series(1, {rows}) i"
+        ))
+        .unwrap();
+    };
+    // In heap order; updated (new versions at the end and in other pages); rows deleted,
+    // the space vacuumed and filled again; past the model; past the model and updated.
+    make(&mut s, "st_plain", 20000);
+    make(&mut s, "st_updated", 20000);
+    s.query("UPDATE st_updated SET k = k + 1 WHERE id % 10 = 3").unwrap();
+    make(&mut s, "st_filled", 20000);
+    s.query("DELETE FROM st_filled WHERE id % 7 = 2 AND id < 9000").unwrap();
+    s.query("VACUUM st_filled").unwrap();
+    s.query("INSERT INTO st_filled SELECT i, i % 40, i % 5, DATE '2021-01-01', true, 'new', 'p' FROM generate_series(20001, 21500) i").unwrap();
+    make(&mut s, "st_big", 45000);
+    make(&mut s, "st_big_updated", 45000);
+    s.query("UPDATE st_big_updated SET k = k + 1 WHERE id % 10 = 3").unwrap();
+    for t in ["st_plain", "st_updated", "st_filled", "st_big", "st_big_updated"] {
+        s.query(&format!("ANALYZE {t}")).unwrap();
+    }
+    let sorts = [
+        "SELECT k FROM {t} ORDER BY k",
+        "SELECT k, id FROM {t} ORDER BY k",
+        "SELECT id FROM {t} ORDER BY k % 10, f DESC",
+        "SELECT id, t FROM {t} ORDER BY f, k DESC NULLS LAST",
+        "SELECT id FROM {t} ORDER BY d DESC, b",
+        "SELECT id, k FROM {t} ORDER BY b DESC, k NULLS FIRST",
+        "SELECT id FROM {t} ORDER BY t",
+        "SELECT id, k FROM {t} ORDER BY k LIMIT 30 OFFSET 700",
+        "SELECT id FROM {t} ORDER BY k % 4 OFFSET 19990",
+        "SELECT count(*), sum(r * (id % 11)) FROM (SELECT id, row_number() OVER (PARTITION BY k % 5 ORDER BY f) AS r FROM {t}) w",
+        // (Aggregations that read their rows one by one, in the scan's order.)
+        "SELECT k % 7, count(*), sum(id / 7.0::float8), md5(string_agg(id::text, ',')) FROM {t} GROUP BY 1",
+        "SELECT sum(id / 7.0::float8), md5(string_agg(t || id, ',')), max(d) FROM {t}",
+    ];
+    let stat = |s: &mut Session, t: &str| {
+        out(s, "SELECT pg_stat_force_next_flush()");
+        out(s, &format!("SELECT seq_scan, seq_tup_read FROM pg_stat_user_tables WHERE relname = '{t}'")).join(",")
+    };
+    let mut inline = Vec::new();
+    for workers in [0, 2] {
+        for mem in ["4MB", "64kB"] {
+            s.query(&format!("SET max_parallel_workers_per_gather = {workers}; SET work_mem = '{mem}'")).unwrap();
+            for t in ["st_plain", "st_updated", "st_filled", "st_big", "st_big_updated"] {
+                for q in sorts {
+                    let q = q.replace("{t}", t);
+                    let before = stat(&mut s, t);
+                    let serial = pg_engine::exec::parscan::without_serial_inline(|| out(&mut s, &q));
+                    let between = stat(&mut s, t);
+                    let started = pg_engine::exec::parscan::inline_started();
+                    let chunks = out(&mut s, &q);
+                    if pg_engine::exec::parscan::inline_started() > started {
+                        inline.push(format!("{workers} {mem} {q}"));
+                    }
+                    assert_eq!(serial, chunks, "{q} (workers {workers}, work_mem {mem})");
+                    let n = |st: &str| -> Vec<i64> { st.split(['(', ')']).filter_map(|x| x.parse().ok()).collect() };
+                    let (a, b, c) = (n(&before), n(&between), n(&stat(&mut s, t)));
+                    let delta = |x: &[i64], y: &[i64]| x.iter().zip(y).map(|(x, y)| y - x).collect::<Vec<_>>();
+                    assert_eq!(delta(&a, &b), delta(&b, &c), "{q}: the scan's statistics (workers {workers}, work_mem {mem})");
+                }
+            }
+        }
+    }
+    // The sorts of the tables whose stored order is the serial scan's took the chunks, with
+    // workers on and off.
+    eprintln!("read in chunks: {inline:#?}");
+    for must in [
+        "0 4MB SELECT k FROM st_plain ORDER BY k",
+        "2 64kB SELECT k FROM st_plain ORDER BY k",
+        "0 64kB SELECT id FROM st_big ORDER BY k % 10, f DESC",
+        "2 4MB SELECT id FROM st_big ORDER BY k % 10, f DESC",
+        "0 4MB SELECT k % 7, count(*), sum(id / 7.0::float8), md5(string_agg(id::text, ',')) FROM st_big GROUP BY 1",
+        "2 4MB SELECT sum(id / 7.0::float8), md5(string_agg(t || id, ',')), max(d) FROM st_plain",
+    ] {
+        assert!(inline.iter().any(|q| q == must), "{must}: not read in chunks; those were {inline:#?}");
+    }
+}
