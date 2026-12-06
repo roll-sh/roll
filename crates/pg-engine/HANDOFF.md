@@ -28353,6 +28353,94 @@ rounds, `power_cut_at_every_point` and `power_cut_after_a_full_disk_at_every_poi
 count's walk is ~144 instructions a row in `run_rows_to` (n36, Intel PT) for an 8-byte value: varint decodes of shared / unshared /
 value length, the visibility test, the batch push (32 key bytes and a 16-byte entry a row).
 
+## Analytic CPU, round 32: the multi-batch hash join by its parts; a Parallel Hash's Memory Usage as PostgreSQL counts it (agent 360)
+
+BENCH "Analytic CPU, round 32" has the tables. The cell is agent 362's scouting join (`~/.cache/a362/bench/scout.sh`):
+`SELECT count(*), sum(y.a::bigint) FROM bulk x JOIN bulk y ON x.id = y.id WHERE x.c > 1` over 1M rows at work_mem
+4 MB, a Parallel Hash Join in 8 batches (1 MB: 32). Measured on origin's `88862ea1a1` and handed in as `cand/a360-13`
+on `e9899d585b` (a351-21 and format 5's VACUUM / ANALYZE decoding landed between: an UPDATE's index columns, VACUUM's
+and ANALYZE's rows; nothing the join or the 22 run). Measured on `99ff470fc8`
+too, before a361-13 landed: the same within 0.01% (a361-13 changes how a plain run finds the tree EXPLAIN shows; the join
+is the same, f30 -> f31 +0.00%).
+
+**Where the 10.1 G went** (line-table build of `9448fc735c`, 12,353 samples). The build side 23% (the parallel scan
+handing rows over 13.9%, `build_insert` and the batch files 5.0%, key evaluation, tuple lengths and hashing 3.6%); the
+probe side 20.5% (rows read back from the outer batch files 5.8%, the loop 4.2%, spilling outer rows 2.4%, key
+evaluation 1.9%, tuple lengths 1.4%); reloading batches 2-8 9.7% (the table made again, `Built::compact` and
+`keyed`, 5.0%; each row's key evaluated and normalised again, 3.7%); the workers' scans 15.7%; the aggregate 6.4%;
+allocation and `Value` drops spread over these, ~11%. PostgreSQL 18.6: 4.33 G on the same lane.
+
+**What changed.**
+
+- **B1, the build narrows its rows** (`HashJoinNode::build_hashed`, `inner_narrow`, `Narrow::dropping`). A hash
+  join's build narrowed its inner rows to the columns the table keeps only when four or more columns go. Each
+  batch's table kept only those columns anyway (`Built::compact`, a copy a row at each batch's load). Now a table
+  planned in batches, or a Parallel Hash's, narrows when any column goes. The batch files hold only those columns,
+  and there's no compaction at each load.
+  - Narrowing every build at one column cost q18 +0.18%. Its one Hash is a single batch over the HAVING aggregate's
+    57 rows. Every hot function was instruction-for-instruction identical between the two builds; only the hash
+    build's code differed. One-batch tables that aren't a Parallel Hash's keep the four-column rule.
+- **B2, a batch's table keeps an integer key as integers** (`load_batch`). A batch loaded from its file, or batch 0
+  after it grew, evaluated each row's key and normalised it into a vector. Now one integer key that is a column of
+  the rows is read there (`Built::of_ints`), as the build does while there is one batch. A primary key's rows also
+  take `keyed`'s every-key-distinct path.
+- **B3, the outer side's rows** (`next_outer`). Batch 0's outer rows hash a key that is a column where it is, with
+  no key vector a row. Rows saved to a later batch's file drop the columns nothing reads in the row itself, with no
+  new row.
+- **C, a Parallel Hash's Memory Usage** (`hashjoin::parallel_memory_kb`, `InnerStats`, `HashTuples`, explain's
+  `Detail::HashInfo`). It was the rows of a process times the planner's width plus 40 (14,209 kB here, where
+  PostgreSQL prints 6,944). PostgreSQL 18.6 counts the largest batch a participant attached to
+  (ExecHashTableDetachBatch's spacePeak): its 32 kB chunks and the bucket array.
+  - Each participant fills chunks of its own (ExecParallelHashTupleAlloc). A tuple past 8 kB takes a chunk of its
+    own size.
+  - A single batch whose buckets grew counts half of each new bucket array (ExecParallelHashIncreaseNumBuckets).
+  - Under EXPLAIN ANALYZE the executor keeps each Hash's tuples, (hash value, t_len) of its target list. Explain
+    puts them in their batches with the buckets and batches it prints, and packs them into chunks. Batch 0 gets one
+    chunk more when several participants build it.
+  - Two facts made this harder than the formula:
+    - EXPLAIN ANALYZE runs its own tree, so `ctx.parallel_hashes` (from the plan's) doesn't find its Hash.
+    - EXPLAIN picks the join's orientation by its own costs. Here it hashes the filtered `x`, which roll's join
+      reads as its outer side while it builds on `y`.
+  - So the build's rows are recorded in `InnerStats`, under the keys its other EXPLAIN counters use, and the outer
+    rows the same way. EXPLAIN takes the list its Hash is keyed by.
+  - The plain run gets no new test a row: the outer rows share the probe loop's one test for EXPLAIN ANALYZE's
+    per-row work with a merge join's walk.
+
+**PostgreSQL's own number varies.** The same query prints one chunk, sometimes two, more or fewer from run to run, as
+its participants happen to share the tuples. This was measured on PostgreSQL 18.6 over the bulk table: 6 runs each
+of 3 queries at 4 sizes. It was measured again over the golden's tables: 8 to 10 runs each of 9 queries. On small
+tables the processes that take part in a scan (`loops`) vary too, as does the batch count of a batch that grows past
+its first.
+- The model gives 18.6's most common value, or one tied for it, in every bulk case (with the bucket growth for the
+  one-batch case). On the golden's tables it gives that value in 7 of 9 cases and a value 18.6 printed in the
+  others.
+- The golden `a360_parallel_hash_batches` shows each Memory Usage as the range 18.6's runs fall in: the largest
+  batch's tuples packed in chunks, up to one chunk more for each participant but one. It shows only the Hash's
+  line under EXPLAIN ANALYZE, and the plan from EXPLAIN (COSTS OFF). It covers 16, 8 and 1 batches; inner, left
+  with NULL outer keys, and full joins; one-column and text inner tuples; the leader not taking part; and a batch
+  whose buckets grew. Its output was the same in 8 of 8 runs on 18.6.
+
+**Measured** (BENCH has the tables; plain dist builds, alternated):
+- **The join:** 10.134 → 8.885 G at 4 MB (-12.33%), 10.385 → 9.094 G at 1 MB (-12.43%), results equal.
+  - Each part on its own, on `9f367bbbba`: B1 -2.74 / -2.93%, B2 -5.50 / -5.39%, B3 -4.45 / -4.51%.
+  - C's first form, with a test a build row, cost +0.09%. The form handed in has none.
+  - EXPLAIN ANALYZE at 4 MB is 18.6's line for line (Memory Usage 6,944 kB); at 1 MB it prints 1,760 kB, 18.6's
+    most common value.
+- **The 22:** 65.499 → 65.527 G (+0.04%), hashes equal. Two passes put q13 at +0.35% and q11 at -0.45%; on 5-run
+  windows in both orders q13 -0.07%, q11 -0.01%, q09 -0.01%, q18 +0.02% (on `99ff470fc8`: q02 +0.02%, q18
+  +0.02%, q13 0.00%).
+- **Checks:** `crash-binary.py` seeds 1-3 and `--power drop` seed 1: ok. The a360 goldens pass.
+  `quick-check.sh` with `QC_CHECKED=1` on this head: see the hand-in report.
+
+**Left.**
+1. **Lever A, the build's hand-over.** The build's scan still hands its rows over one at a time when the table is
+   in batches: about 14% of the join. `ctx.parallel_hashes` doesn't find this join's Hash in a plain run: its
+   addresses are EXPLAIN's tree's, and the plain run executes the plan's. So the scan workers' path of
+   `cand/a362-15` (keys computed there, rows narrowed there) doesn't reach this join either. Agent 360 owns the
+   multi-batch extension of that path.
+2. **The batch files.** Reading outer rows back and spilling them are ~8% between them. `pgrust`'s 1.77 G suggests
+   how far it goes.
+
 ## Analytic CPU, round 31: a point fetch's seek by its parts; a key's word read with one load (agent 360)
 
 BENCH "Analytic CPU, round 31" has the tables. Measured on origin's `ed3e47c5b7`; handed in as `cand/a360-12` on

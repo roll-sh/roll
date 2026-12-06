@@ -4701,6 +4701,102 @@ The first point cell is the noisy one in every run (round 22, round 3 of the ran
 | range100 | 275,040 | 277,332 | 273,390 (-0.6%) | 275,911 (-0.5%) |
 | range1k | 1,730,742 | 1,733,947 | 1,723,776 (-0.4%) | 1,726,997 (-0.4%) |
 
+## Analytic CPU, round 32: the multi-batch hash join by its parts; a Parallel Hash's Memory Usage (2026-12-06, agent 360)
+
+HANDOFF "Analytic CPU, round 32" has what it means.
+- **Plain dist builds**, each part on its own, on `9f367bbbba`: **n25** = the base, **c25** = + C (its first form,
+  a test a build row), **b25a** = + B1 (narrowing every build at one column), **b25b** = + B2, **b25c** = + B3.
+  The hand-in, on `88862ea1a1`: **n28** = the base, **f31** = `cand/a360-13` (the sha256s differ); on `99ff470fc8`
+  before a361-13 landed, **n27** and **f30** (the same code).
+- **The cell:** agent 362's scouting join over `bulk` (1M rows, `~/.cache/a360/bench/hj.sh`, 5 runs a window, the
+  arms alternated in both orders, user instructions of the server's cgroup).
+
+### The join, each part on its own (G user instructions, a run)
+
+| | 4 MB (8 batches) | 1 MB (32 batches) |
+|---|---:|---:|
+| n25 -> c25 (C's first form) | 10.143 -> 10.152 (+0.09%) | 10.394 -> 10.403 (+0.08%) |
+| c25 -> b25a (B1) | 10.149 -> 9.871 (-2.74%) | 10.401 -> 10.096 (-2.93%) |
+| b25a -> b25b (B2) | 9.871 -> 9.329 (-5.50%) | 10.098 -> 9.554 (-5.39%) |
+| b25b -> b25c (B3) | 9.329 -> 8.913 (-4.45%) | 9.553 -> 9.122 (-4.51%) |
+| **n28 -> f31 (the hand-in)** | **10.134 -> 8.885 (-12.33%)** | **10.385 -> 9.094 (-12.43%)** |
+| n27 -> f30 (on `99ff470fc8`) | 10.134 -> 8.886 (-12.32%) | 10.385 -> 9.095 (-12.42%) |
+| PostgreSQL 18.6, same lane | 4.33 | |
+
+Results `992000|49598768000` in every run.
+
+### EXPLAIN ANALYZE's Hash line (the join)
+
+| | 4 MB | 1 MB |
+|---|---|---|
+| PostgreSQL 18.6 (6 runs) | `Buckets: 262144  Batches: 8  Memory Usage: 6944kB` (5), 6976kB (1) | `Buckets: 65536  Batches: 32  Memory Usage: 1760kB` (4), 1792kB (2) |
+| n28 | 14209kB | 14209kB |
+| f31 (and f30) | 6944kB (the whole EXPLAIN is 18.6's line for line) | 1760kB |
+
+### PostgreSQL 18.6's Parallel Hash Memory Usage from run to run, and the model
+
+`runs/pgmem-pg1.txt` (bulk, 6 runs each), `runs/pgphj-p1.txt` (the golden's tables, 10 runs each);
+`bench/phmem.py`, `phmem2.py` are the model in Python.
+
+| query, work_mem | nbuckets, nbatch | 18.6's values (runs) | model |
+|---|---|---|---|
+| bulk join, 1 MB | 65536, 32 | 1760 (4), 1792 (2) | 1760 |
+| bulk join, 2 MB | 131072, 16 | 3488 (3), 3520 (3) | 3488 |
+| bulk join, 4 MB | 262144, 8 | 6944 (5), 6976 (1) | 6944 |
+| bulk join, 64 MB | 1048576, 1 | 47040 (6) | 47040 |
+| + x.b, 1 MB | 32768, 32 | 2016 (4), 1984 (2) | 2016 |
+| + x.b, 2 MB | 65536, 16 | 3968 (5), 3936 (1) | 3968 |
+| + x.b, 4 MB | 131072, 8 | 7872 (6) | 7872 |
+| + x.b, 64 MB | 1048576, 1 | 62592 (4), 62624 (2) | 62592 |
+| id % 4 = 0, 1 MB | 32768, 8 (originally 1) | 1568 (2), 1536 (2), 1504 (2) | 1536 |
+| id % 4 = 0, 4 and 64 MB | 262144 (originally 8192), 1 | 13792 (11), 13824 (1) | 13792 |
+| golden tables, 9 queries | 8192-65536, 1-16 | | 7 the most common, 2 another value 18.6 printed |
+
+### TPC-H SF1, the 22 (lane C, n28 / f31 / f31 / n28; hashes equal in every pass)
+
+| | n28 -> f31, G user instructions | passes |
+|---|---|---|
+| q01 | 6.0593 -> 6.0592 (-0.00%) | 2 / 2 |
+| q02 | 1.5343 -> 1.5341 (-0.01%) | 2 / 2 |
+| q03 | 3.2328 -> 3.2335 (+0.02%) | 2 / 2 |
+| q04 | 0.9215 -> 0.9215 (-0.00%) | 2 / 2 |
+| q05 | 1.7838 -> 1.7840 (+0.01%) | 2 / 2 |
+| q06 | 2.6916 -> 2.6919 (+0.01%) | 2 / 2 |
+| q07 | 2.2115 -> 2.2117 (+0.01%) | 2 / 2 |
+| q08 | 1.0105 -> 1.0105 (+0.01%) | 2 / 2 |
+| q09 | 6.8809 -> 6.8883 (+0.11%) | 2 / 2 |
+| q10 | 4.2512 -> 4.2519 (+0.02%) | 2 / 2 |
+| q11 | 0.4803 -> 0.4781 (-0.45%) | 2 / 2 |
+| q12 | 5.7067 -> 5.7061 (-0.01%) | 2 / 2 |
+| q13 | 3.5138 -> 3.5259 (+0.35%) | 2 / 2 |
+| q14 | 0.9666 -> 0.9663 (-0.03%) | 2 / 2 |
+| q15 | 1.0571 -> 1.0570 (-0.01%) | 2 / 2 |
+| q16 | 1.9576 -> 1.9583 (+0.04%) | 2 / 2 |
+| q17 | 1.3196 -> 1.3195 (-0.01%) | 2 / 2 |
+| q18 | 13.8772 -> 13.8874 (+0.07%) | 2 / 2 |
+| q19 | 0.3618 -> 0.3618 (+0.01%) | 2 / 2 |
+| q20 | 0.5414 -> 0.5412 (-0.03%) | 2 / 2 |
+| q21 | 4.6946 -> 4.6938 (-0.02%) | 2 / 2 |
+| q22 | 0.4454 -> 0.4453 (-0.02%) | 2 / 2 |
+| sum | 65.499 -> 65.527 (+0.04%) | |
+
+### Alternated (5 runs a window, both orders)
+
+| | n28 -> f31, G user instructions |
+|---|---|
+| q09 | 6.9021 -> 6.9013 (-0.01%) |
+| q11 | 0.4782 -> 0.4781 (-0.01%) |
+| q13 | 3.5236 -> 3.5212 (-0.07%) |
+| q18 | 13.8712 -> 13.8746 (+0.02%) |
+
+On `99ff470fc8` (n27 -> f30): the 22 65.536 -> 65.527 G (-0.01%), hashes equal; alternated q02 +0.02%, q13 -0.00%,
+q18 +0.02%.
+
+B1 narrowing every build at one column (on `1303d649ef` / `9f367bbbba`) put q18 at +0.18% / +0.20%: its one-batch
+Hash over the HAVING aggregate. The hot functions (`Block::run_rows_to`, `IndexChunk` fills, `AggNode::stream_step`,
+`RowBatch::push_in`, `eval_here`) were instruction-for-instruction the same in both builds; only five functions of
+the hash build differed. Restricted to tables planned in batches or a Parallel Hash's: q18 +0.02%.
+
 ## Analytic CPU, round 31: a point fetch's seek by its parts; a key's word read with one load (2026-12-05, agent 360)
 
 HANDOFF "Analytic CPU, round 31" has what it means. Plain dist builds of origin's `ed3e47c5b7`: **b20** = the base,
