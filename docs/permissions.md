@@ -3286,7 +3286,8 @@ change and roll's own clients changed with it):
   the grants' usage counts, never a scan of the audit log per request. Only a token's own requests
   count (`source` `api` or `mcp`), as before. An upgrade fills the last day from the audit log once.
 - **Roll's own clients.** The access page searches and pages on the server and polls only the page
-  it shows; `roll token list` takes `--search`, `--user`, `--status`, `--hint`, `--limit`,
+  it shows, and People's view of one person (`user`) asks for their working ones a page at a time;
+  `roll token list` takes `--search`, `--user`, `--status`, `--hint`, `--limit`,
   `--after` and `--all` (every page); `access_list_tokens` takes the same fields; roll secrets'
   project tokens page through theirs.
 - **Other readers.** `GET /v1/access/clients` reads one row per connected client, not every grant;
