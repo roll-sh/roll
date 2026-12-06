@@ -336,7 +336,7 @@ export function ReviewTimeline({
                 )}
               </p>
               {r.decides === false && r.verdict !== "comment" ? (
-                <p className="text-[11px] text-subtle">Shown for information: {hostName(r.source)}&apos;s reviews don&apos;t count toward landing here. Approve or request changes in roll.</p>
+                <p className="text-[11px] text-subtle">Shown for information: reviews on {hostName(r.source)} don&apos;t count toward landing here. Approve or request changes in roll.</p>
               ) : (
                 r.verdict === "approve" && note && !note.counted && !r.dismissed && <p className="text-[11px] text-subtle">Doesn&apos;t count{note.reason ? `: ${note.reason}` : ""}</p>
               )}
