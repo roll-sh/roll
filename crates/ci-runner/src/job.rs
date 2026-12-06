@@ -61,7 +61,7 @@ pub(crate) async fn run(shared: &Arc<Shared>, offer: Offer) {
     let name = format!("roll-ci-{}", docker::random_suffix());
     shared.running.lock().await.insert(offer.job.clone(), name.clone());
     said(format!("started (attempt {}) as {name}", start.attempt));
-    let dir = shared.cfg.state.join("jobs").join(format!("{}-{}", sanitize(&start.job), start.attempt));
+    let dir = shared.jobs().join(format!("{}-{}", sanitize(&start.job), start.attempt));
     let (halt_tx, halt_rx) = watch::channel(None::<Halt>);
     let renewer = tokio::spawn(renew(shared.clone(), start.job.clone(), start.attempt, start.lease_ms, halt_tx.clone()));
     let began = Instant::now();
@@ -79,9 +79,10 @@ pub(crate) async fn run(shared: &Arc<Shared>, offer: Offer) {
     };
     // Its end, tried a few times: roll counts it once whatever arrives twice.
     let mut wait = Duration::from_millis(500);
-    for _ in 0..5 {
+    for _ in 0..8 {
         match shared.http.post(url(shared, &start.job, start.attempt, "ended")).bearer_auth(&shared.cfg.token).json(&ended).send().await {
             Ok(r) if r.status().is_success() => break,
+            Ok(r) if r.status() == reqwest::StatusCode::TOO_MANY_REQUESTS => tokio::time::sleep(retry_after(&r)).await,
             // roll gave the attempt up (its lease, a cancel): nothing to report to.
             Ok(r) if r.status().is_client_error() => break,
             _ => {
@@ -92,6 +93,12 @@ pub(crate) async fn run(shared: &Arc<Shared>, offer: Offer) {
     }
     shared.running.lock().await.remove(&start.job);
     said(report);
+}
+
+/// What a 429 asks to wait (its `Retry-After`, a second to a minute).
+fn retry_after(r: &reqwest::Response) -> Duration {
+    let s = r.headers().get(reqwest::header::RETRY_AFTER).and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(1);
+    Duration::from_secs(s.clamp(1, 60))
 }
 
 fn sanitize(s: &str) -> String {
@@ -114,8 +121,10 @@ async fn renew(shared: Arc<Shared>, job: String, attempt: u32, lease_ms: u64, ha
                     return;
                 }
             }
+            // Too often for roll: it counts as a failed renewal, tried again next time.
+            Ok(r) if r.status() == reqwest::StatusCode::TOO_MANY_REQUESTS && ok.elapsed() < lease => {}
             // roll refuses the attempt: it was given up.
-            Ok(r) if r.status().is_client_error() => {
+            Ok(r) if r.status().is_client_error() && r.status() != reqwest::StatusCode::TOO_MANY_REQUESTS => {
                 let _ = halt.send(Some(Halt::Cancelled));
                 return;
             }
@@ -140,7 +149,19 @@ async fn execute(shared: &Arc<Shared>, start: &Start, name: &str, dir: &Path, mu
     if let Err(e) = fetch_tree(shared, start, dir, &tree).await {
         return fail(couldnt(Whose::Runner, format!("fetching the tree: {e:#}")));
     }
-    let spec = container::Spec { name, runner: shared.runner.get().map(String::as_str).unwrap_or("unknown"), image: &start.image, run: &start.run, env: &start.env, cpus: start.cpus, memory_mb: start.memory_mb };
+    // The values, opened with this process's key: they live in this job's memory and its
+    // container's environment, and go when the job ends.
+    let mut env = zeroize::Zeroizing::new(start.env.clone());
+    if let Some(sealed) = &start.sealed_env {
+        let opened = agent_proto::seal::open_with(&shared.seal.0, &Start::seal_context(&start.job, start.attempt), sealed)
+            .ok()
+            .and_then(|plain| serde_json::from_slice::<Vec<(String, String)>>(&plain).ok());
+        match opened {
+            Some(values) => env.extend(values),
+            None => return fail(couldnt(Whose::Runner, "its secret values didn't open with this runner's key".into())),
+        }
+    }
+    let spec = container::Spec { name, runner: shared.runner.get().map(String::as_str).unwrap_or("unknown"), image: &start.image, run: &start.run, env: &env, cpus: start.cpus, memory_mb: start.memory_mb };
     if shared.cfg.engine == Engine::Docker
         && let Err(c) = tokio::select! {
             r = container::prepare(&spec, &tree) => r,
@@ -156,7 +177,7 @@ async fn execute(shared: &Arc<Shared>, start: &Start, name: &str, dir: &Path, mu
     let job = async {
         match shared.cfg.engine {
             Engine::Docker => container::attach(name, tx).await,
-            Engine::Fake => Ok(fake(start, tx).await),
+            Engine::Fake => Ok(fake(&start.run, &env, tx).await),
         }
     };
     let got = tokio::select! {
@@ -184,21 +205,70 @@ async fn halted(rx: &mut watch::Receiver<Option<Halt>>) -> Option<Halt> {
     rx.wait_for(Option::is_some).await.ok().and_then(|h| *h)
 }
 
+/// The attempt's tree, unpacked into `tree`. roll lets an attempt fetch it twice: a transfer that
+/// fails is tried once more. A 503 or 429 (roll busy packing, or this runner over its budget)
+/// spends no fetch, and is waited out.
 async fn fetch_tree(shared: &Shared, start: &Start, dir: &Path, tree: &Path) -> anyhow::Result<()> {
+    let mut failed = None;
+    let mut waits = 0;
+    for _ in 0..2 {
+        loop {
+            match download(shared, start, dir, tree).await {
+                Ok(()) => return Ok(()),
+                Err(Fetch::Wait(d)) if waits < 60 => {
+                    waits += 1;
+                    tokio::time::sleep(d).await;
+                }
+                Err(Fetch::Wait(_)) => anyhow::bail!("roll stayed too busy to send the tree"),
+                Err(Fetch::Failed(e)) => {
+                    failed = Some(e);
+                    break;
+                }
+            }
+        }
+        let _ = tokio::fs::remove_dir_all(tree).await;
+    }
+    Err(failed.unwrap_or_else(|| anyhow::anyhow!("the tree couldn't be fetched")))
+}
+
+enum Fetch {
+    Wait(Duration),
+    Failed(anyhow::Error),
+}
+
+macro_rules! failed_from {
+    ($($t:ty),*) => {$(
+        impl From<$t> for Fetch {
+            fn from(e: $t) -> Fetch {
+                Fetch::Failed(e.into())
+            }
+        }
+    )*};
+}
+failed_from!(std::io::Error, reqwest::Error, anyhow::Error, tokio::task::JoinError);
+
+async fn download(shared: &Shared, start: &Start, dir: &Path, tree: &Path) -> Result<(), Fetch> {
     use futures_util::StreamExt;
     use tokio::io::AsyncWriteExt;
     // An empty directory for the tree: unpacking refuses one that holds anything.
     tokio::fs::create_dir_all(tree).await?;
     let bundle = dir.join("bundle");
     let r = shared.http.get(url(shared, &start.job, start.attempt, "tree")).bearer_auth(&start.grant).timeout(Duration::from_secs(600)).send().await?;
-    anyhow::ensure!(r.status().is_success(), "roll answered {}", r.status());
+    if matches!(r.status(), reqwest::StatusCode::TOO_MANY_REQUESTS | reqwest::StatusCode::SERVICE_UNAVAILABLE) {
+        return Err(Fetch::Wait(retry_after(&r)));
+    }
+    if !r.status().is_success() {
+        return Err(Fetch::Failed(anyhow::anyhow!("roll answered {}", r.status())));
+    }
     let mut f = tokio::fs::File::create(&bundle).await?;
     let mut n = 0u64;
     let mut body = r.bytes_stream();
     while let Some(chunk) = body.next().await {
         let chunk = chunk?;
         n += chunk.len() as u64;
-        anyhow::ensure!(n <= MAX_BUNDLE, "the tree is larger than {} GiB", MAX_BUNDLE >> 30);
+        if n > MAX_BUNDLE {
+            return Err(Fetch::Failed(anyhow::anyhow!("the tree is larger than {} GiB", MAX_BUNDLE >> 30)));
+        }
         f.write_all(&chunk).await?;
     }
     f.flush().await?;
@@ -206,10 +276,10 @@ async fn fetch_tree(shared: &Shared, start: &Start, dir: &Path, tree: &Path) -> 
     let (bundle, tree, env) = (bundle.clone(), tree.to_path_buf(), dir.join("env"));
     tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
         let file = std::fs::File::open(&bundle)?;
-        roll_fetch::unpack(std::io::BufReader::new(file), &tree, &env, roll_fetch::Limits::default())?;
+        let r = roll_fetch::unpack(std::io::BufReader::new(file), &tree, &env, roll_fetch::Limits::default());
         let _ = std::fs::remove_file(&bundle);
         let _ = std::fs::remove_file(&env);
-        Ok(())
+        r.map(|_| ())
     })
     .await??;
     Ok(())
@@ -249,7 +319,11 @@ async fn send_output(shared: Arc<Shared>, job: String, attempt: u32, mut rx: mps
         }
         sent += piece.len() as u64;
         seq += 1;
-        for attempt_n in 0..3 {
+        let mut failures = 0u32;
+        // Sent until taken: a 429 waits what roll asks (the job's output backs up meanwhile, and
+        // the job with it); a few failures on the way are tried again; roll refusing the
+        // attempt stops it.
+        while failures < 3 {
             let r = shared.http.post(format!("{}?seq={seq}", url(&shared, &job, attempt, "output"))).bearer_auth(&shared.cfg.token).body(piece.clone()).send().await;
             match r {
                 Ok(r) if r.status().is_success() => {
@@ -258,11 +332,20 @@ async fn send_output(shared: Arc<Shared>, job: String, attempt: u32, mut rx: mps
                     }
                     break;
                 }
+                Ok(r) if r.status() == reqwest::StatusCode::TOO_MANY_REQUESTS => {
+                    if halt.borrow().is_some() {
+                        return;
+                    }
+                    tokio::time::sleep(retry_after(&r)).await;
+                }
                 Ok(r) if r.status().is_client_error() => {
                     let _ = halt.send(Some(Halt::Cancelled));
                     return;
                 }
-                _ => tokio::time::sleep(Duration::from_millis(300 << attempt_n)).await,
+                _ => {
+                    tokio::time::sleep(Duration::from_millis(300 << failures)).await;
+                    failures += 1;
+                }
             }
         }
     }
@@ -270,9 +353,9 @@ async fn send_output(shared: Arc<Shared>, job: String, attempt: u32, mut rx: mps
 
 /// [`Engine::Fake`]: prints its command with `$NAME`s replaced by the job's environment, and
 /// exits with a trailing `exit N`'s code.
-async fn fake(start: &Start, out: mpsc::Sender<Vec<u8>>) -> i32 {
-    let mut text = start.run.clone();
-    let mut env: Vec<&(String, String)> = start.env.iter().collect();
+async fn fake(run: &str, env: &[(String, String)], out: mpsc::Sender<Vec<u8>>) -> i32 {
+    let mut text = run.to_string();
+    let mut env: Vec<&(String, String)> = env.iter().collect();
     // Longest names first: `$TOKEN_X` before `$TOKEN`.
     env.sort_by_key(|(k, _)| std::cmp::Reverse(k.len()));
     for (k, v) in env {

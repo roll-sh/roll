@@ -3,7 +3,6 @@
 //! runners, and the passes runners' runs kept. Every read-then-write is one `write` closure that
 //! only touches the database (closures may re-run on Postgres); ids and tokens are made before.
 
-use crate::ci::history::Stats;
 use crate::ci::store::Pass;
 use code_sql::{Conn, OptionalExtension, Row, params};
 use serde_json::Value;
@@ -22,6 +21,9 @@ CREATE TABLE IF NOT EXISTS ci_runners (
     info TEXT,
     slots INTEGER NOT NULL DEFAULT 1,
     seen_until INTEGER NOT NULL DEFAULT 0,
+    -- The public key (base64, X25519) its current process sent in its hello: an attempt's
+    -- secret values are sealed to it (agent_proto::seal), so only that process opens them.
+    seal_key TEXT,
     revoked_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS ci_runners_owner ON ci_runners (owner_id);
@@ -64,8 +66,11 @@ CREATE TABLE IF NOT EXISTS ci_runner_jobs (
     grant_hash TEXT,
     -- The attempt's deadline (Unix ms): past it and a lease, it's given up whatever the runner says.
     deadline INTEGER NOT NULL,
-    -- The runner's `ended` (JSON), once taken: a repeated one is answered with it.
-    end TEXT,
+    -- How the attempt ended (the runner's `ended` without its words, which are masked only where
+    -- the run is), once taken.
+    ended_json TEXT,
+    -- How many times the live attempt's tree was fetched (bounded: `MAX_TREE_FETCHES`).
+    tree_fetches INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS ci_runner_jobs_owner ON ci_runner_jobs (owner_id, state);
@@ -85,7 +90,23 @@ CREATE TABLE IF NOT EXISTS ci_runner_results (
     PRIMARY KEY (repo_id, check_name, landing, inputs, runner_id)
 );
 CREATE INDEX IF NOT EXISTS ci_runner_results_runner ON ci_runner_results (runner_id, repo_id);
+-- A runner's last pass of a check on the default branch (what the "nothing changed since its last
+-- pass" skip reads for runs that go to that runner). Kept apart from `ci_history`, which a node of
+-- an older release reads as roll's own.
+CREATE TABLE IF NOT EXISTS ci_runner_main (
+    repo_id TEXT NOT NULL,
+    check_name TEXT NOT NULL,
+    runner_id TEXT NOT NULL,
+    inputs TEXT NOT NULL,
+    changeset TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (repo_id, check_name, runner_id)
+);
 "#;
+
+/// How many times one attempt's tree may be fetched: once, and once more after a transfer that
+/// failed. A runner can't make roll build a tree for an attempt any more often than that.
+pub const MAX_TREE_FETCHES: i64 = 2;
 
 /// Runners one owner may have.
 pub const MAX_RUNNERS: i64 = 100;
@@ -102,9 +123,10 @@ pub struct RunnerRow {
     pub info: Option<Value>,
     pub slots: i64,
     pub seen_until: i64,
+    pub seal_key: Option<String>,
 }
 
-const RUNNER: &str = "id, owner_id, name, registered_by, created_at, info, slots, seen_until";
+const RUNNER: &str = "id, owner_id, name, registered_by, created_at, info, slots, seen_until, seal_key";
 
 fn runner_row(r: &Row<'_>) -> code_sql::Result<RunnerRow> {
     Ok(RunnerRow {
@@ -116,6 +138,7 @@ fn runner_row(r: &Row<'_>) -> code_sql::Result<RunnerRow> {
         info: r.get::<_, Option<String>>(5)?.and_then(|s| serde_json::from_str(&s).ok()),
         slots: r.get(6)?,
         seen_until: r.get(7)?,
+        seal_key: r.get(8)?,
     })
 }
 
@@ -135,7 +158,7 @@ pub fn insert_runner(db: &code_sql::Db, id: &str, owner_id: &str, name: &str, to
             "INSERT INTO ci_runners (id, owner_id, name, token_hash, registered_by, created_at) VALUES (?, ?, ?, ?, ?, ?)",
             params![id, owner_id, name, token_hash, by, now],
         )?;
-        Ok(Ok(RunnerRow { id: id.into(), owner_id: owner_id.into(), name: name.into(), registered_by: by.into(), created_at: now, info: None, slots: 1, seen_until: 0 }))
+        Ok(Ok(RunnerRow { id: id.into(), owner_id: owner_id.into(), name: name.into(), registered_by: by.into(), created_at: now, info: None, slots: 1, seen_until: 0, seal_key: None }))
     })
 }
 
@@ -158,38 +181,52 @@ pub fn runners(db: &code_sql::Db, owner_id: &str) -> code_sql::Result<Vec<Runner
     db.query(&format!("SELECT {RUNNER} FROM ci_runners WHERE owner_id = ? AND revoked_at IS NULL ORDER BY created_at, id"), [owner_id], runner_row)
 }
 
-/// The runner's link was heard: its hello (when given) and until when it counts as online.
-pub fn seen(db: &code_sql::Db, id: &str, hello: Option<(&Value, i64)>, until: i64) -> code_sql::Result<()> {
+/// The runner's link was heard: its hello (when given: what it said, its slots and its seal key)
+/// and until when it counts as online. The link writes this at most every few seconds.
+pub fn seen(db: &code_sql::Db, id: &str, hello: Option<(&Value, i64, &str)>, until: i64) -> code_sql::Result<()> {
     match hello {
-        Some((info, slots)) => db.execute(
-            "UPDATE ci_runners SET info = ?, slots = ?, seen_until = ? WHERE id = ? AND revoked_at IS NULL",
-            params![info.to_string(), slots, until, id],
+        Some((info, slots, key)) => db.execute(
+            "UPDATE ci_runners SET info = ?, slots = ?, seal_key = ?, seen_until = ? WHERE id = ? AND revoked_at IS NULL",
+            params![info.to_string(), slots, key, until, id],
         )?,
         None => db.execute("UPDATE ci_runners SET seen_until = ? WHERE id = ? AND revoked_at IS NULL", params![until, id])?,
     };
     Ok(())
 }
 
-/// A runner's passes in `repo` (every repo with `None`) stop counting: the runners' passes table
-/// loses them, and a check whose last pass on the default branch was one of them has none.
+/// A runner's passes in `repo` (every repo with `None`) stop counting: its kept passes and its
+/// default-branch passes go.
 fn void_passes(c: &Conn<'_>, runner: &str, repo: Option<&str>) -> code_sql::Result<()> {
-    let repos: Vec<String> = match repo {
-        Some(r) => vec![r.to_string()],
-        None => c.query("SELECT DISTINCT repo_id FROM ci_runner_repos WHERE runner_id = ? UNION SELECT DISTINCT repo_id FROM ci_runner_results WHERE runner_id = ?", params![runner, runner], |r| r.get(0))?,
-    };
-    for repo in repos {
-        c.execute("DELETE FROM ci_runner_results WHERE runner_id = ? AND repo_id = ?", params![runner, repo])?;
-        let rows: Vec<(String, String)> = c.query("SELECT check_name, stats FROM ci_history WHERE repo_id = ?", [&repo], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        for (check, text) in rows {
-            let Ok(mut s) = serde_json::from_str::<Stats>(&text) else { continue };
-            if s.main_runner.as_deref() == Some(runner) {
-                s.main_runner = None;
-                s.main_key = None;
-                s.main_cs = None;
-                c.execute("UPDATE ci_history SET stats = ? WHERE repo_id = ? AND check_name = ?", params![serde_json::to_string(&s).unwrap_or_default(), repo, check])?;
-            }
-        }
+    for t in ["ci_runner_results", "ci_runner_main"] {
+        match repo {
+            Some(r) => c.execute(&format!("DELETE FROM {t} WHERE runner_id = ? AND repo_id = ?"), params![runner, r])?,
+            None => c.execute(&format!("DELETE FROM {t} WHERE runner_id = ?"), [runner])?,
+        };
     }
+    Ok(())
+}
+
+/// Everything of runners' about one repo goes, in the caller's write: its enablements and
+/// fallback, every runner's passes there, and its jobs (given up, their grants with them). A repo
+/// moving to another owner, or deleted: no runner of the old owner's counts, is offered or shows
+/// there afterwards.
+pub(crate) fn forget_repo(c: &Conn<'_>, repo_id: &str) -> code_sql::Result<()> {
+    for t in ["ci_runner_repos", "ci_runner_fallback", "ci_runner_results", "ci_runner_main"] {
+        c.execute(&format!("DELETE FROM {t} WHERE repo_id = ?"), [repo_id])?;
+    }
+    c.execute("UPDATE ci_runner_jobs SET state = 'lost', grant_hash = NULL WHERE repo_id = ? AND state IN ('waiting', 'claimed', 'running')", [repo_id])?;
+    Ok(())
+}
+
+/// An owner going: its runners are revoked, in the caller's write.
+pub(crate) fn forget_owner(c: &Conn<'_>, owner_id: &str) -> code_sql::Result<()> {
+    let ids: Vec<String> = c.query("SELECT id FROM ci_runners WHERE owner_id = ? AND revoked_at IS NULL", [owner_id], |r| r.get(0))?;
+    for id in ids {
+        void_passes(c, &id, None)?;
+        c.execute("DELETE FROM ci_runner_repos WHERE runner_id = ?", [&id])?;
+        c.execute("UPDATE ci_runner_jobs SET state = 'lost', grant_hash = NULL WHERE runner_id = ? AND state IN ('claimed', 'running')", [&id])?;
+    }
+    c.execute("UPDATE ci_runners SET revoked_at = ?, token_hash = 'revoked:' || id, seen_until = 0 WHERE owner_id = ? AND revoked_at IS NULL", params![code_sql::now_ms(), owner_id])?;
     Ok(())
 }
 
@@ -221,18 +258,22 @@ pub struct Enabled {
     pub enabled_at: i64,
 }
 
-/// The live runners `repo` enabled.
+/// The live runners `repo` enabled, only ever its own owner's (a second guard behind
+/// [`forget_repo`]: a runner of another owner never counts).
 pub fn enabled(db: &code_sql::Db, repo_id: &str) -> code_sql::Result<Vec<Enabled>> {
     let cols = RUNNER.split(", ").map(|c| format!("r.{c}")).collect::<Vec<_>>().join(", ");
     db.query(
-        &format!("SELECT {cols}, e.environments, e.enabled_by, e.enabled_at FROM ci_runner_repos e JOIN ci_runners r ON r.id = e.runner_id WHERE e.repo_id = ? AND r.revoked_at IS NULL ORDER BY e.enabled_at, r.id"),
+        &format!(
+            "SELECT {cols}, e.environments, e.enabled_by, e.enabled_at FROM ci_runner_repos e JOIN ci_runners r ON r.id = e.runner_id \
+             JOIN repos p ON p.id = e.repo_id AND p.owner_id = r.owner_id WHERE e.repo_id = ? AND r.revoked_at IS NULL ORDER BY e.enabled_at, r.id"
+        ),
         [repo_id],
         |r| {
             Ok(Enabled {
                 runner: runner_row(r)?,
-                environments: serde_json::from_str(&r.get::<_, String>(8)?).unwrap_or_default(),
-                enabled_by: r.get(9)?,
-                enabled_at: r.get(10)?,
+                environments: serde_json::from_str(&r.get::<_, String>(9)?).unwrap_or_default(),
+                enabled_by: r.get(10)?,
+                enabled_at: r.get(11)?,
             })
         },
     )
@@ -303,7 +344,7 @@ pub struct JobRow {
     pub end: Option<String>,
 }
 
-const JOB: &str = "id, repo_id, owner_id, run, check_name, changeset, environment, runners, image, cpus, memory_mb, attempt, runner_id, lease_until, state, grant_hash, deadline, end";
+const JOB: &str = "id, repo_id, owner_id, run, check_name, changeset, environment, runners, image, cpus, memory_mb, attempt, runner_id, lease_until, state, grant_hash, deadline, ended_json";
 
 fn job_row(r: &Row<'_>) -> code_sql::Result<JobRow> {
     Ok(JobRow {
@@ -346,10 +387,16 @@ pub fn job(db: &code_sql::Db, id: &str) -> code_sql::Result<Option<JobRow>> {
     db.query_row(&format!("SELECT {JOB} FROM ci_runner_jobs WHERE id = ?"), [id], job_row).optional()
 }
 
-/// An owner's jobs waiting for a runner (oldest first), for `runner` only.
-pub fn waiting_for(db: &code_sql::Db, owner_id: &str, runner: &str) -> code_sql::Result<Vec<JobRow>> {
-    let rows = db.query(&format!("SELECT {JOB} FROM ci_runner_jobs WHERE owner_id = ? AND state = 'waiting' ORDER BY created_at, id LIMIT 200"), [owner_id], job_row)?;
-    Ok(rows.into_iter().filter(|j| j.runners.iter().any(|r| r == runner)).collect())
+/// The jobs waiting for `runner` (oldest first, `limit` at most): one indexed query of its
+/// owner's waiting jobs, those that may go to it. Runner ids are `run_` and letters and digits,
+/// so the pattern matches exactly that id in the JSON list.
+pub fn waiting_for(db: &code_sql::Db, owner_id: &str, runner: &str, limit: i64) -> code_sql::Result<Vec<JobRow>> {
+    let pattern = format!("%\"{runner}\"%");
+    db.query(
+        &format!("SELECT {JOB} FROM ci_runner_jobs WHERE owner_id = ? AND state = 'waiting' AND runners LIKE ? ORDER BY created_at, id LIMIT ?"),
+        params![owner_id, pattern, limit],
+        job_row,
+    )
 }
 
 /// What a claim did.
@@ -452,7 +499,7 @@ pub enum Ending {
 pub fn end(db: &code_sql::Db, id: &str, attempt: i64, runner: &str, end: &str) -> code_sql::Result<Ending> {
     db.write(|c| {
         let n = c.execute(
-            "UPDATE ci_runner_jobs SET state = 'ended', end = ?, grant_hash = NULL WHERE id = ? AND attempt = ? AND runner_id = ? AND state = 'running'",
+            "UPDATE ci_runner_jobs SET state = 'ended', ended_json = ?, grant_hash = NULL WHERE id = ? AND attempt = ? AND runner_id = ? AND state = 'running'",
             params![end, id, attempt, runner],
         )?;
         if n == 1 {
@@ -465,6 +512,28 @@ pub fn end(db: &code_sql::Db, id: &str, attempt: i64, runner: &str, end: &str) -
             _ => Ending::Refused,
         })
     })
+}
+
+/// One fetch of a live attempt's tree, taken in the same statement that checks its grant: the
+/// attempt is running, before its deadline, and fetched fewer than [`MAX_TREE_FETCHES`] times.
+/// The job, when it may be fetched now.
+pub fn take_tree(db: &code_sql::Db, id: &str, attempt: i64, grant_hash: &str) -> code_sql::Result<Option<JobRow>> {
+    let now = code_sql::now_ms();
+    db.write(|c| {
+        let n = c.execute(
+            "UPDATE ci_runner_jobs SET tree_fetches = tree_fetches + 1 WHERE id = ? AND attempt = ? AND grant_hash = ? AND state = 'running' AND deadline > ? AND tree_fetches < ?",
+            params![id, attempt, grant_hash, now, MAX_TREE_FETCHES],
+        )?;
+        if n != 1 {
+            return Ok(None);
+        }
+        c.query_row(&format!("SELECT {JOB} FROM ci_runner_jobs WHERE id = ?"), [id], job_row).optional()
+    })
+}
+
+/// Whether a job is still waiting for a claim (or being claimed).
+pub fn still_waiting(db: &code_sql::Db, id: &str) -> code_sql::Result<bool> {
+    Ok(db.query_row("SELECT state FROM ci_runner_jobs WHERE id = ?", [id], |r| r.get::<_, String>(0)).optional()?.is_some_and(|s| s == "waiting" || s == "claimed"))
 }
 
 /// Give an attempt up, fenced: only while it's still that attempt, live, and its lease (or its
@@ -482,6 +551,28 @@ pub fn lose(db: &code_sql::Db, id: &str, attempt: i64, now: i64, lease_ms: i64) 
 pub fn cancel(db: &code_sql::Db, id: &str) -> code_sql::Result<()> {
     db.execute("UPDATE ci_runner_jobs SET state = 'cancelled', grant_hash = NULL WHERE id = ? AND state IN ('waiting', 'claimed', 'running')", [id])?;
     Ok(())
+}
+
+/// A runner's pass of a check on the default branch, kept only while the runner is still
+/// enabled for the repo (one write: a disable in between voided it).
+pub fn put_main(db: &code_sql::Db, repo: &str, check: &str, runner: &str, inputs: &str, changeset: &str) -> code_sql::Result<()> {
+    db.write(|c| {
+        let enabled: Option<String> = c.query_row("SELECT runner_id FROM ci_runner_repos WHERE repo_id = ? AND runner_id = ?", params![repo, runner], |r| r.get(0)).optional()?;
+        if enabled.is_none() {
+            return Ok(());
+        }
+        c.execute(
+            "INSERT INTO ci_runner_main (repo_id, check_name, runner_id, inputs, changeset, at) VALUES (?, ?, ?, ?, ?, ?) \
+             ON CONFLICT (repo_id, check_name, runner_id) DO UPDATE SET inputs = excluded.inputs, changeset = excluded.changeset, at = excluded.at",
+            params![repo, check, runner, inputs, changeset, code_sql::now_ms()],
+        )?;
+        Ok(())
+    })
+}
+
+/// A runner's last pass of a check on the default branch: (inputs, changeset).
+pub fn main_pass(db: &code_sql::Db, repo: &str, check: &str, runner: &str) -> code_sql::Result<Option<(String, String)>> {
+    db.query_row("SELECT inputs, changeset FROM ci_runner_main WHERE repo_id = ? AND check_name = ? AND runner_id = ?", params![repo, check, runner], |r| Ok((r.get(0)?, r.get(1)?))).optional()
 }
 
 /// Stop a job only while it still waits (a fallback to roll's own runner). Whether it did.

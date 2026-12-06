@@ -402,8 +402,10 @@ Trust has limits as well:
   trusted at least as much as the run being decided: roll's passes stand for every run, a
   runner's only for runs that would go to that same runner (one enabled for the check's repo and
   environment; with two, neither's), so two runners never read each other's. The default
-  branch's skip since its last pass follows the same rule. Disabling or revoking a runner deletes
-  its passes in the same write. The decision names the runner (`from_runner`).
+  branch's skip since its last pass follows the same rule. With the repo's runner fallback on, only
+  roll's passes count (the run may land on roll's runner). Disabling or revoking a runner deletes
+  its passes in the same write, and so does moving the repo to another owner. The decision names
+  the runner (`from_runner`).
 
 The decision names where the pass came from (`from`, the changeset, and `stage`), so a person can
 look at that run.

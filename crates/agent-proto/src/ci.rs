@@ -33,6 +33,9 @@ pub struct RunnerHello {
     pub docker: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub docker_error: Option<String>,
+    /// The public half (X25519, base64url) of the key this process made when it started, in
+    /// memory only: an attempt's secret values come sealed to it ([`Start::sealed_env`]).
+    pub seal_key: String,
 }
 
 /// Runner → roll on the link.
@@ -86,12 +89,24 @@ pub struct Start {
     pub image: String,
     /// Run as `sh -c <run>` in `/workspace`.
     pub run: String,
-    /// The job's environment: its `roll.toml` env, roll's `CI`/`ROLL_*` and the values of the
-    /// secrets environment the repo lets this runner receive.
+    /// The job's environment: its `roll.toml` env and roll's `CI`/`ROLL_*`. No secret value.
     pub env: Vec<(String, String)>,
+    /// The values of the secrets environment the repo lets this runner receive, as a JSON list of
+    /// `[name, value]` pairs sealed to the runner's `seal_key` with [`Start::seal_context`]: only
+    /// the process that said `hello` with that key opens them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed_env: Option<crate::SealedSecret>,
     pub cpus: f64,
     pub memory_mb: u32,
     pub timeout_ms: u64,
+}
+
+impl Start {
+    /// What an attempt's sealed values are sealed for: a box made for one attempt never opens as
+    /// another's.
+    pub fn seal_context(job: &str, attempt: u32) -> String {
+        format!("roll-ci-job:{job}:{attempt}")
+    }
 }
 
 impl std::fmt::Debug for Start {

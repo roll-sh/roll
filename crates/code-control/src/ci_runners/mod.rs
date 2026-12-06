@@ -24,7 +24,7 @@
 //! The link is `link.rs`, the routes `api.rs`, the tables `store.rs`.
 
 pub mod api;
-mod link;
+pub mod link;
 pub mod store;
 
 use crate::ci::RunLog;
@@ -42,7 +42,8 @@ use tracing::warn;
 
 pub use store::SCHEMA;
 
-/// How long leases last and how long a job waits for a runner.
+/// How long leases last and how long a job waits for a runner, and what one runner may make a
+/// node do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RunnerConfig {
     /// A lease not renewed for this long is lost (30 s).
@@ -52,12 +53,38 @@ pub struct RunnerConfig {
     pub claim_wait: Duration,
     /// Without it, how long it waits before roll gives up on it as its own failure (an hour).
     pub wait: Duration,
+    /// Trees packed for runners at once on a node (each streamed, with bounded memory): past it a
+    /// fetch is answered 503 and tried again.
+    pub tree_builds: usize,
+    /// One runner's job calls (claims, renewals, output, ends, trees) a second on a node, with a
+    /// burst of ten times as many.
+    pub calls_per_sec: u32,
+    /// The output one runner may send a node a second (bytes), with a burst of four times it.
+    pub output_per_sec: u64,
 }
 
 impl Default for RunnerConfig {
     fn default() -> Self {
-        RunnerConfig { lease: Duration::from_secs(30), claim_wait: Duration::from_secs(60), wait: Duration::from_secs(3600) }
+        RunnerConfig {
+            lease: Duration::from_secs(30),
+            claim_wait: Duration::from_secs(60),
+            wait: Duration::from_secs(3600),
+            tree_builds: 4,
+            calls_per_sec: 20,
+            output_per_sec: 4 << 20,
+        }
     }
+}
+
+/// The least time between two links of one runner opening on a node: a runner reconnecting in a
+/// loop is answered 429 and waits.
+pub const RECONNECT_EVERY: Duration = Duration::from_secs(2);
+
+/// One runner's budget on this node: job calls and output bytes, refilled over time.
+struct Budget {
+    calls: f64,
+    bytes: f64,
+    at: std::time::Instant,
 }
 
 /// The most a job may take to prepare on its runner (the tree, the image), beyond its timeout.
@@ -85,11 +112,61 @@ pub struct Runners {
     next_link: std::sync::atomic::AtomicU64,
     /// A job started waiting here: links here look at once.
     wake: tokio::sync::Notify,
+    /// Each runner's budget of job calls and output bytes here.
+    budgets: Mutex<HashMap<String, Budget>>,
+    /// When each runner's last link opened here.
+    connects: Mutex<HashMap<String, std::time::Instant>>,
+    /// Tree builds going on here ([`RunnerConfig::tree_builds`] at most).
+    trees: std::sync::OnceLock<Arc<tokio::sync::Semaphore>>,
 }
 
 impl Runners {
     pub(crate) fn waiter(&self, job: &str) -> Option<mpsc::Sender<Event>> {
         self.waiters.lock().get(job).cloned()
+    }
+
+    /// Spend `calls` job calls and `bytes` of output of `runner`'s budget: how long to wait first
+    /// when it doesn't have them (the call is refused, 429).
+    pub(crate) fn spend(&self, cfg: &RunnerConfig, runner: &str, calls: f64, bytes: f64) -> Result<(), Duration> {
+        let (rate, burst) = (f64::from(cfg.calls_per_sec.max(1)), f64::from(cfg.calls_per_sec.max(1)) * 10.0);
+        let (brate, bburst) = (cfg.output_per_sec.max(1) as f64, cfg.output_per_sec.max(1) as f64 * 4.0);
+        let mut all = self.budgets.lock();
+        if all.len() > 100_000 {
+            all.clear();
+        }
+        let now = std::time::Instant::now();
+        let b = all.entry(runner.to_string()).or_insert(Budget { calls: burst, bytes: bburst, at: now });
+        let dt = now.saturating_duration_since(b.at).as_secs_f64();
+        b.at = now;
+        b.calls = (b.calls + dt * rate).min(burst);
+        b.bytes = (b.bytes + dt * brate).min(bburst);
+        if b.calls < calls || b.bytes < bytes {
+            let wait = ((calls - b.calls).max(0.0) / rate).max((bytes - b.bytes).max(0.0) / brate);
+            return Err(Duration::from_secs_f64(wait.clamp(0.1, 60.0)));
+        }
+        b.calls -= calls;
+        b.bytes -= bytes;
+        Ok(())
+    }
+
+    /// Whether a link of `runner` may open here now ([`RECONNECT_EVERY`]).
+    pub(crate) fn may_connect(&self, runner: &str) -> bool {
+        let mut c = self.connects.lock();
+        if c.len() > 100_000 {
+            c.clear();
+        }
+        let now = std::time::Instant::now();
+        match c.get(runner) {
+            Some(at) if now.saturating_duration_since(*at) < RECONNECT_EVERY => false,
+            _ => {
+                c.insert(runner.to_string(), now);
+                true
+            }
+        }
+    }
+
+    pub(crate) fn trees(&self, cfg: &RunnerConfig) -> Arc<tokio::sync::Semaphore> {
+        self.trees.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(cfg.tree_builds.max(1)))).clone()
     }
 
     /// Close a runner's link here (revoked: 4401).
@@ -186,12 +263,13 @@ impl Code {
     }
 
     /// The customer's runner whose passes may stand for a check decided here (its table `spec`,
-    /// as JSON): the one runner a run of it would go to. With several the run could go to, or
-    /// none, only roll's own passes count. Errors count as none.
+    /// as JSON): the one runner a run of it would go to. With several the run could go to, none,
+    /// or the repo's fallback on (the run may end up on roll's own runner, which a runner's pass
+    /// can't stand for), only roll's own passes count. Errors count as none.
     pub(crate) fn ci_runner_scope(&self, repo_id: &str, spec: Option<&str>, trusted: bool) -> Option<String> {
         let env = spec.and_then(environment_of);
         match self.ci_runner_route(repo_id, env.as_deref(), trusted) {
-            Ok(Route::Runners { ids, .. }) if ids.len() == 1 => ids.into_iter().next(),
+            Ok(Route::Runners { ids, fallback: false }) if ids.len() == 1 => ids.into_iter().next(),
             _ => None,
         }
     }
@@ -302,6 +380,11 @@ impl Code {
                 }
                 Some(_) => {}
                 None => {
+                    // Given up elsewhere (its repo moved or went, a node gave it up): nothing will
+                    // claim it.
+                    if !store::still_waiting(self.db.sql(), &row.id).unwrap_or(true) {
+                        return Dispatched::Couldnt { cause: Cause::Roll, about: None, why: "its job for the repo's runners was given up before a runner took it".into(), runner: None };
+                    }
                     let waited = begun.elapsed();
                     let away = fallback && (waited >= cfg.claim_wait || !self.any_online(&job.repo.owner_id, &row.runners));
                     if away && store::cancel_waiting(self.db.sql(), &row.id).unwrap_or(false) {
@@ -357,7 +440,8 @@ impl Code {
                                 agent_proto::ci::Whose::Spec if about.is_some() => Cause::Spec,
                                 _ => Cause::Roll,
                             };
-                            // The runner's words are untrusted text: masked like output, and short.
+                            // The runner's words are untrusted text: bounded, masked like output, short.
+                            let why: String = why.chars().take(4096).collect();
                             let why: String = log.mask_text(&why).chars().take(500).collect();
                             RunnerEnd::Couldnt { cause, about: if cause == Cause::Spec { about } else { None }, why: format!("on runner {}: {why}", runner.name) }
                         }
@@ -412,7 +496,8 @@ impl Code {
     async fn ci_runner_start(&self, job: &RunnerJob<'_>, row: &JobRow, runner: &store::RunnerRow, attempt: i64, log: &RunLog, secrets: Option<&Arc<dyn SecretEnv>>) -> Result<(Start, Vec<String>), Startless> {
         let enabled = store::enabled(self.db.sql(), &row.repo_id).map_err(|e| Startless::Couldnt(Cause::Roll, None, format!("reading the repo's runners: {e}")))?;
         let Some(e) = enabled.iter().find(|e| e.runner.id == runner.id) else { return Err(Startless::Declined("the runner isn't enabled for the repo any more".into())) };
-        let mut env = job.env.clone();
+        let env = job.env.clone();
+        let mut values: Vec<(String, String)> = Vec::new();
         let mut masks = Vec::new();
         if let Some(environment) = job.environment {
             if !e.environments.iter().any(|x| x == environment) {
@@ -432,7 +517,7 @@ impl Code {
                         }
                         // roll.toml's own env wins, as on roll's runner.
                         if !env.iter().any(|(n, _)| *n == k) {
-                            env.push((k, v));
+                            values.push((k, v));
                         }
                     }
                 }
@@ -448,6 +533,21 @@ impl Code {
         if let Some(why) = crate::ci::logs::too_many_to_mask(&masks) {
             return Err(Startless::Couldnt(Cause::Spec, Some(About::Secrets), why));
         }
+        // The values go sealed to the key the runner's process made (its hello): a proxy or a log
+        // of this answer holds nothing.
+        let sealed_env = if values.is_empty() {
+            None
+        } else {
+            let Some(key) = runner.seal_key.as_deref() else {
+                return Err(Startless::Couldnt(Cause::Roll, None, format!("runner {} sent no seal key for its values: update roll on it", runner.name)));
+            };
+            let plain = zeroize::Zeroizing::new(serde_json::to_string(&values).unwrap_or_default());
+            match agent_proto::seal::seal_with(key, &Start::seal_context(&row.id, attempt as u32), &plain) {
+                Ok(s) => Some(s),
+                Err(e) => return Err(Startless::Couldnt(Cause::Roll, None, format!("sealing the values to runner {}: {e}", runner.name))),
+            }
+        };
+        drop(values);
         // Armed before the runner can send anything: output taken from here on is masked.
         log.mask(&masks);
         let grant = format!("rlg_{}", crate::chatops::random_hex(24));
@@ -469,6 +569,7 @@ impl Code {
             image: job.image.to_string(),
             run: job.command.to_string(),
             env,
+            sealed_env,
             cpus: job.cpus,
             memory_mb: job.memory_mb,
             timeout_ms: job.timeout.as_millis() as u64,

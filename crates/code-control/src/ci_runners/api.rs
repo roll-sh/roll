@@ -214,14 +214,36 @@ async fn disable(State(code): S, caller: Caller, Path((owner, repo, runner)): Pa
 // ── the runner's own calls ──
 
 /// `GET /v1/code/ci/connect`: the runner's WebSocket. Without an upgrade it says which runner
-/// the token is (`roll ci runner status`).
+/// the token is (`roll ci runner status`). A runner opening links faster than
+/// [`super::RECONNECT_EVERY`] here is answered 429.
 async fn connect(State(code): S, headers: HeaderMap, ws: std::result::Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>) -> Result<Response> {
     let runner = runner_of(&code, &headers)?;
     let Ok(ws) = ws else {
+        if let Err(r) = budget(&code, &runner.id, 1.0, 0.0) {
+            return Ok(r);
+        }
         let owner = crate::agents::store::owner_name(code.db.sql(), &runner.owner_id)?.unwrap_or_default();
         return Ok(Json(RunnerLogin { runner: runner.id, name: runner.name, owner }).into_response());
     };
+    if !code.ci_runners.may_connect(&runner.id) {
+        return Ok(slow_down(super::RECONNECT_EVERY, "this runner reconnects too often: wait"));
+    }
     Ok(ws.max_message_size(64 << 10).max_frame_size(64 << 10).on_upgrade(move |socket| super::link::serve(code, runner, socket)).into_response())
+}
+
+/// A 429 that says how long to wait.
+fn slow_down(wait: std::time::Duration, why: &str) -> Response {
+    let mut r = (StatusCode::TOO_MANY_REQUESTS, Json(json!({ "error": why }))).into_response();
+    if let Ok(v) = axum::http::HeaderValue::from_str(&wait.as_secs().max(1).to_string()) {
+        r.headers_mut().insert(header::RETRY_AFTER, v);
+    }
+    r
+}
+
+/// `calls` job calls and `bytes` of output from `runner`'s budget on this node, or the 429 to
+/// answer: one runner can't make a node do more than its budget allows, whatever it sends.
+fn budget(code: &Code, runner: &str, calls: f64, bytes: f64) -> std::result::Result<(), Response> {
+    code.ci_runners.spend(&code.config.ci_runners, runner, calls, bytes).map_err(|wait| slow_down(wait, "this runner calls roll too often: wait"))
 }
 
 /// The runner's job: its row, only when it's one of the runner's own owner's jobs that may go to
@@ -238,10 +260,13 @@ async fn small_body<T: serde::de::DeserializeOwned>(req: Request) -> Result<T> {
     serde_json::from_slice(&bytes).map_err(|e| Error::Invalid(format!("invalid JSON: {e}")))
 }
 
-/// Claim an attempt: answered with everything to run it (its values for this attempt only, and
-/// its grant), or 409 when another runner took it or it isn't waiting.
+/// Claim an attempt: answered with everything to run it (its values sealed to the runner's key,
+/// for this attempt only, and its grant), or 409 when another runner took it or it isn't waiting.
 async fn claim(State(code): S, Path((job, attempt)): Path<(String, String)>, headers: HeaderMap, req: Request) -> Result<Response> {
     let runner = runner_of(&code, &headers)?;
+    if let Err(r) = budget(&code, &runner.id, 1.0, 0.0) {
+        return Ok(r);
+    }
     let (j, attempt) = job_of(&code, &runner, &job, &attempt)?;
     let _: Value = small_body(req).await?;
     // The run waits on this node (on a cluster, the repo's owner): without it, nobody will read
@@ -270,13 +295,16 @@ async fn claim(State(code): S, Path((job, attempt)): Path<(String, String)>, hea
     }
 }
 
-fn renewed(code: &Code, cancel: bool) -> Json<Renewed> {
-    Json(Renewed { cancel, lease_ms: code.config.ci_runners.lease.as_millis() as u64 })
+fn renewed(code: &Code, cancel: bool) -> Response {
+    Json(Renewed { cancel, lease_ms: code.config.ci_runners.lease.as_millis() as u64 }).into_response()
 }
 
 /// Keep an attempt's lease. `cancel` says to stop it.
-async fn renew(State(code): S, Path((job, attempt)): Path<(String, String)>, headers: HeaderMap) -> Result<Json<Renewed>> {
+async fn renew(State(code): S, Path((job, attempt)): Path<(String, String)>, headers: HeaderMap) -> Result<Response> {
     let runner = runner_of(&code, &headers)?;
+    if let Err(r) = budget(&code, &runner.id, 1.0, 0.0) {
+        return Ok(r);
+    }
     let (j, attempt) = job_of(&code, &runner, &job, &attempt)?;
     let until = code_sql::now_ms() + code.config.ci_runners.lease.as_millis() as i64;
     match store::renew(code.db.sql(), &j.id, attempt, &runner.id, until)? {
@@ -297,9 +325,13 @@ struct Seq {
 }
 
 /// Output of a started attempt, numbered from 1: taken in order, once (a number sent again is
-/// answered and not taken twice). Before the attempt started, nothing is taken.
-async fn output(State(code): S, Path((job, attempt)): Path<(String, String)>, crate::api::Q(q): crate::api::Q<Seq>, headers: HeaderMap, req: Request) -> Result<Json<Renewed>> {
+/// answered and not taken twice), within the runner's budget of bytes. Before the attempt
+/// started, nothing is taken.
+async fn output(State(code): S, Path((job, attempt)): Path<(String, String)>, crate::api::Q(q): crate::api::Q<Seq>, headers: HeaderMap, req: Request) -> Result<Response> {
     let runner = runner_of(&code, &headers)?;
+    if let Err(r) = budget(&code, &runner.id, 1.0, 0.0) {
+        return Ok(r);
+    }
     let (j, attempt) = job_of(&code, &runner, &job, &attempt)?;
     if j.attempt != attempt || j.runner_id.as_deref() != Some(runner.id.as_str()) {
         return Err(Error::Conflict("this attempt isn't live".into()));
@@ -311,6 +343,10 @@ async fn output(State(code): S, Path((job, attempt)): Path<(String, String)>, cr
         _ => return Err(Error::Conflict("this attempt isn't live (it was lost, or it ended)".into())),
     }
     let data = axum::body::to_bytes(req.into_body(), MAX_OUTPUT_CALL).await.map_err(|_| Error::Invalid(format!("one output call carries at most {} KiB", MAX_OUTPUT_CALL >> 10)))?;
+    // Bytes, as well as calls: the runner sends the same piece again after a 429.
+    if let Err(r) = budget(&code, &runner.id, 0.0, data.len() as f64) {
+        return Ok(r);
+    }
     let waiter = code.ci_runners.waiter(&j.id).ok_or_else(|| Error::Conflict("this job isn't waiting any more".into()))?;
     let (tx, rx) = tokio::sync::oneshot::channel();
     waiter.send(Event::Output { attempt, seq: q.seq, data, reply: tx }).await.map_err(|_| Error::Conflict("this job isn't waiting any more".into()))?;
@@ -319,46 +355,89 @@ async fn output(State(code): S, Path((job, attempt)): Path<(String, String)>, cr
 }
 
 /// An attempt's end: taken once (fenced on the live attempt and its holder); the same end again
-/// is answered, a late or foreign one refused.
-async fn ended(State(code): S, Path((job, attempt)): Path<(String, String)>, headers: HeaderMap, req: Request) -> Result<Json<Value>> {
+/// is answered, a late or foreign one refused. The runner's words about why a job couldn't run
+/// go only to the run, where they're masked with the attempt's values: the job's row keeps how
+/// it ended, never what the runner said.
+async fn ended(State(code): S, Path((job, attempt)): Path<(String, String)>, headers: HeaderMap, req: Request) -> Result<Response> {
     let runner = runner_of(&code, &headers)?;
+    if let Err(r) = budget(&code, &runner.id, 1.0, 0.0) {
+        return Ok(r);
+    }
     let (j, attempt) = job_of(&code, &runner, &job, &attempt)?;
     let end: Ended = small_body(req).await?;
-    let text = serde_json::to_string(&end).unwrap_or_default();
+    let mut kept = end.clone();
+    if let agent_proto::ci::End::Couldnt { why, .. } = &mut kept.end {
+        why.clear();
+    }
+    let text = serde_json::to_string(&kept).unwrap_or_default();
     match store::end(code.db.sql(), &j.id, attempt, &runner.id, &text)? {
         Ending::Ended => {
             if let Some(w) = code.ci_runners.waiter(&j.id) {
                 let _ = w.send(Event::Ended { attempt, ended: end }).await;
             }
-            Ok(Json(json!({ "taken": true })))
+            Ok(Json(json!({ "taken": true })).into_response())
         }
-        Ending::Already => Ok(Json(json!({ "taken": false, "already": true }))),
+        Ending::Already => Ok(Json(json!({ "taken": false, "already": true })).into_response()),
         Ending::Refused => Err(Error::Conflict("this attempt isn't live (it was lost to its lease, or cancelled): its end isn't taken".into())),
     }
 }
 
 /// The attempt's tree, as `roll_fetch` packs it: only with the attempt's own grant, while it
-/// runs and before its deadline.
+/// runs, before its deadline, and at most [`store::MAX_TREE_FETCHES`] times (taken in the same
+/// write that checks the grant). At most [`super::RunnerConfig::tree_builds`] are packed on a node
+/// at once (503 past it, before anything is taken). The work tree is leased only while it's
+/// packed, into a file of its own; the answer is streamed from that file, so memory stays
+/// bounded whatever the tree's size, and a slow reader holds no lease.
 async fn tree(State(code): S, Path((job, attempt)): Path<(String, String)>, headers: HeaderMap) -> Result<Response> {
     let grant = bearer(&headers).filter(|t| t.starts_with("rlg_")).ok_or(Error::Unauthorized)?;
     let attempt: i64 = attempt.parse().map_err(|_| Error::Unauthorized)?;
-    let hash = hash_token(grant);
-    let j = store::job(code.db.sql(), &job)?.ok_or(Error::Unauthorized)?;
-    let live = j.state == "running" && j.attempt == attempt && j.grant_hash.as_deref() == Some(hash.as_str()) && code_sql::now_ms() < j.deadline;
-    if !live {
-        return Err(Error::Unauthorized);
+    let Ok(permit) = code.ci_runners.trees(&code.config.ci_runners).try_acquire_owned() else {
+        return Ok(slow_down_503());
+    };
+    // The holder's budget first: a fetch refused for it isn't one of the attempt's.
+    if let Some(r) = store::job(code.db.sql(), &job)?.and_then(|j| j.runner_id)
+        && let Err(resp) = budget(&code, &r, 1.0, 0.0)
+    {
+        return Ok(resp);
     }
+    let j = store::take_tree(code.db.sql(), &job, attempt, &hash_token(grant))?.ok_or(Error::Unauthorized)?;
     let cs = code.store.resolve_or_404(&j.repo_id, &j.changeset)?;
+    let dir = code.config.home.join("code").join("ci-trees");
+    // What a previous process left mid-answer goes, once per process, before anything is made.
+    static CLEARED: std::sync::Once = std::sync::Once::new();
+    CLEARED.call_once(|| {
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+    tokio::fs::create_dir_all(&dir).await.map_err(|e| Error::Internal(e.into()))?;
     let checkout = code.checkout(&j.repo_id, &cs).await.map_err(Error::Internal)?;
-    // The work tree is leased only while it's packed.
-    let bundle = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
-        let mut out = Vec::new();
-        roll_fetch::pack(&mut out, &Default::default(), Some(checkout.path()), roll_fetch::Limits::default())?;
+    let file = tokio::task::spawn_blocking(move || -> anyhow::Result<tempfile::NamedTempFile> {
+        let mut f = tempfile::Builder::new().prefix("tree-").tempfile_in(&dir)?;
+        roll_fetch::pack(std::io::BufWriter::new(f.as_file_mut()), &Default::default(), Some(checkout.path()), roll_fetch::Limits::default())?;
         drop(checkout);
-        Ok(out)
+        Ok(f)
     })
     .await
     .map_err(|e| Error::Internal(e.into()))?
     .map_err(Error::Internal)?;
-    Ok(([(header::CONTENT_TYPE, "application/gzip")], bundle).into_response())
+    let reader = tokio::fs::File::open(file.path()).await.map_err(|e| Error::Internal(e.into()))?;
+    // The file (removed when dropped) and the permit live as long as the answer's stream.
+    let body = futures::stream::unfold((reader, file, permit), |(mut r, f, p)| async move {
+        use tokio::io::AsyncReadExt;
+        let mut buf = vec![0u8; 64 << 10];
+        match r.read(&mut buf).await {
+            Ok(0) => None,
+            Ok(n) => {
+                buf.truncate(n);
+                Some((Ok::<_, std::io::Error>(bytes::Bytes::from(buf)), (r, f, p)))
+            }
+            Err(e) => Some((Err(e), (r, f, p))),
+        }
+    });
+    Ok(([(header::CONTENT_TYPE, "application/gzip")], axum::body::Body::from_stream(body)).into_response())
+}
+
+fn slow_down_503() -> Response {
+    let mut r = (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": "roll is packing as many trees as it may: try again shortly" }))).into_response();
+    r.headers_mut().insert(header::RETRY_AFTER, axum::http::HeaderValue::from_static("2"));
+    r
 }

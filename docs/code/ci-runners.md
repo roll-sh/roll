@@ -30,6 +30,13 @@ check to a runner when its repository enabled one.
 
    It connects out to roll and waits for jobs. `--slots N` (default 2, at most 16) is how many
    jobs it runs at once. `roll ci runner status --token-file …` says which runner a token is.
+   The token comes from `--token-file` or `ROLL_CI_RUNNER_TOKEN`, never a flag (anyone on the
+   machine sees a command line in `ps`).
+
+   **One process per runner.** A second `roll ci runner up` with the same token takes the link
+   over and the first one stops for good (it says so); two with the same token and `--state`
+   refuse to share it (`<state>/<runner id>.lock`). Several runners may share a `--state`: each
+   keeps its jobs under its own id.
 
 3. **Enable it for a repository** (the repository's managers):
 
@@ -122,7 +129,13 @@ A runner is untrusted by roll: roll checks every claim it makes against its own 
 - **Secrets.** A job's secret values go only to the job attempt they are for, over the runner's
   connection, to a machine the owner chose to trust with them. They're read by roll when that
   attempt is about to start, never earlier, and only for a secrets environment the repository's
-  managers let this runner receive (`--env`; **none by default**). A protected environment
+  managers let this runner receive (`--env`; **none by default**). They travel **sealed** to the
+  runner's process: it makes an X25519 key pair when it starts, keeps it in memory only, and
+  sends the public half in its `hello`; roll seals the attempt's values to it (`roll-seal-v1`,
+  the box roll code agents use for endpoint keys, bound to that job and attempt). A proxy that
+  ends TLS in front of roll, or a log of the claim's answer, holds no value. (A proxy that can
+  rewrite the `hello` can also read the runner's token: run the runner against roll over TLS
+  you trust.) A protected environment
   never reaches a check, a runner's included. On the machine they reach the job's container as
   Docker `--env NAME` values from the `docker` CLI's own environment, never on a command line (a
   value whose name the `docker` CLI reads itself, such as `HTTP_PROXY`, goes through a private
@@ -131,6 +144,11 @@ A runner is untrusted by roll: roll checks every claim it makes against its own 
 - **The runner's token** only opens its link and its jobs' calls: never git, the API, or another
   runner's jobs. It's stored by roll as a hash and looked up on every call; revoking the runner
   stops it at once and closes its link.
+- **A repository that moves to another owner**, or is deleted, keeps nothing of its old owner's
+  runners: their enablements, the fallback setting and every pass they kept there go in the
+  move's own transaction, and the jobs waiting or running for it are given up (roll's failure,
+  retried on the new owner's terms). A runner only ever counts for its own owner's repositories,
+  whatever is stored.
 
 ## What its results decide
 
@@ -143,7 +161,12 @@ A runner is untrusted by roll: roll checks every claim it makes against its own 
   least as much as the run being decided: roll's own passes stand for any run; a runner's passes
   stand only for runs that would go to that same runner (with two runners enabled, a run could
   go to either, so neither's passes stand for it, and two runners never read each other's). The
-  default branch's "nothing changed since its last pass" skip follows the same rule.
+  default branch's "nothing changed since its last pass" skip follows the same rule. **With the
+  fallback on, only roll's own passes are reused**: a run may then end up on roll's runner,
+  which a runner's pass can't stand for, so turning the fallback on costs the runner's reuse.
+- A runner's passes are kept apart from roll's (`ci_runner_results`, `ci_runner_main`), never in
+  what a node of an older release reads as roll's own: a cluster can be upgraded node by node
+  with runners enabled.
 - **Disabling the runner for a repository, or revoking it, voids its passes there** in the same
   transaction: nothing reuses them afterwards.
 - **Its warm state stays its own.** Nothing a runner produced is ever sent to roll's own runners
@@ -189,15 +212,23 @@ as a free run. You pay for your own machine.
 
 ## Limits
 
+A runner can make roll do only so much, whatever it sends: past a limit roll answers 429 (with
+`Retry-After`, which the runner waits out), 503, or closes the link.
+
 | What | Limit |
 | --- | --- |
 | Runners per owner | 100 |
 | Jobs a runner holds at once | its `--slots`, 16 at most |
 | A lease | 30 s, renewed every 10 s |
-| A link frame from a runner | 64 KiB |
-| One output call | 1 MiB |
+| Links of one runner | one (a newer one replaces it); opened at most every 2 s per node (429) |
+| A link's frames | 64 KiB each, 120 a minute (past it the link closes, 4429) |
+| A runner's presence written | at most every 15 s |
+| Waiting jobs offered per look | 32, looked for every 5 s or when one is queued on that node |
+| A runner's job calls (claims, renewals, output, ends, trees) | 20 a second per node, 200 at once (429) |
+| A runner's output | 4 MiB a second per node, 16 MiB at once (429); 1 MiB per call |
 | A job's output sent by a runner | 64 MiB (the log keeps 16 MiB) |
-| A job's tree | 2 GiB, 1,000,000 entries (code-git's limits) |
+| A job's tree | fetched at most twice per attempt (once, and once more after a failed transfer); packed to a file with the work tree leased only while it's packed, then streamed; 4 packed at once per node (503 past it); 2 GiB, 1,000,000 entries (code-git's limits) |
+| What a runner says about why a job couldn't run | 4 KiB read, masked, 500 characters kept on the run, never in the job's row |
 | Secrets environments a runner may receive per repository | 20 |
 
 ## What's not here yet

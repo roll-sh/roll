@@ -26,3 +26,5 @@ tokio.workspace = true
 tokio-rustls.workspace = true
 tokio-tungstenite = { workspace = true, features = ["rustls-tls-native-roots"] }
 tracing.workspace = true
+# The key an attempt's values are sealed to, wiped when the process ends.
+zeroize.workspace = true

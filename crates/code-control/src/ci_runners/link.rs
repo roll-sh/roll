@@ -1,7 +1,13 @@
 //! One runner's link (`GET /v1/code/ci/connect`): `hello` → `welcome`, then offers of the
 //! owner's waiting jobs this runner may take, pings both ways. 60 s without a frame from the
-//! runner drops it; a newer link of the same runner replaces it (4409); a revoked runner's link
-//! closes (4401). Offers say what a job needs, never what it holds: no tree, no values.
+//! runner drops it; a newer link of the same runner replaces it (4409: the older runner process
+//! stops); a revoked runner's link closes (4401). Offers say what a job needs, never what it
+//! holds: no tree, no values.
+//!
+//! What a runner can make roll do through it is bounded: one link per runner (and a new one at
+//! most every [`super::RECONNECT_EVERY`] per node), [`MAX_FRAMES`] frames a minute (past it the
+//! link closes, 4429), its presence written at most every [`SEEN_EVERY`], and one indexed query
+//! of its own waiting jobs per look.
 
 use super::store::{self, RunnerRow};
 use crate::Code;
@@ -15,13 +21,20 @@ const HELLO_WAIT: Duration = Duration::from_secs(10);
 const PING_EVERY: Duration = Duration::from_secs(20);
 const SILENCE: Duration = Duration::from_secs(60);
 /// How often a link looks for waiting jobs (a job made on this node wakes it at once).
-const LOOK_EVERY: Duration = Duration::from_secs(2);
+const LOOK_EVERY: Duration = Duration::from_secs(5);
 /// How long a runner counts as online after it was last heard.
 const ONLINE: i64 = 60_000;
+/// The least time between two writes of a runner's presence.
+pub const SEEN_EVERY: Duration = Duration::from_secs(15);
+/// Frames a runner may send a minute (it needs a pong every 20 s and a `room` per job).
+pub const MAX_FRAMES: u32 = 120;
+/// Waiting jobs offered per look.
+const OFFERS_PER_LOOK: i64 = 32;
 
 pub const CLOSE_REVOKED: u16 = 4401;
 const CLOSE_PROTOCOL: u16 = 4400;
 const CLOSE_REPLACED: u16 = 4409;
+const CLOSE_FLOOD: u16 = 4429;
 
 async fn close(mut socket: WebSocket, code: u16, reason: &str) {
     let _ = socket.send(Message::Close(Some(CloseFrame { code, reason: Utf8Bytes::from(reason) }))).await;
@@ -51,8 +64,20 @@ pub(crate) async fn serve(code: Arc<Code>, runner: RunnerRow, mut socket: WebSoc
         _ => return close(socket, CLOSE_PROTOCOL, "the first frame must be hello").await,
     };
     let slots = i64::from(hello.slots).clamp(1, store::MAX_LEASES);
-    let info = serde_json::to_value(&hello).unwrap_or_default();
-    if store::seen(code.db.sql(), &runner.id, Some((&info, slots)), code_sql::now_ms() + ONLINE).is_err() {
+    if hello.seal_key.len() > 64 {
+        return close(socket, CLOSE_PROTOCOL, "that isn't a seal key").await;
+    }
+    let mut info = serde_json::to_value(&hello).unwrap_or_default();
+    // Its machine as shown, bounded: what it said is the runner's own text.
+    if let Some(o) = info.as_object_mut() {
+        o.remove("seal_key");
+        for v in o.values_mut() {
+            if let Some(t) = v.as_str() {
+                *v = serde_json::Value::String(t.chars().take(200).collect());
+            }
+        }
+    }
+    if store::seen(code.db.sql(), &runner.id, Some((&info, slots, &hello.seal_key)), code_sql::now_ms() + ONLINE).is_err() {
         return close(socket, 1011, "roll couldn't record the runner").await;
     }
     let owner = crate::agents::store::owner_name(code.db.sql(), &runner.owner_id).ok().flatten().unwrap_or_default();
@@ -69,6 +94,8 @@ pub(crate) async fn serve(code: Arc<Code>, runner: RunnerRow, mut socket: WebSoc
     let mut offered: HashSet<(String, i64)> = HashSet::new();
     let mut free = slots;
     let mut heard = tokio::time::Instant::now();
+    let mut written = tokio::time::Instant::now();
+    let (mut window, mut frames) = (tokio::time::Instant::now(), 0u32);
     let mut ping = tokio::time::interval(PING_EVERY);
     let mut look = tokio::time::interval(LOOK_EVERY);
     loop {
@@ -79,10 +106,21 @@ pub(crate) async fn serve(code: Arc<Code>, runner: RunnerRow, mut socket: WebSoc
                 Some(None) => {}
                 Some(Some(f)) => {
                     heard = tokio::time::Instant::now();
+                    if heard.duration_since(window) >= Duration::from_secs(60) {
+                        (window, frames) = (heard, 0);
+                    }
+                    frames += 1;
+                    if frames > MAX_FRAMES {
+                        end(&code, &runner, n);
+                        return close(socket, CLOSE_FLOOD, "too many frames: this link sends more than a runner needs").await;
+                    }
                     match f {
-                        RunnerFrame::Pong => {
+                        // Presence is written now and then, whatever the runner sends.
+                        RunnerFrame::Pong if heard.duration_since(written) >= SEEN_EVERY => {
+                            written = heard;
                             let _ = store::seen(code.db.sql(), &runner.id, None, code_sql::now_ms() + ONLINE);
                         }
+                        RunnerFrame::Pong => {}
                         // It has room again: what it passed over is offered again.
                         RunnerFrame::Room { free: f } => {
                             free = i64::from(f).min(slots);
@@ -122,7 +160,7 @@ async fn offer(code: &Code, runner: &RunnerRow, socket: &mut WebSocket, offered:
     if free <= 0 {
         return true;
     }
-    let Ok(jobs) = store::waiting_for(code.db.sql(), &runner.owner_id, &runner.id) else { return true };
+    let Ok(jobs) = store::waiting_for(code.db.sql(), &runner.owner_id, &runner.id, OFFERS_PER_LOOK) else { return true };
     let mut sent = 0;
     for j in jobs {
         // Offers are a few beyond its room: another runner may take some first.

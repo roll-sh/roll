@@ -577,6 +577,7 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     // Databases from before runs could go to an owner's own runner: the record names it.
     ("ci_runs", "runner", "TEXT"),
     ("ci_runs", "runner_name", "TEXT"),
+    ("ci_runners", "seal_key", "TEXT"),
     // Host connections from before roll noticed a refused token and a token could be replaced.
     ("host_connections", "refused_at", "INTEGER"),
     ("host_connections", "replaced_at", "INTEGER"),
@@ -751,6 +752,7 @@ impl Db {
             for t in ["owner_tokens", "owner_redirects", "repo_redirects"] {
                 c.execute(&format!("DELETE FROM {t} WHERE owner_id = ?"), [id])?;
             }
+            crate::ci_runners::store::forget_owner(c, id)?;
             c.execute("DELETE FROM owners WHERE id = ?", [id])?;
             Ok(true)
         })
@@ -767,6 +769,8 @@ impl Db {
                 return Ok(NameClaim::Held(held));
             }
             c.execute("UPDATE repos SET owner_id = ?, updated_at = ? WHERE id = ?", params![to, now(), r.id])?;
+            // The old owner's CI runners: nothing of theirs counts, is offered or shows here now.
+            crate::ci_runners::store::forget_repo(c, &r.id)?;
             c.execute("DELETE FROM repo_redirects WHERE owner_id = ? AND name_lower = ?", params![to, name_lower])?;
             c.execute(
                 "INSERT INTO repo_redirects (owner_id, name_lower, repo_id) VALUES (?, ?, ?) ON CONFLICT (owner_id, name_lower) DO UPDATE SET repo_id = excluded.repo_id",
@@ -1002,6 +1006,7 @@ impl Db {
             c.execute("DELETE FROM ci_results WHERE repo_id = ?", [id])?;
             c.execute("DELETE FROM ci_history WHERE repo_id = ?", [id])?;
             c.execute("DELETE FROM ci_counters WHERE repo_id = ?", [id])?;
+            crate::ci_runners::store::forget_repo(c, id)?;
             Db::delete_repo_ci_runs(c, id)?;
             c.execute("DELETE FROM reviews WHERE repo_id = ?", [id])?;
             c.execute("DELETE FROM review_threads WHERE repo_id = ?", [id])?;

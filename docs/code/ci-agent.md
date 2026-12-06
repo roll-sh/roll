@@ -787,6 +787,18 @@ What P1 does differently from the text above, and why:
   it on a runner needs roll to compute those and send them with the attempt's grant ("The tree,
   layers and the grant" above): the next step. The runner's Docker keeps pulled images.
 - **The probe result** isn't in `hello`: with no warm state there's no overlay to probe.
+- **Secrets travel sealed**, as the design's agents model has it: the runner's process makes an
+  X25519 key pair in memory when it starts and sends the public half in `hello`; `start` carries
+  the values sealed to it (`agent_proto::seal`, bound to the job and attempt), never in the clear.
+- **The tree** is fetched at most twice per attempt (a compare-and-swap on the job's row in the
+  statement that checks the grant), packed to a file with the work tree leased only while it's
+  packed, streamed from that file, and at most `tree_builds` (4) are packed at once per node.
+- **A runner's default-branch passes** live in `ci_runner_main`, never in `ci_history`, which a
+  node of an older release reads as roll's own: a cluster upgrades node by node with runners on.
+- **What a runner can make roll do** is bounded per runner and node: one link (a newer replaces
+  it, and the older process stops), links opened at most every 2 s, 120 frames a minute,
+  presence written every 15 s at most, 20 job calls a second and 4 MiB of output a second (429),
+  one indexed query of its own waiting jobs per look.
 - **Hardening** is one definition: `ci_runner::docker::Hardening` (code-preview re-exports it), so
   a runner's job container and a roll node's check container get the same flags.
 

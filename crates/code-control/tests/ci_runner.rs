@@ -117,10 +117,15 @@ struct World {
 }
 
 async fn world(toml: &str) -> World {
+    world_with(toml, |_| {}).await
+}
+
+async fn world_with(toml: &str, f: impl FnOnce(&mut code_control::ci_runners::RunnerConfig)) -> World {
     let app = common::app_with(|c| {
         c.ci_runners.lease = Duration::from_millis(1500);
         c.ci_runners.claim_wait = Duration::from_millis(500);
         c.ci_runners.wait = Duration::from_secs(20);
+        f(&mut c.ci_runners);
     });
     app.repo("acme", "web").await;
     let repo = app.code.find_repo("acme", "web").unwrap();
@@ -149,16 +154,26 @@ type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<t
 
 /// The runner's link: hello, then the welcome.
 async fn link(w: &World, token: &str) -> Ws {
+    link_keyed(w, token).await.0
+}
+
+fn connect_request(w: &World, token: &str) -> tokio_tungstenite::tungstenite::http::Request<()> {
     let mut req = format!("{}/v1/code/ci/connect", w.url.replace("http://", "ws://")).into_client_request().unwrap();
     req.headers_mut().insert("authorization", format!("Bearer {token}").parse().unwrap());
-    let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
-    let hello = json!({ "type": "hello", "protocol": 1, "version": "test", "os": "linux", "arch": "x86_64", "slots": 2, "cpus": 4.0, "memory_mb": 8192 });
+    req
+}
+
+/// [`link`], with the secret half of the key its hello sent (what its values are sealed to).
+async fn link_keyed(w: &World, token: &str) -> (Ws, zeroize::Zeroizing<[u8; 32]>) {
+    let (secret, public) = agent_proto::seal::key_pair();
+    let (mut ws, _) = tokio_tungstenite::connect_async(connect_request(w, token)).await.unwrap();
+    let hello = json!({ "type": "hello", "protocol": 1, "version": "test", "os": "linux", "arch": "x86_64", "slots": 2, "cpus": 4.0, "memory_mb": 8192, "seal_key": public });
     ws.send(Message::text(hello.to_string())).await.unwrap();
     match ws.next().await {
         Some(Ok(Message::Text(t))) => assert!(t.contains("\"welcome\""), "{t}"),
         other => panic!("no welcome: {other:?}"),
     }
-    ws
+    (ws, secret)
 }
 
 /// The next offer on the link within `secs` (pings answered), if any.
@@ -360,15 +375,37 @@ async fn secrets_go_only_to_a_runner_allowed_their_environment_and_are_masked() 
     assert!(k.summary.as_deref().unwrap().contains("may receive the secrets environment staging"), "{k:?}");
     assert_eq!(secrets.reads.load(Ordering::SeqCst), 0, "nothing was read");
     assert!(offer(&mut ws, 2).await.is_none(), "nothing was offered");
-    // Allowed staging: its values go in that attempt's start, and the log masks them.
+    // Allowed staging: its values go in that attempt's start, sealed to the key of the process
+    // that said hello (never in the clear), and the log masks them.
+    drop(ws);
+    tokio::time::sleep(code_control::ci_runners::RECONNECT_EVERY).await;
+    let (mut ws, key) = link_keyed(&w, &token).await;
     enable(&w, "box", json!(["staging"])).await;
     let checks = check_change(&w, &via, json!({ "src/lib": { "content": "three" } }), true);
     let o = offer(&mut ws, 10).await.unwrap();
     let start = run_offered(&w, &token, &o, "token is s3cret-staging-value\n", 0).await;
-    assert!(start["env"].as_array().unwrap().iter().any(|kv| kv[0] == "DEPLOY_TOKEN" && kv[1] == "s3cret-staging-value"), "{start:?}");
+    assert!(!start.to_string().contains("s3cret"), "a value in the clear: {start}");
+    let sealed: agent_proto::SealedSecret = serde_json::from_value(start["sealed_env"].clone()).unwrap();
+    let context = agent_proto::ci::Start::seal_context(o["job"].as_str().unwrap(), o["attempt"].as_u64().unwrap() as u32);
+    let opened: Vec<(String, String)> = serde_json::from_slice(&agent_proto::seal::open_with(&key, &context, &sealed).unwrap()).unwrap();
+    assert_eq!(opened, vec![("DEPLOY_TOKEN".to_string(), "s3cret-staging-value".to_string())]);
+    assert!(agent_proto::seal::open_with(&agent_proto::seal::key_pair().0, &context, &sealed).is_err(), "another key opens nothing");
     let k = the(&checks.await.unwrap()).clone();
     let text = log_text(&w, &k).await;
     assert!(text.contains("token is ***") && !text.contains("s3cret"), "{text}");
+    // What a runner says about why a job couldn't run is masked where the run is, and never
+    // kept in the job's row.
+    let checks = check_change(&w, &via, json!({ "src/lib": { "content": "four" } }), true);
+    let o = offer(&mut ws, 10).await.unwrap();
+    let (job, attempt) = (o["job"].as_str().unwrap().to_string(), o["attempt"].as_u64().unwrap());
+    assert_eq!(call(&w, &token, &job_url(&job, attempt, "claim"), b"{}".to_vec()).await.0, StatusCode::OK);
+    let body = json!({ "end": { "kind": "couldnt", "whose": "runner", "why": "disk full near s3cret-staging-value" }, "prepare_ms": 1, "run_ms": 0 });
+    assert_eq!(call(&w, &token, &job_url(&job, attempt, "ended"), body.to_string().into_bytes()).await.0, StatusCode::OK);
+    let k = the(&checks.await.unwrap()).clone();
+    let summary = k.summary.clone().unwrap_or_default();
+    assert!(summary.contains("disk full near ***") && !summary.contains("s3cret"), "{summary}");
+    let kept: String = w.app.code.db.sql().query_row("SELECT ended_json FROM ci_runner_jobs WHERE id = ?", [&job], |r| r.get(0)).unwrap();
+    assert!(!kept.contains("s3cret") && !kept.contains("disk full"), "{kept}");
 }
 
 #[tokio::test]
@@ -399,6 +436,17 @@ async fn a_runners_passes_stand_only_for_its_own_runs_and_go_when_it_is_disabled
     };
     run_offered(&w, &token, &o, "ok\n", 0).await;
     assert_eq!(the(&checks.await.unwrap()).decision.as_ref().unwrap().kind, DecisionKind::Run);
+    // With the fallback on, a run may end up on roll's own runner: only roll's passes stand for
+    // it, even with one runner enabled.
+    let (s, _) = w.app.req("DELETE", "/v1/code/repos/acme/web/ci/runners/other", None, None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    w.app.req("PATCH", "/v1/code/repos/acme/web/ci/runners", Some(json!({ "fallback": true })), None).await;
+    let checks = check_change(&w, &via, files.clone(), true);
+    let o = offer(&mut ws, 10).await.unwrap();
+    run_offered(&w, &token, &o, "ok\n", 0).await;
+    assert_eq!(the(&checks.await.unwrap()).decision.as_ref().unwrap().kind, DecisionKind::Run, "box's pass doesn't stand with the fallback on");
+    w.app.req("PATCH", "/v1/code/repos/acme/web/ci/runners", Some(json!({ "fallback": false })), None).await;
+    enable(&w, "other", json!([])).await;
     // Disabled (both): their passes are void, and roll's own runner runs it.
     for name in ["box", "other"] {
         let (s, _) = w.app.req("DELETE", &format!("/v1/code/repos/acme/web/ci/runners/{name}"), None, None).await;
@@ -447,4 +495,122 @@ async fn with_the_fallback_on_a_check_whose_runners_are_away_runs_on_rolls_own()
     let checks = check_change(&w, &via, json!({ "src/lib": { "content": "two" } }), true).await.unwrap();
     assert_eq!(the(&checks).status, CheckStatus::Success);
     assert_eq!(via.here.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_repo_moved_to_another_owner_keeps_nothing_of_the_old_owners_runner() {
+    let w = world(TOML).await;
+    let token = register(&w, "box").await;
+    enable(&w, "box", json!([])).await;
+    let mut ws = link(&w, &token).await;
+    let via = Arc::new(Via::default());
+    let files = json!({ "src/lib": { "content": "two" } });
+    let checks = check_change(&w, &via, files.clone(), true);
+    let o = offer(&mut ws, 10).await.unwrap();
+    run_offered(&w, &token, &o, "ok\n", 0).await;
+    assert_eq!(the(&checks.await.unwrap()).status, CheckStatus::Success);
+    // A check waiting for box when the repo moves stops waiting (its job given up).
+    let waiting = check_change(&w, &via, json!({ "src/lib": { "content": "three" } }), true);
+    assert!(offer(&mut ws, 10).await.is_some());
+    let (s, v) = w.app.req("POST", "/v1/code/owners", Some(json!({ "name": "beta", "kind": "org" })), None).await;
+    assert!(s.is_success(), "{v}");
+    let (s, v) = w.app.req("POST", "/v1/code/repos/acme/web/transfer", Some(json!({ "owner": "beta" })), None).await;
+    assert!(s.is_success(), "{v}");
+    let k = the(&tokio::time::timeout(Duration::from_secs(10), waiting).await.expect("the waiting check ends").unwrap()).clone();
+    assert!(k.decision.as_ref().unwrap().errored, "{k:?}");
+    // Under beta: no runner shows, none is routed to, and box's pass stands for nothing.
+    let v = w.app.ok("GET", "/v1/code/repos/beta/web/ci/runners", None).await;
+    assert_eq!(v["runners"], json!([]), "{v}");
+    let repo = w.app.code.find_repo("beta", "web").unwrap();
+    assert_eq!(w.app.code.ci_runner_route(&repo.id, None, true).unwrap(), Route::Roll);
+    let (code, via2) = (w.app.code.clone(), via.clone());
+    let checks = tokio::spawn(async move {
+        let c = code.create_change_as(&repo, &Caller::Admin, &json!({ "title": "c", "message": "c", "files": files }), None, true).await.unwrap();
+        let cs = code.store.resolve_or_404(&repo.id, &c.head).unwrap();
+        let settings = code.settings(&repo).await;
+        let job = Job { repo: &repo, settings: &settings, stage: Stage::Change, cs, trusted: true, change: Some(&c), base: None, only: None, probe: false, changes: std::slice::from_ref(&c.number), rerun: None };
+        code.ci_check(&job, &*via2, &|| true, &|_| {}).await.unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(the(&checks).decision.as_ref().unwrap().kind, DecisionKind::Run, "box's pass doesn't stand under beta");
+    assert_eq!(via.here.load(Ordering::SeqCst), 1, "it ran on roll's own runner");
+    assert!(offer(&mut ws, 2).await.is_none(), "box is offered nothing of beta's");
+    let left: i64 = w.app.code.db.sql().query_row("SELECT COUNT(*) FROM ci_runner_results", (), |r| r.get(0)).unwrap();
+    assert_eq!(left, 0);
+}
+
+#[tokio::test]
+async fn a_tree_is_fetched_at_most_twice_and_few_are_packed_at_once() {
+    let w = world_with("[checks.a]\nimage = \"busybox\"\nrun = \"a\"\n[checks.b]\nimage = \"busybox\"\nrun = \"b\"\n", |c| c.tree_builds = 1).await;
+    let token = register(&w, "box").await;
+    enable(&w, "box", json!([])).await;
+    let mut ws = link(&w, &token).await;
+    let via = Arc::new(Via::default());
+    let _checks = check_change(&w, &via, json!({ "src/lib": { "content": "two" } }), true);
+    let (o1, o2) = (offer(&mut ws, 10).await.unwrap(), offer(&mut ws, 10).await.unwrap());
+    let grant = |o: &Value| {
+        let (w, token, o) = (&w, &token, o.clone());
+        async move {
+            let (job, attempt) = (o["job"].as_str().unwrap().to_string(), o["attempt"].as_u64().unwrap());
+            let (s, start) = call(w, token, &job_url(&job, attempt, "claim"), b"{}".to_vec()).await;
+            assert_eq!(s, StatusCode::OK, "{start}");
+            (job_url(&job, attempt, "tree"), start["grant"].as_str().unwrap().to_string())
+        }
+    };
+    let (t1, g1) = grant(&o1).await;
+    let (t2, g2) = grant(&o2).await;
+    let get = |path: &str, grant: &str| Request::builder().method("GET").uri(path).header("authorization", format!("Bearer {grant}")).body(Body::empty()).unwrap();
+    // One tree is being sent (its answer not read yet): another waits its turn (503).
+    let first = w.app.send(get(&t1, &g1)).await;
+    assert_eq!(first.status(), StatusCode::OK);
+    let busy = w.app.send(get(&t2, &g2)).await;
+    assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let bytes = axum::body::to_bytes(first.into_body(), 64 << 20).await.unwrap();
+    assert_eq!(&bytes[..2], &[0x1f, 0x8b]);
+    // The 503 spent nothing: the second tree still has both its fetches.
+    for _ in 0..2 {
+        let r = w.app.send(get(&t2, &g2)).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        axum::body::to_bytes(r.into_body(), 64 << 20).await.unwrap();
+    }
+    assert_eq!(w.app.send(get(&t2, &g2)).await.status(), StatusCode::UNAUTHORIZED, "a third fetch of one attempt");
+}
+
+#[tokio::test]
+async fn a_runner_that_floods_roll_is_slowed_and_cut_off() {
+    let w = world_with(TOML, |c| c.calls_per_sec = 1).await;
+    let token = register(&w, "box").await;
+    let mut ws = link(&w, &token).await;
+    // A second link at once is refused: links of one runner are spaced out.
+    match tokio_tungstenite::connect_async(connect_request(&w, &token)).await {
+        Err(tokio_tungstenite::tungstenite::Error::Http(r)) => assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS),
+        other => panic!("a second link at once: {:?}", other.map(|_| ())),
+    }
+    // Job calls past its budget (here 1 a second, 10 at once) are answered 429.
+    let mut slowed = 0;
+    for _ in 0..20 {
+        if call(&w, &token, &job_url("cij_none", 1, "renew"), b"{}".to_vec()).await.0 == StatusCode::TOO_MANY_REQUESTS {
+            slowed += 1;
+        }
+    }
+    assert!(slowed >= 9, "{slowed} of 20 refused");
+    // A link sending far more frames than a runner needs is closed.
+    for _ in 0..=code_control::ci_runners::link::MAX_FRAMES {
+        if ws.send(Message::text(json!({ "type": "pong" }).to_string())).await.is_err() {
+            break;
+        }
+    }
+    let closed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match ws.next().await {
+                Some(Ok(Message::Close(c))) => return c.map(|c| u16::from(c.code)),
+                Some(Ok(_)) => continue,
+                _ => return None,
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(closed, Some(4429));
 }

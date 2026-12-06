@@ -1,8 +1,9 @@
 //! `roll ci runner up` and `status`: this machine as one of an owner's CI runners
 //! (docs/code/ci-runners.md; the runner itself is `crates/ci-runner`).
 //!
-//! The token comes from `--token-file` (one line, a file only the runner's user reads) or
-//! `ROLL_CI_RUNNER_TOKEN`; it never reaches `docker` or a job. The runner needs the Docker CLI
+//! The token comes from `--token-file` (one line, a file only the runner's user reads) or the
+//! environment (`ROLL_CI_RUNNER_TOKEN`), never a flag (any user sees those in `ps`); it never
+//! reaches `docker` or a job. The runner needs the Docker CLI
 //! and a daemon its user may use (the `docker` group, or rootless Docker), never root. On Windows
 //! it says to run it in WSL or on a Linux machine: its jobs are Linux containers driven through
 //! paths and signals this build doesn't have there.
@@ -14,10 +15,8 @@ use std::path::PathBuf;
 
 #[derive(Args)]
 pub struct TokenArgs {
-    /// The runner's token (`rlci_…`): prefer --token-file, which keeps it out of `ps`.
-    #[arg(long, env = "ROLL_CI_RUNNER_TOKEN", hide_env_values = true, value_name = "rlci_…")]
-    token: Option<String>,
-    /// A file holding the runner's token (what `roll ci runner add` printed).
+    /// A file holding the runner's token (what `roll ci runner add` printed); without it, the
+    /// token comes from ROLL_CI_RUNNER_TOKEN.
     #[arg(long, value_name = "FILE")]
     token_file: Option<PathBuf>,
 }
@@ -37,10 +36,12 @@ pub struct Up {
 
 impl TokenArgs {
     fn token(&self) -> anyhow::Result<String> {
-        let t = match (&self.token_file, &self.token) {
-            (Some(f), _) => std::fs::read_to_string(f).map_err(|e| anyhow::anyhow!("reading {}: {e}", f.display()))?,
-            (None, Some(t)) => t.clone(),
-            (None, None) => anyhow::bail!("no runner token: --token-file <file> (what `roll ci runner add` printed), or ROLL_CI_RUNNER_TOKEN"),
+        let t = match &self.token_file {
+            Some(f) => std::fs::read_to_string(f).map_err(|e| anyhow::anyhow!("reading {}: {e}", f.display()))?,
+            None => match std::env::var("ROLL_CI_RUNNER_TOKEN") {
+                Ok(t) => t,
+                Err(_) => anyhow::bail!("no runner token: --token-file <file> (what `roll ci runner add` printed), or ROLL_CI_RUNNER_TOKEN"),
+            },
         };
         let t = t.trim().to_string();
         anyhow::ensure!(t.starts_with("rlci_"), "that isn't a runner token (rlci_…)");

@@ -33,7 +33,8 @@ use tokio_tungstenite::tungstenite::{self, Message, client::IntoClientRequest, p
 const MAX_FRAME: usize = 256 << 10;
 const SILENCE: Duration = Duration::from_secs(60);
 const WELCOME_WAIT: Duration = Duration::from_secs(30);
-const BACKOFF_MIN: Duration = Duration::from_secs(1);
+// roll refuses a runner's links closer together than 2 s (429): start there.
+const BACKOFF_MIN: Duration = Duration::from_secs(2);
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
 
 /// What runs a job's container.
@@ -87,6 +88,8 @@ pub enum Stop {
     Revoked,
     #[error("roll doesn't speak this protocol: {0}")]
     Protocol(String),
+    #[error("another `roll ci runner up` with this runner's token connected to roll: one process per runner")]
+    Replaced,
     #[error("{0}")]
     Config(String),
 }
@@ -145,6 +148,19 @@ pub(crate) struct Shared {
     pub claimed: Mutex<HashSet<(String, u32)>>,
     /// The runner's id, once welcomed.
     pub runner: std::sync::OnceLock<String>,
+    /// The key this process made when it started (never written anywhere): an attempt's values
+    /// come sealed to its public half, which `hello` carries.
+    pub seal: (zeroize::Zeroizing<[u8; 32]>, String),
+    /// The lock on this runner's state in `--state`, held while the process runs.
+    pub lock: std::sync::Mutex<Option<std::fs::File>>,
+}
+
+impl Shared {
+    /// Where this runner's jobs' trees go while they run: under its id, so runners sharing a
+    /// `--state` never touch each other's.
+    pub(crate) fn jobs(&self) -> PathBuf {
+        self.cfg.state.join(self.runner.get().map(String::as_str).unwrap_or("unwelcomed")).join("jobs")
+    }
 }
 
 /// Run until `stop` resolves (Ctrl-C, SIGTERM) or roll refuses the token. Jobs going when it
@@ -165,6 +181,8 @@ pub async fn up(cfg: Config, on: impl Fn(Event) + Send + Sync + 'static, stop: i
         running: Mutex::new(HashMap::new()),
         claimed: Mutex::new(HashSet::new()),
         runner: std::sync::OnceLock::new(),
+        seal: agent_proto::seal::key_pair(),
+        lock: std::sync::Mutex::new(None),
     });
     let result = tokio::select! {
         r = links(shared.clone()) => r,
@@ -176,7 +194,9 @@ pub async fn up(cfg: Config, on: impl Fn(Event) + Send + Sync + 'static, stop: i
             container::remove(&name).await;
         }
     }
-    let _ = std::fs::remove_dir_all(shared.cfg.state.join("jobs"));
+    if shared.runner.get().is_some() {
+        let _ = std::fs::remove_dir_all(shared.jobs());
+    }
     result
 }
 
@@ -220,7 +240,7 @@ async fn open(cfg: &Config) -> Result<Ws, LinkEnd> {
     }
 }
 
-async fn hello(cfg: &Config) -> RunnerHello {
+async fn hello(cfg: &Config, seal_key: &str) -> RunnerHello {
     let (cpus, memory_mb, docker, docker_error) = match cfg.engine {
         Engine::Fake => (4.0, 8192, Some("fake".to_string()), None),
         Engine::Docker => match container::machine().await {
@@ -238,6 +258,7 @@ async fn hello(cfg: &Config) -> RunnerHello {
         memory_mb,
         docker,
         docker_error,
+        seal_key: seal_key.to_string(),
     }
 }
 
@@ -248,7 +269,7 @@ fn text(f: &RunnerFrame) -> Message {
 /// One connection: whether roll welcomed it, or why it ended.
 async fn link(shared: &Arc<Shared>) -> Result<bool, LinkEnd> {
     let mut ws = open(&shared.cfg).await?;
-    let h = hello(&shared.cfg).await;
+    let h = hello(&shared.cfg, &shared.seal.1).await;
     ws.send(text(&RunnerFrame::Hello(h))).await.map_err(|e| LinkEnd::Retry(e.to_string()))?;
     let welcome = tokio::time::timeout(WELCOME_WAIT, next(&mut ws)).await.map_err(|_| LinkEnd::Retry("no welcome".into()))?;
     let runner = match welcome {
@@ -260,12 +281,19 @@ async fn link(shared: &Arc<Shared>) -> Result<bool, LinkEnd> {
         In::Frame(Err(why)) => return Err(LinkEnd::Retry(why)),
         In::Closed(code) => return Err(closed(code)),
     };
-    // The first welcome of this process: what a previous one left goes.
+    // The first welcome of this process: this runner's state is locked (one process per runner
+    // and `--state`), and what a previous process of it left goes.
     if shared.runner.set(runner.clone()).is_ok() {
+        let lock = shared.cfg.state.join(format!("{runner}.lock"));
+        let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock).map_err(|e| LinkEnd::Stop(Stop::Config(format!("{}: {e}", lock.display()))))?;
+        if file.try_lock().is_err() {
+            return Err(LinkEnd::Stop(Stop::Config(format!("another `roll ci runner up` runs as runner {runner} with this --state ({})", lock.display()))));
+        }
+        *shared.lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(file);
         if shared.cfg.engine == Engine::Docker {
             container::remove_leftovers(&runner).await;
         }
-        let _ = std::fs::remove_dir_all(shared.cfg.state.join("jobs"));
+        let _ = std::fs::remove_dir_all(shared.jobs());
     }
     let (done_tx, mut done_rx) = mpsc::channel::<()>(64);
     loop {
@@ -340,6 +368,7 @@ async fn next(ws: &mut Ws) -> In {
 fn closed(code: Option<u16>) -> LinkEnd {
     match code {
         Some(4401) => LinkEnd::Stop(Stop::Revoked),
+        Some(4409) => LinkEnd::Stop(Stop::Replaced),
         Some(4400) => LinkEnd::Stop(Stop::Protocol("roll refused this runner's hello: update roll".into())),
         Some(c) => LinkEnd::Retry(format!("roll closed the link ({c})")),
         None => LinkEnd::Retry("the link closed".into()),

@@ -1102,12 +1102,18 @@ impl Code {
             return;
         }
         let cs = cs_id(&job.cs);
+        // An owner's runner's pass is its own: kept apart from roll's (which `ci_history` holds,
+        // and a node of an older release reads as roll's), only while it's still enabled.
+        if let Some(runner) = runner {
+            if let Err(e) = crate::ci_runners::store::put_main(self.db.sql(), &job.repo.id, name, runner, key, &cs) {
+                warn!(repo = %job.repo.id, check = %name, error = %e, "recording a runner's pass on the default branch");
+            }
+            return;
+        }
         let key = key.to_string();
-        let runner = runner.map(str::to_string);
         if let Err(e) = self.db.update_ci_stats(&job.repo.id, name, |s| {
             s.main_key = Some(key.clone());
             s.main_cs = Some(cs.clone());
-            s.main_runner = runner.clone();
         }) {
             warn!(repo = %job.repo.id, check = %name, error = %e, "recording the default branch's pass");
         }
@@ -1275,15 +1281,22 @@ impl Code {
             // Passes stand only for runs trusted no more than where they ran: roll's own for
             // every run, an owner's runner's only for a run that would go to that same runner.
             let runner = self.ci_runner_scope(&job.repo.id, ctx.specs.get(name).map(String::as_str), job.trusted);
-            // The default branch: nothing it reads changed since its last pass there.
+            // The default branch: nothing it reads changed since its last pass there (roll's own,
+            // or the runner's this run would go to).
+            let main_pass = || -> Option<(String, Option<String>)> {
+                if stats.main_key.as_deref() == Some(k.as_str()) {
+                    return Some((stats.main_cs.clone().unwrap_or_default(), None));
+                }
+                let r = runner.as_deref()?;
+                let (inputs, cs) = crate::ci_runners::store::main_pass(self.db.sql(), &job.repo.id, name, r).ok()??;
+                (inputs == *k).then(|| (cs, Some(r.to_string())))
+            };
             if job.stage == Stage::Main
                 && !patterns.is_empty()
-                && stats.main_key.as_deref() == Some(k.as_str())
-                && stats.main_runner.as_ref().is_none_or(|r| Some(r) == runner.as_ref())
+                && let Some((from, from_runner)) = main_pass()
             {
-                let from = stats.main_cs.clone().unwrap_or_default();
                 let reason = format!("skipped: nothing under {} changed since {}, where it passed on {}", listed(&rule.paths), short(&from), job.repo.default_branch);
-                let d = Decision { kind: DecisionKind::Skipped, reason, from: Some(from), stage: Some("main".into()), retried: false, errored: false, unrunnable: false, run: None, from_run: None, from_runner: stats.main_runner.clone() };
+                let d = Decision { kind: DecisionKind::Skipped, reason, from: Some(from), stage: Some("main".into()), retried: false, errored: false, unrunnable: false, run: None, from_run: None, from_runner };
                 return Decided { check: finished(name, CheckStatus::Skipped, d), key, rank: 0.0, run: None };
             }
             // The same inputs passed already: the same tree, or the same files under its paths.
