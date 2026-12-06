@@ -28969,6 +28969,104 @@ part's processes each run once were not measured on PostgreSQL and are not count
 by the executor's shape they would be, as a plain Hash's input is. The cases above that vary on
 PostgreSQL itself stay the engine's one count.
 
+## A Sort under a LIMIT as tuplesort runs it: the heap, the tape or a quicksort by its memory (`cand/a362-19`, agent 362)
+
+`cand/a362-19`: one code commit (`b031b50745` on origin's `5cede999e9`) and this section; BENCH "A Sort under a LIMIT as tuplesort
+runs it" has the numbers. Round 31 found that a bounded sort (a Sort under a LIMIT:
+tuplesort_set_bound) whose bound doesn't fit work_mem gave other rows than PostgreSQL 18.6
+when keys repeat: PostgreSQL sorts every row on tape then (`external merge`), the engine kept
+its bounded heap (`top-N heapsort`). The coordinator asked for 18.6's rows and its Sort Method
+lines.
+
+**What tuplesort does** (puttuple_common; checked on the 18.6 image, the thresholds below at
+work_mem = 64 kB). A bounded sort starts like any other, its tuples in memory (TSS_INITIAL),
+their bytes counted. After each tuple:
+1. more than twice the bound of tuples came, or more than the bound and memory ran out
+   (LACKMEM): make_bounded_heap, and from there only the tuples that may still be among the
+   first `bound` are kept ("top-N heapsort");
+2. else, memory ran out or the tuple array is full and can't grow: the tuples go to tape and
+   the bound is never looked at again ("external merge": every row sorted, the LIMIT takes
+   the first);
+3. the input ends before either: a quicksort of every row.
+So a sort goes to tape when memory runs out at the bound's worth of tuples or fewer. The
+tuples of a bounded sort are aset.c chunks (TUPLESORT_ALLOWBOUNDED: they are freed one by
+one), a power of two with an 8-byte header, where an unbounded sort's are a bump context's:
+a tuple of two integers counts 40 bytes, not 24, and 1,024 of them with the 1,024-slot array
+fill 64 kB. `LIMIT 1023` there takes the heap as memory runs out at the 1,024th tuple;
+`LIMIT 1024` goes to tape. A sort of one column (tuplesort_begin_datum) counts nothing for a
+datum, so only the array can fill: it doubles to 2,048 slots, grows once more to 2,730 and
+no further, the heap is made for bounds up to 1,364 (2,729 tuples) and the sort goes to tape
+from 1,365.
+
+**What changed.**
+- `workmem::SortMem::put_bounded` is puttuple_common's TSS_INITIAL for a bounded sort (None:
+  the heap now; else `put`'s answer), `SortMem::array` the array's bytes, `put`'s tail moved
+  into `dump_run`.
+- `nodes::sort_input_bounded` counts each row's tuple while the sort is in its initial state
+  (`ExtSort::bounded_sizes`, the sort tuple as the unbounded sort sizes it: the columns
+  PostgreSQL's tuple has, the keys that aren't columns after them; `ExtSort::bounded` makes
+  the sizes aset chunks) and takes the outcome from `put_bounded`:
+  the heap (`pgsort::Bounded::heapify`, then the loop as it was); the tape (the rows so far
+  are put into an `ExtSort` with the keys evaluated for them, `put_extended`, never evaluated
+  twice; its own count reaches the same tuple and writes its first run there; the rest of the
+  input follows, and the Sort node gives the merge's rows as a full sort does); or the
+  quicksort (as before). After the heap is made rows are not sized, except under EXPLAIN
+  ANALYZE.
+- `exec::TopWish`: the wish a bounded sort sends a parallel scan below (`Node::topk_below`:
+  workers drop rows the sort's heap would discard) now carries the sort's word that its heap
+  is in use. A sort on tape or a quicksort takes every row, so workers drop none before it
+  (`parscan::Top::on`). The word is given from the start when the sort's tuples are of fixed
+  widths and twice the bound and one of the largest with their array take half of work_mem or
+  less (`workmem::bounded_heap_sure`: every doubling of the array is granted then and memory
+  can't run out before the heap is made), so integer and float top-k sorts prune as before;
+  otherwise (a varlena in the tuple: a vector search returning rows) it is given when the
+  heap is made, after at most twice the bound and one rows.
+  In `exec/parscan.rs` (agents 356 and 360 were told the lines): `Decode::topk`'s type, a
+  field and one condition in `Top`, two lines of `run_rows_in` reading `d.topk`.
+
+**EXPLAIN ANALYZE's memory of a bounded sort is tuplesort's count now**, which it wasn't for
+most inputs (found while checking the thresholds; `extsort::bounded_stats` is gone):
+- the tuple array as it had grown when the heap was made (`SortMem::array`), the tuples
+  kept, and the tuples make_bounded_heap replaced at the heap's top: it overwrites them
+  without freeing them, so they stay counted (`pgsort::Gone::Leaked`). None for rising keys,
+  every tuple past the bound for falling ones: `LIMIT 400` over two integers is 40 kB, 56 kB
+  or 51 kB by the input's order, where the engine said 40 kB for all.
+- a text key added nothing (the engine added the key's bytes again); a key that isn't a
+  column is a column of the sort's tuple (it counted the input's columns only);
+- one column passed by value: the array alone, 25 kB (the engine counted tuples);
+- one column passed by reference: nothing is counted for a datum coming and its chunk is
+  given back when it is freed, so the count ends below nothing, tuplesort_updatemax records
+  nothing and PostgreSQL prints `Sort Method: still in progress  Memory: 0kB`. The engine
+  prints that too.
+- a quicksort of a bounded sort: `SortMem::used`, the same count.
+
+**Checks.** Golden `a362_bounded_sort` recorded from 18.6: 45 EXPLAIN ANALYZE plans, every
+Sort Method / Memory / Disk line equal (the heap by the count and by memory, the tape, the
+quicksort, both datum sorts, text and resjunk keys, three input orders, 64 kB and the default
+work_mem with a bound of 120,000), and the rows of equal keys in each outcome's order.
+`a362_sort_scan` has its LIMIT / OFFSET statements with bounds that don't fit again. Unit
+tests: `a_bounded_sorts_first_tuples` (the thresholds above), `a_sure_heap_is_made`,
+`a_heap_made_early_keeps_the_same_rows` (a heap made as memory runs out holds what the heap
+made at twice the bound holds; every item kept, freed or leaked once).
+`parallel_scan::parallel_scans_of_modelled_heaps`: a vector search's sort whose bound doesn't
+fit, with workers: the serial run's rows, no row dropped. Checked quick-check on
+`cba9493939`, the code commit's tree before its message took the numbers: all ok (458 tests in
+12 binaries, the same under `verify-checked`, regress 51148/51150 with none newly differing,
+isolation 1647/1648, pg_dump 14609).
+
+**Measured** (BENCH; plain dist of `c26fdc9f8d` b22 against the change on it n23, alternated
+twice). Sorts under a LIMIT over 1M rows: +0.3% to +0.9% (0.768 -> 0.774 G for `ORDER BY a
+LIMIT 10`): the first rows sized, a worker's question before it drops a row. A bound of
+100,000 two-integer tuples at 4 MB: 4.303 -> 4.164 G and PostgreSQL's row where the engine
+gave another (`external merge  Disk: 17672kB`). Sorts without a bound level (+0.0% to +0.1%;
+`count(DISTINCT text)` +0.3%). TPC-H SF1's 22 65.923 -> 65.857 G, every hash equal. pgbench
+select-only level (35,279 / 36,067 -> 35,473 / 35,275 instructions a read at 5.8 foreign
+cores). On the golden's script the base build prints 39 of 45 Sort Method lines other than
+PostgreSQL's and 100 other result lines; the change none.
+
+**Left.** A window's sort row wider than PostgreSQL's (agent 361, round 31's note). An
+Incremental Sort's bounded sorts (`pgsort::IncrSort`) were not looked at.
+
 ## Sorts and aggregations over a scan, round 31: fixed-width sort keys as numbers, the rows from the scan's chunks; a scouting pass outside TPC-H (`cand/a362-18`, agent 362)
 
 `cand/a362-18`: two code commits and this section on origin's `9448fc735c`; BENCH "Sorts and

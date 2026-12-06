@@ -5427,6 +5427,91 @@ read's path but its projection's open.
 
 `tools/crash-binary.py` on n11 (seed 1, 7 rounds): ok.
 
+## A Sort under a LIMIT as tuplesort runs it: the heap, the tape or a quicksort by its memory (2026-12-06, agent 362)
+
+HANDOFF "A Sort under a LIMIT as tuplesort runs it" has what it means. The golden
+`a362_bounded_sort` holds these plans' EXPLAIN ANALYZE lines as PostgreSQL 18.6 prints them.
+
+### Sort Method of the golden's 45 plans (`bs`: 30,000 rows of `(id, k, f, t)`, `k` of 40 values; `bsa` / `bsd`: 12,000 rows, `k` rising / falling; `bst`: 5,000 rows, `t` of 10 characters, `u` of 100; `bsb`: 300,000 rows; "top-N": top-N heapsort Memory, "tape": external merge Disk)
+
+| work_mem | statement | PostgreSQL 18.6, and the engine now | the engine before |
+|---|---|---|---|
+| 4 MB | `SELECT k, id FROM bsa ORDER BY k LIMIT 100` | top-N 28kB | the same |
+| 4 MB | `SELECT k, id FROM bsd ORDER BY k LIMIT 100` | top-N 32kB | top-N 28kB |
+| 4 MB | `SELECT k, id FROM bs ORDER BY k LIMIT 100` | top-N 31kB | top-N 28kB |
+| 4 MB | `SELECT k, id FROM bsa ORDER BY k LIMIT 400` | top-N 40kB | the same |
+| 4 MB | `SELECT k, id FROM bsd ORDER BY k LIMIT 400` | top-N 56kB | top-N 40kB |
+| 4 MB | `SELECT k, id FROM bs ORDER BY k LIMIT 400` | top-N 51kB | top-N 40kB |
+| 4 MB | `SELECT k, id FROM bsa ORDER BY k LIMIT 1000` | top-N 88kB | the same |
+| 4 MB | `SELECT k, id FROM bsd ORDER BY k LIMIT 1000` | top-N 127kB | top-N 88kB |
+| 4 MB | `SELECT k, id FROM bs ORDER BY k LIMIT 1000` | top-N 115kB | top-N 88kB |
+| 4 MB | `SELECT k, id FROM bsa ORDER BY k LIMIT 5000` | top-N 580kB | the same |
+| 4 MB | `SELECT k, id FROM bsd ORDER BY k LIMIT 5000` | top-N 775kB | top-N 580kB |
+| 4 MB | `SELECT k, id FROM bs ORDER BY k LIMIT 5000` | top-N 713kB | top-N 580kB |
+| 4 MB | `SELECT k, id FROM (… id <= 800) g ORDER BY k LIMIT 400` | quicksort 56kB | the same |
+| 4 MB | `SELECT k, id FROM (… id <= 801) g ORDER BY k LIMIT 400` | top-N 51kB | top-N 40kB |
+| 4 MB | `SELECT k, id FROM (… id <= 0) g ORDER BY k LIMIT 400` | quicksort 25kB | the same |
+| 4 MB | `SELECT id FROM bst ORDER BY id LIMIT 100` | top-N 25kB | top-N 28kB |
+| 4 MB | `SELECT t FROM bst ORDER BY t LIMIT 100` | still in progress 0kB | top-N 31kB |
+| 4 MB | `SELECT u FROM bst ORDER BY u DESC LIMIT 100` | still in progress 0kB | top-N 49kB |
+| 4 MB | `SELECT t FROM (… id <= 150) g ORDER BY t LIMIT 100` | quicksort 25kB | quicksort 34kB |
+| 4 MB | `SELECT t FROM (… id <= 250) g ORDER BY t DESC LIMIT 100` | top-N 23kB | top-N 31kB |
+| 4 MB | `SELECT t, id FROM bst ORDER BY t LIMIT 400` | top-N 40kB | top-N 50kB |
+| 4 MB | `SELECT id, u FROM bst ORDER BY u LIMIT 400` | top-N 78kB | top-N 121kB |
+| 4 MB | `SELECT id, t FROM bst ORDER BY t COLLATE "C" LIMIT 400` | top-N 53kB | top-N 62kB |
+| 4 MB | `SELECT id, t FROM bst ORDER BY lower(t) LIMIT 400` | top-N 53kB | top-N 62kB |
+| 4 MB | `SELECT id FROM bst ORDER BY id % 7, t LIMIT 400` | top-N 70kB | top-N 53kB |
+| 64 kB | `SELECT k, id FROM bs ORDER BY k LIMIT 400` | top-N 51kB | top-N 40kB |
+| 64 kB | `SELECT k, id FROM bs ORDER BY k LIMIT 511` | top-N 58kB | top-N 44kB |
+| 64 kB | `SELECT k, id FROM bs ORDER BY k LIMIT 512` | top-N 58kB | top-N 69kB |
+| 64 kB | `SELECT k, id FROM bs ORDER BY k LIMIT 1000` | top-N 64kB | top-N 88kB |
+| 64 kB | `SELECT k, id FROM bs ORDER BY k LIMIT 1023` | top-N 65kB | top-N 88kB |
+| 64 kB | `SELECT k, id FROM bs ORDER BY k LIMIT 1024` | tape 576kB | top-N 137kB |
+| 64 kB | `SELECT k, id FROM bs ORDER BY k LIMIT 2012` | tape 576kB | top-N 175kB |
+| 64 kB | `SELECT k FROM bs ORDER BY k LIMIT 1023` | top-N 49kB | top-N 88kB |
+| 64 kB | `SELECT k FROM bs ORDER BY k LIMIT 1024` | top-N 64kB | top-N 137kB |
+| 64 kB | `SELECT k FROM bs ORDER BY k LIMIT 1364` | top-N 64kB | top-N 150kB |
+| 64 kB | `SELECT k FROM bs ORDER BY k LIMIT 1365` | tape 392kB | top-N 150kB |
+| 64 kB | `SELECT k FROM bs ORDER BY k LIMIT 4000` | tape 392kB | top-N 349kB |
+| 64 kB | `SELECT t, id FROM bs ORDER BY t LIMIT 400` | top-N 53kB | top-N 46kB |
+| 64 kB | `SELECT * FROM bs ORDER BY f, k LIMIT 400` | top-N 65kB | top-N 62kB |
+| 64 kB | `SELECT t, id FROM bs ORDER BY t LIMIT 500` | top-N 53kB | top-N 52kB |
+| 64 kB | `SELECT * FROM bs ORDER BY f, k LIMIT 500` | tape 1560kB | top-N 71kB |
+| 64 kB | `SELECT t, id FROM bs ORDER BY t LIMIT 600` | tape 1256kB | top-N 81kB |
+| 64 kB | `SELECT * FROM bs ORDER BY f, k LIMIT 600` | tape 1560kB | top-N 105kB |
+| 4 MB | `SELECT k, id FROM bsb ORDER BY k LIMIT 10 OFFSET 60000` | tape 5304kB | top-N 5417kB |
+| 4 MB | `SELECT k, id FROM bsb ORDER BY k LIMIT 10 OFFSET 120000` | tape 5304kB | top-N 10832kB |
+
+39 of the 45 lines were other than PostgreSQL's, and 100 lines of the script's results (the
+rows of equal keys where the sort goes to tape); none are now.
+
+### What it costs (plain dist of `c26fdc9f8d` b22, the change on it n23 `9a2c3d41b1`; b22 n23 b22 n23 in one hold, lane C; 1M rows, G user instructions, both passes within 0.006 G)
+
+| statement | b22 | n23 | |
+|---|---|---|---|
+| `SELECT a FROM bulk ORDER BY a LIMIT 10` | 0.768 | 0.774 | +0.8% |
+| `SELECT * FROM bulk ORDER BY c DESC, id LIMIT 10` | 2.460 | 2.471 | +0.5% |
+| `SELECT id FROM bulk ORDER BY a % 1000, c DESC LIMIT 10` | 3.301 | 3.312 | +0.3% |
+| `SELECT id, a FROM bulk ORDER BY a LIMIT 10 OFFSET 19990` | 3.300 | 3.320 | +0.6% |
+| `SELECT b, id FROM bulk ORDER BY b LIMIT 10 OFFSET 19990` | 3.195 | 3.223 | +0.9% |
+| `SELECT id, a FROM bulk ORDER BY a LIMIT 10 OFFSET 99990` | 4.303 | 4.164 | -3.3%, and PostgreSQL's row (`472321, 9999`; b22 gave `772321, 9999`): 100,000 tuples don't fit 4 MB, `external merge  Disk: 17672kB` |
+| `SELECT a FROM bulk ORDER BY a OFFSET 999999` (no bound) | 2.462 | 2.466 | +0.1% |
+| `SELECT b FROM bulk ORDER BY b OFFSET 999999` | 3.781 | 3.784 | +0.1% |
+| `SELECT id FROM bulk ORDER BY a % 1000, c DESC OFFSET 999999` | 5.133 | 5.135 | +0.0% |
+| `count(DISTINCT b)` | 5.342 | 5.356 | +0.3% |
+| the 100,000 groups | 2.536 | 2.533 | -0.1% |
+| the window query | 9.807 | 9.799 | -0.1% |
+
+The sorts under a LIMIT pay for the count: each of the first rows (twice the bound and one at
+most) is sized as PostgreSQL sizes its tuple, and a worker asks whether the heap is in use
+before it drops a row. A first version split `ExtSort::put` in two and cost the unbounded
+sorts 0.4 - 1.0% (its key loop inlined into the Sort node); `put` keeps its body.
+
+TPC-H SF1, the 22 (a warm-up pass, each query in its own window): 65.923 -> 65.857 G (-0.10%),
+every result hash equal; the largest q13 -1.14%, q11 +0.60%, q09 -0.30%. pgbench select-only,
+8 clients, scale 32, state b, instructions a read, b22 n23 b22 n23: 35,279, 35,473, 36,067,
+35,275 (5.8 foreign cores on the lane).
+
 ## Sorts and aggregations over a scan, round 31: fixed-width sort keys as numbers, the rows from the scan's chunks; a scouting pass outside TPC-H (2026-12-05, agent 362)
 
 HANDOFF "Sorts and aggregations over a scan, round 31" has what it means. Lane C, a server on
