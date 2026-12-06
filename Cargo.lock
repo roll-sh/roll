@@ -2112,6 +2112,7 @@ version = "0.1.0"
 dependencies = [
  "agent-host",
  "agent-proto",
+ "aho-corasick",
  "ammonia",
  "anyhow",
  "async-trait",
@@ -2264,6 +2265,7 @@ dependencies = [
  "bytes",
  "code-control",
  "code-review",
+ "code-sql",
  "code-store",
  "futures",
  "getrandom 0.4.3",

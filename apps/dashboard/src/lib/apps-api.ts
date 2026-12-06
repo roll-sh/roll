@@ -415,7 +415,7 @@ export interface Service {
   source: Source;
   build: Build;
   run: Run;
-  /** The template it was made from: `mysql` is MySQL on a volume, private for good, and a link to it gives `DATABASE_URL`. */
+  /** The template it was made from: `mysql` or `mongodb`, a database on a volume, private for good; a link to it gives `DATABASE_URL` (MySQL) or `MONGODB_URL`. */
   template?: ServiceTemplate;
   /** The private registry login its image pulls with (the password is never returned). */
   registry: { server: string; username: string } | null;
@@ -460,8 +460,8 @@ export interface ProjectImport {
   databases: Record<string, { kind: "postgres" | "redis" | "bucket" | "stream" | "nosql" | "search" }>;
 }
 
-/** A database roll runs as a service (docs/apps/README.md, "MySQL"). */
-export type ServiceTemplate = "mysql";
+/** A database roll runs as a service (docs/apps/README.md, "MySQL" and "MongoDB"). */
+export type ServiceTemplate = "mysql" | "mongodb";
 
 export interface NewService {
   project: string;
@@ -2218,7 +2218,7 @@ export const appsApi = {
   remove: (id: string) =>
     call<{ secrets: { deleted: string[]; kept: { environment: string; kept: string }[] } } | null>("DELETE", svc(id)),
   /** Move it to another project of the same owner (refused, naming them, while it's tied to its own). */
-  move: (id: string, project: string) => call<{ id: string; project: string; redeployed: { environment: string; deployment: string }[] }>("POST", `${svc(id)}/move`, { project }),
+  move: (id: string, project: string) => call<{ id: string; project: string; redeployed: { environment: string; deployment: string }[]; left_out?: string[] }>("POST", `${svc(id)}/move`, { project }),
   /** Offer it to a project of another owner, whose admin accepts it within 7 days. */
   offerTransfer: (id: string, project: string) => call<Transfer>("POST", `${svc(id)}/transfer`, { project }),
   serviceTransfers: (id: string) => call<Transfer[]>("GET", `${svc(id)}/transfers`),

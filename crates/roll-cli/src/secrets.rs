@@ -1333,7 +1333,8 @@ pub enum Requests {
         reason: Option<String>,
     },
     Close { id: String },
-    /// Ask the reviewers again after a reject (its author, or an admin): the rejects are dropped.
+    /// Ask the reviewers again after a reject (its author; someone else's, a standing admin signed in):
+    /// every review is dropped, approvals too, so each approver decides again.
     Reopen { id: String },
 }
 
@@ -2876,12 +2877,16 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
             println!("{}", serde_json::to_string_pretty(&v)?);
             return Ok(());
         }
-        let rows = v.as_array().cloned().unwrap_or_default();
+        // `{places, truncated}`; a server before it answered the places alone.
+        let rows = v["places"].as_array().or(v.as_array()).cloned().unwrap_or_default();
         if rows.is_empty() {
             println!("{key} isn't set anywhere you can read");
         }
         for p in rows {
             println!("{:<20} {:<14} {:<16} {:<28} v{:<4} {}{}", s(&p["project_name"]), s(&p["environment"]), s(&p["path"]), s(&p["key"]), p["version"], ago(p["updated_at"].as_i64().unwrap_or(0)), if p["linked"] == true { "  linked" } else { "" });
+        }
+        if v["truncated"] == true {
+            eprintln!("there are more: narrow the key (a longer prefix, or the exact key) to see the rest");
         }
         return Ok(());
     }

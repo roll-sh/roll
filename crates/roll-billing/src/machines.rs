@@ -41,14 +41,14 @@ impl Default for Prices {
         let n = |cents: i64| cents * NANOS_PER_USD / 100;
         Prices {
             shared: TierRates {
-                vcpu: n(64),
+                vcpu: n(44),
                 memory_gb: n(85),
-                disk_gb: n(4),
+                disk_gb: n(9),
             },
             vm: TierRates {
-                vcpu: n(144),
+                vcpu: n(124),
                 memory_gb: n(220),
-                disk_gb: n(4),
+                disk_gb: n(9),
             },
         }
     }
@@ -71,6 +71,23 @@ pub struct Size {
     pub vcpus: u32,
     pub memory_mb: u64,
     pub disk_gb: u32,
+}
+
+/// The largest disk any machine may have, whatever its plan (machines' own limit).
+pub const MAX_DISK_GB: u32 = 256;
+/// The largest disk every machine may have, however little its memory.
+pub const MIN_MAX_DISK_GB: u32 = 64;
+/// GB of disk a machine may have per GB of its memory past [`MIN_MAX_DISK_GB`]: up to 4 GB of
+/// memory takes 64 GB, 8 GB 128 GB, 12 GB 192 GB, and 16 GB or more reaches [`MAX_DISK_GB`].
+pub const DISK_GB_PER_MEMORY_GB: u32 = 16;
+
+/// The largest disk machines lets a machine of `memory_mb` have: [`DISK_GB_PER_MEMORY_GB`] per
+/// GB of memory (a part GB counts whole), at least [`MIN_MAX_DISK_GB`] and never past
+/// [`MAX_DISK_GB`]. The plan's `max_disk_gb` can hold it lower.
+pub fn max_disk_gb(memory_mb: u64) -> u32 {
+    let gb = u32::try_from(memory_mb.div_ceil(1024)).unwrap_or(u32::MAX);
+    gb.saturating_mul(DISK_GB_PER_MEMORY_GB)
+        .clamp(MIN_MAX_DISK_GB, MAX_DISK_GB)
 }
 
 impl Prices {
@@ -469,12 +486,20 @@ mod tests {
         };
         assert_eq!(usd(p.month(s(false, 2, 4, 8), true)), "5.000000000");
         assert_eq!(usd(p.month(s(true, 2, 4, 8), true)), "12.000000000");
-        assert_eq!(usd(p.month(s(true, 16, 64, 128), true)), "177.152000000");
-        assert_eq!(usd(p.month(s(true, 32, 128, 256), true)), "370.688000000");
+        assert_eq!(usd(p.month(s(true, 16, 64, 128), true)), "180.192000000");
+        assert_eq!(usd(p.month(s(true, 32, 128, 256), true)), "376.448000000");
         assert_eq!(
             usd(p.month(s(false, 2, 4, 8), false)),
-            "0.320000000",
+            "0.720000000",
             "asleep: the disk"
         );
+    }
+
+    #[test]
+    fn largest_disk_by_memory() {
+        for (gb, disk) in [(1, 64), (4, 64), (5, 80), (8, 128), (12, 192), (16, 256), (128, 256)] {
+            assert_eq!(max_disk_gb(gb * 1024), disk, "{gb} GB");
+        }
+        assert_eq!(max_disk_gb(4 * 1024 + 1), 80, "a part GB counts whole");
     }
 }

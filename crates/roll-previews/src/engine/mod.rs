@@ -888,7 +888,7 @@ impl Engine {
         let Ok(_one) = gate.clone().acquire_owned().await else { return };
         let Ok(r) = self.store.row(id) else { return };
         let Ok(s) = self.store.settings(&r.project_id) else { return };
-        if r.state != State::Ready || !s.github.screenshot || (self.store.screenshot_head(&r.id).ok().flatten().as_deref() == Some(r.build()) && !self.stories_due(&r).await && !self.flows_due(&r)) {
+        if r.state != State::Ready || !s.github.screenshot || (self.store.screenshot_head(&r.id).ok().flatten().as_deref() == Some(r.build()) && !self.stories_due(&r).await && !self.flows_due(&r).await) {
             return;
         }
         if self.take_screenshot(&r).await
@@ -1111,7 +1111,7 @@ impl Engine {
             let mut on_apps = self.apps.intercepted(&r.id).await;
             if let Some(x) = on_apps.as_mut().filter(|x| !x.refused.is_empty()) {
                 match self.masks(&r.id).await {
-                    Ok(values) => x.refused = x.refused.iter().map(|h| code_preview::runner::mask(h, &values)).collect(),
+                    Ok(values) => x.refused = x.refused.iter().map(|h| code_control::ci::mask(h, &values)).collect(),
                     Err(_) => x.refused.clear(),
                 }
             }
@@ -1140,7 +1140,7 @@ impl Engine {
                 let _ = self.store.log(&r.id, &format!("its code tried to reach {} hosts outside roll (refused)", fresh.len()));
                 continue;
             };
-            let fresh: Vec<String> = fresh.iter().map(|h| code_preview::runner::mask(h, &values)).collect();
+            let fresh: Vec<String> = fresh.iter().map(|h| code_control::ci::mask(h, &values)).collect();
             // `<host> private`: listed, but it resolves only to private addresses.
             let (private, unlisted): (Vec<String>, Vec<String>) = fresh.into_iter().partition(|h| h.ends_with(" private"));
             if !unlisted.is_empty() {

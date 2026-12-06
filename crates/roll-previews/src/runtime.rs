@@ -2232,12 +2232,15 @@ const FLAGS_COOKIE: &str = "roll_flags";
 const FLAGS_HEADER: HeaderName = HeaderName::from_static("x-roll-flags");
 
 /// `record`: where a recording can be kept sealed, the days this visitor's sessions are kept
-/// (0: none are; only a note takes a recording), or `None`: nothing is recorded.
-fn feedback_script(target: &str, guest: bool, own_screen: bool, record: Option<u32>, draft: bool, flags: &[crate::settings::FlagRule], flags_cookie: &str) -> Response {
+/// (0: none are; only a note takes a recording), or `None`: nothing is recorded. `canvas`: the
+/// project records canvases (`replay_canvas`).
+#[allow(clippy::too_many_arguments)]
+fn feedback_script(target: &str, guest: bool, own_screen: bool, record: Option<u32>, canvas: bool, draft: bool, flags: &[crate::settings::FlagRule], flags_cookie: &str) -> Response {
     // The recorder (a function, `recorder.js`) only where a recording can be kept sealed.
     let recorder = if record.is_some() { format!("({}\n)", include_str!("recorder.js")) } else { "null".to_string() };
     let js = include_str!("feedback.js")
         .replace("__ROLL_RECORDER__", &recorder)
+        .replace("__ROLL_CANVAS__", if canvas { "true" } else { "false" })
         .replace("__ROLL_TARGET__", &serde_json::to_string(target).unwrap_or_else(|_| "\"\"".into()))
         .replace("__ROLL_GUEST__", if guest { "true" } else { "false" })
         .replace("__ROLL_SCREEN__", if own_screen { "true" } else { "false" })
@@ -2823,12 +2826,13 @@ impl Runtime {
     }
 
     /// A running service's container and port, started if it sleeps: where a browser run joins
-    /// its network (a screenshot, an agent's run). `None` off Docker or for a service it doesn't run.
+    /// its network (a screenshot, an agent's run; a flows' run on a copy, `web@flows`). `None`
+    /// off Docker or for a service it doesn't run.
     async fn running_target(&self, preview: &str, service: &str) -> anyhow::Result<Option<(String, u16)>> {
         if self.iso.name() != "docker" {
             return Ok(None);
         }
-        let Some(host) = self.store.services(preview)?.into_iter().find(|s| s.name == service).map(|s| s.host) else { return Ok(None) };
+        let Some(host) = self.store.service_host(preview, service)? else { return Ok(None) };
         let me = self.me.upgrade().ok_or_else(|| anyhow::anyhow!("the preview runtime is stopping"))?;
         match me.ready(preview, service, self.cfg.wait).await {
             Ok(_) => {}
@@ -3242,6 +3246,9 @@ impl Runtime {
         let crops = crops_env(&opts.crops);
         if !crops.is_empty() {
             args.extend(["--env".into(), format!("CROPS={}", serde_json::to_string(&crops)?)]);
+        }
+        if opts.pages_only {
+            args.extend(["--env".into(), "PAGES_ONLY=1".into()]);
         }
         let mut input = login_line(opts)?;
         input.extend_from_slice(AXE_JS.as_bytes());
@@ -3920,6 +3927,7 @@ fn page_shots<'a>(asked: &[&String], said: &str, pngs: impl Iterator<Item = &'a 
                 play: None,
                 play_error: None,
                 play_step: None,
+                flow: None,
             };
             out.push(crate::ports::PageShot { path: s.path, png, errors: s.errors.min(10_000), report });
         }
@@ -4105,14 +4113,15 @@ async fn serve(rt: Arc<Runtime>, preview: String, service: String, mut req: Requ
         // a fork's code would be the one taking it (the upload refuses it too).
         let own_screen = rt.store.row(&preview).is_ok_and(|r| r.trusted);
         let (record, draft) = (rt.store.keeps_recordings(), rt.store.keeps_drafts());
+        let canvas = rt.store.row(&preview).and_then(|r| rt.store.settings(&r.project_id)).is_ok_and(|s| s.replay_canvas);
         // A signed-in team visitor's sessions, where the project keeps them.
         let sessions = match (req.extensions().get::<SignedIn>(), rt.engine(), rt.store.row(&preview)) {
             (Some(_), Ok(e), Ok(r)) => e.session_days(&r).ok().flatten(),
             _ => None,
         };
         return match t {
-            Feedback::Team(url) => feedback_script(url, false, own_screen, record.then_some(sessions.unwrap_or(0)), draft, &rt.flags_of(&preview), &rt.host_only(format!("{FLAGS_COOKIE}_{preview}"))),
-            Feedback::Guest(_) => feedback_script("", true, own_screen, record.then_some(0), draft, &rt.flags_of(&preview), &rt.host_only(format!("{FLAGS_COOKIE}_{preview}"))),
+            Feedback::Team(url) => feedback_script(url, false, own_screen, record.then_some(sessions.unwrap_or(0)), canvas, draft, &rt.flags_of(&preview), &rt.host_only(format!("{FLAGS_COOKIE}_{preview}"))),
+            Feedback::Guest(_) => feedback_script("", true, own_screen, record.then_some(0), canvas, draft, &rt.flags_of(&preview), &rt.host_only(format!("{FLAGS_COOKIE}_{preview}"))),
         };
     }
     // A team reviewer's note waits here for roll's window, and only whether it was posted goes

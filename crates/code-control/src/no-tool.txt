@@ -77,6 +77,7 @@ POST /v1/code/hosts/hooks/{repo}                                                
 GET /v1/code/owners/{owner}/hosts                                               a person's: an owner's host connections (their tokens)
 POST /v1/code/owners/{owner}/hosts                                              a credential: a host token, a person's to give
 DELETE /v1/code/owners/{owner}/hosts/{id}                                       a person's: an owner's host connections (their tokens)
+PUT /v1/code/owners/{owner}/hosts/{id}                                          a credential: a host token, a person's to give
 GET /v1/code/owners/{owner}/hosts/{id}/repos                                    a person's: the picker for connecting a repo with their token
 GET /v1/code/health                                                             the operator's health probe
 GET /v1/code/linear/oauth/callback                                              a person's: connecting Linear is OAuth in a browser
@@ -113,6 +114,7 @@ POST /v1/code/repos/{owner}/{repo}/learnings                                    
 DELETE /v1/code/repos/{owner}/{repo}/learnings/{id}                             a person's: learnings steer roll's reviewer, whose approval can count toward landing
 GET /v1/code/repos/{owner}/{repo}/paths/{rev}                                   the dashboard's file finder: list_tree and search_code cover it
 POST /v1/code/repos/{owner}/{repo}/ci/reset                                    a manager's: throws away what CI keeps for the repo (rare, after a bad landing)
+GET /v1/code/repos/{owner}/{repo}/ci/runs/{number}/log/stream                   a stream: MCP answers once (read_ci_log from `next` follows a running log)
 POST /v1/code/repos/{owner}/{repo}/queue/pause                                  an admin's: pausing the queue stops every landing
 POST /v1/code/repos/{owner}/{repo}/queue/resume                                 an admin's: the queue's pause
 GET /v1/code/repos/{owner}/{repo}/readme/{rev}                                  read_file reads it

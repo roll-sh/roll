@@ -52,7 +52,7 @@ pub struct AppEntry {
     /// new commit on `branch` (its default branch when none is named).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git: Option<String>,
-    /// Or one of roll's templates ([`crate::templates::TEMPLATES`]: `mysql`): its image, run
+    /// Or one of roll's templates ([`crate::templates::TEMPLATES`]: `mysql`, `mongodb`): its image, run
     /// settings and generated variables are filled in when the service is made.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template: Option<String>,
@@ -398,8 +398,9 @@ pub(crate) fn count_nodes(text: &str) -> Result<(), ProjectError> {
 }
 
 /// A Compose file as roll.toml text: image and build services as `[apps.<name>]`, Postgres and
-/// Redis containers as roll's own `[databases.<name>]` (linked from what depends on them), and
-/// notes on what isn't carried over (volumes, networks, commands, health checks).
+/// Redis containers as roll's own `[databases.<name>]` and MongoDB ones as the `mongodb`
+/// template's service (linked from what depends on them), and notes on what isn't carried over
+/// (volumes, networks, commands, health checks).
 pub fn compose_to_toml(text: &str) -> Result<(String, Vec<String>), ProjectError> {
     // Aliases expand as the file is read (a "billion laughs" file of a few KB is gigabytes): its
     // nodes are counted first, stopping at the budget, before any value is built.
@@ -422,6 +423,8 @@ pub fn compose_to_toml(text: &str) -> Result<(String, Vec<String>), ProjectError
             Some("postgres")
         } else if repo == "redis" || repo == "valkey" || repo.starts_with("redis-") {
             Some("redis")
+        } else if repo == "mongo" || repo == "mongodb-community-server" {
+            Some("mongodb")
         } else {
             None
         }
@@ -444,6 +447,12 @@ pub fn compose_to_toml(text: &str) -> Result<(String, Vec<String>), ProjectError
         }
     }
     let q = |s: &str| toml::Value::String(s.to_string()).to_string();
+    // The URL a link to a database of `kind` sets.
+    let sets = |kind: &str| match kind {
+        "postgres" => "DATABASE_URL",
+        "redis" => "REDIS_URL",
+        _ => "MONGODB_URL",
+    };
     let (mut out, mut notes) = (String::new(), Vec::new());
     for (k, svc) in services {
         let k = str_of(k).ok_or_else(|| err("a service's name isn't text"))?;
@@ -507,8 +516,7 @@ pub fn compose_to_toml(text: &str) -> Result<(String, Vec<String>), ProjectError
         // that won't exist, and a service's variables would win over the link's.
         let (vars, dropped_vars): (Vec<_>, Vec<_>) = vars.into_iter().partition(|(var, value)| {
             !linked.iter().any(|(host, (_, kind))| {
-                let own = if *kind == "postgres" { "DATABASE_URL" } else { "REDIS_URL" };
-                var == own || value.contains(&format!("@{host}:")) || value.contains(&format!("//{host}:")) || value.contains(&format!("@{host}/")) || value.contains(&format!("//{host}/"))
+                var == sets(kind) || value.contains(&format!("@{host}:")) || value.contains(&format!("//{host}:")) || value.contains(&format!("@{host}/")) || value.contains(&format!("//{host}/"))
             })
         });
         if !dropped_vars.is_empty() {
@@ -527,8 +535,13 @@ pub fn compose_to_toml(text: &str) -> Result<(String, Vec<String>), ProjectError
         }
     }
     for (k, (name, kind)) in &dbs {
+        if *kind == "mongodb" {
+            out.push_str(&format!("[apps.{name}]\ntemplate = \"mongodb\"\n\n"));
+            notes.push(format!("{k}: roll's mongodb template (private, on a volume, its password made and sealed) instead of a container; its link sets MONGODB_URL. It's new and empty: move its documents with mongodump and mongorestore"));
+            continue;
+        }
         out.push_str(&format!("[databases.{name}]\nkind = {}\n\n", q(kind)));
-        notes.push(format!("{k}: a roll {kind} database instead of a container; its link sets {}", if *kind == "postgres" { "DATABASE_URL" } else { "REDIS_URL" }));
+        notes.push(format!("{k}: a roll {kind} database instead of a container; its link sets {}", sets(kind)));
     }
     Ok((out, notes))
 }
@@ -571,6 +584,10 @@ mod tests {
         assert!(notes.iter().any(|n| n.starts_with("web: not carried over: volumes")), "{notes:?}");
         assert!(!web.variables.contains_key("DATABASE_URL") && notes.iter().any(|n| n.contains("DATABASE_URL left out")), "the link sets it: {notes:?}");
         assert!(compose_to_toml("services:\n  web_1:\n    image: a\n  web-1:\n    image: b\n").is_err(), "two services, one name");
+        // A MongoDB container is the mongodb template's service, linked; its URL is the link's.
+        let (text, _) = compose_to_toml("services:\n  api:\n    image: payload:3\n    environment:\n      MONGO_URL: mongodb://root:pw@mongo:27017/app\n    depends_on: [mongo]\n  mongo:\n    image: mongo:8\n").unwrap();
+        let f = parse_project(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
+        assert_eq!((f.apps["mongo"].template.as_deref(), f.apps["api"].links.as_slice(), f.apps["api"].variables.contains_key("MONGO_URL")), (Some("mongodb"), &["mongo".to_string()][..], false), "{text}");
         // A build's Dockerfile and stage are carried.
         let (text, _) = compose_to_toml("services:\n  api:\n    build:\n      context: ./api\n      dockerfile: Dockerfile.prod\n      target: runtime\n").unwrap();
         let b = parse_project(&text).unwrap_or_else(|e| panic!("{e}\n{text}")).apps["api"].build.clone().unwrap_or_default();

@@ -712,7 +712,7 @@ impl Secrets {
         }
         let dek = self.project(project)?;
         let now = self.db.now_ms()?;
-        self.db.write(|c| {
+        let env = self.db.write(|c| {
             let mut env = by_slug(c, project, slug)?;
             if let Some(n) = &change.name {
                 c.execute("UPDATE environments SET name = ? WHERE id = ?", [n, &env.id])?;
@@ -750,7 +750,13 @@ impl Secrets {
                 audit::record(c, self.keys()?, project, caller, "environment.rename", Some(new), None, &[], &format!("renamed {slug} to {new}"), now)?;
             }
             one(c, env)
-        })
+        })?;
+        // Rules name environments by slug: whoever reached it only by its old name (or reaches no
+        // `production`) has their dynamic leases there end now (members.rs).
+        if let Some(new) = change.slug.as_deref().filter(|s| *s != slug) {
+            self.env_narrowed(project, &env.id, &format!(", it was renamed from {slug} to {new}"));
+        }
+        Ok(env)
     }
 
     pub fn order_environments(&self, project: &str, order: &[String], caller: &Caller) -> Result<Vec<Environment>> {
@@ -776,6 +782,13 @@ impl Secrets {
     }
 
     pub fn set_policy(&self, project: &str, slug: &str, p: Policy, caller: &Caller) -> Result<Environment> {
+        self.set_policy_as(project, slug, p, true, caller)
+    }
+
+    /// [`Secrets::set_policy`], its approvers checked ([`Secrets::check_approvers`]); a restore
+    /// (`checked: false`) keeps an archive's as they were (one who isn't a member here never
+    /// approves, and is never mailed).
+    pub(crate) fn set_policy_as(&self, project: &str, slug: &str, p: Policy, checked: bool, caller: &Caller) -> Result<Environment> {
         caller.need(Action::Admin, &Scope::env(project, slug))?;
         self.decides_for_others(caller, &Scope::env(project, slug), &format!("/app/projects/{project}/secrets?env={slug}"), "changing who must approve an environment's changes")?;
         let approvals = p.approvals.unwrap_or(if p.protected { 1 } else { 0 });
@@ -783,7 +796,9 @@ impl Secrets {
             return Err(Error::BadRequest("approvals is 0–10".into()));
         }
         let approvers = p.approvers.unwrap_or_default();
-        if approvers.len() > 50 || approvers.iter().any(|a| a.is_empty() || a.len() > 200) {
+        if checked {
+            self.check_approvers(project, &Scope::env(project, slug), &approvers)?;
+        } else if approvers.len() > 50 || approvers.iter().any(|a| a.is_empty() || a.len() > 200) {
             return Err(Error::BadRequest("at most 50 approvers, each a principal".into()));
         }
         let ttl = p.approval_ttl_days.map(crate::folder_policy::approval_ttl).transpose()?;
@@ -795,7 +810,7 @@ impl Secrets {
         let now = self.db.now_ms()?;
         // Whether the URL may hear a decoy was used: set by someone who sees decoys.
         let session = self.sees_decoys(project, caller);
-        self.db.write(|c| {
+        let (out, narrowed) = self.db.write(|c| {
             let env = by_slug(c, project, slug)?;
             match &p.notify_url {
                 Some(Some(u)) => {
@@ -834,16 +849,24 @@ impl Secrets {
                 Some(event) => audit::record_event(c, self.keys()?, project, caller, "environment.policy", Some(slug), None, &[], &summary, now, event)?,
                 None => audit::record(c, self.keys()?, project, caller, "environment.policy", Some(slug), None, &[], &summary, now)?,
             }
+            // Protecting it takes it from every rule that reaches only unprotected environments
+            // (a developer's by default).
+            let narrowed = (p.protected && !env.protected).then(|| env.id.clone());
             let env = by_id(c, &env.id)?;
-            one(c, env)
-        })
+            Ok((one(c, env)?, narrowed))
+        })?;
+        // Their dynamic leases there end now, not when they expire (members.rs).
+        if let Some(id) = narrowed {
+            self.env_narrowed(project, &id, ", it was protected");
+        }
+        Ok(out)
     }
 
     /// Delete an environment. An ephemeral one goes at once, with everything in it (its leases
     /// revoked first). A standard one is kept for the recovery window (deleted_envs.rs): asked to
     /// confirm with `?confirm=<slug>` when it's protected or anything reads it (a key, a folder, a
     /// service, a sandbox, a sync, an identity or a token: the 409 names what breaks), and, where
-    /// its policy asks for approvals, opened as a change request.
+    /// its policy or a folder policy in it asks for approvals, opened as a change request.
     pub fn delete_environment(&self, project: &str, slug: &str, confirm: Option<&str>, caller: &Caller) -> Result<crate::deleted_envs::Deletion> {
         caller.need(Action::Delete, &Scope::env(project, slug))?;
         let dek = self.project(project)?;
@@ -857,10 +880,19 @@ impl Secrets {
         if (env.protected || !breaks.is_empty()) && confirm != Some(slug) {
             return Err(Error::Conflict("confirm_required", crate::deleted_envs::refusal(&env, &breaks, self.window_days())));
         }
-        if env.needs_request() {
+        // A folder policy's approvers decide its keys' delete, as a key's delete or a folder's
+        // would: the environment's delete is a request whose gates are its folder policies too.
+        let folders_gated = |c: &Conn<'_>| -> Result<bool> { Ok(!crate::folder_policy::all(c, &env.id)?.is_empty()) };
+        if env.needs_request() || self.db.read(folders_gated)? {
             return Ok(crate::deleted_envs::Deletion::Requested(Box::new(self.request_env_delete(project, &env, caller)?)));
         }
-        self.forget_environment(project, &env, caller, &|_| Ok(()))
+        // Checked again in the delete's transaction: a policy set meanwhile counts.
+        self.forget_environment(project, &env, caller, &|c| {
+            if by_id(c, &env.id)?.needs_request() || folders_gated(c)? {
+                return Err(Error::Conflict("approval_required", format!("{slug} has a change policy now: deleting it opens a change request, try again")));
+            }
+            Ok(())
+        })
     }
 
     /// An ephemeral environment and everything in it, at once (its leases revoked first).
@@ -1076,14 +1108,24 @@ impl Secrets {
         self.project(project)?;
         let now = self.db.now_ms()?;
         // On a protected environment, or in a folder with a change policy, imports change what it
-        // resolves to without a change: an admin's decision, like its policy. Checked in the write,
-        // so a policy added meanwhile counts.
-        let admin = caller.allows(Action::Admin, &Scope::at(project, slug, &path));
+        // resolves to without a change request: a standing admin's decision from their own session,
+        // like its policy (D16: never an elevation, a token or a call through roll MCP), bound to
+        // them (`created_by`, `Secrets::dead`), so it ends when they may no longer decide it.
+        // Checked again in the write, so a policy added meanwhile counts.
+        let guarded = |c: &Conn<'_>, env: &EnvRow| -> Result<bool> { Ok(env.protected || !crate::folder_policy::covering(c, &env.id, &[path.as_str()])?.is_empty()) };
+        let decided = match self.db.read(|c| guarded(c, &by_slug(c, project, slug)?))? {
+            true => {
+                let what = format!("changing what {slug}:{path} imports (it changes what a protected folder resolves to without approval)");
+                self.decides_for_others(caller, &Scope::at(project, slug, &path), &format!("/app/projects/{project}/secrets?env={slug}"), &what)?;
+                Some(self.maker_of(caller)?)
+            }
+            false => None,
+        };
         let dead = self.dead_exports("x.to_project = ?", project)?;
         self.db.write(|c| {
             let env = by_slug(c, project, slug)?;
-            if !admin && (env.protected || !crate::folder_policy::covering(c, &env.id, &[path.as_str()])?.is_empty()) {
-                return Err(Error::Forbidden(format!("imports into {slug}:{path} change what it resolves to without approval: an admin's to set")));
+            if decided.is_none() && guarded(c, &env)? {
+                return Err(Error::Conflict("conflict", format!("{slug}:{path} was protected meanwhile: its imports are a standing admin's to set, from their session")));
             }
             c.execute("DELETE FROM imports WHERE env_id = ? AND path = ?", [&env.id, &path])?;
             for (n, i) in list.iter().enumerate() {
@@ -1098,8 +1140,8 @@ impl Secrets {
                     },
                 };
                 c.execute(
-                    "INSERT INTO imports (env_id, path, position, from_env_id, from_path) VALUES (?, ?, ?, ?, ?)",
-                    params![env.id, path, n as i64, from.id, i.path],
+                    "INSERT INTO imports (env_id, path, position, from_env_id, from_path, created_by) VALUES (?, ?, ?, ?, ?, ?)",
+                    params![env.id, path, n as i64, from.id, i.path, decided],
                 )?;
             }
             ensure_folders(c, &env.id, &path, now)?;

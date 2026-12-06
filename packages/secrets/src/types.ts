@@ -302,6 +302,7 @@ export type ChangeRequest = {
   state: RequestState;
   items: Item[];
   reviews: Review[];
+  /** The people whose approval counts for one of its gates now (within its TTL, among its approvers). */
   approvals: number;
   approvals_needed: number;
   /** What it must pass: the environment's policy (no `path`) and each folder policy covering a key it changes. */
@@ -553,6 +554,8 @@ export type DeletedProject = { project: string; name: string; environment?: stri
 /** `POST …/recover`: the project is back; managed links got new credentials (`rotated`), or say which didn't. */
 export type Recovered = { project: string; name: string; recovered_at: number; rotated: number; rotation_failed: string[] };
 export type Place = { project: string; project_name: string; environment: string; path: string; key: string; version: number; updated_at: number; linked: boolean };
+/** `GET /v1/secrets/search?key=`: the places (by project, environment, folder and key), and `truncated` when there are more than these. */
+export type Found = { places: Place[]; truncated: boolean };
 /** One thing to fix (`GET …/health`), worst first: where, never a value. */
 /** How much a finding matters: `critical` and `serious` are to fix now (badges, Home, `roll secrets health`'s exit code), `warning` is worth a look. */
 export type FindingLevel = "critical" | "serious" | "warning";

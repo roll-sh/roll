@@ -14,7 +14,7 @@ import type { CodeInfo, Repo } from "./code-api";
 import { codeCall } from "./code-call";
 import { getToken, subscribeToken } from "./code-token";
 import { signedInHint } from "./public-pages";
-import { canWrite, isAdmin } from "./queue";
+import { canWrite, isAdmin } from "./code-perms";
 import { ROLL_API } from "./roll-api";
 import { hintIn } from "./signed-in-hint";
 

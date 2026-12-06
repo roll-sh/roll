@@ -539,14 +539,15 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **"Make a flow from this" under a real session replay (#2005, #1963)**: the settings side is
-   driven (#2024); the replay side needs a team visitor's recorded session. Run previews' e2e kept
-   (`pv-run.sh`) on a rolld from main, sign in through its outbox, browse the preview, then keep
-   the session as a flow, replay it, note a moment from it.
-2. **Other threads' dashboard work as it lands**: access's what-if before a policy save (#2023),
-   code hosts' token replace and Gitea reviews (#2015, #2018), roll CI's runs and live logs
-   (#2030), orgs and billing (#1988, #1996, #1989: a context switcher and owner pickers touch the
-   shell). Sweep, axe and drive each, and add their pages to `sweep.mjs` and `a11y.mjs`.
+1. **Other threads' dashboard work as it lands**: roll CI's pages (the code-hosting thread's next;
+   #2030 landed the client's types only), previews' project sessions list (their next), the code
+   hosts' agents' Add a project (#2015, swept; it needs a connected host to drive). Sweep, axe and
+   drive each.
+2. **A real flows run, driven (#2005, #2068)**: the settings side is driven with fixtures (#2024,
+   #2035, #2068). The previews thread has a recipe for a real run without a recording (a `flows` row
+   inserted on `scripts/preview-cost.sh`'s rolld): run it once disk allows Docker, then read the
+   flow's checkpoints in the visual review and its last run in the list. "Make a flow from this"
+   under a real recording still has no local recipe (the upload needs a team visitor's ticket).
 3. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
    groups and dialogs show at first render; the secrets thread's UI, mid-review); storage's pages
    borrowing tasks' `ui.tsx` (Drawer, `iconBtn`, `LoadMore`, `Spinner`) and with it `tasks-api`
@@ -847,6 +848,66 @@ own `scripts/preview-cost.sh` kept running, people signed in through a mail outb
   Postgres's version and branch, an argument's value) and `conventions.test.ts` fails a native
   `<select>` with no name: no `aria-label`, `aria-labelledby` or `id`, and no `<label>` (or a
   `Field` that renders one) around it (#2032).
+- Orgs, billing, `/app` and the GitHub-like pages (#1996), swept and scanned the hour they landed
+  (the harnesses moved to `/app` and took in the new org, billing, owner and repo pages): every
+  page holds at 390 and 1440 px. `/dashboard/…` is a 404 now, by the stack's own choice (roll
+  isn't released, so no redirects). axe found an owner's header facts in a `<dl>` with no terms (a
+  list now, #2037), and an empty, nameless link in every README heading whose `#x` went nowhere: the
+  API renders heading ids as `user-content-x`. The code-hosting thread is fixing the heading
+  anchors in `render.rs`; a README's own `[Install](#install)` links reach their headings in the
+  dashboard, on a click, on load and on back and forward (#2038).
+- Access's review before a policy save (#2023), driven with the what-if answered from a fixture
+  (`review-1206/whatif.mjs`): Save waits for the replay, Escape puts the field back unsaved, Save
+  saves. On a phone a changed request's route ran out of the review's panel and lost its last
+  segment; it wraps (#2039).
+- Orgs as people use them (#1996), driven on a rolld from main (another thread's build, linked, on
+  a copy of the home) with a mail outbox (`review-1206/orgs.mjs`, `orgs-check.mjs`): grace made an
+  org, invited bea by email, bea accepted from her own browser, grace switched to it. An org's Home
+  still read every project for its secrets to fix (grace's own `shop` key), its setup checklist,
+  attention, ideas and recently deleted; they read the context's projects now (`inContext()`,
+  tested). Leave and Remove a member were one click though they end leases and confined tokens;
+  they ask in roll's own dialog (the public frame mounts its own `ConfirmHost`). The only owner was
+  offered Leave the API refuses; same-named orgs read alike in the switcher; an invite's link was
+  cut (#2048). Billing answers 503 `billing_off` here, so its pages weren't driven.
+- The entry every page loads grew 433 KiB to 473 with #1996, by source against the commit before:
+  the public header (in the entry for route skeletons) took an account menu that imported the orgs
+  seam and through it the merge queue's whole view logic for two permission helpers. Those are
+  `lib/code-perms.ts`, the menu loads its orgs when it opens, and the shell guard covers the public
+  header: 462 KiB, Home 782 to 772 (#2049). The billing month on Home, the sidebar's billing view
+  and the switcher show at once and stay.
+- New organisation and an org's rename said `roll.sh/name` on a self-hosted install; they use #2015's
+  `useSiteHost`, and `conventions.test.ts` fails a `roll.sh/` in a component outside marketing
+  (#2053). The sweep and axe on main at 11:50 (after #2015, #2048, #2049, search's #1972): every
+  page clean at both widths and in both schemes, but the README heading anchor the code-hosting
+  thread fixed in `render.rs` (#2050; the local rolld predates it).
+- Previews' 26th review (#2035) reworked the flows editor (a flow read again with its values when
+  opened, "(a value is set)" in the list): driven again at both widths, nothing to change.
+- Billing with billing on, for the first time (`scripts/billing-fakes.mjs`, the local Stripe and
+  machines stand-ins, `sk_test_` only): bea and ada upgraded Free to Pro through its Checkout and
+  the plan, cap, table and the sidebar's card followed. Back from Checkout (`?checkout=done`) the
+  page said nothing, kept the parameter, and would have read Free if Stripe's webhook trailed the
+  redirect; it says "You're on Pro now", reads again until the plan changes, and drops the
+  parameter (#2058, tested).
+- Moving a project into an org or out of one was a click, though either changes who reaches it
+  (org members get its base role; leaving ends their leases and confined tokens). Both ask and say
+  so (#2059).
+- An org's billing as its owner, and billing's whole lifecycle, on the stand-ins (bea's org: Team
+  through Checkout; usage fed through the machines feed past the included $100; a failed payment,
+  the invoice paid, the subscription cancelled): overage, a projection held at the cap, the day the
+  cap is reached, spend by machine, a settled statement, the past-due banner and the fall back to
+  free all hold. Reached from an org's settings, its billing kept the person's own context (the
+  sidebar's card said their own Pro beside the org's Team); billing follows the page's owner now,
+  as projects did (`useFollowScope`, #2062). A failed payment showed only on billing and Home; the
+  sidebar's card says it on every page (#2064). The drives keep each person's session now
+  (`review-1206/lib-head.mjs.txt`), so sign-in codes aren't spent.
+- Billing and the org pages with real data at 390 and 1440 px, dark and light, with axe
+  (`review-1206/phone-billing.mjs`): on a phone the spend table hid what a machine was (it goes
+  under the resource now); the past-due banner was an `<li role="status">`, a list with no item in
+  it to axe (serious; the wrapper is the live region now), and on a phone its words were squeezed
+  beside its button; members' names and addresses were cut with no title, and your own row on
+  People squeezed your name to "bea y…" (#2066). Every one of those pages is clean after.
+- Previews' flows on a copy of their data (#2068): a run that couldn't use copies says why under
+  its flow, and one that did says "on a copy of the data"; driven at both widths, nothing to change.
 
 Looked at and fixed on 2026-12-02:
 - Other threads' new pages this week (MCP gateway's project servers and prompts, access's "who

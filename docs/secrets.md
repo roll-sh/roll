@@ -1517,6 +1517,18 @@ shared with the others, with both sides' consent:
 
 1. The owning project's admin **exports** a folder to a project: `PUT …/environments/{env}/exports?path=`
    `[{project}]` (admin on that folder; audited `exports.set`). `roll secrets exports add <project>`.
+   Sharing with a project it isn't shared with yet decides who reads the folder, so it's an admin's
+   on their standing role (D16: 403 for a time-boxed elevation; an admin's token acts on its
+   person's standing role). From a protected environment, or a folder under a change policy, it's
+   also their own signed-in call, as that folder's imports are (403 `needs_session` for any token,
+   an admin's or `roll login`'s, and for a call through roll's MCP server; the operator's token
+   is unchanged). The route's catalogue row stays `admin`: it can't tell a protected folder from
+   any other, and unsharing (a shorter list) is any admin's, a token's too, so an incident can end
+   a share at once. Each export is bound to who made it (`created_by`: the person, or a person's
+   token until it ends) and counts on every read only while they're still an admin of
+   the folder on their standing role: removed, demoted, or only elevated there, it stops (and an
+   elevation later never brings it back). Exports that stay keep their maker when the list
+   changes.
 2. That project's admin **imports** it like any folder, naming the project:
    `{"project": "<id>", "environment": "production", "path": "/shared"}` (admin on the importing
    folder, since every reader of it will read the shared values; refused with 403 unless the folder
@@ -2064,7 +2076,13 @@ A link is `{kind, ref, field, mode, options}`:
   who stays but is narrowed (a developer limited to `development`, an admin made viewer, an
   elevation ended) loses at once the leases issued to them, or through a token of theirs, in the
   folders they may no longer reveal, each a `lease.revoke` row naming them (`member_changed`, after
-  the role's change, outside any transaction); the ones their role still reveals keep working. A
+  the role's change, outside any transaction); the ones their role still reveals keep working. The
+  same goes when the environment changes under them: protecting it (a developer's role reaches
+  only environments that aren't protected) or renaming it (rules name environments by slug)
+  revokes, after the change commits, each live lease there whose holder (the person or token it
+  was issued to, as they are now) may no longer reveal its key, with a `lease.revoke` row saying
+  why ("…, it was protected"). Folder policies decide approvals, not who reads, so they narrow
+  nothing. A
   long-running consumer renews instead of restarting: `POST …/leases/{id}/renew` pushes the expiry
   out by the link's TTL (at most 30 days from issue), and the provider follows where the product
   enforces its own expiry (a Postgres role's `VALID UNTIL`). A resource no longer the project's (moved
@@ -2215,7 +2233,9 @@ person while they can sign in and their session allows it (an admin account alwa
 token as its person even once it ends, a token with no person by its own rules while roll-access
 honours it, the operator always. A writer who left, was narrowed or whose token ended stops the
 link: a live or dynamic key resolves to nothing, with a problem saying who linked it (never as the
-operator for them); a managed one isn't rotated (`relink`, 409, and `rotation_failing`) and keeps its
+operator for them), and a live one's part of its folder's digest moves to "lapsed" at once (the
+resource isn't read for the digest either), so `roll run --watch`, syncs and every watcher see the
+change; a managed one isn't rotated (`relink`, 409, and `rotation_failing`) and keeps its
 last credential until someone who may links it again. A leak's rotation goes on regardless: ending
 a leaked credential comes first. Health lists each such key (`link_lapsed`).
 
@@ -6527,7 +6547,14 @@ minutes.
 `roll secrets find STRIPE_KEY` (or `GET /v1/secrets/search?key=`) lists every project, environment
 and folder that holds a key, among those the caller may read (a token, its own project's), with its
 version, when it changed and whether it's linked: never its value. `STRIPE_*` finds every key that
-starts with `STRIPE_`. For rotating an organisation-wide key: where is it, so nothing is missed.
+starts with `STRIPE_`, case-sensitive as keys are (`stripe_*` finds nothing), on one node and in a
+cluster alike. For rotating an organisation-wide key: where is it, so nothing is missed.
+- Only the projects the caller's grant names are read (a token's project, a person's
+  memberships), as a key range on an index: other tenants' rows are never scanned. A token limited
+  to some keys finds those keys.
+- It answers `{places, truncated}`: at most 500 places, from at most 100,000 rows read. `truncated`
+  says there are more; narrow the key (a longer prefix, or the exact key) for the rest.
+- 30 searches a minute per caller, across every node (429 past it).
 In the dashboard, "Set everywhere…" under an exact key's places then gives each place one new value:
 one change per environment, a change request where it's protected, and a linked place rotated by
 its provider instead; each place's outcome is listed, so a refusal in one doesn't hide the rest.
@@ -6550,7 +6577,10 @@ open it.
   routes are public; the id is 120 random bits.
 - Creating, opening (with the opener's address) and revoking are in the project's audit log.
   `GET …/shares` lists a project's shares (never their ciphertext); `DELETE …/shares/{id}` revokes
-  one. A project has at most 200 open at once.
+  one: its maker's or a project admin's. The maker is the person, however they made it, so a
+  share `roll secrets share` made through `roll login` is revoked from their dashboard too, and
+  after `roll logout`. The same goes for cancelling a secret request and ending or renewing a
+  lease. A token with no person counts only as itself. A project has at most 200 open at once.
 - **It opens at its maker's rights now.** Opening checks that whoever made it may still `reveal`
   where it came from, or in the project for one without `from` (`registration_reaches`: a
   person's token stands for its person). One whose maker was removed, demoted or disabled ends
@@ -7362,8 +7392,17 @@ that follow from it:
   resource's own credential (`live` links: it affects every environment that links it). A link
   works only while its resource is on the project's canvas, checked on every read, issue and
   rotation.
-- **Protected environments.** Changing their imports needs `admin` (it changes what they resolve to
-  without a change). Checks and sandboxes resolve as a consumer that may not touch any protected
+- **Protected environments.** Changing what one imports, or what a folder under a change policy
+  imports (`PUT …/imports`), changes what it resolves to without a change request, so it decides
+  for its approvers, like its policy: a standing admin's from their signed-in session or the
+  operator's token (403 for a time-boxed elevation, D16; 403 `needs_session` for any token, an
+  admin's too, and for a call through roll's MCP server). The imports are bound to who set them
+  (`imports.created_by`, their person) and count on every read only while that person is still an
+  admin there on their standing role: an admin removed or demoted, or an account that can't sign in,
+  ends what they chose at once (its keys stop resolving through it, and the folder's digest moves).
+  Imports set before this, or where nothing was protected, keep counting as they are. A source
+  folder still needs `reveal` from whoever names it (another project's: shared with this one, and
+  `admin` here). Checks and sandboxes resolve as a consumer that may not touch any protected
   environment, so none reaches them through a reference, an import or a base either.
 - **Folders.** A caller limited to some folders sees only their changes, change items, requests,
   audit rows and the leases of their secrets.
@@ -7475,6 +7514,9 @@ maker both reach `admin` there. An admin account's review is recorded as the per
 so it counts while they're still an admin (or their session has `admin` there); only the
 operator's own (`ROLL_ADMIN_TOKEN`, no session) is recorded as `operator` and counts as
 recorded. An approver list names an admin by their `usr_…` (or a role), not as `operator`.
+Reviewing is itself a person's signed-in call (or the operator's token): any other token, and a
+call through roll's MCP server, gets 403 `needs_session`, asked by `review_request` as well as at
+the gate, so the tokens' and logins' approvals above are ones recorded before that.
 
 Approvals are counted **per person**, and kept from the request's author by person: a request
 and each review record the person behind their principal (`person`: a session's user, an admin
@@ -7569,7 +7611,10 @@ they read them, and they can't). When their account is disabled (an admin, SCIM)
 admin's or is deleted, rolld calls `Secrets::person_offboarded`, which runs the same hook in every
 project holding an open share, a live lease, a shared folder or a key bound to hosts they made
 (themselves, or a token or identity of theirs) and in their memberships' projects, never one only
-others made things in (`SecretsMemberRechecks` counts them): a disabled person counts as no
+others made things in (`SecretsMemberRechecks` counts them). It looks only at what's theirs:
+roll-access lists every grant they own, ended ones too (`Grants::try_grants_of`), and the
+identities those or they made, so it reads their rows alone, never every token's in the
+deployment; a lookup that fails is an error (rolld logs it), never "they made nothing". A disabled person counts as no
 member anywhere (docs/accounts.md, "Offboarding"). Enabled again, they get nothing back.
 
 So removing or demoting a member stops or narrows what they made at once. rolld asks roll-accounts
@@ -8201,29 +8246,57 @@ approval). A request:
 - needs `approvals` approvals from approvers other than its author (an empty approver list means any
   principal with `admin`). An approver named by role, `role:admin`, is anyone with that role **or a
   higher one** (an owner is above an admin, so `role:admin` counts owners; `role:owner` is owners
-  alone);
+  alone); one named by group, `group:<id>`, is anyone in that group now. An approver list (the
+  environment's `approvers`, a folder policy's) is checked when it's written: each is a member of
+  the project who may review there now (an admin of it on their standing role, `usr_…`), a group
+  that exists, a role (`role:admin`, `role:owner`…), `operator`, or a `token:`/`identity:` id; 400
+  for anything else, so a typo or someone outside the project is never named. A list must also
+  name someone who could approve now (a group with an admin of the project in it, a role someone
+  here has with admin there): one that names nobody is a 400 too, since its gate could never be
+  met and only a bypass would move a request; an empty list is by design (any admin). A restore keeps an
+  archive's lists as they were (one who isn't a member here never approves, and is never mailed);
 - **mails each person who may approve it** when it opens (every kind: a change, an environment's
-  delete, a leak's rotation), and again when it's reopened after a reject: the people named, those with a named role or higher, or (no approvers named) the
-  project's admins and owners; never its author, at most 20, once per request and person each time,
+  delete, a leak's rotation), and again when it's reopened after a reject: the project's members
+  named, in a named group, with a named role or higher, or (no approvers named) the project's admins
+  and owners; never its author, at most 20, once per request and person each time,
   queued in the request's own transaction and sent by the notifications worker through the
-  person's own account address (as an elevation mails its approvers). The mail names the keys, the
+  person's own account address (as an elevation mails its approvers). As each mail goes it's asked
+  again who the person is now, on their standing role: one who left the project, or can't read the
+  request's folder or any key it changes, is mailed nothing, and the mail names only the keys in
+  folders they may read. The mail names the keys, the
   environment, the folder and the request's message, with a link to it, never a value (a delete
   names the environment; a rotation, the key that leaked). No
   preference turns it off (none exists); tokens and identities aren't mailed. A request shows
-  `waiting_on_you` to a caller who may approve a gate that still needs approvals and hasn't
-  approved it yet (the dashboard's list marks it "waiting on you");
+  `may_review` to a caller who may review it now, as `…/review` decides (not its author, an
+  approver of one of its gates who is an admin of its scope on their standing role: never on an
+  elevation), and the dashboard offers Approve and Reject only on it; `waiting_on_you` to such a
+  caller while a gate they may approve still needs approvals and they haven't approved it (the
+  dashboard's list marks it "waiting on you"). Its `approvals` counts the people whose approval
+  counts for one of its gates now (within that gate's `approval_ttl_days`, among its approvers);
+  each gate's own count is in `gates`;
+- shows a reader only the items in folders they may read (a move's source folder too), since an
+  item's folder needn't be the request's; one that changes keys and none they may read isn't
+  listed, and is 404 to them;
 - **an approval counts for `approval_ttl_days`** (the environment's protection's, or a folder
   policy's: 1–30, 7 by default): an older one stops counting, in the request's view and when it's
   applied (409 `approval_required` then: ask again). Each gate shows its `approval_ttl_days`, and
   the request page marks an approval past it as expired;
 - **a reject is a review like any other**: the request is `rejected` while any current review
   rejects it, but a reviewer may still change theirs (an approve replaces their reject, and the
-  request follows), and its author (or an admin) may ask again with `POST …/requests/{id}/reopen`
-  (`roll secrets requests reopen ID`): the rejects are dropped, the approvals stand, the request is
-  `open` (or `approved` when those still meet its gates) and its approvers are mailed again.
-  Withdrawing it is still `…/close`;
+  request follows), and its author may ask again with `POST …/requests/{id}/reopen` (`roll secrets
+  requests reopen ID`): **every review is dropped, approvals as well as rejects**, the request is
+  `open`, and its approvers are mailed again, so each decides anew (a reject is a veto its author
+  can't step around by reopening; requests are immutable, so the answer to it is in the reviewers'
+  hands). Reopening someone else's request is a standing admin's from their signed-in session or
+  the operator's token (403 for an elevation, 403 `needs_session` for a token or a call through
+  roll's MCP server): it discards others' reviews. Withdrawing it is still `…/close` (its author,
+  or an admin there on their standing role);
 - applies as one change when approved (`…/apply`), and only if no key it touches changed since it
-  was opened (otherwise it is `stale` and must be refreshed);
+  was opened (otherwise it is `stale` and must be refreshed), and only while its author may still
+  make each change it carries, as they are now (their person; a person's token stands for them even
+  once it ends): one who left the project, was narrowed or demoted, or whose token with no person
+  was revoked makes it `stale` (409 naming them), whatever its approvals or a bypass: the
+  approvers vouched for a change from someone on the team;
 - can be applied without approvals by a caller with `admin` passing `{"bypass": true, "reason":
   "…"}` (`roll secrets requests apply ID --bypass --reason …`). With a **`bypass` list** on the
   environment's protection (`{"bypass": ["usr_…", "group:<id>", "role:owner"]}`, at most 50; a role
@@ -8276,8 +8349,10 @@ and every folder policy covering a key it changes; each needs its own approvals 
 approvers (`gates: [{path?, approvals, approvers?, approved}]` on the request), a reviewer must be
 an approver of at least one of them, and applying checks the gates as they are then (a policy added
 after the approvals still has to be met). Every way to change a covered key goes through a request:
-writes, deletes (deleting a covered folder, or one holding one, is refused), a promotion (it opens
-a request), and setting a covered folder's imports needs `admin`, as on a protected environment. A
+writes, deletes (deleting a covered folder, or one holding one, is refused; deleting an environment
+with a folder policy in it opens a change request whose gates are its folder policies, as a
+protected environment's delete does), a promotion (it opens a request), and setting a covered
+folder's imports is a standing admin's decision, as on a protected environment (below). A
 reviewer needs `admin` on each folder the request changes (a folder's own admin reviews its
 folder's requests), and a review counts only for the gates whose scope its reviewer is admin of:
 an admin of `/payments` approves for `/payments`' gate, never for a protected environment's own
@@ -8811,7 +8886,7 @@ isn't in the workspace is 404.
 | `POST /environments/{env}/folders` | `{path}` | 201 `Folder` |
 | `DELETE /environments/{env}/folders?path=&retire_now=` | | `{change: Change \| null}` (`retire_now=true`: every key's, as a delete's; other people's personal values under it go too, but `keys` counts only shared keys and the caller's own, and `change` is `null` when it deleted only others', as the change view shows it) |
 | `GET /environments/{env}/imports?path=` | | `Import[]` |
-| `PUT /environments/{env}/imports?path=` | `Import[]` | `Import[]` |
+| `PUT /environments/{env}/imports?path=` | `Import[]` | `Import[]` (`write` here, `reveal` at each source; on a protected environment or a folder under a change policy, a standing admin's signed-in session or the operator: 403 for an elevation, 403 `needs_session` for a token or a call through roll MCP; bound to who set them) |
 | `GET /environments/{env}/exports?path=` | | `Export[]` |
 | `POST /backup` | `{recipient}` | `{sealed, context, warnings}`: the whole project, sealed to `recipient` (admin and reveal over the whole project: `admin` alone is a 403; archive version 2, at most 48 MiB before sealing, else 409 `limit`; a token's carries registrations and encryption keys by name only and syncs without their credentials, `warnings` naming them) |
 | `POST /backup/verify` | `Archive` (an opened backup; a body up to 65 MiB) | `{project, at, v, environments, keys, registrations, identities, syncs, refused, names, settings, left_out, live_keys}` (admin and reveal over the whole project; nothing written; 10 a minute for anyone but the operator, then 429): each part `{archive, live, missing, extra, changed, counts}`, by name; a token's has `names: false`, counts only and no `refused` |
@@ -8860,10 +8935,10 @@ isn't in the workspace is 404.
 | `POST /environments/{env}/requests/{id}/review` | `{verdict: "approve"\|"reject", comment?}` | `Request` |
 | `POST /environments/{env}/requests/{id}/apply` | `{bypass?, reason?}` (`reason` required with `bypass`, audited; `bypass` as rollback's) | `Request` |
 | `POST /environments/{env}/requests/{id}/close` | | `Request` |
-| `POST /environments/{env}/requests/{id}/reopen` | | `Request` (its author or an admin; 409 unless it's `rejected`: the rejects dropped, `open` or `approved`, its approvers mailed again) |
+| `POST /environments/{env}/requests/{id}/reopen` | | `Request` (its author, or a standing admin from their signed-in session or the operator: 403 for an elevation, 403 `needs_session` for a token or a call through roll MCP; 409 unless it's `rejected`: every review dropped, `open`, its approvers mailed again) |
 | `GET /links` | | `LinkTarget[]` |
 | `GET /leases` | | `Lease[]` |
-| `DELETE /leases/{id}` | | 204 (whoever may delete there, or the caller it was issued to while it may still reveal there; 403 for another's) |
+| `DELETE /leases/{id}` | | 204 (whoever may delete there, or the person it was issued to, from any of their sessions and tokens, while they may still reveal there; 403 for another's) |
 | `POST /leases/{id}/renew` | `{ttl_minutes?}` | `Lease` (as ending one: `delete` there, or the caller it was issued to with `reveal`) |
 | `GET /placeholders` | | `PlaceholderRecord[]`, newest first, where the caller may read (never the placeholder) |
 | `DELETE /placeholders?consumer=` | | `{ended}`: the consumer's live placeholders the caller may `delete` |
@@ -8886,7 +8961,7 @@ isn't in the workspace is 404.
 | `PUT /required` | `Required[]` | `Required[]` (replaces the list; `admin`) |
 | `GET /shares` | | `Share[]` newest first |
 | `POST /shares` | `{ciphertext, note?, views?, ttl_minutes?, from?: {environment, path?, key}}` | 201 `Share` (`from`: the key the value came from, `reveal` there) |
-| `DELETE /shares/{id}` | | 204 |
+| `DELETE /shares/{id}` | | 204 (whoever made it, from any of their sessions and tokens, or an admin; 403 for another's) |
 | `GET /syncs` | | `{syncs: Sync[], kinds: SyncKind[]}` |
 | `POST /syncs` | `NewSync` | 201 `Sync & {signing_secret?}` (shown once; `admin`) |
 | `POST /syncs/preview` | `NewSync` | `{names, credentials, missing_credentials, unknown_keys}`: what it would push, before it exists (`admin`; names only, the platform isn't called) |
@@ -8897,7 +8972,7 @@ isn't in the workspace is 404.
 | `POST /v1/secrets/shares/{id}/open` (public) | | `{ciphertext}` (one open used) |
 | `POST /environments/{env}/value-requests?path=` | `NewValueRequest` | 201 `ValueRequest` with its `token` (`rlq_…`, only here) and `link` (`write` on the folder) |
 | `GET /value-requests` | | `ValueRequest[]` newest first (never a key or a token) |
-| `DELETE /value-requests/{id}` | | 204 (whoever asked, or an admin of the folder) |
+| `DELETE /value-requests/{id}` | | 204 (whoever asked, from any of their sessions and tokens, or an admin of the folder) |
 | `GET /v1/secrets/value-requests/{token}` (public) | | `{id, note, keys, expires_at, public_key, asked_by, project}` (who asked and the project, as roll knows them now); 404 for anything but a live token; 410 `gone` once answered, expired or cancelled, or once whoever asked can't write there (which closes it) |
 | `POST /v1/secrets/value-requests/{token}/answer` (public) | `{values: Record<string, Sealed>}` | 204; 410 `gone`; 429 past 5 a minute per request or 10 per address |
 | `GET /audit/verify?since=` | | `AuditVerification`: the chain walked from its start (or the last digest before `since`) and the first break; `legacy` (digests the issuer key signed before the digest key) and `pulled` (digests on pulled keys, and the good digest covering each) when there are any |
@@ -9027,7 +9102,7 @@ isn't in the workspace is 404.
 | `POST /transit/{name}/hmac/verify` | `{input, hmac}` or `{items: […]}` | `{valid}` or `{items}` (`write`: it answers guesses) |
 | `GET /transit/{name}/public` | | `TransitPublicKey[]`: `{version, public_key (base64), pem, jwk}` for every version (`read`) |
 | `GET /v1/secrets/whoami` | | `{principal, project?, scopes?, personal}` (`personal`: the caller can own personal values, "Secrets") |
-| `GET /v1/secrets/search?key=` | | `Place[]`: every project, environment and folder holding `key` (`PREFIX*` for a prefix) that the caller may read; never values |
+| `GET /v1/secrets/search?key=` | | `{places: Place[], truncated}`: every project, environment and folder holding `key` (`PREFIX*` for a prefix, case-sensitive) that the caller may read, key by key; never values. `truncated`: there are more (over 500 places, or 100,000 rows read). 429 past 30 searches a minute |
 | `GET /v1/secrets/deleted` | | `DeletedProject[]`: `{project, name, environment?, deleted_at, deleted_by, purge_at}` for each deleted project, and each deleted environment (`environment`) of a project that isn't, in its recovery window that the caller may recover, soonest purged first |
 | `POST /recover` | | `{project, name, recovered_at, rotated, rotation_failed: string[]}`: a deleted project back, with its workspace project and canvas (`admin`, or the person whose project it was; audited as `project.recover`) |
 
@@ -9138,7 +9213,7 @@ type Cell = { fp: string; version: number; updated_at: number; link: Link | null
 type Compare = { from: string; to: string; path: string; rows: { key: string; status: "same" | "different" | "only_from" | "only_to" | "hidden"; from: number | null; to: number | null }[] };
 type Request = { id: string; environment: string; path: string; message: string; by: string; at: number; state: "open" | "approved" | "rejected" | "applied" | "closed" | "stale"; items: Item[]; reviews: { by: string; verdict: "approve" | "reject"; comment: string; at: number }[]; approvals: number; approvals_needed: number; applied_seq: number | null };
 type Compare = { from: string; to: string; path: string; rows: { key: string; status: "same" | "different" | "only_from" | "only_to"; from: number | null; to: number | null }[] };
-type Request = { id: string; environment: string; path: string; message: string; by: string /* usr_… for an admin's session, token:… */; author: string /* the person it counts as on approvals */; yours: boolean /* the caller opened it: no Approve */; waiting_on_you: boolean /* a gate the caller may approve still needs approvals, and they haven't */; at: number; state: "open" | "approved" | "rejected" | "applied" | "closed" | "stale"; items: Item[]; reviews: { by: string; verdict: "approve" | "reject"; comment: string; at: number; gates?: (string | null)[]; person?: string /* the person behind by: a session and their own tokens are one approver */ }[]; approvals: number; approvals_needed: number; gates: { path?: string; approvals: number; approvers?: string[]; approval_ttl_days: number; approved: number }[]; applied_seq: number | null; action?: "delete_environment" | "rotate"; outcome?: string /* a leak's rotation applied after its key was rotated meanwhile: "already rotated (…)", nothing issued */ };
+type Request = { id: string; environment: string; path: string; message: string; by: string /* usr_… for an admin's session, token:… */; author: string /* the person it counts as on approvals */; yours: boolean /* the caller opened it: no Approve */; waiting_on_you: boolean /* a gate the caller may approve still needs approvals, and they haven't */; may_review: boolean /* the caller may approve or reject it now, on their standing role */; at: number; state: "open" | "approved" | "rejected" | "applied" | "closed" | "stale"; items: Item[]; reviews: { by: string; verdict: "approve" | "reject"; comment: string; at: number; gates?: (string | null)[]; person?: string /* the person behind by: a session and their own tokens are one approver */ }[]; approvals: number; approvals_needed: number; gates: { path?: string; approvals: number; approvers?: string[]; approval_ttl_days: number; approved: number }[]; applied_seq: number | null; action?: "delete_environment" | "rotate"; outcome?: string /* a leak's rotation applied after its key was rotated meanwhile: "already rotated (…)", nothing issued */ };
 type PromotePlan = { from: string; to: string; path: string; request: boolean /* it would open a change request */; rows: (Item & { per_environment?: string /* why it probably differs by design: left unticked */ })[] }; // POST …/promote with dry_run
 type FolderPolicy = { path: string; approvals: number; approvers: string[]; approval_ttl_days: number; created_at: number; created_by: string };
 type LinkTarget = { kind: string; ref: string; name: string; fields: { field: string; label: string; modes: Link["mode"][]; secret: boolean; suggest: string; credential?: string }[] };

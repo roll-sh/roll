@@ -165,15 +165,14 @@ impl Verdict {
     }
 }
 
-/// Whether reviews from `source` decide. Gitea's and Forgejo's (`gitea`) are shown but don't:
-/// their list can't yet be read whole with certainty, and a missed review could leave an older
-/// verdict standing (docs/code/hosts/gitea.md). Bitbucket Data Center's (`bitbucket-dc`) neither,
-/// until a real server confirms two things its documents don't say: that finishing a review
+/// Whether reviews from `source` decide. Bitbucket Data Center's (`bitbucket-dc`) are shown but
+/// don't, until a real server confirms two things its documents don't say: that finishing a review
 /// doesn't move a reviewer's `lastReviewedCommit`, and that a pull request's `reviewers` come whole
-/// (docs/code/hosts/bitbucket-dc.md). Every rule reads verdicts through [`Review::decides`], set
-/// from this one place.
+/// (docs/code/hosts/bitbucket-dc.md). Gitea's and Forgejo's decide: their list is read as two
+/// whole reads that agree (`code_forge::gitea`, docs/code/hosts/gitea.md). Every rule reads
+/// verdicts through [`Review::decides`], set from this one place.
 pub fn decides(source: &str) -> bool {
-    !matches!(source, "gitea" | "bitbucket-dc")
+    source != "bitbucket-dc"
 }
 
 #[derive(Clone, Debug, Serialize)]

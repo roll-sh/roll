@@ -198,6 +198,9 @@ CREATE TABLE IF NOT EXISTS link_refs (
 -- The same value elsewhere in a project (insights' exposed_in), and a key in every project (find).
 CREATE INDEX IF NOT EXISTS secrets_fp ON secrets (project_id, fp);
 CREATE INDEX IF NOT EXISTS secrets_key ON secrets (key, project_id);
+-- A key or a prefix in the projects a caller may read (find): a range per project, never every
+-- tenant's rows.
+CREATE INDEX IF NOT EXISTS secrets_project_key ON secrets (project_id, key);
 CREATE TABLE IF NOT EXISTS versions (
     secret_id TEXT NOT NULL,
     version INTEGER NOT NULL,
@@ -622,6 +625,9 @@ impl Secrets {
         db.add_column("environments", "bypass", "TEXT")?;
         db.add_column("folder_policies", "approval_ttl_days", "INTEGER")?;
         db.add_column("requests", "round", "INTEGER NOT NULL DEFAULT 0")?;
+        // Who set a protected folder's imports (`Secrets::set_imports`; NULL: nobody had to
+        // decide them), re-checked on every read (`Secrets::dead`).
+        db.add_column("imports", "created_by", "TEXT")?;
         db.ensure_schema(crate::requests::MAILS)?;
         // Syncs a change marked due (checked_at NULL), found every couple of seconds (syncs.rs).
         db.ensure_schema("CREATE INDEX IF NOT EXISTS syncs_due ON syncs (retry_at) WHERE checked_at IS NULL;")?;

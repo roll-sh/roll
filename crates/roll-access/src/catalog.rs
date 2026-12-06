@@ -2247,6 +2247,10 @@ static ROWS: &[Row] = &[
     // Ending a credential only takes access away: whoever could reveal it may.
     row("DELETE", "/v1/secrets/projects/{project}/leases/{id}", "secrets", REVEAL, one(&["project"], "project")),
     // Exporting an environment's folder shares it with another project.
+    // Sharing a folder with another project decides who reads it: roll secrets asks a standing
+    // admin for any new share, and their own signed-in session for a protected folder or one under
+    // a folder policy (D16). Not `.standing().session_only()` here: the row can't tell a protected
+    // folder from any other, and unsharing stays any admin's (a token ends a share in an incident).
     row("PUT", "/v1/secrets/projects/{project}/environments/{env}/exports", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")),
     // Who and what can read a folder: the project's credentials, as the tokens list (a project admin's).
     row("GET", "/v1/secrets/projects/{project}/environments/{env}/reach", "secrets", ADMIN, one(&["project"], "project")),
@@ -2561,8 +2565,10 @@ static ROWS: &[Row] = &[
     row("DELETE", "/v1/previews/projects/{project}/hooks/{hook}", "previews", ADMIN, one(&["project"], "project")),
     // A project's flows (docs/previews.md, "Flows"): read with its previews; made, edited and
     // deleted by whoever manages its previews' rules, as the rules are (a developer writes
-    // previews but never decides what every later push replays).
+    // previews but never decides what every later push replays). The list says a typed value is
+    // given without it; one flow's read, with its values, is its editors'.
     row("GET", "/v1/previews/projects/{project}/flows", "previews", R, one(&["project"], "project")),
+    row("GET", "/v1/previews/projects/{project}/flows/{flow}", "previews", ADMIN, one(&["project"], "project")),
     row("POST", "/v1/previews/projects/{project}/flows", "previews", ADMIN, one(&["project"], "project")),
     row("PUT", "/v1/previews/projects/{project}/flows/{flow}", "previews", ADMIN, one(&["project"], "project")),
     row("DELETE", "/v1/previews/projects/{project}/flows/{flow}", "previews", ADMIN, one(&["project"], "project")),
@@ -2669,6 +2675,21 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/code/repos/{owner}/{repo}/queue/pause", "code", ADMIN, one(REPO, "repo")),
     // What CI keeps for the repo, thrown away: the repo's managers'.
     row("POST", "/v1/code/repos/{owner}/{repo}/ci/reset", "code", ADMIN, one(REPO, "repo")),
+    // roll CI's runs and their logs: the repo's readers'. A log is what a check printed with its
+    // secret values masked (a fork's approved head runs with the environment its roll.toml names,
+    // masked the same), so it's read like the repo's code, never
+    // a reveal; a fork's output is its author's text (MCP's lockdown withholds it).
+    row("GET", "/v1/code/repos/{owner}/{repo}/ci/runs", "code", R, one(REPO, "repo")),
+    row("GET", "/v1/code/repos/{owner}/{repo}/ci/runs/{number}", "code", R, one(REPO, "repo")),
+    row("GET", "/v1/code/repos/{owner}/{repo}/ci/runs/{number}/log", "code", R, one(REPO, "repo")),
+    row("GET", "/v1/code/repos/{owner}/{repo}/ci/runs/{number}/log/stream", "code", R, one(REPO, "repo")),
+    // Stopping a change's run and running a check again: a writer's (a fork's change still needs
+    // approve-run, the owner's).
+    row("POST", "/v1/code/repos/{owner}/{repo}/ci/runs/{number}/cancel", "code", W, one(REPO, "repo")),
+    row("POST", "/v1/code/repos/{owner}/{repo}/ci/runs/{number}/rerun", "code", W, one(REPO, "repo")),
+    // What the repo's runs cost: spend, read like the owner's usage (roll code asks for the repo's
+    // managers too).
+    row("GET", "/v1/code/repos/{owner}/{repo}/ci/usage", "code", R, one(REPO, "repo")),
     row("POST", "/v1/code/repos/{owner}/{repo}/queue/resume", "code", ADMIN, one(REPO, "repo")),
     row("*", "/v1/code/repos/{owner}/{repo}/webhooks", "code", ADMIN, one(REPO, "repo")),
     // Connecting a repo to its host again: the owner's connection (its token) or a remote's login.
@@ -2683,6 +2704,8 @@ static ROWS: &[Row] = &[
     row("PATCH", "/v1/code/changes/{id}/enqueue", "code", DEPLOY, one(PG, "change")),
     // Running a fork's code with the repo's data is the repo's owner's call.
     row("POST", "/v1/code/changes/{id}/approve-run", "code", ADMIN, one(PG, "change")),
+    // A change's CI runs (as the repo's `…/ci/runs`): read.
+    row("GET", "/v1/code/changes/{id}/runs", "code", R, one(PG, "change")),
     // "Store in roll": a change's credential into roll secrets. A writer's (roll secrets then asks
     // the same grant for `write` in the folder); the target lists the project's environments, so
     // it's a writer's too.
@@ -2698,6 +2721,8 @@ static ROWS: &[Row] = &[
     row("PATCH", "/v1/code/owners/{owner}", "code", ADMIN, Tgt::Product),
     row("*", "/v1/code/owners/{owner}/", "code", ADMIN, Tgt::Product),
     row("GET", "/v1/code/owners/{owner}/usage", "code", R, Tgt::Product),
+    // What the owner's CI runs cost: spend, as their review usage (roll code asks for a manager).
+    row("GET", "/v1/code/owners/{owner}/ci/usage", "code", R, Tgt::Product),
     row("*", "/v1/code/review-apps/{id}", "code", ADMIN, Tgt::Product),
     row("*", "/v1/code/review-apps/{id}/", "code", ADMIN, Tgt::Product),
     row("GET", "/v1/code/github", "code", R, Tgt::Product),
@@ -2850,6 +2875,7 @@ mod tests {
         assert_eq!(action("GET", "/v1/previews/projects/{project}/flows", "/v1/previews/projects/prj_a/flows"), Some(Action::Read), "read with the project's previews");
         for (m, route, path) in [
             ("POST", "/v1/previews/projects/{project}/flows", "/v1/previews/projects/prj_a/flows"),
+            ("GET", "/v1/previews/projects/{project}/flows/{flow}", "/v1/previews/projects/prj_a/flows/pvf_1"),
             ("PUT", "/v1/previews/projects/{project}/flows/{flow}", "/v1/previews/projects/prj_a/flows/pvf_1"),
             ("DELETE", "/v1/previews/projects/{project}/flows/{flow}", "/v1/previews/projects/prj_a/flows/pvf_1"),
         ] {

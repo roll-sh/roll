@@ -264,7 +264,7 @@ async fn who_the_token_is_and_how_git_signs_in() {
     assert_eq!(c.whoami().await.unwrap().name, "access-token-user/2/236");
     assert_eq!(c.git_credentials(&repo()).await.unwrap().unwrap().username, "x-token-auth");
     // It has no slug: its verdicts can't be set.
-    assert!(matches!(c.set_verdict(&repo(), 1, FULL, Verdict::Approve, &B::new()).await, Err(ForgeError::Unsupported { .. })));
+    assert!(matches!(c.set_verdict(&repo(), 1, FULL, Verdict::Approve, &B::new(), &[]).await, Err(ForgeError::Unsupported { .. })));
 
     // A server that names no one: unknown, and git falls back to the token's own username.
     m.reply("GET", &format!("{REST}/application-properties"), props("x", None));
@@ -476,9 +476,9 @@ async fn pull_requests_are_opened_once_declined_and_commented_on() {
     m.on("GET", &format!("{REST}/users"), 200, page(vec![json!({ "name": "roll", "id": 42, "slug": "roll-bot" })], true, None));
     let me = format!("{list}/9/participants/roll-bot");
     m.on("PUT", &me, 200, json!({ "user": user("roll", 42), "status": "APPROVED" }));
-    assert!(!c.set_verdict(&repo(), 9, FULL, Verdict::Approve, &B::new().roll("ok")).await.unwrap());
-    c.set_verdict(&repo(), 9, FULL, Verdict::RequestChanges, &B::new()).await.unwrap();
-    c.set_verdict(&repo(), 9, FULL, Verdict::Comment, &B::new()).await.unwrap();
+    assert!(!c.set_verdict(&repo(), 9, FULL, Verdict::Approve, &B::new().roll("ok"), &[]).await.unwrap().kept_body);
+    c.set_verdict(&repo(), 9, FULL, Verdict::RequestChanges, &B::new(), &[]).await.unwrap();
+    c.set_verdict(&repo(), 9, FULL, Verdict::Comment, &B::new(), &[]).await.unwrap();
     let bodies: Vec<Value> = m.take().into_iter().filter(|s| s.path == me).map(|s| s.body).collect();
     assert_eq!(bodies, [json!({ "status": "APPROVED", "lastReviewedCommit": FULL }), json!({ "status": "NEEDS_WORK", "lastReviewedCommit": FULL }), json!({ "status": "UNAPPROVED" })]);
 

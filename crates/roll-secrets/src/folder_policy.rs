@@ -47,7 +47,7 @@ pub(crate) fn approval_ttl(days: Option<i64>) -> Result<i64> {
 pub struct FolderPolicy {
     pub path: String,
     pub approvals: i64,
-    /// Who may approve; empty: anyone who may write here, other than the author.
+    /// Who may approve; empty: any admin here, other than the author.
     pub approvers: Vec<String>,
     /// How long an approval counts, in days (1–30, 7 by default).
     pub approval_ttl_days: i64,
@@ -131,6 +131,11 @@ pub(crate) struct Standing {
     /// Now (Unix ms): an approval older than its gate's `approval_ttl_days` doesn't count. `0`:
     /// every approval counts, whatever its age.
     pub(crate) now: i64,
+    /// The members now of each group a gate names (`group:<id>` approvers).
+    pub(crate) groups: std::collections::HashMap<String, std::collections::HashSet<String>>,
+    /// Whoever reads the request, on their standing rules (D16: `Secrets::standing_caller`), for
+    /// what it offers them (`may_review`, `waiting_on_you`); `None`: as the caller is.
+    pub(crate) viewer: Option<Caller>,
 }
 
 impl Standing {
@@ -151,12 +156,21 @@ fn approver(gate: &Gate, who: &str, st: &Standing) -> bool {
     gate.approvers.is_empty() || gate.approvers.iter().any(|a| named(a, who, st))
 }
 
-/// Whether `who` is `a`: themselves, or `role:X` and their role is X or higher.
+/// Whether `who` is `a`: themselves, `role:X` and their role is X or higher, or `group:<id>` and
+/// they're in it now.
 pub(crate) fn named(a: &str, who: &str, st: &Standing) -> bool {
+    if let Some(g) = a.strip_prefix("group:") {
+        return st.groups.get(g).is_some_and(|m| m.contains(who));
+    }
     match a.strip_prefix("role:").and_then(roll_auth::roles::Role::parse) {
         Some(role) => st.roles.get(who).is_some_and(|r| *r >= role),
         None => a == who,
     }
+}
+
+/// The groups `approvers` name (`group:<id>`).
+pub(crate) fn groups_named<'a>(approvers: impl IntoIterator<Item = &'a String>) -> impl Iterator<Item = &'a str> {
+    approvers.into_iter().filter_map(|a| a.strip_prefix("group:"))
 }
 
 /// An approval for `gate` still within its `approval_ttl_days` (always, when `st` has no time).
@@ -169,15 +183,20 @@ pub(crate) fn fresh(gate: &Gate, r: &crate::requests::Review, st: &Standing) -> 
 /// the gate's approvers when it names them, whose review counts for this gate (they were admin of
 /// its scope, and still are when `st` says who counts now).
 pub(crate) fn counted(gate: &Gate, reviews: &[crate::requests::Review], author: &str, st: &Standing) -> i64 {
-    let mut by: Vec<&str> = reviews
-        .iter()
-        .filter(|r| r.verdict == "approve" && st.who(r) != author && approver(gate, &r.by, st) && r.gates.as_ref().is_none_or(|g| g.contains(&gate.path)) && fresh(gate, r, st))
-        .filter(|r| st.counts.as_ref().is_none_or(|c| c.contains(&(r.by.clone(), gate.path.clone()))))
-        .map(|r| st.who(r))
-        .collect();
+    let mut by: Vec<&str> = reviews.iter().filter(|r| counts_for(gate, r, author, st)).map(|r| st.who(r)).collect();
     by.sort();
     by.dedup();
     by.len() as i64
+}
+
+/// Whether review `r` is an approval that counts for `gate` ([`counted`]'s rule for one review).
+pub(crate) fn counts_for(gate: &Gate, r: &crate::requests::Review, author: &str, st: &Standing) -> bool {
+    r.verdict == "approve"
+        && st.who(r) != author
+        && approver(gate, &r.by, st)
+        && r.gates.as_ref().is_none_or(|g| g.contains(&gate.path))
+        && fresh(gate, r, st)
+        && st.counts.as_ref().is_none_or(|c| c.contains(&(r.by.clone(), gate.path.clone())))
 }
 
 /// Every gate has its approvals.
@@ -200,9 +219,16 @@ impl Secrets {
         })
     }
 
-    /// Set the policy on `path` (admin): its approvals (1–10, 1 by default), approvers and how long
-    /// an approval counts (`approval_ttl_days`, 1–30, 7 by default).
+    /// Set the policy on `path` (admin): its approvals (1–10, 1 by default), approvers
+    /// ([`Secrets::check_approvers`]) and how long an approval counts (`approval_ttl_days`, 1–30, 7
+    /// by default).
     pub fn set_folder_policy(&self, project: &str, slug: &str, path: &str, p: SetFolderPolicy, caller: &Caller) -> Result<FolderPolicy> {
+        self.set_folder_policy_as(project, slug, path, p, true, caller)
+    }
+
+    /// [`Secrets::set_folder_policy`]; a restore (`checked: false`) keeps an archive's approvers as
+    /// they were, members here or not (one who isn't never approves, and is never mailed).
+    pub(crate) fn set_folder_policy_as(&self, project: &str, slug: &str, path: &str, p: SetFolderPolicy, checked: bool, caller: &Caller) -> Result<FolderPolicy> {
         let path = names::path(path)?;
         caller.need(Action::Admin, &Scope::env(project, slug))?;
         self.decides_for_others(caller, &Scope::env(project, slug), &format!("/app/projects/{project}/secrets?env={slug}"), "changing a folder's approvals")?;
@@ -211,7 +237,9 @@ impl Secrets {
             return Err(Error::BadRequest("approvals is 1–10".into()));
         }
         let approvers = p.approvers.unwrap_or_default();
-        if approvers.len() > 50 || approvers.iter().any(|a| a.is_empty() || a.len() > 200) {
+        if checked {
+            self.check_approvers(project, &Scope::at(project, slug, &path), &approvers)?;
+        } else if approvers.len() > 50 || approvers.iter().any(|a| a.is_empty() || a.len() > 200) {
             return Err(Error::BadRequest("at most 50 approvers, each a principal".into()));
         }
         let asked = p.approval_ttl_days.map(|d| approval_ttl(Some(d))).transpose()?;
@@ -254,5 +282,50 @@ impl Secrets {
             let event = crate::events::Event::new(crate::events::Kind::AccessChanged, serde_json::json!({ "what": "folder", "approvals": 0 }));
             audit::record_event(c, self.keys()?, project, caller, "folder.policy", Some(slug), Some(&path), &[], &format!("changes to {path} no longer need approval"), now, event)
         })
+    }
+
+    /// An approver list as written (an environment's policy, a folder's): at most 50, each a person
+    /// who is a member of `project` and may review at `at` now (an admin there on their standing
+    /// role), a group that exists (`group:<id>`), a role (`role:admin`: that role or higher), the
+    /// operator, or a token or identity (`token:<id>`, `identity:<id>`). Who is named is mailed
+    /// what a request changes, so nobody outside the project is.
+    pub(crate) fn check_approvers(&self, project: &str, at: &Scope<'_>, approvers: &[String]) -> Result<()> {
+        if approvers.len() > 50 {
+            return Err(Error::BadRequest("at most 50 approvers".into()));
+        }
+        let members = self.workspace.roles_in(project).map_err(|e| Error::Internal(format!("reading a project's members: {e}")))?;
+        for a in approvers {
+            let ok = if let Some(g) = a.strip_prefix("group:") {
+                !g.is_empty() && g.len() <= 100 && self.workspace.group(None, g).is_ok()
+            } else if let Some(r) = a.strip_prefix("role:") {
+                roll_auth::roles::Role::parse(r).is_some()
+            } else if crate::access::is_person(a) {
+                members.iter().any(|(u, _)| u == a) && self.admin_now(a, at)
+            } else {
+                // The operator, or a token or workload identity a deployment without sign-in tells
+                // reviewers apart by: never mailed, and their review still takes admin here.
+                a == "operator" || [("token:", 64), ("identity:", 64)].iter().any(|(p, max)| a.strip_prefix(p).is_some_and(|id| !id.is_empty() && id.len() <= *max && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')))
+            };
+            if !ok {
+                let shown: String = a.chars().filter(|c| !c.is_control()).take(100).collect();
+                return Err(Error::BadRequest(format!(
+                    "approver {shown} isn't one: approvers are members of this project who may review here (an admin of it, usr_…), groups (group:<id>), roles (role:admin, role:owner), operator, or token:<id>"
+                )));
+            }
+        }
+        // A list names someone who could approve now, or the gate could never be met and only a
+        // bypass would move a request. An empty list is by design: any admin there approves.
+        let may = |u: &str| self.admin_now(u, at);
+        let someone = approvers.is_empty()
+            || approvers.iter().any(|a| match (a.strip_prefix("group:"), a.strip_prefix("role:").and_then(roll_auth::roles::Role::parse)) {
+                (Some(g), _) => self.group_members_now(g).iter().any(|u| members.iter().any(|(m, _)| m == u) && may(u)),
+                (_, Some(role)) => members.iter().any(|(u, r)| *r >= role && may(u)),
+                // A person checked above, the operator, a token or an identity.
+                _ => true,
+            });
+        if !someone {
+            return Err(Error::BadRequest("these approvers name nobody who may review here now (a group with no admin of this project in it, or a role nobody here has): name someone who can approve, or none for any admin".into()));
+        }
+        Ok(())
     }
 }

@@ -213,6 +213,8 @@ pub struct FakeData {
     pub fail_restores: AtomicUsize,
     /// The locks other sessions hold on its branches' tables (as `pg_locks` would say).
     pub locks: Mutex<Vec<(String, String)>>,
+    /// The rows each branch holds, written by a test (a copy starts with its branch's).
+    pub rows: Mutex<HashMap<String, Vec<String>>>,
 }
 
 impl FakeData {
@@ -237,6 +239,7 @@ impl FakeData {
             fail_masks: AtomicUsize::new(0),
             fail_restores: AtomicUsize::new(0),
             locks: Mutex::new(Vec::new()),
+            rows: Mutex::new(HashMap::new()),
         })
     }
 }
@@ -275,7 +278,11 @@ impl Brancher for FakeData {
             anyhow::bail!("the product is down");
         }
         let id = format!("{parent}~{name}");
-        self.branches.lock().insert(id.clone());
+        // Copy-on-write: what the branch holds, as it is now (or the one already named so).
+        if self.branches.lock().insert(id.clone()) {
+            let rows = self.rows.lock().get(branch).cloned().unwrap_or_default();
+            self.rows.lock().insert(id.clone(), rows);
+        }
         Ok(Some(Branched::plain(id)))
     }
     fn restores(&self) -> bool {
@@ -365,6 +372,7 @@ impl Brancher for FakeData {
         let own = format!("{parent}~{name}");
         anyhow::ensure!(branch == own || branch.strip_prefix(&own).is_some_and(|r| r.starts_with("~r")), "refusing to delete {branch}: not {parent}'s branch {name}");
         self.branches.lock().remove(branch);
+        self.rows.lock().remove(branch);
         Ok(())
     }
     async fn connect(&self, _parent: &str, branch: &str, _kept: Option<&str>) -> anyhow::Result<Vec<(String, String)>> {
@@ -386,6 +394,9 @@ impl Brancher for FakeData {
 
 /// A deploy's variables.
 pub type Vars = Vec<(String, String)>;
+
+/// What a test's page does as a screenshot run takes it: (preview, service, the run's variables).
+pub type OnShot = Box<dyn Fn(&str, &str, &Vars) + Send + Sync>;
 
 #[derive(Default)]
 pub struct FakeApps {
@@ -528,6 +539,13 @@ pub struct FakeApps {
     pub flows: Mutex<Vec<(String, Vec<roll_previews::flows::FlowRun>)>>,
     /// The other browsers' run fails (no `browser:` pages come back).
     pub no_browsers: std::sync::atomic::AtomicBool,
+    /// A page whose picture isn't `shot`'s, by its entry (`flow:checkout.1`).
+    pub page_png: Mutex<HashMap<String, Vec<u8>>>,
+    /// How many screenshot runs fail next (after saying what they were asked).
+    pub fail_shots: AtomicUsize,
+    /// Runs as each screenshot run takes its pages, with the run's preview, service and (on roll's
+    /// runtime) the variables it started with: where a test's page writes.
+    pub on_shot: Mutex<Option<OnShot>>,
 }
 
 #[async_trait]
@@ -735,7 +753,26 @@ impl Apps for FakeApps {
             self.stories_first.lock().push((preview.to_string(), opts.stories_first.clone()));
         }
         self.states.lock().extend(opts.states.iter().map(|s| s.name.clone()));
-        self.flows.lock().push((preview.to_string(), opts.flows.clone()));
+        if !opts.flows.is_empty() {
+            self.flows.lock().push((preview.to_string(), opts.flows.clone()));
+        }
+        // On roll's runtime a run on a copy (`web@flows`) starts with what the engine gives it.
+        let mut vars = Vars::new();
+        if self.runtime.load(Ordering::SeqCst) && service.contains('@') {
+            let source = self.env_source.lock().as_ref().and_then(|w| w.upgrade());
+            if let Some(source) = source {
+                let (t, v) = source.env(preview, service).await?;
+                self.started.lock().push((preview.to_string(), service.to_string(), t.revision, v.clone()));
+                vars = v;
+            }
+        }
+        if let Some(f) = self.on_shot.lock().as_ref() {
+            f(preview, service, &vars);
+        }
+        if self.fail_shots.load(Ordering::SeqCst) > 0 {
+            self.fail_shots.fetch_sub(1, Ordering::SeqCst);
+            anyhow::bail!("the browser crashed");
+        }
         let pages = opts
             .pages
             .iter()
@@ -745,7 +782,7 @@ impl Apps for FakeApps {
             .chain(opts.stories.iter().flat_map(|_| ["story:button--primary".to_string(), "story:button--secondary".to_string()]))
             .chain(opts.stories.iter().flat_map(|_| opts.stories_first.iter().filter(|i| !self.new_stories.lock().contains(i)).map(|i| format!("story:{i}")).collect::<Vec<_>>()))
             .chain(opts.stories.iter().filter(|_| !opts.changed.is_empty()).flat_map(|_| self.change_stories.lock().iter().map(|i| format!("story:{i}")).collect::<Vec<_>>()))
-            .map(|path| roll_previews::ports::PageShot { path, png: png.clone(), errors: 0, report: Default::default() })
+            .map(|path| roll_previews::ports::PageShot { png: self.page_png.lock().get(&path).cloned().unwrap_or_else(|| png.clone()), path, errors: 0, report: Default::default() })
             .collect();
         self.crops_asked.lock().extend(opts.crops.iter().map(|c| c.note.clone()));
         self.logins.lock().push((preview.to_string(), opts.login.clone()));

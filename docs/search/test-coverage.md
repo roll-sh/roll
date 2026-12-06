@@ -321,6 +321,11 @@ control plane's tests (`control.rs::migrating_from_another_cluster`, `importing_
 | `roll search alerts delete` | **gap** |
 | `roll search alerts test` | **gap** |
 | `roll search alerts deliveries` | **gap** |
+| `roll search export get` | `export_pushes_to_a_collector_and_skips_a_refused_batch` |
+| `roll search export set` | `export_pushes_to_a_collector_and_skips_a_refused_batch` |
+| `roll search export test` | `export_pushes_to_a_collector_and_skips_a_refused_batch` |
+| `roll search export skip` | `export_pushes_to_a_collector_and_skips_a_refused_batch` |
+| `roll search export delete` | `export_pushes_to_a_collector_and_skips_a_refused_batch` |
 
 ## Dashboard flows
 
@@ -346,6 +351,7 @@ browser origins and usage, derived keys, snapshots' history window).
 | Import a file: previewed before anything is sent, indexed in bulk under the ids picked, the refused documents named | `import.test.tsx` › previews a CSV file before sending anything, then indexes it in bulk under the ids picked, naming the documents refused |
 | Alerts tab (Watcher): a watch from a template (a plain-http webhook refused), deleted once its name is typed | `watcher.test.tsx` › creates a watch from a template, refusing a plain-http webhook, and deletes it once its name is typed |
 | Health alert rules (Performance tab): each rule's state, a stopped rule says so, a test send | `performance.test.tsx` › shows each health alert rule's state, and sends a test to its targets |
+| Export (Performance tab): push to a collector (header values sent, never shown), another host refused in the API's words, a test that fails, a held batch skipped behind a confirm | `otlp-export.test.tsx` › sets a push to a collector, sends a test, shows the failure and skips the batch it refuses |
 | Discover: a view's fields, histogram and rows in the viewer's zone, filter pills | `discover.test.tsx` › shows a view's fields, its documents over time and its rows in the viewer's zone, and a field's top values as filters |
 | Discover: saved searches opened from the URL, saved new or over | `discover.test.tsx` › opens a saved search from the URL, and saves the view as a new one or over the one opened |
 | Discover: surrounding documents | `discover.test.tsx` › shows a document among the ones just before and after it in time, with the filters and not the query |

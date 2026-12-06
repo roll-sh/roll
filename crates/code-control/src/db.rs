@@ -572,6 +572,11 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("repos", "remote", "TEXT"),
     // Databases from before a change said which host its merge request is on.
     ("changes", "host", "TEXT"),
+    // Databases from before roll CI's runs were records: a kept pass names its run.
+    ("ci_results", "run", "INTEGER"),
+    // Host connections from before roll noticed a refused token and a token could be replaced.
+    ("host_connections", "refused_at", "INTEGER"),
+    ("host_connections", "replaced_at", "INTEGER"),
 ];
 
 impl Db {
@@ -588,6 +593,7 @@ impl Db {
             crate::hosts::SCHEMA,
             crate::broken::SCHEMA,
             crate::ci::SCHEMA,
+            crate::ci::runs::SCHEMA,
             crate::mcp::SCHEMA,
             crate::agents::SCHEMA,
             crate::agents::share::SCHEMA,
@@ -992,6 +998,7 @@ impl Db {
             c.execute("DELETE FROM ci_results WHERE repo_id = ?", [id])?;
             c.execute("DELETE FROM ci_history WHERE repo_id = ?", [id])?;
             c.execute("DELETE FROM ci_counters WHERE repo_id = ?", [id])?;
+            Db::delete_repo_ci_runs(c, id)?;
             c.execute("DELETE FROM reviews WHERE repo_id = ?", [id])?;
             c.execute("DELETE FROM review_threads WHERE repo_id = ?", [id])?;
             c.execute("DELETE FROM review_comments WHERE repo_id = ?", [id])?;

@@ -39,7 +39,7 @@ function useAvailability(key: string, valid: boolean, invalidMessage: string, ch
   return status;
 }
 
-/** Owner names share one global namespace with roll.sh's own routes. */
+/** Owner names share one global namespace with roll's own routes. */
 export function useOwnerName(name: string) {
   return useAvailability(name, validOwnerName(name), "a–z, 0–9 and single hyphens, up to 39", async () => {
     const r = await codeApi.checkName(name);
@@ -47,7 +47,7 @@ export function useOwnerName(name: string) {
     const state = r.reason ?? "taken";
     return {
       state,
-      message: r.message ?? (state === "reserved" ? "reserved by roll.sh" : state === "taken" ? "already taken" : null),
+      message: r.message ?? (state === "reserved" ? "reserved by roll" : state === "taken" ? "already taken" : null),
     };
   });
 }

@@ -326,10 +326,10 @@ async fn reviews_go_to_diff_discussions_and_approvals() {
     assert_eq!(gl.reply(&repo(), 4, &id, &B::new().roll("fixed")).await.unwrap(), "91");
     gl.resolve_thread(&repo(), 4, &id, true).await.unwrap();
     assert!(matches!(gl.reply(&repo(), 4, "../../x", &B::new().roll("no")).await, Err(ForgeError::Invalid(_))), "a thread id is GitLab's hex");
-    assert!(!gl.set_verdict(&repo(), 4, &"h".repeat(40), Verdict::Approve, &B::new().roll("ok")).await.unwrap());
+    assert!(!gl.set_verdict(&repo(), 4, &"h".repeat(40), Verdict::Approve, &B::new().roll("ok"), &[]).await.unwrap().kept_body);
     // No request for changes over REST: the approval is taken back (the caller's text says it).
     m.on("POST", &format!("{PROJECT}/merge_requests/4/unapprove"), vec![answer(201, json!({}))]);
-    assert!(!gl.set_verdict(&repo(), 4, "h", Verdict::RequestChanges, &B::new().roll("no")).await.unwrap());
+    assert!(!gl.set_verdict(&repo(), 4, "h", Verdict::RequestChanges, &B::new().roll("no"), &[]).await.unwrap().kept_body);
     assert!(m.seen().iter().any(|s| s.path.ends_with("/unapprove")));
     let me = gl.whoami().await.unwrap();
     assert_eq!((me.name.as_str(), me.id.as_deref()), ("project_42_bot_1", Some("9")));

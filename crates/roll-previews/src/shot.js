@@ -165,6 +165,10 @@ const SEO = `JSON.stringify({
 // type, whether it's required and its allowed values, and each 2xx response field's type, with
 // `$ref`s inside the document followed (fields to a depth of 4). At most 5000 lines; roll checks
 // each line's shape (`roll_previews::openapi`).
+// Only the pages ($PAGES_ONLY: a flows' run on a copy of the data): the first page is loaded and
+// pictured (its sign-in and cookies are the pages'), but none of its checks or its phone width
+// are taken, which the screenshot run beside it takes.
+const PAGES_ONLY = process.env.PAGES_ONLY === "1";
 const OPENAPI = /^\/[^\s#"'`]{0,199}$/.test(process.env.OPENAPI || "") ? process.env.OPENAPI : null;
 const API = OPENAPI && `(async () => {
   const c = new AbortController();
@@ -531,9 +535,13 @@ const flowStep = async (sessionId, s, until) => {
   if (typeof s.wait === "number") return step(sessionId, { wait: s.wait }, until);
   return "a step roll doesn't know";
 };
+// Whether the page is still on the preview's origin (a flow's page may have left it).
+const onOrigin = async (sessionId) => {
+  const here = await checkIn({ expression: "location.origin", returnByValue: true }, sessionId).catch(() => null);
+  return here?.result?.value === new URL(process.env.URL).origin;
+};
 // A flow's steps from its page's load to its `k`th checkpoint: what stopped them, or null.
 const replayFlow = async (sessionId, flow, k) => {
-  const origin = new URL(process.env.URL).origin;
   const until = Date.now() + 20000;
   let shots = 0;
   for (const s of (Array.isArray(flow.steps) ? flow.steps : []).slice(0, 30)) {
@@ -543,8 +551,7 @@ const replayFlow = async (sessionId, flow, k) => {
     }
     if (Date.now() > until) return "its 20 s were up";
     // Never a step on a page another origin serves (a link away, a redirect).
-    const here = await checkIn({ expression: "location.origin", returnByValue: true }, sessionId).catch(() => null);
-    if (here?.result?.value !== origin) return "the page left the preview's origin";
+    if (!(await onOrigin(sessionId))) return "the page left the preview's origin";
     const failed = await flowStep(sessionId, s || {}, until);
     if (failed) return failed;
     await sleep(150);
@@ -920,7 +927,7 @@ const tryIt = async (sessionId) => {
   // Copies: what's caught later (the link check's own requests, other pages) isn't this page's.
   report.errors = errors.slice();
   report.failed = failed.slice();
-  const links = await Promise.race([check({ expression: LINKS, awaitPromise: true, returnByValue: true }, sessionId), sleep(30000).then(() => null)]);
+  const links = PAGES_ONLY ? null : await Promise.race([check({ expression: LINKS, awaitPromise: true, returnByValue: true }, sessionId), sleep(30000).then(() => null)]);
   try {
     report.links = JSON.parse(links?.result?.value || "null");
   } catch {}
@@ -940,8 +947,8 @@ const tryIt = async (sessionId) => {
       report.api = JSON.parse(api?.result?.value || "null");
     } catch {}
   }
-  report.a11y = await axeReport(sessionId);
-  if (!report.a11y) {
+  report.a11y = PAGES_ONLY ? null : await axeReport(sessionId);
+  if (!report.a11y && !PAGES_ONLY) {
     const a11y = await check({ expression: A11Y, returnByValue: true }, sessionId);
     try {
       report.a11y = JSON.parse(a11y?.result?.value || "null");
@@ -952,6 +959,7 @@ const tryIt = async (sessionId) => {
   // The same page at a phone's width (390 × 844, at twice the density), to $OUT.phone.png. Best
   // effort: the desktop one is kept whatever happens here.
   try {
+    if (PAGES_ONLY) throw new Error("pages only");
     await send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 2, mobile: true }, sessionId);
     const again = once("Page.loadEventFired");
     await send("Page.reload", {}, sessionId);
@@ -1009,7 +1017,15 @@ const tryIt = async (sessionId) => {
         await sleep(300);
       }
       await still(sessionId);
-      const shot = await send("Page.captureScreenshot", { format: "png" }, sessionId);
+      let shot = await send("Page.captureScreenshot", { format: "png" }, sessionId);
+      // A flow's checkpoint is the preview's page only: one that left its origin (a click away,
+      // a redirect, before or while it was taken) is a blank page, its checks too, and said.
+      if (flowAt && !(await onOrigin(sessionId))) {
+        await send("Page.navigate", { url: "about:blank" }, sessionId).catch(() => null);
+        await sleep(200);
+        shot = await send("Page.captureScreenshot", { format: "png" }, sessionId);
+        stepFailed = "the page left the preview's origin";
+      }
       fs.writeFileSync(`${process.env.OUT}.${n}.png`, Buffer.from(shot.data, "base64"));
       const page = { path, errors: errors.length + failed.length - before, unstable: await moves(sessionId, shot) };
       if (mode) {

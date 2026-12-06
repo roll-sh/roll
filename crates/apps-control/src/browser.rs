@@ -117,7 +117,7 @@ impl Apps {
             priority: false,
             remote_layers: None,
         };
-        let image = self.deps.builder.build(&job, log, cancel.clone()).await?;
+        let image = self.deps.builder.build(&job, log, cancel.clone()).await?.image;
         self.checker_images.lock().insert(image.clone());
         Ok(image)
     }

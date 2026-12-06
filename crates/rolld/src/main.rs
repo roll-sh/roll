@@ -1363,6 +1363,10 @@ async fn start_code(
         ..code_control::Config::local(home.to_path_buf())
     };
     args.code.apply(&mut code_config, &args.public_host, args.api)?;
+    // roll CI's runs cost what their provider charges plus roll's markup (docs/code/ci-runs.md).
+    if let Some(m) = std::env::var("ROLL_CODE_RUNNER_MARKUP_PERCENT").ok().filter(|v| !v.trim().is_empty()) {
+        code_config.ci_runs.markup = code_control::pricing::Markup::parse(&m).ok_or_else(|| anyhow::anyhow!("ROLL_CODE_RUNNER_MARKUP_PERCENT is a whole number of percent up to 1000, not {m:?}"))?;
+    }
     if args.code.cluster.system_db_connections.is_some()
         && let Some(d) = code_config.database.as_mut()
     {
@@ -1438,6 +1442,17 @@ async fn start_code(
         _ => code_preview::CheckRunner::new(isolation.clone(), args.code_runner_concurrency),
     }
     .with_secrets(std::sync::Arc::new(secrets.clone()));
+    // What a run costs where it runs: AWS's rates on Fargate, the operator's on their own node.
+    let runner = match code_preview::RunnerRates::from_lookup(isolation.name(), |k| std::env::var(k).ok())? {
+        Some(r) => {
+            info!(vcpu_hour_nanos = r.rates.vcpu, gb_hour_nanos = r.rates.memory_gb, markup = code.config.ci_runs.markup.0, "roll code: CI runs metered");
+            runner.with_rates(r)
+        }
+        None => {
+            info!("roll code: CI runs cost nothing here (no runner rates: ROLL_CODE_RUNNER_RATES)");
+            runner
+        }
+    };
     code.set_secret_env(std::sync::Arc::new(secrets));
     let checks = code_preview::start(&code, std::sync::Arc::new(runner), previews.clone());
     Ok(CodeNode { code, previews, isolation, _checks: checks })

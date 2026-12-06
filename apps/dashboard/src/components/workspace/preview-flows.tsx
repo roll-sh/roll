@@ -12,7 +12,7 @@ const NAME = /^[a-z0-9-]{1,40}$/;
 export function stepWords(s: FlowStep): string {
   if (s === "shot") return "checkpoint";
   if ("click" in s) return `click ${s.click}`;
-  if ("type" in s) return `type ${s.type[0]}: ${s.type[1] === null ? "(give a value)" : JSON.stringify(s.type[1])}`;
+  if ("type" in s) return `type ${s.type[0]}: ${s.type[1] === null ? "(give a value)" : typeof s.type[1] === "string" ? JSON.stringify(s.type[1]) : "(a value is set)"}`;
   if ("press" in s) return `press ${s.press[1]} on ${s.press[0]}`;
   if ("scroll" in s) return `scroll to ${s.scroll}px`;
   return `wait ${s.wait} ms`;
@@ -99,6 +99,11 @@ export function Flows({ projectId }: { projectId: string }) {
                 {f.to_give > 0 && <span className="text-[11px] text-danger">{f.to_give} to give</span>}
                 <span className="ml-auto text-[11px] text-subtle">{lastRun(f)}</span>
               </button>
+              {f.last_run?.own_data && (
+                <span role="note" className="mt-0.5 block text-[11px] text-muted">
+                  Ran on the preview&apos;s own data, so what it wrote stays there: {f.last_run.own_data}.
+                </span>
+              )}
               {open === f.id && <FlowEditor projectId={projectId} flow={f} onSaved={put} onDeleted={() => setFlows((all) => (all ?? []).filter((x) => x.id !== f.id))} />}
             </li>
           ))}
@@ -108,7 +113,7 @@ export function Flows({ projectId }: { projectId: string }) {
       )}
       {error && <span role="alert" className="mt-1 block text-[11px] text-danger">{error}</span>}
       <span className="mt-1 block text-[11px] text-subtle">
-        Steps a team member took, from their session&apos;s replay, replayed on every push; each checkpoint is screenshotted and reviewed against main like a page. Up to 5.
+        Steps a team member took, from their session&apos;s replay, replayed on every push on a copy of the preview&apos;s data, so what they write never stays; each checkpoint is screenshotted and reviewed against main like a page. Up to 5.
       </span>
     </div>
   );
@@ -120,11 +125,31 @@ function lastRun(f: PreviewFlow): string {
   const r = f.last_run;
   if (!r) return "not run yet";
   const stopped = r.checkpoints.find((c) => c.step);
-  return `ran ${since(r.at)} at ${r.head.slice(0, 7)}${stopped ? `, stopped at ${stopped.step}` : ""}`;
+  return `ran ${since(r.at)} at ${r.head.slice(0, 7)}${r.on_copy ? " on a copy of the data" : ""}${stopped ? `, stopped at ${stopped.step}` : ""}`;
+}
+
+/** One flow opened: read again with its typed values (the list only says one is set), which only
+ * the project's admins may; roll says so to anyone else. */
+function FlowEditor({ projectId, flow, onSaved, onDeleted }: { projectId: string; flow: PreviewFlow; onSaved: (f: PreviewFlow) => void; onDeleted: () => void }) {
+  const [full, setFull] = useState<PreviewFlow | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    let live = true;
+    previewsApi.flow(projectId, flow.id).then(
+      (r) => live && setFull(r.flow),
+      (e: unknown) => live && setError(errorText(e)),
+    );
+    return () => {
+      live = false;
+    };
+  }, [projectId, flow.id, flow.version]);
+  if (error) return <span role="alert" className="mt-2 block text-[11px] text-danger">{error}</span>;
+  if (!full) return <span className="mt-2 block text-[11px] text-subtle">Reading its steps…</span>;
+  return <FlowSteps key={full.version} projectId={projectId} flow={full} onSaved={onSaved} onDeleted={onDeleted} />;
 }
 
 /** One flow's steps, editable within its recording's: values given, checkpoints, steps taken out. */
-function FlowEditor({ projectId, flow, onSaved, onDeleted }: { projectId: string; flow: PreviewFlow; onSaved: (f: PreviewFlow) => void; onDeleted: () => void }) {
+function FlowSteps({ projectId, flow, onSaved, onDeleted }: { projectId: string; flow: PreviewFlow; onSaved: (f: PreviewFlow) => void; onDeleted: () => void }) {
   const [name, setName] = useState(flow.name);
   const [steps, setSteps] = useState<FlowStep[]>(flow.steps);
   const [busy, setBusy] = useState(false);
@@ -153,7 +178,7 @@ function FlowEditor({ projectId, flow, onSaved, onDeleted }: { projectId: string
               <span title={"type" in s ? `type ${s.type[0]}` : stepWords(s)} className="min-w-0 flex-1 truncate font-mono text-[11.5px] max-sm:basis-full">{"type" in s ? `type ${s.type[0]}` : stepWords(s)}</span>
               {"type" in s && (
                 <input
-                  value={s.type[1] ?? ""}
+                  value={typeof s.type[1] === "string" ? s.type[1] : ""}
                   onChange={(e) => setSteps((all) => all.map((x, k) => (k === i ? { type: [s.type[0], e.target.value === "" ? null : e.target.value] } : x)))}
                   placeholder="a value that isn't a secret"
                   aria-label={`Value typed into ${s.type[0]}`}

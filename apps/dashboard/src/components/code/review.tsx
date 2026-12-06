@@ -29,6 +29,7 @@ import {
   type Tone,
 } from "@/lib/review";
 import { stripAiHeader } from "@/lib/ai-review";
+import { hostName } from "@/lib/hosts";
 import { noteCropUrl } from "@/lib/previews-api";
 import { btn, input, primary } from "../ui";
 import { AiReviewHeader } from "./ai";
@@ -330,12 +331,14 @@ export function ReviewTimeline({
                 <Ago ts={r.created_at} />
                 {r.url && (
                   <a href={r.url} target="_blank" rel="noreferrer" className="text-[11px] text-subtle hover:text-fg">
-                    on GitHub
+                    on {r.source === "roll" ? "GitHub" : hostName(r.source)}
                   </a>
                 )}
               </p>
-              {r.verdict === "approve" && note && !note.counted && !r.dismissed && (
-                <p className="text-[11px] text-subtle">Doesn&apos;t count{note.reason ? `: ${note.reason}` : ""}</p>
+              {r.decides === false && r.verdict !== "comment" ? (
+                <p className="text-[11px] text-subtle">Shown for information: reviews on {hostName(r.source)} don&apos;t count toward landing here. Approve or request changes in roll.</p>
+              ) : (
+                r.verdict === "approve" && note && !note.counted && !r.dismissed && <p className="text-[11px] text-subtle">Doesn&apos;t count{note.reason ? `: ${note.reason}` : ""}</p>
               )}
               {r.ai && <AiReviewHeader ai={r.ai} />}
               {r.body.trim() && <Markdown source={r.ai ? stripAiHeader(r.body) : r.body} />}

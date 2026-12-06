@@ -492,6 +492,8 @@ export interface PageCheck {
   play_error?: string | null;
   /** The interaction or assertion a failed one stopped at (`expect.toBeVisible`), from Storybook's interactions log. */
   play_step?: string | null;
+  /** Why it wasn't compared with main's (a flow's checkpoint main hasn't replayed with the same steps): never under review for it. */
+  base_none?: string | null;
 }
 
 /** The visual review's entry for the stories a change touched that its run didn't take. */
@@ -711,6 +713,8 @@ export interface PreviewSettings {
   traces?: boolean;
   /** Team visitors' sessions kept without a note where something went wrong, for `days` (off, 3). */
   sessions?: { on: boolean; days: number };
+  /** Session replays (a note's, a kept session) keep what canvases draw, as small pictures (off: a canvas plays as a box). */
+  replay_canvas?: boolean;
   /** What its services' code may reach: `open` (default) anything; `roll` only roll's own products (a network with no route out). */
   egress?: "open" | "roll";
   /** With `egress: "roll"` (or `egress_forks: "roll"`, for forks): hosts outside roll its code may still reach (`api.stripe.com`, `*.sentry.io`), through a proxy that refuses anything else. */
@@ -914,10 +918,11 @@ export interface PreviewSession {
 
 /** One step of a flow (docs/previews.md, "Flows: recorded sessions as regression tests"): a
  * click, typing (`null`: the value was never kept, so the flow stops before it until one is
- * given), a key, the window's scroll, a wait, or `"shot"`, a checkpoint. */
+ * given; `{set: true}` in the project's list, where a given value is only said to be), a key,
+ * the window's scroll, a wait, or `"shot"`, a checkpoint. */
 export type FlowStep =
   | { click: string }
-  | { type: [string, string | null] }
+  | { type: [string, string | null | { set: true }] }
   | { press: [string, "Enter" | "Escape" | "Tab"] }
   | { scroll: number }
   | { wait: number }
@@ -932,14 +937,17 @@ export interface PreviewFlow {
   page: string;
   steps: FlowStep[];
   recorded: FlowStep[];
-  from: { preview: string; session?: string; note?: string };
+  /** The recording it came from; `repo` and `service`: where it runs (none on one made before they were kept). */
+  from: { preview: string; repo?: string; service?: string; session?: string; note?: string };
   by: string;
   at: number;
   changed_by: string | null;
   changed_at: number | null;
   version: number;
   to_give: number;
-  last_run: { preview: string; head: string; at: number; checkpoints: { page: string; step?: string }[] } | null;
+  /** `on_copy`: it ran on a copy of the preview's data, deleted after; `own_data`: why it ran on the
+   * preview's own data instead, where what it wrote stays (neither on a run from before copies). */
+  last_run: { preview: string; head: string; at: number; checkpoints: { page: string; step?: string }[]; on_copy?: boolean; own_data?: string } | null;
 }
 
 /** A make, change or delete of a project's flow. */
@@ -1153,8 +1161,10 @@ export const previewsApi = {
   /** A new hook; `path` (its secret URL) is only in this answer. */
   createHook: (projectId: string, name: string, branches: string[]) => call<{ hook: PreviewHook; path: string }>("POST", `${project(projectId)}/hooks`, { name, branches }),
   deleteHook: (projectId: string, id: string) => call<void>("DELETE", `${project(projectId)}/hooks/${encodeURIComponent(id)}`),
-  /** The project's flows, and who made, changed or deleted them lately. */
+  /** The project's flows (typed values only said to be set), and who made, changed or deleted them lately. */
   flows: (projectId: string) => call<{ flows: PreviewFlow[]; log: FlowLogEntry[] }>("GET", `${project(projectId)}/flows`),
+  /** One flow with its typed values, for its editor (the project's admins). */
+  flow: (projectId: string, id: string) => call<{ flow: PreviewFlow }>("GET", `${project(projectId)}/flows/${encodeURIComponent(id)}`),
   /** A flow made on the server from a kept session's or a note's replay on `preview`; `said`: what it left out. */
   makeFlow: (projectId: string, name: string, from: { preview: string; session: string } | { preview: string; note: string }) =>
     call<{ flow: PreviewFlow; said: string[] }>("POST", `${project(projectId)}/flows`, { name, ...from }),
