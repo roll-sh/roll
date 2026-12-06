@@ -90,8 +90,9 @@ impl Secrets {
     /// Replace the projects `slug`'s `path` is shared with (an admin's: it hands the folder's
     /// values to every reader of those projects' importing folders). Sharing it with a project it
     /// isn't shared with yet decides who reads it, so it's a standing admin's (D16: an elevation
-    /// does the work, never decides for others), and the export is theirs (`created_by`, re-checked
-    /// on every read on their standing role: `Secrets::dead_exports`). A protected folder, or one
+    /// does the work, never decides for others), and the export is theirs (`created_by`: the
+    /// person, or the token that made it; re-checked on every read on its person's standing role:
+    /// `Secrets::dead_exports`). A protected folder, or one
     /// under a folder policy, is shared only from that admin's own signed-in session
     /// ([`Secrets::decides_for_others`]), as its imports are set. Unsharing is any admin's: a token
     /// ends a share at once in an incident. Exports that stay are left as they were.
@@ -121,7 +122,8 @@ impl Secrets {
             } else if !self.standing_allows(caller, Action::Admin, &at)? {
                 return Err(Error::Forbidden(format!("{what} takes an admin's own role here: a time-boxed elevation does the work, never decides for others")));
             }
-            Some(self.maker_of(caller)?)
+            // A person's token's ends with the token (`did`), an admin's session's is their person's.
+            Some(caller.did().to_string())
         } else {
             None
         };

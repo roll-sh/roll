@@ -1492,7 +1492,7 @@ impl roll_secrets::People for People {
         Ok(match user {
             "usr_ada" if !*self.disabled.lock().unwrap() => Some(roll_secrets::Person { admin: false, code_owner: Some("ada".into()) }),
             // Members of ada's projects (docs/members.md).
-            "usr_bob" | "usr_vic" | "usr_cat" => Some(roll_secrets::Person { admin: false, code_owner: None }),
+            "usr_bob" | "usr_vic" | "usr_cat" | "usr_lead" | "usr_former" => Some(roll_secrets::Person { admin: false, code_owner: None }),
             "usr_root" if !*self.root_disabled.lock().unwrap() => Some(roll_secrets::Person { admin: !*self.root_demoted.lock().unwrap(), code_owner: None }),
             _ => None,
         })
@@ -10238,10 +10238,11 @@ async fn what_a_member_did_through_their_token_follows_them() {
             v
         }
     };
-    // Through the token: share production with platform, a one-time share, a lease, a sink, a
-    // notify URL.
-    with(Method::PUT, "/environments/production/exports?path=/", json!([{ "project": platform }])).await;
-    api.ok(Method::PUT, &format!("/v1/secrets/projects/{platform}/environments/staging/imports?path=/"), Some(json!([{ "project": p, "environment": "production", "path": "/" }]))).await;
+    // Through the token: share staging with platform (production, protected, only from her own
+    // session), a one-time share, a lease, a sink, a notify URL.
+    api.set("staging", "DB", "prod-db").await;
+    with(Method::PUT, "/environments/staging/exports?path=/", json!([{ "project": platform }])).await;
+    api.ok(Method::PUT, &format!("/v1/secrets/projects/{platform}/environments/staging/imports?path=/"), Some(json!([{ "project": p, "environment": "staging", "path": "/" }]))).await;
     let imported = || {
         let (api, path) = (&api, format!("/v1/secrets/projects/{platform}/environments/staging/values"));
         async move { api.ok(Method::GET, &path, None).await }

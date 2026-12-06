@@ -58,8 +58,9 @@ impl Row {
 const ROW_COLUMNS: &str = "id, env_id, path, key, owner, version, value, fp, comment, tags, link, updated_at, updated_by, refs, project_id, expires_at, weak, COALESCE(linked_by, updated_by)";
 /// [`ROW_COLUMNS`] as a digest reads them: what goes into its hash (key, id, version, link, the
 /// references), the tags (whether a key is sensitive, for its [`Stamps`]), and the value only of a
-/// row from before references were kept. The rest are blank.
-const DIGEST_COLUMNS: &str = "id, env_id, path, key, owner, version, CASE WHEN refs IS NULL THEN value END, '', '', tags, link, updated_at, '', refs, project_id, expires_at, NULL, ''";
+/// row from before references were kept, and a link's writer (whether it still may: a lapsed live
+/// link moves the digest, `Secrets::live_mark`). The rest are blank.
+const DIGEST_COLUMNS: &str = "id, env_id, path, key, owner, version, CASE WHEN refs IS NULL THEN value END, '', '', tags, link, updated_at, '', refs, project_id, expires_at, NULL, CASE WHEN link IS NULL THEN '' ELSE COALESCE(linked_by, updated_by) END";
 
 fn row(r: &code_sql::Row<'_>) -> code_sql::Result<Row> {
     Ok(Row {

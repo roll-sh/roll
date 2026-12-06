@@ -1524,8 +1524,8 @@ shared with the others, with both sides' consent:
    an admin's or `roll login`'s, and for a call through roll's MCP server; the operator's token
    is unchanged). The route's catalogue row stays `admin`: it can't tell a protected folder from
    any other, and unsharing (a shorter list) is any admin's, a token's too, so an incident can end
-   a share at once. Each export is bound to who made it (`created_by`, their person, as
-   `Caller::made_by` records it) and counts on every read only while they're still an admin of
+   a share at once. Each export is bound to who made it (`created_by`: the person, or a person's
+   token until it ends) and counts on every read only while they're still an admin of
    the folder on their standing role: removed, demoted, or only elevated there, it stops (and an
    elevation later never brings it back). Exports that stay keep their maker when the list
    changes.
