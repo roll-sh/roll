@@ -1845,7 +1845,7 @@ async fn rollback(State(apps): S, Path((id, env, dep)): Path<(String, String, St
     if let Some(dry) = with_data(&o)? {
         return rollback_with_data(&apps, &id, &env, Some(&dep), None, &ext, keep, dry).await;
     }
-    let d = apps.rollback(&id, &env, &dep, actor(&ext), keep, over).await?;
+    let d = apps.rollback(&id, &env, &dep, actor(&ext), keep, over, Some(asker(&ext))).await?;
     Ok((StatusCode::ACCEPTED, Json(d)).into_response())
 }
 
@@ -1873,7 +1873,7 @@ async fn rollback_previous(State(apps): S, Path((id, env)): Path<(String, String
     if let Some(dry) = with_data(&o)? {
         return rollback_with_data(&apps, &id, &env, None, from, &ext, keep, dry).await;
     }
-    let d = apps.rollback_previous(&id, &env, actor(&ext), keep, from).await?;
+    let d = apps.rollback_previous(&id, &env, actor(&ext), keep, from, Some(asker(&ext))).await?;
     Ok((StatusCode::ACCEPTED, Json(d)).into_response())
 }
 

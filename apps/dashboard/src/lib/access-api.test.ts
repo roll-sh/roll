@@ -66,6 +66,12 @@ describe("tokens", () => {
     expect(tokenSearch("  ci deploy ")).toEqual({ q: "ci deploy" });
     expect(tokenSearch(` ${secret} `)).toEqual({ hint: "rlt_…wxyz" });
     expect(JSON.stringify(tokenSearch(secret))).not.toContain(secret.slice(4, 30));
+    // In a config line, a header or quotes; every prefix roll issues; a paste cut short.
+    const machine = "rlmc_abcdefghijklmnopqrstuvwxyz234567wxyz";
+    expect(tokenSearch(`ROLL_TOKEN=${secret}`)).toEqual({ hint: "rlt_…wxyz" });
+    expect(tokenSearch(`Authorization: Bearer ${machine}`)).toEqual({ hint: "rlmc_…wxyz" });
+    expect(tokenSearch(`"${secret}"`)).toEqual({ hint: "rlt_…wxyz" });
+    for (const typed of [secret.slice(0, 24), `ROLL_TOKEN=${machine.slice(0, 20)}`]) expect(JSON.stringify(tokenSearch(typed))).not.toMatch(/_[a-z2-7]{8,}/);
   });
 });
 

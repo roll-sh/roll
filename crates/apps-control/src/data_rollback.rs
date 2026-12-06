@@ -364,7 +364,7 @@ impl Apps {
                                     if let Err(e) = self.resume_on(&d).await {
                                         return self.fail_data_rollback(&d, format!("it couldn't be resumed on {}'s image: {e}", d.to)).await;
                                     }
-                                    match self.rollback(&service, &env, &d.to, d.actor.clone(), d.keep_variables, false).await {
+                                    match self.rollback(&service, &env, &d.to, d.actor.clone(), d.keep_variables, false, None).await {
                                         Ok(x) => x.id,
                                         Err(e) => return self.fail_data_rollback(&d, format!("the image wasn't rolled back: {e}")).await,
                                     }
