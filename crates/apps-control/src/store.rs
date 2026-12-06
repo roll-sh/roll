@@ -4864,7 +4864,7 @@ impl Store {
     pub fn retire_link_minted(&self, service: &str, kind: LinkKind, r#ref: &str, old: &str, until: i64, windows: &BTreeMap<String, i64>) -> Result<bool> {
         let (hash, kept) = self.revocation_row(service, kind, r#ref, old);
         let windows = serde_json::to_string(windows).expect("JSON");
-        self.db.write(|c| {
+        self.write(|c| {
             if self.link_kept(c, service, kind, r#ref)?.as_deref() != Some(old) {
                 return Ok(false);
             }
@@ -4882,7 +4882,7 @@ impl Store {
     /// up to `until` runs there, and at `deadline` (its grace's end) whatever runs.
     pub fn retire_after(&self, service: &str, kind: LinkKind, r#ref: &str, kept: &str, until: i64, deadline: i64) -> Result<()> {
         let (hash, sealed) = self.revocation_row(service, kind, r#ref, kept);
-        self.db.execute(
+        self.execute(
             "INSERT INTO link_revocations (service, kind, ref, hash, sealed, since, until, deadline) VALUES (?, ?, ?, ?, ?, 0, ?, ?) ON CONFLICT (service, kind, ref, hash) DO UPDATE SET until = excluded.until, deadline = excluded.deadline",
             params![service, kind.as_str(), r#ref, hash, sealed, until, deadline],
         )?;
@@ -4894,7 +4894,7 @@ impl Store {
     /// whether `minted` is the one it keeps (another request's may have come first).
     pub fn remint_link(&self, service: &str, kind: LinkKind, r#ref: &str, minted: &crate::integrations::Minted) -> Result<bool> {
         let sealed = self.sealer.seal(&format!("link:{service}:{}:{ref}", kind.as_str()), &serde_json::to_string(minted).expect("JSON"));
-        Ok(self.db.execute("UPDATE links SET minted = ?, handed_over = 0 WHERE service = ? AND kind = ? AND ref = ? AND minted IS NULL", params![sealed, service, kind.as_str(), r#ref])? == 1)
+        Ok(self.execute("UPDATE links SET minted = ?, handed_over = 0 WHERE service = ? AND kind = ? AND ref = ? AND minted IS NULL", params![sealed, service, kind.as_str(), r#ref])? == 1)
     }
 
     /// A service's links whose shared credential went to roll secrets ([`Store::retire_link_minted`]).
