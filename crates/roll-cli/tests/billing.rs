@@ -68,7 +68,7 @@ impl Server {
 fn an_orgs_plan_cap_and_statement_from_the_cli() {
     let s = server();
     let plans = s.roll(&["billing", "plans"]);
-    assert!(plans.contains("pro") && plans.contains("$20.00/month") && plans.contains("vCPU $0.64"), "{plans}");
+    assert!(plans.contains("pro") && plans.contains("$20.00/month") && plans.contains("vCPU $0.44"), "{plans}");
     let show = s.roll(&["billing", "--org", "acme", "show"]);
     assert!(show.contains("org_acme  Free") && show.contains("stops at its included usage"), "{show}");
     let terms = s.roll(&["billing", "terms", "org_acme", "--plan", "pro"]);

@@ -1556,32 +1556,32 @@ async fn the_machines_client_restarts_for_new_env_and_keeps_its_key() {
 }
 
 /// roll's machines' prices are roll billing's list prices (the backend keeps none): a `standard`
-/// is $5.00 a 730-hour month and a `vm` $12.00 (its disk alone, $0.32, asleep), with no markup.
+/// is $5.00 a 730-hour month and a `vm` $12.00 (its disk alone, $0.72, asleep), with no markup.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn machines_prices_are_their_list_prices() {
     use code_control::pricing::{Amount, Markup, Rate};
     let sizes = machines_sizes();
     let (standard, vm) = (list_price(&sizes[0]), list_price(&sizes[3]));
-    assert_eq!((standard.running, standard.stopped), (6_849_315, 438_356));
-    assert_eq!((vm.running, vm.stopped), (16_438_356, 438_356));
+    assert_eq!((standard.running, standard.stopped), (6_849_315, 986_301));
+    assert_eq!((vm.running, vm.stopped), (16_438_356, 986_301));
     // A month at the hourly rate, to the nano-dollar: the list price less what rounding an hour
     // to the nano-dollar leaves (under 365 nano-dollars a month).
     let month = |cost| Rate { cost, markup: Markup(0) }.over(730 * 3_600_000);
     assert_eq!(month(standard.running), Amount { cost: 4_999_999_950, price: 4_999_999_950 });
     assert_eq!(month(vm.running), Amount { cost: 11_999_999_880, price: 11_999_999_880 });
-    assert_eq!(month(standard.stopped), Amount { cost: 319_999_880, price: 319_999_880 });
+    assert_eq!(month(standard.stopped), Amount { cost: 719_999_730, price: 719_999_730 });
 
     let (w, _, _fleet) = machines_world(|_| {}).await;
     let (_, list) = w.req("GET", "/v1/code/agents/acme/sandboxes", None).await;
     let hourly = |name: &str| list["sizes"].as_array().unwrap().iter().find(|s| s["name"] == name).unwrap()["hourly"].clone();
-    assert_eq!(hourly("standard"), json!({ "markup_percent": 0, "running": { "cost_usd": 0.006849, "price_usd": 0.006849 }, "stopped": { "cost_usd": 0.000438, "price_usd": 0.000438 } }));
-    assert_eq!(hourly("vm"), json!({ "markup_percent": 0, "running": { "cost_usd": 0.016438, "price_usd": 0.016438 }, "stopped": { "cost_usd": 0.000438, "price_usd": 0.000438 } }));
+    assert_eq!(hourly("standard"), json!({ "markup_percent": 0, "running": { "cost_usd": 0.006849, "price_usd": 0.006849 }, "stopped": { "cost_usd": 0.000986, "price_usd": 0.000986 } }));
+    assert_eq!(hourly("vm"), json!({ "markup_percent": 0, "running": { "cost_usd": 0.016438, "price_usd": 0.016438 }, "stopped": { "cost_usd": 0.000986, "price_usd": 0.000986 } }));
 }
 
 /// `ROLL_MACHINES_API_KEY` makes the machines backend the default (ahead of agent37), with its
 /// sizes and no money of its own (no markup, rates or size costs: roll billing's prices); no
 /// region (there are none); its image must be pinned by digest; a `vm` size runs only there, and
-/// there a size's disk is at most 16 GB per GB of its memory.
+/// there a size's disk is at most what machines allows its memory (64 GB up to 4 GB of memory).
 #[test]
 fn machines_config_from_the_environment() {
     let env = |pairs: Vec<(&'static str, String)>| move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone());
@@ -1620,7 +1620,7 @@ fn machines_config_from_the_environment() {
     on_machines.push(sizes);
     let c = SandboxConfig::from_lookup(env(on_machines.clone())).unwrap();
     assert_eq!(c.sizes().iter().map(|s| s.tier).collect::<Vec<_>>(), [Tier::Shared, Tier::Vm]);
-    // There a disk is at most 16 GB per GB of memory: a 2/4 takes 64 GB.
+    // There a disk is at most what machines allows its memory: a 2/4 takes 64 GB.
     on_machines.retain(|(k, _)| *k != "ROLL_SANDBOX_SIZES");
     on_machines.push(("ROLL_SANDBOX_SIZES", "small=2:4:64, big=2:4:65".to_string()));
     let err = SandboxConfig::from_lookup(env(on_machines)).unwrap_err().to_string();

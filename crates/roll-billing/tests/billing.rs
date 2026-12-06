@@ -357,7 +357,7 @@ async fn prices_to_the_nanodollar() {
     assert_eq!(usd(p.month(size(true, 2, 4, 8), true)), "12.000000000");
     assert_eq!(
         usd(p.month(size(true, 32, 128, 256), true)),
-        "370.688000000",
+        "376.448000000",
         "the ×1.10 premium on vCPU and memory, not disk"
     );
     let (nov, mid) = (at("2026-12", 0), at("2026-12", 15 * 24 * HOUR));
@@ -400,7 +400,7 @@ async fn prices_to_the_nanodollar() {
     assert_eq!(line(&st, "m_run", "running")["amount_usd"], "5.000000000");
     assert_eq!(
         line(&st, "m_sleep", "disk only")["amount_usd"],
-        "0.320000000",
+        "0.720000000",
         "asleep pays its disk"
     );
     assert_eq!(
@@ -408,12 +408,12 @@ async fn prices_to_the_nanodollar() {
         "5.000000000",
         "reserved pays list whatever its state"
     );
-    assert_eq!(line(&st, "m_vm", "running")["amount_usd"], "370.688000000");
+    assert_eq!(line(&st, "m_vm", "running")["amount_usd"], "376.448000000");
     // $5 a month is 5e9 / 2,628,000 s = 1902.587… nano-dollars a second.
     assert_eq!(line(&st, "m_sec", "running")["amount_usd"], "0.000001903");
     // 360 of 730 hours of $5: 2.4657534246…
     assert_eq!(line(&st, "m_late", "reserved")["amount_usd"], "2.465753425");
-    assert_eq!(st["usage_usd"], "383.473755328", "{st}");
+    assert_eq!(st["usage_usd"], "389.633755328", "{st}");
     // An interval over a month's end is split: each part its own month's.
     w.feed(vec![iv(
         7,
@@ -652,7 +652,7 @@ async fn a_big_vm_pays_ten_minutes_a_start_counted_by_run() {
         [("m_big", 5), ("m_big", 9)],
         "one minimum per run, a move inside a run counts once: {st}"
     );
-    // A 16/64 VM is $177.152 a month: 5 minutes of it, rounded once.
+    // A 16/64 VM is $180.192 a month: 5 minutes of it, rounded once.
     let five = line(&st, "m_big", "minimum")["amount_usd"]
         .as_str()
         .unwrap()

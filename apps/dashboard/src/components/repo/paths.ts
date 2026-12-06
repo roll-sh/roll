@@ -10,3 +10,4 @@ export const commitsHref = (repo: string, rev: string, path?: string) =>
   `/${repo}/commits/${encodeURIComponent(rev)}${path ? `?path=${encodeURIComponent(path)}` : ""}`;
 export const changesetHref = (repo: string, id: string) => `/${repo}/changeset/${encodeURIComponent(id)}`;
 export const changeHref = (repo: string, number: number | string) => `/${repo}/changes/${number}`;
+export const runHref = (repo: string, n: number) => `/${repo}/ci/${n}`;

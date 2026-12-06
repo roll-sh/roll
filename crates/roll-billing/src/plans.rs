@@ -31,7 +31,7 @@ pub struct Quotas {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_vm: Option<MaxSize>,
     /// The largest disk, in GB: at most [`MAX_DISK_GB`]. Under it, machines holds each machine
-    /// to 16 GB of disk per GB of its memory.
+    /// to [`crate::machines::max_disk_gb`] (64 GB, or 16 GB per GB of its memory past 4 GB).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_disk_gb: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

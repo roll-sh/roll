@@ -2218,7 +2218,7 @@ export const appsApi = {
   remove: (id: string) =>
     call<{ secrets: { deleted: string[]; kept: { environment: string; kept: string }[] } } | null>("DELETE", svc(id)),
   /** Move it to another project of the same owner (refused, naming them, while it's tied to its own). */
-  move: (id: string, project: string) => call<{ id: string; project: string; redeployed: { environment: string; deployment: string }[] }>("POST", `${svc(id)}/move`, { project }),
+  move: (id: string, project: string) => call<{ id: string; project: string; redeployed: { environment: string; deployment: string }[]; left_out?: string[] }>("POST", `${svc(id)}/move`, { project }),
   /** Offer it to a project of another owner, whose admin accepts it within 7 days. */
   offerTransfer: (id: string, project: string) => call<Transfer>("POST", `${svc(id)}/transfer`, { project }),
   serviceTransfers: (id: string) => call<Transfer[]>("GET", `${svc(id)}/transfers`),
