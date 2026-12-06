@@ -29,7 +29,7 @@ function Section({ title, lead, children, id }: { title: string; lead?: string; 
   );
 }
 
-/** `/dashboard/account`: who you are, how you sign in, your second factor and sessions; for admins, people and how the company signs in (adding people is `/dashboard/testers`). */
+/** `/dashboard/account`: who you are, how you sign in, your second factor and sessions; for admins, people and how the company signs in (adding people is `/dashboard/people`). */
 export function AccountPage() {
   const session = useSession();
   const [user, setUser] = useState<User | null>(null);
@@ -1138,8 +1138,8 @@ function Users({ me }: { me: string }) {
     <Section id="people" title="People" lead="Everyone with an account. Turning someone off signs them out everywhere at once.">
       <p className="-mt-1 mb-2 text-[12px] text-muted">
         Add people, and choose whose addresses can sign in, on{" "}
-        <Link href="/dashboard/testers" className="text-accent hover:underline">
-          Testers
+        <Link href="/dashboard/people" className="text-accent hover:underline">
+          the People page
         </Link>
         .{" "}
         Everyone&apos;s sign-ins and account changes are in the{" "}

@@ -3898,7 +3898,7 @@ each page uses those words when it's next touched. Storage's routes are one nest
 rolld's side, decided by its prefix row; the S3 requests inside are S3's own (IAM), not the
 catalogue's.
 
-1. **A signed-in admin stays on the dashboard, and the first run works locally** (in progress).
+1. **A signed-in admin stays on the dashboard, and the first run works locally** (done).
    `GET /_roll/tenants` answered 401 to an admin's session and the dashboard sends any 401 to
    `/signin`, which sends a signed-in person back: a loop every 2 s on a daemon with tasks on.
    Without `ROLL_WEB_URL` the OAuth metadata, passkeys and invite links name `localhost:3000`; the
@@ -3907,7 +3907,30 @@ catalogue's.
    dashboard's call is quiet and an admin's session reads the route; `ROLL_WEB_URL` follows
    `ROLL_DASHBOARD_ORIGIN` when only that is set and is logged at start; the operator's token invites
    on People (renamed from Testers) and `roll accounts invite` exists; a person's sign-in always
-   clears a stored operator token.
+   clears a stored operator token. What was built, and why:
+   - The 401 was roll tasks dropping the gate's `Operator` when it rebuilt the request for its
+     leader (`tasks::fleet::fresh`; a grant's marks were kept, the operator's weren't). It's kept
+     now, so an admin's session reads tenants as the operator's token does. Why the root and not
+     just a quiet call: every route that takes the operator's token takes an admin's session
+     (docs/accounts.md), and `rolld/tests/auth.rs` now checks that for every route.
+   - On the dashboard, the tenants call is quiet (`callQuiet`: a 401 or 403 there is "no tenants
+     for you", never a sign-in or an elevation offer), and any 401 sends to `/signin` only when the
+     session, asked again, says nobody is signed in. Why: a background refusal of a signed-in
+     person is that route's answer; sending them to `/signin` can only bounce them back.
+   - `ROLL_WEB_URL`, unset with `ROLL_DASHBOARD_ORIGIN` set, is that list's first origin, and rolld
+     logs the address in effect at start. Never a request's Host: whoever sends a request chooses
+     it, and invite and sign-in mails would carry their link.
+   - `/dashboard/people` (People, from Testers; the old path redirects, 308; under `/dashboard`, so
+     no reserved name changes) opens to the operator's token as to an admin, and the accounts
+     client sends that token as every product's client does. `roll accounts invite <email>
+     [--admin] [--link]` prints where the person signs in, never the invite's token; `--link`
+     prints the link, which holds it, for a roll with no mail.
+   - `/signin` no longer crashes: `AnimatedHeight` set its height again after every render, which
+     React counts as another update, so a busy page hit "Maximum update depth exceeded". It sets
+     it only when the height changed. A token sign-in there goes on to `return_to`, resolved as a
+     browser resolves a link (so `//host`, `/\host` and `/<tab>/host` go to `/dashboard`), and a
+     person's own sign-in (on the page, or before leaving for GitHub, Google or SSO) forgets a
+     stored operator token: one caller per browser, the person.
 2. **Refusals that say what to do: read-only SQL, search mode, the audit log** (in progress).
    `roll db sql` can't send `read_only`, so a read-only token is refused and offered write; a tool
    the rules hide answers `roll_run` with "no tool on this connection" instead of the gate's

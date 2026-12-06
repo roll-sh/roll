@@ -8130,6 +8130,7 @@ dependencies = [
  "reqwest",
  "ring",
  "roll-access",
+ "roll-accounts",
  "roll-auth",
  "roll-cluster",
  "roll-fetch",
