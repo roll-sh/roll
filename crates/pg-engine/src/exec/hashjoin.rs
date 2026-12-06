@@ -740,6 +740,52 @@ fn chunk_walk(lens: &[u32]) -> Vec<usize> {
     list.iter().rev().flat_map(|(ts, _)| ts.iter().map(|&i| i as usize)).collect()
 }
 
+/// EXPLAIN ANALYZE's Memory Usage (kB) of a Parallel Hash of `nbuckets` buckets (at first
+/// `nbuckets_original`) in `nbatch` batches, over its inner tuples, (hash value, t_len) in the
+/// order they were hashed, a list a build: the largest batch (ExecHashTableDetachBatch's
+/// spacePeak), its chunks' bytes and the bucket array. Each participant fills 32 kB chunks of
+/// its own (ExecParallelHashTupleAlloc; a tuple past the threshold takes a chunk of its own
+/// size); one chunk more for batch 0, which `participants` build together (their partly
+/// filled last chunks). One batch that grew its buckets counts half of each new bucket array
+/// (ExecParallelHashIncreaseNumBuckets). PostgreSQL 18.6 itself prints one chunk more or
+/// fewer from run to run, as its participants happen to share the tuples.
+pub fn parallel_memory_kb(builds: &[std::sync::Arc<[(u32, u32)]>], nbuckets: u64, nbuckets_original: u64, nbatch: u64, participants: u64) -> u64 {
+    /// HASH_CHUNK_HEADER_SIZE.
+    const HEADER: u64 = 32;
+    const CHUNK: u64 = HASH_CHUNK_SIZE as u64;
+    let shift = nbuckets.trailing_zeros();
+    let mut peak = 0;
+    for tuples in builds {
+        // (Each batch's bytes, and the room left in its chunk.)
+        let mut batches = vec![(0u64, 0u64); nbatch.max(1) as usize];
+        for &(h, len) in tuples.iter() {
+            let b = if nbatch > 1 { (h.rotate_right(shift) & (nbatch as u32 - 1)) as usize } else { 0 };
+            let size = super::workmem::maxalign(HJTUPLE_OVERHEAD + len as i64) as u64;
+            let (bytes, room) = &mut batches[b];
+            if size > HASH_CHUNK_THRESHOLD as u64 {
+                *bytes += size + HEADER;
+            } else if *room >= size {
+                *room -= size;
+            } else {
+                *bytes += CHUNK;
+                *room = CHUNK - HEADER - size;
+            }
+        }
+        if participants > 1 && batches[0].0 > CHUNK {
+            batches[0].0 += CHUNK;
+        }
+        if nbatch <= 1 {
+            let mut n = nbuckets_original.max(1);
+            while n < nbuckets {
+                n *= 2;
+                batches[0].0 += n * 8 / 2;
+            }
+        }
+        peak = peak.max(batches.iter().map(|b| b.0).max().unwrap_or(0));
+    }
+    (peak + nbuckets * 8).div_ceil(1024)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

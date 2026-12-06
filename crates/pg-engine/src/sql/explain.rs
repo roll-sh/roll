@@ -20134,7 +20134,15 @@ impl Render<'_> {
                     } else {
                         regrown_buckets.unwrap_or(nb0 as u64)
                     };
-                    let kb = self.memory_kb(n, 9);
+                    // (A Parallel Hash: its batches' chunks, of the tuples the executor hashed.)
+                    let builders = n.children.first().map_or(0, |c| c.workers) as u64 + self.leader as u64;
+                    let tuples = self.instr.zip(n.key).filter(|_| n.parallel_aware).and_then(|(i, k)| {
+                        i.hash_tuples
+                            .borrow()
+                            .get(&k)
+                            .map(|b| crate::exec::hashjoin::parallel_memory_kb(b, nb, nb0 as u64, nbatch, builders))
+                    });
+                    let kb = tuples.unwrap_or_else(|| self.memory_kb(n, 9));
                     (nb, nb0 as u64, nbatch, nbatch0 as u64, kb)
                     };
                     if text {

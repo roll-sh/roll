@@ -795,6 +795,10 @@ pub fn cte_key(id: usize) -> usize {
 #[derive(Debug, Default)]
 pub struct Instr {
     pub nodes: RefCell<HashMap<usize, NodeStats>>,
+    /// A hash join's inner tuples as its Hash hashed them, (hash value, t_len), a list a
+    /// build, keyed by the Hash's node (a Parallel Hash's Memory Usage in EXPLAIN:
+    /// `hashjoin::parallel_memory_kb`).
+    pub hash_tuples: RefCell<HashMap<usize, Vec<Arc<[(u32, u32)]>>>>,
 }
 
 impl Instr {

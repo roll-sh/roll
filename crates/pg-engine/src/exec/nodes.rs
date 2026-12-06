@@ -7796,16 +7796,42 @@ struct InnerStats {
     bytes: [u64; 32],
     rows: u64,
     types: Vec<crate::types::DataType>,
+    tuples: HashTuples,
+}
+
+/// The tuples a Hash puts in its table, (hash value, t_len) in the order they come: a
+/// Parallel Hash's Memory Usage in EXPLAIN (`hashjoin::parallel_memory_kb`).
+struct HashTuples {
+    /// The tuple's columns in the Hash's target list order (`HashJoinNode::hash_order`).
+    order: Vec<usize>,
+    ktypes: Vec<crate::types::DataType>,
+    keep_nulls: bool,
+    cat: Arc<crate::catalog::Catalog>,
+    lens: super::workmem::OrderLen,
+    out: Vec<(u32, u32)>,
 }
 
 impl InnerStats {
-    fn new(plan: &Plan) -> InnerStats {
+    /// A hash join's inner rows under EXPLAIN ANALYZE (`join`'s, whole rows of `plan`).
+    fn new(join: &HashJoinNode, plan: &Plan, ctx: &ExecCtx) -> InnerStats {
         let types = crate::sql::paths::analyzejoins::col_types(plan);
-        InnerStats { counts: HashMap::default(), bytes: [0; 32], rows: 0, types }
+        let tuples = HashTuples {
+            order: join.hash_order(types.len(), join.inner_cols().as_deref()),
+            ktypes: key_types(&join.rkeys),
+            keep_nulls: matches!(join.kind, JoinKind::Right | JoinKind::Full),
+            cat: ctx.catalog(),
+            lens: Default::default(),
+            out: Vec::new(),
+        };
+        InnerStats { counts: HashMap::default(), bytes: [0; 32], rows: 0, types, tuples }
     }
 
     fn add(&mut self, r: &[Value], keys: &[Expr], ctx: &ExecCtx) -> Result<()> {
         let k = eval_all(keys, r, ctx)?;
+        let t = &mut self.tuples;
+        if t.keep_nulls || !k.iter().any(Value::is_null) {
+            t.out.push((super::pghash::combine(&k, &t.ktypes, Some(&t.cat)), t.lens.of(r, &self.types, &t.order, ctx) as u32));
+        }
         *self.counts.entry(format!("{k:?}")).or_default() += 1;
         let text = |v: &Value, ty: &crate::types::DataType| crate::types::text::format_value(v, ty, ctx.fmt());
         for ((v, ty), b) in r.iter().zip(&self.types).zip(self.bytes.iter_mut()) {
@@ -7829,7 +7855,9 @@ impl InnerStats {
             keys.push(Arc::as_ptr(input) as usize);
             p = input;
         }
+        let tuples: Arc<[(u32, u32)]> = self.tuples.out.into();
         for k in keys {
+            instr.hash_tuples.borrow_mut().entry(k).or_default().push(tuples.clone());
             instr.update(k, |s| {
                 s.hash_max_group = s.hash_max_group.max(max);
                 s.hash_rows += self.rows;
@@ -8154,7 +8182,7 @@ impl HashJoinNode {
         };
         // (EXPLAIN ANALYZE: how the rows bunch on their keys, which batching can't split.)
         if ctx.instr.borrow().is_some() {
-            let mut st = InnerStats::new(&self.right_plan);
+            let mut st = InnerStats::new(self, &self.right_plan, ctx);
             for r in &rows {
                 st.add(r, &self.rkeys, ctx)?;
             }
@@ -8432,6 +8460,16 @@ impl HashJoinNode {
 }
 
 impl HashJoinNode {
+    /// The Hash's tuple's columns, in its target list's order (the columns read above first):
+    /// places in the inner rows of `width` columns, of those in `cols` (None: all).
+    fn hash_order(&self, width: usize, cols: Option<&[bool]>) -> Vec<usize> {
+        let inner = |c: usize| cols.is_none_or(|m| m.get(c).copied().unwrap_or(false));
+        let up = |c: usize| self.above.as_ref().is_none_or(|m| m.get(c).copied().unwrap_or(false));
+        let first = (0..width).filter(|&c| inner(c) && up(c));
+        let rest = (0..width).filter(|&c| inner(c) && !up(c));
+        first.chain(rest).collect()
+    }
+
     /// A planned hash join's build: the inner rows go into PostgreSQL's table as its Hash
     /// puts them there (`hashjoin::HashTable`), into batches past hash_mem.
     fn build_hashed(&mut self, est: (f64, u32), ctx: &ExecCtx) -> Result<()> {
@@ -8444,17 +8482,12 @@ impl HashJoinNode {
             None => (types.clone(), cols.clone()),
         };
         // (The tuple's columns in the Hash's target list order, as places in the rows read.)
-        let order: Vec<usize> = {
-            let inner = |c: usize| cols.as_ref().is_none_or(|m| m.get(c).copied().unwrap_or(false));
-            let up = |c: usize| self.above.as_ref().is_none_or(|m| m.get(c).copied().unwrap_or(false));
-            let first = (0..types.len()).filter(|&c| inner(c) && up(c));
-            let rest = (0..types.len()).filter(|&c| inner(c) && !up(c));
-            first
-                .chain(rest)
-                .map(|c| narrow.as_ref().map_or(Some(c), |(n, ..)| n.place(c)))
-                .collect::<Option<Vec<usize>>>()
-                .unwrap_or_default()
-        };
+        let order: Vec<usize> = self
+            .hash_order(types.len(), cols.as_deref())
+            .into_iter()
+            .map(|c| narrow.as_ref().map_or(Some(c), |(n, ..)| n.place(c)))
+            .collect::<Option<Vec<usize>>>()
+            .unwrap_or_default();
         let rkeys = narrow.as_ref().map_or_else(|| self.rkeys.clone(), |(_, _, k)| k.clone());
         let ktypes = key_types(&rkeys);
         let keep_nulls = matches!(self.kind, JoinKind::Right | JoinKind::Full);
@@ -8468,7 +8501,7 @@ impl HashJoinNode {
         if useskew && hj.wants_skew() {
             hj.build_skew(&skew_mcvs(&self.left_plan, &self.lkeys, ctx));
         }
-        let mut st = ctx.instr.borrow().is_some().then(|| InnerStats::new(&self.right_plan));
+        let mut st = ctx.instr.borrow().is_some().then(|| InnerStats::new(self, &self.right_plan, ctx));
         let cat = ctx.catalog();
         let need = narrow.as_ref().map_or_else(|| tcols.clone(), |(_, n, _)| Some(n.clone()));
         // (The keys of the rows in the table, in its rows' order while it has one batch: the
