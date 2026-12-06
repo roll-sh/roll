@@ -888,7 +888,7 @@ impl Engine {
         let Ok(_one) = gate.clone().acquire_owned().await else { return };
         let Ok(r) = self.store.row(id) else { return };
         let Ok(s) = self.store.settings(&r.project_id) else { return };
-        if r.state != State::Ready || !s.github.screenshot || (self.store.screenshot_head(&r.id).ok().flatten().as_deref() == Some(r.build()) && !self.stories_due(&r).await) {
+        if r.state != State::Ready || !s.github.screenshot || (self.store.screenshot_head(&r.id).ok().flatten().as_deref() == Some(r.build()) && !self.stories_due(&r).await && !self.flows_due(&r)) {
             return;
         }
         if self.take_screenshot(&r).await
@@ -1381,6 +1381,7 @@ mod converge;
 mod discover;
 mod drains;
 mod env;
+pub mod flows;
 mod main_on_change;
 mod masks;
 mod page_review;

@@ -24,6 +24,7 @@ pub mod api;
 pub mod code;
 pub mod cost;
 pub mod engine;
+pub mod flows;
 /// The intercepting egress step (`roll-intercept`), as previews names it.
 pub use roll_intercept as intercept;
 pub mod glob;

@@ -158,6 +158,19 @@ pub struct Row {
     /// anything else that would ask (an agent's policy, a quota, unusual use) refuses or lets it
     /// through instead. Clients don't make a person approve a poll.
     pub never_asks: bool,
+    /// How the same request only reads (Postgres SQL's `"read_only": true`), when its body decides
+    /// between reading and writing: a grant that may read there but not what was asked is told to
+    /// send that, never offered the write (docs/permissions.md, "Postgres SQL").
+    pub reads_with: Option<ReadsWith>,
+}
+
+/// The read form of a request whose body decides its action ([`Row::reads_with`]).
+#[derive(Clone, Copy, Debug)]
+pub struct ReadsWith {
+    /// The body field that makes it a read, set to `true`.
+    pub field: &'static str,
+    /// How a person and an agent send it, for the refusal.
+    pub how: &'static str,
 }
 
 /// What a route writes as the caller in another product ([`Row::writes_too`]).
@@ -431,7 +444,7 @@ impl Row {
 }
 
 const fn row(method: &'static str, route: &'static str, product: &'static str, act: Act, target: Tgt) -> Row {
-    Row { method, route, product, act, target, env: EnvFrom::None, path_query: None, reveals: &[], copies_from: None, index: None, index_prefix: "", lends: None, filters_itself: false, filters_index: false, secret_key: false, filters_keys: false, admin_if: None, admin_if_field: None, capable: &[], project_in_body: None, path_body: None, array_body: false, needs_too: None, standing: false, session_only: None, writes_too: None, never_asks: false }
+    Row { method, route, product, act, target, env: EnvFrom::None, path_query: None, reveals: &[], copies_from: None, index: None, index_prefix: "", lends: None, filters_itself: false, filters_index: false, secret_key: false, filters_keys: false, admin_if: None, admin_if_field: None, capable: &[], project_in_body: None, path_body: None, array_body: false, needs_too: None, standing: false, session_only: None, writes_too: None, never_asks: false, reads_with: None }
 }
 
 const R: Act = Act::Is(Action::Read);
@@ -525,6 +538,11 @@ impl Row {
 
     const fn never_asks(mut self) -> Row {
         self.never_asks = true;
+        self
+    }
+    /// See [`Row::reads_with`].
+    const fn reads_with(mut self, field: &'static str, how: &'static str) -> Row {
+        self.reads_with = Some(ReadsWith { field, how });
         self
     }
     /// See [`Row::secret_key`].
@@ -1559,7 +1577,9 @@ static ROWS: &[Row] = &[
     // SQL that isn't read-only runs as a role that owns the database's objects but is never the
     // superuser (pg-control's `SqlAs::Writer`), unless the grant may `admin` the endpoint; it
     // drops objects only if the grant may `delete` there.
-    row("POST", "/v1/endpoints/{id}/query", "postgres", Act::Body(sql_action), one(PG, "endpoint")).capable(&[Action::Admin, Action::Delete]),
+    row("POST", "/v1/endpoints/{id}/query", "postgres", Act::Body(sql_action), one(PG, "endpoint"))
+        .capable(&[Action::Admin, Action::Delete])
+        .reads_with("read_only", "`roll db sql --read-only`, the postgres_query tool, or `\"read_only\": true` in the body"),
     // Makes one of roll's short list of extensions that need a superuser (pg_stat_statements), as
     // roll's own SQL: a schema change, never the superuser in the caller's hands.
     row("POST", "/v1/endpoints/{id}/extensions", "postgres", W, one(PG, "endpoint")),
@@ -2490,6 +2510,13 @@ static ROWS: &[Row] = &[
     // A deploy hook's answer is its secret URL (shown once), as the bypass's is.
     row("POST", "/v1/previews/projects/{project}/hooks", "previews", REVEAL, one(&["project"], "project")),
     row("DELETE", "/v1/previews/projects/{project}/hooks/{hook}", "previews", ADMIN, one(&["project"], "project")),
+    // A project's flows (docs/previews.md, "Flows"): read with its previews; made, edited and
+    // deleted by whoever manages its previews' rules, as the rules are (a developer writes
+    // previews but never decides what every later push replays).
+    row("GET", "/v1/previews/projects/{project}/flows", "previews", R, one(&["project"], "project")),
+    row("POST", "/v1/previews/projects/{project}/flows", "previews", ADMIN, one(&["project"], "project")),
+    row("PUT", "/v1/previews/projects/{project}/flows/{flow}", "previews", ADMIN, one(&["project"], "project")),
+    row("DELETE", "/v1/previews/projects/{project}/flows/{flow}", "previews", ADMIN, one(&["project"], "project")),
     row("GET", "/v1/previews/{id}", "previews", R, one(PG, "preview")).env(EnvFrom::Fixed("preview")).reveals(PREVIEW),
     row("DELETE", "/v1/previews/{id}", "previews", D, one(PG, "preview")).env(EnvFrom::Fixed("preview")).reveals(PREVIEW),
     row("*", "/v1/previews/{id}/", "previews", M, one(PG, "preview")).env(EnvFrom::Fixed("preview")),
@@ -2783,6 +2810,19 @@ mod tests {
     }
 
     /// Exact rows beat prefixes, the longest prefix wins, and a body decides SQL, Redis and CQL.
+    #[test]
+    fn flow_routes_are_the_project_admins() {
+        let action = |m: &str, route: &str, path: &str| find(m, route, path).map(|f| f.row.action(m, &f.params.unwrap_or_default(), None));
+        assert_eq!(action("GET", "/v1/previews/projects/{project}/flows", "/v1/previews/projects/prj_a/flows"), Some(Action::Read), "read with the project's previews");
+        for (m, route, path) in [
+            ("POST", "/v1/previews/projects/{project}/flows", "/v1/previews/projects/prj_a/flows"),
+            ("PUT", "/v1/previews/projects/{project}/flows/{flow}", "/v1/previews/projects/prj_a/flows/pvf_1"),
+            ("DELETE", "/v1/previews/projects/{project}/flows/{flow}", "/v1/previews/projects/prj_a/flows/pvf_1"),
+        ] {
+            assert_eq!(action(m, route, path), Some(Action::Admin), "{m} {route}: a developer writes previews, never what every push replays");
+        }
+    }
+
     #[test]
     fn rows_and_bodies() {
         let action = |m: &str, route: &str, path: &str| find(m, route, path).map(|f| f.row.action(m, &f.params.unwrap_or_default(), None));

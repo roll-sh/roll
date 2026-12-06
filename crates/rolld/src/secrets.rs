@@ -12,7 +12,7 @@
 use axum::body::Body;
 use axum::http::{Method, Request};
 use http_body_util::BodyExt;
-use roll_secrets::links::{Field, Issued, Link, LinkProvider, Links, Mode, Planted, SourceFailed};
+use roll_secrets::links::{Field, Issued, Link, LinkProvider, Links, Mode, Planted, ReadMemo, SourceFailed};
 use roll_secrets::{Error, KeySource, Keyring, Secrets, Value};
 use serde_json::{Value as Json, json};
 use std::collections::BTreeMap;
@@ -1008,7 +1008,11 @@ struct Postgres(Api, Option<AppsAt>);
 
 impl Postgres {
     fn branch(&self, project: &str, link: &Link) -> roll_secrets::Result<Json> {
-        let p = self.0.call(Method::GET, &format!("/v1/projects/{}", enc(project)), None)?;
+        Self::branch_of(&self.0.call(Method::GET, &format!("/v1/projects/{}", enc(project)), None)?, project, link)
+    }
+
+    /// The link's branch in `p`, the project as `GET /v1/projects/{project}` answers it.
+    fn branch_of(p: &Json, project: &str, link: &Link) -> roll_secrets::Result<Json> {
         let want = link.options.get("branch").and_then(Json::as_str).unwrap_or("main");
         p["branches"].as_array().into_iter().flatten().find(|b| b["name"] == want || b["id"] == want).cloned().ok_or_else(|| Error::Link(format!("postgres {project} has no branch {want}")))
     }
@@ -1296,13 +1300,22 @@ impl LinkProvider for Postgres {
         self.0.call(Method::GET, &format!("/v1/projects/{}", enc(r#ref)), None).ok()?["name"].as_str().map(Into::into)
     }
     fn read(&self, r#ref: &str, field: &str, link: &Link) -> roll_secrets::Result<Value> {
-        let b = self.branch(r#ref, link)?;
+        self.read_in(r#ref, field, link, &mut ReadMemo::default())
+    }
+    /// A folder's `url`, `host`, `user`… read in one resolve ask for the project (and the
+    /// branch's role) once.
+    fn read_in(&self, r#ref: &str, field: &str, link: &Link, reads: &mut ReadMemo) -> roll_secrets::Result<Value> {
+        let p = reads.get(format!("GET /v1/projects/{ref}"), || self.0.call(Method::GET, &format!("/v1/projects/{}", enc(r#ref)), None))?;
+        let b = Self::branch_of(&p, r#ref, link)?;
         match field {
             // Where the branch is, which names no role: read as it is, and no role is made for it.
             "host" | "port" | "database" => url_part(b["connection_uri"].as_str().ok_or_else(|| Error::Link(format!("postgres {ref}'s branch has no endpoint")))?, field),
             // Who to be: the branch's own role, never the project's superuser.
-            "url" => Ok(Value::new(self.app_uri(r#ref, &b, false)?)),
-            "user" | "password" => url_part(&self.app_uri(r#ref, &b, false)?, field),
+            "url" | "user" | "password" => {
+                let uri = reads.get(format!("app role {ref} {}", b["id"]), || self.app_uri(r#ref, &b, false).map(Json::String))?;
+                let uri = uri.as_str().unwrap_or_default();
+                if field == "url" { Ok(Value::new(uri)) } else { url_part(uri, field) }
+            }
             f => Err(Error::BadRequest(format!("postgres has no field {f}"))),
         }
     }
@@ -1580,11 +1593,14 @@ impl LinkProvider for Bucket {
     fn suggested(&self) -> &[(&'static str, Mode)] {
         &[("bucket", Mode::Live), ("endpoint", Mode::Live), ("region", Mode::Live), ("access_key_id", Mode::Managed), ("secret_access_key", Mode::Managed)]
     }
-    fn read(&self, r#ref: &str, field: &str, _: &Link) -> roll_secrets::Result<Value> {
+    fn read(&self, r#ref: &str, field: &str, link: &Link) -> roll_secrets::Result<Value> {
+        self.read_in(r#ref, field, link, &mut ReadMemo::default())
+    }
+    fn read_in(&self, r#ref: &str, field: &str, _: &Link, reads: &mut ReadMemo) -> roll_secrets::Result<Value> {
         if field == "bucket" {
             return Ok(Value::new(r#ref));
         }
-        let s = self.0.call(Method::GET, "/v1/storage", None)?;
+        let s = reads.get("GET /v1/storage".into(), || self.0.call(Method::GET, "/v1/storage", None))?;
         text(&s, &format!("/{field}"))
     }
     fn issue(&self, r#ref: &str, _: &str, link: &Link, label: &str, _: Option<u64>) -> roll_secrets::Result<Issued> {
@@ -1909,11 +1925,17 @@ impl LinkProvider for Search {
     fn name(&self, r#ref: &str) -> Option<String> {
         self.0.call(Method::GET, &format!("/v1/search/clusters/{}", enc(r#ref)), None).ok()?["name"].as_str().map(Into::into)
     }
-    fn read(&self, r#ref: &str, field: &str, _: &Link) -> roll_secrets::Result<Value> {
-        if let Some(g) = &self.2 {
-            g.check(r#ref)?;
-        }
-        let c = self.0.call(Method::GET, &format!("/v1/search/clusters/{}", enc(r#ref)), None)?;
+    fn read(&self, r#ref: &str, field: &str, link: &Link) -> roll_secrets::Result<Value> {
+        self.read_in(r#ref, field, link, &mut ReadMemo::default())
+    }
+    /// The guard and the cluster asked once for every field one resolve reads.
+    fn read_in(&self, r#ref: &str, field: &str, _: &Link, reads: &mut ReadMemo) -> roll_secrets::Result<Value> {
+        let c = reads.get(format!("GET /v1/search/clusters/{ref}"), || {
+            if let Some(g) = &self.2 {
+                g.check(r#ref)?;
+            }
+            self.0.call(Method::GET, &format!("/v1/search/clusters/{}", enc(r#ref)), None)
+        })?;
         match field {
             "port" => Ok(Value::new(c["port"].to_string())),
             f => text(&c, &format!("/{f}")),
@@ -2234,7 +2256,11 @@ fn changed_source(path: &str) -> Option<(&'static str, String)> {
 /// roll secrets for roll apps' deploys (`apps_control::integrations::SecretSource`), set once the
 /// store is open (it opens after roll apps starts).
 #[derive(Clone, Default)]
-pub struct ForApps(Arc<OnceLock<(Arc<Secrets>, Arc<roll_workspace::Workspace>)>>, Arc<std::sync::Mutex<std::collections::HashMap<String, roll_secrets::intercept::InterceptCa>>>);
+pub struct ForApps(Arc<OnceLock<(Arc<Secrets>, Arc<roll_workspace::Workspace>)>>, Arc<std::sync::Mutex<std::collections::HashMap<String, roll_secrets::intercept::InterceptCa>>>, Arc<OnceLock<AppsPeople>>);
+
+/// Who people are now, for binding a reference to a person outside their request
+/// ([`ForApps::bind_ref_person`]): their account, and their session's grant.
+type AppsPeople = (Arc<roll_accounts::Accounts>, Arc<roll_access::Access>);
 
 /// A closed environment's placeholders' consumer: one a project environment (its services share
 /// the network and the project's secrets there), so one interception CA covers them.
@@ -2358,6 +2384,11 @@ const CA_RENEW_MS: i64 = 3 * 3_600_000;
 impl ForApps {
     pub fn set(&self, secrets: Arc<Secrets>, workspace: Arc<roll_workspace::Workspace>) {
         let _ = self.0.set((secrets, workspace));
+    }
+
+    /// roll's accounts and roll-access, once both are open.
+    pub fn set_people(&self, accounts: Arc<roll_accounts::Accounts>, access: Arc<roll_access::Access>) {
+        let _ = self.2.set((accounts, access));
     }
 }
 
@@ -2669,7 +2700,7 @@ impl apps_control::integrations::SecretSource for ForApps {
     /// grant, never the operator for them): written where they may write; a change request opened
     /// as them where the environment or a folder policy needs approval; else refused, in roll
     /// secrets' words (a value is never in them: `Op`'s `Debug` redacts it).
-    async fn write_folder(&self, who: apps_control::integrations::Asker<'_>, project: &str, env: &str, service: &str, set: Vec<apps_control::integrations::FolderVar>, unset: Vec<String>, message: &str) -> anyhow::Result<apps_control::integrations::FolderWrite> {
+    async fn write_folder(&self, who: apps_control::integrations::Asker<'_>, project: &str, env: &str, service: &str, set: Vec<apps_control::integrations::FolderVar>, unset: Vec<String>, retire_now: bool, message: &str) -> anyhow::Result<apps_control::integrations::FolderWrite> {
         use apps_control::integrations::FolderWrite;
         let (secrets, ws) = self.0.get().cloned().ok_or_else(|| anyhow::anyhow!("roll secrets is starting: try again in a moment"))?;
         let caller = secrets.caller_of(who.operator, who.user, who.grant).map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -2693,7 +2724,9 @@ impl apps_control::integrations::SecretSource for ForApps {
                         }
                         None => roll_secrets::Op::Set { key: v.name.clone(), value: Some(v.value.clone()), comment: None, tags: v.sensitive.then(|| vec![roll_secrets::names::SENSITIVE.to_string()]), kind: None, link: None, path: None, expires_at: None, if_version: None },
                     })
-                    .chain(unset.iter().map(|k| roll_secrets::Op::Delete { key: k.clone(), kind: None, path: None, if_version: None }))
+                    // Deleted links' issued credentials end at once where asked (an unlink, a
+                    // deleted service), not after the grace kept for rotations.
+                    .chain(unset.iter().map(|k| roll_secrets::Op::Delete { key: k.clone(), kind: None, path: None, if_version: None, retire_now }))
                     .collect(),
                 if_seq: None,
                 confirm: None,
@@ -2745,7 +2778,8 @@ impl apps_control::integrations::SecretSource for ForApps {
     /// the service at their rights now (`Secrets::delete_folder_as_maker`, audited as the purge
     /// `apps:purge:<id>` acting for them). Its syncs pause in the same write. Where they can't, or
     /// the project no longer stands for the service, the folder stays and roll secrets' refusal
-    /// (never a value) says why.
+    /// (never a value) says why. The service is gone, so what roll secrets issued for its keys
+    /// ends with the folder (`retire_now`), not after their grace.
     async fn delete_folders(&self, who: apps_control::integrations::Deleter<'_>, project: &str, service: &str) -> anyhow::Result<Vec<apps_control::integrations::FolderGone>> {
         use apps_control::integrations::{Deleter, FolderGone};
         let (secrets, ws) = self.0.get().cloned().ok_or_else(|| anyhow::anyhow!("roll secrets is starting"))?;
@@ -2779,7 +2813,7 @@ impl apps_control::integrations::SecretSource for ForApps {
                 _ if !stands => Err(format!("project {project} doesn't stand for {service}, so nothing deletes its folder through it")),
                 By::Caller(c) => c,
                 By::Maker(m) => {
-                    let done = secrets.delete_folder_as_maker(&project, &folder, &m, &format!("apps:purge:{service}"))?;
+                    let done = secrets.delete_folder_as_maker(&project, &folder, &m, &format!("apps:purge:{service}"), true)?;
                     let deleted = done.deleted.into_iter().map(|environment| FolderGone { environment, kept: None });
                     let kept = done.kept.into_iter().map(|k| FolderGone { kept: Some(format!("{}: {}", k.kept.name(), k.kept.why())), environment: k.environment });
                     return Ok(deleted.chain(kept).collect());
@@ -2790,7 +2824,7 @@ impl apps_control::integrations::SecretSource for ForApps {
             for slug in present {
                 let kept = match &caller {
                     Err(why) => Some(why.clone()),
-                    Ok(c) => match secrets.delete_folder(&project, &slug, &folder, c) {
+                    Ok(c) => match secrets.delete_folder(&project, &slug, &folder, true, c) {
                         Ok(_) => None,
                         // Gone meanwhile; else the caller can't see the project (its 404).
                         Err(roll_secrets::Error::NotFound(_)) if !there(&slug) => continue,
@@ -2934,6 +2968,34 @@ impl apps_control::integrations::SecretSource for ForApps {
         tokio::task::spawn_blocking(move || {
             let r = roll_secrets::ResourceRef::new(roll_workspace::Kind::Service, &service);
             let maker = secrets.bind_ref_runtime(&r, &reference, &caller, &runtime_env).map_err(|e| anyhow::anyhow!("{e}"))?;
+            Ok(serde_json::to_value(&maker)?.as_str().unwrap_or_default().to_string())
+        })
+        .await?
+    }
+
+    /// A reference kept before roll apps bound its own environment's, bound as `user` (who the
+    /// audit log says set it) would be writing it now: their account as roll's accounts have it
+    /// now (gone, disabled or outside the allowed domains refuses), their session's rules as
+    /// roll-access builds them now. With deploy on the service in `env` (an admin always), a
+    /// runtime binding (`Secrets::bind_ref_runtime`), else `Secrets::bind_ref`.
+    async fn bind_ref_person(&self, user: &str, project: &str, service: &str, reference: &str, env: &str) -> anyhow::Result<String> {
+        let (secrets, _) = self.0.get().cloned().ok_or_else(|| anyhow::anyhow!("roll secrets is starting: try again in a moment"))?;
+        let (accounts, access) = self.2.get().cloned().ok_or_else(|| anyhow::anyhow!("roll's accounts aren't open yet"))?;
+        let (user, project, service, reference, env) = (user.to_string(), project.to_string(), service.to_string(), reference.to_string(), env.to_string());
+        tokio::task::spawn_blocking(move || {
+            let person = accounts.person(&user).map_err(|e| anyhow::anyhow!("{e}"))?.ok_or_else(|| anyhow::anyhow!("{user} can no longer sign in"))?;
+            let deploys = person.admin || {
+                let grant = access.session_grant(&user, None).map_err(|e| anyhow::anyhow!("{e}"))?;
+                grant.allows(&apps_control::gate_resource(&project, Some(&service), &env, false), roll_auth::scope::Action::Deploy) == roll_auth::scope::Outcome::Allow
+            };
+            // As their request would be: a signed-in person, their session's grant built now.
+            let caller = secrets.caller_of(false, Some(&person), None).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let r = roll_secrets::ResourceRef::new(roll_workspace::Kind::Service, &service);
+            let maker = match deploys {
+                true => secrets.bind_ref_runtime(&r, &reference, &caller, &env),
+                false => secrets.bind_ref(&r, &reference, &caller),
+            }
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
             Ok(serde_json::to_value(&maker)?.as_str().unwrap_or_default().to_string())
         })
         .await?

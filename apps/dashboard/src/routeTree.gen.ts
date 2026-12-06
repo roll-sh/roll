@@ -21,6 +21,7 @@ import { Route as DashboardClientErrorsRouteImport } from './routes/dashboard/cl
 import { Route as DashboardDatabasesRouteImport } from './routes/dashboard/databases'
 import { Route as DashboardDeployRouteImport } from './routes/dashboard/deploy'
 import { Route as DashboardInvitesRouteImport } from './routes/dashboard/invites'
+import { Route as DashboardPeopleRouteImport } from './routes/dashboard/people'
 import { Route as DashboardStreamsRouteImport } from './routes/dashboard/streams'
 import { Route as DashboardTasksRouteImport } from './routes/dashboard/tasks'
 import { Route as DashboardTestersRouteImport } from './routes/dashboard/testers'
@@ -42,6 +43,7 @@ import { Route as DashboardAccessNewRouteImport } from './routes/dashboard/acces
 import { Route as DashboardAgentsIndexRouteImport } from './routes/dashboard/agents/index'
 import { Route as DashboardAgentsConnectRouteImport } from './routes/dashboard/agents/connect'
 import { Route as DashboardAgentsSharesRouteImport } from './routes/dashboard/agents/shares'
+import { Route as DashboardAppsIndexRouteImport } from './routes/dashboard/apps/index'
 import { Route as DashboardAppsIdRouteImport } from './routes/dashboard/apps/$id'
 import { Route as DashboardAppsAlertsRouteImport } from './routes/dashboard/apps/alerts'
 import { Route as DashboardAppsVisitRouteImport } from './routes/dashboard/apps/visit'
@@ -151,6 +153,11 @@ const DashboardInvitesRoute = DashboardInvitesRouteImport.update({
   path: '/dashboard/invites',
   getParentRoute: () => rootRouteImport,
 } as any)
+const DashboardPeopleRoute = DashboardPeopleRouteImport.update({
+  id: '/dashboard/people',
+  path: '/dashboard/people',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const DashboardStreamsRoute = DashboardStreamsRouteImport.update({
   id: '/dashboard/streams',
   path: '/dashboard/streams',
@@ -255,6 +262,11 @@ const DashboardAgentsConnectRoute = DashboardAgentsConnectRouteImport.update({
 const DashboardAgentsSharesRoute = DashboardAgentsSharesRouteImport.update({
   id: '/dashboard/agents/shares',
   path: '/dashboard/agents/shares',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const DashboardAppsIndexRoute = DashboardAppsIndexRouteImport.update({
+  id: '/dashboard/apps/',
+  path: '/dashboard/apps/',
   getParentRoute: () => rootRouteImport,
 } as any)
 const DashboardAppsIdRoute = DashboardAppsIdRouteImport.update({
@@ -524,6 +536,7 @@ export interface FileRoutesByFullPath {
   '/dashboard/databases': typeof DashboardDatabasesRoute
   '/dashboard/deploy': typeof DashboardDeployRoute
   '/dashboard/invites': typeof DashboardInvitesRoute
+  '/dashboard/people': typeof DashboardPeopleRoute
   '/dashboard/streams': typeof DashboardStreamsRoute
   '/dashboard/tasks': typeof DashboardTasksRoute
   '/dashboard/testers': typeof DashboardTestersRoute
@@ -564,6 +577,7 @@ export interface FileRoutesByFullPath {
   '/$owner/$repo/': typeof OwnerRepoIndexRoute
   '/dashboard/access/': typeof DashboardAccessIndexRoute
   '/dashboard/agents/': typeof DashboardAgentsIndexRoute
+  '/dashboard/apps/': typeof DashboardAppsIndexRoute
   '/dashboard/code/': typeof DashboardCodeIndexRoute
   '/dashboard/nosql/': typeof DashboardNosqlIndexRoute
   '/dashboard/queues/': typeof DashboardQueuesIndexRoute
@@ -606,6 +620,7 @@ export interface FileRoutesByTo {
   '/dashboard/databases': typeof DashboardDatabasesRoute
   '/dashboard/deploy': typeof DashboardDeployRoute
   '/dashboard/invites': typeof DashboardInvitesRoute
+  '/dashboard/people': typeof DashboardPeopleRoute
   '/dashboard/streams': typeof DashboardStreamsRoute
   '/dashboard/tasks': typeof DashboardTasksRoute
   '/dashboard/testers': typeof DashboardTestersRoute
@@ -646,6 +661,7 @@ export interface FileRoutesByTo {
   '/$owner/$repo': typeof OwnerRepoIndexRoute
   '/dashboard/access': typeof DashboardAccessIndexRoute
   '/dashboard/agents': typeof DashboardAgentsIndexRoute
+  '/dashboard/apps': typeof DashboardAppsIndexRoute
   '/dashboard/code': typeof DashboardCodeIndexRoute
   '/dashboard/nosql': typeof DashboardNosqlIndexRoute
   '/dashboard/queues': typeof DashboardQueuesIndexRoute
@@ -690,6 +706,7 @@ export interface FileRoutesById {
   '/dashboard/databases': typeof DashboardDatabasesRoute
   '/dashboard/deploy': typeof DashboardDeployRoute
   '/dashboard/invites': typeof DashboardInvitesRoute
+  '/dashboard/people': typeof DashboardPeopleRoute
   '/dashboard/streams': typeof DashboardStreamsRoute
   '/dashboard/tasks': typeof DashboardTasksRoute
   '/dashboard/testers': typeof DashboardTestersRoute
@@ -730,6 +747,7 @@ export interface FileRoutesById {
   '/$owner/$repo/': typeof OwnerRepoIndexRoute
   '/dashboard/access/': typeof DashboardAccessIndexRoute
   '/dashboard/agents/': typeof DashboardAgentsIndexRoute
+  '/dashboard/apps/': typeof DashboardAppsIndexRoute
   '/dashboard/code/': typeof DashboardCodeIndexRoute
   '/dashboard/nosql/': typeof DashboardNosqlIndexRoute
   '/dashboard/queues/': typeof DashboardQueuesIndexRoute
@@ -775,6 +793,7 @@ export interface FileRouteTypes {
     | '/dashboard/databases'
     | '/dashboard/deploy'
     | '/dashboard/invites'
+    | '/dashboard/people'
     | '/dashboard/streams'
     | '/dashboard/tasks'
     | '/dashboard/testers'
@@ -815,6 +834,7 @@ export interface FileRouteTypes {
     | '/$owner/$repo/'
     | '/dashboard/access/'
     | '/dashboard/agents/'
+    | '/dashboard/apps/'
     | '/dashboard/code/'
     | '/dashboard/nosql/'
     | '/dashboard/queues/'
@@ -857,6 +877,7 @@ export interface FileRouteTypes {
     | '/dashboard/databases'
     | '/dashboard/deploy'
     | '/dashboard/invites'
+    | '/dashboard/people'
     | '/dashboard/streams'
     | '/dashboard/tasks'
     | '/dashboard/testers'
@@ -897,6 +918,7 @@ export interface FileRouteTypes {
     | '/$owner/$repo'
     | '/dashboard/access'
     | '/dashboard/agents'
+    | '/dashboard/apps'
     | '/dashboard/code'
     | '/dashboard/nosql'
     | '/dashboard/queues'
@@ -940,6 +962,7 @@ export interface FileRouteTypes {
     | '/dashboard/databases'
     | '/dashboard/deploy'
     | '/dashboard/invites'
+    | '/dashboard/people'
     | '/dashboard/streams'
     | '/dashboard/tasks'
     | '/dashboard/testers'
@@ -980,6 +1003,7 @@ export interface FileRouteTypes {
     | '/$owner/$repo/'
     | '/dashboard/access/'
     | '/dashboard/agents/'
+    | '/dashboard/apps/'
     | '/dashboard/code/'
     | '/dashboard/nosql/'
     | '/dashboard/queues/'
@@ -1024,6 +1048,7 @@ export interface RootRouteChildren {
   DashboardDatabasesRoute: typeof DashboardDatabasesRoute
   DashboardDeployRoute: typeof DashboardDeployRoute
   DashboardInvitesRoute: typeof DashboardInvitesRoute
+  DashboardPeopleRoute: typeof DashboardPeopleRoute
   DashboardStreamsRoute: typeof DashboardStreamsRoute
   DashboardTasksRoute: typeof DashboardTasksRoute
   DashboardTestersRoute: typeof DashboardTestersRoute
@@ -1059,6 +1084,7 @@ export interface RootRouteChildren {
   DashboardStorageBucketRoute: typeof DashboardStorageBucketRoute
   DashboardAccessIndexRoute: typeof DashboardAccessIndexRoute
   DashboardAgentsIndexRoute: typeof DashboardAgentsIndexRoute
+  DashboardAppsIndexRoute: typeof DashboardAppsIndexRoute
   DashboardCodeIndexRoute: typeof DashboardCodeIndexRoute
   DashboardNosqlIndexRoute: typeof DashboardNosqlIndexRoute
   DashboardQueuesIndexRoute: typeof DashboardQueuesIndexRoute
@@ -1165,6 +1191,13 @@ declare module '@tanstack/react-router' {
       path: '/dashboard/invites'
       fullPath: '/dashboard/invites'
       preLoaderRoute: typeof DashboardInvitesRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/dashboard/people': {
+      id: '/dashboard/people'
+      path: '/dashboard/people'
+      fullPath: '/dashboard/people'
+      preLoaderRoute: typeof DashboardPeopleRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/dashboard/streams': {
@@ -1312,6 +1345,13 @@ declare module '@tanstack/react-router' {
       path: '/dashboard/agents/shares'
       fullPath: '/dashboard/agents/shares'
       preLoaderRoute: typeof DashboardAgentsSharesRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/dashboard/apps/': {
+      id: '/dashboard/apps/'
+      path: '/dashboard/apps'
+      fullPath: '/dashboard/apps/'
+      preLoaderRoute: typeof DashboardAppsIndexRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/dashboard/apps/$id': {
@@ -1715,6 +1755,7 @@ const rootRouteChildren: RootRouteChildren = {
   DashboardDatabasesRoute: DashboardDatabasesRoute,
   DashboardDeployRoute: DashboardDeployRoute,
   DashboardInvitesRoute: DashboardInvitesRoute,
+  DashboardPeopleRoute: DashboardPeopleRoute,
   DashboardStreamsRoute: DashboardStreamsRoute,
   DashboardTasksRoute: DashboardTasksRoute,
   DashboardTestersRoute: DashboardTestersRoute,
@@ -1750,6 +1791,7 @@ const rootRouteChildren: RootRouteChildren = {
   DashboardStorageBucketRoute: DashboardStorageBucketRoute,
   DashboardAccessIndexRoute: DashboardAccessIndexRoute,
   DashboardAgentsIndexRoute: DashboardAgentsIndexRoute,
+  DashboardAppsIndexRoute: DashboardAppsIndexRoute,
   DashboardCodeIndexRoute: DashboardCodeIndexRoute,
   DashboardNosqlIndexRoute: DashboardNosqlIndexRoute,
   DashboardQueuesIndexRoute: DashboardQueuesIndexRoute,

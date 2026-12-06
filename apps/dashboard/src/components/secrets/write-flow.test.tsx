@@ -47,7 +47,8 @@ describe("writing secrets", () => {
     await screen.findByText("DATABASE_URL");
 
     await click(/Paste \.env/);
-    fireEvent.change(screen.getByLabelText(".env contents"), { target: { value: "DATABASE_URL=postgres://x\nSTRIPE_KEY=sk_test_1\n" } });
+    // The dialog loads on its first opening (components/lazy-dialogs.tsx).
+    fireEvent.change(await screen.findByLabelText(".env contents"), { target: { value: "DATABASE_URL=postgres://x\nSTRIPE_KEY=sk_test_1\n" } });
     expect(screen.getByText("1 new · 0 replaced · 1 skipped")).toBeInTheDocument();
 
     await click("Import 1");

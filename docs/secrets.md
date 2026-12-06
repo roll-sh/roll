@@ -1489,6 +1489,8 @@ A value can include other values:
   into staging) is a 403 unless the writer may reveal that folder, as for an import or a base.
   Every reader of the folder reads through it, runtimes included, and a service's runtime read
   follows it whoever reads staging.
+- A value references at most 64 folders by environment (`${env.KEY}`, `${env.folder.KEY}`);
+  more is a 400, as each is a folder read on every resolve.
 - Resolution follows references up to 8 deep, and a cycle is reported with its path:
   `cycle: DB_URL → DATABASE_URL → DB_URL`. A missing key or an unreadable environment leaves the
   reference unresolved. Reads report it in `problems`, and `roll run` fails on it unless
@@ -2034,6 +2036,17 @@ A link is `{kind, ref, field, mode, options}`:
   rotation is refused before anything is issued (403 saying how many other keys share it, never
   which), and the answer lists only the keys the caller may read. roll's own rotations (scheduled,
   for a leak, a recovered project's) rewrite every key that shares the credential.
+  **A deleted key's credential** is retired as a rotated one is, once no key in the environment
+  holds it: it keeps working for `grace_minutes`, then the sweeper revokes it. A delete meant to end
+  what the key reaches (an unlinked resource; a deleted service, whose folder roll apps' purge
+  deletes so) asks for `retire_now` (an op's
+  field, `?retire_now=true` on a key's or a folder's `DELETE`, `Secrets::delete_folder_as_maker`'s
+  argument): with the delete's own permission, every credential the key held ends now, the
+  current one and a previous version's still in its grace, each once no remaining key holds it
+  (a pair's other key, a key of the same folder: a folder's delete takes them all). They're
+  revoked after the change commits (a failed revoke is the sweeper's, at once), and a
+  `secrets.rotate` audit row names the keys, never a value. A change request carries it for its
+  reviewers to see.
 - **`dynamic`** (short-lived credentials): each resolve that asks for it (`roll run`, an app's
   start) issues a fresh credential with a TTL (`ttl_minutes`, default 60, at least 15 minutes, at most 7 days), recorded
   as a **lease**. Leases are revoked when they expire, or at once with `DELETE …/leases/{id}`, and
@@ -8747,7 +8760,7 @@ isn't in the workspace is 404.
 | `DELETE /environments/{env}/folder-policies?path=` | | 204; 404 when the folder has none (`admin`, as `PUT`) |
 | `GET /environments/{env}/folders?path=` | | `{path, folders: Folder[]}` |
 | `POST /environments/{env}/folders` | `{path}` | 201 `Folder` |
-| `DELETE /environments/{env}/folders?path=` | | `{change: Change \| null}` (other people's personal values under it go too, but `keys` counts only shared keys and the caller's own, and `change` is `null` when it deleted only others', as the change view shows it) |
+| `DELETE /environments/{env}/folders?path=&retire_now=` | | `{change: Change \| null}` (`retire_now=true`: every key's, as a delete's; other people's personal values under it go too, but `keys` counts only shared keys and the caller's own, and `change` is `null` when it deleted only others', as the change view shows it) |
 | `GET /environments/{env}/imports?path=` | | `Import[]` |
 | `PUT /environments/{env}/imports?path=` | `Import[]` | `Import[]` |
 | `GET /environments/{env}/exports?path=` | | `Export[]` |
@@ -8764,7 +8777,7 @@ isn't in the workspace is 404.
 | `GET /environments/{env}/secrets?path=` | | `Secret[]` (own, imported, inherited; no values); a key the caller overrides answers twice, the shared row (`overridden: true`) just before their personal one |
 | `GET /environments/{env}/secrets/{key}?path=&type=` | | `Secret` |
 | `PUT /environments/{env}/secrets/{key}?path=` | `SetSecret` | `Written`; 409 `stale` when `if_version` isn't the key's version; without `value` (or `link`) it only changes a key already at that path and type, else a 400 "a new secret needs a value" (`""` is a value; a batch's sets too) |
-| `DELETE /environments/{env}/secrets/{key}?path=&type=&if_version=` | | `Written`; 409 `stale` when `if_version` isn't the key's version |
+| `DELETE /environments/{env}/secrets/{key}?path=&type=&if_version=&retire_now=` | | `Written`; 409 `stale` when `if_version` isn't the key's version; `retire_now=true`: a managed key's credential ends now, not after its grace ("A deleted key's credential") |
 | `GET /environments/{env}/secrets/{key}/value?path=&resolve=` | | `{value, problems}` |
 | `POST /environments/{env}/decoys` | `NewDecoy` | 201 `Secret` (admin, signed in or the operator; 403 for any token; a new key, never its value; 409 `exists` when the key is there; "Decoys") |
 | `GET /environments/{env}/secrets/{key}/totp?path=` | | `{code, expires_at, period}` (`reveal`; a key that isn't a TOTP key is a 400; audited as `secrets.totp`, without the code) |
@@ -9023,7 +9036,7 @@ type NewDecoy = { key: string; kind: "rlt"; path?: string } | { key: string; kin
 type SetSecret = { value?: string; comment?: string; tags?: string[]; type?: "shared" | "personal"; link?: Link | null; message?: string; expires_at?: number | null; if_version?: number; confirm?: string /* as Batch's */ };
 type Op =
   | { op: "set"; key: string; value?: string; comment?: string; tags?: string[]; type?: "shared" | "personal"; link?: Link | null; if_version?: number }
-  | { op: "delete"; key: string; type?: "shared" | "personal"; if_version?: number }
+  | { op: "delete"; key: string; type?: "shared" | "personal"; if_version?: number; retire_now?: boolean }
   | { op: "move"; key: string; to: string; path?: string; if_version?: number; replace?: boolean };
 // move: a shared key to the folder `to` of the same environment, on the server (path: where it is, default the batch's;
 // if_version: checked there). The row goes as it is: its value (never leaving the server, a sensitive key's too), comment,

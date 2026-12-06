@@ -465,7 +465,11 @@ another platform](moving-from.md) maps Heroku, Railway, Render, Fly.io and Verce
 
     Manifests go before layers, so a build never reads a manifest whose layers are gone. A
     project's prefix goes with its last service (purged or moved away), through storage's own
-    delete path, and the hourly pass empties the prefix of any project with no service left.
+    delete path, and the hourly pass empties the prefix of any project with no service left
+    (asked again just before, and never one with an object written within a build's run: a
+    project made during the pass is having its first build). A pass lists at most 200,000
+    objects of a prefix; past that it evicts nothing from it and logs so (keys list in order,
+    `blobs/` before `manifests/`, so the manifests naming the listed layers may be left out).
     What a cache holds is metered hourly as `stored_gb_hours` (`layers`), shared by the
     project's services.
   - BuildKit's S3 cache works with roll storage as it is: path-style requests, SigV4 with a
@@ -1840,7 +1844,9 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
     never production's, even for a parent it didn't branch. A link made after the move goes in
     each moved environment's folder as whoever links it; unlinking deletes its keys there first,
     as the caller (refused: it stays linked), and deleting the service deletes them at once as
-    whoever deletes it (the folder goes at the purge; refused, they wait for it). Only the names
+    whoever deletes it (the folder goes at the purge; refused, they wait for it). Either way a
+    managed key's issued credential ends at once (`retire_now`), not after the grace a rotation
+    keeps. Only the names
     roll apps wrote for the link go, never a person's key; an unlink waits (409) while a change
     request for them is open. A link roll secrets refuses stays roll apps' and the variables move
     without it (`links_refused`); deploys don't ask again until linking or a move asks. Roll apps
@@ -1878,23 +1884,38 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
   `ROLL_PRIVATE_HOST`, `ROLL_PUBLIC_URL`), filled in at each deploy one level deep (`refs.rs`).
   One naming nothing is empty, and the deploy's log says so; one naming a service the project
   doesn't have is refused when it's set. A reference reads another service's values, so setting
-  one needs what reading them would (a token's `reveal` on that service); once set, the value is
-  part of this service's own (its reveal shows it, as with a link). The listing shows the
+  one needs what reading them would (a token's `reveal` on that service, and for a name in its
+  roll secrets folder, roll secrets' own reveal there, as revealing it on that service asks);
+  once set, the value is part of this service's own (its reveal shows it, as with a link). One
+  that reads a folder key is a secret as that key is: its reveal, a shell and a job's output ask
+  roll secrets for that key as the other service, its logs redact it, and a closed
+  environment's build doesn't get it. The listing shows the
   template (names, never a value), and the dashboard edits that, not what it resolves to.
-- A variable may name one of roll secrets' keys in its own environment
-  (`DATABASE_URL=roll://production/db/URL`). Each deploy, it's read as the service
-  (`SecretSource::resolve_ref`, which is roll secrets' `resolve_for` with
-  `ResourceRef::new(Kind::Service, id)`, audited as the service) and sealed. It's never kept,
-  and it's shown only as roll secrets reveals it. This is how a key gets its own name or comes
-  from a folder; it reaches nothing the service's environment doesn't already. One that names
-  another environment (`roll://staging/API`) is bound to whoever sets it (roll secrets' maker
-  references, `SecretSource::bind_ref`: a 403 unless they may reveal it for the service now; the
-  maker, who chose it and never a credential, kept beside the variable), and each deploy reads it
-  as them (`resolve_as`, which checks again that they can sign in, reach the project and reveal
-  the folder). Its folder's digest, read as the maker (`digest_as`), is part of what the
-  environment goes live with, so a change there, or the maker losing it, reads as needing a
-  deploy. Without a person (a template's variables) it's refused, and a variable copied into
-  another environment loses its maker: setting it again binds it. One that names a project
+- A variable may name one of roll secrets' keys (`DATABASE_URL=roll://production/db/URL`). It's
+  bound to whoever sets it (roll secrets' maker references: a 403 unless they may reveal it for
+  the service now; the maker, who chose it and never a credential, kept beside the variable), and
+  each deploy reads it as them (`resolve_as`, which checks again that they can sign in, reach the
+  project and reveal the folder), sealed. It's never kept, and it's shown only as roll secrets
+  reveals it. This is how a key gets its own name or comes from a folder. One in its own
+  environment, set by someone who may deploy the service there, is a runtime read
+  (`SecretSource::bind_ref_runtime`: sensitive keys too, as the service reads them, while its
+  maker may still reveal the folder); anyone else's, and any other environment's
+  (`roll://staging/API`), reads only as they may (`bind_ref`: no sensitive key). Never as the
+  service's runtime alone: a writer whose reveal stops at the service's folder can't reach
+  `/admin` of its environment through a variable. Its folder's digest, read as the maker
+  (`digest_as`), is part of what the environment goes live with, so a change there, or the maker
+  losing it, reads as needing a deploy. Without a person (an internal write) it's refused, and a
+  variable copied into another environment, or restored by a rollback, loses its maker: setting
+  it again binds it.
+- Same-environment references kept before makers were (roll secrets' 70th review, §2) are bound
+  by the first deploy after the upgrade to the person the audit log says last set the variable
+  (a `PATCH …/variables` entry by a `usr_…`; never a token or the operator, and never a guess),
+  as their write would be now (`SecretSource::bind_ref_person`). The rest still read as the
+  service (`resolve_ref`, roll secrets' `resolve_for`) for 14 days from the first start of that
+  version (`UNBOUND_REF_WINDOW_MS`, `state`'s `unbound-refs-since`), while the environment lists
+  `VAR (roll://…): re-save this reference to keep it working…` in its `notices` and each deploy's
+  log says it. Past the window they're refused with the same words, so the deploy fails naming
+  them. Saving the variable again binds it. One that names a project
   (`roll://acme@production/…`) is a 400, and so is one that reads as a reference only once
   trimmed or lowercased (` roll://…`, `ROLL://…`): roll secrets' parser trims, so only the exact
   form is let through, read the same everywhere. A reference that doesn't
@@ -1909,7 +1930,8 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
   the move says so and changes nothing. Listings and the staleness check never read a reference's
   value (no read audited as the service for a page view): a deploy does, and it's judged stale
   by its text and the environment's secrets digest.
-  `api.rs::a_roll_reference_variable_reads_its_environments_secret`.
+  `api.rs::a_roll_reference_variable_reads_its_environments_secret`,
+  `rolld/tests/secrets.rs::a_variables_reference_reads_only_what_its_setter_may_reveal`.
 - The variables panel edits one at a time, stages a pasted `.env` for review, copies another
   environment's (as a reveal there), or edits them all as one `.env` text (Railway's raw editor:
   `toEnv` writes what `parseEnv` reads back exactly, quotes and line breaks included; saved as
@@ -6537,7 +6559,11 @@ roll and nothing else, so a fork's preview can't send its branched data anywhere
   or 80, connects only to public addresses and never the machine's own (a listed name that
   resolves privately is refused like an unlisted one), and keeps the hosts it refused, which the environment shows
   (`egress_refused`). A proxy is its network's own (named by the SHA-256 of the network and the
-  list). A plain HTTP request goes alone: its `Host` is the checked URL's, it's closed after, and
+  list). A network's proxies hold at most 256 connections at once between them, whatever their
+  lists (past it a caller is closed). A list no live template on the node names any more (it
+  changed, its service went) loses its proxy, socket and relay an hour after it was last asked
+  for (the reaper's ten-minute pass); a network that goes takes its proxies with it. An accept
+  that fails (out of file descriptors) waits 100 ms before the next. A plain HTTP request goes alone: its `Host` is the checked URL's, it's closed after, and
   nothing else on the connection is sent; a chunked body is refused (411). An HTTPS tunnel is
   checked by the name it asks for (CONNECT), not its TLS SNI, which the proxy can't read. A
   project environment's closed services share its network, so their lists add up: what one may
