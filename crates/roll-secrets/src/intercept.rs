@@ -84,8 +84,8 @@ pub struct InterceptCa {
     pub expires_at: i64,
 }
 
-/// A certificate for one host, signed by an [`InterceptCa`], for the proxy's side of the TLS it
-/// terminates. `key` redacts itself.
+/// A certificate for one bound name (a host, or a wildcard binding's `*.base`), signed by an
+/// [`InterceptCa`], for the proxy's side of the TLS it terminates. `key` redacts itself.
 #[derive(Clone, Debug)]
 pub struct Leaf {
     pub cert_pem: String,
@@ -100,10 +100,21 @@ impl InterceptCa {
         normalize(host).is_some_and(|h| self.hosts.iter().any(|p| matches(p, &h)))
     }
 
-    /// A certificate for `host`, which the CA [`covers`](InterceptCa::covers), living as long as
-    /// the CA.
+    /// The name a leaf for `host` names: `host` when it's bound as it is, else the wildcard binding
+    /// it's one label under (`*.example.com`), so one leaf serves every name that binding covers
+    /// (made up ones too). `None` when the CA doesn't [`cover`](InterceptCa::covers) it.
+    pub fn leaf_name(&self, host: &str) -> Option<String> {
+        let h = normalize(host)?;
+        if self.hosts.contains(&h) {
+            return Some(h);
+        }
+        self.hosts.iter().find(|p| p.starts_with("*.") && matches(p, &h)).cloned()
+    }
+
+    /// A certificate for `host`, which the CA [`covers`](InterceptCa::covers), naming its
+    /// [`leaf_name`](InterceptCa::leaf_name) and living as long as the CA.
     pub fn leaf(&self, host: &str) -> Result<Leaf> {
-        let host = normalize(host).filter(|h| self.hosts.iter().any(|p| matches(p, h))).ok_or_else(|| Error::BadRequest(format!("{} isn't one of this CA's hosts", shown(host))))?;
+        let host = self.leaf_name(host).ok_or_else(|| Error::BadRequest(format!("{} isn't one of this CA's hosts", shown(host))))?;
         let ca_key = rcgen::KeyPair::from_pem(self.key.expose()).map_err(|e| Error::Internal(format!("the interception CA's key: {e}")))?;
         let issuer = rcgen::Issuer::from_ca_cert_pem(&self.cert_pem, &ca_key).map_err(|e| Error::Internal(format!("the interception CA's certificate: {e}")))?;
         let mut params = rcgen::CertificateParams::new(vec![host.clone()]).map_err(|e| Error::Internal(format!("a leaf's names: {e}")))?;
@@ -178,7 +189,8 @@ fn shown(h: &str) -> String {
 
 /// The CA's name constraints for `hosts` (checked). X.509 can't say "one label" or "this name
 /// only", so: an exact host is permitted with its subdomains excluded unless another binding
-/// needs them; a wildcard's whole subtree is permitted. [`InterceptCa::leaf`] signs exact names.
+/// needs them; a wildcard's whole subtree is permitted. [`InterceptCa::leaf`] signs only bound
+/// names: an exact host, or a wildcard binding as it is (`*.base`, one label).
 pub(crate) fn constraints(hosts: &[String]) -> rcgen::NameConstraints {
     use rcgen::{CidrSubnet, GeneralSubtree};
     let base = |h: &str| h.strip_prefix("*.").unwrap_or(h).to_string();
@@ -538,11 +550,18 @@ mod tests {
         assert!(cert.name_constraints().unwrap().unwrap().critical);
         // The proxy's own leaves: only what the CA covers, one label under a wildcard.
         assert!(ca.covers("API.Stripe.com:443") && ca.covers("a.example.com.") && !ca.covers("a.b.example.com") && !ca.covers("example.com") && !ca.covers("1.2.3.4"));
+        // A wildcard binding's leaf is the binding's (one for every name under it), within the
+        // constraints and valid for any one label there, never deeper.
+        assert_eq!((ca.leaf_name("Files.example.com."), ca.leaf_name("api.stripe.com:443"), ca.leaf_name("a.b.example.com")), (Some("*.example.com".into()), Some("api.stripe.com".into()), None));
         let leaf = ca.leaf("files.example.com").unwrap();
         let leaf_der = CertificateDer::from(der(&leaf.cert_pem));
         let ca_der = CertificateDer::from(der(&ca.cert_pem));
         let ee = webpki::EndEntityCert::try_from(&leaf_der).unwrap();
         ee.verify_for_usage(webpki::ALL_VERIFICATION_ALGS, &[webpki::anchor_from_trusted_cert(&ca_der).unwrap()], &[], UnixTime::now(), webpki::KeyUsage::server_auth(), None, None).unwrap();
+        for name in ["files.example.com", "a1000.example.com"] {
+            ee.verify_is_valid_for_subject_name(&ServerName::try_from(name).unwrap()).unwrap_or_else(|e| panic!("{name}: {e}"));
+        }
+        assert!(ee.verify_is_valid_for_subject_name(&ServerName::try_from("a.b.example.com").unwrap()).is_err());
         assert!(ca.leaf("a.b.example.com").is_err() && ca.leaf("evil.com").is_err());
         // The key is never in a Debug print.
         let shown = format!("{ca:?} {leaf:?}");

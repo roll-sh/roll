@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, type CSSProperties } from "react";
-import { resolveColor } from "./engine";
+import { resolveColor } from "./color";
 import { colors } from "./tokens";
 import { useReducedMotion } from "./use-reduced-motion";
 

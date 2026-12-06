@@ -267,12 +267,23 @@ fn pr_and_commit(code: &Code, c: &Change) -> Result<Option<(RepoRow, Link, u64, 
     Ok(Some((r, l, pr, commit.hex())))
 }
 
-fn signed(author: &Reviewer, body: &str) -> String {
+/// What roll posts for someone's review or comment on a host: theirs, signed. Only a person's
+/// own words keep their mentions: a model's or an app's (roll's reviewer, an agent) ping nobody,
+/// and nor does the signature (a roll name may be someone else's on the host).
+pub(crate) fn signed(author: &Reviewer, body: &str) -> code_forge::body::Body {
     let who = match author.kind {
         ReviewerKind::Roll => "roll's reviewer".to_string(),
         _ => author.display(),
     };
-    if body.trim().is_empty() { format!("_{who}, in roll_") } else { format!("{body}\n\n_{who}, in roll_") }
+    // Whoever wrote it, it isn't roll's: prose (a person's words relayed, a model's).
+    // Prose is a block of its own: the signature starts the next one.
+    let text = if body.trim().is_empty() { code_forge::body::Body::new() } else { code_forge::body::Body::new().prose(body) };
+    text.roll("_").inline(who).roll(", in roll_")
+}
+
+/// [`signed`] as GitHub gets it.
+fn signed_gh(author: &Reviewer, body: &str) -> String {
+    signed(author, body).render(code_forge::HostKind::GitHub)
 }
 
 fn draft(th: &Thread, body: &str) -> DraftReviewComment {
@@ -301,13 +312,13 @@ pub(crate) async fn post_review(code: &Code, hub: &Hub, id: &str) -> Result<()> 
         return Ok(());
     }
     let threads: Vec<Thread> = code.db.threads(&c.id)?.into_iter().filter(|t| t.review.as_deref() == Some(id) && t.external_id.is_none() && !t.outdated).collect();
-    let comments: Vec<DraftReviewComment> = threads.iter().filter_map(|t| t.comments.first().map(|cm| draft(t, &signed(&cm.author, &cm.body)))).collect();
+    let comments: Vec<DraftReviewComment> = threads.iter().filter_map(|t| t.comments.first().map(|cm| draft(t, &signed_gh(&cm.author, &cm.body)))).collect();
     let event = match v.verdict {
         Verdict::Approve => "APPROVE",
         Verdict::RequestChanges => "REQUEST_CHANGES",
         Verdict::Comment => "COMMENT",
     };
-    let req = CreateReview { commit_id: commit.clone(), body: signed(&v.reviewer, &v.body), event: event.into(), comments };
+    let req = CreateReview { commit_id: commit.clone(), body: signed_gh(&v.reviewer, &v.body), event: event.into(), comments };
     {
         let posted = match hub.client.create_review(l.installation_id, &l.owner, &l.repo, pr, &req).await {
             Ok(p) => p,
@@ -355,11 +366,11 @@ pub(crate) async fn post_thread(code: &Code, hub: &Hub, id: &str) -> Result<()> 
         let current = code.db.thread(&th.id)?.unwrap_or_else(|| th.clone());
         let posted = match &current.external_id {
             Some(root) => match root.parse::<u64>() {
-                Ok(root) => hub.client.reply_review_comment(l.installation_id, &l.owner, &l.repo, pr, root, &signed(&cm.author, &cm.body)).await,
+                Ok(root) => hub.client.reply_review_comment(l.installation_id, &l.owner, &l.repo, pr, root, &signed_gh(&cm.author, &cm.body)).await,
                 Err(_) => continue,
             },
             None if th.outdated => continue,
-            None => hub.client.create_review_comment(l.installation_id, &l.owner, &l.repo, pr, &commit, &draft(&th, &signed(&cm.author, &cm.body))).await,
+            None => hub.client.create_review_comment(l.installation_id, &l.owner, &l.repo, pr, &commit, &draft(&th, &signed_gh(&cm.author, &cm.body))).await,
         };
         match posted {
             Ok(p) => {

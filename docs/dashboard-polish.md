@@ -539,20 +539,25 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The entry every page loads**: 440 KiB minified (142 gzipped), never broken down by source.
-   It holds the router, every route's loader and head (`ENTRY_ALLOWED` in conventions.test.ts),
-   React and the shell's own modules. Measure it by source (`review-1204/closure.mjs` with a
-   regex that matches no route, `tools/srctop-deep.cjs`) and take out what only some pages use.
-2. **The next sweep and axe pass** once more threads land (`review-1203/sweep.mjs` and `a11y.mjs`,
+1. **Secrets' dialogs off its first load**: the page loads 1,186 KiB (411 gzipped), the second
+   heaviest. Its ten dialogs (link 455 lines, reach 371, history 378, import, share, ESO, decoy,
+   hosts, request) load with it though each opens on a click. Base UI's core stays (the page shows
+   menus, selects, switches and toggle groups at once); the dialogs can load on first open, as the
+   shell's do (`components/lazy-dialogs.tsx`). Secrets' files: tell their thread first.
+2. **Search's cluster page and apps' service page**: 1,077 KiB (363 gzipped) and 1,020 (350), the
+   next heaviest after secrets. Break each down by source beyond Home's closure, as secrets was.
+3. **The next sweep and axe pass** once more threads land (`review-1203/sweep.mjs` and `a11y.mjs`,
    both over a search cluster's tabs; `axe-console.mjs` for the console's suggestions open;
    `axe-open.mjs` for ⌘K open, both schemes, desktop and phone), then by hand what they changed.
-3. **The project canvas's Base UI**: 113 KiB of the canvas's 1,009 (its menus, the Inspector's
-   More menu, the dock's popovers and its sheets' dialogs). Which of them the canvas shows before
-   any click, and whether the rest can load on first open as the shell's dialogs do now.
-4. Left as they are, with the reasons: `agents-api` on every page (21 KiB, mostly the stream
-   decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
-   `queues-api` (4; its call layer would move with its two calls), `provider-logos` on Home (12;
-   the three marks shown are 5 of it, and the file is generated), `hosts.ts` on Home (4.6, for
+4. **Previews' sessions kept without a note (#1963), driven**: read and clean in the sweep, not
+   driven, because the local rolld predates the route. Build a rolld from main once free disk is
+   back over 70 GB (`build-rolld-paced.sh`) and play a kept session, note a moment from it.
+5. Left as they are, with the reasons: the agents page, 2,185 KiB (713 gzipped), the heaviest by
+   far: Base UI 194 KiB and the motion library 126 beyond Home, which its design calls for
+   (docs/code/agents-design.md; the agents thread's); `agents-api` on every page (21 KiB, mostly the
+   stream decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
+   `queues-api` (4; its call layer would move with its two calls), `provider-logos` on Home (12; the
+   three marks shown are 5 of it, and the file is generated), `hosts.ts` on Home (4.6, for
    `hostName`; with the hosts thread once #1905 lands). Measure with `tools/srctop.cjs` over the
    chunks the manifest says a route loads (`review-1204/closure.mjs`; a route's key is
    `src/routes/…?tsr-split=component`, so `routes/dashboard/index\.tsx` is Home).
@@ -740,6 +745,32 @@ own `scripts/preview-cost.sh` kept running, people signed in through a mail outb
   Home reaches, proved on the old ⌘K wiring. Driven on a production build (vite's dev server at
   load 50 was too slow to time): ⌘K at once, `?`, Escape, Connect an agent pressed while its code
   was held back 1.5 s (it opens as it arrives), by keyboard (focus kept; Enter opens).
+- The entry every page loads, by source (431 KiB after this): React DOM 202 KiB, TanStack Router
+  75, seroval (the server's data for hydration) 23, React 8; roll's own about 40, of which the
+  brand package was 16: the Horizon mark took `resolveColor` from the globe's engine, and
+  `@roll/brand` declared no `sideEffects`, so the dot field and the globe came with the barrel.
+  `resolveColor` is `packages/brand/src/color.ts` and the package is side-effect free: brand on
+  every page 16 KiB became 6.8, the entry 440 KiB (142 gzipped) became 431 (139), Home 734 (256)
+  became 729 (254). The marks, the globe on sign-in and the not-found page render as before.
+- The sweep and axe at 01:06 on 2026-12-06 (after code hosting's parity #1905, code CI #1971,
+  previews' sessions #1963, secrets' Kubernetes dialog #1964): every page clean at both widths and
+  in both schemes, ⌘K open too. Previews' new session list reads right (a row per kept visit, why
+  in words, the replay and "Note this moment" under it) and keeps the replay player off the canvas
+  (its import is a type). Four "failed to fetch" errors were vite's dev server still warming up as
+  the sweep began (clean on a rerun, and the same at 15:15 before any of this).
+- The project canvas's Base UI (113 KiB of its 1,004): two modules brought it, the deploy review
+  (always mounted, closed) and a card's More menu (only shown once a card is picked). The review is
+  a `ShellDialog`; the menu is `resource-menu.tsx`, loaded with the canvas's other on-demand parts,
+  the same button inert until then. The canvas: 102 chunks, 1,004 KiB (353 gzipped) became 95, 846
+  (296). `conventions.test.ts` checks the canvas's first load for Base UI too (one import walk now
+  serves both checks), proved on the old menu import. Driven on a production build: a card's More
+  opens its menu (Remove from project), its chunk loaded on demand.
+- Every page's first load, measured together after #2000 (`vite build --manifest`, each route's
+  own key, KiB minified / gzipped): agents 2,185 / 713; secrets 1,186 / 411; search's cluster
+  1,077 / 363; apps' service 1,020 / 350; access 874 / 291; previews 857 / 283; the canvas 846 / 296;
+  account 807 / 276; Storage 786 / 273; tasks 769 / 260; code 731 / 257; Home 730 / 255; search
+  723 / 252; NoSQL 706 / 247; queues 707 / 246; databases 699 / 241; streams 698 / 241; Redis
+  695 / 242; logs 534 / 181; a public repo 499 / 170. Next is ranked from it.
 
 Looked at and fixed on 2026-12-02:
 - Other threads' new pages this week (MCP gateway's project servers and prompts, access's "who

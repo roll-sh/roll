@@ -10,8 +10,8 @@
 //! connection here instead of tunnelling it, and its [`Interceptor`]:
 //!
 //! 1. checks the CA is still live (on every connection, never cached);
-//! 2. terminates TLS with a certificate for exactly that host, signed by the CA the preview's
-//!    containers trust (and nothing else does);
+//! 2. terminates TLS with a certificate for that host as it's bound (exactly, or a wildcard
+//!    binding's `*.base`), signed by the CA the preview's containers trust (and nothing else does);
 //! 3. runs each HTTP/1.1 request's headers and query through the filter, which swaps each
 //!    placeholder for its value, or refuses: a refused request is answered 403 here and nothing of
 //!    it is sent;
@@ -26,8 +26,9 @@
 //! A preview's or an app's code chooses how often it connects, so each [`Interceptor`] (one per
 //! preview, or per closed network) is bounded: at most [`MAX_CONNECTIONS`] at once (more are
 //! closed at once), a TLS handshake within [`HANDSHAKE`], the host's connection within
-//! [`UPSTREAM`], a request's headers within [`HEADERS`], each host's leaf made once for the CA's
-//! life (only `live` is asked every time), and the system's roots read once a process.
+//! [`UPSTREAM`], a request's headers within [`HEADERS`], one leaf per bound name (a wildcard
+//! binding's serves every name under it) made once for the CA's life and at most [`MAX_LEAVES`]
+//! kept (only `live` is asked every time), and the system's roots read once a process.
 
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -47,7 +48,13 @@ pub trait Interception: Send + Sync {
     fn live(&self) -> anyhow::Result<bool>;
     /// Whether TLS to `host` is terminated here: a host one of the preview's keys is bound to.
     fn covers(&self, host: &str) -> bool;
-    /// A certificate for exactly `host`, signed by the CA.
+    /// The name `host`'s leaf is made for, which leaves are kept by: `host` itself, or the
+    /// wildcard binding it's under (`*.example.com`), so that names made up under one binding
+    /// share one leaf.
+    fn leaf_name(&self, host: &str) -> String {
+        host.to_string()
+    }
+    /// A certificate for `host`, naming its [`leaf_name`](Interception::leaf_name), signed by the CA.
     fn leaf(&self, host: &str) -> anyhow::Result<Leaf>;
     /// Swap every placeholder in the request's headers and query, or none: how many were swapped
     /// and what its response is checked against, or why the request mustn't go (never holding a
@@ -80,7 +87,7 @@ pub trait ResponseScrub: Send + Sync {
 pub struct Leaf {
     pub cert_pem: String,
     /// The leaf's private key: wiped from memory when the last copy goes (the [`Leaves`] cache
-    /// keeps one per host for the CA's life).
+    /// keeps one per bound name for the CA's life).
     pub key_pem: zeroize::Zeroizing<String>,
 }
 
@@ -189,7 +196,7 @@ pub async fn read_handoff<S: AsyncRead + Unpin>(s: &mut S) -> anyhow::Result<(St
 }
 
 /// Where one preview's or one closed network's intercepted connections go: its [`Interception`],
-/// at most [`MAX_CONNECTIONS`] of them at once, each host's leaf made once (for the CA's life), and
+/// at most [`MAX_CONNECTIONS`] of them at once, each bound name's leaf made once (for the CA's life), and
 /// the host upstream reached as `upstream` and `dial` say. A new CA gets a new one
 /// ([`Interceptor::renewed`]).
 pub struct Interceptor {
@@ -261,18 +268,56 @@ pub const UPSTREAM: std::time::Duration = std::time::Duration::from_secs(10);
 /// How long a client has for a request's headers.
 pub const HEADERS: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Each host's leaf made once (key generation and a signature), for the CA's life: an
-/// [`Interceptor`] serves one CA, and a new CA comes with a new one. Connections racing for a
-/// host's first leaf wait for the one being made.
+/// The most leaves one [`Interceptor`] keeps (the least recently used go first). A roll secrets CA
+/// names at most 256 bindings and a leaf is made per binding, so it never evicts; the bound holds
+/// whatever an [`Interception`] keys its leaves by.
+pub const MAX_LEAVES: usize = 256;
+
+/// A leaf being made, or made.
+type Slot = Arc<parking_lot::Mutex<Option<Leaf>>>;
+
+/// Each bound name's leaf ([`Interception::leaf_name`]) made once (key generation and a
+/// signature), for the CA's life: an [`Interceptor`] serves one CA, and a new CA comes with a new
+/// one. Connections racing for a name's first leaf wait for the one being made. A leaf is made
+/// only for a connection that has its place among [`MAX_CONNECTIONS`].
 struct Leaves {
     inner: Arc<dyn Interception>,
-    /// Only hosts the CA covers (asked first): bounded by its keys' bindings.
-    made: parking_lot::Mutex<std::collections::HashMap<String, Arc<parking_lot::Mutex<Option<Leaf>>>>>,
+    made: parking_lot::Mutex<Made>,
+}
+
+/// By leaf name, with when each was last used (`clock` counts uses): at most [`MAX_LEAVES`].
+#[derive(Default)]
+struct Made {
+    clock: u64,
+    map: std::collections::HashMap<String, (u64, Slot)>,
 }
 
 impl Leaves {
+    fn new(inner: Arc<dyn Interception>) -> Leaves {
+        Leaves { inner, made: Default::default() }
+    }
+
     fn over(inner: Arc<dyn Interception>) -> Arc<dyn Interception> {
-        Arc::new(Leaves { inner, made: parking_lot::Mutex::new(std::collections::HashMap::new()) })
+        Arc::new(Leaves::new(inner))
+    }
+
+    /// `name`'s slot, marked used; a new one, with the least recently used dropped when full.
+    fn slot(&self, name: String) -> Slot {
+        let mut made = self.made.lock();
+        let Made { clock, map } = &mut *made;
+        *clock += 1;
+        if let Some((used, slot)) = map.get_mut(&name) {
+            *used = *clock;
+            return slot.clone();
+        }
+        if map.len() >= MAX_LEAVES
+            && let Some(oldest) = map.iter().min_by_key(|(_, (used, _))| *used).map(|(n, _)| n.clone())
+        {
+            map.remove(&oldest);
+        }
+        let slot = Slot::default();
+        map.insert(name, (*clock, slot.clone()));
+        slot
     }
 }
 
@@ -283,8 +328,11 @@ impl Interception for Leaves {
     fn covers(&self, host: &str) -> bool {
         self.inner.covers(host)
     }
+    fn leaf_name(&self, host: &str) -> String {
+        self.inner.leaf_name(host)
+    }
     fn leaf(&self, host: &str) -> anyhow::Result<Leaf> {
-        let slot = self.made.lock().entry(host.to_string()).or_default().clone();
+        let slot = self.slot(self.inner.leaf_name(host));
         let mut slot = slot.lock();
         if let Some(l) = &*slot {
             return Ok(l.clone());
@@ -790,6 +838,63 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         assert_eq!(echoes.load(Ordering::SeqCst), 2);
+    }
+
+    /// A wildcard binding, `*.example.test`, whose leaves are the binding's (as rolld's are) unless
+    /// `per_host`; it counts the leaves it made.
+    struct Wild {
+        issuer: rcgen::Issuer<'static, rcgen::KeyPair>,
+        per_host: bool,
+        made: AtomicUsize,
+    }
+
+    impl Interception for Wild {
+        fn live(&self) -> anyhow::Result<bool> {
+            Ok(true)
+        }
+        fn covers(&self, host: &str) -> bool {
+            host.strip_suffix(".example.test").is_some_and(|l| !l.is_empty() && !l.contains('.'))
+        }
+        fn leaf_name(&self, host: &str) -> String {
+            if self.per_host { host.to_string() } else { "*.example.test".into() }
+        }
+        fn leaf(&self, host: &str) -> anyhow::Result<Leaf> {
+            self.made.fetch_add(1, Ordering::SeqCst);
+            Ok(leaf_of(&self.issuer, &self.leaf_name(host)))
+        }
+        fn filter(&self, _req: Outgoing<'_>) -> Result<Filtered, String> {
+            Ok(Filtered::default())
+        }
+    }
+
+    /// Code looping `CONNECT a<N>.example.test` under a wildcard binding makes one leaf, and
+    /// however an interception names its leaves, at most [`MAX_LEAVES`] are kept.
+    #[tokio::test]
+    async fn made_up_names_under_a_wildcard_binding_share_one_leaf() {
+        let unreachable: Dial = Arc::new(|_, _| Box::pin(async { Err(std::io::Error::other("not dialled")) }));
+        for per_host in [false, true] {
+            let i = Arc::new(Wild { issuer: ca("preview").0, per_host, made: AtomicUsize::new(0) });
+            let it = Interceptor::new(i.clone(), upstream_config(rustls::RootCertStore::empty()), unreachable.clone());
+            for n in 0..1000 {
+                // The client goes away before its handshake: the leaf was made, nothing dialled.
+                let (_, theirs) = tokio::io::duplex(1024);
+                assert!(it.handle(theirs, &format!("a{n}.example.test"), 443).await.is_err());
+            }
+            assert_eq!(i.made.load(Ordering::SeqCst), if per_host { 1000 } else { 1 }, "per_host={per_host}");
+        }
+        // Kept: the most recently used, the least recently used dropped first.
+        let i = Arc::new(Wild { issuer: ca("preview").0, per_host: true, made: AtomicUsize::new(0) });
+        let leaves = Leaves::new(i.clone());
+        for n in 0..=MAX_LEAVES {
+            leaves.leaf(&format!("a{n}.example.test")).unwrap();
+            leaves.leaf("a0.example.test").unwrap();
+        }
+        assert_eq!((leaves.made.lock().map.len(), i.made.load(Ordering::SeqCst)), (MAX_LEAVES, MAX_LEAVES + 1));
+        leaves.leaf("a0.example.test").unwrap();
+        leaves.leaf(&format!("a{MAX_LEAVES}.example.test")).unwrap();
+        assert_eq!(i.made.load(Ordering::SeqCst), MAX_LEAVES + 1, "a0 and the newest still kept");
+        leaves.leaf("a1.example.test").unwrap();
+        assert_eq!(i.made.load(Ordering::SeqCst), MAX_LEAVES + 2, "a1 was the least recently used");
     }
 
     /// A host that takes the connection and never finishes TLS gives up after [`UPSTREAM`], so a

@@ -5,7 +5,7 @@
 //! that came from GitHub.
 
 use super::{Hub, Link, link_of, mark, set_mark};
-use crate::model::{Change, ChangeState, Check, CheckStatus, Preview, PreviewState, RepoRow, WorkItem, WorkState};
+use crate::model::{Change, ChangeState, Check, CheckStatus, DecisionKind, Preview, PreviewState, RepoRow, WorkItem, WorkState};
 use crate::{Code, Result};
 use code_github::model::{CheckAction, CheckConclusion, CheckOutput, CheckRunRequest, CheckStatus as GhStatus};
 use code_sql::Value as SqlValue;
@@ -192,11 +192,45 @@ pub(super) async fn check_run(code: &Code, hub: &Hub, c: &Change, check: &Check)
         CheckStatus::Success => (GhStatus::Completed, Some(CheckConclusion::Success)),
         CheckStatus::Failure => (GhStatus::Completed, Some(CheckConclusion::Failure)),
         CheckStatus::Cancelled => (GhStatus::Completed, Some(CheckConclusion::Cancelled)),
+        // GitHub counts `skipped` as passing: a check blocked by a failed need didn't pass.
+        CheckStatus::Skipped if check.decision.as_ref().is_some_and(|d| d.kind == DecisionKind::Blocked) => (GhStatus::Completed, Some(CheckConclusion::Cancelled)),
+        // A deferred check hasn't passed yet: `action_required`, which branch protection doesn't
+        // count as passing (`skipped` and `neutral` it does).
+        CheckStatus::Skipped if check.decision.as_ref().is_some_and(|d| d.kind == DecisionKind::Deferred) => (GhStatus::Completed, Some(CheckConclusion::ActionRequired)),
+        // GitHub counts `skipped` as passing: of roll's own checks, only a skip roll CI's rules
+        // prove safe is one (the runner's "no longer declares it" isn't). An outside report's
+        // `skipped` is mirrored as its reporter said it.
+        CheckStatus::Skipped if check.source == "runner" && !check.satisfied() => (GhStatus::Completed, Some(CheckConclusion::Cancelled)),
         CheckStatus::Skipped => (GhStatus::Completed, Some(CheckConclusion::Skipped)),
     };
     let ts = |t: Option<i64>| t.and_then(|t| chrono::DateTime::from_timestamp(t, 0)).map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
     let details = check.url.clone().unwrap_or_else(|| format!("{}/changes/{}", code.web_url(&r), c.number));
-    let output = check.summary.as_ref().map(|s| CheckOutput { title: check.name.clone(), summary: s.clone(), text: None });
+    // roll CI's decision: in the title, and its reason under the output of a check that ran.
+    let title = match &check.decision {
+        Some(d) => match d.kind {
+            DecisionKind::Run if d.retried => format!("{}: retried once (flaky)", check.name),
+            DecisionKind::Run => check.name.clone(),
+            DecisionKind::Skipped => format!("{}: skipped", check.name),
+            DecisionKind::Blocked => format!("{}: not run (a check it needs didn't pass)", check.name),
+            DecisionKind::Reused => format!("{}: reused a pass on the same inputs", check.name),
+            DecisionKind::TestedTree => format!("{}: this tree already passed", check.name),
+            DecisionKind::Deferred => format!("{}: deferred to {}", check.name, if d.stage.as_deref() == Some("queue") { "the merge queue" } else { "the post-merge run" }),
+            DecisionKind::Removed => format!("{}: removed from roll.toml", check.name),
+        },
+        None => check.name.clone(),
+    };
+    let mut text: Vec<String> = check.decision.iter().filter(|d| d.kind == DecisionKind::Run).map(|d| d.reason.clone()).collect();
+    if let Some(d) = &check.diagnosis {
+        // Model output: in a fenced block, where nothing in it can make a link or an image.
+        let mut body = format!("{}\n{}", d.what, d.cause);
+        for l in &d.look_at {
+            body.push_str(&format!("\n- {}: {}", l.path, l.why));
+        }
+        let body = body.replace('`', "'");
+        text.push(format!("A model's read, not a verdict:\n\n```text\n{body}\n```"));
+    }
+    let text = (!text.is_empty()).then(|| text.join("\n\n"));
+    let output = check.summary.as_ref().map(|s| CheckOutput { title, summary: s.clone(), text });
     let key = format!("check-run:{}:{}:{sha}", c.id, check.name);
     let gh = |e: code_github::Error| crate::Error::Internal(e.into());
     match mark(code, &key)?.and_then(|v| v.parse::<u64>().ok()) {
@@ -416,7 +450,7 @@ pub(super) async fn preview(code: &Code, hub: &Hub, c: &Change) -> Result<()> {
 }
 
 /// FNV-1a: a stable digest of what was last sent (not a security boundary).
-fn fnv(b: &[u8]) -> u64 {
+pub(crate) fn fnv(b: &[u8]) -> u64 {
     b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, x| (h ^ *x as u64).wrapping_mul(0x0100_0000_01b3))
 }
 
@@ -721,7 +755,7 @@ fn unstable_line(v: &crate::model::PreviewVisualReview) -> String {
 }
 
 /// The git commit a change's preview statuses go on: the head its preview runs (else the change's).
-fn preview_sha(code: &Code, r: &RepoRow, c: &Change) -> Option<String> {
+pub(crate) fn preview_sha(code: &Code, r: &RepoRow, c: &Change) -> Option<String> {
     let head = c.preview.as_ref().and_then(|p| p.environment.as_ref()).and_then(|e| e.head.clone()).unwrap_or_else(|| c.head.clone());
     code.store.resolve(&r.id, &head).ok().flatten().and_then(|cs| code.store.git_of(&r.id, &cs).ok().flatten()).map(|(commit, _)| commit.hex())
 }
@@ -752,7 +786,7 @@ pub(super) async fn visual_action(code: &Code, hub: &Hub, r: &RepoRow, link: &Li
 }
 
 /// The visual review's check run, and its button.
-pub(super) const VISUAL: &str = "roll/visual";
+pub(crate) const VISUAL: &str = "roll/visual";
 pub(super) const ACCEPT: &str = "accept";
 
 /// The `roll/visual` status for a visual review: its state and description.
@@ -1061,6 +1095,37 @@ fn output_fence(text: &str) -> String {
 
 fn preview_comment(c: &Change, teardown: Option<&str>) -> String {
     preview_comment_for(c.preview.as_ref(), &format!("<!-- roll-preview:{} -->", c.id), teardown)
+}
+
+/// A change's preview as commit statuses on a host without check runs (every host but GitHub):
+/// `(context, state, description)`, the ones GitHub gets plus `roll/visual` (accepted in roll,
+/// where GitHub has a button). `roll/preview` is missing once the preview is gone.
+pub(crate) fn preview_statuses(c: &Change) -> Vec<(&'static str, &'static str, String)> {
+    let env = c.preview.as_ref().and_then(|p| p.environment.as_ref());
+    let (status, _, description) = preview_states(c.preview.as_ref());
+    let mut out = Vec::new();
+    if let Some(s) = status {
+        out.push(("roll/preview", s, description));
+    }
+    let Some(e) = env else { return out };
+    for (context, found) in [
+        (VISUAL, e.visual_review.as_ref().map(visual_status)),
+        ("roll/speed", speed_status(e)),
+        ("roll/regressions", regressions_status(e)),
+        ("roll/browser-checks", browser_checks_status(e)),
+        ("roll/notes", e.open_notes.as_ref().map(notes_status)),
+    ] {
+        if let Some((state, why)) = found {
+            out.push((context, state, why));
+        }
+    }
+    out
+}
+
+/// The preview's comment for a host: the pull request's, ended by `marker`.
+pub(crate) fn preview_comment_on_host(code: &Code, c: &Change, marker: &str) -> Result<String> {
+    let teardown = if c.preview.is_none() { mark(code, &format!("pv-teardown:{}", c.id))?.filter(|t| !t.is_empty()) } else { None };
+    Ok(preview_comment_for(c.preview.as_ref(), marker, teardown.as_deref()))
 }
 
 /// The preview's pull request comment, for a change's preview or another one's (a Git URL
