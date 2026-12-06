@@ -1982,6 +1982,7 @@ dependencies = [
  "tokio-rustls 0.26.6",
  "tokio-tungstenite 0.30.0",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]
@@ -2189,6 +2190,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "zeroize",
 ]
 
 [[package]]

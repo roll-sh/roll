@@ -509,8 +509,8 @@ impl Code {
                 None => Err(anyhow::anyhow!("roll secrets isn't on this server")),
             };
             match got {
-                Ok(values) => {
-                    for (k, v) in values {
+                Ok(read) => {
+                    for (k, v) in read {
                         // Short values would mask ordinary words.
                         if v.len() >= 6 {
                             masks.push(v.clone());
