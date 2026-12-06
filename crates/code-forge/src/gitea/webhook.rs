@@ -80,8 +80,9 @@ pub fn parse_all(headers: &Headers, body: &[u8]) -> Result<Vec<Event>> {
     if let Some(who) = p.sender.map(|u| u.login).filter(|l| !l.is_empty()) {
         out.push(Event::Review(ReviewDraft {
             change: p.pull_request.number,
-            // The delivery names no review: each person's latest verdict counts.
-            id: format!("verdict:{who}"),
+            // The delivery names no review: each person's latest verdict counts, the person by their
+            // account's id where it's given (as a read keys them).
+            id: format!("verdict:{}", author_id.as_deref().unwrap_or(&who)),
             author: Some(who),
             author_id,
             verdict,

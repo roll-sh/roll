@@ -93,11 +93,11 @@ host can do it. The table below says what each host can't.
   elsewhere, of the head its event named, else of the head roll last recorded for that person's
   verdict (which errs towards stale), else, for a request for changes, the change's head. One of an
   older head is stale after a push, and an approval roll can't place (first seen by a read, its
-  event lost) decides nothing until an event names its head. On Gitea and Forgejo, and on
-  Bitbucket Data Center, the host's reviews are shown but don't decide (see the table). roll's account approves only a head
+  event lost) decides nothing until an event names its head. On Bitbucket Data Center the host's reviews are
+  shown but don't decide (see the table). roll's account approves only a head
   a roll review approved, and only while it's the change's head: after a push, or when that review
   stops deciding in roll (dismissed, or followed by a request for changes), roll's account takes its
-  approval back on the host (GitLab unapproves, Gitea dismisses roll's own review, Bitbucket and
+  approval back on the host (GitLab unapproves, Gitea dismisses roll's own reviews by their ids, Bitbucket and
   Azure withdraw). A withdrawal the host refuses is tried again from the delivery queue and, until
   it's done (or a later read shows the approval gone), shown on the change (a `host_verdict`
   notice) and on the repo's link (`remote.notes`). A read that isn't whole, for any reason (the
@@ -228,7 +228,7 @@ commands and approvals stop counting within a minute.
 | roll's line comments | diff discussions | inline comments | line comments (one line each) | a review per comment | threads on the file |
 | roll's verdict | approval (requesting changes is said in the text) | approval, request for changes | approval, needs work (a personal token's account) | the review's own | vote (approve, wait for author) |
 | resolving from roll | yes | yes | yes | no (no API for it) | yes (`fixed`) |
-| the host's verdicts in roll | approvals | approvals, requests for changes | shown, but don't decide: approve or request changes in roll ([bitbucket-dc.md](hosts/bitbucket-dc.md)) | shown, but don't decide: approve or request changes in roll ([gitea.md](hosts/gitea.md)) | votes (never decide) |
+| the host's verdicts in roll | approvals | approvals, requests for changes | shown, but don't decide: approve or request changes in roll ([bitbucket-dc.md](hosts/bitbucket-dc.md)) | approvals, requests for changes (an approval dismissed there keeps deciding for up to ten minutes, while at most 50 pull requests hold one: [gitea.md](hosts/gitea.md)) | votes (never decide) |
 | the host's line comments in roll | diff notes and their replies | inline comments and replies | line comments and replies | no (deliveries don't carry the lines) | replies in roll's threads only |
 | resolving on the host, in roll | no (no event for it) | yes | no (no event for it) | no | no |
 

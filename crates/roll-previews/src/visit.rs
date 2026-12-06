@@ -942,6 +942,37 @@ mod tests {
         assert_eq!(p.engine.sessions(&p.id).unwrap().len(), 1, "the session stays");
     }
 
+    /// What a canvas draws (a signature, someone's chart) is kept only where the project turned
+    /// `replay_canvas` on: the page's recorder is told, and roll's cleaner drops the pictures
+    /// otherwise whatever the page sent, so the canvas plays as a box.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn canvases_are_kept_only_where_the_project_records_them() {
+        let p = pair();
+        let cookie = ada_on_team(&p, true).await;
+        let signed = |n: u64| {
+            let body = serde_json::json!({ "v": 1, "path": "/sign", "at": 2000, "events": [
+                { "k": "snap", "t": 0, "w": 1280, "h": 800, "x": 0, "y": 0, "nodes": [{ "i": 1, "p": 0, "n": "html" }, { "i": 2, "p": 1, "n": "body" }, { "i": 3, "p": 2, "n": "canvas" }] },
+                { "k": "canvas", "t": n, "id": 3, "d": "data:image/webp;base64,U0lHTkFUVVJF" },
+            ] });
+            Request::post(format!("{}?why=error", crate::runtime::SESSION_PATH)).header(header::HOST, SESSION_HOST).header(header::ORIGIN, format!("http://{SESSION_HOST}")).header(header::COOKIE, &cookie).body(axum::body::Body::from(body.to_string())).unwrap()
+        };
+        let kept = |body: String| {
+            let (id, p) = (serde_json::from_str::<serde_json::Value>(&body).unwrap()["session"].as_str().unwrap().to_string(), &p);
+            async move { call(&p.app, as_person(Request::get(format!("/v1/previews/{}/sessions/{id}", p.id)).body(axum::body::Body::empty()).unwrap(), "ada")).await.2 }
+        };
+        let told = || async { call(&p.app, Request::get("/__roll/feedback.js").header(header::HOST, SESSION_HOST).header(header::COOKIE, &cookie).body(axum::body::Body::empty()).unwrap()).await.2 };
+        assert!(told().await.contains("const CANVAS = typeof false"), "the recorder isn't asked for canvases");
+        let (status, _, body) = call(&p.app, signed(1000)).await;
+        assert_eq!(status, 201, "{body}");
+        assert!(!kept(body).await.contains("U0lHTkFUVVJF"), "off by default: the page's pictures aren't kept");
+        let project = p.store.row(&p.id).unwrap().project_id;
+        let on = p.store.settings(&project).unwrap().patched(&serde_json::json!({ "replay_canvas": true })).unwrap();
+        p.store.put_settings(&project, &on).unwrap();
+        assert!(told().await.contains("const CANVAS = typeof true"));
+        let (_, _, body) = call(&p.app, signed(1500)).await;
+        assert!(kept(body).await.contains("U0lHTkFUVVJF"), "kept once the project records canvases");
+    }
+
     /// Only a person roll let in by a live team session has a session kept: never a share link's
     /// guest, never a link-access visitor (the link names nobody), and never a fork's preview's
     /// pages until a writer approved the head they serve (then it's kept, its words outside).
@@ -1076,7 +1107,7 @@ mod tests {
         // script is told not to record.
         let script = |cookie: String| send(Request::get("/__roll/feedback.js").header(header::HOST, host).header(header::COOKIE, cookie).body(axum::body::Body::empty()).unwrap());
         assert_eq!(upload(&own, recording.clone()).await, (200, false, "{}".to_string()));
-        assert!(script(cookie(&id)).await.2.contains("recorder = null(host)"));
+        assert!(script(cookie(&id)).await.2.contains("recorder = null(host, CANVAS)"));
         let _ = store.sealer.set(Arc::new(Hex));
         assert!(script(cookie(&id)).await.2.contains("new MutationObserver"));
         // From the page's own origin only, read no further than its cap, and only a recording.

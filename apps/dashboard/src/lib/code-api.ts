@@ -873,8 +873,8 @@ export interface Review {
   url: string | null;
   /** Its author can't push to the repo (MCP's lockdown withholds it). */
   outside?: boolean;
-  /** Its verdict counts toward the rules; false for reviews shown for information (Gitea's,
-   * Forgejo's and Bitbucket Data Center's). Absent on older servers: counts. */
+  /** Its verdict counts toward the rules; false for reviews shown for information (Bitbucket Data
+   * Center's). Absent on older servers: counts. */
   decides?: boolean;
   /** It reviewed an older revision. */
   stale: boolean;
