@@ -1,0 +1,184 @@
+> CREATE TABLE a360_phj_in (id int, v int, t text, pad text)
+-- CREATE TABLE
+
+> INSERT INTO a360_phj_in SELECT i, i % 1000, 'value ' || i, repeat('p', 40) FROM generate_series(1, 60000) i
+-- INSERT 0 60000
+
+> CREATE TABLE a360_phj_out (id int, w int, pad text)
+-- CREATE TABLE
+
+> INSERT INTO a360_phj_out SELECT (i * 7) % 65000, i, repeat('q', 30) FROM generate_series(1, 90000) i
+-- INSERT 0 90000
+
+> INSERT INTO a360_phj_out SELECT NULL, -i, 'null key' FROM generate_series(1, 20) i
+-- INSERT 0 20
+
+> ANALYZE a360_phj_in
+-- ANALYZE
+
+> ANALYZE a360_phj_out
+-- ANALYZE
+
+> SET parallel_setup_cost = 0
+-- SET
+
+> SET parallel_tuple_cost = 0
+-- SET
+
+> SET min_parallel_table_scan_size = 0
+-- SET
+
+> SET max_parallel_workers_per_gather = 2
+-- SET
+
+> SET enable_mergejoin = off
+-- SET
+
+> SET enable_nestloop = off
+-- SET
+
+> CREATE FUNCTION a360_phj_hash(q text, lo int, hi int) RETURNS SETOF text LANGUAGE plpgsql AS $$
+> DECLARE ln text; kb int;
+> BEGIN
+>   FOR ln IN EXECUTE 'EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) ' || q LOOP
+>     CONTINUE WHEN ln !~ 'Buckets';
+>     kb := substring(ln from 'Memory Usage: (\d+)kB')::int;
+>     IF kb BETWEEN lo AND hi THEN
+>       ln := regexp_replace(ln, 'Memory Usage: \d+kB', 'Memory Usage: ' || lo || '..' || hi || 'kB');
+>     ELSE
+>       ln := ln || ' (not in ' || lo || '..' || hi || ')';
+>     END IF;
+>     RETURN NEXT btrim(ln);
+>   END LOOP;
+> END $$
+-- CREATE FUNCTION
+
+> SET work_mem = '64kB'
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT count(*), sum(o.w) FROM a360_phj_out o JOIN a360_phj_in i ON o.id = i.id
+QUERY PLAN:text
+Finalize Aggregate
+  ->  Gather
+        Workers Planned: 2
+        ->  Partial Aggregate
+              ->  Parallel Hash Join
+                    Hash Cond: (o.id = i.id)
+                    ->  Parallel Seq Scan on a360_phj_out o
+                    ->  Parallel Hash
+                          ->  Parallel Seq Scan on a360_phj_in i
+-- EXPLAIN
+
+> SELECT a360_phj_hash('SELECT count(*), sum(o.w) FROM a360_phj_out o JOIN a360_phj_in i ON o.id = i.id', 224, 288)
+a360_phj_hash:text
+Buckets: 8192  Batches: 16  Memory Usage: 224..288kB
+-- SELECT 1
+
+> SELECT count(*), sum(o.w) FROM a360_phj_out o JOIN a360_phj_in i ON o.id = i.id
+count:int8 | sum:int8
+83572 | 3753897398
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT count(*), count(i.id), sum(o.w) FROM a360_phj_out o LEFT JOIN a360_phj_in i ON o.id = i.id
+QUERY PLAN:text
+Finalize Aggregate
+  ->  Gather
+        Workers Planned: 2
+        ->  Partial Aggregate
+              ->  Parallel Hash Left Join
+                    Hash Cond: (o.id = i.id)
+                    ->  Parallel Seq Scan on a360_phj_out o
+                    ->  Parallel Hash
+                          ->  Parallel Seq Scan on a360_phj_in i
+-- EXPLAIN
+
+> SELECT a360_phj_hash('SELECT count(*), count(i.id), sum(o.w) FROM a360_phj_out o LEFT JOIN a360_phj_in i ON o.id = i.id', 224, 288)
+a360_phj_hash:text
+Buckets: 8192  Batches: 16  Memory Usage: 224..288kB
+-- SELECT 1
+
+> SELECT count(*), count(i.id), sum(o.w) FROM a360_phj_out o LEFT JOIN a360_phj_in i ON o.id = i.id
+count:int8 | count:int8 | sum:int8
+90020 | 83572 | 4050044790
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT count(*), count(o.id), count(i.id) FROM a360_phj_out o FULL JOIN a360_phj_in i ON o.id = i.id
+QUERY PLAN:text
+Finalize Aggregate
+  ->  Gather
+        Workers Planned: 2
+        ->  Partial Aggregate
+              ->  Parallel Hash Full Join
+                    Hash Cond: (o.id = i.id)
+                    ->  Parallel Seq Scan on a360_phj_out o
+                    ->  Parallel Hash
+                          ->  Parallel Seq Scan on a360_phj_in i
+-- EXPLAIN
+
+> SELECT a360_phj_hash('SELECT count(*), count(o.id), count(i.id) FROM a360_phj_out o FULL JOIN a360_phj_in i ON o.id = i.id', 224, 288)
+a360_phj_hash:text
+Buckets: 8192  Batches: 16  Memory Usage: 224..288kB
+-- SELECT 1
+
+> SELECT count(*), count(o.id), count(i.id) FROM a360_phj_out o FULL JOIN a360_phj_in i ON o.id = i.id
+count:int8 | count:int8 | count:int8
+90020 | 90000 | 83572
+-- SELECT 1
+
+> SET work_mem = '256kB'
+-- SET
+
+> SELECT a360_phj_hash('SELECT count(*), sum(o.w) FROM a360_phj_out o JOIN a360_phj_in i ON o.id = i.id', 448, 512)
+a360_phj_hash:text
+Buckets: 16384  Batches: 8  Memory Usage: 448..512kB
+-- SELECT 1
+
+> SELECT a360_phj_hash('SELECT count(*), sum(o.w + length(i.t)) FROM a360_phj_out o JOIN a360_phj_in i ON o.id = i.id', 512, 576)
+a360_phj_hash:text
+Buckets: 16384  Batches: 8  Memory Usage: 512..576kB
+-- SELECT 1
+
+> SELECT count(*), sum(o.w + length(i.t)) FROM a360_phj_out o JOIN a360_phj_in i ON o.id = i.id
+count:int8 | sum:int8
+83572 | 3754800825
+-- SELECT 1
+
+> SELECT a360_phj_hash('SELECT count(*), sum(o.w + length(i.pad)) FROM a360_phj_out o JOIN a360_phj_in i ON o.id = i.id WHERE i.v < 500', 384, 448)
+a360_phj_hash:text
+Buckets: 8192  Batches: 8  Memory Usage: 384..448kB
+-- SELECT 1
+
+> SELECT count(*), sum(o.w + length(i.pad)) FROM a360_phj_out o JOIN a360_phj_in i ON o.id = i.id WHERE i.v < 500
+count:int8 | sum:int8
+41785 | 1877049589
+-- SELECT 1
+
+> SET parallel_leader_participation = off
+-- SET
+
+> SELECT a360_phj_hash('SELECT count(*), sum(o.w) FROM a360_phj_out o JOIN a360_phj_in i ON o.id = i.id', 448, 480)
+a360_phj_hash:text
+Buckets: 16384  Batches: 8  Memory Usage: 448..480kB
+-- SELECT 1
+
+> RESET parallel_leader_participation
+-- RESET
+
+> SET work_mem = '1MB'
+-- SET
+
+> SELECT a360_phj_hash('SELECT count(*), sum(o.w) FROM a360_phj_out o JOIN a360_phj_in i ON o.id = i.id', 2880, 2944)
+a360_phj_hash:text
+Buckets: 65536  Batches: 1  Memory Usage: 2880..2944kB
+-- SELECT 1
+
+> SELECT a360_phj_hash('SELECT count(*), sum(o.w) FROM a360_phj_out o JOIN a360_phj_in i ON o.id = i.id WHERE i.id % 4 = 0', 856, 920)
+a360_phj_hash:text
+Buckets: 16384 (originally 1024)  Batches: 1 (originally 1)  Memory Usage: 856..920kB
+-- SELECT 1
+
+> SELECT count(*), sum(o.w) FROM a360_phj_out o JOIN a360_phj_in i ON o.id = i.id WHERE i.id % 4 = 0
+count:int8 | sum:int8
+20893 | 938517296
+-- SELECT 1
+
