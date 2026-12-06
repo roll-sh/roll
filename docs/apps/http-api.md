@@ -902,7 +902,7 @@ type Deployment = {
                              // something newer went live while it waited: `superseded`)
     until: number;           // when it stops waiting (unix ms)
   };
-  build_steps?: { name: string /* "[2/4] RUN npm ci", "[internal] load build context", "exporting to image" */; ms?: number /* once it finished */; cached: boolean /* its cache answered */; failed?: true /* where the build failed */ }[]; // its build's steps from BuildKit's progress, in order: on GET …/deploys/{dep} only
+  build_steps?: { name: string /* "[2/4] RUN npm ci", "[internal] load build context", "exporting to image", "exporting to oci image format", "exporting cache to Amazon S3" */; ms?: number /* once it finished */; cached: boolean /* its cache answered */; failed?: true /* where the build failed */ }[]; // its build's steps from BuildKit's progress, in order: on GET …/deploys/{dep} only
   error: string | null;
   created_at: number;
   started_at: number | null;

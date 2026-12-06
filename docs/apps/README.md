@@ -5622,8 +5622,9 @@ nothing and isn't advice; nothing is said before an hour of running.
 ## Build time by step
 
 A deployment's own GET carries `build_steps` (Vercel's and Netlify's build steps): each of the
-Dockerfile's steps (`[2/4] RUN npm ci`, `[builder 3/5] COPY . .`), sending the build context and
-exporting the image, in order, with how long it ran (`ms`), whether its cache answered (`cached`)
+Dockerfile's steps (`[2/4] RUN npm ci`, `[builder 3/5] COPY . .`), sending the build context,
+exporting the image (with `--load`, the tarball sent to the daemon) and writing the project's
+layers to roll storage, in order, with how long it ran (`ms`), whether its cache answered (`cached`)
 and where the build failed (`failed`). They're read from BuildKit's plain progress as the build
 log is written (Docker's and CodeBuild's builds alike), so the log reads as it always did; a
 step's own output can't pose as BuildKit's (BuildKit prefixes each of its lines with its step and
@@ -7187,6 +7188,43 @@ row is `roll up` of a two-file Node app against a real rolld, timed with curl ov
   from Docker Hub. Writing the cache (48 MB) cost no more than the spread between runs. A run of
   the first version, which handed the session over differently, measured 20.9, 20.3, 9.4 and
   1.9 s at load 37–47.
+- **A warm redeploy** (`docker.rs::a_warm_redeploy_is_measured_and_held_to_a_ceiling`, real
+  Docker, debug build, roll storage in process as the layer cache, as rolld has it wherever roll
+  storage runs beside it; ai-server at load 39–48, 2026-12-06). A Node 22 service with one
+  dependency (`ms`, installed in a layer of its own by the generated Dockerfile) is deployed once.
+  Then its `server.js` is changed by one line and uploaded again, timed from the deploy request to
+  the new code answering on the service's URL (asked every 20 ms). There are five redeploys on the
+  node's warm BuildKit, after one untimed, then three on a builder made again before each
+  (`docker buildx rm`: another node's, or one made again) that reads the project's layers from
+  roll storage. Only BuildKit is new there; the Docker daemon still holds the earlier images.
+  Each run's median, and the spread over every redeploy in the three runs:
+
+  | Redeploy | Run 1 | Run 2 | Run 3 | Spread |
+  | --- | --- | --- | --- | --- |
+  | warm BuildKit on one node | 6.0 s | 6.1 s | 6.8 s | 5.1–7.4 s |
+  | a new builder reading roll storage's layers | 13.2 s | 12.8 s | 13.3 s | 12.2–14.9 s |
+
+  Where it went, from what the deployment records (`steps`, `build_steps`, `ready_ms`; the test
+  prints this for every redeploy), as the range of the three runs' medians:
+
+  | Phase | Warm | New builder |
+  | --- | --- | --- |
+  | the Dockerfile's steps (`npm install` cached; `COPY . .` and `npm prune` run) | 0.8–1.0 s | 3.9–4.4 s (the install's layer fetched from roll storage, about 2.9 s) |
+  | the image exported and sent to the daemon (`--load`'s tarball) | 1.4–1.5 s | 1.2–1.3 s |
+  | the layers written to roll storage | 0.1–0.2 s | 0.1–0.2 s |
+  | the rest of the build step | 2.6–3.0 s | 6.5–6.9 s |
+  | start and health check | 0.85–0.94 s | 0.71–0.93 s |
+  | the switch, then the first answer | under 30 ms | under 30 ms |
+
+  The rest, read off one run's deploy logs (load around 30): unpacking and planning take 0.2 s;
+  `docker buildx build` takes 0.9 s to BuildKit's first line (2.4–5.3 s on a new builder, whose
+  container is made then); the Dockerfile frontend and the base's metadata take 0.5 s (2.8–3.0 s
+  on a new builder, which fetches `docker/dockerfile:1` and resolves `node:22-slim` cold); and
+  0.85–1.0 s goes after BuildKit, about 0.5 s of it the base's digest asked of Docker Hub again (a
+  token and a manifest `HEAD`, 0.53 s with curl from this host) though BuildKit resolved it seconds
+  before. A first run, during which the load rose to 57, measured 7.8 s and 27.8 s. The test fails
+  past 18 s and 40 s, about three times the medians, as the cold starts do
+  (`ROLL_APPS_COLD_START_SLACK` applies).
 
 ## Builds in detail (apps-build)
 
