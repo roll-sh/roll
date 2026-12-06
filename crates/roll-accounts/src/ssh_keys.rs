@@ -6,7 +6,9 @@
 //! ([`Accounts::ssh_key_challenge`], [`crate::sshsig`]), as GitHub's verified keys do: anyone can
 //! read someone's public key (GitHub shows them), and without the proof they could add it and
 //! have its connections counted as theirs. Keys added before the proof existed stay usable,
-//! marked `verified: false`; proving one marks it.
+//! marked `verified: false`, until [`UNVERIFIED_UNTIL_MS`]; proving one marks it. Proving one
+//! another account holds unverified moves it to the prover, and the other account's person is
+//! told (their security log and a mail; never the key).
 //!
 //! The listener asks [`Accounts::ssh_key_person`] on every connection: a person who can't sign in
 //! any more (disabled, deleted, outside the allowed domains) has no key. Failed attempts count per
@@ -28,6 +30,9 @@ const WINDOW_MS: i64 = 10 * 60_000;
 const PRUNE_EVERY_MS: i64 = 60_000;
 /// How long a challenge's nonce may be signed and sent back.
 const CHALLENGE_MS: i64 = 10 * 60_000;
+/// 2027-03-01T00:00:00Z: from then on, keys from before the proof existed (`verified: false`)
+/// sign nobody in (docs/accounts.md, "SSH keys").
+pub const UNVERIFIED_UNTIL_MS: i64 = 1_803_859_200_000;
 
 /// The key types roll takes: OpenSSH's current ones. Not DSA, not certificates, and not the `sk-`
 /// hardware forms yet: their signatures carry whether the key was touched, and neither the key
@@ -157,7 +162,9 @@ impl Accounts {
     /// key's SSHSIG over the nonce of `user`'s open challenge for it, which this uses up. Proving
     /// a key `user` already has marks it verified; proving one another account holds unverified
     /// moves it here (they couldn't prove it).
-    pub fn ssh_key_add(&self, user: &str, name: Option<&str>, line: &str, signature: &str) -> Result<SshKey> {
+    /// Add (or prove) a key: it, and the mail to send to the person whose unverified key it was,
+    /// when proving it moved it from their account.
+    pub fn ssh_key_add(&self, user: &str, name: Option<&str>, line: &str, signature: &str) -> Result<(SshKey, Option<crate::Mail>)> {
         let (kind, b64, fingerprint) = parse(line.trim()).map_err(|e| Error::BadRequest(e.into(), Some("public_key")))?;
         let blob = base64::engine::general_purpose::STANDARD.decode(&b64).map_err(|_| Error::Internal("a parsed key's base64".into()))?;
         let comment = line.split_whitespace().skip(2).collect::<Vec<_>>().join(" ");
@@ -176,7 +183,8 @@ impl Accounts {
         };
         sshsig::verify(signature, &blob, &digests).map_err(|e| Error::BadRequest(e.into(), Some("bad_signature")))?;
         enum Out {
-            Added,
+            /// Added; the person it moved from, and the name it had there.
+            Added(Option<(String, String)>),
             Proved(String),
             Mine,
             Theirs,
@@ -184,11 +192,13 @@ impl Accounts {
             Used,
         }
         let out = self.db.write(|c| {
-            let held = c.query_row("SELECT id, user_id, verified FROM ssh_keys WHERE fingerprint = ?", [&fingerprint], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<bool>>(2)?.unwrap_or(false)))).optional()?;
+            let held = c
+                .query_row("SELECT id, user_id, verified, name FROM ssh_keys WHERE fingerprint = ?", [&fingerprint], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<bool>>(2)?.unwrap_or(false), r.get::<_, String>(3)?)))
+                .optional()?;
             let mine = match &held {
-                Some((_, u, true)) if u == user => return Ok(Out::Mine),
-                Some((_, _, true)) => return Ok(Out::Theirs),
-                Some((held_id, u, false)) => (u == user).then(|| held_id.clone()),
+                Some((_, u, true, _)) if u == user => return Ok(Out::Mine),
+                Some((_, _, true, _)) => return Ok(Out::Theirs),
+                Some((held_id, u, false, _)) => (u == user).then(|| held_id.clone()),
                 None => None,
             };
             if mine.is_none() && c.query_row("SELECT COUNT(*) FROM ssh_keys WHERE user_id = ?", [user], |r| r.get::<_, i64>(0))? >= PER_PERSON as i64 {
@@ -202,22 +212,47 @@ impl Accounts {
                 c.execute("UPDATE ssh_keys SET verified = ? WHERE id = ?", params![true, held_id])?;
                 return Ok(Out::Proved(held_id));
             }
-            if let Some((theirs, _, _)) = &held {
+            if let Some((theirs, _, _, _)) = &held {
                 c.execute("DELETE FROM ssh_keys WHERE id = ?", [theirs])?;
             }
             // Another write took the fingerprint since the check: someone's (a write that re-runs
             // finds it above).
             let added = c.execute("INSERT INTO ssh_keys (id, user_id, fingerprint, public_key, name, created_at, verified) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (fingerprint) DO NOTHING", params![id, user, fingerprint, public_key, name, now, true])?;
-            Ok::<_, code_sql::Error>(if added == 1 { Out::Added } else { Out::Theirs })
+            Ok::<_, code_sql::Error>(if added == 1 { Out::Added(held.map(|(_, u, _, n)| (u, n))) } else { Out::Theirs })
         })?;
         match out {
-            Out::Added => Ok(SshKey { id, name, fingerprint, kind, public_key, created_at: now, last_used_at: None, verified: true }),
-            Out::Proved(id) => self.ssh_keys(user)?.into_iter().find(|k| k.id == id).ok_or_else(|| Error::NotFound(format!("no SSH key {id}"))),
+            Out::Added(moved) => {
+                let mail = moved.and_then(|(from, was)| self.ssh_key_moved(&from, &was, &fingerprint));
+                Ok((SshKey { id, name, fingerprint, kind, public_key, created_at: now, last_used_at: None, verified: true }, mail))
+            }
+            Out::Proved(id) => Ok((self.ssh_keys(user)?.into_iter().find(|k| k.id == id).ok_or_else(|| Error::NotFound(format!("no SSH key {id}")))?, None)),
             Out::Mine => Err(Error::Conflict("this key is already on your account".into())),
             Out::Theirs => Err(Error::Conflict("this key is on another roll account: a key signs in one person, so make another (ssh-keygen -t ed25519)".into())),
             Out::Full => Err(Error::BadRequest(format!("an account keeps at most {PER_PERSON} SSH keys: remove one first"), None)),
             Out::Used => Err(Error::BadRequest("this key's challenge was already used: ask for another and sign its nonce".into(), Some("no_challenge"))),
         }
+    }
+
+    /// `from`'s unverified key (named `name` there) moved to whoever proved it: in their security
+    /// log, and the mail that tells them (none when they have no address to send it to). Its
+    /// name and fingerprint only, never the key, and never who proved it.
+    fn ssh_key_moved(&self, from: &str, name: &str, fingerprint: &str) -> Option<crate::Mail> {
+        self.record(crate::audit::AccountEvent {
+            actor: "roll".into(),
+            action: "ssh_key.removed".into(),
+            method: "-".into(),
+            target: Some(from.to_string()),
+            ok: true,
+            status: 200,
+            ip: None,
+            user_agent: None,
+            detail: serde_json::json!({ "name": name, "fingerprint": fingerprint, "why": "another account proved it holds the key's private half" }),
+        });
+        let u = self.user(from).ok().filter(|u| !u.disabled && !u.email.is_empty())?;
+        let text = format!(
+            "The SSH key \"{name}\" ({fingerprint}) was on your roll account without proof that you hold its private half (it was added before roll asked for one).\n\nAnother roll account has now signed for it with that private half, so the key is theirs: it no longer signs you in to roll apps' SSH.\n\nIf this key is yours, someone else has its private half: stop using it, make a new one (ssh-keygen -t ed25519) and add it on your account page.\n"
+        );
+        Some(crate::Mail { to: u.email, subject: "An SSH key left your roll account".into(), text, html: None })
     }
 
     pub fn ssh_key_remove(&self, user: &str, id: &str) -> Result<()> {
@@ -227,16 +262,28 @@ impl Accounts {
         }
     }
 
-    /// The person whose key has `fingerprint`, if they can sign in now; `used`: it's being used
-    /// (noted at most every five minutes).
+    /// Unverified keys stop signing in at `ms` instead of [`UNVERIFIED_UNTIL_MS`] (tests).
+    pub fn set_ssh_unverified_until(&self, ms: i64) {
+        self.ssh_unverified_until.store(ms, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The person whose key has `fingerprint`, if they can sign in now (and the key is verified,
+    /// or it's before [`UNVERIFIED_UNTIL_MS`]); `used`: it's being used (noted at most every five
+    /// minutes).
     pub fn ssh_key_person(&self, fingerprint: &str, used: bool) -> Result<Option<String>> {
-        let Some((user, last)) = self.db.read(|c| c.query_row("SELECT user_id, last_used_at FROM ssh_keys WHERE fingerprint = ?", [fingerprint], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?))).optional())? else {
+        let Some((user, last, verified)) = self.db.read(|c| {
+            c.query_row("SELECT user_id, last_used_at, verified FROM ssh_keys WHERE fingerprint = ?", [fingerprint], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?, r.get::<_, Option<bool>>(2)?.unwrap_or(false)))).optional()
+        })?
+        else {
             return Ok(None);
         };
+        let now = self.db.now_ms()?;
+        if !verified && now >= self.ssh_unverified_until.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(None);
+        }
         if self.person(&user)?.is_none() {
             return Ok(None);
         }
-        let now = self.db.now_ms()?;
         if used && last.is_none_or(|t| now - t >= 5 * 60_000) {
             self.db.write(|c| c.execute("UPDATE ssh_keys SET last_used_at = ? WHERE fingerprint = ?", params![now, fingerprint]))?;
         }

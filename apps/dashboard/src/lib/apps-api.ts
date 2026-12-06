@@ -1421,6 +1421,8 @@ export interface VariablesMove {
   moved?: string[];
   /** Links' keys written as roll secrets' own links in the folder (docs/apps/links-in-secrets.md). */
   links?: string[];
+  /** Why roll secrets refused the links' keys: they stay roll apps', and the variables moved without them. */
+  links_refused?: string;
   kept?: { name: string; why: string }[];
   seq?: number;
   request?: string;

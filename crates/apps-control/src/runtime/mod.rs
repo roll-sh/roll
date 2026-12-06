@@ -424,6 +424,9 @@ pub trait Runtime: Send + Sync {
     fn egress_refused(&self, _network: &str, _hosts: &[String]) -> Vec<egress::Refused> {
         Vec::new()
     }
+    /// Closed networks' egress proxies (and their relays) that `used` doesn't name, unasked for
+    /// a while: a list that changed, a service gone.
+    async fn reap_egress(&self, _used: &egress::InUse) {}
     /// A project environment's network nothing uses any more (its last service there went):
     /// best effort, left if anything is still attached.
     async fn remove_network(&self, _name: &str) {}

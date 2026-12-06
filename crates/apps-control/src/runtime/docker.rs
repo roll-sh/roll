@@ -510,7 +510,7 @@ impl Docker {
             }
         }
         let hosts = [super::egress::ANY_PUBLIC.to_string()];
-        let digest = proxies.serve(key, &hosts)?;
+        let digest = proxies.serve(key, &hosts, false)?;
         let relay = super::egress::relay_name(key, &digest);
         let args = super::links::relay_args_as(&relay, network, &super::egress::alias(&digest), super::egress::PORT, &proxies.socket_dir(&digest), "egress");
         run_relay(&relay, &args).await.map_err(|e| e.context("the build proxy's relay"))?;
@@ -1498,6 +1498,9 @@ impl Runtime for Docker {
                 let _ = docker(&["rm", "-f", r]).await;
             }
             let _ = docker(&["network", "rm", name]).await;
+            if let Some(p) = &self.egress {
+                p.drop_network(name);
+            }
         }
     }
 
@@ -1730,7 +1733,7 @@ impl Runtime for Docker {
 
     async fn egress_proxy(&self, network: &str, _service: &str, hosts: &[String]) -> anyhow::Result<String> {
         let Some(proxies) = &self.egress else { bail!("egress proxies need the Docker daemon on this host") };
-        let digest = proxies.serve(network, hosts)?;
+        let digest = proxies.serve(network, hosts, true)?;
         let name = super::egress::relay_name(network, &digest);
         let args = super::links::relay_args_as(&name, network, &super::egress::alias(&digest), super::egress::PORT, &proxies.socket_dir(&digest), "egress");
         run_relay(&name, &args).await.map_err(|e| e.context("the egress proxy's relay"))?;
@@ -1837,6 +1840,13 @@ impl Runtime for Docker {
 
     fn egress_refused(&self, network: &str, hosts: &[String]) -> Vec<super::egress::Refused> {
         self.egress.as_ref().map(|p| p.refused(network, hosts)).unwrap_or_default()
+    }
+
+    async fn reap_egress(&self, used: &super::egress::InUse) {
+        let Some(p) = &self.egress else { return };
+        for (network, digest) in p.reap(used) {
+            let _ = docker(&["rm", "-f", &super::egress::relay_name(&network, &digest)]).await;
+        }
     }
 
     fn reach(&self, url: &str) -> String {
