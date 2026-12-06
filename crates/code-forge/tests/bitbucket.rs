@@ -361,7 +361,7 @@ async fn pull_requests_are_opened_once_declined_and_commented_on() {
     m.on("POST", "/repositories/acme/widgets/pullrequests/9/comments/21/resolve", 200, json!({}));
     c.resolve_thread(&repo(), 9, "21", true).await.unwrap();
     m.on("POST", "/repositories/acme/widgets/pullrequests/9/approve", 200, json!({}));
-    assert!(!c.set_verdict(&repo(), 9, FULL, Verdict::Approve, &B::new().roll("ok")).await.unwrap());
+    assert!(!c.set_verdict(&repo(), 9, FULL, Verdict::Approve, &B::new().roll("ok"), &[]).await.unwrap().kept_body);
     let seen = m.take();
     assert_eq!(seen[0].body, json!({ "content": { "raw": B::new().roll("gone?").render(code_forge::HostKind::Bitbucket) }, "inline": { "path": "src/app.rs", "from": 4 } }));
     assert_eq!(seen[1].body, json!({ "content": { "raw": B::new().roll("yes").render(code_forge::HostKind::Bitbucket) }, "parent": { "id": 21 } }));
