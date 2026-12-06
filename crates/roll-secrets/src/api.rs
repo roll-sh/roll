@@ -236,7 +236,7 @@ pub fn status_of(e: &Error) -> (StatusCode, Option<&'static str>) {
         Error::Unavailable(_) => (StatusCode::SERVICE_UNAVAILABLE, Some("no_key")),
         Error::KeyDenied(_) => (StatusCode::LOCKED, Some("kms_denied")),
         Error::Frozen(_) => (StatusCode::LOCKED, Some("frozen")),
-        Error::Link(_) => (StatusCode::BAD_GATEWAY, Some("link")),
+        Error::Link(_) | Error::Throttled(..) => (StatusCode::BAD_GATEWAY, Some("link")),
         Error::Db(_) | Error::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, None),
     }
 }

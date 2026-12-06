@@ -518,6 +518,7 @@ impl Hooks {
             }
             let mut resp = req.body(body).send().await.map_err(|e| Error::Link(format!("{host}: {}", e.without_url())))?;
             let status = resp.status();
+            let wait = asked_to_wait(&resp);
             let mut read = 0;
             while read < ANSWER_MAX {
                 match resp.chunk().await {
@@ -526,7 +527,7 @@ impl Hooks {
                 }
             }
             if !status.is_success() {
-                return Err(Error::Link(format!("{host} answered {status}")));
+                return Err(refused(&host, status, wait));
             }
             Ok(())
         })
@@ -565,6 +566,7 @@ impl Hooks {
                 // Without the URL: it may carry a token of the receiver's.
                 .map_err(|e| Error::Link(format!("{host}: {}", e.without_url())))?;
             let status = resp.status();
+            let wait = asked_to_wait(&resp);
             if let (Some(limit), true) = (keep, status.is_success()) {
                 // The answer may hold a value: zeroed when dropped, never in an error.
                 let mut out = zeroize::Zeroizing::new(Vec::new());
@@ -584,10 +586,30 @@ impl Hooks {
                 }
             }
             if !status.is_success() {
-                return Err(Error::Link(format!("{host} answered {status}")));
+                return Err(refused(&host, status, wait));
             }
             Ok(Default::default())
         })
+    }
+}
+
+/// How long a 429 or 503 asked the sender to wait (`Retry-After`), bounded by
+/// [`roll_secrets::sinks::retry_after`]: never what the peer says past the longest backoff.
+fn asked_to_wait(resp: &reqwest::Response) -> Option<i64> {
+    if !matches!(resp.status().as_u16(), 429 | 503) {
+        return None;
+    }
+    let v = resp.headers().get(reqwest::header::RETRY_AFTER)?.to_str().ok()?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_millis();
+    roll_secrets::sinks::retry_after(v, i64::try_from(now).ok()?)
+}
+
+/// A refusal from `host`: how long it asked to wait, when it did.
+fn refused(host: &str, status: reqwest::StatusCode, wait: Option<i64>) -> Error {
+    let m = format!("{host} answered {status}");
+    match wait {
+        Some(ms) => Error::Throttled(m, ms),
+        None => Error::Link(m),
     }
 }
 

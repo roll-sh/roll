@@ -53,6 +53,10 @@ const RETRY_MS: [i64; 2] = [60_000, 5 * 60_000];
 const PER_PASS: i64 = 20;
 /// Subscriptions a pass takes, the longest waiting first.
 const TAKE: i64 = 200;
+/// A subscription is due when its project's newest event is past its cursor (`event_seq`), not
+/// at every read. Past the cursor by rows without one, it's taken at most this often anyway: an
+/// event an older node wrote during an upgrade, which doesn't move `event_seq`, still goes out.
+const BACKSTOP_MS: i64 = 15 * 60_000;
 /// Messages a pass sends, and how long one subscription's sends may take in it: the rest go on
 /// the next pass, so no subscription holds a pass.
 const SENDS_PER_PASS: usize = 200;
@@ -313,8 +317,9 @@ impl Secrets {
             c.query(
                 "SELECT n.id, n.project_id, n.user_id, n.kinds, n.environment, n.channel, n.install, n.target, n.cursor, n.tries FROM notifications n
                  WHERE n.state = 'active' AND n.due_at <= ? AND n.running_until <= ? AND n.retry_at <= ?
-                 AND EXISTS (SELECT 1 FROM audit_heads h WHERE h.project_id = n.project_id AND h.seq > n.cursor) ORDER BY n.due_at LIMIT ?",
-                params![now, now, now, TAKE],
+                 AND EXISTS (SELECT 1 FROM audit_heads h WHERE h.project_id = n.project_id AND (COALESCE(h.event_seq, h.seq) > n.cursor OR (h.seq > n.cursor AND n.due_at <= ?)))
+                 ORDER BY n.due_at LIMIT ?",
+                params![now, now, now, now - BACKSTOP_MS, TAKE],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?)),
             )
         })?;

@@ -82,7 +82,7 @@ pub(crate) fn backfill_key_rows(c: &Conn<'_>) -> code_sql::Result<()> {
 /// ([`append`] won't start another, `verify` reports it).
 pub(crate) fn start_head(c: &Conn<'_>, mac: &Keyring, project: &str, now: i64) -> Result<()> {
     let tag = mac.audit_mac(&head_msg(project, 0, "", 1));
-    c.execute("INSERT INTO audit_heads (project_id, seq, hash, at, digest_seq, digest_at, start_seq, mac) VALUES (?, 0, '', ?, 0, 0, 1, ?) ON CONFLICT (project_id) DO NOTHING", params![project, now, tag])?;
+    c.execute("INSERT INTO audit_heads (project_id, seq, hash, at, digest_seq, digest_at, start_seq, mac, event_seq) VALUES (?, 0, '', ?, 0, 0, 1, ?, 0) ON CONFLICT (project_id) DO NOTHING", params![project, now, tag])?;
     Ok(())
 }
 
@@ -238,7 +238,7 @@ fn append(c: &Conn<'_>, mac: &Keyring, project: &str, entries: &[New], start: Op
                 return Err(Error::Internal(format!("{project}'s audit log has no head but has history: it was deleted outside roll, and roll won't start a new log over it")));
             }
             let tag = mac.audit_mac(&head_msg(project, 0, "", 1));
-            c.execute("INSERT OR IGNORE INTO audit_heads (project_id, seq, hash, at, digest_seq, digest_at, start_seq, mac) VALUES (?, 0, '', ?, 0, 0, 1, ?)", params![project, at, tag])?;
+            c.execute("INSERT OR IGNORE INTO audit_heads (project_id, seq, hash, at, digest_seq, digest_at, start_seq, mac, event_seq) VALUES (?, 0, '', ?, 0, 0, 1, ?, 0)", params![project, at, tag])?;
             take(c)?.ok_or_else(|| Error::Internal("the audit chain's head vanished".into()))?
         }
     };
@@ -272,6 +272,9 @@ fn append(c: &Conn<'_>, mac: &Keyring, project: &str, entries: &[New], start: Op
         v.as_deref().map_or(Null, Text)
     }
     let tag = intact.then(|| mac.audit_mac(&head_msg(project, last, &hash, start)));
+    // The newest row that carries an event (`event_seq`): what a subscription waits on
+    // (notifications.rs), so reads alone don't make every one due.
+    let event_seq = linked.iter().rev().find(|l| l.4.is_some()).and_then(|l| l.0.seq);
     let rows = linked
         .iter()
         .map(|(e, hash, keys, approval, kind, data, personal_of)| {
@@ -283,7 +286,7 @@ fn append(c: &Conn<'_>, mac: &Keyring, project: &str, entries: &[New], start: Op
     c.execute_pipeline(&[
         ("INSERT INTO audit (project_id, seq, hash, at, actor, action, env, path, keys, summary, ip, approval, digest, event, event_data, personal_of, as_operator) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", rows),
         ("INSERT INTO audit_key_rows (project_id, key, row_seq) VALUES (?, ?, ?) ON CONFLICT (project_id, key, row_seq) DO NOTHING", keyed),
-        ("UPDATE audit_heads SET hash = ?, start_seq = ?, mac = ? WHERE project_id = ?", vec![vec![Text(&hash), Int(start), opt(&tag), Text(project)]]),
+        ("UPDATE audit_heads SET hash = ?, start_seq = ?, mac = ?, event_seq = COALESCE(?, event_seq) WHERE project_id = ?", vec![vec![Text(&hash), Int(start), opt(&tag), event_seq.map_or(Null, Int), Text(project)]]),
     ])?;
     Ok(last)
 }
