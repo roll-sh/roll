@@ -671,7 +671,7 @@ impl Backend for DockerBackend {
             }
         }
         if let Some(why) = short {
-            tracing::warn!(container = %name, why, "roll CI: a check's log stops short of its output");
+            tracing::warn!(container = %name, why = %why, "roll CI: a check's log stops short of its output");
             tail.lock().short(&why);
         }
         if let Err(e) = self.engine.remove(&id).await {

@@ -754,8 +754,8 @@ impl Code {
                 None => std::future::pending().await,
             }
         };
-        let run = runner.run(job.repo, job.change, tree, &k, &log);
-        tokio::pin!(run);
+        // Boxed so that dropping it drops the runner's future there and then.
+        let mut run = Box::pin(runner.run(job.repo, job.change, tree, &k, &log));
         let got = tokio::select! {
             r = &mut run => Ok(r),
             by = stopped => Err(by),
