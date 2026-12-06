@@ -2710,6 +2710,11 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/code/owners/{owner}/starred", "code", R, Tgt::Product),
     row("PUT", "/v1/code/owners/{owner}/follow", "code", W, Tgt::Product),
     row("DELETE", "/v1/code/owners/{owner}/follow", "code", W, Tgt::Product),
+    // An owner's public bots and what they did (docs/code/bots.md §8.4): roll code shows each
+    // caller only the bots and the repos' sessions they may see.
+    row("GET", "/v1/code/owners/{owner}/bots", "code", R, Tgt::Product),
+    row("GET", "/v1/code/owners/{owner}/bots/{handle}", "code", R, Tgt::Product),
+    row("GET", "/v1/code/owners/{owner}/bots/{handle}/activity", "code", R, Tgt::Product),
     row("*", "/v1/code/review-apps/{id}", "code", ADMIN, Tgt::Product),
     row("*", "/v1/code/review-apps/{id}/", "code", ADMIN, Tgt::Product),
     row("GET", "/v1/code/github", "code", R, Tgt::Product),
@@ -2748,6 +2753,16 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/code/agents/{owner}/linear", "agents", R, one(&["owner"], "owner")),
     row("*", "/v1/code/agents/{owner}/linear/", "agents", ADMIN, one(&["owner"], "owner")),
     row("PUT", "/v1/code/agents/{owner}/settings", "agents", ADMIN, one(&["owner"], "owner")),
+    // roll bots (docs/code/bots.md §9.4): reading them is read; making, changing and deleting one
+    // and choosing what it may reach are its owner's admins' (they decide what it can do).
+    row("GET", "/v1/code/agents/{owner}/bots", "agents", R, one(&["owner"], "owner")),
+    row("POST", "/v1/code/agents/{owner}/bots", "agents", ADMIN, one(&["owner"], "owner")),
+    row("*", "/v1/code/agents/{owner}/bots/{handle}", "agents", ADMIN, one(&["owner"], "owner")),
+    row("GET", "/v1/code/agents/{owner}/bots/{handle}", "agents", R, one(&["owner"], "owner")),
+    row("*", "/v1/code/agents/{owner}/bots/{handle}/access", "agents", ADMIN, one(&["owner"], "owner")),
+    row("GET", "/v1/code/agents/{owner}/bots/{handle}/access", "agents", R, one(&["owner"], "owner")),
+    row("GET", "/v1/code/agents/{owner}/bots/{handle}/sessions", "agents", R, one(&["owner"], "owner")),
+    row("GET", "/v1/code/agents/{owner}/bots/{handle}/sessions/{id}", "agents", R, one(&["owner"], "owner")),
     row("*", "/v1/code/agents/{owner}/automations/{id}/secrets/{name}", "agents", ADMIN, one(&["owner"], "owner")),
     row("POST", "/v1/code/agents/{owner}/automations/{id}/webhook/secret", "agents", REVEAL, one(&["owner"], "owner")),
     // roll packages (docs/packages/http-api.md, "Access catalogue"): a package by its full name,

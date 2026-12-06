@@ -361,6 +361,33 @@ thing but not do it, 404 one who can't see it (docs/code/http-api.md).
 | `POST /v1/code/agents/{owner}/lookup/{source}/{kind}` | 200 the new row (a Linear label, a team's or the workspace's; the owner's cached pages of the source dropped), 400 no name, 401, 403, 404, 422 not connected or a kind roll can't make | `linear.rs::pickers_look_up_linear_through_the_owners_connection`, `routes.rs::linear_routes_follow_the_auth_matrix`, `github.rs::pickers_look_up_github_through_the_owners_repos`, `routes.rs::github_lookups_follow_the_auth_matrix`, `apps/dashboard/src/components/agents/ui/picker.test.tsx`, `chatops.rs::pickers_look_up_slack_through_the_workspaces_token`, `routes.rs::chatops_routes_follow_the_auth_matrix` |
 | `POST /v1/code/linear/webhook` / `POST /v1/code/linear/webhook/{hook}` | no token; 200 `{recorded, duplicates, ignored}` (Linear's ids as keys: once each), 401 bad, missing or stale signature (the status says `failing`), 404 no hook or no app secret, 200 ignored for a workspace no owner has | `linear.rs::an_api_key_connects_and_its_webhook_is_verified`, `linear.rs::agent_sessions_and_replies_go_into_the_inbox_once`, `routes.rs::linear_routes_follow_the_auth_matrix` |
 
+### Bots (`bots/api.rs`, `bots/comments.rs`, docs/code/bots.md)
+
+| Route | Statuses | Tests |
+| --- | --- | --- |
+| `GET /v1/code/agents/{owner}/bots` | 200 (the owner's members and bots), 401, 404 | `routes.rs::bot_routes_follow_the_auth_matrix`, `mcp.rs::bot_tools_map_onto_their_routes` |
+| `POST /v1/code/agents/{owner}/bots` | 201, 400 (`bad_handle`, `no_home`, `no_model`), 401, 403 (a member who doesn't manage, a bot), 403 `beyond_your_rights`, 404, 409 `handle_taken` | `routes.rs::bot_routes_follow_the_auth_matrix`, `bots.rs::an_agent_token_needs_a_bot`, `bots.rs::a_bots_rights_are_the_least_of_its_own_and_its_askers` |
+| `GET /v1/code/agents/{owner}/bots/{handle}` | 200 (busy and display from its sessions' turns), 401, 404 | `routes.rs::bot_routes_follow_the_auth_matrix`, `bots.rs::a_writers_mention_acks_in_its_own_request`, `bots.rs::a_bots_rights_are_the_least_of_its_own_and_its_askers` |
+| `PATCH /v1/code/agents/{owner}/bots/{handle}` | 200 (a renamed bot's tokens follow it), 400, 401, 403, 404, 409 `handle_taken` | `routes.rs::bot_routes_follow_the_auth_matrix`, `bots.rs::an_agent_token_needs_a_bot`, `bots.rs::a_bots_rights_are_the_least_of_its_own_and_its_askers` |
+| `DELETE /v1/code/agents/{owner}/bots/{handle}` | 204 (its tokens go; its sessions stop), 401, 403, 404 | `routes.rs::bot_routes_follow_the_auth_matrix`, `bots.rs::an_agent_token_needs_a_bot` |
+| `GET /v1/code/agents/{owner}/bots/{handle}/access` | 200, 401, 404 | `routes.rs::bot_routes_follow_the_auth_matrix` |
+| `PUT /v1/code/agents/{owner}/bots/{handle}/access` | 200, 400, 401, 403, 403 `beyond_your_rights`, 404 | `routes.rs::bot_routes_follow_the_auth_matrix`, `bots.rs::a_bots_rights_are_the_least_of_its_own_and_its_askers` |
+| `GET /v1/code/agents/{owner}/bots/{handle}/sessions` | 200 (sessions in repos the caller reads), 401, 404 | `routes.rs::bot_routes_follow_the_auth_matrix` |
+| `GET /v1/code/agents/{owner}/bots/{handle}/sessions/{id}` | 200 (its turns), 404 | `bots.rs::a_bots_rights_are_the_least_of_its_own_and_its_askers`, `mcp.rs::bot_tools_map_onto_their_routes`, `routes.rs::bot_routes_follow_the_auth_matrix` |
+| `GET /v1/code/changes/{id}/comments` | 200 (the tracking comment after the comment that summoned it), 401, 404 | `bots.rs::a_writers_mention_acks_in_its_own_request`, `bots.rs::a_readers_mention_starts_nothing`, `routes.rs::bot_routes_follow_the_auth_matrix` |
+| `POST /v1/code/changes/{id}/comments` | 201 (`acks` set in the same write), 200 (the same `key`), 400, 401, 403 (not a person or a bot), 404, 413 | `bots.rs::a_writers_mention_acks_in_its_own_request`, `bots.rs::a_readers_mention_starts_nothing`, `routes.rs::bot_routes_follow_the_auth_matrix`, `webhooks.rs::every_event_is_the_same_on_the_stream_and_in_webhooks` |
+| `PATCH /v1/code/changes/{id}/comments/{cid}` | 200, 400, 401, 403 (not its author), 404 | `bots.rs::a_writers_mention_acks_in_its_own_request`, `routes.rs::bot_routes_follow_the_auth_matrix` |
+| `DELETE /v1/code/changes/{id}/comments/{cid}` | 204 (its author or the repo's admins), 401, 403, 404 | `routes.rs::bot_routes_follow_the_auth_matrix` |
+| `GET /v1/code/work/{id}/comments` | 200, 401, 404 | `webhooks.rs::a_comments_life_reaches_webhooks`, `routes.rs::bot_routes_follow_the_auth_matrix` |
+| `POST /v1/code/work/{id}/comments` | as on a change | `bots.rs::a_writers_mention_acks_in_its_own_request`, `bots.rs::a_readers_mention_starts_nothing`, `webhooks.rs::a_comments_life_reaches_webhooks`, `routes.rs::bot_routes_follow_the_auth_matrix` |
+| `PATCH /v1/code/work/{id}/comments/{cid}` | as on a change | `webhooks.rs::a_comments_life_reaches_webhooks`, `routes.rs::bot_routes_follow_the_auth_matrix` |
+| `DELETE /v1/code/work/{id}/comments/{cid}` | as on a change | `webhooks.rs::a_comments_life_reaches_webhooks`, `routes.rs::bot_routes_follow_the_auth_matrix` |
+| `GET /v1/code/changes/{id}/bot-sessions` | 200 (whole sessions: turns, the tracking comment; acks name them), 401, 404 | `bots.rs::a_writers_mention_acks_in_its_own_request`, `bots.rs::a_readers_mention_starts_nothing`, `routes.rs::bot_routes_follow_the_auth_matrix` |
+| `GET /v1/code/work/{id}/bot-sessions` | 200, 401, 404 | `mcp.rs::bot_tools_map_onto_their_routes`, `routes.rs::bot_routes_follow_the_auth_matrix` |
+| `GET /v1/code/owners/{owner}/bots` | 200 (public bots; members' ones to members) | `routes.rs::bot_routes_follow_the_auth_matrix` |
+| `GET /v1/code/owners/{owner}/bots/{handle}` | 200 (stats only in repos the caller reads; no machine name), 404 | `routes.rs::bot_routes_follow_the_auth_matrix`, `bots.rs::a_writers_mention_acks_in_its_own_request` |
+| `GET /v1/code/owners/{owner}/bots/{handle}/activity` | 200 (sessions in repos the caller reads, with a `kind`), 404 | `routes.rs::bot_routes_follow_the_auth_matrix`, `bots.rs::a_writers_mention_acks_in_its_own_request` |
+
 ### Behaviours across routes
 
 | Behaviour | Tests |
@@ -445,6 +472,7 @@ envelope `{event, delivery, webhook, repo{id, full_name, default_branch, visibil
 | `review` | exact `Review` keys (no `threads`); repeated once the `ai` record is attached | `webhooks.rs::every_event_is_the_same_on_the_stream_and_in_webhooks`, `webhooks.rs::webhooks_deliver_signed_events` |
 | `thread` | exact `Thread` keys, linked to its review | `webhooks.rs::every_event_is_the_same_on_the_stream_and_in_webhooks` |
 | `push` | created, refused (`accepted: false`, `reason`) and deleted refs | `webhooks.rs::every_event_is_the_same_on_the_stream_and_in_webhooks`, `webhooks.rs::pushes_are_webhook_events` |
+| `comment` | exact `{action, comment, subject}` and `Comment` keys; created (with acks, and each summoned bot's tracking comment), edited, deleted | `webhooks.rs::every_event_is_the_same_on_the_stream_and_in_webhooks`, `webhooks.rs::a_comments_life_reaches_webhooks` |
 | `ping` (webhooks only) | signed, on creation and on request | `webhooks.rs::webhooks_deliver_signed_events` |
 | per-repo isolation, private feeds | | `webhooks.rs::every_event_is_the_same_on_the_stream_and_in_webhooks`, `routes.rs::every_repo_route_follows_the_auth_matrix` |
 | stream limits: per token, per anonymous address, forwarded address when trusted, open daemons by address, server total, slot freed on close, refused requests take none, MCP event-stream answers share the slots | 429 with `Retry-After` and a JSON error | `streams.rs` (all) |
@@ -531,6 +559,10 @@ envelope `{event, delivery, webhook, repo{id, full_name, default_branch, visibil
 | `list_agent_sandboxes` | same JSON as `GET …/sandboxes` | `mcp.rs::automation_tools_map_onto_their_routes` |
 | `stop_agent_sandbox` | an unknown sandbox answers as the route does | `mcp.rs::automation_tools_map_onto_their_routes` |
 | `get_agent_sandbox_usage` | same JSON as `GET …/sandboxes/usage` | `mcp.rs::automation_tools_map_onto_their_routes` |
+| `comment_change` | a bot's comment, the same `key` the same comment; auth like the route | `mcp.rs::bot_tools_map_onto_their_routes`, `mcp.rs::every_tool_is_authorized_like_its_route` |
+| `comment_work` | by `owner/repo#N`; a person's mention acks; auth like the route | `mcp.rs::bot_tools_map_onto_their_routes`, `mcp.rs::every_tool_is_authorized_like_its_route` |
+| `list_bots` | the owner's bots as `items`; another owner's: not found | `mcp.rs::bot_tools_map_onto_their_routes` |
+| `bot_session` | a session's turns; another owner's bot: not found | `mcp.rs::bot_tools_map_onto_their_routes` |
 
 ### Protocol
 
@@ -638,6 +670,11 @@ errors included), 2 a conflict to rebase, 3 `work claim` with nothing to claim.
 | `roll code learnings list` | empty, path scope | `roll-cli/tests/code.rs::ai_reviewer_commands`, `roll-cli/tests/code.rs::reviewer_webhook_and_thread_edges` |
 | `roll code learnings add` | `--path`, repo-wide | `roll-cli/tests/code.rs::ai_reviewer_commands`, `roll-cli/tests/code.rs::reviewer_webhook_and_thread_edges` |
 | `roll code learnings rm` | forgets; unknown exit 1 | `roll-cli/tests/code.rs::ai_reviewer_commands`, `roll-cli/tests/code.rs::reviewer_webhook_and_thread_edges` |
+| `roll code bot list` | text, `--json`, none yet | `roll-cli/tests/code.rs::bots_are_made_changed_and_deleted` |
+| `roll code bot create` | instructions from stdin, `--repo` (write) access, a bad handle exit 1 | `roll-cli/tests/code.rs::bots_are_made_changed_and_deleted` |
+| `roll code bot show` | the bot and its access, `--json`; a renamed bot's old name exit 1 | `roll-cli/tests/code.rs::bots_are_made_changed_and_deleted` |
+| `roll code bot edit` | `--handle` rename, `--members-only`, `--repo owner/repo:read` replaces access; nothing to change exit 1 | `roll-cli/tests/code.rs::bots_are_made_changed_and_deleted` |
+| `roll code bot delete` | gone from the list | `roll-cli/tests/code.rs::bots_are_made_changed_and_deleted` |
 | `roll code webhooks list` | text, `--json`, none | `roll-cli/tests/code.rs::webhooks_statuses_blame_jobs_and_tokens`, `roll-cli/tests/code.rs::reviewer_webhook_and_thread_edges` |
 | `roll code webhooks create` | generated secret once, `--event`, own `--secret` (not echoed), `--inactive`; bad input exit 1 | `roll-cli/tests/code.rs::webhooks_statuses_blame_jobs_and_tokens`, `roll-cli/tests/code.rs::reviewer_webhook_and_thread_edges` |
 | `roll code webhooks update` | `--pause`, `--resume`, `--event`, `--url`, `--secret`; nothing to change exit 1 | `roll-cli/tests/code.rs::webhooks_statuses_blame_jobs_and_tokens`, `roll-cli/tests/code.rs::reviewer_webhook_and_thread_edges` |

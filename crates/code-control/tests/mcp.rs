@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 const MCP: &str = "/v1/code/mcp";
 
 /// The tools docs/code/mcp.md lists.
-const TOOLS: [&str; 75] = [
+const TOOLS: [&str; 79] = [
     "list_repos", "search", "fetch", "search_code", "read_file", "list_tree", "log", "blame", "get_changeset", "compare", "create_change", "revise_change", "land", "get_change",
     "list_changes", "claim_work", "heartbeat_work", "release_work", "complete_work", "list_work", "create_work", "comment", "review", "queue_status",
     "request_ai_review", "list_agent_machines", "list_agent_threads", "create_agent_thread", "send_agent_message", "respond_agent_request",
@@ -25,16 +25,19 @@ const TOOLS: [&str; 75] = [
     "stop_preview", "retry_agent_automation_run", "enable_agent_automation", "disable_agent_automation", "delete_agent_automation", "get_agent_automation_catalog",
     "test_agent_automation",
     "list_agent_sandboxes", "stop_agent_sandbox", "get_agent_sandbox_usage",
+    "comment_change", "comment_work", "list_bots", "bot_session",
 ];
 /// The agents tools (not repo-scoped: `agent_tools_drive_a_machine_like_their_routes`,
-/// `agent_tools_work_in_roll_code_like_their_routes` and `automation_tools_map_onto_their_routes`).
-const AGENT_TOOLS: usize = 25;
+/// `agent_tools_work_in_roll_code_like_their_routes`, `automation_tools_map_onto_their_routes` and
+/// `bot_tools_map_onto_their_routes`).
+const AGENT_TOOLS: usize = 27;
 /// The ones that only read (`readOnlyHint`).
-const READ_ONLY: [&str; 32] = [
+const READ_ONLY: [&str; 34] = [
     "list_repos", "search", "fetch", "search_code", "read_file", "list_tree", "log", "blame", "get_changeset", "compare", "get_change", "list_changes", "list_work", "queue_status", "list_refs",
     "get_commit_statuses", "get_work", "get_ai_review_pricing", "get_review_usage", "list_ai_reviews", "get_reviewer", "get_review_rules",
     "list_review_learnings", "get_repo_audit", "get_agent_automation_catalog", "list_agent_sandboxes", "get_agent_sandbox_usage",
     "list_agent_machines", "list_agent_threads", "list_agent_automations", "list_agent_automation_runs", "get_agent_automation_run",
+    "list_bots", "bot_session",
 ];
 
 struct Client<'a> {
@@ -1172,6 +1175,8 @@ async fn every_tool_is_authorized_like_its_route() {
                 ("apply_suggestion", json!({ "thread": th }), post(format!("/v1/code/threads/{th}/apply"), json!({})), false),
                 ("request_review", json!({ "change": ch, "reviewer": "agent:bot" }), post(format!("/v1/code/changes/{ch}/review-requests"), json!({ "reviewer": "agent:bot" })), false),
                 ("get_work", json!({ "work": wi }), get(format!("/v1/code/work/{wi}")), true),
+                ("comment_change", json!({ "change": ch, "body": "c" }), post(format!("/v1/code/changes/{ch}/comments"), json!({ "body": "c" })), false),
+                ("comment_work", json!({ "work": wi, "body": "c" }), post(format!("/v1/code/work/{wi}/comments"), json!({ "body": "c" })), false),
                 ("update_work", json!({ "work": wi, "title": "x" }), ("PATCH", format!("/v1/code/work/{wi}"), Some(json!({ "title": "x" }))), false),
             ];
             let mut seen = std::collections::HashSet::new();
@@ -1183,7 +1188,7 @@ async fn every_tool_is_authorized_like_its_route() {
                 assert_eq!(res["isError"], !status.is_success(), "{ctx}");
                 // What the routes allow: reads of public repos, and on a public repo another
                 // owner may comment (not approve, not write). Private repos don't exist.
-                let comments = tool == "comment" || (tool == "review" && args["verdict"] == "comment");
+                let comments = matches!(tool, "comment" | "comment_change" | "comment_work") || (tool == "review" && args["verdict"] == "comment");
                 let expected = match (*vis, reads, who) {
                     ("private", ..) => StatusCode::NOT_FOUND,
                     (_, true, _) => StatusCode::OK,
@@ -1228,6 +1233,50 @@ async fn every_tool_is_authorized_like_its_route() {
         assert_eq!(c.tool("read_file", json!({ "repo": "acme/priv", "path": "a.txt" })).await["content"], "a\n", "{who}");
         assert_eq!(c.tool("create_work", json!({ "repo": "acme/priv", "title": format!("by {who}") })).await["title"], format!("by {who}"));
     }
+}
+
+/// The bot tools (docs/code/bots.md §9.3) map onto their routes: a bot comments on a change and
+/// an issue through comment_change and comment_work (a mention in it acks as the route's does),
+/// lists its owner's bots and reads a session; another owner's token reads none of them.
+#[tokio::test]
+async fn bot_tools_map_onto_their_routes() {
+    let a = app(Some("root"));
+    let root = Some("root");
+    a.req("POST", "/v1/code/owners", Some(json!({ "name": "acme", "kind": "org" })), root).await;
+    a.req("POST", "/v1/code/repos", Some(json!({ "owner": "acme", "name": "api" })), root).await;
+    a.req("POST", "/v1/code/repos/acme/api/land", Some(json!({ "message": "m", "files": { "a.txt": { "content": "a\n" } } })), root).await;
+    let (_, ch) = a.req("POST", "/v1/code/repos/acme/api/changes", Some(json!({ "title": "t", "message": "t", "files": { "a.txt": { "content": "b\n" } } })), root).await;
+    let (_, wi) = a.req("POST", "/v1/code/repos/acme/api/work", Some(json!({ "title": "w" })), root).await;
+    a.bot("acme", "bot", &["acme/api"], root).await;
+    let (_, t) = a.req("POST", "/v1/code/owners/acme/tokens", Some(json!({ "name": "agent:bot" })), root).await;
+    let mut c = Client::new(&a, t["token"].as_str());
+    c.initialize("2025-11-25").await;
+    let posted = c.tool("comment_change", json!({ "change": ch["id"], "body": "looking", "key": "k1" })).await;
+    assert_eq!((posted["author"]["kind"].as_str(), posted["author"]["handle"].as_str(), posted["body"].as_str()), (Some("bot"), Some("bot"), Some("looking")), "{posted}");
+    assert_eq!(c.tool("comment_change", json!({ "change": ch["id"], "body": "looking", "key": "k1" })).await["id"], posted["id"], "the same key, the same comment");
+    let on_work = c.tool("comment_work", json!({ "work": format!("acme/api#{}", wi["number"]), "body": "on it" })).await;
+    assert_eq!(on_work["subject"], json!({ "kind": "work", "id": wi["id"], "repo": "acme/api" }));
+    let bots = c.tool("list_bots", json!({ "owner": "acme" })).await;
+    assert_eq!(bots["items"].as_array().unwrap().iter().map(|b| b["handle"].clone()).collect::<Vec<_>>(), [json!("bot")], "{bots}");
+    // A person's mention of their own bot leaves a session to read.
+    a.code.create_user_owner("ada", "Ada").unwrap().unwrap();
+    let (_, mine) = a.req("POST", "/v1/code/repos", Some(json!({ "owner": "ada", "name": "app", "visibility": "private" })), root).await;
+    assert_eq!(mine["full_name"], "ada/app", "{mine}");
+    a.bot("ada", "rev", &["ada/app"], root).await;
+    let (_, at) = a.req("POST", "/v1/code/owners/ada/tokens", Some(json!({ "name": "laptop" })), root).await;
+    let (_, item) = a.req("POST", "/v1/code/repos/ada/app/work", Some(json!({ "title": "flaky" })), root).await;
+    let mut person = Client::new(&a, at["token"].as_str());
+    person.initialize("2025-11-25").await;
+    let asked = person.tool("comment_work", json!({ "work": item["id"], "body": "@rev please look" })).await;
+    assert_eq!(asked["acks"][0]["handle"], "rev", "{asked}");
+    let sessions = a.req("GET", &format!("/v1/code/work/{}/bot-sessions", item["id"].as_str().unwrap()), None, root).await.1;
+    let session = sessions[0]["id"].as_str().unwrap().to_string();
+    let read = person.tool("bot_session", json!({ "owner": "ada", "bot": "rev", "session": session })).await;
+    assert_eq!((read["turns"][0]["origin"].as_str(), read["turns"][0]["state"].as_str()), (Some("mention"), Some("queued")), "{read}");
+    // acme's bot isn't one of ada's: the routes' 404s.
+    let mut acme_bot = c;
+    assert!(acme_bot.tool_err("bot_session", json!({ "owner": "ada", "bot": "rev", "session": session })).await.starts_with("not found"));
+    assert!(acme_bot.tool_err("list_bots", json!({ "owner": "ada" })).await.starts_with("not found"));
 }
 
 /// Sessions live in control.db, so behind a load balancer without stickiness a session started
@@ -1309,6 +1358,9 @@ async fn agent_tools_drive_a_machine_like_their_routes() {
     let mut tokens = Vec::new();
     for (owner, name) in [("acme", "agent:bot"), ("eve", "t")] {
         a.req("POST", "/v1/code/owners", Some(json!({ "name": owner, "kind": "org" })), root).await;
+        if let Some(handle) = name.strip_prefix("agent:") {
+            a.bot(owner, handle, &[], root).await;
+        }
         let (_, t) = a.req("POST", &format!("/v1/code/owners/{owner}/tokens"), Some(json!({ "name": name })), root).await;
         tokens.push(t["token"].as_str().unwrap().to_string());
     }
@@ -1418,9 +1470,10 @@ async fn agent_tools_work_in_roll_code_like_their_routes() {
     let a = app(Some("root"));
     let root = Some("root");
     a.req("POST", "/v1/code/owners", Some(json!({ "name": "acme", "kind": "org" })), root).await;
+    a.req("POST", "/v1/code/repos", Some(json!({ "owner": "acme", "name": "api" })), root).await;
+    a.bot("acme", "bot", &["acme/api"], root).await;
     let (_, t) = a.req("POST", "/v1/code/owners/acme/tokens", Some(json!({ "name": "agent:bot" })), root).await;
     let token = t["token"].as_str().unwrap().to_string();
-    a.req("POST", "/v1/code/repos", Some(json!({ "owner": "acme", "name": "api" })), root).await;
     let (_, item) = a.req("POST", "/v1/code/repos/acme/api/work", Some(json!({ "title": "Fix it" })), root).await;
     let (_, m) = a.req("POST", "/v1/code/agents/acme/machines", Some(json!({ "name": "box" })), root).await;
     let minted = m["token"].as_str().unwrap().to_string();
@@ -1501,6 +1554,7 @@ async fn automation_tools_map_onto_their_routes() {
     let a = app(Some("root"));
     let root = Some("root");
     a.req("POST", "/v1/code/owners", Some(json!({ "name": "acme", "kind": "org" })), root).await;
+    a.bot("acme", "bot", &[], root).await;
     let mut tokens = Vec::new();
     for name in ["me", "agent:bot"] {
         let (_, t) = a.req("POST", "/v1/code/owners/acme/tokens", Some(json!({ "name": name })), root).await;
@@ -1619,6 +1673,10 @@ fn every_tool_says_whether_it_holds_an_outsiders_words() {
         ("list_agent_sandboxes", "the owner's agents"),
         ("stop_agent_sandbox", "the owner's agents"),
         ("get_agent_sandbox_usage", "the owner's agents"),
+        ("comment_change", "the caller's own comment, as posted"),
+        ("comment_work", "the caller's own comment, as posted"),
+        ("list_bots", "the owner's bots, as its admins set them up"),
+        ("bot_session", "turns start only from a writer's words (docs/code/bots.md §7.2)"),
     ];
     let mut tools: Vec<&str> = code_control::mcp::ROUTES.iter().map(|r| r.0).collect();
     tools.dedup();

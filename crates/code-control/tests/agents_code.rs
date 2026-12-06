@@ -525,6 +525,7 @@ async fn roll_code_projects_with_auto_pull_follow_their_default_branch() {
     assert!(dir.join("later.txt").exists());
 
     // Agents can't change a project's settings or pull it.
+    w.a.bot("acme", "bot", &[], Some(ADMIN)).await;
     let (s, t) = w.a.req("POST", "/v1/code/owners/acme/tokens", Some(json!({ "name": "agent:bot" })), Some(ADMIN)).await;
     assert_eq!(s, StatusCode::CREATED, "{t}");
     let agent = t["token"].as_str().unwrap();

@@ -1230,6 +1230,9 @@ async fn expect(a: &App, cases: Vec<Case<'_>>) {
 
 /// An `agent:` token of acme: works code, never manages the owner.
 async fn agent_token(t: &T) -> String {
+    let acme = t.a.code.db.owner("acme").unwrap().unwrap();
+    let repos: Vec<String> = t.a.code.db.repos(Some(&acme.id)).unwrap().iter().map(|r| r.full_name()).collect();
+    t.a.bot("acme", "bot", &repos.iter().map(String::as_str).collect::<Vec<_>>(), Some(ROOT)).await;
     ok(&t.a, "POST", "/v1/code/owners/acme/tokens", Some(json!({ "name": "agent:bot" }))).await["token"].as_str().unwrap().to_string()
 }
 

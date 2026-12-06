@@ -762,10 +762,121 @@ GET   /v1/code/work/{id} → WorkItem · PATCH {title?, body?, labels?, priority
 POST  /v1/code/work/{id}/heartbeat | /release | /complete {agent?} → WorkItem
 ```
 
+## Bots
+
+Named AI teammates (docs/code/bots.md is the design; these are its slices 1 and 2). A bot belongs to
+an owner: an org's bot, or a person's own (`personal`). The dashboard's types are `lib/bots-api.ts`,
+field for field. Errors from these routes also carry `code` (`{error, code}`), and a bot someone may
+not see is a 404, never a 403. People are named by their owner name. "Member" is `Code::manages` or
+a member of the owner (an org's people; the person for a personal bot); "admin" is `Code::manages`,
+never a bot. A bot's own token (`agent:<handle>`) reads as a member and manages nothing (403).
+
+```
+Home        = {kind: "machine", id, label /* the machine's name */} | {kind: "sandbox", id: null, size: "small" | "medium" | "large", label}
+HomeInput   = {kind: "machine", id /* one of the owner's machines */} | {kind: "sandbox", size?}
+BotAccess   = {repo /* "owner/name" */, level: "read" | "write"}
+BotBudget   = {monthly_usd: number | null, session_usd: number | null, turn_minutes /* 60 */}
+DisplayState = "thinking" | "working" | "needs_you" | "blocked" | "done" | "failed"
+Bot = {id /* bot_… */, owner, handle, display_name, role, avatar: {kind: "generated"},
+       visibility: "public" | "members", state: "active" | "paused" | "stopped", estop: false,
+       can_lead, personal, owner_user: string | null /* a personal bot's person */,
+       provider, model: string | null, effort: string | null, credential, endpoint_id: string | null,
+       teammates, home: Home, home_online, allow: string[], fix_checks, budget: BotBudget,
+       instructions_rev, busy /* open sessions with a turn not yet ended */, display: DisplayState /* its most urgent open session's */,
+       created_by, created_at, updated_at}
+BotCreate = {handle, display_name, role?, visibility? /* "public" */, can_lead?, provider, model?, effort?, credential?,
+             endpoint_id?, teammates?, home: HomeInput, instructions /* at most 64 KiB */, access: BotAccess[], budget?}
+BotPatch  = any of BotCreate's fields but instructions and access, plus allow?: string[] /* bots that may summon it: ids or "owner/handle" */, fix_checks?
+
+GET    /v1/code/agents/{owner}/bots → Bot[]                     member; 404 others (401 anonymous)
+POST   /v1/code/agents/{owner}/bots BotCreate → 201 Bot          admin (403 others)
+       400 `bad_handle` (1–39 of a-z, 0-9 and -, not starting or ending in -; not a reserved name,
+       the owner's own name or one of an org's people), 409 `handle_taken`, 400 `no_home` (a machine
+       that isn't the owner's), 400 `no_model` (a model the home's provider doesn't list), 413 `too_large`,
+       403 `beyond_your_rights` (access past the caller's own; an org's bot reaches only the org's repos).
+       An owner that's a person makes a personal bot.
+GET    /v1/code/agents/{owner}/bots/{handle} → Bot              member
+PATCH  /v1/code/agents/{owner}/bots/{handle} BotPatch → Bot     admin; a new handle renames its tokens too
+DELETE /v1/code/agents/{owner}/bots/{handle} → 204              admin: stops its turns and sessions, deletes its tokens, access, instructions and inbox; keeps its audit
+GET    /v1/code/agents/{owner}/bots/{handle}/access → BotAccess[]                     member
+PUT    /v1/code/agents/{owner}/bots/{handle}/access BotAccess[] → BotAccess[]         admin; 403 `beyond_your_rights`
+GET    /v1/code/agents/{owner}/bots/{handle}/sessions?open=1&before= → SessionSummary[]   member; newest first, 50 a page
+GET    /v1/code/agents/{owner}/bots/{handle}/sessions/{id} → Session   member; anyone else who sees the bot and reads the subject's repo; 404 otherwise
+```
+
+A bot's token is an owner token named `agent:<handle>` (Auth, below). Its rights on a repo are the
+least of the bot's own access, the rights now of whoever asked (a turn's principal) and, for a
+personal bot, its person's: worked out on every request, never cached.
+
+```
+Subject        = {kind: "change" | "work" | "chat" | "test", id, repo: string | null, number: number | null, title}
+SessionSummary = {id /* bss_… */, bot, handle, owner, subject: Subject, open, ended: "done" | "stopped" | "failed" | "closed" | null,
+                  display: DisplayState, waiting_for: null, branch: string | null, change_id: string | null,
+                  turn_count, started_by, created_at, updated_at}
+Session = SessionSummary & {tracking: string | null /* its tracking comment */, thread_id: string | null, turns: Turn[], requests: []}
+Turn    = {id /* btn_… */, session, seq, origin: "mention" | …, asked_by: string | null, principal, attended, message,
+           model: string | null, state: "queued" | "dispatching" | "running" | "waiting" | "held" | "stopping" | "done" | "failed" | "stopped" | "refused",
+           reason: string | null, reason_text: null, resume_at: number | null, credential: null, home: null,
+           thread_id: string | null, run_id: string | null,
+           loaded: {instructions_rev, memory: [], repo_files: [], skipped: []}, usage: {tokens, minutes, usd: number | null},
+           created_at, started_at: number | null, ended_at: number | null}
+```
+
+Nothing runs a turn yet: a mention's turn stays `queued` and its session displays `thinking`.
+
+### Comments
+
+A change's or an issue's conversation, for people and bots. Comments are a person's (signed in, or
+their own token) or a bot's (its token, in a repo it may read): the admin's token, an org's token and
+review apps answer 403, anonymous writes 401.
+
+```
+Comment = {id /* cmt_… */, subject: {kind: "change" | "work", id, repo /* "owner/name" */},
+           author: {kind: "person", user, name} | {kind: "bot", bot, handle, owner},
+           body /* "" once deleted */, tracking /* a bot's tracking comment: one a session */,
+           acks: {bot, handle, session, turn, at}[] /* the bots this comment started, with the session and turn it started */,
+           created_at, edited_at: number | null}
+
+GET    /v1/code/changes/{id}/comments → Comment[]     reader; oldest first, at most 1,000; deleted ones left out
+POST   /v1/code/changes/{id}/comments {body, key?} → 201 Comment
+       reader, signed in; a bot. 413 `too_large` (64 KiB). The same `key` from the same author → 200 and that comment.
+PATCH  /v1/code/changes/{id}/comments/{cid} {body} → Comment     its author (403 others); mentions aren't read again
+DELETE /v1/code/changes/{id}/comments/{cid} → 204                its author, or the repo's admins (people)
+GET|POST|PATCH|DELETE /v1/code/work/{id}/comments[/{cid}]        the same, on an issue
+GET    /v1/code/changes/{id}/bot-sessions → Session[]          reader: every bot's sessions on it, whole (turns and the tracking comment's id), newest first, 50
+GET    /v1/code/work/{id}/bot-sessions → Session[]
+```
+
+Mentions are `@handle` (the subject's owner's bot) or `@owner/handle`, outside code spans and
+blocks. A mention acknowledges in the same request (the comment's `acks`) only when the author
+may summon the bot (docs/code/bots.md §7.2): a person with write access to the repo now, or a bot
+that the target's `allow` names, and the bot may act there. In the same write it opens the bot's
+session on the subject (or uses its open one), adds its tracking comment ("Queued.") once a
+session, queues a turn (keyed by the comment and bot, so a re-run adds nothing) and a `bot_inbox`
+row. Any other mention starts nothing and says nothing. Each new, edited or deleted comment is a
+`comment` event (Webhooks).
+
+### Public bots
+
+```
+PublicBot = {id, owner, handle, display_name, role, avatar, can_lead, personal, made_by, provider, model: string | null,
+             home: {kind: "machine" | "sandbox", label /* words a visitor may see: never a machine's name */},
+             display: DisplayState,
+             stats: {sessions, done, changes /* sessions that opened a change */, last_at: number | null} /* only in repos the caller reads */,
+             created_at}
+PublicActivity = {session, subject: Subject, kind: "landed" | "change" | "review" | "comment" /* later slices add more */,
+                  verb /* words for it: "is working on", "finished"… */, display: DisplayState, at}
+
+GET /v1/code/owners/{owner}/bots → PublicBot[]                       anyone: public bots; the owner's members see `members` ones too
+GET /v1/code/owners/{owner}/bots/{handle} → PublicBot                as above; 404 otherwise
+GET /v1/code/owners/{owner}/bots/{handle}/activity?before= → PublicActivity[]   as above; only sessions in repos the caller reads, newest first, 50
+```
+
 ## Events (SSE)
 
 `GET /v1/code/repos/{owner}/{repo}/events` sends the event types `landed`, `change`, `work`, `check`,
-`preview`, `queue`, `review`, `thread`, `push`, `budget` and `masking`. Repo webhooks get the same events with the same data.
+`preview`, `queue`, `review`, `thread`, `push`, `budget`, `masking` and `comment`. Repo webhooks get the same events with the same data.
+A `comment` event is `{action: "created" | "edited" | "deleted", comment: Comment, subject: Comment["subject"]}` (Bots, "Comments"); a bot's tracking comment is one too.
 A `budget` event is `{budget: {project, project_name, percent /* 80, 100 */, spent_usd_month, max_usd_month},
 dashboard_url}`: the repo's workspace project's previews passed that share of their monthly budget
 (docs/previews.md). A `masking` event is `{masking: {project, project_name, resources: [{resource,
@@ -819,7 +930,7 @@ GET    /v1/code/repos/{owner}/{repo}/leaks?history= → {head, files, found: [{k
 GET    /v1/code/repos/{owner}/{repo}/webhooks → Webhook[]                       writers (401 anonymous, 403 others)
 POST   /v1/code/repos/{owner}/{repo}/webhooks {url, events?, secret?, active?}
        → 201 {webhook: Webhook, ping: delivery id, secret? /* only when roll generated it: shown once */}
-       events: any of landed, change, review, thread, check, queue, work, preview, push, budget, masking, or ["*"] (default
+       events: any of landed, change, review, thread, check, queue, work, preview, push, budget, masking, comment, or ["*"] (default
        ["landed"]); secret: 16-200 characters (default: generated, rlw_…); 400 bad url/events/secret, or
        no ROLL_SECRET_KEY on the server (also for PATCH); at most 20 per repo (422)
 GET    /v1/code/repos/{owner}/{repo}/webhooks/{id} → Webhook · PATCH {url?, events?, secret?, active?} → Webhook
@@ -1645,7 +1756,10 @@ exposed (`x-roll-changeset`).
   another owner, 404 unknown here). A revoked token stops working at once: the API, git and MCP
   look the token up on every request, and its MCP sessions end with 401. (With no
   `ROLL_CODE_TOKEN` the daemon is open, and every caller is admin, revoked token or not.)
-- **Agent tokens:** a token named `agent:<name>` is that agent.
+- **Agent tokens:** a token named `agent:<name>` is that agent, and the agent is a bot (Bots):
+  making one names a bot of the owner's (400 `no_bot` otherwise), its rights are the bot's
+  (the least of the bot's access and its asker's), and a deleted bot's token answers 401
+  `bot_deleted`.
   - It works code: reads, writes, changes, landing, work items, statuses, and reviews as
     `{kind: "agent", name}`.
   - It can't manage its owner. That means tokens (create, list, revoke), the owner profile,

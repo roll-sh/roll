@@ -108,6 +108,8 @@ async fn agent_tokens_work_code_but_cant_manage_or_impersonate() {
         let name = name.to_string();
         async move { a.req("POST", "/v1/code/owners/acme/tokens", Some(json!({ "name": name })), ADMIN).await.1["token"].as_str().unwrap().to_string() }
     };
+    a.bot("acme", "alice", &["acme/api"], ADMIN).await;
+    a.bot("acme", "bob", &["acme/api"], ADMIN).await;
     let alice = tok("agent:alice").await;
     let bob = tok("agent:bob").await;
     let owner = tok("deploy").await;

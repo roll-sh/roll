@@ -309,3 +309,13 @@ GET /v2/{*rest}
 PATCH /v2/{*rest}
 POST /v2/{*rest}
 PUT /v2/{*rest}
+GET /v1/code/changes/{id}/bot-sessions
+GET /v1/code/changes/{id}/comments
+POST /v1/code/changes/{id}/comments
+DELETE /v1/code/changes/{id}/comments/{cid}
+PATCH /v1/code/changes/{id}/comments/{cid}
+GET /v1/code/work/{id}/bot-sessions
+GET /v1/code/work/{id}/comments
+POST /v1/code/work/{id}/comments
+DELETE /v1/code/work/{id}/comments/{cid}
+PATCH /v1/code/work/{id}/comments/{cid}

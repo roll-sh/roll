@@ -224,7 +224,7 @@ async fn batches_land_together_in_fifo_order() {
     let a = queue_app("", runner.clone()).await;
     // The last change is queued by a person: its landing is theirs (the rest are the admin's).
     let ada = a.code.create_user_owner("ada", "Ada").unwrap().unwrap();
-    let ada = Caller::Owner { id: ada, name: "ada".into(), token: code_control::SESSION_TOKEN_NAME.into(), orgs: Default::default() };
+    let ada = Caller::Owner { id: ada, name: "ada".into(), token: code_control::SESSION_TOKEN_NAME.into(), orgs: Default::default(), bot: None };
     let repo = a.code.find_repo("acme", "api").unwrap();
     let mut ids = Vec::new();
     for i in 0..5 {

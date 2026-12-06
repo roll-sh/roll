@@ -628,6 +628,7 @@ async fn a_sandbox_gets_secrets_only_from_someone_who_may_reveal_them() {
     assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
     assert!(v["error"].as_str().unwrap().contains("may not reveal development"), "{v}");
     // An agent token never manages the owner, so roll secrets isn't even asked.
+    w.a.bot("acme", "bot", &[], Some(ADMIN)).await;
     let (_, agent) = w.a.req("POST", "/v1/code/owners/acme/tokens", Some(json!({ "name": "agent:bot" })), Some(ADMIN)).await;
     let (s, _) = w.a.req("POST", "/v1/code/agents/acme/sandboxes", Some(body.clone()), agent["token"].as_str()).await;
     assert_eq!(s, StatusCode::FORBIDDEN);

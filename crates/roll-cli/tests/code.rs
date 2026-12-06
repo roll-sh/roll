@@ -811,6 +811,35 @@ async fn webhooks_statuses_blame_jobs_and_tokens() {
     assert!(got.lock().unwrap().iter().any(|ev| ev == "ping"));
 }
 
+/// `roll code bot list|create|show|edit|delete`: an org's bots, their access and renames.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bots_are_made_changed_and_deleted() {
+    let e = env(None).await;
+    e.ok(&["code", "owners", "create", "acme", "--org"]).await;
+    e.ok(&["code", "create", "acme/web"]).await;
+    assert!(e.ok(&["code", "bot", "list", "acme"]).await.contains("no bots"));
+
+    // Its instructions from stdin; write access unless `:read`.
+    let out = e.run(&["code", "bot", "create", "acme/rev", "--role", "Reviews changes", "--repo", "acme/web", "--instructions-file", "-"], Some("Be brief.")).await;
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stdout(&out).contains("@rev"), "{}", stdout(&out));
+    let shown = e.json(&["code", "bot", "show", "acme/rev"]).await;
+    assert_eq!((shown["bot"]["role"].as_str(), shown["bot"]["instructions_rev"].as_i64()), (Some("Reviews changes"), Some(1)), "{shown}");
+    assert_eq!(shown["access"], json!([{ "repo": "acme/web", "level": "write" }]));
+    assert!(e.ok(&["code", "bot", "list", "acme"]).await.contains("@rev"));
+
+    // A rename, members only, read access: the new path answers.
+    let edited = e.json(&["code", "bot", "edit", "acme/rev", "--handle", "reviewer", "--members-only", "--repo", "acme/web:read"]).await;
+    assert_eq!((edited["bot"]["handle"].as_str(), edited["bot"]["visibility"].as_str()), (Some("reviewer"), Some("members")), "{edited}");
+    assert_eq!(edited["access"], json!([{ "repo": "acme/web", "level": "read" }]));
+    assert!(e.fails(&["code", "bot", "show", "acme/rev"], 1).await.contains("not found"));
+    assert!(e.fails(&["code", "bot", "create", "acme/bad-"], 1).await.contains("handle"));
+    assert!(e.fails(&["code", "bot", "edit", "acme/reviewer"], 1).await.contains("nothing to change"));
+
+    e.ok(&["code", "bot", "delete", "acme/reviewer"]).await;
+    assert_eq!(e.json(&["code", "bot", "list", "acme"]).await, json!([]));
+}
+
 /// `roll code … | head`: a reader that goes away must end `roll` quietly, not with a panic.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_closed_pipe_ends_quietly() {

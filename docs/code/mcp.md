@@ -83,6 +83,8 @@ Repos are `"owner/repo"`. Changes are `"chg_…"` or `"owner/repo#N"`, and work 
 | `list_work`, `create_work` | work items | `GET`/`POST /repos/{r}/work` |
 | `get_work`, `update_work` | one work item; change its title, body, labels or priority (its state moves through claim, release and complete) | `GET`/`PATCH /work/{id}` |
 | `comment` | reply in a thread, or start one on a line of a change | `POST /threads/{id}/comments`, `POST /changes/{id}/threads` |
+| `comment_change`, `comment_work` | post in a change's conversation or an issue's comments; an `@bot` in it summons that bot when the caller may write the repo (the answer's `acks`), and the same `key` answers the comment it made (docs/code/bots.md) | `POST /changes/{id}/comments`, `POST /work/{id}/comments` |
+| `list_bots`, `bot_session` | an owner's bots (its members'); one bot's session on a subject, with its turns | `GET /agents/{owner}/bots`, `GET …/bots/{handle}/sessions/{id}` |
 | `review` | approve, request changes or comment, with inline comments | `POST /changes/{id}/reviews` |
 | `resolve_thread`, `reopen_thread` | mark a review thread resolved, or open again | `POST /threads/{id}/resolve`, `/unresolve` |
 | `apply_suggestion` | apply a comment's ```` ```suggestion ```` as a new revision and resolve its thread | `POST /threads/{id}/apply` |

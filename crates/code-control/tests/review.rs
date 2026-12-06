@@ -66,9 +66,10 @@ async fn setup_with(f: impl FnOnce(&mut code_control::Config)) -> T {
         async move { ok(a, "POST", &format!("/v1/code/owners/{o}/tokens"), Some(json!({ "name": n })), r, &[]).await["token"].as_str().unwrap().to_string() }
     };
     let acme = tok("acme", "deploy").await;
-    let fixer = tok("acme", "agent:fixer").await;
     let mallory = tok("mallory", "laptop").await;
     ok(&a, "POST", "/v1/code/repos", Some(json!({ "owner": "acme", "name": "api" })), r, &[]).await;
+    a.bot("acme", "fixer", &["acme/api"], r).await;
+    let fixer = tok("acme", "agent:fixer").await;
     let files = json!({
         "src/lib.rs": { "content": "fn a() {}\n\nfn b() {\n    1\n}\n" },
         "src/util.rs": { "content": "pub fn one() -> u32 {\n    1\n}\n" },

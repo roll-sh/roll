@@ -187,6 +187,12 @@ pub(crate) fn check(code: &Code, owner: &OwnerRef, spec: &AutomationSpec) -> Res
     {
         return Err(bad("run_as: an agent name, [A-Za-z0-9-_.] (1 to 64)".into()));
     }
+    // An automation's agent is one of the owner's bots (docs/code/bots.md §4.1).
+    if let Some(a) = &spec.run_as
+        && crate::bots::bot_by_handle(code.db.sql(), &owner.id, a)?.is_none()
+    {
+        return Err(Error::Coded(400, "no_bot", format!("run_as: there's no bot named {a}. Make it first: Bots → New bot.")));
+    }
     Ok(Checked { spec, listens })
 }
 

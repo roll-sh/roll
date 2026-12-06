@@ -122,6 +122,16 @@ impl App {
         self.ok("POST", "/v1/code/repos", Some(json!({ "owner": owner, "name": name }))).await
     }
 
+    /// A bot of `owner` named `handle` (docs/code/bots.md), made by `token` (who manages the
+    /// owner): an `agent:<handle>` token needs one. It may write `repos` (`owner/name`). A bot
+    /// made before (a world opened again) is left as it is.
+    pub async fn bot(&self, owner: &str, handle: &str, repos: &[&str], token: Option<&str>) {
+        let access: Vec<Value> = repos.iter().map(|r| json!({ "repo": r, "level": "write" })).collect();
+        let body = json!({ "handle": handle, "provider": "claude", "home": { "kind": "sandbox" }, "instructions": "", "access": access });
+        let (s, v) = self.req("POST", &format!("/v1/code/agents/{owner}/bots"), Some(body), token).await;
+        assert!(s == StatusCode::CREATED || v["code"] == "handle_taken", "making bot {owner}/{handle}: {s} {v}");
+    }
+
     /// Bind the router on a port (for the git CLI); returns `http://127.0.0.1:port`.
     pub async fn serve(&self) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

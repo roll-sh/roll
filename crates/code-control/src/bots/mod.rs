@@ -1,0 +1,442 @@
+//! roll bots (docs/code/bots.md): named teammates under an owner. This is slices 1 and 2 of its
+//! build order (§13): bots as records, the bot caller (§4.1), comments on changes and issues,
+//! mentions and their acknowledgements. Nothing runs a turn yet: a mention leaves a queued turn
+//! and a durable inbox row (`bot_inbox`) for the consumer that slice 3 adds.
+//!
+//! People are named by their roll code owner (`own_…`) in these tables, as everywhere in roll
+//! code, and by that owner's name in the API.
+
+pub(crate) mod api;
+pub(crate) mod comments;
+pub mod mentions;
+
+use crate::db::now;
+use crate::model::{OwnerKind, RepoRow};
+use crate::{Caller, Code, Error, RepoPermission, Result, new_id};
+use code_sql::{Conn, OptionalExtension, Row, params};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+pub(crate) const SCHEMA: &str = r#"
+-- A bot (docs/code/bots.md §2.1). Its owner is a person's or an org's owner row; `owner_user` is
+-- the person, for a personal bot.
+CREATE TABLE IF NOT EXISTS bots (
+    id TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL,
+    handle TEXT NOT NULL,
+    handle_lower TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT '',
+    avatar TEXT NOT NULL DEFAULT '{"kind":"generated"}',
+    visibility TEXT NOT NULL DEFAULT 'public',
+    state TEXT NOT NULL DEFAULT 'active',
+    can_lead INTEGER NOT NULL DEFAULT 0,
+    provider TEXT NOT NULL,
+    model TEXT,
+    effort TEXT,
+    credential TEXT NOT NULL DEFAULT 'inherit',
+    endpoint_id TEXT,
+    teammates TEXT NOT NULL DEFAULT 'ask_owner',
+    home TEXT NOT NULL,
+    owner_user TEXT,
+    allow TEXT NOT NULL DEFAULT '[]',
+    fix_checks INTEGER NOT NULL DEFAULT 1,
+    budget TEXT NOT NULL DEFAULT '{}',
+    created_by TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    UNIQUE (owner_id, handle_lower)
+);
+-- What a bot may do per repo, at most (absent: nothing). Checked with the person's rights.
+CREATE TABLE IF NOT EXISTS bot_access (
+    bot_id TEXT NOT NULL,
+    repo_id TEXT NOT NULL,
+    level TEXT NOT NULL,
+    granted_by TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (bot_id, repo_id)
+);
+CREATE INDEX IF NOT EXISTS bot_access_repo ON bot_access (repo_id);
+-- Instructions: every edit a revision.
+CREATE TABLE IF NOT EXISTS bot_instructions (
+    bot_id TEXT NOT NULL,
+    rev INTEGER NOT NULL,
+    text TEXT NOT NULL,
+    edited_by TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (bot_id, rev)
+);
+-- One session per (bot, subject) while it is open.
+CREATE TABLE IF NOT EXISTS bot_sessions (
+    id TEXT PRIMARY KEY,
+    bot_id TEXT NOT NULL,
+    subject_kind TEXT NOT NULL,
+    subject_id TEXT NOT NULL,
+    repo_id TEXT,
+    open INTEGER NOT NULL DEFAULT 1,
+    ended TEXT,
+    tracking TEXT,
+    branch TEXT,
+    change_id TEXT,
+    machine_id TEXT,
+    thread_id TEXT,
+    started_by TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS bot_sessions_open ON bot_sessions (bot_id, subject_kind, subject_id) WHERE open = 1;
+CREATE INDEX IF NOT EXISTS bot_sessions_subject ON bot_sessions (subject_kind, subject_id);
+CREATE INDEX IF NOT EXISTS bot_sessions_bot ON bot_sessions (bot_id, updated_at);
+-- A turn: one message or event. `key` is its source's id, so a re-run write adds nothing.
+CREATE TABLE IF NOT EXISTS bot_turns (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    key TEXT NOT NULL UNIQUE,
+    origin TEXT NOT NULL,
+    asked_by TEXT,
+    principal TEXT NOT NULL,
+    attended INTEGER NOT NULL,
+    message TEXT NOT NULL,
+    model TEXT,
+    state TEXT NOT NULL,
+    reason TEXT,
+    resume_at INTEGER,
+    credential TEXT,
+    home TEXT,
+    automation_run TEXT,
+    thread_id TEXT,
+    run_id TEXT,
+    loaded TEXT NOT NULL DEFAULT '{}',
+    usage TEXT NOT NULL DEFAULT '{}',
+    reserved_usd REAL NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    started_at INTEGER,
+    ended_at INTEGER,
+    UNIQUE (session_id, seq)
+);
+-- Durable wake-ups, written in the same write as what caused them; slice 3's consumer reads them
+-- after a cursor on the bot owner's agents node.
+CREATE TABLE IF NOT EXISTS bot_inbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_id TEXT NOT NULL,
+    bot_id TEXT NOT NULL,
+    key TEXT NOT NULL UNIQUE,
+    kind TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS bot_inbox_owner ON bot_inbox (owner_id, id);
+-- Everything done to a bot, without content: ids and setting names only.
+CREATE TABLE IF NOT EXISTS bot_audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_id TEXT NOT NULL,
+    bot_id TEXT,
+    actor TEXT NOT NULL,
+    action TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS bot_audit_bot ON bot_audit (bot_id, id);
+-- The conversation on a change, and comments on an issue (work item).
+CREATE TABLE IF NOT EXISTS comments (
+    id TEXT PRIMARY KEY,
+    subject_kind TEXT NOT NULL,
+    subject_id TEXT NOT NULL,
+    repo_id TEXT NOT NULL,
+    author TEXT NOT NULL,
+    body TEXT NOT NULL,
+    tracking INTEGER NOT NULL DEFAULT 0,
+    acks TEXT NOT NULL DEFAULT '[]',
+    key TEXT,
+    created_at INTEGER NOT NULL,
+    edited_at INTEGER,
+    deleted_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS comments_subject ON comments (subject_kind, subject_id, created_at);
+CREATE UNIQUE INDEX IF NOT EXISTS comments_key ON comments (subject_kind, subject_id, author, key) WHERE key IS NOT NULL;
+"#;
+
+/// The columns slices 1–2 add to existing tables: which bot and turn an owner token belongs to,
+/// and when a turn's token stops working.
+pub(crate) const COLUMNS: &[(&str, &str, &str)] = &[("owner_tokens", "bot_id", "TEXT"), ("owner_tokens", "turn_id", "TEXT"), ("owner_tokens", "expires_at", "INTEGER")];
+
+/// The longest instructions are (16 KiB).
+pub const MAX_INSTRUCTIONS: usize = 16 << 10;
+/// A turn's token works this long past the turn's end (§4.1).
+pub const TURN_TOKEN_GRACE_S: i64 = 600;
+
+/// A bot's row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BotRow {
+    pub id: String,
+    pub owner_id: String,
+    pub handle: String,
+    pub display_name: String,
+    pub role: String,
+    /// JSON: `{"kind":"generated"}` or `{"kind":"image","key":…}`.
+    pub avatar: String,
+    pub visibility: String,
+    pub state: String,
+    pub can_lead: bool,
+    pub provider: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub credential: String,
+    pub endpoint_id: Option<String>,
+    pub teammates: String,
+    /// JSON: `{"kind":"machine","id":…}` or `{"kind":"sandbox","size":…}`.
+    pub home: String,
+    /// The person, for a personal bot (`own_…`).
+    pub owner_user: Option<String>,
+    /// JSON list of the bots and apps whose text may start its turns.
+    pub allow: String,
+    pub fix_checks: bool,
+    /// JSON: `{"monthly_usd":…, "session_usd":…, "turn_minutes":…}`.
+    pub budget: String,
+    pub created_by: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+pub(crate) const BOT_COLS: &str = "id, owner_id, handle, display_name, role, avatar, visibility, state, can_lead, provider, model, effort, credential, \
+     endpoint_id, teammates, home, owner_user, allow, fix_checks, budget, created_by, created_at, updated_at";
+
+pub(crate) fn bot_row(r: &Row<'_>) -> code_sql::Result<BotRow> {
+    Ok(BotRow {
+        id: r.get(0)?,
+        owner_id: r.get(1)?,
+        handle: r.get(2)?,
+        display_name: r.get(3)?,
+        role: r.get(4)?,
+        avatar: r.get(5)?,
+        visibility: r.get(6)?,
+        state: r.get(7)?,
+        can_lead: r.get::<_, i64>(8)? != 0,
+        provider: r.get(9)?,
+        model: r.get(10)?,
+        effort: r.get(11)?,
+        credential: r.get(12)?,
+        endpoint_id: r.get(13)?,
+        teammates: r.get(14)?,
+        home: r.get(15)?,
+        owner_user: r.get(16)?,
+        allow: r.get(17)?,
+        fix_checks: r.get::<_, i64>(18)? != 0,
+        budget: r.get(19)?,
+        created_by: r.get(20)?,
+        created_at: r.get(21)?,
+        updated_at: r.get(22)?,
+    })
+}
+
+impl BotRow {
+    pub fn personal(&self) -> bool {
+        self.owner_user.is_some()
+    }
+}
+
+/// A bot's caller (§4.1): a token with a `bot_id`. It acts at the least of its own access, its
+/// turn's principal's rights now and, for a personal bot, its person's, all read on the request
+/// that resolved it. It owns and manages nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BotCaller {
+    pub bot: BotRow,
+    /// The turn this token was minted for.
+    pub turn: Option<String>,
+    /// Whose rights the turn acts within (`own_…`): its asker, or who set the work up.
+    pub principal: Option<String>,
+    /// A personal bot's person (`own_…`).
+    pub owner_user: Option<String>,
+    /// What it may do in each repo (by id), worked out from the above on this request.
+    pub repos: BTreeMap<String, RepoPermission>,
+}
+
+/// `[a-z0-9][a-z0-9-]{0,38}`, not ending in `-` (a mention couldn't name it).
+pub fn valid_handle(h: &str) -> bool {
+    let b = h.as_bytes();
+    (1..=39).contains(&b.len()) && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit()) && !h.ends_with('-') && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+}
+
+/// A level of `bot_access`: read or write (a bot never administers).
+pub(crate) fn level(s: &str) -> Option<RepoPermission> {
+    match s {
+        "read" => Some(RepoPermission::Read),
+        "write" => Some(RepoPermission::Write),
+        _ => None,
+    }
+}
+
+pub(crate) fn level_name(p: RepoPermission) -> &'static str {
+    match p {
+        RepoPermission::Read => "read",
+        RepoPermission::Write | RepoPermission::Admin => "write",
+    }
+}
+
+pub(crate) fn bot_by_handle(db: &code_sql::Db, owner_id: &str, handle: &str) -> code_sql::Result<Option<BotRow>> {
+    db.query_row(&format!("SELECT {BOT_COLS} FROM bots WHERE owner_id = ? AND handle_lower = ?"), params![owner_id, handle.trim().to_ascii_lowercase()], bot_row).optional()
+}
+
+pub(crate) fn bot_by_id(db: &code_sql::Db, id: &str) -> code_sql::Result<Option<BotRow>> {
+    db.query_row(&format!("SELECT {BOT_COLS} FROM bots WHERE id = ?"), [id], bot_row).optional()
+}
+
+/// One row of `bot_audit`, inside a write.
+pub(crate) fn audit(c: &Conn<'_>, owner_id: &str, bot_id: Option<&str>, actor: &str, action: &str, detail: &Value) -> code_sql::Result<()> {
+    c.execute("INSERT INTO bot_audit (owner_id, bot_id, actor, action, detail, at) VALUES (?, ?, ?, ?, ?, ?)", params![owner_id, bot_id, actor, action, detail.to_string(), now()])?;
+    Ok(())
+}
+
+/// The 401 for a token whose bot (or turn) is gone.
+pub(crate) fn bot_deleted() -> Error {
+    Error::Coded(401, "bot_deleted", "This token's bot was deleted.".into())
+}
+
+impl Caller {
+    /// The bot this caller is, if it's a bot's token.
+    pub fn bot(&self) -> Option<&BotCaller> {
+        match self {
+            Caller::Owner { bot: Some(b), .. } => Some(b),
+            _ => None,
+        }
+    }
+}
+
+impl Code {
+    /// The bot caller for a token of `owner_id` naming `bot_id` (and the turn it was minted for),
+    /// read now. The bot must still be the owner's, and the turn must still be the bot's.
+    pub(crate) fn bot_caller(&self, owner_id: &str, bot_id: &str, turn_id: Option<&str>) -> Result<Arc<BotCaller>> {
+        let sql = self.db.sql();
+        let bot = bot_by_id(sql, bot_id)?.filter(|b| b.owner_id == owner_id).ok_or_else(bot_deleted)?;
+        let principal = match turn_id {
+            None => None,
+            Some(t) => {
+                let p: Option<String> = sql
+                    .query_row("SELECT t.principal FROM bot_turns t JOIN bot_sessions s ON s.id = t.session_id WHERE t.id = ? AND s.bot_id = ?", params![t, bot.id], |r| r.get(0))
+                    .optional()?;
+                Some(p.ok_or_else(bot_deleted)?)
+            }
+        };
+        self.bot_caller_with(bot, turn_id.map(str::to_string), principal)
+    }
+
+    /// [`Code::bot_caller`] for a bot acting within `principal`'s rights (`own_…`): what a turn
+    /// that person starts would reach. A principal who's gone reaches nothing.
+    pub(crate) fn bot_caller_with(&self, bot: BotRow, turn: Option<String>, principal: Option<String>) -> Result<Arc<BotCaller>> {
+        let access: Vec<(String, String, String)> = self.db.sql().query(
+            "SELECT a.repo_id, a.level, r.owner_id FROM bot_access a JOIN repos r ON r.id = a.repo_id WHERE a.bot_id = ?",
+            [bot.id.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        let owner_user = bot.owner_user.clone();
+        let principal_caller = principal.as_deref().map(|p| self.person_caller(p)).transpose()?.flatten();
+        let person_caller = match (&owner_user, &principal) {
+            (Some(u), Some(p)) if u == p => principal_caller.clone(),
+            (Some(u), _) => Some(self.person_caller(u)?.ok_or_else(bot_deleted)?),
+            (None, _) => None,
+        };
+        let mut repos = BTreeMap::new();
+        for (repo_id, lvl, repo_owner) in access {
+            let mut p = level(&lvl);
+            if principal.is_some() {
+                p = p.min(principal_caller.as_ref().and_then(|c| Code::repo_permission(c, &repo_owner)));
+            }
+            if let Some(c) = &person_caller {
+                p = p.min(Code::repo_permission(c, &repo_owner));
+            }
+            if let Some(p) = p {
+                repos.insert(repo_id, p);
+            }
+        }
+        Ok(Arc::new(BotCaller { bot, turn, principal, owner_user, repos }))
+    }
+
+    /// A person as a caller of their own (`own_…`, a user owner), with what they reach of their
+    /// orgs now: `None` when there's no such person.
+    pub(crate) fn person_caller(&self, owner_id: &str) -> Result<Option<Caller>> {
+        let Some(o) = self.db.owner_by_id(owner_id)? else { return Ok(None) };
+        if o.kind != OwnerKind::User {
+            return Ok(None);
+        }
+        let orgs = self.orgs_of_owner(&o.id)?;
+        Ok(Some(Caller::Owner { id: o.id, name: o.name, token: crate::SESSION_TOKEN_NAME.into(), orgs, bot: None }))
+    }
+
+    /// What `caller` may do in repo `r`: a bot's own worked-out rights there, else
+    /// [`Code::repo_permission`] on its owner.
+    pub fn permission_on(caller: &Caller, r: &RepoRow) -> Option<RepoPermission> {
+        match caller.bot() {
+            Some(b) => b.repos.get(&r.id).copied(),
+            None => Self::repo_permission(caller, &r.owner_id),
+        }
+    }
+
+    /// Whether `caller` works `owner_id`'s agents (machines, threads, automations): it owns the
+    /// owner, or it's one of the owner's own bots. What a bot's commands may do is narrowed by
+    /// `agents::policy::agent_may`.
+    pub fn acts_for(caller: &Caller, owner_id: &str) -> bool {
+        Self::owns(caller, owner_id) || caller.bot().is_some_and(|b| b.bot.owner_id == owner_id)
+    }
+
+    /// Whether `caller` is one of the owner's people (§8, "member"): it owns it, it's in its org,
+    /// or it's one of its bots.
+    pub(crate) fn bot_member(caller: &Caller, owner_id: &str) -> bool {
+        Self::acts_for(caller, owner_id) || caller.org(owner_id).is_some()
+    }
+
+    /// Mint a turn's token (§4.1): an owner token named `agent:<handle>` bound to the bot and the
+    /// turn, working until `expires_at` (the turn's end plus [`TURN_TOKEN_GRACE_S`]). Slice 3's
+    /// `bot.prepare` calls this when it dispatches a turn; the token is the bot's API and MCP
+    /// credential for that turn.
+    pub fn mint_turn_token(&self, turn_id: &str, expires_at: i64) -> Result<String> {
+        let sql = self.db.sql();
+        let found: Option<(String, String, String)> = sql
+            .query_row("SELECT b.id, b.owner_id, b.handle FROM bot_turns t JOIN bot_sessions s ON s.id = t.session_id JOIN bots b ON b.id = s.bot_id WHERE t.id = ?", [turn_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .optional()?;
+        let (bot_id, owner_id, handle) = found.ok_or_else(|| Error::NotFound(format!("turn {turn_id}")))?;
+        let token = crate::new_token();
+        let id = new_id("tok");
+        let prefix: String = token.chars().take(8).collect();
+        sql.execute(
+            "INSERT INTO owner_tokens (hash, owner_id, name, created_at, id, prefix, bot_id, turn_id, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params![crate::hash_token(&token), owner_id, format!("agent:{handle}"), now(), id, prefix, bot_id, turn_id, expires_at],
+        )?;
+        Ok(token)
+    }
+
+    /// An owner's display name for people fields: its name, or the id when it's gone.
+    pub(crate) fn owner_name_of(&self, id: &str) -> String {
+        match self.db.owner_by_id(id) {
+            Ok(Some(o)) => o.name,
+            _ => id.to_string(),
+        }
+    }
+
+    /// The person behind `caller` (`own_…`), for who did what to a bot: a person's id, a bot's
+    /// id, or `roll` for the admin.
+    pub(crate) fn bot_actor(&self, caller: &Caller) -> String {
+        if let Some(b) = caller.bot() {
+            return b.bot.id.clone();
+        }
+        match caller {
+            Caller::Owner { id, .. } => id.clone(),
+            _ => "roll".into(),
+        }
+    }
+}
+
+/// The turn states that haven't ended: a session with one is busy.
+pub(crate) const ACTIVE_TURNS: &str = "'queued', 'dispatching', 'running', 'waiting', 'held', 'stopping'";
+
+/// `{"kind":"generated"}` and the like as JSON, or that default.
+pub(crate) fn parse_json(s: &str, default: Value) -> Value {
+    serde_json::from_str(s).unwrap_or(default)
+}
+
+pub(crate) fn json_list(s: &str) -> Vec<String> {
+    serde_json::from_str(s).unwrap_or_default()
+}

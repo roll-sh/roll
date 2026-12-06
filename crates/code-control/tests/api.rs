@@ -538,6 +538,7 @@ async fn people() -> (common::App, std::collections::HashMap<&'static str, Strin
 async fn people_follow_owners_and_the_lists_are_public() {
     let (a, t) = people().await;
     let (ada, bob, acme) = (Some(t["ada"].as_str()), Some(t["bob"].as_str()), Some(t["acme"].as_str()));
+    a.bot("ada", "bot", &[], Some(PROFILE_ADMIN)).await;
     let (_, agent) = a.req("POST", "/v1/code/owners/ada/tokens", Some(json!({ "name": "agent:bot" })), Some(PROFILE_ADMIN)).await;
     let follow = |who: &'static str| format!("/v1/code/owners/{who}/follow");
     for _ in 0..2 {
@@ -585,6 +586,7 @@ async fn people_follow_owners_and_the_lists_are_public() {
 async fn contributions_count_for_the_person_and_private_repos_stay_unnamed() {
     let (a, t) = people().await;
     let (ada, bob, acme) = (Some(t["ada"].as_str()), Some(t["bob"].as_str()), Some(t["acme"].as_str()));
+    a.bot("ada", "bot", &[], Some(PROFILE_ADMIN)).await;
     let (_, agent) = a.req("POST", "/v1/code/owners/ada/tokens", Some(json!({ "name": "agent:bot" })), Some(PROFILE_ADMIN)).await;
     let agent = agent["token"].as_str();
     for (owner, name, visibility, token) in [("ada", "open", "public", ada), ("ada", "secret", "private", ada), ("bob", "pub", "public", bob), ("acme", "site", "public", acme)] {
@@ -595,6 +597,8 @@ async fn contributions_count_for_the_person_and_private_repos_stay_unnamed() {
     let (_, list) = a.req("GET", "/v1/code/repos", None, None).await;
     let kinds: std::collections::BTreeSet<(&str, &str)> = list.as_array().unwrap().iter().map(|r| (r["owner"].as_str().unwrap(), r["owner_kind"].as_str().unwrap())).collect();
     assert_eq!(kinds, [("acme", "org"), ("ada", "user"), ("bob", "user")].into(), "in a list too: {list}");
+    let (s, v) = a.req("PUT", "/v1/code/agents/ada/bots/bot/access", Some(json!([{ "repo": "ada/open", "level": "write" }])), Some(PROFILE_ADMIN)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
     let land = |file: &'static str| Some(json!({ "message": file, "files": { file: { "content": "x\n" } } }));
     // Ada lands once in the open and twice in private; her agent lands once in the open.
     for (repo, file, token) in [("open", "a.txt", ada), ("secret", "b.txt", ada), ("secret", "c.txt", ada), ("open", "d.txt", agent)] {
@@ -692,6 +696,7 @@ async fn contributions_count_for_the_person_and_private_repos_stay_unnamed() {
 async fn an_owners_managers_pin_repos_and_visitors_see_the_ones_they_read() {
     let (a, t) = people().await;
     let (ada, bob) = (Some(t["ada"].as_str()), Some(t["bob"].as_str()));
+    a.bot("ada", "bot", &[], Some(PROFILE_ADMIN)).await;
     let (_, agent) = a.req("POST", "/v1/code/owners/ada/tokens", Some(json!({ "name": "agent:bot" })), Some(PROFILE_ADMIN)).await;
     for (owner, name, visibility, token) in [("ada", "open", "public", ada), ("ada", "secret", "private", ada), ("bob", "pub", "public", bob), ("bob", "other", "public", bob), ("bob", "hidden", "private", bob)] {
         let (s, v) = a.req("POST", "/v1/code/repos", Some(json!({ "owner": owner, "name": name, "visibility": visibility })), token).await;
@@ -793,6 +798,7 @@ async fn usage_is_hidden_unless_the_owner_shows_it() {
 async fn people_star_repos_they_read_and_the_lists_hide_the_rest() {
     let (a, t) = people().await;
     let (ada, bob, acme) = (Some(t["ada"].as_str()), Some(t["bob"].as_str()), Some(t["acme"].as_str()));
+    a.bot("ada", "bot", &[], Some(PROFILE_ADMIN)).await;
     let (_, agent) = a.req("POST", "/v1/code/owners/ada/tokens", Some(json!({ "name": "agent:bot" })), Some(PROFILE_ADMIN)).await;
     for (owner, name, visibility, token) in [("ada", "open", "public", ada), ("ada", "secret", "private", ada), ("bob", "tool", "public", bob)] {
         let (s, v) = a.req("POST", "/v1/code/repos", Some(json!({ "owner": owner, "name": name, "visibility": visibility })), token).await;
@@ -876,6 +882,7 @@ async fn people_star_repos_they_read_and_the_lists_hide_the_rest() {
 async fn a_repos_topics_are_set_validated_and_filter_the_list() {
     let (a, t) = people().await;
     let (ada, bob) = (Some(t["ada"].as_str()), Some(t["bob"].as_str()));
+    a.bot("ada", "bot", &[], Some(PROFILE_ADMIN)).await;
     let (_, agent) = a.req("POST", "/v1/code/owners/ada/tokens", Some(json!({ "name": "agent:bot" })), Some(PROFILE_ADMIN)).await;
     for (name, visibility) in [("open", "public"), ("secret", "private"), ("plain", "public")] {
         let (s, v) = a.req("POST", "/v1/code/repos", Some(json!({ "owner": "ada", "name": name, "visibility": visibility })), ada).await;

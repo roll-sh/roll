@@ -1320,6 +1320,50 @@
             "repo_id": "rep_0123456789abcd"
           },
           "title": "masking"
+        },
+        {
+          "fields": [
+            "repo",
+            "action",
+            "comment.body",
+            "subject.kind"
+          ],
+          "kind": "comment",
+          "sample": {
+            "action": "created",
+            "comment": {
+              "acks": [
+                {
+                  "at": 1762000000,
+                  "bot": "bot_0123456789abcd",
+                  "handle": "rev"
+                }
+              ],
+              "author": {
+                "kind": "person",
+                "name": "Ada",
+                "user": "ada"
+              },
+              "body": "@rev the retry test is flaky",
+              "created_at": 1762000000,
+              "edited_at": null,
+              "id": "cmt_0123456789abcd",
+              "subject": {
+                "id": "chg_0123456789abcd",
+                "kind": "change",
+                "repo": "acme/app"
+              },
+              "tracking": false
+            },
+            "repo": "acme/app",
+            "repo_id": "rep_0123456789abcd",
+            "subject": {
+              "id": "chg_0123456789abcd",
+              "kind": "change",
+              "repo": "acme/app"
+            }
+          },
+          "title": "comment"
         }
       ],
       "source": "code",

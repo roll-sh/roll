@@ -106,7 +106,16 @@ impl Code {
         let hash = crate::hash_token(token);
         let Some((owner_id, name)) = store::token(self.db.sql(), &hash)? else { return Err(Error::Unauthorized) };
         let Some(o) = self.db.owner_by_id(&owner_id)? else { return Err(Error::Unauthorized) };
-        Ok(Caller::Owner { id: o.id, name: o.name, token: name, orgs: Default::default() })
+        // `agent:<run_as>` is the owner's bot of that handle (docs/code/bots.md §4.1): an
+        // unattended run, so the bot's own access (and, for a personal bot, its person's).
+        let bot = match name.strip_prefix("agent:") {
+            Some(h) => {
+                let b = crate::bots::bot_by_handle(self.db.sql(), &o.id, h)?.ok_or_else(crate::bots::bot_deleted)?;
+                Some(self.bot_caller(&o.id, &b.id, None)?)
+            }
+            None => None,
+        };
+        Ok(Caller::Owner { id: o.id, name: o.name, token: name, orgs: Default::default(), bot })
     }
 
     fn automation_client(&self) -> std::result::Result<reqwest::Client, HttpError> {

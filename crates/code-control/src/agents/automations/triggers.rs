@@ -116,6 +116,14 @@ fn code_event(kind: &str) -> EventInfo {
             &["ref", "pusher", "accepted"],
             json!({ "ref": "refs/heads/main", "before": "4b825dc642cb6eb9a060e54bf8d69288fbee4904", "after": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391", "pusher": "ada", "accepted": true, "reason": null }),
         ),
+        // `bots::comments`: a comment on a change or an issue (docs/code/bots.md §9.1).
+        "comment" => (
+            &["action", "comment.body", "subject.kind"],
+            json!({ "action": "created", "comment": { "id": "cmt_0123456789abcd", "subject": { "kind": "change", "id": change_id, "repo": "acme/app" },
+                "author": { "kind": "person", "user": "ada", "name": "Ada" }, "body": "@rev the retry test is flaky", "tracking": false,
+                "acks": [{ "bot": "bot_0123456789abcd", "handle": "rev", "at": 1_762_000_000 }], "created_at": 1_762_000_000, "edited_at": null },
+                "subject": { "kind": "change", "id": change_id, "repo": "acme/app" } }),
+        ),
         _ => (&[], json!({})),
     };
     let mut data = data;

@@ -197,6 +197,7 @@ async fn world() -> World {
         async move { a.req("POST", "/v1/code/owners/acme/tokens", Some(json!({ "name": name })), Some(ADMIN)).await.1["token"].as_str().unwrap().to_string() }
     };
     let owner = mint("me").await;
+    a.bot("acme", "bot", &[], Some(ADMIN)).await;
     let agent = mint("agent:bot").await;
     let owner_id = a.code.db.owner("acme").unwrap().unwrap().id;
     World { a, mock, owner, agent, owner_id, discord }

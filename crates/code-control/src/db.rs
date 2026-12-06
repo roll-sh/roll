@@ -583,6 +583,19 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("queue_entries", "credit", "TEXT"),
 ];
 
+/// An owner token as a request resolves it.
+#[derive(Clone, Debug)]
+pub struct TokenRow {
+    pub owner_id: String,
+    pub name: String,
+    /// A bot's token (`agent:<handle>`): the bot.
+    pub bot_id: Option<String>,
+    /// A turn's token: the turn it was minted for.
+    pub turn_id: Option<String>,
+    /// When it stops working (a turn's token), Unix seconds.
+    pub expires_at: Option<i64>,
+}
+
 impl Db {
     /// Open control.db in `sql`: create what's missing and bring old databases up to date.
     /// Every node of a cluster may do this at once.
@@ -610,12 +623,19 @@ impl Db {
             crate::trackers::SCHEMA,
             crate::profile::SCHEMA,
             crate::stars::SCHEMA,
+            crate::bots::SCHEMA,
         ] {
             sql.ensure_schema(schema)?;
         }
-        for (table, column, decl) in COLUMNS {
+        for (table, column, decl) in COLUMNS.iter().chain(crate::bots::COLUMNS) {
             sql.add_column(table, column, decl)?;
         }
+        // A token named `agent:<x>` is a bot's (docs/code/bots.md §4.1): ones from before bots
+        // name no bot record and go (roll isn't public: no compatibility path).
+        sql.migrate("agent_tokens_need_a_bot", |c| {
+            c.execute("DELETE FROM owner_tokens WHERE name LIKE 'agent:%' AND bot_id IS NULL", ())?;
+            Ok(())
+        })?;
         // Sandbox prices were per month (`monthly_cents`) before they were per running hour: the
         // column takes its new name and a price a month becomes one an hour (730 h, rounded up).
         // Every sandbox query read `hourly_cents`, so an old database answered 500 everywhere.
@@ -808,22 +828,25 @@ impl Db {
         })
     }
 
-    pub fn insert_token(&self, hash: &str, id: &str, prefix: &str, owner_id: &str, name: &str) -> Result<()> {
+    /// A new owner token; `bot_id` for a bot's (`agent:<handle>`).
+    pub fn insert_token(&self, hash: &str, id: &str, prefix: &str, owner_id: &str, name: &str, bot_id: Option<&str>) -> Result<()> {
         self.sql.execute(
-            "INSERT INTO owner_tokens (hash, owner_id, name, created_at, id, prefix) VALUES (?, ?, ?, ?, ?, ?)",
-            params![hash, owner_id, name, now(), id, prefix],
+            "INSERT INTO owner_tokens (hash, owner_id, name, created_at, id, prefix, bot_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            params![hash, owner_id, name, now(), id, prefix, bot_id],
         )?;
         Ok(())
     }
 
-    /// The owner and name of a token. Notes its use (at most once a minute per token), so a
-    /// lookup only writes once a minute.
-    pub fn token_owner(&self, hash: &str) -> Result<Option<(String, String)>> {
-        let found: Option<(String, String, Option<i64>)> = self
+    /// A token's owner, name and (a bot's) bot and turn. Notes its use (at most once a minute per
+    /// token), so a lookup only writes once a minute.
+    pub fn token_owner(&self, hash: &str) -> Result<Option<TokenRow>> {
+        let found: Option<(TokenRow, Option<i64>)> = self
             .sql
-            .query_row("SELECT owner_id, name, last_used_at FROM owner_tokens WHERE hash = ?", [hash], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .query_row("SELECT owner_id, name, last_used_at, bot_id, turn_id, expires_at FROM owner_tokens WHERE hash = ?", [hash], |r| {
+                Ok((TokenRow { owner_id: r.get(0)?, name: r.get(1)?, bot_id: r.get(3)?, turn_id: r.get(4)?, expires_at: r.get(5)? }, r.get(2)?))
+            })
             .optional()?;
-        let Some((owner_id, name, last_used)) = found else { return Ok(None) };
+        let Some((row, last_used)) = found else { return Ok(None) };
         let t = now();
         if last_used.is_none_or(|at| at < t - 60) {
             self.sql.execute(
@@ -831,7 +854,7 @@ impl Db {
                 params![t, hash, t - 60],
             )?;
         }
-        Ok(Some((owner_id, name)))
+        Ok(Some(row))
     }
 
     /// An owner's tokens (never the tokens themselves), newest first.

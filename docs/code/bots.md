@@ -1460,7 +1460,9 @@ listed in `skipped`, never cut silently.
 
 ## 8. The HTTP contract
 
-All routes are under `/v1/code`. Bodies and responses are exactly the TypeScript types in §10.6
+All routes are under `/v1/code`. What is built is the contract in `http-api.md` ("Bots"), the
+source of truth for its shapes; this section stays the design, and §8.6 lists where the build
+differs from it. Bodies and responses are exactly the TypeScript types in §10.6
 as JSON, field for field. Timestamps are Unix seconds. Errors use roll code's usual error body
 (`http-api.md`), with the codes below. A bot someone may not see is a 404, never a 403.
 
@@ -1550,14 +1552,14 @@ decide by method. The new paths under them are listed in `prefix-reviewed.txt` o
 | `PATCH /v1/code/changes/{id}/comments/{cid}` | its author | `{body}` → `Comment` | 403 | W |
 | `DELETE /v1/code/changes/{id}/comments/{cid}` | its author, admin | → 204 | | W |
 | `GET/POST/PATCH/DELETE /v1/code/work/{id}/comments[/{cid}]` | as above, for issues | as above | | R/W |
-| `PATCH /v1/code/work/{id}` (existing) | writer; bot (`delegate` of children of its goal only) | gains `assignee`, `delegate`, `parent_id`, `acceptance` | 400 `not_a_bot`, 403 `cannot_summon` | W |
+| `PATCH /v1/code/work/{id}` (existing) | writer; bot (`delegate` of children of its goal only) | takes `assignee` (a person's name), `delegate` (a bot's id), `parent_id`, `acceptance`; `WorkItem` answers `assignee` and `delegate` as `WorkPerson` objects, never bare ids | 400 `not_a_bot`, 403 `cannot_summon` | W |
 | `GET /v1/code/work/{id}/blockers` | reader | → `{blocked_by: WorkRef[]}` | | R |
 | `PUT /v1/code/work/{id}/blockers` | writer, bot (its goal's children) | `{blocked_by: string[]}` → same | 400 `cycle` | W |
 | `GET /v1/code/work/{id}/plan` | reader | → `Plan` | 404 | R |
 | `PUT /v1/code/work/{id}/plan` | writer, the goal's lead | `{text, children, budget_usd, base_rev}` → `Plan` | 409 `stale_rev` | W |
 | `POST /v1/code/work/{id}/plan/approve` | writer (a person) | `{rev}` → `Plan` | 403 `bot_approve`, 409 `stale_rev` | W |
-| `GET /v1/code/changes/{id}/bot-sessions`, `/v1/code/work/{id}/bot-sessions` | reader | → `SessionSummary[]` | | R |
-| `GET /v1/code/repos/{o}/{r}/mentionable?q=` | reader | → `Mentionable[]` (people and the bots the caller may summon here, 20) | | R |
+| `GET /v1/code/changes/{id}/bot-sessions`, `/v1/code/work/{id}/bot-sessions` | reader | → `Session[]`, whole: what every tracking comment shows, in one answer | | R |
+| `GET /v1/code/repos/{o}/{r}/mentionable?q=` | reader | → `Mentionable[]` (people and the bots the caller may summon here, 20; the delegate picker reads it too) | | R |
 | `POST /v1/code/changes/{id}/review-requests` (existing) | unchanged | a bot reviewer now opens a session | | unchanged |
 
 ### 8.4 Public and personal
@@ -1569,6 +1571,11 @@ These aren't routed: any node reads control.db. Each needs a catalogue row.
 | `GET /v1/code/owners/{owner}/bots` | anyone: `public` bots; members also `members` ones | → `PublicBot[]` | R |
 | `GET /v1/code/owners/{owner}/bots/{handle}` | as above | → `PublicBot` | R |
 | `GET /v1/code/owners/{owner}/bots/{handle}/activity?before=` | as above; only sessions in repos the caller can read | → `PublicActivity[]` | R |
+
+`PublicBot.stats` counts only sessions in repos the caller can read, and `PublicBot.home` names
+no machine. An unknown owner or a bot the caller may not see is a 404 for anyone, anonymous
+included: rolld passes `/v1/code` to roll code (`Access::Product`), and the catalogue's rows
+above decide a scoped token.
 | `GET /v1/code/bots/inbox` | a signed-in person | → `InboxItem[]`: their Needs-you across every owner | R |
 | `GET /v1/code/bots/digest?date=2026-12-06` | a signed-in person | → `Digest` for the owners they're in | R |
 
@@ -1580,6 +1587,23 @@ These aren't routed: any node reads control.db. Each needs a catalogue row.
   re-run `db.write` closure inserts nothing twice.
 - Relay commands carry the turn id as their command id, so a daemon never runs one twice
   (AGENTS.md, "Command ids are idempotency keys").
+
+### 8.6 As built (slices 1 and 2)
+
+Where the build differs from this design, both here and in `http-api.md`:
+
+- People are named by their owner name everywhere (`user`, `asked_by`, `started_by`,
+  `created_by`), never by a `usr_…` id.
+- The tracking comment says "Queued." until slice 3 runs turns (§5.2 says "Thinking…"). A
+  queued turn displays as `thinking`: the bot has it.
+- `comments.key` is stored with the comment: the same `key` from the same author returns it (200).
+- A handle may not end in `-`.
+- Editing a comment doesn't read its mentions again.
+- Not built yet: the comments' 429, the avatar upload, instructions and memory routes, settings,
+  the pool, the `bot` event, `mentionable`, and anything that runs a turn. A personal bot is
+  made whatever `personal_bots` says until settings exist (slice 7).
+- `GET …/comments` has no MCP tool yet (`no-tool.txt`); `comment_change`, `comment_work`,
+  `list_bots` and `bot_session` are tools.
 
 ---
 
@@ -2021,7 +2045,8 @@ export interface PoolSigninFinish { sealed: string }
 export interface Comment {
   id: string; subject: { kind: "change" | "work"; id: string; repo: string };
   author: { kind: "person"; user: string; name: string } | { kind: "bot"; bot: string; handle: string; owner: string };
-  body: string; tracking: boolean; acks: { bot: string; handle: string; at: number }[];
+  body: string; tracking: boolean;
+  acks: { bot: string; handle: string; session: string; turn: string; at: number }[]; // what each ack started
   created_at: number; edited_at: number | null;
 }
 export interface Acceptance { id: string; text: string; check: string | null }
@@ -2033,16 +2058,27 @@ export interface Plan {
 }
 export interface WorkRef { id: string; number: number; title: string; state: string }
 export interface Mentionable {
-  kind: "person" | "bot"; name: string; display_name: string; avatar: Avatar | null;
-  hold: string | null; // bots: why it would hold now, or null
+  kind: "person" | "bot";
+  id: string;             // a person's owner name; a bot's id
+  name: string;           // what follows the @: a person's name, a bot's handle (`owner/handle` from another owner)
+  owner: string | null;   // bots: whose bot
+  display_name: string; role: string | null; avatar: Avatar | null;
+  busy: number | null;    // bots: as Bot.busy
+  hold: string | null;    // bots: why it would hold now, or null
 }
+export interface WorkPerson { kind: "person" | "bot"; id: string; name: string; display_name: string }
+// WorkItem (lib/code-api.ts) gains `assignee: WorkPerson | null` and `delegate: WorkPerson | null` (slice 5).
 export interface PublicBot {
-  owner: string; handle: string; display_name: string; role: string; avatar: Avatar;
+  id: string; owner: string; handle: string; display_name: string; role: string; avatar: Avatar;
   can_lead: boolean; personal: boolean; made_by: string; provider: string; model: string | null;
-  display: DisplayState; created_at: number;
+  home: { kind: "machine" | "sandbox"; label: string }; // words a visitor may see: never a machine's name
+  display: DisplayState;
+  stats: { sessions: number; done: number; changes: number; last_at: number | null }; // in repos the caller reads
+  created_at: number;
 }
+export type ActivityKind = "landed" | "change" | "review" | "comment"; // later slices add more
 export interface PublicActivity {
-  session: string; subject: Subject; verb: string; display: DisplayState; at: number;
+  session: string; subject: Subject; kind: ActivityKind; verb: string; display: DisplayState; at: number;
 }
 export interface InboxItem { owner: string; bot: PublicBot; request: BotRequest; subject: Subject }
 export interface Digest {

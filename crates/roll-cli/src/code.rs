@@ -16,6 +16,7 @@ use serde_json::{Map, Value, json};
 use std::io::{BufRead, IsTerminal, Read, Write};
 use std::path::{Component, Path};
 
+mod bots;
 mod checkout;
 mod fallback;
 mod host_login;
@@ -197,6 +198,9 @@ pub enum Code {
     /// Repository webhooks: list, create, update, delete, ping, deliveries, redeliver.
     #[command(subcommand)]
     Webhooks(ops::WebhooksCmd),
+    /// Bots: named AI teammates people mention on changes and issues.
+    #[command(subcommand)]
+    Bot(bots::BotCmd),
     /// Post a commit status for external CI (`roll code status <repo> <rev> success --context ci`),
     /// or show a commit's statuses (`roll code status <repo> <rev>`).
     Status {
@@ -1443,6 +1447,7 @@ pub async fn run(api: &Api, json_out: bool, cmd: Code) -> anyhow::Result<()> {
         Code::Learnings(cmd) => return reviewer::learnings(&c, json_out, cmd).await,
         Code::Search { repo, query, regex, case, path, limit } => return reviewer::search(&c, json_out, &repo, &query, regex, case, path.as_deref(), limit).await,
         Code::Webhooks(cmd) => return ops::webhooks(&c, json_out, cmd).await,
+        Code::Bot(cmd) => return bots::bot(&c, json_out, cmd).await,
         Code::Status { repo, rev, state, context, url, description } => return ops::status(&c, json_out, &repo, &rev, state, context, url, description).await,
         Code::Blame { repo, path } => return ops::blame(&c, json_out, &repo, &path).await,
         Code::Jobs { change } => return ops::jobs(&c, json_out, &change).await,

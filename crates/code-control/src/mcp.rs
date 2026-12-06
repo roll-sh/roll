@@ -531,6 +531,10 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("get_change", "GET", "/v1/code/repos/{owner}/{repo}/changes/{number}"),
     ("list_changes", "GET", "/v1/code/repos/{owner}/{repo}/changes"),
     ("claim_work", "POST", "/v1/code/repos/{owner}/{repo}/work/claim"),
+    ("comment_change", "POST", "/v1/code/changes/{id}/comments"),
+    ("comment_work", "POST", "/v1/code/work/{id}/comments"),
+    ("list_bots", "GET", "/v1/code/agents/{owner}/bots"),
+    ("bot_session", "GET", "/v1/code/agents/{owner}/bots/{handle}/sessions/{id}"),
     ("heartbeat_work", "POST", "/v1/code/work/{id}/heartbeat"),
     ("heartbeat_work", "GET", "/v1/code/repos/{owner}/{repo}/work/{number}"),
     ("complete_work", "POST", "/v1/code/work/{id}/complete"),
@@ -797,6 +801,39 @@ fn every_tool() -> Vec<Value> {
             json!({ "thread": s("Thread id (th_…) to reply in"), "change": change, "path": s("File (new thread)"), "line": int("Line (new thread)"), "start_line": int("First line of a range (new thread)"), "side": json!({ "type": "string", "enum": ["new", "old"] }), "body": s("Comment (markdown; ```suggestion blocks allowed)") }),
             &["body"],
             false,
+        ),
+        // roll bots (docs/code/bots.md): the conversation on changes and issues, and the bots in it.
+        tool(
+            "comment_change",
+            "Comment on a change",
+            "Post in a change's conversation (comment starts a thread on a line). An @bot or @owner/bot in it summons that bot when you may write the repo: the answer's acks name each bot that took it.",
+            json!({ "change": change, "body": s("The comment (markdown)"), "key": s("Idempotency key: the same key again answers the comment it made (default: none)") }),
+            &["change", "body"],
+            false,
+        ),
+        tool(
+            "comment_work",
+            "Comment on a work item",
+            "Post in a work item's comments. An @bot or @owner/bot in it summons that bot when you may write the repo: the answer's acks name each bot that took it.",
+            json!({ "work": work, "body": s("The comment (markdown)"), "key": s("Idempotency key: the same key again answers the comment it made (default: none)") }),
+            &["work", "body"],
+            false,
+        ),
+        tool(
+            "list_bots",
+            "List bots",
+            "An owner's bots (named teammates that work on changes and issues when mentioned): each one's handle, role, model, home, what it's doing now (display) and how many sessions are busy.",
+            json!({ "owner": s("Owner whose bots these are") }),
+            &["owner"],
+            true,
+        ),
+        tool(
+            "bot_session",
+            "Read a bot's session",
+            "One bot's work on one subject (a change or an issue): whether it's open, its turns (who asked, what, and each one's state) and its tracking comment.",
+            json!({ "owner": s("Owner of the bot"), "bot": s("The bot's handle"), "session": s("Session id (bss_…)") }),
+            &["owner", "bot", "session"],
+            true,
         ),
         tool(
             "review",
@@ -1583,6 +1620,24 @@ async fn run(c: &Call<'_>, name: &str, args: &Value) -> std::result::Result<Outc
                 let id = c.change_id(args).await?;
                 pass(c.post(&format!("/v1/code/changes/{}/threads", seg(&id)), body_of(args, &["change", "thread"])).await)
             }
+        }
+        "comment_change" => {
+            let id = c.change_id(args).await?;
+            pass(c.post(&format!("/v1/code/changes/{}/comments", seg(&id)), body_of(args, &["change"])).await)
+        }
+        "comment_work" => {
+            let id = c.work_id(args).await?;
+            pass(c.post(&format!("/v1/code/work/{}/comments", seg(&id)), body_of(args, &["work"])).await)
+        }
+        "list_bots" => {
+            let owner = c.owner(args)?;
+            pass(c.get(&format!("/v1/code/agents/{}/bots", seg(owner))).await)
+        }
+        "bot_session" => {
+            let owner = c.owner(args)?;
+            let bot = str_arg(args, "bot").ok_or_else(|| fail("bot is required (its handle)"))?;
+            let session = str_arg(args, "session").ok_or_else(|| fail("session is required (bss_…)"))?;
+            pass(c.get(&format!("/v1/code/agents/{}/bots/{}/sessions/{}", seg(owner), seg(bot), seg(session))).await)
         }
         "review" => {
             let id = c.change_id(args).await?;

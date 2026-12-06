@@ -69,7 +69,7 @@ pub fn routes() -> Router<Arc<Code>> {
 /// Everyone else gets a 404, so they don't learn what's there.
 pub(super) fn readable(code: &Code, caller: &Caller, owner: &str) -> Result<Owner> {
     let o = code.owner_or_404(owner)?;
-    if !Code::owns(caller, &o.id) {
+    if !Code::acts_for(caller, &o.id) {
         return Err(Error::NotFound(format!("owner {owner}")));
     }
     Ok(o)
@@ -80,7 +80,7 @@ pub(super) fn readable(code: &Code, caller: &Caller, owner: &str) -> Result<Owne
 fn drivable(code: &Code, caller: &Caller, owner: &str) -> Result<Owner> {
     let o = code.owner_or_404(owner)?;
     match caller {
-        _ if Code::owns(caller, &o.id) => Ok(o),
+        _ if Code::acts_for(caller, &o.id) => Ok(o),
         Caller::Anonymous => Err(Error::Unauthorized),
         _ => Err(Error::Forbidden(format!("not allowed to drive {owner}'s agents"))),
     }

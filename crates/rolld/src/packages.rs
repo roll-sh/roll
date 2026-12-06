@@ -243,7 +243,7 @@ impl packages_control::Owners for RollOwners {
             // Resolved on this request (a registry token's handle re-resolved): an owner token
             // reaches only its own owner, as roll code's do (no orgs).
             Subject::OwnerToken { owner_id: own, owner, token } => {
-                perm_of(&code_control::Caller::Owner { id: own.clone(), name: owner.clone(), token: token.clone(), orgs: code_control::Orgs::default() }, owner_id)
+                perm_of(&code_control::Caller::Owner { id: own.clone(), name: owner.clone(), token: token.clone(), orgs: code_control::Orgs::default(), bot: None }, owner_id)
             }
             Subject::App { service } => {
                 if self.service_trusted(service, owner_id)? {
@@ -348,10 +348,13 @@ impl packages_control::Credentials for RollCredentials {
             let Some((owner_id, hash)) = rest.split_once(':') else { return Ok(None) };
             let (code, hash, owner_id) = (self.code.clone(), hash.to_string(), owner_id.to_string());
             return tokio::task::spawn_blocking(move || -> Result<Option<Caller>, String> {
-                let Some((own, token)) = code.db.token_owner(&hash).map_err(|e| e.to_string())? else { return Ok(None) };
-                if own != owner_id {
+                let Some(t) = code.db.token_owner(&hash).map_err(|e| e.to_string())? else { return Ok(None) };
+                // A bot's token (docs/code/bots.md §4.1) acts at the least of the bot's and its
+                // people's rights per repo, which a registry login can't carry: it doesn't log in.
+                if t.owner_id != owner_id || t.bot_id.is_some() || t.name.starts_with("agent:") || t.expires_at.is_some() {
                     return Ok(None);
                 }
+                let (own, token) = (t.owner_id, t.name);
                 let Some(o) = code.db.owner_by_id(&own).map_err(|e| e.to_string())? else { return Ok(None) };
                 Ok(Some(Caller { subject: Subject::OwnerToken { owner_id: o.id, owner: o.name, token }, grant: None, handle: Some(format!("code:{own}:{hash}")), internal: false }))
             })

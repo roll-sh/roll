@@ -148,6 +148,8 @@ impl Code {
     pub fn owns(caller: &Caller, owner_id: &str) -> bool {
         match caller {
             Caller::Admin => true,
+            // A bot owns nothing, not even its owner (docs/code/bots.md §4.1).
+            Caller::Owner { bot: Some(_), .. } => false,
             Caller::Owner { id, orgs, .. } => id == owner_id || orgs.get(owner_id).is_some_and(|o| o.manages),
             Caller::App { .. } | Caller::Anonymous => false,
         }
@@ -169,7 +171,7 @@ impl Code {
     /// owner, or an org member with `admin` on its repos, never an agent's token. As an error.
     pub fn check_manage(&self, caller: &Caller, r: &RepoRow) -> Result<()> {
         self.check_write(caller, r)?;
-        if Self::repo_permission(caller, &r.owner_id) != Some(crate::RepoPermission::Admin) {
+        if Self::permission_on(caller, r) != Some(crate::RepoPermission::Admin) {
             return Err(Error::Forbidden(format!("only {}'s admins change {}'s settings", r.owner, r.full_name())));
         }
         match caller.agent() {
@@ -204,11 +206,27 @@ impl Code {
     pub fn create_token(&self, caller: &Caller, owner: &str, name: &str) -> Result<Value> {
         let o = self.owner_or_404(owner)?;
         self.check_manages_owner(caller, &o, "create tokens for")?;
-        let token = new_token();
         let name = if name.trim().is_empty() { "token" } else { name.trim() };
+        // A token named `agent:<handle>` is a bot's: the bot must exist (docs/code/bots.md §4.1).
+        let bot = match name.strip_prefix("agent:") {
+            None => None,
+            Some(h) => {
+                let h = h.trim();
+                match crate::bots::bot_by_handle(self.db.sql(), &o.id, h)? {
+                    Some(b) => Some(b),
+                    None => return Err(Error::Coded(400, "no_bot", format!("There's no bot named {h}. Make it first: Bots → New bot."))),
+                }
+            }
+        };
+        let name = match &bot {
+            Some(b) => format!("agent:{}", b.handle),
+            None => name.to_string(),
+        };
+        let name = name.as_str();
+        let token = new_token();
         let id = crate::new_id("tok");
         let prefix: String = token.chars().take(8).collect();
-        self.db.insert_token(&hash_token(&token), &id, &prefix, &o.id, name)?;
+        self.db.insert_token(&hash_token(&token), &id, &prefix, &o.id, name, bot.as_ref().map(|b| b.id.as_str()))?;
         Ok(json!({ "token": token, "id": id, "prefix": prefix, "name": name, "owner": o.name, "created_at": now() }))
     }
 
@@ -276,7 +294,7 @@ impl Code {
         match caller {
             // A review app reads the repos it's installed on (private ones too).
             Caller::App { owner_id, repos, .. } if *owner_id == r.owner_id && (repos.is_empty() || repos.contains(&r.id)) => true,
-            _ => r.visibility == Visibility::Public || Self::repo_permission(caller, &r.owner_id).is_some(),
+            _ => r.visibility == Visibility::Public || Self::permission_on(caller, r).is_some(),
         }
     }
 
@@ -319,7 +337,7 @@ impl Code {
 
     pub fn check_write(&self, caller: &Caller, r: &RepoRow) -> Result<()> {
         match caller {
-            _ if Self::repo_permission(caller, &r.owner_id) >= Some(crate::RepoPermission::Write) => Ok(()),
+            _ if Self::permission_on(caller, r) >= Some(crate::RepoPermission::Write) => Ok(()),
             Caller::Anonymous => Err(Error::Unauthorized),
             _ => Err(Error::Forbidden(format!("no write access to {}", r.full_name()))),
         }

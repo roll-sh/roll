@@ -102,6 +102,15 @@ impl code_control::OrgReach for OrgReach {
         Ok(code_control::Orgs(Arc::new(map)))
     }
 
+    /// The orgs of the person behind a roll code owner (a bot's asker or person, docs/code/bots.md
+    /// §4.1): as [`Self::orgs`] for their account; nothing for an owner that's no one's.
+    fn orgs_of_owner(&self, code_owner: &str) -> Result<code_control::Orgs, String> {
+        match self.accounts.user_of_code_owner(code_owner).map_err(|e| e.to_string())? {
+            Some(user) => self.orgs(&user),
+            None => Ok(code_control::Orgs::default()),
+        }
+    }
+
     /// The orgs the person behind a roll code owner shows on their profile: their own choice, per
     /// membership (`PATCH /v1/orgs/{org}/members/me`).
     fn public_orgs(&self, code_owner: &str) -> Result<Vec<code_control::PublicOrg>, String> {

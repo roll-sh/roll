@@ -368,7 +368,7 @@ impl Code {
             // Only on repos it's installed on: every app can read public repos, but an app of
             // another owner approving (or blocking) them must not count.
             Caller::App { owner_id, repos, .. } => *owner_id == r.owner_id && (repos.is_empty() || repos.contains(&r.id)),
-            _ => Self::repo_permission(caller, &r.owner_id) >= Some(crate::RepoPermission::Write),
+            _ => Self::permission_on(caller, r) >= Some(crate::RepoPermission::Write),
         }
     }
 

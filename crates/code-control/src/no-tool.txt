@@ -146,3 +146,21 @@ GET /v1/code/review-apps/{id}/deliveries                                        
 POST /v1/code/review-apps/{id}/deliveries/{did}/redeliver                       an admin's: review apps hold an rla_ token
 POST /v1/code/review-apps/{id}/rotate                                           a credential: the new token is answered once
 GET /v1/code/threads/{id}                                                       get_change answers a change's threads in full
+POST /v1/code/agents/{owner}/bots                                               a person's: making a bot and choosing what it may reach
+DELETE /v1/code/agents/{owner}/bots/{handle}                                    a person's: deleting a bot
+GET /v1/code/agents/{owner}/bots/{handle}                                       list_bots answers each bot in full
+PATCH /v1/code/agents/{owner}/bots/{handle}                                     a person's: a bot's settings
+GET /v1/code/agents/{owner}/bots/{handle}/access                                the dashboard's bot settings: what a bot may reach
+PUT /v1/code/agents/{owner}/bots/{handle}/access                                a person's: what a bot may reach, within their own rights
+GET /v1/code/agents/{owner}/bots/{handle}/sessions                              no tool yet (bot_session reads one; slice 3 adds ask_bot)
+GET /v1/code/changes/{id}/bot-sessions                                          no tool yet (bot_session reads one)
+GET /v1/code/changes/{id}/comments                                              no tool yet (comment_change posts)
+DELETE /v1/code/changes/{id}/comments/{cid}                                     a person's: removing a comment in the conversation
+PATCH /v1/code/changes/{id}/comments/{cid}                                      a person's: editing their comment (a bot's tracking comment is edited by roll)
+GET /v1/code/owners/{owner}/bots                                                the public profile's bots (list_bots is the owner's own)
+GET /v1/code/owners/{owner}/bots/{handle}                                       the public profile's bot page
+GET /v1/code/owners/{owner}/bots/{handle}/activity                              the public profile's bot page
+GET /v1/code/work/{id}/bot-sessions                                             no tool yet (bot_session reads one)
+GET /v1/code/work/{id}/comments                                                 no tool yet (comment_work posts)
+DELETE /v1/code/work/{id}/comments/{cid}                                        a person's: removing a comment on an issue
+PATCH /v1/code/work/{id}/comments/{cid}                                         a person's: editing their comment (a bot's tracking comment is edited by roll)

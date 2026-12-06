@@ -328,7 +328,7 @@ async fn run_now(State(code): S, caller: Caller, Path((owner, id)): Path<(String
     match &caller {
         _ if Code::manages(&caller, &o.id) => {}
         Caller::Anonymous => return Err(Error::Unauthorized),
-        c if c.agent().is_some() && Code::owns(c, &o.id) => {
+        c if c.agent().is_some() && Code::acts_for(c, &o.id) => {
             if !found(&code, &o, &id)?.spec.allow_agents {
                 return Err(Error::Forbidden("this automation doesn't let agents run it (allow_agents)".into()));
             }
