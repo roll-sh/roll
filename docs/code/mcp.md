@@ -125,6 +125,11 @@ Repos are `"owner/repo"`. Changes are `"chg_…"` or `"owner/repo#N"`, and work 
 | `get_agent_automation_catalog` | every trigger and step kind, with each config's JSON Schema | `GET …/automations/catalog` |
 | `test_agent_automation` | what a spec would do with an event, saving and running nothing | `POST …/automations/test` |
 | `list_agent_sandboxes`, `stop_agent_sandbox`, `get_agent_sandbox_usage` | the owner's sandboxes; stop one (its billing stops); a month's running hours and price | `GET /agents/{owner}/sandboxes`, `POST …/{id}/stop`, `GET …/usage` |
+| `get_change_runs` | a change's CI runs at its head: each check's decision, outcome (exit code, or why it couldn't run and whose), summary, timings and cost; the failed ones listed | `GET /changes/{id}/runs` |
+| `list_ci_runs`, `get_ci_run` | a repo's runs, newest first, by change, check, status or stage; one run | `GET /repos/{owner}/{repo}/ci/runs`, `GET …/ci/runs/{number}` |
+| `read_ci_log` | a run's whole output, masked, a piece at a time (offset and limit, or the last `tail` bytes); call again from `next` to follow it | `GET …/ci/runs/{number}/log` |
+| `cancel_ci_run`, `rerun_ci_check` | stop a change's run; run its check again on the change's head (a fork's only after approve-run) | `POST …/ci/runs/{number}/cancel`, `POST …/rerun` |
+| `get_ci_usage` | what CI runs cost in a month: per repo and check, the provider's cost, roll's markup and the price | `GET /owners/{owner}/ci/usage`, `GET /repos/{owner}/{repo}/ci/usage` |
 
 The agents tools (docs/code/agents.md) take `owner`, and a `machine` by id (`mch_…`) or name.
 Commands take an optional `id`, the idempotency key (a fresh one by default). Whatever the

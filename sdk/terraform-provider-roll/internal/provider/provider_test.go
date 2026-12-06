@@ -63,11 +63,19 @@ type fakeRolld struct {
 }
 
 // tokenPolicy serves GET and PUT /v1/access/policy: a PUT replaces it, and the settings roll
-// always answers are there whether set or not.
+// always answers are there whether set or not. When reviews started is roll's, kept while they
+// stay on.
 func (f *fakeRolld) tokenPolicy(r *http.Request, write func(int, any)) {
 	if r.Method == http.MethodPut {
+		was, _ := f.accessPolicy["reviews"].(map[string]any)
 		f.accessPolicy = map[string]any{}
 		_ = json.NewDecoder(r.Body).Decode(&f.accessPolicy)
+		if reviews, ok := f.accessPolicy["reviews"].(map[string]any); ok {
+			reviews["since"] = float64(len(f.received) + 1)
+			if was != nil {
+				reviews["since"] = was["since"]
+			}
+		}
 	}
 	out := map[string]any{"max_days": nil, "require_expiry": false, "max_idle_days": nil, "approve_people": []any{}, "approval_rules": []any{}}
 	for k, v := range f.accessPolicy {
