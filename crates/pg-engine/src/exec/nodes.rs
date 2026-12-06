@@ -8748,11 +8748,23 @@ impl HashJoinNode {
                         None => return Ok(None),
                     },
                 };
-                let k = eval_all(&self.lkeys, &r, ctx)?;
-                if !fill_outer && k.iter().any(Value::is_null) {
-                    continue;
-                }
-                (r, super::pghash::combine(&k, &b.oktypes, Some(&b.cat)), None)
+                // (One key that is a column: hashed where it is, no vector made for it.)
+                let h = match &self.lkeys[..] {
+                    [Expr::Col(c, _)] if *c < r.len() => {
+                        if !fill_outer && r[*c].is_null() {
+                            continue;
+                        }
+                        super::pghash::combine(std::slice::from_ref(&r[*c]), &b.oktypes, Some(&b.cat))
+                    }
+                    _ => {
+                        let k = eval_all(&self.lkeys, &r, ctx)?;
+                        if !fill_outer && k.iter().any(Value::is_null) {
+                            continue;
+                        }
+                        super::pghash::combine(&k, &b.oktypes, Some(&b.cat))
+                    }
+                };
+                (r, h, None)
             } else {
                 let Some(rd) = b.outer.as_mut() else { return Ok(None) };
                 match b.hj.read(rd)? {
@@ -8766,14 +8778,15 @@ impl HashJoinNode {
                 return Ok(Some(row));
             }
             ctx.check()?;
-            let row: Row = match &b.ocols {
-                Some(c) => row
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, v)| if c.get(i).copied().unwrap_or(true) { v } else { Value::Null })
-                    .collect(),
-                None => row,
-            };
+            // (The columns nothing reads go as NULLs, in the row itself.)
+            let mut row = row;
+            if let Some(c) = &b.ocols {
+                for (v, &k) in row.iter_mut().zip(c.iter()) {
+                    if !k && !matches!(v, Value::Null) {
+                        *v = Value::Null;
+                    }
+                }
+            }
             let tlen = match tlen {
                 Some(l) => l,
                 None => {
