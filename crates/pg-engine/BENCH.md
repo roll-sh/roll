@@ -5427,6 +5427,38 @@ read's path but its projection's open.
 
 `tools/crash-binary.py` on n11 (seed 1, 7 rounds): ok.
 
+## Sorts and groupings, round 32: arithmetic keys by kernels on the row path, a merge's sources read a few rows at a call (2026-12-06, agent 362)
+
+HANDOFF "Sorts and groupings, round 32" has what it means. Lane C, plain dist builds on
+`c26fdc9f8d`, the bulk script's 1M rows, G user instructions a statement, each pair
+alternated twice in one hold (both passes within 0.007 G): **n23** `cand/a362-19`'s code,
+**k24** with arithmetic by kernels on the row path, **r24** with the merge's sources reading
+a few rows at a call too.
+
+| statement | n23 | k24 | | r24 | |
+|---|---|---|---|---|---|
+| the 100,000 groups (`GROUP BY a % 100000`) | 2.533 | 2.246 | -11.4% | 2.246 | +0.0% |
+| `SELECT id ... ORDER BY a % 1000, c DESC OFFSET 999999` | 5.135 | 4.858 | -5.4% | 4.776 | -1.7% |
+| the same `LIMIT 10` | 3.312 | 3.031 | -8.5% | 3.031 | +0.0% |
+| the window query (`PARTITION BY a % 1000 ORDER BY c`) | 9.801 | 9.539 | -2.7% | 9.372 | -1.8% |
+| `SELECT a ... ORDER BY a OFFSET 999999` | 2.466 | 2.470 | +0.2% | 2.388 | -3.3% |
+| `SELECT b ... ORDER BY b OFFSET 999999` | 3.784 | 3.787 | +0.1% | 3.696 | -2.4% |
+| `count(DISTINCT b)` | 5.356 | 5.360 | +0.1% | 5.270 | -1.7% |
+| `SELECT id, a ... ORDER BY a LIMIT 10 OFFSET 99990` (on tape) | 4.164 | 4.178 | +0.3% | 4.091 | -2.1% |
+| `SELECT id, a ... ORDER BY a LIMIT 10 OFFSET 19990` | 3.319 | 3.327 | +0.3% | 3.326 | +0.1% |
+| `SELECT b, id ... ORDER BY b LIMIT 10 OFFSET 19990` | 3.223 | 3.232 | +0.3% | 3.232 | -0.0% |
+| `SELECT a ... ORDER BY a LIMIT 10` | 0.774 | 0.774 | +0.0% | 0.774 | +0.0% |
+| `SELECT * ... ORDER BY c DESC, id LIMIT 10` | 2.471 | 2.472 | +0.0% | 2.472 | +0.0% |
+
+Results equal in every cell of both pairs. TPC-H SF1's 22 (a warm-up pass, each query in its
+own window): n23 65.869 -> k24 65.865 G (q13 -0.6%, q20 -0.6%), k24 65.873 -> r24 65.860 G;
+every result hash equal in both.
+
+Against PostgreSQL 18.6 and pgrust (round 31's scouting numbers): the int sort 2.388 against
+1.948 and 3.059 (1.23x PostgreSQL), two keys 4.776 against 2.755 and 3.491 (1.73x), the
+100,000 groups 2.246 against 1.410 and 0.604 (3.72x pgrust), the window 9.372 against 4.307
+and 4.628 (2.18x), `count(DISTINCT b)` 5.270 against 5.146 and 2.895 (1.82x pgrust).
+
 ## A Sort under a LIMIT as tuplesort runs it: the heap, the tape or a quicksort by its memory (2026-12-06, agent 362)
 
 HANDOFF "A Sort under a LIMIT as tuplesort runs it" has what it means. The golden

@@ -28969,6 +28969,94 @@ part's processes each run once were not measured on PostgreSQL and are not count
 by the executor's shape they would be, as a plain Hash's input is. The cases above that vary on
 PostgreSQL itself stay the engine's one count.
 
+## Sorts and groupings, round 32: arithmetic keys by kernels on the row path, a merge's sources read a few rows at a call; count(DISTINCT) by hashing looked at and left (`cand/a362-20`, agent 362)
+
+`cand/a362-20`: two code commits (`fb078fffc2`, `780aedb6aa`) on `cand/a362-19t` and this section; BENCH "Sorts and
+groupings, round 32" has the tables. The coordinator's items after the bounded sort: the keys
+`eval` computed a row at a time in the two-key sort and the 100,000 groups (about 0.66 G
+each), the rows a merge reads back from its runs (0.37 G of the int sort), and whether
+`count(DISTINCT text)` can hash where pgrust does.
+
+**1. Arithmetic by kernels on the row path** (`nodes::arith_kernels`, `eval_with`; first
+commit). `eval` of `a % 100000` for a row evaluated both operands into values, checked the
+call's strictness and called the function through its definition: about 600 instructions.
+`kernel::K::Int` and `K::Num` (integer + − × % and numeric + − ×: the kernels a scan's
+workers and filters use) read the operands as numbers and make the result, and leave what
+isn't plain numbers to `eval`: a zero divisor, an overflow, a value past an i128. Three
+places that evaluate expressions a row at a time compile such expressions once and call
+`eval_with(kernel, expr, row)`, which falls back to `eval` when the kernel declines:
+- a grouping's keys (`AggNode::run`'s row path; the kernels kept on the node,
+  `AggNode::key_kernels`, so a correlated SubPlan's runs don't compile them again);
+- a projection's outputs that aren't moved columns (`ProjectNode::kernels`, made at the
+  first row from the expressions as they are evaluated then; `project_moving`);
+- a sort's keys that aren't columns of its input (`ExtSort::kernels`; `put`, `extend`).
+Only top-level calls that compile to `K::Int` or `K::Num` are taken; everything else is
+`eval`'s as before. Values, types, NULLs and errors are `eval`'s (the golden below).
+
+**2. A merge's sources read a few rows at a call** (`spill::RowReader::read_sized_rows`,
+`extsort::Merge::ahead`; second commit). The merge asked a run's reader for one row at a
+time: three requests for the buffer's next bytes (the tape word, the length, the row) and a
+decode. A source now decodes the rows that lie whole in the bytes it has read already, up to
+32 rows and 4 kB of them at a call, into a queue the heap takes from. The rows, their order
+and the tape model's reads (`TapeSim`, driven by what the heap takes) are unchanged; a run's
+reader never reads past its run. The row itself is still a vector a row: `Sorted::Merge`
+gives rows to its reader one by one.
+
+**3. `count(DISTINCT text)` by hashing: not done.** PostgreSQL's plan is `Aggregate` over
+`Sort` over `Seq Scan` (the planner presorts for the DISTINCT aggregate), so the sort is a
+plan node, and besides the count it shows in three places: EXPLAIN ANALYZE's Sort lines
+(`external merge  Disk: 23392kB`, the engine's too); the temporary file's size in
+`temp_file_limit`, `pg_stat_database.temp_bytes`, pg_stat_statements' temp blocks and
+`log_temp_files` (`exec/spill.rs` counts PostgreSQL's file size for each); and work_mem,
+which the sort honours by spilling and a hash set of every distinct value would not. A hash
+path would have to run the sort anyway under EXPLAIN ANALYZE, model the file's size without
+merging (possible for one merge pass from the runs' bytes, not for several, whose size
+follows the merge's order), and fall back to a sort when its set outgrows work_mem with part
+of the input already consumed. That is a second execution path for one aggregate shape with
+its own ways to differ from PostgreSQL; left unless the coordinator wants it under those
+limits.
+
+**Measured** (plain dist, lane C, 1M rows, user instructions; each step against the one
+before on `c26fdc9f8d`: n23 `cand/a362-19`'s code, k24 with the kernels, r24 with the
+merge's read too; alternated twice). Kernels: the 100,000 groups 2.533 -> 2.246 G (-11.4%),
+`ORDER BY a % 1000, c DESC` 5.135 -> 4.858 G (-5.4%), the same under `LIMIT 10` 3.312 ->
+3.031 G (-8.5%), the window query 9.801 -> 9.539 G (-2.7%); the other cells within +0.3%;
+TPC-H SF1's 22 65.869 -> 65.865 G. The merge's read: `ORDER BY a` 2.470 -> 2.388 G (-3.3%),
+the text sort -2.4%, two keys -1.7%, `count(DISTINCT text)` -1.7%, the window -1.8%, a
+bounded sort on tape -2.1%; sorts in memory and groupings level; the 22 65.873 -> 65.860 G.
+Every result equal, every TPC-H hash equal in both pairs. Against round 31's table: the int
+sort 1.23x PostgreSQL (2.388 against 1.948; pgrust 3.059), two keys 1.73x (4.776 against
+2.755), the 100,000 groups 3.72x pgrust (2.246 against 0.604), the window 2.18x PostgreSQL.
+
+**Checks.** Golden `a362_row_kernels` recorded from 18.6: projections, grouping keys and
+sort keys of integer and numeric arithmetic over int2 / int4 / int8 / numeric columns and
+their mixes, the results' types, NULLs, and seven statements whose rows raise division by
+zero or an out-of-range error; groupings on the row path (an aggregate that isn't made
+in parts, a hash table that spills, with its EXPLAIN ANALYZE line) and projections with a
+column passed through beside the arithmetic. The sort goldens (`a362_sort_scan`, `a362_bounded_sort`,
+`a132_sort_spill`) cover the merge. Checked quick-check on `4967103e18`: all ok (458 tests in 12 binaries, the
+same under `verify-checked`, regress 51148/51150 with none newly differing, isolation
+1647/1648, pg_dump 14609); the code commits have that tree but for the golden's two files,
+which grew after it (below), and the `a362_` goldens pass on them. `crash-binary.py` on r24:
+ok. Mutants, each failing a golden: a kernel's refusal taken as NULL; a grouping's keys
+taking each other's kernels; a projection's output taking its neighbour's kernel; a merge's
+source handing out its rows read ahead last first; a source losing the second row it reads
+ahead. The second and third passed the golden's first version, whose groupings were all
+aggregated in parts and whose projections moved no column, so neither reached the code the
+mutants changed: the statements above were added for them.
+
+`cand/a362-19`'s mutants, run after its hand-in: six fail `a362_bounded_sort` (no heap as
+memory runs out, tuples not counted as aset chunks, leaked tuples taken as freed, the rows
+put on tape in reverse, a freed datum giving nothing back, never going to tape). The
+seventh, workers dropping rows before the sort's heap is in use, passed the first version
+of the workers' test, whose bounds were too large for any chunk to drop a row;
+`cand/a362-19t` replaced the test (twenty 4 kB tuples at 64 kB), which the mutant fails.
+
+**Left.** The 100,000 groups: 3.72x pgrust, the rows' read 1.0 G and the hash table with its
+spill model the rest. The int sort: a vector a row out of the merge (the reader takes rows
+one at a time), and the run sorts. Two keys: PostgreSQL's quicksort for 1,000 key pairs of
+1,000 rows each.
+
 ## A Sort under a LIMIT as tuplesort runs it: the heap, the tape or a quicksort by its memory (`cand/a362-19`, agent 362)
 
 `cand/a362-19`: one code commit (`b031b50745` on origin's `5cede999e9`) and this section; BENCH "A Sort under a LIMIT as tuplesort
