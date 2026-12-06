@@ -282,10 +282,12 @@ const SHELL_PARTS_ONLY = [
 
 // Every page loads the app shell's static imports first, and Home is the page most visits start
 // on; a bundle keeps a module whole, so what they import is all of it. These stay out: the motion
-// library, and the product clients whose few calls the shell makes are in a file of their own
+// library, Base UI (the shell's dialogs and Home's Connect an agent load it when they first open,
+// components/lazy-dialogs.tsx), and the product clients whose few calls the shell makes are in a file of their own
 // (`SHELL_PARTS_ONLY`: access, accounts, apps, storage, NoSQL, Redis, search, code, secrets, the MCP gateway, a project's elevation
 // panel).
-it("nothing every page or Home loads imports the motion library or a whole product client", () => {
+/** The static import chains from `roots` that reach a module `bad` names (a package name, or a file). */
+function reaching(roots: string[], bad: (spec: string, file: string | null) => boolean): string[] {
   const src = fileURLToPath(new URL("..", import.meta.url));
   const resolve = (from: string, spec: string): string | null => {
     const base = spec.startsWith("@/") ? join(src, spec.slice(2)) : spec.startsWith(".") ? join(dirname(from), spec) : null;
@@ -300,7 +302,7 @@ it("nothing every page or Home loads imports the motion library or a whole produ
     return null;
   };
   const from = new Map<string, string>(); // file -> the file that imported it
-  const queue = [join(src, "components/app-shell.tsx"), join(src, "routes/dashboard/index.tsx")];
+  const queue = roots.map((r) => join(src, r));
   for (const root of queue) from.set(root, "");
   const found: string[] = [];
   while (queue.length) {
@@ -308,7 +310,7 @@ it("nothing every page or Home loads imports the motion library or a whole produ
     const text = readFileSync(file, "utf8");
     for (const [, spec] of text.matchAll(/^import(?!\s+type\b)[^;]*?from\s+"([^"]+)";/gm)) {
       const next = resolve(file, spec);
-      if (spec === "motion/react" || spec === "motion" || spec === "framer-motion" || (next && SHELL_PARTS_ONLY.some((m) => next === join(src, m)))) {
+      if (bad(spec, next && relative(src, next))) {
         const chain = [];
         for (let f = file; f; f = from.get(f)!) chain.unshift(relative(src, f));
         found.push(`${chain.join(" → ")} → ${spec}`);
@@ -320,5 +322,20 @@ it("nothing every page or Home loads imports the motion library or a whole produ
       }
     }
   }
+  return found;
+}
+
+it("nothing every page or Home loads imports the motion library, Base UI or a whole product client", () => {
+  const found = reaching(
+    ["components/app-shell.tsx", "routes/dashboard/index.tsx"],
+    (spec, file) => spec === "motion/react" || spec === "motion" || spec === "framer-motion" || spec.startsWith("@base-ui/") || (file !== null && SHELL_PARTS_ONLY.includes(file)),
+  );
   expect(found, "Load it with the code that needs it (`onDemand`, `lazy`, `import()`), or import the shell's part (`access-approvals.ts`, `apps-services.ts`, `storage-buckets.ts`…), not where the shell can reach it statically.").toEqual([]);
+});
+
+// The project canvas shows no menu or dialog before a click: its sheets, the deploy review and a
+// card's More menu load with its other on-demand parts (project-page.tsx's `ON_DEMAND`).
+it("the project canvas's first load has no Base UI", () => {
+  const found = reaching(["routes/dashboard/projects/$id.tsx"], (spec) => spec.startsWith("@base-ui/"));
+  expect(found, "Load the menu or dialog when it's first opened (`onDemand`, components/lazy-dialogs.tsx).").toEqual([]);
 });

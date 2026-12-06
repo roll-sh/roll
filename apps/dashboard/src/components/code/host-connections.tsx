@@ -16,6 +16,7 @@ type TokenHost = Exclude<HostKind, "github" | "git">;
 /** The account a connection acts as, in the host's terms, when it has one to say. */
 function account(c: HostConnection): string | null {
   if (c.kind === "bitbucket") return c.username ? `API token of ${c.username}` : "access token";
+  if (c.kind === "bitbucket-dc") return "HTTP access token";
   if (c.kind === "gitlab") return c.scheme === "oauth" ? "OAuth token" : "access token";
   if (c.kind === "azure") return c.scheme === "entra" ? "Entra token" : "personal access token";
   return "access token";

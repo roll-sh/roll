@@ -12,8 +12,10 @@ use base64::Engine as _;
 use code_forge::azure::{self, Client, Credential};
 use code_forge::event::RepositoryChange;
 use code_forge::{
-    ChangeState, CommitState, CommitStatus, Event, Forge, ForgeError, Headers, HookSpec, NewChange, PageRequest, RepoPath, Secret, Thread, MAX_BODY,
+    ChangeState, CommitState, CommitStatus, Event, Forge, ForgeError, Headers, HookSpec, NewChange, PageRequest, Position, RepoPath, Secret, Side, Thread,
+    Verdict, MAX_BODY,
 };
+use code_forge::body::Body as B;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -272,11 +274,22 @@ async fn one_pull_request_reads_in_full() {
     assert!(matches!(c.change(&path(), 43).await, Err(ForgeError::NotFound)));
 }
 
+/// Every reviewer's vote now, read from the pull request itself (a group votes for nobody).
+#[tokio::test]
+async fn reviewers_votes_are_read_from_the_pull_request() {
+    let (m, c) = pat().await;
+    let mut pr = pr_json(31, "active", "aa11");
+    pr["reviewers"] = json!([{ "uniqueName": "Ada@contoso.com", "vote": 10 }, { "uniqueName": "[web]\\Team", "vote": 10, "isContainer": true }, { "uniqueName": "bo@contoso.com", "vote": -10 }]);
+    m.json(&format!("GET {PRS}/31"), 200, pr);
+    let now = c.reviews(&path(), 31).await.unwrap();
+    assert_eq!(now.iter().map(|d| (d.id.as_str(), d.verdict)).collect::<Vec<_>>(), [("vote:ada@contoso.com", Verdict::Approve), ("vote:bo@contoso.com", Verdict::RequestChanges)]);
+}
+
 #[tokio::test]
 async fn pull_requests_open_close_and_take_comments() {
     let (m, c) = pat().await;
     m.json(&format!("POST {PRS}"), 201, pr_json(31, "active", "aa11"));
-    let new = NewChange { title: "Add search".into(), body: "y".repeat(5000), head: "agent/search".into(), base: "main".into(), draft: true };
+    let new = NewChange { title: "Add search".into(), body: B::new().roll("y".repeat(5000)), head: "agent/search".into(), base: "main".into(), draft: true };
     let made = c.open_change(&path(), &new).await.unwrap();
     assert_eq!(made.number, 31);
     let b = &m.seen("POST", PRS)[0].body;
@@ -296,15 +309,35 @@ async fn pull_requests_open_close_and_take_comments() {
 
     let threads = "/acme/My%20Shop/_apis/git/repositories/web/pullRequests/31/threads";
     m.json(&format!("POST {threads}"), 200, json!({ "id": 12, "comments": [{ "id": 1, "content": "hi" }] }));
-    let id = c.comment(&path(), Thread::Change(31), "roll: checks passed").await.unwrap();
+    let id = c.comment(&path(), Thread::Change(31), &B::new().roll("roll: checks passed")).await.unwrap();
     assert_eq!(id, "12.1");
     let b = &m.seen("POST", threads)[0].body;
-    assert_eq!(b["comments"][0]["content"], "roll: checks passed");
+    assert_eq!(b["comments"][0]["content"], B::new().roll("roll: checks passed").render(code_forge::HostKind::Azure).as_str());
     assert_eq!(b["comments"][0]["parentCommentId"], 0);
     m.json(&format!("PATCH {threads}/12/comments/1"), 200, json!({ "id": 1 }));
-    c.edit_comment(&path(), Thread::Change(31), &id, "roll: checks failed").await.unwrap();
-    assert_eq!(m.seen("PATCH", &format!("{threads}/12/comments/1"))[0].body, json!({ "content": "roll: checks failed" }));
-    assert!(matches!(c.comment(&path(), Thread::Issue(4), "x").await, Err(ForgeError::Unsupported { .. })));
+    c.edit_comment(&path(), Thread::Change(31), &id, &B::new().roll("roll: checks failed")).await.unwrap();
+    assert_eq!(m.seen("PATCH", &format!("{threads}/12/comments/1"))[0].body, json!({ "content": B::new().roll("roll: checks failed").render(code_forge::HostKind::Azure) }));
+    assert!(matches!(c.comment(&path(), Thread::Issue(4), &B::new().roll("x")).await, Err(ForgeError::Unsupported { .. })));
+
+    // roll's review: an active thread on the file's lines, a reply in it, resolved as fixed, and
+    // the vote of the identity the credentials are.
+    m.json(&format!("POST {threads}"), 200, json!({ "id": 13, "comments": [{ "id": 1 }] }));
+    let at = Position { path: "src/app.rs".into(), side: Side::New, line: 12, start_line: 10 };
+    assert_eq!(c.start_thread(&path(), 31, "aa11", &at, &B::new().roll("why?")).await.unwrap(), "13");
+    let b = &m.seen("POST", threads)[1].body;
+    assert_eq!((b["status"].clone(), b["threadContext"].clone()), (json!("active"), json!({ "filePath": "/src/app.rs", "rightFileStart": { "line": 10, "offset": 1 }, "rightFileEnd": { "line": 12, "offset": 1 } })));
+    m.json(&format!("POST {threads}/13/comments"), 200, json!({ "id": 2 }));
+    assert_eq!(c.reply(&path(), 31, "13", &B::new().roll("because")).await.unwrap(), "13.2");
+    m.json(&format!("PATCH {threads}/13"), 200, json!({ "id": 13 }));
+    c.resolve_thread(&path(), 31, "13", true).await.unwrap();
+    assert_eq!(m.seen("PATCH", &format!("{threads}/13"))[0].body, json!({ "status": "fixed" }));
+    m.json("GET /acme/_apis/connectionData", 200, json!({ "authenticatedUser": { "id": "6f9a2b1c-0000-4000-8000-000000000001", "providerDisplayName": "roll", "properties": { "Account": { "$type": "System.String", "$value": "roll@acme.example" } } } }));
+    m.json("GET /acme/_apis/connectionData", 200, json!({ "authenticatedUser": { "id": "6f9a2b1c-0000-4000-8000-000000000001", "properties": { "Account": { "$value": "roll@acme.example" } } } }));
+    let reviewer = "/acme/My%20Shop/_apis/git/repositories/web/pullRequests/31/reviewers/6f9a2b1c-0000-4000-8000-000000000001";
+    m.json(&format!("PUT {reviewer}"), 200, json!({ "vote": -5 }));
+    assert!(!c.set_verdict(&path(), 31, "aa11", Verdict::RequestChanges, &B::new().roll("fix it")).await.unwrap());
+    assert_eq!(m.seen("PUT", reviewer)[0].body, json!({ "vote": -5 }));
+    assert_eq!(c.whoami().await.unwrap().name, "roll@acme.example");
 }
 
 #[tokio::test]
@@ -582,6 +615,15 @@ fn a_pull_request_comment_reads_with_its_thread() {
     assert_eq!(c.author.as_deref(), Some("fabrikamfiber4@hotmail.com"));
     assert!(c.outside, "Azure can't say who can push");
     assert_eq!(azure::delivery(&fixture("pullrequest-comment.json")).unwrap().repository_id.as_deref(), Some("c2c2c2c2-dddd-eeee-ffff-a3a3a3a3a3a3"));
+
+    assert_eq!((c.thread.clone(), c.at.clone()), (Some(c.id.split('.').next().unwrap().to_string()), None), "a reply finds its thread by id");
+
+    // Votes come with an update, each named after its reviewer; a group votes for nobody.
+    let mut u: Value = serde_json::from_slice(&fixture("pullrequest-updated.json")).unwrap();
+    u["resource"]["reviewers"] = json!([{ "uniqueName": "ada@fabrikam.example", "vote": 10 }, { "uniqueName": "[Fabrikam]\\Reviewers", "vote": 10, "isContainer": true }]);
+    let all = azure::parse_all(&Headers(&[]), u.to_string().as_bytes()).unwrap();
+    let votes: Vec<_> = all.iter().filter_map(|e| match e { Event::Review(r) => Some((r.id.clone(), r.verdict, r.outside)), _ => None }).collect();
+    assert_eq!(votes, [("vote:ada@fabrikam.example".to_string(), Verdict::Approve, true)]);
 
     let mut v: Value = serde_json::from_slice(&fixture("pullrequest-comment.json")).unwrap();
     v["resource"]["comment"]["commentType"] = json!("system");

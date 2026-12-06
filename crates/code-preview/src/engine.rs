@@ -277,9 +277,10 @@ impl Engine {
         }
     }
 
-    /// Remove a container and whatever it ran; idempotent.
+    /// Remove a container, whatever it ran and the anonymous volumes its image's `VOLUME`s made;
+    /// idempotent.
     pub async fn remove(&self, id: &str) -> anyhow::Result<()> {
-        match self.call(Method::DELETE, &format!("/containers/{}?force=1", enc(id)), empty(), None).await {
+        match self.call(Method::DELETE, &format!("/containers/{}?force=1&v=1", enc(id)), empty(), None).await {
             Err(e) if e.downcast_ref::<DockerError>().is_some_and(|d| d.status == 404) => Ok(()),
             r => r.map(|_| ()),
         }

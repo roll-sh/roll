@@ -2,13 +2,13 @@
 //! [`ForgeError`] at once and the caller's durable queue retries what's retryable, waiting out a
 //! rate limit for as long as GitLab asked.
 
-use super::model::{Branch, Capped, DEVELOPER, Hook, Issue, Member, MergeRequest, Note, Project, Source, User};
+use super::model::{Branch, Capped, DEVELOPER, Discussion, Hook, Issue, Member, MergeRequest, Note, Project, Source, User};
 use super::webhook::signing_token;
 use crate::draft::{ChangeDraft, DraftState, WorkItemDraft};
 use crate::error::ForgeError;
 use crate::forge::{
-    CommitState, CommitStatus, Features, Forge, GitCredentials, HookSpec, HostKind, NewChange, Page, PageRequest, RemoteRepo, RepoPath, Secret,
-    Thread,
+    CommitState, CommitStatus, Features, Forge, GitCredentials, HookSpec, HostKind, NewChange, Page, PageRequest, Position, RemoteRepo, RepoPath,
+    Secret, Side, Thread, Verdict,
 };
 use crate::{MAX_BODY, MAX_PAGE, Result};
 use async_trait::async_trait;
@@ -305,6 +305,13 @@ impl Forge for Client {
         }
     }
 
+    /// A project or group access token's bot user, or the person's.
+    async fn whoami(&self) -> Result<crate::forge::Me> {
+        let me: User = self.get(self.endpoint(&["user"])?).await?;
+        let name = me.username.filter(|u| !u.is_empty()).ok_or_else(|| ForgeError::Invalid("GitLab's /user has no username".into()))?;
+        Ok(crate::forge::Me { name, id: me.id.map(|id| id.to_string()), product: None })
+    }
+
     /// Finds roll's hook by its URL; GitLab never returns a hook's tokens, so both are sent on
     /// every call (changing a hook's URL clears its token).
     async fn ensure_hook(&self, repo: &RepoPath, hook: &HookSpec) -> Result<String> {
@@ -365,14 +372,14 @@ impl Forge for Client {
         Ok(Page { items, next: p.next })
     }
 
-    async fn comment(&self, repo: &RepoPath, on: Thread, body: &str) -> Result<String> {
-        let note: Note = self.send(Method::POST, self.thread(repo, on, &["notes"])?, &json!({ "body": body })).await?;
+    async fn comment(&self, repo: &RepoPath, on: Thread, body: &crate::body::Body) -> Result<String> {
+        let note: Note = self.send(Method::POST, self.thread(repo, on, &["notes"])?, &json!({ "body": body.render(HostKind::GitLab) })).await?;
         Ok(note.id.to_string())
     }
 
-    async fn edit_comment(&self, repo: &RepoPath, on: Thread, id: &str, body: &str) -> Result<()> {
+    async fn edit_comment(&self, repo: &RepoPath, on: Thread, id: &str, body: &crate::body::Body) -> Result<()> {
         let id = number(id, "comment id")?.to_string();
-        self.call(Method::PUT, self.thread(repo, on, &["notes", &id])?, Some(&json!({ "body": body }))).await?;
+        self.call(Method::PUT, self.thread(repo, on, &["notes", &id])?, Some(&json!({ "body": body.render(HostKind::GitLab) }))).await?;
         Ok(())
     }
 
@@ -397,7 +404,7 @@ impl Forge for Client {
             "source_branch": new.head,
             "target_branch": new.base,
             "title": title,
-            "description": new.body,
+            "description": new.body.render(HostKind::GitLab),
         });
         match self.send::<MergeRequest>(Method::POST, url.clone(), &body).await {
             Ok(mr) => Ok(mr.draft(None)),
@@ -408,6 +415,99 @@ impl Forge for Client {
                 open.into_iter().find(|mr| !mr.is_fork()).map(|mr| mr.draft(None)).ok_or(ForgeError::Refused { status: 409, message })
             }
             Err(e) => Err(e),
+        }
+    }
+
+    /// A diff discussion, positioned against the merge request's diff as GitLab has it now (its
+    /// `diff_refs`); refused when `head` isn't that diff's head any more, or the line isn't in it.
+    async fn start_thread(&self, repo: &RepoPath, number: u64, head: &str, at: &Position, body: &crate::body::Body) -> Result<String> {
+        let mr: MergeRequest = self.get(self.thread(repo, Thread::Change(number), &[])?).await?;
+        let refs = mr.diff_refs.ok_or_else(|| ForgeError::Transient("GitLab hasn't prepared the merge request's diff yet".into()))?;
+        let (Some(base), Some(start), Some(tip)) = (refs.base_sha, refs.start_sha, refs.head_sha) else {
+            return Err(ForgeError::Transient("GitLab hasn't prepared the merge request's diff yet".into()));
+        };
+        if !tip.eq_ignore_ascii_case(head) {
+            return Err(ForgeError::Refused { status: 409, message: "the merge request's head moved on GitLab".into() });
+        }
+        let mut position = json!({
+            "position_type": "text",
+            "base_sha": base,
+            "start_sha": start,
+            "head_sha": tip,
+            "old_path": at.path,
+            "new_path": at.path,
+        });
+        match at.side {
+            Side::New => position["new_line"] = at.line.into(),
+            Side::Old => position["old_line"] = at.line.into(),
+        }
+        let d: Discussion = self.send(Method::POST, self.thread(repo, Thread::Change(number), &["discussions"])?, &json!({ "body": body.render(HostKind::GitLab), "position": position })).await?;
+        Ok(d.id)
+    }
+
+    async fn reply(&self, repo: &RepoPath, number: u64, thread: &str, body: &crate::body::Body) -> Result<String> {
+        let note: Note = self.send(Method::POST, self.thread(repo, Thread::Change(number), &["discussions", discussion(thread)?, "notes"])?, &json!({ "body": body.render(HostKind::GitLab) })).await?;
+        Ok(note.id.to_string())
+    }
+
+    async fn resolve_thread(&self, repo: &RepoPath, number: u64, thread: &str, resolved: bool) -> Result<()> {
+        let mut url = self.thread(repo, Thread::Change(number), &["discussions", discussion(thread)?])?;
+        url.query_pairs_mut().append_pair("resolved", if resolved { "true" } else { "false" });
+        self.call(Method::PUT, url, None).await?;
+        Ok(())
+    }
+
+    /// Who approves merge request `number` now: GitLab keeps one approval per person, listed whole
+    /// in one answer (`GET …/merge_requests/:iid/approvals`, `approved_by`). It names no head: an
+    /// approval is of the head it was given on, which only its event says (the caller's to know).
+    async fn reviews(&self, repo: &RepoPath, number: u64) -> Result<Vec<crate::event::ReviewDraft>> {
+        #[derive(serde::Deserialize)]
+        struct Approvals {
+            #[serde(default)]
+            approved_by: Vec<Approver>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Approver {
+            user: User,
+        }
+        let a: Approvals = self.get(self.thread(repo, Thread::Change(number), &["approvals"])?).await?;
+        Ok(a.approved_by
+            .into_iter()
+            .filter_map(|x| {
+                let who = x.user.username.filter(|u| !u.is_empty())?;
+                Some(crate::event::ReviewDraft {
+                    change: number,
+                    id: format!("approval:{who}"),
+                    author: Some(who),
+                    author_id: x.user.id.map(|id| id.to_string()),
+                    verdict: Verdict::Approve,
+                    body: String::new(),
+                    outside: true,
+                    head: None,
+                    url: None,
+                })
+            })
+            .collect())
+    }
+
+    /// GitLab's verdict is an approval, of `head` only. It has no request for changes over REST, so
+    /// that takes the approval back. Taking back one that isn't there is fine.
+    async fn set_verdict(&self, repo: &RepoPath, number: u64, head: &str, verdict: Verdict, _body: &crate::body::Body) -> Result<bool> {
+        match verdict {
+            Verdict::Approve => {
+                self.call(Method::POST, self.thread(repo, Thread::Change(number), &["approve"])?, Some(&json!({ "sha": head }))).await?;
+                Ok(false)
+            }
+            Verdict::Comment => match self.call(Method::POST, self.thread(repo, Thread::Change(number), &["unapprove"])?, None).await {
+                Ok(_) | Err(ForgeError::NotFound) => Ok(false),
+                Err(e) => Err(e),
+            },
+            // No request for changes over REST: the approval is taken back, and the caller's text
+            // says it.
+            Verdict::RequestChanges => match self.call(Method::POST, self.thread(repo, Thread::Change(number), &["unapprove"])?, None).await {
+                Ok(_) | Err(ForgeError::NotFound) => Ok(false),
+                Err(e) => Err(e),
+            },
         }
     }
 
@@ -447,6 +547,14 @@ fn project(repo: &RepoPath) -> Result<&str> {
         return Err(ForgeError::Invalid(format!("{path:?} isn't a GitLab project path")));
     }
     Ok(path)
+}
+
+/// A discussion's id: hex, as GitLab makes them.
+fn discussion(id: &str) -> Result<&str> {
+    if id.is_empty() || id.len() > 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(ForgeError::Invalid(format!("{id:?} isn't a GitLab discussion id")));
+    }
+    Ok(id)
 }
 
 fn number(id: &str, what: &str) -> Result<u64> {

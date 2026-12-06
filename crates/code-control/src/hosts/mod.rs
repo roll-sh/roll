@@ -13,12 +13,15 @@
 //! roll is the landing authority, as with GitHub: merge requests into the default branch become
 //! changes (a fork's untrusted), issues work items; the host's default branch follows roll's.
 
+pub(crate) mod commands;
 pub mod connections;
 pub(crate) mod inbox;
 pub(crate) mod ingest;
 pub(crate) mod mirror;
 pub(crate) mod outbox;
+pub(crate) mod reviews;
 pub(crate) mod sync;
+pub(crate) mod trust;
 
 pub use sync::Reconciled;
 
@@ -43,6 +46,11 @@ CREATE TABLE IF NOT EXISTS host_connections (
     username TEXT,
     workspace TEXT,
     token TEXT NOT NULL,
+    account TEXT,
+    account_note TEXT,
+    account_id TEXT,
+    product TEXT,
+    learned_at INTEGER,
     label TEXT,
     created_by TEXT,
     created_at INTEGER NOT NULL
@@ -126,6 +134,14 @@ pub struct Remote {
     /// budget and the next goes on (a huge history, or a host that keeps paging).
     #[serde(default)]
     pub catching_up: Option<String>,
+    /// What roll couldn't do on the host that a person should know, by merge request
+    /// (`#12: roll's approval on Gitea could not be withdrawn: …`); gone once it's done.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+    /// Which product the host is, where one kind is several (`gitea` or `forgejo`), as its
+    /// connection learned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub product: Option<String>,
     /// GitHub only: the App installation the repo goes through.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installation_id: Option<u64>,
@@ -179,6 +195,8 @@ pub(crate) fn remote_view(code: &Code, r: &RepoRow) -> Option<Remote> {
         default_branch_protected: link.default_branch_protected,
         hook_id: None,
         catching_up: None,
+        notes: Vec::new(),
+        product: None,
         installation_id: Some(link.installation_id),
     })
 }
@@ -273,6 +291,11 @@ pub struct Hosts {
     pub(crate) locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// One send to a repo's host at a time ([`outbox`]).
     pub(crate) outbox_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// What hosts said about who can push, for a short while ([`trust`]).
+    pub(crate) vouched: trust::Vouched,
+    /// Where each repo's rotation of merge requests to read verdicts of again goes on
+    /// ([`sync`]'s `verdicts_again`).
+    pub(crate) verdict_cursor: Mutex<HashMap<String, String>>,
     started: std::sync::atomic::AtomicBool,
 }
 
@@ -373,9 +396,9 @@ pub(crate) fn forge_error(e: code_forge::ForgeError) -> Error {
     match e {
         F::NotFound => Error::NotFound("the repository on the host (or the credentials can't see it)".into()),
         F::Unauthorized => Error::Unprocessable("the host refused the credentials".into()),
-        F::Unsupported { .. } | F::Invalid(_) => Error::Unprocessable(e.to_string()),
+        F::Unsupported { .. } | F::Invalid(_) | F::TooMany(_) => Error::Unprocessable(e.to_string()),
         F::Refused { .. } => Error::Unprocessable(e.to_string()),
-        F::RateLimited { .. } | F::Transient(_) => Error::Internal(anyhow::Error::new(e)),
+        F::RateLimited { .. } | F::Transient(_) | F::Incomplete(_) => Error::Internal(anyhow::Error::new(e)),
     }
 }
 
@@ -509,6 +532,8 @@ pub(crate) async fn prepare(code: &Code, owner_id: &str, source: &serde_json::Va
         default_branch_protected: protected,
         hook_id: None,
         catching_up: None,
+        notes: Vec::new(),
+        product: None,
         installation_id: None,
     };
     Ok(Prepared { kind, default_branch, private: repo.private, remote, login: if kind == HostKind::Git { login } else { None } })
@@ -563,7 +588,13 @@ impl Code {
             (Some(id), k) if k != HostKind::Git => id.clone(),
             _ => rm.path.clone(),
         };
-        let repo = forge.repository(&code_forge::RepoPath(by)).await.map_err(forge_error)?;
+        let repo = match forge.repository(&code_forge::RepoPath(by)).await {
+            // A host that can't find it by id now (Bitbucket Data Center past the repositories it
+            // reads for that): by its path.
+            Err(code_forge::ForgeError::Unsupported { .. }) => forge.repository(&code_forge::RepoPath(rm.path.clone())).await,
+            found => found,
+        }
+        .map_err(forge_error)?;
         self.check_host_url(&repo.clone_url)?;
         if rm.kind == HostKind::Git {
             // The remote must take the login too: its refs, read with it.
@@ -574,6 +605,8 @@ impl Code {
                 connections::set_repo_login(self, &r.id, l)?;
             }
         }
+        // Another connection may be another account, with other rights: ask the host again.
+        trust::forget(self, &r.id);
         update_remote(self, &r.id, |m| {
             m.connection = connection.clone();
             m.connected = true;

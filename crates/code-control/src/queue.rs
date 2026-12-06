@@ -431,6 +431,17 @@ impl Code {
         self.queue_view(r)
     }
 
+    /// Throw away what roll CI keeps for `r` here (`Runner::drop_repo`): the next checks start
+    /// from the default branch's tree. Audited as `ci_reset`.
+    pub async fn reset_ci(&self, r: &RepoRow, caller: &Caller) -> Result<()> {
+        let runner = self.runner.read().clone();
+        if let Some(runner) = runner {
+            runner.drop_repo(&r.id).await;
+        }
+        self.db.audit(&r.id, &caller.identity().unwrap_or_default(), "ci_reset", &json!({}))?;
+        Ok(())
+    }
+
     /// Running queue workers (one per repo with recent queue activity).
     pub fn queue_workers(&self) -> usize {
         self.queues.workers.lock().len()
