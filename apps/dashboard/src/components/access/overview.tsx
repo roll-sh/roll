@@ -1,5 +1,5 @@
 import { ChevronRight, Plug, ShieldCheck } from "lucide-react";
-import { useEffect, useState, type KeyboardEvent, type ReactNode } from "react";
+import { Suspense, useEffect, useState, type KeyboardEvent, type ReactNode } from "react";
 import {
   accessApi,
   CLIENT_NAMES,
@@ -52,16 +52,22 @@ import {
 import { useWorkspace } from "@/lib/workspace-store";
 import { Link } from "../link";
 import { btn, Connecting, CopyButton, danger, EmptyPanel, enterSubmits, ErrorNote, input, Panel, primary, useCopy } from "../ui";
-import { Builder } from "./builder";
 import { WhatWouldChange } from "./what-would-change";
-import { EnterprisePanel } from "./enterprise";
 import { MachineClients } from "./machine-clients";
 import { McpServers } from "./mcp-servers";
 import { WhoCan } from "./who-can";
 import { AccessShell, relative, usePoll } from "./shell";
+import { onDemand, useWarm } from "../on-demand";
+
+// A grant's rules editor opens on Edit, the enterprise panel is an operator's at the page's foot:
+// their code (and accounts' client) loads once the page is idle or when first shown.
+const Builder = onDemand(() => import("./builder").then((m) => m.Builder));
+const EnterprisePanel = onDemand(() => import("./enterprise").then((m) => m.EnterprisePanel));
+const LATER = [Builder, EnterprisePanel];
 
 /** `/dashboard/access`: how to connect a client, and every token and connection with what it may do. */
 export function AccessOverview() {
+  useWarm(LATER, true);
   const { data: grants, error, refresh } = usePoll(() => accessApi.tokens(), 10_000);
   const { data: me } = usePoll(() => accessApi.me(), 60_000);
   const { data: checkup, refresh: recheck } = usePoll(() => accessApi.checkup(), 60_000);
@@ -111,7 +117,11 @@ export function AccessOverview() {
           />
         )}
         {me?.kind === "operator" && <WhoCan />}
-        {me?.kind === "operator" && <EnterprisePanel />}
+        {me?.kind === "operator" && (
+          <Suspense fallback={null}>
+            <EnterprisePanel />
+          </Suspense>
+        )}
         <Workloads />
       </div>
     </AccessShell>
@@ -832,7 +842,13 @@ function EditGrant({ g, onDone }: { g: Grant; onDone: () => Promise<void> }) {
         <span className="block text-[12px] text-subtle">Name</span>
         <input value={name} onChange={(e) => setName(e.target.value)} maxLength={64} className={`${input} w-full`} />
       </label>
-      {catalog ? <Builder catalog={catalog} rules={rules} onChange={(r) => setRules(r)} /> : !error && <Connecting shape="lines" />}
+      {catalog ? (
+        <Suspense fallback={<Connecting shape="lines" />}>
+          <Builder catalog={catalog} rules={rules} onChange={(r) => setRules(r)} />
+        </Suspense>
+      ) : (
+        !error && <Connecting shape="lines" />
+      )}
       {admin && <WhatWouldChange change={{ token: g.id, rules }} disabled={rules.length === 0 || JSON.stringify(rules) === JSON.stringify(g.rules)} />}
       <ErrorNote error={error} />
       <div className="flex gap-2">

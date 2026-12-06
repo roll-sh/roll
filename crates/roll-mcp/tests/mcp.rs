@@ -436,9 +436,15 @@ async fn a_connections_url_picks_its_tools() {
         assert!(found["structuredContent"]["tools"][0]["inputSchema"].is_object());
         let ran = rpc(at(""), "tools/call", json!({ "name": "roll_run_read", "arguments": { "tool": "postgres_list_projects", "arguments": {} } })).await;
         assert_eq!((ran["isError"].as_bool(), &ran["structuredContent"]["items"][0]["id"]), (Some(false), &json!("pa")), "{ran}");
-        // A tool the token doesn't offer isn't there to run, whatever the run tool.
+        // A write isn't roll_run_read's to run.
         let refused = rpc(at(""), "tools/call", json!({ "name": "roll_run_read", "arguments": { "tool": "postgres_delete_project", "arguments": { "project": "pa" } } })).await;
         assert_eq!(refused["isError"], true, "{refused}");
+        // A tool the rules hide answers the gate's refusal, word for word what a call by its name
+        // gets (what it needs, where to widen it), not "no tool on this connection".
+        let hidden = rpc(at(""), "tools/call", json!({ "name": "roll_run", "arguments": { "tool": "postgres_delete_project", "arguments": { "project": "pa" } } })).await;
+        let named = rpc(at(""), "tools/call", json!({ "name": "postgres_delete_project", "arguments": { "project": "pa" } })).await;
+        assert_eq!((&hidden["content"][0]["text"], &hidden["structuredContent"]["needs"]["action"]), (&named["content"][0]["text"], &json!("delete")), "{hidden}");
+        assert!(hidden["content"][0]["text"].as_str().unwrap().contains("/dashboard/access/tokens/"), "{hidden}");
         // The operator's run of a write: roll_run_read refuses it, and a read-only connection lists no roll_run.
         let (_, _, op) = d.http(OPERATOR, Method::POST, &at(""), Some(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "roll_run_read", "arguments": { "tool": "postgres_delete_project", "arguments": { "project": "pa" } } } }))).await;
         assert!(op["result"]["content"][0]["text"].as_str().unwrap().contains("roll_run"), "{op}");
@@ -458,7 +464,7 @@ async fn a_connections_url_picks_its_tools() {
         assert_eq!(dropped["result"]["isError"], true, "{dropped}");
         // The audit log names the tool that ran, not the run tool.
         let log = d.audit_until(|l| l.as_array().is_some_and(|a| a.iter().any(|e| e["tool"] == "postgres_list_projects" && !e["grant_id"].is_null()))).await;
-        assert!(!log.as_array().unwrap().iter().any(|e| e["tool"].as_str().is_some_and(|t| t.starts_with("roll_"))), "{log}");
+        assert!(!log.as_array().unwrap().iter().any(|e| e["tool"] == "roll_run" || e["tool"] == "roll_run_read"), "{log}");
         // A tool this token ran lately is listed beside search mode's own, and runs directly; one it
         // may not use isn't, whatever it ran.
         let listed = names(&rpc(at(""), "tools/list", json!({})).await);
@@ -493,6 +499,38 @@ async fn a_connections_url_picks_its_tools() {
             assert!(!listed.contains(&not.to_string()), "secrets.security doesn't list {not}");
         }
     }
+}
+
+/// A token's MCP tool call is one audit row, its tool's: the gate writes no second `POST /v1/mcp`
+/// row for it. A call that reaches no route (a search of the tools) keeps that row, naming the
+/// tool; other requests (a listing) keep theirs.
+#[tokio::test]
+async fn a_tool_call_is_one_audit_row() {
+    let d = Daemon::new();
+    let reader = d.token(json!([{ "product": "postgres", "resources": "*", "actions": { "read": "allow" } }])).await;
+    for (path, method, params) in [
+        ("/v1/mcp", "tools/call", json!({ "name": "postgres_list_projects", "arguments": {} })),
+        ("/v1/mcp?tools=search", "tools/call", json!({ "name": "roll_find_tools", "arguments": { "query": "projects" } })),
+        ("/v1/mcp", "tools/list", json!({})),
+    ] {
+        let (s, _, out) = d.http(&reader, Method::POST, path, Some(json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }))).await;
+        assert_eq!(s, StatusCode::OK, "{out}");
+    }
+    let mut rows = Vec::new();
+    for _ in 0..50 {
+        let (_, _, log) = d.http(OPERATOR, Method::GET, "/v1/access/audit", None).await;
+        rows = log.as_array().unwrap().iter().filter(|e| e["grant_name"] == "cursor" && e["source"] != "access").map(|e| (e["route"].as_str().unwrap_or("").to_string(), e["tool"].as_str().map(str::to_string))).collect();
+        if rows.len() >= 3 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    rows.sort();
+    assert_eq!(
+        rows,
+        [("/v1/mcp".to_string(), None), ("/v1/mcp".to_string(), Some("roll_find_tools".to_string())), ("/v1/projects".to_string(), Some("postgres_list_projects".to_string()))],
+        "one row a call"
+    );
 }
 
 /// Lockdown: an outside record's text never reaches the model (a fork's screenshot is a notice

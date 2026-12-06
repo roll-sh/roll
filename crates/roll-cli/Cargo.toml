@@ -117,6 +117,8 @@ async-trait.workspace = true
 roll-cluster.workspace = true
 # `tests/token.rs`: scoped tokens behind the real gate in process.
 roll-access.workspace = true
+# `tests/accounts.rs`: roll's accounts behind the real gate in process.
+roll-accounts.workspace = true
 roll-workspace.workspace = true
 # `tests/mcp_upstream.rs`: the MCP gateway behind the real gate in process.
 roll-mcp.workspace = true

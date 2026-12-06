@@ -3,7 +3,7 @@ import { ArrowLeft, CloudDownload, Database, FileUp, GitBranch, History, KeyRoun
 import { Link } from "@/components/link";
 import { useNavigate } from "@tanstack/react-router";
 import { Suspense, useCallback, useEffect, useState } from "react";
-import { parseAllowList } from "@/lib/apps-api";
+import { parseAllowList } from "@/lib/allow-list";
 import { formatBytes, formatUsd } from "@/lib/roll-api";
 import {
   formatCount,
@@ -27,17 +27,7 @@ import { SkeletonPanel } from "../loading";
 import { onDemand, useWarm } from "../on-demand";
 import { formatTime, fromLocalInput, now, POLL_MS, Segmented, toLocalInput } from "../redis/shared";
 import { ago, btn, Confirm, Connecting, CopyButton, EmptyPanel, ErrorNote, input, Offline, Panel, pressable, primary, Stats, useCopy } from "../ui";
-import { DataStreams } from "./data-streams";
-import { ImportPanel } from "./import";
-import { MigratePanel } from "./migrate";
-import { NewIndexPanel } from "./new-index";
-import { Templates } from "./templates";
-import { ApiKeys } from "./api-keys";
-import { BrowserSearch } from "./browser";
-import { AuditLog } from "./audit-log";
-import { IndexBrowser } from "./index-browser";
 import { SampleData } from "./sample-data";
-import { Remotes } from "./remotes";
 import { ClusterNav, useClusterTab, useClusterUse, type Tab } from "./cluster-nav";
 import { CredentialsOnce, keptNote, SearchStateDot, settingsOf, SettingsFields, stateLabel, useAction, useSearchClusters, type Run } from "./shared";
 import { presentSamples, type SampleId } from "@/lib/search-samples";
@@ -63,7 +53,18 @@ const Playground = onDemand(() => import("./playground").then((m) => m.Playgroun
 const PipelinesTab = onDemand(() => import("./pipelines").then((m) => m.PipelinesTab));
 const RelevanceTab = onDemand(() => import("./relevance").then((m) => m.RelevanceTab));
 const SnapshotsTab = onDemand(() => import("./snapshots").then((m) => m.SnapshotsTab));
-const TAB_CODE = [AnalyzeTab, InferenceTab, ConnectorsTab, SearchConsole, DiscoverTab, WatcherTab, PerformanceTab, Playground, PipelinesTab, RelevanceTab, SnapshotsTab];
+// The Indices and Settings tabs' panels: loaded with the other tabs' code, not with the page.
+const DataStreams = onDemand(() => import("./data-streams").then((m) => m.DataStreams));
+const Templates = onDemand(() => import("./templates").then((m) => m.Templates));
+const NewIndexPanel = onDemand(() => import("./new-index").then((m) => m.NewIndexPanel));
+const MigratePanel = onDemand(() => import("./migrate").then((m) => m.MigratePanel));
+const ImportPanel = onDemand(() => import("./import").then((m) => m.ImportPanel));
+const IndexBrowser = onDemand(() => import("./index-browser").then((m) => m.IndexBrowser));
+const BrowserSearch = onDemand(() => import("./browser").then((m) => m.BrowserSearch));
+const ApiKeys = onDemand(() => import("./api-keys").then((m) => m.ApiKeys));
+const Remotes = onDemand(() => import("./remotes").then((m) => m.Remotes));
+const AuditLog = onDemand(() => import("./audit-log").then((m) => m.AuditLog));
+const TAB_CODE = [AnalyzeTab, InferenceTab, ConnectorsTab, SearchConsole, DiscoverTab, WatcherTab, PerformanceTab, Playground, PipelinesTab, RelevanceTab, SnapshotsTab, DataStreams, Templates, NewIndexPanel, MigratePanel, ImportPanel, IndexBrowser, BrowserSearch, ApiKeys, Remotes, AuditLog];
 
 export function SearchClusterPage({ id }: { id: string }) {
   const navigate = useNavigate();
@@ -750,45 +751,55 @@ function IndicesTab({ cluster, samples, onSamples, onOpenConsole, onManageKeys, 
       {rows && <DataStreams cluster={cluster} indices={rows} onSelect={setSelected} />}
       {rows && <Templates cluster={cluster} onOpenConsole={onOpenConsole} />}
       {creating && (
-        <NewIndexPanel
-          cluster={cluster}
-          existing={rows?.map((r) => r.index) ?? []}
-          onClose={() => setCreating(false)}
-          onMade={() => void load()}
-          onOpenConsole={onOpenConsole}
-          onBrowserKeys={onBrowserKeys}
-          onCreated={async (index) => {
-            setCreating(false);
-            await load();
-            setSelected(index);
-          }}
-        />
+        <Suspense fallback={<SkeletonPanel rows={3} />}>
+          <NewIndexPanel
+            cluster={cluster}
+            existing={rows?.map((r) => r.index) ?? []}
+            onClose={() => setCreating(false)}
+            onMade={() => void load()}
+            onOpenConsole={onOpenConsole}
+            onBrowserKeys={onBrowserKeys}
+            onCreated={async (index) => {
+              setCreating(false);
+              await load();
+              setSelected(index);
+            }}
+          />
+        </Suspense>
       )}
-      {migrating && <MigratePanel cluster={cluster} existing={rows?.map((r) => r.index) ?? []} onClose={() => setMigrating(false)} onChanged={load} />}
+      {migrating && (
+        <Suspense fallback={<SkeletonPanel rows={3} />}>
+          <MigratePanel cluster={cluster} existing={rows?.map((r) => r.index) ?? []} onClose={() => setMigrating(false)} onChanged={load} />
+        </Suspense>
+      )}
       {importing && (
-        <ImportPanel
-          cluster={cluster}
-          existing={rows?.map((r) => r.index) ?? []}
-          onClose={() => setImporting(false)}
-          onImported={async (index) => {
-            await load();
-            setSelected(index);
-          }}
-        />
+        <Suspense fallback={<SkeletonPanel rows={3} />}>
+          <ImportPanel
+            cluster={cluster}
+            existing={rows?.map((r) => r.index) ?? []}
+            onClose={() => setImporting(false)}
+            onImported={async (index) => {
+              await load();
+              setSelected(index);
+            }}
+          />
+        </Suspense>
       )}
       {open && (
-        <IndexBrowser
-          key={open.index}
-          cluster={cluster}
-          index={open}
-          onClose={() => setSelected(null)}
-          onDeleted={() => {
-            setSelected(null);
-            load();
-          }}
-          onChanged={load}
-          onOpenConsole={onOpenConsole}
-        />
+        <Suspense fallback={<SkeletonPanel rows={4} />}>
+          <IndexBrowser
+            key={open.index}
+            cluster={cluster}
+            index={open}
+            onClose={() => setSelected(null)}
+            onDeleted={() => {
+              setSelected(null);
+              load();
+            }}
+            onChanged={load}
+            onOpenConsole={onOpenConsole}
+          />
+        </Suspense>
       )}
     </div>
   );

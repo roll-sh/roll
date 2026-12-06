@@ -3,7 +3,7 @@ import { Check, CircleHelp, ExternalLink, Pin, PinOff, Rocket, RotateCcw, X } fr
 import { useEffect, useMemo, useState } from "react";
 import { appsApi, FUNCTION_ROUTES, runFunctions, deploymentUrl, followChanges, followLog, formatMs, isPending, readProvenance, shortSha, stepDurations, TRIGGER_LABEL, type BuildStep, type Deployment, type DeployStatus, type DeployCommits, type Environment, type Explanation, type LogLine, type Provenance as BuildProvenance, type ProvenanceEnvelope, type ScanSummary, type Vulnerability } from "@/lib/apps-api";
 import { btn, Connecting, CopyButton, LoadError, panel, pressable, useCopy } from "../ui";
-import { PlanDetails } from "./new-service";
+import { PlanDetails } from "./plan-details";
 import { usePageVisible } from "./live";
 import { clock, DeployBadge, LogView, message, since, SureButton, type Runner } from "./shared";
 import { FolderDeploy } from "./folder-deploy";

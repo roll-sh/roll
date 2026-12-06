@@ -8,6 +8,7 @@ import type { PlacedResource } from "@/lib/workspace-api";
 import { KIND_LABEL, resourceKey } from "@/lib/workspace-resources";
 import { Dialog } from "../agents/ui/dialog";
 import { errorText } from "./previews-common";
+import { Flows } from "./preview-flows";
 import { Connecting, enterSubmits, Switch } from "../ui";
 import { copyPlain } from "@/lib/clipboard";
 
@@ -746,6 +747,7 @@ function Form({
             <textarea value={states} onChange={(e) => setStates(e.target.value)} rows={3} placeholder='[{"name": "cart", "page": "/", "steps": [{"click": "#open-cart"}]}]' className={`${field} w-full py-1.5 font-mono text-[12px]`} spellCheck={false} />
           </Field>
         )}
+        {s.github.screenshot && <Flows projectId={projectId} />}
         {s.github.screenshot && (
           <Field label="Hidden in screenshots" note="CSS selectors blanked before each screenshot (a clock, an ad), one per line; animations always stop first.">
             <textarea value={hide} onChange={(e) => setHide(e.target.value)} rows={2} placeholder=".clock" className={`${field} w-full py-1.5 font-mono text-[12px]`} spellCheck={false} />

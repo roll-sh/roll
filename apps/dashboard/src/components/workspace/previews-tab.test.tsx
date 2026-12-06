@@ -110,7 +110,8 @@ describe("the Previews tab", () => {
     await u.click(within(list).getByRole("button", { name: "Checkout redesign: Ready" }));
 
     api.sleep.mockResolvedValue({ ...preview, state: "sleeping", services: [{ ...preview.services[0], state: "sleeping" }] });
-    await u.click(screen.getByRole("button", { name: "Sleep" }));
+    // The sheet loads on its first opening (previews.tsx).
+    await u.click(await screen.findByRole("button", { name: "Sleep" }));
     expect(api.sleep).toHaveBeenCalledWith("pv_abc");
     expect(await within(list).findByRole("button", { name: "Checkout redesign: Asleep" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Wake" })).toBeInTheDocument();

@@ -1388,6 +1388,10 @@ async fn each_service_reads_its_own_folder_and_its_variables_move_there_as_the_c
         let url = format!("{secrets}/secrets?path=/services/{worker}");
         async move { r.get(&url).await.as_array().unwrap().iter().map(|s| s["key"].as_str().unwrap().to_string()).collect::<Vec<_>>() }
     };
+    // A reference into another service's folder is a way to read it: roll secrets' reveal there.
+    let blind = token("blind", json!({ "read": "allow", "write": "allow" })).await;
+    let (s, e) = as_token(blind, reqwest::Method::PATCH, format!("{}/variables", env(&web)), Some(json!({ "set": { "CACHE": "${{ worker.WORKER_ONLY }}" } }))).await;
+    assert!(s == 403 && e.contains("WORKER_ONLY"), "{s} {e}");
 
     // Someone who may only read roll secrets: refused, and nothing moves.
     let reader = token("reader", json!({ "read": "allow", "reveal": "allow" })).await;
@@ -1478,7 +1482,7 @@ async fn each_service_reads_its_own_folder_and_its_variables_move_there_as_the_c
 /// production's: a preview that branched nothing gets none. A caller who may not link the
 /// resource moves the variables without the links; another service's `${{ web.REDIS_URL }}` never
 /// reads a link's key; an environment with data of its own gets its branches' URLs. Unlinking
-/// deletes the folder's keys. A linked bucket's access key, a credential of the link's own, is
+/// deletes the folder's keys, and a managed key's credential at once. A linked bucket's access key, a credential of the link's own, is
 /// issued by roll secrets per environment and per service: production's and staging's differ, a
 /// second service linking the bucket gets its own (rotating web's never ends it), a preview gets
 /// neither, and the link's old shared key is revoked once nothing that may hold it runs (with
@@ -1664,8 +1668,16 @@ async fn a_links_url_moves_into_the_folder_and_a_preview_gets_its_branchs_never_
     assert!(!folder_has("REDIS_URL").await);
     r.call(reqwest::Method::PUT, &link, Some(json!({}))).await;
     assert!(folder_has("REDIS_URL").await);
+    let linked_key = key_of(&values("production").await);
+    assert!(puts(linked_key.clone()).await, "production's key works while linked");
     r.call(reqwest::Method::DELETE, &format!("/v1/apps/services/{web}/links/bucket/assets"), None).await;
     assert!(!folder_has("AWS_ACCESS_KEY_ID").await && !folder_has("AWS_SECRET_ACCESS_KEY").await, "unlinked, the bucket's keys go");
+    // And their credential with them, at once: no grace after an unlink.
+    let began = Instant::now();
+    while puts(linked_key.clone()).await {
+        assert!(began.elapsed() < Duration::from_secs(60), "an unlinked key stops working");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
     if docker {
         shared_key_waits_for_its_instances(r, &project, &puts).await;
     }

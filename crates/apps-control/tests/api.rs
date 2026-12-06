@@ -9142,7 +9142,7 @@ async fn variables_move_into_the_services_folder_and_a_deploy_from_it_drops_roll
             true
         }
         // Production is protected: the first write opens a request, which is applied by hand.
-        async fn write_folder(&self, _: apps_control::integrations::Asker<'_>, _: &str, _: &str, _: &str, set: Vec<FolderVar>, _: Vec<String>, _: &str) -> anyhow::Result<FolderWrite> {
+        async fn write_folder(&self, _: apps_control::integrations::Asker<'_>, _: &str, _: &str, _: &str, set: Vec<FolderVar>, _: Vec<String>, _: bool, _: &str) -> anyhow::Result<FolderWrite> {
             let set = set.into_iter().map(|v| (v.name, v.value, v.sensitive));
             if ASKED.lock().is_empty() && KEYS.lock().is_empty() {
                 ASKED.lock().extend(set);
@@ -9227,7 +9227,7 @@ async fn a_link_to_a_template_database_reads_its_credentials_after_they_move() {
         async fn folder_available(&self, _: &str, _: &str, _: &str) -> bool {
             true
         }
-        async fn write_folder(&self, _: apps_control::integrations::Asker<'_>, _: &str, _: &str, service: &str, set: Vec<FolderVar>, _: Vec<String>, _: &str) -> anyhow::Result<FolderWrite> {
+        async fn write_folder(&self, _: apps_control::integrations::Asker<'_>, _: &str, _: &str, service: &str, set: Vec<FolderVar>, _: Vec<String>, _: bool, _: &str) -> anyhow::Result<FolderWrite> {
             WRITES.fetch_add(1, Ordering::SeqCst);
             anyhow::ensure!(!REFUSE.load(Ordering::SeqCst), "no write on the folder");
             KEYS.lock().extend(set.into_iter().map(|v| (service.to_string(), v.name, v.value, v.sensitive)));
@@ -12440,7 +12440,7 @@ async fn a_closed_networks_intercepted_connections_are_bounded() {
     let proxies = apps_control::runtime::egress::Proxies::new(dir.path().to_path_buf(), false);
     let i = Arc::new(FakeInterception::new("CA".into()));
     proxies.set_interception("net", Some(i.clone()));
-    let sock = proxies.socket_dir(&proxies.serve("net", &["api.stripe.com".to_string()]).unwrap()).join("s.sock");
+    let sock = proxies.socket_dir(&proxies.serve("net", &["api.stripe.com".to_string()], true).unwrap()).join("s.sock");
     // Each says CONNECT, then sends nothing: one served waits for its TLS handshake, holding its
     // place.
     let conns = (0..40).map(|_| {
@@ -13022,8 +13022,8 @@ async fn a_layer_caches_session_reaches_only_its_own_projects_prefix() {
         assert_eq!(denied, Err("AccessDenied".to_string()), "{what}");
     }
     cache.purge("prj_a").await.unwrap();
-    assert!(cache.objects("prj_a").await.unwrap().is_empty());
-    assert_eq!(cache.objects("prj_b").await.unwrap().iter().map(|o| o.key.as_str()).collect::<Vec<_>>(), ["prj_b/manifests/svc_b"]);
+    assert!(cache.objects("prj_a").await.unwrap().0.is_empty());
+    assert_eq!(cache.objects("prj_b").await.unwrap().0.iter().map(|o| o.key.as_str()).collect::<Vec<_>>(), ["prj_b/manifests/svc_b"]);
     assert_eq!(cache.projects().await.unwrap(), ["prj_b"]);
 }
 

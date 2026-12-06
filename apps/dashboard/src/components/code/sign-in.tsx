@@ -60,8 +60,9 @@ export function SignIn() {
   );
 }
 
-/** Paste a token now, whatever the server said or didn't (the agents' "Connecting…" that went wrong). */
-export function TokenButton({ label = "Use another token" }: { label?: string }) {
+/** Paste a token now, whatever the server said or didn't (the agents' "Connecting…" that went wrong).
+ *  `onSignedIn`: where to go once it's kept (the page reloads otherwise). */
+export function TokenButton({ label = "Use another token", onSignedIn }: { label?: string; onSignedIn?: () => void }) {
   const [open, setOpen] = useState(false);
   return (
     <>
@@ -69,12 +70,12 @@ export function TokenButton({ label = "Use another token" }: { label?: string })
         <KeyRound className="size-3.5" />
         {label}
       </button>
-      {open && <SignInDialog current={null} onClose={() => setOpen(false)} />}
+      {open && <SignInDialog current={null} onClose={() => setOpen(false)} onSignedIn={onSignedIn} />}
     </>
   );
 }
 
-function SignInDialog({ current, onClose }: { current: Caller | null; onClose: () => void }) {
+function SignInDialog({ current, onClose, onSignedIn }: { current: Caller | null; onClose: () => void; onSignedIn?: () => void }) {
   const [value, setValue] = useState(getToken() ?? "");
   const [error, setError] = useState<string | null>(current?.kind === "invalid" ? "The saved token isn't valid on this server." : null);
   const [busy, setBusy] = useState(false);
@@ -99,7 +100,8 @@ function SignInDialog({ current, onClose }: { current: Caller | null; onClose: (
       if (kind === "admin" || kind === "owner") {
         setToken(token, Boolean(info.auth?.operator));
         onClose();
-        window.location.reload();
+        if (onSignedIn) onSignedIn();
+        else window.location.reload();
         return;
       }
       setError("That token isn't valid on this server.");

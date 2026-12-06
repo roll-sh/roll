@@ -3,6 +3,7 @@ import { MessageSquarePlus, MousePointer2, Pause, Play } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { type NoteRecording, type Pictures, type ReplayData, Stage, isShell, shell } from "@/lib/preview-recording";
 import { notePicture, noteRecording, sessionPicture, sessionRecording } from "@/lib/previews-api";
+import { MakeFlow } from "./preview-flows";
 import { errorText } from "./previews-common";
 import { Connecting } from "../ui";
 
@@ -30,12 +31,13 @@ interface View {
  * Play runs it from the start, and the scrubber goes anywhere in it. With reduced motion there's
  * no Play: the note's moment, and the scrubber to step through.
  */
-export function NoteReplay({ previewId, note }: { previewId: string; note: string }) {
+export function NoteReplay({ previewId, note, projectId }: { previewId: string; note: string; projectId?: string }) {
   const [open, setOpen] = useState(false);
   return (
     <details className="mt-1.5" onToggle={(e) => setOpen(e.currentTarget.open)}>
       <summary className="cursor-pointer text-subtle hover:text-soft">What they did on the page before it</summary>
       {open && <Replay previewId={previewId} note={note} />}
+      {open && projectId && <MakeFlow projectId={projectId} from={{ preview: previewId, note }} />}
     </details>
   );
 }

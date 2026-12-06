@@ -9,7 +9,7 @@
 //! kept (the latest few hosts) for the environment to show.
 
 use parking_lot::Mutex;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -26,10 +26,15 @@ pub const NAME_PREFIX: &str = "roll-apps-egress-";
 const MAX_HEAD: usize = 16 << 10;
 /// Refused hosts kept for each list.
 const KEEP_REFUSED: usize = 20;
-/// The most connections one network's proxy holds at once (head being read, tunnel or plain
-/// request): past it a caller is closed at once, so an app can't make a node hold unbounded
-/// sockets and tasks for it. Well above what an app's pooled clients open.
+/// The most connections one network's proxies hold at once, whatever their lists (head being
+/// read, tunnel or plain request): past it a caller is closed at once, so an app can't make a
+/// node hold unbounded sockets and tasks for it. Well above what an app's pooled clients open.
 const MAX_CONNECTIONS: usize = 256;
+/// How long a proxy no live template names is kept after it was last asked for: a deploy asks
+/// for it before its template goes live.
+const UNNAMED_GRACE: Duration = Duration::from_secs(3600);
+/// How long the accept loop waits after an accept fails (out of file descriptors): never a spin.
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 
 /// A closed network's proxy for a list of hosts, named (SHA-256 of both): one proxy, its
 /// refusals and its relay belong to one network, never shared with another environment's.
@@ -45,6 +50,20 @@ pub fn digest(network: &str, hosts: &[String]) -> String {
 /// Where an instance sends what it may reach outside roll (`HTTP_PROXY`, `HTTPS_PROXY`).
 pub fn proxy_url(network: &str, hosts: &[String]) -> String {
     format!("http://{ALIAS}{}:{PORT}", digest(network, hosts))
+}
+
+/// The digest a proxy URL ([`proxy_url`]) names.
+pub fn digest_of_url(url: &str) -> Option<&str> {
+    url.strip_prefix("http://")?.strip_prefix(ALIAS)?.strip_suffix(&format!(":{PORT}"))
+}
+
+/// What a node's instances use of its environments' egress proxies ([`Proxies::reap`]): every
+/// proxy of `networks` (instances of an older deployment still run there, whose list this
+/// doesn't know), and the proxies `digests` names (their live templates').
+#[derive(Debug, Default)]
+pub struct InUse {
+    pub networks: HashSet<String>,
+    pub digests: HashSet<String>,
 }
 
 /// The relay's alias for `digest`.
@@ -120,11 +139,23 @@ impl Proxy {
     }
 }
 
+/// A proxy listening ([`Proxies::serve`]).
+struct Served {
+    proxy: Arc<Proxy>,
+    /// An environment's (not a build's): gone once nothing names it ([`Proxies::reap`]).
+    reaped: bool,
+    /// When it was last asked for.
+    asked: Mutex<std::time::Instant>,
+    accept: tokio::task::AbortHandle,
+}
+
 pub struct Proxies {
     dir: PathBuf,
     /// Connect to private addresses too (local development and tests).
     allow_private: bool,
-    serving: Mutex<HashMap<String, Arc<Proxy>>>,
+    serving: Mutex<HashMap<String, Served>>,
+    /// Each network's one bound on its proxies' connections ([`MAX_CONNECTIONS`]).
+    open: Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>,
     /// Each closed network's interception, for its proxies (one made later takes it too).
     intercepts: Mutex<HashMap<String, Arc<roll_intercept::Interceptor>>>,
     /// What each network's interception did, since this process started.
@@ -135,7 +166,7 @@ impl Proxies {
     /// Sockets under `dir`. A previous process's directories stay: a relay still running
     /// mounts one, and sees the socket made in it again ([`Proxies::serve`] replaces the file).
     pub fn new(dir: PathBuf, allow_private: bool) -> Proxies {
-        Proxies { dir, allow_private, serving: Mutex::new(HashMap::new()), intercepts: Mutex::new(HashMap::new()), counts: Arc::new(Mutex::new(HashMap::new())) }
+        Proxies { dir, allow_private, serving: Mutex::new(HashMap::new()), open: Mutex::new(HashMap::new()), intercepts: Mutex::new(HashMap::new()), counts: Arc::new(Mutex::new(HashMap::new())) }
     }
 
     /// What `network`'s interception did (none: nothing yet on this node).
@@ -167,8 +198,8 @@ impl Proxies {
                 }
             }
         };
-        for p in self.serving.lock().values().filter(|p| p.network == network) {
-            *p.intercept.lock() = i.clone();
+        for p in self.serving.lock().values().filter(|p| p.proxy.network == network) {
+            *p.proxy.intercept.lock() = i.clone();
         }
     }
 
@@ -177,15 +208,18 @@ impl Proxies {
         self.dir.join(digest)
     }
 
-    /// A proxy for `hosts` on `network` listening (made once a list): its digest.
-    pub fn serve(&self, network: &str, hosts: &[String]) -> anyhow::Result<String> {
+    /// A proxy for `hosts` on `network` listening (made once a list): its digest. `reaped`: an
+    /// environment's, which goes once no live template names it ([`Proxies::reap`]); a build's
+    /// stays with its network.
+    pub fn serve(&self, network: &str, hosts: &[String], reaped: bool) -> anyhow::Result<String> {
         let d = digest(network, hosts);
         let mut sorted = hosts.to_vec();
         sorted.sort();
         sorted.dedup();
         if let Some(p) = self.serving.lock().get(&d) {
             // The same name is the same network and list, or nothing.
-            anyhow::ensure!(p.network == network && p.hosts == sorted, "two egress lists named alike");
+            anyhow::ensure!(p.proxy.network == network && p.proxy.hosts == sorted, "two egress lists named alike");
+            *p.asked.lock() = std::time::Instant::now();
             return Ok(d);
         }
         let dir = self.socket_dir(&d);
@@ -201,12 +235,21 @@ impl Proxies {
         let listener = tokio::net::UnixListener::from_std(l)?;
         let intercept = self.intercepts.lock().get(network).cloned();
         let proxy = Arc::new(Proxy { network: network.to_string(), hosts: sorted, ports: WEB_PORTS.to_vec(), refused: Mutex::new(VecDeque::new()), intercept: Mutex::new(intercept), counts: self.counts.clone() });
-        self.serving.lock().insert(d.clone(), proxy.clone());
         let allow_private = self.allow_private;
-        let open = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
-        tokio::spawn(async move {
+        let open = self.open.lock().entry(network.to_string()).or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS))).clone();
+        let p = proxy.clone();
+        let accept = tokio::spawn(async move {
+            let proxy = p;
             loop {
-                let Ok((caller, _)) = listener.accept().await else { continue };
+                let caller = match listener.accept().await {
+                    Ok((c, _)) => c,
+                    // Out of file descriptors, say: the backlog stays readable, so a retry at
+                    // once would spin.
+                    Err(_) => {
+                        tokio::time::sleep(ACCEPT_BACKOFF).await;
+                        continue;
+                    }
+                };
                 // Past the cap: closed, never queued.
                 let Ok(permit) = open.clone().try_acquire_owned() else { continue };
                 let proxy = proxy.clone();
@@ -218,14 +261,64 @@ impl Proxies {
                     }
                 });
             }
-        });
+        })
+        .abort_handle();
+        self.serving.lock().insert(d.clone(), Served { proxy, reaped, asked: Mutex::new(std::time::Instant::now()), accept });
         Ok(d)
+    }
+
+    /// Environments' proxies nothing uses any more (a list changed, a service went), unasked for
+    /// [`UNNAMED_GRACE`]: their loops end and their sockets go. Their digests, for their relays.
+    pub fn reap(&self, used: &InUse) -> Vec<(String, String)> {
+        self.reap_after(used, UNNAMED_GRACE)
+    }
+
+    fn reap_after(&self, used: &InUse, grace: Duration) -> Vec<(String, String)> {
+        let gone: Vec<(String, Served)> = {
+            let mut all = self.serving.lock();
+            let stale: Vec<String> = all
+                .iter()
+                .filter(|(d, p)| p.reaped && !used.networks.contains(&p.proxy.network) && !used.digests.contains(*d) && p.asked.lock().elapsed() >= grace)
+                .map(|(d, _)| d.clone())
+                .collect();
+            stale.into_iter().filter_map(|d| all.remove(&d).map(|p| (d, p))).collect()
+        };
+        self.ended(gone)
+    }
+
+    /// Every proxy of `network`, its network gone: their digests, for their relays.
+    pub fn drop_network(&self, network: &str) -> Vec<(String, String)> {
+        let gone: Vec<(String, Served)> = {
+            let mut all = self.serving.lock();
+            let theirs: Vec<String> = all.iter().filter(|(_, p)| p.proxy.network == network).map(|(d, _)| d.clone()).collect();
+            theirs.into_iter().filter_map(|d| all.remove(&d).map(|p| (d, p))).collect()
+        };
+        self.intercepts.lock().remove(network);
+        self.ended(gone)
+    }
+
+    fn ended(&self, gone: Vec<(String, Served)>) -> Vec<(String, String)> {
+        let out: Vec<(String, String)> = gone
+            .into_iter()
+            .map(|(d, p)| {
+                p.accept.abort();
+                let _ = std::fs::remove_dir_all(self.socket_dir(&d));
+                (p.proxy.network.clone(), d)
+            })
+            .collect();
+        // A network with no proxy left keeps no bound or counts (connections in flight hold
+        // their permits on the semaphore they took).
+        let live: HashSet<String> = self.serving.lock().values().map(|p| p.proxy.network.clone()).collect();
+        let intercepting: HashSet<String> = self.intercepts.lock().keys().cloned().collect();
+        self.open.lock().retain(|n, _| live.contains(n));
+        self.counts.lock().retain(|n, _| live.contains(n) || intercepting.contains(n));
+        out
     }
 
     /// The hosts `network`'s proxy for `hosts` refused lately, oldest first (none: it isn't
     /// running).
     pub fn refused(&self, network: &str, hosts: &[String]) -> Vec<Refused> {
-        self.serving.lock().get(&digest(network, hosts)).filter(|p| p.network == network).map(|p| p.refused.lock().iter().cloned().collect()).unwrap_or_default()
+        self.serving.lock().get(&digest(network, hosts)).filter(|p| p.proxy.network == network).map(|p| p.proxy.refused.lock().iter().cloned().collect()).unwrap_or_default()
     }
 }
 
@@ -536,6 +629,23 @@ mod tests {
         // A closed build's list: any host, still only on web ports.
         let any = vec![ANY_PUBLIC.to_string()];
         assert!(allowed(&any, &WEB_PORTS, "registry.npmjs.org", 443) && !allowed(&any, &WEB_PORTS, "registry.npmjs.org", 22));
+    }
+
+    /// One network's lists share one bound, and an environment's list nothing names any more
+    /// goes (its socket too); a build's stays.
+    #[tokio::test]
+    async fn a_networks_lists_share_a_bound_and_unused_ones_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Proxies::new(dir.path().to_path_buf(), true);
+        let old = p.serve("n", &["a.example".into()], true).unwrap();
+        let new = p.serve("n", &["b.example".into()], true).unwrap();
+        let build = p.serve("b", &[ANY_PUBLIC.into()], false).unwrap();
+        assert_eq!(p.open.lock().len(), 2, "one bound a network");
+        let used = InUse { digests: [new.clone()].into(), ..Default::default() };
+        assert_eq!(p.reap_after(&used, Duration::ZERO), [("n".to_string(), old.clone())]);
+        assert!(!p.socket_dir(&old).exists() && p.socket_dir(&new).join("s.sock").exists() && p.socket_dir(&build).join("s.sock").exists());
+        assert_eq!(p.reap_after(&InUse::default(), Duration::ZERO), [("n".to_string(), new)]);
+        assert_eq!(p.open.lock().keys().collect::<Vec<_>>(), ["b"], "the build's stays");
     }
 
     /// A listed host the network's keys are bound to is intercepted (its CONNECT answered 200
