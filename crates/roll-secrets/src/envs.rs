@@ -744,6 +744,9 @@ impl Secrets {
                 c.execute("UPDATE environments SET slug = ? WHERE id = ?", [new, &env.id])?;
                 env.slug = new.to_string();
                 rewrite_references(c, &dek, self.keys()?, project, slug, new, caller, now)?;
+                // Notifications of this environment's events follow it (they name it by its slug,
+                // as the events feed does): never quiet, nor told of a new one that takes the name.
+                c.execute("UPDATE notifications SET environment = ? WHERE project_id = ? AND environment = ?", [new, project, slug])?;
                 audit::record(c, self.keys()?, project, caller, "environment.rename", Some(new), None, &[], &format!("renamed {slug} to {new}"), now)?;
             }
             one(c, env)

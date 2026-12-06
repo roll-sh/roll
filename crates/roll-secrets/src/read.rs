@@ -1902,10 +1902,59 @@ impl Secrets {
         if self.db.read(seen)? {
             return Ok(());
         }
-        let keys: Vec<String> = self.view(project, slug, at, caller, false, Action::Reveal)?.into_iter().map(|e| e.row.key).collect();
+        let entries = self.view(project, slug, at, caller, false, Action::Reveal)?;
+        let keys: Vec<String> = entries.iter().map(|e| e.row.key.clone()).collect();
         self.db.write(|c| {
             if !seen(c)? {
                 crate::audit::record(c, self.keys()?, project, caller, "secrets.revalidate", Some(slug), Some(at), &keys, &format!("revalidated {} (unchanged since its last read)", crate::write::plural(keys.len(), "value")), now)?;
+            }
+            Ok::<_, Error>(())
+        })?;
+        let rows: Vec<(String, String)> = entries.into_iter().map(|e| (e.row.id, e.row.project_id)).collect();
+        self.note_read(project, &rows, caller);
+        Ok(())
+    }
+
+    /// Rows a read gave out (`(id, project)`, a sharing project's too, an import's or a base's),
+    /// noted on each as its `last_read_at` and `last_read_by`: the reader, or `project:<id>` for a
+    /// reader in another project (who there isn't the row's project's to know). Health's `unread`
+    /// and insights' last read come from it, so a key read only through an import, a shared folder
+    /// or an ephemeral environment's base is read. At most once a minute a row, looked up in a
+    /// read first (a key read again within it costs no write); best effort, as the audit row is.
+    pub(crate) fn note_read(&self, project: &str, rows: &[(String, String)], caller: &Caller) {
+        if rows.is_empty() {
+            return;
+        }
+        if let Err(e) = self.note_read_rows(project, rows, caller) {
+            tracing::warn!(project, "noting when keys were read failed: {e}");
+        }
+    }
+
+    fn note_read_rows(&self, project: &str, rows: &[(String, String)], caller: &Caller) -> Result<()> {
+        use code_sql::ValueRef::{Int, Text};
+        const EVERY_MS: i64 = 60_000;
+        const CHUNK: usize = 500;
+        let marks = |n: usize| vec!["?"; n].join(", ");
+        let now = self.db.now_ms()?;
+        let since = now - EVERY_MS;
+        let of: BTreeMap<&str, &str> = rows.iter().map(|(id, p)| (id.as_str(), p.as_str())).collect();
+        let ids: Vec<&str> = of.keys().copied().collect();
+        let mut due: Vec<String> = vec![];
+        for chunk in ids.chunks(CHUNK) {
+            let args: Vec<code_sql::ValueRef<'_>> = chunk.iter().map(|id| Text(id)).chain([Int(since)]).collect();
+            due.extend(self.db.read(|c| c.query(&format!("SELECT id FROM secrets WHERE id IN ({}) AND (last_read_at IS NULL OR last_read_at < ?)", marks(chunk.len())), &args, |r| r.get::<_, String>(0)))?);
+        }
+        if due.is_empty() {
+            return Ok(());
+        }
+        let elsewhere = format!("project:{project}");
+        let (mine, theirs): (Vec<&str>, Vec<&str>) = due.iter().map(String::as_str).partition(|id| of.get(id) == Some(&project));
+        self.db.write(|c| {
+            for (ids, by) in [(&mine, caller.did()), (&theirs, elsewhere.as_str())] {
+                for chunk in ids.chunks(CHUNK) {
+                    let args: Vec<code_sql::ValueRef<'_>> = [Int(now), Text(by)].into_iter().chain(chunk.iter().map(|id| Text(id))).chain([Int(since)]).collect();
+                    c.execute(&format!("UPDATE secrets SET last_read_at = ?, last_read_by = ? WHERE id IN ({}) AND (last_read_at IS NULL OR last_read_at < ?)", marks(chunk.len())), &args)?;
+                }
             }
             Ok::<_, Error>(())
         })
@@ -2317,6 +2366,9 @@ pub(crate) struct Resolver<'a> {
     /// The entry asked for is a sensitive key opted in for this read's use (`Secrets::use_once`,
     /// checked by `consumer_entry`): it alone is read, never a sensitive key it references.
     pub opted_in: bool,
+    /// The rows read (`(id, project)`), referenced ones too: noted on them at `finish`
+    /// ([`Secrets::note_read`]).
+    read: Vec<(String, String)>,
 }
 
 /// How a read answers keys bound to hosts.
@@ -2338,7 +2390,7 @@ impl<'a> Resolver<'a> {
         // resolve, one key's reveal).
         let no_dynamic = caller.grants.untrusted();
         let branches = s.db.read(|c| envs::by_slug(c, project, slug))?.branches;
-        Ok(Resolver { s, project, dek, caller, resolve, consumer: consumer.into(), envs: HashMap::new(), views: HashMap::new(), done: HashMap::new(), stack: vec![], tainted: Default::default(), members: None, issued: BTreeMap::new(), capped: BTreeMap::new(), no_dynamic, deks: HashMap::new(), branches, withhold_bound: false, through_bound: HashMap::new(), by_key: false, keyed: HashMap::new(), opted_in: false })
+        Ok(Resolver { s, project, dek, caller, resolve, consumer: consumer.into(), envs: HashMap::new(), views: HashMap::new(), done: HashMap::new(), stack: vec![], tainted: Default::default(), members: None, issued: BTreeMap::new(), capped: BTreeMap::new(), no_dynamic, deks: HashMap::new(), branches, withhold_bound: false, through_bound: HashMap::new(), by_key: false, keyed: HashMap::new(), opted_in: false, read: Vec::new() })
     }
 
     /// `e`'s link, when it names a resource the read environment branched.
@@ -2389,6 +2441,7 @@ impl<'a> Resolver<'a> {
         if let Some(l) = self.followed(e) {
             return (Value::default(), Some(followed_problem(&l)));
         }
+        self.read.push((e.row.id.clone(), e.row.project_id.clone()));
         // By the environment's id, not its slug: a folder another project shares may have the same
         // slug and path as one of this project's.
         let id = format!("{}:{}:{}", e.row.env_id, e.row.path, e.row.key);
@@ -2565,6 +2618,7 @@ impl<'a> Resolver<'a> {
     /// Record the leases of the dynamic credentials this resolve issued; revoke them if that
     /// fails. Returns their ids.
     pub fn finish(self, _slug: &str) -> Result<Vec<String>> {
+        self.s.note_read(self.project, &self.read, self.caller);
         let issued: Vec<_> = self.issued.into_iter().filter_map(|((env_id, _, _, _), r)| r.ok().map(|(_, handle, link, at, id)| (env_id, handle, link, at, id))).collect();
         if issued.is_empty() {
             return Ok(vec![]);

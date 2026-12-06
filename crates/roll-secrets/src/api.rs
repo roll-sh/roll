@@ -119,7 +119,8 @@ pub fn router(s: Arc<Secrets>) -> Router {
         .route(&format!("{P}/notifications/{{id}}"), axum::routing::delete(delete_notification))
         .route(&format!("{P}/audit/verify"), get(verify_audit))
         .route(&format!("{P}/audit/sinks"), get(sinks).post(create_sink))
-        .route(&format!("{P}/audit/sinks/{{id}}"), axum::routing::delete(delete_sink))
+        .route(&format!("{P}/audit/sinks/{{id}}"), axum::routing::delete(delete_sink).patch(patch_sink))
+        .route(&format!("{P}/audit/sinks/{{id}}/test"), post(test_sink))
         .route(&format!("{P}/leaks"), post(scan_leaks))
         .route(&format!("{P}/scan"), post(scan_only))
         .route(&format!("{P}/validity"), post(check_validity))
@@ -1621,6 +1622,21 @@ async fn create_sink(State(s): S, Who(c): Who, Path(project): Path<String>, b: B
 async fn delete_sink(State(s): S, Who(c): Who, Path((project, id)): Path<(String, String)>) -> crate::Result<StatusCode> {
     blocking(s, move |s| s.delete_sink(&project, &id, &c)).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SinkChange {
+    paused: bool,
+}
+
+async fn patch_sink(State(s): S, Who(c): Who, Path((project, id)): Path<(String, String)>, b: Bytes) -> crate::Result<Response> {
+    let ch: SinkChange = body(&b)?;
+    Ok(ok(blocking(s, move |s| s.pause_sink(&project, &id, ch.paused, &c)).await?))
+}
+
+async fn test_sink(State(s): S, Who(c): Who, Path((project, id)): Path<(String, String)>) -> crate::Result<Response> {
+    Ok(ok(blocking(s, move |s| s.test_sink(&project, &id, &c)).await?))
 }
 
 #[derive(Deserialize)]

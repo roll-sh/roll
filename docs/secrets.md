@@ -1251,7 +1251,8 @@ environments and approvals"). Teams add, rename, reorder and delete their own en
   elevated admin's session gets 403; any other token, or a call through roll's MCP server even on
   the admin's own session, 403 `needs_session`), and it's refused (409
   `confirm_required`, naming up to five of them) while anything names the old or the new slug,
-  until it's changed or the rename is confirmed with `?confirm=<new slug>`. A name, an expiry or a
+  until it's changed or the rename is confirmed with `?confirm=<new slug>`. People's notifications
+  of the environment's events ("Being told") follow the rename in the same write. A name, an expiry or a
   max age is any admin's, as before.
 - **Name**: what the dashboard shows, 1–48 characters.
 - **Position**: the order of the dashboard's columns and of promotion (dev → staging → prod).
@@ -1634,7 +1635,13 @@ counts first, else its rule anywhere.
 and by whom, when its value was last read and by whom, how often in the last 30 days, and whether
 it's **stale**: unchanged for longer than the environment's `max_age_days`
 (`PATCH …/environments/{env} {max_age_days}`, 1–3650, `null` for never). Reads come from the audit
-log (reveal, export, resolve and sync pushes) over the last 90 days; nothing is decrypted. A stale
+log (reveal, export, resolve and sync pushes) over the last 90 days, and from the key's row: every
+read that gives out a value (a reveal, export or resolve, a one-time code, a sync's push, a
+placeholder's swap, a revalidation) notes `last_read_at` and `last_read_by` on the rows it read,
+wherever it read them through: an import, a folder another project shares (its reader shows as
+`project:<id>`; who there isn't this project's to know), an ephemeral environment's base, a
+reference. At most once a minute a row, looked up in a read first, so a hot key costs no write. The
+newer of the two is the last read; nothing is decrypted. A stale
 key is only flagged: it doesn't stop `roll run`, a deploy or a check.
 
 **Daily notices.** An environment with a notify URL (its protection policy's `notify_url`) gets one
@@ -1716,7 +1723,10 @@ identities (OIDC)"), `backup_failing` (the project's scheduled backup failed its
 newest one in its bucket is older than it should be: its maker may no longer back the project up,
 its bucket left the project, or it grew past what a restore takes; `key` the bucket, `environment`
 and `path` empty, the detail the run's error; gone at the next good run, see "Backup and
-restore"), `production_unprotected` (the project's `production` has no protection
+restore"), `sink_failing` (serious, the project's admins only: an audit sink whose deliveries have
+failed for over 30 minutes, so the SIEM is missing the project's rows, which wait for it; `key` its
+id, `environment` and `path` empty, the detail its host and last error; gone at the next delivery
+that works, or once it's paused or deleted; see "Audit log"), `production_unprotected` (the project's `production` has no protection
 policy, as projects made before new ones started with it protected: checks, sandboxes and
 untrusted previews may read it and nothing there needs approval; the detail names what reaches it,
 owners, admins and developers who name it by handle, and the checks and sandboxes that resolved it
@@ -1725,7 +1735,8 @@ dashboard's "Protect production" setting `{"protected": true, "approvals": 0}`),
 key past its `expires_at`, or a SaaS rotator whose registered credential has ended:
 `environment` empty, `key` its name), `rotation_failing` (a managed key's scheduled rotation fails: the
 database, vendor, product or rotator refused or didn't answer; the detail says why, the old
-credential keeps working, and the sweeper tries again; cleared by the next rotation that works),
+credential keeps working, and the sweeper tries again; cleared by the next rotation that works, or
+when the key's value or link changes: set by hand or unlinked, nothing is failing any more),
 `revoke_failing` (a credential roll retired, or a lease that ended, that it couldn't revoke yet: it
 still works until roll can; cleared once it does; also a public certificate whose revocation the CA
 hasn't taken yet, `environment` empty, `key` the registration's name; `GET …/rotations`, `roll secrets rotations` and
@@ -1769,7 +1780,8 @@ pushed it, `key` the sync's id, `detail` the key and its name at the target: the
 or deletes it now, so the platform keeps its last value in plain text until someone deletes it
 there; rotate it if its value matters), `operator_made` (a sync, a workload identity, a folder shared with
 another project (`key` the project), an open secret request or share link, a gateway, a live ACME
-binding, or a live placeholder, made as the operator account: "made by the
+binding, a live placeholder, or an audit sink (the admins' only, `environment` empty, `path` `/`,
+the detail its host, never its URL), made as the operator account: "made by the
 operator account: re-save to bind it to a person"; or a personal value the operator account was
 given, which nobody reads any more ("Secrets", `key` its key). Before makers
 were people, an admin's session made them as `operator`, which would act forever after the admin
@@ -1793,7 +1805,9 @@ only, and a name is registered again by someone else once its owner is renamed o
 still work; `key` is its id, `environment` and `path` empty, the detail the claim to add; see
 "Workload identities (OIDC)"),
 `stale`, then `unread` (nobody revealed, exported, resolved or synced it in 90 days,
-and it's older than that). Each `Finding` names the environment, folder and key where it's set,
+and it's older than that: its row's `last_read_at`, as Insights read it, so a read through an
+import, a shared folder or an ephemeral environment's base counts for the key read; keys read in
+their own folder in the 90 days before the column started with that read). Each `Finding` names the environment, folder and key where it's set,
 with a detail (the other environments, the reason, the date): never a value, and nothing is
 decrypted. Only what the caller may read is listed, and `weak` only where it may reveal.
 A plain key ("Plain keys") is never `exposed`, `weak` or `public`.
@@ -4503,7 +4517,7 @@ roll secrets promote --from development --to staging [KEY… | --all] [--dry-run
 roll secrets audit   [--key KEY] [--format csv|jsonl] | verify [--since TIME] [--file F --jwks F [--allow-unsigned-tail]]
 roll secrets events  [--kinds K,…] [--env ENV] [--after SEQ] [--follow]   # the events feed ("Events")
 roll secrets syncs   ls | add KIND --target name=value… | run ID | rm ID
-roll secrets sinks   ls | add URL [--from-start] [--format splunk|datadog|bearer] (token on stdin) | rm ID
+roll secrets sinks   ls | add URL [--from-start] [--format splunk|datadog|bearer] (token on stdin) | rm ID | test ID | pause ID | resume ID
 roll secrets purge   KEY [--before N] [--yes]   roll secrets retention 365|forever [--yes]   # say what they destroy, then ask for the environment's (purge) or project's (a shorter retention) name; refused off a terminal without --yes
 roll secrets leaks   [managed|off]           # leaks.rotate ("When a value leaks"); no argument shows it
 roll secrets insights [--unused]             roll secrets shares [--revoke ID]
@@ -8362,8 +8376,27 @@ days, and each project's rows are a hash chain roll signs hourly ("Tamper eviden
   `{sink, project, events: AuditEntry[]}`, signed like syncs and every roll webhook (`X-Roll-Sink`, `X-Roll-Timestamp`,
   `X-Roll-Signature-256: sha256=HMAC(secret, "ts.body")`, `X-Roll-Delivery`; the `whsec_…` secret is shown once and kept
   sealed). Each sink keeps a cursor; the sweeper claims a sink in a write before delivering, so no
-  two nodes send one batch, and a failed batch is sent again 5 minutes later. Deliveries go through
-  the same `PublicOnly` client as syncs. At most 10 sinks a project.
+  two nodes send one batch. Deliveries go through the same `PublicOnly` client as syncs. At most 10
+  sinks a project.
+- **Delivery.** Sinks have tasks of their own in rolld (four on each node, every 5 s), apart from
+  notices, syncs and backups, so a slow SIEM holds up nothing else and one tenant's endpoint holds
+  up one task for at most its timeout. Each pass takes the due sinks longest-waiting first, and
+  drains a sink that's behind batch after batch for up to 5 s (the pass for up to 20 s), renewing
+  its claim at each batch. A failed batch is sent again after 1, 2, 4… minutes, at most an hour
+  apart; the sink's `status` is `error` with its `error` (the host and what failed, never the URL),
+  `failing_since` and `retry_at`, and health says `sink_failing` once it has failed for 30 minutes.
+- **A test event**: `POST …/audit/sinks/{id}/test` (`roll secrets sinks test ID`, the dashboard's
+  send button) sends one event (`action` `sink.test`, `"test": true` beside `events`, no audit row in
+  it) as a batch goes, and answers `{ok, error}`; one that was taken is tried again at once. It is
+  audited (`sink.test`).
+- **Pause and delete.** `PATCH …/audit/sinks/{id} {paused}` (`roll secrets sinks pause|resume ID`)
+  holds a sink and later resumes it where it stopped, nothing skipped. A delete (`rm`) is the last
+  thing a sink sees: it first takes every row up to its own `sink.delete` (rows just written too:
+  they were all in before it), then goes, listed as `closing` until then; a pause likewise stops
+  after its own `sink.pause`. Either gives up after 10 minutes if the sink can't take them (a closing
+  one then goes); deleting a closing sink again drops it at once. So a SIEM always learns that its
+  stream was stopped, and what happened just before. Alert on silence too: the hourly
+  `audit.digest` rows are the heartbeat ("no `audit.digest` for 90 minutes").
 - **In a SIEM's own format**, as Doppler's and Infisical's log streams offer: `format` `splunk`
   (HTTP Event Collector: one event per line, `time` in seconds, `sourcetype` `roll:audit`,
   `Authorization: Splunk <token>`), `datadog` (the Logs intake: a JSON array of logs, `message` the
@@ -8811,7 +8844,9 @@ isn't in the workspace is 404.
 | `DELETE /notifications/{id}` | | 204 (the caller's own; an admin's, any) |
 | `GET /audit/sinks` | | `Sink[]` (`admin`) |
 | `POST /audit/sinks` | `{url, from_start?, format?, token?}` (an HTTPS endpoint, or on the canvas `bucket:<name>`, `search:<cluster>/<index>` or `stream:<id>/<topic>`; `format` `splunk`, `datadog` or `bearer` takes an HTTPS endpoint and its `token`, sealed) | 201 `Sink & {secret}` (shown once; a `Sink` names its `format`, never its token) |
-| `DELETE /audit/sinks/{id}` | | 204 |
+| `DELETE /audit/sinks/{id}` | | 204 (it takes the rows up to its own `sink.delete`, listed `closing`, then goes; a closing one is dropped at once) |
+| `PATCH /audit/sinks/{id}` | `{paused}` | `Sink` (`paused` after its own `sink.pause`; resumed where it stopped) |
+| `POST /audit/sinks/{id}/test` | | `{ok, error}` (one `sink.test` event, `"test": true`) |
 | `GET /v1/secrets/findings` | | `{project, project_name, findings: Finding[]}[]`: every project's findings the caller may read, projects with none left out |
 | `GET /health?code=` | | `Finding[]`, worst first: every standard environment's findings the caller may read (`read` on the project). A `Finding` is `{issue, level: "critical" \| "serious" \| "warning", environment, path, key, detail, owner?, decoy?, leak?: {found, first_at, last_at, rotatable}, dismissed?: {reason, comment?, by, at}, version?}` (`version`: the key's when the finding was made, on a finding about one stored key; the dashboard's fixes send it as `if_version`, so a key changed since isn't overwritten) ("Health") |
 | `POST /health/dismiss` | `{issue, environment, path, key, reason: "revoked" \| "false_positive" \| "used_in_tests" \| "wont_fix", comment?}` (the finding as `…/health` lists it; `comment` one line, at most 500 characters) | `{reason, comment?, by, at}` (`write` where it is, `admin` of the project for one with no environment; 404 for a finding the caller doesn't see now; audited as `health.dismiss`) |
@@ -9017,9 +9052,9 @@ type Reach = { environment: string; path: string; key: string | null; protected:
 type Holder = { id: string; name: string; actions: Action[]; expires_at: number | null; last_used_at: number | null; created_by: string };
 type Insights = { path: string; max_age_days: number | null; reads_since: number; keys: { key: string; version: number; updated_at: number; updated_by: string; last_read_at: number | null; last_read_by: string | null; reads_30d: number; stale: boolean }[] };
 type Required = { key: string; path: string; comment: string; type?: "url" | "int" | "port" | "bool" | "json" | "email"; pattern?: string; owner?: string /* who supplies it */; password?: { length: number; classes?: ("lower" | "upper" | "digit" | "symbol")[]; symbols?: string } };
-type Sink = { id: string; url: string; status: "new" | "ok" | "error"; error: string | null; cursor: number; delivered_at: number | null; created_at: number; created_by: string };
+type Sink = { id: string; url: string; status: "new" | "ok" | "error" | "paused" | "closing"; error: string | null; failing_since: number | null; retry_at: number | null; cursor: number; delivered_at: number | null; created_at: number; created_by: string };
 type ProjectFindings = { project: string; project_name: string; findings: Finding[] };
-type Finding = { issue: "decoy_used" | "production_unprotected" | "expired" | "rotation_failing" | "revoke_failing" | "missing" | "exposed" | "public" | "weak" | "unplaced" | "kubernetes_unscoped" | "operator_made" | "stored_cloud_key" | "expiring" | "certificate_expiring" | "stale" | "unread" | "unreferenced"; environment: string; path: string; key: string; detail: string; owner?: string; decoy?: Decoy }; // decoy: on decoy_used only (an admin's session's or the operator's), the key's Decoy
+type Finding = { issue: "decoy_used" | "production_unprotected" | "expired" | "rotation_failing" | "revoke_failing" | "missing" | "exposed" | "public" | "weak" | "unplaced" | "kubernetes_unscoped" | "operator_made" | "sink_failing" | "stored_cloud_key" | "expiring" | "certificate_expiring" | "stale" | "unread" | "unreferenced"; environment: string; path: string; key: string; detail: string; owner?: string; decoy?: Decoy }; // decoy: on decoy_used only (an admin's session's or the operator's), the key's Decoy
 type Rotation = { environment: string; path: string; keys: string[]; kind: string; ref: string; name: string; rotate_days: number | null; rotate_window: string | null; grace_minutes: number; issued_at: number | null; next_due: number | null; last_error: string | null; failed_at: number | null };
 type Rotator = { id: string; name: string; host: string; test: boolean; created_at: number; created_by: string }; // test: each value it issues is tested (`{"action": "test"}`) before it's served
 type SaasRotator = { id: string; name: string; vendor: "sendgrid" | "twilio" | "okta" | "entra" | "auth0" | "gitlab" | "openai" | "datadog" | "cloudflare" | "databricks" | "confluent" | "sonarqube" | "jenkins" | "salesforce" | "prismacloud" | "paddle" | "cognito"; target: Record<string, unknown>; credential_expires_at?: number; created_at: number; created_by: string };
