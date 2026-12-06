@@ -3658,22 +3658,7 @@ async fn the_checkup_names_what_needs_attention() {
     for t in [&wide, &fit] {
         assert_eq!(d.call(t, Method::GET, "/v1/projects", None).await.0, StatusCode::OK);
     }
-    // The audit writer records the calls after they're answered, and when each token was last
-    // used is written by another task (the checkup reads both): wait for all of it, not a fixed
-    // time.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    loop {
-        let audited = [&wide_id, &fit_id].iter().all(|id| d.access.store.activity().unwrap().contains_key(id.as_str()));
-        let mut used = true;
-        for id in [&wide_id, &fit_id] {
-            used &= d.call(OPERATOR, Method::GET, &format!("/v1/access/tokens/{id}"), None).await.1["last_used_at"].is_i64();
-        }
-        if audited && used {
-            break;
-        }
-        assert!(std::time::Instant::now() < deadline, "the calls were never audited");
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
+    used_and_audited(&d, &[&wide_id, &fit_id]).await;
     let kinds = |list: &Value, id: &str| -> Vec<String> {
         list["tokens"].as_array().unwrap().iter().find(|e| e["grant"]["id"] == id).map(|e| e["findings"].as_array().unwrap().iter().map(|f| f["kind"].as_str().unwrap().to_string()).collect()).unwrap_or_default()
     };
@@ -3717,6 +3702,48 @@ async fn the_checkup_names_what_needs_attention() {
     assert!(listed(&d.call(OPERATOR, Method::GET, "/v1/access/checkup", None).await.1), "a live person's token is checked");
     d.people.remove("usr_gone");
     assert!(!listed(&d.call(OPERATOR, Method::GET, "/v1/access/checkup", None).await.1), "a disabled person's token isn't");
+}
+
+/// The audit writer records calls after they're answered, and when each token was last used is
+/// written by another task (the checkup reads both): wait for all of it, not a fixed time.
+async fn used_and_audited(d: &Daemon, ids: &[&str]) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let audited = ids.iter().all(|id| d.access.store.activity().unwrap().contains_key(*id));
+        let mut used = true;
+        for id in ids {
+            used &= d.call(OPERATOR, Method::GET, &format!("/v1/access/tokens/{id}"), None).await.1["last_used_at"].is_i64();
+        }
+        if audited && used {
+            return;
+        }
+        assert!(std::time::Instant::now() < deadline, "the calls were never audited");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+/// Each checkup scan checks a batch of the recently used tokens, never-checked ones first and then
+/// the longest since checked, keeping the others' last checks: with more used tokens than a batch,
+/// two scans together cover every one of them.
+#[tokio::test]
+async fn checkup_scans_take_turns_over_every_used_token() {
+    let d = Daemon::with(50, |c| c.checkup_batch = 2);
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        let (t, id) = d.token(json!([{ "product": "*", "resources": "*", "actions": { "read": "allow" } }]), json!({})).await;
+        assert_eq!(d.call(&t, Method::GET, "/v1/projects", None).await.0, StatusCode::OK);
+        ids.push(id);
+    }
+    used_and_audited(&d, &ids.iter().map(String::as_str).collect::<Vec<_>>()).await;
+    let narrower = |list: &Value| ids.iter().filter(|id| list["tokens"].as_array().unwrap().iter().any(|e| e["grant"]["id"] == id.as_str() && e["findings"].as_array().unwrap().iter().any(|f| f["kind"] == "narrower"))).count();
+    d.access.checkup_scan().unwrap();
+    let (_, first) = d.call(OPERATOR, Method::GET, "/v1/access/checkup", None).await;
+    assert_eq!(narrower(&first), 2, "one batch: {first}");
+    d.access.checkup_scan().unwrap();
+    let (_, second) = d.call(OPERATOR, Method::GET, "/v1/access/checkup", None).await;
+    assert_eq!(narrower(&second), 3, "the next batch starts with the one left: {second}");
+    // The answer's time is its oldest check: the first scan's, still kept for one of them.
+    assert_eq!(second["computed_at"], first["computed_at"], "{first} {second}");
 }
 
 /// A machine client trusting a CI identity that the shared-issuer rule refuses now (CircleCI became
