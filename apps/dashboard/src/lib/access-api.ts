@@ -395,10 +395,15 @@ export interface Tightened {
   narrower: boolean;
 }
 
-/** A proposed change a what-if replays (`POST /v1/access/simulate`): a token's new rules, the policy's guardrails, agents' asks or flow guard, or an upstream tool's pin. */
+/**
+ * A proposed change a what-if replays (`POST /v1/access/simulate`): a token's new rules, the
+ * policy's guardrails, agents' asks, flow guard or unusual behaviour, or an upstream tool's pin. A
+ * policy change's lists are added to the policy's unless `replace` (the dashboard sends whole
+ * edited lists, so it replaces).
+ */
 export type SimulateChange =
   | { token: string; rules: Rule[] }
-  | { policy: { never?: Never[]; agents_ask?: AskRule[]; flow_guard?: FlowGuard; unusual?: Unusual } }
+  | { policy: { never?: Never[]; agents_ask?: AskRule[]; flow_guard?: FlowGuard; unusual?: Unusual }; replace?: boolean }
   | { upstream: { id: string; tool: string; action?: Action; constraints?: boolean } };
 
 /** One recent request whose decision the change would change; `may`: it turns on what the audit log didn't keep (a body, a path's environment, a call's arguments). Never a value. */
@@ -875,6 +880,74 @@ export function describeApprovalRule(r: ApprovalRule): string {
   const what = [productName(r.product), r.actions?.length ? r.actions.join(", ") : "anything", r.environments?.join(", ")].filter(Boolean).join(" · ");
   const n = r.approvals === 1 ? "1 approval" : `${r.approvals} approvals`;
   return `${what}: ${n}${r.approvers?.length ? ` from ${r.approvers.join(", ")}` : ""}${r.wait_minutes ? `, within ${r.wait_minutes} min` : ""}`;
+}
+
+/** The policy's settings, as the dashboard names them, with how each value reads. */
+const POLICY_SETTINGS: { [K in keyof Policy]-?: { name: string; read: (v: NonNullable<Policy[K]>) => string | string[]; none?: string } } = {
+  max_days: { name: "Longest lifetime", read: (d) => `${d} days`, none: "no limit" },
+  require_expiry: { name: "Tokens must expire", read: onOff },
+  max_idle_days: { name: "Unused tokens stop", read: (d) => `after ${d} days`, none: "never" },
+  approve_people: { name: "People's tokens need your approval", read: (a) => a },
+  approval_rules: { name: "Approvals", read: (r) => r.map(describeApprovalRule) },
+  agents_ask: { name: "Agents always ask before", read: (r) => r.map(describeAskRule) },
+  mcp_lockdown: { name: "Agents always in lockdown", read: onOff },
+  mcp_read_only: { name: "Agents only read", read: onOff },
+  mcp_require_grant: { name: "Agents never with the admin token", read: onOff },
+  oauth_clients: { name: "OAuth clients that may connect", read: (c) => c },
+  approval_wait_minutes: { name: "Time to decide", read: (m) => `${m} minutes`, none: "10 minutes" },
+  flow_guard: { name: "Sending data out after reading", read: (f) => ({ ask: "ask a person", refuse: "refuse", off: "let it through" })[f] },
+  unusual: { name: "Unusual behaviour", read: (u) => ({ alert: "alert only", ask: "alert and ask a person" })[u] },
+  never: { name: "Guardrails", read: (n) => n.map(describeNever) },
+  exempt_admins: { name: "Admins pass guardrails", read: onOff },
+  reviews: { name: "Access reviews", read: (r) => `every ${r.every_days} days`, none: "off" },
+};
+
+function onOff(b: boolean): string {
+  return b ? "on" : "off";
+}
+
+/** Settings' values that are the same as leaving them out ("ask" and no flow guard set are one). */
+const UNSET: Partial<Record<keyof Policy, unknown>> = { flow_guard: "ask", unusual: "alert", require_expiry: false, mcp_lockdown: false, mcp_read_only: false, mcp_require_grant: false, exempt_admins: false };
+
+/** The settings a what-if replays the recent requests against: each request is decided by them. */
+const REPLAYED = ["never", "agents_ask", "flow_guard", "unusual"] as const;
+
+/** One setting a policy edit changes, in words: a value's before and after, or a list's entries added and removed. */
+export interface PolicyEditLine {
+  setting: string;
+  was?: string;
+  now?: string;
+  added?: string[];
+  removed?: string[];
+}
+
+/**
+ * What saving `after` over `before` would change (docs/permissions.md, "What would change"): each
+ * setting that differs, in words, and the what-if replaying it (`null` when none of the changed
+ * settings decides requests: lifetimes, approvals, MCP connections and OAuth clients aren't replayed).
+ */
+export function policyEdit(before: Policy, after: Policy): { lines: PolicyEditLine[]; replay: SimulateChange | null } {
+  const value = (p: Policy, k: keyof Policy) => {
+    const v = p[k];
+    return v === undefined || v === null || (Array.isArray(v) && v.length === 0) || v === UNSET[k] ? undefined : v;
+  };
+  const lines: PolicyEditLine[] = [];
+  const policy: Extract<SimulateChange, { policy: unknown }>["policy"] = {};
+  for (const k of Object.keys(POLICY_SETTINGS) as (keyof Policy)[]) {
+    const [was, now] = [value(before, k), value(after, k)];
+    if (JSON.stringify(was) === JSON.stringify(now)) continue;
+    const { name, read, none } = POLICY_SETTINGS[k] as { name: string; read: (v: unknown) => string | string[]; none?: string };
+    const words = (v: unknown) => read(v ?? UNSET[k] ?? []);
+    const [w, n] = [words(was), words(now)];
+    if (Array.isArray(w) || Array.isArray(n)) {
+      const [a, b] = [w as string[], n as string[]];
+      lines.push({ setting: name, added: b.filter((x) => !a.includes(x)), removed: a.filter((x) => !b.includes(x)) });
+    } else {
+      lines.push({ setting: name, was: was === undefined && none ? none : (w as string), now: now === undefined && none ? none : (n as string) });
+    }
+    if ((REPLAYED as readonly string[]).includes(k)) Object.assign(policy, { [k]: after[k] ?? UNSET[k] ?? [] });
+  }
+  return { lines, replay: Object.keys(policy).length ? { policy, replace: true } : null };
 }
 
 /** The actions an admin may require approval for in people's tokens, strongest first. */
