@@ -767,7 +767,8 @@ async fn every_control_plane_route_needs_the_operator_token() {
         [
             ("cluster.create".to_string(), "/v1/search/clusters".to_string(), 200, None),
             ("cluster.export.set".to_string(), "/v1/search/clusters/{id}/export".to_string(), 200, Some(exporter_id.clone())),
-            ("cluster.export.skip".to_string(), "/v1/search/clusters/{id}/export/streams/{stream}/skip".to_string(), 409, Some(exporter_id)),
+            // A refusal is recorded as a failure (500), as the migration's 400 above is.
+            ("cluster.export.skip".to_string(), "/v1/search/clusters/{id}/export/streams/{stream}/skip".to_string(), 500, Some(exporter_id)),
             ("cluster.migrate.start".to_string(), "/v1/search/clusters/{id}/migrate".to_string(), 500, Some(full_id)),
         ],
         "search's product events in /v1/access/audit"
