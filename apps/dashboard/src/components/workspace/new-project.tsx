@@ -2,6 +2,7 @@ import { Check, Lock, Plus, X } from "lucide-react";
 import { useNavigate } from "@tanstack/react-router";
 import { useState } from "react";
 import { hostLabel } from "@/lib/hosts";
+import { useSiteHost } from "@/lib/site";
 import { addRepo, needsOwner, pickKey, pickName, type RepoPick } from "@/lib/project-repos";
 import { DESCRIPTION_MAX, PROJECT_NAME, type ResourceKind, type WorkspaceIcon, type WorkspaceProject } from "@/lib/workspace-api";
 import { CREATABLE, freeSpot, KIND_BLURB, KIND_LABEL, suggestName } from "@/lib/workspace-resources";
@@ -213,7 +214,7 @@ function Form({ onDone }: { onDone: () => void }) {
                   taken={new Set(picks.map(pickKey))}
                   autoFocus
                   className="h-[232px] bg-canvas"
-                  flowClassName="max-h-[min(540px,64vh)] bg-canvas"
+                  flowClassName="max-h-[min(540px,64vh,calc(100dvh-20rem))] bg-canvas"
                   onPick={(p) => {
                     setPicks((l) => (l.some((x) => pickKey(x) === pickKey(p)) ? l : [...l, p]));
                     setPicking(false);
@@ -268,7 +269,8 @@ function Form({ onDone }: { onDone: () => void }) {
 
       {error && <p className="rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-[12px] text-danger">{error}</p>}
 
-      <div className="flex justify-end gap-2 border-t border-line pt-3">
+      {/* Kept at the sheet's foot while its body scrolls: a tall list never buries them (a phone). */}
+      <div className="sticky -bottom-5 z-10 -mx-5 -mb-5 flex justify-end gap-2 rounded-b-2xl border-t border-line bg-sheet px-5 py-3">
         <button type="button" onClick={onDone} className="h-8 rounded-lg px-3 text-[12.5px] text-muted hover:bg-fg/[0.05] hover:text-fg">
           Cancel
         </button>
@@ -286,6 +288,7 @@ function Form({ onDone }: { onDone: () => void }) {
 
 /** A repository picked for the project: where it's from, what roll will call it, and a way to take it back. */
 function Picked({ pick, owner, onVisibility, onRemove }: { pick: RepoPick; owner: string; onVisibility: (v: "public" | "private") => void; onRemove: () => void }) {
+  const site = useSiteHost();
   const host = pick.type === "existing" ? pick.repo.source : pick.type === "github" ? "github" : pick.type === "host" ? pick.connection.kind : pick.type === "git" ? "git" : "native";
   const locked = pick.type === "github" || pick.type === "host" ? pick.repo.private : pick.type === "existing" ? pick.repo.visibility === "private" : false;
   const title = pick.type === "existing" ? pick.repo.full_name : pick.type === "github" ? pick.repo.full_name : pick.type === "host" ? pick.repo.path : pickName(pick);
@@ -322,7 +325,7 @@ function Picked({ pick, owner, onVisibility, onRemove }: { pick: RepoPick; owner
         <button
           type="button"
           onClick={() => onVisibility(pick.visibility === "private" ? "public" : "private")}
-          title={pick.visibility === "private" ? "Only the project's people and tokens read it. Press to make it public." : "Anyone can read it on roll.sh. Press to make it private."}
+          title={pick.visibility === "private" ? "Only the project's people and tokens read it. Press to make it public." : `Anyone can read it on ${site}. Press to make it private.`}
           className="flex h-6 items-center gap-1 rounded-md border border-line-2 px-1.5 text-[11px] text-muted transition-colors hover:border-line-3 hover:text-fg"
         >
           {pick.visibility === "private" && <Lock className="size-3.5" />}

@@ -564,7 +564,7 @@ type Service = {
   source: Source;
   build: Build;
   run: Run;
-  template?: "mysql";       // made from a template (README, "MySQL"): it stays private (`run.public: true` is a 400), and a `service` link to it gives `DATABASE_URL` and `MYSQL_*`
+  template?: "mysql" | "mongodb"; // made from a template (README, "MySQL", "MongoDB"): it stays private (`run.public: true` is a 400), and a `service` link to it gives `DATABASE_URL` and `MYSQL_*` (MySQL) or `MONGODB_URL` (`mongodb://…/app?authSource=admin`) and `MONGODB_HOST`, `_PORT`, `_USER`, `_PASSWORD`, `_DATABASE`
   registry: { server: string; username: string; kind?: "ecr"; region?: string } | null; // a private registry's login (never the password; an ECR login's username is its access key's id)
   git_login: { host: string; username: string; secret?: string } | null; // a private Git repository's login (never the password; `secret`: the project secret it's read from)
   github: { installation: number; repo: string } | null; // connected to roll's GitHub App (`PUT …/github`)
@@ -589,7 +589,7 @@ type FieldMatch = { name: string /* 1–128, no spaces */; contains?: string /* 
 type InstanceState = "none" | "stopped" | "suspended" | "waking" | "running" | "crashed" | "deploying";
 
 type Patch<T> = { [K in keyof T]?: T[K] | null }; // null: back to the default
-type NewService = { project: string; name: string; source: Source /* may be left out with a template: its image */; template?: "mysql" /* MySQL 8.4 (README, "MySQL"): the template's pinned image, run settings (a private TCP service on 3306, min and max one instance, a 10 GB volume at /var/lib/mysql backed up daily, seven kept) under the request's `run`, and generated variables MYSQL_ROOT_PASSWORD, MYSQL_DATABASE, MYSQL_USER and MYSQL_PASSWORD under the request's, all four sealed; 400 for another name, a source that isn't an image, or `run.public: true` */; build?: Patch<Build>; run?: Patch<Run>; variables?: { [name: string]: string } /* production, before its first deploy */; sealed?: string[] /* which of those are sealed from the start (a template's generated secrets) */; registry?: { username: string; password: string; server?: string } /* an image's login, before its first pull (as PUT …/registry) */; git_login?: { username: string; password: string } /* a private Git repository's login, before its branch is checked (as PUT …/git-login) */; links?: { kind: LinkKind; ref: string; prefix?: string }[] /* at most 20, made before the first deploy (as PUT …/links); one that doesn't resolve makes no service */; branch?: string /* a repo or Git source: production follows it, its first deploy that branch's head (default: the repo's default branch); 400 when the repo has no such branch, or a Git URL doesn't answer */; x?: number; y?: number };
+type NewService = { project: string; name: string; source: Source /* may be left out with a template: its image */; template?: "mysql" | "mongodb" /* MySQL 8.4 (README, "MySQL"): the template's pinned image, run settings (a private TCP service on 3306, min and max one instance, a 10 GB volume at /var/lib/mysql backed up daily, seven kept) under the request's `run`, and generated variables MYSQL_ROOT_PASSWORD, MYSQL_DATABASE, MYSQL_USER and MYSQL_PASSWORD under the request's, all four sealed. MongoDB 8 (README, "MongoDB"): the same on 27017 with its volume at /data/db, and MONGO_INITDB_ROOT_USERNAME (root), MONGO_INITDB_ROOT_PASSWORD (32 random characters) and MONGO_INITDB_DATABASE (app), all three sealed. 400 for another name, a source that isn't an image, or `run.public: true` */; build?: Patch<Build>; run?: Patch<Run>; variables?: { [name: string]: string } /* production, before its first deploy */; sealed?: string[] /* which of those are sealed from the start (a template's generated secrets) */; registry?: { username: string; password: string; server?: string } /* an image's login, before its first pull (as PUT …/registry) */; git_login?: { username: string; password: string } /* a private Git repository's login, before its branch is checked (as PUT …/git-login) */; links?: { kind: LinkKind; ref: string; prefix?: string }[] /* at most 20, made before the first deploy (as PUT …/links); one that doesn't resolve makes no service */; branch?: string /* a repo or Git source: production follows it, its first deploy that branch's head (default: the repo's default branch); 400 when the repo has no such branch, or a Git URL doesn't answer */; x?: number; y?: number };
 type ServicePatch = { name?: string; source?: Source; build?: Patch<Build>; run?: Patch<Run> };
 
 type EnvironmentPut = {
@@ -902,7 +902,7 @@ type Deployment = {
                              // something newer went live while it waited: `superseded`)
     until: number;           // when it stops waiting (unix ms)
   };
-  build_steps?: { name: string /* "[2/4] RUN npm ci", "[internal] load build context", "exporting to image" */; ms?: number /* once it finished */; cached: boolean /* its cache answered */; failed?: true /* where the build failed */ }[]; // its build's steps from BuildKit's progress, in order: on GET …/deploys/{dep} only
+  build_steps?: { name: string /* "[2/4] RUN npm ci", "[internal] load build context", "exporting to image", "exporting to oci image format", "exporting cache to Amazon S3" */; ms?: number /* once it finished */; cached: boolean /* its cache answered */; failed?: true /* where the build failed */ }[]; // its build's steps from BuildKit's progress, in order: on GET …/deploys/{dep} only
   error: string | null;
   created_at: number;
   started_at: number | null;
@@ -964,7 +964,7 @@ type ProjectImport = {
   notes: string[];            // what a Compose file's import left out, and why
   apps: { [name: string]: {
     source: { kind: "repo"; repo: string; root: string | null } | { kind: "git"; url: string; root: string | null } | { kind: "image"; image: string } | { kind: "upload"; root: string };
-    template: "mysql" | null; // `[apps.<name>] template`: made with it (`NewService.template`); its `source` is the template's image
+    template: "mysql" | "mongodb" | null; // `[apps.<name>] template`: made with it (`NewService.template`); its `source` is the template's image
     branch: string | null;    // a repo's production branch
     run: Patch<Run>;          // the run settings the entry names
     build: Partial<Build>;    // its [apps.<name>.build]: builder, builder_image, run_image, dockerfile, target (a stage), install, build, start, output (a Compose build's dockerfile and target too; an import's builder = "buildpacks" where the source chose buildpacks)

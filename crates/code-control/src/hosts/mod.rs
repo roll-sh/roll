@@ -51,6 +51,8 @@ CREATE TABLE IF NOT EXISTS host_connections (
     account_id TEXT,
     product TEXT,
     learned_at INTEGER,
+    refused_at INTEGER,
+    replaced_at INTEGER,
     label TEXT,
     created_by TEXT,
     created_at INTEGER NOT NULL
@@ -588,13 +590,17 @@ impl Code {
             (Some(id), k) if k != HostKind::Git => id.clone(),
             _ => rm.path.clone(),
         };
+        let asked = crate::db::now();
         let repo = match forge.repository(&code_forge::RepoPath(by)).await {
             // A host that can't find it by id now (Bitbucket Data Center past the repositories it
             // reads for that): by its path.
             Err(code_forge::ForgeError::Unsupported { .. }) => forge.repository(&code_forge::RepoPath(rm.path.clone())).await,
             found => found,
+        };
+        if let Some(id) = &connection {
+            connections::heard(self, id, asked, &repo);
         }
-        .map_err(forge_error)?;
+        let repo = repo.map_err(forge_error)?;
         self.check_host_url(&repo.clone_url)?;
         if rm.kind == HostKind::Git {
             // The remote must take the login too: its refs, read with it.

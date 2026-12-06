@@ -3247,8 +3247,8 @@ fn checkout_recording() -> Vec<u8> {
 fn keep_checkout_session(e: &Env, preview: &str) -> String {
     let row = e.engine.store.row(preview).unwrap();
     let first = e.engine.store.services(preview).unwrap()[0].name.clone();
-    let json = roll_previews::recording::clean(&checkout_recording(), None).unwrap();
-    let k = roll_previews::store::NewSession { preview, project: &row.project_id, user: "usr_ada", handle: "ada", service: &first, path: "/checkout", why: &["error"], ms: 5000, days: 3 };
+    let json = roll_previews::recording::clean(&checkout_recording(), None, false).unwrap();
+    let k = roll_previews::store::NewSession { preview, project: &row.project_id, user: "usr_ada", handle: "ada", service: &first, path: "/checkout", why: &["error"], ms: 5000 };
     e.engine.store.keep_session(&k, &json).unwrap().expect("kept")
 }
 
@@ -3295,8 +3295,8 @@ async fn a_flow_from_a_recording_replays_and_its_checkpoint_is_reviewed() {
     steps[3] = Type(email.clone(), Some("ada@example.com".into()));
     let mut stray = steps.clone();
     stray.insert(0, Click("#elsewhere".into()));
-    assert!(matches!(e.engine.update_flow(&e.project, &flow.id, None, Some(&stray), None, "ada"), Err(roll_previews::Error::BadRequest(_))), "only what was recorded");
-    e.engine.update_flow(&e.project, &flow.id, None, Some(&steps), Some(1), "ada").unwrap();
+    assert!(matches!(e.engine.update_flow(&e.project, &flow.id, None, Some(&stray), None, "ada").await, Err(roll_previews::Error::BadRequest(_))), "only what was recorded");
+    e.engine.update_flow(&e.project, &flow.id, None, Some(&steps), Some(1), "ada").await.unwrap();
     // Main's preview replays it at its own head at once.
     passes_until(&e, "main's checkpoint", || e.engine.store.page_checks(&base.id).unwrap().iter().any(|p| p.path == "flow:checkout.1")).await;
     // The change's next push replays it too, and its page looks different.
@@ -3310,6 +3310,82 @@ async fn a_flow_from_a_recording_replays_and_its_checkpoint_is_reviewed() {
     assert_eq!(asked[0].steps[3], Type(email, Some("ada@example.com".into())), "replayed with the value given");
     let ran = e.engine.store.flow(&e.project, &flow.id).unwrap().unwrap().last_run.unwrap();
     assert_eq!((ran.preview.as_str(), ran.checkpoints.len()), (chg().id.as_str(), 1));
+}
+
+/// An 8×8 PNG of one grey.
+fn grey(v: u8) -> Vec<u8> {
+    let mut out = Vec::new();
+    image::RgbaImage::from_pixel(8, 8, image::Rgba([v, v, v, 255])).write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).unwrap();
+    out
+}
+
+/// A flow edited after a change left main is compared only with main's checkpoint of the same
+/// steps: the change still on the old ones is no diff waiting for someone, it says "no baseline
+/// yet", and nothing holds it. Its next push replays the new steps and is compared again.
+#[tokio::test]
+async fn a_flow_edited_after_a_change_branched_is_no_false_diff() {
+    let e = env(json!({ "enabled": true, "visual_review": "check", "github": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
+    *e.apps.shot.lock() = Some(grey(0));
+    e.code.open(change("chg_ed", 1));
+    let chg = || e.engine.store.row_by_change("chg_ed").unwrap().unwrap();
+    let review = || e.engine.store.preview(&chg().id).unwrap().visual_review;
+    passes_until(&e, "the change's first review", || e.engine.store.row_by_change("chg_ed").unwrap().is_some() && review().is_some()).await;
+    let session = keep_checkout_session(&e, &chg().id);
+    let (flow, _) = e.engine.make_flow(&e.project, &chg().id, "checkout", roll_previews::engine::flows::FlowSource::Session(session), "ada").await.unwrap();
+    let checkpoint = || e.engine.store.page_checks(&chg().id).unwrap().into_iter().find(|p| p.path == "flow:checkout.1");
+    e.code.edit("chg_ed", |c| c.head = "cs_ed2".into());
+    passes_until(&e, "the change's checkpoint compared with main's", || checkpoint().is_some_and(|p| p.base_percent == Some(0.0))).await;
+    // Edited: its scroll taken out, and main's checkpoint with the new steps looks different.
+    e.apps.page_png.lock().insert("flow:checkout.1".into(), grey(255));
+    let steps: Vec<_> = flow.steps.iter().filter(|s| !matches!(s, roll_previews::flows::FlowStep::Scroll(_))).cloned().collect();
+    e.engine.update_flow(&e.project, &flow.id, None, Some(&steps), Some(1), "ada").await.unwrap();
+    passes_until(&e, "the change told it has no baseline yet", || checkpoint().is_some_and(|p| p.base_none.is_some())).await;
+    let page = checkpoint().unwrap();
+    assert_eq!(page.base_percent, None, "never compared across the edit: {page:?}");
+    assert!(page.base_none.as_deref().unwrap().starts_with("no baseline yet"), "{page:?}");
+    let v = review().unwrap();
+    assert!(!v.pages.iter().any(|p| p.path == "flow:checkout.1") && v.state == VisualState::Unchanged, "nothing holds it: {v:?}");
+    // Its next push replays the new steps: compared with main's again.
+    e.code.edit("chg_ed", |c| c.head = "cs_ed3".into());
+    passes_until(&e, "the new steps compared", || checkpoint().is_some_and(|p| p.base_percent == Some(0.0) && p.base_none.is_none())).await;
+}
+
+/// A flow made or edited wakes only main's preview (what the changes are compared with), never a
+/// branch's; and a run that fails is tried once more, then waits for the flows or the head to
+/// change instead of starting a browser at every converge.
+#[tokio::test]
+async fn a_flow_edit_rescreenshots_only_main_and_a_failed_run_waits() {
+    let e = env(json!({ "enabled": true, "github": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
+    *e.apps.shot.lock() = Some(grey(0));
+    e.code.heads.lock().insert("acme/web@feat-x".into(), "cs_x".into());
+    let (x, _) = e.engine.create(&e.project, "acme/web", Some("feat-x"), None, "ada").await.unwrap();
+    e.code.open(change("chg_w", 1));
+    let shot_at_head = |id: &str| e.engine.store.row(id).ok().is_some_and(|r| e.engine.store.screenshot_head(id).unwrap().as_deref() == Some(r.build()));
+    passes_until(&e, "the branch's and the change's screenshots", || shot_at_head(&x.id) && e.engine.store.row_by_change("chg_w").unwrap().is_some_and(|r| shot_at_head(&r.id))).await;
+    let base = e.engine.store.rows(Some(&e.project)).unwrap().into_iter().find(|r| r.change_id.is_none() && r.id != x.id).unwrap();
+    let asked = |id: &str| e.apps.flows.lock().iter().filter(|(p, f)| p == id && !f.is_empty()).count();
+    let chg = e.engine.store.row_by_change("chg_w").unwrap().unwrap();
+    let session = keep_checkout_session(&e, &chg.id);
+    let (flow, _) = e.engine.make_flow(&e.project, &chg.id, "checkout", roll_previews::engine::flows::FlowSource::Session(session), "ada").await.unwrap();
+    passes_until(&e, "main replaying the flow", || asked(&base.id) == 1).await;
+    for _ in 0..20 {
+        e.engine.pass().await.unwrap();
+    }
+    assert_eq!((asked(&x.id), asked(&chg.id)), (0, 0), "the branch's and the change's previews wait for their next push");
+    // Main's run fails: tried once more, then nothing until something changes, however often
+    // main's preview converges.
+    e.apps.fail_shots.store(100, Ordering::SeqCst);
+    let steps: Vec<_> = flow.steps.iter().filter(|s| !matches!(s, roll_previews::flows::FlowStep::Scroll(_))).cloned().collect();
+    e.engine.update_flow(&e.project, &flow.id, None, Some(&steps), Some(1), "ada").await.unwrap();
+    passes_until(&e, "main's failed run and its one more try", || asked(&base.id) == 3).await;
+    for _ in 0..5 {
+        e.engine.store.update(&base.id, |r| r.next_at = 0).unwrap();
+        for _ in 0..5 {
+            e.engine.pass().await.unwrap();
+        }
+    }
+    assert_eq!(asked(&base.id), 3, "a failed run isn't started again at every converge");
+    assert_eq!(asked(&x.id), 0);
 }
 
 /// A typed step comes from a recording without its value (roll never keeps one, even from a

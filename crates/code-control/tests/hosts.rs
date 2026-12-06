@@ -20,6 +20,9 @@ use std::time::Duration;
 const TOKEN: &str = "glpat-good";
 /// The account roll's token acts as on the fake host.
 const BOT: &str = "roll-bot";
+/// Another token of the same account, and one of another account.
+const ROTATED: &str = "glpat-rotated";
+const OTHERS: &str = "glpat-mallory";
 
 /// The host: its merge requests and issues, what roll asked of it, and whether it's down.
 #[derive(Default)]
@@ -49,6 +52,10 @@ struct Host {
     reviews: Mutex<Option<Vec<code_forge::ReviewDraft>>>,
     /// Why its reviews can't be read whole now, if they can't.
     reviews_error: Mutex<Option<fn() -> ForgeError>>,
+    /// How many verdicts roll's account gave (each a review with an id, as on Gitea).
+    reviews_made: AtomicUsize,
+    /// Tokens the host no longer takes (revoked, expired).
+    revoked: Mutex<Vec<String>>,
 }
 
 impl Host {
@@ -65,6 +72,8 @@ impl Host {
 struct Conn {
     host: Arc<Host>,
     good: bool,
+    /// Who the token acts as.
+    account: &'static str,
 }
 
 impl Conn {
@@ -164,7 +173,7 @@ impl Forge for Conn {
         if self.host.whoami_down.load(Ordering::SeqCst) {
             return Err(ForgeError::Transient("503 from the host".into()));
         }
-        Ok(code_forge::Me { name: BOT.into(), id: None, product: None })
+        Ok(code_forge::Me { name: self.account.into(), id: None, product: None })
     }
 
     async fn start_thread(&self, _: &RepoPath, number: u64, _: &str, at: &code_forge::Position, body: &code_forge::body::Body) -> code_forge::Result<String> {
@@ -185,13 +194,19 @@ impl Forge for Conn {
         Ok(())
     }
 
-    async fn set_verdict(&self, _: &RepoPath, number: u64, _: &str, v: code_forge::Verdict, _: &code_forge::body::Body) -> code_forge::Result<bool> {
+    async fn set_verdict(&self, _: &RepoPath, number: u64, _: &str, v: code_forge::Verdict, _: &code_forge::body::Body, given: &[String]) -> code_forge::Result<code_forge::Placed> {
         self.allowed()?;
         if v == code_forge::Verdict::Comment && self.host.refuse_withdrawal.load(Ordering::SeqCst) {
             return Err(ForgeError::Refused { status: 403, message: "you need admin rights to dismiss a review".into() });
         }
         self.host.calls.lock().push(format!("verdict {number} {v:?}"));
-        Ok(false)
+        // Like Gitea, each verdict is a review of its own, taken back by its id.
+        if v == code_forge::Verdict::Comment {
+            self.host.calls.lock().push(format!("taken back {}", given.join(",")));
+            return Ok(code_forge::Placed::default());
+        }
+        let id = self.host.reviews_made.fetch_add(1, Ordering::SeqCst) + 1;
+        Ok(code_forge::Placed { kept_body: false, review: Some(format!("rv{id}")) })
     }
 
     async fn reviews(&self, _: &RepoPath, number: u64) -> code_forge::Result<Vec<code_forge::ReviewDraft>> {
@@ -240,7 +255,14 @@ struct Wire(Arc<Host>);
 
 impl Connector for Wire {
     fn connect(&self, _: HostKind, _: reqwest::Client, _: &str, login: Option<Login>) -> code_forge::Result<Arc<dyn Forge>> {
-        Ok(Arc::new(Conn { host: self.0.clone(), good: login.is_some_and(|l| l.token.expose() == TOKEN) }))
+        let token = login.map(|l| l.token.expose().to_string()).unwrap_or_default();
+        let account = match token.as_str() {
+            TOKEN | ROTATED => Some(BOT),
+            OTHERS => Some("mallory"),
+            _ => None,
+        };
+        let good = account.is_some() && !self.0.revoked.lock().contains(&token);
+        Ok(Arc::new(Conn { host: self.0.clone(), good, account: account.unwrap_or(BOT) }))
     }
 
     fn verify(&self, _: HostKind, h: &Headers<'_>, _: &[u8], secret: &str) -> code_forge::Result<()> {
@@ -566,6 +588,31 @@ async fn a_webhook_must_verify_and_counts_once() {
     assert_eq!((repo["remote"]["connected"].as_bool(), repo["remote"]["connection"].as_str()), (Some(true), Some(fresh.as_str())));
     let secret = host.hook_secret.lock().clone().unwrap();
     assert_eq!(deliver(&a, &repo_id, &secret, "d3", json!({ "change": 7 })).await, 200);
+}
+
+/// A token the host stops taking is noticed on its connection and replaced there, only by a token
+/// of the same account, and the repository stays connected through it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_token_is_replaced_in_place() {
+    let Setup { remote: _remote, host, a, repo_id } = connected().await;
+    let conn = || async { a.ok("GET", "/v1/code/owners/acme/hosts", None).await["connections"][0].clone() };
+    let id = conn().await["id"].as_str().unwrap().to_string();
+    assert!(conn().await["refused_at"].is_null());
+    host.revoked.lock().push(TOKEN.into());
+    assert!(a.code.host_reconcile_now(&repo_id).await.is_err());
+    assert!(conn().await["refused_at"].is_i64(), "the reconcile noticed: {}", conn().await);
+
+    let path = format!("/v1/code/owners/acme/hosts/{id}");
+    let put = |token: &'static str| a.req("PUT", &path, Some(json!({ "token": token })), None);
+    assert_eq!(put("nope").await.0, 422);
+    let (s, body) = put(OTHERS).await;
+    assert_eq!(s, 409, "another account's token would move the repository: {body}");
+    let (s, body) = put(ROTATED).await;
+    assert_eq!(s, 200, "{body}");
+    assert!(body["refused_at"].is_null() && body["replaced_at"].is_i64() && !body.to_string().contains(ROTATED), "{body}");
+    a.code.host_reconcile_now(&repo_id).await.expect("the new token works");
+    let repo = a.ok("GET", "/v1/code/repos/acme/app", None).await;
+    assert_eq!((repo["remote"]["connected"].as_bool(), repo["remote"]["connection"].as_str()), (Some(true), Some(id.as_str())));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -894,6 +941,7 @@ async fn reviews_go_both_ways_and_only_writers_approvals_decide() {
     .await;
     host.refuse_withdrawal.store(false, Ordering::SeqCst);
     until("roll's approval taken back on the host", || async { host.calls().iter().any(|c| c == "verdict 5 Comment") }).await;
+    assert!(host.calls().contains(&"taken back rv1".to_string()), "by the id its review was given: {:?}", host.calls());
     until("the note gone", || async { a.ok("GET", "/v1/code/repos/acme/app", None).await["remote"]["notes"].is_null() }).await;
 
     // roll requests changes on the new head, then that review is dismissed: roll's account takes
@@ -904,6 +952,7 @@ async fn reviews_go_both_ways_and_only_writers_approvals_decide() {
     let mine = mine.as_array().unwrap().iter().find(|r| r["source"] == "roll" && r["verdict"] == "request_changes").unwrap()["id"].as_str().unwrap().to_string();
     a.ok("POST", &format!("/v1/code/changes/{c5}/reviews/{mine}/dismiss"), Some(json!({ "reason": "fine now" }))).await;
     until("the request taken back", || async { host.calls().iter().filter(|c| *c == "verdict 5 Comment").count() == 2 }).await;
+    assert!(host.calls().contains(&"taken back rv2".to_string()), "{:?}", host.calls());
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(host.calls().iter().filter(|c| *c == "verdict 5 Approve").count(), 1, "roll approved a head no roll review approved: {:?}", host.calls());
 
@@ -978,10 +1027,10 @@ async fn reviews_go_both_ways_and_only_writers_approvals_decide() {
     until("bo asked again", || async { deciding("bo", "request_changes").await }).await;
 }
 
-/// Reviews from Gitea and Forgejo (their list can't yet be read whole with certainty) and from
-/// Bitbucket Data Center (two of its reviewers' behaviours are undocumented) are shown in roll but
-/// don't decide: a writer's approval there doesn't meet `required_approvals`, and their request for
-/// changes doesn't block. The same verdicts from GitLab do both.
+/// Reviews from Bitbucket Data Center (two of its reviewers' behaviours are undocumented) are shown
+/// in roll but don't decide: a writer's approval there doesn't meet `required_approvals`, and their
+/// request for changes doesn't block. The same verdicts from Gitea and Forgejo (read as two whole
+/// reads that agree) do both.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn informational_hosts_reviews_are_shown_but_dont_decide() {
     let Setup { a, repo_id, .. } = connected().await;
@@ -1014,18 +1063,17 @@ async fn informational_hosts_reviews_are_shown_but_dont_decide() {
             .unwrap();
     };
     assert!(blockers().await.contains(&"needs_approval".to_string()));
-    for source in ["gitea", "bitbucket-dc"] {
-        say(source, "lee", code_control::review::Verdict::Approve);
-        say(source, "bo", code_control::review::Verdict::RequestChanges);
-        let now = blockers().await;
-        assert!(now.contains(&"needs_approval".to_string()) && !now.contains(&"changes_requested".to_string()), "{source}: {now:?}");
-        let shown = a.ok("GET", &format!("/v1/code/changes/{c5}/reviews"), None).await;
-        assert!(shown.as_array().unwrap().iter().any(|r| r["source"] == source && r["verdict"] == "approve" && r["decides"] == false), "{source}: {shown}");
-    }
-    say("gitlab", "lee", code_control::review::Verdict::Approve);
-    say("gitlab", "bo", code_control::review::Verdict::RequestChanges);
+    say("bitbucket-dc", "lee", code_control::review::Verdict::Approve);
+    say("bitbucket-dc", "bo", code_control::review::Verdict::RequestChanges);
     let now = blockers().await;
-    assert!(!now.contains(&"needs_approval".to_string()) && now.contains(&"changes_requested".to_string()), "{now:?}");
+    assert!(now.contains(&"needs_approval".to_string()) && !now.contains(&"changes_requested".to_string()), "{now:?}");
+    let shown = a.ok("GET", &format!("/v1/code/changes/{c5}/reviews"), None).await;
+    assert!(shown.as_array().unwrap().iter().any(|r| r["source"] == "bitbucket-dc" && r["verdict"] == "approve" && r["decides"] == false), "{shown}");
+    say("gitea", "lee", code_control::review::Verdict::Approve);
+    let now = blockers().await;
+    assert!(!now.contains(&"needs_approval".to_string()) && !now.contains(&"changes_requested".to_string()), "a Gitea writer's approval counts: {now:?}");
+    say("gitea", "bo", code_control::review::Verdict::RequestChanges);
+    assert!(blockers().await.contains(&"changes_requested".to_string()), "a Gitea writer's request for changes blocks");
 }
 
 /// While the host can't say which account is roll's, nobody's words are read (roll's own approval

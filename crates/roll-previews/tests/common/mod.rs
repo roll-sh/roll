@@ -528,6 +528,10 @@ pub struct FakeApps {
     pub flows: Mutex<Vec<(String, Vec<roll_previews::flows::FlowRun>)>>,
     /// The other browsers' run fails (no `browser:` pages come back).
     pub no_browsers: std::sync::atomic::AtomicBool,
+    /// A page whose picture isn't `shot`'s, by its entry (`flow:checkout.1`).
+    pub page_png: Mutex<HashMap<String, Vec<u8>>>,
+    /// How many screenshot runs fail next (after saying what they were asked).
+    pub fail_shots: AtomicUsize,
 }
 
 #[async_trait]
@@ -736,6 +740,10 @@ impl Apps for FakeApps {
         }
         self.states.lock().extend(opts.states.iter().map(|s| s.name.clone()));
         self.flows.lock().push((preview.to_string(), opts.flows.clone()));
+        if self.fail_shots.load(Ordering::SeqCst) > 0 {
+            self.fail_shots.fetch_sub(1, Ordering::SeqCst);
+            anyhow::bail!("the browser crashed");
+        }
         let pages = opts
             .pages
             .iter()
@@ -745,7 +753,7 @@ impl Apps for FakeApps {
             .chain(opts.stories.iter().flat_map(|_| ["story:button--primary".to_string(), "story:button--secondary".to_string()]))
             .chain(opts.stories.iter().flat_map(|_| opts.stories_first.iter().filter(|i| !self.new_stories.lock().contains(i)).map(|i| format!("story:{i}")).collect::<Vec<_>>()))
             .chain(opts.stories.iter().filter(|_| !opts.changed.is_empty()).flat_map(|_| self.change_stories.lock().iter().map(|i| format!("story:{i}")).collect::<Vec<_>>()))
-            .map(|path| roll_previews::ports::PageShot { path, png: png.clone(), errors: 0, report: Default::default() })
+            .map(|path| roll_previews::ports::PageShot { png: self.page_png.lock().get(&path).cloned().unwrap_or_else(|| png.clone()), path, errors: 0, report: Default::default() })
             .collect();
         self.crops_asked.lock().extend(opts.crops.iter().map(|c| c.note.clone()));
         self.logins.lock().push((preview.to_string(), opts.login.clone()));

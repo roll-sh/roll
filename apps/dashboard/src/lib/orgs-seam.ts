@@ -15,7 +15,7 @@
 import { useEffect, useState } from "react";
 import type { CodeInfo, Owner } from "./code-api";
 import { orgsApi, type Org, type OrgMember, type OrgRole } from "./orgs-api";
-import { isAdmin } from "./queue";
+import { isAdmin } from "./code-perms";
 
 export type { OrgRole };
 

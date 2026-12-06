@@ -54,6 +54,9 @@ pub struct ElevationPolicy {
     roles: Vec<String>,
 }
 
+// `roll access`: one home for reading and changing access (docs/permissions.md, "One CLI home").
+// `who-can`, `policy`, `audit` and `sinks` were `roll token who-can`, `roll token policy`,
+// `roll mcp audit` and `roll mcp sinks`, which still work, hidden from help.
 #[derive(Subcommand)]
 pub enum Access {
     /// Ask for a role on a project for a while, with a reason. Asking takes your session: this
@@ -123,6 +126,10 @@ pub enum Access {
         #[arg(long)]
         max: Option<usize>,
     },
+    WhoCan(crate::access::WhoCan),
+    Policy(Box<crate::access::AccessPolicy>),
+    Audit(Box<crate::access::Audit>),
+    Sinks(crate::access::Sinks),
     /// People's credentials (an admin's).
     #[command(subcommand)]
     People(AccessPeople),
@@ -421,6 +428,10 @@ fn until(ms: i64) -> String {
 
 pub async fn access(api: &Api, as_json: bool, cmd: Access) -> anyhow::Result<()> {
     match cmd {
+        Access::WhoCan(args) => crate::access::who_can(api, as_json, args).await?,
+        Access::Policy(args) => crate::access::policy(api, as_json, *args).await?,
+        Access::Audit(args) => crate::access::audit(api, as_json, *args).await?,
+        Access::Sinks(args) => crate::access::sinks(api, as_json, args).await?,
         Access::Request { project, role, env, length, reason, wait } => {
             let p = project_id(api, project.as_deref()).await?;
             let mut q = url::form_urlencoded::Serializer::new(String::new());
