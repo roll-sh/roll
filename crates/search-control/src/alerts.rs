@@ -434,16 +434,23 @@ impl Control {
     /// Whether `r`'s maker may still read its cluster: the operator always; a person, or an
     /// operator's scoped token (live, not revoked), as roll-access decides now.
     async fn maker_may(&self, r: &Rule) -> bool {
-        if r.made_by == crate::remotes::OPERATOR {
+        self.maker_reads(&r.made_by, &r.cluster_id).await
+    }
+
+    /// Whether `made_by` (a rule's or an export's maker) may still read cluster `cluster_id`:
+    /// the operator always; a person, or an operator's scoped token (live, not revoked), as
+    /// roll-access decides now.
+    pub(crate) async fn maker_reads(&self, made_by: &str, cluster_id: &str) -> bool {
+        if made_by == crate::remotes::OPERATOR {
             return true;
         }
         match self.alerts.makers.get() {
             Some(f) => {
-                let (f, maker, id) = (f.clone(), r.made_by.clone(), r.cluster_id.clone());
+                let (f, maker, id) = (f.clone(), made_by.to_string(), cluster_id.to_string());
                 tokio::task::spawn_blocking(move || f(maker.strip_prefix(OPERATOR_TOKEN).map_or(Maker::Person(&maker), Maker::Token), &id)).await.unwrap_or(false)
             }
-            // No way to ask: a token's rule doesn't send; a person's, while they own the cluster.
-            None => !r.made_by.starts_with(OPERATOR_TOKEN) && matches!(self.store.get(&r.cluster_id).await, Ok(Some(c)) if c.owner.as_deref() == Some(r.made_by.as_str())),
+            // No way to ask: a token's doesn't send; a person's, while they own the cluster.
+            None => !made_by.starts_with(OPERATOR_TOKEN) && matches!(self.store.get(cluster_id).await, Ok(Some(c)) if c.owner.as_deref() == Some(made_by)),
         }
     }
 
@@ -949,7 +956,7 @@ pub fn signature(secret: &str, timestamp: i64, body: &[u8]) -> String {
 }
 
 /// The wait before try `tries + 1`: `base` × 3^(tries − 1), at most six hours.
-fn wait_ms(base: Duration, tries: i64) -> i64 {
+pub(crate) fn wait_ms(base: Duration, tries: i64) -> i64 {
     let base = base.as_millis().min(MAX_WAIT_MS as u128) as i64;
     let mut w = base.max(1);
     for _ in 1..tries {
