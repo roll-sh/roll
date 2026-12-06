@@ -612,6 +612,12 @@ function Form({
           checked={!!s.sessions?.on}
           onChange={(v) => set("sessions", { on: v, days: s.sessions?.days ?? 3 })}
         />
+        <Toggle
+          label="Keep what canvases draw in replays"
+          note="A note's replay and a kept session show each canvas as small pictures of it. Off, a canvas plays as an empty box: a signature pad or a chart of someone's data stays theirs."
+          checked={!!s.replay_canvas}
+          onChange={(v) => set("replay_canvas", v)}
+        />
         {s.sessions?.on && (
           <Field label="Keep them for" group>
             <Choice value={String(s.sessions.days)} options={["1", "3", "7", "14"]} onChange={(v) => set("sessions", { on: true, days: Number(v) })} labels={{ "1": "1 day", "3": "3 days", "7": "7 days", "14": "14 days" }} />

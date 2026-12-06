@@ -565,3 +565,54 @@ async fn evaluate_gates_a_relevance_change() {
     let out = e.roll_with(&["search", "index", "evaluate", "judged", "goods", "--judgments-list", "couch", "--config", &d, "--config", &t, "--fail-on-worse"], None).await;
     assert!(!out.status.success(), "a worse candidate fails the run: {out:?}");
 }
+
+/// `roll search export`: the collector's key read from stdin (never an argument) and never
+/// printed back, a test the collector refuses fails with its words, a batch it refuses held until
+/// skipped, and the export removed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn export_pushes_to_a_collector_and_skips_a_refused_batch() {
+    const KEY: &str = "Bearer collector-key-0123456789";
+    // A collector that answers with `status` and keeps the headers it was sent.
+    let status = Arc::new(std::sync::Mutex::new(400u16));
+    let seen: Arc<std::sync::Mutex<Vec<Option<String>>>> = Arc::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/otlp", listener.local_addr().unwrap());
+    let (says, keep) = (status.clone(), seen.clone());
+    let router = axum::Router::new().fallback(move |headers: axum::http::HeaderMap| {
+        keep.lock().unwrap().push(headers.get("authorization").and_then(|v| v.to_str().ok()).map(str::to_string));
+        let code = axum::http::StatusCode::from_u16(*says.lock().unwrap()).unwrap();
+        async move { (code, r#"{"message":"bad attribute"}"#) }
+    });
+    tokio::spawn(async move { axum::serve(listener, router).await });
+    let e = env_with(|c| c.exports_allow_private = true).await;
+    e.roll(&["search", "clusters", "create", "app"]).await;
+    let id = e.control.get("app").await.unwrap().id;
+    assert!(e.roll(&["search", "export", "get", "app"]).await.starts_with("no export"));
+
+    let out = e.roll_with(&["search", "export", "set", "app", "--url", &base, "--streams", "slowlog", "--header-file", "-"], Some(&format!("# the collector's key\nAuthorization: {KEY}\n"))).await;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
+    assert!(stdout.contains("headers  authorization (values never shown)") && !stdout.contains("collector-key"), "{stdout}");
+
+    // The test goes with the key; the collector's refusal fails the command, in its words.
+    let out = e.roll_with(&["search", "export", "test", "app"], None).await;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && stderr.contains("the test failed") && stderr.contains("400"), "{stderr}");
+    assert_eq!(seen.lock().unwrap().last().cloned().flatten().as_deref(), Some(KEY));
+
+    // A slow log entry the collector refuses holds the stream until it's skipped.
+    let later = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64 + 600_000;
+    let entry = serde_json::json!({ "log.level": "WARN", "log.logger": "index.search.slowlog.query", "elasticsearch.slowlog.took": "1ms" }).to_string();
+    e.control.store.record_slowlog(&id, &[(later - 300_000, entry)]).await.unwrap();
+    e.control.deliver_exports_at(later).await;
+    let out = e.roll(&["search", "export", "get", "app"]).await;
+    assert!(out.contains("status   failing") && out.contains("slowlog  held") && out.contains("last error:"), "{out}");
+    let out = e.roll(&["search", "export", "skip", "app", "slowlog"]).await;
+    assert!(out.starts_with("skipped 1 record of slowlog"), "{out}");
+    let v = e.roll_json(&["search", "export", "get", "app"]).await;
+    assert_eq!((&v["export"]["status"], &v["export"]["streams"]["slowlog"]["state"]), (&serde_json::json!("ok"), &serde_json::json!("ok")), "{v}");
+
+    assert!(e.roll(&["search", "export", "delete", "app"]).await.starts_with("export of app removed"));
+    assert!(e.roll(&["search", "export", "get", "app"]).await.starts_with("no export"));
+    e.control.shutdown().await.unwrap();
+}

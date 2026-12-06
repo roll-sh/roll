@@ -19,7 +19,7 @@
   deploy waits for it to clear before it starts (#1342), but a roll that starts as it climbs is
   rolled back (f2da3472e, 2026-11-29 02:17, issue #1362). `task-failures` also counts a
   placement that lost its CPU during such a rebalance (`TaskFailedToStart: RESOURCE:CPU`), which
-  isn't a crash. The template fixes both (#1337, #1366). They take effect with the stack update.
+  isn't a crash. The template fixes both (#1337, #1366), live since the stack update of 2026-12-06.
   Until then a deploy waits for those instances to go (#1369), up to 50 minutes. After most
   rolls ECS also rebalances zones, and on 2026-11-29 an instance it launched stayed without a
   node from 10:24 to past 11:10. That outlasted the wait and failed 1ecb3cfcb (#1409); the next
@@ -44,10 +44,18 @@
   template then live plus `Agent37Template=roll-agent-sandbox` (agent37's template, revision 1,
   from `deploy/agent/Dockerfile`'s runtime stage with an amd64 `roll`), its key in
   `roll-cloud/agent37-api-key`. Every node logs `roll code: sandboxes on` with `backend: agent37`.
-- **The one thing the user owes: the stack update.** Run it with AWS credentials for the stack
-  (deploy/cloud/README.md, "Stack updates"), passing `SystemDbConnections=7`. It also turns on
-  search (`ROLL_PRODUCTS`) and lets the deploy role read the nodes' logs (`diagnose` prints a
-  crashed node's last lines).
+- **The stack update is done** (2026-12-06, 11:07-11:12 UTC, UPDATE_COMPLETE, from main's
+  template with `ImageTag` the running 3ef54d3fa and `SystemDbConnections=7`). Deploys were paused
+  for it and back on at 11:14. It changed, with nothing stateful replaced or removed:
+  `roll-cloud-tcp-resets` leaves out the health checks of instances without a node
+  (`HealthCheckResetsPerHost` 1000 for each unhealthy one, #1337); `task-failures` no longer
+  counts a placement that lost its resources (`TaskFailedToStart: RESOURCE:`, #1366); a node's
+  system-database cap is 7; search runs on the fleet (`ROLL_PRODUCTS`); the deploy role reads the
+  nodes' logs (`diagnose`); and it added the previews and dashboard alarms (they never roll a
+  deploy back) and the empty secrets and parameters of sign-in, mail and the GitHub App, each off
+  until set. The fleet rolled onto `roll-cloud:480` with no canary, 3/3 healthy, every alarm OK.
+  With the new alarm the preflight turns zone rebalancing back on (#1815), and deploys no longer
+  wait out instances without a node or settle the canary first.
 - **Later:** roll apps on the fleet needs stack resources of its own (docs/apps/README.md, "On the
   fleet").
 - **Builds OOM-killed** (2026-12-01, 84c3d7624 and d84eac2af, issue #1561): rustc compiling

@@ -632,7 +632,7 @@ impl Forge for Client {
         Ok(hooks::votes(&self.pull_request(&at, number).await?))
     }
 
-    async fn set_verdict(&self, repo: &RepoPath, number: u64, _head: &str, verdict: Verdict, _body: &crate::body::Body) -> Result<bool> {
+    async fn set_verdict(&self, repo: &RepoPath, number: u64, _head: &str, verdict: Verdict, _body: &crate::body::Body, _given: &[String]) -> Result<crate::forge::Placed> {
         let a = self.at(repo)?;
         let me = self.connection_data().await?;
         let id = me["authenticatedUser"]["id"].as_str().filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')).map(str::to_owned);
@@ -644,7 +644,7 @@ impl Forge for Client {
         };
         let url = self.repo_url(&a, &["pullRequests", &number.to_string(), "reviewers", &id], &[]);
         self.send(Method::PUT, url, Some(&json!({ "vote": vote }))).await?;
-        Ok(false)
+        Ok(crate::forge::Placed::default())
     }
 
     /// Abandon it. Abandoning an abandoned one is fine; a completed one stays completed.

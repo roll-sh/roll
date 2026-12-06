@@ -255,6 +255,16 @@ pub struct Me {
     pub product: Option<String>,
 }
 
+/// What a host made of roll's verdict ([`Forge::set_verdict`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Placed {
+    /// The host kept the body with the verdict (else the caller says it in a comment).
+    pub kept_body: bool,
+    /// The review the host made for it, where taking it back is by that id (Gitea's): the caller
+    /// keeps it and hands it back as `given`.
+    pub review: Option<String>,
+}
+
 /// What a review decides.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
@@ -378,9 +388,11 @@ pub trait Forge: Send + Sync {
 
     /// The credentials' own verdict on merge request `number` (whose head roll knows as `head`):
     /// an approval, a request for changes, or ([`Verdict::Comment`]) neither any more. `body`
-    /// goes with it where the host keeps a review's text: whether it did (else the caller says it
-    /// in a comment).
-    async fn set_verdict(&self, _repo: &RepoPath, _number: u64, _head: &str, _verdict: Verdict, _body: &crate::body::Body) -> Result<bool> {
+    /// goes with it where the host keeps a review's text. `given` is every [`Placed::review`] an
+    /// earlier call answered that hasn't been taken back: where the host keeps a verdict as a
+    /// review of its own (Gitea), neither any more takes back exactly those, by id, never by
+    /// finding them in a list that may be too long to read.
+    async fn set_verdict(&self, _repo: &RepoPath, _number: u64, _head: &str, _verdict: Verdict, _body: &crate::body::Body, _given: &[String]) -> Result<Placed> {
         unsupported("reviews", self.kind())
     }
 

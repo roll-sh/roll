@@ -523,6 +523,52 @@ export type SiteVerification = {
 /** The role `access: "data"` keys carry (search-control's `link_role`). */
 export const DATA_ROLE = "roll_link";
 
+/** An export's streams (`crates/search-control/src/exports.rs`). */
+export const EXPORT_STREAMS = ["metrics", "slowlog", "audit"] as const;
+export type ExportStream = (typeof EXPORT_STREAMS)[number];
+
+/** One stream of an export; times are Unix ms. `error`: a batch is held and tried again at `retry_at`. */
+export interface SearchExportStream {
+  state: "new" | "ok" | "partial" | "error" | "paused";
+  last_success_at: number | null;
+  last_error: string | null;
+  last_error_at: number | null;
+  failures: number;
+  retry_at: number | null;
+  records: number;
+  bytes: number;
+  rejected: number;
+}
+
+/** A cluster's push over OTLP/HTTP. Header values are never answered: `headers` holds their names. */
+export interface SearchExport {
+  /** `failing`: a stream holds a batch; `paused`: whoever set it may no longer administer the cluster. */
+  status: "ok" | "failing" | "paused";
+  paused: string | null;
+  /** The collector's origin and path (never its query). */
+  url: string;
+  headers: string[];
+  streams: Partial<Record<ExportStream, SearchExportStream>>;
+  made_by: string;
+  created_at: number;
+  updated_at: number;
+  test: { asked_at: number; state: "queued" } | { at: number; ok: boolean; error?: string } | null;
+}
+
+export interface SearchExportBody {
+  url: string;
+  /** Replaces every header; `{}` sends none. Left out: the ones it has stay (same collector only). */
+  headers?: Record<string, string>;
+  streams?: ExportStream[];
+}
+
+/** `skipped`: records the collector never gets (`null`: an audit object that wouldn't read, skipped unread). */
+export interface SearchExportSkip {
+  stream: ExportStream;
+  skipped: number | null;
+  through: unknown;
+}
+
 export { clustersApi, formatCount } from "./search-clusters";
 
 export const searchApi = {
@@ -551,6 +597,17 @@ export const searchApi = {
   /** Queues a test delivery to each of the rule's targets. */
   testAlert: (id: string, rule: string) => call<{ queued: string[] }>("POST", `${cl(id)}/alerts/${encodeURIComponent(rule)}/test`, {}),
   alertDeliveries: (id: string, rule: string) => call<{ deliveries: AlertDelivery[] }>("GET", `${cl(id)}/alerts/${encodeURIComponent(rule)}/deliveries`),
+  /** The cluster's OTLP export with each stream's state (docs/search/guides/metrics-prometheus-datadog.md, "Push over OTLP"). */
+  export: (id: string) => call<{ export: SearchExport | null }>("GET", `${cl(id)}/export`),
+  /** Without `headers` the ones it has stay, on the same collector only (scheme, host and port): another one answers 400. */
+  setExport: (id: string, body: SearchExportBody) => call<{ export: SearchExport }>("PUT", `${cl(id)}/export`, body),
+  deleteExport: (id: string) => call<null>("DELETE", `${cl(id)}/export`),
+  /** Queues one log record to the collector; the export's `test` says how it went (409 within 30 s of the last). */
+  testExport: (id: string) => call<{ queued: boolean; asked_at: number }>("POST", `${cl(id)}/export/test`, {}),
+  /** Moves a stream past the batch its collector refuses, which the collector then never gets. */
+  skipExport: (id: string, stream: ExportStream) => call<SearchExportSkip>("POST", `${cl(id)}/export/streams/${stream}/skip`, {}),
+  /** The cluster's Prometheus (OpenMetrics) scrape target, read with a token that may read it. */
+  prometheusUrl: (id: string) => `${ROLL_API}${cl(id)}/metrics/prometheus`,
   analytics: (id: string, index: string | null, range: AnalyticsRange) => call<SearchAnalytics>("GET", `${cl(id)}/analytics?${analyticsQuery(index, range)}`),
   /** One or two search configurations scored against judged queries (`_rank_eval`) on an index. */
   evaluate: (id: string, index: string, body: ({ judgments: Judgment[] } | { judgments_list: string }) & { configurations: EvalConfiguration[]; metric?: unknown }) =>

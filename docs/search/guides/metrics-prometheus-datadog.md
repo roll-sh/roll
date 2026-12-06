@@ -13,7 +13,8 @@ GET https://api.roll.sh/v1/search/clusters/<cluster id or name>/metrics/promethe
 Authorization: Bearer rlt_…
 ```
 
-On your own roll, use its API host instead of `api.roll.sh`. The answer is OpenMetrics 1.0 text
+The cluster's **Performance** tab (in **Operate**) shows this URL under **Export**, with a copy
+button. On your own roll, use its API host instead of `api.roll.sh`. The answer is OpenMetrics 1.0 text
 (`application/openmetrics-text; version=1.0.0`), which Prometheus 2.5 or later, Grafana Alloy and
 Datadog Agent 7 parse.
 
@@ -150,6 +151,24 @@ log and security audit log as they're written, over OTLP/HTTP (JSON). Set it onc
 the collector's base URL, the one you'd give `OTEL_EXPORTER_OTLP_ENDPOINT`: roll adds
 `/v1/metrics` and `/v1/logs`.
 
+In the dashboard: open the cluster's **Performance** tab (in **Operate**). Under **Export**, select
+**Set up push**, then:
+
+1. Enter the collector's URL.
+2. Select the streams to send.
+3. Add the collector's headers (its key). Header values are write-only: the panel shows only their
+   names.
+4. Select **Start pushing**.
+
+From a terminal, `roll search export set` reads the headers from a file or from stdin, one
+`Name: value` a line, so the key never goes on a command line:
+
+```sh
+printf 'Authorization: Bearer %s\n' "$COLLECTOR_KEY" | roll search export set srch_… --url https://otlp.example.com:4318 --header-file -
+```
+
+Or over the API:
+
 ```sh
 curl -X PUT https://api.roll.sh/v1/search/clusters/srch_…/export \
   -H "Authorization: Bearer rlt_…" -H "Content-Type: application/json" \
@@ -165,7 +184,8 @@ curl -X PUT https://api.roll.sh/v1/search/clusters/srch_…/export \
   them back: `GET …/export` shows their names only, and the URL without its query. Leave
   `headers` out when you change something else on the same collector and the ones it has stay.
   Moving the export to another collector (another scheme, host or port) needs that collector's
-  headers in the same call (`{}` for none): a key is only ever sent where it was given for. A
+  headers in the same call (`{}` for none; in the dashboard, **Replace headers**; with the CLI,
+  `--header-file` or `--no-headers`): a key is only ever sent where it was given for. A
   new path on the same host keeps them, which suits collectors that tell tenants apart by host
   or key. Behind a gateway that tells tenants apart by path, give the headers again whenever you
   change the path.
@@ -186,6 +206,17 @@ Every batch's resource has `service.name=roll-search`, `roll.search.cluster` (th
 it over. Log records go after the next metering pass (about a minute).
 
 ### Check that it works
+
+In the dashboard, select **Send test** under **Export**. The panel shows whether the collector took
+the record, and each stream's state, last delivery, last error and the records sent. From a
+terminal:
+
+```sh
+roll search export test srch_…   # waits for the collector's answer; fails if it refuses
+roll search export get srch_…
+```
+
+Or over the API:
 
 ```sh
 curl -X POST https://api.roll.sh/v1/search/clusters/srch_…/export/test -H "Authorization: Bearer rlt_…"
@@ -213,12 +244,18 @@ will never take (a 400 for its content, or a single record it still calls too la
 stream until the cluster's admin moves it past exactly that batch, which the collector then
 never gets (whatever came in after it is sent as usual):
 
+In the dashboard, select **Skip held batch** on the stream and confirm. From a terminal, run
+`roll search export skip srch_… slowlog`. Over the API:
+
 ```sh
 curl -X POST https://api.roll.sh/v1/search/clusters/srch_…/export/streams/slowlog/skip -H "Authorization: Bearer rlt_…"
 ```
 
 The answer, and the cluster's audit log, say how many records were skipped and up to where.
 roll never skips a batch on its own.
+
+To stop the export, select **Remove** under **Export**, or run `roll search export delete srch_…`
+(`DELETE …/export`). Each stream's place goes with it: an export set again starts from then.
 
 The export keeps its place in each stream in roll's catalog, so a restart or a move of the cluster
 to another node carries on from the last batch the collector took. Delivery is at least once: a

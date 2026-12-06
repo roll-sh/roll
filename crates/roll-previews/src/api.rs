@@ -111,7 +111,7 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .route("/v1/previews/projects/{project}/hooks", get(hooks).post(create_hook))
         .route("/v1/previews/projects/{project}/hooks/{hook}", axum::routing::delete(delete_hook))
         .route("/v1/previews/projects/{project}/flows", get(flows).post(make_flow))
-        .route("/v1/previews/projects/{project}/flows/{flow}", axum::routing::put(update_flow).delete(delete_flow))
+        .route("/v1/previews/projects/{project}/flows/{flow}", get(flow).put(update_flow).delete(delete_flow))
         .route_layer(axum::middleware::from_fn_with_state(engine.clone(), scoped))
         // A deploy hook: the secret in its path is the credential (rolld's gate lets it through).
         .route("/v1/previews/hooks/{secret}", axum::routing::post(run_hook))
@@ -2034,13 +2034,27 @@ async fn delete_hook(AxState(e): S, Path((project, hook)): Path<(String, String)
 }
 
 /// `GET …/flows`: the project's flows by name, and the latest makes, changes and deletes of them.
+/// A typed step's given value is only said to be (`{"set": true}`): whoever reads the previews
+/// lists them, and only the project's admins read the values (`GET …/flows/{flow}`).
 async fn flows(AxState(e): S, Path(project): Path<String>) -> crate::Result<Json<Value>> {
     let (flows, log) = blocking(e, move |e| {
         e.workspace_project(&project)?;
         Ok::<_, Error>((e.store.flows(&project)?, e.store.flow_log(&project)?))
     })
     .await?;
+    let flows: Vec<Value> = flows.iter().map(crate::flows::Flow::listed).collect();
     Ok(Json(json!({ "flows": flows, "log": log })))
+}
+
+/// `GET …/flows/{flow}` → `{flow}`: one flow with its typed values, for its editor (the
+/// project's admins, as editing it is).
+async fn flow(AxState(e): S, Path((project, flow)): Path<(String, String)>) -> crate::Result<Json<Value>> {
+    let flow = blocking(e, move |e| {
+        e.workspace_project(&project)?;
+        e.store.flow(&project, &flow)?.ok_or_else(|| Error::NotFound("no such flow".into()))
+    })
+    .await?;
+    Ok(Json(json!({ "flow": flow })))
 }
 
 #[derive(Deserialize)]
@@ -2080,11 +2094,9 @@ struct FlowEdit {
 async fn update_flow(AxState(e): S, Path((project, flow)): Path<(String, String)>, who: Option<axum::Extension<roll_auth::SignedIn>>, grant: Option<axum::Extension<roll_auth::Grant>>, b: Bytes) -> crate::Result<Json<Value>> {
     let b: FlowEdit = serde_json::from_slice(&b).map_err(|err| Error::BadRequest(format!("expected {{name?, steps?, version?}}: {err}")))?;
     let (_, by) = maker_of(who, grant);
-    let flow = blocking(e, move |e| {
-        e.workspace_project(&project)?;
-        e.update_flow(&project, &flow, b.name.as_deref(), b.steps.as_deref(), b.version, &by)
-    })
-    .await?;
+    let p = project.clone();
+    blocking(e.clone(), move |e| e.workspace_project(&p).map(drop)).await?;
+    let flow = e.update_flow(&project, &flow, b.name.as_deref(), b.steps.as_deref(), b.version, &by).await?;
     Ok(Json(json!({ "flow": flow })))
 }
 

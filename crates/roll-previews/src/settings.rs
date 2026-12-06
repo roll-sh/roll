@@ -113,6 +113,11 @@ pub struct Settings {
     /// team-access visitor's last minute on a page where something went wrong (an error, a failed
     /// request, a rage click), and a small sample of the rest, kept `days`. Off by default.
     pub sessions: SessionsRule,
+    /// Session replays (a note's and a kept session) keep what `<canvas>` elements draw, as small
+    /// pictures (PostHog's and rrweb's canvas capture, opt-in there too). Off by default: a
+    /// canvas plays as an empty box, because a signature pad, a drawing or a chart of someone's
+    /// data is theirs. Read when a recording is kept: its page never decides.
+    pub replay_canvas: bool,
     /// Mail about notes (Vercel's comment notifications): a new note to the change's author, a
     /// reply or a resolve to the note's author, each to their own address while they may open
     /// the project's previews. Not to guests, nor to whoever wrote it.
@@ -1284,6 +1289,7 @@ impl Default for Settings {
             data_at: None,
             feedback: true,
             sessions: SessionsRule::default(),
+            replay_canvas: false,
             note_mail: true,
             flags: Vec::new(),
             oidc_audiences: Vec::new(),

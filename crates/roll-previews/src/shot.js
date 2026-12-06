@@ -531,9 +531,13 @@ const flowStep = async (sessionId, s, until) => {
   if (typeof s.wait === "number") return step(sessionId, { wait: s.wait }, until);
   return "a step roll doesn't know";
 };
+// Whether the page is still on the preview's origin (a flow's page may have left it).
+const onOrigin = async (sessionId) => {
+  const here = await checkIn({ expression: "location.origin", returnByValue: true }, sessionId).catch(() => null);
+  return here?.result?.value === new URL(process.env.URL).origin;
+};
 // A flow's steps from its page's load to its `k`th checkpoint: what stopped them, or null.
 const replayFlow = async (sessionId, flow, k) => {
-  const origin = new URL(process.env.URL).origin;
   const until = Date.now() + 20000;
   let shots = 0;
   for (const s of (Array.isArray(flow.steps) ? flow.steps : []).slice(0, 30)) {
@@ -543,8 +547,7 @@ const replayFlow = async (sessionId, flow, k) => {
     }
     if (Date.now() > until) return "its 20 s were up";
     // Never a step on a page another origin serves (a link away, a redirect).
-    const here = await checkIn({ expression: "location.origin", returnByValue: true }, sessionId).catch(() => null);
-    if (here?.result?.value !== origin) return "the page left the preview's origin";
+    if (!(await onOrigin(sessionId))) return "the page left the preview's origin";
     const failed = await flowStep(sessionId, s || {}, until);
     if (failed) return failed;
     await sleep(150);
@@ -1009,7 +1012,15 @@ const tryIt = async (sessionId) => {
         await sleep(300);
       }
       await still(sessionId);
-      const shot = await send("Page.captureScreenshot", { format: "png" }, sessionId);
+      let shot = await send("Page.captureScreenshot", { format: "png" }, sessionId);
+      // A flow's checkpoint is the preview's page only: one that left its origin (a click away,
+      // a redirect, before or while it was taken) is a blank page, its checks too, and said.
+      if (flowAt && !(await onOrigin(sessionId))) {
+        await send("Page.navigate", { url: "about:blank" }, sessionId).catch(() => null);
+        await sleep(200);
+        shot = await send("Page.captureScreenshot", { format: "png" }, sessionId);
+        stepFailed = "the page left the preview's origin";
+      }
       fs.writeFileSync(`${process.env.OUT}.${n}.png`, Buffer.from(shot.data, "base64"));
       const page = { path, errors: errors.length + failed.length - before, unstable: await moves(sessionId, shot) };
       if (mode) {
