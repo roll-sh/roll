@@ -110,7 +110,13 @@
  },
  "access_checkup": {
   "properties": {
-   "items": {
+   "computed_at": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "tokens": {
     "items": {
      "properties": {
       "findings": {

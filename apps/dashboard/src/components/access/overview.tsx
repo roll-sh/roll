@@ -98,9 +98,10 @@ export function AccessOverview() {
           </p>
         )}
         <ErrorNote error={error} />
-        {checkup && checkup.length > 0 && (
+        {checkup && checkup.tokens.length > 0 && (
           <Attention
-            list={checkup}
+            list={checkup.tokens}
+            computedAt={checkup.computed_at}
             refresh={async () => {
               await Promise.all([refresh(), recheck()]);
             }}
@@ -285,7 +286,7 @@ export function ConnectPanel({ token }: { token?: string }) {
  * The checkup: tokens that need attention, why, and the fix (Google's security checkup, GitHub's
  * security overview). Revoking an unused token is right here; the others are on its page.
  */
-function Attention({ list, refresh }: { list: Checkup[]; refresh: () => Promise<void> }) {
+function Attention({ list, computedAt, refresh }: { list: Checkup[]; computedAt: number | null; refresh: () => Promise<void> }) {
   const [error, setError] = useState<string | null>(null);
   const [all, setAll] = useState(false);
   const shown = byConcern(list).slice(0, all ? undefined : 8);
@@ -308,7 +309,16 @@ function Attention({ list, refresh }: { list: Checkup[]; refresh: () => Promise<
             </Link>
             {c.findings.map((f) => (
               <div key={f.kind} className="flex flex-wrap items-center gap-2">
-                <span className="min-w-0 flex-1 text-muted">{f.why[0].toUpperCase() + f.why.slice(1)}.</span>
+                <span className="min-w-0 flex-1 text-muted">
+                  {f.why[0].toUpperCase() + f.why.slice(1)}.
+                  {/* The hourly scan's finding: say when it looked. */}
+                  {f.kind === "narrower" && computedAt !== null && (
+                    <span title={new Date(computedAt).toLocaleString()}>
+                      {" "}
+                      As of <span className="font-mono">{new Date(computedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</span>.
+                    </span>
+                  )}
+                </span>
                 {f.fix === "revoke" ? (
                   <button onClick={() => void revoke(c.grant.id)} className={btn}>
                     {FIX_LABEL[f.fix]}

@@ -1320,9 +1320,29 @@ impl Access {
         }
     }
 
+    /// The checkup's findings that cost an audit query per token, kept for its route to answer
+    /// (docs/permissions.md, "Checkup"): `narrower` (its last 30 days needed less than its rules),
+    /// for the most recently used live tokens, [`checkup::SCAN_TIGHTEN`] at most, in one write
+    /// with when they were worked out.
+    pub fn checkup_scan(&self) -> Result<()> {
+        let now = code_sql::now_ms();
+        let since = now - checkup::UNUSED_DAYS * 86_400_000;
+        let mut recent: Vec<store::Grant> = self.store.list()?.into_iter().filter(|g| g.live(now) && g.last_used_at.is_some_and(|t| t >= since)).collect();
+        recent.sort_by_key(|g| std::cmp::Reverse(g.last_used_at));
+        let mut found = Vec::new();
+        for g in recent.into_iter().take(checkup::SCAN_TIGHTEN) {
+            let used = self.store.used(&g.id, since)?;
+            if !used.is_empty() && tighten::tighten(&g.rules, &used) != g.rules {
+                found.push((g.id.clone(), "narrower", store::rules_stamp(&g.rules)));
+            }
+        }
+        self.store.keep_checkup(now, &found)
+    }
+
     /// The checkup's new findings since its last look (a token gone broad, unused, roaming…), kept
-    /// for the operator's feed as `checkup_finding`: one node an hour (claimed in the store) runs
-    /// the operator's checkup and compares it with the set it kept last time. The first look only
+    /// for the operator's feed as `checkup_finding`: one node an hour (claimed in the store) scans
+    /// ([`Access::checkup_scan`]: that node alone writes the stored findings), runs the operator's
+    /// checkup and compares it with the set it kept last time. The first look only
     /// keeps the set (what was already there isn't news). At most 20 a look. How many.
     pub fn checkup_alerts(&self) -> Result<usize> {
         self.checkup_alerts_every(50 * 60_000)
@@ -1335,7 +1355,8 @@ impl Access {
         if !self.store.claim_alert("checkup_scan", now, every_ms)? {
             return Ok(0);
         }
-        let rows = api::checkup_rows(self, &api::Who::Operator)?;
+        self.checkup_scan()?;
+        let (_, rows) = api::checkup_rows(self, &api::Who::Operator)?;
         let mut current = std::collections::BTreeSet::new();
         let mut found = Vec::new();
         for r in &rows {

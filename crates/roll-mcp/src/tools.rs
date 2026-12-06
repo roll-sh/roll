@@ -891,7 +891,7 @@ static TOOLS: &[Tool] = &[
         "/v1/access/feedback",
         &[breq("task", Ty::Str, "What you were trying to do"), breq("actual", Ty::Str, "What happened"), b("expected", Ty::Str, "What you expected instead"), b("tool", Ty::Str, "The tool it was about, if one")],
     ),
-    t("access_checkup", "Checkup: which tokens need attention", "The live tokens that need attention, most serious first, each with its findings and fix: everything (delete, reveal or admin on every resource without asking: tighten), never_expires (give it an expiry), unused (nothing in 30 days: revoke), narrower (its requests needed less than its rules: tighten), roams (five or more networks and no address limit). A person's checkup is of their own tokens; fixing one is theirs or the operator's, on the token's page or with roll token.", "access", "GET", "/v1/access/checkup", &[]),
+    t("access_checkup", "Checkup: which tokens need attention", "The live tokens that need attention, most serious first, each with its findings and fix: everything (delete, reveal or admin on every resource without asking: tighten), never_expires (give it an expiry), unused (nothing in 30 days: revoke), narrower (its requests needed less than its rules: tighten; from the hourly scan, as of computed_at, null before its first), roams (five or more networks and no address limit). A person's checkup is of their own tokens; fixing one is theirs or the operator's, on the token's page or with roll token.", "access", "GET", "/v1/access/checkup", &[]),
     t(
         "access_who_can",
         "Who can do X on a resource",

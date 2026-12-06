@@ -531,25 +531,35 @@ async fn get_one(State(a): S, ext: Extensions, Path(id): Path<String>) -> crate:
     Ok(Json(v))
 }
 
-/// Tokens checked for this many at most for a narrower tighten proposal (an audit query each).
-const CHECKUP_TIGHTEN: usize = 200;
-
-/// The access checkup: the live tokens that need attention, each with its findings and fixes.
+/// The access checkup: the live tokens that need attention, each with its findings and fixes, and
+/// when the stored ones were worked out (`computed_at`).
 async fn checkup(State(a): S, ext: Extensions) -> crate::Result<Json<Value>> {
     // A person's checkup is of their own tokens.
     let who = who(&a, &ext)?;
-    let out = blocking(a, move |a| checkup_rows(a, &who)).await?;
-    Ok(Json(json!(out)))
+    let (computed_at, out) = blocking(a.clone(), move |a| checkup_rows(a, &who)).await?;
+    // No scan has kept findings yet (the first answer after an upgrade): one node works them out
+    // in the background (claimed for ten minutes), and until then the answer is the live ones.
+    if computed_at.is_none() {
+        tokio::task::spawn_blocking(move || {
+            let first = a.store.claim_alert("checkup_first", code_sql::now_ms(), 10 * 60_000).and_then(|claimed| if claimed { a.checkup_scan() } else { Ok(()) });
+            if let Err(e) = first {
+                tracing::warn!(error = %e, "working out the checkup's first findings");
+            }
+        });
+    }
+    Ok(Json(json!({ "computed_at": computed_at, "tokens": out })))
 }
 
-/// The checkup's rows as `who` sees them (the route's, and the hourly scan's as the operator).
-pub(crate) fn checkup_rows(a: &Access, who: &Who) -> crate::Result<Vec<Value>> {
+/// The checkup's rows as `who` sees them (the route's, and the hourly scan's as the operator), and
+/// when the stored findings in them were worked out. Everything but `narrower` is read live from
+/// the grants and two counts; `narrower` (an audit query per token) is the last scan's
+/// ([`Access::checkup_scan`]), for a grant still live with the rules it was worked out from.
+pub(crate) fn checkup_rows(a: &Access, who: &Who) -> crate::Result<(Option<i64>, Vec<Value>)> {
     let policy = a.policy_now();
     let now = code_sql::now_ms();
     let counts = a.store.network_counts()?;
     let machines: std::collections::HashMap<String, crate::store::ListedClient> = a.store.machine_clients()?.into_iter().map(|c| (c.grant_id.clone(), c)).collect();
-    let since = now - crate::checkup::UNUSED_DAYS * 86_400_000;
-    let mut checked = 0;
+    let (computed_at, stored) = a.store.checkup_findings()?;
     let mut out = Vec::new();
     // A disabled or deleted person's tokens are dead already (the gate refuses them), so nothing
     // on them needs fixing. Only a sure "gone" skips one: a lookup that failed keeps it.
@@ -561,15 +571,7 @@ pub(crate) fn checkup_rows(a: &Access, who: &Who) -> crate::Result<Vec<Value>> {
         {
             continue;
         }
-        // Whether its proposal is narrower: for tokens used lately, a bounded number of them.
-        let used_lately = g.last_used_at.is_some_and(|t| t >= since);
-        let narrower = if used_lately && checked < CHECKUP_TIGHTEN {
-            checked += 1;
-            let used = a.store.used(&g.id, since)?;
-            !used.is_empty() && crate::tighten::tighten(&g.rules, &used) != g.rules
-        } else {
-            false
-        };
+        let narrower = stored.get(&g.id).is_some_and(|found| found.iter().any(|(kind, stamp)| kind == "narrower" && *stamp == crate::store::rules_stamp(&g.rules)));
         let machine = machines.get(&g.id).map(|c| crate::checkup::Machine {
             secret: !c.signs_with_key && c.trusts.is_none(),
             last_sign_in: c.last_sign_in,
@@ -595,7 +597,7 @@ pub(crate) fn checkup_rows(a: &Access, who: &Who) -> crate::Result<Vec<Value>> {
             }));
         }
     }
-    Ok(out)
+    Ok((computed_at, out))
 }
 
 /// The networks a token has been used from (its /24 or /48), with when first and last.

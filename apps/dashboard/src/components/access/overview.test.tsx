@@ -34,7 +34,7 @@ vi.mock("@/lib/access-api", async (orig) => ({
     }),
     tokens: async () => [],
     me: async () => ({ kind: "operator", locked: true }),
-    checkup: async () => checkup,
+    checkup: async () => ({ computed_at: Date.now(), tokens: checkup }),
     catalog: async () => ({ products: ["postgres", "redis", "apps", "access"], actions: [], presets: [], routes: [], operator_only: [], api_url: "" }),
     revoke: (id: string) => revoke(id),
     policy: async () => ({ max_days: null, require_expiry: false, max_idle_days: null }),
