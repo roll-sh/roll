@@ -229,10 +229,9 @@ impl Engine {
                         return;
                     }
                 };
-                for chunk in demux.push(&data) {
-                    if tx.send(Ok(chunk)).await.is_err() {
-                        return;
-                    }
+                let chunk = demux.push(&data);
+                if !chunk.is_empty() && tx.send(Ok(chunk)).await.is_err() {
+                    return;
                 }
             }
             if !demux.buf.is_empty() {
@@ -256,11 +255,9 @@ impl Engine {
             let mut out: Vec<u8> = Vec::new();
             while let Some(frame) = body.frame().await {
                 let Ok(data) = frame.map_err(|e| refused(0, e.to_string()))?.into_data() else { continue };
-                for chunk in demux.push(&data) {
-                    out.extend_from_slice(&chunk);
-                    if out.len() > 2 * keep.max(1) {
-                        out.drain(..out.len() - keep);
-                    }
+                out.extend_from_slice(&demux.push(&data));
+                if out.len() > 2 * keep.max(1) {
+                    out.drain(..out.len() - keep);
                 }
             }
             if out.len() > keep {
@@ -444,26 +441,35 @@ struct Demux {
 }
 
 impl Demux {
-    fn push(&mut self, data: &[u8]) -> Vec<Bytes> {
-        self.push_tagged(data).into_iter().map(|(_, b)| b).collect()
+    /// Every whole frame's payload in `data` (and what came before it), stdout and stderr in the
+    /// order they came, as one piece. Docker sends a frame per line: per-frame work here is what
+    /// bounds how fast a job's output is read.
+    fn push(&mut self, data: &[u8]) -> Bytes {
+        let mut out = Vec::with_capacity(data.len());
+        self.frames(data, |_, payload| out.extend_from_slice(payload));
+        out.into()
     }
 
     fn push_tagged(&mut self, data: &[u8]) -> Vec<(u8, Bytes)> {
-        self.buf.extend_from_slice(data);
         let mut out = Vec::new();
-        loop {
-            if self.buf.len() < 8 {
-                break;
-            }
-            let len = u32::from_be_bytes([self.buf[4], self.buf[5], self.buf[6], self.buf[7]]) as usize;
-            if self.buf.len() < 8 + len {
-                break;
-            }
-            let stream = self.buf[0];
-            let chunk = Bytes::copy_from_slice(&self.buf[8..8 + len]);
-            self.buf.drain(..8 + len);
-            out.push((stream, chunk));
-        }
+        self.frames(data, |stream, payload| out.push((stream, Bytes::copy_from_slice(payload))));
         out
+    }
+
+    /// Each whole frame's stream and payload; a frame's start that hasn't all come yet is kept.
+    fn frames(&mut self, data: &[u8], mut each: impl FnMut(u8, &[u8])) {
+        self.buf.extend_from_slice(data);
+        let mut at = 0;
+        while self.buf.len() - at >= 8 {
+            let h = &self.buf[at..at + 8];
+            let len = u32::from_be_bytes([h[4], h[5], h[6], h[7]]) as usize;
+            if self.buf.len() - at - 8 < len {
+                break;
+            }
+            each(h[0], &self.buf[at + 8..at + 8 + len]);
+            at += 8 + len;
+        }
+        // Once per piece, not per frame.
+        self.buf.drain(..at);
     }
 }

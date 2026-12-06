@@ -412,11 +412,11 @@ async fn output_still_coming_when_the_job_ends_is_kept_whole() {
 async fn a_stalled_output_stream_leaves_the_log_marked_incomplete() {
     let f = fake(Refusing { logs: Logs::Stall, ..Default::default() }).await;
     let (code, repo, _, _dir) = repo(CHECK).await;
-    let drain = Drain { ended: Duration::from_millis(300), killed: Duration::from_millis(300) };
+    let drain = Drain { ended: Duration::from_secs(60), killed: Duration::from_secs(60), stall: Duration::from_millis(300) };
     let (run, log) = checked(&code, &repo, &runner_draining(&f, drain).0).await;
     assert_eq!((run["status"].as_str(), run["log"]["incomplete"].as_bool()), (Some("success"), Some(true)), "{run}");
     let why = run["log"]["short_why"].as_str().unwrap();
-    assert!(why.contains("hadn't sent the rest"), "{why}");
+    assert!(why.contains("sent nothing more"), "{why}");
     assert_eq!(log, format!("line 1\n{}", code_control::ci::logs::short_marker(why)));
 }
 
@@ -426,7 +426,7 @@ async fn a_stalled_output_stream_leaves_the_log_marked_incomplete() {
 async fn a_full_log_stops_reading_and_the_summary_keeps_the_end() {
     let f = fake(Refusing { logs: Logs::Flood, ..Default::default() }).await;
     let (code, repo, _, _dir) = repo_with(CHECK, |c| c.ci_runs.log_cap = 256 << 10).await;
-    let drain = Drain { ended: Duration::from_secs(60), killed: Duration::from_secs(60) };
+    let drain = Drain { ended: Duration::from_secs(60), killed: Duration::from_secs(60), stall: Duration::from_secs(60) };
     let started = std::time::Instant::now();
     let (run, log) = checked(&code, &repo, &runner_draining(&f, drain).0).await;
     assert!(started.elapsed() < Duration::from_secs(20), "it read on past the cap: {:?}", started.elapsed());

@@ -27,6 +27,7 @@ use code_control::About;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// The helper's image: a shell, `find`, `mknod`, `cp`, `stat`. Alpine 3 as of 2026-12, pinned by
@@ -408,21 +409,27 @@ impl DockerBackend {
 
 /// How long a run reads its job's output to the end once the job has ended, before it removes the
 /// container (which ends the stream, and with it whatever Docker hadn't sent yet).
+///
+/// Docker sends a frame per line, so its rate is in lines: a local daemon sent 2,000,000 lines
+/// (26 MB) of a finished container's log in 8.3 s at load 30-40 (about 240,000 lines a second).
+/// The log takes at most 16 MiB and the 64 KiB past it, and reading stops once it has them: about
+/// 1.3 million lines of 13 bytes, under 6 s at that rate. 60 s covers a daemon ten times slower;
+/// past it (or lines shorter still) the log says it stops short. A daemon that sends nothing for
+/// `stall` is stuck, and a runner's slot isn't held for it.
 #[derive(Clone, Copy, Debug)]
 pub struct Drain {
-    /// After the job exited. The log takes at most 16 MiB and the 64 KiB past it (and reading
-    /// stops once it has them): at 1 MiB/s, a daemon under heavy load (a local one sends a finished
-    /// container's log at hundreds of MiB/s), that's 16.1 s; 20 s leaves room. A daemon slower than
-    /// that is stuck, and a runner's slot isn't held for it.
+    /// After the job exited.
     pub ended: Duration,
     /// After roll killed it (its timeout, a person's stop): what it printed up to the kill. A
     /// person waits on the stop's answer, so this is shorter.
     pub killed: Duration,
+    /// Nothing more came for this long: the daemon is stuck.
+    pub stall: Duration,
 }
 
 impl Default for Drain {
     fn default() -> Drain {
-        Drain { ended: Duration::from_secs(20), killed: Duration::from_secs(5) }
+        Drain { ended: Duration::from_secs(60), killed: Duration::from_secs(10), stall: Duration::from_secs(10) }
     }
 }
 
@@ -434,13 +441,13 @@ enum Drained {
     Full,
     /// The stream broke (or couldn't be opened) before its end.
     Broke(String),
-    /// It hadn't ended within the drain's bound.
-    Late,
+    /// It hadn't ended within the drain's bounds: why.
+    Late(String),
 }
 
 /// The job's output into its tail (and run log) until the stream ends, breaks, or the log is
 /// full. Docker's stream is read as fast as the log takes it; nothing is dropped on the way.
-async fn forward(rx: Result<tokio::sync::mpsc::Receiver<anyhow::Result<Bytes>>, String>, tail: &Mutex<Tail>) -> Drained {
+async fn forward(rx: Result<tokio::sync::mpsc::Receiver<anyhow::Result<Bytes>>, String>, tail: &Mutex<Tail>, read: &AtomicU64) -> Drained {
     let mut rx = match rx {
         Ok(rx) => rx,
         Err(e) => return Drained::Broke(e),
@@ -450,6 +457,7 @@ async fn forward(rx: Result<tokio::sync::mpsc::Receiver<anyhow::Result<Bytes>>, 
             None => return Drained::End,
             Some(Err(e)) => return Drained::Broke(format!("{e:#}")),
             Some(Ok(b)) => {
+                read.fetch_add(b.len() as u64, Ordering::Relaxed);
                 let mut t = tail.lock();
                 t.push(&b);
                 if t.full() {
@@ -591,7 +599,8 @@ impl Backend for DockerBackend {
             return Finished { end: End::Couldnt(c), prepare, run: Duration::ZERO };
         }
         let stream = self.engine.logs(&id).await.map_err(|e| format!("roll couldn't open it: {e:#}"));
-        let forward = forward(stream, &tail);
+        let read = AtomicU64::new(0);
+        let forward = forward(stream, &tail, &read);
         tokio::pin!(forward);
         // A person's stop, when the output goes to a run's log.
         let mut stopping = tail.lock().stopping();
@@ -653,17 +662,29 @@ impl Backend for DockerBackend {
             Some(d) => d,
             None => {
                 let bound = if killed { self.drain.killed } else { self.drain.ended };
-                tokio::time::timeout(bound, &mut forward).await.unwrap_or(Drained::Late)
+                let deadline = Instant::now() + bound;
+                let mut seen = read.load(Ordering::Relaxed);
+                loop {
+                    let wait = self.drain.stall.min(deadline.saturating_duration_since(Instant::now()));
+                    if let Ok(d) = tokio::time::timeout(wait, &mut forward).await {
+                        break d;
+                    }
+                    let now = read.load(Ordering::Relaxed);
+                    if now == seen {
+                        break Drained::Late(format!("Docker sent nothing more of the job's output for {} s", self.drain.stall.as_secs_f64()));
+                    }
+                    if Instant::now() >= deadline {
+                        break Drained::Late(format!("Docker hadn't sent all of the job's output {} s after it ended", bound.as_secs_f64()));
+                    }
+                    seen = now;
+                }
             }
         };
         let short = match &drained {
             _ if gone => Some("the job's container went away while it ran, so what it printed after roll last read it is gone".to_string()),
             Drained::End | Drained::Full => None,
             Drained::Broke(e) => Some(format!("Docker's stream of the job's output broke before its end ({e})")),
-            Drained::Late => {
-                let bound = if killed { self.drain.killed } else { self.drain.ended };
-                Some(format!("Docker hadn't sent the rest of the job's output {} s after it ended", bound.as_secs_f64()))
-            }
+            Drained::Late(why) => Some(why.clone()),
         };
         // Not read to its end: the summary takes the output's true end from Docker's copy.
         if !gone && (short.is_some() || matches!(drained, Drained::Full)) {

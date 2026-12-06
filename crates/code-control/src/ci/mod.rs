@@ -305,8 +305,8 @@ const ROLL_TOML_BYTES: u64 = 64 << 10;
 /// Why a probe is free.
 const PROBE_FREE: &str = "roll ran it to ask whether it runs at all (a probe of the base): roll's cost";
 /// How long a run a person stopped may take to stop its job and keep what it printed up to then
-/// (a runner that watches [`RunLog::stopping`]; the pool's Docker runs take up to 5 s to drain).
-const STOP_GRACE: Duration = Duration::from_secs(10);
+/// (a runner that watches [`RunLog::stopping`]; the pool's Docker runs read on for up to 10 s).
+const STOP_GRACE: Duration = Duration::from_secs(20);
 
 /// A tree's `roll.toml`, as the store holds it.
 pub enum RollTomlAt {

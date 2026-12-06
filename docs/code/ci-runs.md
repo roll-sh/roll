@@ -78,10 +78,12 @@ A run's whole output is kept in object storage, the store code-store keeps blobs
 - **Read to its end.** A job's output is read until Docker has sent all of it, however fast the
   job printed: when the job ends, its stream is read to its end before its container is removed
   (removing it would end the stream with whatever Docker hadn't sent yet). That wait is bounded so
-  a stuck daemon can't hold a runner: 20 s after the job exited (the most the log takes, 16 MiB
-  and the 64 KiB past it, at 1 MiB/s, a daemon under heavy load), 5 s after roll killed it (its
-  timeout, a person's cancel: what it printed up to the kill is kept). Once the log is full the
-  rest isn't read at all: the summary's end comes from Docker's copy of the output's last lines.
+  a stuck daemon can't hold a runner: 60 s after the job exited, 10 s after roll killed it (its
+  timeout, a person's cancel: what it printed up to the kill is kept), and 10 s with nothing
+  coming. Docker sends a line at a time: a local daemon sent 2 million lines in 8.3 s under load,
+  and the most a log takes (16 MiB and the 64 KiB past it) is about 1.3 million lines of ordinary
+  length. Once the log is full the rest isn't read at all: the summary's end comes from Docker's
+  copy of the output's last lines.
 - **Incomplete.** A log that stops short of the job's output says so: `log.incomplete` is true,
   `log.short_why` says why, and the log ends with a line saying `[roll: the log stops short here:
   …]`. That's when Docker's stream broke or hadn't ended within the bound, the job's container
