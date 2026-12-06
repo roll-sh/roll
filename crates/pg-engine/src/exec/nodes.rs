@@ -8673,7 +8673,20 @@ impl HashJoinNode {
     fn load_batch(&mut self, ctx: &ExecCtx) -> Result<()> {
         let b = self.batching.as_mut().unwrap();
         let (rows, table, decoded) = b.hj.take_batch();
-        let ints = b.preints.take().filter(|p| p.len() == rows.len());
+        // (A batch's table of rows read back or moved: one integer key that is a column of
+        // them, read there while every one is an integer.)
+        let ints = b.preints.take().filter(|p| p.len() == rows.len()).or_else(|| match &b.rkeys[..] {
+            [Expr::Col(c, _)] if decoded.is_none() && self.rnorm.first().is_none_or(|n| *n == super::pipe::Norm::Int) => rows
+                .iter()
+                .map(|r| match r.get(*c) {
+                    Some(Value::Int4(x)) => Some(*x as i64),
+                    Some(Value::Int8(x)) => Some(*x),
+                    Some(Value::Int2(x)) => Some(*x as i64),
+                    _ => None,
+                })
+                .collect::<Option<Vec<i64>>>(),
+            _ => None,
+        });
         let mut by_key = Vec::with_capacity(if ints.is_some() { 0 } else { rows.len() });
         match b.prekeys.take().filter(|p| p.len() == rows.len()) {
             // (The keys are `ints`.)
