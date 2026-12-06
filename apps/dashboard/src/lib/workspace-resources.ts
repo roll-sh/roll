@@ -260,7 +260,7 @@ function search(c: SearchCluster): ResourceView {
 
 export function repo(r: Repo): ResourceView {
   const importing = r.import?.state === "importing";
-  const changes = `${r.stats.open_changes} open ${r.stats.open_changes === 1 ? "change" : "changes"}`;
+  const changes = `${r.stats.open_changes} open ${r.stats.open_changes === 1 ? "pull request" : "pull requests"}`;
   return {
     kind: "repo",
     ref: r.full_name,
@@ -273,8 +273,8 @@ export function repo(r: Repo): ResourceView {
     attached: importing ? `${formatCount(r.import!.commits)}${r.import!.total ? ` of ${formatCount(r.import!.total)}` : ""} commits` : undefined,
     stats: [
       ["branch", r.default_branch],
-      ["changes", String(r.stats.open_changes)],
-      ["work items", String(r.stats.open_work)],
+      ["pull requests", String(r.stats.open_changes)],
+      ["issues", String(r.stats.open_work)],
     ],
     connect: r.clone_url,
     copy: `git clone ${r.clone_url}`,
@@ -283,8 +283,8 @@ export function repo(r: Repo): ResourceView {
       ["default branch", r.default_branch],
       ["source", r.source === "native" ? "roll" : `${r.remote ? hostLabel(r.remote) : hostName(r.source)}, mirrored`],
       ["visibility", r.visibility],
-      ["changes", changes],
-      ["work items", `${r.stats.open_work} open`],
+      ["pull requests", changes],
+      ["issues", `${r.stats.open_work} open`],
     ],
   };
 }

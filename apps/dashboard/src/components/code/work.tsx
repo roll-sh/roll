@@ -10,7 +10,7 @@ import { Field, formatLease, SourceBadge, useNow, type Run } from "./shared";
 const COLUMNS: { state: WorkState; label: string; hint: string }[] = [
   { state: "open", label: "Open", hint: "waiting for an agent" },
   { state: "claimed", label: "Claimed", hint: "leased to an agent" },
-  { state: "review", label: "Review", hint: "change open" },
+  { state: "review", label: "Review", hint: "pull request open" },
   { state: "done", label: "Done", hint: "landed" },
 ];
 
@@ -51,13 +51,13 @@ export function WorkTab({ repo, tick, busy, run }: { repo: Repo; tick: number; b
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <p className="max-w-2xl text-[13px] text-muted">
-          Agents pull the highest-priority open item with{" "}
+          Agents claim the highest-priority open issue with{" "}
           <span className="font-mono text-[12px] text-fg">POST …/work/claim</span> and hold a lease while they work; an
-          expired lease puts the item back.{" "}
+          expired lease puts the issue back.{" "}
           {repo.remote && HOSTS[repo.remote.kind]?.issues && `Issues on ${remoteHost(repo.remote)} sync in both directions.`}
         </p>
         <button onClick={() => setCreating((c) => !c)} className={primary}>
-          <Plus className="size-3.5" /> New work item
+          <Plus className="size-3.5" /> New issue
         </button>
       </div>
 
@@ -76,7 +76,7 @@ export function WorkTab({ repo, tick, busy, run }: { repo: Repo; tick: number; b
       {error && <p className="text-[13px] text-danger">{error}</p>}
 
       {items === null ? (
-        <div className="text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading work…" /></div>
+        <div className="text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading issues…" /></div>
       ) : (
         <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
           {COLUMNS.map((col) => {

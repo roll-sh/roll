@@ -8,8 +8,40 @@ const MAX_RESULTS = 50;
 /** Without a paths endpoint, walk at most this many directories. */
 const MAX_DIRS = 300;
 
+export interface AllPaths {
+  paths: string[];
+  truncated: boolean;
+}
+
+/** Read once per `repo@rev`: the finder and the tree's filter ask for the same list. */
+const read = new Map<string, Promise<AllPaths>>();
+export function loadPaths(repo: string, rev: string): Promise<AllPaths> {
+  const key = `${repo}@${rev}`;
+  let p = read.get(key);
+  if (!p) {
+    p = walkPaths(repo, rev).catch((e) => {
+      read.delete(key);
+      throw e;
+    });
+    read.set(key, p);
+  }
+  return p;
+}
+
+/** The best matches for what was typed, best first; with nothing typed, the first paths as they come. */
+export function matchPaths(all: string[], typed: string, max = MAX_RESULTS): { path: string; hits: number[] }[] {
+  const query = typed.trim().toLowerCase().replace(/\s+/g, "");
+  if (!query) return all.slice(0, max).map((p) => ({ path: p, hits: [] }));
+  const scored: { path: string; hits: number[]; score: number }[] = [];
+  for (const p of all) {
+    const s = score(p, query);
+    if (s) scored.push({ path: p, ...s });
+  }
+  return scored.sort((a, b) => b.score - a.score).slice(0, max);
+}
+
 /** Every file path at `rev`: the paths endpoint, or a bounded walk of the tree API. */
-async function loadPaths(repo: string, rev: string): Promise<{ paths: string[]; truncated: boolean }> {
+async function walkPaths(repo: string, rev: string): Promise<AllPaths> {
   try {
     const p = await codeApi.paths(repo, rev);
     return { paths: p.paths, truncated: p.truncated };
@@ -54,7 +86,7 @@ function score(path: string, q: string): { score: number; hits: number[] } | nul
   return { score: s - path.length * 0.02, hits };
 }
 
-function Highlighted({ text, hits }: { text: string; hits: number[] }) {
+export function Highlighted({ text, hits }: { text: string; hits: number[] }) {
   const set = new Set(hits);
   return (
     <>
@@ -86,6 +118,8 @@ const KEYS: [string[], string][] = [
   [["."], "Search the code"],
   [["y"], "Pin the URL to this changeset (a permalink)"],
   [["b"], "Blame, on a file"],
+  [["w"], "Wrap long lines, on a file"],
+  [["esc"], "Clear the selected lines"],
   [["?"], "These keys"],
 ];
 
@@ -156,7 +190,7 @@ function KeysSheet({ onClose }: { onClose: () => void }) {
       className="fixed inset-0 z-50 flex items-start justify-center bg-black/60 px-4 pt-[14vh] backdrop-blur-sm"
       onMouseDown={(e) => e.target === e.currentTarget && onClose()}
     >
-      <div className="rise w-full max-w-sm overflow-hidden rounded-xl border border-line bg-panel">
+      <div className="pop rise w-full max-w-sm overflow-hidden rounded-xl">
         <div className="flex items-center gap-2.5 border-b border-line px-4 py-3">
           <Keyboard className="size-4 text-subtle" />
           <h2 className="text-[14px] font-medium">Keyboard shortcuts</h2>
@@ -170,7 +204,7 @@ function KeysSheet({ onClose }: { onClose: () => void }) {
               <span className="text-muted">{what}</span>
               <span className="flex gap-1">
                 {keys.map((k) => (
-                  <kbd key={k} className="min-w-5 rounded border border-line bg-panel-2 px-1.5 text-center font-mono text-[11px] text-fg">
+                  <kbd key={k} className="min-w-5 rounded border border-line-2 bg-fg/[0.06] px-1.5 text-center font-mono text-[11px] text-fg">
                     {k}
                   </kbd>
                 ))}
@@ -200,21 +234,18 @@ export function FinderButton() {
       type="button"
       onClick={() => window.dispatchEvent(new Event("roll:finder"))}
       aria-label="Go to file"
-      className="mr-1 flex h-9 items-center gap-2 rounded-lg border border-line bg-panel px-2.5 text-[13px] text-subtle transition-colors duration-150 hover:border-line-2 hover:text-fg max-sm:w-9 max-sm:justify-center max-sm:px-0 sm:w-56 lg:w-72"
+      className="mr-1 flex h-8 items-center gap-2 rounded-lg border border-line pr-1.5 pl-2.5 text-[13px] text-subtle transition-colors duration-150 hover:border-line-2 hover:text-fg max-sm:w-8 max-sm:justify-center max-sm:px-0 sm:w-56 lg:w-72"
     >
-      <Search className="size-4 shrink-0" />
+      <Search className="size-3.5 shrink-0" />
       <span className="max-sm:hidden">Go to file</span>
-      <span className="ml-auto flex gap-0.5 max-sm:hidden">
-        <kbd className="rounded border border-line px-1.5 font-mono text-[10.5px]">⌘</kbd>
-        <kbd className="rounded border border-line px-1.5 font-mono text-[10.5px]">K</kbd>
-      </span>
+      <kbd className="ml-auto rounded border border-line px-1.5 py-0.5 font-mono text-[10.5px] max-sm:hidden">⌘K</kbd>
     </button>
   );
 }
 
 function Finder({ repo, rev, onClose }: { repo: string; rev: string; onClose: () => void }) {
   const navigate = useNavigate();
-  const [all, setAll] = useState<{ paths: string[]; truncated: boolean } | null>(null);
+  const [all, setAll] = useState<AllPaths | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [q, setQ] = useState("");
   const [sel, setSel] = useState(0);
@@ -231,17 +262,7 @@ function Finder({ repo, rev, onClose }: { repo: string; rev: string; onClose: ()
     };
   }, [repo, rev]);
 
-  const results = useMemo(() => {
-    if (!all) return [];
-    const query = q.trim().toLowerCase().replace(/\s+/g, "");
-    if (!query) return all.paths.slice(0, MAX_RESULTS).map((p) => ({ path: p, hits: [] as number[] }));
-    const scored: { path: string; hits: number[]; score: number }[] = [];
-    for (const p of all.paths) {
-      const s = score(p, query);
-      if (s) scored.push({ path: p, ...s });
-    }
-    return scored.sort((a, b) => b.score - a.score).slice(0, MAX_RESULTS);
-  }, [all, q]);
+  const results = useMemo(() => (all ? matchPaths(all.paths, q) : []), [all, q]);
 
   useEffect(() => setSel(0), [q]);
   useEffect(() => {
@@ -261,7 +282,7 @@ function Finder({ repo, rev, onClose }: { repo: string; rev: string; onClose: ()
       className="fixed inset-0 z-50 flex items-start justify-center bg-black/60 px-4 pt-[14vh] backdrop-blur-sm"
       onMouseDown={(e) => e.target === e.currentTarget && onClose()}
     >
-      <div className="rise w-full max-w-xl overflow-hidden rounded-xl border border-line bg-panel">
+      <div className="pop rise w-full max-w-xl overflow-hidden rounded-xl">
         <label className="flex items-center gap-2.5 border-b border-line px-4 py-3">
           <Search className="size-4 text-subtle" />
           <input
@@ -304,7 +325,7 @@ function Finder({ repo, rev, onClose }: { repo: string; rev: string; onClose: ()
                     onMouseEnter={() => setSel(i)}
                     onClick={() => go(r.path)}
                     className={`flex w-full items-center gap-2.5 px-4 py-1.5 text-left font-mono text-[12px] ${
-                      i === sel ? "bg-panel-2" : ""
+                      i === sel ? "bg-fg/[0.06]" : ""
                     }`}
                   >
                     <File className="size-3.5 shrink-0 text-subtle" />

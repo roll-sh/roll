@@ -237,7 +237,7 @@ unfolded.
 
 ## When roll is down
 
-`roll code land` and `roll code change create` on a connected repo work while roll can't be
+`roll land -R` and `roll change create` on a connected repo work while roll can't be
 reached, as for GitHub ([architecture.md](architecture.md), "When roll is down"): the CLI pushes a
 branch of its own to the host and opens a merge request from it with the user's own login on that
 machine, then lands it through roll once roll is back. The login comes from where the user's

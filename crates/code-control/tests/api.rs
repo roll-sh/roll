@@ -116,6 +116,7 @@ async fn repos_rename_and_visibility() {
     assert_eq!(list.as_array().unwrap().len(), 2);
     let (_, o) = a.req("GET", "/v1/code/owners/acme", None, None).await;
     assert_eq!(o["repos_count"], 1);
+    assert_eq!(o["merges_yearly"].as_array().unwrap().len(), 365);
     // Renaming a private repo doesn't tell outsiders its new name.
     let (s, _) = a.req("PATCH", "/v1/code/repos/acme/site", Some(json!({ "name": "secret-plans" })), tok).await;
     assert_eq!(s, StatusCode::OK);
@@ -510,4 +511,500 @@ async fn an_orgs_roles_reach_its_repos_per_request_and_a_repo_moves_in() {
     assert_eq!((s, to.as_deref()), (StatusCode::MOVED_PERMANENTLY, Some("/v1/code/owners/acme-inc")));
     let (s, _, to) = as_person("ada", "GET", notes.clone(), None).await;
     assert_eq!((s, to.as_deref()), (StatusCode::MOVED_PERMANENTLY, Some("/v1/code/repos/acme-inc/notes")));
+}
+
+// ── profiles ──
+
+const PROFILE_ADMIN: &str = "admin-secret";
+
+/// A token-mode daemon with two people (`ada`, `bob`: owners of kind `user`) and an org (`acme`):
+/// each one's own token, by name.
+async fn people() -> (common::App, std::collections::HashMap<&'static str, String>) {
+    let a = app(Some(PROFILE_ADMIN));
+    let mut tokens = std::collections::HashMap::new();
+    for (name, kind) in [("ada", "user"), ("bob", "user"), ("acme", "org")] {
+        let (s, v) = a.req("POST", "/v1/code/owners", Some(json!({ "name": name, "kind": kind })), Some(PROFILE_ADMIN)).await;
+        assert_eq!(s, StatusCode::CREATED, "{v}");
+        let (s, t) = a.req("POST", &format!("/v1/code/owners/{name}/tokens"), Some(json!({ "name": "mine" })), Some(PROFILE_ADMIN)).await;
+        assert_eq!(s, StatusCode::CREATED, "{t}");
+        tokens.insert(name, t["token"].as_str().unwrap().to_string());
+    }
+    (a, tokens)
+}
+
+/// A person follows people and orgs, once each; the counts and lists are public, newest first;
+/// only a person follows (not the admin, an org's token or an agent's), and nobody themselves.
+#[tokio::test]
+async fn people_follow_owners_and_the_lists_are_public() {
+    let (a, t) = people().await;
+    let (ada, bob, acme) = (Some(t["ada"].as_str()), Some(t["bob"].as_str()), Some(t["acme"].as_str()));
+    let (_, agent) = a.req("POST", "/v1/code/owners/ada/tokens", Some(json!({ "name": "agent:bot" })), Some(PROFILE_ADMIN)).await;
+    let follow = |who: &'static str| format!("/v1/code/owners/{who}/follow");
+    for _ in 0..2 {
+        assert_eq!(a.req("PUT", &follow("bob"), None, ada).await.0, StatusCode::NO_CONTENT, "following twice is following");
+    }
+    assert_eq!(a.req("PUT", &follow("acme"), None, ada).await.0, StatusCode::NO_CONTENT, "a person follows an org");
+    assert_eq!(a.req("PUT", &follow("ada"), None, bob).await.0, StatusCode::NO_CONTENT);
+    for (who, token, want) in [
+        ("yourself", ada, StatusCode::BAD_REQUEST),
+        ("anonymous", None, StatusCode::UNAUTHORIZED),
+        ("the admin", Some(PROFILE_ADMIN), StatusCode::FORBIDDEN),
+        ("an org's token", acme, StatusCode::FORBIDDEN),
+        ("an agent's token", agent["token"].as_str(), StatusCode::FORBIDDEN),
+    ] {
+        let (s, v) = a.req("PUT", &follow("ada"), None, token).await;
+        assert_eq!(s, want, "{who}: {v}");
+        assert!(v["error"].is_string(), "{who}: {v}");
+    }
+    assert_eq!(a.req("PUT", &follow("nobody"), None, ada).await.0, StatusCode::NOT_FOUND);
+
+    let names = |v: &serde_json::Value| v["items"].as_array().unwrap().iter().map(|o| o["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let (s, v) = a.req("GET", "/v1/code/owners/ada/following", None, None).await;
+    assert_eq!((s, names(&v)), (StatusCode::OK, vec!["acme".to_string(), "bob".to_string()]), "newest first: {v}");
+    assert_eq!(v["items"][0]["kind"], "org");
+    let (_, v) = a.req("GET", "/v1/code/owners/bob/followers", None, None).await;
+    assert_eq!(names(&v), ["ada"]);
+    let (_, p) = a.req("GET", "/v1/code/owners/bob/profile", None, ada).await;
+    assert_eq!((&p["followers"], &p["following"], &p["viewer_follows"]), (&json!(1), &json!(1), &json!(true)), "{p}");
+    let (_, p) = a.req("GET", "/v1/code/owners/bob/profile", None, None).await;
+    assert_eq!((&p["followers"], &p["viewer_follows"]), (&json!(1), &json!(false)), "anonymous follows nobody: {p}");
+
+    for _ in 0..2 {
+        assert_eq!(a.req("DELETE", &follow("bob"), None, ada).await.0, StatusCode::NO_CONTENT);
+    }
+    let (_, p) = a.req("GET", "/v1/code/owners/bob/profile", None, ada).await;
+    assert_eq!((&p["followers"], &p["viewer_follows"]), (&json!(0), &json!(false)), "{p}");
+    assert_eq!(a.req("DELETE", &follow("bob"), None, None).await.0, StatusCode::UNAUTHORIZED);
+}
+
+/// What a person does counts on their profile, a day: landings over the API and git, their
+/// agent's landings apart, changes opened, reviews submitted. Everyone sees the counts; a private
+/// repo's name only who reads it (the rest is summed under `repo: null`). The admin, an org's
+/// token and roll itself count for nobody.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn contributions_count_for_the_person_and_private_repos_stay_unnamed() {
+    let (a, t) = people().await;
+    let (ada, bob, acme) = (Some(t["ada"].as_str()), Some(t["bob"].as_str()), Some(t["acme"].as_str()));
+    let (_, agent) = a.req("POST", "/v1/code/owners/ada/tokens", Some(json!({ "name": "agent:bot" })), Some(PROFILE_ADMIN)).await;
+    let agent = agent["token"].as_str();
+    for (owner, name, visibility, token) in [("ada", "open", "public", ada), ("ada", "secret", "private", ada), ("bob", "pub", "public", bob), ("acme", "site", "public", acme)] {
+        let (s, v) = a.req("POST", "/v1/code/repos", Some(json!({ "owner": owner, "name": name, "visibility": visibility })), token).await;
+        assert_eq!(s, StatusCode::CREATED, "{v}");
+        assert_eq!(v["owner_kind"], if owner == "acme" { "org" } else { "user" }, "a repo says what its owner is: {v}");
+    }
+    let (_, list) = a.req("GET", "/v1/code/repos", None, None).await;
+    let kinds: std::collections::BTreeSet<(&str, &str)> = list.as_array().unwrap().iter().map(|r| (r["owner"].as_str().unwrap(), r["owner_kind"].as_str().unwrap())).collect();
+    assert_eq!(kinds, [("acme", "org"), ("ada", "user"), ("bob", "user")].into(), "in a list too: {list}");
+    let land = |file: &'static str| Some(json!({ "message": file, "files": { file: { "content": "x\n" } } }));
+    // Ada lands once in the open and twice in private; her agent lands once in the open.
+    for (repo, file, token) in [("open", "a.txt", ada), ("secret", "b.txt", ada), ("secret", "c.txt", ada), ("open", "d.txt", agent)] {
+        let (s, v) = a.req("POST", &format!("/v1/code/repos/ada/{repo}/land"), land(file), token).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+    }
+    // The admin and an org's own token are nobody's contributions.
+    assert_eq!(a.req("POST", "/v1/code/repos/ada/open/land", land("e.txt"), Some(PROFILE_ADMIN)).await.0, StatusCode::OK);
+    assert_eq!(a.req("POST", "/v1/code/repos/acme/site/land", land("f.txt"), acme).await.0, StatusCode::OK);
+    assert_eq!(a.req("POST", "/v1/code/repos/bob/pub/land", land("z.txt"), bob).await.0, StatusCode::OK);
+    // A git push that lands is the pusher's: two commits, two landings.
+    let base = a.serve().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let url = format!("{}/git/ada/open.git", base.replace("http://", &format!("http://x:{}@", t["ada"])));
+    common::git(home, home, &["clone", "-q", &url, "w"]);
+    let w = home.join("w");
+    for f in ["g.txt", "h.txt"] {
+        common::write(&w, f, "x\n");
+        common::git(home, &w, &["add", "-A"]);
+        common::git(home, &w, &["commit", "-qm", f]);
+    }
+    common::git(home, &w, &["push", "-q", "origin", "main"]);
+    // A change opened (in private), by the API and by a pushed branch; a review of Bob's change.
+    let change = Some(json!({ "title": "c", "message": "c", "files": { "c2.txt": { "content": "c\n" } } }));
+    assert_eq!(a.req("POST", "/v1/code/repos/ada/secret/changes", change.clone(), ada).await.0, StatusCode::CREATED);
+    common::git(home, &w, &["checkout", "-qb", "topic"]);
+    common::write(&w, "i.txt", "x\n");
+    common::git(home, &w, &["add", "-A"]);
+    common::git(home, &w, &["commit", "-qm", "topic"]);
+    common::git(home, &w, &["push", "-q", "origin", "topic"]);
+    let (s, c) = a.req("POST", "/v1/code/repos/bob/pub/changes", change, bob).await;
+    assert_eq!(s, StatusCode::CREATED, "{c}");
+    let reviews = format!("/v1/code/changes/{}/reviews", c["id"].as_str().unwrap());
+    let (s, v) = a.req("POST", &reviews, Some(json!({ "verdict": "comment", "body": "looks right" })), ada).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    // Her agent's change and review aren't hers.
+    assert_eq!(a.req("POST", "/v1/code/repos/ada/open/changes", Some(json!({ "title": "bot", "message": "bot", "files": { "bot.txt": { "content": "b\n" } } })), agent).await.0, StatusCode::CREATED);
+    assert_eq!(a.req("POST", &reviews, Some(json!({ "verdict": "comment", "body": "beep" })), agent).await.0, StatusCode::CREATED);
+
+    let today = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() / 86_400) as i64;
+    let at = format!("/v1/code/owners/ada/profile?day={today}");
+    let (s, own) = a.req("GET", &at, None, ada).await;
+    assert_eq!(s, StatusCode::OK, "{own}");
+    let c = &own["contributions"];
+    assert_eq!(c["start"], today - 364);
+    for (kind, n) in [("landings", 5), ("agent_landings", 1), ("changes", 2), ("reviews", 1)] {
+        let days = c[kind].as_array().unwrap();
+        assert_eq!((days.len(), days[364].as_u64(), days[..364].iter().all(|d| d == 0)), (365, Some(n), true), "{kind}: today is the last day");
+        assert_eq!(own["totals"][kind], n, "{kind}");
+    }
+    assert_eq!(own["years"].as_array().unwrap().len(), 1);
+    assert_eq!(own["activity"].as_array().unwrap().len(), 1);
+    let month = &own["activity"][0];
+    assert_eq!(month["month"].as_str().unwrap().len(), 7, "{month}");
+    assert_eq!(month["landings"], json!([{ "repo": "ada/open", "count": 4 }, { "repo": "ada/secret", "count": 2 }]), "agent landings included");
+    assert_eq!(month["changes"], json!([{ "repo": "ada/open", "count": 1 }, { "repo": "ada/secret", "count": 1 }]));
+    assert_eq!(month["reviews"], json!([{ "repo": "bob/pub", "count": 1 }]));
+    assert_eq!(own["day"]["landings"], json!([{ "repo": "ada/open", "count": 3 }, { "repo": "ada/secret", "count": 2 }]), "the day's own, without her agent's");
+    assert_eq!(own["day"]["agent_landings"], json!([{ "repo": "ada/open", "count": 1 }]));
+    let contributed = |p: &serde_json::Value| p["contributed"].as_array().unwrap().iter().map(|r| r["full_name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(contributed(&own), ["bob/pub"], "what she did in others' repos, never her own: {own}");
+
+    // Bob and anonymous get the same counts, and no name for the private repo.
+    for token in [bob, None] {
+        let (_, p) = a.req("GET", &at, None, token).await;
+        assert_eq!((&p["contributions"], &p["totals"]), (&own["contributions"], &own["totals"]), "counts are public");
+        assert_eq!(p["activity"][0]["landings"], json!([{ "repo": "ada/open", "count": 4 }, { "repo": null, "count": 2 }]), "{p}");
+        assert_eq!(p["activity"][0]["changes"], json!([{ "repo": "ada/open", "count": 1 }, { "repo": null, "count": 1 }]));
+        assert_eq!(p["day"], json!({ "day": today, "landings": [{ "repo": "ada/open", "count": 3 }, { "repo": null, "count": 2 }], "agent_landings": [{ "repo": "ada/open", "count": 1 }], "changes": [{ "repo": "ada/open", "count": 1 }, { "repo": null, "count": 1 }], "reviews": [{ "repo": "bob/pub", "count": 1 }] }));
+        assert!(!p.to_string().contains("secret"), "a private repo's name never leaves: {p}");
+    }
+    // Another day and another year are empty; without `day` there's no day.
+    let (_, p) = a.req("GET", &format!("/v1/code/owners/ada/profile?year=2020&day={}", today - 1), None, None).await;
+    assert_eq!((p["contributions"]["start"].as_i64(), p["contributions"]["landings"].as_array().unwrap().len()), (Some(18_262), 366), "2020-01-01, a leap year");
+    assert!(p["contributions"]["landings"].as_array().unwrap().iter().all(|d| d == 0));
+    assert_eq!(p["day"]["landings"], json!([]));
+    let (_, p) = a.req("GET", "/v1/code/owners/ada/profile", None, None).await;
+    assert!(p.get("day").is_none(), "{p}");
+    for bad in ["year=soon", "year=12", "day=today"] {
+        let (s, v) = a.req("GET", &format!("/v1/code/owners/ada/profile?{bad}"), None, None).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}: {v}");
+    }
+    // Bob landed once and opened one change; an org has no contributions of its own.
+    let (_, p) = a.req("GET", "/v1/code/owners/bob/profile", None, None).await;
+    assert_eq!(p["totals"], json!({ "landings": 1, "agent_landings": 0, "changes": 1, "reviews": 0 }));
+    let (_, p) = a.req("GET", "/v1/code/owners/acme/profile", None, None).await;
+    assert_eq!((&p["totals"], &p["years"], &p["activity"], &p["orgs"]), (&json!({ "landings": 0, "agent_landings": 0, "changes": 0, "reviews": 0 }), &json!([]), &json!([]), &json!([])), "{p}");
+    assert_eq!(p["contributed"], json!([]));
+}
+
+/// An owner's managers pin up to six repos: the owner's own, or, for a person, public ones they
+/// contributed to. A visitor sees the pins they can read, in order.
+#[tokio::test]
+async fn an_owners_managers_pin_repos_and_visitors_see_the_ones_they_read() {
+    let (a, t) = people().await;
+    let (ada, bob) = (Some(t["ada"].as_str()), Some(t["bob"].as_str()));
+    let (_, agent) = a.req("POST", "/v1/code/owners/ada/tokens", Some(json!({ "name": "agent:bot" })), Some(PROFILE_ADMIN)).await;
+    for (owner, name, visibility, token) in [("ada", "open", "public", ada), ("ada", "secret", "private", ada), ("bob", "pub", "public", bob), ("bob", "other", "public", bob), ("bob", "hidden", "private", bob)] {
+        let (s, v) = a.req("POST", "/v1/code/repos", Some(json!({ "owner": owner, "name": name, "visibility": visibility })), token).await;
+        assert_eq!(s, StatusCode::CREATED, "{v}");
+    }
+    // Ada reviewed a change in bob/pub: a repo she contributed to, which bob/other isn't.
+    assert_eq!(a.req("POST", "/v1/code/repos/bob/pub/land", Some(json!({ "message": "init", "files": { "a.txt": { "content": "a\n" } } })), bob).await.0, StatusCode::OK);
+    let (s, c) = a.req("POST", "/v1/code/repos/bob/pub/changes", Some(json!({ "title": "c", "message": "c", "files": { "c.txt": { "content": "c\n" } } })), bob).await;
+    assert_eq!(s, StatusCode::CREATED, "{c}");
+    let (s, v) = a.req("POST", &format!("/v1/code/changes/{}/reviews", c["id"].as_str().unwrap()), Some(json!({ "verdict": "comment", "body": "looks right" })), ada).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let pins = "/v1/code/owners/ada/pins";
+    let body = Some(json!({ "repos": ["ada/secret", "bob/pub", "ada/open", "bob/pub"] }));
+    for (who, token, want) in [("anonymous", None, StatusCode::UNAUTHORIZED), ("another person", bob, StatusCode::FORBIDDEN), ("her agent", agent["token"].as_str(), StatusCode::FORBIDDEN)] {
+        assert_eq!(a.req("PUT", pins, body.clone(), token).await.0, want, "{who}");
+    }
+    let names = |v: &serde_json::Value| v.as_array().unwrap().iter().map(|r| r["full_name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let (s, v) = a.req("PUT", pins, body, ada).await;
+    assert_eq!((s, names(&v["pins"])), (StatusCode::OK, vec!["ada/secret".to_string(), "bob/pub".into(), "ada/open".into()]), "in order, once each: {v}");
+    for (why, repos) in [
+        ("a repo that isn't there", json!(["ada/nope"])),
+        ("someone else's private repo", json!(["bob/hidden"])),
+        ("a public repo she did nothing in", json!(["bob/other"])),
+        ("not a full name", json!(["open"])),
+        ("more than six", json!(["ada/open", "ada/open", "ada/open", "ada/open", "ada/open", "ada/open", "ada/open"])),
+        ("not a list", json!("ada/open")),
+    ] {
+        let (s, v) = a.req("PUT", pins, Some(json!({ "repos": repos })), ada).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{why}: {v}");
+    }
+    let (_, p) = a.req("GET", "/v1/code/owners/ada/profile", None, ada).await;
+    assert_eq!(names(&p["pins"]), ["ada/secret", "bob/pub", "ada/open"], "a refused pin changed nothing");
+    assert_eq!(names(&p["contributed"]), ["bob/pub"], "what the pin editor offers beside her own");
+    // An org pins its own only.
+    let (s, v) = a.req("PUT", "/v1/code/owners/acme/pins", Some(json!({ "repos": ["ada/open"] })), Some(t["acme"].as_str())).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    for token in [bob, None] {
+        let (_, p) = a.req("GET", "/v1/code/owners/ada/profile", None, token).await;
+        assert_eq!(names(&p["pins"]), ["bob/pub", "ada/open"], "the private pin shows only to who reads it");
+    }
+    // A deleted repo leaves the page; an empty list unpins everything.
+    assert_eq!(a.req("DELETE", "/v1/code/repos/bob/pub", None, bob).await.0, StatusCode::NO_CONTENT);
+    let (_, p) = a.req("GET", "/v1/code/owners/ada/profile", None, None).await;
+    assert_eq!(names(&p["pins"]), ["ada/open"]);
+    let (s, v) = a.req("PUT", pins, Some(json!({ "repos": [] })), ada).await;
+    assert_eq!((s, &v["pins"]), (StatusCode::OK, &json!([])));
+}
+
+/// An owner's usage (its agents' runs and tokens a day, the models) shows on its profile only to
+/// its managers, until the owner turns `show_usage` on.
+#[tokio::test]
+async fn usage_is_hidden_unless_the_owner_shows_it() {
+    let (a, t) = people().await;
+    let (ada, bob) = (Some(t["ada"].as_str()), Some(t["bob"].as_str()));
+    // A run ada's machine mirrored, completed now, and one from long ago.
+    let ada_id: String = a.code.db.sql().query_row("SELECT id FROM owners WHERE name = 'ada'", (), |r| r.get(0)).unwrap();
+    let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+    for (n, (id, at, model)) in [("run_new", now_ms, "claude-opus-5-5"), ("run_old", now_ms - 90 * 86_400_000, "gpt-old"), ("run_going", 0, "claude-opus-5-5")].into_iter().enumerate() {
+        let mut run = json!({ "kind": "run", "id": id, "thread": "thr_1", "ordinal": 1, "provider": "claude", "model": model, "status": "completed", "prompt": "p", "requested_at": at, "usage": { "input_tokens": 100, "output_tokens": 20, "cached_tokens": 7 } });
+        if at > 0 {
+            run["completed_at"] = json!(at);
+        }
+        a.code
+            .db
+            .sql()
+            .execute(
+                "INSERT INTO agent_entities (owner_id, machine_id, kind, id, thread, scope, seq, cursor, json) VALUES (?, 'mch_1', 'run', ?, 'thr_1', 'detail', ?, ?, ?)",
+                code_sql::params![ada_id, id, n as i64 + 1, n as i64 + 1, run.to_string()],
+            )
+            .unwrap();
+    }
+    for token in [bob, None] {
+        let (s, p) = a.req("GET", "/v1/code/owners/ada/profile", None, token).await;
+        assert_eq!((s, &p["usage"]), (StatusCode::OK, &serde_json::Value::Null), "{p}");
+    }
+    let (_, p) = a.req("GET", "/v1/code/owners/ada/profile", None, ada).await;
+    let days = p["usage"]["days"].as_array().unwrap();
+    assert_eq!((p["usage"]["public"].as_bool(), days.len()), (Some(false), 30), "{p}");
+    assert_eq!(days[29], json!({ "runs": 1, "input_tokens": 100, "output_tokens": 20, "cached_tokens": 7 }), "today is last; the old run and the unfinished one aren't in it");
+    assert!(days[..29].iter().all(|d| d["runs"] == 0));
+    assert_eq!(p["usage"]["models"], json!([{ "model": "claude-opus-5-5", "tokens": 120 }]));
+
+    let (s, v) = a.req("PATCH", "/v1/code/owners/ada", Some(json!({ "show_usage": "yes" })), ada).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(a.req("PATCH", "/v1/code/owners/ada", Some(json!({ "show_usage": true })), bob).await.0, StatusCode::FORBIDDEN);
+    let (s, v) = a.req("PATCH", "/v1/code/owners/ada", Some(json!({ "show_usage": true })), ada).await;
+    assert_eq!((s, &v["show_usage"]), (StatusCode::OK, &json!(true)), "{v}");
+    let (_, p) = a.req("GET", "/v1/code/owners/ada/profile", None, None).await;
+    assert_eq!((&p["usage"]["public"], &p["usage"]["days"][29]["runs"]), (&json!(true), &json!(1)), "{p}");
+    let (_, o) = a.req("GET", "/v1/code/owners/ada", None, None).await;
+    assert_eq!(o["show_usage"], true);
+}
+
+/// A person stars the repos they read, once each; every `Repo` says how many did and whether the
+/// asker has; who starred a repo is for whoever reads it; what a person starred lists only the
+/// repos its asker reads (a private one is left out, and out of the profile's count); a deleted
+/// repo's stars go with it. Only a person stars.
+#[tokio::test]
+async fn people_star_repos_they_read_and_the_lists_hide_the_rest() {
+    let (a, t) = people().await;
+    let (ada, bob, acme) = (Some(t["ada"].as_str()), Some(t["bob"].as_str()), Some(t["acme"].as_str()));
+    let (_, agent) = a.req("POST", "/v1/code/owners/ada/tokens", Some(json!({ "name": "agent:bot" })), Some(PROFILE_ADMIN)).await;
+    for (owner, name, visibility, token) in [("ada", "open", "public", ada), ("ada", "secret", "private", ada), ("bob", "tool", "public", bob)] {
+        let (s, v) = a.req("POST", "/v1/code/repos", Some(json!({ "owner": owner, "name": name, "visibility": visibility })), token).await;
+        assert_eq!((s, &v["stars_count"], &v["viewer_starred"], &v["topics"]), (StatusCode::CREATED, &json!(0), &json!(false), &json!([])), "{v}");
+    }
+    let star = |repo: &'static str| format!("/v1/code/repos/{repo}/star");
+    for _ in 0..2 {
+        assert_eq!(a.req("PUT", &star("ada/open"), None, bob).await.0, StatusCode::NO_CONTENT, "starring twice is starring");
+    }
+    for (who, repo, token, want) in [
+        ("a repo he can't read", "ada/secret", bob, StatusCode::NOT_FOUND),
+        ("a repo that isn't there", "ada/nope", bob, StatusCode::NOT_FOUND),
+        ("anonymous", "ada/open", None, StatusCode::UNAUTHORIZED),
+        ("the admin", "ada/open", Some(PROFILE_ADMIN), StatusCode::FORBIDDEN),
+        ("an org's token", "ada/open", acme, StatusCode::FORBIDDEN),
+        ("an agent's token", "ada/open", agent["token"].as_str(), StatusCode::FORBIDDEN),
+    ] {
+        assert_eq!(a.req("PUT", &star(repo), None, token).await.0, want, "{who}");
+    }
+    // Ada stars her private repo, her public one, then Bob's: a moment apart, so newest is newest.
+    for repo in ["ada/secret", "ada/open", "bob/tool"] {
+        assert_eq!(a.req("PUT", &star(repo), None, ada).await.0, StatusCode::NO_CONTENT);
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+
+    let (_, r) = a.req("GET", "/v1/code/repos/ada/open", None, bob).await;
+    assert_eq!((&r["stars_count"], &r["viewer_starred"]), (&json!(2), &json!(true)), "{r}");
+    let (_, r) = a.req("GET", "/v1/code/repos/ada/open", None, None).await;
+    assert_eq!((&r["stars_count"], &r["viewer_starred"]), (&json!(2), &json!(false)), "anonymous starred nothing: {r}");
+    // A list says the same of each of its repos.
+    let (_, list) = a.req("GET", "/v1/code/repos?owner=ada", None, ada).await;
+    let seen = |list: &serde_json::Value| {
+        let mut rows: Vec<(String, u64, bool)> = list.as_array().unwrap().iter().map(|r| (r["name"].as_str().unwrap().to_string(), r["stars_count"].as_u64().unwrap(), r["viewer_starred"].as_bool().unwrap())).collect();
+        rows.sort();
+        rows
+    };
+    assert_eq!(seen(&list), [("open".to_string(), 2, true), ("secret".to_string(), 1, true)], "{list}");
+    let (_, list) = a.req("GET", "/v1/code/repos?owner=ada", None, bob).await;
+    assert_eq!(seen(&list), [("open".to_string(), 2, true)], "{list}");
+    let (_, page) = a.req("GET", "/v1/code/owners/ada", None, None).await;
+    assert_eq!(seen(&page["repos"]), [("open".to_string(), 2, false)], "{page}");
+
+    let owners = |v: &serde_json::Value| v["items"].as_array().unwrap().iter().map(|o| o["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let repos = |v: &serde_json::Value| v["items"].as_array().unwrap().iter().map(|r| r["full_name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let (s, v) = a.req("GET", "/v1/code/repos/ada/open/stargazers", None, None).await;
+    assert_eq!((s, owners(&v)), (StatusCode::OK, vec!["ada".to_string(), "bob".into()]), "newest first: {v}");
+    assert_eq!(a.req("GET", "/v1/code/repos/ada/secret/stargazers", None, bob).await.0, StatusCode::NOT_FOUND, "who starred a private repo is its readers' to see");
+    let (_, v) = a.req("GET", "/v1/code/repos/ada/secret/stargazers", None, ada).await;
+    assert_eq!(owners(&v), ["ada"]);
+
+    // What Ada starred: her private repo only to her.
+    let (s, v) = a.req("GET", "/v1/code/owners/ada/starred", None, ada).await;
+    assert_eq!((s, repos(&v)), (StatusCode::OK, vec!["bob/tool".to_string(), "ada/open".into(), "ada/secret".into()]), "newest first: {v}");
+    assert_eq!(v["items"][0]["viewer_starred"], true);
+    for token in [bob, None] {
+        let (_, v) = a.req("GET", "/v1/code/owners/ada/starred", None, token).await;
+        assert_eq!(repos(&v), ["bob/tool", "ada/open"], "{v}");
+        assert!(!v.to_string().contains("secret"), "a private repo's name never leaves: {v}");
+        let (_, p) = a.req("GET", "/v1/code/owners/ada/profile", None, token).await;
+        assert_eq!(p["stars"], 2, "{p}");
+    }
+    let (_, p) = a.req("GET", "/v1/code/owners/ada/profile", None, ada).await;
+    assert_eq!(p["stars"], 3, "{p}");
+
+    // Unstarring, twice; a deleted repo's stars go with it.
+    for _ in 0..2 {
+        assert_eq!(a.req("DELETE", &star("ada/open"), None, bob).await.0, StatusCode::NO_CONTENT);
+    }
+    let (_, r) = a.req("GET", "/v1/code/repos/ada/open", None, bob).await;
+    assert_eq!((&r["stars_count"], &r["viewer_starred"]), (&json!(1), &json!(false)), "{r}");
+    assert_eq!(a.req("DELETE", &star("ada/open"), None, None).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(a.req("DELETE", "/v1/code/repos/bob/tool", None, bob).await.0, StatusCode::NO_CONTENT);
+    let (_, v) = a.req("GET", "/v1/code/owners/ada/starred", None, ada).await;
+    assert_eq!(repos(&v), ["ada/open", "ada/secret"]);
+}
+
+/// A repo's topics are its admins' to set: lowercased, once each, sorted, replaced as a set; a
+/// word that isn't a topic or more than 20 of them changes nothing; `?topic=` lists the repos
+/// filed under one, among the ones the asker reads.
+#[tokio::test]
+async fn a_repos_topics_are_set_validated_and_filter_the_list() {
+    let (a, t) = people().await;
+    let (ada, bob) = (Some(t["ada"].as_str()), Some(t["bob"].as_str()));
+    let (_, agent) = a.req("POST", "/v1/code/owners/ada/tokens", Some(json!({ "name": "agent:bot" })), Some(PROFILE_ADMIN)).await;
+    for (name, visibility) in [("open", "public"), ("secret", "private"), ("plain", "public")] {
+        let (s, v) = a.req("POST", "/v1/code/repos", Some(json!({ "owner": "ada", "name": name, "visibility": visibility })), ada).await;
+        assert_eq!(s, StatusCode::CREATED, "{v}");
+    }
+    let (s, v) = a.req("PATCH", "/v1/code/repos/ada/open", Some(json!({ "topics": ["Rust", "cli", " rust ", "web-2"] })), ada).await;
+    assert_eq!((s, &v["topics"]), (StatusCode::OK, &json!(["cli", "rust", "web-2"])), "{v}");
+    let (s, v) = a.req("PATCH", "/v1/code/repos/ada/secret", Some(json!({ "topics": ["rust"] })), ada).await;
+    assert_eq!((s, &v["topics"]), (StatusCode::OK, &json!(["rust"])), "{v}");
+    for (why, topics) in [
+        ("starts with -", json!(["-rust"])),
+        ("a space", json!(["two words"])),
+        ("not a-z0-9-", json!(["c++"])),
+        ("empty", json!([""])),
+        ("36 characters", json!(["a".repeat(36)])),
+        ("21 of them", json!((0..21).map(|i| format!("t{i}")).collect::<Vec<_>>())),
+        ("not a list", json!("rust")),
+        ("not names", json!([1])),
+    ] {
+        let (s, v) = a.req("PATCH", "/v1/code/repos/ada/open", Some(json!({ "topics": topics, "description": "changed" })), ada).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{why}: {v}");
+        assert!(v["error"].is_string(), "{why}: {v}");
+    }
+    for (who, token, want) in [("another person", bob, StatusCode::FORBIDDEN), ("her agent", agent["token"].as_str(), StatusCode::FORBIDDEN), ("anonymous", None, StatusCode::UNAUTHORIZED)] {
+        assert_eq!(a.req("PATCH", "/v1/code/repos/ada/open", Some(json!({ "topics": ["mine"] })), token).await.0, want, "{who}");
+    }
+    // 20 topics of 35 characters are fine, and another setting leaves them alone.
+    let most: Vec<String> = (0..20).map(|i| format!("{i:02}{}", "a".repeat(33))).collect();
+    let (s, v) = a.req("PATCH", "/v1/code/repos/ada/plain", Some(json!({ "topics": most })), ada).await;
+    assert_eq!((s, v["topics"].as_array().map(Vec::len)), (StatusCode::OK, Some(20)), "{v}");
+    let (_, v) = a.req("PATCH", "/v1/code/repos/ada/open", Some(json!({ "description": "a tool" })), ada).await;
+    assert_eq!((&v["topics"], &v["description"]), (&json!(["cli", "rust", "web-2"]), &json!("a tool")), "a refused patch changed nothing, and a description isn't topics: {v}");
+
+    let names = |v: &serde_json::Value| {
+        let mut n: Vec<String> = v.as_array().unwrap().iter().map(|r| r["full_name"].as_str().unwrap().to_string()).collect();
+        n.sort();
+        n
+    };
+    for (query, token, want) in [
+        ("?topic=rust", None, vec!["ada/open"]),
+        ("?topic=rust", bob, vec!["ada/open"]),
+        ("?topic=rust", ada, vec!["ada/open", "ada/secret"]),
+        ("?topic=Rust", ada, vec!["ada/open", "ada/secret"]),
+        ("?owner=ada&topic=cli", None, vec!["ada/open"]),
+        ("?owner=bob&topic=rust", ada, vec![]),
+        ("?topic=nothing", ada, vec![]),
+        ("?topic=not%20a%20topic", ada, vec![]),
+        ("?topic=", None, vec!["ada/open", "ada/plain"]),
+    ] {
+        let (s, v) = a.req("GET", &format!("/v1/code/repos{query}"), None, token).await;
+        assert_eq!((s, names(&v)), (StatusCode::OK, want.into_iter().map(String::from).collect::<Vec<_>>()), "{query} {token:?}");
+    }
+    let (_, list) = a.req("GET", "/v1/code/repos?topic=rust", None, ada).await;
+    assert!(list.as_array().unwrap().iter().all(|r| r["topics"].as_array().unwrap().contains(&json!("rust"))), "a list carries each repo's topics: {list}");
+    // An empty list clears them; a deleted repo's go with it.
+    let (s, v) = a.req("PATCH", "/v1/code/repos/ada/open", Some(json!({ "topics": [] })), ada).await;
+    assert_eq!((s, &v["topics"]), (StatusCode::OK, &json!([])));
+    assert_eq!(a.req("DELETE", "/v1/code/repos/ada/secret", None, ada).await.0, StatusCode::NO_CONTENT);
+    let (_, v) = a.req("GET", "/v1/code/repos?topic=rust", None, ada).await;
+    assert_eq!(v, json!([]));
+}
+
+/// An org's page says how many people it has and names the ones who chose to be named: to someone
+/// in the org, every member (they see each other already), owners first; to anyone else, only the
+/// members who made their membership public, never the rest. A person's page lists the orgs they
+/// show, and has no `people`.
+#[tokio::test]
+async fn an_orgs_page_names_only_the_members_who_chose_to_be_named() {
+    use code_control::{OrgAccess, OrgPeople, OrgPerson, OrgReach, Orgs, PublicOrg, RepoPermission};
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    /// The workspace's side, as rolld answers it: acme's members as `(user, code owner, owner, public)`.
+    struct Reach {
+        acme: String,
+        members: Vec<(&'static str, String, bool, bool)>,
+    }
+    impl OrgReach for Reach {
+        fn orgs(&self, user: &str) -> Result<Orgs, String> {
+            let inside = self.members.iter().any(|m| m.0 == user);
+            Ok(Orgs(Arc::new(if inside { BTreeMap::from([(self.acme.clone(), OrgAccess { repos: Some(RepoPermission::Read), manages: false })]) } else { BTreeMap::new() })))
+        }
+        fn public_orgs(&self, code_owner: &str) -> Result<Vec<PublicOrg>, String> {
+            let shown = self.members.iter().any(|m| m.1 == code_owner && m.3);
+            Ok(if shown { vec![PublicOrg { code_owner: self.acme.clone(), members: self.members.len() as u64 }] } else { Vec::new() })
+        }
+        fn people(&self, code_owner: &str, all: bool, limit: usize) -> Result<OrgPeople, String> {
+            if code_owner != self.acme {
+                return Ok(OrgPeople::default());
+            }
+            let members = self.members.iter().filter(|m| all || m.3).take(limit).map(|m| OrgPerson { code_owner: m.1.clone(), owner: m.2 }).collect();
+            Ok(OrgPeople { count: self.members.len() as u64, members })
+        }
+    }
+    let a = app(None);
+    let owner = |name: &str| a.code.create_user_owner(name, name).unwrap().unwrap();
+    let (zed, bob, cat, dan) = (owner("zed"), owner("bob"), owner("cat"), owner("dan"));
+    let acme = a.code.create_org_owner("acme", "Acme").unwrap();
+    // Zed owns the org and Cat is in it, both privately; Bob shows he's in it. Dan isn't in it.
+    let members = vec![("usr_cat", cat.clone(), false, false), ("usr_bob", bob.clone(), false, true), ("usr_zed", zed.clone(), true, false)];
+    a.code.set_org_reach(Arc::new(Reach { acme: acme.clone(), members }));
+    let page = |who: Option<(&'static str, String)>, owner: &'static str| {
+        let mut req = axum::http::Request::builder().uri(format!("/v1/code/owners/{owner}/profile")).body(axum::body::Body::empty()).unwrap();
+        if let Some((user, code_owner)) = who {
+            req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{user}"), handle: user.into(), admin: false, code_owner: Some(code_owner), session: format!("ses_{user}") });
+        }
+        let a = &a;
+        async move {
+            let r = a.send(req).await;
+            assert_eq!(r.status(), StatusCode::OK);
+            serde_json::from_slice::<serde_json::Value>(&axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap()).unwrap()
+        }
+    };
+    let named = |p: &serde_json::Value| p["people"]["items"].as_array().unwrap().iter().map(|o| o["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    // Someone outside, signed in or not: the count, and only Bob.
+    for who in [None, Some(("dan", dan.clone()))] {
+        let p = page(who.clone(), "acme").await;
+        assert_eq!((&p["people"]["count"], named(&p)), (&json!(3), vec!["bob".to_string()]), "{who:?}: {p}");
+        let text = p["people"].to_string();
+        assert!(!text.contains("zed") && !text.contains("cat"), "a private membership is nobody else's to read: {text}");
+    }
+    // Someone inside: everyone, the owner first, then by name.
+    for who in [("cat", cat.clone()), ("bob", bob.clone())] {
+        let p = page(Some(who.clone()), "acme").await;
+        assert_eq!((&p["people"]["count"], named(&p)), (&json!(3), vec!["zed".to_string(), "bob".into(), "cat".into()]), "{who:?}: {p}");
+        assert_eq!(p["people"]["items"][0]["kind"], "user");
+    }
+    // A person's page: the orgs they show, and no people.
+    let p = page(None, "bob").await;
+    assert_eq!(p["orgs"], json!([{ "name": "acme", "display_name": "Acme", "bio": null, "repos_count": 0, "members_count": 3 }]), "{p}");
+    assert!(p.get("people").is_none(), "{p}");
+    assert_eq!(page(Some(("cat", cat.clone())), "zed").await["orgs"], json!([]), "a private membership isn't on its member's page, even to a fellow member");
 }

@@ -7,7 +7,7 @@ import { managesOrg, orgsApi, type Org } from "@/lib/orgs-api";
 import { auditLabel, canManageRepo } from "@/lib/queue";
 import { Picker } from "../agents/ui/picker";
 import { Select } from "../agents/ui/select";
-import { Monogram } from "../repo/avatar";
+import { Portrait } from "../repo/avatar";
 import { ago, btn, Confirm, Connecting, input, SaveBar } from "../ui";
 import { ReviewSettingsPanel } from "./review-settings";
 import { LearningsPanel, ReviewerPanel } from "./reviewer-settings";
@@ -24,9 +24,9 @@ import { CiStatusesPanel, WebhooksPanel } from "./webhooks";
 
 const SECTIONS = [
   { id: "general", label: "General", icon: SlidersHorizontal, about: "Its name, who can read it and where it's kept." },
-  { id: "landing", label: "Landing", icon: GitMerge, about: "How a change gets onto the default branch." },
-  { id: "reviews", label: "Reviews", icon: MessagesSquare, about: "Who has to approve a change before it lands." },
-  { id: "reviewer", label: "roll reviewer", icon: Sparkles, about: "roll's own review of each change, and what it has learned here." },
+  { id: "landing", label: "Landing", icon: GitMerge, about: "How a pull request gets onto the default branch." },
+  { id: "reviews", label: "Reviews", icon: MessagesSquare, about: "Who has to approve a pull request before it lands." },
+  { id: "reviewer", label: "roll reviewer", icon: Sparkles, about: "roll's own review of each pull request, and what it has learned here." },
   { id: "hooks", label: "Webhooks & CI", icon: Webhook, about: "The events this repository sends out, and the statuses CI sends in." },
   { id: "audit", label: "Audit log", icon: ScrollText, about: "Bypasses, pauses, approvals and settings changes, newest first." },
 ] as const satisfies readonly { id: string; label: string; icon: LucideIcon; about: string }[];
@@ -157,9 +157,14 @@ function GeneralSettings({ repo, busy, run, onRenamed }: { repo: Repo; busy: str
   const [name, setName] = useState(repo.name);
   const [description, setDescription] = useState(repo.description ?? "");
   const [visibility, setVisibility] = useState<Visibility>(repo.visibility);
+  const had = (repo.topics ?? []).join(" ");
+  const [topics, setTopics] = useState(had);
+  // As the API keeps them: lowercase words, each once, sorted.
+  const tagged = [...new Set(topics.toLowerCase().split(/[\s,]+/).filter(Boolean))].sort();
   const site = useSiteHost();
   const valid = validRepoName(name);
-  const dirty = name !== repo.name || description !== (repo.description ?? "") || visibility !== repo.visibility;
+  const retagged = tagged.join(" ") !== [...(repo.topics ?? [])].join(" ");
+  const dirty = name !== repo.name || description !== (repo.description ?? "") || visibility !== repo.visibility || retagged;
   return (
     <Sheet title="Details">
       <form
@@ -171,6 +176,7 @@ function GeneralSettings({ repo, busy, run, onRenamed }: { repo: Repo; busy: str
               name: name === repo.name ? undefined : name,
               description,
               visibility,
+              topics: retagged ? tagged : undefined,
             }),
           );
           if (out && out.full_name !== repo.full_name) onRenamed(out.full_name);
@@ -203,6 +209,18 @@ function GeneralSettings({ repo, busy, run, onRenamed }: { repo: Repo; busy: str
               className={`${input} w-full max-w-2xl`}
             />
           </Row>
+          {repo.topics !== undefined && (
+            <Row label="Topics" htmlFor={`${id}-topics`} hint="What it's about, as words apart by spaces: up to 20, letters, digits and -. They show on its page and in lists.">
+              <input
+                id={`${id}-topics`}
+                value={topics}
+                onChange={(e) => setTopics(e.target.value)}
+                spellCheck={false}
+                placeholder="terminal tui zig"
+                className={`${input} w-full max-w-2xl font-mono text-[12px]`}
+              />
+            </Row>
+          )}
           <Row
             label="Visibility"
             hint={visibility === "public" ? `Anyone can read it on ${site} and clone it.` : "Readable with a token only."}
@@ -228,6 +246,7 @@ function GeneralSettings({ repo, busy, run, onRenamed }: { repo: Repo; busy: str
               setName(repo.name);
               setDescription(repo.description ?? "");
               setVisibility(repo.visibility);
+              setTopics(had);
             }}
           />
         </div>
@@ -243,12 +262,12 @@ const POLICIES: { value: LandPolicy; title: string; hint: string }[] = [
   {
     value: "post_merge",
     title: "Land when it merges",
-    hint: "A change lands as soon as it merges cleanly. Checks run on the branch after, and a failure opens a work item (or a revert).",
+    hint: "A pull request lands as soon as it merges cleanly. Checks run on the branch after, and a failure opens an issue (or a revert).",
   },
   {
     value: "queue",
     title: "Merge queue",
-    hint: "Every change is tested in a batch on top of the branch before it lands. A failing change is ejected.",
+    hint: "Every pull request is tested in a batch on top of the branch before it lands. A failing one is ejected.",
   },
 ];
 
@@ -296,7 +315,7 @@ function LandingSettings({ repo, busy, run }: { repo: Repo; busy: string | null;
             hint={
               policy === "post_merge"
                 ? "Only a merge queue waits for checks."
-                : "A change must pass these before it's queued: roll.toml checks, or any reported over the API."
+                : "A pull request must pass these before it's queued: roll.toml checks, or any reported over the API."
             }
           >
             <div className="max-w-md">
@@ -364,14 +383,14 @@ function QueueSettings({ repo, tick }: { repo: Repo; tick: number }) {
         ["[queue] batch_size", String(st.batch_size)],
         ["[queue] timeout", `${st.timeout_s}s`],
         ["[queue] require_change_checks", String(st.require_change_checks)],
-        ["change checks", st.change_checks.join(", ") || "none"],
+        ["pull request checks", st.change_checks.join(", ") || "none"],
         ["[main] auto_revert", String(st.auto_revert)],
       ]
     : [];
   return (
     <Sheet
       title="roll.toml"
-      hint="Read from the default branch, never from the change being landed, so a change can't loosen its own rules."
+      hint="Read from the default branch, never from the pull request being landed, so a pull request can't loosen its own rules."
       aside={<span className="shrink-0 rounded-md border border-line-2 bg-raised px-1.5 py-0.5 font-mono text-[11px] text-muted">{repo.default_branch}</span>}
     >
       {st?.error && (
@@ -436,7 +455,7 @@ function TransferSheet({ repo, busy, run, onMoved }: { repo: Repo; busy: string 
               label="Move to"
               value={target}
               onChange={setTo}
-              options={orgs.map((o) => ({ value: o.name, label: o.name, hint: o.display_name && o.display_name !== o.name ? o.display_name : undefined, icon: <Monogram name={o.name} size={16} org /> }))}
+              options={orgs.map((o) => ({ value: o.name, label: o.name, hint: o.display_name && o.display_name !== o.name ? o.display_name : undefined, icon: <Portrait name={o.name} size={16} org /> }))}
               className="h-8 min-w-0 flex-1"
             />
             <button type="button" onClick={() => setConfirming(true)} className={`${btn} shrink-0`}>
@@ -465,13 +484,13 @@ function DeleteSheet({ repo, busy, run, onDeleted }: { repo: Repo; busy: string 
               if (ok !== undefined) onDeleted();
             }}
           >
-            Deletes <span className="font-mono text-fg">{repo.name}</span>, its history, changes, work items and previews from
+            Deletes <span className="font-mono text-fg">{repo.name}</span>, its history, pull requests, issues and previews from
             roll.{repo.remote ? ` The repository on ${remoteHost(repo.remote)} is left as it is.` : " This can't be undone."}
           </Confirm>
         ) : (
           <div className="flex flex-wrap items-center justify-between gap-3">
             <p className="min-w-0 text-[12.5px] leading-relaxed text-muted">
-              Its history, changes, work items and previews go with it.{repo.remote ? ` The repository on ${remoteHost(repo.remote)} stays.` : ""}
+              Its history, pull requests, issues and previews go with it.{repo.remote ? ` The repository on ${remoteHost(repo.remote)} stays.` : ""}
             </p>
             <button onClick={() => setDeleting(true)} className={`${btn} shrink-0 hover:border-danger/50 hover:text-danger`}>
               Delete repository

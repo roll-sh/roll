@@ -155,6 +155,8 @@ pub struct OrgMember {
     /// Their account can't sign in now: they count for nothing, the last owner rule included.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub inactive: bool,
+    /// They show this membership on their public profile (their own choice, off until they set it).
+    pub public: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -607,14 +609,16 @@ impl Workspace {
     pub fn org_members(&self, actor: &Actor, r: &str) -> Result<Vec<OrgMember>> {
         let (id, rows) = self.db.read(|c| {
             let id = org_for(c, actor.scope(), r)?;
-            let rows: Vec<(String, String, String, i64)> = c.query("SELECT user_id, role, added_by, added_at FROM org_members WHERE org_id = ? ORDER BY added_at, user_id", [id.as_str()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+            let rows: Vec<(String, String, String, i64, bool)> =
+                c.query("SELECT user_id, role, added_by, added_at, public FROM org_members WHERE org_id = ? ORDER BY added_at, user_id", [id.as_str()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get::<_, i64>(4)? != 0)))?;
             Ok::<_, Error>((id, rows))
         })?;
         let emails = actor.allowed(&id, Action::Admin);
-        Ok(rows.into_iter().map(|(user, role, added_by, added_at)| self.org_member(&id, user, OrgRole::stored(&role), added_by, added_at, emails)).collect())
+        Ok(rows.into_iter().map(|(user, role, added_by, added_at, public)| self.org_member(&id, user, OrgRole::stored(&role), added_by, added_at, public, emails)).collect())
     }
 
-    fn org_member(&self, org: &str, user: String, role: OrgRole, added_by: String, added_at: i64, emails: bool) -> OrgMember {
+    #[allow(clippy::too_many_arguments)]
+    fn org_member(&self, org: &str, user: String, role: OrgRole, added_by: String, added_at: i64, public: bool, emails: bool) -> OrgMember {
         let p = self.person(&user);
         OrgMember {
             org: org.into(),
@@ -625,13 +629,44 @@ impl Workspace {
             role,
             added_by,
             added_at,
+            public,
         }
     }
 
     fn org_member_now(&self, org: &str, user: &str, emails: bool) -> Result<OrgMember> {
-        let row: Option<(String, String, i64)> = self.db.read(|c| Ok::<_, Error>(c.query_row("SELECT role, added_by, added_at FROM org_members WHERE org_id = ? AND user_id = ?", [org, user], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?))?;
-        let (role, added_by, added_at) = row.ok_or_else(|| Error::NotFound(format!("{user} isn't in the org")))?;
-        Ok(self.org_member(org, user.into(), OrgRole::stored(&role), added_by, added_at, emails))
+        let row: Option<(String, String, i64, bool)> = self
+            .db
+            .read(|c| Ok::<_, Error>(c.query_row("SELECT role, added_by, added_at, public FROM org_members WHERE org_id = ? AND user_id = ?", [org, user], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? != 0))).optional()?))?;
+        let (role, added_by, added_at, public) = row.ok_or_else(|| Error::NotFound(format!("{user} isn't in the org")))?;
+        Ok(self.org_member(org, user.into(), OrgRole::stored(&role), added_by, added_at, public, emails))
+    }
+
+    /// Show or hide `user`'s own membership of the org on their public profile: theirs alone to
+    /// set, whatever their role (nobody sets it for them).
+    pub fn set_org_public(&self, actor: &Actor, r: &str, user: &str, public: bool) -> Result<OrgMember> {
+        let id = self.db.read(|c| org_for(c, actor.scope(), r))?;
+        let now = self.db.now_ms()?;
+        self.db.write(|c| {
+            if role_in(c, &id, user)?.is_none() {
+                return Err(Error::NotFound(format!("{user} isn't in the org")));
+            }
+            c.execute("UPDATE org_members SET public = ? WHERE org_id = ? AND user_id = ?", params![i64::from(public), id.as_str(), user])?;
+            record(c, now, "org.visibility", &id, actor, Some(user), json!({ "public": public }))
+        })?;
+        self.run_events();
+        self.org_member_now(&id, user, actor.allowed(&id, Action::Admin))
+    }
+
+    /// The roll code owners of the orgs `user` shows on their public profile, each with how many
+    /// members it has: for anyone to read, so only what the person chose to show.
+    pub fn public_orgs(&self, user: &str) -> Result<Vec<(String, u64)>> {
+        self.db.read(|c| {
+            Ok(c.query(
+                "SELECT o.code_owner, (SELECT COUNT(*) FROM org_members c WHERE c.org_id = o.id) FROM org_members m JOIN orgs o ON o.id = m.org_id WHERE m.user_id = ? AND m.public = 1 AND o.code_owner IS NOT NULL ORDER BY o.name",
+                [user],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as u64)),
+            )?)
+        })
     }
 
     /// The org's owners who can sign in now (looked up before a write: accounts are another
@@ -930,6 +965,24 @@ impl Workspace {
             Ok(matches!(role_in(c, &org, user)?, Some(OrgRole::Owner | OrgRole::Admin)).then_some(org))
         });
         matches!(manages, Ok(Some(org)) if self.owners.get().is_some_and(|o| o.trusts(&org, kind, &r#ref)))
+    }
+
+    /// The people of the org whose roll code owner is `code_owner`, for its public page: how many
+    /// members it has, and `limit` at most of them as `(user, is an owner)`, owners first, then
+    /// whoever has been in longest. Every member when `all` (the asker is in the org), else only
+    /// the ones who show their membership publicly: a count names nobody.
+    pub fn org_people(&self, code_owner: &str, all: bool, limit: usize) -> Result<(u64, Vec<(String, bool)>)> {
+        self.db.read(|c| {
+            let Some(org) = c.query_row("SELECT id FROM orgs WHERE code_owner = ?", [code_owner], |r| r.get::<_, String>(0)).optional()? else { return Ok((0, Vec::new())) };
+            let count: i64 = c.query_row("SELECT COUNT(*) FROM org_members WHERE org_id = ?", [org.as_str()], |r| r.get(0))?;
+            let shown = if all { "" } else { "AND public = 1" };
+            let members = c.query(
+                &format!("SELECT user_id, role FROM org_members WHERE org_id = ? {shown} ORDER BY CASE role WHEN 'owner' THEN 0 ELSE 1 END, added_at, user_id LIMIT ?"),
+                params![org, limit as i64],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)? == "owner")),
+            )?;
+            Ok((count.max(0) as u64, members))
+        })
     }
 
     /// What `user` reaches of each of their orgs' roll code owners, read on every request roll

@@ -148,6 +148,7 @@ fn reads() -> Vec<(&'static str, String)> {
         repo("/events"),
         repo("/queue"),
         repo("/ci"),
+        repo("/stargazers"),
         ("GET", "/v1/code/changes/{change}".into()),
         ("GET", "/v1/code/work/{work}".into()),
     ]
@@ -224,8 +225,12 @@ fn owner_writes() -> Vec<(&'static str, String)> {
         ("POST", "/v1/code/owners/acme/hosts".into()),
         ("DELETE", "/v1/code/owners/acme/hosts/hc_x".into()),
         ("PUT", "/v1/code/owners/acme/hosts/hc_x".into()),
+        ("PUT", "/v1/code/owners/acme/pins".into()),
     ]
 }
+
+/// An owner's public page (`profile.rs`): anyone reads it.
+const PROFILE_READS: [&str; 4] = ["/v1/code/owners/acme/profile", "/v1/code/owners/acme/followers", "/v1/code/owners/acme/following", "/v1/code/owners/acme/starred"];
 
 /// Every caller × every repo route, on a public and a private repo: what the auth matrix in
 /// docs/code/test-coverage.md says, route by route. Denials change nothing, so the same world
@@ -333,8 +338,18 @@ async fn every_repo_route_follows_the_auth_matrix() {
     }
     // Listings and owner pages answer everyone (filtered).
     for token in [Some(ADMIN), acme, agent, app_in, other, None] {
-        for path in ["/v1/code/owners", "/v1/code/owners/acme", "/v1/code/repos", "/v1/code/repos?owner=acme", "/v1/code/names/acme/pub", "/v1/code/search?q=c"] {
+        for path in ["/v1/code/owners", "/v1/code/owners/acme", "/v1/code/repos", "/v1/code/repos?owner=acme", "/v1/code/names/acme/pub", "/v1/code/search?q=c"].into_iter().chain(PROFILE_READS) {
             assert_eq!(call(a, "GET", path, None, token).await, OK, "{token:?} {path}");
+        }
+    }
+    // Following and starring are a person's: nobody here is one (an org's token, its agent's, an
+    // app, the admin), on a repo they read or not.
+    for (who, token, want) in [("admin", Some(ADMIN), FORBIDDEN), ("an org's token", other, FORBIDDEN), ("agent", agent, FORBIDDEN), ("review app", app_in, FORBIDDEN), ("anonymous", None, UNAUTHORIZED)] {
+        for method in ["PUT", "DELETE"] {
+            assert_eq!(call(a, method, "/v1/code/owners/acme/follow", None, token).await, want, "{who}: {method} follow");
+            for repo in ["pub", "priv"] {
+                assert_eq!(call(a, method, &format!("/v1/code/repos/acme/{repo}/star"), None, token).await, want, "{who}: {method} star {repo}");
+            }
         }
     }
 }
@@ -358,7 +373,12 @@ async fn bad_tokens_are_401_on_every_route() {
         ("GET", "/v1/code/names/acme/pub".into()),
         ("GET", "/v1/code/search?q=c".into()),
         ("GET", "/v1/code/github/installations".into()),
+        ("PUT", "/v1/code/owners/acme/follow".into()),
+        ("DELETE", "/v1/code/owners/acme/follow".into()),
+        ("PUT", format!("{R}/star")),
+        ("DELETE", format!("{R}/star")),
     ]);
+    routes.extend(PROFILE_READS.map(|p| ("GET", p.to_string())));
     for token in ["rlc_0000", "rla_0000", "hunter2", w.revoked.as_str()] {
         for (method, path) in &routes {
             for repo in ["pub", "priv"] {
@@ -397,6 +417,27 @@ async fn statuses_of_every_route() {
         ("POST", "/v1/code/owners/nobody/tokens".into(), Some(json!({ "name": "t" })), NOT_FOUND),
         ("GET", "/v1/code/owners/nobody/tokens".into(), None, NOT_FOUND),
         ("DELETE", "/v1/code/owners/nobody/tokens/tok_x".into(), None, NOT_FOUND),
+        // An owner's page: an owner that doesn't exist, and queries and pins that aren't right.
+        ("GET", "/v1/code/owners/nobody/profile".into(), None, NOT_FOUND),
+        ("GET", "/v1/code/owners/nobody/followers".into(), None, NOT_FOUND),
+        ("GET", "/v1/code/owners/nobody/following".into(), None, NOT_FOUND),
+        ("PUT", "/v1/code/owners/nobody/pins".into(), Some(json!({ "repos": [] })), NOT_FOUND),
+        ("GET", "/v1/code/owners/acme/profile?year=soon".into(), None, StatusCode::BAD_REQUEST),
+        ("GET", "/v1/code/owners/acme/profile?day=today".into(), None, StatusCode::BAD_REQUEST),
+        ("PUT", "/v1/code/owners/acme/pins".into(), Some(json!({ "repos": "acme/x" })), StatusCode::BAD_REQUEST),
+        ("PUT", "/v1/code/owners/acme/pins".into(), Some(json!({ "repos": ["acme/nope"] })), StatusCode::BAD_REQUEST),
+        // Everyone is the admin here, and the admin is nobody to follow or star as.
+        ("PUT", "/v1/code/owners/acme/follow".into(), None, FORBIDDEN),
+        ("DELETE", "/v1/code/owners/acme/follow".into(), None, FORBIDDEN),
+        ("PUT", format!("{x}/star"), None, FORBIDDEN),
+        ("DELETE", format!("{x}/star"), None, FORBIDDEN),
+        ("GET", "/v1/code/owners/nobody/starred".into(), None, NOT_FOUND),
+        ("GET", "/v1/code/repos/acme/nope/stargazers".into(), None, NOT_FOUND),
+        // Topics that aren't topics, or too many of them.
+        ("PATCH", x.into(), Some(json!({ "topics": "rust" })), StatusCode::BAD_REQUEST),
+        ("PATCH", x.into(), Some(json!({ "topics": ["-rust"] })), StatusCode::BAD_REQUEST),
+        ("PATCH", x.into(), Some(json!({ "topics": ["a b"] })), StatusCode::BAD_REQUEST),
+        ("PATCH", x.into(), Some(json!({ "topics": (0..21).map(|i| format!("t{i}")).collect::<Vec<_>>() })), StatusCode::BAD_REQUEST),
         // Repos.
         ("POST", "/v1/code/repos".into(), Some(json!({ "name": "z" })), StatusCode::BAD_REQUEST),
         ("POST", "/v1/code/repos".into(), Some(json!({ "owner": "acme", "name": "z", "visibility": "secret" })), StatusCode::BAD_REQUEST),

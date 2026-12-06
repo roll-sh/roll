@@ -13177,3 +13177,65 @@ async fn a_closed_build_never_gets_the_layer_cache() {
     assert_eq!(w.fake.build_networks.lock().last().cloned().flatten(), Some(format!("roll-apps-build-{}", w.project.strip_prefix("prj_").unwrap_or(&w.project))));
     assert_eq!(w.fake.build_layers.lock().last().cloned(), Some(None), "a closed build reads and writes no layers of the project's");
 }
+
+/// roll packages as roll apps' registry: images there resolve in process, by digest.
+#[derive(Default)]
+struct FakePackages {
+    tags: Mutex<BTreeMap<String, String>>,
+    asked: Mutex<Vec<(String, String)>>,
+}
+
+#[async_trait]
+impl apps_control::integrations::Packages for FakePackages {
+    fn host(&self) -> &str {
+        "127.0.0.1:7171"
+    }
+
+    async fn pull(&self, project: &str, service: &str, image: &str) -> anyhow::Result<Option<apps_control::integrations::Pull>> {
+        self.asked.lock().push((project.to_string(), service.to_string()));
+        let (name, digest) = match image.split_once('@') {
+            Some((name, digest)) => (name, Some(digest.to_string())),
+            None => {
+                let (name, tag) = image.rsplit_once(':').filter(|(_, t)| !t.contains('/')).unwrap_or((image, "latest"));
+                (name, self.tags.lock().get(tag).cloned())
+            }
+        };
+        let Some(digest) = digest else { anyhow::bail!("{image} isn't in roll's registry") };
+        Ok(Some(apps_control::integrations::Pull { pinned: format!("{name}@{digest}"), login: Some(apps_control::runtime::RegistryLogin { server: self.host().into(), username: "roll-apps".into(), password: "rlpk_minted".into() }) }))
+    }
+}
+
+/// An image in roll's own registry (roll packages; docs/packages/README.md, "roll apps"): its
+/// address isn't refused as a private host, it's pinned in process and pulled with the login
+/// minted for the service, and a moved tag deploys the environments following it at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_image_in_rolls_registry_pulls_pinned_with_a_minted_login() {
+    let w = world().await;
+    let reg = Arc::new(FakePackages::default());
+    let (d1, d2) = (format!("sha256:{}", "a".repeat(64)), format!("sha256:{}", "b".repeat(64)));
+    reg.tags.lock().insert("v1".into(), d1.clone());
+    w.apps.set_packages(reg.clone());
+    let image = "127.0.0.1:7171/acme/web:v1";
+    let (st, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "web", "source": {"kind": "image", "image": image}, "run": {"port": 80} }))).await;
+    assert_eq!(st, StatusCode::CREATED, "{svc}");
+    let sid = svc["id"].as_str().unwrap().to_string();
+    let d = settled(&w, &sid, "production", svc["environments"][0]["latest"]["id"].as_str().unwrap()).await;
+    assert_eq!((d["status"].as_str(), d["image"].as_str()), (Some("active"), Some(format!("127.0.0.1:7171/acme/web@{d1}").as_str())), "{d}");
+    assert_eq!(w.fake.pulled_as.lock().as_deref(), Some("roll-apps"));
+    assert_eq!(reg.asked.lock().last().cloned(), Some((w.project.clone(), sid.clone())));
+    // Following the tag: a push that moves it deploys now, not at the next watch pass.
+    let env = format!("/v1/apps/services/{sid}/environments/production");
+    assert_eq!(call(&w.api, "PUT", &env, Some(json!({"follow_tag": true}))).await.1["follow_tag"], true);
+    reg.tags.lock().insert("v1".into(), d2.clone());
+    assert!(w.apps.roll_tag_moved("127.0.0.1:7171/acme/other").await.is_empty(), "another package's tag");
+    let started = w.apps.roll_tag_moved("127.0.0.1:7171/acme/web").await;
+    assert_eq!(started.len(), 1, "one deploy for the move");
+    let d = settled(&w, &sid, "production", &started[0]).await;
+    assert_eq!((d["status"].as_str(), d["image"].as_str()), (Some("active"), Some(format!("127.0.0.1:7171/acme/web@{d2}").as_str())), "{d}");
+    // An image roll's registry won't give the service fails its deploy, saying why.
+    let (_, svc) = call(&w.api, "PATCH", &format!("/v1/apps/services/{sid}"), Some(json!({"source": {"kind": "image", "image": "127.0.0.1:7171/acme/web:gone"}}))).await;
+    assert_eq!(svc["source"]["image"], "127.0.0.1:7171/acme/web:gone", "{svc}");
+    let (_, d) = call(&w.api, "POST", &format!("{env}/deploys"), Some(json!({}))).await;
+    let d = settled(&w, &sid, "production", d["id"].as_str().unwrap()).await;
+    assert_eq!(d["status"], "failed", "{d}");
+}

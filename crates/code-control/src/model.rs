@@ -33,6 +33,8 @@ pub struct Owner {
     pub url: Option<String>,
     pub created_at: i64,
     pub repos_count: u64,
+    /// The owner shows its agents' usage on its profile (`GET /owners/{owner}/profile`).
+    pub show_usage: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,6 +89,8 @@ pub struct RepoRow {
     pub id: String,
     pub owner_id: String,
     pub owner: String,
+    /// Its owner's kind, from the owner's row.
+    pub owner_kind: OwnerKind,
     pub name: String,
     pub description: Option<String>,
     pub visibility: Visibility,
@@ -154,6 +158,8 @@ pub struct RepoStats {
 pub struct Repo {
     pub id: String,
     pub owner: String,
+    /// Whether its owner is a person or an org.
+    pub owner_kind: OwnerKind,
     pub name: String,
     pub full_name: String,
     pub description: Option<String>,
@@ -178,6 +184,12 @@ pub struct Repo {
     pub languages: std::collections::BTreeMap<String, u64>,
     pub readme: Option<String>,
     pub stats: RepoStats,
+    /// How many people starred it.
+    pub stars_count: u64,
+    /// Whether the person asking starred it (false for anyone who isn't a person).
+    pub viewer_starred: bool,
+    /// What it's filed under, sorted.
+    pub topics: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

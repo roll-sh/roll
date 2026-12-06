@@ -215,7 +215,7 @@ pub fn now_ms() -> i64 {
 }
 
 const REPO_COLS: &str = "r.id, r.owner_id, o.name, r.name, r.description, r.visibility, r.source, r.default_branch, \
-                         r.land_policy, r.required_checks, r.github, r.import, r.created_at, r.updated_at, r.preview_rules, r.remote";
+                         r.land_policy, r.required_checks, r.github, r.import, r.created_at, r.updated_at, r.preview_rules, r.remote, o.kind";
 
 fn repo_row(r: &Row<'_>) -> code_sql::Result<RepoRow> {
     Ok(RepoRow {
@@ -235,11 +235,12 @@ fn repo_row(r: &Row<'_>) -> code_sql::Result<RepoRow> {
         updated_at: r.get(13)?,
         preview_rules: r.get::<_, Option<String>>(14)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
         remote: r.get::<_, Option<String>>(15)?.and_then(|s| serde_json::from_str(&s).ok()),
+        owner_kind: OwnerKind::parse(&r.get::<_, String>(16)?),
     })
 }
 
 const OWNER_COLS: &str =
-    "o.id, o.name, o.kind, o.display_name, o.bio, o.url, o.created_at, (SELECT COUNT(*) FROM repos r WHERE r.owner_id = o.id)";
+    "o.id, o.name, o.kind, o.display_name, o.bio, o.url, o.created_at, (SELECT COUNT(*) FROM repos r WHERE r.owner_id = o.id), o.show_usage";
 
 fn owner_row(r: &Row<'_>) -> code_sql::Result<Owner> {
     Ok(Owner {
@@ -251,6 +252,7 @@ fn owner_row(r: &Row<'_>) -> code_sql::Result<Owner> {
         url: r.get(5)?,
         created_at: r.get(6)?,
         repos_count: r.get::<_, i64>(7)? as u64,
+        show_usage: r.get::<_, i64>(8)? != 0,
     })
 }
 
@@ -575,6 +577,10 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     // Host connections from before roll noticed a refused token and a token could be replaced.
     ("host_connections", "refused_at", "INTEGER"),
     ("host_connections", "replaced_at", "INTEGER"),
+    // Databases from before profiles: whether an owner shows its agents' usage on its page, and
+    // whose profile a queued change's landing counts on (`crate::profile::Credit`).
+    ("owners", "show_usage", "INTEGER NOT NULL DEFAULT 0"),
+    ("queue_entries", "credit", "TEXT"),
 ];
 
 impl Db {
@@ -602,6 +608,8 @@ impl Db {
             crate::agents::automations::SCHEMA,
             crate::agents::linear::SCHEMA,
             crate::trackers::SCHEMA,
+            crate::profile::SCHEMA,
+            crate::stars::SCHEMA,
         ] {
             sql.ensure_schema(schema)?;
         }
@@ -741,9 +749,10 @@ impl Db {
             if c.query_row("SELECT 1 FROM repos WHERE owner_id = ? LIMIT 1", [id], |_| Ok(())).optional()?.is_some() {
                 return Ok(false);
             }
-            for t in ["owner_tokens", "owner_redirects", "repo_redirects"] {
+            for t in ["owner_tokens", "owner_redirects", "repo_redirects", "owner_pins", "contributions", "stars"] {
                 c.execute(&format!("DELETE FROM {t} WHERE owner_id = ?"), [id])?;
             }
+            c.execute("DELETE FROM follows WHERE follower = ?1 OR followee = ?1", [id])?;
             c.execute("DELETE FROM owners WHERE id = ?", [id])?;
             Ok(true)
         })
@@ -781,8 +790,11 @@ impl Db {
         Ok(self.sql.query(&format!("SELECT {OWNER_COLS} FROM owners o ORDER BY o.name"), (), owner_row)?)
     }
 
-    pub fn update_owner(&self, id: &str, display_name: Option<&str>, bio: Option<&str>, url: Option<&str>) -> Result<()> {
+    pub fn update_owner(&self, id: &str, display_name: Option<&str>, bio: Option<&str>, url: Option<&str>, show_usage: Option<bool>) -> Result<()> {
         self.write(|c| {
+            if let Some(v) = show_usage {
+                c.execute("UPDATE owners SET show_usage = ? WHERE id = ?", params![v, id])?;
+            }
             if let Some(v) = display_name {
                 c.execute("UPDATE owners SET display_name = ? WHERE id = ?", params![v, id])?;
             }
@@ -923,11 +935,32 @@ impl Db {
     }
 
     pub fn repos(&self, owner_id: Option<&str>) -> Result<Vec<RepoRow>> {
+        self.repos_about(owner_id, None)
+    }
+
+    /// [`Db::repos`], only the ones filed under `topic` when one is given.
+    pub fn repos_about(&self, owner_id: Option<&str>, topic: Option<&str>) -> Result<Vec<RepoRow>> {
         let sql = format!(
             "SELECT {REPO_COLS} FROM repos r JOIN owners o ON o.id = r.owner_id WHERE (CAST(?1 AS TEXT) IS NULL OR r.owner_id = ?1) \
+             AND (CAST(?2 AS TEXT) IS NULL OR EXISTS (SELECT 1 FROM repo_topics t WHERE t.repo_id = r.id AND t.topic = ?2)) \
              ORDER BY r.updated_at DESC, o.name, r.name_lower"
         );
-        Ok(self.sql.query(&sql, [owner_id], repo_row)?)
+        Ok(self.sql.query(&sql, [owner_id, topic], repo_row)?)
+    }
+
+    /// The repos owner `owner_id` starred, newest star first, `limit` at most: all of them, or
+    /// only the public (`Some(true)`) or the private ones.
+    pub fn starred(&self, owner_id: &str, public: Option<bool>, limit: usize) -> Result<Vec<RepoRow>> {
+        let only = match public {
+            None => "",
+            Some(true) => "AND r.visibility <> 'private'",
+            Some(false) => "AND r.visibility = 'private'",
+        };
+        let sql = format!(
+            "SELECT {REPO_COLS} FROM stars s JOIN repos r ON r.id = s.repo_id JOIN owners o ON o.id = r.owner_id WHERE s.owner_id = ? {only} \
+             ORDER BY s.at DESC, r.id LIMIT ?"
+        );
+        Ok(self.sql.query(&sql, params![owner_id, limit as i64], repo_row)?)
     }
 
     pub fn count_repos(&self) -> Result<u64> {
@@ -962,22 +995,35 @@ impl Db {
     }
 
     pub fn update_repo_settings(&self, r: &RepoRow) -> Result<()> {
-        self.sql.execute(
-            "UPDATE repos SET description = ?, visibility = ?, default_branch = ?, land_policy = ?, required_checks = ?, \
-             github = ?, import = ?, updated_at = ? WHERE id = ?",
-            params![
-                r.description,
-                r.visibility.as_str(),
-                r.default_branch,
-                r.land_policy.as_str(),
-                json(&r.required_checks),
-                r.github.as_ref().map(json),
-                r.import.as_ref().map(json),
-                now(),
-                r.id
-            ],
-        )?;
-        Ok(())
+        self.update_repo(r, None)
+    }
+
+    /// Write a repo's settings and, when given, replace its topics, in one write.
+    pub fn update_repo(&self, r: &RepoRow, topics: Option<&[String]>) -> Result<()> {
+        self.write(|c| {
+            c.execute(
+                "UPDATE repos SET description = ?, visibility = ?, default_branch = ?, land_policy = ?, required_checks = ?, \
+                 github = ?, import = ?, updated_at = ? WHERE id = ?",
+                params![
+                    r.description,
+                    r.visibility.as_str(),
+                    r.default_branch,
+                    r.land_policy.as_str(),
+                    json(&r.required_checks),
+                    r.github.as_ref().map(json),
+                    r.import.as_ref().map(json),
+                    now(),
+                    r.id
+                ],
+            )?;
+            if let Some(topics) = topics {
+                c.execute("DELETE FROM repo_topics WHERE repo_id = ?", [r.id.as_str()])?;
+                for t in topics {
+                    c.execute("INSERT INTO repo_topics (repo_id, topic) VALUES (?, ?)", [r.id.as_str(), t.as_str()])?;
+                }
+            }
+            Ok(())
+        })
     }
 
     pub fn touch_repo(&self, id: &str) -> Result<()> {
@@ -1004,6 +1050,9 @@ impl Db {
             c.execute("DELETE FROM repo_redirects WHERE repo_id = ?", [id])?;
             c.execute("DELETE FROM queue_entries WHERE repo_id = ?", [id])?;
             c.execute("DELETE FROM repo_queue WHERE repo_id = ?", [id])?;
+            c.execute("DELETE FROM owner_pins WHERE repo_id = ?", [id])?;
+            c.execute("DELETE FROM stars WHERE repo_id = ?", [id])?;
+            c.execute("DELETE FROM repo_topics WHERE repo_id = ?", [id])?;
             c.execute("DELETE FROM audit WHERE repo_id = ?", [id])?;
             c.execute("DELETE FROM repos WHERE id = ?", [id])?;
             Ok(())
@@ -1591,8 +1640,8 @@ impl Db {
 
     /// Queue a change at the back of its lane. An already active entry is returned as it is.
     /// One write: the check, the position (`MAX(seq) + 1`) and the insert are atomic with other
-    /// nodes enqueueing.
-    pub fn enqueue(&self, id: &str, repo_id: &str, change_id: &str, lane: Lane, by: Option<&str>) -> Result<EntryRow> {
+    /// nodes enqueueing. `credit` is whose profile its landing counts on ([`crate::profile::Credit`]).
+    pub fn enqueue(&self, id: &str, repo_id: &str, change_id: &str, lane: Lane, by: Option<&str>, credit: Option<&str>) -> Result<EntryRow> {
         self.write(|c| {
             let existing = c
                 .query_row(
@@ -1606,12 +1655,17 @@ impl Db {
             }
             let t = now();
             c.execute(
-                "INSERT INTO queue_entries (id, change_id, repo_id, seq, lane, state, enqueued_by, enqueued_at, updated_at) \
-                 VALUES (?, ?, ?, (SELECT COALESCE(MAX(seq), 0) + 1 FROM queue_entries), ?, 'waiting', ?, ?, ?)",
-                params![id, change_id, repo_id, lane.as_str(), by, t, t],
+                "INSERT INTO queue_entries (id, change_id, repo_id, seq, lane, state, enqueued_by, credit, enqueued_at, updated_at) \
+                 VALUES (?, ?, ?, (SELECT COALESCE(MAX(seq), 0) + 1 FROM queue_entries), ?, 'waiting', ?, ?, ?, ?)",
+                params![id, change_id, repo_id, lane.as_str(), by, credit, t, t],
             )?;
             c.query_row(&format!("SELECT {ENTRY_COLS} FROM queue_entries WHERE id = ?"), [id], entry_row)
         })
+    }
+
+    /// Whose profile entry `id`'s landing counts on, as stored at [`Db::enqueue`].
+    pub fn entry_credit(&self, id: &str) -> Result<Option<String>> {
+        Ok(self.sql.query_row("SELECT credit FROM queue_entries WHERE id = ?", [id], |r| r.get::<_, Option<String>>(0)).optional()?.flatten())
     }
 
     /// The change's latest entry (the active one, or the last one that finished).

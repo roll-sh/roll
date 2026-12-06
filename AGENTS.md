@@ -30,11 +30,21 @@ Monorepo for roll, serverless infrastructure. Use pnpm for the web side (`apps/*
   - Never use orange. Never use gradients for decoration.
 - Colours come from the CSS variables in `apps/dashboard/src/globals.css` (Tailwind classes such as `bg-panel`, `text-muted`, `border-line` and `text-accent`) and from `@roll/brand/tokens` in JS.
   - Don't hard-code hex values in components.
+- **Exception: colour that says something** (at the user's request). A language has its own
+  colour wherever it's named (`apps/dashboard/src/lib/language-colors.ts`: one lightness for all of
+  them, `--lang-l`), and a person's profile (`components/owner/profile*.tsx`) colours its kinds of
+  contribution, tokens and models with the chart tokens (`--viz-*`; landings are the accent). Still
+  no orange, and never colour as decoration.
 - Type is Geist Sans for UI and Geist Mono for ids, code and numbers.
   - Headlines use tight tracking (`-0.04em` to `-0.05em`) and weight 600.
   - Body text is 13–14px in the dashboard.
 - Icons are `lucide-react` at 14–16px with a 1.5 stroke.
 - Spacing is generous. Panels are flat (`bg-panel`, 1px border, radius 8–12) with no drop shadows.
+- **Exception: what floats** (at the user's request). A menu, a picker, a hover card or a tooltip
+  anywhere is `pop` (globals.css): a surface a step up from the panels under it, a hairline, a top
+  highlight and a soft deep shadow, arriving from its trigger with `pop-in`. Never a floating panel
+  in `bg-panel` with a plain border: over a panel it reads as part of it. Rows inside one hover
+  with `bg-fg/[0.06]`, not `bg-panel-2` (that's the surface's own colour).
 - **Exception: the agents surface and the dashboard's frame** (popup, `/app/agents`, desktop
   Agents window; the dashboard shell, its projects sidebar and the project canvas). At the user's
   request they have layered surfaces, soft shadows on floating things, glass popovers and
@@ -167,6 +177,13 @@ The product should feel alive: dots react to the cursor and the marks "think". E
     mirror stays fast-forward. `tests/roundtrip.rs` guards this.
   - Never size an allocation from a count or length in a pack or pkt-line. Bound it by the bytes
     present and `Limits`.
+  - A checkout's verbs are top-level in `roll` (`roll clone`, `status`, `commit`, `push`, `pull`,
+    `land`, `log`, `show`, `diff`, and `roll change`; `crates/roll-cli/src/code/checkout.rs`);
+    everything else is `roll code …`. They run the user's own git. roll's credential reaches it as
+    a header in the child's environment for the repo's URL only (`auth_env`): never an argument,
+    a file or `.git/config`. A checkout moves only with something that refuses to overwrite
+    uncommitted work (`git reset --keep`, a rebase's `--autostash`), never `reset --hard`. Hooks
+    and config are git's to run and read; add no remote.
   - Pushed trees are hostile: they can repeat names, and they can hold symlinks. Anything that
     writes a tree to disk goes through `Store::materialize`, which refuses an entry that already
     exists. Read files from a materialized tree with `symlink_metadata` first, as `roll.toml` is.
@@ -274,8 +291,8 @@ The product should feel alive: dots react to the cursor and the marks "think". E
     gate (`.github/workflows/ci.yml`) must finish in under a minute.
     `docs/code/test-coverage.md` maps features to tests; update it when you add or remove either.
     `code-control/tests/coverage_map.rs` and `roll-cli`'s `every_code_command_is_in_the_coverage_map`
-    fail when a route, MCP tool, event or `roll code` command has no row there, or a row names a
-    test that doesn't exist. Put new tests in the matching file:
+    fail when a route, MCP tool, event, `roll code` command or checkout verb has no row there, or a
+    row names a test that doesn't exist. Put new tests in the matching file:
     - storage and landing: `code-store/tests/{lander,store,roundtrip,advance}.rs`
     - the merge queue, reverts and bisecting: `code-control/tests/queue.rs` (fake runner)
     - work trees: `code-store/tests/checkout.rs` and `code-control/tests/checkout.rs`
@@ -290,7 +307,7 @@ The product should feel alive: dots react to the cursor and the marks "think". E
       payload fixtures from the host's own documentation or a real delivery)
     - checks and previews: `code-preview/tests/service.rs` (fake runner) and `docker.rs` (real
       Docker)
-    - the CLI: `roll-cli/tests/code.rs`
+    - the CLI (`roll code` and the checkout's verbs): `roll-cli/tests/code.rs`
     - dashboard logic: `apps/dashboard/src/**/*.test.ts` (vitest, node)
     - dashboard components: `apps/dashboard/src/**/*.test.tsx` (vitest, Testing Library, jsdom;
       helpers in `src/test/`)

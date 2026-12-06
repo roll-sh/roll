@@ -157,14 +157,14 @@ export const BUILT_IN_STEPS: Record<(typeof STEP_KINDS)[number], { title: string
     },
   },
   "agent.publish": {
-    title: "Publish as a change",
-    description: "Its work as a roll code change, queued to land if you like.",
+    title: "Open a pull request",
+    description: "Its work as a roll code pull request, queued to land if you like.",
     output: ["branch", "commit", "change", "url", "landing"],
     config: {
       type: "object",
       properties: {
         thread,
-        message: tpl("Change title", "Empty: the thread's title."),
+        message: tpl("Pull request title", "Empty: the thread's title."),
         land: { type: "boolean", title: "Queue it to land", description: "Through the merge queue: it lands once it's tested." },
       },
     },
@@ -250,8 +250,8 @@ export const BUILT_IN_TRIGGERS: TriggerInfo[] = [
   {
     source: "code",
     title: "roll code",
-    description: "Landings, changes, checks, reviews and work items.",
-    events: eventsOf("code", { landed: "Landed", change: "Change", check: "Check", review: "Review", queue: "Merge queue", work: "Work item", preview: "Preview", push: "Push", thread: "Discussion" }),
+    description: "Landings, pull requests, checks, reviews and issues.",
+    events: eventsOf("code", { landed: "Landed", change: "Pull request", check: "Check", review: "Review", queue: "Merge queue", work: "Issue", preview: "Preview", push: "Push", thread: "Discussion" }),
     config: null,
   },
   {
@@ -429,12 +429,12 @@ const agentEventText: Record<AgentEvent, string> = {
 };
 
 const codeEventText: Record<string, string> = {
-  landed: "a change lands",
-  change: "a change opens or moves",
+  landed: "a pull request lands",
+  change: "a pull request opens or moves",
   check: "a check reports",
   review: "a review comes in",
   queue: "the merge queue moves",
-  work: "a work item changes",
+  work: "an issue changes",
   preview: "a preview is ready",
   push: "someone pushes",
   thread: "a discussion moves",
@@ -778,7 +778,7 @@ const SAMPLES: Record<string, unknown> = {
   url: "https://roll.sh/acme/app/changes/42",
   author: "ada",
   by: "you",
-  input: { prompt: "Look at the open work items" },
+  input: { prompt: "Look at the open issues" },
   at: 0,
   status: "failed",
   state: "open",

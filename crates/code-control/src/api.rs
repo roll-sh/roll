@@ -98,6 +98,14 @@ pub fn router(code: Arc<Code>) -> Router {
         .route("/v1/code/names/{owner}/{repo}", get(check_repo_name))
         .route("/v1/code/owners", get(list_owners).post(create_owner))
         .route("/v1/code/owners/{owner}", get(get_owner).patch(update_owner))
+        .route("/v1/code/owners/{owner}/profile", get(crate::profile::profile))
+        .route("/v1/code/owners/{owner}/follow", axum::routing::put(crate::profile::follow).delete(crate::profile::unfollow))
+        .route("/v1/code/owners/{owner}/followers", get(crate::profile::followers))
+        .route("/v1/code/owners/{owner}/following", get(crate::profile::following))
+        .route("/v1/code/owners/{owner}/pins", axum::routing::put(crate::profile::set_pins))
+        .route("/v1/code/owners/{owner}/starred", get(crate::stars::starred))
+        .route("/v1/code/repos/{owner}/{repo}/star", axum::routing::put(crate::stars::star).delete(crate::stars::unstar))
+        .route("/v1/code/repos/{owner}/{repo}/stargazers", get(crate::stars::stargazers))
         .route("/v1/code/owners/{owner}/tokens", post(create_token).get(list_tokens))
         .route("/v1/code/owners/{owner}/tokens/{id}", axum::routing::delete(revoke_token))
         .route("/v1/code/owners/{owner}/hosts", get(list_host_connections).post(create_host_connection))
@@ -182,16 +190,20 @@ pub fn router(code: Arc<Code>) -> Router {
     // gate's word for it (code_git::Vouched), named for the token. A user's own token reaches
     // only the repos that user can: checked here as them first.
     let git = git.layer(axum::middleware::from_fn_with_state(code.clone(), |State(code): S, mut req: axum::extract::Request, next: axum::middleware::Next| async move {
+        // Whose profile a push counts on: the person a token of their own acts as (the git backend
+        // sees only the token's name).
+        let mut person = None;
         if let Some(g) = roll_auth::Grant::on(req.extensions()) {
-            if let Some(user) = req.extensions().get::<roll_auth::SignedIn>().cloned()
-                && let Err(e) = code.user_may_git(&user, req.uri())
-            {
-                return e.into_response();
+            if let Some(user) = req.extensions().get::<roll_auth::SignedIn>().cloned() {
+                if let Err(e) = code.user_may_git(&user, req.uri()) {
+                    return e.into_response();
+                }
+                person = code.session_caller(&user).ok().and_then(|c| code.credit(&c));
             }
             let name = format!("token:{}", g.name);
             req.extensions_mut().insert(code_git::Vouched(name));
         }
-        next.run(req).await
+        crate::profile::GIT_PERSON.scope(person, next.run(req)).await
     }));
     let mut all = api.merge(git);
     // In a cluster every repo-scoped request runs on the repo's owner (crate::cluster).
@@ -310,15 +322,23 @@ async fn create_owner(State(code): S, caller: Caller, Body(b): Body) -> Result<(
     Ok((StatusCode::CREATED, Json(o)))
 }
 
+/// How many days of landings an owner's page gets (`merges_yearly`).
+const YEAR_DAYS: i64 = 365;
+
 async fn get_owner(State(code): S, caller: Caller, Path(owner): Path<String>) -> Result<Json<Value>> {
     let o = code.owner_or_404(&owner)?;
-    let mut repos = Vec::new();
-    for r in code.db.repos(Some(&o.id))? {
-        if Code::can_read(&caller, &r) {
-            repos.push(code.repo_view(&r).await?);
+    // A year of landings, a count a day, across the repos this caller reads: never a private
+    // repo's activity to someone who can't see it.
+    let mut yearly = vec![0u64; YEAR_DAYS as usize];
+    let rows: Vec<RepoRow> = code.db.repos(Some(&o.id))?.into_iter().filter(|r| Code::can_read(&caller, r)).collect();
+    for r in &rows {
+        for (day, (_, n)) in yearly.iter_mut().zip(code.store.land_daily(&r.id, YEAR_DAYS)?) {
+            *day += n;
         }
     }
+    let repos = code.repo_views(&caller, &rows).await?;
     let mut v = serde_json::to_value(&o).map_err(|e| Error::Internal(e.into()))?;
+    v["merges_yearly"] = json!(yearly);
     v["repos_count"] = json!(repos.len());
     v["repos"] = serde_json::to_value(repos).map_err(|e| Error::Internal(e.into()))?;
     Ok(Json(v))
@@ -385,6 +405,7 @@ async fn host_webhook(State(code): S, Path(repo): Path<String>, headers: axum::h
 #[derive(Deserialize)]
 struct OwnerQuery {
     owner: Option<String>,
+    topic: Option<String>,
 }
 
 async fn list_repos(State(code): S, caller: Caller, Q(q): Q<OwnerQuery>) -> Result<Json<Vec<Repo>>> {
@@ -392,23 +413,26 @@ async fn list_repos(State(code): S, caller: Caller, Q(q): Q<OwnerQuery>) -> Resu
         Some(o) => Some(code.owner_or_404(o)?.id),
         None => None,
     };
-    let mut out = Vec::new();
-    for r in code.db.repos(owner_id.as_deref())? {
-        if Code::can_read(&caller, &r) {
-            out.push(code.repo_view(&r).await?);
-        }
-    }
-    Ok(Json(out))
+    let rows: Vec<RepoRow> = match q.topic.as_deref().filter(|t| !t.is_empty()) {
+        None => code.db.repos(owner_id.as_deref())?,
+        // Nothing is filed under a word that isn't a topic.
+        Some(t) => match crate::stars::topic(t) {
+            Some(t) => code.db.repos_about(owner_id.as_deref(), Some(&t))?,
+            None => Vec::new(),
+        },
+    };
+    let rows: Vec<RepoRow> = rows.into_iter().filter(|r| Code::can_read(&caller, r)).collect();
+    Ok(Json(code.repo_views(&caller, &rows).await?))
 }
 
 async fn create_repo(State(code): S, caller: Caller, Body(b): Body) -> Result<(StatusCode, Json<Repo>)> {
     let r = code.create_repo(&caller, &b).await?;
-    Ok((StatusCode::CREATED, Json(code.repo_view(&r).await?)))
+    Ok((StatusCode::CREATED, Json(code.repo_view(&caller, &r).await?)))
 }
 
 async fn get_repo(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>) -> Result<Json<Repo>> {
     let r = code.readable(&caller, &owner, &repo)?;
-    Ok(Json(code.repo_view(&r).await?))
+    Ok(Json(code.repo_view(&caller, &r).await?))
 }
 
 /// `{owner}`: move the repo to another owner the caller manages (an org, docs/orgs.md).
@@ -416,19 +440,19 @@ async fn transfer_repo(State(code): S, caller: Caller, Path((owner, repo)): Path
     // The caller is checked before the body, so a denial says nothing about the body.
     let to = b.get("owner").and_then(Value::as_str).unwrap_or_default();
     let r = code.transfer_repo(&caller, &owner, &repo, to)?;
-    Ok(Json(code.repo_view(&r).await?))
+    Ok(Json(code.repo_view(&caller, &r).await?))
 }
 
 async fn update_repo(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>, Body(b): Body) -> Result<Json<Repo>> {
     let r = code.update_repo(&caller, &owner, &repo, &b).await?;
-    Ok(Json(code.repo_view(&r).await?))
+    Ok(Json(code.repo_view(&caller, &r).await?))
 }
 
 /// Connect a repo to its host again: another of the owner's connections (a rotated token, another
 /// account), or a plain remote's new login.
 async fn reconnect_repo(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>, Body(b): Body) -> Result<Json<Repo>> {
     let r = code.reconnect_repo(&caller, &owner, &repo, &b).await?;
-    Ok(Json(code.repo_view(&r).await?))
+    Ok(Json(code.repo_view(&caller, &r).await?))
 }
 
 async fn delete_repo(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>) -> Result<StatusCode> {
@@ -821,7 +845,9 @@ async fn create_change(
     Body(b): Body,
 ) -> Result<(StatusCode, Json<Change>)> {
     let r = code.writable(&caller, &owner, &repo)?;
-    Ok((StatusCode::CREATED, Json(code.create_change(&r, &caller, &b, None).await?)))
+    let c = code.create_change(&r, &caller, &b, None).await?;
+    code.contributed(&caller, &r.id, crate::profile::Contribution::Change, 1);
+    Ok((StatusCode::CREATED, Json(c)))
 }
 
 async fn change_by_number(

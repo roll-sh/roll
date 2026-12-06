@@ -5,6 +5,7 @@ import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type Poin
 import { Link } from "@/components/link";
 import { api } from "@/lib/roll-api";
 import { GROUPS, PRODUCTS, productHref } from "@/lib/marketing";
+import { ACTION_GO, ACTION_QUIET } from "../header-actions";
 import { useMarkState } from "../mark-state";
 import { InstallCommand } from "./install";
 import { EYEBROW, WRAP } from "./layout";
@@ -203,16 +204,12 @@ export function MarketingHeader() {
             ))}
           </nav>
 
-          <div className="ml-auto flex items-center gap-1.5" onPointerEnter={leave}>
-            <Link href="/signin" data-nav-item className={`${NAV_ITEM} hidden text-muted hover:text-fg lg:flex`}>
+          <div className="ml-auto flex items-center gap-2" onPointerEnter={leave}>
+            <Link href="/signin" data-nav-item className={`${ACTION_QUIET} max-lg:hidden`}>
               Sign in
             </Link>
-            <Link
-              href="/app"
-              data-nav-item
-              className={`flex h-9 items-center rounded-lg bg-fg px-3.5 text-[14px] font-medium text-bg transition duration-150 hover:opacity-85 active:scale-[0.98] ${FOCUS} ring-offset-2 ring-offset-bg`}
-            >
-              Start rolling
+            <Link href="/app" data-nav-item className={ACTION_GO}>
+              Get started
             </Link>
             <button
               type="button"

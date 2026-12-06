@@ -249,7 +249,7 @@ export function MobileSheet({ open, id, onNavigate }: { open: boolean; id: strin
           Sign in
         </Link>
         <Link href="/app" className={`rounded-lg bg-fg py-2.5 text-center text-[14px] font-medium text-bg ${FOCUS}`}>
-          Start rolling
+          Get started
         </Link>
       </div>
     </div>

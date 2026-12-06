@@ -220,6 +220,8 @@ code-forge = { path = "crates/code-forge" }
 code-github = { path = "crates/code-github" }
 code-chat = { path = "crates/code-chat" }
 code-control = { path = "crates/code-control" }
+packages-control = { path = "crates/packages-control" }
+oci-proto = { path = "crates/oci-proto" }
 code-preview = { path = "crates/code-preview" }
 # Isolated work: checks, previews and sandboxes as their own Fargate tasks (docs/cloud/README.md).
 roll-fetch = { path = "crates/roll-fetch" }

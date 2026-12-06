@@ -630,7 +630,7 @@ fn every_tool() -> Vec<Value> {
             "list_repos",
             "List repositories",
             "The repositories this caller can read, as `owner/repo` (`full_name`) with each one's default branch and description: where to start before naming a repo.",
-            json!({ "owner": s("Only this owner's repositories") }),
+            json!({ "owner": s("Only this owner's repositories"), "topic": s("Only repositories filed under this topic") }),
             &[],
             true,
         ),
@@ -1467,7 +1467,7 @@ async fn run(c: &Call<'_>, name: &str, args: &Value) -> std::result::Result<Outc
             let path = str_arg(args, "path").map(path_segs).unwrap_or_default();
             pass(c.get(&format!("{base}/tree/{}/{path}", seg(&rev))).await)
         }
-        "list_repos" => pass(c.get(&format!("/v1/code/repos{}", query(&[("owner", opt(args, "owner"))]))).await),
+        "list_repos" => pass(c.get(&format!("/v1/code/repos{}", query(&[("owner", opt(args, "owner")), ("topic", opt(args, "topic"))]))).await),
         "search" => {
             let q = str_arg(args, "query").ok_or_else(|| fail("query is required"))?;
             pass(c.get(&format!("/v1/code/search{}", query(&[("q", Some(q.to_string())), ("kinds", opt(args, "kinds"))]))).await)

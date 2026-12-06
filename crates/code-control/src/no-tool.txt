@@ -94,6 +94,16 @@ GET /v1/code/owners/{owner}                                                     
 PATCH /v1/code/owners/{owner}                                                   an admin's: an owner's settings
 GET /v1/code/owners/{owner}/billing                                             a person's: an owner's billing
 PUT /v1/code/owners/{owner}/billing                                             a person's: an owner's billing
+GET /v1/code/owners/{owner}/profile                                             a person's page: followers, pins and a contribution calendar are for people to look at
+PUT /v1/code/owners/{owner}/follow                                              a person's call: who a person follows is theirs
+DELETE /v1/code/owners/{owner}/follow                                           a person's call: who a person follows is theirs
+GET /v1/code/owners/{owner}/followers                                           a person's page: who follows an owner is for people to look at
+GET /v1/code/owners/{owner}/following                                           a person's page: who an owner follows is for people to look at
+PUT /v1/code/owners/{owner}/pins                                                a person's: an owner's page is its managers' to arrange
+GET /v1/code/owners/{owner}/starred                                             a person's page: what a person starred is for people to look at
+PUT /v1/code/repos/{owner}/{repo}/star                                          a person's call: a star is a person's own mark
+DELETE /v1/code/repos/{owner}/{repo}/star                                       a person's call: a star is a person's own mark
+GET /v1/code/repos/{owner}/{repo}/stargazers                                    a person's page: who starred a repo is for people to look at
 GET /v1/code/owners/{owner}/review-apps                                         an admin's: review apps hold an rla_ token
 POST /v1/code/owners/{owner}/review-apps                                        a credential: a new review app's token is answered once
 DELETE /v1/code/owners/{owner}/review-provider                                  an admin's: the owner's own model key

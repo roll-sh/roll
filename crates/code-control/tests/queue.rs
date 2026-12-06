@@ -222,10 +222,17 @@ async fn file(a: &App, path: &str) -> Option<String> {
 async fn batches_land_together_in_fifo_order() {
     let runner = Arc::new(QueueRunner::default());
     let a = queue_app("", runner.clone()).await;
+    // The last change is queued by a person: its landing is theirs (the rest are the admin's).
+    let ada = a.code.create_user_owner("ada", "Ada").unwrap().unwrap();
+    let ada = Caller::Owner { id: ada, name: "ada".into(), token: code_control::SESSION_TOKEN_NAME.into(), orgs: Default::default() };
+    let repo = a.code.find_repo("acme", "api").unwrap();
     let mut ids = Vec::new();
     for i in 0..5 {
         let c = change(&a, &format!("change {i}"), json!({ format!("f/{i}"): { "content": format!("{i}\n") } })).await;
-        let v = enqueue(&a, &c, "normal").await;
+        let v = match i {
+            4 => a.code.enqueue(&repo, &a.code.change_or_404(&id(&c)).unwrap(), code_control::model::Lane::Normal, &ada).await.unwrap(),
+            _ => enqueue(&a, &c, "normal").await,
+        };
         assert_eq!(v["position"], i + 1);
         assert_eq!(v["change"]["state"], "queued");
         assert!(v["queue_id"].as_str().unwrap().starts_with("qe_"));
@@ -251,6 +258,7 @@ async fn batches_land_together_in_fifo_order() {
         assert_eq!(c["queue"]["state"], "landed");
         assert_eq!(file(&a, &format!("f/{i}")).await.as_deref(), Some(format!("{i}\n").as_str()));
     }
+    assert_eq!(a.ok("GET", "/v1/code/owners/ada/profile", None).await["totals"], json!({ "landings": 1, "agent_landings": 0, "changes": 0, "reviews": 0 }), "a queued change's landing counts for whoever queued it");
     let q = queue(&a).await;
     assert_eq!(q["stats"]["landed_1h"], 5);
     assert_eq!(q["recent"].as_array().unwrap().len(), 5);

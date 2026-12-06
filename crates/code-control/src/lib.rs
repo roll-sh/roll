@@ -14,6 +14,7 @@ pub mod db;
 mod documents;
 pub mod ext;
 pub mod pricing;
+pub mod profile;
 pub mod git;
 pub mod kept;
 pub mod leaks;
@@ -31,13 +32,14 @@ mod render;
 mod revert;
 pub mod review;
 mod service;
+pub mod stars;
 pub mod settings;
 pub mod streams;
 pub mod trackers;
 pub mod webhooks;
 
 pub use ext::{About, Asker, Cause, CredentialValue, FoundLeak, GrantReach, PreviewBackend, PushScan, Ran, Refused, Reread, Revealed, RunOutcome, Runner, SecretEnv, SecretsAsker, Stage, StoreCredential, StoreTarget, StoredCredential, Timings, Tree};
-pub use orgs::{OrgAccess, OrgReach, Orgs, RepoPermission};
+pub use orgs::{OrgAccess, OrgPeople, OrgPerson, OrgReach, Orgs, PublicOrg, RepoPermission};
 pub use service::{FileWrite, LandOutcome, WriteFiles};
 
 use axum::Json;

@@ -6,14 +6,18 @@
 
 import { languageShares, type Owner, type Repo } from "./code-api";
 
-export type OwnerTab = "overview" | "repositories" | "projects" | "people" | "settings";
+export type OwnerTab = "overview" | "repositories" | "packages" | "stars" | "projects" | "people" | "settings";
 
 /**
- * The tabs this viewer sees: everyone reads Overview and Repositories; the owner's members see its
- * projects and an org's People (the API shows members to members only), its managers the settings.
+ * The tabs this viewer sees: everyone reads Overview and Repositories, and a person's Stars; the
+ * owner's members see its projects and an org's People (the API shows members to members only),
+ * its managers the settings. Packages is there for everyone where this roll runs the registry
+ * (`packages`: `GET /v1/packages/owners/<owner>` answered).
  */
-export function ownerTabs(owner: Pick<Owner, "kind">, viewer: { member: boolean; manager: boolean }): OwnerTab[] {
+export function ownerTabs(owner: Pick<Owner, "kind">, viewer: { member: boolean; manager: boolean }, packages = false): OwnerTab[] {
   const tabs: OwnerTab[] = ["overview", "repositories"];
+  if (packages) tabs.push("packages");
+  if (owner.kind === "user") tabs.push("stars");
   if (viewer.member) tabs.push("projects");
   if (owner.kind === "org" && viewer.member) tabs.push("people");
   if (viewer.manager) tabs.push("settings");
@@ -26,7 +30,7 @@ export function pickTab(asked: string | undefined, tabs: OwnerTab[]): OwnerTab {
 }
 
 export type RepoType = "all" | "public" | "private" | "mirrors";
-export type RepoSort = "updated" | "name" | "merges";
+export type RepoSort = "updated" | "name" | "stars" | "merges";
 
 export interface RepoFilter {
   q: string;
@@ -36,7 +40,7 @@ export interface RepoFilter {
 }
 
 const TYPES: RepoType[] = ["all", "public", "private", "mirrors"];
-const SORTS: RepoSort[] = ["updated", "name", "merges"];
+const SORTS: RepoSort[] = ["updated", "name", "stars", "merges"];
 
 export function readFilter(search: Record<string, string | undefined>): RepoFilter {
   return {
@@ -70,18 +74,19 @@ export function repoLanguages(repos: Repo[]): string[] {
   return [...n].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([l]) => l);
 }
 
-/** The Repositories tab: what matches the search (name or description), language and type, in order. */
+/** The Repositories tab: what matches the search (name, description or a topic), language and type, in order. */
 export function filterRepos(repos: Repo[], f: RepoFilter): Repo[] {
   const q = f.q.toLowerCase();
   const shown = repos.filter(
     (r) =>
-      (!q || r.name.toLowerCase().includes(q) || (r.description ?? "").toLowerCase().includes(q)) &&
+      (!q || r.name.toLowerCase().includes(q) || (r.description ?? "").toLowerCase().includes(q) || (r.topics ?? []).includes(q)) &&
       (!f.language || mainLanguage(r) === f.language) &&
       (f.type === "all" || (f.type === "mirrors" ? r.remote !== null : r.visibility === f.type)),
   );
   const by: Record<RepoSort, (a: Repo, b: Repo) => number> = {
     updated: (a, b) => b.updated_at - a.updated_at,
     name: (a, b) => a.name.localeCompare(b.name, "en", { numeric: true }),
+    stars: (a, b) => (b.stars_count ?? 0) - (a.stars_count ?? 0) || b.updated_at - a.updated_at,
     merges: (a, b) => b.stats.merges_today - a.stats.merges_today || b.stats.changesets - a.stats.changesets,
   };
   return shown.sort((a, b) => by[f.sort](a, b) || a.name.localeCompare(b.name));
@@ -101,12 +106,5 @@ export function mergesDaily(repos: Repo[]): number[] {
     // Series end on today: align them at the end.
     d.forEach((v, i) => (out[len - d.length + i] += v));
   }
-  return out;
-}
-
-/** Bytes per language across every repo. */
-export function ownerLanguages(repos: Repo[]): Record<string, number> {
-  const out: Record<string, number> = {};
-  for (const r of repos) for (const [l, b] of Object.entries(r.languages)) out[l] = (out[l] ?? 0) + b;
   return out;
 }

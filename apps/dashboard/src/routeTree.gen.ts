@@ -11,6 +11,7 @@
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
 import { Route as BrandRouteImport } from './routes/brand'
+import { Route as FeedRouteImport } from './routes/feed'
 import { Route as SigninRouteImport } from './routes/signin'
 import { Route as OwnerIndexRouteImport } from './routes/$owner/index'
 import { Route as OwnerRepoRouteRouteImport } from './routes/$owner/$repo/route'
@@ -30,6 +31,8 @@ import { Route as ProductsIndexRouteImport } from './routes/products/index'
 import { Route as ProductsProductRouteImport } from './routes/products/$product'
 import { Route as RequestTokenRouteImport } from './routes/request/$token'
 import { Route as ShareIdRouteImport } from './routes/share/$id'
+import { Route as V2IndexRouteImport } from './routes/v2/index'
+import { Route as V2SplatRouteImport } from './routes/v2/$'
 import { Route as OwnerRepoIndexRouteImport } from './routes/$owner/$repo/index'
 import { Route as OwnerRepoGitReceivePackRouteImport } from './routes/$owner/$repo/git-receive-pack'
 import { Route as OwnerRepoGitUploadPackRouteImport } from './routes/$owner/$repo/git-upload-pack'
@@ -70,6 +73,7 @@ import { Route as AppSearchIdRouteImport } from './routes/app/search/$id'
 import { Route as AppSettingsBillingRouteImport } from './routes/app/settings/billing'
 import { Route as AppStorageIndexRouteImport } from './routes/app/storage/index'
 import { Route as AppStorageBucketRouteImport } from './routes/app/storage/$bucket'
+import { Route as PackagesOwnerSplatRouteImport } from './routes/packages/$owner/$'
 import { Route as OwnerRepoChangesIndexRouteImport } from './routes/$owner/$repo/changes/index'
 import { Route as OwnerRepoChangesNumberRouteImport } from './routes/$owner/$repo/changes/$number'
 import { Route as OwnerRepoChangesetIdRouteImport } from './routes/$owner/$repo/changeset/$id'
@@ -101,6 +105,11 @@ const IndexRoute = IndexRouteImport.update({
 const BrandRoute = BrandRouteImport.update({
   id: '/brand',
   path: '/brand',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const FeedRoute = FeedRouteImport.update({
+  id: '/feed',
+  path: '/feed',
   getParentRoute: () => rootRouteImport,
 } as any)
 const SigninRoute = SigninRouteImport.update({
@@ -196,6 +205,16 @@ const RequestTokenRoute = RequestTokenRouteImport.update({
 const ShareIdRoute = ShareIdRouteImport.update({
   id: '/share/$id',
   path: '/share/$id',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const V2IndexRoute = V2IndexRouteImport.update({
+  id: '/v2/',
+  path: '/v2/',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const V2SplatRoute = V2SplatRouteImport.update({
+  id: '/v2/$',
+  path: '/v2/$',
   getParentRoute: () => rootRouteImport,
 } as any)
 const OwnerRepoIndexRoute = OwnerRepoIndexRouteImport.update({
@@ -398,6 +417,11 @@ const AppStorageBucketRoute = AppStorageBucketRouteImport.update({
   path: '/app/storage/$bucket',
   getParentRoute: () => rootRouteImport,
 } as any)
+const PackagesOwnerSplatRoute = PackagesOwnerSplatRouteImport.update({
+  id: '/packages/$owner/$',
+  path: '/packages/$owner/$',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const OwnerRepoChangesIndexRoute = OwnerRepoChangesIndexRouteImport.update({
   id: '/changes/',
   path: '/changes/',
@@ -517,6 +541,7 @@ const AppQueuesQueuesVhostNameRoute =
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
   '/brand': typeof BrandRoute
+  '/feed': typeof FeedRoute
   '/signin': typeof SigninRoute
   '/$owner/$repo': typeof OwnerRepoRouteRouteWithChildren
   '/app/account': typeof AppAccountRoute
@@ -533,9 +558,11 @@ export interface FileRoutesByFullPath {
   '/products/$product': typeof ProductsProductRoute
   '/request/$token': typeof RequestTokenRoute
   '/share/$id': typeof ShareIdRoute
+  '/v2/$': typeof V2SplatRoute
   '/$owner/': typeof OwnerIndexRoute
   '/app/': typeof AppIndexRoute
   '/products/': typeof ProductsIndexRoute
+  '/v2/': typeof V2IndexRoute
   '/$owner/$repo/git-receive-pack': typeof OwnerRepoGitReceivePackRoute
   '/$owner/$repo/git-upload-pack': typeof OwnerRepoGitUploadPackRoute
   '/$owner/$repo/queue': typeof OwnerRepoQueueRoute
@@ -566,6 +593,7 @@ export interface FileRoutesByFullPath {
   '/app/search/$id': typeof AppSearchIdRoute
   '/app/settings/billing': typeof AppSettingsBillingRoute
   '/app/storage/$bucket': typeof AppStorageBucketRoute
+  '/packages/$owner/$': typeof PackagesOwnerSplatRoute
   '/$owner/$repo/': typeof OwnerRepoIndexRoute
   '/app/access/': typeof AppAccessIndexRoute
   '/app/agents/': typeof AppAgentsIndexRoute
@@ -602,6 +630,7 @@ export interface FileRoutesByFullPath {
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
   '/brand': typeof BrandRoute
+  '/feed': typeof FeedRoute
   '/signin': typeof SigninRoute
   '/app/account': typeof AppAccountRoute
   '/app/chat-link': typeof AppChatLinkRoute
@@ -617,9 +646,11 @@ export interface FileRoutesByTo {
   '/products/$product': typeof ProductsProductRoute
   '/request/$token': typeof RequestTokenRoute
   '/share/$id': typeof ShareIdRoute
+  '/v2/$': typeof V2SplatRoute
   '/$owner': typeof OwnerIndexRoute
   '/app': typeof AppIndexRoute
   '/products': typeof ProductsIndexRoute
+  '/v2': typeof V2IndexRoute
   '/$owner/$repo/git-receive-pack': typeof OwnerRepoGitReceivePackRoute
   '/$owner/$repo/git-upload-pack': typeof OwnerRepoGitUploadPackRoute
   '/$owner/$repo/queue': typeof OwnerRepoQueueRoute
@@ -650,6 +681,7 @@ export interface FileRoutesByTo {
   '/app/search/$id': typeof AppSearchIdRoute
   '/app/settings/billing': typeof AppSettingsBillingRoute
   '/app/storage/$bucket': typeof AppStorageBucketRoute
+  '/packages/$owner/$': typeof PackagesOwnerSplatRoute
   '/$owner/$repo': typeof OwnerRepoIndexRoute
   '/app/access': typeof AppAccessIndexRoute
   '/app/agents': typeof AppAgentsIndexRoute
@@ -687,6 +719,7 @@ export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
   '/brand': typeof BrandRoute
+  '/feed': typeof FeedRoute
   '/signin': typeof SigninRoute
   '/$owner/$repo': typeof OwnerRepoRouteRouteWithChildren
   '/app/account': typeof AppAccountRoute
@@ -703,9 +736,11 @@ export interface FileRoutesById {
   '/products/$product': typeof ProductsProductRoute
   '/request/$token': typeof RequestTokenRoute
   '/share/$id': typeof ShareIdRoute
+  '/v2/$': typeof V2SplatRoute
   '/$owner/': typeof OwnerIndexRoute
   '/app/': typeof AppIndexRoute
   '/products/': typeof ProductsIndexRoute
+  '/v2/': typeof V2IndexRoute
   '/$owner/$repo/git-receive-pack': typeof OwnerRepoGitReceivePackRoute
   '/$owner/$repo/git-upload-pack': typeof OwnerRepoGitUploadPackRoute
   '/$owner/$repo/queue': typeof OwnerRepoQueueRoute
@@ -736,6 +771,7 @@ export interface FileRoutesById {
   '/app/search/$id': typeof AppSearchIdRoute
   '/app/settings/billing': typeof AppSettingsBillingRoute
   '/app/storage/$bucket': typeof AppStorageBucketRoute
+  '/packages/$owner/$': typeof PackagesOwnerSplatRoute
   '/$owner/$repo/': typeof OwnerRepoIndexRoute
   '/app/access/': typeof AppAccessIndexRoute
   '/app/agents/': typeof AppAgentsIndexRoute
@@ -774,6 +810,7 @@ export interface FileRouteTypes {
   fullPaths:
     | '/'
     | '/brand'
+    | '/feed'
     | '/signin'
     | '/$owner/$repo'
     | '/app/account'
@@ -790,9 +827,11 @@ export interface FileRouteTypes {
     | '/products/$product'
     | '/request/$token'
     | '/share/$id'
+    | '/v2/$'
     | '/$owner/'
     | '/app/'
     | '/products/'
+    | '/v2/'
     | '/$owner/$repo/git-receive-pack'
     | '/$owner/$repo/git-upload-pack'
     | '/$owner/$repo/queue'
@@ -823,6 +862,7 @@ export interface FileRouteTypes {
     | '/app/search/$id'
     | '/app/settings/billing'
     | '/app/storage/$bucket'
+    | '/packages/$owner/$'
     | '/$owner/$repo/'
     | '/app/access/'
     | '/app/agents/'
@@ -859,6 +899,7 @@ export interface FileRouteTypes {
   to:
     | '/'
     | '/brand'
+    | '/feed'
     | '/signin'
     | '/app/account'
     | '/app/chat-link'
@@ -874,9 +915,11 @@ export interface FileRouteTypes {
     | '/products/$product'
     | '/request/$token'
     | '/share/$id'
+    | '/v2/$'
     | '/$owner'
     | '/app'
     | '/products'
+    | '/v2'
     | '/$owner/$repo/git-receive-pack'
     | '/$owner/$repo/git-upload-pack'
     | '/$owner/$repo/queue'
@@ -907,6 +950,7 @@ export interface FileRouteTypes {
     | '/app/search/$id'
     | '/app/settings/billing'
     | '/app/storage/$bucket'
+    | '/packages/$owner/$'
     | '/$owner/$repo'
     | '/app/access'
     | '/app/agents'
@@ -943,6 +987,7 @@ export interface FileRouteTypes {
     | '__root__'
     | '/'
     | '/brand'
+    | '/feed'
     | '/signin'
     | '/$owner/$repo'
     | '/app/account'
@@ -959,9 +1004,11 @@ export interface FileRouteTypes {
     | '/products/$product'
     | '/request/$token'
     | '/share/$id'
+    | '/v2/$'
     | '/$owner/'
     | '/app/'
     | '/products/'
+    | '/v2/'
     | '/$owner/$repo/git-receive-pack'
     | '/$owner/$repo/git-upload-pack'
     | '/$owner/$repo/queue'
@@ -992,6 +1039,7 @@ export interface FileRouteTypes {
     | '/app/search/$id'
     | '/app/settings/billing'
     | '/app/storage/$bucket'
+    | '/packages/$owner/$'
     | '/$owner/$repo/'
     | '/app/access/'
     | '/app/agents/'
@@ -1029,6 +1077,7 @@ export interface FileRouteTypes {
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
   BrandRoute: typeof BrandRoute
+  FeedRoute: typeof FeedRoute
   SigninRoute: typeof SigninRoute
   OwnerRepoRouteRoute: typeof OwnerRepoRouteRouteWithChildren
   AppAccountRoute: typeof AppAccountRoute
@@ -1045,9 +1094,11 @@ export interface RootRouteChildren {
   ProductsProductRoute: typeof ProductsProductRoute
   RequestTokenRoute: typeof RequestTokenRoute
   ShareIdRoute: typeof ShareIdRoute
+  V2SplatRoute: typeof V2SplatRoute
   OwnerIndexRoute: typeof OwnerIndexRoute
   AppIndexRoute: typeof AppIndexRoute
   ProductsIndexRoute: typeof ProductsIndexRoute
+  V2IndexRoute: typeof V2IndexRoute
   AppAccessApprovalsRoute: typeof AppAccessApprovalsRoute
   AppAccessAuditRoute: typeof AppAccessAuditRoute
   AppAccessNewRoute: typeof AppAccessNewRoute
@@ -1072,6 +1123,7 @@ export interface RootRouteChildren {
   AppSearchIdRoute: typeof AppSearchIdRoute
   AppSettingsBillingRoute: typeof AppSettingsBillingRoute
   AppStorageBucketRoute: typeof AppStorageBucketRoute
+  PackagesOwnerSplatRoute: typeof PackagesOwnerSplatRoute
   AppAccessIndexRoute: typeof AppAccessIndexRoute
   AppAgentsIndexRoute: typeof AppAgentsIndexRoute
   AppAppsIndexRoute: typeof AppAppsIndexRoute
@@ -1108,6 +1160,13 @@ declare module '@tanstack/react-router' {
       path: '/brand'
       fullPath: '/brand'
       preLoaderRoute: typeof BrandRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/feed': {
+      id: '/feed'
+      path: '/feed'
+      fullPath: '/feed'
+      preLoaderRoute: typeof FeedRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/signin': {
@@ -1241,6 +1300,20 @@ declare module '@tanstack/react-router' {
       path: '/share/$id'
       fullPath: '/share/$id'
       preLoaderRoute: typeof ShareIdRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/v2/': {
+      id: '/v2/'
+      path: '/v2'
+      fullPath: '/v2/'
+      preLoaderRoute: typeof V2IndexRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/v2/$': {
+      id: '/v2/$'
+      path: '/v2/$'
+      fullPath: '/v2/$'
+      preLoaderRoute: typeof V2SplatRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/$owner/$repo/': {
@@ -1523,6 +1596,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AppStorageBucketRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/packages/$owner/$': {
+      id: '/packages/$owner/$'
+      path: '/packages/$owner/$'
+      fullPath: '/packages/$owner/$'
+      preLoaderRoute: typeof PackagesOwnerSplatRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/$owner/$repo/changes/': {
       id: '/$owner/$repo/changes/'
       path: '/changes'
@@ -1739,6 +1819,7 @@ const AppProjectsIdRouteWithChildren = AppProjectsIdRoute._addFileChildren(
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
   BrandRoute: BrandRoute,
+  FeedRoute: FeedRoute,
   SigninRoute: SigninRoute,
   OwnerRepoRouteRoute: OwnerRepoRouteRouteWithChildren,
   AppAccountRoute: AppAccountRoute,
@@ -1755,9 +1836,11 @@ const rootRouteChildren: RootRouteChildren = {
   ProductsProductRoute: ProductsProductRoute,
   RequestTokenRoute: RequestTokenRoute,
   ShareIdRoute: ShareIdRoute,
+  V2SplatRoute: V2SplatRoute,
   OwnerIndexRoute: OwnerIndexRoute,
   AppIndexRoute: AppIndexRoute,
   ProductsIndexRoute: ProductsIndexRoute,
+  V2IndexRoute: V2IndexRoute,
   AppAccessApprovalsRoute: AppAccessApprovalsRoute,
   AppAccessAuditRoute: AppAccessAuditRoute,
   AppAccessNewRoute: AppAccessNewRoute,
@@ -1782,6 +1865,7 @@ const rootRouteChildren: RootRouteChildren = {
   AppSearchIdRoute: AppSearchIdRoute,
   AppSettingsBillingRoute: AppSettingsBillingRoute,
   AppStorageBucketRoute: AppStorageBucketRoute,
+  PackagesOwnerSplatRoute: PackagesOwnerSplatRoute,
   AppAccessIndexRoute: AppAccessIndexRoute,
   AppAgentsIndexRoute: AppAgentsIndexRoute,
   AppAppsIndexRoute: AppAppsIndexRoute,

@@ -337,6 +337,8 @@ impl Workspace {
         // A project's elevation policy (docs/members-v1-1.md): moves with it when it's deleted.
         db.add_column("projects", "elevation", "TEXT")?;
         db.add_column("deleted_projects", "elevation", "TEXT")?;
+        // A member's own choice to show an org on their public profile (docs/orgs.md).
+        db.add_column("org_members", "public", "INTEGER NOT NULL DEFAULT 0")?;
         db.migrate("workspace-owners-copy", |c| {
             if !c.has_column("projects_v1", "id")? {
                 return Ok(());

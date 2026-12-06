@@ -24,6 +24,8 @@ pub fn open(args: &crate::Args, home: &Path) -> anyhow::Result<Arc<roll_workspac
 pub struct OrgOwners {
     pub code: Option<Arc<code_control::Code>>,
     pub accounts: Arc<roll_accounts::Accounts>,
+    /// roll packages, once it's open: an org whose owner holds packages isn't deleted.
+    pub packages: crate::access::PackagesSlot,
 }
 
 fn refusal(e: code_control::Error) -> roll_workspace::Refusal {
@@ -61,7 +63,15 @@ impl roll_workspace::OrgOwners for OrgOwners {
         self.code.as_ref().map_or(Ok(()), |c| c.rename_owner(code_owner, name).map_err(refusal))
     }
 
+    /// Asked before an org is deleted: its owner's packages (the trash's too) hold it back as its
+    /// repos do, with their own answer.
     fn repos(&self, code_owner: &str) -> Result<u64, roll_workspace::Refusal> {
+        if let Some(p) = self.packages.0.get() {
+            let n = p.count_of_owner(code_owner).map_err(|e| roll_workspace::Refusal { status: 503, code: "unavailable".into(), message: format!("reading packages: {e}") })?;
+            if n > 0 {
+                return Err(roll_workspace::Refusal { status: 409, code: "not_empty".into(), message: format!("the org still has {n} package{}: delete {} first (a deleted package leaves the trash after 7 days)", if n == 1 { "" } else { "s" }, if n == 1 { "it" } else { "them" }) });
+            }
+        }
         self.code.as_ref().map_or(Ok(0), |c| c.owner_repo_count(code_owner).map_err(refusal))
     }
 
@@ -73,11 +83,14 @@ impl roll_workspace::OrgOwners for OrgOwners {
 /// What a signed-in person reaches of their orgs' roll code owners, for roll code on every request
 /// (docs/orgs.md): an org's owners and admins manage its owner and are admins of its repos; its
 /// members have its base permission.
-pub struct OrgReach(pub Arc<roll_workspace::Workspace>);
+pub struct OrgReach {
+    pub workspace: Arc<roll_workspace::Workspace>,
+    pub accounts: Arc<roll_accounts::Accounts>,
+}
 
 impl code_control::OrgReach for OrgReach {
     fn orgs(&self, user: &str) -> Result<code_control::Orgs, String> {
-        let reach = self.0.org_reach(user).map_err(|e| e.to_string())?;
+        let reach = self.workspace.org_reach(user).map_err(|e| e.to_string())?;
         let map = reach
             .into_iter()
             .map(|r| {
@@ -87,6 +100,27 @@ impl code_control::OrgReach for OrgReach {
             })
             .collect();
         Ok(code_control::Orgs(Arc::new(map)))
+    }
+
+    /// The orgs the person behind a roll code owner shows on their profile: their own choice, per
+    /// membership (`PATCH /v1/orgs/{org}/members/me`).
+    fn public_orgs(&self, code_owner: &str) -> Result<Vec<code_control::PublicOrg>, String> {
+        let Some(user) = self.accounts.user_of_code_owner(code_owner).map_err(|e| e.to_string())? else { return Ok(Vec::new()) };
+        let shown = self.workspace.public_orgs(&user).map_err(|e| e.to_string())?;
+        Ok(shown.into_iter().map(|(code_owner, members)| code_control::PublicOrg { code_owner, members }).collect())
+    }
+
+    /// An org's people for its page: the workspace decides who is named (everyone to a member,
+    /// else only who made their membership public); each is then their roll code owner.
+    fn people(&self, code_owner: &str, all: bool, limit: usize) -> Result<code_control::OrgPeople, String> {
+        let (count, shown) = self.workspace.org_people(code_owner, all, limit).map_err(|e| e.to_string())?;
+        let mut members = Vec::with_capacity(shown.len());
+        for (user, owner) in shown {
+            if let Some(code_owner) = self.accounts.code_owner_id(&user).map_err(|e| e.to_string())? {
+                members.push(code_control::OrgPerson { code_owner, owner });
+            }
+        }
+        Ok(code_control::OrgPeople { count, members })
     }
 }
 

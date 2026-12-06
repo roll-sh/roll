@@ -123,6 +123,7 @@ impl Code {
             url: None,
             created_at: now(),
             repos_count: 0,
+            show_usage: false,
         };
         if !self.db.insert_owner(&o)? {
             return Err(Error::Conflict(format!("{} is taken", o.name)));
@@ -191,7 +192,12 @@ impl Code {
         self.check_manages_owner(caller, &o, "change")?;
         let s = |k: &str| patch.get(k).and_then(Value::as_str).map(|v| v.trim().chars().take(500).collect::<String>());
         let display = s("display_name").filter(|d| !d.is_empty());
-        self.db.update_owner(&o.id, display.as_deref(), s("bio").as_deref(), s("url").as_deref())?;
+        let show_usage = match patch.get("show_usage") {
+            None | Some(Value::Null) => None,
+            Some(Value::Bool(b)) => Some(*b),
+            Some(_) => return Err(Error::Invalid("show_usage must be true or false".into())),
+        };
+        self.db.update_owner(&o.id, display.as_deref(), s("bio").as_deref(), s("url").as_deref(), show_usage)?;
         self.owner_or_404(name)
     }
 
@@ -387,6 +393,7 @@ impl Code {
             id: new_id("repo"),
             owner_id: owner.id.clone(),
             owner: owner.name.clone(),
+            owner_kind: owner.kind,
             name,
             description: s("description").map(|d| d.trim().chars().take(350).collect::<String>()).filter(|d| !d.is_empty()),
             visibility,
@@ -426,6 +433,8 @@ impl Code {
         let mut r = self.writable(caller, owner, name)?;
         self.check_manage(caller, &r)?;
         let s = |k: &str| patch.get(k).and_then(Value::as_str);
+        // Read before anything is written: a bad topic changes nothing.
+        let topics = patch.get("topics").map(crate::stars::topics).transpose()?;
         if let Some(n) = s("name") {
             let n = names::repo(n).map_err(Error::Unprocessable)?;
             if n != r.name {
@@ -462,7 +471,7 @@ impl Code {
         if let Some(b) = s("default_branch") {
             r.default_branch = names::branch(b).map_err(Error::Invalid)?;
         }
-        self.db.update_repo_settings(&r)?;
+        self.db.update_repo(&r, topics.as_deref())?;
         self.repo_by_id(&r.id)
     }
 
@@ -516,7 +525,14 @@ impl Code {
         format!("{}/{}", self.config.web_url.trim_end_matches('/'), r.full_name())
     }
 
-    pub async fn repo_view(&self, r: &RepoRow) -> Result<Repo> {
+    /// `r` as `caller` sees it. A list of repos goes through [`Code::repo_views`], which reads
+    /// their stars and topics once for all of them.
+    pub async fn repo_view(&self, caller: &Caller, r: &RepoRow) -> Result<Repo> {
+        self.repo_with(r, &self.repo_extras(caller, &[r.id.as_str()])?).await
+    }
+
+    pub(crate) async fn repo_with(&self, r: &RepoRow, extras: &crate::stars::Extras) -> Result<Repo> {
+        let (stars_count, viewer_starred, topics) = extras.of(&r.id);
         let head = self.head(r)?;
         let (head_git, generation) = match &head {
             Some(h) => (
@@ -538,6 +554,7 @@ impl Code {
         Ok(Repo {
             id: r.id.clone(),
             owner: r.owner.clone(),
+            owner_kind: r.owner_kind,
             name: r.name.clone(),
             full_name: r.full_name(),
             description: r.description.clone(),
@@ -559,6 +576,9 @@ impl Code {
             languages,
             readme,
             stats,
+            stars_count,
+            viewer_starred,
+            topics,
         })
     }
 
@@ -714,7 +734,7 @@ impl Code {
         let branch = ref_name.map(str::to_string).unwrap_or_else(|| r.default_branch.clone());
         if r.land_policy == LandPolicy::Queue && branch == r.default_branch {
             if !bypass {
-                return self.land_via_queue(r, caller, cs, Lane::Normal, None).await;
+                return self.land_via_queue(r, caller, cs, Lane::Normal, None, None).await;
             }
             self.audit_bypass(r, caller, None, &cs, &branch)?;
         } else if branch == r.default_branch {
@@ -729,7 +749,10 @@ impl Code {
             }
         }
         match self.land(r, Some(&branch), cs, None).await? {
-            LandOutcome::Landed(l) => Ok(landed_json(&l)),
+            LandOutcome::Landed(l) => {
+                self.landed_by(self.credit(caller).as_ref(), r, &l);
+                Ok(landed_json(&l))
+            }
             LandOutcome::Conflict(c) => Err(Error::LandConflict(conflict_json(&c, &branch))),
         }
     }
@@ -1091,6 +1114,7 @@ impl Code {
         self.emit_change(&self.change_or_404(&c.id)?);
         match self.land(r, None, head, Some(&c.id)).await {
             Ok(LandOutcome::Landed(l)) => {
+                self.landed_by(self.credit(caller).as_ref(), r, &l);
                 self.mark_landed(c, &l)?;
                 Ok(landed_json(&l))
             }

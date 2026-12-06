@@ -23,6 +23,94 @@ export interface Owner {
   url: string | null;
   created_at: number;
   repos_count: number;
+  /** On `GET /owners/{owner}`: landings a day for the last 365 days, oldest first, across the repos the caller reads. */
+  merges_yearly?: number[];
+  /** A person's choice: whether their agent and token usage is on their profile for everyone. */
+  show_usage?: boolean;
+}
+
+/** A count in one repo; `repo` is null for the repos this caller can't read, summed. */
+export interface RepoCount {
+  repo: string | null;
+  count: number;
+}
+
+/** An organisation as a profile names it: only one whose membership the person made public. */
+export interface ProfileOrg {
+  name: string;
+  display_name: string;
+  bio: string | null;
+  repos_count: number;
+  members_count: number;
+}
+
+/** One kind of contribution a day, oldest first, from `start` (a unix day, UTC). */
+export interface ProfileContributions {
+  start: number;
+  landings: number[];
+  agent_landings: number[];
+  changes: number[];
+  reviews: number[];
+}
+
+export interface ProfileTotals {
+  landings: number;
+  agent_landings: number;
+  changes: number;
+  reviews: number;
+}
+
+/** A month (`2026-12`) of contributions by repo. Landings include the ones an agent wrote. */
+export interface ProfileMonth {
+  month: string;
+  landings: RepoCount[];
+  changes: RepoCount[];
+  reviews: RepoCount[];
+}
+
+/** One day by repo (`?day=`); here landings leave out the ones an agent wrote. */
+export interface ProfileDay {
+  day: number;
+  landings: RepoCount[];
+  agent_landings: RepoCount[];
+  changes: RepoCount[];
+  reviews: RepoCount[];
+}
+
+export interface ProfileUsageDay {
+  runs: number;
+  input_tokens: number;
+  output_tokens: number;
+  cached_tokens: number;
+}
+
+/** Agent and token usage, the last 30 days oldest first. `public` false: only its owner is reading it. */
+export interface ProfileUsage {
+  public: boolean;
+  days: ProfileUsageDay[];
+  models: { model: string; tokens: number }[];
+}
+
+/** A person's public profile (`GET /owners/{owner}/profile`): the last 365 days, or one calendar year. */
+export interface OwnerProfile {
+  followers: number;
+  following: number;
+  viewer_follows: boolean;
+  orgs: ProfileOrg[];
+  pins: Repo[];
+  /** A person's: the repos of others they contributed to that the caller reads, the most first (what they can pin besides their own). */
+  contributed?: Repo[];
+  contributions: ProfileContributions;
+  /** The years with a contribution, newest first. */
+  years: number[];
+  totals: ProfileTotals;
+  activity: ProfileMonth[];
+  usage: ProfileUsage | null;
+  /** How many repos they starred (that this caller can read). */
+  stars?: number;
+  /** An organisation's people: how many, and the ones this caller may see (who show their membership). */
+  people?: { count: number; items: Owner[] };
+  day?: ProfileDay | null;
 }
 
 export type NameReason = "taken" | "reserved" | "invalid";
@@ -222,6 +310,8 @@ export interface RepoImport {
 export interface Repo {
   id: string;
   owner: string;
+  /** Whether its owner is a person or an organisation (an organisation's portrait is a rounded square); absent from an older API. */
+  owner_kind?: OwnerKind;
   name: string;
   /** `owner/name` */
   full_name: string;
@@ -251,6 +341,11 @@ export interface Repo {
   /** Path of the README at head, if any. */
   readme: string | null;
   stats: RepoStats;
+  /** How many people starred it, and whether this caller is one of them. */
+  stars_count?: number;
+  viewer_starred?: boolean;
+  /** What it's about, as its owner tagged it: lowercase words, sorted. */
+  topics?: string[];
 }
 
 export type RepoSource =
@@ -275,6 +370,8 @@ export interface RepoSettings {
   land_policy?: LandPolicy;
   required_checks?: string[];
   default_branch?: string;
+  /** Replaces the repo's topics: at most 20, each `a-z0-9-`. */
+  topics?: string[];
 }
 
 export interface Ref {
@@ -1661,8 +1758,19 @@ export function createCodeApi(
     owner: (name: string) => call<Owner & { repos: Repo[] }>("GET", `/v1/code/owners/${enc(name)}`),
     createOwner: (name: string, kind: OwnerKind, display_name?: string) =>
       call<Owner>("POST", "/v1/code/owners", { name, kind, display_name }),
-    updateOwner: (name: string, patch: { display_name?: string; bio?: string; url?: string }) =>
+    updateOwner: (name: string, patch: { display_name?: string; bio?: string; url?: string; show_usage?: boolean }) =>
       call<Owner>("PATCH", `/v1/code/owners/${enc(name)}`, patch),
+    ownerProfile: (name: string, at: { year?: number; day?: number } = {}) =>
+      call<OwnerProfile>("GET", `/v1/code/owners/${enc(name)}/profile${qs(at)}`),
+    follow: (name: string) => call<void>("PUT", `/v1/code/owners/${enc(name)}/follow`),
+    unfollow: (name: string) => call<void>("DELETE", `/v1/code/owners/${enc(name)}/follow`),
+    followers: (name: string) => call<{ items: Owner[] }>("GET", `/v1/code/owners/${enc(name)}/followers`),
+    following: (name: string) => call<{ items: Owner[] }>("GET", `/v1/code/owners/${enc(name)}/following`),
+    setPins: (name: string, repos: string[]) => call<{ pins: Repo[] }>("PUT", `/v1/code/owners/${enc(name)}/pins`, { repos }),
+    starred: (name: string) => call<{ items: Repo[] }>("GET", `/v1/code/owners/${enc(name)}/starred`),
+    star: (repo: string) => call<void>("PUT", `${rp(repo)}/star`),
+    unstar: (repo: string) => call<void>("DELETE", `${rp(repo)}/star`),
+    stargazers: (repo: string) => call<{ items: Owner[] }>("GET", `${rp(repo)}/stargazers`),
 
     repos: (owner?: string) => call<Repo[]>("GET", `/v1/code/repos${qs({ owner })}`),
     repo: (repo: string) => call<Repo>("GET", rp(repo)),

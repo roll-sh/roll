@@ -149,7 +149,7 @@ export function CodeRepos() {
             <KindTile kind="repo" size={36} />
             <h2 className="mt-4 text-[15px] font-semibold tracking-[-0.03em]">{scope && outside > 0 ? `${scope} has no repositories yet` : "No repositories yet"}</h2>
             <p className="mt-1.5 text-[12.5px] leading-relaxed text-muted">
-              A repository belongs to a project. Connect one from GitHub or start one on roll, and its changes, checks and agents show up on the project&apos;s canvas.
+              A repository belongs to a project. Connect one from GitHub or start one on roll, and its pull requests, checks and agents show up on the project&apos;s canvas.
             </p>
             <div className="mt-5 flex flex-wrap justify-center gap-2">
               <AddRepository projects={ws.projects} className={solid} />

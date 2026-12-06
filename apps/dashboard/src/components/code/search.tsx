@@ -154,7 +154,7 @@ export function CodeSearch({
       {error && <p className="text-[12px] text-danger">{error}</p>}
       {query && result && !loading && (
         <div className="space-y-3">
-          <SearchResults repo={repo} result={result} query={query} defaultBranch={defaultBranch} what={rev ? "this change" : undefined} />
+          <SearchResults repo={repo} result={result} query={query} defaultBranch={defaultBranch} what={rev ? "this pull request" : undefined} />
           <button type="button" onClick={() => (setQuery(null), setResult(null))} className="text-[12px] text-subtle hover:text-fg">
             Clear search
           </button>

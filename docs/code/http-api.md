@@ -15,7 +15,10 @@ are listed in [architecture.md](architecture.md#http-api-v1code).
 ## Info and names
 
 ```
-GET /v1/code → {storage, git_url /* e.g. "https://roll.sh" or "http://127.0.0.1:7070/git" */, repos,
+GET /v1/code → {storage, git_url /* the base of clone URLs: the web app's address where rolld knows it
+                                     ("https://roll.sh"; `ROLL_WEB_URL` or `ROLL_DASHBOARD_ORIGIN`), which serves git at
+                                     <web>/owner/repo.git; else the API's own "http://127.0.0.1:7070/git".
+                                     `ROLL_CODE_GIT_URL` sets it outright */, repos,
                 stats: {merges_today, merges_per_s, queue_depth}, github: {configured},
                 auth: {required: bool /* ROLL_CODE_TOKEN or ROLL_ADMIN_TOKEN is set */,
                        operator: bool /* the token is rolld's operator token (ROLL_ADMIN_TOKEN): every product's API takes it */,
@@ -57,15 +60,18 @@ clients except for the following:
 
 ```
 Owner = {name, kind: "user" | "org", display_name, bio: string | null, url: string | null,
-         created_at, repos_count}
+         created_at, repos_count, show_usage: boolean /* its usage shows on its profile, below */}
 GET  /v1/code/owners → Owner[]
 POST /v1/code/owners {name, kind, display_name?} → Owner          admin only (401 without a token, 403 with another);
                                                                   409 when the name is taken, 422 when reserved or invalid
-GET  /v1/code/owners/{owner} → Owner & {repos: Repo[]}            the repos the caller reads: public ones to everyone, private ones to
+GET  /v1/code/owners/{owner} → Owner & {repos: Repo[], merges_yearly: number[] /* 365 daily counts of landings, oldest first, across those repos */}
+                                                                  the repos the caller reads: public ones to everyone, private ones to
                                                                   the owner and, for an org, its members as its base permission allows;
                                                                   a renamed org's old name answers 301 with Location
                                                                   /v1/code/owners/{new} and {redirect: "new"}
-PATCH /v1/code/owners/{owner} {display_name?, bio?, url?} → Owner the owner's own token or admin (401 without a token, 403 others)
+PATCH /v1/code/owners/{owner} {display_name?, bio?, url?, show_usage?: boolean} → Owner
+                                                                  the owner's own token or admin (401 without a token, 403 others);
+                                                                  400 when show_usage isn't a boolean
 ```
 
 An org's owner (kind `org`) is made, renamed and deleted with its org (docs/orgs.md): `POST
@@ -74,11 +80,94 @@ every request: its owners and admins manage it (`Code::manages`; never an agent 
 admins of its repos; its members get the org's base repo permission (`none`, `read`, `write`,
 `admin`). A private repo is a 404 to anyone it gives nothing.
 
+### Profiles
+
+An owner's public page: who follows it, what it pins, and, for a person, what they did.
+
+```
+GET /v1/code/owners/{owner}/profile?year=YYYY&day=N → {
+  followers: number, following: number,
+  viewer_follows: boolean,          // the caller follows this owner; false for anyone who isn't a person
+  stars: number,                    // the repos this owner starred that the caller reads (see Stars)
+  orgs: {name, display_name: string | null, bio: string | null, repos_count, members_count}[],
+                                    // the orgs a person shows they're in (their own choice per org:
+                                    // `PATCH /v1/orgs/{org}/members/me {public}`, docs/orgs.md), by name;
+                                    // [] for an org
+  pins: Repo[],                     // in order; only the ones this caller reads
+  contributed: Repo[],              // the repos a person did anything in (all time) that aren't their own, among
+                                    // the ones this caller reads: most contributions first, then by name, 50 at
+                                    // most (from the 200 they did most in). What they can pin beside their own;
+                                    // [] for an org
+  contributions: {start: number /* unix day (UTC) of index 0 */,
+                  landings: number[], agent_landings: number[], changes: number[], reviews: number[]},
+                                    // a count a day, all four the same length: the 365 days ending today
+                                    // (UTC), or Jan 1 to Dec 31 of `year` (365 or 366).
+                                    // `landings` are the person's own; their agents' are `agent_landings`
+  years: number[],                  // the years with any contribution, newest first (50 at most)
+  totals: {landings, agent_landings, changes, reviews},   // all time, whatever `year` is
+  activity: {month: string /* "2026-12" */, landings: RepoCount[], changes: RepoCount[], reviews: RepoCount[]}[],
+                                    // the 6 newest months with anything in them, newest first; here
+                                    // `landings` counts the person's and their agents' together
+  day?: {day: number, landings: RepoCount[], agent_landings: RepoCount[], changes: RepoCount[], reviews: RepoCount[]},
+                                    // only with `day` (a unix day, UTC): that one day, `landings` without
+                                    // the agents' (they have their own list)
+  usage: null | {public: boolean /* the owner's show_usage */,
+                 days: {runs, input_tokens, output_tokens, cached_tokens}[] /* 30, oldest first, ending today (UTC) */,
+                 models: {model: string, tokens: number /* input + output */}[] /* most tokens first, 5 at most */},
+  people?: {count: number, items: Owner[]},
+                                    // an org only (absent for a person): how many members it has, and the
+                                    // members named to this caller, owners first, then by name, 100 at most
+}
+RepoCount = {repo: string | null, count: number}   // most first, then by name; repo is "owner/name"
+PUT    /v1/code/owners/{owner}/follow → 204       the caller follows the owner; again is the same
+DELETE /v1/code/owners/{owner}/follow → 204       and stops; not following is the same
+GET    /v1/code/owners/{owner}/followers → {items: Owner[]}   newest first, 100 at most
+GET    /v1/code/owners/{owner}/following → {items: Owner[]}   newest first, 100 at most
+PUT    /v1/code/owners/{owner}/pins {repos: string[] /* "owner/name", 6 at most, in order */} → {pins: Repo[]}
+```
+
+The reads answer everyone, with the owner read's 404 and 301. `year` that isn't a year from 1970
+to 9999, or `day` that isn't a number, is a 400.
+
+- **Contributions** are counted for the person who did it, by the token or session the request
+  came with, on the UTC day it happened: a `landing` per changeset landed over the API, by landing
+  a change, or by a git push (one per change that lands through the merge queue, for whoever
+  queued it); an `agent_landing` when a token bound to an agent (`agent:<name>`), an automation's
+  token or a machine's grant landed it, for the person it belongs to; a `change` when the person
+  opens one (`POST …/changes`, or pushing a new branch); a `review` when they submit one as
+  themselves. An agent's changes and reviews count for nobody, and neither does anything the
+  admin token, an org's own token, a review app or roll does. An org has none: its arrays are
+  zeros. A count that couldn't be written never fails what it counts.
+- **Private repos count, unnamed.** The daily counts and totals include what the person did in
+  private repos. Where repos are named (`activity`, `day`), every repo the caller can't read, or
+  that is gone, is summed into one entry with `repo: null`, last in its list, so a private repo's
+  name never leaves. `Owner.repos_count` in `orgs` and the follow lists counts what the caller reads.
+- **Following** is a person's: their own token or session (401 without one; 403 for the admin
+  token, an org's token, an agent's or a review app's; 400 for following yourself). People follow
+  people and orgs.
+- **Pins** are the owner's managers' (`Code::manages`: 401 without a token, 403 for anyone else,
+  agents' tokens included). A pin is one of the owner's own repos (public or not) or, for a
+  person, a public repo they contributed to (any `contributions` row: `contributed` lists them); an
+  org pins its own only. Anything else, a name that isn't a repo's, or more than 6 is a 400 that
+  changes nothing. A name given twice
+  is pinned once. Each caller sees the pins they can read; a deleted repo's pin goes with it.
+- **People** of an org: `count` is every member (a number names nobody). `items` are the members
+  who made their membership public (`PATCH /v1/orgs/{org}/members/me {public}`, docs/orgs.md), as
+  their roll code owners; a caller who is in the org themselves (a person's session or own token)
+  gets every member, since they see each other already. Nobody else is ever told of a membership
+  its member didn't make public: not the admin token, not an agent's. With more than 100 to name,
+  the 100 are the org's owners, then whoever has been in longest.
+- **Usage** is `null` unless the owner turned `show_usage` on or the caller manages the owner
+  (`public` says which). `runs` are the runs the owner's agent machines mirrored, by the day they
+  completed; the tokens are those runs' plus roll's reviewer's on the owner's repos. Reads are
+  bounded: runs are looked for among the owner's 5,000 most recently changed mirrored records,
+  the reviewer's usage over the 30 days.
+
 ## Repos
 
 ```
 Repo = {
-  id, owner, name, full_name /* "owner/name" */, description: string | null,
+  id, owner, owner_kind: "user" | "org" /* the owner's kind */, name, full_name /* "owner/name" */, description: string | null,
   visibility: "public" | "private",
   source: "native" | "github" | "gitlab" | "bitbucket" | "bitbucket-dc" | "gitea" | "azure" | "git" /* the host it's connected to */, default_branch,
   head: cs id | null, head_git: sha | null, generation, created_at, updated_at,
@@ -97,7 +186,10 @@ Repo = {
   readme: string | null /* path of the README at head, if any */,
   stats: {merges_today, merges_per_s, queue_depth, changesets, open_changes, open_work, contributors,
           merges_daily: number[] /* 30 daily counts, oldest first */,
-          queue_batch: number /* changes in the merge queue's batch being tested now; 0 when none */}
+          queue_batch: number /* changes in the merge queue's batch being tested now; 0 when none */},
+  stars_count: number /* how many people starred it */,
+  viewer_starred: boolean /* the caller did; false for anyone who isn't a person */,
+  topics: string[] /* what it's filed under, sorted */
 }
 Remote = {kind: "github" | "gitlab" | "bitbucket" | "bitbucket-dc" | "gitea" | "azure" | "git",
           connection: string | null /* the owner's host connection (hc_…); null for a plain git remote and for GitHub's App */,
@@ -113,15 +205,30 @@ Remote = {kind: "github" | "gitlab" | "bitbucket" | "bitbucket-dc" | "gitea" | "
             Gitea could not be withdrawn: …"); absent when none */,
           product?: "gitea" | "forgejo" /* which product a gitea-kind host is, as its connection learned; absent when unknown */,
           installation_id?: number /* GitHub only */}
-GET    /v1/code/repos?owner= → Repo[]
+GET    /v1/code/repos?owner=&topic= → Repo[]    `topic`: only the repos filed under it (any case; a word that isn't a
+       topic lists nothing), among the ones the caller reads
 POST   /v1/code/repos {owner, name, description?, visibility?, default_branch?, source} → Repo   409 name taken, or the old name of a renamed repo a project's required previews rules hold (the error names it); a GitHub source needs the admin token, or the owner's own GitHub authorization (see GitHub); a host or git source needs someone who manages the owner (see Hosts)
 GET    /v1/code/repos/{owner}/{repo} → Repo     an old name answers 301 with Location and {redirect: "owner/new"} (404 to callers who can't read the repo)
-PATCH  /v1/code/repos/{owner}/{repo} {name?, description?, visibility?, land_policy?, required_checks?, default_branch?} → Repo
-       409 when `name` is taken, as for POST
+PATCH  /v1/code/repos/{owner}/{repo} {name?, description?, visibility?, land_policy?, required_checks?, default_branch?,
+                                      topics?: string[]} → Repo
+       409 when `name` is taken, as for POST. `topics` replaces the repo's topics (`[]` clears them): 20 at most, each
+       1 to 35 of `a-z`, `0-9` and `-`, not starting with `-`; they're lowercased and kept once each. Anything else
+       is a 400 that changes nothing of the patch
 DELETE /v1/code/repos/{owner}/{repo} → 204
 POST   /v1/code/repos/{owner}/{repo}/transfer {owner} → Repo   the repo moves to another owner (an org, docs/orgs.md): who
        manages both (403 otherwise, and to agent tokens), 400 no `owner`, 404 no such owner, 409 the name is taken there;
        the old name answers 301 as a rename's does. Its history, changes and work items go with it
+PUT    /v1/code/repos/{owner}/{repo}/star → 204        the caller stars the repo; again is the same
+DELETE /v1/code/repos/{owner}/{repo}/star → 204        and unstars it; not starred is the same
+GET    /v1/code/repos/{owner}/{repo}/stargazers → {items: Owner[]}   who starred it, newest first, 100 at most:
+       for whoever reads the repo (404 otherwise)
+GET    /v1/code/owners/{owner}/starred → {items: Repo[]}   the repos that owner starred, newest star first, 100 at most
+       **Stars** are a person's: their own token or session (401 without one; 403 for the admin token, an org's
+       token, an agent's or a review app's), on a repo they read (404 otherwise). `starred` answers everyone, with
+       only the repos its caller reads: a private repo someone starred is left out as if it weren't starred, and
+       out of a profile's `stars`. Both look through the owner's 1,000 newest stars. A repo's stars go when it's
+       deleted, a person's when their owner is. Every `Repo`, alone or in a list, carries `stars_count` and
+       `viewer_starred`
 GET    /v1/code/search?q=&kinds=&limit= → {results: [{id /* chg_… | wi_… */, title, url, kind: "change" | "work_item", repo, number, state,
                                                text /* a snippet */, outside, updated_at}
                                              | {id /* f.… */, title, url, kind: "file", repo, path, line, text /* the line */, outside: false}],

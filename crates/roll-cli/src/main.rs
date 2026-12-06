@@ -24,6 +24,7 @@ mod members;
 mod orgs;
 mod billing;
 mod preview;
+mod packages;
 mod search;
 mod search_chat;
 mod search_crawler;
@@ -104,7 +105,11 @@ enum Cmd {
     /// Run coding agents on this machine and drive them from roll (`login`, `up`, `status`, `logout`).
     #[command(subcommand)]
     Agent(agent::Agent),
-    /// Source control for agents: repos, changes, work items, landing.
+    /// Source control in a checkout (`clone`, `status`, `commit`, `push`, `pull`, `land`, `log`,
+    /// `show`, `diff`) and a repo's changes (`change`).
+    #[command(flatten)]
+    Verb(code::Verb),
+    /// Source control for agents: owners, repos, work items, the merge queue, reviews, webhooks.
     #[command(subcommand)]
     Code(code::Code),
     /// roll's model gateway from a config file, on a machine without `roll agent up` (`serve`,
@@ -134,6 +139,10 @@ enum Cmd {
     /// S3-compatible object storage.
     #[command(subcommand, alias = "s3")]
     Storage(storage::Storage),
+    /// Container images, Helm charts and other OCI artifacts in roll's registry
+    /// (`<host>/<owner>/<name>`): list, inspect, delete, visibility, retention, `login`.
+    #[command(subcommand, alias = "pkg")]
+    Packages(packages::Packages),
     /// Secrets and environment variables of a project's environments (`ROLL_TOKEN`: a scoped
     /// secrets token).
     #[command(alias = "env")]
@@ -792,9 +801,10 @@ async fn main() -> anyhow::Result<()> {
     secrets::service::load_login()?;
     let matches = match Cli::command().mut_subcommand("secrets", secrets::grouped_help).try_get_matches() {
         Ok(m) => m,
-        // `roll code` promises agents 2 = land conflict and 3 = no work, so its usage errors
-        // exit 1 like every other failure instead of clap's 2. Help and --version still exit 0.
-        Err(e) if e.use_stderr() && subcommand_name().as_deref() == Some("code") => {
+        // `roll code` and the source-control verbs promise agents 2 = a conflict and 3 = no work,
+        // so their usage errors exit 1 like every other failure instead of clap's 2. Help and
+        // --version still exit 0.
+        Err(e) if e.use_stderr() && subcommand_name().is_some_and(|n| n == "code" || code::is_verb(&n)) => {
             let _ = e.print();
             std::process::exit(1);
         }
@@ -841,11 +851,15 @@ async fn main() -> anyhow::Result<()> {
         Cmd::Db(cmd) => cmd,
         Cmd::Agent(cmd) => return agent::run(&api.base, cli.json, cmd).await,
         Cmd::Gateway(cmd) => return gateway::run(cli.json, cmd).await,
-        Cmd::Code(cmd) => {
+        cmd @ (Cmd::Code(_) | Cmd::Verb(_)) => {
             // `--token` on the command line wins; otherwise ROLL_CODE_TOKEN (not the tasks token).
             let token = if token_flag { cli.token } else { std::env::var("ROLL_CODE_TOKEN").ok() };
             let code_api = Api { base: api.base.clone(), http: api.http.clone(), key: token.filter(|t| !t.is_empty()).or(admin), headers: api.headers.clone(), login: None };
-            return code::run(&code_api, cli.json, cmd).await;
+            return match cmd {
+                Cmd::Verb(v) => code::verb(&code_api, cli.json, v).await,
+                Cmd::Code(cmd) => code::run(&code_api, cli.json, cmd).await,
+                _ => unreachable!("matched above"),
+            };
         }
         Cmd::Redis(cmd) => return redis::run(&api, cli.json, cmd).await,
         Cmd::Up(u) => return apps::hinted(apps::up(&api, cli.json, u).await),
@@ -867,6 +881,7 @@ async fn main() -> anyhow::Result<()> {
         Cmd::Queues(q) => return queues::run(&api, cli.json, q).await,
         Cmd::Search(cmd) => return search::run(&api, cli.json, cmd).await,
         Cmd::Storage(cmd) => return storage::run(&api, cli.json, cmd).await,
+        Cmd::Packages(cmd) => return packages::run(&api, cli.json, cmd).await,
         Cmd::Secrets { at, cmd } => return secrets::run(&secrets_api(&api).await?, cli.json, at, cmd).await,
         Cmd::Run(r) => {
             if r.fallback.is_none() {
@@ -1117,15 +1132,15 @@ mod tests {
         assert!(!plain_http_elsewhere("https://api.roll.example"));
     }
 
-    /// Every `roll code` command (and subcommand) has a row with tests in
-    /// docs/code/test-coverage.md, like the routes and MCP tools do (code-control's
-    /// `tests/coverage_map.rs`).
+    /// Every `roll code` command (and subcommand), and every source-control verb at the top level
+    /// (`roll push`, `roll change land`, …), has a row with tests in docs/code/test-coverage.md,
+    /// like the routes and MCP tools do (code-control's `tests/coverage_map.rs`).
     #[test]
     fn every_code_command_is_in_the_coverage_map() {
         fn walk(c: &clap::Command, path: String, out: &mut Vec<String>) {
             for s in c.get_subcommands().filter(|s| s.get_name() != "help") {
                 let p = format!("{path} {}", s.get_name());
-                // A group that needs a subcommand (`roll code change`) runs nothing itself.
+                // A group that needs a subcommand (`roll code work`) runs nothing itself.
                 if !s.is_subcommand_required_set() || !s.has_subcommands() {
                     out.push(p.clone());
                 }
@@ -1141,6 +1156,14 @@ mod tests {
                 let code = cli.find_subcommand("code").expect("roll code");
                 let mut commands = Vec::new();
                 walk(code, "roll code".into(), &mut commands);
+                for verb in cli.get_subcommands().filter(|s| code::is_verb(s.get_name())) {
+                    let name = format!("roll {}", verb.get_name());
+                    if !verb.is_subcommand_required_set() || !verb.has_subcommands() {
+                        commands.push(name.clone());
+                    }
+                    walk(verb, name, &mut commands);
+                }
+                assert!(commands.iter().any(|c| c == "roll push") && commands.iter().any(|c| c == "roll change land"), "{commands:?}");
                 commands
             })
             .expect("a thread")

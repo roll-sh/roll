@@ -20,6 +20,7 @@
 use crate::ci::{Job, Stage};
 use crate::db::{EntryRow, now};
 use crate::model::*;
+use crate::profile::{Contribution, Credit};
 use crate::service::short_ref;
 use crate::settings::{FILE, Settings};
 use crate::{Caller, Code, Error, Result, cs_id, new_id, webhooks};
@@ -431,11 +432,12 @@ impl Code {
     /// Queue a change. With the repo's `land_policy = "queue"` this is how it lands; on
     /// `post_merge` repos the queue still tests before landing if asked to.
     pub async fn enqueue(&self, r: &RepoRow, c: &Change, lane: Lane, caller: &Caller) -> Result<Value> {
-        self.enqueue_by(r, c, lane, caller.identity().as_deref()).await
+        self.enqueue_by(r, c, lane, caller.identity().as_deref(), self.credit(caller).as_ref()).await
     }
 
-    /// [`enqueue`](Self::enqueue), recording `by` as who queued it.
-    pub async fn enqueue_by(&self, r: &RepoRow, c: &Change, lane: Lane, by: Option<&str>) -> Result<Value> {
+    /// [`enqueue`](Self::enqueue), recording `by` as who queued it and `credit` as whose profile
+    /// its landing counts on (nobody's when it isn't a person's doing).
+    pub async fn enqueue_by(&self, r: &RepoRow, c: &Change, lane: Lane, by: Option<&str>, credit: Option<&Credit>) -> Result<Value> {
         match c.state {
             ChangeState::Landed => return Err(Error::Conflict(format!("change {} already landed", c.number))),
             ChangeState::Closed => return Err(Error::Conflict(format!("change {} is closed", c.number))),
@@ -448,7 +450,7 @@ impl Code {
         {
             return Err(Error::Blocked(blockers));
         }
-        let e = self.db.enqueue(&new_id("qe"), &r.id, &c.id, lane, by)?;
+        let e = self.db.enqueue(&new_id("qe"), &r.id, &c.id, lane, by, credit.map(Credit::stored).as_deref())?;
         let mut promised = self.db.set_change_state_promised(&c.id, ChangeState::Queued, None, None)?;
         let change = self.change_or_404(&c.id)?;
         self.emit_kept(&mut promised, &r.id, "change", serde_json::to_value(&change).unwrap_or_default());
@@ -692,6 +694,7 @@ impl Code {
                         if let Some(c) = self.db.change(&e.change_id)? {
                             self.mark_landed_as(&c, &tip)?;
                         }
+                        self.queue_landed(&e);
                         info!(repo = %r.full_name(), change = %e.change_id, "a batch that was landing when roll stopped did land");
                     } else {
                         self.db.set_entry(&e.id, EntryState::Waiting, None, None)?;
@@ -1228,6 +1231,7 @@ impl Code {
             if let Some(c) = self.db.change(&m.change.id)? {
                 self.mark_landed_as(&c, &tip)?;
             }
+            self.queue_landed(&m.entry);
         }
         // The tip is green only when its result was whole and nothing in it was excused.
         if green {
@@ -1529,7 +1533,8 @@ impl Code {
     // ── landing policy ──
 
     /// `POST …/land` on a queue repo: the write becomes a change, and the change is queued.
-    pub(crate) async fn land_via_queue(&self, r: &RepoRow, caller: &Caller, cs: ChangesetId, lane: Lane, by: Option<&str>) -> Result<Value> {
+    /// `credit` is whose profile the landing counts on (a git push's pusher, who isn't `caller`).
+    pub(crate) async fn land_via_queue(&self, r: &RepoRow, caller: &Caller, cs: ChangesetId, lane: Lane, by: Option<&str>, credit: Option<&Credit>) -> Result<Value> {
         let head = cs_id(&cs);
         let c = match self.db.change_by_head(&r.id, &head)? {
             Some(c) => self.change_view(c)?,
@@ -1544,7 +1549,22 @@ impl Code {
             }
         };
         let by = by.map(str::to_string).or_else(|| caller.identity());
-        self.enqueue_by(r, &c, lane, by.as_deref()).await
+        let credit = credit.cloned().or_else(|| self.credit(caller));
+        self.enqueue_by(r, &c, lane, by.as_deref(), credit.as_ref()).await
+    }
+
+    /// A queued change landed: it counts on the profile of whoever queued it (one landing a
+    /// change, whatever it was squashed from).
+    fn queue_landed(&self, e: &EntryRow) {
+        match self.db.entry_credit(&e.id) {
+            Ok(Some(credit)) => {
+                if let Some(credit) = Credit::parse(&credit) {
+                    self.credited(&credit, &e.repo_id, Contribution::Landing, 1);
+                }
+            }
+            Ok(None) => {}
+            Err(err) => warn!(entry = %e.id, error = %err, "a queue landing's credit wasn't read"),
+        }
     }
 
     /// An admin landing straight on a queue repo's default branch. Recorded in the audit log.

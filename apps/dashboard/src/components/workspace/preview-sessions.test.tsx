@@ -73,8 +73,8 @@ it("lists the kept sessions, plays one, and notes the moment shown with its repl
 
   await userEvent.click(screen.getByRole("button", { name: "Note this moment" }));
   await userEvent.type(screen.getByRole("textbox", { name: "Feedback" }), "The pay button fails");
-  await userEvent.click(screen.getByRole("button", { name: "Post on the change" }));
-  await screen.findByText(/Posted on the change/);
+  await userEvent.click(screen.getByRole("button", { name: "Post on the pull request" }));
+  await screen.findByText(/Posted on the pull request/);
   const body = vi.mocked(codeApi.submitReview).mock.calls[0][1].body ?? "";
   expect(body).toContain("`/checkout`");
   expect(body).toContain("The pay button fails");

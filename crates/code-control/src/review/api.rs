@@ -68,6 +68,10 @@ async fn submit(State(code): S, caller: Caller, headers: HeaderMap, Path(id): Pa
     }
     code.prepare_review(&r, &c).await;
     let mut review = code.submit_review(&r, &c, &reviewer, &b, &by(&caller, &r)).await?;
+    // A person's review counts on their profile; an agent's, an app's and roll's own don't.
+    if reviewer.kind == super::ReviewerKind::User {
+        code.contributed(&caller, &r.id, crate::profile::Contribution::Review, 1);
+    }
     review.stale = false;
     Ok((StatusCode::CREATED, Json(serde_json::to_value(review).map_err(|e| Error::Internal(e.into()))?)))
 }

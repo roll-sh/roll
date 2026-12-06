@@ -602,7 +602,7 @@ export const ReviewComposer = forwardRef<
   const ok = canSubmit(verdict, pending.body, n) && (writer || verdict === "comment");
   const label = verdict === "approve" ? `Approve rev ${change.revision}` : verdict === "request_changes" ? "Request changes" : "Submit review";
   return (
-    <div id="review-composer" className="scroll-mt-24 space-y-3">
+    <div id="review-composer" className="scroll-mt-36 space-y-3">
       <div className="flex rounded-lg border border-line bg-panel p-0.5" role="radiogroup" aria-label="Verdict">
         {VERDICTS.map((v) => (
           <button

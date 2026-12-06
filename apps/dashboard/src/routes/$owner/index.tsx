@@ -1,13 +1,16 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { lazy, Suspense } from "react";
-import { OwnerHero } from "@/components/owner/owner-hero";
-import { OwnerOverview, OwnerRepositories } from "@/components/owner/owner-repos";
-import { Monogram } from "@/components/repo/avatar";
+import { OrgOverview } from "@/components/owner/owner-overview";
+import { OwnerRepositories } from "@/components/owner/owner-repos";
+import { OwnerSearch, OwnerTabs } from "@/components/owner/owner-tabs";
+import { PersonProfile } from "@/components/owner/profile";
+import { Portrait } from "@/components/repo/avatar";
 import { PAGE, PublicShell } from "@/components/repo/public-header";
 import { Connecting } from "@/components/ui";
 import { canonicalOn } from "@/lib/code-meta";
 import { pageHead } from "@/lib/head";
 import { ownerTabs, pickTab, readFilter } from "@/lib/owner-page";
+import { readPackagesFilter } from "@/lib/packages-api";
 import { canManageOwner, isOwnerMember, useOwnerOrg } from "@/lib/orgs-seam";
 import { or404, ownerMoved, ownerOr404 } from "@/lib/public-pages";
 import { useReadAgainAsViewer, useViewer } from "@/lib/viewer";
@@ -15,17 +18,21 @@ import { useReadAgainAsViewer, useViewer } from "@/lib/viewer";
 /**
  * A person's or an organisation's page (`/<owner>`), for everyone: who they are and their
  * repositories (a signed-in member sees the private ones too, read in the browser with their
- * session). The owner's own people get their tabs in the same page: Projects, an org's People,
- * Settings. The tab and the Repositories filter are in the query (`?tab=repositories&q=…`).
+ * session). The tabs are in the header. Overview is the page's face and differs by kind: an
+ * organisation's name on a horizon of its landings, a person's profile (components/owner/profile.tsx).
+ * Packages (what they've pushed to roll's registry) is a tab for everyone where the registry runs.
+ * The owner's own people get their tabs in the same page: Projects, an org's People, Settings. The
+ * tab and the Repositories filter are in the query (`?tab=repositories&q=…`).
  */
 export const Route = createFileRoute("/$owner/")({
   loader: async ({ params, location }) => {
     ownerOr404(params.owner);
     const { findOwner } = await import("@/lib/repo-data");
-    const { owner, now } = await findOwner(params.owner);
+    const { findOwnerPackages } = await import("@/lib/packages-data");
+    const [{ owner, landings, profile, now }, packages] = await Promise.all([findOwner(params.owner), findOwnerPackages(params.owner)]);
     // A renamed org: the API answers its old name with the org under its new one (a 308 here).
     ownerMoved(or404(owner).name, params.owner, location.searchStr);
-    return { owner: or404(owner), now };
+    return { owner: or404(owner), landings, profile, now, packages };
   },
   head: ({ loaderData, match }) => {
     const o = loaderData?.owner;
@@ -41,83 +48,90 @@ export const Route = createFileRoute("/$owner/")({
 
 const OwnerProjects = lazy(() => import("@/components/owner/owner-member").then((m) => ({ default: m.OwnerProjects })));
 const OwnerPeople = lazy(() => import("@/components/owner/owner-member").then((m) => ({ default: m.OwnerPeople })));
+const OwnerPackagesTab = lazy(() => import("@/components/owner/owner-packages").then((m) => ({ default: m.OwnerPackagesTab })));
 const OwnerSettings = lazy(() => import("@/components/owner/owner-member").then((m) => ({ default: m.OwnerSettings })));
 
 function OwnerPage() {
-  const { owner: o, now } = Route.useLoaderData();
+  const { owner: o, landings, profile, now, packages } = Route.useLoaderData();
   const search = Route.useSearch();
   const viewer = useViewer();
   // Read on the server as nobody: a member's private repositories come with a second read, as them.
   useReadAgainAsViewer();
   const info = viewer.status === "signed_in" ? viewer.info : null;
   const org = useOwnerOrg(o, viewer.status === "signed_in" ? viewer : null);
-  const tabs = ownerTabs(o, { member: isOwnerMember(info, o, org), manager: canManageOwner(info, o, org) });
+  const tabs = ownerTabs(o, { member: isOwnerMember(info, o, org), manager: canManageOwner(info, o, org) }, packages !== null);
   // A tab the viewer may get once the browser knows them: keep it asked for rather than flashing Overview.
   const asked = search.tab;
   const waiting =
     !!asked && !tabs.includes(asked as never) && (viewer.status === "checking" || (viewer.status === "signed_in" && (!info || org === undefined)));
   const tab = pickTab(asked, tabs);
-  const merges = o.repos.reduce((s, r) => s + r.stats.merges_today, 0);
   const loading = <Connecting shape="lines" rows={3} label="Loading…" />;
   return (
     <PublicShell
       crumb={
         <span className="flex min-w-0 items-center gap-2">
-          <Monogram name={o.name} size={22} org={o.kind === "org"} />
+          <Portrait name={o.name} size={22} org={o.kind === "org"} />
           <span className="truncate font-medium">{o.name}</span>
         </span>
       }
+      search={o.repos.length > 0 && <OwnerSearch owner={o.name} q={tab === "repositories" ? readFilter(search).q : ""} />}
+      tabs={<OwnerTabs owner={o.name} tabs={tabs} tab={tab} repos={o.repos.length} stars={profile?.stars} packages={packages?.packages} />}
     >
-      <OwnerHero owner={o} repos={o.repos.length} merges={merges} tabs={tabs} tab={tab} />
-      <main className={`${PAGE} py-8`}>
-        {waiting ? (
-          loading
-        ) : tab === "repositories" ? (
-          <OwnerRepositories owner={o.name} repos={o.repos} filter={readFilter(search)} now={now} />
-        ) : tab === "projects" ? (
-          <Suspense fallback={loading}>
-            <OwnerProjects owner={o.name} org={org ?? null} />
-          </Suspense>
-        ) : tab === "people" && org ? (
-          <Suspense fallback={loading}>
-            <OwnerPeople org={org} />
-          </Suspense>
-        ) : tab === "settings" && info ? (
-          <Suspense fallback={loading}>
-            <OwnerSettings owner={o} repos={o.repos} info={info} org={org ?? null} />
-          </Suspense>
-        ) : (
-          <OwnerOverview owner={o.name} repos={o.repos} now={now} />
-        )}
-      </main>
+      {waiting ? (
+        <main className={`${PAGE} py-8`}>{loading}</main>
+      ) : o.kind === "user" && (tab === "overview" || tab === "repositories" || tab === "stars") ? (
+        <PersonProfile owner={o} profile={profile} now={now} tab={tab} filter={readFilter(search)} />
+      ) : tab === "overview" ? (
+        <OrgOverview owner={o} profile={profile} landings={landings} now={now} member={isOwnerMember(info, o, org)} manager={canManageOwner(info, o, org)} />
+      ) : (
+        <main className={`${PAGE} py-8`}>
+          {tab === "repositories" ? (
+            <OwnerRepositories owner={o.name} repos={o.repos} filter={readFilter(search)} now={now} />
+          ) : tab === "packages" && packages ? (
+            <Suspense fallback={loading}>
+              <OwnerPackagesTab owner={o.name} summary={packages} filter={readPackagesFilter(search)} member={isOwnerMember(info, o, org)} />
+            </Suspense>
+          ) : tab === "projects" ? (
+            <Suspense fallback={loading}>
+              <OwnerProjects owner={o.name} org={org ?? null} />
+            </Suspense>
+          ) : tab === "people" && org ? (
+            <Suspense fallback={loading}>
+              <OwnerPeople org={org} />
+            </Suspense>
+          ) : tab === "settings" && info ? (
+            <Suspense fallback={loading}>
+              <OwnerSettings owner={o} repos={o.repos} info={info} org={org ?? null} />
+            </Suspense>
+          ) : (
+            loading
+          )}
+        </main>
+      )}
     </PublicShell>
   );
 }
 
-/** The page's shape while it loads: the hero's avatar and name, then the cards. */
+/** The page's shape while it loads: the header's rows, then a name and a few lines. */
 function OwnerSkeleton() {
   return (
-    <PublicShell>
-      <section className="border-b border-line">
-        <div className={`${PAGE} pt-10 pb-14 sm:pt-14`}>
-          <div className="flex items-end gap-6">
-            <span className="size-[72px] shrink-0 rounded-full border border-line bg-panel-2 sm:size-24" />
-            <div className="min-w-0 flex-1 space-y-3">
-              <div className="h-8 w-56 max-w-full rounded-md bg-panel-2" />
-              <div className="h-4 w-32 rounded bg-panel" />
-            </div>
-          </div>
-          <p className="mt-8 text-[13px] text-subtle">
-            <span className="shimmer">Loading…</span>
-          </p>
-        </div>
-      </section>
-      <main className={`${PAGE} py-8`}>
-        <div className="grid gap-3 sm:grid-cols-2 lg:w-[calc(100%-22.5rem)]">
-          {[0, 1, 2, 3].map((i) => (
-            <div key={i} className="h-36 rounded-xl border border-line bg-panel" />
+    <PublicShell
+      crumb={<span className="h-4 w-28 rounded bg-panel-2" />}
+      tabs={
+        <div className="flex gap-5 pb-3.5">
+          {[76, 104].map((w, i) => (
+            <div key={i} className="h-4 rounded bg-panel-2/70" style={{ width: w }} />
           ))}
         </div>
+      }
+    >
+      <main className={`${PAGE} py-12 sm:py-16`}>
+        <span className="block size-[52px] rounded-[24%] border border-line bg-panel-2" />
+        <div className="mt-7 h-12 w-72 max-w-full rounded-lg bg-panel-2" />
+        <div className="mt-5 h-4 w-96 max-w-full rounded bg-panel" />
+        <p className="mt-10 text-[13px] text-subtle">
+          <span className="shimmer">Loading…</span>
+        </p>
       </main>
     </PublicShell>
   );

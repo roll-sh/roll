@@ -252,6 +252,31 @@
   }
 }
 
+/*
+ * Languages (lib/language-colors.ts): every language's colour is a hue and a chroma at this one
+ * lightness, so none is louder than another and all of them read on the page in either mode.
+ */
+:root {
+  --lang-l: 0.74;
+}
+
+@media (prefers-color-scheme: light) {
+  :root {
+    --lang-l: 0.56;
+  }
+}
+
+/* A star someone gave (components/repo/star.tsx): yellow, as stars are; never the orange side of it. */
+:root {
+  --star: oklch(0.84 0.15 96);
+}
+
+@media (prefers-color-scheme: light) {
+  :root {
+    --star: oklch(0.72 0.15 92);
+  }
+}
+
 /* Popovers, menus and dialogs: the panel a little see-through over a blur (T3's dropdown-glass). */
 @utility glass {
   background: color-mix(in srgb, var(--popover) 88%, transparent);
@@ -354,6 +379,10 @@ body {
     mask-image: linear-gradient(to right, transparent, #000 var(--fade-start), #000 calc(100% - var(--fade-end)), transparent);
     animation: scroll-fade-x linear both;
     animation-timeline: scroll(self inline);
+  }
+  /* A scroller that opens at its right end (`dir="rtl"`, its content `ltr`): the sides swap. */
+  .scroll-fade-x[dir="rtl"] {
+    mask-image: linear-gradient(to left, transparent, #000 var(--fade-start), #000 calc(100% - var(--fade-end)), transparent);
   }
 }
 
@@ -570,29 +599,48 @@ body {
 }
 
 
-/* roll code: syntax highlighting (shiki css-variables tokens, see lib/highlight.ts). Monochrome:
-   structure reads through weight and shade, not colour. */
+/* roll code: syntax highlighting (the classes lib/highlight.ts gives tokens). Colour that says
+   something: what a word is. Four hues, from the chart tokens and the accent, each toned toward
+   the text so none shouts: the language's own words, the types it names, text in quotes, and
+   numbers and constants. Structure (operators, punctuation, comments) stays in the greys. */
+:root {
+  --sh-keyword: color-mix(in oklab, var(--viz-4) 78%, var(--fg));
+  --sh-type: color-mix(in oklab, var(--accent) 72%, var(--fg));
+  --sh-string: color-mix(in oklab, var(--viz-1) 80%, var(--fg));
+  --sh-value: color-mix(in oklab, var(--viz-2) 76%, var(--fg));
+}
 .code {
-  color: color-mix(in srgb, var(--fg) 86%, var(--bg));
+  color: color-mix(in srgb, var(--fg) 84%, var(--bg));
 }
 .sh-keyword {
-  color: var(--fg);
-  font-weight: 600;
+  color: var(--sh-keyword);
 }
 .sh-function {
   color: var(--fg);
 }
-.sh-constant {
-  color: color-mix(in srgb, var(--fg) 76%, var(--bg));
+.sh-type,
+.sh-attribute {
+  color: var(--sh-type);
+}
+.sh-number,
+.sh-constant,
+.sh-tag {
+  color: var(--sh-value);
 }
 .sh-string,
 .sh-string-expression {
-  color: color-mix(in srgb, var(--fg) 58%, var(--bg));
+  color: var(--sh-string);
+}
+.sh-escape {
+  color: color-mix(in oklab, var(--viz-1) 60%, var(--sh-type));
+}
+.sh-property {
+  color: color-mix(in srgb, var(--fg) 92%, var(--bg));
 }
 .sh-parameter {
-  color: color-mix(in srgb, var(--fg) 72%, var(--bg));
-  font-style: italic;
+  color: color-mix(in srgb, var(--fg) 70%, var(--bg));
 }
+.sh-operator,
 .sh-punctuation {
   color: var(--muted);
 }
@@ -600,7 +648,18 @@ body {
   color: var(--subtle);
   font-style: italic;
 }
+.sh-heading {
+  color: var(--fg);
+  font-weight: 600;
+}
+.sh-bold {
+  font-weight: 600;
+}
+.sh-italic {
+  font-style: italic;
+}
 .sh-link {
+  color: var(--sh-type);
   text-decoration: underline;
   text-underline-offset: 2px;
 }
@@ -644,7 +703,8 @@ body {
   letter-spacing: -0.03em;
   line-height: 1.25;
   margin: 2em 0 0.75em;
-  scroll-margin-top: 5rem;
+  /* Under whatever sticks above it: a file's page says how much (`--markdown-top`). */
+  scroll-margin-top: var(--markdown-top, 5rem);
 }
 .markdown h1 {
   font-size: 1.75rem;
@@ -811,6 +871,55 @@ body {
 
 @media (prefers-reduced-motion: reduce) {
   .pulse-dot {
+    animation: none;
+  }
+}
+
+/* What floats over a page (a menu, a picker, a hover card, a tooltip): a surface of its own, a
+   step up from the panels under it, with a hairline, a top highlight and a deep soft shadow, so it
+   never reads as part of what it covers. AGENTS.md, "Aesthetics". */
+.pop {
+  background: var(--panel-2);
+  background: light-dark(var(--panel), var(--panel-2));
+  border: 1px solid var(--line-2);
+  box-shadow: var(--highlight), var(--pop-shadow);
+}
+
+/* A floating panel arriving from its trigger: set the origin where the trigger is. */
+@keyframes pop-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.97);
+  }
+}
+
+.pop-in {
+  animation: pop-in 0.16s var(--ease-out-soft) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pop-in {
+    animation: none;
+  }
+}
+
+/* Behind a picture, so what's see-through in it shows as that. */
+.checker {
+  background: repeating-conic-gradient(color-mix(in srgb, var(--fg) 6%, transparent) 0% 25%, transparent 0% 50%) 0 0 / 18px 18px;
+}
+
+/* A sheet from the left edge (the file tree on a narrow screen). */
+@keyframes sheet-in-left {
+  from {
+    opacity: 0;
+    transform: translateX(-16px);
+  }
+}
+.sheet-in-left {
+  animation: sheet-in-left 0.22s var(--ease-out-soft) both;
+}
+@media (prefers-reduced-motion: reduce) {
+  .sheet-in-left {
     animation: none;
   }
 }

@@ -38,9 +38,58 @@ roll code create acme/web -d "Storefront"
 roll code create acme/infra --private
 ```
 
-### git
+### In a checkout
 
-Any git client works. Pushing to the default branch lands; any other branch opens a change.
+A checkout is an ordinary git checkout, and `roll` has git's verbs for it at its top level. They
+ride git's own transport, so a huge change sends only its new objects, and add what git lacks:
+roll's login, a commit in one call, landing from a base that's behind, and the change's state.
+
+```sh
+roll clone acme/web && cd web            # git clone, signed in as this CLI (`roll login`, or a token)
+
+roll commit -m "Fix typo"                # everything that changed, new files too, in one commit
+roll push                                # main lands, even from a stale base: rebased on the server
+roll pull                                # what's landed since, under your uncommitted work
+
+git switch -c my-feature
+roll commit -m "Add login" src/login.ts  # only these paths; with something staged, what's staged
+roll push                                # any other branch opens its change; again revises it
+roll status                              # branch, ahead/behind, what's uncommitted, the change's state
+roll land                                # lands this branch's change (a queue repo queues it)
+
+roll log -n 20                           # git's own here; `roll log acme/web` reads roll
+roll show                                # a commit; `roll diff` is git diff
+```
+
+| command | what it does |
+| --- | --- |
+| `roll clone <owner/repo> [dir]` | `git clone` of the repo's clone URL as this CLI. An empty repo's checkout starts on its default branch. |
+| `roll status` | The branch, how far it is ahead of and behind `origin`'s as last fetched, the uncommitted paths (`git status --short`), and on a branch with a change its number, state, checks, place in the merge queue and what blocks it. |
+| `roll commit -m <msg> [paths…]` | A local commit: with nothing staged and no paths, every change in the tree (`.gitignore` holds); the paths given; or what's staged. `--author "Name <email>"` (`ROLL_CODE_AUTHOR`). Your hooks run as git runs them. |
+| `roll push` | On the default branch: lands the commits through `refs/land/<branch>`, prints the landed changeset (or `queued … at position N` on a queue repo), then moves the checkout onto what landed. On any other branch: pushes it and prints its change. `--force` replaces a branch you rebased, only if roll's is still what you last fetched. |
+| `roll pull` | Fetches the branch and rebases your commits onto it, with uncommitted work stashed and put back (`--autostash`). |
+| `roll land` | Lands this branch's change. `roll land <change>` (`chg_…` or `owner/repo#N`) lands one from anywhere. `--bypass` goes around the merge queue (admin). |
+| `roll log [owner/repo[@rev]] [path] [-n N]` | In a checkout with no repository: `git log --first-parent`. With one (or `-R`): roll's history. |
+| `roll show [owner/repo] [changeset]` | In a checkout: `git show` (a `cs_…` id is read from roll). With a repository (or `-R`): the changeset and its diff. |
+| `roll diff […]` | `git diff`, with its arguments. |
+| `roll change …` | `list`, `create`, `show`, `revise`, `land`, `enqueue`, `dequeue`, `approve`, `draft`, `ready`, `close`. |
+
+- **Exit codes.** 2 is a conflict: `roll push` and `roll land` print the conflicting paths (`roll
+  pull`, resolve, `roll push` again), and so does `roll pull` when its rebase stops. Any other
+  failure, a usage error included, exits 1. Nothing to commit or push is a clean exit 0 that says
+  so. Every command takes `--json`.
+- **The repository** is the checkout's `origin`. roll looks that repo up and refuses a checkout
+  whose `origin` isn't served by the roll this CLI talks to (`ROLL_API_URL`, `roll login <url>`).
+- **The credential** goes to git in its environment, as a header for that repository's URL only:
+  never a command line, a file or `.git/config`, and never to a submodule's host or across a
+  redirect. A login's token is exchanged for one that ends in 15 minutes.
+- **Uncommitted work is never overwritten.** After a landing the checkout moves with
+  `git reset --keep`; when a file you changed is in the way it stays where it is, says what
+  landed, and `roll pull` finishes the move.
+
+### Plain git
+
+Any git client works too. Pushing to the default branch lands; any other branch opens a change.
 
 ```sh
 git remote add origin http://127.0.0.1:7070/git/acme/web.git   # https://roll.sh/acme/web.git in production
@@ -63,16 +112,18 @@ curl -X POST localhost:7070/v1/code/repos/acme/web/land \
   -H 'content-type: application/json' \
   -d '{"base":"main","message":"Fix typo","files":{"README.md":{"content":"# web\n"}}}'
 
-roll code land acme/web --base main -m "Fix typo" README.md ./out/app.js=src/app.js --delete old.txt
+roll land -R acme/web --base main -m "Fix typo" README.md ./out/app.js=src/app.js --delete old.txt
 roll code ls acme/web@main src
 roll code cat acme/web src/app.js
-roll code log acme/web -n 20
+roll log acme/web -n 20
 ```
 
-`roll code land` exits 2 on a conflict; any other failure, a usage error included, exits 1. When
-roll can't be reached, `land` and `change create` on a GitHub-connected repo open a pull request
-on GitHub with your own GitHub login instead, and land it through roll once roll is back
-(`roll code queued` lists them).
+`roll land -R` exits 2 on a conflict; any other failure, a usage error included, exits 1.
+`--base` is the revision you read: conflicts are found against it. Without it the files go onto
+the head as it is. `--ref` lands on another branch, and `--stdin-json` takes the files (or the
+whole request) as JSON. When roll can't be reached, `roll land -R` and `roll change create` on a
+GitHub-connected repo open a pull request on GitHub with your own GitHub login instead, and land
+it through roll once roll is back (`roll code queued` lists them).
 Every command takes `--json`.
 
 ### An agent loop
@@ -83,8 +134,8 @@ there's nothing to do. An expired lease puts the item back.
 ```sh
 while id=$(roll code work claim acme/web --agent "$AGENT" --label bug --lease 900); do
   # …read with `roll code cat`, write a fix…
-  chg=$(roll code --json change create acme/web --title "Fix rounding" --base main -m "Fix rounding" --work "$id" src/price.ts | jq -r .id)
-  roll code change land "$chg" || continue              # exit 2 on conflict: rebase and retry
+  chg=$(roll --json change create acme/web --title "Fix rounding" --base main -m "Fix rounding" --work "$id" src/price.ts | jq -r .id)
+  roll land "$chg" || continue                          # exit 2 on conflict: rebase and retry
   roll code work complete "$id" --agent "$AGENT"
 done
 ```

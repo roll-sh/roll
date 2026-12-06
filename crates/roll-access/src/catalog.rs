@@ -1385,6 +1385,8 @@ const PG: &[&str] = &["id"];
 /// A judgment list's index is `roll-judgments-<name>` (search-control's `judgments::index_name`).
 const JUDGMENTS: &str = "roll-judgments-";
 const REPO: &[&str] = &["owner", "repo"];
+/// A roll packages package: its owner and its (decoded) name.
+const PACKAGE: &[&str] = &["owner", "name"];
 
 static ROWS: &[Row] = &[
     // ── access (this crate) ──
@@ -1558,6 +1560,9 @@ static ROWS: &[Row] = &[
     row("PATCH", "/v1/orgs/{org}", "workspace", ADMIN, one(&["org"], "org")),
     row("DELETE", "/v1/orgs/{org}", "workspace", D, one(&["org"], "org")),
     row("GET", "/v1/orgs/{org}/members", "workspace", R, one(&["org"], "org")),
+    // A member's own, whatever their role (a member only reads the org): showing the membership on
+    // their public profile, and leaving.
+    row("PATCH", "/v1/orgs/{org}/members/me", "workspace", R, one(&["org"], "org")),
     row("DELETE", "/v1/orgs/{org}/members/me", "workspace", R, one(&["org"], "org")),
     row("PATCH", "/v1/orgs/{org}/members/{user}", "workspace", ADMIN, one(&["org"], "org")),
     row("DELETE", "/v1/orgs/{org}/members/{user}", "workspace", ADMIN, one(&["org"], "org")),
@@ -2695,6 +2700,16 @@ static ROWS: &[Row] = &[
     row("PATCH", "/v1/code/owners/{owner}", "code", ADMIN, Tgt::Product),
     row("*", "/v1/code/owners/{owner}/", "code", ADMIN, Tgt::Product),
     row("GET", "/v1/code/owners/{owner}/usage", "code", R, Tgt::Product),
+    // An owner's public page (roll code shows each caller only the repos they read, and usage only
+    // when the owner shows it or the caller manages it): reads. Following is the person's own
+    // write, refused by roll code to anyone who isn't one. Pins are the owner's managers' (the
+    // prefix row's admin).
+    row("GET", "/v1/code/owners/{owner}/profile", "code", R, Tgt::Product),
+    row("GET", "/v1/code/owners/{owner}/followers", "code", R, Tgt::Product),
+    row("GET", "/v1/code/owners/{owner}/following", "code", R, Tgt::Product),
+    row("GET", "/v1/code/owners/{owner}/starred", "code", R, Tgt::Product),
+    row("PUT", "/v1/code/owners/{owner}/follow", "code", W, Tgt::Product),
+    row("DELETE", "/v1/code/owners/{owner}/follow", "code", W, Tgt::Product),
     row("*", "/v1/code/review-apps/{id}", "code", ADMIN, Tgt::Product),
     row("*", "/v1/code/review-apps/{id}/", "code", ADMIN, Tgt::Product),
     row("GET", "/v1/code/github", "code", R, Tgt::Product),
@@ -2735,6 +2750,29 @@ static ROWS: &[Row] = &[
     row("PUT", "/v1/code/agents/{owner}/settings", "agents", ADMIN, one(&["owner"], "owner")),
     row("*", "/v1/code/agents/{owner}/automations/{id}/secrets/{name}", "agents", ADMIN, one(&["owner"], "owner")),
     row("POST", "/v1/code/agents/{owner}/automations/{id}/webhook/secret", "agents", REVEAL, one(&["owner"], "owner")),
+    // roll packages (docs/packages/http-api.md, "Access catalogue"): a package by its full name,
+    // `{owner}` and the decoded `{name}` joined (`acme/shop/web`). The registry's token exchange
+    // answers only what the presented credential could already do; the registry itself asks
+    // `Grant::allows` for the package each path names, with the registry's action.
+    row("GET", "/v2/token", "packages", R, Tgt::AnyGrant),
+    row("POST", "/v2/token", "packages", R, Tgt::AnyGrant),
+    row("*", "/v2/", "packages", M, Tgt::AnyGrant),
+    row("GET", "/v1/packages", "packages", R, Tgt::AnyGrant),
+    row("GET", "/v1/packages/owners/{owner}", "packages", R, Tgt::Product),
+    row("GET", "/v1/packages/owners/{owner}/packages", "packages", R, list("full_name")),
+    row("GET", "/v1/packages/owners/{owner}/usage", "packages", ADMIN, Tgt::Product),
+    row("GET", "/v1/packages/owners/{owner}/packages/{name}", "packages", R, one(PACKAGE, "package")),
+    row("PATCH", "/v1/packages/owners/{owner}/packages/{name}", "packages", ADMIN, one(PACKAGE, "package")),
+    row("PUT", "/v1/packages/owners/{owner}/packages/{name}/retention", "packages", ADMIN, one(PACKAGE, "package")),
+    row("DELETE", "/v1/packages/owners/{owner}/packages/{name}", "packages", D, one(PACKAGE, "package")),
+    row("POST", "/v1/packages/owners/{owner}/packages/{name}/restore", "packages", ADMIN, one(PACKAGE, "package")),
+    row("GET", "/v1/packages/owners/{owner}/packages/{name}/versions", "packages", R, one(PACKAGE, "package")),
+    row("GET", "/v1/packages/owners/{owner}/packages/{name}/versions/{digest}", "packages", R, one(PACKAGE, "package")),
+    row("DELETE", "/v1/packages/owners/{owner}/packages/{name}/versions/{digest}", "packages", D, one(PACKAGE, "package")),
+    row("GET", "/v1/packages/owners/{owner}/packages/{name}/tags", "packages", R, one(PACKAGE, "package")),
+    row("DELETE", "/v1/packages/owners/{owner}/packages/{name}/tags/{tag}", "packages", W, one(PACKAGE, "package")),
+    row("GET", "/v1/packages/owners/{owner}/packages/{name}/pulls", "packages", R, one(PACKAGE, "package")),
+    row("GET", "/v1/packages/repos/{owner}/{repo}", "packages", R, list("full_name")),
 ];
 
 /// One ref update in a push, and the action it takes.

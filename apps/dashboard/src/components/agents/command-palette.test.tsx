@@ -125,7 +125,7 @@ describe("the agents' command palette", () => {
     act(() => showAgents({ kind: "thread", thread: "thr_1" }));
     await userEvent.keyboard("{Meta>}k{/Meta}");
     await userEvent.type(screen.getByRole("combobox"), "publish");
-    expect(selected()).toHaveTextContent("Publish as a change");
+    expect(selected()).toHaveTextContent("Open a pull request");
   });
 
   it("switches the canvas's view, and settles the open conversation", async () => {

@@ -4,7 +4,7 @@ import { useEffect, useState } from "react";
 import { Field, useAction } from "@/components/code/shared";
 import { OwnerPanels } from "@/components/code/owner";
 import { Link } from "@/components/link";
-import { Monogram } from "@/components/repo/avatar";
+import { Portrait } from "@/components/repo/avatar";
 import { ProjectIcon } from "@/components/workspace/project-icon";
 import { useSession } from "@/lib/accounts-session";
 import { appHref } from "@/lib/app-path";
@@ -14,7 +14,7 @@ import { managesOrg, orgsApi, type Org, type OrgMember } from "@/lib/orgs-api";
 import { orgPeople } from "@/lib/orgs-seam";
 import { useWorkspace } from "@/lib/workspace-store";
 import { Connecting, ErrorNote, input, primary } from "../ui";
-import { LeaveButton, ORG_SECTIONS, OrgSettings } from "./org-settings";
+import { LeaveButton, ORG_SECTIONS, OrgSettings, VisibilityButton } from "./org-settings";
 import { Empty } from "./owner-repos";
 
 /**
@@ -91,7 +91,7 @@ export function OwnerPeople({ org }: { org: Org }) {
       <ul className="divide-y divide-line rounded-xl border border-line bg-panel">
         {people.map((p) => (
           <li key={p.user} className="flex items-center gap-3 px-4 py-3">
-            <Monogram name={p.handle} size={32} />
+            <Portrait name={p.handle} size={32} />
             <span className="min-w-0 flex-1">
               <Link href={`/${p.handle}`} className="block truncate text-[14px] font-medium hover:text-accent">
                 {p.handle}
@@ -100,6 +100,7 @@ export function OwnerPeople({ org }: { org: Org }) {
               <span className="font-mono text-[12px] text-subtle">@{p.handle}</span>
             </span>
             <span className="rounded-full border border-line px-2 py-0.5 text-[11px] text-muted">{p.role}</span>
+            {p.user === me && <VisibilityButton org={org} member={p} onChanged={(m) => setPeople((all) => all?.map((x) => (x.user === m.user ? { ...x, public: m.public } : x)))} />}
             {p.user === me && <LeaveButton org={org} />}
           </li>
         ))}
@@ -119,7 +120,7 @@ export function OwnerSettings({ owner, repos, info, org }: { owner: Owner; repos
   return (
     <div className="grid gap-10 lg:grid-cols-[13rem_minmax(0,1fr)]">
       <nav className="hidden text-[13px] lg:block" aria-label="Settings">
-        <ul className="sticky top-24 space-y-0.5">
+        <ul className="sticky top-[calc(var(--public-top)+2rem)] space-y-0.5">
           {[
             ["profile", "Profile"],
             ...(org ? ORG_SECTIONS.filter(([id]) => id !== "danger" || org.role == null || org.role === "owner") : []),
@@ -157,7 +158,7 @@ function Profile({ owner, org }: { owner: Owner; org: Org | null }) {
   const { busy, error, run } = useAction(() => router.invalidate());
   const changed = form.display_name !== owner.display_name || form.bio !== (owner.bio ?? "") || form.url !== (owner.url ?? "");
   return (
-    <section id="profile" className="scroll-mt-24">
+    <section id="profile" className="scroll-mt-36">
       <h2 className="text-[15px] font-semibold tracking-[-0.02em]">Profile</h2>
       <p className="mt-1 text-[13px] text-muted">What everyone sees at the top of this page.</p>
       <form

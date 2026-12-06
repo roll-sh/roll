@@ -6,6 +6,8 @@ pub const RESERVED: &[&str] = &[
     // Routes and files in apps/dashboard/src/routes and public/, and the app's own paths (`dashboard`,
     // where the app lived before `/app`, stays taken).
     "app", "dashboard", "icon.svg", "favicon.ico", "_next", "_serverfn", "install.sh", "install.ps1",
+    // roll packages: a package's page (`/packages/<owner>/<name>`) and the registry (`/v2/…`).
+    "packages", "v2",
     // Web conventions.
     "api", "robots.txt", "sitemap.xml", "manifest.json", "manifest.webmanifest", ".well-known", "opengraph-image",
     "twitter-image", "apple-icon", "static", "assets", "public",

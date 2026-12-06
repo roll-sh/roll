@@ -121,20 +121,18 @@ function useLive() {
 }
 
 /**
- * "keep the code rolling — N merges today · x.x/s", with one small accent pulse per landing; on a
+ * "N merges today · x.x/s" beside the tabs, with one small accent pulse per landing; on a
  * merge-queue repo also "12 in queue · landing batch of 8".
  */
 export function LiveStrip() {
   const { mergesToday, rate, pulse, connected, queue } = useLive();
   const queued = queueStripText(queue);
   return (
-    <p className="flex items-center gap-2.5 text-[12px] text-subtle" aria-live="off">
+    <p className="flex items-center gap-2 text-[12px] whitespace-nowrap text-subtle" aria-live="off">
       <span className="relative inline-flex size-1.5 shrink-0">
         <span className={`absolute inset-0 rounded-full ${connected ? "bg-accent" : "bg-line-2"}`} />
         {pulse > 0 && <span key={pulse} className="landing-pulse absolute inset-0 rounded-full bg-accent opacity-0" />}
       </span>
-      <span>keep the code rolling</span>
-      <span className="text-line-2">—</span>
       <span className="font-mono tabular-nums text-muted">{formatCount(mergesToday)}</span>
       <span>{mergesToday === 1 ? "merge" : "merges"} today</span>
       <span className="text-line-2">·</span>
