@@ -591,6 +591,10 @@ async fn a_warm_redeploy_is_measured_and_held_to_a_ceiling() {
     let first = list.as_array().or_else(|| list["deployments"].as_array()).and_then(|v| v.first()).and_then(|d| d["id"].as_str()).unwrap_or_else(|| panic!("{list}")).to_string();
     let (_, log) = call(&w.api, "GET", &format!("{env}/deploys/{first}/logs?tail=400"), None, "application/json", None).await;
     assert!(log.as_array().unwrap().iter().any(|l| l["text"].as_str().unwrap_or("").contains("added 1 package")), "{log}");
+    // Its base is pinned to the digest BuildKit built it on (its `FROM … @sha256:…` line).
+    let (_, d) = call(&w.api, "GET", &format!("{env}/deploys/{first}"), None, "application/json", None).await;
+    let digest = d["plan"]["bases"][0]["digest"].as_str().unwrap_or_else(|| panic!("no base pinned: {d}"));
+    assert!(log.as_array().unwrap().iter().any(|l| l["text"].as_str().unwrap_or("").contains(&format!("FROM docker.io/library/node:22-slim@{digest}"))), "{digest}: {log}");
     let mut version = 0;
     let mut redeploy = async |fresh_builder: bool| -> (Phases, Value) {
         version += 1;
@@ -2515,7 +2519,7 @@ async fn a_build_reaches_public_hosts_and_nothing_of_the_hosts_or_a_private_netw
     let built = builder.build(&build(probe.clone()), &hub.sink("b1", apps_control::logs::Stream::Build), Default::default()).await;
     let first = began.elapsed();
     let log: String = hub.tail("b1", 500, None).await.into_iter().map(|l| l.text + "\n").collect();
-    assert_eq!(built.ok().as_deref(), Some(tag.as_str()), "{log}");
+    assert_eq!(built.ok().map(|b| b.image).as_deref(), Some(tag.as_str()), "{log}");
     let said = |w: &str| log.lines().filter(|l| l.ends_with(w)).count();
     assert_eq!((said("direct:closed"), said("proxied:closed"), said("public:open")), (3, 3, 1), "{log}");
     // (The step's own command is in the log too, with `$u` where its output has a URL.)
@@ -2894,7 +2898,7 @@ async fn a_fresh_builder_reads_the_projects_layers_from_roll_storage() {
         let built = builder.build(&job, &hub.sink(&key, apps_control::logs::Stream::Build), Default::default()).await;
         let took = began.elapsed();
         let log: String = hub.tail(&key, 2000, None).await.into_iter().map(|l| l.text + "\n").collect();
-        assert_eq!(built.ok().as_deref(), Some(tag.as_str()), "{log}");
+        assert_eq!(built.ok().map(|b| b.image).as_deref(), Some(tag.as_str()), "{log}");
         // The session never shows in what BuildKit printed.
         assert!(secrets.iter().all(|s| !log.contains(s.as_str())), "a credential in the build's log");
         (took, log, secrets)
