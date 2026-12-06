@@ -910,7 +910,17 @@ static TOOLS: &[Tool] = &[
             q("at", Ty::Str, "Who could at this time (RFC 3339) instead of now: for rules with hours"),
         ],
     ),
-    t("access_list_tokens", "List tokens", "Scoped tokens and OAuth connections you may see: name, rules, expiry, address limits, who made it and when it was last used (never a secret). A person sees their own.", "access", "GET", "/v1/access/tokens", &[q("product", Ty::Str, "Only tokens made for this product"), q("resource", Ty::Str, "Only tokens made for this resource (with product)"), q("kind", Ty::Str, "workload: CI and cluster logins (the latest 500) instead"), q("user", Ty::Str, "Only this person's (usr_…) tokens and connections")]),
+    t("access_list_tokens", "List tokens", "Scoped tokens and OAuth connections you may see, a page at a time, newest first: name, rules, expiry, address limits, who made it, when it was last used and its last 24 hours' requests (never a secret). A person sees their own. Answers {tokens, next}: pass next as after for the next page.", "access", "GET", "/v1/access/tokens", &[
+        q("product", Ty::Str, "Only tokens made for this product"),
+        q("resource", Ty::Str, "Only tokens made for this resource (with product)"),
+        q("kind", Ty::Str, "workload: CI and cluster logins instead"),
+        q("q", Ty::Str, "Only those whose name, id or hint holds this"),
+        q("user", Ty::Str, "Only this person's (usr_…) tokens and connections"),
+        q("status", Ty::Str, "live, suspended, revoked or expired; several joined by commas"),
+        q("hint", Ty::Str, "Only the token with this hint (rlt_…a1b2, as lists show it); never send a token itself"),
+        q("limit", Ty::Int, "At most this many (default 500, up to 1000)"),
+        q("after", Ty::Str, "The next a previous page answered"),
+    ]),
     t("access_get_token", "Get a token", "One token's rules, expiry, address limits, approvals for a while and last use (never its secret).", "access", "GET", "/v1/access/tokens/{id}", &[req("id", "Token id (tok_…)")]),
     t("access_tighten_token", "Propose narrower rules for a token", "A token's rules narrowed to what its requests used in the last days (never wider): the proposal, what it went by and the rules it's from. Proposing changes nothing; applying it is the operator's (the token's page, or roll token tighten --apply).", "access", "GET", "/v1/access/tokens/{id}/tighten", &[req("id", "Token id (tok_…)"), q("days", Ty::Int, "Days of activity to go by (1-90; default 30)")]),
     t("access_suspend_token", "Suspend a token", "Stop a token or connection now, keeping everything about it: from its next request it's refused with 401 suspended, until a person resumes it (its page, or roll token resume; never a tool). For one that looks compromised or misbehaves when revoking is too much. Needs admin on access over a token your rules cover, or a token you own or sponsor; the person who answers for it is told.", "access", "POST", "/v1/access/tokens/{id}/suspend", &[req("id", "Token id (tok_…)"), b("note", Ty::Str, "Why, for whoever resumes it (at most 300 characters)")]),
@@ -2085,6 +2095,7 @@ static TOOLS: &[Tool] = &[
     t("previews_read_mail", "Read a preview's mail", "One caught message as text.", "previews", "GET", "/v1/previews/{id}/mail/{mail}", &[req("id", "Preview id"), req("mail", "Message id from previews_list_mail")]),
     t("previews_list_notes", "A preview's notes", "Notes people left on a preview's pages through its feedback button and nobody has resolved yet: page, element, what they said, who, when (the latest 500), and each reviewer's own requests through roll in the 2 minutes before their note (requests: method, path, status, ms, and trace for previews_get_trace).", "previews", "GET", "/v1/previews/{id}/notes", &[req("id", "Preview id")]),
     t("previews_list_sessions", "A preview's kept sessions", "Team members' visits to a preview's pages that roll kept because something went wrong on them (the project's sessions rule): who, which page, why (error: an uncaught error; request: a request answered 400 or more; rage: repeated clicks; none: a sample), when, how long, newest first. Watching one is the dashboard's (a page's DOM for its player); a note left on one carries it.", "previews", "GET", "/v1/previews/{id}/sessions", &[req("id", "Preview id")]),
+    t("previews_project_sessions", "A project's kept sessions", "Team members' visits to the pages of every preview of a project that roll kept because something went wrong on them (an uncaught error, a request answered 400 or more, repeated clicks) or as a sample, newest first, a page at a time: each with its preview (preview, title, change, number), who (by), the page (path), why, when (at, ms), how long (ms), its first error's words (error) and how many errors and failed or slow requests its timeline holds. Filter by person (by), page (path, exact), why (error, request, rage, sample), preview, branch and time (since, until, ms); q searches the page and the errors' words. Only the previews this token reads. next is the after of the page that follows (null: the last); people lists who they're of. Watching one is the dashboard's.", "previews", "GET", "/v1/previews/projects/{project}/sessions", &[req("project", "Workspace project"), q("by", Ty::Str, "Only this person's (their handle)"), q("path", Ty::Str, "Only this page (its path, exactly)"), q("why", Ty::Choice(&["error", "request", "rage", "sample"]), "Only those kept for this"), q("preview", Ty::Str, "Only this preview's (its id)"), q("branch", Ty::Str, "Only the previews of this branch"), q("since", Ty::Int, "Kept after this (ms since the epoch)"), q("until", Ty::Int, "Kept up to this (ms since the epoch)"), q("q", Ty::Str, "Words in the page or its errors, any case (200 characters at most)"), q("limit", Ty::Int, "Sessions a page, 1 to 100 (50)"), q("after", Ty::Str, "The next of the page before")]),
     t("previews_project_notes", "A project's open preview notes", "The notes people left on the pages of every preview of a project that nobody has resolved yet, newest first, a page at a time: each with its preview (preview, title, change, repo, number), page, element, what they said, who, when, its replies, and unanswered when nobody but its author has said anything under it. Only the previews this token reads. next is the after of the page that follows (null: the last). previews_list_notes has one preview's, with its reviewer's requests.", "previews", "GET", "/v1/previews/projects/{project}/notes", &[req("project", "Workspace project"), q("state", Ty::Choice(&["open", "unanswered"]), "open (the default), or only the notes nobody has answered"), q("limit", Ty::Int, "Notes a page, 1 to 100 (50)"), q("after", Ty::Str, "The next of the page before")]),
     t("previews_note_crop", "A note's element, as its reviewer saw it", "The picture of the element a preview note is about, cropped from the page by roll's own browser at the reviewer's viewport after their last steps (previews_list_notes says crop and crop_as when there's one), as an image you can look at: what the note means by \"this\". 404 until a screenshot run has taken it.", "previews", "GET", "/v1/previews/{id}/notes/{note}/crop", &[req("id", "Preview id"), req("note", "Note id from previews_list_notes")]),
     t("previews_resolve_note", "Resolve a preview note", "Mark a note left on a preview page's feedback button as dealt with, so the page stops listing it (after fixing what it asked).", "previews", "POST", "/v1/previews/{id}/notes/{note}/resolve", &[req("id", "Preview id"), req("note", "Note id from previews_list_notes")]),
@@ -2305,6 +2316,7 @@ mod tests {
             let more: Vec<(&str, &str, Vec<String>)> = vec![
                 ("access_request_access", "for", keys(between(include_str!("../../roll-access/src/api.rs"), "fn request_duration(", "\n}\n"))),
                 ("access_list_approvals", "state", roll_access::store::APPROVAL_STATES.iter().map(|s| s.to_string()).collect()),
+                ("previews_project_sessions", "why", list(between(include_str!("../../roll-previews/src/api.rs"), "const SESSION_WHY", "];"))),
                 ("nosql_create_database", "dialect", list(between(include_str!("../../nosql-control/src/api.rs"), "\"dialects\": [", "]"))),
                 ("queues_declare_queue", "type", keys(between(include_str!("../../mq-core/src/queue/config.rs"), "impl QueueType {", "\n}\n"))),
                 ("queues_set_policy", "apply_to", list(between(include_str!("../../mq-mgmt/src/api/admin.rs"), "const APPLY_TO", "];"))),
@@ -3125,8 +3137,9 @@ mod tests {
             // A share link's guests' notes (`by` `guest:…`); across a project, every note and reply
             // on a fork's preview too (`a_projects_open_notes_across_its_previews`).
             "previews_list_notes", "previews_project_notes",
-            // A kept session's page path, as its page's recording names it.
-            "previews_list_sessions",
+            // A kept session's page path, as its page's recording names it; across a project,
+            // its errors' words too (`a_projects_sessions_list_only_what_the_caller_reads_and_filters`).
+            "previews_list_sessions", "previews_project_sessions",
         ];
         const NONE: &[(&str, &str)] = &[
             ("previews_delete", "roll's state of it"),

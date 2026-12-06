@@ -1,7 +1,7 @@
 import { useReducedMotion } from "@roll/brand";
-import { MessageSquarePlus, MousePointer2, Pause, Play } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
-import { type NoteRecording, type Pictures, type ReplayData, Stage, isShell, shell } from "@/lib/preview-recording";
+import { ArrowLeftRight, CircleAlert, MessageSquarePlus, MousePointer2, Pause, Play } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type NoteRecording, type Pictures, type ReplayData, Stage, isShell, shell, timeline, type TimelineEntry } from "@/lib/preview-recording";
 import { notePicture, noteRecording, sessionPicture, sessionRecording } from "@/lib/previews-api";
 import { MakeFlow } from "./preview-flows";
 import { errorText } from "./previews-common";
@@ -122,6 +122,9 @@ function Player({ data, picture, ends, onNote }: { data: ReplayData; picture: (n
   // How long the replay is (ms), and whether it holds anything to show.
   const [length, setLength] = useState(0);
   const [empty, setEmpty] = useState(false);
+  // Where the player starts on the recording's clock: the timeline's lines are from there on.
+  const [start, setStart] = useState<number | null>(null);
+  const lines = useMemo(() => (start === null ? [] : timeline(data.recording, start)), [data, start]);
 
   const go = useCallback((time: number) => {
     const s = stage.current;
@@ -138,6 +141,7 @@ function Player({ data, picture, ends, onNote }: { data: ReplayData; picture: (n
     const s = new Stage(doc, data.recording, data.origin, pictures.current);
     stage.current = s;
     setLength(s.end - s.start);
+    setStart(s.start);
     setEmpty(s.empty);
     setPlaying(false);
     go(s.end - s.start);
@@ -211,89 +215,154 @@ function Player({ data, picture, ends, onNote }: { data: ReplayData; picture: (n
   const scale = fit > 0 ? Math.min(1, fit / width) : 1;
   const time = view?.time ?? 0;
   return (
-    <div className="mt-1">
-      <div ref={wrap} className="relative overflow-hidden rounded-md border border-line-2 bg-canvas" style={{ height: Math.round(height * scale) }}>
-        <iframe
-          ref={frame}
-          title="The page as its reviewer had it"
-          sandbox="allow-same-origin"
-          srcDoc={shell(data.origin)}
-          referrerPolicy="no-referrer"
-          tabIndex={-1}
-          aria-hidden="true"
-          inert
-          onLoad={build}
-          className="pointer-events-none absolute top-0 left-0 origin-top-left border-0 bg-white"
-          style={{ width, height, transform: `scale(${scale})`, colorScheme: "light" }}
-        />
-        {/* Over the frame: the pointer never reaches the page's own links. */}
-        <div className="absolute inset-0" aria-hidden="true">
-          {view?.click && (
-            <span
-              key={view.click.t}
-              className={`absolute -mt-3 -ml-3 size-6 rounded-full border border-accent ${playing ? "replay-click" : "opacity-70"}`}
-              style={{ left: view.click.x * scale, top: view.click.y * scale }}
+    <div className="mt-1 @container">
+      <div className="flex flex-col gap-2 @3xl:flex-row">
+        <div className="min-w-0 flex-1">
+          <div ref={wrap} className="relative overflow-hidden rounded-md border border-line-2 bg-canvas" style={{ height: Math.round(height * scale) }}>
+            <iframe
+              ref={frame}
+              title="The page as its reviewer had it"
+              sandbox="allow-same-origin"
+              srcDoc={shell(data.origin)}
+              referrerPolicy="no-referrer"
+              tabIndex={-1}
+              aria-hidden="true"
+              inert
+              onLoad={build}
+              className="pointer-events-none absolute top-0 left-0 origin-top-left border-0 bg-white"
+              style={{ width, height, transform: `scale(${scale})`, colorScheme: "light" }}
             />
-          )}
-          {view?.pointer && (
-            <MousePointer2
-              className={`absolute top-0 left-0 size-3.5 fill-canvas text-fg ${playing ? "transition-transform duration-100 ease-linear" : ""}`}
-              strokeWidth={1.5}
-              style={{ transform: `translate(${view.pointer.x * scale}px, ${view.pointer.y * scale}px)` }}
+            {/* Over the frame: the pointer never reaches the page's own links. */}
+            <div className="absolute inset-0" aria-hidden="true">
+              {view?.click && (
+                <span
+                  key={view.click.t}
+                  className={`absolute -mt-3 -ml-3 size-6 rounded-full border border-accent ${playing ? "replay-click" : "opacity-70"}`}
+                  style={{ left: view.click.x * scale, top: view.click.y * scale }}
+                />
+              )}
+              {view?.pointer && (
+                <MousePointer2
+                  className={`absolute top-0 left-0 size-3.5 fill-canvas text-fg ${playing ? "transition-transform duration-100 ease-linear" : ""}`}
+                  strokeWidth={1.5}
+                  style={{ transform: `translate(${view.pointer.x * scale}px, ${view.pointer.y * scale}px)` }}
+                />
+              )}
+            </div>
+          </div>
+          <div className="mt-1.5 flex items-center gap-2">
+            {!reduced && (
+              <button
+                type="button"
+                aria-label={playing ? "Pause the replay" : "Play the replay"}
+                disabled={!view || empty || length === 0}
+                onClick={() => {
+                  // From the start again, once it's at the note.
+                  if (!playing && time >= length) go(0);
+                  setPlaying(!playing);
+                }}
+                className="grid size-6 shrink-0 place-items-center rounded-md border border-line-2 text-fg transition-colors hover:bg-fg/[0.05] disabled:opacity-40"
+              >
+                {playing ? <Pause className="size-3.5" strokeWidth={1.5} /> : <Play className="size-3.5" strokeWidth={1.5} />}
+              </button>
+            )}
+            <input
+              type="range"
+              aria-label="Where in the replay"
+              aria-valuetext={`${clock(time)} of ${clock(length)}`}
+              min={0}
+              max={SCRUB}
+              step={5}
+              value={length > 0 ? Math.round((time / length) * SCRUB) : SCRUB}
+              disabled={!view || empty || length === 0}
+              onChange={(e) => {
+                setPlaying(false);
+                go((Number(e.target.value) / SCRUB) * length);
+              }}
+              className="h-1 min-w-0 flex-1 accent-accent"
             />
-          )}
+            <span className="shrink-0 font-mono text-[10.5px] text-subtle tabular-nums">
+              {clock(time)} / {clock(length)}
+            </span>
+            {onNote && (
+              <button
+                type="button"
+                disabled={!view || empty}
+                onClick={() => stage.current && onNote(stage.current.start + at.current)}
+                className="flex h-6 shrink-0 items-center gap-1 rounded-md border border-line-2 px-2 text-[11px] text-soft transition-colors hover:bg-fg/[0.05] hover:text-fg disabled:opacity-40"
+              >
+                <MessageSquarePlus className="size-3.5" strokeWidth={1.5} />
+                Note this moment
+              </button>
+            )}
+          </div>
+          <p className="mt-1 text-[10.5px] text-subtle">
+            {empty ? "This replay holds nothing to show." : `${ends} Nothing they typed is in it, and nothing in it runs or loads from anywhere but the preview.`}
+            {data.outside && " Its page's words are from outside the team."}
+          </p>
         </div>
-      </div>
-      <div className="mt-1.5 flex items-center gap-2">
-        {!reduced && (
-          <button
-            type="button"
-            aria-label={playing ? "Pause the replay" : "Play the replay"}
-            disabled={!view || empty || length === 0}
-            onClick={() => {
-              // From the start again, once it's at the note.
-              if (!playing && time >= length) go(0);
-              setPlaying(!playing);
+        {lines.length > 0 && start !== null && (
+          <Timeline
+            lines={lines}
+            at={start + time}
+            onSeek={(t) => {
+              setPlaying(false);
+              go(Math.min(Math.max(0, t - start), length));
             }}
-            className="grid size-6 shrink-0 place-items-center rounded-md border border-line-2 text-fg transition-colors hover:bg-fg/[0.05] disabled:opacity-40"
-          >
-            {playing ? <Pause className="size-3.5" strokeWidth={1.5} /> : <Play className="size-3.5" strokeWidth={1.5} />}
-          </button>
-        )}
-        <input
-          type="range"
-          aria-label="Where in the replay"
-          aria-valuetext={`${clock(time)} of ${clock(length)}`}
-          min={0}
-          max={SCRUB}
-          step={5}
-          value={length > 0 ? Math.round((time / length) * SCRUB) : SCRUB}
-          disabled={!view || empty || length === 0}
-          onChange={(e) => {
-            setPlaying(false);
-            go((Number(e.target.value) / SCRUB) * length);
-          }}
-          className="h-1 min-w-0 flex-1 accent-accent"
-        />
-        <span className="shrink-0 font-mono text-[10.5px] text-subtle tabular-nums">
-          {clock(time)} / {clock(length)}
-        </span>
-        {onNote && (
-          <button
-            type="button"
-            disabled={!view || empty}
-            onClick={() => stage.current && onNote(stage.current.start + at.current)}
-            className="flex h-6 shrink-0 items-center gap-1 rounded-md border border-line-2 px-2 text-[11px] text-soft transition-colors hover:bg-fg/[0.05] hover:text-fg disabled:opacity-40"
-          >
-            <MessageSquarePlus className="size-3.5" strokeWidth={1.5} />
-            Note this moment
-          </button>
+            from={start}
+          />
         )}
       </div>
-      <p className="mt-1 text-[10.5px] text-subtle">
-        {empty ? "This replay holds nothing to show." : `${ends} Nothing they typed is in it, and nothing in it runs or loads from anywhere but the preview.`}
-        {data.outside && " Its page's words are from outside the team."}
-      </p>
     </div>
+  );
+}
+
+/** `POST /api/pay 502 · 1.2 s`. */
+function requestWords(l: Extract<TimelineEntry, { kind: "request" }>): string {
+  const took = l.ms >= 1000 ? `${(l.ms / 1000).toFixed(1)} s` : `${l.ms} ms`;
+  return `${l.method} ${l.path} ${l.status} · ${took}`;
+}
+
+/**
+ * A replay's errors and requests beside it (LogRocket's console and network tabs, PostHog's
+ * timeline): each at its moment, the ones the replay has passed brighter. Pressing one shows the
+ * page at that moment. The page's words are text and nothing else.
+ */
+function Timeline({ lines, at, from, onSeek }: { lines: TimelineEntry[]; at: number; from: number; onSeek: (t: number) => void }) {
+  const errors = lines.filter((l) => l.kind === "error").length;
+  const requests = lines.length - errors;
+  const current = lines.reduce((c, l, i) => (l.t <= at ? i : c), -1);
+  return (
+    <section aria-label="Errors and requests" className="min-w-0 @3xl:w-72 @3xl:shrink-0">
+      <p className="mb-1 text-[11px] text-subtle">
+        {[errors && `${errors} ${errors === 1 ? "error" : "errors"}`, requests && `${requests} failed or slow ${requests === 1 ? "request" : "requests"}`].filter(Boolean).join(", ")}
+      </p>
+      <ol className="max-h-72 space-y-px overflow-y-auto rounded-md border border-line-2 p-1">
+        {lines.map((l, i) => {
+          const words = l.kind === "error" ? l.text : requestWords(l);
+          const bad = l.kind === "error" || l.status >= 400;
+          return (
+            <li key={`${l.t}:${i}`}>
+              <button
+                type="button"
+                onClick={() => onSeek(l.t)}
+                aria-current={i === current || undefined}
+                aria-label={`${clock(l.t - from)} ${l.kind === "error" ? "Error" : "Request"}: ${words}`}
+                title={words}
+                className={`flex w-full items-start gap-1.5 rounded px-1.5 py-1 text-left text-[11.5px] transition-colors hover:bg-fg/[0.05] ${i === current ? "bg-fg/[0.06]" : ""} ${l.t <= at ? "text-soft" : "text-subtle"}`}
+              >
+                <span className="w-8 shrink-0 font-mono text-[10.5px] text-subtle tabular-nums">{clock(l.t - from)}</span>
+                {l.kind === "error" ? (
+                  <CircleAlert className="mt-px size-3.5 shrink-0 text-danger" strokeWidth={1.5} aria-hidden="true" />
+                ) : (
+                  <ArrowLeftRight className={`mt-px size-3.5 shrink-0 ${bad ? "text-danger" : "text-muted"}`} strokeWidth={1.5} aria-hidden="true" />
+                )}
+                <span className={`min-w-0 flex-1 break-words ${l.kind === "request" ? "font-mono text-[11px]" : ""}`}>{words}</span>
+              </button>
+            </li>
+          );
+        })}
+      </ol>
+    </section>
   );
 }

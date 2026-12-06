@@ -105,6 +105,7 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .route("/v1/previews/projects/{project}/settings", get(settings).put(put_settings))
         .route("/v1/previews/projects/{project}/usage", get(usage))
         .route("/v1/previews/projects/{project}/notes", get(project_notes))
+        .route("/v1/previews/projects/{project}/sessions", get(project_sessions))
         .route("/v1/previews/projects/{project}/mask-suggestions", get(mask_suggestions))
         .route("/v1/previews/projects/{project}/subset-estimate", post(subset_estimate))
         .route("/v1/previews/projects/{project}/bypass", get(bypass).post(rotate_bypass).delete(delete_bypass))
@@ -363,6 +364,69 @@ async fn project_notes(AxState(e): S, Path(project): Path<String>, Query(q): Que
     let mut v = json!({ "notes": notes, "next": next });
     mark_guests(&mut v);
     Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectSessionsQuery {
+    /// The person's handle.
+    by: Option<String>,
+    /// The page, exactly (its path).
+    path: Option<String>,
+    /// `error`, `request`, `rage` or `sample`.
+    why: Option<String>,
+    preview: Option<String>,
+    branch: Option<String>,
+    /// Kept after this and up to `until` (ms).
+    since: Option<i64>,
+    until: Option<i64>,
+    /// Words in the page or its errors' words.
+    q: Option<String>,
+    limit: Option<usize>,
+    /// The `next` of the page before.
+    after: Option<String>,
+}
+
+/// The most sessions a page of a project's list holds.
+const PROJECT_SESSIONS_MAX: usize = 100;
+/// Why a session was kept, as a project's list filters it (`sample`: nothing went wrong).
+const SESSION_WHY: [&str; 4] = ["error", "request", "rage", "sample"];
+
+/// A project's kept sessions across its previews, newest first, a page at a time (`{sessions,
+/// next, people, on, days}`): filtered by person, page, why, preview, branch and time, and
+/// searched in each one's page and errors (`q`). Only the previews the caller reads are read from,
+/// each asked as its notes are ([`reads`]), so a grant that names some of the project's previews
+/// sees those previews' sessions and no others. A fork's preview's are outside.
+async fn project_sessions(AxState(e): S, Path(project): Path<String>, Query(q): Query<ProjectSessionsQuery>, ext: axum::http::Extensions) -> crate::Result<Response> {
+    let limit = q.limit.unwrap_or(50).clamp(1, PROJECT_SESSIONS_MAX);
+    let after = match q.after.as_deref() {
+        None => None,
+        Some(a) => Some(a.split_once('.').and_then(|(at, id)| Some((at.parse::<i64>().ok()?, id.to_string()))).filter(|(_, id)| session_id_ok(id)).ok_or_else(|| Error::BadRequest("after is a page's next".into()))?),
+    };
+    let why = q.why.unwrap_or_default();
+    if !why.is_empty() && !SESSION_WHY.contains(&why.as_str()) {
+        return Err(Error::BadRequest(format!("why is error, request, rage or sample, not {why}")));
+    }
+    let words = q.q.unwrap_or_default();
+    if words.chars().count() > 200 {
+        return Err(Error::BadRequest("q is 200 characters at most".into()));
+    }
+    let filter = crate::store::SessionFilter { by: q.by.unwrap_or_default(), path: q.path.unwrap_or_default(), why, since: q.since.unwrap_or(0), until: q.until, after };
+    let (only_preview, only_branch) = (q.preview, q.branch);
+    let v = blocking(e, move |e| {
+        e.workspace_project(&project)?;
+        let rows: Vec<_> = e.store.rows(Some(&project))?.into_iter().filter(|r| only_preview.as_ref().is_none_or(|p| *p == r.id) && only_branch.as_ref().is_none_or(|b| r.branch.as_ref() == Some(b)) && reads(&ext, r)).collect();
+        let (sessions, next, people) = e.project_sessions(&project, &rows, filter, words.trim(), limit)?;
+        let rule = e.store.settings(&project)?.sessions;
+        Ok(json!({ "sessions": sessions, "next": next, "people": people, "on": rule.on, "days": rule.days }))
+    })
+    .await?;
+    let outside = v["sessions"].as_array().is_some_and(|s| s.iter().any(|s| s["outside"] == true));
+    let mut resp = ([(axum::http::header::CACHE_CONTROL, "private, no-store")], Json(v)).into_response();
+    if outside {
+        resp.headers_mut().insert(roll_auth::lockdown::OUTSIDE_HEADER, axum::http::HeaderValue::from_static("true"));
+    }
+    Ok(resp)
 }
 
 #[derive(Deserialize)]

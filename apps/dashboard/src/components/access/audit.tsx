@@ -28,11 +28,19 @@ export function Audit({ grant, product, resource }: { grant?: string; product?: 
   const [more, setMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  // A token's name is looked up on the server as it's typed (the list pages; it's never read whole).
   useEffect(() => {
-    accessApi.tokens().then(
-      (list) => setTokens(list.map((g) => ({ id: g.id, names: [g.name] }))),
-      () => {},
-    );
+    const t = tokenText.trim();
+    if (!t) return;
+    const timer = setTimeout(() => {
+      accessApi.tokens({ q: t, limit: 50 }).then(
+        (page) => setTokens(page.tokens.map((g) => ({ id: g.id, names: [g.name] }))),
+        () => {},
+      );
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [tokenText]);
+  useEffect(() => {
     accountsApi.users().then(
       (list) => setPeople(list.map((u) => ({ id: u.id, names: [u.handle, u.name, u.email] }))),
       () => {},
