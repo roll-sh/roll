@@ -7534,9 +7534,32 @@ impl Builder<'_, '_> {
                         built.node.hidden_cost += x;
                         return built;
                     }
-                    let saved = self.sub_alias.replace(info);
-                    let b = self.subquery_scan(built, addr(p));
+                    // (Above its scan the columns are the subquery's own, by its alias: the
+                    // order its rows come in too, convert_subquery_pathkeys.)
+                    let names: Vec<Name> = info.1.iter().map(|col| Name::col(&info.0, col)).collect();
+                    let renamed = names.len() == built.exported.len();
+                    let needed = self.needed.get(&addr(p)).cloned();
+                    let order = renamed.then(|| {
+                        let map: Vec<usize> = (0..names.len()).collect();
+                        self.subquery_order(&built, &map, &names, None, needed.as_ref())
+                    });
+                    let saved = self.sub_alias.replace(info.clone());
+                    let mut b = self.subquery_scan(built, addr(p));
                     self.sub_alias = saved;
+                    if let Some(order) = order {
+                        self.whole_vars.insert(quote_ident(&info.0), info.1.len());
+                        b.node.order = order;
+                        if self.o.verbose {
+                            b.node.output = names
+                                .iter()
+                                .enumerate()
+                                .filter(|(i, _)| needed.as_ref().is_none_or(|m| m.get(*i).copied().unwrap_or(true)))
+                                .map(|(_, n)| self.pick(n, Cx::Output))
+                                .collect();
+                        }
+                        b.internal = names.clone();
+                        b.exported = names;
+                    }
                     return b;
                 }
                 built
@@ -14139,8 +14162,9 @@ impl Builder<'_, '_> {
                 n.children.push(child.child("Subquery"));
                 c.node = n;
                 }
-                // (Above it, its columns are the subquery's.)
-                if setop && sub.is_some() {
+                // (Above it, its columns are the subquery's: a set operation's, and a
+                // subquery of windows' whose scan is made here.)
+                if sub.is_some() {
                     c.internal = names.clone();
                     c.exported = names;
                 }
