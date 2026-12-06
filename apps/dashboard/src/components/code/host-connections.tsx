@@ -1,5 +1,5 @@
 import { useNavigate } from "@tanstack/react-router";
-import { Check, Copy, Ellipsis, Plus, Trash2 } from "lucide-react";
+import { Check, Copy, Ellipsis, KeyRound, Plus, Trash2 } from "lucide-react";
 import { useRef, useState } from "react";
 import { Link } from "@/components/link";
 import { codeApi, type HostConnection, type HostKind, type Repo } from "@/lib/code-api";
@@ -8,7 +8,7 @@ import { realise, type RepoPick } from "@/lib/project-repos";
 import { formatCount } from "@/lib/search-clusters";
 import { RepoDetails } from "../workspace/new-repo";
 import { ago, btn, Connecting, danger, Panel, useCopy, useDismiss, walkArrows } from "../ui";
-import { HostCredentials, HostRepoList, Problem, useConnections, useHostKinds } from "./connect-host";
+import { HostCredentials, HostRepoList, Problem, ReplaceToken, useConnections, useHostKinds } from "./connect-host";
 import { HostIcon } from "./host-mark";
 
 type TokenHost = Exclude<HostKind, "github" | "git">;
@@ -26,8 +26,9 @@ function account(c: HostConnection): string | null {
  * An owner's connections to git hosts (docs/code/hosts.md, "Connections"): which hosts, as whom,
  * and the repositories each keeps connected. Adding one checks its token with the host; each
  * brings in more of its repositories, with the same list and form as a project's Add a
- * repository; removing one forgets the token and leaves its repositories on roll, disconnected,
- * until each is connected again. Only someone who manages the owner sees this.
+ * repository; one whose token the host refused says so and takes a new token in place; removing
+ * one forgets the token and leaves its repositories on roll, disconnected, until each is connected
+ * again. Only someone who manages the owner sees this.
  */
 export function HostConnections({ owner, repos = [], onMade }: { owner: string; /** The owner's repositories, for their imports' progress. */ repos?: Repo[]; /** A repository was brought in. */ onMade?: (r: Repo) => void }) {
   const { connections, error: loadError, reload } = useConnections(owner);
@@ -35,6 +36,7 @@ export function HostConnections({ owner, repos = [], onMade }: { owner: string; 
   const [adding, setAdding] = useState<TokenHost | "choose" | null>(null);
   const [removing, setRemoving] = useState<string | null>(null);
   const [bringing, setBringing] = useState<string | null>(null);
+  const [replacing, setReplacing] = useState<string | null>(null);
   const imports = new Map(repos.map((r) => [r.full_name, r.import]));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -149,6 +151,17 @@ export function HostConnections({ owner, repos = [], onMade }: { owner: string; 
                     {account(c)}
                     {c.created_by ? ` · added by ${c.created_by}` : ""} · {ago(c.created_at)}
                   </p>
+                  {c.refused_at && replacing !== c.id && (
+                    <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1.5 rounded-lg border border-danger/40 bg-danger/5 px-2.5 py-2 text-[12px] leading-snug">
+                      <span className="min-w-0 flex-1 text-muted">
+                        <span className="text-danger">{remoteHost(c)} refused this token</span> {ago(c.refused_at)}: it was revoked or expired.{" "}
+                        {c.repos.length > 0 ? `Nothing syncs with ${c.repos.length === 1 ? "its repository" : `its ${c.repos.length} repositories`} until it's replaced.` : ""}
+                      </span>
+                      <button type="button" onClick={() => setReplacing(c.id)} className={btn}>
+                        <KeyRound className="size-3.5" strokeWidth={1.5} /> Replace token
+                      </button>
+                    </div>
+                  )}
                   <div className="mt-2 flex flex-wrap items-center gap-1.5">
                     {c.repos.length === 0 && <span className="text-[11.5px] text-subtle">No repository yet.</span>}
                     {c.repos.map((full) => {
@@ -176,8 +189,24 @@ export function HostConnections({ owner, repos = [], onMade }: { owner: string; 
                     )}
                   </div>
                 </div>
-                {removing !== c.id && <RowMenu connection={c} onRemove={() => setRemoving(c.id)} />}
+                {removing !== c.id && <RowMenu connection={c} onRemove={() => setRemoving(c.id)} onReplace={() => setReplacing(c.id)} />}
               </div>
+              {replacing === c.id && (
+                <div className="rise mt-3 max-w-xl rounded-lg border border-line-2 bg-canvas p-3.5">
+                  <p className="mb-3 flex items-center gap-2 text-[13px] font-medium">
+                    <HostIcon kind={c.kind} className="size-4 text-muted" /> Replace the token for {connectionName(c)}
+                  </p>
+                  <ReplaceToken
+                    owner={owner}
+                    connection={c}
+                    onCancel={() => setReplacing(null)}
+                    onReplaced={() => {
+                      setReplacing(null);
+                      reload();
+                    }}
+                  />
+                </div>
+              )}
               {bringing === c.id && (
                 <BringIn
                   owner={owner}
@@ -257,8 +286,8 @@ function BringIn({ owner, connection, onClose, onMade }: { owner: string; connec
   );
 }
 
-/** A connection's quieter actions: its id for the CLI and the API, and removing it. */
-function RowMenu({ connection: c, onRemove }: { connection: HostConnection; onRemove: () => void }) {
+/** A connection's quieter actions: its id for the CLI and the API, a new token, and removing it. */
+function RowMenu({ connection: c, onRemove, onReplace }: { connection: HostConnection; onRemove: () => void; onReplace: () => void }) {
   const [open, setOpen] = useState(false);
   const root = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
@@ -286,6 +315,17 @@ function RowMenu({ connection: c, onRemove }: { connection: HostConnection; onRe
               <span className="block">{copied === c.id ? "Copied" : "Copy connection id"}</span>
               <span className="block truncate font-mono text-[10.5px] text-subtle">{c.id}</span>
             </span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className={item}
+            onClick={() => {
+              setOpen(false);
+              onReplace();
+            }}
+          >
+            <KeyRound className="size-3.5 text-muted" strokeWidth={1.5} /> Replace token
           </button>
           <button
             type="button"

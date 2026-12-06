@@ -139,18 +139,53 @@ impl Secrets {
         Ok(matches!(self.maker(by)?, Origin::Person(p) if p == user))
     }
 
+    /// The dynamic leases issued to `user` (or through a token of theirs) in `project` whose folder
+    /// they may no longer reveal, as they are now (a developer narrowed to `development`, an admin
+    /// made viewer): revoked at once, each audited, rather than left working until they expire.
+    /// Outside any transaction; one that can't be revoked now goes back to the sweeper.
+    fn revoke_narrowed_leases(&self, project: &str, user: &str) -> Result<()> {
+        let leases: Vec<(String, Option<String>, String, String, String)> = self.db.read(|c| {
+            c.query(
+                "SELECT l.id, l.issued_by, l.consumer, e.slug, COALESCE(l.path, '/') FROM leases l JOIN environments e ON e.id = l.env_id WHERE l.project_id = ? AND l.kind = 'dynamic' AND l.revoked_at IS NULL",
+                [project],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+        })?;
+        let roll = Caller::consumer("roll:members");
+        for (id, issued_by, consumer, env, path) in leases {
+            if !(issued_by.as_deref().map(|b| self.made_by(b, user)).transpose()?.unwrap_or(false) || self.made_by(&consumer, user)?) {
+                continue;
+            }
+            if self.maker_reaches(user, &[(Action::Reveal, Scope::at(project, &env, &path))])? {
+                continue;
+            }
+            match self.revoke_one(&id) {
+                Ok(true) => self.audit_now(project, &roll, "lease.revoke", Some(&env), Some(&path), &[], &format!("revoked {id}: {user} may no longer reveal {env}:{path}")),
+                Ok(false) => {}
+                // The sweeper tries again.
+                Err(e) => tracing::warn!(lease = %id, "revoking a narrowed member's lease: {e}"),
+            }
+        }
+        Ok(())
+    }
+
     /// `user`'s rights in `project` are what their session grant says now. Whatever they made,
     /// themselves or through a token of theirs (`token:tok_…` resolves to them through
     /// [`Secrets::maker`]):
     /// - no longer allowed to manage the project: the folders they shared with other projects stop
     ///   being shared (`exports`);
     /// - no longer a member: the one-time shares they made end, and the dynamic leases issued to
-    ///   them are revoked.
+    ///   them are revoked;
+    /// - still a member, narrowed: the dynamic leases issued to them where they may no longer
+    ///   reveal are revoked.
     pub fn member_changed(&self, project: &str, user: &str) -> Result<()> {
         if !is_person(user) || self.project(project).is_err() {
             return Ok(());
         }
         let member = self.session_grants_now(user)?.sees(project);
+        if member {
+            self.revoke_narrowed_leases(project, user)?;
+        }
         let manages = self.maker_reaches(user, &[(Action::Admin, Scope::whole(project))])?;
         if manages && member {
             return Ok(());

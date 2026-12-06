@@ -182,7 +182,15 @@ it("lucide icons are 14-16 px, never 12", () => {
  * canvas's cards (keys of their own), the drawer's backdrop, wrappers that stop a click reaching
  * the row they sit in, and tasks' error line, which a click dismisses.
  */
-const CLICK_ONLY_ALLOWED = new Set(["app-shell.tsx <div>", "apps/deployments.tsx <div>", "tasks/messages.tsx <span>", "tasks/schedules.tsx <div>", "tasks/tasks.tsx <p>"]);
+const CLICK_ONLY_ALLOWED = new Set([
+  "app-shell.tsx <div>",
+  "apps/deployments.tsx <div>",
+  "tasks/messages.tsx <span>",
+  "tasks/schedules.tsx <div>",
+  "tasks/tasks.tsx <p>",
+  // A README's body catches its own links' clicks (an Enter on a link is a click too).
+  "repo/sections.tsx <div>",
+]);
 
 it("rows and cells that open something on a click take the keyboard too", () => {
   const tags = new Set(["li", "tr", "td", "div", "span", "p", "section", "article", "img", "header", "footer", "label", "h2", "h3"]);
@@ -339,3 +347,24 @@ it("the project canvas's first load has no Base UI", () => {
   const found = reaching(["routes/app/projects/$id.tsx"], (spec) => spec.startsWith("@base-ui/"));
   expect(found, "Load the menu or dialog when it's first opened (`onDemand`, components/lazy-dialogs.tsx).").toEqual([]);
 });
+
+it("a native select says what it picks (a label, or aria-label where none shows)", () => {
+  const found: string[] = [];
+  for (const f of files) {
+    if (!f.src.includes("<select")) continue;
+    const s = ast(f);
+    walk(s, (n) => {
+      if (!(ts.isJsxOpeningElement(n) || ts.isJsxSelfClosingElement(n)) || n.tagName.getText() !== "select") return;
+      const props = n.attributes.properties;
+      if (props.some((a) => ts.isJsxSpreadAttribute(a) || ["aria-label", "aria-labelledby", "id"].includes(a.name?.getText() ?? ""))) return;
+      // Inside a <label>, or a `Field` that renders one (redis', queues'; tasks' `Field` is a div).
+      for (let p: ts.Node | undefined = n.parent; p; p = p.parent) {
+        if (!ts.isJsxElement(p)) continue;
+        const tag = p.openingElement.tagName.getText();
+        if (tag === "label" || (tag === "Field" && !f.rel.startsWith("tasks/"))) return;
+      }
+      found.push(`${f.rel}:${line(s, n)}`);
+    });
+  }
+  expect(found, "A `<select>` with no name reads as \"combo box\" to a screen reader (axe `select-name`, critical): wrap it in a `<label>` with its words, or give it `aria-label` when its row says it already.").toEqual([]);
+}, 30_000);

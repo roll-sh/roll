@@ -4,6 +4,7 @@ import { walkArrows } from "@/components/ui";
 import { codeApi, validOwnerName, validRepoName, type GithubRepo, type HostConnection, type HostKind, type Owner, type Repo } from "@/lib/code-api";
 import { connectionName, HOST_ORDER, HOSTS, hostName, remoteHost } from "@/lib/hosts";
 import { pickKey, type RepoPick } from "@/lib/project-repos";
+import { useSiteHost } from "@/lib/site";
 import { resourceKey } from "@/lib/workspace-resources";
 import { managesOrg, orgsApi, type Org } from "@/lib/orgs-api";
 import { addOrg, orgsState, scopedOrg } from "@/lib/org-scope";
@@ -16,7 +17,7 @@ import { HostIcon, RepoMark } from "../code/host-mark";
 import { NameHint, useOwnerName } from "../code/names";
 import { Skeleton } from "../loading";
 
-/** A step of connecting a repository from another host, in the picker's own box. */
+/** A step of connecting a repository from another host (`ConnectFlow`). */
 type Flow =
   /** A new connection to a host that takes a token. */
   | { at: "host"; kind: Exclude<HostKind, "github" | "git"> }
@@ -162,13 +163,12 @@ export function RepoPicker({
   const { hub, reload } = useGithub(owner, q);
   const [connecting, setConnecting] = useState(false);
   const [problem, setProblem] = useState<string | null>(githubProblem);
-  const kinds = useHostKinds();
-  const { connections, reload: reloadConnections } = useConnections(owner);
-  const [flow, setFlow] = useState<Flow | null>(null);
+  // Connecting a repository from another host, in the list's own box.
+  const [hosts, setHosts] = useState(false);
   const input = useRef<HTMLInputElement>(null);
   useEffect(() => {
-    if (autoFocus && !flow) requestAnimationFrame(() => input.current?.focus());
-  }, [autoFocus, flow]);
+    if (autoFocus && !hosts) requestAnimationFrame(() => input.current?.focus());
+  }, [autoFocus, hosts]);
   // Back from connecting GitHub: its answer has been read (`problem`), so the address is tidied.
   useEffect(() => {
     const url = new URL(window.location.href);
@@ -211,36 +211,16 @@ export function RepoPicker({
   const firstGithub = accounts.flatMap((a) => a.repos.filter((r) => !r.readOnly).map((r): RepoPick => ({ type: "github", installation: a.id, repo: r })))[0];
   const first: RepoPick | null = loose[0] ? { type: "existing", repo: loose[0] } : (firstGithub ?? (canMake ? { type: "new", name: fresh, visibility: "private" } : null));
   const has = (p: RepoPick) => taken?.has(pickKey(p)) ?? false;
-  // Every host this server connects to but GitHub (through its App) and a plain remote (last).
-  const tokenHosts = HOST_ORDER.filter((k): k is Exclude<HostKind, "github" | "git"> => k !== "github" && k !== "git" && !!kinds?.some((h) => h.kind === k && h.available));
-  const gitRemote = !!kinds?.some((h) => h.kind === "git" && h.available);
-  const mine = (connections ?? []).filter((c) => tokenHosts.includes(c.kind as never));
 
-  if (flow) {
-    const back = () => {
-      setFlow(flow.at === "hosts" ? null : { at: "hosts" });
-      reloadConnections();
-    };
-    const kind = flow.at === "host" ? flow.kind : flow.at === "repos" ? flow.connection.kind : flow.at === "git" ? "git" : null;
+  if (hosts)
     return (
-      <div className={`flex min-h-0 flex-col ${flowClassName ?? className}`} onKeyDown={(e) => e.key === "Escape" && (e.stopPropagation(), back())}>
-        <div className="flex shrink-0 items-center gap-2 border-b border-line px-2 py-2">
-          <button type="button" onClick={back} aria-label="Back" className="grid size-6 place-items-center rounded-md text-muted hover:bg-fg/[0.06] hover:text-fg">
-            <ArrowLeft className="size-3.5" />
-          </button>
-          {kind && <HostIcon kind={kind} className="size-3.5 shrink-0 text-muted" />}
-          <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium">
-            {flow.at === "hosts"
-              ? "Connect a repository"
-              : flow.at === "host"
-                ? `Connect ${HOSTS[flow.kind].name}`
-                : flow.at === "repos"
-                  ? connectionName(flow.connection)
-                  : "Any git remote"}
-          </span>
-        </div>
-        {flow.at === "hosts" ? (
-          <div className="rise min-h-0 flex-1 overflow-y-auto p-1 [scrollbar-width:none]" onKeyDown={walkArrows}>
+      <ConnectFlow
+        owner={owner}
+        className={flowClassName ?? className}
+        onExit={() => setHosts(false)}
+        onPick={onPick}
+        github={
+          <>
             <Row
               mark={<RepoMark host="github" />}
               title={connecting ? "Opening GitHub…" : "GitHub"}
@@ -259,60 +239,13 @@ export function RepoPicker({
               }
               disabled={hub.at === "loading" || hub.at === "none" || connecting || (hub.at === "disconnected" && !owner)}
               done={false}
-              onClick={() => (hub.at === "listed" ? setFlow(null) : connect())}
+              onClick={() => (hub.at === "listed" ? setHosts(false) : connect())}
             />
-            {mine.length > 0 && <Group>{owner}&apos;s connections</Group>}
-            {mine.map((c) => (
-              <Row
-                key={c.id}
-                mark={<RepoMark host={c.kind} />}
-                title={connectionName(c)}
-                sub={`Pick a repository${c.repos.length ? ` · ${c.repos.length} connected` : ""}`}
-                done={false}
-                onClick={() => setFlow({ at: "repos", connection: c })}
-              />
-            ))}
-            {tokenHosts.length > 0 && <Group>{mine.length ? "Another host" : "Other hosts"}</Group>}
-            {tokenHosts.map((k) => (
-              <Row
-                key={k}
-                mark={<RepoMark host={k} />}
-                title={HOSTS[k].name}
-                sub={!owner ? "Start a repository on roll first: it gives you a name here" : mine.some((c) => c.kind === k) ? "Another connection, with another token" : HOSTS[k].blurb}
-                disabled={!owner}
-                done={false}
-                onClick={() => setFlow({ at: "host", kind: k })}
-              />
-            ))}
-            {gitRemote && (
-              <>
-                <Group>Anything else</Group>
-                <Row mark={<RepoMark host="git" />} title="Any git remote" sub="By its HTTPS URL: history in, landings pushed back" done={false} onClick={() => setFlow({ at: "git" })} />
-              </>
-            )}
             {problem && <p className="px-2 py-2 text-[11.5px] text-danger">{problem}</p>}
-          </div>
-        ) : flow.at === "repos" ? (
-          <HostRepoList
-            key={flow.connection.id}
-            owner={owner}
-            connection={flow.connection}
-            className="min-h-0 flex-1"
-            onPick={(repo) => onPick({ type: "host", owner, connection: flow.connection, repo })}
-          />
-        ) : (
-          <div className="rise min-h-0 flex-1 overflow-y-auto p-3 [scrollbar-width:none]">
-            {flow.at === "host" ? (
-              <HostCredentials key={flow.kind} owner={owner} kind={flow.kind} onConnected={(connection) => setFlow({ at: "repos", connection })} />
-            ) : (
-              <GitRemoteForm onSubmit={(login) => onPick({ type: "git", ...login })} />
-            )}
-          </div>
-        )}
-      </div>
+          </>
+        }
+      />
     );
-  }
-
 
   return (
     <div className={`flex min-h-0 flex-col ${className}`} onKeyDown={walkArrows}>
@@ -409,7 +342,7 @@ export function RepoPicker({
       {/* Every other way in, always in reach however long the list: GitHub, the owner's connections, other hosts, any git remote. */}
       <button
         type="button"
-        onClick={() => setFlow({ at: "hosts" })}
+        onClick={() => setHosts(true)}
         className="flex shrink-0 items-center gap-2.5 border-t border-line px-3 py-2 text-left transition-colors hover:bg-fg/[0.04] focus-visible:bg-fg/[0.06]"
       >
         <span className="grid size-6 shrink-0 place-items-center rounded-md border border-line-2 bg-raised text-muted inset-shadow-highlight">
@@ -432,6 +365,105 @@ export function RepoPicker({
             <a href={hub.installUrl} target="_blank" rel="noreferrer" className="flex shrink-0 items-center gap-1 text-muted transition-colors hover:text-fg">
               {seesNothing ? "Install roll on GitHub" : "Give roll access on GitHub"} <ExternalLink className="size-3.5" />
             </a>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/**
+ * Connecting a repository from a host other than roll: `github` first when the caller lists GitHub
+ * (the Add menus do; the agents' Add a project lists GitHub itself), then `owner`'s connections,
+ * every other host this server connects to (a new connection, its token checked with the host),
+ * then any git remote. Picking a repository tells the caller, which makes it. Back from the list of
+ * hosts is `onExit`.
+ */
+export function ConnectFlow({
+  owner,
+  onPick,
+  onExit,
+  github,
+  className = "",
+}: {
+  owner: string;
+  onPick: (p: RepoPick) => void;
+  onExit: () => void;
+  /** GitHub's row (and why it can't be used, if it can't), when the caller offers it here. */
+  github?: ReactNode;
+  className?: string;
+}) {
+  const kinds = useHostKinds();
+  const { connections, reload } = useConnections(owner);
+  const [flow, setFlow] = useState<Flow>({ at: "hosts" });
+  // Every host this server connects to but GitHub (through its App) and a plain remote (last).
+  const tokenHosts = HOST_ORDER.filter((k): k is Exclude<HostKind, "github" | "git"> => k !== "github" && k !== "git" && !!kinds?.some((h) => h.kind === k && h.available));
+  const gitRemote = !!kinds?.some((h) => h.kind === "git" && h.available);
+  const mine = (connections ?? []).filter((c) => tokenHosts.includes(c.kind as never));
+  const back = () => {
+    if (flow.at === "hosts") return onExit();
+    setFlow({ at: "hosts" });
+    reload();
+  };
+  const kind = flow.at === "host" ? flow.kind : flow.at === "repos" ? flow.connection.kind : flow.at === "git" ? "git" : null;
+  return (
+    <div className={`flex min-h-0 flex-col ${className}`} onKeyDown={(e) => e.key === "Escape" && (e.stopPropagation(), back())}>
+      <div className="flex shrink-0 items-center gap-2 border-b border-line px-2 py-2">
+        <button type="button" onClick={back} aria-label="Back" className="grid size-6 place-items-center rounded-md text-muted hover:bg-fg/[0.06] hover:text-fg">
+          <ArrowLeft className="size-3.5" />
+        </button>
+        {kind && <HostIcon kind={kind} className="size-3.5 shrink-0 text-muted" />}
+        <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium">
+          {flow.at === "hosts" ? "Connect a repository" : flow.at === "host" ? `Connect ${HOSTS[flow.kind].name}` : flow.at === "repos" ? connectionName(flow.connection) : "Any git remote"}
+        </span>
+      </div>
+      {flow.at === "hosts" ? (
+        <div className="rise min-h-0 flex-1 overflow-y-auto p-1 [scrollbar-width:none]" onKeyDown={walkArrows}>
+          {github}
+          {mine.length > 0 && <Group>{owner}&apos;s connections</Group>}
+          {mine.map((c) => (
+            <Row
+              key={c.id}
+              mark={<RepoMark host={c.kind} />}
+              title={connectionName(c)}
+              sub={c.refused_at ? "The host refused its token: replace it on the owner's page" : `Pick a repository${c.repos.length ? ` · ${c.repos.length} connected` : ""}`}
+              done={false}
+              onClick={() => setFlow({ at: "repos", connection: c })}
+            />
+          ))}
+          {tokenHosts.length > 0 && <Group>{mine.length ? "Another host" : "Other hosts"}</Group>}
+          {tokenHosts.map((k) => (
+            <Row
+              key={k}
+              mark={<RepoMark host={k} />}
+              title={HOSTS[k].name}
+              sub={!owner ? "Start a repository on roll first: it gives you a name here" : mine.some((c) => c.kind === k) ? "Another connection, with another token" : HOSTS[k].blurb}
+              disabled={!owner}
+              done={false}
+              onClick={() => setFlow({ at: "host", kind: k })}
+            />
+          ))}
+          {gitRemote && (
+            <>
+              <Group>Anything else</Group>
+              <Row mark={<RepoMark host="git" />} title="Any git remote" sub="By its HTTPS URL: history in, landings pushed back" done={false} onClick={() => setFlow({ at: "git" })} />
+            </>
+          )}
+        </div>
+      ) : flow.at === "repos" ? (
+        <HostRepoList
+          key={flow.connection.id}
+          owner={owner}
+          connection={flow.connection}
+          className="min-h-0 flex-1"
+          onPick={(repo) => onPick({ type: "host", owner, connection: flow.connection, repo })}
+        />
+      ) : (
+        <div className="rise min-h-0 flex-1 overflow-y-auto p-3 [scrollbar-width:none]">
+          {flow.at === "host" ? (
+            <HostCredentials key={flow.kind} owner={owner} kind={flow.kind} onConnected={(connection) => setFlow({ at: "repos", connection })} />
+          ) : (
+            <GitRemoteForm onSubmit={(login) => onPick({ type: "git", ...login })} />
           )}
         </div>
       )}
@@ -539,6 +571,7 @@ const NEW_ORG = "+new";
 
 /** The owner's control, under the caller's own label: nothing until the owners are known. */
 export function OwnerField({ at }: { at: RepoOwner }) {
+  const site = useSiteHost();
   if (at.owners === null) return <Skeleton className="h-8 w-full rounded-lg" />;
   return (
     <>
@@ -576,9 +609,9 @@ export function OwnerField({ at }: { at: RepoOwner }) {
           />
           <span className="mt-1 block">
             {at.typed ? (
-              <NameHint status={at.status} available={`roll.sh/${at.typed} is yours`} />
+              <NameHint status={at.status} available={`${site}/${at.typed} is yours`} />
             ) : (
-              <span className="block h-4 text-[11px] text-subtle">{at.first ? "Your repositories sit under it: roll.sh/name." : "Its repositories sit under it: roll.sh/name."}</span>
+              <span className="block h-4 text-[11px] text-subtle">{at.first ? `Your repositories sit under it: ${site}/name.` : `Its repositories sit under it: ${site}/name.`}</span>
             )}
           </span>
         </>

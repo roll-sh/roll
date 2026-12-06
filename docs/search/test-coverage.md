@@ -79,6 +79,11 @@ token) and `pnpm test:mcp-sweep` (every route with a tool answers its tool's arg
 | `DELETE /v1/search/clusters/{id}/alerts/{rule}` | **gap**: only the MCP sweep calls it |
 | `POST /v1/search/clusters/{id}/alerts/{rule}/test` | `control.rs::health_alerts_fire_and_recover_once_each`, dashboard `performance.test.tsx` |
 | `GET /v1/search/clusters/{id}/alerts/{rule}/deliveries` | `control.rs::health_alerts_fire_and_recover_once_each` |
+| `GET /v1/search/clusters/{id}/export` | `control.rs::an_export_pushes_metrics_slow_logs_and_audit_over_otlp` (each stream's state, never a header's value or the URL's query; a stranger's 404), `rolld/tests/auth.rs::every_control_plane_route_needs_the_operator_token` (a read token reads it) |
+| `PUT /v1/search/clusters/{id}/export` | `control.rs::an_export_pushes_metrics_slow_logs_and_audit_over_otlp` (all three streams delivered to a fake collector once each, its headers sent and sealed, a held batch's backoff and `Retry-After`, the read positions across a restart), `control.rs::an_export_to_a_private_address_is_refused`, `control.rs::a_new_collector_never_gets_the_old_ones_key`, `control.rs::a_batch_too_large_for_the_collector_is_halved`, `rolld/tests/auth.rs::every_control_plane_route_needs_the_operator_token` (admin only; a token for another cluster gets 403) |
+| `DELETE /v1/search/clusters/{id}/export` | `control.rs::an_export_pushes_metrics_slow_logs_and_audit_over_otlp`, `rolld/tests/auth.rs::every_control_plane_route_needs_the_operator_token` (admin only) |
+| `POST /v1/search/clusters/{id}/export/test` | `control.rs::an_export_pushes_metrics_slow_logs_and_audit_over_otlp` (queued, sent by the worker, its outcome shown; a second at once refused), `rolld/tests/auth.rs::every_control_plane_route_needs_the_operator_token` (a read token gets 403) |
+| `POST /v1/search/clusters/{id}/export/streams/{stream}/skip` | `control.rs::a_refused_batch_holds_its_stream_until_an_admin_skips_it` (a 413 of one record and an unreadable audit object held and shown, skipped once, a stranger's 404, nothing held 409; a maker who may no longer administer pauses it), `control.rs::a_skip_drops_only_the_refused_batch`, `control.rs::a_pause_keeps_a_held_batch_visible_and_skippable`, `rolld/tests/auth.rs::every_control_plane_route_needs_the_operator_token` (admin only) |
 | `PUT /v1/search/clusters/{id}/remotes/{alias}` | `control.rs::results_across_clusters_equal_one_clusters`, `control.rs::cross_cluster_search_between_linked_clusters`, `control.rs::opensearch_flavor_clusters_link_with_the_remotes_own_mappings`, `control.rs::following_is_decided_on_the_leader_and_ends_with_its_grant`, +6 more |
 | `DELETE /v1/search/clusters/{id}/remotes/{alias}` | `control.rs::cross_cluster_search_between_linked_clusters`, `control.rs::opensearch_flavor_clusters_link_with_the_remotes_own_mappings`, `control.rs::following_is_decided_on_the_leader_and_ends_with_its_grant` |
 | `GET /v1/search/clusters/{id}/indices/{index}` | `control.rs::names_are_authorized_as_the_request_resolves_them`, `control.rs::opensearch_flavor_clusters_link_with_the_remotes_own_mappings` |
@@ -159,6 +164,9 @@ The routes search keeps without a tool (credentials, the operator's) are in
 | `search_delete_alert` | `DELETE /v1/search/clusters/{cluster}/alerts/{rule}` | — | **gap** |
 | `search_test_alert` | `POST /v1/search/clusters/{cluster}/alerts/{rule}/test` | — | yes |
 | `search_alert_deliveries` | `GET /v1/search/clusters/{cluster}/alerts/{rule}/deliveries` | — | yes |
+| `search_get_export` | `GET /v1/search/clusters/{cluster}/export` | — | yes |
+| `search_delete_export` | `DELETE /v1/search/clusters/{cluster}/export` | — | yes |
+| `search_test_export` | `POST /v1/search/clusters/{cluster}/export/test` | — | yes |
 | `search_unlink_remote` | `DELETE /v1/search/clusters/{cluster}/remotes/{alias}` | — | yes |
 | `search_revoke_key` | `DELETE /v1/search/clusters/{cluster}/keys/{key}` | — | yes |
 | `search_list_browser_keys` | `GET /v1/search/clusters/{cluster}/browser-keys` | — | yes |

@@ -226,6 +226,64 @@ export function HostCredentials({
   );
 }
 
+/**
+ * A new token for a connection, in place (one its host refused, or rotated): the same host, address
+ * and workspace, and the API keeps it only when it acts as the account the connection was made as,
+ * so its repositories stay where they are.
+ */
+export function ReplaceToken({ owner, connection: c, onReplaced, onCancel }: { owner: string; connection: HostConnection; onReplaced: () => void; onCancel: () => void }) {
+  const kind = c.kind as Exclude<HostKind, "github" | "git">;
+  const host = HOSTS[kind];
+  const at = Math.max(0, host.credentials.findIndex((x) => (x.scheme ?? null) === (c.scheme ?? null)));
+  const cred = host.credentials[at];
+  const [email, setEmail] = useState(c.username ?? "");
+  const [token, setToken] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const ready = !!token.trim() && (!cred.email || !!email.trim());
+  // Who the token must act as, by a name a person knows (Bitbucket's account is a uuid).
+  const who = c.kind === "bitbucket" ? c.username : c.account;
+  const submit = async () => {
+    if (!ready || busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await codeApi.replaceHostToken(owner, c.id, { token: token.trim(), ...(cred.email ? { username: email.trim() } : {}) });
+      onReplaced();
+    } catch (e) {
+      setError(message(e));
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="space-y-3" onKeyDown={enterSubmits(ready && !busy, () => void submit())}>
+      <Guide kind={kind} scheme={at} base={c.base_url} workspace={c.workspace ?? ""} />
+      {cred.email && (
+        <Labelled label="Atlassian account email">
+          {(id) => <input id={id} type="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="you@example.com" spellCheck={false} autoComplete="email" className={field} />}
+        </Labelled>
+      )}
+      <TokenField
+        label={`New ${cred.label.toLowerCase()}`}
+        value={token}
+        onChange={setToken}
+        placeholder={cred.placeholder}
+        hint={who ? `It must act as ${who}, as the old one did, so its repositories stay where they are.` : "Its repositories stay connected, so it must reach each of them as the old one did."}
+      />
+      {error && <Problem>{error}</Problem>}
+      <div className="flex items-center gap-2">
+        <button type="button" onClick={onCancel} className="h-7 rounded-md px-2 text-[12px] text-muted hover:bg-fg/[0.05] hover:text-fg">
+          Cancel
+        </button>
+        <span className="ml-auto" />
+        <Submit busy={busy} disabled={!ready} busyLabel={`Checking with ${host.name}…`} onClick={() => void submit()}>
+          Replace token
+        </Submit>
+      </div>
+    </div>
+  );
+}
+
 /** Which token to create, with which scopes, and a link to the host's own page for it. */
 function Guide({ kind, scheme, base, workspace }: { kind: Exclude<HostKind, "github" | "git">; scheme: number; base: string; workspace: string }) {
   const cred = HOSTS[kind].credentials[scheme];

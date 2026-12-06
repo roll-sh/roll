@@ -214,7 +214,7 @@ pub struct Preview {
     pub window_days: u32,
     /// Whether the delete needs `?confirm=<slug>`: protected, or something breaks.
     pub confirm: bool,
-    /// Whether the delete opens a change request (protected with approvals).
+    /// Whether the delete opens a change request (protected with approvals, or a folder policy in it).
     pub needs_request: bool,
     pub approvals: i64,
     pub breaks: Vec<Break>,
@@ -273,16 +273,17 @@ impl Secrets {
     pub fn env_deletion(&self, project: &str, slug: &str, caller: &Caller) -> Result<Preview> {
         caller.need(Action::Delete, &Scope::env(project, slug))?;
         let dek = self.project(project)?;
-        let (env, secrets) = self.db.read(|c| {
+        let (env, secrets, folder_gated) = self.db.read(|c| {
             let env = envs::by_slug(c, project, slug)?;
             let secrets: i64 = c.query_row("SELECT COUNT(*) FROM secrets WHERE env_id = ? AND owner = ''", [&env.id], |r| r.get(0))?;
-            Ok::<_, Error>((env, secrets))
+            let gated = !crate::folder_policy::all(c, &env.id)?.is_empty();
+            Ok::<_, Error>((env, secrets, gated))
         })?;
         let standard = env.kind == envs::Kind::Standard;
         let breaks = if standard { self.env_breaks(&env, &dek, caller)? } else { vec![] };
         Ok(Preview {
             confirm: standard && (env.protected || !breaks.is_empty()),
-            needs_request: standard && env.needs_request(),
+            needs_request: standard && (env.needs_request() || folder_gated),
             approvals: env.approvals,
             window_days: if standard { self.window_days() } else { 0 },
             environment: env.slug,
