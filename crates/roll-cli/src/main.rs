@@ -170,14 +170,15 @@ enum Cmd {
     /// roll's own accounts: invite people to sign in (the operator's, or an admin's).
     #[command(subcommand, alias = "account")]
     Accounts(accounts::Accounts),
-    /// Time-boxed elevation: ask for more on a project for a while, see and end your elevations
-    /// (docs/members-v1-1.md). Your sessions and `roll login` use one; your other tokens don't.
+    /// Access: who can do something (`who-can`), what a change would do (`simulate`), the audit
+    /// log (`audit`) and where it streams (`sinks`), roll's rules for every token (`policy`), and
+    /// time-boxed elevation (`request`, `elevations`, `end`; docs/members-v1-1.md).
     #[command(subcommand)]
     Access(members::Access),
     /// Scoped tokens: what an agent, a CI job or a script may do (`create`, `list`, `revoke`, …).
     #[command(subcommand, alias = "tokens")]
     Token(access::Token),
-    /// roll's MCP server: client config, approvals waiting for you, the audit log.
+    /// roll's MCP server: client config, approvals waiting for you, the gateway's upstreams.
     #[command(subcommand)]
     Mcp(access::Mcp),
     /// Sign this CLI in to roll through your browser: you choose what it may do, and commands

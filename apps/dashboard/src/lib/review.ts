@@ -11,6 +11,7 @@ import type {
   Review,
   Reviewer,
   ReviewRules,
+  ReviewSource,
   ReviewStatus,
   ReviewSummary,
   Thread,
@@ -190,9 +191,9 @@ export function reviewerName(r: Pick<Reviewer, "name"> | string) {
 }
 
 /** `user` / `agent` / `app` / `roll`, plus `github` for ingested records. */
-export function reviewerBadges(r: Reviewer, source: "roll" | "github") {
+export function reviewerBadges(r: Reviewer, source: ReviewSource) {
   const badges: string[] = [r.kind];
-  if (source === "github") badges.push("github");
+  if (source !== "roll") badges.push(source);
   return badges;
 }
 

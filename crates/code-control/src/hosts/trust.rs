@@ -119,15 +119,16 @@ pub(crate) async fn account(code: &Code, side: &HostSide) -> Result<Account> {
         _ => {}
     }
     let Some(conn) = side.remote.connection.as_deref() else { return Ok(Account::Never("a plain git remote has no account".into())) };
+    let asked = crate::db::now();
     match side.forge.whoami().await {
         Ok(me) => {
-            super::connections::set_account(code, conn, Ok(&me))?;
+            super::connections::set_account(code, conn, asked, Ok(&me))?;
             Ok(Account::Known(me))
         }
         Err(e @ (code_forge::ForgeError::Transient(_) | code_forge::ForgeError::RateLimited { .. })) => Ok(Account::Later(e.to_string())),
         Err(e) => {
             let why = super::connections::never_note(&e);
-            super::connections::set_account(code, conn, Err(&why))?;
+            super::connections::set_account(code, conn, asked, Err(&why))?;
             Ok(Account::Never(why))
         }
     }

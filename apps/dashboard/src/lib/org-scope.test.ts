@@ -1,0 +1,27 @@
+import { expect, it } from "vitest";
+import { inContext } from "./org-scope";
+import type { WorkspaceProject } from "./workspace-api";
+import type { ResourceView } from "./workspace-resources";
+
+const project = (id: string, owner: string, refs: string[]): WorkspaceProject =>
+  ({ id, owner, name: id, description: "", icon: null, created_at: 0, resources: refs.map((ref) => ({ kind: "redis", ref, x: 0, y: 0, added_at: 0 })) }) as WorkspaceProject;
+const view = (ref: string) => [`redis:${ref}`, { kind: "redis", ref, name: ref } as ResourceView] as const;
+
+/** An org's Home lists only the org's projects, resources and secrets; a person's own lists theirs,
+ * what's on no project, and secrets of projects the workspace no longer knows (deleted ones). */
+it("Home in a context reads that context's projects only", () => {
+  const all = [project("prj_shop", "usr_grace", ["rdb_1"]), project("prj_team", "org_polish", ["rdb_2"])];
+  const inventory = new Map([view("rdb_1"), view("rdb_2"), view("rdb_loose")]);
+
+  const org = inContext(all, inventory, "org_polish");
+  expect(org.projects.map((p) => p.id)).toEqual(["prj_team"]);
+  expect([...org.inventory.keys()]).toEqual(["redis:rdb_2"]);
+  expect(org.loose).toEqual([]);
+  expect([org.shows("prj_team"), org.shows("prj_shop"), org.shows("prj_deleted")]).toEqual([true, false, false]);
+
+  const mine = inContext(all, inventory, "personal");
+  expect(mine.projects.map((p) => p.id)).toEqual(["prj_shop"]);
+  expect([...mine.inventory.keys()]).toEqual(["redis:rdb_1", "redis:rdb_loose"]);
+  expect(mine.loose.map((v) => v.ref)).toEqual(["rdb_loose"]);
+  expect([mine.shows("prj_shop"), mine.shows("prj_team"), mine.shows("prj_deleted")]).toEqual([true, false, true]);
+});

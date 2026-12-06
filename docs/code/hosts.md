@@ -258,9 +258,19 @@ checks the token with the host before it keeps it. The token is sealed with `ROL
 bound to its row, and is never answered, logged or put in an error. Only the owner manages
 connections (`Code::manages`); agent tokens can't. Removing a connection disconnects the repos
 that use it, and their mirrors pause, until they're connected again through another of the
-owner's connections (`roll code reconnect`, `PUT …/remote`): after a token is rotated, or to
-use another account. Two owners may each connect the same repository with credentials of their
-own; one owner connects it once.
+owner's connections (`roll code reconnect`, `PUT …/remote`), to use another account. Two owners
+may each connect the same repository with credentials of their own; one owner connects it once.
+
+When the host refuses a connection's token (revoked or expired), roll notes it on the connection
+(`refused_at`) the next time a reconcile or the picker calls the host with it. Replace the token in
+place (`roll code hosts token`, `PUT …/hosts/{id}`) and the repositories stay connected: the host
+must take the new token, and it must act as the account the connection was made as, by the host's
+id for the account where it has one, else by its name. A token of another account would quietly
+move every repository connected through the connection to that account, so roll refuses it (409):
+add it as a new connection and reconnect the repositories you mean to move. A connection whose host
+never said who its token is takes a new token only when that token reaches each of its repositories
+as the same repository (by the host's id). Once it's kept, the connection's repositories look at
+the host at once, and their mirrors retry within their backoff (30 seconds at most).
 
 ```sh
 roll code hosts                                   # what roll connects to
@@ -271,7 +281,8 @@ roll code hosts list acme                         # its connections
 roll code hosts repos acme hc_…                   # what one reaches
 roll code create acme/app --host hc_… --path group/app
 roll code create acme/tool --remote https://git.example.com/acme/tool.git [--username u]   # a token: ROLL_HOST_TOKEN
-roll code reconnect acme/app --host hc_…          # through another connection (a rotated token)
+roll code reconnect acme/app --host hc_…          # through another connection (another account)
+roll code hosts token acme hc_…                   # replace its token (same account); from ROLL_HOST_TOKEN or stdin
 roll code hosts remove acme hc_…                  # its repos stay, disconnected, until reconnected
 ```
 
@@ -294,7 +305,8 @@ go with the repo.
   rail carries the same in three lines.
 - **Connected hosts.** The owner's page lists its connections (host, address, account, the
   repositories using each, with an import's progress), adds one, and removes one after saying
-  what happens to its repositories. *Bring in a repository* on a connection opens its
+  what happens to its repositories. A connection whose token the host refused says so in its row
+  and offers *Replace token* there. *Bring in a repository* on a connection opens its
   repositories in place, with the same list and form as *Add a repository*; what it makes
   belongs to the owner and goes on no project's canvas. A connection's id (`hc_…`, for the CLI
   and the API) is in its row's menu.

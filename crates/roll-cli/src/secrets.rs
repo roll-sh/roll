@@ -1333,7 +1333,8 @@ pub enum Requests {
         reason: Option<String>,
     },
     Close { id: String },
-    /// Ask the reviewers again after a reject (its author, or an admin): the rejects are dropped.
+    /// Ask the reviewers again after a reject (its author; someone else's, a standing admin signed in):
+    /// every review is dropped, approvals too, so each approver decides again.
     Reopen { id: String },
 }
 

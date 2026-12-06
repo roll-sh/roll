@@ -5,7 +5,7 @@ import type { AlertRule } from "@/lib/search-alerts";
 import type { SearchCluster } from "@/lib/search-api";
 import { PerformanceTab } from "./performance";
 
-const api = vi.hoisted(() => ({ metrics: vi.fn(), slowlog: vi.fn(), alerts: vi.fn(), testAlert: vi.fn() }));
+const api = vi.hoisted(() => ({ metrics: vi.fn(), slowlog: vi.fn(), alerts: vi.fn(), testAlert: vi.fn(), export: vi.fn(async () => ({ export: null })), prometheusUrl: (id: string) => `http://roll.test/v1/search/clusters/${id}/metrics/prometheus` }));
 vi.mock("@/lib/search-api", async (orig) => ({ ...(await orig<typeof import("@/lib/search-api")>()), searchApi: api }));
 
 const cluster = { id: "c1", name: "logs", flavor: "elasticsearch" } as unknown as SearchCluster;

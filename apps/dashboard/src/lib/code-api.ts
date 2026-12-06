@@ -175,6 +175,10 @@ export interface HostConnection {
   account_note: string | null;
   /** Which product a gitea-kind host is (Gitea or Forgejo); null when unknown. */
   product: "gitea" | "forgejo" | null;
+  /** When the host last refused the token (revoked, expired); null once a call with it works or it's replaced. */
+  refused_at?: number | null;
+  /** When the token was last replaced in place. */
+  replaced_at?: number | null;
   /** `owner/name` of the repos connected through it. */
   repos: string[];
 }
@@ -852,7 +856,8 @@ export interface Reviewer {
 }
 
 export type Verdict = "approve" | "request_changes" | "comment";
-export type ReviewSource = "roll" | "github";
+/** Where a review or comment was made: roll, or the host whose record it came from. */
+export type ReviewSource = "roll" | Exclude<HostKind, "git">;
 
 export interface Review {
   id: string;
@@ -868,8 +873,8 @@ export interface Review {
   url: string | null;
   /** Its author can't push to the repo (MCP's lockdown withholds it). */
   outside?: boolean;
-  /** Its verdict counts toward the rules; false for reviews shown for information (Gitea's and
-   * Forgejo's). Absent on older servers: counts. */
+  /** Its verdict counts toward the rules; false for reviews shown for information (Gitea's,
+   * Forgejo's and Bitbucket Data Center's). Absent on older servers: counts. */
   decides?: boolean;
   /** It reviewed an older revision. */
   stale: boolean;
@@ -1834,6 +1839,9 @@ export function createCodeApi(
     /** Connect a repo to its host again: another of the owner's connections, the one it has (`{}`), or a plain remote's new login. */
     reconnectRepo: (repo: string, input: { connection?: string; username?: string; token?: string } = {}) => call<Repo>("PUT", `${rp(repo)}/remote`, input),
     deleteHostConnection: (owner: string, id: string) => call<void>("DELETE", `/v1/code/owners/${enc(owner)}/hosts/${enc(id)}`),
+    /** A connection's token replaced in place: the host must take it, as the same account. */
+    replaceHostToken: (owner: string, id: string, input: { token: string; username?: string; scheme?: string }) =>
+      call<Omit<HostConnection, "repos">>("PUT", `/v1/code/owners/${enc(owner)}/hosts/${enc(id)}`, input),
     hostRepos: (owner: string, id: string, q: { search?: string; cursor?: string; limit?: number } = {}) =>
       call<{ repos: HostRepo[]; next: string | null }>("GET", `/v1/code/owners/${enc(owner)}/hosts/${enc(id)}/repos${qs(q)}`),
 

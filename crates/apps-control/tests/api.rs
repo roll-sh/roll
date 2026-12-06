@@ -9334,6 +9334,74 @@ async fn a_link_to_a_template_database_reads_its_credentials_after_they_move() {
     assert_eq!(body["vars"]["WHO"], "app", "{body}");
 }
 
+/// MongoDB from its template (README, "MongoDB"): a private TCP image service on a volume, its
+/// root password generated and sealed, which can't be made public. A service that links it gets
+/// `MONGODB_URL` (against `admin`) and its parts, read at each deploy from wherever the database's
+/// own variables are: after they move into its roll secrets folder, a password changed there is
+/// what the next deploy of the linked service reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_mongodb_template_makes_a_private_database_a_link_reaches() {
+    use apps_control::integrations::{FolderVar, FolderWrite, SecretVar};
+    struct Folders;
+    // Each service's folder: (service, name, value, sensitive).
+    static KEYS: Mutex<Vec<(String, String, String, bool)>> = Mutex::new(Vec::new());
+    #[async_trait]
+    impl apps_control::integrations::SecretSource for Folders {
+        fn name(&self) -> &'static str {
+            "fake"
+        }
+        async fn resolve(&self, _: &str, _: &str, service: &str) -> anyhow::Result<Vec<SecretVar>> {
+            Ok(KEYS.lock().iter().filter(|k| k.0 == service).map(|(_, name, value, sensitive)| SecretVar { name: name.clone(), value: value.clone(), link: None, sensitive: *sensitive, plain: false, binding: None, folder: true }).collect())
+        }
+        async fn folder_available(&self, _: &str, _: &str, _: &str) -> bool {
+            true
+        }
+        async fn write_folder(&self, _: apps_control::integrations::Asker<'_>, _: &str, _: &str, service: &str, set: Vec<FolderVar>, _: Vec<String>, _: bool, _: &str) -> anyhow::Result<FolderWrite> {
+            KEYS.lock().extend(set.into_iter().map(|v| (service.to_string(), v.name, v.value, v.sensitive)));
+            Ok(FolderWrite::Applied { seq: 1 })
+        }
+    }
+    let w = world_full(|_| {}, false, |d| d.secrets = Arc::new(Folders)).await;
+    let (st, e) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "open", "template": "mongodb", "run": {"public": true} }))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{e}");
+    let (st, db) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "db", "template": "mongodb" }))).await;
+    assert_eq!(st, StatusCode::CREATED, "{db}");
+    let id = db["id"].as_str().unwrap().to_string();
+    assert_eq!((&db["template"], db["source"]["image"].as_str()), (&json!("mongodb"), Some(apps_build::templates::MONGODB_IMAGE)), "{db}");
+    let run = &db["run"];
+    assert_eq!((&run["port"], &run["tcp"], &run["public"], &run["volume"]["mount"]), (&json!(27017), &json!(true), &json!(false), &json!("/data/db")), "{run}");
+    settled(&w, &id, "production", db["environments"][0]["latest"]["id"].as_str().unwrap()).await;
+    let base = format!("/v1/apps/services/{id}/environments/production");
+    let (_, listed) = call(&w.api, "GET", &format!("{base}/variables"), None).await;
+    assert!(listed["vars"].as_array().unwrap().iter().any(|x| x["name"] == "MONGO_INITDB_ROOT_PASSWORD" && x["sealed"] == true), "{listed}");
+
+    // A linked service gets the database's URL and its parts.
+    let (app, _) = image_service(&w, "blog", json!({"port": 80})).await;
+    let app_id = app["id"].as_str().unwrap().to_string();
+    let (st, l) = call(&w.api, "PUT", &format!("/v1/apps/services/{app_id}/links/service/{id}"), Some(json!({}))).await;
+    assert_eq!((st, &l["vars"]), (StatusCode::OK, &json!(["MONGODB_URL", "MONGODB_HOST", "MONGODB_PORT", "MONGODB_USER", "MONGODB_PASSWORD", "MONGODB_DATABASE"])), "{l}");
+    let app_base = format!("/v1/apps/services/{app_id}/environments/production");
+    let (_, v) = call(&w.api, "GET", &format!("{app_base}/variables/values"), None).await;
+    let password = v["MONGODB_PASSWORD"].as_str().unwrap_or_else(|| panic!("{v}")).to_string();
+    assert_eq!(password.len(), 32, "generated");
+    assert_eq!(v["MONGODB_URL"], format!("mongodb://root:{password}@db.production.internal:27017/app?authSource=admin"), "{v}");
+
+    // Moved into its folder, and changed there: the linked service's next deploy reads that.
+    let (st, m) = call(&w.api, "POST", &format!("{base}/variables/move"), None).await;
+    assert_eq!(st, StatusCode::OK, "{m}");
+    let (_, d) = call(&w.api, "POST", &format!("{base}/redeploy"), Some(json!({}))).await;
+    settled(&w, &id, "production", d["id"].as_str().unwrap()).await;
+    assert_eq!(call(&w.api, "GET", &format!("{base}/variables"), None).await.1["store"]["state"], "folder");
+    for k in KEYS.lock().iter_mut().filter(|k| k.0 == id && k.1 == "MONGO_INITDB_ROOT_PASSWORD") {
+        k.2 = "moved-0123456789".into();
+    }
+    call(&w.api, "PATCH", &format!("{app_base}/variables"), Some(json!({"set": {"FAKE_ECHO": "MONGODB_URL"}}))).await;
+    let (_, r) = call(&w.api, "POST", &format!("{app_base}/redeploy"), Some(json!({}))).await;
+    settled(&w, &app_id, "production", r["id"].as_str().unwrap()).await;
+    let (st, body) = visit_deployment(&w, &host(&app["environments"][0]["url"]), r["id"].as_str().unwrap()).await;
+    assert_eq!((st, &body["vars"]["MONGODB_URL"]), (StatusCode::OK, &json!("mongodb://root:moved-0123456789@db.production.internal:27017/app?authSource=admin")), "{body}");
+}
+
 /// Project secrets in an environment's values are shown only to whom roll secrets would show
 /// them: otherwise the reveal is a 403 naming them, never a partial answer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
