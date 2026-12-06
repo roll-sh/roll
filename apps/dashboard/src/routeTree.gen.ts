@@ -43,6 +43,7 @@ import { Route as DashboardAccessNewRouteImport } from './routes/dashboard/acces
 import { Route as DashboardAgentsIndexRouteImport } from './routes/dashboard/agents/index'
 import { Route as DashboardAgentsConnectRouteImport } from './routes/dashboard/agents/connect'
 import { Route as DashboardAgentsSharesRouteImport } from './routes/dashboard/agents/shares'
+import { Route as DashboardAppsIndexRouteImport } from './routes/dashboard/apps/index'
 import { Route as DashboardAppsIdRouteImport } from './routes/dashboard/apps/$id'
 import { Route as DashboardAppsAlertsRouteImport } from './routes/dashboard/apps/alerts'
 import { Route as DashboardAppsVisitRouteImport } from './routes/dashboard/apps/visit'
@@ -261,6 +262,11 @@ const DashboardAgentsConnectRoute = DashboardAgentsConnectRouteImport.update({
 const DashboardAgentsSharesRoute = DashboardAgentsSharesRouteImport.update({
   id: '/dashboard/agents/shares',
   path: '/dashboard/agents/shares',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const DashboardAppsIndexRoute = DashboardAppsIndexRouteImport.update({
+  id: '/dashboard/apps/',
+  path: '/dashboard/apps/',
   getParentRoute: () => rootRouteImport,
 } as any)
 const DashboardAppsIdRoute = DashboardAppsIdRouteImport.update({
@@ -571,6 +577,7 @@ export interface FileRoutesByFullPath {
   '/$owner/$repo/': typeof OwnerRepoIndexRoute
   '/dashboard/access/': typeof DashboardAccessIndexRoute
   '/dashboard/agents/': typeof DashboardAgentsIndexRoute
+  '/dashboard/apps/': typeof DashboardAppsIndexRoute
   '/dashboard/code/': typeof DashboardCodeIndexRoute
   '/dashboard/nosql/': typeof DashboardNosqlIndexRoute
   '/dashboard/queues/': typeof DashboardQueuesIndexRoute
@@ -654,6 +661,7 @@ export interface FileRoutesByTo {
   '/$owner/$repo': typeof OwnerRepoIndexRoute
   '/dashboard/access': typeof DashboardAccessIndexRoute
   '/dashboard/agents': typeof DashboardAgentsIndexRoute
+  '/dashboard/apps': typeof DashboardAppsIndexRoute
   '/dashboard/code': typeof DashboardCodeIndexRoute
   '/dashboard/nosql': typeof DashboardNosqlIndexRoute
   '/dashboard/queues': typeof DashboardQueuesIndexRoute
@@ -739,6 +747,7 @@ export interface FileRoutesById {
   '/$owner/$repo/': typeof OwnerRepoIndexRoute
   '/dashboard/access/': typeof DashboardAccessIndexRoute
   '/dashboard/agents/': typeof DashboardAgentsIndexRoute
+  '/dashboard/apps/': typeof DashboardAppsIndexRoute
   '/dashboard/code/': typeof DashboardCodeIndexRoute
   '/dashboard/nosql/': typeof DashboardNosqlIndexRoute
   '/dashboard/queues/': typeof DashboardQueuesIndexRoute
@@ -825,6 +834,7 @@ export interface FileRouteTypes {
     | '/$owner/$repo/'
     | '/dashboard/access/'
     | '/dashboard/agents/'
+    | '/dashboard/apps/'
     | '/dashboard/code/'
     | '/dashboard/nosql/'
     | '/dashboard/queues/'
@@ -908,6 +918,7 @@ export interface FileRouteTypes {
     | '/$owner/$repo'
     | '/dashboard/access'
     | '/dashboard/agents'
+    | '/dashboard/apps'
     | '/dashboard/code'
     | '/dashboard/nosql'
     | '/dashboard/queues'
@@ -992,6 +1003,7 @@ export interface FileRouteTypes {
     | '/$owner/$repo/'
     | '/dashboard/access/'
     | '/dashboard/agents/'
+    | '/dashboard/apps/'
     | '/dashboard/code/'
     | '/dashboard/nosql/'
     | '/dashboard/queues/'
@@ -1072,6 +1084,7 @@ export interface RootRouteChildren {
   DashboardStorageBucketRoute: typeof DashboardStorageBucketRoute
   DashboardAccessIndexRoute: typeof DashboardAccessIndexRoute
   DashboardAgentsIndexRoute: typeof DashboardAgentsIndexRoute
+  DashboardAppsIndexRoute: typeof DashboardAppsIndexRoute
   DashboardCodeIndexRoute: typeof DashboardCodeIndexRoute
   DashboardNosqlIndexRoute: typeof DashboardNosqlIndexRoute
   DashboardQueuesIndexRoute: typeof DashboardQueuesIndexRoute
@@ -1332,6 +1345,13 @@ declare module '@tanstack/react-router' {
       path: '/dashboard/agents/shares'
       fullPath: '/dashboard/agents/shares'
       preLoaderRoute: typeof DashboardAgentsSharesRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/dashboard/apps/': {
+      id: '/dashboard/apps/'
+      path: '/dashboard/apps'
+      fullPath: '/dashboard/apps/'
+      preLoaderRoute: typeof DashboardAppsIndexRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/dashboard/apps/$id': {
@@ -1771,6 +1791,7 @@ const rootRouteChildren: RootRouteChildren = {
   DashboardStorageBucketRoute: DashboardStorageBucketRoute,
   DashboardAccessIndexRoute: DashboardAccessIndexRoute,
   DashboardAgentsIndexRoute: DashboardAgentsIndexRoute,
+  DashboardAppsIndexRoute: DashboardAppsIndexRoute,
   DashboardCodeIndexRoute: DashboardCodeIndexRoute,
   DashboardNosqlIndexRoute: DashboardNosqlIndexRoute,
   DashboardQueuesIndexRoute: DashboardQueuesIndexRoute,
