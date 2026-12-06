@@ -34911,7 +34911,8 @@ format 4's alone), format 5 not.
 `cand/a356-9`'s behaviour, as the other column): with the rewrite writing rows, format 5's DELETE is
 +0.1% against format 4 (+16.9% before), VACUUM +0.1% (+4.8%), ANALYZE 0.0% (+5.9%), and the reads
 after the DELETE level with format 4 (were `count_after` -23.2%, the sums -19%, the `count(*)` steps
--4.2%) until a compaction re-encodes the table; the 22 -11.8%. **Still worse with format 5:
+-4.2%) until a compaction re-encodes the table, which for a table only read afterwards is never
+(see the section: (B)'s price); the 22 -11.8%. **Still worse with format 5:
 INSERT ... SELECT +0.3%, q05 +0.6%, q16 +0.1%, q18 +0.1%;** the load, OLTP and TPC-B-like still to
 be measured again on the shipped build. The default stays off.
 
@@ -35069,15 +35070,15 @@ the rewrite just doesn't ask. Format 4 is unchanged.
 | `sum_a` | 0.263 | 0.213 | -19.0% | 0.263 | 0.0% |
 | INSERT ... SELECT | 4.298 | 4.309 | +0.3% | 4.309 | +0.3% |
 | TPC-H, the 22 | 67.86 | 59.86 | -11.8% | 59.86 | -11.8% |
-| reads after a compaction re-encoded the table | | | | as h14's reads (the table is column blocks either way) | |
+| reads after a compaction re-encoded the table: stand-in, the rewrite's own column blocks (LZ4, no dictionary) for a compaction's (zstd with a dictionary) | | as the h14 column | | as the h14 column, once a compaction reaches the file (below) | |
 
 - Format 5, r33 against h14: DELETE -14.3 / -14.3%, VACUUM -4.6 / -4.6%, ANALYZE -5.5 / -5.5%;
   the reads right after the DELETE give up their column gains (`count_after` +30.2%, the sums
   +23.4%, the `count(*)` steps +4.4%); TPC-H unchanged.
 - Switch off: the 22, the bulk steps and the reads within their spread.
-- The last row is the state h14's rewrite leaves (column blocks; a compaction writes them with zstd
-  and a dictionary rather than LZ4). In the bulk script nothing re-encodes the table after the
-  DELETE, so I couldn't measure a real compaction there. I tried, each with the table's manifest
+- The last row is a stand-in: the column blocks h14's rewrite writes (LZ4, no dictionary) for the
+  ones a compaction would write (zstd with a dictionary). In the bulk script nothing re-encodes the
+  table after the DELETE, so I couldn't measure a real compaction there. I tried, each with the table's manifest
   after it:
   - an UPDATE of 750 rows, of 2%, and four of 5%, each + CHECKPOINT: small commits stay in the
     32 MB memtable, which CHECKPOINT doesn't flush; big ones go to L1 as linked runs;
@@ -35085,6 +35086,28 @@ the rewrite just doesn't ask. Format 4 is unchanged.
   An L1 file is compacted only once 4 L0 files pile up (`l0_compaction_trigger`) or by
   `compact_within` under 1 MB. `ROLL_MEMTABLE_BYTES`, which quick-check sets, isn't read anywhere
   anymore.
+
+**(B)'s price: "column blocks with the next compaction" may mean never.** Under (B) a table
+rewritten by a bulk DELETE stays in row blocks until an L1 compaction takes its file, and the code
+takes it only when all three hold (`Store::maybe_compact`, `l1_inputs`, `merge_l0`):
+- Writes reach the table's own key range through L0: small commits, flushed from the 32 MB
+  memtable. A bulk commit goes to L1 as a linked run and doesn't count, and neither do writes to
+  other tables (`l1_inputs` takes only the L1 files an L0 file holds a user key of).
+- 4 L0 files have piled up (`l0_compaction_trigger`), that is about 4 memtables (~128 MB) of
+  writes store-wide. Smaller L0 bytes are merged into L1 only by `compact_within`, which takes
+  L1 files under 1 MB (`target_file_bytes / 64`), never a table's 17 MB file.
+- L0's bytes reach half the bytes of the L1 files they would be merged with (`L0_MERGE_RATIO` 2).
+  Until then `merge_l0` merges L0 into one L0 file instead, so a big table needs about half its
+  own size in small writes to its rows before its file is taken.
+
+A table that is only read after its bulk DELETE (the bulk script's, a typical archive or report
+table) is never re-encoded: it keeps format 4's reads for good, and the column gains in the
+other column (`count_after` -23%, the sums -19%) don't come back. Neither VACUUM nor VACUUM FULL
+nor CHECKPOINT changes that (tried above). A table with steady small writes gets its column blocks
+back after roughly half its size in writes to it, and then the next L1 compaction. With the
+rewrite writing columns instead (`cand/a356-9`'s behaviour, the other column), the DELETE pays the
+encode once (+16.9% against format 4 here, less with (A)'s encoder candidates) and every read
+after it gains.
 
 **Test**: `storage::rewrite::tests::rewrite_takes_the_place_of_its_base`, with column blocks:
 - the rewrite's file is LZ4 blocks of rows, every block, with no dictionary;
