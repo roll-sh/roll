@@ -1072,6 +1072,33 @@ pub struct BoundIndex {
     /// Per key column, the collation its entries are keyed under (`binder::key_colls`;
     /// empty: all by bytes).
     pub colls: Vec<Option<crate::storage::keys::KeyColl>>,
+    /// The table's columns its keys, predicate and INCLUDE columns read (`cols`), found the
+    /// first time they are asked for: what an UPDATE and the size model look at for every
+    /// row, without walking the expressions again. (Empty when made: a copy with other keys
+    /// or predicate, `search::unpredicated`, starts empty too.)
+    pub col_list: std::sync::OnceLock<Vec<usize>>,
+}
+
+impl BoundIndex {
+    /// The table's columns its keys, predicate and INCLUDE columns read, in that order, each
+    /// as often as they name it (`columns_of`).
+    pub fn cols(&self) -> &[usize] {
+        self.col_list.get_or_init(|| Self::columns_of(&self.keys, self.predicate.as_ref(), &self.index.include))
+    }
+
+    /// `cols` of an index with these keys, predicate and INCLUDE columns.
+    pub fn columns_of(keys: &[Expr], predicate: Option<&Expr>, include: &[usize]) -> Vec<usize> {
+        let mut out = Vec::new();
+        for e in keys.iter().chain(predicate) {
+            e.walk(&mut |x| {
+                if let Expr::Col(i, _) = x {
+                    out.push(*i);
+                }
+            });
+        }
+        out.extend_from_slice(include);
+        out
+    }
 }
 
 #[derive(Clone, Debug)]

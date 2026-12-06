@@ -3262,20 +3262,7 @@ pub fn inserted_with(
 
 /// The columns an index's entries depend on, each passed to `f` (one may come more than once).
 pub(crate) fn each_index_column(bix: &BoundIndex, f: &mut dyn FnMut(usize)) {
-    let mut add = |e: &Expr| {
-        e.walk(&mut |x| {
-            if let Expr::Col(i, _) = x {
-                f(*i);
-            }
-        })
-    };
-    for k in &bix.keys {
-        add(k);
-    }
-    if let Some(p) = &bix.predicate {
-        add(p);
-    }
-    for &i in &bix.index.include {
+    for &i in bix.cols() {
         f(i);
     }
 }
@@ -3283,21 +3270,8 @@ pub(crate) fn each_index_column(bix: &BoundIndex, f: &mut dyn FnMut(usize)) {
 /// Whether every column index `bix`'s entries depend on (`each_index_column`) is the same in
 /// `old` and `new`.
 fn columns_unchanged(bix: &BoundIndex, old: &[Value], new: &[Value]) -> bool {
-    let mut unchanged = true;
-    let mut check = |e: &Expr| {
-        e.walk(&mut |x| {
-            if let Expr::Col(i, _) = x {
-                unchanged &= same(old.get(*i), new.get(*i));
-            }
-        })
-    };
-    for k in &bix.keys {
-        check(k);
-    }
-    if let Some(p) = &bix.predicate {
-        check(p);
-    }
-    unchanged && bix.index.include.iter().all(|&i| same(old.get(i), new.get(i)))
+    // (`same` reads nothing else: the first column that differs answers.)
+    bix.cols().iter().all(|&i| same(old.get(i), new.get(i)))
 }
 
 fn same(a: Option<&Value>, b: Option<&Value>) -> bool {

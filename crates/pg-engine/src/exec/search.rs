@@ -1065,7 +1065,7 @@ fn fingerprint(bix: &BoundIndex) -> String {
 /// `bix` without its predicate: a partial index's structure places every row (a row the
 /// predicate leaves out is read as every row was before).
 fn unpredicated(bix: &BoundIndex) -> BoundIndex {
-    BoundIndex { predicate: None, ..bix.clone() }
+    BoundIndex { predicate: None, col_list: std::sync::OnceLock::new(), ..bix.clone() }
 }
 
 /// A committed row as the log has it, with its out-of-line values put back
