@@ -11,7 +11,7 @@ use crate::isolation::{Couldnt, Isolation, Job, Kind};
 use crate::pool::{self, Cold, End, Key, Pool, Size, Warmth};
 use async_trait::async_trait;
 use code_control::agents::sandbox::ResourceRates;
-use code_control::ci::{RunLog, mask};
+use code_control::ci::{RunLog, mask, mask_tail};
 use code_control::db::now;
 use code_control::model::{Change, Check, CheckStatus, RepoRow};
 use code_control::{About, Billing, Cause, JobEnd, Ran, Refused, RunOutcome, Runner, SecretEnv, Timings, Tree, Warmth as RanWarmth};
@@ -257,6 +257,10 @@ impl Runner for CheckRunner {
         let billing = self.rates.map(|r| r.billing(spec.cpus, spec.memory_mb));
         let started = now();
         let tail = Arc::new(Mutex::new(Tail::new(SUMMARY_BYTES).logging(log.clone())));
+        // From here the job's time is its own: a run stopped part-way is charged for it.
+        if let Some(b) = billing {
+            log.meter(b);
+        }
         let (end, how, mut timings) = match (&self.pool, room) {
             (Some(pool), Room::Pool(room)) => {
                 let key = Key { repo: repo.id.clone(), check: check.name.clone(), image: spec.image.clone(), secrets: spec.secrets.clone() };
@@ -289,7 +293,12 @@ impl Runner for CheckRunner {
             }
         };
         timings.first_output = tail.lock().first().map(|t| t.saturating_duration_since(begun));
-        let log = mask(&tail.lock().text(), &masks);
+        // Masked, then (a tail cut from a longer output can start inside a value) without the
+        // end of a value at its start.
+        let log = {
+            let t = tail.lock();
+            mask_tail(&t.text(), &masks, t.cut())
+        };
         let with_log = |line: String| if log.is_empty() { line } else { format!("{line}\n\n{log}") };
         // What the check took: preparing its container and running it.
         let took = secs(timings.sync + timings.run);

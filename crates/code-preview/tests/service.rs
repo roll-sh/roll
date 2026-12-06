@@ -111,11 +111,16 @@ struct App {
 
 /// roll code with acme/web (roll.toml landed) and, if `start`, the service following it.
 async fn app(start: bool, toml: &str) -> App {
+    app_with(start, toml, |_| {}).await
+}
+
+async fn app_with(start: bool, toml: &str, f: impl FnOnce(&mut Config)) -> App {
     let dir = tempfile::tempdir().unwrap();
     let objects = Objects::new(&StorageConfig::Local(dir.path().join("objects"))).unwrap();
     let mut config = Config::local(dir.path().to_path_buf());
     // roll's own failures are tried again quickly here.
     config.ci_retry = code_control::ci::Retry { first: Duration::from_millis(50), attempts: 2, probe: Duration::from_millis(200) };
+    f(&mut config);
     let code = Code::open(config, objects).unwrap();
     let runner = Arc::new(FakeRunner::default());
     code.create_owner(&code_control::Caller::Admin, "acme", code_control::model::OwnerKind::Org, None).unwrap();
@@ -508,6 +513,8 @@ struct FakeIsolation {
     /// Between the pieces of `before`.
     gap: Mutex<Duration>,
     exit: std::sync::atomic::AtomicI32,
+    /// Jobs started.
+    attaches: std::sync::atomic::AtomicUsize,
 }
 
 #[async_trait]
@@ -523,6 +530,7 @@ impl code_preview::Isolation for FakeIsolation {
         }
     }
     async fn attach(&self, _name: &str, tail: Arc<Mutex<code_preview::docker::Tail>>) -> anyhow::Result<i32> {
+        self.attaches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let before = self.before.lock().clone();
         if before.is_empty() {
             tail.lock().push(b"ran\n");
@@ -1025,17 +1033,21 @@ async fn cancel_stops_a_run_and_frees_its_room_and_rerun_runs_it() {
     let iso = Arc::new(FakeIsolation::default());
     iso.hold.store(true, std::sync::atomic::Ordering::SeqCst);
     // One run at a time on this node.
-    let runner = Arc::new(code_preview::CheckRunner::new(iso.clone(), 1));
+    let runner = Arc::new(code_preview::CheckRunner::new(iso.clone(), 1).with_rates(rates()));
     a.code.set_runner(runner.clone());
     let c = a.change(json!({ "src/x": { "content": "1" } })).await;
     let checking = check_change(&a, runner, &c);
     tokio::time::timeout(Duration::from_secs(20), iso.attached.notified()).await.expect("the check to start");
     let run = until_run(&a, &c, "test", "the run to start", |r| r["status"] == "running").await;
     let number = run["number"].as_i64().unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
     let (s, v) = api(&a.code, "POST", &format!("/v1/code/repos/acme/web/ci/runs/{number}/cancel")).await;
     assert_eq!(s, 200, "{v}");
     assert_eq!((v["status"].as_str(), v["outcome"]["kind"].as_str()), (Some("cancelled"), Some("cancelled")), "{v}");
     assert!(v["outcome"]["stopped_by"].is_string(), "{v}");
+    // The time its job had is charged: a cancel doesn't make it free.
+    assert_eq!(v["cost"]["charged_to"], "owner", "{v}");
+    assert!(v["cost"]["billed_ms"].as_i64().unwrap() >= 300 && v["cost"]["price_nanos"].as_i64().unwrap() > 0, "{v}");
     let checks = tokio::time::timeout(Duration::from_secs(20), checking).await.unwrap().unwrap();
     assert_eq!(checks[0].status, CheckStatus::Cancelled);
     let (s, _) = api(&a.code, "POST", &format!("/v1/code/repos/acme/web/ci/runs/{number}/cancel")).await;
@@ -1088,4 +1100,127 @@ async fn usage_is_the_runs_cost_plus_the_markup_and_what_didnt_run_is_free() {
     assert_eq!(u["markup_percent"], 20);
     let (_, r) = api(&a.code, "GET", "/v1/code/repos/acme/web/ci/usage").await;
     assert_eq!(r["totals"], u["totals"], "one repo: the repo's usage is the owner's");
+}
+
+/// AWS Fargate's x86 on-demand rates in us-east-1, as an operator would state them.
+fn rates() -> code_preview::RunnerRates {
+    code_preview::RunnerRates { rates: code_control::agents::sandbox::ResourceRates::parse("vcpu=0.04048,memory_gb=0.004445").unwrap(), fargate: false }
+}
+
+/// roll stops waiting for a run (the merge queue's timeout drops it): the time its job had is
+/// charged and its record says roll stopped it. A run roll lost (its process went away) is free.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dropped_run_is_charged_its_time_and_a_lost_one_is_free() {
+    let a = app(false, TOML).await;
+    let iso = Arc::new(FakeIsolation::default());
+    iso.hold.store(true, std::sync::atomic::Ordering::SeqCst);
+    let runner = Arc::new(code_preview::CheckRunner::new(iso.clone(), 1).with_rates(rates()));
+    let c = a.change(json!({ "src/x": { "content": "1" } })).await;
+    let checking = check_change(&a, runner, &c);
+    tokio::time::timeout(Duration::from_secs(20), iso.attached.notified()).await.expect("the check to start");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    checking.abort();
+    let r = until_run(&a, &c, "test", "the dropped run's record", |r| r["status"] == "cancelled").await;
+    assert_eq!((r["outcome"]["stopped_by"].as_str(), r["cost"]["charged_to"].as_str()), (Some("roll"), Some("owner")), "{r}");
+    assert!(r["cost"]["billed_ms"].as_i64().unwrap() >= 300 && r["cost"]["price_nanos"].as_i64().unwrap() > 0, "{r}");
+    // A record another process left running (a restart): lost, and free.
+    let n = r["number"].as_i64().unwrap();
+    a.code.db.sql().execute("UPDATE ci_runs SET status = 'running', process = 'gone', charged_to = NULL, price_nanos = NULL WHERE repo_id = ? AND number = ?", code_sql::params![a.repo.id, n]).unwrap();
+    a.code.ci_runs_lost(Some(&a.repo.id)).await;
+    let (_, lost) = api(&a.code, "GET", &format!("/v1/code/repos/acme/web/ci/runs/{n}")).await;
+    assert_eq!((lost["outcome"]["kind"].as_str(), lost["cost"]["charged_to"].as_str(), lost["cost"]["price_nanos"].as_i64()), (Some("lost"), Some("none"), Some(0)), "{lost}");
+}
+
+/// A check the merge queue runs on a change's head for it (owed: a change-stage run with no
+/// change of its own) stops with the queue, never by a writer's cancel.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_check_the_queue_owes_isnt_a_writers_to_cancel() {
+    let a = app(false, TOML).await;
+    let iso = Arc::new(FakeIsolation::default());
+    iso.hold.store(true, std::sync::atomic::Ordering::SeqCst);
+    let runner: Arc<dyn Runner> = Arc::new(code_preview::CheckRunner::new(iso.clone(), 1));
+    let c = a.get(&a.change(json!({ "src/x": { "content": "1" } })).await.id);
+    let (code, repo) = (a.code.clone(), a.repo.clone());
+    let checking = tokio::spawn(async move {
+        let settings = code.settings(&repo).await;
+        let cs = code.store.resolve(&repo.id, &c.head).unwrap().unwrap();
+        let numbers = [c.number];
+        let job = code_control::ci::Job { repo: &repo, settings: &settings, stage: code_control::ci::Stage::Change, cs, trusted: true, change: None, base: None, only: None, probe: false, changes: &numbers, rerun: None };
+        code.ci_check(&job, &*runner, &|| true, &|_| {}).await.unwrap()
+    });
+    tokio::time::timeout(Duration::from_secs(20), iso.attached.notified()).await.expect("the check to start");
+    let n = until(
+        "the owed run's record",
+        10,
+        || a.code.db.ci_runs(&a.repo.id, &code_control::ci::RunFilter { limit: 5, ..Default::default() }).unwrap().into_iter().find(|r| r.status == "running").map(|r| r.number),
+    )
+    .await;
+    let (s, v) = api(&a.code, "POST", &format!("/v1/code/repos/acme/web/ci/runs/{n}/cancel")).await;
+    assert_eq!(s, 409, "{v}");
+    iso.release.notify_one();
+    checking.await.unwrap();
+}
+
+/// A run waiting to start (behind a check it needs) is followed until it runs, and one cancelled
+/// while it waits never starts and costs nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_queued_run_is_followed_once_it_starts_and_cancelled_before_it_does() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let toml = "[checks.a]\nimage = \"busybox\"\nrun = \"true\"\n[checks.b]\nimage = \"busybox\"\nrun = \"true\"\nneeds = [\"a\"]\n";
+    let a = app(false, toml).await;
+    let iso = Arc::new(FakeIsolation::default());
+    let runner: Arc<dyn Runner> = Arc::new(code_preview::CheckRunner::new(iso.clone(), 2));
+    // Followed: b waits for a, then runs; its follower gets its output and the end.
+    iso.hold.store(true, SeqCst);
+    let c1 = a.change(json!({ "src/x": { "content": "1" } })).await;
+    let checking = check_change(&a, runner.clone(), &c1);
+    tokio::time::timeout(Duration::from_secs(20), iso.attached.notified()).await.expect("a to start");
+    let b = until_run(&a, &c1, "b", "b's record", |r| r["status"] == "queued").await;
+    let path = format!("/v1/code/repos/acme/web/ci/runs/{}/log/stream", b["number"]);
+    let res = tower::ServiceExt::oneshot(code_control::api::router(a.code.clone()), axum::http::Request::builder().uri(&path).body(axum::body::Body::empty()).unwrap()).await.unwrap();
+    let follower = tokio::spawn(async move { String::from_utf8_lossy(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap()).into_owned() });
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    iso.hold.store(false, SeqCst);
+    iso.release.notify_one();
+    checking.await.unwrap();
+    let streamed = tokio::time::timeout(Duration::from_secs(20), follower).await.unwrap().unwrap();
+    assert!(streamed.contains("ran") && streamed.contains("event: end") && streamed.contains("\"success\""), "{streamed}");
+    // Cancelled while it waits: it never starts.
+    iso.hold.store(true, SeqCst);
+    let before = iso.attaches.load(SeqCst);
+    let c2 = a.change(json!({ "src/y": { "content": "2" } })).await;
+    let checking = check_change(&a, runner, &c2);
+    tokio::time::timeout(Duration::from_secs(20), iso.attached.notified()).await.expect("a to start");
+    let b = until_run(&a, &c2, "b", "b's record", |r| r["status"] == "queued").await;
+    let (s, v) = api(&a.code, "POST", &format!("/v1/code/repos/acme/web/ci/runs/{}/cancel", b["number"])).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!((v["status"].as_str(), v["cost"]["charged_to"].as_str()), (Some("cancelled"), Some("none")), "{v}");
+    iso.hold.store(false, SeqCst);
+    iso.release.notify_one();
+    let checks = checking.await.unwrap();
+    assert_eq!(checks.iter().find(|k| k.name == "b").unwrap().status, CheckStatus::Cancelled);
+    assert_eq!(iso.attaches.load(SeqCst), before + 1, "only a ran");
+}
+
+/// A repo keeps its newest runs and none past their age: older ones go, their logs first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn runs_past_what_a_repo_keeps_are_pruned_with_their_logs() {
+    let a = app_with(false, TOML, |c| c.ci_runs.keep_runs = 2).await;
+    let runner: Arc<dyn Runner> = Arc::new(code_preview::CheckRunner::new(Arc::new(FakeIsolation::default()), 2));
+    for i in 0..3 {
+        let c = a.change(json!({ "src/x": { "content": i.to_string() } })).await;
+        check_change(&a, runner.clone(), &c).await.unwrap();
+    }
+    let numbers = |a: &App| a.code.db.ci_runs(&a.repo.id, &code_control::ci::RunFilter { limit: 50, ..Default::default() }).unwrap().into_iter().map(|r| r.number).collect::<Vec<_>>();
+    assert_eq!(numbers(&a), [3, 2, 1]);
+    let (s, _) = api(&a.code, "GET", "/v1/code/repos/acme/web/ci/runs/1/log").await;
+    assert_eq!(s, 200);
+    a.code.ci_prune(&a.repo.id).await;
+    assert_eq!(numbers(&a), [3, 2], "the newest two");
+    assert_eq!(a.code.stored_log_bytes(&a.repo.id, 1).await, 0, "the pruned run's log went");
+    assert!(a.code.stored_log_bytes(&a.repo.id, 2).await > 0);
+    // Past its age, however few.
+    a.code.db.sql().execute("UPDATE ci_runs SET created_at = 0 WHERE repo_id = ? AND number = 2", code_sql::params![a.repo.id]).unwrap();
+    a.code.ci_prune(&a.repo.id).await;
+    assert_eq!(numbers(&a), [3]);
 }

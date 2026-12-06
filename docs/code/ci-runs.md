@@ -48,10 +48,17 @@ If the old node is still finishing it after a takeover, its own end is written o
 ### How long they're kept
 
 Each repo keeps its **newest 10,000 records, none older than 90 days**
-(`RunsConfig::keep_runs`, `keep_days`). Every 64th record made prunes its repo's in the
-background, a thousand at a time, never one that's still going, and then removes their logs.
-Usage isn't kept in the records: pruning never changes what an owner was charged. A repo's
-records and logs go with the repo.
+(`RunsConfig::keep_runs`, `keep_days`). Pruning runs on the repo's owner only:
+
+- when the repo makes records, at most every ten minutes per repo;
+- when a node takes the repo over (`resume_repo`);
+- hourly, for the repos this node owns that hold a record past its age, so a repo that went
+  quiet still loses old records. This reads an index on the records' age, not every repo.
+
+It takes a thousand at a time, never one that's still going. Each run's log objects go first,
+then its record: a log whose delete fails keeps its record and is tried again next time, so an
+object is never left without a record that names it. Usage isn't kept in the records: pruning
+never changes what an owner was charged. A repo's records and logs go with the repo.
 
 ## Logs
 
@@ -61,16 +68,24 @@ A run's whole output is kept in object storage, the store code-store keeps blobs
 - **Chunks.** Chunk `i` holds bytes `[i × 256 KiB, (i + 1) × 256 KiB)`. The last chunk is
   written again as it grows, so an offset names its chunk with no index to read. Output is
   written out every second, and at once when a chunk's worth waits.
-- **The cap is 16 MiB a run** (`RunsConfig::log_cap`). Past it the log ends with a line saying
-  `[roll: the log was cut here, at its cap of 16 MiB; the job went on, and the end of its output
-  is in the run's summary]`, and `log.cut` is true. The job isn't stopped, and the summary still
-  holds the last 3.5 KB of output.
+- **The cap is 16 MiB a run** (`RunsConfig::log_cap`), of masked output: a value straddling it
+  was masked before the cut, so no part of it is kept (roll takes 64 KiB of raw output past the
+  cap for that, then nothing more, and what the masker still held back goes unseen). Past it the
+  log ends with a line saying `[roll: the log was cut here, at its cap of 16 MiB; the job went
+  on, and the end of its output is in the run's summary]`, and `log.cut` is true. The job isn't
+  stopped, and the summary still holds the last 3.5 KB of output (masked, then without the end
+  of a value at its start, which the cut can split).
+- **The end** of a log is written out with up to five tries; if object storage still refuses,
+  `log.incomplete` says the log stops short.
 - **Readers** get only bytes already in object storage. A read is a byte range (at most 1 MiB),
   or the last `tail` bytes; a piece never splits a UTF-8 character, and `next` says where the
   next one starts.
 - **Following.** `…/log/stream?offset=N` is an event stream: what's there from `N`, then each
-  piece as it's written, then one `end` event with the run's status. It counts against the event
-  stream limits as `/events` does, and on a cluster it runs on the repo's owner, where the run is.
+  piece as it's written, then one `end` event with the run's status. A run still waiting to
+  start is waited for. It counts against the event stream limits as `/events` does, and on a
+  cluster it runs on the repo's owner, where the run is (a node that doesn't own the repo
+  forwards it, streaming the answer as it comes: `roll-cluster`'s forward buffers only request
+  bodies).
 
 ### Secrets
 
@@ -79,16 +94,23 @@ the run's log before the job starts (`RunLog::mask`), and every byte passes thro
 (`code_control::ci::Masker`, the same one the summary, roll previews' logs and traces use) before
 it's kept:
 
-- each value, line by line (a line of at least 6 characters; shorter values would mask ordinary
-  words), as summaries always were;
+- each value, line by line, each line trimmed (a line of at least 6 characters; shorter values
+  would mask ordinary words), so a stored trailing space or `\r` doesn't keep it unmasked;
 - the value percent-encoded as `encodeURIComponent` encodes it, when that differs;
 - the value's base64, standard and URL-safe, in each of the three alignments it can have inside a
   longer base64 text (an `Authorization: Basic` header), counting only the characters that don't
   depend on what's around it (at least 8).
 
-The masker holds back the last (longest pattern − 1) bytes until more output, or the end, says
-they don't begin a value, so a value split across two writes, two flushes or two chunks is masked
-whole.
+All patterns are matched in one pass, leftmost-longest (Aho-Corasick), so a value that holds
+another (`DATABASE_URL` and the `PGPASSWORD` in it) is masked whole. A stream holds back its last
+raw bytes (the longest pattern but one) until more output, or the end, says where the next match
+starts: what's kept is byte for byte what masking the whole output at once gives, however it was
+split into writes, flushes or chunks. Masking happens on the log's writer task, never under the
+lock the runner's output reader takes. An error from the runner is masked too.
+
+The values are the ones roll secrets resolved for the check's environment (`SecretEnv::for_repo`
+answers resolved values: references, links and derived credentials as the job gets them), the
+same values the job's environment holds.
 
 What it doesn't cover: a value transformed any other way (hex, a different URL encoder's choice
 of characters, compressed, split by the job itself across lines, or printed a character at a
@@ -97,8 +119,10 @@ keep out of its output, as on any CI.
 
 ### Output is data
 
-A fork's change (`trusted: false`) runs with no secrets, but what it prints is its author's
-text, and any check's output can hold anything:
+A fork's change (`trusted: false`) runs only on a head a writer approved (`approve-run`), and
+then with the roll secrets environment its own `roll.toml` names (a protected one is always
+refused): its log is masked like any run's. What it prints is its author's text, and any check's
+output can hold anything:
 
 - the API returns it as JSON strings; records of untrusted trees carry `outside: true`, so MCP's
   lockdown withholds their `summary` and log `text`;
@@ -111,12 +135,17 @@ text, and any check's output can hold anything:
 
 - **Reading** runs, logs and streams follows who can read the repo: a private repo's logs are as
   private as its code. A public repo's runs are readable by anyone, a fork's untrusted ones too:
-  they had no secrets, their summaries were already on the public change, and (as on GitHub)
-  people reviewing a pull request need to see why it failed.
+  their summaries were already on the public change, and (as on GitHub) people reviewing a pull
+  request need to see why it failed. For an owner deciding to `approve-run` a fork's head on a
+  public repo, this means up to 16 MiB of what that code prints is public: it runs with the
+  environment its `roll.toml` names, masked as above, but anything the code derives from a
+  secret in a way the masker doesn't know (hex, compressed, a character at a time) would be
+  printed as it is. Approve only a head you'd let read that environment.
 - **Cancel** and **rerun** are writers' (agent tokens included).
-  - Only a change's runs are cancelled this way: the merge queue's stop when it's paused or the
-    change is dequeued, and the default branch's run to their end (a cancelled run there would
-    count against main).
+  - Only a change's own runs are cancelled this way: the merge queue's (a check it runs on a
+    change's head for it included) stop when it's paused or the change is dequeued, and the
+    default branch's run to their end (a cancelled run there would count against main).
+  - A run waiting to start is cancelled too: it never starts and costs nothing.
   - A rerun is a run: it isn't skipped, reused or deferred, whatever the rules say, and its pass
     may be kept for reuse like any run's. Only a change's checks are rerun on request, on the
     change's current head. A fork's change runs again only while a writer's `approve-run` stands
@@ -159,7 +188,12 @@ What's charged:
 - **A probe** (roll running a check on the base to decide whether a batch's failure is the
   change's) is roll's cost, never the change author's.
 - **A check its roll.toml can't run** (no such image) ran nothing: free.
-- **Cancelled and lost runs** aren't charged: their timings end with them.
+- **A run stopped before it ended** (a person's cancel, the check's own timeout, the merge
+  queue's timeout, which the repo's `roll.toml` sets) is charged for the time its job had: from
+  when it started preparing to when it stopped, counted as its provider counts time (Fargate's
+  minute at least), plus the markup. Its record says who stopped it.
+- **A run roll lost** (its node restarted or the repo moved before it ended) and one cancelled
+  before it started cost nothing.
 
 Usage per owner and per repo over a month (`GET /v1/code/owners/{owner}/ci/usage`,
 `…/repos/{owner}/{repo}/ci/usage`, MCP `get_ci_usage`, `roll code ci usage`) has each repo and
@@ -175,5 +209,4 @@ is 3,744 nano-dollars, 4,493 with the markup.
   `apps/dashboard/src/lib/code-api.ts`, "CI runs").
 - Rerunning the default branch's or the merge queue's checks on request: they run again with the
   branch's next landing, or when the change is queued again.
-- Charging a cancelled run for the time it ran before it was stopped.
 - Masking beyond the forms above (hex, other encoders).

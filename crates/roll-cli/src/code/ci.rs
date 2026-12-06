@@ -315,8 +315,21 @@ async fn follow_log(c: &Client<'_>, json_out: bool, base: &str, tail: Option<u64
     }
     let mut sse = super::Sse::default();
     let mut carry = String::new();
+    // A character the network split between two chunks waits for its other half.
+    let mut raw: Vec<u8> = Vec::new();
     while let Some(chunk) = res.chunk().await? {
-        for ev in sse.feed(&String::from_utf8_lossy(&chunk)) {
+        raw.extend_from_slice(&chunk);
+        let text = match std::str::from_utf8(&raw) {
+            Ok(t) => t.to_string(),
+            Err(e) if e.error_len().is_none() => String::from_utf8_lossy(&raw[..e.valid_up_to()]).into_owned(),
+            Err(_) => String::from_utf8_lossy(&raw).into_owned(),
+        };
+        let used = match std::str::from_utf8(&raw) {
+            Err(e) if e.error_len().is_none() => e.valid_up_to(),
+            _ => raw.len(),
+        };
+        raw.drain(..used);
+        for ev in sse.feed(&text) {
             let data: Value = serde_json::from_str(&ev.data).unwrap_or(Value::Null);
             if json_out {
                 println!("{}", json_text(&json!({ "event": ev.kind, "data": data })));

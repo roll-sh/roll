@@ -600,7 +600,8 @@ export interface Run {
   node: string | null;
   size: { cpus: number; memory_mb: number } | null;
   timings: { queued_ms: number | null; preparing_ms: number | null; running_ms: number | null; first_output_ms: number | null } | null;
-  log: { bytes: number; cut: boolean; live: boolean };
+  /** `incomplete`: object storage refused the log's end. */
+  log: { bytes: number; cut: boolean; incomplete: boolean; live: boolean };
   /** Null until it ended. */
   cost: RunCost | null;
   created_at: number;
@@ -663,7 +664,7 @@ export interface UsageAmounts extends Money {
   runs: number;
   /** Decided without running, or blocked by a need: free. */
   not_run: number;
-  /** Ran or tried at no charge to the owner: roll's failures, probes, cancelled runs. */
+  /** Ran or tried at no charge to the owner: roll's failures, probes. */
   free_runs: number;
   preparing_ms: number;
   running_ms: number;

@@ -2618,7 +2618,8 @@ static ROWS: &[Row] = &[
     // What CI keeps for the repo, thrown away: the repo's managers'.
     row("POST", "/v1/code/repos/{owner}/{repo}/ci/reset", "code", ADMIN, one(REPO, "repo")),
     // roll CI's runs and their logs: the repo's readers'. A log is what a check printed with its
-    // secret values masked (and a fork's run had none), so it's read like the repo's code, never
+    // secret values masked (a fork's approved head runs with the environment its roll.toml names,
+    // masked the same), so it's read like the repo's code, never
     // a reveal; a fork's output is its author's text (MCP's lockdown withholds it).
     row("GET", "/v1/code/repos/{owner}/{repo}/ci/runs", "code", R, one(REPO, "repo")),
     row("GET", "/v1/code/repos/{owner}/{repo}/ci/runs/{number}", "code", R, one(REPO, "repo")),

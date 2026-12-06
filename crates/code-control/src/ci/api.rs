@@ -2,8 +2,9 @@
 //! follow a run's log, cancel a change's run, run a check again, and what runs cost.
 //!
 //! - Reading follows who can read the repo: a private repo's runs and logs are as private as its
-//!   code. A public repo's runs are readable by anyone, a fork's untrusted ones too: they had no
-//!   secrets, and their output is data (text, never markup) wherever it's shown.
+//!   code. A public repo's runs are readable by anyone, a fork's untrusted ones too: masked like
+//!   every run (an approved fork head runs with the secrets environment its own `roll.toml`
+//!   names), marked `outside`, and data (text, never markup) wherever they're shown.
 //! - Cancel and rerun are writers'. A fork's change runs again only while a writer's `approve-run`
 //!   stands for its head: asking for a rerun approves nothing.
 //! - Usage is the owner's: those who manage it.
@@ -199,6 +200,16 @@ impl Code {
             return Err(Error::Conflict(format!("run {} already ended ({})", row.number, row.status)));
         }
         let by = caller.identity().unwrap_or_else(|| "someone".into());
+        const NOT_A_CHANGES: &str = "only a change's runs can be cancelled: the merge queue's stop when it's paused or the change is dequeued, and the default branch's run to their end";
+        if row.stage != "change" || row.change_id.is_none() {
+            return Err(Error::Conflict(NOT_A_CHANGES.into()));
+        }
+        // Not started yet: it never will (the record decides, so a start racing this loses or wins whole).
+        if row.status == "queued" && self.db.cancel_queued_ci_run(&r.id, row.number, &by)? {
+            self.db.audit(&r.id, &by, "ci_cancel", &json!({ "run": row.number, "check": row.check }))?;
+            let now = self.db.ci_run(&r.id, row.number)?.ok_or_else(|| Error::NotFound(format!("run {}", row.number)))?;
+            return Ok(self.run_view(r, &now));
+        }
         match self.ci_live.stop(&r.id, row.number, &by) {
             Err(why) => return Err(Error::Conflict(why.into())),
             Ok(Some(mut gone)) => {
@@ -207,12 +218,7 @@ impl Code {
                 let _ = tokio::time::timeout(Duration::from_secs(30), gone.wait_for(|_| false)).await;
             }
             // Its process went away (a restart, a repo moved): it's lost, not going.
-            Ok(None) if row.stage == "change" || row.stage.is_empty() => {
-                self.ci_runs_lost(Some(&r.id)).await;
-            }
-            Ok(None) => {
-                return Err(Error::Conflict("only a change's runs can be cancelled: the merge queue's stop when it's paused or the change is dequeued, and the default branch's run to their end".into()));
-            }
+            Ok(None) => self.ci_runs_lost(Some(&r.id)).await,
         }
         let now = self.db.ci_run(&r.id, row.number)?.ok_or_else(|| Error::NotFound(format!("run {}", row.number)))?;
         Ok(self.run_view(r, &now))
@@ -385,7 +391,16 @@ async fn follow(State(code): S, caller: Caller, parts: Parts, Path((owner, repo,
                     let p = *rx.borrow();
                     (p.bytes, p.done, p.cut)
                 }
-                None => st.code.db.ci_run(&st.repo.id, st.number).ok().flatten().map(|x| (x.log_bytes.max(0) as u64, true, x.log_cut)).unwrap_or((0, true, false)),
+                None => match st.code.db.ci_run(&st.repo.id, st.number).ok().flatten() {
+                    // Waiting to start: follow it once it does (the stream's slot is held meanwhile).
+                    Some(x) if x.status == "queued" => {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        st.rx = st.code.ci_live.log(&st.repo.id, st.number).map(|l| l.subscribe());
+                        continue;
+                    }
+                    Some(x) => (x.log_bytes.max(0) as u64, true, x.log_cut),
+                    None => (0, true, false),
+                },
             };
             if st.offset < size {
                 match st.code.read_log(&st.repo.id, st.number, st.offset, EVENT_BYTES, size, done).await {

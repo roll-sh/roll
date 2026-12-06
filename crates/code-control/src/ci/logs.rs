@@ -7,20 +7,23 @@
 //!   so a byte offset names its chunk without an index. They sit under the repo's prefix, which
 //!   code-store removes with the repo.
 //! - **Masking.** Every byte goes through one [`Masker`] before it's kept, shown or sent: the
-//!   check's secret values, line by line as a summary always was, and their base64 and
-//!   percent-encoded forms. The masker holds back the last few bytes until more output (or the
-//!   end) says they aren't the start of a value, so a value split across two writes or two chunks
-//!   is still masked whole.
+//!   check's secret values, line by line (trimmed), and their base64 and percent-encoded forms,
+//!   matched leftmost-longest in one pass. The stream holds back its last raw bytes (the longest
+//!   pattern but one) until more output, or the end, says where the next match starts, so what's
+//!   kept is byte for byte what masking the whole output at once would give.
+//! - **The cap** applies to masked output: a value straddling it was masked before the cut, so
+//!   no part of it is kept.
 //! - **Durable bytes.** A reader is given only bytes already in object storage
 //!   ([`LogProgress::bytes`]); the owner node's live registry says how many while the run goes,
 //!   the run's record once it ended.
 
 use crate::Code;
+use aho_corasick::{AhoCorasick, MatchKind};
 use bytes::Bytes;
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use tracing::warn;
 
@@ -32,6 +35,10 @@ const FLUSH_EVERY: Duration = Duration::from_secs(1);
 const MASK: &[u8] = b"***";
 /// Values shorter than this aren't masked: they would mask ordinary words.
 const MIN_SECRET: usize = 6;
+/// Raw output taken past the cap: enough for the masker to see a value straddling it whole.
+const PAST_CAP: u64 = 64 << 10;
+/// Tries at writing out the end of a log before it's said to be incomplete.
+const LAST_TRIES: u32 = 5;
 /// What `encodeURIComponent` (and most URL encoders of a value) escape.
 const COMPONENT: &percent_encoding::AsciiSet =
     &percent_encoding::NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'.').remove(b'!').remove(b'~').remove(b'*').remove(b'\'').remove(b'(').remove(b')');
@@ -47,16 +54,6 @@ fn chunk_key(repo_id: &str, number: i64, i: u64) -> String {
 /// The marker a cut log ends with.
 pub fn cut_marker(cap: u64) -> String {
     format!("\n[roll: the log was cut here, at its cap of {} MiB; the job went on, and the end of its output is in the run's summary]\n", cap >> 20)
-}
-
-/// Replaces secret values in output. Built once per run from the check's values; `push` masks a
-/// stream piece by piece, [`mask`] a whole text.
-#[derive(Clone, Default)]
-pub struct Masker {
-    /// Longest first, so a value inside another is masked whole.
-    patterns: Vec<Vec<u8>>,
-    /// Masked output not yet given out: it may be the start of a value.
-    carry: Vec<u8>,
 }
 
 /// The base64 characters of `value` that don't depend on what's around it, wherever it starts
@@ -87,11 +84,22 @@ fn base64_forms(value: &[u8]) -> Vec<Vec<u8>> {
     out
 }
 
-impl Masker {
-    pub fn new(values: &[String]) -> Masker {
+/// A check's secret values as patterns, matched leftmost-longest in one pass.
+pub struct Matcher {
+    ac: AhoCorasick,
+    patterns: Vec<Vec<u8>>,
+    /// The longest pattern's length.
+    max: usize,
+}
+
+impl Matcher {
+    /// `None` when no value is long enough to mask.
+    pub fn new(values: &[String]) -> Option<Arc<Matcher>> {
         let mut patterns: Vec<Vec<u8>> = Vec::new();
         for v in values {
-            for line in v.lines().filter(|l| l.trim().len() >= MIN_SECRET) {
+            // Each line as it'd be printed trimmed: a trailing space or `\r` in the stored value
+            // doesn't keep it unmasked.
+            for line in v.lines().map(str::trim).filter(|l| l.len() >= MIN_SECRET) {
                 patterns.push(line.as_bytes().to_vec());
             }
             if v.trim().len() >= MIN_SECRET {
@@ -102,75 +110,160 @@ impl Masker {
                 patterns.extend(base64_forms(v.as_bytes()));
             }
         }
-        patterns.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        patterns.sort();
         patterns.dedup();
-        Masker { patterns, carry: Vec::new() }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.patterns.is_empty()
-    }
-
-    fn replace(&self, mut buf: Vec<u8>) -> Vec<u8> {
-        for p in &self.patterns {
-            if buf.len() < p.len() {
-                continue;
-            }
-            let mut out = Vec::with_capacity(buf.len());
-            let mut i = 0;
-            while i < buf.len() {
-                if buf[i..].starts_with(p) {
-                    out.extend_from_slice(MASK);
-                    i += p.len();
-                } else {
-                    out.push(buf[i]);
-                    i += 1;
-                }
-            }
-            buf = out;
+        if patterns.is_empty() {
+            return None;
         }
-        buf
+        let ac = AhoCorasick::builder().match_kind(MatchKind::LeftmostLongest).build(&patterns).ok()?;
+        let max = patterns.iter().map(Vec::len).max().unwrap_or(0);
+        Some(Arc::new(Matcher { ac, patterns, max }))
     }
 
-    /// The next piece of a stream: what can be given out masked now. The last (longest value −
-    /// 1) bytes wait for the next piece, as they may begin a value it ends.
+    /// `data` with every match replaced.
+    pub fn mask_all(&self, data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(data.len());
+        let mut at = 0;
+        for m in self.ac.find_iter(data) {
+            out.extend_from_slice(&data[at..m.start()]);
+            out.extend_from_slice(MASK);
+            at = m.end();
+        }
+        out.extend_from_slice(&data[at..]);
+        out
+    }
+
+    /// How many leading bytes of `data` are the end of a value (a text cut before it was
+    /// masked can start inside one): they go.
+    fn partial_start(&self, data: &[u8]) -> usize {
+        self.patterns.iter().filter_map(|p| (1..p.len()).rev().find(|&k| data.starts_with(&p[p.len() - k..]))).max().unwrap_or(0)
+    }
+}
+
+/// A stream masked piece by piece, exactly as [`Matcher::mask_all`] would mask it whole.
+#[derive(Default)]
+pub struct Masker {
+    m: Option<Arc<Matcher>>,
+    /// Raw bytes not given out yet: a match may start in them that the next piece ends.
+    carry: Vec<u8>,
+}
+
+impl Masker {
+    pub fn new(values: &[String]) -> Masker {
+        Masker { m: Matcher::new(values), carry: Vec::new() }
+    }
+
+    fn of(m: Option<Arc<Matcher>>) -> Masker {
+        Masker { m, carry: Vec::new() }
+    }
+
+    /// The next piece: what can be given out masked now. Every match that starts before the last
+    /// (longest − 1) raw bytes ends within what's here, so it's the whole text's match; the
+    /// rest waits for the next piece.
     pub fn push(&mut self, data: &[u8]) -> Vec<u8> {
-        let hold = self.patterns.first().map_or(0, |p| p.len() - 1);
-        let mut buf = std::mem::take(&mut self.carry);
-        buf.extend_from_slice(data);
-        let mut masked = self.replace(buf);
-        let keep = masked.len().min(hold);
-        self.carry = masked.split_off(masked.len() - keep);
-        masked
+        let Some(m) = &self.m else { return data.to_vec() };
+        self.carry.extend_from_slice(data);
+        let buf = std::mem::take(&mut self.carry);
+        let safe = buf.len().saturating_sub(m.max - 1);
+        let mut out = Vec::with_capacity(buf.len());
+        let mut at = 0;
+        for hit in m.ac.find_iter(&buf) {
+            if hit.start() >= safe {
+                break;
+            }
+            out.extend_from_slice(&buf[at..hit.start()]);
+            out.extend_from_slice(MASK);
+            at = hit.end();
+        }
+        let upto = at.max(safe);
+        out.extend_from_slice(&buf[at..upto]);
+        self.carry = buf[upto..].to_vec();
+        out
     }
 
     /// The end of the stream: whatever was held back, masked.
     pub fn finish(&mut self) -> Vec<u8> {
         let rest = std::mem::take(&mut self.carry);
-        self.replace(rest)
+        match &self.m {
+            Some(m) => m.mask_all(&rest),
+            None => rest,
+        }
+    }
+
+    /// The stream was cut: what was held back goes unseen (it may begin a value).
+    fn discard(&mut self) {
+        self.carry.clear();
     }
 }
 
 /// `text` with every secret value in `values` (and its encoded forms) replaced by `***`: the one
 /// masker for a check's summary and its log.
 pub fn mask(text: &str, values: &[String]) -> String {
-    let m = Masker::new(values);
-    if m.is_empty() {
-        return text.to_string();
+    match Matcher::new(values) {
+        Some(m) => String::from_utf8_lossy(&m.mask_all(text.as_bytes())).into_owned(),
+        None => text.to_string(),
     }
-    String::from_utf8_lossy(&m.replace(text.as_bytes().to_vec())).into_owned()
 }
 
-/// How far a log is: bytes in object storage, whether it ended, whether it was cut.
+/// [`mask`] for the end of a longer output (a summary's tail): with `cut_start`, its first
+/// bytes may be the end of a value the cut split, and they go too.
+pub fn mask_tail(text: &str, values: &[String], cut_start: bool) -> String {
+    let Some(m) = Matcher::new(values) else { return text.to_string() };
+    let masked = m.mask_all(text.as_bytes());
+    let from = if cut_start { m.partial_start(&masked) } else { 0 };
+    String::from_utf8_lossy(&masked[from..]).into_owned()
+}
+
+/// Masked output, cut at the cap: what a log keeps of the raw stream it's given.
+struct Shaper {
+    masker: Masker,
+    cap: u64,
+    /// Masked bytes given out.
+    out: u64,
+    /// The cap was reached.
+    cut: bool,
+    marked: bool,
+}
+
+impl Shaper {
+    /// The next masked bytes to keep; `last` with `truncated` when the raw stream was cut before
+    /// its end (the held-back bytes may begin a value and go unseen).
+    fn take(&mut self, raw: &[u8], last: bool, truncated: bool) -> Vec<u8> {
+        let mut data = if self.cut { Vec::new() } else { self.masker.push(raw) };
+        if last && !self.cut {
+            if truncated {
+                self.masker.discard();
+            } else {
+                data.extend(self.masker.finish());
+            }
+        }
+        let room = self.cap.saturating_sub(self.out) as usize;
+        if data.len() > room {
+            data.truncate(room);
+            self.cut = true;
+        }
+        self.out += data.len() as u64;
+        if last && (self.cut || truncated) && !self.marked {
+            self.marked = true;
+            self.cut = true;
+            data.extend_from_slice(cut_marker(self.cap).as_bytes());
+        }
+        data
+    }
+}
+
+/// How far a log is: bytes in object storage, whether it ended, whether it was cut, whether its
+/// end couldn't be written.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LogProgress {
     pub bytes: u64,
     pub done: bool,
     pub cut: bool,
+    pub incomplete: bool,
 }
 
 /// A run's log while it's written. Cheap to clone; the runner writes to it from anywhere
-/// ([`RunLog::write`] doesn't wait), a task of its own puts it in object storage.
+/// ([`RunLog::write`] only appends), a task of its own masks it and puts it in object storage.
 #[derive(Clone)]
 pub struct RunLog(Arc<Inner>);
 
@@ -179,7 +272,11 @@ struct Inner {
     repo: String,
     number: i64,
     cap: u64,
-    state: Mutex<State>,
+    pending: Mutex<Pending>,
+    matcher: Mutex<Option<Arc<Matcher>>>,
+    /// What the run's size costs and when its job started preparing: a run stopped part-way is
+    /// charged for the time it had.
+    meter: Mutex<Option<(crate::Billing, Instant)>>,
     flush: tokio::sync::Mutex<Flush>,
     progress: watch::Sender<LogProgress>,
     wake: tokio::sync::Notify,
@@ -187,16 +284,16 @@ struct Inner {
 }
 
 #[derive(Default)]
-struct State {
-    pending: Vec<u8>,
-    /// Raw bytes taken (up to the cap).
+struct Pending {
+    bytes: Vec<u8>,
+    /// Raw bytes taken.
     accepted: u64,
-    cut: bool,
-    masker: Masker,
+    /// No more taken: past the cap and what masking it needs.
+    full: bool,
 }
 
-#[derive(Default)]
 struct Flush {
+    shaper: Shaper,
     /// The last chunk's bytes so far.
     chunk: Vec<u8>,
     index: u64,
@@ -204,24 +301,33 @@ struct Flush {
     out: u64,
     /// The last chunk changed since it was last put.
     dirty: bool,
+    /// The masker took its values.
+    armed: bool,
 }
 
 impl RunLog {
+    fn make(code: Weak<Code>, repo: &str, number: i64, cap: u64, closed: bool) -> RunLog {
+        let (progress, _) = watch::channel(LogProgress::default());
+        let shaper = Shaper { masker: Masker::default(), cap, out: 0, cut: false, marked: false };
+        RunLog(Arc::new(Inner {
+            code,
+            repo: repo.to_string(),
+            number,
+            cap,
+            pending: Mutex::new(Pending::default()),
+            matcher: Mutex::new(None),
+            meter: Mutex::new(None),
+            flush: tokio::sync::Mutex::new(Flush { shaper, chunk: Vec::new(), index: 0, out: 0, dirty: false, armed: false }),
+            progress,
+            wake: Default::default(),
+            closed: AtomicBool::new(closed),
+        }))
+    }
+
     /// A log kept in `code`'s object store; its writer runs until [`RunLog::finish`] (or until
     /// every handle is gone).
     pub(crate) fn start(code: &Arc<Code>, repo: &str, number: i64) -> RunLog {
-        let (progress, _) = watch::channel(LogProgress::default());
-        let log = RunLog(Arc::new(Inner {
-            code: Arc::downgrade(code),
-            repo: repo.to_string(),
-            number,
-            cap: code.config.ci_runs.log_cap,
-            state: Mutex::new(State::default()),
-            flush: Default::default(),
-            progress,
-            wake: Default::default(),
-            closed: AtomicBool::new(false),
-        }));
+        let log = RunLog::make(Arc::downgrade(code), repo, number, code.config.ci_runs.log_cap, false);
         let weak = Arc::downgrade(&log.0);
         tokio::spawn(async move {
             loop {
@@ -242,18 +348,7 @@ impl RunLog {
 
     /// A log that keeps nothing: for runs with no record (a runner called outside roll CI).
     pub fn discard() -> RunLog {
-        let (progress, _) = watch::channel(LogProgress::default());
-        RunLog(Arc::new(Inner {
-            code: Weak::new(),
-            repo: String::new(),
-            number: 0,
-            cap: 0,
-            state: Mutex::new(State::default()),
-            flush: Default::default(),
-            progress,
-            wake: Default::default(),
-            closed: AtomicBool::new(true),
-        }))
+        RunLog::make(Weak::new(), "", 0, 0, true)
     }
 
     pub fn number(&self) -> i64 {
@@ -263,28 +358,45 @@ impl RunLog {
     /// The check's secret values: masked in everything written from now on. Called once, before
     /// the job starts.
     pub fn mask(&self, values: &[String]) {
-        self.0.state.lock().masker = Masker::new(values);
+        *self.0.matcher.lock() = Matcher::new(values);
     }
 
-    /// Output as the job wrote it. Past the cap, the log says where it was cut and takes no more.
+    /// `text` masked with the check's values (an error that may quote them).
+    pub fn mask_text(&self, text: &str) -> String {
+        match self.0.matcher.lock().clone() {
+            Some(m) => String::from_utf8_lossy(&m.mask_all(text.as_bytes())).into_owned(),
+            None => text.to_string(),
+        }
+    }
+
+    /// The job starts preparing now, and an hour of its size costs `billing`: what a run stopped
+    /// before it ended is charged for.
+    pub fn meter(&self, billing: crate::Billing) {
+        *self.0.meter.lock() = Some((billing, Instant::now()));
+    }
+
+    /// The meter, and the time since it started.
+    pub fn metered(&self) -> Option<(crate::Billing, Duration)> {
+        self.0.meter.lock().map(|(b, at)| (b, at.elapsed()))
+    }
+
+    /// Output as the job wrote it, taken as it is (masking happens on the writer's task, never
+    /// under this lock). Past the cap and what masking it needs, nothing more is taken.
     pub fn write(&self, data: &[u8]) {
         if data.is_empty() || self.0.code.strong_count() == 0 || self.0.closed.load(Ordering::Relaxed) {
             return;
         }
         let ready = {
-            let mut st = self.0.state.lock();
-            if st.cut {
+            let mut p = self.0.pending.lock();
+            if p.full {
                 return;
             }
-            let room = self.0.cap.saturating_sub(st.accepted) as usize;
+            let room = (self.0.cap + PAST_CAP).saturating_sub(p.accepted) as usize;
             let take = data.len().min(room);
-            st.pending.extend_from_slice(&data[..take]);
-            st.accepted += take as u64;
-            if take < data.len() {
-                st.cut = true;
-                st.pending.extend_from_slice(cut_marker(self.0.cap).as_bytes());
-            }
-            st.pending.len() as u64 >= CHUNK
+            p.bytes.extend_from_slice(&data[..take]);
+            p.accepted += take as u64;
+            p.full = take < data.len();
+            p.bytes.len() as u64 >= CHUNK
         };
         if ready {
             self.0.wake.notify_one();
@@ -299,55 +411,78 @@ impl RunLog {
         self.0.progress.subscribe()
     }
 
-    /// Write out what's waiting; with `last`, what the masker held back too, and the log is done.
-    async fn flush(&self, last: bool) {
+    /// Mask and write out what's waiting; with `last`, the end of the stream too. Whether
+    /// everything reached object storage.
+    async fn flush(&self, last: bool) -> bool {
         let inner = &self.0;
-        let Some(code) = inner.code.upgrade() else { return };
+        let Some(code) = inner.code.upgrade() else { return true };
         let mut f = inner.flush.lock().await;
-        let (data, cut) = {
-            let mut st = inner.state.lock();
-            let pending = std::mem::take(&mut st.pending);
-            let mut data = st.masker.push(&pending);
-            if last {
-                data.extend(st.masker.finish());
-            }
-            (data, st.cut)
+        if !f.armed {
+            f.armed = true;
+            let m = inner.matcher.lock().clone();
+            f.shaper.masker = Masker::of(m);
+        }
+        let (raw, full) = {
+            let mut p = inner.pending.lock();
+            (std::mem::take(&mut p.bytes), p.full)
         };
+        let data = f.shaper.take(&raw, last, full);
         if !data.is_empty() {
             f.chunk.extend_from_slice(&data);
             f.dirty = true;
         }
+        let mut ok = true;
         // Full chunks first, each once; then the last one as it is so far.
         while f.chunk.len() as u64 >= CHUNK {
             let rest = f.chunk.split_off(CHUNK as usize);
-            let full = std::mem::replace(&mut f.chunk, rest);
-            if let Err(e) = code.objects.put(&chunk_key(&inner.repo, inner.number, f.index), Bytes::from(full.clone())).await {
+            let full_chunk = std::mem::replace(&mut f.chunk, rest);
+            if let Err(e) = code.objects.put(&chunk_key(&inner.repo, inner.number, f.index), Bytes::from(full_chunk.clone())).await {
                 // Kept in memory and tried again at the next flush.
                 warn!(repo = %inner.repo, run = inner.number, error = %format!("{e:#}"), "writing a CI log chunk");
-                let mut back = full;
+                let mut back = full_chunk;
                 back.extend_from_slice(&f.chunk);
                 f.chunk = back;
-                return;
+                ok = false;
+                break;
             }
             f.index += 1;
             f.out += CHUNK;
             f.dirty = !f.chunk.is_empty();
         }
-        if f.dirty {
+        if ok && f.dirty {
             match code.objects.put(&chunk_key(&inner.repo, inner.number, f.index), Bytes::from(f.chunk.clone())).await {
                 Ok(()) => f.dirty = false,
-                Err(e) => warn!(repo = %inner.repo, run = inner.number, error = %format!("{e:#}"), "writing a CI log chunk"),
+                Err(e) => {
+                    warn!(repo = %inner.repo, run = inner.number, error = %format!("{e:#}"), "writing a CI log chunk");
+                    ok = false;
+                }
             }
         }
         let bytes = if f.dirty { f.out } else { f.out + f.chunk.len() as u64 };
-        inner.progress.send_replace(LogProgress { bytes, done: false, cut });
+        let cut = f.shaper.cut || full;
+        inner.progress.send_modify(|p| {
+            p.bytes = bytes;
+            p.cut = cut;
+        });
+        ok
     }
 
-    /// The run ended: write out the rest and stop the writer. Returns where the log ended;
-    /// followers hear it ended from [`RunLog::ended`], once the run's record says how.
+    /// The run ended: write out the rest (tried again a few times) and stop the writer. Returns
+    /// where the log ended; followers hear it ended from [`RunLog::ended`], once the run's record
+    /// says how.
     pub async fn finish(&self) -> LogProgress {
         if !self.0.closed.swap(true, Ordering::AcqRel) {
-            self.flush(true).await;
+            let mut wait = Duration::from_millis(200);
+            let mut tries = 0;
+            while !self.flush(true).await {
+                tries += 1;
+                if tries >= LAST_TRIES {
+                    self.0.progress.send_modify(|p| p.incomplete = true);
+                    break;
+                }
+                tokio::time::sleep(wait).await;
+                wait *= 2;
+            }
         }
         self.progress()
     }
@@ -419,19 +554,23 @@ impl Code {
 
     /// How many bytes of a log are in object storage, from the objects themselves: for a run whose
     /// process went away before it ended.
-    pub(crate) async fn stored_log_bytes(&self, repo_id: &str, number: i64) -> u64 {
+    pub async fn stored_log_bytes(&self, repo_id: &str, number: i64) -> u64 {
         match self.objects.list(&log_prefix(repo_id, number)).await {
             Ok(objects) => objects.iter().map(|(_, n)| *n).sum(),
             Err(_) => 0,
         }
     }
 
-    pub(crate) async fn delete_logs(&self, repo_id: &str, numbers: &[i64]) {
+    /// Remove these runs' logs: the runs whose logs are gone.
+    pub(crate) async fn delete_logs(&self, repo_id: &str, numbers: &[i64]) -> Vec<i64> {
+        let mut gone = Vec::with_capacity(numbers.len());
         for n in numbers {
-            if let Err(e) = self.objects.delete_prefix(&log_prefix(repo_id, *n)).await {
-                warn!(repo = %repo_id, run = n, error = %format!("{e:#}"), "removing a pruned run's log");
+            match self.objects.delete_prefix(&log_prefix(repo_id, *n)).await {
+                Ok(_) => gone.push(*n),
+                Err(e) => warn!(repo = %repo_id, run = n, error = %format!("{e:#}"), "removing a pruned run's log (its record stays, tried again later)"),
             }
         }
+        gone
     }
 }
 
@@ -444,6 +583,65 @@ mod tests {
         let secrets = ["sk_live_abcdef".to_string(), "-----BEGIN KEY-----\nMIIBOgIBAAJBAKj34GkxFhD9\n-----END KEY-----".to_string(), "abc".to_string()];
         let log = "key sk_live_abcdef\nMIIBOgIBAAJBAKj34GkxFhD9\nabc is fine";
         assert_eq!(mask(log, &secrets), "key ***\n***\nabc is fine");
+        // A stored line with trailing whitespace, printed trimmed.
+        assert_eq!(mask("token: hunter22-x", &["hunter22-x  \r\n".to_string()]), "token: ***");
+    }
+
+    /// For values that are prefixes of, contained in and overlapping each other, any split of a
+    /// text into pieces masks exactly as masking the whole text does.
+    #[test]
+    fn a_stream_masks_exactly_as_the_whole_text() {
+        use base64::Engine;
+        let values: Vec<String> = ["password-123", "password-123-and-more", "postgres://app:password-123@db/x", "abcdefgh", "cdefghij", "user:tok-42-xyz"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let b64 = base64::engine::general_purpose::STANDARD.encode("user:tok-42-xyz");
+        let texts = [
+            format!("url postgres://app:password-123@db/x and password-123-and-more then password-123. {b64} abcdefghij cdefghijk password-123"),
+            "abcdefghij abcdefgh cdefghij abcdefghcdefghij x".to_string(),
+            "plain text with no values in it at all".to_string(),
+        ];
+        let whole = |t: &str| mask(t, &values).into_bytes();
+        let streamed = |t: &[u8], cuts: &[usize]| {
+            let mut m = Masker::new(&values);
+            let (mut out, mut at) = (Vec::new(), 0);
+            for &c in cuts {
+                out.extend(m.push(&t[at..c]));
+                at = c;
+            }
+            out.extend(m.push(&t[at..]));
+            out.extend(m.finish());
+            out
+        };
+        for t in &texts {
+            let b = t.as_bytes();
+            // Every one and two split points.
+            for i in 0..=b.len() {
+                assert_eq!(streamed(b, &[i]), whole(t), "split at {i} of {t}");
+                for j in i..=b.len() {
+                    assert_eq!(streamed(b, &[i, j]), whole(t), "splits {i}, {j} of {t}");
+                }
+            }
+            // Byte by byte.
+            let all: Vec<usize> = (1..b.len()).collect();
+            assert_eq!(streamed(b, &all), whole(t));
+        }
+        // A long text, a seeded sample of splits.
+        let long: String = (0..2000).map(|i| match i % 7 { 0 => "password-123-and-more ", 3 => "abcdefghij ", 5 => b64.as_str(), _ => "filler " }).collect();
+        let mut seed: u64 = 42;
+        for _ in 0..200 {
+            let mut cuts = Vec::new();
+            let mut at = 0;
+            while at < long.len() {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                at += 1 + (seed >> 33) as usize % 97;
+                if at < long.len() {
+                    cuts.push(at);
+                }
+            }
+            assert!(streamed(long.as_bytes(), &cuts) == whole(&long));
+        }
     }
 
     #[test]
@@ -454,7 +652,6 @@ mod tests {
         let text = format!("one {secret} two {} three {b64} four", secret.replace('/', "%2F"));
         let mut m = Masker::new(std::slice::from_ref(&secret));
         let mut out = Vec::new();
-        // Every split point, byte by byte.
         for b in text.as_bytes().chunks(1) {
             out.extend(m.push(b));
         }
@@ -464,6 +661,42 @@ mod tests {
         assert!(!out.contains(&b64[8..]), "base64 inside a longer text: {out}");
         assert!(out.starts_with("one *** two *** three ") && out.ends_with(" four"), "{out}");
         assert_eq!(mask(&text, &[]), text);
+    }
+
+    /// A value straddling the cap, in masked output and in the raw stream's own limit, keeps no
+    /// part of itself.
+    #[test]
+    fn a_value_straddling_the_cap_keeps_no_part_of_it() {
+        const V: &str = "sk_live_0123456789abcdef";
+        let values = [V.to_string()];
+        for cap in 90..130u64 {
+            let mut s = Shaper { masker: Masker::new(&values), cap, out: 0, cut: false, marked: false };
+            let text = format!("{}{V} and more after it", "x".repeat(100));
+            let mut kept = s.take(&text.as_bytes()[..110], false, false);
+            kept.extend(s.take(&text.as_bytes()[110..], true, false));
+            let kept = String::from_utf8_lossy(&kept).into_owned();
+            for n in 3..V.len() {
+                assert!(!kept.contains(&V[..n]), "cap {cap}: kept {kept:?}");
+            }
+            // 100 x, the mask, 18 more.
+            assert_eq!(s.cut, cap < 121, "cap {cap}");
+        }
+        // The raw stream cut (nothing more taken) inside a value: what was held back goes.
+        let mut s = Shaper { masker: Masker::new(&values), cap: 1 << 20, out: 0, cut: false, marked: false };
+        let text = format!("{}{}", "y".repeat(50), &V[..12]);
+        let mut kept = s.take(text.as_bytes(), false, false);
+        kept.extend(s.take(b"", true, true));
+        let kept = String::from_utf8_lossy(&kept).into_owned();
+        assert!(!kept.contains("sk_live") && kept.contains("[roll: the log was cut here"), "{kept}");
+    }
+
+    /// A summary's tail that starts inside a value keeps none of it.
+    #[test]
+    fn a_tail_starting_inside_a_value_keeps_none_of_it() {
+        let values = ["sk_live_0123456789abcdef".to_string()];
+        assert_eq!(mask_tail("456789abcdef then the end", &values, true), " then the end");
+        assert_eq!(mask_tail("456789abcdef then the end", &values, false), "456789abcdef then the end", "not a cut: not a value's end");
+        assert_eq!(mask_tail("; sk_live_0123456789abcdef y", &values, true), "; *** y");
     }
 
     #[test]

@@ -59,6 +59,7 @@ CREATE TABLE IF NOT EXISTS ci_runs (
     first_output_ms INTEGER,
     log_bytes INTEGER NOT NULL DEFAULT 0,
     log_cut INTEGER NOT NULL DEFAULT 0,
+    log_incomplete INTEGER NOT NULL DEFAULT 0,
     billed_ms INTEGER,
     cost_nanos INTEGER,
     price_nanos INTEGER,
@@ -75,6 +76,7 @@ CREATE INDEX IF NOT EXISTS ci_runs_check ON ci_runs (repo_id, check_name, number
 CREATE INDEX IF NOT EXISTS ci_runs_created ON ci_runs (repo_id, created_at);
 CREATE INDEX IF NOT EXISTS ci_runs_status ON ci_runs (repo_id, status, number);
 CREATE INDEX IF NOT EXISTS ci_runs_going ON ci_runs (status);
+CREATE INDEX IF NOT EXISTS ci_runs_age ON ci_runs (created_at);
 CREATE TABLE IF NOT EXISTS ci_run_numbers (
     repo_id TEXT PRIMARY KEY,
     next INTEGER NOT NULL
@@ -211,6 +213,8 @@ impl Charge {
 #[derive(Default)]
 pub struct Live {
     runs: Mutex<HashMap<(String, i64), LiveRun>>,
+    /// When each repo was last pruned here.
+    pruned: Mutex<HashMap<String, std::time::Instant>>,
 }
 
 #[derive(Clone)]
@@ -227,6 +231,19 @@ impl Live {
         let (stop, rx) = watch::channel(None);
         self.runs.lock().insert((repo.to_string(), number), LiveRun { log, stop, stoppable });
         rx
+    }
+
+    /// Whether a repo is due a prune (and it's now taken).
+    pub(crate) fn prune_due(&self, repo: &str) -> bool {
+        let mut p = self.pruned.lock();
+        if p.len() > 100_000 {
+            p.clear();
+        }
+        let due = p.get(repo).is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(600));
+        if due {
+            p.insert(repo.to_string(), std::time::Instant::now());
+        }
+        due
     }
 
     pub(crate) fn remove(&self, repo: &str, number: i64) {
@@ -296,6 +313,7 @@ pub struct RunRow {
     pub first_output_ms: Option<i64>,
     pub log_bytes: i64,
     pub log_cut: bool,
+    pub log_incomplete: bool,
     pub billed_ms: Option<i64>,
     pub cost_nanos: Option<i64>,
     pub price_nanos: Option<i64>,
@@ -309,7 +327,7 @@ pub struct RunRow {
 
 const COLUMNS: &str = "repo_id, number, check_name, stage, change_id, changes, changeset, tree, trusted, decision, reason, from_changeset, from_stage, from_run, retry_of, rerun_by, \
     status, outcome, exit_code, whose, about, summary, warm, warm_why, node, process, cpus, memory_mb, queued_ms, preparing_ms, running_ms, first_output_ms, log_bytes, log_cut, \
-    billed_ms, cost_nanos, price_nanos, charged_to, free_why, stopped_by, created_at, started_at, finished_at";
+    billed_ms, cost_nanos, price_nanos, charged_to, free_why, stopped_by, created_at, started_at, finished_at, log_incomplete";
 
 fn row(r: &code_sql::Row<'_>) -> code_sql::Result<RunRow> {
     Ok(RunRow {
@@ -356,6 +374,7 @@ fn row(r: &code_sql::Row<'_>) -> code_sql::Result<RunRow> {
         created_at: r.get(40)?,
         started_at: r.get(41)?,
         finished_at: r.get(42)?,
+        log_incomplete: r.get::<_, i64>(43)? != 0,
     })
 }
 
@@ -453,12 +472,24 @@ impl Db {
         Ok(())
     }
 
-    pub(crate) fn start_ci_run(&self, repo_id: &str, number: i64, node: &str) -> Result<()> {
-        self.sql().execute(
+    /// Whether the run may start: its record was still queued (a person can cancel it before).
+    pub(crate) fn start_ci_run(&self, repo_id: &str, number: i64, node: &str) -> Result<bool> {
+        let n = self.sql().execute(
             "UPDATE ci_runs SET status = 'running', started_at = ?, node = ?, process = ? WHERE repo_id = ? AND number = ? AND status = 'queued'",
             params![now(), node, PROCESS.as_str(), repo_id, number],
         )?;
-        Ok(())
+        Ok(n > 0)
+    }
+
+    /// Cancel a change's run that hasn't started: it never will, and costs nothing. Whether it was
+    /// still queued.
+    pub(crate) fn cancel_queued_ci_run(&self, repo_id: &str, number: i64, by: &str) -> Result<bool> {
+        let n = self.sql().execute(
+            "UPDATE ci_runs SET status = 'cancelled', outcome = 'cancelled', stopped_by = ?, summary = ?, charged_to = 'none', free_why = 'it was cancelled before it started', finished_at = ? \
+             WHERE repo_id = ? AND number = ? AND status = 'queued' AND stage = 'change' AND change_id IS NOT NULL",
+            params![by, format!("cancelled by {by} before it started"), now(), repo_id, number],
+        )?;
+        Ok(n > 0)
     }
 
     /// A run ended: its record and, when it's charged, the owner's usage, in one transaction.
@@ -469,7 +500,7 @@ impl Db {
         Ok(self.sql().write(|c| {
             c.execute(
                 "UPDATE ci_runs SET status = ?, outcome = ?, exit_code = ?, whose = ?, about = ?, summary = COALESCE(?, summary), warm = ?, warm_why = ?, cpus = ?, memory_mb = ?, \
-                 queued_ms = ?, preparing_ms = ?, running_ms = ?, first_output_ms = ?, log_bytes = ?, log_cut = ?, billed_ms = ?, cost_nanos = ?, price_nanos = ?, charged_to = ?, \
+                 queued_ms = ?, preparing_ms = ?, running_ms = ?, first_output_ms = ?, log_bytes = ?, log_cut = ?, log_incomplete = ?, billed_ms = ?, cost_nanos = ?, price_nanos = ?, charged_to = ?, \
                  free_why = ?, stopped_by = ?, finished_at = ? WHERE repo_id = ? AND number = ?",
                 params![
                     status,
@@ -488,6 +519,7 @@ impl Db {
                     f.first_output_ms,
                     f.log.bytes as i64,
                     f.log.cut as i64,
+                    f.log.incomplete as i64,
                     f.charge.billed_ms,
                     f.charge.cost,
                     f.charge.price,
@@ -586,7 +618,7 @@ impl Db {
     /// Mark a record whose process went away as lost, unless something finished it meanwhile.
     pub(crate) fn lose_ci_run(&self, repo_id: &str, number: i64, log_bytes: u64) -> Result<()> {
         self.sql().execute(
-            "UPDATE ci_runs SET status = 'cancelled', outcome = 'lost', log_bytes = ?, charged_to = 'none', \
+            "UPDATE ci_runs SET status = 'cancelled', outcome = 'lost', log_bytes = ?, charged_to = 'none', billed_ms = 0, cost_nanos = 0, price_nanos = 0, \
              free_why = 'the node running it stopped, or the repo moved to another node, before it ended', finished_at = ? \
              WHERE repo_id = ? AND number = ? AND status IN ('queued', 'running')",
             params![log_bytes as i64, now(), repo_id, number],
@@ -596,19 +628,30 @@ impl Db {
 
     /// Drop a repo's records past what it keeps (its newest `keep`, none older than `cutoff`),
     /// never one going: returns their numbers, whose logs go next.
-    pub(crate) fn prune_ci_runs(&self, repo_id: &str, keep: i64, cutoff: i64) -> Result<Vec<i64>> {
+    /// A repo's records past what it keeps (all but its newest `keep`, any older than `cutoff`),
+    /// never one going, oldest first.
+    pub(crate) fn ci_runs_to_prune(&self, repo_id: &str, keep: i64, cutoff: i64) -> Result<Vec<i64>> {
+        let next: i64 = self.sql().query_row("SELECT next FROM ci_run_numbers WHERE repo_id = ?", [repo_id], |r| r.get(0)).optional()?.unwrap_or(1);
+        Ok(self.sql().query(
+            "SELECT number FROM ci_runs WHERE repo_id = ? AND (number < ? OR created_at < ?) AND status NOT IN ('queued', 'running') ORDER BY number LIMIT 1000",
+            params![repo_id, next - keep, cutoff],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Records whose logs are gone.
+    pub(crate) fn delete_ci_runs(&self, repo_id: &str, numbers: &[i64]) -> Result<()> {
         Ok(self.sql().write(|c| {
-            let next: i64 = c.query_row("SELECT next FROM ci_run_numbers WHERE repo_id = ?", [repo_id], |r| r.get(0)).optional()?.unwrap_or(1);
-            let numbers: Vec<i64> = c.query(
-                "SELECT number FROM ci_runs WHERE repo_id = ? AND (number < ? OR created_at < ?) AND status NOT IN ('queued', 'running') ORDER BY number LIMIT 1000",
-                params![repo_id, next - keep, cutoff],
-                |r| r.get(0),
-            )?;
-            for n in &numbers {
+            for n in numbers {
                 c.execute("DELETE FROM ci_runs WHERE repo_id = ? AND number = ?", params![repo_id, n])?;
             }
-            Ok::<_, code_sql::Error>(numbers)
+            Ok::<_, code_sql::Error>(())
         })?)
+    }
+
+    /// Repos with a record older than `cutoff` (a quiet repo's old records still go).
+    pub(crate) fn repos_with_old_ci_runs(&self, cutoff: i64) -> Result<Vec<String>> {
+        Ok(self.sql().query("SELECT DISTINCT repo_id FROM ci_runs WHERE created_at < ? LIMIT 1000", [cutoff], |r| r.get(0))?)
     }
 
     pub(crate) fn delete_repo_ci_runs(c: &code_sql::Conn<'_>, repo_id: &str) -> code_sql::Result<()> {
@@ -677,8 +720,8 @@ impl RunRow {
     pub fn view(&self, repo: &str, change_number: Option<u64>, live: Option<LogProgress>) -> Value {
         let ended = self.finished_at.is_some();
         let log = match live {
-            Some(p) if !ended => json!({ "bytes": p.bytes, "cut": p.cut, "live": true }),
-            _ => json!({ "bytes": self.log_bytes, "cut": self.log_cut, "live": false }),
+            Some(p) if !ended => json!({ "bytes": p.bytes, "cut": p.cut, "incomplete": p.incomplete, "live": true }),
+            _ => json!({ "bytes": self.log_bytes, "cut": self.log_cut, "incomplete": self.log_incomplete, "live": false }),
         };
         let outcome = self.outcome.as_ref().map(|kind| {
             json!({ "kind": kind, "exit_code": self.exit_code, "whose": self.whose, "about": self.about, "stopped_by": self.stopped_by })
@@ -731,9 +774,9 @@ impl RunRow {
 
 impl Code {
     /// Every `n`th record made prunes its repo's, off the run's path.
+    /// A repo just made records: prune it, at most every ten minutes per repo, on its owner.
     pub(crate) fn ci_prune_later(&self, repo_id: &str) {
-        static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if !MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed).is_multiple_of(64) {
+        if !self.owns_repo(repo_id) || !self.ci_live.prune_due(repo_id) {
             return;
         }
         let Some(code) = self.me.upgrade() else { return };
@@ -741,16 +784,43 @@ impl Code {
         tokio::spawn(async move { code.ci_prune(&repo).await });
     }
 
+    /// Drop a repo's records past what it keeps, each one's log first: a log whose delete fails
+    /// keeps its record (tried again next time), so no object is ever left without a record that
+    /// names it.
     pub async fn ci_prune(self: &Arc<Self>, repo_id: &str) {
         let cfg = self.config.ci_runs;
         let cutoff = now() - cfg.keep_days * 86_400;
-        let (code, repo) = (self.clone(), repo_id.to_string());
-        let gone = tokio::task::spawn_blocking(move || code.db.prune_ci_runs(&repo, cfg.keep_runs, cutoff)).await;
-        match gone {
-            Ok(Ok(numbers)) => self.delete_logs(repo_id, &numbers).await,
-            Ok(Err(e)) => tracing::warn!(repo = %repo_id, error = %e, "pruning CI runs"),
-            Err(e) => tracing::warn!(repo = %repo_id, error = %e, "pruning CI runs"),
+        let numbers = match self.db.ci_runs_to_prune(repo_id, cfg.keep_runs, cutoff) {
+            Ok(n) => n,
+            Err(e) => return tracing::warn!(repo = %repo_id, error = %e, "listing CI runs to prune"),
+        };
+        let gone = self.delete_logs(repo_id, &numbers).await;
+        if let Err(e) = self.db.delete_ci_runs(repo_id, &gone) {
+            tracing::warn!(repo = %repo_id, error = %e, "pruning CI runs");
         }
+    }
+
+    /// Prune the repos this node owns: once soon after it starts, then hourly, so a repo that went
+    /// quiet still loses records past their age. Each repo prunes on its owner only.
+    pub fn start_ci_pruning(self: &Arc<Self>) {
+        let me = Arc::downgrade(self);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            loop {
+                let Some(code) = me.upgrade() else { return };
+                let cutoff = now() - code.config.ci_runs.keep_days * 86_400;
+                match code.db.repos_with_old_ci_runs(cutoff) {
+                    Ok(repos) => {
+                        for r in repos.iter().filter(|r| code.owns_repo(r)) {
+                            code.ci_prune(r).await;
+                        }
+                    }
+                    Err(e) => tracing::warn!(error = %e, "listing repos with old CI runs"),
+                }
+                drop(code);
+                tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+            }
+        });
     }
 
     /// Records left queued or running by a process that's gone (a restart, a repo taken over):

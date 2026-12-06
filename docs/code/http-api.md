@@ -391,16 +391,17 @@ GET  /v1/code/repos/{owner}/{repo}/ci/runs/{number}/log?offset=&limit=&tail= →
                                     one starts. While the run goes it holds what's in object storage so far.
 GET  /v1/code/repos/{owner}/{repo}/ci/runs/{number}/log/stream?offset= → text/event-stream
                                     readers; under the event streams' limits (429 past them, as /events); on a cluster
-                                    it runs on the repo's owner. Events:
+                                    it runs on the repo's owner; a run waiting to start is waited for. Events:
                                       log  {offset, next, text}       what's there from `offset`, then each piece as it's written
                                       end  {size, cut, status: RunStatus | null, outcome: string | null}   once, last
                                       error {error}                    reading the log failed; the stream ends
 POST /v1/code/repos/{owner}/{repo}/ci/runs/{number}/cancel → Run
-                                    writers (agent tokens too); stops a change's run that's queued or running: its
-                                    container goes and its room is given back; answers once its record says so
-                                    (status "cancelled", outcome {kind: "cancelled", stopped_by}). 409 when it already
-                                    ended, or for the merge queue's and the default branch's runs (pause the queue or
-                                    dequeue the change). Audited `ci_cancel`.
+                                    writers (agent tokens too); stops a change's own run: one waiting to start never
+                                    starts (free); a running one's container goes and its room is given back, and it's
+                                    charged for the time its job had; answers once its record says so (status
+                                    "cancelled", outcome {kind: "cancelled", stopped_by}). 409 when it already ended,
+                                    or for the merge queue's and the default branch's runs (pause the queue or dequeue
+                                    the change). Audited `ci_cancel`.
 POST /v1/code/repos/{owner}/{repo}/ci/runs/{number}/rerun → 202 Run (queued)
                                     writers; runs that run's check again on its change's current head, always as a run
                                     (no skip, reuse or deferral; decision.rerun_by says who). 409 for a run that isn't a
@@ -437,7 +438,8 @@ Run = {repo /* full name */, number, check, stage: RunStage,
        node: string | null /* "local", or the cluster node */,
        size: {cpus, memory_mb} | null,
        timings: {queued_ms, preparing_ms, running_ms, first_output_ms} | null /* each number | null; null until it started */,
-       log: {bytes /* in object storage */, cut: bool /* passed the cap (16 MiB); the log says where */, live: bool /* still being written */},
+       log: {bytes /* in object storage */, cut: bool /* passed the cap (16 MiB); the log says where */,
+             incomplete: bool /* object storage refused its end */, live: bool /* still being written */},
        cost: null /* not ended */ | Money & {billed_ms, charged_to: "owner" | "roll" | "none",
                                              free: string | null /* why the owner pays nothing */},
        created_at, started_at: number | null, finished_at: number | null}
@@ -452,7 +454,7 @@ CiUsage = {owner, repo: string | null, month, markup_percent,
            repos: [UsageAmounts & {repo, checks: [UsageAmounts & {check}]}],
            totals: UsageAmounts}
 UsageAmounts = Money & {runs /* charged to the owner */, not_run /* decided without running, or blocked by a need: free */,
-                        free_runs /* ran or tried at no charge to the owner: roll's failures, probes, cancelled runs */,
+                        free_runs /* ran or tried at no charge to the owner: roll's failures, probes */,
                         preparing_ms, running_ms, billed_ms /* the owner's runs */,
                         roll_cost_nanos /* what roll's own failures and probes cost roll */}
 ```

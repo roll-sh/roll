@@ -71,6 +71,9 @@ impl Service {
         tokio::spawn(async move {
             let _ = tokio::fs::remove_dir_all(&dir).await;
             this.runner.remove_leftovers().await;
+            // Run records past what a repo keeps go, on the repo's owner (an hourly look, so a
+            // quiet repo's old records go too).
+            this.code.start_ci_pruning();
             if !clustered {
                 // Runs the old process had going ended with it: their records say so.
                 this.code.ci_runs_lost(None).await;
@@ -107,7 +110,10 @@ impl Service {
     pub fn resume_repo(self: &Arc<Self>, repo_id: &str) {
         // Runs the node that had it left going are lost, unless that node still finishes them.
         let (code, repo) = (self.code.clone(), repo_id.to_string());
-        tokio::spawn(async move { code.ci_runs_lost(Some(&repo)).await });
+        tokio::spawn(async move {
+            code.ci_runs_lost(Some(&repo)).await;
+            code.ci_prune(&repo).await;
+        });
         let open = match self.code.db.changes(repo_id, Some(ChangeState::Open), 10_000) {
             Ok(open) => open,
             Err(e) => return warn!(repo = %repo_id, error = %e, "listing open changes to resume their checks"),

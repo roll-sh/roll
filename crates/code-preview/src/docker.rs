@@ -393,6 +393,11 @@ impl Tail {
         self
     }
 
+    /// Whether its start was cut (it holds the end of a longer output).
+    pub fn cut(&self) -> bool {
+        self.dropped
+    }
+
     /// When the first output came, if any did.
     pub fn first(&self) -> Option<std::time::Instant> {
         self.first

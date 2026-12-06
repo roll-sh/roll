@@ -28,7 +28,7 @@ pub mod runs;
 mod store;
 
 pub use history::Stats;
-pub use logs::{LogProgress, Masker, RunLog, mask};
+pub use logs::{LogProgress, Masker, RunLog, mask, mask_tail};
 pub use runs::{Live, RunFilter, RunRow, RunStage, RunsConfig};
 pub use store::{Counters, SCHEMA};
 
@@ -370,8 +370,8 @@ impl Trouble {
 }
 
 /// A run's record and log while the run goes: dropped before the run ended (the merge queue's
-/// timeout, a stopped queue drop the whole head's future), the record says it was stopped and the
-/// log keeps what came.
+/// timeout, a stopped queue drop the whole head's future), the record says it was stopped, the
+/// log keeps what came, and the time its job had is charged.
 struct Unfinished {
     code: std::sync::Arc<Code>,
     repo: String,
@@ -380,6 +380,7 @@ struct Unfinished {
     log: RunLog,
     owner: String,
     name: String,
+    probe: bool,
     armed: bool,
 }
 
@@ -388,16 +389,17 @@ impl Drop for Unfinished {
         if !self.armed {
             return;
         }
-        let (code, repo, check, number, log, owner, name) = (self.code.clone(), self.repo.clone(), self.check.clone(), self.number, self.log.clone(), self.owner.clone(), self.name.clone());
+        let (code, repo, check, number, log, owner, name, probe) = (self.code.clone(), self.repo.clone(), self.check.clone(), self.number, self.log.clone(), self.owner.clone(), self.name.clone(), self.probe);
         let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
         rt.spawn(async move {
+            let charge = code.ci_stopped_charge(&log, probe);
             let progress = log.finish().await;
             let fin = runs::Finished {
                 status: Some(CheckStatus::Cancelled),
                 outcome: "cancelled".into(),
                 summary: Some("stopped before it ended: roll stopped waiting for it (the merge queue's timeout, or its queue stopped)".into()),
                 log: progress,
-                charge: runs::Charge::free("roll stopped it before it ended"),
+                charge,
                 stopped_by: Some("roll".into()),
                 ..Default::default()
             };
@@ -709,12 +711,24 @@ impl Code {
         let t0 = Instant::now();
         let (log, mut stop, guard) = match (number, self.me.upgrade()) {
             (Some(n), Some(code)) => {
-                if let Err(e) = self.db.start_ci_run(repo, n, &self.node_name()) {
-                    warn!(repo = %repo, run = n, error = %e, "starting a CI run's record");
-                }
                 let log = RunLog::start(&code, repo, n);
-                let stop = self.ci_live.add(repo, n, log.clone(), job.stage == Stage::Change && !job.probe);
-                let guard = Unfinished { code, repo: repo.clone(), check: k.name.clone(), number: n, log: log.clone(), owner: job.repo.owner_id.clone(), name: job.repo.full_name(), armed: true };
+                // Only a change's own runs are a person's to stop: a check the merge queue runs on
+                // a change's head for it (owed, `change` none) stops with the queue.
+                let stoppable = job.stage == Stage::Change && !job.probe && job.change.is_some();
+                // Live before its record says it runs: a follower that sees it running finds it.
+                let stop = self.ci_live.add(repo, n, log.clone(), stoppable);
+                match self.db.start_ci_run(repo, n, &self.node_name()) {
+                    // Someone cancelled it while it waited: it never starts.
+                    Ok(false) => {
+                        log.finish().await;
+                        self.ci_live.remove(repo, n);
+                        let by = self.db.ci_run(repo, n).ok().flatten().and_then(|r| r.stopped_by).unwrap_or_default();
+                        return (Check { status: CheckStatus::Cancelled, summary: Some(format!("cancelled by {by} before it started")), finished_at: Some(now()), ..k }, 0);
+                    }
+                    Ok(true) => {}
+                    Err(e) => warn!(repo = %repo, run = n, error = %e, "starting a CI run's record"),
+                }
+                let guard = Unfinished { code, repo: repo.clone(), check: k.name.clone(), number: n, log: log.clone(), owner: job.repo.owner_id.clone(), name: job.repo.full_name(), probe: job.probe, armed: true };
                 (log, Some(stop), Some(guard))
             }
             _ => (RunLog::discard(), None, None),
@@ -738,6 +752,8 @@ impl Code {
             r = runner.run(job.repo, job.change, tree, &k, &log) => Ok(r),
             by = stopped => Err(by),
         };
+        // A stopped run is charged for the time its job had, read before the log's last write.
+        let stopped_charge = got.is_err().then(|| self.ci_stopped_charge(&log, job.probe));
         let progress = log.finish().await;
         let (done, ms, fin) = match got {
             // A person stopped it: the runner's future is dropped, which removes its container and
@@ -750,7 +766,7 @@ impl Code {
                     outcome: "cancelled".into(),
                     summary: Some(line),
                     log: progress,
-                    charge: runs::Charge::free("it was cancelled before it ended"),
+                    charge: stopped_charge.unwrap_or_default(),
                     stopped_by: Some(by),
                     ..Default::default()
                 };
@@ -770,7 +786,8 @@ impl Code {
                 (done, ms, fin)
             }
             Ok(Err(e)) => {
-                let summary = format!("{e:#}");
+                // An error may quote what the check's environment holds.
+                let summary = log.mask_text(&format!("{e:#}"));
                 let raw = Check { status: CheckStatus::Failure, summary: Some(summary), finished_at: Some(now()), ..k.clone() };
                 let done = self.ci_judged(&k, raw, Some(crate::Cause::Roll), Some(crate::Cause::Roll));
                 let fin = runs::Finished {
@@ -888,6 +905,19 @@ impl Code {
             charge,
             stopped_by: None,
         }
+    }
+
+    /// What a run stopped before it ended (a person's cancel, roll's queue timeout) is charged:
+    /// the time its job had since it started preparing, as its provider counts time, plus the
+    /// markup; a probe's is roll's. One stopped before its job started preparing had nothing.
+    pub(crate) fn ci_stopped_charge(&self, log: &RunLog, probe: bool) -> runs::Charge {
+        let Some((b, had)) = log.metered() else { return runs::Charge::free("it was stopped before its job started") };
+        let billed = b.billed(had).as_millis() as i64;
+        let a = crate::pricing::Rate { cost: b.hourly_cost, markup: self.config.ci_runs.markup }.over(billed);
+        if probe {
+            return runs::Charge { billed_ms: billed, cost: a.cost, price: 0, to: "roll", free: Some("roll ran it to ask whether it runs at all (a probe of the base): roll's cost".into()) };
+        }
+        runs::Charge { billed_ms: billed, cost: a.cost, price: a.price, to: "owner", free: None }
     }
 
     /// A record made for a run that ended before it started (blocked by a need, its change moved
