@@ -792,9 +792,6 @@ impl Secrets {
             return Err(Error::BadRequest("verdict is approve or reject".into()));
         }
         names::comment(&v.comment)?;
-        // A review decides for others: from a person's own session (or the operator's token), as
-        // the gate's row asks, whoever calls this.
-        self.needs_session(caller, project, slug, "reviewing a change request")?;
         self.project(project)?;
         let now = self.db.now_ms()?;
         let me = self.approver_of(caller);

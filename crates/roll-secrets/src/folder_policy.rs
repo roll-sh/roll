@@ -286,8 +286,9 @@ impl Secrets {
 
     /// An approver list as written (an environment's policy, a folder's): at most 50, each a person
     /// who is a member of `project` and may review at `at` now (an admin there on their standing
-    /// role), a group that exists (`group:<id>`), or a role (`role:admin`: that role or higher).
-    /// Who is named is mailed what a request changes, so nobody outside the project is.
+    /// role), a group that exists (`group:<id>`), a role (`role:admin`: that role or higher), the
+    /// operator, or a token or identity (`token:<id>`, `identity:<id>`). Who is named is mailed
+    /// what a request changes, so nobody outside the project is.
     pub(crate) fn check_approvers(&self, project: &str, at: &Scope<'_>, approvers: &[String]) -> Result<()> {
         if approvers.len() > 50 {
             return Err(Error::BadRequest("at most 50 approvers".into()));
@@ -301,12 +302,14 @@ impl Secrets {
             } else if crate::access::is_person(a) {
                 members.iter().any(|(u, _)| u == a) && self.admin_now(a, at)
             } else {
-                false
+                // The operator, or a token or workload identity a deployment without sign-in tells
+                // reviewers apart by: never mailed, and their review still takes admin here.
+                a == "operator" || [("token:", 64), ("identity:", 64)].iter().any(|(p, max)| a.strip_prefix(p).is_some_and(|id| !id.is_empty() && id.len() <= *max && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')))
             };
             if !ok {
                 let shown: String = a.chars().filter(|c| !c.is_control()).take(100).collect();
                 return Err(Error::BadRequest(format!(
-                    "approver {shown} isn't one: approvers are members of this project who may review here (an admin of it, usr_…), groups (group:<id>) or roles (role:admin, role:owner)"
+                    "approver {shown} isn't one: approvers are members of this project who may review here (an admin of it, usr_…), groups (group:<id>), roles (role:admin, role:owner), operator, or token:<id>"
                 )));
             }
         }

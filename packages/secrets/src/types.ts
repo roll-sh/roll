@@ -296,10 +296,13 @@ export type ChangeRequest = {
   yours: boolean;
   /** It waits on the caller: open (or rejected), a gate they may approve still needs approvals, and they haven't approved it. */
   waiting_on_you: boolean;
+  /** The caller may review it now, as the server decides (not its author, an approver of one of its gates on their standing role): Approve and Reject show only on it. */
+  may_review: boolean;
   at: number;
   state: RequestState;
   items: Item[];
   reviews: Review[];
+  /** The people whose approval counts for one of its gates now (within its TTL, among its approvers). */
   approvals: number;
   approvals_needed: number;
   /** What it must pass: the environment's policy (no `path`) and each folder policy covering a key it changes. */
