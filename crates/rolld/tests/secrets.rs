@@ -1471,6 +1471,41 @@ async fn each_service_reads_its_own_folder_and_its_variables_move_there_as_the_c
     assert!(audit.to_string().contains("may not delete"), "the audit log names it: {audit}");
 }
 
+/// A token whose roll secrets reveal stops at a service's own folder sets a reference to another
+/// folder of the service's environment: refused, since it's read as its setter may, never as the
+/// service's runtime (roll secrets' 70th review, §2). One to its own folder is bound to it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_variables_reference_reads_only_what_its_setter_may_reveal() {
+    // With search: the harness reads every rolld's search address.
+    let rolld = Rolld::start("apps,search", false).await;
+    let r = &rolld;
+    let project = Project::new(r).await.id;
+    let svc = r.post("/v1/apps/services", json!({ "project": project, "name": "api", "source": { "kind": "upload" } })).await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    let env = format!("/v1/apps/services/{id}/environments/production");
+    r.call(reqwest::Method::PUT, &env, Some(json!({}))).await;
+    let secrets = format!("/v1/secrets/projects/{project}/environments/production/secrets");
+    r.call(reqwest::Method::PUT, &format!("{secrets}/ROOT_TOKEN?path=/admin"), Some(json!({ "value": "fake-root-token" }))).await;
+    r.call(reqwest::Method::PUT, &format!("{secrets}/API_KEY?path=/services/{id}"), Some(json!({ "value": "fake-api-key" }))).await;
+    let rules = json!([
+        { "product": "secrets", "resources": [{ "project": project }], "environments": ["production"], "paths": [format!("/services/{id}")], "actions": { "read": "allow", "reveal": "allow" } },
+        { "product": "apps", "resources": "*", "actions": { "read": "allow", "write": "allow", "deploy": "allow" } },
+    ]);
+    let token = r.post("/v1/access/tokens", json!({ "name": "api-deployer", "rules": rules })).await["token"].as_str().unwrap().to_string();
+    let set = |value: String| {
+        let rb = r.http.patch(format!("{}{env}/variables", r.api)).bearer_auth(&token).json(&json!({ "set": { "X": value } }));
+        async move {
+            let a = rb.send().await.unwrap();
+            (a.status().as_u16(), a.text().await.unwrap())
+        }
+    };
+    let (s, e) = set("roll://production/admin/ROOT_TOKEN".into()).await;
+    assert_eq!(s, 403, "{e}");
+    assert!(!e.contains("fake-root-token"), "never a value: {e}");
+    let (s, e) = set(format!("roll://production/services/{id}/API_KEY")).await;
+    assert_eq!(s, 200, "{e}");
+}
+
 /// A service's links become roll secrets' own links in its folder (docs/apps/links-in-secrets.md):
 /// the move puts a linked Redis's (and, with Docker, a Postgres's) URL in production's
 /// `/services/<id>` as a live link that's never inherited (`no-inherit`), the service reads the

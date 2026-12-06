@@ -336,6 +336,21 @@ impl Error {
 /// How long a custom domain may wait for its DNS before the claim is dropped.
 pub const PENDING_CLAIM_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
 
+/// `env` of `service` (none: a service still to be made) in `project` as rolld's gate names it
+/// to a grant (roll-access' apps resolvers: a preview's own environment is `preview`), for a second
+/// question of a request's grant inside a route.
+pub fn gate_resource(project: &str, service: Option<&str>, env: &str, ephemeral: bool) -> roll_auth::scope::Resource {
+    let environment = if ephemeral { "preview".to_string() } else { env.to_string() };
+    roll_auth::scope::Resource { product: "apps".into(), id: service.map(str::to_string), project: Some(project.to_string()), environment: Some(environment), ..Default::default() }
+}
+
+/// What a same-environment `roll://` reference nobody is bound to says, in a deploy's log and the
+/// environment's notices while it still resolves, and as its refusal after `until` (unix ms).
+pub fn unbound_ref_notice(until: i64) -> String {
+    let day = chrono::DateTime::from_timestamp_millis(until).map(|t| t.format("%Y-%m-%d").to_string()).unwrap_or_default();
+    format!("re-save this reference to keep it working: it was set before roll apps bound references to who chose them, and it reads as the service only until {day}")
+}
+
 /// The ownership key of a service.
 pub fn lease_key(service: &str) -> String {
     format!("apps:service:{service}")
@@ -1187,7 +1202,10 @@ impl Apps {
         Ok(())
     }
 
-    pub async fn create_service(self: &Arc<Self>, body: Value, actor: Option<String>) -> Result<Service> {
+    /// `who`: whoever asks, and whether they may deploy production in the project (`deploys`),
+    /// for the `roll://` references in `variables` (bound to them, as `PATCH …/variables` binds
+    /// them).
+    pub async fn create_service(self: &Arc<Self>, body: Value, actor: Option<String>, who: Option<integrations::Asker<'_>>, deploys: bool) -> Result<Service> {
         let o = body.as_object().ok_or_else(|| Error::BadRequest("the body is an object".into()))?;
         only_fields(o, &["project", "name", "source", "build", "run", "variables", "sealed", "registry", "git_login", "links", "branch", "template", "x", "y"])?;
         let project = o.get("project").and_then(Value::as_str).ok_or_else(|| Error::BadRequest("project is a workspace project id".into()))?.to_string();
@@ -1354,7 +1372,7 @@ impl Apps {
         }
         self.ensure_environment(&row, PRODUCTION, Some(branch.as_deref()), Some(false), &pname).await?;
         if let Some(set) = variables {
-            self.change_variables(&row.id, PRODUCTION, json!({ "set": set, "seal": sealed }), None).await?;
+            self.change_variables(&row.id, PRODUCTION, json!({ "set": set, "seal": sealed }), who, deploys).await?;
         }
         for (kind, r, body) in links {
             // A link that doesn't check out makes no service: nothing to clean up by hand.
@@ -2483,6 +2501,17 @@ impl Apps {
         let config = self.db(move |s| s.runtime_config(&sid, &e)).await?;
         let (sid, e) = (r.service.clone(), r.name.clone());
         let (udp_port, scheduled) = self.db(move |s| Ok((s.udp_port(&sid, &e)?, s.scheduled(&sid, &e)?))).await?;
+        // Its own environment's references nobody is bound to: re-saved, they're bound.
+        let (sid, e) = (r.service.clone(), r.name.clone());
+        let unbound = self.db(move |s| s.unbound_references(&sid, &e)).await?;
+        let unbound: Vec<(String, String)> = unbound.into_iter().filter(|(_, v)| matches!(crate::model::secret_ref_env(v), Some(Ok(e)) if e == r.name) && crate::model::secret_ref_folder_ok(v, &r.service)).collect();
+        let notices = match unbound.is_empty() {
+            true => Vec::new(),
+            false => {
+                let until = self.db(|s| s.unbound_refs_until()).await?;
+                unbound.into_iter().map(|(k, v)| format!("{k} ({v}): {}", unbound_ref_notice(until))).collect()
+            }
+        };
         let (sid, e) = (r.service.clone(), r.name.clone());
         let data = match self.db(move |s| Ok((s.env_data(&sid, &e)?, s.env_branches(&sid, &e)?))).await? {
             (true, branches) => Some(serde_json::json!({ "mode": "branch", "branches": branches.iter().map(|(k, rr, _)| serde_json::json!({ "kind": k.as_str(), "ref": rr })).collect::<Vec<_>>() })),
@@ -2513,6 +2542,7 @@ impl Apps {
             callers,
             webhook_paths,
             bypass_issuers,
+            notices,
             password,
             next_run_at,
             schedules: self.schedule_states(&svc, &r).await,
@@ -4336,13 +4366,22 @@ impl Apps {
         let refs: Vec<(String, String)> = vars.iter().filter(|(_, (v, s))| *s == "service" && crate::model::secret_ref_env(v).is_some()).map(|(k, (v, _))| (k.clone(), v.clone())).collect();
         let mut ref_texts = BTreeMap::new();
         let (sid, e) = (svc.id.clone(), env.name.clone());
-        let makers = if refs.is_empty() { BTreeMap::new() } else { self.db(move |s| s.variable_makers(&sid, &e)).await? };
+        let mut makers = if refs.is_empty() { BTreeMap::new() } else { self.db(move |s| s.variable_makers(&sid, &e)).await? };
+        // Before a deploy reads them, its own environment's references kept before roll apps
+        // bound them are bound to the person the audit log says set them, as their write would be.
+        if read_refs && !env.ephemeral {
+            self.bind_kept_refs(svc, &env.name, &refs, &mut makers).await;
+        }
+        let unbound_until = match refs.iter().any(|(k, r)| !makers.contains_key(k) && matches!(crate::model::secret_ref_env(r), Some(Ok(e)) if e == env.name)) {
+            true => Some(self.db(|s| s.unbound_refs_until()).await?),
+            false => None,
+        };
         for (k, r) in refs {
             // A reference bound to its maker counts by its folder's digest as they may read it
             // too (no value): a change there, or the maker losing it, moves the fingerprint. The
             // same in a deploy and a listing, so both hash alike.
             let bound = match (crate::model::secret_ref_env(&r), makers.get(&k)) {
-                (Some(Ok(e)), Some(maker)) if e != env.name => {
+                (Some(Ok(_)), Some(maker)) => {
                     let d = self.deps.secrets.digest_as(&svc.project, &env.name, &svc.id, &r, maker).await.unwrap_or_else(|e| format!("refused: {e}"));
                     Some(format!("{r}#{d}"))
                 }
@@ -4363,11 +4402,17 @@ impl Apps {
             }
             let read = match crate::model::secret_ref_env(&r) {
                 Some(Ok(e)) if e == env.name && !crate::model::secret_ref_folder_ok(&r, &svc.id) => Err("it names another service's folder".to_string()),
-                Some(Ok(e)) if e == env.name => self.deps.secrets.resolve_ref(&svc.project, &env.name, &svc.id, &r).await.map_err(|e| e.to_string()),
-                // Another environment's: as whoever chose it may read it now.
-                Some(Ok(e)) => match makers.get(&k) {
-                    Some(maker) => self.deps.secrets.resolve_as(&svc.project, &env.name, &svc.id, &r, maker).await.map_err(|e| format!("{e:#}")),
-                    None => Err(format!("it names the {e} environment's secret and nobody is bound to it: set it again")),
+                // As whoever chose it may read it now.
+                Some(Ok(e)) => match (makers.get(&k), unbound_until) {
+                    (Some(maker), _) => self.deps.secrets.resolve_as(&svc.project, &env.name, &svc.id, &r, maker).await.map_err(|e| format!("{e:#}")),
+                    // Its own environment's, kept before references were bound and set by nobody
+                    // the audit log names: read as the service, as then, for the window only.
+                    (None, Some(until)) if e == env.name && self.store.now()? < until => {
+                        notices.push(format!("{k} ({r}): {}", unbound_ref_notice(until)));
+                        self.deps.secrets.resolve_ref(&svc.project, &env.name, &svc.id, &r).await.map_err(|e| e.to_string())
+                    }
+                    (None, Some(until)) if e == env.name => Err(unbound_ref_notice(until)),
+                    (None, _) => Err(format!("it names the {e} environment's secret and nobody is bound to it: set it again")),
                 },
                 Some(Err(e)) => Err(e.to_string()),
                 None => continue,
@@ -4486,6 +4531,40 @@ impl Apps {
 
     /// Fill the `${{ … }}` in the service's own variables ([`refs`]); what named nothing. A
     /// reference that reads a sealed value is sealed too (`sealed`): it would show it.
+    /// `svc`'s references to `env`'s own secrets that nobody is bound to (kept before roll apps
+    /// bound them), each bound to the person the audit log says last set it
+    /// ([`crate::store::Store::variable_setter`]: a `usr_…`, never a token or the operator) as their
+    /// write would be now ([`integrations::SecretSource::bind_ref_person`]), into `makers`. One
+    /// nobody is named for, or whose person roll secrets refuses, stays unbound: never a guessed
+    /// maker.
+    async fn bind_kept_refs(self: &Arc<Self>, svc: &ServiceRow, env: &str, refs: &[(String, String)], makers: &mut BTreeMap<String, String>) {
+        for (k, r) in refs {
+            if makers.contains_key(k) || !matches!(crate::model::secret_ref_env(r), Some(Ok(e)) if e == env) || !crate::model::secret_ref_folder_ok(r, &svc.id) {
+                continue;
+            }
+            let (sid, e, n) = (svc.id.clone(), env.to_string(), k.clone());
+            let Ok(Some(user)) = self.db(move |s| s.variable_setter(&sid, &e, &n)).await else { continue };
+            if !user.starts_with("usr_") {
+                continue;
+            }
+            let maker = match self.deps.secrets.bind_ref_person(&user, &svc.project, &svc.id, r, env).await {
+                Ok(m) => m,
+                Err(why) => {
+                    tracing::info!(service = %svc.id, %env, variable = %k, %user, "apps: a reference kept before makers stays unbound: {why:#}");
+                    continue;
+                }
+            };
+            let (sid, e, n, rf, m) = (svc.id.clone(), env.to_string(), k.clone(), r.clone(), maker.clone());
+            match self.db(move |s| s.keep_variable_maker(&sid, &e, &n, &rf, &m)).await {
+                Ok(true) => {
+                    makers.insert(k.clone(), maker);
+                }
+                Ok(false) => {}
+                Err(e) => tracing::warn!(service = %svc.id, %env, variable = %k, "apps: keeping a reference's maker: {e}"),
+            }
+        }
+    }
+
     async fn fill_references(self: &Arc<Self>, svc: &ServiceRow, env: &str, vars: &mut BTreeMap<String, (String, &'static str)>, sealed: &mut BTreeSet<String>) -> Vec<String> {
         let referring: Vec<String> = vars.iter().filter(|(_, (v, s))| *s == "service" && v.contains("${{")).map(|(k, _)| k.clone()).collect();
         if referring.is_empty() {
@@ -4880,9 +4959,18 @@ impl Apps {
         Ok(Some(answer))
     }
 
-    /// `who`: whoever writes them (a reference into another environment is bound to them, roll
-    /// secrets' maker references; none, as a template's creation, refuses one).
-    pub async fn change_variables(self: &Arc<Self>, service: &str, env: &str, body: Value, who: Option<crate::integrations::Asker<'_>>) -> Result<Value> {
+    /// Whether a request whose grants `allows` answers for (as rolld's gate asks them) may deploy
+    /// `service` in `env`: what binds a `roll://` reference it writes there as the service's runtime
+    /// read.
+    pub async fn deploys_with(self: &Arc<Self>, service: &str, env: &str, allows: impl Fn(&roll_auth::scope::Resource) -> bool) -> Result<bool> {
+        let (svc, row) = self.service_env(service, env).await?;
+        Ok(allows(&gate_resource(&svc.project, Some(service), env, row.ephemeral)))
+    }
+
+    /// `who`: whoever writes them, and whether they may deploy the service in `env` (`deploys`).
+    /// Each `roll://` reference is bound to them (roll secrets' maker references); none, as an
+    /// internal write, refuses one.
+    pub async fn change_variables(self: &Arc<Self>, service: &str, env: &str, body: Value, who: Option<crate::integrations::Asker<'_>>, deploys: bool) -> Result<Value> {
         let (svc_row, _) = self.service_env(service, env).await?;
         let (sid, e) = (service.to_string(), env.to_string());
         let in_folder = self.db(move |s| s.env_store(&sid, &e)).await?.is_some_and(|s| matches!(s.state, crate::store::EnvStoreState::Moved | crate::store::EnvStoreState::Folder));
@@ -4896,19 +4984,25 @@ impl Apps {
                 if v.len() > 64 << 10 || v.contains('\0') {
                     return Err(Error::BadRequest(format!("{k}'s value is at most 64 KiB, without NUL")));
                 }
-                // A roll secrets reference: its own environment's is read as the service's runtime;
-                // another environment's is bound to whoever sets it (roll secrets' maker
+                // A roll secrets reference is bound to whoever sets it (roll secrets' maker
                 // references): refused unless they may reveal it now, read as them at each deploy.
+                // Its own environment's, set by someone who may deploy there, is a runtime read
+                // (`bind_ref_runtime`: sensitive keys too, while they may still reveal it); any
+                // other only as they may read it (`bind_ref`). Never as the service's runtime alone:
+                // a writer would read every folder of the environment through it.
                 match crate::model::secret_ref_env(v) {
                     Some(Ok(_)) if !crate::model::secret_ref_folder_ok(v, service) => {
                         return Err(Error::BadRequest(format!("{k}: {v} is another service's folder (/services/<id> is each service's own)")));
                     }
-                    Some(Ok(e)) if e != env => {
+                    Some(Ok(e)) => {
                         let Some(who) = who else {
                             return Err(Error::BadRequest(format!("{k}: {v} is the {e} environment's secret: set it through the API, as a person who may reveal it")));
                         };
-                        let maker = self.deps.secrets.bind_ref(who, &svc_row.project, service, v).await.map_err(|why| Error::Forbidden(format!("{k}: {v}: {why:#}")))?;
-                        makers.insert(k.clone(), maker);
+                        let bound = match e == env && deploys {
+                            true => self.deps.secrets.bind_ref_runtime(who, &svc_row.project, service, v, env).await,
+                            false => self.deps.secrets.bind_ref(who, &svc_row.project, service, v).await,
+                        };
+                        makers.insert(k.clone(), bound.map_err(|why| Error::Forbidden(format!("{k}: {v}: {why:#}")))?);
                     }
                     Some(Err(e)) => return Err(Error::BadRequest(format!("{k}: {e}"))),
                     _ => {}

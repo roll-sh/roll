@@ -1881,20 +1881,31 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
   one needs what reading them would (a token's `reveal` on that service); once set, the value is
   part of this service's own (its reveal shows it, as with a link). The listing shows the
   template (names, never a value), and the dashboard edits that, not what it resolves to.
-- A variable may name one of roll secrets' keys in its own environment
-  (`DATABASE_URL=roll://production/db/URL`). Each deploy, it's read as the service
-  (`SecretSource::resolve_ref`, which is roll secrets' `resolve_for` with
-  `ResourceRef::new(Kind::Service, id)`, audited as the service) and sealed. It's never kept,
-  and it's shown only as roll secrets reveals it. This is how a key gets its own name or comes
-  from a folder; it reaches nothing the service's environment doesn't already. One that names
-  another environment (`roll://staging/API`) is bound to whoever sets it (roll secrets' maker
-  references, `SecretSource::bind_ref`: a 403 unless they may reveal it for the service now; the
-  maker, who chose it and never a credential, kept beside the variable), and each deploy reads it
-  as them (`resolve_as`, which checks again that they can sign in, reach the project and reveal
-  the folder). Its folder's digest, read as the maker (`digest_as`), is part of what the
-  environment goes live with, so a change there, or the maker losing it, reads as needing a
-  deploy. Without a person (a template's variables) it's refused, and a variable copied into
-  another environment loses its maker: setting it again binds it. One that names a project
+- A variable may name one of roll secrets' keys (`DATABASE_URL=roll://production/db/URL`). It's
+  bound to whoever sets it (roll secrets' maker references: a 403 unless they may reveal it for
+  the service now; the maker, who chose it and never a credential, kept beside the variable), and
+  each deploy reads it as them (`resolve_as`, which checks again that they can sign in, reach the
+  project and reveal the folder), sealed. It's never kept, and it's shown only as roll secrets
+  reveals it. This is how a key gets its own name or comes from a folder. One in its own
+  environment, set by someone who may deploy the service there, is a runtime read
+  (`SecretSource::bind_ref_runtime`: sensitive keys too, as the service reads them, while its
+  maker may still reveal the folder); anyone else's, and any other environment's
+  (`roll://staging/API`), reads only as they may (`bind_ref`: no sensitive key). Never as the
+  service's runtime alone: a writer whose reveal stops at the service's folder can't reach
+  `/admin` of its environment through a variable. Its folder's digest, read as the maker
+  (`digest_as`), is part of what the environment goes live with, so a change there, or the maker
+  losing it, reads as needing a deploy. Without a person (an internal write) it's refused, and a
+  variable copied into another environment, or restored by a rollback, loses its maker: setting
+  it again binds it.
+- Same-environment references kept before makers were (roll secrets' 70th review, §2) are bound
+  by the first deploy after the upgrade to the person the audit log says last set the variable
+  (a `PATCH …/variables` entry by a `usr_…`; never a token or the operator, and never a guess),
+  as their write would be now (`SecretSource::bind_ref_person`). The rest still read as the
+  service (`resolve_ref`, roll secrets' `resolve_for`) for 14 days from the first start of that
+  version (`UNBOUND_REF_WINDOW_MS`, `state`'s `unbound-refs-since`), while the environment lists
+  `VAR (roll://…): re-save this reference to keep it working…` in its `notices` and each deploy's
+  log says it. Past the window they're refused with the same words, so the deploy fails naming
+  them. Saving the variable again binds it. One that names a project
   (`roll://acme@production/…`) is a 400, and so is one that reads as a reference only once
   trimmed or lowercased (` roll://…`, `ROLL://…`): roll secrets' parser trims, so only the exact
   form is let through, read the same everywhere. A reference that doesn't
@@ -1909,7 +1920,8 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
   the move says so and changes nothing. Listings and the staleness check never read a reference's
   value (no read audited as the service for a page view): a deploy does, and it's judged stale
   by its text and the environment's secrets digest.
-  `api.rs::a_roll_reference_variable_reads_its_environments_secret`.
+  `api.rs::a_roll_reference_variable_reads_its_environments_secret`,
+  `rolld/tests/secrets.rs::a_variables_reference_reads_only_what_its_setter_may_reveal`.
 - The variables panel edits one at a time, stages a pasted `.env` for review, copies another
   environment's (as a reveal there), or edits them all as one `.env` text (Railway's raw editor:
   `toEnv` writes what `parseEnv` reads back exactly, quotes and line breaks included; saved as

@@ -680,6 +680,21 @@ export function ServicePage({ id, env: envParam, tab: tabParam, logQuery, logBac
       <RunnerError runner={runner} project={service.project} />
       {env && <Conditions service={service} env={env} runner={runner} go={go} />}
       {env && <RedeployBanner service={service.id} env={env} runner={runner} onRedeploy={redeploy} />}
+      {env?.notices?.length ? (
+        <div role="status" className="rise mt-4 flex flex-wrap items-start gap-x-3 gap-y-1 rounded-xl border border-line bg-panel px-4 py-3 text-[13px]">
+          <span className="font-medium">Re-save these references</span>
+          <ul className="min-w-0 flex-1 text-muted">
+            {env.notices.map((n) => (
+              <li key={n} className="break-words">
+                {n}
+              </li>
+            ))}
+          </ul>
+          <button type="button" className={btn} onClick={() => go({ tab: "variables" })}>
+            Variables
+          </button>
+        </div>
+      ) : null}
       {env?.crash_loop && (
         <div role="alert" className="rise mt-4 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-xl border border-danger/40 bg-danger/[0.06] px-4 py-3 text-[13px]">
           <span className="font-medium text-danger">Crashing</span>

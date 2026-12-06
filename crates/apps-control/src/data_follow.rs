@@ -846,7 +846,7 @@ impl Apps {
                 Err(_) => false,
             };
             if !here {
-                if let Err(e) = self.change_variables(service, env, json!({ "unset": [name] }), None).await {
+                if let Err(e) = self.change_variables(service, env, json!({ "unset": [name] }), None, false).await {
                     return (Err(format!("the environment's own {name} couldn't be removed: {e}")), None);
                 }
                 removed = Some(name.clone());

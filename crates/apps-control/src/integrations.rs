@@ -275,8 +275,11 @@ pub trait SecretSource: Send + Sync {
     }
 
     /// A variable's `roll://ENV[/folder…]/KEY` value (`env`'s own) for `service`: read as the
-    /// service each deploy (roll secrets' `resolve_for`, audited as it), never kept. An error
-    /// fails the deploy (a preview's is left out). By default there's nothing to read it from.
+    /// service each deploy (roll secrets' `resolve_for`, audited as it), never kept. Only for a
+    /// reference nobody is bound to that was kept before roll apps bound them, inside
+    /// [`crate::store::UNBOUND_REF_WINDOW_MS`]: a person's is read as them
+    /// ([`SecretSource::resolve_as`]). An error fails the deploy (a preview's is left out). By
+    /// default there's nothing to read it from.
     async fn resolve_ref(&self, _project: &str, _env: &str, _service: &str, reference: &str) -> anyhow::Result<String> {
         anyhow::bail!("{reference}: no roll secrets here to read it from")
     }
@@ -310,6 +313,13 @@ pub trait SecretSource: Send + Sync {
     /// login's token): a sensitive key there is allowed. The caller's `deploy` on the service is
     /// the gate's (roll-access: a Git login naming a secret is deploy).
     async fn bind_ref_runtime(&self, _who: Asker<'_>, _project: &str, _service: &str, _reference: &str, _runtime_env: &str) -> anyhow::Result<String> {
+        anyhow::bail!("roll secrets isn't on this node")
+    }
+    /// A same-environment reference kept before roll apps bound them, bound as `user` (the
+    /// person apps' audit log says last set it, `usr_…`) would be if they set it now: as
+    /// [`SecretSource::bind_ref_runtime`] for `env` when they may deploy the service there, else
+    /// [`SecretSource::bind_ref`]; refused unless they can sign in and may reveal it now.
+    async fn bind_ref_person(&self, _user: &str, _project: &str, _service: &str, _reference: &str, _env: &str) -> anyhow::Result<String> {
         anyhow::bail!("roll secrets isn't on this node")
     }
     /// The digest of the folder a bound reference reads, as `maker` may now (no value, not

@@ -810,6 +810,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     let _secrets_metrics = logs::SecretsMetrics::start(cluster.node_id().to_string(), secrets.clone());
     code_secrets.set(secrets.clone(), workspace.clone());
     apps_secrets.set(secrets.clone(), workspace.clone());
+    apps_secrets.set_people(accounts.clone(), access.clone());
     storage_secrets.set(secrets.clone());
     // roll search's snapshot repositories resolve their roll:// credentials for their cluster.
     if let Some(s) = &search {
