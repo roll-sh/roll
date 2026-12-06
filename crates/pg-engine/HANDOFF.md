@@ -25814,6 +25814,121 @@ expectation's relpartbound) and the three sqlbody goldens above; fixed as descri
 - New suites: Knex 3.3.0 (523, identical) and TypeORM 1.1.2 (3,078: 12 differ, all pgvector
   tests that fail on the reference image, which lacks the extension) are in `compat.sh`'s list.
 
+## A plain run executes the join tree EXPLAIN shows; a DISTINCT over a join reads the group's sorted tree (agent 361)
+
+The coordinator's round after "A grouping over a join or in parallel workers read in order": first the grouping
+over a nested loop that a LIMIT stopped under EXPLAIN ANALYZE and not in a plain run (81 M user instructions for
+`GROUP BY m.g LIMIT 3`, PostgreSQL 2.1 M), then `SELECT DISTINCT n.g` over the same join. cand/a361-12.
+
+**What it was.** Not the nested loop's read-ahead, where the last section pointed: a plain run did not execute
+the nested loop at all. The join search builds a group's plan from its cheapest path and keeps its sorted tree
+beside it (`JoinMeta::ord_alt`, `ord_alt_start`) for the grouping above to choose. EXPLAIN's builder makes that
+choice and shows it; EXPLAIN ANALYZE swaps the tree shown in before it runs (`explain::analyzed_plan`). A plain
+run executed the plan as the planner left it: the cheapest tree. Under a plan shown as
+
+```
+GroupAggregate
+  ->  Nested Loop
+        ->  Index Scan using m_pkey on m
+        ->  Index Scan using n_g on n
+```
+
+it ran a hash join of two sequential scans and a hashed grouping. Three consequences, each seen: the LIMIT
+stopped nothing; the float sums were those of the hash join's row order, not the nested loop's (`sum(f)` of one
+group 101.781 for PostgreSQL's 101.78099999999999, where EXPLAIN ANALYZE of the same statement summed in
+PostgreSQL's order); agent 352's profile of the equal-key order difference found a `HashJoinNode` under the
+displayed nested loop.
+
+**What changed.**
+
+- The bound plan is the tree shown (`explain/parallel.rs` `ordered_plan`, called where a statement's plan is
+  bound: `binder/mod.rs` `into_bound` and its by-reference twin, after the debug checks of the planned plan).
+  The sorted trees only, not the parallel one (`par_alt` stays EXPLAIN ANALYZE's). One EXPLAIN build as the
+  statement is planned, for plans that carry such a tree; none for the others.
+- For the grouping to stream over the tree it now runs: a merge join's rows come in its outer side's order,
+  and an inner merge join's key columns are equal on its two sides (`nodes.rs` `HashJoinNode::key_order`,
+  `equal_cols`: the engine runs a merge join as a lookup of each outer row among the inner rows; an inner, left,
+  semi or anti join in one batch). A projection's outputs that are one input column, or two equal ones, are
+  equal (`ProjectNode::equal_cols`): the join's output row may read either side's column of the pair, and the
+  group key may be the other.
+- A DISTINCT over a join reads the group's sorted tree (`explain.rs`, the Unique's input:
+  create_distinct_paths over every path of the input relation; `ord_alt_nodes`, the grouping's). `SELECT
+  DISTINCT n.g FROM n JOIN m ON m.g = n.g WHERE m.region < 3` with hashagg off is `Unique  (cost=0.43..475.45)`
+  over the nested loop with an Index Only Scan, as PostgreSQL 18.6; was Unique -> Sort -> Hash Join,
+  1233.16..1293.99. A key of the input's order counts by the name of a column equal to it
+  (`ExNode::order_eq`); a tree in the order of the first keys goes under an Incremental Sort.
+
+**exec/nodes.rs** (agent 360's): two additions, `ProjectNode::equal_cols` (28 lines) and
+`HashJoinNode::key_order` / `equal_cols` (30 lines); by line in the commit message.
+
+**Measured** (BENCH "A plain run executes the join tree EXPLAIN shows: the plain dist pair"; plain dist builds,
+b12 = origin `9448fc735c`, n13 = this on it). User instructions a statement, agent 360's tables, hashagg off:
+
+| statement | b12 | n13 | PostgreSQL 18.6 |
+|---|---|---|---|
+| `SELECT n.g, sum(n.f) ... JOIN ... WHERE m.region < 3 GROUP BY n.g LIMIT 3` | 80.49 M | 6.98 M | 2.10 M |
+| `... GROUP BY m.g LIMIT 3` | 81.34 M | 7.25 M | 2.11 M |
+| `... GROUP BY m.g LIMIT 3` without the filter (a merge join under the grouping) | 92.03 M | 8.40 M | 2.30 M |
+| the first, read to its end | 80.22 M | 85.10 M | 27.99 M |
+
+The statement read to its end is 6.1% dearer: it runs the tree shown now (the nested loop of index scans under
+a streamed grouping, PostgreSQL's plan and float sums) where it ran a hash join under a hashed grouping.
+
+TPC-H SF1, the 22 (two passes an arm, hashes equal in every pass): the sum 65.858 -> 65.648 G user
+instructions (-0.32%). One query runs another tree than before, q18 (by `pg_stat_user_tables` after a plain
+run of each query on each build: `customer` through its primary key's index under the merge join EXPLAIN
+shows, where b12 read it with a sequential scan into a hash join): 14.114 -> 13.879 G (-1.67%). **No TPC-H
+query is dearer by running its displayed tree.** Five are dearer by less than 1%, the trees they run
+unchanged: q10 +10.9 M (+0.26%), q13 +5.7 M (+0.16%), q03 +5.0 M (+0.15%), q11 +3.2 M (+0.67%), q20 +0.6 M
+(+0.10%); the other sixteen within 0.03%. For the first four it is the one EXPLAIN build at bind, which an
+EXPLAIN statement of them pays too: `EXPLAIN` of q03 62.31 -> 96.98 M, q10 14.19 -> 24.38 M, q13 4.85 -> 8.59
+M, q18 10.25 -> 13.91 M, q11 5.48 -> 8.31 M (q05, q09, q20, with no sorted tree kept: level). Under "Left".
+
+Point select (S8), the one pair under the foreign-load limit: 35,580 -> 35,453 user instructions a read. The
+planning statements of the sections before (four, chain9, chain12, star10, star8, snow7, geqo12): level.
+
+Probes against PostgreSQL 18.6 on fresh copies of 360's tables (`~/.cache/a361/fo1`-`fo8`: 60 statements of
+grouped and DISTINCT joins, plans with costs, EXPLAIN ANALYZE, plain results), on n13: 7 lines differ, of three
+kinds (under "Left": the inner index scan's rows a loop under a LIMIT, four times; the Unique and its
+Incremental Sort's cost for a DISTINCT of two keys; a parallel Finalize's startup by 0.01; the commit message
+counts them as 4). Before this change the plain results of the float aggregates differed wherever the tree
+shown was not the cheapest one. The 104 EXPLAINs of the join search on n13: all PostgreSQL's.
+
+**Tests.** `tests/sql/a361_group_join.sql` + 12 statements (23 plans): plain results of float aggregates over
+the join with and without LIMIT, a merge join under the grouping (EXPLAIN, EXPLAIN ANALYZE with LIMIT, result),
+the DISTINCTs (plans with costs, EXPLAIN ANALYZE, results); recorded from PostgreSQL 18.6.
+
+**Gates.** quick-check with `QC_CHECKED=1` on this change as it stood on cand/a361-11 (`1e7f2c2d07`; the commit
+here is that one rebased onto origin `9448fc735c`, no conflict): all ok (468 tests in 13 binaries, the same 468
+on the checked build, regress 51148/51150 with 0 newly differing, isolation 1647/1648, pg_dump 14609; clippy
+with nothing new in the changed files). On the rebased commit (`97498cb219`): the whole golden suite (759
+files; `golden`, `golden_shuffled` and `golden_wire`) passes on the verify build, the additions recorded from
+PostgreSQL 18.6; the plain dist pair above; `crash-binary` on n13: ok (seed 819262880, 7 rounds of kills, 119
+s). quick-check was not run again on the rebased commit (the train does).
+
+**Left.**
+
+- For agent 352 (agreed with them): a golden over 360's tables with their HOT updates goes in with 352's
+  heap-model change, after this lands; rows updated more than once still come in another order among equal
+  keys (the model's line pointers after a VACUUM), which is 352's.
+- A statement whose plan carries a join group's sorted tree is built for EXPLAIN once as it is bound
+  (`ordered_plan`), and a grouping under a LIMIT twice more as it opens (its estimate, the form the LIMIT
+  took): `GROUP BY ... LIMIT 3` over the join is 7.0 M instructions for PostgreSQL's 2.1 M, an EXPLAIN of
+  TPC-H's q03 is 97 M for 62 M before (q10 24 for 14, q13 8.6 for 4.9, q18 13.9 for 10.3, q11 8.3 for 5.5),
+  their plain runs 3 to 11 M dearer. The build made at bind could be kept for the estimates that follow, and
+  an EXPLAIN statement may need none at bind (not tried). Next.
+- `SELECT DISTINCT n.g, m.name` over the join has PostgreSQL's plan (Unique over an Incremental Sort over the
+  nested loop) and another cost for the Incremental Sort (9.38..1023.02 for 15.89..1065.89): PostgreSQL counts
+  the presorted key's groups by the outer side's column (59 after its filter), roll by the output's (97).
+- Under EXPLAIN ANALYZE with a LIMIT, a nested loop's inner index scan shows every row of its last key
+  (206.75 a loop for 155.25), as before.
+- The parallel tree (`par_alt`) is still swapped in under EXPLAIN ANALYZE only: whether a plain run executes
+  what EXPLAIN shows for a parallel join group was not looked at.
+- No-op casts removed at planning, the window subquery's EXPLAIN (362's note,
+  `~/.cache/a362/runs/window-explain-diff.txt`: a trivial Subquery Scan kept, and the Sort's tuple wider than
+  PostgreSQL's, which numbers rows of equal keys otherwise once the sort spills: results, not only figures),
+  the unread WindowAgg, the small figures, planning time: not started.
+
 ## A grouping over a join or in parallel workers read in order, a cast's length coercion charged, a Unique's Sort counted (agent 361)
 
 After "A grouping or DISTINCT over a scan runs as its plan reads it": the two planner differences agent 360

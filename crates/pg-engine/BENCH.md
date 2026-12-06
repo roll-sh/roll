@@ -3397,6 +3397,122 @@ within 0.2%.
 | `ScanNode::fetch_dense_ref` | 8.8% |
 | libc `__memmove_evex_unaligned_erms` (from the executor, a little from `fill_batch_rows`) | ~3% |
 
+## A plain run executes the join tree EXPLAIN shows: the plain dist pair (2026-12-06, agent 361)
+
+HANDOFF "A plain run executes the join tree EXPLAIN shows; a DISTINCT over a join reads the group's sorted tree"
+has what changed. Plain dist builds (`tools/dist.sh`): **b12** = origin `9448fc735c`, **n13** = cand/a361-12's
+code on it (`97498cb219`). PostgreSQL 18.6 is `a361-pg` with the same tables and statistics.
+
+### User instructions a statement (M; `pinstr.sh`: `perf stat -e instructions:u` of the server over 40 runs after a warm-up pass)
+
+Agent 360's tables (`a360_n`, 20,000 rows, 97 values of `g`, an index on it; `a360_m`, 97 rows, primary key
+`g`); enable_hashagg off, no parallel workers. Plain runs, not EXPLAIN ANALYZE.
+
+| statement | b12 | n13 | change | PostgreSQL 18.6 |
+|---|---|---|---|---|
+| `SELECT n.g, sum(n.f) FROM a360_n n JOIN a360_m m ON m.g = n.g WHERE m.region < 3 GROUP BY n.g LIMIT 3` | 80.49 | 6.98 | -91.3% | 2.10 |
+| `... GROUP BY m.g LIMIT 3` | 81.34 | 7.25 | -91.1% | 2.11 |
+| `... GROUP BY m.g LIMIT 3` without the filter (a merge join under the grouping) | 92.03 | 8.40 | -90.9% | 2.30 |
+| the first, read to its end (no LIMIT) | 80.22 | 85.10 | +6.1% | 27.99 |
+| `SELECT d, a, count(*) FROM a361_b GROUP BY d, a LIMIT 5`, work_mem 64 kB (a scan, no join) | 1.02 | 1.00 | | 0.56 |
+| `SELECT DISTINCT d, a FROM a361_b LIMIT 5`, work_mem 64 kB | 0.82 | 0.80 | | |
+
+The statement read to its end is the one that got dearer: b12 ran a hash join of two sequential scans under a
+hashed grouping, whatever EXPLAIN showed; n13 runs the tree shown (GroupAggregate over the nested loop of index
+scans, 12,165 rows through the inner index scan), which is PostgreSQL's and gives PostgreSQL's float sums.
+Planning time, n13 as b12 (M an EXPLAIN, b12 / n13): four 2.08 / 1.74 (b12's is a first reading after the
+server's start), chain9 7.79 / 7.76, chain12 22.55 / 22.55, star10 737.39 / 737.81, star8 76.88 / 76.39, snow7
+3.84 / 3.85, geqo12 151.30 / 151.27. The 104 EXPLAINs of "The join search PostgreSQL 18.6 makes" on n13: all
+PostgreSQL's.
+
+### TPC-H SF1, the 22 (lane C, two passes each, b12 / n13 / n13 / b12; hashes equal in every pass)
+
+EXPLAIN of the 22 with costs shown, b12 against n13 on one copy of the data: all 582 lines the same (EXPLAIN did
+not change; what a plain run executes did).
+
+| | b12 -> n13, G user instructions | passes |
+|---|---|---|
+| q01 | 6.0598 -> 6.0599 (+0.00%) | 2 / 2 |
+| q02 | 1.5401 -> 1.5400 (-0.00%) | 2 / 2 |
+| q03 | 3.2451 -> 3.2500 (+0.15%) | 2 / 2 |
+| q04 | 0.9265 -> 0.9265 (-0.00%) | 2 / 2 |
+| q05 | 1.7942 -> 1.7942 (+0.00%) | 2 / 2 |
+| q06 | 2.7183 -> 2.7183 (-0.00%) | 2 / 2 |
+| q07 | 2.2220 -> 2.2218 (-0.01%) | 2 / 2 |
+| q08 | 1.0147 -> 1.0149 (+0.02%) | 2 / 2 |
+| q09 | 6.9080 -> 6.9083 (+0.00%) | 2 / 2 |
+| q10 | 4.2449 -> 4.2559 (+0.26%) | 2 / 2 |
+| q11 | 0.4801 -> 0.4833 (+0.67%) | 2 / 2 |
+| q12 | 5.7082 -> 5.7067 (-0.03%) | 2 / 2 |
+| q13 | 3.5175 -> 3.5232 (+0.16%) | 2 / 2 |
+| q14 | 0.9680 -> 0.9682 (+0.02%) | 2 / 2 |
+| q15 | 1.0660 -> 1.0661 (+0.01%) | 2 / 2 |
+| q16 | 1.9584 -> 1.9577 (-0.03%) | 2 / 2 |
+| q17 | 1.3198 -> 1.3200 (+0.01%) | 2 / 2 |
+| q18 | 14.1145 -> 13.8787 (-1.67%) | 2 / 2 |
+| q19 | 0.3627 -> 0.3628 (+0.02%) | 2 / 2 |
+| q20 | 0.5433 -> 0.5439 (+0.10%) | 2 / 2 |
+| q21 | 4.7003 -> 4.7018 (+0.03%) | 2 / 2 |
+| q22 | 0.4460 -> 0.4460 (+0.00%) | 2 / 2 |
+| sum | 65.858 -> 65.648 (-0.32%) | |
+
+Foreign cores on the servers' CPUs per pass: b12 0.53, n13 0.30, n13 2.09, b12 1.55. Peak anon + shmem (MB): b12
+1618.3, n13 1619.0, n13 1619.3, b12 1615.0.
+
+**Which queries run another tree now.** One: q18. After a plain run of each query on each arm,
+`pg_stat_user_tables` (`~/.cache/a361/treechk.sh`: the scans the executed tree ran) is the same for 21 queries
+and differs for q18 on `customer` alone: b12 read it with a sequential scan (150,000 rows, into a hash join),
+n13 with the index scan on `customer_pkey` under the merge join EXPLAIN shows for it (148,859 rows fetched).
+q18 is 1.67% cheaper so (14.114 -> 13.879 G, both passes within 0.01% of each other on each arm). **No query
+got dearer by running its displayed tree.**
+
+**The queries that got dearer, and by what.** Five, none by its tree (the scan counters above are b12's for
+each):
+
+| | b12, instructions (pass 1, pass 2) | n13 (pass 1, pass 2) | change |
+|---|---|---|---|
+| q10 | 4,246,807,141 / 4,243,057,739 | 4,256,269,957 / 4,255,451,503 | +10.9 M (+0.26%) |
+| q13 | 3,516,512,573 / 3,518,493,772 | 3,522,985,529 / 3,523,336,746 | +5.7 M (+0.16%) |
+| q03 | 3,244,439,986 / 3,245,671,495 | 3,250,072,625 / 3,250,025,318 | +5.0 M (+0.15%) |
+| q11 | 479,240,349 / 480,980,284 | 484,408,919 / 482,226,093 | +3.2 M (+0.67%) |
+| q20 | 543,411,602 / 543,253,354 | 543,800,494 / 543,996,806 | +0.6 M (+0.10%) |
+
+The other sixteen are within 0.03%. The sum is 0.32% lower (q18).
+
+What q10, q13, q03 and q11 pay is planning: each plans a grouping over a join whose plan carries a sorted tree
+beside the cheapest one, and such a statement's plan is built for EXPLAIN once more as it is bound, to find
+which tree is shown (`ordered_plan`). An EXPLAIN statement of them pays the same build and shows it alone
+(`~/.cache/a361/explchk.sh`: user instructions an `EXPLAIN (COSTS OFF)` over 10 in one session, M):
+
+| EXPLAIN of | b12 | n13 | change |
+|---|---|---|---|
+| q03 | 62.31 | 96.98 | +34.67 |
+| q10 | 14.19 | 24.38 | +10.19 |
+| q13 | 4.85 | 8.59 | +3.74 |
+| q18 | 10.25 | 13.91 | +3.66 |
+| q11 | 5.48 | 8.31 | +2.83 |
+| q05, q09, q20 (no sorted tree kept) | 22.59, 34.29, 12.11 | 22.58, 34.32, 12.13 | |
+
+q03's EXPLAIN is the dearest (+56%; its plan is a parallel one, built with its serial twin); its plain run
+is 5.0 M dearer, not 34.7 M: why the two differ was not looked into. q20's +0.6 M is not this (its EXPLAIN
+is level) and was not looked into either. Keeping the build made at bind for the
+estimates that follow (HANDOFF "Left") removes the cost.
+
+### Point select (`oltp.sh` S8: pgbench -S, scale 32, 8 clients, prepared; lane A; user instructions a read)
+
+| pair | first arm | second arm |
+|---|---|---|
+| 1 | b12: 39,535 (39,474 tps, 2.05 foreign) | n13: 38,372 (48,511 tps, 1.61 foreign) |
+| 2 | n13: 43,391 (12,955 tps, 3.26 foreign) | b12: 41,069 (13,470 tps, 3.25 foreign) |
+| 3 | b12: 35,580 (69,355 tps, 0.74 foreign) | n13: 35,453 (75,246 tps, 0.30 foreign) |
+| 4 | n13: 38,356 (46,820 tps, 1.69 foreign) | b12: 37,749 (51,283 tps, 1.46 foreign) |
+
+Pairs 1 and 2 were too disturbed to read (pair 2 at a quarter of the throughput), so the pair was run again.
+Pair 3 is under the 1.0 foreign core limit on both arms: level by instructions (-0.4%), n13 8.5% more
+transactions a second as the second arm of its hold (pair 4, the other order and over the limit: n13 first,
+8.7% fewer; the first arm of a hold reads lower in every pair). A point select's plan has no join: the change
+adds one walk of its plan nodes as it is bound.
+
 ## A grouping over a join read in order: the plain dist pair (2026-12-05, agent 361)
 
 HANDOFF "A grouping over a join or in parallel workers read in order, a cast's length coercion charged, a
