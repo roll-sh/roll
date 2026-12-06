@@ -9,7 +9,10 @@ import {
   installLink,
   describeRule,
   expiringSoon,
-  grantMatches,
+  tokenSearch,
+  ACTIVE_TOKENS,
+  type TokenPage,
+  type TokenState,
   mcpConfig,
   byConcern,
   FIX_LABEL,
@@ -69,7 +72,12 @@ const LATER = [Builder, EnterprisePanel];
 /** `/app/access`: how to connect a client, and every token and connection with what it may do. */
 export function AccessOverview() {
   useWarm(LATER, true);
-  const { data: grants, error, refresh } = usePoll(() => accessApi.tokens(), 10_000);
+  // The list pages and searches on the server; only the page shown is polled.
+  const [typed, setTyped] = useState("");
+  const search = useSettled(typed.trim());
+  const [cursors, setCursors] = useState<string[]>([]);
+  const after = cursors.at(-1);
+  const { data: page, error, refresh } = usePoll(() => accessApi.tokens({ ...tokenSearch(search), status: ACTIVE, after }), 10_000, `${search}\n${after ?? ""}`);
   const { data: me } = usePoll(() => accessApi.me(), 60_000);
   const { data: checkup, refresh: recheck } = usePoll(() => accessApi.checkup(), 60_000);
   const { data: activity } = usePoll(() => accessApi.activity().catch(() => null), 60_000);
@@ -108,7 +116,23 @@ export function AccessOverview() {
         )}
         {activity && activity.calls > 0 && <AgentActivity activity={activity} />}
         {alerts && alerts.length > 0 && <Alerts list={alerts} />}
-        {grants === null ? !error && <Connecting /> : <Grants grants={grants.filter((g) => !machineGrants.has(g.id))} refresh={refresh} />}
+        {page === null ? (
+          !error && <Connecting />
+        ) : (
+          <Grants
+            page={{ ...page, tokens: page.tokens.filter((g) => !machineGrants.has(g.id)) }}
+            typed={typed}
+            search={search}
+            onSearch={(t) => {
+              setTyped(t);
+              setCursors([]);
+            }}
+            pageNo={cursors.length + 1}
+            newer={cursors.length > 0 ? () => setCursors((c) => c.slice(0, -1)) : undefined}
+            older={page.next ? () => setCursors((c) => [...c, page.next as string]) : undefined}
+            refresh={refresh}
+          />
+        )}
         {machines && (
           <MachineClients
             clients={machines}
@@ -435,13 +459,55 @@ function Alerts({ list }: { list: Alert[] }) {
   );
 }
 
-function Grants({ grants, refresh }: { grants: Grant[]; refresh: () => Promise<void> }) {
-  const [typed, setTyped] = useState("");
-  const shown = grants.filter((g) => grantMatches(g, typed));
-  const live = shown.filter((g) => statusOf(g) === "active");
-  const old = shown.filter((g) => statusOf(g) !== "active");
+/** The token list's states: what the panel lists, and what its fold keeps. */
+const ACTIVE = ACTIVE_TOKENS;
+const OLD: TokenState[] = ["revoked", "expired"];
+
+/** `value` once it has stopped changing for `ms`: a search is asked of the server as typing pauses. */
+function useSettled(value: string, ms = 250): string {
+  const [settled, setSettled] = useState(value);
+  useEffect(() => {
+    const t = setTimeout(() => setSettled(value), ms);
+    return () => clearTimeout(t);
+  }, [value, ms]);
+  return settled;
+}
+
+/** Newer and older pages of a list the server pages. */
+function Pager({ newer, older }: { newer?: () => void; older?: () => void }) {
+  if (!newer && !older) return null;
+  return (
+    <div className="flex items-center justify-end gap-2 border-t border-line px-5 py-2.5">
+      <button onClick={newer} disabled={!newer} className={`${btn} h-7 px-2.5 text-[12px]`}>
+        Newer
+      </button>
+      <button onClick={older} disabled={!older} className={`${btn} h-7 px-2.5 text-[12px]`}>
+        Older
+      </button>
+    </div>
+  );
+}
+
+function Grants(props: {
+  page: TokenPage;
+  typed: string;
+  search: string;
+  onSearch: (typed: string) => void;
+  pageNo: number;
+  newer?: () => void;
+  older?: () => void;
+  refresh: () => Promise<void>;
+}) {
+  const { page, typed, search, onSearch, pageNo, newer, older, refresh } = props;
+  const live = page.tokens;
   const [showOld, setShowOld] = useState(false);
-  if (grants.length === 0) {
+  // Nothing live on the first page of everything: whether anything was ever made, asked once.
+  const empty = live.length === 0 && !typed && pageNo === 1;
+  const [anyOld, setAnyOld] = useState<boolean | null>(null);
+  useEffect(() => {
+    if (empty) void accessApi.tokens({ status: OLD, limit: 1 }).then((p) => setAnyOld(p.tokens.length > 0), () => setAnyOld(false));
+  }, [empty]);
+  if (empty && anyOld === false) {
     return (
       <EmptyPanel>
         <ShieldCheck className="size-6 text-muted" />
@@ -457,22 +523,21 @@ function Grants({ grants, refresh }: { grants: Grant[]; refresh: () => Promise<v
     );
   }
   const soon = expiringSoon(live);
+  const paged = pageNo > 1 || !!older;
   return (
-    <Panel title="Tokens and connections" aside={<span className="font-mono text-[12px] text-subtle">{live.length} active</span>}>
-      {grants.length > 5 && (
-        <div className="border-b border-line px-5 py-2.5">
-          <input
-            value={typed}
-            onChange={(e) => setTyped(e.target.value)}
-            placeholder="Filter by name, product, client or person, or paste a token to find it"
-            aria-label="Filter tokens"
-            spellCheck={false}
-            autoComplete="off"
-            className={`${input} w-full text-[12px]`}
-          />
-          {typed && shown.length === 0 && <p className="mt-2 text-[12px] text-subtle">No token matches.</p>}
-        </div>
-      )}
+    <Panel title="Tokens and connections" aside={<span className="font-mono text-[12px] text-subtle">{paged ? `page ${pageNo}` : `${live.length} active`}</span>}>
+      <div className="border-b border-line px-5 py-2.5">
+        <input
+          value={typed}
+          onChange={(e) => onSearch(e.target.value)}
+          placeholder="Search by name, id or hint, or paste a token to find it"
+          aria-label="Search tokens"
+          spellCheck={false}
+          autoComplete="off"
+          className={`${input} w-full text-[12px]`}
+        />
+        {typed && live.length === 0 && <p className="mt-2 text-[12px] text-subtle">No live token matches.</p>}
+      </div>
       {soon.length > 0 && (
         <p className="border-b border-line px-5 py-2.5 text-[12px] text-muted">
           {soon.length === 1 ? "One expires" : `${soon.length} expire`} within a week:{" "}
@@ -490,33 +555,46 @@ function Grants({ grants, refresh }: { grants: Grant[]; refresh: () => Promise<v
           <GrantRow key={g.id} g={g} refresh={refresh} />
         ))}
       </ul>
-      {old.length > 0 && (
-        <div className="border-t border-line">
-          <button onClick={() => setShowOld((s) => !s)} className="flex w-full items-center gap-1.5 px-5 py-2.5 text-[12px] text-subtle hover:text-fg">
-            <ChevronRight className={`size-3.5 transition-transform duration-150 ${showOld ? "rotate-90" : ""}`} />
-            {old.length} revoked or expired
-          </button>
-          {showOld && (
-            <ul className="divide-y divide-line border-t border-line">
-              {old.map((g) => (
-                <GrantRow key={g.id} g={g} refresh={refresh} />
-              ))}
-            </ul>
-          )}
-        </div>
-      )}
+      <Pager newer={newer} older={older} />
+      <div className="border-t border-line">
+        <button onClick={() => setShowOld((s) => !s)} aria-expanded={showOld} className="flex w-full items-center gap-1.5 px-5 py-2.5 text-[12px] text-subtle hover:text-fg">
+          <ChevronRight className={`size-3.5 transition-transform duration-150 ${showOld ? "rotate-90" : ""}`} />
+          Revoked or expired
+        </button>
+        {showOld && <OldGrants key={search} search={search} />}
+      </div>
     </Panel>
+  );
+}
+
+/** The revoked and expired ones, a page at a time, searched as the list is: asked only while open. */
+function OldGrants({ search }: { search: string }) {
+  const [cursors, setCursors] = useState<string[]>([]);
+  const after = cursors.at(-1);
+  const { data, refresh } = usePoll(() => accessApi.tokens({ ...tokenSearch(search), status: OLD, after, limit: 100 }), 30_000, after ?? "");
+  if (data === null) return null;
+  if (data.tokens.length === 0) return <p className="border-t border-line px-5 py-2.5 text-[12px] text-subtle">None.</p>;
+  const next = data.next;
+  return (
+    <>
+      <ul className="divide-y divide-line border-t border-line">
+        {data.tokens.map((g) => (
+          <GrantRow key={g.id} g={g} refresh={refresh} />
+        ))}
+      </ul>
+      <Pager newer={cursors.length > 0 ? () => setCursors((c) => c.slice(0, -1)) : undefined} older={next ? () => setCursors((c) => [...c, next]) : undefined} />
+    </>
   );
 }
 
 /** Workload tokens live: each a workload's for minutes (a CI job that proved who it is), listed
  * apart from the tokens people make. Nothing shows when there are none. */
 function Workloads() {
-  const { data, refresh } = usePoll(() => accessApi.workloads(), 30_000);
-  const live = (data ?? []).filter((g) => statusOf(g) === "active");
+  const { data, refresh } = usePoll(() => accessApi.workloads({ status: ACTIVE }), 30_000);
+  const live = data?.tokens ?? [];
   if (live.length === 0) return null;
   return (
-    <Panel title="Workload tokens" aside={<span className="font-mono text-[12px] text-subtle">{live.length} live</span>}>
+    <Panel title="Workload tokens" aside={<span className="font-mono text-[12px] text-subtle">{data?.next ? `${live.length}+` : live.length} live</span>}>
       <p className="border-b border-line px-5 py-2.5 text-[12px] text-muted">
         Workloads that proved who they are (a CI job signing in to roll secrets) get a token for minutes, within their identity&apos;s
         scope. They can&apos;t be changed; revoke one to stop it now.

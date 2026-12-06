@@ -1521,7 +1521,7 @@ async fn revoking_a_token_ends_its_event_stream() {
     let active = next().await.unwrap();
     assert_eq!(active["method"], "notifications/events/active", "{active}");
     let (_, _, list) = d.http(OPERATOR, Method::GET, "/v1/access/tokens", None).await;
-    let id = list.as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
+    let id = list["tokens"].as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
     assert_eq!(d.http(OPERATOR, Method::DELETE, &format!("/v1/access/tokens/{id}"), None).await.0, StatusCode::OK);
     let mut seen = Vec::new();
     while let Some(m) = next().await {
@@ -1641,7 +1641,7 @@ async fn an_agent_subscribes_a_webhook() {
     let other = d.token(json!([{ "product": "apps", "resources": "*", "actions": { "read": "allow" } }])).await;
     assert!(sub(&other, "https://hooks.example.com/good", secret).await["error"].is_null());
     let (_, _, list) = d.http(OPERATOR, Method::GET, "/v1/access/tokens", None).await;
-    let newest = list.as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
+    let newest = list["tokens"].as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
     d.http(OPERATOR, Method::DELETE, &format!("/v1/access/tokens/{newest}"), None).await;
     let round = roll_mcp::events::deliver(d.router.clone(), d.access.clone(), &["apps".to_string()]).await;
     assert_eq!(round.ended, 1, "{round:?}");

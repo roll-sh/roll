@@ -24,6 +24,8 @@ mod sponsors;
 pub use sponsors::{Reviewed, review_due_at};
 mod quota;
 mod usage;
+mod list;
+pub use list::{Cursor, LIST_LIMIT, LIST_LIMIT_MAX, ListQuery, Status};
 pub use quota::{Over, Settled, day_of, resets_at, rule_key};
 pub use exchange::{CHILD_MAX_MS, EXCHANGED, MAX_EXCHANGE_DEPTH, MAX_LIVE_CHILDREN, parent_of};
 pub(crate) use exchange::{end_approvals, revoke_children};
@@ -1389,6 +1391,8 @@ impl Store {
         // rest of the audit log's writes don't pay for it.
         db.ensure_schema("CREATE INDEX IF NOT EXISTS audit_tool ON audit (tool, at) WHERE tool IS NOT NULL;")?;
         db.ensure_schema("CREATE INDEX IF NOT EXISTS grants_user ON grants (user_id);")?;
+        // The token list's order, a page at a time (`Store::grants_page`).
+        db.ensure_schema("CREATE INDEX IF NOT EXISTS grants_created ON grants (created_at, id);")?;
         // Why it was revoked, when roll did it (a leaked secret).
         if !db.has_column("grants", "decoy")? {
             db.add_column("grants", "decoy", "INTEGER")?;
@@ -1668,8 +1672,9 @@ impl Store {
             .ok_or_else(|| Error::NotFound(format!("no token {id}")))
     }
 
-    /// Every token and connection, newest first (revoked ones too: the list shows them), not
-    /// workloads ([`Store::workloads`]): they come and go by the minute.
+    /// Every token and connection, newest first (revoked ones too), not workloads
+    /// ([`Store::workloads`]): they come and go by the minute. Only for roll's own sweeps that must
+    /// see each one (the checkup, expiry reminders); an answer's list pages ([`Store::grants_page`]).
     pub fn list(&self) -> Result<Vec<Grant>> {
         Ok(self.db.read(|c| c.query(&format!("SELECT {GRANT_COLUMNS} FROM {GRANT_FROM} WHERE g.kind <> 'workload' ORDER BY g.created_at DESC, g.id"), (), grant_row))?)
     }
@@ -1703,14 +1708,6 @@ impl Store {
             }
             Ok::<_, Error>(n > 0)
         })
-    }
-
-    /// Workload grants, newest first, at most `limit`: a person's own (`user`), or everyone's.
-    pub fn workloads(&self, limit: usize, user: Option<&str>) -> Result<Vec<Grant>> {
-        Ok(self.db.read(|c| match user {
-            Some(u) => c.query(&format!("SELECT {GRANT_COLUMNS} FROM {GRANT_FROM} WHERE g.kind = 'workload' AND g.user_id = ? ORDER BY g.created_at DESC, g.id LIMIT ?"), params![u, limit as i64], grant_row),
-            None => c.query(&format!("SELECT {GRANT_COLUMNS} FROM {GRANT_FROM} WHERE g.kind = 'workload' ORDER BY g.created_at DESC, g.id LIMIT ?"), [limit as i64], grant_row),
-        })?)
     }
 
     /// A workload grant (`Access::mint_workload`): a token for `minutes`, whose secret dies with it.
@@ -2834,30 +2831,6 @@ impl Store {
         })?)
     }
 
-    /// Each grant's requests in the last day, by decision: `grant id → (allowed, denied, asked)`.
-    pub fn activity(&self) -> Result<std::collections::HashMap<String, (i64, i64, i64)>> {
-        let since = code_sql::now_ms() - 24 * 3600 * 1000;
-        let rows = self.db.read(|c| {
-            c.query(
-                // The token's own requests: a change to it (`access`) or roll's act on it (`leak`,
-                // `workload`) is about it, not something it did.
-                "SELECT grant_id, decision, COUNT(*) FROM audit WHERE at >= ? AND grant_id IS NOT NULL AND source IN ('api', 'mcp') GROUP BY grant_id, decision",
-                [since],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)),
-            )
-        })?;
-        let mut out = std::collections::HashMap::new();
-        for (g, d, n) in rows {
-            let e: &mut (i64, i64, i64) = out.entry(g).or_default();
-            match d.as_str() {
-                "allow" => e.0 += n,
-                "deny" => e.1 += n,
-                "ask" | crate::flow::ASKED | crate::unusual::ASKED => e.2 += n,
-                _ => {}
-            }
-        }
-        Ok(out)
-    }
 
     /// Drop audit rows older than `days`, approvals decided or expired a day ago, spent codes and
     /// expired secrets, OAuth connections and exchanged children that ended `days` ago (each `roll

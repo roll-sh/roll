@@ -1348,11 +1348,12 @@ export const accessApi = {
   /** Removes an app and revokes every person's connection to it. */
   removeEnterpriseApp: (id: string) => call<{ revoked: number }>("DELETE", `/v1/access/enterprise/apps/${encodeURIComponent(id)}`),
   catalog: () => call<Catalog>("GET", "/v1/access/catalog"),
-  tokens: () => call<Grant[]>("GET", "/v1/access/tokens"),
+  /** A page of tokens and connections, newest first, filtered on the server. */
+  tokens: (q: TokenQuery = {}) => call<TokenPage>("GET", tokenListPath(q)),
   /** A step-up's proposal, the signed-in person's own (an error for anyone else's). */
   stepUp: (id: string) => call<StepUp>("GET", `/v1/access/oauth/step-ups/${encodeURIComponent(id)}`),
-  /** The latest workload tokens (they're not in `tokens`). */
-  workloads: () => call<Grant[]>("GET", "/v1/access/tokens?kind=workload"),
+  /** A page of workload tokens (they're not in `tokens`). */
+  workloads: (q: TokenQuery = {}) => call<TokenPage>("GET", tokenListPath({ ...q, kind: "workload" })),
   token: (id: string) => call<Grant>("GET", token(id)),
   /** The token is in the answer this once. */
   create: (g: NewGrant) => call<{ grant: Grant; token: string }>("POST", "/v1/access/tokens", g),
@@ -1440,18 +1441,56 @@ export const accessApi = {
 
 // ── pure helpers (tested in access-api.test.ts) ──
 
+/** A page of the token list (`GET /v1/access/tokens`; docs/permissions.md, "Listing tokens"). */
+export interface TokenPage {
+  tokens: Grant[];
+  /** The cursor of the page after this one; null on the last. */
+  next: string | null;
+}
+
+/** A grant's state as the list filters it: `live` works now, `suspended` is stopped until resumed. */
+export type TokenState = "live" | "suspended" | "revoked" | "expired";
+
+/** What the token list is asked for: every field is the server's filter, combined. */
+export interface TokenQuery {
+  /** A substring of the name, id or hint. */
+  q?: string;
+  /** Exactly this hint (`rlt_…a1b2`): a pasted token's, never the token. */
+  hint?: string;
+  user?: string;
+  status?: TokenState[];
+  product?: string;
+  resource?: string;
+  kind?: "workload";
+  /** Rows a page (the server's 500 when absent, at most 1,000). */
+  limit?: number;
+  after?: string;
+}
+
+/** What the access page's token list shows (revoked and expired ones are in its fold). */
+export const ACTIVE_TOKENS: TokenState[] = ["live", "suspended"];
+
+/** The token list's path for `q`, as the access page asks it (and prefetches it). */
+export function tokenListPath(q: TokenQuery = {}): string {
+  return `/v1/access/tokens${query({ ...q, status: q.status?.join(",") })}`;
+}
+
+/** A pasted roll secret's hint (its prefix and last four, as lists show it); null for anything else. */
+export function hintOf(typed: string): string | null {
+  const t = typed.trim();
+  return /^rl[a-z]_[a-z2-7]{30,}$/.test(t) ? `${t.slice(0, t.indexOf("_") + 1)}…${t.slice(-4)}` : null;
+}
+
 /**
- * Whether a token matches what someone typed in the list's filter: every word in its name, id,
- * hint, client, person or the products it reaches. A whole secret pasted in matches the token it
- * is by its hint (prefix and last four), so a token found in a config finds its row; it's only
- * compared here, never sent.
+ * What the list's search box asks the server: a whole secret pasted in becomes its hint here, in
+ * the browser, so a token found in a config finds its row and the secret is never sent; anything
+ * else is a substring of a name, id or hint.
  */
-export function grantMatches(g: Pick<Grant, "name" | "id" | "hint" | "client" | "user" | "created_by" | "rules">, typed: string): boolean {
-  const q = typed.trim().toLowerCase();
-  if (!q) return true;
-  if (/^rl[a-z]_[a-z2-7]{30,}$/.test(q)) return Boolean(g.hint) && g.hint === `${q.slice(0, q.indexOf("_") + 1)}…${q.slice(-4)}`;
-  const hay = [g.name, g.id, g.hint ?? "", g.client?.name ?? "", g.user ?? "", g.created_by, ...g.rules.map((r) => r.product)].join(" ").toLowerCase();
-  return q.split(/\s+/).every((w) => hay.includes(w));
+export function tokenSearch(typed: string): Pick<TokenQuery, "q" | "hint"> {
+  const t = typed.trim();
+  if (!t) return {};
+  const hint = hintOf(t);
+  return hint ? { hint } : { q: t };
 }
 
 /** Who an audit row is by: a change's person (`args.by`), else a request's grant, else the operator. */
