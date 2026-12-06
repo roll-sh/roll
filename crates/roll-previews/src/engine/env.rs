@@ -31,15 +31,17 @@ impl EnvSource for Engine {
         // Main's code on a copy of the preview's data (`web@main`), or the preview's own on a copy
         // for a change's replayed writes (`web@replay-<change's preview>`): what it runs and the
         // copy's variables, only while they run.
-        let replay = earlier.is_some_and(|t| t.starts_with("replay-"));
+        // Both act (a write, a flow's click): shut in on their copies.
+        let replay = earlier.is_some_and(crate::shut_in);
         let main_run = match earlier {
             Some(tag) if crate::on_a_copy(tag) => Some(self.main_runs.lock().get(&(preview.to_string(), service.to_string())).cloned().ok_or_else(|| anyhow::anyhow!("nothing runs on a copy of this preview's data now"))?),
             _ => None,
         };
         let (rev, host, url) = match earlier {
             // Main's revision, or the preview's own, on a copy of its data (main_on_change.rs,
-            // replay.rs), trusted only.
-            Some(tag) if crate::on_a_copy(tag) && r.trusted => {
+            // replay.rs), trusted only; a fork's flows at the head a writer approved (checked
+            // above), on a copy of its own data (engine/flows.rs).
+            Some(tag) if crate::on_a_copy(tag) && (r.trusted || tag == crate::FLOWS_RUN) => {
                 let host = self.store.service_host(preview, service)?.ok_or_else(|| anyhow::anyhow!("no service {name}"))?;
                 (main_run.as_ref().map(|(rev, _)| rev.clone()).unwrap_or_default(), host, svc.url.clone())
             }

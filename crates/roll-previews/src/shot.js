@@ -165,6 +165,10 @@ const SEO = `JSON.stringify({
 // type, whether it's required and its allowed values, and each 2xx response field's type, with
 // `$ref`s inside the document followed (fields to a depth of 4). At most 5000 lines; roll checks
 // each line's shape (`roll_previews::openapi`).
+// Only the pages ($PAGES_ONLY: a flows' run on a copy of the data): the first page is loaded and
+// pictured (its sign-in and cookies are the pages'), but none of its checks or its phone width
+// are taken, which the screenshot run beside it takes.
+const PAGES_ONLY = process.env.PAGES_ONLY === "1";
 const OPENAPI = /^\/[^\s#"'`]{0,199}$/.test(process.env.OPENAPI || "") ? process.env.OPENAPI : null;
 const API = OPENAPI && `(async () => {
   const c = new AbortController();
@@ -923,7 +927,7 @@ const tryIt = async (sessionId) => {
   // Copies: what's caught later (the link check's own requests, other pages) isn't this page's.
   report.errors = errors.slice();
   report.failed = failed.slice();
-  const links = await Promise.race([check({ expression: LINKS, awaitPromise: true, returnByValue: true }, sessionId), sleep(30000).then(() => null)]);
+  const links = PAGES_ONLY ? null : await Promise.race([check({ expression: LINKS, awaitPromise: true, returnByValue: true }, sessionId), sleep(30000).then(() => null)]);
   try {
     report.links = JSON.parse(links?.result?.value || "null");
   } catch {}
@@ -943,8 +947,8 @@ const tryIt = async (sessionId) => {
       report.api = JSON.parse(api?.result?.value || "null");
     } catch {}
   }
-  report.a11y = await axeReport(sessionId);
-  if (!report.a11y) {
+  report.a11y = PAGES_ONLY ? null : await axeReport(sessionId);
+  if (!report.a11y && !PAGES_ONLY) {
     const a11y = await check({ expression: A11Y, returnByValue: true }, sessionId);
     try {
       report.a11y = JSON.parse(a11y?.result?.value || "null");
@@ -955,6 +959,7 @@ const tryIt = async (sessionId) => {
   // The same page at a phone's width (390 × 844, at twice the density), to $OUT.phone.png. Best
   // effort: the desktop one is kept whatever happens here.
   try {
+    if (PAGES_ONLY) throw new Error("pages only");
     await send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 2, mobile: true }, sessionId);
     const again = once("Page.loadEventFired");
     await send("Page.reload", {}, sessionId);

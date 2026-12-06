@@ -182,14 +182,15 @@ impl Secrets {
         caller.need(Action::Read, &Scope::project(project))?;
         self.project(project)?;
         let now = self.db.now_ms()?;
-        // Its creator's, or an admin's: another reader of the project can't take a link away.
-        let admin = caller.allows(Action::Admin, &Scope::project(project));
+        // Its creator's (the person, however they made it: `Secrets::yours`), or an admin's:
+        // another reader of the project can't take a link away. Who made it never changes, so
+        // it's decided before the write, which only touches the database.
+        let by: Option<String> = self.db.read(|c| c.query_row("SELECT created_by FROM shares WHERE id = ? AND project_id = ?", [id, project], |r| r.get(0)).optional())?;
+        let by = by.ok_or_else(|| Error::NotFound(format!("no share {id}")))?;
+        if !caller.allows(Action::Admin, &Scope::project(project)) && !self.yours(&by, caller)? {
+            return Err(Error::Forbidden("only whoever made a share (from any of their sessions and tokens), or an admin, revokes it".into()));
+        }
         self.db.write(|c| {
-            let by: Option<String> = c.query_row("SELECT created_by FROM shares WHERE id = ? AND project_id = ?", [id, project], |r| r.get(0)).optional()?;
-            let by = by.ok_or_else(|| Error::NotFound(format!("no share {id}")))?;
-            if by != caller.did() && !admin {
-                return Err(Error::Forbidden("only whoever made a share, or an admin, revokes it".into()));
-            }
             c.execute("UPDATE shares SET ciphertext = NULL, views_left = 0 WHERE id = ? AND project_id = ?", [id, project])?;
             audit::record(c, self.keys()?, project, caller, "share.revoke", None, None, &[], &format!("revoked share {}", &id[..12.min(id.len())]), now)
         })

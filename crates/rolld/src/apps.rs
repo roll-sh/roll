@@ -2060,7 +2060,9 @@ mod tests {
                 post(move |axum::Json(b): axum::Json<serde_json::Value>| async move {
                     s1.lock().unwrap().push(format!("key {} {} {}", b["name"].as_str().unwrap_or(""), b["permission"], b["buckets"]));
                     axum::Json(serde_json::json!({ "id": "AKIA1", "secret_access_key": "s3cr3t" }))
-                }),
+                })
+                // The revoke reads the key first (#2036): an account key limited to this bucket.
+                .get(|| async { axum::Json(serde_json::json!([{ "id": "AKIA1", "buckets": ["photos"], "user": null }])) }),
             )
             .route(
                 "/v1/storage/keys/{id}",

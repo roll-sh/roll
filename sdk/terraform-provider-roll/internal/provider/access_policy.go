@@ -40,12 +40,15 @@ type accessPolicyModel struct {
 	Unusual             types.String `tfsdk:"unusual"`
 	Never               types.String `tfsdk:"never"`
 	ExemptAdmins        types.Bool   `tfsdk:"exempt_admins"`
+	ReviewsEveryDays    types.Int64  `tfsdk:"reviews_every_days"`
 }
 
 const accessPolicyPath = "/v1/access/policy"
 
-// The settings this resource writes. One roll has that isn't here (a newer roll's) is left as it is.
-var accessPolicyKeys = []string{"max_days", "require_expiry", "max_idle_days", "approve_people", "approval_rules", "agents_ask", "mcp_lockdown", "mcp_read_only", "mcp_require_grant", "oauth_clients", "approval_wait_minutes", "never", "exempt_admins", "flow_guard", "unusual"}
+// The settings this resource writes, as roll's policy names them. One roll has that isn't here (a
+// newer roll's) is left as it is. roll-access's tests/terraform_policy.rs fails when roll's policy
+// has a setting this list doesn't, so a new one can't be written over unseen.
+var accessPolicyKeys = []string{"max_days", "require_expiry", "max_idle_days", "approve_people", "approval_rules", "agents_ask", "mcp_lockdown", "mcp_read_only", "mcp_require_grant", "oauth_clients", "approval_wait_minutes", "never", "exempt_admins", "flow_guard", "unusual", "reviews"}
 
 type accessPolicyResource struct{ c *client }
 
@@ -61,7 +64,7 @@ func (r *accessPolicyResource) Schema(_ context.Context, _ resource.SchemaReques
 	}
 	days := []validator.Int64{int64validator.AtLeast(1)}
 	resp.Schema = schema.Schema{
-		Description: "roll's rules for every token (docs/permissions.md, \"Managing grants\"): how long one may live, what waits for an admin, what needs several approvers, and what agents are held to. The operator's token. One per server owns every setting here: one left out is off, and destroying it turns them all off. A token made, rotated or changed must fit; nothing existing is rewritten.",
+		Description: "roll's rules for every token (docs/permissions.md, \"Managing grants\"): how long one may live, what waits for an admin, what needs several approvers, and what agents are held to. The operator's token. One per server owns every setting here: one left out is off. Destroying it leaves roll's policy as it is (turn a setting off by leaving it out and applying first). A token made, rotated or changed must fit; nothing existing is rewritten.",
 		Attributes: map[string]schema.Attribute{
 			"id":                    schema.StringAttribute{Computed: true, Description: "Always policy.", PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}},
 			"max_days":              schema.Int64Attribute{Optional: true, Validators: days, Description: "The longest a token may live, in days from when it's made or changed (no limit when left out)."},
@@ -79,6 +82,7 @@ func (r *accessPolicyResource) Schema(_ context.Context, _ resource.SchemaReques
 			"unusual":               schema.StringAttribute{Optional: true, Computed: true, Default: stringdefault.StaticString("alert"), Validators: []validator.String{stringvalidator.OneOf("alert", "ask")}, Description: "What a token's unusual request does (docs/permissions.md, \"Unusual behaviour\": its first use in 30 days of a product, an action or an upstream tool, or a spike against its own month): alert (the default) or ask, which also asks a person first."},
 			"never":                 schema.StringAttribute{Optional: true, Description: `Guardrails: what nobody may do, whatever their token or role allows, admins included, as JSON: jsonencode([{ product = "postgres", actions = ["delete"], environments = ["production"] }]) (docs/permissions.md, "Guardrails"). Removing or changing one takes the operator's own token.`},
 			"exempt_admins":         flag("Admins pass the guardrails too, as the operator's token does. Turning it on takes the operator's own token."),
+			"reviews_every_days":    schema.Int64Attribute{Optional: true, Validators: []validator.Int64{int64validator.Between(1, 365)}, Description: "Access reviews (docs/permissions.md, \"Access reviews\"): each sponsor confirms the grants they sponsor every this many days, and one missed is suspended (off when left out). Turning them off and on again starts every clock afresh."},
 		},
 	}
 }
@@ -125,6 +129,10 @@ func (m *accessPolicyModel) body(ctx context.Context, d *diag.Diagnostics) map[s
 	if clients := optStrings(ctx, m.OAuthClients, d); clients != nil {
 		b["oauth_clients"] = *clients
 	}
+	// When reviews started (`since`) is roll's: it keeps it while they stay on.
+	if !m.ReviewsEveryDays.IsNull() {
+		b["reviews"] = map[string]any{"every_days": m.ReviewsEveryDays.ValueInt64()}
+	}
 	return b
 }
 
@@ -138,6 +146,10 @@ func (m *accessPolicyModel) fill(v map[string]json.RawMessage, was *accessPolicy
 	m.MaxDays, m.MaxIdleDays, m.ApprovalWaitMinutes = jInt(flat, "max_days"), jInt(flat, "max_idle_days"), jInt(flat, "approval_wait_minutes")
 	m.RequireExpiry, m.MCPLockdown, m.MCPReadOnly, m.MCPRequireGrant = jBool(flat, "require_expiry"), jBool(flat, "mcp_lockdown"), jBool(flat, "mcp_read_only"), jBool(flat, "mcp_require_grant")
 	m.ExemptAdmins = jBool(flat, "exempt_admins")
+	m.ReviewsEveryDays = types.Int64Null()
+	if r, ok := flat["reviews"].(map[string]any); ok {
+		m.ReviewsEveryDays = jInt(r, "every_days")
+	}
 	m.OAuthClients = jList(flat, "oauth_clients", was.OAuthClients)
 	// roll leaves the default (ask) out of its answer.
 	m.FlowGuard = types.StringValue("ask")
@@ -238,8 +250,11 @@ func (r *accessPolicyResource) Read(ctx context.Context, req resource.ReadReques
 	resp.Diagnostics.Append(resp.State.Set(ctx, m)...)
 }
 
-func (r *accessPolicyResource) Delete(ctx context.Context, _ resource.DeleteRequest, resp *resource.DeleteResponse) {
-	r.put(ctx, map[string]any{}, &resp.Diagnostics)
+// Delete leaves roll's policy as it is: a destroy (a moved or deleted state, a renamed resource)
+// never drops guardrails, turns reviews off or loosens anything else. Turning a setting off is a
+// change the configuration says, applied before the resource goes.
+func (r *accessPolicyResource) Delete(_ context.Context, _ resource.DeleteRequest, resp *resource.DeleteResponse) {
+	resp.Diagnostics.AddWarning("roll's token policy is left as it is", "Destroying roll_access_policy only stops Terraform managing it: its settings, guardrails and access reviews stay on roll. To turn one off, leave it out of the configuration and apply before removing the resource.")
 }
 
 func (r *accessPolicyResource) ImportState(ctx context.Context, _ resource.ImportStateRequest, resp *resource.ImportStateResponse) {

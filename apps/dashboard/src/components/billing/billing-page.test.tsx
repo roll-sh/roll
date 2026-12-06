@@ -4,11 +4,12 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { MarkStateProvider } from "@/components/mark-state";
 import type { BillingSummary, Plan, PlansAndPrices, Statement } from "@/lib/billing-api";
 import type { Org, OrgRole } from "@/lib/orgs-api";
+import { orgsState } from "@/lib/org-scope";
 import { BillingPage, leave } from "./billing-page";
 
 const { billing, orgs } = vi.hoisted(() => ({
   billing: { plans: vi.fn(), summary: vi.fn(), statement: vi.fn(), setCap: vi.fn(), checkout: vi.fn(), portal: vi.fn() },
-  orgs: { get: vi.fn() },
+  orgs: { get: vi.fn(), list: vi.fn() },
 }));
 vi.mock("@/lib/billing-api", async (orig) => ({ ...(await orig()), billingApi: billing }));
 vi.mock("@/lib/orgs-api", async (orig) => ({ ...(await orig()), orgsApi: orgs }));
@@ -109,6 +110,7 @@ describe("an org's billing page", () => {
   beforeEach(() => {
     [...Object.values(billing), ...Object.values(orgs)].forEach((f) => f.mockReset());
     billing.plans.mockResolvedValue(plans);
+    orgs.list.mockResolvedValue([org("admin")]);
     billing.statement.mockImplementation(async (_o: unknown, p: string) => (p === "2026-11" ? november : empty(p)));
   });
 
@@ -120,6 +122,8 @@ describe("an org's billing page", () => {
 
     show();
     await userEvent.click(await screen.findByRole("button", { name: "Choose Team" }));
+    // The org's billing is the org's context: the sidebar's spend card follows it.
+    await vi.waitFor(() => expect(orgsState().scope).toBe("org_1"));
     await vi.waitFor(() => expect(to).toHaveBeenCalledWith("http://127.0.0.1:12111/checkout/cs_1"));
     expect(billing.checkout).toHaveBeenCalledWith({ org: "rollhq" }, "team");
     to.mockRestore();

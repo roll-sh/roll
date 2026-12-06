@@ -2826,12 +2826,13 @@ impl Runtime {
     }
 
     /// A running service's container and port, started if it sleeps: where a browser run joins
-    /// its network (a screenshot, an agent's run). `None` off Docker or for a service it doesn't run.
+    /// its network (a screenshot, an agent's run; a flows' run on a copy, `web@flows`). `None`
+    /// off Docker or for a service it doesn't run.
     async fn running_target(&self, preview: &str, service: &str) -> anyhow::Result<Option<(String, u16)>> {
         if self.iso.name() != "docker" {
             return Ok(None);
         }
-        let Some(host) = self.store.services(preview)?.into_iter().find(|s| s.name == service).map(|s| s.host) else { return Ok(None) };
+        let Some(host) = self.store.service_host(preview, service)? else { return Ok(None) };
         let me = self.me.upgrade().ok_or_else(|| anyhow::anyhow!("the preview runtime is stopping"))?;
         match me.ready(preview, service, self.cfg.wait).await {
             Ok(_) => {}
@@ -3245,6 +3246,9 @@ impl Runtime {
         let crops = crops_env(&opts.crops);
         if !crops.is_empty() {
             args.extend(["--env".into(), format!("CROPS={}", serde_json::to_string(&crops)?)]);
+        }
+        if opts.pages_only {
+            args.extend(["--env".into(), "PAGES_ONLY=1".into()]);
         }
         let mut input = login_line(opts)?;
         input.extend_from_slice(AXE_JS.as_bytes());

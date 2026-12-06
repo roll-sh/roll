@@ -40,6 +40,7 @@ tracing.workspace = true
 tempfile.workspace = true
 
 [dev-dependencies]
+code-sql.workspace = true
 reqwest.workspace = true
 pg-storage.workspace = true
 tempfile.workspace = true

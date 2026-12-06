@@ -973,12 +973,12 @@ pub struct ErrorGroup {
     pub trace: Option<String>,
 }
 
-/// `text` with every secret value replaced by `***` (`code_preview::runner::mask`), and then, on
+/// `text` with every secret value replaced by `***` (`code_control::ci::mask`), and then, on
 /// each line, a value's start (6 characters or more) left at the line's end replaced too: text
 /// cut before it was masked (roll apps cuts a log line at 16 KiB, an error's title at 300
 /// characters and its sample at 8 KiB) can end inside a value, which masking whole can't find.
 pub fn mask_cut(text: &str, values: &[String]) -> String {
-    let masked = code_preview::runner::mask(text, values);
+    let masked = code_control::ci::mask(text, values);
     let starts: Vec<&[u8]> = values.iter().flat_map(|v| v.lines()).filter(|l| l.trim().len() >= 6).map(str::as_bytes).collect();
     if starts.is_empty() {
         return masked;
@@ -1969,9 +1969,20 @@ pub struct Activity {
 }
 
 /// Whether `web@<tag>` runs on a copy of its preview's data (`main`: main's code on a change's
-/// migrated data; `replay-<change's preview>`: replayed writes), not an earlier push.
+/// migrated data; `replay-<change's preview>`: replayed writes; [`FLOWS_RUN`]: the project's
+/// flows), not an earlier push.
 pub fn on_a_copy(tag: &str) -> bool {
-    tag == "main" || tag.starts_with("replay-")
+    tag == "main" || tag == FLOWS_RUN || shut_in(tag)
+}
+
+/// The tag of the first service's run on a copy of the preview's data that a screenshot run's
+/// flows replay in (`web@flows`; docs/previews.md, "On a copy of its data").
+pub const FLOWS_RUN: &str = "flows";
+
+/// Whether a run on a copy (`web@<tag>`) reaches nothing a write could act on outside its copy: a
+/// replay's and the flows' (no egress, no crons, mail caught, none of the services' URLs).
+pub fn shut_in(tag: &str) -> bool {
+    tag == FLOWS_RUN || tag.starts_with("replay-")
 }
 
 /// The name every branch of a preview has (on its parent): the idempotency key of branching.

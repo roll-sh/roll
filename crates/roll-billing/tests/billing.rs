@@ -846,9 +846,10 @@ async fn plan_quotas_are_pushed_on_change_and_at_boot() {
             q["awake"].as_u64(),
             q["machines"].as_u64(),
             q["tiers"].clone(),
-            q["idle_sleep_secs"].as_u64()
+            q["idle_sleep_secs"].as_u64(),
+            q["max_disk_gb"].as_u64()
         ),
-        (Some(1), Some(2), json!(["shared"]), Some(300)),
+        (Some(1), Some(2), json!(["shared"]), Some(300), Some(8)),
         "{q}"
     );
     w.set_plan("org_acme", "team").await;
@@ -857,9 +858,10 @@ async fn plan_quotas_are_pushed_on_change_and_at_boot() {
         (
             q["awake"].as_u64(),
             q["creates_per_minute"].as_u64(),
-            q["vm_memory_gb"].as_u64()
+            q["vm_memory_gb"].as_u64(),
+            q["max_disk_gb"].as_u64()
         ),
-        (Some(150), Some(30), Some(512)),
+        (Some(150), Some(30), Some(512), Some(256)),
         "{q}"
     );
     assert_eq!(
@@ -880,6 +882,22 @@ async fn plan_quotas_are_pushed_on_change_and_at_boot() {
         machines.lock().unwrap().quotas["org_acme"]["max_vm"],
         json!({ "vcpus": 16, "memory_gb": 64 })
     );
+    // Enterprise before its contract: machines' largest disk, nothing else held.
+    w.set_plan("org_new", "enterprise").await;
+    assert_eq!(
+        machines.lock().unwrap().quotas["org_new"],
+        json!({ "max_disk_gb": 256, "max_vm": { "vcpus": 16, "memory_gb": 32 } })
+    );
+    // No disk past machines' 256 GB, which machines would refuse.
+    let (s, v) = w
+        .call(
+            "PATCH",
+            "/v1/billing/accounts/org_big",
+            Some(json!({ "quotas": { "max_disk_gb": 512 } })),
+            None,
+        )
+        .await;
+    assert_eq!(s, 400, "{v}");
     // Enterprise: the operator's own quotas and price.
     let (s, v) = w.call("PATCH", "/v1/billing/accounts/org_big", Some(json!({ "plan": "enterprise", "price_usd": "5000", "included_usd": "5000", "quotas": { "awake": 5000 }, "big_vms": true })), None).await;
     assert_eq!(
@@ -923,7 +941,12 @@ async fn plan_quotas_are_pushed_on_change_and_at_boot() {
         .keys()
         .cloned()
         .collect::<std::collections::BTreeSet<_>>();
-    assert_eq!(held, ["org_acme".to_string(), "org_big".to_string()].into());
+    assert_eq!(
+        held,
+        ["org_acme", "org_big", "org_new"]
+            .map(String::from)
+            .into()
+    );
 }
 
 #[tokio::test]

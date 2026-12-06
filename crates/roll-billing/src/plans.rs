@@ -2,6 +2,7 @@
 //! limits roll's machines hold the account to. The defaults are here; `ROLL_BILLING_PLANS` (a JSON
 //! file of [`Plan`]s) replaces them.
 
+use crate::machines::MAX_DISK_GB;
 use crate::money::{NANOS_PER_USD, Nanos};
 use serde::{Deserialize, Serialize};
 
@@ -29,6 +30,8 @@ pub struct Quotas {
     pub max_shared: Option<MaxSize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_vm: Option<MaxSize>,
+    /// The largest disk, in GB: at most [`MAX_DISK_GB`]. Under it, machines holds each machine
+    /// to 16 GB of disk per GB of its memory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_disk_gb: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -66,6 +69,16 @@ impl Quotas {
             });
         }
         self
+    }
+
+    /// Refuses what machines would: a largest disk past [`MAX_DISK_GB`].
+    pub fn check(&self) -> Result<(), String> {
+        match self.max_disk_gb {
+            Some(d) if d > MAX_DISK_GB => {
+                Err(format!("max_disk_gb is at most {MAX_DISK_GB}, not {d}"))
+            }
+            _ => Ok(()),
+        }
     }
 }
 
@@ -154,9 +167,14 @@ impl Default for Plans {
             checkout,
             quotas,
         };
+        let disk = |gb: u32, q: Quotas| Quotas {
+            max_disk_gb: Some(gb),
+            ..q
+        };
         // Free's idle machines sleep after five minutes.
         let free = Quotas {
             idle_sleep_secs: Some(300),
+            max_disk_gb: Some(8),
             ..quotas(1, 2, 2, 20, (2, 4), None, 0)
         };
         Plans(vec![
@@ -176,7 +194,7 @@ impl Default for Plans {
                 usd(20),
                 CapDefault::TwicePrice,
                 true,
-                quotas(25, 100, 10, 500, (4, 16), Some((4, 8)), 32),
+                disk(64, quotas(25, 100, 10, 500, (4, 16), Some((4, 8)), 32)),
             ),
             plan(
                 "team",
@@ -185,7 +203,10 @@ impl Default for Plans {
                 usd(100),
                 CapDefault::TwicePrice,
                 true,
-                quotas(150, 1_000, 30, 3_000, (8, 32), Some((16, 64)), 512),
+                disk(
+                    256,
+                    quotas(150, 1_000, 30, 3_000, (8, 32), Some((16, 64)), 512),
+                ),
             ),
             plan(
                 "scale",
@@ -194,9 +215,13 @@ impl Default for Plans {
                 usd(500),
                 CapDefault::TwicePrice,
                 true,
-                quotas(750, 10_000, 100, 20_000, (8, 32), Some((32, 128)), 2_048),
+                disk(
+                    256,
+                    quotas(750, 10_000, 100, 20_000, (8, 32), Some((32, 128)), 2_048),
+                ),
             ),
-            // Per contract: the operator sets its price, included usage and quotas per account.
+            // Per contract: the operator sets its price, included usage and quotas per account. Its
+            // disk is machines' largest.
             plan(
                 "enterprise",
                 "Enterprise",
@@ -204,7 +229,7 @@ impl Default for Plans {
                 0,
                 CapDefault::None,
                 false,
-                Quotas::default(),
+                disk(MAX_DISK_GB, Quotas::default()),
             ),
         ])
     }
@@ -232,6 +257,11 @@ impl Plans {
             .any(|p| p.price_nanos < 0 || p.included_nanos < 0)
         {
             return Err("ROLL_BILLING_PLANS: a price or included amount is negative".into());
+        }
+        for p in &list {
+            p.quotas
+                .check()
+                .map_err(|e| format!("ROLL_BILLING_PLANS: plan {}: {e}", p.id))?;
         }
         Ok(Plans(list))
     }
