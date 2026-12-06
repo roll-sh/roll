@@ -1191,8 +1191,8 @@ fn every_tool() -> Vec<Value> {
             "get_ci_usage",
             "Read CI usage",
             "What CI runs cost in a month (default this UTC month), per repo and check, with totals: runs charged, decided without running (not_run, free) and roll's own (free_runs), preparing, running and billed time, what the runner's provider charged (cost), roll's markup and the price. Only runs that ran are charged. With repo, that repo only. Those who manage the owner.",
-            json!({ "owner": s("The owner (without repo)"), "repo": s("Only this repository, \"owner/repo\""), "month": s("YYYY-MM") }),
-            &[],
+            json!({ "owner": s("The owner"), "repo": s("Only this one of the owner's repositories: its name, or \"owner/repo\""), "month": s("YYYY-MM") }),
+            &["owner"],
             true,
         ),
     ]
@@ -1942,12 +1942,14 @@ async fn run(c: &Call<'_>, name: &str, args: &Value) -> std::result::Result<Outc
         }
         "get_ci_usage" => {
             let month = query(&[("month", opt(args, "month"))]);
-            if str_arg(args, "repo").is_some() {
-                let base = c.repo(args)?;
-                pass(c.get(&format!("{base}/ci/usage{month}")).await)
-            } else {
-                let owner = str_arg(args, "owner").ok_or_else(|| fail("owner or repo is required"))?;
-                pass(c.get(&format!("/v1/code/owners/{}/ci/usage{month}", seg(owner))).await)
+            let owner = str_arg(args, "owner").ok_or_else(|| fail("owner is required"))?;
+            match str_arg(args, "repo") {
+                Some(repo) => {
+                    let full = if repo.contains('/') { repo.to_string() } else { format!("{owner}/{repo}") };
+                    let base = repo_base(&full)?;
+                    pass(c.get(&format!("{base}/ci/usage{month}")).await)
+                }
+                None => pass(c.get(&format!("/v1/code/owners/{}/ci/usage{month}", seg(owner))).await),
             }
         }
         other => fail(format!("unknown tool {other}")),
