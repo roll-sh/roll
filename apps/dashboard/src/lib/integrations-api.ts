@@ -151,7 +151,7 @@ export function parseIntegrations(v: unknown): Integrations {
 
 /**
  * Where Slack or Discord sends the owner after installing:
- * `/dashboard/agents?settings=integrations&integration=slack&connected=Acme` (or `&error=expired`).
+ * `/app/agents?settings=integrations&integration=slack&connected=Acme` (or `&error=expired`).
  */
 export interface IntegrationsLink {
   platform: ChatPlatform | null;

@@ -75,7 +75,7 @@ export function ReviewSettingsPanel({ repo, writer, tick, busy, run }: { repo: R
     <Sheet
       title="Rules"
       aside={
-        <Link href={`/dashboard/code/${repo.owner}#review-apps`} className="text-[12px] text-subtle transition hover:text-fg">
+        <Link href={`/${repo.owner}?tab=settings#review-apps`} className="text-[12px] text-subtle transition hover:text-fg">
           Review apps →
         </Link>
       }

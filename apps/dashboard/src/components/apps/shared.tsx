@@ -88,7 +88,7 @@ export type Runner = ReturnType<typeof useRunner>;
 
 /** What a deploy's `variables_move` says, as a toast: its words, its dot, and where to look in roll secrets. */
 export function moveNote(project: string, { environment, move: m }: DeployMove): { text: string; tone: Tone; href?: string; link?: string } | null {
-  const at = (more: Record<string, string> = {}) => `/dashboard/projects/${project}/secrets${stringifySearch({ env: environment, path: m.folder, ...more })}`;
+  const at = (more: Record<string, string> = {}) => `/app/projects/${project}/secrets${stringifySearch({ env: environment, path: m.folder, ...more })}`;
   switch (m.state) {
     case "moved":
       return m.links_refused

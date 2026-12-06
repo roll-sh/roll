@@ -90,7 +90,7 @@ export function Streams() {
   const [streamId, setStreamIdState] = useState<string | null>(linked ?? null);
   const setStreamId = (id: string | null) => {
     setStreamIdState(id);
-    void navigate({ href: id ? `/dashboard/streams?stream=${encodeURIComponent(id)}` : "/dashboard/streams", replace: true, resetScroll: false });
+    void navigate({ href: id ? `/app/streams?stream=${encodeURIComponent(id)}` : "/app/streams", replace: true, resetScroll: false });
   };
   const [detail, setDetail] = useState<StreamDetail | null>(null);
   const [topicName, setTopicName] = useState<string | null>(null);

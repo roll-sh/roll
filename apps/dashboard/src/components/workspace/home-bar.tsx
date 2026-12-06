@@ -1,7 +1,11 @@
 import { House, Plus } from "lucide-react";
 import { Link } from "@/components/link";
 import { tally } from "@/lib/home-overview";
-import { monthOf, projectMonth, usd } from "@/lib/workspace-resources";
+import { formatUsd } from "@/lib/billing-api";
+import type { ContextBilling } from "@/lib/billing-summary";
+import { monthView, usdOf } from "@/lib/billing-view";
+import type { WorkspaceProject } from "@/lib/workspace-api";
+import { monthOf, projectMonth, resourceKey, usd } from "@/lib/workspace-resources";
 import { spendOf, type WorkspaceState } from "@/lib/workspace-store";
 import { Skeleton } from "../loading";
 import { ConnectAgent } from "./connect-agent";
@@ -19,10 +23,17 @@ const FIGURE = "font-mono text-[11.5px] font-medium text-fg tabular-nums";
  * with its dot), and the month as a ring of how far through it is beside what it has cost.
  * The readings leave from the right as the window narrows; nothing wraps.
  */
-export function HomeCrumb({ ws }: { ws: WorkspaceState }) {
+export function HomeCrumb({ ws, projects, billing, personal }: { ws: WorkspaceState; projects: WorkspaceProject[]; billing: ContextBilling; personal: boolean }) {
   const month = monthOf(new Date());
-  const t = tally(ws.inventory.values());
-  const total = spendOf(ws, ws.projects.flatMap((p) => p.resources));
+  // The context's own (lib/org-scope.ts): its projects' resources, and in the personal context
+  // what's on no project too (an org's resources are always on one of its projects).
+  const onProjects = new Set(projects.flatMap((p) => p.resources.map(resourceKey)));
+  const placed = new Set(ws.projects.flatMap((p) => p.resources.map(resourceKey)));
+  const t = tally([...ws.inventory].filter(([k]) => onProjects.has(k) || (personal && !placed.has(k))).map(([, v]) => v));
+  const estimate = spendOf(ws, projects.flatMap((p) => p.resources)).usd;
+  const billed = billing.status === "ready" ? billing.summary : null;
+  const spent = billed ? formatUsd(billed.usage_usd) : usd(estimate);
+  const heading = billed ? formatUsd(usdOf(monthView(billed, Date.now()).projected)) : usd(projectMonth(estimate, month));
   return (
     <span className="flex min-w-0 items-center gap-3.5">
       <span className="flex shrink-0 items-center gap-2">
@@ -38,9 +49,9 @@ export function HomeCrumb({ ws }: { ws: WorkspaceState }) {
         <>
           <i aria-hidden className={`${DIVIDER} max-md:hidden`} />
           <span className={`${STAT} max-md:hidden`}>
-            {ws.projects.length > 0 && (
+            {projects.length > 0 && (
               <span aria-hidden className="flex items-center pl-1">
-                {ws.projects.slice(0, SHOWN_ICONS).map((p) => (
+                {projects.slice(0, SHOWN_ICONS).map((p) => (
                   // Each over the one before, parted by the bar's own colour.
                   <span key={p.id} className="-ml-1 rounded-[30%] bg-canvas p-px">
                     <ProjectIcon project={p} className="size-[18px]" />
@@ -48,8 +59,8 @@ export function HomeCrumb({ ws }: { ws: WorkspaceState }) {
                 ))}
               </span>
             )}
-            <b className={FIGURE}>{ws.projects.length}</b>
-            {ws.projects.length === 1 ? "project" : "projects"}
+            <b className={FIGURE}>{projects.length}</b>
+            {projects.length === 1 ? "project" : "projects"}
           </span>
 
           <i aria-hidden className={`${DIVIDER} max-lg:hidden`} />
@@ -81,12 +92,12 @@ export function HomeCrumb({ ws }: { ws: WorkspaceState }) {
 
           <i aria-hidden className={`${DIVIDER} max-xl:hidden`} />
           <Link
-            href="/dashboard#usage"
-            title={`${month.label}: day ${month.elapsed} of ${month.days} · on track for ≈ ${usd(projectMonth(total.usd, month))} by ${month.end}`}
+            href={billing.status === "ready" ? billing.href : "/app#usage"}
+            title={`${month.label}: day ${month.elapsed} of ${month.days} · on track for ≈ ${heading} by ${month.end}`}
             className={`${STAT} gap-2 rounded-md transition-colors duration-150 hover:text-fg max-xl:hidden`}
           >
             <MonthRing elapsed={month.elapsed} days={month.days} />
-            <b className={FIGURE}>{usd(total.usd)}</b>
+            <b className={FIGURE}>{spent}</b>
             {month.label}
           </Link>
         </>

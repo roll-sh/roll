@@ -306,7 +306,7 @@ async fn a_required_rule_holds_a_change_whose_preview_goes() {
     assert!(blockers[1].message.starts_with("1 open note on its preview: resolve them there; it has no preview: wait for its preview, take `[skip preview]` out of its title"), "{}", blockers[1].message);
 
     // Only an admin lands over the rules, and nothing else does.
-    let writer = code_control::Caller::Owner { id: repo.owner_id.clone(), name: "acme".into(), token: "t".into() };
+    let writer = code_control::Caller::Owner { id: repo.owner_id.clone(), name: "acme".into(), token: "t".into(), orgs: Default::default() };
     let refused = code.land_change(&repo, &writer, &now, true, code_control::model::Lane::Normal).await.unwrap_err();
     assert!(matches!(refused, code_control::Error::Forbidden(_)), "{refused:?}");
     code.land_change(&repo, &admin, &code.change_or_404(&never.id).unwrap(), true, code_control::model::Lane::Normal).await.expect("an admin lands it over the rules");
@@ -2905,7 +2905,7 @@ async fn a_branch_previews_notes_are_its_own() {
     assert_eq!(status, 201, "a branch's preview takes its team's notes too: {kept}");
     let draft = serde_json::from_str::<serde_json::Value>(&kept).unwrap()["draft"].as_str().unwrap().to_string();
     let (_, script) = on_page("GET", "/__roll/feedback.js", true, "").await;
-    assert!(script.contains(&format!("https://roll.test/dashboard/projects/{}/previews?preview={}", e.project, p.id)), "{script}");
+    assert!(script.contains(&format!("https://roll.test/app/projects/{}/previews?preview={}", e.project, p.id)), "{script}");
     // roll's window reads the draft and posts the note on the preview itself.
     let (status, seen) = api("GET", format!("/v1/previews/{}/drafts/{draft}", p.id), json!(null), None).await;
     assert!(status == 200 && seen["note"] == "The total is cut off", "{seen}");

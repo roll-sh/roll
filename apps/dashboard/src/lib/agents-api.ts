@@ -1236,6 +1236,12 @@ export type SandboxStatus = "creating" | "starting" | "running" | "stopped" | "f
 /** Why a sandbox is stopped: asleep (`idle`: nothing ran on it for a while) or its owner's stop. A command to either wakes it. */
 export type StopReason = "idle" | "owner";
 
+/** What a sandbox size runs as: `shared` (a container on a shared kernel) or `vm` (a microVM with its own kernel, where Docker runs natively; roll's machines only). */
+export type SandboxTier = "shared" | "vm";
+
+/** A tier from the wire: `shared` when unset (a server or sandbox from before tiers). */
+export const sandboxTierD = withDefault(literal("shared", "vm"), (): SandboxTier => "shared");
+
 /** One hour of a sandbox, in US dollars (to the micro-dollar). */
 export interface HourlyPrice {
   /** What its provider charges roll. */
@@ -1255,6 +1261,7 @@ export interface SandboxPrice {
 export interface SandboxInfo {
   backend: string;
   size: string;
+  tier: SandboxTier;
   status: SandboxStatus;
   /** Unset until the server has priced it (one look, for a sandbox from before prices followed the provider). */
   hourly?: SandboxPrice;
@@ -2319,6 +2326,7 @@ export const machineD = obj<Machine>({
     obj<SandboxInfo>({
       backend: str,
       size: str,
+      tier: sandboxTierD,
       status: literal("creating", "starting", "running", "stopped", "failed", "deleting"),
       hourly: optional(sandboxPriceD),
       stopped_reason: optional(literal("idle", "owner")),

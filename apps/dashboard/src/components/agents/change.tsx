@@ -55,12 +55,11 @@ export function publishLabel(thread: Thread, project: Project | undefined): stri
 }
 
 /**
- * A change's page in the dashboard (`owner/repo`, number), signed in like the rest of it. The
- * record's `url` is the public roll.sh page, which reads anonymously: a private repo's answered
- * 404 there, even to its owner.
+ * A change's page (`owner/repo`, number): the repo's own roll.sh page, which reads as the
+ * signed-in viewer, so a private repo's change opens for the people who can read it.
  */
 export function changePageHref(repo: string, number: number): string {
-  return `/dashboard/code/${repo.split("/").map(encodeURIComponent).join("/")}/changes/${number}`;
+  return `/${repo.split("/").map(encodeURIComponent).join("/")}/changes/${number}`;
 }
 
 /**
@@ -188,7 +187,7 @@ export function WorkChip({ work, onRelease, className = "" }: { work: WorkRef; o
   return (
     <span className={`inline-flex min-w-0 items-center gap-1 text-[11px] text-muted ${className}`} title={`${work.repo}#${work.number}: ${work.title}`}>
       <ClipboardList className="size-3 shrink-0 text-subtle" />
-      <a data-nodrag href={`/dashboard/code/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}#work`} {...tab} onClick={(e) => e.stopPropagation()} className="min-w-0 truncate hover:text-fg">
+      <a data-nodrag href={`/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/work`} {...tab} onClick={(e) => e.stopPropagation()} className="min-w-0 truncate hover:text-fg">
         <span className="font-mono text-subtle">#{work.number}</span> {work.title}
       </a>
       {onRelease && (

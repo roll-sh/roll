@@ -18,7 +18,7 @@ export const DEVELOPERS: { name: string; links: NavLink[] }[] = [
   {
     name: "Get started",
     links: [
-      { title: "Dashboard", body: "A project's products on one canvas.", href: "/dashboard", icon: LayoutGrid },
+      { title: "Dashboard", body: "A project's products on one canvas.", href: "/app", icon: LayoutGrid },
       { title: "Sign in", body: "Google, GitHub or a link by email.", href: "/signin", icon: LogIn },
     ],
   },

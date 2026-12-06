@@ -692,7 +692,7 @@ impl Secrets {
             // Rules name environments by slug, so a rename changes what they reach (D16): a
             // standing admin's own call, of both names, from their session. Its name, expiry and
             // max age stay any admin's.
-            let page = format!("/dashboard/projects/{project}/secrets?env={slug}");
+            let page = format!("/app/projects/{project}/secrets?env={slug}");
             for at in [slug, new] {
                 self.decides_for_others(caller, &Scope::env(project, at), &page, "renaming an environment")?;
             }
@@ -777,7 +777,7 @@ impl Secrets {
 
     pub fn set_policy(&self, project: &str, slug: &str, p: Policy, caller: &Caller) -> Result<Environment> {
         caller.need(Action::Admin, &Scope::env(project, slug))?;
-        self.decides_for_others(caller, &Scope::env(project, slug), &format!("/dashboard/projects/{project}/secrets?env={slug}"), "changing who must approve an environment's changes")?;
+        self.decides_for_others(caller, &Scope::env(project, slug), &format!("/app/projects/{project}/secrets?env={slug}"), "changing who must approve an environment's changes")?;
         let approvals = p.approvals.unwrap_or(if p.protected { 1 } else { 0 });
         if !(0..=10).contains(&approvals) {
             return Err(Error::BadRequest("approvals is 0–10".into()));

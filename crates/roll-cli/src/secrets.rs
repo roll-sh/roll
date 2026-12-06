@@ -8103,10 +8103,16 @@ fn with_env_files(env: Vec<(String, String)>, files: &[Vec<(String, String)>], r
             Some(rf) => (resolved[&rf].clone(), true),
             None => (raw.clone(), false),
         };
-        env.retain(|v| &v.name != k);
         env.push(Var { name: k.clone(), value, from_roll });
     }
-    env.retain(|v| r.override_env || std::env::var_os(&v.name).is_none());
+    // A name set again (a file over the environment, a later file over an earlier one) is there
+    // once, at its last place.
+    let last: std::collections::HashMap<String, usize> = env.iter().enumerate().map(|(i, v)| (v.name.clone(), i)).collect();
+    let mut at = 0;
+    env.retain(|v| {
+        at += 1;
+        last[&v.name] == at - 1 && (r.override_env || std::env::var_os(&v.name).is_none())
+    });
     // A folder's writer is often narrower than whoever runs the command here: roll's values never
     // steer this machine's programs unless `--allow` says so (an env file's own values are this
     // machine's, and stay).

@@ -134,7 +134,7 @@ it("deletes a cluster only once its name is typed, then goes to the Search page,
   await user.paste("s");
   await user.click(confirm);
   expect(api.remove).toHaveBeenCalledWith("sc_logs");
-  await vi.waitFor(() => expect(navigate).toHaveBeenCalledWith({ href: "/dashboard/search" }));
+  await vi.waitFor(() => expect(navigate).toHaveBeenCalledWith({ href: "/app/search" }));
 });
 
 it("rotates the password after a second click and shows the new one once, never the old", async () => {
@@ -192,7 +192,7 @@ it("restores the cluster to a moment inside its history once its name is typed, 
   const note = (await screen.findByRole("heading", { name: `Restored to ${formatTime(at)}` })).closest("section") as HTMLElement;
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   expect(note).toHaveTextContent(`What was written after that is in logs-undo-7f3a until ${formatTime(undo.expires_at)}.`);
-  expect(within(note).getByRole("link", { name: "logs-undo-7f3a" })).toHaveAttribute("href", "/dashboard/search/sc_undo");
+  expect(within(note).getByRole("link", { name: "logs-undo-7f3a" })).toHaveAttribute("href", "/app/search/sc_undo");
 
   // Undoing puts back the copy's data, behind the name again.
   await user.click(within(note).getByRole("button", { name: "Undo" }));

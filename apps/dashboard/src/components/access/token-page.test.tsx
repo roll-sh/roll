@@ -63,7 +63,7 @@ describe("the token page", () => {
     expect(await screen.findByText(/DELETE \/v1\/projects\/\{id\} · prj_logs/)).toBeTruthy();
     // What an agent with it is offered over MCP.
     expect(await screen.findByText(/offered 2 tools \(1 that change things\)/)).toBeTruthy();
-    expect(screen.getByRole("link", { name: "All of its requests" }).getAttribute("href")).toBe("/dashboard/access/audit?grant=tok_1");
+    expect(screen.getByRole("link", { name: "All of its requests" }).getAttribute("href")).toBe("/app/access/audit?grant=tok_1");
     await userEvent.click(screen.getByRole("button", { name: "Take back" }));
     await waitFor(() => expect(forget).toHaveBeenCalledWith("tok_1", "apr_9"));
     await userEvent.click(screen.getByRole("button", { name: "Revoke" }));

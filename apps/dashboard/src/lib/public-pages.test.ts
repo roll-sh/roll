@@ -2,8 +2,15 @@ import { isNotFound, isRedirect } from "@tanstack/react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { fetchShare } from "./agents-server";
 import { fetchRepo } from "./code-server";
-import { canBeOwner, ownerOr404, repoOr404, repoTab } from "./public-pages";
+import { canBeOwner, homeOrApp, ownerOr404, repoOr404, signedInHint } from "./public-pages";
+import { findRepo } from "./repo-data";
 import { RESERVED_NAMES } from "./reserved-names";
+
+// The server function is the anonymous read; outside a server, call what it runs.
+vi.mock("./code-server", async (actual) => {
+  const m = await actual<typeof import("./code-server")>();
+  return { ...m, lookupRepo: ({ data }: { data: { owner: string; repo: string } }) => m.fetchRepo(data.owner, data.repo) };
+});
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -32,7 +39,7 @@ function thrown(f: () => unknown): unknown {
 describe("canBeOwner", () => {
   it("is false for the app's own names, `_x` and `x.y`", () => {
     expect(canBeOwner("acme")).toBe(true);
-    for (const n of ["dashboard", "Dashboard", "_next", "_roll", "icon.svg", "favicon.ico", "install.sh", "settings"]) expect(canBeOwner(n), n).toBe(false);
+    for (const n of ["app", "App", "dashboard", "Dashboard", "_next", "_roll", "icon.svg", "favicon.ico", "install.sh", "settings"]) expect(canBeOwner(n), n).toBe(false);
     for (const r of RESERVED_NAMES) expect(canBeOwner(r), r).toBe(false);
   });
 });
@@ -62,15 +69,6 @@ describe("repo pages", () => {
     expect(href).toBe("/acme/site/blob/main/my%20dir/a.ts?plain=1");
   });
 
-  it("open a repo tab typed as a path on that tab", () => {
-    const r = thrown(() => repoTab("acme", "web", "changes"));
-    expect(isRedirect(r)).toBe(true);
-    const { statusCode, href } = (r as { options: { statusCode: number; href: string } }).options;
-    expect(statusCode).toBe(307);
-    expect(href).toBe("/dashboard/code/acme/web#changes");
-    expect(isNotFound(thrown(() => repoTab("acme", "web", "nope")))).toBe(true);
-  });
-
   it("fail (the error page) when the control plane is down", async () => {
     vi.stubGlobal(
       "fetch",
@@ -79,6 +77,44 @@ describe("repo pages", () => {
       }),
     );
     await expect(fetchRepo("acme", "web")).rejects.toThrow("fetch failed");
+  });
+});
+
+describe("a private repo", () => {
+  it("is a 404 signed out, and there for someone signed in, read with their session", async () => {
+    const asked: { url: string; credentials?: RequestCredentials }[] = [];
+    const repo = { full_name: "acme/secret", visibility: "private" };
+    // rolld answers a private repo only to someone who may read it: here, whoever sends the session.
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        asked.push({ url, credentials: init?.credentials });
+        return init?.credentials === "include" ? Response.json(repo) : Response.json({ error: "not found" }, { status: 404 });
+      }),
+    );
+
+    // Signed out (and every server render): the anonymous read, a 404.
+    const out = await findRepo("acme", "secret");
+    expect(out).toBeNull();
+    expect(isNotFound(thrown(() => repoOr404(out, "/acme/secret", "")))).toBe(true);
+
+    // Signed in: the browser has the hint, and asks with the session.
+    vi.stubGlobal("document", { cookie: "theme=dark; roll_signed_in=1" });
+    const found = await findRepo("acme", "secret");
+    expect(repoOr404(found, "/acme/secret", "")).toEqual(repo);
+    expect(asked.at(-1)).toMatchObject({ url: expect.stringMatching(/\/v1\/code\/repos\/acme\/secret$/), credentials: "include" });
+  });
+});
+
+describe("home", () => {
+  it("sends someone signed in to the app before anything renders, and shows everyone else the marketing page", () => {
+    expect(() => homeOrApp(signedInHint())).not.toThrow();
+    vi.stubGlobal("document", { cookie: "roll_signed_in=1" });
+    const r = thrown(() => homeOrApp(signedInHint()));
+    expect(isRedirect(r)).toBe(true);
+    const { statusCode, href } = (r as { options: { statusCode: number; href: string } }).options;
+    expect(statusCode).toBe(307);
+    expect(href).toBe("/app");
   });
 });
 

@@ -1537,7 +1537,7 @@ impl Daemon {
     /// A person signs in to `work` as `account`: they start it in their session, approve at the
     /// authorization server, and their browser comes back. Where roll sends it then.
     async fn connect(&self, idp: &FakeIdp, user: &str, account: &str) -> String {
-        let (s, started, _) = self.person(user, Method::POST, "/v1/mcp/upstreams/work/connect", Some(json!({ "return_to": "/dashboard/access?tab=mcp" }))).await;
+        let (s, started, _) = self.person(user, Method::POST, "/v1/mcp/upstreams/work/connect", Some(json!({ "return_to": "/app/access?tab=mcp" }))).await;
         assert_eq!(s, StatusCode::OK, "{started}");
         let (code, state) = idp.lock().unwrap().approve(account, started["authorize_url"].as_str().unwrap());
         self.back(idp, user, &code, &state).await
@@ -1632,14 +1632,14 @@ async fn a_person_signs_in_to_an_upstream_and_its_tools_run_as_them() {
     // the `state` is spent: hers doesn't work after either.
     let (_, started, _) = d.person("usr_alice", Method::POST, "/v1/mcp/upstreams/work/connect", None).await;
     let (code, state) = idp.lock().unwrap().approve("alice", started["authorize_url"].as_str().unwrap());
-    assert_eq!(d.back(&idp, "usr_bob", &code, &state).await, format!("{WEB}/dashboard/access?mcp_connect=mismatch"));
-    assert_eq!(d.back(&idp, "usr_alice", &code, &state).await, format!("{WEB}/dashboard/access?mcp_connect=expired"));
+    assert_eq!(d.back(&idp, "usr_bob", &code, &state).await, format!("{WEB}/app/access?mcp_connect=mismatch"));
+    assert_eq!(d.back(&idp, "usr_alice", &code, &state).await, format!("{WEB}/app/access?mcp_connect=expired"));
     assert!(d.connection("usr_alice").await.is_null() && d.connection("usr_bob").await.is_null());
 
     // From start to end: she lands on the page she named, connected. Her first token lapses in
     // a second, so its first use renews it.
     idp.lock().unwrap().expires_in = 1;
-    assert_eq!(d.connect(&idp, "usr_alice", "alice").await, format!("{WEB}/dashboard/access?tab=mcp&mcp_connect=connected&mcp_upstream=work"));
+    assert_eq!(d.connect(&idp, "usr_alice", "alice").await, format!("{WEB}/app/access?tab=mcp&mcp_connect=connected&mcp_upstream=work"));
     idp.lock().unwrap().expires_in = 3600;
     let hers = d.connection("usr_alice").await;
     assert_eq!((hers["state"].as_str(), hers["issuer"].as_str(), hers["scopes"].as_str()), (Some("connected"), Some(format!("{base}/auth").as_str()), Some("issues")), "{hers}");

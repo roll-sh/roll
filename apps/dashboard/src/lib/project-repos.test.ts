@@ -86,6 +86,6 @@ describe("a repository picked for a project", () => {
     const s = workspaceState();
     expect(s.projects[0]!.resources.map((r) => `${r.kind}:${r.ref}`)).toEqual(["repo:ada/web", "repo:ada/site"]);
     // Its card can draw at once: the view is in the inventory before the next poll.
-    expect(s.inventory.get("repo:ada/web")?.href).toBe("/dashboard/code/ada/web");
+    expect(s.inventory.get("repo:ada/web")?.href).toBe("/ada/web");
   });
 });
