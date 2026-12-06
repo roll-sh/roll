@@ -2062,6 +2062,50 @@ client, (I30 s - I10 s) / (ops30 - ops10) of the server's cgroup): 54,633 -> 54,
 <- 56,440 (n3 first), 55,969 -> 53,588: +0.4%, +1.1%, -4.3%, foreign load 2.2-3.6 cores; b0 alone
 ranges 54.6-56.0 k. Noise: no aggregate runs in a point select.
 
+## Short write transactions: per-statement work in the connection threads (2026-12-06, agent 351)
+
+HANDOFF "Short write transactions: TPC-B's per-statement work in the connection threads" has the
+profile, what changed and what is parked. Plain dist builds:
+- **b29**: `99ff470fc8`.
+- **n60**: the two code commits on it.
+
+TPC-B-like, lane A, scale 32, `-M prepared`, `enable_seqscan=off`, 160,000 warm-up transactions.
+The figures are the connection threads' exact user instructions a transaction.
+
+| | b29 | n60 | % |
+|---|---:|---:|---:|
+| **32 clients, 480,000, seeded (B/N/N/B)** | **290,223 / 282,554** | **275,074 / 274,994** | **-4.0** |
+| 8 clients, 160,000, seeded | 268,372 / 272,661 | 260,236 / 261,369 | -3.6 |
+| BEGIN / END alone, 8 clients | 16,267 / 19,326 | 13,465 / 15,338 | |
+| end state (account, teller, branch, history digests) | equal | equal | |
+| failed transactions | 0 | 0 | |
+
+One run per arm at 32 clients, 160,000 transactions; each row adds one statement to the one
+above it:
+
+| Script | b29 | n60 |
+|---|---:|---:|
+| s0: BEGIN / END | 17,354 | 13,378 |
+| s1: + UPDATE accounts | 85,423 | 80,737 |
+| s2: + SELECT | 111,189 | 107,209 |
+| s3: + UPDATE tellers | 173,732 | 165,883 |
+| s4: + UPDATE branches | 236,008 | 235,305 |
+
+- The exact counts rise as tps falls, from the connection threads polling for the client's next
+  message. One b29 run at 32 clients read 7.7k above the other, and s4's pair is within that.
+- TPC-H SF 0.1, the 22 once: b29 11.5074 and 11.5100, n60 11.5092 and 11.5080, hashes equal.
+- OLTP (one client, 40,000 operations, user instructions an operation over the server's cgroup):
+
+| Case | b29 | n60 |
+|---|---:|---:|
+| point_select | 65,456 / 64,812 | 68,315 / 61,086 |
+| range_scan_100 | 271,604 / 268,799 | 275,954 / 267,638 |
+| secondary_lookup | 226,713 / 226,951 | 225,983 / 226,535 |
+| insert (a quiet server, three runs an arm) | 89,151 / 91,880 / 91,726 | 91,338 / 91,717 / 92,924 |
+| update_indexed (a quiet server, three runs an arm) | 113,712 / 112,849 / 112,364 | 111,510 / 112,063 / 112,101 |
+
+- crash-binary against n60: seeds 1-3 and `--power drop` 1-3, all ok.
+
 ## Bulk writes, round 43: an index's columns found once (2026-12-06, agent 351)
 
 HANDOFF "Bulk writes, round 43" has the size model's split, what changed, and VACUUM's shift.

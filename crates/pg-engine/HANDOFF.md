@@ -10633,6 +10633,135 @@ and confirm on PGO:
 Agent 218's short-transaction stack (ten steps, `wip/a218`) was gated this way and landed: BENCH
 "Profile-guided build", part 2.
 
+## Short write transactions: TPC-B's per-statement work in the connection threads (agent 351)
+
+`cand/a351-22`: two code commits on origin's `e9899d585b` and this section. They were measured on
+`99ff470fc8`: b29 is that commit, and n60 is the same two commits on it. The rebases onto
+`8da1580f3a` and then `e9899d585b` were clean, and the code is the same. BENCH "Short write transactions: per-statement
+work" has the tables.
+
+**Where a transaction's instructions go** (b29, plain dist, lane A, 32 clients, 160,000
+transactions, `perf record --call-graph lbr -c 4000003` of the connection threads; exact count
+279,521 a transaction).
+
+By statement, from scripts that run the transaction's statements one more at a time
+(`~/.cache/a351/runs/tpcbs/s0..s5.sql`, exact counts):
+
+| Statement | Instructions |
+|---|---:|
+| BEGIN / END | 15.4k |
+| UPDATE accounts | 70.5k |
+| SELECT abalance | 27.7k |
+| UPDATE tellers | 59.7k |
+| UPDATE branches | 60.6k |
+| INSERT history | 45.1k |
+
+By layer (271.9k sampled):
+
+| Layer | Instructions | Share |
+|---|---:|---:|
+| Executor | 121.6k | 44.7% |
+| Session and wire | 70.0k | 25.7% |
+| Commit and memtable | 29.7k | 10.9% |
+| Bind | 26.8k | 9.9% |
+| Transaction and locks | 6.9k | |
+| Other | 16.9k | |
+
+What the layers hold:
+- **Executor**:
+  - UpdateNode 83.6k, of which the scan is 42.1k. The point probe is 22.7k, and its first storage
+    read under the snapshot (`TxnState::first_snap`) is 12.3k.
+  - `update_row_rls` 25.2k, of which the size model's `sizing::updated` is 13.5k.
+  - The size model's kill pass 12.1k.
+  - Restarting the prepared plans' trees (`exec::reopen`) 16.2k.
+- **Commit**: `Memtable::insert` 11.8k, `apply_hot` 6.7k, `release_locks` 4.5k.
+- **Session**: no function is over 6.2k.
+  - The portal map 4.5k, plus `close_portal` 2.4k.
+  - Activity reporting 6.1k, plus `message_starts` 2.2k.
+  - `with_search_path` 4.25k, `log_sent` 2.6k.
+
+Nothing plans or binds a prepared statement again per execution.
+
+**Built:**
+1. **The restart keeps what the plan alone decides** (`exec/dml.rs`):
+   - `UpdateNode::restart` keeps `UpdateShape`: the columns assigned, whether the source gives
+     each row once, and whether an assignment is volatile.
+   - `InsertNode::restart` keeps `deferrable_shape`: `model_deferrable` without the BEFORE ROW
+     triggers that fire.
+   - A kept tree goes with its plan, catalog version and settings generation
+     (`Session::kept_tree`), so nothing new decides when the kept parts go.
+   - What can change between executions without a new plan is still asked each time: the
+     triggers that fire (session_replication_role), the replica identity and foreign-table
+     checks, the statement triggers, and the transaction's state.
+2. **Per-message fixed costs** (`session/mod.rs`, `server.rs`, `exec/spill.rs`):
+   - The unnamed portal is a slot beside the map of named portals (`session::Portals`).
+   - `Conn::log_sent`, after every message, returns at once when there is nothing to log.
+
+**Results** (exact connection-thread instructions a transaction; every run's end state the same):
+- **32 clients, 480,000 transactions, seeded** (B/N/N/B): b29 290,223 and 282,554; n60 275,074
+  and 274,994. That is −11.4k on the means (−4.0%).
+- **8 clients, 160,000 transactions, seeded**: b29 268,372 and 272,661; n60 260,236 and 261,369.
+  That is −9.7k (−3.6%).
+- **BEGIN / END alone** (8 clients): b29 16,267 and 19,326; n60 13,465 and 15,338.
+- **End state**: the seeded runs' digests of `pgbench_accounts`, `pgbench_tellers`,
+  `pgbench_branches` and `pgbench_history` are equal on every run of both builds, with no failed
+  transaction.
+- **Why the exact counts move with throughput**: the connection threads spend instructions
+  polling for the client's next message, so a run with lower tps counts more. One b29 run read
+  7.7k above the other.
+- **The coordinator's target (−13 to −20k) was not reached.**
+  - Lever 1 was estimated at −5 to −8k. Most of the restart's 16.2k is work an execution's
+    parameters decide: the LP_DEAD marker started over (`Kills::again`), the index scan counted
+    in pgstat, the key encoded again. The parts kept are about 3k.
+  - Lever 2 delivered about what was estimated for the parts built.
+- **TPC-H SF 0.1**: the 22 once level (b29 11.5074 and 11.5100, n60 11.5092 and 11.5080), hashes
+  equal.
+- **OLTP** (one client, 40,000 operations):
+  - `point_select`, `range_scan_100` and `secondary_lookup` (two runs an arm) are inside each
+    arm's own spread.
+  - `insert` and `update_indexed`, three runs an arm on a quiet server, are level: insert +1.2%
+    on the means, inside b29's own 3% spread; update_indexed −1.0%.
+  - A first run of those two was cut short when my disk gate's cleanup removed the n60 server
+    mid-run, and was dropped.
+- **crash-binary** against n60: seeds 1-3 and `--power drop` seeds 1-3, all ok.
+
+**Parked** (numbers from the b29 profile above, per transaction):
+- **The size model's kill pass, 12.1k.**
+  - What it is: `Kills::done` → `Btree::kill_walk` 10.8k → `kill_needed` 8.7k →
+    `Heap::chain_dead` 7.0k → `Vis::state` 4.5k.
+  - Why it costs: it simulates _bt_killitems / kill_prior_tuple on the hot tellers and branches
+    rows. For every entry it passes it walks the HOT chain and asks each version's visibility,
+    on every statement.
+  - The lever: keep the chain's dead/live answer per (page, line pointer) for the statement's
+    snapshot.
+  - Estimate: −4 to −7k. It must leave ctids, `n_tup_*` and relation sizes byte-identical.
+- **`sizing::updated`, 13.5k**: `untracked_write` 3.7k, `settle_left` 1.7k, `Lps::settle` 1.6k,
+  `put_quiet` 1.5k, `locate_row` 1.2k. No part is above a third of it.
+- **Commit, 29.7k**:
+  - The skiplist insert (8.8k of `Memtable::insert`'s 11.8k) is roll's counterpart of
+    PostgreSQL's heap page writes.
+  - `release_locks` 4.5k (a HashMap with SmallVec keys): perhaps −2k.
+- **Session, rest**:
+  - `extended_activity` 5.4k parses the Bind/Execute body again and looks the statement or portal
+    up by name.
+  - `with_search_path` 4.25k makes an `Arc<CatalogNames>` per statement context. A session-held
+    one keyed by the catalog snapshot would keep an old catalog alive past its statement, so it
+    wasn't built.
+
+Verification:
+- Debug: `kept_plans` (with the two new tests) and `wire`, 12 and 76 passed.
+- The new DDL test's sequence was run on PostgreSQL 18.7 with PREPARE / EXECUTE in two sessions.
+  It gave the same results and errors.
+- `tools/quick-check.sh` with `QC_CHECKED=1` on `c4f21dd1d3` (the code head on `8da1580f3a`): all ok.
+  - It wasn't run again after the rebase onto `e9899d585b`, whose two commits (format 5's VACUUM
+    measure) change none of these files.
+  - 508 tests in 22 binaries, plus `kept_plans`, `big_tables`, `crash_ctids` and `crash_random`.
+  - The same tests again under verify-checked.
+  - regress 51,148 / 51,150 units, 0 newly differing; isolation 1,647 / 1,648; pg_dump 14,609 passed.
+
+**Lines replaced** (for the push guard): none added by a recent commit. The newest replaced line
+is from `f8fd406c72` (2026-11-16).
+
 ## Bulk writes, round 43: the UPDATE's size model by part; an index's columns found once (agent 351)
 
 `cand/a351-21`: one code commit on origin's `99ff470fc8` and this section, measured on `9f367bbbba` (b28) and the commit on it (n52, `b2213e3c10`).
