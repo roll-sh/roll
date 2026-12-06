@@ -968,6 +968,9 @@ pub struct WindowCall {
     /// The FROM subquery whose window this is: its alias and column names (EXPLAIN's
     /// Subquery Scan over it).
     pub subquery: Option<Arc<(String, Vec<String>)>>,
+    /// With `subquery`: the projection right over these windows was that subquery's top node
+    /// when it was bound (its select list, no ORDER BY, LIMIT or DISTINCT of its own above).
+    pub sub_top: bool,
     /// The named window it is computed over (`OVER w`): EXPLAIN shows the window by it.
     pub name: Option<String>,
     /// On a query level's first call: the target list PostgreSQL's planner gives the windows'
