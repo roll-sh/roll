@@ -977,11 +977,12 @@ pub fn mode_entry(e: &str) -> Option<&str> {
 }
 
 /// A key a screenshot run's page is kept under: a path (or `svc:/path`), `@<width>`,
-/// `state:<name>`, `browser:<name>`, `mode:<name>`, `story:<id>` or `story:<id>@<browser>`.
+/// `state:<name>`, `flow:<name>.<n>`, `browser:<name>`, `mode:<name>`, `story:<id>` or `story:<id>@<browser>`.
 pub fn page_key_ok(p: &str) -> bool {
     page_entry(p).is_some()
         || width_entry(p).is_some()
         || state_entry(p).is_some()
+        || crate::flows::flow_entry(p).is_some()
         || mode_entry(p).is_some()
         || p.strip_prefix("browser:").is_some_and(|b| BROWSERS.contains(&b))
         || p.strip_prefix("story:").is_some_and(|s| match s.split_once('@') {

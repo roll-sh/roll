@@ -1314,6 +1314,16 @@ impl Engine {
         // their own), each a page of its own.
         let own_keys: Vec<String> = states.iter().map(|s| format!("state:{}", s.name)).chain(browsers.iter().map(|b| format!("browser:{b}"))).collect();
         first_paths.extend(own_keys.iter().filter(|k| k.starts_with("state:")).cloned());
+        // The project's flows, after its states: each checkpoint a page of its own (none on a
+        // fork's preview at a head nobody approved).
+        let flows = self.flows_for_run(r).unwrap_or_else(|e| {
+            warn!(preview = %r.id, error = %e, "previews: reading the project's flows");
+            Vec::new()
+        });
+        let flow_keys: Vec<String> = flows.iter().flat_map(|f| f.pages()).collect();
+        first_paths.extend(flow_keys.iter().cloned());
+        let own_keys: Vec<String> = own_keys.into_iter().chain(flow_keys).collect();
+        let ran_flows = flows.clone();
         // The open notes' elements not cropped yet, on the first service's pages (a note's link
         // is the preview's first URL and its path): what each note is about, as a picture.
         let crops = self.crops_wanted(r).await;
@@ -1336,7 +1346,7 @@ impl Engine {
         let asked_first = if storybook.is_some() && r.change_id.is_none() { self.stories_wanted(r) } else { Vec::new() };
         let stories_first = if stories.is_some() { asked_first.clone() } else { Vec::new() };
         let story_runs = self.story_runs(r);
-        let opts = crate::ports::ShotOptions { pages: first_paths, hide: hide.clone(), openapi, endpoints, states, browsers, crops, stories, modes, login, changed, stories_first, story_runs };
+        let opts = crate::ports::ShotOptions { pages: first_paths, hide: hide.clone(), openapi, endpoints, states, flows, browsers, crops, stories, modes, login, changed, stories_first, story_runs };
         let started = std::time::Instant::now();
         // The page's words are its code's: what it was given is masked before they're kept (and
         // reach the pull request's comment); a run whose masks can't be read fails as a run.
@@ -1393,6 +1403,16 @@ impl Engine {
                     let seen = opts_crops.iter().find(|c| c.note == *note).and_then(|c| crate::notes::Seen { width: c.width, height: c.height, steps: c.steps.clone(), browser: c.browser.clone() }.label());
                     if let Err(e) = self.store.set_note_crop(&r.id, note, png, seen.as_deref()) {
                         warn!(preview = %r.id, error = %e, "previews: keeping a note's crop");
+                    }
+                }
+                // Each flow's run: what each of its checkpoints said.
+                let _ = self.store.set_runtime_fact(&r.id, super::flows::FLOWS_RAN, Some(&ran_flows));
+                let at = self.store.now_ms().unwrap_or_default();
+                for f in &ran_flows {
+                    let checkpoints = f.pages().into_iter().map(|page| crate::flows::CheckpointRun { step: pages.iter().find(|p| p.path == page).and_then(|p| p.report.step.clone()), page }).collect();
+                    let run = crate::flows::LastRun { preview: r.id.clone(), head: r.build().to_string(), at, checkpoints };
+                    if let Err(e) = self.store.set_flow_run(&r.project_id, &f.name, &run) {
+                        warn!(preview = %r.id, error = %e, "previews: a flow's run");
                     }
                 }
                 let (store, id, head) = (self.store.clone(), r.id.clone(), r.build().to_string());
