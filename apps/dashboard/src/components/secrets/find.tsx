@@ -26,6 +26,7 @@ export function FindKey() {
 function Finder({ onPick }: { onPick: () => void }) {
   const [q, setQ] = useState("");
   const [rows, setRows] = useState<Place[] | null>(null);
+  const [truncated, setTruncated] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const key = q.trim();
 
@@ -34,7 +35,7 @@ function Finder({ onPick }: { onPick: () => void }) {
     let live = true;
     const t = setTimeout(() => {
       findSecret(key)
-        .then((r) => live && (setRows(r), setError(null)))
+        .then((r) => live && (setRows(r.places), setTruncated(r.truncated), setError(null)))
         .catch((e) => live && setError(errorText(e)));
     }, 250);
     return () => {
@@ -73,7 +74,7 @@ function Finder({ onPick }: { onPick: () => void }) {
             </Link>
           ))
         )}
-        {rows && rows.length >= 500 && <p className="px-2 py-2 text-[11.5px] text-subtle">The first 500. Narrow the key to see the rest.</p>}
+        {rows && truncated && <p className="px-2 py-2 text-[11.5px] text-subtle">There are more. Narrow the key to see the rest.</p>}
       </div>
       {rows && rows.length > 0 && !key.endsWith("*") && <Everywhere places={rows} />}
     </>

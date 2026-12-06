@@ -786,11 +786,23 @@ pub struct Adopted {
     pub started_at: Option<i64>,
 }
 
+/// What a build made.
+#[derive(Clone, Debug, Default)]
+pub struct Built {
+    /// The image reference instances run.
+    pub image: String,
+    /// The images it was built on, each as its Dockerfile named it (`node:22-slim`) and the
+    /// digest the builder resolved it to (`sha256:…`, what the tag's registry served then), read
+    /// from the builder's own record of the build, never from what its steps print. Empty where
+    /// the builder can't say.
+    pub resolved: Vec<(String, String)>,
+}
+
 #[async_trait]
 pub trait Builder: Send + Sync {
     fn name(&self) -> &'static str;
-    /// Build the image, its output going to `log`: the image reference instances run.
-    async fn build(&self, job: &BuildJob, log: &LogSink, cancel: tokio_util::sync::CancellationToken) -> anyhow::Result<String>;
+    /// Build the image, its output going to `log`.
+    async fn build(&self, job: &BuildJob, log: &LogSink, cancel: tokio_util::sync::CancellationToken) -> anyhow::Result<Built>;
     /// Remove an image no deployment needs any more.
     async fn remove_image(&self, image: &str);
     /// A service deleted for good: whatever its builds keep of their own (a registry repository

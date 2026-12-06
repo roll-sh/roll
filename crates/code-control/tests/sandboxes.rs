@@ -1580,7 +1580,8 @@ async fn machines_prices_are_their_list_prices() {
 
 /// `ROLL_MACHINES_API_KEY` makes the machines backend the default (ahead of agent37), with its
 /// sizes and no money of its own (no markup, rates or size costs: roll billing's prices); no
-/// region (there are none); its image must be pinned by digest; a `vm` size runs only there.
+/// region (there are none); its image must be pinned by digest; a `vm` size runs only there, and
+/// there a size's disk is at most 16 GB per GB of its memory.
 #[test]
 fn machines_config_from_the_environment() {
     let env = |pairs: Vec<(&'static str, String)>| move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone());
@@ -1617,8 +1618,13 @@ fn machines_config_from_the_environment() {
     assert!(SandboxConfig::from_lookup(env(vec![("ROLL_AGENT37_API_KEY", KEY.into()), sizes.clone()])).is_err());
     let mut on_machines = both;
     on_machines.push(sizes);
-    let c = SandboxConfig::from_lookup(env(on_machines)).unwrap();
+    let c = SandboxConfig::from_lookup(env(on_machines.clone())).unwrap();
     assert_eq!(c.sizes().iter().map(|s| s.tier).collect::<Vec<_>>(), [Tier::Shared, Tier::Vm]);
+    // There a disk is at most 16 GB per GB of memory: a 2/4 takes 64 GB.
+    on_machines.retain(|(k, _)| *k != "ROLL_SANDBOX_SIZES");
+    on_machines.push(("ROLL_SANDBOX_SIZES", "small=2:4:64, big=2:4:65".to_string()));
+    let err = SandboxConfig::from_lookup(env(on_machines)).unwrap_err().to_string();
+    assert!(err.contains("big") && err.contains("64 GB"), "{err}");
     // Other backends keep today's sizes and markup.
     let c = SandboxConfig::from_lookup(env(vec![("ROLL_SANDBOX_BACKEND", "docker".into())])).unwrap();
     assert_eq!((c.markup().0, c.sizes()), (20, default_sizes()));

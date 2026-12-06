@@ -1477,6 +1477,8 @@ first time its daemon connects: a sandbox that never reaches roll is never bille
       `standard` (2 vCPU, 4 GB, 8 GB disk), `large` (4, 8, 16) and `xlarge` (4, 16, 32), shared, and
       `vm` (2, 4, 8) and `vm-large` (4, 8, 16). `ROLL_SANDBOX_SIZES` names a tier after the numbers
       (`box=2:4:8@vm`; none is `shared`), and a `vm` size with any other backend is a config error.
+      So is a size whose disk is past what machines allow its memory (16 GB per GB, at most 256 GB:
+      docs/billing.md, "Plans"); the plan's largest disk can hold it lower (`max_disk_gb`).
   - **agent37** (the hosted product before roll's machines): agent37 instances (gVisor) on their Sandbox API, created from a
     workspace template made from our image (`ROLL_AGENT37_TEMPLATE`), `auto_sleep` off, the env in
     the instance's write-only `env`, `metadata.roll_sandbox` = roll's id. The key

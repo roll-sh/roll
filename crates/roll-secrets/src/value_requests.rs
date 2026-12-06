@@ -332,15 +332,15 @@ impl Secrets {
         caller.need(Action::Read, &Scope::project(project))?;
         self.project(project)?;
         let now = self.db.now_ms()?;
+        // Who asked, and where, never change: decided before the write, which only touches the
+        // database. Its asker is the person, however they asked (`Secrets::yours`).
+        let found = self.db.read(|c| c.query_row(&format!("SELECT {COLUMNS} FROM value_requests r LEFT JOIN environments e ON e.id = r.env_id WHERE r.id = ? AND r.project_id = ?"), [id, project], |r| row(r, now)).optional())?;
+        let r = found.ok_or_else(|| Error::NotFound(format!("no secret request {id}")))?;
+        let admin = if r.environment.is_empty() { caller.allows(Action::Admin, &Scope::project(project)) } else { caller.allows(Action::Admin, &Scope::at(project, &r.environment, &r.path)) };
+        if !admin && !self.yours(&r.created_by, caller)? {
+            return Err(Error::Forbidden("only whoever asked (from any of their sessions and tokens), or an admin, cancels a secret request".into()));
+        }
         self.db.write(|c| {
-            let found = c
-                .query_row(&format!("SELECT {COLUMNS} FROM value_requests r LEFT JOIN environments e ON e.id = r.env_id WHERE r.id = ? AND r.project_id = ?"), [id, project], |r| row(r, now))
-                .optional()?;
-            let r = found.ok_or_else(|| Error::NotFound(format!("no secret request {id}")))?;
-            let admin = if r.environment.is_empty() { caller.allows(Action::Admin, &Scope::project(project)) } else { caller.allows(Action::Admin, &Scope::at(project, &r.environment, &r.path)) };
-            if r.created_by != caller.did() && !admin {
-                return Err(Error::Forbidden("only whoever asked, or an admin, cancels a secret request".into()));
-            }
             if c.execute("UPDATE value_requests SET seal_key = NULL, answers_left = 0, cancelled_at = ? WHERE id = ? AND seal_key IS NOT NULL", params![now, id])? == 1 {
                 let env = (!r.environment.is_empty()).then_some(r.environment.as_str());
                 let event = crate::events::Event::new(crate::events::Kind::RequestDecided, serde_json::json!({ "request": id, "type": "value", "state": "cancelled" }));

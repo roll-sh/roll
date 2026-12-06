@@ -2,7 +2,8 @@
 
 use crate::{Commands, DEFAULT_PORT};
 
-/// A Dockerfile being written, BuildKit syntax first.
+/// A Dockerfile being written. It names no frontend (`# syntax=`): BuildKit's own reads it, so a
+/// build fetches no frontend image (a resolve on every build, a pull on a new builder).
 pub(crate) struct Df {
     text: String,
     /// How the build stage gets the source: the context, or a stage that built assets in it.
@@ -21,7 +22,7 @@ fn mountable(path: &str) -> bool {
 impl Df {
     pub(crate) fn new(c: &Commands) -> Self {
         Df {
-            text: String::from("# syntax=docker/dockerfile:1\n"),
+            text: String::new(),
             copy_source: "COPY . .",
             env: c.env.to_vec(),
             files: c.files.to_vec(),
