@@ -8520,7 +8520,8 @@ days, and each project's rows are a hash chain roll signs hourly ("Tamper eviden
   up one task for at most its timeout. Each pass takes the due sinks longest-waiting first, and
   drains a sink that's behind batch after batch for up to 5 s (the pass for up to 20 s), renewing
   its claim at each batch. A failed batch is sent again after 1, 2, 4… minutes, at most an hour
-  apart; the sink's `status` is `error` with its `error` (the host and what failed, never the URL),
+  apart, and no sooner than an endpoint that answered 429 or 503 with `Retry-After` (seconds or a
+  date) asked, up to that hour: a peer's header never sets a longer wait; the sink's `status` is `error` with its `error` (the host and what failed, never the URL),
   `failing_since` and `retry_at`, and health says `sink_failing` once it has failed for 30 minutes.
 - **A test event**: `POST …/audit/sinks/{id}/test` (`roll secrets sinks test ID`, the dashboard's
   send button) sends one event (`action` `sink.test`, `"test": true` beside `events`, no audit row in
@@ -8608,7 +8609,9 @@ removes one of theirs (an admin, any). Creating and removing one is in the audit
 
 Delivery follows the feed as any follower does. A subscription keeps a cursor, starting at the
 head when it's made. One worker on each node (`Secrets::sweep_notifications`, every 5 s) takes up
-to 200 subscriptions with new events, the longest waiting first (`due_at`: when each was last taken,
+to 200 subscriptions with new events (the project's newest row with an event, `audit_heads.event_seq`,
+past the cursor: reads move the audit head but carry no event, so they make none due; one behind only
+by rows without an event is taken at most every 15 minutes), the longest waiting first (`due_at`: when each was last taken,
 or its retry), and claims each in a write (a hold, compare-and-swap on its cursor). A pass sends at
 most 200 messages, and one subscription at most 20 events or 10 seconds of sending; the rest go on
 the next pass, so no subscription holds a pass or starves the others. It reads the events after the
@@ -9389,6 +9392,22 @@ once after each change and then reused (`Secrets::digest_of`, read.rs):
   `readers_share_a_folders_first_digest_only_with_the_same_permissions` (`tests/api.rs`) has
   readers with different permissions compute in either order after a change: each gets its own
   digest.
+
+**Home's Health.** `GET /v1/secrets/findings` (Home, `roll secrets health --all`) asks the Health
+of every project the caller may read: an operator's is every project on the server. Each node keeps
+a project's Health as worked out with every right (`health::HealthCache`), never one caller's
+answer. Each finding carries what a caller needs to be told of it (read on its folder, its
+environment or the whole project, admin, reveal for a weak value or a public key's kind, whether
+they see decoys), and each request keeps what its caller may see, then names owners and dismissals
+and sorts. Where a view decided (a required key an import or the base supplies, a sensitive key a
+sync's target holds), a caller whose view isn't the operator's (a rule on some environments,
+folders or keys, an untrusted consumer) gets it worked out again from their own view. A kept Health
+is reused while the project's change number and audit head stand still (every write moves the
+first; reads of values, leaks, dismissals, a decoy's use and settings each write an audit row), and
+for at most a minute, for what writes no row of the project (the clock, members, other products'
+rights, roll's policy). A node keeps at most 200,000 findings across projects; past that the least
+recently used go. `missing` takes each folder's view once, however many required keys it has.
+RSHS_MEASURED
 
 `… --example bench -- stampede 100,1000` has that many identities hold one folder's digest (9,900
 keys), then changes one key and times every identity's conditional read (a miss: the first

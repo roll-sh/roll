@@ -48,6 +48,8 @@ x509-parser = { workspace = true, features = ["verify"] }
 x509-cert.workspace = true
 x509-ocsp.workspace = true
 der.workspace = true
+# Audit sinks' Retry-After dates (sinks.rs).
+httpdate.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
