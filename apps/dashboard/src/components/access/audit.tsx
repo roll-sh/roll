@@ -110,7 +110,7 @@ export function Audit({ grant, product, resource }: { grant?: string; product?: 
               </option>
             ))}
           </select>
-          <select value={filter.decision ?? ""} onChange={set("decision")} className={input}>
+          <select value={filter.decision ?? ""} onChange={set("decision")} className={input} aria-label="Decision">
             <option value="">Any decision</option>
             <option value="allow">Allowed</option>
             <option value="ask">Asked</option>
@@ -118,7 +118,7 @@ export function Audit({ grant, product, resource }: { grant?: string; product?: 
             <option value="ask (unusual)">Asked as unusual</option>
             <option value="deny">Denied</option>
           </select>
-          <select value={filter.source ?? ""} onChange={set("source")} className={input}>
+          <select value={filter.source ?? ""} onChange={set("source")} className={input} aria-label="Which calls">
             <option value="">Everything</option>
             <option value="mcp">MCP tool calls</option>
             <option value="api">API requests</option>
