@@ -3426,6 +3426,120 @@ within 0.2%.
 | `ScanNode::fetch_dense_ref` | 8.8% |
 | libc `__memmove_evex_unaligned_erms` (from the executor, a little from `fill_batch_rows`) | ~3% |
 
+## A window's Sort holds PostgreSQL's tuple, stacked casts dropped: the plain dist pair (2026-12-06, agent 361)
+
+HANDOFF "Where the LIMIT statements' time goes, stacked no-op casts dropped at planning, a window's Sort holds
+PostgreSQL's tuple" has what changed. Plain dist builds (`tools/dist.sh`): **n13** = cand/a361-12's code
+(`97498cb219`), **n14** = cand/a361-13's code on it (`117b606cbf`, the commit before its rebase onto origin
+`1303d649ef`); **b12** = origin before cand/a361-12 (`9448fc735c`). PostgreSQL 18.6 is `a361-pg` with the same tables and statistics.
+
+### User instructions a statement (M; `pinstr.sh`: `perf stat -e instructions:u` of the server over 10 or 40 runs after a warm-up pass)
+
+| statement | n13 | n14 | change | PostgreSQL 18.6 |
+|---|---|---|---|---|
+| `SELECT count(*) FROM a361v_c a JOIN a361v_c b ON a.t::varchar(10) = b.v8::varchar(10)` (5,000 rows) | 79.82 | 36.77 | -53.9% | 14.12 |
+| `SELECT sum(r) FROM (SELECT id, row_number() OVER (PARTITION BY a % 1000 ORDER BY c) AS r FROM a361w) t` (30,000 rows) | 258.18 | 255.85 | -0.9% | 122.49 |
+| the same at work_mem 64 kB (the window's sort spills) | 373.83 | 369.54 | -1.1% | 157.31 |
+| `SELECT n.g, sum(n.f) FROM a360_n n JOIN a360_m m ON m.g = n.g WHERE m.region < 3 GROUP BY n.g LIMIT 3` | 6.98 | 6.97 | | 2.10 |
+| `... GROUP BY m.g LIMIT 3` | 7.25 | 7.23 | | 2.11 |
+| `... GROUP BY m.g LIMIT 3` without the filter | 8.40 | 8.49 | | 2.30 |
+| the first, read to its end | 85.10 | 84.51 | | 27.99 |
+| `SELECT d, a, count(*) FROM a361_b GROUP BY d, a LIMIT 5`, work_mem 64 kB | 1.00 | 1.02 | | 0.56 |
+
+The cast join is a hash join now (PostgreSQL's plan: the column's statistics are seen through the one cast
+left); it sorted both sides for a merge join of an estimated 125,000 rows. The window statements run the same
+plan as before: the Sort's tuple is counted another way (`ExtSort::layout`), not held another way.
+
+Planning (M an EXPLAIN, n13 / n14): four 1.74 / 1.76, chain9 7.76 / 7.77, chain12 22.55 / 22.58, star10 737.81 /
+737.37, star8 76.39 / 76.41, snow7 3.85 / 3.86, geqo12 151.27 / 151.30.
+
+### An EXPLAIN statement of TPC-H's queries (M user instructions an `EXPLAIN (COSTS OFF)`; `explchk2.sh`: steady state, three readings each within 0.01)
+
+| EXPLAIN of | b12 | n13 | n14 |
+|---|---|---|---|
+| q10 | 14.21 | 24.44 | 14.21 |
+| q03 | 7.28 | 12.03 | 7.28 |
+| q13 | 4.85 | 8.59 | 4.84 |
+| q18 | 10.25 | 13.92 | 10.25 |
+| q11 | 5.48 | 8.31 | 5.48 |
+| q05 | 22.62 | 22.60 | 22.62 |
+| q09 | 34.34 | 34.35 | 34.39 |
+| q20 | 12.11 | 12.11 | 12.11 |
+
+The EXPLAIN build at bind that cand/a361-12 added is not made for an EXPLAIN statement: n14 is at b12's
+figures. A plain run still makes it (the 22 below: q10, q03, q13 and q11 are as on n13).
+
+### The profile of the LIMIT statement (n13; `perf record -e instructions:upp -c 4000003`, LBR call graphs, 3,000 runs, 5,203 samples)
+
+`SELECT n.g, sum(n.f) FROM a360_n n JOIN a360_m m ON m.g = n.g WHERE m.region < 3 GROUP BY n.g LIMIT 3`, 6.98 M
+a statement. Inclusive shares:
+
+| frame | share |
+|---|---|
+| `Session::run_query` | 91.4% |
+| `LimitNode::next` (the run) | 74.5% |
+| `NestLoopNode::step` | 69.4% |
+| `ScanNode::next` (the inner index scan) | 64.7% |
+| `ScanNode::next_indexed` | 33.3% |
+| `scan::fetch_rows` / `TxnState::get_sorted_snap` (the rows read by key) | 26.5% / 25.8% |
+| `scan::heap_order` | 12.8% |
+| `ScanNode::emit` | 12.2% |
+| `Session::bound_as` (binding) | 19.2% |
+| `explain::parallel::shown_plan` (the EXPLAIN build at bind) | 10.6% |
+| `Analyzed::planned` (planning; the join search 5.7%) | 6.2% |
+| `pghash::note_limit_grouping` (two EXPLAIN builds as the LIMIT opens) | 5.0% |
+
+The three EXPLAIN builds are 15.6% (1.1 M). The inner index scan is 4.5 M for the 827 rows it fetches (every
+row of four keys; PostgreSQL reads 621): about 5,400 instructions a row, where PostgreSQL's whole statement is
+3,400 a row read.
+
+### TPC-H SF1, the 22 (lane C, two passes each, n13 / n14 / n14 / n13; hashes equal in every pass)
+
+EXPLAIN of the 22 with costs shown, n13 against n14 on one copy of the data: all 582 lines the same.
+
+| | n13 -> n14, G user instructions | passes |
+|---|---|---|
+| q01 | 6.0599 -> 6.0599 (-0.00%) | 2 / 2 |
+| q02 | 1.5396 -> 1.5399 (+0.02%) | 2 / 2 |
+| q03 | 3.2508 -> 3.2509 (+0.00%) | 2 / 2 |
+| q04 | 0.9265 -> 0.9265 (+0.01%) | 2 / 2 |
+| q05 | 1.7944 -> 1.7942 (-0.01%) | 2 / 2 |
+| q06 | 2.7184 -> 2.7182 (-0.00%) | 2 / 2 |
+| q07 | 2.2217 -> 2.2219 (+0.01%) | 2 / 2 |
+| q08 | 1.0145 -> 1.0148 (+0.03%) | 2 / 2 |
+| q09 | 6.9091 -> 6.9092 (+0.00%) | 2 / 2 |
+| q10 | 4.2638 -> 4.2567 (-0.17%) | 2 / 2 |
+| q11 | 0.4837 -> 0.4828 (-0.18%) | 2 / 2 |
+| q12 | 5.7071 -> 5.7065 (-0.01%) | 2 / 2 |
+| q13 | 3.5485 -> 3.5369 (-0.33%) | 2 / 2 |
+| q14 | 0.9678 -> 0.9682 (+0.04%) | 2 / 2 |
+| q15 | 1.0660 -> 1.0660 (+0.00%) | 2 / 2 |
+| q16 | 1.9586 -> 1.9586 (-0.00%) | 2 / 2 |
+| q17 | 1.3210 -> 1.3210 (+0.00%) | 2 / 2 |
+| q18 | 13.8861 -> 13.8862 (+0.00%) | 2 / 2 |
+| q19 | 0.3632 -> 0.3629 (-0.09%) | 2 / 2 |
+| q20 | 0.5436 -> 0.5439 (+0.06%) | 2 / 2 |
+| q21 | 4.7016 -> 4.6999 (-0.04%) | 2 / 2 |
+| q22 | 0.4459 -> 0.4460 (+0.02%) | 2 / 2 |
+| sum | 65.692 -> 65.671 (-0.03%) | |
+
+Foreign cores on the servers' CPUs per pass: n13 1.98, n14 2.06, n14 1.11, n13 1.53 (over the 1.0 limit: the
+instructions only). Peak anon + shmem (MB): n13 1616.8, n14 1619.7, n14 1621.4, n13 1623.5. No query has a
+window or a stacked cast: the changes are not on their paths. q13's passes vary more than the others' in this
+pair (n13 3.538 and 3.559, n14 3.552 and 3.521 G; n13 read 3.523 twice in the pair before): its -0.33% is that.
+
+### Point select (`oltp.sh` S8: pgbench -S, scale 32, 8 clients, prepared; lane A; user instructions a read)
+
+| pair | first arm | second arm |
+|---|---|---|
+| 1 | n13: 36,532 (55,926 tps, 1.92 foreign) | n14: 37,329 (58,573 tps, 1.52 foreign) |
+| 2 | n14: 39,970 (48,098 tps, 1.65 foreign) | n13: 39,941 (20,496 tps, 2.92 foreign) |
+| 3 | n13: 37,814 (29,535 tps, 2.58 foreign) | n14: 38,605 (54,891 tps, 1.58 foreign) |
+| 4 | n14: 34,418 (53,059 tps, 2.00 foreign) | n13: 37,744 (46,067 tps, 1.98 foreign) |
+
+No cell is under the 1.0 foreign core limit, so none counts for throughput; by instructions the arms are level
+(the means 38,008 and 37,581, -1.1%; one arm's cells are 9% apart).
+
 ## A plain run executes the join tree EXPLAIN shows: the plain dist pair (2026-12-06, agent 361)
 
 HANDOFF "A plain run executes the join tree EXPLAIN shows; a DISTINCT over a join reads the group's sorted tree"
@@ -3511,21 +3625,22 @@ The other sixteen are within 0.03%. The sum is 0.32% lower (q18).
 What q10, q13, q03 and q11 pay is planning: each plans a grouping over a join whose plan carries a sorted tree
 beside the cheapest one, and such a statement's plan is built for EXPLAIN once more as it is bound, to find
 which tree is shown (`ordered_plan`). An EXPLAIN statement of them pays the same build and shows it alone
-(`~/.cache/a361/explchk.sh`: user instructions an `EXPLAIN (COSTS OFF)` over 10 in one session, M):
+(`~/.cache/a361/explchk2.sh`: user instructions an `EXPLAIN (COSTS OFF)` over 10 in one session, in steady
+state, three readings each within 0.01; M):
 
 | EXPLAIN of | b12 | n13 | change |
 |---|---|---|---|
-| q03 | 62.31 | 96.98 | +34.67 |
-| q10 | 14.19 | 24.38 | +10.19 |
+| q10 | 14.21 | 24.44 | +10.23 |
+| q03 | 7.28 | 12.03 | +4.75 |
 | q13 | 4.85 | 8.59 | +3.74 |
-| q18 | 10.25 | 13.91 | +3.66 |
+| q18 | 10.25 | 13.92 | +3.67 |
 | q11 | 5.48 | 8.31 | +2.83 |
-| q05, q09, q20 (no sorted tree kept) | 22.59, 34.29, 12.11 | 22.58, 34.32, 12.13 | |
+| q05, q09, q20 (no sorted tree kept) | 22.62, 34.34, 12.11 | 22.60, 34.35, 12.11 | |
 
-q03's EXPLAIN is the dearest (+56%; its plan is a parallel one, built with its serial twin); its plain run
-is 5.0 M dearer, not 34.7 M: why the two differ was not looked into. q20's +0.6 M is not this (its EXPLAIN
-is level) and was not looked into either. Keeping the build made at bind for the
-estimates that follow (HANDOFF "Left") removes the cost.
+Each is what its plain run pays (q03 +5.0 M, q10 +10.9 M, q13 +5.7 M, q11 +3.2 M). (Measured again with
+cand/a361-13: this table first had q03 at 62.31 -> 96.98, the first statement of its session, which paid for
+more than its planning.) q20's +0.6 M is not this (its EXPLAIN is level) and was not looked into. Keeping the
+build made at bind for the estimates that follow (HANDOFF "Left") removes the cost.
 
 ### Point select (`oltp.sh` S8: pgbench -S, scale 32, 8 clients, prepared; lane A; user instructions a read)
 

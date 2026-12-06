@@ -25882,6 +25882,159 @@ expectation's relpartbound) and the three sqlbody goldens above; fixed as descri
 - New suites: Knex 3.3.0 (523, identical) and TypeORM 1.1.2 (3,078: 12 differ, all pgvector
   tests that fail on the reference image, which lacks the extension) are in `compat.sh`'s list.
 
+## Where the LIMIT statements' time goes, stacked no-op casts dropped at planning, a window's Sort holds PostgreSQL's tuple (agent 361)
+
+After "A plain run executes the join tree EXPLAIN shows": the profile the coordinator asked for of the
+`GROUP BY ... LIMIT 3` statements (7.0 M user instructions for PostgreSQL's 2.1 M), then its items 3 (no-op
+casts) and 4 (the window subquery's EXPLAIN, agent 362's `~/.cache/a362/runs/window-explain-diff.txt`).
+cand/a361-13, on cand/a361-12.
+
+**The profile** (`perf record -e instructions:upp -c 4000003`, LBR call graphs, of the server over 3,000 runs
+of `SELECT n.g, sum(n.f) FROM a360_n n JOIN a360_m m ON m.g = n.g WHERE m.region < 3 GROUP BY n.g LIMIT 3` on
+the plain dist build of cand/a361-12; inclusive shares of the statement):
+
+| part | share |
+|---|---|
+| the run (`LimitNode::next`) | 74.5% |
+| of it, the nested loop's inner index scan (`ScanNode::next`) | 64.7% |
+| of that, the rows read by key (`TxnState::get_sorted_snap`, under `scan::fetch_rows`) | 25.8% |
+| the entries of one key put in heap order (`scan::heap_order`) | 12.8% |
+| rows decoded and given out (`ScanNode::emit`) | 12.2% |
+| binding (`Session::bound_as`) | 19.2% |
+| of it, the EXPLAIN build that finds the tree shown (`explain::parallel::shown_plan`) | 10.6% |
+| planning itself (`Analyzed::planned`, the join search 5.7%) | 6.2% |
+| the grouping's form under the LIMIT (`pghash::note_limit_grouping`: two EXPLAIN builds) | 5.0% |
+
+The three EXPLAIN builds, the first suspect, are 15.6% of the statement (1.1 M of 7.0 M): without any of them
+it would be 5.9 M. The rest is the inner index scan: 827 rows fetched a statement (every row of each of four
+keys; PostgreSQL stops inside the fourth, 621), about 5,400 instructions a row for PostgreSQL's 3,400 for its
+whole statement a row. That is the scan and the store (agents 352 and 360), not the planner: left there.
+
+**An EXPLAIN statement builds nothing at bind** (`Binder::as_planned`, `Session::bound_with`). The build at bind
+is for the plan a run takes; EXPLAIN shows the same tree from the plan as the planner left it, and EXPLAIN
+ANALYZE swaps in the trees it shows itself (`analyzed_plan`). An EXPLAIN of a statement of its own (not EXPLAIN
+EXECUTE, whose plan is the prepared statement's) binds without it. User instructions an
+`EXPLAIN (COSTS OFF)` of TPC-H's queries in steady state (M; origin before cand/a361-12 / cand/a361-12 / this):
+q10 14.21 / 24.44 / 14.21, q03 7.28 / 12.03 / 7.28, q13 4.85 / 8.59 / 4.84, q18 10.25 / 13.92 / 10.25, q11 5.48
+/ 8.31 / 5.48. (The section below had q03 at 62.31 -> 96.98: a first-statement reading, corrected there and in
+BENCH.)
+
+**Stacked casts that leave the value as it is** (`binder/mod.rs` `fold_cast`; eval_const_expressions). A cast
+PostgreSQL's support function removes (`v8::varchar(10)` of a varchar(8): varchar_support) is a RelabelType,
+and stacked RelabelTypes become the top one, or nothing when that gives the value its own type back
+(applyRelabelType). roll kept every cast of the stack as written: `v8::varchar(10) = 'abc'` was `((v8)::character
+varying(10))::text = 'abc'::text` for PostgreSQL's `(v8)::text = 'abc'::text`, and the statistics lookup did not
+see the column through two casts (a join on two such casts was estimated at 125,000 rows for 5,000: a merge
+join for PostgreSQL's hash join). Now:
+
+- a cast over a cast that both leave the value as it is (`costs::binary_coercible`: pg_cast's binary-coercible
+  pairs and the length coercions known to fit) is one cast from the inner type, or the inner expression when
+  the types are equal: `v8::varchar(10)::text` is `(v8)::text`, `t::varchar::text` is `t`, `id::oid::int4` is
+  `id`, `n2::numeric(14,4)::numeric` is `(n2)::numeric`;
+- a length coercion over a relabeled string runs over the inner value (the parser's hideInputCoercion:
+  `v8::text::varchar(10)` is `(v8)::character varying(10)`), from a type of unknown length, so it is charged
+  and its value isn't the column's;
+- not in a tree kept for display (a view's definition, a default: `Binder::deparse`), and not from `name`
+  (its casts to the string types are functions).
+
+33 EXPLAINs of stacked casts (`~/.cache/a361/c4.sql`: over varchar, text, numeric, timestamp, oid and the reg
+types; in outputs, filters, join, group and DISTINCT keys): 27 differed from PostgreSQL 18.6, none does. The
+cast probes of "A cast's length coercion" (`vc.sql`): 2 of 25 plans differed (the item left there), none does.
+The join `count(*) FROM c a JOIN c b ON a.t::varchar(10) = b.v8::varchar(10)` over 5,000 rows: 79.82 -> 36.77 M
+user instructions a statement (PostgreSQL 14.12): a hash join where it sorted both sides.
+
+**The Sort below a WindowAgg holds PostgreSQL's tuple** (found by agent 362; a results difference, not only a
+figure). The executor's Sort under a window held the scan's row as the scan gives it; PostgreSQL's holds the
+windows' input target (make_window_input_target): the level's target entries that are window keys, whole and
+in the target list's order (resjunk ones: a window's ORDER BY keys before its PARTITION BY ones), then the
+columns the other entries read. tuplesort counts its memory by that tuple, so once the sort spills its runs
+are cut by it, and rows of equal keys come out in the merge's order: with work_mem at 64 kB, `row_number() OVER
+(PARTITION BY a % 5 ORDER BY c::int % 100)` numbered rows of equal keys otherwise (a sum over them 269913741
+for PostgreSQL's 269914017), and the Sort's `Disk:` differed (912 kB for 672: the column `a` that only the
+computed key reads was held beside the key).
+
+- `WindowCall::input_target` (on a level's first call; `binder/select.rs` `window_input_target`): that target
+  list as expressions over the windows' input row.
+- `window::sort_tuple` gives it to the Sort the executor opens under the window (`ExecCtx::sort_target`, taken
+  by `open_node`'s Sort arm as `sort_bound` is), without the plain columns nothing above reads (an unread
+  output of a FROM subquery is a NULL in PostgreSQL's plan, remove_unused_subquery_outputs).
+- `ExtSort::layout`: the tuple's length is counted over those columns in that order
+  (`workmem::minimal_tuple_len_order`): alignment padding follows the list's order, and a column that is no
+  entry of it is not counted. Nothing changes when an entry is neither an input column nor a key of the sort.
+
+Probes (`~/.cache/a361/w3.sql`, 30,000 rows, work_mem 64 kB): of 11 windows' Sorts under EXPLAIN ANALYZE, 8
+showed another `Disk:` than PostgreSQL 18.6 (912 for 672 kB, 912 for 800, 1632 for 1376, 672 for 800, 1048 for
+912, 576 for 392 ...), none does; of 7 sums over row numbers among equal keys, 2 differed, none does.
+`SELECT sum(r) FROM (SELECT id, row_number() OVER (PARTITION BY a % 1000 ORDER BY c) AS r FROM a361w) t`:
+258.18 -> 255.85 M user instructions at the default work_mem, 373.83 -> 369.54 M at 64 kB (PostgreSQL 122.49
+and 157.31: under "Left").
+
+**A window subquery under a plain aggregate has no Subquery Scan** (`explain.rs`, `PHYSICAL_TLIST`; agent 362's
+first point). `SELECT sum(r) FROM (SELECT row_number() OVER (...) AS r FROM t) s` is an Aggregate right over
+the WindowAgg in PostgreSQL: the Aggregate asks its input for no exact target list (create_agg_plan:
+CP_LABEL_TLIST), so the subquery's scan returns the subquery's columns as they are (use_physical_tlist, the
+resjunk ones too) and setrefs removes it (trivial_subqueryscan). Its cost stays: the path was costed with the
+scan's cpu_tuple_cost a row before the target list changed (cost_subqueryscan's "edge cases"): `Aggregate
+(cost=3711.90..3711.91)` over `WindowAgg (cost=2811.92..3336.90)`, both PostgreSQL's. roll showed the scan.
+Done for an aggregate without group keys and without an aggregate that has DISTINCT or ORDER BY (PostgreSQL
+puts a Sort between for those, which asks for a small target list: the scan stays, measured), also where a
+filter over the subquery became the window's Run Condition whole.
+
+**exec/nodes.rs and exec/mod.rs** (agent 360's and shared): `SortNode::target` with its five initializers, the
+Sort arm's `ctx.sort_target.take()`, the window arm's `ctx.sort_target.set(..)`, `s.layout(t)` where the full
+sort makes its `ExtSort` (nodes.rs: 18 lines); `ExecCtx::sort_target` and its two initializers (mod.rs: 6).
+Listed by line in the commit message.
+
+**Tests.** Goldens recorded from PostgreSQL 18.6: `tests/sql/a361_window_sort.sql` (new: 11 EXPLAIN
+ANALYZE with the Sort's `Disk:` at work_mem 64 kB, 7 results over rows of equal keys, 7 plans of window
+subqueries under aggregates, three with costs); `a361_cast_cost` + 33 statements (31 plans, 2 results).
+`tests/session_state.rs`: the `explain::PHYSICAL_TLIST` point.
+
+**Gates.** quick-check with `QC_CHECKED=1` on the code commit (`117b606cbf`): all ok (477 tests in 15 binaries,
+the same 477 on the checked build, regress 51148/51150 with 0 newly differing, isolation 1647/1648, pg_dump
+14609; clippy with nothing new in the changed files). The whole golden suite (760 files; `golden`,
+`golden_shuffled`, `golden_wire`) passes; a first version of the cast change failed one file there
+(`a70_pgvector_types`: a `vector(2)` cast over a constant was dropped, a user-defined base type's modifier
+being no part of the type as compared), hence the list of built-in types. The plain dist pair (BENCH "A
+window's Sort holds PostgreSQL's tuple, stacked casts dropped: the plain dist pair"; n13 = cand/a361-12's code,
+n14 = this): TPC-H's 22 with equal hashes in every pass, the sum -0.03%, no query more than 0.06% dearer, the
+22 plans with costs unchanged; point select level by instructions (four pairs, none under the foreign-load
+limit: means 38,008 -> 37,581 a read); the planning statements level. `crash-binary` on n14: ok (seed
+2516418185, 7 rounds of kills, 84 s). The probes of the sections before on n14 (the 104 EXPLAINs of the join
+search, `fo1`-`fo8`, the grouping probes): as on n13. All of that on the change as it stood on cand/a361-12
+(`117b606cbf`); the commit here is that one rebased onto origin `1303d649ef` (no conflict; agent 362's sort
+changes of that day are in the same functions of `nodes.rs` and `extsort.rs`): on it the build and the whole
+golden suite again, nothing else.
+
+**Left.**
+
+- The LIMIT statements' remaining time is the inner index scan's (the profile above): for agents 352 and 360.
+  The two EXPLAIN builds a grouping under a LIMIT makes as it opens (`note_limit_grouping`: 5%) and the one at
+  bind (10.6%) are still made for a plain run; the build at bind could give the other two their answer.
+- The window statement above is 2.1 times PostgreSQL's instructions at the default work_mem and 2.4 times at
+  64 kB (256 M for 122 M over 30,000 rows): the window node and its sort, not profiled.
+- A window subquery's Subquery Scan under a hashed grouping on its plain columns (`SELECT id, sum(r) FROM (...)
+  t GROUP BY id`: PostgreSQL's HashAggregate reads the WindowAgg, roll shows the scan) and as the outer side of
+  a one-batch hash join or a nested loop (use_physical_tlist there too): whether the grouping hashes isn't
+  known where the scan is made. Under a Sort PostgreSQL keeps the scan, as roll does.
+- A window subquery's EXPLAIN (VERBOSE) and costs still differ (`~/.cache/a361/w2.sql`: 15 of 19 plans): the
+  Subquery Scan's Output names the inner columns (`row_number() OVER w1` for `t.r`); the WindowAgg's and its
+  Sort's Output lists are in another order than the input target's (the executor has that list now,
+  `WindowCall::input_target`; EXPLAIN's builder makes its own from `WINDOW_TLIST`); a computed partition key
+  isn't charged on the scan (550.00 for 625.00) nor in the WindowAgg's target (+75), and the WindowAgg's
+  startup with a partition key is 0.02 higher than PostgreSQL's; an unread subquery column's NULL isn't in the
+  WindowAgg's width (16 for 20).
+- The unread WindowAgg (a window function nothing reads is a NULL, a window left without functions no node):
+  not done; it needs the Subquery Scan above right first (the item before).
+- A Sort above a WindowAgg (the query's ORDER BY over a window's row) shows `Disk: 1296kB` for 1368: its tuple
+  is the WindowAgg's target list in PostgreSQL (the function's value, then the junk keys), roll's the row as
+  projected. The same kind of difference as the GroupAggregate's Sort with a computed key (624 for 632 kB).
+- A length coercion PostgreSQL's support function drops for `interval` (interval_support) is not modelled:
+  such stacked casts stay as written.
+- As before: `SELECT DISTINCT` of two keys' Incremental Sort cost over a join, the inner index scan's rows a
+  loop under EXPLAIN ANALYZE with a LIMIT, a parallel Finalize's startup by 0.01, the parallel tree
+  (`par_alt`) swapped in under EXPLAIN ANALYZE only, planning time for chains.
+
 ## A plain run executes the join tree EXPLAIN shows; a DISTINCT over a join reads the group's sorted tree (agent 361)
 
 The coordinator's round after "A grouping over a join or in parallel workers read in order": first the grouping
@@ -25949,8 +26102,9 @@ shows, where b12 read it with a sequential scan into a hash join): 14.114 -> 13.
 query is dearer by running its displayed tree.** Five are dearer by less than 1%, the trees they run
 unchanged: q10 +10.9 M (+0.26%), q13 +5.7 M (+0.16%), q03 +5.0 M (+0.15%), q11 +3.2 M (+0.67%), q20 +0.6 M
 (+0.10%); the other sixteen within 0.03%. For the first four it is the one EXPLAIN build at bind, which an
-EXPLAIN statement of them pays too: `EXPLAIN` of q03 62.31 -> 96.98 M, q10 14.19 -> 24.38 M, q13 4.85 -> 8.59
-M, q18 10.25 -> 13.91 M, q11 5.48 -> 8.31 M (q05, q09, q20, with no sorted tree kept: level). Under "Left".
+EXPLAIN statement of them pays too: `EXPLAIN` of q03 7.28 -> 12.03 M, q10 14.21 -> 24.44 M, q13 4.85 -> 8.59
+M, q18 10.25 -> 13.92 M, q11 5.48 -> 8.31 M (q05, q09, q20, with no sorted tree kept: level; in steady state,
+measured again with cand/a361-13: q03 stood here at 62.31 -> 96.98, a first-statement reading). Under "Left".
 
 Point select (S8), the one pair under the foreign-load limit: 35,580 -> 35,453 user instructions a read. The
 planning statements of the sections before (four, chain9, chain12, star10, star8, snow7, geqo12): level.
@@ -25982,9 +26136,9 @@ s). quick-check was not run again on the rebased commit (the train does).
 - A statement whose plan carries a join group's sorted tree is built for EXPLAIN once as it is bound
   (`ordered_plan`), and a grouping under a LIMIT twice more as it opens (its estimate, the form the LIMIT
   took): `GROUP BY ... LIMIT 3` over the join is 7.0 M instructions for PostgreSQL's 2.1 M, an EXPLAIN of
-  TPC-H's q03 is 97 M for 62 M before (q10 24 for 14, q13 8.6 for 4.9, q18 13.9 for 10.3, q11 8.3 for 5.5),
-  their plain runs 3 to 11 M dearer. The build made at bind could be kept for the estimates that follow, and
-  an EXPLAIN statement may need none at bind (not tried). Next.
+  TPC-H's q10 is 24 M for 14 M before (q03 12.0 for 7.3, q13 8.6 for 4.9, q18 13.9 for 10.3, q11 8.3 for 5.5),
+  their plain runs 3 to 11 M dearer. The build made at bind could be kept for the estimates that follow. (An
+  EXPLAIN statement makes none at bind since cand/a361-13, the section above.)
 - `SELECT DISTINCT n.g, m.name` over the join has PostgreSQL's plan (Unique over an Incremental Sort over the
   nested loop) and another cost for the Incremental Sort (9.38..1023.02 for 15.89..1065.89): PostgreSQL counts
   the presorted key's groups by the outer side's column (59 after its filter), roll by the output's (97).
