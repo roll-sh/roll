@@ -417,10 +417,7 @@ async fn follow(State(code): S, caller: Caller, parts: Parts, Path((owner, repo,
                         st.rx = None;
                     }
                 }
-                None => {
-                    st.ended = true;
-                    return None;
-                }
+                None => return None,
             }
         }
     });

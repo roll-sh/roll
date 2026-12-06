@@ -231,7 +231,6 @@ impl RunLog {
                 }
                 let wake = inner.wake.notified();
                 RunLog(inner.clone()).flush(false).await;
-                drop(inner);
                 tokio::select! {
                     _ = tokio::time::sleep(FLUSH_EVERY) => {}
                     _ = wake => {}

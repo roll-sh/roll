@@ -125,11 +125,12 @@ async fn runner_reports_success_failure_and_timeouts() {
     let plan = runner.plan(&s.repo, &tree).await.unwrap();
     assert_eq!(plan.iter().map(|k| k.name.as_str()).collect::<Vec<_>>(), ["bad", "noimage", "ok", "slow"]);
     assert!(plan.iter().all(|k| k.status == CheckStatus::Queued));
+    let log = code_control::ci::RunLog::discard();
     let (bad, noimage, ok, slow) = tokio::join!(
-        runner.run(&s.repo, None, &tree, &plan[0], &code_control::ci::RunLog::discard()),
-        runner.run(&s.repo, None, &tree, &plan[1], &code_control::ci::RunLog::discard()),
-        runner.run(&s.repo, None, &tree, &plan[2], &code_control::ci::RunLog::discard()),
-        runner.run(&s.repo, None, &tree, &plan[3], &code_control::ci::RunLog::discard()),
+        runner.run(&s.repo, None, &tree, &plan[0], &log),
+        runner.run(&s.repo, None, &tree, &plan[1], &log),
+        runner.run(&s.repo, None, &tree, &plan[2], &log),
+        runner.run(&s.repo, None, &tree, &plan[3], &log),
     );
     let (bad, noimage, ok, slow) = (bad.unwrap(), noimage.unwrap(), ok.unwrap(), slow.unwrap());
     assert_eq!(ok.check.status, CheckStatus::Success, "{:?}", ok.check.summary);

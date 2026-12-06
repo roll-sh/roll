@@ -721,15 +721,22 @@ impl Code {
         };
         // History keeps the check's own run time when the runner measured it (not the wait
         // for room or the sync, which say nothing of the check).
+        // A person stopping it: who. Nothing else ends this wait.
         let stopped = async {
             match stop.as_mut() {
-                Some(rx) => rx.wait_for(|by| by.is_some()).await.ok().and_then(|by| by.clone()),
+                Some(rx) => {
+                    let by = rx.wait_for(|by| by.is_some()).await.map(|by| by.clone().unwrap_or_default());
+                    match by {
+                        Ok(by) => by,
+                        Err(_) => std::future::pending().await,
+                    }
+                }
                 None => std::future::pending().await,
             }
         };
         let got = tokio::select! {
             r = runner.run(job.repo, job.change, tree, &k, &log) => Ok(r),
-            by = stopped => Err(by.unwrap_or_default()),
+            by = stopped => Err(by),
         };
         let progress = log.finish().await;
         let (done, ms, fin) = match got {
@@ -899,11 +906,6 @@ impl Code {
         if let Err(e) = self.db.redecide_ci_run(&job.repo.id, number, reason).and_then(|()| self.db.finish_ci_run(&job.repo.id, number, &k.name, &fin, &usage)) {
             warn!(repo = %job.repo.id, run = number, error = %e, "finishing a CI run's record");
         }
-    }
-
-    /// This node, as a run's record names it.
-    pub(crate) fn node_name(&self) -> String {
-        self.cluster().map(|c| c.node_id().to_string()).unwrap_or_else(|| "local".into())
     }
 
     /// Records for decided checks, numbered (their decisions point at them).

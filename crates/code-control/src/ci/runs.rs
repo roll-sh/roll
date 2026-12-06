@@ -74,6 +74,7 @@ CREATE INDEX IF NOT EXISTS ci_runs_change ON ci_runs (change_id, number);
 CREATE INDEX IF NOT EXISTS ci_runs_check ON ci_runs (repo_id, check_name, number);
 CREATE INDEX IF NOT EXISTS ci_runs_created ON ci_runs (repo_id, created_at);
 CREATE INDEX IF NOT EXISTS ci_runs_status ON ci_runs (repo_id, status, number);
+CREATE INDEX IF NOT EXISTS ci_runs_going ON ci_runs (status);
 CREATE TABLE IF NOT EXISTS ci_run_numbers (
     repo_id TEXT PRIMARY KEY,
     next INTEGER NOT NULL
@@ -250,9 +251,8 @@ impl Live {
 }
 
 fn process_id() -> String {
-    use rand::Rng;
-    let n: u64 = rand::thread_rng().r#gen();
-    format!("{n:016x}")
+    let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    format!("{}-{started:x}", std::process::id())
 }
 
 /// This process: a record started by another one that isn't going here is lost when this node

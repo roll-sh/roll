@@ -1772,7 +1772,7 @@ async fn check_change_head(a: &App, r: &RepoRow, runner: &QueueRunner, c: &Chang
 }
 
 fn queue_stage(base: code_store::ChangesetId, trusted: bool) -> code_control::queue::Under<'static> {
-    code_control::queue::Under { stage: code_control::ci::Stage::Queue, base: Some(base), trusted, removed: None, probe: false }
+    code_control::queue::Under { stage: code_control::ci::Stage::Queue, base: Some(base), trusted, removed: None, probe: false, changes: &[] }
 }
 
 /// roll CI: a check skipped because what it `needs` failed never passes. On a change's head it
