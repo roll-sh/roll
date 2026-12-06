@@ -760,6 +760,15 @@ own `scripts/preview-cost.sh` kept running, people signed in through a mail outb
   (296). `conventions.test.ts` checks the canvas's first load for Base UI too (one import walk now
   serves both checks), proved on the old menu import. Driven on a production build: a card's More
   opens its menu (Remove from project), its chunk loaded on demand.
+- Search's cluster page (1,077 KiB, 363 gzipped, the third heaviest): its Indices and Settings
+  tabs' panels (data streams, templates, new index, migrate, import, the index browser, browser
+  search, API keys, remotes, the audit log) loaded with the page, though eleven other tabs already
+  loaded with their own code. They load with that code now (`onDemand`, warmed once the cluster is
+  read); the ones a click opens (new index, migrate, import, an index's browser) have their own
+  skeleton, so the tab never falls back to its loading state. `parseAllowList` brought apps' whole
+  client (20 KiB) for one function; it's `lib/allow-list.ts` now. The page: 1,077 KiB (363) became
+  921 (319). Driven on a production build: Indices, New index, an index's browser and Settings'
+  panels all show; no errors.
 - Every page's first load, measured together after #2000 (`vite build --manifest`, each route's
   own key, KiB minified / gzipped): agents 2,185 / 713; secrets 1,186 / 411; search's cluster
   1,077 / 363; apps' service 1,020 / 350; access 874 / 291; previews 857 / 283; the canvas 846 / 296;
