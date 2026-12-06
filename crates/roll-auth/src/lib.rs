@@ -459,6 +459,14 @@ pub trait Grants: Send + Sync + 'static {
         let _ = id;
         None
     }
+    /// The ids of every grant `user` owns, live or not (revoked, expired): what offboarding looks
+    /// at for what they made through a token of theirs (roll secrets' `person_offboarded`), never
+    /// every token in the deployment. `Err` when it couldn't be looked up, or this store doesn't
+    /// list them: never "they have none". Blocking.
+    fn try_grants_of(&self, user: &str) -> Result<Vec<String>, String> {
+        let _ = user;
+        Err("this grant store doesn't list a person's grants".into())
+    }
 }
 
 /// One live time-boxed elevation as a product sees it ([`Grants::try_elevations`]).

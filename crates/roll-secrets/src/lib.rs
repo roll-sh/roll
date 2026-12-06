@@ -198,6 +198,9 @@ CREATE TABLE IF NOT EXISTS link_refs (
 -- The same value elsewhere in a project (insights' exposed_in), and a key in every project (find).
 CREATE INDEX IF NOT EXISTS secrets_fp ON secrets (project_id, fp);
 CREATE INDEX IF NOT EXISTS secrets_key ON secrets (key, project_id);
+-- A key or a prefix in the projects a caller may read (find): a range per project, never every
+-- tenant's rows.
+CREATE INDEX IF NOT EXISTS secrets_project_key ON secrets (project_id, key);
 CREATE TABLE IF NOT EXISTS versions (
     secret_id TEXT NOT NULL,
     version INTEGER NOT NULL,
@@ -380,6 +383,10 @@ pub enum Error {
     /// A product behind a link failed (502).
     #[error("{0}")]
     Link(String),
+    /// [`Error::Link`] from an endpoint that answered 429 or 503 with `Retry-After`: how long it
+    /// asked for, in milliseconds, already bounded ([`sinks::retry_after`]).
+    #[error("{0}")]
+    Throttled(String, i64),
     #[error("secrets database: {0}")]
     Db(#[from] code_sql::Error),
     #[error("{0}")]
@@ -530,6 +537,8 @@ pub struct Secrets {
     audit_rotate_days: std::sync::atomic::AtomicU32,
     /// Folders' digests as last computed, each with the database state it came from (read.rs).
     digests: read::Digests,
+    /// Projects' Health as last worked out on this node, for Home (health.rs).
+    health_cache: health::HealthCache,
     /// ACME's challenge checks and nonce key (acme.rs).
     acme: acme::State,
     /// The operator's validity settings (validity.rs): live AWS checks, canaries.
@@ -654,6 +663,11 @@ impl Secrets {
         db.ensure_schema(notifications::SCHEMA)?;
         // When a subscription was last taken (or retries): a pass takes the oldest first.
         db.add_column("notifications", "due_at", "INTEGER NOT NULL DEFAULT 0")?;
+        // The newest row with an event (audit.rs, `append`): a subscription is due when it moves,
+        // not on every read. Heads from before it start at their newest row, so nothing waiting is
+        // missed.
+        db.add_column("audit_heads", "event_seq", "INTEGER")?;
+        db.migrate("audit-heads-event-seq", |c| c.execute_batch("UPDATE audit_heads SET event_seq = seq WHERE event_seq IS NULL"))?;
         db.ensure_schema("CREATE INDEX IF NOT EXISTS notifications_due ON notifications (due_at) WHERE state = 'active';")?;
         // A feed filtered by kind reads an index range, not every event since its cursor (#793 made
         // every write an event).
@@ -1010,7 +1024,7 @@ impl Secrets {
         if let (Some(github), Ok(keys)) = (&opts.github, &opts.keyring) {
             links.register(Arc::new(github_app::Provider { db: db.clone(), keys: keys.clone(), unwrap: unwrap.clone(), github: github.clone() }));
         }
-        Ok(Secrets { db, keys: opts.keyring, key_source: opts.key_source, workspace, links, syncs: opts.syncs, deliver: opts.deliver, grants: opts.grants, people: opts.people, workloads: opts.workloads, gateway_links: opts.gateways, unwrap: unwrap.clone(), open: opts.open, trust_forwarded_for: opts.trust_forwarded_for, web_url: opts.web_url, outside: opts.outside, directory: opts.directory, github: opts.github, oidc: Default::default(), logins: Default::default(), answers: Default::default(), reads_per_minute: read::READS_PER_MINUTE.into(), code_refs: Default::default(), reach_holders: Default::default(), sts: opts.sts.clone(), clouds: opts.clouds, public_api, aws_server_id: Default::default(), crls, live_fps: Default::default(), issuer_keys: Default::default(), issuer_rotate_days: issuer::ROTATE_DAYS.into(), audit_keys: Default::default(), audit_rotate_days: audit_key::ROTATE_DAYS.into(), digests: Default::default(), counters: Default::default(), acme: Default::default(), recorder: Default::default(), validity: Default::default(), bound_hosts: Default::default(), uses: Default::default(), delete_window_days: deleted::WINDOW_DAYS.into(), machines_max: identities::CHAINS_MAX.into(), scan_candidates: std::sync::Mutex::new(leaks::Candidates { minute: leaks::TOKEN_SCAN_CANDIDATES_PER_MINUTE, hour: leaks::TOKEN_SCAN_CANDIDATES_PER_HOUR }), purge_sink_grace_hours: deleted::SINK_GRACE_HOURS.into(), notifier: Default::default(), public_ca: Default::default() })
+        Ok(Secrets { db, keys: opts.keyring, key_source: opts.key_source, workspace, links, syncs: opts.syncs, deliver: opts.deliver, grants: opts.grants, people: opts.people, workloads: opts.workloads, gateway_links: opts.gateways, unwrap: unwrap.clone(), open: opts.open, trust_forwarded_for: opts.trust_forwarded_for, web_url: opts.web_url, outside: opts.outside, directory: opts.directory, github: opts.github, oidc: Default::default(), logins: Default::default(), answers: Default::default(), reads_per_minute: read::READS_PER_MINUTE.into(), code_refs: Default::default(), reach_holders: Default::default(), sts: opts.sts.clone(), clouds: opts.clouds, public_api, aws_server_id: Default::default(), crls, live_fps: Default::default(), issuer_keys: Default::default(), issuer_rotate_days: issuer::ROTATE_DAYS.into(), audit_keys: Default::default(), audit_rotate_days: audit_key::ROTATE_DAYS.into(), digests: Default::default(), health_cache: Default::default(), counters: Default::default(), acme: Default::default(), recorder: Default::default(), validity: Default::default(), bound_hosts: Default::default(), uses: Default::default(), delete_window_days: deleted::WINDOW_DAYS.into(), machines_max: identities::CHAINS_MAX.into(), scan_candidates: std::sync::Mutex::new(leaks::Candidates { minute: leaks::TOKEN_SCAN_CANDIDATES_PER_MINUTE, hour: leaks::TOKEN_SCAN_CANDIDATES_PER_HOUR }), purge_sink_grace_hours: deleted::SINK_GRACE_HOURS.into(), notifier: Default::default(), public_ca: Default::default() })
     }
 
     pub fn links(&self) -> &Links {

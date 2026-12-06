@@ -446,6 +446,9 @@ impl crate::access::Grants for ScanOnly {
     fn project(&self) -> Option<&str> {
         Some(&self.0)
     }
+    fn projects(&self) -> Option<std::collections::BTreeSet<String>> {
+        Some([self.0.clone()].into())
+    }
     fn sees(&self, project: &str) -> bool {
         project == self.0
     }

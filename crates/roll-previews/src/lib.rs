@@ -1962,6 +1962,28 @@ pub struct Session {
     pub at: i64,
 }
 
+/// A kept session as a project's list shows it (`GET …/projects/{project}/sessions`): the
+/// session, the preview it's on (its title, and what it previews), and what its timeline holds:
+/// its first error's words, how many errors and how many requests. `outside`: a fork's preview's
+/// (its page's path and errors are the fork's code's words).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ProjectSession {
+    #[serde(flatten)]
+    pub session: Session,
+    pub preview: String,
+    pub title: String,
+    pub change: Option<String>,
+    pub branch: Option<String>,
+    pub number: Option<i64>,
+    pub github_pr: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub errors: usize,
+    pub requests: usize,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub outside: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Activity {
     pub at: i64,
@@ -1969,9 +1991,20 @@ pub struct Activity {
 }
 
 /// Whether `web@<tag>` runs on a copy of its preview's data (`main`: main's code on a change's
-/// migrated data; `replay-<change's preview>`: replayed writes), not an earlier push.
+/// migrated data; `replay-<change's preview>`: replayed writes; [`FLOWS_RUN`]: the project's
+/// flows), not an earlier push.
 pub fn on_a_copy(tag: &str) -> bool {
-    tag == "main" || tag.starts_with("replay-")
+    tag == "main" || tag == FLOWS_RUN || shut_in(tag)
+}
+
+/// The tag of the first service's run on a copy of the preview's data that a screenshot run's
+/// flows replay in (`web@flows`; docs/previews.md, "On a copy of its data").
+pub const FLOWS_RUN: &str = "flows";
+
+/// Whether a run on a copy (`web@<tag>`) reaches nothing a write could act on outside its copy: a
+/// replay's and the flows' (no egress, no crons, mail caught, none of the services' URLs).
+pub fn shut_in(tag: &str) -> bool {
+    tag == FLOWS_RUN || tag.starts_with("replay-")
 }
 
 /// The name every branch of a preview has (on its parent): the idempotency key of branching.

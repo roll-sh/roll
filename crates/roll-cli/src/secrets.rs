@@ -2877,12 +2877,16 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
             println!("{}", serde_json::to_string_pretty(&v)?);
             return Ok(());
         }
-        let rows = v.as_array().cloned().unwrap_or_default();
+        // `{places, truncated}`; a server before it answered the places alone.
+        let rows = v["places"].as_array().or(v.as_array()).cloned().unwrap_or_default();
         if rows.is_empty() {
             println!("{key} isn't set anywhere you can read");
         }
         for p in rows {
             println!("{:<20} {:<14} {:<16} {:<28} v{:<4} {}{}", s(&p["project_name"]), s(&p["environment"]), s(&p["path"]), s(&p["key"]), p["version"], ago(p["updated_at"].as_i64().unwrap_or(0)), if p["linked"] == true { "  linked" } else { "" });
+        }
+        if v["truncated"] == true {
+            eprintln!("there are more: narrow the key (a longer prefix, or the exact key) to see the rest");
         }
         return Ok(());
     }
@@ -4603,7 +4607,18 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
         // secrets, listed by what they're for, revoked one at a time.
         Secrets::Tokens { cmd } => match cmd.unwrap_or(Tokens::Ls) {
             Tokens::Ls => {
-                let v = c.call(Method::GET, &format!("/v1/access/tokens?product=secrets&resource={}", enc(&c.project)), None).await?;
+                // Every page: a project's tokens are a few, and each line here is one of them.
+                let mut all: Vec<Value> = Vec::new();
+                let mut after = String::new();
+                loop {
+                    let v = c.call(Method::GET, &format!("/v1/access/tokens?product=secrets&resource={}{after}", enc(&c.project)), None).await?;
+                    all.extend(v["tokens"].as_array().cloned().unwrap_or_default());
+                    match v["next"].as_str() {
+                        Some(n) => after = format!("&after={}", enc(n)),
+                        None => break,
+                    }
+                }
+                let v = Value::Array(all);
                 if json_out {
                     return print(&v);
                 }

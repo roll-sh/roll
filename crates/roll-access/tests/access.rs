@@ -42,9 +42,10 @@ impl Resolver for DefaultBranch {
 
 /// Signed-in people: a cookie `rls_<user>` is that user's session; a user taken out is disabled.
 /// The people accounts knows, what they've been mailed (`user: subject`), and its SSO connections.
-/// The last: accounts' own lookups fail (its database didn't answer).
+/// Then: accounts' own lookups fail (its database didn't answer); people's second factors; and
+/// whose sessions ended (signed out everywhere).
 #[derive(Default)]
-struct People(std::sync::Mutex<std::collections::HashMap<String, roll_auth::SignedIn>>, std::sync::Mutex<Vec<String>>, std::sync::Mutex<std::collections::HashMap<String, roll_auth::SsoTrust>>, std::sync::Mutex<std::collections::HashSet<String>>, std::sync::atomic::AtomicBool, std::sync::Mutex<Factors>);
+struct People(std::sync::Mutex<std::collections::HashMap<String, roll_auth::SignedIn>>, std::sync::Mutex<Vec<String>>, std::sync::Mutex<std::collections::HashMap<String, roll_auth::SsoTrust>>, std::sync::Mutex<std::collections::HashSet<String>>, std::sync::atomic::AtomicBool, std::sync::Mutex<Factors>, std::sync::Mutex<std::collections::HashSet<String>>);
 
 /// People's second factors, as accounts checks them: who has which, the passkey challenges made
 /// (id → the binding it was made for, taken once), and the codes used.
@@ -83,7 +84,7 @@ impl roll_auth::Sessions for People {
         "roll_session"
     }
     fn resolve<'a>(&'a self, token: &'a str) -> roll_auth::BoxFuture<'a, Result<Option<roll_auth::Session>, String>> {
-        let p = token.strip_prefix("rls_").and_then(|u| self.0.lock().unwrap().get(u).cloned());
+        let p = token.strip_prefix("rls_").filter(|u| !self.6.lock().unwrap().contains(*u)).and_then(|u| self.0.lock().unwrap().get(u).cloned());
         Box::pin(async move { Ok(p.map(|p| roll_auth::Session::Full(roll_auth::SignedIn { session: "ses_1".into(), ..p }))) })
     }
     fn person<'a>(&'a self, user: &'a str) -> roll_auth::BoxFuture<'a, Result<Option<roll_auth::SignedIn>, String>> {
@@ -488,7 +489,7 @@ async fn a_scoped_token_does_only_what_its_rules_say() {
         assert_eq!((c["decision"].as_str(), c["action"].as_str()), (Some("deny"), Some("delete")), "{c}");
         // Rules nobody holds yet are decided as a token made with them would be (`rules`): the
         // operator's any, a token's only within its own, and nothing is made of them.
-        let tokens = async || d.call(OPERATOR, Method::GET, "/v1/access/tokens", None).await.1.as_array().map(Vec::len);
+        let tokens = async || d.call(OPERATOR, Method::GET, "/v1/access/tokens", None).await.1["tokens"].as_array().map(Vec::len);
         let before = tokens().await;
         let proposed = |rules: Value| json!({ "method": "DELETE", "path": "/v1/projects/pa", "rules": rules });
         let (_, c) = d.call(OPERATOR, Method::POST, "/v1/access/check", Some(proposed(json!([{ "product": "postgres", "resources": "*", "actions": { "read": "allow", "delete": "ask" } }])))).await;
@@ -612,7 +613,7 @@ async fn a_scoped_token_does_only_what_its_rules_say() {
         assert!(log.as_array().unwrap().iter().all(|e| e["route"].as_str().unwrap().starts_with('/')), "routes, not paths: {log}");
         // The list says what each token did lately.
         let (_, grants) = d.call(OPERATOR, Method::GET, "/v1/access/tokens", None).await;
-        let mine = grants.as_array().unwrap().iter().find(|g| g["id"] == grant.as_str()).unwrap();
+        let mine = grants["tokens"].as_array().unwrap().iter().find(|g| g["id"] == grant.as_str()).unwrap();
         assert!(mine["activity"]["allowed"].as_i64().unwrap() > 0 && mine["activity"]["denied"].as_i64().unwrap() > 0, "{mine}");
     }
     {
@@ -1465,7 +1466,7 @@ async fn step_up_widens_the_connection() {
     let (_, g) = d.call(OPERATOR, Method::GET, &format!("/v1/access/tokens/{grant}"), None).await;
     assert_eq!((g["rules"].as_array().map(Vec::len), g["rate_per_minute"].as_u64()), (Some(2), Some(30)), "{g}");
     let (_, list) = d.call(OPERATOR, Method::GET, "/v1/access/tokens", None).await;
-    assert_eq!(list.as_array().unwrap().iter().filter(|g| g["kind"] == "oauth").count(), 1, "nothing new made: {list}");
+    assert_eq!(list["tokens"].as_array().unwrap().iter().filter(|g| g["kind"] == "oauth").count(), 1, "nothing new made: {list}");
 
     // Used once; a revoked connection's step-up is no one's.
     let (s, _) = d.call(OPERATOR, Method::POST, "/v1/access/oauth/authorize", Some(consent(json!({ "step_up": id })))).await;
@@ -1853,7 +1854,7 @@ async fn the_audit_log_keeps_changes_for_its_days_and_streams_them() {
         assert_eq!(story(&log), [("create".to_string(), "usr_alice".to_string())], "{log}");
         // A change to a token isn't something it did: its last day's activity stays empty.
         let (_, list) = d.call(OPERATOR, Method::GET, "/v1/access/tokens", None).await;
-        let row = list.as_array().unwrap().iter().find(|g| g["id"] == hers.as_str()).unwrap().clone();
+        let row = list["tokens"].as_array().unwrap().iter().find(|g| g["id"] == hers.as_str()).unwrap().clone();
         assert_eq!(row["activity"], json!({ "allowed": 0, "denied": 0, "asked": 0 }), "{row}");
 
         // A grant that manages tokens: its request is the gate's row, not a second one.
@@ -2348,7 +2349,7 @@ async fn a_persons_token_past_the_policy_waits_for_an_admin() {
     let consent = json!({ "client_id": client["client_id"], "redirect_uri": "http://127.0.0.1:43112/cb", "code_challenge": "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", "rules": [{ "product": "workspace", "resources": "*", "actions": { "reveal": "allow" } }] });
     assert_eq!(d.as_user("usr_alice", Method::POST, "/v1/access/oauth/authorize", Some(consent)).await.0, StatusCode::OK);
     let (_, hers) = d.as_user("usr_alice", Method::GET, "/v1/access/tokens", None).await;
-    let connection = hers.as_array().unwrap().iter().find(|g| g["kind"] == "oauth" && g["pending"] == true).unwrap_or_else(|| panic!("{hers}"));
+    let connection = hers["tokens"].as_array().unwrap().iter().find(|g| g["kind"] == "oauth" && g["pending"] == true).unwrap_or_else(|| panic!("{hers}"));
     // She allowed it herself, on the consent screen; a token she made is hers, but nobody's sign-in.
     let consented = |id: &Value| d.access.store.get(id.as_str().unwrap()).unwrap().consented;
     assert_eq!((consented(&connection["id"]), consented(&early["grant"]["id"])), (true, false));
@@ -2680,7 +2681,7 @@ async fn a_persons_token_acts_as_them() {
         // She sees and manages only her own tokens; bob can't touch hers.
         let (_, op_id) = d.token(json!([{ "product": "*", "resources": "*", "actions": { "read": "allow" } }]), json!({})).await;
         let (_, mine) = d.as_user("usr_alice", Method::GET, "/v1/access/tokens", None).await;
-        assert_eq!(ids(&mine), vec![id.as_str()]);
+        assert_eq!(ids(&mine["tokens"]), vec![id.as_str()]);
         assert_eq!(d.as_user("usr_alice", Method::DELETE, &format!("/v1/access/tokens/{op_id}"), None).await.0, StatusCode::NOT_FOUND);
         assert_eq!(d.as_user("usr_bob", Method::DELETE, &format!("/v1/access/tokens/{id}"), None).await.0, StatusCode::NOT_FOUND);
         assert_eq!(d.as_user("usr_bob", Method::GET, &format!("/v1/access/tokens/{id}/tighten"), None).await.0, StatusCode::NOT_FOUND, "nor read what it did");
@@ -3638,7 +3639,7 @@ async fn gate_latency() {
     }
     // Every request audited: none lost in the writer's queue.
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    let activity = d.access.store.activity().unwrap();
+    let activity = d.access.store.activity(std::slice::from_ref(&token_id), code_sql::now_ms()).unwrap();
     assert_eq!(activity.get(&token_id).map(|a| a.0), Some(2 * 2200 + 9600), "every request of the token is in the log");
 }
 
@@ -3660,7 +3661,7 @@ async fn the_checkup_names_what_needs_attention() {
     // time.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
-        let audited = [&wide_id, &fit_id].iter().all(|id| d.access.store.activity().unwrap().contains_key(id.as_str()));
+        let audited = [&wide_id, &fit_id].iter().all(|id| d.access.store.activity(&[id.to_string()], code_sql::now_ms()).unwrap().contains_key(id.as_str()));
         let mut used = true;
         for id in [&wide_id, &fit_id] {
             used &= d.call(OPERATOR, Method::GET, &format!("/v1/access/tokens/{id}"), None).await.1["last_used_at"].is_i64();
@@ -3738,7 +3739,7 @@ async fn a_product_lists_the_tokens_that_reach_its_resource() {
         d.token(rule(json!("*")), json!({ "name": "everything" })).await;
         let (s, list) = d.call(OPERATOR, Method::GET, "/v1/access/tokens?product=secrets&resource=prj_a", None).await;
         assert_eq!(s, StatusCode::OK, "{list}");
-        assert_eq!(ids(&list), vec![ci.as_str()]);
+        assert_eq!(ids(&list["tokens"]), vec![ci.as_str()]);
         assert_eq!(d.call(OPERATOR, Method::GET, "/v1/access/tokens?resource=prj_a", None).await.0, StatusCode::BAD_REQUEST);
     }
     {
@@ -3789,6 +3790,79 @@ async fn a_product_lists_the_tokens_that_reach_its_resource() {
         drop(store);
         assert_eq!(named(&Store::new(db).unwrap()), want);
     }
+}
+
+/// The token list pages on the server: every grant exactly once across its pages, newest first;
+/// found by person, hint, words and state; each with its last day's activity as the audit log has
+/// it (from the audit writer's counters, not a scan of the log).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_token_list_pages_and_searches_on_the_server() {
+    use roll_access::store::NewGrant;
+    let d = Daemon::new(50);
+    let rules: roll_auth::scope::Scope = serde_json::from_value(json!([{ "product": "postgres", "resources": "*", "actions": { "read": "allow" } }])).unwrap();
+    let new = |name: String| NewGrant { name, rules: rules.clone(), expires_at: None, not_before: None, ip_allow: vec![], rate_per_minute: None, ask_otherwise: false, pending: false, decoy: false, sponsor: None };
+    let mut made = std::collections::HashSet::new();
+    for i in 0..1200 {
+        made.insert(d.access.store.create(&new(format!("bulk-{i}")), roll_auth::GrantKind::Token, "operator", None, None).unwrap().0.id);
+    }
+    let (hers, secret) = d.access.store.create(&new("alice-ci".into()), roll_auth::GrantKind::Token, "operator", None, Some("usr_alice")).unwrap();
+    made.insert(hers.id.clone());
+
+    // 1,201 grants in pages of 500: none repeated, none missed, newest first, and the last page ends.
+    let (mut seen, mut order, mut after, mut pages) = (std::collections::HashSet::new(), Vec::new(), String::new(), 0);
+    loop {
+        let (s, page) = d.call(OPERATOR, Method::GET, &format!("/v1/access/tokens?limit=500{after}"), None).await;
+        assert_eq!(s, StatusCode::OK, "{page}");
+        pages += 1;
+        for g in page["tokens"].as_array().unwrap() {
+            assert!(seen.insert(g["id"].as_str().unwrap().to_string()), "repeated: {}", g["id"]);
+            order.push(g["created_at"].as_i64().unwrap());
+        }
+        match page["next"].as_str() {
+            Some(n) => after = format!("&after={n}"),
+            None => break,
+        }
+    }
+    assert_eq!((pages, &seen), (3, &made));
+    assert!(order.windows(2).all(|w| w[0] >= w[1]), "newest first");
+    // No limit: 500; past the cap, or a cursor it didn't give, is refused.
+    assert_eq!(d.call(OPERATOR, Method::GET, "/v1/access/tokens", None).await.1["tokens"].as_array().map(Vec::len), Some(500));
+    assert_eq!(d.call(OPERATOR, Method::GET, "/v1/access/tokens?limit=1001", None).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(d.call(OPERATOR, Method::GET, "/v1/access/tokens?after=nope", None).await.0, StatusCode::BAD_REQUEST);
+
+    // A person's, a hint's (never the token's) and words in a name, on the server.
+    let found = async |q: &str| ids(&d.call(OPERATOR, Method::GET, &format!("/v1/access/tokens?{q}"), None).await.1["tokens"]).into_iter().map(String::from).collect::<Vec<_>>();
+    assert_eq!(found("user=usr_alice").await, vec![hers.id.clone()]);
+    let hint = roll_access::store::hint(&secret);
+    assert_eq!(found(&format!("hint={}", url::form_urlencoded::byte_serialize(hint.as_bytes()).collect::<String>())).await, vec![hers.id.clone()]);
+    assert_eq!(d.call(OPERATOR, Method::GET, &format!("/v1/access/tokens?hint={secret}"), None).await.0, StatusCode::BAD_REQUEST, "never the token itself");
+    assert_eq!(found("q=BULK-119").await.len(), 11, "bulk-119 and bulk-1190 to 1199");
+    // By state: one revoked, the rest live.
+    d.call(OPERATOR, Method::DELETE, &format!("/v1/access/tokens/{}", hers.id), None).await;
+    assert_eq!(found("status=revoked").await, vec![hers.id.clone()]);
+    assert!(!found("status=live,suspended&q=alice").await.contains(&hers.id));
+
+    // Activity: what the audit log has for the token's last day, allowed and denied.
+    let (token, id) = d.token(json!([{ "product": "postgres", "resources": "*", "actions": { "read": "allow" } }]), json!({ "name": "busy" })).await;
+    for _ in 0..3 {
+        assert_eq!(d.call(&token, Method::GET, "/v1/projects", None).await.0, StatusCode::OK);
+    }
+    for _ in 0..2 {
+        assert_eq!(d.call(&token, Method::DELETE, "/v1/projects/pa", None).await.0, StatusCode::FORBIDDEN);
+    }
+    let log = d.audit_until(&format!("/v1/access/audit?grant={id}"), |l| l.as_array().is_some_and(|a| a.len() >= 5)).await;
+    let count = |d: &str| log.as_array().unwrap().iter().filter(|e| e["decision"] == d && matches!(e["source"].as_str(), Some("api" | "mcp"))).count() as i64;
+    let audited = json!({ "allowed": count("allow"), "denied": count("deny"), "asked": 0 });
+    assert_eq!(audited, json!({ "allowed": 3, "denied": 2, "asked": 0 }), "{log}");
+    let mut listed = Value::Null;
+    for _ in 0..50 {
+        listed = d.call(OPERATOR, Method::GET, "/v1/access/tokens?q=busy", None).await.1["tokens"][0]["activity"].clone();
+        if listed == audited {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(listed, audited);
 }
 
 /// Only a connection its person signed in themselves is consented (`roll_auth::Grant::consented`:
@@ -3901,9 +3975,9 @@ async fn a_spent_bootstrap_token_or_machine_credential_ends_its_chain() {
         assert_eq!(d.call(&secret, Method::GET, "/v1/workspace/projects", None).await.0, StatusCode::OK);
 
         let (_, list) = d.call(OPERATOR, Method::GET, "/v1/access/tokens", None).await;
-        assert!(!ids(&list).contains(&g.id.as_str()), "not in the token list");
+        assert!(!ids(&list["tokens"]).contains(&g.id.as_str()), "not in the token list");
         let (_, list) = d.call(OPERATOR, Method::GET, "/v1/access/tokens?kind=workload", None).await;
-        assert_eq!(ids(&list), vec![g.id.as_str()]);
+        assert_eq!(ids(&list["tokens"]), vec![g.id.as_str()]);
 
         // It makes no tokens, even short ones within its rules.
         let maker = serde_json::from_value::<roll_access::store::NewGrant>(json!({ "name": "ci: maker", "rules": [{ "product": "access", "resources": "*", "actions": { "read": "allow", "admin": "allow" } }] })).unwrap();
@@ -4215,6 +4289,84 @@ async fn an_incident_is_noticed_and_cut_off() {
     }
 }
 
+/// docs/permissions.md, "Cutting a person off": an admin ends everything a person holds at once
+/// without disabling them, and nobody else's.
+#[tokio::test]
+async fn revoking_a_person_ends_every_token_connection_and_session() {
+    let d = Daemon::new(50);
+    for (u, h) in [("usr_alice", "alice"), ("usr_bob", "bob"), ("usr_carol", "carol")] {
+        d.people.add(u, h);
+    }
+    d.people.set_admin("usr_carol", true);
+    d.workspace.create("usr_alice", "alices", "", None).unwrap();
+    d.workspace.create("usr_bob", "bobs", "", None).unwrap();
+    // Her sessions end through the hook rolld points at roll accounts.
+    let people = d.people.clone();
+    d.access.on_person_revoked("sessions", move |user, _by| {
+        let p = people.clone();
+        Box::pin(async move { Ok(usize::from(p.6.lock().unwrap().insert(user))) })
+    });
+    let read = json!([{ "product": "workspace", "resources": "*", "actions": { "read": "allow" } }]);
+    let (s, t) = d.as_user("usr_alice", Method::POST, "/v1/access/tokens", Some(json!({ "name": "laptop", "rules": read }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{t}");
+    let token = t["token"].as_str().unwrap().to_string();
+    let (s, m) = d.as_user("usr_alice", Method::POST, "/v1/access/clients", Some(json!({ "name": "nightly", "rules": read }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{m}");
+    let (client_id, client_secret) = (m["client_id"].as_str().unwrap().to_string(), m["client_secret"].as_str().unwrap().to_string());
+    let trade = || {
+        let (d, id, secret) = (&d, client_id.clone(), client_secret.clone());
+        async move { d.form("/v1/access/oauth/token", &[("grant_type", "client_credentials"), ("client_id", &id), ("client_secret", &secret)]).await }
+    };
+    let machine = trade().await.1["access_token"].as_str().unwrap().to_string();
+    // Her MCP client's connection, by her consent.
+    let redirect = "http://127.0.0.1:43111/callback";
+    let (_, client) = d.call("", Method::POST, "/v1/access/oauth/register", Some(json!({ "client_name": "Claude Code", "redirect_uris": [redirect] }))).await;
+    let mcp_client = client["client_id"].as_str().unwrap();
+    let (verifier, challenge) = ("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk", "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
+    let consent = json!({ "client_id": mcp_client, "redirect_uri": redirect, "code_challenge": challenge, "code_challenge_method": "S256", "state": "s", "resource": "http://127.0.0.1:7070/v1/mcp", "rules": read });
+    let (s, out) = d.as_user("usr_alice", Method::POST, "/v1/access/oauth/authorize", Some(consent)).await;
+    assert_eq!(s, StatusCode::OK, "{out}");
+    let code = url::Url::parse(out["redirect"].as_str().unwrap()).unwrap().query_pairs().find(|(k, _)| k == "code").unwrap().1.into_owned();
+    let (_, tokens) = d.form("/v1/access/oauth/token", &[("grant_type", "authorization_code"), ("code", &code), ("redirect_uri", redirect), ("client_id", mcp_client), ("code_verifier", verifier), ("resource", "http://127.0.0.1:7070/v1/mcp")]).await;
+    let (connection, refresh) = (tokens["access_token"].as_str().unwrap().to_string(), tokens["refresh_token"].as_str().unwrap().to_string());
+    let (_, b) = d.as_user("usr_bob", Method::POST, "/v1/access/tokens", Some(json!({ "name": "bobs", "rules": read }))).await;
+    let bobs = b["token"].as_str().unwrap().to_string();
+    for t in [&token, &machine, &bobs] {
+        assert_eq!(d.call(t, Method::GET, "/v1/workspace/projects", None).await.0, StatusCode::OK);
+    }
+    assert_eq!(d.via_mcp(&connection, Method::GET, "/v1/workspace/projects").await, StatusCode::OK);
+    assert_eq!(d.as_user("usr_alice", Method::GET, "/v1/workspace/projects", None).await.0, StatusCode::OK);
+    // People's token list, filtered to her.
+    let (_, hers) = d.call(OPERATOR, Method::GET, "/v1/access/tokens?user=usr_alice", None).await;
+    assert_eq!(hers["tokens"].as_array().unwrap().len(), 3, "{hers}");
+
+    // Not a person's, nor a token's (even hers).
+    let path = "/v1/access/people/usr_alice/revoke";
+    assert_eq!(d.as_user("usr_bob", Method::POST, path, Some(json!({ "why": "x" }))).await.0, StatusCode::FORBIDDEN);
+    assert!(d.call(&token, Method::POST, path, Some(json!({ "why": "x" }))).await.0.is_client_error());
+    // An admin cuts her off.
+    let (s, r) = d.as_user("usr_carol", Method::POST, path, Some(json!({ "why": "laptop stolen" }))).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert_eq!(r["ended"], json!({ "tokens": 1, "connections": 1, "machine_clients": 1, "approvals": 0, "sessions": 1 }), "{r}");
+    assert!(r["revoked"].as_array().unwrap().iter().all(|g| g["revoked_why"] == "laptop stolen"), "{r}");
+    // Each on its next request.
+    assert_eq!(d.call(&token, Method::GET, "/v1/workspace/projects", None).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(d.call(&machine, Method::GET, "/v1/workspace/projects", None).await.0, StatusCode::UNAUTHORIZED);
+    assert!(trade().await.0.is_client_error(), "the machine client gets no new token");
+    assert_eq!(d.via_mcp(&connection, Method::GET, "/v1/workspace/projects").await, StatusCode::UNAUTHORIZED);
+    assert_eq!(d.form("/v1/access/oauth/token", &[("grant_type", "refresh_token"), ("refresh_token", &refresh), ("client_id", mcp_client)]).await.1["error"], "invalid_grant");
+    assert_eq!(d.as_user("usr_alice", Method::GET, "/v1/workspace/projects", None).await.0, StatusCode::UNAUTHORIZED);
+    // Nobody else's.
+    assert_eq!(d.call(&bobs, Method::GET, "/v1/workspace/projects", None).await.0, StatusCode::OK);
+    assert_eq!(d.as_user("usr_bob", Method::GET, "/v1/workspace/projects", None).await.0, StatusCode::OK);
+    // An audit row per grant, naming who and why.
+    let log = d.audit_until("/v1/access/audit?decision=revoke", |l| l.to_string().matches("laptop stolen").count() >= 3).await;
+    assert!(log.to_string().contains("revoked by usr_carol: laptop stolen"), "{log}");
+    // Again: nothing more, still 200.
+    let (s, again) = d.as_user("usr_carol", Method::POST, path, Some(json!({ "why": "laptop stolen" }))).await;
+    assert_eq!((s, &again["ended"]), (StatusCode::OK, &json!({ "tokens": 0, "connections": 0, "machine_clients": 0, "approvals": 0, "sessions": 0 })), "{again}");
+}
+
 /// docs/members.md, "Evaluation": a person's session is the grant of their roles in a member
 /// product (previews, search), decided by the one evaluator.
 #[tokio::test]
@@ -4415,7 +4567,7 @@ async fn a_session_is_its_roles_and_a_removal_revokes_what_it_confines() {
         assert_eq!(d.call(&confined, Method::GET, &secrets("/secrets"), None).await.0, StatusCode::UNAUTHORIZED, "revoked (D7)");
         assert_eq!(d.call(&wide, Method::GET, &at("/members"), None).await.0, StatusCode::NOT_FOUND, "narrowed: within his session");
         let (_, tokens) = d.call(OPERATOR, Method::GET, "/v1/access/tokens", None).await;
-        let revoked = |tid: &str| tokens.as_array().unwrap().iter().find(|t| t["id"] == tid).unwrap()["revoked_at"].is_number();
+        let revoked = |tid: &str| tokens["tokens"].as_array().unwrap().iter().find(|t| t["id"] == tid).unwrap()["revoked_at"].is_number();
         assert!(revoked(&confined_id) && !revoked(&wide_id), "{tokens}");
         let log = d.audit_until("/v1/access/audit?product=workspace", |l| l.to_string().contains("member.remove")).await;
         let actions: Vec<&str> = log.as_array().unwrap().iter().filter_map(|e| e["action"].as_str()).collect();

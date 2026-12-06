@@ -1,10 +1,12 @@
-import { useEffect, useState } from "react";
-import { duration, type Preview, type PreviewSession, previewsApi } from "@/lib/previews-api";
+import { X } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { duration, type Preview, type PreviewSession, type ProjectSession, previewsApi, type SessionFilter } from "@/lib/previews-api";
+import { Connecting } from "../ui";
 import { Label } from "./inspector";
 import { FeedbackForm } from "./preview-feedback";
 import { MakeFlow } from "./preview-flows";
 import { SessionReplay } from "./preview-replay";
-import { errorText, since } from "./previews-common";
+import { errorText, previewOf, since } from "./previews-common";
 
 const WHY: Record<PreviewSession["why"][number], string> = { error: "error", request: "failed request", rage: "rage click" };
 
@@ -82,5 +84,247 @@ export function Sessions({ preview: p }: { preview: Preview }) {
         </ul>
       )}
     </section>
+  );
+}
+
+/** Sessions a page of the project's list holds. */
+const PAGE = 50;
+
+/** How far back the list's time filter reaches (ms; none: the project's days). */
+const WHEN: { label: string; ms: number | null }[] = [
+  { label: "Any time", ms: null },
+  { label: "Last hour", ms: 3_600_000 },
+  { label: "Last 24 hours", ms: 86_400_000 },
+  { label: "Last 3 days", ms: 3 * 86_400_000 },
+  { label: "Last 7 days", ms: 7 * 86_400_000 },
+];
+
+const WHY_FILTER: { value: NonNullable<SessionFilter["why"]> | ""; label: string }[] = [
+  { value: "", label: "Any reason" },
+  { value: "error", label: "Errors" },
+  { value: "request", label: "Failed requests" },
+  { value: "rage", label: "Rage clicks" },
+  { value: "sample", label: "Samples" },
+];
+
+const select =
+  "h-7 min-w-0 rounded-md border border-line-2 bg-raised px-1.5 text-[12px] text-soft outline-none transition-colors hover:border-line-3 focus-visible:border-accent";
+
+/**
+ * The project's kept sessions in one list (LogRocket's and PostHog's session lists): every
+ * preview's the person reads, newest first, filtered by person, why, preview or branch, page and
+ * time, and searched in the page and its errors' words. Each row says who, where, what went wrong
+ * (the first error's words) and how much its timeline holds; it opens the player in place, with
+ * its errors and requests beside it. `onOpen` opens the session's preview.
+ */
+export function ProjectSessions({ projectId, previews, onOpen }: { projectId: string; previews: Preview[]; onOpen: (preview: string) => void }) {
+  const [words, setWords] = useState("");
+  const [q, setQ] = useState("");
+  const [by, setBy] = useState("");
+  const [why, setWhy] = useState<SessionFilter["why"] | "">("");
+  const [where, setWhere] = useState("");
+  const [path, setPath] = useState("");
+  const [when, setWhen] = useState(0);
+  const [data, setData] = useState<{ sessions: ProjectSession[]; next: string | null; people: string[]; on: boolean; days: number } | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [more, setMore] = useState(false);
+  const [open, setOpen] = useState<string | null>(null);
+  // The read the list now shows: a slower, older one is dropped.
+  const turn = useRef(0);
+
+  // Typing searches once it pauses.
+  useEffect(() => {
+    const t = setTimeout(() => setQ(words.trim()), 300);
+    return () => clearTimeout(t);
+  }, [words]);
+
+  const filter = useMemo((): SessionFilter => {
+    const back = WHEN[when]?.ms;
+    return {
+      q: q || undefined,
+      by: by || undefined,
+      why: why || undefined,
+      path: path || undefined,
+      preview: where.startsWith("pv:") ? where.slice(3) : undefined,
+      branch: where.startsWith("br:") ? where.slice(3) : undefined,
+      since: back ? Date.now() - back : undefined,
+    };
+  }, [q, by, why, path, where, when]);
+
+  useEffect(() => {
+    const mine = ++turn.current;
+    previewsApi.projectSessions(projectId, { ...filter, limit: PAGE }).then(
+      (page) => {
+        if (mine !== turn.current) return;
+        setData(page);
+        setError(null);
+      },
+      (e: unknown) => mine === turn.current && setError(errorText(e)),
+    );
+  }, [projectId, filter]);
+
+  const loadMore = async () => {
+    if (!data?.next) return;
+    const mine = turn.current;
+    setMore(true);
+    try {
+      const page = await previewsApi.projectSessions(projectId, { ...filter, limit: PAGE, after: data.next });
+      if (mine !== turn.current) return;
+      setData((d) => (d ? { ...page, sessions: [...d.sessions, ...page.sessions] } : page));
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setMore(false);
+    }
+  };
+
+  const branches = [...new Set(previews.map((p) => p.branch).filter((b): b is string => !!b))];
+  const filtered = !!(q || by || why || path || where || when);
+  return (
+    <section aria-label="Sessions" className="rise">
+      <div className="mt-4 flex flex-wrap items-center gap-1.5" role="group" aria-label="Filter sessions">
+        <input
+          type="search"
+          value={words}
+          onChange={(e) => setWords(e.target.value)}
+          maxLength={200}
+          placeholder="Search errors and pages"
+          aria-label="Search the sessions' errors and pages"
+          className={`${select} w-56 px-2`}
+        />
+        <select aria-label="Person" value={by} onChange={(e) => setBy(e.target.value)} className={select}>
+          <option value="">Anyone</option>
+          {(data?.people ?? []).map((p) => (
+            <option key={p} value={p}>
+              {p}
+            </option>
+          ))}
+        </select>
+        <select aria-label="Why it was kept" value={why} onChange={(e) => setWhy(e.target.value as SessionFilter["why"] | "")} className={select}>
+          {WHY_FILTER.map((w) => (
+            <option key={w.value} value={w.value}>
+              {w.label}
+            </option>
+          ))}
+        </select>
+        <select aria-label="Preview or branch" value={where} onChange={(e) => setWhere(e.target.value)} className={`${select} max-w-56`}>
+          <option value="">Every preview</option>
+          {branches.map((b) => (
+            <option key={`br:${b}`} value={`br:${b}`}>
+              Branch {b}
+            </option>
+          ))}
+          {previews.map((p) => (
+            <option key={p.id} value={`pv:${p.id}`}>
+              {previewOf(p)} {p.title}
+            </option>
+          ))}
+        </select>
+        <select aria-label="When" value={when} onChange={(e) => setWhen(Number(e.target.value))} className={select}>
+          {WHEN.map((w, i) => (
+            <option key={w.label} value={i}>
+              {w.label}
+            </option>
+          ))}
+        </select>
+        {path && (
+          <button
+            type="button"
+            onClick={() => setPath("")}
+            aria-label={`Any page, not only ${path}`}
+            className="flex h-7 items-center gap-1 rounded-md border border-line-3 bg-fg/[0.07] px-2 font-mono text-[11px] text-fg"
+          >
+            {path} <X className="size-3.5" strokeWidth={1.5} aria-hidden="true" />
+          </button>
+        )}
+      </div>
+      {error && <p className="mt-3 rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-[12px] text-danger">Sessions didn&apos;t load: {error}</p>}
+      {!data && !error && (
+        <div className="mt-6 text-[12.5px] text-subtle">
+          <Connecting shape="lines" rows={2} label="Loading…" />
+        </div>
+      )}
+      {data && data.sessions.length === 0 && (
+        <p className="mt-4 text-[12.5px] text-subtle">
+          {filtered
+            ? "No kept session matches."
+            : data.on
+              ? `None kept yet. A team member's visit is kept when something goes wrong on it (an error, a failed request, a rage click), for ${data.days} ${data.days === 1 ? "day" : "days"}.`
+              : "This project keeps no sessions. Turn them on in its rules (Sessions) to keep a team member's visit when something goes wrong on it."}
+        </p>
+      )}
+      {data && data.sessions.length > 0 && (
+        <ul className="mt-3 overflow-hidden rounded-xl border border-line-2 bg-panel inset-shadow-highlight" aria-label="Kept sessions">
+          {data.sessions.map((s) => (
+            <SessionRow
+              key={`${s.preview}:${s.id}`}
+              session={s}
+              open={open === `${s.preview}:${s.id}`}
+              onToggle={() => setOpen(open === `${s.preview}:${s.id}` ? null : `${s.preview}:${s.id}`)}
+              onPath={() => setPath(s.path)}
+              onPreview={() => onOpen(s.preview)}
+            />
+          ))}
+        </ul>
+      )}
+      {data?.next && (
+        <button
+          onClick={() => void loadMore()}
+          disabled={more}
+          className="mt-3 h-7 rounded-md border border-line-2 bg-raised px-2.5 text-[12px] font-medium inset-shadow-highlight transition-colors hover:border-line-3 disabled:opacity-50"
+        >
+          {more ? "Loading…" : "Show older sessions"}
+        </button>
+      )}
+    </section>
+  );
+}
+
+function SessionRow({ session: s, open, onToggle, onPath, onPreview }: { session: ProjectSession; open: boolean; onToggle: () => void; onPath: () => void; onPreview: () => void }) {
+  const holds = [s.errors && `${s.errors} ${s.errors === 1 ? "error" : "errors"}`, s.requests && `${s.requests} ${s.requests === 1 ? "request" : "requests"}`].filter(Boolean).join(", ");
+  return (
+    <li className={`border-t border-line first:border-t-0 transition-colors ${open ? "bg-fg/[0.03]" : "hover:bg-fg/[0.03]"}`}>
+      <button
+        type="button"
+        onClick={onToggle}
+        aria-expanded={open}
+        aria-label={`${s.by} on ${s.path || "/"}, ${whyWords(s.why)}${s.error ? `: ${s.error}` : ""}`}
+        className="block w-full px-3 py-2.5 text-left outline-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent"
+      >
+        <div className="flex items-center gap-2 text-[13px]">
+          <span className="shrink-0 font-medium text-soft">{s.by}</span>
+          <span className="min-w-0 truncate font-mono text-[11.5px] text-muted">{s.path || "/"}</span>
+          <span className={`shrink-0 text-[11.5px] ${s.why.length ? "text-danger" : "text-subtle"}`}>{whyWords(s.why)}</span>
+          {s.outside && (
+            <span className="shrink-0 rounded border border-line-2 px-1 text-[10.5px] text-muted" title="On a fork's preview: its page's words are from outside the team, shown as text only">
+              outside the team
+            </span>
+          )}
+          <span className="ml-auto shrink-0 text-[11px] text-subtle" title={new Date(s.at).toLocaleString()}>
+            {since(s.at)}
+          </span>
+        </div>
+        {s.error && <p className="mt-1 truncate font-mono text-[11px] text-danger">{s.error}</p>}
+        <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11.5px] text-muted">
+          <span title={s.title} className="min-w-0 truncate">{s.title}</span>
+          <span className="shrink-0 font-mono text-[11px] text-subtle">{previewOf(s)}</span>
+          {holds && <span className="shrink-0 text-subtle">{holds}</span>}
+          <span className="shrink-0 font-mono text-[11px] text-subtle tabular-nums">{duration(s.ms)}</span>
+        </div>
+      </button>
+      {open && (
+        <div className="px-3 pb-3">
+          <div className="flex flex-wrap gap-1.5">
+            <button type="button" onClick={onPath} className="h-6 rounded-md border border-line-2 px-2 text-[11px] text-soft transition-colors hover:bg-fg/[0.05] hover:text-fg">
+              Only this page
+            </button>
+            <button type="button" onClick={onPreview} className="h-6 rounded-md border border-line-2 px-2 text-[11px] text-soft transition-colors hover:bg-fg/[0.05] hover:text-fg">
+              Open its preview
+            </button>
+          </div>
+          <SessionReplay previewId={s.preview} session={s.id} />
+        </div>
+      )}
+    </li>
   );
 }

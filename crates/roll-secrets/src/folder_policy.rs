@@ -313,6 +313,19 @@ impl Secrets {
                 )));
             }
         }
+        // A list names someone who could approve now, or the gate could never be met and only a
+        // bypass would move a request. An empty list is by design: any admin there approves.
+        let may = |u: &str| self.admin_now(u, at);
+        let someone = approvers.is_empty()
+            || approvers.iter().any(|a| match (a.strip_prefix("group:"), a.strip_prefix("role:").and_then(roll_auth::roles::Role::parse)) {
+                (Some(g), _) => self.group_members_now(g).iter().any(|u| members.iter().any(|(m, _)| m == u) && may(u)),
+                (_, Some(role)) => members.iter().any(|(u, r)| *r >= role && may(u)),
+                // A person checked above, the operator, a token or an identity.
+                _ => true,
+            });
+        if !someone {
+            return Err(Error::BadRequest("these approvers name nobody who may review here now (a group with no admin of this project in it, or a role nobody here has): name someone who can approve, or none for any admin".into()));
+        }
         Ok(())
     }
 }

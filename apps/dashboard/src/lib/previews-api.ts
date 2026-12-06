@@ -916,6 +916,35 @@ export interface PreviewSession {
   outside?: boolean;
 }
 
+/** A kept session as a project's list shows it (`GET …/projects/{project}/sessions`): the session,
+ * the preview it's on, and what its timeline holds (its first error's words, how many errors and
+ * failed or slow requests). */
+export interface ProjectSession extends PreviewSession {
+  preview: string;
+  title: string;
+  change: string | null;
+  branch: string | null;
+  number: number | null;
+  github_pr: number | null;
+  error?: string;
+  errors: number;
+  requests: number;
+}
+
+/** What a project's list of kept sessions is filtered by: a person (their handle), a page (its
+ * path, exactly), why it was kept, a preview or branch, kept after `since` and up to `until` (ms),
+ * and words in its page or errors (`q`). */
+export type SessionFilter = {
+  by?: string;
+  path?: string;
+  why?: "error" | "request" | "rage" | "sample";
+  preview?: string;
+  branch?: string;
+  since?: number;
+  until?: number;
+  q?: string;
+};
+
 /** One step of a flow (docs/previews.md, "Flows: recorded sessions as regression tests"): a
  * click, typing (`null`: the value was never kept, so the flow stops before it until one is
  * given; `{set: true}` in the project's list, where a given value is only said to be), a key,
@@ -945,7 +974,9 @@ export interface PreviewFlow {
   changed_at: number | null;
   version: number;
   to_give: number;
-  last_run: { preview: string; head: string; at: number; checkpoints: { page: string; step?: string }[] } | null;
+  /** `on_copy`: it ran on a copy of the preview's data, deleted after; `own_data`: why it ran on the
+   * preview's own data instead, where what it wrote stays (neither on a run from before copies). */
+  last_run: { preview: string; head: string; at: number; checkpoints: { page: string; step?: string }[]; on_copy?: boolean; own_data?: string } | null;
 }
 
 /** A make, change or delete of a project's flow. */
@@ -1017,6 +1048,10 @@ export const previewsApi = {
    * at a time: `next` is the `after` of the page that follows (`null`: the last). */
   projectNotes: (id: string, page: { state?: "open" | "unanswered"; after?: string; limit?: number } = {}) =>
     call<{ notes: ProjectNote[]; next: string | null }>("GET", `${project(id)}/notes${query(page)}`),
+  /** A project's kept sessions across its previews (those the caller reads), newest first, a page
+   * at a time, as `filter` asks; `people`: who they're of, for the filter. */
+  projectSessions: (id: string, filter: SessionFilter & { after?: string; limit?: number } = {}) =>
+    call<{ sessions: ProjectSession[]; next: string | null; people: string[]; on: boolean; days: number }>("GET", `${project(id)}/sessions${query(filter)}`),
   get: (id: string) => call<Preview>("GET", one(id)),
   /** A preview of a branch (no change) or of a change; the existing one if there is one. Made in the
    * project `X-Roll-Project` names, which roll-access decides a member's create by. */

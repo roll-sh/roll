@@ -591,6 +591,10 @@ async fn a_warm_redeploy_is_measured_and_held_to_a_ceiling() {
     let first = list.as_array().or_else(|| list["deployments"].as_array()).and_then(|v| v.first()).and_then(|d| d["id"].as_str()).unwrap_or_else(|| panic!("{list}")).to_string();
     let (_, log) = call(&w.api, "GET", &format!("{env}/deploys/{first}/logs?tail=400"), None, "application/json", None).await;
     assert!(log.as_array().unwrap().iter().any(|l| l["text"].as_str().unwrap_or("").contains("added 1 package")), "{log}");
+    // Its base is pinned to the digest BuildKit built it on (its `FROM … @sha256:…` line).
+    let (_, d) = call(&w.api, "GET", &format!("{env}/deploys/{first}"), None, "application/json", None).await;
+    let digest = d["plan"]["bases"][0]["digest"].as_str().unwrap_or_else(|| panic!("no base pinned: {d}"));
+    assert!(log.as_array().unwrap().iter().any(|l| l["text"].as_str().unwrap_or("").contains(&format!("FROM docker.io/library/node:22-slim@{digest}"))), "{digest}: {log}");
     let mut version = 0;
     let mut redeploy = async |fresh_builder: bool| -> (Phases, Value) {
         version += 1;
@@ -646,8 +650,8 @@ async fn a_warm_redeploy_is_measured_and_held_to_a_ceiling() {
     let spread = |v: &[Phases]| (v.iter().map(|p| p.total).min().unwrap(), v.iter().map(|p| p.total).max().unwrap());
     eprintln!("MEASURED a warm redeploy on one node, median of {}: {} (spread {:?} ms)", node.len(), node_m.line(), spread(&node));
     eprintln!("MEASURED a redeploy on a new builder reading roll storage's layers, median of {}: {} (spread {:?} ms)", fresh.len(), fresh_m.line(), spread(&fresh));
-    within_ceiling("a warm redeploy on one node", Duration::from_millis(node_m.total as u64), 18_000);
-    within_ceiling("a redeploy on a new builder reading roll storage's layers", Duration::from_millis(fresh_m.total as u64), 40_000);
+    within_ceiling("a warm redeploy on one node", Duration::from_millis(node_m.total as u64), 15_000);
+    within_ceiling("a redeploy on a new builder reading roll storage's layers", Duration::from_millis(fresh_m.total as u64), 36_000);
     assert_eq!(delete_for_good(&w.api, &id).await.0, StatusCode::NO_CONTENT);
     let _ = apps_control::runtime::docker::docker(&["network", "rm", &apps_control::network_name(&w.project, "production")]).await;
     w.apps.shutdown().await;
@@ -1001,6 +1005,15 @@ async fn deploy_container(w: &World, name: &str) -> (String, String) {
     (id, env["url"].as_str().unwrap().trim_start_matches("http://").split(':').next().unwrap().to_string())
 }
 
+/// Service `id`'s production instance container: the one with no `sh.roll.apps.role`. Its
+/// sandbox (`network`), waker (`wake`), traffic counter (`flows`) and sidecars (`sidecar`) carry
+/// the service's label and share the instance's name as a prefix.
+async fn instance_container(id: &str) -> String {
+    let listed = apps_control::runtime::docker::docker(&["ps", "-a", "--filter", &format!("label=sh.roll.apps={id}"), "--format", "{{.Names}}\t{{.Label \"sh.roll.apps.role\"}}"]).await.unwrap();
+    let prefix = format!("roll-apps-{}-production-", id.trim_start_matches("svc_"));
+    listed.lines().filter_map(|l| l.split_once('\t')).find(|(n, role)| n.starts_with(&prefix) && role.is_empty()).map(|(n, _)| n.to_string()).unwrap_or_else(|| panic!("{listed}"))
+}
+
 /// `ROLL_APPS_DOCKER_RUNTIME` and the node's checks at start. A runtime the daemon doesn't have
 /// refuses the start, naming the variable and what it has. One it has is an instance's runtime
 /// (`io.containerd.runc.v2`: runc by the name the daemon lists beside `runc`, so it shows in
@@ -1055,9 +1068,7 @@ async fn the_configured_runtime_runs_customer_containers_and_the_metadata_probe_
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(env["active"].is_object(), "{env}");
-    let names = docker(&["ps", "-a", "--filter", &format!("label=sh.roll.apps={id}"), "--format", "{{.Names}}"]).await.unwrap();
-    let prefix = format!("roll-apps-{}-production-", id.trim_start_matches("svc_"));
-    let instance = names.lines().find(|n| n.starts_with(&prefix) && !n.ends_with("-net") && !n.ends_with("-wake")).unwrap_or_else(|| panic!("{names}")).to_string();
+    let instance = instance_container(&id).await;
     assert_eq!(docker(&["inspect", "-f", "{{.HostConfig.Runtime}}", &instance]).await.unwrap(), RUNTIME, "{instance}");
     assert_eq!(delete_for_good(&w.api, &id).await.0, StatusCode::NO_CONTENT);
 }
@@ -1922,10 +1933,8 @@ async fn a_restart_keeps_the_running_container() {
     let Some(mut w) = docker_world().await else { return };
     let (id, host) = deploy_container(&w, "kept").await;
     assert_eq!(get(&w.public, &host).await.0, StatusCode::OK);
-    let short = id.trim_start_matches("svc_");
     let started = |name: String| async move { apps_control::runtime::docker::docker(&["inspect", "-f", "{{.State.StartedAt}}", &name]).await.unwrap() };
-    let names = apps_control::runtime::docker::docker(&["ps", "--filter", &format!("label=sh.roll.apps={id}"), "--format", "{{.Names}}"]).await.unwrap();
-    let name = names.lines().find(|n| n.starts_with(&format!("roll-apps-{short}-production-")) && !n.ends_with("-net") && !n.ends_with("-wake")).unwrap_or_else(|| panic!("{names}")).to_string();
+    let name = instance_container(&id).await;
     let before = started(name.clone()).await;
     w.restart().await;
     assert_eq!(get(&w.public, &host).await.0, StatusCode::OK);
@@ -1996,14 +2005,17 @@ async fn a_sidecar_answers_the_app_on_localhost_across_a_sleep() {
             inst
         };
         let inst = reach().await;
-        let filter = format!("label=sh.roll.apps.of={inst}");
+        // Its sidecars; the sandbox's traffic counter is `.of` it too, and stays up with the
+        // sandbox while the app sleeps.
+        let of = format!("label=sh.roll.apps.of={inst}");
+        let running_sidecars = || async { docker(&["ps", "-q", "--filter", &of, "--filter", "label=sh.roll.apps.role=sidecar"]).await.unwrap() };
+        assert!(!running_sidecars().await.is_empty(), "netns {netns}: the sidecar runs");
         // Asleep: the sidecar stops with it; woken, it answers again.
         w.apps.live(&id, "production").sleep().await;
-        let running = docker(&["ps", "-q", "--filter", &filter]).await.unwrap();
-        assert!(running.is_empty(), "netns {netns}: the sidecar sleeps with it");
+        assert!(running_sidecars().await.is_empty(), "netns {netns}: the sidecar sleeps with it");
         reach().await;
         assert_eq!(delete_for_good(&w.api, &id).await.0, StatusCode::NO_CONTENT);
-        assert_eq!(docker(&["ps", "-aq", "--filter", &filter]).await.unwrap(), "", "netns {netns}: the sidecar went with it");
+        assert_eq!(docker(&["ps", "-aq", "--filter", &of]).await.unwrap(), "", "netns {netns}: the sidecar and the counter went with it");
     }
 }
 
@@ -2515,7 +2527,7 @@ async fn a_build_reaches_public_hosts_and_nothing_of_the_hosts_or_a_private_netw
     let built = builder.build(&build(probe.clone()), &hub.sink("b1", apps_control::logs::Stream::Build), Default::default()).await;
     let first = began.elapsed();
     let log: String = hub.tail("b1", 500, None).await.into_iter().map(|l| l.text + "\n").collect();
-    assert_eq!(built.ok().as_deref(), Some(tag.as_str()), "{log}");
+    assert_eq!(built.ok().map(|b| b.image).as_deref(), Some(tag.as_str()), "{log}");
     let said = |w: &str| log.lines().filter(|l| l.ends_with(w)).count();
     assert_eq!((said("direct:closed"), said("proxied:closed"), said("public:open")), (3, 3, 1), "{log}");
     // (The step's own command is in the log too, with `$u` where its output has a URL.)
@@ -2894,7 +2906,7 @@ async fn a_fresh_builder_reads_the_projects_layers_from_roll_storage() {
         let built = builder.build(&job, &hub.sink(&key, apps_control::logs::Stream::Build), Default::default()).await;
         let took = began.elapsed();
         let log: String = hub.tail(&key, 2000, None).await.into_iter().map(|l| l.text + "\n").collect();
-        assert_eq!(built.ok().as_deref(), Some(tag.as_str()), "{log}");
+        assert_eq!(built.ok().map(|b| b.image).as_deref(), Some(tag.as_str()), "{log}");
         // The session never shows in what BuildKit printed.
         assert!(secrets.iter().all(|s| !log.contains(s.as_str())), "a credential in the build's log");
         (took, log, secrets)

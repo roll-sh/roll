@@ -412,9 +412,9 @@ GET  /v1/code/repos/{owner}/{repo}/ci/runs/{number}/log/stream?offset= → text/
                                       end  {size, cut, incomplete, status: RunStatus | null, outcome: string | null}   once, last
                                       error {error}                    reading the log failed; the stream ends
                                       waiting {status: "queued", said}   the run hasn't started within 5 minutes: the
-                                                                        stream ends; follow again (`roll code ci logs -f`
-                                                                        does; no dashboard page follows logs yet: the one
-                                                                        that does must too, `ciLogStreamUrl` in code-api.ts)
+                                                                        stream ends; follow again from the same offset
+                                                                        (`roll code ci logs -f` does, and so does the
+                                                                        dashboard's run page: lib/ci-follow.ts)
 POST /v1/code/repos/{owner}/{repo}/ci/runs/{number}/cancel → Run
                                     writers (agent tokens too); stops a change's own run: one waiting to start never
                                     starts (free); a running one's container goes and its room is given back, and it's

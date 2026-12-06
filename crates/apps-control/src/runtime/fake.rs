@@ -1234,7 +1234,7 @@ impl Builder for Fake {
         Ok(Some(super::Scanned { scanner: "fake".into(), found, sbom }))
     }
 
-    async fn build(&self, job: &BuildJob, log: &LogSink, cancel: tokio_util::sync::CancellationToken) -> anyhow::Result<String> {
+    async fn build(&self, job: &BuildJob, log: &LogSink, cancel: tokio_util::sync::CancellationToken) -> anyhow::Result<super::Built> {
         self.counts.builds.fetch_add(1, Ordering::SeqCst);
         log.line(format!("#1 building {}", job.tag));
         if let Some(ms) = std::fs::read_to_string(job.context.join("SLOW_BUILD")).ok().and_then(|t| t.trim().parse().ok()) {
@@ -1282,7 +1282,7 @@ impl Builder for Fake {
         self.build_files.lock().push(contents);
         log.line("#4 DONE 1.2s");
         log.line("#2 DONE");
-        Ok(job.tag.clone())
+        Ok(super::Built { image: job.tag.clone(), resolved: Vec::new() })
     }
 
     async fn remove_image(&self, image: &str) {

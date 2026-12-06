@@ -157,7 +157,30 @@ output can hold anything:
 - `roll code ci logs` prints it line by line through the CLI's log printer: colours kept, every
   other escape (titles, the clipboard, links, cursor moves) and control character dropped or
   shown as U+FFFD; `--json` escapes what a terminal would act on;
-- the dashboard renders it as text, never HTML.
+- the dashboard renders it as text, never HTML (`apps/dashboard/src/lib/ci-log.ts`): colours
+  (SGR) onto a fixed set of classes, every other escape and control character dropped or shown as
+  U+FFFD, bidi controls neutralised so a line can't reorder its neighbours, and links only where
+  the text spells an `http(s)://` URL (`rel="noopener noreferrer nofollow"`). A run of an
+  untrusted tree says it's an outside contributor's wherever it's shown.
+
+## In the dashboard
+
+- **A change's checks** (the change page): each roll CI check with its decision in words (ran,
+  skipped and why, reused from run N, deferred to the queue, retried, rerun by someone), how it
+  ended, warm or cold, how long, and its run. A failed one shows the end of its log inline. Writers
+  get Cancel (a going run) and Rerun (an ended one) on a change's own runs; the API's refusals
+  (409, 403 for a fork's head no writer approved, 422) are said in words.
+- **The run page** (`/{owner}/{repo}/ci/{n}`): the record (what it was for, the decision, trusted
+  or not, warm or cold and why, size, node, timings, cost with its breakdown) and the whole log,
+  followed from a byte offset while the run goes (`waiting` follows again; `end` says when the log
+  is incomplete or was cut, and roll's cut marker shows as roll's). Only the lines on screen are
+  in the page, so a 16 MiB log stays fast. `#L12` (`#L12-L20`) links lines; search, copy and
+  download take the whole log. The shared marks think while a run you're watching goes.
+- **A repo's CI tab** (`/{owner}/{repo}/ci`): its runs, newest first, filtered by check, status,
+  stage and change, paged as the API pages.
+- **CI run time** on the owner's settings (`#ci-usage`, beside the reviewer's spend): each repo
+  and check over a month, the provider's cost, roll's markup and the total; a runner with no
+  rates is said plainly.
 
 ## Who may
 
@@ -256,8 +279,6 @@ is 3,744 nano-dollars, 4,493 with the markup.
 
 ## What's not here yet
 
-- A page for runs and logs in the dashboard (its contract is complete:
-  `apps/dashboard/src/lib/code-api.ts`, "CI runs").
 - Rerunning the default branch's or the merge queue's checks on request: they run again with the
   branch's next landing, or when the change is queued again.
 - Masking beyond the forms above (hex, other encoders).

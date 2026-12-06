@@ -623,6 +623,7 @@ pub const OPERATOR_ONLY: &[(&str, &str)] = &[
     ("/v1/access/enterprise", "which identity providers roll trusts is the operator's"),
     ("/v1/access/enterprise/idps", "which identity providers roll trusts is the operator's"),
     ("/v1/access/tokens/revoke", "an incident's cut-off of many tokens at once is the operator's"),
+    ("/v1/access/people/{user}/revoke", "cutting a person off (every token, connection and session of theirs) is the operator's or an admin's, never a token's"),
     ("/v1/access/enterprise/apps", "which apps an identity provider may sign people in to is the operator's"),
     ("/v1/access/enterprise/apps/{id}", "which apps an identity provider may sign people in to is the operator's"),
     ("/v1/access/enterprise/apps/{id}/rotate", "an enterprise app's credential is the operator's"),
@@ -2244,6 +2245,10 @@ static ROWS: &[Row] = &[
     // Ending a credential only takes access away: whoever could reveal it may.
     row("DELETE", "/v1/secrets/projects/{project}/leases/{id}", "secrets", REVEAL, one(&["project"], "project")),
     // Exporting an environment's folder shares it with another project.
+    // Sharing a folder with another project decides who reads it: roll secrets asks a standing
+    // admin for any new share, and their own signed-in session for a protected folder or one under
+    // a folder policy (D16). Not `.standing().session_only()` here: the row can't tell a protected
+    // folder from any other, and unsharing stays any admin's (a token ends a share in an incident).
     row("PUT", "/v1/secrets/projects/{project}/environments/{env}/exports", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")),
     // Who and what can read a folder: the project's credentials, as the tokens list (a project admin's).
     row("GET", "/v1/secrets/projects/{project}/environments/{env}/reach", "secrets", ADMIN, one(&["project"], "project")),
@@ -2549,6 +2554,11 @@ static ROWS: &[Row] = &[
     // grant that names some previews answers theirs and no others. The handler narrows by the
     // same decision before it pages them; this filters what it answers too.
     row("GET", "/v1/previews/projects/{project}/notes", "previews", R, Tgt::List { items: Some("notes"), id_field: "preview", kind: None }),
+    // A project's kept sessions across its previews (docs/previews.md, "Sessions kept without a
+    // note"): each is its preview's (`preview`), read by whoever reads that preview's notes, so a
+    // grant that names some previews answers theirs and no others. The handler narrows by the same
+    // decision before it pages them; this filters what it answers too.
+    row("GET", "/v1/previews/projects/{project}/sessions", "previews", R, Tgt::List { items: Some("sessions"), id_field: "preview", kind: None }),
     // A project's CI bypass secret for private previews: made (and shown once) is reveal.
     row("POST", "/v1/previews/projects/{project}/bypass", "previews", REVEAL, one(&["project"], "project")),
     row("GET", "/v1/previews/projects/{project}/bypass", "previews", ADMIN, one(&["project"], "project")),

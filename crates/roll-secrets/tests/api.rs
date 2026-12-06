@@ -1062,7 +1062,12 @@ impl roll_secrets::Deliver for Sent {
     fn check(&self, url: &str) -> roll_secrets::Result<()> {
         if url.starts_with("https://") { Ok(()) } else { Err(roll_secrets::Error::BadRequest("url is a public https:// URL".into())) }
     }
-    fn post(&self, _: &str, _: &str, _: &Secret, body: &Value) -> roll_secrets::Result<()> {
+    fn post(&self, url: &str, _: &str, _: &Secret, body: &Value) -> roll_secrets::Result<()> {
+        // A 429 with `Retry-After: 600`, as rolld reads one.
+        if url.starts_with("https://busy.example/") {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+            return Err(roll_secrets::Error::Throttled("busy.example answered 429 Too Many Requests".into(), roll_secrets::sinks::retry_after("600", now).unwrap()));
+        }
         self.0.lock().unwrap().push(body.clone());
         Ok(())
     }
@@ -1492,7 +1497,7 @@ impl roll_secrets::People for People {
         Ok(match user {
             "usr_ada" if !*self.disabled.lock().unwrap() => Some(roll_secrets::Person { admin: false, code_owner: Some("ada".into()) }),
             // Members of ada's projects (docs/members.md).
-            "usr_bob" | "usr_vic" | "usr_cat" => Some(roll_secrets::Person { admin: false, code_owner: None }),
+            "usr_bob" | "usr_vic" | "usr_cat" | "usr_lead" | "usr_former" => Some(roll_secrets::Person { admin: false, code_owner: None }),
             "usr_root" if !*self.root_disabled.lock().unwrap() => Some(roll_secrets::Person { admin: !*self.root_demoted.lock().unwrap(), code_owner: None }),
             _ => None,
         })
@@ -1787,6 +1792,10 @@ impl roll_auth::Grants for Granted {
         self.gate.owners.lock().unwrap().get(id).cloned()
     }
 
+    fn try_grants_of(&self, user: &str) -> Result<Vec<String>, String> {
+        Ok(self.gate.owners.lock().unwrap().iter().filter(|(_, u)| u.as_deref() == Some(user)).map(|(id, _)| id.clone()).collect())
+    }
+
     fn session(&self, user: &str) -> Option<roll_auth::Grant> {
         roll_secrets::People::person(&*self.people, user).ok().flatten()?;
         Some(self.gate.elevate(session_of(&self.ws, user)))
@@ -2028,6 +2037,21 @@ impl Api {
         self.ok(Method::PUT, &format!("/environments/{env}/policy"), Some(policy)).await;
         let (project, env, by) = (self.project.clone(), env.to_string(), by.to_string());
         self.db.write(move |c| c.execute("UPDATE environments SET notify_set_by_session = 0, notify_by = ? WHERE project_id = ? AND slug = ?", [&by, &project, &env])).unwrap();
+    }
+
+    /// `handle` joins this project as `role` (only `environments`, when given), invited by the
+    /// operator: a person who reviews change requests from their own session, as reviews are made.
+    async fn member(&self, handle: &str, role: &str, environments: Option<Vec<&str>>) {
+        let (s, inv) = self.call(Method::POST, &format!("/v1/workspace/projects/{}/invites", self.project), Some(json!({ "email": format!("{handle}@example.com"), "role": role, "environments": environments }))).await;
+        assert_eq!(s, StatusCode::CREATED, "{inv}");
+        let token = inv["url"].as_str().unwrap().split("token=").nth(1).unwrap().to_string();
+        let (s, m) = self.signed_in(handle, false, Method::POST, &format!("/v1/workspace/invites/{token}/accept"), None).await;
+        assert_eq!(s, StatusCode::OK, "{m}");
+    }
+
+    /// `handle`'s signed-in call to `path` in this project's secrets.
+    async fn as_member(&self, handle: &str, method: Method, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+        self.signed_in(handle, false, method, &format!("/v1/secrets/projects/{}{path}", self.project), body).await
     }
 
     /// As `usr_ada`, signed in and not an admin (the gate put her session on the request).
@@ -2668,8 +2692,12 @@ async fn protected_environments_take_change_requests_that_another_principal_appr
     let (s, _) = api.call(Method::POST, &format!("/environments/production/requests/{id}/review"), Some(json!({ "verdict": "approve" }))).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "the author doesn't approve their own request");
 
-    let reviewer = api.token(json!({ "name": "lead", "actions": ["read", "admin", "write"] }));
-    let (s, r) = api.req(Method::POST, &format!("/environments/production/requests/{id}/review"), Some(json!({ "verdict": "approve", "comment": "ok" })), Some(reviewer.as_str())).await;
+    // A review is a person's own signed-in call: never a token's.
+    let token = api.token(json!({ "name": "lead", "actions": ["read", "admin", "write"] }));
+    let (s, e) = api.req(Method::POST, &format!("/environments/production/requests/{id}/review"), Some(json!({ "verdict": "approve" })), Some(&token)).await;
+    assert_eq!((s, e["code"].as_str()), (StatusCode::FORBIDDEN, Some("needs_session")), "{e}");
+    api.member("lead", "admin", None).await;
+    let (s, r) = api.as_member("lead", Method::POST, &format!("/environments/production/requests/{id}/review"), Some(json!({ "verdict": "approve", "comment": "ok" }))).await;
     assert_eq!((s, r["state"].as_str()), (StatusCode::OK, Some("approved")));
     let r = api.ok(Method::POST, &format!("/environments/production/requests/{id}/apply"), None).await;
     assert_eq!(r["state"], "applied");
@@ -2686,8 +2714,8 @@ async fn protected_environments_take_change_requests_that_another_principal_appr
     let audit = api.ok(Method::GET, "/audit?action=approval", None).await;
     assert_eq!((audit[0]["action"].as_str(), audit[0]["summary"].as_str().map(|s| s.ends_with("without approval: the upstream key was revoked"))), (Some("approval.bypass"), Some(true)), "{audit}");
 
-    // One person is one approver: an admin's session and their own token don't make two approvals,
-    // and their own token doesn't approve a request they opened.
+    // One person is one approver: an admin's own token never adds a second approval to their
+    // session's, nor approves a request they opened.
     api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": true, "approvals": 2 }))).await;
     let own = api.gate.issue("root's own", roll_secrets::access::rule(&api.project, None, None, &[roll_secrets::Action::Read, roll_secrets::Action::Write, roll_secrets::Action::Admin]), Some("usr_root"));
     let as_root = async |method: Method, path: String, body: Option<Value>| api.signed_in("root", true, method, &format!("/v1/secrets/projects/{}/environments/production{path}", api.project), body).await;
@@ -2696,7 +2724,7 @@ async fn protected_environments_take_change_requests_that_another_principal_appr
     let (s, r) = as_root(Method::POST, format!("/requests/{id}/review"), Some(approve.clone())).await;
     assert_eq!((s, r["approvals"].as_i64()), (StatusCode::OK, Some(1)), "{r}");
     let (s, r) = api.req(Method::POST, &format!("/environments/production/requests/{id}/review"), Some(approve.clone()), Some(&own)).await;
-    assert_eq!((s, r["approvals"].as_i64(), r["state"].as_str()), (StatusCode::OK, Some(1), Some("open")), "{r}");
+    assert_eq!((s, r["code"].as_str()), (StatusCode::FORBIDDEN, Some("needs_session")), "{r}");
     let (_, r) = as_root(Method::POST, "/requests".into(), Some(json!({ "ops": [{ "op": "set", "key": "KEY", "value": "mine" }] }))).await;
     let mine = r["id"].as_str().unwrap().to_string();
     // It names the admin's person, not `operator`, and tells them it's theirs (no Approve).
@@ -2732,20 +2760,10 @@ async fn protected_environments_take_change_requests_that_another_principal_appr
     let r = api.ok(Method::POST, "/environments/staging/requests", Some(json!({ "path": "/payments/eu", "ops": [{ "op": "set", "key": "STRIPE", "value": "sk_1" }] }))).await;
     assert_eq!(r["gates"], json!([{ "path": "/payments", "approvals": 1, "approval_ttl_days": 7, "approved": 0 }]));
     let id = r["id"].as_str().unwrap();
-    let (s, r) = api.req(Method::POST, &format!("/environments/staging/requests/{id}/review"), Some(json!({ "verdict": "approve" })), Some(&reviewer)).await;
+    let (s, r) = api.as_member("lead", Method::POST, &format!("/environments/staging/requests/{id}/review"), Some(json!({ "verdict": "approve" }))).await;
     assert_eq!((s, r["state"].as_str()), (StatusCode::OK, Some("approved")));
     api.ok(Method::POST, &format!("/environments/staging/requests/{id}/apply"), None).await;
     assert_eq!(api.values("staging", "/payments/eu").await["values"]["STRIPE"], "sk_1");
-    // Protected as well: an admin of /payments only approves for its folder's gate, never for the
-    // environment's.
-    api.ok(Method::PUT, "/environments/staging/policy", Some(json!({ "protected": true, "approvals": 1 }))).await;
-    let folder_admin = api.token(json!({ "name": "payments", "environments": ["staging"], "paths": ["/payments"], "actions": ["read", "write", "admin"] }));
-    let r = api.ok(Method::POST, "/environments/staging/requests", Some(json!({ "path": "/payments/eu", "ops": [{ "op": "set", "key": "STRIPE", "value": "sk_2" }] }))).await;
-    let id = r["id"].as_str().unwrap();
-    let (s, r) = api.req(Method::POST, &format!("/environments/staging/requests/{id}/review"), Some(json!({ "verdict": "approve" })), Some(&folder_admin)).await;
-    assert_eq!((s, r["state"].as_str()), (StatusCode::OK, Some("open")), "{r}");
-    assert_eq!(r["gates"].as_array().unwrap().iter().map(|g| g["approved"].as_i64().unwrap()).collect::<Vec<_>>(), [0, 1], "the environment's gate, then /payments'");
-    api.ok(Method::PUT, "/environments/staging/policy", Some(json!({ "protected": false }))).await;
     // Nor by deleting the folder, or one above it.
     for folder in ["/payments", "/payments/eu"] {
         let (s, e) = api.call(Method::DELETE, &format!("/environments/staging/folders?path={folder}"), None).await;
@@ -3539,6 +3557,23 @@ async fn a_shared_value_opens_as_many_times_as_allowed_and_the_server_never_hold
     assert_eq!((list[0]["open"].as_bool(), list[0]["views_left"].as_i64()), (Some(false), Some(0)));
     let audit = api.ok(Method::GET, "/audit?action=share", None).await;
     assert_eq!(audit.as_array().unwrap().len(), 3, "created and opened twice");
+
+    // One `roll secrets share` made through `roll login` (her consented connection) is hers in
+    // the dashboard too: a developer, she revokes it from her session. A token with no person
+    // that may read the project can't.
+    let p = api.project.clone();
+    let (_, inv) = api.call(Method::POST, &format!("/v1/workspace/projects/{p}/invites"), Some(json!({ "email": "ada@example.com", "role": "developer" }))).await;
+    let invite = inv["url"].as_str().unwrap().split("token=").nth(1).unwrap().to_string();
+    assert_eq!(api.as_ada(Method::POST, &format!("/v1/workspace/invites/{invite}/accept"), None).await.0, StatusCode::OK);
+    api.set("staging", "FAKE_KEY", "fake-value").await;
+    let (cli, _) = api.gate.grant("roll login", roll_secrets::access::rule(&p, None, None, &[roll_secrets::Action::Read, roll_secrets::Action::Reveal]), Some("usr_ada"));
+    api.gate.signed_in(&cli, true);
+    let (s, hers) = api.req(Method::POST, "/shares", Some(json!({ "ciphertext": blob, "from": { "environment": "staging", "path": "/", "key": "FAKE_KEY" } })), Some(&cli)).await;
+    assert_eq!(s, StatusCode::CREATED, "{hers}");
+    let revoke = format!("/v1/secrets/projects/{p}/shares/{}", hers["id"].as_str().unwrap());
+    let reader = api.token(json!({ "name": "reader", "actions": ["read"] }));
+    assert_eq!(api.req(Method::DELETE, &revoke, None, Some(&reader)).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(api.as_ada(Method::DELETE, &revoke, None).await.0, StatusCode::NO_CONTENT);
 }
 
 /// docs/accounts.md, "Offboarding": a disabled person (an admin, SCIM) keeps their memberships,
@@ -3954,6 +3989,24 @@ async fn the_audit_log_exports_and_streams_to_a_sink_without_values() {
     let last: Vec<String> = batches(&id).last().unwrap()["events"].as_array().unwrap().iter().map(|e| e["action"].as_str().unwrap().to_string()).collect();
     assert_eq!(last[last.len() - 2..], ["secrets.write", "sink.delete"], "{last:?}");
     assert!(!api.ok(Method::GET, "/audit/sinks", None).await.to_string().contains(&id), "gone once it took them");
+    // An endpoint that answers 429 with `Retry-After` isn't tried again before then, past the
+    // first backoff's minute; a peer never asks for longer than the longest backoff, nor anything
+    // but seconds or a date.
+    let busy = api.ok(Method::POST, "/audit/sinks", Some(json!({ "url": "https://busy.example/roll" }))).await;
+    api.set("production", "BUSY", "x-busy").await;
+    api.db.write(|c| c.execute("UPDATE audit SET at = at - 60000", ())).unwrap();
+    let before = api.db.now_ms().unwrap();
+    sweep().await;
+    let listed = api.ok(Method::GET, "/audit/sinks", None).await;
+    let b = listed.as_array().unwrap().iter().find(|x| x["id"] == busy["id"]).unwrap();
+    let wait = b["retry_at"].as_i64().unwrap() - before;
+    assert!(b["status"] == "error" && (600_000..660_000).contains(&wait), "{b}");
+    let now = api.db.now_ms().unwrap();
+    let date = |ms: i64| httpdate::fmt_http_date(std::time::UNIX_EPOCH + std::time::Duration::from_millis(ms as u64));
+    use roll_secrets::sinks::retry_after;
+    assert!(retry_after(&date(now + 90_000), now).is_some_and(|w| (89_000..=90_000).contains(&w)));
+    assert_eq!((retry_after(&date(now - 90_000), now), retry_after(&date(now + 86_400_000), now)), (Some(0), Some(3_600_000)));
+    assert_eq!((retry_after("99999999999999999999999", now), retry_after("soon", now), retry_after("-5", now)), (Some(3_600_000), None, None));
 
     let (_, csv) = api.call(Method::GET, "/audit?format=csv", None).await;
     let csv = csv.as_str().unwrap();
@@ -4328,6 +4381,11 @@ async fn health_lists_every_finding_in_every_environment_worst_first() {
     // Across projects: this one, with its findings.
     let all = api.ok(Method::GET, "/v1/secrets/findings", None).await;
     assert_eq!((all.as_array().map(Vec::len), all[0]["project"].as_str(), all[0]["findings"].as_array().map(Vec::len)), (Some(1), Some(api.project.as_str()), Some(6)));
+    // Each project's Health is worked out once and kept until it changes, never as one caller's
+    // answer: the staging token's comes from what the operator's just did, and holds only staging.
+    let (_, theirs) = api.req(Method::GET, "/v1/secrets/findings", None, Some(t.as_str())).await;
+    let theirs = theirs[0]["findings"].as_array().unwrap();
+    assert!(!theirs.is_empty() && theirs.iter().all(|f| f["environment"] == "staging"), "{theirs:?}");
     // A server's credential under a name a framework sends to every browser: the write warns and
     // health flags it; a publishable key under the same prefix is left alone.
     let w = api.ok(Method::PUT, "/environments/development/secrets/NEXT_PUBLIC_STRIPE_KEY", Some(json!({ "value": "sk_live_51Hx9Q2aBcD7eFgH8iJkLmN" }))).await;
@@ -6697,8 +6755,8 @@ async fn a_sensitive_keys_value_reaches_only_roll_s_runtimes() {
     api.ok(Method::PUT, "/environments/staging/secrets/DB_URL?path=/tmp", Some(json!({ "value": "fake-approved" }))).await;
     let r = api.ok(Method::POST, "/environments/staging/requests", Some(json!({ "path": "/tmp", "ops": [{ "op": "move", "key": "DB_URL", "to": "/payments" }] }))).await;
     let id = r["id"].as_str().unwrap().to_string();
-    let reviewer = api.token(json!({ "name": "lead", "actions": ["read", "admin", "write"] }));
-    let (s, r) = api.req(Method::POST, &format!("/environments/staging/requests/{id}/review"), Some(json!({ "verdict": "approve" })), Some(&reviewer)).await;
+    api.member("lead", "admin", None).await;
+    let (s, r) = api.as_member("lead", Method::POST, &format!("/environments/staging/requests/{id}/review"), Some(json!({ "verdict": "approve" }))).await;
     assert_eq!((s, r["state"].as_str()), (StatusCode::OK, Some("approved")), "{r}");
     api.ok(Method::PUT, "/environments/staging/secrets/DB_URL?path=/tmp", Some(json!({ "value": "fake-swapped" }))).await;
     let (s, e) = api.call(Method::POST, &format!("/environments/staging/requests/{id}/apply"), None).await;
@@ -7296,7 +7354,7 @@ async fn a_signed_in_person_manages_only_their_own_projects_secrets() {
     // Anyone else's project doesn't exist for her, and searching finds only hers.
     assert_eq!(api.as_ada(Method::GET, &at(&api.project, "/environments"), None).await.0, StatusCode::NOT_FOUND);
     let (_, found) = api.as_ada(Method::GET, "/v1/secrets/search?key=STRIPE_KEY", None).await;
-    assert_eq!(found.as_array().map(|a| a.iter().all(|f| f["project"] == mine.as_str()) && a.len() == 1), Some(true), "{found}");
+    assert_eq!(found["places"].as_array().map(|a| a.iter().all(|f| f["project"] == mine.as_str()) && a.len() == 1), Some(true), "{found}");
     // Her canvas proves nothing about who owns what's on it: no sink or link to a product there.
     api.as_ada(Method::PUT, &format!("/v1/workspace/projects/{mine}/resources/bucket/someone-elses"), Some(json!({ "x": 0, "y": 0 }))).await;
     let (s, e) = api.as_ada(Method::POST, &at(&mine, "/audit/sinks"), Some(json!({ "url": "bucket:someone-elses" }))).await;
@@ -8203,18 +8261,46 @@ async fn a_key_is_found_in_every_project_the_caller_may_read() {
     api.ok(Method::PUT, &theirs, Some(json!({ "value": "sk_test_2" }))).await;
 
     let found = api.ok(Method::GET, "/v1/secrets/search?key=STRIPE_KEY", None).await;
-    let places: Vec<(&str, &str)> = found.as_array().unwrap().iter().map(|p| (p["project_name"].as_str().unwrap(), p["environment"].as_str().unwrap())).collect();
+    assert_eq!(found["truncated"], false, "{found}");
+    let places: Vec<(&str, &str)> = found["places"].as_array().unwrap().iter().map(|p| (p["project_name"].as_str().unwrap(), p["environment"].as_str().unwrap())).collect();
     assert_eq!(places.len(), 2, "{found}");
     assert!(places.contains(&("shop", "production")) && places.contains(&("billing", "development")));
     assert!(!found.to_string().contains("sk_"), "never a value");
-    // `_` is a character, not LIKE's wildcard.
-    let prefix = api.ok(Method::GET, "/v1/secrets/search?key=STRIPE_*", None).await;
-    let keys: Vec<&str> = prefix.as_array().unwrap().iter().map(|p| p["key"].as_str().unwrap()).collect();
-    assert!(keys.contains(&"STRIPE_WEBHOOK") && !keys.contains(&"STRIPEXKEY"), "{keys:?}");
-    // A token for one project finds only there.
+    // `_` is a character, not a wildcard, and a prefix is case-sensitive as keys are, on SQLite and Postgres alike.
+    let keys_of = |v: &Value| v["places"].as_array().unwrap().iter().map(|p| p["key"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let keys = keys_of(&api.ok(Method::GET, "/v1/secrets/search?key=STRIPE_*", None).await);
+    assert!(keys.contains(&"STRIPE_WEBHOOK".into()) && !keys.contains(&"STRIPEXKEY".into()), "{keys:?}");
+    assert_eq!(keys_of(&api.ok(Method::GET, "/v1/secrets/search?key=stripe_*", None).await), Vec::<String>::new());
+    // A token for one project finds only there, and one limited to some keys finds those.
     let t = api.token(json!({ "name": "ro", "actions": ["read"] }));
     let (_, mine) = api.req(Method::GET, "/v1/secrets/search?key=STRIPE_KEY", None, Some(t.as_str())).await;
-    assert_eq!(mine.as_array().unwrap().len(), 1);
+    assert_eq!(mine["places"].as_array().unwrap().len(), 1);
+    let keyed = roll_auth::scope::Rule { keys: Some(vec!["STRIPE_WEBHOOK".into()]), ..roll_secrets::access::rule(&api.project, None, None, &[roll_secrets::Action::Read]) };
+    let (keyed, _) = api.gate.grant("keyed", keyed, None);
+    let (_, its) = api.req(Method::GET, "/v1/secrets/search?key=STRIPE_*", None, Some(&keyed)).await;
+    assert_eq!(keys_of(&its), ["STRIPE_WEBHOOK"], "{its}");
+
+    // A prefix finds a person's own key among many other tenants' rows that sort before it (fake
+    // ones, past the most one search reads): only the projects she's in are read. Searching every
+    // project, the operator is told the answer is cut short.
+    let (_, hers) = api.as_ada(Method::POST, "/v1/workspace/projects", Some(json!({ "name": "ada-shop" }))).await;
+    let hers = hers["id"].as_str().unwrap().to_string();
+    assert_eq!(api.as_ada(Method::PUT, &format!("/v1/secrets/projects/{hers}/environments/development/secrets/STRIPE_KEY"), Some(json!({ "value": "fake-ada" }))).await.0, StatusCode::OK);
+    let env = api.db.read(|c| c.query_row("SELECT id FROM environments WHERE project_id = ? AND slug = 'development'", [api.project.as_str()], |r| r.get::<_, String>(0))).unwrap();
+    api.db
+        .write(move |c| {
+            c.execute(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100001)
+                 INSERT INTO secrets (id, project_id, env_id, path, key, owner, version, value, fp, comment, tags, link, link_state, updated_at, updated_by)
+                 SELECT 'sec_fake' || i, 'prj_0000fake', ?, '/', 'STRIPE_A' || i, '', 1, NULL, 'fake', '', '[]', NULL, NULL, 0, 'operator' FROM n",
+                [env.as_str()],
+            )
+        })
+        .unwrap();
+    let (s, found) = api.as_ada(Method::GET, "/v1/secrets/search?key=STRIPE_*", None).await;
+    assert_eq!((s, found["places"].as_array().map(|p| p.iter().map(|p| p["project"].as_str().unwrap()).collect::<Vec<_>>()), &found["truncated"]), (StatusCode::OK, Some(vec![hers.as_str()]), &json!(false)), "{found}");
+    let all = api.ok(Method::GET, "/v1/secrets/search?key=STRIPE_*", None).await;
+    assert_eq!((all["places"].as_array().unwrap().len(), &all["truncated"]), (500, &json!(true)));
 }
 
 /// Reach (docs/secrets.md, "Reach") names who and what can read a folder: tokens with what they may
@@ -8700,18 +8786,18 @@ async fn a_reference_read_once_reads_as_the_caller_and_is_audited_as_theirs() {
     assert_eq!(once.value.expose(), "fake-cf-staged");
 
     // An opt-in by change request applies once a folder's admin approves it, whoever applies it,
-    // and the audit row names the approver. An approving token that's revoked since, or an admin
+    // and the audit row names the approver. An approver removed from the project since, or an admin
     // demoted since, counts for nothing: not toward the gate, and not as the opt-in's authority.
     api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": true, "approvals": 1 }))).await;
     let (_, r) = api.req(Method::POST, "/environments/production/requests", Some(json!({ "ops": [{ "op": "set", "key": "CF_TOKEN", "tags": ["use-apps-dns"] }] })), Some(&writer)).await;
     let id = r["id"].as_str().unwrap();
-    let approve = async |token: &str| {
-        let (status, r) = api.req(Method::POST, &format!("/environments/production/requests/{id}/review"), Some(json!({ "verdict": "approve" })), Some(token)).await;
+    let approve = async |who: &str| {
+        api.member(who, "admin", None).await;
+        let (status, r) = api.as_member(who, Method::POST, &format!("/environments/production/requests/{id}/review"), Some(json!({ "verdict": "approve" }))).await;
         assert_eq!((status, r["state"].as_str()), (StatusCode::OK, Some("approved")), "{r}");
     };
-    let revoked = api.token(json!({ "name": "former lead", "actions": ["read", "admin", "write"] }));
-    approve(&revoked).await;
-    api.gate.tokens.lock().unwrap().remove(&revoked);
+    approve("former").await;
+    assert_eq!(api.call(Method::DELETE, &format!("/v1/workspace/projects/{}/members/usr_former", api.project), None).await.0, StatusCode::NO_CONTENT);
     let apply = async || api.req(Method::POST, &format!("/environments/production/requests/{id}/apply"), None, Some(&writer)).await;
     let (status, r) = apply().await;
     assert_eq!((status, r["code"].as_str()), (StatusCode::CONFLICT, Some("approval_required")), "{r}");
@@ -8720,11 +8806,11 @@ async fn a_reference_read_once_reads_as_the_caller_and_is_audited_as_theirs() {
     *api.people.root_demoted.lock().unwrap() = true;
     let (status, r) = apply().await;
     assert_eq!((status, r["code"].as_str()), (StatusCode::CONFLICT, Some("approval_required")), "{r}");
-    approve(&api.token(json!({ "name": "lead", "actions": ["read", "admin", "write"] }))).await;
+    approve("lead").await;
     let (status, r) = api.req(Method::POST, &format!("/environments/production/requests/{id}/apply"), None, Some(&writer)).await;
     assert_eq!((status, r["state"].as_str()), (StatusCode::OK, Some("applied")), "{r}");
     let applied = api.ok(Method::GET, "/audit?action=secrets.request", None).await;
-    assert!(applied[0]["summary"].as_str().unwrap().contains("; CF_TOKEN opted in for use-apps-dns (approved by token:"), "{applied}");
+    assert!(applied[0]["summary"].as_str().unwrap().contains("; CF_TOKEN opted in for use-apps-dns (approved by usr_lead"), "{applied}");
 }
 
 #[tokio::test]
@@ -9087,8 +9173,8 @@ async fn a_secret_request_lands_an_outside_value_once_as_a_change() {
     assert_eq!((cr["state"].as_str(), cr["by"].as_str(), cr["items"][0]["key"].as_str()), (Some("open"), Some("operator"), Some("PSP_KEY")));
     let (s, _) = api.call(Method::POST, &format!("/environments/production/requests/{request}/review"), Some(json!({ "verdict": "approve" }))).await;
     assert_eq!(s, StatusCode::FORBIDDEN);
-    let lead = api.token(json!({ "name": "lead", "actions": ["read", "write", "admin"] }));
-    api.req(Method::POST, &format!("/environments/production/requests/{request}/review"), Some(json!({ "verdict": "approve" })), Some(&lead)).await;
+    api.member("lead", "admin", None).await;
+    api.as_member("lead", Method::POST, &format!("/environments/production/requests/{request}/review"), Some(json!({ "verdict": "approve" }))).await;
     api.ok(Method::POST, &format!("/environments/production/requests/{request}/apply"), None).await;
     assert_eq!(api.values("production", "/payments").await["values"]["PSP_KEY"], "fake-psp-key");
 }
@@ -9774,6 +9860,14 @@ async fn members_reach_secrets_by_their_role() {
     assert!(s.is_success() && e["bypass"] == json!(["usr_cat"]), "{e}");
     let (s, e) = api.as_ada(Method::POST, &at(&format!("/environments/production/requests/{id}/apply")), Some(json!({ "bypass": true, "reason": "a fake outage" }))).await;
     assert!(s == StatusCode::FORBIDDEN && e["error"].as_str().unwrap().contains("bypass list"), "{s} {e}");
+    // Approved again, but its author has left since (72nd review, 2.1): it isn't applied on his
+    // word, and says so.
+    assert_eq!(api.as_ada(Method::POST, &at(&format!("/environments/production/requests/{id}/review")), Some(json!({ "verdict": "approve" }))).await.1["state"], "approved");
+    assert_eq!(api.as_ada(Method::DELETE, &format!("/v1/workspace/projects/{team}/members/usr_bob"), None).await.0, StatusCode::NO_CONTENT);
+    let (s, e) = api.as_ada(Method::POST, &at(&format!("/environments/production/requests/{id}/apply")), None).await;
+    assert!(s == StatusCode::CONFLICT && e["code"] == "stale" && e["error"].as_str().unwrap().contains("usr_bob"), "{s} {e}");
+    assert_eq!(api.as_ada(Method::GET, &request, None).await.1["state"], "stale");
+    assert_eq!(api.as_ada(Method::GET, &at("/environments/production/secrets/KEY/value"), None).await.1["value"], "prod");
     // A project bob isn't in is a 404 for him, as the workspace answers.
     assert_eq!(get("bob", format!("/v1/secrets/projects/{}/environments/development/secrets", api.project)).await.0, StatusCode::NOT_FOUND);
 }
@@ -9981,6 +10075,14 @@ async fn a_demotion_revokes_the_dynamic_credentials_the_new_role_no_longer_revea
     assert_eq!(api.fake.live_keys.lock().unwrap().len(), live - 1);
     let audit = api.ok(Method::GET, "/audit?action=lease.revoke", None).await;
     assert!(audit.to_string().contains("usr_bob may no longer reveal production"), "{audit}");
+    // Protecting development narrows him again, with no member event (72nd review, 1.2): a
+    // developer's role reaches only what isn't protected, so his lease there ends now too.
+    api.ok(Method::PUT, "/environments/development/policy", Some(json!({ "protected": true }))).await;
+    let leases = api.ok(Method::GET, "/leases", None).await;
+    assert!(leases.as_array().unwrap().iter().find(|l| l["id"] == issued[1].as_str()).is_some_and(|l| !l["revoked_at"].is_null()), "{leases}");
+    assert_eq!(api.fake.live_keys.lock().unwrap().len(), live - 2);
+    let audit = api.ok(Method::GET, "/audit?action=lease.revoke", None).await.to_string();
+    assert!(audit.contains("usr_bob may no longer reveal development:/, it was protected"), "{audit}");
 }
 
 /// docs/members-v1-1.md, "When a group loses a role": bob is an admin only through a group. What he
@@ -10209,10 +10311,11 @@ async fn what_a_member_did_through_their_token_follows_them() {
             v
         }
     };
-    // Through the token: share production with platform, a one-time share, a lease, a sink, a
-    // notify URL.
-    with(Method::PUT, "/environments/production/exports?path=/", json!([{ "project": platform }])).await;
-    api.ok(Method::PUT, &format!("/v1/secrets/projects/{platform}/environments/staging/imports?path=/"), Some(json!([{ "project": p, "environment": "production", "path": "/" }]))).await;
+    // Through the token: share staging with platform (production, protected, only from her own
+    // session), a one-time share, a lease, a sink, a notify URL.
+    api.set("staging", "DB", "prod-db").await;
+    with(Method::PUT, "/environments/staging/exports?path=/", json!([{ "project": platform }])).await;
+    api.ok(Method::PUT, &format!("/v1/secrets/projects/{platform}/environments/staging/imports?path=/"), Some(json!([{ "project": p, "environment": "staging", "path": "/" }]))).await;
     let imported = || {
         let (api, path) = (&api, format!("/v1/secrets/projects/{platform}/environments/staging/values"));
         async move { api.ok(Method::GET, &path, None).await }
@@ -10311,7 +10414,7 @@ async fn a_deleted_project_reads_as_unknown_and_comes_back_within_its_window() {
     // Nobody reads it: an unknown project, to the operator and to a token that could reveal it.
     assert_eq!(api.call(Method::GET, "/environments/production/values?path=/", None).await.0, StatusCode::NOT_FOUND);
     assert_eq!(api.req(Method::GET, "/environments/production/values?path=/", None, Some(&reader)).await.0, StatusCode::NOT_FOUND);
-    assert_eq!(api.ok(Method::GET, "/v1/secrets/search?key=STRIPE_KEY", None).await, json!([]));
+    assert_eq!(api.ok(Method::GET, "/v1/secrets/search?key=STRIPE_KEY", None).await["places"], json!([]));
     let deleted = api.ok(Method::GET, "/v1/secrets/deleted", None).await;
     assert_eq!((deleted[0]["project"].as_str(), deleted[0]["name"].as_str(), deleted[0]["deleted_by"].as_str()), (Some(api.project.as_str()), Some("shop"), Some("operator")), "{deleted}");
     assert_eq!(deleted[0]["purge_at"].as_i64().unwrap() - deleted[0]["deleted_at"].as_i64().unwrap(), 7 * 86_400_000);
@@ -10416,7 +10519,7 @@ async fn a_deleted_environment_reads_as_gone_comes_back_within_its_window_and_is
     // Nobody reads it, a reference to it says why, and its slug stays its own.
     assert_eq!(api.call(Method::GET, "/environments/staging/values?path=/", None).await.0, StatusCode::NOT_FOUND);
     assert_eq!(slugs(&api.ok(Method::GET, "/environments", None).await), ["development", "production"]);
-    assert_eq!(api.ok(Method::GET, "/v1/secrets/search?key=DB", None).await, json!([]));
+    assert_eq!(api.ok(Method::GET, "/v1/secrets/search?key=DB", None).await["places"], json!([]));
     let v = api.values("development", "/").await;
     assert!(v["problems"].to_string().contains("references staging, which was deleted; recover it or change the reference"), "{v}");
     let (s, e) = api.call(Method::POST, "/environments", Some(json!({ "slug": "staging" }))).await;
@@ -10482,8 +10585,8 @@ async fn an_environment_delete_its_write_refuses_revokes_nothing() {
     let id = r["request"]["id"].as_str().unwrap().to_string();
     let (s, e) = api.call(Method::POST, &format!("/environments/production/requests/{id}/apply"), None).await;
     assert_eq!((s, e["code"].as_str()), (StatusCode::CONFLICT, Some("approval_required")));
-    let reviewer = api.token(json!({ "name": "lead", "actions": ["read", "admin", "write", "delete"] }));
-    let (s, r) = api.req(Method::POST, &format!("/environments/production/requests/{id}/review"), Some(json!({ "verdict": "approve" })), Some(&reviewer)).await;
+    api.member("lead", "admin", None).await;
+    let (s, r) = api.as_member("lead", Method::POST, &format!("/environments/production/requests/{id}/review"), Some(json!({ "verdict": "approve" }))).await;
     assert_eq!((s, r["state"].as_str()), (StatusCode::OK, Some("approved")), "{r}");
     api.ok(Method::POST, "/environments", Some(json!({ "slug": "pv-1", "base": "production", "ttl_minutes": 60 }))).await;
     let (s, e) = api.call(Method::POST, &format!("/environments/production/requests/{id}/apply"), None).await;
@@ -11667,6 +11770,16 @@ async fn every_due_subscription_is_served_within_two_passes() {
     let p = team.clone();
     let starved: i64 = api.db.read(move |c| c.query_row("SELECT COUNT(*) FROM notifications WHERE project_id = ? AND delivered = 0", [&p], |r| r.get(0))).unwrap();
     assert_eq!(starved, 0, "every subscription told within two passes ({} mails)", fake.mails.lock().unwrap().len());
+    // A read moves the audit head but carries no event: no subscription is taken for it.
+    let taken = |p: String| api.db.read(move |c| c.query_row("SELECT MAX(due_at) FROM notifications WHERE project_id = ?", [&p], |r| r.get::<_, i64>(0))).unwrap();
+    for _ in 0..2 {
+        api.secrets.sweep_notifications().unwrap();
+    }
+    let was = taken(team.clone());
+    let (s, _) = api.as_ada(Method::GET, &at("/environments/production/values?path=/"), None).await;
+    assert!(s.is_success());
+    api.secrets.sweep_notifications().unwrap();
+    assert_eq!(taken(team.clone()), was, "a read makes no subscription due");
 }
 
 /// docs/members-v1-1.md, "What an elevation gives" (D16), as roll secrets reads it: an elevation
@@ -11742,12 +11855,20 @@ async fn an_elevated_admin_does_the_work_and_never_decides_for_others() {
     assert_eq!(vic(Method::PUT, set_imports, Some(imports.clone())).await.0, StatusCode::FORBIDDEN, "never sets a protected environment's imports");
     let (s, e) = api.req(Method::PUT, set_imports, Some(imports.clone()), Some(&admin)).await;
     assert_eq!((s, e["code"].as_str()), (StatusCode::FORBIDDEN, Some("needs_session")), "{e}");
+    // Nor shares protected production with another project (72nd review, 1.1): every reader of an
+    // importing folder there would read it.
+    let set_exports = "/environments/production/exports?path=/";
+    let to_p2 = json!([{ "project": p2 }]);
+    assert_eq!(vic(Method::PUT, set_exports, Some(to_p2.clone())).await.0, StatusCode::FORBIDDEN, "never shares a protected folder");
+    let (s, e) = api.req(Method::PUT, set_exports, Some(to_p2.clone()), Some(&admin)).await;
+    assert_eq!((s, e["code"].as_str()), (StatusCode::FORBIDDEN, Some("needs_session")), "{e}");
 
     // Made an admin for good, she does: reviews (which then count), sees decoys, bypasses, sets
     // production's imports.
     api.gate.elevated.lock().unwrap().clear();
     assert_eq!(api.call(Method::PATCH, &format!("/v1/workspace/projects/{p}/members/usr_vic"), Some(json!({ "role": "admin" }))).await.0, StatusCode::OK);
     assert_eq!(vic(Method::PUT, set_imports, Some(imports)).await.0, StatusCode::OK);
+    assert_eq!(vic(Method::PUT, set_exports, Some(to_p2)).await.0, StatusCode::OK);
     assert_eq!(api.values("production", "/").await["values"]["STAGING_ONLY"], "fake-staging-only");
     assert!(decoy_shown(&vic(Method::GET, "/environments/production/secrets", None).await.1));
     let (s, reviewed) = vic(Method::POST, &format!("{req}/review"), Some(json!({ "verdict": "approve" }))).await;
@@ -11777,12 +11898,16 @@ async fn an_elevated_admin_does_the_work_and_never_decides_for_others() {
     assert_eq!(s, StatusCode::OK, "{e}");
     let (_, env) = api.call(Method::GET, &format!("/v1/secrets/projects/{p2}/environments/production"), None).await;
     assert_eq!(env["protected"], true, "{env}");
+    let shared = format!("/v1/secrets/projects/{p2}/shared");
+    assert_eq!(api.call(Method::GET, &shared, None).await.1.as_array().map(Vec::len), Some(1));
     // Her approval stands while her role does: elevated back down to it, it no longer counts.
     assert_eq!(api.call(Method::PATCH, &format!("/v1/workspace/projects/{p}/members/usr_vic"), Some(json!({ "role": "developer" }))).await.0, StatusCode::OK);
     api.gate.elevated.lock().unwrap().insert("usr_vic".into(), roll_auth::roles::elevation_rules(&p, roll_auth::roles::Role::Admin, Some("production")));
     assert_eq!(api.call(Method::POST, &format!("{req}/apply"), None).await.0, StatusCode::CONFLICT, "an elevated approver counts for nothing");
     // Nor do the imports she chose: they follow her standing role, not the elevation.
     assert!(api.values("production", "/").await["values"].get("STAGING_ONLY").is_none(), "her imports end with her role");
+    // Nor the folder she shared: an elevation never brings it back.
+    assert_eq!(api.call(Method::GET, &shared, None).await.1, json!([]), "her export ends with her role");
 }
 
 /// 71st review, 1.2: a reject is a veto its author can't step around. Reopening drops every
@@ -11840,6 +11965,10 @@ async fn an_approver_who_left_is_mailed_nothing() {
     let policy = at("/environments/production/policy");
     let (s, e) = api.as_ada(Method::PUT, &policy, Some(json!({ "protected": true, "approvals": 1, "approvers": ["usr_zed_fake"] }))).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "not a member: {e}");
+    // Nor a group with nobody in it: its gate could never be met (72nd round, 71st 2.1's leftover).
+    let (_, g) = api.call(Method::POST, "/v1/workspace/groups", Some(json!({ "name": "fake-empty" }))).await;
+    let (s, e) = api.as_ada(Method::PUT, &policy, Some(json!({ "protected": true, "approvals": 1, "approvers": [format!("group:{}", g["id"].as_str().unwrap())] }))).await;
+    assert!(s == StatusCode::BAD_REQUEST && e["error"].as_str().is_some_and(|m| m.contains("nobody")), "{s} {e}");
     let (s, e) = api.as_ada(Method::PUT, &policy, Some(json!({ "protected": true, "approvals": 1, "approvers": ["usr_bob", "usr_cat"] }))).await;
     assert!(s.is_success(), "{e}");
     let (s, r) = api.as_ada(Method::POST, &at("/environments/production/requests"), Some(json!({ "ops": [{ "op": "set", "key": "API_TOKEN", "value": "fake-token-1" }] }))).await;

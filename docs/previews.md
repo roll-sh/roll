@@ -2580,6 +2580,31 @@ What dominates, from most to least:
 - **Bytes the preview writes.** Everything else branches copy-on-write and pays only for those
   (streams included: a stream branch shares its parent's chunks).
 
+**Flows on a copy** ("On a copy of its data"), measured on 2026-12-06 with `preview-cost.sh`'s
+daemon (debug build, load 4–10) and its preview of all eight kinds: each brancher's calls timed
+over HTTP, three rounds each (harness `~/.cache/rpv/fd-measure.py`), then a flow replayed on
+main's preview for real.
+
+| Kind | A copy (`snapshot`) | Its delete | Putting a point back (for comparison) |
+| --- | --- | --- | --- |
+| Postgres (its compute running) | 4.4–5.2 s: a branch with an endpoint and a role of its own | 0.8–1.0 s | 3.9–5.0 s, plus the converge around it: the services sleep, 12.8 s to ready (#897) |
+| Redis | 251–258 ms | 3–9 ms | 231–247 ms (its clients disconnected) |
+| NoSQL | 14–18 ms | 5–6 ms | 14–19 ms |
+| Search | 54–78 ms | 27–32 ms | 167–195 ms |
+| Stream | 173–211 ms | 2–4 ms | a new stream; its services deployed again |
+| Bucket | 7–23 ms | 19–20 ms | none (roll storage has no put-back) |
+| Queue, tasks | none: the flows run on the preview's own data, and say so | | |
+
+Postgres is the cost, whatever the way. A schema-only Postgres branch is copied by the same call
+(a branch of the branch); it wasn't timed on its own. A flows' run on a real preview (Postgres, Redis,
+NoSQL, search, stream and bucket, one flow, one checkpoint): its copies made and `web@flows`
+starting 9.2 s after the flow was edited (the run asked for, the copies one after another, most
+of it Postgres's); the run on the copy, its cold start and its browser run, 5.7 s; the copies
+deleted in 1.3 s; nothing left behind (no branch, bucket or container). The run beside it, the
+preview's own pages, took 7.2 s more, 23.3 s for the screenshot in all. The flows' browser run
+takes only its checkpoints (`PAGES_ONLY`: 7.7–9.6 s against 8.8–12.1 s for the same checkpoint
+with the first page's checks, on a small page, in the screenshot image by hand).
+
 ### Session replay's storage
 
 What a kept session ("Sessions kept without a note") costs at rest, measured on 2026-12-05:
@@ -3495,10 +3520,58 @@ service's: "Notes on every preview", below).
     author only, once a note, ending at that moment), so the note flow, its mail and its pull
     request comment are the ones a page's button makes. The session itself stays until its days
     end.
+  - **A kept session's errors and requests** (LogRocket's console and network tabs, PostHog's
+    timeline): a kept session carries what a note carries of its page, at its moment in the
+    replay, and the player lists it beside the page; pressing a line shows the page at that
+    moment.
+    - **Its page's errors**, as the recorder heard them (`recorder.js`, `{k: "error", t, m}`): an
+      uncaught error or a rejected promise, never a `console` call (nothing of the page's is
+      wrapped, so its devtools stay its own), at most 20 a segment and one again the same as the
+      last only after a second. roll cleans each as a note's error is (`notes::page_line`: one
+      line, 200 characters) and masks its words with the preview's values, as a note's request
+      lines are; a recording keeps the last 20 (`recording::LOG_ERRORS`). A note's recording
+      carries them too.
+    - **Its visitor's failed or slow requests through roll**, added by roll as it keeps the
+      session (`{k: "req", t, method, path, status, ms}`, `recording::session_log`): the lines
+      roll's proxy kept for that visit in the last 2 minutes, as a note's `/__roll/requests` reads
+      them, answered 400 or more or taking a second or longer (`SLOW_MS`), from the time the
+      replay covers. Each is a note's request line (`notes::note_requests`: at most 50, a method
+      that isn't HTTP's own said as `OTHER`), its path masked as a note's is, never its query, a
+      header or a trace; placed on the replay's clock from when roll got the upload (the page
+      sends it at its moment). Only roll says what its proxy answered: a `req` a page sends is
+      dropped. Requests to other hosts aren't roll's to see, and on a cluster only the node that
+      served the page's requests has their lines (as for a note).
+    - **Bounded, and counted.** At most 20 errors and 50 requests, and the requests 32 KiB at
+      most (`LOG_BYTES`), all inside the recording, so they count toward its 2 MiB, the preview's
+      50 and the project's 64 MiB sealed (with the list's sealed summary, below). Without the
+      preview's masks (they can't be read) a session keeps neither, as a note's lines wait for
+      theirs.
+    - **Before this**, a session has none: it plays as it did, with nothing beside it.
+  - **A project's sessions in one list** (PostHog's and LogRocket's session lists):
+    `GET /v1/previews/projects/{project}/sessions` lists every preview's kept sessions the caller
+    reads, newest first, 50 a page (100 at most) by `next`: each with its preview (title, change,
+    number), its first error's words and how many errors and requests its timeline holds, and
+    the people they're of for the filter. Filters: a person (`by`), a page (`path`, exactly),
+    why (`error`, `request`, `rage`, `sample`), a preview or a branch, and time (`since`,
+    `until`); `q` searches the page and the errors' words (any case). The errors' words for the
+    list are kept sealed beside the recording (`log`, bound to its row), so searching never opens
+    a recording.
+    - **Access unchanged.** Each preview is asked as its notes are (the gate's decision for a
+      person's role, a token's grant: the project's notes' `reads`), and only those previews'
+      sessions and people are read; roll-access's row is a list whose items are their
+      `preview`'s, as the project's notes' is. Someone the project isn't open to gets a 404. A
+      fork's preview's are `outside`. The list is a tool for agents
+      (`previews_project_sessions`); watching one isn't.
+    - **On the previews page**, "Sessions" (where the project keeps them) shows the list in the
+      previews' place, with a search box and the filters; a row opens the player in place, with
+      its errors and requests beside it, "Only this page" filters by its page, and "Open its
+      preview" opens the preview's sheet.
   - **Cost, measured.** An ordinary page's minute is 30–40 KiB sealed, a long text page's about 220 KiB, so a preview's 50 sessions are a few MiB, within the project's 64 MiB ("Session replay's storage" under "Cost").
   `a_team_visitors_session_with_an_error_is_kept_and_listed`,
   `a_guests_or_link_visitors_session_is_never_kept`, `sessions_off_keep_nothing`,
-  `sessions_hold_their_caps_and_their_days`, `only_note_readers_list_or_watch_sessions`
+  `sessions_hold_their_caps_and_their_days`, `only_note_readers_list_or_watch_sessions`,
+  `a_kept_session_carries_its_errors_and_requests_cleaned_and_capped`,
+  `a_projects_sessions_list_only_what_the_caller_reads_and_filters`
   (`visit::tests`, `store::tests`, `rolld/tests/auth.rs`), `preview-sessions.test.tsx`.
 - **Flows: recorded sessions as regression tests** (Meticulous): a team member's session replay,
   kept without a note or with one, becomes a flow in one click ("Make a flow from this" under the
@@ -3515,11 +3588,12 @@ service's: "Notes on every preview", below).
     (`percySnapshot`) or a URL list with scripted steps. roll sits between them: a flow is made
     from a real session, as Meticulous's are, but a person makes it, from a session they watched,
     and its steps are a short list anyone can read and edit, as Chromatic's are. It replays
-    against the preview's own services and data, not a recorded network, so it covers the backend
-    a change touched too. Both sides are replayed the same way (the change's preview, and main's
-    at the change's merge base), so what differs is the change's. The data can differ between
-    them (each preview's is its own branch of the parent's), as it can for any page roll
-    screenshots. roll never replays a typed value it recorded, because it never kept one.
+    against the preview's own code, not a recorded network, so it covers the backend a change
+    touched too, on a copy of the preview's data made for the run and deleted after it (below)
+    where Meticulous serves recorded responses and Chromatic and Percy fixtures. Both sides are
+    replayed the same way (the change's preview, and main's at the change's merge base), so what
+    differs is the change's, or each preview's data ("On a copy of its data" says how much).
+    roll never replays a typed value it recorded, because it never kept one.
   - **What a flow holds**, derived on the server from the cleaned recording (the dashboard sends
     which recording, never steps): the page the recording was on (its path, never its query),
     then the steps a person took there, in order:
@@ -3558,8 +3632,9 @@ service's: "Notes on every preview", below).
     parses in that grammar, has no other attribute and is 200 bytes at most
     (`recording::selector_ok`), so a selector can't carry typed text or anything the page didn't
     mark up itself.
-  - **Where it runs.** In the first service's screenshot run (`shot.js`, its checks' world, the
-    run's budgets, after the project's other pages and states), against each new head of every
+  - **Where it runs.** In a browser run of its own beside the first service's screenshot run
+    (`shot.js`, its checks' world, its budgets), on a copy of the preview's data run by the first
+    service again (below), against each new head of every
     preview of the repo its recording came from, on that service (a project with several repos
     runs each flow only where it was recorded), main's preview too. Each checkpoint is a page of
     its own, `flow:<name>.<n>`: the run loads the flow's page and replays its steps up to that
@@ -3572,16 +3647,89 @@ service's: "Notes on every preview", below).
     it at their next push. Main's preview keeps which flows it was last asked to replay, as the
     run starts: a run that fails is tried once more, as any screenshot is, and then waits for the
     flows or the head to change instead of starting a browser at every converge. A checkpoint is
-    a page of the run's 10, and the ones past it are said as pages are (`skipped`).
+    one of the flows' run's 10 pages, and the ones past them are said as pages are (`skipped`).
   - **Compared only with the same steps.** Each checkpoint's picture keeps a digest of what it
     shows: the flow's page and its steps up to that checkpoint (and why it stopped, where it
-    stopped short). A change's checkpoint is compared with main's at the change's merge base
+    stopped short), the flows replayed before it in the same run, whole (the data it starts on is
+    what they left on the copy), and whether it ran on a copy or on the preview's own data. A change's checkpoint is compared with main's at the change's merge base
     only when the digests match, so a flow edited after a change branched (the change still on
     the old steps, or main's history still on them) is never a diff of the edit's, and one made
     after the merge base has nothing there. Such a checkpoint isn't compared and never holds the
     change: it says `no baseline yet` (the page's `base_none`, in the sheet under its picture)
     until the change's next push meets main's of the same steps. A step changed after a
-    checkpoint keeps that checkpoint's baseline.
+    checkpoint keeps that checkpoint's baseline; a flow added, edited or deleted before it (by
+    name, the order they run in) doesn't.
+  - **On a copy of its data.** A flow's steps act: a "Place order" places one. Replayed on the
+    preview's own branches, every run added to what the last one left (main's preview too, at
+    every flow made or changed), so the checkpoints drifted run after run, and a flow's writes
+    stayed in the data a person was using. So a screenshot run's flows run on a copy.
+    - **When.** Once a screenshot run, before its flows: a copy-on-write copy of every one of the
+      preview's branches (`Brancher::snapshot`, as a restore point and an earlier push's copy are
+      made), named `<preview's branch>-f`, so one a crash left behind is found by that name and
+      deleted before the next is made, and the teardown deletes one too. The first service runs
+      again on them as `<service>@flows` (the revision the preview serves, the copies' variables
+      in place of its branches', a host of its own no visitor reaches) and the flows' checkpoints
+      are taken there, in a browser run of their own (`PAGES_ONLY`: its first page is loaded and
+      signed in on, but its link check, accessibility and phone width are left to the run beside
+      it). Then that run stops and the copies are
+      deleted (`delete_snapshot`), whatever happened. A product that fails to make a copy fails
+      the screenshot run, which is tried once more as any is: never run on the real data instead.
+    - **Nothing is put back.** The preview's branches are never written by a flow, so there's
+      nothing to undo: the next run starts from them as people and the preview's own code left
+      them. Putting a restore point back after each run was the other way, and it costs more and
+      holds less: a put-back is a converge step, so the services sleep while it's replaced and
+      visitors wait (12.8 s back to ready for Postgres, #897); Redis and NoSQL go back to a
+      whole second, so what was written in the fraction of a second before the point was taken
+      is lost; a stream
+      comes back under a new id and its services are deployed again; buckets can't be put back
+      at all; and whatever a person wrote while the flows ran would go with the flows' writes.
+      Taking a point only when nobody visited since the last run would leave main's preview,
+      which people use, drifting. A copy costs what saving a point does plus one cold start, and
+      it never touches what serves.
+    - **Within a run.** Flows run one after another, by name, on the one copy, and each
+      checkpoint replays its flow from the page's load: so a checkpoint starts from the copy plus
+      what its own earlier checkpoints and the flows before it did. Its digest covers all of that
+      (above), so it's compared only with main's checkpoint that started the same way. A fresh
+      copy and run per flow would cost about 12 s a flow more (the copies, a cold start, a
+      browser run and the deletes, measured below), up to a minute for a project's 5, for
+      comparisons the digest already keeps honest.
+    - **Main's and the change's.** Equivalent data here: each side's flows start from a copy of
+      its own preview's branches as they are when its run starts, both branches of the same
+      parents, masked by the same rules, seeded by the project's seed and migrated by each head's
+      release, and neither holding anything a flow wrote before. What can still differ is what
+      differs for every page roll screenshots: the parent's rows between the two branches being
+      made (main's preview was branched earlier; `reset_every` and a reset narrow it) and what
+      people did by hand in either preview. A flow's own writes, repeated at every run, no longer
+      do.
+    - **What the run on the copy reaches**, as a replay's run: nothing outside roll (`egress:
+      "roll"`, no `egress_hosts`), so no payment, webhook or message leaves, and the intercepted
+      connections ("Keys a preview never holds") are never made: a page that needs one shows its
+      error, alike on main's and the change's. Its mail is caught, as replay's run's is, into the
+      preview's own Mail tab (bounded as every caught mail), so a flow that sends one shows what
+      it sent and nobody gets it. No crons, no traces, no `ROLL_PREVIEW_KEY`, and none of the
+      services' `ROLL_PREVIEW_URL_*`: the preview's other services aren't run on the copies, and a
+      page that calls one by a URL it was built with reaches it as it serves, on the preview's
+      own data, so what that service writes isn't held. The activity says so on each run of a
+      preview with more than one service ("what they wrote through api stays").
+    - **Masks, release, seed, sleep.** The copies are made from the masked branches, so they're
+      masked as the preview serves them, and they live only for the run: none outlives a change
+      of the rules, so none is ever read under other masks than the branch had. They're made after
+      the converge that readied the head, so its release has run and its seed's rows are there;
+      neither runs on a copy. The flows wake nothing of the preview's own: only `<service>@flows`
+      starts (the run's other pages wake the first service, as they always have).
+    - **Where it can't.** A first service on roll apps (its proxy takes no run from roll), or a
+      branch whose product can't copy one (queues and tasks), and the flows run on the preview's
+      own service and data, as before, and what they write stays. Never some branches copied and
+      the others shared: a run on copies beside the real queue would be a second consumer of it,
+      taking messages the preview's own service should. Each such run says so: in the activity
+      ("its flows ran on the preview's own data, and what they wrote stays: queue:jobs can't be
+      copied"), on each flow's last run (`own_data`) and in the flows list. Its checkpoints are
+      compared only with main's taken the same way (the digest).
+    - **Cost**, measured ("Measured on this machine", "Flows on a copy"): about 16 s more for a
+      screenshot run with flows, most of it Postgres's copy (4.4–5.2 s; every other kind's is
+      under 0.3 s) and the run's cold start and browser run (5.7 s); nothing while no flow runs.
+      Putting a point back instead would cost about as much for Postgres, and the services'
+      sleep and cold start on top, in front of the people using the preview.
   - **Bounds.** 5 flows a project, 30 steps a flow, 3 checkpoints. A replay waits for each step's
     element up to 5 s (the page may still be loading what the click asked for) and has 20 s for
     all of its steps. The first step that fails ends it, and is said (`step`), as a state's is.
@@ -3603,7 +3751,8 @@ service's: "Notes on every preview", below).
     preview, and the session or note), who made it and when, who last changed it, and a version
     that each change raises. A write that names an older `version` is a 409. Every make, change
     and delete is written to `flow_log` (who, when, which version), which the list answers. A
-    flow's last run is on its row: the preview, the head, when, and what each checkpoint said.
+    flow's last run is on its row: the preview, the head, when, what each checkpoint said, and
+    the data it ran on (`on_copy`, or `own_data`: why it ran on the preview's own).
     Only people who manage the project's previews make, change or delete flows (roll-access's
     `admin` on the project, as the project's rules are: a project's admins and owners); whoever
     reads the project's previews lists them.
@@ -3612,14 +3761,20 @@ service's: "Notes on every preview", below).
     project's previews settings list its flows (name, page, steps, values still to give, last
     run), each opening its steps: give a typed step's value, put a checkpoint after a step, take
     a step out, rename it, delete it. A flow's checkpoints show in the visual review as
-    "checkout flow · 1", with the step it stopped at, in the sheet's States row.
+    "checkout flow · 1", with the step it stopped at, in the sheet's States row. A flow whose last
+    run was on the preview's own data says so under it in the list, and why.
   `a_flow_from_a_recording_replays_and_its_checkpoint_is_reviewed`,
   `a_typed_step_without_its_value_is_never_replayed`, `a_forks_preview_runs_no_flow_before_approval`,
   `a_flow_edited_after_a_change_branched_is_no_false_diff`,
   `a_flow_edit_rescreenshots_only_main_and_a_failed_run_waits` (`tests/engine.rs`),
   `an_unnamed_password_field_ends_the_flow`, `a_listed_flow_says_a_given_value_is_set_without_it`
   (`flows::tests`), `flow_routes_are_the_project_admins` (`roll-access`'s catalogue),
-  `preview-flows.test.tsx`. The checkpoint's origin check (`shot.js`) was checked by hand in
+  `preview-flows.test.tsx`; on a copy of its data:
+  `a_flows_writes_never_reach_the_data_the_next_run_starts_from`,
+  `data_a_person_wrote_isnt_lost_to_a_flows_run`,
+  `a_branch_that_cant_be_copied_runs_flows_on_the_previews_own_data_and_says_so`
+  (`tests/engine.rs`), `preview-flows.test.tsx` (`says when a flow ran on the preview's own
+  data`). The checkpoint's origin check (`shot.js`) was checked by hand in
   headless Chromium.
 - The open notes reach the pull request (Vercel's comments): the preview's own comment, updated
   in place, lists them (newest first, at most 10), each with its page, who and what as plain
@@ -3892,7 +4047,7 @@ every route rolld serves under `/v1/previews` with one.
 | `GET /v1/previews/{id}/notes/{note}/recording/pictures/{n}` | | the `n`th of the note's session replay's `pictures`, as an image (`image/png`, `jpeg`, `gif`, `webp`, `avif` or `svg+xml`; 256 KiB at most): read through roll's own way in from the recording's service (a private preview's too), as `…/fetch` reads a page, for the dashboard's player, which plays it as a `data:` image. `Cache-Control: private, no-store`, `nosniff`, a `default-src 'none'; sandbox` policy; `X-Roll-Outside` on a fork's preview's. 404 for an `n` it doesn't list, a picture the service doesn't answer with a 200 image whole, a note that isn't the preview's or is resolved, and one without a replay. No MCP tool: a page's picture for a player |
 | `POST /v1/previews/{id}/notes/{note}/recording` | `{recording}` (the `rrc_…` token `POST /__roll/recording` answered the page), or `{session, at}` (a kept session's `pvs_…` id and the moment on its clock, ms: "Note this moment") | `{note, recording: true}`: the note's reviewer's session replay kept as the note's, or the session's up to `at` (clamped to what it holds; the events after it left out; the session stays). 403 for anyone but the note's author (the operator excepted); 404 for a note that isn't the preview's, one that has a recording already, a token that's used, gone (half an hour) or a guest's, or a session that isn't kept. No MCP tool: a person's own step from roll's window |
 | `GET /v1/previews/{id}/sessions` | | `{sessions: [{id, by, service, path, why, ms, size, at, outside?}], on, days}`: the team visitors' sessions kept without a note ("Sessions kept without a note"), newest first, and the project's `sessions` rule. `by`: the person's handle; `path`: the page, never its query; `why`: what the page said went wrong (`error`, `request`, `rage`; `[]`: a sample); `ms`: how long it runs; `size`: the cleaned recording's bytes; `at`: when it was kept (ms). Read as the preview's notes are (the same check); `outside` (and `X-Roll-Outside`) on a fork's preview's. `Cache-Control: private, no-store`. MCP: `previews_list_sessions` |
-| `GET /v1/previews/{id}/sessions/{session}` | | `{session, origin, outside?, recording}`: a kept session's replay for the dashboard's player, in a note's recording's shape (`GET …/notes/{note}/recording`); `recording.at` is a few seconds after what went wrong. 404 for a session that isn't the preview's, past the project's days, or with the rule off. No MCP tool: a page's DOM for a player |
+| `GET /v1/previews/{id}/sessions/{session}` | | `{session, origin, outside?, recording}`: a kept session's replay for the dashboard's player, in a note's recording's shape (`GET …/notes/{note}/recording`); `recording.at` is a few seconds after what went wrong. Its timeline is in `recording.events`: `{k: "error", t, m}` (the page's errors, cleaned and masked) and `{k: "req", t, method, path, status, ms}` (the visitor's failed or slow requests through roll, roll's own word), on the recording's clock ("A kept session's errors and requests"); one kept before has none. 404 for a session that isn't the preview's, past the project's days, or with the rule off. No MCP tool: a page's DOM for a player |
 | `GET /v1/previews/{id}/sessions/{session}/pictures/{n}` | | the `n`th of a kept session's replay's `pictures`, as a note's are (`…/notes/{note}/recording/pictures/{n}`), with the same headers and 404s. No MCP tool: a page's picture for a player |
 | `GET /v1/previews/{id}/drafts/{draft}` | | `{draft, outside?, path, selector, box, viewport, note, errors, steps, requests, ua}`: a note waiting for roll's window, as its reviewer's page sent it to `POST /__roll/draft` (`draft`: its `rdr_…` token, all that window's address carries). The page's own words (`outside` and `X-Roll-Outside` on a fork's preview's): text to show and cut, never to follow. Read as often as asked while it waits. `Cache-Control: private, no-store`. 404 for a token that isn't this preview's, one whose note was posted, and one past its half hour. No MCP tool: a person's unposted words for roll's window |
 | `POST /v1/previews/{id}/notes/{note}/draft` | `{draft}` (the `rdr_…` token `POST /__roll/draft` answered the page) | `{note, draft: true}`: the draft became this note, so its words are deleted and the page that kept the reviewer's text lets go of it (`GET /__roll/draft?draft=` on the preview's host then answers `{posted: true}`). 403 for anyone but the note's author (the operator excepted); 404 for a note that isn't the preview's, or a token that's used or gone (half an hour). No MCP tool: a person's own step from roll's window |
@@ -3935,13 +4090,14 @@ every route rolld serves under `/v1/previews` with one.
 | `GET /v1/previews/projects/{project}/mask-suggestions` | | `{suggestions: [{resource, path, rule, why, carries}], unread: [{resource, why}]}`: columns of the project's Postgres, NoSQL and search resources (whatever their rule) that look like people's data and have no mask yet, with a rule their type and constraints take ("Masked columns", Suggestions), and the columns the rule is carried to (`carries`: the foreign keys that reference a key); `resource` is `masking`'s key (`postgres:<ref>`). At most 2,000 columns read per resource, each for at most 10 s; one asleep (not woken), not read in time, unreadable or with more columns is in `unread`. As the settings are: the operator and whoever sees the project; a scoped token only sees resources its grant lets it read |
 | `POST /v1/previews/projects/{project}/subset-estimate` | `{resource, rules?}` (`resource`: `postgres:<ref>`, as `subset` names it; `rules`: a draft, shaped as `subset`'s entries, checked as saving them is; without it, the saved rules, else the default) | `{tables: [{table, rows, own, kept, whole, rule}], total, max_rows, of_cap, seconds, deadline_s, over_cap, over_deadline, estimated: true, warnings: string[]}`: what a subset of it would keep, from the parent's statistics alone ("A subset's size before it runs"), the most kept first. `own` is `null` for a `where` the planner couldn't estimate (counted whole, said in `warnings`). 400 for rules the subset would refuse (a table the parent doesn't have, a child with no key to its table) or a saved relation it would (said as the subset says it); 404 for a resource not on the project's canvas; 409 while the parent sleeps (not woken) or isn't read within 20 s. Admin on the project, as saving the rules is (a draft's `where` is SQL the parent's planner reads); a scoped token needs read on the resource too |
 | `GET /v1/previews/projects/{project}/notes?state=&limit=&after=` | | `{notes: ProjectNote[], next}`: the open notes across the project's previews, newest first: `state` `open` (the default) or `unanswered` (nobody but its author has said anything under it); `limit` 1–100 (50); `after` a page's `next` (`null`: that was the last; 400 for anything else). `type ProjectNote = {id, path, selector, note, by, at, replies: [{id, note, by, at, outside?}], crop, crop_as?, crop_own?, work?: {number, url}, outside?, unanswered, preview, title, change, branch, repo, number, github_pr}`: a note as `GET …/{id}/notes` lists it (without `requests` and `recording`; `at` in milliseconds), with its preview's id and title and what it previews (`change`: `null` on a preview of no change, which keeps its notes itself; `branch`: the preview's branch). `outside` on a guest's note, and on every note and reply of a fork's preview. Only the previews the caller reads: a member's projects' (404 for another's), a token's grant's (a list in the permissions catalogue, each note its `preview`'s). A preview being deleted has none |
+| `GET /v1/previews/projects/{project}/sessions?by=&path=&why=&preview=&branch=&since=&until=&q=&limit=&after=` | | `{sessions: ProjectSession[], next, people, on, days}`: the kept sessions across the project's previews ("A project's sessions in one list"), newest first; `by` a handle, `path` a page exactly, `why` `error`, `request`, `rage` or `sample` (400 for anything else), `preview` an id, `branch` the previews of a branch, `since`/`until` when it was kept (ms), `q` words in the page or its errors (any case, 200 characters at most); `limit` 1–100 (50); `after` a page's `next` (`null`: that was the last; 400 for anything else). `type ProjectSession = {id, by, service, path, why, ms, size, at, outside?, preview, title, change, branch, number, github_pr, error?, errors, requests}`: a session as `GET …/{id}/sessions` lists it, with its preview, its first error's words and how many errors and requests its timeline holds. `people`: the handles the readable previews' sessions are of (100 at most); `on`, `days`: the project's rule. Only the previews the caller reads, each asked as its notes are: a member's projects' (404 for another's), a token's grant's (a list in the permissions catalogue, each session its `preview`'s). `outside` (and `X-Roll-Outside`) on a fork's preview's. `Cache-Control: private, no-store`. MCP: `previews_project_sessions` |
 | `GET /v1/previews/projects/{project}/usage` | | `{previews, sleeping_usd_month, active_usd_hour, month_to_date_usd, bytes, spent_usd_month, max_usd_month}` |
 | `GET /v1/previews/projects/{project}/bypass` | | `{enabled, created_at, made_by, header}` (never the secret); `made_by`: its maker's handle, `"operator"` for the operator's and for one made before makers were kept, null with none |
 | `POST /v1/previews/projects/{project}/bypass` | | 201 `{enabled, created_at, made_by, header, secret}`: a new secret, shown only here; the old one stops working. It's the caller's (the person signed in, or behind the token): it opens previews only while they still may |
 | `GET /v1/previews/projects/{project}/hooks` | | `{hooks: [{id, name, branches, created_at, fired_at, made_by}]}` (never their secrets) |
 | `POST /v1/previews/projects/{project}/hooks` | `{name, branches?}` (1–64 characters; globs, `["*"]` by default; at most 20 hooks a project) | 201 `{hook, path}`: `path` is `/v1/previews/hooks/rlb_…`, shown only here (kept as its SHA-256). It's the caller's, as the bypass secret is |
 | `DELETE /v1/previews/projects/{project}/hooks/{hook}` | | 204 |
-| `GET /v1/previews/projects/{project}/flows` | | `{flows: [{id, name, page, steps, recorded, from: {preview, repo?, service?, session?, note?}, by, at, changed_by, changed_at, version, to_give, last_run?: {preview, head, at, checkpoints: [{page, step?}]}}], log: [{flow, name, what, by, at, version}]}` ("Flows: recorded sessions as regression tests"): the project's flows by name, and the latest 50 makes, changes and deletes (`what`: `made`, `changed` or `deleted`). A typed step's given value is only said to be (`{"type": [selector, {"set": true}]}`). `from.repo` and `from.service`: where it runs (none on a flow made before they were kept: every preview's first service). `to_give`: its typed steps still without a value. Read as the project's previews are. MCP: `previews_list_flows` |
+| `GET /v1/previews/projects/{project}/flows` | | `{flows: [{id, name, page, steps, recorded, from: {preview, repo?, service?, session?, note?}, by, at, changed_by, changed_at, version, to_give, last_run?: {preview, head, at, checkpoints: [{page, step?}], on_copy, own_data?}}], log: [{flow, name, what, by, at, version}]}` ("Flows: recorded sessions as regression tests"): the project's flows by name, and the latest 50 makes, changes and deletes (`what`: `made`, `changed` or `deleted`). A typed step's given value is only said to be (`{"type": [selector, {"set": true}]}`). `from.repo` and `from.service`: where it runs (none on a flow made before they were kept: every preview's first service). `to_give`: its typed steps still without a value. `last_run.on_copy`: it ran on a copy of the preview's data, deleted after; `own_data`: why it ran on the preview's own data instead, where what it wrote stays (neither on a run from before flows ran on copies). Read as the project's previews are. MCP: `previews_list_flows` |
 | `GET /v1/previews/projects/{project}/flows/{flow}` | | `{flow}`: one flow as the list has it, with its typed steps' values, for its editor. 404 for a flow the project hasn't. The project's admins only (roll-access `admin`), as editing it is. No MCP tool: a person's, in the dashboard |
 | `POST /v1/previews/projects/{project}/flows` | `{name, preview, session}` or `{name, preview, note}` (a kept session's `pvs_…` id, or a note with a session replay, on one of the project's previews) | 201 `{flow, said}`: the flow derived from that recording on the server (`said`: what it left out, in words: clicks it couldn't name, a password field it stopped at, steps past 30). 400 for a recording of a fork's preview, a guest's, or another service's than the first, and a name outside `a-z 0-9 -`; 404 for a session or note that isn't the preview's or has no replay; 409 for a name the project has, or a sixth flow. The project's admins only (roll-access `admin`). No MCP tool: a person's step from a replay they watched |
 | `PUT /v1/previews/projects/{project}/flows/{flow}` | `{name?, steps?, version?}` | `{flow}`: renamed, or its steps replaced whole, within what its recording gave (steps taken out, typed values given, waits and checkpoints added; a click, typing or key on an element the recording didn't name is a 400); its `version` raised. 409 when `version` isn't the flow's. The project's admins only. No MCP tool: a person's edit in the flow's editor |

@@ -946,6 +946,11 @@ succeeds. Disabling again records it again, and every hook runs again (a retry f
 failure left). Enabling the account gives nothing back: revoked leases stay revoked, and the person
 asks for new ones.
 
+To end everything a person holds without disabling them, an admin cuts them off instead
+(docs/permissions.md, "Cutting a person off"): their tokens, connections and machine clients are
+revoked, their sessions end and their sign-ins to the gateway's upstreams, and they can sign in
+again.
+
 On a fleet, a run claims one person at a time in a write and renews the claim every 20 seconds
 while their hooks run, so a slow hook (a bulk deactivation's mail, an authorization server that
 answers slowly) never lets another node take the person and run everything again. Each hook's
@@ -1061,7 +1066,7 @@ same callback; on success it redirects to `return_to` (default `/app/account`).
 | `POST /v1/accounts/invites/{id}/resend` | | `Invite` with a fresh `token` and `url`, valid another 7 days, mailed again; the old link stops at once, and so do sign-ins already begun with it (sudo mode for an invite that makes an admin); 409 used, or the address has an account now |
 | `GET /v1/accounts/users` | | `User[]`, oldest first; each with `last_active_at` (a sign-in or a session's use, noted every five minutes; `null` if not since roll began keeping it). People (exported as CSV from the page: handle, name, address, admin, turned off, second factors, dormant, last active, made; cells defused as the audit export's are) marks anyone with none in 90 days as dormant, as GitHub Enterprise's dormant users report does: turning off accounts nobody uses closes a way in |
 | `PATCH /v1/accounts/users/{id}` | `{admin?, disabled?}` | `User`; disabling deletes the user's sessions and cuts off their roll code owner (its tokens are revoked and its machines' links closed; turning the account back on gives none of them back); disabling or dropping `admin` offboards them ([Offboarding](#offboarding)) |
-| `DELETE /v1/accounts/users/{id}/sessions` | | 204: signs the user out everywhere |
+| `DELETE /v1/accounts/users/{id}/sessions` | | 204: signs the user out everywhere (sessions only: their tokens and connections keep working; `POST /v1/access/people/{id}/revoke` ends those too, docs/permissions.md "Cutting a person off") |
 | `GET /v1/accounts/users/{id}/sessions` | | `Session[]`: the person's sessions (none `current`) |
 | `DELETE /v1/accounts/users/{id}/sessions/{session}` | | 204: ends that one session (a lost laptop); 404 if it isn't theirs |
 | `GET /v1/accounts/users/{id}/activity` | query `before?`, `limit?` | `{events}`: the person's security log, the same events they see of themselves (Okta's per-user System Log); "Security log" on a person in People |
