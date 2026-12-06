@@ -635,3 +635,30 @@ fn restarted_trees_follow_another_sessions_ddl() {
     assert_eq!(run(&mut a, 5, 1).unwrap_err(), "relation \"hist\" does not exist");
     assert_eq!(one(&mut a, "SELECT bal FROM acc WHERE id = 5"), Some(Value::Int8(5)));
 }
+
+/// The unnamed portal (`session::Portals`' slot): each Bind replaces it, a named portal stays
+/// beside it until a Close ends it.
+#[test]
+fn each_bind_replaces_the_unnamed_portal() {
+    use pg_engine::session::Outcome;
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = engine_session(open_store(dir.path()), "kept");
+    a.query("CREATE TABLE acc (id int PRIMARY KEY, bal bigint NOT NULL)").unwrap();
+    a.query("INSERT INTO acc VALUES (1, 1)").unwrap();
+    let rows = |o: (Outcome, bool)| match o.0 {
+        Outcome::Done(q) => format!("{:?}", q.rows),
+        _ => String::new(),
+    };
+    a.query("BEGIN").unwrap();
+    a.parse_message("q", "SELECT bal + $1 FROM acc WHERE id = 1", &[]).unwrap();
+    a.bind_message("", "q", vec![Some(b"100".to_vec())], &[], Vec::new(), false).unwrap();
+    a.bind_message("p", "q", vec![Some(b"200".to_vec())], &[], Vec::new(), false).unwrap();
+    a.bind_message("", "q", vec![Some(b"300".to_vec())], &[], Vec::new(), false).unwrap();
+    assert_eq!(rows(a.execute_portal("", 0).unwrap()), format!("{:?}", [[Value::Int8(301)]]));
+    assert_eq!(rows(a.execute_portal("p", 0).unwrap()), format!("{:?}", [[Value::Int8(201)]]));
+    a.close_portal("p").unwrap();
+    let Err(e) = a.execute_portal("p", 0) else { panic!("portal p ran after its Close") };
+    assert_eq!(e.into_data().message, "portal \"p\" does not exist");
+    a.sync().unwrap();
+    a.query("COMMIT").unwrap();
+}
