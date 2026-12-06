@@ -272,6 +272,32 @@ async fn every_control_plane_route_needs_the_operator_token() {
     assert!(wrong.is_empty(), "{} routes misbehave:\n{}", wrong.len(), wrong.join("\n"));
     let code: serde_json::Value = http.get(format!("{api}/v1/code")).header("cookie", &cookie).send().await.unwrap().json().await.unwrap();
     assert_eq!((code["auth"]["caller"]["kind"].as_str(), code["auth"]["caller"]["owner"].as_str()), (Some("owner"), Some("ada")), "{code}");
+    // An admin's session acts as the operator (docs/accounts.md): no route the operator's token
+    // opens answers it 401 or 403, the products' own credential routes included (the tasks
+    // tenants once did, and the dashboard sent its admin to sign in again every few seconds).
+    let root = sign_in_as(&http, &api, &home.path().join("outbox"), "root@example.com", true).await;
+    // A gateway's link takes only its own token or a workload's login: every session is refused
+    // there, as the operator's token is (docs/secrets.md, "Gateways").
+    let as_admin = routes.iter().filter(|(h, route, access)| h == "api" && !access.starts_with("product:") && !access.starts_with("public:") && route != "/v1/secrets/gateways/{id}/connect");
+    let mut wrong: Vec<String> = futures_util::stream::iter(as_admin)
+        .map(|(host, route, access)| {
+            let (http, api, root) = (&http, &api, &root);
+            async move {
+                let path = concrete(route);
+                let status = match http.get(format!("{api}{path}")).header("cookie", root).send().await {
+                    Ok(r) => status_of(r).await,
+                    Err(e) if e.is_timeout() => 0,
+                    Err(e) => panic!("GET {path}: {e}"),
+                };
+                matches!(status, 401 | 403).then(|| format!("{host} {route} ({access}): {status} with an admin's session"))
+            }
+        })
+        .buffer_unordered(8)
+        .filter_map(|wrong| async move { wrong })
+        .collect()
+        .await;
+    wrong.sort();
+    assert!(wrong.is_empty(), "{} routes refuse an admin:\n{}", wrong.len(), wrong.join("\n"));
     // A WebSocket upgrade is a GET, past the CSRF check: one riding a session opens only from the
     // dashboard (a page on the API's own site, a preview's or an app's, can't open a shell or a
     // tunnel as the person); a token's opens whatever its origin, as the CLIs' do.
@@ -778,10 +804,15 @@ async fn every_control_plane_route_needs_the_operator_token() {
 /// Invite `email` with the operator's token and sign in by email code (from the outbox): the
 /// session cookie, as `name=value`.
 async fn sign_in(http: &reqwest::Client, api: &str, outbox: &std::path::Path, email: &str) -> String {
+    sign_in_as(http, api, outbox, email, false).await
+}
+
+/// [`sign_in`], as an admin when `admin`.
+async fn sign_in_as(http: &reqwest::Client, api: &str, outbox: &std::path::Path, email: &str, admin: bool) -> String {
     let invite: serde_json::Value = http
         .post(format!("{api}/v1/accounts/invites"))
         .bearer_auth(TOKEN)
-        .json(&serde_json::json!({ "email": email }))
+        .json(&serde_json::json!({ "email": email, "admin": admin }))
         .send()
         .await
         .unwrap()

@@ -8,7 +8,7 @@
 
 import { useEffect, useSyncExternalStore } from "react";
 import type { SessionState, SignInAnswer } from "./accounts-api";
-import { notifyTokenChanged, setCsrf, withSession } from "./code-token";
+import { forgetOperatorToken, notifyTokenChanged, operatorHeaders, setCsrf, setSignedInCheck, withSession } from "./code-token";
 import { withReauth } from "./reauth";
 import { ROLL_API } from "./roll-api";
 
@@ -28,12 +28,15 @@ export function accountsCall<T>(method: string, path: string, body?: unknown): P
   return withReauth(() => callOnce<T>(method, path, body));
 }
 
+// With the operator's token kept (no person signed in), it's the caller here as on every product:
+// it invites the first person (`/dashboard/people`).
 async function callOnce<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const headers = { ...operatorHeaders(), ...(body === undefined ? {} : { "content-type": "application/json" }) };
   const res = await fetch(
     `${ROLL_API}/v1/accounts${path}`,
     withSession({
       method,
-      headers: body === undefined ? undefined : { "content-type": "application/json" },
+      headers: Object.keys(headers).length ? headers : undefined,
       body: body === undefined ? undefined : JSON.stringify(body),
       cache: "no-store",
     }),
@@ -86,8 +89,13 @@ export function refreshSession(): Promise<void> {
   return loading;
 }
 
-/** Take an answer from a sign-in route as the session now. */
+// A 401 sends to sign-in only when nobody is signed in now (`requestSignIn`).
+setSignedInCheck(() => refreshSession().then(() => state.status === "signed_in"));
+
+/** Take an answer from a sign-in route as the session now. A person's own sign-in replaces an
+ *  operator token this browser kept: from now on it acts as them. */
 export function acceptSignIn(answer: SignInAnswer) {
+  forgetOperatorToken();
   set(answer);
   notifyTokenChanged();
 }
