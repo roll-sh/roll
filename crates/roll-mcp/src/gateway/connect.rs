@@ -527,12 +527,21 @@ impl Gateway {
     /// every connection of theirs ends as a `drop` by `offboarding`, and each authorization server
     /// is told its tokens are done with. roll accounts' outbox runs this until it succeeds.
     pub async fn person_offboarded(self: &Arc<Self>, user: &str) -> Result<(), String> {
+        self.drop_person(user, "offboarding").await.map(|_| ())
+    }
+
+    /// Every connection of `user`'s ended as a `drop` by `by` (offboarding, or an admin cutting
+    /// them off: docs/permissions.md, "Cutting a person off"), each authorization server told its
+    /// tokens are done with. How many ended; one already gone isn't counted.
+    pub async fn drop_person(self: &Arc<Self>, user: &str, by: &str) -> Result<usize, String> {
         let (a, u) = (self.access.clone(), user.to_string());
         let theirs = blocking(move || a.connections_of(&u)).await.map_err(|e| e.to_string())?;
+        let mut n = 0;
         for c in theirs {
             match self.read(&c.upstream).await {
-                Ok((up, _)) => match self.end(&up, user, "drop", "offboarding").await {
-                    Ok(()) | Err(Error::NotFound(_)) => {}
+                Ok((up, _)) => match self.end(&up, user, "drop", by).await {
+                    Ok(()) => n += 1,
+                    Err(Error::NotFound(_)) => {}
                     Err(e) => return Err(e.to_string()),
                 },
                 // Gone with its upstream (removing one drops its connections).
@@ -540,7 +549,7 @@ impl Gateway {
                 Err(e) => return Err(e.to_string()),
             }
         }
-        Ok(())
+        Ok(n)
     }
 
     /// End a person's connection (`what`: their own `disconnect`, the operator's `drop`): the row
