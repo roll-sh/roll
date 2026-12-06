@@ -13,7 +13,6 @@ use std::sync::Arc;
 
 /// Reads of values over this many days count as use.
 const UNREAD_DAYS: i64 = 90;
-const READS_MAX: i64 = 100_000;
 
 #[derive(Clone, Copy, Debug, Serialize, serde::Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[serde(rename_all = "snake_case")]
@@ -53,6 +52,12 @@ pub enum Issue {
     /// newest backup in its bucket is older than it should be. `key` is the bucket, `environment`
     /// and `path` empty, `detail` the run's error. Gone at the next good run.
     BackupFailing,
+    /// An audit sink whose deliveries have failed for over 30 minutes (its endpoint refuses or
+    /// doesn't answer, its token ended, its bucket left the canvas, its maker may no longer
+    /// manage the project): the SIEM is missing the project's audit rows, which wait for it. `key`
+    /// is the sink's id, `environment` and `path` empty, `detail` its host and last error. Only for
+    /// the project's admins. Gone once a delivery works, or it's paused or deleted.
+    SinkFailing,
     /// Its value stopped working outside roll. A SaaS rotator's registered credential too (`key`
     /// its name, `environment` empty): roll can't issue or revoke its keys any more.
     Expired,
@@ -86,15 +91,20 @@ pub enum Issue {
     /// …/kubernetes/{id}`, a project admin's) ends it. `key` is the cluster's name, `environment`
     /// and `path` empty.
     KubernetesUnscoped,
-    /// A sync or a workload identity whose maker is the operator account: made from an admin's
-    /// session before makers were people, so it would act after they're demoted or can't sign
-    /// in. Re-saving it from a person's session binds it to them. `key` is the sync's or the
-    /// identity's id (the identity's `environment` and `path` are empty).
+    /// A sync, a workload identity or an audit sink whose maker is the operator account: made
+    /// from an admin's session before makers were people, so it would act after they're demoted
+    /// or can't sign in. Re-saving it from a person's session binds it to them. `key` is its id
+    /// (an identity's or a sink's `environment` is empty, its `path` `/`).
     OperatorMade,
     /// A sync whose maker may no longer push it (gone, or no longer allowed to make it: an admin
     /// made developer), so it stopped: its target keeps what it had. `key` is the sync's id,
     /// `detail` why. Making it again from someone who may resumes it.
     SyncStopped,
+    /// A key tagged `sensitive` after a sync pushed it: the sync never pushes it again (only roll's
+    /// runtimes get a sensitive key), and never deletes it either, so the target still holds its
+    /// last value in plain text. `key` is the sync's id, `detail` the key, its name there and what
+    /// to do (delete it there, rotate it).
+    SyncHoldsSensitive,
     /// Every sync goes to a local fake (rolld's `ROLL_SECRETS_SYNC_FAKE`, local development only):
     /// nothing reaches the real platforms. `detail` names the fake; `environment`, `path` and `key`
     /// are empty. Gone once the server runs without it.
@@ -142,7 +152,7 @@ impl Issue {
     pub fn level(self) -> Level {
         match self {
             Issue::Leaked | Issue::DecoyUsed => Level::Critical,
-            Issue::Expired | Issue::Missing | Issue::Exposed | Issue::Public | Issue::SyncStopped | Issue::BackupFailing | Issue::SyncsFaked => Level::Serious,
+            Issue::Expired | Issue::Missing | Issue::Exposed | Issue::Public | Issue::SyncStopped | Issue::SyncHoldsSensitive | Issue::BackupFailing | Issue::SinkFailing | Issue::SyncsFaked => Level::Serious,
             _ => Level::Warning,
         }
     }
@@ -277,38 +287,29 @@ impl Secrets {
         let dek = self.project(project)?;
         let now = self.db.now_ms()?;
         let empty = dek.fingerprint("");
-        type Row = (String, String, String, String, Option<String>, Option<String>, i64, Option<i64>, Option<String>, Option<String>, String, i64);
-        let (envs, rows, reads) = self.db.read(|c| {
+        // Each key's last read, wherever it was read through (`Secrets::note_read`): a column of its
+        // row, never a scan of the audit log.
+        type Row = (String, String, String, String, Option<String>, Option<String>, i64, Option<i64>, Option<String>, Option<String>, String, i64, Option<i64>);
+        let (envs, rows) = self.db.read(|c| {
             let envs: Vec<envs::EnvRow> = envs::all(c, project)?.into_iter().filter(|e| e.kind == Kind::Standard).collect();
             let rows: Vec<Row> = c.query(
-                "SELECT env_id, path, key, fp, link, refs, updated_at, expires_at, weak, public, tags, version FROM secrets WHERE project_id = ? AND owner = '' ORDER BY path, key",
+                "SELECT env_id, path, key, fp, link, refs, updated_at, expires_at, weak, public, tags, version, last_read_at FROM secrets WHERE project_id = ? AND owner = '' ORDER BY path, key",
                 [project],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?)),
             )?;
-            let reads: Vec<(String, String, String)> = c.query(
-                "SELECT env, path, keys FROM audit WHERE project_id = ? AND at >= ? AND action IN ('secrets.reveal', 'secrets.export', 'secrets.resolve', 'secrets.revalidate', 'secrets.totp', 'sync.push') ORDER BY id DESC LIMIT ?",
-                params![project, now - UNREAD_DAYS * 86_400_000, READS_MAX],
-                |r| Ok((r.get::<_, Option<String>>(0)?.unwrap_or_default(), r.get::<_, Option<String>>(1)?.unwrap_or_default(), r.get(2)?)),
-            )?;
-            Ok::<_, crate::Error>((envs, rows, reads))
+            Ok::<_, crate::Error>((envs, rows))
         })?;
         let slug: HashMap<&str, &envs::EnvRow> = envs.iter().map(|e| (e.id.as_str(), e)).collect();
         // Decoys, for the admins: their use first, and no staleness or disuse (nobody should read one).
         let admin = self.sees_decoys(project, caller);
         let used = if admin { self.used_decoys(project)? } else { vec![] };
         let decoys: HashSet<(String, String, String)> = if admin && exempt { self.live_decoys(project)? } else { HashSet::new() };
-        let mut read: HashSet<(String, String, String)> = HashSet::new();
-        for (env, path, keys) in reads {
-            for k in from_json::<Vec<String>>(&keys) {
-                read.insert((env.clone(), path.clone(), k));
-            }
-        }
         // Plain keys (configuration, `names::PLAIN`) are never exposed, weak or in the browser.
         let config = |tags: &str| crate::names::plain(&from_json::<Vec<String>>(tags));
         // Stored values of unprotected environments, by fingerprint: where a protected one's also is.
         // (environment, folder) of each: access is checked where the copy actually is.
         let mut unprotected: HashMap<&str, BTreeSet<(&str, &str)>> = HashMap::new();
-        for (env_id, at, _, fp, link, refs, .., tags, _) in &rows {
+        for (env_id, at, _, fp, link, refs, .., tags, _, _) in &rows {
             if let Some(e) = slug.get(env_id.as_str())
                 && !e.protected
                 && !config(tags)
@@ -375,7 +376,7 @@ impl Secrets {
             out.push(Finding { issue: Issue::KubernetesUnscoped, environment: String::new(), path: String::new(), key: name, detail, owner: None, decoy: None, leak: None, dismissed: None, version: None });
         }
         let mut have: HashSet<(String, String, String)> = HashSet::new();
-        for (env_id, path, key, fp, link, refs, updated_at, expires_at, weak, public, tags, version) in &rows {
+        for (env_id, path, key, fp, link, refs, updated_at, expires_at, weak, public, tags, version, last_read_at) in &rows {
             let Some(e) = slug.get(env_id.as_str()) else { continue };
             let config = config(tags);
             have.insert((e.slug.clone(), path.clone(), key.clone()));
@@ -426,7 +427,8 @@ impl Secrets {
             {
                 add(Issue::Stale, format!("unchanged for over {d} days"));
             }
-            if !decoy && !read.contains(&(e.slug.clone(), path.clone(), key.clone())) && now - updated_at > UNREAD_DAYS * 86_400_000 {
+            let unread = |since: i64| now - since > UNREAD_DAYS * 86_400_000;
+            if !decoy && unread(*updated_at) && last_read_at.is_none_or(unread) {
                 add(Issue::Unread, format!("not read in {UNREAD_DAYS} days"));
             }
         }
@@ -535,7 +537,8 @@ impl Secrets {
         type Failed = Vec<(String, String, String, String)>;
         let (failing, unrevoked): (Failed, Failed) = self.db.read(|c| {
             Ok::<_, crate::Error>((
-                c.query("SELECT env_id, path, key, rotation_error FROM secrets WHERE project_id = ? AND owner = '' AND rotation_error IS NOT NULL", [project], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?,
+                // Only a linked key is rotated (an unlinked one's old failure isn't one).
+                c.query("SELECT env_id, path, key, rotation_error FROM secrets WHERE project_id = ? AND owner = '' AND rotation_error IS NOT NULL AND link IS NOT NULL", [project], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?,
                 // A retired credential's lease names no key: its link's field says what it was.
                 c.query(
                     "SELECT env_id, COALESCE(path, '/'), key, link, revoke_error FROM leases WHERE project_id = ? AND revoked_at IS NULL AND revoke_error IS NOT NULL",
@@ -575,7 +578,7 @@ impl Secrets {
             }
         }
         // What acts later made as the operator account (syncs, identities, folder shares, open secret
-        // requests and share links, gateways, ACME bindings and placeholders), and the personal
+        // requests and share links, gateways, ACME bindings, placeholders and audit sinks), and the personal
         // values it was given: an admin's session before it recorded the person, or the
         // deployment's own token. Nothing tells which, so both are flagged. Not dynamic leases:
         // the deployment's token takes many as `operator`, and an old admin-made one ends at its
@@ -584,7 +587,7 @@ impl Secrets {
         fn made(c: &code_sql::Conn<'_>, sql: &str, p: impl code_sql::Params) -> code_sql::Result<Made> {
             c.query(sql, p, |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
         }
-        let (syncs, identities, exports, asks, shares, gateways, bindings, placeholders, unowned) = self.db.read(|c| {
+        let (syncs, identities, exports, asks, shares, gateways, bindings, placeholders, unowned, sinks) = self.db.read(|c| {
             Ok::<_, crate::Error>((
                 made(c, "SELECT e.slug, s.path, s.id, s.kind FROM syncs s JOIN environments e ON e.id = s.env_id AND e.forgotten_at IS NULL WHERE s.project_id = ? AND s.created_by = 'operator' ORDER BY s.id", [project])?,
                 made(c, "SELECT '', '/', id, name FROM identities WHERE project_id = ? AND created_by = 'operator' ORDER BY id", [project])?,
@@ -596,6 +599,9 @@ impl Secrets {
                 made(c, "SELECT e.slug, p.path, p.id, p.key FROM placeholders p JOIN environments e ON e.id = p.env_id AND e.forgotten_at IS NULL WHERE p.project_id = ? AND p.issued_by = 'operator' AND p.revoked_at IS NULL AND p.expires_at > ? ORDER BY p.id", params![project, now])?,
                 // Personal values from before they were a person's (`access::UNOWNED`): nobody reads them.
                 made(c, "SELECT e.slug, s.path, s.key, '' FROM secrets s JOIN environments e ON e.id = s.env_id AND e.forgotten_at IS NULL WHERE s.project_id = ? AND s.owner = ? ORDER BY e.position, s.path, s.key", params![project, crate::access::UNOWNED])?,
+                // Audit sinks an admin's session made before sinks recorded the person: they stream
+                // the audit log whoever that admin is now. Not a closing one: it goes by itself.
+                made(c, "SELECT '', '/', id, url FROM audit_sinks WHERE project_id = ? AND created_by = 'operator' AND (stop IS NULL OR stop <> 'close') ORDER BY id", [project])?,
             ))
         })?;
         let in_folder = [(syncs, "sync"), (exports, "export"), (asks, "ask"), (placeholders, "placeholder"), (unowned, "personal")].into_iter().flat_map(|(rows, kind)| rows.into_iter().map(move |r| (r, kind)));
@@ -622,6 +628,13 @@ impl Secrets {
         for (env, path, id, kind, why) in stopped {
             if caller.allows(Action::Read, &Scope::at(project, &env, &path)) {
                 out.push(Finding { issue: Issue::SyncStopped, environment: env, path, key: id, detail: format!("{kind} sync stopped: {why}"), owner: None, decoy: None, leak: None, dismissed: None, version: None });
+            }
+        }
+        // Keys made sensitive after a sync pushed them: still at its target.
+        for s in self.sensitive_at_targets(project, caller)? {
+            for (key, name) in &s.held {
+                let detail = format!("{key} is sensitive, but {} sync {} pushed it before and the target still holds it as {name}: roll never pushes or deletes it now; delete {name} there, and rotate {key} if its value matters", s.kind, s.sync);
+                out.push(Finding { issue: Issue::SyncHoldsSensitive, environment: s.environment.clone(), path: s.path.clone(), key: s.sync.clone(), detail, owner: None, decoy: None, leak: None, dismissed: None, version: None });
             }
         }
         // Every sync goes to a local fake: never silent.
@@ -653,6 +666,9 @@ impl Secrets {
                 let detail = format!("the last scheduled backup failed: {error}");
                 out.push(Finding { issue: Issue::BackupFailing, environment: String::new(), path: String::new(), key: bucket, detail, owner: None, decoy: None, leak: None, dismissed: None, version: None });
             }
+            for (id, detail) in self.failing_sinks(project, now)? {
+                out.push(Finding { issue: Issue::SinkFailing, environment: String::new(), path: String::new(), key: id, detail, owner: None, decoy: None, leak: None, dismissed: None, version: None });
+            }
             for (id, detail) in self.refused_identities(project)? {
                 out.push(Finding { issue: Issue::IdentityRefused, environment: String::new(), path: String::new(), key: id, detail, owner: None, decoy: None, leak: None, dismissed: None, version: None });
             }
@@ -667,6 +683,13 @@ impl Secrets {
             }
             for (env, path, id, name) in gateways {
                 out.push(Finding { issue: Issue::OperatorMade, environment: env, path, key: id, detail: format!("gateway {name} added by the operator account: add it again from a person's session to bind it to them"), owner: None, decoy: None, leak: None, dismissed: None, version: None });
+            }
+            // An admin's: sinks are an admin's to see and set up.
+            if caller.allows(Action::Admin, &Scope::whole(project)) {
+                for (env, path, id, url) in sinks {
+                    let detail = format!("audit sink to {} made by the operator account: it streams the audit log whoever made it; add it again from a person's session (that records them as its maker), then delete this one", crate::sinks::host(&url));
+                    out.push(Finding { issue: Issue::OperatorMade, environment: env, path, key: id, detail, owner: None, decoy: None, leak: None, dismissed: None, version: None });
+                }
             }
             for (env, path, id, ca) in bindings {
                 out.push(Finding { issue: Issue::OperatorMade, environment: env, path, key: id, detail: format!("ACME binding on CA {ca} made by the operator account: its key gets certificates whoever made it; make a new one from a person's session and revoke this one"), owner: None, decoy: None, leak: None, dismissed: None, version: None });
@@ -848,6 +871,32 @@ pub(crate) fn chrono_day(ms: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
+/// The secrets-last-read migration: each key's `last_read_at` from the reads the audit log holds
+/// for its own folder over the last [`UNREAD_DAYS`], as health counted them before the column.
+pub(crate) fn backfill_last_read(c: &code_sql::Conn<'_>) -> code_sql::Result<()> {
+    let since = code_sql::now_ms() - UNREAD_DAYS * 86_400_000;
+    let reads: Vec<(String, String, String, String, i64)> = c.query(
+        "SELECT project_id, env, path, keys, MAX(at) FROM audit WHERE at >= ? AND env IS NOT NULL AND path IS NOT NULL
+         AND action IN ('secrets.reveal', 'secrets.export', 'secrets.resolve', 'secrets.revalidate', 'secrets.totp', 'sync.push') GROUP BY project_id, env, path, keys",
+        [since],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    )?;
+    let mut last: HashMap<(String, String, String, String), i64> = HashMap::new();
+    for (project, env, path, keys, at) in reads {
+        for k in from_json::<Vec<String>>(&keys) {
+            let e = last.entry((project.clone(), env.clone(), path.clone(), k)).or_default();
+            *e = (*e).max(at);
+        }
+    }
+    for ((project, env, path, key), at) in last {
+        c.execute(
+            "UPDATE secrets SET last_read_at = ? WHERE project_id = ? AND path = ? AND key = ? AND env_id IN (SELECT id FROM environments WHERE project_id = ? AND slug = ?) AND (last_read_at IS NULL OR last_read_at < ?)",
+            params![at, project, path, key, project, env, at],
+        )?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -857,3 +906,4 @@ mod tests {
         assert_eq!(super::chrono_day(951_782_400_000), "2000-02-29");
     }
 }
+

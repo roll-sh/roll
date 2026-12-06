@@ -107,6 +107,53 @@ impl LinkProvider for FakePg {
     }
 }
 
+/// A fake platform that holds variables by target and name, ignoring case as GitHub does:
+/// `THEIRS` at every target is the team's own. It follows roll's rule for a platform that keeps
+/// no mark: it writes only what the sync made or what isn't there, deletes only what the sync made.
+#[derive(Default)]
+struct FakeStore {
+    /// (target name, NAME upper-cased) → value.
+    held: Mutex<BTreeMap<(String, String), String>>,
+}
+
+impl FakeStore {
+    fn at(&self, target: &str, name: &str) -> Option<String> {
+        let held = self.held.lock().unwrap();
+        held.get(&(target.to_string(), name.to_ascii_uppercase())).cloned().or_else(|| (name == "THEIRS").then(|| "their-value".to_string()))
+    }
+}
+
+impl SyncTarget for FakeStore {
+    fn kind(&self) -> &str {
+        "fake-store"
+    }
+    fn label(&self) -> &str {
+        "Fake store"
+    }
+    fn fields(&self) -> &[SyncField] {
+        &[]
+    }
+    fn check(&self, _: &str, _: &Resources, target: &Value) -> roll_secrets::Result<()> {
+        target.get("name").map(|_| ()).ok_or_else(|| roll_secrets::Error::BadRequest("target needs a name".into()))
+    }
+    fn fold(&self, name: &str) -> String {
+        name.to_ascii_uppercase()
+    }
+    fn push(&self, target: &Value, p: &Push<'_>) -> roll_secrets::Result<()> {
+        let t = target["name"].as_str().unwrap_or_default().to_string();
+        let there = p.unowned().into_iter().filter(|n| self.at(&t, n).is_some()).cloned().collect();
+        for n in p.writable(&there, "the fake store") {
+            self.held.lock().unwrap().insert((t.clone(), n.to_ascii_uppercase()), p.values[n].expose().to_string());
+            p.owned.made(n);
+        }
+        for n in p.deletable() {
+            self.held.lock().unwrap().remove(&(t.clone(), n.to_ascii_uppercase()));
+            p.owned.deleted(n);
+        }
+        Ok(())
+    }
+}
+
 /// A push a fake platform got: its values and credentials (`credential:<key>`), exposed;
 /// changed and removed names.
 type Pushed = (BTreeMap<String, String>, Vec<String>, Vec<String>);
@@ -1891,6 +1938,7 @@ struct Api {
     fake: Arc<Fake>,
     pg: Arc<FakePg>,
     sync: Arc<FakeSync>,
+    store: Arc<FakeStore>,
     certs: Arc<FakeCertSync>,
     clouds: Arc<FakeClouds>,
     outside: Arc<Outside>,
@@ -1915,6 +1963,8 @@ impl Api {
         let sync = Arc::new(FakeSync::default());
         let mut syncs = Syncs::default();
         syncs.register(sync.clone());
+        let store = Arc::new(FakeStore::default());
+        syncs.register(store.clone());
         let certs = Arc::new(FakeCertSync::default());
         syncs.register(certs.clone());
         let sent = Arc::new(Sent::default());
@@ -1942,7 +1992,7 @@ impl Api {
             _ => Ok(()),
         }));
         let router = roll_workspace::router(ws.clone()).merge(roll_secrets::router(secrets.clone())).layer(axum::middleware::from_fn_with_state(gate.clone(), fake_gate));
-        let mut api = Api { sent, gate, kms, sts, ws: ws.clone(), ws_db, people, router, secrets, db, fake, pg, sync, certs, outside, directory, github, clouds, project: String::new(), _dir: dir };
+        let mut api = Api { sent, gate, kms, sts, ws: ws.clone(), ws_db, people, router, secrets, db, fake, pg, sync, store, certs, outside, directory, github, clouds, project: String::new(), _dir: dir };
         let (_, p) = api.call(Method::POST, "/v1/workspace/projects", Some(json!({ "name": "shop" }))).await;
         api.project = p["id"].as_str().unwrap().to_string();
         api
@@ -2782,6 +2832,82 @@ async fn a_token_reaches_only_its_environments_folders_and_actions() {
 }
 
 #[tokio::test]
+async fn two_folders_linking_one_resource_get_credentials_of_their_own() {
+    let api = Api::new().await;
+    api.ok(Method::PUT, &format!("/v1/workspace/projects/{}/resources/bucket/assets", api.project), Some(json!({ "x": 0, "y": 0 }))).await;
+    let link = |field: &str| json!({ "kind": "bucket", "ref": "assets", "field": field, "mode": "managed" });
+    // Two services' folders link one bucket in one change, and a later write adds worker's secret:
+    // each folder's pair is one access key, and the two folders' keys differ.
+    api.ok(
+        Method::POST,
+        "/environments/production/changes",
+        Some(json!({ "ops": [
+            { "op": "set", "path": "/services/web", "key": "AWS_ACCESS_KEY_ID", "link": link("access_key_id") },
+            { "op": "set", "path": "/services/web", "key": "AWS_SECRET_ACCESS_KEY", "link": link("secret_access_key") },
+            { "op": "set", "path": "/services/worker", "key": "AWS_ACCESS_KEY_ID", "link": link("access_key_id") },
+        ] })),
+    )
+    .await;
+    api.ok(Method::PUT, "/environments/production/secrets/AWS_SECRET_ACCESS_KEY?path=/services/worker", Some(json!({ "link": link("secret_access_key") }))).await;
+    let pair = |v: &Value| (v["values"]["AWS_ACCESS_KEY_ID"].as_str().unwrap_or_default().to_string(), v["values"]["AWS_SECRET_ACCESS_KEY"].as_str().unwrap_or_default().to_string());
+    let of = |id: &str, secret: &str| (id.to_string(), secret.to_string());
+    assert_eq!(pair(&api.values("production", "/services/web").await), of("AK1", "sk-1"));
+    assert_eq!(pair(&api.values("production", "/services/worker").await), of("AK2", "sk-2"));
+    // Rotating web's rewrites web's pair only, and retiring its previous key now ends that one.
+    let r = api.ok(Method::POST, "/environments/production/secrets/AWS_SECRET_ACCESS_KEY/rotate?path=/services/web", None).await;
+    assert_eq!(r["items"].as_array().unwrap().len(), 2, "{r}");
+    assert_eq!(pair(&api.values("production", "/services/web").await), of("AK3", "sk-3"));
+    assert_eq!(pair(&api.values("production", "/services/worker").await), of("AK2", "sk-2"));
+    let retired = api.secrets.retire_previous_now(&api.project, "production", "/services/web", "AWS_SECRET_ACCESS_KEY", 1, "operator").unwrap();
+    assert!(retired.revoked && *api.fake.live_keys.lock().unwrap() == ["AK2", "AK3"], "{retired:?}");
+
+    // A credential two folders shared from before sharing was per folder (worker's rows on web's
+    // AK3): worker's rotation moves worker alone, and AK3 stays live for web until web's own.
+    api.db
+        .write(|c| c.execute("UPDATE secrets SET link_state = (SELECT link_state FROM secrets WHERE path = '/services/web' AND key = 'AWS_ACCESS_KEY_ID') WHERE path = '/services/worker'", ()))
+        .unwrap();
+    api.ok(Method::POST, "/environments/production/secrets/AWS_ACCESS_KEY_ID/rotate?path=/services/worker", None).await;
+    assert_eq!(pair(&api.values("production", "/services/worker").await), of("AK4", "sk-4"));
+    assert_eq!(pair(&api.values("production", "/services/web").await), of("AK3", "sk-3"));
+    let held = api.secrets.retire_previous_now(&api.project, "production", "/services/worker", "AWS_ACCESS_KEY_ID", 1, "operator");
+    assert!(matches!(held, Err(roll_secrets::Error::NotFound(_))), "web still holds it");
+    assert!(api.fake.live_keys.lock().unwrap().contains(&"AK3".to_string()));
+    api.ok(Method::POST, "/environments/production/secrets/AWS_ACCESS_KEY_ID/rotate?path=/services/web", None).await;
+    let retired = api.secrets.retire_previous_now(&api.project, "production", "/services/web", "AWS_ACCESS_KEY_ID", 2, "operator").unwrap();
+    assert!(retired.revoked && !api.fake.live_keys.lock().unwrap().contains(&"AK3".to_string()), "{retired:?}");
+}
+
+#[tokio::test]
+async fn a_delete_with_retire_now_ends_its_credential_at_once_and_a_plain_one_waits_out_the_grace() {
+    let api = Api::new().await;
+    api.ok(Method::PUT, &format!("/v1/workspace/projects/{}/resources/bucket/assets", api.project), Some(json!({ "x": 0, "y": 0 }))).await;
+    // As roll apps links: a 7-day grace, so a rotation keeps the old key working for its instances.
+    let link = |field: &str| json!({ "kind": "bucket", "ref": "assets", "field": field, "mode": "managed", "options": { "grace_minutes": 7 * 24 * 60 } });
+    let pair = |path: &str| json!([{ "op": "set", "path": path, "key": "AWS_ACCESS_KEY_ID", "link": link("access_key_id") }, { "op": "set", "path": path, "key": "AWS_SECRET_ACCESS_KEY", "link": link("secret_access_key") }]);
+    let ops: Vec<Value> = [pair("/services/web"), pair("/services/worker")].iter().flat_map(|p| p.as_array().unwrap().clone()).collect();
+    api.ok(Method::POST, "/environments/production/changes", Some(json!({ "ops": ops }))).await;
+    api.ok(Method::POST, "/environments/production/secrets/AWS_ACCESS_KEY_ID/rotate?path=/services/web", None).await;
+    let live = || api.fake.live_keys.lock().unwrap().clone();
+    assert_eq!(live(), ["AK1", "AK2", "AK3"], "web's AK1 in its grace, worker's AK2, web's AK3");
+
+    // A plain delete: worker's key keeps working for its grace.
+    let plain = json!({ "ops": [{ "op": "delete", "path": "/services/worker", "key": "AWS_ACCESS_KEY_ID" }, { "op": "delete", "path": "/services/worker", "key": "AWS_SECRET_ACCESS_KEY" }] });
+    api.ok(Method::POST, "/environments/production/changes", Some(plain)).await;
+    assert!(live().contains(&"AK2".to_string()));
+
+    // retire_now on one key of web's pair: its other key still holds AK3, so it stays.
+    api.ok(Method::DELETE, "/environments/production/secrets/AWS_ACCESS_KEY_ID?path=/services/web&retire_now=true", None).await;
+    assert_eq!(live(), ["AK1", "AK2", "AK3"]);
+    // The folder's delete takes the last holder: AK3 ends now, and AK1, still in its grace, too.
+    api.ok(Method::DELETE, "/environments/production/folders?path=/services/web&retire_now=true", None).await;
+    assert_eq!(live(), ["AK2"]);
+    let audit = api.ok(Method::GET, "/audit?env=production", None).await;
+    let ended: Vec<&Value> = audit.as_array().unwrap().iter().filter(|r| r["action"] == "secrets.rotate" && r["summary"].as_str().unwrap().contains("ended the credential")).collect();
+    assert_eq!(ended.len(), 1, "{audit}");
+    assert_eq!(ended[0]["keys"], json!(["AWS_SECRET_ACCESS_KEY"]), "the last holder, which the folder's delete took");
+}
+
+#[tokio::test]
 async fn links_read_live_values_issue_managed_credentials_rotate_and_lease_dynamic_ones() {
     let api = Api::new().await;
     let (s, e) = api.call(Method::PUT, "/environments/production/secrets/BUCKET_URL", Some(json!({ "link": { "kind": "bucket", "ref": "assets", "field": "url", "mode": "live" } }))).await;
@@ -3458,6 +3584,55 @@ async fn a_disabled_persons_share_refuses_to_open_and_their_leases_are_revoked()
     assert!(!api.fake.live_keys.lock().unwrap().contains(&key));
 }
 
+/// A sync made again (the remedy for a stopped one, a Terraform replace, a restore) keeps updating
+/// what its deleted predecessor made at the same place, so a rotated value still reaches it. The
+/// team's own variable stays refused, another place adopts nothing, and two keys that are one name
+/// at a platform that ignores case are refused (409) before anything is pushed.
+#[tokio::test]
+async fn a_sync_made_again_keeps_updating_what_its_predecessor_made() {
+    let api = Api::new().await;
+    api.set("staging", "DB_URL", "fake-db-1").await;
+    api.set("staging", "STRIPE_KEY", "fake-stripe-1").await;
+    api.set("staging", "THEIRS", "fake-roll-theirs").await;
+    let make = |name: &str| json!({ "environment": "staging", "kind": "fake-store", "target": { "name": name } });
+    let error_of = |listed: &Value, id: &Value| listed["syncs"].as_array().unwrap().iter().find(|s| s["id"] == *id).unwrap()["error"].as_str().unwrap_or_default().to_string();
+    let first = api.ok(Method::POST, "/syncs", Some(make("ci"))).await;
+    api.secrets.sweep().unwrap();
+    assert_eq!((api.store.at("ci", "STRIPE_KEY").as_deref(), api.store.at("ci", "THEIRS").as_deref()), (Some("fake-stripe-1"), Some("their-value")));
+    let first_id = first["id"].as_str().unwrap().to_string();
+    api.ok(Method::DELETE, &format!("/syncs/{first_id}"), None).await;
+
+    // Made again: it adopts what the first made there, so a rotation reaches the target.
+    let again = api.ok(Method::POST, "/syncs", Some(make("ci"))).await;
+    api.secrets.sweep().unwrap();
+    api.set("staging", "STRIPE_KEY", "fake-stripe-2").await;
+    api.secrets.sweep_due_syncs().unwrap();
+    assert_eq!(api.store.at("ci", "STRIPE_KEY").as_deref(), Some("fake-stripe-2"), "the rotated value reached the target");
+    assert_eq!(api.store.at("ci", "THEIRS").as_deref(), Some("their-value"), "never the team's own");
+    let error = error_of(&api.ok(Method::GET, "/syncs", None).await, &again["id"]);
+    assert!(error.contains("THEIRS: a variable of that name exists in the fake store and roll didn't make it") && !error.contains("STRIPE_KEY"), "{error}");
+    let adopted = api.ok(Method::GET, "/audit?action=sync.adopt", None).await;
+    assert!(adopted[0]["summary"].as_str().unwrap().contains(&format!("adopted 2 names that deleted sync {first_id} made")), "{adopted}");
+
+    // Another place adopts nothing: where the team already has DB_URL, it stays theirs.
+    api.ok(Method::DELETE, &format!("/syncs/{}", again["id"].as_str().unwrap()), None).await;
+    api.store.held.lock().unwrap().insert(("ci-2".into(), "DB_URL".into()), "their-db".into());
+    let elsewhere = api.ok(Method::POST, "/syncs", Some(make("ci-2"))).await;
+    api.secrets.sweep().unwrap();
+    assert_eq!(api.store.at("ci-2", "DB_URL").as_deref(), Some("their-db"));
+    assert!(error_of(&api.ok(Method::GET, "/syncs", None).await, &elsewhere["id"]).contains("DB_URL: a variable of that name exists"));
+
+    // `db_url` and `DB_URL` are one variable there: removing one would delete the other's value.
+    api.set("staging", "db_url", "fake-db-lower").await;
+    for at in ["/syncs/preview", "/syncs"] {
+        let (s, e) = api.call(Method::POST, at, Some(make("ci-3"))).await;
+        assert_eq!((s, e["error"].as_str().map(|e| e.starts_with("DB_URL and db_url are one name at fake-store"))), (StatusCode::CONFLICT, Some(true)), "{at}: {e}");
+    }
+    api.secrets.sweep_due_syncs().unwrap();
+    assert!(error_of(&api.ok(Method::GET, "/syncs", None).await, &elsewhere["id"]).starts_with("DB_URL and db_url are one name"), "a sync made before stops too");
+    assert_eq!(api.store.at("ci-2", "DB_URL").as_deref(), Some("their-db"));
+}
+
 #[tokio::test]
 async fn a_sync_pushes_each_change_once_removes_deleted_keys_and_is_audited() {
     let api = Api::new().await;
@@ -3564,7 +3739,7 @@ async fn a_folder_deleted_as_its_maker_goes_only_where_they_may_now() {
     }
     let sync = api.ok(Method::POST, "/syncs", Some(json!({ "environment": "staging", "path": "/services/web", "kind": "fake", "target": { "name": "web" } }))).await;
     let (_, id) = api.gate.grant("purger", roll_secrets::access::rule(&api.project, Some(vec!["staging".into()]), None, &[Action::Read, Action::Delete]), None);
-    let done = api.secrets.delete_folder_as_maker(&api.project, "/services/web", &format!("token:{id}"), "apps:purge:svc_web").unwrap();
+    let done = api.secrets.delete_folder_as_maker(&api.project, "/services/web", &format!("token:{id}"), "apps:purge:svc_web", false).unwrap();
     assert_eq!(done.deleted, ["staging"], "{done:?}");
     assert!(matches!(&done.kept[..], [k] if k.environment == "production" && k.kept.name() == "forbidden"), "{done:?}");
     assert!(!format!("{done:?}").contains("fake-web-value"), "never a value: {done:?}");
@@ -3574,17 +3749,17 @@ async fn a_folder_deleted_as_its_maker_goes_only_where_they_may_now() {
     let audit = api.ok(Method::GET, "/audit?env=staging", None).await;
     assert!(audit.as_array().unwrap().iter().any(|r| r["action"] == "folder.delete" && r["actor"] == "apps:purge:svc_web"), "{audit}");
     // A maker that's gone keeps it; a protected environment keeps it for a change request.
-    let gone = api.secrets.delete_folder_as_maker(&api.project, "/services/web", "usr_gone", "apps:purge:svc_web").unwrap();
+    let gone = api.secrets.delete_folder_as_maker(&api.project, "/services/web", "usr_gone", "apps:purge:svc_web", false).unwrap();
     assert!(gone.deleted.is_empty() && gone.kept.iter().map(|k| (k.environment.as_str(), k.kept.name())).eq([("production", "forbidden")]), "{gone:?}");
     api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": true, "approvals": 1 }))).await;
-    let held = api.secrets.delete_folder_as_maker(&api.project, "/services/web", "operator", "apps:purge:svc_web").unwrap();
+    let held = api.secrets.delete_folder_as_maker(&api.project, "/services/web", "operator", "apps:purge:svc_web", false).unwrap();
     assert!(held.deleted.is_empty() && held.kept.iter().map(|k| (k.environment.as_str(), k.kept.name())).eq([("production", "approval_required")]), "{held:?}");
     assert_eq!(api.values("production", "/services/web").await["values"]["WEB_KEY"], "fake-web-value");
     // Nowhere left to delete it: nothing to say.
     api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": false }))).await;
-    let rest = api.secrets.delete_folder_as_maker(&api.project, "/services/web", "operator", "apps:purge:svc_web").unwrap();
+    let rest = api.secrets.delete_folder_as_maker(&api.project, "/services/web", "operator", "apps:purge:svc_web", false).unwrap();
     assert_eq!(rest.deleted, ["production"]);
-    assert_eq!(api.secrets.delete_folder_as_maker(&api.project, "/services/web", "operator", "apps:purge:svc_web").unwrap(), roll_secrets::FolderDeleted::default());
+    assert_eq!(api.secrets.delete_folder_as_maker(&api.project, "/services/web", "operator", "apps:purge:svc_web", false).unwrap(), roll_secrets::FolderDeleted::default());
 }
 
 #[tokio::test]
@@ -3741,6 +3916,44 @@ async fn the_audit_log_exports_and_streams_to_a_sink_without_values() {
     let b = sinks.as_array().unwrap().iter().find(|x| x["id"] == bucket["id"]).unwrap();
     assert_eq!((b["status"].as_str(), b["error"].as_str().is_some_and(|e| e.contains("isn't on this project's canvas"))), (Some("error"), true), "{b}");
     assert_eq!(api.sent.0.lock().unwrap().iter().skip(before).filter(|x| x["sink"] == bucket["id"]).count(), 0);
+
+    let sweep = || async {
+        let s = api.secrets.clone();
+        tokio::task::spawn_blocking(move || s.sweep().unwrap()).await.unwrap();
+    };
+    let id = sink["id"].as_str().unwrap().to_string();
+    let batches = |id: &str| api.sent.0.lock().unwrap().iter().filter(|b| b["sink"] == id && b.get("test").is_none()).cloned().collect::<Vec<_>>();
+    // Made with the operator's token, as an admin's session's were before sinks recorded the
+    // person: health says so, by its host.
+    let health = api.ok(Method::GET, "/health", None).await;
+    assert!(health.as_array().unwrap().iter().any(|f| f["issue"] == "operator_made" && f["key"] == id.as_str() && f["detail"].as_str().unwrap().contains("siem.example")), "{health}");
+    // A test event goes as a batch does, and says whether it was taken.
+    let t = api.ok(Method::POST, &format!("/audit/sinks/{id}/test"), Some(json!({}))).await;
+    assert_eq!(t["ok"], true, "{t}");
+    assert!(api.sent.0.lock().unwrap().iter().any(|b| b["sink"] == id.as_str() && b["test"] == true && b["events"][0]["action"] == "sink.test"));
+    // Paused, it holds its rows (after its own sink.pause); resumed, it takes them.
+    assert_eq!(api.ok(Method::PATCH, &format!("/audit/sinks/{id}"), Some(json!({ "paused": true }))).await["status"], "paused");
+    sweep().await;
+    let held = batches(&id).len();
+    api.set("production", "HELD", "x-held").await;
+    api.db.write(|c| c.execute("UPDATE audit SET at = at - 60000", ())).unwrap();
+    sweep().await;
+    assert_eq!(batches(&id).last().unwrap()["events"].as_array().unwrap().last().unwrap()["action"], "sink.pause");
+    assert_eq!(batches(&id).len(), held, "nothing after its pause");
+    api.ok(Method::PATCH, &format!("/audit/sinks/{id}"), Some(json!({ "paused": false }))).await;
+    api.db.write(|c| c.execute("UPDATE audit SET at = at - 60000", ())).unwrap();
+    sweep().await;
+    assert!(batches(&id).last().unwrap()["events"].as_array().unwrap().iter().any(|e| e["action"] == "secrets.write" && e["keys"] == json!(["HELD"])));
+    // Deleted, it first takes every row up to its own sink.delete (the ones just written too,
+    // without waiting for them to settle), then goes.
+    api.set("production", "LAST", "x-last").await;
+    api.ok(Method::DELETE, &format!("/audit/sinks/{id}"), None).await;
+    let listed = api.ok(Method::GET, "/audit/sinks", None).await;
+    assert_eq!(listed.as_array().unwrap().iter().find(|x| x["id"] == id.as_str()).unwrap()["status"], "closing");
+    sweep().await;
+    let last: Vec<String> = batches(&id).last().unwrap()["events"].as_array().unwrap().iter().map(|e| e["action"].as_str().unwrap().to_string()).collect();
+    assert_eq!(last[last.len() - 2..], ["secrets.write", "sink.delete"], "{last:?}");
+    assert!(!api.ok(Method::GET, "/audit/sinks", None).await.to_string().contains(&id), "gone once it took them");
 
     let (_, csv) = api.call(Method::GET, "/audit?format=csv", None).await;
     let csv = csv.as_str().unwrap();
@@ -4970,6 +5183,32 @@ async fn datadog_keys_rotate_and_a_refused_rotation_is_rotation_failed() {
     assert_eq!(events["events"][0]["key"], "DD_API_KEY", "{events}");
     assert!(events.to_string().contains("datadog answered 403"), "{events}");
     assert_eq!(api.values("production", "/").await["values"]["DD_API_KEY"], "fake-dd-api_keys-3", "the key in use stays");
+    let failing = async || api.ok(Method::GET, "/health", None).await.as_array().unwrap().iter().filter(|f| f["issue"] == "rotation_failing" && f["key"] == "DD_API_KEY").count();
+    assert_eq!(failing().await, 1);
+    // Given up on: unlinked and set by hand, nothing is failing any more.
+    api.sent.10.refuse.store(false, std::sync::atomic::Ordering::Relaxed);
+    api.ok(Method::PUT, "/environments/production/secrets/DD_API_KEY", Some(json!({ "value": "fake-static-dd-key", "link": null }))).await;
+    assert_eq!(failing().await, 0);
+}
+
+#[tokio::test]
+async fn a_key_read_only_through_an_import_isnt_unread() {
+    let api = Api::new().await;
+    api.ok(Method::PUT, "/environments/staging/secrets/SENTRY_DSN?path=/shared", Some(json!({ "value": "https://fake-dsn@sentry.example/1" }))).await;
+    api.ok(Method::PUT, "/environments/staging/secrets/OLD_TOKEN?path=/old", Some(json!({ "value": "fake-old-token" }))).await;
+    api.ok(Method::PUT, "/environments/staging/imports?path=/api", Some(json!([{ "environment": "staging", "path": "/shared" }]))).await;
+    // The api folder's service reads it; nobody reads /shared itself, nor /old.
+    let token = api.token(json!({ "name": "api", "environments": ["staging"], "actions": ["read", "reveal"] }));
+    let (s, v) = api.req(Method::GET, "/environments/staging/values?path=/api", None, Some(token.as_str())).await;
+    assert!(s == StatusCode::OK && v["values"]["SENTRY_DSN"].is_string(), "{s} {v}");
+    // Both set long ago.
+    let p = api.project.clone();
+    api.db.write(move |c| c.execute("UPDATE secrets SET updated_at = updated_at - 100 * 86400000 WHERE project_id = ?", [p.as_str()])).unwrap();
+    let unread: Vec<String> = api.ok(Method::GET, "/health", None).await.as_array().unwrap().iter().filter(|f| f["issue"] == "unread").map(|f| format!("{}:{}", f["path"].as_str().unwrap(), f["key"].as_str().unwrap())).collect();
+    assert_eq!(unread, ["/old:OLD_TOKEN"], "a key read through an import is read");
+    // Insights in its own folder say when, too.
+    let i = api.ok(Method::GET, "/environments/staging/insights?path=/shared", None).await;
+    assert!(i["keys"].as_array().unwrap().iter().any(|k| k["key"] == "SENTRY_DSN" && k["last_read_at"].is_i64()), "{i}");
 }
 
 #[tokio::test]

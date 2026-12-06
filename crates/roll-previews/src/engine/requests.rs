@@ -1096,7 +1096,7 @@ impl Engine {
 
     /// A note's kept recording (its JSON, its page's service, whose it is): only while the note
     /// is one of the preview's and nobody resolved it (one whose note is gone is dropped here).
-    async fn kept_recording(&self, id: &str, note: &str) -> Result<(String, String, String)> {
+    pub(super) async fn kept_recording(&self, id: &str, note: &str) -> Result<(String, String, String)> {
         let r = self.store.row(id)?;
         let none = || Error::NotFound("that note has no session replay".into());
         let notes = self.notes_on(&r).await?;
@@ -1110,7 +1110,7 @@ impl Engine {
 
     /// The origin `service`'s pages are served from (the preview's first service's, for one it
     /// no longer has): the one origin a replay of them shows anything from.
-    fn service_origin(&self, id: &str, service: &str) -> Result<String> {
+    pub(super) fn service_origin(&self, id: &str, service: &str) -> Result<String> {
         let services = self.store.services(id)?;
         Ok(services.iter().find(|s| s.name == service).or_else(|| services.first()).and_then(|s| crate::runtime::origin_of(&s.url)).unwrap_or_default())
     }
@@ -1123,11 +1123,17 @@ impl Engine {
     /// (no larger than [`crate::ports::FETCH_MAX`], answered whole and with a 200): anything
     /// else is a 404. Its bytes and their type.
     pub async fn note_picture(self: &Arc<Self>, id: &str, note: &str, n: usize) -> Result<(String, Vec<u8>)> {
-        let none = || Error::NotFound("that replay shows no such picture".into());
         let (json, service, _) = self.kept_recording(id, note).await?;
+        self.replay_picture(id, &service, json, n).await
+    }
+
+    /// The `n`th picture a kept recording (`json`, of `service`'s pages) lists, read through
+    /// roll's own way in ([`Engine::note_picture`]'s rules): a note's or a kept session's.
+    pub(super) async fn replay_picture(&self, id: &str, service: &str, json: String, n: usize) -> Result<(String, Vec<u8>)> {
+        let none = || Error::NotFound("that replay shows no such picture".into());
         let listed = tokio::task::spawn_blocking(move || serde_json::from_str::<crate::recording::Pictures>(&json).map(|p| p.pictures).unwrap_or_default()).await.map_err(|e| Error::Internal(format!("opening a recording: {e}")))?;
         let url = listed.into_iter().nth(n).ok_or_else(none)?;
-        let origin = self.service_origin(id, &service)?;
+        let origin = self.service_origin(id, service)?;
         let path = url.strip_prefix(origin.as_str()).filter(|p| !origin.is_empty() && crate::recording::picture_path_ok(p)).ok_or_else(none)?;
         let svc = self.store.services(id)?.into_iter().find(|s| s.name == service).ok_or_else(none)?;
         let access = self.store.access(id)?.filter(|a| a.required()).map(|a| a.token);
@@ -1158,7 +1164,7 @@ impl Engine {
     /// guests all together (`guest`), or the team visit that sent it (`visitor`: its hashed id),
     /// [`crate::notes::UPLOADS_PER_HOUR`] an hour each, and the preview's pages all together
     /// [`crate::notes::PREVIEW_UPLOADS_PER_HOUR`]. A [`Error::Conflict`] past either.
-    fn take_upload(&self, id: &str, guest: Option<&crate::store::LiveShare>, visitor: &str) -> Result<()> {
+    pub(super) fn take_upload(&self, id: &str, guest: Option<&crate::store::LiveShare>, visitor: &str) -> Result<()> {
         use crate::notes::{PREVIEW_UPLOADS_PER_HOUR, UPLOADS_PER_HOUR};
         let counted = guest.map_or_else(|| format!("visit:{visitor}"), |s| format!("share:{}", s.id));
         if !self.store.take_upload(id, &counted, UPLOADS_PER_HOUR, PREVIEW_UPLOADS_PER_HOUR)? {
@@ -1248,7 +1254,7 @@ impl Engine {
 
     /// `note` is one of the preview's notes and `by` its author (every name the caller goes by;
     /// `None` for the operator): who may attach what its reviewer's page handed roll.
-    async fn own_note(&self, r: &Row, note: &str, by: Option<&[String]>) -> Result<()> {
+    pub(super) async fn own_note(&self, r: &Row, note: &str, by: Option<&[String]>) -> Result<()> {
         let notes = self.notes_on(r).await?;
         let n = notes.iter().find(|n| n.id == note).ok_or_else(|| Error::NotFound(format!("no note {note} on this preview")))?;
         let author = n.by.trim_start_matches('@');

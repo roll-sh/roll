@@ -119,7 +119,8 @@ pub fn router(s: Arc<Secrets>) -> Router {
         .route(&format!("{P}/notifications/{{id}}"), axum::routing::delete(delete_notification))
         .route(&format!("{P}/audit/verify"), get(verify_audit))
         .route(&format!("{P}/audit/sinks"), get(sinks).post(create_sink))
-        .route(&format!("{P}/audit/sinks/{{id}}"), axum::routing::delete(delete_sink))
+        .route(&format!("{P}/audit/sinks/{{id}}"), axum::routing::delete(delete_sink).patch(patch_sink))
+        .route(&format!("{P}/audit/sinks/{{id}}/test"), post(test_sink))
         .route(&format!("{P}/leaks"), post(scan_leaks))
         .route(&format!("{P}/scan"), post(scan_only))
         .route(&format!("{P}/validity"), post(check_validity))
@@ -566,7 +567,8 @@ async fn create_folder(State(s): S, Who(c): Who, Path((project, env)): Path<(Str
 
 async fn delete_folder(State(s): S, Who(c): Who, Path((project, env)): Path<(String, String)>, Query(q): Q) -> crate::Result<Response> {
     let path = q.get("path").cloned().ok_or_else(|| Error::BadRequest("deleting a folder takes ?path=".into()))?;
-    Ok(ok(json!({ "change": blocking(s, move |s| s.delete_folder(&project, &env, &path, &c)).await? })))
+    let retire_now = flag(&q, "retire_now", false);
+    Ok(ok(json!({ "change": blocking(s, move |s| s.delete_folder(&project, &env, &path, retire_now, &c)).await? })))
 }
 
 async fn imports(State(s): S, Who(c): Who, Path((project, env)): Path<(String, String)>, Query(q): Q) -> crate::Result<Response> {
@@ -695,7 +697,8 @@ async fn set_secret(State(s): S, Who(c): Who, Path((project, env, key)): Path<(S
 async fn delete_secret(State(s): S, Who(c): Who, Path((project, env, key)): Path<(String, String, String)>, Query(q): Q) -> crate::Result<Response> {
     let kind = kind_of(&q)?;
     let if_version = q.get("if_version").map(|v| v.parse::<i64>().map_err(|_| crate::Error::BadRequest("if_version is a number".into()))).transpose()?;
-    Ok(ok(blocking(s, move |s| s.delete_secret(&project, &env, &path_of(&q), &key, kind, if_version, &c)).await?))
+    let retire_now = flag(&q, "retire_now", false);
+    Ok(ok(blocking(s, move |s| s.delete_secret(&project, &env, &path_of(&q), &key, kind, if_version, retire_now, &c)).await?))
 }
 
 async fn reveal(State(s): S, Who(c): Who, Path((project, env, key)): Path<(String, String, String)>, Query(q): Q) -> crate::Result<Response> {
@@ -1155,27 +1158,32 @@ struct ImportBody {
     if_seq: Option<i64>,
 }
 
-/// A `.env` file as one change (bulk paste, `roll secrets import`).
-async fn compare_file(State(s): S, Who(c): Who, Path((project, env)): Path<(String, String)>, b: Bytes) -> crate::Result<Response> {
-    let i: ImportBody = body(&b)?;
+/// An import's or a diff's body and its entries. A body is up to 2 MB, a couple of hundred
+/// thousand keys: its callers read it on a blocking thread, never on the async worker.
+fn import_body(b: &Bytes, what: &str) -> crate::Result<(ImportBody, Vec<dotenv::Entry>)> {
+    let i: ImportBody = body(b)?;
     let entries = match (&i.dotenv, &i.json) {
         (Some(text), None) => dotenv::parse(text).map_err(Error::BadRequest)?,
         (None, Some(j)) => dotenv::from_json(j).map_err(Error::BadRequest)?,
-        _ => return Err(Error::BadRequest("a diff takes dotenv (a .env file's text) or json".into())),
+        _ => return Err(Error::BadRequest(format!("{what} dotenv (a .env file's text) or json"))),
     };
-    let path = i.path.unwrap_or_else(|| "/".into());
-    Ok(ok(blocking(s, move |s| s.compare_file(&project, &env, &path, &entries, &c)).await?))
+    Ok((i, entries))
+}
+
+/// A `.env` file as one change (bulk paste, `roll secrets import`).
+async fn compare_file(State(s): S, Who(c): Who, Path((project, env)): Path<(String, String)>, b: Bytes) -> crate::Result<Response> {
+    Ok(ok(blocking(s, move |s| {
+        let (i, entries) = import_body(&b, "a diff takes")?;
+        let path = i.path.unwrap_or_else(|| "/".into());
+        s.compare_file(&project, &env, &path, &entries, &c)
+    })
+    .await?))
 }
 
 async fn import_dotenv(State(s): S, Who(c): Who, Path((project, env)): Path<(String, String)>, b: Bytes) -> crate::Result<Response> {
-    let i: ImportBody = body(&b)?;
-    let entries = match (&i.dotenv, &i.json) {
-        (Some(text), None) => dotenv::parse(text).map_err(Error::BadRequest)?,
-        (None, Some(j)) => dotenv::from_json(j).map_err(Error::BadRequest)?,
-        _ => return Err(Error::BadRequest("import takes dotenv (a .env file's text) or json".into())),
-    };
-    let path = crate::names::path(i.path.as_deref().unwrap_or("/"))?;
     let v = blocking(s, move |s| {
+        let (i, entries) = import_body(&b, "import takes")?;
+        let path = crate::names::path(i.path.as_deref().unwrap_or("/"))?;
         let mine: Vec<crate::Secret> = s.secrets(&project, &env, &path, &c)?.into_iter().filter(|x| x.source == crate::read::Source::Own).collect();
         // A key exists whichever entry of it the caller sees (their personal one hides the shared
         // one); only shared keys are ever deleted.
@@ -1194,7 +1202,7 @@ async fn import_dotenv(State(s): S, Who(c): Who, Path((project, env)): Path<(Str
             })
         };
         let removed: Vec<Op> = if i.replace {
-            own.iter().filter(|x| x.link.is_none() && !in_file.contains(&x.key)).map(|x| Op::Delete { key: x.key.clone(), kind: None, path: None, if_version: None }).collect()
+            own.iter().filter(|x| x.link.is_none() && !in_file.contains(&x.key)).map(|x| Op::Delete { key: x.key.clone(), kind: None, path: None, if_version: None, retire_now: false }).collect()
         } else {
             vec![]
         };
@@ -1621,6 +1629,21 @@ async fn create_sink(State(s): S, Who(c): Who, Path(project): Path<String>, b: B
 async fn delete_sink(State(s): S, Who(c): Who, Path((project, id)): Path<(String, String)>) -> crate::Result<StatusCode> {
     blocking(s, move |s| s.delete_sink(&project, &id, &c)).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SinkChange {
+    paused: bool,
+}
+
+async fn patch_sink(State(s): S, Who(c): Who, Path((project, id)): Path<(String, String)>, b: Bytes) -> crate::Result<Response> {
+    let ch: SinkChange = body(&b)?;
+    Ok(ok(blocking(s, move |s| s.pause_sink(&project, &id, ch.paused, &c)).await?))
+}
+
+async fn test_sink(State(s): S, Who(c): Who, Path((project, id)): Path<(String, String)>) -> crate::Result<Response> {
+    Ok(ok(blocking(s, move |s| s.test_sink(&project, &id, &c)).await?))
 }
 
 #[derive(Deserialize)]

@@ -457,6 +457,26 @@ async fn call_raw(r: &axum::Router, method: &str, path: &str) -> (StatusCode, Ve
     (resp.status(), resp.into_body().collect().await.unwrap().to_bytes().to_vec())
 }
 
+/// No project secrets, but a `roll://` reference binds (to the operator, as roll secrets binds
+/// the operator's): for what only needs one stored.
+struct BindsRefs;
+
+#[async_trait]
+impl apps_control::integrations::SecretSource for BindsRefs {
+    fn name(&self) -> &'static str {
+        "fake"
+    }
+    async fn resolve(&self, _: &str, _: &str, _: &str) -> anyhow::Result<Vec<apps_control::integrations::SecretVar>> {
+        Ok(Vec::new())
+    }
+    async fn bind_ref(&self, _: apps_control::integrations::Asker<'_>, _: &str, _: &str, _: &str) -> anyhow::Result<String> {
+        Ok("operator".into())
+    }
+    async fn bind_ref_runtime(&self, _: apps_control::integrations::Asker<'_>, _: &str, _: &str, _: &str, env: &str) -> anyhow::Result<String> {
+        Ok(format!("operator@runtime:{env}"))
+    }
+}
+
 async fn world() -> World {
     world_with(|_| {}).await
 }
@@ -8228,7 +8248,7 @@ async fn builds_share_a_remote_cache_for_turborepo_and_nx() {
 /// stays the old project's, and its live environment redeploys there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_service_moves_to_another_project() {
-    let w = world().await;
+    let w = world_full(|_| {}, false, |d| d.secrets = Arc::new(BindsRefs)).await;
     let other = w.ws.create("", "beta", "", None).unwrap().id;
     let (svc, _) = image_service(&w, "api", json!({"port": 80, "min_instances": 1})).await;
     let id = svc["id"].as_str().unwrap().to_string();
@@ -8300,7 +8320,7 @@ impl apps_control::integrations::ServiceGrants for IdTokens {
 /// can't be accepted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_service_is_transferred_to_another_owner_who_accepts_it() {
-    let w = world().await;
+    let w = world_full(|_| {}, false, |d| d.secrets = Arc::new(BindsRefs)).await;
     let tokens = Arc::new(IdTokens::default());
     w.apps.set_service_grants(tokens.clone());
     let theirs = w.ws.create("usr_bob", "bobs", "", None).unwrap().id;
@@ -9048,10 +9068,12 @@ async fn maintenance_answers_roll_page_and_wakes_nothing() {
     assert!(env.get("pages").is_none(), "back to roll's: {env}");
 }
 
-/// A variable that's a `roll://` reference to its own environment's secret is read as the
-/// service at each deploy and sealed; another environment's is bound to whoever sets it (roll
-/// secrets' maker references: refused unless they may reveal it) and read as them; a project's is
-/// refused, and one that doesn't resolve fails the deploy.
+/// A variable that's a `roll://` reference is bound to whoever sets it (roll secrets' maker
+/// references: refused unless they may reveal it), its own environment's as a runtime read when
+/// they may deploy there, and read as them at each deploy, sealed; a project's is refused, and
+/// one that doesn't resolve fails the deploy. One of its own environment's kept before makers
+/// were is bound to the person the audit log names; any other reads as the service, with a
+/// notice, for the window only.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_roll_reference_variable_reads_its_environments_secret() {
     struct Refs;
@@ -9077,8 +9099,22 @@ async fn a_roll_reference_variable_reads_its_environments_secret() {
                 r => anyhow::bail!("you may not reveal {r}"),
             }
         }
-        async fn resolve_as(&self, _: &str, env: &str, _: &str, reference: &str, maker: &str) -> anyhow::Result<String> {
-            assert_eq!((env, reference, maker), ("production", "roll://staging/API", "usr_ada"));
+        // The operator may deploy anywhere: its own environment's is a runtime read.
+        async fn bind_ref_runtime(&self, _: apps_control::integrations::Asker<'_>, _: &str, _: &str, reference: &str, env: &str) -> anyhow::Result<String> {
+            match reference.starts_with(&format!("roll://{env}/")) {
+                true => Ok(format!("operator@runtime:{env}")),
+                false => self.bind_ref(apps_control::integrations::Asker::default(), "", "svc_", reference).await,
+            }
+        }
+        async fn bind_ref_person(&self, user: &str, _: &str, _: &str, _: &str, env: &str) -> anyhow::Result<String> {
+            Ok(format!("{user}@runtime:{env}"))
+        }
+        async fn resolve_as(&self, project: &str, env: &str, service: &str, reference: &str, maker: &str) -> anyhow::Result<String> {
+            assert_eq!(env, "production");
+            if maker.ends_with("@runtime:production") {
+                return self.resolve_ref(project, env, service, reference).await;
+            }
+            assert_eq!((reference, maker), ("roll://staging/API", "usr_ada"));
             Ok("https://staging-api".into())
         }
         async fn digest_as(&self, _: &str, _: &str, _: &str, _: &str, _: &str) -> anyhow::Result<String> {
@@ -9116,6 +9152,17 @@ async fn a_roll_reference_variable_reads_its_environments_secret() {
     let (st, d) = call(&w.api, "POST", &format!("{base}/redeploy"), Some(json!({}))).await;
     let failed = if st.is_success() { settled(&w, &id, "production", d["id"].as_str().unwrap()).await.to_string() } else { d.to_string() };
     assert!(failed.contains("OTHER") && failed.contains("didn't resolve"), "{failed}");
+
+    // Kept before makers were: one a person set (by the audit log) is bound to them at the next
+    // deploy; the other still reads as the service, and the environment says to save it again.
+    assert!(set(json!({"OTHER": "plain"})).await.0.is_success());
+    w.apps.audited([apps_control::Audit::service("variables", &id, "production", Some("usr_ada".into()), json!({ "set": ["MINE"] }))], |s| s.commit_audit()).await.unwrap();
+    let kept = std::collections::BTreeMap::from([("MINE".to_string(), "roll://production/db/URL".to_string()), ("OLD".to_string(), "roll://production/db/URL".to_string())]);
+    w.apps.store.change_variables(&id, "production", &kept, &[], &Default::default()).unwrap();
+    let (_, d) = call(&w.api, "POST", &format!("{base}/redeploy"), Some(json!({}))).await;
+    assert_eq!(settled(&w, &id, "production", d["id"].as_str().unwrap()).await["status"], "active");
+    let notices = call(&w.api, "GET", &base, None).await.1["notices"].clone();
+    assert!(notices.as_array().is_some_and(|n| n.len() == 1 && n[0].as_str().unwrap().starts_with("OLD (roll://production/db/URL): re-save this reference to keep it working")), "{notices}");
 }
 
 /// roll secrets as the env store, roll apps' side: a deploy asks to move the environment's
@@ -9142,7 +9189,7 @@ async fn variables_move_into_the_services_folder_and_a_deploy_from_it_drops_roll
             true
         }
         // Production is protected: the first write opens a request, which is applied by hand.
-        async fn write_folder(&self, _: apps_control::integrations::Asker<'_>, _: &str, _: &str, _: &str, set: Vec<FolderVar>, _: Vec<String>, _: &str) -> anyhow::Result<FolderWrite> {
+        async fn write_folder(&self, _: apps_control::integrations::Asker<'_>, _: &str, _: &str, _: &str, set: Vec<FolderVar>, _: Vec<String>, _: bool, _: &str) -> anyhow::Result<FolderWrite> {
             let set = set.into_iter().map(|v| (v.name, v.value, v.sensitive));
             if ASKED.lock().is_empty() && KEYS.lock().is_empty() {
                 ASKED.lock().extend(set);
@@ -9227,7 +9274,7 @@ async fn a_link_to_a_template_database_reads_its_credentials_after_they_move() {
         async fn folder_available(&self, _: &str, _: &str, _: &str) -> bool {
             true
         }
-        async fn write_folder(&self, _: apps_control::integrations::Asker<'_>, _: &str, _: &str, service: &str, set: Vec<FolderVar>, _: Vec<String>, _: &str) -> anyhow::Result<FolderWrite> {
+        async fn write_folder(&self, _: apps_control::integrations::Asker<'_>, _: &str, _: &str, service: &str, set: Vec<FolderVar>, _: Vec<String>, _: bool, _: &str) -> anyhow::Result<FolderWrite> {
             WRITES.fetch_add(1, Ordering::SeqCst);
             anyhow::ensure!(!REFUSE.load(Ordering::SeqCst), "no write on the folder");
             KEYS.lock().extend(set.into_iter().map(|v| (service.to_string(), v.name, v.value, v.sensitive)));
@@ -12201,18 +12248,28 @@ async fn logs_past_their_retention_are_deleted() {
 /// What it was asked, in order, and the CA it answers (a test swaps it: a renewal).
 struct FakeVault(Mutex<Vec<String>>, Mutex<String>);
 
-/// Its CA's name answers `covers("ca:<name>")`: which CA a network's proxy serves.
-struct FakeInterception(String);
+/// Its CA's name answers `covers("ca:<name>")`: which CA a network's proxy serves. It counts the
+/// connections it was asked about (`live`) and the leaves it made.
+struct FakeInterception(String, std::sync::atomic::AtomicUsize, std::sync::atomic::AtomicUsize);
+
+impl FakeInterception {
+    fn new(ca: String) -> FakeInterception {
+        FakeInterception(ca, Default::default(), Default::default())
+    }
+}
 
 impl roll_intercept::Interception for FakeInterception {
     fn live(&self) -> anyhow::Result<bool> {
+        self.1.fetch_add(1, Ordering::SeqCst);
         Ok(true)
     }
     fn covers(&self, host: &str) -> bool {
         host == "api.stripe.com" || host.strip_prefix("ca:") == Some(self.0.as_str())
     }
-    fn leaf(&self, _host: &str) -> anyhow::Result<roll_intercept::Leaf> {
-        anyhow::bail!("no leaves in the fake")
+    fn leaf(&self, host: &str) -> anyhow::Result<roll_intercept::Leaf> {
+        self.2.fetch_add(1, Ordering::SeqCst);
+        let made = rcgen::generate_simple_self_signed(vec![host.to_string()])?;
+        Ok(roll_intercept::Leaf { cert_pem: made.cert.pem(), key_pem: made.signing_key.serialize_pem().into() })
     }
     fn filter(&self, _req: roll_intercept::Outgoing<'_>) -> Result<roll_intercept::Filtered, String> {
         Ok(Default::default())
@@ -12244,7 +12301,7 @@ impl apps_control::integrations::SecretSource for FakeVault {
     async fn intercept(&self, project: &str, env: &str, _hosts: &[String]) -> anyhow::Result<Option<apps_control::integrations::Intercept>> {
         self.0.lock().push(format!("intercept {project}/{env}"));
         let ca = self.1.lock().clone();
-        Ok(Some(apps_control::integrations::Intercept { ca_pem: format!("-----BEGIN CERTIFICATE-----\n{ca}\n-----END CERTIFICATE-----"), expires_at: code_sql::now_ms() + 86_400_000, interception: Arc::new(FakeInterception(ca)) }))
+        Ok(Some(apps_control::integrations::Intercept { ca_pem: format!("-----BEGIN CERTIFICATE-----\n{ca}\n-----END CERTIFICATE-----"), expires_at: code_sql::now_ms() + 86_400_000, interception: Arc::new(FakeInterception::new(ca)) }))
     }
     async fn end_intercept(&self, project: &str, env: &str) -> anyhow::Result<()> {
         self.0.lock().push(format!("end {project}/{env}"));
@@ -12418,6 +12475,50 @@ async fn a_closed_environment_uses_its_keys_without_seeing_them() {
         assert!(call(&w.api, "DELETE", &format!("/v1/apps/services/{svc}/environments/staging"), None).await.0.is_success());
     }
     assert!(vault.0.lock().contains(&format!("end {}/staging", w.project)), "{:?}", vault.0.lock());
+}
+
+/// A closed network's code chooses how often it connects to a host its keys are bound to: at
+/// most 16 of those connections are served at once (the rest closed at once, and counted as
+/// refused), and the host's leaf is made once, however many race for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_closed_networks_intercepted_connections_are_bounded() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let dir = tempfile::tempdir().unwrap();
+    let proxies = apps_control::runtime::egress::Proxies::new(dir.path().to_path_buf(), false);
+    let i = Arc::new(FakeInterception::new("CA".into()));
+    proxies.set_interception("net", Some(i.clone()));
+    let sock = proxies.socket_dir(&proxies.serve("net", &["api.stripe.com".to_string()], true).unwrap()).join("s.sock");
+    // Each says CONNECT, then sends nothing: one served waits for its TLS handshake, holding its
+    // place.
+    let conns = (0..40).map(|_| {
+        let sock = sock.clone();
+        tokio::spawn(async move {
+            let mut c = tokio::net::UnixStream::connect(&sock).await.unwrap();
+            c.write_all(b"CONNECT api.stripe.com:443 HTTP/1.1\r\nhost: api.stripe.com:443\r\n\r\n").await.unwrap();
+            let mut head = [0u8; 39];
+            c.read_exact(&mut head).await.unwrap();
+            assert!(head.starts_with(b"HTTP/1.1 200"), "{:?}", String::from_utf8_lossy(&head));
+            // Closed (EOF) or held past a few seconds.
+            let closed = matches!(tokio::time::timeout(Duration::from_secs(3), c.read(&mut [0u8; 1])).await, Ok(Ok(0) | Err(_)));
+            (closed, c)
+        })
+    });
+    let conns: Vec<_> = conns.collect();
+    let mut held = Vec::new();
+    let mut closed = 0;
+    for c in conns {
+        let (was_closed, c) = c.await.unwrap();
+        if was_closed {
+            closed += 1;
+        } else {
+            held.push(c);
+        }
+    }
+    assert_eq!((held.len(), closed), (16, 24));
+    assert_eq!(i.1.load(Ordering::SeqCst), 16, "only the ones served were asked about");
+    assert_eq!(i.2.load(Ordering::SeqCst), 1, "one leaf for the host");
+    let refused = proxies.intercepted("net").unwrap().refused;
+    assert!(!refused.is_empty() && refused.iter().all(|r| r.contains("more than 16 intercepted connections at once")), "{refused:?}");
 }
 
 /// Work after an answer (Vercel's `waitUntil`): an instance that asks at `ROLL_AWAKE_URL` isn't
@@ -12968,8 +13069,8 @@ async fn a_layer_caches_session_reaches_only_its_own_projects_prefix() {
         assert_eq!(denied, Err("AccessDenied".to_string()), "{what}");
     }
     cache.purge("prj_a").await.unwrap();
-    assert!(cache.objects("prj_a").await.unwrap().is_empty());
-    assert_eq!(cache.objects("prj_b").await.unwrap().iter().map(|o| o.key.as_str()).collect::<Vec<_>>(), ["prj_b/manifests/svc_b"]);
+    assert!(cache.objects("prj_a").await.unwrap().0.is_empty());
+    assert_eq!(cache.objects("prj_b").await.unwrap().0.iter().map(|o| o.key.as_str()).collect::<Vec<_>>(), ["prj_b/manifests/svc_b"]);
     assert_eq!(cache.projects().await.unwrap(), ["prj_b"]);
 }
 

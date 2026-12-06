@@ -70,7 +70,8 @@ describe("the MCP servers panel", () => {
     // What connecting gives an agent: the pinned tools as they're listed, with their action.
     const row = (name: string) => screen.getByText(name).closest("li") as HTMLElement;
     await userEvent.click(within(row("linear")).getByRole("button", { name: "linear" }));
-    expect(within(row("linear")).getByText("linear__search").parentElement).toHaveTextContent("read");
+    // A server's tools and registering one load on their first opening (mcp-servers.tsx).
+    expect((await within(row("linear")).findByText("linear__search")).parentElement).toHaveTextContent("read");
 
     // Connect asks roll where to go, and the browser goes there.
     await userEvent.click(within(row("linear")).getByRole("button", { name: "Connect" }));
@@ -98,7 +99,7 @@ describe("the MCP servers panel", () => {
 
     // Not the operator: only the project they're an admin of is offered, and it's where it goes.
     await userEvent.click(await screen.findByRole("button", { name: "Add a server" }));
-    expect(screen.getByText("Project").parentElement).toHaveTextContent("shop");
+    expect((await screen.findByText("Project")).parentElement).toHaveTextContent("shop");
     expect(screen.queryByRole("combobox", { name: /^Project/ })).not.toBeInTheDocument();
     await userEvent.type(screen.getByLabelText(/^Name/), "docs");
     await userEvent.type(screen.getByLabelText(/^URL/), "https://mcp.docs.example/mcp");

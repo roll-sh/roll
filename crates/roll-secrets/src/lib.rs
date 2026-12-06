@@ -105,7 +105,7 @@ pub use events::{EventPage, EventsQuery, FeedEvent};
 pub use envs::{Branch, EnvChange, Ensure, Ensured, Environment, Folder, FolderDeleted, FolderKept, Import, Kept, Kind as EnvironmentKind, NewEnvironment, Policy};
 pub use leaks::Leak;
 pub use found::{FoundStored, FoundTarget};
-pub use links::{Link, LinkProvider, Links, Mode, Planted};
+pub use links::{Link, LinkProvider, Links, Mode, Planted, ReadMemo};
 pub use metrics::Metrics;
 pub use read::{Delta, Followed, Grid, Held, Linked, Problem, Secret, Source, Values, Version};
 pub use requests::{Request, RequestPage, RequestValue, Review, Verdict};
@@ -605,6 +605,16 @@ impl Secrets {
         db.add_column("syncs", "keep_removed", "INTEGER NOT NULL DEFAULT 0")?;
         // The names a sync made at its target (JSON; NULL: a sync from before, whose stamps count).
         db.add_column("syncs", "made", "TEXT")?;
+        // Every kind keeps the record now, not only GitHub: another kind's sync made since has an
+        // empty one it never filled, so its stamps count, as an older sync's do.
+        db.migrate("secrets-syncs-made-every-kind", |c| {
+            c.execute("UPDATE syncs SET made = NULL WHERE kind <> 'github' AND made = '[]' AND state <> '{}'", ())?;
+            Ok(())
+        })?;
+        // A kind's notes about its target (JSON; syncs.rs, `Owned::note`), and what deleted syncs
+        // made, for a sync made again to the same place to adopt (`sync_tombstones`).
+        db.add_column("syncs", "notes", "TEXT")?;
+        db.ensure_schema(syncs::TOMBSTONES)?;
         // Change requests (requests.rs): how long an approval counts (NULL: 7 days), who may apply
         // without approval (JSON; NULL: the environment's standing admins), the round a request's
         // approvers were last mailed for, and the mails themselves.
@@ -678,6 +688,16 @@ impl Secrets {
         // Scheduled rotations and revocations that fail, for health (health.rs).
         db.add_column("secrets", "rotation_error", "TEXT")?;
         db.add_column("secrets", "rotation_failed_at", "INTEGER")?;
+        // Only a linked key is rotated: one unlinked after a failed rotation has nothing failing
+        // (write.rs clears it as the value or the link changes).
+        db.migrate("secrets-rotation-error-unlinked", |c| c.execute_batch("UPDATE secrets SET rotation_error = NULL, rotation_failed_at = NULL WHERE rotation_error IS NOT NULL AND link IS NULL"))?;
+        // When a key was last read, wherever it was read through (its own folder, an import, a
+        // folder shared with another project, an ephemeral environment's base): health's `unread`
+        // and insights' last read (`Secrets::note_read`). It starts from what the audit log says of
+        // the last 90 days, the reads in each key's own folder, as health counted them before.
+        db.add_column("secrets", "last_read_at", "INTEGER")?;
+        db.add_column("secrets", "last_read_by", "TEXT")?;
+        db.migrate("secrets-last-read", health::backfill_last_read)?;
         // Who wrote a key's link (write.rs): whose rights a CA's link issues under, through later
         // changes and rotations that keep it. Rows from before it take their last writer, as
         // `updated_by` was read until then (readers fall back to it too, for an older node's write).
@@ -824,6 +844,13 @@ impl Secrets {
         // Whether a sink gets the rows that say which keys are decoys: its maker's
         // `Secrets::sees_decoys` (sinks.rs). Older sinks: when a session or the operator made them.
         db.add_column("audit_sinks", "decoys", "INTEGER")?;
+        // A deleted or paused sink takes the rows up to the one that says so (`stop_at`), until
+        // `stop_by`; failures in a row back off, and health names one failing a while (sinks.rs).
+        db.add_column("audit_sinks", "stop", "TEXT")?;
+        db.add_column("audit_sinks", "stop_at", "INTEGER")?;
+        db.add_column("audit_sinks", "stop_by", "INTEGER")?;
+        db.add_column("audit_sinks", "failures", "INTEGER")?;
+        db.add_column("audit_sinks", "failing_since", "INTEGER")?;
         db.migrate("secrets-sinks-decoys", |c| {
             c.execute("UPDATE audit_sinks SET decoys = CASE WHEN created_by = 'operator' OR substr(created_by, 1, 4) = 'usr_' THEN 1 ELSE 0 END WHERE decoys IS NULL", ())?;
             Ok(())

@@ -3,7 +3,8 @@ import { useEffect, useState } from "react";
 import { Link } from "@/components/link";
 import { showAgents } from "@/lib/agents-surface";
 import { attention, nextSteps } from "@/lib/home-overview";
-import { allFindings, deletedProjects, recoverEnvironment, recoverProject, type DeletedProject, type ProjectFindings } from "@/lib/secrets-api";
+import type { DeletedProject, ProjectFindings } from "@roll/secrets/types";
+import { allFindings, deletedProjects, recoverEnvironment, recoverProject } from "@/lib/secrets-home";
 import { toFix } from "@/lib/secrets-health";
 import { resourceKey } from "@/lib/workspace-resources";
 import { loadWorkspace, useWorkspace, type WorkspaceState } from "@/lib/workspace-store";
@@ -16,6 +17,7 @@ import { HomeActions, HomeCrumb } from "./home-bar";
 import { FleetPanel, LoosePanel, MonthPanel, NewProjectCard, NextSteps, Panel, ProjectCard } from "./home-panels";
 import { HomePrompt } from "./home-prompt";
 import { openNewProject } from "./new-project-open";
+import { ISSUE_TITLE } from "@/lib/secrets-issues";
 
 /**
  * `/app`: the workspace at a glance. The top bar reads it out (projects, resources by state,
@@ -177,8 +179,10 @@ function SecretsToFix() {
               <span className="text-fg">{p.project_name}</span>
               <span className="font-mono text-muted">{f.key}</span>
               <span className="text-subtle">{f.environment}</span>
-              <span className="ml-auto text-[11.5px] text-danger">
-                {f.detail.startsWith(f.issue) ? f.detail : `${f.issue}: ${f.detail}`}
+              {/* What it is, as Health calls it, then roll's detail: never the issue's id. */}
+              <span className="ml-auto flex min-w-0 items-baseline gap-2 text-[11.5px]">
+                <span className="shrink-0 text-danger">{ISSUE_TITLE[f.issue] ?? f.issue}</span>
+                {f.detail && <span title={f.detail} className="min-w-0 truncate text-muted">{f.detail}</span>}
               </span>
             </Link>
           )),

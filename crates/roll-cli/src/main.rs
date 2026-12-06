@@ -1,4 +1,5 @@
 mod access;
+mod accounts;
 mod token_test;
 mod mcp_install;
 mod mcp_adopt;
@@ -166,6 +167,9 @@ enum Cmd {
     /// Billing (docs/billing.md): an org's plan (`--org`; else your own), this month's usage
     /// against its included usage, statements, the spend cap, and the plans.
     Billing(billing::Billing),
+    /// roll's own accounts: invite people to sign in (the operator's, or an admin's).
+    #[command(subcommand, alias = "account")]
+    Accounts(accounts::Accounts),
     /// Time-boxed elevation: ask for more on a project for a while, see and end your elevations
     /// (docs/members-v1-1.md). Your sessions and `roll login` use one; your other tokens don't.
     #[command(subcommand)]
@@ -284,7 +288,14 @@ enum Db {
         days: i64,
     },
     /// Run SQL on an endpoint.
-    Sql { endpoint: String, sql: String },
+    Sql {
+        endpoint: String,
+        sql: String,
+        /// Run it read-only: as a role that can only read, so Postgres refuses any write. What a
+        /// token that may only read needs (never switched on for you).
+        #[arg(long)]
+        read_only: bool,
+    },
 }
 
 /// An answer that wasn't a success: its message, its status for whoever needs to tell a
@@ -883,6 +894,7 @@ async fn main() -> anyhow::Result<()> {
         Cmd::Invites(cmd) => return members::invites(&api, cli.json, cmd).await,
         Cmd::Org(cmd) => return orgs::org(&api, cli.json, cmd).await,
         Cmd::Billing(b) => return billing::billing(&api, cli.json, b).await,
+        Cmd::Accounts(cmd) => return accounts::run(&api, cli.json, cmd).await,
         Cmd::Access(cmd) => return members::access(&api, cli.json, cmd).await,
         Cmd::Token(cmd) => return access::token(&api, cli.json, cmd, &credential).await,
         Cmd::Mcp(cmd) => return access::mcp(&api, cli.json, cmd).await,
@@ -1047,8 +1059,12 @@ async fn main() -> anyhow::Result<()> {
             }
             u
         }
-        Db::Sql { endpoint, sql } => {
-            let v = api.post(&format!("/v1/endpoints/{endpoint}/query"), json!({ "sql": sql })).await?;
+        Db::Sql { endpoint, sql, read_only } => {
+            let mut body = json!({ "sql": sql });
+            if read_only {
+                body["read_only"] = json!(true);
+            }
+            let v = api.post(&format!("/v1/endpoints/{endpoint}/query"), body).await?;
             if !cli.json {
                 // What roll did to the database before the SQL ran (an event trigger it disabled).
                 for n in v["notices"].as_array().into_iter().flatten() {

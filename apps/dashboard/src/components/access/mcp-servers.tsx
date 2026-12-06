@@ -1,5 +1,5 @@
 import { Check, ChevronRight, Info, Server, X } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { Suspense, useEffect, useRef, useState } from "react";
 import {
   authorizeHref,
   browser,
@@ -16,7 +16,15 @@ import {
 import { workspaceApi, type WorkspaceProject } from "@/lib/workspace-api";
 import { manages } from "@/lib/workspace-members";
 import { btn, CopyButton, ErrorNote, Panel, useCopy } from "../ui";
-import { ActionChip, RegisterUpstream, UpstreamReview, type UpstreamHome } from "./mcp-upstream-admin";
+import type { UpstreamHome } from "./mcp-upstream-admin";
+import { onDemand, useWarm } from "../on-demand";
+
+// Registering a server and reviewing one (and a server's tools) open on a click: their code loads
+// once the page is idle or when first opened, not with the page.
+const RegisterUpstream = onDemand(() => import("./mcp-upstream-admin").then((m) => m.RegisterUpstream));
+const UpstreamReview = onDemand(() => import("./mcp-upstream-admin").then((m) => m.UpstreamReview));
+const ActionChip = onDemand(() => import("./mcp-upstream-admin").then((m) => m.ActionChip));
+const ADMIN = [RegisterUpstream, UpstreamReview, ActionChip];
 import { relative, usePoll } from "./shell";
 
 /**
@@ -27,6 +35,7 @@ import { relative, usePoll } from "./shell";
  * without the gateway). `?mcp=<id>` opens that server (a project's canvas links here).
  */
 export function McpServers({ admin }: { admin: boolean }) {
+  useWarm(ADMIN, true);
   const { data: upstreams, refresh } = usePoll(() => gatewayApi.upstreams().catch(() => null), 15_000);
   const [landing, setLanding] = useState<{ outcome: ConnectOutcome; upstream: string | null } | null>(null);
   const [open, setOpen] = useState<string | null>(null);
@@ -100,16 +109,18 @@ export function McpServers({ admin }: { admin: boolean }) {
           </p>
         )}
         {adding && (
-          <RegisterUpstream
-            homes={homes}
-            onCancel={() => setAdding(false)}
-            onMade={async (made) => {
-              setAdding(false);
-              await refresh();
-              // Nothing is offered before a review: open it.
-              setOpen(made.id);
-            }}
-          />
+          <Suspense fallback={null}>
+            <RegisterUpstream
+              homes={homes}
+              onCancel={() => setAdding(false)}
+              onMade={async (made) => {
+                setAdding(false);
+                await refresh();
+                // Nothing is offered before a review: open it.
+                setOpen(made.id);
+              }}
+            />
+          </Suspense>
         )}
         {upstreams.length === 0 && !adding && (
           <div className="flex items-center gap-3 px-5 py-4 text-[12px] text-subtle">
@@ -248,7 +259,7 @@ function UpstreamRow({
           </div>
         )}
       </div>
-      {open && (admin ? <UpstreamReview upstream={u} refresh={refresh} onGone={onGone} /> : <OfferedTools u={u} />)}
+      {open && <Suspense fallback={null}>{admin ? <UpstreamReview upstream={u} refresh={refresh} onGone={onGone} /> : <OfferedTools u={u} />}</Suspense>}
     </li>
   );
 }

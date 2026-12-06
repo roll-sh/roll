@@ -556,7 +556,7 @@ impl Secrets {
                 crate::Op::Set { key, .. } | crate::Op::Delete { key, .. } | crate::Op::Move { key, .. } => key.clone(),
             }).collect();
             let own = self.secrets(project, slug, &path, caller)?;
-            ops.extend(own.into_iter().filter(|s| s.source == crate::read::Source::Own && s.kind == crate::SecretType::Shared && s.link.is_none() && !named.contains(&s.key)).map(|s| crate::Op::Delete { key: s.key, kind: None, path: None, if_version: None }));
+            ops.extend(own.into_iter().filter(|s| s.source == crate::read::Source::Own && s.kind == crate::SecretType::Shared && s.link.is_none() && !named.contains(&s.key)).map(|s| crate::Op::Delete { key: s.key, kind: None, path: None, if_version: None, retire_now: false }));
         }
         let change = if ops.is_empty() { None } else { self.batch(project, slug, crate::Batch { path: Some(path), message: Some("ensured".into()), ops, if_seq: None, confirm: None }, caller)?.change };
         let environment = self.environment(project, slug, caller)?;
@@ -744,6 +744,9 @@ impl Secrets {
                 c.execute("UPDATE environments SET slug = ? WHERE id = ?", [new, &env.id])?;
                 env.slug = new.to_string();
                 rewrite_references(c, &dek, self.keys()?, project, slug, new, caller, now)?;
+                // Notifications of this environment's events follow it (they name it by its slug,
+                // as the events feed does): never quiet, nor told of a new one that takes the name.
+                c.execute("UPDATE notifications SET environment = ? WHERE project_id = ? AND environment = ?", [new, project, slug])?;
                 audit::record(c, self.keys()?, project, caller, "environment.rename", Some(new), None, &[], &format!("renamed {slug} to {new}"), now)?;
             }
             one(c, env)
@@ -934,8 +937,9 @@ impl Secrets {
         })
     }
 
-    /// Delete a folder and what's under it, as one change.
-    pub fn delete_folder(&self, project: &str, slug: &str, path: &str, caller: &Caller) -> Result<Option<crate::write::Change>> {
+    /// Delete a folder and what's under it, as one change. `retire_now`: every key's, as
+    /// [`crate::Op::Delete`]'s (the folder's keys all go, so a credential only they hold ends).
+    pub fn delete_folder(&self, project: &str, slug: &str, path: &str, retire_now: bool, caller: &Caller) -> Result<Option<crate::write::Change>> {
         let path = names::path(path)?;
         if path == "/" {
             return Err(Error::BadRequest("/ can't be deleted".into()));
@@ -943,7 +947,9 @@ impl Secrets {
         caller.need(Action::Delete, &Scope::at(project, slug, &path))?;
         let dek = self.project(project)?;
         let now = self.db.now_ms()?;
-        self.db.write(|c| {
+        let mut deleted: Vec<Item> = vec![];
+        let change = self.db.write(|c| {
+            deleted.clear();
             let env = by_slug(c, project, slug)?;
             if env.needs_request() {
                 return Err(Error::Conflict("approval_required", format!("{slug} is protected: deleting a folder needs a change request")));
@@ -955,7 +961,7 @@ impl Secrets {
             let under = |p: &str| names::under(p, &path);
             let rows = c.query("SELECT path, key, owner FROM secrets WHERE env_id = ?", [&env.id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?;
             let items: Vec<Item> =
-                rows.into_iter().filter(|(p, _, _)| under(p)).map(|(path, key, owner)| Item { path, key, owner, action: ItemAction::Delete }).collect();
+                rows.into_iter().filter(|(p, _, _)| under(p)).map(|(path, key, owner)| Item { path, key, owner, action: ItemAction::Delete { retire_now } }).collect();
             let folders = c.query("SELECT path FROM folders WHERE env_id = ?", [&env.id], |r| r.get::<_, String>(0))?;
             if !folders.contains(&path) {
                 return Err(Error::NotFound(format!("no folder {path}")));
@@ -982,8 +988,11 @@ impl Secrets {
                 c.execute("UPDATE syncs SET paused_at = ?, paused_why = ? WHERE id = ?", params![now, why, id])?;
             }
             audit::record(c, self.keys()?, project, caller, "folder.delete", Some(slug), Some(&path), &[], &format!("deleted {path}"), now)?;
+            deleted = items;
             Ok(change)
-        })
+        })?;
+        self.revoke_retired_now(project, slug, &deleted);
+        Ok(change)
     }
 
     /// Deletes `path` in every environment of `project` as `by` would now (the maker's rights,
@@ -993,7 +1002,8 @@ impl Secrets {
     /// acting for them as `why`) and its pausing of the syncs on or under it are the route's. An
     /// environment where `by` may not delete it, or where it needs a change request, keeps it,
     /// and the answer says which and why (never a value).
-    pub fn delete_folder_as_maker(&self, project: &str, path: &str, by: &str, why: &str) -> Result<FolderDeleted> {
+    /// `retire_now`: [`Secrets::delete_folder`]'s, in each environment.
+    pub fn delete_folder_as_maker(&self, project: &str, path: &str, by: &str, why: &str, retire_now: bool) -> Result<FolderDeleted> {
         let path = names::path(path)?;
         let slugs: Vec<String> = self.db.read(|c| {
             c.query(
@@ -1014,7 +1024,7 @@ impl Secrets {
         for environment in slugs {
             let kept = match &caller {
                 Err(k) => k.clone(),
-                Ok(c) => match self.delete_folder(project, &environment, &path, c) {
+                Ok(c) => match self.delete_folder(project, &environment, &path, retire_now, c) {
                     Ok(_) => {
                         out.deleted.push(environment);
                         continue;

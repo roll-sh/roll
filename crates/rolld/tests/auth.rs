@@ -275,6 +275,32 @@ async fn every_control_plane_route_needs_the_operator_token() {
     assert!(wrong.is_empty(), "{} routes misbehave:\n{}", wrong.len(), wrong.join("\n"));
     let code: serde_json::Value = http.get(format!("{api}/v1/code")).header("cookie", &cookie).send().await.unwrap().json().await.unwrap();
     assert_eq!((code["auth"]["caller"]["kind"].as_str(), code["auth"]["caller"]["owner"].as_str()), (Some("owner"), Some("ada")), "{code}");
+    // An admin's session acts as the operator (docs/accounts.md): no route the operator's token
+    // opens answers it 401 or 403, the products' own credential routes included (the tasks
+    // tenants once did, and the dashboard sent its admin to sign in again every few seconds).
+    let root = sign_in_as(&http, &api, &home.path().join("outbox"), "root@example.com", true).await;
+    // A gateway's link takes only its own token or a workload's login: every session is refused
+    // there, as the operator's token is (docs/secrets.md, "Gateways").
+    let as_admin = routes.iter().filter(|(h, route, access)| h == "api" && !access.starts_with("product:") && !access.starts_with("public:") && route != "/v1/secrets/gateways/{id}/connect");
+    let mut wrong: Vec<String> = futures_util::stream::iter(as_admin)
+        .map(|(host, route, access)| {
+            let (http, api, root) = (&http, &api, &root);
+            async move {
+                let path = concrete(route);
+                let status = match http.get(format!("{api}{path}")).header("cookie", root).send().await {
+                    Ok(r) => status_of(r).await,
+                    Err(e) if e.is_timeout() => 0,
+                    Err(e) => panic!("GET {path}: {e}"),
+                };
+                matches!(status, 401 | 403).then(|| format!("{host} {route} ({access}): {status} with an admin's session"))
+            }
+        })
+        .buffer_unordered(8)
+        .filter_map(|wrong| async move { wrong })
+        .collect()
+        .await;
+    wrong.sort();
+    assert!(wrong.is_empty(), "{} routes refuse an admin:\n{}", wrong.len(), wrong.join("\n"));
     // A WebSocket upgrade is a GET, past the CSRF check: one riding a session opens only from the
     // dashboard (a page on the API's own site, a preview's or an app's, can't open a shell or a
     // tunnel as the person); a token's opens whatever its origin, as the CLIs' do.
@@ -785,10 +811,15 @@ async fn every_control_plane_route_needs_the_operator_token() {
 /// Invite `email` with the operator's token and sign in by email code (from the outbox): the
 /// session cookie, as `name=value`.
 async fn sign_in(http: &reqwest::Client, api: &str, outbox: &std::path::Path, email: &str) -> String {
+    sign_in_as(http, api, outbox, email, false).await
+}
+
+/// [`sign_in`], as an admin when `admin`.
+async fn sign_in_as(http: &reqwest::Client, api: &str, outbox: &std::path::Path, email: &str, admin: bool) -> String {
     let invite: serde_json::Value = http
         .post(format!("{api}/v1/accounts/invites"))
         .bearer_auth(TOKEN)
-        .json(&serde_json::json!({ "email": email }))
+        .json(&serde_json::json!({ "email": email, "admin": admin }))
         .send()
         .await
         .unwrap()
@@ -1078,6 +1109,79 @@ async fn a_narrowed_token_pages_past_services_it_cant_read() {
     assert_eq!(page(&token, Some(theirs.clone())).await.0, 400, "after takes only a service the token reads");
     // The operator's pages are every service, as before.
     assert_eq!(page(TOKEN, None).await, (200, vec![theirs.clone()], Some(theirs.clone())));
+}
+
+/// A token for the default storage account's bucket never reaches the same name in another
+/// account, however the request names that account: the gate decides by the account storage acts
+/// in (one reader, `roll_auth::account_named`), so an empty `X-Roll-Account` beside `?account=`
+/// (decided as the default account, run in the other until 2026-12-05), a repeated or mixed one
+/// is refused before anything runs, and a list never shows the other account's buckets.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_default_account_bucket_token_never_reaches_another_accounts_bucket() {
+    let home = tempfile::tempdir().unwrap();
+    let env = vec![("ROLL_ADMIN_TOKEN", TOKEN.to_string()), ("ROLL_PRODUCTS", "storage".to_string())];
+    let mut cmd = rolld(home.path(), &[], &env);
+    let started = common::on_any_port(&mut cmd, common::LISTENERS, home.path());
+    let mut child = cmd.stdout(Stdio::null()).spawn().expect("rolld starts");
+    let api = started.addrs(&mut child).await.url("api");
+    let _d = Rolld(child);
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().unwrap();
+    let began = std::time::Instant::now();
+    while !http.get(format!("{api}/v1/storage/buckets")).bearer_auth(TOKEN).send().await.is_ok_and(|r| r.status().is_success()) {
+        assert!(began.elapsed() < Duration::from_secs(60), "rolld didn't answer");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // Account `other` owns `payroll`, with an object in it.
+    let r = http.post(format!("{api}/v1/storage/accounts")).bearer_auth(TOKEN).json(&serde_json::json!({ "name": "other", "root_key": false })).send().await.unwrap();
+    let other: serde_json::Value = r.json().await.unwrap();
+    let other = other["id"].as_str().unwrap_or_else(|| panic!("{other}")).to_string();
+    let r = http.post(format!("{api}/v1/storage/buckets")).bearer_auth(TOKEN).header("x-roll-account", &other).json(&serde_json::json!({ "name": "payroll" })).send().await.unwrap();
+    assert!(r.status().is_success(), "{}", r.status());
+    let r = http.put(format!("{api}/v1/storage/buckets/payroll/upload?key=salaries.csv&account={other}")).bearer_auth(TOKEN).body("ada,1").send().await.unwrap();
+    assert!(r.status().is_success(), "{}", r.status());
+    // A token for the default account's `payroll` (docs/permissions.md, "Storage accounts").
+    let rules = serde_json::json!([{ "product": "storage", "resources": [{ "id": "payroll" }], "actions": { "read": "allow", "write": "allow" } }]);
+    let r = http.post(format!("{api}/v1/access/tokens")).bearer_auth(TOKEN).json(&serde_json::json!({ "name": "default-payroll", "rules": rules })).send().await.unwrap();
+    assert!(r.status().is_success(), "{}", r.status());
+    let token = r.json::<serde_json::Value>().await.unwrap()["token"].as_str().unwrap().to_string();
+    let call = |method: reqwest::Method, path: String, headers: Vec<(&'static str, String)>| {
+        let mut req = http.request(method, format!("{api}{path}")).bearer_auth(&token);
+        for (k, v) in headers {
+            req = req.header(k, v);
+        }
+        async move {
+            let r = req.send().await.unwrap();
+            (r.status().as_u16(), r.text().await.unwrap_or_default())
+        }
+    };
+    let get = reqwest::Method::GET;
+    let objects = format!("/v1/storage/buckets/payroll/objects?account={other}");
+    assert_eq!(call(get.clone(), objects.clone(), vec![]).await.0, 403, "named plainly, the other account's bucket isn't the token's");
+    // Every other way of naming it is refused before anyone is asked.
+    let empty = || vec![("x-roll-account", String::new())];
+    for (method, path, headers) in [
+        (get.clone(), objects.clone(), empty()),
+        (get.clone(), format!("/v1/storage/buckets/payroll/download?key=salaries.csv&account={other}"), empty()),
+        (reqwest::Method::PUT, format!("/v1/storage/buckets/payroll/upload?key=planted.csv&account={other}"), empty()),
+        (get.clone(), format!("/v1/storage/buckets?account={other}"), empty()),
+        (get.clone(), "/v1/storage/buckets/payroll/objects".into(), vec![("x-roll-account", other.clone()), ("x-roll-account", String::new())]),
+        (get.clone(), format!("/v1/storage/buckets/payroll/objects?account=&account={other}"), vec![]),
+        (get.clone(), format!("/v1/storage/buckets/payroll/objects?account={other}"), vec![("x-roll-account", "000000000000".into())]),
+    ] {
+        let (status, body) = call(method.clone(), path.clone(), headers.clone()).await;
+        assert_eq!(status, 400, "{method} {path} {headers:?}: {body}");
+        assert!(!body.contains("salaries"), "{body}");
+    }
+    // Nothing was planted, and no list the token gets shows the other account's bucket.
+    let (_, listed) = call(get.clone(), "/v1/storage/buckets/payroll/objects".into(), vec![("x-roll-account", other.clone())]).await;
+    assert!(!listed.contains("salaries"), "{listed}");
+    let r = http.get(format!("{api}/v1/storage/buckets/payroll/objects?account={other}")).bearer_auth(TOKEN).send().await.unwrap();
+    let kept = r.text().await.unwrap();
+    assert!(kept.contains("salaries.csv") && !kept.contains("planted"), "{kept}");
+    for (path, headers) in [("/v1/storage/buckets".to_string(), vec![]), (format!("/v1/storage/buckets?account={other}"), vec![]), ("/v1/storage/buckets".into(), vec![("x-roll-account", other.clone())])] {
+        let (status, body) = call(get.clone(), path.clone(), headers).await;
+        assert!(status == 200 && !body.contains("payroll"), "{path}: {status} {body}");
+    }
 }
 
 /// No answer of roll previews' shows a grant that can't reveal the credentials in it: a preview's

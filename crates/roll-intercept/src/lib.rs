@@ -7,11 +7,11 @@
 //! A fork's preview gets `rlph_` placeholders where the values of keys bound to hosts would be.
 //! Its egress proxy (`egress.js`) still decides first whether a host may be reached at all
 //! (`egress_hosts`); for a host the preview's interception CA covers, it hands the client's
-//! connection here instead of tunnelling it, and [`serve`]:
+//! connection here instead of tunnelling it, and its [`Interceptor`]:
 //!
 //! 1. checks the CA is still live (on every connection, never cached);
-//! 2. terminates TLS with a certificate for exactly that host, signed by the CA the preview's
-//!    containers trust (and nothing else does);
+//! 2. terminates TLS with a certificate for that host as it's bound (exactly, or a wildcard
+//!    binding's `*.base`), signed by the CA the preview's containers trust (and nothing else does);
 //! 3. runs each HTTP/1.1 request's headers and query through the filter, which swaps each
 //!    placeholder for its value, or refuses: a refused request is answered 403 here and nothing of
 //!    it is sent;
@@ -23,10 +23,12 @@
 //! (WebSockets) through an intercepted host: a bound key goes in a request's headers or query.
 //! HTTP/1.1 only (ALPN `http/1.1`): a client that offers nothing but h2 (gRPC) can't connect.
 //!
-//! A preview's code chooses how often it connects, so each preview is bounded: at most
-//! [`MAX_CONNECTIONS`] at once (more are closed at once), a TLS handshake within
-//! [`HANDSHAKE`], a request's headers within [`HEADERS`], and each host's leaf made once for the
-//! CA's life (only `live` is asked every time).
+//! A preview's or an app's code chooses how often it connects, so each [`Interceptor`] (one per
+//! preview, or per closed network) is bounded: at most [`MAX_CONNECTIONS`] at once (more are
+//! closed at once), a TLS handshake within [`HANDSHAKE`], the host's connection within
+//! [`UPSTREAM`], a request's headers within [`HEADERS`], one leaf per bound name (a wildcard
+//! binding's serves every name under it) made once for the CA's life and at most [`MAX_LEAVES`]
+//! kept (only `live` is asked every time), and the system's roots read once a process.
 
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -40,13 +42,19 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::rustls;
 
 /// One preview's interception, as rolld gives it (roll secrets' `InterceptCa` and its filter).
-/// Its calls may block (a database): [`serve`] makes them off the async workers.
+/// Its calls may block (a database): an [`Interceptor`] makes them off the async workers.
 pub trait Interception: Send + Sync {
     /// Whether the CA still stands (the consumer not ended, not expired), asked on every connection.
     fn live(&self) -> anyhow::Result<bool>;
     /// Whether TLS to `host` is terminated here: a host one of the preview's keys is bound to.
     fn covers(&self, host: &str) -> bool;
-    /// A certificate for exactly `host`, signed by the CA.
+    /// The name `host`'s leaf is made for, which leaves are kept by: `host` itself, or the
+    /// wildcard binding it's under (`*.example.com`), so that names made up under one binding
+    /// share one leaf.
+    fn leaf_name(&self, host: &str) -> String {
+        host.to_string()
+    }
+    /// A certificate for `host`, naming its [`leaf_name`](Interception::leaf_name), signed by the CA.
     fn leaf(&self, host: &str) -> anyhow::Result<Leaf>;
     /// Swap every placeholder in the request's headers and query, or none: how many were swapped
     /// and what its response is checked against, or why the request mustn't go (never holding a
@@ -64,7 +72,7 @@ pub struct Filtered {
 
 /// The check of a response to a request a key was swapped into (roll secrets' scrub, docs/secrets.md
 /// "the proxy's contract"): its headers, then its body as it arrives, for the values swapped in
-/// (in any form it looks for). It holds them itself; [`serve`] never sees one.
+/// (in any form it looks for). It holds them itself; an [`Interceptor`] never sees one.
 pub trait ResponseScrub: Send + Sync {
     /// The response's headers, or its trailers: why not, when they echo a value.
     fn headers(&mut self, headers: &hyper::HeaderMap) -> Result<(), String>;
@@ -79,7 +87,7 @@ pub trait ResponseScrub: Send + Sync {
 pub struct Leaf {
     pub cert_pem: String,
     /// The leaf's private key: wiped from memory when the last copy goes (the [`Leaves`] cache
-    /// keeps one per host for the CA's life).
+    /// keeps one per bound name for the CA's life).
     pub key_pem: zeroize::Zeroizing<String>,
 }
 
@@ -92,7 +100,7 @@ pub struct Outgoing<'a> {
     pub query: Option<&'a mut String>,
 }
 
-/// How [`serve`] reaches the host upstream (rolld: resolved, public addresses only).
+/// How an [`Interceptor`] reaches the host upstream (rolld: resolved, public addresses only).
 pub type Dial = Arc<dyn Fn(String, u16) -> futures::future::BoxFuture<'static, std::io::Result<tokio::net::TcpStream>> + Send + Sync>;
 
 /// What one connection did, for the preview's activity: counts and why requests were refused.
@@ -111,22 +119,29 @@ pub fn upstream_config(roots: rustls::RootCertStore) -> Arc<rustls::ClientConfig
     Arc::new(c)
 }
 
-/// [`upstream_config`] with the system's roots.
+/// The system's roots, read from disk (a blocking read and parse of the whole bundle) once a
+/// process.
+fn system_roots() -> &'static rustls::RootCertStore {
+    static ROOTS: std::sync::OnceLock<rustls::RootCertStore> = std::sync::OnceLock::new();
+    ROOTS.get_or_init(|| {
+        let mut roots = rustls::RootCertStore::empty();
+        for c in rustls_native_certs::load_native_certs().certs {
+            let _ = roots.add(c);
+        }
+        roots
+    })
+}
+
+/// [`upstream_config`] with the system's roots, built once a process.
 pub fn system_upstream() -> Arc<rustls::ClientConfig> {
-    let mut roots = rustls::RootCertStore::empty();
-    for c in rustls_native_certs::load_native_certs().certs {
-        let _ = roots.add(c);
-    }
-    upstream_config(roots)
+    static CONFIG: std::sync::OnceLock<Arc<rustls::ClientConfig>> = std::sync::OnceLock::new();
+    CONFIG.get_or_init(|| upstream_config(system_roots().clone())).clone()
 }
 
 /// The system's roots plus the one at `root` (PEM): local development's TLS echo host
 /// (`ROLL_PREVIEWS_INTERCEPT_ALLOW_PRIVATE`), for intercepted connections only.
 pub fn with_root(root: &std::path::Path) -> anyhow::Result<Arc<rustls::ClientConfig>> {
-    let mut roots = rustls::RootCertStore::empty();
-    for c in rustls_native_certs::load_native_certs().certs {
-        let _ = roots.add(c);
-    }
+    let mut roots = system_roots().clone();
     for c in rustls_pemfile::certs(&mut std::fs::read(root)?.as_slice()) {
         roots.add(c?)?;
     }
@@ -180,21 +195,59 @@ pub async fn read_handoff<S: AsyncRead + Unpin>(s: &mut S) -> anyhow::Result<(St
     Ok((host.to_string(), port.parse()?))
 }
 
-/// Serve one preview's handoffs on `listener` (its socket, mounted into its egress container),
-/// each as [`serve`], until the listener ends. `done` hears each connection's [`Served`] (for the
-/// activity), or why it was refused.
-pub async fn listen(listener: tokio::net::UnixListener, i: Arc<dyn Interception>, upstream: Arc<rustls::ClientConfig>, dial: Dial, done: Arc<dyn Fn(String, anyhow::Result<Served>) + Send + Sync>) {
-    let i: Arc<dyn Interception> = Arc::new(Leaves { inner: i, made: parking_lot::Mutex::new(std::collections::HashMap::new()) });
-    let room = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
+/// Where one preview's or one closed network's intercepted connections go: its [`Interception`],
+/// at most [`MAX_CONNECTIONS`] of them at once, each bound name's leaf made once (for the CA's life), and
+/// the host upstream reached as `upstream` and `dial` say. A new CA gets a new one
+/// ([`Interceptor::renewed`]).
+pub struct Interceptor {
+    i: Arc<dyn Interception>,
+    upstream: Arc<rustls::ClientConfig>,
+    dial: Dial,
+    room: Arc<tokio::sync::Semaphore>,
+}
+
+impl Interceptor {
+    pub fn new(i: Arc<dyn Interception>, upstream: Arc<rustls::ClientConfig>, dial: Dial) -> Interceptor {
+        Interceptor { i: Leaves::over(i), upstream, dial, room: Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS)) }
+    }
+
+    /// The same network's, over another interception (a renewed CA): its leaves made again, its
+    /// connections still in flight counting against the same bound.
+    pub fn renewed(&self, i: Arc<dyn Interception>) -> Interceptor {
+        Interceptor { i: Leaves::over(i), upstream: self.upstream.clone(), dial: self.dial.clone(), room: self.room.clone() }
+    }
+
+    /// Whether TLS to `host` is terminated here.
+    pub fn covers(&self, host: &str) -> bool {
+        self.i.covers(&host.trim_end_matches('.').to_ascii_lowercase())
+    }
+
+    /// Serve one client's connection to `host:port` (the `CONNECT` target), as the module doc
+    /// says, or close it at once when [`MAX_CONNECTIONS`] are already served. Ends when either
+    /// side closes.
+    pub async fn handle<S>(&self, client: S, host: &str, port: u16) -> anyhow::Result<Served>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let Ok(_permit) = self.room.clone().try_acquire_owned() else { anyhow::bail!("more than {MAX_CONNECTIONS} intercepted connections at once") };
+        serve(client, host, port, self.i.clone(), self.upstream.clone(), self.dial.clone()).await
+    }
+}
+
+/// Serve one preview's handoffs on `listener` (its socket, mounted into its egress container)
+/// through `interceptor`, until the listener ends. `done` hears each connection's [`Served`] (for
+/// the activity), or why it was refused.
+pub async fn listen(listener: tokio::net::UnixListener, interceptor: Interceptor, done: Arc<dyn Fn(String, anyhow::Result<Served>) + Send + Sync>) {
+    let it = Arc::new(interceptor);
     while let Ok((mut s, _)) = listener.accept().await {
-        // Over the bound: closed at once, nothing done for it.
-        let Ok(permit) = room.clone().try_acquire_owned() else { continue };
-        let (i, upstream, dial, done) = (i.clone(), upstream.clone(), dial.clone(), done.clone());
+        // Over the bound: closed at once, nothing done for it (not even its handoff read).
+        let Ok(permit) = it.room.clone().try_acquire_owned() else { continue };
+        let (it, done) = (it.clone(), done.clone());
         tokio::spawn(async move {
             let _permit = permit;
             match read_handoff(&mut s).await {
                 Ok((host, port)) => {
-                    let out = serve(s, &host, port, i, upstream, dial).await;
+                    let out = serve(s, &host, port, it.i.clone(), it.upstream.clone(), it.dial.clone()).await;
                     done(host, out);
                 }
                 Err(e) => done(String::new(), Err(e)),
@@ -206,18 +259,66 @@ pub async fn listen(listener: tokio::net::UnixListener, i: Arc<dyn Interception>
 /// The most of one connection's refusals kept for the activity.
 const MAX_BLOCKED: usize = 20;
 
-/// The most connections one preview has intercepted at once.
+/// The most connections one [`Interceptor`] (a preview, a closed network) serves at once.
 pub const MAX_CONNECTIONS: usize = 16;
 /// How long a client has for its TLS handshake.
 pub const HANDSHAKE: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long the host has to connect, TLS included (on each connection made to it).
+pub const UPSTREAM: std::time::Duration = std::time::Duration::from_secs(10);
 /// How long a client has for a request's headers.
 pub const HEADERS: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Each host's leaf made once (key generation and a signature), for the CA's life: a listener
-/// serves one CA, and a new CA comes with a new listener.
+/// The most leaves one [`Interceptor`] keeps (the least recently used go first). A roll secrets CA
+/// names at most 256 bindings and a leaf is made per binding, so it never evicts; the bound holds
+/// whatever an [`Interception`] keys its leaves by.
+pub const MAX_LEAVES: usize = 256;
+
+/// A leaf being made, or made.
+type Slot = Arc<parking_lot::Mutex<Option<Leaf>>>;
+
+/// Each bound name's leaf ([`Interception::leaf_name`]) made once (key generation and a
+/// signature), for the CA's life: an [`Interceptor`] serves one CA, and a new CA comes with a new
+/// one. Connections racing for a name's first leaf wait for the one being made. A leaf is made
+/// only for a connection that has its place among [`MAX_CONNECTIONS`].
 struct Leaves {
     inner: Arc<dyn Interception>,
-    made: parking_lot::Mutex<std::collections::HashMap<String, Leaf>>,
+    made: parking_lot::Mutex<Made>,
+}
+
+/// By leaf name, with when each was last used (`clock` counts uses): at most [`MAX_LEAVES`].
+#[derive(Default)]
+struct Made {
+    clock: u64,
+    map: std::collections::HashMap<String, (u64, Slot)>,
+}
+
+impl Leaves {
+    fn new(inner: Arc<dyn Interception>) -> Leaves {
+        Leaves { inner, made: Default::default() }
+    }
+
+    fn over(inner: Arc<dyn Interception>) -> Arc<dyn Interception> {
+        Arc::new(Leaves::new(inner))
+    }
+
+    /// `name`'s slot, marked used; a new one, with the least recently used dropped when full.
+    fn slot(&self, name: String) -> Slot {
+        let mut made = self.made.lock();
+        let Made { clock, map } = &mut *made;
+        *clock += 1;
+        if let Some((used, slot)) = map.get_mut(&name) {
+            *used = *clock;
+            return slot.clone();
+        }
+        if map.len() >= MAX_LEAVES
+            && let Some(oldest) = map.iter().min_by_key(|(_, (used, _))| *used).map(|(n, _)| n.clone())
+        {
+            map.remove(&oldest);
+        }
+        let slot = Slot::default();
+        map.insert(name, (*clock, slot.clone()));
+        slot
+    }
 }
 
 impl Interception for Leaves {
@@ -227,12 +328,17 @@ impl Interception for Leaves {
     fn covers(&self, host: &str) -> bool {
         self.inner.covers(host)
     }
+    fn leaf_name(&self, host: &str) -> String {
+        self.inner.leaf_name(host)
+    }
     fn leaf(&self, host: &str) -> anyhow::Result<Leaf> {
-        if let Some(l) = self.made.lock().get(host) {
+        let slot = self.slot(self.inner.leaf_name(host));
+        let mut slot = slot.lock();
+        if let Some(l) = &*slot {
             return Ok(l.clone());
         }
         let l = self.inner.leaf(host)?;
-        self.made.lock().insert(host.to_string(), l.clone());
+        *slot = Some(l.clone());
         Ok(l)
     }
     fn filter(&self, req: Outgoing<'_>) -> Result<Filtered, String> {
@@ -250,10 +356,14 @@ struct Upstream {
 }
 
 impl Upstream {
+    /// Dialled, TLS verified and HTTP/1.1 ready within [`UPSTREAM`].
     async fn connect(&self) -> anyhow::Result<hyper::client::conn::http1::SendRequest<Incoming>> {
         let name = rustls::pki_types::ServerName::try_from(self.host.clone())?;
-        let up = tokio_rustls::TlsConnector::from(self.cfg.clone()).connect(name, (self.dial)(self.host.clone(), self.port).await?).await?;
-        let (sender, conn) = hyper::client::conn::http1::handshake::<_, Incoming>(TokioIo::new(up)).await?;
+        let connect = async {
+            let up = tokio_rustls::TlsConnector::from(self.cfg.clone()).connect(name, (self.dial)(self.host.clone(), self.port).await?).await?;
+            anyhow::Ok(hyper::client::conn::http1::handshake::<_, Incoming>(TokioIo::new(up)).await?)
+        };
+        let (sender, conn) = tokio::time::timeout(UPSTREAM, connect).await.map_err(|_| anyhow::anyhow!("{} didn't connect within {} s", self.host, UPSTREAM.as_secs()))??;
         tokio::spawn(async move {
             let _ = conn.await;
         });
@@ -262,8 +372,9 @@ impl Upstream {
 }
 
 /// Serve one connection from the preview to `host:port` (the `CONNECT` target its egress proxy
-/// passed on), as the module doc says. Ends when either side closes.
-pub async fn serve<S>(client: S, host: &str, port: u16, i: Arc<dyn Interception>, upstream: Arc<rustls::ClientConfig>, dial: Dial) -> anyhow::Result<Served>
+/// passed on), as the module doc says. Ends when either side closes. Only through an
+/// [`Interceptor`], which bounds it.
+async fn serve<S>(client: S, host: &str, port: u16, i: Arc<dyn Interception>, upstream: Arc<rustls::ClientConfig>, dial: Dial) -> anyhow::Result<Served>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -650,7 +761,7 @@ mod tests {
                 let _ = tx.send((host, out.map_err(|e| e.to_string())));
             }
         });
-        tokio::spawn(listen(listener, i.clone(), upstream_config(roots(&real_pem)), dial_to(addr), done));
+        tokio::spawn(listen(listener, Interceptor::new(i.clone(), upstream_config(roots(&real_pem)), dial_to(addr)), done));
         let mut sock = tokio::net::UnixStream::connect(dir.path().join("intercept.sock")).await.unwrap();
         tokio::io::AsyncWriteExt::write_all(&mut sock, b"api.example.test:443\n").await.unwrap();
         let (mine, theirs) = tokio::io::duplex(64 << 10);
@@ -727,5 +838,86 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         assert_eq!(echoes.load(Ordering::SeqCst), 2);
+    }
+
+    /// A wildcard binding, `*.example.test`, whose leaves are the binding's (as rolld's are) unless
+    /// `per_host`; it counts the leaves it made.
+    struct Wild {
+        issuer: rcgen::Issuer<'static, rcgen::KeyPair>,
+        per_host: bool,
+        made: AtomicUsize,
+    }
+
+    impl Interception for Wild {
+        fn live(&self) -> anyhow::Result<bool> {
+            Ok(true)
+        }
+        fn covers(&self, host: &str) -> bool {
+            host.strip_suffix(".example.test").is_some_and(|l| !l.is_empty() && !l.contains('.'))
+        }
+        fn leaf_name(&self, host: &str) -> String {
+            if self.per_host { host.to_string() } else { "*.example.test".into() }
+        }
+        fn leaf(&self, host: &str) -> anyhow::Result<Leaf> {
+            self.made.fetch_add(1, Ordering::SeqCst);
+            Ok(leaf_of(&self.issuer, &self.leaf_name(host)))
+        }
+        fn filter(&self, _req: Outgoing<'_>) -> Result<Filtered, String> {
+            Ok(Filtered::default())
+        }
+    }
+
+    /// Code looping `CONNECT a<N>.example.test` under a wildcard binding makes one leaf, and
+    /// however an interception names its leaves, at most [`MAX_LEAVES`] are kept.
+    #[tokio::test]
+    async fn made_up_names_under_a_wildcard_binding_share_one_leaf() {
+        let unreachable: Dial = Arc::new(|_, _| Box::pin(async { Err(std::io::Error::other("not dialled")) }));
+        for per_host in [false, true] {
+            let i = Arc::new(Wild { issuer: ca("preview").0, per_host, made: AtomicUsize::new(0) });
+            let it = Interceptor::new(i.clone(), upstream_config(rustls::RootCertStore::empty()), unreachable.clone());
+            for n in 0..1000 {
+                // The client goes away before its handshake: the leaf was made, nothing dialled.
+                let (_, theirs) = tokio::io::duplex(1024);
+                assert!(it.handle(theirs, &format!("a{n}.example.test"), 443).await.is_err());
+            }
+            assert_eq!(i.made.load(Ordering::SeqCst), if per_host { 1000 } else { 1 }, "per_host={per_host}");
+        }
+        // Kept: the most recently used, the least recently used dropped first.
+        let i = Arc::new(Wild { issuer: ca("preview").0, per_host: true, made: AtomicUsize::new(0) });
+        let leaves = Leaves::new(i.clone());
+        for n in 0..=MAX_LEAVES {
+            leaves.leaf(&format!("a{n}.example.test")).unwrap();
+            leaves.leaf("a0.example.test").unwrap();
+        }
+        assert_eq!((leaves.made.lock().map.len(), i.made.load(Ordering::SeqCst)), (MAX_LEAVES, MAX_LEAVES + 1));
+        leaves.leaf("a0.example.test").unwrap();
+        leaves.leaf(&format!("a{MAX_LEAVES}.example.test")).unwrap();
+        assert_eq!(i.made.load(Ordering::SeqCst), MAX_LEAVES + 1, "a0 and the newest still kept");
+        leaves.leaf("a1.example.test").unwrap();
+        assert_eq!(i.made.load(Ordering::SeqCst), MAX_LEAVES + 2, "a1 was the least recently used");
+    }
+
+    /// A host that takes the connection and never finishes TLS gives up after [`UPSTREAM`], so a
+    /// connection (and its place among [`MAX_CONNECTIONS`]) is never held by the host's silence.
+    #[tokio::test(start_paused = true)]
+    async fn a_host_that_never_answers_gives_up() {
+        let silent: Dial = Arc::new(|_, _| {
+            Box::pin(async {
+                let l = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+                let s = tokio::net::TcpStream::connect(l.local_addr()?).await?;
+                // Accepted and kept, never answered.
+                let held = l.accept().await?;
+                tokio::spawn(async move {
+                    let _held = held;
+                    std::future::pending::<()>().await
+                });
+                Ok(s)
+            })
+        });
+        let up = Upstream { cfg: upstream_config(rustls::RootCertStore::empty()), dial: silent, host: "api.example.test".into(), port: 443, sender: tokio::sync::Mutex::new(None) };
+        let started = tokio::time::Instant::now();
+        let Err(e) = up.connect().await else { panic!("a connection to a host that never answered") };
+        assert!(e.to_string().contains("didn't connect within"), "{e}");
+        assert!(started.elapsed() >= UPSTREAM, "{:?}", started.elapsed());
     }
 }

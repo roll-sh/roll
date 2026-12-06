@@ -68,6 +68,9 @@ DELETE /v1/previews/projects/{project}/bypass                                  a
 GET /v1/previews/projects/{project}/bypass                                     answers or sets a credential
 POST /v1/previews/projects/{project}/bypass                                    answers or sets a credential
 POST /v1/previews/projects/{project}/hooks                                     answers or sets a credential (a deploy hook's secret)
+POST /v1/previews/projects/{project}/flows                                     a person's call (a flow from a replay they watched, in the dashboard)
+PUT /v1/previews/projects/{project}/flows/{flow}                               a person's call (a flow's steps, edited in the dashboard)
+DELETE /v1/previews/projects/{project}/flows/{flow}                            a person's call (a flow, deleted in the dashboard)
 POST /v1/previews/{id}/webhooks                                                answers or sets a credential (a webhook URL's token)
 POST /v1/previews/{id}/approve                                                 a person's call (approving, accepting, cutting off)
 PUT /v1/previews/{id}/env                                                      answers or sets a credential (a preview's env is reveal: the answer's vars are hidden from a grant that can't reveal)
@@ -93,6 +96,8 @@ POST /v1/previews/{id}/notes/{note}/recording                                  a
 GET /v1/previews/{id}/notes/{note}/recording/pictures/{n}                      the dashboard's (a session replay's picture, for its sandboxed player)
 POST /v1/previews/{id}/notes/{note}/draft                                      a person's call (the draft their own note was posted from, claimed by roll's window so their page lets go of the text)
 GET /v1/previews/{id}/drafts/{draft}                                           the dashboard's (a note a person hasn't posted yet, read by roll's window from the token their page handed it)
+GET /v1/previews/{id}/sessions/{session}                                       the dashboard's (a kept session's replay: a page's DOM for its sandboxed player, megabytes of a page's own words)
+GET /v1/previews/{id}/sessions/{session}/pictures/{n}                          the dashboard's (a session replay's picture, for its sandboxed player)
 POST /v1/projects/{id}/branches/{branch}/app-role                              answers or sets a credential
 POST /v1/projects/{id}/branches/{branch}/evict                                 the operator's (health, migrations, process control)
 POST /v1/projects/{id}/decoy-roles                                             a person's call: decoys are planted by a person (#432)
@@ -134,6 +139,8 @@ POST /v1/secrets/projects/{project}/atlas-projects                             a
 DELETE /v1/secrets/projects/{project}/atlas-projects/{id}                      an outside integration's setup: an admin's, with its credentials
 * /v1/secrets/projects/{project}/audit/sinks                                   an outside integration's setup: an admin's, with its credentials
 DELETE /v1/secrets/projects/{project}/audit/sinks/{id}                         an outside integration's setup: an admin's, with its credentials
+PATCH /v1/secrets/projects/{project}/audit/sinks/{id}                          an outside integration's setup: an admin's (pausing what the audit log's receiver gets)
+POST /v1/secrets/projects/{project}/audit/sinks/{id}/test                      an outside integration's setup: an admin's (a call to the receiver it names)
 POST /v1/secrets/projects/{project}/aws-roles                                  an outside integration's setup: an admin's, with its credentials
 DELETE /v1/secrets/projects/{project}/aws-roles/{id}                           an outside integration's setup: an admin's, with its credentials
 PATCH /v1/secrets/projects/{project}/aws-roles/{id}                            an outside integration's setup: an admin's, with its credentials

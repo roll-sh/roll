@@ -85,6 +85,7 @@ beforeEach(() => {
   api.webhooks.mockResolvedValue([]);
   api.restorePoints.mockResolvedValue({ points: [], max: 3 });
   api.mail.mockResolvedValue({ mail: [] });
+  api.sessions.mockResolvedValue({ sessions: [], on: false, days: 3 });
   api.metrics.mockResolvedValue({ services: [] });
   api.errors.mockResolvedValue({ minutes: 60, groups: [] });
   api.errorCount.mockResolvedValue({ minutes: 60, count: 0 });
@@ -109,7 +110,8 @@ describe("the Previews tab", () => {
     await u.click(within(list).getByRole("button", { name: "Checkout redesign: Ready" }));
 
     api.sleep.mockResolvedValue({ ...preview, state: "sleeping", services: [{ ...preview.services[0], state: "sleeping" }] });
-    await u.click(screen.getByRole("button", { name: "Sleep" }));
+    // The sheet loads on its first opening (previews.tsx).
+    await u.click(await screen.findByRole("button", { name: "Sleep" }));
     expect(api.sleep).toHaveBeenCalledWith("pv_abc");
     expect(await within(list).findByRole("button", { name: "Checkout redesign: Asleep" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Wake" })).toBeInTheDocument();

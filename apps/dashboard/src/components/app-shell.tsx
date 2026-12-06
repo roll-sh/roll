@@ -4,7 +4,7 @@ import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { WaitingApprovals } from "./access/waiting";
 import { AgentsControl } from "./agents/agents-control";
 import { AskPanel } from "./ask";
-import { DialogSheet } from "./agents/ui/dialog";
+import { ShellDialogSheet as DialogSheet } from "./lazy-dialogs";
 import { ContentBoundary } from "./error-page";
 import { GoKeys } from "./go-keys";
 import { NavProgress } from "./loading";

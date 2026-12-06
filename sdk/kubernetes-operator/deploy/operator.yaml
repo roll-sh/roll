@@ -93,6 +93,10 @@ spec:
             # Where RollSecrets may use the operator's own login; elsewhere they log in as a
             # service account of their own namespace (spec.serviceAccountName). "*": everywhere.
             - { name: ROLL_OPERATOR_NAMESPACES, value: roll-system }
+            # Least privilege: only these namespaces' RollSecrets, with a Role and RoleBinding (the
+            # ClusterRole's rules) in each instead of the ClusterRole above. The chart's
+            # watchNamespaces renders both.
+            # - { name: ROLL_WATCH_NAMESPACES, value: "apps,team-a" }
           securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
           resources:
             requests: { cpu: 10m, memory: 16Mi }

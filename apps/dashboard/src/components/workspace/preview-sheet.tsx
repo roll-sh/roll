@@ -14,6 +14,7 @@ import { Head, Label, Rows, Stat, Tabs } from "./inspector";
 import { FeedbackForm, replyBody, replyOf, type PreviewFeedback } from "./preview-feedback";
 import { MentionText, MentionTextarea } from "./preview-mentions";
 import { NoteReplay } from "./preview-replay";
+import { Sessions } from "./preview-sessions";
 import { errorText, host, money, previewOf, since, STATE_LABEL, StateDot } from "./previews-common";
 import { Connecting } from "../ui";
 import { copyPlain } from "@/lib/clipboard";
@@ -691,6 +692,7 @@ export function PreviewSheet({
               </p>
             )}
 
+            <Sessions preview={p} />
             <Mail id={p.id} />
             <Label>Cost</Label>
             <div className="grid grid-cols-3 gap-2">
@@ -1742,7 +1744,7 @@ function NoteThread({ previewId, change, review, where, onDone }: { previewId: s
         </figure>
       )}
       {requests.length > 0 && <NoteRequests previewId={previewId} requests={requests} />}
-      {recorded && <NoteReplay previewId={previewId} note={review} />}
+      {recorded && <NoteReplay previewId={previewId} note={review} projectId={where.project} />}
       {replies.map((r) => (
         <div key={r.id} className="mt-1.5 border-l border-line-2 pl-2">
           <p className="text-subtle">{r.by}</p>

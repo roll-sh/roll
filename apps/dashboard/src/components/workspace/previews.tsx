@@ -1,5 +1,6 @@
 import { ExternalLink, GitBranch, MessageSquare, Settings2 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, useEffect, useMemo, useRef, useState } from "react";
+import { SkeletonList } from "../loading";
 import { counts, matches, openNotes, SHOW_LABEL, type PreviewShow } from "@/lib/preview-filter";
 import { checkSummary, openUrl, previewsApi, screenshotUrl, type Preview, type PreviewSettings, type PreviewUsage } from "@/lib/previews-api";
 import type { WorkspaceProject } from "@/lib/workspace-api";
@@ -7,10 +8,17 @@ import { resourceKey, type ResourceView } from "@/lib/workspace-resources";
 import { Inspector } from "./inspector";
 import type { PreviewFeedback } from "./preview-feedback";
 import { ProjectNotes } from "./preview-notes";
-import { PreviewSettingsDialog } from "./preview-settings";
-import { PreviewSheet } from "./preview-sheet";
 import { errorText, host, money, previewOf, since, STATE_LABEL, StateDot, usePreviewMark, usePreviews } from "./previews-common";
 import { Connecting } from "../ui";
+import { whenOpened } from "../lazy-dialogs";
+import { onDemand, useWarm } from "../on-demand";
+
+// A preview's sheet and the project's preview rules open on a click: their code (the sheet's
+// replay player, apps' and secrets' clients) loads once the list is up and the browser idle, or
+// on first opening, not with the list.
+const PreviewSheet = onDemand(() => import("./preview-sheet").then((m) => m.PreviewSheet));
+const PreviewSettingsDialog = whenOpened(() => import("./preview-settings").then((m) => m.PreviewSettingsDialog), (p) => p.open);
+const SHEET = [PreviewSheet];
 
 const btn =
   "flex h-7 items-center gap-1.5 rounded-md border border-line-2 bg-raised px-2.5 text-[12px] font-medium whitespace-nowrap inset-shadow-highlight transition-colors hover:border-line-3 disabled:opacity-50";
@@ -52,6 +60,7 @@ export function ProjectPreviews({
   onFeedbackPosted?: () => void;
 }) {
   const { list, error, reload, put } = usePreviews(project.id);
+  useWarm(SHEET, !!list);
   const [openId, setOpenId] = useState<string | null>(initial ?? null);
   const [text, setText] = useState("");
   const [show, setShow] = useState<PreviewShow>("all");
@@ -240,28 +249,36 @@ export function ProjectPreviews({
 
       <Inspector open={!!opened} onClose={() => setOpenId(null)}>
         {opened && (
-          <PreviewSheet
-            key={opened.id}
-            preview={opened}
-            names={names}
-            masked={new Map(Object.entries(settings?.masking ?? {}).map(([k, cols]) => [k, Object.keys(cols).length]))}
-            act={act}
-            onChange={(p) => {
-              put(p);
-              setFull(p);
-            }}
-            onClose={() => setOpenId(null)}
-            feedback={opened.id === initial ? feedback : undefined}
-            resolve={thread}
-            reviewPage={opened.id === initial ? reviewPage : undefined}
-            onFeedbackPosted={() => {
-              // A note picked here was resolved: the notes and the rows' counts are read again.
-              // One the address named is spent with its link.
-              if (fromAddress || feedback) return onFeedbackPosted?.();
-              setResolved((n) => n + 1);
-              void reload();
-            }}
-          />
+          <Suspense
+            fallback={
+              <div aria-busy="true" className="p-3">
+                <SkeletonList rows={4} />
+              </div>
+            }
+          >
+            <PreviewSheet
+              key={opened.id}
+              preview={opened}
+              names={names}
+              masked={new Map(Object.entries(settings?.masking ?? {}).map(([k, cols]) => [k, Object.keys(cols).length]))}
+              act={act}
+              onChange={(p) => {
+                put(p);
+                setFull(p);
+              }}
+              onClose={() => setOpenId(null)}
+              feedback={opened.id === initial ? feedback : undefined}
+              resolve={thread}
+              reviewPage={opened.id === initial ? reviewPage : undefined}
+              onFeedbackPosted={() => {
+                // A note picked here was resolved: the notes and the rows' counts are read again.
+                // One the address named is spent with its link.
+                if (fromAddress || feedback) return onFeedbackPosted?.();
+                setResolved((n) => n + 1);
+                void reload();
+              }}
+            />
+          </Suspense>
         )}
       </Inspector>
 

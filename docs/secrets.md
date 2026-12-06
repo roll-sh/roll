@@ -309,8 +309,10 @@ do. It speaks the same HTTP API as the CLI and the clients, with a roll token or
   request instead, which Terraform reports as an error.
 - **`roll_secrets_identity`** is a workload identity (CI's OIDC login) and **`roll_secrets_sync`** a
   sync to a platform. roll changes neither in place, so every attribute replaces them. roll makes
-  identities for people and the operator only, never for a token. A sync's target is listed by host
-  only, so a target changed outside Terraform isn't seen; its signing secret (webhooks) is shown
+  identities for people and the operator only, never for a token. A sync's `target` is sensitive
+  (a webhook's or notify's URL is often a deploy hook with its token in the path), so plans and
+  diffs show none of it, but it's in the state as written. roll lists it by host only, so a target
+  changed outside Terraform isn't seen; its signing secret (webhooks) is shown
   once and kept, sensitive, in the state.
 - **`roll_secrets_token`** is a token for CI or a service: a roll token with one rule on the
   project's secrets, made through `POST /v1/access/tokens` as the dashboard's New token. Its
@@ -334,7 +336,7 @@ do. It speaks the same HTTP API as the CLI and the clients, with a roll token or
     which is in the plan and the state. Its signing secret is shown once, so it's kept, sensitive,
     in `secret` from creation. Changing `rotate_secret` (a keepers map) rotates it
     (`…/rotate-secret`) and keeps the new one.
-  - **`roll_secrets_audit_sink`**: an HTTPS endpoint, or `bucket:`, `search:` or `stream:` on the
+  - **`roll_secrets_audit_sink`**: an HTTPS endpoint (`url`, sensitive), or `bucket:`, `search:` or `stream:` on the
     canvas. A SIEM `format` takes `token_wo`. A roll sink's signing secret is kept in `secret`.
   - **`roll_secrets_github_app`**: `private_key_wo`, never returned.
   - **`roll_secrets_aws_role`** and **`roll_secrets_aws_user`**: both change in place (`PATCH`),
@@ -373,7 +375,14 @@ do. It speaks the same HTTP API as the CLI and the clients, with a roll token or
     change). Such a value isn't read back, so a change made outside Terraform isn't seen.
 
 `value` and the data source still land in Terraform's state, as with every provider: keep that
-state as private as the values, or use the two above.
+state as private as the values, or use the two above. Sensitive only keeps an attribute out of
+plans, diffs and output; as Terraform's own docs say, the state holds every sensitive attribute
+(a sync's `target`, a once-shown `secret` or `token`) in plain text, so keep it in an encrypted
+backend only those who apply can read.
+
+The provider never follows a redirect, as the Go client doesn't: Go would send the token again to
+the same host over plain http, and a 307 or 308 would send a value's body again wherever it points.
+rolld answering one is an error; set `api_url` to rolld's own URL.
 
 ## Pulumi
 
@@ -566,7 +575,10 @@ Three ways, as the best products offer (the steps for each, and a sidecar agent:
   whoever may edit a service account opts it in, and the annotation is read on every pass. A
   RollSecret whose service account hasn't opted in stops syncing, its Secret as it was: its
   `Ready` condition is `False` (reason `ServiceAccountNotOptedIn`), `status.error` names the
-  annotation, and a Warning event says it (the operator's README, "Upgrading").
+  annotation, and a Warning event says it (the operator's README, "Upgrading"). The chart's
+  `watchNamespaces` (least privilege, documented first) grants a Role and a RoleBinding in each
+  listed namespace and nothing cluster-wide, and the operator lists RollSecrets there alone
+  (`ROLL_WATCH_NAMESPACES`); left out, as before, a ClusterRole reaches every namespace.
   `spec.rolloutRestart` names the Deployments, StatefulSets and DaemonSets that read the Secret: a change restarts them (`kubectl rollout
   restart`'s annotation), each one that opts in with a `roll.sh/restart-on` annotation naming the
   RollSecret (so a RollSecret's author can't restart a workload that didn't ask). One that couldn't
@@ -1239,7 +1251,8 @@ environments and approvals"). Teams add, rename, reorder and delete their own en
   elevated admin's session gets 403; any other token, or a call through roll's MCP server even on
   the admin's own session, 403 `needs_session`), and it's refused (409
   `confirm_required`, naming up to five of them) while anything names the old or the new slug,
-  until it's changed or the rename is confirmed with `?confirm=<new slug>`. A name, an expiry or a
+  until it's changed or the rename is confirmed with `?confirm=<new slug>`. People's notifications
+  of the environment's events ("Being told") follow the rename in the same write. A name, an expiry or a
   max age is any admin's, as before.
 - **Name**: what the dashboard shows, 1–48 characters.
 - **Position**: the order of the dashboard's columns and of promotion (dev → staging → prod).
@@ -1454,7 +1467,9 @@ history rows stay, marked `purged`, so history still says what changed and when.
 version answers 404. A rollback that would need a purged value leaves that key as it is and says so
 in its `warnings`. A project can also keep old values for a while only
 (`PATCH /v1/secrets/projects/{project} {history_days}`, 1–3650, `null` for good): the sweeper purges
-versions older than that, never a secret's current version.
+versions older than that, never a secret's current version. `roll secrets purge` and a retention
+shorter than the project's say what they destroy and ask for the environment's or the project's
+name before they go ahead; where there's no terminal to ask on, they refuse unless `--yes`.
 
 ### References
 
@@ -1474,6 +1489,8 @@ A value can include other values:
   into staging) is a 403 unless the writer may reveal that folder, as for an import or a base.
   Every reader of the folder reads through it, runtimes included, and a service's runtime read
   follows it whoever reads staging.
+- A value references at most 64 folders by environment (`${env.KEY}`, `${env.folder.KEY}`);
+  more is a 400, as each is a folder read on every resolve.
 - Resolution follows references up to 8 deep, and a cycle is reported with its path:
   `cycle: DB_URL → DATABASE_URL → DB_URL`. A missing key or an unreadable environment leaves the
   reference unresolved. Reads report it in `problems`, and `roll run` fails on it unless
@@ -1620,7 +1637,13 @@ counts first, else its rule anywhere.
 and by whom, when its value was last read and by whom, how often in the last 30 days, and whether
 it's **stale**: unchanged for longer than the environment's `max_age_days`
 (`PATCH …/environments/{env} {max_age_days}`, 1–3650, `null` for never). Reads come from the audit
-log (reveal, export, resolve and sync pushes) over the last 90 days; nothing is decrypted. A stale
+log (reveal, export, resolve and sync pushes) over the last 90 days, and from the key's row: every
+read that gives out a value (a reveal, export or resolve, a one-time code, a sync's push, a
+placeholder's swap, a revalidation) notes `last_read_at` and `last_read_by` on the rows it read,
+wherever it read them through: an import, a folder another project shares (its reader shows as
+`project:<id>`; who there isn't this project's to know), an ephemeral environment's base, a
+reference. At most once a minute a row, looked up in a read first, so a hot key costs no write. The
+newer of the two is the last read; nothing is decrypted. A stale
 key is only flagged: it doesn't stop `roll run`, a deploy or a check.
 
 **Daily notices.** An environment with a notify URL (its protection policy's `notify_url`) gets one
@@ -1702,7 +1725,10 @@ identities (OIDC)"), `backup_failing` (the project's scheduled backup failed its
 newest one in its bucket is older than it should be: its maker may no longer back the project up,
 its bucket left the project, or it grew past what a restore takes; `key` the bucket, `environment`
 and `path` empty, the detail the run's error; gone at the next good run, see "Backup and
-restore"), `production_unprotected` (the project's `production` has no protection
+restore"), `sink_failing` (serious, the project's admins only: an audit sink whose deliveries have
+failed for over 30 minutes, so the SIEM is missing the project's rows, which wait for it; `key` its
+id, `environment` and `path` empty, the detail its host and last error; gone at the next delivery
+that works, or once it's paused or deleted; see "Audit log"), `production_unprotected` (the project's `production` has no protection
 policy, as projects made before new ones started with it protected: checks, sandboxes and
 untrusted previews may read it and nothing there needs approval; the detail names what reaches it,
 owners, admins and developers who name it by handle, and the checks and sandboxes that resolved it
@@ -1711,7 +1737,8 @@ dashboard's "Protect production" setting `{"protected": true, "approvals": 0}`),
 key past its `expires_at`, or a SaaS rotator whose registered credential has ended:
 `environment` empty, `key` its name), `rotation_failing` (a managed key's scheduled rotation fails: the
 database, vendor, product or rotator refused or didn't answer; the detail says why, the old
-credential keeps working, and the sweeper tries again; cleared by the next rotation that works),
+credential keeps working, and the sweeper tries again; cleared by the next rotation that works, or
+when the key's value or link changes: set by hand or unlinked, nothing is failing any more),
 `revoke_failing` (a credential roll retired, or a lease that ended, that it couldn't revoke yet: it
 still works until roll can; cleared once it does; also a public certificate whose revocation the CA
 hasn't taken yet, `environment` empty, `key` the registration's name; `GET …/rotations`, `roll secrets rotations` and
@@ -1750,9 +1777,13 @@ its names, `path` its CA), `kubernetes_unscoped` (a Kubernetes cluster registere
 allowlists, `key` its name: a link to it may name any namespace and make cluster-wide roles until a
 project admin sets its namespaces; ["Kubernetes service-account tokens"](#kubernetes-service-account-tokens)), `sync_stopped` (serious: a sync whose maker may no longer push
 it, gone or no longer allowed to make it, `key` its id: its target keeps what it had until someone
-who may makes it again), `operator_made` (a sync, a workload identity, a folder shared with
+who may makes it again), `sync_holds_sensitive` (serious: a key tagged `sensitive` after a sync
+pushed it, `key` the sync's id, `detail` the key and its name at the target: the sync never pushes
+or deletes it now, so the platform keeps its last value in plain text until someone deletes it
+there; rotate it if its value matters), `operator_made` (a sync, a workload identity, a folder shared with
 another project (`key` the project), an open secret request or share link, a gateway, a live ACME
-binding, or a live placeholder, made as the operator account: "made by the
+binding, a live placeholder, or an audit sink (the admins' only, `environment` empty, `path` `/`,
+the detail its host, never its URL), made as the operator account: "made by the
 operator account: re-save to bind it to a person"; or a personal value the operator account was
 given, which nobody reads any more ("Secrets", `key` its key). Before makers
 were people, an admin's session made them as `operator`, which would act forever after the admin
@@ -1776,7 +1807,9 @@ only, and a name is registered again by someone else once its owner is renamed o
 still work; `key` is its id, `environment` and `path` empty, the detail the claim to add; see
 "Workload identities (OIDC)"),
 `stale`, then `unread` (nobody revealed, exported, resolved or synced it in 90 days,
-and it's older than that). Each `Finding` names the environment, folder and key where it's set,
+and it's older than that: its row's `last_read_at`, as Insights read it, so a read through an
+import, a shared folder or an ephemeral environment's base counts for the key read; keys read in
+their own folder in the 90 days before the column started with that read). Each `Finding` names the environment, folder and key where it's set,
 with a detail (the other environments, the reason, the date): never a value, and nothing is
 decrypted. Only what the caller may read is listed, and `weak` only where it may reveal.
 A plain key ("Plain keys") is never `exposed`, `weak` or `public`.
@@ -2003,6 +2036,17 @@ A link is `{kind, ref, field, mode, options}`:
   rotation is refused before anything is issued (403 saying how many other keys share it, never
   which), and the answer lists only the keys the caller may read. roll's own rotations (scheduled,
   for a leak, a recovered project's) rewrite every key that shares the credential.
+  **A deleted key's credential** is retired as a rotated one is, once no key in the environment
+  holds it: it keeps working for `grace_minutes`, then the sweeper revokes it. A delete meant to end
+  what the key reaches (an unlinked resource; a deleted service, whose folder roll apps' purge
+  deletes so) asks for `retire_now` (an op's
+  field, `?retire_now=true` on a key's or a folder's `DELETE`, `Secrets::delete_folder_as_maker`'s
+  argument): with the delete's own permission, every credential the key held ends now, the
+  current one and a previous version's still in its grace, each once no remaining key holds it
+  (a pair's other key, a key of the same folder: a folder's delete takes them all). They're
+  revoked after the change commits (a failed revoke is the sweeper's, at once), and a
+  `secrets.rotate` audit row names the keys, never a value. A change request carries it for its
+  reviewers to see.
 - **`dynamic`** (short-lived credentials): each resolve that asks for it (`roll run`, an app's
   start) issues a fresh credential with a TTL (`ttl_minutes`, default 60, at least 15 minutes, at most 7 days), recorded
   as a **lease**. Leases are revoked when they expire, or at once with `DELETE …/leases/{id}`, and
@@ -2133,9 +2177,28 @@ and in the table below.
 | `nosql` | `cql`, `username`, `password`, `http_token`, `alternator` | no | yes: a new password (`admin` and `reveal` on the database, as Redis) |
 | `queue` (a roll queues vhost, by name) | `host`, `port`, `vhost` | a user of its own on that vhost only, credential `user`: `url` (the AMQP URL with it), `username`, `password` (`PUT /v1/queues/users/{name}` with no tags, so no management sign-in, then `PUT /v1/queues/permissions/{vhost}/{name}`; option `permission` `read` (consume), `write` (publish and consume) or `configure`, the default: also declare and delete queues, exchanges and bindings). Rotating makes a new user and deletes the old one after the grace; revoking deletes it, which closes its connections. roll queues enforces no expiry of its own: a dynamic user lives until its lease is revoked | no (the vhost's own user is never readable: `…/credentials` shows a password once) |
 
-Secrets of one environment linked to the same resource and credential share one issue: linking
-`AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` gives one access key, and rotating either rotates
-both, in one change.
+Secrets of one folder linked to the same resource and credential, with the same options, share
+one issue: linking `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` gives one access key, and
+rotating either rotates both, in one change. **A folder is one consumer.** Keys in another folder
+that link the same resource get a credential of their own, so two roll apps services
+(`/services/a` and `/services/b`) linking bucket `assets` hold different access keys. Rotating one
+service's keys, or retiring its previous credential early (roll apps' `retire_previous_now`),
+never touches the other's. The exception is a resource that has one credential per project
+(a database outside roll with its two roles, a directory, Snowflake, MongoDB Atlas, and SaaS
+vendors that end or block another key: 409 in a second environment). Its keys share the
+credential across every folder of the environment, as before.
+
+**Credentials shared across folders before this change** keep working as they are. Nothing is
+reissued when roll starts. The next rotation of a key on one (scheduled, `…/rotate`, or roll apps')
+splits it: it rewrites only that folder's keys, onto a new credential of their own. The old
+credential stays live for the other folders. Each of them gets its own credential at its own
+next rotation. The old credential is retired, with its grace, only once no key in the environment
+holds it. So `retire_previous_now` for the first folder answers 404 (another key still holds
+it), and the last folder's call ends it. Passes that rotate each credential once (scheduled
+rotations, a renewed public certificate, a recovered project or environment) rotate every folder
+that still holds the credential. **A leak** rotates every key on the leaked credential, in every
+folder, because the leaked one has to end everywhere. Those keys share the new credential until
+their next ordinary rotation splits them.
 
 **A Postgres link never hands out the project's superuser.** A linked value goes to code, and a
 superuser's `COPY … TO PROGRAM` is a shell in the compute, which reaches the other containers on
@@ -2266,7 +2329,7 @@ carry a token), and a link kind like a product's: a key linked to it in `managed
 mode (`{kind: "rotator", ref: "rot_…", field: "value", mode: "managed"}`, from the dashboard's Link
 a resource too) gets its value from the rotator and then behaves as every managed link does. It
 rotates every `rotate_days` or on demand, the old value is revoked after `grace_minutes`, keys of one
-environment linked to the same rotator share one value, and a protected environment gets a change
+folder linked to the same rotator share one value, and a protected environment gets a change
 request.
 
 Each call is a POST from rolld's guarded client (HTTPS, a public address, no redirects), signed as
@@ -2309,8 +2372,8 @@ stdin; Cognito takes none and acts as one of the project's AWS roles, below), an
 "id", mode: "managed"}`, from the dashboard's Link a resource too) gets a fresh vendor secret on
 every rotation. It works as a rotator does: it rotates every `rotate_days` or on demand, and the
 old key is revoked after `grace_minutes`. `secret` is the vendor's secret (masked) and `id` is
-the key's or secret's id at the vendor (plain). Keys of one environment linked to the same
-registration share one issue: linking `TWILIO_API_KEY` to `id` and `TWILIO_API_SECRET` to `secret`
+the key's or secret's id at the vendor (plain). Keys of one folder linked to the same
+registration share one issue (of the environment, for a vendor that has one key per project): linking `TWILIO_API_KEY` to `id` and `TWILIO_API_SECRET` to `secret`
 gives one Twilio key. Each rotation is `rotation.succeeded` on the events feed, and a scheduled one
 the vendor refuses is `rotation.failed` (and `rotation_failing` in health), as for every managed key.
 
@@ -3077,8 +3140,10 @@ up). It's online when connected and seen within 90 s.
 gateway asks for one), the link looks up its token through roll-access, as the connect does, and
 the gateway's record, never cached. If either is gone (the token revoked or expired, its maker no
 longer reaching the project, the gateway deleted), the stream is refused and the link closes with
-4401. `DELETE …/gateways/{id}`, and deleting or re-keying the identity that logged a gateway in,
-also re-check the link on the lease's holder right away, through the same dispatch as the calls
+4401. `DELETE …/gateways/{id}`, deleting or re-keying the identity that logged a gateway in, and a
+person losing admin of the project (demoted, removed: `member_changed` re-checks every gateway of
+the project, so a link they opened or a gateway they made closes then, not 30 s later), also
+re-check the link on the lease's holder right away, through the same dispatch as the calls
 (`Call::Recheck`), so a link with no stream open closes too. A holder that can't be reached doesn't
 fail the delete: the next stream's check covers it. An idle link still re-checks every 30 s, as a
 backstop.
@@ -4438,7 +4503,7 @@ roll secrets ls      [-p project] [-e env] [--path /]          # subfolders, the
 roll secrets get     KEY [--raw]
 roll secrets totp    KEY [--wait]                               # a TOTP key's current code and the seconds left
 roll secrets totp verify KEY                                    # check a code from stdin (write on the key); exits 1 unless it's valid
-roll secrets set     KEY=VALUE… | KEY (value from stdin) [--comment] [--tag]
+roll secrets set     KEY=VALUE… | KEY (value from stdin: asked for without echo on a terminal, one line) [--comment] [--tag]
 roll secrets rm      KEY…
 roll secrets allow-use apps.dns KEY… [--off]                   # a sensitive key for one of roll's uses (the folder's admin only): apps.dns (Cloudflare), apps.dnsdigitalocean
 roll secrets import  .env [--overwrite]                         # one change (.env or JSON)
@@ -4465,8 +4530,8 @@ roll secrets promote --from development --to staging [KEY… | --all] [--dry-run
 roll secrets audit   [--key KEY] [--format csv|jsonl] | verify [--since TIME] [--file F --jwks F [--allow-unsigned-tail]]
 roll secrets events  [--kinds K,…] [--env ENV] [--after SEQ] [--follow]   # the events feed ("Events")
 roll secrets syncs   ls | add KIND --target name=value… | run ID | rm ID
-roll secrets sinks   ls | add URL [--from-start] [--format splunk|datadog|bearer] (token on stdin) | rm ID
-roll secrets purge   KEY [--before N]        roll secrets retention 365|forever
+roll secrets sinks   ls | add URL [--from-start] [--format splunk|datadog|bearer] (token on stdin) | rm ID | test ID | pause ID | resume ID
+roll secrets purge   KEY [--before N] [--yes]   roll secrets retention 365|forever [--yes]   # say what they destroy, then ask for the environment's (purge) or project's (a shorter retention) name; refused off a terminal without --yes
 roll secrets leaks   [managed|off]           # leaks.rotate ("When a value leaks"); no argument shows it
 roll secrets insights [--unused]             roll secrets shares [--revoke ID]
 roll secrets leases  [--renew ID | --revoke ID]
@@ -4634,7 +4699,9 @@ roll completions bash|zsh|fish|powershell
     outlive it. Anything else (no answer, a 5xx, a refusal of one read) keeps it running and
     trying. `roll secrets render --watch` does the same, its file left as it was.
 - `roll secrets edit` opens the folder's own keys as a `.env` in `$EDITOR` (a 0600 file under
-  `$XDG_RUNTIME_DIR` when there is one, removed after) and applies what changed as one change
+  `$XDG_RUNTIME_DIR` when there is one, removed after; vim and emacs started without their swap,
+  backup, undo, viminfo, auto-save and lock files, which would keep values beside it or past a
+  crash; other editors as they're configured) and applies what changed as one change
   (`import` with `replace`: a removed line deletes its key; linked and personal keys aren't in the
   file and never deleted). `set KEY --generate N` makes a random value of N letters and digits.
 - `roll run` fetches the resolved values (`…/values`), adds them to the child's environment and
@@ -5798,8 +5865,10 @@ agents' sandboxes). Each one does exactly this:
    `CONNECT` tunnel untouched: no termination, no logging of its bytes. If it covers the host, check
    `Secrets::intercept_ca_stands(id)` (never cached: an ended consumer stops the next connection;
    a stale CA still stands, so a newly bound host doesn't cut the hosts it names before the
-   consumer swaps it), then serve `InterceptCa::leaf(host)`, a certificate for exactly that name that lives as long as
-   the CA. One label under a wildcard binding, never deeper.
+   consumer swaps it), then serve `InterceptCa::leaf(host)`, a certificate for the name as bound
+   (`InterceptCa::leaf_name`: the host itself, or a wildcard binding's `*.base`, which a client
+   matches for one label, never deeper) that lives as long as the CA. Keep leaves by that name, so
+   names made up under a wildcard binding cost no new key.
 4. **Filter each request** with `roll_secrets::proxy::filter`, which calls `Secrets::substitute`
    for every placeholder. Pass the CA's `consumer` (rolld's `CaInterception` does), never one the
    request or the client names, and the host it terminated TLS for, never the request's `Host`
@@ -6117,9 +6186,10 @@ with no keys left, a new restore takes the project over. In order:
    roll secrets' policy as making it would, and its names' `template` and `keep_removed` the checks
    making it runs (a certificate sync has neither). A sync comes back with no names: the archive's
    `made` and stamps are its claim, never roll's record, so its first push sends every key, a
-   GitHub sync touches only names it creates again (its old ones show as not synced, "…exists and
-   roll didn't make it", until they're deleted on GitHub), and names the archive's sync had pushed
-   that the folder no longer has stay at the target. A certificate sync comes back with no
+   sync touches only names it creates again (its old ones show as not synced, "…exists and roll
+   didn't make it", until they're deleted there) or adopts from a sync of the same project deleted
+   at the same place in the last 30 days (roll's own record: "A sync made again"), and names the
+   archive's sync had pushed that the folder no longer has stay at the target. A certificate sync comes back with no
    `remote_id` either: a restore takes only `admin`, not `reveal`, so a forged archive's id would
    point the folder's own credential at any certificate it reaches (another team's) to replace or
    delete. Its first push after resuming imports a new certificate; the old one stays at the target
@@ -6556,10 +6626,16 @@ pub trait SyncTarget: Send + Sync {
     fn credentials(&self, target: &Json) -> Vec<String> { vec![] } // keys holding its token
     // On create and before every push; `resources`: the project's canvas, as (kind, ref).
     fn check(&self, project: &str, resources: &Resources, target: &Json) -> Result<()>;
-    // A name the platform keeps for itself (Supabase's `SUPABASE_`): refused on create and preview.
+    // A name the platform won't take (its charset, Supabase's `SUPABASE_`): refused on create,
+    // preview and every push.
     fn refuses(&self, name: &str) -> Option<String> { None }
+    // A name as the platform compares names (GitHub upper-cases): two that fold to one are a 409.
+    fn fold(&self, name: &str) -> String { name.to_string() }
+    // Exactly where it writes, for a sync made again to adopt its predecessor's names.
+    fn place(&self, target: &Json) -> String { default_place(target) }
     // `push`: the values by target name, which names changed, which were removed, the digest,
-    // the signing secret, the resolved credentials, an AWS session (`aws_role`).
+    // the signing secret, the resolved credentials, an AWS session (`aws_role`), and `owned`:
+    // the names the sync made there (`Push::unowned`, `writable`, `deletable`).
     fn push(&self, target: &Json, push: &Push) -> Result<()>;
     // A certificate kind: pushes one managed `pki` key's certificate through `push_certificate`.
     fn certificate(&self) -> bool { false }
@@ -6587,8 +6663,18 @@ certificate):
   literal `A-Z a-z 0-9 _ . - /` between them, 128 characters at most (`{{ENVIRONMENT}}__{{key}}`
   pushes `DB_URL` from `staging` as `STAGING__DB_URL`; `--template` on `syncs add`). `prefix` is
   the template `{{prefix}}{{key}}`, the default. A template is checked when the sync is made, and
-  so are the names it gives against the platform's own (GitHub's charset, Supabase's reserved
-  prefix), as each push checks them again. `keep_removed: true` (`--keep-removed`) keeps a key
+  so are the names it gives against the platform's own (`SyncTarget::refuses`), as each push checks
+  them again: an environment variable's `[A-Za-z_][A-Za-z0-9_]*` for the variable kinds (Vercel,
+  Cloudflare, Render, Netlify, Fly.io, Railway, Heroku, CircleCI, Bitbucket, GitLab, Cloudflare
+  Pages, DigitalOcean, Terraform Cloud, Supabase), GitHub's and Azure Pipelines' own rules, a
+  Secret's `[-._A-Za-z0-9]` for Kubernetes, `[A-Za-z0-9_-]` for Google Secret Manager,
+  `[0-9A-Za-z-]` (with `_` as `-`) for Key Vault, and a path's letters, digits and `_.-/` for
+  Parameter Store. Names that go into a URL path are percent-encoded too. **Two names that are one
+  at the target.** A platform that ignores case (GitHub, Azure Pipelines, Key Vault, where `_` is
+  `-` too) holds `db_url` and `DB_URL` as one variable, so removing one would delete the other's
+  value and the survivor would never be pushed again: a sync whose names fold together there is
+  refused, 409 naming the pair, when it's made or previewed, and a push that would send both fails
+  with that error before anything is sent. `keep_removed: true` (`--keep-removed`) keeps a key
   removed in roll (deleted, or left out by `keys`) at the target instead of deleting it there: it
   leaves the sync's stamps, so if it comes back it's pushed again. Neither applies to a
   certificate sync. Personal
@@ -6644,6 +6730,33 @@ certificate):
   too (it doesn't include `reveal`, and stopping a sync sends nothing).
 - **Who.** Creating, deleting and running a sync need `admin` on its environment: it sends values
   out of roll. Listing needs `read` and shows the syncs of environments the caller can read.
+- **Only what roll made.** roll never overwrites, narrows or deletes a variable or secret at a
+  target that it didn't make, on every kind. A sync records the names it created there (`made`,
+  kept whatever a push's outcome; a sync from before the record counts the names it had pushed).
+  Only those are updated or deleted (`keep_removed` still applies). Before its first write of a
+  name it looks the name up (a lookup per name, or one listing of the target: Vercel's variables,
+  a Worker's secrets, Heroku's config vars, Bitbucket's variables, an app spec's, Fly's and
+  Railway's GraphQL, Supabase's secrets, a Pages environment's; Parameter Store writes a name it
+  didn't make with `Overwrite: false`). One that exists is the team's: it's left alone, the key is
+  named under "not synced" ("a variable of that name exists in vercel shop-web and roll didn't make
+  it") and shows on Health, and the other keys still push. It's tried again at the next push, so it
+  syncs once that variable is gone there. A removed key is deleted only if the sync made it. Kinds
+  that keep a mark at the target instead (`managed-by=roll-secrets` on Google's, Key Vault's, App
+  Configuration's, Secrets Manager's, Vault's and Kubernetes' objects, Terraform Cloud's
+  description) go by the mark. A `webhook` or `notify` sync writes nothing of anyone's.
+- **A sync made again.** A sync's record is per sync, so one made again (the remedy for a stopped
+  sync, Terraform replacing a sync on any edit, a restore) would otherwise refuse every name its
+  predecessor made, and a rotated value would never reach the target. So deleting a sync keeps the
+  names it made as a tombstone (`sync_tombstones`, names only) keyed by its project and exactly
+  where it wrote: its kind, environment and folder, and its target (`SyncTarget::place`: the
+  target's fields but the keys holding credentials, URLs by host only; GitHub's
+  `github:repo:owner/name[:env:…][:dependabot]` or `github:org:…`, without `repos`). A sync of the
+  same project at the same place adopts them at its next push, audited as `sync.adopt` ("adopted
+  2 names that deleted sync syn_… made at the same github target"), and the tombstone goes. Another
+  project, folder or target never adopts them. Tombstones are kept 30 days, then forgotten (what
+  they name stays at the target, as it did when the sync was deleted). The `sync.delete` audit row
+  says how many names wait. A restore still starts with no names of the archive's; a restored sync
+  adopts from its own project's tombstones like any other.
 - **Certificate kinds** (`SyncTarget::certificate`: `aws-acm`, `azure-keyvault-cert`,
   `cloudflare-cert`; `GET …/syncs`'s kinds say `certificate: true`) push one key's certificate, not
   values: `keys` names exactly one key of the sync's own folder linked `managed` to a project CA, with
@@ -6682,14 +6795,11 @@ certificate):
   `code_github::seal_secret`), then `PUT …/actions/secrets/{name}` or
   `PUT …/environments/{environment}/secrets/{name}`. Removed names are deleted (a 404 counts as
   done), if the sync made them.
-- **Only secrets roll made.** A sync records the names it created at the target (`made`, kept
-  whatever a push's outcome; a sync from before the record counts the names it had pushed). Only
-  those are updated, narrowed or deleted (`keep_removed` still applies). Before its first write of
-  a name it looks it up: a secret of that name the sync didn't make (an org owner's `NPM_TOKEN`) is
-  left alone, the key is named under "not synced" ("an org secret of that name exists and roll
-  didn't make it"; for a repo or environment, "a secret of that name exists in owner/name…") and
-  shows on Health, and the other keys still push. It's tried again at the next push, so it syncs
-  once that secret is gone there. Repo, environment, Dependabot and organization secrets alike.
+- **Only secrets roll made**, as every sync ("Only what roll made" above): a secret of a name the
+  sync didn't make (an org owner's `NPM_TOKEN`) is left alone, "an org secret of that name exists
+  and roll didn't make it" (for a repo or environment, "a secret of that name exists in
+  owner/name…"). Repo, environment, Dependabot and organization secrets alike. GitHub's names
+  ignore case, so `db_url` and `DB_URL` in one sync are a 409.
 - **The App's permissions:** repository "Secrets" (read and write) for a repo's and an
   environment's, "Dependabot secrets" for Dependabot's, and for an organization's, the
   organization permissions "Secrets" (`organization_secrets: write`) or "Dependabot secrets"
@@ -6709,7 +6819,9 @@ certificate):
   canvas stands for (`Workspace::trusts`, as a repo sync's), checked when the sync is made and at
   every push: one that left the canvas, or isn't trusted any more, drops out of every secret's
   repositories at the next push (`PUT …/secrets/{name}/repositories` for the names that didn't
-  change), and is never pushed to. Removed names are deleted there as a repo's are.
+  change), and is never pushed to. Removed names are deleted there as a repo's are. That call goes
+  only when the list changed since the push that last set it (the sync keeps a digest of it), so a
+  push of one changed key spends no call of the App's rate limit per unchanged secret.
 
 ### Platform credentials (`vercel`, `cloudflare`, `aws-ssm`, `aws-secrets-manager`, `google-secret-manager`, `azure-key-vault`, `supabase`, `cloudflare-pages`, `azure-app-configuration`, `vault-kv`)
 
@@ -6730,16 +6842,19 @@ naming it. The calls go to the platforms' fixed hosts (`api.vercel.com`, `api.cl
   `credentials` (the default: a name that says it's a credential, `*_TOKEN`, `*_SECRET`,
   `*_PASSWORD`, `*_KEY`…, not `*_URL` or `*_ID`), `all`, or `none`. A target with `development` in
   it takes no sensitive variable: `all` is refused there (400), and the default sends `encrypted`.
-  (A key tagged `sensitive` in roll never syncs at all: only roll's runtimes get it.) A removed name is looked up by id
+  (A key tagged `sensitive` in roll never syncs at all: only roll's runtimes get it. One tagged after
+  a sync pushed it stays at the target with its last value, never pushed or deleted again, and
+  Health says so: `sync_holds_sensitive`.) A removed name is looked up by id
   (`GET …/env`) and deleted (`DELETE /v9/projects/{project}/env/{id}`) only where every
   environment it serves is one of the sync's: a variable that also serves another environment is
   the team's own. `target` may also be a comma-separated string (the dashboard's form). Values are
   at most 64 KB.
 - **`cloudflare`**: `PUT /client/v4/accounts/{account}/workers/scripts/{script}/secrets` with
   `{name, text, type: "secret_text"}` per changed name, `DELETE …/secrets/{name}` per removed one
-  (a 404 counts as done). Values are at most 5 KB.
-- **`aws-ssm`**: `PutParameter` (`SecureString`, standard tier, `Overwrite`, `KeyId` when
-  `kms_key_id` is set) and `DeleteParameter` (`ParameterNotFound` counts as done) over AWS JSON 1.1,
+  the sync made (a 404 counts as done). Values are at most 5 KB.
+- **`aws-ssm`**: `PutParameter` (`SecureString`, standard tier, `KeyId` when `kms_key_id` is set;
+  `Overwrite` only for a parameter the sync made, so `ParameterAlreadyExists` on another is the
+  team's and left alone) and `DeleteParameter` (`ParameterNotFound` counts as done) over AWS JSON 1.1,
   signed with SigV4 by hand from s3-proto's primitives (no AWS SDK in rolld), as the project's AWS
   role (`role`, a session per push, its token signed too) or an IAM user's stored keys (exactly one
   of the two). `prefix` is a path
@@ -7164,7 +7279,9 @@ verifies them all.
   platform without roll knowing it.
 - `notify` body: `{sync, project, environment, path, digest, changed_keys, removed_keys, at}`. No
   value, sealed or not, and nothing is resolved or revealed for it: a deploy hook ("redeploy when
-  production's secrets change").
+  production's secrets change"). Its push reads the folder's rows (`read` for its maker; making it
+  still takes `admin`), stamps each key from its id, version, fingerprint and link, and resolves
+  no reference and calls no live link: a key whose reference wouldn't resolve still notifies.
 
 ## Governance
 
@@ -7395,8 +7512,9 @@ and the operator always pass):
   as them (`person_caller`).
 
 When a member is removed, leaves, is demoted or deletes their account, rolld also calls
-`Secrets::member_changed`: the folders they shared with other projects stop being shared once they
-may no longer manage the project, and the one-time shares they made end and the dynamic leases
+`Secrets::member_changed`: the folders they shared with other projects stop being shared and the
+project's gateway links are re-checked at once (one they opened, or of a gateway they made,
+closes with 4401) once they may no longer manage the project, and the one-time shares they made end and the dynamic leases
 issued to them are revoked once they're no longer a member. Their personal overrides stay (only
 they read them, and they can't). When their account is disabled (an admin, SCIM), stops being an
 admin's or is deleted, rolld calls `Secrets::person_offboarded`, which runs the same hook in every
@@ -8271,8 +8389,27 @@ days, and each project's rows are a hash chain roll signs hourly ("Tamper eviden
   `{sink, project, events: AuditEntry[]}`, signed like syncs and every roll webhook (`X-Roll-Sink`, `X-Roll-Timestamp`,
   `X-Roll-Signature-256: sha256=HMAC(secret, "ts.body")`, `X-Roll-Delivery`; the `whsec_…` secret is shown once and kept
   sealed). Each sink keeps a cursor; the sweeper claims a sink in a write before delivering, so no
-  two nodes send one batch, and a failed batch is sent again 5 minutes later. Deliveries go through
-  the same `PublicOnly` client as syncs. At most 10 sinks a project.
+  two nodes send one batch. Deliveries go through the same `PublicOnly` client as syncs. At most 10
+  sinks a project.
+- **Delivery.** Sinks have tasks of their own in rolld (four on each node, every 5 s), apart from
+  notices, syncs and backups, so a slow SIEM holds up nothing else and one tenant's endpoint holds
+  up one task for at most its timeout. Each pass takes the due sinks longest-waiting first, and
+  drains a sink that's behind batch after batch for up to 5 s (the pass for up to 20 s), renewing
+  its claim at each batch. A failed batch is sent again after 1, 2, 4… minutes, at most an hour
+  apart; the sink's `status` is `error` with its `error` (the host and what failed, never the URL),
+  `failing_since` and `retry_at`, and health says `sink_failing` once it has failed for 30 minutes.
+- **A test event**: `POST …/audit/sinks/{id}/test` (`roll secrets sinks test ID`, the dashboard's
+  send button) sends one event (`action` `sink.test`, `"test": true` beside `events`, no audit row in
+  it) as a batch goes, and answers `{ok, error}`; one that was taken is tried again at once. It is
+  audited (`sink.test`).
+- **Pause and delete.** `PATCH …/audit/sinks/{id} {paused}` (`roll secrets sinks pause|resume ID`)
+  holds a sink and later resumes it where it stopped, nothing skipped. A delete (`rm`) is the last
+  thing a sink sees: it first takes every row up to its own `sink.delete` (rows just written too:
+  they were all in before it), then goes, listed as `closing` until then; a pause likewise stops
+  after its own `sink.pause`. Either gives up after 10 minutes if the sink can't take them (a closing
+  one then goes); deleting a closing sink again drops it at once. So a SIEM always learns that its
+  stream was stopped, and what happened just before. Alert on silence too: the hourly
+  `audit.digest` rows are the heartbeat ("no `audit.digest` for 90 minutes").
 - **In a SIEM's own format**, as Doppler's and Infisical's log streams offer: `format` `splunk`
   (HTTP Event Collector: one event per line, `time` in seconds, `sourcetype` `roll:audit`,
   `Authorization: Splunk <token>`), `datadog` (the Logs intake: a JSON array of logs, `message` the
@@ -8623,7 +8760,7 @@ isn't in the workspace is 404.
 | `DELETE /environments/{env}/folder-policies?path=` | | 204; 404 when the folder has none (`admin`, as `PUT`) |
 | `GET /environments/{env}/folders?path=` | | `{path, folders: Folder[]}` |
 | `POST /environments/{env}/folders` | `{path}` | 201 `Folder` |
-| `DELETE /environments/{env}/folders?path=` | | `{change: Change \| null}` (other people's personal values under it go too, but `keys` counts only shared keys and the caller's own, and `change` is `null` when it deleted only others', as the change view shows it) |
+| `DELETE /environments/{env}/folders?path=&retire_now=` | | `{change: Change \| null}` (`retire_now=true`: every key's, as a delete's; other people's personal values under it go too, but `keys` counts only shared keys and the caller's own, and `change` is `null` when it deleted only others', as the change view shows it) |
 | `GET /environments/{env}/imports?path=` | | `Import[]` |
 | `PUT /environments/{env}/imports?path=` | `Import[]` | `Import[]` |
 | `GET /environments/{env}/exports?path=` | | `Export[]` |
@@ -8640,7 +8777,7 @@ isn't in the workspace is 404.
 | `GET /environments/{env}/secrets?path=` | | `Secret[]` (own, imported, inherited; no values); a key the caller overrides answers twice, the shared row (`overridden: true`) just before their personal one |
 | `GET /environments/{env}/secrets/{key}?path=&type=` | | `Secret` |
 | `PUT /environments/{env}/secrets/{key}?path=` | `SetSecret` | `Written`; 409 `stale` when `if_version` isn't the key's version; without `value` (or `link`) it only changes a key already at that path and type, else a 400 "a new secret needs a value" (`""` is a value; a batch's sets too) |
-| `DELETE /environments/{env}/secrets/{key}?path=&type=&if_version=` | | `Written`; 409 `stale` when `if_version` isn't the key's version |
+| `DELETE /environments/{env}/secrets/{key}?path=&type=&if_version=&retire_now=` | | `Written`; 409 `stale` when `if_version` isn't the key's version; `retire_now=true`: a managed key's credential ends now, not after its grace ("A deleted key's credential") |
 | `GET /environments/{env}/secrets/{key}/value?path=&resolve=` | | `{value, problems}` |
 | `POST /environments/{env}/decoys` | `NewDecoy` | 201 `Secret` (admin, signed in or the operator; 403 for any token; a new key, never its value; 409 `exists` when the key is there; "Decoys") |
 | `GET /environments/{env}/secrets/{key}/totp?path=` | | `{code, expires_at, period}` (`reveal`; a key that isn't a TOTP key is a 400; audited as `secrets.totp`, without the code) |
@@ -8720,7 +8857,9 @@ isn't in the workspace is 404.
 | `DELETE /notifications/{id}` | | 204 (the caller's own; an admin's, any) |
 | `GET /audit/sinks` | | `Sink[]` (`admin`) |
 | `POST /audit/sinks` | `{url, from_start?, format?, token?}` (an HTTPS endpoint, or on the canvas `bucket:<name>`, `search:<cluster>/<index>` or `stream:<id>/<topic>`; `format` `splunk`, `datadog` or `bearer` takes an HTTPS endpoint and its `token`, sealed) | 201 `Sink & {secret}` (shown once; a `Sink` names its `format`, never its token) |
-| `DELETE /audit/sinks/{id}` | | 204 |
+| `DELETE /audit/sinks/{id}` | | 204 (it takes the rows up to its own `sink.delete`, listed `closing`, then goes; a closing one is dropped at once) |
+| `PATCH /audit/sinks/{id}` | `{paused}` | `Sink` (`paused` after its own `sink.pause`; resumed where it stopped) |
+| `POST /audit/sinks/{id}/test` | | `{ok, error}` (one `sink.test` event, `"test": true`) |
 | `GET /v1/secrets/findings` | | `{project, project_name, findings: Finding[]}[]`: every project's findings the caller may read, projects with none left out |
 | `GET /health?code=` | | `Finding[]`, worst first: every standard environment's findings the caller may read (`read` on the project). A `Finding` is `{issue, level: "critical" \| "serious" \| "warning", environment, path, key, detail, owner?, decoy?, leak?: {found, first_at, last_at, rotatable}, dismissed?: {reason, comment?, by, at}, version?}` (`version`: the key's when the finding was made, on a finding about one stored key; the dashboard's fixes send it as `if_version`, so a key changed since isn't overwritten) ("Health") |
 | `POST /health/dismiss` | `{issue, environment, path, key, reason: "revoked" \| "false_positive" \| "used_in_tests" \| "wont_fix", comment?}` (the finding as `…/health` lists it; `comment` one line, at most 500 characters) | `{reason, comment?, by, at}` (`write` where it is, `admin` of the project for one with no environment; 404 for a finding the caller doesn't see now; audited as `health.dismiss`) |
@@ -8897,7 +9036,7 @@ type NewDecoy = { key: string; kind: "rlt"; path?: string } | { key: string; kin
 type SetSecret = { value?: string; comment?: string; tags?: string[]; type?: "shared" | "personal"; link?: Link | null; message?: string; expires_at?: number | null; if_version?: number; confirm?: string /* as Batch's */ };
 type Op =
   | { op: "set"; key: string; value?: string; comment?: string; tags?: string[]; type?: "shared" | "personal"; link?: Link | null; if_version?: number }
-  | { op: "delete"; key: string; type?: "shared" | "personal"; if_version?: number }
+  | { op: "delete"; key: string; type?: "shared" | "personal"; if_version?: number; retire_now?: boolean }
   | { op: "move"; key: string; to: string; path?: string; if_version?: number; replace?: boolean };
 // move: a shared key to the folder `to` of the same environment, on the server (path: where it is, default the batch's;
 // if_version: checked there). The row goes as it is: its value (never leaving the server, a sensitive key's too), comment,
@@ -8926,9 +9065,9 @@ type Reach = { environment: string; path: string; key: string | null; protected:
 type Holder = { id: string; name: string; actions: Action[]; expires_at: number | null; last_used_at: number | null; created_by: string };
 type Insights = { path: string; max_age_days: number | null; reads_since: number; keys: { key: string; version: number; updated_at: number; updated_by: string; last_read_at: number | null; last_read_by: string | null; reads_30d: number; stale: boolean }[] };
 type Required = { key: string; path: string; comment: string; type?: "url" | "int" | "port" | "bool" | "json" | "email"; pattern?: string; owner?: string /* who supplies it */; password?: { length: number; classes?: ("lower" | "upper" | "digit" | "symbol")[]; symbols?: string } };
-type Sink = { id: string; url: string; status: "new" | "ok" | "error"; error: string | null; cursor: number; delivered_at: number | null; created_at: number; created_by: string };
+type Sink = { id: string; url: string; status: "new" | "ok" | "error" | "paused" | "closing"; error: string | null; failing_since: number | null; retry_at: number | null; cursor: number; delivered_at: number | null; created_at: number; created_by: string };
 type ProjectFindings = { project: string; project_name: string; findings: Finding[] };
-type Finding = { issue: "decoy_used" | "production_unprotected" | "expired" | "rotation_failing" | "revoke_failing" | "missing" | "exposed" | "public" | "weak" | "unplaced" | "kubernetes_unscoped" | "operator_made" | "stored_cloud_key" | "expiring" | "certificate_expiring" | "stale" | "unread" | "unreferenced"; environment: string; path: string; key: string; detail: string; owner?: string; decoy?: Decoy }; // decoy: on decoy_used only (an admin's session's or the operator's), the key's Decoy
+type Finding = { issue: "decoy_used" | "production_unprotected" | "expired" | "rotation_failing" | "revoke_failing" | "missing" | "exposed" | "public" | "weak" | "unplaced" | "kubernetes_unscoped" | "operator_made" | "sink_failing" | "stored_cloud_key" | "expiring" | "certificate_expiring" | "stale" | "unread" | "unreferenced"; environment: string; path: string; key: string; detail: string; owner?: string; decoy?: Decoy }; // decoy: on decoy_used only (an admin's session's or the operator's), the key's Decoy
 type Rotation = { environment: string; path: string; keys: string[]; kind: string; ref: string; name: string; rotate_days: number | null; rotate_window: string | null; grace_minutes: number; issued_at: number | null; next_due: number | null; last_error: string | null; failed_at: number | null };
 type Rotator = { id: string; name: string; host: string; test: boolean; created_at: number; created_by: string }; // test: each value it issues is tested (`{"action": "test"}`) before it's served
 type SaasRotator = { id: string; name: string; vendor: "sendgrid" | "twilio" | "okta" | "entra" | "auth0" | "gitlab" | "openai" | "datadog" | "cloudflare" | "databricks" | "confluent" | "sonarqube" | "jenkins" | "salesforce" | "prismacloud" | "paddle" | "cognito"; target: Record<string, unknown>; credential_expires_at?: number; created_at: number; created_by: string };

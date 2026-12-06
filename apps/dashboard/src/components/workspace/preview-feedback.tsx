@@ -34,6 +34,9 @@ export interface PreviewFeedback {
   /** The draft it was read from, waiting on the preview (its token, `rdr_…`): posted, the note
    * claims it, and the page that kept the reviewer's text lets go of it. */
   draft?: string;
+  /** A kept session and the moment in it (its clock, ms) the note is left at ("Note this moment"
+   * on the sheet's Sessions): posted, its replay up to then becomes the note's. */
+  session?: { id: string; at: number };
 }
 
 /** The page's own words, kept to one inert line each. */
@@ -255,6 +258,8 @@ export function FeedbackForm({ preview: p, feedback: f, onPosted }: { preview: P
           if (f.through && withThrough) await previewsApi.attachRequests(p.id, review.id, f.through).catch(() => {});
           // Their session replay: the note stands without it too.
           if (f.recording && withRecording) await previewsApi.attachRecording(p.id, review.id, f.recording).catch(() => {});
+          // A kept session's moment: the note is about it, so its replay goes with it.
+          if (f.session) await previewsApi.attachSession(p.id, review.id, f.session.id, f.session.at).catch(() => {});
           setScreenLost(lost);
           setPosted(true);
           if (!lost) onPosted?.();
@@ -267,10 +272,10 @@ export function FeedbackForm({ preview: p, feedback: f, onPosted }: { preview: P
     >
       <div className="flex items-center gap-2 text-[12px] text-soft">
         <MessageSquare className="size-3.5 text-muted" strokeWidth={1.5} />
-        Feedback from the preview
+        {f.session ? "A note on this moment of the session" : "Feedback from the preview"}
       </div>
-      <p className="truncate font-mono text-[11px] text-subtle" title={`${f.path} · ${f.selector}`}>
-        {f.path} · {f.selector}
+      <p className="truncate font-mono text-[11px] text-subtle" title={[f.path, f.selector].filter(Boolean).join(" · ")}>
+        {[f.path, f.selector].filter(Boolean).join(" · ")}
       </p>
       <MentionTextarea
         project={p.project}

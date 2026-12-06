@@ -2,7 +2,7 @@ import { useNavigate, useLocation } from "@tanstack/react-router";
 import { X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { agentsSurface } from "@/lib/agents-surface";
-import { DialogSheet } from "./agents/ui/dialog";
+import { ShellDialogSheet as DialogSheet } from "./lazy-dialogs";
 
 /**
  * Keys between pages (Linear's "G then H"): `G` and then a letter goes somewhere, `?` lists them.

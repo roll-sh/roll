@@ -8,6 +8,8 @@ import { AnimatedHeight } from "./agents/animated-height";
 import { GitHubMark, GoogleMark } from "./agents/brand-icons";
 import { TokenButton } from "./code/sign-in";
 import { useMarkState } from "./mark-state";
+import { forgetOperatorToken } from "@/lib/code-token";
+import { safeReturn } from "@/lib/return-to";
 import { credentialJSON, passkeyAutofillSupported, passkeyProblem, passkeysSupported, requestOptions } from "@/lib/webauthn";
 
 const ERRORS: Record<string, string> = {
@@ -27,8 +29,6 @@ const ERRORS: Record<string, string> = {
   sso_required: "Your organization signs you in through its own provider: continue with your work email.",
 };
 
-/** Where to go after: a path on this site only (not `//host` or `/\\host`, which browsers take as another host). */
-const safeReturn = (r: string | undefined) => (r && r.startsWith("/") && !/^\/[/\\]/.test(r) ? r : "/app");
 
 type Step =
   | { kind: "start" }
@@ -194,6 +194,8 @@ export function SignInPage({ invite, link, step, returnTo, error }: { invite?: s
   const oauth = (p: Provider) =>
     run(async () => {
       const { url } = await accountsApi.oauthStart(p, { invite, return_to: to });
+      // A person's own sign-in: the operator token this browser kept goes (it would act for them).
+      forgetOperatorToken();
       window.location.assign(url);
     });
 
@@ -265,6 +267,7 @@ export function SignInPage({ invite, link, step, returnTo, error }: { invite?: s
                   if (providers?.sso) {
                     try {
                       const { url } = await accountsApi.ssoStart(email, { invite, return_to: to });
+                      forgetOperatorToken();
                       window.location.assign(url);
                       return;
                     } catch (e) {
@@ -371,7 +374,8 @@ export function SignInPage({ invite, link, step, returnTo, error }: { invite?: s
 
         <div className="mt-5 flex flex-col items-center gap-2 text-center text-[11.5px] text-subtle">
           roll is invite-only for now.
-          <TokenButton label="Use an admin token" />
+          {/* Signed in by token: on to where they were going, as a person's sign-in goes. */}
+          <TokenButton label="Use an admin token" onSignedIn={() => window.location.assign(to)} />
         </div>
       </div>
     </main>

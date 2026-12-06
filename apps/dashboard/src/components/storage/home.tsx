@@ -1,6 +1,6 @@
 import { ChevronRight, GitBranch, Plus } from "lucide-react";
 import { useNavigate } from "@tanstack/react-router";
-import { useEffect, useState } from "react";
+import { Suspense, useEffect, useState } from "react";
 import { Link } from "@/components/link";
 import { formatCount } from "@/lib/redis-api";
 import { formatBytes } from "@/lib/roll-api";
@@ -17,10 +17,15 @@ import {
 import { AppShell } from "../app-shell";
 import { btn, Connecting, EmptyPanel, ErrorNote, input, Offline, panel, primary, Stats } from "../ui";
 import { ACCOUNTS_HREF, API_HREF, IAM_HREF, StorageIdentity, useConsoleSession, useScope } from "./console";
-import { KeysTab } from "./keys";
-import { RolesTab } from "./roles";
+import { SkeletonPanel } from "../loading";
+import { onDemand, useWarm } from "../on-demand";
 import { Field, PublicBadge, Segmented, TabNav, useAction, useHashTab, useStorage } from "./shared";
-import { UsageTab } from "./usage";
+
+// The tabs beside Buckets load when opened or once the page is idle.
+const KeysTab = onDemand(() => import("./keys").then((m) => m.KeysTab));
+const RolesTab = onDemand(() => import("./roles").then((m) => m.RolesTab));
+const UsageTab = onDemand(() => import("./usage").then((m) => m.UsageTab));
+const TAB_CODE = [KeysTab, RolesTab, UsageTab];
 
 const TABS = [
   { value: "buckets", label: "Buckets" },
@@ -64,6 +69,7 @@ export function StorageHome() {
   const mtd = useMonthToDate(scope);
   const tabs = session ? TABS.filter((t) => !OPERATOR_TABS.includes(t.value)) : TABS;
   const tab = session && OPERATOR_TABS.includes(tabRaw) ? "buckets" : tabRaw;
+  useWarm(TAB_CODE, !!info);
   const setTab = (t: Tab) => {
     setTabRaw(t);
     setError(null);
@@ -166,9 +172,11 @@ export function StorageHome() {
                 )}
               </>
             )}
-            {tab === "keys" && <KeysTab info={info} buckets={buckets} />}
-            {tab === "roles" && <RolesTab buckets={buckets} />}
-            {tab === "usage" && <UsageTab info={info} />}
+            <Suspense fallback={<SkeletonPanel rows={4} />}>
+              {tab === "keys" && <KeysTab info={info} buckets={buckets} />}
+              {tab === "roles" && <RolesTab buckets={buckets} />}
+              {tab === "usage" && <UsageTab info={info} />}
+            </Suspense>
           </div>
         </div>
       )}

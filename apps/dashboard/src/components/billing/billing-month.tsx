@@ -2,7 +2,7 @@ import { Moon } from "lucide-react";
 import { useState } from "react";
 import { billingApi, formatUsd, type BillingOwner, type BillingSummary, type Statement } from "@/lib/billing-api";
 import { monthName, monthView, nanos, productLabel, ratio, spendBy, usdOf, type MonthView } from "@/lib/billing-view";
-import { useAction } from "../code/shared";
+import { useAction } from "../use-action";
 import { btn, ErrorNote, input, primary } from "../ui";
 
 /** A card on the billing page: flat, a hairline, a title row. */

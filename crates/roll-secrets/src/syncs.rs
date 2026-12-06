@@ -104,16 +104,46 @@ pub struct Push<'a> {
     pub owned: &'a Owned,
 }
 
-/// The names a sync made at its target, for kinds that write and delete only those (GitHub's
-/// secrets: never one roll didn't create). Read before each push and kept whatever the push's
+impl Push<'_> {
+    /// The changed names this sync didn't make: a kind looks each up at the target (or lists the
+    /// target once) before writing it, and hands what it found to [`Push::writable`].
+    pub fn unowned(&self) -> Vec<&String> {
+        self.changed.iter().filter(|n| !self.owned.owns(n)).collect()
+    }
+
+    /// The changed names this push may write: the sync's own, and those the target doesn't have.
+    /// `there`: the names of [`Push::unowned`] the target holds (a variable roll didn't make),
+    /// each left alone and named under "not synced" ("a variable of that name exists in `what` and
+    /// roll didn't make it"). Every kind that keeps no mark of its own follows this rule: roll
+    /// never overwrites, narrows or deletes what it didn't make.
+    pub fn writable(&self, there: &BTreeSet<String>, what: &str) -> Vec<&String> {
+        let theirs = |n: &String| !self.owned.owns(n) && there.contains(n);
+        for n in self.changed.iter().filter(|n| theirs(n)) {
+            self.owned.refuse(n, format!("a variable of that name exists in {what} and roll didn't make it"));
+        }
+        self.changed.iter().filter(|n| !theirs(n)).collect()
+    }
+
+    /// The removed names this push may delete at the target: only those the sync made.
+    pub fn deletable(&self) -> Vec<&String> {
+        self.removed.iter().filter(|n| self.owned.owns(n)).collect()
+    }
+}
+
+/// The names a sync made at its target: every kind writes and deletes only those (never a
+/// variable or secret roll didn't create). Read before each push and kept whatever the push's
 /// outcome, so a name made before a failure stays the sync's. A sync from before this record
-/// counts the names it had pushed (its stamps).
+/// counts the names it had pushed (its stamps); a sync made again adopts its deleted
+/// predecessor's (`sync_tombstones`). It also keeps a kind's notes about its target (a GitHub org
+/// secret's repository list, by digest), so a push repeats a call only when what it sends changed.
 #[derive(Debug, Default)]
 pub struct Owned {
     before: BTreeSet<String>,
     added: Mutex<BTreeSet<String>>,
     deleted: Mutex<BTreeSet<String>>,
     refused: Mutex<BTreeMap<String, String>>,
+    notes_before: BTreeMap<String, String>,
+    notes: Mutex<BTreeMap<String, String>>,
 }
 
 fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -123,6 +153,29 @@ fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 impl Owned {
     pub fn new(names: impl IntoIterator<Item = String>) -> Owned {
         Owned { before: names.into_iter().collect(), ..Owned::default() }
+    }
+    /// With the notes the last push kept.
+    pub fn with_notes(mut self, notes: BTreeMap<String, String>) -> Owned {
+        self.notes_before = notes;
+        self
+    }
+    /// What the last push noted under `key` (never a value: a digest, an id).
+    pub fn note(&self, key: &str) -> Option<String> {
+        locked(&self.notes).get(key).cloned().or_else(|| self.notes_before.get(key).cloned())
+    }
+    /// Note `value` under `key` for the next push (kept whatever this push's outcome).
+    pub fn set_note(&self, key: &str, value: impl Into<String>) {
+        locked(&self.notes).insert(key.to_string(), value.into());
+    }
+    /// The notes with this push's; `None`: it noted nothing new.
+    fn notes_now(&self) -> Option<BTreeMap<String, String>> {
+        let new = locked(&self.notes);
+        if new.iter().all(|(k, v)| self.notes_before.get(k) == Some(v)) {
+            return None;
+        }
+        let mut all = self.notes_before.clone();
+        all.extend(new.iter().map(|(k, v)| (k.clone(), v.clone())));
+        Some(all)
     }
     /// Whether this sync made `name` at its target.
     pub fn owns(&self, name: &str) -> bool {
@@ -143,7 +196,8 @@ impl Owned {
     pub fn refuse(&self, name: &str, why: impl Into<String>) {
         locked(&self.refused).insert(name.to_string(), why.into());
     }
-    fn refused(&self) -> BTreeMap<String, String> {
+    /// The names this push left alone, and why.
+    pub fn refused(&self) -> BTreeMap<String, String> {
         locked(&self.refused).clone()
     }
     /// `names` with this push's changes; `false`: it made none.
@@ -210,6 +264,18 @@ pub trait SyncTarget: Send + Sync {
         let _ = name;
         None
     }
+    /// `name` as the platform compares names: two names that fold to one are one variable there
+    /// (GitHub's secrets ignore case), so a sync that would push both is refused (409).
+    fn fold(&self, name: &str) -> String {
+        name.to_string()
+    }
+    /// Where exactly this target writes, for a sync made again to adopt what its deleted
+    /// predecessor made there (`sync_tombstones`): the target's fields but the keys that hold its
+    /// credentials (`*_key`), URLs by host only. A kind whose fields say more than where (GitHub's
+    /// `repos`) names the place itself.
+    fn place(&self, target: &Json) -> String {
+        default_place(target)
+    }
     fn push(&self, target: &Json, push: &Push<'_>) -> Result<()>;
     /// A kind that pushes one managed `pki` key's certificate, private key and chain instead of
     /// values: its sync names that key alone in `keys`, and pushes go to
@@ -252,6 +318,68 @@ pub trait SyncTarget: Send + Sync {
         let _ = (target, push, remote);
         Err(Error::BadRequest(format!("{} syncs leave what they pushed at the target", self.kind())))
     }
+}
+
+/// [`SyncTarget::place`]'s default: the target's fields, sorted, but `*_key`s (which key holds a
+/// credential isn't where), each string trimmed.
+pub fn default_place(target: &Json) -> String {
+    let mut out = BTreeMap::new();
+    for (k, v) in target.as_object().into_iter().flatten().filter(|(k, _)| !k.ends_with("_key")) {
+        let v = match v {
+            Json::String(s) => s.trim().to_string(),
+            Json::Array(a) => {
+                let mut items: Vec<String> = a.iter().map(|x| x.as_str().map_or_else(|| x.to_string(), |s| s.trim().to_string())).collect();
+                items.sort();
+                items.join(",")
+            }
+            Json::Null => continue,
+            other => other.to_string(),
+        };
+        out.insert(k.clone(), v);
+    }
+    json(&out)
+}
+
+/// Two of `names` that are one name at the target ([`SyncTarget::fold`]), if any.
+fn folded_pair<'a>(target: &dyn SyncTarget, names: impl IntoIterator<Item = &'a String>) -> Option<(String, String)> {
+    let mut seen: BTreeMap<String, &String> = BTreeMap::new();
+    for n in names {
+        if let Some(other) = seen.insert(target.fold(n), n)
+            && other != n
+        {
+            return Some((other.clone(), n.clone()));
+        }
+    }
+    None
+}
+
+/// A sync whose names collide at the target: 409, naming the pair.
+fn collision(target: &dyn SyncTarget, (a, b): (String, String)) -> Error {
+    Error::Conflict("conflict", format!("{a} and {b} are one name at {}, which ignores case: removing one would delete the other's value; rename one, or leave one out with keys", target.kind()))
+}
+
+/// How long a deleted sync's names wait for a sync made again to the same place to adopt them.
+pub const TOMBSTONE_DAYS: i64 = 30;
+
+pub(crate) const TOMBSTONES: &str = "
+CREATE TABLE IF NOT EXISTS sync_tombstones (
+    project_id TEXT NOT NULL,
+    place TEXT NOT NULL,
+    sync_id TEXT NOT NULL,
+    names TEXT NOT NULL,
+    deleted_at INTEGER NOT NULL,
+    PRIMARY KEY (project_id, place, sync_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS sync_tombstones_at ON sync_tombstones (deleted_at);
+";
+
+/// A tombstone's place: the kind, the sync's environment and folder, and exactly where its target
+/// writes ([`SyncTarget::place`], from the target with its URLs by host only).
+fn tomb_place(t: &dyn SyncTarget, environment: &str, path: &str, target: &Json) -> String {
+    let mut shown = target.clone();
+    mask_target(&mut shown);
+    let place = t.place(&shown);
+    json(&[t.kind(), environment, path, place.as_str()])
 }
 
 /// The kinds rolld registered, and the local fake their outside hosts go to instead, if any.
@@ -670,6 +798,9 @@ impl Secrets {
         if let Some(why) = names.iter().find_map(|n| target.refuses(n)) {
             return Err(Error::BadRequest(why));
         }
+        if let Some(pair) = folded_pair(&*target, &names) {
+            return Err(collision(&*target, pair));
+        }
         let unknown_keys = n.keys.iter().flatten().filter(|k| !have.contains(*k)).cloned().collect();
         let missing_credentials = creds.iter().filter(|k| !have.contains(*k)).cloned().collect();
         Ok(SyncPreview { names, credentials: creds.into_iter().collect(), missing_credentials, unknown_keys })
@@ -756,8 +887,12 @@ impl Secrets {
             None => self.view(project, &n.environment, &path, caller, true, Action::Read)?.into_iter().filter(|e| e.row.owner.is_empty()).map(|e| e.row.key).collect(),
         };
         let named = template.as_deref().unwrap_or(DEFAULT_TEMPLATE);
-        if let Some(why) = wanted.iter().filter(|k| !creds.contains(*k)).find_map(|k| target.refuses(&render(named, &prefix, &n.environment, k))) {
+        let rendered: Vec<String> = wanted.iter().filter(|k| !creds.contains(*k)).map(|k| render(named, &prefix, &n.environment, k)).collect();
+        if let Some(why) = rendered.iter().find_map(|n| target.refuses(n)) {
             return Err(Error::BadRequest(why));
+        }
+        if let Some(pair) = folded_pair(&*target, &rendered) {
+            return Err(collision(&*target, pair));
         }
         let by = self.maker_of(caller)?;
         let id = names::new_id("syn", 16);
@@ -880,10 +1015,25 @@ impl Secrets {
             (Some(remote), false) => format!("; {remote} stays at the target"),
             (None, _) => String::new(),
         };
+        // What it made at its target waits for a sync made again to the same place (the docs'
+        // remedy for a stopped sync, a Terraform replace, a restore) to adopt it.
+        let place = self.syncs.get(&r.info.kind).ok().map(|t| tomb_place(&**t, &r.info.environment, &r.info.path, &r.info.target));
         let now = self.db.now_ms()?;
         self.db.write(|c| {
+            let mut kept = String::new();
+            if let Some(place) = &place {
+                let made: Option<String> = c.query_row("SELECT made FROM syncs WHERE id = ?", [id], |x| x.get(0)).optional()?.flatten();
+                let names = made.map_or_else(|| r.state.keys().cloned().collect(), |j| from_json::<BTreeSet<String>>(&j));
+                if !names.is_empty() {
+                    c.execute(
+                        "INSERT INTO sync_tombstones (project_id, place, sync_id, names, deleted_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (project_id, place, sync_id) DO NOTHING",
+                        params![project, place, id, json(&names), now],
+                    )?;
+                    kept = format!("; the {} it made there wait {TOMBSTONE_DAYS} days for a sync made again to the same place", crate::write::plural(names.len(), "name"));
+                }
+            }
             c.execute("DELETE FROM syncs WHERE id = ?", [id])?;
-            audit::record(c, self.keys()?, project, caller, "sync.delete", Some(&r.info.environment), Some(&r.info.path), &[], &format!("deleted {} sync {id}{what}", r.info.kind), now)
+            audit::record(c, self.keys()?, project, caller, "sync.delete", Some(&r.info.environment), Some(&r.info.path), &[], &format!("deleted {} sync {id}{what}{kept}", r.info.kind), now)
         })
     }
 
@@ -1033,6 +1183,10 @@ impl Secrets {
     pub(crate) fn sweep_syncs(&self) -> Result<(usize, usize)> {
         // Syncs of deleted environments and projects go with them.
         self.db.write(|c| c.execute("DELETE FROM syncs WHERE env_id NOT IN (SELECT id FROM environments)", ()))?;
+        // What deleted syncs made waits TOMBSTONE_DAYS for a sync made again, then it's forgotten
+        // (it stays at the target, as it did when the sync was deleted).
+        let expired = self.db.now_ms()? - TOMBSTONE_DAYS * 86_400_000;
+        self.db.write(|c| c.execute("DELETE FROM sync_tombstones WHERE deleted_at < ?", [expired]))?;
         self.sweep_syncs_from(false)
     }
 
@@ -1127,11 +1281,30 @@ impl Secrets {
         if let Err(Error::Forbidden(why)) = &caller {
             self.note_unreachable(&r.project, &r.info.environment, &r.info.path, &r.info.created_by, &format!("sync:{}", r.info.id), why);
         }
-        // What the sync made at its target (its stamps' names for one from before the record).
-        let stored = self.db.read(|c| c.query_row("SELECT made FROM syncs WHERE id = ?", [&r.info.id], |x| x.get::<_, Option<String>>(0)).optional());
+        // What the sync made at its target (its stamps' names for one from before the record), and
+        // what a deleted sync of this project made at exactly the same place (same kind, folder
+        // and target) in the last TOMBSTONE_DAYS: a sync made again (a stopped one's remedy, a
+        // Terraform replace, a restore) adopts it, so a rotated value still reaches it. Never
+        // another project's or another place's.
+        let place = self.syncs.get(&r.info.kind).ok().map(|t| tomb_place(&**t, &r.info.environment, &r.info.path, &r.info.target));
+        let since = self.db.now_ms().unwrap_or_default() - TOMBSTONE_DAYS * 86_400_000;
+        let stored = self.db.read(|c| {
+            let row = c.query_row("SELECT made, notes FROM syncs WHERE id = ?", [&r.info.id], |x| Ok((x.get::<_, Option<String>>(0)?, x.get::<_, Option<String>>(1)?))).optional()?;
+            let tombs: Vec<(String, String)> = match &place {
+                Some(place) => c.query("SELECT sync_id, names FROM sync_tombstones WHERE project_id = ? AND place = ? AND deleted_at >= ? ORDER BY sync_id", params![r.project, place, since], |x| Ok((x.get(0)?, x.get(1)?)))?,
+                None => vec![],
+            };
+            Ok::<_, Error>((row, tombs))
+        });
         let made = |m: Option<String>| m.map_or_else(|| r.state.keys().cloned().collect(), |j| from_json::<BTreeSet<String>>(&j));
-        let owned = match stored {
-            Ok(m) => Owned::new(made(m.flatten())),
+        let (owned, adopted) = match stored {
+            Ok((row, tombs)) => {
+                let (m, notes) = row.unwrap_or_default();
+                let mine = made(m);
+                let adopted: Vec<(String, BTreeSet<String>)> = tombs.into_iter().map(|(id, names)| (id, from_json::<BTreeSet<String>>(&names))).collect();
+                let names: BTreeSet<String> = mine.into_iter().chain(adopted.iter().flat_map(|(_, n)| n.iter().cloned())).collect();
+                (Owned::new(names).with_notes(notes.map(|n| from_json(&n)).unwrap_or_default()), adopted)
+            }
             Err(e) => {
                 tracing::warn!(project = %r.project, sync = %r.info.id, "a sync's names couldn't be read: {e}");
                 return false;
@@ -1153,9 +1326,21 @@ impl Secrets {
             // the record as it is now (a newer push may have changed it).
             if let Some(m) = c.query_row("SELECT made FROM syncs WHERE id = ?", [id], |x| x.get::<_, Option<String>>(0)).optional()? {
                 let mut names = made(m);
-                if owned.apply(&mut names) {
+                // A deleted sync's names it adopted are its own from now on (its tombstone goes).
+                let mut took = 0;
+                for (from, theirs) in &adopted {
+                    let gone = c.execute("DELETE FROM sync_tombstones WHERE project_id = ? AND place = ? AND sync_id = ?", params![project, place, from])?;
+                    if gone == 1 {
+                        took += theirs.iter().filter(|n| names.insert((*n).clone())).count();
+                        audit::record(c, self.keys()?, project, &actor, "sync.adopt", Some(env), Some(path), &[], &format!("adopted {} that deleted sync {from} made at the same {} target", crate::write::plural(theirs.len(), "name"), r.info.kind), now)?;
+                    }
+                }
+                if owned.apply(&mut names) || took > 0 {
                     c.execute("UPDATE syncs SET made = ? WHERE id = ?", params![json(&names), id])?;
                 }
+            }
+            if let Some(notes) = owned.notes_now() {
+                c.execute("UPDATE syncs SET notes = ? WHERE id = ?", params![json(&notes), id])?;
             }
             let ours = match &outcome {
                 Ok(o) => c.execute(
@@ -1198,7 +1383,11 @@ impl Secrets {
     fn push_once(&self, r: &Row, caller: &Caller, digest: Option<String>, force: bool, full: bool, owned: &Owned) -> Result<Outcome> {
         let (project, env, path) = (r.project.as_str(), r.info.environment.as_str(), r.info.path.as_str());
         let target = self.syncs.get(&r.info.kind)?.clone();
-        caller.need(Action::Reveal, &Scope::at(project, env, path))?;
+        // A kind that takes no values (`notify`) resolves and reveals nothing: its maker needs
+        // `read`, and its stamps come from the rows (id, version, fingerprint, link).
+        let reveals = target.values();
+        let reading = if reveals { Action::Reveal } else { Action::Read };
+        caller.need(reading, &Scope::at(project, env, path))?;
         let digest = match digest {
             Some(d) => d,
             None => self.digest(project, env, path, caller)?,
@@ -1214,19 +1403,25 @@ impl Secrets {
             })
         })?;
         let all_creds: BTreeSet<String> = others.iter().filter_map(|(k, t)| self.syncs.get(k).ok().map(|tg| tg.credentials(t))).flatten().chain(creds.iter().cloned()).collect();
-        let all: Vec<_> = self.view(project, env, path, caller, true, Action::Reveal)?.into_iter().filter(|e| e.row.owner.is_empty()).collect();
+        let all: Vec<_> = self.view(project, env, path, caller, true, reading)?.into_iter().filter(|e| e.row.owner.is_empty()).collect();
         let entries: Vec<_> = all.iter().filter(|e| !all_creds.contains(&e.row.key) && r.info.keys.as_ref().is_none_or(|k| k.contains(&e.row.key))).collect();
         let template = r.info.template.as_deref().unwrap_or(DEFAULT_TEMPLATE);
         let name = |k: &str| render(template, &r.info.prefix, env, k);
         let mut stamps: BTreeMap<String, String> = entries.iter().map(|e| (name(&e.row.key), stamp(e))).collect();
+        // Two keys that are one name at the target (it ignores case): removing one would delete
+        // the other's value there. Nothing is pushed until one is renamed or left out.
+        if let Some(pair) = folded_pair(&*target, stamps.keys()) {
+            return Err(collision(&*target, pair));
+        }
         let mut values = BTreeMap::new();
         let mut problems = vec![];
         let mut skipped = BTreeSet::new();
         let mut resolver = Resolver::new(self, project, env, &dek, caller, true, &caller.principal)?;
         resolver.no_dynamic = true;
         // Every entry resolves, values or not: its stamp takes the resolved value's fingerprint,
-        // so a change that only comes through a reference is pushed too.
-        for e in &entries {
+        // so a change that only comes through a reference is pushed too. A kind that takes no
+        // values resolves none.
+        for e in entries.iter().filter(|_| reveals) {
             match resolver.entry(e) {
                 (v, None) => {
                     let n = name(&e.row.key);
@@ -1252,6 +1447,10 @@ impl Secrets {
             }
         }
         let changed: Vec<String> = stamps.iter().filter(|(n, s)| !skipped.contains(*n) && (force || full || r.state.get(*n) != Some(s))).map(|(n, _)| n.clone()).collect();
+        // A name the platform won't take (added since the sync was made): the push says which.
+        if let Some(why) = changed.iter().find_map(|n| target.refuses(n)) {
+            return Err(Error::BadRequest(why));
+        }
         // Gone from roll: deleted at the target, unless the sync keeps removed names (they leave
         // its stamps either way, so a key that comes back is pushed again).
         let removed: Vec<String> = if r.info.keep_removed { vec![] } else { r.state.keys().filter(|n| !stamps.contains_key(*n)).cloned().collect() };
@@ -1322,6 +1521,32 @@ impl Secrets {
         let summary = if removed.is_empty() { summary } else { format!("{summary}, removed {}", removed.len()) };
         let keys = changed.iter().chain(&removed).map(key_of).collect();
         Ok(Outcome { digest, state, keys, summary, problems: not_synced(&problems), remote })
+    }
+
+    /// Syncs whose target still holds a key tagged `sensitive` since (pushed before it was), for
+    /// health. Names only, of the folders `caller` may read.
+    pub(crate) fn sensitive_at_targets(&self, project: &str, caller: &Caller) -> Result<Vec<HeldSensitive>> {
+        let rows = self.db.read(|c| c.query(&format!("SELECT {COLUMNS} FROM syncs s JOIN environments e ON e.id = s.env_id AND e.forgotten_at IS NULL WHERE s.project_id = ? ORDER BY s.id"), [project], row))?;
+        let mut out = vec![];
+        for r in rows {
+            let (env, path) = (r.info.environment.as_str(), r.info.path.as_str());
+            let takes_values = self.syncs.get(&r.info.kind).is_ok_and(|t| t.values());
+            if r.state.is_empty() || !takes_values || !caller.allows(Action::Read, &Scope::at(project, env, path)) {
+                continue;
+            }
+            let template = r.info.template.as_deref().unwrap_or(DEFAULT_TEMPLATE);
+            let Ok(entries) = self.view(project, env, path, caller, true, Action::Read) else { continue };
+            let held: Vec<(String, String)> = entries
+                .iter()
+                .filter(|e| e.row.owner.is_empty() && names::sensitive(&e.row.tags))
+                .map(|e| (e.row.key.clone(), render(template, &r.info.prefix, env, &e.row.key)))
+                .filter(|(_, name)| r.state.contains_key(name))
+                .collect();
+            if !held.is_empty() {
+                out.push(HeldSensitive { environment: r.info.environment, path: r.info.path, sync: r.info.id, kind: r.info.kind, held });
+            }
+        }
+        Ok(out)
     }
 
     /// A sync as the API shows it: a federated one's subject.
@@ -1417,6 +1642,16 @@ impl Secrets {
         let chain = part("ca_chain").or_else(|_| part("ca"))?;
         Ok(Certificate { key: key.clone(), certificate, private_key, chain })
     }
+}
+
+/// A sync whose target still holds keys tagged `sensitive` after it pushed them.
+pub(crate) struct HeldSensitive {
+    pub environment: String,
+    pub path: String,
+    pub sync: String,
+    pub kind: String,
+    /// Each key, and its name at the target.
+    pub held: Vec<(String, String)>,
 }
 
 /// The platform's own credentials a sync names, from its environment and folder.

@@ -557,6 +557,15 @@ first, so they can't hide what runs, and anything that makes or changes credenti
   grant's that may `admin` the endpoint (the gate's `roll_auth::Capable`, from the row's
   `capable(Admin)`), runs as the superuser on a self-hosted rolld. On a read replica, write SQL from
   such a grant is refused: send it `read_only`.
+  - **A grant that may only read is told how to read** (decided 2026-12-05, gap review 8): SQL sent
+    without `read_only` from a grant that may `read` the endpoint but not `write` it is refused
+    with what would pass instead: the message names `roll db sql --read-only`, the
+    `postgres_query` tool and `"read_only": true`, the answer carries `"retry_with": {"read_only":
+    true}`, and it offers no widening to write (no `widen`, `request` or step-up). Nothing switches
+    SQL to read-only by itself: `roll db sql` sends `read_only` only with `--read-only`, so SQL
+    that was meant to write never quietly runs as a read. Reading stays Postgres's to enforce (the
+    read-only role), never the SQL's text. The catalogue row says how a request reads
+    (`Row::reads_with`); Postgres SQL is the only such row.
 
   **On roll's hosted fleet tenants never hold a project's superuser** (decided 2026-12-02): the
   superuser is a shell in the compute container (`COPY … TO PROGRAM`, `pg_read_server_files`), and
@@ -946,15 +955,21 @@ It can still use the project by name.
 
 ### Storage accounts
 
-Storage acts in the account a request names (`X-Roll-Account` or `?account=`), and bucket names
-repeat across accounts:
+Storage acts in the account a request names: `X-Roll-Account`, else `?account=`, else the default
+account. Bucket names are unique across accounts (`crates/s3-store/src/schema.rs`), but a rule
+still names the account it means, so a rule for the default account's bucket never reaches a
+bucket in another account:
 
 - A bucket in a named account is `<account>/<bucket>`, so a rule
   `{product: "storage", resources: [{id: "acme/logs"}]}` reaches `logs` in account `acme` only.
   A plain bucket name (`{id: "logs"}`) means the default account's bucket.
 - A named account's bucket list is filtered to the `<account>/<bucket>` ids a token has there.
 - Anything else in a named account (keys, roles, IAM) is about storage as a whole: only a rule for
-  every storage resource covers it.
+  every storage resource covers it. Its audit row names the account.
+- The gate and storage read the account with one function (`roll_auth::account_named`), so a
+  request is never decided in one account and run in another. It refuses with `400` (before any
+  rule is asked): an empty `X-Roll-Account` (or one that isn't text), more than one, an empty or
+  repeated `?account=`, and a header and a query that name different accounts.
 
 ### Search indices
 
@@ -1982,6 +1997,25 @@ type AuditEvent = {
     what the client says: an agent could send another connection's id. A row still names its
     token, and the audit page's link filters by both.
   - Rows from before it existed have none (the column is added empty, as `user` was).
+
+- **One row a tool call** (decided 2026-12-05, gap review 8): a token's MCP tool call is one row,
+  its tool's. The gate's row for the HTTP request that carried it (`POST /v1/mcp`) isn't written
+  for a request that is a single `tools/call`: the MCP server takes it (`roll_auth::EnvelopeRow`)
+  and the gate's row of each route the call reaches stands for it, naming the tool. A call that
+  reaches no route (a search of the tools, an unknown tool, a refusal on the connection, a missing
+  argument asked for) is written by the MCP server under the id the gate named, as the gate would
+  have written it (`allow`, 200, route `/v1/mcp`, `source: "mcp"`), with the tool and its
+  arguments redacted. Every other request to `/v1/mcp` (`initialize`, `tools/list`, a batch) keeps
+  its row. Nothing already written changes: rows from before stay in the log, the hash chain and
+  sinks as they are; the change is only which rows are written from then on.
+
+- **Finding rows by time and by name:** `?since=` and `?before=` (unix ms) bound a range; the audit
+  page has a day range (the viewer's own days: from the start of the first to the end of the
+  last) and takes a token by its name and a person by their handle, name or email, resolved to
+  their ids on the page from the lists the viewer may read (an id is taken as typed; a name that
+  matches none, or several, says so and shows nothing rather than every row). `roll mcp audit
+  --since`/`--before` take RFC 3339 or a date (UTC), and `access_audit_log` takes `since` and
+  `before`.
 
 - **A person's requests** (`source: "session"`): "who changed this?" has an answer for people as
   it has for tokens. Every request a signed-in person makes with a method other than GET, HEAD or
@@ -3207,7 +3241,7 @@ Under `/v1/access`. Bodies are JSON; errors are `{"error": string, "code"?: stri
 | `GET /v1/access/approvals/decided` | any grant (its own), a person (their tokens'), the operator (all) | `{events, next}`: approvals decided after `?after=` (each decision's `seq`, given in the deciding write, so none is missed), oldest first, `?limit=` (at most 500); `?latest=1` answers only the newest place (not with `after`). Each says its `id`, `state`, `product`, `action`, `resource`, `tool`, `summary`, `decided_by` and `reason`, never the request's arguments. MCP Events' `access.approval` reads it |
 | `POST /v1/access/approvals/{id}/approve` | operator | `{remember?: "1h" \| "8h" \| "1d" \| "7d" \| "30d" \| "always"}`: also allow the same action on the same resource ("Remembered approvals") |
 | `POST /v1/access/approvals/{id}/deny` | operator | `{reason?}` |
-| `GET /v1/access/audit` | access read | `?grant=&user=&connection=&product=&action=&decision=&source=&resource=&before=&since=&after=&limit=`; `since` is rows at or after a time (unix ms); `after` answers the chain from after that `seq` on, in its order, from where the log starts, up to 10,000 rows (`limit`), rows without a place left out; a `jsonl` export's rows carry `seq`, `hash` and a digest row's `digest` ("Tamper evidence"); `user` is who did it (a person's `usr_…`: their sessions' requests and their own tokens'); `connection` is one MCP connection's rows (`conn_…`, "Audit"); `resource` is who touched it: that resource or anything under it (`cl_1` finds `cl_1/logs-a`); `&format=jsonl` answers one event per line and `&format=csv` a row each (UTC times, every cell quoted; a formula character is defused with `'` at a cell's start and after a `;`, tab or `|` inside it, which some spreadsheets split on), as a download (the audit page and `roll mcp audit --format csv` or `jsonl`). Rows that name people (`usr_` ids: an account event's actor, a change's `by`, a resource) carry `actor_handle` and `resource_handle`, disabled and deleted people too, looked up for each answer; the CSV has them, then `user`, then `connection`, as its last columns |
+| `GET /v1/access/audit` | access read | `?grant=&user=&connection=&product=&action=&decision=&source=&resource=&before=&since=&after=&limit=`; `since` is rows at or after a time and `before` rows before one (unix ms; `before` also pages: the oldest row's `at`); `after` answers the chain from after that `seq` on, in its order, from where the log starts, up to 10,000 rows (`limit`), rows without a place left out; a `jsonl` export's rows carry `seq`, `hash` and a digest row's `digest` ("Tamper evidence"); `user` is who did it (a person's `usr_…`: their sessions' requests and their own tokens'); `connection` is one MCP connection's rows (`conn_…`, "Audit"); `resource` is who touched it: that resource or anything under it (`cl_1` finds `cl_1/logs-a`); `&format=jsonl` answers one event per line and `&format=csv` a row each (UTC times, every cell quoted; a formula character is defused with `'` at a cell's start and after a `;`, tab or `|` inside it, which some spreadsheets split on), as a download (the audit page and `roll mcp audit --format csv` or `jsonl`). Rows that name people (`usr_` ids: an account event's actor, a change's `by`, a resource) carry `actor_handle` and `resource_handle`, disabled and deleted people too, looked up for each answer; the CSV has them, then `user`, then `connection`, as its last columns |
 | `POST /v1/access/leaks/github` | public (GitHub's signature) | GitHub secret scanning reports: `[{token, type, url, source}]` → `[{token_hash, token_type, label}]`; live tokens are revoked |
 | `GET /v1/access/audit/digests` | access read (a person who isn't an admin: 404) | `?limit=` (default 100): `{chain, chained, head, jwks, digests}`, what `roll mcp audit verify` checks with ("Tamper evidence") |
 | `GET /v1/access/audit/sinks` | operator | where the log streams: `Sink[]` (`{id, kind, url, headers, status, error, last_partial_at, last_partial_rejected, cursor_at, delivered_at, created_at, created_by}`; `kind` `webhook` or `otlp`, `headers` an `otlp` sink's header names, `status` `new`, `ok`, `partial` or `error`) |

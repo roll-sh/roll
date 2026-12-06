@@ -587,7 +587,11 @@ requests and issues; the mirror loop) are `crates/code-control/src/hosts/` (`ing
   connected repo, and an agent thread's publish (`thread.publish`, whose grant names the repo's
   GitHub side), fall back to pushing a branch of their own to GitHub and opening a pull request
   with the user's own GitHub credentials on that machine (`GH_TOKEN`/`GITHUB_TOKEN`,
-  `gh auth token`, or git's credential helper; `agent_host::github`). The credentials go to
+  `gh auth token`, or git's credential helper; `agent_host::github`). On GitLab, Bitbucket, Gitea
+  and Azure DevOps the CLI does the same with the user's own login for the host (`GITLAB_TOKEN` or
+  `glab`, `tea`, or git's credential helper; `roll-cli/src/code/host_login.rs`), opening the merge
+  request through `code_forge`'s client; the queue and the replay are shared. An agent thread's
+  publish falls back on GitHub only. The credentials go to
   GitHub only, never to roll, a file or a log, and the default branch is never pushed. "Down"
   means a connection that can't be made or 502/503/504 after the CLI's retries (honouring
   `Retry-After`). The CLI records the intent in `~/.config/roll/code/queued.json` and replays it
@@ -620,11 +624,21 @@ too) and goes through the host's `code_forge::Forge`. What differs from GitHub:
   the only source for hosts without hooks and for plain remotes.
 - **Outbound** (`hosts/outbox.rs`) uses the same delivery queue as GitHub, with the target
   `hs_<repo id>`. A landed merge request is commented on and closed, a finished issue is closed,
-  and checks are posted as commit statuses (`roll/<check>`). The marks are the ones GitHub uses
-  (`pr-landed:`, `issue-closed:`).
-- **Trust**: a fork's merge request is untrusted, as on GitHub. Hosts often can't say what an
-  author may do (GitLab never does), so an author a draft marks `outside` is asked about
-  (`Forge::can_push`) before anything treats them as inside.
+  checks are posted as commit statuses (`roll/<check>`), a preview keeps one comment up to date
+  and posts its statuses, reviews and threads made in roll are posted (`hosts/reviews.rs`), and
+  answers to `@roll` commands are sent. The marks are the ones GitHub uses (`pr-landed:`,
+  `issue-closed:`, `pv-comment:`), plus `host-review:`, `host-comment:` and `host-resolved:`.
+- **Commands and reviews** work as on GitHub wherever the host can do it (hosts.md, "Working on
+  the host"): `@roll` in a merge request's conversation runs through the commands every host
+  shares (`hosts/commands.rs`, GitHub's too), and the host's verdicts and line comments become
+  roll's reviews and threads.
+- **Trust** (`hosts/trust.rs`): a fork's merge request is untrusted, as on GitHub. Hosts often
+  can't say what an author may do (GitLab never does), so an author a draft marks `outside` is
+  asked about (`Forge::can_push`, kept a minute) before a command runs or a verdict decides. Azure
+  DevOps can't answer, so nobody there counts as inside.
+- **roll's own account**: a connection keeps the account its token acts as (`Forge::whoami`).
+  What roll writes comes back under it and is ignored, and every comment roll writes is marked
+  first (`host-said:`), so it's recognised even before the host answers.
 
 ## HTTP API (`/v1/code`)
 

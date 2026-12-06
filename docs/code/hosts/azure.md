@@ -19,6 +19,11 @@ on its commits and pull requests, and the landed head is pushed back. The client
   runs their checks or previews until a writer approves the head.
 - **Comments.** roll comments on a pull request as a new thread holding one comment, and can
   edit that comment later. Comment events from Azure arrive with their thread.
+- **Reviews.** roll's reviews become active threads on the files' lines, a comment with their
+  text, and the credentials' vote (approved, or waiting for the author); roll marks its threads
+  fixed or active as they're resolved in roll, and replies in them come back into roll. Azure's
+  votes are read into roll, but never decide (below). A comment event doesn't carry its thread's
+  file and lines, so a thread someone starts on Azure stays in Azure.
 - **Opening and closing.** roll can open a pull request from a branch it pushed (an agent's
   fallback) and abandons one that roll landed or that was closed in roll.
 - **Checks.** Each of roll's checks is a status with genre `roll` (shown as `roll/<check>`): on
@@ -33,7 +38,8 @@ on its commits and pull requests, and the landed head is pushed back. The client
 - **Who can push is unknown.** Azure's permissions are access control lists on security
   namespaces, and Azure DevOps only evaluates them for the caller, not for someone else. So roll
   treats every pull request author and commenter on Azure as outside the repository: `@roll`
-  commands from Azure comments don't run on their own.
+  commands from Azure comments don't run, and votes made on Azure never count towards a change's
+  approvals. Review and command in roll for an Azure-connected repo.
 - **Issues aren't connected.** Azure Boards work items belong to a project, not a repository, and
   every project chooses its own work item types and states. Connecting them soundly needs a
   choice roll doesn't have yet: which work items belong to which repository (an area path or a

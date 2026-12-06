@@ -4,7 +4,7 @@
 //! (docs/secrets.md, "Quoting"), the one reader and writer every roll product uses.
 
 use crate::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 #[derive(Debug, PartialEq)]
 pub struct Entry {
@@ -20,20 +20,25 @@ pub struct Entry {
 /// value), or the first bad line (1-based) and why.
 pub fn parse(text: &str) -> Result<Vec<Entry>, String> {
     let mut out: Vec<Entry> = vec![];
+    let mut at: HashMap<String, usize> = HashMap::new();
     for read in roll_secrets_ref::parse_dotenv(text) {
         let e = read.map_err(|e| e.to_string())?;
         crate::names::value(&e.value).map_err(|why| format!("line {}: {why}", e.line))?;
         let entry = Entry { key: e.key, value: Value::new(e.value), comment: e.comment, sensitive: false };
-        match out.iter_mut().find(|e| e.key == entry.key) {
-            Some(e) => *e = entry,
-            None => out.push(entry),
+        match at.get(&entry.key) {
+            Some(&i) => out[i] = entry,
+            None => {
+                at.insert(entry.key.clone(), out.len());
+                out.push(entry);
+            }
         }
     }
     Ok(out)
 }
 
 /// Entries from JSON: an object of `KEY: value` (numbers and booleans as their text), or an array
-/// of `{key, value, comment?}` (Infisical's and Doppler's exports have one or the other shape).
+/// of `{key, value, comment?}` (Infisical's and Doppler's exports have one or the other shape). A
+/// key given twice is there once, at its last place, with its last value.
 pub fn from_json(j: &serde_json::Value) -> Result<Vec<Entry>, String> {
     use serde_json::Value as J;
     let text = |k: &str, v: &J| -> Result<String, String> {
@@ -49,7 +54,6 @@ pub fn from_json(j: &serde_json::Value) -> Result<Vec<Entry>, String> {
     let mut push = |key: &str, value: String, comment: String, sensitive: bool| -> Result<(), String> {
         crate::names::key(key).map_err(|e| e.to_string())?;
         crate::names::value(&value).map_err(|e| format!("{key}: {e}"))?;
-        out.retain(|e| e.key != key);
         out.push(Entry { key: key.to_string(), value: Value::new(value), comment, sensitive });
         Ok(())
     };
@@ -70,6 +74,14 @@ pub fn from_json(j: &serde_json::Value) -> Result<Vec<Entry>, String> {
         }
         _ => return Err("json is an object of KEY: value or an array of {key, value}".into()),
     }
+    // Each key at its last place: keep an entry only where its key isn't given again later.
+    let mut last: HashMap<&str, usize> = HashMap::with_capacity(out.len());
+    for (i, e) in out.iter().enumerate() {
+        last.insert(e.key.as_str(), i);
+    }
+    let keep: Vec<bool> = out.iter().enumerate().map(|(i, e)| last[e.key.as_str()] == i).collect();
+    let mut keep = keep.into_iter();
+    out.retain(|_| keep.next().unwrap_or(false));
     Ok(out)
 }
 
@@ -222,5 +234,31 @@ mod tests {
         assert_eq!(again.into_iter().map(|e| (e.key, e.value)).collect::<BTreeMap<_, _>>(), values);
         assert!(parse("1BAD=x").unwrap_err().starts_with("line 1"));
         assert!(parse("A=\"open").is_err());
+    }
+
+    /// A 2 MB body holds about 200k keys: reading one is linear (it was quadratic, minutes on an
+    /// async worker), and a key set twice keeps the same place and value as before.
+    #[test]
+    fn a_large_file_reads_in_linear_time() {
+        const N: usize = 200_000;
+        let mut text: String = (0..N).map(|i| format!("FAKE_KEY_{i:06}=fake-value-{i}\n")).collect();
+        text.push_str("FAKE_KEY_000000=fake-again\n");
+        let started = std::time::Instant::now();
+        let e = parse(&text).unwrap();
+        // Quadratic took minutes here; linear takes well under a second even unoptimised.
+        assert!(started.elapsed() < std::time::Duration::from_secs(20), "{:?}", started.elapsed());
+        assert_eq!(e.len(), N);
+        assert_eq!((e[0].key.as_str(), e[0].value.expose()), ("FAKE_KEY_000000", "fake-again"));
+        assert_eq!(e[N - 1].key, format!("FAKE_KEY_{:06}", N - 1));
+
+        let mut items: Vec<serde_json::Value> = (0..N).map(|i| serde_json::json!({ "key": format!("FAKE_KEY_{i:06}"), "value": "fake" })).collect();
+        items.push(serde_json::json!({ "key": "FAKE_KEY_000000", "value": "fake-again" }));
+        let started = std::time::Instant::now();
+        let e = from_json(&serde_json::Value::Array(items)).unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(20), "{:?}", started.elapsed());
+        // JSON's twice-given key moves to its last place.
+        assert_eq!(e.len(), N);
+        assert_eq!(e[0].key, "FAKE_KEY_000001");
+        assert_eq!((e[N - 1].key.as_str(), e[N - 1].value.expose()), ("FAKE_KEY_000000", "fake-again"));
     }
 }

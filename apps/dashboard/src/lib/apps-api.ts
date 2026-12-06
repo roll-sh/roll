@@ -5,7 +5,7 @@
 
 import { operatorHeaders, withSession } from "./code-token";
 import { readDotenv } from "./dotenv";
-import { deployStatus, enc, env, PRODUCTION, qs, servicesApi, svc } from "./apps-services";
+import { deployStatus, enc, env, PRODUCTION, qs, servicesApi, sshInfo, svc } from "./apps-services";
 import { ApiError, apiHeaders, call, onApiStatus, ROLL_API } from "./roll-api";
 
 export { deployStatus, hostOf, instanceStateLabel, instanceTone, mainEnvironment, PRODUCTION, servicesApi, sourceLabel } from "./apps-services";
@@ -343,6 +343,14 @@ export interface Scheduled {
 export type InstanceState = "none" | "stopped" | "suspended" | "waking" | "running" | "crashed" | "deploying";
 
 export type DeployStatus = "queued" | "building" | "deploying" | "active" | "inactive" | "failed" | "canceled" | "superseded" | "removed" | "ready";
+
+/** A link credential a deployment of the environment still runs with, revoked at `at` (unix ms) whatever runs. `deployment` null: an instance or template read it. */
+export interface CredentialEnding {
+  kind: LinkKind;
+  ref: string;
+  deployment: string | null;
+  at: number;
+}
 
 export interface EnvironmentSummary {
   name: string;
@@ -763,18 +771,7 @@ export function formatHeaders(rules: HeaderRule[]): string {
   return rules.flatMap((r) => Object.entries(r.set).map(([k, v]) => `${r.replace ? "!" : ""}${r.path ? `${r.path} ` : ""}${k}: ${v}`)).join("\n");
 }
 
-/** An allow list as typed, one network per line with an optional description after it. */
-export function parseAllowList(text: string): IpRule[] {
-  return text
-    .split("\n")
-    .map((l) => l.trim())
-    .filter(Boolean)
-    .map((l) => {
-      const [cidr, ...rest] = l.split(/\s+/);
-      const description = rest.join(" ").replace(/^#\s*/, "");
-      return description ? { cidr, description } : { cidr };
-    });
-}
+export { parseAllowList } from "./allow-list";
 
 /** How an environment differs from another (`GET …/diff?from=`): never a value. */
 export interface EnvironmentDiff {
@@ -1000,6 +997,9 @@ export interface Environment extends EnvironmentSummary {
   callers?: string[];
   /** A preview's: CI's issuers whose OIDC tokens open it (`x-roll-preview-oidc`; roll previews sets them). */
   bypass_issuers?: BypassIssuer[];
+  /** What to act on: its own environment's `roll://` references kept before roll apps bound them
+   *  to who chose them, `VAR (roll://…): re-save this reference to keep it working…`. */
+  notices?: string[];
   /** Visitors may type its password (`access.password`, never returned). */
   password?: boolean;
   /** What its code may reach: roll and the listed hosts (`roll`), or anything (`open`). */
@@ -1024,6 +1024,8 @@ export interface Environment extends EnvironmentSummary {
   base_updated?: string[];
   /** Paused: nothing runs, wakes, deploys or is scheduled. Absent: not paused. */
   paused?: boolean;
+  /** Link credentials its running deployments still hold that are revoked within a day whatever runs: one roll secrets rotated, whose 7-day grace is ending (docs/apps/links-in-secrets.md). A redeploy picks up the new one. Absent: none. */
+  credentials_ending?: CredentialEnding[];
   /** Deploys are held after this rollback: pushes, hooks and tag moves aren't put live until a person deploys or resumes them. */
   held_after?: string;
   /** A person holds its deploys: pushes, hooks and tag moves build to `ready` for them to put live. */
@@ -1422,6 +1424,8 @@ export interface VariablesMove {
   moved?: string[];
   /** Links' keys written as roll secrets' own links in the folder (docs/apps/links-in-secrets.md). */
   links?: string[];
+  /** Why roll secrets refused the links' keys: they stay roll apps', and the variables moved without them. */
+  links_refused?: string;
   kept?: { name: string; why: string }[];
   seq?: number;
   request?: string;
@@ -2176,7 +2180,7 @@ export const appsApi = {
   plan: (req: PlanRequest) => call<Plan>("POST", "/v1/apps/plan", req),
   quote: (run: Partial<Run>) => call<Quote>("POST", "/v1/apps/quote", { run }),
   /** The SSH listener's address and host key. */
-  sshInfo: () => call<SshInfo>("GET", "/v1/apps/ssh"),
+  sshInfo,
   /** The folders of a repo's or a Git URL's tree that build on their own (a monorepo's apps). */
   roots: (req: { repo: string } | { git: string; branch?: string; git_login?: { username: string; password: string } }) => call<{ roots: RootCandidate[] }>("POST", "/v1/apps/plan", { ...req, roots: true }),
   /** The project as roll.toml: `databases` names what its services link (`{"postgres:<id>": "db"}`). */

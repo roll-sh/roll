@@ -539,19 +539,24 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The next sweep and axe pass** once more threads land (`review-1203/sweep.mjs` and `a11y.mjs`,
-   both now over a search cluster's tabs; `axe-console.mjs` for the console's suggestions open),
-   then by hand what they changed.
-2. **A tasks tenant other than `default` opens the default's page**: its canvas card and ⌘K row
-   link to `/app/tasks`, which reads `/v1/tasks` (the `default` tenant). It can't have a page
-   of its own: `/t/{tenant}/v1/tasks` takes the tenant's own API key (rolld's auth rules), never a
-   person's session. Its inspector could say so, with its API and how to reach it, instead of
-   linking to another tenant's data. Rare: tenants are a platform's, few deployments have them.
-3. Left as they are, with the reasons: `agents-api` on every page (21 KiB, mostly the stream
-   decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
-   `queues-api` (4; its call layer would move with its two calls), `provider-logos` on Home (12;
-   the three marks shown are 5 of it, and the file is generated), `hosts.ts` on Home (4.6, for
-   `hostName`; with the hosts thread once #1905 lands). Measure with `tools/srctop.cjs` over the
+1. **Previews' flows and sessions (#2005, #1963), driven**: #2005 changed `previews-api.ts` and
+   `preview-recording.ts` (recorded sessions replayed as regression tests); #1963's kept sessions
+   were read and clean in the sweep, never driven, because the local rolld predates the routes.
+   Free disk is back over 70 GB: build a rolld from main (`build-rolld-paced.sh`), record a
+   session, keep it as a flow, replay it, note a moment from it; then the sweep over the pages it
+   touched.
+2. **Access's signed-in admin and first run (#2012), driven as a person**: the sweep saw it only as
+   the operator. Sign in from an admin invite through the mail outbox (`review-1205/sshproof.mjs`'s
+   first half) and walk the first run.
+3. **Tasks' and Storage's first loads**: 770 KiB and 787, the heaviest of the pages not looked at
+   yet (the agents page aside). Break each down by source beyond Home's closure.
+4. Left as they are, with the reasons: the agents page, 2,185 KiB (713 gzipped), the heaviest by
+   far: Base UI 194 KiB and the motion library 126 beyond Home, which its design calls for
+   (docs/code/agents-design.md; the agents thread's); `agents-api` on every page (21 KiB, mostly the
+   stream decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
+   `queues-api` (4; its call layer would move with its two calls), `provider-logos` on Home (12; the
+   three marks shown are 5 of it, and the file is generated), `hosts.ts` on Home (4.6, for
+   `hostName`; the hosts thread's file). Measure with `tools/srctop.cjs` over the
    chunks the manifest says a route loads (`review-1204/closure.mjs`; a route's key is
    `src/routes/…?tsr-split=component`, so `routes/app/index\.tsx` is Home).
 
@@ -692,6 +697,10 @@ own `scripts/preview-cost.sh` kept running, people signed in through a mail outb
   button. The editor names the open list and its pick (`aria-activedescendant`), the list is
   "Suggestions", and the option takes the click itself. #1937's rotator form reads right; its
   "Test each new value" says why only on hover, and the list shows "tests each value".
+- roll secrets' client was on Home for four calls (findings across projects, recently deleted
+  projects, recovering one). Its call layer is `secrets-call.ts`, Home's calls `secrets-home.ts`,
+  and `secrets-api` is in `SHELL_PARTS_ONLY`: Home's closure went from 870 KiB (304 gzipped) to
+  856 (300), measured by source. Home's "Secrets to fix" and recovery read the same answers.
 - #1933's SSH key proof, driven as a person (`review-1205/sshproof.mjs`: an invite from the mail
   outbox, the code signed in, a throwaway ed25519 key, the shown `ssh-keygen -Y sign` line run for
   real, its signature pasted): the key is added and proved. The prompt said "this key" even after
@@ -705,6 +714,108 @@ own `scripts/preview-cost.sh` kept running, people signed in through a mail outb
   it for one constant previews-api took from it; that constant lives in previews-api now:
   1,015 KiB (355 gzipped) became 1,004 (351). A tasks tenant's own page, Next's first item, turned
   out not to be possible (above).
+- A tasks tenant other than `default` linked to the tasks page, which is the default's: its card's
+  Open, its Home row and its ⌘K row showed another tenant's data. A resource may have no page now
+  (`href` optional): such a tenant has none, and its inspector says the tasks page is the
+  default's and makes the tenant an API key (`POST /_roll/tenants/{id}/keys`), shown once, wrapped
+  whole. Driven on a second tenant: the key copies, and the tenant's own API answers 200 with it.
+- axe with ⌘K open (`review-1203/axe-open.mjs`; the page scans never open it): the picked row's
+  hint ("Stream · shop") failed contrast in both schemes, on desktop and phone, since ⌘K first had
+  hints; in light mode on a phone the Recent label and a suggestion pill over the page did too.
+  Hints and the label are `text-muted`, the pills sit on the panel like the list. Clean in all
+  eight runs after.
+- The sweep at 21:05 (after secrets' #1969 and apps' #1958): every page clean at both widths. Their
+  dashboard parts read right by hand (a sync's sensitive keys as a Health finding; a deployment
+  whose link credential is ending, with Redeploy). Home's "Secrets to fix" printed findings by
+  their ids ("exposed: also in development", and now `sync_holds_sensitive`); it says what Health
+  calls them ("Exposed", then the detail), from `lib/secrets-issues.ts`, a `Record` over every
+  issue, so a new one without a name doesn't compile. The hooks-order check timed out at load 50
+  parsing 400 files; it parses only files a top-level function could fail in (none today).
+- Home's first load after #1977 was 856 KiB (300 gzipped), and `@base-ui/react` the largest part
+  of what it loaded beyond the entry (79 KiB minified, the floating layer under it 13 more). Two
+  modules brought it: the shell's dialog (⌘K, a confirmation, signing in again, the keys list:
+  always mounted, closed) and Home's Connect an agent popover. The shell's dialogs load on their
+  first opening or once the page is idle (`components/lazy-dialogs.tsx`, `useKept` its own
+  `agents/ui/kept.ts`); Connect an agent is the same button until its popup's code is there
+  (`connect-agent-popover.tsx`), a press opens it as it arrives and keyboard focus moves onto it.
+  Home: 856 KiB (300 gzipped) became 734 (255); Storage 864 (299) became 790 (274), and every page
+  without dialogs of its own the same. `conventions.test.ts` fails a Base UI import the shell or
+  Home reaches, proved on the old ⌘K wiring. Driven on a production build (vite's dev server at
+  load 50 was too slow to time): ⌘K at once, `?`, Escape, Connect an agent pressed while its code
+  was held back 1.5 s (it opens as it arrives), by keyboard (focus kept; Enter opens).
+- The entry every page loads, by source (431 KiB after this): React DOM 202 KiB, TanStack Router
+  75, seroval (the server's data for hydration) 23, React 8; roll's own about 40, of which the
+  brand package was 16: the Horizon mark took `resolveColor` from the globe's engine, and
+  `@roll/brand` declared no `sideEffects`, so the dot field and the globe came with the barrel.
+  `resolveColor` is `packages/brand/src/color.ts` and the package is side-effect free: brand on
+  every page 16 KiB became 6.8, the entry 440 KiB (142 gzipped) became 431 (139), Home 734 (256)
+  became 729 (254). The marks, the globe on sign-in and the not-found page render as before.
+- The sweep and axe at 01:06 on 2026-12-06 (after code hosting's parity #1905, code CI #1971,
+  previews' sessions #1963, secrets' Kubernetes dialog #1964): every page clean at both widths and
+  in both schemes, ⌘K open too. Previews' new session list reads right (a row per kept visit, why
+  in words, the replay and "Note this moment" under it) and keeps the replay player off the canvas
+  (its import is a type). Four "failed to fetch" errors were vite's dev server still warming up as
+  the sweep began (clean on a rerun, and the same at 15:15 before any of this).
+- The project canvas's Base UI (113 KiB of its 1,004): two modules brought it, the deploy review
+  (always mounted, closed) and a card's More menu (only shown once a card is picked). The review is
+  a `ShellDialog`; the menu is `resource-menu.tsx`, loaded with the canvas's other on-demand parts,
+  the same button inert until then. The canvas: 102 chunks, 1,004 KiB (353 gzipped) became 95, 846
+  (296). `conventions.test.ts` checks the canvas's first load for Base UI too (one import walk now
+  serves both checks), proved on the old menu import. Driven on a production build: a card's More
+  opens its menu (Remove from project), its chunk loaded on demand.
+- Search's cluster page (1,077 KiB, 363 gzipped, the third heaviest): its Indices and Settings
+  tabs' panels (data streams, templates, new index, migrate, import, the index browser, browser
+  search, API keys, remotes, the audit log) loaded with the page, though eleven other tabs already
+  loaded with their own code. They load with that code now (`onDemand`, warmed once the cluster is
+  read); the ones a click opens (new index, migrate, import, an index's browser) have their own
+  skeleton, so the tab never falls back to its loading state. `parseAllowList` brought apps' whole
+  client (20 KiB) for one function; it's `lib/allow-list.ts` now. The page: 1,077 KiB (363) became
+  921 (319). Driven on a production build: Indices, New index, an index's browser and Settings'
+  panels all show; no errors.
+- An app's service page (1,020 KiB, 350 gzipped, the fourth heaviest) loaded New service, its
+  import panel, the Inspector and code's, storage's and search's clients: the deployments tab took
+  `PlanDetails` (a build plan's rows) from `new-service.tsx`. The plan is
+  `components/apps/plan-details.tsx`, its rows and labels `workspace/sheet-rows.tsx` (the Inspector
+  re-exports them). The page: 1,020 KiB (350) became 889 (301). Driven on a production build: every
+  tab renders, and New service's plan step still shows.
+- Every page measured again after #2008 (agents 2,186 KiB; secrets 1,090; search's cluster 921;
+  apps' service 889; access 875; previews 858; the canvas 847; account 809). A project's Previews
+  tab loaded a preview's sheet (89 KiB, with the replay player and apps' client) and the preview
+  rules dialog (46 KiB, with secrets' client) before either was opened. The sheet loads once the
+  list is up and the browser idle, or when a preview is opened (a skeleton in the Inspector until
+  then); the rules dialog is a `whenOpened`. Previews: 81 chunks, 858 KiB (284 gzipped) became 57,
+  578 (198), and Base UI left its first load. Driven on a production build: Rules opens "Preview
+  rules" and closes on Escape, both chunks loaded on demand.
+- Access (875 KiB, 291 gzipped) loaded what only a click shows: an MCP server's registration and
+  review (`mcp-upstream-admin.tsx`, 41 KiB), a grant's and a new machine client's rules builder,
+  and the operator's enterprise panel (with accounts' client). They load once the page is idle or
+  when first shown (`onDemand`, each with its own fallback). Access: 875 KiB (291) became 791
+  (269). Driven on a production build: Enterprise sign-in shows, Add opens a server's
+  registration, the three chunks loaded on demand.
+- Account (809 KiB, 276 gzipped) loaded access', apps' and previews' whole clients for SSH's address,
+  a person's note mail and an admin's enterprise sign-in. `sshInfo` is apps' shell part now
+  (`apps-services.ts`), the mail calls `previews-mail.ts` (each client holds the same functions),
+  and the enterprise section loads when an admin's page shows it. Account: 809 KiB (276) became 735
+  (251). Driven signed in (a mail outbox): SSH keys and Preview notes mail show; no errors.
+- Every page's first load, measured together after #2000 (`vite build --manifest`, each route's
+  own key, KiB minified / gzipped): agents 2,185 / 713; secrets 1,186 / 411; search's cluster
+  1,077 / 363; apps' service 1,020 / 350; access 874 / 291; previews 857 / 283; the canvas 846 / 296;
+  account 807 / 276; Storage 786 / 273; tasks 769 / 260; code 731 / 257; Home 730 / 255; search
+  723 / 252; NoSQL 706 / 247; queues 707 / 246; databases 699 / 241; streams 698 / 241; Redis
+  695 / 242; logs 534 / 181; a public repo 499 / 170. Next is ranked from it.
+- Secrets' view loaded its nine dialogs and the history drawer with it (link, reach, history,
+  import, share, ESO, decoy, hosts, request), each mounted closed and opened by a click. They load
+  on first open or once the page is idle now (`whenOpened` in `components/lazy-dialogs.tsx`: only
+  `env-view.tsx`'s imports changed, the dialogs themselves didn't; the secrets thread agreed). The
+  page: 144 chunks, 1,186 KiB (411 gzipped) became 135, 1,089 (381); Base UI's core stays for the
+  menus, selects and switches it shows at once. Driven on a production build before the warm-up:
+  Paste .env, Link a resource, Request a value open and close on Escape, History opens. Escape
+  doesn't close the History drawer, on main as before (its Close does); sent to the secrets thread.
+- The sweep and axe at 04:30 on 2026-12-06 (after access's signed-in admin #2012 and refusals
+  #2003, apps' review-17 fixes #2010, code CI's decisions #1858): every page clean at 390 and
+  1440 px but access's audit log, which hid on a phone what each call did (100 rows clipped, 100
+  cut): a row wraps there now, the action on a line of its own, whole. axe in both schemes: the
+  audit log's Decision and "Which calls" selects had no name (critical); they're labelled (#2019).
 
 Looked at and fixed on 2026-12-02:
 - Other threads' new pages this week (MCP gateway's project servers and prompts, access's "who

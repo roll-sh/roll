@@ -216,7 +216,17 @@ The 403 is:
 ```
 
 A route that takes a product's own credential (storage console sessions, tasks and stream API
-keys) still passes with that credential in `Authorization`.
+keys) still passes with that credential in `Authorization`. An admin's session passes there too,
+as the operator: a product that rebuilds a request (roll tasks, for its cell's leader) keeps the
+gate's `Operator`, as it keeps a grant's (`rolld/tests/auth.rs` asks every such route with an
+admin's session).
+
+The dashboard treats a 401 as signed out only when the session, asked again, says nobody is
+signed in: a signed-in person refused by one route stays where they are (a background call, the
+tasks tenants for one, answers "none for you" quietly). It acts as one caller at a time: a
+person's own sign-in (on `/signin`, or before it leaves for GitHub, Google or SSO) forgets an
+operator token the browser kept, and a sign-in with the admin token goes on to `return_to`, a path
+on the dashboard's own origin (anything a browser would read as another host goes to `/app`).
 
 Every user gets a roll code owner of kind `user` named after their handle, created when the
 account is (or on the next sign-in if roll code was off on that node). The handle is the invite's
@@ -266,9 +276,11 @@ parallel (to any node) can't get past a limit.
 
 ### Invite
 
-1. The operator or an admin adds a person by their email ("Add tester" on `/app/testers`,
+1. The operator or an admin adds a person by their email ("Add person" on `/app/people`,
+   which opens to the operator's token as to an admin's session; `roll accounts invite <email>`;
    `POST /v1/accounts/invites`). roll mails a link `<web>/signin?invite=<token>` and returns the
-   token once.
+   token once. The CLI prints where to sign in, never the token: `--link` prints the link (it holds
+   the token), for a roll with no mail, to hand on privately.
 2. The person signs in with that address, with or without the link: the account is created when
    a sign-in proves the invite's email (a mail arrived there, or GitHub's primary verified email
    or Google's verified email is it). Proving the address is all an invite asks, so the newest
@@ -304,7 +316,7 @@ The code that confirms it's you (sudo mode) is a mail with a code alone: nothing
 ### Who can sign in
 
 While roll is tested inside one company, only its addresses have accounts that work
-(`src/domains.rs`; "Who can sign in" on `/app/testers`; `PUT /v1/accounts/domain-policy
+(`src/domains.rs`; "Who can sign in" on `/app/people`; `PUT /v1/accounts/domain-policy
 {domains, open}`, sudo mode).
 
 - **`domains`**: the only email domains that sign in (`["roll.sh"]`; none listed: any address).
@@ -679,8 +691,12 @@ instance). Only public keys come to roll.
     nonce, the signature or the key.
   - Proving a key already on the person's account marks it verified (201 with it). Proving one
     another account holds unverified moves it to the prover: the other account couldn't prove it.
+    That account's person is told: an `ssh_key.removed` row in their security log (by `roll`)
+    and a mail, both with the key's name and fingerprint only (never the key, never who proved
+    it).
 - Keys added before the proof existed stay, with `verified: false`, and the listener still
-  accepts them, deprecated: from **2027-03-01** it will sign in with verified keys only. The
+  accepts them, deprecated: from **2027-03-01** it signs in with verified keys only
+  (`ssh_keys::UNVERIFIED_UNTIL_MS`, checked on every connection). The
   account page marks them and proves one with "Prove" (a challenge for that key, then its
   signature).
 - Ed25519, ECDSA (P-256/384/521) and RSA of 2048 bits or more; not DSA, not certificates, and
@@ -1124,7 +1140,7 @@ account has yet, is the operator's log only.
 | `ROLL_SECRET_KEY` | seals TOTP seeds and SSO client secrets; TOTP and SSO are off without it |
 | `ROLL_ACCOUNTS_SSO_ALLOW_PRIVATE` | `1`: SSO providers on private addresses and plain http (local development and tests only) |
 | `ROLL_ACCOUNTS_DOH` | the DNS-over-HTTPS endpoint (`application/dns-json`) SSO domains' TXT records are read from (default Cloudflare's) |
-| `ROLL_CODE_PUBLIC_URL`, `ROLL_WEB_URL` | the API's and the dashboard's public URLs (the edge sets `https://api.<domain>` and `https://<domain>`) |
+| `ROLL_CODE_PUBLIC_URL`, `ROLL_WEB_URL` | the API's and the dashboard's public URLs (the edge sets `https://api.<domain>` and `https://<domain>`). `ROLL_WEB_URL` unset with `ROLL_DASHBOARD_ORIGIN` set is that list's first origin (never a request's Host), and rolld logs the one in effect at start: invites, sign-in mails, passkeys and OAuth's metadata name it |
 | `ROLL_DASHBOARD_ORIGIN` | the origins CORS and the CSRF check accept |
 
 A provider is on when both its id and secret are set.

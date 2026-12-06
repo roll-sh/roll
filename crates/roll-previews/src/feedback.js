@@ -29,6 +29,13 @@
   // Nothing of the page's is wrapped (console, fetch): its devtools stay its own.
   const errors = [], failed = new Map();
   const cut = (s, n) => String(s).replace(/\s+/g, " ").trim().slice(0, n);
+  // Sessions kept for the team (docs/previews.md, "Sessions kept without a note"): where the
+  // project keeps them and this visitor is a signed-in member (roll's proxy decides; the days
+  // they're kept, or 0), something going wrong here (an uncaught error, a request to this
+  // origin answered 400 or more, a rage click) sends the recorder's last minute to roll a few
+  // seconds later; elsewhere (roll apps' hosts) the name is unset.
+  const SESSIONS = (typeof __ROLL_SESSIONS__ !== "undefined" && __ROLL_SESSIONS__) || 0;
+  let went = () => {};
   // What the reviewer did before the note (Jam's user actions): the last 20 clicks (by a
   // selector), inputs (how many characters, never what), choices, form submits, Enter and Escape,
   // and page changes, each with how long before the note. Nothing of roll's own toolbar, nor the
@@ -41,7 +48,16 @@
   };
   const mine = (e) => e.composedPath().includes(host) || picking;
   const sel = (t) => (t instanceof Element ? selector(t) : "");
-  addEventListener("click", (e) => { if (!mine(e) && e.target instanceof Element) step(`click ${sel(e.target)}`); }, true);
+  // A rage click (PostHog's rule): 3 clicks within a second inside 30 px of the first.
+  let clicks = [];
+  addEventListener("click", (e) => {
+    if (mine(e)) return;
+    if (e.target instanceof Element) step(`click ${sel(e.target)}`);
+    const t = Date.now();
+    clicks = clicks.filter((c) => t - c[0] <= 1000 && Math.hypot(e.clientX - c[1], e.clientY - c[2]) <= 30);
+    clicks.push([t, e.clientX, e.clientY]);
+    if (clicks.length >= 3) { clicks = []; went("rage"); }
+  }, true);
   addEventListener("change", (e) => {
     const t = e.target;
     if (mine(e) || !(t instanceof Element)) return;
@@ -58,15 +74,20 @@
     }
   }, 500);
   const keep = (s) => { if (s && !errors.includes(s)) { errors.push(s); if (errors.length > 5) errors.shift(); } };
-  addEventListener("error", (e) => { if (e.message) keep(cut(e.message, 200)); });
-  addEventListener("unhandledrejection", (e) => keep(cut(`Unhandled rejection: ${e.reason instanceof Error ? e.reason.message : e.reason}`, 200)));
+  addEventListener("error", (e) => { if (e.message) { keep(cut(e.message, 200)); went("error"); } });
+  addEventListener("unhandledrejection", (e) => { keep(cut(`Unhandled rejection: ${e.reason instanceof Error ? e.reason.message : e.reason}`, 200)); went("error"); });
   const pathOf = (u) => { try { const x = new URL(u, location.href); return x.origin === location.origin ? x.pathname : x.host + x.pathname; } catch { return ""; } };
   try {
     new PerformanceObserver((l) => {
       for (const r of l.getEntries()) {
         const p = pathOf(r.name);
         // roll's own (this button's) aren't the page's.
-        if (r.responseStatus >= 400 && !p.startsWith("/__roll/")) { failed.delete(p); failed.set(p, `${cut(p, 160)} ${r.responseStatus}`); }
+        if (r.responseStatus >= 400 && !p.startsWith("/__roll/")) {
+          failed.delete(p);
+          failed.set(p, `${cut(p, 160)} ${r.responseStatus}`);
+          // Only this origin's own (another host's path starts with its name).
+          if (p.startsWith("/")) went("request");
+        }
       }
     }).observe({ type: "resource", buffered: true });
   } catch {}
@@ -81,6 +102,32 @@
   // only); elsewhere the name is null, and nothing is recorded.
   let recorder = null;
   try { recorder = __ROLL_RECORDER__(host); } catch { recorder = null; }
+  // A kept session: 5 s after the first thing that went wrong (what it did next is in it), at
+  // most 3 a page load, each a minute after the last one's moment; with nothing wrong, 1 page
+  // load in 10 sends one sample after a minute. Sent to this preview's host, which keeps it for
+  // the team (`/__roll/session`, this visit's cookie); nothing is read back.
+  if (SESSIONS && recorder) {
+    const SETTLE = 5000, APART = 60000, MOST = 3, SAMPLE = 0.1, SAMPLE_AFTER = 60000;
+    const why = new Set();
+    let sent = 0, last = -Infinity, timer = 0;
+    const send = () => {
+      timer = 0;
+      const reasons = [...why].join(",");
+      why.clear();
+      const body = recorder.take(location.pathname);
+      if (!body) return;
+      sent++;
+      last = Date.now();
+      fetch(`/__roll/session?why=${reasons}`, { method: "POST", body, credentials: "same-origin", headers: { "content-type": "application/json" } }).catch(() => {});
+    };
+    went = (w) => {
+      if (timer) return void why.add(w);
+      if (sent >= MOST || Date.now() - last < APART) return;
+      why.add(w);
+      timer = setTimeout(send, SETTLE);
+    };
+    if (Math.random() < SAMPLE) setTimeout(() => { if (!sent && !timer) send(); }, SAMPLE_AFTER);
+  }
   root.innerHTML = `<style>
 :host{all:initial}
 [hidden]{display:none!important}
@@ -90,6 +137,9 @@
 .btn:hover{border-color:rgba(255,255,255,.28)}
 .btn:focus-visible,textarea:focus-visible,button:focus-visible{outline:2px solid #4c8dff;outline-offset:2px}
 .dot{width:6px;height:6px;border-radius:50%;background:#4c8dff}
+.kept{display:flex;align-items:center;gap:6px;height:30px;padding:0 10px;border-radius:999px;border:1px solid rgba(255,255,255,.14);
+ background:#0a0a0a;color:#8f8f8f;font-size:11.5px;box-shadow:0 8px 24px rgba(0,0,0,.35);cursor:default}
+.kept:focus-visible{outline:2px solid #4c8dff;outline-offset:2px}
 .card{width:300px;padding:12px;border-radius:12px;border:1px solid rgba(255,255,255,.14);background:#0a0a0a;color:#ededed;
  box-shadow:0 12px 32px rgba(0,0,0,.45);display:grid;gap:8px}
 .muted{color:#8f8f8f;font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -137,7 +187,7 @@ textarea{min-height:72px;resize:vertical}
 <div class="list" hidden role="list" aria-label="Feedback on this page"></div>
 <form class="list flags" hidden aria-label="Flags for your view"></form>
 <div class="list review" hidden role="list" aria-label="This page against main's"></div>
-<div class="bar"><button class="count reviewbtn" type="button" hidden aria-label="This page against main's" aria-expanded="false">Review</button><button class="count mainbtn" type="button" hidden aria-label="This page on main's preview">Main</button><button class="count flagbtn" type="button" hidden aria-label="Flags for your view">Flags</button><button class="count" type="button" hidden aria-label="Feedback on this page"></button><button class="btn" type="button" aria-label="Leave feedback on this page"><span class="dot"></span>Feedback</button></div>
+<div class="bar"><span class="kept" hidden tabindex="0" role="note"><span class="dot"></span>Session kept for your team</span><button class="count reviewbtn" type="button" hidden aria-label="This page against main's" aria-expanded="false">Review</button><button class="count mainbtn" type="button" hidden aria-label="This page on main's preview">Main</button><button class="count flagbtn" type="button" hidden aria-label="Flags for your view">Flags</button><button class="count" type="button" hidden aria-label="Feedback on this page"></button><button class="btn" type="button" aria-label="Leave feedback on this page"><span class="dot"></span>Feedback</button></div>
 <form class="card" hidden>
   <div class="muted">On <code class="where"></code></div>
   <input class="name" placeholder="Your name" aria-label="Your name" maxlength="40" hidden>
@@ -152,6 +202,16 @@ textarea{min-height:72px;resize:vertical}
   const btn = $(".btn"), form = $("form.card"), box = $(".box"), note = $("textarea"), where = $(".where"), count = $(".count:not(.flagbtn):not(.mainbtn):not(.reviewbtn)"), list = $("div.list");
   let picking = false, picked = null;
   const name = $("input.name"), said = $(".said");
+  // Said while a session can be kept (the recorder is running and the project keeps them).
+  const kept = $(".kept");
+  if (SESSIONS && recorder) {
+    const what = `If something goes wrong on this page (an error, a failed request, repeated clicks), roll keeps a replay of your last minute here for the project's members, for ${SESSIONS} ${SESSIONS === 1 ? "day" : "days"}. Nothing you type is in it.`;
+    kept.title = what;
+    kept.setAttribute("aria-label", what);
+    const show = () => { kept.hidden = !(recorder.seconds() > 0); };
+    show();
+    setInterval(show, 2000);
+  }
   // The reviewer's own picture of this tab (Jam's, Marker.io's), only when they click: the
   // browser asks them, one frame is kept and the capture stops at once; refused, the note still
   // goes. Sent to this preview's host straight away, which keeps it for the note (its token).

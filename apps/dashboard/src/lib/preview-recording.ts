@@ -58,7 +58,12 @@ export type RecordedEvent =
   | { k: "snap"; t: number; w: number; h: number; x: number; y: number; nodes: RecordedNode[] }
   | { k: "mut"; t: number; rm?: number[]; add?: RecordedNode[]; attr?: [number, string, string | null][]; text?: [number, string][] }
   | { k: "scroll"; t: number; id: number; x: number; y: number }
-  | { k: "move" | "click"; t: number; x: number; y: number }
+  | { k: "move"; t: number; x: number; y: number }
+  /** `sel`: the element's stable selector, when the recorder named it (what a flow replays). */
+  | { k: "click"; t: number; x: number; y: number; sel?: string }
+  /** Typing into the field `sel` names (never what; `pw`: a password field), and a key on it: a flow's, nothing the player shows. */
+  | { k: "input"; t: number; sel: string; pw?: 1 }
+  | { k: "key"; t: number; sel: string; key: string }
   | { k: "size"; t: number; w: number; h: number }
   | { k: "canvas"; t: number; id: number; d: string };
 
@@ -84,6 +89,17 @@ const CANVAS_MAX = 64 << 10;
 
 /** A picture roll served, by its URL in the recording: a `data:` image of a type this plays. */
 export type Pictures = ReadonlyMap<string, string>;
+
+/** A recording as the player gets it: a note's (`GET …/notes/{note}/recording`) or a kept
+ * session's (`GET …/sessions/{session}`). */
+export interface ReplayData {
+  /** Where the page was served from (roll's word, never the recording's): the one origin the
+   * player loads anything from. */
+  origin: string;
+  /** A fork's preview's, or a guest's: words from outside the team. */
+  outside?: boolean;
+  recording: Recording;
+}
 
 /** `GET …/notes/{note}/recording`. */
 export interface NoteRecording {

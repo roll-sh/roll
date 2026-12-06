@@ -820,6 +820,10 @@ impl Engine {
         self.tend_routes();
         if timer {
             self.note_refused_egress().await;
+            // Sessions kept without a note, past their project's days (a read never shows them).
+            if let Err(e) = self.store.expire_sessions() {
+                warn!(error = %e, "previews: deleting sessions past their days");
+            }
         }
         // Services those converges deployed at a new head, woken so their first visit is warm (a
         // few at a time, off the pass).
@@ -884,7 +888,7 @@ impl Engine {
         let Ok(_one) = gate.clone().acquire_owned().await else { return };
         let Ok(r) = self.store.row(id) else { return };
         let Ok(s) = self.store.settings(&r.project_id) else { return };
-        if r.state != State::Ready || !s.github.screenshot || (self.store.screenshot_head(&r.id).ok().flatten().as_deref() == Some(r.build()) && !self.stories_due(&r).await) {
+        if r.state != State::Ready || !s.github.screenshot || (self.store.screenshot_head(&r.id).ok().flatten().as_deref() == Some(r.build()) && !self.stories_due(&r).await && !self.flows_due(&r)) {
             return;
         }
         if self.take_screenshot(&r).await
@@ -1377,6 +1381,7 @@ mod converge;
 mod discover;
 mod drains;
 mod env;
+pub mod flows;
 mod main_on_change;
 mod masks;
 mod page_review;
@@ -1388,6 +1393,7 @@ pub mod traces;
 pub use masks::ErrorMasks;
 pub use requests::{NoteRecording, error_span};
 mod requests;
+mod sessions;
 
 #[cfg(test)]
 mod tests {

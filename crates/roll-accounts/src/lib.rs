@@ -531,6 +531,8 @@ pub struct Accounts {
     offboarding_claim_ms: std::sync::atomic::AtomicI64,
     /// When [`Accounts::ssh_failed`] last removed stale SSH throttle rows (unix ms).
     ssh_pruned: std::sync::atomic::AtomicI64,
+    /// When unverified SSH keys stop signing in ([`ssh_keys::UNVERIFIED_UNTIL_MS`]).
+    ssh_unverified_until: std::sync::atomic::AtomicI64,
     /// Where SCIM's groups are kept (rolld: the workspace); none until it's set, and `/Groups`
     /// stays a SCIM 404 until then.
     directory: std::sync::RwLock<Option<Arc<dyn scim_groups::Directory>>>,
@@ -641,7 +643,7 @@ impl Accounts {
         }
         let doh = std::env::var("ROLL_ACCOUNTS_DOH").ok().filter(|u| !u.trim().is_empty()).unwrap_or_else(|| "https://cloudflare-dns.com/dns-query".into());
         let txt: Arc<dyn sso::TxtLookup> = Arc::new(sso::Doh { client: sso_http.clone(), url: doh });
-        Ok(Accounts { db, config, mailer, http, sso_http, sso_discovery: Default::default(), txt: std::sync::RwLock::new(txt), audit: Default::default(), owners, on_deleted: Default::default(), on_offboarded: Default::default(), on_sso_ended: Default::default(), sso_grant_locks: Default::default(), sudo_ms: std::sync::atomic::AtomicI64::new(sudo::SUDO_MS), offboarding_claim_ms: std::sync::atomic::AtomicI64::new(offboarding::CLAIM_MS), ssh_pruned: Default::default(), directory: Default::default(), visit_gate: Default::default() })
+        Ok(Accounts { db, config, mailer, http, sso_http, sso_discovery: Default::default(), txt: std::sync::RwLock::new(txt), audit: Default::default(), owners, on_deleted: Default::default(), on_offboarded: Default::default(), on_sso_ended: Default::default(), sso_grant_locks: Default::default(), sudo_ms: std::sync::atomic::AtomicI64::new(sudo::SUDO_MS), offboarding_claim_ms: std::sync::atomic::AtomicI64::new(offboarding::CLAIM_MS), ssh_pruned: Default::default(), ssh_unverified_until: std::sync::atomic::AtomicI64::new(ssh_keys::UNVERIFIED_UNTIL_MS), directory: Default::default(), visit_gate: Default::default() })
     }
 
     /// Where SSO domains' TXT records are read (tests answer from a table).

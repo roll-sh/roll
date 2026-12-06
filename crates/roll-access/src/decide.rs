@@ -304,8 +304,8 @@ impl Access {
         if !row.body_shape_ok(req.body) {
             return Ok(Err(Decision::deny("the body isn't the JSON this route reads")));
         }
-        // A folder the gate refuses before deciding is refused here too.
-        if let Some(why) = crate::evaluate::bad_folder(row, uri.query()) {
+        // A folder or a storage account the gate refuses before deciding is refused here too.
+        if let Some(why) = crate::evaluate::bad_folder(row, uri.query()).or_else(|| crate::evaluate::storage_account(row, uri.query(), req.headers).err()) {
             return Ok(Err(Decision::deny(why)));
         }
         // Decided as the gate decides: the request's headers (a create's `X-Roll-Project`), the

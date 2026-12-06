@@ -834,6 +834,190 @@ mod tests {
         assert_eq!(store.draft_posted(&id, &forks).unwrap(), None, "gone with the preview");
     }
 
+    /// (status, x-roll-outside, body) of a request through previews' API and proxy.
+    async fn call(app: &axum::Router, req: Request<axum::body::Body>) -> (u16, bool, String) {
+        let r = app.clone().oneshot(req).await.unwrap();
+        let (status, outside) = (r.status().as_u16(), r.headers().contains_key(roll_auth::lockdown::OUTSIDE_HEADER));
+        (status, outside, String::from_utf8_lossy(&axum::body::to_bytes(r.into_body(), 4 << 20).await.unwrap()).to_string())
+    }
+
+    /// A request to previews' API as a person signed in to roll (`ada`, whose project it is, or
+    /// `bob`, who has no part in it).
+    fn as_person(mut req: Request<axum::body::Body>, who: &str) -> Request<axum::body::Body> {
+        req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{who}"), handle: who.into(), admin: false, code_owner: None, session: "ses_1".into() });
+        req
+    }
+
+    const SESSION_HOST: &str = "web-pr1-shop.preview.test";
+
+    /// `pair`'s `id` on team access, its sessions rule `on` or off (kept 3 days), with the
+    /// deployment key; and Ada signed in to roll there (her ticket traded on its host), on a page
+    /// that started a visit: the cookies her page's requests carry.
+    async fn ada_on_team(p: &Pair, on: bool) -> String {
+        let project = p.store.row(&p.id).unwrap().project_id;
+        p.store.put_settings(&project, &Settings { access: Access::Team, sessions: crate::settings::SessionsRule { on, days: 3 }, ..Default::default() }).unwrap();
+        let _ = p.store.sealer.set(Arc::new(Hex));
+        let _ = p.engine.visitors.set(Arc::new(Ada { project: AtomicBool::new(true), signed_in: AtomicBool::new(true) }));
+        let ask = Request::post(format!("/v1/previews/{}/visit", p.id)).body(axum::body::Body::from(serde_json::json!({ "to": format!("http://{SESSION_HOST}/") }).to_string())).unwrap();
+        let (status, _, body) = call(&p.app, as_person(ask, "ada")).await;
+        assert_eq!(status, 200, "{body}");
+        let url = serde_json::from_str::<serde_json::Value>(&body).unwrap()["url"].as_str().unwrap().to_string();
+        let ticket = url.strip_prefix(&format!("http://{SESSION_HOST}")).unwrap();
+        let r = p.app.clone().oneshot(Request::get(ticket).header(header::HOST, SESSION_HOST).header(header::ACCEPT, "text/html").body(axum::body::Body::empty()).unwrap()).await.unwrap();
+        let session = r.headers().get(header::SET_COOKIE).unwrap().to_str().unwrap().split(';').next().unwrap().to_string();
+        format!("{session}; roll_own_{}=aaaaaaaaaaaaaaaaaaaaaaaa", p.id)
+    }
+
+    /// What a team visitor's page sends when something went wrong on it: a page with a typed
+    /// value, a script and words of its own, then a change, a scroll and a click (4 s in all).
+    fn session_page() -> Vec<u8> {
+        serde_json::json!({ "v": 1, "path": "/checkout?coupon=in_the_query", "at": 4000, "events": [
+            { "k": "snap", "t": 0, "w": 1280, "h": 800, "x": 0, "y": 0, "nodes": [
+                { "i": 1, "p": 0, "n": "html" }, { "i": 2, "p": 1, "n": "body" },
+                { "i": 3, "p": 2, "n": "h1" }, { "i": 4, "p": 3, "x": "Pay now" },
+                { "i": 5, "p": 2, "n": "input", "a": { "type": "email", "value": "ada@typed.example" } },
+                { "i": 6, "p": 2, "n": "script" }, { "i": 7, "p": 6, "x": "steal()" },
+            ] },
+            { "k": "mut", "t": 1500, "text": [[4, "Payment failed"]] },
+            { "k": "scroll", "t": 2000, "id": 0, "x": 0, "y": 320 },
+            { "k": "click", "t": 3000, "x": 40, "y": 60 },
+        ] })
+        .to_string()
+        .into_bytes()
+    }
+
+    /// A page's session sent to its own host (`/__roll/session?why=`), from its own origin.
+    fn send_session(cookie: &str, why: &str) -> Request<axum::body::Body> {
+        Request::post(format!("{}?why={why}", crate::runtime::SESSION_PATH)).header(header::HOST, SESSION_HOST).header(header::ORIGIN, format!("http://{SESSION_HOST}")).header(header::COOKIE, cookie).body(axum::body::Body::from(session_page())).unwrap()
+    }
+
+    /// The feedback button's script as `cookie`'s visitor gets it: how many days it says their
+    /// sessions are kept (0: none are).
+    async fn session_days_said(p: &Pair, cookie: &str) -> String {
+        let (_, _, script) = call(&p.app, Request::get("/__roll/feedback.js").header(header::HOST, SESSION_HOST).header(header::COOKIE, cookie).body(axum::body::Body::empty()).unwrap()).await;
+        let at = script.find("const SESSIONS = (typeof ").map(|i| i + "const SESSIONS = (typeof ".len()).unwrap_or_else(|| panic!("no SESSIONS in {}", &script[..200.min(script.len())]));
+        script[at..].split_whitespace().next().unwrap().to_string()
+    }
+
+    /// With the project's `sessions` rule on, a team visitor's page that hit an error sends its
+    /// last minute, and roll keeps it: the page is told it may (the toolbar's days), and the
+    /// session is listed for the preview's readers (who, the page without its query, why, how
+    /// long), sealed at rest, and watched in roll masked as a note's replay is (no typed value,
+    /// nothing that runs). "Note this moment" makes a note's replay of it, ending there, once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_team_visitors_session_with_an_error_is_kept_and_listed() {
+        let p = pair();
+        let cookie = ada_on_team(&p, true).await;
+        assert_eq!(session_days_said(&p, &cookie).await, "3", "the page says sessions are kept, for how long");
+        assert_eq!(call(&p.app, Request::post(crate::runtime::SESSION_PATH).header(header::HOST, SESSION_HOST).header(header::ORIGIN, "https://evil.example").header(header::COOKIE, &cookie).body(axum::body::Body::from(session_page())).unwrap()).await.0, 403, "from the page's own origin only");
+        let (status, _, body) = call(&p.app, send_session(&cookie, "error,whatever")).await;
+        assert_eq!(status, 201, "{body}");
+        let session = serde_json::from_str::<serde_json::Value>(&body).unwrap()["session"].as_str().unwrap().to_string();
+        assert!(session.starts_with("pvs_") && !body.contains("Pay now"), "{body}");
+        let file = p.store.at_rest(&p.db);
+        assert!(file.contains(&hex::encode(format!("preview-session:{}:{session}", p.id))) && !file.contains("Pay now"), "sealed at rest");
+        // Listed for whoever reads the preview's notes.
+        let (status, _, body) = call(&p.app, as_person(Request::get(format!("/v1/previews/{}/sessions", p.id)).body(axum::body::Body::empty()).unwrap(), "ada")).await;
+        assert_eq!(status, 200, "{body}");
+        let list: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let s = &list["sessions"][0];
+        assert_eq!((s["id"].as_str(), s["by"].as_str(), s["path"].as_str(), &s["why"], s["ms"].as_u64()), (Some(session.as_str()), Some("ada"), Some("/checkout"), &serde_json::json!(["error"]), Some(4000)), "{body}");
+        assert_eq!((list["on"].as_bool(), list["days"].as_u64(), list["sessions"].as_array().map(Vec::len)), (Some(true), Some(3), Some(1)));
+        // Watched in roll, cleaned as a note's.
+        let (status, outside, body) = call(&p.app, as_person(Request::get(format!("/v1/previews/{}/sessions/{session}", p.id)).body(axum::body::Body::empty()).unwrap(), "ada")).await;
+        assert_eq!((status, outside), (200, false), "{body}");
+        let got: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!((got["origin"].as_str(), got["recording"]["at"].as_u64()), (Some(&*format!("http://{SESSION_HOST}")), Some(4000)));
+        assert!(body.contains("Pay now") && body.contains("Payment failed"), "{body}");
+        for gone in ["typed.example", "steal()", "script", "in_the_query"] {
+            assert!(!body.contains(gone), "{gone}: {body}");
+        }
+        // "Note this moment": Ada's note takes the session up to 1.6 s in, once.
+        let attach = |at: u64| as_person(Request::post(format!("/v1/previews/{}/notes/rev_1/recording", p.id)).header(header::CONTENT_TYPE, "application/json").body(axum::body::Body::from(serde_json::json!({ "session": session, "at": at }).to_string())).unwrap(), "ada");
+        assert_eq!(call(&p.app, attach(1600)).await.0, 200);
+        assert_eq!(call(&p.app, attach(1600)).await.0, 404, "a note has one replay");
+        let (_, _, body) = call(&p.app, as_person(Request::get(format!("/v1/previews/{}/notes/rev_1/recording", p.id)).body(axum::body::Body::empty()).unwrap(), "ada")).await;
+        let note: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!((note["recording"]["at"].as_u64(), note["recording"]["events"].as_array().map(Vec::len)), (Some(1600), Some(2)), "it ends at the moment: {body}");
+        assert_eq!(p.engine.sessions(&p.id).unwrap().len(), 1, "the session stays");
+    }
+
+    /// Only a person roll let in by a live team session has a session kept: never a share link's
+    /// guest, never a link-access visitor (the link names nobody), and never a fork's preview's
+    /// pages until a writer approved the head they serve (then it's kept, its words outside).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_guests_or_link_visitors_session_is_never_kept() {
+        let p = pair();
+        ada_on_team(&p, true).await;
+        let (_, link) = p.engine.share(&p.id, 1, "ada", Some("usr_ada"), "", true).unwrap();
+        let link = link.strip_prefix(&format!("http://{SESSION_HOST}")).unwrap().to_string();
+        let r = p.app.clone().oneshot(Request::get(link).header(header::HOST, SESSION_HOST).header(header::ACCEPT, "text/html").body(axum::body::Body::empty()).unwrap()).await.unwrap();
+        let guest = format!("{}; roll_own_{}=aaaaaaaaaaaaaaaaaaaaaaaa", r.headers().get(header::SET_COOKIE).unwrap().to_str().unwrap().split(';').next().unwrap(), p.id);
+        assert_eq!(session_days_said(&p, &guest).await, "0", "a guest's page records for a note only");
+        let (status, _, body) = call(&p.app, send_session(&guest, "error")).await;
+        assert_eq!(status, 404, "{body}");
+        // A link-access visitor: anyone the link was passed to.
+        let project = p.store.row(&p.id).unwrap().project_id;
+        p.store.put_settings(&project, &Settings { access: Access::Link, sessions: crate::settings::SessionsRule { on: true, days: 3 }, ..Default::default() }).unwrap();
+        let linked = format!("roll_access_{0}={1}; roll_own_{0}=aaaaaaaaaaaaaaaaaaaaaaaa", p.id, p.store.access(&p.id).unwrap().unwrap().token);
+        assert_eq!(session_days_said(&p, &linked).await, "0");
+        assert_eq!(call(&p.app, send_session(&linked, "error")).await.0, 404);
+        assert!(p.store.sessions(&p.id, 0).unwrap().is_empty(), "nothing kept");
+        // A fork's preview at a head nobody approved: its code is a stranger's.
+        let cookie = ada_on_team(&p, true).await;
+        p.store.update(&p.id, |r| r.trusted = false).unwrap();
+        assert_eq!(session_days_said(&p, &cookie).await, "0");
+        assert_eq!(call(&p.app, send_session(&cookie, "error")).await, (200, false, "{}".to_string()));
+        assert!(p.store.sessions(&p.id, 0).unwrap().is_empty(), "nothing kept");
+        // Approved, the head it serves ran: kept, and its page's words are outside.
+        let head = p.store.row(&p.id).unwrap().build().to_string();
+        p.store.set_ran_head(&p.id, Some(&head)).unwrap();
+        assert_eq!(call(&p.app, send_session(&cookie, "error")).await.0, 201);
+        let (status, outside, body) = call(&p.app, as_person(Request::get(format!("/v1/previews/{}/sessions", p.id)).body(axum::body::Body::empty()).unwrap(), "ada")).await;
+        assert!(status == 200 && outside && body.contains("\"outside\":true"), "{status} {body}");
+    }
+
+    /// With the rule off (the default) a page keeps recording only for a note: it's told no
+    /// sessions are kept, and one it sends anyway is kept nowhere. Turning the rule off deletes
+    /// what was kept.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sessions_off_keep_nothing() {
+        let p = pair();
+        let cookie = ada_on_team(&p, false).await;
+        assert_eq!(session_days_said(&p, &cookie).await, "0");
+        assert_eq!(call(&p.app, send_session(&cookie, "error")).await, (200, false, "{}".to_string()));
+        let list = || call(&p.app, as_person(Request::get(format!("/v1/previews/{}/sessions", p.id)).body(axum::body::Body::empty()).unwrap(), "ada"));
+        let (_, _, body) = list().await;
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap(), serde_json::json!({ "sessions": [], "on": false, "days": 3 }));
+        let project = p.store.row(&p.id).unwrap().project_id;
+        let rule = |on| Settings { access: Access::Team, sessions: crate::settings::SessionsRule { on, days: 3 }, ..Default::default() };
+        p.store.put_settings(&project, &rule(true)).unwrap();
+        assert_eq!(call(&p.app, send_session(&cookie, "rage")).await.0, 201);
+        p.store.put_settings(&project, &rule(false)).unwrap();
+        let (_, _, body) = list().await;
+        assert!(body.contains("\"sessions\":[]"), "turning it off deletes them: {body}");
+    }
+
+    /// Only whoever reads the preview's notes lists or watches its sessions: someone the
+    /// project's previews aren't open to gets a 404 for both, as for its notes; another preview
+    /// shows none of this one's; and the preview's own host never answers one back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn only_note_readers_list_or_watch_sessions() {
+        let p = pair();
+        let cookie = ada_on_team(&p, true).await;
+        let (_, _, body) = call(&p.app, send_session(&cookie, "request")).await;
+        let session = serde_json::from_str::<serde_json::Value>(&body).unwrap()["session"].as_str().unwrap().to_string();
+        let get = |path: String, who: &str| call(&p.app, as_person(Request::get(path).body(axum::body::Body::empty()).unwrap(), who));
+        for path in [format!("/v1/previews/{}/notes", p.id), format!("/v1/previews/{}/sessions", p.id), format!("/v1/previews/{}/sessions/{session}", p.id)] {
+            assert_eq!(get(path.clone(), "ada").await.0, 200, "{path}");
+            let (status, _, body) = get(path.clone(), "bob").await;
+            assert!(status == 404 && !body.contains("Pay now") && !body.contains("ada"), "{path}: {status} {body}");
+        }
+        assert_eq!(get(format!("/v1/previews/{}/sessions/{session}", p.other), "ada").await.0, 404, "another preview's");
+        let (status, _, body) = call(&p.app, Request::get(crate::runtime::SESSION_PATH).header(header::HOST, SESSION_HOST).header(header::COOKIE, &cookie).body(axum::body::Body::empty()).unwrap()).await;
+        assert!(status == 404 && !body.contains("Pay now"), "{status} {body}");
+    }
+
     /// A note's session replay: the page's recording comes in with the note from the page's own
     /// origin only, bounded; it's kept sealed, masked again by roll whatever the recorder did (a
     /// typed value is never in it, nor a script or a handler); only the note's author attaches

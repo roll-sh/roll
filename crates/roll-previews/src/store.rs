@@ -344,6 +344,38 @@ CREATE TABLE IF NOT EXISTS hooks (
     maker TEXT
 );
 
+-- A project's flows (docs/previews.md, Flows): steps
+-- derived from a team member's session replay (`recorded`, what an edit is held to; `steps`, as
+-- edited), replayed in every screenshot run. `source`: the preview and session or note it came
+-- from; `version`: raised by each change; `last_run`: its latest run's checkpoints.
+CREATE TABLE IF NOT EXISTS flows (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    page TEXT NOT NULL,
+    steps TEXT NOT NULL,
+    recorded TEXT NOT NULL,
+    source TEXT NOT NULL,
+    by TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    changed_by TEXT,
+    changed_at INTEGER,
+    version INTEGER NOT NULL,
+    last_run TEXT,
+    UNIQUE (project_id, name)
+);
+-- Every make, change and delete of a project's flows: who, when, which version.
+CREATE TABLE IF NOT EXISTS flow_log (
+    project_id TEXT NOT NULL,
+    flow_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    what TEXT NOT NULL,
+    by TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    version INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS flow_log_project ON flow_log (project_id, at);
+
 CREATE TABLE IF NOT EXISTS project_domains (
     project_id TEXT PRIMARY KEY,
     base TEXT NOT NULL UNIQUE,
@@ -449,6 +481,28 @@ CREATE TABLE IF NOT EXISTS note_recordings (
     note_id TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (preview_id, token)
 );
+-- A team visitor's session replay kept without a note (`POST /__roll/session`, the project's
+-- `sessions` rule): cleaned as a note's (`recording::clean`), packed and sealed, bound to its
+-- preview and row. `why`: what the page said went wrong (`error,request,rage`; empty: a sample).
+-- `stored`: the sealed bytes, counted against the project's cap. Gone with the preview, past the
+-- project's `days`, or when the rule is turned off.
+CREATE TABLE IF NOT EXISTS sessions (
+    preview_id TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    handle TEXT NOT NULL,
+    service TEXT NOT NULL,
+    path TEXT NOT NULL,
+    why TEXT NOT NULL,
+    ms INTEGER NOT NULL,
+    size INTEGER NOT NULL,
+    stored INTEGER NOT NULL,
+    sealed TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (preview_id, id)
+);
+CREATE INDEX IF NOT EXISTS sessions_project ON sessions (project_id, at);
 -- A note or a reply on a preview of no change (a branch's, main's, a Git URL service's): the
 -- preview's own, in the shape of a change's comment review (`notes::thread` reads both), gone with
 -- the preview. `outside`: a share link's guest's, or a fork's preview's page's words.
@@ -692,6 +746,36 @@ pub struct Hook {
 }
 
 /// A hook's columns, as [`hook_row`] reads them.
+const FLOW_COLUMNS: &str = "id, name, page, steps, recorded, source, by, at, changed_by, changed_at, version, last_run";
+
+fn json_of<T: serde::Serialize + ?Sized>(v: &T) -> Result<String> {
+    serde_json::to_string(v).map_err(|e| Error::Internal(e.to_string()))
+}
+
+fn flow_row(r: &code_sql::Row<'_>) -> code_sql::Result<crate::flows::Flow> {
+    fn read<T: serde::de::DeserializeOwned>(s: String) -> code_sql::Result<T> {
+        serde_json::from_str(&s).map_err(|e| code_sql::Error::Conversion(e.to_string()))
+    }
+    let json = |i: usize| -> code_sql::Result<String> { r.get(i) };
+    let steps: Vec<crate::flows::FlowStep> = read(json(3)?)?;
+    let to_give = steps.iter().filter(|s| matches!(s, crate::flows::FlowStep::Type(_, None))).count();
+    Ok(crate::flows::Flow {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        page: r.get(2)?,
+        steps,
+        recorded: read(json(4)?)?,
+        from: read(json(5)?)?,
+        by: r.get(6)?,
+        at: r.get(7)?,
+        changed_by: r.get(8)?,
+        changed_at: r.get(9)?,
+        version: r.get(10)?,
+        to_give,
+        last_run: r.get::<_, Option<String>>(11)?.and_then(|s| serde_json::from_str(&s).ok()),
+    })
+}
+
 const HOOK_COLUMNS: &str = "id, project_id, name, branches, created_at, fired_at, created_by, maker";
 
 fn hook_row(r: &code_sql::Row<'_>) -> code_sql::Result<Hook> {
@@ -1037,9 +1121,40 @@ fn write_aad(preview: &str, id: &str) -> String {
     format!("preview-write:{preview}:{id}")
 }
 
+/// A project's `sessions.days` in ms.
+pub fn days_ms(days: u32) -> i64 {
+    i64::from(days) * 86_400_000
+}
+
+/// A session a team visitor's page sent, as [`Store::keep_session`] keeps it.
+pub struct NewSession<'a> {
+    pub preview: &'a str,
+    pub project: &'a str,
+    pub user: &'a str,
+    pub handle: &'a str,
+    pub service: &'a str,
+    pub path: &'a str,
+    pub why: &'a [&'a str],
+    /// How long it runs (ms).
+    pub ms: u64,
+    /// The project's `sessions.days`.
+    pub days: u32,
+}
+
+/// A kept session's recording, opened: its JSON and the service whose page sent it.
+pub struct KeptSession {
+    pub json: String,
+    pub service: String,
+}
+
 /// What a note's recording is sealed to: its preview and its row.
 fn recording_aad(preview: &str, token: &str) -> String {
     format!("preview-note-recording:{preview}:{token}")
+}
+
+/// What a kept session is sealed to: its preview and its row.
+fn session_aad(preview: &str, id: &str) -> String {
+    format!("preview-session:{preview}:{id}")
 }
 
 fn draft_aad(preview: &str, token: &str) -> String {
@@ -1743,6 +1858,12 @@ impl Store {
                  ON CONFLICT (project_id) DO UPDATE SET json = excluded.json, updated_at = excluded.updated_at, egress_watch = excluded.egress_watch",
                 params![project, json, now, egress_watch_of(s) as i64],
             )?;
+            // Sessions kept without a note: none once the rule is off, none past its days.
+            if !s.sessions.on {
+                c.execute("DELETE FROM sessions WHERE project_id = ?", [project])?;
+            } else if s.sessions.days < before.sessions.days {
+                c.execute("DELETE FROM sessions WHERE project_id = ? AND at <= ?", params![project, now - days_ms(s.sessions.days)])?;
+            }
             // A change of who may open its previews ends every signed-in visitor's session.
             if before.access != s.access {
                 c.execute("DELETE FROM visit_sessions WHERE project_id = ?", [project])?;
@@ -1765,6 +1886,8 @@ impl Store {
             c.execute("DELETE FROM settings WHERE project_id = ?", [project])?;
             c.execute("DELETE FROM bypass WHERE project_id = ?", [project])?;
             c.execute("DELETE FROM hooks WHERE project_id = ?", [project])?;
+            c.execute("DELETE FROM flows WHERE project_id = ?", [project])?;
+            c.execute("DELETE FROM flow_log WHERE project_id = ?", [project])?;
             c.execute("DELETE FROM project_domains WHERE project_id = ?", [project])?;
             c.execute("DELETE FROM git_skips WHERE project_id = ?", [project])?;
             c.execute("DELETE FROM budget_alerts WHERE project_id = ?", [project])?;
@@ -1971,7 +2094,7 @@ impl Store {
             if let Some((project, change, head)) = gone {
                 emit(c, now, "deleted", &project, id, change.as_deref(), &serde_json::json!({ "head": head }))?;
             }
-            for t in ["resources", "services", "pinned", "pinned_data", "restore_points", "shares", "guest_notes", "note_tells", "visit_tickets", "visit_sessions", "visits", "activity", "replay_writes", "screenshots", "page_shots", "visual_page_accepts", "visual_page_refusals", "mail", "resolved_notes", "note_work", "base_history", "leases", "note_crops", "own_screens", "note_requests", "note_recordings", "note_drafts", "own_notes", "page_uploads", "git_pulls", "git_reports", "runtime_facts", "gone_pushes", "run_usage", "service_spend", "previews"] {
+            for t in ["resources", "services", "pinned", "pinned_data", "restore_points", "shares", "guest_notes", "note_tells", "visit_tickets", "visit_sessions", "visits", "activity", "replay_writes", "screenshots", "page_shots", "visual_page_accepts", "visual_page_refusals", "mail", "resolved_notes", "note_work", "base_history", "leases", "note_crops", "own_screens", "note_requests", "note_recordings", "sessions", "note_drafts", "own_notes", "page_uploads", "git_pulls", "git_reports", "runtime_facts", "gone_pushes", "run_usage", "service_spend", "previews"] {
                 let col = if t == "previews" { "id" } else { "preview_id" };
                 c.execute(&format!("DELETE FROM {t} WHERE {col} = ?"), [id])?;
             }
@@ -3768,6 +3891,92 @@ impl Store {
         })
     }
 
+    // ── flows: a project's recorded sessions replayed as regression tests ──
+
+    /// A new flow in `project`: 409 for a name it has, or past [`crate::flows::MAX_FLOWS`].
+    pub fn create_flow(&self, project: &str, name: &str, page: &str, steps: &[crate::flows::FlowStep], from: &crate::flows::FlowFrom, by: &str) -> Result<crate::flows::Flow> {
+        let (id, now) = (format!("pvf_{}", crate::new_id()), self.now_ms()?);
+        let (steps_json, source) = (json_of(&steps)?, json_of(from)?);
+        self.db.write(|c| {
+            let n: i64 = c.query_row("SELECT COUNT(*) FROM flows WHERE project_id = ?", [project], |r| r.get(0))?;
+            if n as usize >= crate::flows::MAX_FLOWS {
+                return Err(Error::Conflict(format!("the project has {} flows: delete one first", crate::flows::MAX_FLOWS)));
+            }
+            if c.query_row("SELECT 1 FROM flows WHERE project_id = ? AND name = ?", [project, name], |r| r.get::<_, i64>(0)).optional()?.is_some() {
+                return Err(Error::Conflict(format!("the project has a flow named {name}")));
+            }
+            c.execute(
+                "INSERT INTO flows (id, project_id, name, page, steps, recorded, source, by, at, version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)",
+                params![id, project, name, page, steps_json, steps_json, source, by, now],
+            )?;
+            c.execute("INSERT INTO flow_log (project_id, flow_id, name, what, by, at, version) VALUES (?, ?, ?, 'made', ?, ?, 1)", params![project, id, name, by, now])?;
+            Ok(())
+        })?;
+        self.flow(project, &id)?.ok_or_else(|| Error::Internal("a flow just made is gone".into()))
+    }
+
+    /// `project`'s flows, by name.
+    pub fn flows(&self, project: &str) -> Result<Vec<crate::flows::Flow>> {
+        Ok(self.db.read(|c| c.query(&format!("SELECT {FLOW_COLUMNS} FROM flows WHERE project_id = ? ORDER BY name"), [project], flow_row))?)
+    }
+
+    pub fn flow(&self, project: &str, id: &str) -> Result<Option<crate::flows::Flow>> {
+        Ok(self.db.read(|c| c.query_row(&format!("SELECT {FLOW_COLUMNS} FROM flows WHERE project_id = ? AND id = ?"), [project, id], flow_row).optional())?)
+    }
+
+    /// A flow renamed or given new steps (checked by the caller), its version raised: 404 for one
+    /// the project hasn't, 409 when `version` isn't its own or the name is another's.
+    pub fn update_flow(&self, project: &str, id: &str, name: Option<&str>, steps: Option<&[crate::flows::FlowStep]>, version: Option<i64>, by: &str) -> Result<crate::flows::Flow> {
+        let now = self.now_ms()?;
+        let steps = steps.map(json_of).transpose()?;
+        self.db.write(|c| {
+            let Some((old_name, at)) = c.query_row("SELECT name, version FROM flows WHERE project_id = ? AND id = ?", [project, id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))).optional()? else {
+                return Err(Error::NotFound("no such flow".into()));
+            };
+            if version.is_some_and(|v| v != at) {
+                return Err(Error::Conflict(format!("the flow changed since (version {at}): read it again")));
+            }
+            let name = name.unwrap_or(&old_name);
+            if name != old_name && c.query_row("SELECT 1 FROM flows WHERE project_id = ? AND name = ?", [project, name], |r| r.get::<_, i64>(0)).optional()?.is_some() {
+                return Err(Error::Conflict(format!("the project has a flow named {name}")));
+            }
+            c.execute(
+                "UPDATE flows SET name = ?, steps = COALESCE(?, steps), changed_by = ?, changed_at = ?, version = ? WHERE project_id = ? AND id = ?",
+                params![name, steps, by, now, at + 1, project, id],
+            )?;
+            c.execute("INSERT INTO flow_log (project_id, flow_id, name, what, by, at, version) VALUES (?, ?, ?, 'changed', ?, ?, ?)", params![project, id, name, by, now, at + 1])?;
+            Ok(())
+        })?;
+        self.flow(project, id)?.ok_or_else(|| Error::NotFound("no such flow".into()))
+    }
+
+    pub fn delete_flow(&self, project: &str, id: &str, by: &str) -> Result<()> {
+        let now = self.now_ms()?;
+        self.db.write(|c| {
+            let Some((name, version)) = c.query_row("SELECT name, version FROM flows WHERE project_id = ? AND id = ?", [project, id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))).optional()? else {
+                return Err(Error::NotFound("no such flow".into()));
+            };
+            c.execute("DELETE FROM flows WHERE project_id = ? AND id = ?", [project, id])?;
+            c.execute("INSERT INTO flow_log (project_id, flow_id, name, what, by, at, version) VALUES (?, ?, ?, 'deleted', ?, ?, ?)", params![project, id, name, by, now, version])?;
+            Ok(())
+        })
+    }
+
+    /// The latest makes, changes and deletes of `project`'s flows, newest first.
+    pub fn flow_log(&self, project: &str) -> Result<Vec<crate::flows::FlowLog>> {
+        Ok(self.db.read(|c| {
+            c.query("SELECT flow_id, name, what, by, at, version FROM flow_log WHERE project_id = ? ORDER BY at DESC, version DESC LIMIT 50", [project], |r| {
+                Ok(crate::flows::FlowLog { flow: r.get(0)?, name: r.get(1)?, what: r.get(2)?, by: r.get(3)?, at: r.get(4)?, version: r.get(5)? })
+            })
+        })?)
+    }
+
+    /// A flow's latest run, by its name (one deleted meanwhile records nothing).
+    pub fn set_flow_run(&self, project: &str, name: &str, run: &crate::flows::LastRun) -> Result<()> {
+        let json = json_of(run)?;
+        self.db.write(|c| Ok::<_, Error>(c.execute("UPDATE flows SET last_run = ? WHERE project_id = ? AND name = ?", params![json, project, name]).map(drop)?))
+    }
+
     // ── deploy hooks: a secret URL that rebuilds a project's previews of some branches ──
 
     /// A new hook for `project`'s previews of `branches` (globs): its secret, returned once and
@@ -4377,6 +4586,120 @@ impl Store {
     /// A note's recording, gone (its note is: [`Store::resolve_note`] drops a resolved one's).
     pub fn drop_recording(&self, id: &str, note: &str) -> Result<()> {
         self.db.write(|c| c.execute("DELETE FROM note_recordings WHERE preview_id = ? AND note_id = ? AND note_id <> ''", params![id, note]).map(drop).map_err(Error::from))
+    }
+
+    /// A kept session's recording (`session` of preview `id`, kept after `since`) becomes `note`'s,
+    /// cut at `at` on its clock ([`crate::recording::until`]): a note has one once, the latest
+    /// [`crate::recording::KEPT`] notes' kept per preview. Whether it did (`false`: no such
+    /// session, or the note has one).
+    pub fn note_recording_from_session(&self, id: &str, session: &str, since: i64, note: &str, at: u64) -> Result<bool> {
+        let Some(sealer) = self.sealer.get() else { return Ok(false) };
+        let Some(kept) = self.session(id, session, since)? else { return Ok(false) };
+        let Some(json) = crate::recording::until(&kept.json, at) else { return Ok(false) };
+        let now = self.now_ms()?;
+        let token = format!("rrc_{}", new_token());
+        let sealed = sealer.seal(&recording_aad(id, &token), &crate::recording::pack(&json));
+        self.db.write(|c| {
+            let taken: i64 = c.query_row("SELECT COUNT(*) FROM note_recordings WHERE preview_id = ? AND note_id = ?", [id, note], |r| r.get(0))?;
+            if taken > 0 {
+                return Ok::<_, Error>(false);
+            }
+            c.execute(
+                "INSERT INTO note_recordings (preview_id, token, owner, visitor, service, size, sealed, at, note_id) VALUES (?, ?, 'team', '', ?, ?, ?, ?, ?)",
+                params![id, token, kept.service, json.len() as i64, sealed, now, note],
+            )?;
+            c.execute(
+                "DELETE FROM note_recordings WHERE preview_id = ?1 AND note_id <> '' AND token NOT IN (SELECT token FROM note_recordings WHERE preview_id = ?1 AND note_id <> '' ORDER BY at DESC, token LIMIT ?2)",
+                params![id, crate::recording::KEPT as i64],
+            )?;
+            Ok(true)
+        })
+    }
+
+    // ── sessions: team visitors' session replays kept without a note ──
+
+    /// Keep a team visitor's session (cleaned: [`crate::recording::clean`]), sealed with the
+    /// deployment key and bound to its preview and row, then hold the caps in the same write:
+    /// nothing of the project's past `days`, at most [`crate::recording::SESSIONS_KEPT`] a preview
+    /// (of them [`crate::recording::SAMPLED_KEPT`] sampled ones), and
+    /// [`crate::recording::PROJECT_SESSION_BYTES`] sealed a project, the oldest going first and
+    /// sampled ones before those where something went wrong. Its id, or `None` without the key.
+    pub fn keep_session(&self, k: &NewSession<'_>, json: &str) -> Result<Option<String>> {
+        let Some(sealer) = self.sealer.get() else { return Ok(None) };
+        let now = self.now_ms()?;
+        let sid = format!("pvs_{}", new_token());
+        let sealed = sealer.seal(&session_aad(k.preview, &sid), &crate::recording::pack(json));
+        let why = k.why.join(",");
+        self.db.write(|c| {
+            c.execute("DELETE FROM sessions WHERE project_id = ? AND at <= ?", params![k.project, now - days_ms(k.days)])?;
+            c.execute(
+                "INSERT INTO sessions (preview_id, project_id, id, user_id, handle, service, path, why, ms, size, stored, sealed, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params![k.preview, k.project, sid, k.user, k.handle, k.service, k.path, why, k.ms as i64, json.len() as i64, sealed.len() as i64, sealed, now],
+            )?;
+            c.execute(
+                "DELETE FROM sessions WHERE preview_id = ?1 AND why = '' AND id NOT IN (SELECT id FROM sessions WHERE preview_id = ?1 AND why = '' ORDER BY at DESC, id LIMIT ?2)",
+                params![k.preview, crate::recording::SAMPLED_KEPT as i64],
+            )?;
+            c.execute(
+                "DELETE FROM sessions WHERE preview_id = ?1 AND id NOT IN (SELECT id FROM sessions WHERE preview_id = ?1 ORDER BY why <> '' DESC, at DESC, id LIMIT ?2)",
+                params![k.preview, crate::recording::SESSIONS_KEPT as i64],
+            )?;
+            // The project's bytes: the oldest go, sampled ones first, until it's under its cap.
+            let rows: Vec<(String, String, i64)> = c.query("SELECT preview_id, id, stored FROM sessions WHERE project_id = ? ORDER BY why <> '', at, id", [k.project], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            let mut total: i64 = rows.iter().map(|(_, _, n)| n).sum();
+            for (preview, id, n) in rows {
+                if total <= crate::recording::PROJECT_SESSION_BYTES as i64 {
+                    break;
+                }
+                c.execute("DELETE FROM sessions WHERE preview_id = ? AND id = ?", [&preview, &id])?;
+                total -= n;
+            }
+            Ok::<_, Error>(())
+        })?;
+        Ok(Some(sid))
+    }
+
+    /// A preview's kept sessions kept after `since` (ms), newest first, without their recordings.
+    pub fn sessions(&self, id: &str, since: i64) -> Result<Vec<crate::Session>> {
+        Ok(self.db.read(|c| {
+            c.query("SELECT id, handle, service, path, why, ms, size, at FROM sessions WHERE preview_id = ? AND at > ? ORDER BY at DESC, id", params![id, since], |r| {
+                let why: String = r.get(4)?;
+                Ok(crate::Session { id: r.get(0)?, by: r.get(1)?, service: r.get(2)?, path: r.get(3)?, why: why.split(',').filter(|w| !w.is_empty()).map(str::to_string).collect(), ms: r.get(5)?, size: r.get(6)?, at: r.get(7)? })
+            })
+        })?)
+    }
+
+    /// A kept session's recording, opened (kept after `since`): `None` when there's none, or it
+    /// doesn't open with this key.
+    pub fn session(&self, id: &str, session: &str, since: i64) -> Result<Option<KeptSession>> {
+        let row: Option<(String, String)> = self.db.read(|c| c.query_row("SELECT sealed, service FROM sessions WHERE preview_id = ? AND id = ? AND at > ?", params![id, session, since], |r| Ok((r.get(0)?, r.get(1)?))).optional())?;
+        let (Some((sealed, service)), Some(sealer)) = (row, self.sealer.get()) else { return Ok(None) };
+        Ok(sealer.open(&session_aad(id, session), &sealed).and_then(|packed| crate::recording::unpack(&packed)).map(|json| KeptSession { json, service }))
+    }
+
+    /// The handle a signed-in visitor of preview `id` goes by (`visits`), or their id.
+    pub fn visit_handle(&self, id: &str, user: &str) -> Result<String> {
+        let handle: Option<String> = self.db.read(|c| c.query_row("SELECT handle FROM visits WHERE preview_id = ? AND user_id = ?", [id, user], |r| r.get(0)).optional())?;
+        Ok(handle.filter(|h| !h.is_empty()).unwrap_or_else(|| user.to_string()))
+    }
+
+    /// Every project's sessions past its `days` gone (the timer pass's housekeeping): what a read
+    /// never shows doesn't stay on disk either. How many went.
+    pub fn expire_sessions(&self) -> Result<usize> {
+        let projects: Vec<String> = self.db.read(|c| c.query("SELECT DISTINCT project_id FROM sessions", params![], |r| r.get(0)))?;
+        let now = self.now_ms()?;
+        let mut gone = 0;
+        for p in projects {
+            let rule = self.settings(&p)?.sessions;
+            gone += self.db.write(|c| {
+                Ok::<_, Error>(if rule.on {
+                    c.execute("DELETE FROM sessions WHERE project_id = ? AND at <= ?", params![p, now - days_ms(rule.days)])?
+                } else {
+                    c.execute("DELETE FROM sessions WHERE project_id = ?", [&p])?
+                })
+            })?;
+        }
+        Ok(gone)
     }
 
     // ── note_drafts: a note a reviewer wrote on the page, waiting for roll's window to post it ──
@@ -5570,6 +5893,78 @@ mod tests {
         let sealed: String = store.db.read(|c| c.query_row("SELECT vars FROM previews WHERE id = ?", [a.id.as_str()], |r| r.get(0))).unwrap();
         store.db.write(|c| c.execute("UPDATE previews SET vars = ? WHERE id = ?", params![sealed, b.id]).map(drop)).unwrap();
         assert!(store.vars(&b.id).is_err());
+    }
+
+    /// Sessions kept without a note hold their caps: at most `SESSIONS_KEPT` a preview, of them
+    /// `SAMPLED_KEPT` sampled ones, which go before those where something went wrong; at most
+    /// `PROJECT_SESSION_BYTES` sealed across a project's previews, the oldest going first. None is
+    /// read past the project's days, and the timer pass deletes those; turning the rule off
+    /// deletes them all, and a preview's go with it.
+    #[test]
+    fn sessions_hold_their_caps_and_their_days() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        /// The deployment key, as big as the test wants a sealed session to be.
+        struct Padded(AtomicUsize);
+        impl crate::ports::Sealer for Padded {
+            fn seal(&self, aad: &str, plain: &str) -> String {
+                format!("v1:{}|{}|{}", hex::encode(aad), hex::encode(plain), "x".repeat(self.0.load(Ordering::SeqCst)))
+            }
+            fn open(&self, aad: &str, sealed: &str) -> Option<String> {
+                let rest = sealed.strip_prefix(&format!("v1:{}|", hex::encode(aad)))?;
+                String::from_utf8(hex::decode(rest.split('|').next()?).ok()?).ok()
+            }
+        }
+        let (_dir, store) = store();
+        let key = std::sync::Arc::new(Padded(AtomicUsize::new(0)));
+        store.set_sealer(key.clone()).unwrap();
+        let on = crate::Settings { sessions: crate::settings::SessionsRule { on: true, days: 3 }, ..Default::default() };
+        store.put_settings("prj_1", &on).unwrap();
+        let (a, _) = store.create(&new("chg_a")).unwrap();
+        let (b, _) = store.create(&New { key: "pr8".into(), ..new("chg_b") }).unwrap();
+        let now = store.now_ms().unwrap();
+        let mut n = 0;
+        // Kept one after another (each a moment later than the last).
+        let mut keep = |preview: &str, why: &[&str]| {
+            let k = NewSession { preview, project: "prj_1", user: "usr_ada", handle: "ada", service: "web", path: "/checkout", why, ms: 4000, days: 3 };
+            let id = store.keep_session(&k, r#"{"v":1}"#).unwrap().unwrap();
+            n += 1;
+            store.db.write(|c| c.execute("UPDATE sessions SET at = ? WHERE id = ?", params![now - 100_000 + n, id]).map_err(Error::from)).unwrap();
+            id
+        };
+        let since = now - days_ms(3);
+        let samples: Vec<String> = (0..8).map(|_| keep(&a.id, &[])).collect();
+        let kept = store.sessions(&a.id, since).unwrap();
+        assert_eq!(kept.len(), crate::recording::SAMPLED_KEPT, "a few samples");
+        assert!(kept.iter().all(|s| samples[3..].contains(&s.id)), "the latest of them");
+        let errors: Vec<String> = (0..crate::recording::SESSIONS_KEPT + 10).map(|_| keep(&a.id, &["error"])).collect();
+        let kept = store.sessions(&a.id, since).unwrap();
+        assert_eq!(kept.len(), crate::recording::SESSIONS_KEPT);
+        assert!(kept.iter().all(|s| s.why == ["error"] && errors[10..].contains(&s.id)), "samples go first, then the oldest");
+        assert_eq!((kept[0].by.as_str(), kept[0].path.as_str(), kept[0].ms), ("ada", "/checkout", 4000));
+        assert_eq!(store.session(&a.id, &kept[0].id, since).unwrap().map(|k| k.json), Some(r#"{"v":1}"#.to_string()));
+        // Past the project's days: never read, and gone at the timer's pass.
+        store.db.write(|c| c.execute("UPDATE sessions SET at = at - ? WHERE preview_id = ?", params![days_ms(3), a.id]).map_err(Error::from)).unwrap();
+        assert!(store.sessions(&a.id, since).unwrap().is_empty());
+        assert!(store.session(&a.id, &kept[0].id, since).unwrap().is_none());
+        assert_eq!(store.expire_sessions().unwrap(), crate::recording::SESSIONS_KEPT);
+        // A project's bytes: past its cap, its oldest sessions go, whichever preview keeps them.
+        let big = 4 << 20;
+        key.0.store(big, Ordering::SeqCst);
+        let in_a: Vec<String> = (0..10).map(|_| keep(&a.id, &["request"])).collect();
+        let in_b: Vec<String> = (0..10).map(|_| keep(&b.id, &["rage"])).collect();
+        // Each sealed a little past `big`.
+        let fit = crate::recording::PROJECT_SESSION_BYTES / (big + 1);
+        let (left_a, left_b) = (store.sessions(&a.id, since).unwrap(), store.sessions(&b.id, since).unwrap());
+        assert_eq!(left_a.len() + left_b.len(), fit, "{} MiB a project", crate::recording::PROJECT_SESSION_BYTES >> 20);
+        assert_eq!(left_b.len(), 10, "the newest stay");
+        assert!(left_a.iter().all(|s| in_a[in_a.len() + in_b.len() - fit..].contains(&s.id)), "the oldest went");
+        assert!(in_b.iter().all(|id| left_b.iter().any(|s| &s.id == id)));
+        // A preview's go with it; the rule turned off takes the rest.
+        store.remove(&b.id).unwrap();
+        assert!(store.sessions(&b.id, since).unwrap().is_empty());
+        assert!(!store.sessions(&a.id, since).unwrap().is_empty());
+        store.put_settings("prj_1", &crate::Settings::default()).unwrap();
+        assert!(store.sessions(&a.id, since).unwrap().is_empty(), "off keeps nothing");
     }
 
     fn store() -> (tempfile::TempDir, Store) {

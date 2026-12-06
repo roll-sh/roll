@@ -80,15 +80,17 @@ fn reference(inner: &str) -> Option<Ref> {
 
 /// The references in a value, in order, without repeats.
 pub fn refs(v: &str) -> Vec<Ref> {
-    let mut out: Vec<Ref> = vec![];
-    for p in parse(v) {
-        if let Part::Ref(r, _) = p
-            && !out.contains(&r)
-        {
-            out.push(r);
-        }
-    }
-    out
+    let mut seen = std::collections::HashSet::new();
+    parse(v).into_iter().filter_map(|p| if let Part::Ref(r, _) = p { Some(r) } else { None }).filter(|r| seen.insert(r.clone())).collect()
+}
+
+/// The most folders one value may reference by environment (`${env.KEY}`, `${env.folder.KEY}`):
+/// each is a folder read, with its imports and base, on every resolve of every reader.
+pub const FOLDERS_MAX: usize = 64;
+
+/// How many folders `refs` name by environment, each once.
+pub fn folders<'a>(refs: impl IntoIterator<Item = &'a Ref>) -> usize {
+    refs.into_iter().filter_map(|r| Some((r.env.as_deref()?, r.path.as_str()))).collect::<std::collections::HashSet<_>>().len()
 }
 
 /// `v` with references to environment `from` pointing at `to` instead; `None` if there were none.

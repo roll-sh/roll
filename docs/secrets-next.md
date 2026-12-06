@@ -4,6 +4,128 @@ The ranked work list and the log of roll secrets' review rounds. It's internal: 
 
 ## Next
 
+**State, 2026-12-06 16:45.** The sixty-ninth review is done, and every finding from it is fixed on main. So is roll apps' review 17. The seventieth review's import and resolve findings are fixed; its link and lease findings are in flight. Landed since 01:45, each with main's CI green:
+- #1990 (the 69th's CLI items):
+  - every secret the CLI reads at a terminal is read without echo (`read_secret`), with Windows prompts and leftover pasted lines discarded on Unix;
+  - `purge` and shortening `retention` ask for the name, or `--yes`;
+  - the Kubernetes dialog's token clears from the clipboard;
+  - `edit` starts vim and emacs without swap or backup files.
+- #2006, security (the 69th's server items):
+  - Health flags audit sinks made as `operator` before #1511 (their maker can't be known), and a deleted or paused sink first takes every row up to its own `sink.delete`/`sink.pause`;
+  - `unread` counts reads through imports, shared folders, bases and references (a recorded `last_read`, no audit-log scan);
+  - `rotation_failing` clears when the key's value or link changes;
+  - sinks drain oldest-first on four tasks of their own, back off, show `sink_failing`, and can be tested, paused and resumed;
+  - an environment filter on notifications follows a rename.
+- #2011, security (roll apps' review 17 §1): a key or folder delete can end its credentials at once (`retire_now`), a previous version in its grace too, unless another remaining key still holds them. Roll apps' purge, unlink and service delete use it (#2016).
+- #2026 (the 70th's §3 and §11):
+  - `.env` and JSON imports and diffs dedup in linear time on a blocking thread (8.6 s at 50k keys before, 0.2 s at 200k now);
+  - a resolve asks each linked product once for all its fields;
+  - a value references at most 64 folders.
+- From the other threads:
+  - roll apps' #2002 (one intercept leaf per wildcard binding, an LRU of 256, made after a connection's slot) and #1981 (the `Interceptor`);
+  - #2016 (`retire_now` on unlink, service delete and removed prefix names);
+  - #2020 (a person's same-environment `roll://` reference bound to its maker with `bind_ref_runtime`/`bind_ref` and read with `resolve_as`; old makerless ones bound to the recorded writer, or refused after 14 days).
+
+In flight: the seventieth review's link and lease items. A link asks the caller's rights on the resource and re-checks its maker. A Postgres permission is parsed strictly, AWS IAM users are exclusive, leases on deleted branches end, a demotion revokes dynamic credentials, and roll apps checks for a dynamic key before issuing. FIPS past step 1 waits on the user's four decisions:
+- MD5 and SHA-1 for non-security uses;
+- argon2 or PBKDF2;
+- Ed25519 or P-256;
+- the P-256 sealed box in all six clients at once.
+
+Ranked next:
+1. Land the 70th's link and lease fixes.
+2. The seventy-first review (cold, read only). Candidates with no cold read lately:
+   - the change-request and approvals flow end to end since #1902 and #1920;
+   - the elevation flow since #1927 and #1936;
+   - the dashboard's secrets pages since #2006.
+3. Follow-ups:
+   - Escape doesn't close the History drawer;
+   - Health and Home caching (69th §11);
+   - honouring `Retry-After` for sinks;
+   - other registrations made as `operator`;
+   - GitHub App pushes to repos not linked to a secrets project;
+   - a Health warning for loose GitHub identities;
+   - .NET's handler.
+4. The 65th's remaining gaps:
+   - transit RSA and ECDSA P-256 keys and `auto_rotate_period`;
+   - renewing a root CA.
+5. FIPS past step 1, once the user decides.
+
+**State, 2026-12-06 01:45.** The sixty-eighth review is done. Every finding of roll secrets' own is fixed on main, including its high one. Roll apps' egress finding is fixed in roll-intercept by #1981, which roll apps is landing. Landed since 19:45, each with main's CI green:
+- #1961, security (the 68th's items 2, 5 and 12):
+  - Terraform marks `roll_secrets_sync.target`, MCP upstream and hook URLs and audit sink URLs sensitive;
+  - the provider never follows a redirect;
+  - the operator chart has a namespaced mode (`watchNamespaces`, `ROLL_WATCH_NAMESPACES`), with cluster-wide still the default.
+- #1969, security (the 68th's items 1, 4 and 6-11):
+  - a deleted sync's made names are kept for 30 days and adopted by a new sync in the same project, environment, folder and exact target, so a sync made again (a restore, a Terraform replace) keeps updating CI;
+  - every token sync kind leaves a variable roll didn't make alone (one helper, plus a one-time migration counting what each sync had pushed);
+  - names that fold together on case-insensitive platforms are refused;
+  - names are checked against each platform's rules, and Key Vault and Google names are encoded;
+  - GitHub org syncs re-set repository lists only when they change;
+  - `notify` syncs resolve nothing;
+  - losing admin closes a gateway link at once;
+  - Health names a key tagged sensitive after it was synced.
+- #1976 (roll apps' #1958 review): an issued link credential is shared only within one folder, so two services linking one resource get their own keys. Resources that can hold only one credential per project still share. Already-shared credentials split at each folder's next rotation.
+- From the other threads:
+  - roll apps' #1958 (managed links in `/services/<id>`) and #1967 (a tunnel cap);
+  - #1981 (roll-intercept's `Interceptor`: one per network, owning the 16-connection cap, the leaf cache and the upstream config, with a 10 s connect timeout) is landing through roll apps.
+
+In flight: nothing of roll secrets'. FIPS past step 1 waits on the user's four decisions:
+- MD5 and SHA-1 for non-security uses;
+- argon2 or PBKDF2;
+- Ed25519 or P-256;
+- the P-256 sealed box in all six clients at once.
+
+Ranked next:
+1. The sixty-ninth review (cold, read only). Candidates with no cold read lately:
+   - the CLI's `roll secrets` commands beyond `run` (import/export, envs, shares, requests);
+   - the dashboard's members and access pages for secrets;
+   - Health and its findings (`health.rs`, `insights.rs`);
+   - the event and notification sinks (`sinks.rs`, `events.rs`, `notifications.rs`).
+2. Follow-ups:
+   - GitHub App pushes to repos not linked to a secrets project aren't scanned (code-control);
+   - a Health warning for GitHub identities that name neither `event_name` nor `job_workflow_ref`;
+   - .NET: take a handler instead of an `HttpClient`.
+3. The 65th's remaining gaps:
+   - transit RSA and ECDSA P-256 keys, and `auto_rotate_period`;
+   - renewing or cross-signing a root CA;
+   - one maker lookup per placeholder swap.
+4. FIPS past step 1, once the user decides.
+
+**State, 2026-12-05 19:45.** The sixty-seventh review is done, and every finding from it is fixed on main, including its four live security bugs. Landed since 15:05, each with main's CI green:
+- #1941: `roll secrets rotators` and `placeholders` got help headings. #1915 had left main's roll-cli test red.
+- #1945, security (the 67th's Kubernetes items):
+  - the operator logs in as a service account only when its `roll.sh/rollsecrets` annotation names the RollSecret or `*`, checked on every pass; a refused RollSecret keeps its Secret's data and shows `ServiceAccountNotOptedIn` and the command that fixes it;
+  - the Go client, and with it the CSI provider and the operator, never follows a redirect, and its default HTTP client times out after 60 s.
+- #1947: no client follows a redirect (TypeScript, Python, Java, .NET, Ruby). A .NET caller's own `HttpClient` must set `AllowAutoRedirect = false`.
+- #1957, security (the 67th's server items):
+  - `roll_oidc::admits` is the one rule for all four workload gates (secrets' identities, roll-access's machine clients, roll apps, roll previews): a GitHub `pull_request_target` or `workflow_run` run passes only when the rule names `event_name`. Login audit rows keep capped run claims, never the token;
+  - a `leaked: true` report, a break-glass push and every GitHub App push roll code reads revoke roll's own tokens through `Access::revoke_leaked`;
+  - a decoy token's 401 answers first and records the hit afterwards;
+  - a leak scan never revokes a decoy (a push holding one is still blocked as a leak);
+  - a retired issuer key can be pulled from the audit digests' legacy list.
+
+In flight: nothing of roll secrets'. FIPS past step 1 waits on the user's four decisions:
+- MD5 and SHA-1 for non-security uses;
+- argon2 or PBKDF2;
+- Ed25519 or P-256;
+- the P-256 sealed box in all six clients at once.
+
+Ranked next:
+1. The sixty-eighth review (cold, read only). Candidates with no cold read lately:
+   - syncs to outside platforms (`syncs.rs` and its providers) and exports (`exports.rs`, `dead_exports`);
+   - the gateways and the intercept proxy's connection handling (`gateways.rs`, `intercept.rs`);
+   - Terraform, Ansible and the operator chart's defaults.
+2. Follow-ups:
+   - GitHub App pushes to repos not linked to a secrets project aren't scanned, so a roll token there isn't revoked (code-control);
+   - a Health warning for GitHub identities that name neither `event_name` nor `job_workflow_ref`;
+   - .NET: take a handler instead of an `HttpClient`, so redirects are off whatever the caller passes.
+3. The 65th's remaining gaps:
+   - transit RSA and ECDSA P-256 keys, and `auto_rotate_period`;
+   - renewing or cross-signing a root CA;
+   - one maker lookup per placeholder swap.
+4. FIPS past step 1, once the user decides.
+
 **State, 2026-12-05 15:05.** The sixty-fourth, sixty-fifth and sixty-sixth reviews are done. Every finding from them is fixed on main, including the sixty-sixth's five live security bugs. Landed since 09:05, each with main's CI green:
 - #1920, security (the 64th's item 4): environment protection and folder policies are a standing admin's, from a signed-in session (`.standing()` and `session_only`). So are applying and rolling back with `bypass`; rollback had no standing check before.
 - #1922: docs, the approval policies refuse a call through roll MCP too.

@@ -105,8 +105,9 @@ pub struct Field {
     /// The key the dashboard suggests (`DATABASE_URL`, `AWS_ACCESS_KEY_ID`).
     pub suggest: &'static str,
     /// Issued fields that come from one credential share its name (`key`: an access key's id
-    /// and secret). Secrets of one environment linked to the same resource and credential share
-    /// one issue: rotating one rotates them all, in one change.
+    /// and secret). Secrets of one folder linked to the same resource and credential share one
+    /// issue: rotating one rotates them all, in one change. Another folder gets its own
+    /// ([`crate::Secrets::shared_within`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub credential: Option<&'static str>,
 }
@@ -150,6 +151,25 @@ impl From<Error> for SourceFailed {
     }
 }
 
+/// What live reads asked their products during one resolve or digest, by what was asked: reading
+/// a resource's every field (a Postgres project's `url`, `host`, `user`…) asks its product once.
+/// Kept for that read only, so a later one sees a rotation. Answers hold credentials: never
+/// printed (no `Debug`), dropped with the read.
+#[derive(Default)]
+pub struct ReadMemo(std::collections::HashMap<String, Json>);
+
+impl ReadMemo {
+    /// `key`'s answer: the one asked before in this read, or `ask`'s (kept only when it succeeds).
+    pub fn get(&mut self, key: String, ask: impl FnOnce() -> Result<Json>) -> Result<Json> {
+        if let Some(j) = self.0.get(&key) {
+            return Ok(j.clone());
+        }
+        let j = ask()?;
+        self.0.insert(key, j.clone());
+        Ok(j)
+    }
+}
+
 pub trait LinkProvider: Send + Sync {
     fn kind(&self) -> &str;
     fn fields(&self) -> &[Field];
@@ -189,6 +209,12 @@ pub trait LinkProvider: Send + Sync {
     }
     /// The current value of a `live` field.
     fn read(&self, r#ref: &str, field: &str, link: &Link) -> Result<Value>;
+    /// [`LinkProvider::read`] as one of a resolve's or a digest's reads: a provider that reads
+    /// several fields from one answer of its product keeps that answer in `memo`.
+    fn read_in(&self, r#ref: &str, field: &str, link: &Link, memo: &mut ReadMemo) -> Result<Value> {
+        let _ = memo;
+        self.read(r#ref, field, link)
+    }
     /// A new credential for a `managed` or `dynamic` field's credential, labelled `label` in
     /// the product. `ttl_minutes` is set for a dynamic one (the product may enforce it too).
     fn issue(&self, r#ref: &str, credential: &str, link: &Link, label: &str, ttl_minutes: Option<u64>) -> Result<Issued> {

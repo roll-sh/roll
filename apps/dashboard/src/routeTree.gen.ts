@@ -21,9 +21,9 @@ import { Route as AppClientErrorsRouteImport } from './routes/app/client-errors'
 import { Route as AppDatabasesRouteImport } from './routes/app/databases'
 import { Route as AppDeployRouteImport } from './routes/app/deploy'
 import { Route as AppInvitesRouteImport } from './routes/app/invites'
+import { Route as AppPeopleRouteImport } from './routes/app/people'
 import { Route as AppStreamsRouteImport } from './routes/app/streams'
 import { Route as AppTasksRouteImport } from './routes/app/tasks'
-import { Route as AppTestersRouteImport } from './routes/app/testers'
 import { Route as OauthAuthorizeRouteImport } from './routes/oauth/authorize'
 import { Route as OauthDeviceRouteImport } from './routes/oauth/device'
 import { Route as ProductsIndexRouteImport } from './routes/products/index'
@@ -152,6 +152,11 @@ const AppInvitesRoute = AppInvitesRouteImport.update({
   path: '/app/invites',
   getParentRoute: () => rootRouteImport,
 } as any)
+const AppPeopleRoute = AppPeopleRouteImport.update({
+  id: '/app/people',
+  path: '/app/people',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const AppStreamsRoute = AppStreamsRouteImport.update({
   id: '/app/streams',
   path: '/app/streams',
@@ -160,11 +165,6 @@ const AppStreamsRoute = AppStreamsRouteImport.update({
 const AppTasksRoute = AppTasksRouteImport.update({
   id: '/app/tasks',
   path: '/app/tasks',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const AppTestersRoute = AppTestersRouteImport.update({
-  id: '/app/testers',
-  path: '/app/testers',
   getParentRoute: () => rootRouteImport,
 } as any)
 const OauthAuthorizeRoute = OauthAuthorizeRouteImport.update({
@@ -519,9 +519,9 @@ export interface FileRoutesByFullPath {
   '/app/databases': typeof AppDatabasesRoute
   '/app/deploy': typeof AppDeployRoute
   '/app/invites': typeof AppInvitesRoute
+  '/app/people': typeof AppPeopleRoute
   '/app/streams': typeof AppStreamsRoute
   '/app/tasks': typeof AppTasksRoute
-  '/app/testers': typeof AppTestersRoute
   '/oauth/authorize': typeof OauthAuthorizeRoute
   '/oauth/device': typeof OauthDeviceRoute
   '/products/$product': typeof ProductsProductRoute
@@ -602,9 +602,9 @@ export interface FileRoutesByTo {
   '/app/databases': typeof AppDatabasesRoute
   '/app/deploy': typeof AppDeployRoute
   '/app/invites': typeof AppInvitesRoute
+  '/app/people': typeof AppPeopleRoute
   '/app/streams': typeof AppStreamsRoute
   '/app/tasks': typeof AppTasksRoute
-  '/app/testers': typeof AppTestersRoute
   '/oauth/authorize': typeof OauthAuthorizeRoute
   '/oauth/device': typeof OauthDeviceRoute
   '/products/$product': typeof ProductsProductRoute
@@ -687,9 +687,9 @@ export interface FileRoutesById {
   '/app/databases': typeof AppDatabasesRoute
   '/app/deploy': typeof AppDeployRoute
   '/app/invites': typeof AppInvitesRoute
+  '/app/people': typeof AppPeopleRoute
   '/app/streams': typeof AppStreamsRoute
   '/app/tasks': typeof AppTasksRoute
-  '/app/testers': typeof AppTestersRoute
   '/oauth/authorize': typeof OauthAuthorizeRoute
   '/oauth/device': typeof OauthDeviceRoute
   '/products/$product': typeof ProductsProductRoute
@@ -773,9 +773,9 @@ export interface FileRouteTypes {
     | '/app/databases'
     | '/app/deploy'
     | '/app/invites'
+    | '/app/people'
     | '/app/streams'
     | '/app/tasks'
-    | '/app/testers'
     | '/oauth/authorize'
     | '/oauth/device'
     | '/products/$product'
@@ -856,9 +856,9 @@ export interface FileRouteTypes {
     | '/app/databases'
     | '/app/deploy'
     | '/app/invites'
+    | '/app/people'
     | '/app/streams'
     | '/app/tasks'
-    | '/app/testers'
     | '/oauth/authorize'
     | '/oauth/device'
     | '/products/$product'
@@ -940,9 +940,9 @@ export interface FileRouteTypes {
     | '/app/databases'
     | '/app/deploy'
     | '/app/invites'
+    | '/app/people'
     | '/app/streams'
     | '/app/tasks'
-    | '/app/testers'
     | '/oauth/authorize'
     | '/oauth/device'
     | '/products/$product'
@@ -1025,9 +1025,9 @@ export interface RootRouteChildren {
   AppDatabasesRoute: typeof AppDatabasesRoute
   AppDeployRoute: typeof AppDeployRoute
   AppInvitesRoute: typeof AppInvitesRoute
+  AppPeopleRoute: typeof AppPeopleRoute
   AppStreamsRoute: typeof AppStreamsRoute
   AppTasksRoute: typeof AppTasksRoute
-  AppTestersRoute: typeof AppTestersRoute
   OauthAuthorizeRoute: typeof OauthAuthorizeRoute
   OauthDeviceRoute: typeof OauthDeviceRoute
   ProductsProductRoute: typeof ProductsProductRoute
@@ -1167,6 +1167,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AppInvitesRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/app/people': {
+      id: '/app/people'
+      path: '/app/people'
+      fullPath: '/app/people'
+      preLoaderRoute: typeof AppPeopleRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/app/streams': {
       id: '/app/streams'
       path: '/app/streams'
@@ -1179,13 +1186,6 @@ declare module '@tanstack/react-router' {
       path: '/app/tasks'
       fullPath: '/app/tasks'
       preLoaderRoute: typeof AppTasksRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/app/testers': {
-      id: '/app/testers'
-      path: '/app/testers'
-      fullPath: '/app/testers'
-      preLoaderRoute: typeof AppTestersRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/oauth/authorize': {
@@ -1727,9 +1727,9 @@ const rootRouteChildren: RootRouteChildren = {
   AppDatabasesRoute: AppDatabasesRoute,
   AppDeployRoute: AppDeployRoute,
   AppInvitesRoute: AppInvitesRoute,
+  AppPeopleRoute: AppPeopleRoute,
   AppStreamsRoute: AppStreamsRoute,
   AppTasksRoute: AppTasksRoute,
-  AppTestersRoute: AppTestersRoute,
   OauthAuthorizeRoute: OauthAuthorizeRoute,
   OauthDeviceRoute: OauthDeviceRoute,
   ProductsProductRoute: ProductsProductRoute,

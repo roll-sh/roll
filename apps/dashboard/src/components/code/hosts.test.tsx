@@ -49,6 +49,9 @@ const connection = (over: Partial<HostConnection> = {}): HostConnection => ({
   label: null,
   created_by: "acme",
   created_at: T0,
+  account: null,
+  account_note: null,
+  product: null,
   repos: [],
   ...over,
 });
@@ -89,7 +92,7 @@ beforeEach(() => {
   vi.useFakeTimers({ shouldAdvanceTime: true });
   api.repos.mockResolvedValue([]);
   api.github.mockResolvedValue({ configured: false, app_slug: null, install_url: null, user_auth: false });
-  api.hosts.mockResolvedValue({ hosts: (["github", "gitlab", "bitbucket", "gitea", "azure", "git"] as const).map((k) => host(k)) });
+  api.hosts.mockResolvedValue({ hosts: (["github", "gitlab", "bitbucket", "bitbucket-dc", "gitea", "azure", "git"] as const).map((k) => host(k)) });
   api.hostConnections.mockResolvedValue({ connections: [] });
 });
 afterEach(() => vi.useRealTimers());
@@ -171,7 +174,7 @@ describe("an owner's connected hosts", () => {
   it("brings a repository in from a connection that has none yet, under that owner and on no project", async () => {
     const u = user();
     const onMade = vi.fn();
-    const forgejo = connection({ id: "hc_9", kind: "gitea", base_url: "https://git.example.com", scheme: null });
+    const forgejo = connection({ id: "hc_9", kind: "gitea", base_url: "https://git.example.com", scheme: null, product: "forgejo" });
     api.hostConnections.mockResolvedValue({ connections: [forgejo] });
     api.hostRepos.mockResolvedValue({ repos: [hostRepo({ path: "acme/site", id: "7" }), hostRepo({ path: "acme/web", id: "8", connected_repo: "acme/web" })], next: null });
     api.repo.mockRejectedValue(new ApiError("not found", 404, { error: "not found" }));
@@ -180,6 +183,8 @@ describe("an owner's connected hosts", () => {
     render(<HostConnections owner="acme" onMade={onMade} />);
 
     expect(await screen.findByText("No repository yet.")).toBeInTheDocument();
+    // roll learned which product the server is: named as it is, not "Gitea or Forgejo".
+    expect(screen.getAllByText("Forgejo").length).toBeGreaterThan(0);
     await u.click(screen.getByRole("button", { name: /Bring in a repository/ }));
     await act(() => vi.advanceTimersByTimeAsync(0));
     expect(await screen.findByText("Connected as acme/web")).toBeInTheDocument();

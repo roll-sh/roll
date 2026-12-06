@@ -1035,7 +1035,7 @@ async fn every_event_is_the_same_on_the_stream_and_in_webhooks() {
     assert_eq!(got["id"], r["id"]);
     assert_eq!(
         keys(&got),
-        sorted(vec!["id", "change", "revision", "head", "reviewer", "verdict", "body", "source", "outside", "url", "stale", "dismissed", "dismissed_by", "dismiss_reason", "created_at", "updated_at", "ai"])
+        sorted(vec!["id", "change", "revision", "head", "reviewer", "verdict", "body", "source", "outside", "decides", "url", "stale", "dismissed", "dismissed_by", "dismiss_reason", "created_at", "updated_at", "ai"])
     );
     let got = ev.next("thread").await;
     assert_eq!(got["id"], r["threads"][0]["id"]);
@@ -1049,11 +1049,11 @@ async fn every_event_is_the_same_on_the_stream_and_in_webhooks() {
     );
     assert_eq!(got["comments"][0]["body"], "why two?");
 
-    // queue = {state, paused, depth, batch}
+    // queue = {state, paused, depth, batch, trouble}
     a.ok("POST", &format!("{P}/queue/pause"), None).await;
-    assert_eq!(ev.next("queue").await, json!({ "state": "paused", "paused": true, "depth": 0, "batch": null }));
+    assert_eq!(ev.next("queue").await, json!({ "state": "paused", "paused": true, "depth": 0, "batch": null, "trouble": null }));
     a.ok("POST", &format!("{P}/queue/resume"), None).await;
-    assert_eq!(ev.next("queue").await, json!({ "state": "idle", "paused": false, "depth": 0, "batch": null }));
+    assert_eq!(ev.next("queue").await, json!({ "state": "idle", "paused": false, "depth": 0, "batch": null, "trouble": null }));
 
     // landed = {changeset, git_commit, ref, generation, message, author, change, files, at, count}
     let landed = a.ok("POST", &format!("/v1/code/changes/{id}/land"), None).await;

@@ -5,6 +5,7 @@ import { csvName, monthName, nanos, productLabel, quantity, statementCsv } from 
 import { Collapse } from "../agents/animated-height";
 import { btn } from "../ui";
 import { Card } from "./billing-month";
+import { Connecting } from "../ui";
 
 const STATE: Record<Statement["state"], string> = { open: "open", settled: "settled" };
 const INVOICE: Record<string, string> = { pending: "invoice pending", sent: "invoiced", manual: "invoiced by roll" };
@@ -29,9 +30,9 @@ export function Statements({ statements }: { statements: Statement[] | null }) {
   return (
     <Card id="statements" title="Statements" aside={statements?.length ? "past months" : undefined}>
       {statements === null ? (
-        <p className="px-4 pb-4 text-[12.5px] text-subtle">
-          <span className="shimmer">Reading past months…</span>
-        </p>
+        <div className="px-4 pb-4">
+          <Connecting shape="lines" rows={2} label="Reading past months…" />
+        </div>
       ) : statements.length === 0 ? (
         <p className="px-4 pb-4 text-[12.5px] text-subtle">No past months yet. A month&apos;s statement is settled an hour after it ends.</p>
       ) : (
@@ -76,39 +77,41 @@ export function StatementDetail({ s }: { s: Statement }) {
   const applied = nanos(s.included_applied_usd);
   return (
     <div className="px-4 pb-4" data-statement={s.period}>
-      <div className="overflow-x-auto rounded-lg border border-line">
-        <table className="w-full min-w-[520px] text-[12px]">
-          <thead>
-            <tr className="border-b border-line text-left text-[11px] text-subtle">
-              <th className="px-3 py-2 font-medium">Product</th>
-              <th className="px-3 py-2 font-medium">Resource</th>
-              <th className="px-3 py-2 text-right font-medium">Quantity</th>
-              <th className="px-3 py-2 text-right font-medium">Amount</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-line">
-            {s.lines.map((l, i) => (
-              <tr key={`${l.resource}-${i}`}>
-                <td className="px-3 py-1.5 text-muted">{productLabel(l.product)}</td>
-                <td className="px-3 py-1.5">
-                  <span className="block font-mono">{l.resource}</span>
-                  <span className="block text-[11px] text-subtle">{l.description}</span>
-                </td>
-                <td className="px-3 py-1.5 text-right font-mono whitespace-nowrap text-muted tabular-nums">{quantity(l)}</td>
-                <td className="px-3 py-1.5 text-right font-mono tabular-nums" title={`$${l.amount_usd}`}>
-                  {formatUsd(l.amount_usd)}
-                </td>
+      <div className="overflow-hidden rounded-lg border border-line">
+        <div className="scroll-fade-x overflow-x-auto">
+          <table className="w-full min-w-[520px] text-[12px]">
+            <thead>
+              <tr className="border-b border-line text-left text-[11px] text-subtle">
+                <th className="px-3 py-2 font-medium">Product</th>
+                <th className="px-3 py-2 font-medium">Resource</th>
+                <th className="px-3 py-2 text-right font-medium">Quantity</th>
+                <th className="px-3 py-2 text-right font-medium">Amount</th>
               </tr>
-            ))}
-            {s.lines.length === 0 && (
-              <tr>
-                <td colSpan={4} className="px-3 py-2 text-subtle">
-                  No usage this month.
-                </td>
-              </tr>
-            )}
-          </tbody>
-        </table>
+            </thead>
+            <tbody className="divide-y divide-line">
+              {s.lines.map((l, i) => (
+                <tr key={`${l.resource}-${i}`}>
+                  <td className="px-3 py-1.5 text-muted">{productLabel(l.product)}</td>
+                  <td className="px-3 py-1.5">
+                    <span className="block font-mono">{l.resource}</span>
+                    <span className="block text-[11px] text-subtle">{l.description}</span>
+                  </td>
+                  <td className="px-3 py-1.5 text-right font-mono whitespace-nowrap text-muted tabular-nums">{quantity(l)}</td>
+                  <td className="px-3 py-1.5 text-right font-mono tabular-nums" title={`$${l.amount_usd}`}>
+                    {formatUsd(l.amount_usd)}
+                  </td>
+                </tr>
+              ))}
+              {s.lines.length === 0 && (
+                <tr>
+                  <td colSpan={4} className="px-3 py-2 text-subtle">
+                    No usage this month.
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
       </div>
       <dl className="mt-3 ml-auto max-w-xs space-y-1 text-[12.5px]">
         <Total label="Usage" amount={s.usage_usd} />

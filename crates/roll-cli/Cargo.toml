@@ -86,6 +86,9 @@ roll-secrets-wrap.workspace = true
 # `roll secrets scan`: the credential detectors and the allow-list's globs roll code's landings use.
 roll-auth.workspace = true
 code-review.workspace = true
+# `roll code`'s fallback to GitLab, Bitbucket, Gitea and Azure DevOps while roll is down: roll's
+# own clients for them.
+code-forge.workspace = true
 
 # `roll agent up` (the daemon: PTYs, process groups) and `roll code`'s GitHub fallback: Linux and
 # macOS only. On Windows they say so.
@@ -114,6 +117,8 @@ async-trait.workspace = true
 roll-cluster.workspace = true
 # `tests/token.rs`: scoped tokens behind the real gate in process.
 roll-access.workspace = true
+# `tests/accounts.rs`: roll's accounts behind the real gate in process.
+roll-accounts.workspace = true
 roll-workspace.workspace = true
 # `tests/billing.rs`: roll billing's router in process, with a fake Stripe.
 roll-billing.workspace = true

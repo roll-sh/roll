@@ -6,6 +6,7 @@ pub mod agents;
 pub mod ai;
 pub mod api;
 pub mod broken;
+pub mod ci;
 pub mod chatops;
 pub mod checkout;
 pub mod cluster;
@@ -122,6 +123,8 @@ pub struct Config {
     /// roll-hosted sandboxes for roll code agents: the backend, sizes and limits
     /// (`agents::sandbox::SandboxConfig::from_env`).
     pub sandboxes: agents::sandbox::SandboxConfig,
+    /// How roll CI tries again when it couldn't run a check itself (docs/code/ci-decisions.md).
+    pub ci_retry: ci::Retry,
 }
 
 /// What `Debug` shows for a key, a token or a secret.
@@ -158,6 +161,7 @@ impl std::fmt::Debug for Config {
             git_memory_wait,
             repo_idle_release,
             sandboxes,
+            ci_retry,
         } = self;
         f.debug_struct("Config")
             .field("home", home)
@@ -187,6 +191,7 @@ impl std::fmt::Debug for Config {
             .field("git_memory_wait", git_memory_wait)
             .field("repo_idle_release", repo_idle_release)
             .field("sandboxes", sandboxes)
+            .field("ci_retry", ci_retry)
             .finish()
     }
 }
@@ -285,6 +290,7 @@ impl Config {
             git_memory_wait: std::time::Duration::from_secs(30),
             repo_idle_release: std::time::Duration::from_secs(30 * 60),
             sandboxes: agents::sandbox::SandboxConfig::default(),
+            ci_retry: ci::Retry::default(),
         }
     }
 }
@@ -539,8 +545,8 @@ pub struct Code {
     pub(crate) org_reach: std::sync::OnceLock<Arc<dyn OrgReach>>,
     pub(crate) queues: queue::Queues,
     pub(crate) settings_cache: Mutex<HashMap<String, SettingsAt>>,
-    /// Checks failing on a head the queue built a batch on.
-    pub(crate) baselines: Cache<(String, ChangesetId), Arc<std::collections::BTreeSet<String>>>,
+    /// What roll couldn't run, per (repo, `queue` or `main`), on this node ([`ci::Trouble`]).
+    pub(crate) ci_troubles: Mutex<HashMap<(String, &'static str), ci::Trouble>>,
     /// `.roll/review.yaml` and CODEOWNERS per repo, at the default head they were read at.
     pub(crate) review_configs: Mutex<HashMap<String, Arc<review::ReviewConfig>>>,
     /// What review rules need to know about a change's diff, per (repo, merge base, head).
@@ -697,7 +703,7 @@ impl Code {
             org_reach: std::sync::OnceLock::new(),
             queues: queue::Queues::default(),
             settings_cache: Mutex::new(HashMap::new()),
-            baselines: Cache::new(1024),
+            ci_troubles: Mutex::new(HashMap::new()),
             review_configs: Mutex::new(HashMap::new()),
             review_facts: Cache::new(16_384),
             leak_facts: Cache::new(16_384),

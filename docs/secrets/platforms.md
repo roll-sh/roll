@@ -179,12 +179,17 @@ The rules for all of them are in ["Kubernetes"](../secrets.md#kubernetes).
      --subject system:serviceaccount:roll-system:roll-secrets-operator --for-env production
    ```
 
-2. Install the operator:
+2. Install the operator, granted only the namespaces it keeps (a Role in each, nothing
+   cluster-wide):
 
    ```sh
    helm install roll-secrets sdk/kubernetes-operator/chart -n roll-system --create-namespace \
-     --set roll.apiUrl=https://roll.example.com --set roll.identity=idn_…
+     --set roll.apiUrl=https://roll.example.com --set roll.identity=idn_… \
+     --set 'watchNamespaces={apps}' --set 'roll.namespaces={apps}'
    ```
+
+   Left out, `watchNamespaces` keeps every namespace's RollSecrets through a ClusterRole (any
+   Secret, a token for any service account): only for namespaces you can't list ahead.
 
 3. Add a `RollSecret`. The operator keeps a Secret of the same name in step with the folder:
 

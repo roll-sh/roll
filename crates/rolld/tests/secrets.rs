@@ -1388,6 +1388,10 @@ async fn each_service_reads_its_own_folder_and_its_variables_move_there_as_the_c
         let url = format!("{secrets}/secrets?path=/services/{worker}");
         async move { r.get(&url).await.as_array().unwrap().iter().map(|s| s["key"].as_str().unwrap().to_string()).collect::<Vec<_>>() }
     };
+    // A reference into another service's folder is a way to read it: roll secrets' reveal there.
+    let blind = token("blind", json!({ "read": "allow", "write": "allow" })).await;
+    let (s, e) = as_token(blind, reqwest::Method::PATCH, format!("{}/variables", env(&web)), Some(json!({ "set": { "CACHE": "${{ worker.WORKER_ONLY }}" } }))).await;
+    assert!(s == 403 && e.contains("WORKER_ONLY"), "{s} {e}");
 
     // Someone who may only read roll secrets: refused, and nothing moves.
     let reader = token("reader", json!({ "read": "allow", "reveal": "allow" })).await;
@@ -1471,6 +1475,41 @@ async fn each_service_reads_its_own_folder_and_its_variables_move_there_as_the_c
     assert!(audit.to_string().contains("may not delete"), "the audit log names it: {audit}");
 }
 
+/// A token whose roll secrets reveal stops at a service's own folder sets a reference to another
+/// folder of the service's environment: refused, since it's read as its setter may, never as the
+/// service's runtime (roll secrets' 70th review, §2). One to its own folder is bound to it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_variables_reference_reads_only_what_its_setter_may_reveal() {
+    // With search: the harness reads every rolld's search address.
+    let rolld = Rolld::start("apps,search", false).await;
+    let r = &rolld;
+    let project = Project::new(r).await.id;
+    let svc = r.post("/v1/apps/services", json!({ "project": project, "name": "api", "source": { "kind": "upload" } })).await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    let env = format!("/v1/apps/services/{id}/environments/production");
+    r.call(reqwest::Method::PUT, &env, Some(json!({}))).await;
+    let secrets = format!("/v1/secrets/projects/{project}/environments/production/secrets");
+    r.call(reqwest::Method::PUT, &format!("{secrets}/ROOT_TOKEN?path=/admin"), Some(json!({ "value": "fake-root-token" }))).await;
+    r.call(reqwest::Method::PUT, &format!("{secrets}/API_KEY?path=/services/{id}"), Some(json!({ "value": "fake-api-key" }))).await;
+    let rules = json!([
+        { "product": "secrets", "resources": [{ "project": project }], "environments": ["production"], "paths": [format!("/services/{id}")], "actions": { "read": "allow", "reveal": "allow" } },
+        { "product": "apps", "resources": "*", "actions": { "read": "allow", "write": "allow", "deploy": "allow" } },
+    ]);
+    let token = r.post("/v1/access/tokens", json!({ "name": "api-deployer", "rules": rules })).await["token"].as_str().unwrap().to_string();
+    let set = |value: String| {
+        let rb = r.http.patch(format!("{}{env}/variables", r.api)).bearer_auth(&token).json(&json!({ "set": { "X": value } }));
+        async move {
+            let a = rb.send().await.unwrap();
+            (a.status().as_u16(), a.text().await.unwrap())
+        }
+    };
+    let (s, e) = set("roll://production/admin/ROOT_TOKEN".into()).await;
+    assert_eq!(s, 403, "{e}");
+    assert!(!e.contains("fake-root-token"), "never a value: {e}");
+    let (s, e) = set(format!("roll://production/services/{id}/API_KEY")).await;
+    assert_eq!(s, 200, "{e}");
+}
+
 /// A service's links become roll secrets' own links in its folder (docs/apps/links-in-secrets.md):
 /// the move puts a linked Redis's (and, with Docker, a Postgres's) URL in production's
 /// `/services/<id>` as a live link that's never inherited (`no-inherit`), the service reads the
@@ -1478,12 +1517,16 @@ async fn each_service_reads_its_own_folder_and_its_variables_move_there_as_the_c
 /// production's: a preview that branched nothing gets none. A caller who may not link the
 /// resource moves the variables without the links; another service's `${{ web.REDIS_URL }}` never
 /// reads a link's key; an environment with data of its own gets its branches' URLs. Unlinking
-/// deletes the folder's keys.
+/// deletes the folder's keys, and a managed key's credential at once. A linked bucket's access key, a credential of the link's own, is
+/// issued by roll secrets per environment and per service: production's and staging's differ, a
+/// second service linking the bucket gets its own (rotating web's never ends it), a preview gets
+/// neither, and the link's old shared key is revoked once nothing that may hold it runs (with
+/// Docker: not while a deployment made before the move still runs).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_links_url_moves_into_the_folder_and_a_preview_gets_its_branchs_never_productions() {
     let docker = std::env::var("ROLL_SECRETS_DOCKER").is_ok_and(|v| v == "1");
     // With search: the harness reads every rolld's search address.
-    let r = &Rolld::start(if docker { "postgres,apps,redis,search" } else { "apps,redis,search" }, docker).await;
+    let r = &Rolld::start(if docker { "postgres,apps,redis,search,storage" } else { "apps,redis,search,storage" }, docker).await;
     let project = Project::new(r).await.id;
     let svc = r.post("/v1/apps/services", json!({ "project": project, "name": "web", "source": { "kind": "upload" } })).await;
     let web = svc["id"].as_str().unwrap().to_string();
@@ -1503,12 +1546,25 @@ async fn a_links_url_moves_into_the_folder_and_a_preview_gets_its_branchs_never_
         r.call(reqwest::Method::PUT, &format!("/v1/apps/services/{web}/links/postgres/{db}"), Some(json!({}))).await;
         linked.push(("postgres", db, "DATABASE_URL"));
     }
+    // A bucket: its access key is the link's own credential, made once by roll apps until the move.
+    r.post("/v1/storage/buckets", json!({ "name": "assets" })).await;
+    on_canvas("bucket", "assets".to_string()).await;
+    r.call(reqwest::Method::PUT, &format!("/v1/apps/services/{web}/links/bucket/assets"), Some(json!({}))).await;
+    let storage = r.get("/v1/storage").await;
+    let (endpoint, region) = (storage["endpoint"].as_str().unwrap().to_string(), storage["region"].as_str().unwrap().to_string());
+    let key_of = |v: &Value| (v["AWS_ACCESS_KEY_ID"].as_str().unwrap_or_default().to_string(), v["AWS_SECRET_ACCESS_KEY"].as_str().unwrap_or_default().to_string());
+    let puts = |k: (String, String)| {
+        let (endpoint, region) = (endpoint.clone(), region.clone());
+        async move { s3_puts(&endpoint, &region, &k.0, &k.1).await }
+    };
     let values = |e: &str| {
         let url = format!("{}/variables/values", env(e));
         async move { r.get(&url).await }
     };
     r.call(reqwest::Method::PATCH, &format!("{}/variables", env("production")), Some(json!({ "set": { "LOG_LEVEL": "debug" } }))).await;
     let before = values("production").await;
+    let shared = key_of(&before);
+    assert!(puts(shared.clone()).await, "the link's own key writes the bucket: {before}");
     let secrets = format!("/v1/secrets/projects/{project}/environments");
     let folder_has = |name: &'static str| {
         let url = format!("{secrets}/production/secrets?path=/services/{web}");
@@ -1548,6 +1604,28 @@ async fn a_links_url_moves_into_the_folder_and_a_preview_gets_its_branchs_never_
     if docker {
         assert_eq!(after["PGHOST"], before["PGHOST"], "the URL's parts come with it");
     }
+    // The bucket's key is production's own now, issued by roll secrets into the folder (managed,
+    // never inherited), and the link's shared one goes once nothing that may hold it runs.
+    let key = folder.as_array().unwrap().iter().find(|k| k["key"] == "AWS_ACCESS_KEY_ID").unwrap_or_else(|| panic!("the bucket's key is in production's folder: {folder}"));
+    assert_eq!((key["link"]["kind"].as_str(), key["link"]["mode"].as_str()), (Some("bucket"), Some("managed")), "{key}");
+    assert!(key["tags"].as_array().unwrap().iter().any(|t| t == "no-inherit"), "never inherited: {key}");
+    let production_key = key_of(&after);
+    assert!(production_key.0 != shared.0 && puts(production_key.clone()).await, "production's own key: {after}");
+    let began = Instant::now();
+    while puts(shared.clone()).await {
+        assert!(began.elapsed() < Duration::from_secs(60), "the shared key is revoked once nothing holds it");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    // Rotating the link rotates production's key in roll secrets; the previous one is retired once
+    // nothing that may hold it runs (nothing does here).
+    let rot = r.post(&format!("/v1/apps/services/{web}/links/bucket/assets/rotate"), json!({})).await;
+    let rotated_key = key_of(&values("production").await);
+    assert!(rotated_key.0 != production_key.0 && puts(rotated_key).await, "the new key works: {rot}");
+    let began = Instant::now();
+    while puts(production_key.clone()).await {
+        assert!(began.elapsed() < Duration::from_secs(60), "the previous key is retired");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
     // Another service's reference never reads them: a link's keys aren't web's own variables.
     let worker = r.post("/v1/apps/services", json!({ "project": project, "name": "worker", "source": { "kind": "upload" } })).await["id"].as_str().unwrap().to_string();
     let worker_env = format!("/v1/apps/services/{worker}/environments/production");
@@ -1555,6 +1633,24 @@ async fn a_links_url_moves_into_the_folder_and_a_preview_gets_its_branchs_never_
     r.call(reqwest::Method::PATCH, &format!("{worker_env}/variables"), Some(json!({ "set": { "CACHE": "${{ web.REDIS_URL }}" } }))).await;
     let w = r.get(&format!("{worker_env}/variables/values")).await;
     assert!(!w.to_string().contains(after["REDIS_URL"].as_str().unwrap()), "never web's link key: {w}");
+    // worker links the bucket too: once its variables move, its folder's key is its own (roll
+    // secrets shares an issued credential only within one folder), and rotating web's link ends
+    // web's previous key, never worker's.
+    r.call(reqwest::Method::PUT, &format!("/v1/apps/services/{worker}/links/bucket/assets"), Some(json!({}))).await;
+    let moved = r.post(&format!("{worker_env}/variables/move"), json!({})).await;
+    assert!(moved["links"].as_array().is_some_and(|l| l.iter().any(|n| n == "AWS_ACCESS_KEY_ID")), "{moved}");
+    let web_key = key_of(&values("production").await);
+    let worker_key = key_of(&r.get(&format!("{worker_env}/variables/values")).await);
+    assert!(worker_key.0 != web_key.0 && puts(worker_key.clone()).await, "worker's own key");
+    let rot = r.post(&format!("/v1/apps/services/{web}/links/bucket/assets/rotate"), json!({})).await;
+    let web_rotated = key_of(&values("production").await);
+    assert!(web_rotated.0 != web_key.0 && puts(web_rotated).await, "web's new key works: {rot}");
+    let began = Instant::now();
+    while puts(web_key.clone()).await {
+        assert!(began.elapsed() < Duration::from_secs(60), "web's previous key is retired");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert!(puts(worker_key).await, "worker's key keeps working after web's rotation");
 
     // A preview based on production, as roll previews makes it: its branches' URLs as its own
     // keys, and what it branched named.
@@ -1578,10 +1674,11 @@ async fn a_links_url_moves_into_the_folder_and_a_preview_gets_its_branchs_never_
         assert_eq!(v[name].as_str(), Some(branch_url(name).as_str()), "{name} is the branch's: {v}");
         assert_ne!(v[name], after[name], "never production's");
     }
+    assert!(v.get("AWS_ACCESS_KEY_ID").is_none() && v.get("AWS_SECRET_ACCESS_KEY").is_none(), "none of production's bucket key: {v}");
     // One that branched nothing reads none of production's links either.
     preview("pv-2", vec![], vec![]).await;
     let v = values("pv-2").await;
-    for (_, _, name) in &linked {
+    for (_, _, name) in linked.iter().map(|(k, i, n)| (*k, i.clone(), *n)).chain([("bucket", String::new(), "AWS_ACCESS_KEY_ID")]) {
         assert!(v.get(name).is_none(), "{name} isn't inherited: {v}");
     }
 
@@ -1590,6 +1687,9 @@ async fn a_links_url_moves_into_the_folder_and_a_preview_gets_its_branchs_never_
     r.call(reqwest::Method::PUT, &env("staging"), Some(json!({}))).await;
     let s = r.post(&format!("{}/variables/move", env("staging")), json!({})).await;
     assert!(s["links"].as_array().is_some_and(|l| l.iter().any(|n| n == "REDIS_URL")), "{s}");
+    // Its own bucket key, issued for staging: never production's.
+    let staging_key = key_of(&values("staging").await);
+    assert!(staging_key.0 != production_key.0 && staging_key.0 != shared.0 && puts(staging_key).await, "staging's own key");
     r.call(reqwest::Method::PUT, &env("staging"), Some(json!({ "data": "branch" }))).await;
     let v = values("staging").await;
     for (_, _, name) in &linked {
@@ -1603,11 +1703,109 @@ async fn a_links_url_moves_into_the_folder_and_a_preview_gets_its_branchs_never_
     assert!(!folder_has("REDIS_URL").await);
     r.call(reqwest::Method::PUT, &link, Some(json!({}))).await;
     assert!(folder_has("REDIS_URL").await);
+    let linked_key = key_of(&values("production").await);
+    assert!(puts(linked_key.clone()).await, "production's key works while linked");
+    r.call(reqwest::Method::DELETE, &format!("/v1/apps/services/{web}/links/bucket/assets"), None).await;
+    assert!(!folder_has("AWS_ACCESS_KEY_ID").await && !folder_has("AWS_SECRET_ACCESS_KEY").await, "unlinked, the bucket's keys go");
+    // And their credential with them, at once: no grace after an unlink.
+    let began = Instant::now();
+    while puts(linked_key.clone()).await {
+        assert!(began.elapsed() < Duration::from_secs(60), "an unlinked key stops working");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    if docker {
+        shared_key_waits_for_its_instances(r, &project, &puts).await;
+    }
     // Deleting the service takes its link keys at once (the folder itself goes at the purge).
     r.call(reqwest::Method::DELETE, &format!("/v1/apps/services/{web}"), None).await;
     for (_, _, name) in &linked {
         assert!(!folder_has(name).await, "{name} went with the service");
     }
+}
+
+/// A bucket link's shared key, handed over to roll secrets by the move, keeps working while a
+/// deployment made with it runs, and is revoked once a redeploy replaced it. The deployment that
+/// holds it is a token's that may deploy but not write roll secrets, so its link stayed roll apps'.
+async fn shared_key_waits_for_its_instances<F: std::future::Future<Output = bool>>(r: &Rolld, project: &str, puts: &impl Fn((String, String)) -> F) {
+    let start = "mkdir -p /tmp/w; httpd -f -p $PORT -h /tmp/w";
+    let svc = r.post("/v1/apps/services", json!({ "project": project, "name": "box", "source": { "kind": "image", "image": "busybox:1.37" }, "run": { "port": 8080, "start": start, "memory_mb": 256, "cpu": 0.5 } })).await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    // Its instances, and the project network's link relays and the network itself, removed
+    // whatever happens: they outlive rolld.
+    struct Gone(String, String);
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            let docker = |args: &[&str]| Command::new("docker").args(args).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+            let mut names: Vec<String> = docker(&["ps", "-a", "--filter", &format!("label=sh.roll.apps={}", self.0), "--format", "{{.Names}}"]).split_whitespace().map(String::from).collect();
+            names.extend(docker(&["network", "inspect", &self.1, "-f", "{{range .Containers}}{{.Name}} {{end}}"]).split_whitespace().map(String::from));
+            for name in names.iter().filter(|n| n.starts_with("roll-")) {
+                docker(&["rm", "-f", "-v", name]);
+            }
+            docker(&["network", "rm", &self.1]);
+        }
+    }
+    let _gone = Gone(id.clone(), format!("roll-apps-net-{}-production", project.strip_prefix("prj_").unwrap_or(project)));
+    let env = format!("/v1/apps/services/{id}/environments/production");
+    let live = |deploy: String| {
+        let url = format!("{env}/deploys/{deploy}");
+        async move {
+            let began = Instant::now();
+            loop {
+                let d = r.get(&url).await;
+                match d["status"].as_str().unwrap_or_default() {
+                    "active" => break,
+                    "queued" | "building" | "deploying" => assert!(began.elapsed() < Duration::from_secs(240), "the deploy never ended: {d}"),
+                    _ => panic!("the deploy failed: {d}"),
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        }
+    };
+    live(svc["environments"][0]["latest"]["id"].as_str().unwrap().to_string()).await;
+    let rules = json!([
+        { "product": "apps", "resources": "*", "actions": { "read": "allow", "write": "allow", "deploy": "allow" } },
+        { "product": "storage", "resources": "*", "actions": { "read": "allow", "reveal": "allow" } },
+    ]);
+    let apps_only = r.post("/v1/access/tokens", json!({ "name": "apps-only", "rules": rules })).await["token"].as_str().unwrap().to_string();
+    let a = r.http.put(format!("{}/v1/apps/services/{id}/links/bucket/assets", r.api)).bearer_auth(&apps_only).json(&json!({})).send().await.unwrap();
+    assert!(a.status().is_success(), "{}", a.text().await.unwrap());
+    let a = r.http.post(format!("{}{env}/deploys", r.api)).bearer_auth(&apps_only).json(&json!({})).send().await.unwrap();
+    let held: Value = a.json().await.unwrap();
+    live(held["id"].as_str().unwrap_or_else(|| panic!("{held}")).to_string()).await;
+    let v = r.get(&format!("{env}/variables/values")).await;
+    let shared = (v["AWS_ACCESS_KEY_ID"].as_str().unwrap().to_string(), v["AWS_SECRET_ACCESS_KEY"].as_str().unwrap().to_string());
+    assert!(puts(shared.clone()).await, "the deployment runs with the link's own key");
+    let moved = r.post(&format!("{env}/variables/move"), json!({})).await;
+    assert!(moved["links"].as_array().is_some_and(|l| l.iter().any(|n| n == "AWS_ACCESS_KEY_ID")), "{moved}");
+    // Two revocation passes (every ten seconds): the running deployment still holds it.
+    tokio::time::sleep(Duration::from_secs(21)).await;
+    assert!(puts(shared.clone()).await, "kept while the deployment made with it runs");
+    let from_folder = r.post(&format!("{env}/deploys"), json!({})).await["id"].as_str().unwrap().to_string();
+    live(from_folder.clone()).await;
+    let began = Instant::now();
+    while puts(shared.clone()).await {
+        assert!(began.elapsed() < Duration::from_secs(120), "revoked once the old deployment is gone");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    // Rotating the link: roll secrets rotates box's key and box is redeployed with the new one;
+    // the previous one is retired only once the deployment that ran with it has no instance left.
+    let key = |v: &Value| (v["AWS_ACCESS_KEY_ID"].as_str().unwrap().to_string(), v["AWS_SECRET_ACCESS_KEY"].as_str().unwrap().to_string());
+    let previous = key(&r.get(&format!("{env}/variables/values")).await);
+    let rot = r.post(&format!("/v1/apps/services/{id}/links/bucket/assets/rotate"), json!({})).await;
+    let rotated = key(&r.get(&format!("{env}/variables/values")).await);
+    assert!(rotated.0 != previous.0 && puts(rotated).await, "the new key works: {rot}");
+    let began = Instant::now();
+    loop {
+        let works = puts(previous.clone()).await;
+        let running = r.get(&env).await["instances"].as_array().unwrap().iter().any(|i| i["deployment"] == from_folder.as_str());
+        if !works {
+            assert!(!running, "retired while {from_folder} still had an instance");
+            break;
+        }
+        assert!(began.elapsed() < Duration::from_secs(120), "the previous key is retired once its deployment is gone");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    r.call(reqwest::Method::DELETE, &format!("/v1/apps/services/{id}"), None).await;
 }
 
 /// A production deploy writes roll secrets as its caller (the env store): roll apps moves the

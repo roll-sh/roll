@@ -45,7 +45,7 @@ export function ComparePlans({
   const cell = (p: Plan) => (current(p) ? "bg-fg/[0.03]" : "");
   return (
     <Card id="plans" title="Compare plans" aside="list prices, no discounts">
-      <div className="overflow-x-auto border-t border-line">
+      <div className="scroll-fade-x overflow-x-auto border-t border-line">
         <table className="w-full min-w-[720px] border-collapse text-[12.5px]">
           <thead>
             <tr>
