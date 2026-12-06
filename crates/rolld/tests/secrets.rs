@@ -472,7 +472,7 @@ async fn links_resolve_to_working_credentials_and_follow_rotations_in_every_prod
     r.post(&format!("/v1/secrets/projects/{}/environments/production/changes", p.id), json!({ "ops": [{ "op": "set", "key": "FEATURE_URL", "link": link }] })).await;
     let resolved = r.post(&format!("/v1/secrets/projects/{}/environments/production/resolve", p.id), json!({ "consumer": "app:web" })).await;
     let lease = resolved["leases"][0].as_str().unwrap_or_else(|| panic!("{resolved}")).to_string();
-    r.call(reqwest::Method::DELETE, &format!("/v1/projects/{pid}/branches/{}", feature["id"].as_str().unwrap()), None).await;
+    r.call(reqwest::Method::DELETE, &format!("/v1/projects/{pid}/branches/{}", feature["branch"]["id"].as_str().unwrap()), None).await;
     r.call(reqwest::Method::DELETE, &format!("/v1/secrets/projects/{}/leases/{lease}", p.id), None).await;
     let audit = r.get(&format!("/v1/secrets/projects/{}/audit?action=lease.revoke", p.id)).await;
     assert!(audit.to_string().contains(&format!("{lease} ended with postgres {pid}: what it was issued on is gone")), "{audit}");
