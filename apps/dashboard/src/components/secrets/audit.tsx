@@ -230,6 +230,23 @@ export function Streams() {
   const [made, setMade] = useState<{ host: string; secret: string } | null>(null);
   const [copied, setCopied] = useState(false);
   const [deleting, setDeleting] = useState<string | null>(null);
+  /** The stream whose Pause is being confirmed: a SIEM that stops getting rows is what an intruder wants. */
+  const [pausing, setPausing] = useState<string | null>(null);
+  /** Streams with a call in flight: one click is one call (a double click paused and resumed). */
+  const [inFlight, setInFlight] = useState<ReadonlySet<string>>(() => new Set());
+  const run = (s: Sink, call: () => Promise<unknown>) => {
+    if (inFlight.has(s.id)) return;
+    setInFlight((m) => new Set(m).add(s.id));
+    call()
+      .catch((e) => setError(errorText(e)))
+      .finally(() =>
+        setInFlight((m) => {
+          const next = new Set(m);
+          next.delete(s.id);
+          return next;
+        }),
+      );
+  };
   // A test event's answer, by sink.
   const [tested, setTested] = useState<Record<string, string>>({});
   // An HTTPS endpoint, or a roll bucket, search index or stream topic of this project's canvas.
@@ -255,21 +272,9 @@ export function Streams() {
       setBusy(false);
     }
   };
-  const del = (s: Sink) =>
-    api.deleteSink(s.id).then(
-      () => (setDeleting(null), sinks.reload()),
-      (e) => setError(errorText(e)),
-    );
-  const pause = (s: Sink) =>
-    api.pauseSink(s.id, s.status !== "paused").then(
-      () => sinks.reload(),
-      (e) => setError(errorText(e)),
-    );
-  const test = (s: Sink) =>
-    api.testSink(s.id).then(
-      (t) => (setTested((m) => ({ ...m, [s.id]: t.ok ? "took the test event" : `didn't take the test event: ${t.error ?? ""}` })), sinks.reload()),
-      (e) => setError(errorText(e)),
-    );
+  const del = (s: Sink) => run(s, () => api.deleteSink(s.id).then(() => (setDeleting(null), sinks.reload())));
+  const pause = (s: Sink, paused: boolean) => run(s, () => api.pauseSink(s.id, paused).then(() => (setPausing(null), sinks.reload())));
+  const test = (s: Sink) => run(s, () => api.testSink(s.id).then((t) => (setTested((m) => ({ ...m, [s.id]: t.ok ? "took the test event" : `didn't take the test event: ${t.error ?? ""}` })), sinks.reload())));
   const statusText = (s: Sink) => (s.status === "new" ? "nothing sent yet" : s.status === "closing" ? "deleted: taking its last rows" : s.status === "error" && s.failing_since ? `failing, first ${ago(s.failing_since)}` : s.status);
 
   return (
@@ -383,19 +388,37 @@ export function Streams() {
                 <span className="ml-auto text-[11px] text-subtle">
                   {s.delivered_at ? `last delivered ${ago(s.delivered_at)}` : `added ${ago(s.created_at)}`} · <ActorMark who={s.created_by} />
                 </span>
-                {s.status !== "closing" && (
-                  <span className="flex gap-1">
-                    <button className={ghost} onClick={() => void test(s)} aria-label={`Send a test event to ${host(s.url)}`} title="Send a test event">
-                      <Send className="size-3.5" />
+                {pausing === s.id && s.status !== "paused" ? (
+                  <span className="flex items-center gap-1">
+                    <span className="text-[11.5px] text-muted">{host(s.url)} gets no rows until it&apos;s resumed.</span>
+                    <button className={dangerButton} disabled={inFlight.has(s.id)} onClick={() => pause(s, true)}>
+                      Pause
                     </button>
-                    <button className={ghost} onClick={() => void pause(s)} aria-label={`${s.status === "paused" ? "Resume" : "Pause"} the stream to ${host(s.url)}`} title={s.status === "paused" ? "Resume: it takes every row since it paused" : "Pause: it holds the rows until you resume it"}>
-                      {s.status === "paused" ? <Play className="size-3.5" /> : <Pause className="size-3.5" />}
+                    <button className={ghost} onClick={() => setPausing(null)}>
+                      Keep sending
                     </button>
                   </span>
+                ) : (
+                  s.status !== "closing" && (
+                    <span className="flex gap-1">
+                      <button className={ghost} disabled={inFlight.has(s.id)} onClick={() => test(s)} aria-label={`Send a test event to ${host(s.url)}`} title="Send a test event">
+                        <Send className="size-3.5" />
+                      </button>
+                      <button
+                        className={ghost}
+                        disabled={inFlight.has(s.id)}
+                        onClick={() => (s.status === "paused" ? pause(s, false) : setPausing(s.id))}
+                        aria-label={`${s.status === "paused" ? "Resume" : "Pause"} the stream to ${host(s.url)}`}
+                        title={s.status === "paused" ? "Resume: it takes every row since it paused" : "Pause: it holds the rows until you resume it (asks first)"}
+                      >
+                        {s.status === "paused" ? <Play className="size-3.5" /> : <Pause className="size-3.5" />}
+                      </button>
+                    </span>
+                  )
                 )}
-                {deleting === s.id ? (
+                {pausing === s.id && s.status !== "paused" ? null : deleting === s.id ? (
                   <span className="flex gap-1">
-                    <button className={dangerButton} onClick={() => del(s)}>
+                    <button className={dangerButton} disabled={inFlight.has(s.id)} onClick={() => del(s)}>
                       Delete
                     </button>
                     <button className={ghost} onClick={() => setDeleting(null)}>
