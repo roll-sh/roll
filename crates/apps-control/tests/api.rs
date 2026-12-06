@@ -9142,7 +9142,7 @@ async fn variables_move_into_the_services_folder_and_a_deploy_from_it_drops_roll
             true
         }
         // Production is protected: the first write opens a request, which is applied by hand.
-        async fn write_folder(&self, _: apps_control::integrations::Asker<'_>, _: &str, _: &str, _: &str, set: Vec<FolderVar>, _: Vec<String>, _: &str) -> anyhow::Result<FolderWrite> {
+        async fn write_folder(&self, _: apps_control::integrations::Asker<'_>, _: &str, _: &str, _: &str, set: Vec<FolderVar>, _: Vec<String>, _: bool, _: &str) -> anyhow::Result<FolderWrite> {
             let set = set.into_iter().map(|v| (v.name, v.value, v.sensitive));
             if ASKED.lock().is_empty() && KEYS.lock().is_empty() {
                 ASKED.lock().extend(set);
@@ -9227,7 +9227,7 @@ async fn a_link_to_a_template_database_reads_its_credentials_after_they_move() {
         async fn folder_available(&self, _: &str, _: &str, _: &str) -> bool {
             true
         }
-        async fn write_folder(&self, _: apps_control::integrations::Asker<'_>, _: &str, _: &str, service: &str, set: Vec<FolderVar>, _: Vec<String>, _: &str) -> anyhow::Result<FolderWrite> {
+        async fn write_folder(&self, _: apps_control::integrations::Asker<'_>, _: &str, _: &str, service: &str, set: Vec<FolderVar>, _: Vec<String>, _: bool, _: &str) -> anyhow::Result<FolderWrite> {
             WRITES.fetch_add(1, Ordering::SeqCst);
             anyhow::ensure!(!REFUSE.load(Ordering::SeqCst), "no write on the folder");
             KEYS.lock().extend(set.into_iter().map(|v| (service.to_string(), v.name, v.value, v.sensitive)));

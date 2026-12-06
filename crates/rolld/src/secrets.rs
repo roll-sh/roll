@@ -2669,7 +2669,7 @@ impl apps_control::integrations::SecretSource for ForApps {
     /// grant, never the operator for them): written where they may write; a change request opened
     /// as them where the environment or a folder policy needs approval; else refused, in roll
     /// secrets' words (a value is never in them: `Op`'s `Debug` redacts it).
-    async fn write_folder(&self, who: apps_control::integrations::Asker<'_>, project: &str, env: &str, service: &str, set: Vec<apps_control::integrations::FolderVar>, unset: Vec<String>, message: &str) -> anyhow::Result<apps_control::integrations::FolderWrite> {
+    async fn write_folder(&self, who: apps_control::integrations::Asker<'_>, project: &str, env: &str, service: &str, set: Vec<apps_control::integrations::FolderVar>, unset: Vec<String>, retire_now: bool, message: &str) -> anyhow::Result<apps_control::integrations::FolderWrite> {
         use apps_control::integrations::FolderWrite;
         let (secrets, ws) = self.0.get().cloned().ok_or_else(|| anyhow::anyhow!("roll secrets is starting: try again in a moment"))?;
         let caller = secrets.caller_of(who.operator, who.user, who.grant).map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -2693,7 +2693,9 @@ impl apps_control::integrations::SecretSource for ForApps {
                         }
                         None => roll_secrets::Op::Set { key: v.name.clone(), value: Some(v.value.clone()), comment: None, tags: v.sensitive.then(|| vec![roll_secrets::names::SENSITIVE.to_string()]), kind: None, link: None, path: None, expires_at: None, if_version: None },
                     })
-                    .chain(unset.iter().map(|k| roll_secrets::Op::Delete { key: k.clone(), kind: None, path: None, if_version: None }))
+                    // Deleted links' issued credentials end at once where asked (an unlink, a
+                    // deleted service), not after the grace kept for rotations.
+                    .chain(unset.iter().map(|k| roll_secrets::Op::Delete { key: k.clone(), kind: None, path: None, if_version: None, retire_now }))
                     .collect(),
                 if_seq: None,
                 confirm: None,
