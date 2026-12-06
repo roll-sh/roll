@@ -3761,7 +3761,8 @@ async fn a_sync_pushes_each_change_once_removes_deleted_keys_and_is_audited() {
     assert!(paused["paused_why"].as_str().is_some_and(|w| w.contains("its folder /services/web was deleted")), "{paused}");
 }
 
-/// roll apps' purge of a service's folder (`Secrets::delete_folder_as_maker`): deleted where
+/// roll apps' purge of a service's folder (`Secrets::delete_folder_as_maker`), and its moved
+/// service's link keys (`Secrets::delete_keys_as_maker`): deleted where
 /// whoever deleted the service may delete it now, as the folder-delete route does it (a sync on it
 /// pauses, the audit entry names the purge); kept where they may not, or where it needs a change
 /// request, and the answer names which, with no value.
@@ -3774,6 +3775,22 @@ async fn a_folder_deleted_as_its_maker_goes_only_where_they_may_now() {
     }
     let sync = api.ok(Method::POST, "/syncs", Some(json!({ "environment": "staging", "path": "/services/web", "kind": "fake", "target": { "name": "web" } }))).await;
     let (_, id) = api.gate.grant("purger", roll_secrets::access::rule(&api.project, Some(vec!["staging".into()]), None, &[Action::Read, Action::Delete]), None);
+    // A moved service's link keys (`Secrets::delete_keys_as_maker`): only the named keys go, as the
+    // one who offered the move may delete them now; the rest of the folder stays, and a retry is safe.
+    let (_, mover) = api.gate.grant("mover", roll_secrets::access::rule(&api.project, Some(vec!["staging".into()]), None, &[Action::Read, Action::Write, Action::Delete]), None);
+    for env in ["staging", "production"] {
+        api.ok(Method::PUT, &format!("/environments/{env}/secrets/WEB_LINK?path=/services/web"), Some(json!({ "value": "fake-link-value" }))).await;
+    }
+    let keys = ["WEB_LINK".to_string(), "NOT_THERE".to_string()];
+    let by = format!("token:{mover}");
+    assert_eq!(api.secrets.delete_keys_as_maker(&api.project, "staging", "/services/web", &keys, &by, "apps:move:svc_web", true).unwrap(), Ok(1));
+    assert_eq!(api.secrets.delete_keys_as_maker(&api.project, "staging", "/services/web", &keys, &by, "apps:move:svc_web", true).unwrap(), Ok(0));
+    let staging = api.values("staging", "/services/web").await;
+    assert!(staging["values"].get("WEB_LINK").is_none() && staging["values"]["WEB_KEY"] == "fake-web-value", "{staging}");
+    let refused = api.secrets.delete_keys_as_maker(&api.project, "production", "/services/web", &keys, &by, "apps:move:svc_web", true).unwrap();
+    assert!(matches!(&refused, Err(k) if k.name() == "forbidden") && !format!("{refused:?}").contains("fake-link-value"), "{refused:?}");
+    assert!(matches!(api.secrets.delete_keys_as_maker(&api.project, "production", "/services/web", &keys, "usr_gone", "apps:move:svc_web", true).unwrap(), Err(k) if k.name() == "forbidden"));
+    assert_eq!(api.values("production", "/services/web").await["values"]["WEB_LINK"], "fake-link-value");
     let done = api.secrets.delete_folder_as_maker(&api.project, "/services/web", &format!("token:{id}"), "apps:purge:svc_web", false).unwrap();
     assert_eq!(done.deleted, ["staging"], "{done:?}");
     assert!(matches!(&done.kept[..], [k] if k.environment == "production" && k.kept.name() == "forbidden"), "{done:?}");
