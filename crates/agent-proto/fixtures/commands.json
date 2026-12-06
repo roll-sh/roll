@@ -88,6 +88,23 @@
     "orchestrator": true
   },
   {
+    "type": "bot.start",
+    "project": "prj_1234567890abcdef",
+    "provider": "claude",
+    "model": "claude-opus-5-5",
+    "title": "@rev on acme/web#214",
+    "prompt": "You are @rev.",
+    "branch": "bot/rev/a1b2c3",
+    "mcp": {
+      "name": "roll",
+      "url": "https://roll.sh/v1/code/mcp",
+      "headers": {
+        "Authorization": "Bearer rlo_example"
+      }
+    },
+    "isolated": true
+  },
+  {
     "type": "thread.configure",
     "thread": "thr_a1b2c3d4e5f60718",
     "title": "Renamed",

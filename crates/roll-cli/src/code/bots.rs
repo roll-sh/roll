@@ -1,5 +1,5 @@
-//! `roll code bot list|create|show|edit|delete`: an owner's bots over the HTTP API
-//! (docs/code/http-api.md, "Bots"; the design is docs/code/bots.md).
+//! `roll code bot list|create|show|edit|delete|ask|sessions|stop`: an owner's bots over the HTTP
+//! API (docs/code/http-api.md, "Bots"; the design is docs/code/bots.md §11).
 
 use super::{Client, enc, pretty};
 use crate::{ago, s};
@@ -83,6 +83,39 @@ pub enum BotCmd {
         /// owner/handle
         bot: String,
     },
+    /// Ask a bot something: in a chat, or on a change or an issue (its open session there gets
+    /// the message). Follows the turn until it ends and prints its answer.
+    Ask {
+        /// owner/handle
+        bot: String,
+        message: String,
+        /// A change: its id or `owner/repo#N`.
+        #[arg(long, conflicts_with = "work")]
+        change: Option<String>,
+        /// An issue: its id or `owner/repo#N`.
+        #[arg(long)]
+        work: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        /// Print the session and return without following the turn.
+        #[arg(long)]
+        no_wait: bool,
+    },
+    /// A bot's sessions, newest first.
+    Sessions {
+        /// owner/handle
+        bot: String,
+        /// Only the open ones.
+        #[arg(long)]
+        open: bool,
+    },
+    /// Stop a session: its running turn is interrupted, and it says what it kept.
+    Stop {
+        /// owner/handle
+        bot: String,
+        /// The session (`bss_…`).
+        session: String,
+    },
 }
 
 fn split(bot: &str) -> anyhow::Result<(&str, &str)> {
@@ -145,6 +178,44 @@ fn show(b: &Value, access: &Value) {
         println!("  allow    {}", allow.join(", "));
     }
     println!("  made     {} by {}", ago(b["created_at"].as_i64().unwrap_or(0)), s(&b["created_by"]));
+}
+
+/// A fresh idempotency key for one `ask` (the same key returns the same record).
+fn key() -> String {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default();
+    format!("cli-{}-{nanos:x}", std::process::id())
+}
+
+fn session_line(v: &Value) {
+    let subject = match v["subject"]["kind"].as_str() {
+        Some("chat" | "test") => "chat".to_string(),
+        _ => format!("{}#{}", s(&v["subject"]["repo"]), s(&v["subject"]["number"])),
+    };
+    let open = if v["open"] == true { "open" } else { "ended" };
+    println!("{:<20} {:<9} {:<6} {:<24} {}", s(&v["id"]), s(&v["display"]), open, subject, ago(v["updated_at"].as_i64().unwrap_or(0)));
+}
+
+/// Follow `turn` of the session at `p` until it ends, printing what it's doing as it changes;
+/// its last state.
+async fn follow(c: &Client<'_>, p: &str, turn: &str) -> anyhow::Result<Value> {
+    let mut said = String::new();
+    loop {
+        let v = c.get(p).await?;
+        let t = v["turns"].as_array().into_iter().flatten().find(|t| t["id"] == turn).cloned().unwrap_or(Value::Null);
+        let state = s(&t["state"]);
+        let now = match v["live"]["step"]["arg"].as_str() {
+            Some(arg) if matches!(state.as_str(), "running") => format!("{state}: {} {arg}", s(&v["live"]["step"]["kind"])),
+            _ => state.clone(),
+        };
+        if now != said {
+            eprintln!("  {now}");
+            said = now;
+        }
+        if matches!(state.as_str(), "done" | "failed" | "stopped" | "refused") {
+            return Ok(t);
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
 }
 
 pub async fn bot(c: &Client<'_>, json_out: bool, cmd: BotCmd) -> anyhow::Result<()> {
@@ -234,6 +305,73 @@ pub async fn bot(c: &Client<'_>, json_out: bool, cmd: BotCmd) -> anyhow::Result<
                 return pretty(&json!({ "deleted": bot }));
             }
             println!("deleted {bot}: its sessions stopped and its tokens no longer work");
+        }
+        BotCmd::Ask { bot, message, change, work, model, no_wait } => {
+            let p = path(&bot)?;
+            let subject = match (change, work) {
+                (Some(r), _) => json!({ "kind": "change", "id": s(&c.item("changes", &r).await?.1["id"]) }),
+                (None, Some(r)) => json!({ "kind": "work", "id": s(&c.item("work", &r).await?.1["id"]) }),
+                (None, None) => json!({ "kind": "chat" }),
+            };
+            let key = key();
+            let mut body = json!({ "subject": subject, "message": message, "key": key });
+            if let Some(m) = &model {
+                body["model"] = json!(m);
+            }
+            // A subject with the bot's session open already: the message goes to it.
+            let (status, v) = c.send(Method::POST, &format!("{p}/sessions"), Some(body)).await?;
+            let (session, turn) = if status.is_success() {
+                let turn = v["turns"].as_array().and_then(|t| t.last()).map(|t| s(&t["id"])).unwrap_or_default();
+                (s(&v["id"]), turn)
+            } else if v["code"] == "session_open"
+                && let Some(open) = v["error"].as_str().and_then(|e| e.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_')).find(|w| w.starts_with("bss_")))
+            {
+                let mut m = json!({ "message": message, "key": key });
+                if let Some(model) = &model {
+                    m["model"] = json!(model);
+                }
+                let t = c.post(&format!("{p}/sessions/{}/messages", enc(open)), m).await?;
+                (open.to_string(), s(&t["id"]))
+            } else {
+                bail!("{}", super::err(status, &v));
+            };
+            let sp = format!("{p}/sessions/{}", enc(&session));
+            if no_wait {
+                let v = c.get(&sp).await?;
+                if json_out {
+                    return pretty(&v);
+                }
+                println!("{session}");
+                return Ok(());
+            }
+            eprintln!("{session}");
+            let t = follow(c, &sp, &turn).await?;
+            if json_out {
+                return pretty(&t);
+            }
+            if t["state"] != "done" {
+                bail!("the turn {}: {}", s(&t["state"]), t["reason_text"].as_str().or(t["reason"].as_str()).unwrap_or("no reason given"));
+            }
+            println!("{}", t["reply"].as_str().or(t["reason_text"].as_str()).unwrap_or("done"));
+        }
+        BotCmd::Sessions { bot, open } => {
+            let q = if open { "?open=1" } else { "" };
+            let v = c.get(&format!("{}/sessions{q}", path(&bot)?)).await?;
+            if json_out {
+                return pretty(&v);
+            }
+            let list = v.as_array().cloned().unwrap_or_default();
+            if list.is_empty() {
+                println!("no sessions yet: ask it with `roll code bot ask {bot} \"…\"`");
+            }
+            list.iter().for_each(session_line);
+        }
+        BotCmd::Stop { bot, session } => {
+            let v = c.post(&format!("{}/sessions/{}/stop", path(&bot)?, enc(&session)), json!({})).await?;
+            if json_out {
+                return pretty(&v);
+            }
+            session_line(&v);
         }
     }
     Ok(())

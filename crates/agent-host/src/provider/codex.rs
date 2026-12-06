@@ -79,6 +79,15 @@ fn thread_params(cfg: &SessionConfig) -> Value {
             json!({ "url": server.url, "http_headers": headers, "tool_timeout_sec": MCP_TOOL_TIMEOUT_SEC }),
         );
     }
+    if cfg.isolated {
+        // A bot's checkout is someone else's text (docs/code/bots.md §7.1): the project isn't
+        // trusted, so its `.codex/` config doesn't load, and its `AGENTS.md` isn't read (roll
+        // passes the default branch's as text).
+        let mut project = serde_json::Map::new();
+        project.insert(cfg.cwd.to_string_lossy().into_owned(), json!({ "trust_level": "untrusted" }));
+        config.insert("projects".into(), Value::Object(project));
+        config.insert("project_doc_max_bytes".into(), json!(0));
+    }
     let mut params = json!({ "cwd": cfg.cwd, "config": config });
     if let Some(model) = &cfg.model {
         params["model"] = json!(model);

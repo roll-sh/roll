@@ -3,7 +3,9 @@
 //! acknowledges in the same write as the comment (the comment's `acks`, the bot's session, its
 //! tracking comment, a queued turn and a `bot_inbox` row), so the answer carries the ack. Anyone
 //! else's mention starts nothing and says nothing, so a bot can't be used to probe who may summon
-//! it (§7.2). Nothing runs a turn yet: slice 3's inbox consumer reads `bot_inbox`.
+//! it (§7.2). A mention while the same person's turn is under way steers that turn instead
+//! (§5.2, step 7), and a writer's `@bot stop` stops the bot's session on the subject (§5.9). The
+//! engine is woken after the write; `inbox` takes the rows.
 
 use super::{BotRow, bot_by_handle, json_list, mentions};
 use crate::api::Body;
@@ -82,7 +84,7 @@ fn author_json(code: &Code, author: &str) -> Value {
     }
 }
 
-fn bot_author(code: &Code, b: &BotRow) -> Value {
+pub(crate) fn bot_author(code: &Code, b: &BotRow) -> Value {
     json!({ "kind": "bot", "bot": b.id, "handle": b.handle, "owner": code.owner_name_of(&b.owner_id) })
 }
 
@@ -105,7 +107,7 @@ fn row(r: &code_sql::Row<'_>) -> code_sql::Result<Row> {
 
 /// `Comment` (§10.6) from its parts.
 #[allow(clippy::too_many_arguments)]
-fn comment_value(id: &str, kind: &str, subject: &str, repo: &str, author: Value, body: &str, tracking: bool, acks: Value, created_at: i64, edited_at: Option<i64>) -> Value {
+pub(crate) fn comment_value(id: &str, kind: &str, subject: &str, repo: &str, author: Value, body: &str, tracking: bool, acks: Value, created_at: i64, edited_at: Option<i64>) -> Value {
     json!({
         "id": id, "subject": { "kind": kind, "id": subject, "repo": repo }, "author": author, "body": body, "tracking": tracking,
         "acks": acks, "created_at": created_at, "edited_at": edited_at,
@@ -136,7 +138,7 @@ fn row_json(code: &Code, kind: &str, subject: &str, r: &RepoRow, c: &Row, handle
     comment_value(&c.id, kind, subject, &r.full_name(), author_json(code, &c.author), &c.body, c.tracking, acks_json(code, &c.acks, handles), c.created_at, c.edited_at)
 }
 
-fn event(action: &str, comment: &Value) -> Value {
+pub(crate) fn event(action: &str, comment: &Value) -> Value {
     json!({ "action": action, "comment": comment, "subject": comment["subject"] })
 }
 
@@ -220,7 +222,21 @@ async fn post(code: &Code, caller: &Caller, kind: &'static str, id: &str, b: &Va
         Some(Value::String(k)) if !k.is_empty() && k.len() <= 200 => Some(k.clone()),
         Some(_) => return Err(Error::Invalid("key is a string of at most 200 characters".into())),
     };
-    let acks = acks_for(code, caller, &author, &r, &text)?;
+    // A writer's `@rev stop` stops the bot's session here instead of starting a turn (§5.9).
+    let stop = match (&author, stop_command(&text)) {
+        (Author::Person(_), Some((owner, handle))) if Code::writes(caller, &r) => {
+            let owner_id = match owner {
+                Some(name) => code.db.owner(&name)?.map(|o| o.id),
+                None => Some(r.owner_id.clone()),
+            };
+            match owner_id {
+                Some(o) => bot_by_handle(code.db.sql(), &o, &handle)?.map(|b| b.id),
+                None => None,
+            }
+        }
+        _ => None,
+    };
+    let acks = if stop.is_some() { Vec::new() } else { acks_for(code, caller, &author, &r, &text)? };
     let comment_id = new_id("cmt");
     let author_id = author.id().to_string();
     let author_v = match &author {
@@ -265,8 +281,31 @@ async fn post(code: &Code, caller: &Caller, kind: &'static str, id: &str, b: &Va
                 c.execute("UPDATE bot_sessions SET tracking = ? WHERE id = ?", params![a.tracking, session])?;
                 tracking.push((a.tracking.clone(), a.bot.clone()));
             }
-            let seq: i64 = c.query_row("SELECT COALESCE(MAX(seq), 0) + 1 FROM bot_turns WHERE session_id = ?", [session.as_str()], |r| r.get(0))?;
             let turn_key = format!("mention:{comment_id}:{}", a.bot.id);
+            // The same person again while their turn is under way: it steers that turn (§5.2, 7).
+            let steering: Option<(String, Option<String>)> = c
+                .query_row(
+                    "SELECT id, steers FROM bot_turns WHERE session_id = ? AND asked_by = ? AND state IN ('dispatching', 'running', 'waiting') ORDER BY seq DESC LIMIT 1",
+                    params![session, author_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if let Some((turn, steers)) = steering {
+                let mut list: Vec<Value> = steers.as_deref().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
+                if !list.iter().any(|s| s["key"] == turn_key.as_str()) {
+                    list.push(json!({ "text": text, "by": author_id, "at": t, "key": turn_key }));
+                    c.execute("UPDATE bot_turns SET steers = ? WHERE id = ?", params![Value::Array(list).to_string(), turn])?;
+                }
+                let payload = json!({ "session": session, "turn": turn, "comment": comment_id });
+                c.execute(
+                    "INSERT INTO bot_inbox (owner_id, bot_id, key, kind, payload, created_at) VALUES (?, ?, ?, 'steer', ?, ?) ON CONFLICT (key) DO NOTHING",
+                    params![a.bot.owner_id, a.bot.id, format!("steer:{turn_key}"), payload.to_string(), t],
+                )?;
+                c.execute("UPDATE bot_sessions SET updated_at = ? WHERE id = ?", params![t, session])?;
+                stored_acks.push(json!({ "bot": a.bot.id, "session": session, "turn": turn, "at": t }));
+                continue;
+            }
+            let seq: i64 = c.query_row("SELECT COALESCE(MAX(seq), 0) + 1 FROM bot_turns WHERE session_id = ?", [session.as_str()], |r| r.get(0))?;
             c.execute(
                 "INSERT INTO bot_turns (id, session_id, seq, key, origin, asked_by, principal, attended, message, model, state, created_at) \
                  VALUES (?, ?, ?, ?, 'mention', ?, ?, ?, ?, ?, 'queued', ?) ON CONFLICT (key) DO NOTHING",
@@ -302,9 +341,20 @@ async fn post(code: &Code, caller: &Caller, kind: &'static str, id: &str, b: &Va
         }
         Posted::New { mut promised, tracking, comment, at } => {
             code.emit_kept(&mut promised, &r.id, "comment", event("created", &comment));
+            // Wake-ups go through the inbox (`bot_inbox`), taken on the bots' owners' nodes.
+            let mut owners: Vec<&str> = acks.iter().map(|a| a.bot.owner_id.as_str()).collect();
+            owners.dedup();
+            for o in owners {
+                code.wake_automations(o);
+            }
             for (tid, bot) in &tracking {
                 let tc = comment_value(tid, kind, &sid, &repo, bot_author(code, bot), QUEUED, true, json!([]), at, None);
                 code.emit_kept(&mut promised, &r.id, "comment", event("created", &tc));
+            }
+            if let Some(bot) = stop
+                && let Some(session) = code.open_session(&bot, kind, &sid)?
+            {
+                code.stop_session(&session, &author_id).await?;
             }
             Ok((StatusCode::CREATED, Json(comment)))
         }
@@ -415,4 +465,72 @@ pub(crate) async fn edit_work(State(code): S, caller: Caller, Path((id, cid)): P
 
 pub(crate) async fn delete_work(State(code): S, caller: Caller, Path((id, cid)): Path<(String, String)>) -> Result<StatusCode> {
     delete(&code, &caller, "work", &id, &cid).await
+}
+
+// ── what a bot's turn writes ──
+
+/// A `comment` event to emit after a write: (repo id, event).
+pub(crate) type Kept = (String, Value);
+
+/// Rewrite a tracking comment's text inside a write, promising its `edited` event (§5.2, step 6).
+/// `None` when it's gone or says that already.
+pub(crate) fn edit_tracking(code: &Code, c: &code_sql::Conn<'_>, promised: &mut Promises, id: &str, body: &str) -> code_sql::Result<Option<Kept>> {
+    let found: Option<(String, String, String, String, String, i64)> = c
+        .query_row(
+            "SELECT subject_kind, subject_id, repo_id, author, body, created_at FROM comments WHERE id = ? AND tracking = 1 AND deleted_at IS NULL",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+        )
+        .optional()?;
+    let Some((kind, sid, repo_id, author, old, created_at)) = found else { return Ok(None) };
+    if old == body {
+        return Ok(None);
+    }
+    let t = now();
+    c.execute("UPDATE comments SET body = ?, edited_at = ? WHERE id = ?", params![body, t, id])?;
+    let repo = code.db.repo_by_id(&repo_id).ok().flatten().map(|r| r.full_name()).unwrap_or_default();
+    let v = comment_value(id, &kind, &sid, &repo, author_json(code, &author), body, true, json!([]), created_at, Some(t));
+    let e = event("edited", &v);
+    promised.promise(c, &repo_id, "comment", id, Some(&e))?;
+    Ok(Some((repo_id, e)))
+}
+
+/// A bot's answer on its session's subject inside a write (once per `key`), promising its
+/// `created` event.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn insert_answer(code: &Code, c: &code_sql::Conn<'_>, promised: &mut Promises, bot: &BotRow, kind: &str, sid: &str, repo_id: &str, body: &str, key: &str) -> code_sql::Result<Option<Kept>> {
+    let id = new_id("cmt");
+    let t = now();
+    let n = c.execute(
+        "INSERT INTO comments (id, subject_kind, subject_id, repo_id, author, body, tracking, acks, key, created_at) VALUES (?, ?, ?, ?, ?, ?, 0, '[]', ?, ?) ON CONFLICT DO NOTHING",
+        params![id, kind, sid, repo_id, bot.id, body, key, t],
+    )?;
+    if n == 0 {
+        return Ok(None);
+    }
+    let repo = code.db.repo_by_id(repo_id).ok().flatten().map(|r| r.full_name()).unwrap_or_default();
+    let v = comment_value(&id, kind, sid, &repo, bot_author(code, bot), body, false, json!([]), t, None);
+    let e = event("created", &v);
+    promised.promise(c, repo_id, "comment", &id, Some(&e))?;
+    Ok(Some((repo_id.to_string(), e)))
+}
+
+/// Emit what [`edit_tracking`] and [`insert_answer`] promised.
+pub(crate) fn emit_comments(code: &Code, promised: &mut Promises, kept: Vec<Kept>) {
+    for (repo_id, e) in kept {
+        code.emit_kept(promised, &repo_id, "comment", e);
+    }
+}
+
+/// `@rev stop` or `@acme/rev stop`, the whole comment: the bot it names.
+fn stop_command(body: &str) -> Option<(Option<String>, String)> {
+    let mut words = body.split_whitespace();
+    let (who, verb) = (words.next()?.strip_prefix('@')?, words.next()?);
+    if words.next().is_some() || !verb.trim_end_matches(['.', '!']).eq_ignore_ascii_case("stop") {
+        return None;
+    }
+    match who.split_once('/') {
+        Some((o, h)) => Some((Some(o.to_string()), h.to_ascii_lowercase())),
+        None => Some((None, who.to_ascii_lowercase())),
+    }
 }

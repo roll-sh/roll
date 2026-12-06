@@ -2763,6 +2763,12 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/code/agents/{owner}/bots/{handle}/access", "agents", R, one(&["owner"], "owner")),
     row("GET", "/v1/code/agents/{owner}/bots/{handle}/sessions", "agents", R, one(&["owner"], "owner")),
     row("GET", "/v1/code/agents/{owner}/bots/{handle}/sessions/{id}", "agents", R, one(&["owner"], "owner")),
+    // Asking a bot for work, steering and stopping it are write (its turn runs at no more than
+    // the asker's rights, §4.1); `report` is a turn's own token ending its turn.
+    row("POST", "/v1/code/agents/{owner}/bots/{handle}/sessions", "agents", W, one(&["owner"], "owner")),
+    row("POST", "/v1/code/agents/{owner}/bots/{handle}/sessions/{id}/messages", "agents", W, one(&["owner"], "owner")),
+    row("POST", "/v1/code/agents/{owner}/bots/{handle}/sessions/{id}/stop", "agents", W, one(&["owner"], "owner")),
+    row("POST", "/v1/code/agents/{owner}/bots/{handle}/sessions/{id}/report", "agents", W, one(&["owner"], "owner")),
     row("*", "/v1/code/agents/{owner}/automations/{id}/secrets/{name}", "agents", ADMIN, one(&["owner"], "owner")),
     row("POST", "/v1/code/agents/{owner}/automations/{id}/webhook/secret", "agents", REVEAL, one(&["owner"], "owner")),
     // roll packages (docs/packages/http-api.md, "Access catalogue"): a package by its full name,

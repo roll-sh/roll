@@ -196,6 +196,18 @@ pub(crate) struct Private {
     /// next publish that reaches roll replaces it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) github_queued: Option<QueuedOnGithub>,
+    /// A roll bot's thread (`bot.start`): roll code's MCP server for its current turn, and
+    /// whether its provider starts without the checkout's own config.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) bot: Option<BotPrivate>,
+}
+
+/// What a bot's thread keeps for its provider sessions (docs/code/bots.md §7.3: the turn's token
+/// lives in the provider's MCP config, in `agent.db` until then).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct BotPrivate {
+    pub mcp: BotMcp,
+    pub isolated: bool,
 }
 
 /// A publish queued on GitHub while roll was unreachable (docs/code/agents.md, "When roll is down").
@@ -620,6 +632,21 @@ impl Host {
                     orchestrator,
                 };
                 self.thread_create(spec, prompt, attachments).await
+            }
+            Command::BotStart { project, provider, model, effort, title, prompt, thread, branch, mcp, isolated } => {
+                let spec = threads::NewThread {
+                    project,
+                    provider,
+                    model,
+                    effort,
+                    options: ModelOptions::new(),
+                    runtime_mode: RuntimeMode::AutoEdit,
+                    interaction_mode: InteractionMode::Default,
+                    worktree: true,
+                    title: Some(title),
+                    orchestrator: false,
+                };
+                self.bot_start(spec, prompt, thread, branch, BotPrivate { mcp, isolated }).await
             }
             Command::ThreadConfigure { thread, title, provider, model, effort, options, runtime_mode, interaction_mode } => {
                 self.thread_configure(&thread, title, provider, model, effort, options, runtime_mode, interaction_mode).await

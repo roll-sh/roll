@@ -600,8 +600,14 @@ async fn contributions_count_for_the_person_and_private_repos_stay_unnamed() {
     let (s, v) = a.req("PUT", "/v1/code/agents/ada/bots/bot/access", Some(json!([{ "repo": "ada/open", "level": "write" }])), Some(PROFILE_ADMIN)).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     let land = |file: &'static str| Some(json!({ "message": file, "files": { file: { "content": "x\n" } } }));
-    // Ada lands once in the open and twice in private; her agent lands once in the open.
-    for (repo, file, token) in [("open", "a.txt", ada), ("secret", "b.txt", ada), ("secret", "c.txt", ada), ("open", "d.txt", agent)] {
+    // Ada lands once in the open and twice in private; her automation lands once in the open (an
+    // automation's caller carries `automation:<id>`: a token so named stands in for one). Her bot
+    // never lands (docs/code/bots.md §4.2).
+    let (_, auto) = a.req("POST", "/v1/code/owners/ada/tokens", Some(json!({ "name": "automation:nightly" })), Some(PROFILE_ADMIN)).await;
+    let auto = auto["token"].as_str();
+    let (s, v) = a.req("POST", "/v1/code/repos/ada/open/land", land("bot.txt"), agent).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("bot_land")), "{v}");
+    for (repo, file, token) in [("open", "a.txt", ada), ("secret", "b.txt", ada), ("secret", "c.txt", ada), ("open", "d.txt", auto)] {
         let (s, v) = a.req("POST", &format!("/v1/code/repos/ada/{repo}/land"), land(file), token).await;
         assert_eq!(s, StatusCode::OK, "{v}");
     }

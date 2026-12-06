@@ -370,6 +370,7 @@ Blocker   = {kind: "state" | "draft" | "untrusted" | "checks" | "settings" /* qu
                    | "ci" /* queue repos: roll couldn't run the queue's checks lately; holds the queue, keeps no change out of line */ | "needs_approval" | "needs_codeowner" | "changes_requested"
                    | "unresolved_threads" | "review_pending" | "review_required"
                    | "visual" /* its preview's pages differ from main's and nobody accepted them (visual_review = "required") */
+                   | "bot_authored" /* a bot wrote a changeset of it: a person with write access approves it at its current revision (Bots) */
                    | "secret_leak" /* it adds a roll secrets value; names keys, never values (docs/secrets.md) */
                    | "secret_missing" /* a notice, on a trusted change in a repo that isn't public: it reads an environment variable some roll secrets environment doesn't set (the key only) */
                    | "host_verdict" /* a notice, on a change from a host's merge request: roll's account's approval there couldn't be taken back (why), retried */
@@ -764,7 +765,7 @@ POST  /v1/code/work/{id}/heartbeat | /release | /complete {agent?} → WorkItem
 
 ## Bots
 
-Named AI teammates (docs/code/bots.md is the design; these are its slices 1 and 2). A bot belongs to
+Named AI teammates (docs/code/bots.md is the design; these are its slices 1 to 4). A bot belongs to
 an owner: an org's bot, or a person's own (`personal`). The dashboard's types are `lib/bots-api.ts`,
 field for field. Errors from these routes also carry `code` (`{error, code}`), and a bot someone may
 not see is a 404, never a 403. People are named by their owner name. "Member" is `Code::manages` or
@@ -777,14 +778,15 @@ HomeInput   = {kind: "machine", id /* one of the owner's machines */} | {kind: "
 BotAccess   = {repo /* "owner/name" */, level: "read" | "write"}
 BotBudget   = {monthly_usd: number | null, session_usd: number | null, turn_minutes /* 60 */}
 DisplayState = "thinking" | "working" | "needs_you" | "blocked" | "done" | "failed"
-Bot = {id /* bot_… */, owner, handle, display_name, role, avatar: {kind: "generated"},
+Avatar      = {kind: "generated", seed: string | null /* the New bot page's shuffle: up to 64 of a-z, A-Z, 0-9, - and _ */}
+Bot = {id /* bot_… */, owner, handle, display_name, role, avatar: Avatar,
        visibility: "public" | "members", state: "active" | "paused" | "stopped", estop: false,
        can_lead, personal, owner_user: string | null /* a personal bot's person */,
        provider, model: string | null, effort: string | null, credential, endpoint_id: string | null,
        teammates, home: Home, home_online, allow: string[], fix_checks, budget: BotBudget,
        instructions_rev, busy /* open sessions with a turn not yet ended */, display: DisplayState /* its most urgent open session's */,
        created_by, created_at, updated_at}
-BotCreate = {handle, display_name, role?, visibility? /* "public" */, can_lead?, provider, model?, effort?, credential?,
+BotCreate = {handle, display_name, avatar?: Avatar /* null: a generated face with no seed */, role?, visibility? /* "public" */, can_lead?, provider, model?, effort?, credential?,
              endpoint_id?, teammates?, home: HomeInput, instructions /* at most 64 KiB */, access: BotAccess[], budget?}
 BotPatch  = any of BotCreate's fields but instructions and access, plus allow?: string[] /* bots that may summon it: ids or "owner/handle" */, fix_checks?
 
@@ -802,6 +804,22 @@ GET    /v1/code/agents/{owner}/bots/{handle}/access → BotAccess[]             
 PUT    /v1/code/agents/{owner}/bots/{handle}/access BotAccess[] → BotAccess[]         admin; 403 `beyond_your_rights`
 GET    /v1/code/agents/{owner}/bots/{handle}/sessions?open=1&before= → SessionSummary[]   member; newest first, 50 a page
 GET    /v1/code/agents/{owner}/bots/{handle}/sessions/{id} → Session   member; anyone else who sees the bot and reads the subject's repo; 404 otherwise
+POST   /v1/code/agents/{owner}/bots/{handle}/sessions {subject: {kind: "chat" | "change" | "work", id? /* a change's or issue's id */}, message, key, model?}
+       → 201 Session (200 and the same session for the same `key` from the same person)
+       member who may summon it: on a change or an issue, a writer of its repo the bot may act in; a chat runs
+       in the repo the bot may write first (then by name) of those it may act in. 403 `cannot_summon`,
+       409 `session_open` (it has an open session on that subject: message it; the message names it), 413 `too_large`.
+POST   /v1/code/agents/{owner}/bots/{handle}/sessions/{id}/messages {message, key, model?} → Turn
+       a steer when the same person's turn is under way (sent on its next step: the turn's `steers`), else a
+       new queued turn after the ones before it. A chat's are its owner's members'; on a change or an issue,
+       its repo's writers'. 409 `session_closed`.
+POST   /v1/code/agents/{owner}/bots/{handle}/sessions/{id}/stop → Session
+       a writer of its subject's repo, one of the owner's members, or someone who asked it (403 others):
+       queued turns stop at once and the session closes; a running turn is interrupted on its home, `stopping`
+       until the mirror shows the run ended (or 10 minutes, for a home that stays offline), then `stopped`.
+POST   /v1/code/agents/{owner}/bots/{handle}/sessions/{id}/report Report → 204
+       the turn's own token only (403 any other caller; 409 `not_your_turn` for another turn's token or a turn
+       that has ended): the bot's terminal call. The turn ends when its run does.
 ```
 
 A bot's token is an owner token named `agent:<handle>` (Auth, below). Its rights on a repo are the
@@ -813,16 +831,42 @@ Subject        = {kind: "change" | "work" | "chat" | "test", id, repo: string | 
 SessionSummary = {id /* bss_… */, bot, handle, owner, subject: Subject, open, ended: "done" | "stopped" | "failed" | "closed" | null,
                   display: DisplayState, waiting_for: null, branch: string | null, change_id: string | null,
                   turn_count, started_by, created_at, updated_at}
-Session = SessionSummary & {tracking: string | null /* its tracking comment */, thread_id: string | null, turns: Turn[], requests: []}
-Turn    = {id /* btn_… */, session, seq, origin: "mention" | …, asked_by: string | null, principal, attended, message,
+Session = SessionSummary & {tracking: string | null /* its tracking comment */, thread_id: string | null, turns: Turn[], requests: [],
+           live: SessionLive | null /* the turn under way; null when none */, log: WorkLog | null /* members only */}
+Turn    = {id /* btn_… */, session, seq, origin: "mention" | "chat" | …, asked_by: string | null, principal, attended, message,
            model: string | null, state: "queued" | "dispatching" | "running" | "waiting" | "held" | "stopping" | "done" | "failed" | "stopped" | "refused",
-           reason: string | null, reason_text: null, resume_at: number | null, credential: null, home: null,
+           reason: string | null /* no_report, needs_input, stopped, home_refused, clone_failed, … */,
+           reason_text: string | null /* the words its end or hold showed (a chat has no tracking comment) */,
+           resume_at: number | null, credential: TurnCredential | null, home: Home | null,
            thread_id: string | null, run_id: string | null,
-           loaded: {instructions_rev, memory: [], repo_files: [], skipped: []}, usage: {tokens, minutes, usd: number | null},
-           created_at, started_at: number | null, ended_at: number | null}
+           loaded: {instructions_rev, memory: [], repo_files: {path, blob}[], skipped: {what, why}[]}, usage: {tokens, minutes, usd: number | null},
+           report: Report | null, reply: string | null /* its report's summary; while it runs, what it has written so far (64 KiB at most) */,
+           steers: {text, by, at}[], created_at, started_at: number | null, ended_at: number | null}
+TurnCredential = {mode: "owner_plan" | "endpoint", decided_by, label, provider, endpoint_id: string | null, plan_of: string | null}
+Report  = {status: "done" | "failed" | "needs_input", summary /* at most 64 KiB */, changed: {branch, commits, pushed} | null, left: string[] /* at most 50 */}
+          /* a stopped turn that didn't report gets one: status "failed", the stop's words, and what it kept (pushed work; its commits are the bot's among the branch's latest 100) */
+LiveStep = {id, kind: "read" | "search" | "edit" | "command" | "test" | "push" | "comment" | "review" | "web" | "other", arg, count: number | null,
+            result: string | null /* "exit 1" */, status: "running" | "done" | "failed", started_at, ended_at: number | null,
+            output: string | null /* a command's output, its last 16 KiB; members only */, lines: {added, removed} | null /* an edit with diffs */}
+SessionLive = {step: LiveStep | null /* the step it's running; null while it thinks or writes */, plan: {text, status}[]}
+WorkLog  = {turn, plan: {text, status}[], steps: LiveStep[] /* its last 50, oldest first */, activity_at: number | null}
 ```
 
-Nothing runs a turn yet: a mention's turn stays `queued` and its session displays `thinking`.
+A turn runs on the bot's home (docs/code/bots.md §5.2): the owner's agents node takes the bot's
+inbox, dispatches one turn a session at a time as a run of the bot's hidden automation (never
+listed), clones the repo on the home with the bot's own grant the first time, and starts the
+thread (`bot.start`) on `bot/<handle>/<session>` (or the change's branch), with roll code's MCP
+server and a token of the turn's own. `live` and the tracking comment follow the home's mirror;
+the turn ends with its `report` when its run does, or fails visibly (`no_report`) when the run
+ends without one. The session is pushed whole on the owner's agents stream (`bot_session`, below)
+as it moves. `live` and `log` come from the home's mirror and are gone when it forgets the run.
+
+What a bot may not do (§4.2), whatever its access: push anywhere but `bot/<handle>/…` or the
+branch of the change its turn is on (git refuses the whole push, `bot_ref: …`), delete a branch,
+land, enqueue, set a lane or bypass (403 `bot_land`), approve a change or a fork's run (403
+`bot_approve`), or resolve a thread it didn't start (403 `bot_resolve`). A change with a
+changeset a bot wrote holds with the blocker `bot_authored` until a person with write access
+approves it at its current revision.
 
 ### Comments
 
@@ -1040,6 +1084,8 @@ GET /v1/code/agents/{owner}/events?threads=…&after=<cursor> → SSE, events na
        event: delta            (no id)        data: {type: "delta", machine, delta: Delta}
        event: canvas           id: <cursor>   data: {type: "canvas", cursor, revision, updated_at}
        event: settings         id: <cursor>   data: {type: "settings", cursor, revision, updated_at}
+       event: bot_session      (no id)        data: {type: "bot_session", session: Session /* whole, as an admin sees it (Bots) */}
+                                              the newest `updated_at` wins; `GET …/bots/{handle}/sessions/{id}` reads it again after a reconnect
        Load /state, then open /events?after=<state.cursor>: a snapshot plus everything with a newer
        cursor is complete. A reconnect with Last-Event-ID (EventSource sends it) first gets what
        changed since, from the mirror (each record once, at its newest), then goes on live; cursors
@@ -1158,6 +1204,7 @@ POST /v1/code/agents/{owner}/machines/{machine}/commands CommandRequest {id, com
        must too). A wake that runs out answers machine_offline "the sandbox is still waking up …; send
        the command again with the same id": the sandbox keeps waking, and the same id is safe to send
        again. A sandbox being deleted (or failed) never wakes: machine_offline at once.
+       `bot.start` (a bot's turn, Bots) is roll's own: this route answers it 403.
        Commands on a roll code repo (docs/code/agents.md, "Agents in roll code"): `project.add` with
        `clone: {owner, repo}` and `thread.publish` in a project that is a roll code repo carry a grant
        for that repo to the daemon. The repo must be the machine's owner's (400 otherwise, 404 when it

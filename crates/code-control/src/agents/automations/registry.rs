@@ -173,8 +173,10 @@ impl Registry {
 
     /// The catalog, as `owner` sees it (what needs setting up).
     pub fn catalog(&self, owner: &OwnerRef) -> agent_proto::automation::Catalog {
-        let triggers = self.triggers.read().values().map(|t| TriggerInfo { needs_setup: t.needs_setup(owner), ..t.info() }).collect();
-        let steps = self.steps.read().values().map(|s| StepInfo { needs_setup: s.needs_setup(owner), ..s.info() }).collect();
+        // Bots' turns are roll's own (docs/code/bots.md §12): never offered in the builder.
+        let bots = crate::bots::BOT_SOURCE;
+        let triggers = self.triggers.read().values().map(|t| TriggerInfo { needs_setup: t.needs_setup(owner), ..t.info() }).filter(|t| t.source != bots).collect();
+        let steps = self.steps.read().values().map(|s| StepInfo { needs_setup: s.needs_setup(owner), ..s.info() }).filter(|s| s.integration.as_deref() != Some(bots)).collect();
         agent_proto::automation::Catalog { triggers, steps }
     }
 }

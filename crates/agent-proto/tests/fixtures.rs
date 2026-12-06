@@ -430,6 +430,22 @@ fn commands() -> Vec<Command> {
             attachments: vec![],
             orchestrator: true,
         },
+        Command::BotStart {
+            project: prj(),
+            provider: ProviderId::claude(),
+            model: Some("claude-opus-5-5".into()),
+            effort: None,
+            title: "@rev on acme/web#214".into(),
+            prompt: "You are @rev.".into(),
+            thread: None,
+            branch: "bot/rev/a1b2c3".into(),
+            mcp: BotMcp {
+                name: "roll".into(),
+                url: "https://roll.sh/v1/code/mcp".into(),
+                headers: std::collections::BTreeMap::from([("Authorization".into(), "Bearer rlo_example".into())]),
+            },
+            isolated: true,
+        },
         Command::ThreadConfigure {
             thread: thr(),
             title: Some("Renamed".into()),
@@ -521,6 +537,7 @@ fn covered_command(c: &Command) {
         | Command::ProjectPull { .. }
         | Command::ProjectCleanup { .. }
         | Command::ThreadCreate { .. }
+        | Command::BotStart { .. }
         | Command::ThreadConfigure { .. }
         | Command::ThreadFork { .. }
         | Command::ThreadArchive { .. }
@@ -1231,13 +1248,14 @@ fn stream() -> Vec<StreamEvent> {
         StreamEvent::AutomationRemoved { cursor: 13, automation: automation_samples::aut(3) },
         StreamEvent::AutomationRun { cursor: 14, run: Box::new(automation_samples::run(automation::RunState::Waiting)) },
         StreamEvent::Notice { notice: automation_samples::notice() },
+        StreamEvent::BotSession { session: Box::new(serde_json::json!({ "id": "bss_1", "bot": "bot_1", "handle": "rev", "live": { "step": { "id": "nod_1", "kind": "test", "arg": "cargo test", "count": null, "result": null, "status": "running", "started_at": 1_700_000_000, "ended_at": null, "output": null, "lines": null }, "plan": [] } })) },
     ]
 }
 
 fn covered_stream(e: &StreamEvent) {
     match e {
         StreamEvent::Entity(_) | StreamEvent::Machine { .. } | StreamEvent::MachineRemoved { .. } | StreamEvent::Delta { .. } | StreamEvent::Canvas { .. } | StreamEvent::Settings { .. } => {}
-        StreamEvent::Automation { .. } | StreamEvent::AutomationRemoved { .. } | StreamEvent::AutomationRun { .. } | StreamEvent::Notice { .. } => {}
+        StreamEvent::Automation { .. } | StreamEvent::AutomationRemoved { .. } | StreamEvent::AutomationRun { .. } | StreamEvent::Notice { .. } | StreamEvent::BotSession { .. } => {}
     }
 }
 
@@ -1374,7 +1392,7 @@ fn every_variant_of_every_tagged_enum_is_sampled() {
     let tags = |v: serde_json::Value, key: &str| -> std::collections::BTreeSet<String> {
         v.as_array().unwrap().iter().map(|x| x[key].as_str().unwrap().to_string()).collect()
     };
-    assert_eq!(tags(serde_json::to_value(commands()).unwrap(), "type").len(), 57, "commands");
+    assert_eq!(tags(serde_json::to_value(commands()).unwrap(), "type").len(), 58, "commands");
     assert_eq!(tags(serde_json::to_value(replies()).unwrap(), "type").len(), 20, "replies");
     assert_eq!(tags(serde_json::to_value(entities()).unwrap(), "kind").len(), 8, "entities");
     let bodies: std::collections::BTreeSet<String> = entities()

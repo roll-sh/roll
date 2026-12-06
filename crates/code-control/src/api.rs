@@ -807,6 +807,7 @@ async fn land(
     Body(b): Body,
 ) -> Result<(StatusCode, Json<Value>)> {
     let r = code.writable(&caller, &owner, &repo)?;
+    Code::refuse_bot_land(&caller)?;
     let w = write_files(&b)?;
     let ref_name = b.get("ref").and_then(Value::as_str).map(|s| short_ref(s.trim()));
     Ok(landed_or_queued(code.land_api(&r, &caller, &w, ref_name.as_deref(), bypass(&b)?).await?))
@@ -885,16 +886,19 @@ async fn update_change(State(code): S, caller: Caller, Path(id): Path<String>, B
 
 async fn approve_run(State(code): S, caller: Caller, Path(id): Path<String>) -> Result<Json<Change>> {
     let (r, c) = code.writable_change(&caller, &id)?;
+    Code::refuse_bot_approve(&caller)?;
     Ok(Json(code.approve_run(&r, &caller, &c)?))
 }
 
 async fn enqueue(State(code): S, caller: Caller, Path(id): Path<String>, Body(b): Body) -> Result<(StatusCode, Json<Value>)> {
     let (r, c) = code.writable_change(&caller, &id)?;
+    Code::refuse_bot_land(&caller)?;
     Ok(landed_or_queued(code.enqueue(&r, &c, lane(&b)?, &caller).await?))
 }
 
 async fn set_lane(State(code): S, caller: Caller, Path(id): Path<String>, Body(b): Body) -> Result<Json<Change>> {
     let (r, c) = code.writable_change(&caller, &id)?;
+    Code::refuse_bot_land(&caller)?;
     if b.get("lane").is_none() {
         return Err(Error::Invalid("lane is required: urgent or normal".into()));
     }
@@ -913,6 +917,7 @@ async fn revise(State(code): S, caller: Caller, Path(id): Path<String>, Body(b):
 
 async fn land_change(State(code): S, caller: Caller, Path(id): Path<String>, Body(b): Body) -> Result<(StatusCode, Json<Value>)> {
     let (r, c) = code.writable_change(&caller, &id)?;
+    Code::refuse_bot_land(&caller)?;
     Ok(landed_or_queued(code.land_change(&r, &caller, &c, bypass(&b)?, lane(&b)?).await?))
 }
 

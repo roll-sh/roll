@@ -231,6 +231,7 @@ impl Code {
             out.push(Blocker::new("ci", format!("the merge queue is {}", t.said())));
         }
         out.extend(self.review_blockers(r, c));
+        out.extend(self.bot_blocker(r, c));
         out.extend(self.leak_blockers(r, c));
         out.extend(self.unstored_findings(r, c, settings, true));
         out

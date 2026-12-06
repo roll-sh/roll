@@ -113,3 +113,39 @@ async fn git_clone_push_land_and_conflict() {
     assert!(!out.status.success());
     git(home, &wc, &["push", "-q", "origin", ":feature/login"]);
 }
+
+/// docs/code/bots.md §4.2: a bot's token pushes only to `bot/<handle>/…` (or the branch of the
+/// change its turn is on); the default branch, other branches and deletes are refused, the whole
+/// push at once, with `bot_ref` in git's output.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bot_pushes_only_its_own_branches() {
+    let a = app(Some("root"));
+    let root = Some("root");
+    a.req("POST", "/v1/code/owners", Some(json!({ "name": "acme", "kind": "org" })), root).await;
+    a.req("POST", "/v1/code/repos", Some(json!({ "owner": "acme", "name": "web" })), root).await;
+    a.req("POST", "/v1/code/repos/acme/web/land", Some(json!({ "message": "init", "files": { "a.txt": { "content": "a\n" } } })), root).await;
+    a.bot("acme", "rev", &["acme/web"], root).await;
+    let (_, t) = a.req("POST", "/v1/code/owners/acme/tokens", Some(json!({ "name": "agent:rev" })), root).await;
+    let base = a.serve().await;
+    let url = format!("{}/git/acme/web.git", base.replace("http://", &format!("http://x:{}@", t["token"].as_str().unwrap())));
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    git(home, home, &["clone", "-q", &url, "w"]);
+    let w = home.join("w");
+    write(&w, "a.txt", "b\n");
+    git(home, &w, &["commit", "-qam", "fix"]);
+    let refused = |args: &[&str]| {
+        let out = git_raw(home, &w, args);
+        let err = String::from_utf8_lossy(&out.stderr).to_string();
+        assert!(!out.status.success() && err.contains("bot_ref"), "{args:?}: {err}");
+    };
+    refused(&["push", "origin", "HEAD:main"]);
+    refused(&["push", "origin", "HEAD:feature"]);
+    refused(&["push", "origin", "HEAD:bot/other/fix"]);
+    // One refused ref refuses the whole push.
+    refused(&["push", "--atomic", "origin", "HEAD:bot/rev/fix", "HEAD:feature"]);
+    git(home, &w, &["push", "-q", "origin", "HEAD:bot/rev/fix"]);
+    refused(&["push", "origin", ":bot/rev/fix"]);
+    let main = git(home, &w, &["ls-remote", "origin", "refs/heads/main"]);
+    assert!(main.starts_with(git(home, &w, &["rev-parse", "HEAD~1"]).trim()), "main didn't move: {main}");
+}

@@ -1,0 +1,163 @@
+//! What a bot may not do (docs/code/bots.md §4.2, §4.3), each enforced in one place: the branches
+//! it pushes ([`BotCaller::may_push`], read by the git adapter and by a machine's git grant), the
+//! refusals of approving, landing and resolving others' threads, and the `bot_authored` blocker
+//! in [`Code::blockers`] that holds a bot's change until a person with write access approves.
+
+use super::BotCaller;
+use crate::db::now;
+use crate::model::{Blocker, Change, ChangeState, RepoRow};
+use crate::review::{ReviewerKind, Verdict};
+use crate::{Caller, Code, Error, RepoPermission, Result};
+use code_sql::{OptionalExtension, params};
+
+/// How far back from a change's head the blocker looks for a bot's changesets.
+const WALK: usize = 500;
+
+impl BotCaller {
+    /// Whether this bot may push `refname` in `r` (§4.2): a branch of its own
+    /// (`refs/heads/bot/<handle>/…`), or the branch of the change its turn was asked on, when that
+    /// change is in `r` and its branch isn't the default branch. Never a tag, a delete's
+    /// `refs/land/…` or anything else.
+    pub fn may_push(&self, code: &Code, r: &RepoRow, refname: &str) -> bool {
+        let Some(branch) = refname.strip_prefix("refs/heads/") else { return false };
+        if branch == r.default_branch {
+            return false;
+        }
+        if branch.strip_prefix(&format!("bot/{}/", self.bot.handle)).is_some_and(|rest| !rest.is_empty()) {
+            return true;
+        }
+        let Some(turn) = &self.turn else { return false };
+        let subject: Option<(String, String)> = code
+            .db
+            .sql()
+            .query_row("SELECT s.subject_kind, s.subject_id FROM bot_turns t JOIN bot_sessions s ON s.id = t.session_id WHERE t.id = ?", [turn.as_str()], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()
+            .ok()
+            .flatten();
+        match subject {
+            Some((kind, id)) if kind == "change" => {
+                code.db.change(&id).ok().flatten().is_some_and(|c| c.repo_id == r.id && c.branch.as_deref() == Some(branch) && !matches!(c.state, ChangeState::Landed | ChangeState::Closed))
+            }
+            _ => false,
+        }
+    }
+}
+
+/// What a bot reads when git refuses one of its refs.
+pub(crate) fn bot_ref_refusal(handle: &str) -> String {
+    format!("bot_ref: Bots push only to bot/{handle}/… or the change they were asked on.")
+}
+
+impl Code {
+    /// `403 bot_land`: a bot never lands, enqueues or bypasses (§4.2).
+    pub(crate) fn refuse_bot_land(caller: &Caller) -> Result<()> {
+        match caller.bot() {
+            Some(_) => Err(Error::Coded(403, "bot_land", "Bots don't land. A person lands this change.".into())),
+            None => Ok(()),
+        }
+    }
+
+    /// `403 bot_approve`: a bot never approves a change, nor a run of code from outside (§4.2).
+    pub(crate) fn refuse_bot_approve(caller: &Caller) -> Result<()> {
+        match caller.bot() {
+            Some(_) => Err(Error::Coded(403, "bot_approve", "Bots don't approve. Leave a comment or request changes.".into())),
+            None => Ok(()),
+        }
+    }
+
+    /// `403 bot_resolve`: a bot resolves only the threads it started (§4.2). `started_by_it`:
+    /// the thread's first comment is this caller's.
+    pub(crate) fn refuse_bot_resolve(caller: &Caller, started_by_it: bool) -> Result<()> {
+        match caller.bot() {
+            Some(_) if !started_by_it => Err(Error::Coded(403, "bot_resolve", "Bots resolve only their own threads.".into())),
+            _ => Ok(()),
+        }
+    }
+
+    /// Note that a bot pushed or wrote `changeset` in `repo_id` (the blocker reads it).
+    pub(crate) fn record_bot_write(&self, repo_id: &str, changeset: &str, bot_id: &str) {
+        let done = self.db.sql().write(|c| {
+            c.execute("INSERT INTO bot_written (repo_id, changeset, bot_id, at) VALUES (?, ?, ?, ?) ON CONFLICT (repo_id, changeset) DO NOTHING", params![repo_id, changeset, bot_id, now()])
+        });
+        if let Err(e) = done {
+            tracing::warn!(repo = repo_id, error = %e, "bots: noting a bot's changeset");
+        }
+    }
+
+    /// The bot that wrote a changeset between `c`'s base and head, first-parent from its head.
+    fn bot_in(&self, r: &RepoRow, c: &Change) -> Option<String> {
+        let mut at = self.store.resolve(&r.id, &c.head).ok().flatten()?;
+        let base = self.store.resolve(&r.id, &c.base).ok().flatten();
+        for _ in 0..WALK {
+            if Some(at) == base {
+                return None;
+            }
+            let id = crate::cs_id(&at);
+            let bot: Option<String> =
+                self.db.sql().query_row("SELECT bot_id FROM bot_written WHERE repo_id = ? AND changeset = ?", params![r.id, id], |row| row.get(0)).optional().ok().flatten();
+            if bot.is_some() {
+                return bot;
+            }
+            at = *self.store.meta(&r.id, &at).ok().flatten()?.cs.parents.first()?;
+        }
+        None
+    }
+
+    /// `owner_bot_settings.second_person` (§4.3): the approver can't be the one who asked. Off
+    /// until the owner's bot settings exist (slice 7).
+    fn second_person(&self, _owner_id: &str) -> bool {
+        false
+    }
+
+    /// `bot_authored` (§4.3): a bot wrote a changeset of `c` since its base, and no person with
+    /// write access to `r` now has approved it at its current revision.
+    pub(crate) fn bot_blocker(&self, r: &RepoRow, c: &Change) -> Option<Blocker> {
+        if matches!(c.state, ChangeState::Landed | ChangeState::Closed) {
+            return None;
+        }
+        let bot_id = self.bot_in(r, c)?;
+        let handle = super::bot_by_id(self.db.sql(), &bot_id).ok().flatten().map_or_else(|| "a bot".to_string(), |b| format!("@{}", b.handle));
+        // Who asked for it: the newest turn of the bot's session on this change, for second_person.
+        let asker: Option<String> = self
+            .db
+            .sql()
+            .query_row(
+                "SELECT t.asked_by FROM bot_turns t JOIN bot_sessions s ON s.id = t.session_id WHERE s.bot_id = ? AND s.subject_kind = 'change' AND s.subject_id = ? ORDER BY t.created_at DESC LIMIT 1",
+                params![bot_id, c.id],
+                |row| row.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .flatten();
+        let second = self.second_person(&r.owner_id);
+        let asker_name = asker.as_deref().map(|a| self.owner_name_of(a));
+        let approved = self.reviews_view(c).unwrap_or_default().into_iter().any(|v| {
+            v.verdict == Verdict::Approve
+                && !v.dismissed
+                && v.revision >= c.revision
+                && v.reviewer.kind == ReviewerKind::User
+                && !(second && asker_name.as_deref() == Some(v.reviewer.name.as_str()))
+                && self.person_writes(&v.reviewer.name, r)
+        });
+        if approved {
+            return None;
+        }
+        let msg = match (second, asker_name) {
+            (true, Some(a)) => format!("Written by {handle}: a person with write access must approve it, and not @{a}, who asked for it."),
+            _ => format!("Written by {handle}: a person with write access must approve it."),
+        };
+        Some(Blocker::new("bot_authored", msg))
+    }
+
+    /// Whether the person named `name` may write `r` now.
+    fn person_writes(&self, name: &str, r: &RepoRow) -> bool {
+        let Ok(Some(o)) = self.db.owner(name) else { return false };
+        match self.person_caller(&o.id) {
+            Ok(Some(c)) => Code::permission_on(&c, r) >= Some(RepoPermission::Write),
+            _ => false,
+        }
+    }
+}

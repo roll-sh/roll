@@ -107,6 +107,7 @@ describe("agent-proto fixtures", () => {
       "project.pull": true,
       "project.cleanup": true,
       "thread.create": true,
+      "bot.start": true,
       "thread.configure": true,
       "thread.fork": true,
       "thread.archive": true,
@@ -262,7 +263,7 @@ describe("agents api", () => {
     // Every known event decoded (the unknown one dropped), ids are cursors, deltas have none.
     expect(seen).toEqual([
       ...["entity", 7, "machine", 8, "machine_removed", 9, "delta", null, "canvas", 10, "settings", 11],
-      ...["automation", 12, "automation_removed", 13, "automation_run", 14, "notice", null],
+      ...["automation", 12, "automation_removed", 13, "automation_run", 14, "notice", null, "bot_session", null],
     ]);
     expect(urls[0]).toBe("http://roll.test/v1/code/agents/acme/events?threads=thr_a&after=5");
     expect(urls[1]).toBe("http://roll.test/v1/code/agents/acme/events?threads=thr_a&after=14");

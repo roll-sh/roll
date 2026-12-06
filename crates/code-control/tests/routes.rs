@@ -439,6 +439,42 @@ async fn bot_routes_follow_the_auth_matrix() {
     }
 }
 
+/// What only people do (docs/code/bots.md §4.2), refused to a bot that may write the repo: landing,
+/// enqueueing, the lane and bypass are `bot_land`; approving (a review or a fork's run) is
+/// `bot_approve`; resolving a thread it didn't start is `bot_resolve`. Its own thread it resolves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bot_is_refused_what_only_people_do() {
+    let w = world().await;
+    let a = &w.a;
+    let (acme, agent) = (Some(w.acme.as_str()), Some(w.agent.as_str()));
+    let change = format!("/v1/code/changes/{}", w.ids["pub.change"]);
+    let land = json!({ "message": "x", "files": { "x.txt": { "content": "x\n" } } });
+    for (method, path, body, code) in [
+        ("POST", w.path("pub", &format!("{R}/land")), land, "bot_land"),
+        ("POST", format!("{change}/land"), json!({}), "bot_land"),
+        ("POST", format!("{change}/land"), json!({ "bypass": true }), "bot_land"),
+        ("POST", format!("{change}/enqueue"), json!({}), "bot_land"),
+        ("PATCH", format!("{change}/enqueue"), json!({ "lane": "urgent" }), "bot_land"),
+        ("POST", format!("{change}/approve-run"), json!({}), "bot_approve"),
+        ("POST", format!("{change}/reviews"), json!({ "verdict": "approve" }), "bot_approve"),
+    ] {
+        let (s, v) = a.req(method, &path, Some(body), agent).await;
+        assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some(code)), "{method} {path}: {v}");
+    }
+    let thread = |token| {
+        let change = change.clone();
+        async move {
+            let (s, t) = a.req("POST", &format!("{change}/threads"), Some(json!({ "path": "c.txt", "line": 1, "body": "why?" })), token).await;
+            assert_eq!(s, StatusCode::CREATED, "{t}");
+            format!("/v1/code/threads/{}/resolve", t["id"].as_str().unwrap())
+        }
+    };
+    let (theirs, its) = (thread(acme).await, thread(agent).await);
+    let (s, v) = a.req("POST", &theirs, None, agent).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("bot_resolve")), "{v}");
+    assert_eq!(a.req("POST", &its, None, agent).await.0, OK);
+}
+
 /// An unknown (owner or review app), garbage or revoked token is a 401 on every route that looks
 /// at the caller, even public reads, so a client finds out its token is bad. The routes that
 /// don't (server info, name checks, the GitHub App's endpoints) answer as usual.
@@ -963,9 +999,12 @@ async fn agent_grants_follow_the_auth_matrix() {
     d.upsert(vec![Stamped { seq: 1, entity: project }, Stamped { seq: 2, entity: thread }, Stamped { seq: 3, entity: on_main }, Stamped { seq: 4, entity: no_worktree }]).await;
     let publish = json!({ "type": "thread.publish", "thread": "thr_1", "message": "m" });
 
-    // Publishing, by the owner or its agent: a grant that pushes to acme/priv and nothing else.
+    // Publishing, by the owner: a grant that pushes to acme/priv and nothing else. Its bot may
+    // push only `bot/bot/…`, so its publish of `roll/t` gets no grant (docs/code/bots.md §4.2).
+    let (s, v) = a.req("POST", &command_path(&mid), Some(json!({ "id": "c-bot", "command": publish })), Some(&w.agent)).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("bot_ref")), "{v}");
     let mut push = String::new();
-    for who in [&w.acme, &w.agent] {
+    for who in [&w.acme] {
         let g = granted(a, &mut d, &mid, publish.clone(), who).await.expect("a grant");
         assert!(g.write && g.token.starts_with("rlg_") && g.url.ends_with("/acme/priv.git"), "{g:?}");
         assert_eq!(g.repo, RepoRef { owner: "acme".into(), repo: "priv".into() });
@@ -1038,7 +1077,7 @@ async fn agent_grants_follow_the_auth_matrix() {
     let priv_id = a.req("GET", "/v1/code/repos/acme/priv", None, Some(ADMIN)).await.1["id"].as_str().unwrap().to_string();
     let expired = "rlg_0000000000000000000000000000000000000000000000ff";
     let hash = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(expired.as_bytes()));
-    code_control::agents::store::insert_grant(a.code.db.sql(), &hash, &mid, &priv_id, Some("refs/heads/roll/t"), 1).unwrap();
+    code_control::agents::store::insert_grant(a.code.db.sql(), &hash, &mid, &priv_id, Some("refs/heads/roll/t"), 1, None).unwrap();
     for t in [expired, "rlg_nope"] {
         assert_eq!(git_refs(a, "priv", "git-upload-pack", t).await, UNAUTHORIZED, "{t}");
     }

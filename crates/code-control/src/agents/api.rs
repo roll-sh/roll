@@ -396,7 +396,7 @@ fn cursor_of(ev: &StreamEvent) -> Option<u64> {
         | StreamEvent::Automation { cursor, .. }
         | StreamEvent::AutomationRemoved { cursor, .. }
         | StreamEvent::AutomationRun { cursor, .. } => Some(*cursor),
-        StreamEvent::Delta { .. } | StreamEvent::Notice { .. } => None,
+        StreamEvent::Delta { .. } | StreamEvent::Notice { .. } | StreamEvent::BotSession { .. } => None,
     }
 }
 
@@ -412,6 +412,7 @@ fn kind_of(ev: &StreamEvent) -> &'static str {
         StreamEvent::AutomationRemoved { .. } => "automation_removed",
         StreamEvent::AutomationRun { .. } => "automation_run",
         StreamEvent::Notice { .. } => "notice",
+        StreamEvent::BotSession { .. } => "bot_session",
     }
 }
 
@@ -426,7 +427,8 @@ impl Stream {
             | StreamEvent::Automation { .. }
             | StreamEvent::AutomationRemoved { .. }
             | StreamEvent::AutomationRun { .. }
-            | StreamEvent::Notice { .. } => true,
+            | StreamEvent::Notice { .. }
+            | StreamEvent::BotSession { .. } => true,
             StreamEvent::Delta { delta, .. } => match delta {
                 agent_proto::Delta::Text { thread, .. } | agent_proto::Delta::Output { thread, .. } => self.filter.threads.iter().any(|t| t == thread.as_str()),
                 agent_proto::Delta::Terminal { .. } => true,
@@ -604,6 +606,8 @@ async fn command(
             }
         }
         agent_proto::Command::EndpointKey { .. } => return Err(Error::Forbidden("endpoint.key comes from roll's relay only".into())),
+        // A bot's turn carries its token for roll code's MCP: only the bot's own dispatch sends it.
+        agent_proto::Command::BotStart { .. } => return Err(Error::Forbidden("bot.start comes from roll's relay only".into())),
         agent_proto::Command::GatewayUpstreamKey { .. } => return Err(Error::Forbidden("gateway.upstream_key comes from roll's relay only".into())),
         // The gateway's settings hold no secret; an upstream's key arrives sealed to the host, and
         // a client key leaves it sealed to the machine named by `seal_key` (docs/code/gateway.md).

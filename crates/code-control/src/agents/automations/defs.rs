@@ -67,13 +67,13 @@ pub(crate) fn get(db: &code_sql::Db, id: &str) -> code_sql::Result<Option<Automa
 
 /// The owner's automations, oldest first (deleted ones left out).
 pub(crate) fn list(db: &code_sql::Db, owner_id: &str) -> code_sql::Result<Vec<AutomationRow>> {
-    Ok(db.query(&format!("SELECT {COLS} FROM automations WHERE owner_id = ? AND deleted_at IS NULL ORDER BY created_at, id"), [owner_id], row)?.into_iter().flatten().collect())
+    Ok(db.query(&format!("SELECT {COLS} FROM automations WHERE owner_id = ? AND deleted_at IS NULL AND source <> 'bot' ORDER BY created_at, id"), [owner_id], row)?.into_iter().flatten().collect())
 }
 
 /// Changed (or deleted) after `cursor`, for a stream catching up.
 pub(crate) fn after(db: &code_sql::Db, owner_id: &str, cursor: u64, limit: i64) -> code_sql::Result<Vec<AutomationRow>> {
     Ok(db
-        .query(&format!("SELECT {COLS} FROM automations WHERE owner_id = ? AND cursor > ? ORDER BY cursor LIMIT ?"), params![owner_id, cursor as i64, limit], row)?
+        .query(&format!("SELECT {COLS} FROM automations WHERE owner_id = ? AND cursor > ? AND source <> 'bot' ORDER BY cursor LIMIT ?"), params![owner_id, cursor as i64, limit], row)?
         .into_iter()
         .flatten()
         .collect())
@@ -263,7 +263,7 @@ pub(crate) async fn create(code: &Code, owner: &OwnerRef, by: &str, checked: Che
     let hub = code.agents.hub(&owner.id);
     let _order = hub.order.lock().await;
     let saved = code.db.sql().write(|c| -> code_sql::Result<_> {
-        let n: i64 = c.query_row("SELECT COUNT(*) FROM automations WHERE owner_id = ? AND deleted_at IS NULL", [&owner.id], |r| r.get(0))?;
+        let n: i64 = c.query_row("SELECT COUNT(*) FROM automations WHERE owner_id = ? AND deleted_at IS NULL AND source <> 'bot'", [&owner.id], |r| r.get(0))?;
         if n as usize >= limits::AUTOMATIONS {
             return Ok(Saved::TooMany);
         }
@@ -403,7 +403,7 @@ pub(crate) async fn delete(code: &Code, owner: &OwnerRef, id: &str) -> Result<bo
     })?;
     let Some((_, cursor, cancelled)) = done else { return Ok(false) };
     let _ = hub.events.send(Arc::new(StreamEvent::AutomationRemoved { cursor, automation: AutomationId(id.to_string()) }));
-    for r in cancelled {
+    for r in cancelled.into_iter().filter(|r| r.event.source != crate::bots::BOT_SOURCE) {
         let _ = hub.events.send(Arc::new(StreamEvent::AutomationRun { cursor: r.cursor, run: Box::new(r) }));
     }
     code.wake_automations(&owner.id);

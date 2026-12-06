@@ -535,6 +535,10 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("comment_work", "POST", "/v1/code/work/{id}/comments"),
     ("list_bots", "GET", "/v1/code/agents/{owner}/bots"),
     ("bot_session", "GET", "/v1/code/agents/{owner}/bots/{handle}/sessions/{id}"),
+    ("ask_bot", "POST", "/v1/code/agents/{owner}/bots/{handle}/sessions"),
+    ("message_bot", "POST", "/v1/code/agents/{owner}/bots/{handle}/sessions/{id}/messages"),
+    ("stop_bot_session", "POST", "/v1/code/agents/{owner}/bots/{handle}/sessions/{id}/stop"),
+    ("report", "POST", "/v1/code/agents/{owner}/bots/{handle}/sessions/{id}/report"),
     ("heartbeat_work", "POST", "/v1/code/work/{id}/heartbeat"),
     ("heartbeat_work", "GET", "/v1/code/repos/{owner}/{repo}/work/{number}"),
     ("complete_work", "POST", "/v1/code/work/{id}/complete"),
@@ -834,6 +838,47 @@ fn every_tool() -> Vec<Value> {
             json!({ "owner": s("Owner of the bot"), "bot": s("The bot's handle"), "session": s("Session id (bss_…)") }),
             &["owner", "bot", "session"],
             true,
+        ),
+        tool(
+            "ask_bot",
+            "Ask a bot",
+            "Open a session with a bot: a chat, or on a change or an issue you may write (subject). Its turn runs on the bot's home and reports back; follow it with bot_session. The same key again answers the same session.",
+            json!({
+                "owner": s("Owner of the bot"), "bot": s("The bot's handle"),
+                "subject": json!({ "type": "object", "description": "{\"kind\": \"chat\"}, or {\"kind\": \"change\" | \"work\", \"id\": …}" }),
+                "message": s("What you ask it"), "model": s("A model id for this turn (default: the bot's)"), "key": s("Idempotency key"),
+            }),
+            &["owner", "bot", "subject", "message", "key"],
+            false,
+        ),
+        tool(
+            "message_bot",
+            "Message a bot's session",
+            "Send a bot more in an open session: while your own turn runs it steers that turn; otherwise it's a new turn after the current one. The same key again answers the same turn.",
+            json!({ "owner": s("Owner of the bot"), "bot": s("The bot's handle"), "session": s("Session id (bss_…)"), "message": s("What you say"), "model": s("A model id for this turn"), "key": s("Idempotency key") }),
+            &["owner", "bot", "session", "message", "key"],
+            false,
+        ),
+        tool(
+            "stop_bot_session",
+            "Stop a bot's session",
+            "Stop a bot's work on a subject: queued turns don't start, the running one is interrupted, and its tracking comment says what was kept.",
+            json!({ "owner": s("Owner of the bot"), "bot": s("The bot's handle"), "session": s("Session id (bss_…)") }),
+            &["owner", "bot", "session"],
+            false,
+        ),
+        tool(
+            "report",
+            "Report a bot's turn",
+            "For a bot, with its turn's own token: the terminal call of every turn, exactly once and last. status is done, failed or needs_input; summary is the answer the people on the thread read. A turn that ends without it fails.",
+            json!({
+                "owner": s("Owner of the bot"), "bot": s("The bot's handle"), "session": s("Session id (bss_…)"),
+                "status": json!({ "type": "string", "enum": ["done", "failed", "needs_input"] }), "summary": s("What you did, or what you need (markdown)"),
+                "changed": json!({ "type": ["object", "null"], "description": "{branch, commits, pushed}, or null when nothing changed" }),
+                "left": json!({ "type": "array", "items": { "type": "string" }, "description": "What's not done" }),
+            }),
+            &["owner", "bot", "session", "status", "summary"],
+            false,
         ),
         tool(
             "review",
@@ -1638,6 +1683,22 @@ async fn run(c: &Call<'_>, name: &str, args: &Value) -> std::result::Result<Outc
             let bot = str_arg(args, "bot").ok_or_else(|| fail("bot is required (its handle)"))?;
             let session = str_arg(args, "session").ok_or_else(|| fail("session is required (bss_…)"))?;
             pass(c.get(&format!("/v1/code/agents/{}/bots/{}/sessions/{}", seg(owner), seg(bot), seg(session))).await)
+        }
+        "ask_bot" => {
+            let owner = c.owner(args)?;
+            let bot = str_arg(args, "bot").ok_or_else(|| fail("bot is required (its handle)"))?;
+            pass(c.post(&format!("/v1/code/agents/{}/bots/{}/sessions", seg(owner), seg(bot)), body_of(args, &["owner", "bot"])).await)
+        }
+        "message_bot" | "stop_bot_session" | "report" => {
+            let owner = c.owner(args)?;
+            let bot = str_arg(args, "bot").ok_or_else(|| fail("bot is required (its handle)"))?;
+            let session = str_arg(args, "session").ok_or_else(|| fail("session is required (bss_…)"))?;
+            let verb = match name {
+                "message_bot" => "messages",
+                "stop_bot_session" => "stop",
+                _ => "report",
+            };
+            pass(c.post(&format!("/v1/code/agents/{}/bots/{}/sessions/{}/{verb}", seg(owner), seg(bot), seg(session)), body_of(args, &["owner", "bot", "session"])).await)
         }
         "review" => {
             let id = c.change_id(args).await?;

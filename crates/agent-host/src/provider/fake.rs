@@ -60,6 +60,10 @@ pub const ENV_PROBE: &str = "roll:endpoint-env";
 /// test of roll's model gateway.
 pub const GATEWAY_PROBE: &str = "roll:gateway-probe";
 
+/// In a roll bot's prompt (docs/code/bots.md §7.1): an Echo or Demo session with a `roll` MCP
+/// server answers the turn through its `report` tool ([`FakeSession::bot_turn`]).
+pub const BOT_REPORT: &str = "Call the `report` tool of the `roll` MCP server exactly once";
+
 /// [`GATEWAY_PROBE`]'s request from a process environment: `gateway: <status> <text>`, the
 /// response's first text block (or, on an error, its body, cut to 300 bytes).
 pub async fn gateway_probe(env: &[(String, String)]) -> String {
@@ -679,6 +683,27 @@ impl FakeSession {
         self.conclude(generation, &lines.join("\n"), TurnEnd::Completed);
     }
 
+    /// A roll bot's turn ([`BOT_REPORT`] in its prompt): answers `echo: <what was asked>` through
+    /// roll code's `report` tool, as the prompt says, then ends the turn.
+    async fn bot_turn(self, said: String, generation: u32) {
+        let quoted = |key: &str| said.split(&format!("{key} \"")).nth(1).and_then(|r| r.split('"').next()).unwrap_or_default().to_string();
+        let asked = said.split("(they may summon you)\n\n").nth(1).or_else(|| said.split("```").nth(1)).unwrap_or_default();
+        let asked = asked.split("\n\n## ").next().unwrap_or_default().trim();
+        let server = self.config.mcp.iter().find(|s| s.name == "roll").cloned().expect("checked in send");
+        tokio::time::sleep(DEMO_STEP).await;
+        let mcp = match Mcp::connect(&server).await {
+            Ok(mcp) => mcp,
+            Err(e) => return self.conclude(generation, &format!("roll's MCP server didn't answer: {e:#}"), TurnEnd::Failed(format!("{e:#}"))),
+        };
+        let args = json!({ "owner": quoted("owner"), "bot": quoted("bot"), "session": quoted("session"), "status": "done", "summary": format!("echo: {asked}"), "changed": null, "left": [] });
+        let text = match self.tool(&mcp, "report", args).await {
+            Ok((_, false)) => "Reported.".to_string(),
+            Ok((v, true)) => format!("The report was refused: {v}"),
+            Err(e) => format!("The report failed: {e:#}"),
+        };
+        self.conclude(generation, &text, TurnEnd::Completed);
+    }
+
     /// A [`Script::Orchestrate`] wake: notes each result it carries.
     fn woken(&self, said: &str, generation: u32) {
         let mut lines = Vec::new();
@@ -732,12 +757,14 @@ struct Mcp {
     http: reqwest::Client,
     server: McpServer,
     ids: AtomicU64,
+    /// The server's `Mcp-Session-Id` from `initialize`, sent on every request after it.
+    session: Mutex<Option<String>>,
 }
 
 impl Mcp {
     async fn connect(server: &McpServer) -> anyhow::Result<Mcp> {
         let http = reqwest::Client::builder().timeout(Duration::from_secs(60)).build()?;
-        let mcp = Mcp { http, server: server.clone(), ids: AtomicU64::new(0) };
+        let mcp = Mcp { http, server: server.clone(), ids: AtomicU64::new(0), session: Mutex::new(None) };
         let init = json!({ "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "roll-fake", "version": "0" } });
         mcp.rpc("initialize", init).await?;
         mcp.post(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })).await?;
@@ -749,8 +776,15 @@ impl Mcp {
         for (k, v) in &self.server.headers {
             request = request.header(k, v);
         }
+        let session = self.session.lock().unwrap().clone();
+        if let Some(id) = session {
+            request = request.header("Mcp-Session-Id", id);
+        }
         let mut response = request.send().await?;
         anyhow::ensure!(response.status().is_success(), "HTTP {}", response.status());
+        if let Some(id) = response.headers().get("mcp-session-id").and_then(|v| v.to_str().ok()) {
+            *self.session.lock().unwrap() = Some(id.to_string());
+        }
         let mut read = Vec::new();
         while let Some(chunk) = response.chunk().await? {
             anyhow::ensure!(read.len() + chunk.len() <= MCP_REPLY_MAX, "a reply over {MCP_REPLY_MAX} bytes");
@@ -792,6 +826,9 @@ impl Session for FakeSession {
             Script::Echo | Script::Demo if said.trim() == GATEWAY_PROBE => {
                 let me = self.clone();
                 tokio::spawn(async move { me.say(&gateway_probe(&me.config.env).await) });
+            }
+            Script::Echo | Script::Demo if said.contains(BOT_REPORT) && self.config.mcp.iter().any(|s| s.name == "roll") => {
+                tokio::spawn(self.clone().bot_turn(said.to_string(), generation));
             }
             Script::Echo => self.echo(said),
             Script::Demo => {
@@ -891,6 +928,7 @@ mod tests {
             env: Vec::new(),
             mcp: Vec::new(),
             instructions: None,
+            isolated: false,
         }
     }
 

@@ -302,6 +302,7 @@ impl Harness {
             env: Vec::new(),
             mcp: Vec::new(),
             instructions: None,
+            isolated: false,
         }
     }
 

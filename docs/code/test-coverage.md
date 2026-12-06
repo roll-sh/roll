@@ -373,7 +373,11 @@ thing but not do it, 404 one who can't see it (docs/code/http-api.md).
 | `GET /v1/code/agents/{owner}/bots/{handle}/access` | 200, 401, 404 | `routes.rs::bot_routes_follow_the_auth_matrix` |
 | `PUT /v1/code/agents/{owner}/bots/{handle}/access` | 200, 400, 401, 403, 403 `beyond_your_rights`, 404 | `routes.rs::bot_routes_follow_the_auth_matrix`, `bots.rs::a_bots_rights_are_the_least_of_its_own_and_its_askers` |
 | `GET /v1/code/agents/{owner}/bots/{handle}/sessions` | 200 (sessions in repos the caller reads), 401, 404 | `routes.rs::bot_routes_follow_the_auth_matrix` |
-| `GET /v1/code/agents/{owner}/bots/{handle}/sessions/{id}` | 200 (its turns), 404 | `bots.rs::a_bots_rights_are_the_least_of_its_own_and_its_askers`, `mcp.rs::bot_tools_map_onto_their_routes`, `routes.rs::bot_routes_follow_the_auth_matrix` |
+| `GET /v1/code/agents/{owner}/bots/{handle}/sessions/{id}` | 200 (its turns; `live` and the members' `log` from the home's mirror; a turn's `reply`), 404 | `bots.rs::a_bots_rights_are_the_least_of_its_own_and_its_askers`, `bots.rs::a_mention_runs_a_turn_on_the_fake_provider_and_reports`, `mcp.rs::bot_tools_map_onto_their_routes`, `routes.rs::bot_routes_follow_the_auth_matrix` |
+| `POST /v1/code/agents/{owner}/bots/{handle}/sessions` | 201 (a chat runs in the bot's best repo), 200 (the same `key`), 400, 403 `cannot_summon`, 404, 409 `session_open`, 413 | `bots.rs::a_run_without_its_report_fails_visibly`, `mcp.rs::bot_tools_map_onto_their_routes`, `roll-cli/tests/agent.rs::a_bots_turn_runs_on_its_home_and_reports_through_mcp` |
+| `POST /v1/code/agents/{owner}/bots/{handle}/sessions/{id}/messages` | 200 (a steer for the same person's turn under way, else a queued turn), 400, 403, 404, 409 `session_closed` | `bots.rs::stop_interrupts_and_says_what_was_kept`, `mcp.rs::bot_tools_map_onto_their_routes` |
+| `POST /v1/code/agents/{owner}/bots/{handle}/sessions/{id}/stop` | 200 (queued turns stop, the running one is interrupted once and says what it kept), 403, 404 | `bots.rs::stop_interrupts_and_says_what_was_kept`, `mcp.rs::bot_tools_map_onto_their_routes` |
+| `POST /v1/code/agents/{owner}/bots/{handle}/sessions/{id}/report` | 204 (the turn's own token only), 400, 403 (any other caller), 409 `not_your_turn` (another turn's token, an ended turn), 413 | `bots.rs::a_mention_runs_a_turn_on_the_fake_provider_and_reports`, `mcp.rs::bot_tools_map_onto_their_routes` |
 | `GET /v1/code/changes/{id}/comments` | 200 (the tracking comment after the comment that summoned it), 401, 404 | `bots.rs::a_writers_mention_acks_in_its_own_request`, `bots.rs::a_readers_mention_starts_nothing`, `routes.rs::bot_routes_follow_the_auth_matrix` |
 | `POST /v1/code/changes/{id}/comments` | 201 (`acks` set in the same write), 200 (the same `key`), 400, 401, 403 (not a person or a bot), 404, 413 | `bots.rs::a_writers_mention_acks_in_its_own_request`, `bots.rs::a_readers_mention_starts_nothing`, `routes.rs::bot_routes_follow_the_auth_matrix`, `webhooks.rs::every_event_is_the_same_on_the_stream_and_in_webhooks` |
 | `PATCH /v1/code/changes/{id}/comments/{cid}` | 200, 400, 401, 403 (not its author), 404 | `bots.rs::a_writers_mention_acks_in_its_own_request`, `routes.rs::bot_routes_follow_the_auth_matrix` |
@@ -387,6 +391,19 @@ thing but not do it, 404 one who can't see it (docs/code/http-api.md).
 | `GET /v1/code/owners/{owner}/bots` | 200 (public bots; members' ones to members) | `routes.rs::bot_routes_follow_the_auth_matrix` |
 | `GET /v1/code/owners/{owner}/bots/{handle}` | 200 (stats only in repos the caller reads; no machine name), 404 | `routes.rs::bot_routes_follow_the_auth_matrix`, `bots.rs::a_writers_mention_acks_in_its_own_request` |
 | `GET /v1/code/owners/{owner}/bots/{handle}/activity` | 200 (sessions in repos the caller reads, with a `kind`), 404 | `routes.rs::bot_routes_follow_the_auth_matrix`, `bots.rs::a_writers_mention_acks_in_its_own_request` |
+
+### Bots: turns and authority (docs/code/bots.md §4, §5.2, §5.9, §7)
+
+| Behaviour | Tests |
+| --- | --- |
+| a writer's mention runs a turn on the bot's home: `bot.start` with the labelled, fenced prompt, the bot's own branch, roll code's MCP server and a token of the turn's own; the tracking comment, `live` and the work log follow the mirror; the same person's message steers, another's is its own turn in the same thread; only the turn's token reports, and the turn ends with its answer when the run does | `bots.rs::a_mention_runs_a_turn_on_the_fake_provider_and_reports` |
+| a stop interrupts the running turn once and says who stopped it and what it kept (`report.changed`); the session takes no more messages and displays done | `bots.rs::stop_interrupts_and_says_what_was_kept` |
+| a run that ends without the bot's report fails visibly, with its last step | `bots.rs::a_run_without_its_report_fails_visibly` |
+| end to end: a real `roll agent up` with the fake provider clones the repo with the bot's grant, starts the turn on `bot/<handle>/…`, and the provider reports through roll code's MCP with the turn's token (on an open daemon too: the token stays the bot's) | `roll-cli/tests/agent.rs::a_bots_turn_runs_on_its_home_and_reports_through_mcp` |
+| a bot's change holds (`bot_authored`) until a person with write access approves its current revision; the bot can't approve or land it, and its new revision needs approving again | `queue.rs::a_bots_change_needs_a_persons_approval` |
+| a bot's token pushes only `bot/<handle>/…` (or its turn's change's branch): the default branch, other branches, deletes and a push with any of them are refused (`bot_ref`) | `git.rs::a_bot_pushes_only_its_own_branches` |
+| what only people do, refused to a bot that may write: land, enqueue, lane and bypass (`bot_land`), approving a change or a fork's run (`bot_approve`), resolving a thread it didn't start (`bot_resolve`) | `routes.rs::a_bot_is_refused_what_only_people_do` |
+| a bot's turn starts its provider without the checkout's own config: Claude with `--setting-sources user` and `--strict-mcp-config`, Codex without project trust | `agent-host/tests/claude.rs::an_isolated_session_takes_only_the_users_config`, `agent-host/tests/codex.rs::an_isolated_session_runs_without_project_trust` |
 
 ### Behaviours across routes
 
@@ -563,6 +580,10 @@ envelope `{event, delivery, webhook, repo{id, full_name, default_branch, visibil
 | `comment_work` | by `owner/repo#N`; a person's mention acks; auth like the route | `mcp.rs::bot_tools_map_onto_their_routes`, `mcp.rs::every_tool_is_authorized_like_its_route` |
 | `list_bots` | the owner's bots as `items`; another owner's: not found | `mcp.rs::bot_tools_map_onto_their_routes` |
 | `bot_session` | a session's turns; another owner's bot: not found | `mcp.rs::bot_tools_map_onto_their_routes` |
+| `ask_bot` | a chat session as the route makes it | `mcp.rs::bot_tools_map_onto_their_routes` |
+| `message_bot` | a turn, or a steer of the asker's own turn | `mcp.rs::bot_tools_map_onto_their_routes` |
+| `stop_bot_session` | the session as it ends | `mcp.rs::bot_tools_map_onto_their_routes` |
+| `report` | only a turn's own token: a person's is refused | `mcp.rs::bot_tools_map_onto_their_routes`, `roll-cli/tests/agent.rs::a_bots_turn_runs_on_its_home_and_reports_through_mcp` |
 
 ### Protocol
 
@@ -675,6 +696,9 @@ errors included), 2 a conflict to rebase, 3 `work claim` with nothing to claim.
 | `roll code bot show` | the bot and its access, `--json`; a renamed bot's old name exit 1 | `roll-cli/tests/code.rs::bots_are_made_changed_and_deleted` |
 | `roll code bot edit` | `--handle` rename, `--members-only`, `--repo owner/repo:read` replaces access; nothing to change exit 1 | `roll-cli/tests/code.rs::bots_are_made_changed_and_deleted` |
 | `roll code bot delete` | gone from the list | `roll-cli/tests/code.rs::bots_are_made_changed_and_deleted` |
+| `roll code bot ask` | a chat (or `--change`/`--work`, messaging its open session there), followed to the turn's end: its answer, or why not and exit 1; `--no-wait` prints the session | `roll-cli/tests/code.rs::a_bot_is_asked_listed_and_stopped` |
+| `roll code bot sessions` | newest first, `--open`, `--json` | `roll-cli/tests/code.rs::a_bot_is_asked_listed_and_stopped` |
+| `roll code bot stop` | the session as it ends | `roll-cli/tests/code.rs::a_bot_is_asked_listed_and_stopped` |
 | `roll code webhooks list` | text, `--json`, none | `roll-cli/tests/code.rs::webhooks_statuses_blame_jobs_and_tokens`, `roll-cli/tests/code.rs::reviewer_webhook_and_thread_edges` |
 | `roll code webhooks create` | generated secret once, `--event`, own `--secret` (not echoed), `--inactive`; bad input exit 1 | `roll-cli/tests/code.rs::webhooks_statuses_blame_jobs_and_tokens`, `roll-cli/tests/code.rs::reviewer_webhook_and_thread_edges` |
 | `roll code webhooks update` | `--pause`, `--resume`, `--event`, `--url`, `--secret`; nothing to change exit 1 | `roll-cli/tests/code.rs::webhooks_statuses_blame_jobs_and_tokens`, `roll-cli/tests/code.rs::reviewer_webhook_and_thread_edges` |
@@ -1690,6 +1714,8 @@ jsdom (`vitest.config.mts` projects `node` and `dom`, setup in `src/test/`).
 | a session's work log: runs of reads, edits and searches folded into one sentence with commands on their own; what a stopped turn kept (what it pushed stays, unpushed edits don't) | `src/lib/bot-worklog.test.ts` |
 | which credential a bot runs on at each settings level (owner, bot, member), an asker without a plan offered the org's key when it set one | `src/lib/bot-credential.test.ts` |
 | a lead's goal: each part a column past what it follows, one lane per bot, blockers as edges; the team summed up busiest first, saying only what's there | `src/lib/bot-goal.test.ts` |
+| asking a bot from ⌘K: its bots listed by `@` or name, the line asking the chosen one, Enter starting a chat and opening its session | `src/components/palette-ask.test.tsx` |
+| a bot's schedules: one made and switched off | `src/components/bots/bots-app.test.tsx` ("a bot's schedules") |
 | automations: every `automation*.json` fixture decodes strictly and keeps every field, built-in step configs decode as their kind's, every trigger sampled; the client calls the routes; the stream's automation, automation_removed, automation_run and notice events | `src/lib/automations-api.test.ts`, `src/lib/agents-api.test.ts` |
 | the automations demo (`?demo`): believable automations, a week of runs and a catalog that decode strictly as the relay's; a run starts a real thread on the demo canvas (in a worktree), waits for it and sends a notice; tests fill templates and judge conditions; cancel, retry, secret names only | `src/lib/automations-demo.test.ts`, `src/lib/automations-store.test.ts` (`automations demo`) |
 | automations view logic: cron in words, trigger summaries, the `{{` under the caret and inserting a variable, the variables a step may read (event fields, the run, earlier steps only), validation where it's wrong (names, cron, conditions, required fields, duplicate ids, later steps, secrets outside a webhook's headers), the catalog with the built-ins filled in, sample events that meet the conditions (or the server's `sample`), every template building a valid spec, seven days of runs, the live last run, every `#agents/automations…` link round-tripping | `src/lib/automations-ui.test.ts` |

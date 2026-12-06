@@ -6,7 +6,7 @@
 //! `CheckpointRollbackService.ts` (restore files, mark later runs rolled back, roll the provider
 //! back natively or start it fresh with a summary).
 
-use super::{Fail, Host, NativeRef, Private, QueuedOnGithub, Res, Rt, Transfer, handoff, now, suffix};
+use super::{BotPrivate, Fail, Host, NativeRef, Private, QueuedOnGithub, Res, Rt, Transfer, handoff, now, suffix};
 use crate::git;
 use crate::provider::{ForkAt, ForkFrom, RollbackStyle};
 use agent_proto::*;
@@ -102,6 +102,89 @@ impl Host {
             if let Err(Fail::Internal(e)) = self.start_run(&mut rt, crate::provider::TurnInput { text, attachments }).await {
                 return Err(Fail::Internal(e));
             }
+        }
+        Ok(Reply::Created { id: id.0 })
+    }
+
+    /// A roll bot's turn (`bot.start`): a new thread in a worktree on `branch`, or the next run
+    /// of the session's thread from an earlier turn, its provider restarted so it takes this
+    /// turn's MCP server (and token).
+    pub(crate) async fn bot_start(&self, spec: NewThread, prompt: String, thread: Option<ThreadId>, branch: String, bot: BotPrivate) -> Res<Reply> {
+        if prompt.trim().is_empty() {
+            return Err(Fail::Invalid("the prompt is empty".into()));
+        }
+        if let Some(id) = thread.filter(|id| self.store.thread_state::<Private>(id).ok().flatten().is_some_and(|p| p.bot.is_some())) {
+            let mut rt = self.lock(&id).await?;
+            if rt.active.is_some() {
+                return Err(Fail::Conflict("the bot's thread is still running".into()));
+            }
+            rt.private.bot = Some(bot);
+            rt.thread.provider = spec.provider;
+            rt.thread.model = spec.model;
+            rt.thread.effort = spec.effort;
+            self.save_private(&rt)?;
+            self.close_session(&mut rt).await;
+            self.start_run(&mut rt, crate::provider::TurnInput { text: prompt, attachments: vec![] }).await?;
+            return Ok(Reply::Created { id: id.0 });
+        }
+        let project = self.project(&spec.project)?;
+        self.offered(&spec.provider)?;
+        if !git::valid_branch(&branch) {
+            return Err(Fail::Invalid(format!("{branch:?} isn't a branch name")));
+        }
+        let id = ThreadId::from_suffix(&suffix());
+        let title = spec.title.unwrap_or_default();
+        let repo = Path::new(&project.path);
+        if git::root(repo).await.is_none() || git::head(repo).await?.is_none() {
+            return Err(Fail::Invalid(format!("{} has no commits to work from", project.path)));
+        }
+        let path = self.worktree_path(project.id.as_str(), id.as_str());
+        let base = git::worktree_base(repo).await?.ok_or_else(|| Fail::Invalid("the repository has no commits yet".into()))?;
+        if git::branch_exists(repo, &branch).await? {
+            git::worktree_checkout(repo, &path, &branch).await?;
+        } else {
+            git::worktree_add(repo, &path, &branch, &base).await?;
+        }
+        let path = path.to_str().ok_or_else(|| Fail::Invalid("the data directory is not UTF-8".into()))?.to_string();
+        let at = now();
+        let thread = Thread {
+            id: id.clone(),
+            project: project.id.clone(),
+            title,
+            provider: spec.provider,
+            model: spec.model,
+            effort: spec.effort,
+            options: spec.options,
+            runtime_mode: spec.runtime_mode,
+            interaction_mode: spec.interaction_mode,
+            cwd: path.clone(),
+            worktree: Some(Worktree { path, branch, base, removed_at: None }),
+            status: ThreadStatus::Idle,
+            lineage: None,
+            orchestrator: false,
+            active_run: None,
+            queued: Vec::new(),
+            run_count: 0,
+            pending_requests: 0,
+            diff: None,
+            plan_ready: false,
+            activity: None,
+            usage: Usage::default(),
+            context: None,
+            error: None,
+            change: None,
+            work: None,
+            created_at: at,
+            updated_at: at,
+            archived_at: None,
+            inbox: Box::default(),
+        };
+        self.store.put_thread_state(&id, &Private { bot: Some(bot), ..Private::default() })?;
+        self.put(vec![Entity::Thread(thread)])?;
+        self.setup_worktree(&project.id, &id).await;
+        let mut rt = self.lock(&id).await?;
+        if let Err(Fail::Internal(e)) = self.start_run(&mut rt, crate::provider::TurnInput { text: prompt, attachments: vec![] }).await {
+            return Err(Fail::Internal(e));
         }
         Ok(Reply::Created { id: id.0 })
     }

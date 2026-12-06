@@ -161,13 +161,13 @@ fn granted_repo(code: &Code, caller: &Caller, m: &MachineRow, asked: &RepoRef, p
 }
 
 /// A grant for `r`; with `push`, it may push that one branch (`refs/heads/<push>`).
-pub(super) fn mint(code: &Code, m: &MachineRow, r: &RepoRow, asked: &RepoRef, push: Option<&str>) -> Result<CodeGrant> {
+pub(super) fn mint(code: &Code, m: &MachineRow, r: &RepoRow, asked: &RepoRef, push: Option<&str>, bot_id: Option<&str>) -> Result<CodeGrant> {
     let mut b = [0u8; 24];
     getrandom::fill(&mut b).expect("system randomness");
     let token = format!("{GRANT_PREFIX}{}", hex::encode(b));
     let expires_at = code_sql::now_ms() + GRANT_TTL.as_millis() as i64;
     let push_ref = push.map(code_store::full_ref);
-    store::insert_grant(code.db.sql(), &hash_token(&token), &m.id, &r.id, push_ref.as_deref(), expires_at)?;
+    store::insert_grant(code.db.sql(), &hash_token(&token), &m.id, &r.id, push_ref.as_deref(), expires_at, bot_id)?;
     // A connected repo's GitHub side, for a publish's fallback while roll can't be reached.
     let github = crate::github::link_of(r).filter(|l| l.connected && push.is_some()).map(|l| agent_proto::GrantGithub {
         owner: l.owner.clone(),
@@ -182,7 +182,7 @@ pub(super) fn mint(code: &Code, m: &MachineRow, r: &RepoRow, asked: &RepoRef, pu
 /// fetches, as does a pull's (`project.pull`, and `project.update` turning auto-pull on, which
 /// pulls at once); a publish's pushes the thread's own branch (`refs/heads/<worktree branch>`)
 /// and nothing else: never the default branch, another branch or a tag (`git.rs` checks each ref).
-pub(super) async fn grant_for(code: &Code, caller: &Caller, m: &MachineRow, command: &Command) -> Result<Option<(CodeGrant, RepoRow)>> {
+pub(crate) async fn grant_for(code: &Code, caller: &Caller, m: &MachineRow, command: &Command) -> Result<Option<(CodeGrant, RepoRow)>> {
     let project_repo = |project: &agent_proto::ProjectId| -> Result<Option<RepoRef>> {
         Ok(match store::mirrored(code.db.sql(), &m.id, EntityKind::Project, project.as_str())? {
             Some(agent_proto::Entity::Project(agent_proto::Project { repo, .. })) => repo,
@@ -208,6 +208,9 @@ pub(super) async fn grant_for(code: &Code, caller: &Caller, m: &MachineRow, comm
                 // a change when nothing lands on it directly (a queue repo, required reviews).
                 None if t.cwd == p.path && p.git.as_ref().is_some_and(|g| g.head.is_none()) => {
                     let r = granted_repo(code, caller, m, &repo, true)?;
+                    if let Some(b) = caller.bot() {
+                        return Err(Error::Coded(403, "bot_ref", crate::bots::authority::bot_ref_refusal(&b.bot.handle)));
+                    }
                     if code.head(&r)?.is_some() {
                         return Err(Error::Invalid(format!(
                             "{} has commits now: pull the project, then fork this thread into a worktree to publish it",
@@ -219,7 +222,7 @@ pub(super) async fn grant_for(code: &Code, caller: &Caller, m: &MachineRow, comm
                     } else {
                         r.default_branch.clone()
                     };
-                    return Ok(Some((mint(code, m, &r, &repo, Some(&branch))?, r)));
+                    return Ok(Some((mint(code, m, &r, &repo, Some(&branch), None)?, r)));
                 }
                 // The daemon refuses the rest: only a thread in its own worktree publishes.
                 None => return Ok(None),
@@ -235,7 +238,14 @@ pub(super) async fn grant_for(code: &Code, caller: &Caller, m: &MachineRow, comm
         }
         b => b,
     };
-    Ok(Some((mint(code, m, &r, &asked, push_ref.as_deref())?, r)))
+    // A bot's publish pushes only its own branches or the change it was asked on (bots.md §4.2).
+    let bot = caller.bot();
+    if let (Some(b), Some(branch)) = (bot, push_ref.as_deref())
+        && !b.may_push(code, &r, &code_store::full_ref(branch))
+    {
+        return Err(Error::Coded(403, "bot_ref", crate::bots::authority::bot_ref_refusal(&b.bot.handle)));
+    }
+    Ok(Some((mint(code, m, &r, &asked, push_ref.as_deref(), bot.map(|b| b.bot.id.as_str()))?, r)))
 }
 
 // ── a thread's change ──

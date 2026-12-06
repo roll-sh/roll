@@ -2194,6 +2194,32 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "is_false")]
         orchestrator: bool,
     },
+    /// Start a roll bot's turn (docs/code/bots.md §5.2, §7.1): a thread as `thread.create`
+    /// makes one, in its own worktree on `branch` (made from the project's HEAD when the
+    /// repository has no such branch, checked out when it has), in `auto_edit`, with roll code's
+    /// MCP server for the turn and, when `isolated`, the provider started without the
+    /// checkout's own settings, hooks, MCP servers or instructions. Only roll's relay sends it
+    /// (the commands route refuses it); answers `Reply::Created` with the thread.
+    #[serde(rename = "bot.start")]
+    BotStart {
+        project: ProjectId,
+        provider: ProviderId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
+        title: String,
+        prompt: String,
+        /// The session's thread on this machine, from an earlier turn: the turn goes on in it
+        /// (its provider restarted with this turn's `mcp`) instead of a new thread.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread: Option<ThreadId>,
+        /// The worktree's branch (`bot/<handle>/<short>`, or the change's own branch).
+        branch: String,
+        mcp: BotMcp,
+        #[serde(default, skip_serializing_if = "is_false")]
+        isolated: bool,
+    },
     /// Change what future runs use. Switching provider hands the conversation over with a
     /// summary (T3's provider handoff).
     #[serde(rename = "thread.configure")]
@@ -2952,6 +2978,26 @@ pub enum StreamEvent {
     AutomationRun { cursor: u64, run: Box<automation::AutomationRun> },
     /// A `notify` step's notice: ephemeral (no SSE `id:`), for a toast.
     Notice { notice: automation::Notice },
+    /// A roll bot's session moved on (docs/code/bots.md §9.2): the whole `Session` of
+    /// `bots-api.ts`, with `live` (the running step and plan, from the mirror). No SSE `id:`;
+    /// the newest `updated_at` wins, and `GET …/sessions/{id}` reads it again.
+    BotSession { session: Box<Value> },
+}
+
+/// roll code's MCP server for one bot turn: its bearer token (the turn's, docs/code/bots.md
+/// §4.1) is in `headers`. `Debug` never prints the headers' values.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotMcp {
+    pub name: String,
+    pub url: String,
+    #[serde(default)]
+    pub headers: std::collections::BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for BotMcp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BotMcp").field("name", &self.name).field("url", &self.url).field("headers", &self.headers.keys().collect::<Vec<_>>()).finish()
+    }
 }
 
 /// `POST /v1/code/agents/{owner}/machines/{machine}/commands`.

@@ -1341,6 +1341,25 @@ export type Command =
       /** Start an orchestrator: `prompt` is a goal it plans and delegates to subagents. */
       orchestrator?: boolean;
     }
+  /**
+   * A roll bot's turn (docs/code/bots.md §5.2): only roll's relay sends it (the commands route
+   * refuses it with 403). A thread in its own worktree on `branch`, with roll code's MCP server
+   * for the turn; `isolated` starts the provider without the checkout's own settings.
+   */
+  | {
+      type: "bot.start";
+      project: ProjectId;
+      provider: ProviderId;
+      model?: string;
+      effort?: string;
+      title: string;
+      prompt: string;
+      /** The session's thread from an earlier turn: the turn goes on in it. */
+      thread?: ThreadId;
+      branch: string;
+      mcp: BotMcp;
+      isolated?: boolean;
+    }
   | {
       type: "thread.configure";
       thread: ThreadId;
@@ -1432,6 +1451,13 @@ export type Command =
   | { type: "registry.list" };
 
 export type CommandType = Command["type"];
+
+/** roll code's MCP server for one bot turn; its bearer token is in `headers`. */
+export interface BotMcp {
+  name: string;
+  url: string;
+  headers: Record<string, string>;
+}
 
 /** Queries only answer; they never change state. */
 export const QUERIES: readonly CommandType[] = ["diff.get", "fs.list", "fs.read", "git.status", "terminal.scrollback", "registry.list", "gateway.status", "gateway.usage", "gateway.log", "gateway.log.body"];
@@ -1542,7 +1568,12 @@ export type StreamEvent =
   /** An automation run was made or moved on. */
   | { type: "automation_run"; cursor: number; run: AutomationRun }
   /** A `notify` step's notice: ephemeral (no cursor), for a toast. */
-  | { type: "notice"; notice: Notice };
+  | { type: "notice"; notice: Notice }
+  /**
+   * A roll bot's session moved on: the whole `Session` of `bots-api.ts` (with `live`), kept
+   * whole here. No cursor; the newest `updated_at` wins.
+   */
+  | { type: "bot_session"; session: Record<string, unknown> };
 
 /** `GET`/`PUT /v1/code/agents/{owner}/canvas`: the canvas as the owner arranged it (opaque here). */
 export interface SavedCanvas {
@@ -2370,6 +2401,20 @@ export const commandD: Decoder<Command> = tagged("type", {
       orchestrator: optional(bool),
     }),
   ),
+  "bot.start": cmd<"bot.start">(
+    obj({
+      project: str,
+      provider: str,
+      model: optional(str),
+      effort: optional(str),
+      title: str,
+      prompt: str,
+      thread: optional(str),
+      branch: str,
+      mcp: obj<BotMcp>({ name: str, url: str, headers: withDefault(map(str), () => ({})) }),
+      isolated: optional(bool),
+    }),
+  ),
   "thread.configure": cmd<"thread.configure">(
     obj({
       thread: str,
@@ -2487,6 +2532,12 @@ const mirroredFields = { cursor: int, machine: str, entity: entityD };
 export const mirroredD = obj<Mirrored>(mirroredFields);
 export const stateD = obj<State>({ cursor: int, machines: array(machineD), entities: array(mirroredD) });
 
+/** Any JSON object, kept whole. */
+const jsonObjectD: Decoder<Record<string, unknown>> = (v, p) => {
+  if (typeof v !== "object" || v === null || Array.isArray(v)) throw new DecodeError(p, "expected an object");
+  return v as Record<string, unknown>;
+};
+
 export const streamEventD: Decoder<StreamEvent> = tagged("type", {
   entity: obj<Mirrored>(mirroredFields),
   machine: obj<{ cursor: number; machine: Machine }>({ cursor: int, machine: machineD }),
@@ -2498,6 +2549,7 @@ export const streamEventD: Decoder<StreamEvent> = tagged("type", {
   automation_removed: obj<{ cursor: number; automation: AutomationId }>({ cursor: int, automation: str }),
   automation_run: obj<{ cursor: number; run: AutomationRun }>({ cursor: int, run: automationRunD }),
   notice: obj<{ notice: Notice }>({ notice: noticeD }),
+  bot_session: obj<{ session: Record<string, unknown> }>({ session: jsonObjectD }),
 } satisfies Record<StreamEvent["type"], Decoder<object>>);
 
 /** The canvas document: any JSON object (the canvas parses it), kept whole. */

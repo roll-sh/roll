@@ -85,6 +85,8 @@ Repos are `"owner/repo"`. Changes are `"chg_…"` or `"owner/repo#N"`, and work 
 | `comment` | reply in a thread, or start one on a line of a change | `POST /threads/{id}/comments`, `POST /changes/{id}/threads` |
 | `comment_change`, `comment_work` | post in a change's conversation or an issue's comments; an `@bot` in it summons that bot when the caller may write the repo (the answer's `acks`), and the same `key` answers the comment it made (docs/code/bots.md) | `POST /changes/{id}/comments`, `POST /work/{id}/comments` |
 | `list_bots`, `bot_session` | an owner's bots (its members'); one bot's session on a subject, with its turns | `GET /agents/{owner}/bots`, `GET …/bots/{handle}/sessions/{id}` |
+| `ask_bot`, `message_bot`, `stop_bot_session` | open a session with a bot (a chat, or on a change or an issue the caller may write), message it (a steer while the caller's own turn runs, else a new turn), stop it | `POST …/bots/{handle}/sessions`, `…/sessions/{id}/messages`, `…/sessions/{id}/stop` |
+| `report` | a bot's terminal call, with its turn's own token: the turn's answer (`done`, `failed`, `needs_input`); a turn that ends without it fails (docs/code/bots.md §7.6) | `POST …/sessions/{id}/report` |
 | `review` | approve, request changes or comment, with inline comments | `POST /changes/{id}/reviews` |
 | `resolve_thread`, `reopen_thread` | mark a review thread resolved, or open again | `POST /threads/{id}/resolve`, `/unresolve` |
 | `apply_suggestion` | apply a comment's ```` ```suggestion ```` as a new revision and resolve its thread | `POST /threads/{id}/apply` |

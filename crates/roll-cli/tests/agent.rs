@@ -32,17 +32,23 @@ async fn env() -> Env {
 async fn env_with(f: impl FnOnce(&mut Config)) -> Env {
     let dir = tempfile::tempdir().unwrap();
     let objects = Objects::new(&StorageConfig::Local(dir.path().join("objects"))).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = format!("http://{}", listener.local_addr().unwrap());
     let mut config = Config::local(dir.path().join("home"));
+    config.api_url = api.clone();
+    config.git_url = format!("{api}/git");
     f(&mut config);
     let code = Code::open(config, objects).unwrap();
     let router = code_control::api::router(code.clone());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let api = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let data = dir.path().join("agent");
     std::fs::create_dir_all(&data).unwrap();
     // No real provider runs in tests: point them at binaries that don't exist.
-    let config = "[providers.codex]\nbinary = \"/nonexistent/codex\"\n\n[providers.claude]\nbinary = \"/nonexistent/claude\"\n";
+    // Clones of roll code repos stay in the test's directory, never `~/roll`.
+    let config = format!(
+        "[providers.codex]\nbinary = \"/nonexistent/codex\"\n\n[providers.claude]\nbinary = \"/nonexistent/claude\"\n\n[code]\nclone_dir = {:?}\n",
+        dir.path().join("clones").to_str().unwrap()
+    );
     std::fs::write(data.join("config.toml"), config).unwrap();
     let env = Env { api, http: reqwest::Client::new(), login: dir.path().join("config/roll/agent.json"), data, dir, _code: code };
     let (s, _) = env.req("POST", "/v1/code/owners", Some(json!({ "name": "acme", "kind": "org" }))).await;
@@ -965,4 +971,58 @@ async fn the_fake_provider_talks_through_the_gateway_its_daemon_hosts() {
     // The gateway's own database holds only the client key's hash (the daemon keeps the key
     // itself as its endpoint's, in its private agent.db).
     assert_eq!(files_holding(&e.data.join("gateway"), "rgk_"), Vec::<PathBuf>::new());
+}
+
+/// roll bots end to end (docs/code/bots.md §5.2, §7): a bot whose home is a real `roll agent up`
+/// (the fake providers) gets a chat; roll clones the repo there with the bot's own grant, starts
+/// the turn (`bot.start`) on a `bot/rev/…` branch, and the provider answers through roll code's
+/// `report` MCP tool with the turn's token, which ends the turn as done.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bots_turn_runs_on_its_home_and_reports_through_mcp() {
+    let e = &env().await;
+    e._code.automations.set_tick(Duration::from_millis(50));
+    let (s, v) = e.req("POST", "/v1/code/repos", Some(json!({ "owner": "acme", "name": "web" }))).await;
+    assert!(s.is_success(), "{v}");
+    let (s, v) = e.req("POST", "/v1/code/repos/acme/web/land", Some(json!({ "message": "init", "files": { "README.md": { "content": "# web\n" } } }))).await;
+    assert!(s.is_success(), "{v}");
+    e.login("box").await;
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&e.login).unwrap()).unwrap();
+    let machine = saved["machine"].as_str().unwrap().to_string();
+    let mut c = e.cmd(&["agent", "up"]);
+    c.env("ROLL_AGENT_FAKE", "1");
+    let mut daemon = c.spawn().unwrap();
+    let log = lines(&mut daemon);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !e.machines().await[0]["info"]["providers"].as_array().is_some_and(|p| p.iter().any(|p| p["id"] == "echo")) {
+        assert!(Instant::now() < deadline, "never online with its providers: {:?}", e.machines().await);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let bot = json!({ "handle": "rev", "provider": "echo", "home": { "kind": "machine", "id": machine }, "instructions": "", "access": [{ "repo": "acme/web", "level": "write" }] });
+    let (s, v) = e.req("POST", "/v1/code/agents/acme/bots", Some(bot)).await;
+    assert_eq!(s, 201, "{v}");
+    let (s, v) = e.req("POST", "/v1/code/agents/acme/bots/rev/sessions", Some(json!({ "subject": { "kind": "chat" }, "message": "say hello", "key": "k1" }))).await;
+    assert_eq!(s, 201, "{v}");
+    let session = format!("/v1/code/agents/acme/bots/rev/sessions/{}", v["id"].as_str().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let v = loop {
+        let (_, v) = e.req("GET", &session, None).await;
+        if matches!(v["turns"][0]["state"].as_str(), Some("done" | "failed")) {
+            break v;
+        }
+        if Instant::now() > deadline {
+            let (_, state) = e.req("GET", "/v1/code/agents/acme/state", None).await;
+            let runs = e._code.db.sql().query("SELECT status, json || private FROM automation_runs", [] as [&str; 0], |r| Ok(format!("{}: {}", r.get::<_, String>(0)?, r.get::<_, String>(1)?))).unwrap_or_default();
+            panic!("the turn never ended: {v}\n{state}\n{runs:?}\n{}", log.try_iter().collect::<Vec<_>>().join("\n"));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let turn = &v["turns"][0];
+    assert_eq!((turn["state"].as_str(), turn["report"]["status"].as_str()), (Some("done"), Some("done")), "{v}");
+    assert!(turn["report"]["summary"].as_str().is_some_and(|s| s.contains("echo: say hello")), "{v}");
+    // The thread is on the home, in a worktree on the bot's own branch.
+    let (_, state) = e.req("GET", "/v1/code/agents/acme/state", None).await;
+    let threads: Vec<&Value> = state["entities"].as_array().unwrap().iter().map(|m| &m["entity"]).filter(|t| t["kind"] == "thread").collect();
+    assert!(threads.iter().any(|t| t["worktree"]["branch"].as_str().is_some_and(|b| b.starts_with("bot/rev/"))), "{threads:?}");
+    daemon.kill().unwrap();
+    let _ = daemon.wait();
 }

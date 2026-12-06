@@ -336,6 +336,7 @@ fn session_config(cwd: &Path, mode: RuntimeMode) -> SessionConfig {
         env: Vec::new(),
         mcp: Vec::new(),
         instructions: None,
+        isolated: false,
     }
 }
 

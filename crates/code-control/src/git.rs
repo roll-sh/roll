@@ -216,6 +216,32 @@ impl GitBackend for GitAdapter {
                 }
             }
         }
+        // A bot pushes only its own branches, or the change it was asked on (docs/code/bots.md
+        // §4.2); what it pushes is noted for the `bot_authored` blocker (§4.3). A machine's grant
+        // for a bot's turn names its one ref already (`agents::code::grant_for` checked it).
+        let mut bot_id = None;
+        if let Some(c) = req.credentials.as_ref().filter(|c| !c.vouched) {
+            if c.password.starts_with(crate::agents::GRANT_PREFIX) {
+                bot_id = crate::agents::grant(&self.code, &c.password).map_err(internal)?.and_then(|g| g.bot_id);
+            } else if let Ok(caller) = self.code.caller(Some(&c.password))
+                && let Some(b) = caller.bot()
+            {
+                bot_id = Some(b.bot.id.clone());
+                let allowed = |u: &code_git::RefUpdate| !u.is_delete() && b.may_push(&self.code, &r, &u.name);
+                if req.updates.iter().any(|u| !allowed(u)) {
+                    let why = crate::bots::authority::bot_ref_refusal(&b.bot.handle);
+                    if req.atomic {
+                        out.refs = req.updates.iter().map(|u| rejected(&u.name, if allowed(u) { "atomic push failed".into() } else { why.clone() })).collect();
+                        return Ok(out);
+                    }
+                    out.refs.extend(req.updates.iter().filter(|u| !allowed(u)).map(|u| rejected(&u.name, why.clone())));
+                    req.updates.retain(|u| allowed(u));
+                    if req.updates.is_empty() {
+                        return Ok(out);
+                    }
+                }
+            }
+        }
         if !req.objects.is_empty() {
             let objects = req.objects.into_iter().map(|o| (kind_to_store(o.kind), o.data)).collect();
             if let Err(e) = self.code.store.import_git(&r.id, objects).await {
@@ -249,6 +275,13 @@ impl GitBackend for GitAdapter {
                     "reason": result.as_ref().err(),
                 }),
             );
+            if let Some(b) = bot_id.as_deref()
+                && result.is_ok()
+                && !u.is_delete()
+                && let Ok(Some(cs)) = self.changeset_of(&r, &u.new)
+            {
+                self.code.record_bot_write(&r.id, &crate::cs_id(&cs), b);
+            }
             let status = match result {
                 Ok(()) => ok(&u.name),
                 Err(reason) => rejected(&u.name, reason),

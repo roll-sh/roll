@@ -97,6 +97,10 @@ pub struct SessionConfig {
     pub mcp: Vec<McpServer>,
     /// Instructions appended to the provider's system prompt, if it takes them.
     pub instructions: Option<String>,
+    /// Start without the working directory's own config (docs/code/bots.md §7.1): a bot's
+    /// checkout can't add settings, hooks, MCP servers or instructions. Claude: user settings
+    /// only and `--strict-mcp-config`; Codex: the project untrusted and its `AGENTS.md` unread.
+    pub isolated: bool,
 }
 
 /// Where a forked session's conversation comes from.

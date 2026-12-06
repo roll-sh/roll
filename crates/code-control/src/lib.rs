@@ -857,29 +857,45 @@ impl Code {
             return Ok(app);
         }
         if !self.config.locked() {
+            // A bot's token is the bot's even here, like an automation's (docs/code/bots.md
+            // §4.1): "everyone is admin" never lifts a bot's limits.
+            if let Some(t) = token
+                && let Some(c) = self.owner_token_caller(t, true)?
+            {
+                return Ok(c);
+            }
             return Ok(Caller::Admin);
         }
         let Some(token) = token else { return Ok(Caller::Anonymous) };
         if self.config.admin_token.as_ref().is_some_and(|admin| constant_eq(token.as_bytes(), admin.as_bytes())) || self.config.operator_token.as_ref().is_some_and(|op| op.matches(token)) {
             return Ok(Caller::Admin);
         }
-        if token.starts_with("rlc_")
-            && let Some(t) = self.db.token_owner(&hash_token(token))?
-            && let Some(o) = self.db.owner_by_id(&t.owner_id)?
-        {
-            if t.expires_at.is_some_and(|at| at < db::now()) {
-                return Err(Error::Unauthorized);
-            }
-            // A token named `agent:<handle>` is a bot's (docs/code/bots.md §4.1): one without a
-            // bot is refused, never an agent with the owner's rights.
-            let bot = match (&t.bot_id, t.name.starts_with("agent:")) {
-                (Some(b), _) => Some(self.bot_caller(&o.id, b, t.turn_id.as_deref())?),
-                (None, true) => return Err(bots::bot_deleted()),
-                (None, false) => None,
-            };
-            return Ok(Caller::Owner { id: o.id, name: o.name, token: t.name, orgs: Orgs::default(), bot });
+        self.owner_token_caller(token, false)?.ok_or(Error::Unauthorized)
+    }
+
+    /// An owner's `rlc_` token as its caller (`None`: no such token; with `bots_only`, also any
+    /// token that isn't a bot's).
+    fn owner_token_caller(&self, token: &str, bots_only: bool) -> Result<Option<Caller>> {
+        if !token.starts_with("rlc_") {
+            return Ok(None);
         }
-        Err(Error::Unauthorized)
+        let Some(t) = self.db.token_owner(&hash_token(token))? else { return Ok(None) };
+        let is_bot = t.bot_id.is_some() || t.name.starts_with("agent:");
+        if bots_only && !is_bot {
+            return Ok(None);
+        }
+        let Some(o) = self.db.owner_by_id(&t.owner_id)? else { return Ok(None) };
+        if t.expires_at.is_some_and(|at| at < db::now()) {
+            return Err(Error::Unauthorized);
+        }
+        // A token named `agent:<handle>` is a bot's (docs/code/bots.md §4.1): one without a
+        // bot is refused, never an agent with the owner's rights.
+        let bot = match (&t.bot_id, is_bot) {
+            (Some(b), _) => Some(self.bot_caller(&o.id, b, t.turn_id.as_deref())?),
+            (None, true) => return Err(bots::bot_deleted()),
+            (None, false) => None,
+        };
+        Ok(Some(Caller::Owner { id: o.id, name: o.name, token: t.name, orgs: Orgs::default(), bot }))
     }
 }
 

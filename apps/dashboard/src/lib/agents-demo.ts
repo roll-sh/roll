@@ -2486,6 +2486,8 @@ export class DemoOwner implements AgentsTransport {
       case "gateway.upstream_key":
       case "endpoint.key":
         return { type: "error", code: "invalid", message: "endpoint.key comes from roll's relay only" };
+      case "bot.start":
+        return { type: "error", code: "invalid", message: "bot.start comes from roll's relay only" };
       case "endpoint.check": {
         const e = this.machines.get(machine)?.info?.settings?.endpoints?.find((x) => x.id === c.endpoint);
         if (!e) return notFound("endpoint");

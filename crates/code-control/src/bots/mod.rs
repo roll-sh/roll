@@ -1,14 +1,25 @@
-//! roll bots (docs/code/bots.md): named teammates under an owner. This is slices 1 and 2 of its
-//! build order (§13): bots as records, the bot caller (§4.1), comments on changes and issues,
-//! mentions and their acknowledgements. Nothing runs a turn yet: a mention leaves a queued turn
-//! and a durable inbox row (`bot_inbox`) for the consumer that slice 3 adds.
+//! roll bots (docs/code/bots.md): named teammates under an owner. Slices 1 to 4 of its build
+//! order (§13): bots as records, the bot caller (§4.1), comments on changes and issues, mentions
+//! and their acknowledgements; turns on a daemon (`inbox` takes the durable wake-ups, `turn`'s
+//! `bot.prepare` and `bot.report` steps run each turn on the automations engine, `sessions` is
+//! chat, messages, stop and the bot's report); and a bot's authority (`authority`: its branches,
+//! its refusals and the `bot_authored` blocker).
 //!
 //! People are named by their roll code owner (`own_…`) in these tables, as everywhere in roll
 //! code, and by that owner's name in the API.
 
 pub(crate) mod api;
+pub(crate) mod authority;
 pub(crate) mod comments;
+pub(crate) mod inbox;
 pub mod mentions;
+pub(crate) mod prompt;
+pub(crate) mod sessions;
+pub(crate) mod turn;
+
+/// The automations engine's source for bots' turns: each bot's hidden automation (one run per
+/// turn), its events and its steps (`bot.prepare`, `bot.report`).
+pub const BOT_SOURCE: &str = "bot";
 
 use crate::db::now;
 use crate::model::{OwnerKind, RepoRow};
@@ -116,8 +127,8 @@ CREATE TABLE IF NOT EXISTS bot_turns (
     ended_at INTEGER,
     UNIQUE (session_id, seq)
 );
--- Durable wake-ups, written in the same write as what caused them; slice 3's consumer reads them
--- after a cursor on the bot owner's agents node.
+-- Durable wake-ups, written in the same write as what caused them; `inbox` reads them after a
+-- cursor (`bot_inbox_cursor`) on the bot owner's agents node.
 CREATE TABLE IF NOT EXISTS bot_inbox (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     owner_id TEXT NOT NULL,
@@ -128,6 +139,20 @@ CREATE TABLE IF NOT EXISTS bot_inbox (
     created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS bot_inbox_owner ON bot_inbox (owner_id, id);
+-- How far each owner's inbox was taken (its last `bot_inbox.id`).
+CREATE TABLE IF NOT EXISTS bot_inbox_cursor (
+    owner_id TEXT PRIMARY KEY,
+    last_id INTEGER NOT NULL
+);
+-- Changesets a bot pushed or wrote (docs/code/bots.md §4.3): a change with one since its base
+-- needs a person's approval (`bot_authored`).
+CREATE TABLE IF NOT EXISTS bot_written (
+    repo_id TEXT NOT NULL,
+    changeset TEXT NOT NULL,
+    bot_id TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (repo_id, changeset)
+);
 -- Everything done to a bot, without content: ids and setting names only.
 CREATE TABLE IF NOT EXISTS bot_audit (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -158,9 +183,19 @@ CREATE INDEX IF NOT EXISTS comments_subject ON comments (subject_kind, subject_i
 CREATE UNIQUE INDEX IF NOT EXISTS comments_key ON comments (subject_kind, subject_id, author, key) WHERE key IS NOT NULL;
 "#;
 
-/// The columns slices 1–2 add to existing tables: which bot and turn an owner token belongs to,
-/// and when a turn's token stops working.
-pub(crate) const COLUMNS: &[(&str, &str, &str)] = &[("owner_tokens", "bot_id", "TEXT"), ("owner_tokens", "turn_id", "TEXT"), ("owner_tokens", "expires_at", "INTEGER")];
+/// The columns bots add to tables: which bot and turn an owner token belongs to, and when a
+/// turn's token stops working; a turn's report, the messages that steered it, who stopped it and
+/// what its end said (`reason_text`); the bot a machine's git grant pushes for.
+pub(crate) const COLUMNS: &[(&str, &str, &str)] = &[
+    ("owner_tokens", "bot_id", "TEXT"),
+    ("owner_tokens", "turn_id", "TEXT"),
+    ("owner_tokens", "expires_at", "INTEGER"),
+    ("bot_turns", "report", "TEXT"),
+    ("bot_turns", "steers", "TEXT"),
+    ("bot_turns", "stopped_by", "TEXT"),
+    ("bot_turns", "reason_text", "TEXT"),
+    ("agent_grants", "bot_id", "TEXT"),
+];
 
 /// The longest instructions are (16 KiB).
 pub const MAX_INSTRUCTIONS: usize = 16 << 10;
@@ -337,10 +372,12 @@ impl Code {
             (Some(u), _) => Some(self.person_caller(u)?.ok_or_else(bot_deleted)?),
             (None, _) => None,
         };
+        // The operator (`roll`, an open daemon's caller) has every right: nothing to cap by.
+        let capped = principal.as_deref().is_some_and(|p| p != OPERATOR);
         let mut repos = BTreeMap::new();
         for (repo_id, lvl, repo_owner) in access {
             let mut p = level(&lvl);
-            if principal.is_some() {
+            if capped {
                 p = p.min(principal_caller.as_ref().and_then(|c| Code::repo_permission(c, &repo_owner)));
             }
             if let Some(c) = &person_caller {
@@ -387,9 +424,9 @@ impl Code {
     }
 
     /// Mint a turn's token (§4.1): an owner token named `agent:<handle>` bound to the bot and the
-    /// turn, working until `expires_at` (the turn's end plus [`TURN_TOKEN_GRACE_S`]). Slice 3's
+    /// turn, working until `expires_at` (the turn's end plus [`TURN_TOKEN_GRACE_S`]).
     /// `bot.prepare` calls this when it dispatches a turn; the token is the bot's API and MCP
-    /// credential for that turn.
+    /// credential for that turn, deleted when the turn ends.
     pub fn mint_turn_token(&self, turn_id: &str, expires_at: i64) -> Result<String> {
         let sql = self.db.sql();
         let found: Option<(String, String, String)> = sql
@@ -424,10 +461,13 @@ impl Code {
         }
         match caller {
             Caller::Owner { id, .. } => id.clone(),
-            _ => "roll".into(),
+            _ => OPERATOR.into(),
         }
     }
 }
+
+/// Who the operator is in a bot's records (`created_by`, a session's `started_by`).
+pub(crate) const OPERATOR: &str = "roll";
 
 /// The turn states that haven't ended: a session with one is busy.
 pub(crate) const ACTIVE_TURNS: &str = "'queued', 'dispatching', 'running', 'waiting', 'held', 'stopping'";

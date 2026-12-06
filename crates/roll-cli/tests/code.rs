@@ -840,6 +840,25 @@ async fn bots_are_made_changed_and_deleted() {
     assert_eq!(e.json(&["code", "bot", "list", "acme"]).await, json!([]));
 }
 
+/// `roll code bot ask|sessions|stop`: a chat opens a session and the CLI follows its turn to its
+/// end (here refused: a sandbox home on a server without sandboxes, which it says, exit 1);
+/// `--no-wait` prints the session; sessions are listed; a stop answers with the session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bot_is_asked_listed_and_stopped() {
+    let e = env(None).await;
+    e.ok(&["code", "owners", "create", "acme", "--org"]).await;
+    e.ok(&["code", "create", "acme/web"]).await;
+    e.ok(&["code", "bot", "create", "acme/rev", "--repo", "acme/web"]).await;
+    let session = e.ok(&["code", "bot", "ask", "acme/rev", "what does main do?", "--no-wait"]).await.trim().to_string();
+    assert!(session.starts_with("bss_"), "{session}");
+    let err = e.fails(&["code", "bot", "ask", "acme/rev", "and the tests?"], 1).await;
+    assert!(err.contains("this server has none"), "it follows the turn to its end: {err}");
+    let listed = e.ok(&["code", "bot", "sessions", "acme/rev"]).await;
+    assert!(listed.contains(&session) && listed.lines().count() == 2, "{listed}");
+    let stopped = e.json(&["code", "bot", "stop", "acme/rev", &session]).await;
+    assert_eq!((stopped["id"].as_str(), stopped["open"].as_bool()), (Some(session.as_str()), Some(false)), "{stopped}");
+}
+
 /// `roll code … | head`: a reader that goes away must end `roll` quietly, not with a panic.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_closed_pipe_ends_quietly() {

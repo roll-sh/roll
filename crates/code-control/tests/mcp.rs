@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 const MCP: &str = "/v1/code/mcp";
 
 /// The tools docs/code/mcp.md lists.
-const TOOLS: [&str; 79] = [
+const TOOLS: [&str; 83] = [
     "list_repos", "search", "fetch", "search_code", "read_file", "list_tree", "log", "blame", "get_changeset", "compare", "create_change", "revise_change", "land", "get_change",
     "list_changes", "claim_work", "heartbeat_work", "release_work", "complete_work", "list_work", "create_work", "comment", "review", "queue_status",
     "request_ai_review", "list_agent_machines", "list_agent_threads", "create_agent_thread", "send_agent_message", "respond_agent_request",
@@ -25,12 +25,12 @@ const TOOLS: [&str; 79] = [
     "stop_preview", "retry_agent_automation_run", "enable_agent_automation", "disable_agent_automation", "delete_agent_automation", "get_agent_automation_catalog",
     "test_agent_automation",
     "list_agent_sandboxes", "stop_agent_sandbox", "get_agent_sandbox_usage",
-    "comment_change", "comment_work", "list_bots", "bot_session",
+    "comment_change", "comment_work", "list_bots", "bot_session", "ask_bot", "message_bot", "stop_bot_session", "report",
 ];
 /// The agents tools (not repo-scoped: `agent_tools_drive_a_machine_like_their_routes`,
 /// `agent_tools_work_in_roll_code_like_their_routes`, `automation_tools_map_onto_their_routes` and
 /// `bot_tools_map_onto_their_routes`).
-const AGENT_TOOLS: usize = 27;
+const AGENT_TOOLS: usize = 31;
 /// The ones that only read (`readOnlyHint`).
 const READ_ONLY: [&str; 34] = [
     "list_repos", "search", "fetch", "search_code", "read_file", "list_tree", "log", "blame", "get_changeset", "compare", "get_change", "list_changes", "list_work", "queue_status", "list_refs",
@@ -1272,7 +1272,16 @@ async fn bot_tools_map_onto_their_routes() {
     let sessions = a.req("GET", &format!("/v1/code/work/{}/bot-sessions", item["id"].as_str().unwrap()), None, root).await.1;
     let session = sessions[0]["id"].as_str().unwrap().to_string();
     let read = person.tool("bot_session", json!({ "owner": "ada", "bot": "rev", "session": session })).await;
-    assert_eq!((read["turns"][0]["origin"].as_str(), read["turns"][0]["state"].as_str()), (Some("mention"), Some("queued")), "{read}");
+    assert_eq!(read["turns"][0]["origin"].as_str(), Some("mention"), "{read}");
+    // ask_bot, message_bot, stop_bot_session and report are their routes.
+    let more = person.tool("message_bot", json!({ "owner": "ada", "bot": "rev", "session": session, "message": "and the docs", "key": "m1" })).await;
+    assert_eq!(more["session"].as_str(), Some(session.as_str()), "{more}");
+    let stopped = person.tool("stop_bot_session", json!({ "owner": "ada", "bot": "rev", "session": session })).await;
+    assert_eq!((stopped["open"].as_bool(), stopped["ended"].as_str()), (Some(false), Some("stopped")), "{stopped}");
+    let chat = person.tool("ask_bot", json!({ "owner": "ada", "bot": "rev", "subject": { "kind": "chat" }, "message": "hi", "key": "c1" })).await;
+    assert_eq!((chat["subject"]["kind"].as_str(), chat["turns"][0]["origin"].as_str()), (Some("chat"), Some("chat")), "{chat}");
+    let refused = person.tool_err("report", json!({ "owner": "ada", "bot": "rev", "session": chat["id"], "status": "done", "summary": "x" })).await;
+    assert!(refused.contains("Only a bot's turn reports"), "{refused}");
     // acme's bot isn't one of ada's: the routes' 404s.
     let mut acme_bot = c;
     assert!(acme_bot.tool_err("bot_session", json!({ "owner": "ada", "bot": "rev", "session": session })).await.starts_with("not found"));
@@ -1487,7 +1496,7 @@ async fn agent_tools_work_in_roll_code_like_their_routes() {
             entity: entity(json!({
                 "kind": "thread", "id": "thr_a", "project": "prj_1", "title": "fix it", "provider": "codex", "model": null,
                 "runtime_mode": "full_access", "interaction_mode": "default", "cwd": "/x-t", "status": "idle",
-                "worktree": { "path": "/x-t", "branch": "roll/fix-it", "base": "abc" },
+                "worktree": { "path": "/x-t", "branch": "bot/bot/fix-it", "base": "abc" },
                 "run_count": 1, "pending_requests": 0, "created_at": 1, "updated_at": 1
             })),
         },
@@ -1499,7 +1508,7 @@ async fn agent_tools_work_in_roll_code_like_their_routes() {
             if let RelayFrame::Command { id, command, grant, .. } = f {
                 let command = *command;
                 let result = match &command {
-                    Command::ThreadPublish { .. } => Reply::Published(Published { branch: "roll/fix-it".into(), commit: "abc".into(), change: None, url: None, landing: None }),
+                    Command::ThreadPublish { .. } => Reply::Published(Published { branch: "bot/bot/fix-it".into(), commit: "abc".into(), change: None, url: None, landing: None }),
                     _ => Reply::Created { id: "prj_new".into() },
                 };
                 let _ = seen_tx.send((command, grant));
@@ -1510,8 +1519,9 @@ async fn agent_tools_work_in_roll_code_like_their_routes() {
 
     let mut c = Client::new(&a, Some(&token));
     c.initialize("2025-11-25").await;
+    // A bot publishes only its own `bot/<handle>/…` branches (docs/code/bots.md §4.2).
     let published = c.tool("publish_agent_thread", json!({ "owner": "acme", "machine": "box", "thread": "thr_a", "message": "Fix it" })).await;
-    assert_eq!((published["type"].as_str(), published["branch"].as_str()), (Some("published"), Some("roll/fix-it")), "{published}");
+    assert_eq!((published["type"].as_str(), published["branch"].as_str()), (Some("published"), Some("bot/bot/fix-it")), "{published}");
     let (cmd, grant) = seen.recv().await.unwrap();
     assert!(matches!(cmd, Command::ThreadPublish { ref message, land: false, .. } if message == "Fix it"), "{cmd:?}");
     let grant = grant.expect("a grant");
@@ -1677,6 +1687,10 @@ fn every_tool_says_whether_it_holds_an_outsiders_words() {
         ("comment_work", "the caller's own comment, as posted"),
         ("list_bots", "the owner's bots, as its admins set them up"),
         ("bot_session", "turns start only from a writer's words (docs/code/bots.md §7.2)"),
+        ("ask_bot", "the caller's own words, and only a writer's start a turn (docs/code/bots.md §7.2)"),
+        ("message_bot", "the caller's own words, and only a writer's start a turn (docs/code/bots.md §7.2)"),
+        ("stop_bot_session", "the session as it ends"),
+        ("report", "nothing: the bot's own report goes in"),
     ];
     let mut tools: Vec<&str> = code_control::mcp::ROUTES.iter().map(|r| r.0).collect();
     tools.dedup();

@@ -718,6 +718,9 @@ impl Code {
                 NewChangeset { base, other_parents: Vec::new(), author, committer: None, message: message.to_string(), edits },
             )
             .await?;
+        if let Some(b) = caller.bot() {
+            self.record_bot_write(&r.id, &cs_id(&id), &b.bot.id);
+        }
         Ok(id)
     }
 

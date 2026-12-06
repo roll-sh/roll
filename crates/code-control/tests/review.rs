@@ -173,7 +173,7 @@ async fn codeowners_auto_approve_and_the_review_file() {
     assert!(st["blockers"][1]["message"].as_str().unwrap().contains("agent:fixer"));
     review(&t, id, "approve", &t.acme, &[]).await;
     assert_eq!(kinds(&get_change(&t, id).await), vec!["needs_codeowner"], "acme isn't an owner of /src/");
-    review(&t, id, "approve", &t.fixer, &[]).await;
+    review(&t, id, "approve", &t.acme, &[("x-roll-agent", "fixer")]).await;
     assert!(kinds(&get_change(&t, id).await).is_empty());
 
     // Docs only: auto-approved, no reviews needed.
@@ -345,7 +345,7 @@ async fn direct_landings_and_pushes_need_review() {
     let changes = ok(&t.a, "GET", "/v1/code/repos/acme/api/changes?state=open", None, Some(ROOT), &[]).await;
     let pushed = changes.as_array().unwrap().iter().find(|c| c["title"] == "pushed to main").expect("the push opened a change").clone();
     // Approve it and it lands.
-    review(&t, pushed["id"].as_str().unwrap(), "approve", &t.fixer, &[]).await;
+    review(&t, pushed["id"].as_str().unwrap(), "approve", &t.acme, &[("x-roll-agent", "fixer")]).await;
     let v = ok(&t.a, "POST", &format!("/v1/code/changes/{}/land", pushed["id"].as_str().unwrap()), Some(json!({})), Some(&t.acme), &[]).await;
     assert_eq!(v["status"], "landed");
 }
@@ -360,7 +360,7 @@ async fn the_queue_waits_for_approval() {
     let (s, v) = call(&t.a, "POST", &format!("/v1/code/changes/{id}/enqueue"), Some(json!({})), Some(&t.acme), &[]).await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
     assert_eq!(v["blockers"][0]["kind"], "needs_approval");
-    review(&t, id, "approve", &t.fixer, &[]).await;
+    review(&t, id, "approve", &t.acme, &[("x-roll-agent", "fixer")]).await;
     let (s, v) = call(&t.a, "POST", &format!("/v1/code/changes/{id}/enqueue"), Some(json!({})), Some(&t.acme), &[]).await;
     assert_eq!(s, StatusCode::ACCEPTED, "{v}");
     // A new revision makes the approval stale: the queued change is blocked again (the queue
@@ -765,7 +765,7 @@ async fn check_rule(t: &T, n: &mut u32, key: &str, on: bool) {
             let id = fresh(t, n, "alice", "src/util.rs").await;
             assert_eq!(has(&get_change(t, &id).await, "needs_codeowner"), on, "{key} {on}");
             assert_eq!(status_of(t, &id).await["codeowners"][0]["owners"], json!(["@acme/core"]));
-            review(t, &id, "approve", &t.fixer, &[]).await;
+            review(t, &id, "approve", &t.acme, &[("x-roll-agent", "fixer")]).await;
             assert_eq!(has(&get_change(t, &id).await, "needs_codeowner"), on, "an agent isn't @acme/core");
             review(t, &id, "approve", &t.acme, &[]).await;
             assert!(!has(&get_change(t, &id).await, "needs_codeowner"));
@@ -784,14 +784,14 @@ async fn check_rule(t: &T, n: &mut u32, key: &str, on: bool) {
         "dismiss_stale" => {
             // required_approvals: 1
             let id = fresh(t, n, "alice", "notes.txt").await;
-            review(t, &id, "approve", &t.fixer, &[]).await;
+            review(t, &id, "approve", &t.acme, &[("x-roll-agent", "fixer")]).await;
             assert!(!has(&get_change(t, &id).await, "needs_approval"));
             let files = json!({ "notes.txt": { "content": format!("v{n} again\n") } });
             ok(&t.a, "POST", &format!("/v1/code/changes/{id}/revise"), Some(json!({ "base": "main", "message": "v2", "files": files })), Some(ROOT), &[]).await;
             assert_eq!(has(&get_change(t, &id).await, "needs_approval"), on, "{key} {on}");
             let st = status_of(t, &id).await;
             assert_eq!((st["approvals"][0]["stale"].as_bool(), st["approvals"][0]["counted"].as_bool()), (Some(true), Some(!on)), "{st}");
-            review(t, &id, "approve", &t.fixer, &[]).await;
+            review(t, &id, "approve", &t.acme, &[("x-roll-agent", "fixer")]).await;
             assert!(!has(&get_change(t, &id).await, "needs_approval"), "a fresh approval counts");
         }
         "require_resolved_threads" => {
@@ -1012,7 +1012,7 @@ async fn codeowners_locations_last_match_and_every_owner_kind() {
     let st = status_of(&t, &id).await;
     assert_eq!(owner_kinds(&st), vec![s("*", &["@acme/core"], false)]);
     assert_eq!(st["blockers"][0], json!({ "kind": "needs_codeowner", "message": "needs approval from @acme/core (code owners of *)" }));
-    review(&t, &id, "approve", &t.fixer, &[]).await;
+    review(&t, &id, "approve", &t.acme, &[("x-roll-agent", "fixer")]).await;
     assert_eq!(kinds(&get_change(&t, &id).await), vec!["needs_codeowner"]);
     review(&t, &id, "approve", &t.acme, &[]).await;
     assert!(kinds(&get_change(&t, &id).await).is_empty());
@@ -1063,7 +1063,7 @@ async fn codeowners_locations_last_match_and_every_owner_kind() {
     assert_eq!(kinds(&get_change(&t, &id).await), vec!["needs_codeowner", "needs_codeowner"]);
     review(&t, &id, "approve", &t.acme, &[]).await;
     assert_eq!(owner_kinds(&status_of(&t, &id).await), vec![s("*", &["@acme/core"], true), s("/src/", &["agent:fixer"], false)]);
-    review(&t, &id, "approve", &t.fixer, &[]).await;
+    review(&t, &id, "approve", &t.acme, &[("x-roll-agent", "fixer")]).await;
     assert!(kinds(&get_change(&t, &id).await).is_empty());
     let head = get_change(&t, &id).await["head"].clone();
     ok(&t.a, "POST", &format!("/v1/code/changes/{id}/revise"), Some(json!({ "base": head, "message": "more", "files": { "README.md": { "content": "both 2\n" } } })), Some(ROOT), &[]).await;

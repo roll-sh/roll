@@ -1588,22 +1588,56 @@ above decide a scoped token.
 - Relay commands carry the turn id as their command id, so a daemon never runs one twice
   (AGENTS.md, "Command ids are idempotency keys").
 
-### 8.6 As built (slices 1 and 2)
+### 8.6 As built (slices 1 to 4)
 
 Where the build differs from this design, both here and in `http-api.md`:
 
 - People are named by their owner name everywhere (`user`, `asked_by`, `started_by`,
-  `created_by`), never by a `usr_…` id.
-- The tracking comment says "Queued." until slice 3 runs turns (§5.2 says "Thinking…"). A
-  queued turn displays as `thinking`: the bot has it.
+  `created_by`), never by a `usr_…` id. The operator (an open daemon) is `roll`; a session it
+  starts runs at the bot's own access (it has every right, so nothing caps it).
 - `comments.key` is stored with the comment: the same `key` from the same author returns it (200).
 - A handle may not end in `-`.
 - Editing a comment doesn't read its mentions again.
+- A turn is a run of the bot's own hidden automation (`aut_<bot>`, `source = 'bot'`: never listed,
+  streamed or in the catalog), steps `bot.prepare` and `bot.report`, which only roll may use.
+  The inbox is taken in the automations engine's round on the owner's agents node. A steer and a
+  stop wake the turn's run; `bot.report` sends them (command ids `bot_<turn>_steer_<n>`,
+  `bot_stop_<turn>`), so a home that's offline gets them when it's back.
+- The credential (§3.4) is decided by one function, `decide_credential`, which slices 7–9 extend:
+  for now `inherit` means `owner_plan`, `endpoint` relies on the endpoint the home has set (roll
+  doesn't send one), and anything else is refused with what to change.
+- A sandbox home needs this server to run sandboxes; it's made the first time a turn needs it and
+  stored as the bot's home (`machine` from then on). Without a sandbox backend the turn is refused
+  with "an admin can give it a machine as its home".
+- A turn's token isn't deleted when the turn ends: its expiry moves to the end plus 10 minutes
+  (`TURN_TOKEN_GRACE_S`), so a provider's last call still lands, and it's gone a day later. Each
+  attempt at starting a turn mints one; none is reused.
+- A bot's turn hands the provider roll code's MCP server as `roll`, in place of the daemon's own
+  orchestrator server (both are named `roll`): a bot delegates through roll code (slice 5), never
+  through the daemon.
+- A turn made by `POST …/sessions` or `…/messages` has the origin `chat`, whatever its subject.
+- A chat's repo is the bot's best one: the repo it may write first, then by name.
+- `needs_input` ends the turn as `done` with the reason `needs_input`; the question is its answer
+  (requests are slice 7).
+- `reason_text` is stored: a chat has no tracking comment, so it's where the end's words are.
+- `409 session_open` names the open session in its message (there's no field for it).
+- `live.step` is the step it's running, or null while it thinks or writes; `display` is `working`
+  only while a step runs. `log` and a step's `output` are for the owner's members. Both come from
+  the home's mirror, so they go when it forgets the run.
+- A stopped turn that didn't report gets a report: `failed`, the stop's words, and `changed` from
+  what's pushed (`commits`: the bot's own among the branch's latest 100).
+- On an open daemon a bot's token (and a turn's) is still the bot's: "everyone is admin" never
+  lifts its limits.
+- The agents stream carries `bot_session` only, the whole `Session` as an admin sees it, with no
+  SSE `id:` (the newest `updated_at` wins; a reconnect reads the session again). Turns ride in it;
+  `bot_turn` and `bot_request` aren't separate kinds (§9.2).
 - Not built yet: the comments' 429, the avatar upload, instructions and memory routes, settings,
-  the pool, the `bot` event, `mentionable`, and anything that runs a turn. A personal bot is
-  made whatever `personal_bots` says until settings exist (slice 7).
+  the pool, the `bot` and `bot_request` events, `mentionable`, requests, budgets and
+  `turn_minutes`, and delegation, reviews and checks as ways in (slice 5). A personal bot is made
+  whatever `personal_bots` says until settings exist (slice 7). The second-person setting
+  (`bot_authored` needing someone other than the bot's asker) is off and not settable yet.
 - `GET …/comments` has no MCP tool yet (`no-tool.txt`); `comment_change`, `comment_work`,
-  `list_bots` and `bot_session` are tools.
+  `list_bots`, `bot_session`, `ask_bot`, `message_bot`, `stop_bot_session` and `report` are tools.
 
 ---
 
@@ -1894,7 +1928,7 @@ export type Home =
   | { kind: "machine"; id: string; label: string }
   | { kind: "sandbox"; id: string | null; size: "small" | "medium" | "large"; label: string };
 export type HomeInput = { kind: "machine"; id: string } | { kind: "sandbox"; size: "small" | "medium" | "large" };
-export type Avatar = { kind: "generated" } | { kind: "image"; url: string };
+export type Avatar = { kind: "generated"; seed?: string | null } | { kind: "image"; url: string };
 
 export interface BotBudget { monthly_usd: number | null; session_usd: number | null; turn_minutes: number }
 export interface BotAccess { repo: string; level: "read" | "write" } // repo: "owner/name"
@@ -1950,6 +1984,8 @@ export interface SessionSummary {
 }
 export interface Session extends SessionSummary {
   tracking: string | null; thread_id: string | null; turns: Turn[]; requests: BotRequest[];
+  live: SessionLive | null;   // the turn under way, from its home's mirror; null when none
+  log: WorkLog | null;        // the latest turn's work, kept after it ends; members only
 }
 export type TurnState =
   | "queued" | "dispatching" | "running" | "waiting" | "held" | "stopping"
@@ -1974,12 +2010,25 @@ export interface Turn {
   resume_at: number | null; credential: TurnCredential | null; home: Home | null;
   thread_id: string | null; run_id: string | null; loaded: Loaded;
   usage: { tokens: number; minutes: number; usd: number | null };
+  report: Report | null;
+  reply: string | null;       // its report's summary; while it runs, what it has written so far
+  steers: { text: string; by: string; at: number }[];
   created_at: number; started_at: number | null; ended_at: number | null;
 }
 export interface Report {
   status: "done" | "failed" | "needs_input"; summary: string;
   changed: { branch: string; commits: number; pushed: boolean } | null; left: string[];
 }
+export type StepKind = "read" | "search" | "edit" | "command" | "test" | "push" | "comment" | "review" | "web" | "other";
+export interface LiveStep {
+  id: string; kind: StepKind; arg: string; count: number | null; result: string | null;
+  status: "running" | "done" | "failed"; started_at: number; ended_at: number | null;
+  output: string | null;      // a command's output, its last 16 KiB; members only
+  lines: { added: number; removed: number } | null;  // an edit with diffs
+}
+export interface PlanItem { text: string; status: "pending" | "in_progress" | "completed" | "cancelled" }
+export interface SessionLive { step: LiveStep | null; plan: PlanItem[] }
+export interface WorkLog { turn: string; plan: PlanItem[]; steps: LiveStep[]; activity_at: number | null }
 export type RequestKind =
   | "question" | "plan" | "approve_run" | "access" | "credential" | "review_ready" | "budget" | "blocked";
 export interface BotRequest {
