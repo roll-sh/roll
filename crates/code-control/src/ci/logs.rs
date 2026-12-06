@@ -84,7 +84,9 @@ fn base64_forms(value: &[u8]) -> Vec<Vec<u8>> {
     out
 }
 
-/// A check's secret values as patterns, matched leftmost-longest in one pass.
+/// A check's secret values as patterns. Every match is found, overlapping ones too, and
+/// overlapping matches are masked as one span: `abcdefgh` and `efghijklmn` in `abcdefghijklmn`
+/// leave nothing of either.
 pub struct Matcher {
     ac: AhoCorasick,
     patterns: Vec<Vec<u8>>,
@@ -115,19 +117,33 @@ impl Matcher {
         if patterns.is_empty() {
             return None;
         }
-        let ac = AhoCorasick::builder().match_kind(MatchKind::LeftmostLongest).build(&patterns).ok()?;
+        let ac = AhoCorasick::builder().match_kind(MatchKind::Standard).build(&patterns).ok()?;
         let max = patterns.iter().map(Vec::len).max().unwrap_or(0);
         Some(Arc::new(Matcher { ac, patterns, max }))
     }
 
-    /// `data` with every match replaced.
+    /// The spans of `data` to mask, in order: every match, overlapping ones merged.
+    fn spans(&self, data: &[u8]) -> Vec<(usize, usize)> {
+        let mut found: Vec<(usize, usize)> = self.ac.find_overlapping_iter(data).map(|m| (m.start(), m.end())).collect();
+        found.sort_unstable();
+        let mut out: Vec<(usize, usize)> = Vec::with_capacity(found.len());
+        for (s, e) in found {
+            match out.last_mut() {
+                Some(last) if s < last.1 => last.1 = last.1.max(e),
+                _ => out.push((s, e)),
+            }
+        }
+        out
+    }
+
+    /// `data` with every span replaced.
     pub fn mask_all(&self, data: &[u8]) -> Vec<u8> {
         let mut out = Vec::with_capacity(data.len());
         let mut at = 0;
-        for m in self.ac.find_iter(data) {
-            out.extend_from_slice(&data[at..m.start()]);
+        for (s, e) in self.spans(data) {
+            out.extend_from_slice(&data[at..s]);
             out.extend_from_slice(MASK);
-            at = m.end();
+            at = e;
         }
         out.extend_from_slice(&data[at..]);
         out
@@ -157,25 +173,30 @@ impl Masker {
         Masker { m, carry: Vec::new() }
     }
 
-    /// The next piece: what can be given out masked now. Every match that starts before the last
-    /// (longest − 1) raw bytes ends within what's here, so it's the whole text's match; the
-    /// rest waits for the next piece.
+    /// The next piece: what can be given out masked now, exactly as the whole text would be.
+    ///
+    /// Why it's exact: the carry starts where no match crosses (below). With `safe` = what's here
+    /// less the last (longest − 1) bytes, every match starting before `safe` ends within what's
+    /// here, so it's found. Output goes up to `safe`, or back to the start of the one span that
+    /// crosses it. Every match overlapping a span given out starts before that span's end, so
+    /// before `safe`: it's found, and the span is the whole text's. A byte given out unmasked has
+    /// no match over it, for one would start before `safe` and be found. And no match crosses the
+    /// new cut: one would start before `safe`, be found, and belong to a span the cut is inside,
+    /// which the cut was moved back from. The rest waits for the next piece.
     pub fn push(&mut self, data: &[u8]) -> Vec<u8> {
         let Some(m) = &self.m else { return data.to_vec() };
         self.carry.extend_from_slice(data);
         let buf = std::mem::take(&mut self.carry);
         let safe = buf.len().saturating_sub(m.max - 1);
+        let spans = m.spans(&buf);
+        let upto = spans.iter().find(|(s, e)| *s < safe && *e > safe).map_or(safe, |(s, _)| *s);
         let mut out = Vec::with_capacity(buf.len());
         let mut at = 0;
-        for hit in m.ac.find_iter(&buf) {
-            if hit.start() >= safe {
-                break;
-            }
-            out.extend_from_slice(&buf[at..hit.start()]);
+        for &(s, e) in spans.iter().take_while(|(_, e)| *e <= upto) {
+            out.extend_from_slice(&buf[at..s]);
             out.extend_from_slice(MASK);
-            at = hit.end();
+            at = e;
         }
-        let upto = at.max(safe);
         out.extend_from_slice(&buf[at..upto]);
         self.carry = buf[upto..].to_vec();
         out
@@ -273,7 +294,8 @@ struct Inner {
     number: i64,
     cap: u64,
     pending: Mutex<Pending>,
-    matcher: Mutex<Option<Arc<Matcher>>>,
+    /// Nothing is taken, written or served until the check's values are given ([`RunLog::mask`]).
+    arm: Mutex<Arm>,
     /// What the run's size costs and when its job started preparing: a run stopped part-way is
     /// charged for the time it had.
     meter: Mutex<Option<(crate::Billing, Instant)>>,
@@ -281,6 +303,16 @@ struct Inner {
     progress: watch::Sender<LogProgress>,
     wake: tokio::sync::Notify,
     closed: AtomicBool,
+}
+
+/// Whether a log has its values.
+enum Arm {
+    /// Not yet: output written now has no masker, so none is taken.
+    Unarmed,
+    Armed(Option<Arc<Matcher>>),
+    /// Output came before the values, or the values came twice: nothing more is taken, and the
+    /// log is incomplete. What was taken while armed is kept (masked).
+    Refused(Option<Arc<Matcher>>),
 }
 
 #[derive(Default)]
@@ -315,7 +347,7 @@ impl RunLog {
             number,
             cap,
             pending: Mutex::new(Pending::default()),
-            matcher: Mutex::new(None),
+            arm: Mutex::new(Arm::Unarmed),
             meter: Mutex::new(None),
             flush: tokio::sync::Mutex::new(Flush { shaper, chunk: Vec::new(), index: 0, out: 0, dirty: false, armed: false }),
             progress,
@@ -355,15 +387,28 @@ impl RunLog {
         self.0.number
     }
 
-    /// The check's secret values: masked in everything written from now on. Called once, before
-    /// the job starts.
+    /// The check's secret values (`&[]` for none): called exactly once, before the job can print
+    /// anything. Until then nothing is taken; a second call refuses the rest of the log.
     pub fn mask(&self, values: &[String]) {
-        *self.0.matcher.lock() = Matcher::new(values);
+        let mut arm = self.0.arm.lock();
+        *arm = match std::mem::replace(&mut *arm, Arm::Unarmed) {
+            Arm::Unarmed => Arm::Armed(Matcher::new(values)),
+            Arm::Armed(m) | Arm::Refused(m) => {
+                tracing::error!(repo = %self.0.repo, run = self.0.number, "a run's secret values were given twice: the rest of its log is refused");
+                self.0.progress.send_modify(|p| p.incomplete = true);
+                Arm::Refused(m)
+            }
+        };
     }
 
-    /// `text` masked with the check's values (an error that may quote them).
+    /// `text` masked with the check's values (an error that may quote them). Before they're
+    /// given there's nothing to mask: they weren't read.
     pub fn mask_text(&self, text: &str) -> String {
-        match self.0.matcher.lock().clone() {
+        let m = match &*self.0.arm.lock() {
+            Arm::Armed(m) | Arm::Refused(m) => m.clone(),
+            Arm::Unarmed => None,
+        };
+        match m {
             Some(m) => String::from_utf8_lossy(&m.mask_all(text.as_bytes())).into_owned(),
             None => text.to_string(),
         }
@@ -385,6 +430,21 @@ impl RunLog {
     pub fn write(&self, data: &[u8]) {
         if data.is_empty() || self.0.code.strong_count() == 0 || self.0.closed.load(Ordering::Relaxed) {
             return;
+        }
+        {
+            let mut arm = self.0.arm.lock();
+            match &*arm {
+                Arm::Armed(_) => {}
+                Arm::Refused(_) => return,
+                // Output before the values: it can't be masked, so it's dropped, and so is the
+                // rest (the job is already printing).
+                Arm::Unarmed => {
+                    tracing::error!(repo = %self.0.repo, run = self.0.number, "a run printed before its secret values were given: its log is refused");
+                    *arm = Arm::Refused(None);
+                    self.0.progress.send_modify(|p| p.incomplete = true);
+                    return;
+                }
+            }
         }
         let ready = {
             let mut p = self.0.pending.lock();
@@ -418,8 +478,12 @@ impl RunLog {
         let Some(code) = inner.code.upgrade() else { return true };
         let mut f = inner.flush.lock().await;
         if !f.armed {
+            let m = match &*inner.arm.lock() {
+                // Nothing can be waiting: nothing is taken before the values.
+                Arm::Unarmed => return true,
+                Arm::Armed(m) | Arm::Refused(m) => m.clone(),
+            };
             f.armed = true;
-            let m = inner.matcher.lock().clone();
             f.shaper.masker = Masker::of(m);
         }
         let (raw, full) = {
@@ -471,6 +535,14 @@ impl RunLog {
     /// where the log ended; followers hear it ended from [`RunLog::ended`], once the run's record
     /// says how.
     pub async fn finish(&self) -> LogProgress {
+        // A run that ended before its values were read (refused for its size, cancelled while it
+        // waited, the runner's error) printed nothing: no values are needed for no output.
+        {
+            let mut arm = self.0.arm.lock();
+            if matches!(*arm, Arm::Unarmed) {
+                *arm = Arm::Armed(None);
+            }
+        }
         if !self.0.closed.swap(true, Ordering::AcqRel) {
             let mut wait = Duration::from_millis(200);
             let mut tries = 0;
@@ -585,6 +657,9 @@ mod tests {
         assert_eq!(mask(log, &secrets), "key ***\n***\nabc is fine");
         // A stored line with trailing whitespace, printed trimmed.
         assert_eq!(mask("token: hunter22-x", &["hunter22-x  \r\n".to_string()]), "token: ***");
+        // Two values overlapping in the text leave nothing of either.
+        let pair = ["abcdefgh".to_string(), "efghijklmn".to_string()];
+        assert_eq!(mask("x abcdefghijklmn y abcdefgh efghijklmn", &pair), "x *** y *** ***");
     }
 
     /// For values that are prefixes of, contained in and overlapping each other, any split of a
@@ -592,14 +667,16 @@ mod tests {
     #[test]
     fn a_stream_masks_exactly_as_the_whole_text() {
         use base64::Engine;
-        let values: Vec<String> = ["password-123", "password-123-and-more", "postgres://app:password-123@db/x", "abcdefgh", "cdefghij", "user:tok-42-xyz"]
+        // Prefixes (password-123 of password-123-and-more), containment (the URL holds it),
+        // overlaps (abcdefgh, cdefghij, efghijklmn chain), and an encoded form.
+        let values: Vec<String> = ["password-123", "password-123-and-more", "postgres://app:password-123@db/x", "abcdefgh", "cdefghij", "efghijklmn", "user:tok-42-xyz"]
             .iter()
             .map(|s| s.to_string())
             .collect();
         let b64 = base64::engine::general_purpose::STANDARD.encode("user:tok-42-xyz");
         let texts = [
             format!("url postgres://app:password-123@db/x and password-123-and-more then password-123. {b64} abcdefghij cdefghijk password-123"),
-            "abcdefghij abcdefgh cdefghij abcdefghcdefghij x".to_string(),
+            "abcdefghij abcdefgh cdefghij abcdefghcdefghij abcdefghijklmn x efghijklmnabcdefgh".to_string(),
             "plain text with no values in it at all".to_string(),
         ];
         // One matcher for every stream, and each text's whole-text result once: building an

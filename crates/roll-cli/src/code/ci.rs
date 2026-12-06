@@ -302,57 +302,69 @@ async fn follow_log(c: &Client<'_>, json_out: bool, base: &str, tail: Option<u64
         }
         None => 0,
     };
-    let mut res = c
-        .request(Method::GET, &format!("{base}/log/stream?offset={offset}"))
-        .header("accept", "text/event-stream")
-        .send()
-        .await
-        .with_context(|| format!("can't reach {} (is rolld running?)", c.api.base))?;
-    if !res.status().is_success() {
-        let status = res.status();
-        let v = serde_json::from_str(&res.text().await?).unwrap_or(Value::Null);
-        bail!("{}", super::err(status, &v));
-    }
-    let mut sse = super::Sse::default();
-    let mut carry = String::new();
-    // A character the network split between two chunks waits for its other half.
-    let mut raw: Vec<u8> = Vec::new();
-    while let Some(chunk) = res.chunk().await? {
-        raw.extend_from_slice(&chunk);
-        let text = match std::str::from_utf8(&raw) {
-            Ok(t) => t.to_string(),
-            Err(e) if e.error_len().is_none() => String::from_utf8_lossy(&raw[..e.valid_up_to()]).into_owned(),
-            Err(_) => String::from_utf8_lossy(&raw).into_owned(),
-        };
-        let used = match std::str::from_utf8(&raw) {
-            Err(e) if e.error_len().is_none() => e.valid_up_to(),
-            _ => raw.len(),
-        };
-        raw.drain(..used);
-        for ev in sse.feed(&text) {
-            let data: Value = serde_json::from_str(&ev.data).unwrap_or(Value::Null);
-            if json_out {
-                println!("{}", json_text(&json!({ "event": ev.kind, "data": data })));
-                if ev.kind == "end" || ev.kind == "error" {
-                    return Ok(());
-                }
-                continue;
-            }
-            match ev.kind.as_str() {
-                "log" => print_log(data["text"].as_str().unwrap_or(""), &mut carry, false),
-                "end" => {
-                    print_log("", &mut carry, true);
-                    if data["cut"] == true {
-                        eprintln!("(the log was cut at its cap: the end of the output is in the run's summary)");
+    // A run that hasn't started ends the stream with `waiting` (nothing printed yet): follow again.
+    loop {
+        let mut res = c
+            .request(Method::GET, &format!("{base}/log/stream?offset={offset}"))
+            .header("accept", "text/event-stream")
+            .send()
+            .await
+            .with_context(|| format!("can't reach {} (is rolld running?)", c.api.base))?;
+        if !res.status().is_success() {
+            let status = res.status();
+            let v = serde_json::from_str(&res.text().await?).unwrap_or(Value::Null);
+            bail!("{}", super::err(status, &v));
+        }
+        let mut sse = super::Sse::default();
+        let mut carry = String::new();
+        // A character the network split between two chunks waits for its other half.
+        let mut raw: Vec<u8> = Vec::new();
+        let mut waiting = false;
+        'stream: while let Some(chunk) = res.chunk().await? {
+            raw.extend_from_slice(&chunk);
+            let used = match std::str::from_utf8(&raw) {
+                Err(e) if e.error_len().is_none() => e.valid_up_to(),
+                _ => raw.len(),
+            };
+            let text = String::from_utf8_lossy(&raw[..used]).into_owned();
+            raw.drain(..used);
+            for ev in sse.feed(&text) {
+                let data: Value = serde_json::from_str(&ev.data).unwrap_or(Value::Null);
+                if ev.kind == "waiting" {
+                    if !json_out {
+                        eprintln!("the run hasn't started yet; still following");
                     }
-                    eprintln!("run ended: {}{}", s(&data["status"]), data["outcome"].as_str().map(|o| format!(" ({})", o.replace('_', " "))).unwrap_or_default());
-                    return Ok(());
+                    waiting = true;
+                    break 'stream;
                 }
-                "error" => bail!("{}", s(&data["error"])),
-                _ => {}
+                if json_out {
+                    println!("{}", json_text(&json!({ "event": ev.kind, "data": data })));
+                    if ev.kind == "end" || ev.kind == "error" {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                match ev.kind.as_str() {
+                    "log" => print_log(data["text"].as_str().unwrap_or(""), &mut carry, false),
+                    "end" => {
+                        print_log("", &mut carry, true);
+                        if data["cut"] == true {
+                            eprintln!("(the log was cut at its cap: the end of the output is in the run's summary)");
+                        }
+                        if data["incomplete"] == true {
+                            eprintln!("(the log's end couldn't be stored: it stops short)");
+                        }
+                        eprintln!("run ended: {}{}", s(&data["status"]), data["outcome"].as_str().map(|o| format!(" ({})", o.replace('_', " "))).unwrap_or_default());
+                        return Ok(());
+                    }
+                    "error" => bail!("{}", s(&data["error"])),
+                    _ => {}
+                }
             }
         }
+        if !waiting {
+            print_log("", &mut carry, true);
+            bail!("the log's stream ended before the run did: follow it again with `--tail`");
+        }
     }
-    print_log("", &mut carry, true);
-    bail!("the log's stream ended before the run did: follow it again with `--tail`")
 }

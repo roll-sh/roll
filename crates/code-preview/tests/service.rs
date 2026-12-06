@@ -1224,3 +1224,85 @@ async fn runs_past_what_a_repo_keeps_are_pruned_with_their_logs() {
     a.code.ci_prune(&a.repo.id).await;
     assert_eq!(numbers(&a), [3]);
 }
+
+/// roll secrets that take a while to answer (they yield): the log's writer is going meanwhile.
+struct SlowSecrets(&'static str);
+
+#[async_trait]
+impl code_control::SecretEnv for SlowSecrets {
+    async fn for_repo(&self, _: &str, _: &str, _: &str) -> anyhow::Result<Vec<(String, String)>> {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        Ok(vec![("TOKEN".into(), self.0.into())])
+    }
+    async fn for_owner(&self, _: &str, _: &str, _: &str, _: &str, _: code_control::Asker<'_>) -> anyhow::Result<code_control::Revealed> {
+        anyhow::bail!("not in this test")
+    }
+    async fn leaks(&self, _: &str, _: Vec<String>) -> anyhow::Result<Vec<code_control::FoundLeak>> {
+        Ok(Vec::new())
+    }
+}
+
+/// The run's log is going (its writer flushes every second) while roll secrets takes its time;
+/// the job prints its secret at once. The stored log, a follower and the summary are masked: the
+/// log takes nothing until it has the values.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_log_takes_nothing_until_it_has_the_secret_values() {
+    const SECRET: &str = "slow-secret-value-42";
+    let a = app(false, SECRETS_TOML).await;
+    let iso = Arc::new(FakeIsolation::default());
+    // Longer than what the masker holds back, so some of it is stored while the job is held.
+    let first = "starting up: a line long enough to pass what the masker holds back\n";
+    *iso.before.lock() = vec![format!("{first}token {SECRET}\n").into_bytes()];
+    *iso.after.lock() = vec![format!("again {SECRET}\n").into_bytes()];
+    iso.hold.store(true, std::sync::atomic::Ordering::SeqCst);
+    let runner = Arc::new(code_preview::CheckRunner::new(iso.clone(), 2).with_secrets(Arc::new(SlowSecrets(SECRET))));
+    let c = a.change(json!({ "src/x": { "content": "1" } })).await;
+    let checking = check_change(&a, runner, &c);
+    tokio::time::timeout(Duration::from_secs(20), iso.attached.notified()).await.expect("the check to start");
+    let run = until_run(&a, &c, "test", "the first output stored", |r| r["log"]["bytes"].as_u64().unwrap_or(0) > 0).await;
+    let n = run["number"].as_i64().unwrap();
+    let req = axum::http::Request::builder().uri(format!("/v1/code/repos/acme/web/ci/runs/{n}/log/stream")).body(axum::body::Body::empty()).unwrap();
+    let res = tower::ServiceExt::oneshot(code_control::api::router(a.code.clone()), req).await.unwrap();
+    let follower = tokio::spawn(async move { String::from_utf8_lossy(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap()).into_owned() });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    iso.release.notify_one();
+    checking.await.unwrap();
+    let streamed = tokio::time::timeout(Duration::from_secs(20), follower).await.unwrap().unwrap();
+    let (_, log) = api(&a.code, "GET", &format!("/v1/code/repos/acme/web/ci/runs/{n}/log")).await;
+    let (_, run) = api(&a.code, "GET", &format!("/v1/code/repos/acme/web/ci/runs/{n}")).await;
+    assert_eq!(log["text"].as_str(), Some(format!("{first}token ***\nagain ***\n").as_str()), "{log}");
+    assert!(streamed.contains("token ***") && !streamed.contains("slow-secret"), "{streamed}");
+    assert!(!run["summary"].as_str().unwrap().contains("slow-secret") && run["log"]["incomplete"] == false, "{run}");
+}
+
+/// A runner that prints before it gives the log its values, then gives them twice.
+struct PrintsFirst;
+
+#[async_trait]
+impl Runner for PrintsFirst {
+    async fn plan(&self, _: &RepoRow, _: &Tree<'_>) -> anyhow::Result<Vec<Check>> {
+        Ok(vec![code_preview::runner::queued("test")])
+    }
+    async fn run(&self, _: &RepoRow, _: Option<&Change>, _: &Tree<'_>, check: &Check, log: &code_control::ci::RunLog) -> anyhow::Result<Ran> {
+        log.write(b"early misused-secret-1\n");
+        log.mask(&["misused-secret-1".to_string()]);
+        log.write(b"late misused-secret-1\n");
+        log.mask(&["misused-secret-1".to_string()]);
+        log.write(b"later misused-secret-1\n");
+        Ok(Check { status: CheckStatus::Success, summary: Some("ok".into()), ..check.clone() }.into())
+    }
+}
+
+/// Output before the values (a runner's bug) can't be masked: none of it, nor what follows, is
+/// stored, and the log says it's incomplete.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn output_before_the_values_is_never_stored() {
+    let a = app(false, TOML).await;
+    let c = a.change(json!({ "src/x": { "content": "1" } })).await;
+    check_change(&a, Arc::new(PrintsFirst), &c).await.unwrap();
+    let run = run_of(&a, &c, "test").await;
+    let n = run["number"].as_i64().unwrap();
+    let (_, log) = api(&a.code, "GET", &format!("/v1/code/repos/acme/web/ci/runs/{n}/log")).await;
+    assert!(!log["text"].as_str().unwrap().contains("misused-secret"), "{log}");
+    assert_eq!((run["log"]["incomplete"].as_bool(), a.code.stored_log_bytes(&a.repo.id, n).await), (Some(true), 0), "{run}");
+}

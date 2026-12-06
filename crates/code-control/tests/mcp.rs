@@ -1648,6 +1648,8 @@ impl code_control::Runner for FailsTwoLines {
         Ok(vec![code_control::model::Check { name: "t".into(), status: code_control::model::CheckStatus::Queued, source: "runner".into(), url: None, summary: None, started_at: None, finished_at: None, decision: None, diagnosis: None }])
     }
     async fn run(&self, _: &code_control::model::RepoRow, _: Option<&code_control::model::Change>, _: &code_control::Tree<'_>, k: &code_control::model::Check, log: &code_control::ci::RunLog) -> anyhow::Result<code_control::Ran> {
+        // A run with no secret values arms its log with none before it prints.
+        log.mask(&[]);
         log.write(b"line one\nline two\n");
         let check = code_control::model::Check { status: code_control::model::CheckStatus::Failure, summary: Some("failed with exit code 2".into()), ..k.clone() };
         Ok(code_control::Ran { check, timings: None, outcome: code_control::RunOutcome::Ran, warmth: None, end: Some(code_control::JobEnd::Exited(2)) })

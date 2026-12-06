@@ -649,9 +649,14 @@ impl Db {
         })?)
     }
 
-    /// Repos with a record older than `cutoff` (a quiet repo's old records still go).
-    pub(crate) fn repos_with_old_ci_runs(&self, cutoff: i64) -> Result<Vec<String>> {
-        Ok(self.sql().query("SELECT DISTINCT repo_id FROM ci_runs WHERE created_at < ? LIMIT 1000", [cutoff], |r| r.get(0))?)
+    /// Up to `limit` repos after `after` (by id) with a record older than `cutoff`: a quiet repo's
+    /// old records still go, and a walk by id reaches every repo however many there are.
+    pub(crate) fn repos_with_old_ci_runs(&self, cutoff: i64, after: &str, limit: i64) -> Result<Vec<String>> {
+        Ok(self.sql().query(
+            "SELECT DISTINCT repo_id FROM ci_runs WHERE created_at < ? AND repo_id > ? ORDER BY repo_id LIMIT ?",
+            params![cutoff, after, limit],
+            |r| r.get(0),
+        )?)
     }
 
     pub(crate) fn delete_repo_ci_runs(c: &code_sql::Conn<'_>, repo_id: &str) -> code_sql::Result<()> {
@@ -790,13 +795,21 @@ impl Code {
     pub async fn ci_prune(self: &Arc<Self>, repo_id: &str) {
         let cfg = self.config.ci_runs;
         let cutoff = now() - cfg.keep_days * 86_400;
-        let numbers = match self.db.ci_runs_to_prune(repo_id, cfg.keep_runs, cutoff) {
-            Ok(n) => n,
+        let (code, repo) = (self.clone(), repo_id.to_string());
+        let numbers = match tokio::task::spawn_blocking(move || code.db.ci_runs_to_prune(&repo, cfg.keep_runs, cutoff)).await {
+            Ok(Ok(n)) => n,
+            Ok(Err(e)) => return tracing::warn!(repo = %repo_id, error = %e, "listing CI runs to prune"),
             Err(e) => return tracing::warn!(repo = %repo_id, error = %e, "listing CI runs to prune"),
         };
+        if numbers.is_empty() {
+            return;
+        }
         let gone = self.delete_logs(repo_id, &numbers).await;
-        if let Err(e) = self.db.delete_ci_runs(repo_id, &gone) {
-            tracing::warn!(repo = %repo_id, error = %e, "pruning CI runs");
+        let (code, repo) = (self.clone(), repo_id.to_string());
+        match tokio::task::spawn_blocking(move || code.db.delete_ci_runs(&repo, &gone)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::warn!(repo = %repo_id, error = %e, "pruning CI runs"),
+            Err(e) => tracing::warn!(repo = %repo_id, error = %e, "pruning CI runs"),
         }
     }
 
@@ -806,19 +819,28 @@ impl Code {
         let me = Arc::downgrade(self);
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            // Where this node's walk over repos is: each look takes the next page, so every repo
+            // comes up however many there are.
+            let mut after = String::new();
             loop {
                 let Some(code) = me.upgrade() else { return };
                 let cutoff = now() - code.config.ci_runs.keep_days * 86_400;
-                match code.db.repos_with_old_ci_runs(cutoff) {
-                    Ok(repos) => {
+                const PAGE: i64 = 1000;
+                let (c, from) = (code.clone(), after.clone());
+                match tokio::task::spawn_blocking(move || c.db.repos_with_old_ci_runs(cutoff, &from, PAGE)).await {
+                    Ok(Ok(repos)) => {
+                        after = if (repos.len() as i64) < PAGE { String::new() } else { repos.last().cloned().unwrap_or_default() };
                         for r in repos.iter().filter(|r| code.owns_repo(r)) {
                             code.ci_prune(r).await;
                         }
                     }
+                    Ok(Err(e)) => tracing::warn!(error = %e, "listing repos with old CI runs"),
                     Err(e) => tracing::warn!(error = %e, "listing repos with old CI runs"),
                 }
                 drop(code);
-                tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+                // A full page means more are waiting: the next page soon, then hourly.
+                let wait = if after.is_empty() { 3600 } else { 60 };
+                tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
             }
         });
     }

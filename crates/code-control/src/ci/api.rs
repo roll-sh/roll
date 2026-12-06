@@ -25,7 +25,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 type S = State<Arc<Code>>;
 
@@ -35,6 +35,8 @@ const MAX_READ: u64 = 1 << 20;
 const DEFAULT_READ: u64 = 64 << 10;
 /// What one event of a followed log carries at most.
 const EVENT_BYTES: u64 = 64 << 10;
+/// How long a follower waits for a run that hasn't started before its stream ends.
+const QUEUED_WAIT: Duration = Duration::from_secs(300);
 
 pub fn routes() -> Router<Arc<Code>> {
     let repo = |p: &str| format!("/v1/code/repos/{{owner}}/{{repo}}{p}");
@@ -378,9 +380,11 @@ async fn follow(State(code): S, caller: Caller, parts: Parts, Path((owner, repo,
         offset: u64,
         rx: Option<tokio::sync::watch::Receiver<super::LogProgress>>,
         ended: bool,
+        /// How long a run that hasn't started is waited for.
+        wait_until: Instant,
     }
     let rx = code.ci_live.log(&r.id, row.number).map(|l| l.subscribe());
-    let st = St { code: code.clone(), repo: r, number: row.number, offset: q.offset.unwrap_or(0), rx, ended: false };
+    let st = St { code: code.clone(), repo: r, number: row.number, offset: q.offset.unwrap_or(0), rx, ended: false, wait_until: Instant::now() + QUEUED_WAIT };
     let stream = futures::stream::unfold(st, |mut st| async move {
         if st.ended {
             return None;
@@ -394,6 +398,13 @@ async fn follow(State(code): S, caller: Caller, parts: Parts, Path((owner, repo,
                 None => match st.code.db.ci_run(&st.repo.id, st.number).ok().flatten() {
                     // Waiting to start: follow it once it does (the stream's slot is held meanwhile).
                     Some(x) if x.status == "queued" => {
+                        if Instant::now() >= st.wait_until {
+                            // Not started within the wait: the stream ends, saying so; the client
+                            // follows again. The slot isn't held for a run that may wait for hours.
+                            st.ended = true;
+                            let ev = SseEvent::default().event("waiting").data(json!({ "status": "queued", "said": "the run hasn't started yet: follow it again" }).to_string());
+                            return Some((ev, st));
+                        }
                         tokio::time::sleep(Duration::from_millis(250)).await;
                         st.rx = st.code.ci_live.log(&st.repo.id, st.number).map(|l| l.subscribe());
                         continue;
@@ -421,7 +432,7 @@ async fn follow(State(code): S, caller: Caller, parts: Parts, Path((owner, repo,
                 st.ended = true;
                 let row = st.code.db.ci_run(&st.repo.id, st.number).ok().flatten();
                 let ev = SseEvent::default().event("end").data(
-                    json!({ "size": size, "cut": cut, "status": row.as_ref().map(|x| x.status.clone()), "outcome": row.as_ref().and_then(|x| x.outcome.clone()) }).to_string(),
+                    json!({ "size": size, "cut": cut, "incomplete": row.as_ref().is_some_and(|x| x.log_incomplete), "status": row.as_ref().map(|x| x.status.clone()), "outcome": row.as_ref().and_then(|x| x.outcome.clone()) }).to_string(),
                 );
                 return Some((ev, st));
             }

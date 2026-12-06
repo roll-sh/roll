@@ -82,7 +82,9 @@ A run's whole output is kept in object storage, the store code-store keeps blobs
   next one starts.
 - **Following.** `…/log/stream?offset=N` is an event stream: what's there from `N`, then each
   piece as it's written, then one `end` event with the run's status. A run still waiting to
-  start is waited for. It counts against the event stream limits as `/events` does, and on a
+  start is waited for, up to 5 minutes: then the stream ends with a `waiting` event and the
+  client follows again (a run can wait behind others for longer, and the stream's slot isn't
+  held for it). It counts against the event stream limits as `/events` does, and on a
   cluster it runs on the repo's owner, where the run is (a node that doesn't own the repo
   forwards it, streaming the answer as it comes: `roll-cluster`'s forward buffers only request
   bodies).
@@ -90,9 +92,14 @@ A run's whole output is kept in object storage, the store code-store keeps blobs
 ### Secrets
 
 A check's secret values never reach a stored log, a stream or a summary. The runner gives them to
-the run's log before the job starts (`RunLog::mask`), and every byte passes through one masker
-(`code_control::ci::Masker`, the same one the summary, roll previews' logs and traces use) before
-it's kept:
+the run's log before the job starts (`RunLog::mask`, exactly once, `&[]` for a check without
+secrets). Until then the log takes nothing: no output is held, written or served, so its writer
+(which starts with the run) can't store anything before the values arrive. A run that ended
+before its values were read (refused for its size, cancelled while it waited, the runner's
+error) printed nothing, and its log ends empty. Output written before the values, or values
+given twice, is a runner's bug: none of that output, nor any after it, is kept, and the run's
+`log.incomplete` says so. Every byte passes through one masker (`code_control::ci::Masker`, the
+same one the summary, roll previews' logs and traces use) before it's kept:
 
 - each value, line by line, each line trimmed (a line of at least 6 characters; shorter values
   would mask ordinary words), so a stored trailing space or `\r` doesn't keep it unmasked;
@@ -101,21 +108,33 @@ it's kept:
   longer base64 text (an `Authorization: Basic` header), counting only the characters that don't
   depend on what's around it (at least 8).
 
-All patterns are matched in one pass, leftmost-longest (Aho-Corasick), so a value that holds
-another (`DATABASE_URL` and the `PGPASSWORD` in it) is masked whole. A stream holds back its last
-raw bytes (the longest pattern but one) until more output, or the end, says where the next match
-starts: what's kept is byte for byte what masking the whole output at once gives, however it was
-split into writes, flushes or chunks. Masking happens on the log's writer task, never under the
+Every match is found in one pass (Aho-Corasick), overlapping ones included, and overlapping
+matches are masked as one span: a value that holds another (`DATABASE_URL` and the `PGPASSWORD`
+in it) is masked whole, and two values that overlap in the output (`…abcdefgh` + `efghijklmn`)
+leave nothing of either. A stream holds back its last raw bytes (the longest pattern but one),
+and further back to the start of a span that reaches into them, until more output or the end
+settles it: what's kept is byte for byte what masking the whole output at once gives, however it
+was split into writes, flushes or chunks (`Masker::push` states why). A job printing values that
+overlap without end is held back until it stops or reaches the log's cap. Masking happens on the log's writer task, never under the
 lock the runner's output reader takes. An error from the runner is masked too.
 
 The values are the ones roll secrets resolved for the check's environment (`SecretEnv::for_repo`
 answers resolved values: references, links and derived credentials as the job gets them), the
 same values the job's environment holds.
 
-What it doesn't cover: a value transformed any other way (hex, a different URL encoder's choice
-of characters, compressed, split by the job itself across lines, or printed a character at a
-time with something between), and values shorter than 6 characters. Those are the check's to
-keep out of its output, as on any CI.
+What it doesn't cover:
+
+- a value transformed any other way (hex, a different URL encoder's choice of characters,
+  compressed, split by the job itself across lines, or printed a character at a time with
+  something between);
+- values shorter than 6 characters, and a line of a multi-line value shorter than 6 (a PEM's short
+  last line stays as it is);
+- base64 of a value of 6 or 7 bytes in every alignment: only the alignments with 8 characters
+  that don't depend on their neighbours are patterns (one of the three, for such a value).
+
+Those are the check's to keep out of its output, as on any CI. The other way round, each trimmed
+line of a multi-line value is a pattern of its own, so a value's ordinary line (`-----END
+PRIVATE KEY-----`) is masked wherever it's printed.
 
 ### Output is data
 
@@ -194,6 +213,26 @@ What's charged:
   minute at least), plus the markup. Its record says who stopped it.
 - **A run roll lost** (its node restarted or the repo moved before it ended) and one cancelled
   before it started cost nothing.
+- **The wait for room and the image pull** are never charged: the meter starts once the run has
+  its room (on Docker the image is pulled before that) and its secrets.
+
+**What a job can't make free.** A run is free only when it never started, or roll failed or
+lost it; nothing a job does from inside its container ends that way:
+
+| What the job does | What the runner reports | Charged |
+|---|---|---|
+| exits with any code, kills its own processes, signals its init (Docker's `--init`: the init passes the signal on and exits with its child's code) | `Exited(code)` | yes |
+| runs out of memory | `OutOfMemory` (the container's own cgroup event) | yes |
+| fills its disk | its own failure, `Exited(code)` | yes |
+| runs past its timeout | `TimedOut` (only while it was still running) | yes |
+| closes or floods its output | the end comes from Docker's wait, never from the log stream: as above | yes |
+| is cancelled, or roll stops waiting for it | `cancelled` | yes, its time |
+
+On Docker the runner reports roll's failure only when the container was removed under it (by
+Docker or roll), or Docker's wait or state call failed; on the CLI path only when the container
+never started. On Fargate a run container with no exit code (a task ECS stopped for its own
+reasons) is roll's: whether a job can bring that about (exhausting ephemeral storage, for one)
+isn't verified here, and would be a run that costs the owner nothing.
 
 Usage per owner and per repo over a month (`GET /v1/code/owners/{owner}/ci/usage`,
 `…/repos/{owner}/{repo}/ci/usage`, MCP `get_ci_usage`, `roll code ci usage`) has each repo and

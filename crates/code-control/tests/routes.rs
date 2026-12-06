@@ -141,6 +141,8 @@ impl code_control::Runner for Passes {
         Ok(vec![code_control::model::Check { name: "t".into(), status: code_control::model::CheckStatus::Queued, source: "runner".into(), url: None, summary: None, started_at: None, finished_at: None, decision: None, diagnosis: None }])
     }
     async fn run(&self, _: &code_control::model::RepoRow, _: Option<&code_control::model::Change>, _: &code_control::Tree<'_>, k: &code_control::model::Check, log: &code_control::ci::RunLog) -> anyhow::Result<code_control::Ran> {
+        // A run with no secret values arms its log with none before it prints.
+        log.mask(&[]);
         log.write(b"ok\n");
         Ok(code_control::model::Check { status: code_control::model::CheckStatus::Success, summary: Some("ok".into()), ..k.clone() }.into())
     }

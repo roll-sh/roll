@@ -407,8 +407,10 @@ GET  /v1/code/repos/{owner}/{repo}/ci/runs/{number}/log/stream?offset= → text/
                                     readers; under the event streams' limits (429 past them, as /events); on a cluster
                                     it runs on the repo's owner; a run waiting to start is waited for. Events:
                                       log  {offset, next, text}       what's there from `offset`, then each piece as it's written
-                                      end  {size, cut, status: RunStatus | null, outcome: string | null}   once, last
+                                      end  {size, cut, incomplete, status: RunStatus | null, outcome: string | null}   once, last
                                       error {error}                    reading the log failed; the stream ends
+                                      waiting {status: "queued", said}   the run hasn't started within 5 minutes: the
+                                                                        stream ends; follow again
 POST /v1/code/repos/{owner}/{repo}/ci/runs/{number}/cancel → Run
                                     writers (agent tokens too); stops a change's own run: one waiting to start never
                                     starts (free); a running one's container goes and its room is given back, and it's

@@ -649,8 +649,10 @@ export interface LogPiece {
 /** The events of `…/log/stream`: `log` pieces, then one `end` (or an `error`). */
 export type LogStreamEvent =
   | { event: "log"; data: { offset: number; next: number; text: string } }
-  | { event: "end"; data: { size: number; cut: boolean; status: RunStatus | null; outcome: RunOutcomeKind | null } }
-  | { event: "error"; data: { error: string } };
+  | { event: "end"; data: { size: number; cut: boolean; incomplete: boolean; status: RunStatus | null; outcome: RunOutcomeKind | null } }
+  | { event: "error"; data: { error: string } }
+  /** The run hasn't started within 5 minutes: the stream ends; follow it again. */
+  | { event: "waiting"; data: { status: "queued"; said: string } };
 
 export interface RunFilter {
   /** A change's number or `chg_…`. */
