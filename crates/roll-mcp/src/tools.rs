@@ -915,7 +915,7 @@ static TOOLS: &[Tool] = &[
         q("resource", Ty::Str, "Only tokens made for this resource (with product)"),
         q("kind", Ty::Str, "workload: CI and cluster logins instead"),
         q("q", Ty::Str, "Only those whose name, id or hint holds this"),
-        q("user", Ty::Str, "Only this person's (usr_…)"),
+        q("user", Ty::Str, "Only this person's (usr_…) tokens and connections"),
         q("status", Ty::Str, "live, suspended, revoked or expired; several joined by commas"),
         q("hint", Ty::Str, "Only the token with this hint (rlt_…a1b2, as lists show it); never send a token itself"),
         q("limit", Ty::Int, "At most this many (default 500, up to 1000)"),

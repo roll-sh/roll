@@ -888,6 +888,13 @@ type HostAnswer = (Instant, u64, Option<HostTarget>);
 /// and another of the app's ports when it's a custom domain sent there.
 pub type HostTarget = (String, String, Option<String>, Option<u16>);
 
+/// Link keys roll secrets didn't delete from a folder ([`Apps::delete_link_keys`]): which, and
+/// until when (a change request applied, or why it refused, in words that hold no value).
+struct KeysKept {
+    names: Vec<String>,
+    until: String,
+}
+
 /// Another service's values a reference may read: which of them are sealed, and which come from
 /// its roll secrets folder (what reading them asks roll secrets for, as that service).
 struct ServiceValues {
@@ -2133,38 +2140,96 @@ impl Apps {
     /// keys roll apps wrote for its links ([`crate::store::LinkKeys`]), never a key someone put
     /// there themselves. Refused, they stay until the purge, said in the environment's log; a
     /// restore brings the links back and roll apps resolves them until its next move writes them
-    /// again.
+    /// again. What a move left in a project it left is tried again too.
     async fn drop_link_keys(self: &Arc<Self>, id: &str, who: integrations::Asker<'_>) {
+        self.retry_left_link_keys(id, who).await;
         let sid = id.to_string();
         let Ok(((svc, _), envs)) = self.db(move |s| Ok((s.service_any(&sid)?, s.environments(&sid)?))).await else { return };
         for env in envs.into_iter().filter(|e| !e.ephemeral) {
             let (sid, e) = (id.to_string(), env.name.clone());
             let Ok(wrote) = self.db(move |s| s.link_keys(&sid, &e)).await else { continue };
-            if wrote.is_empty() {
-                continue;
-            }
-            let Ok(listed) = self.deps.secrets.service_keys(&svc.project, &env.name, id).await else { continue };
-            let mut gone: Vec<String> = Vec::new();
-            for ((k, r), w) in &wrote {
-                gone.extend(w.names.iter().filter(|n| listed.iter().any(|l| l.name == **n && l.link_key_of(*k, r))).cloned());
-            }
-            if gone.is_empty() {
-                continue;
-            }
+            let names: crate::store::LinkNames = wrote.into_iter().map(|(k, w)| (k, w.names)).collect();
             let log = self.logs.sink(format!("env:{id}/{}", env.name), crate::logs::Stream::System);
-            match self.deps.secrets.write_folder(who, &svc.project, &env.name, id, Vec::new(), gone.clone(), true, &format!("{}'s links, deleted with the service", svc.name)).await {
-                // A count, never names: they were listed as roll apps, and the log's readers may
-                // not read the environment in roll secrets.
-                Ok(integrations::FolderWrite::Applied { .. }) => {
-                    for (k, r) in wrote.into_keys() {
-                        let (sid, e) = (id.to_string(), env.name.clone());
-                        let _ = self.db(move |s| s.put_link_keys(&sid, &e, k, &r, &crate::store::LinkKeys::default())).await;
-                    }
-                    log.line(format!("links: {} key(s) deleted from {} with the service", gone.len(), crate::model::service_folder(id)));
+            // A count, never names: they were listed as roll apps, and the log's readers may not
+            // read the environment in roll secrets.
+            match self.delete_link_keys(who, &svc.project, &env.name, id, &names, &format!("{}'s links, deleted with the service", svc.name)).await {
+                Ok(0) => {}
+                Ok(n) => {
+                    self.clear_link_keys(id, &env.name, names.into_keys()).await;
+                    log.line(format!("links: {n} key(s) deleted from {} with the service", crate::model::service_folder(id)));
                 }
-                Ok(integrations::FolderWrite::Requested { id: request }) => log.line(format!("links: {} key(s) stay in {} until roll secrets' change request {request} is applied, or the service is purged", gone.len(), crate::model::service_folder(id))),
-                Err(e) => log.line(format!("links: {} key(s) stay in {} until the service is purged: {e:#}", gone.len(), crate::model::service_folder(id))),
+                Err(kept) => log.line(format!("links: {} key(s) stay in {} until {}, or the service is purged", kept.names.len(), crate::model::service_folder(id), kept.until)),
             }
+        }
+    }
+
+    /// Before a move's write (to another project, or another owner's): its link keys out of its
+    /// folders in the project it leaves, as `who` (whoever moves it), their issued credentials
+    /// ending at once ([`Apps::delete_link_keys`]): nothing reads them once it's gone, and its
+    /// new project's links write their own. Never holds the move: what roll secrets refuses stays,
+    /// recorded by the write (`left_link_keys`) for its next move or delete to try again, and is
+    /// named here by environment, key and why. What an earlier move left is tried again first. A
+    /// write that then fails leaves the service where it was, its links resolved by roll apps
+    /// until its next variables move writes their keys again (as after a restore).
+    async fn leave_link_keys(self: &Arc<Self>, svc: &crate::store::ServiceRow, who: integrations::Asker<'_>) -> Vec<String> {
+        self.retry_left_link_keys(&svc.id, who).await;
+        let sid = svc.id.clone();
+        let Ok(envs) = self.db(move |s| s.environments(&sid)).await else { return Vec::new() };
+        let mut left = Vec::new();
+        for env in envs {
+            let (sid, e) = (svc.id.clone(), env.name.clone());
+            let Ok(wrote) = self.db(move |s| s.link_keys(&sid, &e)).await else { continue };
+            let names: crate::store::LinkNames = wrote.into_iter().map(|(k, w)| (k, w.names)).filter(|(_, n)| !n.is_empty()).collect();
+            if names.is_empty() {
+                continue;
+            }
+            match self.delete_link_keys(who, &svc.project, &env.name, &svc.id, &names, &format!("{}'s links, left behind as it moved out of the project", svc.name)).await {
+                Ok(_) => self.clear_link_keys(&svc.id, &env.name, names.into_keys()).await,
+                Err(kept) => left.push(format!("its {} link keys {} (roll secrets didn't delete them: {})", env.name, kept.names.join(", "), kept.until)),
+            }
+        }
+        left
+    }
+
+    /// What earlier moves left in projects the service left, tried again as `who`: each
+    /// environment's record goes once its keys are gone from there.
+    async fn retry_left_link_keys(self: &Arc<Self>, id: &str, who: integrations::Asker<'_>) {
+        let sid = id.to_string();
+        let Ok(left) = self.db(move |s| s.left_link_keys(&sid)).await else { return };
+        for ((project, env), names) in left {
+            if self.delete_link_keys(who, &project, &env, id, &names, "a moved service's links, left behind as it moved out of the project").await.is_ok() {
+                let (sid, p, e) = (id.to_string(), project.clone(), env.clone());
+                let _ = self.db(move |s| s.drop_left_link_keys(&sid, &p, &e)).await;
+            }
+        }
+    }
+
+    /// Delete the names roll apps recorded writing for each link (`wrote`) from `service`'s folder
+    /// of `env` in `project`, as `who`, their issued credentials ending at once (`retire_now`).
+    /// Only those still there as the folder's own `no-inherit` keys linked to that resource
+    /// ([`integrations::ServiceKey::link_key_of`]), never a key someone put there. How many went
+    /// (0: none is there any more), or the names that stay and until when.
+    async fn delete_link_keys(&self, who: integrations::Asker<'_>, project: &str, env: &str, service: &str, wrote: &crate::store::LinkNames, message: &str) -> std::result::Result<usize, KeysKept> {
+        if wrote.values().all(Vec::is_empty) {
+            return Ok(0);
+        }
+        let listed = self.deps.secrets.service_keys(project, env, service).await.map_err(|e| KeysKept { names: wrote.values().flatten().cloned().collect(), until: format!("roll secrets answers: {e:#}") })?;
+        let gone: Vec<String> = wrote.iter().flat_map(|((k, r), names)| names.iter().filter(|n| listed.iter().any(|l| l.name == **n && l.link_key_of(*k, r))).cloned().collect::<Vec<_>>()).collect();
+        if gone.is_empty() {
+            return Ok(0);
+        }
+        match self.deps.secrets.write_folder(who, project, env, service, Vec::new(), gone.clone(), true, message).await {
+            Ok(integrations::FolderWrite::Applied { .. }) => Ok(gone.len()),
+            Ok(integrations::FolderWrite::Requested { id }) => Err(KeysKept { names: gone, until: format!("roll secrets' change request {id} is applied") }),
+            Err(e) => Err(KeysKept { names: gone, until: format!("{e:#}") }),
+        }
+    }
+
+    /// Roll apps' record of `links`' keys in `env` emptied: they're gone from the folder.
+    async fn clear_link_keys(self: &Arc<Self>, id: &str, env: &str, links: impl IntoIterator<Item = (LinkKind, String)>) {
+        for (k, r) in links {
+            let (sid, e) = (id.to_string(), env.to_string());
+            let _ = self.db(move |s| s.put_link_keys(&sid, &e, k, &r, &crate::store::LinkKeys::default())).await;
         }
     }
 
