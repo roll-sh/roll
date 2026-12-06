@@ -1,13 +1,13 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { expect, it, vi } from "vitest";
 import { codeApi } from "@/lib/code-api";
-import { previewsApi, sessionRecording, type Preview, type SessionRecording } from "@/lib/previews-api";
-import { Sessions } from "./preview-sessions";
+import { previewsApi, sessionRecording, type Preview, type ProjectSession, type SessionRecording } from "@/lib/previews-api";
+import { ProjectSessions, Sessions } from "./preview-sessions";
 
 vi.mock("@/lib/previews-api", async (orig) => {
   const real = await orig<typeof import("@/lib/previews-api")>();
-  return { ...real, sessionRecording: vi.fn(), previewsApi: { ...real.previewsApi, sessions: vi.fn(), attachSession: vi.fn() } };
+  return { ...real, sessionRecording: vi.fn(), previewsApi: { ...real.previewsApi, sessions: vi.fn(), projectSessions: vi.fn(), attachSession: vi.fn() } };
 });
 
 vi.mock("@/lib/code-api", async (orig) => {
@@ -70,6 +70,8 @@ it("lists the kept sessions, plays one, and notes the moment shown with its repl
   expect(sessionRecording).toHaveBeenCalledWith("pv_1", SESSION);
   const frame = (await screen.findByTitle("The page as its reviewer had it")) as HTMLIFrameElement;
   await waitFor(() => expect(frame.contentDocument?.body.textContent).toBe("Payment failed"));
+  // One kept before sessions had a timeline plays as it did, with none beside it.
+  expect(screen.queryByRole("region", { name: "Errors and requests" })).toBeNull();
 
   await userEvent.click(screen.getByRole("button", { name: "Note this moment" }));
   await userEvent.type(screen.getByRole("textbox", { name: "Feedback" }), "The pay button fails");
@@ -80,4 +82,56 @@ it("lists the kept sessions, plays one, and notes the moment shown with its repl
   expect(body).toContain("The pay button fails");
   // The moment shown: the session opens on its own (6 s on its clock).
   expect(previewsApi.attachSession).toHaveBeenCalledWith("pv_1", "rev_9", SESSION, 6000);
+});
+
+/** The project's sessions in one list: filtered as the person picks, each opening the player with
+ * its errors and requests beside it; pressing one shows the page at that moment. */
+it("filters the project's sessions, and a timeline line seeks the replay to its moment", async () => {
+  const row: ProjectSession = {
+    id: SESSION,
+    by: "ada",
+    service: "web",
+    path: "/checkout",
+    why: ["error"],
+    ms: 5000,
+    size: 900,
+    at: Date.now() - 60_000,
+    preview: "pv_1",
+    title: "Faster checkout",
+    change: "chg_1",
+    branch: null,
+    number: 7,
+    github_pr: 7,
+    error: "TypeError: price is undefined",
+    errors: 1,
+    requests: 1,
+  };
+  vi.mocked(previewsApi.projectSessions).mockResolvedValue({ sessions: [row], next: null, people: ["ada", "bob"], on: true, days: 3 });
+  vi.mocked(sessionRecording).mockResolvedValue({
+    ...kept,
+    recording: {
+      ...kept.recording,
+      events: [
+        ...kept.recording.events.slice(0, 1),
+        { k: "req", t: 1500, method: "POST", path: "/api/pay", status: 502, ms: 1200 },
+        ...kept.recording.events.slice(1),
+        { k: "error", t: 2100, m: "TypeError: price is undefined" },
+      ],
+    },
+  });
+  render(<ProjectSessions projectId="prj_1" previews={[preview]} onOpen={() => {}} />);
+  await userEvent.selectOptions(await screen.findByRole("combobox", { name: "Why it was kept" }), "error");
+  await waitFor(() => expect(previewsApi.projectSessions).toHaveBeenLastCalledWith("prj_1", expect.objectContaining({ why: "error", limit: 50 })));
+  await userEvent.selectOptions(screen.getByRole("combobox", { name: "Person" }), "ada");
+  await waitFor(() => expect(previewsApi.projectSessions).toHaveBeenLastCalledWith("prj_1", expect.objectContaining({ why: "error", by: "ada" })));
+
+  await userEvent.click(screen.getByRole("button", { name: /ada on \/checkout, error: TypeError: price is undefined/ }));
+  const frame = (await screen.findByTitle("The page as its reviewer had it")) as HTMLIFrameElement;
+  await waitFor(() => expect(frame.contentDocument?.body.textContent).toBe("Payment failed"));
+  const lines = within(screen.getByRole("region", { name: "Errors and requests" }));
+  await userEvent.click(lines.getByRole("button", { name: /Request: POST \/api\/pay 502 · 1\.2 s/ }));
+  expect(frame.contentDocument?.body.textContent).toBe("Pay now");
+  expect(screen.getByRole("slider", { name: "Where in the replay" })).toHaveAttribute("aria-valuetext", "0:01 of 0:05");
+  await userEvent.click(lines.getByRole("button", { name: /Error: TypeError: price is undefined/ }));
+  expect(frame.contentDocument?.body.textContent).toBe("Payment failed");
 });
