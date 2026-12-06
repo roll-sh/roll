@@ -1062,7 +1062,12 @@ impl roll_secrets::Deliver for Sent {
     fn check(&self, url: &str) -> roll_secrets::Result<()> {
         if url.starts_with("https://") { Ok(()) } else { Err(roll_secrets::Error::BadRequest("url is a public https:// URL".into())) }
     }
-    fn post(&self, _: &str, _: &str, _: &Secret, body: &Value) -> roll_secrets::Result<()> {
+    fn post(&self, url: &str, _: &str, _: &Secret, body: &Value) -> roll_secrets::Result<()> {
+        // A 429 with `Retry-After: 600`, as rolld reads one.
+        if url.starts_with("https://busy.example/") {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+            return Err(roll_secrets::Error::Throttled("busy.example answered 429 Too Many Requests".into(), roll_secrets::sinks::retry_after("600", now).unwrap()));
+        }
         self.0.lock().unwrap().push(body.clone());
         Ok(())
     }
@@ -3984,6 +3989,24 @@ async fn the_audit_log_exports_and_streams_to_a_sink_without_values() {
     let last: Vec<String> = batches(&id).last().unwrap()["events"].as_array().unwrap().iter().map(|e| e["action"].as_str().unwrap().to_string()).collect();
     assert_eq!(last[last.len() - 2..], ["secrets.write", "sink.delete"], "{last:?}");
     assert!(!api.ok(Method::GET, "/audit/sinks", None).await.to_string().contains(&id), "gone once it took them");
+    // An endpoint that answers 429 with `Retry-After` isn't tried again before then, past the
+    // first backoff's minute; a peer never asks for longer than the longest backoff, nor anything
+    // but seconds or a date.
+    let busy = api.ok(Method::POST, "/audit/sinks", Some(json!({ "url": "https://busy.example/roll" }))).await;
+    api.set("production", "BUSY", "x-busy").await;
+    api.db.write(|c| c.execute("UPDATE audit SET at = at - 60000", ())).unwrap();
+    let before = api.db.now_ms().unwrap();
+    sweep().await;
+    let listed = api.ok(Method::GET, "/audit/sinks", None).await;
+    let b = listed.as_array().unwrap().iter().find(|x| x["id"] == busy["id"]).unwrap();
+    let wait = b["retry_at"].as_i64().unwrap() - before;
+    assert!(b["status"] == "error" && (600_000..660_000).contains(&wait), "{b}");
+    let now = api.db.now_ms().unwrap();
+    let date = |ms: i64| httpdate::fmt_http_date(std::time::UNIX_EPOCH + std::time::Duration::from_millis(ms as u64));
+    use roll_secrets::sinks::retry_after;
+    assert!(retry_after(&date(now + 90_000), now).is_some_and(|w| (89_000..=90_000).contains(&w)));
+    assert_eq!((retry_after(&date(now - 90_000), now), retry_after(&date(now + 86_400_000), now)), (Some(0), Some(3_600_000)));
+    assert_eq!((retry_after("99999999999999999999999", now), retry_after("soon", now), retry_after("-5", now)), (Some(3_600_000), None, None));
 
     let (_, csv) = api.call(Method::GET, "/audit?format=csv", None).await;
     let csv = csv.as_str().unwrap();
@@ -4358,6 +4381,11 @@ async fn health_lists_every_finding_in_every_environment_worst_first() {
     // Across projects: this one, with its findings.
     let all = api.ok(Method::GET, "/v1/secrets/findings", None).await;
     assert_eq!((all.as_array().map(Vec::len), all[0]["project"].as_str(), all[0]["findings"].as_array().map(Vec::len)), (Some(1), Some(api.project.as_str()), Some(6)));
+    // Each project's Health is worked out once and kept until it changes, never as one caller's
+    // answer: the staging token's comes from what the operator's just did, and holds only staging.
+    let (_, theirs) = api.req(Method::GET, "/v1/secrets/findings", None, Some(t.as_str())).await;
+    let theirs = theirs[0]["findings"].as_array().unwrap();
+    assert!(!theirs.is_empty() && theirs.iter().all(|f| f["environment"] == "staging"), "{theirs:?}");
     // A server's credential under a name a framework sends to every browser: the write warns and
     // health flags it; a publishable key under the same prefix is left alone.
     let w = api.ok(Method::PUT, "/environments/development/secrets/NEXT_PUBLIC_STRIPE_KEY", Some(json!({ "value": "sk_live_51Hx9Q2aBcD7eFgH8iJkLmN" }))).await;
@@ -11742,6 +11770,16 @@ async fn every_due_subscription_is_served_within_two_passes() {
     let p = team.clone();
     let starved: i64 = api.db.read(move |c| c.query_row("SELECT COUNT(*) FROM notifications WHERE project_id = ? AND delivered = 0", [&p], |r| r.get(0))).unwrap();
     assert_eq!(starved, 0, "every subscription told within two passes ({} mails)", fake.mails.lock().unwrap().len());
+    // A read moves the audit head but carries no event: no subscription is taken for it.
+    let taken = |p: String| api.db.read(move |c| c.query_row("SELECT MAX(due_at) FROM notifications WHERE project_id = ?", [&p], |r| r.get::<_, i64>(0))).unwrap();
+    for _ in 0..2 {
+        api.secrets.sweep_notifications().unwrap();
+    }
+    let was = taken(team.clone());
+    let (s, _) = api.as_ada(Method::GET, &at("/environments/production/values?path=/"), None).await;
+    assert!(s.is_success());
+    api.secrets.sweep_notifications().unwrap();
+    assert_eq!(taken(team.clone()), was, "a read makes no subscription due");
 }
 
 /// docs/members-v1-1.md, "What an elevation gives" (D16), as roll secrets reads it: an elevation

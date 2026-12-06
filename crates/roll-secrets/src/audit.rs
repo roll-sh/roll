@@ -180,7 +180,7 @@ fn append(c: &Conn<'_>, mac: &Keyring, project: &str, entries: &[New], start: Op
         None => {
             // The project's first chained row: older rows stay unchained.
             let tag = mac.audit_mac(&head_msg(project, 0, "", 1));
-            c.execute("INSERT OR IGNORE INTO audit_heads (project_id, seq, hash, at, digest_seq, digest_at, start_seq, mac) VALUES (?, 0, '', ?, 0, 0, 1, ?)", params![project, at, tag])?;
+            c.execute("INSERT OR IGNORE INTO audit_heads (project_id, seq, hash, at, digest_seq, digest_at, start_seq, mac, event_seq) VALUES (?, 0, '', ?, 0, 0, 1, ?, 0)", params![project, at, tag])?;
             take(c)?.ok_or_else(|| Error::Internal("the audit chain's head vanished".into()))?
         }
     };
@@ -209,6 +209,9 @@ fn append(c: &Conn<'_>, mac: &Keyring, project: &str, entries: &[New], start: Op
         v.as_deref().map_or(Null, Text)
     }
     let tag = intact.then(|| mac.audit_mac(&head_msg(project, last, &hash, start)));
+    // The newest row that carries an event (`event_seq`): what a subscription waits on
+    // (notifications.rs), so reads alone don't make every one due.
+    let event_seq = linked.iter().rev().find(|l| l.4.is_some()).and_then(|l| l.0.seq);
     let rows = linked
         .iter()
         .map(|(e, hash, keys, approval, kind, data, personal_of)| {
@@ -218,7 +221,7 @@ fn append(c: &Conn<'_>, mac: &Keyring, project: &str, entries: &[New], start: Op
         .collect();
     c.execute_pipeline(&[
         ("INSERT INTO audit (project_id, seq, hash, at, actor, action, env, path, keys, summary, ip, approval, digest, event, event_data, personal_of, as_operator) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", rows),
-        ("UPDATE audit_heads SET hash = ?, start_seq = ?, mac = ? WHERE project_id = ?", vec![vec![Text(&hash), Int(start), opt(&tag), Text(project)]]),
+        ("UPDATE audit_heads SET hash = ?, start_seq = ?, mac = ?, event_seq = COALESCE(?, event_seq) WHERE project_id = ?", vec![vec![Text(&hash), Int(start), opt(&tag), event_seq.map_or(Null, Int), Text(project)]]),
     ])?;
     Ok(last)
 }
