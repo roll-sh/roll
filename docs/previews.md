@@ -5311,15 +5311,42 @@ same-origin frames (a nested document, rebuilt in a frame where nothing runs) an
 small picture when one changes, within a recording's budget) (#1929), and replays on roll apps'
 `pv-…` previews: apps' proxy puts the recorder in a team visitor's toolbar and hands the upload to
 previews through its feedback port, which also closed a way onto that toolbar by a cookie's name
-alone (#1939, written by previews, reviewed and landed by roll apps).
+alone (#1939, written by previews, reviewed and landed by roll apps). Then sessions kept without
+a note: a team visitor's last minute around an error, a failed request or a rage click (and a small
+sample), off by default, capped per preview and project and gone after a few days (#1963); and
+recorded flows as regression tests: a session's or note's steps, derived by roll, replayed in the
+screenshot run against each head and reviewed as `states` are (#2005).
 
-1. **Sessions kept without a note**, in progress: a recording is kept only when a note is left on it, and the
-   rest age out. LogRocket and PostHog keep sessions with an error, and let a team browse who
-   used the preview.
-2. **Recorded sessions as regression tests**: Meticulous replays real recorded flows against each
-   head and diffs what they show; roll has only the team's hand-written `states`.
-3. **Fonts that weren't inlined and pictures over 256 KiB in replays** still show as the page's
+Ranked again on 2026-12-06, after a twenty-sixth review of #1929, #1939, #1963 and #2005, and the
+product against the same competitors. It found no way past a landing rule and nothing kept from
+anyone but the team. It found flow checkpoints compared with a baseline from another version of
+the flow (or none, for a change that branched before it), canvases recorded unless masked (now
+kept in sessions too), a flow edit waking every branch preview and a failed run retried at every
+kick, a checkpoint taken after a click left the preview's origin, a password field the recorder
+couldn't name not ending a flow, a session upload racing sessions turned off, flows' given values
+readable at `read`, and a project's flows running on every repo's previews. roll apps takes one
+finding of its own: link visitors on apps' hosts share one upload allowance.
+
+1. **The twenty-sixth review's fixes**, in progress: a flow's checkpoint compared only with a
+   baseline of the same flow version (no baseline holds nothing), canvases kept only where the
+   project turns them on, flows run only on main's baseline and backed off after a failure, a
+   checkpoint's origin checked, an unnamed password field ending a flow, the session switch
+   checked in the keep's write, given values shown only to flows' editors, and a flow bound to its
+   recording's repo.
+2. **Flows on their own data**: each checkpoint replays from a page load against the preview's live
+   data, so a "Place order" runs again each time and diffs drift. Meticulous replays recorded
+   responses, Chromatic and Percy use fixtures; a restore point per flow run would hold the data.
+3. **A project's sessions in one list**, filtered by person, page, error kind and date, and
+   searchable (PostHog, LogRocket): today they're read per preview.
+4. **A kept session's console and requests** beside its replay (LogRocket, PostHog), as notes carry
+   theirs (`note_requests`).
+5. **A failed flow step as its own red result**, and flows that assert ("text visible", "element
+   present"): Meticulous flags a replay that diverges, Chromatic's interaction tests fail on their
+   own.
+6. **Fonts that weren't inlined and pictures over 256 KiB in replays** still show as the page's
    fallback and grey boxes.
+7. **Sessions on roll apps' `pv-…` previews**: apps' hosts keep note recordings, not sessions
+   without a note.
 
 Blocked on other threads or unowned:
 
