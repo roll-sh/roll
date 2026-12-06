@@ -9,7 +9,8 @@
  * animates, so reduced motion needs nothing more.
  *
  * Health alert rules (lib/search-alerts.ts) show their state beside the chart they watch, and
- * all of them, the month's cost too, in a panel under the charts with a test send.
+ * all of them, the month's cost too, in a panel under the charts with a test send. Under them, the
+ * export (otlp-export.tsx): the Prometheus scrape target and the push over OTLP.
  */
 
 import { BellRing, ChevronRight, Send, Terminal } from "lucide-react";
@@ -34,6 +35,7 @@ import {
 } from "@/lib/search-performance";
 import { chartOf, formatAlertValue, ruleText, type AlertChart, type AlertRule } from "@/lib/search-alerts";
 import { usePageVisible } from "../apps/live";
+import { OtlpExport } from "./otlp-export";
 import { Segmented } from "../redis/shared";
 import { btn, Connecting, CopyButton, panel, useCopy } from "../ui";
 
@@ -241,6 +243,8 @@ export function PerformanceTab({ cluster, onOpenConsole }: { cluster: SearchClus
       )}
 
       {rules && <HealthAlerts clusterId={cluster.id} rules={rules} />}
+
+      <OtlpExport cluster={cluster} />
 
       <SlowLog log={slow} error={slowErr} onOpenConsole={onOpenConsole} />
     </div>

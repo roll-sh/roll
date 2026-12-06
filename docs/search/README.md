@@ -2015,8 +2015,7 @@ on the watchdog's machine, are folded in):
   `roll-otlp` (their header rules and answer reading are still their own: a per-node log tap
   with its own API, too invasive for that PR); billing an export's CPU and egress (nothing
   meters egress yet, and whether background CPU is billed is the user's call, as merges' is);
-  the export in the dashboard's cluster page and `roll search export`; an export to a second
-  collector, or metrics and logs to different URLs, which Datadog's agentless intakes need);
+  an export to a second collector, or metrics and logs to different URLs, which Datadog's agentless intakes need);
   the cluster page's sixteen tabs (15: in review, #1949, grouped as
   Overview, Data, Search, Logs and Operate, the cluster's use ordering them: a `logs-*` data
   stream, a search application or a crawler connector);

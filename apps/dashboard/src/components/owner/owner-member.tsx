@@ -13,6 +13,7 @@ import { codeApi, type CodeInfo, type Owner, type Repo } from "@/lib/code-api";
 import { managesOrg, orgsApi, type Org, type OrgMember } from "@/lib/orgs-api";
 import { orgPeople } from "@/lib/orgs-seam";
 import { useWorkspace } from "@/lib/workspace-store";
+import { ConfirmHost } from "../confirm-dialog";
 import { Connecting, ErrorNote, input, primary } from "../ui";
 import { LeaveButton, ORG_SECTIONS, OrgSettings } from "./org-settings";
 import { Empty } from "./owner-repos";
@@ -77,6 +78,7 @@ export function OwnerPeople({ org }: { org: Org }) {
   if (people === null) return <Empty>Couldn&apos;t load {org.name}&apos;s people. Reload to try again.</Empty>;
   return (
     <div className="space-y-3">
+      <ConfirmHost />
       <p className="text-[13px] text-muted">
         {people.length} {people.length === 1 ? "person" : "people"} in {org.display_name || org.name}.
         {managesOrg(org.role) && (
@@ -100,7 +102,7 @@ export function OwnerPeople({ org }: { org: Org }) {
               <span className="font-mono text-[12px] text-subtle">@{p.handle}</span>
             </span>
             <span className="rounded-full border border-line px-2 py-0.5 text-[11px] text-muted">{p.role}</span>
-            {p.user === me && <LeaveButton org={org} />}
+            {p.user === me && <LeaveButton org={org} onlyOwner={p.role === "owner" && people.filter((x) => x.role === "owner").length === 1} />}
           </li>
         ))}
       </ul>
@@ -118,6 +120,8 @@ export function OwnerSettings({ owner, repos, info, org }: { owner: Owner; repos
   const item = "flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-muted transition-colors duration-150 hover:bg-panel hover:text-fg";
   return (
     <div className="grid gap-10 lg:grid-cols-[13rem_minmax(0,1fr)]">
+      {/* The public frame has no AppShell to draw roll's own "are you sure" (leave, remove). */}
+      <ConfirmHost />
       <nav className="hidden text-[13px] lg:block" aria-label="Settings">
         <ul className="sticky top-24 space-y-0.5">
           {[
