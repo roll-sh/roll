@@ -72,6 +72,8 @@ impl Service {
             let _ = tokio::fs::remove_dir_all(&dir).await;
             this.runner.remove_leftovers().await;
             if !clustered {
+                // Runs the old process had going ended with it: their records say so.
+                this.code.ci_runs_lost(None).await;
                 this.recover();
             }
             loop {
@@ -103,6 +105,9 @@ impl Service {
     /// A repo this node just took over: checks that were queued or running on the node that had
     /// it run again here, and so do the default branch's if its head wasn't checked green.
     pub fn resume_repo(self: &Arc<Self>, repo_id: &str) {
+        // Runs the node that had it left going are lost, unless that node still finishes them.
+        let (code, repo) = (self.code.clone(), repo_id.to_string());
+        tokio::spawn(async move { code.ci_runs_lost(Some(&repo)).await });
         let open = match self.code.db.changes(repo_id, Some(ChangeState::Open), 10_000) {
             Ok(open) => open,
             Err(e) => return warn!(repo = %repo_id, error = %e, "listing open changes to resume their checks"),

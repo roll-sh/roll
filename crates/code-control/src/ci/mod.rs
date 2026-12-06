@@ -20,6 +20,7 @@
 //! - The runner is asked only when something runs: a head whose checks are all settled (a landed
 //!   batch's tree, a docs-only change) costs a few metadata reads, and no plan, sync or sandbox.
 
+pub mod api;
 mod assist;
 pub mod history;
 pub mod logs;
@@ -403,6 +404,7 @@ impl Drop for Unfinished {
             if let Err(e) = code.db.finish_ci_run(&repo, number, &check, &fin, &runs::UsageAdd { owner_id: &owner, repo_name: &name }) {
                 warn!(repo = %repo, run = number, error = %e, "finishing a stopped CI run's record");
             }
+            log.ended();
             code.ci_live.remove(&repo, number);
         });
     }
@@ -782,6 +784,7 @@ impl Code {
             if let Err(e) = self.db.finish_ci_run(repo, g.number, &k.name, &fin, &usage) {
                 warn!(repo = %repo, run = g.number, error = %e, "finishing a CI run's record");
             }
+            log.ended();
             self.ci_live.remove(repo, g.number);
         }
         (done, ms)

@@ -32,6 +32,9 @@ const FLUSH_EVERY: Duration = Duration::from_secs(1);
 const MASK: &[u8] = b"***";
 /// Values shorter than this aren't masked: they would mask ordinary words.
 const MIN_SECRET: usize = 6;
+/// What `encodeURIComponent` (and most URL encoders of a value) escape.
+const COMPONENT: &percent_encoding::AsciiSet =
+    &percent_encoding::NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'.').remove(b'!').remove(b'~').remove(b'*').remove(b'\'').remove(b'(').remove(b')');
 
 pub fn log_prefix(repo_id: &str, number: i64) -> String {
     format!("code/{repo_id}/ci/runs/{number}/")
@@ -92,7 +95,7 @@ impl Masker {
                 patterns.push(line.as_bytes().to_vec());
             }
             if v.trim().len() >= MIN_SECRET {
-                let pct = percent_encoding::utf8_percent_encode(v, percent_encoding::NON_ALPHANUMERIC).to_string();
+                let pct = percent_encoding::utf8_percent_encode(v, COMPONENT).to_string();
                 if pct != *v {
                     patterns.push(pct.into_bytes());
                 }
@@ -338,16 +341,21 @@ impl RunLog {
             }
         }
         let bytes = if f.dirty { f.out } else { f.out + f.chunk.len() as u64 };
-        inner.progress.send_replace(LogProgress { bytes, done: last, cut });
+        inner.progress.send_replace(LogProgress { bytes, done: false, cut });
     }
 
-    /// The run ended: write out the rest and stop the writer. Returns where the log ended.
+    /// The run ended: write out the rest and stop the writer. Returns where the log ended;
+    /// followers hear it ended from [`RunLog::ended`], once the run's record says how.
     pub async fn finish(&self) -> LogProgress {
-        if self.0.closed.swap(true, Ordering::AcqRel) {
-            return self.progress();
+        if !self.0.closed.swap(true, Ordering::AcqRel) {
+            self.flush(true).await;
         }
-        self.flush(true).await;
         self.progress()
+    }
+
+    /// The run's record is written: followers read the rest and stop.
+    pub fn ended(&self) {
+        self.0.progress.send_modify(|p| p.done = true);
     }
 }
 
@@ -442,9 +450,9 @@ mod tests {
     #[test]
     fn a_value_split_across_pieces_and_its_encodings_are_masked() {
         use base64::Engine;
-        let secret = "hunter2-very-secret".to_string();
+        let secret = "hunter2/very-secret".to_string();
         let b64 = base64::engine::general_purpose::STANDARD.encode(format!("user:{secret}"));
-        let text = format!("one {secret} two {} three {b64} four", secret.replace('-', "%2D"));
+        let text = format!("one {secret} two {} three {b64} four", secret.replace('/', "%2F"));
         let mut m = Masker::new(std::slice::from_ref(&secret));
         let mut out = Vec::new();
         // Every split point, byte by byte.

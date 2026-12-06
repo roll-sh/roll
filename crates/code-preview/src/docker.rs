@@ -378,11 +378,19 @@ pub struct Tail {
     cap: usize,
     dropped: bool,
     first: Option<std::time::Instant>,
+    /// The whole output goes here too (a check's run log), as it comes.
+    log: Option<code_control::ci::RunLog>,
 }
 
 impl Tail {
     pub fn new(cap: usize) -> Tail {
-        Tail { buf: VecDeque::with_capacity(cap.min(64 << 10)), cap, dropped: false, first: None }
+        Tail { buf: VecDeque::with_capacity(cap.min(64 << 10)), cap, dropped: false, first: None, log: None }
+    }
+
+    /// Everything pushed is written to `log` as well.
+    pub fn logging(mut self, log: code_control::ci::RunLog) -> Tail {
+        self.log = Some(log);
+        self
     }
 
     /// When the first output came, if any did.
@@ -393,6 +401,9 @@ impl Tail {
     pub fn push(&mut self, data: &[u8]) {
         if self.first.is_none() && !data.is_empty() {
             self.first = Some(std::time::Instant::now());
+        }
+        if let Some(log) = &self.log {
+            log.write(data);
         }
         let data = if data.len() > self.cap {
             self.dropped = true;

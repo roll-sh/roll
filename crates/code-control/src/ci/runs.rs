@@ -236,15 +236,16 @@ impl Live {
         self.runs.lock().get(&(repo.to_string(), number)).map(|r| r.log.clone())
     }
 
-    /// Ask a run going here to stop: `Ok(false)` when it isn't going here.
-    pub(crate) fn stop(&self, repo: &str, number: i64, by: &str) -> std::result::Result<bool, &'static str> {
+    /// Ask a run going here to stop: what closes once its record is written (it leaves the live
+    /// runs), or `None` when it isn't going here.
+    pub(crate) fn stop(&self, repo: &str, number: i64, by: &str) -> std::result::Result<Option<watch::Receiver<Option<String>>>, &'static str> {
         let runs = self.runs.lock();
-        let Some(r) = runs.get(&(repo.to_string(), number)) else { return Ok(false) };
+        let Some(r) = runs.get(&(repo.to_string(), number)) else { return Ok(None) };
         if !r.stoppable {
             return Err("only a change's runs can be cancelled: the merge queue's stop when it's paused or the change is dequeued, and the default branch's run to their end");
         }
         r.stop.send_replace(Some(by.to_string()));
-        Ok(true)
+        Ok(Some(r.stop.subscribe()))
     }
 }
 

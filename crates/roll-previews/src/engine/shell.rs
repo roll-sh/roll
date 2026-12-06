@@ -383,7 +383,7 @@ impl Engine {
             Err(e) => return Err(Error::Conflict(self.mask_text(id, &format!("{e:#}")).await?)),
         };
         let values = self.masks(id).await?;
-        let mask = |s: &str| code_preview::runner::mask(s, &values);
+        let mask = |s: &str| code_control::ci::mask(s, &values);
         let run = format!("try_{}", crate::new_id().trim_start_matches("pv_"));
         if let Some(png) = t.png {
             let now = self.store.now_ms()?;

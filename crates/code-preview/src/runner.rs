@@ -10,9 +10,11 @@ use crate::docker::{self, Tail};
 use crate::isolation::{Couldnt, Isolation, Job, Kind};
 use crate::pool::{self, Cold, End, Key, Pool, Size, Warmth};
 use async_trait::async_trait;
+use code_control::agents::sandbox::ResourceRates;
+use code_control::ci::{RunLog, mask};
 use code_control::db::now;
 use code_control::model::{Change, Check, CheckStatus, RepoRow};
-use code_control::{About, Cause, Ran, Refused, RunOutcome, Runner, SecretEnv, Timings, Tree};
+use code_control::{About, Billing, Cause, JobEnd, Ran, Refused, RunOutcome, Runner, SecretEnv, Timings, Tree, Warmth as RanWarmth};
 use parking_lot::Mutex;
 use std::future::Future;
 use std::path::Path;
@@ -32,22 +34,70 @@ pub struct CheckRunner {
     /// Runs at once from this node without a pool.
     slots: Semaphore,
     secrets: Option<Arc<dyn SecretEnv>>,
+    /// What runs cost where they run (docs/code/ci-runs.md, "Metering"); none: nothing.
+    rates: Option<RunnerRates>,
+}
+
+/// What a node's check runs cost their provider: an hour of a vCPU and of a GB of memory
+/// (nano-dollars), and how the provider counts time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RunnerRates {
+    pub rates: ResourceRates,
+    /// Fargate: each run is billed at the task size it rounds up to, by the second, a minute at
+    /// least. Otherwise (the operator's own node) at the size it asks for, by the millisecond.
+    pub fargate: bool,
+}
+
+impl RunnerRates {
+    /// The node's rates: `ROLL_CODE_RUNNER_RATES` (`vcpu=USD,memory_gb=USD`, dollars an hour) when
+    /// set; on Fargate, AWS's published ones for the region (`AWS_REGION`) when roll has them;
+    /// otherwise none (an operator's own node costs what they say, and nothing until they do).
+    pub fn from_lookup(isolation: &str, get: impl Fn(&str) -> Option<String>) -> anyhow::Result<Option<RunnerRates>> {
+        let fargate = isolation == "fargate";
+        if let Some(r) = get("ROLL_CODE_RUNNER_RATES").filter(|v| !v.trim().is_empty()) {
+            let rates = ResourceRates::parse(&r).map_err(|e| anyhow::anyhow!("ROLL_CODE_RUNNER_RATES: {e}"))?;
+            return Ok(Some(RunnerRates { rates, fargate }));
+        }
+        if !fargate {
+            return Ok(None);
+        }
+        let region = get("AWS_REGION").or_else(|| get("AWS_DEFAULT_REGION"));
+        Ok(region.as_deref().and_then(crate::sandbox::fargate_rates).map(|rates| RunnerRates { rates, fargate }))
+    }
+
+    pub fn billing(&self, cpus: f64, memory_mb: u32) -> Billing {
+        let round = |n: i128, d: i128| ((n + d / 2) / d) as i64;
+        let (vcpu, gb) = (self.rates.vcpu as i128, self.rates.memory_gb as i128);
+        if self.fargate {
+            let (cpu, mem) = crate::fargate::fargate_size(cpus, memory_mb);
+            Billing { hourly_cost: round(vcpu * cpu as i128, 1024) + round(gb * mem as i128, 1024), step: Duration::from_secs(1), minimum: Duration::from_secs(60) }
+        } else {
+            let millis = (cpus.max(0.0) * 1000.0).round() as i128;
+            Billing { hourly_cost: round(vcpu * millis, 1000) + round(gb * memory_mb as i128, 1024), step: Duration::from_millis(1), minimum: Duration::ZERO }
+        }
+    }
 }
 
 impl CheckRunner {
     /// Every run a container (or task) of its own on `isolation`, `concurrency` at once.
     pub fn new(isolation: Arc<dyn Isolation>, concurrency: usize) -> CheckRunner {
-        CheckRunner { isolation, pool: None, slots: Semaphore::new(concurrency.max(1)), secrets: None }
+        CheckRunner { isolation, pool: None, slots: Semaphore::new(concurrency.max(1)), secrets: None, rates: None }
     }
 
     /// Every run on `pool` (`isolation` only clears what an older process left).
     pub fn pooled(isolation: Arc<dyn Isolation>, pool: Arc<Pool>) -> CheckRunner {
-        CheckRunner { isolation, pool: Some(pool), slots: Semaphore::new(1), secrets: None }
+        CheckRunner { isolation, pool: Some(pool), slots: Semaphore::new(1), secrets: None, rates: None }
     }
 
     /// roll secrets, for checks that name an environment (`secrets = "development"`).
     pub fn with_secrets(mut self, s: Arc<dyn SecretEnv>) -> CheckRunner {
         self.secrets = Some(s);
+        self
+    }
+
+    /// What runs cost their provider here.
+    pub fn with_rates(mut self, rates: RunnerRates) -> CheckRunner {
+        self.rates = Some(rates);
         self
     }
 
@@ -89,13 +139,14 @@ fn couldnt_run(name: &str, cause: Cause, about: Option<About>, why: String, star
     Ran::couldnt_run(finished(name, CheckStatus::Failure, line, started), cause, about)
 }
 
-/// How a pooled run got its workspace, for its summary: `warm, 3 paths written`.
-fn how(w: Warmth) -> String {
+/// How a pooled run got its workspace: warm or not, and what its summary says (`warm, 3 paths
+/// written`).
+fn how(w: Warmth) -> (bool, String) {
     match w {
-        Warmth::Warm { files: 0 } => "warm, nothing to write".into(),
-        Warmth::Warm { files: 1 } => "warm, 1 path written".into(),
-        Warmth::Warm { files } => format!("warm, {files} paths written"),
-        Warmth::Cold(why) => format!(
+        Warmth::Warm { files: 0 } => (true, "warm, nothing to write".into()),
+        Warmth::Warm { files: 1 } => (true, "warm, 1 path written".into()),
+        Warmth::Warm { files } => (true, format!("warm, {files} paths written")),
+        Warmth::Cold(why) => (false, format!(
             "cold: {}",
             match why {
                 Cold::Untrusted => "code from outside the repo",
@@ -105,7 +156,7 @@ fn how(w: Warmth) -> String {
                 Cold::Ignores => "it changes a .gitignore",
                 Cold::Deep => "the blessed state is being flattened",
             }
-        ),
+        )),
     }
 }
 
@@ -136,7 +187,7 @@ impl Runner for CheckRunner {
         }
     }
 
-    async fn run(&self, repo: &RepoRow, change: Option<&Change>, tree: &Tree<'_>, check: &Check) -> anyhow::Result<Ran> {
+    async fn run(&self, repo: &RepoRow, change: Option<&Change>, tree: &Tree<'_>, check: &Check, log: &RunLog) -> anyhow::Result<Ran> {
         let spec = match RollToml::load_at(tree).await {
             Ok(Ok(Some(t))) => t.checks.get(&check.name).cloned(),
             Ok(Ok(None)) => None,
@@ -155,7 +206,7 @@ impl Runner for CheckRunner {
                 Ok(r) => Room::Pool(r),
                 Err(c) => {
                     let mut r = couldnt_run(&check.name, c.cause, c.about, c.why, now());
-                    r.timings = Some(Timings { queued: begun.elapsed(), sync: Duration::ZERO, run: Duration::ZERO, first_output: None, cpus: spec.cpus, memory_mb: spec.memory_mb });
+                    r.timings = Some(Timings { queued: begun.elapsed(), sync: Duration::ZERO, run: Duration::ZERO, first_output: None, cpus: spec.cpus, memory_mb: spec.memory_mb, billing: None });
                     return Ok(r);
                 }
             },
@@ -201,8 +252,11 @@ impl Runner for CheckRunner {
             env.push(("ROLL_CHANGE".into(), c.id.clone()));
             env.push(("ROLL_CHANGESET".into(), c.head.clone()));
         }
+        // The whole output goes to the run's log, masked there as the summary is here.
+        log.mask(&masks);
+        let billing = self.rates.map(|r| r.billing(spec.cpus, spec.memory_mb));
         let started = now();
-        let tail = Arc::new(Mutex::new(Tail::new(SUMMARY_BYTES)));
+        let tail = Arc::new(Mutex::new(Tail::new(SUMMARY_BYTES).logging(log.clone())));
         let (end, how, mut timings) = match (&self.pool, room) {
             (Some(pool), Room::Pool(room)) => {
                 let key = Key { repo: repo.id.clone(), check: check.name.clone(), image: spec.image.clone(), secrets: spec.secrets.clone() };
@@ -214,10 +268,10 @@ impl Runner for CheckRunner {
                     timeout: spec.timeout,
                 };
                 let r = pool.run(&key, tree, &repo.default_branch, &job, spec.fresh, room, tail.clone()).await;
-                let t = Timings { queued, sync: r.sync, run: r.run, first_output: None, cpus: spec.cpus, memory_mb: spec.memory_mb };
-                let how = r.warmth.map(how).map(|h| match r.note {
-                    Some(n) => format!("{h}; {n}"),
-                    None => h,
+                let t = Timings { queued, sync: r.sync, run: r.run, first_output: None, cpus: spec.cpus, memory_mb: spec.memory_mb, billing };
+                let how = r.warmth.map(how).map(|(warm, h)| match r.note {
+                    Some(n) => (warm, format!("{h}; {n}")),
+                    None => (warm, h),
                 });
                 (r.end, how, t)
             }
@@ -231,7 +285,7 @@ impl Runner for CheckRunner {
                     Outcome::OutOfMemory => End::OutOfMemory,
                     Outcome::CouldntRun(c) => End::Couldnt(c),
                 };
-                (end, None, Timings { queued, sync: out.prepare, run: out.run, first_output: None, cpus: spec.cpus, memory_mb: spec.memory_mb })
+                (end, None, Timings { queued, sync: out.prepare, run: out.run, first_output: None, cpus: spec.cpus, memory_mb: spec.memory_mb, billing })
             }
         };
         timings.first_output = tail.lock().first().map(|t| t.saturating_duration_since(begun));
@@ -239,38 +293,26 @@ impl Runner for CheckRunner {
         let with_log = |line: String| if log.is_empty() { line } else { format!("{line}\n\n{log}") };
         // What the check took: preparing its container and running it.
         let took = secs(timings.sync + timings.run);
-        let (status, line) = match end {
-            End::Exited(0) => (CheckStatus::Success, format!("passed in {took}")),
-            End::Exited(code) => (CheckStatus::Failure, format!("failed with exit code {code} after {took}")),
-            End::TimedOut => (CheckStatus::Failure, format!("timed out after {}", secs(spec.timeout))),
-            End::OutOfMemory => (CheckStatus::Failure, format!("ran out of memory (memory = {} MiB) after {took}", spec.memory_mb)),
+        let warmth = how.as_ref().map(|(warm, why)| RanWarmth { warm: *warm, why: why.clone() }).or_else(|| (self.pool.is_none()).then(|| RanWarmth { warm: false, why: "cold: every run on this node copies its tree".into() }));
+        let (status, line, job_end) = match end {
+            End::Exited(0) => (CheckStatus::Success, format!("passed in {took}"), JobEnd::Exited(0)),
+            End::Exited(code) => (CheckStatus::Failure, format!("failed with exit code {code} after {took}"), JobEnd::Exited(code.clamp(i32::MIN as i64, i32::MAX as i64) as i32)),
+            End::TimedOut => (CheckStatus::Failure, format!("timed out after {}", secs(spec.timeout)), JobEnd::TimedOut),
+            End::OutOfMemory => (CheckStatus::Failure, format!("ran out of memory (memory = {} MiB) after {took}", spec.memory_mb), JobEnd::OutOfMemory),
             End::Couldnt(c) => {
                 let mut r = couldnt_run(&check.name, c.cause, c.about, mask(&c.why, &masks), started);
                 r.check.summary = r.check.summary.map(with_log);
                 r.timings = Some(timings);
+                r.warmth = warmth;
                 return Ok(r);
             }
         };
         let line = match how {
-            Some(h) => format!("{line}, {h}"),
+            Some((_, h)) => format!("{line}, {h}"),
             None => line,
         };
-        Ok(Ran { check: finished(&check.name, status, with_log(line), started), timings: Some(timings), outcome: RunOutcome::Ran })
+        Ok(Ran { check: finished(&check.name, status, with_log(line), started), timings: Some(timings), outcome: RunOutcome::Ran, warmth, end: Some(job_end) })
     }
-}
-
-/// `log` with every secret value replaced by `***`: a check's output is stored as its summary.
-/// Longest first, so a value inside another is still masked whole.
-pub fn mask(log: &str, values: &[String]) -> String {
-    let mut values: Vec<&String> = values.iter().collect();
-    values.sort_by_key(|v| std::cmp::Reverse(v.len()));
-    let mut out = log.to_string();
-    for v in values {
-        for line in v.lines().filter(|l| l.trim().len() >= 6) {
-            out = out.replace(line, "***");
-        }
-    }
-    out
 }
 
 fn secs(d: Duration) -> String {
@@ -344,6 +386,9 @@ async fn run_job<T: AsRef<Path>>(
         hardened,
     };
     let name = job.name.clone();
+    // A run whose caller gives up (a person cancels it, the queue's timeout) still has its
+    // container removed.
+    let mut gone = RemoveOnDrop { isolation: isolation.clone(), name: name.clone(), armed: true };
     let start = Instant::now();
     let prepare = async {
         let tree = tree.await?;
@@ -365,12 +410,34 @@ async fn run_job<T: AsRef<Path>>(
     };
     let ended = start.elapsed();
     isolation.remove(&name).await;
+    gone.armed = false;
     if matches!(result, Outcome::TimedOut | Outcome::CouldntRun(_)) {
         late_remove(isolation, name);
     }
     let tail = tail.lock();
     let first_output = tail.first().map(|t| t.saturating_duration_since(start));
     RunOutput { result, log: tail.text(), prepare: prepared, run: ended.saturating_sub(prepared), first_output }
+}
+
+struct RemoveOnDrop {
+    isolation: Arc<dyn Isolation>,
+    name: String,
+    armed: bool,
+}
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
+        let (isolation, name) = (self.isolation.clone(), std::mem::take(&mut self.name));
+        rt.spawn(async move {
+            isolation.remove(&name).await;
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            isolation.remove(&name).await;
+        });
+    }
 }
 
 /// Remove a run again a minute later: a create (or `RunTask`) cut short may still finish.
@@ -380,14 +447,4 @@ fn late_remove(isolation: &Arc<dyn Isolation>, name: String) {
         tokio::time::sleep(Duration::from_secs(60)).await;
         isolation.remove(&name).await;
     });
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn secret_values_are_masked_in_a_checks_summary() {
-        let secrets = ["sk_live_abcdef".to_string(), "-----BEGIN KEY-----\nMIIBOgIBAAJBAKj34GkxFhD9\n-----END KEY-----".to_string(), "abc".to_string()];
-        let log = "key sk_live_abcdef\nMIIBOgIBAAJBAKj34GkxFhD9\nabc is fine";
-        assert_eq!(super::mask(log, &secrets), "key ***\n***\nabc is fine");
-    }
 }
