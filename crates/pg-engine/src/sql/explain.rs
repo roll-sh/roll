@@ -7,7 +7,7 @@
 
 mod parallel;
 mod overexplain;
-pub use parallel::{analyzed_plan, ordered_plan};
+pub use parallel::{RunPlan, analyzed_plan, ordered_plan, run_plan};
 pub(crate) mod pwagg;
 
 use super::binder::ast::{const_str, inner, with_pos};
@@ -21620,7 +21620,7 @@ pub fn gathers(plan: &Arc<Plan>, ctx: &ExecCtx) -> Vec<GatherAt> {
 }
 
 /// A Gather or Gather Merge as EXPLAIN places it (`gathers`).
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct GatherAt {
     /// The plan node under it (the top of the part its workers run; None: none of the
     /// executor's).
@@ -21663,6 +21663,16 @@ pub struct ParallelHash {
 /// `estimate`'s total and `gathers` from one tree (a custom plan needs its cost and its
 /// Gathers both).
 pub fn total_and_gathers(plan: &Arc<Plan>, ctx: &ExecCtx) -> (f64, Vec<GatherAt>) {
+    tree_total_gathers(plan, ctx, None)
+}
+
+/// `total_and_gathers`; `shown`: the plan nodes its tree shows are put there too
+/// (`parallel::run_plan`).
+fn tree_total_gathers(
+    plan: &Arc<Plan>,
+    ctx: &ExecCtx,
+    mut shown: Option<&mut std::collections::HashSet<usize>>,
+) -> (f64, Vec<GatherAt>) {
     let o = estimate_options();
     let mut b = estimate_builder(plan, ctx, &o);
     // A Gather or Gather Merge costs at least parallel_setup_cost: a plan whose every node
@@ -21691,11 +21701,17 @@ pub fn total_and_gathers(plan: &Arc<Plan>, ctx: &ExecCtx) -> (f64, Vec<GatherAt>
                     "serial bound of {plan:?}"
                 );
             }
+            if let Some(s) = shown.as_deref_mut() {
+                parallel::shown_keys(&n, s);
+            }
             return (n.total_cost, Vec::new());
         }
         b = estimate_builder(plan, ctx, &o);
     }
     let n = b.level(plan);
+    if let Some(s) = shown {
+        parallel::shown_keys(&n, s);
+    }
     let mut out = Vec::new();
     gather_nodes(&n, crate::sql::paths::parallel::ParCfg::read(ctx).leader, &mut out);
     (n.total_cost, out)
