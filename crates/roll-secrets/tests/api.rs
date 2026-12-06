@@ -3552,6 +3552,23 @@ async fn a_shared_value_opens_as_many_times_as_allowed_and_the_server_never_hold
     assert_eq!((list[0]["open"].as_bool(), list[0]["views_left"].as_i64()), (Some(false), Some(0)));
     let audit = api.ok(Method::GET, "/audit?action=share", None).await;
     assert_eq!(audit.as_array().unwrap().len(), 3, "created and opened twice");
+
+    // One `roll secrets share` made through `roll login` (her consented connection) is hers in
+    // the dashboard too: a developer, she revokes it from her session. A token with no person
+    // that may read the project can't.
+    let p = api.project.clone();
+    let (_, inv) = api.call(Method::POST, &format!("/v1/workspace/projects/{p}/invites"), Some(json!({ "email": "ada@example.com", "role": "developer" }))).await;
+    let invite = inv["url"].as_str().unwrap().split("token=").nth(1).unwrap().to_string();
+    assert_eq!(api.as_ada(Method::POST, &format!("/v1/workspace/invites/{invite}/accept"), None).await.0, StatusCode::OK);
+    api.set("staging", "FAKE_KEY", "fake-value").await;
+    let (cli, _) = api.gate.grant("roll login", roll_secrets::access::rule(&p, None, None, &[roll_secrets::Action::Read, roll_secrets::Action::Reveal]), Some("usr_ada"));
+    api.gate.signed_in(&cli, true);
+    let (s, hers) = api.req(Method::POST, "/shares", Some(json!({ "ciphertext": blob, "from": { "environment": "staging", "path": "/", "key": "FAKE_KEY" } })), Some(&cli)).await;
+    assert_eq!(s, StatusCode::CREATED, "{hers}");
+    let revoke = format!("/v1/secrets/projects/{p}/shares/{}", hers["id"].as_str().unwrap());
+    let reader = api.token(json!({ "name": "reader", "actions": ["read"] }));
+    assert_eq!(api.req(Method::DELETE, &revoke, None, Some(&reader)).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(api.as_ada(Method::DELETE, &revoke, None).await.0, StatusCode::NO_CONTENT);
 }
 
 /// docs/accounts.md, "Offboarding": a disabled person (an admin, SCIM) keeps their memberships,
@@ -7309,7 +7326,7 @@ async fn a_signed_in_person_manages_only_their_own_projects_secrets() {
     // Anyone else's project doesn't exist for her, and searching finds only hers.
     assert_eq!(api.as_ada(Method::GET, &at(&api.project, "/environments"), None).await.0, StatusCode::NOT_FOUND);
     let (_, found) = api.as_ada(Method::GET, "/v1/secrets/search?key=STRIPE_KEY", None).await;
-    assert_eq!(found.as_array().map(|a| a.iter().all(|f| f["project"] == mine.as_str()) && a.len() == 1), Some(true), "{found}");
+    assert_eq!(found["places"].as_array().map(|a| a.iter().all(|f| f["project"] == mine.as_str()) && a.len() == 1), Some(true), "{found}");
     // Her canvas proves nothing about who owns what's on it: no sink or link to a product there.
     api.as_ada(Method::PUT, &format!("/v1/workspace/projects/{mine}/resources/bucket/someone-elses"), Some(json!({ "x": 0, "y": 0 }))).await;
     let (s, e) = api.as_ada(Method::POST, &at(&mine, "/audit/sinks"), Some(json!({ "url": "bucket:someone-elses" }))).await;
@@ -8216,18 +8233,46 @@ async fn a_key_is_found_in_every_project_the_caller_may_read() {
     api.ok(Method::PUT, &theirs, Some(json!({ "value": "sk_test_2" }))).await;
 
     let found = api.ok(Method::GET, "/v1/secrets/search?key=STRIPE_KEY", None).await;
-    let places: Vec<(&str, &str)> = found.as_array().unwrap().iter().map(|p| (p["project_name"].as_str().unwrap(), p["environment"].as_str().unwrap())).collect();
+    assert_eq!(found["truncated"], false, "{found}");
+    let places: Vec<(&str, &str)> = found["places"].as_array().unwrap().iter().map(|p| (p["project_name"].as_str().unwrap(), p["environment"].as_str().unwrap())).collect();
     assert_eq!(places.len(), 2, "{found}");
     assert!(places.contains(&("shop", "production")) && places.contains(&("billing", "development")));
     assert!(!found.to_string().contains("sk_"), "never a value");
-    // `_` is a character, not LIKE's wildcard.
-    let prefix = api.ok(Method::GET, "/v1/secrets/search?key=STRIPE_*", None).await;
-    let keys: Vec<&str> = prefix.as_array().unwrap().iter().map(|p| p["key"].as_str().unwrap()).collect();
-    assert!(keys.contains(&"STRIPE_WEBHOOK") && !keys.contains(&"STRIPEXKEY"), "{keys:?}");
-    // A token for one project finds only there.
+    // `_` is a character, not a wildcard, and a prefix is case-sensitive as keys are, on SQLite and Postgres alike.
+    let keys_of = |v: &Value| v["places"].as_array().unwrap().iter().map(|p| p["key"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let keys = keys_of(&api.ok(Method::GET, "/v1/secrets/search?key=STRIPE_*", None).await);
+    assert!(keys.contains(&"STRIPE_WEBHOOK".into()) && !keys.contains(&"STRIPEXKEY".into()), "{keys:?}");
+    assert_eq!(keys_of(&api.ok(Method::GET, "/v1/secrets/search?key=stripe_*", None).await), Vec::<String>::new());
+    // A token for one project finds only there, and one limited to some keys finds those.
     let t = api.token(json!({ "name": "ro", "actions": ["read"] }));
     let (_, mine) = api.req(Method::GET, "/v1/secrets/search?key=STRIPE_KEY", None, Some(t.as_str())).await;
-    assert_eq!(mine.as_array().unwrap().len(), 1);
+    assert_eq!(mine["places"].as_array().unwrap().len(), 1);
+    let keyed = roll_auth::scope::Rule { keys: Some(vec!["STRIPE_WEBHOOK".into()]), ..roll_secrets::access::rule(&api.project, None, None, &[roll_secrets::Action::Read]) };
+    let (keyed, _) = api.gate.grant("keyed", keyed, None);
+    let (_, its) = api.req(Method::GET, "/v1/secrets/search?key=STRIPE_*", None, Some(&keyed)).await;
+    assert_eq!(keys_of(&its), ["STRIPE_WEBHOOK"], "{its}");
+
+    // A prefix finds a person's own key among many other tenants' rows that sort before it (fake
+    // ones, past the most one search reads): only the projects she's in are read. Searching every
+    // project, the operator is told the answer is cut short.
+    let (_, hers) = api.as_ada(Method::POST, "/v1/workspace/projects", Some(json!({ "name": "ada-shop" }))).await;
+    let hers = hers["id"].as_str().unwrap().to_string();
+    assert_eq!(api.as_ada(Method::PUT, &format!("/v1/secrets/projects/{hers}/environments/development/secrets/STRIPE_KEY"), Some(json!({ "value": "fake-ada" }))).await.0, StatusCode::OK);
+    let env = api.db.read(|c| c.query_row("SELECT id FROM environments WHERE project_id = ? AND slug = 'development'", [api.project.as_str()], |r| r.get::<_, String>(0))).unwrap();
+    api.db
+        .write(move |c| {
+            c.execute(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100001)
+                 INSERT INTO secrets (id, project_id, env_id, path, key, owner, version, value, fp, comment, tags, link, link_state, updated_at, updated_by)
+                 SELECT 'sec_fake' || i, 'prj_0000fake', ?, '/', 'STRIPE_A' || i, '', 1, NULL, 'fake', '', '[]', NULL, NULL, 0, 'operator' FROM n",
+                [env.as_str()],
+            )
+        })
+        .unwrap();
+    let (s, found) = api.as_ada(Method::GET, "/v1/secrets/search?key=STRIPE_*", None).await;
+    assert_eq!((s, found["places"].as_array().map(|p| p.iter().map(|p| p["project"].as_str().unwrap()).collect::<Vec<_>>()), &found["truncated"]), (StatusCode::OK, Some(vec![hers.as_str()]), &json!(false)), "{found}");
+    let all = api.ok(Method::GET, "/v1/secrets/search?key=STRIPE_*", None).await;
+    assert_eq!((all["places"].as_array().unwrap().len(), &all["truncated"]), (500, &json!(true)));
 }
 
 /// Reach (docs/secrets.md, "Reach") names who and what can read a folder: tokens with what they may
@@ -10341,7 +10386,7 @@ async fn a_deleted_project_reads_as_unknown_and_comes_back_within_its_window() {
     // Nobody reads it: an unknown project, to the operator and to a token that could reveal it.
     assert_eq!(api.call(Method::GET, "/environments/production/values?path=/", None).await.0, StatusCode::NOT_FOUND);
     assert_eq!(api.req(Method::GET, "/environments/production/values?path=/", None, Some(&reader)).await.0, StatusCode::NOT_FOUND);
-    assert_eq!(api.ok(Method::GET, "/v1/secrets/search?key=STRIPE_KEY", None).await, json!([]));
+    assert_eq!(api.ok(Method::GET, "/v1/secrets/search?key=STRIPE_KEY", None).await["places"], json!([]));
     let deleted = api.ok(Method::GET, "/v1/secrets/deleted", None).await;
     assert_eq!((deleted[0]["project"].as_str(), deleted[0]["name"].as_str(), deleted[0]["deleted_by"].as_str()), (Some(api.project.as_str()), Some("shop"), Some("operator")), "{deleted}");
     assert_eq!(deleted[0]["purge_at"].as_i64().unwrap() - deleted[0]["deleted_at"].as_i64().unwrap(), 7 * 86_400_000);
@@ -10446,7 +10491,7 @@ async fn a_deleted_environment_reads_as_gone_comes_back_within_its_window_and_is
     // Nobody reads it, a reference to it says why, and its slug stays its own.
     assert_eq!(api.call(Method::GET, "/environments/staging/values?path=/", None).await.0, StatusCode::NOT_FOUND);
     assert_eq!(slugs(&api.ok(Method::GET, "/environments", None).await), ["development", "production"]);
-    assert_eq!(api.ok(Method::GET, "/v1/secrets/search?key=DB", None).await, json!([]));
+    assert_eq!(api.ok(Method::GET, "/v1/secrets/search?key=DB", None).await["places"], json!([]));
     let v = api.values("development", "/").await;
     assert!(v["problems"].to_string().contains("references staging, which was deleted; recover it or change the reference"), "{v}");
     let (s, e) = api.call(Method::POST, "/environments", Some(json!({ "slug": "staging" }))).await;

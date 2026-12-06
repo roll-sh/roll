@@ -198,6 +198,9 @@ CREATE TABLE IF NOT EXISTS link_refs (
 -- The same value elsewhere in a project (insights' exposed_in), and a key in every project (find).
 CREATE INDEX IF NOT EXISTS secrets_fp ON secrets (project_id, fp);
 CREATE INDEX IF NOT EXISTS secrets_key ON secrets (key, project_id);
+-- A key or a prefix in the projects a caller may read (find): a range per project, never every
+-- tenant's rows.
+CREATE INDEX IF NOT EXISTS secrets_project_key ON secrets (project_id, key);
 CREATE TABLE IF NOT EXISTS versions (
     secret_id TEXT NOT NULL,
     version INTEGER NOT NULL,
