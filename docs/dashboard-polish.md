@@ -539,9 +539,11 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The sweep and axe pass, then by hand what other threads changed since 01:06** (access's signed-in admin and first run #2012, its refusals #2003, apps' review-17 fixes #2010, code CI's decisions #1858), (`review-1203/sweep.mjs` and `a11y.mjs`,
-   both over a search cluster's tabs; `axe-console.mjs` for the console's suggestions open;
-   `axe-open.mjs` for ⌘K open, both schemes, desktop and phone), then by hand what they changed.
+1. **The sweep and axe pass, then by hand what other threads changed since 01:06**: access's
+   signed-in admin and first run (#2012), its refusals that say what to do (#2003), apps' review-17
+   fixes (#2010), code CI's decisions (#1858). `review-1203/sweep.mjs` and `a11y.mjs` (both over a
+   search cluster's tabs), `axe-console.mjs` (the console's suggestions open), `axe-open.mjs` (⌘K
+   open, both schemes, desktop and phone).
 2. **Previews' sessions kept without a note (#1963), driven**: read and clean in the sweep, not
    driven, because the local rolld predates the route. Build a rolld from main once free disk is
    back over 70 GB (`build-rolld-paced.sh`) and play a kept session, note a moment from it.
