@@ -6162,8 +6162,20 @@ impl Builder<'_, '_> {
                     // (cost_subqueryscan charges cpu_tuple_cost a row unless the query reads
                     // the subquery's columns as they are, trivial_pathtarget; setrefs drops
                     // the scan either way when it returns the physical target list. Taken
-                    // here when the query reads none of them: `count(*)` over it.)
-                    if self.needed.get(&key).is_some_and(|m| !m.is_empty() && m.iter().all(|x| !x)) {
+                    // here when the query reads none of them (`count(*)` over it), or not
+                    // those the planner made NULLs for that (remove_unused_subquery_outputs:
+                    // a window function nothing reads, `paths::unused`). Not modelled: a
+                    // plain column left unread, and columns all read in another order than
+                    // the subquery's, are charged by PostgreSQL too.)
+                    let unread = self.needed.get(&key).is_some_and(|m| {
+                        !m.is_empty()
+                            && (m.iter().all(|x| !x)
+                                || matches!(&**input, Plan::Project { exprs, .. }
+                                    if exprs.len() == cols.len()
+                                        && exprs.iter().zip(m).any(|(e, x)| !x && matches!(e, Expr::Const(Value::Null, _)))
+                                        && exprs.iter().zip(m).all(|(e, x)| *x || matches!(e, Expr::Const(Value::Null, _)))))
+                    });
+                    if unread {
                         let x = b.node.rows * costs::CPU_TUPLE_COST;
                         b.node.total_cost += x;
                         b.node.hidden_cost += x;
@@ -7534,9 +7546,32 @@ impl Builder<'_, '_> {
                         built.node.hidden_cost += x;
                         return built;
                     }
-                    let saved = self.sub_alias.replace(info);
-                    let b = self.subquery_scan(built, addr(p));
+                    // (Above its scan the columns are the subquery's own, by its alias: the
+                    // order its rows come in too, convert_subquery_pathkeys.)
+                    let names: Vec<Name> = info.1.iter().map(|col| Name::col(&info.0, col)).collect();
+                    let renamed = names.len() == built.exported.len();
+                    let needed = self.needed.get(&addr(p)).cloned();
+                    let order = renamed.then(|| {
+                        let map: Vec<usize> = (0..names.len()).collect();
+                        self.subquery_order(&built, &map, &names, None, needed.as_ref())
+                    });
+                    let saved = self.sub_alias.replace(info.clone());
+                    let mut b = self.subquery_scan(built, addr(p));
                     self.sub_alias = saved;
+                    if let Some(order) = order {
+                        self.whole_vars.insert(quote_ident(&info.0), info.1.len());
+                        b.node.order = order;
+                        if self.o.verbose {
+                            b.node.output = names
+                                .iter()
+                                .enumerate()
+                                .filter(|(i, _)| needed.as_ref().is_none_or(|m| m.get(*i).copied().unwrap_or(true)))
+                                .map(|(_, n)| self.pick(n, Cx::Output))
+                                .collect();
+                        }
+                        b.internal = names.clone();
+                        b.exported = names;
+                    }
                     return b;
                 }
                 built
@@ -14139,8 +14174,9 @@ impl Builder<'_, '_> {
                 n.children.push(child.child("Subquery"));
                 c.node = n;
                 }
-                // (Above it, its columns are the subquery's.)
-                if setop && sub.is_some() {
+                // (Above it, its columns are the subquery's: a set operation's, and a
+                // subquery of windows' whose scan is made here.)
+                if sub.is_some() {
                     c.internal = names.clone();
                     c.exported = names;
                 }

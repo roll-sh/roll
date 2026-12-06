@@ -8545,17 +8545,23 @@ fn window_input_target<'a>(tgt: &'a [Expr], keys: impl Iterator<Item = &'a Expr>
 }
 
 fn mark_subquery_windows(p: &mut Plan, info: &Arc<(String, Vec<String>)>) {
+    mark_level_windows(p, info, 0)
+}
+
+/// `mark_subquery_windows`; `above`: the nodes of the subquery over `p` (0: `p` is its top;
+/// 1: its top is a projection, the one right over `p`; 2: anything else).
+fn mark_level_windows(p: &mut Plan, info: &Arc<(String, Vec<String>)>, above: u8) {
     match p {
-        Plan::Project { input, .. }
-        | Plan::Sort { input, .. }
-        | Plan::Limit { input, .. }
-        | Plan::Filter { input, .. }
-        | Plan::Distinct { input, .. } => mark_subquery_windows(Arc::make_mut(input), info),
+        Plan::Project { input, .. } => mark_level_windows(Arc::make_mut(input), info, if above == 0 { 1 } else { 2 }),
+        Plan::Sort { input, .. } | Plan::Limit { input, .. } | Plan::Filter { input, .. } | Plan::Distinct { input, .. } => {
+            mark_level_windows(Arc::make_mut(input), info, 2)
+        }
         // (Those of a subquery inside it keep theirs.)
         Plan::Window { calls, .. } => {
             for c in calls.iter_mut() {
                 if c.subquery.is_none() {
                     c.subquery = Some(info.clone());
+                    c.sub_top = above == 1;
                 }
             }
         }
