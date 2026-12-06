@@ -156,8 +156,9 @@ impl Control {
             call("PUT", format!("{path}/_scheduling"), json!({ "scheduling": { "incremental": { "enabled": true, "interval": interval } } }), None),
             call("POST", "/_connector/_sync_job".into(), json!({ "id": cid, "job_type": "incremental", "trigger_method": "on_demand" }), None),
         ];
+        // As roll, past `call_any`'s strip of the headers only roll says: the link is one.
         for req in steps {
-            let resp = self.call_any(&c, req, true).await;
+            let resp = self.call_as_roll(&c, req, true).await;
             if resp.status >= 300 {
                 let body: Value = serde_json::from_slice(&resp.body).unwrap_or(Value::Null);
                 let why = body.pointer("/error/reason").and_then(Value::as_str).unwrap_or("refused").to_string();
@@ -169,7 +170,7 @@ impl Control {
                 });
             }
         }
-        let resp = self.call_any(&c, EsRequest::new("GET", &path), true).await;
+        let resp = self.call_as_roll(&c, EsRequest::new("GET", &path), true).await;
         Ok(serde_json::from_slice(&resp.body).unwrap_or(Value::Null))
     }
 }

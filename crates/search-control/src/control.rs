@@ -3110,7 +3110,7 @@ impl Control {
 
     /// `unbilled`: the request only manages the cluster, and runs past its spend cap
     /// ([`search_server::node::UNBILLED_HEADER`], never taken from what a person sent).
-    async fn call_as_roll(&self, c: &SearchCluster, mut req: EsRequest, unbilled: bool) -> EsResponse {
+    pub(crate) async fn call_as_roll(&self, c: &SearchCluster, mut req: EsRequest, unbilled: bool) -> EsResponse {
         req.headers.retain(|(k, _)| {
             !k.eq_ignore_ascii_case("authorization")
                 && !k.eq_ignore_ascii_case("host")
