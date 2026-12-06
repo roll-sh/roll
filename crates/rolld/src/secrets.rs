@@ -4056,7 +4056,7 @@ fn bind_for_code(secrets: &Secrets, resource: &roll_secrets::ResourceRef, refere
 /// it is until the relay asks again (so does "roll secrets is starting", before this is reached).
 fn machine_refusal(e: roll_secrets::Refusal) -> anyhow::Error {
     match e {
-        roll_secrets::Refusal::Failed(e @ (Error::Db(_) | Error::Internal(_) | Error::Unavailable(_) | Error::TooMany(_) | Error::Link(_))) => e.into(),
+        roll_secrets::Refusal::Failed(e @ (Error::Db(_) | Error::Internal(_) | Error::Unavailable(_) | Error::TooMany(_) | Error::Link(_) | Error::Throttled(..))) => e.into(),
         e => code_control::Refused(e.to_string()).into(),
     }
 }
