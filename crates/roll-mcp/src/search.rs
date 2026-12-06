@@ -267,9 +267,11 @@ pub fn find(all: &[Value], args: &Value) -> Value {
 }
 
 /// A run tool's call as the tool it names: `Ok((name, arguments))`, or the error result to answer.
-/// `all` is what the connection may use: a run never reaches a tool it isn't offered, and
-/// [`RUN_READ`] only a read-only one.
-pub fn unwrap<T: std::borrow::Borrow<Value>>(all: &[T], run: &str, args: &Value) -> Result<(String, Value), Value> {
+/// `all` is what the connection may use; `hidden` finds one of roll's own tools that the grant's
+/// rules leave out of it. That one goes on as a call by its name would, to the gate, which answers
+/// its refusal (what it needs, where to widen it): a model gets the reason, not "no tool", and
+/// learns nothing a direct call wouldn't tell it. [`RUN_READ`] runs only a read-only tool.
+pub fn unwrap<'a, T: std::borrow::Borrow<Value>>(all: &'a [T], hidden: impl Fn(&str) -> Option<&'a Value>, run: &str, args: &Value) -> Result<(String, Value), Value> {
     let fail = |text: String| json!({ "content": [{ "type": "text", "text": text }], "isError": true });
     let Some(name) = args["tool"].as_str() else { return Err(fail(format!("{run} needs \"tool\": a name {FIND} answered"))) };
     let inner = match args.get("arguments") {
@@ -278,7 +280,7 @@ pub fn unwrap<T: std::borrow::Borrow<Value>>(all: &[T], run: &str, args: &Value)
         Some(_) => return Err(fail("\"arguments\" must be an object".into())),
     };
     // `all` is the connection's own tools: never these three, so a run never runs a run.
-    let Some(t) = all.iter().map(std::borrow::Borrow::borrow).find(|t: &&Value| t["name"].as_str() == Some(name)) else {
+    let Some(t) = all.iter().map(std::borrow::Borrow::borrow).find(|t: &&Value| t["name"].as_str() == Some(name)).or_else(|| hidden(name).filter(|_| ![FIND, RUN, RUN_READ].contains(&name))) else {
         return Err(fail(format!("no tool {name:?} on this connection: call {FIND} to see what there is")));
     };
     if run == RUN_READ && !is_read_only(t) {
@@ -322,11 +324,12 @@ mod tests {
         }
         {
             let all = sample();
-            assert_eq!(unwrap(&all, RUN_READ, &json!({ "tool": "postgres_query", "arguments": { "sql": "select 1" } })).unwrap().0, "postgres_query");
-            assert!(unwrap(&all, RUN_READ, &json!({ "tool": "postgres_create_branch" })).is_err(), "read-only run refuses a write");
-            assert!(unwrap(&all, RUN, &json!({ "tool": "postgres_delete_project" })).is_err(), "not offered");
-            assert!(unwrap(&all, RUN, &json!({ "tool": RUN, "arguments": {} })).is_err(), "no run of a run");
-            assert_eq!(unwrap(&all, RUN, &json!({ "tool": "access_check" })).unwrap().0, "access_check");
+            let none = |_: &str| None;
+            assert_eq!(unwrap(&all, none, RUN_READ, &json!({ "tool": "postgres_query", "arguments": { "sql": "select 1" } })).unwrap().0, "postgres_query");
+            assert!(unwrap(&all, none, RUN_READ, &json!({ "tool": "postgres_create_branch" })).is_err(), "read-only run refuses a write");
+            assert!(unwrap(&all, none, RUN, &json!({ "tool": "postgres_delete_project" })).is_err(), "no such tool");
+            assert!(unwrap(&all, none, RUN, &json!({ "tool": RUN, "arguments": {} })).is_err(), "no run of a run");
+            assert_eq!(unwrap(&all, none, RUN, &json!({ "tool": "access_check" })).unwrap().0, "access_check");
             let shown = listed(&all);
             let names: Vec<&str> = shown.iter().map(|t| t["name"].as_str().unwrap()).collect();
             assert_eq!(names, ["access_check", FIND, RUN_READ, RUN]);
