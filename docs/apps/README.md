@@ -7586,9 +7586,10 @@ scanning"), then objectives ("SLOs"), then Prometheus scraping ("The app's Prome
      - The layer cache's purge re-checks a project (8) and refuses a truncated listing (9).
      - SSH: a deadline for unverified keys, and the previous holder told (10).
      - The toast names `links_refused` (11), and the rotate tool's description is fixed (12).
-2. *With roll Postgres' owner (pg-proxy).* **A pooled `DATABASE_URL`** (Neon's pooler, Supabase's Supavisor, Heroku's Connection Pooling, Render's pooling since 2026-06, Railway's one-click PgBouncer).
+2. *Waiting on the user (who builds pg-proxy's pooling; design in [docs/postgres/pooled-url.md](../postgres/pooled-url.md)).* **A pooled `DATABASE_URL`** (Neon's pooler, Supabase's Supavisor, Heroku's Connection Pooling, Render's pooling since 2026-06, Railway's one-click PgBouncer).
       - A compute has `max_connections` 200 and pg-proxy splices one to one, so an autoscaled web service, its workers and its cold starts run out in the first week.
       - Build transaction-mode pooling in pg-proxy and put `DATABASE_POOLED_URL` beside `DATABASE_URL` on the link. Data copies and migrations keep the direct one.
+      - The design (endpoint shape, sizing, session state, security, tests and phases) is [docs/postgres/pooled-url.md](../postgres/pooled-url.md).
 3. *Waiting on a static build (no musl target on ai-server, and adding one is the shared toolchain's).* **A waker that takes every caller while the app starts** (Fly's proxy and Cloud Run hold requests through a cold start).
       - busybox `nc -l` takes only one caller, so a burst of private calls to a stopped service loses all but the first. That's a correctness bug, not a feature.
       - Build roll-fetch's `wake` mode: a static binary mounted read-only that accepts each caller, holds them, and hands them over once the app listens.
