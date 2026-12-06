@@ -8,6 +8,8 @@ import { ago } from "@/lib/time";
 import { Monogram } from "../repo/avatar";
 import { btn, input } from "../ui";
 import { Confidence, SeverityChip } from "./ai";
+import { hostName } from "@/lib/hosts";
+import { HostIcon } from "./host-mark";
 import { GitHubMark } from "./shared";
 import { Markdown } from "./markdown";
 
@@ -57,6 +59,10 @@ export function ReviewerName({ reviewer, source }: { reviewer: Reviewer; source:
         b === "github" ? (
           <span key={b} className="inline-flex items-center rounded border border-line px-1 py-px text-subtle" title="from GitHub">
             <GitHubMark className="size-2.5" />
+          </span>
+        ) : b === source && source !== "roll" ? (
+          <span key={b} className="inline-flex items-center rounded border border-line px-1 py-px text-subtle" title={`from ${hostName(b)}`}>
+            <HostIcon kind={b} className="size-2.5" />
           </span>
         ) : b === "roll" ? null : (
           <span key={b} className="rounded border border-line px-1 py-px font-mono text-[10px] text-subtle">

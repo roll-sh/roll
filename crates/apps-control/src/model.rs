@@ -2335,7 +2335,7 @@ pub struct Service {
     pub source: Source,
     pub build: Build,
     pub run: Run,
-    /// The template it was made from (`mysql`; docs/apps/README.md, "MySQL").
+    /// The template it was made from (`mysql`, `mongodb`; docs/apps/README.md, "MySQL" and "MongoDB").
     #[serde(skip_serializing_if = "Option::is_none")]
     pub template: Option<String>,
     /// The private registry login its image pulls with (never the password).

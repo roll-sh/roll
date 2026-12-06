@@ -574,6 +574,9 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("changes", "host", "TEXT"),
     // Databases from before roll CI's runs were records: a kept pass names its run.
     ("ci_results", "run", "INTEGER"),
+    // Host connections from before roll noticed a refused token and a token could be replaced.
+    ("host_connections", "refused_at", "INTEGER"),
+    ("host_connections", "replaced_at", "INTEGER"),
 ];
 
 impl Db {

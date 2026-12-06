@@ -654,6 +654,7 @@ The `roll` CLI calls Railway's public API from your machine. Your Railway token 
 | the draining time, when it is not 30 seconds | `run.drain_s` |
 | the volume | `run.volume`, with the same mount path and its size in GB, rounded up |
 | a Postgres or Redis service that a variable of a service reads | a roll Postgres or Redis database with the service's name, linked from that service |
+| a MongoDB service that a variable of a service reads | an app with `template = "mongodb"` and the service's name, linked from that service: its link sets `MONGODB_URL`, and `MONGO_URL`, `MONGOHOST`, `MONGOPORT`, `MONGOUSER` and `MONGOPASSWORD` read it |
 
 Railway has one kind of service, and a database is a service that runs a database's image. The
 import reads a service as a database when its image is `postgres`, `postgres-ssl`, `postgis`,
@@ -664,7 +665,8 @@ A volume is new and empty. The files on Railway's volume do not move: copy them 
 change the DNS records. One instance writes a volume, so a service with a volume gets
 `run.min_instances = 1`: one instance that is always on, as on Railway. A service that sleeps
 when idle on Railway keeps no instance. A volume over 500 GB becomes a volume of 500 GB, and the note says so. A roll database is
-new and empty too: move a Postgres database's rows with `pg_dump` and `pg_restore`.
+new and empty too: move a Postgres database's rows with `pg_dump` and `pg_restore`, and a
+MongoDB database's documents with `mongodump` and `mongorestore`.
 
 Not carried over, and said in a note:
 
@@ -673,8 +675,8 @@ Not carried over, and said in a note:
   domain"](#move-a-domain).
 - **A `railway.app` domain.** The name is Railway's and does not move. The service gets a roll
   URL, and `roll domains add` gives it a name of yours.
-- **A MySQL or MongoDB service.** roll has no database of that kind. Keep it where it is, or run
-  its image as a service of your own.
+- **A MySQL service.** Keep it where it is, or declare an app with `template = "mysql"` and set
+  the variables that read it.
 - **A Postgres or Redis service that no variable reads.** Declare a `[databases.<name>]` for it
   if a service needs it.
 - **Watch paths, a `railway.json` in the repository, the region, and a restart policy of
@@ -711,8 +713,8 @@ has these:
   `DATABASE_URL=${{ Postgres.DATABASE_URL }}`.
 - **A reference that roll has nothing for**: a database's public URL
   (`DATABASE_PUBLIC_URL`), a Redis service's host, port or password, a service's public domain
-  (`RAILWAY_PUBLIC_DOMAIN` is a hostname and `ROLL_PUBLIC_URL` is a URL), a MySQL or MongoDB
-  service, and a service that the environment does not have. The note says what to set by hand.
+  (`RAILWAY_PUBLIC_DOMAIN` is a hostname and `ROLL_PUBLIC_URL` is a URL), a MySQL service,
+  and a service that the environment does not have. The note says what to set by hand.
 - **A variable of a service that links two Postgres databases or two Redis databases.** Each
   link's variables take the database's name as a prefix. Set the variable by hand.
 - **A value that holds a Railway database's private address as text**, such as

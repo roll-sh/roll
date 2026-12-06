@@ -461,6 +461,18 @@ pub enum Hosts {
     },
     /// Forget a connection: repos connected through it stay, disconnected.
     Remove { owner: String, id: String },
+    /// Replace a connection's token in place (one the host refused, or rotated): it must act as
+    /// the same account, and its repos stay connected.
+    Token {
+        owner: String,
+        id: String,
+        /// The account's username or email, where the host needs one (default: the connection's).
+        #[arg(long)]
+        username: Option<String>,
+        /// How the host takes the token, in its words (default: the connection's).
+        #[arg(long)]
+        scheme: Option<String>,
+    },
     /// What a connection reaches, for `roll code create --host`.
     Repos {
         owner: String,
@@ -1207,6 +1219,16 @@ pub async fn run(api: &Api, json_out: bool, cmd: Code) -> anyhow::Result<()> {
             let v = c.post(&format!("/v1/code/owners/{}/hosts", enc(&owner)), body).await?;
             if !json_out {
                 println!("connected {owner} to {} as {}", s(&v["base_url"]), s(&v["id"]));
+                return Ok(());
+            }
+            v
+        }
+        Code::Hosts { cmd: Some(Hosts::Token { owner, id, username, scheme }) } => {
+            let token = host_token()?;
+            let body = json!({ "token": token, "username": username, "scheme": scheme });
+            let v = c.call(Method::PUT, &format!("/v1/code/owners/{}/hosts/{}", enc(&owner), enc(&id)), Some(body)).await?;
+            if !json_out {
+                println!("replaced the token of {id} ({})", s(&v["account"]));
                 return Ok(());
             }
             v
@@ -2110,6 +2132,7 @@ mod tests {
         assert!(matches!(parse(&["hosts", "add", "acme", "gitlab", "--base-url", "https://gl.example.com"]), Code::Hosts { cmd: Some(Hosts::Add { .. }) }));
         assert!(matches!(parse(&["hosts", "repos", "acme", "hc_1", "--search", "app"]), Code::Hosts { cmd: Some(Hosts::Repos { .. }) }));
         assert!(matches!(parse(&["hosts", "remove", "acme", "hc_1"]), Code::Hosts { cmd: Some(Hosts::Remove { .. }) }));
+        assert!(matches!(parse(&["hosts", "token", "acme", "hc_1"]), Code::Hosts { cmd: Some(Hosts::Token { .. }) }));
         assert!(matches!(parse(&["hosts", "list", "acme"]), Code::Hosts { cmd: Some(Hosts::List { .. }) }));
         assert!(T::try_parse_from(["code", "hosts", "add", "acme", "gitlab", "--token", "t"]).is_err(), "never a token on the command line");
         assert!(T::try_parse_from(["code", "change", "create", "a/b", "-t", "t", "--changeset", "cs_1", "x.rs"]).is_err());

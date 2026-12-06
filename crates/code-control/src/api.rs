@@ -101,7 +101,7 @@ pub fn router(code: Arc<Code>) -> Router {
         .route("/v1/code/owners/{owner}/tokens", post(create_token).get(list_tokens))
         .route("/v1/code/owners/{owner}/tokens/{id}", axum::routing::delete(revoke_token))
         .route("/v1/code/owners/{owner}/hosts", get(list_host_connections).post(create_host_connection))
-        .route("/v1/code/owners/{owner}/hosts/{id}", axum::routing::delete(delete_host_connection))
+        .route("/v1/code/owners/{owner}/hosts/{id}", axum::routing::delete(delete_host_connection).put(replace_host_token))
         .route("/v1/code/owners/{owner}/hosts/{id}/repos", get(host_connection_repos))
         .route("/v1/code/hosts", get(host_kinds))
         .route("/v1/code/hosts/hooks/{repo}", post(host_webhook).layer(axum::extract::DefaultBodyLimit::max(25 << 20)))
@@ -360,6 +360,10 @@ async fn create_host_connection(State(code): S, caller: Caller, Path(owner): Pat
 async fn delete_host_connection(State(code): S, caller: Caller, Path((owner, id)): Path<(String, String)>) -> Result<StatusCode> {
     code.delete_host_connection(&caller, &owner, &id)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn replace_host_token(State(code): S, caller: Caller, Path((owner, id)): Path<(String, String)>, Body(b): Body) -> Result<Json<crate::hosts::connections::Connection>> {
+    Ok(Json(code.replace_host_token(&caller, &owner, &id, &b).await?))
 }
 
 async fn host_connection_repos(
