@@ -2825,23 +2825,32 @@ impl Heap {
         if page.all_visible {
             return false;
         }
+        // (The chain's versions found first, then asked newest first: every one must be dead,
+        // and on an updated row's chain the newest is the live one, so one answer settles it
+        // where asking from the root went through each dead version before it.)
+        let mut chain: smallvec::SmallVec<[Tup; 8]> = smallvec::SmallVec::new();
         let mut off = tid.1;
+        let mut ended = false;
         for _ in 0..=page.lps.len() {
             match page.lps.get((off as usize).wrapping_sub(1)) {
                 Some(Lp::Redirect(o)) => off = o,
                 Some(Lp::Normal(t)) => {
-                    if t.status(v) != Htsv::Dead {
-                        return false;
-                    }
-                    if !t.hot_updated() || t.next == 0 {
-                        return true;
-                    }
+                    let last = !t.hot_updated() || t.next == 0;
                     off = t.next;
+                    chain.push(t);
+                    if last {
+                        ended = true;
+                        break;
+                    }
                 }
-                Some(Lp::Dead) | Some(Lp::Unused) | None => return true,
+                Some(Lp::Dead) | Some(Lp::Unused) | None => {
+                    ended = true;
+                    break;
+                }
             }
         }
-        false
+        // (A chain that doesn't end within the page's line pointers: not dead.)
+        ended && chain.iter().rev().all(|t| t.status(v) == Htsv::Dead)
     }
 }
 
