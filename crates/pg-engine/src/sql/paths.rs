@@ -7701,7 +7701,17 @@ fn plan_level_ordered(
     p.reduce_dummies(plan);
     joinpath::whole_rows(plan, &mut p.whole_rows.borrow_mut());
     p.null_unused_level_outputs(plan, needed);
-    p.drop_unused_outputs(plan, needed);
+    // (A scan under the statement's own select list, all of it read, has no output to drop:
+    // the pass is skipped for it, a point select's plan.)
+    let lone_scan = needed.iter().all(|n| *n)
+        && match &*plan {
+            Plan::Project { input, .. } => matches!(&**input, Plan::Scan(_)),
+            Plan::Scan(_) => true,
+            _ => false,
+        };
+    if !lone_scan {
+        p.drop_unused_outputs(plan, needed);
+    }
     let bound = bound_join_tree(plan);
     p.walk(plan, needed, lim);
     if !p.lifted.borrow().is_empty() {
