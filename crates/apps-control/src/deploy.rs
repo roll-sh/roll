@@ -385,7 +385,12 @@ impl Apps {
     /// change in the audit trail. A deployment that never went live has none kept.
     /// Back to what was live is never frozen; putting a build live that never was (one held at
     /// `ready`) is a deploy, so a freeze refuses it without `over`.
-    pub async fn rollback(self: &Arc<Self>, service: &str, env: &str, dep: &str, actor: Option<String>, keep_variables: bool, over: bool) -> Result<Deployment> {
+    /// `who`: the person or token rolling back, when a request does. A restored `roll://`
+    /// reference keeps the maker it had then; one from a snapshot that kept none is bound to `who`
+    /// as `PATCH …/variables` would (refused with a 403 when they may not), or, with no `who`, to
+    /// whoever the restore's audit entry names at the deploy ([`Apps::bind_kept_refs`]).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn rollback(self: &Arc<Self>, service: &str, env: &str, dep: &str, actor: Option<String>, keep_variables: bool, over: bool, who: Option<crate::integrations::Asker<'_>>) -> Result<Deployment> {
         self.refuse_capped(service)?;
         self.refuse_paused(service, env).await?;
         let old = self.deployment(service, env, dep).await?;
@@ -430,10 +435,11 @@ impl Apps {
             let set: std::collections::BTreeMap<String, String> = then.vars.iter().filter(|(k, v)| now.get(*k) != Some(*v)).map(|(k, v)| (k.clone(), v.clone())).collect();
             let unset: Vec<String> = now.keys().filter(|k| !then.vars.contains_key(*k)).cloned().collect();
             if !set.is_empty() || !unset.is_empty() {
+                let makers = self.restored_makers(service, env, &set, &then, who).await?;
                 // Sealed as they were then (and what's sealed since stays so).
                 let (sid, e, s2, u2, sealed) = (service.to_string(), env.to_string(), set.clone(), unset.clone(), then.sealed);
                 let entry = crate::Audit::service("variables.restored", service, env, actor.clone(), json!({ "from": old.id, "set": set.keys().collect::<Vec<_>>(), "unset": unset }));
-                self.audited([entry], move |s| s.change_variables(&sid, &e, &s2, &u2, &sealed)).await?;
+                self.audited([entry], move |s| s.change_variables_made(&sid, &e, &s2, &u2, &sealed, &makers)).await?;
                 self.settings_changed();
             }
         }
@@ -562,13 +568,38 @@ impl Apps {
         }
     }
 
+    /// The makers of the `roll://` references a rollback puts back (`set`): each as the snapshot
+    /// kept it, while the service is still in that project; else bound to `who` now, as their own
+    /// write would bind it (a runtime read of this environment's: a rollback needs deploy here).
+    /// One with neither stays unbound until the deploy binds it to the restore's actor.
+    async fn restored_makers(self: &Arc<Self>, service: &str, env: &str, set: &std::collections::BTreeMap<String, String>, then: &crate::store::Snapshot, who: Option<crate::integrations::Asker<'_>>) -> Result<std::collections::BTreeMap<String, String>> {
+        let sid = service.to_string();
+        let project = self.db(move |s| s.service(&sid)).await?.project;
+        let kept = then.project.as_deref() == Some(project.as_str());
+        let mut makers = std::collections::BTreeMap::new();
+        for (k, v) in set {
+            let Some(Ok(e)) = crate::model::secret_ref_env(v) else { continue };
+            if let Some(m) = then.makers.get(k).filter(|_| kept) {
+                makers.insert(k.clone(), m.clone());
+                continue;
+            }
+            let Some(who) = who else { continue };
+            let bound = match e == env {
+                true => self.deps.secrets.bind_ref_runtime(who, &project, service, v, env).await,
+                false => self.deps.secrets.bind_ref(who, &project, service, v).await,
+            };
+            makers.insert(k.clone(), bound.map_err(|why| Error::Forbidden(format!("{k}: {v} comes back with this rollback and is bound to whoever rolls back: {why:#}")))?);
+        }
+        Ok(makers)
+    }
+
     /// `POST …/rollback` with no deployment: back to the one live before what runs, walking back
     /// through rollbacks (after B → A, the next goes to what came before A, never forward to B).
     /// `from`: the deployment the caller saw live (a crash loop's card in chat): only while it
     /// still is, with no rollback on its way, so what was asked once walks back once.
-    pub async fn rollback_previous(self: &Arc<Self>, service: &str, env: &str, actor: Option<String>, keep_variables: bool, from: Option<&str>) -> Result<Deployment> {
+    pub async fn rollback_previous(self: &Arc<Self>, service: &str, env: &str, actor: Option<String>, keep_variables: bool, from: Option<&str>, who: Option<crate::integrations::Asker<'_>>) -> Result<Deployment> {
         let id = self.previous_target(service, env, from).await?;
-        self.rollback(service, env, &id, actor, keep_variables, false).await
+        self.rollback(service, env, &id, actor, keep_variables, false, who).await
     }
 
     /// The deployment [`Apps::rollback_previous`] goes back to.
@@ -885,7 +916,7 @@ impl Apps {
         let (all, crossed) = self.audit_deferred(entry, approve, |r| Some(r.as_ref().map_or_else(|_| Vec::new(), |(all, _)| vec![("approvals", json!(counted(all)))]))).await?;
         let mut out = json!({ "deployment": dep, "approved_by": all, "needed": row.approvals, "live": null });
         if crossed {
-            match self.rollback(service, env, dep, Some(who), true, false).await {
+            match self.rollback(service, env, dep, Some(who), true, false, None).await {
                 Ok(live) => out["live"] = json!(live.id),
                 Err(e) => out["waiting"] = json!(e.to_string()),
             }
@@ -2379,9 +2410,11 @@ impl Apps {
         };
         // Each base's digest: the one the build resolved it to, as the builder recorded it (the
         // image it was built on, even if the tag has moved since); else as the registry says it
-        // now, all asked at once, ten seconds for the lot.
+        // now, all asked at once, ten seconds for the lot. Two that disagree for one name say
+        // neither: the registry's.
         let asked = futures::future::join_all(bases.iter().map(|b| {
-            let built_on = resolved.iter().find(|(r, _)| crate::registry::same_image(r, b)).map(|(_, d)| d.clone());
+            let mut found = resolved.iter().filter(|(r, _)| crate::registry::same_image(r, b)).map(|(_, d)| d);
+            let built_on = found.next().filter(|first| found.all(|d| d == *first)).cloned();
             async move {
                 if built_on.is_some() {
                     return (b, built_on);
@@ -2914,7 +2947,7 @@ impl Apps {
         let (this, sid, e) = (self.clone(), l.service.clone(), l.env.clone());
         tokio::spawn(async move {
             // The image only: today's variables stay (a credential rotated since isn't undone).
-            if let Err(err) = this.rollback_previous(&sid, &e, Some("crash loop".into()), true, None).await {
+            if let Err(err) = this.rollback_previous(&sid, &e, Some("crash loop".into()), true, None, None).await {
                 this.logs.sink(format!("env:{sid}/{e}"), Stream::System).line(format!("couldn't roll back: {err}"));
             }
         });
@@ -3831,7 +3864,7 @@ impl Apps {
         self.intercept_renewing.lock().insert(key.to_string(), now + 10 * 60_000);
         let Some(active) = row.active.clone() else { return };
         let live = self.live(&svc.id, &row.name);
-        let roll = async |why: &str| match self.rollback(&svc.id, &row.name, &active, Some("roll".into()), true, false).await {
+        let roll = async |why: &str| match self.rollback(&svc.id, &row.name, &active, Some("roll".into()), true, false, None).await {
             Ok(d) => log.line(format!("{why}: moving its instances ({}) to trust the next before its proxy serves it", d.id)),
             Err(e) => {
                 self.intercept_renewing.lock().insert(key.to_string(), now + 60 * 60_000);

@@ -9156,6 +9156,16 @@ async fn a_roll_reference_variable_reads_its_environments_secret() {
     assert_eq!(call(&w.api, "GET", &base, None).await.1["needs_deploy"], true, "staging's folder moved");
     let (_, vars) = call(&w.api, "GET", &format!("{base}/variables"), None).await;
     assert!(!vars.to_string().contains("postgres://from-secrets"), "never shown: {vars}");
+    // A rollback across a changed reference puts its maker back with it (roll's own, asking as
+    // nobody): read as them again, never as the service, and nothing to re-save.
+    let d1 = d["id"].as_str().unwrap().to_string();
+    assert!(set(json!({"DATABASE_URL": "plain"})).await.0.is_success());
+    let (_, d2) = call(&w.api, "POST", &format!("{base}/redeploy"), Some(json!({}))).await;
+    assert_eq!(settled(&w, &id, "production", d2["id"].as_str().unwrap()).await["status"], "active");
+    let back = w.apps.rollback(&id, "production", &d1, Some("usr_bob".into()), false, false, None).await.unwrap();
+    assert_eq!(settled(&w, &id, "production", &back.id).await["status"], "active");
+    assert_eq!(w.apps.store.variable_makers(&id, "production").unwrap().get("DATABASE_URL").map(String::as_str), Some("operator@runtime:production"));
+    assert!(call(&w.api, "GET", &base, None).await.1["notices"].is_null(), "nothing to re-save");
     // One that doesn't resolve: the deploy fails, saying which.
     let (st, r) = set(json!({"OTHER": "roll://production/missing"})).await;
     assert!(st.is_success(), "{st} {r}");
