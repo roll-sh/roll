@@ -531,6 +531,9 @@ pub struct SstWriter {
     block: Vec<u8>,
     block_entries: usize,
     prev_key: Vec<u8>,
+    /// `add_row`'s key (user key + version) when it goes `add_from`'s way: one buffer for every
+    /// row, not one each.
+    row_key: Vec<u8>,
     /// Per block: last key, offset, length, entries.
     index: Vec<(Vec<u8>, u64, u32, u32)>,
     /// Writes format 2 (`FORMAT`): the store's files; a transaction's runs are format 1.
@@ -787,6 +790,7 @@ impl SstWriter {
             block: Vec::with_capacity(BLOCK_TARGET + 1024),
             block_entries: 0,
             prev_key: Vec::new(),
+            row_key: Vec::new(),
             index: Vec::new(),
             v2,
             zc: None,
@@ -1138,10 +1142,13 @@ impl SstWriter {
             && self.prev_key[ul..] == version[..]
             && self.b2.ts == Some(*version);
         if !fast {
-            let mut key = Vec::with_capacity(klen);
+            let mut key = std::mem::take(&mut self.row_key);
+            key.clear();
             key.extend_from_slice(ukey);
             key.extend_from_slice(version);
-            return self.add_from(&key, Some(value), None);
+            let r = self.add_from(&key, Some(value), None);
+            self.row_key = key;
+            return r;
         }
         #[inline(always)]
         fn varint(out: &mut Vec<u8>, v: usize) {
