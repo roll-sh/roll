@@ -134,7 +134,7 @@ async fn repo(toml: &str) -> (Arc<Code>, RepoRow, ChangesetId, tempfile::TempDir
 
 async fn ran(runner: &CheckRunner, code: &Code, repo: &RepoRow, cs: ChangesetId) -> Ran {
     let tree = Tree { code, repo: &repo.id, cs, stage: Stage::Change, trusted: true };
-    runner.run(repo, None, &tree, &code_preview::runner::queued("t")).await.unwrap()
+    runner.run(repo, None, &tree, &code_preview::runner::queued("t"), &code_control::ci::RunLog::discard()).await.unwrap()
 }
 
 fn couldnt(r: &Ran) -> (Cause, Option<About>) {

@@ -26,7 +26,7 @@ pub use fargate::{Fargate, FargateConfig};
 pub use isolation::{Isolation, Job, Kind};
 pub use pool::{Pool, PoolConfig};
 pub use preview::{PreviewConfig, Previews, route};
-pub use runner::CheckRunner;
+pub use runner::{CheckRunner, RunnerRates};
 pub use service::Service;
 
 use code_control::Code;

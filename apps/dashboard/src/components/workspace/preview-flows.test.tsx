@@ -48,3 +48,20 @@ it("makes a flow from a replay, then gives its typed value", async () => {
   expect(previewsApi.updateFlow).toHaveBeenCalledWith("prj_1", "pvf_1", { steps: [{ click: "#add" }, { type: [EMAIL, "ada@example.com"] }, { press: [EMAIL, "Enter"] }, "shot"], version: 1 });
   expect(await screen.findByRole("button", { name: /checkout.*3 steps/ })).not.toHaveTextContent("to give");
 });
+
+/** A flow that couldn't run on a copy of the data says so in the list, and why: what it wrote
+ * stayed in the preview's own data. */
+it("says when a flow ran on the preview's own data", async () => {
+  const ran = { preview: "pv_1", head: "cs_abcdef1", at: Date.now(), checkpoints: [{ page: "flow:checkout.1" }] };
+  vi.mocked(previewsApi.flows).mockResolvedValue({
+    flows: [
+      { ...flow, id: "pvf_own", name: "checkout", last_run: { ...ran, on_copy: false, own_data: "queue:jobs can't be copied" } },
+      { ...flow, id: "pvf_copy", name: "signup", last_run: { ...ran, on_copy: true } },
+    ],
+    log: [],
+  });
+  render(<Flows projectId="prj_1" />);
+  expect(await screen.findByRole("note")).toHaveTextContent("Ran on the preview's own data, so what it wrote stays there: queue:jobs can't be copied.");
+  expect(screen.getAllByRole("note")).toHaveLength(1);
+  expect(screen.getByRole("button", { name: /signup/ })).toHaveTextContent("on a copy of the data");
+});

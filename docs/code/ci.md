@@ -34,7 +34,9 @@ the Docker backend) and `crates/code-preview/src/runner.rs` (the checks runner o
 
 A check's summary says how it ran: `passed in 12.0s, warm, 3 paths written`, or
 `passed in 14.1s, cold: fresh = true`. The result carries its timings for metering: time
-queued, preparing (`sync`) and running, and time to the first output (`code_control::Timings`).
+queued, preparing (`sync`) and running, and time to the first output (`code_control::Timings`),
+and what its size costs where it ran (`Timings::billing`). Every run is a record with its whole
+output, and its cost: [ci-runs.md](ci-runs.md).
 
 ## The blessed state
 
@@ -351,6 +353,8 @@ environment), and code from outside the repo never sees it.
 | `ROLL_CODE_RUNNER_RUNTIME` | `auto` | `auto` (`runsc` when Docker has it), `default`, or a runtime's name |
 | `ROLL_CODE_RUNNER_CAPS` | `CHOWN,DAC_OVERRIDE,FOWNER,FSETID,SETUID,SETGID,KILL` | the capabilities check containers keep (`none`: none) |
 | `ROLL_CODE_RUNNER_CONCURRENCY` | `2` | on Fargate only: checks at once from one node (each its own task) |
+| `ROLL_CODE_RUNNER_RATES` | Fargate: AWS's for us-east-1 and eu-west-1; Docker: none (runs cost nothing) | what a vCPU-hour and a GB-hour cost the node's provider (`vcpu=USD,memory_gb=USD`): [ci-runs.md](ci-runs.md#metering) |
+| `ROLL_CODE_RUNNER_MARKUP_PERCENT` | `20` | roll's markup on that cost |
 
 ## On the fleet
 
@@ -377,9 +381,8 @@ Not done yet:
 - **Image pulls go to any host a tenant names**, from the daemon. Closing it takes an allowlist of
   registries (or a pull-through proxy roll controls) between the daemon and the network, with
   `PublicOnly` rules for a registry a tenant chooses.
-- run time metered per owner (the timings are there),
-- full logs with a live stream,
-- the runs API, MCP tools, `roll ci …` and the dashboard.
+- a page for runs and logs in the dashboard (run records, whole logs with a live stream, the runs
+  API, MCP tools, `roll code ci …` and metering are [ci-runs.md](ci-runs.md)).
 
 ## Measured
 

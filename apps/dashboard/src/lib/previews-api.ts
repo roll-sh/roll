@@ -945,7 +945,9 @@ export interface PreviewFlow {
   changed_at: number | null;
   version: number;
   to_give: number;
-  last_run: { preview: string; head: string; at: number; checkpoints: { page: string; step?: string }[] } | null;
+  /** `on_copy`: it ran on a copy of the preview's data, deleted after; `own_data`: why it ran on the
+   * preview's own data instead, where what it wrote stays (neither on a run from before copies). */
+  last_run: { preview: string; head: string; at: number; checkpoints: { page: string; step?: string }[]; on_copy?: boolean; own_data?: string } | null;
 }
 
 /** A make, change or delete of a project's flow. */

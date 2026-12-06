@@ -2295,16 +2295,33 @@ fn buildkitd_config() -> String {
 /// credentials file, in the builder's container.
 const LAYERS_SESSION: &str = "/run/roll-layers/credentials";
 
+/// Builders this process found as it wants them, running ([`isolated_builder`]): what they were
+/// checked for, and their container's id. While that container still runs, buildx isn't asked
+/// again (its `inspect` is a CLI start and a read of the builder's every node, each build).
+static READY: std::sync::LazyLock<Mutex<HashMap<String, (String, String)>>> = std::sync::LazyLock::new(Default::default);
+
 /// The builder on a build's network, made once for `proxy` (BuildKit pulls base images and
 /// fetches URLs through it too), its cache bounded ([`buildkitd_config`]); one for an older
 /// proxy address, or made before its cache was bounded (no `env.ROLL_CACHE`), goes. With the
 /// layer cache (`layers`), its BuildKit reads the session from [`LAYERS_SESSION`] and nothing
 /// else of AWS's (no config file, no metadata endpoint), and dials `direct` (the cache's relay)
-/// itself, not through the proxy; a builder made without those is made again.
-async fn isolated_builder(egress: &super::BuildEgress, layers: Option<&super::RemoteLayers>) -> anyhow::Result<()> {
+/// itself, not through the proxy; a builder made without those is made again. Whether its
+/// container runs already.
+async fn isolated_builder(egress: &super::BuildEgress, layers: Option<&super::RemoteLayers>) -> anyhow::Result<bool> {
     let wanted = format!("env.HTTPS_PROXY={}", egress.proxy);
     let bounded = format!("env.ROLL_CACHE={BUILDER_CACHE}");
     let direct = layers.and_then(|l| l.direct.as_deref());
+    let checked = format!("{wanted}\n{bounded}\n{direct:?}\n{}", layers.is_some());
+    let container = format!("buildx_buildkit_{}0", egress.builder);
+    // Checked before and still the same container, running: a builder removed (`buildx rm`) or
+    // made again by anyone has another, or none.
+    let known = READY.lock().get(&egress.builder).filter(|(c, _)| *c == checked).map(|(_, id)| id.clone());
+    if let Some(id) = known {
+        if docker(&["inspect", "-f", "{{.Id}} {{.State.Running}}", &container]).await.is_ok_and(|s| s == format!("{id} true")) {
+            return Ok(true);
+        }
+        READY.lock().remove(&egress.builder);
+    }
     if let Ok(info) = docker(&["buildx", "inspect", &egress.builder]).await {
         // `Driver Options: … env.HTTPS_PROXY="http://…"`.
         if info.contains(&format!("env.HTTPS_PROXY=\"{}\"", egress.proxy))
@@ -2312,8 +2329,14 @@ async fn isolated_builder(egress: &super::BuildEgress, layers: Option<&super::Re
             && direct.is_none_or(|d| info.contains(&format!("env.NO_PROXY=\"{d}\"")))
             && (layers.is_none() || info.contains(&format!("env.AWS_SHARED_CREDENTIALS_FILE=\"{LAYERS_SESSION}\"")))
         {
-            return Ok(());
+            // `Status:                running` (its one node's).
+            let running = info.lines().any(|l| l.trim_start().strip_prefix("Status:").is_some_and(|s| s.trim() == "running"));
+            if running && let Ok(id) = docker(&["inspect", "-f", "{{.Id}}", &container]).await {
+                READY.lock().insert(egress.builder.clone(), (checked, id));
+            }
+            return Ok(running);
         }
+        READY.lock().remove(&egress.builder);
         let _ = docker(&["buildx", "rm", "-f", &egress.builder]).await;
     }
     // buildx reads the file as it makes the builder.
@@ -2333,8 +2356,8 @@ async fn isolated_builder(egress: &super::BuildEgress, layers: Option<&super::Re
         args.extend(["--driver-opt", &session, "--driver-opt", "env.AWS_CONFIG_FILE=/dev/null", "--driver-opt", "env.AWS_EC2_METADATA_DISABLED=true"]);
     }
     match docker(&args).await {
-        Ok(_) => Ok(()),
-        Err(e) if e.to_string().contains("existing instance") => Ok(()),
+        Ok(_) => Ok(false),
+        Err(e) if e.to_string().contains("existing instance") => Ok(false),
         Err(e) => Err(e.context("a build's builder")),
     }
 }
@@ -2342,11 +2365,14 @@ async fn isolated_builder(egress: &super::BuildEgress, layers: Option<&super::Re
 /// The layer cache's session where `builder`'s BuildKit reads it ([`LAYERS_SESSION`], 0600 in its
 /// container, which no build step sees), through the container's stdin: never argv, a file on the
 /// host or the cache's attributes. Builds of one project on one builder share the file; each
-/// writes a session of that project's, and the newest stands.
-async fn hand_session(builder: &str, g: &crate::layer_cache::Grant) -> anyhow::Result<()> {
+/// writes a session of that project's, and the newest stands. `running`: its container runs
+/// already ([`isolated_builder`]).
+async fn hand_session(builder: &str, running: bool, g: &crate::layer_cache::Grant) -> anyhow::Result<()> {
     use tokio::io::AsyncWriteExt;
     // Its container runs from the first build on (`--bootstrap` starts it now).
-    docker(&["buildx", "inspect", "--bootstrap", builder]).await?;
+    if !running {
+        docker(&["buildx", "inspect", "--bootstrap", builder]).await?;
+    }
     let dir = LAYERS_SESSION.rsplit_once('/').map_or("/run", |(d, _)| d);
     let script = format!("umask 077 && mkdir -p {dir} && cat > {dir}/.new.$$ && mv {dir}/.new.$$ {LAYERS_SESSION}");
     let mut child = Command::new("docker")
@@ -2486,13 +2512,35 @@ impl DockerBuilder {
     }
 }
 
+/// The images a build's metadata file (`buildx --metadata-file`) says BuildKit built on: each
+/// material of its provenance that's a Docker image (`pkg:docker/<name>@<tag>?platform=…`,
+/// BuildKit's package URL of the reference), as `<name>:<tag>` and the digest it resolved to.
+/// Nothing for a material named by digest (its digest is its name) or not understood.
+fn resolved_images(metadata: &[u8]) -> Vec<(String, String)> {
+    let Ok(m) = serde_json::from_slice::<serde_json::Value>(metadata) else { return Vec::new() };
+    let decode = |s: &str| percent_encoding::percent_decode_str(s).decode_utf8().ok().map(|s| s.into_owned());
+    let materials = m["buildx.build.provenance"]["materials"].as_array().cloned().unwrap_or_default();
+    materials
+        .iter()
+        .filter_map(|x| {
+            let purl = x["uri"].as_str()?.strip_prefix("pkg:docker/")?;
+            let purl = purl.split(['?', '#']).next()?;
+            let (name, version) = purl.rsplit_once('@')?;
+            let (name, tag) = (decode(name)?, decode(version)?);
+            let hex = x["digest"]["sha256"].as_str()?;
+            let digest = (hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())).then(|| format!("sha256:{hex}"))?;
+            (!name.is_empty() && !tag.is_empty() && !tag.contains([':', '@', '/'])).then(|| (format!("{name}:{tag}"), digest))
+        })
+        .collect()
+}
+
 #[async_trait]
 impl Builder for DockerBuilder {
     fn name(&self) -> &'static str {
         "docker"
     }
 
-    async fn build(&self, job: &BuildJob, log: &LogSink, cancel: tokio_util::sync::CancellationToken) -> anyhow::Result<String> {
+    async fn build(&self, job: &BuildJob, log: &LogSink, cancel: tokio_util::sync::CancellationToken) -> anyhow::Result<super::Built> {
         let _slot = match self.slots.try_acquire() {
             Ok(s) => s,
             Err(_) if job.priority => match self.reserved.try_acquire() {
@@ -2520,6 +2568,7 @@ impl Builder for DockerBuilder {
         // file only rolld can read (a 0700 directory, removed when the build ends).
         let secrets = tempfile::Builder::new().prefix("roll-apps-build-").tempdir().context("a directory for the build's secrets")?;
         let args = super::build_args(job);
+        let metadata = secrets.path().join("metadata.json");
         let mut cmd = Command::new("docker");
         cmd.env_clear();
         for k in CLI_ENV {
@@ -2534,8 +2583,11 @@ impl Builder for DockerBuilder {
             // variables every package manager reads, BuildKit pulls and fetches through it, and
             // the image is loaded into the daemon's after.
             Some(e) => {
-                isolated_builder(e, job.remote_layers.as_ref()).await?;
+                let running = isolated_builder(e, job.remote_layers.as_ref()).await?;
                 cmd.args(["buildx", "build", "--builder", &e.builder, "--load", "--progress", "plain", "--file"]).arg(&dockerfile);
+                // What BuildKit resolved each image it built on to, from its own record of the
+                // build (its provenance's materials), which the build's steps can't write.
+                cmd.arg("--metadata-file").arg(&metadata).env("BUILDX_METADATA_PROVENANCE", "min");
                 for k in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
                     cmd.arg("--build-arg").arg(format!("{k}={}", e.proxy));
                 }
@@ -2548,7 +2600,7 @@ impl Builder for DockerBuilder {
                 // and `ignore-error` a write it can't make; a session it can't be handed skips
                 // the cache.
                 let layers = match &job.remote_layers {
-                    Some(r) => match hand_session(&e.builder, &r.grant).await {
+                    Some(r) => match hand_session(&e.builder, running, &r.grant).await {
                         Ok(()) => Some(r),
                         Err(err) => {
                             log.line(format!("the layer cache's session couldn't reach the builder ({err:#}): this build reads only this node's layers"));
@@ -2626,7 +2678,8 @@ impl Builder for DockerBuilder {
         }
         // The tag is the deployment's own (`roll-apps-<service>:<deployment>`), never moved.
         docker(&["image", "inspect", "-f", "{{.Id}}", &job.tag]).await?;
-        Ok(job.tag.clone())
+        let resolved = std::fs::read(&metadata).map(|m| resolved_images(&m)).unwrap_or_default();
+        Ok(super::Built { image: job.tag.clone(), resolved })
     }
 
     fn shares_caches(&self) -> bool {
@@ -2663,6 +2716,26 @@ impl Builder for DockerBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_builds_base_digests_come_from_its_provenance_materials() {
+        let hex = "be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb";
+        let m = serde_json::json!({ "buildx.build.provenance": { "materials": [
+            { "uri": "pkg:docker/node@22-slim?platform=linux%2Famd64", "digest": { "sha256": hex } },
+            { "uri": "pkg:docker/ghcr.io/acme/base@1.2?platform=linux%2Famd64", "digest": { "sha256": hex } },
+            { "uri": "pkg:docker/localhost%3A5000/x@1", "digest": { "sha256": hex } },
+            { "uri": "pkg:docker/alpine@sha256%3A0000", "digest": { "sha256": hex } },
+            { "uri": "pkg:docker/busybox@1", "digest": { "sha256": "short" } },
+            { "uri": "https://example.com/a.tar", "digest": { "sha256": hex } },
+        ] } });
+        let got = resolved_images(m.to_string().as_bytes());
+        let d = format!("sha256:{hex}");
+        assert_eq!(got, [("node:22-slim".to_string(), d.clone()), ("ghcr.io/acme/base:1.2".to_string(), d.clone()), ("localhost:5000/x:1".to_string(), d)]);
+        assert!(resolved_images(b"not json").is_empty());
+        // Matched to the Dockerfile's names however they're spelled.
+        assert!(crate::registry::same_image("node:22-slim", "docker.io/library/node:22-slim") && crate::registry::same_image("node", "node:latest"));
+        assert!(!crate::registry::same_image("node:22", "node:22-slim") && !crate::registry::same_image("ghcr.io/acme/base:1.2", "acme/base:1.2"));
+    }
 
     #[test]
     fn the_builder_sweep_removes_only_old_builders_of_no_project() {

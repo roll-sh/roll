@@ -191,8 +191,7 @@ impl Secrets {
     /// An elevation lookup that fails is an error: never issued as if nothing ended it.
     pub(crate) fn approval_for(&self, caller: &Caller, action: Action, at: &Scope<'_>) -> Result<Option<crate::access::Approval>> {
         let own = caller.approval.as_ref().filter(|a| a.until.is_some());
-        let person = if crate::access::is_person(&caller.principal) { Some(caller.principal.clone()) } else { caller.maker.clone().filter(|_| caller.principal.starts_with("token:")) };
-        let (Some(person), Some(grants)) = (person, &self.grants) else { return Ok(own.cloned()) };
+        let (Some(person), Some(grants)) = (caller.person_behind().map(str::to_string), &self.grants) else { return Ok(own.cloned()) };
         let live = grants.try_elevations(&person).map_err(|e| Error::Internal(format!("looking up a person's elevations: {e}")))?;
         // The request's own approval when it isn't one of the person's elevations (a token's
         // remembered rule): it let this request through. An elevation counts only where its rules
@@ -347,9 +346,10 @@ impl Secrets {
     }
 
     /// The exports (`(env_id, path, to_project)`) matching `filter` whose maker may no longer manage
-    /// the folder they share: they count for nothing (`crate::exports::exported`). An export is
-    /// bound to whoever made it (a token: until it ends, or its person leaves), checked on every
-    /// read that crosses it.
+    /// the folder they share, on their standing rules (D16: sharing decides who reads it, so an
+    /// elevation never keeps one alive, nor brings one back on a later elevation): they count for
+    /// nothing (`crate::exports::exported`). An export is bound to whoever made it (a person, a
+    /// token with no person until it ends), checked on every read that crosses it.
     pub(crate) fn dead_exports(&self, filter: &str, arg: &str) -> Result<crate::exports::Dead> {
         let rows: Vec<(String, String, String, String, String, String)> = self.db.read(|c| {
             c.query(
@@ -360,7 +360,7 @@ impl Secrets {
         })?;
         let mut dead = crate::exports::Dead::default();
         for (env, path, to, by, project, slug) in rows {
-            if !self.maker_reaches(&by, &[(Action::Admin, Scope::at(&project, &slug, &path))])? {
+            if !self.maker_stands(&by, &[(Action::Admin, Scope::at(&project, &slug, &path))])? {
                 dead.exports.insert((env, path, to));
             }
         }
@@ -450,6 +450,21 @@ impl Secrets {
         c = c.acting_as(name.to_string());
         c.maker = Some(by.to_string());
         Ok(c)
+    }
+
+    /// Whether what `by` made (a share, a secret request, a lease) is `caller`'s own to end: made by
+    /// the caller itself, or by the person behind it ([`Caller::person_behind`]) through any of
+    /// their ways in ([`Secrets::made_by`], a gone token included). A share `roll secrets share`
+    /// made through `roll login` is theirs in the dashboard too, and after `roll logout`. A caller
+    /// with no person counts only as itself.
+    pub(crate) fn yours(&self, by: &str, caller: &Caller) -> Result<bool> {
+        if by == caller.did() {
+            return Ok(true);
+        }
+        match caller.person_behind() {
+            Some(person) => self.made_by(by, person),
+            None => Ok(false),
+        }
     }
 
     /// Who made `by` in the end: an identity's maker, a token's person (a roll-access grant made by

@@ -130,6 +130,7 @@ export function OwnerSettings({ owner, repos, info, org }: { owner: Owner; repos
             ...(org ? ORG_SECTIONS.filter(([id]) => id !== "danger" || org.role == null || org.role === "owner") : []),
             ["review-apps", "Review apps"],
             ["billing", "Review spend"],
+            ["ci-usage", "CI run time"],
           ].map(([id, label]) => (
             <li key={id}>
               <a href={`#${id}`} className={item}>

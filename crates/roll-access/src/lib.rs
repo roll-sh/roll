@@ -583,6 +583,10 @@ pub struct DecoyUse {
 }
 
 type DecoyHook = Box<dyn Fn(&DecoyUse) + Send + Sync>;
+
+/// What else a person's cut-off ends, in another product ([`Access::on_person_revoked`]): given the
+/// person and who cut them off, how many it ended.
+type PersonHook = Box<dyn Fn(String, String) -> roll_auth::BoxFuture<'static, std::result::Result<usize, String>> + Send + Sync>;
 /// What follows an elevation's start (`false`) or end (`true`), from its outbox
 /// ([`Access::on_elevation`]); an error has it told again.
 type ElevationHook = Box<dyn Fn(&store::ElevationRow, bool) -> std::result::Result<(), String> + Send + Sync>;
@@ -773,6 +777,8 @@ pub struct Access {
     revokers: std::sync::RwLock<Vec<(&'static str, Revoker)>>,
     /// Who else hears a decoy's use ([`Access::on_decoy`]).
     decoy_hooks: std::sync::RwLock<Vec<DecoyHook>>,
+    /// What else a person's cut-off ends, by name ([`Access::on_person_revoked`]).
+    person_hooks: std::sync::RwLock<Vec<(&'static str, PersonHook)>>,
     pub(crate) elevation_hooks: std::sync::RwLock<Vec<ElevationHook>>,
     /// Grants' request limits on this node.
     pub limiter: rate::Limiter,
@@ -834,7 +840,7 @@ impl Access {
 
     /// On a database already open (tests: `code_sql::Db::open_or_test`, so they run on Postgres too).
     pub fn with_db(db: code_sql::Db, config: Config, resolvers: Resolvers) -> Result<Arc<Access>> {
-        Ok(Arc::new(Access { store: Store::with_audit_key(db, config.audit_key.clone())?, config, resolvers, chat: Default::default(), nodes: Default::default(), revokers: Default::default(), decoy_hooks: Default::default(), elevation_hooks: Default::default(), limiter: Default::default(), sinks: Default::default(), event_hooks: Default::default(), people: Default::default(), workspace: Default::default(), mail_gate: Default::default(), github_keys: Default::default(), registrations: Default::default(), oidc_fetch: Default::default(), oidc_keys: Default::default(), sign_ins: Default::default(), device_starts: Default::default(), device_guesses: Default::default(), dpop_seen: Default::default(), policy_cache: Default::default(), patterns: Default::default(), lifetime_cap: Default::default() }))
+        Ok(Arc::new(Access { store: Store::with_audit_key(db, config.audit_key.clone())?, config, resolvers, chat: Default::default(), nodes: Default::default(), revokers: Default::default(), decoy_hooks: Default::default(), person_hooks: Default::default(), elevation_hooks: Default::default(), limiter: Default::default(), sinks: Default::default(), event_hooks: Default::default(), people: Default::default(), workspace: Default::default(), mail_gate: Default::default(), github_keys: Default::default(), registrations: Default::default(), oidc_fetch: Default::default(), oidc_keys: Default::default(), sign_ins: Default::default(), device_starts: Default::default(), device_guesses: Default::default(), dpop_seen: Default::default(), policy_cache: Default::default(), patterns: Default::default(), lifetime_cap: Default::default() }))
     }
 
     /// The resource of `kind` named `id`, with its project and environment filled in.
@@ -1076,6 +1082,25 @@ impl Access {
     /// that stopped first, has it run again (`store::CLAIM_MS`).
     pub fn on_elevation(&self, f: impl Fn(&store::ElevationRow, bool) -> std::result::Result<(), String> + Send + Sync + 'static) {
         self.elevation_hooks.write().unwrap_or_else(|e| e.into_inner()).push(Box::new(f));
+    }
+
+    /// Something else a person's cut-off ends ([`Access::revoke_person`]), named for its answer's
+    /// counts (`sessions`: roll accounts' sign-ins; `upstream_sign_ins`: their own sign-ins to the
+    /// MCP gateway's upstreams). `f` gets the person and who cut them off, says how many it ended,
+    /// and is idempotent: a cut-off that failed part way is called again.
+    pub fn on_person_revoked(&self, name: &'static str, f: impl Fn(String, String) -> roll_auth::BoxFuture<'static, std::result::Result<usize, String>> + Send + Sync + 'static) {
+        self.person_hooks.write().unwrap_or_else(|e| e.into_inner()).push((name, Box::new(f)));
+    }
+
+    /// The hooks' names, in the order they run.
+    pub(crate) fn person_hook_names(&self) -> Vec<&'static str> {
+        self.person_hooks.read().unwrap_or_else(|e| e.into_inner()).iter().map(|(n, _)| *n).collect()
+    }
+
+    /// Run the cut-off hook `name` for `user`, by `by` (none registered: `None`).
+    pub(crate) fn person_hook(&self, name: &str, user: &str, by: &str) -> Option<roll_auth::BoxFuture<'static, std::result::Result<usize, String>>> {
+        let hooks = self.person_hooks.read().unwrap_or_else(|e| e.into_inner());
+        hooks.iter().find(|(n, _)| *n == name).map(|(_, f)| f(user.to_string(), by.to_string()))
     }
 
     /// A product that plants decoys of its own (roll secrets' decoy keys) hears each use, after the
@@ -2550,6 +2575,10 @@ impl roll_auth::Grants for Access {
     /// `None` once they can't sign in. Blocking; never cached.
     fn owner(&self, id: &str) -> Option<Option<String>> {
         self.store.get(id).ok().map(|g| g.user)
+    }
+
+    fn try_grants_of(&self, user: &str) -> std::result::Result<Vec<String>, String> {
+        self.store.grant_ids_of(user).map(|ids| ids.into_iter().collect()).map_err(|e| e.to_string())
     }
 
     fn session(&self, user: &str) -> Option<roll_auth::Grant> {

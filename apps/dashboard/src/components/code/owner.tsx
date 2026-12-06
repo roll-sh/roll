@@ -5,6 +5,7 @@ import { canWrite } from "@/lib/queue";
 import { btn, Confirm, CopyButton, ErrorNote, input, panel, Panel, primary, useCopy } from "../ui";
 import { Monogram } from "../repo/avatar";
 import { BillingUsage, PricingPanel, ProviderCard } from "./billing";
+import { CiUsagePanel } from "./ci-tab";
 import { AccessTokens, ConnectAgent } from "./connect-agent";
 import { DeliveryLog } from "./deliveries";
 import { HostConnections } from "./host-connections";
@@ -52,6 +53,7 @@ export function OwnerPanels({
       {manage && (
         <div id="billing" className="scroll-mt-24 space-y-4">
           <BillingUsage owner={owner} busy={busy} run={run} />
+          <CiUsagePanel owner={owner} />
           <ProviderCard owner={owner} busy={busy} run={run} />
         </div>
       )}

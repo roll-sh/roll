@@ -755,6 +755,24 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         let a = access.clone();
         offboarding.on_offboarded("access.approvals", Box::new(move |user| a.person_offboarded(user).map(|_| ()).map_err(|e| e.to_string())));
     }
+    // An admin cutting a person off (docs/permissions.md, "Cutting a person off"): after their
+    // tokens and connections, their sessions end (sign out everywhere), unless the call keeps them.
+    {
+        let accounts = accounts.clone();
+        access.on_person_revoked("sessions", move |user, _by| {
+            let a = accounts.clone();
+            Box::pin(async move {
+                tokio::task::spawn_blocking(move || match a.revoke_sessions(&user) {
+                    Ok(n) => Ok(n),
+                    // Nobody by that id signs in: no session to end.
+                    Err(roll_accounts::Error::NotFound(_)) => Ok(0),
+                    Err(e) => Err(e.to_string()),
+                })
+                .await
+                .map_err(|e| e.to_string())?
+            })
+        });
+    }
     // SCIM's groups are the workspace's (docs/members-v1-1.md): a person's grant reads their
     // group roles in the same query as their memberships.
     accounts.set_directory(std::sync::Arc::new(workspace::Directory(workspace.clone())));
@@ -989,6 +1007,13 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
                 }
             });
         }));
+        // An admin cutting a person off (docs/permissions.md, "Cutting a person off"): their own
+        // sign-ins to upstream MCP servers end, each connection's audit row naming who did it.
+        let gw = g.clone();
+        access.on_person_revoked("upstream_sign_ins", move |user, by| {
+            let g = gw.clone();
+            Box::pin(async move { g.drop_person(&user, &by).await })
+        });
         // Someone who can't sign in any more (disabled or deleted): their own sign-ins to upstream
         // MCP servers end, and the authorization servers are told (docs/mcp.md, "A person's own
         // sign-in"). A demoted admin keeps theirs: it never rested on being an admin.
@@ -1358,6 +1383,10 @@ async fn start_code(
         ..code_control::Config::local(home.to_path_buf())
     };
     args.code.apply(&mut code_config, &args.public_host, args.api)?;
+    // roll CI's runs cost what their provider charges plus roll's markup (docs/code/ci-runs.md).
+    if let Some(m) = std::env::var("ROLL_CODE_RUNNER_MARKUP_PERCENT").ok().filter(|v| !v.trim().is_empty()) {
+        code_config.ci_runs.markup = code_control::pricing::Markup::parse(&m).ok_or_else(|| anyhow::anyhow!("ROLL_CODE_RUNNER_MARKUP_PERCENT is a whole number of percent up to 1000, not {m:?}"))?;
+    }
     if args.code.cluster.system_db_connections.is_some()
         && let Some(d) = code_config.database.as_mut()
     {
@@ -1433,6 +1462,17 @@ async fn start_code(
         _ => code_preview::CheckRunner::new(isolation.clone(), args.code_runner_concurrency),
     }
     .with_secrets(std::sync::Arc::new(secrets.clone()));
+    // What a run costs where it runs: AWS's rates on Fargate, the operator's on their own node.
+    let runner = match code_preview::RunnerRates::from_lookup(isolation.name(), |k| std::env::var(k).ok())? {
+        Some(r) => {
+            info!(vcpu_hour_nanos = r.rates.vcpu, gb_hour_nanos = r.rates.memory_gb, markup = code.config.ci_runs.markup.0, "roll code: CI runs metered");
+            runner.with_rates(r)
+        }
+        None => {
+            info!("roll code: CI runs cost nothing here (no runner rates: ROLL_CODE_RUNNER_RATES)");
+            runner
+        }
+    };
     code.set_secret_env(std::sync::Arc::new(secrets));
     let checks = code_preview::start(&code, std::sync::Arc::new(runner), previews.clone());
     Ok(CodeNode { code, previews, isolation, _checks: checks })

@@ -109,7 +109,7 @@ impl PlanLimit {
             Some("vm_memory_gb") => "the plan's limit on VM memory awake at once is reached",
             Some("tiers") => "the plan doesn't include this tier (VMs)",
             Some("max_shared" | "max_vm") => "this size is larger than the plan allows",
-            Some("max_disk_gb") => "this disk is larger than the plan allows",
+            Some("max_disk_gb") => "this size's disk is larger than the plan allows",
             Some("creates_per_minute") => "the plan's limit on machines made a minute is reached",
             Some("creates_per_day") => "the plan's limit on machines made a day is reached",
             Some("spend_cap") => "this month's spend cap is reached",

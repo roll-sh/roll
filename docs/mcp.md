@@ -3228,7 +3228,7 @@ previews are listed once those products are on.
 | `access_send_feedback` | Tell roll's operator what got in the way (what it was doing, what happened, what it expected): kept on the alert feed as `agent_feedback`, withheld in lockdown, 20 an hour per token. Changes nothing. | `POST /v1/access/feedback` |
 | `access_checkup` | The live tokens that need attention (everything, never expires, unused, narrower, roams), most serious first, each with its fix. A person's are their own. | `GET /v1/access/checkup` |
 | `access_who_can` | Who can do one action on one resource: every token, connection, machine client, enterprise app, workload, person (by project role), admin and the operator, allow or ask, with the rule or role that gives it (names only; admin, a person sees their own). | `GET /v1/access/reach` |
-| `access_list_tokens` | Tokens and OAuth connections you may see (rules, expiry, last use; never a secret). | `GET /v1/access/tokens` |
+| `access_list_tokens` | Tokens and OAuth connections you may see (rules, expiry, last use; never a secret); `user` for one person's. | `GET /v1/access/tokens` |
 | `access_get_token` | One token. | `GET /v1/access/tokens/{id}` |
 | `access_tighten_token` | A token's rules narrowed to what it used (a proposal; applying it is the operator's). | `GET /v1/access/tokens/{id}/tighten` |
 | `access_suspend_token` | Suspend a token now, everything kept: refused with 401 `suspended` until a person resumes it ([permissions](permissions.md#suspending-a-grant)). Admin on access over a token it covers, or one its person owns or sponsors. | `POST /v1/access/tokens/{id}/suspend` |
@@ -3534,10 +3534,10 @@ previews are listed once those products are on.
 | `secrets_order_environments` | The environments' order. | `PUT /v1/secrets/projects/{project}/environments/order` |
 | `secrets_create_folder` | Make a folder. | `POST /v1/secrets/projects/{project}/environments/{env}/folders` |
 | `secrets_delete_folder` | Delete a folder and its keys. | `DELETE /v1/secrets/projects/{project}/environments/{env}/folders` |
-| `secrets_set_imports` | What a folder imports from, replacing the list. | `PUT /v1/secrets/projects/{project}/environments/{env}/imports` |
+| `secrets_set_imports` | What a folder imports from, replacing the list (on a protected or approval-guarded folder, a person's own call: `needs_session`). | `PUT /v1/secrets/projects/{project}/environments/{env}/imports` |
 | `secrets_set_required` | The keys every environment needs, replacing the list. | `PUT /v1/secrets/projects/{project}/required` |
 | `secrets_apply_changes` | Set and delete several keys in one change. | `POST /v1/secrets/projects/{project}/environments/{env}/changes` |
-| `secrets_revoke_share` | Revoke a one-off share link. | `DELETE /v1/secrets/projects/{project}/shares/{id}` |
+| `secrets_revoke_share` | Revoke a one-off share link (its maker's, from any of their sessions and tokens, or an admin's). | `DELETE /v1/secrets/projects/{project}/shares/{id}` |
 | `secrets_create_transit_key` | Make a transit key (roll's own material). | `POST /v1/secrets/projects/{project}/transit` |
 | `secrets_rotate_transit_key` | A new version of a transit key. | `POST /v1/secrets/projects/{project}/transit/{name}/rotate` |
 | `secrets_update_transit_key` | The oldest version that still decrypts. | `PATCH /v1/secrets/projects/{project}/transit/{name}` |
@@ -3620,7 +3620,7 @@ previews are listed once those products are on.
 | `secrets_end_placeholder` | End one placeholder now. | `DELETE /v1/secrets/projects/{project}/placeholders/{id}` |
 | `secrets_end_consumer_placeholders` | End every live placeholder a consumer holds. | `DELETE /v1/secrets/projects/{project}/placeholders?consumer=` |
 | `secrets_list_leases` | A project's live leases on dynamic credentials, never a credential. | `GET /v1/secrets/projects/{project}/leases` |
-| `secrets_end_lease` | End a dynamic credential's lease now (one's own with reveal). | `DELETE /v1/secrets/projects/{project}/leases/{id}` |
+| `secrets_end_lease` | End a dynamic credential's lease now (one issued to its person, from any of their sessions and tokens, with reveal; another's with delete). | `DELETE /v1/secrets/projects/{project}/leases/{id}` |
 | `secrets_credential_check` | A credential found in code that the project doesn't hold: its kind, whether it was live when last checked, its account and rotator (never its value). | `GET /v1/secrets/projects/{project}/unstored/{fingerprint}` |
 | `secrets_get_values` | All of an environment's values at once, resolved, as one reveal (`dynamic=false` leaves dynamic keys out). | `GET /v1/secrets/projects/{project}/environments/{env}/values` |
 | `secrets_health` | What needs fixing in a project's secrets, by name, in the environments you may read: expired, missing, exposed, weak, expiring, stale, unread, rotations or revocations failing, certificates expiring, public (`code`: keys no repository mentions). | `GET /v1/secrets/projects/{project}/health` |
