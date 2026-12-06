@@ -1271,7 +1271,15 @@ async fn a_log_takes_nothing_until_it_has_the_secret_values() {
     let (_, log) = api(&a.code, "GET", &format!("/v1/code/repos/acme/web/ci/runs/{n}/log")).await;
     let (_, run) = api(&a.code, "GET", &format!("/v1/code/repos/acme/web/ci/runs/{n}")).await;
     assert_eq!(log["text"].as_str(), Some(format!("{first}token ***\nagain ***\n").as_str()), "{log}");
-    assert!(streamed.contains("token ***") && !streamed.contains("slow-secret"), "{streamed}");
+    // The follower's pieces, joined: what was stored.
+    let followed: String = streamed
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .filter_map(|d| serde_json::from_str::<Value>(d).ok())
+        .filter_map(|v| v["text"].as_str().map(str::to_string))
+        .collect();
+    assert_eq!(followed, format!("{first}token ***\nagain ***\n"), "{streamed}");
+    assert!(!streamed.contains("slow-secret"), "{streamed}");
     assert!(!run["summary"].as_str().unwrap().contains("slow-secret") && run["log"]["incomplete"] == false, "{run}");
 }
 
