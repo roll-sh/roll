@@ -7807,7 +7807,9 @@ struct InnerStats {
 /// The tuples a Hash puts in its table, (hash value, t_len) in the order they come: a
 /// Parallel Hash's Memory Usage in EXPLAIN (`hashjoin::parallel_memory_kb`).
 struct HashTuples {
-    /// The tuple's columns in the Hash's target list order (`HashJoinNode::hash_order`).
+    /// The hashed rows' column types, and the tuple's columns in the Hash's target list
+    /// order (`HashJoinNode::hash_order`).
+    types: Vec<crate::types::DataType>,
     order: Vec<usize>,
     ktypes: Vec<crate::types::DataType>,
     keep_nulls: bool,
@@ -7816,11 +7818,43 @@ struct HashTuples {
     out: Vec<(u32, u32)>,
 }
 
+impl HashTuples {
+    /// A row of keys `k` (as evaluated, not normalised) hashed: a NULL key's only when the
+    /// join keeps the hashed side's unmatched rows.
+    fn push(&mut self, k: &[Value], r: &[Value], ctx: &ExecCtx) {
+        if self.keep_nulls || !k.iter().any(Value::is_null) {
+            self.out.push((super::pghash::combine(k, &self.ktypes, Some(&self.cat)), self.lens.of(r, &self.types, &self.order, ctx) as u32));
+        }
+    }
+
+    /// Kept for EXPLAIN under the hashed side's nodes (`hashed_keys`).
+    fn record(self, plan: &Arc<Plan>, instr: &super::Instr) {
+        let tuples: Arc<[(u32, u32)]> = self.out.into();
+        for k in hashed_keys(plan) {
+            instr.hash_tuples.borrow_mut().entry(k).or_default().push(tuples.clone());
+        }
+    }
+}
+
+/// The nodes EXPLAIN may key a Hash of `plan`'s rows by: its own, and those below its Sorts
+/// and projections (EXPLAIN's plan may hash a relation where this one merges, its node
+/// keyed by the scan).
+fn hashed_keys(plan: &Arc<Plan>) -> Vec<usize> {
+    let mut keys = vec![Arc::as_ptr(plan) as usize];
+    let mut p: &Plan = plan;
+    while let Plan::Sort { input, .. } | Plan::Project { input, .. } = p {
+        keys.push(Arc::as_ptr(input) as usize);
+        p = input;
+    }
+    keys
+}
+
 impl InnerStats {
     /// A hash join's inner rows under EXPLAIN ANALYZE (`join`'s, whole rows of `plan`).
     fn new(join: &HashJoinNode, plan: &Plan, ctx: &ExecCtx) -> InnerStats {
         let types = crate::sql::paths::analyzejoins::col_types(plan);
         let tuples = HashTuples {
+            types: types.clone(),
             order: join.hash_order(types.len(), join.inner_cols().as_deref()),
             ktypes: key_types(&join.rkeys),
             keep_nulls: matches!(join.kind, JoinKind::Right | JoinKind::Full),
@@ -7833,10 +7867,7 @@ impl InnerStats {
 
     fn add(&mut self, r: &[Value], keys: &[Expr], ctx: &ExecCtx) -> Result<()> {
         let k = eval_all(keys, r, ctx)?;
-        let t = &mut self.tuples;
-        if t.keep_nulls || !k.iter().any(Value::is_null) {
-            t.out.push((super::pghash::combine(&k, &t.ktypes, Some(&t.cat)), t.lens.of(r, &self.types, &t.order, ctx) as u32));
-        }
+        self.tuples.push(&k, r, ctx);
         *self.counts.entry(format!("{k:?}")).or_default() += 1;
         let text = |v: &Value, ty: &crate::types::DataType| crate::types::text::format_value(v, ty, ctx.fmt());
         for ((v, ty), b) in r.iter().zip(&self.types).zip(self.bytes.iter_mut()) {
@@ -7852,17 +7883,10 @@ impl InnerStats {
         let Some(instr) = ctx.instr.borrow().clone() else { return };
         let max = self.counts.values().copied().max().unwrap_or(0);
         // (The bunching and the values' sizes under the inner relation's own nodes too, below a merge
-        // join's Sort and the projection over its scan: EXPLAIN's plan may hash that
-        // relation where this one merges, its node keyed by the scan.)
-        let mut keys = vec![Arc::as_ptr(plan) as usize];
-        let mut p: &Plan = plan;
-        while let Plan::Sort { input, .. } | Plan::Project { input, .. } = p {
-            keys.push(Arc::as_ptr(input) as usize);
-            p = input;
-        }
-        let tuples: Arc<[(u32, u32)]> = self.tuples.out.into();
+        // join's Sort and the projection over its scan: `hashed_keys`.)
+        let keys = hashed_keys(plan);
+        self.tuples.record(plan, &instr);
         for k in keys {
-            instr.hash_tuples.borrow_mut().entry(k).or_default().push(tuples.clone());
             instr.update(k, |s| {
                 s.hash_max_group = s.hash_max_group.max(max);
                 s.hash_rows += self.rows;
@@ -7922,6 +7946,12 @@ struct HashJoinNode {
     /// such a join); `merge_ended` once an outer row passes them.
     merge_end: Option<Option<(Vec<SortKey>, Vec<Value>)>>,
     merge_ended: bool,
+    /// Under EXPLAIN ANALYZE, the outer rows as a Hash of them would hold them
+    /// (`HashTuples`), until the outer side ends: EXPLAIN shows the sides the other way
+    /// round when its costs say so, PostgreSQL hashing these rows.
+    outer_tuples: Option<HashTuples>,
+    /// `msim` or `outer_tuples` may be set: the probe's per-row work for them.
+    rare: bool,
     /// The planner's estimate of the inner side (rows, width), which sizes PostgreSQL's
     /// table: a planned hash join's table is modelled (`hashjoin`), and batched past
     /// hash_mem.
@@ -8131,6 +8161,8 @@ impl HashJoinNode {
             kbuf: Vec::new(),
             outer_first: meta.outer_first,
             merge_end: None,
+            outer_tuples: None,
+            rare: meta.method == Some(crate::sql::plan::JoinMethod::Merge),
             merge_ended: false,
             inner_est: meta.hash_inner.filter(|_| meta.method != Some(crate::sql::plan::JoinMethod::Merge)),
             msim: (meta.method == Some(crate::sql::plan::JoinMethod::Merge)
@@ -8177,6 +8209,7 @@ impl HashJoinNode {
         if let Some(est) = self.inner_est {
             return self.build_hashed(est, ctx);
         }
+        self.start_outer_tuples(ctx);
         // (The inner columns the output and condition read, and the keys': the inner rows are
         // read with only those, the keys over them.)
         let narrow = self.inner_narrow(4, ctx);
@@ -8476,9 +8509,47 @@ impl HashJoinNode {
         first.chain(rest).collect()
     }
 
+    /// Under EXPLAIN ANALYZE, the outer rows as a Hash of them would hold them
+    /// (`outer_tuples`; whether EXPLAIN hashes them is its own): their columns read above
+    /// or by the keys, those read above first.
+    fn start_outer_tuples(&mut self, ctx: &ExecCtx) {
+        if !ctx.instrumented() {
+            return;
+        }
+        let types = crate::sql::paths::analyzejoins::col_types(&self.left_plan);
+        let up = |c: usize| self.keep.as_ref().is_none_or(|m| m.get(c).copied().unwrap_or(false));
+        let mut read: Vec<bool> = (0..types.len()).map(up).collect();
+        if !self.lkeys.iter().all(|e| super::need::mark(e, &mut read)) {
+            read.iter_mut().for_each(|r| *r = true);
+        }
+        let first = (0..types.len()).filter(|&c| read.get(c).copied().unwrap_or(false) && up(c));
+        let rest = (0..types.len()).filter(|&c| read.get(c).copied().unwrap_or(false) && !up(c));
+        self.rare = true;
+        self.outer_tuples = Some(HashTuples {
+            order: first.chain(rest).collect(),
+            types,
+            ktypes: key_types(&self.lkeys),
+            // (PostgreSQL's Right / Full join keeps its hashed side's unmatched rows.)
+            keep_nulls: matches!(self.kind, JoinKind::Left | JoinKind::Full),
+            cat: ctx.catalog(),
+            lens: Default::default(),
+            out: Vec::new(),
+        });
+    }
+
+    /// The outer side ended: its rows' tuples kept for EXPLAIN (`start_outer_tuples`).
+    fn end_outer_tuples(&mut self, ctx: &ExecCtx) {
+        if let Some(t) = self.outer_tuples.take()
+            && let Some(instr) = ctx.instr.borrow().clone()
+        {
+            t.record(&self.left_plan, &instr);
+        }
+    }
+
     /// A planned hash join's build: the inner rows go into PostgreSQL's table as its Hash
     /// puts them there (`hashjoin::HashTable`), into batches past hash_mem.
     fn build_hashed(&mut self, est: (f64, u32), ctx: &ExecCtx) -> Result<()> {
+        self.start_outer_tuples(ctx);
         // (create_hashjoin_plan's skew column: one clause, over an outer column.)
         let useskew = skew_column(&self.lkeys).is_some_and(|c| crate::sql::explain::pwagg::origin(&self.left_plan, c).is_some());
         // (A Parallel Hash's table is shared by the participants: their combined hash_mem
@@ -8745,9 +8816,19 @@ impl HashJoinNode {
                     Some(r) => r,
                     None => match self.left.next(ctx)? {
                         Some(r) => r,
-                        None => return Ok(None),
+                        None => {
+                            if let Some(t) = self.outer_tuples.take()
+                                && let Some(instr) = ctx.instr.borrow().clone()
+                            {
+                                t.record(&self.left_plan, &instr);
+                            }
+                            return Ok(None);
+                        }
                     },
                 };
+                if let Some(t) = &mut self.outer_tuples {
+                    t.push(&eval_all(&self.lkeys, &r, ctx)?, &r, ctx);
+                }
                 // (One key that is a column: hashed where it is, no vector made for it.)
                 let h = match &self.lkeys[..] {
                     [Expr::Col(c, _)] if *c < r.len() => {
@@ -9022,8 +9103,16 @@ impl HashJoinNode {
                         for (e, n) in self.lkeys.iter().zip(&self.lnorm) {
                             k.push(super::pipe::norm(eval(e, &l, ctx)?, *n));
                         }
-                        if self.msim.is_some() {
-                            self.merge_reads(Some(&k), Some(&l[..]), ctx)?;
+                        // (EXPLAIN ANALYZE's per-row work, a merge join's walk or the outer
+                        // rows' tuples (`next_outer` has them when batched): one test a row
+                        // otherwise.)
+                        if self.rare {
+                            if !batched && let Some(t) = &mut self.outer_tuples {
+                                t.push(&eval_all(&self.lkeys, &l, ctx)?, &l, ctx);
+                            }
+                            if self.msim.is_some() {
+                                self.merge_reads(Some(&k), Some(&l[..]), ctx)?;
+                            }
                         }
                         if self.merge
                             && matches!(self.kind, JoinKind::Inner | JoinKind::Semi)
@@ -9038,6 +9127,7 @@ impl HashJoinNode {
                         self.cur = Some((l, span, 0, false));
                     }
                     None => {
+                        self.end_outer_tuples(ctx);
                         if matches!(self.kind, JoinKind::Right | JoinKind::Full) {
                             // (The rows the workers matched, with the ones matched here.)
                             if let Some(m) = self.shared_matched.take() {
