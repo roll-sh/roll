@@ -367,7 +367,7 @@ pub(crate) struct Assets {
 }
 
 impl Assets {
-    /// The stage's text, after the syntax line of the Dockerfile it goes in.
+    /// The stage's text, at the top of the Dockerfile it goes in.
     pub(crate) fn render(&self, c: &crate::Commands<'_>) -> String {
         let mut df = Df::new(c);
         self.node.base(&mut df, "assets-base");
@@ -375,7 +375,7 @@ impl Assets {
         df.line("COPY . .");
         df.run(&self.node.caches(), &self.node.install());
         df.run(&[], &format!("{} && rm -rf node_modules", self.build));
-        df.finish().trim_start_matches("# syntax=docker/dockerfile:1\n").to_string()
+        df.finish()
     }
 }
 

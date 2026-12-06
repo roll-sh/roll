@@ -421,7 +421,7 @@ impl Builder for CodeBuild {
         "codebuild"
     }
 
-    async fn build(&self, job: &BuildJob, log: &LogSink, cancel: CancellationToken) -> anyhow::Result<String> {
+    async fn build(&self, job: &BuildJob, log: &LogSink, cancel: CancellationToken) -> anyhow::Result<super::Built> {
         let svc = job.service.strip_prefix("svc_").unwrap_or(&job.service);
         let id = format!("{svc}-{}-{}", job.deployment.strip_prefix("dep_").unwrap_or(&job.deployment), crate::model::random(6));
         // The variables, sealed in a secret of this build's own.
@@ -462,7 +462,7 @@ impl Builder for CodeBuild {
         {
             warn!(secret = %name, error = %aws_sdk_secretsmanager::error::DisplayErrorContext(e), "apps: deleting a build's variables");
         }
-        r
+        r.map(|image| super::Built { image, resolved: Vec::new() })
     }
 
     /// An uploaded image (its names already taken out), loaded and pushed by a CodeBuild run of
