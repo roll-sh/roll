@@ -1082,6 +1082,7 @@ impl Secrets {
     /// route's. Keys that aren't there any more are skipped, so a retry is safe. `Ok(n)`: how many
     /// went (0: none was there, or the environment or project is gone). `Err(kept)`: none went,
     /// and why, in roll secrets' words (never a value). `retire_now`: [`Op::Delete`]'s.
+    #[allow(clippy::too_many_arguments)]
     pub fn delete_keys_as_maker(&self, project: &str, env: &str, path: &str, keys: &[String], by: &str, why: &str, retire_now: bool) -> Result<std::result::Result<usize, Kept>> {
         let path = names::path(path)?;
         let caller = match self.maker_caller(by, why) {
@@ -1091,9 +1092,9 @@ impl Secrets {
         };
         // A key deleted meanwhile fails the write (`NotFound`): look again, a few times.
         for _ in 0..3 {
-            let there: Vec<String> = match self.db.read(|c| {
+            let there: Vec<String> = match self.db.read(|c| -> Result<Vec<String>> {
                 let e = by_slug(c, project, env)?;
-                c.query("SELECT key FROM secrets WHERE env_id = ? AND path = ? AND owner = ''", [&e.id, &path], |r| r.get::<_, String>(0))
+                Ok(c.query("SELECT key FROM secrets WHERE env_id = ? AND path = ? AND owner = ''", [&e.id, &path], |r| r.get::<_, String>(0))?)
             }) {
                 Ok(t) => t,
                 Err(Error::NotFound(_)) => return Ok(Ok(0)),
