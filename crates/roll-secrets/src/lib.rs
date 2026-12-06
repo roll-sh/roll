@@ -688,6 +688,16 @@ impl Secrets {
         // Scheduled rotations and revocations that fail, for health (health.rs).
         db.add_column("secrets", "rotation_error", "TEXT")?;
         db.add_column("secrets", "rotation_failed_at", "INTEGER")?;
+        // Only a linked key is rotated: one unlinked after a failed rotation has nothing failing
+        // (write.rs clears it as the value or the link changes).
+        db.migrate("secrets-rotation-error-unlinked", |c| c.execute_batch("UPDATE secrets SET rotation_error = NULL, rotation_failed_at = NULL WHERE rotation_error IS NOT NULL AND link IS NULL"))?;
+        // When a key was last read, wherever it was read through (its own folder, an import, a
+        // folder shared with another project, an ephemeral environment's base): health's `unread`
+        // and insights' last read (`Secrets::note_read`). It starts from what the audit log says of
+        // the last 90 days, the reads in each key's own folder, as health counted them before.
+        db.add_column("secrets", "last_read_at", "INTEGER")?;
+        db.add_column("secrets", "last_read_by", "TEXT")?;
+        db.migrate("secrets-last-read", health::backfill_last_read)?;
         // Who wrote a key's link (write.rs): whose rights a CA's link issues under, through later
         // changes and rotations that keep it. Rows from before it take their last writer, as
         // `updated_by` was read until then (readers fall back to it too, for an older node's write).
@@ -834,6 +844,13 @@ impl Secrets {
         // Whether a sink gets the rows that say which keys are decoys: its maker's
         // `Secrets::sees_decoys` (sinks.rs). Older sinks: when a session or the operator made them.
         db.add_column("audit_sinks", "decoys", "INTEGER")?;
+        // A deleted or paused sink takes the rows up to the one that says so (`stop_at`), until
+        // `stop_by`; failures in a row back off, and health names one failing a while (sinks.rs).
+        db.add_column("audit_sinks", "stop", "TEXT")?;
+        db.add_column("audit_sinks", "stop_at", "INTEGER")?;
+        db.add_column("audit_sinks", "stop_by", "INTEGER")?;
+        db.add_column("audit_sinks", "failures", "INTEGER")?;
+        db.add_column("audit_sinks", "failing_since", "INTEGER")?;
         db.migrate("secrets-sinks-decoys", |c| {
             c.execute("UPDATE audit_sinks SET decoys = CASE WHEN created_by = 'operator' OR substr(created_by, 1, 4) = 'usr_' THEN 1 ELSE 0 END WHERE decoys IS NULL", ())?;
             Ok(())

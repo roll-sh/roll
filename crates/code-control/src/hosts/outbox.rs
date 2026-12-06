@@ -11,7 +11,7 @@
 
 use super::{remote_of, sync::HostSide};
 use crate::github::outbox::Failure;
-use crate::model::{Change, ChangeState, CheckStatus, RepoRow, WorkState};
+use crate::model::{Change, ChangeState, RepoRow, WorkState};
 use crate::review::store::DeliveryRow;
 use crate::{Code, Error, new_id};
 use code_forge::body::Body;
@@ -250,18 +250,13 @@ pub(crate) async fn send(code: &Code, d: &DeliveryRow) -> Result<(), Failure> {
         Job::Status { change, name } => {
             let Some(_) = code.db.change(&change).map_err(|e| wrap(e.into()))? else { return Ok(()) };
             let c = code.change_or_404(&change).map_err(wrap)?;
-            let Some(check) = c.checks.iter().find(|k| k.name == name) else { return Ok(()) };
+            let Some(check) = c.check(&name) else { return Ok(()) };
             let Some(sha) = head_sha(code, &r, &c) else { return Ok(()) };
-            let state = match check.status {
-                CheckStatus::Queued | CheckStatus::Running => CommitState::Pending,
-                CheckStatus::Success | CheckStatus::Skipped => CommitState::Success,
-                CheckStatus::Failure => CommitState::Failure,
-                CheckStatus::Cancelled => CommitState::Error,
-            };
+            let (state, said) = crate::ci::host_state(check);
             let status = CommitStatus {
                 context: format!("roll/{}", check.name),
                 state,
-                description: check.summary.clone().unwrap_or_else(|| format!("{} {}", check.name, check.status.as_str())).chars().take(140).collect(),
+                description: said.or_else(|| check.summary.clone()).unwrap_or_else(|| format!("{} {}", check.name, check.status.as_str())).chars().take(140).collect(),
                 target_url: check.url.clone().or_else(|| Some(format!("{}/changes/{}", code.web_url(&r), c.number))),
             };
             Ok(side.forge.set_status(&side.remote.repo_path(), &sha, &status).await?)

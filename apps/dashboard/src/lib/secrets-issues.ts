@@ -13,6 +13,7 @@ export const ISSUE_TITLE: Record<Finding["issue"], string> = {
   off_policy: "Below roll's policy",
   identity_refused: "Identities that can't log in",
   backup_failing: "Backups failing",
+  sink_failing: "Audit streams failing",
   expired: "Expired",
   rotation_failing: "Rotation failing",
   revoke_failing: "Not revoked yet",

@@ -1226,8 +1226,14 @@ pub enum Sinks {
         #[arg(long, default_value = "roll")]
         format: String,
     },
+    /// Stop a stream: it first takes the rows up to its own `sink.delete`, then goes.
     #[command(alias = "remove")]
     Rm { id: String },
+    /// Send one test event, and say whether the endpoint took it.
+    Test { id: String },
+    /// Hold a stream (after its own `sink.pause` row); `resume` sends what it held.
+    Pause { id: String },
+    Resume { id: String },
 }
 
 #[derive(Subcommand)]
@@ -6143,7 +6149,23 @@ async fn sinks(c: &Client<'_>, cmd: Sinks, json_out: bool) -> anyhow::Result<()>
         }
         Sinks::Rm { id } => {
             c.call(Method::DELETE, &format!("{base}/{}", enc(&id)), None).await?;
-            println!("Removed {id}");
+            println!("Removed {id}: it takes the rows up to its removal, then goes");
+        }
+        Sinks::Test { id } => {
+            let v = c.call(Method::POST, &format!("{base}/{}/test", enc(&id)), Some(json!({}))).await?;
+            if v["ok"].as_bool() == Some(true) {
+                println!("{id} took the test event");
+            } else {
+                anyhow::bail!("{id} didn't take the test event: {}", s(&v["error"]));
+            }
+        }
+        Sinks::Pause { id } => {
+            let v = c.call(Method::PATCH, &format!("{base}/{}", enc(&id)), Some(json!({ "paused": true }))).await?;
+            println!("{id} is {}: it holds the rows after its own pause row until you resume it", s(&v["status"]));
+        }
+        Sinks::Resume { id } => {
+            let v = c.call(Method::PATCH, &format!("{base}/{}", enc(&id)), Some(json!({ "paused": false }))).await?;
+            println!("{id} is {}: it takes every row since it paused", s(&v["status"]));
         }
     }
     Ok(())

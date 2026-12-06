@@ -19,6 +19,9 @@ impl roll_intercept::Interception for CaInterception {
     fn covers(&self, host: &str) -> bool {
         self.ca.covers(host)
     }
+    fn leaf_name(&self, host: &str) -> String {
+        self.ca.leaf_name(host).unwrap_or_else(|| host.to_string())
+    }
     fn leaf(&self, host: &str) -> anyhow::Result<roll_intercept::Leaf> {
         let l = self.ca.leaf(host).map_err(|e| anyhow::anyhow!("{e}"))?;
         Ok(roll_intercept::Leaf { cert_pem: l.cert_pem, key_pem: l.key.expose().to_string().into() })
