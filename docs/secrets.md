@@ -6527,7 +6527,14 @@ minutes.
 `roll secrets find STRIPE_KEY` (or `GET /v1/secrets/search?key=`) lists every project, environment
 and folder that holds a key, among those the caller may read (a token, its own project's), with its
 version, when it changed and whether it's linked: never its value. `STRIPE_*` finds every key that
-starts with `STRIPE_`. For rotating an organisation-wide key: where is it, so nothing is missed.
+starts with `STRIPE_`, case-sensitive as keys are (`stripe_*` finds nothing), on one node and in a
+cluster alike. For rotating an organisation-wide key: where is it, so nothing is missed.
+- Only the projects the caller's grant names are read (a token's project, a person's
+  memberships), as a key range on an index: other tenants' rows are never scanned. A token limited
+  to some keys finds those keys.
+- It answers `{places, truncated}`: at most 500 places, from at most 100,000 rows read. `truncated`
+  says there are more; narrow the key (a longer prefix, or the exact key) for the rest.
+- 30 searches a minute per caller, across every node (429 past it).
 In the dashboard, "Set everywhere…" under an exact key's places then gives each place one new value:
 one change per environment, a change request where it's protected, and a linked place rotated by
 its provider instead; each place's outcome is listed, so a refusal in one doesn't hide the rest.
@@ -6550,7 +6557,10 @@ open it.
   routes are public; the id is 120 random bits.
 - Creating, opening (with the opener's address) and revoking are in the project's audit log.
   `GET …/shares` lists a project's shares (never their ciphertext); `DELETE …/shares/{id}` revokes
-  one. A project has at most 200 open at once.
+  one: its maker's or a project admin's. The maker is the person, however they made it, so a
+  share `roll secrets share` made through `roll login` is revoked from their dashboard too, and
+  after `roll logout`. The same goes for cancelling a secret request and ending or renewing a
+  lease. A token with no person counts only as itself. A project has at most 200 open at once.
 - **It opens at its maker's rights now.** Opening checks that whoever made it may still `reveal`
   where it came from, or in the project for one without `from` (`registration_reaches`: a
   person's token stands for its person). One whose maker was removed, demoted or disabled ends
@@ -8895,7 +8905,7 @@ isn't in the workspace is 404.
 | `POST /environments/{env}/requests/{id}/reopen` | | `Request` (its author, or a standing admin from their signed-in session or the operator: 403 for an elevation, 403 `needs_session` for a token or a call through roll MCP; 409 unless it's `rejected`: every review dropped, `open`, its approvers mailed again) |
 | `GET /links` | | `LinkTarget[]` |
 | `GET /leases` | | `Lease[]` |
-| `DELETE /leases/{id}` | | 204 (whoever may delete there, or the caller it was issued to while it may still reveal there; 403 for another's) |
+| `DELETE /leases/{id}` | | 204 (whoever may delete there, or the person it was issued to, from any of their sessions and tokens, while they may still reveal there; 403 for another's) |
 | `POST /leases/{id}/renew` | `{ttl_minutes?}` | `Lease` (as ending one: `delete` there, or the caller it was issued to with `reveal`) |
 | `GET /placeholders` | | `PlaceholderRecord[]`, newest first, where the caller may read (never the placeholder) |
 | `DELETE /placeholders?consumer=` | | `{ended}`: the consumer's live placeholders the caller may `delete` |
@@ -8918,7 +8928,7 @@ isn't in the workspace is 404.
 | `PUT /required` | `Required[]` | `Required[]` (replaces the list; `admin`) |
 | `GET /shares` | | `Share[]` newest first |
 | `POST /shares` | `{ciphertext, note?, views?, ttl_minutes?, from?: {environment, path?, key}}` | 201 `Share` (`from`: the key the value came from, `reveal` there) |
-| `DELETE /shares/{id}` | | 204 |
+| `DELETE /shares/{id}` | | 204 (whoever made it, from any of their sessions and tokens, or an admin; 403 for another's) |
 | `GET /syncs` | | `{syncs: Sync[], kinds: SyncKind[]}` |
 | `POST /syncs` | `NewSync` | 201 `Sync & {signing_secret?}` (shown once; `admin`) |
 | `POST /syncs/preview` | `NewSync` | `{names, credentials, missing_credentials, unknown_keys}`: what it would push, before it exists (`admin`; names only, the platform isn't called) |
@@ -8929,7 +8939,7 @@ isn't in the workspace is 404.
 | `POST /v1/secrets/shares/{id}/open` (public) | | `{ciphertext}` (one open used) |
 | `POST /environments/{env}/value-requests?path=` | `NewValueRequest` | 201 `ValueRequest` with its `token` (`rlq_…`, only here) and `link` (`write` on the folder) |
 | `GET /value-requests` | | `ValueRequest[]` newest first (never a key or a token) |
-| `DELETE /value-requests/{id}` | | 204 (whoever asked, or an admin of the folder) |
+| `DELETE /value-requests/{id}` | | 204 (whoever asked, from any of their sessions and tokens, or an admin of the folder) |
 | `GET /v1/secrets/value-requests/{token}` (public) | | `{id, note, keys, expires_at, public_key, asked_by, project}` (who asked and the project, as roll knows them now); 404 for anything but a live token; 410 `gone` once answered, expired or cancelled, or once whoever asked can't write there (which closes it) |
 | `POST /v1/secrets/value-requests/{token}/answer` (public) | `{values: Record<string, Sealed>}` | 204; 410 `gone`; 429 past 5 a minute per request or 10 per address |
 | `GET /audit/verify?since=` | | `AuditVerification`: the chain walked from its start (or the last digest before `since`) and the first break; `legacy` (digests the issuer key signed before the digest key) and `pulled` (digests on pulled keys, and the good digest covering each) when there are any |
@@ -9059,7 +9069,7 @@ isn't in the workspace is 404.
 | `POST /transit/{name}/hmac/verify` | `{input, hmac}` or `{items: […]}` | `{valid}` or `{items}` (`write`: it answers guesses) |
 | `GET /transit/{name}/public` | | `TransitPublicKey[]`: `{version, public_key (base64), pem, jwk}` for every version (`read`) |
 | `GET /v1/secrets/whoami` | | `{principal, project?, scopes?, personal}` (`personal`: the caller can own personal values, "Secrets") |
-| `GET /v1/secrets/search?key=` | | `Place[]`: every project, environment and folder holding `key` (`PREFIX*` for a prefix) that the caller may read; never values |
+| `GET /v1/secrets/search?key=` | | `{places: Place[], truncated}`: every project, environment and folder holding `key` (`PREFIX*` for a prefix, case-sensitive) that the caller may read, key by key; never values. `truncated`: there are more (over 500 places, or 100,000 rows read). 429 past 30 searches a minute |
 | `GET /v1/secrets/deleted` | | `DeletedProject[]`: `{project, name, environment?, deleted_at, deleted_by, purge_at}` for each deleted project, and each deleted environment (`environment`) of a project that isn't, in its recovery window that the caller may recover, soonest purged first |
 | `POST /recover` | | `{project, name, recovered_at, rotated, rotation_failed: string[]}`: a deleted project back, with its workspace project and canvas (`admin`, or the person whose project it was; audited as `project.recover`) |
 

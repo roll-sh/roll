@@ -284,13 +284,13 @@ impl Secrets {
         let l = self.lease(project, id)?;
         let handle: Option<String> = self.db.read(|c| c.query_row("SELECT handle FROM leases WHERE id = ?", [id], |r| r.get(0)).optional())?;
         let (env, kind, issued_at, expires_at, revoked_at) = (l.environment.clone(), l.kind.clone(), l.issued_at, l.expires_at, l.revoked_at);
-        // As ending one: whoever may delete there, or the caller it was issued to while it may
-        // still reveal there (keeping another's credential alive is as much theirs to decide).
+        // As ending one: whoever may delete there, or the caller it was issued to (the person,
+        // through any of their sessions and tokens: `Secrets::yours`) while it may still reveal there (keeping another's credential alive is as much theirs to decide).
         let at = Scope::at(project, &env, &l.path);
         if !caller.allows(Action::Delete, &at) {
             caller.need(Action::Reveal, &at)?;
             let by: Option<String> = self.db.read(|c| c.query_row("SELECT issued_by FROM leases WHERE id = ?", [id], |r| r.get(0)))?;
-            if by.as_deref() != Some(caller.did()) {
+            if !by.map(|b| self.yours(&b, caller)).transpose()?.unwrap_or(false) {
                 return Err(Error::Forbidden(format!("{id} wasn't issued to you: renewing another's lease needs delete on {env}")));
             }
         }
@@ -327,8 +327,8 @@ impl Secrets {
         self.lease(project, id)
     }
 
-    /// Revoke a lease now: whoever may delete there, or the caller it was issued to while it may
-    /// still reveal there (Terraform's ephemeral reads close their own leases with a read token).
+    /// Revoke a lease now: whoever may delete there, or the caller it was issued to (the person,
+    /// through any of their sessions and tokens: `Secrets::yours`) while it may still reveal there (Terraform's ephemeral reads close their own leases with a read token).
     /// A reader can't end another's: that would drop a running service's credential.
     pub fn revoke_lease(&self, project: &str, id: &str, caller: &Caller) -> Result<()> {
         caller.need(Action::Read, &Scope::project(project))?;
@@ -339,7 +339,7 @@ impl Secrets {
         if !caller.allows(Action::Delete, &at) {
             caller.need(Action::Reveal, &at)?;
             let by: Option<String> = self.db.read(|c| c.query_row("SELECT issued_by FROM leases WHERE id = ?", [id], |r| r.get(0)))?;
-            if by.as_deref() != Some(caller.did()) {
+            if !by.map(|b| self.yours(&b, caller)).transpose()?.unwrap_or(false) {
                 return Err(Error::Forbidden(format!("{id} wasn't issued to you: ending another's lease needs delete on {env}")));
             }
         }
