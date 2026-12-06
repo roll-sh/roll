@@ -539,20 +539,24 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Other threads' dashboard work as it lands**: roll CI's runs and live logs (#2030), previews'
+1. **Billing and the org pages with real data, on a phone and in light mode**: driven only at 1440
+   px in dark; the sweep sees billing off ("not set up"). With the stand-ins on: a person's and an
+   org's billing (usage past included, past due), the compare table, org settings and the switcher,
+   at 390 px and in light, then axe on them.
+2. **Other threads' dashboard work as it lands**: roll CI's runs and live logs (#2030), previews'
    flows on their own data (fix/roll-previews-flow-data), the code hosts' agents' Add a project
    (#2015, swept; it needs a connected host to drive). Sweep, axe and drive each.
-2. **"Make a flow from this" under a real session replay (#2005, #1963)**: the settings side is
+3. **"Make a flow from this" under a real session replay (#2005, #1963)**: the settings side is
    driven (#2024, #2035). No one has a local recipe for a recorded session yet: the upload needs a
    team visitor's ticket through the proxy (docs/previews.md, "Sessions kept without a note"); the
    previews thread's `~/.cache/rpv/flows-hand/record.js` records a page without uploading. A
    `flows` row inserted in the previews store is the shortcut for the replay side.
-3. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
+4. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
    groups and dialogs show at first render; the secrets thread's UI, mid-review); storage's pages
    borrowing tasks' `ui.tsx` (Drawer, `iconBtn`, `LoadMore`, `Spinner`) and with it `tasks-api`
    (6 KiB) on a bucket; ⌘K putting a service ahead of the Services page for "services" (it ranks
    the same way for every kind).
-4. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
+5. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
    far: Base UI 194 KiB and the motion library 126 beyond Home, which its design calls for
    (docs/code/agents-design.md; the agents thread's); `agents-api` on every page (21 KiB, mostly the
    stream decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
