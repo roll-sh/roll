@@ -1158,27 +1158,32 @@ struct ImportBody {
     if_seq: Option<i64>,
 }
 
-/// A `.env` file as one change (bulk paste, `roll secrets import`).
-async fn compare_file(State(s): S, Who(c): Who, Path((project, env)): Path<(String, String)>, b: Bytes) -> crate::Result<Response> {
-    let i: ImportBody = body(&b)?;
+/// An import's or a diff's body and its entries. A body is up to 2 MB, a couple of hundred
+/// thousand keys: its callers read it on a blocking thread, never on the async worker.
+fn import_body(b: &Bytes, what: &str) -> crate::Result<(ImportBody, Vec<dotenv::Entry>)> {
+    let i: ImportBody = body(b)?;
     let entries = match (&i.dotenv, &i.json) {
         (Some(text), None) => dotenv::parse(text).map_err(Error::BadRequest)?,
         (None, Some(j)) => dotenv::from_json(j).map_err(Error::BadRequest)?,
-        _ => return Err(Error::BadRequest("a diff takes dotenv (a .env file's text) or json".into())),
+        _ => return Err(Error::BadRequest(format!("{what} dotenv (a .env file's text) or json"))),
     };
-    let path = i.path.unwrap_or_else(|| "/".into());
-    Ok(ok(blocking(s, move |s| s.compare_file(&project, &env, &path, &entries, &c)).await?))
+    Ok((i, entries))
+}
+
+/// A `.env` file as one change (bulk paste, `roll secrets import`).
+async fn compare_file(State(s): S, Who(c): Who, Path((project, env)): Path<(String, String)>, b: Bytes) -> crate::Result<Response> {
+    Ok(ok(blocking(s, move |s| {
+        let (i, entries) = import_body(&b, "a diff takes")?;
+        let path = i.path.unwrap_or_else(|| "/".into());
+        s.compare_file(&project, &env, &path, &entries, &c)
+    })
+    .await?))
 }
 
 async fn import_dotenv(State(s): S, Who(c): Who, Path((project, env)): Path<(String, String)>, b: Bytes) -> crate::Result<Response> {
-    let i: ImportBody = body(&b)?;
-    let entries = match (&i.dotenv, &i.json) {
-        (Some(text), None) => dotenv::parse(text).map_err(Error::BadRequest)?,
-        (None, Some(j)) => dotenv::from_json(j).map_err(Error::BadRequest)?,
-        _ => return Err(Error::BadRequest("import takes dotenv (a .env file's text) or json".into())),
-    };
-    let path = crate::names::path(i.path.as_deref().unwrap_or("/"))?;
     let v = blocking(s, move |s| {
+        let (i, entries) = import_body(&b, "import takes")?;
+        let path = crate::names::path(i.path.as_deref().unwrap_or("/"))?;
         let mine: Vec<crate::Secret> = s.secrets(&project, &env, &path, &c)?.into_iter().filter(|x| x.source == crate::read::Source::Own).collect();
         // A key exists whichever entry of it the caller sees (their personal one hides the shared
         // one); only shared keys are ever deleted.
