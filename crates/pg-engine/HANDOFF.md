@@ -10633,6 +10633,77 @@ and confirm on PGO:
 Agent 218's short-transaction stack (ten steps, `wip/a218`) was gated this way and landed: BENCH
 "Profile-guided build", part 2.
 
+## Bulk writes, round 43: the UPDATE's size model by part; an index's columns found once (agent 351)
+
+`cand/a351-21`: one code commit on origin's `99ff470fc8` and this section, measured on `9f367bbbba` (b28) and the commit on it (n52, `b2213e3c10`).
+BENCH "Bulk writes, round 43" has the tables.
+
+**The UPDATE's size model** (plain dist on `9f367bbbba`, `prof4.sh`; the UPDATE 11.35 G, 500,000
+rows):
+
+| Part | G |
+|---|---:|
+| `untracked_write`'s own body: page placement, the old version's page, the shards' locks, the entries' loop | 0.56 |
+| `est_entries`: each btree index's entry key and size a row | 0.25 |
+| `BtEst::insert` | 0.21 |
+| `EstHeap::rowid_tid` | 0.13 |
+| `row_len` | 0.12 |
+| `same` | 0.10 |
+| `columns_unchanged` | 0.07 |
+| `Expr::walk` / `walk_here` (each index's key and predicate expressions walked a row) | about 0.2 |
+
+New checks after the bulk UPDATE (`bulk.sh`): its ctids, its rows' xmins, and the table's
+`n_tup_upd` / `n_tup_hot_upd` / `n_tup_newpage_upd`.
+- They read 500,000 / 0 / 500,000: every row goes to another page, so the btree entries' estimate
+  is needed for each.
+- Deferring it to the heap-only updates would save nothing here, so it isn't built.
+- `untracked_write`'s body has no single part above a tenth of it.
+
+**Built** (meaning, sizes and HOT decisions unchanged): **`BoundIndex::cols()`**.
+- It holds the table columns the index's keys, predicate and INCLUDE columns read, in that order
+  and as often as they name them (`BoundIndex::columns_of`: the walk `index_columns` and
+  `columns_unchanged` made a row).
+- It is kept in a `OnceLock` filled at the first ask, so the many `bound_indexes` calls that never
+  ask pay nothing. (A first version that filled it when the index was bound cost them.)
+- `search::unpredicated`'s copy starts empty again.
+- Sizing edits: `sizing::each_index_column` and `columns_unchanged` read `cols()`.
+  `columns_unchanged` ends at the first column that differs; `same` has no other effect.
+
+**Results** (plain dist, lane C; b28 = `9f367bbbba`, n52 = the candidate on it):
+- **The bulk script.**
+  - The UPDATE: 11.352 → 11.131 G (−1.95%), the same every run.
+  - After the UPDATE, on both builds: the ctids' hash, xmins 754–758, `n_tup_upd` / hot /
+    newpage 500,000 / 0 / 500,000, and the relation sizes are equal.
+  - The whole script: 63.835 → 63.645 (−0.30%).
+- **VACUUM: 1.306 → 1.309-1.312 (+0.27%)** on every run.
+  - A profile diff puts it in the row-header decoding VACUUM calls (`split_header_tid` +0.013,
+    `get_varint_long` +0.013, less in `decode_table_row_need` and `measure_rows_with`).
+  - The data it reads is the same (xmins, ctids, sizes), and those functions are the same size
+    with the same 38 callers. `measure_rows_with` is 480 bytes smaller: it calls the column list's
+    fill where it walked the expressions. So the shift is code generation, not more work.
+  - One attempt to remove it (the fill made `#[cold]` `#[inline(never)]`) left VACUUM at
+    1.309-1.310 and was dropped.
+- **CREATE UNIQUE INDEX** read +0.6% in one pair. Its profile shows the work moving between its
+  two build threads, and it was level with the eager version.
+- **TPC-H SF 0.1:** the 22 once level (11.4836 → 11.4855), hashes equal.
+- **OLTP** (40,000 operations, two runs an arm): `point_select`, `range_scan_100`,
+  `secondary_lookup`, `insert` and `update_indexed` within ±1%, inside each arm's own spread.
+- **TPC-B-like** (lane A, 8 clients): the connection threads' exact counts are b28 272,920 and
+  274,605, n52 277,037 and 274,675, level. One total of each arm read +13-16% (340,496,
+  347,006), the background's compactions landing in the window.
+
+Verification:
+- Debug: the size model's lib tests (`sizing relsize btsim`), `big_tables bulk_delete`.
+- `tools/quick-check.sh` was not run locally. Six starts were stopped by free disk falling under
+  50 GB during their builds, so the batch train is its quick-check, by the coordinator's call. The
+  rebase onto `99ff470fc8` was clean, and the diff to `exec/sizing.rs` is the same line for line
+  after it. `a352-16`'s sizing change added no caller of `each_index_column` or `columns_unchanged`
+  and no other place that makes a `BoundIndex`.
+
+**Lines replaced** (for the push guard): in `exec/sizing.rs`, two lines added by my own
+`15f6f5d012` (2026-12-05, round 39: `each_index_column`'s walk). Every other replaced line is
+older.
+
 ## Bulk writes, round 42: the transaction's write buffer keeps its keys in reverse order (agent 351)
 
 `cand/a351-20`: one code commit on origin's `9448fc735c` and this section, measured on `037ad00386`.

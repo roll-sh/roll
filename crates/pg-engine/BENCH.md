@@ -2062,6 +2062,33 @@ client, (I30 s - I10 s) / (ops30 - ops10) of the server's cgroup): 54,633 -> 54,
 <- 56,440 (n3 first), 55,969 -> 53,588: +0.4%, +1.1%, -4.3%, foreign load 2.2-3.6 cores; b0 alone
 ranges 54.6-56.0 k. Noise: no aggregate runs in a point select.
 
+## Bulk writes, round 43: an index's columns found once (2026-12-06, agent 351)
+
+HANDOFF "Bulk writes, round 43" has the size model's split, what changed, and VACUUM's shift.
+Plain dist builds:
+- **b28**: `9f367bbbba`, sha256 `c126a2ca...`.
+- **n52**: the candidate on it, `992cbc1e...`.
+
+| | b28 | n52 | % |
+|---|---:|---:|---:|
+| **UPDATE half** | **11.352** | **11.131** | **-1.95** |
+| after it: ctids, xmins, upd/hot/newpage, relation sizes | equal | equal | |
+| DELETE a quarter | 3.606 | 3.606-3.607 | 0 |
+| VACUUM | 1.306 | 1.309-1.312 | +0.27 |
+| the whole script (two runs an arm) | 63.835 | 63.645 | -0.30 |
+| TPC-H's 22 once (two runs an arm) | 11.4836 | 11.4855 | level |
+| OLTP point_select | 65,820 | 65,130 | level |
+| OLTP range_scan_100 | 271,506 | 270,128 | level |
+| OLTP secondary_lookup | 227,055 | 228,636 | level |
+| OLTP insert | 82,125 | 82,626 | level |
+| OLTP update_indexed | 82,116 | 81,691 | level |
+| TPC-B-like, connection threads' exact instructions a transaction | 273,763 | 275,856 | level |
+
+- The OLTP cases' two runs of each arm span about ±1%.
+- TPC-B-like's totals (`iu`): b28 300,302 and 340,496, n52 347,006 and 299,805. One run of each
+  is +13-16% from the background's compactions landing in the window.
+- A build with the column list's fill made cold (n53): UPDATE 11.131, VACUUM 1.309-1.310. Dropped.
+
 ## Bulk writes, round 42: the write buffer's keys in reverse order (2026-12-05, agent 351)
 
 HANDOFF "Bulk writes, round 42" has what changed and why. Plain dist builds:
