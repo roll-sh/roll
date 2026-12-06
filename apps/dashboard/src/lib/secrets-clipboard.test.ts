@@ -35,21 +35,34 @@ describe("roll secrets' pages copy only through lib/clipboard", () => {
     vi.unstubAllGlobals();
   });
 
-  it("clears a copied value after 90 seconds, unless something else may have been copied since", async () => {
+  it("clears a copied value after 90 seconds, once the page has the focus again, unless something else was copied in it since", async () => {
     vi.useFakeTimers();
     let board = "";
+    let focused = true;
     const listeners: Record<string, () => void> = {};
     const on = (k: string, f: () => void) => (listeners[k] = f);
     vi.stubGlobal("navigator", { clipboard: { writeText: async (t: string) => void (board = t) } });
     vi.stubGlobal("window", { addEventListener: on, removeEventListener: () => {} });
-    vi.stubGlobal("document", { hasFocus: () => true, addEventListener: on, removeEventListener: () => {} });
+    vi.stubGlobal("document", { hasFocus: () => focused, visibilityState: "visible", addEventListener: on, removeEventListener: () => {} });
     await copySecret("fake-value-1");
     expect(board).toBe("fake-value-1");
     await vi.advanceTimersByTimeAsync(CLIPBOARD_MS);
     expect(board).toBe("");
+
+    // Pasted elsewhere: the window loses the focus, and the page can't write until it's back.
     await copySecret("fake-value-2");
+    focused = false;
+    listeners.blur?.();
+    await vi.advanceTimersByTimeAsync(CLIPBOARD_MS);
+    expect(board).toBe("fake-value-2");
+    focused = true;
+    listeners.focus();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(board, "cleared on the way back").toBe("");
+
+    await copySecret("fake-value-3");
     listeners.copy();
     await vi.advanceTimersByTimeAsync(CLIPBOARD_MS);
-    expect(board, "a copy in the page since: left alone").toBe("fake-value-2");
+    expect(board, "a copy in the page since: left alone").toBe("fake-value-3");
   });
 });
