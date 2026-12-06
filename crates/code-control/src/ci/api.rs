@@ -345,6 +345,7 @@ async fn log(State(code): S, caller: Caller, Path((owner, repo, number)): Path<(
         "size": size,
         "done": done,
         "cut": cut,
+        "outside": !row.trusted,
         "text": slice.text,
     })))
 }
@@ -458,7 +459,7 @@ async fn change_runs(State(code): S, caller: Caller, Path(id): Path<String>, Q(q
     let failed: Vec<Value> = rows
         .iter()
         .filter(|x| x.status == "failure")
-        .map(|x| json!({ "run": x.number, "check": x.check, "summary": x.summary, "log_bytes": x.log_bytes }))
+        .map(|x| json!({ "run": x.number, "check": x.check, "outside": !x.trusted, "summary": x.summary, "log_bytes": x.log_bytes }))
         .collect();
     Ok(Json(json!({
         "repo": r.full_name(),

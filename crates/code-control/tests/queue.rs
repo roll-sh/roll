@@ -90,7 +90,7 @@ impl Runner for QueueRunner {
             .collect())
     }
 
-    async fn run(&self, _repo: &RepoRow, _change: Option<&Change>, tree: &Tree<'_>, check: &Check) -> anyhow::Result<Ran> {
+    async fn run(&self, _repo: &RepoRow, _change: Option<&Change>, tree: &Tree<'_>, check: &Check, _log: &code_control::ci::RunLog) -> anyhow::Result<Ran> {
         if let Some(g) = &self.gate {
             g.acquire().await?.forget();
         }

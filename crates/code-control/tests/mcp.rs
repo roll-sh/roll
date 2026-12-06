@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 const MCP: &str = "/v1/code/mcp";
 
 /// The tools docs/code/mcp.md lists.
-const TOOLS: [&str; 75] = [
+const TOOLS: [&str; 82] = [
     "list_repos", "search", "fetch", "search_code", "read_file", "list_tree", "log", "blame", "get_changeset", "compare", "create_change", "revise_change", "land", "get_change",
     "list_changes", "claim_work", "heartbeat_work", "release_work", "complete_work", "list_work", "create_work", "comment", "review", "queue_status",
     "request_ai_review", "list_agent_machines", "list_agent_threads", "create_agent_thread", "send_agent_message", "respond_agent_request",
@@ -25,16 +25,18 @@ const TOOLS: [&str; 75] = [
     "stop_preview", "retry_agent_automation_run", "enable_agent_automation", "disable_agent_automation", "delete_agent_automation", "get_agent_automation_catalog",
     "test_agent_automation",
     "list_agent_sandboxes", "stop_agent_sandbox", "get_agent_sandbox_usage",
+    "get_change_runs", "list_ci_runs", "get_ci_run", "read_ci_log", "cancel_ci_run", "rerun_ci_check", "get_ci_usage",
 ];
 /// The agents tools (not repo-scoped: `agent_tools_drive_a_machine_like_their_routes`,
 /// `agent_tools_work_in_roll_code_like_their_routes` and `automation_tools_map_onto_their_routes`).
 const AGENT_TOOLS: usize = 25;
 /// The ones that only read (`readOnlyHint`).
-const READ_ONLY: [&str; 32] = [
+const READ_ONLY: [&str; 37] = [
     "list_repos", "search", "fetch", "search_code", "read_file", "list_tree", "log", "blame", "get_changeset", "compare", "get_change", "list_changes", "list_work", "queue_status", "list_refs",
     "get_commit_statuses", "get_work", "get_ai_review_pricing", "get_review_usage", "list_ai_reviews", "get_reviewer", "get_review_rules",
     "list_review_learnings", "get_repo_audit", "get_agent_automation_catalog", "list_agent_sandboxes", "get_agent_sandbox_usage",
     "list_agent_machines", "list_agent_threads", "list_agent_automations", "list_agent_automation_runs", "get_agent_automation_run",
+    "get_change_runs", "list_ci_runs", "get_ci_run", "read_ci_log", "get_ci_usage",
 ];
 
 struct Client<'a> {
@@ -1173,6 +1175,11 @@ async fn every_tool_is_authorized_like_its_route() {
                 ("request_review", json!({ "change": ch, "reviewer": "agent:bot" }), post(format!("/v1/code/changes/{ch}/review-requests"), json!({ "reviewer": "agent:bot" })), false),
                 ("get_work", json!({ "work": wi }), get(format!("/v1/code/work/{wi}")), true),
                 ("update_work", json!({ "work": wi, "title": "x" }), ("PATCH", format!("/v1/code/work/{wi}"), Some(json!({ "title": "x" }))), false),
+                ("get_change_runs", json!({ "change": ch }), get(format!("/v1/code/changes/{ch}/runs")), true),
+                ("list_ci_runs", json!({ "repo": f.repo }), get(format!("{p}/ci/runs")), true),
+                // Who may is decided before the run is looked for.
+                ("cancel_ci_run", json!({ "repo": f.repo, "run": 1 }), post(format!("{p}/ci/runs/1/cancel"), json!({})), false),
+                ("rerun_ci_check", json!({ "repo": f.repo, "run": 1 }), post(format!("{p}/ci/runs/1/rerun"), json!({})), false),
             ];
             let mut seen = std::collections::HashSet::new();
             for (tool, args, (method, path, body), reads) in cases {
@@ -1203,7 +1210,7 @@ async fn every_tool_is_authorized_like_its_route() {
                     _ => assert!(text.starts_with("not found"), "{ctx}"),
                 }
             }
-            assert_eq!(seen.len(), TOOLS.len() - AGENT_TOOLS - 6, "every repo tool is checked (list_repos, create_repo and get_review_usage below; get_ai_review_pricing is public; search and fetch read only the caller's own repos: routes.rs's documents matrix)");
+            assert_eq!(seen.len(), TOOLS.len() - AGENT_TOOLS - 9, "every repo tool is checked (list_repos, create_repo and get_review_usage below; get_ai_review_pricing is public; search and fetch read only the caller's own repos: routes.rs's documents matrix; get_ci_run, read_ci_log and get_ci_usage in ci_tools_map_onto_their_routes)");
         }
         // The list is the route's: only what the caller may read, so the private repo isn't in it.
         let listed = c.tool("list_repos", json!({})).await;
@@ -1572,6 +1579,8 @@ fn every_tool_says_whether_it_holds_an_outsiders_words() {
         "list_review_learnings",
         // An automation run for an issue anyone opened (a trigger that takes `anyone`'s).
         "list_agent_automation_runs", "get_agent_automation_run",
+        // What a fork's code printed when it ran: a run's `summary`, a log's `text`.
+        "get_change_runs", "list_ci_runs", "get_ci_run", "read_ci_log", "cancel_ci_run", "rerun_ci_check",
     ];
     const NONE: &[(&str, &str)] = &[
         ("list_repos", "repos"),
@@ -1582,6 +1591,7 @@ fn every_tool_says_whether_it_holds_an_outsiders_words() {
         ("get_review_rules", "the default branch's review rules"),
         ("get_ai_review_pricing", "prices"),
         ("get_review_usage", "spend"),
+        ("get_ci_usage", "spend"),
         ("list_ai_reviews", "roll's own reviewer's jobs: model output is data, and its approval is guarded"),
         ("request_ai_review", "a job"),
         ("set_commit_status", "the caller's status"),

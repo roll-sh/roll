@@ -126,10 +126,10 @@ async fn runner_reports_success_failure_and_timeouts() {
     assert_eq!(plan.iter().map(|k| k.name.as_str()).collect::<Vec<_>>(), ["bad", "noimage", "ok", "slow"]);
     assert!(plan.iter().all(|k| k.status == CheckStatus::Queued));
     let (bad, noimage, ok, slow) = tokio::join!(
-        runner.run(&s.repo, None, &tree, &plan[0]),
-        runner.run(&s.repo, None, &tree, &plan[1]),
-        runner.run(&s.repo, None, &tree, &plan[2]),
-        runner.run(&s.repo, None, &tree, &plan[3]),
+        runner.run(&s.repo, None, &tree, &plan[0], &code_control::ci::RunLog::discard()),
+        runner.run(&s.repo, None, &tree, &plan[1], &code_control::ci::RunLog::discard()),
+        runner.run(&s.repo, None, &tree, &plan[2], &code_control::ci::RunLog::discard()),
+        runner.run(&s.repo, None, &tree, &plan[3], &code_control::ci::RunLog::discard()),
     );
     let (bad, noimage, ok, slow) = (bad.unwrap(), noimage.unwrap(), ok.unwrap(), slow.unwrap());
     assert_eq!(ok.check.status, CheckStatus::Success, "{:?}", ok.check.summary);
@@ -176,7 +176,7 @@ async fn land(code: &Arc<Code>, repo: &RepoRow, base: &ChangesetId, files: Value
 }
 
 async fn run(runner: &CheckRunner, repo: &RepoRow, tree: &Tree<'_>, name: &str) -> code_control::model::Check {
-    runner.run(repo, None, tree, &code_preview::runner::queued(name)).await.unwrap().check
+    runner.run(repo, None, tree, &code_preview::runner::queued(name), &code_control::ci::RunLog::discard()).await.unwrap().check
 }
 
 fn summary(k: &code_control::model::Check) -> &str {
@@ -776,7 +776,7 @@ async fn measure_cold_and_warm() {
     let c = ci();
     let syncs = std::sync::Mutex::new((Vec::new(), Vec::new()));
     let one = async |cs: ChangesetId, name: &str, stage: Stage| {
-        let ran = c.runner.run(&repo, None, &Tree { code: &code, repo: &repo.id, cs, stage, trusted: true }, &code_preview::runner::queued(name)).await.unwrap();
+        let ran = c.runner.run(&repo, None, &Tree { code: &code, repo: &repo.id, cs, stage, trusted: true }, &code_preview::runner::queued(name), &code_control::ci::RunLog::discard()).await.unwrap();
         assert_eq!(ran.check.status, CheckStatus::Success, "{:?}", ran.check.summary);
         let t = ran.timings.unwrap();
         let mut s = syncs.lock().unwrap();
@@ -870,7 +870,7 @@ async fn measure_a_node_build() {
         let order = if i % 2 == 0 { ["cold", "warm"] } else { ["warm", "cold"] };
         for arm in order {
             let t = Instant::now();
-            let ran = c.runner.run(&repo, None, &Tree { code: &code, repo: &repo.id, cs: head, stage: Stage::Landing, trusted: true }, &code_preview::runner::queued(arm)).await.unwrap();
+            let ran = c.runner.run(&repo, None, &Tree { code: &code, repo: &repo.id, cs: head, stage: Stage::Landing, trusted: true }, &code_preview::runner::queued(arm), &code_control::ci::RunLog::discard()).await.unwrap();
             assert_eq!(ran.check.status, CheckStatus::Success, "{:?}", ran.check.summary);
             println!("{i} {arm}: {:.1} s ({})", t.elapsed().as_secs_f64(), summary(&ran.check).lines().next().unwrap_or_default());
             if arm == "cold" { cold.push(t.elapsed()) } else { warm.push(t.elapsed()) }

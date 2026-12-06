@@ -703,6 +703,9 @@ impl RunRow {
             "changeset": self.changeset,
             "tree": self.tree,
             "trusted": self.trusted,
+            // What an untrusted tree's run printed is its outside author's text (MCP's lockdown
+            // withholds `summary`).
+            "outside": !self.trusted,
             "decision": {
                 "kind": self.decision,
                 "reason": self.reason,

@@ -50,7 +50,7 @@ impl Runner for FakeRunner {
         Ok(plan)
     }
 
-    async fn run(&self, _repo: &RepoRow, change: Option<&Change>, tree: &Tree<'_>, check: &Check) -> anyhow::Result<Ran> {
+    async fn run(&self, _repo: &RepoRow, change: Option<&Change>, tree: &Tree<'_>, check: &Check, _log: &code_control::ci::RunLog) -> anyhow::Result<Ran> {
         if self.broken.load(std::sync::atomic::Ordering::SeqCst) {
             anyhow::bail!("couldn't pull the image");
         }
@@ -479,7 +479,7 @@ async fn checks_pack_onto_the_node_by_what_they_ask_for() {
     let tree = Tree { code: &a.code, repo: &a.repo.id, cs, stage: code_control::Stage::Change, trusted: true };
     let run = |n: &'static str| {
         let (runner, tree, repo) = (&runner, &tree, &a.repo);
-        async move { runner.run(repo, None, tree, &code_preview::runner::queued(n)).await.unwrap().check }
+        async move { runner.run(repo, None, tree, &code_preview::runner::queued(n), &code_control::ci::RunLog::discard()).await.unwrap().check }
     };
     let started = Instant::now();
     let all = futures::future::join_all(["a", "b", "c", "big"].map(run)).await;
@@ -565,7 +565,7 @@ async fn run_on(iso: Arc<FakeIsolation>, secrets: Option<FakeSecrets>, toml: &st
     }
     let cs = a.code.head(&a.repo).unwrap().unwrap();
     let tree = Tree { code: &a.code, repo: &a.repo.id, cs, stage: code_control::Stage::Change, trusted: true };
-    runner.run(&a.repo, None, &tree, &code_preview::runner::queued("test")).await.unwrap()
+    runner.run(&a.repo, None, &tree, &code_preview::runner::queued("test"), &code_control::ci::RunLog::discard()).await.unwrap()
 }
 
 fn couldnt(r: &Ran) -> (code_control::Cause, Option<code_control::About>) {
@@ -592,7 +592,7 @@ async fn a_running_check_holds_no_work_tree() {
     let (code, repo) = (a.code.clone(), a.repo.clone());
     let run = tokio::spawn(async move {
         let tree = Tree { code: &code, repo: &repo.id, cs, stage: code_control::Stage::Change, trusted: true };
-        runner.run(&repo, None, &tree, &code_preview::runner::queued("test")).await.unwrap()
+        runner.run(&repo, None, &tree, &code_preview::runner::queued("test"), &code_control::ci::RunLog::discard()).await.unwrap()
     });
     tokio::time::timeout(Duration::from_secs(10), iso.attached.notified()).await.expect("the check to start");
     let mut held = Vec::new();
@@ -848,7 +848,7 @@ async fn secrets_are_read_only_for_a_run_about_to_start() {
         let (runner, code, repo) = (runner.clone(), a.code.clone(), a.repo.clone());
         tokio::spawn(async move {
             let tree = Tree { code: &code, repo: &repo.id, cs, stage: code_control::Stage::Change, trusted: true };
-            runner.run(&repo, None, &tree, &code_preview::runner::queued(n)).await.unwrap()
+            runner.run(&repo, None, &tree, &code_preview::runner::queued(n), &code_control::ci::RunLog::discard()).await.unwrap()
         })
     };
     // Past the node: refused for its size, no secret read.

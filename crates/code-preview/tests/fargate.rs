@@ -498,10 +498,10 @@ async fn checks_run_as_fargate_tasks_and_leave_nothing_behind() {
     let plan = runner.plan(&repo, &tree).await.unwrap();
     assert_eq!(plan.iter().map(|k| k.name.as_str()).collect::<Vec<_>>(), ["bad", "ok", "slow", "unpulled"]);
     let (bad, ok, slow, unpulled) = tokio::join!(
-        runner.run(&repo, None, &tree, &plan[0]),
-        runner.run(&repo, None, &tree, &plan[1]),
-        runner.run(&repo, None, &tree, &plan[2]),
-        runner.run(&repo, None, &tree, &plan[3]),
+        runner.run(&repo, None, &tree, &plan[0], &code_control::ci::RunLog::discard()),
+        runner.run(&repo, None, &tree, &plan[1], &code_control::ci::RunLog::discard()),
+        runner.run(&repo, None, &tree, &plan[2], &code_control::ci::RunLog::discard()),
+        runner.run(&repo, None, &tree, &plan[3], &code_control::ci::RunLog::discard()),
     );
     // ECS couldn't pull the check's image (the registry says it doesn't exist): the table's.
     let unpulled = unpulled.unwrap();
