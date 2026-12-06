@@ -160,7 +160,7 @@ export function ProjectPreviews({
                 )}
               </p>
             </div>
-            <div className="flex gap-1.5">
+            <div className="flex flex-wrap gap-1.5">
               <button
                 className={`${btn} ${inNotes ? "border-line-3 bg-fg/[0.07]" : ""}`}
                 onClick={() => {
