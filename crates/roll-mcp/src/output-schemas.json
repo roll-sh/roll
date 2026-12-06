@@ -9852,6 +9852,36 @@
   },
   "type": "object"
  },
+ "previews_project_sessions": {
+  "properties": {
+   "days": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "next": {},
+   "on": {
+    "type": [
+     "boolean",
+     "null"
+    ]
+   },
+   "people": {
+    "type": [
+     "array",
+     "null"
+    ]
+   },
+   "sessions": {
+    "type": [
+     "array",
+     "null"
+    ]
+   }
+  },
+  "type": "object"
+ },
  "previews_refresh": {
   "properties": {
    "base_change": {},

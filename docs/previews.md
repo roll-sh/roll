@@ -3520,10 +3520,58 @@ service's: "Notes on every preview", below).
     author only, once a note, ending at that moment), so the note flow, its mail and its pull
     request comment are the ones a page's button makes. The session itself stays until its days
     end.
+  - **A kept session's errors and requests** (LogRocket's console and network tabs, PostHog's
+    timeline): a kept session carries what a note carries of its page, at its moment in the
+    replay, and the player lists it beside the page; pressing a line shows the page at that
+    moment.
+    - **Its page's errors**, as the recorder heard them (`recorder.js`, `{k: "error", t, m}`): an
+      uncaught error or a rejected promise, never a `console` call (nothing of the page's is
+      wrapped, so its devtools stay its own), at most 20 a segment and one again the same as the
+      last only after a second. roll cleans each as a note's error is (`notes::page_line`: one
+      line, 200 characters) and masks its words with the preview's values, as a note's request
+      lines are; a recording keeps the last 20 (`recording::LOG_ERRORS`). A note's recording
+      carries them too.
+    - **Its visitor's failed or slow requests through roll**, added by roll as it keeps the
+      session (`{k: "req", t, method, path, status, ms}`, `recording::session_log`): the lines
+      roll's proxy kept for that visit in the last 2 minutes, as a note's `/__roll/requests` reads
+      them, answered 400 or more or taking a second or longer (`SLOW_MS`), from the time the
+      replay covers. Each is a note's request line (`notes::note_requests`: at most 50, a method
+      that isn't HTTP's own said as `OTHER`), its path masked as a note's is, never its query, a
+      header or a trace; placed on the replay's clock from when roll got the upload (the page
+      sends it at its moment). Only roll says what its proxy answered: a `req` a page sends is
+      dropped. Requests to other hosts aren't roll's to see, and on a cluster only the node that
+      served the page's requests has their lines (as for a note).
+    - **Bounded, and counted.** At most 20 errors and 50 requests, and the requests 32 KiB at
+      most (`LOG_BYTES`), all inside the recording, so they count toward its 2 MiB, the preview's
+      50 and the project's 64 MiB sealed (with the list's sealed summary, below). Without the
+      preview's masks (they can't be read) a session keeps neither, as a note's lines wait for
+      theirs.
+    - **Before this**, a session has none: it plays as it did, with nothing beside it.
+  - **A project's sessions in one list** (PostHog's and LogRocket's session lists):
+    `GET /v1/previews/projects/{project}/sessions` lists every preview's kept sessions the caller
+    reads, newest first, 50 a page (100 at most) by `next`: each with its preview (title, change,
+    number), its first error's words and how many errors and requests its timeline holds, and
+    the people they're of for the filter. Filters: a person (`by`), a page (`path`, exactly),
+    why (`error`, `request`, `rage`, `sample`), a preview or a branch, and time (`since`,
+    `until`); `q` searches the page and the errors' words (any case). The errors' words for the
+    list are kept sealed beside the recording (`log`, bound to its row), so searching never opens
+    a recording.
+    - **Access unchanged.** Each preview is asked as its notes are (the gate's decision for a
+      person's role, a token's grant: the project's notes' `reads`), and only those previews'
+      sessions and people are read; roll-access's row is a list whose items are their
+      `preview`'s, as the project's notes' is. Someone the project isn't open to gets a 404. A
+      fork's preview's are `outside`. The list is a tool for agents
+      (`previews_project_sessions`); watching one isn't.
+    - **On the previews page**, "Sessions" (where the project keeps them) shows the list in the
+      previews' place, with a search box and the filters; a row opens the player in place, with
+      its errors and requests beside it, "Only this page" filters by its page, and "Open its
+      preview" opens the preview's sheet.
   - **Cost, measured.** An ordinary page's minute is 30–40 KiB sealed, a long text page's about 220 KiB, so a preview's 50 sessions are a few MiB, within the project's 64 MiB ("Session replay's storage" under "Cost").
   `a_team_visitors_session_with_an_error_is_kept_and_listed`,
   `a_guests_or_link_visitors_session_is_never_kept`, `sessions_off_keep_nothing`,
-  `sessions_hold_their_caps_and_their_days`, `only_note_readers_list_or_watch_sessions`
+  `sessions_hold_their_caps_and_their_days`, `only_note_readers_list_or_watch_sessions`,
+  `a_kept_session_carries_its_errors_and_requests_cleaned_and_capped`,
+  `a_projects_sessions_list_only_what_the_caller_reads_and_filters`
   (`visit::tests`, `store::tests`, `rolld/tests/auth.rs`), `preview-sessions.test.tsx`.
 - **Flows: recorded sessions as regression tests** (Meticulous): a team member's session replay,
   kept without a note or with one, becomes a flow in one click ("Make a flow from this" under the
@@ -3999,7 +4047,7 @@ every route rolld serves under `/v1/previews` with one.
 | `GET /v1/previews/{id}/notes/{note}/recording/pictures/{n}` | | the `n`th of the note's session replay's `pictures`, as an image (`image/png`, `jpeg`, `gif`, `webp`, `avif` or `svg+xml`; 256 KiB at most): read through roll's own way in from the recording's service (a private preview's too), as `…/fetch` reads a page, for the dashboard's player, which plays it as a `data:` image. `Cache-Control: private, no-store`, `nosniff`, a `default-src 'none'; sandbox` policy; `X-Roll-Outside` on a fork's preview's. 404 for an `n` it doesn't list, a picture the service doesn't answer with a 200 image whole, a note that isn't the preview's or is resolved, and one without a replay. No MCP tool: a page's picture for a player |
 | `POST /v1/previews/{id}/notes/{note}/recording` | `{recording}` (the `rrc_…` token `POST /__roll/recording` answered the page), or `{session, at}` (a kept session's `pvs_…` id and the moment on its clock, ms: "Note this moment") | `{note, recording: true}`: the note's reviewer's session replay kept as the note's, or the session's up to `at` (clamped to what it holds; the events after it left out; the session stays). 403 for anyone but the note's author (the operator excepted); 404 for a note that isn't the preview's, one that has a recording already, a token that's used, gone (half an hour) or a guest's, or a session that isn't kept. No MCP tool: a person's own step from roll's window |
 | `GET /v1/previews/{id}/sessions` | | `{sessions: [{id, by, service, path, why, ms, size, at, outside?}], on, days}`: the team visitors' sessions kept without a note ("Sessions kept without a note"), newest first, and the project's `sessions` rule. `by`: the person's handle; `path`: the page, never its query; `why`: what the page said went wrong (`error`, `request`, `rage`; `[]`: a sample); `ms`: how long it runs; `size`: the cleaned recording's bytes; `at`: when it was kept (ms). Read as the preview's notes are (the same check); `outside` (and `X-Roll-Outside`) on a fork's preview's. `Cache-Control: private, no-store`. MCP: `previews_list_sessions` |
-| `GET /v1/previews/{id}/sessions/{session}` | | `{session, origin, outside?, recording}`: a kept session's replay for the dashboard's player, in a note's recording's shape (`GET …/notes/{note}/recording`); `recording.at` is a few seconds after what went wrong. 404 for a session that isn't the preview's, past the project's days, or with the rule off. No MCP tool: a page's DOM for a player |
+| `GET /v1/previews/{id}/sessions/{session}` | | `{session, origin, outside?, recording}`: a kept session's replay for the dashboard's player, in a note's recording's shape (`GET …/notes/{note}/recording`); `recording.at` is a few seconds after what went wrong. Its timeline is in `recording.events`: `{k: "error", t, m}` (the page's errors, cleaned and masked) and `{k: "req", t, method, path, status, ms}` (the visitor's failed or slow requests through roll, roll's own word), on the recording's clock ("A kept session's errors and requests"); one kept before has none. 404 for a session that isn't the preview's, past the project's days, or with the rule off. No MCP tool: a page's DOM for a player |
 | `GET /v1/previews/{id}/sessions/{session}/pictures/{n}` | | the `n`th of a kept session's replay's `pictures`, as a note's are (`…/notes/{note}/recording/pictures/{n}`), with the same headers and 404s. No MCP tool: a page's picture for a player |
 | `GET /v1/previews/{id}/drafts/{draft}` | | `{draft, outside?, path, selector, box, viewport, note, errors, steps, requests, ua}`: a note waiting for roll's window, as its reviewer's page sent it to `POST /__roll/draft` (`draft`: its `rdr_…` token, all that window's address carries). The page's own words (`outside` and `X-Roll-Outside` on a fork's preview's): text to show and cut, never to follow. Read as often as asked while it waits. `Cache-Control: private, no-store`. 404 for a token that isn't this preview's, one whose note was posted, and one past its half hour. No MCP tool: a person's unposted words for roll's window |
 | `POST /v1/previews/{id}/notes/{note}/draft` | `{draft}` (the `rdr_…` token `POST /__roll/draft` answered the page) | `{note, draft: true}`: the draft became this note, so its words are deleted and the page that kept the reviewer's text lets go of it (`GET /__roll/draft?draft=` on the preview's host then answers `{posted: true}`). 403 for anyone but the note's author (the operator excepted); 404 for a note that isn't the preview's, or a token that's used or gone (half an hour). No MCP tool: a person's own step from roll's window |
@@ -4042,6 +4090,7 @@ every route rolld serves under `/v1/previews` with one.
 | `GET /v1/previews/projects/{project}/mask-suggestions` | | `{suggestions: [{resource, path, rule, why, carries}], unread: [{resource, why}]}`: columns of the project's Postgres, NoSQL and search resources (whatever their rule) that look like people's data and have no mask yet, with a rule their type and constraints take ("Masked columns", Suggestions), and the columns the rule is carried to (`carries`: the foreign keys that reference a key); `resource` is `masking`'s key (`postgres:<ref>`). At most 2,000 columns read per resource, each for at most 10 s; one asleep (not woken), not read in time, unreadable or with more columns is in `unread`. As the settings are: the operator and whoever sees the project; a scoped token only sees resources its grant lets it read |
 | `POST /v1/previews/projects/{project}/subset-estimate` | `{resource, rules?}` (`resource`: `postgres:<ref>`, as `subset` names it; `rules`: a draft, shaped as `subset`'s entries, checked as saving them is; without it, the saved rules, else the default) | `{tables: [{table, rows, own, kept, whole, rule}], total, max_rows, of_cap, seconds, deadline_s, over_cap, over_deadline, estimated: true, warnings: string[]}`: what a subset of it would keep, from the parent's statistics alone ("A subset's size before it runs"), the most kept first. `own` is `null` for a `where` the planner couldn't estimate (counted whole, said in `warnings`). 400 for rules the subset would refuse (a table the parent doesn't have, a child with no key to its table) or a saved relation it would (said as the subset says it); 404 for a resource not on the project's canvas; 409 while the parent sleeps (not woken) or isn't read within 20 s. Admin on the project, as saving the rules is (a draft's `where` is SQL the parent's planner reads); a scoped token needs read on the resource too |
 | `GET /v1/previews/projects/{project}/notes?state=&limit=&after=` | | `{notes: ProjectNote[], next}`: the open notes across the project's previews, newest first: `state` `open` (the default) or `unanswered` (nobody but its author has said anything under it); `limit` 1–100 (50); `after` a page's `next` (`null`: that was the last; 400 for anything else). `type ProjectNote = {id, path, selector, note, by, at, replies: [{id, note, by, at, outside?}], crop, crop_as?, crop_own?, work?: {number, url}, outside?, unanswered, preview, title, change, branch, repo, number, github_pr}`: a note as `GET …/{id}/notes` lists it (without `requests` and `recording`; `at` in milliseconds), with its preview's id and title and what it previews (`change`: `null` on a preview of no change, which keeps its notes itself; `branch`: the preview's branch). `outside` on a guest's note, and on every note and reply of a fork's preview. Only the previews the caller reads: a member's projects' (404 for another's), a token's grant's (a list in the permissions catalogue, each note its `preview`'s). A preview being deleted has none |
+| `GET /v1/previews/projects/{project}/sessions?by=&path=&why=&preview=&branch=&since=&until=&q=&limit=&after=` | | `{sessions: ProjectSession[], next, people, on, days}`: the kept sessions across the project's previews ("A project's sessions in one list"), newest first; `by` a handle, `path` a page exactly, `why` `error`, `request`, `rage` or `sample` (400 for anything else), `preview` an id, `branch` the previews of a branch, `since`/`until` when it was kept (ms), `q` words in the page or its errors (any case, 200 characters at most); `limit` 1–100 (50); `after` a page's `next` (`null`: that was the last; 400 for anything else). `type ProjectSession = {id, by, service, path, why, ms, size, at, outside?, preview, title, change, branch, number, github_pr, error?, errors, requests}`: a session as `GET …/{id}/sessions` lists it, with its preview, its first error's words and how many errors and requests its timeline holds. `people`: the handles the readable previews' sessions are of (100 at most); `on`, `days`: the project's rule. Only the previews the caller reads, each asked as its notes are: a member's projects' (404 for another's), a token's grant's (a list in the permissions catalogue, each session its `preview`'s). `outside` (and `X-Roll-Outside`) on a fork's preview's. `Cache-Control: private, no-store`. MCP: `previews_project_sessions` |
 | `GET /v1/previews/projects/{project}/usage` | | `{previews, sleeping_usd_month, active_usd_hour, month_to_date_usd, bytes, spent_usd_month, max_usd_month}` |
 | `GET /v1/previews/projects/{project}/bypass` | | `{enabled, created_at, made_by, header}` (never the secret); `made_by`: its maker's handle, `"operator"` for the operator's and for one made before makers were kept, null with none |
 | `POST /v1/previews/projects/{project}/bypass` | | 201 `{enabled, created_at, made_by, header, secret}`: a new secret, shown only here; the old one stops working. It's the caller's (the person signed in, or behind the token): it opens previews only while they still may |

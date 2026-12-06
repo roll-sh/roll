@@ -226,7 +226,7 @@ function Unified({ ctx, placement, findLine }: { ctx: FileCtx; placement: Placem
   const n = ctx.lines.length;
   const wide = useMemo(() => unifiedWidth(ctx.lines), [ctx.lines]);
   return (
-    <div ref={win.frame} className="overflow-x-auto" data-diff-frame>
+    <div ref={win.frame} className="overflow-x-auto focus-visible:outline-1 focus-visible:outline-accent/60" data-diff-frame tabIndex={0} role="region" aria-label={`Changes to ${ctx.file.path}`}>
       {/* As wide as its widest line and numbers from the start: rows render as they near the
           screen, and a long line or a 5-digit number mounting widened the table under the reader. */}
       <table className="w-full border-collapse font-mono text-[12px] leading-5" style={{ minWidth: wide.table }}>
@@ -364,7 +364,7 @@ function Split({ ctx, threads, findLine }: { ctx: FileCtx; threads: Thread[]; fi
   const win = useRowWindow(forced);
   const n = rows.length;
   return (
-    <div ref={win.frame} className="overflow-x-auto" data-diff-frame>
+    <div ref={win.frame} className="overflow-x-auto focus-visible:outline-1 focus-visible:outline-accent/60" data-diff-frame tabIndex={0} role="region" aria-label={`Changes to ${ctx.file.path}`}>
       <table className="w-full table-fixed border-collapse font-mono text-[12px] leading-5">
         <colgroup>
           <col className="w-10" />

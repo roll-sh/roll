@@ -3,19 +3,25 @@ import { approvalsApi } from "@/lib/access-approvals";
 import { getToken, operatorHeaders, subscribeToken } from "@/lib/code-token";
 
 /**
- * Poll `fn` every `ms` while the page is visible, again when the signed-in token changes: what
- * every access view shows is live (an approval waits on it).
+ * Poll `fn` every `ms` while the page is visible, again when the signed-in token changes or `key`
+ * does (what `fn` asks for: a list's page or search): what every access view shows is live (an
+ * approval waits on it). Only the newest call's answer is kept.
  */
-export function usePoll<T>(fn: () => Promise<T>, ms: number) {
+export function usePoll<T>(fn: () => Promise<T>, ms: number, key = "") {
   const [data, setData] = useState<T | null>(null);
   const [error, setError] = useState<string | null>(null);
   const fnRef = useRef(fn);
   fnRef.current = fn;
+  const latest = useRef(0);
   const refresh = useCallback(async () => {
+    const call = ++latest.current;
     try {
-      setData(await fnRef.current());
+      const d = await fnRef.current();
+      if (call !== latest.current) return;
+      setData(d);
       setError(null);
     } catch (e) {
+      if (call !== latest.current) return;
       setError(e instanceof Error ? e.message : String(e));
     }
   }, []);
@@ -33,7 +39,7 @@ export function usePoll<T>(fn: () => Promise<T>, ms: number) {
       clearTimeout(timer);
       off();
     };
-  }, [ms, refresh]);
+  }, [ms, refresh, key]);
   return { data, error, refresh };
 }
 

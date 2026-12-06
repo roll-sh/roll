@@ -1049,6 +1049,138 @@ mod tests {
         assert!(status == 404 && !body.contains("Pay now"), "{status} {body}");
     }
 
+    /// A kept session carries its timeline: the page's errors as its recorder heard them, each a
+    /// line as a note's is (one line, 200 characters, the preview's secrets masked), the last 20;
+    /// and Ada's own failed or slow requests through roll from the time it covers, each a note's
+    /// request line with its path masked as a note's is, at most 50, in time with the replay.
+    /// Never a request the page claims, nor her quick ones, earlier ones or anyone else's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_kept_session_carries_its_errors_and_requests_cleaned_and_capped() {
+        let p = pair();
+        let cookie = ada_on_team(&p, true).await;
+        p.store
+            .update_vars(&p.id, |v| {
+                v.insert("SHOP_KEY".into(), "sk_live_hidden".into());
+                Ok(())
+            })
+            .unwrap();
+        let (ada, bob) = ("aaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbb");
+        let now = p.store.now_ms().unwrap();
+        let line = |ago: i64, path: &str, status: u16, ms: u64| crate::RequestLine { at: now - ago, service: "web".into(), method: "POST".into(), path: path.into(), status, ms, trace: Some("4bf92f3577b34da6a3ce929d0e0e4736".into()) };
+        // The session covers the last 4 s: 60 failed requests in it, a slow one, a quick one,
+        // one from before it, and Bob's.
+        p.rt.log_request(&p.id, line(10_000, "/api/before", 500, 15), ada);
+        for i in 0..60 {
+            p.rt.log_request(&p.id, line(3_000 - i * 10, &format!("/api/pay/{i}"), 502, 20), ada);
+        }
+        p.rt.log_request(&p.id, line(2_000, "/api/slow/sk_live_hidden", 200, 1_500), ada);
+        p.rt.log_request(&p.id, line(1_000, "/api/quick", 200, 15), ada);
+        p.rt.log_request(&p.id, line(1_000, "/api/bobs", 500, 15), bob);
+        let mut events = vec![serde_json::json!({ "k": "snap", "t": 0, "w": 1280, "h": 800, "x": 0, "y": 0, "nodes": [{ "i": 1, "p": 0, "n": "html" }, { "i": 2, "p": 1, "n": "body" }] })];
+        events.extend((0..25).map(|i| serde_json::json!({ "k": "error", "t": 100 + i, "m": format!("TypeError:\n   boom {i} {}", "é".repeat(300)) })));
+        events.push(serde_json::json!({ "k": "error", "t": 3_500, "m": "fetch failed with sk_live_hidden" }));
+        events.push(serde_json::json!({ "k": "req", "t": 500, "method": "GET", "path": "/api/forged", "status": 500, "ms": 1 }));
+        let body = serde_json::json!({ "v": 1, "path": "/checkout", "at": 4000, "events": events }).to_string();
+        let send = Request::post(format!("{}?why=error", crate::runtime::SESSION_PATH)).header(header::HOST, SESSION_HOST).header(header::ORIGIN, format!("http://{SESSION_HOST}")).header(header::COOKIE, &cookie).body(axum::body::Body::from(body)).unwrap();
+        let (status, _, body) = call(&p.app, send).await;
+        assert_eq!(status, 201, "{body}");
+        let session = serde_json::from_str::<serde_json::Value>(&body).unwrap()["session"].as_str().unwrap().to_string();
+        let (status, _, body) = call(&p.app, as_person(Request::get(format!("/v1/previews/{}/sessions/{session}", p.id)).body(axum::body::Body::empty()).unwrap(), "ada")).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(!body.contains("sk_live_hidden") && !body.contains("4bf92f35"), "masked, and no trace kept: {body}");
+        let got: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let events = got["recording"]["events"].as_array().unwrap();
+        let of = |k: &str| events.iter().filter(|e| e["k"] == k).collect::<Vec<_>>();
+        let errors = of("error");
+        assert_eq!(errors.len(), crate::recording::LOG_ERRORS, "the last 20 errors");
+        assert!(errors.iter().all(|e| { let m = e["m"].as_str().unwrap(); m.chars().count() <= 200 && !m.contains('\n') && !m.contains("  ") }), "each a note's line: {errors:?}");
+        assert_eq!(errors.last().unwrap()["m"], "fetch failed with ***", "its words masked as a note's");
+        let requests = of("req");
+        assert_eq!(requests.len(), crate::notes::NOTE_REQUESTS, "as many as a note carries");
+        let paths: Vec<&str> = requests.iter().map(|r| r["path"].as_str().unwrap()).collect();
+        assert!(paths.contains(&"/api/slow/***") && paths.contains(&"/api/pay/59") && !paths.contains(&"/api/pay/0"), "the slow one and the newest failed ones: {paths:?}");
+        for gone in ["/api/forged", "/api/quick", "/api/before", "/api/bobs"] {
+            assert!(!paths.contains(&gone), "{gone}: {paths:?}");
+        }
+        let at = |e: &serde_json::Value| e["t"].as_u64().unwrap();
+        assert!(requests.iter().all(|r| (900..=2_100).contains(&at(r))), "on the replay's clock: {requests:?}");
+        assert!(events.windows(2).all(|w| at(&w[0]) <= at(&w[1])), "in time with the replay");
+        // Its list says what the timeline holds.
+        let (_, _, body) = call(&p.app, as_person(Request::get(format!("/v1/previews/projects/{}/sessions", p.store.row(&p.id).unwrap().project_id)).body(axum::body::Body::empty()).unwrap(), "ada")).await;
+        let listed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let s = &listed["sessions"][0];
+        assert!(s["id"] == session.as_str() && s["errors"] == 20 && s["requests"] == 50 && s["error"].as_str().is_some_and(|e| e.starts_with("TypeError: boom 6 ")), "{s}");
+    }
+
+    /// A project's sessions in one list (`GET /v1/previews/projects/{project}/sessions`): those
+    /// of every preview the caller reads (each asked as its notes are), newest first, each with its
+    /// preview and what its timeline holds, and the people they're of; never another preview's,
+    /// and nothing for someone the project isn't open to. Filtered by person, page, why, preview
+    /// and time, searched in the page and the errors' words, a page at a time.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_projects_sessions_list_only_what_the_caller_reads_and_filters() {
+        let p = pair();
+        ada_on_team(&p, true).await;
+        let project = p.store.row(&p.id).unwrap().project_id;
+        let now = p.store.now_ms().unwrap();
+        let keep = |preview: &str, handle: &str, path: &str, why: &[&str], error: Option<&str>, ago: i64| {
+            let log = crate::recording::LogSummary { errors: error.map(str::to_string).into_iter().collect(), requests: 2 };
+            let k = crate::store::NewSession { preview, project: &project, user: &format!("usr_{handle}"), handle, service: "web", path, why, ms: 4000, log: &log };
+            let id = p.store.keep_session(&k, r#"{"v":1}"#).unwrap().unwrap();
+            p.store.kept_at(preview, &id, now - ago);
+            id
+        };
+        let pay = keep(&p.id, "ada", "/checkout", &["error"], Some("TypeError: price is undefined"), 5_000);
+        let rage = keep(&p.id, "bob", "/cart", &["rage"], None, 4_000);
+        let sample = keep(&p.id, "ada", "/", &[], None, 3_000);
+        let others = keep(&p.other, "eve", "/checkout", &["request", "error"], Some("Unhandled rejection: 503"), 2_000);
+        p.store.update(&p.other, |r| r.trusted = false).unwrap();
+        let get = |query: String, who: &str, only: Option<String>| {
+            let mut req = as_person(Request::get(format!("/v1/previews/projects/{project}/sessions{query}")).body(axum::body::Body::empty()).unwrap(), who);
+            if let Some(only) = only {
+                req.extensions_mut().insert(roll_auth::Reach(Arc::new(move |id: &str, _| id == only)));
+            }
+            let app = p.app.clone();
+            async move { call(&app, req).await }
+        };
+        let list = |query: &str| {
+            let query = query.to_string();
+            async move {
+                let (status, _, body) = get(query, "ada", None).await;
+                assert_eq!(status, 200, "{body}");
+                serde_json::from_str::<serde_json::Value>(&body).unwrap()
+            }
+        };
+        let ids = |v: &serde_json::Value| v["sessions"].as_array().unwrap().iter().map(|s| s["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        let all = list("").await;
+        assert_eq!(ids(&all), [others.as_str(), sample.as_str(), rage.as_str(), pay.as_str()]);
+        let first = &all["sessions"][0];
+        assert!(first["preview"] == p.other.as_str() && first["by"] == "eve" && first["error"] == "Unhandled rejection: 503" && first["errors"] == 1 && first["requests"] == 2 && first["outside"] == true, "{first}");
+        assert!(all["sessions"][1].get("outside").is_none() && all["people"] == serde_json::json!(["ada", "bob", "eve"]) && all["on"] == true && all["days"] == 3, "{all}");
+        // Only the previews the caller reads, each asked as its notes are.
+        let (status, _, body) = get(String::new(), "ada", Some(p.id.clone())).await;
+        let one: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!((status, ids(&one)), (200, vec![sample.clone(), rage.clone(), pay.clone()]));
+        assert!(one["people"] == serde_json::json!(["ada", "bob"]) && !body.contains("503") && !body.contains("eve"), "{body}");
+        let (status, _, body) = get(String::new(), "bob", None).await;
+        assert!(status == 404 && !body.contains("checkout"), "{status} {body}");
+        // Its filters, and its search in the page and the errors' words.
+        assert_eq!(ids(&list("?by=ada").await), [sample.as_str(), pay.as_str()]);
+        assert_eq!(ids(&list("?path=/checkout").await), [others.as_str(), pay.as_str()]);
+        assert_eq!(ids(&list("?why=error").await), [others.as_str(), pay.as_str()]);
+        assert_eq!(ids(&list("?why=sample").await), [sample.as_str()]);
+        assert_eq!(ids(&list(&format!("?preview={}", p.other)).await), [others.as_str()]);
+        assert_eq!(ids(&list(&format!("?since={}&until={}", now - 4_500, now - 2_500)).await), [sample.as_str(), rage.as_str()]);
+        assert_eq!(ids(&list("?q=PRICE").await), [pay.as_str()]);
+        assert_eq!(ids(&list("?q=cart").await), [rage.as_str()]);
+        assert_eq!(get("?why=boom".into(), "ada", None).await.0, 400);
+        // A page at a time.
+        let page = list("?limit=2").await;
+        assert_eq!(ids(&page), [others.as_str(), sample.as_str()]);
+        let rest = list(&format!("?limit=2&after={}", page["next"].as_str().unwrap())).await;
+        assert!(ids(&rest) == [rage.as_str(), pay.as_str()] && rest["next"].is_null(), "{rest}");
+    }
+
     /// A note's session replay: the page's recording comes in with the note from the page's own
     /// origin only, bounded; it's kept sealed, masked again by roll whatever the recorder did (a
     /// typed value is never in it, nor a script or a handler); only the note's author attaches

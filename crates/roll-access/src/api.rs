@@ -461,17 +461,72 @@ async fn check_held(a: &Arc<Access>, ext: &Extensions, c: &Check, held: &crate::
     Ok(Json(a.decide_held(held, req, at, with).await?.json()))
 }
 
-/// Grants, newest first, each with its last day's requests (`activity`: allowed, denied, asked).
-/// `GET /v1/access/tokens?product=&resource=`: only the tokens made for one product resource.
+/// `GET /v1/access/tokens`: a page of grants, newest first (docs/permissions.md, "Listing tokens").
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ListFilter {
+    /// Only the tokens made for one product (and with `resource`, one of its resources).
     product: Option<String>,
     resource: Option<String>,
-    /// `workload`: the workload tokens instead (the latest 500).
+    /// `workload`: the workload tokens instead.
     kind: Option<String>,
+    /// Rows in the page (500 when absent, at most [`crate::store::LIST_LIMIT_MAX`]).
+    limit: Option<usize>,
+    /// The previous page's `next`.
+    after: Option<String>,
+    /// A substring of the name, id or hint.
+    q: Option<String>,
     /// Only this person's (`usr_…`): People's "Tokens and connections".
     user: Option<String>,
+    /// `live`, `suspended`, `revoked` or `expired`, or several joined by commas.
+    status: Option<String>,
+    /// Exactly this hint (`rlt_…a1b2`): a pasted token's, never the token.
+    hint: Option<String>,
+}
+
+impl ListFilter {
+    fn query(&self, viewer: Option<String>) -> crate::Result<crate::store::ListQuery> {
+        use crate::store::{Cursor, LIST_LIMIT, LIST_LIMIT_MAX, Status};
+        if self.resource.is_some() && self.product.is_none() {
+            return Err(Error::BadRequest("resource needs product".into()));
+        }
+        let workloads = match self.kind.as_deref() {
+            None => false,
+            Some("workload") => true,
+            Some(k) => return Err(Error::BadRequest(format!("kind {k:?}: only workload"))),
+        };
+        let limit = self.limit.unwrap_or(LIST_LIMIT);
+        if !(1..=LIST_LIMIT_MAX).contains(&limit) {
+            return Err(Error::BadRequest(format!("limit is 1 to {LIST_LIMIT_MAX}")));
+        }
+        let after = match self.after.as_deref() {
+            None => None,
+            Some(a) => Some(Cursor::decode(a).ok_or_else(|| Error::BadRequest("after: not a cursor this list gave".into()))?),
+        };
+        let statuses = match self.status.as_deref() {
+            None => Vec::new(),
+            Some(s) => s
+                .split(',')
+                .map(|w| Status::parse(w.trim()).ok_or_else(|| Error::BadRequest(format!("status {w:?}: live, suspended, revoked or expired"))))
+                .collect::<crate::Result<Vec<_>>>()?,
+        };
+        // A pasted secret is never sent here: the caller turns it into its hint first.
+        if [&self.hint, &self.q].into_iter().flatten().any(|t| !crate::find_secrets(t).is_empty()) {
+            return Err(Error::BadRequest("send a token's hint (rlt_…a1b2), never the token".into()));
+        }
+        Ok(crate::store::ListQuery {
+            workloads,
+            viewer,
+            user: self.user.clone(),
+            q: self.q.clone(),
+            hint: self.hint.clone(),
+            statuses,
+            product: self.product.clone(),
+            resource: self.resource.clone(),
+            after,
+            limit,
+        })
+    }
 }
 
 /// Whether a rule of `g`'s is about `product` (by name, not `*`) and, with `resource`, names it
@@ -492,23 +547,23 @@ fn made_for(g: &crate::store::Grant, product: &str, resource: Option<&str>) -> b
     })
 }
 
-/// A user sees their own.
+/// A page of the grants `who` sees, each with its last 24 hours' requests (`activity`: allowed,
+/// denied, asked): `{tokens, next}`. A user sees their own and those they sponsor.
 async fn list(State(a): S, ext: Extensions, Query(f): Query<ListFilter>) -> crate::Result<Json<Value>> {
-    if f.resource.is_some() && f.product.is_none() {
-        return Err(Error::BadRequest("resource needs product".into()));
-    }
     let who = who(&a, &ext)?;
-    let workloads = match f.kind.as_deref() {
-        None => false,
-        Some("workload") => true,
-        Some(k) => return Err(Error::BadRequest(format!("kind {k:?}: only workload"))),
-    };
-    let mine = who.mine().map(str::to_string);
-    let (grants, activity) = blocking(a, move |a| Ok((if workloads { a.store.workloads(500, mine.as_deref())? } else { a.store.list()? }, a.store.activity()?))).await?;
+    let q = f.query(who.mine().map(str::to_string))?;
+    let now = code_sql::now_ms();
+    let (grants, more, activity) = blocking(a, move |a| {
+        let (grants, more) = a.store.grants_page(&q, now)?;
+        let ids: Vec<String> = grants.iter().map(|g| g.id.clone()).collect();
+        Ok((grants, more, a.store.activity(&ids, now)?))
+    })
+    .await?;
+    let next = more.then(|| grants.last().map(|g| crate::store::Cursor::of(g).encode())).flatten();
     let out: Vec<Value> = grants
         .into_iter()
         .filter(|g| sees(&who, g))
-        .filter(|g| f.user.as_deref().is_none_or(|u| g.user.as_deref() == Some(u)))
+        // `grant_names` narrowed it; a rule's own resources decide (an approval's rule doesn't).
         .filter(|g| f.product.as_deref().is_none_or(|p| made_for(g, p, f.resource.as_deref())))
         .map(|g| {
             let (allowed, denied, asked) = activity.get(&g.id).copied().unwrap_or_default();
@@ -517,7 +572,7 @@ async fn list(State(a): S, ext: Extensions, Query(f): Query<ListFilter>) -> crat
             v
         })
         .collect();
-    Ok(Json(json!(out)))
+    Ok(Json(json!({ "tokens": out, "next": next })))
 }
 
 async fn get_one(State(a): S, ext: Extensions, Path(id): Path<String>) -> crate::Result<Json<Value>> {
@@ -2060,16 +2115,11 @@ pub fn audit_csv(events: &[crate::store::AuditEvent], names: &std::collections::
 }
 
 async fn clients(State(a): S, ext: Extensions) -> crate::Result<Json<Value>> {
-    // Clients with a live connection, from the grants that name them (a user's own).
-    let who = who(&a, &ext)?;
-    let grants = blocking(a, |a| a.store.list()).await?;
-    let mut seen = std::collections::BTreeMap::new();
-    for g in grants.into_iter().filter(|g| g.revoked_at.is_none() && visible(&who, g)) {
-        if let Some(c) = g.client {
-            seen.entry(c.id.clone()).or_insert(c);
-        }
-    }
-    Ok(Json(json!(seen.into_values().collect::<Vec<_>>())))
+    // Clients with a live connection, from the grants that name them (a user's own): one row per
+    // client, read as such, never every grant.
+    let mine = who(&a, &ext)?.mine().map(str::to_string);
+    let clients = blocking(a, move |a| a.store.connected_clients(mine.as_deref())).await?;
+    Ok(Json(json!(clients)))
 }
 
 /// A client: registered here, or (an https URL) known by its metadata document. A token sees only

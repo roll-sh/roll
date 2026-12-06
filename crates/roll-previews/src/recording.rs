@@ -57,6 +57,15 @@ pub const WAITING: usize = 5;
 pub const SESSIONS_KEPT: usize = 50;
 pub const SAMPLED_KEPT: usize = 5;
 pub const PROJECT_SESSION_BYTES: usize = 64 << 20;
+/// A replay's timeline (docs/previews.md, "A kept session's errors and requests"): the most of
+/// its page's errors a recording keeps (the last ones), each a line as a note's is
+/// ([`crate::notes::page_line`]); the most requests roll adds to a kept session
+/// ([`crate::notes::NOTE_REQUESTS`], a note's), and the most bytes they add. A request is
+/// one when it failed (400 or more) or took [`SLOW_MS`] or longer.
+pub const LOG_ERRORS: usize = 20;
+pub const LOG_REQUESTS: usize = crate::notes::NOTE_REQUESTS;
+pub const LOG_BYTES: usize = 32 << 10;
+pub const SLOW_MS: u64 = 1000;
 
 /// Why a page sent a session (`?why=`), as the page says (its code shares the recorder's realm):
 /// the words roll knows, each once, in this order; none of them is a sample. Never what bounds
@@ -165,6 +174,12 @@ enum Event {
     Size { t: u64, w: u32, h: u32 },
     /// What canvas `id` draws, from then on: a small `data:` picture of it.
     Canvas { t: u64, id: u32, d: String },
+    /// An uncaught error or a rejected promise on the page (`m`: its message, the page's words),
+    /// as the recorder heard it; never a `console` call (nothing of the page's is wrapped).
+    Error { t: u64, m: String },
+    /// A request of the visitor's that roll's proxy answered, failed or slow: roll's own word,
+    /// added as a session is kept ([`session_log`]). One a page sends is dropped.
+    Req { t: u64, method: String, path: String, status: u16, ms: u64 },
 }
 
 /// An element (`n`, with its attributes) or a text node (`x`), under `p` (0: the document).
@@ -643,7 +658,22 @@ pub fn clean(bytes: &[u8], origin: Option<&str>, canvas: bool) -> Result<String,
                 *keep = selector_ok(sel) || (*pw != 0 && sel.is_empty());
             }
             Event::Key { sel, key, .. } => *keep = selector_ok(sel) && FLOW_KEYS.contains(&key.as_str()),
+            // A line as a note's error is (the last [`LOG_ERRORS`] of them, below).
+            Event::Error { m, .. } => {
+                *m = crate::notes::page_line(m);
+                *keep = !m.is_empty();
+            }
+            // Only roll says what its proxy answered.
+            Event::Req { .. } => *keep = false,
             Event::Scroll { .. } | Event::Move { .. } | Event::Size { .. } => {}
+        }
+    }
+    let errors = rec.events.iter().zip(&keep).filter(|(e, k)| **k && matches!(e, Event::Error { .. })).count();
+    let mut over = errors.saturating_sub(LOG_ERRORS);
+    for (e, k) in rec.events.iter().zip(keep.iter_mut()) {
+        if over > 0 && *k && matches!(e, Event::Error { .. }) {
+            *k = false;
+            over -= 1;
         }
     }
     let mut keep = keep.into_iter();
@@ -677,6 +707,97 @@ pub fn summary(json: &str) -> (String, u64) {
         events: Vec<At>,
     }
     serde_json::from_str::<Summary>(json).map(|s| (s.path, s.at.saturating_sub(s.events.first().map_or(s.at, |e| e.t)))).unwrap_or_default()
+}
+
+/// What a kept session's timeline holds besides its page's own errors: the requests roll's proxy
+/// answered its visitor (`lines`, newest first, at most [`LOG_REQUESTS`], their paths masked as a
+/// note's are), each on the recording's clock (`received`: when roll got it, which the page sent
+/// at its moment). Only failed or slow ones from the time it covers, within [`LOG_BYTES`] and the
+/// recording's [`MAX`]; and its errors' words masked with `masks` (the preview's values, as its
+/// note's lines are). Without `masks` (they couldn't be read) neither is kept: no line without its
+/// masks. Only ever a cleaned recording ([`clean`]).
+pub fn session_log(json: &str, masks: Option<&[String]>, lines: &[crate::RequestLine], received: i64) -> String {
+    let Ok(mut rec) = serde_json::from_str::<Recording>(json) else { return json.to_string() };
+    let first = rec.events.first().map_or(rec.at, |e| e.t());
+    let Some(masks) = masks else {
+        rec.events.retain(|e| !matches!(e, Event::Error { .. }));
+        return serde_json::to_string(&rec).unwrap_or_else(|_| json.to_string());
+    };
+    for e in &mut rec.events {
+        if let Event::Error { m, .. } = e {
+            *m = crate::notes::page_line(&code_control::ci::mask(m, masks));
+        }
+    }
+    let mut budget = LOG_BYTES.min(MAX.saturating_sub(json.len()));
+    let mut added = Vec::new();
+    for l in lines.iter().filter(|l| worth_a_line(l)).take(LOG_REQUESTS) {
+        let Some(t) = u64::try_from(rec.at as i64 - (received - l.at)).ok().filter(|t| (first..=rec.at).contains(t)) else { continue };
+        let e = Event::Req { t, method: l.method.clone(), path: l.path.clone(), status: l.status, ms: l.ms };
+        let n = serde_json::to_string(&e).map_or(usize::MAX, |s| s.len() + 1);
+        if n > budget {
+            break;
+        }
+        budget -= n;
+        added.push(e);
+    }
+    // In time with the rest, after what happened at the same moment.
+    added.sort_by_key(Event::t);
+    let mut events = Vec::with_capacity(rec.events.len() + added.len());
+    let mut added = added.into_iter().peekable();
+    for e in std::mem::take(&mut rec.events) {
+        while added.peek().is_some_and(|a| a.t() < e.t()) {
+            events.extend(added.next());
+        }
+        events.push(e);
+    }
+    events.extend(added);
+    rec.events = events;
+    serde_json::to_string(&rec).unwrap_or_else(|_| json.to_string())
+}
+
+/// A request a session's timeline shows: one that failed, or a slow one.
+pub fn worth_a_line(l: &crate::RequestLine) -> bool {
+    l.status >= 400 || l.ms >= SLOW_MS
+}
+
+/// What a kept session's list says of its timeline, and searches: its errors' words (each once,
+/// in order) and how many requests it shows.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LogSummary {
+    pub errors: Vec<String>,
+    pub requests: usize,
+}
+
+/// A kept recording's [`LogSummary`].
+pub fn log_summary(json: &str) -> LogSummary {
+    #[derive(Deserialize)]
+    struct Line {
+        k: String,
+        #[serde(default)]
+        m: String,
+    }
+    #[derive(Deserialize)]
+    struct Log {
+        events: Vec<Line>,
+    }
+    let Ok(log) = serde_json::from_str::<Log>(json) else { return LogSummary::default() };
+    let mut s = LogSummary::default();
+    for e in log.events {
+        match e.k.as_str() {
+            "error" if !s.errors.contains(&e.m) => s.errors.push(e.m),
+            "req" => s.requests += 1,
+            _ => {}
+        }
+    }
+    s
+}
+
+impl Event {
+    fn t(&self) -> u64 {
+        match self {
+            Event::Snap { t, .. } | Event::Mut { t, .. } | Event::Scroll { t, .. } | Event::Move { t, .. } | Event::Click { t, .. } | Event::Input { t, .. } | Event::Key { t, .. } | Event::Size { t, .. } | Event::Canvas { t, .. } | Event::Error { t, .. } | Event::Req { t, .. } => *t,
+        }
+    }
 }
 
 /// A cleaned recording ending at `at` on its clock instead (a session's moment a note was left

@@ -1962,6 +1962,28 @@ pub struct Session {
     pub at: i64,
 }
 
+/// A kept session as a project's list shows it (`GET …/projects/{project}/sessions`): the
+/// session, the preview it's on (its title, and what it previews), and what its timeline holds:
+/// its first error's words, how many errors and how many requests. `outside`: a fork's preview's
+/// (its page's path and errors are the fork's code's words).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ProjectSession {
+    #[serde(flatten)]
+    pub session: Session,
+    pub preview: String,
+    pub title: String,
+    pub change: Option<String>,
+    pub branch: Option<String>,
+    pub number: Option<i64>,
+    pub github_pr: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub errors: usize,
+    pub requests: usize,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub outside: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Activity {
     pub at: i64,

@@ -62,7 +62,7 @@ async fn a_token_from_the_cli_is_held_to_its_rules() {
     let token = made["token"].as_str().unwrap().to_string();
     let id = made["grant"]["id"].as_str().unwrap().to_string();
     // Listed by what it's for: a rule on postgres, but not naming one database.
-    let ids = |args: &[&str]| json_of(&roll(&api, "", args)).as_array().unwrap().iter().map(|g| g["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let ids = |args: &[&str]| json_of(&roll(&api, "", args))["tokens"].as_array().unwrap().iter().map(|g| g["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
     assert_eq!(ids(&["--json", "token", "list", "--product", "postgres"]), vec![id.clone()]);
     assert!(ids(&["--json", "token", "list", "--product", "postgres", "--resource", "prj_a"]).is_empty());
     // Who can delete prj_a: the operator, and this token once a person approves.

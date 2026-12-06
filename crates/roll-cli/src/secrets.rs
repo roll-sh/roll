@@ -4607,7 +4607,18 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
         // secrets, listed by what they're for, revoked one at a time.
         Secrets::Tokens { cmd } => match cmd.unwrap_or(Tokens::Ls) {
             Tokens::Ls => {
-                let v = c.call(Method::GET, &format!("/v1/access/tokens?product=secrets&resource={}", enc(&c.project)), None).await?;
+                // Every page: a project's tokens are a few, and each line here is one of them.
+                let mut all: Vec<Value> = Vec::new();
+                let mut after = String::new();
+                loop {
+                    let v = c.call(Method::GET, &format!("/v1/access/tokens?product=secrets&resource={}{after}", enc(&c.project)), None).await?;
+                    all.extend(v["tokens"].as_array().cloned().unwrap_or_default());
+                    match v["next"].as_str() {
+                        Some(n) => after = format!("&after={}", enc(n)),
+                        None => break,
+                    }
+                }
+                let v = Value::Array(all);
                 if json_out {
                     return print(&v);
                 }

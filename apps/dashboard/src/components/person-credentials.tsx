@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { accessApi, type Grant, type PersonRevoked } from "@/lib/access-api";
+import { ACTIVE_TOKENS, accessApi, type Grant, type PersonRevoked } from "@/lib/access-api";
 import { Link } from "./link";
 
 const btn = "flex h-7 items-center gap-1.5 rounded-md border border-line-2 bg-raised px-2.5 text-[12px] font-medium inset-shadow-highlight transition-colors hover:border-line-3 disabled:opacity-50";
@@ -25,14 +25,35 @@ export function endedText(e: PersonRevoked["ended"]): string {
  *  a person off"). */
 export function PersonCredentials({ user, name }: { user: string; name: string }) {
   const [list, setList] = useState<Grant[] | null>(null);
+  // The server's page of their working ones; More follows `next` (a person may hold many).
+  const [next, setNext] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [confirming, setConfirming] = useState(false);
   const [why, setWhy] = useState("");
   const [busy, setBusy] = useState(false);
   const [done, setDone] = useState<PersonRevoked["ended"] | null>(null);
-  const load = useCallback(() => accessApi.tokensOf(user).then(setList, (e) => setError(errorText(e))), [user]);
+  const load = useCallback(
+    () =>
+      accessApi.tokensOf(user, { status: ACTIVE_TOKENS }).then(
+        (p) => {
+          setList(p.tokens);
+          setNext(p.next);
+        },
+        (e) => setError(errorText(e)),
+      ),
+    [user],
+  );
   useEffect(() => void load(), [load]);
-  const live = (list ?? []).filter((g) => !g.revoked_at);
+  const more = (after: string) =>
+    accessApi.tokensOf(user, { status: ACTIVE_TOKENS, after }).then(
+      (p) => {
+        setList((l) => [...(l ?? []), ...p.tokens]);
+        setNext(p.next);
+      },
+      (e) => setError(errorText(e)),
+    );
+  const live = list ?? [];
+  const count = `${live.length}${next ? "+" : ""}`;
   const revoke = () => {
     setBusy(true);
     setError(null);
@@ -51,7 +72,7 @@ export function PersonCredentials({ user, name }: { user: string; name: string }
   };
   return (
     <div className="space-y-2 border-t border-line bg-canvas/40 px-4 py-3 text-[12px]">
-      <p className="text-[11px] font-medium text-subtle">Tokens and connections{list ? ` · ${live.length} working` : ""}</p>
+      <p className="text-[11px] font-medium text-subtle">Tokens and connections{list ? ` · ${count} working` : ""}</p>
       {list && live.length === 0 && <p className="text-subtle">{name} has no working token, connection or machine client.</p>}
       {live.map((g) => (
         <div key={g.id} className="flex items-center gap-3 py-0.5">
@@ -64,6 +85,11 @@ export function PersonCredentials({ user, name }: { user: string; name: string }
           </span>
         </div>
       ))}
+      {next && (
+        <button onClick={() => void more(next)} className={btn}>
+          More
+        </button>
+      )}
       {done && (
         <p role="status" className="arrive text-muted">
           {endedText(done)}
@@ -87,7 +113,7 @@ export function PersonCredentials({ user, name }: { user: string; name: string }
           }}
         >
           <p className="leading-relaxed text-muted">
-            This ends at once, for {name}: {live.length === 1 ? "their working token or connection" : `all ${live.length} of their working tokens and connections`} (refused on their next request, `roll login` and machine clients included), their pending approvals, their
+            This ends at once, for {name}: {live.length === 1 && !next ? "their working token or connection" : `all ${count} of their working tokens and connections`} (refused on their next request, `roll login` and machine clients included), their pending approvals, their
             sessions on every device and their own sign-ins to MCP servers roll fronts. Their account stays on, so they can sign in again; to keep them out, turn them off as well.
           </p>
           <div className="flex flex-wrap items-center gap-2">
