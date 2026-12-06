@@ -1101,7 +1101,14 @@ impl Secrets {
             // Only to who may still read what it changes, as they are now (mail can wait), naming
             // only the keys in folders they may read: an approver who left the project, or a
             // folder's approver, hears nothing of the rest.
-            let Some(reader) = self.mail_reader(&user)? else { continue };
+            let reader = match self.mail_reader(&user) {
+                Ok(Some(r)) => r,
+                Ok(None) => continue,
+                Err(e) => {
+                    tracing::warn!(%project, request = %id, "looking up a request's approver before mailing them failed, so they aren't mailed: {e}");
+                    continue;
+                }
+            };
             let all: Vec<ItemDiff> = from_json(&r.items);
             let items: Vec<ItemDiff> = all.iter().filter(|i| readable(&reader, &project, &env.slug, i)).cloned().collect();
             if !reader.allows(Action::Read, &Scope::at(&project, &env.slug, &r.path)) || (items.is_empty() && !all.is_empty()) {
