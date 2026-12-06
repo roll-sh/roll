@@ -12440,7 +12440,7 @@ async fn a_closed_networks_intercepted_connections_are_bounded() {
     let proxies = apps_control::runtime::egress::Proxies::new(dir.path().to_path_buf(), false);
     let i = Arc::new(FakeInterception::new("CA".into()));
     proxies.set_interception("net", Some(i.clone()));
-    let sock = proxies.socket_dir(&proxies.serve("net", &["api.stripe.com".to_string()]).unwrap()).join("s.sock");
+    let sock = proxies.socket_dir(&proxies.serve("net", &["api.stripe.com".to_string()], true).unwrap()).join("s.sock");
     // Each says CONNECT, then sends nothing: one served waits for its TLS handshake, holding its
     // place.
     let conns = (0..40).map(|_| {
@@ -13022,8 +13022,8 @@ async fn a_layer_caches_session_reaches_only_its_own_projects_prefix() {
         assert_eq!(denied, Err("AccessDenied".to_string()), "{what}");
     }
     cache.purge("prj_a").await.unwrap();
-    assert!(cache.objects("prj_a").await.unwrap().is_empty());
-    assert_eq!(cache.objects("prj_b").await.unwrap().iter().map(|o| o.key.as_str()).collect::<Vec<_>>(), ["prj_b/manifests/svc_b"]);
+    assert!(cache.objects("prj_a").await.unwrap().0.is_empty());
+    assert_eq!(cache.objects("prj_b").await.unwrap().0.iter().map(|o| o.key.as_str()).collect::<Vec<_>>(), ["prj_b/manifests/svc_b"]);
     assert_eq!(cache.projects().await.unwrap(), ["prj_b"]);
 }
 

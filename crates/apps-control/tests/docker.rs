@@ -2720,14 +2720,14 @@ async fn a_fresh_builder_reads_the_projects_layers_from_roll_storage() {
     assert!(cached(&log) == 0 && log.contains("Collecting requests"), "a new builder has nothing cached: {log}");
     fresh().await;
     let (writing, _, _) = build(true).await;
-    let held = cache.objects(&project).await.unwrap();
+    let held = cache.objects(&project).await.unwrap().0;
     assert!(held.iter().any(|o| o.key == format!("{project}/manifests/{service}.production")) && held.iter().any(|o| o.key.starts_with(&format!("{project}/blobs/"))), "{held:?}");
     // Past any bound, what a build in progress imports stays whole: the layers its manifests
     // name, as BuildKit wrote them, are every layer there.
     let reading = apps_control::layer_cache::Use { reading: apps_control::deploy::layer_manifests(&service, "production", false).0.into_iter().collect(), ..Default::default() };
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
     LayerCache::new(st.control(), st.s3.clone()).with_max_bytes(1).evict(&project, now, &reading).await.unwrap();
-    assert_eq!(cache.objects(&project).await.unwrap(), held, "a build's manifests and layers stay");
+    assert_eq!(cache.objects(&project).await.unwrap().0, held, "a build's manifests and layers stay");
     fresh().await;
     let (warm, log, secrets) = build(true).await;
     // The download step's result comes from roll storage (its last step's layers too, pulled
@@ -2742,7 +2742,7 @@ async fn a_fresh_builder_reads_the_projects_layers_from_roll_storage() {
     // A later build's session is the one BuildKit uses: every earlier one revoked, its manifest
     // is still written.
     let manifest = format!("{project}/manifests/{service}");
-    let written = async || cache.objects(&project).await.unwrap().into_iter().find(|o| o.key == manifest).map(|o| o.modified).unwrap_or(0);
+    let written = async || cache.objects(&project).await.unwrap().0.into_iter().find(|o| o.key == manifest).map(|o| o.modified).unwrap_or(0);
     let before = written().await;
     let (status, v) = st.control().call("POST", &format!("/v1/storage/roles/{}/revoke", apps_control::layer_cache::ROLE), None).await.unwrap();
     assert_eq!(status, 200, "{v}");

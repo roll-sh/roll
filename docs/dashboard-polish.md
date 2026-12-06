@@ -539,8 +539,10 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Search's cluster page and apps' service page**: 1,077 KiB (363 gzipped) and 1,020 (350), the
-   next heaviest after secrets. Break each down by source beyond Home's closure, as secrets was.
+1. **The first loads after this round, measured again**: the four heaviest went down (secrets
+   1,186 to 1,089 KiB, search's cluster 1,077 to 921, apps' service 1,020 to 889, the canvas 1,004
+   to 846). Measure every page again with the same table and take the next heaviest's parts that
+   only open after a click: access (874), previews (857), account (807).
 2. **The next sweep and axe pass** once more threads land (`review-1203/sweep.mjs` and `a11y.mjs`,
    both over a search cluster's tabs; `axe-console.mjs` for the console's suggestions open;
    `axe-open.mjs` for ⌘K open, both schemes, desktop and phone), then by hand what they changed.
@@ -769,6 +771,12 @@ own `scripts/preview-cost.sh` kept running, people signed in through a mail outb
   client (20 KiB) for one function; it's `lib/allow-list.ts` now. The page: 1,077 KiB (363) became
   921 (319). Driven on a production build: Indices, New index, an index's browser and Settings'
   panels all show; no errors.
+- An app's service page (1,020 KiB, 350 gzipped, the fourth heaviest) loaded New service, its
+  import panel, the Inspector and code's, storage's and search's clients: the deployments tab took
+  `PlanDetails` (a build plan's rows) from `new-service.tsx`. The plan is
+  `components/apps/plan-details.tsx`, its rows and labels `workspace/sheet-rows.tsx` (the Inspector
+  re-exports them). The page: 1,020 KiB (350) became 889 (301). Driven on a production build: every
+  tab renders, and New service's plan step still shows.
 - Every page's first load, measured together after #2000 (`vite build --manifest`, each route's
   own key, KiB minified / gzipped): agents 2,185 / 713; secrets 1,186 / 411; search's cluster
   1,077 / 363; apps' service 1,020 / 350; access 874 / 291; previews 857 / 283; the canvas 846 / 296;

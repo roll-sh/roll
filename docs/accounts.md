@@ -689,8 +689,12 @@ instance). Only public keys come to roll.
     nonce, the signature or the key.
   - Proving a key already on the person's account marks it verified (201 with it). Proving one
     another account holds unverified moves it to the prover: the other account couldn't prove it.
+    That account's person is told: an `ssh_key.removed` row in their security log (by `roll`)
+    and a mail, both with the key's name and fingerprint only (never the key, never who proved
+    it).
 - Keys added before the proof existed stay, with `verified: false`, and the listener still
-  accepts them, deprecated: from **2027-03-01** it will sign in with verified keys only. The
+  accepts them, deprecated: from **2027-03-01** it signs in with verified keys only
+  (`ssh_keys::UNVERIFIED_UNTIL_MS`, checked on every connection). The
   account page marks them and proves one with "Prove" (a challenge for that key, then its
   signature).
 - Ed25519, ECDSA (P-256/384/521) and RSA of 2048 bits or more; not DSA, not certificates, and
