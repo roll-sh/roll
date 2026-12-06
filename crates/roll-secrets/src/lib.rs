@@ -105,7 +105,7 @@ pub use events::{EventPage, EventsQuery, FeedEvent};
 pub use envs::{Branch, EnvChange, Ensure, Ensured, Environment, Folder, FolderDeleted, FolderKept, Import, Kept, Kind as EnvironmentKind, NewEnvironment, Policy};
 pub use leaks::Leak;
 pub use found::{FoundStored, FoundTarget};
-pub use links::{Link, LinkProvider, Links, Mode, Planted, ReadMemo};
+pub use links::{Link, LinkProvider, Links, Mode, Planted, ReadMemo, ResourceAsks};
 pub use metrics::Metrics;
 pub use read::{Delta, Followed, Grid, Held, Linked, Problem, Secret, Source, Values, Version};
 pub use requests::{Request, RequestPage, RequestValue, Review, Verdict};
