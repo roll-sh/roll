@@ -596,10 +596,12 @@ impl Backend for DockerBackend {
         // A person's stop, when the output goes to a run's log.
         let mut stopping = tail.lock().stopping();
         let stopped = async {
-            match stopping.as_mut() {
-                Some(rx) if rx.wait_for(|s| *s).await.is_ok() => {}
-                _ => std::future::pending().await,
+            if let Some(rx) = stopping.as_mut()
+                && rx.wait_for(|s| *s).await.is_ok()
+            {
+                return;
             }
+            std::future::pending::<()>().await
         };
         // The end comes from Docker's wait, never from the log stream; `true`: the container was
         // removed under it.
@@ -654,7 +656,7 @@ impl Backend for DockerBackend {
                 tokio::time::timeout(bound, &mut forward).await.unwrap_or(Drained::Late)
             }
         };
-        let short = match drained {
+        let short = match &drained {
             _ if gone => Some("the job's container went away while it ran, so what it printed after roll last read it is gone".to_string()),
             Drained::End | Drained::Full => None,
             Drained::Broke(e) => Some(format!("Docker's stream of the job's output broke before its end ({e})")),

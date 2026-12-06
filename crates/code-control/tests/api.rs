@@ -321,7 +321,7 @@ async fn changes_and_work() {
     assert_eq!(v["checks"][0]["url"], "https://ci.example.com/b/1");
     a.code.db.sql().execute("UPDATE check_reports SET url = 'data:text/html,<script>1</script>' WHERE name = 'test'", ()).unwrap();
     let v = a.ok("GET", &format!("/v1/code/changes/{id}"), None).await;
-    assert_eq!((v["checks"][0]["name"].as_str(), &v["checks"][0]["url"]), (Some("test"), &Value::Null), "{v}");
+    assert_eq!((v["checks"][0]["name"].as_str(), &v["checks"][0]["url"]), (Some("test"), &serde_json::Value::Null), "{v}");
     let v = a.ok("POST", &format!("/v1/code/changes/{id}/checks"), Some(json!({ "name": "test", "status": "success", "summary": "42 passed" }))).await;
     assert_eq!(v["checks"][0]["status"], "success");
     assert!(v["checks"][0]["finished_at"].is_i64());

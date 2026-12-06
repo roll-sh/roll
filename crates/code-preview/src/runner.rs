@@ -425,10 +425,12 @@ async fn run_job<T: AsRef<Path>>(
             tokio::pin!(attach);
             let mut stopping = tail.lock().stopping();
             let stopped = async {
-                match stopping.as_mut() {
-                    Some(rx) if rx.wait_for(|s| *s).await.is_ok() => {}
-                    _ => std::future::pending().await,
+                if let Some(rx) = stopping.as_mut()
+                    && rx.wait_for(|s| *s).await.is_ok()
+                {
+                    return;
                 }
+                std::future::pending::<()>().await
             };
             let attached = tokio::select! {
                 a = tokio::time::timeout(spec.timeout, &mut attach) => a.ok(),

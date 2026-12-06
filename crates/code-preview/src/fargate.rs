@@ -584,7 +584,7 @@ impl Fargate {
         // A 16 MiB log is about 17 pages (CloudWatch's are up to 1 MB); this bounds a stream whose
         // token keeps moving with nothing in its pages.
         for _ in 0..MAX_LOG_PAGES {
-            let page = self.logs.get_log_events().log_group_name(group).log_stream_name(stream).start_from_head(true).set_next_token(token.clone()).send().await;
+            let page = self.logs.get_log_events().log_group_name(&group).log_stream_name(&stream).start_from_head(true).set_next_token(token.clone()).send().await;
             let out = match page {
                 Ok(out) => out,
                 Err(e) => {
