@@ -488,7 +488,7 @@ impl SandboxConfig {
 
     /// Only roll's machines run `vm` sizes.
     /// A `vm` size runs only on roll's machines, and there a size's disk is at most what machines
-    /// allows its memory (16 GB per GB, at most 256 GB).
+    /// allows its memory (64 GB, or 16 GB per GB past 4 GB; at most 256 GB).
     fn check_sizes(&self, backend: Option<&str>) -> anyhow::Result<()> {
         let sizes = self.sizes();
         if backend.is_some_and(|b| b != "machines")

@@ -74,11 +74,11 @@ describe("AddMachinePaths", () => {
 
   it("shows roll's own machines at their list price, with no markup to break down, and says what a VM is", async () => {
     const list = { ...PRICE, markup_percent: 0 };
-    const shared = { ...SIZE, hourly: { ...list, running: { cost_usd: 0.006849, price_usd: 0.006849 }, stopped: { cost_usd: 0.000438, price_usd: 0.000438 } } };
-    const vm = { ...SIZE, name: "vm", tier: "vm" as const, hourly: { ...list, running: { cost_usd: 0.016438, price_usd: 0.016438 }, stopped: { cost_usd: 0.000438, price_usd: 0.000438 } } };
+    const shared = { ...SIZE, hourly: { ...list, running: { cost_usd: 0.006849, price_usd: 0.006849 }, stopped: { cost_usd: 0.000986, price_usd: 0.000986 } } };
+    const vm = { ...SIZE, name: "vm", tier: "vm" as const, hourly: { ...list, running: { cost_usd: 0.016438, price_usd: 0.016438 }, stopped: { cost_usd: 0.000986, price_usd: 0.000986 } } };
     const h = agentsHarness({ ctx: { services: fakeServices(), sandboxes: state({ list: { sandboxes: [], sizes: [shared, vm], markup_percent: 0, max: 3, backend: "machines" } }) } });
     renderAgents(<AddMachinePaths />, h);
-    expect(screen.getByLabelText("Price breakdown")).toHaveTextContent("0.68¢ an hour, roll's own machines' list price. Asleep, 0.04¢ an hour for its disk.");
+    expect(screen.getByLabelText("Price breakdown")).toHaveTextContent("0.68¢ an hour, roll's own machines' list price. Asleep, 0.1¢ an hour for its disk.");
     expect(screen.queryByText(/\+ 0%/)).toBeNull();
     const option = screen.getByRole("radio", { name: /^vm/ });
     expect(option.closest("label")).toHaveTextContent("Docker runs natively");

@@ -1039,13 +1039,13 @@ impl Accounts {
         self.user(id)
     }
 
-    pub fn revoke_sessions(&self, user: &str) -> Result<()> {
+    /// Every session of `user` ended (sign out everywhere): how many.
+    pub fn revoke_sessions(&self, user: &str) -> Result<usize> {
         self.db.write(|c| {
             if c.query_row("SELECT 1 FROM users WHERE id = ?", [user], |_| Ok(())).optional()?.is_none() {
                 return Err(Error::NotFound(format!("no user {user}")));
             }
-            c.execute("DELETE FROM sessions WHERE user_id = ?", [user])?;
-            Ok(())
+            Ok(c.execute("DELETE FROM sessions WHERE user_id = ?", [user])?)
         })
     }
 
