@@ -1502,21 +1502,33 @@ export function tokenListPath(q: TokenQuery = {}): string {
 }
 
 /** A pasted roll secret's hint (its prefix and last four, as lists show it); null for anything else. */
+/** A roll secret's prefix (`roll_auth::credentials::SECRET_PREFIXES`: `rlt_`, `rlo_`, … `rlph_`,
+ * `rlmc_`, `rpb_`) and its characters (lowercase base32). */
+const SECRET_RUN = /\b(?:rl[a-z]{1,2}|rpb)_[a-z2-7]{8,}/g;
+const WHOLE_SECRET = /\b((?:rl[a-z]{1,2}|rpb)_[a-z2-7]{30,})\b/;
+
+/** The hint of a whole secret found anywhere in `typed` (a config line, `Bearer …`, quoted), as
+ * roll stores it (`rlt_…wxyz`); `null` when there's none. */
 export function hintOf(typed: string): string | null {
-  const t = typed.trim();
-  return /^rl[a-z]_[a-z2-7]{30,}$/.test(t) ? `${t.slice(0, t.indexOf("_") + 1)}…${t.slice(-4)}` : null;
+  const m = WHOLE_SECRET.exec(typed);
+  if (!m) return null;
+  const t = m[1];
+  return `${t.slice(0, t.indexOf("_") + 1)}…${t.slice(-4)}`;
 }
 
 /**
- * What the list's search box asks the server: a whole secret pasted in becomes its hint here, in
- * the browser, so a token found in a config finds its row and the secret is never sent; anything
- * else is a substring of a name, id or hint.
+ * What the list's search box asks the server: a whole secret pasted in, alone or in a line of a
+ * config, becomes its hint here, in the browser, so a token found in a config finds its row; any
+ * other run of a secret's characters after a roll prefix (a cut-off paste) is dropped to its prefix.
+ * No part of a secret is ever sent. Anything else is a substring of a name, id or hint.
  */
 export function tokenSearch(typed: string): Pick<TokenQuery, "q" | "hint"> {
   const t = typed.trim();
   if (!t) return {};
   const hint = hintOf(t);
-  return hint ? { hint } : { q: t };
+  if (hint) return { hint };
+  const q = t.replace(SECRET_RUN, (run) => run.slice(0, run.indexOf("_") + 1)).trim();
+  return q ? { q } : {};
 }
 
 /** Who an audit row is by: a change's person (`args.by`), else a request's grant, else the operator. */

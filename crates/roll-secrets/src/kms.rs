@@ -76,11 +76,49 @@ enum Cached {
 pub(crate) struct Unwrapper {
     pub kms: Option<Arc<dyn ProjectKms>>,
     cache: Arc<Mutex<HashMap<String, (Instant, Cached)>>>,
+    /// The KMS call under way for each stored key: requests that miss the cache together wait for
+    /// one answer rather than each asking KMS (its request quota is shared).
+    flights: Arc<Mutex<HashMap<String, Arc<Flight>>>>,
+}
+
+/// One KMS call's answer, for whoever waits on it.
+#[derive(Default)]
+struct Flight {
+    answer: Mutex<Option<std::result::Result<String, Error>>>,
+    cv: std::sync::Condvar,
+}
+
+/// An unwrap's error again, for another waiter (only these come out of [`Unwrapper::inner_fresh`]).
+fn again(e: &Error) -> Error {
+    match e {
+        Error::KeyDenied(why) => Error::KeyDenied(why.clone()),
+        Error::Unavailable(why) => Error::Unavailable(why.clone()),
+        e => Error::Internal(e.to_string()),
+    }
+}
+
+/// Answers the flight's waiters and takes it off the map, even if the call panicked.
+struct Land<'a> {
+    u: &'a Unwrapper,
+    stored: &'a str,
+    flight: Arc<Flight>,
+}
+
+impl Drop for Land<'_> {
+    fn drop(&mut self) {
+        let mut answer = self.flight.answer.lock().unwrap_or_else(|p| p.into_inner());
+        if answer.is_none() {
+            *answer = Some(Err(Error::Internal("unwrapping a data key failed".into())));
+        }
+        drop(answer);
+        self.flight.cv.notify_all();
+        self.u.flights.lock().unwrap_or_else(|p| p.into_inner()).remove(self.stored);
+    }
 }
 
 impl Unwrapper {
     pub fn new(kms: Option<Arc<dyn ProjectKms>>) -> Unwrapper {
-        Unwrapper { kms, cache: Default::default() }
+        Unwrapper { kms, cache: Default::default(), flights: Default::default() }
     }
 
     fn kms(&self) -> Result<&Arc<dyn ProjectKms>> {
@@ -88,20 +126,50 @@ impl Unwrapper {
     }
 
     /// `stored` as the key ring opens it: as is, or unwrapped by the customer's key (from memory
-    /// for up to a minute).
+    /// for up to a minute). One call to KMS per stored key at a time: the requests that miss
+    /// together take its answer.
     pub fn inner(&self, project: &str, stored: &str) -> Result<String> {
         if !stored.starts_with(PREFIX) {
             return Ok(stored.to_string());
         }
-        if let Some((at, c)) = self.cache.lock().expect("kms cache").get(stored).cloned()
-            && at.elapsed() < CACHE_TTL
-        {
-            return match c {
-                Cached::Inner(inner) => Ok(inner),
-                Cached::Denied(why) => Err(Error::KeyDenied(why)),
-            };
+        if let Some(hit) = self.cached(stored) {
+            return hit;
         }
-        self.inner_fresh(project, stored)
+        let (flight, leads) = {
+            let mut flights = self.flights.lock().unwrap_or_else(|p| p.into_inner());
+            match flights.get(stored) {
+                Some(f) => (f.clone(), false),
+                None => {
+                    let f = Arc::new(Flight::default());
+                    flights.insert(stored.to_string(), f.clone());
+                    (f, true)
+                }
+            }
+        };
+        if !leads {
+            let mut answer = flight.answer.lock().unwrap_or_else(|p| p.into_inner());
+            loop {
+                match answer.as_ref() {
+                    Some(Ok(inner)) => return Ok(inner.clone()),
+                    Some(Err(e)) => return Err(again(e)),
+                    None => {}
+                }
+                answer = flight.cv.wait(answer).unwrap_or_else(|p| p.into_inner());
+            }
+        }
+        let land = Land { u: self, stored, flight };
+        // Another flight may have landed between the cache check and taking this one.
+        let res = self.cached(stored).unwrap_or_else(|| self.inner_fresh(project, stored));
+        *land.flight.answer.lock().unwrap_or_else(|p| p.into_inner()) = Some(res.as_ref().map(Clone::clone).map_err(again));
+        res
+    }
+
+    fn cached(&self, stored: &str) -> Option<Result<String>> {
+        let (at, c) = self.cache.lock().expect("kms cache").get(stored).cloned()?;
+        (at.elapsed() < CACHE_TTL).then(|| match c {
+            Cached::Inner(inner) => Ok(inner),
+            Cached::Denied(why) => Err(Error::KeyDenied(why)),
+        })
     }
 
     /// `stored` unwrapped by asking KMS now: what changes the wrapping never rides on the cache.
@@ -134,9 +202,13 @@ impl Unwrapper {
     pub fn wrap_new(&self, key: &str, project: &str, kek_id: &str, inner: &str) -> Result<String> {
         let kms = self.kms()?;
         let refused = |why: String| Error::BadRequest(format!("roll couldn't use {key}: {why} (its key policy must let roll's role use it with the encryption context roll=secrets, project={project})"));
+        // Only a refusal proves the pin: a key that didn't answer (a throttle, a timeout, a 5xx)
+        // proves nothing, and binding it would let an unpinned key through once KMS answers.
         let probe = format!("prj_probe_{}", crate::names::new_id("p", 12));
-        if kms.encrypt(key, &probe, b"probe").is_ok() {
-            return Err(Error::BadRequest(format!("{key}'s key policy doesn't pin the project: add the condition kms:EncryptionContext:project = {project}, so the key wraps this project's data key and nothing else's")));
+        match kms.encrypt(key, &probe, b"probe") {
+            Ok(_) => return Err(Error::BadRequest(format!("{key}'s key policy doesn't pin the project: add the condition kms:EncryptionContext:project = {project}, so the key wraps this project's data key and nothing else's"))),
+            Err(why) if DENIALS.contains(&why.as_str()) => {}
+            Err(why) => return Err(Error::Unavailable(format!("couldn't check {key}'s key policy (KMS didn't answer: {why}): try again"))),
         }
         let ct = kms.encrypt(key, project, inner.as_bytes()).map_err(refused)?;
         let back = kms.decrypt(key, project, &ct).map_err(refused)?;
@@ -191,7 +263,9 @@ impl crate::Secrets {
             },
         };
         self.db.write(|c| {
-            if c.execute("UPDATE projects SET dek = ? WHERE project_id = ? AND dek = ?", [next.as_str(), project, stored.as_str()])? == 0 {
+            // Which deployment key seals it inside isn't known here (a rotation may not have reached
+            // it): the sweeper records it (sweep.rs, `reseal_keys`).
+            if c.execute("UPDATE projects SET dek = ?, kek_id = NULL WHERE project_id = ? AND dek = ?", [next.as_str(), project, stored.as_str()])? == 0 {
                 return Err(Error::Conflict("conflict", "the project's data key changed meanwhile: try again".into()));
             }
             crate::audit::record(c, self.keys()?, project, caller, "project.kms", None, None, &[], &summary, now)

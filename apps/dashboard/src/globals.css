@@ -608,6 +608,20 @@ body {
   color: var(--subtle);
   font-style: italic;
 }
+@media (prefers-color-scheme: light) {
+  /* On light's diff rows `--subtle` and the strings' 58% mix fell under 4.5:1 (axe): a step darker. */
+  .sh-comment {
+    color: var(--muted);
+  }
+  .sh-string,
+  .sh-string-expression {
+    color: color-mix(in srgb, var(--fg) 72%, var(--bg));
+  }
+  /* And a diff's line numbers on an added or removed row's tint. */
+  [data-diff-frame] td.text-subtle {
+    color: var(--muted);
+  }
+}
 .sh-link {
   text-decoration: underline;
   text-underline-offset: 2px;

@@ -1720,7 +1720,20 @@ async fn a_links_url_moves_into_the_folder_and_a_preview_gets_its_branchs_never_
     let hers = r.http.post(format!("{}/v1/workspace/projects", r.api)).header("cookie", &cookie).header("origin", DASHBOARD).header("x-roll-csrf", session["csrf"].as_str().unwrap()).json(&json!({ "name": "notes" }));
     let hers = hers.send().await.unwrap().json::<Value>().await.unwrap()["id"].as_str().unwrap().to_string();
     let offered = r.post(&format!("/v1/apps/services/{worker}/transfer"), json!({ "project": hers })).await;
-    let accepted = r.post(&format!("/v1/apps/transfers/{}/accept", offered["id"].as_str().unwrap()), json!({})).await;
+    let accept = format!("/v1/apps/transfers/{}/accept", offered["id"].as_str().unwrap());
+    // An accept its write refuses (a service of that name there now) leaves its keys, and the
+    // credentials it runs on, as they were.
+    let clash = r.post("/v1/apps/services", json!({ "project": hers, "name": "worker", "source": { "kind": "upload" } })).await["id"].as_str().unwrap().to_string();
+    let refused = r.http.post(format!("{}{accept}", r.api)).bearer_auth(TOKEN).json(&json!({})).send().await.unwrap();
+    let (st, why) = (refused.status().as_u16(), refused.text().await.unwrap());
+    assert!(st == 409 && why.contains("already has a service named worker"), "{st} {why}");
+    let old_folder = r.get(&format!("{secrets}/production/secrets?path=/services/{worker}")).await;
+    assert!(old_folder.as_array().unwrap().iter().any(|k| k["link"]["kind"] == "bucket"), "its link key stays: {old_folder}");
+    assert!(puts(worker_key.clone()).await, "its key still works");
+    for _ in 0..2 {
+        r.call(reqwest::Method::DELETE, &format!("/v1/apps/services/{clash}"), None).await;
+    }
+    let accepted = r.post(&accept, json!({})).await;
     assert!(!accepted["left_out"].to_string().contains("links' keys"), "{accepted}");
     let old_folder = r.get(&format!("{secrets}/production/secrets?path=/services/{worker}")).await;
     assert!(old_folder.as_array().unwrap().iter().all(|k| k["link"].is_null()), "no link key stays behind: {old_folder}");
