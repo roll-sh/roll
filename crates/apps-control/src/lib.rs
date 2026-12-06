@@ -4555,7 +4555,8 @@ impl Apps {
     /// `svc`'s references to `env`'s own secrets that nobody is bound to (kept before roll apps
     /// bound them), each bound to the person the audit log says last set it
     /// ([`crate::store::Store::variable_setter`]: a `usr_…`, never a token or the operator) as their
-    /// write would be now ([`integrations::SecretSource::bind_ref_person`]), into `makers`. One
+    /// write would be now ([`integrations::SecretSource::bind_ref_person`]), into `makers`, each in
+    /// the audit trail (`audit.variables.bound`, committed with the binding). One
     /// nobody is named for, or whose person roll secrets refuses, stays unbound: never a guessed
     /// maker.
     async fn bind_kept_refs(self: &Arc<Self>, svc: &ServiceRow, env: &str, refs: &[(String, String)], makers: &mut BTreeMap<String, String>) {
@@ -4576,7 +4577,10 @@ impl Apps {
                 }
             };
             let (sid, e, n, rf, m) = (svc.id.clone(), env.to_string(), k.clone(), r.clone(), maker.clone());
-            match self.db(move |s| s.keep_variable_maker(&sid, &e, &n, &rf, &m)).await {
+            // In the audit trail with the binding's own write: roll bound it (no actor), not the
+            // person, so an admin tells it from one they made.
+            let entry = Audit::service("variables.bound", &svc.id, env, None, json!({ "variable": k, "person": user, "from": "roll apps' audit log (its last writer), at the first deploy after the upgrade that binds references" }));
+            match self.audited([entry], move |s| s.keep_variable_maker(&sid, &e, &n, &rf, &m)).await {
                 Ok(true) => {
                     makers.insert(k.clone(), maker);
                 }
