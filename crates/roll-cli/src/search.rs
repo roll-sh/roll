@@ -253,7 +253,7 @@ fn print_export(v: &Value) {
         let rejected = st["rejected"].as_i64().filter(|r| *r > 0).map(|r| format!(", {r} rejected")).unwrap_or_default();
         println!("{name:<8} {state:<8} {last}, {} records sent{rejected}", st["records"]);
         if let Some(err) = st["last_error"].as_str() {
-            let retry = st["retry_at"].as_i64().map(|at| format!("; {} in a row, tried again at {} UTC", st["failures"], key_time(at))).unwrap_or_default();
+            let retry = st["retry_at"].as_i64().map(|at| format!("; {} failures in a row, next try at {} UTC", st["failures"], key_time(at))).unwrap_or_default();
             println!("         last error: {err}{retry}");
         }
     }

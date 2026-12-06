@@ -237,7 +237,7 @@ function StreamList({ ex, asking, busy, onAsk, onSkip }: { ex: SearchExport; ask
                 {st.last_error}
                 <span className="text-subtle">
                   {st.last_error_at ? ` · ${agoMs(st.last_error_at)}` : ""}
-                  {st.state === "error" && st.retry_at ? ` · ${st.failures} in a row, tried again ${new Date(st.retry_at).toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit", hour12: false })}` : ""}
+                  {st.state === "error" && st.retry_at ? ` · ${st.failures} ${st.failures === 1 ? "failure" : "failures"} in a row, next try at ${new Date(st.retry_at).toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit", hour12: false })}` : ""}
                 </span>
               </p>
             )}
