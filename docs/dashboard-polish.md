@@ -154,7 +154,7 @@ asks for them.
     pages already did).
 
 - A page that breaks is roll's own page, not TanStack's "Something went wrong!" with a raw red box
-  (seen on roll.sh/dashboard/code during a deploy, 2026-11-29; `components/error-page.tsx`):
+  (seen on roll.sh/app/code during a deploy, 2026-11-29; `components/error-page.tsx`):
   - The sidebar and the header stay; only the content area says "This page didn't load", with
     Try again (`router.invalidate()`) and Reload. Every Horizon mark shows `error` while it's up
     (`MarkStateProvider`). What the error said, the page and the first lines of its stack are
@@ -170,11 +170,11 @@ asks for them.
     already show as an error, so it needs nothing more.
   - The crumb names the page that broke ("Code", "Project"), from the route's own head, which is in
     the route tree rather than the code that didn't arrive.
-  - Off `/dashboard` (a repo, a share, sign-in), the error page sits under the public header and
+  - Off `/app` (a repo, a share, sign-in), the error page sits under the public header and
     above its footer, as those pages' 404 does.
   - Errors reach someone (chosen 2026-11-29; the watchdog: a reversible choice, so pick and
     write it down). The error page and the agents popup's failure note send one report per
-    error to the dashboard's own server (`POST /dashboard/client-errors`, `lib/client-errors.ts`),
+    error to the dashboard's own server (`POST /app/client-errors`, `lib/client-errors.ts`),
     which writes one JSON line (`"event":"dashboard_client_error"`: kind, page, error name,
     message, the first stack lines, whether it was a replaced build) on stderr. On the fleet that
     is the `NodeLogs` group, stream `dashboard/…`, beside the server's own logs. Chosen over a rolld
@@ -539,25 +539,34 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The sweep and axe pass, then by hand what other threads changed since 01:06**: access's
-   signed-in admin and first run (#2012), its refusals that say what to do (#2003), apps' review-17
-   fixes (#2010), code CI's decisions (#1858). `review-1203/sweep.mjs` and `a11y.mjs` (both over a
-   search cluster's tabs), `axe-console.mjs` (the console's suggestions open), `axe-open.mjs` (⌘K
-   open, both schemes, desktop and phone).
-2. **Previews' sessions kept without a note (#1963), driven**: read and clean in the sweep, not
-   driven, because the local rolld predates the route. Build a rolld from main once free disk is
-   back over 70 GB (`build-rolld-paced.sh`) and play a kept session, note a moment from it.
-3. **Tasks' and Storage's first loads**: 770 KiB and 787, the heaviest of the pages not looked at
-   yet (the agents page aside). Break each down by source beyond Home's closure.
-4. Left as they are, with the reasons: the agents page, 2,185 KiB (713 gzipped), the heaviest by
+1. **Orgs and billing, driven with their APIs (#1996)**: swept and scanned, but the local rolld
+   predates their routes, so New organisation, an org's settings and billing, and the context
+   switcher haven't been used. Build a rolld from main once disk allows, then make an org, invite
+   someone, switch to it, transfer a project and read billing.
+2. **"Make a flow from this" under a real session replay (#2005, #1963)**: the settings side is
+   driven (#2024); the replay side needs a team visitor's recorded session. Run previews' e2e kept
+   (`pv-run.sh`) on a rolld from main, sign in through its outbox, browse the preview, then keep
+   the session as a flow, replay it, note a moment from it.
+3. **This install's own address, not `roll.sh/`**: once #2015 lands with `useSiteHost`
+   (lib/site.ts), New organisation and an org's rename (`orgs/new-org.tsx`,
+   `owner/org-settings.tsx`, from #1996) use it too, and `conventions.test.ts` fails a literal
+   `roll.sh/${…}` in a component outside marketing.
+4. **Other threads' dashboard work as it lands**: code hosts (#2015, #2018), roll CI's runs and
+   live logs (#2030). Sweep, axe and drive each.
+5. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
+   groups and dialogs show at first render; the secrets thread's UI, mid-review); storage's pages
+   borrowing tasks' `ui.tsx` (Drawer, `iconBtn`, `LoadMore`, `Spinner`) and with it `tasks-api`
+   (6 KiB) on a bucket; ⌘K putting a service ahead of the Services page for "services" (it ranks
+   the same way for every kind).
+6. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
    far: Base UI 194 KiB and the motion library 126 beyond Home, which its design calls for
    (docs/code/agents-design.md; the agents thread's); `agents-api` on every page (21 KiB, mostly the
    stream decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
    `queues-api` (4; its call layer would move with its two calls), `provider-logos` on Home (12; the
    three marks shown are 5 of it, and the file is generated), `hosts.ts` on Home (4.6, for
-   `hostName`; with the hosts thread once #1905 lands). Measure with `tools/srctop.cjs` over the
+   `hostName`; the hosts thread's file). Measure with `tools/srctop.cjs` over the
    chunks the manifest says a route loads (`review-1204/closure.mjs`; a route's key is
-   `src/routes/…?tsr-split=component`, so `routes/dashboard/index\.tsx` is Home).
+   `src/routes/…?tsr-split=component`, so `routes/app/index\.tsx` is Home).
 
 Looked at and fixed on 2026-12-05, driving the last of the 12-04 flows on real daemons (previews'
 own `scripts/preview-cost.sh` kept running, people signed in through a mail outbox):
@@ -810,6 +819,52 @@ own `scripts/preview-cost.sh` kept running, people signed in through a mail outb
   menus, selects and switches it shows at once. Driven on a production build before the warm-up:
   Paste .env, Link a resource, Request a value open and close on Escape, History opens. Escape
   doesn't close the History drawer, on main as before (its Close does); sent to the secrets thread.
+- The sweep and axe at 04:30 on 2026-12-06 (after access's signed-in admin #2012 and refusals
+  #2003, apps' review-17 fixes #2010, code CI's decisions #1858): every page clean at 390 and
+  1440 px but access's audit log, which hid on a phone what each call did (100 rows clipped, 100
+  cut): a row wraps there now, the action on a line of its own, whole. axe in both schemes: the
+  audit log's Decision and "Which calls" selects had no name (critical); they're labelled (#2019).
+- Previews' flows (#2005) in Preview rules, driven on a production build with the flows routes
+  answered from a fixture (`review-1206/flows.mjs`): on a phone a flow's last run was `shrink-0`
+  and pushed past the dialog, a step's Take out fell to a line of its own, the name field cut a
+  name its 40 characters allow, "1 steps", and Delete removed a flow in one click. Rows and steps
+  wrap, the name fits, and Delete asks in roll's own dialog, which opens over the rules and closes
+  alone on Escape (#2024; the previews thread was told).
+- Access's signed-in admin (#2012), driven as a person on a rolld from main with an operator token
+  (`review-1206/admin.mjs`: an admin invite, the code from the mail outbox): Home, Tasks (the 401
+  loop's page), Storage, People, Access, Account and Agents all stay put, with no 401 and no trip
+  to /signin, reloads included, and /dashboard/testers goes to People. Nothing to change.
+- Tasks' and Storage's first loads, by source: Tasks loaded its nine tabs and the three drawers a
+  row opens; Storage its Access keys, Roles (and through Roles' `iconBtn`, tasks' `ui.tsx` and
+  `tasks-api`) and Usage; the storage console's sign-in brought the 34 KB IAM client for two
+  password helpers (`lib/storage-passwords.ts` now, re-exported). Tasks 769 KiB (260 gzipped)
+  became 717 (249), Storage 786 (273) became 733 (257), about Home's (#2025). A bucket's page
+  loaded Settings and its panes, Usage, and `keys.tsx` for Connect's snippet: 840 (289) became
+  783 (272) (#2027). Driven (`review-1206/tabs.mjs`): every tab opens, and once the page is idle a
+  click fetches nothing.
+- Home's Resources row for Services linked to `/dashboard/apps`, which never existed: a 404 since
+  #1512. Services is a page there now, every service across the projects from the workspace store
+  (no new call), each opening its own page, with Add a service when there are none; ⌘K lists it
+  (#2029; the apps thread was told).
+- The sweep and axe at 07:20 (after #2005, apps' #2020 and the above): the audit log's resource and
+  who columns were cut with no way to read them (a title now), and Tasks' function filter had no
+  name (axe critical; Tasks' tabs are new to the scan). Unnamed selects came up twice in a day, so
+  every one was found (the queue filters on Dead letters and Messages, queues' vhost picker,
+  Postgres's version and branch, an argument's value) and `conventions.test.ts` fails a native
+  `<select>` with no name: no `aria-label`, `aria-labelledby` or `id`, and no `<label>` (or a
+  `Field` that renders one) around it (#2032).
+- Orgs, billing, `/app` and the GitHub-like pages (#1996), swept and scanned the hour they landed
+  (the harnesses moved to `/app` and took in the new org, billing, owner and repo pages): every
+  page holds at 390 and 1440 px. `/dashboard/…` is a 404 now, by the stack's own choice (roll
+  isn't released, so no redirects). axe found an owner's header facts in a `<dl>` with no terms (a
+  list now, #2037), and an empty, nameless link in every README heading whose `#x` went nowhere: the
+  API renders heading ids as `user-content-x`. The code-hosting thread is fixing the heading
+  anchors in `render.rs`; a README's own `[Install](#install)` links reach their headings in the
+  dashboard, on a click, on load and on back and forward (#2038).
+- Access's review before a policy save (#2023), driven with the what-if answered from a fixture
+  (`review-1206/whatif.mjs`): Save waits for the replay, Escape puts the field back unsaved, Save
+  saves. On a phone a changed request's route ran out of the review's panel and lost its last
+  segment; it wraps (#2039).
 
 Looked at and fixed on 2026-12-02:
 - Other threads' new pages this week (MCP gateway's project servers and prompts, access's "who
@@ -938,7 +993,7 @@ Looked at and fixed on 2026-12-02:
 - What the dashboard's own server answers with, against Vercel's and Linear's: only `/oauth/`
   refused framing, so any site could overlay an approval's Allow, a token's Revoke or a secret's
   reveal in an invisible iframe and steal a click (shown: a page on another origin rendered
-  `/dashboard/access` inside its frame). Every answer now says `frame-ancestors 'none'` and
+  `/app/access` inside its frame). Every answer now says `frame-ancestors 'none'` and
   `X-Frame-Options: DENY` (the same page is refused), `nosniff`, and a referrer policy that keeps
   a page's path from the sites it links to (#1752).
 - A full Content-Security-Policy, reported but not enforced yet: scripts only with a nonce made per

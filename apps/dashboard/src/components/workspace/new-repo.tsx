@@ -2,6 +2,7 @@ import { ArrowLeft, LoaderCircle } from "lucide-react";
 import { useState } from "react";
 import type { Repo, Visibility } from "@/lib/code-api";
 import { HOSTS, hostLabel, hostOf, remoteHost } from "@/lib/hosts";
+import { useSiteHost } from "@/lib/site";
 import { addRepo, pickKey, pickName, type RepoOverrides, type RepoPick } from "@/lib/project-repos";
 import type { WorkspaceProject } from "@/lib/workspace-api";
 import { RemoteTerms } from "../code/connect-host";
@@ -35,7 +36,7 @@ export function NewRepoSheet({
 }) {
   const [pick, setPick] = useState<Exclude<RepoPick, { type: "existing" }> | null>(null);
   // One owner for the sheet: whose GitHub the list reads, and who a new repository is made under.
-  const at = useRepoOwner();
+  const at = useRepoOwner(project.owner);
   const [adding, setAdding] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -67,7 +68,7 @@ export function NewRepoSheet({
     <>
       <Head tile={<KindTile kind="repo" size={30} />} title="Add a repository" sub={<>The code {project.name} is built from</>} onClose={onClose} />
       <div className="relative flex min-h-0 flex-1 flex-col border-t border-line">
-        <RepoPicker owner={at.owner} suggest={project.name} returnTo={`/dashboard/projects/${project.id}?add=repo`} onPick={choose} autoFocus className="min-h-0 flex-1" />
+        <RepoPicker owner={at.owner} suggest={project.name} returnTo={`/app/projects/${project.id}?add=repo`} onPick={choose} autoFocus className="min-h-0 flex-1" />
         {adding && (
           <div className="fade-in absolute inset-0 grid place-items-center bg-sheet/80 text-[12px] text-muted" role="status">
             <span className="flex items-center gap-2">
@@ -131,6 +132,7 @@ export function RepoDetails({
   const [error, setError] = useState<string | null>(null);
   const ownerName = fixedOwner ?? at?.name ?? "";
   const status = useRepoName(ownerName, name);
+  const site = useSiteHost();
   const ready = (fixedOwner !== null || !!at?.ready) && status.state === "available" && (!fresh || !!branch.trim()) && !busy;
 
   const submit = async () => {
@@ -173,7 +175,7 @@ export function RepoDetails({
         <Label>Name</Label>
         <input autoFocus value={name} onChange={(e) => setName(e.target.value)} placeholder={suggest} spellCheck={false} autoComplete="off" aria-label="Repository name" className={field} />
         <span className="mt-1 block">
-          <NameHint status={status} available={ownerName ? `roll.sh/${ownerName}/${name}` : "available"} />
+          <NameHint status={status} available={ownerName ? `${site}/${ownerName}/${name}` : "available"} />
         </span>
         <Label>Visibility</Label>
         <div className="flex rounded-lg border border-line-2 bg-canvas p-0.5" role="group" aria-label="Visibility">
@@ -189,7 +191,7 @@ export function RepoDetails({
             </button>
           ))}
         </div>
-        <p className="mt-1.5 text-[11px] text-subtle">{visibility === "public" ? "Anyone can read it on roll.sh and clone it." : `Only ${ownerName ? `${ownerName}'s` : "its owner's"} people and tokens can read it.`}</p>
+        <p className="mt-1.5 text-[11px] text-subtle">{visibility === "public" ? `Anyone can read it on ${site} and clone it.` : `Only ${ownerName ? `${ownerName}'s` : "its owner's"} people and tokens can read it.`}</p>
         {fresh && (
           <>
             <Label>Default branch</Label>

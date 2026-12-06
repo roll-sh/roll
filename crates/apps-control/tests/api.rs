@@ -457,6 +457,26 @@ async fn call_raw(r: &axum::Router, method: &str, path: &str) -> (StatusCode, Ve
     (resp.status(), resp.into_body().collect().await.unwrap().to_bytes().to_vec())
 }
 
+/// No project secrets, but a `roll://` reference binds (to the operator, as roll secrets binds
+/// the operator's): for what only needs one stored.
+struct BindsRefs;
+
+#[async_trait]
+impl apps_control::integrations::SecretSource for BindsRefs {
+    fn name(&self) -> &'static str {
+        "fake"
+    }
+    async fn resolve(&self, _: &str, _: &str, _: &str) -> anyhow::Result<Vec<apps_control::integrations::SecretVar>> {
+        Ok(Vec::new())
+    }
+    async fn bind_ref(&self, _: apps_control::integrations::Asker<'_>, _: &str, _: &str, _: &str) -> anyhow::Result<String> {
+        Ok("operator".into())
+    }
+    async fn bind_ref_runtime(&self, _: apps_control::integrations::Asker<'_>, _: &str, _: &str, _: &str, env: &str) -> anyhow::Result<String> {
+        Ok(format!("operator@runtime:{env}"))
+    }
+}
+
 async fn world() -> World {
     world_with(|_| {}).await
 }
@@ -1107,7 +1127,7 @@ async fn a_signed_in_person_gets_into_a_gated_environment() {
     let q = |v: &str| percent_encoding::utf8_percent_encode(v, percent_encoding::NON_ALPHANUMERIC).to_string();
     let location = hd["location"].to_str().unwrap().to_string();
     let (head, binding) = location.split_once("&state=").unwrap();
-    assert_eq!(head, format!("https://roll.test/dashboard/apps/visit?service={}&env=production&to={}", q(&id), q(&to)));
+    assert_eq!(head, format!("https://roll.test/app/apps/visit?service={}&env=production&to={}", q(&id), q(&to)));
     // The browser this began in holds the state whose SHA-256 the ticket is bound to.
     let state = hd["set-cookie"].to_str().unwrap().split(';').next().unwrap().to_string();
     assert!(state.starts_with("roll_visit_state_production=") && binding.len() == 64, "{state} {binding}");
@@ -6817,7 +6837,7 @@ async fn on_call_targets_open_and_close_incidents() {
     let sent = sent.expect("the escalation was delivered");
     assert_eq!((sent["escalated"].as_bool(), sent["alert"].as_str()), (Some(true), Some(again.as_str())), "{sent}");
     assert!(sent["title"].as_str().unwrap().starts_with("Escalated: "), "{sent}");
-    assert!(sent["ack_url"].as_str().unwrap().starts_with(&format!("https://roll.example/dashboard/apps/alerts?project={}&alert={again}", w.project)), "{sent}");
+    assert!(sent["ack_url"].as_str().unwrap().starts_with(&format!("https://roll.example/app/apps/alerts?project={}&alert={again}", w.project)), "{sent}");
     assert!(call(&w.api, "GET", &alerts, None).await.1[0]["escalated_at"].is_i64());
     // Whoever it was escalated to hears it close.
     event("alert.resolved", json!({"alert": "alert.memory"})).await;
@@ -7367,7 +7387,7 @@ async fn a_previews_share_link_lets_its_guest_in_until_it_ends() {
         }
     };
     let (st, js) = as_link("/__roll/feedback.js").await;
-    assert!(st == StatusCode::OK && js.contains("https://roll.test/dashboard/projects/") && js.contains("previews?preview=abc"), "{st}");
+    assert!(st == StatusCode::OK && js.contains("https://roll.test/app/projects/") && js.contains("previews?preview=abc"), "{st}");
     struct Said(Mutex<Vec<(String, String)>>);
     #[async_trait]
     impl apps_control::integrations::FeedbackNotes for Said {
@@ -7512,6 +7532,16 @@ async fn a_team_visitors_note_carries_a_session_replay() {
     let chunks = futures::stream::iter((0..33).map(|_| Ok::<_, std::io::Error>(bytes::Bytes::from(vec![b' '; 64 << 10]))));
     assert_eq!(send("pv-team", "POST", "/__roll/recording", &team, Body::from_stream(chunks)).await.unwrap().status(), StatusCode::PAYLOAD_TOO_LARGE);
     assert_eq!(kept.0.lock().len(), 1);
+    // Each browser the link lets in is its own visitor (the visit cookie its redeeming set), so
+    // one person's uploads don't use up the team's replays.
+    let mut seen = Vec::new();
+    for _ in 0..2 {
+        let r = send("pv-team", "GET", "/?roll_access=tttttttttttttttttttttttttttttttt", "", Body::empty()).await.unwrap();
+        let visit = r.headers().get_all("set-cookie").iter().find_map(|c| c.to_str().ok()?.split(';').next()?.strip_prefix("roll_link_visit_pv-team=").map(str::to_string)).expect("a visit cookie");
+        send("pv-team", "POST", "/__roll/recording", &format!("{team}; roll_link_visit_pv-team={visit}"), Body::from("{}")).await.unwrap();
+        seen.push(kept.0.lock().last().unwrap().1.clone());
+    }
+    assert!(seen[0] != seen[1] && !seen.contains(&kept.0.lock()[0].1), "{seen:?}");
 }
 
 /// A worker that follows its work: its instances follow a stream group's lag within its bounds,
@@ -8228,7 +8258,7 @@ async fn builds_share_a_remote_cache_for_turborepo_and_nx() {
 /// stays the old project's, and its live environment redeploys there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_service_moves_to_another_project() {
-    let w = world().await;
+    let w = world_full(|_| {}, false, |d| d.secrets = Arc::new(BindsRefs)).await;
     let other = w.ws.create("", "beta", "", None).unwrap().id;
     let (svc, _) = image_service(&w, "api", json!({"port": 80, "min_instances": 1})).await;
     let id = svc["id"].as_str().unwrap().to_string();
@@ -8300,7 +8330,7 @@ impl apps_control::integrations::ServiceGrants for IdTokens {
 /// can't be accepted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_service_is_transferred_to_another_owner_who_accepts_it() {
-    let w = world().await;
+    let w = world_full(|_| {}, false, |d| d.secrets = Arc::new(BindsRefs)).await;
     let tokens = Arc::new(IdTokens::default());
     w.apps.set_service_grants(tokens.clone());
     let theirs = w.ws.create("usr_bob", "bobs", "", None).unwrap().id;
@@ -9048,10 +9078,12 @@ async fn maintenance_answers_roll_page_and_wakes_nothing() {
     assert!(env.get("pages").is_none(), "back to roll's: {env}");
 }
 
-/// A variable that's a `roll://` reference to its own environment's secret is read as the
-/// service at each deploy and sealed; another environment's is bound to whoever sets it (roll
-/// secrets' maker references: refused unless they may reveal it) and read as them; a project's is
-/// refused, and one that doesn't resolve fails the deploy.
+/// A variable that's a `roll://` reference is bound to whoever sets it (roll secrets' maker
+/// references: refused unless they may reveal it), its own environment's as a runtime read when
+/// they may deploy there, and read as them at each deploy, sealed; a project's is refused, and
+/// one that doesn't resolve fails the deploy. One of its own environment's kept before makers
+/// were is bound to the person the audit log names; any other reads as the service, with a
+/// notice, for the window only.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_roll_reference_variable_reads_its_environments_secret() {
     struct Refs;
@@ -9077,8 +9109,22 @@ async fn a_roll_reference_variable_reads_its_environments_secret() {
                 r => anyhow::bail!("you may not reveal {r}"),
             }
         }
-        async fn resolve_as(&self, _: &str, env: &str, _: &str, reference: &str, maker: &str) -> anyhow::Result<String> {
-            assert_eq!((env, reference, maker), ("production", "roll://staging/API", "usr_ada"));
+        // The operator may deploy anywhere: its own environment's is a runtime read.
+        async fn bind_ref_runtime(&self, _: apps_control::integrations::Asker<'_>, _: &str, _: &str, reference: &str, env: &str) -> anyhow::Result<String> {
+            match reference.starts_with(&format!("roll://{env}/")) {
+                true => Ok(format!("operator@runtime:{env}")),
+                false => self.bind_ref(apps_control::integrations::Asker::default(), "", "svc_", reference).await,
+            }
+        }
+        async fn bind_ref_person(&self, user: &str, _: &str, _: &str, _: &str, env: &str) -> anyhow::Result<String> {
+            Ok(format!("{user}@runtime:{env}"))
+        }
+        async fn resolve_as(&self, project: &str, env: &str, service: &str, reference: &str, maker: &str) -> anyhow::Result<String> {
+            assert_eq!(env, "production");
+            if maker.ends_with("@runtime:production") {
+                return self.resolve_ref(project, env, service, reference).await;
+            }
+            assert_eq!((reference, maker), ("roll://staging/API", "usr_ada"));
             Ok("https://staging-api".into())
         }
         async fn digest_as(&self, _: &str, _: &str, _: &str, _: &str, _: &str) -> anyhow::Result<String> {
@@ -9116,6 +9162,20 @@ async fn a_roll_reference_variable_reads_its_environments_secret() {
     let (st, d) = call(&w.api, "POST", &format!("{base}/redeploy"), Some(json!({}))).await;
     let failed = if st.is_success() { settled(&w, &id, "production", d["id"].as_str().unwrap()).await.to_string() } else { d.to_string() };
     assert!(failed.contains("OTHER") && failed.contains("didn't resolve"), "{failed}");
+
+    // Kept before makers were: one a person set (by the audit log) is bound to them at the next
+    // deploy; the other still reads as the service, and the environment says to save it again.
+    assert!(set(json!({"OTHER": "plain"})).await.0.is_success());
+    w.apps.audited([apps_control::Audit::service("variables", &id, "production", Some("usr_ada".into()), json!({ "set": ["MINE"] }))], |s| s.commit_audit()).await.unwrap();
+    let kept = std::collections::BTreeMap::from([("MINE".to_string(), "roll://production/db/URL".to_string()), ("OLD".to_string(), "roll://production/db/URL".to_string())]);
+    w.apps.store.change_variables(&id, "production", &kept, &[], &Default::default()).unwrap();
+    let (_, d) = call(&w.api, "POST", &format!("{base}/redeploy"), Some(json!({}))).await;
+    assert_eq!(settled(&w, &id, "production", d["id"].as_str().unwrap()).await["status"], "active");
+    let notices = call(&w.api, "GET", &base, None).await.1["notices"].clone();
+    assert!(notices.as_array().is_some_and(|n| n.len() == 1 && n[0].as_str().unwrap().starts_with("OLD (roll://production/db/URL): re-save this reference to keep it working")), "{notices}");
+    // Roll's binding is in the audit trail as roll's (no actor), naming the variable and the person.
+    let trail = call(&w.api, "GET", &format!("/v1/apps/services/{id}/activity"), None).await.1;
+    assert!(trail.as_array().unwrap().iter().any(|e| e["kind"] == "audit.variables.bound" && e["data"]["variable"] == "MINE" && e["data"]["person"] == "usr_ada" && e["data"]["actor"].is_null()), "{trail}");
 }
 
 /// roll secrets as the env store, roll apps' side: a deploy asks to move the environment's
@@ -9272,6 +9332,74 @@ async fn a_link_to_a_template_database_reads_its_credentials_after_they_move() {
     let (_, body) = visit_deployment(&w, &host(&app["environments"][0]["url"]), d["id"].as_str().unwrap()).await;
     assert_eq!(body["vars"]["DATABASE_URL"], format!("mysql://app:{password}@db.production.internal:3306/app"), "{body}");
     assert_eq!(body["vars"]["WHO"], "app", "{body}");
+}
+
+/// MongoDB from its template (README, "MongoDB"): a private TCP image service on a volume, its
+/// root password generated and sealed, which can't be made public. A service that links it gets
+/// `MONGODB_URL` (against `admin`) and its parts, read at each deploy from wherever the database's
+/// own variables are: after they move into its roll secrets folder, a password changed there is
+/// what the next deploy of the linked service reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_mongodb_template_makes_a_private_database_a_link_reaches() {
+    use apps_control::integrations::{FolderVar, FolderWrite, SecretVar};
+    struct Folders;
+    // Each service's folder: (service, name, value, sensitive).
+    static KEYS: Mutex<Vec<(String, String, String, bool)>> = Mutex::new(Vec::new());
+    #[async_trait]
+    impl apps_control::integrations::SecretSource for Folders {
+        fn name(&self) -> &'static str {
+            "fake"
+        }
+        async fn resolve(&self, _: &str, _: &str, service: &str) -> anyhow::Result<Vec<SecretVar>> {
+            Ok(KEYS.lock().iter().filter(|k| k.0 == service).map(|(_, name, value, sensitive)| SecretVar { name: name.clone(), value: value.clone(), link: None, sensitive: *sensitive, plain: false, binding: None, folder: true }).collect())
+        }
+        async fn folder_available(&self, _: &str, _: &str, _: &str) -> bool {
+            true
+        }
+        async fn write_folder(&self, _: apps_control::integrations::Asker<'_>, _: &str, _: &str, service: &str, set: Vec<FolderVar>, _: Vec<String>, _: bool, _: &str) -> anyhow::Result<FolderWrite> {
+            KEYS.lock().extend(set.into_iter().map(|v| (service.to_string(), v.name, v.value, v.sensitive)));
+            Ok(FolderWrite::Applied { seq: 1 })
+        }
+    }
+    let w = world_full(|_| {}, false, |d| d.secrets = Arc::new(Folders)).await;
+    let (st, e) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "open", "template": "mongodb", "run": {"public": true} }))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{e}");
+    let (st, db) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "db", "template": "mongodb" }))).await;
+    assert_eq!(st, StatusCode::CREATED, "{db}");
+    let id = db["id"].as_str().unwrap().to_string();
+    assert_eq!((&db["template"], db["source"]["image"].as_str()), (&json!("mongodb"), Some(apps_build::templates::MONGODB_IMAGE)), "{db}");
+    let run = &db["run"];
+    assert_eq!((&run["port"], &run["tcp"], &run["public"], &run["volume"]["mount"]), (&json!(27017), &json!(true), &json!(false), &json!("/data/db")), "{run}");
+    settled(&w, &id, "production", db["environments"][0]["latest"]["id"].as_str().unwrap()).await;
+    let base = format!("/v1/apps/services/{id}/environments/production");
+    let (_, listed) = call(&w.api, "GET", &format!("{base}/variables"), None).await;
+    assert!(listed["vars"].as_array().unwrap().iter().any(|x| x["name"] == "MONGO_INITDB_ROOT_PASSWORD" && x["sealed"] == true), "{listed}");
+
+    // A linked service gets the database's URL and its parts.
+    let (app, _) = image_service(&w, "blog", json!({"port": 80})).await;
+    let app_id = app["id"].as_str().unwrap().to_string();
+    let (st, l) = call(&w.api, "PUT", &format!("/v1/apps/services/{app_id}/links/service/{id}"), Some(json!({}))).await;
+    assert_eq!((st, &l["vars"]), (StatusCode::OK, &json!(["MONGODB_URL", "MONGODB_HOST", "MONGODB_PORT", "MONGODB_USER", "MONGODB_PASSWORD", "MONGODB_DATABASE"])), "{l}");
+    let app_base = format!("/v1/apps/services/{app_id}/environments/production");
+    let (_, v) = call(&w.api, "GET", &format!("{app_base}/variables/values"), None).await;
+    let password = v["MONGODB_PASSWORD"].as_str().unwrap_or_else(|| panic!("{v}")).to_string();
+    assert_eq!(password.len(), 32, "generated");
+    assert_eq!(v["MONGODB_URL"], format!("mongodb://root:{password}@db.production.internal:27017/app?authSource=admin"), "{v}");
+
+    // Moved into its folder, and changed there: the linked service's next deploy reads that.
+    let (st, m) = call(&w.api, "POST", &format!("{base}/variables/move"), None).await;
+    assert_eq!(st, StatusCode::OK, "{m}");
+    let (_, d) = call(&w.api, "POST", &format!("{base}/redeploy"), Some(json!({}))).await;
+    settled(&w, &id, "production", d["id"].as_str().unwrap()).await;
+    assert_eq!(call(&w.api, "GET", &format!("{base}/variables"), None).await.1["store"]["state"], "folder");
+    for k in KEYS.lock().iter_mut().filter(|k| k.0 == id && k.1 == "MONGO_INITDB_ROOT_PASSWORD") {
+        k.2 = "moved-0123456789".into();
+    }
+    call(&w.api, "PATCH", &format!("{app_base}/variables"), Some(json!({"set": {"FAKE_ECHO": "MONGODB_URL"}}))).await;
+    let (_, r) = call(&w.api, "POST", &format!("{app_base}/redeploy"), Some(json!({}))).await;
+    settled(&w, &app_id, "production", r["id"].as_str().unwrap()).await;
+    let (st, body) = visit_deployment(&w, &host(&app["environments"][0]["url"]), r["id"].as_str().unwrap()).await;
+    assert_eq!((st, &body["vars"]["MONGODB_URL"]), (StatusCode::OK, &json!("mongodb://root:moved-0123456789@db.production.internal:27017/app?authSource=admin")), "{body}");
 }
 
 /// Project secrets in an environment's values are shown only to whom roll secrets would show

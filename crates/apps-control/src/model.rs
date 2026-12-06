@@ -2335,7 +2335,7 @@ pub struct Service {
     pub source: Source,
     pub build: Build,
     pub run: Run,
-    /// The template it was made from (`mysql`; docs/apps/README.md, "MySQL").
+    /// The template it was made from (`mysql`, `mongodb`; docs/apps/README.md, "MySQL" and "MongoDB").
     #[serde(skip_serializing_if = "Option::is_none")]
     pub template: Option<String>,
     /// The private registry login its image pulls with (never the password).
@@ -2450,6 +2450,11 @@ pub struct Environment {
     /// The issuers whose CI tokens open a preview (`access.bypass_issuers`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub bypass_issuers: Vec<BypassIssuer>,
+    /// What its owner should act on: each of its own environment's `roll://` references kept
+    /// before roll apps bound them to who chose them, as `VAR (roll://…): re-save this reference
+    /// to keep it working…` (read as the service until a date, refused after).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<String>,
     /// Visitors may type its password (`access.password`; never returned).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub password: bool,

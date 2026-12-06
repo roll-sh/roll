@@ -21,7 +21,7 @@ import type { ShareSource } from "./share-dialog";
 import { Activity } from "./activity";
 import { BulkBar } from "./bulk";
 import { whenOpened } from "../lazy-dialogs";
-import { ApprovalOffer, RequestsPanel, type Pending } from "./requests";
+import { ApprovalOffer, openRequests, RequestsPanel, type Pending } from "./requests";
 import { secretsHref, useSecrets } from "./secrets-page";
 import { ago, button, Chip, CommentMark, dangerButton, ErrorNote, errorText, ExpiryMark, field, ghost, iconButton, label, LinkChip, PersonalMark, primary, RefMark, Reveal, saveText, TotpCode, sized, SourceMark, Teach, textareaField, until, useLoad, Warnings } from "./ui";
 
@@ -49,7 +49,8 @@ export function EnvView({ env, compact = false }: { env: Environment; compact?: 
   const tab = search.tab === "requests" ? "requests" : search.tab === "activity" ? "activity" : "secrets";
   const list = useLoad(() => api.secrets(env.slug, path), [api, env.slug, path]);
   const folders = useLoad(() => api.folders(env.slug, path), [api, env.slug, path]);
-  const open = useLoad(() => api.requests(env.slug, "open"), [api, env.slug]);
+  // Every request still waiting on someone: a review, an Apply or a Reopen (the Requests tab's Open).
+  const open = useLoad(() => openRequests(api, env.slug), [api, env.slug]);
   const imports = useLoad(() => api.imports(env.slug, path), [api, env.slug, path]);
   // Last changes and reads (from the audit log): one call per folder view.
   const insights = useLoad(() => api.insights(env.slug, path), [api, env.slug, path]);
@@ -92,7 +93,7 @@ export function EnvView({ env, compact = false }: { env: Environment; compact?: 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const t = e.target as HTMLElement | null;
-      if (e.metaKey || e.ctrlKey || e.altKey || t?.closest("input, textarea, [contenteditable], [role=dialog]")) return;
+      if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || t?.closest("input, textarea, [contenteditable], [role=dialog]")) return;
       if (e.key === "n") {
         e.preventDefault();
         setAdding(true);
@@ -251,8 +252,8 @@ export function EnvView({ env, compact = false }: { env: Environment; compact?: 
                 </button>
               )}
               {tab === "secrets" && !!open.data?.length && (
-                <button className={button} onClick={() => go({ env: env.slug, path: p, tab: "requests" }, true)} title="Change requests waiting here">
-                  <span className="grid h-4 min-w-4 place-items-center rounded-full bg-accent/15 px-1 font-mono text-[10px] text-accent">{open.data.length}</span> to review
+                <button className={button} onClick={() => go({ env: env.slug, path: p, tab: "requests" }, true)} title="Change requests waiting for approval, ready to apply, or rejected">
+                  <span className="grid h-4 min-w-4 place-items-center rounded-full bg-accent/15 px-1 font-mono text-[10px] text-accent">{open.data.length}</span> open
                 </button>
               )}
               <button className={button} onClick={() => setImporting(true)}>
@@ -467,7 +468,7 @@ export function EnvView({ env, compact = false }: { env: Environment; compact?: 
         {tab === "activity" ? (
           <Activity env={env} />
         ) : tab === "requests" ? (
-          <RequestsPanel env={env} onChanged={() => (open.reload(), refresh())} />
+          <RequestsPanel env={env} focus={search.request} onChanged={() => (open.reload(), refresh())} />
         ) : (
           <div className="px-3 pt-2 pb-8">
             {adding && (

@@ -6,7 +6,7 @@
 // streamed run → its approval answered → the checkpoint and its diff → a share → the share read
 // anonymously → "Orchestrate" on the fake orchestrator (two subagent threads through the daemon's
 // real MCP server, their completion, the wake and the summary); the dashboard in a production
-// build against that rolld (`/dashboard/agents`, the share page, its preview image, a missing
+// build against that rolld (`/app/agents`, the share page, its preview image, a missing
 // share's 404); and `roll agent logout`, which stops `up`.
 //
 // Usage: node scripts/agents-e2e.mjs <dir with roll and rolld> [--no-dashboard]
@@ -368,9 +368,9 @@ async function main() {
       const r = await fetch(`${WEB}${path}`, { redirect: "manual" });
       return { status: r.status, text: await r.text(), type: r.headers.get("content-type") };
     };
-    await until("the dashboard to answer", async () => (await page("/dashboard/agents")).status === 200, 60_000, 500);
-    const canvas = await page("/dashboard/agents");
-    check(canvas.text.includes("<title>Agents · roll</title>"), "/dashboard/agents has its title");
+    await until("the dashboard to answer", async () => (await page("/app/agents")).status === 200, 60_000, 500);
+    const canvas = await page("/app/agents");
+    check(canvas.text.includes("<title>Agents · roll</title>"), "/app/agents has its title");
     const sp = await page(`/agents/s/${shared.json.id}`);
     check(sp.status === 200, `share page: ${sp.status}`);
     check(sp.text.includes("<title>Write the demo file · roll</title>"), "the share page is titled after the thread");
@@ -384,11 +384,11 @@ async function main() {
     check((await img.arrayBuffer()).byteLength > 1000, "the preview image has content");
     const missing = await page("/agents/s/shr_000000000000000000000000");
     check(missing.status === 404, `a missing share: ${missing.status}`);
-    log("dashboard: /dashboard/agents, the share page, its preview image, a missing share's 404");
+    log("dashboard: /app/agents, the share page, its preview image, a missing share's 404");
   }
 
   if (process.env.AGENTS_E2E_KEEP) {
-    log(`kept running: ${WEB}/agents/s/${shared.json.id} and ${WEB}/dashboard/agents?owner=acme; Ctrl-C to stop`);
+    log(`kept running: ${WEB}/agents/s/${shared.json.id} and ${WEB}/app/agents?owner=acme; Ctrl-C to stop`);
     await new Promise((r) => process.once("SIGINT", r));
   }
 

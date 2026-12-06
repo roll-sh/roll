@@ -121,7 +121,7 @@ export function CodeLines({
               const on = !!range && n >= range[0] && n <= range[1];
               const b = bl.rows?.[i];
               return (
-                <tr key={n} id={`L${n}`} className={`scroll-mt-24 ${on ? "bg-accent/[0.08]" : ""}`}>
+                <tr key={n} id={`L${n}`} className={`scroll-mt-36 ${on ? "bg-accent/[0.08]" : ""}`}>
                   {bl.rows && blame && <BlameCell row={b} repo={blame.repo} now={bl.now} first={i === 0} />}
                   <td
                     className={`w-0 border-r pr-3 pl-4 text-right align-top select-none ${

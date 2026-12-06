@@ -17,7 +17,7 @@ describe("reserved names", () => {
     const routes = readdirSync(dir)
       .map((name) => (statSync(join(dir, name)).isDirectory() ? name : name.split(".")[0]))
       .filter((top) => !/^[$(_\-[]/.test(top) && top !== "index" && top !== "route");
-    expect(routes).toContain("dashboard");
+    expect(routes).toContain("app");
     for (const r of routes) expect(RESERVED_NAMES, r).toContain(r);
   });
 
@@ -27,7 +27,7 @@ describe("reserved names", () => {
 
   it("include the names a valid owner could otherwise take", () => {
     // Names that pass owner validation must be blocked by the list itself.
-    for (const n of ["dashboard", "settings", "api", "new", "login"]) {
+    for (const n of ["app", "dashboard", "settings", "api", "new", "login"]) {
       expect(validOwnerName(n)).toBe(true);
       expect(RESERVED_NAMES).toContain(n);
     }

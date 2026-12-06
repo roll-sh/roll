@@ -20,6 +20,9 @@ use std::time::Duration;
 const TOKEN: &str = "glpat-good";
 /// The account roll's token acts as on the fake host.
 const BOT: &str = "roll-bot";
+/// Another token of the same account, and one of another account.
+const ROTATED: &str = "glpat-rotated";
+const OTHERS: &str = "glpat-mallory";
 
 /// The host: its merge requests and issues, what roll asked of it, and whether it's down.
 #[derive(Default)]
@@ -51,6 +54,8 @@ struct Host {
     reviews_error: Mutex<Option<fn() -> ForgeError>>,
     /// How many verdicts roll's account gave (each a review with an id, as on Gitea).
     reviews_made: AtomicUsize,
+    /// Tokens the host no longer takes (revoked, expired).
+    revoked: Mutex<Vec<String>>,
 }
 
 impl Host {
@@ -67,6 +72,8 @@ impl Host {
 struct Conn {
     host: Arc<Host>,
     good: bool,
+    /// Who the token acts as.
+    account: &'static str,
 }
 
 impl Conn {
@@ -166,7 +173,7 @@ impl Forge for Conn {
         if self.host.whoami_down.load(Ordering::SeqCst) {
             return Err(ForgeError::Transient("503 from the host".into()));
         }
-        Ok(code_forge::Me { name: BOT.into(), id: None, product: None })
+        Ok(code_forge::Me { name: self.account.into(), id: None, product: None })
     }
 
     async fn start_thread(&self, _: &RepoPath, number: u64, _: &str, at: &code_forge::Position, body: &code_forge::body::Body) -> code_forge::Result<String> {
@@ -248,7 +255,14 @@ struct Wire(Arc<Host>);
 
 impl Connector for Wire {
     fn connect(&self, _: HostKind, _: reqwest::Client, _: &str, login: Option<Login>) -> code_forge::Result<Arc<dyn Forge>> {
-        Ok(Arc::new(Conn { host: self.0.clone(), good: login.is_some_and(|l| l.token.expose() == TOKEN) }))
+        let token = login.map(|l| l.token.expose().to_string()).unwrap_or_default();
+        let account = match token.as_str() {
+            TOKEN | ROTATED => Some(BOT),
+            OTHERS => Some("mallory"),
+            _ => None,
+        };
+        let good = account.is_some() && !self.0.revoked.lock().contains(&token);
+        Ok(Arc::new(Conn { host: self.0.clone(), good, account: account.unwrap_or(BOT) }))
     }
 
     fn verify(&self, _: HostKind, h: &Headers<'_>, _: &[u8], secret: &str) -> code_forge::Result<()> {
@@ -574,6 +588,31 @@ async fn a_webhook_must_verify_and_counts_once() {
     assert_eq!((repo["remote"]["connected"].as_bool(), repo["remote"]["connection"].as_str()), (Some(true), Some(fresh.as_str())));
     let secret = host.hook_secret.lock().clone().unwrap();
     assert_eq!(deliver(&a, &repo_id, &secret, "d3", json!({ "change": 7 })).await, 200);
+}
+
+/// A token the host stops taking is noticed on its connection and replaced there, only by a token
+/// of the same account, and the repository stays connected through it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_token_is_replaced_in_place() {
+    let Setup { remote: _remote, host, a, repo_id } = connected().await;
+    let conn = || async { a.ok("GET", "/v1/code/owners/acme/hosts", None).await["connections"][0].clone() };
+    let id = conn().await["id"].as_str().unwrap().to_string();
+    assert!(conn().await["refused_at"].is_null());
+    host.revoked.lock().push(TOKEN.into());
+    assert!(a.code.host_reconcile_now(&repo_id).await.is_err());
+    assert!(conn().await["refused_at"].is_i64(), "the reconcile noticed: {}", conn().await);
+
+    let path = format!("/v1/code/owners/acme/hosts/{id}");
+    let put = |token: &'static str| a.req("PUT", &path, Some(json!({ "token": token })), None);
+    assert_eq!(put("nope").await.0, 422);
+    let (s, body) = put(OTHERS).await;
+    assert_eq!(s, 409, "another account's token would move the repository: {body}");
+    let (s, body) = put(ROTATED).await;
+    assert_eq!(s, 200, "{body}");
+    assert!(body["refused_at"].is_null() && body["replaced_at"].is_i64() && !body.to_string().contains(ROTATED), "{body}");
+    a.code.host_reconcile_now(&repo_id).await.expect("the new token works");
+    let repo = a.ok("GET", "/v1/code/repos/acme/app", None).await;
+    assert_eq!((repo["remote"]["connected"].as_bool(), repo["remote"]["connection"].as_str()), (Some(true), Some(id.as_str())));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

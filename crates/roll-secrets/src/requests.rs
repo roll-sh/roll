@@ -92,10 +92,16 @@ pub struct Request {
     /// It waits on the caller: it's open (or rejected, so a review may still change it), a gate
     /// they may approve for still needs approvals, and they haven't approved it.
     pub waiting_on_you: bool,
+    /// The caller may review it now (approve or reject), as `review_request` decides: not its
+    /// author, an approver of one of its gates, on their standing role there. A client offers
+    /// Approve and Reject only on it.
+    pub may_review: bool,
     pub at: i64,
     pub state: String,
     pub items: Vec<ItemDiff>,
     pub reviews: Vec<Review>,
+    /// The people whose approval counts for one of its gates now (within its `approval_ttl_days`,
+    /// among its approvers); each gate's own count is in `gates`.
     pub approvals: i64,
     pub approvals_needed: i64,
     /// What it must pass: the environment's policy and the folder policies covering its keys, each
@@ -162,9 +168,11 @@ CREATE INDEX IF NOT EXISTS request_mails_due ON request_mails (sent_at, queued_a
 /// The most people one request mails, as an elevation's.
 const MAILED_MAX: usize = 20;
 
-/// The people who may approve a request with `gates`, as they are now: those named, those with a
-/// named role or higher, or (a gate naming nobody) the project's admins and owners. Never the
-/// author, at most [`MAILED_MAX`]. Tokens and identities aren't mailed.
+/// The people who may approve a request with `gates`, as they are now: members of the project
+/// named, in a named group, with a named role or higher, or (a gate naming nobody) the project's
+/// admins and owners. Never the author nor anyone who isn't a member now, at most [`MAILED_MAX`].
+/// Tokens and identities aren't mailed. Who may still read what it changes is asked again as each
+/// mail goes ([`Secrets::send_request_mails`]).
 fn mailed(gates: &[crate::folder_policy::Gate], author: &str, st: &Standing) -> Vec<String> {
     use roll_auth::roles::Role;
     let mut who = BTreeSet::new();
@@ -176,10 +184,7 @@ fn mailed(gates: &[crate::folder_policy::Gate], author: &str, st: &Standing) -> 
         for a in &g.approvers {
             match a.strip_prefix("role:").and_then(Role::parse) {
                 Some(role) => who.extend(at_least(role)),
-                None if crate::access::is_person(a) => {
-                    who.insert(a.clone());
-                }
-                None => {}
+                None => who.extend(st.roles.keys().filter(|u| crate::folder_policy::named(a, u, st)).cloned()),
             }
         }
     }
@@ -245,6 +250,7 @@ pub struct Verdict {
     pub comment: String,
 }
 
+#[derive(Clone)]
 struct RequestRow {
     id: String,
     path: String,
@@ -306,8 +312,14 @@ fn request_row(r: &code_sql::Row<'_>) -> code_sql::Result<RequestRow> {
     })
 }
 
-fn approvals(reviews: &[Review], author: &str, st: &Standing) -> i64 {
-    let mut by: Vec<&str> = reviews.iter().filter(|r| r.verdict == "approve" && st.who(r) != author).map(|r| st.who(r)).collect();
+/// The people whose approval counts for some gate now: one each, never the author's, within its
+/// gate's `approval_ttl_days` and among its approvers (what `folder_policy::counted` counts).
+fn approvals(gates: &[crate::folder_policy::Gate], reviews: &[Review], author: &str, st: &Standing) -> i64 {
+    let mut by: Vec<&str> = gates
+        .iter()
+        .flat_map(|g| reviews.iter().filter(move |r| crate::folder_policy::counts_for(g, r, author, st)))
+        .map(|r| st.who(r))
+        .collect();
     by.sort();
     by.dedup();
     by.len() as i64
@@ -323,6 +335,8 @@ type Sensitive = std::cell::OnceCell<BTreeSet<(String, String)>>;
 ///   `…/requests/{id}/values` is for those who may.
 /// - No personal value's item but the caller's own. A request no longer takes one
 ///   (`Secrets::open_request_hooked`); one opened before still holds it, for its author alone.
+/// - Only items in folders the caller may read, a move's source folder too: an item's folder
+///   isn't the request's (71st review, 1.5).
 fn shown_items(c: &Conn<'_>, env: &EnvRow, r: &RequestRow, caller: &Caller, sensitive: &Sensitive) -> Result<Vec<ItemDiff>> {
     let mut items: Vec<ItemDiff> = from_json(&r.items);
     if items.iter().any(|i| i.kind == SecretType::Personal) {
@@ -330,6 +344,7 @@ fn shown_items(c: &Conn<'_>, env: &EnvRow, r: &RequestRow, caller: &Caller, sens
         items.retain(|i| i.kind != SecretType::Personal || ops.iter().any(|o| o.path == i.path && o.key == i.key && Some(o.owner.as_str()) == caller.owner()));
     }
     let project = &env.project_id;
+    items.retain(|i| readable(caller, project, &env.slug, i));
     items
         .into_iter()
         .map(|i| {
@@ -349,6 +364,18 @@ fn shown_items(c: &Conn<'_>, env: &EnvRow, r: &RequestRow, caller: &Caller, sens
         .collect()
 }
 
+/// Whether `who` may read `i`'s folder, and a move's source folder.
+fn readable(who: &Caller, project: &str, slug: &str, i: &ItemDiff) -> bool {
+    let from = i.what.iter().filter_map(|w| w.strip_prefix("moved from "));
+    std::iter::once(i.path.as_str()).chain(from).all(|p| who.allows(Action::Read, &Scope::at(project, slug, p)))
+}
+
+/// A request `caller` may see: they read its folder, and a request that changes keys changes one
+/// they may read (`shown_items`).
+fn visible(r: &RequestRow, shown: &Request, caller: &Caller, project: &str, slug: &str) -> bool {
+    caller.allows(Action::Read, &Scope::at(project, slug, &r.path)) && (!shown.items.is_empty() || from_json::<Vec<ItemDiff>>(&r.items).is_empty())
+}
+
 fn view(c: &Conn<'_>, env: &EnvRow, r: RequestRow, st: &Standing, caller: &Caller) -> Result<Request> {
     view_with(c, env, r, st, caller, &Sensitive::new())
 }
@@ -362,18 +389,22 @@ fn view_with(c: &Conn<'_>, env: &EnvRow, r: RequestRow, st: &Standing, caller: &
     let (by, author, yours) = (r.shown_by(), r.author(st).to_string(), r.opened_by(st, caller));
     let me = caller.made_by();
     let approved_by_me = reviews.iter().any(|x| x.verdict == "approve" && (st.who(x) == me || x.by == caller.did()));
-    let waiting_on_you = !yours
-        && !approved_by_me
-        && ["open", "rejected"].contains(&r.state.as_str())
-        && views.iter().any(|v| {
-            let scope = match &v.gate.path {
-                Some(p) => Scope::at(&env.project_id, &env.slug, p),
-                None => Scope::env(&env.project_id, &env.slug),
-            };
-            v.approved < v.gate.approvals && caller.allows(Action::Admin, &scope) && crate::folder_policy::may_review(std::slice::from_ref(&v.gate), caller.did(), st)
-        });
+    // As `review_request` decides: on the caller's standing role (an elevation never reviews), an
+    // approver of a gate whose folder they're an admin of.
+    let reviewer = st.viewer.as_ref().unwrap_or(caller);
+    let reviews_gate = |g: &crate::folder_policy::Gate| {
+        let scope = match &g.path {
+            Some(p) => Scope::at(&env.project_id, &env.slug, p),
+            None => Scope::env(&env.project_id, &env.slug),
+        };
+        reviewer.allows(Action::Admin, &scope) && crate::folder_policy::may_review(std::slice::from_ref(g), caller.did(), st)
+    };
+    let may_review = !yours && ["open", "approved", "rejected"].contains(&r.state.as_str()) && views.iter().any(|v| reviews_gate(&v.gate));
+    let waiting_on_you = may_review && !approved_by_me && ["open", "rejected"].contains(&r.state.as_str()) && views.iter().any(|v| v.approved < v.gate.approvals && reviews_gate(&v.gate));
+    let gates: Vec<crate::folder_policy::Gate> = views.iter().map(|v| v.gate.clone()).collect();
     Ok(Request {
-        approvals: approvals(&reviews, r.author(st), st),
+        approvals: approvals(&gates, &reviews, r.author(st), st),
+        may_review,
         approvals_needed: needed,
         gates: views,
         id: r.id,
@@ -482,7 +513,7 @@ impl Secrets {
     /// filters in SQL; folder reach after it, so a page is read again (at most
     /// [`REQUEST_PAGES`] times) until it holds `limit` requests or the list ends.
     pub fn requests(&self, project: &str, slug: &str, state: Option<&str>, before: Option<&str>, limit: Option<i64>, caller: &Caller) -> Result<RequestPage> {
-        let st = self.standing(project, slug, None);
+        let st = self.standing_for(project, slug, caller)?;
         caller.need(Action::Read, &Scope::env(project, slug))?;
         self.project(project)?;
         let limit = limit.unwrap_or(200);
@@ -519,7 +550,11 @@ impl Secrets {
                 for (i, r) in rows.into_iter().enumerate() {
                     cursor = Some((r.at, r.id.clone()));
                     if caller.allows(Action::Read, &Scope::at(project, slug, &r.path)) {
-                        out.push(view_with(c, &env, r, &st, caller, &sensitive)?);
+                        let shown = view_with(c, &env, r.clone(), &st, caller, &sensitive)?;
+                        if !visible(&r, &shown, caller, project, slug) {
+                            continue;
+                        }
+                        out.push(shown);
                         if out.len() as i64 == limit {
                             let next = if last_page && i + 1 == n { None } else { cursor_of(cursor.as_ref()) };
                             return Ok(RequestPage { requests: out, next });
@@ -610,14 +645,18 @@ impl Secrets {
     }
 
     pub fn request(&self, project: &str, slug: &str, id: &str, caller: &Caller) -> Result<Request> {
-        let st = self.standing(project, slug, None);
+        let st = self.standing_for(project, slug, caller)?;
         caller.need(Action::Read, &Scope::env(project, slug))?;
         self.project(project)?;
-        let r = self.db.read(|c| {
+        let (row, r) = self.db.read(|c| {
             let env = envs::by_slug(c, project, slug)?;
-            view(c, &env, load(c, &env, id)?, &st, caller)
+            let row = load(c, &env, id)?;
+            Ok::<_, Error>((row.clone(), view(c, &env, row, &st, caller)?))
         })?;
         caller.need(Action::Read, &Scope::at(project, slug, &r.path))?;
+        if !visible(&row, &r, caller, project, slug) {
+            return Err(Error::NotFound(format!("no request {id}")));
+        }
         Ok(r)
     }
 
@@ -728,7 +767,7 @@ impl Secrets {
             // The approvers hear about it (delivered by the sweeper, never from here).
             let notify: Option<i64> = c.query_row("SELECT 1 FROM environments WHERE id = ? AND notify_url IS NOT NULL", [&env.id], |r| r.get(0)).optional()?;
             if notify.is_some() {
-                let link = self.web_url.as_ref().map(|w| format!("{}/dashboard/projects/{project}/secrets?env={slug}", w.trim_end_matches('/')));
+                let link = self.web_url.as_ref().map(|w| format!("{}/app/projects/{project}/secrets?env={slug}", w.trim_end_matches('/')));
                 crate::notices::queue(c, project, &env.id, slug, &id, caller.did(), &message, &keys, link, now)?;
             }
             hook(c, &id)?;
@@ -740,7 +779,7 @@ impl Secrets {
     }
 
     pub fn review_request(&self, project: &str, slug: &str, id: &str, v: Verdict, caller: &Caller) -> Result<Request> {
-        let mut st = self.standing(project, slug, None);
+        let mut st = self.standing_for(project, slug, caller)?;
         // Reviews from before `person` are read as their reviewer's person now, and stored so.
         // Nothing is told from this read: the write below decides.
         if let Ok(r) = self.db.read(|c| load(c, &envs::by_slug(c, project, slug)?, id)) {
@@ -831,10 +870,10 @@ impl Secrets {
     /// of any kind (their own, `roll login`'s, an agent's, a workload's), nor a call through roll's
     /// MCP server, even on their session. 403 `needs_session`, saying where to do it signed in.
     pub(crate) fn needs_session(&self, caller: &Caller, project: &str, slug: &str, what: &str) -> Result<()> {
-        self.needs_session_at(caller, &format!("/dashboard/projects/{project}/secrets?env={slug}&tab=requests"), what)
+        self.needs_session_at(caller, &format!("/app/projects/{project}/secrets?env={slug}&tab=requests"), what)
     }
 
-    /// [`Secrets::needs_session`], pointing at dashboard page `page` (`/dashboard/…`).
+    /// [`Secrets::needs_session`], pointing at dashboard page `page` (`/app/…`).
     fn needs_session_at(&self, caller: &Caller, page: &str, what: &str) -> Result<()> {
         if caller.in_session() {
             return Ok(());
@@ -892,7 +931,7 @@ impl Secrets {
         match r.state.as_str() {
             "approved" if met || bypass => {}
             "open" if bypass => {}
-            "approved" | "open" => return Err(Error::Conflict("approval_required", format!("{id} doesn't have the approvals what it changes needs ({} so far)", approvals(&from_json::<Vec<Review>>(&r.reviews), r.author(&st), &st)))),
+            "approved" | "open" => return Err(Error::Conflict("approval_required", format!("{id} doesn't have the approvals what it changes needs ({} so far)", approvals(&gates, &from_json::<Vec<Review>>(&r.reviews), r.author(&st), &st)))),
             s => return Err(Error::Conflict("conflict", format!("{id} is {s}"))),
         }
         if r.action.as_deref() == Some(DELETE_ENVIRONMENT) {
@@ -993,35 +1032,39 @@ impl Secrets {
         Ok(())
     }
 
-    /// Ask the reviewers again after a reject (the author, or an admin): the rejects are dropped,
-    /// the request is open (or approved, when what's left meets its gates) and its approvers are
-    /// mailed again. Approvals stand; a reviewer may still change theirs.
+    /// Ask the reviewers again after a reject: every review is dropped, approvals as well as
+    /// rejects, so the request is open again and every approver decides it anew (a reject is a
+    /// veto its author can't step around), and its approvers are mailed again. Its author reopens
+    /// it, or a standing admin from their session ([`Secrets::decides_for_others`]: discarding
+    /// others' reviews is a decision for them).
     pub fn reopen_request(&self, project: &str, slug: &str, id: &str, caller: &Caller) -> Result<Request> {
-        let mut st = self.standing(project, slug, None);
+        let mut st = self.standing_for(project, slug, caller)?;
         caller.need(Action::Write, &Scope::env(project, slug))?;
         self.project(project)?;
-        if let Ok(r) = self.db.read(|c| load(c, &envs::by_slug(c, project, slug)?, id)) {
-            st.people = self.people(&r);
+        let me = self.approver_of(caller);
+        let authored = |r: &RequestRow, st: &Standing| r.by == caller.principal || r.author(st) == me;
+        let r = self.db.read(|c| load(c, &envs::by_slug(c, project, slug)?, id))?;
+        st.people = self.people(&r);
+        let theirs = authored(&r, &st);
+        if !theirs {
+            self.decides_for_others(caller, &Scope::env(project, slug), &format!("/app/projects/{project}/secrets?env={slug}&tab=requests"), "reopening someone else's change request")?;
         }
         let now = self.db.now_ms()?;
-        let me = self.approver_of(caller);
         self.db.write(|c| {
             let env = envs::by_slug(c, project, slug)?;
             let r = load(c, &env, id)?;
-            if r.by != caller.principal && r.author(&st) != me && !caller.allows(Action::Admin, &Scope::env(project, slug)) {
-                return Err(Error::Forbidden("only the author or an admin reopens a request".into()));
+            if authored(&r, &st) != theirs {
+                return Err(Error::Conflict("conflict", format!("{id} changed meanwhile: try again")));
             }
             if r.state != "rejected" {
                 return Err(Error::Conflict("conflict", format!("{id} is {}: only a rejected request is reopened", r.state)));
             }
-            let mut reviews: Vec<Review> = from_json(&r.reviews);
-            reviews.retain(|x| x.verdict != "reject");
+            // Every gate takes one approval at least, so with none it's open.
             let gates = request_gates(c, &env, &r)?;
-            let state = if crate::folder_policy::satisfied(&gates, &reviews, r.author(&st), &st) { "approved" } else { "open" };
             let round: i64 = c.query_row("SELECT round FROM requests WHERE id = ?", [id], |x| x.get(0))?;
-            c.execute("UPDATE requests SET reviews = ?, state = ?, round = ? WHERE id = ? AND state = 'rejected'", params![json(&reviews), state, round + 1, id])?;
+            c.execute("UPDATE requests SET reviews = '[]', state = 'open', round = ? WHERE id = ? AND state = 'rejected'", params![round + 1, id])?;
             let event = crate::events::Event::new(crate::events::Kind::RequestPending, serde_json::json!({ "request": id, "type": "change" }));
-            audit::record_event(c, self.keys()?, project, caller, "request.reopen", Some(slug), Some(&r.path), &[], &format!("reopened {id}"), now, event)?;
+            audit::record_event(c, self.keys()?, project, caller, "request.reopen", Some(slug), Some(&r.path), &[], &format!("reopened {id}: its reviews are cleared, every approver decides it again"), now, event)?;
             queue_mails(c, &env, id, round + 1, &mailed(&gates, r.author(&st), &st), now)?;
             view(c, &env, load(c, &env, id)?, &st, caller)
         })
@@ -1055,14 +1098,29 @@ impl Secrets {
             if !["open", "approved"].contains(&r.state.as_str()) {
                 continue;
             }
+            // Only to who may still read what it changes, as they are now (mail can wait), naming
+            // only the keys in folders they may read: an approver who left the project, or a
+            // folder's approver, hears nothing of the rest.
+            let reader = match self.mail_reader(&user) {
+                Ok(Some(r)) => r,
+                Ok(None) => continue,
+                Err(e) => {
+                    tracing::warn!(%project, request = %id, "looking up a request's approver before mailing them failed, so they aren't mailed: {e}");
+                    continue;
+                }
+            };
+            let all: Vec<ItemDiff> = from_json(&r.items);
+            let items: Vec<ItemDiff> = all.iter().filter(|i| readable(&reader, &project, &env.slug, i)).cloned().collect();
+            if !reader.allows(Action::Read, &Scope::at(&project, &env.slug, &r.path)) || (items.is_empty() && !all.is_empty()) {
+                continue;
+            }
             let project_name = self.workspace.get(roll_workspace::Scope::All, &project).map(|p| p.name).unwrap_or_else(|_| project.clone());
-            let items: Vec<ItemDiff> = from_json(&r.items);
             let mut keys: Vec<&str> = items.iter().map(|i| i.key.as_str()).collect();
             keys.dedup();
             let named = if keys.len() > 10 { format!("{} and {} more", keys[..10].join(", "), keys.len() - 10) } else { keys.join(", ") };
             let message: String = r.message.chars().filter(|c| !c.is_control()).take(200).collect();
             let link = match &self.web_url {
-                Some(w) => format!("Review it at {}/dashboard/projects/{project}/secrets?env={}&tab=requests&request={id}.", w.trim_end_matches('/'), env.slug),
+                Some(w) => format!("Review it at {}/app/projects/{project}/secrets?env={}&tab=requests&request={id}.", w.trim_end_matches('/'), env.slug),
                 None => "Review it in the dashboard's Requests.".into(),
             };
             let at = if r.path == "/" { String::new() } else { format!(":{}", r.path) };
@@ -1094,16 +1152,28 @@ impl Secrets {
         Ok(sent)
     }
 
+    /// Who `user` is now, for what a mail to them may say: an admin account, or their standing
+    /// rules (a member's role; nothing once they've left), or `None` once they can't sign in.
+    fn mail_reader(&self, user: &str) -> Result<Option<Caller>> {
+        let Some(p) = self.person(user)? else { return Ok(None) };
+        if p.admin {
+            return Ok(Some(Caller::admin(user)));
+        }
+        Ok(Some(Caller::person(user, std::sync::Arc::new(self.standing_grants_now(user)?))))
+    }
+
     pub fn close_request(&self, project: &str, slug: &str, id: &str, caller: &Caller) -> Result<Request> {
-        let st = self.standing(project, slug, None);
+        let st = self.standing_for(project, slug, caller)?;
         caller.need(Action::Write, &Scope::env(project, slug))?;
         self.project(project)?;
         let now = self.db.now_ms()?;
         let me = self.approver_of(caller);
+        // Someone else's request is closed by an admin there on their standing role (D16).
+        let admin = self.standing_allows(caller, Action::Admin, &Scope::env(project, slug))?;
         self.db.write(|c| {
             let env = envs::by_slug(c, project, slug)?;
             let r = load(c, &env, id)?;
-            if r.by != caller.principal && r.author(&st) != me && !caller.allows(Action::Admin, &Scope::env(project, slug)) {
+            if r.by != caller.principal && r.author(&st) != me && !admin {
                 return Err(Error::Forbidden("only the author or an admin closes a request".into()));
             }
             if ["applied", "closed"].contains(&r.state.as_str()) {
@@ -1140,7 +1210,7 @@ impl Secrets {
             audit::record(c, self.keys()?, project, caller, "request.open", Some(&env.slug), Some("/"), &[], &format!("opened {id}: delete the environment {}", env.slug), now)?;
             let notify: Option<i64> = c.query_row("SELECT 1 FROM environments WHERE id = ? AND notify_url IS NOT NULL", [&env.id], |r| r.get(0)).optional()?;
             if notify.is_some() {
-                let link = self.web_url.as_ref().map(|w| format!("{}/dashboard/projects/{project}/secrets?env={}", w.trim_end_matches('/'), env.slug));
+                let link = self.web_url.as_ref().map(|w| format!("{}/app/projects/{project}/secrets?env={}", w.trim_end_matches('/'), env.slug));
                 crate::notices::queue(c, project, &env.id, &env.slug, &id, caller.did(), &message, &[], link, now)?;
             }
             let row = load(c, &env, &id)?;
@@ -1169,7 +1239,7 @@ impl Secrets {
         audit::record_event(c, self.keys()?, project, by, "request.open", Some(&env.slug), Some(path), &keys, &format!("opened {id}: {message}"), now, event)?;
         let notify: Option<i64> = c.query_row("SELECT 1 FROM environments WHERE id = ? AND notify_url IS NOT NULL", [&env.id], |r| r.get(0)).optional()?;
         if notify.is_some() {
-            let link = self.web_url.as_ref().map(|w| format!("{}/dashboard/projects/{project}/secrets?env={}", w.trim_end_matches('/'), env.slug));
+            let link = self.web_url.as_ref().map(|w| format!("{}/app/projects/{project}/secrets?env={}", w.trim_end_matches('/'), env.slug));
             crate::notices::queue(c, project, &env.id, &env.slug, &id, by.did(), &message, &keys, link, now)?;
         }
         mail_approvers(c, env, &load(c, env, &id)?, by.made_by(), st, now)?;
@@ -1273,7 +1343,45 @@ impl Secrets {
             }
             out
         });
-        Standing { roles, counts, people: Default::default(), now: self.db.now_ms().unwrap_or(0) }
+        // The members now of each group the environment's or its folders' approvers name.
+        let named: BTreeSet<String> = self
+            .db
+            .read(|c| {
+                let env = envs::by_slug(c, project, slug)?;
+                let mut named: BTreeSet<String> = crate::folder_policy::groups_named(&env.approvers).map(String::from).collect();
+                for p in crate::folder_policy::all(c, &env.id)? {
+                    named.extend(crate::folder_policy::groups_named(&p.approvers).map(String::from));
+                }
+                Ok::<_, Error>(named)
+            })
+            .unwrap_or_default();
+        let groups = named.into_iter().map(|g| (g.clone(), self.group_members_now(&g))).collect();
+        Standing { roles, counts, people: Default::default(), now: self.db.now_ms().unwrap_or(0), groups, viewer: None }
+    }
+
+    /// [`Secrets::standing`] as `caller` reads a request: what it offers them (`may_review`,
+    /// `waiting_on_you`) on their standing role, as `review_request` decides.
+    fn standing_for(&self, project: &str, slug: &str, caller: &Caller) -> Result<Standing> {
+        let mut st = self.standing(project, slug, None);
+        st.viewer = Some(self.standing_caller(caller)?);
+        Ok(st)
+    }
+
+    /// Group `g`'s members now (a `group:` approver), at most 5,000; none when it's gone.
+    fn group_members_now(&self, g: &str) -> std::collections::HashSet<String> {
+        let mut out = std::collections::HashSet::new();
+        let mut after = String::new();
+        for _ in 0..10 {
+            let Ok(page) = self.workspace.group_members(None, g, &after, roll_workspace::groups::MEMBERS_PAGE_MAX) else { break };
+            let Some(last) = page.last().map(|m| m.user.clone()) else { break };
+            let full = page.len() as i64 == roll_workspace::groups::MEMBERS_PAGE_MAX;
+            out.extend(page.into_iter().map(|m| m.user));
+            if !full {
+                break;
+            }
+            after = last;
+        }
+        out
     }
 
     /// Whether a reviewer's approval still stands as an admin's of `at`, as they are now (looked
@@ -1283,7 +1391,7 @@ impl Secrets {
     /// grant and it allows admin there (a person's own within their session now); a workload
     /// identity's login while its own rule and its maker both reach admin there. A revoked token's
     /// approval, a demoted admin's, or a demoted person's token's, counts for nothing.
-    fn admin_now(&self, by: &str, at: &Scope<'_>) -> bool {
+    pub(crate) fn admin_now(&self, by: &str, at: &Scope<'_>) -> bool {
         if by == "operator" {
             return true;
         }

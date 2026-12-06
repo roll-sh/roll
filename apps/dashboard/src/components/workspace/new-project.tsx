@@ -2,11 +2,17 @@ import { Check, Lock, Plus, X } from "lucide-react";
 import { useNavigate } from "@tanstack/react-router";
 import { useState } from "react";
 import { hostLabel } from "@/lib/hosts";
+import { useSiteHost } from "@/lib/site";
 import { addRepo, needsOwner, pickKey, pickName, type RepoPick } from "@/lib/project-repos";
 import { DESCRIPTION_MAX, PROJECT_NAME, type ResourceKind, type WorkspaceIcon, type WorkspaceProject } from "@/lib/workspace-api";
 import { CREATABLE, freeSpot, KIND_BLURB, KIND_LABEL, suggestName } from "@/lib/workspace-resources";
 import { useWorkspace, workspace } from "@/lib/workspace-store";
+import { useSession } from "@/lib/accounts-session";
+import { managesOrg } from "@/lib/orgs-api";
+import { projectInScope, useOrgs, type Scope } from "@/lib/org-scope";
 import { Dialog } from "../agents/ui/dialog";
+import { Select } from "../agents/ui/select";
+import { Monogram } from "../repo/avatar";
 import { KindTile } from "./kind";
 import { RESUME, resumed, resuming, setNewProjectOpen, useNewProjectOpen } from "./new-project-open";
 import { IconEditor } from "./project-icon";
@@ -63,6 +69,19 @@ function Form({ onDone }: { onDone: () => void }) {
   const [picks, setPicks] = useState<RepoPick[]>([]);
   const [picking, setPicking] = useState(resumed);
   const at = useRepoOwner();
+  // Whose it is: the person's own namespace or an org they own or administer (docs/orgs.md),
+  // starting from the app's context.
+  const orgs = useOrgs();
+  const session = useSession();
+  const mine = orgs.orgs.filter((o) => managesOrg(o.role));
+  const [space, setSpace] = useState<Scope>(() => (mine.some((o) => o.id === orgs.scope) ? orgs.scope : "personal"));
+  const spaceOrg = mine.find((o) => o.id === space) ?? null;
+  const pickSpace = (s: Scope) => {
+    setSpace(s);
+    // New repositories go under the same owner, when the person may make them there.
+    const name = mine.find((o) => o.id === s)?.name ?? (session.status === "signed_in" ? session.user.handle : "");
+    if (name && at.owners?.some((o) => o.name === name)) at.setOwner(name);
+  };
   // The project, once it's made: a repository that failed after it is tried again, not the project.
   const [made, setMade] = useState<WorkspaceProject | null>(null);
   const [busy, setBusy] = useState(false);
@@ -71,7 +90,7 @@ function Form({ onDone }: { onDone: () => void }) {
   const offered = CREATABLE.filter((k) => ws.kinds.has(k));
   const clean = name.replace(/-+$/, "");
   const valid = PROJECT_NAME.test(clean);
-  const taken = !made && ws.projects.some((p) => p.name === clean);
+  const taken = !made && ws.projects.some((p) => p.name === clean && projectInScope(p, space));
   const making = picks.some(needsOwner);
   const ready = valid && !taken && !busy && (!making || at.ready);
 
@@ -80,7 +99,7 @@ function Form({ onDone }: { onDone: () => void }) {
     setBusy(true);
     setError(null);
     try {
-      const p = made ?? (await workspace.createProject(clean, { description: description.trim() || undefined, icon }));
+      const p = made ?? (await workspace.createProject(clean, { description: description.trim() || undefined, icon, org: spaceOrg?.id }));
       setMade(p);
       const owner = making ? await at.ensure() : "";
       const spots: { x: number; y: number }[] = [];
@@ -94,7 +113,7 @@ function Form({ onDone }: { onDone: () => void }) {
       const names = new Set([...ws.inventory.values()].map((v) => v.name));
       for (const k of offered.filter((k) => kinds.has(k))) names.add(workspace.stage(p.id, k, suggestName(k, p.name, names)).name);
       onDone();
-      navigate({ href: `/dashboard/projects/${p.id}` });
+      navigate({ href: `/app/projects/${p.id}` });
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
       setBusy(false);
@@ -122,9 +141,29 @@ function Form({ onDone }: { onDone: () => void }) {
           className="h-9 w-full rounded-lg border border-line-2 bg-canvas px-3 font-mono text-[13px] outline-none transition-colors focus:border-accent/60"
         />
         <span className={`mt-1 block text-[11px] ${taken ? "text-danger" : "text-subtle"}`}>
-          {taken ? `You have a project named ${clean}.` : "Lowercase letters, digits and dashes."}
+          {taken ? `${spaceOrg ? spaceOrg.name : "You"} ${spaceOrg ? "has" : "have"} a project named ${clean}.` : "Lowercase letters, digits and dashes."}
         </span>
       </label>
+
+      {mine.length > 0 && (
+        <div className="block">
+          <span className="mb-1.5 block text-[11.5px] font-medium text-subtle">Owner</span>
+          <Select<Scope>
+            label="Project owner"
+            value={space}
+            disabled={!!made}
+            onChange={pickSpace}
+            options={[
+              { value: "personal", label: session.status === "signed_in" ? session.user.handle : "You", hint: "you", icon: <Monogram name={session.status === "signed_in" ? session.user.handle : "you"} size={16} /> },
+              ...mine.map((o) => ({ value: o.id as Scope, label: o.display_name || o.name, hint: "organisation", icon: <Monogram name={o.name} size={16} org /> })),
+            ]}
+            className="h-9"
+          />
+          <span className="mt-1 block text-[11px] text-subtle">
+            {spaceOrg ? `${spaceOrg.name}'s members get its base role (${spaceOrg.base_project_role}) here.` : "Only you and the people you invite."}
+          </span>
+        </div>
+      )}
 
       <label className="block">
         <span className="mb-1.5 block text-[11.5px] font-medium text-subtle">Description</span>
@@ -175,7 +214,7 @@ function Form({ onDone }: { onDone: () => void }) {
                   taken={new Set(picks.map(pickKey))}
                   autoFocus
                   className="h-[232px] bg-canvas"
-                  flowClassName="max-h-[min(540px,64vh)] bg-canvas"
+                  flowClassName="max-h-[min(540px,64vh,calc(100dvh-20rem))] bg-canvas"
                   onPick={(p) => {
                     setPicks((l) => (l.some((x) => pickKey(x) === pickKey(p)) ? l : [...l, p]));
                     setPicking(false);
@@ -230,7 +269,8 @@ function Form({ onDone }: { onDone: () => void }) {
 
       {error && <p className="rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-[12px] text-danger">{error}</p>}
 
-      <div className="flex justify-end gap-2 border-t border-line pt-3">
+      {/* Kept at the sheet's foot while its body scrolls: a tall list never buries them (a phone). */}
+      <div className="sticky -bottom-5 z-10 -mx-5 -mb-5 flex justify-end gap-2 rounded-b-2xl border-t border-line bg-sheet px-5 py-3">
         <button type="button" onClick={onDone} className="h-8 rounded-lg px-3 text-[12.5px] text-muted hover:bg-fg/[0.05] hover:text-fg">
           Cancel
         </button>
@@ -248,6 +288,7 @@ function Form({ onDone }: { onDone: () => void }) {
 
 /** A repository picked for the project: where it's from, what roll will call it, and a way to take it back. */
 function Picked({ pick, owner, onVisibility, onRemove }: { pick: RepoPick; owner: string; onVisibility: (v: "public" | "private") => void; onRemove: () => void }) {
+  const site = useSiteHost();
   const host = pick.type === "existing" ? pick.repo.source : pick.type === "github" ? "github" : pick.type === "host" ? pick.connection.kind : pick.type === "git" ? "git" : "native";
   const locked = pick.type === "github" || pick.type === "host" ? pick.repo.private : pick.type === "existing" ? pick.repo.visibility === "private" : false;
   const title = pick.type === "existing" ? pick.repo.full_name : pick.type === "github" ? pick.repo.full_name : pick.type === "host" ? pick.repo.path : pickName(pick);
@@ -284,7 +325,7 @@ function Picked({ pick, owner, onVisibility, onRemove }: { pick: RepoPick; owner
         <button
           type="button"
           onClick={() => onVisibility(pick.visibility === "private" ? "public" : "private")}
-          title={pick.visibility === "private" ? "Only the project's people and tokens read it. Press to make it public." : "Anyone can read it on roll.sh. Press to make it private."}
+          title={pick.visibility === "private" ? "Only the project's people and tokens read it. Press to make it public." : `Anyone can read it on ${site}. Press to make it private.`}
           className="flex h-6 items-center gap-1 rounded-md border border-line-2 px-1.5 text-[11px] text-muted transition-colors hover:border-line-3 hover:text-fg"
         >
           {pick.visibility === "private" && <Lock className="size-3.5" />}

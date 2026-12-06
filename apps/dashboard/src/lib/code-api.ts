@@ -61,7 +61,12 @@ export interface CodeInfo {
     required: boolean;
     /** The token is rolld's operator token (`ROLL_ADMIN_TOKEN`): every product's API takes it. */
     operator?: boolean;
-    caller: { kind: "admin" | "owner" | "anonymous" | "invalid"; owner: string | null };
+    caller: {
+      kind: "admin" | "owner" | "anonymous" | "invalid";
+      owner: string | null;
+      /** A signed-in person's reach into their orgs' owners, by owner name (docs/orgs.md). */
+      orgs?: Record<string, { repos: "read" | "write" | "admin" | null; manages: boolean }>;
+    };
   };
 }
 
@@ -170,6 +175,10 @@ export interface HostConnection {
   account_note: string | null;
   /** Which product a gitea-kind host is (Gitea or Forgejo); null when unknown. */
   product: "gitea" | "forgejo" | null;
+  /** When the host last refused the token (revoked, expired); null once a call with it works or it's replaced. */
+  refused_at?: number | null;
+  /** When the token was last replaced in place. */
+  replaced_at?: number | null;
   /** `owner/name` of the repos connected through it. */
   repos: string[];
 }
@@ -847,7 +856,8 @@ export interface Reviewer {
 }
 
 export type Verdict = "approve" | "request_changes" | "comment";
-export type ReviewSource = "roll" | "github";
+/** Where a review or comment was made: roll, or the host whose record it came from. */
+export type ReviewSource = "roll" | Exclude<HostKind, "git">;
 
 export interface Review {
   id: string;
@@ -1659,6 +1669,8 @@ export function createCodeApi(
     createRepo: (input: RepoInput) => call<Repo>("POST", "/v1/code/repos", input),
     updateRepo: (repo: string, settings: RepoSettings) => call<Repo>("PATCH", rp(repo), settings),
     deleteRepo: (repo: string) => call<null>("DELETE", rp(repo)),
+    /** Moves the repo to another owner the caller manages (an org, docs/orgs.md); its old URL redirects. */
+    transferRepo: (repo: string, owner: string) => call<Repo>("POST", `${rp(repo)}/transfer`, { owner }),
 
     refs: (repo: string) => call<Ref[]>("GET", `${rp(repo)}/refs`),
     tree: (repo: string, rev: string, path = "") => call<Tree>("GET", `${rp(repo)}/tree/${enc(rev)}/${filePath(path)}`),
@@ -1827,6 +1839,9 @@ export function createCodeApi(
     /** Connect a repo to its host again: another of the owner's connections, the one it has (`{}`), or a plain remote's new login. */
     reconnectRepo: (repo: string, input: { connection?: string; username?: string; token?: string } = {}) => call<Repo>("PUT", `${rp(repo)}/remote`, input),
     deleteHostConnection: (owner: string, id: string) => call<void>("DELETE", `/v1/code/owners/${enc(owner)}/hosts/${enc(id)}`),
+    /** A connection's token replaced in place: the host must take it, as the same account. */
+    replaceHostToken: (owner: string, id: string, input: { token: string; username?: string; scheme?: string }) =>
+      call<Omit<HostConnection, "repos">>("PUT", `/v1/code/owners/${enc(owner)}/hosts/${enc(id)}`, input),
     hostRepos: (owner: string, id: string, q: { search?: string; cursor?: string; limit?: number } = {}) =>
       call<{ repos: HostRepo[]; next: string | null }>("GET", `/v1/code/owners/${enc(owner)}/hosts/${enc(id)}/repos${qs(q)}`),
 

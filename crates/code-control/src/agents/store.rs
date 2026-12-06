@@ -441,7 +441,7 @@ pub fn poll_login(db: &code_sql::Db, device_hash: &str, machine_id: &str, token_
 }
 
 pub fn login_response(device_code: String, user_code: String, web_url: &str) -> DeviceLogin {
-    let verification_uri = format!("{}/dashboard/agents/connect?code={user_code}", web_url.trim_end_matches('/'));
+    let verification_uri = format!("{}/app/agents/connect?code={user_code}", web_url.trim_end_matches('/'));
     DeviceLogin { device_code, user_code, verification_uri, interval: LOGIN_INTERVAL_S, expires_in: LOGIN_TTL_S as u32 }
 }
 

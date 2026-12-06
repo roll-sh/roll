@@ -99,7 +99,7 @@
 }
 
 /*
- * The agents surface (popup, /dashboard/agents, the desktop Agents window): roll's design system
+ * The agents surface (popup, /app/agents, the desktop Agents window): roll's design system
  * for it, docs/code/agents-design.md. Linear's "inverted L": the chrome (header, threads sidebar)
  * sits flush on the darkest base, the canvas is an inset rounded panel one step up, cards and the
  * conversation sheet one step up again, popovers above those. Hairlines at low alpha with a faint

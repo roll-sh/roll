@@ -194,7 +194,8 @@ async fn repositories_are_read_with_the_token_and_followed_through_a_rename() {
     assert_eq!((r.id.as_str(), r.path.as_str(), r.default_branch.as_deref()), ("42", "acme/app", Some("main")));
     assert_eq!((r.private, r.archived, r.can_push, r.description), (false, false, Some(true), None));
     assert_eq!(r.clone_url, format!("{base}/acme/app.git"));
-    assert_eq!(c.repository_by_id("42").await.unwrap().path.as_str(), "acme/app");
+    // By the host's id, as reconcile and reconnecting ask (a move to another owner keeps it).
+    assert_eq!(c.repository(&RepoPath("42".into())).await.unwrap().path.as_str(), "acme/app");
     // A renamed repository's old path answers 301 to its new one, followed once.
     assert_eq!(c.repository(&RepoPath("acme/old".into())).await.unwrap().path.as_str(), "acme/app");
 

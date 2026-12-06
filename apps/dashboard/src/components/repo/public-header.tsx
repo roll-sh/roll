@@ -3,34 +3,60 @@ import { LucideProvider } from "lucide-react";
 import type { ReactNode } from "react";
 import { Link } from "@/components/link";
 import { useMarkState } from "../mark-state";
+import { HeaderAccount } from "./header-account";
 
-/** The roll.sh frame for public pages: Horizon logo, an optional crumb, and a quiet footer. */
-export function PublicShell({ crumb, children }: { crumb?: ReactNode; children: ReactNode }) {
+/**
+ * The column every public page (owners, repositories, 404s) is laid out on: the whole screen up to
+ * 1600px, with the marketing header's gutters (16px on a phone), so the logo sits where it does on
+ * the marketing pages.
+ */
+export const PAGE = "mx-auto w-full max-w-[1600px] px-4 sm:px-8 lg:px-12";
+
+/** `/`, quiet, between crumbs. */
+export function Slash() {
+  return (
+    <span aria-hidden className="shrink-0 text-[15px] font-light text-line-2 select-none">
+      /
+    </span>
+  );
+}
+
+/**
+ * The roll.sh frame for public pages, with no dashboard sidebar: Horizon and the page's crumbs
+ * (`owner / repo`) on the left, the page's search (a repo's file finder) and the viewer's way in
+ * on the right (Sign in, or Dashboard and their avatar's menu), then a quiet footer.
+ */
+export function PublicShell({ crumb, search, children }: { crumb?: ReactNode; search?: ReactNode; children: ReactNode }) {
   const { state } = useMarkState();
   return (
     <LucideProvider strokeWidth={1.5}>
-      <header className="sticky top-0 z-30 border-b border-line bg-bg/80 backdrop-blur">
-        <div className="mx-auto flex h-14 max-w-6xl items-center gap-3 px-4">
-          <Link href="/" aria-label="roll home" className="shrink-0">
-            <RollLogo state={state} size={19} />
+      <a href="#main" className="sr-only rounded-md bg-panel px-3 py-1.5 text-[13px] text-fg focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50">
+        Skip to content
+      </a>
+      <header className="sticky top-0 z-40 border-b border-line bg-bg/80 backdrop-blur-xl">
+        <div className={`${PAGE} flex h-16 items-center gap-2.5`}>
+          <Link href="/" aria-label="roll home" className="-ml-1 shrink-0 rounded-md p-1 outline-none focus-visible:ring-2 focus-visible:ring-accent/70">
+            <RollLogo state={state} size={20} />
           </Link>
           {crumb && (
             <>
-              <span className="text-line-2">/</span>
-              <div className="min-w-0 truncate text-[13px] text-muted">{crumb}</div>
+              <Slash />
+              <nav aria-label="Breadcrumb" className="flex min-w-0 items-center gap-2 text-[14px]">
+                {crumb}
+              </nav>
             </>
           )}
-          <Link
-            href="/dashboard/code"
-            className="ml-auto shrink-0 rounded-lg border border-line px-2.5 py-1.5 text-[12px] text-muted transition hover:border-line-2 hover:text-fg"
-          >
-            Dashboard
-          </Link>
+          <div className="ml-auto flex shrink-0 items-center gap-1.5">
+            {search}
+            <HeaderAccount />
+          </div>
         </div>
       </header>
-      <div className="flex-1">{children}</div>
+      <div id="main" tabIndex={-1} className="flex min-w-0 flex-1 flex-col outline-none">
+        {children}
+      </div>
       <footer className="mt-24 border-t border-line">
-        <div className="mx-auto flex h-14 max-w-6xl items-center gap-2 px-4 text-[12px] text-subtle">
+        <div className={`${PAGE} flex h-14 items-center gap-2 text-[12px] text-subtle`}>
           <HorizonMark size={14} interactive={false} />
           <span>keep the code rolling</span>
           <span className="ml-auto font-mono text-[11px]">roll.sh</span>

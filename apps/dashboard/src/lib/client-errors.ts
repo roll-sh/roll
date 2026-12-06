@@ -1,6 +1,6 @@
 /**
  * Errors that reach someone (docs/dashboard-polish.md, "Failing"): when a page breaks, the error
- * page sends one report to the dashboard's own server (`POST /dashboard/client-errors`), which
+ * page sends one report to the dashboard's own server (`POST /app/client-errors`), which
  * writes it as one JSON line on stderr, where the fleet's container logs already go. No rolld
  * route, no store, nothing about who was signed in.
  *
@@ -13,14 +13,14 @@
  * exactly "dashboard_client_error" and `stale` a JSON boolean, or the filters stop counting.
  */
 
-export const REPORT_PATH = "/dashboard/client-errors";
+export const REPORT_PATH = "/app/client-errors";
 
 /** Where in the dashboard it broke: a route (loader, code that didn't arrive), a page's own render, the agents popup. */
 export type ReportKind = "route" | "content" | "agents";
 
 export interface Report {
   kind: ReportKind;
-  /** The page, without its query: `/dashboard/code`. */
+  /** The page, without its query: `/app/code`. */
   path: string;
   name: string;
   message: string;

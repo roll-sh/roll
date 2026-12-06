@@ -732,13 +732,27 @@ async fn a_volume_restores_from_its_tar_and_a_broken_one_changes_nothing() {
 /// variables; and a volume backup dumps the database beside its files first.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_mysql_template_answers_a_linked_service_on_docker() {
+    let start = r#"until MYSQL_PWD="$MYSQL_PASSWORD" mysql -h "$MYSQL_HOST" -P "$MYSQL_PORT" -u "$MYSQL_USER" -N -e "CREATE TABLE IF NOT EXISTS t (v INT); INSERT INTO t VALUES (42); SELECT CONCAT('answer=', SUM(v)) FROM t" "$MYSQL_DATABASE"; do sleep 1; done; echo "scheme=${DATABASE_URL%%://*}"; exec sleep 3600"#;
+    a_template_answers_a_linked_service_on_docker("mysql", apps_build::templates::MYSQL_IMAGE, start, "scheme=mysql").await;
+}
+
+/// MongoDB from its template on real Docker (README, "MongoDB"), as MySQL's above: a worker's
+/// insert and read through `MONGODB_URL`, and mongodump's archive before a backup.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_mongodb_template_answers_a_linked_service_on_docker() {
+    let start = r#"until mongosh --quiet "$MONGODB_URL" --eval 'db.t.insertOne({v: 42}); print("answer=" + db.t.findOne().v)'; do sleep 1; done; echo "scheme=${MONGODB_URL%%://*}"; exec sleep 3600"#;
+    a_template_answers_a_linked_service_on_docker("mongodb", apps_build::templates::MONGODB_IMAGE, start, "scheme=mongodb").await;
+}
+
+/// A template's database, and a worker of the same image (it has the client) that links it and
+/// runs `start`: its output has `answer=42` and `scheme`.
+async fn a_template_answers_a_linked_service_on_docker(template: &str, image: &str, start: &str, scheme: &str) {
     use apps_control::runtime::docker::{docker, docker_within};
     let Some(w) = docker_world().await else { return };
-    let image = apps_build::templates::MYSQL_IMAGE;
     // Pulled first: what's timed is its start, not the download.
     docker_within(&["pull", "-q", image], Some(Duration::from_secs(900))).await.unwrap();
     let t = Instant::now();
-    let (st, db) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "db", "template": "mysql" })), "application/json", None).await;
+    let (st, db) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "db", "template": template })), "application/json", None).await;
     assert_eq!(st, StatusCode::CREATED, "{db}");
     let id = db["id"].as_str().unwrap().to_string();
     let env = format!("/v1/apps/services/{id}/environments/production");
@@ -757,7 +771,6 @@ async fn the_mysql_template_answers_a_linked_service_on_docker() {
     }
     let started = t.elapsed();
     // A worker of the same image (it has the client) that links it: the query over the network.
-    let start = r#"until MYSQL_PWD="$MYSQL_PASSWORD" mysql -h "$MYSQL_HOST" -P "$MYSQL_PORT" -u "$MYSQL_USER" -N -e "CREATE TABLE IF NOT EXISTS t (v INT); INSERT INTO t VALUES (42); SELECT CONCAT('answer=', SUM(v)) FROM t" "$MYSQL_DATABASE"; do sleep 1; done; echo "scheme=${DATABASE_URL%%://*}"; exec sleep 3600"#;
     let (st, client) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "client", "source": {"kind": "image", "image": image}, "run": {"type": "worker", "start": start, "memory_mb": 256, "cpu": 0.5}, "links": [{"kind": "service", "ref": id}] })), "application/json", None).await;
     assert_eq!(st, StatusCode::CREATED, "{client}");
     let cid = client["id"].as_str().unwrap().to_string();
@@ -770,7 +783,7 @@ async fn the_mysql_template_answers_a_linked_service_on_docker() {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert!(out.contains("answer=42") && out.contains("scheme=mysql"), "the query went through the link: {out}");
+    assert!(out.contains("answer=42") && out.contains(scheme), "the query went through the link: {out}");
     let queried = t.elapsed();
     // Never on the host's public side: no port of its own, only its private name.
     let (_, e) = call(&w.api, "GET", &env, None, "application/json", None).await;
@@ -780,7 +793,7 @@ async fn the_mysql_template_answers_a_linked_service_on_docker() {
     assert!(st.is_success(), "{b}");
     let said = logs(env.clone()).await;
     assert!(said.contains("database dumped beside its files"), "{said}");
-    eprintln!("MEASURED the MySQL template: live {} ms after it was made (first start, data directory initialized), a linked worker's query answered at {} ms", started.as_millis(), queried.as_millis());
+    eprintln!("MEASURED the {template} template: live {} ms after it was made (first start, data directory initialized), a linked worker's query answered at {} ms", started.as_millis(), queried.as_millis());
     for s in [&cid, &id] {
         assert_eq!(delete_for_good(&w.api, s).await.0, StatusCode::NO_CONTENT);
     }

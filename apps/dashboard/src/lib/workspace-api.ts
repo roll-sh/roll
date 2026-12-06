@@ -29,7 +29,7 @@ export type WorkspaceIcon = { color?: IdentityColor } & (
 
 export interface WorkspaceProject {
   id: string;
-  /** Its namespace: the person who made it (`usr_…`), or empty for the operator's. */
+  /** Its namespace: the person who made it (`usr_…`), an org (`org_…`), or empty for the operator's. */
   owner?: string;
   name: string;
   description: string;
@@ -160,7 +160,8 @@ const resource = (id: string, kind: ResourceKind, ref: string) =>
 
 export const workspaceApi = {
   projects: () => call<WorkspaceProject[]>("GET", "/v1/workspace/projects"),
-  create: (name: string, look: { description?: string; icon?: WorkspaceIcon | null } = {}) =>
+  /** `org` (a name or `org_…`) makes it the org's (docs/orgs.md): an admin of the org's. */
+  create: (name: string, look: { description?: string; icon?: WorkspaceIcon | null; org?: string } = {}) =>
     call<WorkspaceProject>("POST", "/v1/workspace/projects", { name, ...look }),
   /** Changes the fields given; `icon: null` goes back to the default. */
   update: (id: string, patch: { name?: string; description?: string; icon?: WorkspaceIcon | null }) =>

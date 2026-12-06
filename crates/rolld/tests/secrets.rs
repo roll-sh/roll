@@ -464,6 +464,18 @@ async fn links_resolve_to_working_credentials_and_follow_rotations_in_every_prod
     // The trigger was live all along: the operator's own DDL (their SQL, their triggers) runs it.
     r.post(&format!("/v1/endpoints/{endpoint}/query"), json!({ "sql": "CREATE TABLE by_operator (id int)" })).await;
     assert_eq!(pg_rows(&url, &is_super).await.unwrap(), [["t"]], "the planted trigger never fired, so nothing above was tested");
+
+    // A dynamic role on a branch deleted since ended with it: its lease ends (the sweeper never
+    // retries it for good, so its environment can purge), and says why.
+    let feature = r.post(&format!("/v1/projects/{pid}/branches"), json!({ "name": "feature" })).await;
+    let link = json!({ "kind": "postgres", "ref": pid, "field": "role_url", "mode": "dynamic", "options": { "branch": "feature" } });
+    r.post(&format!("/v1/secrets/projects/{}/environments/production/changes", p.id), json!({ "ops": [{ "op": "set", "key": "FEATURE_URL", "link": link }] })).await;
+    let resolved = r.post(&format!("/v1/secrets/projects/{}/environments/production/resolve", p.id), json!({ "consumer": "app:web" })).await;
+    let lease = resolved["leases"][0].as_str().unwrap_or_else(|| panic!("{resolved}")).to_string();
+    r.call(reqwest::Method::DELETE, &format!("/v1/projects/{pid}/branches/{}", feature["branch"]["id"].as_str().unwrap()), None).await;
+    r.call(reqwest::Method::DELETE, &format!("/v1/secrets/projects/{}/leases/{lease}", p.id), None).await;
+    let audit = r.get(&format!("/v1/secrets/projects/{}/audit?action=lease.revoke", p.id)).await;
+    assert!(audit.to_string().contains(&format!("{lease} ended with postgres {pid}: what it was issued on is gone")), "{audit}");
 }
 
 /// The rows `sql` returns over `url`, as text.
@@ -1119,6 +1131,46 @@ async fn a_search_cluster_links_only_while_its_owner_is_in_its_home_project() {
     assert!(!status.is_success() && !body.contains(&url), "an apps link: {status} {body}");
 }
 
+/// Linking a canvas resource asks the writer's grant about the resource itself, as roll-access
+/// decides it for the product: an admin of development alone can't take production's database
+/// into development. A token that also reveals it may, and its link reads only while that token
+/// does: revoked, the link resolves to nothing (never as the operator) and health says why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn linking_a_resource_asks_the_writer_about_it_and_their_link_lapses_with_them() {
+    let r = Rolld::start("redis,search", false).await;
+    let p = Project::new(&r).await;
+    let db = r.post("/v1/redis/databases", json!({ "name": "cache-prod" })).await;
+    let id = db["id"].as_str().unwrap().to_string();
+    let url = db["redis_url"].as_str().unwrap().to_string();
+    r.call(reqwest::Method::PUT, &format!("/v1/workspace/projects/{}/resources/redis/{id}", p.id), Some(json!({ "x": 0, "y": 0 }))).await;
+    let dev_admin = json!({ "product": "secrets", "resources": [{ "project": p.id }], "environments": ["development"], "actions": { "read": "allow", "write": "allow", "reveal": "allow", "admin": "allow" } });
+    let link = |key: &str| json!({ "ops": [{ "op": "set", "key": key, "link": { "kind": "redis", "ref": id, "field": "url", "mode": "live" } }] });
+    let changes = format!("{}/v1/secrets/projects/{}/environments/development/changes", r.api, p.id);
+    let token = |rules: Value| {
+        let r = &r;
+        async move { r.post("/v1/access/tokens", json!({ "name": "linker", "rules": rules })).await }
+    };
+
+    let only_secrets = token(json!([dev_admin])).await["token"].as_str().unwrap().to_string();
+    let a = r.http.post(&changes).bearer_auth(&only_secrets).json(&link("REDIS_URL")).send().await.unwrap();
+    let (status, body) = (a.status().as_u16(), a.text().await.unwrap());
+    assert!(status == 403 && body.contains("reveal on it in redis") && !body.contains(&url), "{status} {body}");
+
+    let made = token(json!([dev_admin, { "product": "redis", "resources": "*", "actions": { "read": "allow", "reveal": "allow" } }])).await;
+    let (with_redis, grant) = (made["token"].as_str().unwrap().to_string(), made["grant"]["id"].as_str().unwrap().to_string());
+    let a = r.http.post(&changes).bearer_auth(&with_redis).json(&link("REDIS_URL")).send().await.unwrap();
+    assert!(a.status().is_success(), "{}", a.text().await.unwrap());
+    let values = format!("/v1/secrets/projects/{}/environments/development/values?path=/", p.id);
+    assert_eq!(r.get(&values).await["values"]["REDIS_URL"].as_str(), Some(url.as_str()));
+
+    r.call(reqwest::Method::DELETE, &format!("/v1/access/tokens/{grant}"), None).await;
+    let v = r.get(&values).await;
+    let problem = v["problems"].as_array().into_iter().flatten().find(|p| p["key"] == "REDIS_URL").map(|p| p["problem"].to_string()).unwrap_or_default();
+    assert!(v["values"]["REDIS_URL"].as_str() == Some("") && problem.contains("may no longer reach") && !v.to_string().contains(&url), "{v}");
+    let health = r.get(&format!("/v1/secrets/projects/{}/health", p.id)).await;
+    assert!(health.as_array().unwrap().iter().any(|f| f["issue"] == "link_lapsed" && f["key"] == "REDIS_URL" && f["environment"] == "development"), "{health}");
+}
+
 /// A link by name (as the provider once took them) is kept by id at the next start (the control),
 /// but only for a cluster the project trusts that existed when the link was written: once the name is freed, a project developer's own cluster that takes it (on the
 /// canvas, not at home there) isn't trusted, and a cluster at home there that was made, or
@@ -1473,6 +1525,41 @@ async fn each_service_reads_its_own_folder_and_its_variables_move_there_as_the_c
     assert!(folders().await.contains(&format!("/services/{web}")));
     let audit = r.get(&format!("/v1/apps/projects/{project}/activity?service={web}&action=purged")).await;
     assert!(audit.to_string().contains("may not delete"), "the audit log names it: {audit}");
+}
+
+/// A token whose roll secrets reveal stops at a service's own folder sets a reference to another
+/// folder of the service's environment: refused, since it's read as its setter may, never as the
+/// service's runtime (roll secrets' 70th review, §2). One to its own folder is bound to it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_variables_reference_reads_only_what_its_setter_may_reveal() {
+    // With search: the harness reads every rolld's search address.
+    let rolld = Rolld::start("apps,search", false).await;
+    let r = &rolld;
+    let project = Project::new(r).await.id;
+    let svc = r.post("/v1/apps/services", json!({ "project": project, "name": "api", "source": { "kind": "upload" } })).await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    let env = format!("/v1/apps/services/{id}/environments/production");
+    r.call(reqwest::Method::PUT, &env, Some(json!({}))).await;
+    let secrets = format!("/v1/secrets/projects/{project}/environments/production/secrets");
+    r.call(reqwest::Method::PUT, &format!("{secrets}/ROOT_TOKEN?path=/admin"), Some(json!({ "value": "fake-root-token" }))).await;
+    r.call(reqwest::Method::PUT, &format!("{secrets}/API_KEY?path=/services/{id}"), Some(json!({ "value": "fake-api-key" }))).await;
+    let rules = json!([
+        { "product": "secrets", "resources": [{ "project": project }], "environments": ["production"], "paths": [format!("/services/{id}")], "actions": { "read": "allow", "reveal": "allow" } },
+        { "product": "apps", "resources": "*", "actions": { "read": "allow", "write": "allow", "deploy": "allow" } },
+    ]);
+    let token = r.post("/v1/access/tokens", json!({ "name": "api-deployer", "rules": rules })).await["token"].as_str().unwrap().to_string();
+    let set = |value: String| {
+        let rb = r.http.patch(format!("{}{env}/variables", r.api)).bearer_auth(&token).json(&json!({ "set": { "X": value } }));
+        async move {
+            let a = rb.send().await.unwrap();
+            (a.status().as_u16(), a.text().await.unwrap())
+        }
+    };
+    let (s, e) = set("roll://production/admin/ROOT_TOKEN".into()).await;
+    assert_eq!(s, 403, "{e}");
+    assert!(!e.contains("fake-root-token"), "never a value: {e}");
+    let (s, e) = set(format!("roll://production/services/{id}/API_KEY")).await;
+    assert_eq!(s, 200, "{e}");
 }
 
 /// A service's links become roll secrets' own links in its folder (docs/apps/links-in-secrets.md):

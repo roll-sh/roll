@@ -77,6 +77,7 @@ POST /v1/code/hosts/hooks/{repo}                                                
 GET /v1/code/owners/{owner}/hosts                                               a person's: an owner's host connections (their tokens)
 POST /v1/code/owners/{owner}/hosts                                              a credential: a host token, a person's to give
 DELETE /v1/code/owners/{owner}/hosts/{id}                                       a person's: an owner's host connections (their tokens)
+PUT /v1/code/owners/{owner}/hosts/{id}                                          a credential: a host token, a person's to give
 GET /v1/code/owners/{owner}/hosts/{id}/repos                                    a person's: the picker for connecting a repo with their token
 GET /v1/code/health                                                             the operator's health probe
 GET /v1/code/linear/oauth/callback                                              a person's: connecting Linear is OAuth in a browser
@@ -118,6 +119,7 @@ POST /v1/code/repos/{owner}/{repo}/queue/resume                                 
 GET /v1/code/repos/{owner}/{repo}/readme/{rev}                                  read_file reads it
 PATCH /v1/code/repos/{owner}/{repo}/review-settings                             an admin's: what a change needs to land
 PATCH /v1/code/repos/{owner}/{repo}/reviewer                                    an admin's: the repo's reviewer settings
+POST /v1/code/repos/{owner}/{repo}/transfer                                     an admin's: the repo moves to another owner (an org) they manage too
 GET /v1/code/repos/{owner}/{repo}/webhooks                                      an admin's: a webhook's URL and signing secret
 PUT /v1/code/repos/{owner}/{repo}/remote                                        a credential: connecting a repo to its host again is a person's, with their connection or token
 POST /v1/code/repos/{owner}/{repo}/webhooks                                     an admin's: a webhook's URL and signing secret

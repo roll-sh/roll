@@ -362,14 +362,14 @@ impl World {
 
     /// Install roll's app by OAuth, as the owner's browser would.
     async fn install(&self) {
-        let (s, v) = self.req("POST", "/v1/code/agents/acme/linear/oauth", Some(json!({ "return_to": "/dashboard/agents#agents/settings/owner" }))).await;
+        let (s, v) = self.req("POST", "/v1/code/agents/acme/linear/oauth", Some(json!({ "return_to": "/app/agents#agents/settings/owner" }))).await;
         assert_eq!(s, StatusCode::OK, "{v}");
         let url = url::Url::parse(v["url"].as_str().unwrap()).unwrap();
         let q: std::collections::HashMap<String, String> = url.query_pairs().into_owned().collect();
         self.mock.s.lock().challenge = Some(q["code_challenge"].clone());
         let (s, _, loc) = self.callback(&format!("code=good-code&state={}", q["state"])).await;
         assert_eq!(s, StatusCode::SEE_OTHER);
-        assert_eq!(loc, "https://roll.sh/dashboard/agents#agents/settings/owner?linear=connected");
+        assert_eq!(loc, "https://roll.sh/app/agents#agents/settings/owner?linear=connected");
     }
 
     async fn callback(&self, query: &str) -> (StatusCode, Value, String) {
@@ -602,7 +602,7 @@ async fn roll_installs_as_a_linear_agent_and_refreshes_its_token() {
     w.mock.s.lock().challenge = Some("someone-else".into());
     let (s, _, loc) = w.callback(&format!("code=good-code&state={}", q["state"])).await;
     assert_eq!(s, StatusCode::SEE_OTHER);
-    assert!(loc.starts_with("https://roll.sh/dashboard?linear=error&reason="), "{loc}");
+    assert!(loc.starts_with("https://roll.sh/app?linear=error&reason="), "{loc}");
     let (_, _, loc) = w.callback(&format!("code=good-code&state={}", q["state"])).await;
     assert!(loc.contains("expired"), "a state works once: {loc}");
 
@@ -939,7 +939,7 @@ async fn the_session_bridge_shows_the_thread_in_linear_and_answers_from_linear()
     assert_eq!(ids.len(), acts.len(), "every activity once");
     let link = &w.mock.ops("RollSessionUrl")[0]["input"]["addedExternalUrls"][0];
     assert_eq!(link["label"], "roll thread");
-    assert!(link["url"].as_str().unwrap().ends_with(&format!("/dashboard/agents?owner=acme&focus={thread}")), "{link}");
+    assert!(link["url"].as_str().unwrap().ends_with(&format!("/app/agents?owner=acme&focus={thread}")), "{link}");
     let (holder, consumed): (Option<String>, i64) = w.a.code.db.sql().query_row("SELECT bridge_run, consumed_seq FROM linear_sessions WHERE session_id = 'ses-1'", (), |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
     assert_eq!((holder, consumed), (None, 1), "the session is let go, its reply passed on");
 

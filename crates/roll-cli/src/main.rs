@@ -21,6 +21,8 @@ use serde_json::{Value, json};
 mod nosql;
 mod queues;
 mod members;
+mod orgs;
+mod billing;
 mod preview;
 mod search;
 mod search_chat;
@@ -158,17 +160,25 @@ enum Cmd {
     /// Invites to projects waiting for you (accepting one takes signing in, in the dashboard).
     #[command(subcommand, alias = "invite")]
     Invites(members::Invites),
+    /// Orgs: their members and roles, invites, base permissions, and moving projects and repos
+    /// into one (docs/orgs.md).
+    #[command(subcommand, alias = "orgs")]
+    Org(orgs::Org),
+    /// Billing (docs/billing.md): an org's plan (`--org`; else your own), this month's usage
+    /// against its included usage, statements, the spend cap, and the plans.
+    Billing(billing::Billing),
     /// roll's own accounts: invite people to sign in (the operator's, or an admin's).
     #[command(subcommand, alias = "account")]
     Accounts(accounts::Accounts),
-    /// Time-boxed elevation: ask for more on a project for a while, see and end your elevations
-    /// (docs/members-v1-1.md). Your sessions and `roll login` use one; your other tokens don't.
+    /// Access: who can do something (`who-can`), what a change would do (`simulate`), the audit
+    /// log (`audit`) and where it streams (`sinks`), roll's rules for every token (`policy`), and
+    /// time-boxed elevation (`request`, `elevations`, `end`; docs/members-v1-1.md).
     #[command(subcommand)]
     Access(members::Access),
     /// Scoped tokens: what an agent, a CI job or a script may do (`create`, `list`, `revoke`, …).
     #[command(subcommand, alias = "tokens")]
     Token(access::Token),
-    /// roll's MCP server: client config, approvals waiting for you, the audit log.
+    /// roll's MCP server: client config, approvals waiting for you, the gateway's upstreams.
     #[command(subcommand)]
     Mcp(access::Mcp),
     /// Sign this CLI in to roll through your browser: you choose what it may do, and commands
@@ -883,6 +893,8 @@ async fn main() -> anyhow::Result<()> {
         Cmd::Preview(cmd) => return preview::run(&api, cli.json, cmd).await,
         Cmd::Projects(cmd) => return members::projects(&api, cli.json, cmd).await,
         Cmd::Invites(cmd) => return members::invites(&api, cli.json, cmd).await,
+        Cmd::Org(cmd) => return orgs::org(&api, cli.json, cmd).await,
+        Cmd::Billing(b) => return billing::billing(&api, cli.json, b).await,
         Cmd::Accounts(cmd) => return accounts::run(&api, cli.json, cmd).await,
         Cmd::Access(cmd) => return members::access(&api, cli.json, cmd).await,
         Cmd::Token(cmd) => return access::token(&api, cli.json, cmd, &credential).await,

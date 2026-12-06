@@ -54,12 +54,12 @@ export function AddList({
   const kinds = CREATABLE.filter((k) => ws.kinds.has(k) && match(KIND_LABEL[k] + KIND_BLURB[k]));
   const deploy = kinds.filter((k) => k === "service");
   const data = kinds.filter((k) => k !== "service");
-  // Templates deploy through the deploy page; a database one (MySQL) is offered with the databases,
+  // Templates deploy through the deploy page; a database one (MySQL, MongoDB) is offered with the databases,
   // the apps as a line under Service. Both whatever the canvas holds: they were on the empty one only.
   const fromTemplates = ws.kinds.has("service") ? TEMPLATES.filter((t) => match(`${t.name} ${t.blurb} template${t.database ? " database" : ""}`)) : [];
   const templates = fromTemplates.filter((t) => !t.database);
   const dbTemplates = fromTemplates.filter((t) => t.database);
-  const templateHref = (id: string) => `/dashboard/deploy?template=${encodeURIComponent(id)}&project=${encodeURIComponent(project.id)}`;
+  const templateHref = (id: string) => `/app/deploy?template=${encodeURIComponent(id)}&project=${encodeURIComponent(project.id)}`;
   const repo = ws.kinds.has("repo") && match(`${KIND_LABEL.repo} ${KIND_BLURB.repo} git github code source connect import`);
   const secrets = match("secrets environment variables env config keys");
   const mcp = !!onMcp && match(`${KIND_LABEL.mcp_upstream} agents tools gateway`);
@@ -134,7 +134,7 @@ export function AddList({
                 <Option icon={<Tile><ClipboardPaste className="size-3.5" /></Tile>} title="Paste a .env" sub="Many at once, or a Doppler export" onClick={() => onSecret("paste")} />
               </div>
             ) : (
-              <Option icon={<Tile><KeyRound className="size-3.5" /></Tile>} title="Secrets and variables" sub="Per environment: development, staging, production" href={`/dashboard/projects/${project.id}/secrets`} />
+              <Option icon={<Tile><KeyRound className="size-3.5" /></Tile>} title="Secrets and variables" sub="Per environment: development, staging, production" href={`/app/projects/${project.id}/secrets`} />
             )}
           </>
         )}

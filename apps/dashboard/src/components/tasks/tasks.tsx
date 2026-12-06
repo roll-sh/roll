@@ -1,18 +1,27 @@
 import { DotField, HorizonMark } from "@roll/brand";
-import { useCallback, useEffect, useState } from "react";
+import { Suspense, useCallback, useEffect, useState } from "react";
 import { tasks, TASKS_API, TasksApiError, type TasksHealth } from "@/lib/tasks-api";
 import { AppShell } from "../app-shell";
-import { DlqTab } from "./dlq";
-import { EventDrawer, EventsTab } from "./events";
-import { FunctionsTab, RunDrawer } from "./functions";
-import { MessageDrawer, MessagesTab } from "./messages";
+import { SkeletonPanel } from "../loading";
+import { onDemand, useWarm } from "../on-demand";
 import { OverviewTab } from "./overview";
-import { QueuesTab } from "./queues";
-import { SchedulesTab } from "./schedules";
-import { SettingsTab } from "./settings";
-import { TopicsTab } from "./topics";
 import { ActionsProvider, DetailProvider, useActions, type Detail } from "./ui";
 import { Connecting, Offline as SharedOffline } from "../ui";
+
+// Every tab but Overview, and the drawers a row opens, load when first shown or once the page is
+// idle.
+const MessagesTab = onDemand(() => import("./messages").then((m) => m.MessagesTab));
+const MessageDrawer = onDemand(() => import("./messages").then((m) => m.MessageDrawer));
+const QueuesTab = onDemand(() => import("./queues").then((m) => m.QueuesTab));
+const TopicsTab = onDemand(() => import("./topics").then((m) => m.TopicsTab));
+const SchedulesTab = onDemand(() => import("./schedules").then((m) => m.SchedulesTab));
+const DlqTab = onDemand(() => import("./dlq").then((m) => m.DlqTab));
+const FunctionsTab = onDemand(() => import("./functions").then((m) => m.FunctionsTab));
+const RunDrawer = onDemand(() => import("./functions").then((m) => m.RunDrawer));
+const EventsTab = onDemand(() => import("./events").then((m) => m.EventsTab));
+const EventDrawer = onDemand(() => import("./events").then((m) => m.EventDrawer));
+const SettingsTab = onDemand(() => import("./settings").then((m) => m.SettingsTab));
+const TAB_CODE = [MessagesTab, MessageDrawer, QueuesTab, TopicsTab, SchedulesTab, DlqTab, FunctionsTab, RunDrawer, EventsTab, EventDrawer, SettingsTab];
 
 const TABS = [
   { id: "overview", label: "Overview" },
@@ -46,6 +55,7 @@ function TasksConsole() {
   const [conn, setConn] = useState<Conn>("connecting");
   const [health, setHealth] = useState<TasksHealth | null>(null);
   const [detail, setDetail] = useState<Detail | null>(null);
+  useWarm(TAB_CODE, conn === "online");
 
   // The tab lives in the URL hash so reloads and links keep it.
   useEffect(() => {
@@ -143,21 +153,25 @@ function TasksConsole() {
           <Connecting shape="list" />
         ) : (
           <div className="mt-6" key={tab}>
-            {tab === "overview" && <OverviewTab go={setTab} />}
-            {tab === "messages" && <MessagesTab />}
-            {tab === "queues" && <QueuesTab />}
-            {tab === "topics" && <TopicsTab />}
-            {tab === "schedules" && <SchedulesTab />}
-            {tab === "dlq" && <DlqTab />}
-            {tab === "functions" && <FunctionsTab />}
-            {tab === "events" && <EventsTab />}
-            {tab === "settings" && <SettingsTab />}
+            <Suspense fallback={<SkeletonPanel rows={6} />}>
+              {tab === "overview" && <OverviewTab go={setTab} />}
+              {tab === "messages" && <MessagesTab />}
+              {tab === "queues" && <QueuesTab />}
+              {tab === "topics" && <TopicsTab />}
+              {tab === "schedules" && <SchedulesTab />}
+              {tab === "dlq" && <DlqTab />}
+              {tab === "functions" && <FunctionsTab />}
+              {tab === "events" && <EventsTab />}
+              {tab === "settings" && <SettingsTab />}
+            </Suspense>
           </div>
         )}
 
-        {detail?.kind === "message" && <MessageDrawer key={detail.id} id={detail.id} onClose={close} />}
-        {detail?.kind === "run" && <RunDrawer key={detail.id} id={detail.id} onClose={close} />}
-        {detail?.kind === "event" && <EventDrawer key={detail.id} id={detail.id} onClose={close} />}
+        <Suspense fallback={null}>
+          {detail?.kind === "message" && <MessageDrawer key={detail.id} id={detail.id} onClose={close} />}
+          {detail?.kind === "run" && <RunDrawer key={detail.id} id={detail.id} onClose={close} />}
+          {detail?.kind === "event" && <EventDrawer key={detail.id} id={detail.id} onClose={close} />}
+        </Suspense>
       </AppShell>
     </DetailProvider>
   );

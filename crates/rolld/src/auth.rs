@@ -97,6 +97,17 @@ pub const RULES: &[Rule] = &[
     Rule { route: "/v1/accounts", access: Access::Product("accounts: sign-in, then the session decides") },
     // Workspace projects: the operator and every signed-in user, each seeing their own.
     Rule { route: "/v1/workspace", access: Access::User("workspace projects: a user's own") },
+    // Orgs (docs/orgs.md): the operator and every signed-in person, each seeing their own; a
+    // person's org role decides each route (roll-access's rows). Their invites are their session's.
+    Rule { route: "/v1/orgs", access: Access::User("orgs: a person's own, each route as their org role allows") },
+    Rule { route: "/v1/org-invites", access: Access::User("org invites: a signed-in person's own, answered with their session") },
+    // Billing (docs/billing.md): an org's is under `/v1/orgs/{org}/billing`, decided by the
+    // person's org role; a person's own account is theirs; every account is the operator's
+    // (`/v1/billing/accounts`, no rule). Plans and list prices are public, and Stripe's webhook
+    // carries its own signature.
+    Rule { route: "/v1/billing/me", access: Access::User("billing: a signed-in person's own account (their personal org)") },
+    Rule { route: "/v1/billing/plans", access: Access::Public("billing: roll's plans and list prices") },
+    Rule { route: "/v1/billing/stripe/webhook", access: Access::Public("Stripe's webhook: its signature (ROLL_STRIPE_WEBHOOK_SECRET, 5 minutes' tolerance) is the credential") },
     Rule { route: "/v1/previews", access: Access::User("previews: the projects a person is a member of, each route as their role there allows (docs/members.md)") },
     // roll search's control plane: the operator and every signed-in person, each reaching their own
     // clusters and their projects' as their role there allows (docs/members.md); anything else
@@ -408,7 +419,8 @@ mod tests {
             .iter()
             .filter(|r| matches!(r.access, Access::User(_) | Access::UserOrCredential(_)))
             .filter_map(|r| r.route.strip_prefix("/v1/").filter(|p| !p.contains('/')))
-            .filter(|p| *p != "access")
+            // Orgs and their invites are the workspace product's routes (docs/orgs.md).
+            .filter(|p| !matches!(*p, "access" | "orgs" | "org-invites"))
             .collect();
         // The gateway's routes for people sit under `/v1/mcp/upstreams` (`/v1/mcp` itself is the
         // MCP server's): the upstreams that take a person's own sign-in.

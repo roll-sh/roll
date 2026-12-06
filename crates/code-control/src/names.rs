@@ -3,8 +3,9 @@
 /// Names roll.sh keeps for itself: owners share the top level of `roll.sh/<owner>` with the
 /// app's own routes. Mirrors `apps/dashboard/src/lib/reserved-names.ts`; change both together.
 pub const RESERVED: &[&str] = &[
-    // Routes and files in apps/dashboard/src/routes and public/, and the app's own paths.
-    "dashboard", "icon.svg", "favicon.ico", "_next", "_serverfn", "install.sh", "install.ps1",
+    // Routes and files in apps/dashboard/src/routes and public/, and the app's own paths (`dashboard`,
+    // where the app lived before `/app`, stays taken).
+    "app", "dashboard", "icon.svg", "favicon.ico", "_next", "_serverfn", "install.sh", "install.ps1",
     // Web conventions.
     "api", "robots.txt", "sitemap.xml", "manifest.json", "manifest.webmanifest", ".well-known", "opengraph-image",
     "twitter-image", "apple-icon", "static", "assets", "public",
@@ -22,7 +23,7 @@ pub const RESERVED: &[&str] = &[
     "databases", "postgres", "redis", "queues", "tasks", "streams", "kafka", "functions", "deployments", "edge", "logs",
     "observability", "previews", "agents", "share", "shares", "request", "requests",
     // roll itself.
-    "roll", "rollsh", "roll-sh", "www", "mail", "app", "apps", "cdn", "v1", "health", "root", "system",
+    "roll", "rollsh", "roll-sh", "www", "mail", "apps", "cdn", "v1", "health", "root", "system",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,7 +104,9 @@ mod tests {
         for bad in ["", "-a", "a-", "a--b", "a_b", "a.b", &"a".repeat(40)] {
             assert_eq!(owner(bad).unwrap_err().0, NameError::Invalid, "{bad}");
         }
-        assert_eq!(owner("Dashboard").unwrap_err().0, NameError::Reserved);
+        for taken in ["App", "Dashboard"] {
+            assert_eq!(owner(taken).unwrap_err().0, NameError::Reserved, "{taken}");
+        }
     }
 
     #[test]

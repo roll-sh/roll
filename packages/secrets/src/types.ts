@@ -296,10 +296,13 @@ export type ChangeRequest = {
   yours: boolean;
   /** It waits on the caller: open (or rejected), a gate they may approve still needs approvals, and they haven't approved it. */
   waiting_on_you: boolean;
+  /** The caller's review would count (a standing approver of one of its gates, not the author); absent from a server before it. */
+  may_review?: boolean;
   at: number;
   state: RequestState;
   items: Item[];
   reviews: Review[];
+  /** The people whose approval counts for one of its gates now (within its TTL, among its approvers). */
   approvals: number;
   approvals_needed: number;
   /** What it must pass: the environment's policy (no `path`) and each folder policy covering a key it changes. */
@@ -562,7 +565,7 @@ export type DismissReason = "revoked" | "false_positive" | "used_in_tests" | "wo
 export type Dismissal = { reason: DismissReason; comment?: string; by: string; at: number };
 /** A finding as Health lists it: what `…/health/dismiss` and `…/health/reopen` name. */
 export type FindingRef = { issue: Finding["issue"]; environment: string; path: string; key: string };
-export type Finding = { issue: "leaked" | "decoy_used" | "production_unprotected" | "backup_left" | "off_policy" | "identity_refused" | "backup_failing" | "sink_failing" | "expired" | "rotation_failing" | "revoke_failing" | "missing" | "exposed" | "public" | "weak" | "public_repo_no_leak_rotation" | "unplaced" | "kubernetes_unscoped" | "operator_made" | "sync_stopped" | "sync_holds_sensitive" | "syncs_faked" | "stored_cloud_key" | "identity_by_name" | "expiring" | "certificate_expiring" | "stale" | "unread" | "unreferenced"; level: FindingLevel; environment: string; path: string; key: string; detail: string; owner?: string; decoy?: Decoy; leak?: LeakAlert; dismissed?: Dismissal; /** The key's version when the finding was made: a fix sends it as `if_version`. */ version?: number };
+export type Finding = { issue: "leaked" | "decoy_used" | "production_unprotected" | "backup_left" | "off_policy" | "identity_refused" | "backup_failing" | "sink_failing" | "expired" | "rotation_failing" | "link_lapsed" | "revoke_failing" | "missing" | "exposed" | "public" | "weak" | "public_repo_no_leak_rotation" | "unplaced" | "kubernetes_unscoped" | "operator_made" | "sync_stopped" | "sync_holds_sensitive" | "syncs_faked" | "stored_cloud_key" | "identity_by_name" | "expiring" | "certificate_expiring" | "stale" | "unread" | "unreferenced"; level: FindingLevel; environment: string; path: string; key: string; detail: string; owner?: string; decoy?: Decoy; leak?: LeakAlert; dismissed?: Dismissal; /** The key's version when the finding was made: a fix sends it as `if_version`. */ version?: number };
 /** roll secrets' policy (`GET`/`PUT /v1/secrets/policy`, the operator's or an admin account's): floors every project may only tighten; `null` is no floor. */
 export type Guardrails = { production_approvals: number | null; leaks_rotate: "managed" | null; sync_kinds: string[] | null; no_stored_cloud_keys: boolean; max_token_days: number | null; no_breakglass: boolean; updated_at: number | null; updated_by: string | null };
 /** One project's findings (`GET /v1/secrets/findings`). */

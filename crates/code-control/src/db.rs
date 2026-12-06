@@ -56,6 +56,12 @@ CREATE TABLE IF NOT EXISTS repo_redirects (
     repo_id TEXT NOT NULL,
     PRIMARY KEY (owner_id, name_lower)
 );
+-- An owner's old names (an org renamed, docs/orgs.md): they lead to it until another owner
+-- takes the name.
+CREATE TABLE IF NOT EXISTS owner_redirects (
+    name_lower TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL
+);
 -- The head a change's preview last said it regressed at (`became: regressions`, once a head).
 CREATE TABLE IF NOT EXISTS preview_regressed (
     change_id TEXT PRIMARY KEY,
@@ -534,6 +540,13 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("agent_sandboxes", "running_cost_nanos", "INTEGER"),
     ("agent_sandboxes", "stopped_cost_nanos", "INTEGER"),
     ("agent_sandboxes", "markup_percent", "INTEGER"),
+    // Sandboxes from before sizes had a tier (all of them `shared`).
+    ("agent_sandboxes", "tier", "TEXT"),
+    // Sandboxes from before roll's machines billed a namespace's account (the next look moves
+    // their machines there), made for a project, and kept the plan limit that refused them.
+    ("agent_sandboxes", "account", "TEXT"),
+    ("agent_sandboxes", "project", "TEXT"),
+    ("agent_sandboxes", "plan_limit", "TEXT"),
     ("agent_sandbox_usage", "stopped_ms", "INTEGER NOT NULL DEFAULT 0"),
     ("agent_sandbox_usage", "cost_nanos", "INTEGER"),
     ("agent_sandbox_usage", "price_nanos", "INTEGER NOT NULL DEFAULT 0"),
@@ -559,6 +572,9 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("repos", "remote", "TEXT"),
     // Databases from before a change said which host its merge request is on.
     ("changes", "host", "TEXT"),
+    // Host connections from before roll noticed a refused token and a token could be replaced.
+    ("host_connections", "refused_at", "INTEGER"),
+    ("host_connections", "replaced_at", "INTEGER"),
 ];
 
 impl Db {
@@ -676,11 +692,81 @@ impl Db {
     // ── owners ──
 
     pub fn insert_owner(&self, o: &Owner) -> Result<bool> {
-        let n = self.sql.execute(
-            "INSERT OR IGNORE INTO owners (id, name, kind, display_name, bio, url, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            params![o.id, o.name, o.kind.as_str(), o.display_name, o.bio, o.url, o.created_at],
-        )?;
-        Ok(n == 1)
+        self.write(|c| {
+            let n = c.execute(
+                "INSERT OR IGNORE INTO owners (id, name, kind, display_name, bio, url, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                params![o.id, o.name, o.kind.as_str(), o.display_name, o.bio, o.url, o.created_at],
+            )?;
+            if n == 1 {
+                // The name is this owner's now, not a renamed one's old name.
+                c.execute("DELETE FROM owner_redirects WHERE name_lower = ?", [o.name.as_str()])?;
+            }
+            Ok(n == 1)
+        })
+    }
+
+    /// The owner an old name `name` leads to (an owner renamed away from it).
+    pub fn owner_moved(&self, name: &str) -> Result<Option<Owner>> {
+        Ok(self
+            .sql
+            .query_row(&format!("SELECT {OWNER_COLS} FROM owner_redirects d JOIN owners o ON o.id = d.owner_id WHERE d.name_lower = ?"), [name.to_ascii_lowercase()], owner_row)
+            .optional()?)
+    }
+
+    /// Rename owner `id` to `name`, its old name leading to it: `false` when the name is taken.
+    pub fn rename_owner(&self, id: &str, name: &str) -> Result<bool> {
+        self.write(|c| {
+            if c.query_row("SELECT 1 FROM owners WHERE name = ? AND id <> ?", [name, id], |_| Ok(())).optional()?.is_some() {
+                return Ok(false);
+            }
+            let Some(old) = c.query_row("SELECT name FROM owners WHERE id = ?", [id], |r| r.get::<_, String>(0)).optional()? else { return Ok(false) };
+            if old == name {
+                return Ok(true);
+            }
+            c.execute("UPDATE owners SET name = ? WHERE id = ?", [name, id])?;
+            c.execute("DELETE FROM owner_redirects WHERE name_lower = ?", [name])?;
+            c.execute("INSERT INTO owner_redirects (name_lower, owner_id) VALUES (?, ?) ON CONFLICT (name_lower) DO UPDATE SET owner_id = excluded.owner_id", [old.as_str(), id])?;
+            Ok(true)
+        })
+    }
+
+    /// How many repos owner `id` holds.
+    pub fn count_owner_repos(&self, id: &str) -> Result<u64> {
+        Ok(self.sql.query_row("SELECT COUNT(*) FROM repos WHERE owner_id = ?", [id], |r| r.get::<_, i64>(0))? as u64)
+    }
+
+    /// Delete owner `id`, its tokens and redirects: `false` while it holds a repo.
+    pub fn delete_owner(&self, id: &str) -> Result<bool> {
+        self.write(|c| {
+            if c.query_row("SELECT 1 FROM repos WHERE owner_id = ? LIMIT 1", [id], |_| Ok(())).optional()?.is_some() {
+                return Ok(false);
+            }
+            for t in ["owner_tokens", "owner_redirects", "repo_redirects"] {
+                c.execute(&format!("DELETE FROM {t} WHERE owner_id = ?"), [id])?;
+            }
+            c.execute("DELETE FROM owners WHERE id = ?", [id])?;
+            Ok(true)
+        })
+    }
+
+    /// Move repo `r` to owner `to`, keeping its name; the old `owner/name` leads to it.
+    pub fn transfer_repo(&self, r: &RepoRow, to: &str) -> Result<NameClaim> {
+        let name_lower = r.name.to_ascii_lowercase();
+        self.write(|c| {
+            if c.query_row("SELECT 1 FROM repos WHERE owner_id = ? AND name_lower = ? AND id <> ?", params![to, name_lower, r.id], |_| Ok(())).optional()?.is_some() {
+                return Ok(NameClaim::Taken);
+            }
+            if let Some(held) = held_by_old_name(c, to, &name_lower, &r.id)? {
+                return Ok(NameClaim::Held(held));
+            }
+            c.execute("UPDATE repos SET owner_id = ?, updated_at = ? WHERE id = ?", params![to, now(), r.id])?;
+            c.execute("DELETE FROM repo_redirects WHERE owner_id = ? AND name_lower = ?", params![to, name_lower])?;
+            c.execute(
+                "INSERT INTO repo_redirects (owner_id, name_lower, repo_id) VALUES (?, ?, ?) ON CONFLICT (owner_id, name_lower) DO UPDATE SET repo_id = excluded.repo_id",
+                params![r.owner_id, name_lower, r.id],
+            )?;
+            Ok(NameClaim::Claimed)
+        })
     }
 
     pub fn owner(&self, name: &str) -> Result<Option<Owner>> {

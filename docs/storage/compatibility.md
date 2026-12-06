@@ -432,7 +432,7 @@ doesn't inherit the old one's access; a renamed user reads with its new ARN.
 
 ### Dashboard sign-in
 
-IAM users with a login profile sign in to the roll dashboard (`/dashboard/storage/-/signin`) with
+IAM users with a login profile sign in to the roll dashboard (`/app/storage/-/signin`) with
 the account's id or alias, their user name and password, and a code of their MFA device if they
 have one, as at the AWS console's IAM-user sign-in. A password that must be reset (or has
 expired) is changed there. The storage UI then acts as the user: every operation is authorized

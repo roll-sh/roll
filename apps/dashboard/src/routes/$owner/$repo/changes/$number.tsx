@@ -15,23 +15,40 @@ import { checkRows, type CheckRow } from "@/lib/ci";
 import { repoHead } from "@/lib/code-meta";
 import { or404 } from "@/lib/public-pages";
 import { ago } from "@/lib/time";
+import { useViewer } from "@/lib/viewer";
+import { lazy, Suspense } from "react";
 
 /**
- * One change, read-only: description, the diff with its review threads, reviews, checks and
- * preview. Reviewing and landing happen through the API or the dashboard.
+ * One change: description, the diff with its review threads, reviews, checks and preview, read by
+ * anyone. Someone signed in gets the same page to work in (review, land, queue), once the browser
+ * knows them; the read-only page stays on screen until it's ready.
  */
 export const Route = createFileRoute("/$owner/$repo/changes/$number")({
   loader: async ({ context: { repo }, params: { number } }) => {
-    const { loadChange } = await import("@/lib/repo-server");
-    return or404(await loadChange({ data: { repo: repo.full_name, number } }));
+    const data = await import("@/lib/repo-data");
+    return or404(await data.change(repo, number));
   },
   head: ({ match, loaderData, params: { number } }) => {
     const c = loaderData?.c;
-    return repoHead(match.context.repo, c ? `${c.title} · #${c.number}` : `Change ${number}`);
+    return repoHead(match, c ? `${c.title} · #${c.number}` : `Change ${number}`);
   },
-  component: ChangeView,
+  component: ChangePage,
   pendingComponent: () => <TableSkeleton />,
 });
+
+const ChangeManage = lazy(() => import("@/components/repo/change-manage"));
+
+function ChangePage() {
+  const repo = Route.useRouteContext().repo.full_name;
+  const { number } = Route.useParams();
+  const viewer = useViewer();
+  if (viewer.status !== "signed_in") return <ChangeView />;
+  return (
+    <Suspense fallback={<ChangeView />}>
+      <ChangeManage repo={repo} number={number} loading={<ChangeView />} />
+    </Suspense>
+  );
+}
 
 function ChangeView() {
   const repo = Route.useRouteContext().repo.full_name;

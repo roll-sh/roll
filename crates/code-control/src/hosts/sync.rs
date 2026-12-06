@@ -640,11 +640,17 @@ pub(crate) async fn reconcile(code: &Arc<Code>, repo_id: &str) -> Result<Reconci
     let since = chrono::DateTime::from_timestamp((since - MARGIN).max(0), 0).map(|t| t.to_rfc3339()).unwrap_or_default();
 
     let forge = code.repo_forge(&r, &remote)?;
-    // Find it by the host's id: its path may have moved.
+    // Find it by the host's id: its path may have moved. Whether the host took the connection's
+    // token is noted on the connection (a refused one is replaced there).
     if remote.kind != HostKind::Git
         && let Some(id) = &remote.id
     {
-        match forge.repository(&code_forge::RepoPath(id.clone())).await {
+        let asked = crate::db::now();
+        let found = forge.repository(&code_forge::RepoPath(id.clone())).await;
+        if let Some(conn) = &remote.connection {
+            super::connections::heard(code, conn, asked, &found);
+        }
+        match found {
             Ok(now) if now.path.as_str() != remote.path || Some(now.private) != remote.private || now.clone_url != remote.clone_url => {
                 code.check_host_url(&now.clone_url)?;
                 update_remote(code, repo_id, |rm| {

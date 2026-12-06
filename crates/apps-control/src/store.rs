@@ -23,6 +23,10 @@ pub type DroppedCache = ((String, String), Vec<String>);
 
 /// How many hours of hourly metrics are kept past the week of minutes (90 days in all).
 pub const HOURS_KEPT: i64 = 83 * 24;
+/// How long a same-environment `roll://` reference kept before roll apps bound them to who chose
+/// them (one no audit entry names a person for) still resolves as the service's runtime, from the
+/// first start of the version that binds them: re-saved, it's bound; past this, it's refused.
+pub const UNBOUND_REF_WINDOW_MS: i64 = 14 * 86_400_000;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS services (
@@ -1278,7 +1282,7 @@ pub struct ServiceRow {
     pub build: Build,
     pub run: Run,
     pub created_at: i64,
-    /// The template it was made from (`mysql`), kept for its life: it stays private, and a link
+    /// The template it was made from (`mysql`, `mongodb`), kept for its life: it stays private, and a link
     /// to it reads its credentials ([`crate::template::Template`]).
     pub template: Option<String>,
 }
@@ -1855,7 +1859,7 @@ impl Store {
         // Whether other builders' files name its commands when its build doesn't say
         // (`build.read_builder_files`): a service made before they were read keeps its build.
         db.add_column("services", "builder_files", "INTEGER NOT NULL DEFAULT 0")?;
-        // The template a service was made from (`mysql`).
+        // The template a service was made from (`mysql`, `mongodb`).
         db.add_column("services", "template", "TEXT")?;
         db.add_column("runs", "instance", "TEXT")?;
         db.add_column("domains", "warned_at", "INTEGER")?;
@@ -2035,6 +2039,9 @@ impl Store {
         db.add_column("ci_waits", "pusher", "INTEGER")?;
         let store = Store { db, sealer, audit: None };
         store.mark_references()?;
+        // The first start that binds a person's same-environment references opens the window
+        // those kept before then still resolve in ([`Store::unbound_refs_until`]).
+        store.claim_state("unbound-refs-since", &code_sql::now_ms().to_string())?;
         store.quote_log_patterns()?;
         store.fill_drain_streams()?;
         Ok(store)
@@ -4563,9 +4570,54 @@ impl Store {
         Ok(())
     }
 
-    /// Who chose each of an environment's references into another environment, by variable.
+    /// Who chose each of an environment's `roll://` references (roll secrets' maker), by variable.
     pub fn variable_makers(&self, service: &str, env: &str) -> Result<BTreeMap<String, String>> {
         Ok(self.db.query("SELECT name, maker FROM variable_makers WHERE service = ? AND env = ?", [service, env], |r| Ok((r.get(0)?, r.get(1)?)))?.into_iter().collect())
+    }
+
+    /// Keep `maker` for variable `name` while it still holds `reference` and has none (a reference
+    /// kept before roll apps bound its own environment's, bound as who last set it): whether it
+    /// was kept. A write in between (a new value, or a maker of its own) wins.
+    pub fn keep_variable_maker(&self, service: &str, env: &str, name: &str, reference: &str, maker: &str) -> Result<bool> {
+        let n = self.execute(
+            "INSERT INTO variable_makers (service, env, name, maker) SELECT ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM variables WHERE service = ? AND env = ? AND name = ? AND reference = ?) ON CONFLICT (service, env, name) DO NOTHING",
+            params![service, env, name, maker, service, env, name, reference],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Who set variable `name` of `env` last, by the audit log: the actor of the newest
+    /// `audit.variables*` entry that sets or unsets it, when that entry is a `PATCH …/variables`
+    /// (`audit.variables`). None when the log names none (kept 90 days), or the newest is another
+    /// kind of write (a rollback's restore, a move).
+    pub fn variable_setter(&self, service: &str, env: &str, name: &str) -> Result<Option<String>> {
+        let rows: Vec<(String, String)> = self.db.query("SELECT kind, data FROM events WHERE service = ? AND env = ? AND kind LIKE 'audit.variables%' ORDER BY seq DESC LIMIT 1000", [service, env], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        for (kind, data) in rows {
+            let Ok(d) = serde_json::from_str::<serde_json::Value>(&data) else { continue };
+            let names = |k: &str| d[k].as_array().is_some_and(|a| a.iter().any(|n| n.as_str() == Some(name)));
+            if !(names("set") || names("unset")) {
+                continue;
+            }
+            return Ok((kind == "audit.variables").then(|| d["actor"].as_str().map(str::to_string)).flatten());
+        }
+        Ok(None)
+    }
+
+    /// The environment's `roll://` references with no maker: `(name, reference)`.
+    pub fn unbound_references(&self, service: &str, env: &str) -> Result<Vec<(String, String)>> {
+        Ok(self.db.query(
+            "SELECT v.name, v.reference FROM variables v WHERE v.service = ? AND v.env = ? AND v.reference != '' AND NOT EXISTS (SELECT 1 FROM variable_makers m WHERE m.service = v.service AND m.env = v.env AND m.name = v.name) ORDER BY v.name",
+            [service, env],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
+    }
+
+    /// When a same-environment reference with no maker stops resolving (unix ms):
+    /// [`UNBOUND_REF_WINDOW_MS`] after the first start that bound them (`state`'s
+    /// `unbound-refs-since`).
+    pub fn unbound_refs_until(&self) -> Result<i64> {
+        let since = self.get_state("unbound-refs-since")?.and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+        Ok(since + UNBOUND_REF_WINDOW_MS)
     }
 
     // ── links ──

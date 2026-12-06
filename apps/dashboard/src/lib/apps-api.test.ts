@@ -38,7 +38,7 @@ describe("a service on the canvas", () => {
     expect(view("stopped", { attention: ["capped"] })).toMatchObject({ state: "idle" });
     // A first deploy that failed: nothing serves.
     expect(view("none", latest("failed"))).toMatchObject({ state: "failed" });
-    expect(view("running").href).toBe("/dashboard/apps/svc_a");
+    expect(view("running").href).toBe("/app/apps/svc_a");
   });
 });
 

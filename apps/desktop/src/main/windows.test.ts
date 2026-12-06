@@ -9,13 +9,13 @@ describe("windows", () => {
     expect(route("roll://agents")).toEqual({ window: "agents", target: { kind: "canvas" } });
     expect(route("roll://agents/thread/thr_1")).toEqual({ window: "agents", target: { kind: "thread", thread: "thr_1" } });
     expect(route("roll://agents/new")).toEqual({ window: "agents", target: { kind: "new" } });
-    expect(route("roll://agents/connect?code=AB-CD")).toEqual({ window: "main", path: "/dashboard/agents/connect?code=AB-CD" });
+    expect(route("roll://agents/connect?code=AB-CD")).toEqual({ window: "main", path: "/app/agents/connect?code=AB-CD" });
   });
 
   it("opens the Agents window on the target's URL", () => {
-    expect(agentsUrl("https://roll.sh", { kind: "canvas" })).toBe("https://roll.sh/dashboard/agents");
-    expect(agentsUrl("https://roll.sh", { kind: "thread", thread: "thr_1" })).toBe("https://roll.sh/dashboard/agents?focus=t%3Athr_1");
-    expect(agentsUrl("http://ai-server.example:3000", { kind: "new" })).toBe("http://ai-server.example:3000/dashboard/agents?new");
+    expect(agentsUrl("https://roll.sh", { kind: "canvas" })).toBe("https://roll.sh/app/agents");
+    expect(agentsUrl("https://roll.sh", { kind: "thread", thread: "thr_1" })).toBe("https://roll.sh/app/agents?focus=t%3Athr_1");
+    expect(agentsUrl("http://ai-server.example:3000", { kind: "new" })).toBe("http://ai-server.example:3000/app/agents?new");
   });
 
   it("hands an open window's page the target as the deep link it already understands", () => {

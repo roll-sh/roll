@@ -919,10 +919,12 @@ pub(crate) fn apply_approved(c: &Conn<'_>, dek: &Dek, mac: &crate::Keyring, env:
                     folders.extend(names::parents(&item.path).into_iter().chain([item.path.clone()]));
                 }
                 // Who vouches for the link: whoever wrote it, through any later change that keeps
-                // it (a comment, tags, a rotation), so a rotation never becomes its writer.
+                // it (a comment, tags, a rotation), so a rotation never becomes its writer. A
+                // person's token or an admin's session is the person, never the token: what they
+                // linked acts at their rights now (`linker_reaches`).
                 let linked_by = match (&link_now, link_changed) {
                     (None, _) => None,
-                    (Some(_), true) => Some(caller.did().to_string()),
+                    (Some(_), true) => Some(caller.made_by().to_string()),
                     (Some(_), false) => cur.as_ref().and_then(|c| c.linked_by.clone()),
                 };
                 writes.push(Write {
@@ -1275,7 +1277,7 @@ impl Secrets {
                 result = Err(Error::BadRequest(self.not_linkable(project, &link.kind, &link.r#ref)));
                 break;
             }
-            if let Err(e) = self.links.check(&link).and_then(|()| self.may_link(project, env_slug, &item.key, &link, caller)) {
+            if let Err(e) = self.links.check(&link).and_then(|()| self.may_link(project, env_slug, &item.key, &link, caller)).and_then(|()| self.may_link_resource(&item.key, &link, caller)) {
                 result = Err(e);
                 break;
             }
@@ -1379,6 +1381,55 @@ impl Secrets {
             asks.join(" and "),
             if at.env.is_some() { "" } else { ", or its admin names the environments it links in" }
         )))
+    }
+
+    /// Refuse `caller` writing `link` on `key` unless their grant allows, on the resource itself,
+    /// what the link hands out of it ([`crate::links::LinkProvider::link_asks`]: `reveal` on a
+    /// Postgres project for its owner URL or a role of its own, more for a bucket's admin key or a
+    /// search cluster's data key), as the product's own request for it would be decided. Admin of
+    /// a folder, or of one environment, isn't thereby anyone on the project's databases.
+    fn may_link_resource(&self, key: &str, link: &Link, caller: &Caller) -> Result<()> {
+        let Some(asks) = self.links.get(&link.kind)?.link_asks(link) else { return Ok(()) };
+        let ok = match &self.workloads {
+            Some(w) => caller.grants.each_grant(&|g| asks.actions.iter().all(|a| w.grant_allows(g, asks.product, asks.kind, &link.r#ref, *a))),
+            None => caller.grants.everything(),
+        };
+        if ok {
+            return Ok(());
+        }
+        let name = self.links.get(&link.kind).ok().and_then(|p| p.name(&link.r#ref)).unwrap_or_else(|| link.r#ref.clone());
+        Err(Error::Forbidden(format!(
+            "{key}: linking {} {name} takes {} on it in {}, as reading or making its credentials there does: being an admin of this folder isn't",
+            link.kind,
+            asks.says(),
+            asks.product
+        )))
+    }
+
+    /// Whether whoever wrote `link` (`by`, a row's `linked_by`) may still do what it hands out of
+    /// another product's resource ([`crate::links::LinkProvider::link_asks`]), as they are now: a
+    /// person while they can sign in and their session allows it on the resource (an admin
+    /// account always); a person's token stands for its person, as a registration's does, even
+    /// once it ends; a token with no person by its own rules while roll-access honours it; the
+    /// operator always. Asked at every live read, dynamic issue and managed rotation, and by
+    /// health (`link_lapsed`). A link that hands out nothing of another product: yes.
+    pub(crate) fn linker_reaches(&self, by: &str, link: &Link) -> Result<bool> {
+        let Some(asks) = self.links.get(&link.kind)?.link_asks(link) else { return Ok(true) };
+        let Some(w) = &self.workloads else { return Ok(matches!(self.maker(by)?, crate::caller::Origin::Operator)) };
+        let all = |f: &dyn Fn(roll_auth::scope::Action) -> bool| asks.actions.iter().all(|a| f(*a));
+        let person = |user: &str| all(&|a| w.person_reaches(user, asks.product, asks.kind, &link.r#ref, a));
+        if let (Some(id), Some(grants)) = (by.strip_prefix("token:"), &self.grants) {
+            return Ok(match grants.owner(id) {
+                Some(Some(user)) => person(&user),
+                Some(None) => all(&|a| w.token_reaches(id, asks.product, asks.kind, &link.r#ref, a)),
+                None => false,
+            });
+        }
+        Ok(match self.maker(by)? {
+            crate::caller::Origin::Gone => false,
+            crate::caller::Origin::Operator => true,
+            crate::caller::Origin::Person(user) => person(&user),
+        })
     }
 
     /// A write to a key that keeps a link [`Secrets::link_needs`] guards (a comment, tags) makes
@@ -1643,7 +1694,11 @@ impl Secrets {
                     if matches!(link, Some(Some(_))) {
                         caller.need(Action::Admin, &at)?;
                     }
-                    for r in value.as_ref().map(|v| crate::refs::refs(v.expose())).unwrap_or_default() {
+                    let refs = value.as_ref().map(|v| crate::refs::refs(v.expose())).unwrap_or_default();
+                    if crate::refs::folders(&refs) > crate::refs::FOLDERS_MAX {
+                        return Err(Error::BadRequest(format!("{} references more than {} folders: a value may reference at most {}", i.key, crate::refs::FOLDERS_MAX, crate::refs::FOLDERS_MAX)));
+                    }
+                    for r in refs {
                         let Some(e) = r.env.as_deref().filter(|e| *e != env || r.path != i.path) else { continue };
                         if !caller.allows(Action::Reveal, &Scope::at(project, e, &r.path).key(&r.key)) {
                             return Err(Error::Forbidden(format!("{} references {}, which you may not reveal: everyone who reads {env} would read it", i.key, r.display())));
@@ -1877,11 +1932,19 @@ impl Secrets {
         })?;
         let message = r.message.unwrap_or_else(|| format!("rolled back to #{target}"));
         names::message(&message)?;
-        let mut res = self.commit(project, slug, items, Via::Rollback, &message, None, r.bypass, caller)?;
+        // A bypass that skips a gate is audited in the change's own transaction (as applying a
+        // request without approval is): both or neither.
+        let paths: Vec<String> = items.iter().flat_map(Item::paths).map(String::from).collect();
+        let bypassed = |c: &Conn<'_>, env: &EnvRow, _: &Change, now: i64| -> Result<()> {
+            let Some(why) = &reason else { return Ok(()) };
+            let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+            if env.needs_request() || !crate::folder_policy::covering(c, &env.id, &paths)?.is_empty() {
+                audit::record(c, self.keys()?, project, caller, "approval.bypass", Some(slug), None, &[], &format!("rolled back to #{target} without approval: {why}"), now)?;
+            }
+            Ok(())
+        };
+        let mut res = self.commit_then(project, slug, items, &[], Via::Rollback, &message, None, r.bypass, caller, &bypassed)?;
         res.warnings.extend(purged.iter().map(|k| format!("{k}'s value at #{target} was purged: it stays as it is now")));
-        if let Some(why) = reason {
-            self.audit_now(project, caller, "approval.bypass", Some(slug), None, &[], &format!("rolled back to #{target} without approval: {why}"));
-        }
         Ok(res)
     }
 

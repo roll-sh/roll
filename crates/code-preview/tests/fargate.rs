@@ -603,6 +603,7 @@ async fn sandboxes_are_tasks_that_start_again_with_their_sealed_env() {
         name: "box".into(),
         size: default_sizes()[0].clone(),
         env: [("ROLL_AGENT_TOKEN".to_string(), "rlm_s3cr3t".to_string())].into(),
+        account: String::new(),
     };
     let id = b.create(&spec).await.unwrap();
     assert_eq!(id, "roll-sbx-t1");

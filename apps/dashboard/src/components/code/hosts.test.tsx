@@ -101,7 +101,7 @@ const user = () => userEvent.setup({ delay: null, advanceTimers: vi.advanceTimer
 
 function picker() {
   const onPick = vi.fn<(p: RepoPick) => void>();
-  render(<RepoPicker owner="acme" suggest="app" returnTo="/dashboard" onPick={onPick} />);
+  render(<RepoPicker owner="acme" suggest="app" returnTo="/app" onPick={onPick} />);
   return onPick;
 }
 
@@ -198,6 +198,27 @@ describe("an owner's connected hosts", () => {
     await waitFor(() => expect(onMade).toHaveBeenCalledWith(made));
     expect(api.createRepo).toHaveBeenCalledWith({ owner: "acme", name: "site", visibility: "public", source: { host: { connection: "hc_9", path: "acme/site" } } });
     expect(place).not.toHaveBeenCalled();
+  });
+});
+
+describe("a connection whose token the host refused", () => {
+  it("says so in its row and replaces the token in place, keeping its repositories", async () => {
+    const u = user();
+    const refused = connection({ account: "roll-bot", refused_at: T0, repos: ["acme/api"] });
+    api.hostConnections.mockResolvedValueOnce({ connections: [refused] }).mockResolvedValue({ connections: [{ ...refused, refused_at: null, replaced_at: T0 }] });
+    api.replaceHostToken.mockResolvedValue({ ...refused, refused_at: null, replaced_at: T0 });
+    render(<HostConnections owner="acme" />);
+
+    expect(await screen.findByText(/refused this token/)).toBeInTheDocument();
+    await u.click(screen.getByRole("button", { name: "Replace token" }));
+    expect(screen.getByText(/It must act as roll-bot/)).toBeInTheDocument();
+    await u.type(screen.getByLabelText("New access token"), TOKEN);
+    await u.click(screen.getByRole("button", { name: "Replace token" }));
+
+    expect(api.replaceHostToken).toHaveBeenCalledWith("acme", "hc_1", { token: TOKEN });
+    await waitFor(() => expect(screen.queryByText(/refused this token/)).not.toBeInTheDocument());
+    expect(api.deleteHostConnection).not.toHaveBeenCalled();
+    expect(document.body.outerHTML).not.toContain(TOKEN);
   });
 });
 

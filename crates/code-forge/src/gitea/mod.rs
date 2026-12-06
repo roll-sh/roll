@@ -84,7 +84,7 @@ impl Client {
 
     /// A repository by the host's id: how a connection finds its repository again after it was
     /// moved to another owner (a rename is followed on its own).
-    pub async fn repository_by_id(&self, id: &str) -> Result<RemoteRepo> {
+    async fn repository_by_id(&self, id: &str) -> Result<RemoteRepo> {
         let id: u64 = id.parse().map_err(|_| ForgeError::Invalid(format!("not a repository id: {id:?}")))?;
         let repo: Repository = self.get(self.url(&["repositories", &id.to_string()], &[])).await?;
         Ok(repo.remote())
@@ -289,7 +289,13 @@ impl Forge for Client {
         Features { issues: true, changes: true, hooks: true, statuses: true, listing: true }
     }
 
+    /// By its path, or by the host's id (all digits: no path is), which reconcile and reconnecting
+    /// ask by so a move to another owner is found.
     async fn repository(&self, repo: &RepoPath) -> Result<RemoteRepo> {
+        let id = repo.as_str();
+        if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) {
+            return self.repository_by_id(id).await;
+        }
         let r: Repository = self.get(self.repo_url(repo, &[], &[])?).await?;
         Ok(r.remote())
     }

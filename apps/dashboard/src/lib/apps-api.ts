@@ -415,7 +415,7 @@ export interface Service {
   source: Source;
   build: Build;
   run: Run;
-  /** The template it was made from: `mysql` is MySQL on a volume, private for good, and a link to it gives `DATABASE_URL`. */
+  /** The template it was made from: `mysql` or `mongodb`, a database on a volume, private for good; a link to it gives `DATABASE_URL` (MySQL) or `MONGODB_URL`. */
   template?: ServiceTemplate;
   /** The private registry login its image pulls with (the password is never returned). */
   registry: { server: string; username: string } | null;
@@ -460,8 +460,8 @@ export interface ProjectImport {
   databases: Record<string, { kind: "postgres" | "redis" | "bucket" | "stream" | "nosql" | "search" }>;
 }
 
-/** A database roll runs as a service (docs/apps/README.md, "MySQL"). */
-export type ServiceTemplate = "mysql";
+/** A database roll runs as a service (docs/apps/README.md, "MySQL" and "MongoDB"). */
+export type ServiceTemplate = "mysql" | "mongodb";
 
 export interface NewService {
   project: string;
@@ -997,6 +997,9 @@ export interface Environment extends EnvironmentSummary {
   callers?: string[];
   /** A preview's: CI's issuers whose OIDC tokens open it (`x-roll-preview-oidc`; roll previews sets them). */
   bypass_issuers?: BypassIssuer[];
+  /** What to act on: its own environment's `roll://` references kept before roll apps bound them
+   *  to who chose them, `VAR (roll://…): re-save this reference to keep it working…`. */
+  notices?: string[];
   /** Visitors may type its password (`access.password`, never returned). */
   password?: boolean;
   /** What its code may reach: roll and the listed hosts (`roll`), or anything (`open`). */

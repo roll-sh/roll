@@ -8,18 +8,7 @@ import { shortId } from "./code-names";
 
 // ── permissions ──
 
-/** Open mode (no tokens configured) treats every caller as an admin, like the server does. */
-export function isAdmin(info: Pick<CodeInfo, "auth"> | null | undefined) {
-  if (!info) return false;
-  return !info.auth.required || info.auth.caller.kind === "admin";
-}
-
-/** Admins and the repo owner's tokens can write. */
-export function canWrite(info: Pick<CodeInfo, "auth"> | null | undefined, repo: Pick<Repo, "owner">) {
-  if (isAdmin(info)) return true;
-  const c = info?.auth.caller;
-  return c?.kind === "owner" && c.owner === repo.owner;
-}
+export { canManageRepo, canWrite, isAdmin } from "./code-perms";
 
 // ── blockers ──
 

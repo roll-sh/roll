@@ -648,7 +648,8 @@ async fn create_service(State(apps): S, ext: Extensions, b: Bytes) -> R {
     {
         apps.check_references(project, name, crate::model::PRODUCTION, &values, asker(&ext)).await?;
     }
-    let s = apps.create_service(b, actor(&ext)).await?;
+    let deploys = b["project"].as_str().is_some_and(|p| may(&ext, &crate::gate_resource(p, None, crate::model::PRODUCTION, false), roll_auth::scope::Action::Deploy));
+    let s = apps.create_service(b, actor(&ext), Some(asker(&ext)), deploys).await?;
     Ok((StatusCode::CREATED, Json(s)).into_response())
 }
 
@@ -659,8 +660,9 @@ async fn create_project_service(State(apps): S, Path(project): Path<String>, ext
     {
         return Err(Error::BadRequest("project in the body isn't the path's".into()));
     }
+    let deploys = may(&ext, &crate::gate_resource(&project, None, crate::model::PRODUCTION, false), roll_auth::scope::Action::Deploy);
     v["project"] = Value::String(project);
-    let s = apps.create_service(v, actor(&ext)).await?;
+    let s = apps.create_service(v, actor(&ext), Some(asker(&ext)), deploys).await?;
     Ok((StatusCode::CREATED, Json(s)).into_response())
 }
 
@@ -1649,6 +1651,14 @@ fn asker(ext: &Extensions) -> crate::integrations::Asker<'_> {
     crate::integrations::Asker { operator: roll_auth::Operator::on(ext), user: ext.get::<roll_auth::SignedIn>(), grant: roll_auth::Grant::on(ext) }
 }
 
+/// Whether the request may `action` on `on` as well, as rolld's gate decides it: no grant is the
+/// operator (an admin, an open daemon); a grant by its rules, and a person's own token within their
+/// session too.
+fn may(ext: &Extensions, on: &roll_auth::scope::Resource, action: roll_auth::scope::Action) -> bool {
+    let allows = |g: &roll_auth::Grant| g.allows(on, action) == roll_auth::scope::Outcome::Allow;
+    roll_auth::Grant::on(ext).is_none_or(allows) && roll_auth::SessionGrant::on(ext).is_none_or(allows)
+}
+
 /// The token a request was made with, if one was. A signed-in person's request carries a grant
 /// too (their memberships' rules, `GrantKind::Session`): that's the person, never a token, so
 /// what's a person's call (an approval, binding a chat install) and who an audit entry names go by
@@ -2003,7 +2013,8 @@ async fn change_variables(State(apps): S, Path((id, env)): Path<(String, String)
     // Names only: a value never reaches the trail.
     let set: Vec<String> = change["set"].as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default();
     let entry = Audit::service("variables", &id, &env, actor(&ext), json!({ "set": set, "unset": change["unset"], "seal": change["seal"] }));
-    let v = apps.audit_change(entry, apps.change_variables(&id, &env, change.clone(), Some(asker(&ext)))).await?;
+    let deploys = apps.deploys_with(&id, &env, |on| may(&ext, on, roll_auth::scope::Action::Deploy)).await?;
+    let v = apps.audit_change(entry, apps.change_variables(&id, &env, change.clone(), Some(asker(&ext)), deploys)).await?;
     apps.settings_changed();
     ok(v)
 }
