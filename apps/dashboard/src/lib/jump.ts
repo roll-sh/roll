@@ -49,6 +49,7 @@ const PAGES: { label: string; href: string; kind?: ResourceKind }[] = [
   { label: "Audit log", href: "/dashboard/access/audit" },
   { label: "Agents", href: "/dashboard/agents" },
   { label: "Account", href: "/dashboard/account" },
+  { label: "Services", href: "/dashboard/apps", kind: "service" },
   { label: "Databases", href: "/dashboard/databases", kind: "postgres" },
   { label: "Redis", href: "/dashboard/redis", kind: "redis" },
   { label: "NoSQL", href: "/dashboard/nosql", kind: "nosql" },
