@@ -3973,7 +3973,14 @@ fn rows_once(p: &crate::sql::plan::Plan) -> bool {
 /// BEFORE ROW trigger, no volatile default) plus no RETURNING or ON CONFLICT, no RLS or
 /// volatile check, and a source that runs nothing volatile and doesn't read the table
 /// (whose scan could prune the pages the rows go to).
-fn model_deferrable(plan: &InsertPlan, ctx: &ExecCtx) -> bool {
+/// (`shape`: `deferrable_shape`'s answer, asked once.)
+fn model_deferrable(plan: &InsertPlan, ctx: &ExecCtx, shape: &mut Option<bool>) -> bool {
+    *shape.get_or_insert_with(|| deferrable_shape(plan)) && !trigger::any(&plan.rules.triggers, true, true, tt::INSERT, ctx)
+}
+
+/// `model_deferrable`'s conditions but the BEFORE ROW triggers that fire (which the
+/// session's settings decide): those of the plan alone.
+fn deferrable_shape(plan: &InsertPlan) -> bool {
     let rules = &plan.rules;
     let t = &rules.table;
     if rules.view
@@ -3983,7 +3990,6 @@ fn model_deferrable(plan: &InsertPlan, ctx: &ExecCtx) -> bool {
         || plan.on_conflict.is_some()
         || !plan.returning.is_empty()
         || !rules.rls_checks.is_empty()
-        || trigger::any(&rules.triggers, true, true, tt::INSERT, ctx)
         || rules.checks.iter().any(|(_, e)| e.is_volatile())
     {
         return false;
@@ -4114,6 +4120,8 @@ pub struct InsertNode {
     source_done: bool,
     /// A plain multi-insert COPY's unique checks of indexes empty as it started.
     fresh: Option<FreshUnique>,
+    /// `deferrable_shape`'s answer, once asked: kept by a restart, which runs the same plan.
+    shape: Option<bool>,
 }
 
 /// Rows INSERT … SELECT copied as stored (`StoredInsert::flush`), for tests.
@@ -4421,14 +4429,15 @@ const STAGED_ROWS: usize = 256;
 
 impl InsertNode {
     pub fn new(plan: super::planref::PlanRef<InsertPlan>, ctx: &ExecCtx) -> Result<Self> {
-        Self::start(plan, ctx, |p, ctx| super::nodes::open(&p.source, ctx))
+        Self::start(plan, ctx, None, |p, ctx| super::nodes::open(&p.source, ctx))
     }
 
     /// `new`, its source made by `source` where `new` opens it (`Node::restart`'s, its
-    /// source restarted).
+    /// source restarted, with `deferrable_shape`'s answer when the run before asked it).
     fn start(
         plan: super::planref::PlanRef<InsertPlan>,
         ctx: &ExecCtx,
+        mut shape: Option<bool>,
         source: impl FnOnce(&InsertPlan, &ExecCtx) -> Result<BoxNode>,
     ) -> Result<Self> {
         // (ExecutorStart: es_output_cid, which the next command moves past.)
@@ -4473,7 +4482,7 @@ impl InsertNode {
         let bulk = copied.is_some_and(|c| c.multi)
             && rules.table.has_rowid()
             && rules.indexes.iter().all(|b| b.index.method == "btree" && (!checks_rows(b) || fresh.as_ref().is_some_and(|f| f.covers(b))))
-            && model_deferrable(&plan, ctx)
+            && model_deferrable(&plan, ctx, &mut shape)
             && !ctx.txn.borrow().sink_open();
         if copied.is_some_and(|c| c.multi) {
             crate::repl::log::multi_insert(ctx);
@@ -4481,7 +4490,7 @@ impl InsertNode {
         // (`model_deferrable` once, and only where its answer is used: a source of at most
         // one row, such as a single-row VALUES, has nothing to register as deferred inserts.)
         let mut deferrable = None;
-        let mut deferrable = || *deferrable.get_or_insert_with(|| plan.copy.is_none() && model_deferrable(&plan, ctx));
+        let mut deferrable = || *deferrable.get_or_insert_with(|| plan.copy.is_none() && model_deferrable(&plan, ctx, &mut shape));
         let copy_load = match copied {
             Some(c) => Some(super::sizing::CopyLoad::start(&rules.table, c.multi, c.freeze, bulk, ctx)),
             None if !at_most_one_row(&plan.source) && deferrable() => {
@@ -4541,6 +4550,7 @@ impl InsertNode {
             copy_stored: None,
             source_done: false,
             fresh,
+            shape,
         })
     }
 
@@ -5212,7 +5222,7 @@ impl Node for InsertNode {
 
     fn restart(&mut self, ctx: &ExecCtx) -> Result<()> {
         let mut source = std::mem::replace(&mut self.source, Box::new(super::Taken));
-        *self = Self::start(self.plan.clone(), ctx, |_, ctx| {
+        *self = Self::start(self.plan.clone(), ctx, self.shape, |_, ctx| {
             source.restart(ctx)?;
             Ok(source)
         })?;
@@ -5571,6 +5581,34 @@ pub struct UpdateNode {
     /// change a row between its self-modified check and its update, which checks it once
     /// (as `DeleteNode::defers_entries` reasons).
     quiet: bool,
+    /// What `start` found in the plan alone (`UpdateShape`'s `once` and `volatile_sets`).
+    once: bool,
+    volatile_sets: bool,
+}
+
+/// What `UpdateNode::start` works out of its plan alone: kept by a restart, which runs the
+/// same plan (a kept tree goes with its plan, its catalog and its settings:
+/// `Session::kept_tree`).
+struct UpdateShape {
+    set_cols: Vec<usize>,
+    member_cols: Vec<Vec<usize>>,
+    /// The source gives each row at most once (`rows_once`).
+    once: bool,
+    /// An assignment of the table or a member is volatile.
+    volatile_sets: bool,
+}
+
+impl UpdateShape {
+    fn of(plan: &UpdatePlan) -> Self {
+        UpdateShape {
+            set_cols: updated_cols(&plan.rules, &plan.sets),
+            member_cols: plan.members.iter().map(|m| updated_cols(&m.rules, &m.sets)).collect(),
+            once: rows_once(&plan.source),
+            volatile_sets: std::iter::once(&plan.sets)
+                .chain(plan.members.iter().map(|m| &m.sets))
+                .any(|sets| sets.iter().any(|(_, e)| crate::sql::paths::expr_volatile_deep(e))),
+        }
+    }
 }
 
 /// Captured rows (see `trigger::CAPTURE`) taken out of a queue.
@@ -5584,13 +5622,15 @@ fn take_capture(after: &mut Vec<AfterRow>) -> Vec<AfterRow> {
 
 impl UpdateNode {
     pub fn new(plan: super::planref::PlanRef<UpdatePlan>, ctx: &ExecCtx) -> Result<Self> {
-        Self::start(plan, ctx, |p, ctx| super::nodes::open(&p.source, ctx))
+        Self::start(plan, ctx, None, |p, ctx| super::nodes::open(&p.source, ctx))
     }
 
-    /// `new`, its source made by `source` where `new` opens it (`Node::restart`'s).
+    /// `new`, its source made by `source` where `new` opens it (`Node::restart`'s, with what
+    /// the run before found in the plan: `shape`).
     fn start(
         plan: super::planref::PlanRef<UpdatePlan>,
         ctx: &ExecCtx,
+        shape: Option<UpdateShape>,
         source: impl FnOnce(&UpdatePlan, &ExecCtx) -> Result<BoxNode>,
     ) -> Result<Self> {
         // (ExecInitModifyTable: a foreign member can't give its rows to the transition
@@ -5611,12 +5651,7 @@ impl UpdateNode {
         }
         let deferred = ctx.defer_after.replace(false);
         let capture = ctx.capture.replace(false);
-        let set_cols = updated_cols(&plan.rules, &plan.sets);
-        let member_cols = plan
-            .members
-            .iter()
-            .map(|m| updated_cols(&m.rules, &m.sets))
-            .collect();
+        let UpdateShape { set_cols, member_cols, once, volatile_sets } = shape.unwrap_or_else(|| UpdateShape::of(&plan));
         trigger::statement(
             &plan.rules.triggers,
             &plan.rules.table,
@@ -5627,15 +5662,15 @@ impl UpdateNode {
         )?;
         let trans = plan.inh && reads_transition(&plan.rules.triggers, tt::UPDATE);
         let source = source(&plan, ctx)?;
-        let seen = (!rows_once(&plan.source)).then(Default::default);
+        let seen = (!once).then(Default::default);
         let quiet = !plan.rules.view
-            && std::iter::once((&plan.rules, &plan.sets))
-                .chain(plan.members.iter().map(|m| (&m.rules, &m.sets)))
-                .all(|(r, sets)| {
-                    !trigger::any(&r.triggers, true, true, tt::UPDATE, ctx)
-                        && !sets.iter().any(|(_, e)| crate::sql::paths::expr_volatile_deep(e))
-                });
+            && !volatile_sets
+            && std::iter::once(&plan.rules)
+                .chain(plan.members.iter().map(|m| &m.rules))
+                .all(|r| !trigger::any(&r.triggers, true, true, tt::UPDATE, ctx));
         Ok(UpdateNode {
+            once,
+            volatile_sets,
             quiet,
             plan,
             source,
@@ -5905,7 +5940,13 @@ impl Node for UpdateNode {
 
     fn restart(&mut self, ctx: &ExecCtx) -> Result<()> {
         let mut source = std::mem::replace(&mut self.source, Box::new(super::Taken));
-        *self = Self::start(self.plan.clone(), ctx, |_, ctx| {
+        let shape = UpdateShape {
+            set_cols: std::mem::take(&mut self.set_cols),
+            member_cols: std::mem::take(&mut self.member_cols),
+            once: self.once,
+            volatile_sets: self.volatile_sets,
+        };
+        *self = Self::start(self.plan.clone(), ctx, Some(shape), |_, ctx| {
             source.restart(ctx)?;
             Ok(source)
         })?;
