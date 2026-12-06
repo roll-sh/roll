@@ -551,6 +551,12 @@ fn merge_runs(mut t: Tapes, keys: Vec<SortKey>, width: usize, random: bool, mem:
 /// delete_top): (row, source, its tape bytes) entries, the top the smallest.
 pub struct Merge {
     heap: Vec<(Row, usize, u32)>,
+    /// The heap's rows' keys packed into numbers, entry by entry (`fastsort::Packer`), while
+    /// every row read has had keys that pack (`packer`): the heap compares them, not the
+    /// rows' values through `compare_values` (the same outcomes). Not kept up once a row's
+    /// keys didn't pack (`packer` None): the values are compared from there.
+    packed: Vec<u128>,
+    packer: Option<super::fastsort::Packer>,
     srcs: Vec<RowReader>,
     keys: Vec<SortKey>,
     width: usize,
@@ -581,26 +587,62 @@ impl Merge {
     /// beginmerge: each source's first row into the heap; their tape bytes (None: the source
     /// is empty).
     fn begin_borrowed(mut srcs: Vec<RowReader>, keys: &[SortKey], ctx: &ExecCtx) -> Result<(Merge, Vec<Option<u32>>)> {
-        let mut heap: Vec<(Row, usize, u32)> = Vec::with_capacity(srcs.len());
+        let mut m = Merge {
+            heap: Vec::with_capacity(srcs.len()),
+            packed: Vec::with_capacity(srcs.len()),
+            packer: super::fastsort::Packer::of(keys),
+            srcs: Vec::new(),
+            keys: Vec::new(),
+            width: usize::MAX,
+            _file: None,
+        };
         let mut firsts = Vec::with_capacity(srcs.len());
         for (i, s) in srcs.iter_mut().enumerate() {
             let first = s.read_sized_row()?;
             firsts.push(first.as_ref().map(|f| f.0));
             if let Some((w, r)) = first {
                 // tuplesort_heap_insert.
-                let mut j = heap.len();
-                heap.push((r, i, w));
+                let mut j = m.heap.len();
+                let pk = m.pack(&r);
+                m.heap.push((r, i, w));
+                m.packed.push(pk);
                 while j > 0 {
                     let p = (j - 1) >> 1;
-                    if cmp(&heap[j].0, &heap[p].0, keys, ctx)? != Ordering::Less {
+                    if m.cmp_at(j, p, keys, ctx)? != Ordering::Less {
                         break;
                     }
-                    heap.swap(j, p);
+                    m.heap.swap(j, p);
+                    if m.packer.is_some() {
+                        m.packed.swap(j, p);
+                    }
                     j = p;
                 }
             }
         }
-        Ok((Merge { heap, srcs, keys: Vec::new(), width: usize::MAX, _file: None }, firsts))
+        m.srcs = srcs;
+        Ok((m, firsts))
+    }
+
+    /// `row`'s packed keys for the heap (0, and no more packing, once a row's don't pack).
+    #[inline]
+    fn pack(&mut self, row: &[Value]) -> u128 {
+        let Some(p) = &self.packer else { return 0 };
+        match p.key(row) {
+            Some(k) => k,
+            None => {
+                self.packer = None;
+                0
+            }
+        }
+    }
+
+    /// The heap's entries `i` and `j` compared.
+    #[inline]
+    fn cmp_at(&self, i: usize, j: usize, keys: &[SortKey], ctx: &ExecCtx) -> Result<Ordering> {
+        match self.packer {
+            Some(_) => Ok(self.packed[i].cmp(&self.packed[j])),
+            None => cmp(&self.heap[i].0, &self.heap[j].0, keys, ctx),
+        }
     }
 
     /// The next row (the input's columns only).
@@ -628,6 +670,7 @@ impl Merge {
             // tuplesort_heap_delete_top: the last entry replaces the top.
             None => {
                 let last = self.heap.pop().unwrap();
+                self.packed.pop();
                 if self.heap.is_empty() {
                     return Ok(Some((last.0, last.1, last.2, None)));
                 }
@@ -640,6 +683,14 @@ impl Merge {
 
     /// tuplesort_heap_replace_top: `t` sifted down from the top; the old top returned.
     fn replace_top(&mut self, t: (Row, usize, u32), keys: &[SortKey], ctx: &ExecCtx) -> Result<(Row, u32)> {
+        // (Keys that pack: the numbers' loop. A row whose keys don't ends the packing here,
+        // and it is sifted by the rows' values with the others, as below.)
+        if self.packer.is_some() {
+            let tk = self.pack(&t.0);
+            if self.packer.is_some() {
+                return Ok(self.replace_top_packed(t, tk));
+            }
+        }
         let n = self.heap.len();
         let mut i = 0;
         loop {
@@ -659,6 +710,30 @@ impl Merge {
         // (The old top sank to `i` through the swaps: `t` takes its place.)
         let old = std::mem::replace(&mut self.heap[i], t);
         Ok((old.0, old.2))
+    }
+
+    /// `replace_top` by the entries' packed keys (`packed`, `tk`: `t`'s).
+    fn replace_top_packed(&mut self, t: (Row, usize, u32), tk: u128) -> (Row, u32) {
+        let n = self.heap.len();
+        let mut i = 0;
+        loop {
+            let mut j = 2 * i + 1;
+            if j >= n {
+                break;
+            }
+            if j + 1 < n && self.packed[j] > self.packed[j + 1] {
+                j += 1;
+            }
+            if tk <= self.packed[j] {
+                break;
+            }
+            self.heap.swap(i, j);
+            self.packed.swap(i, j);
+            i = j;
+        }
+        let old = std::mem::replace(&mut self.heap[i], t);
+        self.packed[i] = tk;
+        (old.0, old.2)
     }
 }
 
