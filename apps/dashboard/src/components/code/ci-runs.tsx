@@ -286,9 +286,10 @@ function Fact({ label, children }: { label: string; children: ReactNode }) {
 
 const ms = (n: number | null | undefined) => <span className="font-mono tabular-nums">{formatMs(n)}</span>;
 
-/** How long since `since` (Unix seconds), ticking: a going run's time so far. */
-function Elapsed({ since }: { since: number }) {
-  const [now, setNow] = useState(() => Date.now());
+/** How long since `since` (Unix seconds), ticking: a going run's time so far. It starts from the
+ * page's `now` (seconds), so the server and the browser render the same first frame. */
+function Elapsed({ since, from }: { since: number; from: number }) {
+  const [now, setNow] = useState(() => from * 1000);
   useEffect(() => {
     const t = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(t);
@@ -539,7 +540,7 @@ export function RunPage({ initial, writer, now, onRerun }: { initial: Run; write
             )}
             <Fact label="Queued">{t ? ms(t.queued_ms) : live ? <span className="text-muted">waiting for room</span> : "—"}</Fact>
             <Fact label="Preparing">{ms(t?.preparing_ms)}</Fact>
-            <Fact label="Running">{t?.running_ms != null || !live || !run.started_at ? ms(t?.running_ms) : <Elapsed since={run.started_at} />}</Fact>
+            <Fact label="Running">{t?.running_ms != null || !live || !run.started_at ? ms(t?.running_ms) : <Elapsed since={run.started_at} from={now} />}</Fact>
             <Fact label="First output">{ms(t?.first_output_ms)}</Fact>
             <Fact label="Log">
               <span className="font-mono tabular-nums">{(run.log.bytes / 1024).toLocaleString("en-US", { maximumFractionDigits: 1 })} KiB</span>

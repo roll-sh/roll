@@ -317,9 +317,9 @@ export function LogView({ log, version, cut, live, name, status }: Props) {
         tabIndex={0}
         role="log"
         aria-label="Log"
-        className="relative h-[max(18rem,calc(100dvh-24rem))] overflow-auto overscroll-contain font-mono text-[12px] leading-5 [unicode-bidi:isolate] outline-none"
+        className="relative h-[max(18rem,calc(100dvh-30rem))] overflow-auto overscroll-contain font-mono text-[12px] leading-5 [unicode-bidi:isolate] outline-none"
       >
-        <div style={{ height: lines * LH }} className="min-w-full">
+        <div style={{ height: lines * LH + LH }} className="min-w-full">
           {rows}
         </div>
         {lines === 0 && <div className="absolute inset-x-0 top-0 px-4 py-3 font-sans text-[12px] text-subtle">{status ?? "Nothing printed yet."}</div>}
