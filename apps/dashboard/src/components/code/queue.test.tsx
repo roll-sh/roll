@@ -67,7 +67,7 @@ describe("QueueTab", () => {
     expect(within(urgent).getAllByRole("listitem").map((li) => li.querySelector("p")!.textContent)).toEqual(["Hotfix"]);
     expect(within(normal).getAllByRole("listitem").map((li) => li.querySelector("p")!.textContent)).toEqual(["Feature A", "Feature B"]);
     expect(within(urgent).getByText(/#5 · ada · queued by bob/)).toBeInTheDocument();
-    expect(within(urgent).getByRole("link")).toHaveAttribute("href", "/dashboard/code/acme/web/changes/5");
+    expect(within(urgent).getByRole("link")).toHaveAttribute("href", "/acme/web/changes/5");
     // Urgent entries can't move up a lane; normal ones can.
     expect(within(urgent).queryByRole("button", { name: /urgent lane/ })).toBeNull();
     await userEvent.click(within(normal).getByRole("button", { name: "Move #7 to the urgent lane" }));

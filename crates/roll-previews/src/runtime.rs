@@ -959,7 +959,7 @@ impl Runtime {
         }
         let web = self.cfg.dashboard.as_deref()?;
         req.extensions().get::<ThroughRoll>()?;
-        Some(Feedback::Team(format!("{}/dashboard/projects/{}/previews?preview={preview}", web.trim_end_matches('/'), row.project_id)))
+        Some(Feedback::Team(format!("{}/app/projects/{}/previews?preview={preview}", web.trim_end_matches('/'), row.project_id)))
     }
 
     /// A guest's note from the page's button (`POST /__roll/notes`): a JSON body from this page
@@ -1336,7 +1336,7 @@ impl Runtime {
         }
         let through = match (&self.cfg.dashboard, self.store.row(preview)) {
             (Some(web), Ok(row)) => Some(format!(
-                "{}/dashboard/projects/{}/previews?preview={preview}&go={}",
+                "{}/app/projects/{}/previews?preview={preview}&go={}",
                 web.trim_end_matches('/'),
                 row.project_id,
                 service
@@ -1620,7 +1620,7 @@ impl Runtime {
         };
         let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
         let back = format!("{}://{host}{}", self.cfg.scheme, req.uri().path_and_query().map_or("/", |p| p.as_str()));
-        let url = format!("{}/dashboard/previews/visit?preview={}&to={}", web.trim_end_matches('/'), crate::visit::encode(preview), crate::visit::encode(&back));
+        let url = format!("{}/app/previews/visit?preview={}&to={}", web.trim_end_matches('/'), crate::visit::encode(preview), crate::visit::encode(&back));
         let get = matches!(*req.method(), axum::http::Method::GET | axum::http::Method::HEAD);
         if get
             && is_page_load(req)
@@ -2812,7 +2812,7 @@ impl Runtime {
             body.push_str(&format!("<p>Its latest push stopped at {step}.</p>"));
         }
         let sheet = match (&self.cfg.dashboard, &row) {
-            (Some(web), Some(r)) if signed_in => Some(format!("{}/dashboard/projects/{}/previews?preview={preview}", web.trim_end_matches('/'), crate::visit::encode(&r.project_id))),
+            (Some(web), Some(r)) if signed_in => Some(format!("{}/app/projects/{}/previews?preview={preview}", web.trim_end_matches('/'), crate::visit::encode(&r.project_id))),
             _ => None,
         };
         body.push_str(&match sheet {
@@ -3198,7 +3198,7 @@ impl Runtime {
         let wanted: Vec<&String> = opts
             .pages
             .iter()
-            .filter(|p| crate::settings::page_path_ok(p) || crate::settings::width_entry(p).is_some() || crate::settings::state_entry(p).is_some() || crate::settings::mode_entry(p).is_some())
+            .filter(|p| crate::settings::page_path_ok(p) || crate::settings::width_entry(p).is_some() || crate::settings::state_entry(p).is_some() || crate::flows::flow_entry(p).is_some() || crate::settings::mode_entry(p).is_some())
             .collect();
         // A run takes ten; the rest are said, never dropped quietly.
         let cut: Vec<String> = wanted.iter().skip(crate::settings::MAX_PAGES).map(|p| p.to_string()).collect();
@@ -3218,6 +3218,17 @@ impl Runtime {
                 .collect();
         if !states.is_empty() {
             args.extend(["--env".into(), format!("STATES={}", serde_json::to_string(&states)?)]);
+        }
+        // Each flow's page and steps, by name, up to the first it can't replay and why
+        // (`shot.js` replays them to each checkpoint).
+        let flows: std::collections::BTreeMap<&str, serde_json::Value> = opts
+            .flows
+            .iter()
+            .filter(|f| crate::settings::state_name_ok(&f.name) && crate::settings::page_path_ok(&f.page) && f.steps.len() <= crate::flows::MAX_FLOW_STEPS && f.steps.iter().all(crate::flows::FlowStep::ok))
+            .map(|f| (f.name.as_str(), serde_json::json!({ "page": f.page, "steps": f.steps, "stop": f.stop })))
+            .collect();
+        if !flows.is_empty() {
+            args.extend(["--env".into(), format!("FLOWS={}", serde_json::to_string(&flows)?)]);
         }
         // Each mode's emulation, by name (`shot.js` takes the first page in it).
         let modes: std::collections::BTreeMap<&str, &crate::settings::ModeRule> = opts.modes.iter().map(|m| (m.name.as_str(), m)).collect();
@@ -3253,7 +3264,8 @@ impl Runtime {
         let argv: Vec<&str> = args.iter().map(String::as_str).collect();
         // Each other page is taken and checked too (accessibility, links up to 20 s, SEO, words).
         // A page state's steps take up to about 25 s more.
-        let state_pages = pages.iter().filter(|p| crate::settings::state_entry(p).is_some()).count() as u64;
+        // A flow's checkpoint replays its steps, up to 20 s.
+        let state_pages = pages.iter().filter(|p| crate::settings::state_entry(p).is_some() || crate::flows::flow_entry(p).is_some()).count() as u64;
         // A crop loads its page again: about 15 s each.
         let within = Duration::from_secs(90 + 30 * pages.len() as u64 + 25 * state_pages + 15 * crops.len() as u64 + if endpoints.is_empty() { 0 } else { 25 });
         let chromium = std::time::Instant::now();
@@ -4441,7 +4453,7 @@ mod tests {
         let framed = format!("GET /page HTTP/1.1\r\nHost: web-pr1-shop.preview.test\r\nAccept: text/html\r\nSec-Fetch-Dest: iframe\r\nCookie: roll_access_{}={token}\r\nConnection: close\r\n\r\n", row.id);
         assert!(!raw(framed).await.contains("feedback.js"), "not in an iframe or a fragment");
         let script = raw(format!("GET /__roll/feedback.js HTTP/1.1\r\nHost: web-pr1-shop.preview.test\r\nCookie: roll_access_{}={token}\r\nConnection: close\r\n\r\n", row.id)).await;
-        assert!(script.contains("text/javascript") && script.contains(&format!(r#""https://roll.test/dashboard/projects/prj_1/previews?preview={}""#, row.id)), "{script}");
+        assert!(script.contains("text/javascript") && script.contains(&format!(r#""https://roll.test/app/projects/prj_1/previews?preview={}""#, row.id)), "{script}");
         assert!(raw("GET /__roll/feedback.js HTTP/1.1\r\nHost: web-pr1-shop.preview.test\r\nConnection: close\r\n\r\n".into()).await.starts_with("HTTP/1.1 401"));
         // A share link: in through its token (a cookie of its own, only for its life), out once
         // it's revoked.
@@ -4615,11 +4627,11 @@ mod tests {
         let get = |cookie: &str| format!("GET / HTTP/1.1\r\nHost: web-pr1-shop.preview.test\r\n{cookie}Connection: close\r\n\r\n");
         let member = raw(get(&format!("Cookie: {}=rls_f\r\n", crate::visit::cookie(&row.id)))).await;
         assert!(member.starts_with("HTTP/1.1 502") && member.contains("<code>web</code> didn't start") && member.contains("stopped at its health check"), "{member}");
-        assert!(member.contains(&format!("href=\"https://roll.test/dashboard/projects/prj_1/previews?preview={}\"", row.id)), "{member}");
+        assert!(member.contains(&format!("href=\"https://roll.test/app/projects/prj_1/previews?preview={}\"", row.id)), "{member}");
         assert!(!member.contains("attached"), "its error stays in its logs: {member}");
         rt.store.put_settings("prj_1", &crate::Settings { access: crate::settings::Access::Public, ..Default::default() }).unwrap();
         let anyone = raw(get("")).await;
-        assert!(anyone.starts_with("HTTP/1.1 502") && anyone.contains("<code>web</code> didn't start") && !anyone.contains("roll.test/dashboard"), "{anyone}");
+        assert!(anyone.starts_with("HTTP/1.1 502") && anyone.contains("<code>web</code> didn't start") && !anyone.contains("roll.test/app"), "{anyone}");
     }
 
     /// A private preview's services reach each other: one calls another through the gate with the

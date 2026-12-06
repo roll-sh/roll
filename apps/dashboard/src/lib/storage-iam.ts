@@ -10,6 +10,9 @@
  */
 
 import { storageCall, StorageError } from "./storage-session";
+import { bool, num, PASSWORD_SYMBOLS, type PasswordPolicy } from "./storage-passwords";
+
+export { bool, cleanCode, num, PASSWORD_SYMBOLS, passwordProblems, type PasswordPolicy } from "./storage-passwords";
 
 // --- Calls -------------------------------------------------------------------------------------
 
@@ -57,16 +60,6 @@ export async function iamAll<T>(action: string, key: string, params: IamParams =
 export function members<T>(x: unknown): T[] {
   if (x == null || x === "") return [];
   return Array.isArray(x) ? (x as T[]) : [x as T];
-}
-
-/** IAM's booleans are strings. */
-export const bool = (x: unknown) => x === true || x === "true";
-
-/** IAM's numbers are strings; `null` when absent or not a number. */
-export function num(x: unknown): number | null {
-  if (x == null || x === "") return null;
-  const n = Number(x);
-  return Number.isFinite(n) ? n : null;
 }
 
 /** An IAM date (ISO 8601) as Unix ms, or `null`. */
@@ -180,19 +173,6 @@ export interface LoginProfile {
   UserName: S;
   CreateDate: S;
   PasswordResetRequired?: Opt;
-}
-
-export interface PasswordPolicy {
-  MinimumPasswordLength?: Opt;
-  RequireSymbols?: Opt;
-  RequireNumbers?: Opt;
-  RequireUppercaseCharacters?: Opt;
-  RequireLowercaseCharacters?: Opt;
-  AllowUsersToChangePassword?: Opt;
-  ExpirePasswords?: Opt;
-  MaxPasswordAge?: Opt;
-  PasswordReusePrevention?: Opt;
-  HardExpiry?: Opt;
 }
 
 export type Decision = "allowed" | "explicitDeny" | "implicitDeny";
@@ -469,36 +449,6 @@ export function starterTrustPolicy(accountId: string): string {
 
 // --- Passwords ---------------------------------------------------------------------------------
 
-/** The symbols IAM password policies count. */
-export const PASSWORD_SYMBOLS = "!@#$%^&*()_+-=[]{}|'";
-
-/**
- * What a password misses, under the account's policy (or IAM's default rules without one: 8–128
- * characters with three of uppercase, lowercase, digits and symbols). The server checks again.
- */
-export function passwordProblems(pw: string, policy: PasswordPolicy | null): string[] {
-  const out: string[] = [];
-  const has = {
-    upper: /[A-Z]/.test(pw),
-    lower: /[a-z]/.test(pw),
-    digit: /[0-9]/.test(pw),
-    symbol: [...pw].some((c) => PASSWORD_SYMBOLS.includes(c)),
-  };
-  if (pw.length > 128) out.push("at most 128 characters");
-  if (!policy) {
-    if (pw.length < 8) out.push("at least 8 characters");
-    if (Object.values(has).filter(Boolean).length < 3) out.push("three of: uppercase, lowercase, digits, symbols");
-    return out;
-  }
-  const min = num(policy.MinimumPasswordLength) ?? 6;
-  if (pw.length < min) out.push(`at least ${min} characters`);
-  if (bool(policy.RequireUppercaseCharacters) && !has.upper) out.push("an uppercase letter");
-  if (bool(policy.RequireLowercaseCharacters) && !has.lower) out.push("a lowercase letter");
-  if (bool(policy.RequireNumbers) && !has.digit) out.push("a digit");
-  if (bool(policy.RequireSymbols) && !has.symbol) out.push(`a symbol (${PASSWORD_SYMBOLS})`);
-  return out;
-}
-
 /**
  * A random password that meets the policy (and IAM's default rules): every character class, at
  * least 20 characters (or the policy's minimum). `random` is for tests.
@@ -605,9 +555,6 @@ export function mfaCodesError(a: string, b: string): string | null {
   if (a === b) return "Wait for the next code: the two must be consecutive.";
   return null;
 }
-
-/** A 6-digit sign-in code, as typed (spaces dropped). */
-export const cleanCode = (v: string) => v.replace(/\D/g, "").slice(0, 6);
 
 // --- Credential report -------------------------------------------------------------------------
 

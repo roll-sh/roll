@@ -130,16 +130,32 @@ impl Code {
         Ok(o)
     }
 
+    /// An owner by name. A name an owner was renamed away from (an org's, docs/orgs.md) answers
+    /// [`Error::OwnerMoved`].
     pub fn owner_or_404(&self, name: &str) -> Result<Owner> {
-        self.db.owner(name)?.ok_or_else(|| Error::NotFound(format!("owner {name}")))
+        if let Some(o) = self.db.owner(name)? {
+            return Ok(o);
+        }
+        match self.db.owner_moved(name)? {
+            Some(o) => Err(Error::OwnerMoved(o.name)),
+            None => Err(Error::NotFound(format!("owner {name}"))),
+        }
     }
 
+    /// Whether `caller` acts as owner `owner_id`: it's theirs, or they're one of its org's owners
+    /// or admins (docs/orgs.md).
     pub fn owns(caller: &Caller, owner_id: &str) -> bool {
         match caller {
             Caller::Admin => true,
-            Caller::Owner { id, .. } => id == owner_id,
+            Caller::Owner { id, orgs, .. } => id == owner_id || orgs.get(owner_id).is_some_and(|o| o.manages),
             Caller::App { .. } | Caller::Anonymous => false,
         }
+    }
+
+    /// What `caller` may do to `owner_id`'s repos: everything as the owner, else their org's
+    /// permission there (`None`: what anyone may).
+    pub fn repo_permission(caller: &Caller, owner_id: &str) -> Option<crate::RepoPermission> {
+        if Self::owns(caller, owner_id) { Some(crate::RepoPermission::Admin) } else { caller.repo_permission(owner_id) }
     }
 
     /// Can `caller` manage the owner: its tokens, review apps, billing, providers, webhooks and
@@ -148,9 +164,13 @@ impl Code {
         Self::owns(caller, owner_id) && caller.agent().is_none()
     }
 
-    /// [`Self::manages`] for a repo's owner, as an error.
+    /// Whether `caller` may change `r`'s settings (rename, visibility, webhooks, delete): its
+    /// owner, or an org member with `admin` on its repos, never an agent's token. As an error.
     pub fn check_manage(&self, caller: &Caller, r: &RepoRow) -> Result<()> {
         self.check_write(caller, r)?;
+        if Self::repo_permission(caller, &r.owner_id) != Some(crate::RepoPermission::Admin) {
+            return Err(Error::Forbidden(format!("only {}'s admins change {}'s settings", r.owner, r.full_name())));
+        }
         match caller.agent() {
             Some(a) => Err(Error::Forbidden(format!("agent tokens (agent:{a}) can't change {}'s settings", r.full_name()))),
             None => Ok(()),
@@ -213,7 +233,15 @@ impl Code {
     pub fn find_repo(&self, owner: &str, name: &str) -> Result<RepoRow> {
         let name = name.strip_suffix(".git").unwrap_or(name);
         let not_found = || Error::NotFound(format!("repository {owner}/{name}"));
-        let o = self.db.owner(owner)?.ok_or_else(not_found)?;
+        let Some(o) = self.db.owner(owner)? else {
+            // An owner renamed away from this name (an org, docs/orgs.md): its repos are where
+            // they are under its name now.
+            let o = self.db.owner_moved(owner)?.ok_or_else(not_found)?;
+            return match self.find_repo(&o.name, name) {
+                Ok(r) => Err(Error::Moved(r.full_name())),
+                Err(e) => Err(e),
+            };
+        };
         if let Some(r) = self.db.repo(&o.id, name)? {
             return Ok(r);
         }
@@ -242,7 +270,7 @@ impl Code {
         match caller {
             // A review app reads the repos it's installed on (private ones too).
             Caller::App { owner_id, repos, .. } if *owner_id == r.owner_id && (repos.is_empty() || repos.contains(&r.id)) => true,
-            _ => r.visibility == Visibility::Public || Self::owns(caller, &r.owner_id),
+            _ => r.visibility == Visibility::Public || Self::repo_permission(caller, &r.owner_id).is_some(),
         }
     }
 
@@ -285,7 +313,7 @@ impl Code {
 
     pub fn check_write(&self, caller: &Caller, r: &RepoRow) -> Result<()> {
         match caller {
-            _ if Self::owns(caller, &r.owner_id) => Ok(()),
+            _ if Self::repo_permission(caller, &r.owner_id) >= Some(crate::RepoPermission::Write) => Ok(()),
             Caller::Anonymous => Err(Error::Unauthorized),
             _ => Err(Error::Forbidden(format!("no write access to {}", r.full_name()))),
         }

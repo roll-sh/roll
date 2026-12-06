@@ -1,0 +1,1092 @@
+//! Organisations (docs/orgs.md): an org owns projects (its namespace, `org_…`) and, through its
+//! roll code owner, repositories; its members have a role (`owner`, `admin`, `member`), and every
+//! member has the org's base permissions on its repos and projects.
+//!
+//! An org membership is a membership of the org itself as roll-access sees it
+//! (`roll_auth::roles::rules` gives an `org_` id the workspace rules only), plus one per project in
+//! the org's namespace ([`Workspace::memberships_of`]), so a person's session decides org routes
+//! and org projects exactly as it decides any project's. Every read-then-write is one
+//! `code_sql` write; anything another product keeps (the org's roll code owner) goes through
+//! [`OrgOwners`], outside the write, with what it did undone when the write fails.
+
+use crate::members::{self, Actor, hash_token, normal_email, random, record};
+use crate::{Error, Refusal, Result, Scope, Workspace, load, name_free, owner_of};
+use code_sql::{Conn, OptionalExtension, params};
+use roll_auth::roles::{self, Role};
+use roll_auth::scope::Action;
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::collections::HashSet;
+
+pub(crate) const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS orgs (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    display_name TEXT NOT NULL,
+    code_owner TEXT,
+    base_repo TEXT NOT NULL DEFAULT 'read',
+    base_project TEXT NOT NULL DEFAULT 'viewer',
+    created_by TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS org_names (
+    name TEXT PRIMARY KEY,
+    org_id TEXT NOT NULL
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS org_members (
+    org_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    added_by TEXT NOT NULL,
+    added_at INTEGER NOT NULL,
+    PRIMARY KEY (org_id, user_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS org_members_user ON org_members (user_id);
+CREATE TABLE IF NOT EXISTS org_invites (
+    id TEXT PRIMARY KEY,
+    org_id TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    user_id TEXT,
+    email TEXT,
+    role TEXT NOT NULL,
+    state TEXT NOT NULL,
+    created_by TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    used_by TEXT,
+    used_at INTEGER
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS org_invites_org ON org_invites (org_id);
+CREATE INDEX IF NOT EXISTS org_invites_user ON org_invites (user_id);
+CREATE INDEX IF NOT EXISTS org_invites_email ON org_invites (email);
+";
+
+/// The longest org name: a roll code owner's.
+pub const NAME_MAX: usize = 39;
+/// The most members an org has.
+pub const MEMBERS_MAX: i64 = 5_000;
+/// The most orgs a person is in.
+pub const ORGS_MAX: i64 = 100;
+/// The most pending invites an org has.
+pub const INVITES_MAX: i64 = 500;
+
+/// `(project, role as stored)` for every project of `?1`'s orgs they reach: an owner or admin
+/// always, a member while the org's base project role isn't `none` (`groups::REACHES` asks the
+/// same of one project).
+pub(crate) const PROJECT_ROLES: &str = "SELECT p.id, CASE om.role WHEN 'owner' THEN 'owner' WHEN 'admin' THEN 'admin' ELSE o.base_project END FROM org_members om JOIN orgs o ON o.id = om.org_id JOIN projects p ON p.owner = om.org_id WHERE om.user_id = ?1 AND (om.role <> 'member' OR o.base_project <> 'none')";
+
+/// A role in an org, weakest first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OrgRole {
+    Member,
+    Admin,
+    Owner,
+}
+
+impl OrgRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OrgRole::Member => "member",
+            OrgRole::Admin => "admin",
+            OrgRole::Owner => "owner",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<OrgRole> {
+        match s {
+            "member" => Ok(OrgRole::Member),
+            "admin" => Ok(OrgRole::Admin),
+            "owner" => Ok(OrgRole::Owner),
+            _ => Err(Error::BadRequest(format!("unknown org role {s:?}: one of member, admin, owner"))),
+        }
+    }
+
+    /// The project role whose rules it has on the org itself (`roll_auth::roles::ORG_PREFIX`).
+    pub fn rules_role(self) -> Role {
+        match self {
+            OrgRole::Member => Role::Viewer,
+            OrgRole::Admin => Role::Admin,
+            OrgRole::Owner => Role::Owner,
+        }
+    }
+
+    fn stored(s: &str) -> OrgRole {
+        OrgRole::parse(s).unwrap_or(OrgRole::Member)
+    }
+}
+
+/// What every member may do to the org's repos.
+pub const REPO_PERMISSIONS: [&str; 4] = ["none", "read", "write", "admin"];
+/// The role every member has on the org's projects.
+pub const PROJECT_ROLES_BASE: [&str; 4] = ["none", "viewer", "developer", "admin"];
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Org {
+    /// `org_…`, never reused.
+    pub id: String,
+    pub name: String,
+    pub display_name: String,
+    /// The billing seam's kind: always `org` here (a person's own namespace is `person`).
+    pub kind: &'static str,
+    /// Its roll code owner (`own_…`), when roll code runs here.
+    pub code_owner: Option<String>,
+    pub base_repo_permission: String,
+    pub base_project_role: String,
+    pub created_by: String,
+    pub created_at: i64,
+    /// The caller's role, when they're a member.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<OrgRole>,
+    pub members: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct OrgMember {
+    pub org: String,
+    pub user: String,
+    pub handle: String,
+    /// Shown only to the org's admins.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    pub role: OrgRole,
+    pub added_by: String,
+    pub added_at: i64,
+    /// Their account can't sign in now: they count for nothing, the last owner rule included.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub inactive: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct OrgInvite {
+    /// `oin_…`
+    pub id: String,
+    pub org: String,
+    pub org_name: String,
+    /// The person it's for, by handle (an invite by handle), or `null`.
+    pub handle: Option<String>,
+    /// The address it's for (an invite by email), or `null`.
+    pub email: Option<String>,
+    pub role: OrgRole,
+    pub state: String,
+    pub created_by: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+}
+
+/// What a person reaches of one org's roll code owner, for roll code (`code_control::OrgReach`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OrgReach {
+    pub org: String,
+    /// The org's roll code owner (`own_…`).
+    pub code_owner: String,
+    pub role: OrgRole,
+    /// `none`, `read`, `write` or `admin`.
+    pub base_repo: String,
+}
+
+/// Whose a namespace is, for billing (docs/orgs.md, "The billing seam"): a project's `owner` as
+/// the account it will be billed to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Namespace {
+    /// roll's own (the operator's projects).
+    Operator,
+    /// A person's own namespace, their "personal org": `usr_…`.
+    Person(String),
+    /// An org: `org_…`.
+    Org(String),
+}
+
+impl Namespace {
+    pub fn of(owner: &str) -> Namespace {
+        match owner {
+            "" => Namespace::Operator,
+            o if o.starts_with(roles::ORG_PREFIX) => Namespace::Org(o.into()),
+            o => Namespace::Person(o.into()),
+        }
+    }
+
+    /// `operator`, `person` or `org`.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Namespace::Operator => "operator",
+            Namespace::Person(_) => "person",
+            Namespace::Org(_) => "org",
+        }
+    }
+}
+
+/// An org's roll code owner, kept by roll code (rolld answers). Each is called outside the
+/// workspace's write; a refusal is answered as it is.
+pub trait OrgOwners: Send + Sync {
+    /// Whether `name` may be a new org's: a valid owner name, not reserved, not a person's handle,
+    /// not another roll code owner's.
+    fn check_name(&self, name: &str) -> std::result::Result<(), Refusal>;
+    /// Make the org's roll code owner (kind `org`): its id.
+    fn create(&self, name: &str, display_name: &str) -> std::result::Result<String, Refusal>;
+    /// Rename it (its old name redirects).
+    fn rename(&self, code_owner: &str, name: &str) -> std::result::Result<(), Refusal>;
+    /// How many repositories it holds.
+    fn repos(&self, code_owner: &str) -> std::result::Result<u64, Refusal>;
+    /// Delete it (it holds no repositories).
+    fn delete(&self, code_owner: &str) -> std::result::Result<(), Refusal>;
+}
+
+/// What [`Workspace::update_org`] changes: `None` leaves a field.
+#[derive(Clone, Debug, Default)]
+pub struct OrgChange {
+    pub name: Option<String>,
+    pub display_name: Option<String>,
+    pub base_repo_permission: Option<String>,
+    pub base_project_role: Option<String>,
+}
+
+/// 1–39 characters of `[a-z0-9-]`, not starting or ending with `-`, no `--` (a roll code owner's
+/// name; roll code's own check, with its reserved names, is [`OrgOwners::check_name`]).
+pub fn check_name(name: &str) -> Result<String> {
+    let n = name.trim().to_ascii_lowercase();
+    let ok = (1..=NAME_MAX).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') && !n.starts_with('-') && !n.ends_with('-') && !n.contains("--");
+    if ok {
+        Ok(n)
+    } else {
+        Err(Error::BadRequest(format!("an org name is 1–{NAME_MAX} characters of a-z, 0-9 and -, not starting or ending with - and without --")))
+    }
+}
+
+fn check_display(d: &str) -> Result<String> {
+    let d = d.trim();
+    if d.chars().count() > 100 || d.chars().any(char::is_control) {
+        return Err(Error::BadRequest("a display name is at most 100 characters, no control characters".into()));
+    }
+    Ok(d.to_string())
+}
+
+fn check_base(value: &str, allowed: &[&str], what: &str) -> Result<()> {
+    if allowed.contains(&value) { Ok(()) } else { Err(Error::BadRequest(format!("{what} is one of {}", allowed.join(", ")))) }
+}
+
+fn no_org(r: &str) -> Error {
+    Error::NotFound(format!("no org {r}"))
+}
+
+const ORG_COLUMNS: &str = "o.id, o.name, o.display_name, o.code_owner, o.base_repo, o.base_project, o.created_by, o.created_at, (SELECT COUNT(*) FROM org_members c WHERE c.org_id = o.id)";
+
+fn org_row(r: &code_sql::Row<'_>) -> code_sql::Result<Org> {
+    let role: Option<String> = r.get(9)?;
+    Ok(Org {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        display_name: r.get(2)?,
+        kind: "org",
+        code_owner: r.get(3)?,
+        base_repo_permission: r.get(4)?,
+        base_project_role: r.get(5)?,
+        created_by: r.get(6)?,
+        created_at: r.get(7)?,
+        role: role.as_deref().map(OrgRole::stored),
+        members: r.get(8)?,
+    })
+}
+
+/// An org by its id, its name, or a name it had: `(id, the name it has now when `r` is an old one)`.
+fn locate(c: &Conn<'_>, r: &str) -> Result<Option<(String, Option<String>)>> {
+    if r.starts_with(roles::ORG_PREFIX) {
+        return Ok(c.query_row("SELECT id FROM orgs WHERE id = ?", [r], |x| x.get::<_, String>(0)).optional()?.map(|id| (id, None)));
+    }
+    let name = r.trim().to_ascii_lowercase();
+    if let Some(id) = c.query_row("SELECT id FROM orgs WHERE name = ?", [name.as_str()], |x| x.get::<_, String>(0)).optional()? {
+        return Ok(Some((id, None)));
+    }
+    Ok(c.query_row("SELECT o.id, o.name FROM org_names n JOIN orgs o ON o.id = n.org_id WHERE n.name = ?", [name.as_str()], |x| Ok((x.get::<_, String>(0)?, x.get::<_, String>(1)?)))
+        .optional()?
+        .map(|(id, now)| (id, Some(now))))
+}
+
+/// `user`'s role in `org`.
+pub(crate) fn role_in(c: &Conn<'_>, org: &str, user: &str) -> Result<Option<OrgRole>> {
+    let r: Option<String> = c.query_row("SELECT role FROM org_members WHERE org_id = ? AND user_id = ?", [org, user], |x| x.get(0)).optional()?;
+    Ok(r.as_deref().map(OrgRole::stored))
+}
+
+/// The org `r` names, if `scope` sees it (a person who isn't in it gets a 404, as if it didn't
+/// exist). An old name answers [`Error::Moved`] to those who see the org.
+fn org_for(c: &Conn<'_>, scope: Scope<'_>, r: &str) -> Result<String> {
+    let Some((id, moved)) = locate(c, r)? else { return Err(no_org(r)) };
+    if let Scope::Member(user) = scope
+        && role_in(c, &id, user)?.is_none()
+    {
+        return Err(no_org(r));
+    }
+    match moved {
+        Some(now) => Err(Error::Moved(now)),
+        None => Ok(id),
+    }
+}
+
+fn load_org(c: &Conn<'_>, id: &str, user: Option<&str>) -> Result<Org> {
+    let role = if user.is_some() { "(SELECT m.role FROM org_members m WHERE m.org_id = o.id AND m.user_id = ?2)" } else { "NULL" };
+    let sql = format!("SELECT {ORG_COLUMNS}, {role} FROM orgs o WHERE o.id = ?1");
+    let org = match user {
+        Some(u) => c.query_row(&sql, [id, u], org_row).optional()?,
+        None => c.query_row(&sql, [id], org_row).optional()?,
+    };
+    org.ok_or_else(|| no_org(id))
+}
+
+/// The org's owners who can sign in, from `owners` (read before the write).
+fn keeps_an_owner(c: &Conn<'_>, org: &str, leaving: &str, signing: &HashSet<String>) -> Result<()> {
+    let owners: Vec<String> = c.query("SELECT user_id FROM org_members WHERE org_id = ? AND role = 'owner'", [org], |r| r.get(0))?;
+    if owners.iter().any(|o| o != leaving && signing.contains(o)) {
+        return Ok(());
+    }
+    Err(Error::LastOwner("the org would have no owner who can sign in: make someone else an owner first".into()))
+}
+
+/// The projects in `org`'s namespace, with the org itself first: what a person who loses (some of)
+/// their role there may have lost (`org.lost`, as a group's `group.lost`).
+fn reach_of(c: &Conn<'_>, org: &str) -> Result<Vec<String>> {
+    let mut out = vec![org.to_string()];
+    out.extend(c.query::<String>("SELECT id FROM projects WHERE owner = ? ORDER BY id", [org], |r| r.get(0))?);
+    Ok(out)
+}
+
+fn lost(c: &Conn<'_>, now: i64, org: &str, actor: &Actor, user: &str) -> Result<()> {
+    let projects = reach_of(c, org)?;
+    record(c, now, "org.lost", org, actor, Some(user), json!({ "projects": projects }))
+}
+
+fn invite_rows(c: &Conn<'_>, filter: &str, p: impl code_sql::Params) -> Result<Vec<(OrgInvite, Option<String>)>> {
+    Ok(c.query(
+        &format!("SELECT i.id, i.org_id, o.name, i.user_id, i.email, i.role, i.state, i.created_by, i.created_at, i.expires_at FROM org_invites i JOIN orgs o ON o.id = i.org_id WHERE {filter} ORDER BY i.created_at, i.id"),
+        p,
+        |r| {
+            let role: String = r.get(5)?;
+            let invite = OrgInvite { id: r.get(0)?, org: r.get(1)?, org_name: r.get(2)?, handle: None, email: r.get(4)?, role: OrgRole::stored(&role), state: r.get(6)?, created_by: r.get(7)?, created_at: r.get(8)?, expires_at: r.get(9)? };
+            Ok((invite, r.get::<_, Option<String>>(3)?))
+        },
+    )?)
+}
+
+/// A pending invite as an answer reads it.
+struct Pending {
+    id: String,
+    org: String,
+    user: Option<String>,
+    email: Option<String>,
+    role: String,
+    expires_at: i64,
+    created_by: String,
+}
+
+fn pending(c: &Conn<'_>, key: &str) -> Result<Option<Pending>> {
+    let (filter, value) = if key.starts_with("oin_") { ("id", key.to_string()) } else { ("token_hash", hash_token(key)) };
+    Ok(c.query_row(&format!("SELECT id, org_id, user_id, email, role, expires_at, created_by FROM org_invites WHERE {filter} = ? AND state = 'pending'"), [value.as_str()], |r| {
+        Ok(Pending { id: r.get(0)?, org: r.get(1)?, user: r.get(2)?, email: r.get(3)?, role: r.get(4)?, expires_at: r.get(5)?, created_by: r.get(6)? })
+    })
+    .optional()?)
+}
+
+impl Pending {
+    fn for_person(&self, user: &str, email: Option<&str>) -> bool {
+        match (&self.user, &self.email) {
+            (Some(u), _) => u == user,
+            (None, Some(e)) => email.is_some_and(|m| m == e),
+            (None, None) => false,
+        }
+    }
+}
+
+impl Workspace {
+    /// Who keeps an org's roll code owner (set once, by rolld).
+    pub fn set_org_owners(&self, owners: std::sync::Arc<dyn OrgOwners>) {
+        let _ = self.org_owners.set(owners);
+    }
+
+    /// `actor` with their session's rules when the request carried no grant (a person's own route,
+    /// which rolld's gate only watches): what their memberships allow now.
+    pub(crate) fn with_session(&self, mut actor: Actor) -> Result<Actor> {
+        if let (Some(u), None) = (actor.user.clone(), &actor.grant) {
+            actor.grant = Some(roles::session_scope(&self.memberships_of(&u)?));
+        }
+        Ok(actor)
+    }
+
+    /// The org `r` names (its id, its name, or a name it had), for rolld's gate: `None` when
+    /// there's none.
+    pub fn org_id(&self, r: &str) -> Result<Option<String>> {
+        self.db.read(|c| Ok(locate(c, r)?.map(|(id, _)| id)))
+    }
+
+    /// The orgs `scope` sees, by name: a person's own, every one for the operator.
+    pub fn orgs(&self, scope: Scope<'_>) -> Result<Vec<Org>> {
+        self.db.read(|c| {
+            Ok(match scope {
+                Scope::All => c.query(&format!("SELECT {ORG_COLUMNS}, NULL FROM orgs o ORDER BY o.name"), (), org_row)?,
+                Scope::Member(u) => c.query(&format!("SELECT {ORG_COLUMNS}, m.role FROM orgs o JOIN org_members m ON m.org_id = o.id WHERE m.user_id = ? ORDER BY o.name"), [u], org_row)?,
+            })
+        })
+    }
+
+    pub fn org(&self, scope: Scope<'_>, r: &str) -> Result<Org> {
+        self.db.read(|c| {
+            let id = org_for(c, scope, r)?;
+            load_org(c, &id, scope_user(scope))
+        })
+    }
+
+    /// A new org named `name`, with `maker` (a person) its first owner; the operator's has no
+    /// members until someone is invited. Its roll code owner is made first, and removed again if
+    /// the org can't be written.
+    pub fn create_org(&self, actor: &Actor, maker: Option<&str>, name: &str, display_name: Option<&str>) -> Result<Org> {
+        let name = check_name(name)?;
+        let display = check_display(display_name.unwrap_or(""))?;
+        let display = if display.is_empty() { name.clone() } else { display };
+        let hook = self.org_owners.get().cloned();
+        let now = self.db.now_ms()?;
+        self.db.read(|c| {
+            if c.query_row("SELECT 1 FROM orgs WHERE name = ?", [name.as_str()], |r| r.get::<_, i64>(0)).optional()?.is_some() {
+                return Err(Error::Conflict(format!("{name} is taken")));
+            }
+            if let Some(u) = maker {
+                let n: i64 = c.query_row("SELECT COUNT(*) FROM org_members WHERE user_id = ?", [u], |r| r.get(0))?;
+                if n >= ORGS_MAX {
+                    return Err(Error::Limit(format!("a person is in at most {ORGS_MAX} orgs")));
+                }
+            }
+            Ok(())
+        })?;
+        if let Some(h) = &hook {
+            h.check_name(&name).map_err(Error::Refused)?;
+        }
+        let code_owner = hook.as_ref().map(|h| h.create(&name, &display)).transpose().map_err(Error::Refused)?;
+        let id = format!("org_{}", random(12));
+        let made = self.db.write(|c| {
+            if c.query_row("SELECT 1 FROM orgs WHERE name = ?", [name.as_str()], |r| r.get::<_, i64>(0)).optional()?.is_some() {
+                return Err(Error::Conflict(format!("{name} is taken")));
+            }
+            // A name an org had before is free for a new one: its redirect ends.
+            c.execute("DELETE FROM org_names WHERE name = ?", [name.as_str()])?;
+            c.execute(
+                "INSERT INTO orgs (id, name, display_name, code_owner, base_repo, base_project, created_by, created_at) VALUES (?, ?, ?, ?, 'read', 'viewer', ?, ?)",
+                params![id, name, display, code_owner, actor.id, now],
+            )?;
+            if let Some(u) = maker {
+                c.execute("INSERT INTO org_members (org_id, user_id, role, added_by, added_at) VALUES (?, ?, 'owner', ?, ?)", params![id, u, u, now])?;
+            }
+            record(c, now, "org.create", &id, actor, maker, json!({ "name": name, "code_owner": code_owner }))?;
+            load_org(c, &id, maker)
+        });
+        if made.is_err()
+            && let (Some(h), Some(o)) = (&hook, &code_owner)
+            && let Err(e) = h.delete(o)
+        {
+            tracing::warn!(code_owner = %o, error = %e.message, "workspace: an org that wasn't made left its roll code owner");
+        }
+        self.run_events();
+        made
+    }
+
+    /// Change what `change` names: the org's admins. A rename renames its roll code owner too, and
+    /// the old name redirects until another org takes it.
+    pub fn update_org(&self, actor: &Actor, r: &str, change: &OrgChange) -> Result<Org> {
+        let name = change.name.as_deref().map(check_name).transpose()?;
+        let display = change.display_name.as_deref().map(check_display).transpose()?;
+        if let Some(b) = &change.base_repo_permission {
+            check_base(b, &REPO_PERMISSIONS, "base_repo_permission")?;
+        }
+        if let Some(b) = &change.base_project_role {
+            check_base(b, &PROJECT_ROLES_BASE, "base_project_role")?;
+        }
+        let (id, old, code_owner) = self.db.read(|c| {
+            let id = org_for(c, actor.scope(), r)?;
+            let (old, code_owner): (String, Option<String>) = c.query_row("SELECT name, code_owner FROM orgs WHERE id = ?", [id.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            Ok::<_, Error>((id, old, code_owner))
+        })?;
+        if !actor.allowed(&id, Action::Admin) {
+            return Err(Error::Forbidden("only the org's owners and admins change it".into()));
+        }
+        let rename = name.filter(|n| *n != old);
+        let hook = self.org_owners.get().cloned();
+        if let Some(n) = &rename {
+            if self.db.read(|c| Ok::<_, Error>(c.query_row("SELECT 1 FROM orgs WHERE name = ?", [n.as_str()], |r| r.get::<_, i64>(0)).optional()?))?.is_some() {
+                return Err(Error::Conflict(format!("{n} is taken")));
+            }
+            if let (Some(h), Some(o)) = (&hook, &code_owner) {
+                h.check_name(n).map_err(Error::Refused)?;
+                h.rename(o, n).map_err(Error::Refused)?;
+            }
+        }
+        let now = self.db.now_ms()?;
+        let user = actor.user.clone();
+        let done = self.db.write(|c| {
+            let current: String = c.query_row("SELECT name FROM orgs WHERE id = ?", [id.as_str()], |r| r.get(0)).optional()?.ok_or_else(|| no_org(r))?;
+            if let Some(n) = &rename {
+                if c.query_row("SELECT 1 FROM orgs WHERE name = ? AND id <> ?", [n.as_str(), id.as_str()], |r| r.get::<_, i64>(0)).optional()?.is_some() {
+                    return Err(Error::Conflict(format!("{n} is taken")));
+                }
+                c.execute("UPDATE orgs SET name = ? WHERE id = ?", [n.as_str(), id.as_str()])?;
+                c.execute("DELETE FROM org_names WHERE name = ?", [n.as_str()])?;
+                c.execute("INSERT INTO org_names (name, org_id) VALUES (?, ?) ON CONFLICT (name) DO UPDATE SET org_id = excluded.org_id", [current.as_str(), id.as_str()])?;
+                record(c, now, "org.rename", &id, actor, None, json!({ "old": current, "new": n }))?;
+            }
+            let mut fields = serde_json::Map::new();
+            if let Some(d) = &display {
+                let d = if d.is_empty() { rename.clone().unwrap_or(current.clone()) } else { d.clone() };
+                c.execute("UPDATE orgs SET display_name = ? WHERE id = ?", [d.as_str(), id.as_str()])?;
+                fields.insert("display_name".into(), json!(d));
+            }
+            if let Some(b) = &change.base_repo_permission {
+                c.execute("UPDATE orgs SET base_repo = ? WHERE id = ?", [b.as_str(), id.as_str()])?;
+                fields.insert("base_repo_permission".into(), json!(b));
+            }
+            if let Some(b) = &change.base_project_role {
+                c.execute("UPDATE orgs SET base_project = ? WHERE id = ?", [b.as_str(), id.as_str()])?;
+                fields.insert("base_project_role".into(), json!(b));
+            }
+            if !fields.is_empty() {
+                record(c, now, "org.update", &id, actor, None, Value::Object(fields))?;
+            }
+            load_org(c, &id, user.as_deref())
+        });
+        if done.is_err()
+            && let (Some(_), Some(h), Some(o)) = (&rename, &hook, &code_owner)
+            && let Err(e) = h.rename(o, &old)
+        {
+            tracing::warn!(code_owner = %o, error = %e.message, "workspace: an org's rename failed after its roll code owner's; it keeps the new name");
+        }
+        self.run_events();
+        done
+    }
+
+    /// Delete an org: its owners, only when it's empty (no projects, kept or live, and no repos).
+    /// Its members, invites and roll code owner go with it.
+    pub fn delete_org(&self, actor: &Actor, r: &str) -> Result<()> {
+        let (id, code_owner) = self.db.read(|c| {
+            let id = org_for(c, actor.scope(), r)?;
+            let code_owner: Option<String> = c.query_row("SELECT code_owner FROM orgs WHERE id = ?", [id.as_str()], |r| r.get(0))?;
+            Ok::<_, Error>((id, code_owner))
+        })?;
+        if !actor.allowed(&id, Action::Delete) {
+            return Err(Error::Forbidden("only the org's owners delete it".into()));
+        }
+        let not_empty = |what: String| Error::Refused(Refusal { status: 409, code: "not_empty".into(), message: format!("the org still has {what}: move or delete it first") });
+        let hook = self.org_owners.get().cloned();
+        if let (Some(h), Some(o)) = (&hook, &code_owner) {
+            let n = h.repos(o).map_err(Error::Refused)?;
+            if n > 0 {
+                return Err(not_empty(format!("{n} repositor{}", if n == 1 { "y" } else { "ies" })));
+            }
+        }
+        let now = self.db.now_ms()?;
+        self.db.write(|c| {
+            let projects: Vec<String> = c.query("SELECT name FROM projects WHERE owner = ?1 UNION SELECT name FROM deleted_projects WHERE owner = ?1 ORDER BY 1", [id.as_str()], |r| r.get(0))?;
+            if !projects.is_empty() {
+                return Err(not_empty(format!("project{} {}", if projects.len() == 1 { "" } else { "s" }, projects.join(", "))));
+            }
+            let members: Vec<String> = c.query("SELECT user_id FROM org_members WHERE org_id = ?", [id.as_str()], |r| r.get(0))?;
+            for m in &members {
+                record(c, now, "org.lost", &id, actor, Some(m), json!({ "projects": [id] }))?;
+            }
+            for t in ["org_members", "org_invites", "org_names"] {
+                c.execute(&format!("DELETE FROM {t} WHERE org_id = ?"), [id.as_str()])?;
+            }
+            c.execute("DELETE FROM orgs WHERE id = ?", [id.as_str()])?;
+            record(c, now, "org.delete", &id, actor, None, json!({ "code_owner": code_owner }))?;
+            Ok(())
+        })?;
+        if let (Some(h), Some(o)) = (&hook, &code_owner)
+            && let Err(e) = h.delete(o)
+        {
+            tracing::warn!(code_owner = %o, error = %e.message, "workspace: a deleted org's roll code owner stayed");
+        }
+        self.run_events();
+        Ok(())
+    }
+
+    /// The org's members. Emails only for its admins.
+    pub fn org_members(&self, actor: &Actor, r: &str) -> Result<Vec<OrgMember>> {
+        let (id, rows) = self.db.read(|c| {
+            let id = org_for(c, actor.scope(), r)?;
+            let rows: Vec<(String, String, String, i64)> = c.query("SELECT user_id, role, added_by, added_at FROM org_members WHERE org_id = ? ORDER BY added_at, user_id", [id.as_str()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+            Ok::<_, Error>((id, rows))
+        })?;
+        let emails = actor.allowed(&id, Action::Admin);
+        Ok(rows.into_iter().map(|(user, role, added_by, added_at)| self.org_member(&id, user, OrgRole::stored(&role), added_by, added_at, emails)).collect())
+    }
+
+    fn org_member(&self, org: &str, user: String, role: OrgRole, added_by: String, added_at: i64, emails: bool) -> OrgMember {
+        let p = self.person(&user);
+        OrgMember {
+            org: org.into(),
+            handle: p.as_ref().map_or_else(|| user.clone(), |p| p.handle.clone()),
+            email: p.as_ref().and_then(|p| p.email.clone()).filter(|_| emails),
+            inactive: p.is_none(),
+            user,
+            role,
+            added_by,
+            added_at,
+        }
+    }
+
+    fn org_member_now(&self, org: &str, user: &str, emails: bool) -> Result<OrgMember> {
+        let row: Option<(String, String, i64)> = self.db.read(|c| Ok::<_, Error>(c.query_row("SELECT role, added_by, added_at FROM org_members WHERE org_id = ? AND user_id = ?", [org, user], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?))?;
+        let (role, added_by, added_at) = row.ok_or_else(|| Error::NotFound(format!("{user} isn't in the org")))?;
+        Ok(self.org_member(org, user.into(), OrgRole::stored(&role), added_by, added_at, emails))
+    }
+
+    /// The org's owners who can sign in now (looked up before a write: accounts are another
+    /// database's).
+    fn signing_org_owners(&self, org: &str) -> Result<HashSet<String>> {
+        let owners: Vec<String> = self.db.read(|c| Ok::<_, Error>(c.query("SELECT user_id FROM org_members WHERE org_id = ? AND role = 'owner'", [org], |r| r.get(0))?))?;
+        Ok(owners.into_iter().filter(|o| self.person(o).is_some()).collect())
+    }
+
+    /// Change `user`'s role in the org: the old and the new role must both be the actor's to give.
+    pub fn set_org_role(&self, actor: &Actor, r: &str, user: &str, role: &str) -> Result<OrgMember> {
+        let role = OrgRole::parse(role)?;
+        let id = self.db.read(|c| org_for(c, actor.scope(), r))?;
+        let signing = self.signing_org_owners(&id)?;
+        let now = self.db.now_ms()?;
+        self.db.write(|c| {
+            let Some(old) = role_in(c, &id, user)? else { return Err(Error::NotFound(format!("{user} isn't in the org"))) };
+            if !actor.may_grant(&id, old.rules_role(), None) || !actor.may_grant(&id, role.rules_role(), None) {
+                return Err(Error::Forbidden(format!("you can't change an org {} into an {}: it's more than your own role gives", old.as_str(), role.as_str())));
+            }
+            if old == OrgRole::Owner && role != OrgRole::Owner {
+                keeps_an_owner(c, &id, user, &signing)?;
+            }
+            c.execute("UPDATE org_members SET role = ? WHERE org_id = ? AND user_id = ?", [role.as_str(), id.as_str(), user])?;
+            record(c, now, "org.role", &id, actor, Some(user), json!({ "old": old, "new": role }))?;
+            if role < old {
+                lost(c, now, &id, actor, user)?;
+            }
+            Ok(())
+        })?;
+        self.run_events();
+        self.org_member_now(&id, user, true)
+    }
+
+    /// Take `user` out of the org (the actor must be able to give their role), or, when `user` is
+    /// the actor, leave it.
+    pub fn remove_org_member(&self, actor: &Actor, r: &str, user: &str) -> Result<()> {
+        let leaving = actor.user.as_deref() == Some(user);
+        let id = self.db.read(|c| org_for(c, actor.scope(), r))?;
+        let signing = self.signing_org_owners(&id)?;
+        let now = self.db.now_ms()?;
+        self.db.write(|c| {
+            let Some(old) = role_in(c, &id, user)? else { return Err(Error::NotFound(format!("{user} isn't in the org"))) };
+            if !leaving && !actor.may_grant(&id, old.rules_role(), None) {
+                return Err(Error::Forbidden(format!("you can't remove an org {}: it's more than your own role gives", old.as_str())));
+            }
+            if old == OrgRole::Owner {
+                keeps_an_owner(c, &id, user, &signing)?;
+            }
+            c.execute("DELETE FROM org_members WHERE org_id = ? AND user_id = ?", [id.as_str(), user])?;
+            // Their pending invites stay, and stop working: an accept asks the inviter's rights now.
+            record(c, now, if leaving { "org.leave" } else { "org.remove" }, &id, actor, Some(user), json!({ "role": old }))?;
+            lost(c, now, &id, actor, user)
+        })?;
+        self.run_events();
+        Ok(())
+    }
+
+    /// Invite a person by `handle`, or an address by `email`, into the org as `role`: the link
+    /// (with its token) is in the answer once, and mailed.
+    pub fn org_invite(&self, actor: &Actor, r: &str, handle: Option<&str>, email: Option<&str>, role: &str) -> Result<(OrgInvite, String)> {
+        let role = OrgRole::parse(role)?;
+        let (user, email, shown_handle) = match (handle.map(str::trim).filter(|h| !h.is_empty()), email.map(str::trim).filter(|e| !e.is_empty())) {
+            (Some(h), None) => {
+                let h = h.trim_start_matches('@').to_ascii_lowercase();
+                let user = self.people.get().and_then(|p| p.user_by_handle(&h)).ok_or_else(|| Error::NotFound(format!("no one is called {h}")))?;
+                (Some(user), None, Some(h))
+            }
+            (None, Some(e)) => (None, Some(normal_email(e)?), None),
+            _ => return Err(Error::BadRequest("an invite names a handle or an email, one of them".into())),
+        };
+        let id = self.db.read(|c| org_for(c, actor.scope(), r))?;
+        if !actor.may_grant(&id, role.rules_role(), None) {
+            return Err(Error::Forbidden(format!("you can't invite an org {}: it's more than your own role gives", role.as_str())));
+        }
+        let me = actor.user.as_deref();
+        let my_email = me.and_then(|u| self.person(u)).and_then(|p| p.email).map(|e| e.to_ascii_lowercase());
+        if (user.is_some() && user.as_deref() == me) || (email.is_some() && email == my_email) {
+            return Err(Error::Forbidden("you can't invite yourself".into()));
+        }
+        // Mailed to the person's own address for an invite by handle.
+        let mail_to = match &user {
+            Some(u) => self.person(u).and_then(|p| p.email),
+            None => email.clone(),
+        };
+        let token = roll_auth::credentials::new_secret("rlv_");
+        let invite = format!("oin_{}", random(12));
+        let now = self.db.now_ms()?;
+        let expires = now + members::INVITE_TTL_MS;
+        let name = self.db.write(|c| {
+            let name: String = c.query_row("SELECT name FROM orgs WHERE id = ?", [id.as_str()], |r| r.get(0)).optional()?.ok_or_else(|| no_org(r))?;
+            if let Some(u) = &user
+                && role_in(c, &id, u)?.is_some()
+            {
+                return Err(Error::Conflict("they're in the org already: change their role instead".into()));
+            }
+            let pending: i64 = c.query_row("SELECT COUNT(*) FROM org_invites WHERE org_id = ? AND state = 'pending' AND expires_at > ?", params![id, now], |r| r.get(0))?;
+            if pending >= INVITES_MAX {
+                return Err(Error::Limit(format!("an org has at most {INVITES_MAX} pending invites")));
+            }
+            // A pending invite to the same person replaced, only by someone who may give its role.
+            let same: Vec<(String, String)> = c.query(
+                "SELECT id, role FROM org_invites WHERE org_id = ?1 AND state = 'pending' AND ((?2 IS NOT NULL AND user_id = ?2) OR (?3 IS NOT NULL AND email = ?3))",
+                params![id, user, email],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            for (old, old_role) in &same {
+                if !actor.may_grant(&id, OrgRole::stored(old_role).rules_role(), None) {
+                    return Err(Error::Conflict(format!("they have a pending invite as {old_role}, which is more than your own role gives")));
+                }
+                c.execute("UPDATE org_invites SET state = 'revoked' WHERE id = ?", [old.as_str()])?;
+                record(c, now, "org.invite_revoke", &id, actor, None, json!({ "invite": old, "why": "replaced" }))?;
+            }
+            c.execute(
+                "INSERT INTO org_invites (id, org_id, token_hash, user_id, email, role, state, created_by, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)",
+                params![invite, id, hash_token(&token), user, email, role.as_str(), actor.id, now, expires],
+            )?;
+            record(c, now, "org.invite", &id, actor, user.as_deref(), json!({ "invite": invite, "email": email, "role": role }))?;
+            Ok(name)
+        })?;
+        self.run_events();
+        let url = self.mail_org_invite(mail_to.as_deref(), &name, role, &token);
+        let out = OrgInvite { id: invite, org: id, org_name: name, handle: shown_handle, email, role, state: "pending".into(), created_by: actor.id.clone(), created_at: now, expires_at: expires };
+        Ok((out, url))
+    }
+
+    /// An org invite's link (the token in it), mailed to `to` when there's an address.
+    fn mail_org_invite(&self, to: Option<&str>, org_name: &str, role: OrgRole, token: &str) -> String {
+        let url = format!("{}/app/invites?org_invite={token}", self.web_url.get().map_or("", String::as_str));
+        if let (Some(p), Some(to)) = (self.people.get(), to) {
+            let text = format!("You're invited to the org {org_name} on roll as a {}. Sign in and accept it within 7 days:\n\n{url}\n", role.as_str());
+            p.mail(to, &format!("You're invited to {org_name} on roll"), &text);
+        }
+        url
+    }
+
+    /// Send pending invite `invite` again: a fresh link (the old one stops working) for the same
+    /// person and role, good for another 7 days, mailed again. In one write: the old invite is
+    /// revoked and its successor made, by someone who may give its role.
+    pub fn resend_org_invite(&self, actor: &Actor, r: &str, invite: &str) -> Result<(OrgInvite, String)> {
+        let token = roll_auth::credentials::new_secret("rlv_");
+        let fresh = format!("oin_{}", random(12));
+        let now = self.db.now_ms()?;
+        let expires = now + members::INVITE_TTL_MS;
+        let (org, name, user, email, role) = self.db.write(|c| {
+            let id = org_for(c, actor.scope(), r)?;
+            let found: Option<(Option<String>, Option<String>, String)> = c
+                .query_row("SELECT user_id, email, role FROM org_invites WHERE id = ? AND org_id = ? AND state = 'pending'", [invite, id.as_str()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .optional()?;
+            let Some((user, email, role)) = found else { return Err(Error::NotFound(format!("no pending invite {invite}"))) };
+            let role = OrgRole::stored(&role);
+            if !actor.may_grant(&id, role.rules_role(), None) {
+                return Err(Error::Forbidden(format!("you can't resend an invite as {}: it's more than your own role gives", role.as_str())));
+            }
+            let name: String = c.query_row("SELECT name FROM orgs WHERE id = ?", [id.as_str()], |r| r.get(0))?;
+            c.execute("UPDATE org_invites SET state = 'revoked' WHERE id = ?", [invite])?;
+            record(c, now, "org.invite_revoke", &id, actor, None, json!({ "invite": invite, "why": "resent" }))?;
+            c.execute(
+                "INSERT INTO org_invites (id, org_id, token_hash, user_id, email, role, state, created_by, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)",
+                params![fresh, id, hash_token(&token), user, email, role.as_str(), actor.id, now, expires],
+            )?;
+            record(c, now, "org.invite", &id, actor, user.as_deref(), json!({ "invite": fresh, "email": email, "role": role, "resends": invite }))?;
+            Ok((id, name, user, email, role))
+        })?;
+        self.run_events();
+        let mail_to = match &user {
+            Some(u) => self.person(u).and_then(|p| p.email),
+            None => email.clone(),
+        };
+        let url = self.mail_org_invite(mail_to.as_deref(), &name, role, &token);
+        let handle = user.as_deref().map(|u| self.handle(u));
+        let out = OrgInvite { id: fresh, org, org_name: name, handle, email, role, state: "pending".into(), created_by: actor.id.clone(), created_at: now, expires_at: expires };
+        Ok((out, url))
+    }
+
+    /// The org's pending invites (its admins), never a token.
+    pub fn org_invites(&self, actor: &Actor, r: &str) -> Result<Vec<OrgInvite>> {
+        let now = self.db.now_ms()?;
+        let (id, rows) = self.db.read(|c| {
+            let id = org_for(c, actor.scope(), r)?;
+            let rows = invite_rows(c, "i.org_id = ? AND i.state = 'pending' AND i.expires_at > ?", params![id, now])?;
+            Ok::<_, Error>((id, rows))
+        })?;
+        if !actor.allowed(&id, Action::Admin) {
+            return Err(Error::Forbidden("only the org's owners and admins see its invites".into()));
+        }
+        Ok(self.with_handles(rows))
+    }
+
+    fn with_handles(&self, rows: Vec<(OrgInvite, Option<String>)>) -> Vec<OrgInvite> {
+        rows.into_iter().map(|(mut i, user)| {
+            i.handle = user.map(|u| self.handle(&u));
+            i
+        })
+        .collect()
+    }
+
+    pub fn revoke_org_invite(&self, actor: &Actor, r: &str, invite: &str) -> Result<()> {
+        let now = self.db.now_ms()?;
+        self.db.write(|c| {
+            let id = org_for(c, actor.scope(), r)?;
+            let role: Option<String> = c.query_row("SELECT role FROM org_invites WHERE id = ? AND org_id = ? AND state = 'pending'", [invite, id.as_str()], |r| r.get(0)).optional()?;
+            let Some(role) = role else { return Err(Error::NotFound(format!("no pending invite {invite}"))) };
+            if !actor.may_grant(&id, OrgRole::stored(&role).rules_role(), None) {
+                return Err(Error::Forbidden(format!("you can't revoke an invite as {role}: it's more than your own role gives")));
+            }
+            c.execute("UPDATE org_invites SET state = 'revoked' WHERE id = ?", [invite])?;
+            record(c, now, "org.invite_revoke", &id, actor, None, json!({ "invite": invite }))
+        })?;
+        self.run_events();
+        Ok(())
+    }
+
+    /// The pending org invites for `user`: by their handle or their address.
+    pub fn my_org_invites(&self, user: &str) -> Result<Vec<OrgInvite>> {
+        let email = self.person(user).and_then(|p| p.email).map(|e| e.to_ascii_lowercase());
+        let now = self.db.now_ms()?;
+        let rows = self.db.read(|c| invite_rows(c, "i.state = 'pending' AND i.expires_at > ?1 AND (i.user_id = ?2 OR (?3 IS NOT NULL AND i.email = ?3))", params![now, user, email]))?;
+        Ok(self.with_handles(rows))
+    }
+
+    /// Accept (or decline) the org invite `key` names (its id or its token), as `user`: only when
+    /// it's theirs, and, to accept, while whoever invited them may still give its role.
+    pub fn answer_org_invite(&self, user: &str, key: &str, accept: bool, ip: Option<String>) -> Result<Option<OrgMember>> {
+        // The same answer for every way it can fail: an invite can't be used to learn who has an
+        // account or which addresses were invited.
+        let gone = || Error::NotFound("this invite was used, revoked or has expired, or it's for someone else".into());
+        let email = self.person(user).and_then(|p| p.email).map(|e| e.to_ascii_lowercase());
+        let now = self.db.now_ms()?;
+        let Some(found) = self.db.read(|c| pending(c, key))? else { return Err(gone()) };
+        if !found.for_person(user, email.as_deref()) || found.expires_at <= now {
+            return Err(gone());
+        }
+        let role = OrgRole::stored(&found.role);
+        if accept {
+            let inviter = self.inviter(&found.created_by);
+            if inviter.as_ref().and_then(|a| a.user.as_deref()) == Some(user) {
+                return Err(Error::Forbidden("an invite you made yourself can't be accepted".into()));
+            }
+            if !inviter.is_some_and(|a| a.may_grant(&found.org, role.rules_role(), None)) {
+                return Err(Error::Forbidden("whoever invited you can no longer give this role: ask the org's admins for a new invite".into()));
+            }
+        }
+        let actor = Actor { id: user.into(), user: Some(user.into()), ip, ..Default::default() };
+        let org = self.db.write(|c| {
+            let Some(p) = pending(c, &found.id)? else { return Err(gone()) };
+            if p.org != found.org || p.role != found.role || !p.for_person(user, email.as_deref()) || p.expires_at <= now {
+                return Err(gone());
+            }
+            if !accept {
+                c.execute("UPDATE org_invites SET state = 'revoked', used_by = ?, used_at = ? WHERE id = ?", params![user, now, p.id])?;
+                record(c, now, "org.decline", &p.org, &actor, Some(user), json!({ "invite": p.id }))?;
+                return Ok(p.org);
+            }
+            if role_in(c, &p.org, user)?.is_some() {
+                return Err(Error::Conflict("you're in this org already: an admin changes your role".into()));
+            }
+            let members: i64 = c.query_row("SELECT COUNT(*) FROM org_members WHERE org_id = ?", [p.org.as_str()], |r| r.get(0))?;
+            let orgs: i64 = c.query_row("SELECT COUNT(*) FROM org_members WHERE user_id = ?", [user], |r| r.get(0))?;
+            if members >= MEMBERS_MAX || orgs >= ORGS_MAX {
+                return Err(Error::Limit(format!("an org has at most {MEMBERS_MAX} members, and a person is in at most {ORGS_MAX} orgs")));
+            }
+            c.execute("INSERT INTO org_members (org_id, user_id, role, added_by, added_at) VALUES (?, ?, ?, ?, ?)", params![p.org, user, p.role, p.created_by, now])?;
+            c.execute("UPDATE org_invites SET state = 'used', used_by = ?, used_at = ? WHERE id = ?", params![user, now, p.id])?;
+            record(c, now, "org.accept", &p.org, &actor, Some(user), json!({ "invite": p.id, "role": p.role }))?;
+            Ok(p.org)
+        })?;
+        self.run_events();
+        if accept { self.org_member_now(&org, user, false).map(Some) } else { Ok(None) }
+    }
+
+    /// An org invite's token was found leaked: it stops working.
+    pub(crate) fn revoke_leaked_org_invite(&self, token: &str) -> Option<String> {
+        let now = self.db.now_ms().ok()?;
+        let actor = Actor { id: "roll:leak".into(), ..Default::default() };
+        self.db
+            .write(|c| {
+                let found: Option<(String, String)> = c.query_row("SELECT id, org_id FROM org_invites WHERE token_hash = ? AND state = 'pending'", [hash_token(token)], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+                let Some((id, org)) = found else { return Ok(None) };
+                c.execute("UPDATE org_invites SET state = 'revoked' WHERE id = ?", [id.as_str()])?;
+                record(c, now, "org.invite_revoke", &org, &actor, None, json!({ "invite": id, "why": "leaked" }))?;
+                Ok::<_, Error>(Some(format!("invite {id} to org {org}")))
+            })
+            .ok()
+            .flatten()
+    }
+
+    /// Whether `user` may put `kind ref` on org project `project` as the org's own (the canvas
+    /// rule): they're one of the org's owners or admins, who are admins of its repos, and its
+    /// projects stand for it. A failed lookup is a no.
+    pub fn places_for_org(&self, user: &str, project: &str, kind: crate::Kind, r#ref: &str) -> bool {
+        let Ok(r#ref) = self.canonical(kind, r#ref) else { return false };
+        let manages = self.db.read(|c| {
+            let org: Option<String> = c.query_row("SELECT owner FROM projects WHERE id = ?", [project], |r| r.get(0)).optional()?;
+            let Some(org) = org.filter(|o| o.starts_with(roles::ORG_PREFIX)) else { return Ok::<_, Error>(None) };
+            Ok(matches!(role_in(c, &org, user)?, Some(OrgRole::Owner | OrgRole::Admin)).then_some(org))
+        });
+        matches!(manages, Ok(Some(org)) if self.owners.get().is_some_and(|o| o.trusts(&org, kind, &r#ref)))
+    }
+
+    /// What `user` reaches of each of their orgs' roll code owners, read on every request roll
+    /// code serves them (never cached).
+    pub fn org_reach(&self, user: &str) -> Result<Vec<OrgReach>> {
+        self.db.read(|c| {
+            Ok(c.query(
+                "SELECT o.id, o.code_owner, m.role, o.base_repo FROM org_members m JOIN orgs o ON o.id = m.org_id WHERE m.user_id = ? AND o.code_owner IS NOT NULL ORDER BY o.id",
+                [user],
+                |r| {
+                    let role: String = r.get(2)?;
+                    Ok(OrgReach { org: r.get(0)?, code_owner: r.get(1)?, role: OrgRole::stored(&role), base_repo: r.get(3)? })
+                },
+            )?)
+        })
+    }
+
+    /// The org whose roll code owner is `code_owner` (the billing seam's answer for a repo).
+    pub fn org_of_code_owner(&self, code_owner: &str) -> Result<Option<String>> {
+        self.db.read(|c| Ok::<_, Error>(c.query_row("SELECT id FROM orgs WHERE code_owner = ?", [code_owner], |r| r.get(0)).optional()?))
+    }
+
+    /// Whose project `id` is, for billing.
+    pub fn namespace(&self, id: &str) -> Result<Namespace> {
+        let owner: Option<String> = self.db.read(|c| Ok::<_, Error>(c.query_row("SELECT owner FROM projects WHERE id = ?", [id], |r| r.get(0)).optional()?))?;
+        owner.map(|o| Namespace::of(&o)).ok_or_else(|| crate::not_found(id))
+    }
+
+    /// The org a new project goes in, for `actor`: one they're an owner or admin of.
+    pub fn org_for_new_project(&self, actor: &Actor, r: &str) -> Result<String> {
+        let actor = self.with_session(actor.clone())?;
+        let id = self.db.read(|c| org_for(c, actor.scope(), r))?;
+        if !actor.allowed(&id, Action::Admin) {
+            return Err(Error::Forbidden("only the org's owners and admins make projects in it".into()));
+        }
+        Ok(id)
+    }
+
+    /// Move project `project` into org `r`'s namespace: by someone who is an admin of both. Its
+    /// name must be free there, and none of its canvas may be on another of the org's projects
+    /// already. Members and homes stay.
+    pub fn transfer_project(&self, actor: &Actor, project: &str, r: &str) -> Result<crate::Project> {
+        let actor = self.with_session(actor.clone())?;
+        let org = self.db.read(|c| org_for(c, actor.scope(), r))?;
+        if !actor.manages(project) {
+            return Err(Error::Forbidden("only the project's owners and admins transfer it".into()));
+        }
+        if !actor.allowed(&org, Action::Admin) {
+            return Err(Error::Forbidden("a project moves only into an org you're an owner or admin of".into()));
+        }
+        let now = self.db.now_ms()?;
+        let user = actor.user.clone();
+        let p = self.db.write(|c| {
+            let from = owner_of(c, actor.scope(), project)?;
+            if from != org {
+                let name: String = c.query_row("SELECT name FROM projects WHERE id = ?", [project], |r| r.get(0))?;
+                name_free(c, &org, &name, None)?;
+                let clash: Option<(String, String)> = c
+                    .query_row(
+                        "SELECT r.kind, r.ref FROM resources r WHERE r.project_id = ?1 AND EXISTS (SELECT 1 FROM resources x WHERE x.owner = ?2 AND x.kind = r.kind AND x.ref = r.ref) ORDER BY r.kind, r.ref LIMIT 1",
+                        [project, org.as_str()],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                if let Some((kind, r#ref)) = clash {
+                    return Err(Error::Conflict(format!("{kind} {ref} is on another of the org's projects: take it off there first")));
+                }
+                c.execute("UPDATE resources SET owner = ? WHERE project_id = ?", [org.as_str(), project])?;
+                c.execute("UPDATE projects SET owner = ? WHERE id = ?", [org.as_str(), project])?;
+                record(c, now, "project.transfer", project, &actor, None, json!({ "from": from, "to": org }))?;
+            }
+            let mut p = load(c, project)?;
+            if let Some(u) = &user {
+                p.role = crate::groups::effective_role(c, project, u)?;
+            }
+            Ok::<_, Error>(p)
+        })?;
+        self.run_events();
+        Ok(p)
+    }
+
+    /// Move org project `project` out of its org, into the namespace of the person asking, who
+    /// owns it from then on: by someone who is the project's admin and the org's owner or admin,
+    /// as moving one in. Its name must be free among theirs, and none of its canvas may be on
+    /// another of their projects already. Its own members and homes stay; the org's members keep
+    /// only what they were given on the project itself (each an `org.lost`).
+    pub fn transfer_project_out(&self, actor: &Actor, project: &str) -> Result<crate::Project> {
+        let actor = self.with_session(actor.clone())?;
+        let Some(user) = actor.user.clone() else {
+            return Err(Error::BadRequest("a project moves out of an org to a person: the operator isn't one".into()));
+        };
+        let org = self.db.read(|c| owner_of(c, actor.scope(), project))?;
+        if !org.starts_with(roles::ORG_PREFIX) {
+            return Err(Error::Conflict("the project isn't in an org".into()));
+        }
+        if !actor.manages(project) {
+            return Err(Error::Forbidden("only the project's owners and admins transfer it".into()));
+        }
+        if !actor.allowed(&org, Action::Admin) {
+            return Err(Error::Forbidden("a project moves out of an org only for its owners and admins".into()));
+        }
+        let now = self.db.now_ms()?;
+        let p = self.db.write(|c| {
+            // Asked again in the write: it may have moved since.
+            let from: String = c.query_row("SELECT owner FROM projects WHERE id = ?", [project], |r| r.get(0)).optional()?.ok_or_else(|| crate::not_found(project))?;
+            if from != org {
+                return Err(Error::Conflict("the project moved meanwhile: look again".into()));
+            }
+            let name: String = c.query_row("SELECT name FROM projects WHERE id = ?", [project], |r| r.get(0))?;
+            name_free(c, &user, &name, None)?;
+            let clash: Option<(String, String)> = c
+                .query_row(
+                    "SELECT r.kind, r.ref FROM resources r WHERE r.project_id = ?1 AND EXISTS (SELECT 1 FROM resources x WHERE x.owner = ?2 AND x.kind = r.kind AND x.ref = r.ref) ORDER BY r.kind, r.ref LIMIT 1",
+                    [project, user.as_str()],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if let Some((kind, r#ref)) = clash {
+                return Err(Error::Conflict(format!("{kind} {ref} is on another of your projects: take it off there first")));
+            }
+            // Who reached it through the org, before it leaves: each may have lost it.
+            let members: Vec<String> = c.query("SELECT user_id FROM org_members WHERE org_id = ? AND user_id <> ? ORDER BY user_id", [org.as_str(), user.as_str()], |r| r.get(0))?;
+            c.execute("UPDATE resources SET owner = ? WHERE project_id = ?", [user.as_str(), project])?;
+            c.execute("UPDATE projects SET owner = ? WHERE id = ?", [user.as_str(), project])?;
+            // Theirs now, as a project's maker is (`members::first_owner`).
+            c.execute(
+                "INSERT INTO members (project_id, user_id, role, environments, added_by, added_at) VALUES (?, ?, 'owner', NULL, ?, ?) ON CONFLICT (project_id, user_id) DO UPDATE SET role = 'owner', environments = NULL",
+                params![project, user, user, now],
+            )?;
+            record(c, now, "project.transfer", project, &actor, None, json!({ "from": org, "to": user }))?;
+            for m in &members {
+                record(c, now, "org.lost", &org, &actor, Some(m), json!({ "projects": [project] }))?;
+            }
+            let mut p = load(c, project)?;
+            p.role = crate::groups::effective_role(c, project, &user)?;
+            Ok::<_, Error>(p)
+        })?;
+        self.run_events();
+        Ok(p)
+    }
+}
+
+fn scope_user<'a>(scope: Scope<'a>) -> Option<&'a str> {
+    match scope {
+        Scope::All => None,
+        Scope::Member(u) => Some(u),
+    }
+}
+
+/// `user`'s role on `project` through the org whose namespace it's in (`none`: nothing).
+pub(crate) fn project_role(c: &Conn<'_>, project: &str, user: &str) -> Result<Option<Role>> {
+    let r: Option<String> = c
+        .query_row(
+            "SELECT CASE om.role WHEN 'owner' THEN 'owner' WHEN 'admin' THEN 'admin' ELSE o.base_project END FROM projects p JOIN org_members om ON om.org_id = p.owner JOIN orgs o ON o.id = om.org_id WHERE p.id = ? AND om.user_id = ?",
+            [project, user],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(r.as_deref().and_then(Role::parse))
+}

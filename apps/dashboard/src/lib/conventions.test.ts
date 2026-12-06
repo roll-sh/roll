@@ -327,7 +327,7 @@ function reaching(roots: string[], bad: (spec: string, file: string | null) => b
 
 it("nothing every page or Home loads imports the motion library, Base UI or a whole product client", () => {
   const found = reaching(
-    ["components/app-shell.tsx", "routes/dashboard/index.tsx"],
+    ["components/app-shell.tsx", "routes/app/index.tsx"],
     (spec, file) => spec === "motion/react" || spec === "motion" || spec === "framer-motion" || spec.startsWith("@base-ui/") || (file !== null && SHELL_PARTS_ONLY.includes(file)),
   );
   expect(found, "Load it with the code that needs it (`onDemand`, `lazy`, `import()`), or import the shell's part (`access-approvals.ts`, `apps-services.ts`, `storage-buckets.ts`…), not where the shell can reach it statically.").toEqual([]);
@@ -336,6 +336,6 @@ it("nothing every page or Home loads imports the motion library, Base UI or a wh
 // The project canvas shows no menu or dialog before a click: its sheets, the deploy review and a
 // card's More menu load with its other on-demand parts (project-page.tsx's `ON_DEMAND`).
 it("the project canvas's first load has no Base UI", () => {
-  const found = reaching(["routes/dashboard/projects/$id.tsx"], (spec) => spec.startsWith("@base-ui/"));
+  const found = reaching(["routes/app/projects/$id.tsx"], (spec) => spec.startsWith("@base-ui/"));
   expect(found, "Load the menu or dialog when it's first opened (`onDemand`, components/lazy-dialogs.tsx).").toEqual([]);
 });

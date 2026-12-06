@@ -789,6 +789,7 @@ const TOPIC: P = req("topic", "Topic name");
 const VHOST: P = req("vhost", "Virtual host name");
 const QUEUE: P = req("queue", "Queue name");
 const WS: P = req("id", "Workspace project id (prj_…)");
+const ORG: P = req("org", "The org's name or id (org_…)");
 const DAYS: P = q("days", Ty::Int, "Days of history (default 30)");
 const SECRET_PROJECT: P = req("project", "Workspace project id (prj_…)");
 const ENV: P = req("env", "Environment name (development, staging, production, …)");
@@ -919,7 +920,7 @@ static TOOLS: &[Tool] = &[
     // ── workspace ──
     t("workspace_list_projects", "List projects", "Workspace projects, each with the resources on its canvas (kind, ref, position).", "workspace", "GET", "/v1/workspace/projects", &[]),
     t("workspace_get_project", "Get a project", "A workspace project and its resources.", "workspace", "GET", "/v1/workspace/projects/{id}", &[WS]),
-    t("workspace_create_project", "Create a project", "A new workspace project to group resources.", "workspace", "POST", "/v1/workspace/projects", &[breq("name", Ty::Str, "1-48 of a-z, 0-9 and -"), b("description", Ty::Str, "At most 280 characters"), b("icon", Ty::Obj, ICON)]),
+    t("workspace_create_project", "Create a project", "A new workspace project to group resources.", "workspace", "POST", "/v1/workspace/projects", &[breq("name", Ty::Str, "1-48 of a-z, 0-9 and -"), b("description", Ty::Str, "At most 280 characters"), b("icon", Ty::Obj, ICON), b("org", Ty::Str, "An org (its name or org_…) to make it in, for one of the org's admins")]),
     t("workspace_update_project", "Update a project", "Rename a project, or change its description or icon.", "workspace", "PATCH", "/v1/workspace/projects/{id}", &[WS, b("name", Ty::Str, "New name"), b("description", Ty::Str, "New description"), bnull("icon", Ty::Obj, ICON)]),
     t("workspace_delete_project", "Delete a project", "Delete a workspace project. Its resources stay. A project that holds secrets needs a secrets admin's confirmation in the dashboard.", "workspace", "DELETE", "/v1/workspace/projects/{id}", &[WS]),
     t("workspace_list_roles", "List member roles", "The roles a project member can have (viewer, developer, admin, owner), the rules each one grants, the products those rules cover, and which environments a developer reaches when none are named.", "workspace", "GET", "/v1/workspace/roles", &[]),
@@ -969,6 +970,15 @@ static TOOLS: &[Tool] = &[
     )
     .destructive(),
     t("workspace_remove_group_role", "Take a group's role away", "Take a group's role on a project away: its members keep only their own roles (and other groups'), at once.", "workspace", "DELETE", "/v1/workspace/projects/{id}/groups/{group}", &[WS, req("group", "The group (grp_…)")]).destructive(),
+    // Orgs (docs/orgs.md): reading them is a tool; making, inviting, changing roles and moving
+    // things are a person's calls in the dashboard or `roll org`.
+    t("workspace_list_orgs", "List orgs", "The orgs the caller is in: name, display name, their role (member, admin, owner), the base repo permission and base project role members get, and the member count.", "workspace", "GET", "/v1/orgs", &[]),
+    t("workspace_get_org", "Get an org", "One org by name or id (org_…): its settings and the caller's role in it.", "workspace", "GET", "/v1/orgs/{org}", &[ORG]),
+    t("workspace_list_org_members", "List an org's members", "Who is in an org: handle, role (member, admin, owner), who added them and when.", "workspace", "GET", "/v1/orgs/{org}/members", &[ORG]),
+    // An org's billing (docs/billing.md): reading it is a tool; the spend cap is money and Checkout
+    // and the portal answer a Stripe link, so they're a person's calls.
+    t("workspace_get_org_billing", "Get an org's billing", "Where an org's billing stands this month: its plan, price, included usage, usage so far at list prices, overage past the included amount, the spend cap and whether it's reached, and whether it's past due. Amounts are US dollars as decimal strings with nine places.", "workspace", "GET", "/v1/orgs/{org}/billing", &[ORG]),
+    t("workspace_get_org_statement", "Get an org's statement", "An org's statement for a month: a line per product, resource and kind of use at list prices (exact to the nano-dollar), the included usage applied, the overage, what's due in whole cents, and its Stripe invoice item once the month is settled. Its owners' and admins'.", "workspace", "GET", "/v1/orgs/{org}/billing/statements/{period}", &[ORG, req("period", "The month, YYYY-MM, or current or last")]),
     // ── Postgres ──
     t("postgres_list_projects", "List Postgres projects", "Postgres projects with their branches and endpoints.", "postgres", "GET", "/v1/projects", &[]),
     t("postgres_get_project", "Get a Postgres project", "A Postgres project with its branches and endpoints (connection strings need reveal).", "postgres", "GET", "/v1/projects/{project}", &[PROJECT]),
@@ -2137,6 +2147,7 @@ static TOOLS: &[Tool] = &[
     ),
     t("previews_visitors", "Who opened a preview", "The last 8 people signed in to roll who opened a preview (team access), by handle, latest first. Share links and the CI bypass aren't people and aren't listed.", "previews", "GET", "/v1/previews/{id}/visitors", &[req("id", "Preview id")]),
     t("previews_list_hooks", "A project's deploy hooks", "The hooks that start a preview from outside (CI): name, branches, when made and last fired; never their secrets.", "previews", "GET", "/v1/previews/projects/{project}/hooks", &[req("project", "Workspace project")]),
+    t("previews_list_flows", "A project's flows", "The project's flows: steps a team member took on a preview (clicks, typing, keys, scrolls), made from their session's replay and replayed by every screenshot run, each checkpoint a page of the visual review (flow:<name>.<n>). Each with its page, steps (a typed step's value null when nobody gave one: the replay stops there), who made and changed it, its version and its last run (where each checkpoint stopped); and the latest makes, changes and deletes. Making and editing them is a person's, in the dashboard.", "previews", "GET", "/v1/previews/projects/{project}/flows", &[req("project", "Workspace project")]),
     t("previews_delete_hook", "Delete a deploy hook", "Delete one of a project's preview deploy hooks: its URL stops working.", "previews", "DELETE", "/v1/previews/projects/{project}/hooks/{hook}", &[req("project", "Workspace project"), req("hook", "Hook id")]).destructive(),
     t("previews_delete", "Delete a preview", "Tear a preview down with its branches.", "previews", "DELETE", "/v1/previews/{id}", &[req("id", "Preview id")]),
 ];
@@ -3138,6 +3149,7 @@ mod tests {
             ("previews_visitors", "who opened it"),
             ("previews_list_hooks", "the project's"),
             ("previews_delete_hook", "the project's"),
+            ("previews_list_flows", "the project's, from team members' recordings on its own previews (never a fork's)"),
         ];
         let previews: Vec<&str> = all().iter().filter(|t| t.product == "previews").map(|t| t.name).collect();
         let undecided: Vec<&&str> = previews.iter().filter(|n| !FORK_WORDS.contains(n) && !NONE.iter().any(|(t, _)| t == *n)).collect();

@@ -1,0 +1,131 @@
+/**
+ * The app's context (docs/orgs.md): the person's own namespace or one of their orgs. The switcher
+ * atop the sidebar picks it, and `/app`'s lists (projects in the sidebar and on Home, repositories
+ * on Code) show what's in it. One store for the orgs the person is in, read once and again after
+ * anything changes them (making an org, accepting an invite, leaving).
+ *
+ * The context is a per-browser convenience (localStorage): it chooses what to show, never what
+ * anyone may do, which the API decides on every request.
+ */
+
+import { useEffect, useSyncExternalStore } from "react";
+import type { Repo } from "./code-api";
+import { orgsApi, type Org } from "./orgs-api";
+import type { WorkspaceProject } from "./workspace-api";
+
+/** `personal`, or an org's id (`org_…`). */
+export type Scope = "personal" | `org_${string}`;
+
+export interface OrgsState {
+  status: "loading" | "ready" | "error";
+  orgs: Org[];
+  scope: Scope;
+}
+
+const KEY = "roll.app.scope";
+
+function saved(): Scope {
+  try {
+    const v = typeof localStorage === "undefined" ? null : localStorage.getItem(KEY);
+    return v && v.startsWith("org_") ? (v as Scope) : "personal";
+  } catch {
+    return "personal";
+  }
+}
+
+let state: OrgsState = { status: "loading", orgs: [], scope: "personal" };
+let started = false;
+let loading: Promise<void> | null = null;
+const listeners = new Set<() => void>();
+const serverState: OrgsState = state;
+
+function set(next: Partial<OrgsState>) {
+  state = { ...state, ...next };
+  listeners.forEach((l) => l());
+}
+
+/** Read the person's orgs (again). A context naming an org they've left goes back to personal. */
+export function loadOrgs(): Promise<void> {
+  loading ??= orgsApi
+    .list()
+    .then(
+      (orgs) => {
+        const sorted = [...orgs].sort((a, b) => a.name.localeCompare(b.name));
+        set({ status: "ready", orgs: sorted, scope: state.scope !== "personal" && !sorted.some((o) => o.id === state.scope) ? "personal" : state.scope });
+      },
+      () => set({ status: "error" }),
+    )
+    .finally(() => {
+      loading = null;
+    });
+  return loading;
+}
+
+/** Show `scope`'s things in the app. */
+export function setScope(scope: Scope) {
+  try {
+    if (scope === "personal") localStorage.removeItem(KEY);
+    else localStorage.setItem(KEY, scope);
+  } catch {
+    // No storage (a private window): the context lasts until the page closes.
+  }
+  set({ scope });
+}
+
+/** An org the person just made or joined, in the list at once; `use` makes it the context too. */
+export function addOrg(org: Org, use = false) {
+  const orgs = [...state.orgs.filter((o) => o.id !== org.id), org].sort((a, b) => a.name.localeCompare(b.name));
+  set({ orgs, status: "ready" });
+  if (use) setScope(org.id as Scope);
+}
+
+/** For tests: back to the start. */
+export function resetOrgs(next: Partial<OrgsState> = {}) {
+  started = false;
+  loading = null;
+  state = { status: "loading", orgs: [], scope: "personal", ...next };
+  listeners.forEach((l) => l());
+}
+
+/** The store as it is now, outside React. */
+export const orgsState = () => state;
+
+const subscribe = (l: () => void) => {
+  listeners.add(l);
+  return () => listeners.delete(l);
+};
+
+export function useOrgs(): OrgsState {
+  const s = useSyncExternalStore(subscribe, () => state, () => serverState);
+  useEffect(() => {
+    if (started) return;
+    started = true;
+    // The context kept from last time, once the browser is here (never during the server's render).
+    if (state.scope === "personal") {
+      const kept = saved();
+      if (kept !== "personal") set({ scope: kept });
+    }
+    void loadOrgs();
+  }, []);
+  return s;
+}
+
+/** The org the context names, if it's one the person is in. */
+export function scopedOrg(s: Pick<OrgsState, "orgs" | "scope">): Org | null {
+  return s.scope === "personal" ? null : (s.orgs.find((o) => o.id === s.scope) ?? null);
+}
+
+/**
+ * Whether a project is in the context: an org's are those in its namespace; personal is everything
+ * else the person sees (their own, the operator's, other people's they were invited to).
+ */
+export function projectInScope(p: Pick<WorkspaceProject, "owner">, scope: Scope): boolean {
+  const owner = p.owner ?? "";
+  return scope === "personal" ? !owner.startsWith("org_") : owner === scope;
+}
+
+/** Whether a repository is in the context: under the org's name, or (personal) under none of the person's orgs. */
+export function repoInScope(r: Pick<Repo, "owner">, scope: Scope, orgs: Pick<Org, "id" | "name">[]): boolean {
+  if (scope === "personal") return !orgs.some((o) => o.name === r.owner);
+  return orgs.find((o) => o.id === scope)?.name === r.owner;
+}

@@ -6,7 +6,7 @@ Serverless infrastructure for everything.
 
 ```
 apps/
-  dashboard/        TanStack Start app — marketing site (/, /products, /products/<product>, /brand), dashboard (/dashboard, /dashboard/code, /dashboard/databases, /dashboard/streams, /dashboard/tasks, /dashboard/storage, /dashboard/nosql), public repo pages (/<owner>/<repo>)
+  dashboard/        TanStack Start app — marketing site (/, /products, /products/<product>, /brand), dashboard (/app, /app/code, /app/databases, /app/streams, /app/tasks, /app/storage, /app/nosql), public repo pages (/<owner>/<repo>)
 packages/
   brand/            @roll/brand — logo geometry, animation engine, React components, SVG assets
   tasks/            @roll/tasks — TypeScript SDK: client, pull consumer, signature verification, workflows
@@ -120,7 +120,7 @@ cargo run -p roll-cli -- db branch shop dev
 cargo run -p roll-cli -- db usage shop
 ```
 
-The dashboard at `/dashboard/databases` shows databases, branches, live compute size, a SQL console,
+The dashboard at `/app/databases` shows databases, branches, live compute size, a SQL console,
 autoscaling settings, usage and the AWS cost estimate. `POST /v1/projects/quote` (`{min_cu?, max_cu?,
 suspend_timeout_s?, storage_gb?}`) says what a project would cost a month before it's made: compute
 per CU-hour only while it runs, storage per GB-month, so an idle project pays its storage alone.
@@ -359,7 +359,7 @@ curl -N localhost:7070/v1/streams/shop/topics/orders/tail     # Server-Sent Even
 
 Unauthenticated Kafka connections use the `default` stream (`--default-stream`). Other streams
 authenticate with SASL SCRAM-SHA-256/512 or PLAIN using a stream key, and each stream is its own
-isolated cluster: topics, groups, transactions and quotas. `/dashboard/streams` shows throughput, topics,
+isolated cluster: topics, groups, transactions and quotas. `/app/streams` shows throughput, topics,
 partitions (hot vs object-storage bytes), keys, a live tail and the AWS cost next to MSK.
 
 How it works:
@@ -468,7 +468,7 @@ roll tasks send user.signup '{"id":7}'
 roll tasks messages · dlq · queues · topics · functions · runs · usage
 ```
 
-The dashboard is at `/dashboard/tasks`, the TypeScript SDK is `@roll/tasks` (`packages/tasks`), and
+The dashboard is at `/app/tasks`, the TypeScript SDK is `@roll/tasks` (`packages/tasks`), and
 the CLI is `roll tasks …` (`ROLL_TASKS_URL`, `ROLL_TASKS_TOKEN`).
 
 What it does:
@@ -647,7 +647,7 @@ id=$(cargo run -q -p roll-cli -- code work claim acme/web --agent a7)           
 cargo run -p roll-cli -- code watch acme/web                   # one line per landing
 ```
 
-`/dashboard/code` manages repos, the work board and changes. `roll.sh/<owner>/<repo>` (the
+`/app/code` manages repos, the work board and changes. `roll.sh/<owner>/<repo>` (the
 dashboard app on `/<owner>/<repo>`) is the public page: README, highlighted files, history, diffs
 and a live landing strip. The dashboard app proxies git under the same URL.
 
@@ -739,7 +739,7 @@ roll storage trash assets                                 # recently deleted, re
 roll storage usage assets
 ```
 
-`/dashboard/storage` has buckets, an object browser with drag-and-drop upload, recently deleted
+`/app/storage` has buckets, an object browser with drag-and-drop upload, recently deleted
 objects, branches, CORS and lifecycle settings, access keys and usage. Docs:
 [docs/storage](docs/storage/README.md).
 

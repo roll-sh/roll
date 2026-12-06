@@ -28,7 +28,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// Where the browser lands after a sign-in when the start named nowhere.
-const LANDING: &str = "/dashboard/access";
+const LANDING: &str = "/app/access";
 /// A token is refreshed this long before it lapses.
 const REFRESH_AHEAD_MS: i64 = 60_000;
 /// How long a refresh another request is making is waited for.
@@ -103,7 +103,7 @@ async fn start(State(g): G, Path(id): Path<String>, ext: Extensions, body: axum:
     let return_to = match fields.get("return_to") {
         None | Some(Value::Null) => LANDING.to_string(),
         Some(Value::String(p)) if landing_ok(p) => p.clone(),
-        Some(_) => return Err(Error::BadRequest("return_to is a path on roll's dashboard (/dashboard/…)".into())),
+        Some(_) => return Err(Error::BadRequest("return_to is a path on roll's dashboard (/app/…)".into())),
     };
     let up = g.oauth_upstream(&id).await?;
     g.must_reach(&up, &who.user).await?;

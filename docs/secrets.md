@@ -1493,6 +1493,8 @@ A value can include other values:
   into staging) is a 403 unless the writer may reveal that folder, as for an import or a base.
   Every reader of the folder reads through it, runtimes included, and a service's runtime read
   follows it whoever reads staging.
+- A value references at most 64 folders by environment (`${env.KEY}`, `${env.folder.KEY}`);
+  more is a 400, as each is a folder read on every resolve.
 - Resolution follows references up to 8 deep, and a cycle is reported with its path:
   `cycle: DB_URL → DATABASE_URL → DB_URL`. A missing key or an unreadable environment leaves the
   reference unresolved. Reads report it in `problems`, and `roll run` fails on it unless

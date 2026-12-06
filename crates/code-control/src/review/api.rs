@@ -157,7 +157,7 @@ async fn reply(State(code): S, caller: Caller, headers: HeaderMap, Path(id): Pat
 
 /// Writers resolve any thread; others (apps, readers who comment) only threads they started.
 fn may_resolve(code: &Code, caller: &Caller, r: &crate::model::RepoRow, th: &super::Thread, reviewer: &Reviewer) -> Result<()> {
-    if Code::owns(caller, &r.owner_id) || th.comments.first().is_some_and(|c| c.author.same(reviewer)) {
+    if Code::repo_permission(caller, &r.owner_id) >= Some(crate::RepoPermission::Write) || th.comments.first().is_some_and(|c| c.author.same(reviewer)) {
         return Ok(());
     }
     code.check_write(caller, r)

@@ -7,7 +7,9 @@
  * "New sandbox for this project" rents a sandbox of a size, waits for its daemon to say hello,
  * clones the project's roll code repo onto it (`project.add` with `clone`), and offers to start
  * an agent there, each step shown as it happens. T3 has the clone half as "Add to another
- * machine" (`AddProjectToMachineDialog.tsx`); roll can bring the machine too.
+ * machine" (`AddProjectToMachineDialog.tsx`); roll can bring the machine too. The sandbox is made
+ * for the workspace project that holds the repo, so it bills that project's namespace and moves
+ * with the project.
  */
 
 import { ArrowDownToLine, ArrowUpRight, Archive, Check, Cloud, Focus, KeyRound, Pin, PinOff, Plus, Settings2, Trash2 } from "lucide-react";
@@ -19,7 +21,8 @@ import { closeProjectDialog, openProjectDialog, useProjectDialog } from "@/lib/a
 import { openShelf } from "@/lib/agents-shelf";
 import { canRunAgents, readiness } from "@/lib/agents-setup";
 import { setAgentsView } from "@/lib/agents-surface";
-import { formatHourly } from "@/lib/sandboxes-api";
+import { formatHourly, sandboxProjectFor } from "@/lib/sandboxes-api";
+import { workspaceState } from "@/lib/workspace-store";
 import { btn, input, primary } from "../ui";
 import { PriceNote, SizeOption } from "./add-machine";
 import { SandboxesProblem } from "./sandbox";
@@ -215,7 +218,8 @@ function SandboxForProject({ project }: { project: Project }) {
           if (!chosen) return;
           setPhase({ at: "renting" });
           try {
-            const r = await services.sandboxes.create(owner, { name: name.trim() || undefined, size: chosen.name });
+            const home = sandboxProjectFor(workspaceState().projects, owner, repo);
+            const r = await services.sandboxes.create(owner, { name: name.trim() || undefined, size: chosen.name, ...(home && { project: home }) });
             client.enqueue({ type: "machine", cursor: 0, machine: r.machine });
             sandboxes?.reload();
             setPhase({ at: "starting", machine: r.machine, since: Date.now() });

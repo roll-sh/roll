@@ -608,6 +608,9 @@ pub fn workspace_kind(product: &str) -> Option<&'static str> {
 /// Routes only the operator may call, on purpose (no grant ever, whatever its rules): they hand
 /// out power the evaluator can't narrow.
 pub const OPERATOR_ONLY: &[(&str, &str)] = &[
+    ("/v1/billing/accounts", "every billing account, and the plans, prices and quotas behind them, are the operator's"),
+    ("/v1/billing/accounts/{account}", "setting an account's plan, price, included usage, quotas or big VMs is the operator's (enterprise and custom plans)"),
+    ("/v1/billing/accounts/{account}/statements/{period}", "any account's statement is the operator's; an org's own is under /v1/orgs/{org}/billing"),
     ("/v1/code/mcp", "roll code's own MCP server calls roll code's routes without the gate: grants use /v1/mcp"),
     ("/v1/access/approvals/{id}/approve", "a grant never approves a request"),
     ("/v1/access/approvals/{id}/deny", "a grant never decides a request"),
@@ -645,8 +648,9 @@ pub const OPERATOR_ONLY: &[(&str, &str)] = &[
 ];
 
 /// What a person's session does for itself, past the member rules (docs/members.md): making a
-/// project, which they then own. Tokens are decided by its row as ever.
-pub const PERSON_OWN: &[(&str, &str)] = &[("POST", "/v1/workspace/projects")];
+/// project or an org (docs/orgs.md), which they then own (a project in an org: the workspace asks
+/// their org role). Tokens are decided by its row as ever.
+pub const PERSON_OWN: &[(&str, &str)] = &[("POST", "/v1/workspace/projects"), ("POST", "/v1/orgs")];
 
 /// Creates on a member product that are a person's own when they name no project
 /// (`X-Roll-Project`): a person's search cluster is theirs, held to their caps by the product, as
@@ -1541,6 +1545,35 @@ static ROWS: &[Row] = &[
     row("DELETE", "/v1/workspace/projects/{id}/groups/{group}", "workspace", ADMIN, one(&["id"], "project")),
     // The built-in roles and their rules: any grant.
     row("GET", "/v1/workspace/roles", "workspace", R, Tgt::AnyGrant),
+    // Moving a project into an org (docs/orgs.md, "Transfer"): admin on the project; the workspace
+    // also asks admin on the org of the caller's own rules.
+    row("POST", "/v1/workspace/projects/{id}/transfer", "workspace", ADMIN, one(&["id"], "project")),
+    // ── orgs (docs/orgs.md) ── An org is in itself, as a project is (kind `org`: its id, name or
+    // an old name), and a member's role is rules on it: a member reads, an admin manages its
+    // members and settings, an owner deletes it. Making one is a person's own (`PERSON_OWN`);
+    // answering an invite is a person's session's (`/v1/org-invites`, no row).
+    row("GET", "/v1/orgs", "workspace", R, list("id")),
+    row("POST", "/v1/orgs", "workspace", W, Tgt::Product),
+    row("GET", "/v1/orgs/{org}", "workspace", R, one(&["org"], "org")),
+    row("PATCH", "/v1/orgs/{org}", "workspace", ADMIN, one(&["org"], "org")),
+    row("DELETE", "/v1/orgs/{org}", "workspace", D, one(&["org"], "org")),
+    row("GET", "/v1/orgs/{org}/members", "workspace", R, one(&["org"], "org")),
+    row("DELETE", "/v1/orgs/{org}/members/me", "workspace", R, one(&["org"], "org")),
+    row("PATCH", "/v1/orgs/{org}/members/{user}", "workspace", ADMIN, one(&["org"], "org")),
+    row("DELETE", "/v1/orgs/{org}/members/{user}", "workspace", ADMIN, one(&["org"], "org")),
+    row("GET", "/v1/orgs/{org}/invites", "workspace", ADMIN, one(&["org"], "org")),
+    row("POST", "/v1/orgs/{org}/invites", "workspace", ADMIN, one(&["org"], "org")),
+    row("DELETE", "/v1/orgs/{org}/invites/{invite}", "workspace", ADMIN, one(&["org"], "org")),
+    row("POST", "/v1/orgs/{org}/invites/{invite}/resend", "workspace", ADMIN, one(&["org"], "org")),
+    // An org's billing (docs/billing.md): its members read where it stands this month; its owners
+    // and admins read statements (every resource's line) and set the spend cap. Checkout and the
+    // portal answer a Stripe link that manages the org's payment: a person's signed-in session's,
+    // never a token's.
+    row("GET", "/v1/orgs/{org}/billing", "workspace", R, one(&["org"], "org")),
+    row("GET", "/v1/orgs/{org}/billing/statements/{period}", "workspace", ADMIN, one(&["org"], "org")),
+    row("PUT", "/v1/orgs/{org}/billing/cap", "workspace", ADMIN, one(&["org"], "org")),
+    row("POST", "/v1/orgs/{org}/billing/checkout", "workspace", ADMIN, one(&["org"], "org")).session_only("choosing an org's plan", "/app/orgs/{org}/billing"),
+    row("POST", "/v1/orgs/{org}/billing/portal", "workspace", ADMIN, one(&["org"], "org")).session_only("opening an org's billing portal", "/app/orgs/{org}/billing"),
     // ── Postgres ──
     row("GET", "/v1/health", "postgres", R, Tgt::AnyGrant),
     row("GET", "/v1/projects", "postgres", R, list("id")).reveals(PG_SECRETS),
@@ -2140,11 +2173,11 @@ static ROWS: &[Row] = &[
     // an elevated admin could drop the approvals, write, and put them back) and their own signed-in
     // session, never a token (theirs, `roll login`'s, an agent's). Applying or rolling back
     // without approval (`bypass`) is decided in roll secrets, by its body.
-    row("PUT", "/v1/secrets/projects/{project}/environments/{env}/policy", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")).standing().session_only("changing who must approve an environment's changes", "/dashboard/projects/{project}/secrets?env={env}"),
+    row("PUT", "/v1/secrets/projects/{project}/environments/{env}/policy", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")).standing().session_only("changing who must approve an environment's changes", "/app/projects/{project}/secrets?env={env}"),
     row("GET", "/v1/secrets/projects/{project}/environments/{env}/folder-policies", "secrets", R, one(&["project"], "project")).env(EnvFrom::Param("env")),
-    row("PUT", "/v1/secrets/projects/{project}/environments/{env}/folder-policies", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")).standing().session_only("changing a folder's approvals", "/dashboard/projects/{project}/secrets?env={env}"),
-    row("DELETE", "/v1/secrets/projects/{project}/environments/{env}/folder-policies", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")).standing().session_only("removing a folder's approvals", "/dashboard/projects/{project}/secrets?env={env}"),
-    row("POST", "/v1/secrets/projects/{project}/environments/{env}/requests/{id}/review", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")).standing().session_only("reviewing a change request", "/dashboard/projects/{project}/secrets?env={env}&tab=requests"),
+    row("PUT", "/v1/secrets/projects/{project}/environments/{env}/folder-policies", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")).standing().session_only("changing a folder's approvals", "/app/projects/{project}/secrets?env={env}"),
+    row("DELETE", "/v1/secrets/projects/{project}/environments/{env}/folder-policies", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")).standing().session_only("removing a folder's approvals", "/app/projects/{project}/secrets?env={env}"),
+    row("POST", "/v1/secrets/projects/{project}/environments/{env}/requests/{id}/review", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")).standing().session_only("reviewing a change request", "/app/projects/{project}/secrets?env={env}&tab=requests"),
     // Values and a folder's list answer only the keys the grant reaches (a rule limited to some
     // keys reads those alone).
     row("GET", "/v1/secrets/projects/{project}/environments/{env}/values", "secrets", REVEAL, one(&["project"], "project")).env(EnvFrom::Param("env")).path_query("path").filters_keys(),
@@ -2510,6 +2543,13 @@ static ROWS: &[Row] = &[
     // A deploy hook's answer is its secret URL (shown once), as the bypass's is.
     row("POST", "/v1/previews/projects/{project}/hooks", "previews", REVEAL, one(&["project"], "project")),
     row("DELETE", "/v1/previews/projects/{project}/hooks/{hook}", "previews", ADMIN, one(&["project"], "project")),
+    // A project's flows (docs/previews.md, "Flows"): read with its previews; made, edited and
+    // deleted by whoever manages its previews' rules, as the rules are (a developer writes
+    // previews but never decides what every later push replays).
+    row("GET", "/v1/previews/projects/{project}/flows", "previews", R, one(&["project"], "project")),
+    row("POST", "/v1/previews/projects/{project}/flows", "previews", ADMIN, one(&["project"], "project")),
+    row("PUT", "/v1/previews/projects/{project}/flows/{flow}", "previews", ADMIN, one(&["project"], "project")),
+    row("DELETE", "/v1/previews/projects/{project}/flows/{flow}", "previews", ADMIN, one(&["project"], "project")),
     row("GET", "/v1/previews/{id}", "previews", R, one(PG, "preview")).env(EnvFrom::Fixed("preview")).reveals(PREVIEW),
     row("DELETE", "/v1/previews/{id}", "previews", D, one(PG, "preview")).env(EnvFrom::Fixed("preview")).reveals(PREVIEW),
     row("*", "/v1/previews/{id}/", "previews", M, one(PG, "preview")).env(EnvFrom::Fixed("preview")),
@@ -2601,6 +2641,9 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/code/repos/{owner}/{repo}", "code", R, one(REPO, "repo")),
     row("PATCH", "/v1/code/repos/{owner}/{repo}", "code", ADMIN, one(REPO, "repo")),
     row("DELETE", "/v1/code/repos/{owner}/{repo}", "code", D, one(REPO, "repo")),
+    // A repo moves to another owner (docs/orgs.md, "Transfer"): the repo's admin, and roll code
+    // checks the caller manages the new owner too.
+    row("POST", "/v1/code/repos/{owner}/{repo}/transfer", "code", ADMIN, one(REPO, "repo")),
     row("*", "/v1/code/repos/{owner}/{repo}/", "code", M, one(REPO, "repo")),
     // Where a repo's committed secrets are (key, environment, path, line; never the value): it
     // tells a reader which line holds production's key, so it's the repo's managers' (roll code
@@ -2785,6 +2828,19 @@ mod tests {
     }
 
     /// Exact rows beat prefixes, the longest prefix wins, and a body decides SQL, Redis and CQL.
+    #[test]
+    fn flow_routes_are_the_project_admins() {
+        let action = |m: &str, route: &str, path: &str| find(m, route, path).map(|f| f.row.action(m, &f.params.unwrap_or_default(), None));
+        assert_eq!(action("GET", "/v1/previews/projects/{project}/flows", "/v1/previews/projects/prj_a/flows"), Some(Action::Read), "read with the project's previews");
+        for (m, route, path) in [
+            ("POST", "/v1/previews/projects/{project}/flows", "/v1/previews/projects/prj_a/flows"),
+            ("PUT", "/v1/previews/projects/{project}/flows/{flow}", "/v1/previews/projects/prj_a/flows/pvf_1"),
+            ("DELETE", "/v1/previews/projects/{project}/flows/{flow}", "/v1/previews/projects/prj_a/flows/pvf_1"),
+        ] {
+            assert_eq!(action(m, route, path), Some(Action::Admin), "{m} {route}: a developer writes previews, never what every push replays");
+        }
+    }
+
     #[test]
     fn rows_and_bodies() {
         let action = |m: &str, route: &str, path: &str| find(m, route, path).map(|f| f.row.action(m, &f.params.unwrap_or_default(), None));

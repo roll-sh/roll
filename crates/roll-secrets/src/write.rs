@@ -1694,7 +1694,11 @@ impl Secrets {
                     if matches!(link, Some(Some(_))) {
                         caller.need(Action::Admin, &at)?;
                     }
-                    for r in value.as_ref().map(|v| crate::refs::refs(v.expose())).unwrap_or_default() {
+                    let refs = value.as_ref().map(|v| crate::refs::refs(v.expose())).unwrap_or_default();
+                    if crate::refs::folders(&refs) > crate::refs::FOLDERS_MAX {
+                        return Err(Error::BadRequest(format!("{} references more than {} folders: a value may reference at most {}", i.key, crate::refs::FOLDERS_MAX, crate::refs::FOLDERS_MAX)));
+                    }
+                    for r in refs {
                         let Some(e) = r.env.as_deref().filter(|e| *e != env || r.path != i.path) else { continue };
                         if !caller.allows(Action::Reveal, &Scope::at(project, e, &r.path).key(&r.key)) {
                             return Err(Error::Forbidden(format!("{} references {}, which you may not reveal: everyone who reads {env} would read it", i.key, r.display())));

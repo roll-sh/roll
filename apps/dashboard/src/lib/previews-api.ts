@@ -652,7 +652,7 @@ export const endpointSlower = (e: EndpointTime) => e.slower ?? (e.main_ms != nul
 /** Which row of the screenshot's chooser a page check goes in: a page, a view of the first one (a
  * width or a browser), or a state (`state:<name>`). */
 export const pageGroup = (path: string): "Pages" | "Views" | "States" | "Stories" =>
-  /^@\d+$/.test(path) || path.startsWith("browser:") || path.startsWith("mode:") ? "Views" : path.startsWith("state:") ? "States" : path.startsWith("story:") ? "Stories" : "Pages";
+  /^@\d+$/.test(path) || path.startsWith("browser:") || path.startsWith("mode:") ? "Views" : path.startsWith("state:") || path.startsWith("flow:") ? "States" : path.startsWith("story:") ? "Stories" : "Pages";
 
 const BROWSER_NAMES: Record<string, string> = { firefox: "Firefox", webkit: "WebKit", "webkit-phone": "WebKit, phone" };
 
@@ -663,7 +663,7 @@ function storyLabel(id: string): string {
 }
 
 export const pageLabel = (path: string) =>
-  /^@\d+$/.test(path) ? `${path.slice(1)} px` : path.startsWith("mode:") ? `${path.slice(5)} mode` : path.startsWith("story:") ? storyLabel(path.slice(6)) : path.startsWith("snap:") ? `${path.slice(5)} (your tests)` : path === "browser:firefox" ? "Firefox" : path === "browser:webkit" ? "WebKit" : path === "browser:webkit-phone" ? "WebKit, phone" : path || "/";
+  flowPage(path) ? `${flowPage(path)?.name} flow · ${flowPage(path)?.n}` : /^@\d+$/.test(path) ? `${path.slice(1)} px` : path.startsWith("mode:") ? `${path.slice(5)} mode` : path.startsWith("story:") ? storyLabel(path.slice(6)) : path.startsWith("snap:") ? `${path.slice(5)} (your tests)` : path === "browser:firefox" ? "Firefox" : path === "browser:webkit" ? "WebKit" : path === "browser:webkit-phone" ? "WebKit, phone" : path || "/";
 
 /** "1.2 s" or "380 ms". */
 export const duration = (ms: number) => (ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(1)} s`);
@@ -912,6 +912,52 @@ export interface PreviewSession {
   outside?: boolean;
 }
 
+/** One step of a flow (docs/previews.md, "Flows: recorded sessions as regression tests"): a
+ * click, typing (`null`: the value was never kept, so the flow stops before it until one is
+ * given), a key, the window's scroll, a wait, or `"shot"`, a checkpoint. */
+export type FlowStep =
+  | { click: string }
+  | { type: [string, string | null] }
+  | { press: [string, "Enter" | "Escape" | "Tab"] }
+  | { scroll: number }
+  | { wait: number }
+  | "shot";
+
+/** A project's flow (`GET …/projects/{project}/flows`): steps a team member took, from a
+ * session's or a note's replay, replayed in every screenshot run. `recorded`: what its recording
+ * gave (an edit stays within it); `to_give`: typed steps still without a value. */
+export interface PreviewFlow {
+  id: string;
+  name: string;
+  page: string;
+  steps: FlowStep[];
+  recorded: FlowStep[];
+  from: { preview: string; session?: string; note?: string };
+  by: string;
+  at: number;
+  changed_by: string | null;
+  changed_at: number | null;
+  version: number;
+  to_give: number;
+  last_run: { preview: string; head: string; at: number; checkpoints: { page: string; step?: string }[] } | null;
+}
+
+/** A make, change or delete of a project's flow. */
+export interface FlowLogEntry {
+  flow: string;
+  name: string;
+  what: "made" | "changed" | "deleted";
+  by: string;
+  at: number;
+  version: number;
+}
+
+/** A flow checkpoint's page (`flow:checkout.2`): its flow and which checkpoint, else `null`. */
+export function flowPage(path: string): { name: string; n: number } | null {
+  const m = /^flow:([a-z0-9-]{1,40})\.([1-3])$/.exec(path);
+  return m ? { name: m[1], n: Number(m[2]) } : null;
+}
+
 /** `GET …/sessions/{session}`. */
 export interface SessionRecording extends ReplayData {
   session: string;
@@ -1107,6 +1153,15 @@ export const previewsApi = {
   /** A new hook; `path` (its secret URL) is only in this answer. */
   createHook: (projectId: string, name: string, branches: string[]) => call<{ hook: PreviewHook; path: string }>("POST", `${project(projectId)}/hooks`, { name, branches }),
   deleteHook: (projectId: string, id: string) => call<void>("DELETE", `${project(projectId)}/hooks/${encodeURIComponent(id)}`),
+  /** The project's flows, and who made, changed or deleted them lately. */
+  flows: (projectId: string) => call<{ flows: PreviewFlow[]; log: FlowLogEntry[] }>("GET", `${project(projectId)}/flows`),
+  /** A flow made on the server from a kept session's or a note's replay on `preview`; `said`: what it left out. */
+  makeFlow: (projectId: string, name: string, from: { preview: string; session: string } | { preview: string; note: string }) =>
+    call<{ flow: PreviewFlow; said: string[] }>("POST", `${project(projectId)}/flows`, { name, ...from }),
+  /** Renamed, or its steps replaced within what its recording gave; `version`: the one read (a 409 when it moved). */
+  updateFlow: (projectId: string, id: string, edit: { name?: string; steps?: FlowStep[]; version?: number }) =>
+    call<{ flow: PreviewFlow }>("PUT", `${project(projectId)}/flows/${encodeURIComponent(id)}`, edit),
+  deleteFlow: (projectId: string, id: string) => call<void>("DELETE", `${project(projectId)}/flows/${encodeURIComponent(id)}`),
 };
 
 /** Server-sent events in `text` (after `rest`, what was left of the last chunk): the complete

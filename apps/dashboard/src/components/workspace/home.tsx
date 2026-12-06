@@ -8,6 +8,8 @@ import { allFindings, deletedProjects, recoverEnvironment, recoverProject } from
 import { toFix } from "@/lib/secrets-health";
 import { resourceKey } from "@/lib/workspace-resources";
 import { loadWorkspace, useWorkspace, type WorkspaceState } from "@/lib/workspace-store";
+import { projectInScope, scopedOrg, useOrgs } from "@/lib/org-scope";
+import { useContextBilling } from "@/lib/billing-summary";
 import { AppShell } from "../app-shell";
 import { Loaded, LoadFailed, SkeletonCards } from "../loading";
 import { AgentRow, threadsOf, useAgentsState } from "./agents";
@@ -18,7 +20,7 @@ import { openNewProject } from "./new-project-open";
 import { ISSUE_TITLE } from "@/lib/secrets-issues";
 
 /**
- * `/dashboard`: the workspace at a glance. The top bar reads it out (projects, resources by state,
+ * `/app`: the workspace at a glance. The top bar reads it out (projects, resources by state,
  * the month); on the left what you act on (a goal for the agents, the
  * projects with their canvases small, what's left to set up, the agents at work); on the right
  * what you read (the month's spend and where it goes, every resource by product, what's in no
@@ -27,9 +29,18 @@ import { ISSUE_TITLE } from "@/lib/secrets-issues";
  */
 export function Home() {
   const ws = useWorkspace();
+  const orgs = useOrgs();
+  // The switcher's context (lib/org-scope.ts): the projects listed are its.
+  const projects = ws.projects.filter((p) => projectInScope(p, orgs.scope));
+  const inOrg = scopedOrg(orgs);
+  const billing = useContextBilling();
   const { data: agents, problem } = useAgentsState();
   const placed = new Set(ws.projects.flatMap((p) => p.resources.map(resourceKey)));
-  const loose = [...ws.inventory.values()].filter((v) => !placed.has(resourceKey(v)));
+  const personal = orgs.scope === "personal";
+  // What's on no project is a person's own: shown in their context only.
+  const loose = personal ? [...ws.inventory.values()].filter((v) => !placed.has(resourceKey(v))) : [];
+  const ours = new Set(projects.flatMap((p) => p.resources.map(resourceKey)));
+  const inventory = new Map([...ws.inventory].filter(([k]) => ours.has(k) || (personal && !placed.has(k))));
   const ready = ws.status !== "loading";
   const known = ws.status === "ready";
   const wants = known ? attention(ws.projects, ws.inventory) : [];
@@ -40,7 +51,7 @@ export function Home() {
   const emptiest = ws.projects.find((p) => !p.resources.length) ?? ws.projects[0];
 
   return (
-    <AppShell wide crumb={<HomeCrumb ws={ws} />} actions={<HomeActions connected={steps.some((s) => s.key === "agent" && s.done)} />}>
+    <AppShell wide crumb={<HomeCrumb ws={ws} projects={projects} billing={billing} personal={personal} />} actions={<HomeActions connected={steps.some((s) => s.key === "agent" && s.done)} />}>
       <h1 className="sr-only">Home</h1>
       {(wants.length > 0 || waiting > 0) && (
         <ul className="arrive mb-3 flex flex-wrap gap-1.5">
@@ -69,19 +80,19 @@ export function Home() {
 
           <section>
             <div className="flex h-9 items-center gap-2 px-0.5">
-              <h2 className="text-[12.5px] font-semibold tracking-[-0.015em]">Projects</h2>
-              {known && <span className="font-mono text-[10.5px] text-subtle">{ws.projects.length}</span>}
+              <h2 className="text-[12.5px] font-semibold tracking-[-0.015em]">{inOrg ? `${inOrg.display_name || inOrg.name}'s projects` : "Projects"}</h2>
+              {known && <span className="font-mono text-[10.5px] text-subtle">{projects.length}</span>}
             </div>
             {ws.status === "error" ? (
               <LoadFailed what="Projects" error={ws.error ?? "unknown error"} onRetry={() => void loadWorkspace()} />
             ) : (
               <Loaded ready={ready} skeleton={<SkeletonCards count={2} className="lg:grid-cols-2" />}>
                 <div className="grid gap-3 sm:grid-cols-2">
-                  {ws.projects.map((p) => (
+                  {projects.map((p) => (
                     <ProjectCard key={p.id} project={p} ws={ws} />
                   ))}
                   {/* The row's free place (the header's button makes one too): never a card alone on a row. */}
-                  {ws.projects.length % 2 === (ws.projects.length ? 1 : 0) && <NewProjectCard first={!ws.projects.length} />}
+                  {projects.length % 2 === (projects.length ? 1 : 0) && <NewProjectCard first={!ws.projects.length} />}
                 </div>
               </Loaded>
             )}
@@ -102,8 +113,8 @@ export function Home() {
               steps={steps}
               act={{
                 project: { label: "New project", run: openNewProject },
-                resource: emptiest ? { label: `Open ${emptiest.name}`, href: `/dashboard/projects/${emptiest.id}` } : { label: "New project", run: openNewProject },
-                repo: emptiest ? { label: `Add one to ${emptiest.name}`, href: `/dashboard/projects/${emptiest.id}?add=repo` } : { label: "New project", run: openNewProject },
+                resource: emptiest ? { label: `Open ${emptiest.name}`, href: `/app/projects/${emptiest.id}` } : { label: "New project", run: openNewProject },
+                repo: emptiest ? { label: `Add one to ${emptiest.name}`, href: `/app/projects/${emptiest.id}?add=repo` } : { label: "New project", run: openNewProject },
                 agent: { label: "Open agents", run: () => showAgents({ kind: "canvas" }) },
               }}
             />
@@ -111,8 +122,8 @@ export function Home() {
         </div>
 
         <div className="flex min-w-0 flex-col gap-3 lg:col-span-4">
-          <MonthPanel ws={ws} known={known} ready={ready} />
-          {known && <FleetPanel ws={ws} />}
+          <MonthPanel ws={ws} projects={projects} billing={billing} known={known} ready={ready} />
+          {known && <FleetPanel ws={ws} inventory={inventory} />}
           {known && loose.length > 0 && <LoosePanel loose={loose} />}
         </div>
       </div>
@@ -161,7 +172,7 @@ function SecretsToFix() {
           p.findings.slice(0, 5).map((f) => (
             <Link
               key={`${p.project}/${f.environment}/${f.path}/${f.key}/${f.issue}`}
-              href={`/dashboard/projects/${p.project}/secrets?view=health`}
+              href={`/app/projects/${p.project}/secrets?view=health`}
               className="flex items-center gap-3 px-3 py-2 text-[12.5px] transition-colors hover:bg-fg/[0.03]"
             >
               <KeyRound className="size-3.5 text-muted" />

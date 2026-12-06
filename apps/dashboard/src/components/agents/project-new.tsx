@@ -366,7 +366,7 @@ export function DirBrowser({ machine, onAdded, onExisting }: Step) {
 }
 
 /** Where a GitHub authorization comes back to, and the machine whose dialog it reopens. */
-const RETURN_TO = "/dashboard/agents";
+const RETURN_TO = "/app/agents";
 const REOPEN_KEY = "roll:agents:add-project";
 
 const GITHUB_ERRORS: Record<string, string> = {

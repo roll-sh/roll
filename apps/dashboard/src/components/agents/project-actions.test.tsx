@@ -11,6 +11,17 @@ import { showInboxToast } from "./threads-sidebar";
 import { machine, mirrored, project, thread } from "@/test/agents";
 import { agentsHarness, fakeServices, renderAgents, SIZE, type AgentsHarness } from "@/test/agents-render";
 
+// The workspace: one project holds acme/roll, so a sandbox for it is made for that project.
+vi.mock("@/lib/workspace-store", async (importOriginal) => {
+  const real = await importOriginal<typeof import("@/lib/workspace-store")>();
+  const at = { x: 0, y: 0, added_at: 0 };
+  const projects = [
+    { id: "prj_other", name: "other", description: "", icon: null, created_at: 0, resources: [{ kind: "repo" as const, ref: "acme/web", ...at }] },
+    { id: "prj_roll", name: "roll", description: "", icon: null, created_at: 0, resources: [{ kind: "postgres" as const, ref: "pg_1", ...at }, { kind: "repo" as const, ref: "acme/roll", ...at }] },
+  ];
+  return { ...real, workspaceState: () => ({ ...real.workspaceState(), projects }) };
+});
+
 const ROLL = project({ repo: { owner: "acme", repo: "roll" }, git: { branch: "main", head: "f35f34cf", remote: "origin", dirty: false } });
 const labels = (h: AgentsHarness, opts: Parameters<typeof projectActions>[2] = {}) => projectActions({ ...h.ctx, canvas: NO_CANVAS }, ROLL, opts).map((a) => a.label);
 const sent = (h: AgentsHarness) => h.command.mock.calls.map(([, , c]) => c);
@@ -51,7 +62,7 @@ describe("a project's actions", () => {
 });
 
 describe("a new sandbox for a project", () => {
-  const BOX: Machine = { ...machine(), id: "mch_box", name: "roll-sandbox", online: false, info: null, sandbox: { backend: "docker", size: "standard", status: "creating" } };
+  const BOX: Machine = { ...machine(), id: "mch_box", name: "roll-sandbox", online: false, info: null, sandbox: { backend: "docker", size: "standard", tier: "shared", status: "creating" } };
 
   function setup() {
     const create = vi.fn(async () => ({ sandbox: { id: "sbx_1" } as never, machine: BOX }));
@@ -76,14 +87,14 @@ describe("a new sandbox for a project", () => {
     return { h, create, startNew };
   }
 
-  it("rents one, waits for it to say hello, clones the repo onto it, then starts an agent there", async () => {
+  it("rents one for the workspace project that holds the repo, waits for it to say hello, clones the repo onto it, then starts an agent there", async () => {
     const { h, create, startNew } = setup();
     act(() => openProjectDialog({ kind: "sandbox", project: ROLL.id }));
     const dialog = await screen.findByRole("dialog", { name: "New sandbox for roll" });
     expect(within(dialog).getByRole("radio", { name: /standard/ })).toBeChecked();
     expect(within(dialog).getByRole("textbox", { name: "Sandbox name" })).toHaveValue("roll-sandbox");
     await userEvent.click(within(dialog).getByRole("button", { name: "Rent for 3¢/h and clone" }));
-    expect(create).toHaveBeenCalledWith("acme", { name: "roll-sandbox", size: "standard" });
+    expect(create).toHaveBeenCalledWith("acme", { name: "roll-sandbox", size: "standard", project: "prj_roll" });
     const steps = within(dialog).getByRole("list", { name: "Progress" });
     await waitFor(() => expect(within(steps).getAllByRole("listitem")[1]).toHaveAttribute("aria-current", "step"));
     expect(sent(h).some((c) => c.type === "project.add")).toBe(false);
