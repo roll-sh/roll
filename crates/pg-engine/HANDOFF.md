@@ -10633,6 +10633,77 @@ and confirm on PGO:
 Agent 218's short-transaction stack (ten steps, `wip/a218`) was gated this way and landed: BENCH
 "Profile-guided build", part 2.
 
+## Bulk writes, round 43: the UPDATE's size model by part; an index's columns found once (agent 351)
+
+`cand/a351-21`: one code commit on origin's `99ff470fc8` and this section, measured on `9f367bbbba` (b28) and the commit on it (n52, `b2213e3c10`).
+BENCH "Bulk writes, round 43" has the tables.
+
+**The UPDATE's size model** (plain dist on `9f367bbbba`, `prof4.sh`; the UPDATE 11.35 G, 500,000
+rows):
+
+| Part | G |
+|---|---:|
+| `untracked_write`'s own body: page placement, the old version's page, the shards' locks, the entries' loop | 0.56 |
+| `est_entries`: each btree index's entry key and size a row | 0.25 |
+| `BtEst::insert` | 0.21 |
+| `EstHeap::rowid_tid` | 0.13 |
+| `row_len` | 0.12 |
+| `same` | 0.10 |
+| `columns_unchanged` | 0.07 |
+| `Expr::walk` / `walk_here` (each index's key and predicate expressions walked a row) | about 0.2 |
+
+New checks after the bulk UPDATE (`bulk.sh`): its ctids, its rows' xmins, and the table's
+`n_tup_upd` / `n_tup_hot_upd` / `n_tup_newpage_upd`.
+- They read 500,000 / 0 / 500,000: every row goes to another page, so the btree entries' estimate
+  is needed for each.
+- Deferring it to the heap-only updates would save nothing here, so it isn't built.
+- `untracked_write`'s body has no single part above a tenth of it.
+
+**Built** (meaning, sizes and HOT decisions unchanged): **`BoundIndex::cols()`**.
+- It holds the table columns the index's keys, predicate and INCLUDE columns read, in that order
+  and as often as they name them (`BoundIndex::columns_of`: the walk `index_columns` and
+  `columns_unchanged` made a row).
+- It is kept in a `OnceLock` filled at the first ask, so the many `bound_indexes` calls that never
+  ask pay nothing. (A first version that filled it when the index was bound cost them.)
+- `search::unpredicated`'s copy starts empty again.
+- Sizing edits: `sizing::each_index_column` and `columns_unchanged` read `cols()`.
+  `columns_unchanged` ends at the first column that differs; `same` has no other effect.
+
+**Results** (plain dist, lane C; b28 = `9f367bbbba`, n52 = the candidate on it):
+- **The bulk script.**
+  - The UPDATE: 11.352 → 11.131 G (−1.95%), the same every run.
+  - After the UPDATE, on both builds: the ctids' hash, xmins 754–758, `n_tup_upd` / hot /
+    newpage 500,000 / 0 / 500,000, and the relation sizes are equal.
+  - The whole script: 63.835 → 63.645 (−0.30%).
+- **VACUUM: 1.306 → 1.309-1.312 (+0.27%)** on every run.
+  - A profile diff puts it in the row-header decoding VACUUM calls (`split_header_tid` +0.013,
+    `get_varint_long` +0.013, less in `decode_table_row_need` and `measure_rows_with`).
+  - The data it reads is the same (xmins, ctids, sizes), and those functions are the same size
+    with the same 38 callers. `measure_rows_with` is 480 bytes smaller: it calls the column list's
+    fill where it walked the expressions. So the shift is code generation, not more work.
+  - One attempt to remove it (the fill made `#[cold]` `#[inline(never)]`) left VACUUM at
+    1.309-1.310 and was dropped.
+- **CREATE UNIQUE INDEX** read +0.6% in one pair. Its profile shows the work moving between its
+  two build threads, and it was level with the eager version.
+- **TPC-H SF 0.1:** the 22 once level (11.4836 → 11.4855), hashes equal.
+- **OLTP** (40,000 operations, two runs an arm): `point_select`, `range_scan_100`,
+  `secondary_lookup`, `insert` and `update_indexed` within ±1%, inside each arm's own spread.
+- **TPC-B-like** (lane A, 8 clients): the connection threads' exact counts are b28 272,920 and
+  274,605, n52 277,037 and 274,675, level. One total of each arm read +13-16% (340,496,
+  347,006), the background's compactions landing in the window.
+
+Verification:
+- Debug: the size model's lib tests (`sizing relsize btsim`), `big_tables bulk_delete`.
+- `tools/quick-check.sh` was not run locally. Six starts were stopped by free disk falling under
+  50 GB during their builds, so the batch train is its quick-check, by the coordinator's call. The
+  rebase onto `99ff470fc8` was clean, and the diff to `exec/sizing.rs` is the same line for line
+  after it. `a352-16`'s sizing change added no caller of `each_index_column` or `columns_unchanged`
+  and no other place that makes a `BoundIndex`.
+
+**Lines replaced** (for the push guard): in `exec/sizing.rs`, two lines added by my own
+`15f6f5d012` (2026-12-05, round 39: `each_index_column`'s walk). Every other replaced line is
+older.
+
 ## Bulk writes, round 42: the transaction's write buffer keeps its keys in reverse order (agent 351)
 
 `cand/a351-20`: one code commit on origin's `9448fc735c` and this section, measured on `037ad00386`.
@@ -25881,6 +25952,100 @@ expectation's relpartbound) and the three sqlbody goldens above; fixed as descri
   build, 1 of 3 on PostgreSQL.
 - New suites: Knex 3.3.0 (523, identical) and TypeORM 1.1.2 (3,078: 12 differ, all pgvector
   tests that fail on the reference image, which lacks the extension) are in `compat.sh`'s list.
+
+## A window function nothing reads is not computed; a window subquery's Subquery Scan names its columns (agent 361)
+
+The coordinator's items after "A plain run finds the tree EXPLAIN shows without an EXPLAIN build of its own":
+first the test of where that section's remaining 0.7 to 2 M a query go (a negative result, below), then the
+unread WindowAgg with the Subquery Scan's output names, left from "Where the LIMIT statements' time goes".
+cand/a361-15.
+
+**The tree built at the first run instead of at bind: nothing comes back.** The section before guessed that
+the instructions cand/a361-12 added to TPC-H's q10, q03 and q11 and that cand/a361-14 did not give back were
+the run's estimates reading again what the bind-time build had read. One experimental dist build (the tree
+built at the first run, in the run's context; plans that stay as planned only), against cand/a361-14's on the
+same origin, four passes an arm: q03 3.2338 -> 3.2338 G user instructions, q10 4.2520 -> 4.2501 G (three of
+four passes at the other arm's figures), q11 0.4784 -> 0.4777 G. It is not the context. Not pursued (the
+coordinator's limit: one build pair); the patch is `~/.cache/a361/patches/tree-at-first-run.patch`.
+
+**An unread window function** (`paths/unused.rs` `drop_unused_outputs`, beside the unread aggregates).
+PostgreSQL's remove_unused_subquery_outputs makes an output of a FROM subquery that the query doesn't read a
+NULL, unless it is volatile, set-returning or a sort / group / DISTINCT key; a window clause left without
+functions is not active, so no WindowAgg and no Sort is made for it. roll computed every window.
+
+- A call of a `Plan::Window` that the projection over it doesn't read, and whose arguments (and an aggregate's
+  filter) aren't volatile, is dropped; the projection's output of it is a NULL. A Window left without calls is
+  gone, with the Sort the executor put under it: the rows come as its input gives them. `SELECT id FROM
+  (SELECT id, count(*) OVER (PARTITION BY e) c FROM t) s LIMIT 5` returns the scan's first five rows, as
+  PostgreSQL 18.6; it returned five rows of the window's sort.
+- Where that projection was the subquery's top node when it was bound (`WindowCall::sub_top`: `binder/select.rs`
+  `mark_level_windows`, `mark_subquery_windows` counting the nodes it passes) and the subquery reads nothing
+  of the query above, the level becomes a subquery planned apart (`Plan::Barrier`, its alias and columns from
+  the windows' mark), so its Subquery Scan shows by the rules of any such subquery (`explain.rs`
+  `shown_subqueries`): `Subquery Scan on s -> Seq Scan on t` under the query's own target list, nothing under
+  an aggregate or a join's outer side.
+- With several windows the calls read stay; the windows' input target (`WindowCall::input_target`) stays with
+  the first call left.
+
+**The Subquery Scan's columns** (`explain.rs`). Above the Subquery Scan a window subquery shows, the columns
+are the subquery's own, by its alias, and the order its rows come in is given in them
+(convert_subquery_pathkeys, `subquery_order`): `Group Key: (s.r % '3'::bigint)`, `Sort Key: s.id`, `Filter:
+((s.id % 2) = 0)`. They were shown by the inner names (`row_number() OVER w1`, `t.id`). In the Project arm's
+window case (the lines after cand/a361-13's `PHYSICAL_TLIST` test) and in `fold_filter_own` (the names are
+set for any Subquery Scan it makes, not a set operation's only).
+
+**A dropped scan's charge.** A subquery planned apart whose Subquery Scan setrefs drops is still charged
+cpu_tuple_cost a row unless the query reads its columns as they are (cost_subqueryscan's trivial_pathtarget,
+decided before createplan's physical target list). roll charged it when the query read none of them; it does
+now also when what it doesn't read are the NULLs the planner made (the Barrier arm's unshown case): the join
+over the subquery with a dropped window is `Hash Join  (cost=8.75..17.55)`, PostgreSQL's; was 14.55. Measured
+on PostgreSQL 18.6 with a plain `OFFSET 0` subquery (`~/.cache/a361/sq1.sql`): the charge is made for any
+column left unread and for columns all read in another order than the subquery's (`SELECT e, sum(id) FROM
+(SELECT id, e ...) s GROUP BY e`: 9.50 for 6.50). roll's masks of what is read don't tell a semi join's own
+condition apart there (a first version charged `a7_partial_joins`' IN subquery, which PostgreSQL doesn't), so
+those two stay uncharged: under "Left".
+
+**Measured** (BENCH "A window function nothing reads is not computed: the plain dist pair"; plain dist builds,
+b18 = origin `88862ea1a1`, n19 = this on it). `SELECT id FROM (SELECT id, count(*) OVER (PARTITION BY a % 1000)
+c FROM a361w) s` over 30,000 rows: 219.41 -> 85.44 M user instructions a statement (PostgreSQL 18.6: 44.02).
+The statements of the sections before: level. TPC-H SF1, two passes an arm: hashes equal, the 582 plan lines
+unchanged, the 22 65.512 -> 65.524 G (+0.02%; no query has a window). Point select: no cell under the
+foreign-load limit; by instructions within the cells' spread.
+
+**Tests.** `tests/sql/a361_unread_window.sql`, recorded from PostgreSQL 18.6: 12 plans (unread windows alone,
+beside a window that is read, with a volatile argument, under an aggregate and under a join; the names above
+the scan under a grouping, over a DISTINCT aggregate's sort, an ORDER BY, a run condition's remaining filter)
+and 4 results (the rows' order once no window is computed).
+
+**Gates.** quick-check with `QC_CHECKED=1` on the code commit (`ec66cbce70`, on origin `88862ea1a1`): all ok
+(173 tests in 10 binaries, the same on the checked build, regress 51148/51150 with 0 newly differing,
+isolation 1647/1648, pg_dump 14609; clippy with nothing new in the changed files). The whole golden suite (764
+files; `golden`, `golden_shuffled`, `golden_wire`) passes; a first version of the scan charge failed one file
+there (`a7_partial_joins`, above). The plain dist pair above. `crash-binary` on n19: ok (seed 3039572946, 7
+rounds of kills, 120 s). On n19: the golden's statements, `c4`, `w3` and the grouping probes as on the verify
+build.
+
+**Left.**
+
+- Widths and VERBOSE target lists of a subquery with a dropped window: PostgreSQL keeps the dropped window's
+  PARTITION BY / ORDER BY key as a junk column of the subquery (`Output: t.id, NULL::bigint, t.e`, width 16;
+  roll `t.id, NULL::bigint`, 12) and shows a NULL for an unread plain column (`NULL::integer`); roll's
+  projection keeps the column. With several windows of which some go, the Sort left under the others holds
+  PostgreSQL's tuple less those junk keys (its `Disk:` may differ; not measured).
+- A window subquery with an ORDER BY, LIMIT or DISTINCT of its own: its Subquery Scan is shown under them
+  where PostgreSQL has them inside it (`~/.cache/a361/w1.sql`: 5 of 12 plans), and with its windows all
+  dropped it shows no Subquery Scan at all. The mark on the windows (`WindowCall::subquery`) says whose they
+  are, not where the subquery ends; the fix is to bind a subquery with window functions as a level of its own
+  (`Plan::Barrier`), as the other subqueries PostgreSQL doesn't pull up are. That moves the run conditions
+  (`explain.rs` `run_conditions` matches a Filter right over the windows' projection) and the pushdown rule
+  (`optimize.rs` `window_pushable`) behind the Barrier, which the regress suite's window tests cover: the next
+  candidate, with its regress result.
+- The scan charge for a plain column left unread, and for columns read in another order than the subquery's
+  (above); the unshown subquery's top node's width (PostgreSQL's is its physical target list's: every column).
+- From the section before: 0.7 to 2 M a query of cand/a361-12's cost on q10, q03, q11, q13, cause unknown (not
+  the context the tree is built in); the tree built at bind for statements over small tables; a sub-select's
+  grouping over a join.
+- The window statement's own cost (2.1 times PostgreSQL's), the small figures, planning time: not started.
 
 ## A plain run finds the tree EXPLAIN shows without an EXPLAIN build of its own (agent 361)
 

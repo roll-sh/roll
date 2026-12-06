@@ -2062,6 +2062,33 @@ client, (I30 s - I10 s) / (ops30 - ops10) of the server's cgroup): 54,633 -> 54,
 <- 56,440 (n3 first), 55,969 -> 53,588: +0.4%, +1.1%, -4.3%, foreign load 2.2-3.6 cores; b0 alone
 ranges 54.6-56.0 k. Noise: no aggregate runs in a point select.
 
+## Bulk writes, round 43: an index's columns found once (2026-12-06, agent 351)
+
+HANDOFF "Bulk writes, round 43" has the size model's split, what changed, and VACUUM's shift.
+Plain dist builds:
+- **b28**: `9f367bbbba`, sha256 `c126a2ca...`.
+- **n52**: the candidate on it, `992cbc1e...`.
+
+| | b28 | n52 | % |
+|---|---:|---:|---:|
+| **UPDATE half** | **11.352** | **11.131** | **-1.95** |
+| after it: ctids, xmins, upd/hot/newpage, relation sizes | equal | equal | |
+| DELETE a quarter | 3.606 | 3.606-3.607 | 0 |
+| VACUUM | 1.306 | 1.309-1.312 | +0.27 |
+| the whole script (two runs an arm) | 63.835 | 63.645 | -0.30 |
+| TPC-H's 22 once (two runs an arm) | 11.4836 | 11.4855 | level |
+| OLTP point_select | 65,820 | 65,130 | level |
+| OLTP range_scan_100 | 271,506 | 270,128 | level |
+| OLTP secondary_lookup | 227,055 | 228,636 | level |
+| OLTP insert | 82,125 | 82,626 | level |
+| OLTP update_indexed | 82,116 | 81,691 | level |
+| TPC-B-like, connection threads' exact instructions a transaction | 273,763 | 275,856 | level |
+
+- The OLTP cases' two runs of each arm span about ±1%.
+- TPC-B-like's totals (`iu`): b28 300,302 and 340,496, n52 347,006 and 299,805. One run of each
+  is +13-16% from the background's compactions landing in the window.
+- A build with the column list's fill made cold (n53): UPDATE 11.131, VACUUM 1.309-1.310. Dropped.
+
 ## Bulk writes, round 42: the write buffer's keys in reverse order (2026-12-05, agent 351)
 
 HANDOFF "Bulk writes, round 42" has what changed and why. Plain dist builds:
@@ -3425,6 +3452,91 @@ within 0.2%.
 | `Scan::fill_batch_rows` (both range reads) | 10.3% |
 | `ScanNode::fetch_dense_ref` | 8.8% |
 | libc `__memmove_evex_unaligned_erms` (from the executor, a little from `fill_batch_rows`) | ~3% |
+
+## A window function nothing reads is not computed: the plain dist pair (2026-12-06, agent 361)
+
+HANDOFF "A window function nothing reads is not computed; a window subquery's Subquery Scan names its columns"
+has what changed. Plain dist builds (`tools/dist.sh`): **b18** = origin `88862ea1a1`, **n19** = cand/a361-15's
+code on it (`ec66cbce70`). PostgreSQL 18.6 is `a361-pg` with the same tables and statistics.
+
+### User instructions a statement (M; `pinstr.sh`, 10 or 40 runs after a warm-up pass)
+
+| statement | b18 | n19 | change | PostgreSQL 18.6 |
+|---|---|---|---|---|
+| `SELECT id FROM (SELECT id, count(*) OVER (PARTITION BY a % 1000) c FROM a361w) s` (30,000 rows) | 219.41 | 85.44 | -61.1% | 44.02 |
+| `SELECT sum(r) FROM (SELECT id, row_number() OVER (PARTITION BY a % 1000 ORDER BY c) AS r FROM a361w) t` (the window read) | 217.93 | 217.91 | | 122.49 |
+| the cast join of "A window's Sort holds PostgreSQL's tuple, stacked casts dropped" | 36.77 | 36.78 | | 14.12 |
+| `SELECT n.g, sum(n.f) FROM a360_n n JOIN a360_m m ON m.g = n.g WHERE m.region < 3 GROUP BY n.g LIMIT 3` | 6.91 | 6.91 | | 2.10 |
+| `... GROUP BY m.g LIMIT 3` | 7.17 | 7.17 | | 2.11 |
+| `SELECT d, a, count(*) FROM a361_b GROUP BY d, a LIMIT 5`, work_mem 64 kB | 1.01 | 1.01 | | 0.56 |
+
+The unread window's partitioning, its Sort and its tuplestore are gone; what is left is the scan of 30,000
+rows through the subquery's projection, 1.9 times PostgreSQL's. Planning (M an EXPLAIN, b18 / n19): four 1.75
+/ 1.76, chain9 7.76 / 7.77.
+
+### The tree built at the first run instead of at bind (an experiment, not a candidate)
+
+n16 = cand/a361-14's code (`309383df3c`), x17 = the same with the tree of "A plain run finds the tree EXPLAIN
+shows without a build of its own" built at the first run, in the run's context, for plans that stay as planned
+(`~/.cache/a361/patches/tree-at-first-run.patch`). TPC-H SF1, four passes an arm (G user instructions):
+
+| | n16 | x17 |
+|---|---|---|
+| q03 | 3.2338 | 3.2338 |
+| q10 | 4.2520 (4.2518, 4.2538, 4.2513, 4.2511) | 4.2501 (4.2441, 4.2538, 4.2519, 4.2504) |
+| q11 | 0.4784 | 0.4777 |
+| q13 | 3.5336 (passes 43 M apart) | 3.5230 |
+| q18 | 13.8849 | 14.1219 (the experiment leaves its plan unswapped) |
+
+Nothing consistent comes back: what cand/a361-12 added and cand/a361-14 did not give back (0.7 to 2 M a query)
+is not the context the tree is built in.
+
+### TPC-H SF1, the 22 (lane C, two passes each, b18 / n19 / n19 / b18; hashes equal in every pass)
+
+EXPLAIN of the 22 with costs shown, b18 against n19 on one copy of the data: all 582 lines the same.
+
+| | b18 -> n19, G user instructions | passes |
+|---|---|---|
+| q01 | 6.0593 -> 6.0594 (+0.00%) | 2 / 2 |
+| q02 | 1.5351 -> 1.5352 (+0.01%) | 2 / 2 |
+| q03 | 3.2335 -> 3.2336 (+0.00%) | 2 / 2 |
+| q04 | 0.9217 -> 0.9216 (-0.02%) | 2 / 2 |
+| q05 | 1.7845 -> 1.7839 (-0.03%) | 2 / 2 |
+| q06 | 2.6919 -> 2.6918 (-0.00%) | 2 / 2 |
+| q07 | 2.2119 -> 2.2116 (-0.01%) | 2 / 2 |
+| q08 | 1.0104 -> 1.0098 (-0.06%) | 2 / 2 |
+| q09 | 6.8795 -> 6.8814 (+0.03%) | 2 / 2 |
+| q10 | 4.2514 -> 4.2519 (+0.01%) | 2 / 2 |
+| q11 | 0.4775 -> 0.4779 (+0.08%) | 2 / 2 |
+| q12 | 5.7061 -> 5.7058 (-0.00%) | 2 / 2 |
+| q13 | 3.5222 -> 3.5183 (-0.11%) | 2 / 2 |
+| q14 | 0.9665 -> 0.9670 (+0.05%) | 2 / 2 |
+| q15 | 1.0579 -> 1.0571 (-0.08%) | 2 / 2 |
+| q16 | 1.9604 -> 1.9603 (-0.01%) | 2 / 2 |
+| q17 | 1.3210 -> 1.3204 (-0.05%) | 2 / 2 |
+| q18 | 13.8777 -> 13.8914 (+0.10%) | 2 / 2 |
+| q19 | 0.3619 -> 0.3619 (-0.01%) | 2 / 2 |
+| q20 | 0.5415 -> 0.5418 (+0.05%) | 2 / 2 |
+| q21 | 4.6941 -> 4.6969 (+0.06%) | 2 / 2 |
+| q22 | 0.4453 -> 0.4454 (+0.00%) | 2 / 2 |
+| sum | 65.512 -> 65.524 (+0.02%) | |
+
+Foreign cores on the servers' CPUs per pass: b18 1.77, n19 2.07, n19 3.10, b18 3.09 (over the 1.0 limit: the
+instructions only). Peak anon + shmem (MB): 1605.3, 1607.1, 1605.1, 1604.3. No query has a window function;
+q18's +0.10% is its two levels of passes (13.873 and 13.888 G on one binary in the pair before).
+
+### Point select (`oltp.sh` S8: pgbench -S, scale 32, 8 clients, prepared; lane A; user instructions a read)
+
+| pair | first arm | second arm |
+|---|---|---|
+| 1 | b18: 39,285 (24,412 tps, 2.73 foreign) | n19: 39,089 (60,155 tps, 1.14 foreign) |
+| 2 | n19: 39,793 (53,946 tps, 1.44 foreign) | b18: 37,420 (42,550 tps, 2.00 foreign) |
+| 3 | b18: 35,474 (53,851 tps, 1.40 foreign) | n19: 38,084 (41,661 tps, 1.93 foreign) |
+| 4 | n19: 38,597 (32,366 tps, 2.41 foreign) | b18: 40,235 (35,733 tps, 2.22 foreign) |
+
+No cell is under the 1.0 foreign core limit, so none counts for throughput, and by instructions one arm's
+cells are 13% apart (b18 35,474 to 40,235): the means 38,104 and 38,891 say nothing either way. A point
+select's plan has no projection over a window: the change adds one pattern test a projection as it is planned.
 
 ## A plain run finds the tree EXPLAIN shows without a build of its own: the plain dist pair (2026-12-06, agent 361)
 
