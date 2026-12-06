@@ -622,6 +622,9 @@ impl Secrets {
         db.add_column("environments", "bypass", "TEXT")?;
         db.add_column("folder_policies", "approval_ttl_days", "INTEGER")?;
         db.add_column("requests", "round", "INTEGER NOT NULL DEFAULT 0")?;
+        // Who set a protected folder's imports (`Secrets::set_imports`; NULL: nobody had to
+        // decide them), re-checked on every read (`Secrets::dead`).
+        db.add_column("imports", "created_by", "TEXT")?;
         db.ensure_schema(crate::requests::MAILS)?;
         // Syncs a change marked due (checked_at NULL), found every couple of seconds (syncs.rs).
         db.ensure_schema("CREATE INDEX IF NOT EXISTS syncs_due ON syncs (retry_at) WHERE checked_at IS NULL;")?;

@@ -39,14 +39,20 @@ pub struct Export {
     pub created_by: String,
 }
 
-/// Exports whose maker may no longer manage what they share (`Secrets::dead_exports`, computed
-/// before a read's transaction): `(env_id, path, to_project)`.
-pub(crate) type Dead = std::collections::HashSet<(String, String, String)>;
+/// What counts for nothing on a read, computed before its transaction: exports whose maker may no
+/// longer manage what they share (`Secrets::dead_exports`: `(env_id, path, to_project)`), and a
+/// protected folder's imports whose maker may no longer decide them (`Secrets::dead`:
+/// `(env_id, path)`).
+#[derive(Default)]
+pub(crate) struct Dead {
+    pub exports: std::collections::HashSet<(String, String, String)>,
+    pub imports: std::collections::HashSet<(String, String)>,
+}
 
 /// Whether `from_env_id`'s `path` is shared with `to_project` (inside a read or a write), and its
 /// maker still may (`dead`).
 pub(crate) fn exported(c: &Conn<'_>, from_env_id: &str, path: &str, to_project: &str, dead: &Dead) -> Result<bool> {
-    if dead.contains(&(from_env_id.to_string(), path.to_string(), to_project.to_string())) {
+    if dead.exports.contains(&(from_env_id.to_string(), path.to_string(), to_project.to_string())) {
         return Ok(false);
     }
     Ok(c.query_row("SELECT 1 FROM exports WHERE env_id = ? AND path = ? AND to_project = ?", [from_env_id, path, to_project], |r| r.get::<_, i64>(0)).optional()?.is_some())
@@ -65,7 +71,7 @@ impl Secrets {
                 |r| Ok((r.get(0)?, crate::Import { project: Some(r.get(1)?), environment: r.get(2)?, path: r.get(3)? })),
             )
         })?;
-        Ok(rows.into_iter().filter(|(env, i)| !dead.contains(&(env.clone(), i.path.clone(), project.to_string()))).map(|(_, i)| i).collect())
+        Ok(rows.into_iter().filter(|(env, i)| !dead.exports.contains(&(env.clone(), i.path.clone(), project.to_string()))).map(|(_, i)| i).collect())
     }
 
     /// The projects `slug`'s `path` is shared with.

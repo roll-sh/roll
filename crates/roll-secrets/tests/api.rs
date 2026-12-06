@@ -4744,7 +4744,11 @@ async fn a_leaked_managed_key_is_offered_for_rotation_or_rotated_at_once_without
 async fn a_leaked_key_in_an_environment_with_approvals_gets_a_change_request_instead() {
     let api = Api::new().await;
     sendgrid_in_production(&api).await;
-    api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": true, "approvals": 1, "approvers": ["operator", "usr_fake_lead"] }))).await;
+    // An approver is a member who may review there.
+    let (_, inv) = api.call(Method::POST, &format!("/v1/workspace/projects/{}/invites", api.project), Some(json!({ "email": "bob@example.com", "role": "admin" }))).await;
+    let t = inv["url"].as_str().unwrap().split("token=").nth(1).unwrap().to_string();
+    assert_eq!(api.signed_in("bob", false, Method::POST, &format!("/v1/workspace/invites/{t}/accept"), None).await.0, StatusCode::OK);
+    api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": true, "approvals": 1, "approvers": ["operator", "usr_bob"] }))).await;
     api.ok(Method::PATCH, "", Some(json!({ "leaks": { "rotate": "managed" } }))).await;
     let start = api.ok(Method::GET, "/events?latest=1", None).await["next"].as_i64().unwrap();
     leak_in_code(&api, "SG.key-1").await;
@@ -4762,7 +4766,7 @@ async fn a_leaked_key_in_an_environment_with_approvals_gets_a_change_request_ins
     api.secrets.set_notifier(mails.clone());
     api.secrets.sweep_notifications().unwrap();
     let sent = mails.mails.lock().unwrap().clone();
-    assert!(sent.len() == 1 && sent[0].0 == "usr_fake_lead" && sent[0].2.starts_with("SENDGRID_API_KEY's value leaked") && !format!("{sent:?}").contains("SG."), "{sent:?}");
+    assert!(sent.len() == 1 && sent[0].0 == "usr_bob" && sent[0].2.starts_with("SENDGRID_API_KEY's value leaked") && !format!("{sent:?}").contains("SG."), "{sent:?}");
 
     let (s, _) = api.call(Method::POST, &format!("/environments/production/requests/{id}/apply"), None).await;
     assert_eq!(s, StatusCode::CONFLICT, "not before its approvals");
@@ -11730,10 +11734,21 @@ async fn an_elevated_admin_does_the_work_and_never_decides_for_others() {
     let admin = api.token(json!({ "actions": ["read", "reveal", "write", "admin"] }));
     let (s, e) = api.req(Method::PATCH, "/environments/staging", Some(json!({ "slug": "staging-old" })), Some(&admin)).await;
     assert_eq!((s, e["code"].as_str()), (StatusCode::FORBIDDEN, Some("needs_session")), "{e}");
+    // Nor does either choose what protected production imports (71st review, 1.1): that changes
+    // what it resolves to without a change request.
+    api.set("staging", "STAGING_ONLY", "fake-staging-only").await;
+    let imports = json!([{ "environment": "staging", "path": "/" }]);
+    let set_imports = "/environments/production/imports?path=/";
+    assert_eq!(vic(Method::PUT, set_imports, Some(imports.clone())).await.0, StatusCode::FORBIDDEN, "never sets a protected environment's imports");
+    let (s, e) = api.req(Method::PUT, set_imports, Some(imports.clone()), Some(&admin)).await;
+    assert_eq!((s, e["code"].as_str()), (StatusCode::FORBIDDEN, Some("needs_session")), "{e}");
 
-    // Made an admin for good, she does: reviews (which then count), sees decoys, bypasses.
+    // Made an admin for good, she does: reviews (which then count), sees decoys, bypasses, sets
+    // production's imports.
     api.gate.elevated.lock().unwrap().clear();
     assert_eq!(api.call(Method::PATCH, &format!("/v1/workspace/projects/{p}/members/usr_vic"), Some(json!({ "role": "admin" }))).await.0, StatusCode::OK);
+    assert_eq!(vic(Method::PUT, set_imports, Some(imports)).await.0, StatusCode::OK);
+    assert_eq!(api.values("production", "/").await["values"]["STAGING_ONLY"], "fake-staging-only");
     assert!(decoy_shown(&vic(Method::GET, "/environments/production/secrets", None).await.1));
     let (s, reviewed) = vic(Method::POST, &format!("{req}/review"), Some(json!({ "verdict": "approve" }))).await;
     assert_eq!((s, reviewed["state"].as_str()), (StatusCode::OK, Some("approved")), "{reviewed}");
@@ -11766,6 +11781,75 @@ async fn an_elevated_admin_does_the_work_and_never_decides_for_others() {
     assert_eq!(api.call(Method::PATCH, &format!("/v1/workspace/projects/{p}/members/usr_vic"), Some(json!({ "role": "developer" }))).await.0, StatusCode::OK);
     api.gate.elevated.lock().unwrap().insert("usr_vic".into(), roll_auth::roles::elevation_rules(&p, roll_auth::roles::Role::Admin, Some("production")));
     assert_eq!(api.call(Method::POST, &format!("{req}/apply"), None).await.0, StatusCode::CONFLICT, "an elevated approver counts for nothing");
+    // Nor do the imports she chose: they follow her standing role, not the elevation.
+    assert!(api.values("production", "/").await["values"].get("STAGING_ONLY").is_none(), "her imports end with her role");
+}
+
+/// 71st review, 1.2: a reject is a veto its author can't step around. Reopening drops every
+/// review, approvals as well, so each approver decides again before it applies.
+#[tokio::test]
+async fn a_reject_isnt_undone_by_its_author() {
+    let api = Api::new().await;
+    let (_, p) = api.as_ada(Method::POST, "/v1/workspace/projects", Some(json!({ "name": "team" }))).await;
+    let team = p["id"].as_str().unwrap().to_string();
+    let at = |rest: &str| format!("/v1/secrets/projects/{team}{rest}");
+    api.join(&team, "bob", "admin", None).await;
+    api.join(&team, "cat", "admin", None).await;
+    let (s, e) = api.as_ada(Method::PUT, &at("/environments/production/policy"), Some(json!({ "protected": true, "approvals": 1 }))).await;
+    assert!(s.is_success(), "{e}");
+    let (s, r) = api.as_ada(Method::POST, &at("/environments/production/requests"), Some(json!({ "ops": [{ "op": "set", "key": "PAYMENTS_DSN", "value": "fake-dsn-staging" }] }))).await;
+    assert!(s.is_success(), "{r}");
+    let req = at(&format!("/environments/production/requests/{}", r["id"].as_str().unwrap()));
+    let review = |who: &'static str, verdict: &'static str| {
+        let (api, path) = (&api, format!("{req}/review"));
+        async move { api.signed_in(who, false, Method::POST, &path, Some(json!({ "verdict": verdict }))).await.1["state"].clone() }
+    };
+    assert_eq!(review("bob", "approve").await, "approved");
+    assert_eq!(review("cat", "reject").await, "rejected");
+    let (s, r) = api.as_ada(Method::POST, &format!("{req}/reopen"), None).await;
+    assert_eq!((s, r["state"].as_str(), r["reviews"].as_array().map(Vec::len), r["approvals"].as_i64()), (StatusCode::OK, Some("open"), Some(0), Some(0)), "{r}");
+    assert_eq!(api.as_ada(Method::POST, &format!("{req}/apply"), None).await.0, StatusCode::CONFLICT, "bob's earlier approval doesn't carry it past cat's reject");
+    assert_eq!(review("bob", "approve").await, "approved");
+    assert_eq!(api.as_ada(Method::POST, &format!("{req}/apply"), None).await.1["state"], "applied");
+}
+
+/// 71st review, 1.3: an environment's delete deletes its covered keys too, so a folder policy in
+/// an environment that isn't protected makes it a change request, as a key's delete would be.
+#[tokio::test]
+async fn deleting_an_environment_with_a_folder_policy_asks_its_approvers() {
+    let api = Api::new().await;
+    api.ok(Method::PUT, "/environments/staging/secrets/STRIPE_KEY?path=/pay", Some(json!({ "value": "fake-stripe-staging" }))).await;
+    api.ok(Method::PUT, "/environments/staging/folder-policies?path=/pay", Some(json!({ "approvals": 1 }))).await;
+    let (s, d) = api.call(Method::DELETE, "/environments/staging?confirm=staging", None).await;
+    assert_eq!((s, d["request"]["action"].as_str(), d["request"]["gates"][0]["path"].as_str()), (StatusCode::ACCEPTED, Some("delete_environment"), Some("/pay")), "{d}");
+    assert_eq!(api.values("staging", "/pay").await["values"]["STRIPE_KEY"], "fake-stripe-staging", "kept until it's approved");
+}
+
+/// 71st review, 1.4: approvers are members who may review, checked when they're named and again
+/// as each mail goes: one who left the project by then is mailed nothing of it.
+#[tokio::test]
+async fn an_approver_who_left_is_mailed_nothing() {
+    let api = Api::new().await;
+    let mails = Arc::new(FakeNotifier::default());
+    api.secrets.set_notifier(mails.clone());
+    let (_, p) = api.as_ada(Method::POST, "/v1/workspace/projects", Some(json!({ "name": "team" }))).await;
+    let team = p["id"].as_str().unwrap().to_string();
+    let at = |rest: &str| format!("/v1/secrets/projects/{team}{rest}");
+    api.join(&team, "bob", "admin", None).await;
+    api.join(&team, "cat", "admin", None).await;
+    let policy = at("/environments/production/policy");
+    let (s, e) = api.as_ada(Method::PUT, &policy, Some(json!({ "protected": true, "approvals": 1, "approvers": ["usr_zed_fake"] }))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "not a member: {e}");
+    let (s, e) = api.as_ada(Method::PUT, &policy, Some(json!({ "protected": true, "approvals": 1, "approvers": ["usr_bob", "usr_cat"] }))).await;
+    assert!(s.is_success(), "{e}");
+    let (s, r) = api.as_ada(Method::POST, &at("/environments/production/requests"), Some(json!({ "ops": [{ "op": "set", "key": "API_TOKEN", "value": "fake-token-1" }] }))).await;
+    assert!(s.is_success(), "{r}");
+    assert_eq!(api.as_ada(Method::DELETE, &format!("/v1/workspace/projects/{team}/members/usr_bob"), None).await.0, StatusCode::NO_CONTENT);
+    for _ in 0..2 {
+        api.secrets.sweep_notifications().unwrap();
+    }
+    let to: Vec<String> = mails.mails.lock().unwrap().iter().map(|m| m.0.clone()).collect();
+    assert_eq!(to, ["usr_cat"], "{:?}", mails.mails.lock().unwrap());
 }
 
 /// docs/members-v1-1.md, "Ending" and "Audit": what roll secrets issues under an approval that ends

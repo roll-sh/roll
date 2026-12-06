@@ -302,6 +302,7 @@ export type ChangeRequest = {
   state: RequestState;
   items: Item[];
   reviews: Review[];
+  /** The people whose approval counts for one of its gates now (within its TTL, among its approvers). */
   approvals: number;
   approvals_needed: number;
   /** What it must pass: the environment's policy (no `path`) and each folder policy covering a key it changes. */
