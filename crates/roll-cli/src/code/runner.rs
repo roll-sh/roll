@@ -23,6 +23,7 @@ pub struct TokenArgs {
 }
 
 #[derive(Args)]
+#[cfg_attr(not(unix), allow(dead_code))]
 pub struct Up {
     #[command(flatten)]
     token: TokenArgs,

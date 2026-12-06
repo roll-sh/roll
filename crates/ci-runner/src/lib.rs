@@ -293,8 +293,15 @@ async fn link(shared: &Arc<Shared>) -> Result<bool, LinkEnd> {
                         continue;
                     }
                 }
-                if !shared.claimed.lock().await.insert((offer.job.clone(), offer.attempt)) {
-                    continue;
+                {
+                    let mut claimed = shared.claimed.lock().await;
+                    // Offers of jobs long gone are forgotten (roll fences every attempt anyway).
+                    if claimed.len() > 10_000 {
+                        claimed.clear();
+                    }
+                    if !claimed.insert((offer.job.clone(), offer.attempt)) {
+                        continue;
+                    }
                 }
                 let (shared, done) = (shared.clone(), done_tx.clone());
                 tokio::spawn(async move {

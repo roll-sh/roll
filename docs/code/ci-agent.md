@@ -1,6 +1,8 @@
 # roll CI: the runner agent (design)
 
-Status: design, nothing here is built. It continues [ci.md](ci.md) ("On the fleet"), which says
+Status: **phase P1 is built** ([ci-runners.md](ci-runners.md): what it does, how to run it, and
+what it exposes a machine to; "P1 as built" below says where it differs from this page). The rest
+is design. It continues [ci.md](ci.md) ("On the fleet"), which says
 the next step is to put the pool on Fargate, agent37 sandboxes and customers' own machines through
 a job-pulling agent written against `pool::Backend`. This is the second revision. It follows an
 independent security review that ran its own experiments against the first. Every claim taken
@@ -749,6 +751,44 @@ written by customers' runners, and never given to a single-check sandbox of an u
 downloads its key's layers and the delta instead of the whole tree. That makes per-check sandboxes
 build-warm without a long-lived machine. It needs no runner and may matter more for hosted cost
 than any runner does.
+
+### P1 as built
+
+What P1 does differently from the text above, and why:
+
+- **The transport.** The link (`GET /v1/code/ci/connect`) is the WebSocket above, but it carries
+  only `hello`, `welcome`, offers, `room` and pings. A job's own frames are HTTP calls under
+  `/v1/code/ci/jobs/{job}/{attempt}/` (`claim`, whose answer is `start`; `renew`; `output?seq=`;
+  `ended`; and `tree` with the grant). On a cluster the run's log, its masker and the run waiting
+  on the runner live on the repo's owner, while a runner's link lands on any node: routed calls
+  (`cluster::classify`, `Target::CiJob`) reach that owner with no forwarding of their own. The
+  frames, the fencing and the order are the ones above; the wire types are `agent_proto::ci`.
+- **Attempts.** A claim takes the next attempt in one write. A claimed attempt that doesn't
+  start (its runner may not receive the check's environment after all) goes back to waiting for
+  the next one. A lease lost after a start ends the run as roll's failure, and ci-decisions'
+  retry is a new run with a new job: one run's log never holds two attempts' output.
+- **The grant** is a column of the job's row (the sha256 of its `rlg_…`), not a row of
+  `agent_grants`: it is the attempt's, set when the attempt starts and cleared in the same write
+  that ends, loses, cancels or revokes it, so nothing can outlive it.
+- **Passes** a runner's run keeps go in a table of their own (`ci_runner_results`, keyed with the
+  runner), not a column of `ci_results`: that table's primary key has no room for a runner
+  without a rebuild, and a pass of roll's and one of a runner's on the same inputs must both
+  stand. The default branch's last pass (`ci_history.main_runner`) carries its runner too.
+- **A runner's key, on an owner's own machine**, is the owner's choice: one runner may serve
+  several of the owner's repos, and each repo's managers list the secrets environments it may
+  receive there (none by default). The one-key-per-runner rule stays the hosted runners' (P2),
+  where roll, not the owner, decides what shares a machine. The design's "Secrets: only for its
+  key's environment" becomes "only the environments the repo's managers let it receive", checked
+  at every attempt's start.
+- **Warm state is not in P1.** Each job runs over a fresh copy of its tree. The pool (`pool/`)
+  reads the store directly wherever it makes a layer: the base tree (`Pool::base`), the delta
+  (`layers::delta`), the `.gitignore` reads and the fixup (`layers::fixup`), the revert walk
+  (`Pool::reverted_since`), all through `layers::Src`, which holds `&code_store::Store`. Running
+  it on a runner needs roll to compute those and send them with the attempt's grant ("The tree,
+  layers and the grant" above): the next step. The runner's Docker keeps pulled images.
+- **The probe result** isn't in `hello`: with no warm state there's no overlay to probe.
+- **Hardening** is one definition: `ci_runner::docker::Hardening` (code-preview re-exports it), so
+  a runner's job container and a roll node's check container get the same flags.
 
 ### Checklist for each implementation review (P3, and P1–P2 where it applies)
 

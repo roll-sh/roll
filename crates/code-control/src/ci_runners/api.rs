@@ -228,7 +228,7 @@ async fn connect(State(code): S, headers: HeaderMap, ws: std::result::Result<Web
 /// it (otherwise it doesn't exist, as far as the runner knows).
 fn job_of(code: &Code, runner: &RunnerRow, job: &str, attempt: &str) -> Result<(store::JobRow, i64)> {
     let attempt: i64 = attempt.parse().ok().filter(|a| *a > 0).ok_or_else(|| Error::NotFound(format!("job {job}")))?;
-    let j = store::job(code.db.sql(), job)?.filter(|j| j.owner_id == runner.owner_id && j.runners.iter().any(|r| *r == runner.id)).ok_or_else(|| Error::NotFound(format!("job {job}")))?;
+    let j = store::job(code.db.sql(), job)?.filter(|j| j.owner_id == runner.owner_id && j.runners.contains(&runner.id)).ok_or_else(|| Error::NotFound(format!("job {job}")))?;
     Ok((j, attempt))
 }
 

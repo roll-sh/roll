@@ -14,7 +14,6 @@ use std::process::Stdio;
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
-use tracing::debug;
 
 // What a check container gets, shared with runners on customers' machines (`ci_runner::docker`).
 pub use ci_runner::docker::{CHECK_CAPS, CHECKS_NETWORK, Hardening, LABEL, docker, docker_reads, docker_with_env, image_refused, limits, private_env_file, random_suffix};

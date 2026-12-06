@@ -1962,6 +1962,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "ci-runner"
+version = "0.1.0"
+dependencies = [
+ "agent-proto",
+ "anyhow",
+ "bytes",
+ "futures-util",
+ "getrandom 0.4.3",
+ "reqwest",
+ "roll-fetch",
+ "roll-tls",
+ "rustls-native-certs",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls 0.26.6",
+ "tokio-tungstenite 0.30.0",
+ "tracing",
+]
+
+[[package]]
 name = "cipher"
 version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2147,6 +2170,7 @@ dependencies = [
  "roll-auth",
  "roll-billing",
  "roll-cluster",
+ "roll-fetch",
  "roll-net",
  "roll-secrets",
  "roll-workspace",
@@ -2263,6 +2287,7 @@ dependencies = [
  "aws-sdk-ecs",
  "axum",
  "bytes",
+ "ci-runner",
  "code-control",
  "code-review",
  "code-sql",
@@ -8133,6 +8158,7 @@ dependencies = [
  "bytes",
  "chrono",
  "chrono-tz",
+ "ci-runner",
  "clap",
  "clap_complete",
  "code-chat",

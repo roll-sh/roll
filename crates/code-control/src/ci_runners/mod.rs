@@ -73,12 +73,15 @@ pub(crate) enum Event {
     Ended { attempt: i64, ended: Ended },
 }
 
+/// A link open on this node: its number, and how to close it (a close code).
+type Link = (u64, tokio::sync::watch::Sender<Option<u16>>);
+
 /// This node's runners state: runs waiting on their runners here, and the links open here.
 #[derive(Default)]
 pub struct Runners {
     waiters: Mutex<HashMap<String, mpsc::Sender<Event>>>,
     /// Open links: runner id → (the link's number, its stop).
-    links: Mutex<HashMap<String, (u64, tokio::sync::watch::Sender<Option<u16>>)>>,
+    links: Mutex<HashMap<String, Link>>,
     next_link: std::sync::atomic::AtomicU64,
     /// A job started waiting here: links here look at once.
     wake: tokio::sync::Notify,
@@ -315,7 +318,7 @@ impl Code {
         let on = RanOn { id: runner.id.clone(), name: runner.name.clone() };
         // Running: output in order, renewals, its end; or its lease lapses.
         let mut lease_until = Instant::now() + cfg.lease;
-        let hard = Instant::now() + job.timeout + PREPARE + cfg.lease;
+        let mut hard = Instant::now() + job.timeout + PREPARE + cfg.lease;
         let mut seq = 0u64;
         let mut looked = Instant::now();
         loop {
@@ -374,9 +377,19 @@ impl Code {
                 Some(_) => {}
                 None => {
                     let now = Instant::now();
-                    if now >= lease_until.min(hard) && store::lose(self.db.sql(), &row.id, attempt, code_sql::now_ms(), cfg.lease.as_millis() as i64).unwrap_or(false) {
-                        let why = format!("runner {} went away while it ran (its lease of {} s wasn't renewed)", runner.name, cfg.lease.as_secs());
-                        return Dispatched::Couldnt { cause: Cause::Roll, about: None, why, runner: Some(on) };
+                    if now >= lease_until.min(hard) {
+                        if store::lose(self.db.sql(), &row.id, attempt, code_sql::now_ms(), cfg.lease.as_millis() as i64).unwrap_or(false) {
+                            let why = if now >= hard {
+                                format!("runner {} didn't end it by its deadline (its timeout and preparing, and a lease)", runner.name)
+                            } else {
+                                format!("runner {} went away while it ran (its lease of {} s wasn't renewed)", runner.name, cfg.lease.as_secs())
+                            };
+                            return Dispatched::Couldnt { cause: Cause::Roll, about: None, why, runner: Some(on) };
+                        }
+                        // The database says it's live (a renewal whose notice didn't reach this
+                        // run, or a database that didn't answer): look again in a second.
+                        lease_until = now + Duration::from_secs(1);
+                        hard = hard.max(lease_until);
                     }
                     if now >= looked + Duration::from_secs(2) {
                         looked = now;
@@ -440,7 +453,8 @@ impl Code {
         let grant = format!("rlg_{}", crate::chatops::random_hex(24));
         let lease = self.config.ci_runners.lease;
         let until = code_sql::now_ms() + lease.as_millis() as i64;
-        match store::start(self.db.sql(), &row.id, attempt, &runner.id, &crate::hash_token(&grant), until) {
+        let deadline = code_sql::now_ms() + (job.timeout + PREPARE).as_millis() as i64;
+        match store::start(self.db.sql(), &row.id, attempt, &runner.id, &crate::hash_token(&grant), until, deadline) {
             Ok(true) => {}
             Ok(false) => return Err(Startless::Couldnt(Cause::Roll, None, format!("runner {}'s attempt was lost before it started", runner.name))),
             Err(e) => return Err(Startless::Couldnt(Cause::Roll, None, format!("starting its attempt: {e}"))),

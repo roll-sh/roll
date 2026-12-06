@@ -368,7 +368,7 @@ pub fn claim(db: &code_sql::Db, id: &str, attempt: i64, runner: &RunnerRow, leas
     let max = runner.slots.clamp(1, MAX_LEASES);
     db.write(|c| {
         let Some(j) = c.query_row(&format!("SELECT {JOB} FROM ci_runner_jobs WHERE id = ?"), [id], job_row).optional()? else { return Ok(Claimed::Declined("no such job")) };
-        if j.owner_id != runner.owner_id || !j.runners.iter().any(|r| *r == runner.id) {
+        if j.owner_id != runner.owner_id || !j.runners.contains(&runner.id) {
             return Ok(Claimed::Declined("no such job"));
         }
         if j.state != "waiting" || j.attempt + 1 != attempt {
@@ -391,11 +391,12 @@ pub fn claim(db: &code_sql::Db, id: &str, attempt: i64, runner: &RunnerRow, leas
     })
 }
 
-/// A claimed attempt starts: its grant is set. Fenced on the attempt, its holder and `claimed`.
-pub fn start(db: &code_sql::Db, id: &str, attempt: i64, runner: &str, grant_hash: &str, lease_until: i64) -> code_sql::Result<bool> {
+/// A claimed attempt starts: its grant is set, and its deadline (its timeout and preparing, from
+/// now). Fenced on the attempt, its holder and `claimed`.
+pub fn start(db: &code_sql::Db, id: &str, attempt: i64, runner: &str, grant_hash: &str, lease_until: i64, deadline: i64) -> code_sql::Result<bool> {
     let n = db.execute(
-        "UPDATE ci_runner_jobs SET state = 'running', grant_hash = ?, lease_until = ? WHERE id = ? AND attempt = ? AND runner_id = ? AND state = 'claimed'",
-        params![grant_hash, lease_until, id, attempt, runner],
+        "UPDATE ci_runner_jobs SET state = 'running', grant_hash = ?, lease_until = ?, deadline = ? WHERE id = ? AND attempt = ? AND runner_id = ? AND state = 'claimed'",
+        params![grant_hash, lease_until, deadline, id, attempt, runner],
     )?;
     Ok(n == 1)
 }
