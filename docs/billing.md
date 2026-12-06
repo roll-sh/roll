@@ -223,6 +223,16 @@ machines"), wired end to end:
 Tests: `crates/code-control/tests/sandboxes.rs` (a fake workspace, real billing on SQLite, a mock
 machines service).
 
+### roll packages
+
+roll packages (docs/packages/README.md, "Metering") is the first product to push its usage with
+`Billing::record` rather than a `Feed`: per owner and day, after the day ends, stored GB-hours
+(`packages:stored:<owner_id>:<day>`, at roll storage's $0.023 / GB-month) and egress
+(`packages:egress:<owner_id>:<day>`, at $0.09 / GB; roll apps' pulls are internal and free). The
+account is the owner's (`org_…` or `usr_…`); an owner the operator made for roll itself has none,
+and nothing is recorded. `check_spend` comes before each new upload session or cross-repository
+mount (`403 DENIED`, `spend_cap_reached`); pulls are never refused for spend.
+
 ### Products that plug in next
 
 Each reports `Usage` at its own list prices, through a `Feed` or `record`, and calls `check_spend`

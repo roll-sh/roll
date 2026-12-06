@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
-const ADMIN: &str = "packages-test-admin-token";
+const ADMIN: &str = "packages-test-admin-token-0123456789abcdef";
 /// Pinned by digest (tag@multi-arch index digest).
 const ORAS_IMAGE: &str = "ghcr.io/oras-project/oras:v1.2.3@sha256:63266a046d1cf5ebebb1461733ed7548148f122e0d422096e177cfa70b521cb1";
 const HELM_IMAGE: &str = "alpine/helm:3.19.0@sha256:aef9b56f64e866207d9591d0abd8f6d767b36aadd12edf68f8a719716d9d29c9";
@@ -52,12 +52,17 @@ fn docker_net() -> &'static [&'static str] {
 
 /// rolld with roll code and roll packages, its registry named for containers to reach.
 async fn start() -> Rolld {
+    start_with(&[]).await
+}
+
+async fn start_with(env: &[(&str, &str)]) -> Rolld {
     let home = tempfile::tempdir().unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_rolld"));
     let bin = home.path().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     cmd.env_clear().env("PATH", &bin).env("RUST_LOG", "info").env("ROLL_HOME", home.path());
     cmd.env("ROLL_PRODUCTS", "code,packages").env("ROLL_ADMIN_TOKEN", ADMIN).env("ROLL_PUBLIC_HOST", container_host());
+    cmd.envs(env.iter().copied());
     let started = common::on_any_port(&mut cmd, &["api"], home.path());
     let mut child = cmd.spawn().expect("rolld starts");
     let addrs = started.addrs(&mut child).await;
@@ -244,7 +249,8 @@ async fn oci_conformance() {
         eprintln!("skipped: ROLL_OCI_CONFORMANCE=1 runs the conformance suite in Docker (pnpm test:oci-conformance)");
         return;
     }
-    let r = start().await;
+    // The suite asks for a token before nearly every request (registry clients keep theirs).
+    let r = start_with(&[("ROLL_PACKAGES_MINT_RATE", "100000")]).await;
     let tok = r.owner("conformance").await;
     let (_keep, dir) = workdir();
     let vol = format!("{}:/report", dir.display());
@@ -267,6 +273,9 @@ async fn oci_conformance() {
     ] {
         a.extend_from_slice(&["-e", e]);
     }
+    // `OCI_DEBUG=1` prints every request and answer.
+    let debug = format!("OCI_DEBUG={}", std::env::var("OCI_DEBUG").unwrap_or_default());
+    a.extend_from_slice(&["-e", &debug]);
     a.push(CONFORMANCE_IMAGE);
     let (_, out) = docker(&a);
     let junit = std::fs::read_to_string(dir.join("junit.xml")).unwrap_or_else(|_| panic!("no junit.xml: the suite didn't run:\n{out}"));
@@ -279,23 +288,22 @@ async fn oci_conformance() {
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .map(str::to_string)
         .collect();
-    let regressions: Vec<&String> = failed.difference(&expected).collect();
-    let fixed: Vec<&String> = expected.difference(&failed).collect();
+    let regressions: Vec<(&String, &String)> = failed.iter().filter(|(n, _)| !expected.contains(*n)).collect();
+    let fixed: Vec<&String> = expected.iter().filter(|n| !failed.contains_key(*n)).collect();
     let total = junit.matches("<testcase").count();
     eprintln!("oci-conformance: {total} tests, {} failed, {} expected to fail", failed.len(), expected.len());
     assert!(regressions.is_empty() && fixed.is_empty(), "failing and not in expected.txt: {regressions:#?}\npassing but in expected.txt (take them out): {fixed:#?}\n{out}");
 }
 
-/// The names of the failed test cases in a junit report.
-fn failures(junit: &str) -> std::collections::BTreeSet<String> {
-    let mut out = std::collections::BTreeSet::new();
+/// The failed test cases in a junit report: name → the start of its failure's message.
+fn failures(junit: &str) -> std::collections::BTreeMap<String, String> {
+    let mut out = std::collections::BTreeMap::new();
     for case in junit.split("<testcase").skip(1) {
         let body = case.split("</testcase>").next().unwrap_or(case);
-        if !(body.contains("<failure") || body.contains("<error")) {
-            continue;
-        }
+        let Some(at) = body.find("<failure").or_else(|| body.find("<error")) else { continue };
         if let Some(name) = case.split("name=\"").nth(1).and_then(|n| n.split('"').next()) {
-            out.insert(unescape(name));
+            let why: String = unescape(&body[at..]).chars().take(400).collect();
+            out.insert(unescape(name), why);
         }
     }
     out

@@ -844,17 +844,14 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     }
     // roll packages (docs/packages/README.md): an OCI registry under roll code's owners, its
     // callers decided through roll code and roll-access on every request.
-    match (&code, on.on(Product::Packages)) {
-        (Some(c), true) => {
-            let deps = packages::Deps { code: c.code.clone(), access: access.clone(), accounts: people.accounts.clone(), workspace: workspace.clone(), billing: billing.clone(), cluster: cluster.clone() };
-            let node = packages::start(&args, &home, &storage, deps).await?;
-            if let Some(a) = &apps {
-                node.connect_apps(a.apps.clone());
-            }
-            let _ = packages_slot.0.set(node.packages.clone());
-            router = router.merge(node.packages.router());
+    if let (Some(c), true) = (&code, on.on(Product::Packages)) {
+        let deps = packages::Deps { code: c.code.clone(), access: access.clone(), accounts: people.accounts.clone(), workspace: workspace.clone(), billing: billing.clone(), cluster: cluster.clone() };
+        let node = packages::start(&args, &home, &storage, deps).await?;
+        if let Some(a) = &apps {
+            node.connect_apps(a.apps.clone());
         }
-        _ => {}
+        let _ = packages_slot.0.set(node.packages.clone());
+        router = router.merge(node.packages.router());
     }
     // Members' handles and addresses, and invite links to the dashboard (docs/members.md).
     workspace.set_people(std::sync::Arc::new(people.clone()));

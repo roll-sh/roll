@@ -57,11 +57,14 @@ pub struct Config {
     pub max_uploads: i64,
     /// `ROLL_PACKAGES_ANON_RATE`: anonymous manifest requests an address a minute.
     pub anon_rate: u32,
+    /// `ROLL_PACKAGES_MINT_RATE`: registry tokens a credential mints a minute (registry clients
+    /// keep theirs for its five minutes; a client that asks before every request needs more).
+    pub mint_rate: u32,
 }
 
 impl Config {
     pub fn new(url: &str, web_url: &str) -> Config {
-        Config { url: url.trim_end_matches('/').to_string(), data_url: None, web_url: web_url.trim_end_matches('/').to_string(), max_blob_bytes: 10 << 30, max_uploads: 200, anon_rate: 600 }
+        Config { url: url.trim_end_matches('/').to_string(), data_url: None, web_url: web_url.trim_end_matches('/').to_string(), max_blob_bytes: 10 << 30, max_uploads: 200, anon_rate: 600, mint_rate: 60 }
     }
 
     /// What image names start with: the URL's host and port.

@@ -383,6 +383,36 @@ The product should feel alive: dots react to the cursor and the marks "think". E
     (`pnpm test:apps --docker` prints them; the numbers live in docs/apps/README.md, "Measured").
   - After touching anything apps-related, run `pnpm test:apps` (`--docker` for real Docker). New
     tests go in `apps-control/tests/api.rs` (in process, fake runtime) or `tests/docker.rs`.
+- **Packages (roll packages: an OCI registry under roll code's owners; docs/packages/README.md):**
+  - `crates/oci-proto` is the wire with no I/O (digests and the streaming hasher, references,
+    manifests, scopes, the distribution API's errors and Docker's token challenge);
+    `crates/packages-control` is the store (on `code-sql`), blobs in `pg_storage::Objects` (one
+    object a blob, never rewritten; keys carry their age), `/v2` and `/v1/packages`, and its jobs
+    (garbage collection, retention, the trash, metering) on one node. rolld wires it in
+    `crates/rolld/src/packages.rs`; it needs roll code (`ROLL_PRODUCTS` naming `packages` without
+    `code` refuses to start). `docs/packages/http-api.md` is the contract with
+    `apps/dashboard/src/lib/packages-api.ts` and `roll-cli/src/packages.rs`: change them together.
+  - Names are `<host>/<owner>/<name>`, the owner a roll code owner. Who may do what is roll code's
+    (`Owners::permission`: an owner's admins manage, writers push, readers pull; an agent token
+    never manages), with a grant's rules on top (only `allow`: a registry client can't wait for a
+    person). A private package a caller can't read is a 404, never a 403.
+  - Registry tokens (`rlpk_…`) are random handles stored only as a hash, five minutes (roll apps'
+    an hour), and every `/v2` request re-checks the credential behind one: never cache a grant or
+    a token→caller mapping. `/v2` and `/v1/packages` are `Access::Product` in rolld's gate: the
+    registry decides its own callers (`Credentials`).
+  - roll apps pulls an image from roll's registry in process (`apps_control::integrations::Packages`):
+    a public package with no login, a private one only when the service's project's namespace
+    owns the package's owner, with a login minted for that service; anything else needs a login
+    by hand. Fargate refuses roll images, saying so.
+  - Never size an allocation from a length or count a client sent; uploads stream to object
+    storage and are hashed as they go. Never delete a blob a link references; unreferenced ones
+    wait out a quarantine (`QUARANTINE_MS`).
+  - After touching anything packages-related, run `pnpm test:packages` (`--docker`: Postgres and
+    real oras and helm against rolld) and, after changing registry behaviour,
+    `pnpm test:oci-conformance` (the distribution-spec's suite in Docker, compared with
+    `tests/oci-conformance/expected.txt`, which may only shrink). Put new tests in
+    `packages-control/tests/{registry,api,auth,gc,metering}.rs`, rolld's in `rolld/tests/packages.rs`,
+    the CLI's in `roll-cli/tests/packages.rs`.
 - **Accounts (sign-in to roll.sh):** `crates/roll-accounts` (docs/accounts.md: invites, email
   codes, GitHub, Google, TOTP), mounted by `crates/rolld/src/accounts.rs`. Sessions are hashed
   cookies that rolld's gate (`roll_auth::check`) resolves on every request, never cached, with

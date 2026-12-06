@@ -144,6 +144,9 @@ pub async fn start(args: &crate::Args, home: &std::path::Path, storage: &pg_stor
     if let Some(n) = num("ROLL_PACKAGES_ANON_RATE")? {
         config.anon_rate = n.clamp(1, u32::MAX as u64) as u32;
     }
+    if let Some(n) = num("ROLL_PACKAGES_MINT_RATE")? {
+        config.mint_rate = n.clamp(1, u32::MAX as u64) as u32;
+    }
     info!(url = %config.url, data_url = ?config.data_url, "packages: the registry (ROLL_PACKAGES_URL)");
     let apps: Arc<OnceLock<Arc<apps_control::Apps>>> = Arc::default();
     let owners = Arc::new(RollOwners { code: d.code.clone(), workspace: d.workspace.clone(), accounts: d.accounts.clone(), apps: apps.clone() });
@@ -267,7 +270,7 @@ impl packages_control::Owners for RollOwners {
         if let Some(org) = self.workspace.org_of_code_owner(owner_id).map_err(|e| e.to_string())? {
             return Ok(Some(org));
         }
-        Ok(self.accounts.user_of_code_owner(owner_id).map_err(|e| e.to_string())?)
+        self.accounts.user_of_code_owner(owner_id).map_err(|e| e.to_string())
     }
 }
 

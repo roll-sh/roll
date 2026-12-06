@@ -48,7 +48,7 @@ Every error body is the spec's:
 
 ### Routes
 
-`Authorization` is `Bearer rlr_…` from the token endpoint, or a grant token directly
+`Authorization` is `Bearer rlpk_…` from the token endpoint, or a grant token directly
 (`Bearer rlt_…`/`rlo_…`, or `Basic` with one as the password), or none (public packages only).
 "pull", "push" and "delete" are the action the request needs on `<name>`.
 
@@ -304,7 +304,48 @@ GET /v1/packages                                                       the CLI's
 GET /v1/packages/owners/{owner}/usage                                  the dashboard's (billing figures)
 PATCH /v1/packages/owners/{owner}/packages/{name}                      a person's call (it can make a package public or link it to a repo)
 DELETE /v1/packages/owners/{owner}/packages/{name}                     a person's call (a whole package and every version, into the trash)
-GET /v2/token                                                          the registry's own token exchange (Docker's), answers a credential
-POST /v2/token                                                         the registry's own token exchange (Docker's), answers a credential
-* /v2/                                                                 the registry's wire protocol (docker, helm, oras), never a tool
+GET /v2/token                                                          answers no credential beyond the one presented: Docker's token exchange, a registry token for five minutes of what it may already do
+POST /v2/token                                                         (the same)
+GET|POST|PUT|PATCH|DELETE /v2/{*rest}                                  the registry's wire protocol (docker, helm, oras), never a tool (a line per method: no-tool.txt matches catalogue rows by method)
 ```
+
+## Decisions recorded
+
+Settled while building it (each checked against the code, not assumed):
+
+- **(a) A name with `/` in `/v1/packages`.** `{name}` percent-encoded as one segment
+  (`shop%2Fapi`) stays one segment: axum's router doesn't decode `%2F`, and roll-access's
+  catalogue splits the raw path on `/` before percent-decoding each segment, so a rule's resource
+  is `acme/shop/api`.
+- **(b) An unknown bearer on `/v2`.** `/v2` and `/v1/packages` are `Access::Product` in rolld's
+  gate (`crates/rolld/src/auth.rs`), so a bearer the gate doesn't know (`rlpk_…`, a garbage one)
+  passes through and the registry answers its own `401` with the challenge. A grant token
+  (`rlt_…`/`rlo_…`) is still decided by roll-access first.
+- **(c) The catalogue's prefix row covers `/v2/` itself.** `* /v2/` matches `GET /v2/`
+  (`prefix_fits`); the methods it decides under `/v2/{*rest}` are listed in
+  `crates/roll-access/src/prefix-reviewed.txt`.
+- **(d) Conformance.** `pnpm test:oci-conformance` runs
+  `ghcr.io/opencontainers/distribution-spec/conformance:v1.1.1` (pinned by digest in
+  `crates/rolld/tests/packages.rs`; linux/amd64 only) against a fresh rolld, with `OCI_ROOT_URL`,
+  `OCI_NAMESPACE=conformance/repo`, `OCI_CROSSMOUNT_NAMESPACE=conformance/other`,
+  `OCI_USERNAME`/`OCI_PASSWORD` (an org's owner token), `OCI_TEST_PULL`, `OCI_TEST_PUSH`,
+  `OCI_TEST_CONTENT_DISCOVERY`, `OCI_TEST_CONTENT_MANAGEMENT` all `1` and `OCI_REPORT_DIR` (its junit
+  report is what's compared). All 80 tests pass: `tests/oci-conformance/expected.txt` lists none.
+  The suite fetches a token before nearly every request, so its rolld runs with
+  `ROLL_PACKAGES_MINT_RATE` raised; registry clients keep theirs and stay far under the default 60
+  a minute.
+- **(e) An invalid tag** in `PUT /v2/<name>/manifests/<tag>` is `400 MANIFEST_INVALID` with
+  `detail.tag` (the spec names no code for it; `TAG_INVALID` is the old Docker registry's).
+- **Registry tokens are `rlpk_…`**: roll's checksummed secret format, in roll_auth's
+  `SECRET_PREFIXES`, so one found leaked (`roll_access::find_secrets`) is revoked through
+  `Access::on_leaked`.
+- **`roll packages login`** narrows a roll token to `packages` with `roll token narrow`'s exchange,
+  which gives a child an hour at most (`CHILD_MAX_MS`), not 90 days: run it again when it ends. A
+  roll code owner token (`rlc_…`) is handed to docker as it is. `--print` prints the registry and
+  the password instead of running docker; the user name is `roll` unless `--username` (the token
+  decides who the caller is).
+- **`roll packages list` names its owner**: no route says whose a token is, so there's no default.
+- **Deleting an org** that still has packages (the trash's too) is refused, `409 not_empty`, by
+  rolld's `OrgOwners::repos` (`crates/rolld/src/workspace.rs`).
+- **`oci.<region>.<domain>`** (`Host::Oci` in `crates/roll-edge/src/hosts.rs`) serves only `/v2`;
+  the dashboard's and the API's hosts serve `/v2` too.

@@ -152,18 +152,18 @@ MCP) is [http-api.md](http-api.md). This file is the design: what is decided, an
    ([Who may do what](#who-may-do-what)): a scope for a package it can't read is granted nothing,
    with no error, so the answer never says whether a private package exists. `delete` is never
    granted implicitly by `*`.
-4. It mints `rlr_<43 base64url characters>` (256 random bits), stores its SHA-256 with the caller's
+4. It mints `rlpk_…` (roll's checksummed secret format, 256 random bits), stores its SHA-256 with the caller's
    **credential handle**, the granted access and `expires_at` = now + 300 s, and answers
    `{token, access_token, expires_in: 300, issued_at}`. A wrong password is `401 UNAUTHORIZED`. An
-   anonymous token is the constant `rlr_anonymous`, stored nowhere: it stands for no caller.
-5. The client calls `/v2/…` with `Authorization: Bearer rlr_…`. **Every request** looks the token
+   anonymous token is the constant `rlpk_anonymous`, stored nowhere: it stands for no caller.
+5. The client calls `/v2/…` with `Authorization: Bearer rlpk_…`. **Every request** looks the token
    up by its hash and then **re-resolves its credential handle as it is now**:
 
    | Handle | Re-resolved through | Fails when |
    | --- | --- | --- |
-   | `grant:<tok_…>` | `Credentials::grant(id)`: the grant as the gate would build it for this request now (its standing, rules, guardrails; for a person's own token their `SessionGrant` and the person) | revoked, expired, suspended, idle past policy, the person can't sign in |
-   | `code:<own_…>:<token id>` | `Owners::code_token(owner, id)`: the owner token still exists | the token was revoked or the owner suspended |
-   | `admin:<16 hex of SHA-256 of the operator token>` | the operator token configured now | the operator token changed |
+   | `grant:<tok_…>`, `grant-ro:<tok_…>` | `Credentials::grant(id)`: the grant as the gate would build it for this request now (its standing, rules, guardrails; for a person's own token their `SessionGrant` and the person); `grant-ro` keeps only its read rules (a read-only secret) | revoked, expired, suspended, idle past policy, the person can't sign in |
+   | `code:<own_…>:<SHA-256 of the token>` | roll code's token table: the owner token by its hash, still the owner's | the token was revoked or the owner suspended |
+   | `admin:<SHA-256 of the operator token>`, `admin:open` | the operator tokens configured now (`ROLL_ADMIN_TOKEN`, roll code's); `admin:open` while the daemon still runs without one | the operator token changed |
    | `apps:<svc_…>` | roll apps' trust rule ([roll apps](#roll-apps)) | the service is gone, or its project no longer trusts the owner |
 
    Then it asks again whether that caller may do the request's action on the package now. The
@@ -177,7 +177,7 @@ MCP) is [http-api.md](http-api.md). This file is the design: what is decided, an
    (private packages don't exist for strangers).
 
 - Registry tokens are never logged, never in an error, never in an access line (rolld logs route
-  patterns), and expire rows are swept hourly. `rlr_` is added to roll's secret patterns
+  patterns), and expire rows are swept hourly. `rlpk_` is in roll's secret patterns
   (`roll_access::find_secrets`), so one found in a landing is deleted at once like any leaked
   token.
 - A grant token sent directly to a `/v2` route (`Bearer rlt_…`, or `Basic` with one as the
@@ -651,7 +651,7 @@ A service whose image is in roll's own registry needs neither:
 | One request's body | the blob limit, streamed; a request lasting over 6 h is cut | fixed |
 | Upload idle | 24 h | fixed |
 | Token lifetime | 300 s (roll apps': 1 h) | fixed |
-| Tokens minted a credential a minute | 60 (`429`) | fixed |
+| Tokens minted a credential a minute | 60 (`429`) | `ROLL_PACKAGES_MINT_RATE` |
 | Failed logins an address a minute | 10 (`429`, `Retry-After`) | fixed |
 | Anonymous manifest requests an address a minute | 600 (`429 TOOMANYREQUESTS`) | `ROLL_PACKAGES_ANON_RATE` |
 | Tag list / referrers page | 1,000 (`n` caps lower) | fixed |
@@ -677,7 +677,7 @@ rule). A grant's own rate limits apply as on any route.
   or `n`: bodies stream into object storage with a running count, manifests read with a cap.
 - **Tokens** are stored only as SHA-256 hashes, looked up on every request with their credential
   re-resolved, never logged (access lines log route patterns; packages' own tracing never logs a
-  URL, because data-host Locations carry capabilities in `?_t=`), and `rlr_` is in roll's secret
+  URL, because data-host Locations carry capabilities in `?_t=`), and `rlpk_` is in roll's secret
   patterns. The realm comes from configuration only.
 - **Capabilities** (`?_t=` on a data-host Location) are 256 random bits, stored hashed, bound to
   one upload or one blob of one package, expiring with the upload (24 h idle) or after 10 minutes
@@ -690,14 +690,16 @@ rule). A grant's own rate limits apply as on any route.
 - **`/v2/…`**: the registry ([http-api.md](http-api.md), "Registry").
 - **`/v1/packages/…`**: the dashboard, `roll` and MCP ([http-api.md](http-api.md), "Control API").
 - **`roll packages …`** (`crates/roll-cli/src/packages.rs`):
-  `list [<owner>]`, `show <owner>/<name>`, `versions <owner>/<name> [--untagged]`,
+  `list <owner>`, `show <owner>/<name>`, `versions <owner>/<name> [--untagged | --tagged]`,
   `tags <owner>/<name>`, `delete <owner>/<name>[:<tag> | @<digest>]` (a whole package asks for its
   name typed), `restore <owner>/<name>`, `visibility <owner>/<name> public|private|repo`,
   `link <owner>/<name> <repo> | --unlink`, `retention <owner>/<name> --untagged-days <N> | off`,
   `login`. `login` reads `GET /v1/packages` for the host, narrows the token the CLI uses to the
-  `packages` product (`roll token narrow`'s exchange, 90 days) when it's a grant, and runs
-  `docker login <host> --username <handle> --password-stdin` with it (podman when docker isn't
-  there). The operator's token is refused there (make a token). `--json` on the reads.
+  `packages` product (`roll token narrow`'s exchange: an hour at most, `CHILD_MAX_MS`) when it's a
+  grant, hands a roll code owner token over as it is, and runs
+  `docker login <host> --username roll --password-stdin` with it (podman when docker isn't
+  there; `--print` prints the registry and password instead). The operator's token is refused
+  there (make a token). `--json` on the reads.
 - **MCP** (`crates/roll-mcp/src/tools.rs`, docs/mcp.md): a tool per read route and for deleting a
   version, untagging, retention and restoring; `no-tool.txt` lines for the rest
   ([http-api.md](http-api.md), "MCP").

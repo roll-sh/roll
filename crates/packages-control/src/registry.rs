@@ -319,7 +319,7 @@ async fn token(State(pk): S, req: Request) -> Response {
         let t = crate::ANONYMOUS_TOKEN.to_string();
         return with_version(axum::Json(TokenAnswer { token: t.clone(), access_token: t, expires_in: crate::TOKEN_SECONDS as u64, issued_at }).into_response());
     };
-    if !pk.limits.hit(&format!("mint:{handle}"), 60, now) {
+    if !pk.limits.hit(&format!("mint:{handle}"), pk.config.mint_rate, now) {
         return too_many(60);
     }
     let t = roll_auth::credentials::new_secret(TOKEN_PREFIX);
