@@ -37,16 +37,19 @@ impl Engine {
     /// none is kept.
     pub async fn keep_session(&self, id: &str, user: &str, visitor: &str, service: &str, why: &str, bytes: Vec<u8>) -> Result<Option<String>> {
         let r = self.store.row(id)?;
-        let Some(days) = self.session_days(&r)? else { return Ok(None) };
+        if self.session_days(&r)?.is_none() {
+            return Ok(None);
+        }
         self.take_upload(id, None, visitor)?;
         let origin = self.service_origin(id, service)?;
         let handle = self.store.visit_handle(id, user)?;
+        let canvas = self.store.settings(&r.project_id)?.replay_canvas;
         let (store, id, service, user, why) = (self.store.clone(), id.to_string(), service.to_string(), user.to_string(), why.to_string());
         tokio::task::spawn_blocking(move || {
-            let json = crate::recording::clean(&bytes, Some(&origin)).map_err(Error::BadRequest)?;
+            let json = crate::recording::clean(&bytes, Some(&origin), canvas).map_err(Error::BadRequest)?;
             let (path, ms) = crate::recording::summary(&json);
             let why = crate::recording::reasons(&why);
-            let k = crate::store::NewSession { preview: &id, project: &r.project_id, user: &user, handle: &handle, service: &service, path: &path, why: &why, ms, days };
+            let k = crate::store::NewSession { preview: &id, project: &r.project_id, user: &user, handle: &handle, service: &service, path: &path, why: &why, ms };
             store.keep_session(&k, &json)
         })
         .await

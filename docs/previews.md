@@ -3301,7 +3301,13 @@ service's: "Notes on every preview", below).
     navigation to a second page), another origin's frame and five canvases (a chart redrawn, a masked one, a tainted one, a WebGL one, the frame's) recorded, cleaned and
     played under the dashboard's policy; nothing masked or typed in the recording, the frame's
     pages each at their moment, and nothing asked of any host while playing.
-  - **Canvases** (rrweb's and PostHog's canvas recording, as periodic pictures): a `<canvas>` is a
+  - **Canvases** (rrweb's and PostHog's canvas recording, as periodic pictures; opt-in there and
+    here): only where the project turned `replay_canvas` on (off by default, for a note's replay
+    and a kept session alike), because a signature pad, a drawing or a chart of someone's data is
+    theirs. Off, a canvas plays as an empty box: the page's recorder isn't asked for pictures,
+    and the cleaner drops any `{k: "canvas"}` a page sends anyway, reading the rule as the
+    recording is kept, never the page's word (an adversarial review, 2026-12-06: they were on for
+    every recording). On, a `<canvas>` is a
     small picture of what it draws (`{k: "canvas", t, id, d}`, `d` a `data:` WebP, or PNG or
     JPEG where a browser writes no WebP), 480 px a side at most at quality 0.6 (0.35 JPEG when
     that's too big), 48 KiB each at most: sent when it changes (the recorder draws it into a
@@ -3440,7 +3446,9 @@ service's: "Notes on every preview", below).
     for; a preview's sessions are there to see a bug.
   - **Off by default, a project's say** (`sessions: {on, days}`; `on` false, `days` 3, 1 to 14).
     Turning it off deletes every session the project's previews keep, at once; shortening `days`
-    deletes the ones now past it.
+    deletes the ones now past it. The rule is read again in the write that keeps a session, so an
+    upload read just before it was turned off keeps nothing. Canvases are in a session only where
+    the project records them (`replay_canvas`, "Canvases" under "Feedback on the preview page").
   - **Whose.** Only a team-access visitor: a person signed in to roll whose live session of the
     preview roll's gate let in (`access: "team"`, asked again every 5 minutes, "Access"), so a
     member of the project whom roll names. Never a link-access visitor (the link can be passed to
@@ -3522,9 +3530,13 @@ service's: "Notes on every preview", below).
       never replayed: the flow stops before it, and its checkpoint is taken as the page was then,
       saying `type #email: its value wasn't kept; give one in the flow`. The team fills it in the
       flow's editor with a value that isn't a secret (`{"type": [selector, "ada@example.com"]}`),
-      kept as written. A password field ends the flow there for good, and nothing can be filled
-      in for it: signing in is `github.login`'s, whose `$NAME` values come from the preview's own
-      variables.
+      kept sealed with the deployment key (bound to the project, the flow, the step and its field;
+      with no key, none is kept). Whoever reads the project's previews lists the flow with the
+      value only said to be given (`{"type": [selector, {"set": true}]}`); its editors, the
+      project's admins, read it with the flow itself (`GET …/flows/{flow}`). A password field
+      ends the flow there for good, named or not (the recorder says one it can't name, with an
+      empty selector), and nothing can be filled in for it: signing in is `github.login`'s, whose
+      `$NAME` values come from the preview's own variables.
     - `{"press": key}`: Enter, Escape or Tab on a named element (a search submitted with Enter).
     - `{"scroll": y}`: where the page scrolled to (the window only), the last of a run of
       scrolls.
@@ -3548,21 +3560,36 @@ service's: "Notes on every preview", below).
     mark up itself.
   - **Where it runs.** In the first service's screenshot run (`shot.js`, its checks' world, the
     run's budgets, after the project's other pages and states), against each new head of every
-    preview whose project has flows, main's preview too. Each checkpoint is a page of its own,
-    `flow:<name>.<n>`: the run loads the flow's page and replays its steps up to that checkpoint,
-    then takes the picture and its checks as it does a state's. They're screenshotted, checked,
-    compared with main's same checkpoint, grouped, reviewed and accepted as every other page, so a
-    required `visual_review` holds the change on them. A flow made, or its steps changed, is
-    replayed by the project's main preview at once, at the head it serves (its screenshots taken
-    again: it keeps which flows it last replayed), so a change has main's checkpoint to be
-    compared with; the changes' previews replay it at their next push. A checkpoint is a page of the run's 10, and
-    the ones past it are said as pages are (`skipped`).
+    preview of the repo its recording came from, on that service (a project with several repos
+    runs each flow only where it was recorded), main's preview too. Each checkpoint is a page of
+    its own, `flow:<name>.<n>`: the run loads the flow's page and replays its steps up to that
+    checkpoint, then takes the picture and its checks as it does a state's. They're
+    screenshotted, checked, compared with main's same checkpoint, grouped, reviewed and accepted
+    as every other page, so a required `visual_review` holds the change on them. A flow made, or
+    its steps changed, is replayed at once by main's preview only (its repo's default branch's,
+    or the project's baseline: what stories are taken again for), at the head it serves, so a
+    change has main's checkpoint to be compared with; branch previews and the changes' own replay
+    it at their next push. Main's preview keeps which flows it was last asked to replay, as the
+    run starts: a run that fails is tried once more, as any screenshot is, and then waits for the
+    flows or the head to change instead of starting a browser at every converge. A checkpoint is
+    a page of the run's 10, and the ones past it are said as pages are (`skipped`).
+  - **Compared only with the same steps.** Each checkpoint's picture keeps a digest of what it
+    shows: the flow's page and its steps up to that checkpoint (and why it stopped, where it
+    stopped short). A change's checkpoint is compared with main's at the change's merge base
+    only when the digests match, so a flow edited after a change branched (the change still on
+    the old steps, or main's history still on them) is never a diff of the edit's, and one made
+    after the merge base has nothing there. Such a checkpoint isn't compared and never holds the
+    change: it says `no baseline yet` (the page's `base_none`, in the sheet under its picture)
+    until the change's next push meets main's of the same steps. A step changed after a
+    checkpoint keeps that checkpoint's baseline.
   - **Bounds.** 5 flows a project, 30 steps a flow, 3 checkpoints. A replay waits for each step's
     element up to 5 s (the page may still be loading what the click asked for) and has 20 s for
     all of its steps. The first step that fails ends it, and is said (`step`), as a state's is.
     A flow stays on the preview's own origin: before each step, a page that has left it (a link
     to another host, a redirect) ends the replay there, with the step said, and nothing is
-    clicked or typed on it. A replay types and clicks only what the recording held: the editor
+    clicked or typed on it. A checkpoint is checked too, after its picture: a page another
+    origin serves then (a click that navigated away just before it) is replaced by a blank page,
+    its picture and checks with it, and the step says "the page left the preview's origin". A replay types and clicks only what the recording held: the editor
     may remove steps, fill a typed step's value, and add waits and checkpoints, but a click,
     typing or key on an element the recording didn't name is a 400.
   - **Whose recordings.** Only a team visitor's: a session (only ever kept for a team visitor), or
@@ -3587,9 +3614,13 @@ service's: "Notes on every preview", below).
     a step out, rename it, delete it. A flow's checkpoints show in the visual review as
     "checkout flow · 1", with the step it stopped at, in the sheet's States row.
   `a_flow_from_a_recording_replays_and_its_checkpoint_is_reviewed`,
-  `a_typed_step_without_its_value_is_never_replayed`, `a_forks_preview_runs_no_flow_before_approval`
-  (`tests/engine.rs`), `flow_routes_are_the_project_admins` (`roll-access`'s catalogue),
-  `preview-flows.test.tsx`.
+  `a_typed_step_without_its_value_is_never_replayed`, `a_forks_preview_runs_no_flow_before_approval`,
+  `a_flow_edited_after_a_change_branched_is_no_false_diff`,
+  `a_flow_edit_rescreenshots_only_main_and_a_failed_run_waits` (`tests/engine.rs`),
+  `an_unnamed_password_field_ends_the_flow`, `a_listed_flow_says_a_given_value_is_set_without_it`
+  (`flows::tests`), `flow_routes_are_the_project_admins` (`roll-access`'s catalogue),
+  `preview-flows.test.tsx`. The checkpoint's origin check (`shot.js`) was checked by hand in
+  headless Chromium.
 - The open notes reach the pull request (Vercel's comments): the preview's own comment, updated
   in place, lists them (newest first, at most 10), each with its page, who and what as plain
   words (one line, markdown escaped: a note can't link, embed an image, mention or close
@@ -3857,7 +3888,7 @@ every route rolld serves under `/v1/previews` with one.
 | `GET /v1/previews/{id}/notes/{note}/crop` | | `image/png`: the note's element as a screenshot run cropped it from its page (`X-Roll-Crop-As`: how, when as its reviewer saw it), or the picture its reviewer took of their own tab (`X-Roll-Crop-Own: true`; `image/png`, `image/jpeg` or `image/webp`; a guest's marked outside); 404 until there's one |
 | `POST /v1/previews/{id}/notes/{note}/screen` | `{screen}` (the `rsc_…` token `POST /__roll/screen` answered the page) | `{note, crop_own: true}`: the picture the note's reviewer took of their own tab kept as its picture. 403 for anyone but the note's author (the operator excepted), and for a fork's preview (it takes no picture of a reviewer's own screen); 404 for a note that isn't the preview's or a token that's used, gone (half an hour) or a guest's. No MCP tool: a person's own step from roll's window |
 | `POST /v1/previews/{id}/notes/{note}/requests` | `{through}` (the `rrq_…` token `POST /__roll/requests` answered the page) | `{note, requests}` (how many lines): the note's reviewer's own requests through roll kept as the note's. 403 for anyone but the note's author (the operator excepted); 404 for a note that isn't the preview's, one that has its requests already, or a token that's used, gone (half an hour) or a guest's. No MCP tool: a person's own step from roll's window |
-| `GET /v1/previews/{id}/notes/{note}/recording` | | `{note, origin, outside?, recording: {v: 1, path, at, events}}`: the note's session replay, for the dashboard's player. `origin`: the service its page was served from, the one origin the player loads from; `outside` (and `X-Roll-Outside`) on a fork's preview's and a guest's. `events` start with `{k: "snap", t, w, h, x, y, nodes}`, then `{k: "mut", t, rm?, add?, attr?, text?}`, `{k: "scroll", t, id, x, y}`, `{k: "move", t, x, y}`, `{k: "click", t, x, y, sel?}` (`sel`: the element's stable selector, when the recorder could name it), `{k: "input", t, sel, pw?}` (typing into a field, never its value; `pw`: a password field) and `{k: "key", t, sel, key}` (Enter, Escape or Tab), `{k: "size", t, w, h}` and `{k: "canvas", t, id, d}` (canvas `id`'s picture from then on, a `data:` PNG, JPEG or WebP) (`t` and `at` in ms on one clock; a node is `{i, p, b?, n, a?, s?}`, `{i, p, b?, x}`, `{i, p, r: 1}`, its parent's open shadow root, or `{i, p, d: 1}`, its parent `<iframe>`'s document). `pictures?`: roll's list of the pictures it shows from `origin` (`…/recording/pictures/{n}` serves the `n`th). A page's own words, cleaned when kept: never to run or follow. `Cache-Control: private, no-store`. 404 for a note without one, a note that isn't the change's, and a resolved one. No MCP tool: a page's DOM for a player |
+| `GET /v1/previews/{id}/notes/{note}/recording` | | `{note, origin, outside?, recording: {v: 1, path, at, events}}`: the note's session replay, for the dashboard's player. `origin`: the service its page was served from, the one origin the player loads from; `outside` (and `X-Roll-Outside`) on a fork's preview's and a guest's. `events` start with `{k: "snap", t, w, h, x, y, nodes}`, then `{k: "mut", t, rm?, add?, attr?, text?}`, `{k: "scroll", t, id, x, y}`, `{k: "move", t, x, y}`, `{k: "click", t, x, y, sel?}` (`sel`: the element's stable selector, when the recorder could name it), `{k: "input", t, sel, pw?}` (typing into a field, never its value; `pw`: a password field, its `sel` empty when the recorder couldn't name it) and `{k: "key", t, sel, key}` (Enter, Escape or Tab), `{k: "size", t, w, h}` and `{k: "canvas", t, id, d}` (canvas `id`'s picture from then on, a `data:` PNG, JPEG or WebP; only where the project's `replay_canvas` is on) (`t` and `at` in ms on one clock; a node is `{i, p, b?, n, a?, s?}`, `{i, p, b?, x}`, `{i, p, r: 1}`, its parent's open shadow root, or `{i, p, d: 1}`, its parent `<iframe>`'s document). `pictures?`: roll's list of the pictures it shows from `origin` (`…/recording/pictures/{n}` serves the `n`th). A page's own words, cleaned when kept: never to run or follow. `Cache-Control: private, no-store`. 404 for a note without one, a note that isn't the change's, and a resolved one. No MCP tool: a page's DOM for a player |
 | `GET /v1/previews/{id}/notes/{note}/recording/pictures/{n}` | | the `n`th of the note's session replay's `pictures`, as an image (`image/png`, `jpeg`, `gif`, `webp`, `avif` or `svg+xml`; 256 KiB at most): read through roll's own way in from the recording's service (a private preview's too), as `…/fetch` reads a page, for the dashboard's player, which plays it as a `data:` image. `Cache-Control: private, no-store`, `nosniff`, a `default-src 'none'; sandbox` policy; `X-Roll-Outside` on a fork's preview's. 404 for an `n` it doesn't list, a picture the service doesn't answer with a 200 image whole, a note that isn't the preview's or is resolved, and one without a replay. No MCP tool: a page's picture for a player |
 | `POST /v1/previews/{id}/notes/{note}/recording` | `{recording}` (the `rrc_…` token `POST /__roll/recording` answered the page), or `{session, at}` (a kept session's `pvs_…` id and the moment on its clock, ms: "Note this moment") | `{note, recording: true}`: the note's reviewer's session replay kept as the note's, or the session's up to `at` (clamped to what it holds; the events after it left out; the session stays). 403 for anyone but the note's author (the operator excepted); 404 for a note that isn't the preview's, one that has a recording already, a token that's used, gone (half an hour) or a guest's, or a session that isn't kept. No MCP tool: a person's own step from roll's window |
 | `GET /v1/previews/{id}/sessions` | | `{sessions: [{id, by, service, path, why, ms, size, at, outside?}], on, days}`: the team visitors' sessions kept without a note ("Sessions kept without a note"), newest first, and the project's `sessions` rule. `by`: the person's handle; `path`: the page, never its query; `why`: what the page said went wrong (`error`, `request`, `rage`; `[]`: a sample); `ms`: how long it runs; `size`: the cleaned recording's bytes; `at`: when it was kept (ms). Read as the preview's notes are (the same check); `outside` (and `X-Roll-Outside`) on a fork's preview's. `Cache-Control: private, no-store`. MCP: `previews_list_sessions` |
@@ -3910,7 +3941,8 @@ every route rolld serves under `/v1/previews` with one.
 | `GET /v1/previews/projects/{project}/hooks` | | `{hooks: [{id, name, branches, created_at, fired_at, made_by}]}` (never their secrets) |
 | `POST /v1/previews/projects/{project}/hooks` | `{name, branches?}` (1–64 characters; globs, `["*"]` by default; at most 20 hooks a project) | 201 `{hook, path}`: `path` is `/v1/previews/hooks/rlb_…`, shown only here (kept as its SHA-256). It's the caller's, as the bypass secret is |
 | `DELETE /v1/previews/projects/{project}/hooks/{hook}` | | 204 |
-| `GET /v1/previews/projects/{project}/flows` | | `{flows: [{id, name, page, steps, recorded, from: {preview, session?, note?}, by, at, changed_by, changed_at, version, to_give, last_run?: {preview, head, at, checkpoints: [{page, step?}]}}], log: [{flow, name, what, by, at, version}]}` ("Flows: recorded sessions as regression tests"): the project's flows by name, and the latest 50 makes, changes and deletes (`what`: `made`, `changed` or `deleted`). `to_give`: its typed steps still without a value. Read as the project's previews are. MCP: `previews_list_flows` |
+| `GET /v1/previews/projects/{project}/flows` | | `{flows: [{id, name, page, steps, recorded, from: {preview, repo?, service?, session?, note?}, by, at, changed_by, changed_at, version, to_give, last_run?: {preview, head, at, checkpoints: [{page, step?}]}}], log: [{flow, name, what, by, at, version}]}` ("Flows: recorded sessions as regression tests"): the project's flows by name, and the latest 50 makes, changes and deletes (`what`: `made`, `changed` or `deleted`). A typed step's given value is only said to be (`{"type": [selector, {"set": true}]}`). `from.repo` and `from.service`: where it runs (none on a flow made before they were kept: every preview's first service). `to_give`: its typed steps still without a value. Read as the project's previews are. MCP: `previews_list_flows` |
+| `GET /v1/previews/projects/{project}/flows/{flow}` | | `{flow}`: one flow as the list has it, with its typed steps' values, for its editor. 404 for a flow the project hasn't. The project's admins only (roll-access `admin`), as editing it is. No MCP tool: a person's, in the dashboard |
 | `POST /v1/previews/projects/{project}/flows` | `{name, preview, session}` or `{name, preview, note}` (a kept session's `pvs_…` id, or a note with a session replay, on one of the project's previews) | 201 `{flow, said}`: the flow derived from that recording on the server (`said`: what it left out, in words: clicks it couldn't name, a password field it stopped at, steps past 30). 400 for a recording of a fork's preview, a guest's, or another service's than the first, and a name outside `a-z 0-9 -`; 404 for a session or note that isn't the preview's or has no replay; 409 for a name the project has, or a sixth flow. The project's admins only (roll-access `admin`). No MCP tool: a person's step from a replay they watched |
 | `PUT /v1/previews/projects/{project}/flows/{flow}` | `{name?, steps?, version?}` | `{flow}`: renamed, or its steps replaced whole, within what its recording gave (steps taken out, typed values given, waits and checkpoints added; a click, typing or key on an element the recording didn't name is a 400); its `version` raised. 409 when `version` isn't the flow's. The project's admins only. No MCP tool: a person's edit in the flow's editor |
 | `DELETE /v1/previews/projects/{project}/flows/{flow}` | | 204; its checkpoints leave the visual review at each preview's next screenshot run. The project's admins only. No MCP tool: a person's call |
@@ -4014,6 +4046,7 @@ type Settings = {
   access: "link" | "team" | "public"; // "link": a preview's URLs need its link; "team": a person signed in to roll who may open the project
   visual_review: "off" | "check" | "required";   // the roll/visual review; required also blocks landing in roll ("off")
   feedback: boolean;                  // a feedback button on its pages for people who came in through roll (true)
+  replay_canvas: boolean;             // session replays (a note's, a kept session) keep what canvases draw, as small pictures; off, a canvas plays as a box (false; "Canvases")
   sessions: { on: boolean; days: number }; // team visitors' sessions kept without a note where something went wrong on the page, sealed, for days (1 to 14); off deletes them ({on: false, days: 3}; "Sessions kept without a note")
   note_mail: boolean;                 // mail about notes: a new one to the change's author, a reply to its thread, a resolve to the note's author, either to whom it mentions (true)
   flags?: {name: string; options: string[]}[]; // feature flags a reviewer sets for their own view from that button's toolbar (x-roll-flags)

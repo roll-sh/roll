@@ -591,12 +591,12 @@ fn upsert_page_shots(c: &Conn<'_>, id: &str, head: &str, rows: &[PageShotRow]) -
             Some((prev_head, prev_png)) => c.execute(
                 "INSERT INTO page_shots (preview_id, path, head, png, prev_head, prev_png, change_bp, errors, report) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
                  ON CONFLICT (preview_id, path) DO UPDATE SET head = excluded.head, png = excluded.png, prev_head = excluded.prev_head, prev_png = excluded.prev_png, \
-                 change_bp = excluded.change_bp, errors = excluded.errors, base_bp = NULL, base_sig = NULL, report = excluded.report, against = NULL",
+                 change_bp = excluded.change_bp, errors = excluded.errors, base_bp = NULL, base_sig = NULL, base_none = NULL, report = excluded.report, against = NULL",
                 params![id, path, head, png, prev_head, prev_png, change_bp, errors, report],
             )?,
             None => c.execute(
                 "INSERT INTO page_shots (preview_id, path, head, png, errors, report) VALUES (?, ?, ?, ?, ?, ?) \
-                 ON CONFLICT (preview_id, path) DO UPDATE SET head = excluded.head, png = excluded.png, errors = excluded.errors, base_bp = NULL, base_sig = NULL, report = excluded.report, against = NULL",
+                 ON CONFLICT (preview_id, path) DO UPDATE SET head = excluded.head, png = excluded.png, errors = excluded.errors, base_bp = NULL, base_sig = NULL, base_none = NULL, report = excluded.report, against = NULL",
                 params![id, path, head, png, errors, report],
             )?,
         };
@@ -1137,8 +1137,6 @@ pub struct NewSession<'a> {
     pub why: &'a [&'a str],
     /// How long it runs (ms).
     pub ms: u64,
-    /// The project's `sessions.days`.
-    pub days: u32,
 }
 
 /// A kept session's recording, opened: its JSON and the service whose page sent it.
@@ -1153,6 +1151,14 @@ fn recording_aad(preview: &str, token: &str) -> String {
 }
 
 /// What a kept session is sealed to: its preview and its row.
+/// What a flow's sealed typed value starts with: a control character, which no value given
+/// in the clear may hold (`FlowStep::ok`).
+const SEALED_VALUE: &str = "\u{1}";
+
+fn flow_value_aad(project: &str, flow: &str, step: usize, sel: &str) -> String {
+    format!("preview-flow:{project}:{flow}:{step}:{sel}")
+}
+
 fn session_aad(preview: &str, id: &str) -> String {
     format!("preview-session:{preview}:{id}")
 }
@@ -1388,7 +1394,9 @@ impl Store {
                 db.add_column("base_history", col, "TEXT")?;
             }
         }
-        for col in ["report", "against"] {
+        // `base_none`: why a page wasn't compared with the baseline (a flow's checkpoint main
+        // hasn't replayed with the same steps).
+        for col in ["report", "against", "base_none"] {
             if !db.has_column("page_shots", col)? {
                 db.add_column("page_shots", col, "TEXT")?;
             }
@@ -2889,21 +2897,36 @@ impl Store {
             None => (None, None),
         };
         let phone = bp(ours.phone.as_ref(), theirs.phone.as_ref());
-        let page_bps: Vec<(String, Option<i64>, Option<String>)> = ours
+        let report = |m: &std::collections::BTreeMap<String, String>, p: &str| m.get(p).and_then(|r| serde_json::from_str::<crate::PageReport>(r).ok());
+        // A flow's checkpoint has a baseline only in main's of the same steps (a flow edited
+        // since the change branched, or made after its merge base, has none yet there): never
+        // compared across them, so never under review for what the edit changed.
+        let unlike = |path: &str| -> Option<&'static str> {
+            crate::flows::flow_entry(path)?;
+            let (now, then) = (report(&ours.page_reports, path).and_then(|r| r.flow), report(&theirs.page_reports, path).and_then(|r| r.flow));
+            match (now, then) {
+                (Some(a), Some(b)) if a == b && theirs.pages.contains_key(path) => None,
+                (Some(_), Some(_)) => Some("no baseline yet: main replayed other steps of this flow at the change's merge base (the flow changed since)"),
+                _ => Some("no baseline yet: main hasn't replayed this flow at the change's merge base"),
+            }
+        };
+        let page_bps: Vec<(String, Option<i64>, Option<String>, Option<&str>)> = ours
             .pages
             .iter()
-            .map(|(path, png)| match compared(png, theirs.pages.get(path)) {
-                Some((bp, sig)) => (path.clone(), Some(bp), sig),
-                None => (path.clone(), None, None),
+            .map(|(path, png)| match unlike(path) {
+                Some(why) => (path.clone(), None, None, Some(why)),
+                None => match compared(png, theirs.pages.get(path)) {
+                    Some((bp, sig)) => (path.clone(), Some(bp), sig, None),
+                    None => (path.clone(), None, None, None),
+                },
             })
             .collect();
         // Each other page's checks against main's page at the same path.
-        let report = |m: &std::collections::BTreeMap<String, String>, p: &str| m.get(p).and_then(|r| serde_json::from_str::<crate::PageReport>(r).ok());
         let page_against: Vec<(String, Option<String>)> = ours
             .pages
             .keys()
             .map(|path| {
-                let against = report(&ours.page_reports, path).zip(report(&theirs.page_reports, path)).map(|(a, b)| a.against(&b));
+                let against = report(&ours.page_reports, path).zip(report(&theirs.page_reports, path)).filter(|_| unlike(path).is_none()).map(|(a, b)| a.against(&b));
                 (path.clone(), against.and_then(|a| serde_json::to_string(&a).ok()))
             })
             .collect();
@@ -2922,8 +2945,8 @@ impl Store {
                  base_links = ?, base_api = ?, base_api_breaking = ?, base_api_unread = ?, base_sig = ? WHERE preview_id = ?",
                 params![base, branch, change, phone, theirs.head, theirs.speed, theirs.a11y, theirs.health, text, theirs.links, api, api_breaking, api_unread, first_sig, id],
             )?;
-            for (path, bp, sig) in &page_bps {
-                c.execute("UPDATE page_shots SET base_bp = ?, base_sig = ? WHERE preview_id = ? AND path = ?", params![bp, sig, id, path])?;
+            for (path, bp, sig, none) in &page_bps {
+                c.execute("UPDATE page_shots SET base_bp = ?, base_sig = ?, base_none = ? WHERE preview_id = ? AND path = ?", params![bp, sig, none, id, path])?;
             }
             for (path, against) in &page_against {
                 c.execute("UPDATE page_shots SET against = ? WHERE preview_id = ? AND path = ?", params![against, id, path])?;
@@ -3076,19 +3099,19 @@ impl Store {
 
     /// The other pages' screenshots, by path: how each changed and compares with the baseline's.
     pub fn page_checks(&self, id: &str) -> Result<Vec<crate::PageCheck>> {
-        type Raw = (String, i64, Option<String>, Option<i64>, Option<i64>, Option<String>, Option<String>, Option<String>);
+        type Raw = (String, i64, Option<String>, Option<i64>, Option<i64>, Option<String>, Option<String>, Option<String>, Option<String>);
         let rows: Vec<Raw> = self.db.read(|c| {
-            c.query("SELECT path, errors, prev_head, change_bp, base_bp, report, against, base_sig FROM page_shots WHERE preview_id = ? ORDER BY path", [id], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))
+            c.query("SELECT path, errors, prev_head, change_bp, base_bp, report, against, base_sig, base_none FROM page_shots WHERE preview_id = ? ORDER BY path", [id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?))
             })
         })?;
         Ok(rows
             .into_iter()
-            .map(|(path, errors, since, change, base, report, against, sig)| {
+            .map(|(path, errors, since, change, base, report, against, sig, base_none)| {
                 let report: crate::PageReport = report.and_then(|r| serde_json::from_str(&r).ok()).unwrap_or_default();
-                (path, errors, since, change, base, report, against.and_then(|a| serde_json::from_str(&a).ok()), sig)
+                (path, errors, since, change, base, report, against.and_then(|a| serde_json::from_str(&a).ok()), sig, base_none)
             })
-            .map(|(path, errors, since, change, base, report, against, sig)| crate::PageCheck {
+            .map(|(path, errors, since, change, base, report, against, sig, base_none)| crate::PageCheck {
                 path,
                 errors: errors as u32,
                 since: since.filter(|_| change.is_some()),
@@ -3104,6 +3127,7 @@ impl Store {
                 play_error: report.play_error,
                 play_step: report.play_step,
                 base_group: sig.filter(|_| base.is_some()),
+                base_none,
             })
             .collect())
     }
@@ -3915,20 +3939,57 @@ impl Store {
         self.flow(project, &id)?.ok_or_else(|| Error::Internal("a flow just made is gone".into()))
     }
 
-    /// `project`'s flows, by name.
+    /// `project`'s flows, by name, their typed values opened.
     pub fn flows(&self, project: &str) -> Result<Vec<crate::flows::Flow>> {
-        Ok(self.db.read(|c| c.query(&format!("SELECT {FLOW_COLUMNS} FROM flows WHERE project_id = ? ORDER BY name"), [project], flow_row))?)
+        let flows = self.db.read(|c| c.query(&format!("SELECT {FLOW_COLUMNS} FROM flows WHERE project_id = ? ORDER BY name"), [project], flow_row))?;
+        Ok(flows.into_iter().map(|f| self.open_flow(project, f)).collect())
     }
 
     pub fn flow(&self, project: &str, id: &str) -> Result<Option<crate::flows::Flow>> {
-        Ok(self.db.read(|c| c.query_row(&format!("SELECT {FLOW_COLUMNS} FROM flows WHERE project_id = ? AND id = ?"), [project, id], flow_row).optional())?)
+        let flow = self.db.read(|c| c.query_row(&format!("SELECT {FLOW_COLUMNS} FROM flows WHERE project_id = ? AND id = ?"), [project, id], flow_row).optional())?;
+        Ok(flow.map(|f| self.open_flow(project, f)))
+    }
+
+    /// A flow's typed values as kept: each sealed with the deployment key, bound to the project,
+    /// the flow, the step and its field ([`SEALED_VALUE`] first). None is kept in the clear: with
+    /// no key, a value is refused (and there's no recording to make a flow from either).
+    fn seal_flow_values(&self, project: &str, id: &str, steps: &[crate::flows::FlowStep]) -> Result<Vec<crate::flows::FlowStep>> {
+        use crate::flows::FlowStep;
+        steps
+            .iter()
+            .enumerate()
+            .map(|(i, s)| match s {
+                FlowStep::Type(sel, Some(v)) => {
+                    let sealer = self.sealer.get().ok_or_else(|| Error::BadRequest("a flow's typed values are kept sealed, and roll has no deployment key here".into()))?;
+                    Ok(FlowStep::Type(sel.clone(), Some(format!("{SEALED_VALUE}{}", sealer.seal(&flow_value_aad(project, id, i, sel), v)))))
+                }
+                other => Ok(other.clone()),
+            })
+            .collect()
+    }
+
+    /// A flow with its typed values opened; one that doesn't open with this key is no value
+    /// (the flow stops before it, as before one was given).
+    fn open_flow(&self, project: &str, mut f: crate::flows::Flow) -> crate::flows::Flow {
+        use crate::flows::FlowStep;
+        let sealer = self.sealer.get();
+        for (i, s) in f.steps.iter_mut().enumerate() {
+            if let FlowStep::Type(sel, value) = s
+                && let Some(sealed) = value.as_deref().and_then(|v| v.strip_prefix(SEALED_VALUE))
+            {
+                *value = sealer.and_then(|k| k.open(&flow_value_aad(project, &f.id, i, sel), sealed));
+            }
+        }
+        f.to_give = f.steps.iter().filter(|s| matches!(s, FlowStep::Type(_, None))).count();
+        f
     }
 
     /// A flow renamed or given new steps (checked by the caller), its version raised: 404 for one
     /// the project hasn't, 409 when `version` isn't its own or the name is another's.
     pub fn update_flow(&self, project: &str, id: &str, name: Option<&str>, steps: Option<&[crate::flows::FlowStep]>, version: Option<i64>, by: &str) -> Result<crate::flows::Flow> {
         let now = self.now_ms()?;
-        let steps = steps.map(json_of).transpose()?;
+        let steps = steps.map(|s| self.seal_flow_values(project, id, s)).transpose()?;
+        let steps = steps.as_deref().map(json_of).transpose()?;
         self.db.write(|c| {
             let Some((old_name, at)) = c.query_row("SELECT name, version FROM flows WHERE project_id = ? AND id = ?", [project, id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))).optional()? else {
                 return Err(Error::NotFound("no such flow".into()));
@@ -4623,15 +4684,22 @@ impl Store {
     /// nothing of the project's past `days`, at most [`crate::recording::SESSIONS_KEPT`] a preview
     /// (of them [`crate::recording::SAMPLED_KEPT`] sampled ones), and
     /// [`crate::recording::PROJECT_SESSION_BYTES`] sealed a project, the oldest going first and
-    /// sampled ones before those where something went wrong. Its id, or `None` without the key.
+    /// sampled ones before those where something went wrong. The project's `sessions` rule is
+    /// read again in that write: one turned off while this was read keeps nothing (turning it off
+    /// deletes in a write of its own). Its id, or `None` without the key or with the rule off.
     pub fn keep_session(&self, k: &NewSession<'_>, json: &str) -> Result<Option<String>> {
         let Some(sealer) = self.sealer.get() else { return Ok(None) };
         let now = self.now_ms()?;
         let sid = format!("pvs_{}", new_token());
         let sealed = sealer.seal(&session_aad(k.preview, &sid), &crate::recording::pack(json));
         let why = k.why.join(",");
-        self.db.write(|c| {
-            c.execute("DELETE FROM sessions WHERE project_id = ? AND at <= ?", params![k.project, now - days_ms(k.days)])?;
+        let kept = self.db.write(|c| {
+            let raw: Option<String> = c.query_row("SELECT json FROM settings WHERE project_id = ?", [k.project], |r| r.get(0)).optional()?;
+            let rule = raw.and_then(|s| serde_json::from_str::<Settings>(&s).ok()).map(|s| s.sessions).unwrap_or_default();
+            if !rule.on {
+                return Ok::<_, Error>(false);
+            }
+            c.execute("DELETE FROM sessions WHERE project_id = ? AND at <= ?", params![k.project, now - days_ms(rule.days)])?;
             c.execute(
                 "INSERT INTO sessions (preview_id, project_id, id, user_id, handle, service, path, why, ms, size, stored, sealed, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 params![k.preview, k.project, sid, k.user, k.handle, k.service, k.path, why, k.ms as i64, json.len() as i64, sealed.len() as i64, sealed, now],
@@ -4654,9 +4722,9 @@ impl Store {
                 c.execute("DELETE FROM sessions WHERE preview_id = ? AND id = ?", [&preview, &id])?;
                 total -= n;
             }
-            Ok::<_, Error>(())
+            Ok(true)
         })?;
-        Ok(Some(sid))
+        Ok(kept.then_some(sid))
     }
 
     /// A preview's kept sessions kept after `since` (ms), newest first, without their recordings.
@@ -5925,7 +5993,7 @@ mod tests {
         let mut n = 0;
         // Kept one after another (each a moment later than the last).
         let mut keep = |preview: &str, why: &[&str]| {
-            let k = NewSession { preview, project: "prj_1", user: "usr_ada", handle: "ada", service: "web", path: "/checkout", why, ms: 4000, days: 3 };
+            let k = NewSession { preview, project: "prj_1", user: "usr_ada", handle: "ada", service: "web", path: "/checkout", why, ms: 4000 };
             let id = store.keep_session(&k, r#"{"v":1}"#).unwrap().unwrap();
             n += 1;
             store.db.write(|c| c.execute("UPDATE sessions SET at = ? WHERE id = ?", params![now - 100_000 + n, id]).map_err(Error::from)).unwrap();
@@ -5965,6 +6033,8 @@ mod tests {
         assert!(!store.sessions(&a.id, since).unwrap().is_empty());
         store.put_settings("prj_1", &crate::Settings::default()).unwrap();
         assert!(store.sessions(&a.id, since).unwrap().is_empty(), "off keeps nothing");
+        let late = NewSession { preview: &a.id, project: "prj_1", user: "usr_ada", handle: "ada", service: "web", path: "/", why: &["error"], ms: 1 };
+        assert_eq!(store.keep_session(&late, r#"{"v":1}"#).unwrap(), None, "an upload read while it was on keeps nothing once it's off");
     }
 
     fn store() -> (tempfile::TempDir, Store) {

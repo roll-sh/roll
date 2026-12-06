@@ -152,7 +152,8 @@ enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sel: Option<String>,
     },
-    /// Typing into the field `sel` names: never what was typed. `pw`: a password field.
+    /// Typing into the field `sel` names: never what was typed. `pw`: a password field (`sel`
+    /// empty when the recorder couldn't name it: a flow still ends there).
     Input {
         t: u64,
         sel: String,
@@ -529,8 +530,10 @@ pub fn picture_path_ok(path: &str) -> bool {
 
 /// What a page sent as its recording, checked and made safe to keep: its shape and size, masked
 /// by the recorder's own rules whatever the recorder did, and nothing active in it, with the
-/// pictures it shows from `origin` (where its page was served from) listed. The JSON that's kept.
-pub fn clean(bytes: &[u8], origin: Option<&str>) -> Result<String, String> {
+/// pictures it shows from `origin` (where its page was served from) listed. Canvases' pictures
+/// only with `canvas` (the project's `replay_canvas`, read as it's kept: never the page's word);
+/// without, a canvas plays as a box. The JSON that's kept.
+pub fn clean(bytes: &[u8], origin: Option<&str>, canvas: bool) -> Result<String, String> {
     if bytes.len() > MAX {
         return Err(format!("a recording is {} MiB at most", MAX >> 20));
     }
@@ -615,10 +618,11 @@ pub fn clean(bytes: &[u8], origin: Option<&str>) -> Result<String, String> {
                     }
                 }
             }
-            // Only a canvas's that was kept outside a masked region, of a type the player draws,
-            // within the caps.
+            // Only where the project records canvases, a canvas's that was kept outside a masked
+            // region, of a type the player draws, within the caps.
             Event::Canvas { id, d, .. } => {
-                *keep = known.get(id).is_some_and(|k| k.canvas && !k.masked) && canvas_picture_ok(d) && pictures < MAX_CANVAS_FRAMES && picture_bytes + d.len() <= MAX_CANVAS_BYTES;
+                *keep = canvas
+                    && known.get(id).is_some_and(|k| k.canvas && !k.masked) && canvas_picture_ok(d) && pictures < MAX_CANVAS_FRAMES && picture_bytes + d.len() <= MAX_CANVAS_BYTES;
                 if *keep {
                     pictures += 1;
                     picture_bytes += d.len();
@@ -630,9 +634,13 @@ pub fn clean(bytes: &[u8], origin: Option<&str>) -> Result<String, String> {
                     *sel = None;
                 }
             }
+            // A password field roll can't name is kept unnamed: a flow still stops there.
             Event::Input { sel, pw, .. } => {
-                *keep = selector_ok(sel);
                 *pw = (*pw != 0) as u32;
+                if *pw != 0 && !selector_ok(sel) {
+                    sel.clear();
+                }
+                *keep = selector_ok(sel) || (*pw != 0 && sel.is_empty());
             }
             Event::Key { sel, key, .. } => *keep = selector_ok(sel) && FLOW_KEYS.contains(&key.as_str()),
             Event::Scroll { .. } | Event::Move { .. } | Event::Size { .. } => {}
@@ -734,7 +742,7 @@ mod tests {
             ] },
             { "k": "mut", "t": 5, "text": [[4, "@import url(https://evil.example/later.css); p{color:blue}"]] },
         ] });
-        let out = super::clean(rec.to_string().as_bytes(), None).unwrap();
+        let out = super::clean(rec.to_string().as_bytes(), None, true).unwrap();
         for gone in ["@import", "69mport", "evil.example", "javascript", "EXPRESSION", "BINDING", "x-evil", "\"link\"", "app.css"] {
             assert!(!out.contains(gone), "{gone} in {out}");
         }
@@ -761,7 +769,7 @@ mod tests {
             ] },
             { "k": "mut", "t": 5, "attr": [[7, "style", format!("background:url(\"{own}/secret-later.png\")")], [6, "src", "/secret-later.png"]] },
         ] });
-        let out = super::clean(rec.to_string().as_bytes(), Some(own)).unwrap();
+        let out = super::clean(rec.to_string().as_bytes(), Some(own), true).unwrap();
         assert!(!out.contains("secret"), "{out}");
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["pictures"], serde_json::json!([format!("{own}/hero.png"), format!("{own}/badge.png")]), "{out}");
@@ -804,7 +812,7 @@ mod tests {
             { "k": "snap", "t": 0, "w": 800, "h": 600, "x": 0, "y": 0, "nodes": nodes },
             { "k": "mut", "t": 5, "add": later, "attr": [[51, "onclick", "steal()"], [62, "onmouseover", "steal()"]] },
         ] });
-        let out = super::clean(rec.to_string().as_bytes(), None).unwrap();
+        let out = super::clean(rec.to_string().as_bytes(), None, true).unwrap();
         for gone in ["script", "steal", "onclick", "onmouseover", "@import", "evil.example", "javascript", "depth 17;"] {
             assert!(!out.contains(gone), "{gone} in {out}");
         }
@@ -852,7 +860,7 @@ mod tests {
             { "k": "snap", "t": 0, "w": 800, "h": 600, "x": 0, "y": 0, "nodes": nodes },
             { "k": "mut", "t": 5, "attr": [[7, "data-roll-same", "5"], [10, "data-roll-same", "20"]] },
         ] });
-        let out: serde_json::Value = serde_json::from_str(&super::clean(rec.to_string().as_bytes(), None).unwrap()).unwrap();
+        let out: serde_json::Value = serde_json::from_str(&super::clean(rec.to_string().as_bytes(), None, true).unwrap()).unwrap();
         let named: Vec<(u64, &str)> = out["events"][0]["nodes"].as_array().unwrap().iter().filter_map(|n| Some((n["i"].as_u64()?, n["a"]["data-roll-same"].as_str()?))).collect();
         assert_eq!(&named[..1], &[(10, "5")], "{named:?}");
         assert!(named[1..].iter().all(|&(i, of)| (100..160).contains(&i) && of == "20"), "{named:?}");
@@ -897,7 +905,7 @@ mod tests {
             { "k": "snap", "t": 0, "w": 800, "h": 600, "x": 0, "y": 0, "nodes": nodes },
             { "k": "mut", "t": 5, "rm": [4], "add": later, "attr": [[70, "onclick", "steal()"]] },
         ] });
-        let out = super::clean(rec.to_string().as_bytes(), None).unwrap();
+        let out = super::clean(rec.to_string().as_bytes(), None, true).unwrap();
         for gone in ["script", "steal", "onload", "onclick", "masked words", "not a frame's", "own name", "both kinds"] {
             assert!(!out.contains(gone), "{gone} in {out}");
         }
@@ -943,7 +951,7 @@ mod tests {
         let each = 60 << 10;
         events.extend((0..12).map(|k| canvas(20 + k, 3, pic("jpeg", each))));
         let rec = serde_json::json!({ "v": 1, "path": "/", "at": 40, "events": events });
-        let out: serde_json::Value = serde_json::from_str(&super::clean(rec.to_string().as_bytes(), None).unwrap()).unwrap();
+        let out: serde_json::Value = serde_json::from_str(&super::clean(rec.to_string().as_bytes(), None, true).unwrap()).unwrap();
         let kept: Vec<u64> = out["events"].as_array().unwrap().iter().filter(|e| e["k"] == "canvas").map(|e| e["t"].as_u64().unwrap()).collect();
         let fit = (super::MAX_CANVAS_BYTES - pic("webp", 100).len() - pic("png", 100).len() - pic("jpeg", 100).len()) / pic("jpeg", each).len();
         let mut want = vec![1, 2, 3];

@@ -99,9 +99,11 @@
   // was done on it in about the last minute, kept here in memory by roll's recorder
   // (`recorder.js`: nothing a person typed, no script, none of this toolbar) and sent only with a
   // note. Only where roll previews keeps recordings (on roll apps' hosts, for a team visitor
-  // only); elsewhere the name is null, and nothing is recorded.
+  // only); elsewhere the name is null, and nothing is recorded. Canvases' pictures only where
+  // the project records them (`replay_canvas`; roll's cleaner drops them otherwise anyway).
+  const CANVAS = typeof __ROLL_CANVAS__ !== "undefined" && __ROLL_CANVAS__;
   let recorder = null;
-  try { recorder = __ROLL_RECORDER__(host); } catch { recorder = null; }
+  try { recorder = __ROLL_RECORDER__(host, CANVAS); } catch { recorder = null; }
   // A kept session: 5 s after the first thing that went wrong (what it did next is in it), at
   // most 3 a page load, each a minute after the last one's moment; with nothing wrong, 1 page
   // load in 10 sends one sample after a minute. Sent to this preview's host, which keeps it for

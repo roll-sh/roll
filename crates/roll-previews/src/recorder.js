@@ -42,11 +42,12 @@
 // the page's is (its DOM, styles, adopted sheets, mutations, scrolls and pointer, masking from
 // the frame's own ancestors on), and sent again when the frame loads another; it counts as a root
 // for SHADOW_DEPTH. Another origin's frame can't be read: an empty box, said to be one
-// (`data-roll-frame="other"`). A `<canvas>` is a small picture of what it draws (`{k: "canvas"}`,
-// WebP or JPEG, CANVAS_SIDE px a side at most): when it changes, once a CANVAS_MS at most, within
-// CANVAS_SEG bytes a segment; never one in a masked region, nor one another origin's pictures
-// tainted.
-(skip) => {
+// (`data-roll-frame="other"`). A `<canvas>` is an empty box unless the project records canvases
+// (`canvas`, its `replay_canvas`; off by default: a signature pad or a chart of someone's data is
+// theirs), then a small picture of what it draws (`{k: "canvas"}`, WebP or JPEG, CANVAS_SIDE px a
+// side at most): when it changes, once a CANVAS_MS at most, within CANVAS_SEG bytes a segment;
+// never one in a masked region, nor one another origin's pictures tainted.
+(skip, canvas) => {
   const MAX = 2 << 20, SNAP_MAX = 1280 << 10, SEG_MAX = 640 << 10, SEG_MS = 30000, PAST_MS = 60000, ATTR_MAX = 16 << 10, SHADOW_DEPTH = 16;
   const CSS_MAX = 256 << 10, CSS_ALL = 384 << 10, FONT_MAX = 96 << 10, FONTS_MAX = 256 << 10, FONT_WAIT = 3000;
   const CANVAS_MS = 1000, CANVAS_SIDE = 480, CANVAS_FRAME = 48 << 10, CANVAS_SEG = 192 << 10, CANVAS_TICK = 16;
@@ -495,7 +496,7 @@
     if (tag === "style") return styleNodes(node, id, parent, at, attrs(node, false), into);
     into.push({ i: id, p: parent, ...at, n: tag, a: attrs(node, h), ...svg });
     if (tag === "textarea") return;
-    if (tag === "canvas" && !h) canvases.add(node);
+    if (tag === "canvas" && !h && canvas) canvases.add(node);
     if (tag === "iframe") frameOf(node, id, h, into);
     shadowOf(node, id, h, into);
     for (let c = node.firstChild; c; c = c.nextSibling) walk(c, id, 0, h, into);
@@ -718,9 +719,10 @@
     const id = ids.get(el), tag = el.localName, attr = [];
     // That a person typed here (never what), for a flow: once a run of keystrokes.
     const type = tag === "input" ? (el.getAttribute("type") || "text").trim().toLowerCase() : "";
+    // A password field it can't name is still said (no selector): a flow ends there.
     if (e.type === "input" && type !== "checkbox" && type !== "radio" && type !== "file") {
-      const sel = selectorOf(el);
-      if (sel && typing !== sel) push({ k: "input", t: now(), sel, ...(password(el) ? { pw: 1 } : {}) });
+      const pw = password(el), sel = selectorOf(el) || (pw ? "" : null);
+      if (sel !== null && typing !== sel) push({ k: "input", t: now(), sel, ...(pw ? { pw: 1 } : {}) });
       typing = sel;
     }
     if (tag === "input") {
