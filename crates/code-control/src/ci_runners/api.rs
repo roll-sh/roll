@@ -20,7 +20,7 @@ use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -35,16 +35,15 @@ const MAX_SMALL_CALL: usize = 16 << 10;
 const MAX_ENVIRONMENTS: usize = 20;
 
 pub fn routes() -> Router<Arc<Code>> {
-    let job = |p: &str| format!("/v1/code/ci/jobs/{{job}}/{{attempt}}/{p}");
     Router::new()
         .route("/v1/code/ci/connect", get(connect))
-        .route(&job("claim"), post(claim))
-        .route(&job("renew"), post(renew))
-        .route(&job("output"), post(output))
-        .route(&job("ended"), post(ended))
-        .route(&job("tree"), get(tree))
+        .route("/v1/code/ci/jobs/{job}/{attempt}/claim", post(claim))
+        .route("/v1/code/ci/jobs/{job}/{attempt}/renew", post(renew))
+        .route("/v1/code/ci/jobs/{job}/{attempt}/output", post(output))
+        .route("/v1/code/ci/jobs/{job}/{attempt}/ended", post(ended))
+        .route("/v1/code/ci/jobs/{job}/{attempt}/tree", get(tree))
         .route("/v1/code/owners/{owner}/ci/runners", get(list).post(register))
-        .route("/v1/code/owners/{owner}/ci/runners/{runner}", axum::routing::delete(revoke))
+        .route("/v1/code/owners/{owner}/ci/runners/{runner}", delete(revoke))
         .route("/v1/code/repos/{owner}/{repo}/ci/runners", get(repo_runners).patch(repo_settings))
         .route("/v1/code/repos/{owner}/{repo}/ci/runners/{runner}", put(enable).delete(disable))
 }

@@ -1695,6 +1695,8 @@ async fn ci_tools_map_onto_their_routes() {
     assert_eq!((tail["text"].as_str(), tail["done"].as_bool()), (Some("line two\n"), Some(true)), "{tail}");
     assert_eq!(owner.tool("get_ci_usage", json!({ "owner": "acme" })).await, a.req("GET", "/v1/code/owners/acme/ci/usage", None, me).await.1);
     assert_eq!(owner.tool("get_ci_usage", json!({ "owner": "acme", "repo": "web" })).await, a.req("GET", &format!("{p}/ci/usage"), None, me).await.1);
+    assert_eq!(owner.tool("list_ci_runners", json!({ "owner": "acme" })).await, a.req("GET", "/v1/code/owners/acme/ci/runners", None, me).await.1);
+    assert_eq!(owner.tool("list_ci_runners", json!({ "owner": "acme", "repo": "web" })).await, a.req("GET", &format!("{p}/ci/runners"), None, me).await.1);
     let err = owner.tool_err("cancel_ci_run", json!({ "repo": "acme/web", "run": n })).await;
     assert!(err.contains("already ended"), "{err}");
     let again = owner.tool("rerun_ci_check", json!({ "repo": "acme/web", "run": n })).await;

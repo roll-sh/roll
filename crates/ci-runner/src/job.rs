@@ -132,7 +132,7 @@ async fn execute(shared: &Arc<Shared>, start: &Start, name: &str, dir: &Path, mu
     if shared.cfg.engine == Engine::Docker
         && let Err(c) = tokio::select! {
             r = container::prepare(&spec, &tree) => r,
-            _ = halt.wait_for(Option::is_some) => Err(container::Couldnt { whose: Whose::Runner, about: None, why: "stopped before it started".into() }),
+            _ = halted(&mut halt) => Err(container::Couldnt { whose: Whose::Runner, about: None, why: "stopped before it started".into() }),
         }
     {
         return fail(End::Couldnt { whose: c.whose, about: c.about, why: c.why });
@@ -147,20 +147,17 @@ async fn execute(shared: &Arc<Shared>, start: &Start, name: &str, dir: &Path, mu
             Engine::Fake => Ok(fake(start, tx).await),
         }
     };
-    let end = tokio::select! {
-        r = tokio::time::timeout(timeout, job) => match r {
-            Ok(Ok(137)) if shared.cfg.engine == Engine::Docker && container::oom_killed(name).await => End::OutOfMemory,
-            Ok(Ok(code)) => End::Exited { code },
-            Ok(Err(c)) => End::Couldnt { whose: c.whose, about: c.about, why: c.why },
-            Err(_) => End::TimedOut,
-        },
-        h = halt.wait_for(Option::is_some) => {
-            let why = match h.ok().and_then(|h| *h) {
-                Some(Halt::Lost) => "its lease couldn't be renewed, so the runner stopped it",
-                _ => "roll stopped it",
-            };
-            couldnt(Whose::Runner, why.into())
-        }
+    let got = tokio::select! {
+        r = tokio::time::timeout(timeout, job) => Ok(r),
+        h = halted(&mut halt) => Err(h),
+    };
+    let end = match got {
+        Ok(Ok(Ok(137))) if shared.cfg.engine == Engine::Docker && container::oom_killed(name).await => End::OutOfMemory,
+        Ok(Ok(Ok(code))) => End::Exited { code },
+        Ok(Ok(Err(c))) => End::Couldnt { whose: c.whose, about: c.about, why: c.why },
+        Ok(Err(_)) => End::TimedOut,
+        Err(Some(Halt::Lost)) => couldnt(Whose::Runner, "its lease couldn't be renewed, so the runner stopped it".into()),
+        Err(_) => couldnt(Whose::Runner, "roll stopped it".into()),
     };
     if shared.cfg.engine == Engine::Docker {
         container::remove(name).await;
@@ -168,6 +165,12 @@ async fn execute(shared: &Arc<Shared>, start: &Start, name: &str, dir: &Path, mu
     // Every byte it printed goes before its end.
     let _ = pump.await;
     Ended { end, prepare_ms: prepared.as_millis() as u64, run_ms: t0.elapsed().saturating_sub(prepared).as_millis() as u64 }
+}
+
+/// Until roll says stop (or the lease is lost): why.
+async fn halted(rx: &mut watch::Receiver<Option<Halt>>) -> Option<Halt> {
+    let h = rx.wait_for(Option::is_some).await.ok().and_then(|h| *h);
+    h
 }
 
 async fn fetch_tree(shared: &Shared, start: &Start, dir: &Path, tree: &Path) -> anyhow::Result<()> {

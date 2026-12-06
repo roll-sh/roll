@@ -1439,3 +1439,64 @@ async fn ci_runs_show_logs_rerun_and_usage() {
     assert_eq!(usage["owner"], "acme");
     assert!(e.ok(&["code", "ci", "usage", "acme/api"]).await.contains("acme"));
 }
+
+/// `roll ci runner …` (docs/code/ci-runners.md): a runner registered and enabled from the CLI,
+/// the real `roll ci runner up` (its fake engine: nothing runs) taking a change's check from a
+/// live API through roll's real runner, then disabled and revoked, which stops `up` for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ci_runner_commands_and_up() {
+    let e = env(None).await;
+    e.ok(&["code", "owners", "create", "acme", "--org"]).await;
+    e.ok(&["code", "create", "acme/api"]).await;
+    e.write("roll.toml", "[checks.t]\nimage = \"busybox\"\nrun = \"echo built by $CI\"\n");
+    e.ok(&["code", "land", "acme/api", "--base", "main", "-m", "init", "roll.toml"]).await;
+    let reg = e.json(&["ci", "runner", "add", "acme", "box"]).await;
+    let token = reg["token"].as_str().unwrap().to_string();
+    assert!(token.starts_with("rlci_"), "{reg}");
+    assert!(e.ok(&["ci", "runner", "add", "acme", "box2"]).await.contains("shown once"));
+    e.write("runner.token", &format!("{token}\n"));
+    assert!(e.ok(&["code", "ci", "runner", "enable", "acme/api", "box"]).await.contains("no secrets environments"));
+    assert!(e.ok(&["ci", "runner", "fallback", "acme/api", "off"]).await.contains("fallback to roll's own runner: off"));
+    assert!(e.ok(&["ci", "runner", "show", "acme/api"]).await.contains("box"));
+    let status = e.ok(&["ci", "runner", "status", "--token-file", "runner.token"]).await;
+    assert!(status.contains("runner box") && status.contains("of acme"), "{status}");
+    let state = e._dir.path().join("runner-state");
+    let mut up = e.cmd(&["ci", "runner", "up", "--token-file", "runner.token", "--state", state.to_str().unwrap()]).env("ROLL_CI_RUNNER_FAKE", "1").stderr(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+    let mut online = false;
+    for _ in 0..100 {
+        if e.ok(&["ci", "runner", "list", "acme"]).await.lines().any(|l| l.starts_with("box ") && l.contains("online")) {
+            online = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(online, "`roll ci runner up` never came online");
+    e.write("x.txt", "x\n");
+    e.ok(&["code", "change", "create", "acme/api", "-t", "x", "--base", "main", "x.txt"]).await;
+    let code = e._code.clone();
+    let r = code.find_repo("acme", "api").unwrap();
+    let c = code.db.change_by_number(&r.id, 1).unwrap().unwrap();
+    let settings = code.settings(&r).await;
+    let cs = code.store.resolve(&r.id, &c.head).unwrap().unwrap();
+    let job = code_control::ci::Job { repo: &r, settings: &settings, stage: code_control::ci::Stage::Change, cs, trusted: true, change: Some(&c), base: None, only: None, probe: false, changes: &[1], rerun: None };
+    // roll's own runner here would need Docker: the check goes to the runner instead.
+    let runner = code_preview::CheckRunner::new(Arc::new(code_preview::docker::Docker), 1);
+    let checks = code.ci_check(&job, &runner, &|| true, &|_| {}).await.unwrap();
+    let k = checks.iter().find(|k| k.name == "t").unwrap();
+    assert_eq!(k.status, code_control::model::CheckStatus::Success, "{k:?}");
+    let n = k.decision.as_ref().unwrap().run.unwrap().to_string();
+    let shown = e.ok(&["ci", "show", "acme/api", &n]).await;
+    assert!(shown.contains("runner    box") && shown.contains("nothing:"), "{shown}");
+    assert!(e.ok(&["ci", "logs", "acme/api", &n]).await.contains("built by true"));
+    assert!(e.ok(&["ci", "runner", "disable", "acme/api", "box"]).await.contains("no longer go to box"));
+    assert!(e.ok(&["ci", "runner", "revoke", "acme", "box"]).await.contains("revoked runner box"));
+    let ended = tokio::task::spawn_blocking(move || {
+        let status = up.wait().unwrap();
+        let mut err = String::new();
+        std::io::Read::read_to_string(&mut up.stderr.take().unwrap(), &mut err).unwrap();
+        (status, err)
+    });
+    let (status, err) = tokio::time::timeout(std::time::Duration::from_secs(30), ended).await.expect("`up` stops once revoked").unwrap();
+    assert!(!status.success() && err.contains("refused this runner's token"), "{status:?}: {err}");
+    assert!(e.fails(&["ci", "runner", "status", "--token-file", "runner.token"], 1).await.contains("refuses this token"));
+}

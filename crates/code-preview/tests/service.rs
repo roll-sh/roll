@@ -1317,3 +1317,44 @@ async fn output_before_the_values_is_never_stored() {
     assert_eq!(run["summary"], "ok, said ***", "{run}");
     assert_eq!((run["log"]["incomplete"].as_bool(), a.code.stored_log_bytes(&a.repo.id, n).await), (Some(true), 0), "{run}");
 }
+
+/// roll CI on an owner's own machine (docs/code/ci-runners.md): with a runner enabled for the
+/// repo, the merge queue's batch goes to it through the real runner (`ci_runner`, its fake
+/// engine) over a real link, its pass lands the change, the record names the runner, and nothing
+/// ran on roll's own (the isolation was never attached).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_runs_on_the_owners_runner_and_lands() {
+    let a = app_with(false, TOML, |c| c.ci_runners.lease = Duration::from_secs(3)).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = format!("http://{}", listener.local_addr().unwrap());
+    let router = code_control::api::router(a.code.clone());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let http = reqwest::Client::new();
+    let reg: Value = http.post(format!("{api}/v1/code/owners/acme/ci/runners")).json(&json!({ "name": "box" })).send().await.unwrap().json().await.unwrap();
+    let token = reg["token"].as_str().unwrap().to_string();
+    let r = http.put(format!("{api}/v1/code/repos/acme/web/ci/runners/box")).json(&json!({})).send().await.unwrap();
+    assert!(r.status().is_success());
+    let state = tempfile::tempdir().unwrap();
+    let cfg = ci_runner::Config { api: api.clone(), token, slots: 2, state: state.path().to_path_buf(), version: "test".into(), engine: ci_runner::Engine::Fake };
+    tokio::spawn(async move { ci_runner::up(cfg, |_| {}, std::future::pending()).await });
+    let iso = Arc::new(FakeIsolation::default());
+    let runner = Arc::new(code_preview::CheckRunner::new(iso.clone(), 2));
+    a.code.set_runner(runner.clone());
+    Service::new(a.code.clone(), runner).start();
+    until("the runner's link", 10, || {
+        let rs = code_control::ci_runners::store::runners(a.code.db.sql(), &a.repo.owner_id).unwrap();
+        rs.iter().any(|r| r.seen_until > code_sql::now_ms()).then_some(())
+    })
+    .await;
+    a.code.update_repo(&code_control::Caller::Admin, "acme", "web", &json!({ "land_policy": "queue" })).await.unwrap();
+    a.code.start_queues().unwrap();
+    let c = a.change(json!({ "src/main": { "content": "two" } })).await;
+    a.enqueue(&c).await;
+    until("the change to land", 30, || a.landed(&c)).await;
+    assert_eq!(iso.attaches.load(std::sync::atomic::Ordering::SeqCst), 0, "nothing ran on roll's own runner");
+    let runs = a.code.db.ci_runs(&a.repo.id, &code_control::ci::RunFilter { limit: 100, ..Default::default() }).unwrap();
+    let ran = runs.iter().find(|r| r.outcome.as_deref() == Some("passed")).expect("a run that passed");
+    assert_eq!(ran.runner.as_ref().map(|r| r.1.as_str()), Some("box"), "{ran:?}");
+    assert_eq!((ran.charged_to.as_deref(), ran.price_nanos), (Some("none"), Some(0)));
+    assert!(ran.summary.as_deref().unwrap_or_default().contains("on runner box"), "{:?}", ran.summary);
+}

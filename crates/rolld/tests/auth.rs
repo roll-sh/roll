@@ -595,6 +595,8 @@ async fn every_control_plane_route_needs_the_operator_token() {
         ("/v1/code/linear", "Linear: signed webhooks and OAuth"),
         ("/v1/code/hosts/hooks", "other hosts' webhooks, one route per connected repo: verified with that repo's sealed secret"),
         ("/v1/code/agents/connect", "machines' relay link: machine tokens"),
+        ("/v1/code/ci/connect", "CI runners' link: runner tokens"),
+        ("/v1/code/ci/jobs/", "a CI runner's own calls about its jobs: its runner token, and the attempt's grant for the tree"),
         ("/v1/code/agents/login", "device login: its own codes"),
         ("/v1/code/agents/shares/{id}", "public shares"),
         ("/v1/code/mcp", "roll code's own MCP server: grants use /v1/mcp"),

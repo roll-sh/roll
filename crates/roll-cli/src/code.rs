@@ -14,7 +14,8 @@ use serde_json::{Map, Value, json};
 use std::io::{BufRead, IsTerminal, Read, Write};
 use std::path::{Component, Path};
 
-mod ci;
+pub(crate) mod ci;
+mod runner;
 mod fallback;
 mod host_login;
 mod ops;
@@ -156,7 +157,7 @@ pub enum Code {
         watch: bool,
     },
     /// roll CI: runs, show, logs [-f], cancel, rerun, usage; reset throws away what it keeps for a
-    /// repo (its build outputs and caches).
+    /// repo (its build outputs and caches); runner: runners on your own machines.
     #[command(subcommand)]
     Ci(ci::CiCmd),
     /// API tokens.
