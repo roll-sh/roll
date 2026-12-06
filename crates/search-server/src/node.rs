@@ -201,6 +201,8 @@ pub struct NodeConfig {
     /// Resolves the credential references clusters' snapshot repositories name
     /// (`search_es::secret_refs`); `None`: they're refused.
     pub secret_refs: Option<search_es::secret_refs::Resolver>,
+    /// roll streams, for clusters' `roll_stream` connectors; `None`: they fail.
+    pub streams: Option<search_es::xpack::entsearch::sync::stream::Streams>,
     /// Where branches' states were copied from (`search_es::ClusterConfig::lineage`); `None`:
     /// nowhere readable.
     pub lineages: Option<Arc<dyn Lineages>>,
@@ -251,6 +253,7 @@ impl Default for NodeConfig {
             audit: crate::audit::AuditConfig::default(),
             embedder: None,
             secret_refs: None,
+            streams: None,
             lineages: None,
         }
     }
@@ -1689,6 +1692,7 @@ impl Node {
         cfg.catalog_id = spec.catalog_id.clone();
         cfg.owner = spec.owner.clone();
         cfg.secret_refs = self.cfg.secret_refs.clone();
+        cfg.streams = self.cfg.streams.clone();
         cfg.branch_of = spec.branch_of.clone();
         cfg.parent = spec.parent.clone();
         cfg.lineage = spec.parent.as_deref().and_then(|p| self.cfg.lineages.as_ref().map(|l| l.of(p)));

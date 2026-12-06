@@ -22,6 +22,7 @@ pub mod json_scan;
 pub mod postgres;
 pub mod rules;
 pub mod s3;
+pub mod stream;
 
 use super::connectors::{CONNECTORS, SYNC_JOBS};
 use super::now_nanos_string;
@@ -176,6 +177,10 @@ pub fn next_due(cluster: &Cluster, st: &crate::meta::ClusterState, syncs: Option
     let mut runnable = HashSet::new();
     for (id, c) in st.metadata.xpack.iter(CONNECTORS) {
         if !syncs_here(cluster, st, id, c) {
+            continue;
+        }
+        // A stream connector's schedule never wakes a sleeping cluster (`stream`, "Cost").
+        if syncs.is_none() && str_of(c, "service_type") == stream::SERVICE {
             continue;
         }
         runnable.insert(id.as_str());
@@ -705,12 +710,16 @@ async fn run(cluster: &Arc<Cluster>, job_id: &str, cid: &str) {
         Outcome::Completed => count(cluster, cid).await,
         _ => None,
     };
+    // A stream's job that found nothing new leaves no record (one a minute would pile up).
+    let idle = matches!(outcome, Outcome::Completed) && counters.processed == 0 && cluster.state().metadata.xpack.get(CONNECTORS, cid).is_some_and(|c| str_of(c, "service_type") == stream::SERVICE);
     let (jid, cid) = (job_id.to_string(), cid.to_string());
     let _ = cluster
         .update(move |st| {
             let now = crate::time::now_millis();
             let t = now_nanos_string();
-            if let Some(Value::Obj(mut j)) = st.metadata.xpack.get(SYNC_JOBS, &jid).cloned() {
+            if idle {
+                store::remove(st, SYNC_JOBS, &jid);
+            } else if let Some(Value::Obj(mut j)) = st.metadata.xpack.get(SYNC_JOBS, &jid).cloned() {
                 counters.write(&mut j);
                 if let Some(n) = total {
                     j.insert("total_document_count".into(), n.into());
@@ -744,8 +753,10 @@ async fn sync(cluster: &Arc<Cluster>, job_id: &str, cid: &str, principal: Option
     if job_type == "access_control" {
         return Err(Stop::Failed("access control syncs aren't supported by roll's connectors".into()));
     }
-    let full = job_type == "full";
     let service = str_of(&connector, "service_type").to_string();
+    // A stream's jobs, full or incremental, go on from its cursor: nothing is ever "unseen".
+    let streamed = service == stream::SERVICE;
+    let full = job_type == "full" && !streamed;
     let values = config::Values::open(cluster, &connector).map_err(|e| Stop::Failed(e.reason().to_string()))?;
     let index = connector.get("index_name").and_then(Value::as_str).filter(|i| !i.is_empty()).ok_or_else(|| Stop::Failed("the connector has no [index_name]".into()))?.to_string();
     let filtering = job.pointer(&["connector", "filtering"]).cloned().unwrap_or(Value::Null);
@@ -789,6 +800,7 @@ async fn sync(cluster: &Arc<Cluster>, job_id: &str, cid: &str, principal: Option
     let advanced = rules::advanced(&filtering).cloned();
     let result = match service.as_str() {
         "postgresql" => postgres::sync(&values, &mut sink, full, &cursor, &egress).await,
+        stream::SERVICE => stream::sync(cluster, cid, &values, &mut sink, &cursor).await,
         crawler::SERVICE => crawler::sync(cid, &values, &mut sink, full, &cursor, advanced.as_ref(), &egress).await,
         _ => s3::sync(&values, &mut sink, full, &cursor, advanced.as_ref(), &egress).await,
     };

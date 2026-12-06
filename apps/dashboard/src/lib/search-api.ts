@@ -451,6 +451,18 @@ export interface SearchKeyInfo {
   role_descriptors?: Record<string, unknown>;
 }
 
+/** `POST …/connectors/roll-stream`'s body (docs/search/README.md, the roll API's table). */
+export interface StreamLinkSpec {
+  stream: string;
+  topic: string;
+  index_name: string;
+  id?: string;
+  name?: string;
+  start?: "earliest" | "latest";
+  id_from?: "offset" | "key";
+  interval?: string;
+}
+
 /** One URL through the web crawler's path (`POST …/crawl-test`): what a crawl would do with it. */
 export interface CrawlTest {
   url: string;
@@ -581,6 +593,8 @@ export const searchApi = {
     call<BrowserKeyUsage>("GET", `${cl(id)}/browser-keys/${encodeURIComponent(key)}/usage?window=${window}`),
   /** One URL through the web crawler's path, writing nothing (with a connector's configuration, or none). */
   crawlTest: (id: string, url: string, connector?: string) => call<CrawlTest>("POST", `${cl(id)}/crawl-test`, { url, connector }),
+  /** A roll stream's topic into an index (docs/search/guides/roll-streams.md): the new connector. */
+  linkStream: (id: string, link: StreamLinkSpec) => call<{ id: string }>("POST", `${cl(id)}/connectors/roll-stream`, link),
   siteVerifications: (id: string) => call<{ verifications: SiteVerification[] }>("GET", `${cl(id)}/site-verifications`),
   /** Discover's saved searches (docs/search/README.md, the roll API's `saved-searches` rows): the cluster's, by name. */
   savedSearches: (id: string) => call<{ saved_searches: SavedSearchSummary[] }>("GET", `${cl(id)}/saved-searches`),

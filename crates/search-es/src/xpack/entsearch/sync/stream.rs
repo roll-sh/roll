@@ -1,0 +1,442 @@
+//! `roll_stream`: a roll stream's topic into the connector's index (docs/search/guides/roll-streams.md).
+//!
+//! roll runs it on the cluster's owner like its other connectors: the scheduler makes its jobs and
+//! each job reads the topic from the connector's cursor through the node's [`RollStreams`]
+//! (rolld's: roll streams' own records route, in process, as whoever linked the connector; roll-access
+//! asks again on every page whether they may still read the stream), then indexes each page with one
+//! `_bulk`.
+//!
+//! - **Linking.** Which stream and topic it reads, and as whom, is the link roll's control plane
+//!   recorded when someone with rights on both the cluster and the stream made it
+//!   (`POST /v1/search/clusters/{id}/connectors/roll-stream`, [`LINK_HEADER`]): never the
+//!   connector's configuration alone, so a cluster admin can't point someone else's link at
+//!   another stream. A connector made or re-aimed through the cluster's own endpoint doesn't run.
+//! - **Delivery.** A record's `_id` is `<partition>-<offset>`, or its key (`id_from: key`, where a
+//!   record without a value deletes the key's document), so a record delivered twice overwrites
+//!   itself: exactly once in the index, at least once from the stream. The cursor (`sync_cursor`,
+//!   the stream's own `p.o,…`) moves only after a page's bulk is acknowledged and its refusals are
+//!   dead-lettered; a restart or a takeover resumes from it.
+//! - **Poison.** A value that isn't one JSON object, or a document the index refuses (a mapping
+//!   conflict), goes to `<index>-dead-letter` with its partition, offset, key, the value's text (at
+//!   most [`DEAD_VALUE_MAX`] bytes) and why, and the pipe goes on. The job counts them
+//!   (`metadata.dead_lettered_count`) and names the last (`metadata.last_dead_letter`).
+//! - **Backpressure.** A bulk the cluster refuses with 429 (whole, or any item) keeps the cursor
+//!   where it was and is sent again after a backoff (1 s, doubling, at most 30 s); after
+//!   [`MAX_RETRIES`] the job ends in error with the cursor unmoved, and the next one retries.
+//! - **Bounds.** A page is at most [`PAGE_RECORDS`] records and [`PAGE_BYTES`] bytes (the stream
+//!   bounds what it answers by them); a job stops, completed, once it has caught up, read
+//!   [`JOB_RECORDS`] records or run [`JOB_SLICE`], and the next job goes on from its cursor.
+//! - **Cost.** Its schedule never wakes a sleeping cluster ([`super::next_due`]): the topic is read
+//!   while the cluster is loaded (by its clients, its other jobs, or always-on). A job that found
+//!   nothing new leaves no job record behind.
+
+use super::{Sink, Stop, capped, enc};
+use crate::json::{Map, Value};
+use crate::obj;
+use crate::xpack::internal;
+use async_trait::async_trait;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+pub const SERVICE: &str = "roll_stream";
+/// Set only by roll's control plane (stripped from every client's request): the link a new
+/// connector reads by, as `{"maker", "stream", "topic"}` JSON.
+pub const LINK_HEADER: &str = "x-roll-stream-link";
+/// Where the link is kept, in the connector's roll record ([`super::RECORDS`]).
+const LINK: &str = "stream_link";
+pub const PAGE_RECORDS: usize = 500;
+pub const PAGE_BYTES: usize = 4 << 20;
+/// What a job reads at most before it hands over to the next one.
+pub const JOB_RECORDS: u64 = 1_000_000;
+pub const JOB_SLICE: Duration = Duration::from_secs(10 * 60);
+pub const MAX_RETRIES: u32 = 8;
+/// The most of a poison value's text its dead letter keeps.
+pub const DEAD_VALUE_MAX: usize = 32 << 10;
+
+/// Where a link starts reading when it has no cursor yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Start {
+    Earliest,
+    Latest,
+}
+
+/// One read of a topic.
+#[derive(Clone, Debug)]
+pub struct Read {
+    /// The stream's own cursor (`p.o,…`) to go on from.
+    pub cursor: Option<String>,
+    pub start: Start,
+    pub limit: usize,
+    pub max_bytes: usize,
+}
+
+/// A record as read, its key and value as text (`None`: absent; a value that isn't UTF-8 comes as
+/// its base64, `binary`).
+#[derive(Clone, Debug)]
+pub struct Record {
+    pub partition: i32,
+    pub offset: i64,
+    pub timestamp: i64,
+    pub key: Option<String>,
+    pub value: Option<String>,
+    pub binary: bool,
+}
+
+/// A page of records and the cursor after it.
+#[derive(Clone, Debug, Default)]
+pub struct Batch {
+    pub records: Vec<Record>,
+    pub cursor: String,
+}
+
+/// Why a read failed: never with a credential in it.
+#[derive(Clone, Debug)]
+pub enum Failure {
+    /// The maker may no longer read the stream, or it or the topic is gone.
+    Refused(String),
+    /// Not now (the stream's owner unreachable, roll streams off on this node).
+    Unavailable(String),
+}
+
+impl Failure {
+    pub fn message(&self) -> &str {
+        match self {
+            Failure::Refused(m) | Failure::Unavailable(m) => m,
+        }
+    }
+}
+
+/// roll streams as the node reaches them (rolld's, in process). `maker` is a roll principal
+/// (`operator`, `usr_…`, `operator-token:<grant>`).
+#[async_trait]
+pub trait RollStreams: Send + Sync {
+    /// Stream `stream`'s id (given by id or name), checked to have topic `topic`.
+    async fn resolve(&self, stream: &str, topic: &str) -> Result<String, Failure>;
+    /// Whether `maker` may read stream `stream` (its id) now, as roll-access decides.
+    async fn reaches(&self, maker: &str, stream: &str) -> bool;
+    /// A page of `topic`, read as `maker`, who must still reach the stream ([`Self::reaches`],
+    /// asked on every call).
+    async fn read(&self, maker: &str, stream: &str, topic: &str, read: &Read) -> Result<Batch, Failure>;
+}
+
+/// The node's roll streams ([`crate::cluster::ClusterConfig::streams`]).
+#[derive(Clone)]
+pub struct Streams(pub Arc<dyn RollStreams>);
+
+impl std::fmt::Debug for Streams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Streams")
+    }
+}
+
+/// A connector's link: who made it and what it reads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Link {
+    pub maker: String,
+    pub stream: String,
+    pub topic: String,
+}
+
+impl Link {
+    pub fn to_json(&self) -> String {
+        obj! { "maker" => self.maker.clone(), "stream" => self.stream.clone(), "topic" => self.topic.clone() }.to_json()
+    }
+
+    fn parse(v: &Value) -> Option<Link> {
+        let s = |k: &str| v.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+        Some(Link { maker: s("maker")?, stream: s("stream")?, topic: s("topic")? })
+    }
+}
+
+/// [`LINK_HEADER`]'s link, kept in connector `id`'s record when a request carries one.
+pub fn remember_link(st: &mut crate::meta::ClusterState, id: &str, header: Option<&str>, now_ms: i64) -> crate::error::EsResult<()> {
+    let Some(link) = header.and_then(|h| crate::json::parse(h.as_bytes()).ok().flatten()).as_ref().and_then(Link::parse) else { return Ok(()) };
+    let mut rec = st.metadata.xpack.get(super::RECORDS, id).and_then(Value::as_object).cloned().unwrap_or_default();
+    rec.insert(LINK.into(), obj! { "maker" => link.maker, "stream" => link.stream, "topic" => link.topic });
+    crate::xpack::store::put(st, super::RECORDS, id, Value::Obj(rec), now_ms).map(|_| ())
+}
+
+/// Connector `id`'s link, if roll's control plane made one.
+pub fn link_of(st: &crate::meta::ClusterState, id: &str) -> Option<Link> {
+    st.metadata.xpack.get(super::RECORDS, id)?.get(LINK).and_then(Link::parse)
+}
+
+/// What a page's records become.
+struct Planned {
+    /// `_bulk` lines of the documents to index.
+    body: String,
+    /// Each indexed line's record, in body order.
+    sent: Vec<usize>,
+    /// Keys whose last record in the page has no value.
+    deletes: Vec<String>,
+    /// Records that go to the dead letter: (record, why).
+    dead: Vec<(usize, String)>,
+    bytes: u64,
+}
+
+/// One job: from the connector's cursor until it has caught up (or its slice is spent). The new
+/// cursor.
+pub async fn sync(cluster: &crate::cluster::Cluster, cid: &str, values: &super::config::Values, sink: &mut Sink<'_>, cursor: &Value) -> Result<Value, Stop> {
+    let link = link_of(&cluster.state(), cid).ok_or_else(|| {
+        Stop::Failed(format!("this roll_stream connector wasn't linked through roll's API (POST /v1/search/clusters/{{id}}/connectors/roll-stream), which checks the right to read the stream"))
+    })?;
+    // The configuration shows the link; one changed through the cluster's endpoint doesn't
+    // redirect it.
+    let (stream, topic) = (values.text("stream").unwrap_or_default(), values.text("topic").unwrap_or_default());
+    if stream != link.stream || topic != link.topic {
+        return Err(Stop::Failed("the connector's stream or topic changed since it was linked: link it again through roll's API".into()));
+    }
+    let Some(streams) = cluster.config.streams.clone() else { return Err(Stop::Failed("roll streams aren't reachable from this node".into())) };
+    let start = match values.text("start").as_deref() {
+        Some("latest") => Start::Latest,
+        _ => Start::Earliest,
+    };
+    let by_key = values.text("id_from").as_deref() == Some("key");
+    let dead_index = format!("{}-dead-letter", sink.index);
+    let mut position = cursor.get("cursor").and_then(Value::as_str).map(str::to_string);
+    let began = Instant::now();
+    let mut read = 0u64;
+    loop {
+        let ask = Read { cursor: position.clone(), start, limit: PAGE_RECORDS, max_bytes: PAGE_BYTES };
+        let batch = tokio::select! {
+            r = streams.0.read(&link.maker, &link.stream, &link.topic, &ask) => r.map_err(|e| Stop::Failed(format!("reading topic [{}] of stream [{}]: {}", link.topic, link.stream, e.message())))?,
+            s = sink.stopped() => return Err(s),
+        };
+        let bytes: u64 = batch.records.iter().map(|r| (r.value.as_ref().map_or(0, String::len) + r.key.as_ref().map_or(0, String::len)) as u64).sum();
+        sink.read(bytes);
+        if batch.records.is_empty() {
+            // Caught up; the cursor may still have moved past what retention dropped.
+            return Ok(obj! { "cursor" => if batch.cursor.is_empty() { position.map_or(Value::Null, Value::from) } else { batch.cursor.into() } });
+        }
+        read += batch.records.len() as u64;
+        let mut plan = plan(sink, &batch.records, by_key)?;
+        let refused = send(sink, &plan).await?;
+        plan.dead.extend(refused);
+        dead_letter(sink, &dead_index, &plan.dead, &batch.records, &link).await?;
+        position = Some(batch.cursor.clone());
+        commit(sink, cid, &batch.cursor).await?;
+        sink.throttle().await;
+        sink.check().await?;
+        if read >= JOB_RECORDS || began.elapsed() >= JOB_SLICE {
+            return Ok(obj! { "cursor" => batch.cursor });
+        }
+    }
+}
+
+/// A record's `_id`.
+fn id_of(r: &Record, by_key: bool) -> Option<String> {
+    if by_key { r.key.clone().filter(|k| !k.is_empty()) } else { Some(format!("{}-{}", r.partition, r.offset)) }
+}
+
+fn plan(sink: &mut Sink<'_>, records: &[Record], by_key: bool) -> Result<Planned, Stop> {
+    let mut p = Planned { body: String::new(), sent: Vec::new(), deletes: Vec::new(), dead: Vec::new(), bytes: 0 };
+    // By key, the last record of each key in the page decides it (keys stay in one partition, in
+    // order, so this is what applying them one by one would leave).
+    let mut last: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    if by_key {
+        for (i, r) in records.iter().enumerate() {
+            if let Some(k) = r.key.as_deref().filter(|k| !k.is_empty()) {
+                last.insert(k, i);
+            }
+        }
+    }
+    let owned: Vec<String> = sink.rules.fields().into_iter().map(str::to_string).collect();
+    let fields: Vec<&str> = owned.iter().map(String::as_str).collect();
+    for (i, r) in records.iter().enumerate() {
+        sink.count()?;
+        let Some(id) = id_of(r, by_key) else {
+            p.dead.push((i, "the record has no key, and the connector takes `_id` from keys (id_from: key)".into()));
+            continue;
+        };
+        if by_key && last.get(id.as_str()) != Some(&i) {
+            continue;
+        }
+        let Some(value) = r.value.as_deref() else {
+            if by_key {
+                p.deletes.push(id);
+            } else {
+                sink.skip();
+            }
+            continue;
+        };
+        if r.binary {
+            p.dead.push((i, "the value isn't text (it was read as base64), so not a JSON object".into()));
+            continue;
+        }
+        let source = match super::json_scan::one_object(value) {
+            Ok(s) => s,
+            Err(why) => {
+                p.dead.push((i, why.to_string()));
+                continue;
+            }
+        };
+        let picked = if fields.is_empty() { Map::new() } else { super::rules::pick(&source, &fields) };
+        if !sink.rules.includes(&picked) {
+            continue;
+        }
+        let action = obj! { "index" => obj! { "_id" => id } }.to_json();
+        p.body.push_str(&action);
+        p.body.push('\n');
+        p.body.push_str(&source);
+        p.body.push('\n');
+        p.bytes += source.len() as u64;
+        p.sent.push(i);
+    }
+    Ok(p)
+}
+
+/// Whether an answer is the cluster pushing back.
+fn pushed_back(e: &crate::error::EsError) -> bool {
+    e.status == 429
+}
+
+/// Indexes a page's documents and deletes its tombstoned keys, sending again while the cluster
+/// pushes back. The records the cluster refused (to go to the dead letter), with why.
+async fn send(sink: &mut Sink<'_>, plan: &Planned) -> Result<Vec<(usize, String)>, Stop> {
+    let mut refused: Vec<(usize, String)> = Vec::new();
+    if !plan.sent.is_empty() {
+        let uri = match &sink.pipeline {
+            Some(p) => format!("/{}/_bulk?pipeline={}", enc(&sink.index), enc(p)),
+            None => format!("/{}/_bulk", enc(&sink.index)),
+        };
+        let mut wait = Duration::from_secs(1);
+        let mut tries = 0;
+        let items = loop {
+            let mut held = sink.reserve();
+            held.add(plan.body.len() as u64, "stream page").map_err(|e| Stop::Failed(format!("indexing into [{}] failed: {}", sink.index, e.reason())))?;
+            let resp = internal::index_only(sink.index.clone(), internal::call_ndjson(sink.cluster, "POST", &uri, plan.body.clone())).await;
+            drop(held);
+            let items = match resp {
+                Err(e) if e.status == 429 => None,
+                Err(e) => return Err(Stop::Failed(format!("indexing into [{}] failed: {}", sink.index, e.reason()))),
+                Ok(r) => {
+                    let items = r.get("items").and_then(Value::as_array).cloned().unwrap_or_default();
+                    (!items.iter().any(|i| i.pointer(&["index", "status"]).and_then(Value::as_i64) == Some(429))).then_some(items)
+                }
+            };
+            if let Some(items) = items {
+                break items;
+            }
+            // Pushed back: the whole page again (by `_id`, what went in is only overwritten).
+            tries += 1;
+            if tries > MAX_RETRIES {
+                return Err(Stop::Failed(format!("[{}] kept refusing writes (429) after {MAX_RETRIES} tries: the cursor stays, and the next sync sends them again", sink.index)));
+            }
+            let n = sink.counters.metadata.get("backpressure_retries").and_then(Value::as_i64).unwrap_or(0) + 1;
+            sink.counters.metadata.insert("backpressure_retries".into(), n.into());
+            tokio::select! {
+                _ = tokio::time::sleep(wait) => {}
+                s = sink.stopped() => return Err(s),
+            }
+            wait = (wait * 2).min(Duration::from_secs(30));
+        };
+        for (n, rec) in plan.sent.iter().enumerate() {
+            let item = items.get(n);
+            match item.and_then(|i| i.pointer(&["index", "status"])).and_then(Value::as_i64) {
+                Some(s) if s < 300 => sink.counters.indexed += 1,
+                _ => {
+                    let why = item.and_then(|i| i.pointer(&["index", "error", "reason"])).and_then(Value::as_str).unwrap_or("the cluster didn't index it");
+                    refused.push((*rec, why.to_string()));
+                }
+            }
+        }
+        sink.counters.volume += plan.bytes;
+    }
+    if !plan.deletes.is_empty() {
+        // roll writes these lines itself (a key is a JSON string here), into the connector's index.
+        let mut body = String::new();
+        for id in &plan.deletes {
+            body.push_str(&obj! { "delete" => obj! { "_index" => sink.index.clone(), "_id" => id.clone() } }.to_json());
+            body.push('\n');
+        }
+        let resp = internal::call_ndjson(sink.cluster, "POST", &format!("/{}/_bulk", enc(&sink.index)), body).await.map_err(|e| Stop::Failed(format!("deleting from [{}] failed: {}", sink.index, e.reason())))?;
+        let n = resp.get("items").and_then(Value::as_array).map_or(0, |a| a.iter().filter(|i| i.pointer(&["delete", "status"]).and_then(Value::as_i64) == Some(200)).count());
+        sink.counters.deleted += n as u64;
+    }
+    Ok(refused)
+}
+
+/// Writes a page's poison to `index` (the connector's dead letter), each by its partition and
+/// offset so a page sent again overwrites its own. Fails the job when the dead letter itself
+/// refuses: the cursor stays, nothing is lost.
+async fn dead_letter(sink: &mut Sink<'_>, index: &str, dead: &[(usize, String)], records: &[Record], link: &Link) -> Result<(), Stop> {
+    if dead.is_empty() {
+        return Ok(());
+    }
+    let mut body = String::new();
+    for (i, why) in dead {
+        let r = &records[*i];
+        let value = r.value.as_deref().map(|v| cut(v, DEAD_VALUE_MAX));
+        let doc = obj! {
+            "@timestamp" => r.timestamp, "stream" => link.stream.clone(), "topic" => link.topic.clone(),
+            "partition" => r.partition, "offset" => r.offset, "key" => r.key.clone().map_or(Value::Null, Value::from),
+            "value" => value.map_or(Value::Null, Value::from), "value_truncated" => r.value.as_ref().is_some_and(|v| v.len() > DEAD_VALUE_MAX),
+            "value_encoding" => if r.binary { "base64" } else { "text" }, "error" => capped(why.clone()),
+        };
+        body.push_str(&obj! { "index" => obj! { "_id" => format!("{}-{}", r.partition, r.offset) } }.to_json());
+        body.push('\n');
+        body.push_str(&doc.to_json());
+        body.push('\n');
+    }
+    let resp = internal::index_only(index.to_string(), internal::call_ndjson(sink.cluster, "POST", &format!("/{}/_bulk", enc(index)), body))
+        .await
+        .map_err(|e| Stop::Failed(format!("writing to the dead letter [{index}] failed: {}", e.reason())))?;
+    if resp.get("errors").and_then(Value::as_bool) == Some(true) {
+        let why = resp.get("items").and_then(Value::as_array).and_then(|a| a.iter().find_map(|i| i.pointer(&["index", "error", "reason"]).and_then(Value::as_str))).unwrap_or("refused");
+        return Err(Stop::Failed(format!("writing to the dead letter [{index}] failed: {why}")));
+    }
+    sink.counters.failed += dead.len() as u64;
+    let n = sink.counters.metadata.get("dead_lettered_count").and_then(Value::as_i64).unwrap_or(0) + dead.len() as i64;
+    sink.counters.metadata.insert("dead_lettered_count".into(), n.into());
+    sink.counters.metadata.insert("dead_letter_index".into(), index.into());
+    if let Some((i, why)) = dead.last() {
+        let r = &records[*i];
+        sink.counters.metadata.insert("last_dead_letter".into(), capped(format!("partition {} offset {}: {why}", r.partition, r.offset)).into());
+    }
+    Ok(())
+}
+
+/// `s` cut to at most `max` bytes on a character boundary.
+fn cut(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut at = max;
+    while !s.is_char_boundary(at) {
+        at -= 1;
+    }
+    &s[..at]
+}
+
+/// Moves the connector's cursor past a page whose documents are in (and its poison dead-lettered),
+/// with the job's counts: what a restart or a takeover resumes from.
+async fn commit(sink: &mut Sink<'_>, cid: &str, cursor: &str) -> Result<(), Stop> {
+    let (cid, job, cursor) = (cid.to_string(), sink.job.clone(), cursor.to_string());
+    let mut snapshot = Map::new();
+    sink.counters.write(&mut snapshot);
+    sink.cluster
+        .update(move |st| {
+            let now = crate::time::now_millis();
+            // Only while this job is the one running: a canceled or suspended job's page is the
+            // next job's to send again.
+            if st.metadata.xpack.get(super::SYNC_JOBS, &job).and_then(|j| j.get("status")).and_then(Value::as_str) != Some("in_progress") {
+                return Ok(());
+            }
+            if let Some(Value::Obj(mut c)) = st.metadata.xpack.get(super::CONNECTORS, &cid).cloned() {
+                c.insert("sync_cursor".into(), obj! { "cursor" => cursor });
+                crate::xpack::store::put(st, super::CONNECTORS, &cid, Value::Obj(c), now)?;
+            }
+            if let Some(Value::Obj(mut j)) = st.metadata.xpack.get(super::SYNC_JOBS, &job).cloned() {
+                for (k, v) in snapshot {
+                    j.insert(k, v);
+                }
+                j.insert("last_seen".into(), super::now_nanos_string().into());
+                crate::xpack::store::put(st, super::SYNC_JOBS, &job, Value::Obj(j), now)?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| Stop::Failed(format!("the connector's cursor can't be saved: {}", e.reason())))?;
+    sink.beat = Instant::now();
+    Ok(())
+}

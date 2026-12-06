@@ -118,6 +118,7 @@ async fn create(ctx: &Ctx<'_>, id: String) -> EsResult<(bool, String)> {
     }
     let now = ctx.now_ms;
     let user = crate::xpack::internal::stored_user(crate::xpack::security::principal(ctx));
+    let link = ctx.request.header(sync::stream::LINK_HEADER).map(str::to_string);
     let created = ctx
         .cluster
         .update(move |st| {
@@ -125,6 +126,7 @@ async fn create(ctx: &Ctx<'_>, id: String) -> EsResult<(bool, String)> {
             let Value::Obj(mut c) = new_connector(&id, &body) else { return Err(not_found(&id)) };
             sync::config::fill_schema(&mut c);
             remember_user(st, &id, user, now)?;
+            sync::stream::remember_link(st, &id, link.as_deref(), now)?;
             // Put again (on a branch, or from before roll ran syncs): the cluster's own now.
             sync::adopt(st, &id, now)?;
             store::put(st, CONNECTORS, &id, Value::Obj(c), now)

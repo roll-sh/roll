@@ -888,3 +888,29 @@ pub fn fix_links(c: &search_control::Control, ws: &roll_workspace::Workspace, se
         }
     }
 }
+
+/// roll streams for roll search's `roll_stream` connectors (docs/search/guides/roll-streams.md):
+/// streams' own records route on every product's routes (no gate), called in process as roll's own
+/// work after roll-access says the connector's maker still reads the stream, on every page
+/// (`search_control::streams::Routed`).
+pub fn streams_for_search(broker: Arc<stream_broker::Broker>, routes: Arc<std::sync::OnceLock<axum::Router>>, access: Arc<roll_access::Access>) -> search_control::streams::Routed {
+    use search_es::xpack::entsearch::sync::stream::Failure;
+    let resolve: search_control::streams::ResolveFn = Arc::new(move |stream: &str, topic: &str| {
+        let b = &broker;
+        let find = || b.find_stream(stream).filter(|s| s.topic(topic).is_some()).map(|s| s.id.clone());
+        // On a fleet the topic may be newer than what this node has of the stream.
+        find().or_else(|| b.refresh_streams().ok().and_then(|_| find())).ok_or_else(|| match b.find_stream(stream) {
+            Some(_) => Failure::Refused(format!("topic {topic} doesn't exist in stream {stream}")),
+            None => Failure::Refused(format!("stream {stream} doesn't exist")),
+        })
+    });
+    let reaches: search_control::streams::ReachesFn = Arc::new(move |maker: &str, stream: &str| {
+        let read = roll_auth::scope::Action::Read;
+        match maker.strip_prefix(search_control::alerts::OPERATOR_TOKEN) {
+            _ if maker == search_control::remotes::OPERATOR => true,
+            Some(grant) => access.grant_reaches(grant, "streams", "stream", stream, read),
+            None => access.person_reaches(maker, "streams", "stream", stream, read),
+        }
+    });
+    search_control::streams::Routed { routes, resolve, reaches }
+}

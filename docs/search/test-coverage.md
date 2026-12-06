@@ -19,7 +19,7 @@ What runs them (README, [Tests](README.md#tests)):
 
 Paths are relative to `crates/`, except the dashboard rows, which are relative to
 `apps/dashboard/src/components/search/`. `file.rs::name` names a test function; `control.rs` and
-`cluster.rs` are `search-control/tests/` (`cloud_repositories.rs` is under `tests/control/`), and
+`cluster.rs` are `search-control/tests/` (`cloud_repositories.rs` and `roll_stream.rs` are under `tests/control/`), and
 `search.rs` in the CLI table is `roll-cli/tests/search.rs`.
 
 The layers under the control plane have their own tests, not mapped here: the engine crates' unit
@@ -137,6 +137,7 @@ token) and `pnpm test:mcp-sweep` (every route with a tool answers its tool's arg
 | `POST /v1/search/clusters/{id}/site-verifications` | `control.rs::crawler_site_tokens_follow_the_clusters_project`, `control.rs::crawler_sites_verified_for_higher_limits`, `control.rs::crawler_verifications_are_each_clusters` |
 | `DELETE /v1/search/clusters/{id}/site-verifications/{site}` | `control.rs::crawler_verifications_are_each_clusters` |
 | `POST /v1/search/clusters/{id}/site-verifications/{site}/check` | `control.rs::crawler_site_tokens_follow_the_clusters_project`, `control.rs::crawler_sites_verified_for_higher_limits`, `control.rs::crawler_verifications_are_each_clusters` |
+| `POST /v1/search/clusters/{id}/connectors/roll-stream` | `control.rs::roll_stream::a_roll_stream_topic_lands_in_an_index` (records of a real broker's topic become documents, end to end in process; a value that isn't JSON lands in `<index>-dead-letter`; after the cluster unloads the next sync reads only the new records, no duplicates; a token without read on the stream, or whose maker roll-access refuses, gets 403 and nothing is made; a connector made through the cluster's own endpoint never reads; a maker who loses read stops the next page), `rolld/tests/auth.rs::every_control_plane_route_needs_the_operator_token`; **gap**: rolld's own wiring (`rolld/src/search.rs::streams_for_search`) and a takeover on the fleet |
 | `POST /v1/search/clusters/{id}/crawl-test` | `control.rs::crawler_sites_verified_for_higher_limits`, dashboard `connectors.test.tsx` |
 | `POST /v1/search/clusters/{id}/chat/{profile}` | `control.rs::completion_tokens_are_metered` |
 | `GET /v1/search/clusters/{id}/inference/secrets` | `rolld/tests/node.rs::an_inference_endpoint_keyed_by_a_secret_follows_its_rotation` |
@@ -352,6 +353,7 @@ browser origins and usage, derived keys, snapshots' history window).
 | Discover: live tail, and its gap rows | `discover.test.tsx` › follows a view live from the URL: new documents arrive at the top, read with an overlap and no histogram; › marks a burst Live couldn't read in full with a gap row that opens the range as ordinary Discover |
 | Connectors: a Postgres connector (its password never shown), Sync now | `connectors.test.tsx` › opens a Postgres connector in the console, never shows its password, and follows Sync now to its end |
 | Connectors: a crawler from a tested URL | `connectors.test.tsx` › tests a URL from the empty state, then makes it a crawler under a free id and starts its first crawl |
+| Connectors: from a roll stream | **gap** (the form, `stream-link.tsx`, posts to `…/connectors/roll-stream`; no component test yet) |
 | Migrate from another cluster: inspect, copy under a new name, alias | `migrate.test.tsx` › inspects a remote, copies the picked index under a new name with progress, then points the old name at it |
 | Migrate from Algolia: mapped for review, then copied | `migrate.test.tsx` › maps an Algolia index for review before anything is made, then starts the copy |
 | Playground chat: sources, then the streamed answer with citations | `playground-chat.test.tsx` › shows the sources first, then streams the answer as text with its citations |
