@@ -1534,10 +1534,15 @@ impl roll_workspace::Owners for People {
 struct FakeKms {
     revoked: Mutex<bool>,
     pinned: Mutex<Option<String>>,
+    /// The probe of a key's policy (`prj_probe_…`) not answered: a throttle, a timeout.
+    probe_down: Mutex<bool>,
 }
 
 impl roll_secrets::kms::ProjectKms for FakeKms {
     fn encrypt(&self, key: &str, project: &str, plain: &[u8]) -> Result<Vec<u8>, String> {
+        if *self.probe_down.lock().unwrap() && project.starts_with("prj_probe_") {
+            return Err("ThrottlingException".into());
+        }
         if self.pinned.lock().unwrap().as_deref().is_some_and(|p| p != project) {
             return Err("AccessDeniedException".into());
         }
@@ -2697,6 +2702,18 @@ async fn protected_environments_take_change_requests_that_another_principal_appr
     let r = api.ok(Method::POST, &format!("/environments/production/requests/{id}/apply"), None).await;
     assert_eq!(r["state"], "applied");
     assert_eq!(api.values("production", "/").await["values"]["KEY"], "new");
+    // Applied, it carries no value any more: what it wrote is in KEY's history, where purge
+    // reaches it. A rejected request keeps its value (it can be reopened) until KEY is purged.
+    let (s, _) = api.call(Method::GET, &format!("/environments/production/requests/{id}/values"), None).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let ops: Vec<u8> = api.db.read(|c| c.query_row("SELECT ops FROM requests WHERE id = ?", [id], |r| r.get(0))).unwrap();
+    assert!(serde_json::from_slice::<Value>(&ops).unwrap()[0]["value"].is_null());
+    let turned_down = api.ok(Method::POST, "/environments/production/requests", Some(json!({ "ops": [{ "op": "set", "key": "KEY", "value": "fake-leaked" }] }))).await["id"].as_str().unwrap().to_string();
+    let (s, r) = api.as_member("lead", Method::POST, &format!("/environments/production/requests/{turned_down}/review"), Some(json!({ "verdict": "reject" }))).await;
+    assert_eq!((s, r["state"].as_str()), (StatusCode::OK, Some("rejected")), "{r}");
+    api.ok(Method::POST, "/environments/production/secrets/KEY/purge", None).await;
+    let (s, v) = api.call(Method::GET, &format!("/environments/production/requests/{turned_down}/values"), None).await;
+    assert!(s == StatusCode::CONFLICT && !v.to_string().contains("fake-leaked"), "{s} {v}");
 
     // An admin can bypass, saying why, and the bypass is in the audit log with the reason.
     let r = api.ok(Method::POST, "/environments/production/requests", Some(json!({ "ops": [{ "op": "set", "key": "KEY", "value": "newer" }] }))).await;
@@ -4034,6 +4051,37 @@ async fn the_audit_log_is_a_signed_chain_that_shows_an_edit_and_a_deletion_and_s
     api.db.write(|c| c.execute("UPDATE audit_heads SET seq = 8, hash = (SELECT hash FROM audit WHERE project_id = ? AND seq = 8) WHERE project_id = ?", [p.as_str(), p.as_str()])).unwrap();
     let v = api.ok(Method::GET, "/audit/verify", None).await;
     assert_eq!((v["ok"].as_bool(), v["broken"]["seq"].as_i64(), v["broken"]["reason"].as_str()), (Some(false), Some(8), Some("head")), "{v}");
+
+    // The whole log and its head deleted: it doesn't start again as a new one.
+    api.db.write(|c| {
+        c.execute("DELETE FROM audit WHERE project_id = ?", [p.as_str()])?;
+        c.execute("DELETE FROM audit_heads WHERE project_id = ?", [p.as_str()])
+    })
+    .unwrap();
+    let (s, _) = api.call(Method::PUT, "/environments/production/secrets/G", Some(json!({ "value": "v" }))).await;
+    assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR, "nothing is written over a deleted log");
+    let v = api.ok(Method::GET, "/audit/verify", None).await;
+    assert_eq!((v["ok"].as_bool(), v["broken"]["reason"].as_str()), (Some(false), Some("head")), "{v}");
+}
+
+/// A deployment key that opens none of the store's data keys (a typo, a rotation without the key
+/// before it) serves nothing: every route answers 503 saying why, and no digest or issuer key is
+/// made under it.
+#[tokio::test]
+async fn a_wrong_deployment_key_serves_nothing_and_makes_no_keys() {
+    let api = Api::new().await;
+    api.set("staging", "KEY", "fake-value").await;
+    let signing_keys = || api.db.read(|c| c.query_row("SELECT (SELECT COUNT(*) FROM audit_keys) + (SELECT COUNT(*) FROM oidc_keys)", (), |r| r.get::<_, i64>(0))).unwrap();
+    let before = signing_keys();
+    let opts = Options { keyring: Ok(Keyring::new(&"w".repeat(32), None).unwrap()), key_source: roll_secrets::KeySource::Env, links: Default::default(), syncs: Default::default(), open: true, trust_forwarded_for: false, web_url: None, deliver: None, grants: None, people: None, clouds: Some(roll_secrets::clouds::Clouds { issuer: ISSUER_URL.into(), tokens: api.clouds.clone() }), kms: None, sts: None, outside: None, directory: None, github: None, workloads: None, gateways: None };
+    let wrong = Arc::new(Secrets::new(api.db.clone(), api.ws.clone(), opts).unwrap());
+    for path in ["/v1/secrets/health".to_string(), format!("/v1/secrets/projects/{}/environments/staging/values", api.project)] {
+        let resp = roll_secrets::router(wrong.clone()).oneshot(Request::get(&path).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        assert!(String::from_utf8_lossy(&body).contains("opens none of the store's data keys"), "{path}");
+    }
+    assert_eq!(signing_keys(), before);
 }
 
 #[tokio::test]
@@ -6110,9 +6158,10 @@ async fn a_cloud_account_trusts_one_projects_token() {
     let (old, new) = ("k".repeat(32), "n".repeat(32));
     let rotated = reopen(&new, Some(&old));
     let p = api.project.clone();
-    // Any request reseals its project's key; health reseals the issuer's.
+    // Any request reseals its project's key; the sweeper reseals the rest, the issuer's among them.
     let s = tokio::task::spawn_blocking(move || {
         rotated.cloud_accounts(&p, &roll_secrets::Caller::operator()).unwrap();
+        rotated.sweep().unwrap();
         rotated.health().unwrap()
     })
     .await
@@ -7391,6 +7440,11 @@ async fn a_customer_managed_key_wraps_the_data_key_and_revoking_it_locks_roll_ou
     let api = Api::new().await;
     api.set("production", "STRIPE_KEY", "sk_live_123").await;
     let key = "arn:aws:kms:eu-west-1:123456789012:key/k1";
+    // KMS not answering the probe proves nothing about the key's policy: 503, and nothing bound.
+    *api.kms.probe_down.lock().unwrap() = true;
+    let (s, e) = api.call(Method::PUT, "/kms", Some(json!({ "key": key }))).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{e}");
+    *api.kms.probe_down.lock().unwrap() = false;
     // A key whose policy would wrap any project's data key (another customer's, say) is refused.
     let (s, e) = api.call(Method::PUT, "/kms", Some(json!({ "key": key }))).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{e}");
@@ -9890,6 +9944,7 @@ async fn a_policy_floor_holds_against_a_project_admin_and_new_projects_are_born_
 async fn a_restore_brings_back_nothing_below_the_policy() {
     let api = Api::new().await;
     api.set("staging", "PLATFORM_TOKEN", "fake-platform-token").await;
+    api.set("production", "PROD_TOKEN", "fake-prod-token").await;
     api.ok(Method::POST, "/syncs", Some(json!({ "environment": "staging", "kind": "fake", "target": { "name": "x", "token_key": "PLATFORM_TOKEN" } }))).await;
     api.ok(Method::PATCH, "", Some(json!({ "breakglass": ["*"] }))).await;
     let secret = [9u8; 32];
@@ -9897,7 +9952,7 @@ async fn a_restore_brings_back_nothing_below_the_policy() {
     let sealed: roll_secrets::crypto::Sealed = serde_json::from_value(b["sealed"].clone()).unwrap();
     let archive: Value = serde_json::from_slice(&roll_secrets::crypto::open_sealed(&secret, b["context"].as_str().unwrap(), &sealed).unwrap()).unwrap();
 
-    api.ok(Method::PUT, "/v1/secrets/policy", Some(json!({ "sync_kinds": [], "leaks_rotate": "managed", "no_breakglass": true }))).await;
+    api.ok(Method::PUT, "/v1/secrets/policy", Some(json!({ "sync_kinds": [], "leaks_rotate": "managed", "no_breakglass": true, "production_approvals": 1 }))).await;
     let (s, e) = api.call(Method::PATCH, "", Some(json!({ "breakglass": ["bob"] }))).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{e}");
     let (s, e) = api.call(Method::POST, "/syncs", Some(json!({ "environment": "staging", "kind": "fake", "target": { "name": "y", "token_key": "PLATFORM_TOKEN" } }))).await;
@@ -9909,6 +9964,10 @@ async fn a_restore_brings_back_nothing_below_the_policy() {
     assert!(r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("fake sync") && w.as_str().unwrap().contains("roll secrets' policy")), "{r}");
     let restored = api.ok(Method::GET, &to(""), None).await;
     assert_eq!((&restored["leaks"]["rotate"], &restored["breakglass"]), (&json!("managed"), &json!([])), "{restored}");
+    // Its production was born needing an approval: the restore's own load still went in, and the
+    // protection stays.
+    assert_eq!(api.ok(Method::GET, &to("/environments/production/values"), None).await["values"]["PROD_TOKEN"], "fake-prod-token");
+    assert_eq!(api.ok(Method::GET, &to("/environments/production"), None).await["approvals"], 1);
 }
 
 /// A project whose production isn't protected (made before new ones started with it protected) is

@@ -206,7 +206,18 @@ pub fn router(s: Arc<Secrets>) -> Router {
         .route("/v1/secrets/value-requests/{token}", get(peek_value_request))
         .route("/v1/secrets/value-requests/{token}/answer", post(answer_value_request))
         .merge(crate::acme::routes())
+        // A deployment key that opens none of the store's data keys serves nothing (lib.rs).
+        .route_layer(axum::middleware::from_fn_with_state(s.clone(), refuse_wrong_key))
         .with_state(s)
+}
+
+/// 503 with why, on every route, while this node's deployment key opens none of the store's data
+/// keys: nothing is read, written, sealed or signed under it.
+async fn refuse_wrong_key(State(s): S, req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    match s.key_refused() {
+        Some(why) => (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": why, "code": "wrong_key" }))).into_response(),
+        None => next.run(req).await,
+    }
 }
 
 /// The status and code an error answers with (the workspace answers secrets' refusals with them).

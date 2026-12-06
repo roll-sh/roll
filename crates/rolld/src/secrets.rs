@@ -689,6 +689,13 @@ pub fn open(args: &crate::Args, home: &Path, workspace: Arc<roll_workspace::Work
     if let Ok(n) = std::env::var("ROLL_SECRETS_READS_PER_MINUTE") {
         secrets.set_reads_per_minute(n.trim().parse().map_err(|_| anyhow::anyhow!("ROLL_SECRETS_READS_PER_MINUTE is a number of reads a minute (0: no limit), not {n:?}"))?);
     }
+    // Reads of values (reveals, exports, resolves, backups) answer only once their audit row is
+    // committed, else 503 (docs/secrets.md, "Audit log"): off unless set.
+    secrets.set_audit_required(match std::env::var("ROLL_SECRETS_AUDIT_REQUIRED").unwrap_or_default().trim() {
+        "" | "0" | "false" | "off" => false,
+        "1" | "true" | "on" => true,
+        v => anyhow::bail!("ROLL_SECRETS_AUDIT_REQUIRED is on or off, not {v:?}"),
+    });
     // Where clients reach rolld: a CA's certificates name its CRL there.
     secrets.set_public_api(args.code_public_url.clone().unwrap_or_else(|| format!("http://{}:{}", args.public_host, args.api.port())));
     // How often roll's issuer key rotates (90 days unless set).
