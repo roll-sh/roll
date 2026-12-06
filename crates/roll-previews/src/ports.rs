@@ -558,6 +558,10 @@ pub struct ShotOptions {
     /// variables resolved.
     #[serde(default)]
     pub login: Option<Login>,
+    /// Only `pages`: the first page's checks and phone width aren't taken (a flows' run on a
+    /// copy of the data, beside the run that takes them).
+    #[serde(default)]
+    pub pages_only: bool,
 }
 
 /// A screenshot run's sign-in (`github.login`) with its `$NAME`s in place: it may hold a

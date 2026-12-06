@@ -3434,3 +3434,99 @@ async fn a_forks_preview_runs_no_flow_before_approval() {
     assert_eq!(e.engine.flows_for_run(&fork()).unwrap().len(), 1);
     assert!(e.apps.flows.lock().iter().filter(|(p, _)| *p == fork().id).all(|(_, f)| f.len() == 1), "its screenshot runs replay it only once approved");
 }
+
+/// The change's preview with a flow made from Ada's session, its services on roll's runtime (a
+/// run on a copy starts with what the engine gives it), and its Postgres branch holding `seed`.
+/// Each screenshot run's page writes `order` where it runs, as a flow's "Place order" does.
+async fn flow_on_runtime(e: &Env, change_id: &str) -> (String, String, Arc<parking_lot::Mutex<Vec<Vec<String>>>>) {
+    *e.apps.shot.lock() = Some(grey(0));
+    e.code.open(change(change_id, 1));
+    passes_until(e, "the change's preview", || e.engine.store.row_by_change(change_id).unwrap().is_some_and(|r| r.state == State::Ready && e.engine.store.screenshot_head(&r.id).unwrap().is_some())).await;
+    let id = e.engine.store.row_by_change(change_id).unwrap().unwrap().id;
+    e.apps.runtime.store(true, Ordering::SeqCst);
+    let source: Arc<dyn roll_previews::ports::EnvSource> = e.engine.clone();
+    *e.apps.env_source.lock() = Some(Arc::downgrade(&source));
+    let live = e.engine.store.resources(&id).unwrap().into_iter().find(|r| r.kind == Kind::Postgres).and_then(|r| r.r#ref).unwrap();
+    e.pg.rows.lock().insert(live.clone(), vec!["seed".into()]);
+    // What each flows' run found where it wrote, before writing.
+    let found = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let (pg, at, seen, ours) = (e.pg.clone(), live.clone(), found.clone(), id.clone());
+    *e.apps.on_shot.lock() = Some(Box::new(move |preview, service, vars| {
+        if preview != ours || !service.contains('@') {
+            return;
+        }
+        let db = vars.iter().find(|(k, _)| k == "DATABASE_URL").map(|(_, v)| v.trim_start_matches("fake://").to_string()).unwrap_or_else(|| at.clone());
+        let mut rows = pg.rows.lock();
+        seen.lock().push(rows.get(&db).cloned().unwrap_or_default());
+        rows.entry(db).or_default().push("order".into());
+    }));
+    let session = keep_checkout_session(e, &id);
+    e.engine.make_flow(&e.project, &id, "checkout", roll_previews::engine::flows::FlowSource::Session(session), "ada").await.unwrap();
+    (id, live, found)
+}
+
+/// Whether `id`'s screenshot run (its flows with it) is done at `head`.
+fn shot_at(e: &Env, id: &str, head: &str) -> bool {
+    e.engine.store.row(id).is_ok_and(|r| r.head == head && e.engine.store.screenshot_head(id).unwrap().as_deref() == Some(r.build()))
+}
+
+/// A flow that writes (a "Place order") writes into a copy of the preview's data, deleted after
+/// its run: the preview's own branch never holds the order, and each run starts from the same
+/// data as the last, on main's preview and the change's alike.
+#[tokio::test]
+async fn a_flows_writes_never_reach_the_data_the_next_run_starts_from() {
+    let e = env(json!({ "enabled": true, "github": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
+    let (id, live, found) = flow_on_runtime(&e, "chg_wr").await;
+    for head in ["cs_wr2", "cs_wr3"] {
+        e.code.edit("chg_wr", |c| c.head = head.into());
+        passes_until(&e, "the flow replayed at the new head", || shot_at(&e, &id, head)).await;
+    }
+    assert_eq!(*found.lock(), vec![vec!["seed".to_string()], vec!["seed".to_string()]], "each run starts from the data, never from what the run before wrote");
+    assert_eq!(e.pg.rows.lock().get(&live).cloned(), Some(vec!["seed".to_string()]), "the order never reached what the preview serves");
+    let run = e.engine.store.flows(&e.project).unwrap()[0].last_run.clone().unwrap();
+    assert!(run.on_copy && run.own_data.is_none(), "{run:?}");
+    let run = format!("{}@flows", e.engine.store.services(&id).unwrap()[0].name);
+    assert!(e.apps.removed.lock().contains(&(id.clone(), run)), "its run stopped");
+    assert!(!e.pg.branches.lock().iter().any(|b| b.ends_with("-f")), "its copies are gone: {:?}", e.pg.branches.lock());
+}
+
+/// What a person writes in the preview while its flows run is still there after: the flows'
+/// run never puts anything back into, or deletes, what the preview serves.
+#[tokio::test]
+async fn data_a_person_wrote_isnt_lost_to_a_flows_run() {
+    let e = env(json!({ "enabled": true, "github": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
+    let (id, live, _) = flow_on_runtime(&e, "chg_hand").await;
+    // Ada adds a row by hand while the flows run (the fake's page runs first, then hers).
+    let (pg, at, ours) = (e.pg.clone(), live.clone(), id.clone());
+    let page = e.apps.on_shot.lock().take().unwrap();
+    *e.apps.on_shot.lock() = Some(Box::new(move |p, service, vars| {
+        page(p, service, vars);
+        if p == ours && service.contains('@') {
+            pg.rows.lock().entry(at.clone()).or_default().push("ada's".into());
+        }
+    }));
+    e.code.edit("chg_hand", |c| c.head = "cs_hand2".into());
+    passes_until(&e, "the flow replayed", || shot_at(&e, &id, "cs_hand2")).await;
+    assert!(e.pg.branches.lock().contains(&live), "the preview's branch is still there");
+    let rows = e.pg.rows.lock().get(&live).cloned().unwrap_or_default();
+    assert!(rows.contains(&"seed".to_string()) && rows.contains(&"ada's".to_string()), "{rows:?}");
+}
+
+/// Where a branch can't be copied (search here), the flows run on the preview's own service and
+/// data, never on some copies and some real branches, and every place says so: the activity and
+/// each flow's last run. Nothing is left copied.
+#[tokio::test]
+async fn a_branch_that_cant_be_copied_runs_flows_on_the_previews_own_data_and_says_so() {
+    let e = env_with_search(json!({ "enabled": true, "github": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
+    let (id, _, found) = flow_on_runtime(&e, "chg_nc").await;
+    e.code.edit("chg_nc", |c| c.head = "cs_nc2".into());
+    passes_until(&e, "the flow replayed", || shot_at(&e, &id, "cs_nc2")).await;
+    let run = e.engine.store.flows(&e.project).unwrap()[0].last_run.clone().unwrap();
+    assert_eq!((run.on_copy, run.own_data.as_deref()), (false, Some("search:srch_logs can't be copied")));
+    assert!(found.lock().is_empty(), "no run on copies");
+    let flows_ran_on: Vec<String> = e.apps.shots_of.lock().iter().filter(|(p, _)| *p == id).map(|(_, s)| s.clone()).collect();
+    assert!(!flows_ran_on.is_empty() && flows_ran_on.iter().all(|s| !s.contains('@')), "the preview's own service: {flows_ran_on:?}");
+    let said: Vec<String> = e.engine.store.activity(&id).unwrap().into_iter().map(|a| a.message).collect();
+    assert!(said.iter().any(|m| m == "its flows ran on the preview's own data, and what they wrote stays: search:srch_logs can't be copied"), "{said:?}");
+    assert!(!e.pg.branches.lock().iter().any(|b| b.ends_with("-f")), "the Postgres copy made first is gone: {:?}", e.pg.branches.lock());
+}
