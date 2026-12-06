@@ -22,9 +22,13 @@
 
 mod assist;
 pub mod history;
+pub mod logs;
+pub mod runs;
 mod store;
 
 pub use history::Stats;
+pub use logs::{LogProgress, Masker, RunLog, mask};
+pub use runs::{Live, RunFilter, RunRow, RunStage, RunsConfig};
 pub use store::{Counters, SCHEMA};
 
 use crate::db::now;
@@ -87,6 +91,20 @@ pub struct Job<'a> {
     /// Run every check, taking no substitute (no skip, reuse, tested tree or deferral): the
     /// merge queue asking whether a check runs on the default branch at all, now.
     pub probe: bool,
+    /// The changes the head is for: the change's own number, a batch's (in landing order).
+    pub changes: &'a [u64],
+    /// A person asked for this check to run again ([`Code::ci_rerun`]): it runs, under the record
+    /// already made for it.
+    pub rerun: Option<Rerun<'a>>,
+}
+
+/// A run a person asked for ([`Job::rerun`]).
+#[derive(Clone, Copy, Debug)]
+pub struct Rerun<'a> {
+    pub check: &'a str,
+    pub by: &'a str,
+    /// Its record, made when it was asked for.
+    pub number: i64,
 }
 
 /// One check, decided.
@@ -95,6 +113,8 @@ struct Decided {
     /// Its inputs (trusted heads only).
     key: Option<String>,
     rank: f64,
+    /// Its run record.
+    run: Option<i64>,
 }
 
 /// What a head's decisions read once.
@@ -116,6 +136,8 @@ struct Shared<'a> {
     job: &'a Job<'a>,
     runner: &'a dyn Runner,
     tree: &'a crate::Tree<'a>,
+    /// The head's git tree id, for its records.
+    tree_id: Option<&'a str>,
     live: &'a (dyn Fn() -> bool + Sync),
     report: &'a (dyn Fn(&Check) + Sync),
     /// The prefixes a change touches, for its checks' history.
@@ -346,8 +368,48 @@ impl Trouble {
     }
 }
 
+/// A run's record and log while the run goes: dropped before the run ended (the merge queue's
+/// timeout, a stopped queue drop the whole head's future), the record says it was stopped and the
+/// log keeps what came.
+struct Unfinished {
+    code: std::sync::Arc<Code>,
+    repo: String,
+    check: String,
+    number: i64,
+    log: RunLog,
+    owner: String,
+    name: String,
+    armed: bool,
+}
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let (code, repo, check, number, log, owner, name) = (self.code.clone(), self.repo.clone(), self.check.clone(), self.number, self.log.clone(), self.owner.clone(), self.name.clone());
+        let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
+        rt.spawn(async move {
+            let progress = log.finish().await;
+            let fin = runs::Finished {
+                status: Some(CheckStatus::Cancelled),
+                outcome: "cancelled".into(),
+                summary: Some("stopped before it ended: roll stopped waiting for it (the merge queue's timeout, or its queue stopped)".into()),
+                log: progress,
+                charge: runs::Charge::free("roll stopped it before it ended"),
+                stopped_by: Some("roll".into()),
+                ..Default::default()
+            };
+            if let Err(e) = code.db.finish_ci_run(&repo, number, &check, &fin, &runs::UsageAdd { owner_id: &owner, repo_name: &name }) {
+                warn!(repo = %repo, run = number, error = %e, "finishing a stopped CI run's record");
+            }
+            code.ci_live.remove(&repo, number);
+        });
+    }
+}
+
 fn decision(kind: DecisionKind, reason: String) -> Decision {
-    Decision { kind, reason, from: None, stage: None, retried: false, errored: false, unrunnable: false }
+    Decision { kind, reason, from: None, stage: None, retried: false, errored: false, unrunnable: false, run: None, from_run: None }
 }
 
 impl Code {
@@ -411,13 +473,14 @@ impl Code {
         let mut stats = BTreeMap::new();
         let mut prefixes = Vec::new();
         let mut specs = BTreeMap::new();
+        let mut tree_id = None;
         if let Some(table) = &table {
             let checks = table.get("checks").and_then(|c| c.as_table()).cloned().unwrap_or_default();
             let tables = checks.iter().map(|(n, t)| (n.clone(), canonical(&serde_json::to_value(t).unwrap_or(Value::Null)))).collect();
             let ctx = self.ci_context(job, tables);
             for name in checks.keys().filter(|n| job.only.is_none_or(|o| o.contains(*n))) {
                 let d = if job.probe {
-                    Decided { check: queued(name, decision(DecisionKind::Run, format!("runs: does it run on {} at all?", job.repo.default_branch))), key: None, rank: 0.0 }
+                    Decided { check: queued(name, decision(DecisionKind::Run, format!("runs: does it run on {} at all?", job.repo.default_branch))), key: None, rank: 0.0, run: None }
                 } else {
                     self.decide(job, &ctx, name)
                 };
@@ -428,12 +491,15 @@ impl Code {
             }
             stats = ctx.stats;
             specs = ctx.specs;
+            tree_id = ctx.tree;
         }
         let mut counters = Counters::default();
         if !decided.is_empty() && decided.values().all(|d| d.check.status != CheckStatus::Queued) {
             // Every check is settled: the runner isn't asked at all.
+            let mut settled: Vec<Decided> = decided.into_values().collect();
+            self.ci_record(job, tree_id.as_deref(), &mut settled);
             let mut out = Vec::new();
-            for d in decided.into_values() {
+            for d in settled {
                 report(&d.check);
                 self.ci_settled(job, &d, &stats, &mut counters);
                 out.push(d.check);
@@ -447,6 +513,7 @@ impl Code {
         let plan = runner.plan(job.repo, &tree).await?;
         let mut out = Vec::new();
         let mut runs = Vec::new();
+        let mut settled = Vec::new();
         for k in plan {
             if k.status != CheckStatus::Queued {
                 report(&k);
@@ -458,16 +525,20 @@ impl Code {
             }
             match decided.remove(&k.name) {
                 Some(d) if d.check.status == CheckStatus::Queued => runs.push(d),
-                Some(d) => {
-                    report(&d.check);
-                    self.ci_settled(job, &d, &stats, &mut counters);
-                    out.push(d.check);
-                }
-                None => runs.push(Decided { check: queued(&k.name, decision(DecisionKind::Run, "runs: the runner planned it".into())), key: None, rank: 0.0 }),
+                Some(d) => settled.push(d),
+                None => runs.push(Decided { check: queued(&k.name, decision(DecisionKind::Run, "runs: the runner planned it".into())), key: None, rank: 0.0, run: None }),
             }
         }
         // Likely and quick failures first: the runner's slots are taken in this order.
         runs.sort_by(|a, b| b.rank.total_cmp(&a.rank).then_with(|| a.check.name.cmp(&b.check.name)));
+        // Every decision is a record before anything is reported or run.
+        self.ci_record(job, tree_id.as_deref(), &mut settled);
+        self.ci_record(job, tree_id.as_deref(), &mut runs);
+        for d in settled {
+            report(&d.check);
+            self.ci_settled(job, &d, &stats, &mut counters);
+            out.push(d.check);
+        }
         for d in &runs {
             report(&d.check);
         }
@@ -476,7 +547,7 @@ impl Code {
         let names: BTreeSet<String> = runs.iter().map(|d| d.check.name.clone()).collect();
         // Finished runs: name → passed.
         let (tx, rx) = tokio::sync::watch::channel(BTreeMap::<String, bool>::new());
-        let shared = Shared { job, runner, tree: &tree, live, report, prefixes: &prefixes, specs: &specs, counters: parking_lot::Mutex::new(counters) };
+        let shared = Shared { job, runner, tree: &tree, tree_id: tree_id.as_deref(), live, report, prefixes: &prefixes, specs: &specs, counters: parking_lot::Mutex::new(counters) };
         let futs = runs.into_iter().map(|d| {
             let (tx, mut rx, names, stats, shared) = (&tx, rx.clone(), &names, &stats, &shared);
             async move {
@@ -488,7 +559,12 @@ impl Code {
                 let blocked = if job.stage == Stage::Change { needs.iter().find(|n| done.get(*n) == Some(&false)) } else { None };
                 let result = match blocked {
                     Some(n) => {
-                        let k = finished(&name, CheckStatus::Skipped, decision(DecisionKind::Blocked, format!("not run: it needs {n}, which didn't pass")));
+                        let mut dec = decision(DecisionKind::Blocked, format!("not run: it needs {n}, which didn't pass"));
+                        dec.run = d.run.map(|r| r as u64);
+                        let k = finished(&name, CheckStatus::Skipped, dec);
+                        if let Some(number) = d.run {
+                            self.ci_end_unrun(job, number, &k);
+                        }
                         report(&k);
                         shared.counters.lock().skipped += 1;
                         k
@@ -510,65 +586,21 @@ impl Code {
     /// Run one check (and once more when it failed and its history says it's flaky), then keep
     /// what it says: history, a pass to reuse, the default branch's last pass.
     async fn ci_run(&self, shared: &Shared<'_>, d: Decided, stats: Option<&Stats>) -> Check {
-        let Shared { job, runner, tree, live, report, prefixes, specs, ref counters } = *shared;
+        let Shared { job, live, report, prefixes, specs, ref counters, .. } = *shared;
         let k = d.check;
-        let run_once = |k: Check| async move {
-            report(&Check { status: CheckStatus::Running, started_at: Some(now()), ..k.clone() });
-            let t0 = Instant::now();
-            // History keeps the check's own run time when the runner measured it (not the wait
-            // for room or the sync, which say nothing of the check).
-            // roll's own inability to run it (the runner, an image pull, its secrets) is marked
-            // `errored` and said so: it isn't the check's result.
-            let (done, ms, cause) = match runner.run(job.repo, job.change, tree, &k).await {
-                Ok(ran) => {
-                    let ms = ran.timings.as_ref().map_or(t0.elapsed(), |t| t.run).as_millis() as u64;
-                    let cause = couldnt_run(&ran);
-                    (ran.check, ms, cause)
-                }
-                Err(e) => (Check { status: CheckStatus::Failure, summary: Some(format!("{e:#}")), finished_at: Some(now()), ..k.clone() }, t0.elapsed().as_millis() as u64, Some(CouldntRun { cause: crate::Cause::Roll, about: None })),
-            };
-            let reported = cause.map(|c| c.cause);
-            let cause = match cause {
-                Some(c) if c.cause == crate::Cause::Spec => Some(self.ci_blame(job, &k.name, c).await),
-                c => c.map(|c| c.cause),
-            };
-            let mut decision = k.decision.clone();
-            let mut done = done;
-            match cause {
-                None => {}
-                // roll's side: retried, shown, never blamed (`errored`).
-                Some(crate::Cause::Roll) => {
-                    done.status = CheckStatus::Failure;
-                    let whose = if reported == Some(crate::Cause::Spec) {
-                        "roll couldn't run this check, which this tree asks for as the default branch does, so it isn't the tree's failure"
-                    } else {
-                        "roll couldn't run this check (its runner failed, not the check)"
-                    };
-                    done.summary = Some(format!("{whose}: {}", done.summary.as_deref().unwrap_or("")));
-                    if let Some(d) = decision.as_mut() {
-                        d.errored = true;
-                    }
-                }
-                // The tree's own roll.toml asks for what can't run: its failure, never retried.
-                Some(crate::Cause::Spec) => {
-                    done.status = CheckStatus::Failure;
-                    done.summary = Some(format!("this check can't run: {}", done.summary.as_deref().unwrap_or("")));
-                    if let Some(d) = decision.as_mut() {
-                        d.unrunnable = true;
-                    }
-                }
-            }
-            (Check { decision, ..done }, ms)
-        };
         // Revised or landed while it waited: this head doesn't matter any more.
         if !live() {
-            return Check { status: CheckStatus::Cancelled, ..k };
+            let k = Check { status: CheckStatus::Cancelled, summary: Some("not run: the change moved on before it started".into()), ..k };
+            if let Some(number) = d.run {
+                self.ci_end_unrun(job, number, &k);
+            }
+            return k;
         }
-        let (mut done, ms) = run_once(k.clone()).await;
+        let (mut done, ms) = self.ci_attempt(shared, k.clone(), d.run).await;
         counters.lock().ran += 1;
-        if done.errored() || done.decision.as_ref().is_some_and(|d| d.unrunnable) {
-            // Nothing to learn, retry or keep: roll's runner failed, or the check couldn't run
-            // for what its roll.toml asks; neither is the check's own result.
+        if done.status == CheckStatus::Cancelled || done.errored() || done.decision.as_ref().is_some_and(|d| d.unrunnable) {
+            // Nothing to learn, retry or keep: someone stopped it, roll's runner failed, or the
+            // check couldn't run for what its roll.toml asks; none is the check's own result.
             report(&done);
             return done;
         }
@@ -590,11 +622,26 @@ impl Code {
                     _ => line,
                 });
             } else {
-                let (again, ms) = run_once(k.clone()).await;
+                // The retry is a run of its own, with its own record.
+                let first = d.run;
+                let mut retry = k.clone();
+                let number = first.and_then(|f| {
+                    let mut one = vec![Decided { check: retry.clone(), key: None, rank: 0.0, run: None }];
+                    self.ci_record_as(job, shared.tree_id, &mut one, Some(f), Some(format!("retried: it failed and its history says it's flaky ({why})")));
+                    one.pop().and_then(|d| d.run)
+                });
+                if let Some(dec) = retry.decision.as_mut() {
+                    dec.run = number.map(|n| n as u64);
+                }
+                let (again, ms) = self.ci_attempt(shared, retry, number).await;
                 {
                     let mut n = counters.lock();
                     n.ran += 1;
                     n.retried += 1;
+                }
+                if again.status == CheckStatus::Cancelled {
+                    report(&again);
+                    return again;
                 }
                 // The retry's own pass isn't evidence of flakiness (no inputs given), or a check
                 // would turn flaky on its own retries; a retry that hid a failure is counted.
@@ -616,7 +663,11 @@ impl Code {
                     let n = t.chars().count();
                     t.chars().skip(n.saturating_sub(1700)).collect()
                 };
-                let summary = format!("{line}\n\nThe retry:\n{}\n\nThe first run:\n{}", tail(again.summary.as_deref()), tail(done.summary.as_deref()));
+                let runs_said = match (number, first) {
+                    (Some(n), Some(f)) => format!(" (runs {f} and {n})"),
+                    _ => String::new(),
+                };
+                let summary = format!("{line}{runs_said}\n\nThe retry:\n{}\n\nThe first run:\n{}", tail(again.summary.as_deref()), tail(done.summary.as_deref()));
                 done = Check { summary: Some(summary), decision: Some(dec), ..again };
             }
         }
@@ -637,12 +688,279 @@ impl Code {
             let retried = done.decision.as_ref().is_some_and(|d| d.retried);
             if !retried {
                 if rule.reuse {
-                    self.ci_keep_pass(job, &done.name, key);
+                    self.ci_keep_pass(job, &done.name, key, d.run);
                 }
                 self.ci_main_pass(job, &done.name, key);
             }
         }
         done
+    }
+
+    /// One run of a check, under its record (`number`; none when it couldn't be made): its log
+    /// written as it comes, stoppable by a person while it goes (a change's), and its end, how it
+    /// ran and what it cost written when it ends. Returns the check as it ended and the check's
+    /// own run time (for its history).
+    async fn ci_attempt(&self, shared: &Shared<'_>, k: Check, number: Option<i64>) -> (Check, u64) {
+        let Shared { job, runner, tree, report, .. } = *shared;
+        let repo = &job.repo.id;
+        report(&Check { status: CheckStatus::Running, started_at: Some(now()), ..k.clone() });
+        let t0 = Instant::now();
+        let (log, mut stop, guard) = match (number, self.me.upgrade()) {
+            (Some(n), Some(code)) => {
+                if let Err(e) = self.db.start_ci_run(repo, n, &self.node_name()) {
+                    warn!(repo = %repo, run = n, error = %e, "starting a CI run's record");
+                }
+                let log = RunLog::start(&code, repo, n);
+                let stop = self.ci_live.add(repo, n, log.clone(), job.stage == Stage::Change && !job.probe);
+                let guard = Unfinished { code, repo: repo.clone(), check: k.name.clone(), number: n, log: log.clone(), owner: job.repo.owner_id.clone(), name: job.repo.full_name(), armed: true };
+                (log, Some(stop), Some(guard))
+            }
+            _ => (RunLog::discard(), None, None),
+        };
+        // History keeps the check's own run time when the runner measured it (not the wait
+        // for room or the sync, which say nothing of the check).
+        let stopped = async {
+            match stop.as_mut() {
+                Some(rx) => rx.wait_for(|by| by.is_some()).await.ok().and_then(|by| by.clone()),
+                None => std::future::pending().await,
+            }
+        };
+        let got = tokio::select! {
+            r = runner.run(job.repo, job.change, tree, &k, &log) => Ok(r),
+            by = stopped => Err(by.unwrap_or_default()),
+        };
+        let progress = log.finish().await;
+        let (done, ms, fin) = match got {
+            // A person stopped it: the runner's future is dropped, which removes its container and
+            // gives its room back.
+            Err(by) => {
+                let line = format!("cancelled by {by}");
+                let done = Check { status: CheckStatus::Cancelled, summary: Some(line.clone()), finished_at: Some(now()), ..k.clone() };
+                let fin = runs::Finished {
+                    status: Some(CheckStatus::Cancelled),
+                    outcome: "cancelled".into(),
+                    summary: Some(line),
+                    log: progress,
+                    charge: runs::Charge::free("it was cancelled before it ended"),
+                    stopped_by: Some(by),
+                    ..Default::default()
+                };
+                (done, t0.elapsed().as_millis() as u64, fin)
+            }
+            Ok(Ok(ran)) => {
+                let ms = ran.timings.as_ref().map_or(t0.elapsed(), |t| t.run).as_millis() as u64;
+                let reported = couldnt_run(&ran);
+                // roll's own inability to run it (the runner, an image pull, its secrets) is
+                // marked `errored` and said so: it isn't the check's result.
+                let cause = match reported {
+                    Some(c) if c.cause == crate::Cause::Spec => Some(self.ci_blame(job, &k.name, c).await),
+                    c => c.map(|c| c.cause),
+                };
+                let done = self.ci_judged(&k, ran.check.clone(), reported.map(|c| c.cause), cause);
+                let fin = self.ci_finished(job, &ran, &done, reported, cause, progress);
+                (done, ms, fin)
+            }
+            Ok(Err(e)) => {
+                let summary = format!("{e:#}");
+                let raw = Check { status: CheckStatus::Failure, summary: Some(summary), finished_at: Some(now()), ..k.clone() };
+                let done = self.ci_judged(&k, raw, Some(crate::Cause::Roll), Some(crate::Cause::Roll));
+                let fin = runs::Finished {
+                    status: Some(CheckStatus::Failure),
+                    outcome: "couldnt_run".into(),
+                    whose: Some("roll"),
+                    summary: done.summary.clone(),
+                    log: progress,
+                    charge: runs::Charge::free("roll couldn't run it: roll's failure isn't charged"),
+                    ..Default::default()
+                };
+                (done, t0.elapsed().as_millis() as u64, fin)
+            }
+        };
+        if let Some(mut g) = guard {
+            g.armed = false;
+            let usage = runs::UsageAdd { owner_id: &job.repo.owner_id, repo_name: &job.repo.full_name() };
+            if let Err(e) = self.db.finish_ci_run(repo, g.number, &k.name, &fin, &usage) {
+                warn!(repo = %repo, run = g.number, error = %e, "finishing a CI run's record");
+            }
+            self.ci_live.remove(repo, g.number);
+        }
+        (done, ms)
+    }
+
+    /// A run's check as roll CI judges it: roll's failure `errored`, the tree's `roll.toml`'s
+    /// `unrunnable`, each said in its summary.
+    fn ci_judged(&self, k: &Check, mut done: Check, reported: Option<crate::Cause>, cause: Option<crate::Cause>) -> Check {
+        let mut decision = k.decision.clone();
+        match cause {
+            None => {}
+            // roll's side: retried, shown, never blamed (`errored`).
+            Some(crate::Cause::Roll) => {
+                done.status = CheckStatus::Failure;
+                let whose = if reported == Some(crate::Cause::Spec) {
+                    "roll couldn't run this check, which this tree asks for as the default branch does, so it isn't the tree's failure"
+                } else {
+                    "roll couldn't run this check (its runner failed, not the check)"
+                };
+                done.summary = Some(format!("{whose}: {}", done.summary.as_deref().unwrap_or("")));
+                if let Some(d) = decision.as_mut() {
+                    d.errored = true;
+                }
+            }
+            // The tree's own roll.toml asks for what can't run: its failure, never retried.
+            Some(crate::Cause::Spec) => {
+                done.status = CheckStatus::Failure;
+                done.summary = Some(format!("this check can't run: {}", done.summary.as_deref().unwrap_or("")));
+                if let Some(d) = decision.as_mut() {
+                    d.unrunnable = true;
+                }
+            }
+        }
+        Check { decision, ..done }
+    }
+
+    /// A finished run's record: how it ended, how it ran, and its charge. Only a job that ran is
+    /// charged, at its provider's cost for its size and time plus roll's markup; one roll couldn't
+    /// run is roll's (its cost noted, nothing charged), a probe roll asked for is roll's too.
+    fn ci_finished(&self, job: &Job<'_>, ran: &crate::Ran, done: &Check, reported: Option<CouldntRun>, cause: Option<crate::Cause>, log: LogProgress) -> runs::Finished {
+        let t = ran.timings.as_ref();
+        let (outcome, exit_code) = match (reported, ran.end) {
+            (Some(_), _) => ("couldnt_run", None),
+            (None, Some(crate::JobEnd::Exited(0))) => ("passed", Some(0)),
+            (None, Some(crate::JobEnd::Exited(c))) => ("failed", Some(c)),
+            (None, Some(crate::JobEnd::TimedOut)) => ("timed_out", None),
+            (None, Some(crate::JobEnd::OutOfMemory)) => ("out_of_memory", None),
+            (None, None) if done.status == CheckStatus::Success => ("passed", None),
+            (None, None) if done.status == CheckStatus::Skipped => ("not_run", None),
+            (None, None) => ("failed", None),
+        };
+        let about = reported.and_then(|c| c.about).map(|a| match a {
+            crate::About::Image => "image",
+            crate::About::Secrets => "secrets",
+            crate::About::Size => "size",
+            crate::About::Table => "table",
+        });
+        let whose = cause.map(|c| if c == crate::Cause::Roll { "roll" } else { "spec" });
+        let amount = |t: &crate::Timings| {
+            t.billing.map(|b| {
+                let billed = b.billed(t.sync + t.run).as_millis() as i64;
+                (billed, crate::pricing::Rate { cost: b.hourly_cost, markup: self.config.ci_runs.markup }.over(billed))
+            })
+        };
+        let charge = match (reported, t.and_then(amount)) {
+            (_, None) if t.is_some_and(|t| t.billing.is_none()) && reported.is_none() => runs::Charge::free("no runner rates are set on this node (ROLL_CODE_RUNNER_RATES), so its runs cost nothing"),
+            (Some(_), Some((billed, a))) if cause == Some(crate::Cause::Roll) => {
+                runs::Charge { billed_ms: billed, cost: a.cost, price: 0, to: "roll", free: Some("roll couldn't run it: roll's failure isn't charged".into()) }
+            }
+            (Some(_), _) if cause == Some(crate::Cause::Roll) => runs::Charge::free("roll couldn't run it: roll's failure isn't charged"),
+            (Some(_), _) => runs::Charge::free("it couldn't run (what its roll.toml asks for), so nothing ran"),
+            (None, None) => runs::Charge::free("nothing ran"),
+            (None, Some((billed, a))) if job.probe => {
+                runs::Charge { billed_ms: billed, cost: a.cost, price: 0, to: "roll", free: Some("roll ran it to ask whether it runs at all (a probe of the base): roll's cost".into()) }
+            }
+            (None, Some((billed, a))) => runs::Charge { billed_ms: billed, cost: a.cost, price: a.price, to: "owner", free: None },
+        };
+        let ms = |d: std::time::Duration| d.as_millis() as i64;
+        runs::Finished {
+            status: Some(done.status),
+            outcome: outcome.into(),
+            exit_code,
+            whose,
+            about,
+            summary: done.summary.clone(),
+            warm: ran.warmth.as_ref().map(|w| (w.warm, w.why.clone())),
+            cpus: t.map(|t| t.cpus),
+            memory_mb: t.map(|t| t.memory_mb),
+            queued_ms: t.map(|t| ms(t.queued)),
+            preparing_ms: t.map(|t| ms(t.sync)),
+            running_ms: t.map(|t| ms(t.run)),
+            first_output_ms: t.and_then(|t| t.first_output).map(ms),
+            log,
+            charge,
+            stopped_by: None,
+        }
+    }
+
+    /// A record made for a run that ended before it started (blocked by a need, its change moved
+    /// on): free, said so.
+    fn ci_end_unrun(&self, job: &Job<'_>, number: i64, k: &Check) {
+        let kind = k.decision.as_ref().map_or("run", |d| d.kind.as_str());
+        let fin = runs::Finished {
+            status: Some(k.status),
+            outcome: if k.status == CheckStatus::Cancelled { "cancelled".into() } else { "not_run".into() },
+            summary: k.summary.clone(),
+            charge: runs::Charge::free(format!("it didn't run ({kind})")),
+            ..Default::default()
+        };
+        let usage = runs::UsageAdd { owner_id: &job.repo.owner_id, repo_name: &job.repo.full_name() };
+        let reason = k.decision.as_ref().map(|d| (kind, d.reason.as_str()));
+        if let Err(e) = self.db.redecide_ci_run(&job.repo.id, number, reason).and_then(|()| self.db.finish_ci_run(&job.repo.id, number, &k.name, &fin, &usage)) {
+            warn!(repo = %job.repo.id, run = number, error = %e, "finishing a CI run's record");
+        }
+    }
+
+    /// This node, as a run's record names it.
+    pub(crate) fn node_name(&self) -> String {
+        self.cluster().map(|c| c.node_id().to_string()).unwrap_or_else(|| "local".into())
+    }
+
+    /// Records for decided checks, numbered (their decisions point at them).
+    fn ci_record(&self, job: &Job<'_>, tree: Option<&str>, ds: &mut [Decided]) {
+        self.ci_record_as(job, tree, ds, None, None)
+    }
+
+    fn ci_record_as(&self, job: &Job<'_>, tree: Option<&str>, ds: &mut [Decided], retry_of: Option<i64>, reason: Option<String>) {
+        let stage = match (job.probe, job.stage) {
+            (true, _) => RunStage::Probe,
+            (_, Stage::Change) => RunStage::Change,
+            (_, Stage::Queue) => RunStage::Queue,
+            (_, Stage::Main) => RunStage::Main,
+        };
+        // A rerun's record was made when it was asked for.
+        let todo: Vec<usize> = (0..ds.len()).filter(|i| ds[*i].run.is_none()).collect();
+        let new: Vec<runs::NewRun> = todo
+            .iter()
+            .map(|i| {
+                let k = &ds[*i].check;
+                let d = k.decision.clone().unwrap_or_else(|| decision(DecisionKind::Run, String::new()));
+                runs::NewRun {
+                    check: k.name.clone(),
+                    stage,
+                    change_id: job.change.map(|c| c.id.clone()),
+                    changes: job.changes.to_vec(),
+                    changeset: cs_id(&job.cs),
+                    tree: tree.map(str::to_string),
+                    trusted: job.trusted,
+                    decision: d.kind,
+                    reason: reason.clone().unwrap_or(d.reason),
+                    from_changeset: d.from.clone(),
+                    from_stage: d.stage.clone().filter(|_| matches!(d.kind, DecisionKind::Reused | DecisionKind::TestedTree | DecisionKind::Skipped)),
+                    from_run: d.from_run.map(|r| r as i64),
+                    retry_of,
+                    rerun_by: None,
+                    status: k.status,
+                    summary: k.summary.clone().filter(|_| k.status != CheckStatus::Queued),
+                }
+            })
+            .collect();
+        let usage = runs::UsageAdd { owner_id: &job.repo.owner_id, repo_name: &job.repo.full_name() };
+        match self.db.create_ci_runs(&job.repo.id, &usage, &new) {
+            Ok(numbers) => {
+                for (i, n) in todo.into_iter().zip(numbers) {
+                    ds[i].run = Some(n);
+                    if let Some(d) = ds[i].check.decision.as_mut() {
+                        d.run = Some(n as u64);
+                    }
+                }
+                self.ci_prune_later(&job.repo.id);
+            }
+            // The checks still run; they're just not on record.
+            Err(e) => warn!(repo = %job.repo.id, error = %e, "recording CI decisions"),
+        }
+        for d in ds.iter_mut() {
+            if let (Some(n), Some(dec)) = (d.run, d.check.decision.as_mut()) {
+                dec.run = Some(n as u64);
+            }
+        }
     }
 
     /// A check decided without running: counted, and on the default branch a pass taken from
@@ -702,11 +1020,11 @@ impl Code {
         }
     }
 
-    fn ci_keep_pass(&self, job: &Job<'_>, name: &str, key: &str) {
+    fn ci_keep_pass(&self, job: &Job<'_>, name: &str, key: &str, run: Option<i64>) {
         // The tree id the decision derived (`ci_context`); none, nothing is kept.
         let Ok(Some((_, tree))) = self.store.git_of(&job.repo.id, &job.cs) else { return };
         let landing = job.stage != Stage::Change;
-        let pass = store::Pass { tree: tree.hex(), changeset: cs_id(&job.cs), stage: job.stage.as_str().into(), at: now(), landing };
+        let pass = store::Pass { tree: tree.hex(), changeset: cs_id(&job.cs), stage: job.stage.as_str().into(), at: now(), landing, run };
         if let Err(e) = self.db.put_ci_pass(&job.repo.id, name, key, &pass) {
             warn!(repo = %job.repo.id, check = %name, error = %e, "keeping a pass");
         }
@@ -848,7 +1166,16 @@ impl Code {
     fn decide(&self, job: &Job<'_>, ctx: &Ctx, name: &str) -> Decided {
         let stats = ctx.stats.get(name).cloned().unwrap_or_default();
         let brief = stats.brief().map(|b| format!(" ({b})")).unwrap_or_default();
-        let run = |reason: String, key: Option<String>| Decided { check: queued(name, decision(DecisionKind::Run, format!("{reason}{brief}"))), key, rank: stats.rank() };
+        let run = |reason: String, key: Option<String>| Decided { check: queued(name, decision(DecisionKind::Run, format!("{reason}{brief}"))), key, rank: stats.rank(), run: None };
+        // Asked for by a person: it runs, whatever a skip, a pass or history would say (a failure
+        // is never reused anyway); its inputs are named as any run's, so its pass may be kept.
+        if let Some(r) = job.rerun.filter(|r| r.check == name) {
+            let rule = job.settings.ci.checks.get(name).cloned().unwrap_or_default();
+            let key = if job.trusted { self.ci_inputs(job, ctx, name, &rule).ok() } else { None };
+            let mut d = run(format!("runs again: {} asked for it", r.by), key);
+            d.run = Some(r.number);
+            return d;
+        }
         let Some(rule) = job.settings.ci.checks.get(name) else {
             let key = if job.trusted { self.ci_inputs(job, ctx, name, &CheckRule::default()).ok() } else { None };
             return run(format!("runs: {} doesn't declare it yet", job.repo.default_branch), key);
@@ -885,7 +1212,7 @@ impl Code {
                 Some(p) => format!("{p} changed"),
                 None => {
                     let reason = format!("skipped: nothing under {} changed since {}", listed(&rule.paths), ctx.since);
-                    return Decided { check: finished(name, CheckStatus::Skipped, decision(DecisionKind::Skipped, reason)), key, rank: 0.0 };
+                    return Decided { check: finished(name, CheckStatus::Skipped, decision(DecisionKind::Skipped, reason)), key, rank: 0.0, run: None };
                 }
             },
             (_, Some(_)) => "it has no paths rule, so it always runs".to_string(),
@@ -898,8 +1225,8 @@ impl Code {
             {
                 let from = stats.main_cs.clone().unwrap_or_default();
                 let reason = format!("skipped: nothing under {} changed since {}, where it passed on {}", listed(&rule.paths), short(&from), job.repo.default_branch);
-                let d = Decision { kind: DecisionKind::Skipped, reason, from: Some(from), stage: Some("main".into()), retried: false, errored: false, unrunnable: false };
-                return Decided { check: finished(name, CheckStatus::Skipped, d), key, rank: 0.0 };
+                let d = Decision { kind: DecisionKind::Skipped, reason, from: Some(from), stage: Some("main".into()), retried: false, errored: false, unrunnable: false, run: None, from_run: None };
+                return Decided { check: finished(name, CheckStatus::Skipped, d), key, rank: 0.0, run: None };
             }
             // The same inputs passed already: the same tree, or the same files under its paths.
             let fresh = now() - i64::from(job.settings.ci.reuse_hours) * 3600;
@@ -913,8 +1240,8 @@ impl Code {
                 } else {
                     (DecisionKind::Reused, format!("reused: passed on the same inputs ({} and its spec) at {} ({}), {}", listed(&rule.paths), short(&p.changeset), stage_said(&p.stage), ago(p.at)))
                 };
-                let d = Decision { kind, reason, from: Some(p.changeset), stage: Some(p.stage), retried: false, errored: false, unrunnable: false };
-                return Decided { check: finished(name, CheckStatus::Success, d), key, rank: 0.0 };
+                let d = Decision { kind, reason, from: Some(p.changeset), stage: Some(p.stage), retried: false, errored: false, unrunnable: false, run: None, from_run: p.run.map(|r| r as u64) };
+                return Decided { check: finished(name, CheckStatus::Success, d), key, rank: 0.0, run: None };
             }
         }
         // History: leave it to a later stage that still runs before (or right after) it lands.
@@ -934,8 +1261,8 @@ impl Code {
                     let touched = history::prefixes_of(ctx.touched.as_deref().unwrap_or_default());
                     match stats.defer(&touched) {
                         Ok(because) => {
-                            let d = Decision { kind: DecisionKind::Deferred, reason: format!("deferred to {said}: {because}"), from: None, stage: Some(stage.into()), retried: false, errored: false, unrunnable: false };
-                            return Decided { check: finished(name, CheckStatus::Skipped, d), key, rank: 0.0 };
+                            let d = Decision { kind: DecisionKind::Deferred, reason: format!("deferred to {said}: {because}"), from: None, stage: Some(stage.into()), retried: false, errored: false, unrunnable: false, run: None, from_run: None };
+                            return Decided { check: finished(name, CheckStatus::Skipped, d), key, rank: 0.0, run: None };
                         }
                         Err(not) => why.push_str(&format!("; not deferred: {not}")),
                     }
