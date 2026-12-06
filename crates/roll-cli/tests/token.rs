@@ -28,7 +28,9 @@ async fn serve_access() -> (String, tempfile::TempDir, Arc<roll_access::Access>)
     // A stand-in for Postgres's routes.
     let postgres = axum::Router::new()
         .route("/v1/projects", axum::routing::get(|| async { axum::Json(json!([{ "id": "prj_a", "name": "shop" }])) }))
-        .route("/v1/projects/{id}", axum::routing::delete(|| async { axum::http::StatusCode::NO_CONTENT }));
+        .route("/v1/projects/{id}", axum::routing::delete(|| async { axum::http::StatusCode::NO_CONTENT }))
+        // SQL: says whether it ran read-only.
+        .route("/v1/endpoints/{id}/query", axum::routing::post(|axum::Json(b): axum::Json<Value>| async move { axum::Json(json!({ "read_only": b["read_only"] == true, "results": [], "took_ms": 1 })) }));
     let router = postgres
         .merge(roll_workspace::router(workspace))
         .merge(roll_access::api::router(access.clone()))
@@ -146,6 +148,35 @@ async fn a_token_from_the_cli_is_held_to_its_rules() {
     let csv = String::from_utf8(roll(&api, "", &["mcp", "audit", "--token", &id, "--format", "csv"]).stdout).unwrap();
     assert!(csv.starts_with("at,token,token_name,") && csv.lines().count() > 1, "{csv}");
     assert!(audit.as_array().unwrap().iter().any(|e| e["decision"] == "ask"), "{audit}");
+}
+
+/// A token that may only read runs SQL with `roll db sql --read-only` (never switched on by
+/// itself): without it the gate's refusal names `--read-only` and offers no write. Its requests
+/// are read back by time range (`roll mcp audit --since`/`--before`).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_only_token_runs_sql_read_only() {
+    let (api, _dir) = serve().await;
+    let made = json_of(&roll(&api, "", &["--json", "token", "create", "reader", "--product", "postgres", "--allow", "read", "--expires", "7d"]));
+    let (token, id) = (made["token"].as_str().unwrap(), made["grant"]["id"].as_str().unwrap());
+    let refused = roll(&api, token, &["db", "sql", "ep_a", "select 1"]);
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success() && said.contains("--read-only") && !said.contains("/dashboard/access/tokens/"), "{said}");
+    assert_eq!(json_of(&roll(&api, token, &["--json", "db", "sql", "--read-only", "ep_a", "select 1"]))["read_only"], true);
+    let rows = |range: &[&str]| {
+        let mut args = vec!["--json", "mcp", "audit", "--token", id];
+        args.extend_from_slice(range);
+        json_of(&roll(&api, "", &args)).as_array().unwrap().len()
+    };
+    let mut all = 0;
+    for _ in 0..50 {
+        all = rows(&["--since", "2020-01-01"]);
+        if all >= 2 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(all >= 2, "its refused and its read-only SQL: {all}");
+    assert_eq!((rows(&["--before", "2020-01-01"]), rows(&["--since", "2999-01-01T00:00:00Z"])), (0, 0));
 }
 
 /// `roll mcp audit verify` walks the audit log's chain and checks roll's digests: it holds as
