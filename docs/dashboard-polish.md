@@ -539,13 +539,17 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The project canvas's Base UI**: 113 KiB of the canvas's 1,009 (its menus, the Inspector's
-   More menu, the dock's popovers and its sheets' dialogs). Which of them the canvas shows before
-   any click, and whether the rest can load on first open as the shell's dialogs do now.
+1. **Every page's first load, in one table**: Home is 729 KiB, the canvas 846, Storage 790; the
+   other pages (secrets, search's cluster, apps' service, code, access, agents) were never all
+   measured together. Measure each route by source (`review-1204/closure.mjs` with its route's key,
+   `tools/srctop.cjs`) and take on the heaviest's parts that only open after a click.
 2. **The next sweep and axe pass** once more threads land (`review-1203/sweep.mjs` and `a11y.mjs`,
    both over a search cluster's tabs; `axe-console.mjs` for the console's suggestions open;
    `axe-open.mjs` for ⌘K open, both schemes, desktop and phone), then by hand what they changed.
-3. Left as they are, with the reasons: `agents-api` on every page (21 KiB, mostly the stream
+3. **Previews' sessions kept without a note (#1963), driven**: read and clean in the sweep, not
+   driven, because the local rolld predates the route. Build a rolld from main once free disk is
+   back over 70 GB (`build-rolld-paced.sh`) and play a kept session, note a moment from it.
+4. Left as they are, with the reasons: `agents-api` on every page (21 KiB, mostly the stream
    decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
    `queues-api` (4; its call layer would move with its two calls), `provider-logos` on Home (12;
    the three marks shown are 5 of it, and the file is generated), `hosts.ts` on Home (4.6, for
@@ -743,6 +747,19 @@ own `scripts/preview-cost.sh` kept running, people signed in through a mail outb
   `resolveColor` is `packages/brand/src/color.ts` and the package is side-effect free: brand on
   every page 16 KiB became 6.8, the entry 440 KiB (142 gzipped) became 431 (139), Home 734 (256)
   became 729 (254). The marks, the globe on sign-in and the not-found page render as before.
+- The sweep and axe at 01:06 on 2026-12-06 (after code hosting's parity #1905, code CI #1971,
+  previews' sessions #1963, secrets' Kubernetes dialog #1964): every page clean at both widths and
+  in both schemes, ⌘K open too. Previews' new session list reads right (a row per kept visit, why
+  in words, the replay and "Note this moment" under it) and keeps the replay player off the canvas
+  (its import is a type). Four "failed to fetch" errors were vite's dev server still warming up as
+  the sweep began (clean on a rerun, and the same at 15:15 before any of this).
+- The project canvas's Base UI (113 KiB of its 1,004): two modules brought it, the deploy review
+  (always mounted, closed) and a card's More menu (only shown once a card is picked). The review is
+  a `ShellDialog`; the menu is `resource-menu.tsx`, loaded with the canvas's other on-demand parts,
+  the same button inert until then. The canvas: 102 chunks, 1,004 KiB (353 gzipped) became 95, 846
+  (296). `conventions.test.ts` checks the canvas's first load for Base UI too (one import walk now
+  serves both checks), proved on the old menu import. Driven on a production build: a card's More
+  opens its menu (Remove from project), its chunk loaded on demand.
 
 Looked at and fixed on 2026-12-02:
 - Other threads' new pages this week (MCP gateway's project servers and prompts, access's "who

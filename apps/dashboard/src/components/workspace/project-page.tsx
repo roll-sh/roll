@@ -22,7 +22,7 @@ import { useMarkBusy } from "../mark-state";
 import { Board, useNarrow, type Card } from "./board";
 import { GhostCard, ResourceCard, SecretsCard, StagedCard, type SecretsSummary } from "./cards";
 import { KindTile } from "./kind";
-import { Inspector, ResourceSheet, SheetLoading, StagedSheet } from "./inspector";
+import { Inspector, ResourceMenu, ResourceSheet, SheetLoading, StagedSheet } from "./inspector";
 import { ProjectAgents, threadsOf, useAgents } from "./agents";
 import { AddList } from "./add-list";
 import { ConnectList } from "./connect-list";
@@ -44,7 +44,7 @@ const NewServiceSheet = onDemand(() => import("../apps/new-service").then((m) =>
 const NewRepoSheet = onDemand(() => import("./new-repo").then((m) => m.NewRepoSheet));
 const NewMcpServerSheet = onDemand(() => import("./new-mcp-server").then((m) => m.NewMcpServerSheet));
 const ProjectSettings = onDemand(() => import("./project-settings").then((m) => m.ProjectSettings));
-const ON_DEMAND = [NewServiceSheet, NewRepoSheet, NewMcpServerSheet, ProjectSettings];
+const ON_DEMAND = [NewServiceSheet, NewRepoSheet, NewMcpServerSheet, ProjectSettings, ResourceMenu];
 
 const btn =
   "flex h-7 items-center gap-1.5 rounded-md border border-line-2 bg-raised px-2.5 text-[12px] font-medium inset-shadow-highlight transition-colors hover:border-line-3";
