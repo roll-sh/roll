@@ -2223,7 +2223,7 @@ impl Shard {
         Ok(n)
     }
 
-    /// What a merge of `group` needs: its memory reservation, its size, BP's postings hint and
+    /// What a merge of `group` needs: its memory reservation, its size, BP's RAM
     /// budget when it reorders (BP holds no more than reserved), and its spill streams. A natural
     /// merge is fitted to the node budget's [`MergeBudget::largest`](crate::merge::budget::MergeBudget::largest),
     /// so it leaves room for small merges. Reads the inputs' term dictionaries: never under the
@@ -2503,7 +2503,7 @@ impl Shard {
     /// `forced`: a forced merge (to a segment count, or expunging deletes), which BP-reorders
     /// smaller results than natural merges do.
     /// `extra`: a background merge on a pool thread, which fans out to no more threads.
-    /// `bp`: BP's postings hint and budget when it reorders ([`Shard::plan`]).
+    /// `plan.bp`: BP's RAM budget when it reorders ([`Shard::plan`]).
     fn run_merge(&self, group: Vec<Arc<SegEntry>>, forced: bool, extra: bool, plan: MergePlan) -> Result<()> {
         let docs: u64 = group.iter().map(|e| e.max_doc as u64).sum();
         let bytes: u64 = group.iter().map(|e| e.size).sum();
@@ -2615,8 +2615,7 @@ impl Shard {
                     let bp = BpOptions {
                         parents: parents.as_ref().map(|p| p.words().to_vec()),
                         threads: threads.threads(),
-                        ram_budget_bytes: plan.bp.map_or(BpOptions::default().ram_budget_bytes, |(_, ram)| ram),
-                        postings_hint: plan.bp.map(|(hint, _)| hint),
+                        ram_budget_bytes: plan.bp.unwrap_or(BpOptions::default().ram_budget_bytes),
                         abort: Some(inner.merges_stopped.clone()),
                         over_budget: Some(over_budget.clone()),
                         ..Default::default()

@@ -156,9 +156,11 @@ server.
      - when it BP-reorders (2^18 documents and more), BP's forward index: the postings BP will
        keep (those of terms in 4,096 documents or more) are counted from the inputs' term
        dictionaries merged term by term (doc freqs, no postings; deleted documents count, so the
-       count is never low), BP's list is allocated for them with a quarter more room, and BP's RAM
-       budget is set to that (8 bytes a posting). BP never grows its list past the budget: past
-       it, the merge is written in its merge order and counted in `_stats`
+       count is never low), and BP's RAM budget is set to 4 bytes each. BP builds its forward
+       index in two passes over the postings: it counts each document's kept postings, then
+       writes the term ids straight into each document's row, so it allocates one `u32` a kept
+       posting, once, at its exact length. Past the budget, the merge is written in its merge
+       order and counted in `_stats`
        (`merges.bp_skipped`, roll's own, shown once it happens). Capped at 768 MiB; plus about 28
        bytes a document;
      - the writer: up to 64 MiB in each of the five spill streams a segment writer grows side by

@@ -10,10 +10,11 @@
 //!
 //! 1. Build a forward index (unit → ids of its terms) over the inverted fields, keeping terms
 //!    whose doc freq is in `[min_doc_freq, max_doc_freq_ratio * max_doc]` (rare terms do not
-//!    help and frequent ones cost the most). It is built term-major from the postings and then
-//!    transposed: the term-major list's capacity and the transposed list, a `u32` each per
-//!    kept posting (the list doubles as it grows, unless `postings_hint` sized it). When that
-//!    would exceed `ram_budget_bytes` the segment is left as is, so the budget bounds the
+//!    help and frequent ones cost the most). It is built unit-major in two passes over the
+//!    postings: the first counts each unit's kept postings, the second writes every kept term's
+//!    id into its units' rows. That is one `u32` per kept posting plus an offset per unit, and
+//!    the postings of kept terms are read twice. When the kept postings would exceed
+//!    `ram_budget_bytes` (4 bytes each) the segment is left as is, so the budget bounds the
 //!    forward index.
 //! 2. Split the units in two halves. Each iteration computes every unit's bias
 //!    `Σ log2(df_right(t)) - log2(df_left(t))` over its terms (negative: drawn to the left), and
@@ -52,11 +53,9 @@ pub struct BpOptions {
     pub fields: Option<Vec<u32>>,
     /// Threads for the top levels of the recursion.
     pub threads: usize,
-    /// Memory the forward index may use (a bound); larger segments are not reordered.
+    /// Memory the forward index's term ids may use, 4 bytes a kept posting (a bound); larger
+    /// segments are not reordered.
     pub ram_budget_bytes: usize,
-    /// Kept postings expected: the term-major list is allocated for them up front, so it doesn't
-    /// double past them (and its capacity counts against the budget either way).
-    pub postings_hint: Option<usize>,
     /// Set, the reordering stops at its next check (building the forward index, each bisection
     /// and each swap iteration) and returns `None`: Lucene's `OneMerge.checkAborted`.
     pub abort: Option<Arc<AtomicBool>>,
@@ -79,7 +78,6 @@ impl Default for BpOptions {
             fields: None,
             threads: std::thread::available_parallelism().map_or(1, |n| n.get()).min(8),
             ram_budget_bytes: 768 << 20,
-            postings_hint: None,
             parents: None,
             abort: None,
             over_budget: None,
@@ -129,6 +127,11 @@ fn unit_starts(max_doc: u32, parents: Option<&[u64]>) -> Result<Vec<u32>> {
 }
 
 /// `None` when the forward index would exceed the RAM budget.
+///
+/// Pass one reads every term's postings, keeps the terms whose doc freq is in range, and counts
+/// each unit's kept postings; pass two reads the kept terms' postings again and writes the term
+/// ids straight into each unit's row. A unit's row lists its terms in term order (a unit of
+/// several docs lists a term once per doc that holds it), as a term-major list transposed would.
 fn build_forward(src: &dyn SegmentSource, opts: &BpOptions) -> Result<Option<Forward>> {
     let max_doc = src.max_doc();
     let unit_start = unit_starts(max_doc, opts.parents.as_deref())?;
@@ -140,18 +143,26 @@ fn build_forward(src: &dyn SegmentSource, opts: &BpOptions) -> Result<Option<For
             unit_of[unit_start[u] as usize..unit_start[u + 1] as usize].fill(u as u32);
         }
     }
+    let unit = |d: u32| if unit_of.is_empty() { d } else { unit_of[d as usize] };
+    let min_df = u64::from(opts.min_doc_freq);
     let max_df = ((opts.max_doc_freq_ratio as f64 * max_doc as f64) as u64).max(1);
-    // Term-major lists of units.
-    let mut flat: Vec<u32> = Vec::with_capacity(opts.postings_hint.unwrap_or(0).min(opts.ram_budget_bytes / 8));
-    let mut term_ends: Vec<u64> = Vec::new();
-    for f in src.field_infos() {
-        if !f.index.is_indexed() || opts.fields.as_ref().is_some_and(|fs| !fs.contains(&f.number)) {
-            continue;
-        }
-        let Some(mut terms) = src.terms_docs_only(f.number)? else { continue };
-        while terms.next_term_min_doc_freq(u64::from(opts.min_doc_freq))?.is_some() {
+    let fields: Vec<u32> = src
+        .field_infos()
+        .iter()
+        .filter(|f| f.index.is_indexed() && opts.fields.as_ref().is_none_or(|fs| fs.contains(&f.number)))
+        .map(|f| f.number)
+        .collect();
+    // Pass one: `offsets[u + 1]` counts unit `u`'s kept postings; `dfs` holds every term's doc
+    // freq in the order the terms come, 0 for a term left out.
+    let mut offsets = vec![0u64; units + 1];
+    let mut dfs: Vec<u32> = Vec::new();
+    let mut scratch: Vec<u32> = Vec::new();
+    let mut total = 0u64;
+    for &field in &fields {
+        let Some(mut terms) = src.terms_docs_only(field)? else { continue };
+        while terms.next_term_min_doc_freq(min_df)?.is_some() {
+            scratch.clear();
             let p = terms.postings()?;
-            let start = flat.len();
             loop {
                 let d = p.next_doc();
                 if d == NO_MORE_DOCS {
@@ -160,52 +171,72 @@ fn build_forward(src: &dyn SegmentSource, opts: &BpOptions) -> Result<Option<For
                 if d >= max_doc {
                     return Err(invalid(format!("postings doc {d} >= max_doc {max_doc}")));
                 }
-                // Grow only within the budget: the new capacity, and later the transposed list as
-                // long as the kept postings, must fit (the old capacity is freed by then).
-                if flat.len() == flat.capacity() {
-                    let grown = (flat.capacity() * 2).max(1024);
-                    if grown.saturating_mul(8) > opts.ram_budget_bytes {
-                        return Ok(over_budget(opts));
-                    }
-                    flat.reserve_exact(grown - flat.len());
-                }
-                flat.push(if unit_of.is_empty() { d } else { unit_of[d as usize] });
+                scratch.push(unit(d));
             }
             if aborted(opts) {
                 return Ok(None);
             }
-            let df = (flat.len() - start) as u64;
-            if df >= opts.min_doc_freq as u64 && df <= max_df {
-                term_ends.push(flat.len() as u64);
-                // The list's capacity plus the transposed list built from it.
-                if (flat.capacity() + flat.len()).saturating_mul(4) > opts.ram_budget_bytes {
+            let df = scratch.len() as u64;
+            if df >= min_df && df <= max_df {
+                total += df;
+                if total.saturating_mul(4) > opts.ram_budget_bytes as u64 {
                     return Ok(over_budget(opts));
                 }
+                for &u in &scratch {
+                    offsets[u as usize + 1] += 1;
+                }
+                dfs.push(df as u32);
             } else {
-                flat.truncate(start);
+                dfs.push(0);
             }
         }
     }
-    let num_terms = term_ends.len();
-    let mut offsets = vec![0u64; units + 1];
-    for &u in &flat {
-        offsets[u as usize + 1] += 1;
+    drop(scratch);
+    // `offsets[u + 1]` becomes unit `u`'s start, the cursor pass two moves to its end, which is
+    // unit `u + 1`'s start.
+    let mut sum = 0u64;
+    for o in &mut offsets[1..] {
+        (*o, sum) = (sum, sum + *o);
     }
-    for i in 0..units {
-        offsets[i + 1] += offsets[i];
-    }
-    let mut fill = offsets.clone();
-    let mut terms = vec![0u32; flat.len()];
-    let mut start = 0usize;
-    for (t, &end) in term_ends.iter().enumerate() {
-        for &u in &flat[start..end as usize] {
-            let at = &mut fill[u as usize];
-            terms[*at as usize] = t as u32;
-            *at += 1;
+    let changed = || invalid("BP: a merge's postings changed between the forward index's passes");
+    let mut terms_out = vec![0u32; total as usize];
+    let (mut k, mut t) = (0usize, 0u32);
+    for &field in &fields {
+        let Some(mut terms) = src.terms_docs_only(field)? else { continue };
+        while terms.next_term_min_doc_freq(min_df)?.is_some() {
+            let df = *dfs.get(k).ok_or_else(changed)?;
+            k += 1;
+            if df == 0 {
+                continue;
+            }
+            let p = terms.postings()?;
+            let mut n = 0u32;
+            loop {
+                let d = p.next_doc();
+                if d == NO_MORE_DOCS {
+                    break;
+                }
+                if d >= max_doc {
+                    return Err(invalid(format!("postings doc {d} >= max_doc {max_doc}")));
+                }
+                let at = &mut offsets[unit(d) as usize + 1];
+                *terms_out.get_mut(*at as usize).ok_or_else(changed)? = t;
+                *at += 1;
+                n += 1;
+            }
+            if n != df {
+                return Err(changed());
+            }
+            if aborted(opts) {
+                return Ok(None);
+            }
+            t += 1;
         }
-        start = end as usize;
     }
-    Ok(Some(Forward { offsets, terms, num_terms, unit_start }))
+    if k != dfs.len() || offsets[units] != total {
+        return Err(changed());
+    }
+    Ok(Some(Forward { offsets, terms: terms_out, num_terms: t as usize, unit_start }))
 }
 
 /// A forward index past the budget: reported, and no reordering.
@@ -466,6 +497,189 @@ mod tests {
         r.sort_unstable();
         reference_bisect(fwd, opts, log2, l);
         reference_bisect(fwd, opts, log2, r);
+    }
+
+    /// One indexed field per entry of `fields`, each a list of `(term, docs)` in term order.
+    struct Fixture {
+        max_doc: u32,
+        fields: Vec<Vec<(Vec<u8>, Vec<u32>)>>,
+    }
+
+    struct FixtureTerms<'a> {
+        terms: &'a [(Vec<u8>, Vec<u32>)],
+        next: usize,
+        postings: FixturePostings<'a>,
+    }
+
+    struct FixturePostings<'a> {
+        docs: &'a [u32],
+        at: usize,
+    }
+
+    impl crate::source::PostingsSource for FixturePostings<'_> {
+        fn next_doc(&mut self) -> u32 {
+            let d = self.docs.get(self.at).copied().unwrap_or(NO_MORE_DOCS);
+            self.at += 1;
+            d
+        }
+        fn freq(&mut self) -> u32 {
+            1
+        }
+        fn next_position(&mut self) -> u32 {
+            0
+        }
+    }
+
+    impl crate::source::TermsSource for FixtureTerms<'_> {
+        fn next_term(&mut self) -> Result<Option<&[u8]>> {
+            let Some((term, docs)) = self.terms.get(self.next) else { return Ok(None) };
+            self.next += 1;
+            self.postings = FixturePostings { docs, at: 0 };
+            Ok(Some(term))
+        }
+        fn postings(&mut self) -> Result<&mut dyn crate::source::PostingsSource> {
+            Ok(&mut self.postings)
+        }
+    }
+
+    impl SegmentSource for Fixture {
+        fn segment_id(&self) -> [u8; 16] {
+            [0; 16]
+        }
+        fn max_doc(&self) -> u32 {
+            self.max_doc
+        }
+        fn field_infos(&self) -> Vec<crate::info::FieldInfo> {
+            (0..self.fields.len() as u32)
+                .map(|n| crate::info::FieldInfo { index: crate::info::IndexOptions::Docs, ..crate::info::FieldInfo::new(n, format!("f{n}")) })
+                .collect()
+        }
+        fn terms(&self, field: u32) -> Result<Option<Box<dyn crate::source::TermsSource + '_>>> {
+            Ok(self.fields.get(field as usize).map(|terms| -> Box<dyn crate::source::TermsSource + '_> {
+                Box::new(FixtureTerms { terms, next: 0, postings: FixturePostings { docs: &[], at: 0 } })
+            }))
+        }
+        fn norms(&self, _: u32) -> Result<Option<crate::source::NormsIter<'_>>> {
+            Ok(None)
+        }
+        fn doc_values(&self, _: u32) -> Result<Option<crate::source::DocValuesSource<'_>>> {
+            Ok(None)
+        }
+        fn points(&self, _: u32) -> Result<Option<Box<dyn crate::source::BytesSource + '_>>> {
+            Ok(None)
+        }
+        fn vectors(&self, _: u32) -> Result<Option<Box<dyn crate::source::BytesSource + '_>>> {
+            Ok(None)
+        }
+        fn stored(&self, _: u32, _: &mut Vec<u8>) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The forward index as first built: a term-major list of units, transposed (8 bytes a
+    /// kept posting).
+    fn reference_forward(src: &dyn SegmentSource, opts: &BpOptions) -> Forward {
+        let max_doc = src.max_doc();
+        let unit_start = unit_starts(max_doc, opts.parents.as_deref()).unwrap();
+        let units = unit_start.len() - 1;
+        let mut unit_of = vec![0u32; max_doc as usize];
+        for u in 0..units {
+            unit_of[unit_start[u] as usize..unit_start[u + 1] as usize].fill(u as u32);
+        }
+        let max_df = ((opts.max_doc_freq_ratio as f64 * max_doc as f64) as u64).max(1);
+        let (mut flat, mut term_ends) = (Vec::new(), Vec::new());
+        for f in src.field_infos() {
+            let mut terms = src.terms_docs_only(f.number).unwrap().unwrap();
+            while terms.next_term_min_doc_freq(u64::from(opts.min_doc_freq)).unwrap().is_some() {
+                let p = terms.postings().unwrap();
+                let start = flat.len();
+                loop {
+                    let d = p.next_doc();
+                    if d == NO_MORE_DOCS {
+                        break;
+                    }
+                    flat.push(unit_of[d as usize]);
+                }
+                let df = (flat.len() - start) as u64;
+                if df >= opts.min_doc_freq as u64 && df <= max_df { term_ends.push(flat.len()) } else { flat.truncate(start) }
+            }
+        }
+        let mut offsets = vec![0u64; units + 1];
+        for &u in &flat {
+            offsets[u as usize + 1] += 1;
+        }
+        for i in 0..units {
+            offsets[i + 1] += offsets[i];
+        }
+        let mut fill = offsets.clone();
+        let mut terms = vec![0u32; flat.len()];
+        let mut start = 0;
+        for (t, &end) in term_ends.iter().enumerate() {
+            for &u in &flat[start..end] {
+                terms[fill[u as usize] as usize] = t as u32;
+                fill[u as usize] += 1;
+            }
+            start = end;
+        }
+        Forward { offsets, terms, num_terms: term_ends.len(), unit_start }
+    }
+
+    /// The two-pass forward index is the transposed one, entry for entry, so BP's permutation
+    /// is the same; it needs exactly 4 bytes a kept posting, and one byte less is over budget.
+    #[test]
+    fn the_two_pass_forward_index_is_the_transposed_one() {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        let max_doc = 6000u32;
+        // Two topics, interleaved; some terms too rare to keep, one in every doc.
+        let fields: Vec<Vec<(Vec<u8>, Vec<u32>)>> = (0..2)
+            .map(|f| {
+                (0..40u32)
+                    .map(|t| {
+                        let docs = (0..max_doc)
+                            .filter(|&d| match t {
+                                0 => true,
+                                1..=5 => next(400) == 0,
+                                _ => (d % 2 == t % 2) && next(4 + u64::from(f)) == 0,
+                            })
+                            .collect();
+                        (format!("t{t:02}").into_bytes(), docs)
+                    })
+                    .collect()
+            })
+            .collect();
+        let src = Fixture { max_doc, fields };
+        let mut parents = vec![0u64; (max_doc as usize).div_ceil(64)];
+        for d in 0..max_doc {
+            if next(3) == 0 {
+                parents[(d >> 6) as usize] |= 1 << (d & 63);
+            }
+        }
+        for (parents, ratio) in [(None, 1.0f32), (None, 0.9), (Some(parents), 1.0)] {
+            let opts = BpOptions { min_doc_freq: 64, max_doc_freq_ratio: ratio, parents, threads: 1, ..BpOptions::default() };
+            let want = reference_forward(&src, &opts);
+            let got = build_forward(&src, &opts).unwrap().unwrap();
+            assert!(want.num_terms > 30 && want.num_terms < 80, "{} terms kept", want.num_terms);
+            assert_eq!((&got.offsets, &got.terms, got.num_terms, &got.unit_start), (&want.offsets, &want.terms, want.num_terms, &want.unit_start));
+            // The same permutation: the reference index through the same bisection.
+            let mut units: Vec<u32> = (0..want.num_units() as u32).collect();
+            let ctx = Ctx { fwd: &want, opts: &opts, min_part: opts.min_partition_size, log2: Log2::new() };
+            ctx.bisect(&mut units, &mut Bufs::new(want.num_terms), 0);
+            let new_to_old: Vec<u32> = units.iter().flat_map(|&u| want.unit_start[u as usize]..want.unit_start[u as usize + 1]).collect();
+            let map = bp_reorder(&src, &opts).unwrap().expect("reordering expected");
+            assert_eq!(map, DocMap::from_new_to_old(new_to_old, max_doc).unwrap());
+            // The budget: exactly the term ids.
+            let flag = Arc::new(AtomicBool::new(false));
+            let exact = BpOptions { ram_budget_bytes: 4 * want.terms.len(), over_budget: Some(flag.clone()), ..opts.clone() };
+            assert!(build_forward(&src, &exact).unwrap().is_some() && !flag.load(Ordering::Relaxed));
+            let short = BpOptions { ram_budget_bytes: 4 * want.terms.len() - 1, ..exact };
+            assert!(build_forward(&src, &short).unwrap().is_none() && flag.load(Ordering::Relaxed));
+        }
     }
 
     #[test]

@@ -31,8 +31,8 @@
 //! **Memory.** Before a merge starts it reserves what it may hold ([`merge_bytes`]): the larger
 //! of BP's phase and the writer's (BP frees its forward index before writing starts), plus 16
 //! bytes a document of doc maps. BP's phase is its forward index, whose RAM budget is the
-//! reservation so it can't hold more ([`bp_budget`]: 8 bytes a posting it is expected to keep,
-//! with a quarter more room, at most 768 MiB), and about 28 bytes a document; the writer's is its
+//! reservation so it can't hold more ([`bp_budget`]: 4 bytes a posting it is expected to keep,
+//! at most 768 MiB), and about 28 bytes a document; the writer's is its
 //! spill streams that grow side by side (64 MiB each, never more than the data) and, for vector
 //! fields, the HNSW graph.
 //!
@@ -496,15 +496,13 @@ pub const SPILL_STREAMS: usize = 5;
 /// The most BP's forward index may take ([`search_codec::BpOptions`]'s default budget).
 pub const BP_MAX_BYTES: usize = 768 << 20;
 
-/// BP's postings hint and RAM budget for a merge expected to keep `postings` postings (its
-/// inputs' frequent terms' doc freqs, [`crate::shard`]'s estimate), with a quarter more room:
-/// the term-major list is allocated for the hint and the transposed list is as long as it, so
-/// the budget is 8 bytes a hinted posting. BP can't hold more than the budget (it leaves a merge
-/// unordered first), capped at 768 MiB.
-pub fn bp_budget(postings: u64) -> (usize, usize) {
-    let hint = usize::try_from(postings).unwrap_or(usize::MAX).saturating_add(usize::try_from(postings / 4).unwrap_or(usize::MAX)).max(1 << 16);
-    let ram = hint.saturating_mul(8).min(BP_MAX_BYTES);
-    (hint.min(ram / 8), ram)
+/// BP's RAM budget for a merge expected to keep `postings` postings (its inputs' frequent terms'
+/// doc freqs, deleted docs included: [`crate::shard`]'s estimate, never below what BP keeps).
+/// BP's forward index holds a `u32` term id per kept posting, allocated once at its exact
+/// length, so the budget is 4 bytes a posting (at least 64Ki). BP can't hold more than the
+/// budget (it leaves a merge unordered first), capped at 768 MiB.
+pub fn bp_budget(postings: u64) -> usize {
+    usize::try_from(postings).unwrap_or(usize::MAX).max(1 << 16).saturating_mul(4).min(BP_MAX_BYTES)
 }
 
 /// The HNSW graph of `vectors` vectors with `m` connections: level 0 holds `2m` neighbours a
@@ -540,8 +538,8 @@ pub fn merge_bytes(docs: u64, bytes: u64, bp_ram: Option<usize>, spill: usize, h
 pub struct MergePlan {
     /// What it reserves ([`merge_bytes`]).
     pub bytes: usize,
-    /// BP's postings hint and RAM budget, when it reorders.
-    pub bp: Option<(usize, usize)>,
+    /// BP's RAM budget, when it reorders.
+    pub bp: Option<usize>,
     /// BP was left out to fit: the merge is written in its merge order.
     pub bp_dropped: bool,
     /// Bytes each spill stream keeps in memory.
@@ -556,16 +554,16 @@ pub const MIN_SPILL: usize = 1 << 20;
 /// the streams keep less in memory if the writer's phase doesn't fit (at least [`MIN_SPILL`]),
 /// and BP is left out if its phase doesn't. Only HNSW graphs and doc maps past `cap` can leave
 /// it over.
-pub fn fit_merge(docs: u64, bytes: u64, bp: Option<(usize, usize)>, spill: usize, hnsw: usize, cap: usize) -> MergePlan {
+pub fn fit_merge(docs: u64, bytes: u64, bp: Option<usize>, spill: usize, hnsw: usize, cap: usize) -> MergePlan {
     let maps = usize::try_from(docs).unwrap_or(usize::MAX).saturating_mul(16);
     let mut spill = spill;
     if merge_bytes(docs, bytes, None, spill, hnsw) > cap {
         spill = (cap.saturating_sub(hnsw).saturating_sub(maps) / SPILL_STREAMS).clamp(MIN_SPILL, spill.max(MIN_SPILL));
     }
     // BP's phase alone: its forward index, its arrays and the doc maps.
-    let dropped = bp.is_some_and(|(_, ram)| merge_bytes(docs, 0, Some(ram), 0, 0) > cap);
+    let dropped = bp.is_some_and(|ram| merge_bytes(docs, 0, Some(ram), 0, 0) > cap);
     let bp = if dropped { None } else { bp };
-    MergePlan { bytes: merge_bytes(docs, bytes, bp.map(|(_, ram)| ram), spill, hnsw), bp, bp_dropped: dropped, spill }
+    MergePlan { bytes: merge_bytes(docs, bytes, bp, spill, hnsw), bp, bp_dropped: dropped, spill }
 }
 
 #[cfg(test)]
@@ -812,9 +810,9 @@ mod tests {
         let room = limit / 8;
         let big_shard = shard(&b, "p1", "c1", "s0");
         let other = shard(&b, "p2", "c2", "s0");
-        // What run 1's large merge would reserve, planned to fit: its 768 MiB BP phase is left
-        // out, and the writer's is within the largest.
-        let fitted = fit_merge(5_000_000, 700 << 20, Some(bp_budget(100_000_000)), 64 << 20, 0, b.largest());
+        // What run 1's large merge would reserve, planned to fit: its BP phase (the 768 MiB cap)
+        // is left out, and the writer's is within the largest.
+        let fitted = fit_merge(5_000_000, 700 << 20, Some(bp_budget(200_000_000)), 64 << 20, 0, b.largest());
         assert!(fitted.bp_dropped && fitted.bytes <= b.largest() && fitted.bytes > limit / 2, "{fitted:?}");
         let small = 14 << 20; // a first-tier merge's reservation in that run
         for (big, bound) in [(fitted.bytes, limit), (510 << 20, (510 << 20) + room)] {
@@ -933,9 +931,11 @@ mod tests {
 
     #[test]
     fn bp_budget_covers_the_estimate_up_to_the_cap() {
-        assert_eq!(bp_budget(8_000_000), (10_000_000, 80_000_000));
-        assert_eq!(bp_budget(1_000_000_000), (BP_MAX_BYTES / 8, BP_MAX_BYTES));
-        assert_eq!(bp_budget(0), (1 << 16, 8 << 16));
+        // BP's forward index is 4 bytes a kept posting, allocated at its exact length
+        // (search_codec's `the_two_pass_forward_index_is_the_transposed_one`).
+        assert_eq!(bp_budget(8_000_000), 32_000_000);
+        assert_eq!(bp_budget(1_000_000_000), BP_MAX_BYTES);
+        assert_eq!(bp_budget(0), 4 << 16);
         assert_eq!(hnsw_bytes(1000, 16), 1000 * (128 + 4 + 48));
     }
 
@@ -944,10 +944,10 @@ mod tests {
         let docs = 1u64 << 18;
         let maps = 16 * (1usize << 18);
         // Fits as it is.
-        let p = fit_merge(docs, 10 << 30, Some((1 << 20, 8 << 20)), 64 << 20, 0, 1 << 30);
-        assert_eq!(p, MergePlan { bytes: (320 << 20) + maps, bp: Some((1 << 20, 8 << 20)), bp_dropped: false, spill: 64 << 20 });
+        let p = fit_merge(docs, 10 << 30, Some(8 << 20), 64 << 20, 0, 1 << 30);
+        assert_eq!(p, MergePlan { bytes: (320 << 20) + maps, bp: Some(8 << 20), bp_dropped: false, spill: 64 << 20 });
         // BP's phase past the cap: left out, the writer's fits.
-        let p = fit_merge(docs, 10 << 30, Some((64 << 20, 512 << 20)), 64 << 20, 0, 400 << 20);
+        let p = fit_merge(docs, 10 << 30, Some(512 << 20), 64 << 20, 0, 400 << 20);
         assert!(p.bp_dropped && p.bp.is_none() && p.spill == 64 << 20 && p.bytes == (320 << 20) + maps, "{p:?}");
         // The writer's past it too: its streams keep less in memory.
         let p = fit_merge(docs, 10 << 30, None, 64 << 20, 0, 200 << 20);
@@ -957,7 +957,7 @@ mod tests {
         assert_eq!(p.spill, MIN_SPILL);
         assert_eq!(p.bytes, 5 * MIN_SPILL + (300 << 20) + maps);
         // A forced merge is fitted to nothing.
-        let p = fit_merge(docs, 10 << 30, Some((64 << 20, 512 << 20)), 64 << 20, 0, usize::MAX);
+        let p = fit_merge(docs, 10 << 30, Some(512 << 20), 64 << 20, 0, usize::MAX);
         assert!(!p.bp_dropped && p.bp.is_some());
     }
 
