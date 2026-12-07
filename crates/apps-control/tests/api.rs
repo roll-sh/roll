@@ -2699,11 +2699,8 @@ async fn a_template_password_rotates_in_place_and_the_old_one_goes_after_the_swi
     assert_eq!(ran().len(), before + 1, "nothing revoked: {:?}", &ran()[before..]);
     let (st, e) = call(&w.api, "POST", &rotate, None).await;
     assert!(st == StatusCode::CONFLICT && e.to_string().contains("jobs"), "{e}");
-    // So does a rollback of db that would put its variables back.
     let first = db["environments"][0]["latest"]["id"].as_str().unwrap().to_string();
     let rollback = format!("/v1/apps/services/{id}/environments/production/deploys/{first}/rollback");
-    let (st, e) = call(&w.api, "POST", &rollback, Some(json!({}))).await;
-    assert!(st == StatusCode::CONFLICT && e.to_string().contains("jobs"), "{e}");
     // jobs deployed again: once nothing from before runs, the old password is discarded.
     call(&w.api, "PATCH", &format!("/v1/apps/services/{jobs}/environments/production/variables"), Some(json!({"unset": ["FAKE_UNHEALTHY"]}))).await;
     let (_, d) = call(&w.api, "POST", &format!("/v1/apps/services/{jobs}/environments/production/redeploy"), Some(json!({}))).await;
@@ -3387,6 +3384,14 @@ async fn a_volume_is_backed_up_and_restored() {
     // staging's volume, what staging had backed up first under its own name.
     let staging_volume = apps_control::volume_name(&id, "staging");
     w.fake.put_volume(&staging_volume, b"stale");
+    // Not for a token that may delete staging's files but not reveal production's: the restore
+    // would hand it production's data (and its root password, to set the users).
+    let scope: roll_auth::scope::Scope = serde_json::from_value(json!([{"product": "apps", "resources": "*", "actions": {"read": "allow", "write": "allow", "delete": "allow"}}])).unwrap();
+    let mut req = Request::builder().method("POST").uri(format!("{staging}/volume/backups/{}/restore", b["id"].as_str().unwrap())).header("content-type", "application/json").body(Body::from(json!({"from": "production"}).to_string())).unwrap();
+    req.extensions_mut().insert(roll_auth::Grant { id: "tok_r".into(), name: "ci".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(scope), user: None, ask_otherwise: false, consented: false });
+    req.extensions_mut().insert(roll_auth::Operator);
+    assert_eq!(w.api.clone().oneshot(req).await.unwrap().status(), StatusCode::FORBIDDEN);
+    assert_eq!(w.fake.volume(&staging_volume).as_deref(), Some(&b"stale"[..]), "untouched");
     let (st, r) = call(&w.api, "POST", &format!("{staging}/volume/backups/{}/restore", b["id"].as_str().unwrap()), Some(json!({"from": "production"}))).await;
     assert_eq!(st, StatusCode::OK, "{r}");
     assert_eq!(w.fake.volume(&staging_volume).as_deref(), Some(&b"the first state"[..]));

@@ -430,13 +430,10 @@ impl Apps {
         }
         let did = old.id.clone();
         // A template's server holds its users and passwords in its data, not in what it's
-        // deployed with: those variables stay as they are now, and a rotation still revoking an
-        // old password is let finish first.
+        // deployed with: those variables stay as they are now (so a rotation still revoking an
+        // old password has nothing to wait for).
         let sid = service.to_string();
         let template = self.db(move |s| s.service(&sid)).await?.template.as_deref().and_then(|t| crate::template::Template::parse(t).ok());
-        if !keep_variables && template.is_some() {
-            self.refuse_rotating(service, env).await?;
-        }
         let held: &[&str] = template.map_or(&[], |t| t.server_held());
         if !keep_variables && let Some(then) = self.db(move |s| s.snapshot(&did)).await? {
             let (sid, e) = (service.to_string(), env.to_string());

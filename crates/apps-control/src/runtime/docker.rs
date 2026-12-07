@@ -1865,9 +1865,17 @@ impl Runtime for Docker {
                     let _ = std::fs::remove_dir_all(d.path());
                     continue;
                 }
+                let idle = |p: &std::path::Path| std::fs::metadata(p).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > LAYOUT_IDLE);
                 for l in std::fs::read_dir(d.path()).into_iter().flatten().filter_map(|e| e.ok()) {
-                    if l.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > LAYOUT_IDLE) {
-                        let _ = std::fs::remove_dir_all(l.path());
+                    let path = l.path();
+                    if !l.file_type().is_ok_and(|t| t.is_dir()) || !idle(&path) {
+                        continue;
+                    }
+                    // Only with its lock, and still idle under it: a build that took it between
+                    // the look and now holds the lock, or touched it first.
+                    let Ok(lock) = layout_lock(&path) else { continue };
+                    if lock.try_lock().is_ok() && idle(&path) {
+                        let _ = std::fs::remove_dir_all(&path);
                     }
                 }
             }
@@ -2579,12 +2587,14 @@ impl DockerBuilder {
         self
     }
 
-    /// A layout of `builder`'s no other build holds, and its hold; touched, so the sweep
-    /// ([`LAYOUT_IDLE`]) leaves it be while it's used.
-    fn layout(&self, root: &std::path::Path, builder: &str) -> (PathBuf, tokio::sync::OwnedMutexGuard<()>) {
-        let (dir, hold) = self.free_layout(root, builder);
+    /// A layout of `builder`'s no other build holds, and its hold: the file lock beside it
+    /// (`<n>.lock`), which the sweep ([`LAYOUT_IDLE`]) must take before it removes the layout,
+    /// then touched.
+    fn layout(&self, root: &std::path::Path, builder: &str) -> (PathBuf, LayoutHold) {
+        let (dir, mem) = self.free_layout(root, builder);
+        let file = layout_lock(&dir).and_then(|f| f.lock().map(|()| f)).ok();
         let _ = std::fs::create_dir_all(&dir).and_then(|_| std::fs::File::open(&dir)?.set_modified(std::time::SystemTime::now()));
-        (dir, hold)
+        (dir, LayoutHold { _mem: mem, _file: file })
     }
 
     fn free_layout(&self, root: &std::path::Path, builder: &str) -> (PathBuf, tokio::sync::OwnedMutexGuard<()>) {
@@ -2599,6 +2609,20 @@ impl DockerBuilder {
         all.push(m.clone());
         (root.join(builder).join((all.len() - 1).to_string()), m.try_lock_owned().expect("a new lock"))
     }
+}
+
+/// A build's hold on its layout: this process's (two builds of a project never share one) and
+/// the file lock the sweep takes before removing it.
+struct LayoutHold {
+    _mem: tokio::sync::OwnedMutexGuard<()>,
+    _file: Option<std::fs::File>,
+}
+
+/// The lock file beside a layout (`<builder>/<n>.lock`): a build holds it while it uses the
+/// layout, the sweep while it removes it.
+fn layout_lock(dir: &std::path::Path) -> std::io::Result<std::fs::File> {
+    std::fs::create_dir_all(dir.parent().unwrap_or(dir))?;
+    std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.with_extension("lock"))
 }
 
 /// Where a runtime whose scratch directory is `scratch` keeps its builders' OCI layouts

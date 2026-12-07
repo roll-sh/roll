@@ -132,14 +132,21 @@ impl Apps {
     /// then the environment is held asleep (requests get a 503 a moment; rollouts and cron runs
     /// wait), and the runtime swaps the volume's files for the backup's only once it extracted
     /// whole. On its own task, so a client that goes away can't leave it half done or held.
-    pub async fn restore_volume(self: &Arc<Self>, service: &str, env: &str, id: &str, from: Option<&str>) -> Result<Backup> {
+    ///
+    /// Another environment's backup hands this one all of that environment's data (a template's,
+    /// its users and, to set them, its administrator's password), so the caller must be allowed
+    /// to reveal that environment's values too (`may_reveal`, rolld's gate's answer for it).
+    pub async fn restore_volume(self: &Arc<Self>, service: &str, env: &str, id: &str, from: Option<&str>, may_reveal: impl Fn(&roll_auth::scope::Resource) -> bool) -> Result<Backup> {
         let (volume, _) = self.volume_of(service, env).await?;
         let objects = self.backup_store()?.clone();
         // Another environment's: one of the service's that exists (its backups, its volume or not).
         let source = from.unwrap_or(env).to_string();
         if source != env {
             let (sid, f) = (service.to_string(), source.clone());
-            self.db(move |s| s.environment(&sid, &f)).await?;
+            let (svc, src) = self.db(move |s| Ok((s.service(&sid)?, s.environment(&sid, &f)?))).await?;
+            if !may_reveal(&crate::gate_resource(&svc.project, Some(service), &src.name, src.ephemeral)) {
+                return Err(Error::Forbidden(format!("restoring {source}'s backup into {env} hands it {source}'s data: it needs reveal on {source}")));
+            }
         }
         let Some(b) = self.stored_backups(service, &source).await?.into_iter().find(|b| b.id == id) else {
             return Err(Error::NotFound(format!("no backup {id} of {service} in {source}")));

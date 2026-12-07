@@ -2052,8 +2052,7 @@ copy would read them, and that can take less than deploying where they are). A s
   a deployment that never went live (a no-traffic try-out) has none kept. A template's server
   (MySQL, MongoDB, RabbitMQ) holds its users and passwords in its data, so a rollback of it keeps
   those variables as they are (the entry's `kept` names them; Render's and Heroku's managed
-  databases never let a code rollback touch credentials), and waits with a 409 while a rotation's
-  old password does.
+  databases never let a code rollback touch credentials).
 
 ### Preview environments
 

@@ -329,19 +329,6 @@ impl Apps {
         }
     }
 
-    /// A rollback that puts variables back waits while a rotation of the template's password in
-    /// `env` hasn't revoked the old one yet (its variables are kept either way: the server holds
-    /// them, `Template::server_held`).
-    pub(crate) async fn refuse_rotating(self: &Arc<Self>, service: &str, env: &str) -> Result<()> {
-        let k = key(service, env);
-        let Some(v) = self.db(move |s| s.get_state(&k)).await? else { return Ok(()) };
-        if serde_json::from_str::<Pending>(&v).is_err() {
-            return Ok(());
-        }
-        let (svc, _) = self.service_env(service, env).await?;
-        Err(Error::Conflict(format!("{}; a rollback that restores variables waits for it (or roll back with keep_variables)", self.rotation_waits(&svc, env).await)))
-    }
-
     /// The services linking `service` that may still run in `env` with the password current
     /// before `at`.
     async fn template_holders(self: &Arc<Self>, project: &str, service: &str, env: &str, at: i64) -> Result<Vec<String>> {
