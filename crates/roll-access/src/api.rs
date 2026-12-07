@@ -590,25 +590,47 @@ async fn get_one(State(a): S, ext: Extensions, Path(id): Path<String>) -> crate:
     Ok(Json(v))
 }
 
-/// Tokens checked for this many at most for a narrower tighten proposal (an audit query each).
-const CHECKUP_TIGHTEN: usize = 200;
-
-/// The access checkup: the live tokens that need attention, each with its findings and fixes.
+/// The access checkup: the live tokens that need attention, each with its findings and fixes, and
+/// when the stored ones were worked out (`computed_at`).
 async fn checkup(State(a): S, ext: Extensions) -> crate::Result<Json<Value>> {
     // A person's checkup is of their own tokens.
     let who = who(&a, &ext)?;
-    let out = blocking(a, move |a| checkup_rows(a, &who)).await?;
-    Ok(Json(json!(out)))
+    let found = blocking(a.clone(), move |a| checkup_rows(a, &who)).await?;
+    // No scan has run yet (the first answer after an upgrade): one node works the stored findings
+    // out in the background (claimed for ten minutes), and until then the answer is the live ones.
+    if !found.scanned {
+        tokio::task::spawn_blocking(move || {
+            let first = a.store.claim_alert("checkup_first", code_sql::now_ms(), 10 * 60_000).and_then(|claimed| if claimed { a.checkup_scan() } else { Ok(()) });
+            if let Err(e) = first {
+                tracing::warn!(error = %e, "working out the checkup's first findings");
+            }
+        });
+    }
+    Ok(Json(json!({ "computed_at": found.computed_at, "tokens": found.rows })))
+}
+
+/// The checkup as someone sees it ([`checkup_rows`]).
+pub(crate) struct CheckupRows {
+    /// The live tokens that need attention, each with its findings.
+    pub rows: Vec<Value>,
+    /// The oldest stored check of the tokens `who` sees (listed or not: a token left out was
+    /// checked too); `None` when none of them has been checked yet.
+    pub computed_at: Option<i64>,
+    /// A scan has run (on any node).
+    pub scanned: bool,
 }
 
 /// The checkup's rows as `who` sees them (the route's, and the hourly scan's as the operator).
-pub(crate) fn checkup_rows(a: &Access, who: &Who) -> crate::Result<Vec<Value>> {
+/// Everything but `narrower` is read live from the grants and two counts; `narrower` (an audit
+/// query per token) is the token's last stored check ([`Access::checkup_scan`]), when it's still
+/// live with the rules it was checked with.
+pub(crate) fn checkup_rows(a: &Access, who: &Who) -> crate::Result<CheckupRows> {
     let policy = a.policy_now();
     let now = code_sql::now_ms();
     let counts = a.store.network_counts()?;
     let machines: std::collections::HashMap<String, crate::store::ListedClient> = a.store.machine_clients()?.into_iter().map(|c| (c.grant_id.clone(), c)).collect();
-    let since = now - crate::checkup::UNUSED_DAYS * 86_400_000;
-    let mut checked = 0;
+    let (last_scan, stored) = a.store.checkup_findings()?;
+    let mut computed_at: Option<i64> = None;
     let mut out = Vec::new();
     // A disabled or deleted person's tokens are dead already (the gate refuses them), so nothing
     // on them needs fixing. Only a sure "gone" skips one: a lookup that failed keeps it.
@@ -620,15 +642,11 @@ pub(crate) fn checkup_rows(a: &Access, who: &Who) -> crate::Result<Vec<Value>> {
         {
             continue;
         }
-        // Whether its proposal is narrower: for tokens used lately, a bounded number of them.
-        let used_lately = g.last_used_at.is_some_and(|t| t >= since);
-        let narrower = if used_lately && checked < CHECKUP_TIGHTEN {
-            checked += 1;
-            let used = a.store.used(&g.id, since)?;
-            !used.is_empty() && crate::tighten::tighten(&g.rules, &used) != g.rules
-        } else {
-            false
-        };
+        let check = stored.get(&g.id).filter(|c| c.stamp == crate::store::rules_stamp(&g.rules));
+        if let Some(c) = check {
+            computed_at = Some(computed_at.map_or(c.computed_at, |t| t.min(c.computed_at)));
+        }
+        let narrower = check.is_some_and(|c| c.narrower);
         let machine = machines.get(&g.id).map(|c| crate::checkup::Machine {
             secret: !c.signs_with_key && c.trusts.is_none(),
             last_sign_in: c.last_sign_in,
@@ -654,7 +672,7 @@ pub(crate) fn checkup_rows(a: &Access, who: &Who) -> crate::Result<Vec<Value>> {
             }));
         }
     }
-    Ok(out)
+    Ok(CheckupRows { rows: out, computed_at, scanned: last_scan.is_some() })
 }
 
 /// The networks a token has been used from (its /24 or /48), with when first and last.

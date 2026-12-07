@@ -379,6 +379,15 @@ export interface Checkup {
   }[];
 }
 
+/**
+ * The checkup's answer (`GET /v1/access/checkup`): `narrower` findings are the hourly scan's, worked
+ * out at `computed_at` (`null`: not yet); every other finding is live.
+ */
+export interface CheckupAnswer {
+  computed_at: number | null;
+  tokens: Checkup[];
+}
+
 /** Checkup findings, most serious first. */
 const FINDING_ORDER: Checkup["findings"][number]["kind"][] = ["suspended", "pending", "unapproved", "review_due", "everything", "refused_identity", "never_expires", "secret_client", "unused", "roams", "narrower", "no_sponsor"];
 
@@ -1386,7 +1395,7 @@ export const accessApi = {
   update: (id: string, patch: Partial<NewGrant>) => call<Grant>("PATCH", token(id), patch),
   revoke: (id: string) => call<Grant>("DELETE", token(id)),
   /** The live tokens that need attention, each with its findings and their fixes. */
-  checkup: () => call<Checkup[]>("GET", "/v1/access/checkup"),
+  checkup: () => call<CheckupAnswer>("GET", "/v1/access/checkup"),
   /** Who can do one action on one resource, a page by id (an admin's; a person gets their own lines). */
   whoCan: (q: { product: string; resource?: string; action: Action; environment?: string; index?: string; limit?: number; after?: string }) =>
     call<Reach>("GET", `/v1/access/reach${query(q)}`),

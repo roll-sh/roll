@@ -2529,7 +2529,7 @@ most serious first, and its fix.
 | `never_expires` | no expiry | give it one |
 | `secret_client` | a machine client that signs in with a secret | rotate it to a key or CI's own identity (`rotate_client`) |
 | `unused` | no request in 30 days (or never, 30 days after it was made) | revoke |
-| `narrower` | its requests in the last 30 days needed less than its rules allow (its tighten proposal is narrower; checked for up to 200 recently used tokens) | tighten |
+| `narrower` | its requests in the last 30 days needed less than its rules allow (its tighten proposal is narrower; the hourly scans', 200 recently used tokens a scan, taking turns: "Stored findings") | tighten |
 | `roams` | used from five or more networks, with no address limit | limit its addresses |
 | `suspended` | suspended (first: it doesn't work) | resume it, or (its sponsor offboarded) name a sponsor |
 | `pending` | a person's token waits for an admin's approval: it doesn't work until one decides (left out of the person's own checkup) | approve or deny it |
@@ -2542,6 +2542,37 @@ fix on them. A person's checkup is their own tokens' and the ones they sponsor: 
 hourly look for new findings (`checkup_finding` on `access.alert`) leaves out `suspended` and
 `review_due` (each is its own alert when it happens) and `no_sponsor` (it would be news about every
 old token at once).
+
+#### Stored findings
+
+`narrower` costs a 30-day audit query per token, so the route doesn't work it out: the hourly scan
+does, and the route answers what it kept, with `computed_at`. Every other finding is read live
+from the grants and two counts (networks, machine clients), so a fix shows at once.
+
+- The answer changed from a bare list to `{computed_at, tokens}` (2026-12, gap review 9), so that
+  it can say how old its stored part is. Clients of the list read `tokens`.
+- Each scan checks up to 200 recently used live tokens: never-checked ones first (and ones whose
+  rules changed since their check), the most recently used of them first, then the ones checked
+  longest ago. Every recently used token is checked within ceil(N / 200) hours, whatever N is.
+- `checkup_findings` keeps one row per checked token: a stamp of the rules it was checked with,
+  whether it's narrower, and its own `computed_at`. One write per scan replaces the rows of the
+  tokens it checked, drops the rows of tokens no longer live, keeps every other row, and touches
+  only the database.
+- A stored finding is up to ceil(N / 200) hours old (an hour for up to 200 tokens). That's safe:
+  it's advice about what to tighten, never an access decision (grants are still looked up on every
+  request), and the answer says when it was worked out.
+- The answer's `computed_at` is the oldest check among the tokens the caller sees (listed or not:
+  a token left out was checked too), or `null` when none of them has been checked yet.
+- A check counts only for a grant that's still live with the rules it was checked with: a
+  revoked, expired or deleted token leaves the answer at once, and a tighten or any edit of its
+  rules drops its `narrower` until it's checked again (first in the next scan).
+- On a fleet the node that claims the hourly look (`checkup_scan` in the store, as the alerts'
+  claim) scans and writes; the others only read.
+- Before any scan has run (the first answer after an upgrade), `computed_at` is `null` and the answer
+  is the live findings alone; one node (claimed for ten minutes) runs the first scan in the
+  background.
+- The access page shows when narrower findings were worked out ("As of 14:05"), and so does `roll
+  token checkup`.
 
 ### New networks
 
@@ -3364,7 +3395,7 @@ Under `/v1/access`. Bodies are JSON; errors are `{"error": string, "code"?: stri
 | `DELETE /v1/access/tokens/{id}/temporary/{approval}` | operator | take back what an approval allowed it for a while, and the approval if its request hasn't used it |
 | `POST /v1/access/simulate` | access admin | `{token, rules}`, `{policy: {never?, agents_ask?, flow_guard?, unusual?}, replace?}` (lists added to the policy's unless `replace`) or `{upstream: {id, tool, action?, constraints?}}`, with `days?` (1-90, 7) and `max?` (1-20,000, 5,000) → `{days, since, rows: [{audit_id, at, grant, user?, route, product, resource, action, was, would_be, rule_was, rule_would_be}], totals: {replayed, changed, gained, lost, may, skipped}, capped, lists?}`: the last days' requests replayed against a proposed change; read-only, no values ("What would change") |
 | `POST /v1/access/tokens/{id}/tighten` | operator | `{from, days?}`: apply the proposal, made again now, if its rules are still `from` (else 409) → the grant |
-| `GET /v1/access/checkup` | access read | the live tokens that need attention: `[{grant, findings: [{kind, why, fix}]}]` ("Checkup") |
+| `GET /v1/access/checkup` | access read | the live tokens that need attention: `{computed_at, tokens: [{grant, findings: [{kind, why, fix}]}]}`, `computed_at` the oldest check behind the stored `narrower` findings (`null` when none of the caller's tokens has been checked yet) ("Stored findings") |
 | `GET /v1/access/reach` | access admin (a person: their own lines) | `?product=&resource=&action=&index=&environment=&limit=&after=&at=` → `{product, resource, action, lines: [{kind, id, name, user?, handle?, outcome, rule?, role?, ask_otherwise?, expires_at?, last_used_at?}], total, next, people?, never?, agents_never?}`: every principal that can ("Who can do X") |
 | `GET /v1/access/tokens/{id}/networks` | access read | the networks it's been used from: `[{network, first_at, last_at}]`, newest first ("New networks") |
 | `GET /v1/access/tokens/{id}/tools` | access read | what an agent connected with it is offered over MCP: `{tools: [{name, title, product, read_only, destructive}], prompts, context_tokens}` (served by roll-mcp, which reads the token as the caller first); the token page shows it |

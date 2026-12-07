@@ -1170,6 +1170,23 @@ fn names_stamp(rules: &str, temp: Option<&str>) -> String {
     hex::encode(&h.finalize()[..12])
 }
 
+/// A token's stored checkup findings ([`Store::checkup_findings`]): what the scan found, for the
+/// rules it was worked out from, and when.
+#[derive(Clone, Debug)]
+pub struct StoredCheck {
+    /// [`rules_stamp`] of the rules it was checked with.
+    pub stamp: String,
+    /// Its requests needed less than its rules allow.
+    pub narrower: bool,
+    pub computed_at: i64,
+}
+
+/// A stamp of a grant's rules: a stored checkup finding counts only while its grant's rules are
+/// still the ones it was worked out from (a tighten or any edit since drops it at once).
+pub(crate) fn rules_stamp(rules: &roll_auth::scope::Scope) -> String {
+    names_stamp(&serde_json::to_string(rules).unwrap_or_default(), None)
+}
+
 /// Grant `id`'s `grant_names` derived again from its row, inside the write that changed its rules
 /// (or made it): each rule's and temporary rule's product, and each project it names (`*`: every
 /// project). Workloads have none: [`Store::naming`] never returns them.
@@ -1473,6 +1490,10 @@ impl Store {
         // A person's yes to one destination of a marked grant, for the guard's hour.
         // Daily quotas' counts (store/quota.rs).
         db.ensure_schema(quota::SCHEMA)?;
+        // The checkup's stored findings (docs/permissions.md, "Stored findings"): one row per token
+        // the hourly scan checked, with the stamp of the rules it was worked out from
+        // ([`rules_stamp`]) and when.
+        db.ensure_schema("CREATE TABLE IF NOT EXISTS checkup_findings (grant_id TEXT PRIMARY KEY, stamp TEXT NOT NULL, narrower INTEGER NOT NULL, computed_at INTEGER NOT NULL) WITHOUT ROWID;")?;
         db.ensure_schema("CREATE TABLE IF NOT EXISTS flow_passes (grant_id TEXT NOT NULL, target TEXT NOT NULL, until INTEGER NOT NULL, approval TEXT NOT NULL, PRIMARY KEY (grant_id, target));")?;
         let (audit_tx, rx) = std::sync::mpsc::sync_channel(AUDIT_QUEUE);
         let (writer, audit_pending) = (db.clone(), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
@@ -2751,6 +2772,38 @@ impl Store {
             c.execute("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", params![key, now.to_string()])?;
             Ok(true)
         })
+    }
+
+    /// Keep a checkup scan (docs/permissions.md, "Stored findings") in one write: the tokens it
+    /// checked (`(grant, rules stamp, narrower)`) replace their own rows, every other row stays,
+    /// and the rows of tokens no longer live (`gone`) go. When it ran is kept too.
+    pub fn keep_checkup(&self, computed_at: i64, checked: &[(String, String, bool)], gone: &[String]) -> Result<()> {
+        self.db.write(|c| {
+            for (grant, stamp, narrower) in checked {
+                c.execute(
+                    "INSERT INTO checkup_findings (grant_id, stamp, narrower, computed_at) VALUES (?, ?, ?, ?) \
+                     ON CONFLICT (grant_id) DO UPDATE SET stamp = excluded.stamp, narrower = excluded.narrower, computed_at = excluded.computed_at",
+                    params![grant, stamp, i64::from(*narrower), computed_at],
+                )?;
+            }
+            for grant in gone {
+                c.execute("DELETE FROM checkup_findings WHERE grant_id = ?", [grant.as_str()])?;
+            }
+            c.execute("INSERT INTO settings (key, value) VALUES ('checkup_computed_at', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", [computed_at.to_string()])?;
+            Ok::<_, Error>(())
+        })
+    }
+
+    /// The checkup's stored findings: when a scan last ran (`None`: none has yet), and each checked
+    /// token's, by grant.
+    pub fn checkup_findings(&self) -> Result<(Option<i64>, std::collections::HashMap<String, StoredCheck>)> {
+        let (at, rows) = self.db.read(|c| {
+            let at: Option<String> = c.query_row("SELECT value FROM settings WHERE key = 'checkup_computed_at'", (), |r| r.get(0)).optional()?;
+            let rows: Vec<(String, String, i64, i64)> = c.query("SELECT grant_id, stamp, narrower, computed_at FROM checkup_findings", (), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+            Ok::<_, Error>((at, rows))
+        })?;
+        let found = rows.into_iter().map(|(grant, stamp, narrower, computed_at)| (grant, StoredCheck { stamp, narrower: narrower != 0, computed_at })).collect();
+        Ok((at.and_then(|v| v.parse().ok()), found))
     }
 
     /// What a grant's requests that ran since `since` were about, by product, action and resource

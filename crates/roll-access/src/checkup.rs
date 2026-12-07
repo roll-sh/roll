@@ -9,6 +9,11 @@ use serde::Serialize;
 /// How long without a request makes a token unused.
 pub const UNUSED_DAYS: i64 = 30;
 
+/// Tokens each hourly scan checks for a narrower tighten proposal at most (an audit query each):
+/// never-checked ones first, then the longest since checked, so every recently used token is
+/// checked within ceil(N / 200) hours (`Config::checkup_batch`).
+pub const SCAN_BATCH: usize = 200;
+
 /// One thing to look at, most serious first by kind.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Finding {
