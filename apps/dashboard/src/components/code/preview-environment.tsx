@@ -3,6 +3,7 @@ import { useState } from "react";
 import type { PreviewEnvironment } from "@/lib/code-api";
 import type { PreviewKind } from "@/lib/previews-api";
 import { ApiBreaking, Endpoints, PhoneCode, PREVIEW_KIND_ICON, TextAgainst } from "../workspace/preview-sheet";
+import { FlowResults } from "../workspace/preview-flows";
 import { host, money, STATE_LABEL, StateDot } from "../workspace/previews-common";
 import { a11yWords, previewsApi, thanMain } from "@/lib/previews-api";
 import { errorText } from "../workspace/previews-common";
@@ -150,6 +151,7 @@ export function PreviewEnvironmentView({ env, compact = false }: { env: PreviewE
         </p>
       )}
       {env.visual_review && env.visual_review.state !== "unchanged" && <VisualReview previewId={env.id} review={env.visual_review} />}
+      {env.visual_review?.flows && <FlowResults flows={env.visual_review.flows} branch={env.visual_review.branch} />}
       {env.release_ms != null && (
         <p className="font-mono text-[11px] text-subtle tabular-nums" title="The project's release (migrations), run on the preview's data">
           release {env.release_ms < 1000 ? `${env.release_ms} ms` : `${(env.release_ms / 1000).toFixed(1)} s`}
@@ -213,7 +215,9 @@ function VisualReview({ previewId, review }: { previewId: string; review: NonNul
   return (
     <div className="flex flex-wrap items-center gap-2 text-[12px]">
       <span className="text-soft">
-        A visual change to review{review.required ? " before it lands" : ""}: {Math.max(review.percent, 0.1).toFixed(1)}% unlike {review.branch}.
+        {review.pages?.some((p) => p.failed && !p.by)
+          ? `A flow failed where ${review.branch}'s doesn't: to review${review.required ? " before it lands" : ""}.`
+          : `A visual change to review${review.required ? " before it lands" : ""}: ${Math.max(review.percent, 0.1).toFixed(1)}% unlike ${review.branch}.`}
       </span>
       <AcceptVisual previewId={previewId} review={review} onAccepted={setBy} />
     </div>
