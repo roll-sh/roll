@@ -31,6 +31,13 @@
 //!   it for a root that constrains elsewhere, and the CA says so. Every certificate it issues comes
 //!   with the chain (`ca_chain`), and lives no longer than the intermediate does. CRLs and OCSP stay
 //!   roll's.
+//! - A root renews (`…/cas/{id}/renew`): a new self-signed certificate with the same subject, on
+//!   the same key (what it signed verifies against either certificate) or, with `rekey`, a new
+//!   one. A new key's certificate is cross-signed by the old key (`cross_signed`, served in
+//!   `ca_chain` while the old root lasts, so clients that pin the old root take new leaves), and
+//!   the old root's by the new key (`previous[].cross_signed`, for clients that moved first).
+//!   The old key stays (`ca_previous`) until its certificate ends: the leaves it signed keep their
+//!   CRL (`?g=<generation>` names a key's own) and OCSP answers signed by it.
 
 use crate::access::{Action, Caller, Scope};
 use crate::crypto::Keyring;
@@ -66,6 +73,15 @@ CREATE TABLE IF NOT EXISTS ca_certs (
     revoked_at INTEGER,
     revoked_by TEXT,
     PRIMARY KEY (ca_id, serial)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS ca_previous (
+    ca_id TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    certificate TEXT NOT NULL,
+    private_key BLOB NOT NULL,
+    cross_signed TEXT,
+    not_after INTEGER NOT NULL,
+    PRIMARY KEY (ca_id, generation)
 ) WITHOUT ROWID;
 ";
 
@@ -116,10 +132,42 @@ pub struct Ca {
     /// An active intermediate whose certificate carries no name constraints within its domains,
     /// installed with `unconstrained: true`: its root constrains it elsewhere, or nothing does.
     pub unconstrained: bool,
+    /// Which key a root signs with: 1 for its first, one more at each renewal with a new key.
+    pub generation: u32,
+    /// A root renewed with a new key: its certificate signed by the key before it (PEM), for
+    /// clients that still trust only the previous root. Served in `ca_chain` while that lasts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cross_signed: Option<String>,
+    /// The roots a renewal with a new key replaced, until their certificates end.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub previous: Vec<PreviousRoot>,
     #[serde(flatten)]
     pub policy: Policy,
     pub created_at: i64,
     pub created_by: String,
+}
+
+/// A root's previous key's certificate, kept until it ends: the leaves it signed still verify
+/// against it, and its CRL and OCSP answers are still signed by it.
+#[derive(Debug, Serialize, PartialEq)]
+pub struct PreviousRoot {
+    pub generation: u32,
+    pub certificate: String,
+    pub not_after: i64,
+    /// This certificate signed by the newer key (PEM): what a server with an older leaf presents
+    /// to clients that trust only the newer root.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cross_signed: Option<String>,
+}
+
+/// A root's renewal: the same key, or a new one (`rekey`), for `days` (ten years by default).
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Renew {
+    #[serde(default)]
+    pub rekey: bool,
+    #[serde(default)]
+    pub days: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -157,6 +205,11 @@ const FIELDS: &[Field] = &[
 
 pub(crate) fn aad(project: &str, id: &str) -> String {
     format!("roll-secrets:pki:{project}:{id}:key")
+}
+
+/// A replaced root key's, bound to its generation.
+fn previous_aad(project: &str, id: &str, generation: u32) -> String {
+    format!("roll-secrets:pki:{project}:{id}:key:{generation}")
 }
 
 pub(crate) fn is_domain(d: &str) -> bool {
@@ -208,6 +261,10 @@ pub(crate) struct Opened {
     pub chain: String,
     /// When its own certificate ends.
     pub end: time::OffsetDateTime,
+    /// Which of its keys signs (a root's renewals with a new key count up from 1).
+    pub generation: u32,
+    /// Keys a renewal replaced, with their certificates, while those last.
+    pub previous: Vec<(u32, String, Value)>,
 }
 
 impl Opened {
@@ -217,22 +274,35 @@ impl Opened {
         let left = (self.end - time::OffsetDateTime::now_utc()).whole_minutes().max(0) as u64;
         (u64::from(self.policy.max_days) * 24 * 60).min(left)
     }
+
+    /// The certificate and key of generation `g` (a CRL's `?g=`), or the current ones for any
+    /// other: one no longer kept signed nothing still valid.
+    pub(crate) fn generation(&self, g: Option<u32>) -> (&str, &Value) {
+        g.and_then(|g| self.previous.iter().find(|(n, _, _)| *n == g)).map_or((self.certificate.as_str(), &self.key), |(_, c, k)| (c.as_str(), k))
+    }
+
+    /// Every certificate and key it signs with, the current first.
+    pub(crate) fn signers(&self) -> impl Iterator<Item = (&str, &Value)> {
+        std::iter::once((self.certificate.as_str(), &self.key)).chain(self.previous.iter().map(|(_, c, k)| (c.as_str(), k)))
+    }
 }
 
 impl Provider {
     /// An active CA: its certificate, key, policy and chain. A pending intermediate, or one whose
     /// certificate has ended, signs nothing.
     pub(crate) fn open(&self, id: &str) -> Result<Opened> {
-        type Row = (String, String, String, Vec<u8>, String, Option<String>, String);
-        let row: Option<Row> = self.db.read(|c| {
-            Ok::<_, Error>(
-                c.query_row("SELECT a.project_id, a.name, a.certificate, a.private_key, a.policy, a.chain, p.dek FROM cas a JOIN projects p ON p.project_id = a.project_id WHERE a.id = ?", [id], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+        type Row = (String, String, String, Vec<u8>, String, Option<String>, String, Option<i64>, Option<String>);
+        let now_ms = self.db.now_ms()?;
+        let (row, previous) = self.db.read(|c| {
+            let row: Option<Row> = c
+                .query_row("SELECT a.project_id, a.name, a.certificate, a.private_key, a.policy, a.chain, p.dek, a.generation, a.cross_signed FROM cas a JOIN projects p ON p.project_id = a.project_id WHERE a.id = ?", [id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?))
                 })
-                .optional()?,
-            )
+                .optional()?;
+            let previous: Vec<(i64, String, Vec<u8>)> = c.query("SELECT generation, certificate, private_key FROM ca_previous WHERE ca_id = ? AND not_after > ? ORDER BY generation DESC", params![id, now_ms], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            Ok::<_, Error>((row, previous))
         })?;
-        let (project, name, certificate, key, policy, parents, dek) = row.ok_or_else(|| Error::Link(format!("CA {id} doesn't exist any more")))?;
+        let (project, name, certificate, key, policy, parents, dek, generation, cross) = row.ok_or_else(|| Error::Link(format!("CA {id} doesn't exist any more")))?;
         if certificate.is_empty() {
             return Err(Error::BadRequest(format!("CA {name} is an intermediate waiting for its certificate: it signs nothing until its parent's signed certificate is installed (PUT …/cas/{id}/chain)")));
         }
@@ -244,8 +314,16 @@ impl Provider {
         let (dek, _) = self.keys.open_dek(&project, &inner)?;
         let key = dek.open(&aad(&project, id), &key)?;
         let policy = serde_json::from_str(&policy).map_err(|_| Error::Internal("a CA's policy isn't JSON".into()))?;
-        let chain = format!("{certificate}{}", parents.unwrap_or_default());
-        Ok(Opened { certificate, key, policy, chain, end })
+        let generation = generation.unwrap_or(1).max(1) as u32;
+        let previous = previous.into_iter().map(|(g, c, k)| Ok((g as u32, c, dek.open(&previous_aad(&project, id, g as u32), &k)?))).collect::<Result<Vec<_>>>()?;
+        // A root renewed with a new key, while the root before it lasts: its certificate as that
+        // root signed it, then that root, so clients that trust either one take its leaves.
+        let bridge = match (&parents, cross, previous.iter().find(|(g, _, _)| *g + 1 == generation)) {
+            (None, Some(cross), Some((_, old, _))) if not_after(&cross).is_ok_and(|t| t > time::OffsetDateTime::now_utc()) => Some(format!("{cross}{old}")),
+            _ => None,
+        };
+        let chain = bridge.unwrap_or_else(|| format!("{certificate}{}", parents.unwrap_or_default()));
+        Ok(Opened { certificate, key, policy, chain, end, generation, previous })
     }
 }
 
@@ -351,7 +429,7 @@ impl LinkProvider for Provider {
         let ca_key = rcgen::KeyPair::from_pem(ca.key.expose()).map_err(|e| Error::Internal(format!("the CA's key: {e}")))?;
         let issuer = rcgen::Issuer::from_ca_cert_pem(&ca.certificate, &ca_key).map_err(|e| Error::Internal(format!("the CA's certificate: {e}")))?;
         let key = rcgen::KeyPair::generate().map_err(|e| Error::Internal(format!("a certificate's key: {e}")))?;
-        let params = leaf(ca.end, &names, minutes, ca_urls(&self.public_api, r#ref))?;
+        let params = leaf(ca.end, &names, minutes, ca_urls(&self.public_api, r#ref, ca.generation))?;
         let cert = params.signed_by(&key, &issuer).map_err(|e| Error::Internal(format!("signing a certificate: {e}")))?;
         let not_after = (params.not_after.unix_timestamp_nanos() / 1_000_000) as i64;
         let project: String = self.db.read(|c| c.query_row("SELECT project_id FROM cas WHERE id = ?", [r#ref], |r| r.get(0)))?;
@@ -730,10 +808,13 @@ fn narrow(policy: &mut Policy, c: &x509_parser::certificate::X509Certificate<'_>
 }
 
 /// Where a CA's CRL and OCSP responder are reached, once rolld has said where its API is.
-fn ca_urls(public_api: &std::sync::OnceLock<String>, ca: &str) -> Option<(String, String)> {
+/// A certificate's CRL distribution point and OCSP responder. A root's key after its first names
+/// its own CRL (`?g=`): each key signs the CRL its own leaves are checked against.
+fn ca_urls(public_api: &std::sync::OnceLock<String>, ca: &str, generation: u32) -> Option<(String, String)> {
     public_api.get().map(|a| {
         let a = a.trim_end_matches('/');
-        (format!("{a}/v1/secrets/crl/{ca}"), format!("{a}/v1/secrets/ocsp/{ca}"))
+        let g = if generation > 1 { format!("?g={generation}") } else { String::new() };
+        (format!("{a}/v1/secrets/crl/{ca}{g}"), format!("{a}/v1/secrets/ocsp/{ca}"))
     })
 }
 
@@ -940,19 +1021,27 @@ impl Secrets {
     pub fn cas(&self, project: &str, caller: &Caller) -> Result<Vec<Ca>> {
         caller.need(Action::Read, &Scope::project(project))?;
         self.project(project)?;
-        type Row = (String, String, String, String, i64, String, Option<String>, Option<String>, Option<i64>);
+        type Row = (String, String, String, String, i64, String, Option<String>, Option<String>, Option<i64>, Option<i64>, Option<String>);
+        let now = self.db.now_ms()?;
         self.db.read(|c| {
-            Ok(c.query::<Row>("SELECT id, name, certificate, policy, created_at, created_by, csr, chain, unconstrained FROM cas WHERE project_id = ? ORDER BY name", [project], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?))
-            })?
-            .into_iter()
-            .filter_map(|(id, name, certificate, policy, created_at, created_by, csr, chain, unconstrained)| {
+            let rows = c.query::<Row>("SELECT id, name, certificate, policy, created_at, created_by, csr, chain, unconstrained, generation, cross_signed FROM cas WHERE project_id = ? ORDER BY name", [project], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?))
+            })?;
+            let mut out = vec![];
+            for (id, name, certificate, policy, created_at, created_by, csr, chain, unconstrained, generation, cross_signed) in rows {
+                let Ok(policy) = serde_json::from_str(&policy) else { continue };
+                let previous = c.query("SELECT generation, certificate, not_after, cross_signed FROM ca_previous WHERE ca_id = ? AND not_after > ? ORDER BY generation DESC", params![id, now], |r| {
+                    Ok(PreviousRoot { generation: r.get::<_, i64>(0)? as u32, certificate: r.get(1)?, not_after: r.get(2)?, cross_signed: r.get(3)? })
+                })?;
                 let ca_chain = chain.map(|p| format!("{certificate}{p}"));
                 let status = if certificate.is_empty() { "pending" } else { "active" };
                 let unconstrained = unconstrained.unwrap_or(0) != 0;
-                Some(Ca { id, name, certificate, status, intermediate: csr.is_some() || ca_chain.is_some(), csr, ca_chain, unconstrained, policy: serde_json::from_str(&policy).ok()?, created_at, created_by })
-            })
-            .collect())
+                let generation = generation.unwrap_or(1).max(1) as u32;
+                // The cross-signed certificate only while the root that signed it lasts.
+                let cross_signed = cross_signed.filter(|_| previous.iter().any(|p| p.generation + 1 == generation));
+                out.push(Ca { id, name, certificate, status, intermediate: csr.is_some() || ca_chain.is_some(), csr, ca_chain, unconstrained, generation, cross_signed, previous, policy, created_at, created_by });
+            }
+            Ok(out)
         })
     }
 
@@ -967,33 +1056,17 @@ impl Secrets {
         policy.check()?;
         let dek = self.project(project)?;
         let key = rcgen::KeyPair::generate().map_err(|e| Error::Internal(format!("a CA's key: {e}")))?;
-        let mut params = rcgen::CertificateParams::default();
-        params.distinguished_name.push(rcgen::DnType::CommonName, format!("roll secrets {} ({project})", n.name));
-        params.distinguished_name.push(rcgen::DnType::OrganizationName, "roll");
-        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
-        params.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign, rcgen::KeyUsagePurpose::CrlSign, rcgen::KeyUsagePurpose::DigitalSignature];
-        // The CA itself is limited to its domains, so a client that trusts it trusts nothing else.
-        params.name_constraints = Some(rcgen::NameConstraints {
-            permitted_subtrees: policy.domains.iter().map(|d| rcgen::GeneralSubtree::DnsName(d.clone())).collect(),
-            excluded_subtrees: vec![],
-        });
-        // IP addresses: any, where the policy allows them; otherwise none, so a client that trusts
-        // the CA refuses an IP certificate even if one were made.
-        let any_ip = [rcgen::GeneralSubtree::IpAddress(rcgen::CidrSubnet::V4([0; 4], [0; 4])), rcgen::GeneralSubtree::IpAddress(rcgen::CidrSubnet::V6([0; 16], [0; 16]))];
-        if let Some(nc) = params.name_constraints.as_mut() {
-            if policy.allow_ip { nc.permitted_subtrees.extend(any_ip) } else { nc.excluded_subtrees.extend(any_ip) }
-        }
-        let now = time::OffsetDateTime::now_utc();
-        params.not_before = now - time::Duration::minutes(1);
-        params.not_after = now + time::Duration::days(3650);
-        params.serial_number = Some(rcgen::SerialNumber::from_slice(&serial()));
+        let mut subject = rcgen::DistinguishedName::new();
+        subject.push(rcgen::DnType::CommonName, format!("roll secrets {} ({project})", n.name));
+        subject.push(rcgen::DnType::OrganizationName, "roll");
+        let params = ca_params(subject, &policy, ROOT_DAYS);
         let cert = params.self_signed(&key).map_err(|e| Error::Internal(format!("a CA's certificate: {e}")))?;
         let (certificate, csr) = if n.intermediate { (String::new(), Some(request(params, &cert, &key)?)) } else { (cert.pem(), None) };
         let id = names::new_id("ca", 16);
         let sealed = dek.seal(&aad(project, &id), &Value::new(key.serialize_pem()));
         let at = self.db.now_ms()?;
         let status = if n.intermediate { "pending" } else { "active" };
-        let ca = Ca { id: id.clone(), name: n.name, certificate, status, intermediate: n.intermediate, csr, ca_chain: None, unconstrained: false, policy, created_at: at, created_by: caller.made_by().to_string() };
+        let ca = Ca { id: id.clone(), name: n.name, certificate, status, intermediate: n.intermediate, csr, ca_chain: None, unconstrained: false, generation: 1, cross_signed: None, previous: vec![], policy, created_at: at, created_by: caller.made_by().to_string() };
         self.db.write(|c| {
             if c.query_row("SELECT 1 FROM cas WHERE project_id = ? AND name = ?", [project, &ca.name], |_| Ok(())).optional()?.is_some() {
                 return Err(Error::Conflict("exists", format!("a CA named {} exists", ca.name)));
@@ -1050,6 +1123,102 @@ impl Secrets {
         self.cas(project, caller)?.into_iter().find(|c| c.id == id).ok_or_else(|| Error::NotFound(format!("no CA {id}")))
     }
 
+    /// Renew a root: a new self-signed certificate with the same subject and policy, for `days`
+    /// (ten years by default), on the same key or, with `rekey`, a new one. With the same key,
+    /// what it signed verifies against either certificate. With a new key, the old key signs the
+    /// new one's certificate (served in `ca_chain` while the old root lasts) and the new key the
+    /// old root's, and the old key is kept until its certificate ends, signing its own leaves' CRL
+    /// and OCSP answers. Audited; intermediates renew through [`Secrets::install_chain`].
+    pub fn renew_ca(&self, project: &str, id: &str, req: Renew, caller: &Caller) -> Result<Ca> {
+        caller.need(Action::Admin, &Scope::project(project))?;
+        let dek = self.project(project)?;
+        let days = req.days.unwrap_or(ROOT_DAYS as u32);
+        if !(1..=ROOT_DAYS as u32).contains(&days) {
+            return Err(Error::BadRequest(format!("days is 1–{ROOT_DAYS} (ten years, a root's default)")));
+        }
+        type Row = (String, String, Vec<u8>, String, Option<String>, Option<String>, Option<i64>);
+        let row: Option<Row> = self.db.read(|c| {
+            c.query_row("SELECT name, certificate, private_key, policy, csr, chain, generation FROM cas WHERE id = ? AND project_id = ?", [id, project], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+            })
+            .optional()
+        })?;
+        let (name, before, sealed, policy, csr, parents, generation) = row.ok_or_else(|| Error::NotFound(format!("no CA {id}")))?;
+        if csr.is_some() || parents.is_some() || before.is_empty() {
+            return Err(Error::Conflict("intermediate", format!("{name} is an intermediate: it renews when its parent signs it again (PUT …/cas/{id}/chain)")));
+        }
+        let policy: Policy = serde_json::from_str(&policy).map_err(|_| Error::Internal("a CA's policy isn't JSON".into()))?;
+        let old_key = rcgen::KeyPair::from_pem(dek.open(&aad(project, id), &sealed)?.expose()).map_err(|e| Error::Internal(format!("the CA's key: {e}")))?;
+        let (subject, old_end) = {
+            let (_, pem) = x509_parser::pem::parse_x509_pem(before.as_bytes()).map_err(|_| Error::Internal("the CA's certificate doesn't parse".into()))?;
+            let (_, old) = x509_parser::parse_x509_certificate(&pem.contents).map_err(|_| Error::Internal("the CA's certificate doesn't parse".into()))?;
+            (subject_of(old.subject())?, old.validity().not_after.timestamp() * 1000)
+        };
+        let params = ca_params(subject.clone(), &policy, i64::from(days));
+        let end = (params.not_after.unix_timestamp_nanos() / 1_000_000) as i64;
+        let at = self.db.now_ms()?;
+        let generation = generation.unwrap_or(1).max(1) as u32;
+        if !req.rekey {
+            let renewed = params.self_signed(&old_key).map_err(|e| Error::Internal(format!("a CA's certificate: {e}")))?.pem();
+            let summary = format!("renewed root CA {name} on the same key until {}: what it signed verifies against either certificate", chrono_day(end));
+            self.db.write(|c| {
+                if c.execute("UPDATE cas SET certificate = ? WHERE id = ? AND project_id = ? AND certificate = ?", params![renewed, id, project, before])? == 0 {
+                    return Err(Error::Conflict("changed", format!("{name} changed while it was renewed: try again")));
+                }
+                audit::record(c, self.keys()?, project, caller, "ca.renew", None, None, &[], &summary, at)
+            })?;
+        } else {
+            let new_key = rcgen::KeyPair::generate().map_err(|e| Error::Internal(format!("a CA's key: {e}")))?;
+            let renewed = params.self_signed(&new_key).map_err(|e| Error::Internal(format!("a CA's certificate: {e}")))?;
+            let old_live = old_end > at;
+            // The new key's certificate as the old root signs it, no longer than that root lasts.
+            let cross_new = if old_live {
+                let old_issuer = rcgen::Issuer::from_ca_cert_pem(&before, &old_key).map_err(|e| Error::Internal(format!("the CA's certificate: {e}")))?;
+                let mut p = ca_params(subject.clone(), &policy, i64::from(days));
+                p.not_after = p.not_after.min(time::OffsetDateTime::from_unix_timestamp(old_end / 1000).map_err(|_| Error::Internal("a CA's end".into()))?);
+                Some(p.signed_by(&new_key, &old_issuer).map_err(|e| Error::Internal(format!("cross-signing: {e}")))?.pem())
+            } else {
+                None
+            };
+            // The old root's certificate as the new key signs it, for clients that trust only the
+            // new root and still meet leaves the old key signed.
+            let cross_old = if old_live {
+                let new_issuer = rcgen::Issuer::from_params(&params, &new_key);
+                let mut p = ca_params(subject, &policy, i64::from(days));
+                p.not_after = time::OffsetDateTime::from_unix_timestamp(old_end / 1000).map_err(|_| Error::Internal("a CA's end".into()))?;
+                Some(p.signed_by(&old_key, &new_issuer).map_err(|e| Error::Internal(format!("cross-signing: {e}")))?.pem())
+            } else {
+                None
+            };
+            let next = generation + 1;
+            let old_sealed = dek.seal(&previous_aad(project, id, generation), &Value::new(old_key.serialize_pem()));
+            let new_sealed = dek.seal(&aad(project, id), &Value::new(new_key.serialize_pem()));
+            let summary = format!("renewed root CA {name} with a new key (its key {next}) until {}; the previous root, cross-signed both ways, stays until {}", chrono_day(end), chrono_day(old_end));
+            let renewed = renewed.pem();
+            self.db.write(|c| {
+                let n = c.execute(
+                    "UPDATE cas SET certificate = ?, private_key = ?, generation = ?, cross_signed = ? WHERE id = ? AND project_id = ? AND certificate = ?",
+                    params![renewed, new_sealed, next, cross_new, id, project, before],
+                )?;
+                if n == 0 {
+                    return Err(Error::Conflict("changed", format!("{name} changed while it was renewed: try again")));
+                }
+                // Keys whose certificates ended sign nothing still valid.
+                c.execute("DELETE FROM ca_previous WHERE ca_id = ? AND not_after <= ?", params![id, at])?;
+                if old_live {
+                    c.execute(
+                        "INSERT INTO ca_previous (ca_id, generation, certificate, private_key, cross_signed, not_after) VALUES (?, ?, ?, ?, ?, ?)",
+                        params![id, generation, before, old_sealed, cross_old, old_end],
+                    )?;
+                }
+                audit::record(c, self.keys()?, project, caller, "ca.renew", None, None, &[], &summary, at)
+            })?;
+        }
+        // This node's CRL and OCSP answers are signed again under the new certificate.
+        self.crls.lock().expect("crls").revoked(id);
+        self.cas(project, caller)?.into_iter().find(|c| c.id == id).ok_or_else(|| Error::NotFound(format!("no CA {id}")))
+    }
+
     /// Delete a CA no key links to (the certificates it signed stay valid until they expire).
     pub fn delete_ca(&self, project: &str, id: &str, caller: &Caller) -> Result<()> {
         caller.need(Action::Admin, &Scope::project(project))?;
@@ -1070,6 +1239,7 @@ impl Secrets {
             }
             c.execute("DELETE FROM cas WHERE id = ?", [id])?;
             c.execute("DELETE FROM ca_certs WHERE ca_id = ?", [id])?;
+            c.execute("DELETE FROM ca_previous WHERE ca_id = ?", [id])?;
             crate::acme::forget_ca(c, id)?;
             audit::record(c, self.keys()?, project, caller, "ca.delete", None, None, &[], &format!("deleted CA {name}"), now)
         })
@@ -1125,7 +1295,7 @@ impl Secrets {
         if live >= CSR_MAX {
             return Err(Error::Conflict("limit", format!("{ca_name} has {CSR_MAX} certificates from CSRs still valid: that's the most one CA keeps")));
         }
-        let params = leaf(ca.end, &names, minutes, ca_urls(&self.public_api, id))?;
+        let params = leaf(ca.end, &names, minutes, ca_urls(&self.public_api, id, ca.generation))?;
         let not_after = (params.not_after.unix_timestamp_nanos() / 1_000_000) as i64;
         let serial = hex(&serial_of(&params));
         let cert = rcgen::CertificateSigningRequestParams { params, public_key: csr.public_key }.signed_by(&issuer).map_err(|e| Error::BadRequest(format!("signing the CSR: {e}")))?;
@@ -1197,33 +1367,40 @@ impl Secrets {
     /// The CA's CRL (DER): the revoked certificates that haven't expired, good for an hour.
     /// Public: a CRL is what anyone checking a certificate fetches, so a signed one is kept for a
     /// minute rather than signed per request.
-    pub fn crl(&self, id: &str) -> Result<Arc<Vec<u8>>> {
+    pub fn crl(&self, id: &str, key: Option<u32>) -> Result<Arc<Vec<u8>>> {
         let now_ms = self.db.now_ms()?;
+        let kept = match key {
+            Some(g) => format!("{id}?g={g}"),
+            None => id.to_string(),
+        };
         let generation = {
             let cache = self.crls.lock().expect("crls");
-            if let Some((at, der)) = cache.signed.get(id)
+            if let Some((at, der)) = cache.signed.get(&kept)
                 && now_ms - at < 60_000
             {
                 return Ok(der.clone());
             }
             cache.revoked.get(id).copied().unwrap_or_default()
         };
-        let der = Arc::new(self.sign_crl(id, now_ms)?);
+        let der = Arc::new(self.sign_crl(id, key, now_ms)?);
         let mut cache = self.crls.lock().expect("crls");
         cache.signed.retain(|_, (at, _)| now_ms - *at < 60_000);
         // A revocation landed while this one was read: serve it once, keep none.
         if cache.revoked.get(id).copied().unwrap_or_default() == generation {
-            cache.signed.insert(id.to_string(), (now_ms, der.clone()));
+            cache.signed.insert(kept, (now_ms, der.clone()));
         }
         Ok(der)
     }
 
-    fn sign_crl(&self, id: &str, now_ms: i64) -> Result<Vec<u8>> {
+    /// Signed by the key a leaf names (`key`, its CRL's `?g=`; the first key's without one), so
+    /// its revocations check against the root that signed it.
+    fn sign_crl(&self, id: &str, key: Option<u32>, now_ms: i64) -> Result<Vec<u8>> {
         let revoked: Vec<(String, i64, Option<i64>)> =
             self.db.read(|c| Ok::<_, Error>(c.query("SELECT serial, revoked_at, reason FROM ca_certs WHERE ca_id = ? AND revoked_at IS NOT NULL AND not_after >= ? ORDER BY serial", params![id, now_ms], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?))?;
         let ca = self.pki()?.open(id).map_err(|_| Error::NotFound(format!("no CA {id}")))?;
-        let ca_key = rcgen::KeyPair::from_pem(ca.key.expose()).map_err(|e| Error::Internal(format!("the CA's key: {e}")))?;
-        let issuer = rcgen::Issuer::from_ca_cert_pem(&ca.certificate, &ca_key).map_err(|e| Error::Internal(format!("the CA's certificate: {e}")))?;
+        let (certificate, key) = ca.generation(Some(key.unwrap_or(1)));
+        let ca_key = rcgen::KeyPair::from_pem(key.expose()).map_err(|e| Error::Internal(format!("the CA's key: {e}")))?;
+        let issuer = rcgen::Issuer::from_ca_cert_pem(certificate, &ca_key).map_err(|e| Error::Internal(format!("the CA's certificate: {e}")))?;
         let now = time::OffsetDateTime::now_utc();
         let at = |ms: i64| time::OffsetDateTime::from_unix_timestamp(ms / 1000).unwrap_or(now);
         let params = rcgen::CertificateRevocationListParams {
@@ -1270,3 +1447,48 @@ fn crl_reason(code: Option<i64>) -> Option<rcgen::RevocationReason> {
     })
 }
 
+
+/// A root's lifetime, made or renewed, in days: ten years.
+const ROOT_DAYS: i64 = 3650;
+
+/// A CA certificate's parameters: `subject`, a CA for no deeper path, limited to the policy's
+/// domains (and IP addresses only where allowed), from now for `days`.
+fn ca_params(subject: rcgen::DistinguishedName, policy: &Policy, days: i64) -> rcgen::CertificateParams {
+    let mut params = rcgen::CertificateParams::default();
+    params.distinguished_name = subject;
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
+    params.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign, rcgen::KeyUsagePurpose::CrlSign, rcgen::KeyUsagePurpose::DigitalSignature];
+    // The CA itself is limited to its domains, so a client that trusts it trusts nothing else.
+    let mut nc = rcgen::NameConstraints { permitted_subtrees: policy.domains.iter().map(|d| rcgen::GeneralSubtree::DnsName(d.clone())).collect(), excluded_subtrees: vec![] };
+    // IP addresses: any, where the policy allows them; otherwise none, so a client that trusts
+    // the CA refuses an IP certificate even if one were made.
+    let any_ip = [rcgen::GeneralSubtree::IpAddress(rcgen::CidrSubnet::V4([0; 4], [0; 4])), rcgen::GeneralSubtree::IpAddress(rcgen::CidrSubnet::V6([0; 16], [0; 16]))];
+    if policy.allow_ip { nc.permitted_subtrees.extend(any_ip) } else { nc.excluded_subtrees.extend(any_ip) }
+    params.name_constraints = Some(nc);
+    let now = time::OffsetDateTime::now_utc();
+    params.not_before = now - time::Duration::minutes(1);
+    params.not_after = now + time::Duration::days(days);
+    params.serial_number = Some(rcgen::SerialNumber::from_slice(&serial()));
+    params
+}
+
+/// A certificate's subject, attribute for attribute and in its own string types, so a renewed
+/// root's subject is the one its leaves name as their issuer.
+fn subject_of(name: &x509_parser::x509::X509Name<'_>) -> Result<rcgen::DistinguishedName> {
+    use x509_parser::der_parser::asn1_rs::Tag;
+    let bad = || Error::Internal("the CA's subject isn't one roll renews".into());
+    let mut dn = rcgen::DistinguishedName::new();
+    for rdn in name.iter() {
+        for a in rdn.iter() {
+            let oid: Vec<u64> = a.attr_type().iter().ok_or_else(bad)?.collect();
+            let text = std::str::from_utf8(a.attr_value().data).map_err(|_| bad())?;
+            let value = match a.attr_value().header.tag() {
+                Tag::PrintableString => rcgen::DnValue::PrintableString(text.try_into().map_err(|_| bad())?),
+                Tag::Utf8String => rcgen::DnValue::Utf8String(text.to_string()),
+                _ => return Err(bad()),
+            };
+            dn.push(rcgen::DnType::from_oid(&oid), value);
+        }
+    }
+    Ok(dn)
+}

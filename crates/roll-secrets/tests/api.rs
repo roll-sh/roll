@@ -6488,6 +6488,62 @@ impl roll_secrets::intercept::BoundHosts for FakeBound {
 }
 
 #[tokio::test]
+async fn a_renewed_root_keeps_its_old_leaves_verifying() {
+    use x509_parser::prelude::*;
+    let api = Api::new().await;
+    api.secrets.set_public_api("https://roll.example".into());
+    let ca = api.ok(Method::POST, "/cas", Some(json!({ "name": "mesh", "domains": ["svc.internal"] }))).await;
+    let id = ca["id"].as_str().unwrap().to_string();
+    let device = rcgen::KeyPair::generate().unwrap();
+    let csr = rcgen::CertificateParams::new(vec!["api.svc.internal".to_string()]).unwrap().serialize_request(&device).unwrap().pem().unwrap();
+    let sign = || api.ok(Method::POST, &format!("/cas/{id}/sign"), Some(json!({ "csr": csr, "days": 30 })));
+    let der = |pem: &str| x509_parser::pem::Pem::iter_from_buffer(pem.as_bytes()).map(|p| rustls_pki_types::CertificateDer::from(p.unwrap().contents)).collect::<Vec<_>>();
+    // Whether `leaf` verifies for a client that trusts `root` alone, given `through`.
+    let verifies = |leaf: &str, root: &str, through: &str| {
+        let (leaf, root, through) = (der(leaf).remove(0), der(root).remove(0), der(through));
+        let anchors = [webpki::anchor_from_trusted_cert(&root).unwrap()];
+        let ee = webpki::EndEntityCert::try_from(&leaf).unwrap();
+        ee.verify_for_usage(webpki::ALL_VERIFICATION_ALGS, &anchors, &through, rustls_pki_types::UnixTime::now(), webpki::KeyUsage::server_auth(), None, None).is_ok()
+    };
+    let first_root = ca["certificate"].as_str().unwrap().to_string();
+    let old_leaf = sign().await["certificate"].as_str().unwrap().to_string();
+
+    // The same key: a new certificate (a new serial, the same subject), and the old leaf verifies
+    // against it.
+    let same = api.ok(Method::POST, &format!("/cas/{id}/renew"), Some(json!({}))).await;
+    let same_root = same["certificate"].as_str().unwrap().to_string();
+    assert!(same_root != first_root && same["generation"] == 1 && same.get("cross_signed").is_none(), "{same}");
+    assert!(verifies(&old_leaf, &same_root, ""), "the same key verifies what it signed");
+
+    // A new key: cross-signed both ways, the old key kept for its leaves.
+    let new = api.ok(Method::POST, &format!("/cas/{id}/renew"), Some(json!({ "rekey": true }))).await;
+    let new_root = new["certificate"].as_str().unwrap().to_string();
+    let (cross_new, cross_old) = (new["cross_signed"].as_str().unwrap(), new["previous"][0]["cross_signed"].as_str().unwrap());
+    assert_eq!((new["generation"].clone(), new["previous"][0]["certificate"].as_str()), (json!(2), Some(same_root.as_str())));
+    assert!(verifies(&old_leaf, &same_root, ""), "clients that pinned the old root: its leaves until they end");
+    assert!(!verifies(&old_leaf, &new_root, ""), "the new key didn't sign it");
+    assert!(verifies(&old_leaf, &new_root, cross_old), "clients that moved: through the old root as the new key signed it");
+    let signed = sign().await;
+    let new_leaf = signed["certificate"].as_str().unwrap();
+    assert_eq!(signed["ca_chain"].as_str().unwrap(), format!("{cross_new}{same_root}"), "served while the old root lasts");
+    assert!(verifies(new_leaf, &new_root, ""), "clients that moved");
+    assert!(verifies(new_leaf, &same_root, signed["ca_chain"].as_str().unwrap()), "clients that pinned the old root, through ca_chain");
+    // Each key signs its own leaves' CRL: a new leaf names the new key's (`?g=2`).
+    let (_, leaf) = parse_x509_pem(new_leaf.as_bytes()).unwrap();
+    let (_, leaf) = parse_x509_certificate(&leaf.contents).unwrap();
+    assert!(format!("{:?}", leaf.extensions()).contains(&format!("https://roll.example/v1/secrets/crl/{id}?g=2")));
+    for (g, root) in [(None, &same_root), (Some(2), &new_root)] {
+        let crl = api.secrets.crl(&id, g).unwrap();
+        let (_, crl) = parse_x509_crl(&crl).unwrap();
+        let (_, root) = parse_x509_pem(root.as_bytes()).unwrap();
+        let (_, root) = parse_x509_certificate(&root.contents).unwrap();
+        crl.verify_signature(root.public_key()).expect("signed by the key whose leaves it lists");
+    }
+    let audit = api.ok(Method::GET, "/audit", None).await.to_string();
+    assert!(audit.contains("renewed root CA mesh on the same key") && audit.contains("renewed root CA mesh with a new key (its key 2)"), "{audit}");
+}
+
+#[tokio::test]
 async fn an_interception_ca_names_only_its_consumers_bound_hosts_and_ends_with_it() {
     use roll_secrets::Error;
     use std::time::Duration;
@@ -7010,6 +7066,113 @@ async fn an_encryption_key_encrypts_for_apps_and_never_leaves_roll() {
     assert_eq!(api.call(Method::DELETE, "/transit/cards", None).await.0, StatusCode::BAD_REQUEST);
     assert_eq!(api.call(Method::DELETE, "/transit/cards?confirm=cards", None).await.0, StatusCode::NO_CONTENT);
     assert_eq!(open(&ct2, "order:42").await.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn rsa_and_ecdsa_keys_sign_for_jwt_tooling_across_a_rotation() {
+    use base64::Engine;
+    use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+    let api = Api::new().await;
+    let raw = |sig: &Value| URL_SAFE_NO_PAD.decode(sig.as_str().unwrap().rsplit(':').next().unwrap()).unwrap();
+    // The public key from …/public, as an outside verifier holds it (SPKI's key bits).
+    let public = |all: &Value, v: usize| {
+        let spki = STANDARD.decode(all[v - 1]["public_key"].as_str().unwrap()).unwrap();
+        let (_, info) = <x509_parser::x509::SubjectPublicKeyInfo as x509_parser::prelude::FromDer<_>>::from_der(&spki).unwrap();
+        info.subject_public_key.data.to_vec()
+    };
+    let token = b"eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ0ZXN0In0";
+    let k = api.ok(Method::POST, "/transit", Some(json!({ "name": "jwt-rsa", "type": "rsa-2048" }))).await;
+    assert_eq!((k["type"].as_str(), &k["auto_rotate_period"]), (Some("rsa-2048"), &json!(0)));
+    // RS256 and PS256 signatures, each checked by ring (another implementation than roll's aws-lc)
+    // against the exported public key: what a JWT library does.
+    let rs = api.ok(Method::POST, "/transit/jwt-rsa/sign", Some(json!({ "input": b64(token), "signature_algorithm": "pkcs1v15" }))).await["signature"].clone();
+    let ps = api.ok(Method::POST, "/transit/jwt-rsa/sign", Some(json!({ "input": b64(token), "hash_algorithm": "sha2-512" }))).await["signature"].clone();
+    let pk = api.ok(Method::GET, "/transit/jwt-rsa/public", None).await;
+    assert_eq!((pk[0]["jwk"]["kty"].as_str(), pk[0]["jwk"]["kid"].as_str()), (Some("RSA"), Some("jwt-rsa:v1")));
+    ring::signature::UnparsedPublicKey::new(&ring::signature::RSA_PKCS1_2048_8192_SHA256, public(&pk, 1)).verify(token, &raw(&rs)).expect("RS256");
+    ring::signature::UnparsedPublicKey::new(&ring::signature::RSA_PSS_2048_8192_SHA512, public(&pk, 1)).verify(token, &raw(&ps)).expect("PS512, PSS being the default");
+    // OAEP from outside (the rsa crate, with the context as its label) opens in roll.
+    let outside = {
+        use rsa::pkcs8::DecodePublicKey;
+        let key = rsa::RsaPublicKey::from_public_key_pem(pk[0]["pem"].as_str().unwrap()).unwrap();
+        key.encrypt(&mut rand::thread_rng(), rsa::Oaep::new_with_label::<sha2::Sha256, _>("order:42"), b"a data key").unwrap()
+    };
+    let opened = api.ok(Method::POST, "/transit/jwt-rsa/decrypt", Some(json!({ "ciphertext": format!("roll:v1:{}", URL_SAFE_NO_PAD.encode(&outside)), "context": "order:42" }))).await;
+    assert_eq!(opened["plaintext"], b64(b"a data key"));
+    let (s, _) = api.call(Method::POST, "/transit/jwt-rsa/encrypt", Some(json!({ "plaintext": b64(&[0u8; 191]) }))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "past OAEP's limit for 2048 bits");
+    // Across a rotation the old signature still verifies, the new one is v2's, and retiring v1
+    // stops it.
+    assert_eq!(api.ok(Method::POST, "/transit/jwt-rsa/rotate", None).await["latest_version"], 2);
+    let check = |sig: Value, how: Value| {
+        let mut body = json!({ "input": b64(token), "signature": sig });
+        body.as_object_mut().unwrap().extend(how.as_object().unwrap().clone());
+        api.ok(Method::POST, "/transit/jwt-rsa/verify", Some(body))
+    };
+    assert_eq!(check(rs.clone(), json!({ "signature_algorithm": "pkcs1v15" })).await["valid"], true);
+    assert_eq!(check(rs.clone(), json!({})).await["valid"], false, "checked as PSS, it isn't one");
+    let rs2 = api.ok(Method::POST, "/transit/jwt-rsa/sign", Some(json!({ "input": b64(token), "signature_algorithm": "pkcs1v15" }))).await["signature"].clone();
+    assert!(rs2.as_str().unwrap().starts_with("roll:v2:"));
+    let pk = api.ok(Method::GET, "/transit/jwt-rsa/public", None).await;
+    ring::signature::UnparsedPublicKey::new(&ring::signature::RSA_PKCS1_2048_8192_SHA256, public(&pk, 2)).verify(token, &raw(&rs2)).expect("v2's key");
+    api.ok(Method::PATCH, "/transit/jwt-rsa", Some(json!({ "min_decrypt_version": 2 }))).await;
+    assert_eq!(check(rs, json!({ "signature_algorithm": "pkcs1v15" })).await["valid"], false, "a retired version");
+
+    // ECDSA P-256: ES256 as a JWS carries it (r ‖ s) and as DER.
+    api.ok(Method::POST, "/transit", Some(json!({ "name": "jwt-ec", "type": "ecdsa-p256" }))).await;
+    let jws = api.ok(Method::POST, "/transit/jwt-ec/sign", Some(json!({ "input": b64(token), "marshaling_algorithm": "jws" }))).await["signature"].clone();
+    let der = api.ok(Method::POST, "/transit/jwt-ec/sign", Some(json!({ "input": b64(token) }))).await["signature"].clone();
+    let pk = api.ok(Method::GET, "/transit/jwt-ec/public", None).await;
+    let jwk = &pk[0]["jwk"];
+    assert_eq!((jwk["crv"].as_str(), jwk["alg"].as_str(), raw(&jws).len()), (Some("P-256"), Some("ES256"), 64));
+    let point = [vec![4u8], URL_SAFE_NO_PAD.decode(jwk["x"].as_str().unwrap()).unwrap(), URL_SAFE_NO_PAD.decode(jwk["y"].as_str().unwrap()).unwrap()].concat();
+    assert_eq!(point, public(&pk, 1), "the JWK and the PEM are the same key");
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ECDSA_P256_SHA256_FIXED, &point).verify(token, &raw(&jws)).expect("ES256 (JWS)");
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ECDSA_P256_SHA256_ASN1, &point).verify(token, &raw(&der)).expect("ES256 (DER)");
+    api.ok(Method::POST, "/transit/jwt-ec/rotate", None).await;
+    let verify = |sig: &Value, m: &str| api.ok(Method::POST, "/transit/jwt-ec/verify", Some(json!({ "input": b64(token), "signature": sig, "marshaling_algorithm": m })));
+    assert_eq!((verify(&jws, "jws").await["valid"].clone(), verify(&der, "asn1").await["valid"].clone()), (json!(true), json!(true)), "v1's, after the rotation");
+    // What a key of each type doesn't do is a 400 that says so.
+    for (path, body) in [
+        ("/transit/jwt-ec/encrypt", json!({ "plaintext": b64(b"x") })),
+        ("/transit/jwt-ec/hmac", json!({ "input": b64(b"x") })),
+        ("/transit/jwt-ec/sign", json!({ "input": b64(b"x"), "signature_algorithm": "pss" })),
+        ("/transit/jwt-rsa/sign", json!({ "input": b64(b"x"), "hash_algorithm": "sha1" })),
+        ("/transit", json!({ "name": "brought", "type": "rsa-2048", "key": b64(&[1u8; 32]) })),
+    ] {
+        assert_eq!(api.call(Method::POST, path, Some(body)).await.0, StatusCode::BAD_REQUEST, "{path}");
+    }
+    let aes = api.ok(Method::POST, "/transit", Some(json!({ "name": "plain" }))).await;
+    assert_eq!(aes["type"], "aes256-gcm96");
+    assert_eq!(api.call(Method::POST, "/transit/plain/sign", Some(json!({ "input": b64(b"x"), "hash_algorithm": "sha2-256" }))).await.0, StatusCode::BAD_REQUEST, "Ed25519 takes no options");
+    assert!(!api.ok(Method::GET, "/transit", None).await.to_string().contains("PRIVATE KEY"));
+}
+
+#[tokio::test]
+async fn an_encryption_key_rotates_on_its_schedule() {
+    let api = Api::new().await;
+    assert_eq!(api.call(Method::POST, "/transit", Some(json!({ "name": "tokens", "auto_rotate_period": "30m" }))).await.0, StatusCode::BAD_REQUEST, "an hour at least, as Vault's");
+    let k = api.ok(Method::POST, "/transit", Some(json!({ "name": "tokens", "type": "ecdsa-p256", "auto_rotate_period": "24h" }))).await;
+    assert_eq!(k["auto_rotate_period"], 86_400);
+    let next = k["next_rotation"].as_i64().unwrap();
+    assert_eq!(next, k["versions"][0]["created_at"].as_i64().unwrap() + 86_400_000);
+    assert_eq!(api.secrets.sweep_transit_rotations().unwrap(), 0, "not due");
+    // A day on: due. Another node's claim holds it off; once that's the sweeper's own, it rotates.
+    let back = |ms: i64, claim: Option<i64>| api.db.write(move |c| c.execute("UPDATE transit_keys SET next_rotation = next_rotation - ?, rotate_claim = ?", code_sql::params![ms, claim]));
+    back(86_400_001, Some(api.db.now_ms().unwrap())).unwrap();
+    assert_eq!(api.secrets.sweep_transit_rotations().unwrap(), 0, "claimed by another node");
+    back(0, None).unwrap();
+    assert_eq!(api.secrets.sweep_transit_rotations().unwrap(), 1);
+    let k = api.ok(Method::GET, "/transit", None).await[0].clone();
+    assert_eq!(k["latest_version"], 2);
+    assert!(k["next_rotation"].as_i64().unwrap() > next, "the next is a period from now");
+    assert_eq!(api.secrets.sweep_transit_rotations().unwrap(), 0, "once");
+    let audit = api.ok(Method::GET, "/audit", None).await;
+    assert!(audit.to_string().contains("rotated encryption key tokens on its schedule (every 1 day), version 2"), "{audit}");
+    // Off, and back on by duration in seconds.
+    let k = api.ok(Method::PATCH, "/transit/tokens", Some(json!({ "auto_rotate_period": 0 }))).await;
+    assert!(k["auto_rotate_period"] == 0 && k.get("next_rotation").is_none(), "{k}");
+    assert_eq!(api.ok(Method::PATCH, "/transit/tokens", Some(json!({ "auto_rotate_period": 7200 }))).await["auto_rotate_period"], 7200);
 }
 
 #[tokio::test]

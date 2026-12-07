@@ -24,9 +24,16 @@
 //!   framing), so anyone with the public key (`…/public`: raw, PEM, JWK) verifies it with a stock
 //!   Ed25519 library. Signing and HMAC are `write`; checking a signature is `read` (a public
 //!   key's job); checking an HMAC is `write`, since it answers guesses about the input.
+//! - A key can instead be RSA (2048, 3072, 4096) or ECDSA P-256 (`type`, as Vault's transit names
+//!   them; transit_asym.rs): each version a private key made here, signing RS256/PS256 or ES256
+//!   (and RSA encrypting with OAEP), on aws-lc (its FIPS module in a FIPS build).
+//! - `auto_rotate_period` rotates a key on a schedule (an hour at least, as Vault's): the sweeper
+//!   claims a due key in a write, makes the version, then adds it in a second write, audited.
 
 use crate::access::{Action, Caller, Scope};
 use crate::crypto::{open_with, seal_with};
+pub use crate::transit_asym::{KeyType, SignOptions};
+use crate::transit_asym as asym;
 use crate::{Error, Result, Secrets, Value, audit, names};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -80,6 +87,13 @@ pub struct KeyVersion {
 pub struct TransitKey {
     pub id: String,
     pub name: String,
+    #[serde(rename = "type")]
+    pub key_type: KeyType,
+    /// Seconds between automatic rotations; 0 when it rotates only by hand.
+    pub auto_rotate_period: u64,
+    /// When the sweeper next rotates it (unix ms), with a period.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_rotation: Option<i64>,
     pub latest_version: u32,
     pub min_decrypt_version: u32,
     pub versions: Vec<KeyVersion>,
@@ -196,12 +210,13 @@ fn failed<T>(out: &Result<Vec<Item<T>>>, given: usize) -> usize {
 struct Opened {
     id: String,
     project: String,
+    kind: KeyType,
     dek: crate::crypto::Dek,
     stored: Vec<Stored>,
     min: u32,
     /// (Vault version, roll version) for keys brought from Vault.
     vault: Vec<(u32, u32)>,
-    open: std::cell::RefCell<Vec<(u32, zeroize::Zeroizing<[u8; 32]>)>>,
+    open: std::cell::RefCell<Vec<(u32, zeroize::Zeroizing<Vec<u8>>)>>,
 }
 
 impl Opened {
@@ -209,8 +224,8 @@ impl Opened {
         self.stored.last().expect("a key has a version").v
     }
 
-    /// A version's key, opened once per call.
-    fn open(&self, v: u32) -> Result<zeroize::Zeroizing<[u8; 32]>> {
+    /// A version's bytes, opened once per call: 32 for AES, a PKCS#8 private key otherwise.
+    fn open_bytes(&self, v: u32) -> Result<zeroize::Zeroizing<Vec<u8>>> {
         if let Some((_, k)) = self.open.borrow().iter().find(|(n, _)| *n == v) {
             return Ok(k.clone());
         }
@@ -218,10 +233,19 @@ impl Opened {
         let s = self.stored.iter().find(|s| s.v == v).ok_or_else(|| Error::BadRequest(format!("no version {v}")))?;
         let sealed = URL_SAFE_NO_PAD.decode(&s.key).map_err(|_| damaged())?;
         let raw = zeroize::Zeroizing::new(URL_SAFE_NO_PAD.decode(self.dek.open(&version_aad(&self.project, &self.id, v), &sealed)?.expose()).map_err(|_| damaged())?);
-        let key: [u8; 32] = raw.as_slice().try_into().map_err(|_| damaged())?;
-        let key = zeroize::Zeroizing::new(key);
-        self.open.borrow_mut().push((v, key.clone()));
-        Ok(key)
+        self.open.borrow_mut().push((v, raw.clone()));
+        Ok(raw)
+    }
+
+    /// An AES version's 32 bytes.
+    fn open(&self, v: u32) -> Result<zeroize::Zeroizing<[u8; 32]>> {
+        let raw = self.open_bytes(v)?;
+        let key: [u8; 32] = raw.as_slice().try_into().map_err(|_| Error::Internal("a key version is damaged".into()))?;
+        Ok(zeroize::Zeroizing::new(key))
+    }
+
+    fn aes(&self) -> bool {
+        self.kind == KeyType::Aes256Gcm96
     }
 
     fn latest(&self) -> Result<(u32, zeroize::Zeroizing<[u8; 32]>)> {
@@ -229,9 +253,9 @@ impl Opened {
         Ok((v, self.open(v)?))
     }
 
-    /// Every version, opened (a backup, the public keys).
-    fn all(&self) -> Result<Vec<(u32, zeroize::Zeroizing<[u8; 32]>)>> {
-        self.stored.iter().map(|s| Ok((s.v, self.open(s.v)?))).collect()
+    /// Every version's bytes, opened (a backup, the public keys).
+    fn all(&self) -> Result<Vec<(u32, zeroize::Zeroizing<Vec<u8>>)>> {
+        self.stored.iter().map(|s| Ok((s.v, self.open_bytes(s.v)?))).collect()
     }
 
     /// Whether a version still decrypts and checks signatures.
@@ -239,14 +263,23 @@ impl Opened {
         v >= self.min && self.stored.iter().any(|s| s.v == v)
     }
 
-    fn version(&self, v: u32) -> Result<zeroize::Zeroizing<[u8; 32]>> {
+    fn check_version(&self, v: u32) -> Result<()> {
         if v < self.min {
             return Err(Error::BadRequest(format!("version {v} is retired (the oldest that decrypts is {})", self.min)));
         }
+        Ok(())
+    }
+
+    fn version(&self, v: u32) -> Result<zeroize::Zeroizing<[u8; 32]>> {
+        self.check_version(v)?;
         self.open(v)
     }
 
     fn encrypt(&self, plain: &[u8], context: Option<&str>) -> Result<String> {
+        if !self.aes() {
+            let v = self.latest_version();
+            return Ok(format!("roll:v{v}:{}", URL_SAFE_NO_PAD.encode(asym::encrypt(self.kind, &self.open_bytes(v)?, plain, context)?)));
+        }
         let (v, key) = self.latest()?;
         Ok(format!("roll:v{v}:{}", URL_SAFE_NO_PAD.encode(seal_with(&key, &data_aad(context), plain))))
     }
@@ -256,6 +289,10 @@ impl Opened {
             return self.decrypt_vault(rest, context);
         }
         let (v, raw) = parse(ct)?;
+        if !self.aes() {
+            self.check_version(v)?;
+            return asym::decrypt(self.kind, &self.open_bytes(v)?, &raw, context);
+        }
         let key = self.version(v)?;
         open_with(&key, &data_aad(context), &raw).map_err(|_| Error::BadRequest("the ciphertext doesn't open under this key and context".into()))
     }
@@ -274,29 +311,49 @@ impl Opened {
         open_with(&key, "", &raw).map_err(|_| Error::BadRequest("the ciphertext doesn't open under this key".into()))
     }
 
-    fn sign(&self, input: &[u8]) -> Result<String> {
+    fn sign(&self, input: &[u8], o: &SignOptions) -> Result<String> {
+        if !self.aes() {
+            let v = self.latest_version();
+            return Ok(format!("roll:v{v}:{}", URL_SAFE_NO_PAD.encode(asym::sign(self.kind, &self.open_bytes(v)?, o, input)?)));
+        }
+        asym::no_options(o)?;
         let (v, key) = self.latest()?;
         Ok(format!("roll:v{v}:{}", URL_SAFE_NO_PAD.encode(signer(&key)?.sign(input).as_ref())))
     }
 
     /// Whether `sig` is this key's signature of `input`. A malformed one is an error; one by a
     /// retired or unknown version doesn't verify.
-    fn verify(&self, input: &[u8], sig: &str) -> Result<bool> {
+    fn verify(&self, input: &[u8], sig: &str, o: &SignOptions) -> Result<bool> {
+        if self.aes() {
+            asym::no_options(o)?;
+        }
         let (v, raw) = parse(sig)?;
         if !self.usable(v) {
             return Ok(false);
+        }
+        if !self.aes() {
+            return asym::verify(self.kind, &self.open_bytes(v)?, o, input, &raw);
         }
         let key = self.open(v)?;
         let public = ring::signature::KeyPair::public_key(&signer(&key)?).as_ref().to_vec();
         Ok(ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, public).verify(input, &raw).is_ok())
     }
 
+    fn hmac_only(&self) -> Result<()> {
+        if !self.aes() {
+            return Err(Error::BadRequest(format!("HMACs are an aes256-gcm96 key's: a {} key signs (…/sign)", self.kind.name())));
+        }
+        Ok(())
+    }
+
     fn hmac(&self, input: &[u8]) -> Result<String> {
+        self.hmac_only()?;
         let (v, key) = self.latest()?;
         Ok(format!("roll:v{v}:{}", URL_SAFE_NO_PAD.encode(ring::hmac::sign(&mac_key(&key), input).as_ref())))
     }
 
     fn hmac_verify(&self, input: &[u8], mac: &str) -> Result<bool> {
+        self.hmac_only()?;
         let (v, raw) = parse(mac)?;
         if !self.usable(v) {
             return Ok(false);
@@ -326,6 +383,18 @@ fn mac_key(key: &[u8; 32]) -> ring::hmac::Key {
 #[serde(deny_unknown_fields)]
 pub struct Input {
     pub input: String,
+    #[serde(default)]
+    pub hash_algorithm: Option<String>,
+    #[serde(default)]
+    pub signature_algorithm: Option<String>,
+    #[serde(default)]
+    pub marshaling_algorithm: Option<String>,
+}
+
+impl Input {
+    fn options(&self) -> SignOptions {
+        SignOptions { hash_algorithm: self.hash_algorithm.clone(), signature_algorithm: self.signature_algorithm.clone(), marshaling_algorithm: self.marshaling_algorithm.clone() }
+    }
 }
 
 /// An input and the signature (or HMAC) to check against it.
@@ -335,6 +404,26 @@ pub struct Signed {
     pub input: String,
     #[serde(alias = "hmac")]
     pub signature: String,
+    #[serde(default)]
+    pub hash_algorithm: Option<String>,
+    #[serde(default)]
+    pub signature_algorithm: Option<String>,
+    #[serde(default)]
+    pub marshaling_algorithm: Option<String>,
+}
+
+impl Signed {
+    fn options(&self) -> SignOptions {
+        SignOptions { hash_algorithm: self.hash_algorithm.clone(), signature_algorithm: self.signature_algorithm.clone(), marshaling_algorithm: self.marshaling_algorithm.clone() }
+    }
+}
+
+/// HMACs take no signing options.
+fn no_hmac_options(o: &SignOptions) -> Result<()> {
+    if o.hash_algorithm.is_some() || o.signature_algorithm.is_some() || o.marshaling_algorithm.is_some() {
+        return Err(Error::BadRequest("an HMAC is HMAC-SHA256: it takes no hash_algorithm, signature_algorithm or marshaling_algorithm".into()));
+    }
+    Ok(())
 }
 
 /// A version's public signing key, as raw base64, SPKI PEM and a JWK (`kid`: `<name>:v<version>`).
@@ -354,40 +443,129 @@ fn decode_input(i: &str) -> Result<Vec<u8>> {
     Ok(raw)
 }
 
+/// The shortest `auto_rotate_period`, Vault's: an hour.
+const PERIOD_MIN: u64 = 3600;
+/// The longest: Vault sets none; a century keeps every date in range.
+const PERIOD_MAX: u64 = 100 * 365 * 86_400;
+/// How long the sweeper's claim on a due key holds before another node may take it (an RSA-4096
+/// version takes seconds to make).
+const ROTATE_CLAIM_MS: i64 = 10 * 60_000;
+/// Who rotates a key on its schedule, in the audit log.
+const AUTO_ROTATION: &str = "roll:transit-auto-rotate";
+
+/// Vault's `auto_rotate_period`: seconds, or a duration such as `24h` or `30d` (`s`, `m`, `h`,
+/// `d`); 0 rotates only by hand.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum Period {
+    Seconds(u64),
+    Text(String),
+}
+
+impl Period {
+    pub fn seconds(&self) -> Result<u64> {
+        let bad = || Error::BadRequest("auto_rotate_period is seconds, or a duration such as 24h or 30d; 0 turns it off".into());
+        let s = match self {
+            Period::Seconds(n) => *n,
+            Period::Text(t) => {
+                let t = t.trim();
+                let (n, unit) = t.find(|c: char| !c.is_ascii_digit()).map_or((t, "s"), |i| t.split_at(i));
+                let n: u64 = n.parse().map_err(|_| bad())?;
+                n.checked_mul(match unit {
+                    "s" => 1,
+                    "m" => 60,
+                    "h" => 3600,
+                    "d" => 86_400,
+                    _ => return Err(bad()),
+                })
+                .ok_or_else(bad)?
+            }
+        };
+        if s != 0 && !(PERIOD_MIN..=PERIOD_MAX).contains(&s) {
+            return Err(Error::BadRequest("auto_rotate_period is an hour at least (as Vault's), a century at most, or 0 to turn it off".into()));
+        }
+        Ok(s)
+    }
+}
+
+/// What a new key is: its type and schedule (Vault's `type` and `auto_rotate_period`).
+#[derive(Debug, Default)]
+pub struct NewKey {
+    pub key_type: KeyType,
+    pub auto_rotate_period: u64,
+}
+
+/// A key's settings to change: either or both.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeyConfig {
+    #[serde(default)]
+    pub min_decrypt_version: Option<u32>,
+    #[serde(default)]
+    pub auto_rotate_period: Option<Period>,
+}
+
+const LISTED: &str = "id, name, versions, min_decrypt_version, created_at, created_by, key_type, auto_rotate_period, next_rotation";
+
+fn listed_row(r: &code_sql::Row<'_>) -> code_sql::Result<TransitKey> {
+    let versions: String = r.get(2)?;
+    let min: i64 = r.get(3)?;
+    let key_type = KeyType::from_column(r.get::<_, Option<String>>(6)?.as_deref()).unwrap_or_default();
+    let versions: Vec<KeyVersion> = serde_json::from_str::<Vec<Stored>>(&versions).unwrap_or_default().into_iter().map(|s| KeyVersion { version: s.v, created_at: s.at, imported: s.imported, vault_version: s.vault }).collect();
+    Ok(TransitKey {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        key_type,
+        auto_rotate_period: r.get::<_, Option<i64>>(7)?.unwrap_or(0).max(0) as u64,
+        next_rotation: r.get(8)?,
+        latest_version: versions.last().map_or(0, |v| v.version),
+        min_decrypt_version: min as u32,
+        versions,
+        created_at: r.get(4)?,
+        created_by: r.get(5)?,
+    })
+}
+
+/// When a key with `period` (seconds) rotates next after a version made at `at`; none without one.
+fn next_rotation(period: u64, at: i64) -> Option<i64> {
+    (period > 0).then(|| at.saturating_add(period as i64 * 1000))
+}
+
 impl Secrets {
     fn transit_open(&self, project: &str, name: &str) -> Result<Opened> {
         let dek = self.project(project)?;
-        let row: Option<(String, String, i64)> = self.db.read(|c| c.query_row("SELECT id, versions, min_decrypt_version FROM transit_keys WHERE project_id = ? AND name = ?", [project, name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional())?;
-        let (id, versions, min) = row.ok_or_else(|| Error::NotFound(format!("no key {name}")))?;
+        let row: Option<(String, String, i64, Option<String>)> =
+            self.db.read(|c| c.query_row("SELECT id, versions, min_decrypt_version, key_type FROM transit_keys WHERE project_id = ? AND name = ?", [project, name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).optional())?;
+        let (id, versions, min, kind) = row.ok_or_else(|| Error::NotFound(format!("no key {name}")))?;
         let stored: Vec<Stored> = serde_json::from_str(&versions).map_err(|_| Error::Internal("a key's versions aren't JSON".into()))?;
         if stored.is_empty() {
             return Err(Error::Internal("a key has no version".into()));
         }
         let vault = stored.iter().filter_map(|s| Some((s.vault?, s.v))).collect();
-        Ok(Opened { id, project: project.to_string(), dek, stored, min: min as u32, vault, open: Default::default() })
+        Ok(Opened { id, project: project.to_string(), kind: KeyType::from_column(kind.as_deref())?, dek, stored, min: min as u32, vault, open: Default::default() })
     }
 
     /// One key as listed, read from its row (an admin call's answer).
     fn transit_key(&self, project: &str, name: &str) -> Result<TransitKey> {
-        let row = self.db.read(|c| {
-            c.query_row("SELECT id, versions, min_decrypt_version, created_at, created_by FROM transit_keys WHERE project_id = ? AND name = ?", [project, name], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get(3)?, r.get(4)?))
-            })
-            .optional()
-        })?;
-        let (id, versions, min, created_at, created_by) = row.ok_or_else(|| Error::NotFound(format!("no key {name}")))?;
-        Ok(listed(id, name.to_string(), &versions, min, created_at, created_by))
+        let row = self.db.read(|c| c.query_row(&format!("SELECT {LISTED} FROM transit_keys WHERE project_id = ? AND name = ?"), [project, name], listed_row).optional())?;
+        row.ok_or_else(|| Error::NotFound(format!("no key {name}")))
     }
 
-    /// A new version's key, sealed for the store: random, or the one brought.
-    fn transit_version(&self, project: &str, id: &str, v: u32, brought: Option<&Brought>) -> Result<Stored> {
+    /// A new version's key, sealed for the store: random (AES), a fresh private key (RSA, ECDSA),
+    /// or the one brought.
+    fn transit_version(&self, project: &str, id: &str, v: u32, kind: KeyType, brought: Option<&Brought>) -> Result<Stored> {
         let dek = self.project(project)?;
-        let mut key = zeroize::Zeroizing::new([0u8; 32]);
-        match brought {
-            Some(b) => key.copy_from_slice(b.key.as_ref()),
-            None => getrandom::fill(key.as_mut()).map_err(|e| Error::Internal(e.to_string()))?,
-        }
-        let sealed = dek.seal(&version_aad(project, id, v), &Value::new(URL_SAFE_NO_PAD.encode(key.as_ref())));
+        let key: zeroize::Zeroizing<Vec<u8>> = match (brought, kind) {
+            (Some(b), KeyType::Aes256Gcm96) => zeroize::Zeroizing::new(b.key.to_vec()),
+            (Some(_), k) => return Err(Error::BadRequest(format!("a key is brought only into an aes256-gcm96 key, not a {} one", k.name()))),
+            (None, KeyType::Aes256Gcm96) => {
+                let mut key = zeroize::Zeroizing::new(vec![0u8; 32]);
+                getrandom::fill(key.as_mut_slice()).map_err(|e| Error::Internal(e.to_string()))?;
+                key
+            }
+            (None, k) => asym::generate(k)?,
+        };
+        let sealed = dek.seal(&version_aad(project, id, v), &Value::new(URL_SAFE_NO_PAD.encode(key.as_slice())));
         Ok(Stored { v, key: URL_SAFE_NO_PAD.encode(sealed), at: self.db.now_ms()?, imported: brought.is_some(), vault: brought.and_then(|b| b.vault) })
     }
 
@@ -399,14 +577,7 @@ impl Secrets {
             caller.need(Action::Read, &Scope::project(project))?;
         }
         self.project(project)?;
-        let keys: Vec<TransitKey> = self.db.read(|c| -> Result<Vec<TransitKey>> {
-            Ok(c.query("SELECT id, name, versions, min_decrypt_version, created_at, created_by FROM transit_keys WHERE project_id = ? ORDER BY name", [project], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?, r.get(4)?, r.get(5)?))
-            })?
-            .into_iter()
-            .map(|(id, name, versions, min, created_at, created_by)| listed(id, name, &versions, min, created_at, created_by))
-            .collect())
-        })?;
+        let keys: Vec<TransitKey> = self.db.read(|c| c.query(&format!("SELECT {LISTED} FROM transit_keys WHERE project_id = ? ORDER BY name"), [project], listed_row))?;
         if whole {
             return Ok(keys);
         }
@@ -417,7 +588,7 @@ impl Secrets {
         Ok(keys)
     }
 
-    pub fn add_transit_key(&self, project: &str, name: &str, brought: Option<Brought>, caller: &Caller) -> Result<TransitKey> {
+    pub fn add_transit_key(&self, project: &str, name: &str, new: NewKey, brought: Option<Brought>, caller: &Caller) -> Result<TransitKey> {
         caller.need(Action::Admin, &Scope::project(project))?;
         if brought.is_some() {
             caller.need_key(Action::Reveal, project, name)?;
@@ -425,42 +596,60 @@ impl Secrets {
         check_name(name)?;
         self.project(project)?;
         let id = names::new_id("tk", 16);
-        let first = self.transit_version(project, &id, 1, brought.as_ref())?;
+        let first = self.transit_version(project, &id, 1, new.key_type, brought.as_ref())?;
         let now = self.db.now_ms()?;
+        let next = next_rotation(new.auto_rotate_period, first.at);
         self.db.write(|c| {
             if c.query_row("SELECT 1 FROM transit_keys WHERE project_id = ? AND name = ?", [project, name], |_| Ok(())).optional()?.is_some() {
                 return Err(Error::Conflict("exists", format!("a key named {name} exists")));
             }
             c.execute(
-                "INSERT INTO transit_keys (id, project_id, name, versions, min_decrypt_version, created_at, created_by) VALUES (?, ?, ?, ?, 1, ?, ?)",
-                params![id, project, name, serde_json::to_string(&[&first]).expect("JSON"), now, caller.did()],
+                "INSERT INTO transit_keys (id, project_id, name, versions, min_decrypt_version, created_at, created_by, key_type, auto_rotate_period, next_rotation) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?)",
+                params![id, project, name, serde_json::to_string(&[&first]).expect("JSON"), now, caller.did(), new.key_type.column(), (new.auto_rotate_period > 0).then_some(new.auto_rotate_period as i64), next],
             )?;
             let what = if first.imported { "brought" } else { "made" };
-            audit::record(c, self.keys()?, project, caller, "transit.add", None, None, &[], &format!("{what} encryption key {name}{}", vault_note(first.vault)), now)
+            let schedule = if new.auto_rotate_period > 0 { format!(", rotating every {}", period_words(new.auto_rotate_period)) } else { String::new() };
+            audit::record(c, self.keys()?, project, caller, "transit.add", None, None, &[], &format!("{what} {} key {name}{}{schedule}", new.key_type.name(), vault_note(first.vault)), now)
         })?;
         self.transit_key(project, name)
     }
 
-    /// A new version that encryptions use from now on.
+    /// A new version that encryptions and signatures use from now on.
     pub fn rotate_transit_key(&self, project: &str, name: &str, brought: Option<Brought>, caller: &Caller) -> Result<TransitKey> {
         caller.need_key(Action::Admin, project, name)?;
         if brought.is_some() {
             caller.need_key(Action::Reveal, project, name)?;
         }
-        let (id, latest, vault) = self.transit_open(project, name).map(|o| (o.id.clone(), o.latest_version(), o.vault))?;
+        let (id, latest, vault, kind) = self.transit_open(project, name).map(|o| (o.id.clone(), o.latest_version(), o.vault, o.kind))?;
         if let Some(n) = brought.as_ref().and_then(|b| b.vault)
             && vault.iter().any(|(vv, _)| *vv == n)
         {
             return Err(Error::Conflict("exists", format!("{name} already has Vault's version {n}")));
         }
-        let next = self.transit_version(project, &id, latest + 1, brought.as_ref())?;
+        let next = self.transit_version(project, &id, latest + 1, kind, brought.as_ref())?;
+        let how = if next.imported { "brought a key for" } else { "rotated" };
+        let summary = format!("{how} encryption key {name}, version {}{}", next.v, vault_note(next.vault));
+        if !self.transit_push(project, &id, name, latest, &next, None, caller, &summary)? {
+            return Err(Error::Conflict("stale", format!("{name} was rotated meanwhile")));
+        }
+        self.transit_key(project, name)
+    }
+
+    /// Add `next` to key `id` if its newest version is still `latest` (false when another
+    /// rotation got there first, or `claim` was taken over), moving its schedule on. Audited.
+    #[allow(clippy::too_many_arguments)]
+    fn transit_push(&self, project: &str, id: &str, name: &str, latest: u32, next: &Stored, claim: Option<i64>, caller: &Caller, summary: &str) -> Result<bool> {
         let now = self.db.now_ms()?;
         self.db.write(|c| {
-            let versions: String = c.query_row("SELECT versions FROM transit_keys WHERE id = ?", [&id], |r| r.get(0))?;
+            let row: Option<(String, Option<i64>, Option<i64>)> = c.query_row("SELECT versions, auto_rotate_period, rotate_claim FROM transit_keys WHERE id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
+            let Some((versions, period, held)) = row else { return Err(Error::NotFound(format!("no key {name}"))) };
+            if claim.is_some() && held != claim {
+                return Ok(false);
+            }
             let mut stored: Vec<Stored> = serde_json::from_str(&versions).map_err(|_| Error::Internal("a key's versions aren't JSON".into()))?;
             // Another rotation got there first: keep its version, not two of the same number.
             if stored.last().map(|s| s.v) != Some(latest) {
-                return Err(Error::Conflict("stale", format!("{name} was rotated meanwhile")));
+                return Ok(false);
             }
             // A version roll made is one nobody outside knows: bringing one in after it would let
             // whoever brought it compute everything encrypted from then on.
@@ -468,27 +657,85 @@ impl Secrets {
                 return Err(Error::Conflict("conflict", format!("{name} has a version roll made: bring a key as a new key, not into this one")));
             }
             stored.push(next.clone());
-            c.execute("UPDATE transit_keys SET versions = ? WHERE id = ?", params![serde_json::to_string(&stored).expect("JSON"), id])?;
-            let how = if next.imported { "brought a key for" } else { "rotated" };
-            audit::record(c, self.keys()?, project, caller, "transit.rotate", None, None, &[], &format!("{how} encryption key {name}, version {}{}", next.v, vault_note(next.vault)), now)
-        })?;
-        self.transit_key(project, name)
+            let next_at = next_rotation(period.unwrap_or(0).max(0) as u64, now);
+            c.execute("UPDATE transit_keys SET versions = ?, next_rotation = ?, rotate_claim = NULL WHERE id = ?", params![serde_json::to_string(&stored).expect("JSON"), next_at, id])?;
+            audit::record(c, self.keys()?, project, caller, "transit.rotate", None, None, &[], summary, now)?;
+            Ok(true)
+        })
     }
 
     /// Retire every version older than `min` (it no longer decrypts; ciphertexts under it should
     /// be rewrapped first).
     pub fn set_min_decrypt_version(&self, project: &str, name: &str, min: u32, caller: &Caller) -> Result<TransitKey> {
+        self.configure_transit_key(project, name, KeyConfig { min_decrypt_version: Some(min), auto_rotate_period: None }, caller)
+    }
+
+    /// Change a key's oldest decrypting version, its rotation schedule, or both (admin, audited).
+    /// A schedule counts from the newest version: one older than the period rotates at the
+    /// sweeper's next pass.
+    pub fn configure_transit_key(&self, project: &str, name: &str, cfg: KeyConfig, caller: &Caller) -> Result<TransitKey> {
         caller.need_key(Action::Admin, project, name)?;
-        let latest = self.transit_open(project, name)?.latest_version();
-        if !(1..=latest).contains(&min) {
+        let period = cfg.auto_rotate_period.as_ref().map(Period::seconds).transpose()?;
+        if cfg.min_decrypt_version.is_none() && period.is_none() {
+            return Err(Error::BadRequest("give min_decrypt_version, auto_rotate_period or both".into()));
+        }
+        let key = self.transit_open(project, name)?;
+        let latest = key.latest_version();
+        if let Some(min) = cfg.min_decrypt_version
+            && !(1..=latest).contains(&min)
+        {
             return Err(Error::BadRequest(format!("min_decrypt_version is 1–{latest}")));
         }
+        let newest_at = key.stored.last().map_or(0, |s| s.at);
         let now = self.db.now_ms()?;
         self.db.write(|c| {
-            c.execute("UPDATE transit_keys SET min_decrypt_version = ? WHERE project_id = ? AND name = ?", params![min, project, name])?;
-            audit::record(c, self.keys()?, project, caller, "transit.config", None, None, &[], &format!("encryption key {name} decrypts from version {min}"), now)
+            let mut said = vec![];
+            if let Some(min) = cfg.min_decrypt_version {
+                c.execute("UPDATE transit_keys SET min_decrypt_version = ? WHERE id = ?", params![min, key.id])?;
+                said.push(format!("decrypts from version {min}"));
+            }
+            if let Some(p) = period {
+                c.execute("UPDATE transit_keys SET auto_rotate_period = ?, next_rotation = ? WHERE id = ?", params![(p > 0).then_some(p as i64), next_rotation(p, newest_at), key.id])?;
+                said.push(if p > 0 { format!("rotates every {}", period_words(p)) } else { "rotates only by hand".to_string() });
+            }
+            audit::record(c, self.keys()?, project, caller, "transit.config", None, None, &[], &format!("encryption key {name} {}", said.join(" and ")), now)
         })?;
         self.transit_key(project, name)
+    }
+
+    /// Rotate every key whose `auto_rotate_period` is due: each claimed in a write first (one
+    /// node rotates it), its version made outside any write, then added if nothing rotated it
+    /// meanwhile. Answers how many rotated.
+    pub fn sweep_transit_rotations(&self) -> Result<usize> {
+        let now = self.db.now_ms()?;
+        let due: Vec<String> = self.db.read(|c| {
+            c.query("SELECT id FROM transit_keys WHERE next_rotation <= ? AND (rotate_claim IS NULL OR rotate_claim < ?) ORDER BY next_rotation LIMIT 50", params![now, now - ROTATE_CLAIM_MS], |r| r.get(0))
+        })?;
+        let mut rotated = 0;
+        for id in due {
+            match self.auto_rotate(&id) {
+                Ok(true) => rotated += 1,
+                Ok(false) => {}
+                Err(e) => tracing::warn!(key = %id, "rotating an encryption key on its schedule failed: {e}"),
+            }
+        }
+        Ok(rotated)
+    }
+
+    fn auto_rotate(&self, id: &str) -> Result<bool> {
+        let now = self.db.now_ms()?;
+        let claimed: Option<(String, String, i64)> = self.db.write(|c| {
+            let n = c.execute("UPDATE transit_keys SET rotate_claim = ? WHERE id = ? AND next_rotation <= ? AND (rotate_claim IS NULL OR rotate_claim < ?)", params![now, id, now, now - ROTATE_CLAIM_MS])?;
+            if n == 0 {
+                return Ok::<_, Error>(None);
+            }
+            Ok(Some(c.query_row("SELECT project_id, name, auto_rotate_period FROM transit_keys WHERE id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, Option<i64>>(2)?.unwrap_or(0))))?))
+        })?;
+        let Some((project, name, period)) = claimed else { return Ok(false) };
+        let (latest, kind) = self.transit_open(&project, &name).map(|o| (o.latest_version(), o.kind))?;
+        let next = self.transit_version(&project, id, latest + 1, kind, None)?;
+        let summary = format!("rotated encryption key {name} on its schedule (every {}), version {}", period_words(period.max(0) as u64), next.v);
+        self.transit_push(&project, id, &name, latest, &next, Some(now), &Caller::consumer(AUTO_ROTATION), &summary)
     }
 
     /// Delete a key for good: what it encrypted can't be decrypted again. `confirm` repeats its name.
@@ -582,28 +829,28 @@ impl Secrets {
         caller.need_key(Action::Write, project, name)?;
         batch_limits(items.iter().map(|i| i.input.len()))?;
         let key = self.transit_open(project, name)?;
-        items.iter().map(|i| item(decode_input(&i.input).and_then(|b| key.sign(&b)))).collect()
+        items.iter().map(|i| item(decode_input(&i.input).and_then(|b| key.sign(&b, &i.options())))).collect()
     }
 
     pub fn transit_verify(&self, project: &str, name: &str, items: Vec<Signed>, caller: &Caller) -> Result<Vec<Item<bool>>> {
         caller.need_key(Action::Read, project, name)?;
         batch_limits(items.iter().map(|i| i.input.len() + i.signature.len()))?;
         let key = self.transit_open(project, name)?;
-        items.iter().map(|i| item(decode_input(&i.input).and_then(|b| key.verify(&b, &i.signature)))).collect()
+        items.iter().map(|i| item(decode_input(&i.input).and_then(|b| key.verify(&b, &i.signature, &i.options())))).collect()
     }
 
     pub fn transit_hmac(&self, project: &str, name: &str, items: Vec<Input>, caller: &Caller) -> Result<Vec<Item<String>>> {
         caller.need_key(Action::Write, project, name)?;
         batch_limits(items.iter().map(|i| i.input.len()))?;
         let key = self.transit_open(project, name)?;
-        items.iter().map(|i| item(decode_input(&i.input).and_then(|b| key.hmac(&b)))).collect()
+        items.iter().map(|i| item(no_hmac_options(&i.options()).and_then(|_| decode_input(&i.input)).and_then(|b| key.hmac(&b)))).collect()
     }
 
     pub fn transit_hmac_verify(&self, project: &str, name: &str, items: Vec<Signed>, caller: &Caller) -> Result<Vec<Item<bool>>> {
         caller.need_key(Action::Write, project, name)?;
         batch_limits(items.iter().map(|i| i.input.len() + i.signature.len()))?;
         let key = self.transit_open(project, name)?;
-        items.iter().map(|i| item(decode_input(&i.input).and_then(|b| key.hmac_verify(&b, &i.signature)))).collect()
+        items.iter().map(|i| item(no_hmac_options(&i.options()).and_then(|_| decode_input(&i.input)).and_then(|b| key.hmac_verify(&b, &i.signature)))).collect()
     }
 
     /// Every version's public signing key, retired ones too (old signatures may still need
@@ -614,6 +861,11 @@ impl Secrets {
         key.all()?
             .iter()
             .map(|(v, k)| {
+                if !key.aes() {
+                    let (public_key, pem, jwk) = asym::public(key.kind, k, &format!("{name}:v{v}"))?;
+                    return Ok(PublicKey { version: *v, public_key, pem, jwk });
+                }
+                let k: &[u8; 32] = k.as_slice().try_into().map_err(|_| Error::Internal("a key version is damaged".into()))?;
                 let raw = ring::signature::KeyPair::public_key(&signer(k)?).as_ref().to_vec();
                 // SPKI for Ed25519 (RFC 8410): a fixed 12-byte header, then the key.
                 let mut der = vec![0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00];
@@ -644,6 +896,16 @@ pub struct ArchivedKey {
     /// Versions brought from outside (Vault's or not).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub imported: Vec<u32>,
+    /// Its type (archives from before types were hold AES keys).
+    #[serde(default, rename = "type")]
+    pub key_type: KeyType,
+    /// Seconds between automatic rotations; 0 for none.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub auto_rotate_period: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 impl std::fmt::Debug for ArchivedKey {
@@ -654,19 +916,21 @@ impl std::fmt::Debug for ArchivedKey {
             .field("versions", &self.versions.iter().map(|(v, _, at)| (v, "[redacted]", at)).collect::<Vec<_>>())
             .field("vault", &self.vault)
             .field("imported", &self.imported)
+            .field("type", &self.key_type)
+            .field("auto_rotate_period", &self.auto_rotate_period)
             .finish()
     }
 }
 
 impl Secrets {
     pub(crate) fn transit_export(&self, project: &str) -> Result<Vec<ArchivedKey>> {
-        let names: Vec<String> = self.db.read(|c| c.query("SELECT name FROM transit_keys WHERE project_id = ? ORDER BY name", [project], |r| r.get(0)))?;
+        let names: Vec<(String, Option<i64>)> = self.db.read(|c| c.query("SELECT name, auto_rotate_period FROM transit_keys WHERE project_id = ? ORDER BY name", [project], |r| Ok((r.get(0)?, r.get(1)?))))?;
         let mut out = vec![];
-        for name in names {
+        for (name, period) in names {
             let o = self.transit_open(project, &name)?;
             let imported = o.stored.iter().filter(|s| s.imported).map(|s| s.v).collect();
             let versions = o.all()?.iter().zip(&o.stored).map(|((v, k), s)| (*v, URL_SAFE_NO_PAD.encode(k.as_ref()), s.at)).collect();
-            out.push(ArchivedKey { name, min_decrypt_version: o.min, versions, vault: o.vault.iter().map(|(vv, v)| (*v, *vv)).collect(), imported });
+            out.push(ArchivedKey { name, min_decrypt_version: o.min, versions, vault: o.vault.iter().map(|(vv, v)| (*v, *vv)).collect(), imported, key_type: o.kind, auto_rotate_period: period.unwrap_or(0).max(0) as u64 });
         }
         Ok(out)
     }
@@ -692,13 +956,17 @@ impl Secrets {
             if stored.is_empty() {
                 continue;
             }
+            // A schedule as it was, counted from the newest version; a period roll no longer takes
+            // rotates by hand.
+            let period = Some(k.auto_rotate_period).filter(|p| Period::Seconds(*p).seconds().is_ok_and(|p| p > 0));
+            let next = period.and_then(|p| next_rotation(p, stored.iter().map(|s| s.at).max().unwrap_or(now)));
             let done = self.db.write(|c| {
                 if c.query_row("SELECT 1 FROM transit_keys WHERE project_id = ? AND name = ?", [project, k.name.as_str()], |_| Ok(())).optional()?.is_some() {
                     return Ok::<_, Error>(false);
                 }
                 c.execute(
-                    "INSERT INTO transit_keys (id, project_id, name, versions, min_decrypt_version, created_at, created_by) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    params![id, project, k.name, serde_json::to_string(&stored).expect("JSON"), k.min_decrypt_version, now, caller.did()],
+                    "INSERT INTO transit_keys (id, project_id, name, versions, min_decrypt_version, created_at, created_by, key_type, auto_rotate_period, next_rotation) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    params![id, project, k.name, serde_json::to_string(&stored).expect("JSON"), k.min_decrypt_version, now, caller.did(), k.key_type.column(), period.map(|p| p as i64), next],
                 )?;
                 Ok(true)
             })?;
@@ -710,10 +978,10 @@ impl Secrets {
     }
 }
 
-/// A key as listed: its versions' numbers and dates, never their bytes.
-fn listed(id: String, name: String, versions: &str, min: i64, created_at: i64, created_by: String) -> TransitKey {
-    let versions: Vec<KeyVersion> = serde_json::from_str::<Vec<Stored>>(versions).unwrap_or_default().into_iter().map(|s| KeyVersion { version: s.v, created_at: s.at, imported: s.imported, vault_version: s.vault }).collect();
-    TransitKey { id, name, latest_version: versions.last().map_or(0, |v| v.version), min_decrypt_version: min as u32, versions, created_at, created_by }
+/// A period as people say it: 30 days, 24 hours, 90 minutes.
+fn period_words(s: u64) -> String {
+    let (n, unit) = if s % 86_400 == 0 { (s / 86_400, "day") } else if s % 3600 == 0 { (s / 3600, "hour") } else if s % 60 == 0 { (s / 60, "minute") } else { (s, "second") };
+    crate::write::plural(n as usize, unit)
 }
 
 fn batch_limits(sizes: impl Iterator<Item = usize>) -> Result<()> {
