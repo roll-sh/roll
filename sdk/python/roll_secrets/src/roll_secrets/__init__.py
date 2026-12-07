@@ -24,6 +24,7 @@ import json
 import socket
 import os
 import random
+import select
 import threading
 import time
 import urllib.error
@@ -115,18 +116,19 @@ def _insecure_from_env() -> bool:
     return (os.environ.get("ROLL_INSECURE_HTTP") or "").strip().lower() in ("1", "true", "yes")
 
 
-def _failure(e: urllib.error.HTTPError) -> SecretsError:
+def _failure(a: "_Answer") -> SecretsError:
     """An answer that wasn't a success as a ``SecretsError``: roll's message and code, or the status.
     A redirect is named by its status, nothing of its body."""
-    if e.code in _REDIRECTS:
-        e.close()
-        return SecretsError(f"roll secrets answered {e.code} {e.reason}: a redirect is never followed (the token would go with it), so set the API's URL to where it points", e.code, "redirect")
+    if a.status in _REDIRECTS:
+        return SecretsError(f"roll secrets answered {a.status} {a.reason}: a redirect is never followed (the token would go with it), so set the API's URL to where it points", a.status, "redirect")
     try:
-        err = json.loads(e.read(1 << 16) or b"{}")
+        err = json.loads(a.body[: 1 << 16] or b"{}")
     except ValueError:
         err = {}
-    after = ((e.headers.get("Retry-After") if e.headers else None) or "").strip() if e.code == 429 else ""
-    return SecretsError(err.get("error") or f"{e.code} {e.reason}", e.code, err.get("code"), int(after) if after.isascii() and after.isdigit() else None)
+    if not isinstance(err, dict):
+        err = {}
+    after = (a.headers.get("Retry-After") or "").strip() if a.status == 429 else ""
+    return SecretsError(err.get("error") or f"{a.status} {a.reason}", a.status, err.get("code"), int(after) if after.isascii() and after.isdigit() else None)
 
 
 def _watch_backoff(error: Exception, failures: int, every: float) -> float:
@@ -158,11 +160,49 @@ def _seal_context(project: str, env: str, path: str, consumer: str) -> str:
 _ANSWER_MAX = 16 << 20
 
 
-def _read_answer(res: Any) -> bytes:
-    text = res.read(_ANSWER_MAX + 1)
-    if len(text) > _ANSWER_MAX:
-        raise SecretsError("the answer is over 16 MiB", 502)
-    return text
+@dataclass
+class _Answer:
+    """An answer read whole (at most 16 MiB): its status, reason, headers and body."""
+
+    status: int
+    reason: str
+    headers: Any
+    body: bytes = field(repr=False)
+
+
+def _dropped(sock: socket.socket) -> bool:
+    """Whether a kept connection's socket can't take another request: readable while idle means the
+    server closed it (or sent something unasked for)."""
+    try:
+        return bool(select.select([sock], [], [], 0)[0])
+    except (OSError, ValueError):
+        return True
+
+
+class _Connections(threading.local):
+    """A client's connection to roll, one per thread: kept between requests (no handshake each
+    time), dropped on any error and when the server closed it, and reopened on the next request.
+    http.client follows no redirect."""
+
+    conn: Optional[http.client.HTTPConnection] = None
+    # What the request line names: the API's path, or the whole URL through a plain-http proxy;
+    # and that proxy's credentials (a tunnel's go in its CONNECT).
+    prefix = ""
+    auth: Dict[str, str] = {}
+
+
+class _HTTP(http.client.HTTPConnection):
+    """A kept connection, closed with the client (or its thread) that kept it."""
+
+    def __del__(self) -> None:
+        self.close()
+
+
+class _HTTPS(http.client.HTTPSConnection):
+    """A kept connection, closed with the client (or its thread) that kept it."""
+
+    def __del__(self) -> None:
+        self.close()
 
 
 def _origin(url: str) -> tuple:
@@ -182,17 +222,8 @@ class _Redirects(urllib.request.HTTPRedirectHandler):
         return new
 
 
-class _NoRedirects(urllib.request.HTTPRedirectHandler):
-    """Never follows a redirect, as the Go client's ``noRedirects``: a followed 307 or 308 sends the
-    body again wherever it points (a login's OIDC token, any host). The 3xx is raised as its
-    ``HTTPError``, which ``_failure`` names."""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001, ANN201
-        return None
-
-
-# Every call to roll goes through ``_opener``; ``_outside`` is for other services only.
-_opener = urllib.request.build_opener(_NoRedirects)
+# Every call to roll goes through a client's own connection (``Client._exchange``); ``_outside`` is
+# for other services only.
 _outside = urllib.request.build_opener(_Redirects)
 
 _REDIRECTS = (301, 302, 303, 307, 308)
@@ -378,6 +409,7 @@ class Client:
         self._no_delta = False
         # Renews the token of a client a workload identity's login made.
         self._login: Optional[_Relogin] = None
+        self._conns = _Connections()
 
     def _call(self, method: str, path: str, body: Any = None) -> Any:
         return self._authed(lambda token: self._send(token, method, path, body))
@@ -397,39 +429,83 @@ class Client:
 
     def _send(self, token: str, method: str, path: str, body: Any = None, raw: bool = False) -> Any:
         data = None if body is None else json.dumps(body).encode()
-        req = urllib.request.Request(self.api + path, data=data, method=method)
-        if token:
-            req.add_header("Authorization", "Bearer " + token)
+        headers = {"Authorization": "Bearer " + token} if token else {}
         if data is not None:
-            req.add_header("Content-Type", "application/json")
-        try:
-            with self._open(req) as res:
-                text = _read_answer(res)
-        except urllib.error.HTTPError as e:
-            raise _failure(e) from None
-        except (OSError, http.client.HTTPException) as e:
-            raise _unanswered(e) from e
+            headers["Content-Type"] = "application/json"
+        a = self._open(method, path, headers, data)
+        if a.status >= 300:
+            raise _failure(a)
         if raw:
-            return text.decode()
-        return _parse_answer(text) if text else None
+            return a.body.decode()
+        return _parse_answer(a.body) if a.body else None
 
-    def _open(self, req: urllib.request.Request) -> Any:
-        """``req`` sent, a read tried again ``retries`` times when roll didn't answer or answered
-        5xx. No answer is a ``SecretsError``; an answer that isn't a success is its ``HTTPError``."""
-        read = req.get_method() == "GET"
+    def _open(self, method: str, path: str, headers: Dict[str, str], data: Optional[bytes] = None) -> _Answer:
+        """``path`` asked, a read tried again ``retries`` times when roll didn't answer (a body cut
+        short too) or answered 5xx. No answer is a ``SecretsError``; any answer is returned."""
         for n in range(self.retries + 1):
-            last = n >= self.retries
+            last = n >= self.retries or method != "GET"
             try:
-                return _opener.open(req, timeout=self.timeout)
-            except urllib.error.HTTPError as e:
-                if not read or last or e.code < 500:
-                    raise
-                e.close()
+                a = self._exchange(method, path, headers, data)
             except (OSError, http.client.HTTPException) as e:
-                if not read or last:
+                if last:
                     raise _unanswered(e) from e
+            else:
+                if last or a.status < 500:
+                    return a
             time.sleep(_RETRY * 2**n * (0.5 + random.random()))
         raise AssertionError("unreachable")
+
+    def _connection(self) -> http.client.HTTPConnection:
+        """This thread's connection to roll: the one it kept, unless the server closed it, or a new
+        one, through the proxy the environment names for the API (``HTTPS_PROXY``, ``NO_PROXY``…,
+        as urllib reads them)."""
+        k = self._conns
+        if k.conn is not None and k.conn.sock is not None and _dropped(k.conn.sock):
+            k.conn.close()
+        if k.conn is None:
+            u = urllib.parse.urlsplit(self.api)
+            scheme, host = u.scheme.lower(), u.hostname or ""
+            port = u.port or (443 if scheme == "https" else 80)
+            if scheme not in ("http", "https"):
+                raise SecretsError(f"{self.api} isn't an http:// or https:// URL", 400, "config")
+            proxy = None if urllib.request.proxy_bypass(host) else urllib.request.getproxies().get(scheme)
+            k.prefix, k.auth = u.path, {}
+            if not proxy:
+                k.conn = (_HTTPS if scheme == "https" else _HTTP)(host, port, timeout=self.timeout)
+            else:
+                p = urllib.parse.urlsplit(proxy if "://" in proxy else "http://" + proxy)
+                auth = {}
+                if p.username:
+                    cred = urllib.parse.unquote(p.username) + ":" + urllib.parse.unquote(p.password or "")
+                    auth["Proxy-Authorization"] = "Basic " + base64.b64encode(cred.encode()).decode()
+                if scheme == "https":
+                    # A tunnel through the proxy (CONNECT): TLS to roll itself, end to end.
+                    k.conn = _HTTPS(p.hostname or "", p.port or 80, timeout=self.timeout)
+                    k.conn.set_tunnel(host, port, headers=auth)
+                else:
+                    k.conn = _HTTP(p.hostname or "", p.port or 80, timeout=self.timeout)
+                    k.prefix = urllib.parse.urlunsplit((scheme, u.netloc.rpartition("@")[2], u.path, "", ""))
+                    k.auth = auth
+        return k.conn
+
+    def _exchange(self, method: str, path: str, headers: Dict[str, str], data: Optional[bytes]) -> _Answer:
+        """One request on this thread's connection, its answer read whole. Any failure closes the
+        connection (the next request opens a new one) and is raised as it is."""
+        conn = self._connection()
+        try:
+            if conn.sock is not None:
+                conn.sock.settimeout(self.timeout)
+            conn.timeout = self.timeout
+            conn.request(method, self._conns.prefix + path, body=data, headers={**self._conns.auth, **headers})
+            res = conn.getresponse()
+            body = res.read(_ANSWER_MAX + 1)
+            if len(body) > _ANSWER_MAX:
+                conn.close()
+                raise SecretsError("the answer is over 16 MiB", 502, "too_large")
+            return _Answer(res.status, res.reason, res.headers, body)
+        except BaseException:
+            conn.close()
+            raise
 
     def project_id(self) -> str:
         """The project: as given, or the token's own (GET /v1/secrets/whoami)."""
@@ -626,21 +702,16 @@ class Client:
     def _revalidate(self, url: str, token: str, hit: Any, keep_dynamic: bool = False, off: bool = False) -> Values:
         """One conditional read of ``url`` with ``token``: a 304 keeps ``hit``'s values. ``off``:
         the folder's claims are past what rolld takes, kept with the answer."""
-        req = urllib.request.Request(self.api + url + ("&" if "?" in url else "?") + "digest=1", method="GET")
-        if token:
-            req.add_header("Authorization", "Bearer " + token)
+        headers = {"Authorization": "Bearer " + token} if token else {}
         if hit and hit[0].digest:
-            req.add_header("If-None-Match", '"' + hit[0].digest + '"')
-        try:
-            with self._open(req) as res:
-                text, etag = _read_answer(res), res.headers.get("ETag") or ""
-        except urllib.error.HTTPError as e:
-            if e.code == 304 and hit:
-                self._keep(url, replace(hit[0], off=off), keep_dynamic)
-                return hit[0].values
-            raise _failure(e) from None
-        except (OSError, http.client.HTTPException) as e:
-            raise _unanswered(e) from e
+            headers["If-None-Match"] = '"' + hit[0].digest + '"'
+        a = self._open("GET", url + ("&" if "?" in url else "?") + "digest=1", headers)
+        if a.status == 304 and hit:
+            self._keep(url, replace(hit[0], off=off), keep_dynamic)
+            return hit[0].values
+        if a.status >= 300:
+            raise _failure(a)
+        text, etag = a.body, a.headers.get("ETag") or ""
         parsed = _parse_answer(text)
         if not isinstance(parsed, dict):
             raise SecretsError("the answer isn't a JSON object", 0, "invalid")
@@ -721,7 +792,7 @@ class Client:
         """Calls ``on_change`` with the values now, then again whenever the digest moves, renewing
         the latest values' dynamic leases meanwhile (as ``roll run --watch`` does), until ``stop``
         is set. Values that don't resolve never reach ``on_change``: what's running keeps the
-        previous ones. Errors go to ``on_error`` and the watch goes on; a read that failed is
+        previous ones, and they're read again after a backoff until they resolve. Errors go to ``on_error`` and the watch goes on; a read that failed is
         tried again after a wait (``_watch_backoff``), and the watch never stops by itself."""
         stop = stop or threading.Event()
         fail = on_error or (lambda _e: None)
@@ -746,6 +817,12 @@ class Client:
                     v = None
                     if now != last:
                         v = self.resolve(env, consumer, path) if consumer else self._delta_values(env, path, answer)
+                        if v.problems:
+                            # A read that failed: ``last`` stays, so it's read again after the
+                            # backoff, whether or not the digest moves again (it may not when a
+                            # link recovers), as ``roll run --watch`` does.
+                            p = v.problems[0]
+                            raise SecretsError(f"{env} doesn't resolve: {p.key}: {p.problem}", 409, "unresolved")
                 except Exception as e:  # noqa: BLE001
                     # Never at once after a failed read: the digest still differs, so that would loop.
                     failures += 1
@@ -756,11 +833,6 @@ class Client:
                     pause = 0
                 if v is not None:
                     before, last = last, now
-                    if v.problems:
-                        if before is None:
-                            last = None  # nothing running yet: try again next time
-                        p = v.problems[0]
-                        raise SecretsError(f"{env} doesn't resolve: {p.key}: {p.problem}", 409, "unresolved")
                     leases = v.leases
                     try:
                         on_change(v)
@@ -1231,7 +1303,8 @@ def open_sealed(box: Dict[str, Any], key: Any, context: str) -> bytes:
 
     try:
         epk, nonce, ct = _unb64(box["epk"]), _unb64(box["nonce"]), _unb64(box["ct"])
-        if box.get("v") != 1 or len(epk) != 32 or len(nonce) != 12:
+        # ``v`` is compared whole: True and 1.0 aren't version 1.
+        if type(box.get("v")) is not int or box["v"] != 1 or len(epk) != 32 or len(nonce) != 12 or len(ct) < 16:
             raise ValueError
         shared = key.exchange(X25519PublicKey.from_public_bytes(epk))
         if not any(shared):

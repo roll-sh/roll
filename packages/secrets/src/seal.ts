@@ -53,9 +53,11 @@ export function openSealed(box: Sealed, secretKey: Uint8Array, context: string):
     if (box.v !== 1) throw new Error();
     const epk = fromB64url(box.epk);
     const nonce = fromB64url(box.nonce);
-    if (epk.length !== 32 || nonce.length !== 12) throw new Error();
+    const ct = fromB64url(box.ct);
+    // At least the 16-byte tag, as every client checks before opening.
+    if (epk.length !== 32 || nonce.length !== 12 || ct.length < 16) throw new Error();
     const k = key(x25519.getSharedSecret(secretKey, epk), epk, x25519.getPublicKey(secretKey));
-    return gcm(k, nonce, new TextEncoder().encode(context)).decrypt(fromB64url(box.ct));
+    return gcm(k, nonce, new TextEncoder().encode(context)).decrypt(ct);
   } catch {
     throw new Error("the box doesn't open");
   }

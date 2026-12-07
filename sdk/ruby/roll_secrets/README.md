@@ -23,6 +23,8 @@ v = c.resolve_sealed("production", "app:web", key)
 
 stop = RollSecrets::Stop.new                       # stop.set ends the watch
 Thread.new { c.watch("production", stop: stop) { |v| reload(v.values) } }
+# A change that doesn't resolve (a link down for a moment) keeps the running values and is read
+# again after a backoff until it resolves.
 
 c.secret("production", "STRIPE_KEY")               # its record, never its value (nil: no such key)
 c.stored_value("production", "DATABASE_URL")       # as stored: a reference as written (audited)
@@ -60,6 +62,9 @@ Failures raise `RollSecrets::SecretsError` (`status`, `code` and roll's message,
 `inspect` on `Values`, `Totp`, `Client` and `Transit` names keys and ids, never a value, code or
 token. No request follows a redirect (Net::HTTP follows none): a 3xx is a `SecretsError` with the
 code `redirect`, naming the status and nothing of the body (set the API's URL to where it points).
+A client keeps one connection to roll per thread (Net::HTTP), reopened after an error or once the
+server closed it, through the proxy the environment names: a watch's long polls and repeated reads
+pay one TLS handshake, not one each.
 
 ## Rails
 

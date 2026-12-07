@@ -249,8 +249,21 @@ func (c *Client) do(req *http.Request) (*http.Response, error) {
 			return nil, err
 		case err != nil && last:
 			return nil, unanswered(err)
-		case err == nil && (res.StatusCode < 500 || last):
+		case err == nil && !read:
 			return res, nil
+		case err == nil && (res.StatusCode < 500 || last):
+			// A read's answer is read here, so one cut short is tried again like no answer.
+			data, rerr := readAnswer(res.Body)
+			res.Body.Close()
+			switch {
+			case rerr == nil:
+				res.Body = io.NopCloser(bytes.NewReader(data))
+				return res, nil
+			case req.Context().Err() != nil:
+				return nil, req.Context().Err()
+			case last || rerr.Code == "too_large":
+				return nil, rerr
+			}
 		case err == nil:
 			_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 64<<10))
 			res.Body.Close()
@@ -333,9 +346,9 @@ func (c *Client) send(ctx context.Context, token, method, path string, body, out
 		return err
 	}
 	defer res.Body.Close()
-	data, err := readAnswer(res.Body)
-	if err != nil {
-		return err
+	data, rerr := readAnswer(res.Body)
+	if rerr != nil {
+		return rerr
 	}
 	if res.StatusCode >= 300 {
 		return failure(res, data)
@@ -424,13 +437,21 @@ func query(path string) string {
 // answerMax is the most of an answer the client reads.
 const answerMax = 16 << 20
 
-// readAnswer reads an answer of at most 16 MiB; a longer one is an error, never cut short.
-func readAnswer(r io.Reader) ([]byte, error) {
+// readAnswer reads an answer of at most 16 MiB; a longer one is an *Error (`too_large`), never cut
+// short, and a body that stops coming is one too (`io`, or `timeout`), as no answer is.
+func readAnswer(r io.Reader) ([]byte, *Error) {
 	data, err := io.ReadAll(io.LimitReader(r, answerMax+1))
-	if err == nil && len(data) > answerMax {
-		return nil, errors.New("roll secrets: the answer is over 16 MiB")
+	if err != nil {
+		e := unanswered(err)
+		if e.Code == "io" {
+			e.Message = "roll secrets: the answer was cut off"
+		}
+		return nil, e
 	}
-	return data, err
+	if len(data) > answerMax {
+		return nil, &Error{Code: "too_large", Message: "roll secrets: the answer is over 16 MiB"}
+	}
+	return data, nil
 }
 
 func orRoot(path string) string {
@@ -953,9 +974,9 @@ func (c *Client) revalidate(ctx context.Context, token, path string, hit cached,
 		c.keep(path, hit, noDynamic)
 		return hit.values, nil
 	}
-	data, err := readAnswer(res.Body)
-	if err != nil {
-		return nil, err
+	data, rerr := readAnswer(res.Body)
+	if rerr != nil {
+		return nil, rerr
 	}
 	if res.StatusCode >= 300 {
 		return nil, failure(res, data)
@@ -1088,7 +1109,9 @@ type Watch struct {
 	// RenewEvery is how often the latest values' dynamic leases are renewed (default 10 minutes).
 	RenewEvery time.Duration
 	// OnChange gets the values at the start and again each time they change. Values that don't
-	// resolve never reach it: what's running keeps the previous ones.
+	// resolve never reach it: what's running keeps the previous ones, and they're read again after
+	// a backoff, as a read that failed is, until they resolve (the digest may not move when a link
+	// recovers).
 	OnChange func(*Values) error
 	// OnError gets a check, a fetch or a renewal that failed; the watch goes on.
 	OnError func(error)
@@ -1168,17 +1191,14 @@ func (c *Client) Watch(ctx context.Context, env string, w Watch) error {
 		if err != nil {
 			return failed(err) // the next tick tries again
 		}
+		if len(v.Problems) > 0 {
+			// A read that failed: last stays where it was, so the next tick reads again after the
+			// backoff, whether or not the digest moves again.
+			return failed(&Error{Status: 409, Code: "unresolved", Message: fmt.Sprintf("%s doesn't resolve: %s: %s", env, v.Problems[0].Key, v.Problems[0].Problem)})
+		}
 		failures = 0
 		before := last
 		last = now
-		if len(v.Problems) > 0 {
-			// Nothing running yet: try again each tick. Otherwise the next change tries again.
-			if before == "" {
-				last = ""
-			}
-			fail(&Error{Status: 409, Code: "unresolved", Message: fmt.Sprintf("%s doesn't resolve: %s: %s", env, v.Problems[0].Key, v.Problems[0].Problem)})
-			return again
-		}
 		leases = v.Leases
 		if err := w.OnChange(v); err != nil {
 			if before == "" {

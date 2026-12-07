@@ -498,6 +498,41 @@ class AWatchAfterAFailedReadTest < Minitest::Test
   end
 end
 
+class AWatchAfterAChangeThatDidntResolveTest < Minitest::Test
+  include Pop
+
+  # The first read after the digest moved has a problem (a link down for a moment); the watch reads
+  # it again after a backoff, though the digest doesn't move again, as +roll run --watch+ does.
+  def test_reads_it_again_though_the_digest_stays
+    lock = Mutex.new
+    state = { digest: "d1", broken: false }
+    server = FakeServer.new do |_method, target, _headers, _body|
+      path, = FakeServer.split(target)
+      lock.synchronize do
+        next FakeServer.json(200, { "digest" => state[:digest] }) if path.end_with?("/digest")
+        if state[:broken]
+          state[:broken] = false
+          next FakeServer.json(200, { "values" => {}, "problems" => [{ "key" => "DB_PASSWORD", "problem" => "the link didn't answer" }], "leases" => [] })
+        end
+        FakeServer.json(200, { "values" => { "DB_PASSWORD" => "fake-#{state[:digest]}" }, "problems" => [], "leases" => [] })
+      end
+    end
+    c = RollSecrets::Client.new(server.url, "rlt_test", project: "prj_1")
+    seen = Queue.new
+    errors = Queue.new
+    stop = RollSecrets::Stop.new
+    watching = Thread.new { c.watch("production", every: 0.05, stop: stop, on_error: ->(e) { errors << e }) { |v| seen << v.values["DB_PASSWORD"] } }
+    assert_equal "fake-d1", pop(seen)
+    lock.synchronize { state.update(digest: "d2", broken: true) }
+    assert_equal "unresolved", pop(errors).code
+    assert_equal "fake-d2", pop(seen), "the change was never read again"
+  ensure
+    stop&.set
+    watching&.join
+    server&.close
+  end
+end
+
 class TotpTest < Minitest::Test
   B32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
 
