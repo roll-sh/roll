@@ -56,6 +56,12 @@ check to a runner when its repository enabled one.
 Enabling is a **repository setting**, never something in `roll.toml`: a change can't move its own
 checks onto a machine, or off one.
 
+The dashboard does the same: the owner's settings (**CI runners**) register a runner, show its
+token once with the commands that start it, each runner's state and machine, and revoke one; the
+repository's settings (**CI runners**) enable and disable the owner's runners, choose the secrets
+environments each may receive, and turn the fallback on or off. A run's page names the runner it
+ran on.
+
 ## Running it unattended
 
 `roll ci runner up` runs until it's stopped (Ctrl-C or SIGTERM), reconnects by itself (with
@@ -255,6 +261,4 @@ A runner can make roll do only so much, whatever it sends: past a limit roll ans
   login` does): today a manager registers the runner and hands its token over.
 - **A leaked runner token** isn't revoked on sight yet (roll-access's `revoke_leaked` for
   `rlci_`); revoke it with `roll ci runner revoke`.
-- A section in the repository's settings page to enable runners (the contract is complete:
-  `apps/dashboard/src/lib/code-api.ts`, "CI runners").
 - Hosted runners (P2) and the namespace-per-job mode (P3) of ci-agent.md.

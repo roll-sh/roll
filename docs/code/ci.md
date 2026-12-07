@@ -386,8 +386,6 @@ Not done yet:
 - **Image pulls go to any host a tenant names**, from the daemon. Closing it takes an allowlist of
   registries (or a pull-through proxy roll controls) between the daemon and the network, with
   `PublicOnly` rules for a registry a tenant chooses.
-- a page for runs and logs in the dashboard (run records, whole logs with a live stream, the runs
-  API, MCP tools, `roll code ci …` and metering are [ci-runs.md](ci-runs.md)).
 
 ## Measured
 

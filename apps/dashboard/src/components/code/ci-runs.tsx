@@ -20,6 +20,7 @@ import {
   STAGE_LABEL,
   type Tone,
 } from "@/lib/ci-runs";
+import { runnersHref } from "@/lib/ci-runners";
 import { shortId } from "@/lib/code-names";
 import { streamSse } from "@/lib/sse";
 import { ago, formatDateTime } from "@/lib/time";
@@ -526,6 +527,15 @@ export function RunPage({ initial, writer, now, onRerun }: { initial: Run; write
                 </span>
               </Fact>
             )}
+            <Fact label="Runner">
+              {run.runner.class === "self" ? (
+                <Link href={runnersHref(run.repo.split("/")[0])} className="font-mono hover:text-accent" title={`${run.runner.name}: one of the owner's own machines`}>
+                  {run.runner.name}
+                </Link>
+              ) : (
+                "roll's own"
+              )}
+            </Fact>
             <Fact label="Code">{run.trusted ? "the repo's own" : <span className="text-fg">an outside contributor&apos;s (a fork)</span>}</Fact>
             {run.warm && <Fact label={run.warm.warm ? "Warm" : "Cold"}>{run.warm.why}</Fact>}
             {run.size && (
