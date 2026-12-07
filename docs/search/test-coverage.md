@@ -3,8 +3,9 @@
 What guards each of roll search's flows a person relies on: every `/v1/search` route, every MCP
 tool for search, every `roll search` command and the dashboard's search flows, each with the tests
 that cover it. A flow with no test is listed as a **gap**. [docs/code/test-coverage.md](../code/test-coverage.md)
-is the model; unlike roll code's map, no test enforces this one yet. When you add, rename or remove a
-route, a tool, a command, a dashboard flow or a test that covers one, update its row here.
+is the model. `roll-cli`'s `every_search_command_is_in_the_coverage_map` enforces the commands' table;
+nothing enforces the rest yet. When you add, rename or remove a route, a tool, a command, a
+dashboard flow or a test that covers one, update its row here.
 
 What runs them (README, [Tests](README.md#tests)):
 
@@ -247,7 +248,10 @@ Every command of `roll search` (`roll-cli/src/search.rs`, `search_chat.rs`, `sea
 run by `roll-cli/tests/search.rs` as the real `roll` binary against an in-process control plane.
 `roll search migrate`'s other sources (Elasticsearch, OpenSearch, Algolia, Typesense) are the
 control plane's tests (`control.rs::migrating_from_another_cluster`, `importing_from_algolia`,
-`importing_from_typesense`); the CLI runs Meilisearch's.
+`importing_from_typesense`); the CLI runs Meilisearch's. `roll-cli`'s
+`every_search_command_is_in_the_coverage_map` (`src/main.rs`) fails when a command has no row here,
+a row names a command `roll` doesn't have, or a row names a test `tests/search.rs` doesn't have; a
+command with no test says **gap**.
 
 | Command | Tests (`roll-cli/tests/search.rs`) |
 | --- | --- |
