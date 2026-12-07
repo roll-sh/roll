@@ -53,7 +53,8 @@ impl Table {
         }
     }
 
-    /// `project shop, environment development, path /api, branch release/* → staging`
+    /// `project shop, environment development, path /api, branch release/* → staging`, printable:
+    /// a table approved before patterns were checked may hold anything ([`printable`]).
     pub fn describe(&self) -> String {
         let mut parts = vec![];
         if let Some(p) = &self.project {
@@ -68,7 +69,7 @@ impl Table {
         for (b, e) in &self.branches {
             parts.push(format!("branch {b} → {e}"));
         }
-        if parts.is_empty() { "nothing".into() } else { parts.join(", ") }
+        if parts.is_empty() { "nothing".into() } else { printable(&parts.join(", ")) }
     }
 }
 
@@ -82,6 +83,13 @@ pub struct Found {
     pub table: Table,
     /// Keys left out, and why.
     pub ignored: Vec<String>,
+}
+
+impl Found {
+    /// The file's path, printable (a repo's own directories can be named anything).
+    pub fn shown(&self) -> String {
+        printable(&self.file.display().to_string())
+    }
 }
 
 /// The `[secrets]` of the nearest `roll.toml` walking up from `start`; `None` when that file has
@@ -103,7 +111,7 @@ pub fn nearest(start: &Path) -> Option<Found> {
 pub fn parse(text: &str) -> Option<(Table, Vec<String>)> {
     let doc: toml::Table = match text.parse() {
         Ok(d) => d,
-        Err(e) => return Some((Table::default(), vec![format!("{FILE} doesn't parse: {}", e.to_string().lines().next().unwrap_or_default())])),
+        Err(e) => return Some((Table::default(), vec![printable(&format!("{FILE} doesn't parse: {}", e.to_string().lines().next().unwrap_or_default()))])),
     };
     let s = doc.get("secrets")?;
     let Some(s) = s.as_table() else { return Some((Table::default(), vec!["[secrets] isn't a table".into()])) };
@@ -125,7 +133,7 @@ pub fn parse(text: &str) -> Option<(Table, Vec<String>)> {
                 Some(b) if b.len() <= MAX_BRANCHES => {
                     for (pattern, env) in b {
                         match env.as_str() {
-                            Some(e) if slug_ok(e) && !pattern.trim().is_empty() && pattern.len() <= 200 => {
+                            Some(e) if slug_ok(e) && !pattern.trim().is_empty() && pattern.len() <= 200 && !pattern.chars().any(hidden) => {
                                 t.branches.insert(pattern.clone(), e.to_string());
                             }
                             _ => ignored.push(format!("branches.{pattern}: a branch glob and an environment's slug")),
@@ -138,7 +146,21 @@ pub fn parse(text: &str) -> Option<(Table, Vec<String>)> {
             other => ignored.push(format!("{other}: not a key roll secrets reads (project, environment, path, branches)")),
         }
     }
-    Some((t, ignored))
+    // Key names are the repo's text too: what's printed of them is escaped.
+    Some((t, ignored.iter().map(|i| printable(i)).collect()))
+}
+
+/// A character that would change what a terminal shows rather than show itself: a control
+/// character (an escape sequence: erase the line, set the title, write the clipboard) or one that
+/// reorders text (bidi controls).
+fn hidden(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{200e}' | '\u{200f}' | '\u{061c}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// `s` with every [`hidden`] character written as its escape (`\u{1b}`): what a repo's file says
+/// is printed as text, never acted on by the terminal (the approval prompt shows what's approved).
+pub fn printable(s: &str) -> String {
+    s.chars().map(|c| if hidden(c) { c.escape_unicode().to_string() } else { c.to_string() }).collect()
 }
 
 fn credential_looking(key: &str) -> bool {
@@ -149,7 +171,7 @@ fn credential_looking(key: &str) -> bool {
 /// Not a credential or an address: a token's `rl…_` prefix, a URL, a control character.
 fn plain(s: &str) -> bool {
     let token = s.len() > 4 && s.as_bytes()[..2] == *b"rl" && s.as_bytes()[3] == b'_' && !s.starts_with("prj_");
-    !s.is_empty() && !token && !s.contains("://") && !s.chars().any(char::is_control)
+    !s.is_empty() && !token && !s.contains("://") && !s.chars().any(hidden)
 }
 
 fn project_ok(s: &str) -> bool {
