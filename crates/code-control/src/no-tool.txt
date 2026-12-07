@@ -153,3 +153,4 @@ POST /v1/code/ci/runners/login/poll                                             
 GET /v1/code/owners/{owner}/ci/runners/login/{user_code}                        a person's: which machine asks to become a runner, shown before they approve it
 POST /v1/code/owners/{owner}/ci/runners/login/approve                           a person's: registering a machine that runs the owner's code and receives secret values
 POST /v1/code/owners/{owner}/ci/runners/login/deny                              a person's: deciding a runner's device login
+GET /v1/code/repos/{owner}/{repo}/ci/runner-options                             a manager's: which of the owner's runners the repo may enable (agent tokens can't); list_ci_runners lists the owner's

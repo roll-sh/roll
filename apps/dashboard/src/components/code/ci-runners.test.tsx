@@ -18,8 +18,12 @@ const runner = (over: Partial<CiRunner> = {}): CiRunner => ({
   registered_by: "ada",
   created_at: T0,
   online: false,
+  last_seen_at: null,
   machine: null,
   repos: [],
+  revoked: false,
+  revoked_at: null,
+  revoked_by: null,
   ...over,
 });
 const count = () => (document.body.outerHTML.match(new RegExp(TOKEN, "g")) ?? []).length;
@@ -70,7 +74,7 @@ describe("RepoRunnersSection", () => {
     const none: RepoRunners = { repo: "acme/web", fallback: false, runners: [] };
     const enabled: RepoRunners = {
       ...none,
-      runners: [{ id: "run_1", name: "build-box", online: true, environments: [], enabled_by: "ada", enabled_at: T0 }],
+      runners: [{ id: "run_1", name: "build-box", online: true, last_seen_at: T0, environments: [], enabled_by: "ada", enabled_at: T0 }],
     };
     api.repoCiRunners.mockResolvedValue(none);
     api.ciRunners.mockResolvedValue({ runners: [runner({ online: true, machine: { protocol: 1, version: "0.9.0", os: "linux", arch: "x86_64", slots: 2, cpus: 8, memory_mb: 16384 } })] });
@@ -85,5 +89,19 @@ describe("RepoRunnersSection", () => {
     expect(within(list).getByText("build-box")).toBeInTheDocument();
     expect(within(list).getByText("online")).toBeInTheDocument();
     expect(screen.getByText(/Every runner of acme is enabled here/)).toBeInTheDocument();
+  });
+
+  it("lets a repo manager who can't list the owner's runners pick one of those the repo may enable", async () => {
+    api.repoCiRunners.mockResolvedValue({ repo: "acme/web", fallback: false, runners: [] });
+    api.ciRunners.mockRejectedValue(new Error("owner acme not found"));
+    api.ciRunnerOptions.mockResolvedValue({ repo: "acme/web", runners: [{ id: "run_1", name: "build-box", online: false, last_seen_at: T0, enabled: false }] });
+    api.enableCiRunner.mockResolvedValue({ repo: "acme/web", fallback: false, runners: [] });
+    const u = userEvent.setup();
+    render(<RepoRunnersSection repo={repo()} manage />);
+    const choices = await screen.findByRole("list", { name: "Runners to enable" });
+    expect(within(choices).getByText(/last seen/)).toBeInTheDocument();
+    await u.click(within(choices).getByRole("button", { name: "Enable build-box" }));
+    expect(api.enableCiRunner).toHaveBeenCalledWith("acme/web", "run_1", []);
+    expect(api.ciRunnerOptions).toHaveBeenCalledWith("acme/web");
   });
 });

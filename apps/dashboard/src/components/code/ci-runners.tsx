@@ -1,7 +1,7 @@
 import { Plus, Server, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useState, type ReactNode } from "react";
 import { Link } from "@/components/link";
-import { codeApi, type CiRunner, type Repo, type RepoRunners } from "@/lib/code-api";
+import { codeApi, type CiRunner, type CiRunnerOption, type Repo, type RepoRunners } from "@/lib/code-api";
 import { machineLine, runnersHref, runnerSetup, runnerState, STATE_LABEL, validRunnerName, type RunnerState } from "@/lib/ci-runners";
 import { ROLL_API } from "@/lib/roll-api";
 import { Dialog } from "../agents/ui/dialog";
@@ -58,7 +58,6 @@ export function OwnerRunners({ owner }: { owner: string }) {
   const [error, setError] = useState<string | null>(null);
   const [version, setVersion] = useState(0);
   const [registering, setRegistering] = useState(false);
-  const [revoked, setRevoked] = useState<CiRunner[]>([]);
   const reload = useCallback(() => setVersion((v) => v + 1), []);
 
   useEffect(() => {
@@ -79,7 +78,8 @@ export function OwnerRunners({ owner }: { owner: string }) {
   // A page kept alive but hidden (<Activity>) drops the dialog, and with it the token.
   useLayoutEffect(() => () => setRegistering(false), []);
 
-  const shown = [...(runners ?? []), ...revoked.filter((r) => !runners?.some((x) => x.id === r.id))];
+  // Revoked ones come from the API (the last 7 days'), after the live ones.
+  const shown = runners ?? [];
   return (
     <section id="ci-runners" className="scroll-mt-24">
       <Panel
@@ -115,16 +115,7 @@ export function OwnerRunners({ owner }: { owner: string }) {
         ) : (
           <ul aria-label="Runners">
             {shown.map((r) => (
-              <OwnerRunnerRow
-                key={r.id}
-                owner={owner}
-                runner={r}
-                revoked={revoked.some((x) => x.id === r.id)}
-                onRevoked={() => {
-                  setRevoked((l) => [...l, r]);
-                  setRunners((l) => l?.filter((x) => x.id !== r.id) ?? l);
-                }}
-              />
+              <OwnerRunnerRow key={r.id} owner={owner} runner={r} onRevoked={reload} />
             ))}
           </ul>
         )}
@@ -142,11 +133,18 @@ export function OwnerRunners({ owner }: { owner: string }) {
   );
 }
 
-function OwnerRunnerRow({ owner, runner: r, revoked, onRevoked }: { owner: string; runner: CiRunner; revoked: boolean; onRevoked: () => void }) {
+/** "last seen 3h ago" for a runner that isn't online now and was heard before. */
+function lastSeen(r: { online: boolean; last_seen_at: number | null }): string | null {
+  return !r.online && r.last_seen_at ? `last seen ${ago(r.last_seen_at)}` : null;
+}
+
+function OwnerRunnerRow({ owner, runner: r, onRevoked }: { owner: string; runner: CiRunner; onRevoked: () => void }) {
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const state = runnerState(r, revoked);
+  const revoked = r.revoked;
+  const state = runnerState(r);
+  const seen = lastSeen(r);
   const revoke = async () => {
     setBusy(true);
     setError(null);
@@ -170,7 +168,7 @@ function OwnerRunnerRow({ owner, runner: r, revoked, onRevoked }: { owner: strin
           </p>
           <p className="mt-0.5 text-[11.5px] break-words text-subtle">
             {revoked
-              ? "Its token stopped working and its link closed. Its passes no longer count anywhere."
+              ? `Revoked${r.revoked_by ? ` by ${r.revoked_by}` : ""}${r.revoked_at ? ` ${ago(r.revoked_at)}` : ""}: its token stopped working and its link closed. Its passes no longer count anywhere.`
               : r.machine
                 ? machineLine(r.machine)
                 : "It hasn't connected yet: start it on the machine with roll ci runner up."}
@@ -178,6 +176,7 @@ function OwnerRunnerRow({ owner, runner: r, revoked, onRevoked }: { owner: strin
           {!revoked && r.machine?.docker_error && <p className="mt-1 text-[11.5px] break-words text-danger">Docker: {r.machine.docker_error}</p>}
           <p className="mt-0.5 text-[11.5px] text-subtle">
             <span className="font-mono">{r.id}</span> · registered by {r.registered_by} · {ago(r.created_at)}
+            {seen && ` · ${seen}`}
           </p>
           {!revoked && (
             <div className="mt-2 flex flex-wrap items-center gap-1.5">
@@ -374,13 +373,13 @@ function TokenOnce({ token, onDone }: { token: string; onDone: () => void }) {
 
 // ── a repository's runners ──
 
-/** The owner's runners, when the viewer manages the owner (`null`: they can't list them, `undefined`: still reading). */
+/** The owner's live runners, when the viewer manages the owner (`null`: they can't list them, `undefined`: still reading). */
 function useOwnerRunners(owner: string, version: number): CiRunner[] | null | undefined {
   const [runners, setRunners] = useState<CiRunner[] | null | undefined>(undefined);
   useEffect(() => {
     let alive = true;
     codeApi.ciRunners(owner).then(
-      (r) => alive && setRunners(r.runners),
+      (r) => alive && setRunners(r.runners.filter((x) => !x.revoked)),
       () => alive && setRunners(null),
     );
     return () => {
@@ -388,6 +387,24 @@ function useOwnerRunners(owner: string, version: number): CiRunner[] | null | un
     };
   }, [owner, version]);
   return runners;
+}
+
+/** For a manager of the repo who can't list the owner's runners: the ones they may enable, by
+ *  name and state (`undefined` while reading or not asked; `null` if it couldn't be read). */
+function useRunnerOptions(repo: string, ask: boolean, version: number): CiRunnerOption[] | null | undefined {
+  const [options, setOptions] = useState<CiRunnerOption[] | null | undefined>(undefined);
+  useEffect(() => {
+    if (!ask) return;
+    let alive = true;
+    codeApi.ciRunnerOptions(repo).then(
+      (r) => alive && setOptions(r.runners),
+      () => alive && setOptions(null),
+    );
+    return () => {
+      alive = false;
+    };
+  }, [repo, ask, version]);
+  return ask ? options : undefined;
 }
 
 /**
@@ -400,6 +417,7 @@ export function RepoRunnersSection({ repo, manage }: { repo: Repo; manage: boole
   const [version, setVersion] = useState(0);
   const reload = useCallback(() => setVersion((v) => v + 1), []);
   const owned = useOwnerRunners(repo.owner, version);
+  const options = useRunnerOptions(repo.full_name, manage && owned === null, version);
 
   useEffect(() => {
     let alive = true;
@@ -432,7 +450,7 @@ export function RepoRunnersSection({ repo, manage }: { repo: Repo; manage: boole
   const changed = (v: RepoRunners | null) => (v ? setView(v) : reload());
   return (
     <div className="grid items-start gap-4 2xl:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
-      <EnabledRunners repo={repo} view={view} owned={owned} manage={manage} onChanged={changed} />
+      <EnabledRunners repo={repo} view={view} owned={owned} options={options} manage={manage} onChanged={changed} />
       <FallbackSheet repo={repo} view={view} manage={manage} onChanged={changed} />
     </div>
   );
@@ -442,12 +460,14 @@ function EnabledRunners({
   repo,
   view,
   owned,
+  options,
   manage,
   onChanged,
 }: {
   repo: Repo;
   view: RepoRunners;
   owned: CiRunner[] | null | undefined;
+  options: CiRunnerOption[] | null | undefined;
   manage: boolean;
   onChanged: (v: RepoRunners | null) => void;
 }) {
@@ -467,8 +487,13 @@ function EnabledRunners({
     }
   };
   const enable = (runner: string, environments: string[] = []) => act(`enable:${runner}`, () => codeApi.enableCiRunner(repo.full_name, runner, environments));
-  const available = owned?.filter((r) => !view.runners.some((e) => e.id === r.id)) ?? [];
   const managed = owned != null;
+  // The runners to enable: from the owner's list when the viewer manages the owner, else from the
+  // repo's own options (names and states only).
+  const choices: { id: string; name: string; state: RunnerState; line: string }[] | null | undefined = managed
+    ? owned.filter((r) => !view.runners.some((e) => e.id === r.id)).map((r) => ({ id: r.id, name: r.name, state: runnerState(r), line: r.machine ? machineLine(r.machine) : "" }))
+    : options?.filter((o) => !o.enabled && !view.runners.some((e) => e.id === o.id)).map((o) => ({ id: o.id, name: o.name, state: runnerState(o), line: lastSeen(o) ?? "" }));
+  const reading = owned === undefined || (owned === null && options === undefined);
 
   return (
     <Sheet
@@ -504,25 +529,31 @@ function EnabledRunners({
       {manage && (
         <div className="px-5 py-4">
           <p className="mb-2 text-[12px] font-medium">Add a runner</p>
-          {owned === undefined ? (
+          {reading ? (
             <Connecting shape="lines" rows={1} label="Reading the owner's runners…" />
-          ) : owned === null ? (
-            <ByName busy={busy} onEnable={(name) => enable(name)} owner={repo.owner} />
-          ) : available.length === 0 ? (
+          ) : !choices ? (
+            <Problem>Couldn&apos;t read {repo.owner}&apos;s runners: try again shortly.</Problem>
+          ) : choices.length === 0 ? (
             <p className="text-[12px] text-subtle">
-              {owned.length === 0 ? `${repo.owner} has no runners yet. ` : `Every runner of ${repo.owner} is enabled here. `}
-              <Link href={runnersHref(repo.owner)} className="text-accent hover:underline">
-                Register one
-              </Link>{" "}
-              in {repo.owner}&apos;s settings.
+              {(owned ?? options ?? []).length === 0 ? `${repo.owner} has no runners yet. ` : `Every runner of ${repo.owner} is enabled here. `}
+              {managed ? (
+                <>
+                  <Link href={runnersHref(repo.owner)} className="text-accent hover:underline">
+                    Register one
+                  </Link>{" "}
+                  in {repo.owner}&apos;s settings.
+                </>
+              ) : (
+                `Those who manage ${repo.owner} register them.`
+              )}
             </p>
           ) : (
             <ul aria-label="Runners to enable" className="divide-y divide-line rounded-lg border border-line">
-              {available.map((r) => (
+              {choices.map((r) => (
                 <li key={r.id} className="flex flex-wrap items-center gap-x-3 gap-y-1.5 px-3 py-2.5">
                   <span className="font-mono text-[12.5px]">{r.name}</span>
-                  <StateDot state={runnerState(r)} />
-                  <span className="min-w-0 flex-1 truncate text-[11.5px] text-subtle">{r.machine ? machineLine(r.machine) : ""}</span>
+                  <StateDot state={r.state} />
+                  <span className="min-w-0 flex-1 truncate text-[11.5px] text-subtle">{r.line}</span>
                   <button type="button" disabled={busy !== null} onClick={() => void enable(r.id)} className={btn} aria-label={`Enable ${r.name}`}>
                     {busy === `enable:${r.id}` ? <span className="shimmer">Enabling…</span> : "Enable"}
                   </button>
@@ -534,34 +565,6 @@ function EnabledRunners({
         </div>
       )}
     </Sheet>
-  );
-}
-
-/** For a manager of the repo who can't list the owner's runners: enable one by its name. */
-function ByName({ owner, busy, onEnable }: { owner: string; busy: string | null; onEnable: (name: string) => Promise<boolean> }) {
-  const [name, setName] = useState("");
-  const ok = validRunnerName(name.trim());
-  return (
-    <form
-      className="flex flex-wrap items-center gap-2"
-      onSubmit={async (e) => {
-        e.preventDefault();
-        if (ok && (await onEnable(name.trim()))) setName("");
-      }}
-    >
-      <input
-        value={name}
-        onChange={(e) => setName(e.target.value)}
-        spellCheck={false}
-        placeholder="build-box"
-        aria-label="Runner name"
-        className={`${input} h-8 min-w-0 flex-1 font-mono text-[12px]`}
-      />
-      <button type="submit" disabled={!ok || busy !== null} className={btn}>
-        {busy?.startsWith("enable:") ? <span className="shimmer">Enabling…</span> : "Enable"}
-      </button>
-      <p className="w-full text-[11px] text-subtle">The name of one of {owner}&apos;s runners: only those who manage {owner} can list them.</p>
-    </form>
   );
 }
 
@@ -585,8 +588,9 @@ function EnabledRow({
 }) {
   const [editing, setEditing] = useState<string[] | null>(null);
   const [disabling, setDisabling] = useState(false);
-  // Without the owner's record, "offline" covers a runner that never connected too.
-  const state = full ? runnerState(full) : r.online ? "online" : "offline";
+  // Without the owner's record, when it was last seen tells offline from never connected.
+  const state = full ? runnerState(full) : runnerState(r);
+  const seen = lastSeen(r);
   return (
     <li className="border-b border-line px-5 py-3.5 last:border-0">
       {/* Its buttons go under it on a phone, so its facts keep the row's width. */}
@@ -602,6 +606,7 @@ function EnabledRow({
               <span className="font-mono font-medium">{r.name}</span>
             )}
             <StateDot state={state} />
+            {seen && <span className="text-[11.5px] text-subtle">{seen}</span>}
           </p>
           {full?.machine && <p className="mt-0.5 text-[11.5px] break-words text-subtle">{machineLine(full.machine)}</p>}
           <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11.5px]">

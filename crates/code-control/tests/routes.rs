@@ -246,6 +246,7 @@ fn manages() -> Vec<(&'static str, String)> {
         repo("PATCH", "/ci/runners"),
         repo("PUT", "/ci/runners/box"),
         repo("DELETE", "/ci/runners/box"),
+        repo("GET", "/ci/runner-options"),
         repo("PUT", "/remote"),
         repo("POST", "/transfer"),
         ("POST", "/v1/code/changes/{change}/approve-run".into()),

@@ -509,7 +509,9 @@ runs that would go to that same runner, and go when it's disabled or revoked.
 
 ```
 GET    /v1/code/owners/{owner}/ci/runners → {runners: CiRunner[]}
-                                    those who manage the owner (not agent tokens); anyone else 404
+                                    those who manage the owner (not agent tokens); anyone else 404. The live runners
+                                    (oldest first), then those revoked in the last 7 days (newest first, 20 at most):
+                                    a revoked runner's name is free to register again at once
 POST   /v1/code/owners/{owner}/ci/runners {name} → 201 {runner: CiRunner, token /* rlci_…, a checksummed roll secret, answered once */}
                                     those who manage the owner; name 1-64 of [A-Za-z0-9._-]; 409 when the owner
                                     has a runner of that name, or 100 runners
@@ -550,16 +552,22 @@ PUT    /v1/code/repos/{owner}/{repo}/ci/runners/{runner} {environments?: string[
                                     environments it may receive for the repo's checks (default none; at most 20);
                                     a protected environment never reaches a check, a runner's included. 404 for a
                                     runner that isn't the owner's. Audited `ci_runner_enabled`
+GET    /v1/code/repos/{owner}/{repo}/ci/runner-options → {repo, runners: [{id, name, online: bool, last_seen_at, enabled: bool}]}
+                                    the repo's managers (not agent tokens; a token needs code admin on the repo): the
+                                    owner's live runners they may enable, by name and state only (machines and other
+                                    repos are the owner's managers', above)
 DELETE /v1/code/repos/{owner}/{repo}/ci/runners/{runner} → 204
                                     the repo's managers; its passes in the repo are void, and what it runs for the
                                     repo now is lost. 404 when it isn't enabled. Audited `ci_runner_disabled`
 
 CiRunner    = {id /* run_… */, name, owner, registered_by, created_at,
                online: bool /* its link was heard within the last minute */,
+               last_seen_at: number | null /* seconds: when its link was last heard (kept once it's offline); null: never */,
                machine: RunnerHello | null /* what its last hello said: version, os, arch, slots, cpus, memory_mb, docker */,
-               repos: string[] /* full names of the repos that enabled it */}
+               repos: string[] /* full names of the repos that enabled it (none once revoked) */,
+               revoked: bool, revoked_at: number | null, revoked_by: string | null /* who revoked it: `roll` for a leaked token */}
 RepoRunners = {repo, fallback: bool,
-               runners: [{id, name, online: bool, environments: string[], enabled_by, enabled_at}]}
+               runners: [{id, name, online: bool, last_seen_at: number | null, environments: string[], enabled_by, enabled_at}]}
 RunnerLoginPoll = {status: "pending"} | {status: "approved", token /* rlci_…, answered once */, runner /* run_… */, name, owner}
                | {status: "refused", error /* approved, but its name was taken or the owner has 100 runners since */}
                | {status: "denied"} | {status: "expired"} /* also for an unknown code and after the token was answered */

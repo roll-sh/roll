@@ -64,10 +64,10 @@ export function machineLine(m: RunnerMachine): string {
 export type RunnerState = "online" | "offline" | "never" | "revoked";
 
 /** online: its link was heard within the last minute; never: it hasn't connected since it was registered. */
-export function runnerState(r: Pick<CiRunner, "online" | "machine">, revoked = false): RunnerState {
-  if (revoked) return "revoked";
+export function runnerState(r: Pick<CiRunner, "online"> & Partial<Pick<CiRunner, "machine" | "last_seen_at" | "revoked">>): RunnerState {
+  if (r.revoked) return "revoked";
   if (r.online) return "online";
-  return r.machine ? "offline" : "never";
+  return r.machine || r.last_seen_at ? "offline" : "never";
 }
 
 export const STATE_LABEL: Record<RunnerState, string> = {

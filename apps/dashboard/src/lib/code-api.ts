@@ -734,9 +734,27 @@ export interface CiRunner {
   created_at: number;
   /** Its link was heard within the last minute. */
   online: boolean;
+  /** Seconds: when its link was last heard (kept once it's offline); null: never. */
+  last_seen_at: number | null;
   machine: RunnerMachine | null;
-  /** Full names of the repos that enabled it. */
+  /** Full names of the repos that enabled it (none once revoked). */
   repos: string[];
+  /** Revoked lately: the list shows those revoked in the last 7 days (20 at most), after the live ones. */
+  revoked: boolean;
+  revoked_at: number | null;
+  /** Who revoked it: `roll` for a leaked token. */
+  revoked_by: string | null;
+}
+
+/** One of the owner's runners a repo's managers may enable (`GET …/ci/runner-options`): its name
+ *  and state only. */
+export interface CiRunnerOption {
+  id: string;
+  name: string;
+  online: boolean;
+  last_seen_at: number | null;
+  /** Enabled for this repo already. */
+  enabled: boolean;
 }
 
 /** A `roll ci runner login` waiting for someone who manages the owner to confirm it: which machine
@@ -761,6 +779,7 @@ export interface RepoRunners {
     id: string;
     name: string;
     online: boolean;
+    last_seen_at: number | null;
     /** The secrets environments it may receive for the repo's checks. */
     environments: string[];
     enabled_by: string;
@@ -1987,6 +2006,8 @@ export function createCodeApi(
     revokeCiRunner: (owner: string, runner: string) => call<null>("DELETE", `/v1/code/owners/${enc(owner)}/ci/runners/${enc(runner)}`),
     /** The repo's writers: the runners its checks go to. */
     repoCiRunners: (repo: string) => call<RepoRunners>("GET", `${rp(repo)}/ci/runners`),
+    /** The repo's managers: the owner's runners they may enable, by name and state. */
+    ciRunnerOptions: (repo: string) => call<{ repo: string; runners: CiRunnerOption[] }>("GET", `${rp(repo)}/ci/runner-options`),
     /** The repo's managers: run its checks on one of the owner's runners, which may receive these
      *  secrets environments (none by default). */
     enableCiRunner: (repo: string, runner: string, environments: string[] = []) =>

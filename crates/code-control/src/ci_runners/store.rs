@@ -24,7 +24,11 @@ CREATE TABLE IF NOT EXISTS ci_runners (
     -- The link its newest process opened (whichever node holds it): an older link sees another
     -- id at its next ping and closes (4409), so one process per runner holds, across nodes.
     link_id TEXT,
-    revoked_at INTEGER
+    -- When its link was last heard (Unix ms; kept after it goes offline, for "last seen").
+    last_seen INTEGER,
+    revoked_at INTEGER,
+    -- Who revoked it (their identity; `roll` for a leaked token), never their token.
+    revoked_by TEXT
 );
 CREATE INDEX IF NOT EXISTS ci_runners_owner ON ci_runners (owner_id);
 CREATE TABLE IF NOT EXISTS ci_runner_repos (
@@ -120,6 +124,9 @@ pub const MAX_TREE_FETCHES: i64 = 2;
 pub const MAX_RUNNERS: i64 = 100;
 /// Leases one runner may hold at once, whatever it says its slots are.
 pub const MAX_LEASES: i64 = 16;
+/// Revoked runners an owner's list still shows: revoked within this many days, the newest this many.
+pub const REVOKED_LISTED_DAYS: i64 = 7;
+pub const REVOKED_LISTED: i64 = 20;
 
 #[derive(Clone, Debug)]
 pub struct RunnerRow {
@@ -132,9 +139,14 @@ pub struct RunnerRow {
     pub slots: i64,
     pub seen_until: i64,
     pub link_id: Option<String>,
+    pub last_seen: Option<i64>,
+    pub revoked_at: Option<i64>,
+    pub revoked_by: Option<String>,
 }
 
-const RUNNER: &str = "id, owner_id, name, registered_by, created_at, info, slots, seen_until, link_id";
+const RUNNER: &str = "id, owner_id, name, registered_by, created_at, info, slots, seen_until, link_id, last_seen, revoked_at, revoked_by";
+/// The first column after [`RUNNER`]'s in a query that selects more.
+const AFTER_RUNNER: usize = 12;
 
 fn runner_row(r: &Row<'_>) -> code_sql::Result<RunnerRow> {
     Ok(RunnerRow {
@@ -147,6 +159,9 @@ fn runner_row(r: &Row<'_>) -> code_sql::Result<RunnerRow> {
         slots: r.get(6)?,
         seen_until: r.get(7)?,
         link_id: r.get(8)?,
+        last_seen: r.get(9)?,
+        revoked_at: r.get(10)?,
+        revoked_by: r.get(11)?,
     })
 }
 
@@ -172,7 +187,7 @@ pub(crate) fn insert_runner_in(c: &Conn<'_>, id: &str, owner_id: &str, name: &st
         "INSERT INTO ci_runners (id, owner_id, name, token_hash, registered_by, created_at) VALUES (?, ?, ?, ?, ?, ?)",
         params![id, owner_id, name, token_hash, by, now],
     )?;
-    Ok(Ok(RunnerRow { id: id.into(), owner_id: owner_id.into(), name: name.into(), registered_by: by.into(), created_at: now, info: None, slots: 1, seen_until: 0, link_id: None }))
+    Ok(Ok(RunnerRow { id: id.into(), owner_id: owner_id.into(), name: name.into(), registered_by: by.into(), created_at: now, info: None, slots: 1, seen_until: 0, link_id: None, last_seen: None, revoked_at: None, revoked_by: None }))
 }
 
 /// How many live runners an owner has.
@@ -199,23 +214,35 @@ pub fn runners(db: &code_sql::Db, owner_id: &str) -> code_sql::Result<Vec<Runner
     db.query(&format!("SELECT {RUNNER} FROM ci_runners WHERE owner_id = ? AND revoked_at IS NULL ORDER BY created_at, id"), [owner_id], runner_row)
 }
 
+/// The owner's runners revoked lately ([`REVOKED_LISTED_DAYS`], the newest [`REVOKED_LISTED`]),
+/// newest first: its list shows them a while after.
+pub fn revoked_lately(db: &code_sql::Db, owner_id: &str) -> code_sql::Result<Vec<RunnerRow>> {
+    let since = code_sql::now_ms() - REVOKED_LISTED_DAYS * 86_400_000;
+    db.query(
+        &format!("SELECT {RUNNER} FROM ci_runners WHERE owner_id = ? AND revoked_at IS NOT NULL AND revoked_at >= ? ORDER BY revoked_at DESC, id LIMIT ?"),
+        params![owner_id, since, REVOKED_LISTED],
+        runner_row,
+    )
+}
+
 /// The runner's link was heard: its hello (when given: what it said, its slots and the new link's
 /// id, which makes it the runner's one link) and until when it counts as online. The link writes
 /// this at most every few seconds.
 pub fn seen(db: &code_sql::Db, id: &str, hello: Option<(&Value, i64, &str)>, until: i64) -> code_sql::Result<()> {
+    let now = code_sql::now_ms();
     match hello {
         Some((info, slots, link)) => db.execute(
-            "UPDATE ci_runners SET info = ?, slots = ?, link_id = ?, seen_until = ? WHERE id = ? AND revoked_at IS NULL",
-            params![info.to_string(), slots, link, until, id],
+            "UPDATE ci_runners SET info = ?, slots = ?, link_id = ?, seen_until = ?, last_seen = ? WHERE id = ? AND revoked_at IS NULL",
+            params![info.to_string(), slots, link, until, now, id],
         )?,
-        None => db.execute("UPDATE ci_runners SET seen_until = ? WHERE id = ? AND revoked_at IS NULL", params![until, id])?,
+        None => db.execute("UPDATE ci_runners SET seen_until = ?, last_seen = ? WHERE id = ? AND revoked_at IS NULL", params![until, now, id])?,
     };
     Ok(())
 }
 
-/// The runner's link `link_id` went away: offline, unless a newer link holds it now.
+/// The runner's link `link_id` went away (last seen now): offline, unless a newer link holds it.
 pub fn offline(db: &code_sql::Db, id: &str, link_id: &str) -> code_sql::Result<()> {
-    db.execute("UPDATE ci_runners SET seen_until = 0 WHERE id = ? AND link_id = ?", params![id, link_id])?;
+    db.execute("UPDATE ci_runners SET seen_until = 0, last_seen = ? WHERE id = ? AND link_id = ?", params![code_sql::now_ms(), id, link_id])?;
     Ok(())
 }
 
@@ -278,9 +305,10 @@ pub(crate) fn forget_owner(c: &Conn<'_>, owner_id: &str) -> code_sql::Result<()>
     Ok(())
 }
 
-/// Revoke a runner: its token stops working, its enablements and passes go, and every attempt
-/// it holds is lost (its grants with them), in one transaction. Which repos it was enabled for.
-pub fn revoke_runner(db: &code_sql::Db, owner_id: &str, id: &str) -> code_sql::Result<Option<Vec<String>>> {
+/// Revoke a runner, as `by`: its token stops working, its enablements and passes go, and every
+/// attempt it holds is lost (its grants with them), in one transaction. Which repos it was
+/// enabled for.
+pub fn revoke_runner(db: &code_sql::Db, owner_id: &str, id: &str, by: &str) -> code_sql::Result<Option<Vec<String>>> {
     let now = code_sql::now_ms();
     db.write(|c| {
         let found: Option<String> = c.query_row("SELECT id FROM ci_runners WHERE owner_id = ? AND id = ? AND revoked_at IS NULL", params![owner_id, id], |r| r.get(0)).optional()?;
@@ -292,7 +320,7 @@ pub fn revoke_runner(db: &code_sql::Db, owner_id: &str, id: &str) -> code_sql::R
         leave_waiting(c, id, None)?;
         c.execute("DELETE FROM ci_runner_repos WHERE runner_id = ?", [id])?;
         // The token's hash is replaced: nothing can look the runner up by it any more.
-        c.execute("UPDATE ci_runners SET revoked_at = ?, token_hash = 'revoked:' || id, seen_until = 0 WHERE id = ?", params![now, id])?;
+        c.execute("UPDATE ci_runners SET revoked_at = ?, revoked_by = ?, token_hash = 'revoked:' || id, seen_until = 0 WHERE id = ?", params![now, by, id])?;
         c.execute("UPDATE ci_runner_jobs SET state = 'lost', grant_hash = NULL WHERE runner_id = ? AND state IN ('claimed', 'running', 'stopping')", [id])?;
         Ok(Some(repos))
     })
@@ -320,9 +348,9 @@ pub fn enabled(db: &code_sql::Db, repo_id: &str) -> code_sql::Result<Vec<Enabled
         |r| {
             Ok(Enabled {
                 runner: runner_row(r)?,
-                environments: serde_json::from_str(&r.get::<_, String>(9)?).unwrap_or_default(),
-                enabled_by: r.get(10)?,
-                enabled_at: r.get(11)?,
+                environments: serde_json::from_str(&r.get::<_, String>(AFTER_RUNNER)?).unwrap_or_default(),
+                enabled_by: r.get(AFTER_RUNNER + 1)?,
+                enabled_at: r.get(AFTER_RUNNER + 2)?,
             })
         },
     )

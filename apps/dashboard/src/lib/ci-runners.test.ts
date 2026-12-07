@@ -24,6 +24,7 @@ describe("runnerState", () => {
     expect(runnerState({ online: true, machine })).toBe("online");
     expect(runnerState({ online: false, machine })).toBe("offline");
     expect(runnerState({ online: false, machine: null })).toBe("never");
-    expect(runnerState({ online: true, machine }, true)).toBe("revoked");
+    expect(runnerState({ online: true, machine, revoked: true })).toBe("revoked");
+    expect(runnerState({ online: false, machine: null, last_seen_at: 1 })).toBe("offline");
   });
 });
