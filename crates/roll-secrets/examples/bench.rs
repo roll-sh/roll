@@ -25,6 +25,10 @@
 //! connections (4, rolld's for secrets). Each line: wall seconds, this process's CPU seconds and,
 //! with `BENCH_DB_CGROUP` (the database container's cgroup directory), the database's; CPU
 //! milliseconds per identity; errors (a read that failed, or answered the old state).
+//!
+//! `… --example bench -- rekey 10000 5`: a project of that many keys, each changed that many times
+//! (50,000 versions), its data key rotated, then the sweeper's re-encryption step until the older
+//! key is destroyed. A line per pass: rows re-encrypted and wall time; then the totals.
 
 use roll_secrets::{Batch, Caller, Keyring, Op, Options, Secrets};
 use std::sync::Arc;
@@ -41,6 +45,10 @@ fn main() {
         let secs: u64 = std::env::args().nth(3).and_then(|a| a.parse().ok()).unwrap_or(15);
         let nodes: usize = std::env::args().nth(4).and_then(|a| a.parse().ok()).unwrap_or(1);
         return concurrent(&ns, secs, nodes);
+    }
+    if std::env::args().nth(1).as_deref() == Some("rekey") {
+        let arg = |i: usize, or: usize| std::env::args().nth(i).and_then(|a| a.parse().ok()).unwrap_or(or);
+        return rekey(arg(2, 10_000), arg(3, 5));
     }
     if std::env::args().nth(1).as_deref() == Some("big") {
         let ns: Vec<usize> = std::env::args().nth(2).unwrap_or("1000,9900".into()).split(',').map(|n| n.parse().unwrap()).collect();
@@ -240,6 +248,39 @@ fn concurrent(ns: &[usize], secs: u64, nodes: usize) {
         before = after;
     }
     probe.write(|c| c.execute_batch(&format!("DROP SCHEMA {schema} CASCADE"))).unwrap();
+}
+
+fn rekey(keys: usize, changes: usize) {
+    let dir = tempfile::tempdir().unwrap();
+    let ws_db = code_sql::Db::open(&code_sql::Target::Sqlite(dir.path().join("workspace.db"))).unwrap();
+    let ws = Arc::new(roll_workspace::Workspace::new(ws_db).unwrap());
+    let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("secrets.db")), "bench_rekey").unwrap();
+    let backend = format!("{:?}", db.backend());
+    let opts = Options { keyring: Ok(Keyring::new(&"k".repeat(32), None).unwrap()), key_source: roll_secrets::KeySource::Env, links: Default::default(), syncs: Default::default(), deliver: None, open: true, trust_forwarded_for: false, web_url: None, grants: None, people: None, kms: None, sts: None, outside: None, directory: None, github: None, clouds: None, workloads: None, gateways: None };
+    let s = Secrets::new(db, ws.clone(), opts).unwrap();
+    let c = Caller::operator();
+    let project = ws.create("", "rekey", "", None).unwrap().id;
+    for round in 0..changes {
+        let ops: Vec<Op> = (0..keys)
+            .map(|i| Op::Set { key: format!("K{i:05}"), value: Some(format!("fake-{round}-{i:05}-abcdefghijklmnop")), comment: None, tags: None, kind: None, link: None, path: None, expires_at: None, if_version: None })
+            .collect();
+        s.batch(&project, "production", Batch { path: None, message: None, ops, if_seq: None, confirm: None }, &c).unwrap();
+    }
+    s.set_rekey_grace_ms(0);
+    let t = Instant::now();
+    s.rotate_data_key(&project, &c).unwrap();
+    let rotated = t.elapsed();
+    let (mut moved, mut passes) = (0, 0);
+    let t = Instant::now();
+    while !s.data_keys(&project, &c).unwrap().older.is_empty() {
+        let p = Instant::now();
+        let n = s.rekey_data_keys();
+        passes += 1;
+        moved += n;
+        println!("{backend:>8} pass {passes:>3}: {n:>6} rows re-encrypted in {:>7.1} ms", p.elapsed().as_secs_f64() * 1000.0);
+    }
+    let all = t.elapsed().as_secs_f64();
+    println!("{backend:>8} {keys} keys x {changes} changes: rotate {:.1} ms; {moved} rows in {passes} passes, {all:.2} s ({:.1} µs a row)", rotated.as_secs_f64() * 1000.0, all * 1e6 / moved.max(1) as f64);
 }
 
 fn big(ns: &[usize]) {

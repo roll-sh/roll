@@ -380,8 +380,12 @@ struct ProjectSessionsQuery {
     /// Kept after this and up to `until` (ms).
     since: Option<i64>,
     until: Option<i64>,
-    /// Words in the page or its errors' words.
+    /// Words in the page, its errors' words or its requests' paths.
     q: Option<String>,
+    /// What its person did (`click:<selector>`, `visit:<path>`, `error`, `status:<n>`), and,
+    /// with `then`, did after it.
+    did: Option<String>,
+    then: Option<String>,
     limit: Option<usize>,
     /// The `next` of the page before.
     after: Option<String>,
@@ -393,8 +397,9 @@ const PROJECT_SESSIONS_MAX: usize = 100;
 const SESSION_WHY: [&str; 4] = ["error", "request", "rage", "sample"];
 
 /// A project's kept sessions across its previews, newest first, a page at a time (`{sessions,
-/// next, people, on, days}`): filtered by person, page, why, preview, branch and time, and
-/// searched in each one's page and errors (`q`). Only the previews the caller reads are read from,
+/// next, people, on, days}`): filtered by person, page, why, preview, branch and time, by what its
+/// person did (`did`, and `then` after it), and searched in each one's page, errors and request
+/// paths (`q`). Only the previews the caller reads are read from,
 /// each asked as its notes are ([`reads`]), so a grant that names some of the project's previews
 /// sees those previews' sessions and no others. A fork's preview's are outside.
 async fn project_sessions(AxState(e): S, Path(project): Path<String>, Query(q): Query<ProjectSessionsQuery>, ext: axum::http::Extensions) -> crate::Result<Response> {
@@ -411,7 +416,14 @@ async fn project_sessions(AxState(e): S, Path(project): Path<String>, Query(q): 
     if words.chars().count() > 200 {
         return Err(Error::BadRequest("q is 200 characters at most".into()));
     }
-    let filter = crate::store::SessionFilter { by: q.by.unwrap_or_default(), path: q.path.unwrap_or_default(), why, since: q.since.unwrap_or(0), until: q.until, after };
+    let step = |s: Option<String>, name: &str| {
+        s.map(|s| crate::recording::Step::parse(&s).ok_or_else(|| Error::BadRequest(format!("{name} is click:<selector>, visit:<path>, error or status:<100 to 599>, not {}", s.chars().take(60).collect::<String>())))).transpose()
+    };
+    let (did, then) = (step(q.did, "did")?, step(q.then, "then")?);
+    if then.is_some() && did.is_none() {
+        return Err(Error::BadRequest("then is what was done after did: give did too".into()));
+    }
+    let filter = crate::store::SessionFilter { by: q.by.unwrap_or_default(), path: q.path.unwrap_or_default(), why, since: q.since.unwrap_or(0), until: q.until, after, did, then };
     let (only_preview, only_branch) = (q.preview, q.branch);
     let v = blocking(e, move |e| {
         e.workspace_project(&project)?;

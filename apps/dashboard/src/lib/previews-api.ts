@@ -909,7 +909,9 @@ async function replayPicture(url: string): Promise<string | null> {
 /** A team member's visit kept without a note (`GET …/sessions`, the project's `sessions` rule):
  * who, the page, what the page said went wrong (`error`, `request`, `rage`; none: a sample), how
  * long it runs (ms), its size, and when it was kept. `outside`: a fork's preview's (its path is
- * the fork's code's words). */
+ * the fork's code's words). `link`: where roll's dashboard opens its player (`?session=…&of=…`,
+ * and `&at=` a moment; a path alone where rolld doesn't know the dashboard's URL), which only
+ * those who read the preview's notes can follow. */
 export interface PreviewSession {
   id: string;
   by: string;
@@ -919,12 +921,13 @@ export interface PreviewSession {
   ms: number;
   size: number;
   at: number;
+  link?: string;
   outside?: boolean;
 }
 
 /** A kept session as a project's list shows it (`GET …/projects/{project}/sessions`): the session,
- * the preview it's on, and what its timeline holds (its first error's words, how many errors and
- * failed or slow requests). */
+ * the preview it's on, and what its timeline holds (its first error's words, how many errors,
+ * requests and console lines; its `link` opens at its first error). */
 export interface ProjectSession extends PreviewSession {
   preview: string;
   title: string;
@@ -935,12 +938,44 @@ export interface ProjectSession extends PreviewSession {
   error?: string;
   errors: number;
   requests: number;
+  console?: number;
+}
+
+/** What a person did in a session, as a project's list filters by it (`did`, `then`): clicked an
+ * element (its selector), visited a page (its path, exactly), met an uncaught error, or had a
+ * request answered `n` or more. */
+export type SessionStep = { kind: "click"; sel: string } | { kind: "visit"; path: string } | { kind: "error" } | { kind: "status"; n: number };
+
+/** A step as the API's `did`/`then` say it (`click:#pay`, `visit:/checkout`, `error`, `status:500`). */
+export function stepParam(s: SessionStep): string {
+  switch (s.kind) {
+    case "click":
+      return `click:${s.sel}`;
+    case "visit":
+      return `visit:${s.path}`;
+    case "error":
+      return "error";
+    case "status":
+      return `status:${s.n}`;
+  }
+}
+
+/** A kept session's link (`link`, from the API) at another moment (`at`, on its recording's clock),
+ * whole: the dashboard's own origin where the API gave a path. */
+export function sessionLink(link: string, at: number | null, origin: string): string {
+  const url = new URL(link, origin);
+  if (at === null) url.searchParams.delete("at");
+  else url.searchParams.set("at", String(Math.max(0, Math.round(at))));
+  return url.toString();
 }
 
 /** What a project's list of kept sessions is filtered by: a person (their handle), a page (its
  * path, exactly), why it was kept, a preview or branch, kept after `since` and up to `until` (ms),
- * and words in its page or errors (`q`). */
+ * words in its page, errors or requests' paths (`q`), and what its person did (`did`, and `then`
+ * after it: `stepParam`). */
 export type SessionFilter = {
+  did?: string;
+  then?: string;
   by?: string;
   path?: string;
   why?: "error" | "request" | "rage" | "sample";

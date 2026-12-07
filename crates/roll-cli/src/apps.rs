@@ -1210,6 +1210,14 @@ pub enum AppsCmd {
         #[arg(long, short = 'e')]
         env: Option<String>,
     },
+    /// Give a MySQL, MongoDB or RabbitMQ template service a new password for the user its links
+    /// hand out (RDS's in-place rotation): changed in the running server, stored sealed, and the
+    /// services that link it in the environment redeployed with it. The old one is revoked once
+    /// nothing that linked it before runs.
+    RotatePassword {
+        #[command(flatten)]
+        target: Target,
+    },
     /// Stop a queued or running deploy (the live one keeps serving).
     Cancel {
         deployment: String,
@@ -5896,6 +5904,10 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
             let svc = service(api, &target).await?;
             let path = format!("/v1/apps/services/{}/links/{}/{}/rotate", enc(&s(&svc["id"])), enc(&kind), enc(&r#ref));
             api.post(&path, json!({ "environment": env })).await?
+        }
+        AppsCmd::RotatePassword { target } => {
+            let svc = service(api, &target).await?;
+            api.post(&format!("{}/template/rotate", env_path(&svc, &target.env)), json!({})).await?
         }
         AppsCmd::Cancel { deployment, target } => {
             let svc = service(api, &target).await?;

@@ -5,6 +5,7 @@ import { canWrite } from "@/lib/queue";
 import { btn, Confirm, CopyButton, ErrorNote, input, panel, Panel, primary, useCopy } from "../ui";
 import { Monogram } from "../repo/avatar";
 import { BillingUsage, PricingPanel, ProviderCard } from "./billing";
+import { OwnerRunners } from "./ci-runners";
 import { CiUsagePanel } from "./ci-tab";
 import { AccessTokens, ConnectAgent } from "./connect-agent";
 import { DeliveryLog } from "./deliveries";
@@ -21,8 +22,8 @@ const DEFAULT_EVENTS = ["change.opened", "change.revised", "thread.comment"];
 
 /**
  * What an owner's managers set, on the owner's own page (`/owner?tab=settings`): host
- * connections, agents and access tokens, review apps, billing and the reviewer's provider.
- * `#review-apps` and `#billing` link straight to their panels.
+ * connections, agents and access tokens, CI runners, review apps, billing and the reviewer's
+ * provider. `#ci-runners`, `#review-apps` and `#billing` link straight to their panels.
  */
 export function OwnerPanels({
   owner,
@@ -47,6 +48,7 @@ export function OwnerPanels({
       {manage && <HostConnections owner={owner} repos={repos} onMade={() => void onChanged()} />}
       <ConnectAgent owner={owner} info={info} manage={manage} onTokensChanged={() => setTokensTick((n) => n + 1)} />
       {manage && <AccessTokens owner={owner} reload={tokensTick} />}
+      {manage && <OwnerRunners owner={owner} />}
       <div id="review-apps" className="scroll-mt-24">
         <ReviewApps owner={owner} repos={repos} manage={manage} busy={busy} run={run} />
       </div>

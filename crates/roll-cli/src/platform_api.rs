@@ -87,11 +87,10 @@ impl Client {
         // No redirects (the token is for this host), a timeout on everything, and https only
         // unless it's the tests' fake, which is reached directly: a proxy from the environment
         // has no business between this machine and its own loopback address.
-        let mut http = reqwest::Client::builder()
+        let mut http = crate::http()
             .user_agent("roll")
             .connect_timeout(std::time::Duration::from_secs(10))
             .timeout(std::time::Duration::from_secs(30))
-            .redirect(reqwest::redirect::Policy::none())
             .https_only(!tests);
         if tests {
             http = http.no_proxy();

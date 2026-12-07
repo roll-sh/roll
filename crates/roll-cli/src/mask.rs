@@ -533,6 +533,16 @@ impl Signals {
         }
     }
 
+    /// The next SIGINT, SIGTERM or SIGHUP, from anywhere: one that ends roll itself while it has no
+    /// command to pass it to (`roll ssh` before ssh starts), once it has cleaned up ([`die_by`]).
+    pub async fn ending(&mut self) -> i32 {
+        tokio::select! {
+            _ = self.term.recv() => libc::SIGTERM,
+            _ = self.hup.recv() => libc::SIGHUP,
+            _ = self.int.recv() => libc::SIGINT,
+        }
+    }
+
     /// Passes `sig` to `child` alone (one roll didn't start with [`spawn`]: it shares roll's group).
     pub fn pass(child: &mut tokio::process::Child, sig: i32) {
         if sig == CHILD {
@@ -578,6 +588,17 @@ impl Signals {
         }
     }
 
+    /// Any event that would end roll (Ctrl-C and Ctrl-Break too) while it has no command yet.
+    pub async fn ending(&mut self) -> i32 {
+        tokio::select! {
+            _ = self.c.recv() => 2,
+            _ = self.brk.recv() => 21,
+            _ = self.close.recv() => 2,
+            _ = self.logoff.recv() => 5,
+            _ = self.shutdown.recv() => 6,
+        }
+    }
+
     /// Ends `child`.
     pub fn pass(child: &mut tokio::process::Child, _: i32) {
         let _ = child.start_kill();
@@ -609,6 +630,18 @@ pub fn exit_as(status: std::process::ExitStatus) -> ! {
         }
     }
     std::process::exit(code(status))
+}
+
+/// Ends roll as `sig` (from [`Signals::ending`]) would have, once what it had to clean up is gone:
+/// the signal re-raised on Unix, so a shell sees it; 128 plus it elsewhere.
+pub fn die_by(sig: i32) -> ! {
+    #[cfg(unix)]
+    // SAFETY: back to the default action, then raised on ourselves.
+    unsafe {
+        libc::signal(sig, libc::SIG_DFL);
+        libc::raise(sig);
+    }
+    std::process::exit(128 + sig)
 }
 
 /// The exit code a shell would give: the command's own, or 128 plus the signal that ended it.

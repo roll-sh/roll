@@ -943,3 +943,104 @@ async fn measure_a_node_build() {
     }
     println!("{:?}", c.pool.counts());
 }
+
+/// roll secrets with one environment, `staging`.
+struct StagingSecrets;
+
+#[async_trait::async_trait]
+impl code_control::SecretEnv for StagingSecrets {
+    async fn for_repo(&self, _: &str, environment: &str, _: &str) -> anyhow::Result<Vec<(String, String)>> {
+        anyhow::ensure!(environment == "staging", "no such environment");
+        Ok(vec![("DEPLOY_TOKEN".into(), "s3cret-staging-value".into())])
+    }
+    async fn for_owner(&self, _: &str, _: &str, _: &str, _: &str, _: code_control::Asker<'_>) -> anyhow::Result<code_control::Revealed> {
+        anyhow::bail!("not in this test")
+    }
+    async fn leaks(&self, _: &str, _: Vec<String>) -> anyhow::Result<Vec<code_control::FoundLeak>> {
+        Ok(Vec::new())
+    }
+}
+
+/// roll CI on an owner's own machine (docs/code/ci-runners.md), for real: the runner (`ci_runner`,
+/// in process, on this machine's Docker) takes a change's checks over its link and runs each in a
+/// hardened container: one passes, one fails with its code, one prints a secret value (masked in
+/// roll's log, which never saw it in the clear: it went sealed), one runs past its timeout. Every
+/// container the runner made is gone afterwards.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_runner_on_this_machines_docker_runs_a_changes_checks() {
+    let _serial = SERIAL.lock().await;
+    if std::env::var_os("ROLL_E2E").is_none() || !docker_or_skip().await {
+        eprintln!("skipping: set ROLL_E2E=1 (with Docker) to run a runner on this machine's Docker");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let objects = Objects::new(&StorageConfig::Local(dir.path().join("objects"))).unwrap();
+    let code = Code::open(Config::local(dir.path().to_path_buf()), objects).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = format!("http://{}", listener.local_addr().unwrap());
+    let router = code_control::api::router(code.clone());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    code.create_owner(&Caller::Admin, "acme", OwnerKind::Org, None).unwrap();
+    let repo = code.create_repo(&Caller::Admin, &json!({ "owner": "acme", "name": "web" })).await.unwrap();
+    let toml = format!(
+        "[checks.ok]\nimage = \"{IMAGE}\"\nrun = \"test -f README.md && echo fine\"\n\
+         [checks.bad]\nimage = \"{IMAGE}\"\nrun = \"echo boom >&2; exit 3\"\n\
+         [checks.secret]\nimage = \"{IMAGE}\"\nrun = \"echo token=$DEPLOY_TOKEN\"\nsecrets = \"staging\"\n\
+         [checks.slow]\nimage = \"{IMAGE}\"\nrun = \"sleep 30\"\ntimeout = 2\n"
+    );
+    let files = json!({ "README.md": { "content": "# hi\n" }, "roll.toml": { "content": toml } });
+    code.land_api(&repo, &Caller::Admin, &serde_json::from_value(json!({ "message": "m", "files": files })).unwrap(), None, false).await.unwrap();
+    let http = reqwest::Client::new();
+    let reg: Value = http.post(format!("{api}/v1/code/owners/acme/ci/runners")).json(&json!({ "name": "box" })).send().await.unwrap().json().await.unwrap();
+    let (token, runner_id) = (reg["token"].as_str().unwrap().to_string(), reg["runner"]["id"].as_str().unwrap().to_string());
+    assert!(http.put(format!("{api}/v1/code/repos/acme/web/ci/runners/box")).json(&json!({ "environments": ["staging"] })).send().await.unwrap().status().is_success());
+    let state = tempfile::tempdir().unwrap();
+    let cfg = ci_runner::Config { api: api.clone(), token, slots: 4, state: state.path().to_path_buf(), version: "test".into(), engine: ci_runner::Engine::Docker };
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let up = tokio::spawn(ci_runner::up(cfg, |e| eprintln!("runner: {e:?}"), async move {
+        let _ = stop_rx.await;
+    }));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !code_control::ci_runners::store::runners(code.db.sql(), &repo.owner_id).unwrap().iter().any(|r| r.seen_until > code_sql::now_ms()) {
+        assert!(Instant::now() < deadline, "the runner never came online");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let c = code.create_change(&repo, &Caller::Admin, &json!({ "title": "c", "message": "c", "files": { "x.txt": { "content": "x" } } }), None).await.unwrap();
+    let cs = code.store.resolve_or_404(&repo.id, &c.head).unwrap();
+    let settings = code.settings(&repo).await;
+    let job = code_control::ci::Job { repo: &repo, settings: &settings, stage: code_control::ci::Stage::Change, cs, trusted: true, change: Some(&c), base: None, only: None, probe: false, changes: &[1], rerun: None };
+    let runner = CheckRunner::new(Arc::new(docker::Docker), 4).with_secrets(Arc::new(StagingSecrets));
+    let checks = tokio::time::timeout(Duration::from_secs(300), code.ci_check(&job, &runner, &|| true, &|_| {})).await.expect("the checks end").unwrap();
+    let get = |name: &str| checks.iter().find(|k| k.name == name).unwrap().clone();
+    let log = |k: &code_control::model::Check| {
+        let (code, repo, n, http, api) = (code.clone(), repo.clone(), k.decision.as_ref().unwrap().run.unwrap() as i64, http.clone(), api.clone());
+        async move {
+            let row = code.db.ci_run(&repo.id, n).unwrap().unwrap();
+            assert_eq!(row.runner.as_ref().map(|r| r.1.as_str()), Some("box"), "{row:?}");
+            let piece: Value = http.get(format!("{api}/v1/code/repos/acme/web/ci/runs/{n}/log")).send().await.unwrap().json().await.unwrap();
+            piece["text"].as_str().unwrap_or_default().to_string()
+        }
+    };
+    let ok = get("ok");
+    assert_eq!(ok.status, CheckStatus::Success, "{:?}", ok.summary);
+    assert!(log(&ok).await.contains("fine"));
+    let bad = get("bad");
+    assert!(bad.status == CheckStatus::Failure && bad.summary.as_deref().unwrap().contains("exit code 3"), "{:?}", bad.summary);
+    let secret = get("secret");
+    assert_eq!(secret.status, CheckStatus::Success, "{:?}", secret.summary);
+    let text = log(&secret).await;
+    assert!(text.contains("token=***") && !text.contains("s3cret"), "{text}");
+    let slow = get("slow");
+    assert!(slow.status == CheckStatus::Failure && slow.summary.as_deref().unwrap().contains("timed out"), "{:?}", slow.summary);
+    let _ = stop_tx.send(());
+    let _ = up.await;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let left = docker::docker(&["ps", "-aq", "--filter", &format!("label=sh.roll.ci-runner={runner_id}")]).await.unwrap();
+        if left.is_empty() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the runner left containers: {left}");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}

@@ -1984,7 +1984,9 @@ pub struct Visitor {
 
 /// A team visitor's session kept without a note ([`Store::sessions`]): who, which page, what the
 /// page said went wrong (`error`, `request`, `rage`; none: a sample), how long it runs and its
-/// size (ms; the cleaned recording's bytes), and when it was kept (ms).
+/// size (ms; the cleaned recording's bytes), and when it was kept (ms). `link`: where roll's
+/// dashboard opens its player (at a moment, in a project's list: its first error's), which only
+/// those who read the preview's notes can follow ([`crate::Engine::session_link`]).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Session {
     pub id: String,
@@ -1995,12 +1997,14 @@ pub struct Session {
     pub ms: i64,
     pub size: i64,
     pub at: i64,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub link: String,
 }
 
 /// A kept session as a project's list shows it (`GET …/projects/{project}/sessions`): the
 /// session, the preview it's on (its title, and what it previews), and what its timeline holds:
-/// its first error's words, how many errors and how many requests. `outside`: a fork's preview's
-/// (its page's path and errors are the fork's code's words).
+/// its first error's words, how many errors, console lines and requests. `outside`: a fork's
+/// preview's (its page's path and errors are the fork's code's words).
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ProjectSession {
     #[serde(flatten)]
@@ -2015,6 +2019,7 @@ pub struct ProjectSession {
     pub error: Option<String>,
     pub errors: usize,
     pub requests: usize,
+    pub console: usize,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub outside: bool,
 }
