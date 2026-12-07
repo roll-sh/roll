@@ -1745,6 +1745,8 @@ fn save_toast(
                 use_fsm,
                 bistate: None,
                 frozen: false,
+                // (A TOAST table's: the default, its options have none.)
+                fillfactor: 100,
             };
             let tid = heap.insert(&toast_key(x.id, seq), chunk_len(x.bytes, seq), xid, 0, &mut mode);
             btrees
@@ -1758,6 +1760,8 @@ fn save_toast(
                 vec![(toast_oid + 1, toast_index_key(x.id, seq), false)],
                 tid,
                 None,
+                // (A TOAST table's fillfactor is the default: its options have none.)
+                100,
             );
         }
         out.push(x);
@@ -2447,6 +2451,12 @@ fn temp_rel(table: u32, ctx: &ExecCtx) -> bool {
 }
 
 /// `vis_for` of a table at hand: a temporary one's versions are its session's alone.
+/// `heap_fillfactor` of table `table` as the statement sees it (its catalog: an ALTER TABLE
+/// ... SET (fillfactor) of its own transaction, others' once committed).
+fn fillfactor_in(table: u32, ctx: &ExecCtx) -> usize {
+    ctx.with_catalog(|cat| cat.table(table).map(|t| heap_fillfactor(t))).unwrap_or(100)
+}
+
 fn vis_of<'a>(xids: &'a Xids, t: &Table, ctx: &'a ExecCtx) -> Vis<'a> {
     let v = if t.temporary {
         Vis::temp(xids, ctx.txn.borrow().xid_if_assigned())
@@ -2465,6 +2475,7 @@ fn index_insert(
     entries: Vec<(u32, Key, bool)>,
     tid: Tid,
     pinned: Option<u32>,
+    ff: usize,
 ) -> u64 {
     // (_bt_check_unique fetches each live entry with the new entry's key from the heap,
     // table_index_fetch_tuple_check: heapam_index_fetch_tuple prunes the entry's page first
@@ -2479,7 +2490,7 @@ fn index_insert(
     let dead = |t: Tid| {
         let mut h = heap.borrow_mut();
         if Some(t.0) != pinned {
-            reclaimed.set(reclaimed.get() + h.prune_opt(t.0, v));
+            reclaimed.set(reclaimed.get() + h.prune_opt(t.0, v, ff));
         }
         h.chain_dead(t, v)
     };
@@ -2620,7 +2631,7 @@ pub fn inserted_stored_modelled(t: &Table, key: &[u8], len: usize, ctx: &ExecCtx
             est_inserted(db, t.oid, entries);
             return Ok(StoredPlace::Modelled(None));
         }
-        let mut single = InsertMode::single();
+        let mut single = InsertMode::single().with_fillfactor(heap_fillfactor(t));
         let mode = match b {
             Some(b) => {
                 if let Some(d) = &mut b.defer {
@@ -2676,7 +2687,7 @@ pub fn inserted_stored_run(t: &Table, rows: &[(&[u8], usize)], ctx: &ExecCtx, ti
             tids.push(None);
             return Ok(Some(1));
         };
-        let mut single = InsertMode::single();
+        let mut single = InsertMode::single().with_fillfactor(heap_fillfactor(t));
         let mode = match b {
             Some(b) => &mut b.mode,
             None => &mut single,
@@ -3245,7 +3256,7 @@ pub fn inserted_with(
             est_inserted(db, t.oid, entries);
             return Ok(None);
         }
-        let mut single = InsertMode::single();
+        let mut single = InsertMode::single().with_fillfactor(heap_fillfactor(t));
         let mode = match b {
             Some(b) => {
                 if let Some(d) = &mut b.defer {
@@ -3266,7 +3277,7 @@ pub fn inserted_with(
         let tid = heap.insert(key, len, xid, cid, mode);
         heap.settle_left(&v);
         let entries = entries.into_iter().map(|(o, k)| (o, k, false)).collect();
-        let reclaimed = index_insert(btrees, heap, &v, entries, tid, None);
+        let reclaimed = index_insert(btrees, heap, &v, entries, tid, None, heap_fillfactor(t));
         super::pgstat::count_reclaimed(ctx, t.oid, reclaimed);
         gist_log(gist_logs, &gist, tid);
         // (`check_size`, without taking the lock again.)
@@ -3453,7 +3464,7 @@ pub fn updated(
                 kept = Some((at, o.xmax != 0, r.carried, o.xmin));
                 r
             };
-            let r = heap.update_cid(old_key, new_key, len, (xid, cid), hot_ok, &v, &mut replace);
+            let r = heap.update_cid(old_key, new_key, len, (xid, cid), hot_ok, &v, heap_fillfactor(t), &mut replace);
             heap.settle_left(&v);
             big = heap.versions() > max_versions();
             r
@@ -3495,7 +3506,7 @@ pub fn updated(
         let RelFiles { heaps, btrees, gist_logs, .. } = &mut *rf;
         if let Some(heap) = heaps.get_mut(&t.oid) {
             // (The scan's pin on the updated row's page: its prune can't run there.)
-            let reclaimed = index_insert(btrees, heap, &v, ents, tid, kept.map(|k| k.0.0));
+            let reclaimed = index_insert(btrees, heap, &v, ents, tid, kept.map(|k| k.0.0), heap_fillfactor(t));
             super::pgstat::count_reclaimed(ctx, t.oid, reclaimed);
         }
         gist_log(gist_logs, &gist, tid);
@@ -3851,6 +3862,7 @@ pub fn scanned(table: u32, ctx: &ExecCtx) {
 pub fn scanned_pages(table: u32, from: u32, to: Option<u32>, ctx: &ExecCtx) {
     let db = &ctx.sess.db;
     let xids = db.xids();
+    let ff = fillfactor_in(table, ctx);
     // (Under the read lock first: pages with nothing to prune change nothing that shows, and
     // concurrent scans and writers of the table don't wait behind each other for them.)
     {
@@ -3858,7 +3870,7 @@ pub fn scanned_pages(table: u32, from: u32, to: Option<u32>, ctx: &ExecCtx) {
         let Some(heap) = rf.heaps.get(&table) else { return };
         let v = vis_for(xids, table, ctx);
         let end = to.unwrap_or(heap.nblocks()).min(heap.nblocks());
-        if !(from..end).any(|b| heap.prune_wanted(b, &v)) {
+        if !(from..end).any(|b| heap.prune_wanted(b, &v, ff)) {
             return;
         }
     }
@@ -3869,7 +3881,7 @@ pub fn scanned_pages(table: u32, from: u32, to: Option<u32>, ctx: &ExecCtx) {
         let v = vis_for(xids, table, ctx);
         let end = to.unwrap_or(heap.nblocks()).min(heap.nblocks());
         for b in from..end {
-            reclaimed += heap.prune_opt(b, &v);
+            reclaimed += heap.prune_opt(b, &v, ff);
         }
     }
     drop(rf);
@@ -3899,6 +3911,8 @@ pub struct Fetcher {
     last: Option<u32>,
     /// Dead tuples its prunes reclaimed, not counted yet (`take_reclaimed`).
     reclaimed: u64,
+    /// The table's fillfactor as the scan's statement sees it (its prunes' free-space test).
+    ff: usize,
 }
 
 impl Fetcher {
@@ -3907,7 +3921,8 @@ impl Fetcher {
         let db = ctx.sess.db.clone();
         let (visible, hints) = with_read_side(&db, table, true, |r, _| (r.watch(), r.prune_hints()))?;
         let temp = temp_rel(table, ctx).then(|| ctx.txn.borrow().xid_if_assigned());
-        Some(Fetcher { table, db, temp, visible, hints, last: None, reclaimed: 0 })
+        let ff = fillfactor_in(table, ctx);
+        Some(Fetcher { table, db, temp, visible, hints, last: None, reclaimed: 0, ff })
     }
 
     fn vis(&self) -> Vis<'_> {
@@ -3964,7 +3979,7 @@ impl Fetcher {
             Some(own) => self.db.xids().temp_horizon(own),
             None => self.db.xids().horizon(),
         };
-        match self.hints.0.may_prune(blk, horizon) {
+        match self.hints.0.may_prune(blk, horizon, self.ff) {
             Some(false) => self.last = Some(blk),
             Some(true) => {
                 // (Skipped while the models' lock is held: `fetched`.)
@@ -3972,7 +3987,7 @@ impl Fetcher {
                 if let Some(mut rf) = self.db.relfiles.of(self.table).try_write()
                     && let Some(heap) = rf.heaps.get_mut(&self.table)
                 {
-                    self.reclaimed += heap.prune_opt(blk, &v);
+                    self.reclaimed += heap.prune_opt(blk, &v, self.ff);
                 }
                 self.last = Some(blk);
             }
@@ -3980,7 +3995,7 @@ impl Fetcher {
                 // (The hints were replaced: the heap's new ones, then this row again.)
                 let hints = self.db.relfiles.of(self.table).read().heaps.get(&self.table).map(heapsim::Heap::prune_hints);
                 match hints {
-                    Some(h) if h.0.may_prune(blk, horizon).is_some() => {
+                    Some(h) if h.0.may_prune(blk, horizon, self.ff).is_some() => {
                         self.hints = h;
                         self.fetched_at(key, tid);
                     }
@@ -4025,8 +4040,8 @@ impl Fetcher {
                     continue;
                 }
                 n += 1;
-                if last != Some(blk) && heap.prune_wanted(blk, &v) {
-                    reclaimed += heap.prune_opt(blk, &v);
+                if last != Some(blk) && heap.prune_wanted(blk, &v, self.ff) {
+                    reclaimed += heap.prune_opt(blk, &v, self.ff);
                 }
                 last = Some(blk);
             }
@@ -4055,7 +4070,7 @@ impl Fetcher {
                 return None;
             }
             let blk = heap.locate(key, &v).map(|t| t.0);
-            if blk.is_none_or(|b| self.last == Some(b) || !heap.prune_wanted(b, &v)) {
+            if blk.is_none_or(|b| self.last == Some(b) || !heap.prune_wanted(b, &v, self.ff)) {
                 return blk;
             }
         }
@@ -4066,7 +4081,7 @@ impl Fetcher {
         let heap = rf.heaps.get_mut(&self.table)?;
         let blk = heap.locate(key, &v)?.0;
         if self.last != Some(blk) {
-            self.reclaimed += heap.prune_opt(blk, &v);
+            self.reclaimed += heap.prune_opt(blk, &v, self.ff);
         }
         Some(blk)
     }
@@ -4178,6 +4193,7 @@ fn identity_kills(t: &Table, index: u32, key: &[u8], ctx: &ExecCtx) {
 /// rows holds a `Fetcher`.)
 pub fn fetched(table: u32, key: &[u8], last: Option<u32>, ctx: &ExecCtx) -> Option<u32> {
     let db = &ctx.sess.db;
+    let ff = fillfactor_in(table, ctx);
     {
         let rf = db.relfiles.of(table).read();
         let heap = rf.heaps.get(&table)?;
@@ -4191,7 +4207,7 @@ pub fn fetched(table: u32, key: &[u8], last: Option<u32>, ctx: &ExecCtx) -> Opti
         let rf = db.relfiles.of(table).read();
         let heap = rf.heaps.get(&table)?;
         let blk = heap.locate(key, &v).map(|t| t.0);
-        if blk.is_none_or(|b| last == Some(b) || !heap.prune_wanted(b, &v)) {
+        if blk.is_none_or(|b| last == Some(b) || !heap.prune_wanted(b, &v, ff)) {
             return blk;
         }
     }
@@ -4204,7 +4220,7 @@ pub fn fetched(table: u32, key: &[u8], last: Option<u32>, ctx: &ExecCtx) -> Opti
     let heap = rf.heaps.get_mut(&table)?;
     let blk = heap.locate(key, &v)?.0;
     if last != Some(blk) {
-        let reclaimed = heap.prune_opt(blk, &v);
+        let reclaimed = heap.prune_opt(blk, &v, ff);
         drop(rf);
         super::pgstat::count_reclaimed(ctx, table, reclaimed);
     }
@@ -5567,7 +5583,7 @@ pub fn loaded(
         // (Its last page stays the transaction's target: its own writes go on there.)
         let txn = ctx.txn.borrow().id;
         let mut bulk: FastMap<(u32, u64), Bulk> = FastMap::default();
-        bulk.insert((t.oid, txn), Bulk { mode: InsertMode::bulk(), defer: None });
+        bulk.insert((t.oid, txn), Bulk { mode: InsertMode::bulk().with_fillfactor(heap_fillfactor(t)), defer: None });
         let tids = rows
             .iter()
             .map(|(k, r)| {
@@ -5605,7 +5621,7 @@ pub fn loaded(
         ..
     } = &mut *rf;
     let mut h = Heap::new(heap_fillfactor(t));
-    let mut mode = InsertMode::bulk();
+    let mut mode = InsertMode::bulk().with_fillfactor(heap_fillfactor(t));
     mode.frozen = frozen;
     let tt = toast.entry(t.oid).or_default();
     let mut tids = Vec::with_capacity(rows.len());
@@ -6949,6 +6965,8 @@ pub struct CopyLoad {
     waiting: std::cell::RefCell<Vec<Waiting>>,
     /// Rows of a held load whose entries went into the models as they were placed.
     entered: std::cell::Cell<usize>,
+    /// The table's fillfactor as the load's statement sees it.
+    ff: usize,
 }
 
 /// One btree's entries waiting (`CopyLoad::waiting`): each its row's TID (6 bytes) and its
@@ -7019,6 +7037,9 @@ impl CopyLoad {
     ) -> CopyLoad {
         let key = (t.oid, txn);
         let db = ctx.sess.db.clone();
+        // (The load's statement's fillfactor: its rows' pages keep it free.)
+        let ff = heap_fillfactor(t);
+        let mode = mode.with_fillfactor(ff);
         db.relfiles.of(t.oid).write().bulk.insert(key, Bulk { mode, defer });
         if let Some(batch) = batch {
             let bkey = (db.instance, t.oid, txn);
@@ -7037,6 +7058,7 @@ impl CopyLoad {
             failing: Default::default(),
             waiting: Default::default(),
             entered: Default::default(),
+            ff,
         }
     }
 
@@ -7161,7 +7183,7 @@ impl CopyLoad {
             let v = Vis::new(xids).with_multis(&self.db.multis);
             let mut rf = self.db.relfiles.of(self.key.0).write();
             let RelFiles { heaps, btrees, bulk, toast, gist_logs, .. } = &mut *rf;
-            let mut single = InsertMode::single();
+            let mut single = InsertMode::single().with_fillfactor(self.ff);
             let mode = bulk.get_mut(&self.key).map_or(&mut single, |b| &mut b.mode);
             let mut tids = Vec::with_capacity(rows.len());
             if multi {
@@ -7217,7 +7239,7 @@ impl CopyLoad {
                     }
                 } else {
                     let entries = p.entries.into_iter().map(|(o, k)| (o, k, false)).collect();
-                    let reclaimed = index_insert(btrees, heap, &v, entries, tids[i], None);
+                    let reclaimed = index_insert(btrees, heap, &v, entries, tids[i], None, self.ff);
                     if let Some(ctx) = ctx {
                         super::pgstat::count_reclaimed(ctx, table, reclaimed);
                     }
