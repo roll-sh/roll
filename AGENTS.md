@@ -12,6 +12,7 @@ Monorepo for roll, serverless infrastructure. Use pnpm for the web side (`apps/*
   - The same mark is used in the header, sidebar, favicon, avatar and every other place where the logo appears. Don't invent variants.
   - It has to be recognisable at 16px.
 - **The dot globe (`RollMark`) is a hero/status visual, not the logo.** Use it big: hero sections, loading screens and status. Never put it in a header.
+- **A bot's avatar is a face in a hexagon** (`BotAvatar`, `apps/dashboard/src/lib/bot-face.ts`), never a field of dots like a person's or an org's, and it always has the "bot" chip beside its name.
 - Geometry lives in `packages/brand/src/geometry.ts`.
   - Never redraw the mark by hand.
   - For static output, use `horizonSvg`, `avatarSvg` and `markSvg`.
@@ -203,6 +204,17 @@ The product should feel alive: dots react to the cursor and the marks "think". E
     `Code::blockers`, and they read `.roll/review.yaml` and CODEOWNERS from the default branch's
     head, never from the change. The file can only tighten the repo's settings. A change's paths
     are everything since its merge base, never just its last commit.
+  - Bots (`crates/code-control/src/bots/`, docs/code/bots.md) are records under an owner (`bots`);
+    a token named `agent:<handle>` needs one. A bot acts at the least of its own access, its
+    asker's rights and (a personal bot) its person's, all read on every request (`BotCaller`); it
+    pushes only to `bot/<handle>/…` or the change it was asked on, never approves, lands or
+    resolves another's thread, and its changes are blocked by `bot_authored` until a person
+    approves. Which credential a turn uses is settings (owner, bot, member) read at dispatch in
+    one place (`bots/credential.rs`), never cached, and every turn records the setting that
+    decided it. A lead writes no code: that's grants (`refuse_lead_code`), not prompts. Wake-ups
+    are durable (`bot_inbox`, written with their cause; a lead's from the sweep, keyed by its
+    subtree's fingerprint): never drive a bot from the broadcast channel. Tests:
+    `code-control/tests/bots.rs`, the pool's in `agent-host/tests/pool.rs`.
   - roll's own reviewer is `crates/code-review` (providers, prompts, modes, pricing; no routes),
     `crates/code-index` (symbols, references and trigram search per repo, following the default
     branch) and `crates/code-control/src/ai/` (jobs, metering, routes).
@@ -526,8 +538,16 @@ The product should feel alive: dots react to the cursor and the marks "think". E
   - Adapters own no roll ids: they turn the provider's native protocol into `ProviderEvent`s and
     are tested by replaying recorded transcripts through a fake binary. No test calls a real model
     or needs a provider login.
-  - The daemon runs the user's own installed provider CLIs with their own logins. Never read, copy,
-    relay in the clear or pool a provider credential (no subscription proxying). Endpoints (a base
+  - The daemon runs the user's own installed provider CLIs with their own logins. Never read, copy
+    or relay in the clear a provider credential. The one exception to "no pooling" (at the user's
+    request) is an org's own pool (docs/code/bots.md, "The org's pool"): a CLIProxyAPI instance on
+    the org's pool host (a machine it named, with `[pool]` in its config.toml; roll never downloads
+    or builds the proxy). Its sign-ins live only there; its daemon reaches the proxy's management
+    API only through the fixed `pool.*` commands (the relay's commands route refuses them) and
+    never downloads, uploads or logs a sign-in; its cloaking is off; a member's pasted sign-in and
+    the pool's client keys are sealed to the daemon that opens them, like endpoint keys. Absolute,
+    pool or not: roll's control plane, relay and database never hold a provider credential, and
+    nothing is shared across owners. Endpoints (a base
     URL and a key: CLIProxyAPI, a gateway) can be set from roll per machine (docs/code/agents.md,
     "Endpoints"): the browser seals the key to that daemon's `seal_key` (`lib/agents-seal.ts`), the
     relay only checks the box's shape and forwards it (never stores, logs or returns a key), and only
@@ -559,8 +579,10 @@ The product should feel alive: dots react to the cursor and the marks "think". E
     usage). One machine's daemon runs it in-process (`agent-host/src/gateway.rs`), managed only by
     `gateway.*` commands (no management HTTP API); members join through the relay
     (`code-control/src/agents/gateway.rs`) with a client key sealed straight to them. Never: a
-    consumer-subscription login as an upstream, a client presented as another, or another key of
-    the same provider after a 429. Every place a machine uses it shows `GatewayNotice` (its
+    consumer-subscription login as an upstream (the gateway is API keys only; an org's
+    subscriptions go through its pool, never the gateway), a client presented as another, or
+    another key of the same provider after a 429 (an org's pool moving a request to another of its
+    accounts is the pool's own routing, which the org chose). Every place a machine uses it shows `GatewayNotice` (its
     requests go out from the gateway's computer).
   - Chat ops (docs/code/chatops.md): `crates/code-chat` is the Slack and Discord wire (no roll
     types); `crates/code-control/src/chatops/` holds installs, the action queue, bindings, and the

@@ -530,8 +530,9 @@ picker's provider tooltip gives the tightest window, and a model of a provider w
 says "Limit reached".
 
 **Auth is the user's own.** The daemon runs the provider CLIs installed on the machine with the
-logins already there, exactly as T3 Code and Conductor do; roll never reads, copies, pools or
-relays a provider credential in the clear. A provider can instead use an endpoint (a base URL and
+logins already there, exactly as T3 Code and Conductor do; roll never reads, copies or
+relays a provider credential in the clear, and pools none outside an org's own pool on its own
+machine (bots.md, "The org's pool"). A provider can instead use an endpoint (a base URL and
 a key: CLIProxyAPI, a gateway), set in the daemon config or from roll, where the key is sealed to
 the daemon in the browser so roll only ever carries ciphertext ("Endpoints"). A provider's status
 (installed, version, logged in, or "via <endpoint>") is reported in `hello` and refreshed on
@@ -1258,7 +1259,7 @@ machine (laptops, servers and sandboxes), at any time. Wire: `agent-proto/src/en
 **The rule** (it replaced "API keys and base URLs come only from `config.toml` or a sandbox's
 sealed env"): the owner may set endpoints and keys from roll, and a key is sealed end to end to the
 daemon that uses it, so roll's relay only ever holds ciphertext, in memory, while forwarding it;
-it never stores, logs or returns a key. Nothing is pooled or shared across owners: an endpoint is
+it never stores, logs or returns a key. Nothing is shared across owners (an org's own pool, bots.md "The org's pool", is its members' accounts on its own machine): an endpoint is
 the owner's own, set on the owner's own machines, and a sandbox is one owner's machine.
 
 - **An endpoint** (`EndpointSpec`): an id (the client's, `[a-z0-9_-]`), a name, a kind, a base URL
@@ -1694,8 +1695,8 @@ are browserless flows that print a URL and take a code; the authorization is the
 (PKCE: the code is useless without the verifier only the machine holds), and the login stays on the
 machine (a sandbox's home volume): roll relays the code as it relays any terminal input and keeps
 no credential. An endpoint set on the sandbox ("Endpoints"), sealed to its daemon like any machine's, or
-provider API keys through the sandbox's env at creation, are the alternatives. roll never reads,
-copies or pools these credentials. A subscription login on a machine roll hosts is still the owner's own login
+provider API keys through the sandbox's env at creation, are the alternatives. roll never reads
+or copies these credentials. A subscription login on a machine roll hosts is still the owner's own login
 on a machine they rent, but it isn't their own computer: whether Anthropic's (and OpenAI's)
 consumer terms allow a subscription to be used from a hosted sandbox is an open policy question to
 settle with them before this is marketed; API keys have no such question.
