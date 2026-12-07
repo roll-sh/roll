@@ -133,7 +133,11 @@ behave alike in these places:
   which .NET drops on every redirect). Calls to other services keep their own behaviour: GitHub
   Actions' OIDC token (every client), and Python's AWS calls (STS, the container and instance
   credentials endpoints). No client cuts an answer short: the Go, Python, Java, .NET and Ruby
-  clients fail on one over 16 MiB.
+  clients fail on one over 16 MiB. The `roll` CLI follows none either: every HTTP client it builds
+  comes from one constructor (`roll-cli/src/main.rs`, `http`; a unit test fails on any other), and
+  a 301, 302, 303, 307 or 308 from the API (or a proxy or ingress in front of it) is an error with
+  the code `redirect` naming the status and where it pointed, so a `roll secrets set` never sends
+  its value again, and a workload login never its OIDC token, wherever a redirect points.
 
   **Upgrading:** an API URL that answered with a redirect (a proxy sending `http://` to
   `https://`, an old host name, a trailing slash) fails at its first request with the code
@@ -2186,7 +2190,12 @@ A link is `{kind, ref, field, mode, options}`:
   out by the link's TTL (at most 30 days from issue), and the provider follows where the product
   enforces its own expiry (a Postgres role's `VALID UNTIL`). A resource no longer the project's (moved
   to another project, or off the canvas) isn't renewed: 409, and its lease ends when it's due. `roll run --watch` renews its leases
-  every 10 minutes. `Values.dynamic` names the keys that hold one, for a consumer that can't renew
+  every 10 minutes, revokes the ones a restart replaced once the command holding them has stopped,
+  and revokes the last ones when the command ends (`--keep-leases` leaves them to their TTL).
+  `roll run` without `--watch` execs the command, so nothing renews them: it says so on stderr,
+  naming the keys and when each lease ends (the lease list's `expires_at`), and runs anyway, since a
+  migration or a one-off job is done long before its TTL. Something long-running wants `--watch`,
+  or a link with a longer `ttl`. `Values.dynamic` names the keys that hold one, for a consumer that can't renew
   (a service that scales to zero refuses them). Only
   the lease's metadata is stored, never the credential.
 - **When a secret, an environment or the project goes**, what it issued is revoked first, while
@@ -4486,7 +4495,12 @@ long-lived public keys on every server. Servers trust one CA key (`TrustedUserCA
   environment's `SSH_CERT` and `SSH_KEY` (`--cert`, `--identity` for other keys; a dynamic link gets
   a pair for this session), writes them to a private temporary directory (0700, the key 0600), runs
   `ssh -i … -o CertificateFile=… -o IdentitiesOnly=yes` with the rest of the arguments, deletes both
-  when it exits, and exits with ssh's code. A person never handles the key. Hosts the project's
+  when it exits, and exits as ssh did. It deletes them too when roll is ended first: from before the
+  key is written, a Ctrl-C (while it's still being read, before ssh has the terminal), SIGTERM or
+  SIGHUP (a closed terminal) removes the directory and ends roll by the same signal; once ssh
+  runs, SIGTERM and SIGHUP are passed on to it (a Ctrl-C from the terminal reaches ssh itself), and
+  the directory goes when ssh exits. On Windows, Ctrl-C and Ctrl-Break before ssh starts, and
+  closing the console, logging off or shutting down while it runs, do the same. A person never handles the key. Hosts the project's
   SSH CAs sign are trusted by their CA (their `@cert-authority` lines are added after the user's own
   `known_hosts`, which keeps any host the user accepts), so there's no "trust this host?" on first
   use. `--key` and `sign-user` read only a public key line: given a private key's path they read
@@ -4718,7 +4732,7 @@ roll secrets transit sign NAME | verify NAME SIGNATURE | hmac NAME | public NAME
 roll secrets transit import NAME [--vault-version N]                                # the key on stdin
 roll secrets kubernetes [--name N] [--namespace NS] [--refresh 1h] [--url URL]   # ESO manifests
 roll secrets reach [KEY]                     # who and what can read it
-roll run [-p project] [-e production] [--path /] [--env-file .env]… [--allow-unresolved] [--totp-codes] [--watch] [--mask | --no-mask] [--allow NAME]… [--fallback FILE [--fallback-max-age 7d]] -- <command…>
+roll run [-p project] [-e production] [--path /] [--env-file .env]… [--allow-unresolved] [--totp-codes] [--watch [--keep-leases]] [--mask | --no-mask] [--allow NAME]… [--fallback FILE [--fallback-max-age 7d]] -- <command…>
 roll ssh [-p project] [-e production] [--cert SSH_CERT] [--identity SSH_KEY] -- <ssh arguments…>
 roll completions bash|zsh|fish|powershell
 ```
@@ -4748,7 +4762,11 @@ roll completions bash|zsh|fish|powershell
   any segments, the whole name: `release/*` matches `release/1.2`; the longest matching pattern
   wins, else `environment`). It sits beside roll code's `unstored_credentials`. Any other key, and
   anything that looks like an API URL, a token or a value, is named and ignored: a repository never
-  chooses where a token goes.
+  chooses where a token goes. A pattern, a project or a path holding a control character (a
+  terminal escape: one could erase the line that says `branch ** → staging` and write another) or a
+  bidi control is ignored too, and everything of the file roll prints (what it suggests, what it
+  ignored, the file's path) has those characters written as escapes (`\u{1b}`), so the table the
+  approval shows is the table approved.
   - It's used only once the person has approved that exact table for that directory: `roll secrets
     setup` with no flags shows it and asks in a terminal, `roll secrets setup --approve` approves it
     in a script. The approval keeps the directory and a SHA-256 of the table as used in
@@ -4789,7 +4807,11 @@ roll completions bash|zsh|fish|powershell
   whose name is a loader's, a shell's, a runtime's or a tool's (`PATH`, `HOME`, `LD_*`, `DYLD_*`,
   `NODE_*`, `npm_config_*`, `GIT_*`, `PYTHON*`, `JAVA_*`, `SSH_*`, `*_OPTS`, `*_OPTIONS`,
   `*_PROXY`, `CC`, `MAKEFLAGS`, and names whose value is itself a command: `CMAKE_*`, `CCACHE_*`,
-  `GOCACHEPROG`, `VIMINIT`, `MANOPT`, `RSYNC_RSH`, `DBUS_*_BUS_ADDRESS`…, in any case; a few inert ones such as `NODE_ENV` and `RUST_LOG`
+  `GOCACHEPROG`, `VIMINIT`, `MANOPT`, `RSYNC_RSH`, `DBUS_*_BUS_ADDRESS`, `FCEDIT`,
+  `KUBECTL_EXTERNAL_DIFF`…; the prompts a shell expands with command substitution: bash's `PS0`
+  to `PS4` and `PROMPT_COMMAND`, zsh's `PROMPT`, `PROMPT2` to `PROMPT4`, `RPROMPT`, `RPROMPT2`,
+  `RPS1`, `RPS2`, `SPROMPT` and `PROMPT_EOL_MARK` under `PROMPT_SUBST`; glibc's `GLIBC_TUNABLES`;
+  in any case; a few inert ones such as `NODE_ENV` and `RUST_LOG`
   are set) is left out and named on stderr (`not set here (they'd steer this machine's programs;
   --allow NAME sets one anyway): NODE_OPTIONS`), never its value. `--allow NAME` (repeatable, any
   case) sets one for that run. The shell's own variables and an env file's plain values are this
@@ -4860,6 +4882,10 @@ roll completions bash|zsh|fish|powershell
     group) and roll exits non-zero, saying the token was refused: the process it fed doesn't
     outlive it. Anything else (no answer, a 5xx, a refusal of one read) keeps it running and
     trying. `roll secrets render --watch` does the same, its file left as it was.
+  - **Dynamic credentials end with what used them.** Their leases are renewed every 10 minutes; a
+    restart revokes the ones it replaced once the old command has stopped, and the command's end
+    revokes the last ones (best effort, a failure named by the lease's route). `--keep-leases`
+    leaves them to their TTL.
 - `roll secrets edit` opens the folder's own keys as a `.env` in `$EDITOR` (a 0600 file under
   `$XDG_RUNTIME_DIR` when there is one, removed after; vim and emacs started without their swap,
   backup, undo, viminfo, auto-save and lock files, which would keep values beside it or past a
@@ -5008,8 +5034,10 @@ exist) never falls back, and neither does a file older than `--fallback-max-age`
   offline), else from the token. A workload identity's tokens change at every login, so it needs
   `ROLL_FALLBACK_KEY`, and a login that gets no answer goes on to the file.
 - "Can't be reached" is a network error or a 5xx, from the login, the project's lookup or the
-  values; a 4xx (a revoked token, a customer's key that refused: 423) or an answer that isn't
-  roll's never falls back. With `--fallback`, rolld gets 5 s to connect and 30 s to answer.
+  values; a 4xx (a revoked token, a customer's key that refused: 423), a redirect, or an answer
+  that isn't roll's never falls back. The 503s of a node with the wrong deployment key
+  (`wrong_key`) and of an audit that has to be written and can't (`no_key`) are 5xx too, so the run
+  starts from the file: its values were read, and audited, when they were fetched. With `--fallback`, rolld gets 5 s to connect and 30 s to answer.
 - The project as asked for (`-p`), the project, environment, folder and fetch time are associated
   data: a file can't be swapped for another project's or environment's, or edited to look fresher.
 - It's written 0600 through a new file renamed over the old one. Only what resolved cleanly is
@@ -6455,7 +6483,9 @@ would go, so it carries the shape of the configuration and no value.
 - `roll://ENV/KEY` is a key in this project's environment, `roll://ENV/folder/sub/KEY` one in a
   folder, `roll://PROJECT@ENV/KEY` one in another project (its name, or its `prj_…` id with a
   scoped token; a name that more than one project has, under different owners, is refused: give
-  the id). Segments are letters, digits, `-`, `_` and `.` (never `.` or `..`).
+  the id). An environment is its slug, folders are letters, digits, `-` and `_`, and a key is a
+  key's name. One parser decides what is a reference (`roll_secrets_ref::Reference::parse`, as
+  every product's): exactly `roll://`, so ` roll://…` or `ROLL://…` is an error, never plain text.
 - In the dashboard, a key's menu has **Copy reference**: the reference to the folder it's shown
   in, so it resolves to what that folder reads (its own value, an import, an inherited one). On a
   page that isn't https the browser has no clipboard, and the note shows the reference to copy.
@@ -6465,6 +6495,12 @@ would go, so it carries the shape of the configuration and no value.
   plain values as written, references resolved, and the file's entries win over the environment's
   (the shell's own variables still win over both unless `--override`). A file such as
   `DB_URL=roll://production/DATABASE_URL` and `PORT=8080` runs with production's value and 8080.
+- `roll run` resolves the references in its own environment too, as `op run` does: `docker run -e
+  DB_URL=roll://production/DATABASE_URL`, a CI job's `env:`, a manifest's. They're this machine's
+  own settings, as trusted as an env file: the same audited reads under the caller's access, named
+  on stderr (`resolving this shell's roll:// references: DB_URL`), masked as roll's values are, and
+  kept in `--fallback`'s file as an env file's are. Like the shell's own variables they win over the
+  environment's values, unless `--override`; a malformed one is an error naming the variable.
 - `roll secrets render` resolves references in a template where they stand (a reference runs to
   the first space, quote, bracket or comma) and fills `${KEY}` around them; neither kind of value is
   read again as a template.
@@ -6472,7 +6508,8 @@ would go, so it carries the shape of the configuration and no value.
   caller's own access: a reference to an environment the token can't read fails, naming it, and so
   does one to a key that isn't set or doesn't resolve. Nothing new runs on the server.
 - `roll run --watch` and `roll secrets render --watch` follow every environment a file references
-  too (their digests), and renew each dynamic credential's lease at its own project.
+  too (their digests, asked together, so ten folders wait for the slowest rather than their sum),
+  and renew each dynamic credential's lease at its own project.
 - A dotenv file is read as every `.env` is ("Quoting" under `roll run`): one `KEY=value` per
   line, a quoted value going on over as many lines as it takes; a quote nothing closes is refused,
   and its errors name the line, never its text.

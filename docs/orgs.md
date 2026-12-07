@@ -65,6 +65,8 @@ type Org = {
 - **An org always keeps an owner.** Removing, demoting or leaving as the last owner who can sign in
   is 409 `last_owner`.
 - One role per person per org. A second role is a change of role.
+- Owners and admins stop the org's tokens: they list, suspend and revoke any token whose every rule
+  names the org's projects, never resume or widen one (docs/permissions.md, "Org admins").
 - Org owners are owners of the org's projects (not only admins): someone has to be able to delete
   a project and make its owners, and the org's owners are who that is. A project in an org's
   namespace never runs out of owners while the org has one.

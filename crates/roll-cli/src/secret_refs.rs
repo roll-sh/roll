@@ -21,22 +21,14 @@ impl Ref {
         format!("roll://{project}{}{folder}/{}", self.env, self.key)
     }
 
-    /// `value` as a reference, if it's one (`roll://…`); an error if it's a malformed one.
+    /// `value` as a reference, if it's one (`roll://…`); an error if it's a malformed one. The one
+    /// parser decides (`roll_secrets_ref::Reference::parse`, as every product does): exact, so
+    /// ` roll://…` or `ROLL://…` is an error, never plain text.
     pub fn parse(value: &str) -> anyhow::Result<Option<Ref>> {
-        let Some(rest) = value.trim().strip_prefix("roll://") else { return Ok(None) };
-        let bad = || anyhow::anyhow!("{value}: a reference is roll://ENV/KEY, roll://ENV/folder/KEY or roll://PROJECT@ENV/KEY");
-        let (project, rest) = match rest.split_once('@') {
-            Some((p, r)) if !p.is_empty() && !p.contains('/') => (Some(p.to_string()), r),
-            Some(_) => return Err(bad()),
-            None => (None, rest),
-        };
-        let parts: Vec<&str> = rest.split('/').collect();
-        let ok = |p: &&str| !p.is_empty() && *p != "." && *p != ".." && p.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
-        if parts.len() < 2 || !parts.iter().all(ok) {
-            return Err(bad());
+        match roll_secrets_ref::Reference::parse(value) {
+            Ok(r) => Ok(r.map(|r| Ref { project: r.project, env: r.env, path: r.path, key: r.key })),
+            Err(e) => Err(anyhow::anyhow!("{value}: {e}")),
         }
-        let path = if parts.len() == 2 { "/".to_string() } else { format!("/{}", parts[1..parts.len() - 1].join("/")) };
-        Ok(Some(Ref { project, env: parts[0].to_string(), path, key: parts[parts.len() - 1].to_string() }))
     }
 }
 
