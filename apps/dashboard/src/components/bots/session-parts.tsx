@@ -1,9 +1,12 @@
 import { useReducedMotion } from "@roll/brand";
-import { Circle, CircleCheck, Eye, FileText, Globe, LoaderCircle, MessageSquare, Pencil, Search, Terminal, Upload, Dot, type LucideIcon } from "lucide-react";
+import { Circle, CircleCheck, CircleDot, Eye, FileText, Globe, LoaderCircle, MessageSquare, Pencil, Search, Terminal, Upload, Dot, type LucideIcon } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
+import { RequestCard } from "@/components/agents/request-card";
 import { Link } from "@/components/link";
 import type { LiveStep, PlanItem, StepKind, Turn } from "@/lib/bots-api";
 import { againLine, budgetHref, planProgress, stepLine, turnWhy } from "@/lib/bot-state";
+import type { ThreadQuestion } from "@/lib/bots-live";
+import { Countdown } from "./clock";
 
 const STEP_ICON: Record<StepKind, LucideIcon> = {
   read: FileText,
@@ -55,8 +58,10 @@ const PLAN_ICON: Record<PlanItem["status"], { icon: LucideIcon; className: strin
   cancelled: { icon: Circle, className: "text-subtle/60" },
 };
 
+const STILL = { icon: CircleDot, className: "text-muted" };
+
 /** The plan as a checklist that ticks off in place: a ring to do, the turning circle on the one in progress, a check when done, struck through when dropped. */
-export function PlanList({ plan }: { plan: PlanItem[] }) {
+export function PlanList({ plan, moving = true }: { plan: PlanItem[]; moving?: boolean }) {
   const p = planProgress(plan);
   return (
     <div>
@@ -70,7 +75,8 @@ export function PlanList({ plan }: { plan: PlanItem[] }) {
       </p>
       <ol className="space-y-[3px]">
         {plan.map((item, i) => {
-          const { icon: I, className } = PLAN_ICON[item.status];
+          // The one in progress turns only while the bot works on it: waiting, held or ended, it's a still ring.
+          const { icon: I, className } = item.status === "in_progress" && !moving ? STILL : PLAN_ICON[item.status];
           return (
             <li key={i} className="flex items-start gap-2.5 text-[13px] leading-[1.4]">
               <I aria-hidden className={`mt-[2px] size-3.5 shrink-0 transition-colors duration-200 ${className}`} strokeWidth={1.5} />
@@ -101,14 +107,25 @@ export function Busy({ on, children, className = "" }: { on: boolean; children: 
  * again in the viewer's own time, "Raise the budget" on a turn held on its budget (editing it wakes
  * the turn at once; no request is opened for a budget), and "Set it up" when its asker has no plan.
  */
-export function TurnWhy({ turn, owner, handle, className = "" }: { turn: Pick<Turn, "state" | "reason" | "reason_text" | "resume_at">; owner: string; handle: string; className?: string }) {
+export function TurnWhy({ turn, owner, handle, className = "", carried = false }: { turn: Pick<Turn, "state" | "reason" | "reason_text" | "resume_at">; owner: string; handle: string; className?: string; carried?: boolean }) {
   const why = turnWhy(turn, handle);
   if (!why) return null;
+  // A limit's turn that already carried on (a newer turn is its carrying on) says so, not that it will.
+  if (carried) why.text = why.text.replace(/ It carries on (when that resets|in an hour)\.$/, " It carried on once that reset.");
   const now = Math.floor(Date.now() / 1000);
+  // Within the hour it counts down ("It carries on in 0:32"); further off, it says when.
+  const soon = why.resume_at != null && why.resume_at > now && why.resume_at - now <= 3600;
   return (
     <span className={className}>
       {why.text}
-      {againLine(why, now) && <span className="text-subtle">{againLine(why, now)}</span>}
+      {soon ? (
+        <span className="text-subtle" title={againLine(why, now).trim()}>
+          {" "}
+          It {why.verb} <Countdown at={why.resume_at!} className="text-fg/80" />.
+        </span>
+      ) : (
+        againLine(why, now) && <span className="text-subtle">{againLine(why, now)}</span>
+      )}
       {why.raise && (
         <>
           {" "}
@@ -126,5 +143,18 @@ export function TurnWhy({ turn, owner, handle, className = "" }: { turn: Pick<Tu
         </>
       )}
     </span>
+  );
+}
+
+/**
+ * The question a bot's thread asks mid-turn (the daemon's mirror, `useThreadQuestion`), answered in
+ * place with the agents surface's own card: picking an option sends it straight to the bot's thread.
+ */
+export function ThreadAsk({ question, handle, bare = false }: { question: ThreadQuestion; handle: string; bare?: boolean }) {
+  return (
+    <div role="group" aria-label={`@${handle} asks`} className={`bot-arrive ${bare ? "" : "rounded-xl border border-accent/30 bg-accent/[0.04] px-3.5 py-3"}`}>
+      <p className="mb-2 text-[11.5px] text-subtle">@{handle} asks · it waits for an answer</p>
+      <RequestCard request={question.request} onRespond={question.respond} />
+    </div>
   );
 }

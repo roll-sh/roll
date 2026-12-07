@@ -50,8 +50,8 @@ export function latestTurn(turns: readonly Turn[]): Turn | null {
  * A session's display state, in §2.3's order: an open request is Needs you; a held turn is
  * Blocked; a running turn whose latest activity is a tool call is Working, and one that has
  * started but is between tools (or hasn't done anything yet) is Thinking; with nothing going on,
- * a last turn that failed or was refused is Failed, one that was stopped is Stopped, and anything
- * else is Done. A turn waiting for
+ * a last turn that failed is Failed, one that was stopped is Stopped, one that was refused reads as
+ * `refusedDisplay` says (Blocked when a person can fix it), and anything else is Done. A turn waiting for
  * the thread's own request (the mirror's) is Needs you too. A queued or stopping turn is still
  * going: it reads as Thinking.
  */
@@ -66,8 +66,21 @@ export function displayState(s: { turns: readonly Turn[]; requests: readonly Bot
     return "thinking";
   }
   const latest = latestTurn(s.turns);
+  if (latest?.state === "refused") return refusedDisplay(latest.reason);
   if (latest?.state === "stopped") return "stopped";
-  return latest && (latest.state === "failed" || latest.state === "refused") ? "failed" : "done";
+  return latest?.state === "failed" ? "failed" : "done";
+}
+
+/** Refusals a person can fix (its `reason_text` says who and how): the session reads Blocked. */
+export const FIXABLE_REFUSALS: ReadonlySet<string> = new Set(["asker_no_plan", "no_access", "no_endpoint", "no_pool", "no_home", "estop", "cap"]);
+/** Refusals a person decided: the session reads Stopped. */
+const DECIDED_REFUSALS: ReadonlySet<string> = new Set(["declined", "bot_stopped", "personal_bots_off"]);
+
+/** A refused turn's display (the server's `display_of`): Blocked when fixable, Stopped when decided, else Failed. */
+export function refusedDisplay(reason: string | null | undefined): DisplayState {
+  if (reason && FIXABLE_REFUSALS.has(reason)) return "blocked";
+  if (reason && DECIDED_REFUSALS.has(reason)) return "stopped";
+  return "failed";
 }
 
 /**
@@ -192,15 +205,34 @@ const plural = (n: number, unit: string) => `${n} ${unit}${n === 1 ? "" : "s"}`;
  * with "2 failed".
  */
 export function stepLine(s: Pick<LiveStep, "kind" | "arg" | "count" | "result" | "status">): { verb: string; arg: string; code: boolean; result: string | null } {
+  // Its report (roll's `report` tool, which every run ends with) says what it is.
+  if (s.kind === "other" && /^(mcp__roll__)?report$/i.test(s.arg)) return { verb: s.status === "running" ? "Writing its report" : "Wrote its report", arg: "", code: false, result: s.status === "running" ? null : s.result };
   const v = VERBS[s.kind] ?? VERBS.other;
   const verb = s.status === "running" ? v.present : v.past;
   const counted = v.unit && s.count && s.count > 1;
   return {
     verb,
-    arg: counted ? plural(s.count!, v.unit!) : s.arg,
+    arg: counted ? plural(s.count!, v.unit!) : bareArg(s.kind, s.arg),
     code: !counted && (s.kind === "command" || s.kind === "test" || s.kind === "push"),
     result: s.status === "running" ? null : s.result,
   };
+}
+
+/** Words a tool's title starts with that the verb already says, by kind: "Read src/lib.rs", "Search \"parse(\"". */
+const SAID: Partial<Record<StepKind, RegExp>> = {
+  read: /^(read|reading|view|viewing|open|opening)\s+/i,
+  search: /^(search|searching|searched|grep|find|glob)\s+/i,
+  edit: /^(edit|editing|edited|write|writing|update|updating)\s+/i,
+  command: /^(run|running|ran|bash|shell)\s*:?\s+/i,
+  test: /^(run|running|ran)\s+/i,
+  web: /^(fetch|fetching|read|reading|open|opening)\s+/i,
+  review: /^(review|reviewing)\s+/i,
+};
+
+/** A step's argument without the verb its row already says: a tool's title often starts with it. */
+function bareArg(kind: StepKind, arg: string): string {
+  const bare = SAID[kind] ? arg.replace(SAID[kind]!, "") : arg;
+  return bare.trim() ? bare : arg;
 }
 
 /** The plan's progress: how many items are done, of how many, and the one in progress. */
@@ -253,6 +285,8 @@ export function ackText(session: Pick<SessionView, "turns" | "requests" | "displ
   const turn = activeTurn(session.turns) ?? latestTurn(session.turns);
   if (!turn) return "on it";
   if (turn.state === "queued") return "queued";
+  // Its thread's own question (the mirror's): it waits for an answer, it isn't working.
+  if (turn.state === "waiting") return "has a question";
   const why = turnWhy(turn, "");
   if (turn.state === "held") return why && why.text !== "It waits." ? `on hold: ${lowerFirst(why.text)}` : "on hold";
   if (turn.state === "refused") return why ? `didn't run: ${lowerFirst(why.text)}` : "didn't run";
@@ -314,7 +348,8 @@ export interface Why {
 /** A plan's limit (`plan_limit`, `pool_limited`) in the bot's name, from the server's first-person words. */
 function limitText(t: Pick<Turn, "state" | "reason" | "reason_text">, handle: string): string {
   const said = t.reason_text ?? "";
-  const plan = /I hit (.+?) plan's limit/.exec(said)?.[1];
+  // The provider's name and the plan's can say one word twice ("Fake fake"): said once.
+  const plan = /I hit (.+?) plan's limit/.exec(said)?.[1]?.replace(/\b(\w+) \1\b/gi, "$1");
   const what = t.reason === "pool_limited" || !plan ? "Every account in the org's pool is limited" : `@${handle} reached ${plan.replace(/^the /, "its ")} plan's limit`;
   const unknown = /didn't say when/.test(said) ? ", and it didn't say when that resets" : "";
   if (t.state === "held") return `${what}${unknown}.`;

@@ -146,7 +146,8 @@ export function BotsList() {
 function OwnerGroup({ group: g, viewer, onChanged }: { group: Group; viewer: string | null; onChanged: () => void }) {
   const ctx = useOwnerContext(g.owner, g.org);
   const bots = g.bots ?? [];
-  const live = bots.reduce((n, b) => n + b.busy, 0);
+  // What the rows say is live: a paused, stopped or held bot's waiting sessions aren't.
+  const live = ctx?.settings.estop ? 0 : bots.reduce((n, b) => n + (b.state === "active" && !b.estop && !b.waiting ? b.busy : 0), 0);
   return (
     <section>
       <div className="mb-2.5 flex items-baseline justify-between gap-3 px-1">

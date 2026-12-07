@@ -171,7 +171,7 @@ function Header({ bot: b, viewer, ctx, onChanged }: { bot: BotRow; viewer: strin
           </p>
           <p className="mt-2 max-w-[68ch] text-[13px] leading-relaxed text-muted">{b.role}</p>
           <DotLine className="mt-2.5 text-[12.5px]">
-            {b.busy > 0 && !stopped && b.state === "active" ? <StateGlyph state={display} label={`${b.busy} live`} /> : <span className="text-muted">{stopped ? "Stopped" : b.state === "paused" ? "Paused" : "Idle"}</span>}
+            {b.busy > 0 && !stopped && b.state === "active" ? <StateGlyph state={display} label={display === "blocked" ? `${b.busy} on hold` : `${b.busy} live`} /> : <span className="text-muted">{stopped ? "Stopped" : b.state === "paused" ? "Paused" : "Idle"}</span>}
             <span className="text-muted">{modelName(b.model, b.provider)}{b.effort ? `, ${b.effort} effort` : ""}</span>
             {decision?.kind === "run" ? <RunsOn credential={decision.credential} home={b.home} handle={b.handle} org={!!ctx?.org} /> : <span className="text-subtle">{b.home.label}</span>}
             {budget ? (
@@ -394,12 +394,12 @@ function Chat({ bot: b }: { bot: BotRow }) {
   return (
     <section className={`${sheet} flex min-h-[520px] flex-col overflow-hidden`}>
       <div className="flex items-center justify-between gap-3 border-b border-line px-4 py-2.5">
-        <p className="text-[13px] font-medium">
+        <p className="min-w-0 truncate text-[13px] font-medium">
           {session && !fresh ? subjectTitle(session.subject) : "New chat"}
           <span className="font-normal text-subtle"> · only you see this</span>
         </p>
         {session && !fresh && (
-          <button type="button" onClick={() => setFresh(true)} className="text-[12px] text-muted hover:text-fg">
+          <button type="button" onClick={() => setFresh(true)} className="shrink-0 py-1 text-[12px] whitespace-nowrap text-muted hover:text-fg">
             New chat
           </button>
         )}

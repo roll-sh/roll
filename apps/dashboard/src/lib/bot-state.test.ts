@@ -3,7 +3,7 @@ import { credential, liveOf, logOf, request, step, T0, turn } from "@/test/bots"
 import { ackText, activityDays, activityStats, answersRequest, clock, decidedBy, displayState, duration, foldLine, mentions, runsOn, stepLine, wordsAnswer } from "./bot-state";
 
 describe("a session's display state (bots.md §2.3)", () => {
-  it("is decided in order: a request, a hold, a tool running, a turn under way, a failure, done", () => {
+  it("is decided in order: a request, a hold, a tool running, a turn under way, a refusal by its reason, a failure, done", () => {
     const running = turn({ state: "running" });
     const cases: [string, Parameters<typeof displayState>[0], string][] = [
       ["an open request wins over a hold", { turns: [turn({ state: "held" })], requests: [request()] }, "needs_you"],
@@ -13,7 +13,13 @@ describe("a session's display state (bots.md §2.3)", () => {
       ["nothing done yet", { turns: [turn({ state: "dispatching" })], requests: [] }, "thinking"],
       ["the thread's own request", { turns: [turn({ state: "waiting" })], requests: [] }, "needs_you"],
       ["the last turn failed", { turns: [turn({ state: "failed" })], requests: [] }, "failed"],
-      ["the last turn was refused", { turns: [turn({ seq: 1, state: "done" }), turn({ id: "btn_2", seq: 2, state: "refused" })], requests: [] }, "failed"],
+      ["the last turn was refused for no reason given", { turns: [turn({ seq: 1, state: "done" }), turn({ id: "btn_2", seq: 2, state: "refused" })], requests: [] }, "failed"],
+      ["refused where nothing can fix it", { turns: [turn({ state: "refused", reason: "no_repo" })], requests: [] }, "failed"],
+      ["refused for what a person can fix", { turns: [turn({ state: "refused", reason: "asker_no_plan" })], requests: [] }, "blocked"],
+      ["refused at an emergency stop", { turns: [turn({ state: "refused", reason: "estop" })], requests: [] }, "blocked"],
+      ["refused because a person said no", { turns: [turn({ state: "refused", reason: "declined" })], requests: [] }, "stopped"],
+      ["refused because the bot is stopped", { turns: [turn({ state: "refused", reason: "bot_stopped" })], requests: [] }, "stopped"],
+      ["the last turn was stopped", { turns: [turn({ state: "stopped" })], requests: [] }, "stopped"],
       ["a failure before a newer turn that finished", { turns: [turn({ seq: 1, state: "failed" }), turn({ id: "btn_2", seq: 2, state: "done" })], requests: [] }, "done"],
       ["an answered request", { turns: [turn({ state: "done" })], requests: [request({ state: "answered" })] }, "done"],
     ];
@@ -46,6 +52,8 @@ describe("steps", () => {
     expect(stepLine(step({ kind: "command", arg: "pnpm test", status: "failed", result: "2 failed" }))).toEqual({ verb: "Ran", arg: "pnpm test", code: true, result: "2 failed" });
     expect(stepLine(step({ kind: "read", count: 12 }))).toMatchObject({ verb: "Read", arg: "12 files", code: false });
     expect(stepLine(step({ kind: "push", arg: "bot/rev/a1b2", result: "2 commits" }))).toMatchObject({ verb: "Pushed to", arg: "bot/rev/a1b2", result: "2 commits" });
+    // A tool's title that starts with the verb isn't said twice ("Read Read src/lib.rs").
+    expect([stepLine(step({ kind: "read", arg: "Read src/lib.rs" })).arg, stepLine(step({ kind: "search", arg: 'Search "parse("' })).arg]).toEqual(["src/lib.rs", '"parse("']);
   });
 
   it("fold a finished turn into its count and how long it took", () => {

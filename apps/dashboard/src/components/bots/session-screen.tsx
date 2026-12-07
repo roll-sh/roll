@@ -10,15 +10,16 @@ import { activeTurn, foldLine, planOf, planProgress, stateWord, stepsOf } from "
 import { changedFiles, foldSteps, keptLine, type LogEntry } from "@/lib/bot-worklog";
 import { ago, formatDateTime } from "@/lib/time";
 import { errorText, Failed, Rows, sheet, Tag, useLoad, useWho } from "./app-ui";
-import { newer, useBotStream } from "@/lib/bots-live";
+import { newer, useBotStream, useThreadQuestion } from "@/lib/bots-live";
 import { BotAvatar } from "./bot-avatar";
 import { botAppHref } from "./bots-list";
 import { Composer, useSuccessWhenDone } from "./chat";
 import { Clock, useNow } from "./clock";
 import { InboxCard } from "./needs-you";
 import { RunsOn } from "./runs-on";
-import { Busy, PlanList, StepRow, TurnWhy } from "./session-parts";
+import { Busy, PlanList, StepRow, ThreadAsk, TurnWhy } from "./session-parts";
 import { StateGlyph } from "./state-glyph";
+import { useFollowEnd } from "./follow";
 
 /** How many of a turn's work log entries show before "Show N earlier steps". */
 const RECENT = 12;
@@ -41,7 +42,11 @@ const ORIGIN: Record<Turn["origin"], [person: string, none: string]> = {
   sweep: ["asked through its lead's sweep", "Its lead's sweep gave it this"],
 };
 
-const originLine = (t: Turn) => {
+/** The turn roll starts after a plan's limit resets (its words are the server's own; no origin of its own yet). */
+const carriesOn = (t: Turn, prev: Turn | undefined) => !!prev && prev.state === "failed" && (prev.reason === "plan_limit" || prev.reason === "pool_limited") && t.message.startsWith("Carry on with the work above");
+
+const originLine = (t: Turn, prev?: Turn) => {
+  if (carriesOn(t, prev)) return t.started_at == null ? "It carries on once the limit resets" : "It carried on once the limit reset";
   const [person, none] = ORIGIN[t.origin];
   if (!t.asked_by) return none;
   return person.startsWith("'") ? `@${t.asked_by}${person}` : `@${t.asked_by} ${person}`;
@@ -174,6 +179,11 @@ function Screen({ session: s, bot, going, onChanged }: { session: SessionView; b
     await viewerBots.message(s.owner, s.handle, s.id, { message, key: newKey() });
     onChanged();
   };
+  // The thread's own question (the mirror's), when its turn waits on it and no bot request says so.
+  const asking = useThreadQuestion(s.owner, s.thread_id, active(turns)?.state === "waiting" && !s.requests.some((r) => r.state === "open"));
+  const moving = active(turns)?.state === "running" || active(turns)?.state === "dispatching";
+  const end = useRef<HTMLDivElement>(null);
+  useFollowEnd(end, `${turns.length}:${last?.state}:${steps.length}:${steps.at(-1)?.status}:${last?.reply?.length ?? 0}:${last?.steers.length ?? 0}:${!!asking}`);
   const files = changedFiles(steps);
   const outputs = steps.filter((x) => x.output && (x.kind === "command" || x.kind === "test" || x.kind === "push"));
   const checks = steps.filter((x) => x.kind === "test");
@@ -182,8 +192,8 @@ function Screen({ session: s, bot, going, onChanged }: { session: SessionView; b
     <div className="space-y-5">
       <header className={`${sheet} flex flex-wrap items-center gap-x-5 gap-y-3 px-5 py-4`}>
         <BotAvatar owner={s.owner} handle={s.handle} avatar={bot?.avatar} size={40} state={s.display} />
-        {/* At least this wide before the numbers move to a row of their own, so the title reads. */}
-        <div className="min-w-0 flex-1 basis-[min(100%,24rem)]">
+        {/* At least this wide before the numbers move to a row of their own, so the title reads; on a phone, beside the avatar. */}
+        <div className="min-w-0 flex-1 basis-[min(calc(100%_-_3.75rem),24rem)]">
           <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[12.5px] text-muted">
             <Link href={botAppHref(s.owner, s.handle)} className="font-medium text-fg hover:underline">
               {bot?.display_name ?? `@${s.handle}`}
@@ -259,20 +269,22 @@ function Screen({ session: s, bot, going, onChanged }: { session: SessionView; b
         <div className="min-w-0 space-y-5">
           {plan.length > 0 && (
             <div className={`${sheet} px-4 py-3.5 lg:hidden`}>
-              <PlanList plan={plan} />
+              <PlanList plan={plan} moving={moving} />
             </div>
           )}
           <ol className="space-y-5">
-            {turns.map((t) => (
-              <TurnBlock key={t.id} turn={t} branch={s.branch} steps={t === last ? steps : []} latest={t === last} now={now} handle={s.handle} owner={s.owner} avatar={bot?.avatar} />
+            {turns.map((t, i) => (
+              <TurnBlock key={t.id} turn={t} prev={turns[i - 1]} carried={turns[i + 1]?.started_at != null} branch={s.branch} steps={t === last ? steps : []} latest={t === last} asked={t === last && !!asking} now={now} handle={s.handle} owner={s.owner} avatar={bot?.avatar} />
             ))}
           </ol>
+          {asking && <ThreadAsk question={asking} handle={s.handle} />}
           {s.requests
             .filter((r) => r.state === "open")
             .map((r) => {
               const item: InboxItem | null = bot ? { owner: s.owner, bot: asPublic(bot), request: r, subject: s.subject } : null;
               return item ? <InboxCard key={r.id} item={item} now={now} onAnswered={() => onChanged()} /> : null;
             })}
+          <div ref={end} aria-hidden />
           {writable && (
             <div className="pointer-events-none sticky bottom-0 z-10 -mb-6 bg-canvas pt-2 pb-4 before:absolute before:inset-x-0 before:-top-8 before:h-8 before:bg-linear-to-t before:from-canvas before:to-transparent md:pb-6">
               <div className="pointer-events-auto">
@@ -293,7 +305,7 @@ function Screen({ session: s, bot, going, onChanged }: { session: SessionView; b
           <div className="space-y-4 lg:sticky lg:top-4">
             {plan.length > 0 && (
               <div className={`${sheet} hidden px-4 py-3.5 lg:block`}>
-                <PlanList plan={plan} />
+                <PlanList plan={plan} moving={moving} />
                 {going && planProgress(plan).current !== null && <div aria-hidden className="mt-3 h-px overflow-hidden bg-line"><div className="h-full bg-accent/70 transition-[width] duration-500 ease-out" style={{ width: `${(planProgress(plan).done / Math.max(1, planProgress(plan).total)) * 100}%` }} /></div>}
               </div>
             )}
@@ -340,8 +352,11 @@ function Screen({ session: s, bot, going, onChanged }: { session: SessionView; b
 
 const active = (turns: Turn[]) => activeTurn(turns) ?? turns.at(-1) ?? null;
 
-function TurnBlock({ turn: t, branch, steps, latest, now, handle, owner, avatar }: { turn: Turn; branch: string | null; steps: LiveStep[]; latest: boolean; now: number; handle: string; owner: string; avatar?: BotRow["avatar"] }) {
+function TurnBlock({ turn: t, prev, carried, branch, steps, latest, asked, now, handle, owner, avatar }: { turn: Turn; prev?: Turn; carried: boolean; branch: string | null; steps: LiveStep[]; latest: boolean; asked: boolean; now: number; handle: string; owner: string; avatar?: BotRow["avatar"] }) {
   const going = GOING.has(t.state);
+  // A plan's limit isn't the bot failing: it carries on by itself after the reset, so it's said still, not in red.
+  const limited = t.state === "failed" && (t.reason === "plan_limit" || t.reason === "pool_limited");
+  const failed = t.state === "failed" && !limited;
   const entries = useMemo(() => foldSteps(steps), [steps]);
   const [open, setOpen] = useState(latest);
   const [all, setAll] = useState(false);
@@ -352,7 +367,7 @@ function TurnBlock({ turn: t, branch, steps, latest, now, handle, owner, avatar 
         <span className="mt-0.5 grid size-6 shrink-0 place-items-center rounded-full border border-line-2 font-mono text-[10.5px] text-subtle">{t.seq}</span>
         <div className="min-w-0 flex-1">
           <p className="text-[12px] text-subtle">
-            {originLine(t)} ·{" "}
+            {originLine(t, prev)} ·{" "}
             <time dateTime={new Date(t.created_at * 1000).toISOString()} title={formatDateTime(t.created_at)}>
               {ago(t.created_at, now)}
             </time>
@@ -360,12 +375,6 @@ function TurnBlock({ turn: t, branch, steps, latest, now, handle, owner, avatar 
           <div className="mt-1 rounded-xl border border-line bg-fg/[0.03] px-3.5 py-2.5 text-[13.5px] leading-relaxed">
             <Markdown source={t.message} />
           </div>
-          {t.steers.map((m, i) => (
-            <div key={i} className="mt-1.5 rounded-xl border border-line bg-fg/[0.03] px-3.5 py-2.5 text-[13.5px] leading-relaxed">
-              <p className="mb-0.5 text-[11.5px] text-subtle">{m.by ? `@${m.by}` : "Said"} while it worked</p>
-              <Markdown source={m.text} />
-            </div>
-          ))}
         </div>
       </div>
       <div className="flex gap-3">
@@ -374,13 +383,13 @@ function TurnBlock({ turn: t, branch, steps, latest, now, handle, owner, avatar 
         </span>
         <div className="min-w-0 flex-1 space-y-2">
           {entries.length > 0 && !latest && (
-            <button type="button" onClick={() => setOpen((o) => !o)} aria-expanded={open} className="inline-flex items-center gap-1 text-[12.5px] text-muted hover:text-fg">
+            <button type="button" onClick={() => setOpen((o) => !o)} aria-expanded={open} className="inline-flex items-center gap-1 text-[12.5px] text-muted hover:text-fg pointer-coarse:min-h-9">
               <ChevronRight className={`size-3.5 transition-transform duration-200 ${open ? "rotate-90" : ""}`} />
               {foldLine(t, steps.length)}
             </button>
           )}
           {latest && !going && entries.length > 0 && (
-            <button type="button" onClick={() => setOpen((o) => !o)} aria-expanded={open} className="inline-flex items-center gap-1 text-[12.5px] text-muted hover:text-fg">
+            <button type="button" onClick={() => setOpen((o) => !o)} aria-expanded={open} className="inline-flex items-center gap-1 text-[12.5px] text-muted hover:text-fg pointer-coarse:min-h-9">
               <ChevronRight className={`size-3.5 transition-transform duration-200 ${open ? "rotate-90" : ""}`} />
               {foldLine(t, steps.length)}
             </button>
@@ -390,43 +399,97 @@ function TurnBlock({ turn: t, branch, steps, latest, now, handle, owner, avatar 
               <ol aria-label="Work log" className="border-l border-line pl-3">
                 {hidden > 0 && (
                   <li>
-                    <button type="button" onClick={() => setAll(true)} className="py-1 text-[12.5px] text-muted hover:text-fg">
+                    <button type="button" onClick={() => setAll(true)} className="py-1 text-[12.5px] text-muted hover:text-fg pointer-coarse:min-h-9">
                       Show {hidden} earlier {hidden === 1 ? "step" : "steps"}
                     </button>
                   </li>
                 )}
-                {entries.slice(hidden).map((e) => (
-                  <Entry key={e.kind === "group" ? `g${e.id}` : e.step.id} entry={e} />
-                ))}
+                {/* One flat list, so a message moving from "on its way" to where it was read keeps its row. */}
+                {withSteers(entries, hidden, t.steers).map((x) =>
+                  x.kind === "steer" ? <Steer key={`s${x.steer.at}:${x.steer.text}`} steer={x.steer} read={x.read || !going} /> : <Entry key={x.kind === "group" ? `g${x.id}` : x.step.id} entry={x} />,
+                )}
               </ol>
             )}
           </Collapse>
-          {going && !t.reply && (
-            <p className="text-[13px]">
-              {/* Waiting on someone isn't work: it says so, still, and the question is below. */}
-              {t.state === "waiting" ? <span className="text-muted">Waiting for an answer</span> : <Busy on>{t.state === "queued" ? "Queued…" : t.state === "stopping" ? "Stopping…" : steps.length ? "Working…" : "Thinking…"}</Busy>}
-            </p>
-          )}
-          {t.reply && (
-            <div className="text-[13.5px] leading-relaxed">
-              <Markdown source={t.reply} />
-              {going && <span aria-hidden className="caret" />}
-            </div>
+          {entries.length === 0 && t.steers.map((m) => <Steer key={`s${m.at}:${m.text}`} steer={m} read={!going} />)}
+          {t.reply &&
+            // A stop's report is the line below; it isn't said twice.
+            !(t.state === "stopped" && t.reply.trim() === t.reason_text?.trim()) &&
+            (t.state === "running" ? (
+              <p className="caret text-[13.5px] leading-relaxed whitespace-pre-wrap text-fg/90">{t.reply}</p>
+            ) : (
+              <div className="text-[13.5px] leading-relaxed">
+                <Markdown source={t.reply} />
+              </div>
+            ))}
+          {/* Waiting on someone isn't work: it says so, still (the question's card below says it when it's there). */}
+          {t.state === "waiting" ? (
+            !asked && <p className="text-[13px] text-muted">Waiting for an answer</p>
+          ) : (
+            going &&
+            !t.reply && (
+              <p className="text-[13px]">
+                <Busy on>{t.state === "queued" ? "Queued…" : t.state === "stopping" ? "Stopping…" : steps.length ? "Working…" : "Thinking…"}</Busy>
+              </p>
+            )
           )}
           {(t.state === "held" || t.state === "refused" || t.state === "failed") && (
-            <p role="status" className={`text-[12.5px] leading-relaxed ${t.state === "failed" ? "text-danger" : "text-muted"}`}>
-              <span className={`font-medium ${t.state === "failed" ? "" : "text-fg/85"}`}>{t.state === "held" ? "On hold." : t.state === "refused" ? "Didn't run." : "Failed."}</span>{" "}
-              <TurnWhy turn={t} owner={owner} handle={handle} />
+            <p role="status" className={`text-[12.5px] leading-relaxed ${failed ? "text-danger" : "text-muted"}`}>
+              <span className={`font-medium ${failed ? "" : "text-fg/85"}`}>{t.state === "held" ? "On hold." : t.state === "refused" ? "Didn't run." : limited ? "Paused at the limit." : "Failed."}</span>{" "}
+              <TurnWhy turn={t} owner={owner} handle={handle} carried={carried} />
             </p>
           )}
-          {!going && t.state === "done" && t.reason_text && <Markdown source={t.reason_text} className="!text-[12.5px] !text-muted" />}
+          {!going && t.state === "done" && t.reason && t.reason_text && <Markdown source={t.reason_text} className="!text-[12.5px] !text-muted" />}
           {!going && t.state === "stopped" && (
             <p role="status" className="text-[12.5px] leading-relaxed text-muted">
-              {t.reason_text ? <TurnWhy turn={t} owner={owner} handle={handle} /> : <span className="font-medium text-fg/85">Stopped.</span>} {latest ? keptLine(steps, branch) : null}
+              {t.reason_text ? <TurnWhy turn={t} owner={owner} handle={handle} /> : <span className="font-medium text-fg/85">Stopped.</span>} {latest ? keptAfter(keptLine(steps, branch), t.reason_text) : null}
             </p>
           )}
         </div>
       </div>
+    </li>
+  );
+}
+
+/** What it kept, without what the stop's own words already said ("Nothing was pushed."). */
+function keptAfter(kept: string, said: string | null): string {
+  if (!said || !/pushed/i.test(said)) return kept;
+  return kept.replace(/^It hadn't pushed: t/, "T").replace(/^It hadn't changed anything\.$/, "");
+}
+
+const startOf = (e: LogEntry) => (e.kind === "group" ? e.steps[0].started_at : e.step.started_at);
+
+type Steered = { kind: "steer"; steer: Turn["steers"][number]; read: boolean };
+
+/**
+ * The log's shown entries with what was said while it worked, each where it was said: before the
+ * first entry that began after it (read there), or at the end while it waits for the next step.
+ */
+function withSteers(entries: LogEntry[], hidden: number, steers: Turn["steers"]): (LogEntry | Steered)[] {
+  const out: (LogEntry | Steered)[] = [];
+  const left = [...steers].sort((a, b) => a.at - b.at);
+  entries.forEach((e, i) => {
+    while (left.length && left[0].at < startOf(e)) {
+      const m = left.shift()!;
+      if (i >= hidden) out.push({ kind: "steer", steer: m, read: true });
+    }
+    if (i >= hidden) out.push(e);
+  });
+  for (const m of left) out.push({ kind: "steer", steer: m, read: false });
+  return out;
+}
+
+/**
+ * A message said while it worked, where it was said in the work log: until its next step it's on
+ * its way ("reads it at its next step"); after, it's what steered the steps below it.
+ */
+function Steer({ steer: m, read }: { steer: Turn["steers"][number]; read: boolean }) {
+  return (
+    <li className="bot-arrive my-1.5 -ml-3 border-l border-accent/60 py-0.5 pl-3">
+      <p className="text-[11.5px] text-subtle">
+        {m.by ? `@${m.by}` : "A message"} · {read ? "steered it here" : <Busy on>it reads this at its next step</Busy>}
+      </p>
+      <p className="mt-0.5 text-[13px] leading-relaxed whitespace-pre-wrap text-fg/90">{m.text}</p>
     </li>
   );
 }

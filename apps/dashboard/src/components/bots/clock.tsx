@@ -103,3 +103,19 @@ export function RollingNumber({ value, className = "" }: { value: number; classN
     </span>
   );
 }
+
+/**
+ * How long until `at` (Unix seconds), counting down once a second in Geist Mono: "0:32". At zero
+ * it says "now" (what's waiting goes on as soon as the server sees the time has come).
+ */
+export function Countdown({ at, className = "" }: { at: number; className?: string }) {
+  const t = useNow(true, Math.floor(Date.now() / 1000));
+  const left = at - t;
+  if (left <= 0) return <span className={className}>now</span>;
+  const text = clock(left);
+  return (
+    <span className={`font-mono text-[0.95em] tabular-nums ${className}`} aria-label={`in ${text}`}>
+      in <RollingText text={text} />
+    </span>
+  );
+}

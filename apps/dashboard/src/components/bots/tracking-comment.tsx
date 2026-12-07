@@ -10,7 +10,8 @@ import { BotAvatar } from "./bot-avatar";
 import { BotChip } from "./bot-chip";
 import { Clock, useNow } from "./clock";
 import { RunsOn } from "./runs-on";
-import { Busy, PlanList, StepRow, TurnWhy } from "./session-parts";
+import { Busy, PlanList, StepRow, ThreadAsk, TurnWhy } from "./session-parts";
+import { useThreadQuestion, type ThreadQuestion } from "@/lib/bots-live";
 import { StateGlyph } from "./state-glyph";
 
 export interface ViewerSeat {
@@ -29,6 +30,9 @@ function whyLine(turn: Turn | null, handle: string): string | null {
   const again = againLine(why, now);
   return (why.text + again).replace(/`([^`]*)`/g, "$1");
 }
+
+/** A thread's question as one line: its first question's words. */
+const questionText = (q: ThreadQuestion) => (q.request.body.type === "questions" ? (q.request.body.questions[0]?.question ?? "It asks a question") : q.request.body.title);
 
 /** What the collapsed line says the bot is doing now. */
 
@@ -93,6 +97,8 @@ export function TrackingComment({
   // Open while it works for the person who asked; one click away for everyone else.
   const [open, setOpen] = useState(going && mine);
   const t = useNow(going, now);
+  // The thread's own question (the daemon's mirror), for a writer who can open the owner's agents.
+  const asking = useThreadQuestion(owner, s?.thread_id ?? null, viewer.writer && turn?.state === "waiting" && !s?.requests.some((r) => r.state === "open"));
 
   if (!s || s.turns.length === 0) {
     return (
@@ -103,7 +109,7 @@ export function TrackingComment({
     );
   }
 
-  const line = nowLine(s, turn);
+  const line = asking ? { text: questionText(asking), busy: false } : nowLine(s, turn);
   const plan = planOf(s);
   const progress = plan.length ? planProgress(plan) : null;
   const request = s.requests.find((r) => r.state === "open") ?? null;
@@ -148,6 +154,11 @@ export function TrackingComment({
       </div>
 
       {request && <RequestCard request={request} owner={owner} handle={handle} viewer={viewer} now={t} onChanged={onChanged} />}
+      {!request && asking && (
+        <div className="border-t border-line px-4 py-3.5">
+          <ThreadAsk question={asking} handle={handle} bare />
+        </div>
+      )}
 
       <Collapse open={open}>
         <div className="space-y-4 border-t border-line px-4 pt-3.5 pb-4">
@@ -165,7 +176,7 @@ export function TrackingComment({
               </Link>
             </span>
           </div>
-          {going && plan.length > 0 && <PlanList plan={plan} />}
+          {going && plan.length > 0 && <PlanList plan={plan} moving={turn?.state === "running" || turn?.state === "dispatching"} />}
           <Turns session={s} going={going} />
           {viewer.writer && s.open && <SmallComposer session={s} going={going} onChanged={onChanged} />}
         </div>
@@ -258,7 +269,8 @@ function Turns({ session: s, going }: { session: SessionView; going: boolean }) 
         )}
       </Collapse>
       {last.state === "failed" || last.state === "refused" || last.state === "held" || (last.state === "stopped" && last.reason_text) ? (
-        <p className={`mt-2 text-[12.5px] leading-relaxed ${last.state === "failed" ? "text-danger" : "text-muted"}`}>
+        // A plan's limit carries on by itself: said still, not in red.
+        <p className={`mt-2 text-[12.5px] leading-relaxed ${last.state === "failed" && last.reason !== "plan_limit" && last.reason !== "pool_limited" ? "text-danger" : "text-muted"}`}>
           {last.state === "held" && <span className="text-fg/80">On hold. </span>}
           {turnWhy(last, s.handle) ? <TurnWhy turn={last} owner={s.owner} handle={s.handle} /> : "It didn't finish."}
         </p>

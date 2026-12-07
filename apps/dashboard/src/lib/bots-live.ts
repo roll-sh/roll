@@ -10,6 +10,7 @@
  */
 
 import { useEffect, useRef, useState } from "react";
+import type { Request, RequestResponse } from "./agents-api";
 import type { AgentsClient } from "./agents-client";
 import { setInboxLive, type BotLiveEvent } from "./bots-events";
 
@@ -92,4 +93,53 @@ export function newer<T extends { updated_at: number }>(shown: T | null | undefi
   if (!shown) return true;
   if (next.updated_at !== shown.updated_at) return next.updated_at > shown.updated_at;
   return JSON.stringify(next) !== JSON.stringify(shown);
+}
+
+/** A question the bot's own thread asks mid-turn (`roll:ask`, a provider's question), answerable in place. */
+export interface ThreadQuestion {
+  request: Request;
+  respond: (response: RequestResponse) => Promise<unknown>;
+}
+
+/**
+ * The pending request of a bot session's thread, from the daemon's mirror (§2.3: "the mirror's
+ * thread has an open request"), on the owner's agents connection the page already holds. It isn't a
+ * `bot_requests` row, so the bots API doesn't carry it; the agents snapshot does. `null` when the
+ * thread asks nothing, or this viewer can't open the owner's agents.
+ */
+export function useThreadQuestion(owner: string, thread: string | null, waiting: boolean): ThreadQuestion | null {
+  const [found, setFound] = useState<ThreadQuestion | null>(null);
+  useEffect(() => {
+    if (!thread || !waiting) return setFound(null);
+    let gone = false;
+    let undo: (() => void)[] = [];
+    void import("./agents-client").then(({ clientFor }) => {
+      if (gone) return;
+      const c = clientFor(owner);
+      let release: (() => void) | null = c.hold();
+      const look = () => {
+        // A viewer who can't open the owner's agents: let go (no question to show them here).
+        if (release && refused(c)) {
+          release();
+          release = null;
+        }
+        let rec: { machine: string; value: Request } | null = null;
+        for (const r of c.getSnapshot().data.requests.values()) if (r.value.thread === thread && r.value.status === "pending" && (!rec || r.value.created_at > rec.value.created_at)) rec = r;
+        setFound((was) => {
+          if (!rec) return null;
+          if (was?.request === rec.value) return was;
+          const machine = rec.machine;
+          const id = rec.value.id;
+          return { request: rec.value, respond: (response) => c.run(machine, { type: "request.respond", request: id, response }) };
+        });
+      };
+      undo = [() => release?.(), c.subscribe(look)];
+      look();
+    });
+    return () => {
+      gone = true;
+      undo.forEach((f) => f());
+    };
+  }, [owner, thread, waiting]);
+  return found;
 }

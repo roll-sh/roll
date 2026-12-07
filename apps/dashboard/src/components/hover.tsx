@@ -146,10 +146,24 @@ export function HoverCard({
     };
   }, [open]);
 
+  // Only a pointer that moved onto it opens it: one standing still while the page shifts under it
+  // (a button beside it leaving) gets the browser's synthetic events, which have no movement.
+  const wants = useRef(false);
+  const moved = (e: PointerEvent) => !(e.movementX === 0 && e.movementY === 0);
+  const want = (e: PointerEvent) => {
+    if (e.pointerType === "touch" || wants.current || !moved(e)) return;
+    wants.current = true;
+    later(true, OPEN_AFTER);
+  };
   const hover = {
     className,
-    onPointerEnter: (e: PointerEvent) => e.pointerType !== "touch" && later(true, OPEN_AFTER),
-    onPointerLeave: (e: PointerEvent) => e.pointerType !== "touch" && later(false, CLOSE_AFTER),
+    onPointerEnter: want,
+    onPointerMove: want,
+    onPointerLeave: (e: PointerEvent) => {
+      if (e.pointerType === "touch") return;
+      wants.current = false;
+      later(false, CLOSE_AFTER);
+    },
     onBlur: (e: FocusEvent) => !box.current?.contains(e.relatedTarget as Node | null) && later(false, CLOSE_AFTER),
   };
   return (
