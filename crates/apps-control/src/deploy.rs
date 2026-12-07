@@ -1647,6 +1647,11 @@ impl Apps {
             self.intercept_stale.lock().remove(&crate::env_key(&svc.id, &env.name));
             self.apply_intercept_pending(&network);
         }
+        // A MongoDB template's app user, as its variables say (`template_rotate.rs`).
+        if svc.template.as_deref() == Some("mongodb") {
+            let (this, sid, e) = (self.clone(), svc.id.clone(), env.name.clone());
+            tokio::spawn(async move { this.mongodb_app_user(&sid, &e).await });
+        }
         Ok(())
     }
 

@@ -1570,8 +1570,41 @@ impl Runtime for Docker {
     }
 
     async fn exec_output(&self, name: &str, command: &str, timeout: Duration, max: usize) -> anyhow::Result<super::ExecOutput> {
+        self.exec_output_env(name, command, &[], timeout, max).await
+    }
+
+    async fn exec_output_env(&self, name: &str, command: &str, env: &[(&str, &str)], timeout: Duration, max: usize) -> anyhow::Result<super::ExecOutput> {
         use tokio::io::AsyncReadExt;
         anyhow::ensure!(name.starts_with(super::PREFIX), "{name} isn't a roll apps instance");
+        // Values through an env file (0600, removed once it ran), as a container's are: never in
+        // the docker CLI's arguments, and Docker's exec record keeps no environment.
+        let env_file = match env.is_empty() {
+            true => None,
+            false => {
+                let mut lines = String::new();
+                for (k, v) in env {
+                    anyhow::ensure!(!v.contains('\n'), "{k} has a line break, which an env file can't take");
+                    lines.push_str(&format!("{k}={v}\n"));
+                }
+                tokio::fs::create_dir_all(&self.scratch).await?;
+                let path = self.scratch.join(format!("exec-{}.env", crate::model::random(16)));
+                write_private(&path, lines.as_bytes()).await?;
+                Some(path)
+            }
+        };
+        struct Gone(Option<std::path::PathBuf>);
+        impl Drop for Gone {
+            fn drop(&mut self) {
+                if let Some(p) = self.0.take() {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
+        let _gone = Gone(env_file.clone());
+        let mut args: Vec<String> = vec!["exec".into(), "-i".into()];
+        if let Some(p) = &env_file {
+            args.extend(["--env-file".into(), p.display().to_string()]);
+        }
         // Killed in the container at its timeout, with everything it started: ending `docker exec`
         // here leaves the command running, and `timeout` kills only its own child. It runs in a
         // process group of its own (`setsid`, busybox's and util-linux's) that a watcher kills
@@ -1581,8 +1614,9 @@ impl Runtime for Docker {
         // of its own.
         let secs = timeout.as_secs().max(1).to_string();
         let wrap = r#"c=$(cat); if command -v setsid >/dev/null 2>&1; then setsid sh -c "$c" </dev/null & p=$!; setsid sh -c 'sleep "$0"; kill -9 -"$1"' "$0" "$p" >/dev/null 2>&1 & w=$!; else sh -c "$c" </dev/null & p=$!; (sleep "$0"; kill -9 "$p") >/dev/null 2>&1 & w=$!; fi; wait "$p"; r=$?; kill -9 -"$w" 2>/dev/null || kill -9 "$w" 2>/dev/null; exit "$r""#;
+        args.extend([name.to_string(), "sh".into(), "-c".into(), wrap.into(), secs]);
         let mut child = Command::new("docker")
-            .args(["exec", "-i", name, "sh", "-c", wrap, &secs])
+            .args(&args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

@@ -109,6 +109,9 @@ pub struct Fake {
     pub commands_made: Mutex<Vec<(String, f64, u32)>>,
     /// Each command run in a container without a terminal (`exec_output`): the container, the command.
     pub commands_run: Mutex<Vec<(String, String)>>,
+    /// Each command run with values in its environment (`exec_output_env`): the container, the
+    /// command, its environment. It answers as `exec_output` does.
+    pub commands_env: Mutex<Vec<(String, String, Vec<(String, String)>)>>,
     /// Streamed commands' exit codes ([`Runtime::exec`]), by exec id, once they've exited.
     exits: Arc<Mutex<HashMap<String, i32>>>,
     /// Signals sent to shells and streamed commands ([`Runtime::exec_signal`]), by exec id.
@@ -866,6 +869,12 @@ impl Runtime for Fake {
         let truncated = stdout.len() > max;
         stdout.truncate(max);
         Ok(super::ExecOutput { code: Some(code), stdout, stderr: Vec::new(), truncated })
+    }
+
+    async fn exec_output_env(&self, name: &str, command: &str, env: &[(&str, &str)], timeout: std::time::Duration, max: usize) -> anyhow::Result<super::ExecOutput> {
+        let out = self.exec_output(name, command, timeout, max).await?;
+        self.commands_env.lock().push((name.to_string(), command.to_string(), env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()));
+        Ok(out)
     }
 
     async fn udp_address(&self, name: &str, _port: u16) -> Option<SocketAddr> {
