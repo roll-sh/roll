@@ -83,9 +83,10 @@ export function useRowWindow(total: number, reset: string, upTo = 0) {
   useEffect(() => {
     const el = sentinel.current;
     if (!el || limit >= total) return;
-    // The nearest scroller is the root: a margin on the viewport alone stops at its clip.
+    // The nearest vertical scroller is the root: a margin on the viewport alone stops at its clip.
+    // Not one that only scrolls sideways (the grid's), whose `overflow-y` computes to `auto` too.
     let root: HTMLElement | null = el.parentElement;
-    while (root && !/(auto|scroll)/.test(getComputedStyle(root).overflowY)) root = root.parentElement;
+    while (root && !(/(auto|scroll)/.test(getComputedStyle(root).overflowY) && root.scrollHeight > root.clientHeight)) root = root.parentElement;
     const io = new IntersectionObserver((es) => es.some((e) => e.isIntersecting) && setState({ reset, limit: limit + ROW_PAGE }), { root, rootMargin: "1000px 0px" });
     io.observe(el);
     return () => io.disconnect();
