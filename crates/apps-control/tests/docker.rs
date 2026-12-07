@@ -230,7 +230,7 @@ fn drop_build_relay(scratch: &std::path::Path) {
     let ours = apps_control::runtime::docker::open_build_relay_prefix(scratch);
     let net = format!("network={}", apps_control::runtime::docker::OPEN_BUILD_NETWORK);
     for relay in docker(&["ps", "-a", "--filter", &net, "--format", "{{.Names}}"]).lines().map(str::trim).filter(|n| n.starts_with(&ours)) {
-        docker(&["rm", "-f", relay]);
+        docker(&["rm", "-fv", relay]);
     }
 }
 
@@ -1272,7 +1272,7 @@ async fn private_network_on_docker(closed: bool) {
     let shut = !closed || fetch("http://1.1.1.1/") != "private-hello" && !fetch("http://1.1.1.1/").contains("<html");
     assert_eq!(call(&w.api, "DELETE", &url, None, "application/json", None).await.0, StatusCode::NO_CONTENT);
     let gone = !docker(&["inspect", &peer]).0 && !docker(&["inspect", &format!("{peer}-8080")]).0;
-    let _ = docker(&["rm", "-f", &format!("{srv}-web"), &srv]);
+    let _ = docker(&["rm", "-fv", &format!("{srv}-web"), &srv]);
     delete_for_good(&w.api, &id).await;
     if closed {
         let _ = docker(&["network", "rm", &net]);
@@ -1342,7 +1342,7 @@ async fn a_tailscale_private_network_reaches_a_host_on_the_tailnet() {
     let (cust, web) = (format!("{hs}-cust"), format!("{hs}-web"));
     let cleanup = || {
         for n in [&web, &cust, &hs] {
-            let _ = std::process::Command::new("docker").args(["rm", "-f", n]).output();
+            let _ = std::process::Command::new("docker").args(["rm", "-fv", n]).output();
         }
     };
     // Headscale: a DERP map it requires (its own relay; the nodes reach each other directly).
@@ -1811,7 +1811,7 @@ async fn a_private_caller_wakes_a_sleeping_service() {
         for x in l.as_array().into_iter().flatten() {
             eprintln!("LOG {} {}", x["stream"], x["text"]);
         }
-        let _ = docker(&["rm", "-f", &caller]).await;
+        let _ = docker(&["rm", "-fv", &caller]).await;
     }
     assert_eq!(st, StatusCode::OK);
     eprintln!(
@@ -1821,7 +1821,7 @@ async fn a_private_caller_wakes_a_sleeping_service() {
         frozen.as_millis(),
         public.as_millis()
     );
-    let _ = docker(&["rm", "-f", &caller]).await;
+    let _ = docker(&["rm", "-fv", &caller]).await;
     // From inside its network, as roll previews' screenshots reach it: asleep, woken, held.
     live.sleep().await;
     let r = w.apps.reachable(&id, "production").await.unwrap().expect("a container to join");
@@ -1858,7 +1858,7 @@ async fn a_private_caller_wakes_a_sleeping_service() {
         let caller = format!("roll-apps-test-caller-{}", &id[4..]);
         docker(&["run", "-d", "--name", &caller, "--network", &net, "busybox:1.37", "sleep", "600"]).await.unwrap();
         let body = docker(&["exec", &caller, "wget", "-q", "-O-", "-T", "30", &format!("http://shut:{port}/")]).await;
-        let _ = docker(&["rm", "-f", &caller]).await;
+        let _ = docker(&["rm", "-fv", &caller]).await;
         assert!(body.as_deref().is_ok_and(|b| b.contains("<h1>cold</h1>")), "the waker took the call: {body:?}");
         live.sleep().await;
         assert_eq!(get(&w.public, &host).await.0, StatusCode::OK, "a public request wakes it too");
@@ -2572,7 +2572,7 @@ async fn a_build_reaches_public_hosts_and_nothing_of_the_hosts_or_a_private_netw
     impl Drop for Gone {
         fn drop(&mut self) {
             let docker = |args: &[&str]| drop(std::process::Command::new("docker").args(args).output());
-            docker(&["rm", "-f", &self.0]);
+            docker(&["rm", "-fv", &self.0]);
             docker(&["image", "rm", &self.1]);
             docker(&["buildx", "rm", "-f", &apps_control::runtime::docker::open_builder_name(&self.2)]);
             drop_build_relay(&self.3);

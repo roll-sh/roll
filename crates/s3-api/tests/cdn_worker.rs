@@ -65,7 +65,7 @@ struct Worker {
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        let _ = Command::new("docker").args(["rm", "-f", &self.name]).output();
+        let _ = Command::new("docker").args(["rm", "-fv", &self.name]).output();
         let _ = self.child.kill();
     }
 }

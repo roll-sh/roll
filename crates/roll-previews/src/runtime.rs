@@ -2513,7 +2513,7 @@ fn browser_story_shots(out: &str, ids: &[&String], browsers: &[&String]) -> Vec<
     shots
 }
 
-const SHOT_OUTPUT_MAX: usize = BODIES_LINE_MAX + (crate::settings::MAX_PAGES + 2) * SCREENSHOT_MAX * 4 / 3 + 3 * SHOT_REPORT_MAX + crate::store::CROPS_PER_RUN * crate::store::CROP_MAX * 4 / 3 + (64 << 10);
+const SHOT_OUTPUT_MAX: usize = BODIES_LINE_MAX + (crate::flows::MAX_FLOW_PAGES + 2) * SCREENSHOT_MAX * 4 / 3 + 3 * SHOT_REPORT_MAX + crate::store::CROPS_PER_RUN * crate::store::CROP_MAX * 4 / 3 + (64 << 10);
 
 /// The header automation sends a project's bypass secret in (docs/previews.md, "Safety").
 pub const BYPASS_HEADER: &str = "x-roll-preview-bypass";
@@ -3216,14 +3216,7 @@ impl Runtime {
         let shot = format!("roll-previews-shot-{}", name.trim_start_matches("roll-previews-"));
         let mut args = shot_args(&shot, name, port);
         args.extend(["--env".into(), "AXE=/tmp/axe.js".into()]);
-        let wanted: Vec<&String> = opts
-            .pages
-            .iter()
-            .filter(|p| crate::settings::page_path_ok(p) || crate::settings::width_entry(p).is_some() || crate::settings::state_entry(p).is_some() || crate::flows::flow_entry(p).is_some() || crate::settings::mode_entry(p).is_some())
-            .collect();
-        // A run takes ten; the rest are said, never dropped quietly.
-        let cut: Vec<String> = wanted.iter().skip(crate::settings::MAX_PAGES).map(|p| p.to_string()).collect();
-        let pages: Vec<&String> = wanted.into_iter().take(crate::settings::MAX_PAGES).collect();
+        let (pages, cut) = shot_pages(opts);
         args.extend(["--env".into(), format!("PAGES={}", serde_json::to_string(&pages)?)]);
         let hide: Vec<&String> = opts.hide.iter().filter(|s| crate::settings::selector_ok(s)).take(crate::settings::MAX_HIDE).collect();
         args.extend(["--env".into(), format!("HIDE={}", serde_json::to_string(&hide)?)]);
@@ -3279,10 +3272,11 @@ impl Runtime {
             "-c".into(),
             format!(
                 "IFS= read -r L; printf '%s' \"$L\" > /tmp/login.json; L=; cat > /tmp/axe.js; {} >/dev/null 2>&1 && base64 -w0 /tmp/s.png && echo && (cat /tmp/s.png.json 2>/dev/null || true) && echo && (base64 -w0 /tmp/s.png.phone.png 2>/dev/null || true) \
-                 && echo && (cat /tmp/s.png.pages.json 2>/dev/null || true) && for n in 0 1 2 3 4 5 6 7 8 9; do echo; base64 -w0 /tmp/s.png.$n.png 2>/dev/null || true; done \
+                 && echo && (cat /tmp/s.png.pages.json 2>/dev/null || true) && for n in {}; do echo; base64 -w0 /tmp/s.png.$n.png 2>/dev/null || true; done \
                  && echo && (cat /tmp/s.png.crops.json 2>/dev/null || true) && for n in 0 1 2 3 4 5 6 7 8 9; do echo; base64 -w0 /tmp/s.png.crop.$n.png 2>/dev/null || true; done \
                  && echo && (cat /tmp/s.png.bodies.json 2>/dev/null || true)",
-                self.cfg.screenshot_command
+                self.cfg.screenshot_command,
+                (0..pages_budget(opts)).map(|n| n.to_string()).collect::<Vec<_>>().join(" ")
             ),
         ]);
         let argv: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -3360,8 +3354,8 @@ impl Runtime {
         let png = b64e.decode(b64.trim()).map_err(|e| anyhow::anyhow!("the screenshot isn't a PNG: {e}"))?;
         anyhow::ensure!(png.starts_with(b"\x89PNG") && png.len() <= SCREENSHOT_MAX, "the screenshot isn't a PNG of at most {SCREENSHOT_MAX} bytes");
         let phone = b64e.decode(phone.trim()).ok().filter(|p| p.starts_with(b"\x89PNG") && p.len() <= SCREENSHOT_MAX);
-        // Ten page lines, then what the crops said and their PNGs.
-        let page_lines: Vec<&str> = lines.by_ref().take(10).collect();
+        // A line for each page it may take, then what the crops said and their PNGs.
+        let page_lines: Vec<&str> = lines.by_ref().take(pages_budget(opts)).collect();
         let crops_said = report(lines.next());
         let crop_lines: Vec<&str> = lines.by_ref().take(10).collect();
         let bodies = served_bodies(lines.next());
@@ -3906,6 +3900,25 @@ async fn preview_network(preview: &str, pool: roll_net::subnets::Pool) -> anyhow
 
 /// The other pages a screenshot run took: what it said about each (`[{path, errors}]`, in order)
 /// and their PNGs, one line each. Only paths that were asked for, each once.
+/// How many pages a screenshot run takes: 10 (`settings::MAX_PAGES`), or a flows' run's every
+/// checkpoint (`flows::MAX_FLOW_PAGES`: a project's flows at their limits, none ever cut).
+/// `shot.js` takes the same.
+pub fn pages_budget(opts: &crate::ports::ShotOptions) -> usize {
+    if opts.pages_only { crate::flows::MAX_FLOW_PAGES } else { crate::settings::MAX_PAGES }
+}
+
+/// The pages a screenshot run takes of those `opts` asks for (the ones roll checks), and those
+/// past its [`pages_budget`]: said (`skipped`), never dropped quietly.
+pub fn shot_pages(opts: &crate::ports::ShotOptions) -> (Vec<&String>, Vec<String>) {
+    let wanted: Vec<&String> = opts
+        .pages
+        .iter()
+        .filter(|p| crate::settings::page_path_ok(p) || crate::settings::width_entry(p).is_some() || crate::settings::state_entry(p).is_some() || crate::flows::flow_entry(p).is_some() || crate::settings::mode_entry(p).is_some())
+        .collect();
+    let cut = wanted.iter().skip(pages_budget(opts)).map(|p| p.to_string()).collect();
+    (wanted.into_iter().take(pages_budget(opts)).collect(), cut)
+}
+
 fn page_shots<'a>(asked: &[&String], said: &str, pngs: impl Iterator<Item = &'a str>) -> Vec<crate::ports::PageShot> {
     use base64::Engine as _;
     #[derive(serde::Deserialize)]

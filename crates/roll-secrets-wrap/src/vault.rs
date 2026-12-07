@@ -313,7 +313,7 @@ mod tests {
         let v1 = bao.wrap(&target, key, crate::DEPLOYMENT_KEY).await.unwrap();
         assert!(v1.starts_with(&format!("{target}#vault:v1:")) && !v1.contains(key), "{v1}");
         let chosen = crate::Chosen::from_env(|k| (k == "ROLL_SECRET_KEY_VAULT_TRANSIT").then(|| v1.clone())).unwrap().unwrap();
-        assert_eq!(chosen.unwrap(&bao).await.unwrap().0.as_str(), key);
+        assert_eq!(chosen.keys(Some(&bao)).await.unwrap().current(), key);
         let e = bao.unwrap(&v1, Context(&[("roll", "apps")])).await.unwrap_err();
         assert!(e.starts_with("Vault couldn't unwrap the deployment key: 400 ") && e.contains("message authentication failed"), "{e}");
 
@@ -343,7 +343,7 @@ mod tests {
         let setting = vault.wrap(&target, key, crate::DEPLOYMENT_KEY).await.unwrap();
         assert!(setting.starts_with(&format!("{target}#vault:v1:")) && !setting.contains(key), "{setting}");
         let chosen = crate::Chosen::from_env(|k| (k == "ROLL_SECRET_KEY_VAULT_TRANSIT").then(|| setting.clone())).unwrap().unwrap();
-        assert_eq!(chosen.unwrap(&vault).await.unwrap().0.as_str(), key);
+        assert_eq!(chosen.keys(Some(&vault)).await.unwrap().current(), key);
         assert_eq!(*seen.lock().unwrap(), ["login approle", "encrypt deployment", "login approle", "decrypt deployment"]);
 
         // The context binds, through associated_data, and on a server that ignores it too.

@@ -1,0 +1,10 @@
+[package]
+name = "roll-keyring"
+description = "The deployment key every product seals with: the current key, and the previous and next ones that only open (no I/O)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+zeroize.workspace = true
