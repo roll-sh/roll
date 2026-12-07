@@ -171,7 +171,7 @@ fn read_handed_over(fd: &str) -> anyhow::Result<Option<Saved>> {
 
 async fn login(api: &str, json_out: bool, name: Option<String>) -> anyhow::Result<()> {
     let api = api.trim_end_matches('/').to_string();
-    let http = reqwest::Client::new();
+    let http = crate::http().build().expect("an HTTP client");
     let name = name.unwrap_or_else(hostname);
     // The dashboard shows hostname and OS before anyone approves ("Approve ada-mbp (macOS)?").
     let about = json!({ "name": name, "hostname": hostname(), "os": std::env::consts::OS });
@@ -214,7 +214,7 @@ async fn login_with_token(api: &str, json_out: bool, token: &str) -> anyhow::Res
     if !token.starts_with("rlm_") {
         bail!("that isn't a machine token (they start with rlm_): make one under Add machine in the dashboard");
     }
-    let res = reqwest::Client::new()
+    let res = crate::http().build().expect("an HTTP client")
         .get(format!("{api}/v1/code/agents/connect"))
         .bearer_auth(token)
         .send()
@@ -360,7 +360,7 @@ async fn status(json_out: bool) -> anyhow::Result<()> {
 
 async fn logout(json_out: bool) -> anyhow::Result<()> {
     let saved = load()?;
-    let res = reqwest::Client::new()
+    let res = crate::http().build().expect("an HTTP client")
         .delete(format!("{}/v1/code/agents/connect", saved.api))
         .bearer_auth(&saved.token)
         .send()

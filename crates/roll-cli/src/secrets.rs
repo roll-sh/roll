@@ -129,7 +129,7 @@ impl At {
     /// What the repo suggests and why it isn't used, when it would have been: on stderr.
     pub fn hint(&self) {
         let Some(r) = self.repo.as_ref().filter(|r| r.wanted || (!r.found.ignored.is_empty() && r.found.table.is_empty())) else { return };
-        let file = r.found.file.display();
+        let file = r.found.shown();
         for why in &r.found.ignored {
             eprintln!("roll: {file} [secrets]: {why}; ignored");
         }
@@ -2528,6 +2528,10 @@ pub struct Run {
     pub watch: bool,
     #[arg(long, default_value_t = 5, requires = "watch")]
     pub interval: u64,
+    /// With --watch: leave dynamic credentials' leases to end with their TTL. By default a restart
+    /// revokes the ones it replaced, and the end of the command revokes the last ones.
+    #[arg(long, requires = "watch")]
+    pub keep_leases: bool,
     /// Mask values in both of the command's streams, wherever they go (also `ROLL_MASK=1`, for a
     /// pod, a unit or Jenkins, whose step log is a file). By default: stderr when it isn't a
     /// terminal, and stdout only in CI and never into a file, since stdout is often data
@@ -3667,6 +3671,7 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                 req = req.roll_auth(k);
             }
             let res = req.send().await?;
+            crate::refuse_redirect(&c.api.base, &res)?;
             let status = res.status();
             let text = zeroize::Zeroizing::new(res.text().await?);
             if !status.is_success() {
@@ -5966,7 +5971,7 @@ async fn import_from(from: &str, source: &str) -> anyhow::Result<serde_json::Map
     let env = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
     let need = |k: &str| env(k).with_context(|| format!("set {k}"));
     // No redirects: a token never follows one to another host.
-    let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(30)).redirect(reqwest::redirect::Policy::none()).build()?;
+    let http = crate::http().timeout(std::time::Duration::from_secs(30)).build()?;
     let get = |req: reqwest::RequestBuilder, what: String| async move {
         let res = req.send().await.with_context(|| what.clone())?;
         let status = res.status();
@@ -6039,6 +6044,7 @@ async fn text_of(api: &Api, path: &str) -> anyhow::Result<String> {
         req = req.roll_auth(k);
     }
     let res = req.send().await?;
+    crate::refuse_redirect(&api.base, &res)?;
     let status = res.status();
     let text = res.text().await?;
     if !status.is_success() {
@@ -6603,6 +6609,7 @@ async fn post_login(api: &Api, proof: Value) -> anyhow::Result<(String, i64)> {
         req = req.header(k, v);
     }
     let res = req.send().await.with_context(|| format!("can't reach {} to log in", api.base))?;
+    crate::refuse_redirect(&api.base, &res)?;
     let status = res.status();
     let v: Value = res.json().await.unwrap_or(Value::Null);
     if !status.is_success() {
@@ -6629,7 +6636,7 @@ async fn oidc_token(api: &Api) -> anyhow::Result<String> {
         // The server's own URL by default: a token minted for one roll server isn't good at another.
         let audience = env("ROLL_OIDC_AUDIENCE").unwrap_or_else(|| api.base.clone());
         let sep = if url.contains('?') { '&' } else { '?' };
-        let r = reqwest::Client::new().get(format!("{url}{sep}audience={}", enc(&audience))).bearer_auth(bearer).send().await.context("asking GitHub Actions for its OIDC token")?;
+        let r = crate::http().build().expect("an HTTP client").get(format!("{url}{sep}audience={}", enc(&audience))).bearer_auth(bearer).send().await.context("asking GitHub Actions for its OIDC token")?;
         anyhow::ensure!(r.status().is_success(), "GitHub Actions answered {} for its OIDC token (does the job have `permissions: id-token: write`?)", r.status());
         let v: Value = r.json().await?;
         v["value"].as_str().context("GitHub Actions' OIDC answer has no value")?.to_string()
@@ -6642,7 +6649,7 @@ async fn oidc_token(api: &Api) -> anyhow::Result<String> {
         if let Some(sc) = env("ROLL_AZURE_SERVICE_CONNECTION") {
             url.push_str(&format!("&serviceConnectionId={}", enc(&sc)));
         }
-        let r = reqwest::Client::new().post(url).bearer_auth(bearer).header("content-type", "application/json").body("").send().await.context("asking Azure Pipelines for its OIDC token")?;
+        let r = crate::http().build().expect("an HTTP client").post(url).bearer_auth(bearer).header("content-type", "application/json").body("").send().await.context("asking Azure Pipelines for its OIDC token")?;
         anyhow::ensure!(r.status().is_success(), "Azure Pipelines answered {} for its OIDC token (is SYSTEM_ACCESSTOKEN mapped from $(System.AccessToken)?)", r.status());
         let v: Value = r.json().await.context("Azure Pipelines' OIDC answer isn't JSON")?;
         v["oidcToken"].as_str().context("Azure Pipelines' OIDC answer has no oidcToken")?.to_string()
@@ -6930,7 +6937,7 @@ async fn setup_dir(api: &Api, args: &AtArgs, show: bool, clear: bool, approve: b
                 Approval::Unapproved => "not approved: roll secrets setup --approve",
                 Approval::Changed(_) => "changed since you approved it: roll secrets setup --approve",
             };
-            println!("{} suggests {} ({state})", f.file.display(), f.table.describe());
+            println!("{} suggests {} ({state})", f.shown(), f.table.describe());
         }
         for why in found.iter().flat_map(|f| f.ignored.iter()) {
             println!("  ignored: {why}");
@@ -6956,21 +6963,21 @@ async fn setup_dir(api: &Api, args: &AtArgs, show: bool, clear: bool, approve: b
         && let (Some(f), Some(a)) = (table, &approval)
     {
         if *a == Approval::Approved {
-            println!("{} suggests {}, which you approved for {}.", f.file.display(), f.table.describe(), f.dir.display());
+            println!("{} suggests {}, which you approved for {}.", f.shown(), f.table.describe(), repo::printable(&f.dir.display().to_string()));
             if !terminal || !ask("Choose a project of your own instead (it comes first)?")? {
                 return Ok(());
             }
         } else if !terminal {
-            bail!("{} suggests {}; approve it with roll secrets setup --approve, or choose: roll secrets setup -p <project> -e <environment>", f.file.display(), f.table.describe());
+            bail!("{} suggests {}; approve it with roll secrets setup --approve, or choose: roll secrets setup -p <project> -e <environment>", f.shown(), f.table.describe());
         } else {
             if let Approval::Changed(was) = a {
-                println!("{}'s [secrets] changed since you approved it (it was: {}).", f.file.display(), was.describe());
+                println!("{}'s [secrets] changed since you approved it (it was: {}).", f.shown(), was.describe());
             }
-            println!("{} suggests {}.", f.file.display(), f.table.describe());
+            println!("{} suggests {}.", f.shown(), f.table.describe());
             for why in &f.ignored {
                 println!("  ignored: {why}");
             }
-            if ask(&format!("Use it for {} and the directories under it?", f.dir.display()))? {
+            if ask(&format!("Use it for {} and the directories under it?", repo::printable(&f.dir.display().to_string())))? {
                 return approve_table(api, &mut all, f).await;
             }
             println!("Not approved: choose a project of your own.");
@@ -6997,7 +7004,7 @@ async fn setup_dir(api: &Api, args: &AtArgs, show: bool, clear: bool, approve: b
 /// environments it names are protected and so never taken from it.
 async fn approve_table(api: &Api, all: &mut setup::File, f: &repo::Found) -> anyhow::Result<()> {
     for why in &f.ignored {
-        eprintln!("roll: {} [secrets]: {why}; ignored", f.file.display());
+        eprintln!("roll: {} [secrets]: {why}; ignored", f.shown());
     }
     // Best effort: the refusal itself happens on every use.
     if let Ok(id) = project(api, f.table.project.as_deref()).await {
@@ -7013,7 +7020,7 @@ async fn approve_table(api: &Api, all: &mut setup::File, f: &repo::Found) -> any
     let dir = f.dir.to_string_lossy().to_string();
     all.approved.insert(dir.clone(), setup::Approved { sha256: f.table.digest(), at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true), table: f.table.clone() });
     let file = setup::save(all)?;
-    println!("Approved {}'s [secrets] for {dir}: {}  (kept in {}; a changed table asks again)", f.file.display(), f.table.describe(), file.display());
+    println!("Approved {}'s [secrets] for {dir}: {}  (kept in {}; a changed table asks again)", f.shown(), f.table.describe(), file.display());
     Ok(())
 }
 
@@ -7331,7 +7338,7 @@ async fn doctor(api: &Api, args: &AtArgs) -> anyhow::Result<()> {
     });
     // The repo's table: approved or not, used or not, and what it left out.
     if let Some(r) = &at.repo {
-        let file = r.found.file.display();
+        let file = r.found.shown();
         if !r.found.table.is_empty() {
             let t = r.found.table.describe();
             checks.push(match (&r.approval, r.wanted) {
@@ -7997,7 +8004,11 @@ async fn run_env(c: &Client<'_>, at: &At, r: &Run, held: &mut Option<Value>) -> 
         let text = std::fs::read_to_string(file).with_context(|| format!("reading {file}"))?;
         files.push(crate::secret_refs::parse_env_file(&text, file)?);
     }
-    let refs: Vec<crate::secret_refs::Ref> = files.iter().flatten().filter_map(|(_, v)| crate::secret_refs::Ref::parse(v).transpose()).collect::<anyhow::Result<_>>()?;
+    let shell = shell_refs(&files, r)?;
+    if !shell.is_empty() && held.is_none() {
+        eprintln!("roll run: resolving this shell's roll:// references: {}", shell.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>().join(", "));
+    }
+    let refs: Vec<crate::secret_refs::Ref> = files.iter().flatten().filter_map(|(_, v)| crate::secret_refs::Ref::parse(v).transpose()).chain(shell.iter().map(|(_, rf)| Ok(rf.clone()))).collect::<anyhow::Result<_>>()?;
     // `codes=1` moves without the digest: always the full read.
     let read = if r.watch && !r.totp_codes { read_delta(c, &format!("{}/values/delta?{}", c.env(&at.env), c.q()), &path, held).await } else { c.api.answer(Method::GET, &path, None).await };
     let v = match (read, &r.fallback) {
@@ -8015,7 +8026,7 @@ async fn run_env(c: &Client<'_>, at: &At, r: &Run, held: &mut Option<Value>) -> 
                 Ok(Err((_, m))) => m,
                 Ok(Ok(_)) => unreachable!(),
             };
-            return from_fallback(c, r, file, &header(0), &why, &files, &refs, digest_path);
+            return from_fallback(c, r, file, &header(0), &why, &files, &shell, &refs, digest_path);
         }
     };
     let problems: Vec<String> = v["problems"].as_array().into_iter().flatten().map(|p| format!("{}: {}", s(&p["key"]), s(&p["problem"]))).collect();
@@ -8033,7 +8044,7 @@ async fn run_env(c: &Client<'_>, at: &At, r: &Run, held: &mut Option<Value>) -> 
         (Ok(x), _) => x,
         // A referenced folder's read got no answer: the whole run starts from the file, as one
         // consistent fetch (this read's leases end with their time).
-        (Err(e), Some(file)) if no_answer(&e) => return from_fallback(c, r, file, &header(0), &format!("{e:#}"), &files, &refs, digest_path),
+        (Err(e), Some(file)) if no_answer(&e) => return from_fallback(c, r, file, &header(0), &format!("{e:#}"), &files, &shell, &refs, digest_path),
         (Err(e), _) => return Err(e),
     };
     leases.extend(more_leases);
@@ -8051,7 +8062,29 @@ async fn run_env(c: &Client<'_>, at: &At, r: &Run, held: &mut Option<Value>) -> 
             eprintln!("roll run: couldn't keep the fallback ({e:#})");
         }
     }
-    Ok((with_env_files(values, &files, &resolved, r)?, leases, follow))
+    Ok((with_env_files(values, &files, &shell, &resolved, r)?, leases, follow))
+}
+
+/// This shell's own variables whose value is a `roll://` reference (`docker run -e
+/// DB_URL=roll://…`, a CI job's `env:`, a manifest's), resolved as `op run` resolves `op://` ones:
+/// they're this machine's settings, as trusted as an env file. Decided by the one parser, exactly:
+/// a malformed one is an error naming the variable. Under `--override` an env file's entry wins, so
+/// a name one sets isn't read for the shell.
+fn shell_refs(files: &[Vec<(String, String)>], r: &Run) -> anyhow::Result<Vec<(String, crate::secret_refs::Ref)>> {
+    let mut out = vec![];
+    for (k, v) in std::env::vars_os() {
+        let (Some(k), Some(v)) = (k.to_str(), v.to_str()) else { continue };
+        if r.override_env && files.iter().flatten().any(|(name, _)| name == k) {
+            continue;
+        }
+        match roll_secrets_ref::Reference::parse(v) {
+            Ok(None) => {}
+            Ok(Some(rf)) => out.push((k.to_string(), crate::secret_refs::Ref { project: rf.project, env: rf.env, path: rf.path, key: rf.key })),
+            Err(e) => bail!("{k} in this shell: {e}"),
+        }
+    }
+    out.sort();
+    Ok(out)
 }
 
 /// A watch's read of a folder's values (`get`) through its delta route (`delta`): with the answer
@@ -8095,7 +8128,7 @@ async fn read_delta(c: &Client<'_>, delta: &str, get: &str, held: &mut Option<Va
 /// `roll run` started from the fallback file (`why`: what rolld didn't answer): the values kept
 /// for `want`, and the env files' references as they resolved then.
 #[allow(clippy::too_many_arguments)]
-fn from_fallback(c: &Client<'_>, r: &Run, file: &std::path::Path, want: &crate::fallback::Header, why: &str, files: &[Vec<(String, String)>], refs: &[crate::secret_refs::Ref], digest_path: String) -> anyhow::Result<(Vec<Var>, Vec<String>, Digests)> {
+fn from_fallback(c: &Client<'_>, r: &Run, file: &std::path::Path, want: &crate::fallback::Header, why: &str, files: &[Vec<(String, String)>], shell: &[(String, crate::secret_refs::Ref)], refs: &[crate::secret_refs::Ref], digest_path: String) -> anyhow::Result<(Vec<Var>, Vec<String>, Digests)> {
     let secret = crate::fallback::secret(c.api.key.as_deref())?;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis() as i64;
     let (values, h) = crate::fallback::read(file, &secret, want, now, crate::fallback::duration_ms(&r.fallback_max_age)?).with_context(|| format!("{why}; and the fallback didn't do"))?;
@@ -8106,13 +8139,14 @@ fn from_fallback(c: &Client<'_>, r: &Run, file: &std::path::Path, want: &crate::
     let kept: std::collections::HashMap<String, String> = kept.into_iter().collect();
     let resolved = refs.iter().map(|rf| kept.get(&rf.text()).map(|v| (rf.clone(), v.clone())).ok_or_else(|| anyhow::anyhow!("{why}; and {} isn't in the fallback (added after its last fetch)", rf.text()))).collect::<anyhow::Result<_>>()?;
     // A digest no folder has: the first one rolld answers reloads the command (`--watch`).
-    Ok((with_env_files(values, files, &resolved, r)?, Vec::new(), Digests::from([(digest_path, "fallback".into())])))
+    Ok((with_env_files(values, files, shell, &resolved, r)?, Vec::new(), Digests::from([(digest_path, "fallback".into())])))
 }
 
 /// The variables to set: the environment's values, then the env files' entries over them (plain
-/// values as written, references as `resolved` has them); the shell's own win unless `--override`.
-/// Each says whether its value came from roll (what masking conceals) or is an env file's own.
-fn with_env_files(env: Vec<(String, String)>, files: &[Vec<(String, String)>], resolved: &std::collections::HashMap<crate::secret_refs::Ref, String>, r: &Run) -> anyhow::Result<Vec<Var>> {
+/// values as written, references as `resolved` has them); the shell's own win unless `--override`,
+/// and so do its references (`shell`), resolved. Each says whether its value came from roll (what
+/// masking conceals) or is an env file's own.
+fn with_env_files(env: Vec<(String, String)>, files: &[Vec<(String, String)>], shell: &[(String, crate::secret_refs::Ref)], resolved: &std::collections::HashMap<crate::secret_refs::Ref, String>, r: &Run) -> anyhow::Result<Vec<Var>> {
     let mut env: Vec<Var> = env.into_iter().map(|(name, value)| Var { name, value, from_roll: true }).collect();
     for (k, raw) in files.iter().flatten() {
         let (value, from_roll) = match crate::secret_refs::Ref::parse(raw)? {
@@ -8121,13 +8155,21 @@ fn with_env_files(env: Vec<(String, String)>, files: &[Vec<(String, String)>], r
         };
         env.push(Var { name: k.clone(), value, from_roll });
     }
+    // The shell's references stand where its variables do: over roll's values, or, with
+    // `--override`, under them.
+    let theirs = shell.iter().map(|(k, rf)| Var { name: k.clone(), value: resolved[rf].clone(), from_roll: true });
+    if r.override_env {
+        env.splice(0..0, theirs);
+    } else {
+        env.extend(theirs);
+    }
     // A name set again (a file over the environment, a later file over an earlier one) is there
     // once, at its last place.
     let last: std::collections::HashMap<String, usize> = env.iter().enumerate().map(|(i, v)| (v.name.clone(), i)).collect();
     let mut at = 0;
     env.retain(|v| {
         at += 1;
-        last[&v.name] == at - 1 && (r.override_env || std::env::var_os(&v.name).is_none())
+        last[&v.name] == at - 1 && (r.override_env || std::env::var_os(&v.name).is_none() || shell.iter().any(|(k, _)| *k == v.name))
     });
     // A folder's writer is often narrower than whoever runs the command here: roll's values never
     // steer this machine's programs unless `--allow` says so (an env file's own values are this
@@ -8183,11 +8225,9 @@ async fn resolve_refs(c: &Client<'_>, refs: &[crate::secret_refs::Ref], watch: b
 
 /// The digest at each of `follow`'s paths.
 async fn digests(c: &Client<'_>, follow: &[String]) -> anyhow::Result<Digests> {
-    let mut all = Digests::new();
-    for p in follow {
-        all.insert(p.clone(), s(&c.call(Method::GET, p, None).await?["digest"]));
-    }
-    Ok(all)
+    // Asked together: a run referencing ten folders waits for the slowest, not their sum.
+    let asked = follow.iter().map(|p| async move { anyhow::Ok((p.clone(), s(&c.call(Method::GET, p, None).await?["digest"]))) });
+    Ok(futures::future::try_join_all(asked).await?.into_iter().collect())
 }
 
 type Digests = std::collections::BTreeMap<String, String>;
@@ -8289,6 +8329,7 @@ pub async fn run_command(api: &Api, r: Run) -> anyhow::Result<()> {
     if r.watch {
         return watch(&c, &at, &r, env, leases, follow, streams, held).await;
     }
+    unrenewed(&c, &leases, &r.command[0]).await;
     if streams.any() {
         return run_masked(&r, &env, streams).await;
     }
@@ -8322,17 +8363,44 @@ pub async fn run_command(api: &Api, r: Run) -> anyhow::Result<()> {
 /// `roll ssh`: resolve the certificate and key (a dynamic link gets a new pair, for this session),
 /// write them to a private temporary directory, run `ssh` with them, and delete both when it exits.
 pub async fn ssh_command(api: &Api, a: Ssh) -> anyhow::Result<()> {
+    // Held from before the key is written: a Ctrl-C while it's read, SIGTERM or SIGHUP (a closed
+    // terminal) removes it before roll goes, and once ssh runs, they're passed on as `roll run`'s are.
+    let mut signals = crate::mask::Signals::new()?;
+    // The directory is the user's alone (0700) and goes when roll does, key and all.
+    let dir = tempfile::Builder::new().prefix("roll-ssh-").tempdir().context("making a private directory for the key")?;
+    let prepared = tokio::select! {
+        cmd = ssh_prepared(api, &a, dir.path()) => Ok(cmd),
+        sig = signals.ending() => Err(sig),
+    };
+    let mut cmd = match prepared {
+        Ok(cmd) => cmd?,
+        Err(sig) => {
+            drop(dir);
+            crate::mask::die_by(sig);
+        }
+    };
+    let mut child = cmd.spawn().context("running ssh")?;
+    let status = loop {
+        tokio::select! {
+            status = child.wait() => break status?,
+            sig = signals.next() => crate::mask::Signals::pass(&mut child, sig),
+        }
+    };
+    drop(dir);
+    crate::mask::exit_as(status);
+}
+
+/// `roll ssh`'s certificate and key written in `dir`, and the `ssh` command that uses them.
+async fn ssh_prepared(api: &Api, a: &Ssh, dir: &std::path::Path) -> anyhow::Result<tokio::process::Command> {
     let (at, project) = locate(api, &a.at).await?;
     let c = Client { project, api, at: at.clone() };
-    // The directory is the user's alone (0700) and goes when this returns, key and all.
-    let dir = tempfile::Builder::new().prefix("roll-ssh-").tempdir().context("making a private directory for the key")?;
-    let cert_path = dir.path().join("id-cert.pub");
+    let cert_path = dir.join("id-cert.pub");
     // The identity ssh uses: the session's own key, or the user's (whose private half roll never reads).
     let id = if let Some(public) = &a.key {
         let (line, public) = read_public_key(public)?;
         let public = public.to_string_lossy().into_owned();
         let ca = ca_named(&c, a.ca.as_deref().unwrap_or_default(), "ssh-cas").await?;
-        let v = c.call(Method::POST, &format!("{}/ssh-cas/{}/sign-user", c.base(), enc(&ca)), Some(json!({ "public_key": line.trim(), "principals": a.principals }))).await?;
+        let v = c.call(Method::POST, &format!("{}/ssh-cas/{}/sign-user", c.base(), enc(&ca)), Some(json!({ "public_key": line.trim(), "principals": &a.principals }))).await?;
         std::fs::write(&cert_path, format!("{}\n", s(&v["certificate"]).trim())).context("writing the certificate")?;
         // The private file when it's there; else the public one, which tells ssh to use the
         // agent's key (a hardware token's) that matches it.
@@ -8344,7 +8412,7 @@ pub async fn ssh_command(api: &Api, a: Ssh) -> anyhow::Result<()> {
             v["values"][k].as_str().map(str::to_string).ok_or_else(|| anyhow::anyhow!("{}:{} doesn't set {k}: link it to an SSH CA (roll secrets ssh-cas), or pass --key", at.env, at.path))
         };
         let (cert, key) = (get(&a.cert)?, get(&a.identity)?);
-        let id = dir.path().join("id");
+        let id = dir.join("id");
         use std::io::Write;
         let mut f = std::fs::OpenOptions::new();
         f.write(true).create_new(true);
@@ -8368,21 +8436,17 @@ pub async fn ssh_command(api: &Api, a: Ssh) -> anyhow::Result<()> {
         Ok(cas) => cas.as_array().into_iter().flatten().filter_map(|ca| ca["known_hosts"].as_str().map(str::to_string)).collect(),
         Err(_) => vec![],
     };
-    let mut cmd = std::process::Command::new("ssh");
+    let mut cmd = tokio::process::Command::new("ssh");
     cmd.arg("-i").arg(&id).arg("-o").arg(format!("CertificateFile={}", cert_path.display())).arg("-o").arg("IdentitiesOnly=yes");
     if !trusted.is_empty() {
-        let known = dir.path().join("known_hosts");
+        let known = dir.join("known_hosts");
         std::fs::write(&known, trusted.join("\n") + "\n").context("writing the CA's known_hosts")?;
         // The user's own file first: ssh records a newly accepted host there, not in this one
         // (which goes); it checks every file listed either way.
         cmd.arg("-o").arg(format!("UserKnownHostsFile=~/.ssh/known_hosts \"{}\"", known.display()));
     }
-    let status = cmd
-        .args(&a.args)
-        .status()
-        .context("running ssh")?;
-    drop(dir);
-    std::process::exit(status.code().unwrap_or(1));
+    cmd.args(&a.args);
+    Ok(cmd)
 }
 
 /// `roll run` with masked output: the command as a child (roll can't exec it and still read its
@@ -8454,6 +8518,9 @@ async fn watch(c: &Client<'_>, at: &At, r: &Run, mut env: Vec<Var>, mut leases: 
                 status = run.child.wait() => {
                     let status = status?;
                     run.drain().await;
+                    if !r.keep_leases {
+                        revoke_leases(c, &leases).await;
+                    }
                     crate::mask::exit_as(status);
                 }
                 // Passed on to its group: the command's exit ends roll.
@@ -8491,6 +8558,9 @@ async fn watch(c: &Client<'_>, at: &At, r: &Run, mut env: Vec<Var>, mut leases: 
                         if let Some(why) = repo_refusal(&c.project, at, &e) {
                             run.stop().await;
                             run.drain().await;
+                            if !r.keep_leases {
+                                revoke_leases(c, &leases).await;
+                            }
                             bail!("{why} (it became protected while this ran: stopped {})", r.command[0]);
                         }
                     }
@@ -8509,12 +8579,17 @@ async fn watch(c: &Client<'_>, at: &At, r: &Run, mut env: Vec<Var>, mut leases: 
                     eprintln!("roll run: {which} changed, restarting {}", r.command[0]);
                     backoff.reset();
                     env = next;
+                    // The command that held the old credentials is stopped before they're ended.
+                    let superseded: Vec<String> = leases.drain(..).filter(|l| !next_leases.contains(l)).collect();
                     leases = next_leases;
                     // As this read's answers gave them; references may have changed.
                     last = digests_since(c, &now, &next_follow).await;
                     follow = next_follow.into_keys().collect();
                     run.stop().await;
                     run.drain().await;
+                    if !r.keep_leases {
+                        revoke_leases(c, &superseded).await;
+                    }
                     break;
                 }
                 Err(e) => {
@@ -8526,6 +8601,39 @@ async fn watch(c: &Client<'_>, at: &At, r: &Run, mut env: Vec<Var>, mut leases: 
             }
         }
     }
+}
+
+/// Ends `leases` (each its route, `…/leases/{id}`) now, once nothing uses them: best effort, a
+/// failure said by the lease's route, never the run's.
+async fn revoke_leases(c: &Client<'_>, leases: &[String]) {
+    for l in leases {
+        if let Err(e) = c.call(Method::DELETE, l, None).await {
+            eprintln!("roll run: couldn't revoke lease {l} ({e}); it ends with its TTL");
+        }
+    }
+}
+
+/// `roll run` without `--watch` hands dynamic credentials to a command nothing renews them for
+/// (exec replaces roll): one stderr line naming them and when each lease ends, as the lease list
+/// says (each lease's route is its project's list and its id); just how many when it can't be read.
+async fn unrenewed(c: &Client<'_>, leases: &[String], command: &str) {
+    if leases.is_empty() {
+        return;
+    }
+    let mut lists: std::collections::BTreeMap<&str, Vec<String>> = Default::default();
+    for l in leases {
+        if let Some((list, id)) = l.rsplit_once('/') {
+            lists.entry(list).or_default().push(urlencoding::decode(id).map(|d| d.into_owned()).unwrap_or_else(|_| id.to_string()));
+        }
+    }
+    let mut named = vec![];
+    for (list, ids) in lists {
+        // Only to say when: never held up (a token whose rules ask a person waits on one).
+        let Ok(Ok(all)) = tokio::time::timeout(std::time::Duration::from_secs(5), c.call(Method::GET, list, None)).await else { continue };
+        named.extend(all.as_array().into_iter().flatten().filter(|l| ids.iter().any(|id| l["id"] == id.as_str())).map(|l| format!("{} (its lease ends {})", s(&l["key"]), utc_ms(l["expires_at"].as_i64().unwrap_or(0)))));
+    }
+    let which = if named.is_empty() { format!("{} dynamic credential{}", leases.len(), if leases.len() == 1 { "" } else { "s" }) } else { named.join(", ") };
+    eprintln!("roll run: {which}: nothing renews a dynamic credential once {command} runs (roll hands over to it), so it stops working when its lease ends. Use --watch to keep it renewed, or link it with a longer ttl");
 }
 
 /// How often `roll run --watch` renews its dynamic credentials' leases.
@@ -9072,7 +9180,7 @@ async fn vault_tree(source: &str) -> anyhow::Result<Vec<(String, serde_json::Map
     let (mount, base) = source.split_once('/').map(|(m, p)| (m.to_string(), p.trim_matches('/').to_string())).unwrap_or((source.to_string(), String::new()));
     let addr = std::env::var("VAULT_ADDR").context("set VAULT_ADDR")?;
     let token = std::env::var("VAULT_TOKEN").context("set VAULT_TOKEN")?;
-    let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(30)).redirect(reqwest::redirect::Policy::none()).build()?;
+    let http = crate::http().timeout(std::time::Duration::from_secs(30)).build()?;
     let url = |kind: &str, p: &str| format!("{}/v1/{mount}/{kind}/{}", addr.trim_end_matches('/'), p.trim_matches('/'));
     let segment = |s: &str| !s.is_empty() && s.len() <= 64 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
     // An answer read whole, up to 4 MiB; `None` for a 404 (nothing there). Anything else stops
@@ -9193,7 +9301,7 @@ mod relogin_tests {
         std::fs::write(&file, "jwt-1\n").unwrap();
         // SAFETY: only this test reads ROLL_OIDC_TOKEN_FILE.
         unsafe { std::env::set_var("ROLL_OIDC_TOKEN_FILE", &file) };
-        let anon = Api { base, http: reqwest::Client::new(), key: None, headers: vec![], login: None };
+        let anon = Api { base, http: crate::http().build().expect("an HTTP client"), key: None, headers: vec![], login: None };
         let login = Arc::new(Relogin::new(&anon, "idn_1").await.unwrap());
         let api = Api { key: Some(login.first.clone()), login: Some(login.clone()), ..anon };
         let auth = |v: Value| v["auth"].as_str().unwrap().to_string();
@@ -9221,7 +9329,7 @@ mod relogin_tests {
         // Started through an outage (`roll run --fallback`): no login yet. While roll is down a
         // request is no answer (so the fallback is used), and the first one it answers logs in.
         let later = Arc::new(Relogin::pending("idn_1"));
-        let api = Api { base: api.base.clone(), http: reqwest::Client::new(), key: None, headers: vec![], login: Some(later) };
+        let api = Api { base: api.base.clone(), http: crate::http().build().expect("an HTTP client"), key: None, headers: vec![], login: Some(later) };
         down.store(true, Ordering::SeqCst);
         assert!(no_answer(&api.get("/v1/echo").await.unwrap_err()));
         down.store(false, Ordering::SeqCst);

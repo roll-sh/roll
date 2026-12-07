@@ -213,7 +213,7 @@ impl HostLogin {
 /// Open a merge request on the host from `head`, a branch already pushed there: its number and
 /// web URL. The host's client follows no redirects.
 pub(super) async fn open(login: &HostLogin, base_url: &str, path: &str, head: &str, base: &str, title: &str, body: &str) -> anyhow::Result<(u64, String)> {
-    let http = reqwest::Client::builder().user_agent("roll").timeout(std::time::Duration::from_secs(30)).redirect(reqwest::redirect::Policy::none()).build()?;
+    let http = crate::http().user_agent("roll").timeout(std::time::Duration::from_secs(30)).build()?;
     let forge = code_forge::connect(login.kind, http, base_url, Some(login.forge_login(path)))?;
     // roll's own words (the fallback's note), through the same body every host's comment takes.
     let new = NewChange { title: title.into(), body: code_forge::body::Body::new().roll(body), head: head.into(), base: base.into(), draft: false };
