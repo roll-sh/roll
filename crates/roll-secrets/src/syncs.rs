@@ -1582,17 +1582,33 @@ impl Secrets {
             if let Some(notes) = owned.notes_now() {
                 c.execute("UPDATE syncs SET notes = ? WHERE id = ?", params![json(&notes), id])?;
             }
+            // Plain binds only (each statement runs on Postgres too): what's optional is a statement
+            // of its own, fenced by the same generation.
             let ours = match (&outcome, &failed) {
-                (Ok(o), _) => c.execute(
-                    "UPDATE syncs SET status = ?, error = ?, last_digest = ?, state = ?, last_synced_at = ?, running_until = 0, retry_at = 0, lost_seen = ?, failures = 0, failing_since = NULL, cred_pins = COALESCE(?, cred_pins) WHERE id = ? AND generation = ?",
-                    params![if o.problems.is_some() { "error" } else { "ok" }, o.problems, o.digest, json(&o.state), now, claim.lost, o.pins.as_ref().map(json), id, claim.generation],
-                )?,
+                (Ok(o), _) => {
+                    let n = c.execute(
+                        "UPDATE syncs SET status = ?, error = ?, last_digest = ?, state = ?, last_synced_at = ?, running_until = 0, retry_at = 0, lost_seen = ?, failures = 0, failing_since = NULL WHERE id = ? AND generation = ?",
+                        params![if o.problems.is_some() { "error" } else { "ok" }, o.problems, o.digest, json(&o.state), now, claim.lost, id, claim.generation],
+                    )?;
+                    if let Some(pins) = o.pins.as_ref().filter(|_| n == 1) {
+                        c.execute("UPDATE syncs SET cred_pins = ? WHERE id = ? AND generation = ?", params![json(pins), id, claim.generation])?;
+                    }
+                    n
+                }
                 // Never a value: target errors name keys and the target. A queued run stays queued.
-                (Err(_), Some((error, failures, since, retry, pause, _))) => c.execute(
-                    "UPDATE syncs SET status = 'error', error = ?, running_until = 0, retry_at = ?, failures = ?, failing_since = ?, forced = CASE WHEN ? THEN 1 ELSE forced END,
-                        paused_at = CASE WHEN ? IS NULL THEN paused_at ELSE ? END, paused_why = COALESCE(?, paused_why) WHERE id = ? AND generation = ?",
-                    params![error, retry, failures, since, force, pause, now, pause, id, claim.generation],
-                )?,
+                (Err(_), Some((error, failures, since, retry, pause, _))) => {
+                    let n = c.execute(
+                        "UPDATE syncs SET status = 'error', error = ?, running_until = 0, retry_at = ?, failures = ?, failing_since = ? WHERE id = ? AND generation = ?",
+                        params![error, retry, failures, since, id, claim.generation],
+                    )?;
+                    if n == 1 && force {
+                        c.execute("UPDATE syncs SET forced = 1 WHERE id = ? AND generation = ?", params![id, claim.generation])?;
+                    }
+                    if let Some(why) = pause.as_ref().filter(|_| n == 1) {
+                        c.execute("UPDATE syncs SET paused_at = ?, paused_why = ? WHERE id = ? AND generation = ?", params![now, why, id, claim.generation])?;
+                    }
+                    n
+                }
                 (Err(_), None) => 0,
             } == 1;
             // Overtaken (it outlived its hold, and a newer push claimed the sync): its record is
