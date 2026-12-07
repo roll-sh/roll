@@ -135,9 +135,8 @@ export function moneyLine(m: Money, markupPercent?: number): { cost: string; mar
   };
 }
 
-/** The free-reason roll gives a run on a runner with no rates (docs/code/ci-runs.md, "Metering"). */
-export const NO_RATES = "ROLL_CODE_RUNNER_RATES";
-export const noRates = (r: Pick<Run, "cost">) => !!r.cost?.free?.includes(NO_RATES);
+/** A run that was free because its runner has no rates set (docs/code/ci-runs.md, "Metering"). */
+export const noRates = (r: Pick<Run, "cost">) => r.cost?.free_kind === "no_rates";
 
 /**
  * Which actions to offer on a run, for a viewer who `writes` to the repo. The API decides in the

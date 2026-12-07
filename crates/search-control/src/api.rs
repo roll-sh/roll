@@ -98,6 +98,7 @@ pub fn router(control: Arc<Control>) -> Router {
         .route("/v1/search/clusters/{id}/alerts/{rule}", get(alert).delete(delete_alert))
         .route("/v1/search/clusters/{id}/alerts/{rule}/test", post(test_alert))
         .route("/v1/search/clusters/{id}/alerts/{rule}/deliveries", get(alert_deliveries))
+        .route("/v1/search/clusters/{id}/connectors/roll-stream", post(link_stream))
         .route("/v1/search/clusters/{id}/export", get(export).put(set_export).delete(delete_export))
         .route("/v1/search/clusters/{id}/export/test", post(test_export))
         .route("/v1/search/clusters/{id}/export/streams/{stream}/skip", post(skip_export))
@@ -1883,6 +1884,28 @@ async fn test_alert(State(c): State<AppState>, Path((id, rule)): Path<(String, S
 
 async fn alert_deliveries(State(c): State<AppState>, Path((id, rule)): Path<(String, String)>) -> ApiResult<Value> {
     Ok(Json(c.alert_deliveries(&id, &rule).await?))
+}
+
+/// Links a roll stream's topic to a new `roll_stream` connector (`crate::streams`): `write` on the
+/// cluster at the gate, `read` on the stream here, kept as the connector's maker and asked again on
+/// every read.
+async fn link_stream(State(c): State<AppState>, caller: Caller, Path(id): Path<String>, ext: Extensions, Json(b): Json<crate::streams::NewLink>) -> Result<(StatusCode, Json<Value>), ControlError> {
+    let person = caller.user().or_else(|| ext.get::<roll_auth::SignedIn>().map(|s| s.user.as_str()));
+    let grant = ext.get::<roll_auth::Grant>();
+    let maker = match (person, grant) {
+        (Some(u), _) => u.to_string(),
+        (None, Some(g)) => format!("{}{}", crate::alerts::OPERATOR_TOKEN, g.id),
+        (None, None) => crate::remotes::OPERATOR.to_string(),
+    };
+    // Who roll-access decides the stream's read for, as the gate decided this request: the token
+    // (a person's own included), else the person's session, else the operator's own.
+    let agent = ext.get::<roll_auth::AgentCall>().is_some();
+    let acting = match (grant, person) {
+        (Some(g), _) if g.kind != roll_auth::GrantKind::Session => Some((g.id.to_string(), agent)),
+        (_, Some(u)) => Some((u.to_string(), agent)),
+        _ => None,
+    };
+    Ok((StatusCode::CREATED, Json(c.link_stream(&id, crate::streams::Linker { maker, acting }, b).await?)))
 }
 
 /// The cluster's push export over OTLP (`crate::exports`), with each stream's state; never its

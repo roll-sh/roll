@@ -3652,6 +3652,8 @@ impl Runtime {
             Outcome::TimedOut => Ok((124, format!("timed out after {}s\n{}", job.seed.timeout_s, out.log))),
             Outcome::OutOfMemory => Ok((137, format!("ran out of memory ({} MiB)\n{}", job.seed.memory_mb, out.log))),
             Outcome::CouldntRun(c) => Err(c.into()),
+            // A seed has no run log, so no one can stop it this way.
+            Outcome::Stopped => Err(anyhow::anyhow!("the seed was stopped before it ended")),
         }
     }
 

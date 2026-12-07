@@ -1032,7 +1032,8 @@ impl Workspace {
             }
             // A pending invite to the same person replaced, only by someone who may give its role.
             let same: Vec<(String, String)> = c.query(
-                "SELECT id, role FROM org_invites WHERE org_id = ?1 AND state = 'pending' AND ((CAST(?2 AS TEXT) IS NOT NULL AND user_id = ?2) OR (CAST(?3 AS TEXT) IS NOT NULL AND email = ?3))",
+                // A NULL matches no row by itself, and Postgres can't type a parameter only tested for NULL.
+                "SELECT id, role FROM org_invites WHERE org_id = ?1 AND state = 'pending' AND (user_id = ?2 OR email = ?3)",
                 params![id, user, email],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
@@ -1147,7 +1148,7 @@ impl Workspace {
     pub fn my_org_invites(&self, user: &str) -> Result<Vec<OrgInvite>> {
         let email = self.person(user).and_then(|p| p.email).map(|e| e.to_ascii_lowercase());
         let now = self.db.now_ms()?;
-        let rows = self.db.read(|c| invite_rows(c, "i.state = 'pending' AND i.expires_at > ?1 AND (i.user_id = ?2 OR (CAST(?3 AS TEXT) IS NOT NULL AND i.email = ?3))", params![now, user, email]))?;
+        let rows = self.db.read(|c| invite_rows(c, "i.state = 'pending' AND i.expires_at > ?1 AND (i.user_id = ?2 OR i.email = ?3)", params![now, user, email]))?;
         Ok(self.with_handles(rows))
     }
 

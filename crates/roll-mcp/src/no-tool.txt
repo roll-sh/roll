@@ -121,6 +121,7 @@ POST /v1/search/clusters/{id}/browser-keys                                     a
 POST /v1/search/clusters/{id}/browser-keys/from-parent                         answers or sets a credential (a branch's own browser keys and signing secrets; roll previews' call)
 POST /v1/search/clusters/{id}/browser-keys/from-parent/prune                   roll previews' upkeep of a preview's search branch (the operator's): revokes copies of revoked parent keys
 POST /v1/search/clusters/{id}/browser-keys/{key}/rotate                        answers or sets a credential (a derivable browser key's signing secret)
+POST /v1/search/clusters/{id}/connectors/roll-stream                           no tool yet (docs/search/README.md, Next: a roll stream into search)
 PUT /v1/search/clusters/{id}/export                                            sets a credential (a collector's key in its headers: the caller's, sealed, never answered) and sends the cluster's logs out of roll: an admin's setup
 POST /v1/search/clusters/{id}/export/streams/{stream}/skip                     the cluster admin's call (what the collector never gets), never an agent's, as an audit sink's skip is
 GET /v1/search/clusters/{id}/indices/{index}/docs                              no such handler (only POST exists)

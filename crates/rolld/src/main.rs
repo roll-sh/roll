@@ -829,6 +829,11 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     // A search branch stays in the project its parent is at home in (docs/members.md): the
     // members who could branch it reach the copy, and no other project gains it.
     if let Some(s) = &search {
+        // `roll_stream` connectors read roll streams' records route in process, as far as whoever
+        // linked them may still read the stream (docs/search/guides/roll-streams.md).
+        if let Some(st) = &streams {
+            s.control.set_streams(std::sync::Arc::new(search::streams_for_search(st.broker.clone(), products_api.routes(), access.clone())));
+        }
         // Health alerts post to chat through roll code's installs, and send as far as their maker
         // may still read the cluster, as roll-access decides it on every send.
         s.control.set_alert_chat(std::sync::Arc::new(search::AlertChat { accounts: people.accounts.clone(), code: code.as_ref().map(|c| c.code.clone()) }));

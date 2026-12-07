@@ -42,7 +42,7 @@ use futures::future::join_all;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tracing::warn;
 
 /// Where a head is being checked.
@@ -302,6 +302,11 @@ const UNMATCHED_BUDGET: usize = 2_000_000;
 
 /// The largest `roll.toml` read (as the runner's parser).
 const ROLL_TOML_BYTES: u64 = 64 << 10;
+/// Why a probe is free.
+const PROBE_FREE: &str = "roll ran it to ask whether it runs at all (a probe of the base): roll's cost";
+/// How long a run a person stopped may take to stop its job and keep what it printed up to then
+/// (a runner that watches [`RunLog::stopping`]; the pool's Docker runs read on for up to 10 s).
+const STOP_GRACE: Duration = Duration::from_secs(20);
 
 /// A tree's `roll.toml`, as the store holds it.
 pub enum RollTomlAt {
@@ -399,6 +404,7 @@ impl Drop for Unfinished {
                 outcome: "cancelled".into(),
                 summary: Some("stopped before it ended: roll stopped waiting for it (the merge queue's timeout, or its queue stopped)".into()),
                 log: progress,
+                log_short: log.short_why(),
                 charge,
                 stopped_by: Some("roll".into()),
                 ..Default::default()
@@ -748,12 +754,20 @@ impl Code {
                 None => std::future::pending().await,
             }
         };
+        // Boxed so that dropping it drops the runner's future there and then.
+        let mut run = Box::pin(runner.run(job.repo, job.change, tree, &k, &log));
         let got = tokio::select! {
-            r = runner.run(job.repo, job.change, tree, &k, &log) => Ok(r),
+            r = &mut run => Ok(r),
             by = stopped => Err(by),
         };
         // A stopped run is charged for the time its job had, read before the log's last write.
         let stopped_charge = got.is_err().then(|| self.ci_stopped_charge(&log, job.probe));
+        // A runner that watches for a stop kills its job and keeps what it printed up to then
+        // before it returns; any other is dropped (which removes what it made) at once.
+        if got.is_err() && log.stop() {
+            let _ = tokio::time::timeout(STOP_GRACE, &mut run).await;
+        }
+        drop(run);
         let progress = log.finish().await;
         let (done, ms, fin) = match got {
             // A person stopped it: the runner's future is dropped, which removes its container and
@@ -766,6 +780,7 @@ impl Code {
                     outcome: "cancelled".into(),
                     summary: Some(line),
                     log: progress,
+                    log_short: log.short_why(),
                     charge: stopped_charge.unwrap_or_default(),
                     stopped_by: Some(by),
                     ..Default::default()
@@ -782,7 +797,8 @@ impl Code {
                     c => c.map(|c| c.cause),
                 };
                 let done = self.ci_judged(&k, ran.check.clone(), reported.map(|c| c.cause), cause);
-                let fin = self.ci_finished(job, &ran, &done, reported, cause, progress);
+                let mut fin = self.ci_finished(job, &ran, &done, reported, cause, progress);
+                fin.log_short = log.short_why();
                 (done, ms, fin)
             }
             Ok(Err(e)) => {
@@ -796,7 +812,8 @@ impl Code {
                     whose: Some("roll"),
                     summary: done.summary.clone(),
                     log: progress,
-                    charge: runs::Charge::free("roll couldn't run it: roll's failure isn't charged"),
+                    log_short: log.short_why(),
+                    charge: runs::Charge::free(runs::Free::Roll, "roll couldn't run it: roll's failure isn't charged"),
                     ..Default::default()
                 };
                 (done, t0.elapsed().as_millis() as u64, fin)
@@ -874,16 +891,16 @@ impl Code {
             })
         };
         let charge = match (reported, t.and_then(amount)) {
-            (_, None) if t.is_some_and(|t| t.billing.is_none()) && reported.is_none() => runs::Charge::free("no runner rates are set on this node (ROLL_CODE_RUNNER_RATES), so its runs cost nothing"),
+            (_, None) if t.is_some_and(|t| t.billing.is_none()) && reported.is_none() => {
+                runs::Charge::free(runs::Free::NoRates, "no runner rates are set on this node (ROLL_CODE_RUNNER_RATES), so its runs cost nothing")
+            }
             (Some(_), Some((billed, a))) if cause == Some(crate::Cause::Roll) => {
-                runs::Charge { billed_ms: billed, cost: a.cost, price: 0, to: "roll", free: Some("roll couldn't run it: roll's failure isn't charged".into()) }
+                runs::Charge { billed_ms: billed, cost: a.cost, price: 0, to: "roll", free: Some((runs::Free::Roll, "roll couldn't run it: roll's failure isn't charged".into())) }
             }
-            (Some(_), _) if cause == Some(crate::Cause::Roll) => runs::Charge::free("roll couldn't run it: roll's failure isn't charged"),
-            (Some(_), _) => runs::Charge::free("it couldn't run (what its roll.toml asks for), so nothing ran"),
-            (None, None) => runs::Charge::free("nothing ran"),
-            (None, Some((billed, a))) if job.probe => {
-                runs::Charge { billed_ms: billed, cost: a.cost, price: 0, to: "roll", free: Some("roll ran it to ask whether it runs at all (a probe of the base): roll's cost".into()) }
-            }
+            (Some(_), _) if cause == Some(crate::Cause::Roll) => runs::Charge::free(runs::Free::Roll, "roll couldn't run it: roll's failure isn't charged"),
+            (Some(_), _) => runs::Charge::free(runs::Free::Unrunnable, "it couldn't run (what its roll.toml asks for), so nothing ran"),
+            (None, None) => runs::Charge::free(runs::Free::NotRun, "nothing ran"),
+            (None, Some((billed, a))) if job.probe => runs::Charge { billed_ms: billed, cost: a.cost, price: 0, to: "roll", free: Some((runs::Free::Probe, PROBE_FREE.into())) },
             (None, Some((billed, a))) => runs::Charge { billed_ms: billed, cost: a.cost, price: a.price, to: "owner", free: None },
         };
         let ms = |d: std::time::Duration| d.as_millis() as i64;
@@ -902,6 +919,7 @@ impl Code {
             running_ms: t.map(|t| ms(t.run)),
             first_output_ms: t.and_then(|t| t.first_output).map(ms),
             log,
+            log_short: None,
             charge,
             stopped_by: None,
         }
@@ -911,11 +929,11 @@ impl Code {
     /// the time its job had since it started preparing, as its provider counts time, plus the
     /// markup; a probe's is roll's. One stopped before its job started preparing had nothing.
     pub(crate) fn ci_stopped_charge(&self, log: &RunLog, probe: bool) -> runs::Charge {
-        let Some((b, had)) = log.metered() else { return runs::Charge::free("it was stopped before its job started") };
+        let Some((b, had)) = log.metered() else { return runs::Charge::free(runs::Free::Stopped, "it was stopped before its job started") };
         let billed = b.billed(had).as_millis() as i64;
         let a = crate::pricing::Rate { cost: b.hourly_cost, markup: self.config.ci_runs.markup }.over(billed);
         if probe {
-            return runs::Charge { billed_ms: billed, cost: a.cost, price: 0, to: "roll", free: Some("roll ran it to ask whether it runs at all (a probe of the base): roll's cost".into()) };
+            return runs::Charge { billed_ms: billed, cost: a.cost, price: 0, to: "roll", free: Some((runs::Free::Probe, PROBE_FREE.into())) };
         }
         runs::Charge { billed_ms: billed, cost: a.cost, price: a.price, to: "owner", free: None }
     }
@@ -928,7 +946,10 @@ impl Code {
             status: Some(k.status),
             outcome: if k.status == CheckStatus::Cancelled { "cancelled".into() } else { "not_run".into() },
             summary: k.summary.clone(),
-            charge: runs::Charge::free(format!("it didn't run ({kind})")),
+            charge: match k.status {
+                CheckStatus::Cancelled => runs::Charge::free(runs::Free::Stopped, format!("it didn't run ({kind})")),
+                _ => runs::Charge::free(runs::Free::NotRun, format!("it didn't run ({kind})")),
+            },
             ..Default::default()
         };
         let usage = runs::UsageAdd { owner_id: &job.repo.owner_id, repo_name: &job.repo.full_name() };

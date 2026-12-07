@@ -1063,6 +1063,8 @@ pub struct Control {
     leases: OnceLock<Arc<crate::cluster::ClusterLeases>>,
     /// Resolves snapshot repositories' credential references ([`Control::set_secrets`]).
     secret_refs: Arc<crate::secret_refs::CatalogRefs>,
+    /// roll streams, for `roll_stream` connectors ([`Control::set_streams`]).
+    pub(crate) streams: Arc<crate::streams::Hub>,
     /// Told of the branches people make ([`Control::on_branch`]).
     on_branch: OnceLock<OnBranch>,
     /// The workspace project a cluster is at home in ([`Control::set_home_of`]).
@@ -1144,6 +1146,7 @@ impl Control {
         let wakes = Arc::new(Wakes::default());
         let hooks = Arc::new(ControlHooks { meter: MeterHooks(meter.clone()), wakes: wakes.clone(), control: OnceLock::new() });
         let secret_refs = Arc::new(crate::secret_refs::CatalogRefs { store: store.clone(), secrets: OnceLock::new() });
+        let streams = Arc::new(crate::streams::Hub::default());
         let links = Arc::new(crate::remotes::ControlLinks::new(cfg.domain.clone()));
         let grants = Arc::new(crate::follows::ControlGrants::default());
         let node = Node::with_hooks(
@@ -1168,6 +1171,7 @@ impl Control {
                 audit: cfg.audit.clone(),
                 embedder: cfg.embed.clone().map(search_server::embed::EmbedPool::new),
                 secret_refs: Some(search_es::secret_refs::Resolver(secret_refs.clone())),
+                streams: Some(search_es::xpack::entsearch::sync::stream::Streams(streams.clone())),
                 lineages: Some(Arc::new(CatalogLineages { store: store.clone(), data: data.clone() })),
                 ..NodeConfig::default()
             },
@@ -1196,6 +1200,7 @@ impl Control {
             history_windows: Mutex::new(history_windows),
             leases: OnceLock::new(),
             secret_refs,
+            streams,
             on_branch: OnceLock::new(),
             home_of: OnceLock::new(),
             on_purged: OnceLock::new(),
@@ -3099,13 +3104,13 @@ impl Control {
     pub(crate) async fn call_any(&self, c: &SearchCluster, mut req: EsRequest, unbilled: bool) -> EsResponse {
         // Who wrote a repository's references is said only by `put_repository`, never by a
         // request relayed here (the console's headers are the caller's).
-        req.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(search_es::secret_refs::MAKER_HEADER) && !k.eq_ignore_ascii_case(search_es::xpack::security::DORMANT_KEY_HEADER));
+        req.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(search_es::secret_refs::MAKER_HEADER) && !k.eq_ignore_ascii_case(search_es::xpack::entsearch::sync::stream::LINK_HEADER) && !k.eq_ignore_ascii_case(search_es::xpack::security::DORMANT_KEY_HEADER));
         self.call_as_roll(c, req, unbilled).await
     }
 
     /// `unbilled`: the request only manages the cluster, and runs past its spend cap
     /// ([`search_server::node::UNBILLED_HEADER`], never taken from what a person sent).
-    async fn call_as_roll(&self, c: &SearchCluster, mut req: EsRequest, unbilled: bool) -> EsResponse {
+    pub(crate) async fn call_as_roll(&self, c: &SearchCluster, mut req: EsRequest, unbilled: bool) -> EsResponse {
         req.headers.retain(|(k, _)| {
             !k.eq_ignore_ascii_case("authorization")
                 && !k.eq_ignore_ascii_case("host")
