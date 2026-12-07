@@ -225,7 +225,7 @@ function FlowSteps({ projectId, flow, onSaved, onDeleted }: { projectId: string;
                   onChange={(e) => setSteps((all) => all.map((x, k) => (k === i ? { type: [s.type[0], e.target.value === "" ? null : e.target.value] } : x)))}
                   placeholder="a value that isn't a secret"
                   aria-label={`Value typed into ${s.type[0]}`}
-                  className={`${field} h-7 w-48 text-[12px] max-sm:w-auto max-sm:min-w-0 max-sm:flex-1`}
+                  className={`${field} h-7 w-48 text-[12px] max-sm:w-auto max-sm:min-w-0 max-sm:flex-1 max-sm:basis-full`}
                 />
               )}
               <label className="flex items-center gap-1 text-[11px] text-subtle">
