@@ -9600,6 +9600,27 @@ still covers 304s, and a product changing its own password.
 Every lookup by key inside a request is a hash map (a grid of ~11k keys over 5 environments took
 3.07 s before that, 0.43 s after, on a debug build).
 
+### Data key rotation
+
+`cargo run -p roll-secrets --release --example bench -- rekey 10000 5` writes 10,000 fake keys
+five times (50,000 versions plus 10,000 current values), rotates the project's data key, and runs
+the sweeper's re-encryption step until the older key is destroyed. Measured once on 2026-12-07 on
+ai-server, SQLite, release, under load averages of 37 to 55:
+
+| | |
+| --- | --- |
+| the rotation (`POST …/kms/rotate-data-key`) | 168 ms |
+| a pass of 20,000 rows (read, re-encrypted, written back 500 to a write) | 300–379 ms |
+| passes 4–7: the last row, then the round that finds every row under the new key and destroys the older one | 418, 118, 55 and 11 ms |
+| all 60,000 rows, to the older key destroyed | 2.75 s in 7 passes (46 µs a row) |
+
+At rolld's sweep every 30 s, that project is done in about three and a half minutes, plus the
+10 minutes' grace before the older key goes. A row costs a decryption and an encryption of its
+value and a compare-and-swap; versions are read in their `(project_id, seq)` index's order, so a
+pass doesn't sort the project's history. The round that only checks reads every row again and
+decrypts it once with the current key (a row whose bytes merely start like the current key's id
+must still open with it).
+
 ### Delta reads
 
 After one key changes, each watcher used to read the whole folder again: at 1,000 pods on a

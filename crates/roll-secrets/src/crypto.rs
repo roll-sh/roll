@@ -387,7 +387,7 @@ impl Dek {
         }
         let mut fp_key = Zeroizing::new([0u8; 32]);
         fp_key.copy_from_slice(&b[..32]);
-        let keys = b[33..].chunks_exact(36).map(|c| DataKey::new(u32::from_be_bytes(c[..4].try_into().expect("4 bytes")), &c[4..])).collect();
+        let keys = b[33..].as_chunks::<36>().0.iter().map(|c| DataKey::new(u32::from_be_bytes(c[..4].try_into().expect("4 bytes")), &c[4..])).collect();
         Ok(Dek { keys, fp_key })
     }
 
@@ -441,10 +441,10 @@ impl Dek {
     /// With the key its id names; else as the first key sealed it (no id), while the ring holds
     /// that key. A first key's value whose nonce happens to start like an id still opens.
     fn open_bytes(&self, aad: &str, sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
-        if let Some(k) = tagged(sealed).and_then(|id| self.keys.iter().find(|k| k.id == id)) {
-            if let Ok(pt) = open_raw(&k.cipher, aad, &sealed[TAG_LEN..]) {
-                return Ok(pt);
-            }
+        if let Some(k) = tagged(sealed).and_then(|id| self.keys.iter().find(|k| k.id == id))
+            && let Ok(pt) = open_raw(&k.cipher, aad, &sealed[TAG_LEN..])
+        {
+            return Ok(pt);
         }
         match self.keys.iter().find(|k| k.id == 0) {
             Some(k) => open_raw(&k.cipher, aad, sealed),
