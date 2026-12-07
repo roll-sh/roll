@@ -973,15 +973,18 @@ async fn a_volume_restores_from_its_tar_and_a_broken_one_changes_nothing() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_mysql_template_answers_a_linked_service_on_docker() {
     let start = r#"until MYSQL_PWD="$MYSQL_PASSWORD" mysql -h "$MYSQL_HOST" -P "$MYSQL_PORT" -u "$MYSQL_USER" -N -e "CREATE TABLE IF NOT EXISTS t (v INT); INSERT INTO t VALUES (42); SELECT CONCAT('answer=', SUM(v)) FROM t" "$MYSQL_DATABASE"; do sleep 1; done; echo "scheme=${DATABASE_URL%%://*}"; exec sleep 3600"#;
-    a_template_answers_a_linked_service_on_docker("mysql", apps_build::templates::MYSQL_IMAGE, start, "scheme=mysql").await;
+    a_template_answers_a_linked_service_on_docker("mysql", apps_build::templates::MYSQL_IMAGE, start, "scheme=mysql", None).await;
 }
 
 /// MongoDB from its template on real Docker (README, "MongoDB"), as MySQL's above: a worker's
-/// insert and read through `MONGODB_URL`, and mongodump's archive before a backup.
+/// insert and read through `MONGODB_URL` as the app user, and mongodump's archive before a backup.
+/// Then its password rotates: the worker is redeployed as `app_2`, which reads, and `app`'s
+/// password is refused once the worker's old deployment is gone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_mongodb_template_answers_a_linked_service_on_docker() {
     let start = r#"until mongosh --quiet "$MONGODB_URL" --eval 'db.t.insertOne({v: 42}); print("answer=" + db.t.findOne().v)'; do sleep 1; done; echo "scheme=${MONGODB_URL%%://*}"; exec sleep 3600"#;
-    a_template_answers_a_linked_service_on_docker("mongodb", apps_build::templates::MONGODB_IMAGE, start, "scheme=mongodb").await;
+    let check = ("MONGODB_URL", r#"mongosh --quiet "$U" --eval 'print("read=" + db.t.findOne().v)'"#);
+    a_template_answers_a_linked_service_on_docker("mongodb", apps_build::templates::MONGODB_IMAGE, start, "scheme=mongodb", Some(check)).await;
 }
 
 /// RabbitMQ from its template on real Docker (README, "RabbitMQ"), as MySQL's above: a worker
@@ -990,12 +993,13 @@ async fn the_mongodb_template_answers_a_linked_service_on_docker() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_rabbitmq_template_answers_a_linked_service_on_docker() {
     let start = r#"until ERL_CRASH_DUMP_SECONDS=0 erl -noshell -pa /opt/rabbitmq/plugins/*/ebin -eval '{ok, _} = application:ensure_all_started(amqp_client), {ok, P} = amqp_uri:parse(os:getenv("AMQP_URL")), {ok, C} = amqp_connection:start(P), {ok, Ch} = amqp_connection:open_channel(C), {_, Q, _, _} = amqp_channel:call(Ch, {'"'"'queue.declare'"'"', 0, <<"t">>, false, true, false, false, false, []}), ok = amqp_channel:call(Ch, {'"'"'basic.publish'"'"', 0, <<>>, Q, false, false}, {amqp_msg, {'"'"'P_basic'"'"', undefined, undefined, undefined, 2, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined}, <<"42">>}), timer:sleep(200), {_, {amqp_msg, _, V}} = amqp_channel:call(Ch, {'"'"'basic.get'"'"', 0, Q, true}), io:format("answer=~s~n", [V]), halt(0).'; do sleep 1; done; echo "scheme=${AMQP_URL%%://*}"; exec sleep 3600"#;
-    a_template_answers_a_linked_service_on_docker("rabbitmq", apps_build::templates::RABBITMQ_IMAGE, start, "scheme=amqp").await;
+    a_template_answers_a_linked_service_on_docker("rabbitmq", apps_build::templates::RABBITMQ_IMAGE, start, "scheme=amqp", None).await;
 }
 
 /// A template's database, and a worker of the same image (it has the client) that links it and
-/// runs `start`: its output has `answer=42` and `scheme`.
-async fn a_template_answers_a_linked_service_on_docker(template: &str, image: &str, start: &str, scheme: &str) {
+/// runs `start`: its output has `answer=42` and `scheme`. With `rotated` (the link's URL variable,
+/// and a command in the worker that reads 42 with the URL `$U`), the password rotates after.
+async fn a_template_answers_a_linked_service_on_docker(template: &str, image: &str, start: &str, scheme: &str, rotated: Option<(&str, &str)>) {
     use apps_control::runtime::docker::{docker, docker_within};
     let Some(w) = docker_world().await else { return };
     // Pulled first: what's timed is its start, not the download.
@@ -1043,6 +1047,35 @@ async fn a_template_answers_a_linked_service_on_docker(template: &str, image: &s
     let said = logs(env.clone()).await;
     assert!(said.contains("beside its files for the backup"), "{said}");
     eprintln!("MEASURED the {template} template: live {} ms after it was made (first start, data directory initialized), a linked worker's query answered at {} ms", started.as_millis(), queried.as_millis());
+    if let Some((var, read)) = rotated {
+        let values = format!("/v1/apps/services/{cid}/environments/production/variables/values");
+        let url = || {
+            let (api, path) = (w.api.clone(), values.clone());
+            async move { call(&api, "GET", &path, None, "application/json", None).await.1[var].as_str().unwrap_or_default().to_string() }
+        };
+        let old = url().await;
+        let (st, r) = call(&w.api, "POST", &format!("{env}/template/rotate"), None, "application/json", None).await;
+        assert_eq!((st, &r["user"], &r["deployments"][0]["status"]), (StatusCode::OK, &json!("app_2"), &json!("active")), "{r}\n{}", logs(env.clone()).await);
+        let new = url().await;
+        assert!(new.contains("://app_2:") && new != old, "{new}");
+        // The old user goes once the worker's old deployment drained.
+        for _ in 0..1800 {
+            if logs(env.clone()).await.contains("was dropped") {
+                break;
+            }
+            w.apps.revoke_pass(code_sql::now_ms()).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(logs(env.clone()).await.contains("old user app was dropped"), "{}", logs(env.clone()).await);
+        let worker = docker(&["ps", "-q", "--filter", &format!("label=sh.roll.apps={cid}")]).await.unwrap();
+        let worker = worker.lines().next().expect("the worker runs").to_string();
+        let as_ = |u: String| {
+            let worker = worker.clone();
+            async move { docker(&["exec", "-e", &format!("U={u}"), &worker, "sh", "-c", read]).await.map(|o| o.contains("read=42")).unwrap_or(false) }
+        };
+        assert!(as_(new).await, "the new user reads");
+        assert!(!as_(old).await, "the old password is refused");
+    }
     for s in [&cid, &id] {
         assert_eq!(delete_for_good(&w.api, s).await.0, StatusCode::NO_CONTENT);
     }
