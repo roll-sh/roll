@@ -624,7 +624,7 @@ async fn blockers_keep_changes_out_of_the_queue() {
             regressions: None,
             regressions_accepted_by: None,
             regressions_compared: false,
-            visual_review: Some(code_control::model::PreviewVisualReview { state: state.into(), branch: "main".into(), percent: 8.0, by: by.map(Into::into), required: true, head: None, pages: Vec::new(), untaken: 0, reason: None }),
+            visual_review: Some(code_control::model::PreviewVisualReview { state: state.into(), branch: "main".into(), percent: 8.0, by: by.map(Into::into), required: true, head: None, pages: Vec::new(), untaken: 0, reason: None, flows: Vec::new() }),
             notes: Vec::new(),
             issues: Vec::new(),
         }),
@@ -632,6 +632,13 @@ async fn blockers_keep_changes_out_of_the_queue() {
     a.code.report_environment(&id(&c), Some(&preview("changed", None))).unwrap();
     let v = a.ok("GET", &format!("/v1/code/changes/{}", id(&c)), None).await;
     assert_eq!(kinds(&v), ["visual"]);
+    // A flow that failed on its preview where main's didn't says which, and where.
+    let mut failed = preview("changed", None);
+    failed.environment.as_mut().unwrap().visual_review.as_mut().unwrap().pages =
+        vec![code_control::model::PreviewPageReview { path: "flow:checkout.1".into(), percent: 0.0, by: None, unstable: false, failed: Some("step 1: click #add: nothing matched".into()) }];
+    a.code.report_environment(&id(&c), Some(&failed)).unwrap();
+    let v = a.ok("GET", &format!("/v1/code/changes/{}", id(&c)), None).await;
+    assert_eq!(v["blockers"][0]["message"], "its flow checkout failed at step 1: click #add: nothing matched, where main's doesn't: fix it, or someone else accepts it on its preview");
     // Its own author's acceptance doesn't count; someone else's does.
     let author = v["author"].as_str().unwrap().to_string();
     a.code.report_environment(&id(&c), Some(&preview("accepted", Some(&author)))).unwrap();
