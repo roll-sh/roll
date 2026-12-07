@@ -187,13 +187,14 @@ CREATE TABLE bot_memory (
   edited_by  TEXT                            -- last person to edit it, if any
 );
 
--- One session per (bot, subject) while it is open.
+-- One session per (bot, subject) while it is open. A chat's subject is its person: one chat
+-- per (bot, person), always open (see "A chat", below).
 CREATE TABLE bot_sessions (
   id            TEXT PRIMARY KEY,            -- bss_<ulid>
   bot_id        TEXT NOT NULL,
-  subject_kind  TEXT NOT NULL,               -- change | work | chat | test
-  subject_id    TEXT NOT NULL,               -- chg_… | wrk_… | bss_… (a chat is its own subject)
-  repo_id       TEXT,                        -- NULL for a chat with no repo
+  subject_kind  TEXT NOT NULL,               -- change | work | chat
+  subject_id    TEXT NOT NULL,               -- chg_… | wrk_… | own_… (a chat's person, or a bot that asks)
+  repo_id       TEXT,                        -- a chat's: the repo its next turn runs in, chosen again each turn
   open          INTEGER NOT NULL DEFAULT 1,
   ended         TEXT,                        -- done | stopped | failed | closed (subject closed)
   tracking      TEXT,                        -- the tracking comment's id, on a change or an issue
@@ -203,7 +204,10 @@ CREATE TABLE bot_sessions (
   thread_id     TEXT,                        -- the daemon thread of the latest turn
   started_by    TEXT NOT NULL,
   created_at    INTEGER NOT NULL,
-  updated_at    INTEGER NOT NULL
+  updated_at    INTEGER NOT NULL,
+  fresh         TEXT NOT NULL DEFAULT '[]',  -- a chat's fresh starts: [{"at":…, "after": <seq>}], the latest 50
+  read_at       INTEGER,                     -- when its person last read the chat
+  read_seq      INTEGER NOT NULL DEFAULT 0   -- the newest turn that had ended then (a reply in the same second)
 );
 CREATE UNIQUE INDEX bot_sessions_open ON bot_sessions (bot_id, subject_kind, subject_id) WHERE open = 1;
 
@@ -214,7 +218,7 @@ CREATE TABLE bot_turns (
   seq           INTEGER NOT NULL,            -- 1, 2, … within the session
   key           TEXT NOT NULL UNIQUE,        -- idempotency: the source's id (comment, event, command)
   origin        TEXT NOT NULL,               -- mention | delegate | review | check | chat | palette
-                                             -- | schedule | webhook | slack | discord | lead | sweep
+                                             -- | schedule | webhook | slack | discord | lead | sweep | carry_on
   asked_by      TEXT,                        -- the asker (usr_…), NULL when unattended
   principal     TEXT NOT NULL,               -- whose rights it acts within (usr_…)
   attended      INTEGER NOT NULL,            -- 1 when a person's message started it
@@ -234,6 +238,7 @@ CREATE TABLE bot_turns (
   created_at    INTEGER NOT NULL,
   started_at    INTEGER,
   ended_at      INTEGER,
+  chat_thread   TEXT,                        -- the Slack or Discord thread it was asked from (chat_bot_threads.id): its report goes there
   UNIQUE (session_id, seq)
 );
 
@@ -403,6 +408,29 @@ refused | stopped
 closed), a person stops it, or it fails three turns running. A new mention on a closed
 subject's bot opens a new session.
 
+**A chat** is the exception, like a direct message: one per (bot, person), and it never ends.
+Stop ends the turn under way and what's queued behind it, never the chat; a failed or refused
+turn doesn't close it, and `session_closed` can't happen to one. Its turns run one at a time, in
+order; a message from its person while their turn runs steers it. Everything else writing into
+someone's chat writes into theirs: a scheduled ask into its maker's (origin `schedule`, so it never
+reads as their own words), ⌘K and Slack or Discord into the asker's (a thread's turns remember it
+in `chat_thread`, so each report goes back to the thread it came from), and a request a turn
+raises belongs to that turn there. A chat's conversation with the bot goes on: each turn continues
+the provider thread of the last one that ran (`bot.start` with `thread`) when it's still the same
+home, the thread is still in the mirror, the provider and the repo's project are the same, and no
+fresh start came after it. Otherwise the turn quietly starts a new conversation, told the chat's
+last six exchanges since the latest fresh start (each side bounded, fenced as `chat_recap`).
+"Start fresh" (`…/chat/fresh`) marks where the next turn begins one told nothing; the transcript
+stays. A chat is its person's only: nobody else reads it, an admin neither, and it's never in the
+bot's work, its stats or its public activity. Old chats (one a message, and the `test` chats the
+bot page used to open) were folded into each person's newest, their turns in order ahead of its
+own (`bot_chats_one_per_person`).
+
+How long a chat's conversation can grow is the provider CLI's own business: roll's idle compaction
+(docs/code/agents.md) runs only on machines set to `before_cache_expires`, not by default, and a
+bot's turn never takes the composer's "Compact and send". A conversation the CLI can't continue
+fails the turn like any other failure, and the next one goes on (or starts again, with a recap).
+
 **Request**: `open → answered | expired | withdrawn`. A request is withdrawn when its turn
 stops.
 
@@ -419,7 +447,9 @@ never stored, so it can't go stale:
 3. **Working**: the active turn is `running` and the mirror's latest activity is a tool call.
 4. **Thinking**: the active turn is `dispatching`/`running` with no activity yet, or the
    latest activity is reasoning or text.
-5. With no active turn, the latest turn decides:
+5. With no active turn, the latest turn decides (a chat reads its last turn's end until the next
+   message: stopped, failed; it counts toward the bot's own display only while a turn of it is
+   under way):
    - `refused` for a reason a person can fix (`asker_no_plan`, `no_access`, `no_endpoint`,
      `no_pool`, `no_home`, `estop`, `cap`): **Blocked**. Its `reason_text` says who and how.
    - `refused` because a person decided (`declined`, `bot_stopped`, `personal_bots_off`): **Stopped**.
@@ -1340,13 +1370,16 @@ Use the same wording for OpenAI ("your ChatGPT plan", `codex`), Google and Copil
   out changes from people without write access.
 - **Model output is data.** A bot's comment never starts another bot unless that bot's
   `allow` names the first one. A bot's own events never wake itself.
+- **A chat's recap is fenced.** When a chat's turn can't continue its conversation (§2.2), the
+  last exchanges it's told are a `roll`-fenced `chat_recap` block, bounded per side, never
+  instructions. It only ever holds that one person's chat.
 
 ### 7.2 Who can start a bot
 
 | Source | Starts a turn when |
 | --- | --- |
 | A mention, a delegate, a review request, a stop | the author has write access to the repo now, and the bot may act there (§4.1) |
-| A chat | the person may use the bot: its owner's members (org) or its person (personal) |
+| A chat | the person may use the bot: its owner's members (org) or its person (personal); it writes only into their own chat, and its turn acts within their rights in the repo it runs in |
 | Another bot or an app | it's in the target's `allow` list, and the target's owner allowed it |
 | A check, a land, a schedule, a webhook | the bot is set up for it: `fix_checks`, an automation the owner made |
 | Slack / Discord | only the install's members, as the roll account they linked their chat identity to, through the API (`Code::as_person`, docs/code/chatops.md "Asking a bot") |
@@ -1649,8 +1682,8 @@ Where the build differs from this design, both here and in `http-api.md`:
   server runs them; a person's repos include those of the orgs they reach.
 - Not built: `POST …/bots/test` and `GET …/bots/test/{session}` (the proposed `BotTestRun`). A turn's
   token, rights and audit all hang off a bot's row, and a test that saves nothing would need a
-  bot that doesn't exist; the test chat runs after Make, as `POST …/sessions` with
-  `subject: {kind: "test"}`.
+  bot that doesn't exist; trying a bot after Make is a message in the maker's own chat with it (the
+  `test` chat kind is gone, folded into each person's chat).
 - Seats: one row per org member (and whoever asked), turns of the org's bots or in its repos;
   `pool_accounts` is `[]` until the pool. `usd_month` sums turns' `usage.usd`.
 - Delegation (§5.3): a bot doesn't assign, and delegates only as a goal's lead (403 `cannot_summon`
@@ -1671,7 +1704,39 @@ Where the build differs from this design, both here and in `http-api.md`:
   orchestrator server (both are named `roll`): a bot delegates through roll code (slice 5), never
   through the daemon.
 - A turn made by `POST …/sessions` or `…/messages` has the origin `chat`, whatever its subject.
-- A chat's repo is the bot's best one: the repo it may write first, then by name.
+- A person's chat with a bot (§2.2, "A chat") is its own route, never a session someone opens:
+  `GET|POST …/bots/{handle}/chat`, `…/chat/stop`, `…/chat/fresh` and `…/chat/read`
+  (docs/code/http-api.md). `POST …/sessions` takes only a change or an issue (400 otherwise), and
+  `GET …/sessions` lists only work. A chat's subject is its person (`own_…`; the bot that asks, for
+  a bot's chat with another), so a person has one with each bot. The chat's page is its newest 30
+  turns (`?before=` its `older`, at most 100), the page's requests and every open one; `fresh`,
+  `read_at` and `summary` (`ChatSummary`).
+- A chat's repo is the bot's best one within the asker's rights: the repo it may write first, then
+  by name, chosen again for each turn (a person who lost a repo's access gets the next best, or
+  the turn refused `no_access`).
+- A chat's turn goes on in the conversation of the last one that ran (`bot.start` with `thread`):
+  same machine, the thread still in the mirror with the bot's provider and the repo's project, and
+  no fresh start since. Otherwise a new thread, its prompt carrying `chat_recap`: the last 6 ended
+  turns since the latest fresh start (done, failed, stopped), each asked side at most 500
+  characters and each answer 1,500. A chat's thread is titled "@bot with @person". A new
+  conversation in a chat that had one gets a branch of its own (`bot/<handle>/<chat>-<turn>`):
+  the last conversation's worktree keeps the chat's branch, and git won't check one out twice.
+- `ChatSummary.last` is the newest turn's: its report's summary once reported (`bot`), else
+  roll's words for an end without one (`roll`), else what was asked (`me` for the person's own,
+  `roll` for a schedule's or carry-on's); a stopped turn's is what was asked. `unread` counts ended
+  turns (done, failed, refused) and requests since the person read it: `read_at` with `read_seq`
+  (the newest turn ended then) telling a reply in the same second from one before. Writing to the
+  chat reads it; `…/chat/read` is one UPDATE and no event.
+- A chat's events go only to its person's agents stream (their own `bot_session` and `bot` with
+  their `chat`); the owner's stream gets `bot` without `chat`, so nobody else's last line or count
+  ever leaves. A client refreshes one row with `GET …/bots/{handle}` (it carries the caller's `chat`).
+- Chats from before (`bot_chats_one_per_person`, run once): every `chat` and `test` session of a
+  (bot, person) folds into the newest, the older turns ahead in order (renumbered), their requests,
+  Slack and Discord threads and schedules' `last_session` moved with them, the older rows deleted;
+  the kept one is reopened and read up to now.
+- Still to do: a provider thread of a chat on an org's machine is in that org's agents mirror,
+  which its admins read (the machine is theirs); a chat stays private in roll's own routes and
+  events, not on the machine running it.
 - `needs_input` ends the turn as `done` with the reason `needs_input`; the question is its answer,
   and a `question` request.
 - `reason_text` is stored: a chat has no tracking comment, so it's where the end's words are.
@@ -1693,8 +1758,8 @@ Where the build differs from this design, both here and in `http-api.md`:
   `{action, bot: PublicBot, session: SessionSummary, turn: Turn | null}`) and `bot_request`
   (`opened`, `answered`, `expired`, `withdrawn`; `{action, bot, session, request: BotRequest}`),
   to the session's repo's webhooks and its `/events` feed. The outbox row names the action and its
-  ids; the payload is read once the write committed. A chat's words (and a test chat's) never go
-  out: every repo hears that a chat ran, not what was said. A session in no repo (none left)
+  ids; the payload is read once the write committed. A chat's words never go out: every repo
+  hears that a chat ran, not what was said. A session in no repo (none left)
   makes none. A deleted bot's sessions end with it and say nothing (its record is gone).
 - Limits (slice 8, `bots::limits`), checked in `bot.prepare` after the credential: `plan_busy`
   counts other sessions' live turns (dispatching to stopping) whose recorded credential names the
@@ -1810,9 +1875,10 @@ Where the build differs from this design, both here and in `http-api.md`:
   automation (`aut_bsc_…`, source `bot`) whose schedule trigger is the automations engine's own cron
   and whose one step (`bot.ask`) opens the run: no second scheduler. `Bot.schedule` (working hours)
   is dropped: a bot takes work whenever it's asked, and pausing it is `…/pause`.
-  - Each run (a firing, or Run now) is a chat session of its own with one unattended turn
-    (`origin: "schedule"`, `asked_by: null`), its principal the schedule's maker: the person who
-    set it up or last edited it (an editor becomes its maker). A schedule is a person's to make: an
+  - Each run (a firing, or Run now) is one unattended turn in the maker's chat with the bot
+    (`origin: "schedule"`, `asked_by: null`), after the turns before it, its principal the
+    schedule's maker: the person who set it up or last edited it (an editor becomes its maker).
+    Run now answers the `Turn`; `last.session` is the chat. A schedule is a person's to make: an
     org's token, the operator and a bot get 403.
   - Every run checks its maker at their rights now (`Code::manages` on the bot's owner). When they
     can no longer manage the bot, the schedule turns itself off, `ScheduledAsk.note` says why, the
@@ -1829,11 +1895,13 @@ Where the build differs from this design, both here and in `http-api.md`:
   the words of its oldest held turn.
 - `Bot.waiting` is its oldest held turn's `{reason, text, resume_at}` (null when none is held).
 - Slack and Discord (slice 11, docs/code/chatops.md "Asking a bot") don't go through an
-  automation: a mention naming a bot of the install's owner opens a chat session through the API
-  as the member's linked roll account (`Code::as_person`, rolld's gate with `ActAsPerson`), so the
-  asker is that person, at their rights now, and an unlinked member gets the account link. The
-  session's thread is bound (`chat_bot_threads`); Slack replies there are messages; every turn's
-  report is queued as a chat action in the write that ends it. Discord's bot sees no messages, so
+  automation: a mention naming a bot of the install's owner is a message in the member's chat
+  with it (`POST …/chat`) as their linked roll account (`Code::as_person`, rolld's gate with
+  `ActAsPerson`), so the asker is that person, at their rights now, and an unlinked member gets the
+  account link. The thread is bound (`chat_bot_threads`) and each turn asked from it remembers it
+  (`bot_turns.chat_thread`); Slack replies there are messages in the replier's own chat; each such
+  turn's report is queued as a chat action, for its own thread, in the write that ends it, and
+  links to the bot's page. Discord's bot sees no messages, so
   a Discord thread takes no replies. A mention naming no bot stays the `mention` trigger's.
 - Webhooks in (slice 11, §5.1) aren't built: an automation's `created_by` is a display identity,
   not a person's owner id, and editing one doesn't change it, so a webhook turn has no maker to cap
@@ -1846,12 +1914,10 @@ Where the build differs from this design, both here and in `http-api.md`:
     owner's repos.
   - A stopped session's `display` is `stopped` (it was `done`); a stopped held or queued turn's
     `reason_text` is "Stopped by @name." and its `resume_at` is cleared.
-  - Public activity and stats count only changes and work items, never chats or test chats.
+  - Public activity and stats count only changes and work items, never chats.
   - A budget that doesn't fit says what's left ("doesn't fit in what's left of …: $0.00"), never
     that money was spent. `usd_month` is never `-0`.
-  - A chat's subject `title` is its first message's first line (80 characters), "Chat" or "Test
-    chat" when that's empty; webhook payloads always get "Chat" or "Test chat", so a person's words
-    never leave roll.
+  - A chat's subject `title` is "Chat" (and its `id` null), so a person's words never leave roll.
   - `SessionSummary.held` is the session's oldest held turn (`{reason, text, resume_at}`).
   - Reviewers that are a bot of the repo's owner carry `bot: {id, handle}`. Audit rows carry
     `bot` (`@handle` or null), and an `access` row's repos are full names.
@@ -2372,7 +2438,7 @@ export type BotCredential = "inherit" | CredentialMode;
 export type Teammates = "owner_plan" | "ask_owner" | "asker_plan";
 // A last turn `refused` reads "blocked" (a reason a person can fix), "stopped" (a person decided) or "failed" (§2.3).
 export type DisplayState = "thinking" | "working" | "needs_you" | "blocked" | "done" | "failed" | "stopped";
-export type SubjectKind = "change" | "work" | "chat" | "test";
+export type SubjectKind = "change" | "work" | "chat";
 export type Home =
   | { kind: "machine"; id: string; label: string }
   | { kind: "sandbox"; id: string | null; size: string; label: string };
@@ -2394,12 +2460,18 @@ export interface Bot {
   instructions_rev: number; busy: number; display: DisplayState;
   created_by: string; created_at: number; updated_at: number;
   waiting: { reason: string; text: string; resume_at: number | null } | null; // its oldest held turn's
+  chat?: ChatSummary | null;  // the caller's own chat: null before they wrote; absent in a `bot` event not on their stream
+}
+export interface ChatSummary {
+  id: string; display: DisplayState; updated_at: number;
+  last: { text: string; at: number; from: "bot" | "me" | "roll" } | null; // the first line, plain, ≤ 200 characters
+  unread: number;             // the bot's finished replies and its requests since the person last read it
 }
 export interface ScheduledAskInput { message: string; cron: string; timezone?: string; enabled?: boolean }
 export interface ScheduledAsk {
   id: string; bot: string; message: string; cron: string; timezone: string; enabled: boolean;
   next_run_at: number | null;   // s; null while it's off
-  last: { at: number; session: string; display: DisplayState } | null;
+  last: { at: number; session: string; display: DisplayState } | null; // session: its maker's chat
   note: string | null;          // why it turned itself off
   created_by: string;           // its maker: each run acts within their rights now
   created_at: number; updated_at: number;
@@ -2434,9 +2506,10 @@ export interface AuditEntry { id: number; actor: string; action: string; detail:
 
 export interface Subject { kind: SubjectKind; id: string; repo: string | null; number: number | null; title: string }
 export interface SessionCreate {
-  subject: { kind: "chat" | "test" } | { kind: "change" | "work"; id: string };
+  subject: { kind: "change" | "work"; id: string };   // talking to a bot is its chat: ChatSend
   message: string; model?: string | null; key: string;
 }
+export interface ChatSend { message: string; model?: string | null; key: string } // POST …/chat → Turn
 export interface SessionSummary {
   id: string; bot: string; handle: string; owner: string; subject: Subject; open: boolean;
   ended: "done" | "stopped" | "failed" | "closed" | null; display: DisplayState;
@@ -2449,6 +2522,11 @@ export interface Session extends SessionSummary {
   tracking: string | null; thread_id: string | null; turns: Turn[]; requests: BotRequest[];
   live: SessionLive | null;   // the turn under way, from its home's mirror; null when none
   logs: WorkLog[];            // the latest 10 turns' work, newest first, kept after they end; members only
+}
+export interface Chat extends Session {   // GET …/chat; id null before the first message
+  older: number | null;       // the `before` for the page before this one
+  fresh: { at: number; after: number }[]; // where the person started fresh: after the turn with that seq
+  read_at: number | null; summary: ChatSummary | null;
 }
 export type TurnState =
   | "queued" | "dispatching" | "running" | "waiting" | "held" | "stopping"

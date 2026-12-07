@@ -853,11 +853,11 @@ async fn bots_are_made_changed_and_deleted() {
     assert_eq!(e.json(&["code", "bot", "list", "acme"]).await, json!([]));
 }
 
-/// `roll code bot settings|ask|sessions|stop|estop`: the owner's settings are read and set; a chat opens
-/// a session and the CLI follows its turn to its end (here refused: a sandbox home on a server
-/// without sandboxes, which it says, exit 1);
-/// `--no-wait` prints the session; sessions are listed; a stop answers with the session; an
-/// emergency stop (a bot's, an owner's) refuses the next ask until it's off.
+/// `roll code bot settings|ask|sessions|stop|estop`: the owner's settings are read and set; an ask
+/// is a message in the caller's chat with the bot and the CLI follows its turn to its end (here
+/// refused: a sandbox home on a server without sandboxes, which it says, exit 1); `--no-wait`
+/// prints the chat; sessions list only work; a stop with no session stops the chat, which stays;
+/// an emergency stop (a bot's, an owner's) refuses the next ask until it's off.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_bot_is_asked_listed_and_stopped() {
     let e = env(None).await;
@@ -874,10 +874,11 @@ async fn a_bot_is_asked_listed_and_stopped() {
     assert!(session.starts_with("bss_"), "{session}");
     let err = e.fails(&["code", "bot", "ask", "acme/rev", "and the tests?"], 1).await;
     assert!(err.contains("this server has none"), "it follows the turn to its end: {err}");
+    // Both asks are one chat, which isn't work, and stays when stopped.
     let listed = e.ok(&["code", "bot", "sessions", "acme/rev"]).await;
-    assert!(listed.contains(&session) && listed.lines().count() == 2, "{listed}");
-    let stopped = e.json(&["code", "bot", "stop", "acme/rev", &session]).await;
-    assert_eq!((stopped["id"].as_str(), stopped["open"].as_bool()), (Some(session.as_str()), Some(false)), "{stopped}");
+    assert!(listed.contains("no work yet"), "{listed}");
+    let stopped = e.json(&["code", "bot", "stop", "acme/rev"]).await;
+    assert_eq!((stopped["id"].as_str(), stopped["open"].as_bool(), stopped["turns"].as_array().map(Vec::len)), (Some(session.as_str()), Some(true), Some(2)), "{stopped}");
     // The emergency stop: rev's own, then all of acme's; a turn is refused while one is on.
     assert_eq!(e.json(&["code", "bot", "estop", "acme/rev"]).await["estop"].as_bool(), Some(true));
     let err = e.fails(&["code", "bot", "ask", "acme/rev", "still there?"], 1).await;
@@ -890,7 +891,7 @@ async fn a_bot_is_asked_listed_and_stopped() {
 }
 
 /// `roll code bot schedule`: a person's own bot asked on a schedule (theirs to set up: the
-/// operator's token is refused), changed, run now (the session it opened), turned off and removed.
+/// operator's token is refused), changed, run now (a turn in their chat), turned off and removed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_bot_is_asked_on_a_schedule() {
     let e = env(Some("admin-secret")).await;
@@ -913,7 +914,7 @@ async fn a_bot_is_asked_on_a_schedule() {
     assert_eq!((made["enabled"].as_bool(), made["timezone"].as_str(), made["created_by"].as_str()), (Some(true), Some("Europe/Budapest"), Some("ada")), "{made}");
     assert!(e.ok(&ada(&["code", "bot", "schedule", "ada/helper"])).await.contains("next "));
     let run = e.json(&ada(&["code", "bot", "schedule", "ada/helper", "run", id])).await;
-    assert!(run["id"].as_str().unwrap().starts_with("bss_"), "{run}");
+    assert_eq!((run["origin"].as_str(), run["session"].as_str().map(|s| s.starts_with("bss_"))), (Some("schedule"), Some(true)), "a turn in ada's chat: {run}");
     let off = e.json(&ada(&["code", "bot", "schedule", "ada/helper", "edit", id, "--enabled", "false", "--message", "tidy up, then say so"])).await;
     assert_eq!((off["enabled"].as_bool(), off["next_run_at"].as_i64(), off["message"].as_str()), (Some(false), None, Some("tidy up, then say so")), "{off}");
     assert!(e.ok(&ada(&["code", "bot", "schedule", "ada/helper"])).await.contains(" off "));

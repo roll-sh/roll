@@ -90,32 +90,40 @@ pub(super) struct From<'a> {
     pub key: &'a str,
 }
 
-/// Open a session with `owner/handle` as the person who wrote `text`, bound to the thread.
+/// Ask `owner/handle` as the person who wrote `text`: a message in their chat with the bot
+/// (docs/code/bots.md §2.1), and the thread bound to the bot, so replies there are messages too.
 pub(super) async fn ask(code: &Arc<Code>, from: &From<'_>, (owner, handle): (&str, &str), text: &str) -> Asked {
     let person = match super::product::presser(code, from.install, from.user, from.user_name) {
         Ok(p) => p,
         Err(tell) => return Asked::Tell(tell),
     };
-    let body = json!({ "subject": { "kind": "chat" }, "message": text, "key": format!("{}:{}", from.install.platform.as_str(), from.key) });
-    let (status, v) = code.as_person(&person, Method::POST, &format!("/v1/code/agents/{owner}/bots/{handle}/sessions"), Some(body)).await;
-    let Some(session) = v["id"].as_str().filter(|_| status.is_success()) else { return refused(status, &v, &format!("roll didn't ask @{handle}")) };
+    let body = json!({ "message": text, "key": format!("{}:{}", from.install.platform.as_str(), from.key) });
+    let (status, v) = code.as_person(&person, Method::POST, &format!("/v1/code/agents/{owner}/bots/{handle}/chat"), Some(body)).await;
+    let (Some(session), Some(turn)) = (v["session"].as_str().filter(|_| status.is_success()), v["id"].as_str()) else { return refused(status, &v, &format!("roll didn't ask @{handle}")) };
+    bind(code, from, session, turn)
+}
+
+/// The thread bound to the chat the turn is in, and the turn to the thread (its report goes there);
+/// a turn that ended before that reports now.
+fn bind(code: &Arc<Code>, from: &From<'_>, session: &str, turn: &str) -> Asked {
     let (install, channel, thread) = (from.install.id.clone(), from.channel.to_string(), from.thread.to_string());
     let bound = code.db.write(|c| {
         c.execute(
             "INSERT INTO chat_bot_threads (id, install_id, channel, thread_ts, session_id, created_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (install_id, channel, thread_ts) DO NOTHING",
             params![crate::new_id("cbt"), install, channel, thread, session, code_sql::now_ms()],
         )?;
-        // A turn that ended before the thread was bound reports now.
-        let ended: Vec<String> = c.query("SELECT id FROM bot_turns WHERE session_id = ? AND ended_at IS NOT NULL", [session], |r| r.get(0))?;
-        for t in &ended {
-            queue_report(c, session, t)?;
+        let binding: String = c.query_row("SELECT id FROM chat_bot_threads WHERE install_id = ? AND channel = ? AND thread_ts = ?", params![install, channel, thread], |r| r.get(0))?;
+        c.execute("UPDATE bot_turns SET chat_thread = ? WHERE id = ? AND chat_thread IS NULL", params![binding, turn])?;
+        let ended: bool = c.query_row("SELECT ended_at IS NOT NULL FROM bot_turns WHERE id = ?", [turn], |r| r.get(0))?;
+        if ended {
+            queue_report(c, turn)?;
         }
         Ok(ended)
     });
     match bound {
         Ok(ended) => {
-            for t in ended {
-                send_reports(code, &t);
+            if ended {
+                send_reports(code, turn);
             }
             Asked::Done
         }
@@ -123,7 +131,7 @@ pub(super) async fn ask(code: &Arc<Code>, from: &From<'_>, (owner, handle): (&st
     }
 }
 
-/// A reply in a bound thread: a message to the session, as the person who wrote it.
+/// A reply in a bound thread: a message to the bot in the chat of the person who wrote it.
 pub(super) async fn reply(code: &Arc<Code>, from: &From<'_>, session: &str, text: &str) -> Asked {
     let person = match super::product::presser(code, from.install, from.user, from.user_name) {
         Ok(p) => p,
@@ -138,14 +146,11 @@ pub(super) async fn reply(code: &Arc<Code>, from: &From<'_>, session: &str, text
         return Asked::Done;
     };
     let body = json!({ "message": text, "key": format!("{}:{}", from.install.platform.as_str(), from.key) });
-    let (status, v) = code.as_person(&person, Method::POST, &format!("/v1/code/agents/{owner}/bots/{handle}/sessions/{session}/messages"), Some(body)).await;
-    if status.is_success() {
-        return Asked::Done;
+    let (status, v) = code.as_person(&person, Method::POST, &format!("/v1/code/agents/{owner}/bots/{handle}/chat"), Some(body)).await;
+    match (v["session"].as_str().filter(|_| status.is_success()), v["id"].as_str()) {
+        (Some(chat), Some(turn)) => bind(code, from, chat, turn),
+        _ => refused(status, &v, &format!("roll didn't pass that on to @{handle}")),
     }
-    if v["code"] == "session_closed" {
-        return Asked::Tell(format!("This conversation with @{handle} has ended: mention @{handle} again to start another."));
-    }
-    refused(status, &v, &format!("roll didn't pass that on to @{handle}"))
 }
 
 fn refused(status: StatusCode, v: &Value, what: &str) -> Asked {
@@ -156,12 +161,13 @@ fn refused(status: StatusCode, v: &Value, what: &str) -> Asked {
     Asked::Tell(format!("{what}: {why}"))
 }
 
-/// In the write that ends a turn: its report, queued for the thread the session is bound to.
-pub(crate) fn queue_report(c: &Conn<'_>, session: &str, turn: &str) -> code_sql::Result<()> {
+/// In the write that ends a turn: its report, queued for the Slack or Discord thread it was asked
+/// from (`bot_turns.chat_thread`).
+pub(crate) fn queue_report(c: &Conn<'_>, turn: &str) -> code_sql::Result<()> {
     let bound: Option<(String, String, String, String)> = c
         .query_row(
-            "SELECT t.install_id, i.platform, t.channel, t.thread_ts FROM chat_bot_threads t JOIN chat_installs i ON i.id = t.install_id WHERE t.session_id = ?",
-            [session],
+            "SELECT t.install_id, i.platform, t.channel, t.thread_ts FROM bot_turns bt JOIN chat_bot_threads t ON t.id = bt.chat_thread JOIN chat_installs i ON i.id = t.install_id WHERE bt.id = ?",
+            [turn],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
@@ -177,26 +183,25 @@ pub(crate) fn queue_report(c: &Conn<'_>, session: &str, turn: &str) -> code_sql:
 
 /// A platform's `bold` and `escape`.
 type Markup = (fn(&str) -> String, fn(&str) -> String);
-/// A turn's state, reason, report, bot handle, owner name and session.
-type ReportRow = (String, Option<String>, Option<String>, String, String, String);
+/// A turn's state, reason, report, bot handle and owner name.
+type ReportRow = (String, Option<String>, Option<String>, String, String);
 
 /// What a turn's report says in chat, as `bold` and `escape` write it for the platform: who, the
-/// bot's summary (or why it didn't get there), what it changed, what it left, and the session's
-/// page.
+/// bot's summary (or why it didn't get there), what it changed, what it left, and the bot's page.
 fn report_text(code: &Code, turn: &str, (bold, escape): Markup, max: usize) -> Option<String> {
     let row: Option<ReportRow> = code
         .db
         .sql()
         .query_row(
-            "SELECT t.state, t.reason_text, t.report, b.handle, o.name, s.id FROM bot_turns t JOIN bot_sessions s ON s.id = t.session_id \
+            "SELECT t.state, t.reason_text, t.report, b.handle, o.name FROM bot_turns t JOIN bot_sessions s ON s.id = t.session_id \
              JOIN bots b ON b.id = s.bot_id JOIN owners o ON o.id = b.owner_id WHERE t.id = ?",
             [turn],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()
         .ok()
         .flatten();
-    let (state, reason, report, handle, owner, session) = row?;
+    let (state, reason, report, handle, owner) = row?;
     let report: Value = report.and_then(|r| serde_json::from_str(&r).ok()).unwrap_or(Value::Null);
     let mut lines = Vec::new();
     match report["summary"].as_str().filter(|s| !s.trim().is_empty()) {
@@ -223,7 +228,8 @@ fn report_text(code: &Code, turn: &str, (bold, escape): Markup, max: usize) -> O
         text.truncate(cut);
         text.push('…');
     }
-    let url = format!("{}/app/bots/{owner}/{handle}/sessions/{session}", code.config.web_url.trim_end_matches('/'));
+    // A thread's turns are its person's chat with the bot: the bot's page opens on it.
+    let url = format!("{}/app/bots/{owner}/{handle}", code.config.web_url.trim_end_matches('/'));
     Some(format!("{}: {text}\n{url}", bold(&format!("@{handle}"))))
 }
 

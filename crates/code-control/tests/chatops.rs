@@ -1216,8 +1216,8 @@ async fn a_slack_mention_of_a_bot_starts_a_turn() {
     assert!(told("UADA")[0].contains("chat-link?code="), "{:?}", told("UADA"));
     assert!(sessions().is_empty());
 
-    // Linked (as the product cards' test does it, by the person signed in): the mention opens a
-    // session as ada, acme's member, and its report comes back to the thread.
+    // Linked (as the product cards' test does it, by the person signed in): the mention is a
+    // message in ada's chat with the bot, as acme's member, and its report comes back to the thread.
     w.a.code.db.sql().execute("INSERT INTO chat_people (id, install_id, user_id, account, linked_at) VALUES ('chl_1', ?, 'UADA', 'usr_ada', 0)", [install.as_str()]).unwrap();
     people.owners.lock().insert("usr_ada".into(), ada.clone());
     assert_eq!(send(&w.a, said("Ev3", "UADA", "<@UBOT> @bot look at the login page", None, "1.3")).await.0, StatusCode::OK);
@@ -1236,9 +1236,9 @@ async fn a_slack_mention_of_a_bot_starts_a_turn() {
     }
     let report = reported().remove(0);
     let text = report["text"].as_str().unwrap();
-    assert!(text.starts_with("*@bot*: ") && text.contains(&format!("/app/bots/acme/bot/sessions/{session}")), "{text}");
+    assert!(text.starts_with("*@bot*: ") && text.ends_with("/app/bots/acme/bot"), "{text}");
 
-    // A reply in the thread is a message to the session, as whoever wrote it; the same reply
+    // A reply in the thread is a message in the chat of whoever wrote it; the same reply
     // delivered twice (its mention and its message) is one.
     send(&w.a, said("Ev4", "UADA", "<@UBOT> and the signup page", Some("1.3"), "1.4")).await;
     send(&w.a, said("Ev5", "UADA", "<@UBOT> and the signup page", Some("1.3"), "1.4")).await;

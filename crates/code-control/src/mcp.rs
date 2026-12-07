@@ -537,6 +537,8 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("mentionable", "GET", "/v1/code/repos/{owner}/{repo}/mentionable"),
     ("bot_session", "GET", "/v1/code/agents/{owner}/bots/{handle}/sessions/{id}"),
     ("ask_bot", "POST", "/v1/code/agents/{owner}/bots/{handle}/sessions"),
+    ("bot_chat", "GET", "/v1/code/agents/{owner}/bots/{handle}/chat"),
+    ("chat_bot", "POST", "/v1/code/agents/{owner}/bots/{handle}/chat"),
     ("message_bot", "POST", "/v1/code/agents/{owner}/bots/{handle}/sessions/{id}/messages"),
     ("stop_bot_session", "POST", "/v1/code/agents/{owner}/bots/{handle}/sessions/{id}/stop"),
     ("report", "POST", "/v1/code/agents/{owner}/bots/{handle}/sessions/{id}/report"),
@@ -899,13 +901,29 @@ fn every_tool() -> Vec<Value> {
         tool(
             "ask_bot",
             "Ask a bot",
-            "Open a session with a bot: a chat, or on a change or an issue you may write (subject). Its turn runs on the bot's home and reports back; follow it with bot_session. The same key again answers the same session.",
+            "Put a bot to work on a change or an issue you may write (subject). Its turn runs on the bot's home and reports back on the subject; follow it with bot_session. The same key again answers the same session. To talk to a bot, use chat_bot.",
             json!({
                 "owner": s("Owner of the bot"), "bot": s("The bot's handle"),
-                "subject": json!({ "type": "object", "description": "{\"kind\": \"chat\"}, or {\"kind\": \"change\" | \"work\", \"id\": …}" }),
+                "subject": json!({ "type": "object", "description": "{\"kind\": \"change\" | \"work\", \"id\": …}" }),
                 "message": s("What you ask it"), "model": s("A model id for this turn (default: the bot's)"), "key": s("Idempotency key"),
             }),
             &["owner", "bot", "subject", "message", "key"],
+            false,
+        ),
+        tool(
+            "bot_chat",
+            "Read your chat with a bot",
+            "Your one ongoing chat with a bot, newest page of turns first: each turn's message, state and the bot's reply, its open requests, and where you started fresh. older is the cursor for the page before (pass it as before).",
+            json!({ "owner": s("Owner of the bot"), "bot": s("The bot's handle"), "before": int("Turns before this seq (the last page's older)"), "limit": int("At most this many turns (default 30, at most 100)") }),
+            &["owner", "bot"],
+            true,
+        ),
+        tool(
+            "chat_bot",
+            "Message a bot",
+            "Say something in your chat with a bot. While your turn runs it steers that turn; otherwise it's the next turn, continuing the same conversation. Follow it with bot_chat. The same key again answers the same turn.",
+            json!({ "owner": s("Owner of the bot"), "bot": s("The bot's handle"), "message": s("What you say"), "model": s("A model id for this turn (default: the bot's)"), "key": s("Idempotency key") }),
+            &["owner", "bot", "message", "key"],
             false,
         ),
         tool(
@@ -1757,6 +1775,17 @@ async fn run(c: &Call<'_>, name: &str, args: &Value) -> std::result::Result<Outc
             let owner = c.owner(args)?;
             let bot = str_arg(args, "bot").ok_or_else(|| fail("bot is required (its handle)"))?;
             pass(c.post(&format!("/v1/code/agents/{}/bots/{}/sessions", seg(owner), seg(bot)), body_of(args, &["owner", "bot"])).await)
+        }
+        "bot_chat" => {
+            let owner = c.owner(args)?;
+            let bot = str_arg(args, "bot").ok_or_else(|| fail("bot is required (its handle)"))?;
+            let q = query(&[("before", opt(args, "before")), ("limit", opt(args, "limit"))]);
+            pass(c.get(&format!("/v1/code/agents/{}/bots/{}/chat{q}", seg(owner), seg(bot))).await)
+        }
+        "chat_bot" => {
+            let owner = c.owner(args)?;
+            let bot = str_arg(args, "bot").ok_or_else(|| fail("bot is required (its handle)"))?;
+            pass(c.post(&format!("/v1/code/agents/{}/bots/{}/chat", seg(owner), seg(bot)), body_of(args, &["owner", "bot"])).await)
         }
         "message_bot" | "stop_bot_session" | "report" => {
             let owner = c.owner(args)?;

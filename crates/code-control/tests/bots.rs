@@ -284,8 +284,7 @@ async fn a_writers_mention_acks_in_its_own_request() {
 
     // A chat with it (in acme/web, which bo reads) is nobody else's: its public page shows the
     // change and the issue only.
-    let chat = json!({ "subject": { "kind": "chat" }, "message": "hi", "key": "chat-1" });
-    assert_eq!(w.as_person("ana", "POST", "/v1/code/agents/acme/bots/rev/sessions", Some(chat)).await.0, StatusCode::CREATED);
+    w.chat("ana", "chat-1").await;
     let (_, did) = w.as_person("bo", "GET", "/v1/code/owners/acme/bots/rev/activity", None).await;
     let mut kinds: Vec<&str> = did.as_array().unwrap().iter().map(|a| a["subject"]["kind"].as_str().unwrap()).collect();
     kinds.sort();
@@ -662,32 +661,144 @@ async fn stop_interrupts_and_says_what_was_kept() {
 }
 
 /// §7.6: a run that ends without the bot's report fails, saying what its last step was. Here
-/// it's a chat (`POST …/sessions`), which runs the same way as a mention.
+/// it's a chat (`POST …/chat`), which runs the same way as a mention. Its person's row of the bot
+/// says so, unread until they've read it (`…/chat/read`); nobody else's row has their chat.
 #[tokio::test]
 async fn a_run_without_its_report_fails_visibly() {
     let w = world().await;
     w.a.code.automations.set_tick(std::time::Duration::from_millis(50));
     let url = w.a.serve().await;
     let home = Home::start(&w, &url).await;
-    let body = json!({ "subject": { "kind": "chat" }, "message": "what does the retry loop do?", "key": "q1" });
-    let (s, v) = w.as_person("ana", "POST", "/v1/code/agents/acme/bots/rev/sessions", Some(body.clone())).await;
-    assert_eq!((s, v["subject"]["kind"].as_str(), v["turns"][0]["origin"].as_str()), (StatusCode::CREATED, Some("chat"), Some("chat")), "{v}");
-    let session = v["id"].as_str().unwrap().to_string();
-    let (s, again) = w.as_person("ana", "POST", "/v1/code/agents/acme/bots/rev/sessions", Some(body)).await;
-    assert_eq!((s, again["id"].as_str()), (StatusCode::OK, Some(session.as_str())), "the same key, the same session");
+    let body = json!({ "message": "what does the retry loop do?", "key": "q1" });
+    let (s, v) = w.as_person("ana", "POST", "/v1/code/agents/acme/bots/rev/chat", Some(body.clone())).await;
+    assert_eq!((s, v["origin"].as_str(), v["seq"].as_i64()), (StatusCode::CREATED, Some("chat"), Some(1)), "{v}");
+    let turn = v["id"].as_str().unwrap().to_string();
+    let (s, again) = w.as_person("ana", "POST", "/v1/code/agents/acme/bots/rev/chat", Some(body)).await;
+    assert_eq!((s, again["id"].as_str()), (StatusCode::OK, Some(turn.as_str())), "the same key, the same turn");
     let (_, _, prompt, _, _) = started(&home.nth("bot.start", 1).await);
     assert!(prompt.contains("what does the retry loop do?"), "{prompt}");
     home.node("thr_bot1", 1, 1, json!({ "type": "message", "text": "I looked around the retry loop." }));
     home.finish("thr_bot1", 1, "completed");
-    let v = w.session_until(&session, "failed", |v| v["turns"][0]["state"] == "failed").await;
-    assert_eq!(
-        (v["turns"][0]["reason"].as_str(), v["turns"][0]["reason_text"].as_str(), v["display"].as_str()),
-        (Some("no_report"), Some("Failed: @rev stopped without saying what it did. Its last step was: I looked around the retry loop."), Some("failed")),
-        "{v}"
-    );
-    // The bot's list of sessions says why, without the turns.
-    let (_, list) = w.a.req("GET", "/v1/code/agents/acme/bots/rev/sessions", None, A).await;
-    assert_eq!(list[0]["halted"], json!({ "state": "failed", "reason": "no_report", "text": v["turns"][0]["reason_text"] }), "{list}");
+    let t = w.turn_until("ana", &turn, "failed", |t| t["state"] == "failed").await;
+    let said = "Failed: @rev stopped without saying what it did. Its last step was: I looked around the retry loop.";
+    assert_eq!((t["reason"].as_str(), t["reason_text"].as_str()), (Some("no_report"), Some(said)), "{t}");
+    // Ana's row of rev says why, unread; reading it is once, and again is nothing new.
+    let (_, rev) = w.as_person("ana", "GET", "/v1/code/agents/acme/bots/rev", None).await;
+    let chat = &rev["chat"];
+    assert_eq!((chat["last"]["from"].as_str(), chat["last"]["text"].as_str(), chat["unread"].as_i64(), chat["display"].as_str()), (Some("roll"), Some(said), Some(1), Some("failed")), "{rev}");
+    for _ in 0..2 {
+        assert_eq!(w.as_person("ana", "POST", "/v1/code/agents/acme/bots/rev/chat/read", None).await.0, StatusCode::NO_CONTENT);
+    }
+    let (_, list) = w.as_person("ana", "GET", "/v1/code/agents/acme/bots", None).await;
+    assert_eq!(list[0]["chat"]["unread"].as_i64(), Some(0), "{list}");
+    let (_, bo) = w.as_person("bo", "GET", "/v1/code/agents/acme/bots", None).await;
+    assert_eq!(bo[0]["chat"], Value::Null, "Bo hasn't written to rev: {bo}");
+}
+
+/// §2.1: a person's chat with a bot is one, and goes on. A stop ends the turn, not the chat, and a
+/// failed turn doesn't either: each next message is a turn in the same chat, on the same
+/// conversation (`bot.start` on its thread). When the conversation can't go on (here the bot's
+/// home moved), the next turn starts a new one told what was said lately.
+#[tokio::test]
+async fn one_chat_goes_on_through_a_stop_and_a_failure() {
+    let w = world().await;
+    w.a.code.automations.set_tick(std::time::Duration::from_millis(50));
+    let url = w.a.serve().await;
+    let home = Home::start(&w, &url).await;
+    let (chat, first) = w.say("ana", "what does the retry loop do?", "m1").await;
+    let (_, thread, _, _, token) = started(&home.nth("bot.start", 1).await);
+    assert_eq!(thread, None, "a new conversation");
+    assert_eq!(w.report(&chat, &token, json!({ "status": "done", "summary": "It backs off exponentially." })).await, StatusCode::NO_CONTENT);
+    home.finish("thr_bot1", 1, "completed");
+    w.turn_until("ana", &first, "the first done", |t| t["state"] == "done").await;
+    // The second goes on in the same conversation, and Ana stops it: the chat stays.
+    let (same, second) = w.say("ana", "and the jitter?", "m2").await;
+    assert_eq!(same, chat, "one chat");
+    let (_, thread, prompt, _, _) = started(&home.nth("bot.start", 2).await);
+    assert_eq!(thread.as_deref(), Some("thr_bot1"), "the same conversation");
+    assert!(prompt.contains("and the jitter?") && !prompt.contains("Earlier in this chat"), "{prompt}");
+    w.turn_until("ana", &second, "the second running", |t| t["state"] == "running").await;
+    let (s, v) = w.as_person("ana", "POST", "/v1/code/agents/acme/bots/rev/chat/stop", None).await;
+    assert_eq!((s, v["id"].as_str()), (StatusCode::OK, Some(chat.as_str())), "{v}");
+    home.nth("run.interrupt", 1).await;
+    let v = w.chat_until("ana", "the second stopped", |v| v["turns"][1]["state"] == "stopped").await;
+    assert_eq!((v["open"].as_bool(), v["display"].as_str()), (Some(true), Some("stopped")), "{v}");
+    // The third fails; the fourth still goes on in the conversation.
+    let (_, third) = w.say("ana", "try once more", "m3").await;
+    let (_, thread, _, _, _) = started(&home.nth("bot.start", 3).await);
+    assert_eq!(thread.as_deref(), Some("thr_bot1"));
+    home.finish("thr_bot1", 3, "failed");
+    w.turn_until("ana", &third, "the third failed", |t| t["state"] == "failed").await;
+    let (same, fourth) = w.say("ana", "what did you find?", "m4").await;
+    assert_eq!(same, chat);
+    let (_, thread, _, _, token) = started(&home.nth("bot.start", 4).await);
+    assert_eq!(thread.as_deref(), Some("thr_bot1"), "a failure doesn't end the conversation");
+    assert_eq!(w.report(&chat, &token, json!({ "status": "done", "summary": "Nothing new." })).await, StatusCode::NO_CONTENT);
+    home.finish("thr_bot1", 4, "completed");
+    w.turn_until("ana", &fourth, "the fourth done", |t| t["state"] == "done").await;
+    // rev's home moves: that conversation is gone, and the next starts one told the chat so far.
+    let moved = Home::connect(&w, &url, "acme").await;
+    assert_eq!(w.a.req("PATCH", "/v1/code/agents/acme/bots/rev", Some(json!({ "home": { "kind": "machine", "id": moved.machine } })), A).await.0, StatusCode::OK);
+    let (same, _) = w.say("ana", "remind me", "m5").await;
+    assert_eq!(same, chat);
+    let (_, thread, prompt, _, _) = started(&moved.nth("bot.start", 1).await);
+    assert_eq!(thread, None, "a new conversation");
+    assert!(prompt.contains("Earlier in this chat") && prompt.contains("It backs off exponentially.") && prompt.contains("@ana said:\nwhat did you find?"), "{prompt}");
+    let (_, v) = w.as_person("ana", "GET", "/v1/code/agents/acme/bots/rev/chat", None).await;
+    assert_eq!(v["turns"].as_array().map(Vec::len), Some(5), "{v}");
+}
+
+/// §2.1, §10.6: two people's chats with one bot are two, each its own person's: neither reads the
+/// other's (not as an org admin, not by its id), and a bot's row carries only the caller's own.
+#[tokio::test]
+async fn two_peoples_chats_with_a_bot_are_their_own() {
+    let w = world().await;
+    let (ana, _) = w.say("ana", "hi from ana", "a1").await;
+    let (bo, _) = w.say("bo", "hi from bo", "b1").await;
+    assert_ne!(ana, bo);
+    w.admin("ana", true);
+    let (_, mine) = w.as_person("ana", "GET", "/v1/code/agents/acme/bots/rev/chat", None).await;
+    assert_eq!((mine["id"].as_str(), mine["turns"].as_array().map(Vec::len), mine["turns"][0]["message"].as_str()), (Some(ana.as_str()), Some(1), Some("hi from ana")), "{mine}");
+    let (_, his) = w.as_person("bo", "GET", "/v1/code/agents/acme/bots/rev/chat", None).await;
+    assert_eq!((his["id"].as_str(), his["turns"][0]["message"].as_str()), (Some(bo.as_str()), Some("hi from bo")), "{his}");
+    // Bo's chat isn't a session anyone else opens, and isn't in the bot's work.
+    assert_eq!(w.as_person("ana", "GET", &format!("/v1/code/agents/acme/bots/rev/sessions/{bo}"), None).await.0, StatusCode::NOT_FOUND);
+    let (_, work) = w.as_person("ana", "GET", "/v1/code/agents/acme/bots/rev/sessions", None).await;
+    assert_eq!(work, json!([]), "chats aren't work");
+    // Each one's row: their own last line, said by them.
+    for (who, said) in [("ana", "hi from ana"), ("bo", "hi from bo")] {
+        let (_, list) = w.as_person(who, "GET", "/v1/code/agents/acme/bots", None).await;
+        assert_eq!((list[0]["chat"]["last"]["text"].as_str(), list[0]["chat"]["last"]["from"].as_str()), (Some(said), Some("me")), "{who}: {list}");
+    }
+    // A chat can't be opened as a session any more.
+    let (s, v) = w.as_person("ana", "POST", "/v1/code/agents/acme/bots/rev/sessions", Some(json!({ "subject": { "kind": "chat" }, "message": "x", "key": "x" }))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+}
+
+/// §2.1: starting fresh: the next turn begins a new conversation with nothing said before, and the
+/// transcript stays, marked where. A second fresh start with nothing run since is the same one.
+#[tokio::test]
+async fn starting_fresh_begins_a_new_conversation() {
+    let w = world().await;
+    w.a.code.automations.set_tick(std::time::Duration::from_millis(50));
+    let url = w.a.serve().await;
+    let home = Home::start(&w, &url).await;
+    let (chat, first) = w.say("ana", "what does the retry loop do?", "f1").await;
+    let (_, _, _, branch, token) = started(&home.nth("bot.start", 1).await);
+    assert_eq!(w.report(&chat, &token, json!({ "status": "done", "summary": "It backs off." })).await, StatusCode::NO_CONTENT);
+    home.finish("thr_bot1", 1, "completed");
+    w.turn_until("ana", &first, "the first done", |t| t["state"] == "done").await;
+    for _ in 0..2 {
+        let (s, v) = w.as_person("ana", "POST", "/v1/code/agents/acme/bots/rev/chat/fresh", None).await;
+        assert_eq!((s, v["fresh"].as_array().map(Vec::len), v["fresh"][0]["after"].as_i64()), (StatusCode::OK, Some(1), Some(1)), "{v}");
+    }
+    let (_, second) = w.say("ana", "start over: what's in web?", "f2").await;
+    let (_, thread, prompt, fresh_branch, _) = started(&home.nth("bot.start", 2).await);
+    assert_eq!(thread, None, "a new conversation");
+    assert!(!prompt.contains("Earlier in this chat") && !prompt.contains("It backs off."), "{prompt}");
+    assert!(fresh_branch.starts_with(&format!("{branch}-")), "a branch of its own (the last conversation's worktree keeps {branch}): {fresh_branch}");
+    let v = w.chat_until("ana", "the second running", |v| v["turns"][1]["id"] == second.as_str() && v["turns"][1]["state"] == "running").await;
+    assert_eq!(v["turns"][0]["id"].as_str(), Some(first.as_str()), "nothing deleted: {v}");
 }
 
 // ── slice 5: delegating, reviews, checks ──
@@ -907,23 +1018,19 @@ async fn every_turn_records_the_setting_that_chose_its_credential() {
     for (i, (credential, settings, mode, by, state, on)) in cases.into_iter().enumerate() {
         assert_eq!(w.a.req("PATCH", bot, Some(json!({ "credential": credential })), A).await.0, StatusCode::OK);
         w.settings(settings).await;
-        let body = json!({ "subject": { "kind": "chat" }, "message": "what does the retry loop do?", "key": format!("case{i}") });
-        let (s, v) = w.as_person("ana", "POST", &format!("{bot}/sessions"), Some(body)).await;
-        assert_eq!(s, StatusCode::CREATED, "{v}");
-        let session = v["id"].as_str().unwrap().to_string();
-        let v = w.session_until(&session, &format!("case {i} {state}"), |v| v["turns"][0]["state"] == state).await;
-        let t = &v["turns"][0];
-        assert_eq!((t["credential"]["mode"].as_str(), t["credential"]["decided_by"].as_str()), (Some(mode), Some(by)), "case {i}: {v}");
-        assert_eq!(t["home"]["id"].as_str(), on.map(String::as_str), "case {i}: {v}");
-        if state == "running" {
-            assert_eq!(w.as_person("ana", "POST", &format!("{bot}/sessions/{session}/stop"), Some(json!({}))).await.0, StatusCode::OK);
-            w.session_until(&session, "stopped", |v| v["turns"][0]["state"] == "stopped").await;
-        } else {
-            assert_eq!((t["reason"].as_str(), v["display"].as_str()), (Some("no_pool"), Some("blocked")), "{v}");
+        let (_, turn) = w.chat("ana", &format!("case{i}")).await;
+        let t = w.turn_until("ana", &turn, &format!("case {i} {state}"), |t| t["state"] == state).await;
+        assert_eq!((t["credential"]["mode"].as_str(), t["credential"]["decided_by"].as_str()), (Some(mode), Some(by)), "case {i}: {t}");
+        assert_eq!(t["home"]["id"].as_str(), on.map(String::as_str), "case {i}: {t}");
+        if state != "running" {
+            let v = w.chat_until("ana", "blocked", |v| v["display"] == "blocked").await;
+            assert_eq!(t["reason"].as_str(), Some("no_pool"), "{v}");
+        }
+        assert_eq!(w.as_person("ana", "POST", &format!("{bot}/chat/stop"), None).await.0, StatusCode::OK);
+        let t = w.turn_until("ana", &turn, "stopped", |t| t["state"] == "stopped").await;
+        if state != "running" {
             // Stopped while held: its words are the stop's, not the hold's.
-            assert_eq!(w.as_person("ana", "POST", &format!("{bot}/sessions/{session}/stop"), Some(json!({}))).await.0, StatusCode::OK);
-            let v = w.session_until(&session, "stopped", |v| v["turns"][0]["state"] == "stopped").await;
-            assert_eq!(v["turns"][0]["reason_text"].as_str(), Some("Stopped by @ana."), "{v}");
+            assert_eq!(t["reason_text"].as_str(), Some("Stopped by @ana."), "{t}");
         }
     }
     assert_eq!(w.a.req("PUT", "/v1/code/agents/acme/bots/settings", Some(json!({ "default_credential": "pool" })), A).await.1["code"].as_str(), Some("no_pool"));
@@ -1148,12 +1255,36 @@ impl Home {
 }
 
 impl World {
-    /// A chat with rev, asked by `who`: its session.
-    async fn chat(&self, who: &str, key: &str) -> String {
-        let body = json!({ "subject": { "kind": "chat" }, "message": "what does the retry loop do?", "key": key });
-        let (s, v) = self.as_person(who, "POST", "/v1/code/agents/acme/bots/rev/sessions", Some(body)).await;
+    /// `who` says `message` to rev in their chat with it: (the chat, the turn).
+    async fn say(&self, who: &str, message: &str, key: &str) -> (String, String) {
+        let (s, v) = self.as_person(who, "POST", "/v1/code/agents/acme/bots/rev/chat", Some(json!({ "message": message, "key": key }))).await;
         assert_eq!(s, StatusCode::CREATED, "{v}");
-        v["id"].as_str().unwrap().to_string()
+        (v["session"].as_str().unwrap().to_string(), v["id"].as_str().unwrap().to_string())
+    }
+
+    /// `who` asks rev something in their chat: (the chat, the turn).
+    async fn chat(&self, who: &str, key: &str) -> (String, String) {
+        self.say(who, "what does the retry loop do?", key).await
+    }
+
+    /// `who`'s chat with rev, as they read it, once `f` holds.
+    async fn chat_until(&self, who: &str, what: &str, f: impl Fn(&Value) -> bool) -> Value {
+        let deadline = tokio::time::Instant::now() + PATIENCE;
+        loop {
+            let (_, v) = self.as_person(who, "GET", "/v1/code/agents/acme/bots/rev/chat", None).await;
+            if f(&v) {
+                return v;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "{what}: {v}");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    /// The turn `turn` of `who`'s chat with rev, once `f` holds of it.
+    async fn turn_until(&self, who: &str, turn: &str, what: &str, f: impl Fn(&Value) -> bool) -> Value {
+        let find = |v: &Value| v["turns"].as_array().and_then(|l| l.iter().find(|t| t["id"] == turn).cloned());
+        let v = self.chat_until(who, what, |v| find(v).is_some_and(|t| f(&t))).await;
+        find(&v).unwrap()
     }
 }
 
@@ -1270,7 +1401,8 @@ async fn a_question_the_provider_asks_is_answered_from_needs_you() {
     send(&home.out, &home.seq, vec![request("req_2", "resolved", approval, canvas), thread_json(thread, "running", Some(run), 1)]);
     w.needs_you(0).await;
     let v = w.session_until(&session, "both answered", |v| v["requests"].as_array().is_some_and(|l| l.len() == 2 && l.iter().all(|r| r["state"] == "answered"))).await;
-    assert_eq!((v["requests"][1]["answer"]["option"].as_str(), v["requests"][1]["answered_by"].as_str()), (Some("accept"), Some("ana")), "{v}");
+    let canvas = v["requests"].as_array().unwrap().iter().find(|r| r["kind"] == "approval").unwrap();
+    assert_eq!((canvas["answer"]["option"].as_str(), canvas["answered_by"].as_str()), (Some("accept"), Some("ana")), "{v}");
     assert_eq!(home.sent("request.respond").len(), 1, "the canvas answered the second");
 }
 
@@ -1289,33 +1421,31 @@ async fn money_is_reserved_before_dispatch() {
     let (s, v) = w.a.req("PATCH", bot, Some(json!({ "credential": "endpoint", "endpoint_id": "ep", "budget": { "monthly_usd": 0.75 } })), A).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     let reserved = |turn: &str| -> Option<f64> { w.a.code.db.sql().query_row("SELECT usd FROM bot_reservations WHERE turn_id = ?", [turn], |r| r.get(0)).ok() };
-    let first = w.chat("ana", "one").await;
+    let (first, turn1) = w.chat("ana", "one").await;
     let (_, _, _, _, token) = started(&home.nth("bot.start", 1).await);
-    let v = w.session_until(&first, "the first running", |v| v["turns"][0]["state"] == "running").await;
-    let turn1 = v["turns"][0]["id"].as_str().unwrap().to_string();
+    w.turn_until("ana", &turn1, "the first running", |t| t["state"] == "running").await;
     assert_eq!(reserved(&turn1), Some(0.5), "reserved before it was dispatched");
-    // A second would pass $0.75 with the first's $0.50 reserved: it waits.
-    let second = w.chat("ana", "two").await;
-    let v = w.session_until(&second, "the second held", |v| v["turns"][0]["reason"] == "budget").await;
+    // A second (Bo's) would pass $0.75 with the first's $0.50 reserved: it waits.
+    let (_, turn2) = w.chat("bo", "two").await;
+    let t = w.turn_until("bo", &turn2, "the second held", |t| t["reason"] == "budget").await;
     let month = chrono::Utc::now().format("%B").to_string();
     assert_eq!(
-        (v["turns"][0]["state"].as_str(), v["turns"][0]["reason_text"].as_str()),
+        (t["state"].as_str(), t["reason_text"].as_str()),
         (Some("held"), Some(format!("@rev's next turn (about $0.50) doesn't fit in what's left of its $0.75 for {month}: $0.25. An admin can raise it in @rev → Budget.").as_str())),
-        "{v}"
+        "{t}"
     );
-    let turn2 = v["turns"][0]["id"].as_str().unwrap().to_string();
     assert_eq!(reserved(&turn2), None);
     // The first ends having cost $0.60: its reservation goes, its cost stays.
     assert_eq!(w.a.req("POST", &format!("{bot}/sessions/{first}/report"), Some(json!({ "status": "done", "summary": "It backs off." })), Some(&token)).await.0, StatusCode::NO_CONTENT);
     home.finish_costing("thr_bot1", 1, 0.6);
-    let v = w.session_until(&first, "the first done", |v| v["turns"][0]["state"] == "done").await;
-    assert_eq!(reserved(&turn1), None, "{v}");
+    let t = w.turn_until("ana", &turn1, "the first done", |t| t["state"] == "done").await;
+    assert_eq!(reserved(&turn1), None, "{t}");
     let (_, b) = w.a.req("GET", bot, None, A).await;
     assert_eq!(b["usd_month"].as_f64(), Some(0.6), "{b}");
     // Raised: the held turn starts, reserving what turns cost.
     assert_eq!(w.a.req("PATCH", bot, Some(json!({ "budget": { "monthly_usd": 5.0 } })), A).await.0, StatusCode::OK);
     home.nth("bot.start", 2).await;
-    w.session_until(&second, "the second running", |v| v["turns"][0]["state"] == "running").await;
+    w.turn_until("bo", &turn2, "the second running", |t| t["state"] == "running").await;
     assert_eq!(reserved(&turn2), Some(0.6));
     // The month's usage: both turns ran on the key, the first's cost and tokens counted.
     let (_, u) = w.a.req("GET", &format!("{bot}/usage"), None, A).await;
@@ -1333,44 +1463,45 @@ async fn emergency_stop_stops_every_session() {
     w.a.code.automations.set_tick(std::time::Duration::from_millis(50));
     let url = w.a.serve().await;
     let home = Home::start(&w, &url).await;
-    let sessions = [w.chat("ana", "one").await, w.chat("ana", "two").await];
+    let chats = [("ana", w.chat("ana", "one").await.1), ("bo", w.chat("bo", "two").await.1)];
     home.nth("bot.start", 2).await;
-    let third = w.chat("ana", "three").await;
+    let (_, third) = w.mention("ana", "@rev make the retry test pass").await;
     let v = w.session_until(&third, "the third waits for acme's plan", |v| v["turns"][0]["reason"] == "plan_busy").await;
     assert_eq!(v["turns"][0]["reason_text"].as_str(), Some("@acme's Claude plan already has 2 bot sessions running."), "{v}");
     // Bo (a reader) pulls acme's emergency stop.
     let (s, v) = w.as_person("bo", "POST", "/v1/code/agents/acme/bots/estop", Some(json!({ "on": true }))).await;
     assert_eq!((s, v["estop"].as_bool(), v["estop_by"].as_str()), (StatusCode::OK, Some(true), Some("bo")), "{v}");
     home.nth("run.interrupt", 2).await;
-    for s in sessions.iter().chain([&third]) {
-        let v = w.session_until(s, "stopped", |v| v["turns"][0]["state"] == "stopped").await;
-        assert_eq!((v["open"].as_bool(), v["ended"].as_str()), (Some(false), Some("stopped")), "{v}");
+    for (who, turn) in &chats {
+        w.turn_until(who, turn, "stopped", |t| t["state"] == "stopped").await;
     }
-    let refused = w.chat("ana", "four").await;
-    let v = w.session_until(&refused, "refused", |v| v["turns"][0]["state"] == "refused").await;
-    assert_eq!(v["turns"][0]["reason"].as_str(), Some("estop"), "{v}");
-    assert!(v["turns"][0]["reason_text"].as_str().unwrap().contains("Bots are stopped for acme. An admin can turn them back on in Settings → Bots."), "{v}");
+    let v = w.session_until(&third, "stopped", |v| v["turns"][0]["state"] == "stopped").await;
+    assert_eq!((v["open"].as_bool(), v["ended"].as_str()), (Some(false), Some("stopped")), "work ends; a chat doesn't: {v}");
+    let (_, refused) = w.chat("ana", "four").await;
+    let t = w.turn_until("ana", &refused, "refused", |t| t["state"] == "refused").await;
+    assert_eq!(t["reason"].as_str(), Some("estop"), "{t}");
+    assert!(t["reason_text"].as_str().unwrap().contains("Bots are stopped for acme. An admin can turn them back on in Settings → Bots."), "{t}");
     let (s, v) = w.as_person("bo", "POST", "/v1/code/agents/acme/bots/estop", Some(json!({ "on": false }))).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
     assert_eq!(w.a.req("POST", "/v1/code/agents/acme/bots/estop", Some(json!({ "on": false })), A).await.1["estop"].as_bool(), Some(false));
     // rev's own stop.
-    let running = w.chat("ana", "five").await;
+    let (_, running) = w.chat("ana", "five").await;
     home.nth("bot.start", 3).await;
     let (s, v) = w.as_person("bo", "POST", "/v1/code/agents/acme/bots/rev/estop", Some(json!({ "on": true }))).await;
     assert_eq!((s, v["estop"].as_bool()), (StatusCode::OK, Some(true)), "{v}");
-    w.session_until(&running, "stopped by rev's stop", |v| v["turns"][0]["state"] == "stopped").await;
-    let refused = w.chat("ana", "six").await;
-    let v = w.session_until(&refused, "refused by rev's stop", |v| v["turns"][0]["state"] == "refused").await;
-    assert_eq!(v["turns"][0]["reason"].as_str(), Some("estop"), "{v}");
+    w.turn_until("ana", &running, "stopped by rev's stop", |t| t["state"] == "stopped").await;
+    let (_, refused) = w.chat("ana", "six").await;
+    let t = w.turn_until("ana", &refused, "refused by rev's stop", |t| t["state"] == "refused").await;
+    assert_eq!(t["reason"].as_str(), Some("estop"), "{t}");
     assert_eq!(w.as_person("bo", "POST", "/v1/code/agents/acme/bots/rev/estop", Some(json!({ "on": false }))).await.0, StatusCode::FORBIDDEN);
     assert_eq!(w.a.req("POST", "/v1/code/agents/acme/bots/rev/estop", Some(json!({ "on": false })), A).await.0, StatusCode::OK);
     // Paused, its turns wait; resumed, they start.
     assert_eq!(w.a.req("POST", "/v1/code/agents/acme/bots/rev/pause", None, A).await.1["state"].as_str(), Some("paused"));
-    let held = w.chat("ana", "seven").await;
-    w.session_until(&held, "held while paused", |v| v["turns"][0]["reason"] == "paused").await;
+    let (_, held) = w.chat("ana", "seven").await;
+    w.turn_until("ana", &held, "held while paused", |t| t["reason"] == "paused").await;
     assert_eq!(w.a.req("POST", "/v1/code/agents/acme/bots/rev/resume", None, A).await.1["state"].as_str(), Some("active"));
     home.nth("bot.start", 4).await;
-    w.session_until(&held, "running once resumed", |v| v["turns"][0]["state"] == "running").await;
+    w.turn_until("ana", &held, "running once resumed", |t| t["state"] == "running").await;
 }
 
 // ── slice 9: the org's pool ──
@@ -1431,11 +1562,9 @@ async fn pool_turns_hold_when_every_account_is_limited() {
 
     // Every account limited: the pool turn holds.
     assert_eq!(w.a.req("PATCH", "/v1/code/agents/acme/bots/rev", Some(json!({ "credential": "pool" })), A).await.0, StatusCode::OK);
-    let ask = |key: &str| json!({ "subject": { "kind": "chat" }, "message": "what does the retry loop do?", "key": key });
-    let (_, v) = w.as_person("ana", "POST", "/v1/code/agents/acme/bots/rev/sessions", Some(ask("p1"))).await;
-    let session = v["id"].as_str().unwrap().to_string();
-    let v = w.session_until(&session, "held on the pool", |v| v["turns"][0]["reason"] == "pool_limited").await;
-    assert_eq!((v["turns"][0]["state"].as_str(), v["turns"][0]["credential"]["mode"].as_str()), (Some("held"), Some("pool")), "{v}");
+    let (_, turn) = w.chat("ana", "p1").await;
+    let t = w.turn_until("ana", &turn, "held on the pool", |t| t["reason"] == "pool_limited").await;
+    assert_eq!((t["state"].as_str(), t["credential"]["mode"].as_str()), (Some("held"), Some("pool")), "{t}");
     assert!(home.sent("bot.start").is_empty());
 
     // Back: Ana's change of cap wakes it, and it runs on the bot's home through the pool.
@@ -1449,9 +1578,9 @@ async fn pool_turns_hold_when_every_account_is_limited() {
     assert_eq!((on.base_url.as_str(), on.client.as_str()), ("http://10.0.0.5:8317", home.machine.as_str()));
     let (_, client) = host.nth("pool.client", 1).await;
     assert!(matches!(&client, Command::PoolClient { client, seal_key } if *client == home.machine && *seal_key == "A".repeat(43)));
-    w.session_until(&session, "running on the pool", |v| v["turns"][0]["state"] == "running").await;
-    assert_eq!(w.as_person("ana", "POST", &format!("/v1/code/agents/acme/bots/rev/sessions/{session}/stop"), Some(json!({}))).await.0, StatusCode::OK);
-    w.session_until(&session, "stopped", |v| v["turns"][0]["state"] == "stopped").await;
+    w.turn_until("ana", &turn, "running on the pool", |t| t["state"] == "running").await;
+    assert_eq!(w.as_person("ana", "POST", "/v1/code/agents/acme/bots/rev/chat/stop", None).await.0, StatusCode::OK);
+    w.turn_until("ana", &turn, "stopped", |t| t["state"] == "stopped").await;
 
     // Limited again, and the pool falls back to the org's key.
     *host.pool.lock().unwrap() = Some(pool_status(agent_proto::PoolAccountState::Limited));
@@ -1459,16 +1588,16 @@ async fn pool_turns_hold_when_every_account_is_limited() {
     let (s, p) = w.a.req("PATCH", pool, Some(json!({ "when_limited": "fallback" })), A).await;
     assert_eq!((s, p["code"].as_str()), (StatusCode::BAD_REQUEST, Some("no_endpoint")), "{p}");
     assert_eq!(w.a.req("PATCH", pool, Some(json!({ "when_limited": "fallback", "fallback_endpoint": "ep" })), A).await.0, StatusCode::OK);
-    let (_, v) = w.as_person("ana", "POST", "/v1/code/agents/acme/bots/rev/sessions", Some(ask("p2"))).await;
-    let v = w.session_until(v["id"].as_str().unwrap(), "on the pool's key", |v| v["turns"][0]["state"] == "running").await;
-    assert_eq!((v["turns"][0]["credential"]["mode"].as_str(), v["turns"][0]["credential"]["decided_by"].as_str()), (Some("endpoint"), Some("pool.when_limited")), "{v}");
+    let (_, turn) = w.chat("ana", "p2").await;
+    let t = w.turn_until("ana", &turn, "on the pool's key", |t| t["state"] == "running").await;
+    assert_eq!((t["credential"]["mode"].as_str(), t["credential"]["decided_by"].as_str()), (Some("endpoint"), Some("pool.when_limited")), "{t}");
     let (_, start) = home.nth("bot.start", 2).await;
     assert!(matches!(&start, Command::BotStart { pool: None, .. }), "a key turn carries no pool: {start:?}");
 
     // Ana leaves acme: her account goes from the pool before the next pool turn.
     w.reach.by_user.lock().unwrap().remove("usr_ana");
     assert_eq!(w.a.req("PATCH", pool, Some(json!({ "when_limited": "hold" })), A).await.0, StatusCode::OK);
-    let (s, v) = w.a.req("POST", "/v1/code/agents/acme/bots/rev/sessions", Some(ask("p3")), A).await;
+    let (s, v) = w.a.req("POST", "/v1/code/agents/acme/bots/rev/chat", Some(json!({ "message": "what does the retry loop do?", "key": "p3" })), A).await;
     assert_eq!(s, StatusCode::CREATED, "{v}");
     let (_, gone) = host.nth("pool.account.remove", 1).await;
     assert!(matches!(&gone, Command::PoolAccountRemove { account } if account == "claude-ana.json"), "{gone:?}");
@@ -1874,9 +2003,10 @@ impl World {
     }
 }
 
-/// §11, "a schedule": an admin's scheduled ask runs on the engine's own cron trigger as a chat of
-/// its own, unattended, its words the maker's and its rights theirs (never more often than every
-/// 15 minutes; Run now with a key answers one session); its runs aren't the owner's automations.
+/// §11, "a schedule": an admin's scheduled ask runs on the engine's own cron trigger as a turn in
+/// its maker's chat with the bot, unattended and marked `schedule` (not their own words), its
+/// rights theirs (never more often than every 15 minutes; Run now with a key answers one turn);
+/// its runs aren't the owner's automations.
 /// When its maker can no longer change the bot, it turns itself off saying so and asks nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_scheduled_ask_runs_unattended_within_its_makers_rights() {
@@ -1894,25 +2024,29 @@ async fn a_scheduled_ask_runs_unattended_within_its_makers_rights() {
     let id = sched["id"].as_str().unwrap().to_string();
     assert_eq!((sched["created_by"].as_str(), sched["enabled"].as_bool(), sched["next_run_at"].is_i64(), sched["last"].clone()), (Some("ana"), Some(true), true, Value::Null), "{sched}");
     assert_eq!(w.as_person("bo", "POST", &format!("{path}/{id}/run"), Some(json!({ "key": "k" }))).await.0, StatusCode::FORBIDDEN, "a reader runs nothing");
-    // Run now: a chat of its own, one unattended turn within Ana's rights, her words not fenced.
-    let (s, session) = w.as_person("ana", "POST", &format!("{path}/{id}/run"), Some(json!({ "key": "now-1" }))).await;
-    assert_eq!(s, StatusCode::CREATED, "{session}");
-    let t = &session["turns"][0];
-    assert_eq!(
-        (session["subject"]["kind"].as_str(), t["origin"].as_str(), t["attended"].as_bool(), t["asked_by"].clone(), t["principal"].as_str()),
-        (Some("chat"), Some("schedule"), Some(false), Value::Null, Some("ana")),
-        "{session}"
-    );
-    let (_, _, prompt, _, _) = started(&home.nth("bot.start", 1).await);
+    // Run now: one unattended turn in Ana's chat, within her rights, her words not fenced.
+    let (s, t) = w.as_person("ana", "POST", &format!("{path}/{id}/run"), Some(json!({ "key": "now-1" }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{t}");
+    assert_eq!((t["origin"].as_str(), t["attended"].as_bool(), t["asked_by"].clone(), t["principal"].as_str()), (Some("schedule"), Some(false), Value::Null, Some("ana")), "{t}");
+    let chat = w.chat_until("ana", "the scheduled turn in Ana's chat", |v| v["turns"][0]["id"] == t["id"]).await;
+    let chat = chat["id"].as_str().unwrap().to_string();
+    assert_eq!(t["session"].as_str(), Some(chat.as_str()), "{t}");
+    let (_, _, prompt, _, token) = started(&home.nth("bot.start", 1).await);
     assert!(prompt.contains("@ana set this up to run on a schedule") && prompt.contains("## What @ana asks (they may summon you)\n\nSummarise yesterday's changes."), "{prompt}");
     let (s, again) = w.as_person("ana", "POST", &format!("{path}/{id}/run"), Some(json!({ "key": "now-1" }))).await;
-    assert_eq!((s, again["id"].clone()), (StatusCode::OK, session["id"].clone()), "the same key, the same session");
-    // The engine's cron trigger fires it.
+    assert_eq!((s, again["id"].clone()), (StatusCode::OK, t["id"].clone()), "the same key, the same turn");
+    let (_, rev) = w.as_person("ana", "GET", "/v1/code/agents/acme/bots/rev", None).await;
+    assert_eq!(rev["chat"]["last"]["from"].as_str(), Some("roll"), "a schedule's words aren't Ana's: {rev}");
+    assert_eq!(w.report(&chat, &token, json!({ "status": "done", "summary": "Three changes landed." })).await, StatusCode::NO_CONTENT);
+    home.finish("thr_bot1", 1, "completed");
+    w.chat_until("ana", "the scheduled turn done", |v| v["turns"][0]["state"] == "done").await;
+    // The engine's cron trigger fires it: the next turn of the same chat.
     w.a.code.db.sql().execute("UPDATE automations SET next_at = ? WHERE id = ?", code_sql::params![code_control::db::now_ms(), format!("aut_{id}")]).unwrap();
     home.nth("bot.start", 2).await;
+    let v = w.chat_until("ana", "the cron's turn", |v| v["turns"][1]["origin"] == "schedule").await;
+    assert_eq!(v["turns"].as_array().map(Vec::len), Some(2), "{v}");
     let (_, list) = w.as_person("ana", "GET", path, None).await;
-    let fired = list[0]["last"]["session"].as_str().unwrap().to_string();
-    assert_ne!(fired, session["id"].as_str().unwrap());
+    assert_eq!(list[0]["last"]["session"].as_str(), Some(chat.as_str()), "{list}");
     assert!(list[0]["next_run_at"].as_i64().unwrap() > code_control::db::now(), "the next slot: {list}");
     let (_, autos) = w.a.req("GET", "/v1/code/agents/acme/automations", None, A).await;
     assert_eq!(autos, json!([]), "a bot's schedules aren't the owner's automations");
@@ -1929,8 +2063,9 @@ async fn a_scheduled_ask_runs_unattended_within_its_makers_rights() {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     };
     assert_eq!((off["note"].as_str().map(|n| n.contains("@ana, who set it up, can no longer change @rev")), off["next_run_at"].clone()), (Some(true), Value::Null), "{off}");
-    assert_eq!(off["last"]["session"].as_str(), Some(fired.as_str()), "no new session");
     assert_eq!(home.sent("bot.start").len(), 2);
+    let (_, v) = w.as_person("ana", "GET", "/v1/code/agents/acme/bots/rev/chat", None).await;
+    assert_eq!(v["turns"].as_array().map(Vec::len), Some(2), "no new turn: {v}");
 }
 
 #[tokio::test]

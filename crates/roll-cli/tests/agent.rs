@@ -1007,12 +1007,12 @@ async fn a_bots_turn_runs_on_its_home_and_reports_through_mcp() {
     let bot = json!({ "handle": "rev", "provider": "echo", "home": { "kind": "machine", "id": machine }, "instructions": "", "credential": "owner_plan", "access": [{ "repo": "acme/web", "level": "write" }] });
     let (s, v) = e.req("POST", "/v1/code/agents/acme/bots", Some(bot)).await;
     assert_eq!(s, 201, "{v}");
-    let (s, v) = e.req("POST", "/v1/code/agents/acme/bots/rev/sessions", Some(json!({ "subject": { "kind": "chat" }, "message": "say hello", "key": "k1" }))).await;
+    let (s, v) = e.req("POST", "/v1/code/agents/acme/bots/rev/chat", Some(json!({ "message": "say hello", "key": "k1" }))).await;
     assert_eq!(s, 201, "{v}");
-    let session = format!("/v1/code/agents/acme/bots/rev/sessions/{}", v["id"].as_str().unwrap());
+    let session = "/v1/code/agents/acme/bots/rev/chat";
     let deadline = Instant::now() + Duration::from_secs(60);
     let v = loop {
-        let (_, v) = e.req("GET", &session, None).await;
+        let (_, v) = e.req("GET", session, None).await;
         if matches!(v["turns"][0]["state"].as_str(), Some("done" | "failed")) {
             break v;
         }

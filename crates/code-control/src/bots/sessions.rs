@@ -1,7 +1,8 @@
-//! A bot's sessions as people and agents drive them (docs/code/bots.md §8.1): open one (a chat,
-//! or on a change or an issue), message it (a steer while the same person's turn runs, else a new
-//! turn), stop it (§5.9), and the bot's terminal report (§7.6). Each write that starts or stops
-//! work adds its `bot_inbox` row in the same write, and the engine is woken after it.
+//! A bot's sessions as people and agents drive them (docs/code/bots.md §8.1): a person's one chat
+//! with a bot (§2.1: its messages, a steer while their turn runs, stop, a fresh start, read), work
+//! on a change or an issue (open, message, stop: §5.9), and the bot's terminal report (§7.6).
+//! Each write that starts or stops work adds its `bot_inbox` row in the same write, and the
+//! engine is woken after it.
 
 use super::api::{bot_or_404, member_owner, session_view, turns_json};
 use super::comments::{Kept, MAX_COMMENT, QUEUED, bot_author, comment_value, emit_comments, event};
@@ -58,31 +59,28 @@ pub(crate) fn asker(code: &Code, caller: &Caller, bot: &BotRow) -> Result<Asker>
     }
 }
 
-/// The subject a session is about: `(kind, id, repo)`. A change or an issue needs a writer, and
-/// the bot must reach its repo within the asker's rights; a chat works in the first repo the
-/// bot reaches so (`id` is `None`: the session is its own subject).
-fn subject_for(code: &Code, caller: &Caller, bot: &BotRow, a: &Asker, v: Option<&Value>) -> Result<(String, Option<String>, RepoRow)> {
+/// The subject a session is about: `(kind, id, repo)`, a change or an issue. Asking on one needs
+/// a writer, and the bot must reach its repo within the asker's rights. A chat isn't a session
+/// anyone opens: it's the bot's own route (`…/chat`).
+fn subject_for(code: &Code, caller: &Caller, bot: &BotRow, a: &Asker, v: Option<&Value>) -> Result<(String, String, RepoRow)> {
     let v = v.ok_or_else(|| Error::Invalid("subject is required".into()))?;
     let kind = v["kind"].as_str().unwrap_or_default();
-    let rights = code.bot_caller_with(bot.clone(), None, Some(a.principal.clone()))?;
-    match kind {
-        "change" | "work" => {
-            let id = v["id"].as_str().filter(|s| !s.is_empty()).ok_or_else(|| Error::Invalid("subject.id is required for a change or an issue".into()))?;
-            let (r, sid) = match kind {
-                "change" => code.readable_change(caller, id).map(|(r, c)| (r, c.id))?,
-                _ => code.readable_work(caller, id).map(|(r, w)| (r, w.id))?,
-            };
-            if !Code::writes(caller, &r) {
-                return Err(cannot_summon(format!("Asking @{} on {} takes write access to it.", bot.handle, r.full_name())));
-            }
-            if !rights.repos.contains_key(&r.id) {
-                return Err(cannot_summon(format!("@{} has no access to {}.", bot.handle, r.full_name())));
-            }
-            Ok((kind.to_string(), Some(sid), r))
-        }
-        "chat" | "test" => Ok((kind.to_string(), None, best_repo(code, bot, &rights)?)),
-        _ => Err(Error::Invalid("subject.kind is chat, test, change or work".into())),
+    if !matches!(kind, "change" | "work") {
+        return Err(Error::Invalid(format!("subject.kind is change or work: talking to @{} is its chat (POST …/bots/{}/chat)", bot.handle, bot.handle)));
     }
+    let rights = code.bot_caller_with(bot.clone(), None, Some(a.principal.clone()))?;
+    let id = v["id"].as_str().filter(|s| !s.is_empty()).ok_or_else(|| Error::Invalid("subject.id is required for a change or an issue".into()))?;
+    let (r, sid) = match kind {
+        "change" => code.readable_change(caller, id).map(|(r, c)| (r, c.id))?,
+        _ => code.readable_work(caller, id).map(|(r, w)| (r, w.id))?,
+    };
+    if !Code::writes(caller, &r) {
+        return Err(cannot_summon(format!("Asking @{} on {} takes write access to it.", bot.handle, r.full_name())));
+    }
+    if !rights.repos.contains_key(&r.id) {
+        return Err(cannot_summon(format!("@{} has no access to {}.", bot.handle, r.full_name())));
+    }
+    Ok((kind.to_string(), sid, r))
 }
 
 /// A chat's repo: the bot's best within `rights` (the repos it may write first, then by name).
@@ -121,19 +119,20 @@ fn model_of(b: &Value) -> Result<Option<String>> {
     }
 }
 
-/// The bot's session, for someone who may see it: its owner's members, or a reader of its
-/// subject's repo. 404 otherwise.
+/// The bot's work session (on a change or an issue), for someone who may see it: its owner's
+/// members, or a reader of its subject's repo. 404 otherwise, and for a chat: a chat is reached
+/// by its own route, by its own person.
 fn visible_session(code: &Code, caller: &Caller, owner: &str, handle: &str, id: &str) -> Result<(BotRow, super::turn::SessionRow, Option<RepoRow>)> {
     let o = code.owner_or_404(owner)?;
     let not_found = || Error::NotFound(format!("session {id}"));
     let b = bot_by_handle(code.db.sql(), &o.id, handle)?.ok_or_else(not_found)?;
-    let s = session_by_id(code.db.sql(), id)?.ok_or_else(not_found)?;
+    let s = session_by_id(code.db.sql(), id)?.filter(|s| s.subject_kind != "chat").ok_or_else(not_found)?;
     let bot_of: String = code.db.sql().query_row("SELECT bot_id FROM bot_sessions WHERE id = ?", [id], |r| r.get(0))?;
     if bot_of != b.id {
         return Err(not_found());
     }
     let repo = s.repo_id.as_deref().map(|r| code.db.repo_by_id(r)).transpose()?.flatten();
-    let reads = matches!(s.subject_kind.as_str(), "change" | "work") && repo.as_ref().is_some_and(|r| Code::can_read(caller, r));
+    let reads = repo.as_ref().is_some_and(|r| Code::can_read(caller, r));
     if !(Code::bot_member(caller, &o.id) || reads) {
         return Err(match caller {
             Caller::Anonymous => Error::Unauthorized,
@@ -143,17 +142,17 @@ fn visible_session(code: &Code, caller: &Caller, owner: &str, handle: &str, id: 
     Ok((b, s, repo))
 }
 
-/// A new session and its first turn, as one write: its tracking comment on a change or an issue,
+/// A new session on a change or an issue and its first turn, as one write: its tracking comment,
 /// the turn (keyed by its source, so the same key opens nothing twice) and its inbox row. The
 /// owner's engine is woken after it.
 pub(crate) struct Opening<'a> {
     pub bot: &'a BotRow,
-    /// `chat`, `test`, `change` or `work`.
+    /// `change` or `work`.
     pub kind: &'a str,
-    /// The change's or issue's id; `None`: the session is its own subject (a chat).
-    pub subject: Option<&'a str>,
+    /// The change's or issue's id.
+    pub subject: &'a str,
     pub repo: &'a RepoRow,
-    /// `chat`, `schedule`, `webhook`, `slack`, `discord`.
+    /// `chat`, `webhook`.
     pub origin: &'a str,
     /// The asker (`own_…`, a bot's id); `None` when no one is waiting.
     pub asked_by: Option<&'a str>,
@@ -167,14 +166,13 @@ pub(crate) struct Opening<'a> {
 /// [`Opening`] done: the session's id, and whether it's new.
 pub(crate) fn open_session(code: &Code, o: &Opening<'_>) -> Result<(String, bool)> {
     let (session, tracking, turn) = (new_id("bss"), new_id("cmt"), new_id("btn"));
-    let (bot, kind, r) = (o.bot, o.kind, o.repo);
+    let (bot, kind, r, sid) = (o.bot, o.kind, o.repo, o.subject);
     let repo = r.full_name();
     let made = code.db.sql().write(|c| -> Result<(String, bool, Vec<Kept>, Promises)> {
         let mut promised = Promises::default();
         if let Some(again) = c.query_row("SELECT session_id FROM bot_turns WHERE key = ?", [o.key], |r| r.get::<_, String>(0)).optional()? {
             return Ok((again, false, vec![], promised));
         }
-        let sid = o.subject.map_or_else(|| session.clone(), str::to_string);
         if let Some(open) = c
             .query_row("SELECT id FROM bot_sessions WHERE bot_id = ? AND subject_kind = ? AND subject_id = ? AND open = 1", params![bot.id, kind, sid], |r| r.get::<_, String>(0))
             .optional()?
@@ -187,17 +185,15 @@ pub(crate) fn open_session(code: &Code, o: &Opening<'_>) -> Result<(String, bool
             params![session, bot.id, kind, sid, r.id, o.principal, t, t],
         )?;
         let mut kept = Vec::new();
-        if o.subject.is_some() {
-            c.execute(
-                "INSERT INTO comments (id, subject_kind, subject_id, repo_id, author, body, tracking, acks, created_at) VALUES (?, ?, ?, ?, ?, ?, 1, '[]', ?)",
-                params![tracking, kind, sid, r.id, bot.id, QUEUED, t],
-            )?;
-            c.execute("UPDATE bot_sessions SET tracking = ? WHERE id = ?", params![tracking, session])?;
-            let v = comment_value(&tracking, kind, &sid, &repo, bot_author(code, bot), QUEUED, true, json!([]), t, None);
-            let e = event("created", &v);
-            promised.promise(c, &r.id, "comment", &tracking, Some(&e))?;
-            kept.push(Kept::Comment(r.id.clone(), e));
-        }
+        c.execute(
+            "INSERT INTO comments (id, subject_kind, subject_id, repo_id, author, body, tracking, acks, created_at) VALUES (?, ?, ?, ?, ?, ?, 1, '[]', ?)",
+            params![tracking, kind, sid, r.id, bot.id, QUEUED, t],
+        )?;
+        c.execute("UPDATE bot_sessions SET tracking = ? WHERE id = ?", params![tracking, session])?;
+        let v = comment_value(&tracking, kind, sid, &repo, bot_author(code, bot), QUEUED, true, json!([]), t, None);
+        let e = event("created", &v);
+        promised.promise(c, &r.id, "comment", &tracking, Some(&e))?;
+        kept.push(Kept::Comment(r.id.clone(), e));
         c.execute(
             "INSERT INTO bot_turns (id, session_id, seq, key, origin, asked_by, principal, attended, message, model, state, created_at) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, 'queued', ?)",
             params![turn, session, o.key, o.origin, o.asked_by, o.principal, o.attended as i64, o.message, o.model, t],
@@ -218,7 +214,8 @@ pub(crate) fn open_session(code: &Code, o: &Opening<'_>) -> Result<(String, bool
     Ok((id, new))
 }
 
-/// `POST /v1/code/agents/{owner}/bots/{handle}/sessions` (`SessionCreate` → `Session`).
+/// `POST /v1/code/agents/{owner}/bots/{handle}/sessions` (`SessionCreate` → `Session`): work on a
+/// change or an issue.
 pub(crate) async fn create(State(code): S, caller: Caller, Path((owner, handle)): Path<(String, String)>, Body(b): Body) -> Result<(StatusCode, Json<Value>)> {
     let o = member_owner(&code, &caller, &owner)?;
     let bot = bot_or_404(&code, &o, &handle)?;
@@ -231,7 +228,7 @@ pub(crate) async fn create(State(code): S, caller: Caller, Path((owner, handle))
     let opening = Opening {
         bot: &bot,
         kind: &kind,
-        subject: subject.as_deref(),
+        subject: &subject,
         repo: &r,
         origin: "chat",
         asked_by: Some(&a.by),
@@ -246,15 +243,41 @@ pub(crate) async fn create(State(code): S, caller: Caller, Path((owner, handle))
     Ok((if new { StatusCode::CREATED } else { StatusCode::OK }, Json(v)))
 }
 
+/// Inside a write: a steer for `by`'s turn under way in `session`, when there is one (sent on its
+/// next step): the turn's id. Only a turn whose run has started: one still dispatching can yet be
+/// held or refused, and a steer on it would be lost with it, so the message is a turn of its own.
+fn steer_on(c: &code_sql::Conn<'_>, bot: &BotRow, session: &str, by: &str, message: &str, key: &str) -> code_sql::Result<Option<String>> {
+    let steering: Option<(String, Option<String>)> = c
+        .query_row(
+            "SELECT id, steers FROM bot_turns WHERE session_id = ? AND asked_by = ? AND state IN ('running', 'waiting') ORDER BY seq DESC LIMIT 1",
+            params![session, by],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((turn, steers)) = steering else { return Ok(None) };
+    let t = now();
+    let mut list: Vec<Value> = steers.as_deref().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
+    if !list.iter().any(|s| s["key"] == key) {
+        list.push(json!({ "text": message, "by": by, "at": t, "key": key }));
+        c.execute("UPDATE bot_turns SET steers = ? WHERE id = ?", params![Value::Array(list).to_string(), turn])?;
+    }
+    c.execute(
+        "INSERT INTO bot_inbox (owner_id, bot_id, key, kind, payload, created_at) VALUES (?, ?, ?, 'steer', ?, ?) ON CONFLICT (key) DO NOTHING",
+        params![bot.owner_id, bot.id, format!("steer:{key}"), json!({ "session": session, "turn": turn }).to_string(), t],
+    )?;
+    c.execute("UPDATE bot_sessions SET updated_at = ? WHERE id = ?", params![t, session])?;
+    Ok(Some(turn))
+}
+
 /// `POST …/sessions/{id}/messages` (`{message, model, key}` → `Turn`): a steer while the same
 /// asker's turn is under way (sent on its next step), else a new queued turn.
 pub(crate) async fn message(State(code): S, caller: Caller, Path((owner, handle, id)): Path<(String, String, String)>, Body(b): Body) -> Result<Json<Value>> {
     let (bot, s, repo) = visible_session(&code, &caller, &owner, &handle, &id)?;
     let a = asker(&code, &caller, &bot)?;
-    match (&repo, s.subject_kind.as_str()) {
-        (Some(r), "change" | "work") if !Code::writes(&caller, r) => return Err(cannot_summon(format!("Asking @{} on {} takes write access to it.", bot.handle, r.full_name()))),
-        (_, "chat" | "test") if !Code::bot_member(&caller, &bot.owner_id) => return Err(Error::NotFound(format!("session {id}"))),
-        _ => {}
+    if let Some(r) = &repo
+        && !Code::writes(&caller, r)
+    {
+        return Err(cannot_summon(format!("Asking @{} on {} takes write access to it.", bot.handle, r.full_name())));
     }
     if !s.open {
         return Err(Error::Coded(409, "session_closed", "This session has ended: ask the bot again to open a new one.".into()));
@@ -272,27 +295,10 @@ pub(crate) async fn message(State(code): S, caller: Caller, Path((owner, handle,
         if !open {
             return Err(Error::Coded(409, "session_closed", "This session has ended: ask the bot again to open a new one.".into()));
         }
-        let t = now();
-        let steering: Option<(String, Option<String>)> = c
-            .query_row(
-                "SELECT id, steers FROM bot_turns WHERE session_id = ? AND asked_by = ? AND state IN ('dispatching', 'running', 'waiting') ORDER BY seq DESC LIMIT 1",
-                params![s.id, a.by],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        if let Some((turn, steers)) = steering {
-            let mut list: Vec<Value> = steers.as_deref().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
-            if !list.iter().any(|s| s["key"] == turn_key.as_str()) {
-                list.push(json!({ "text": message, "by": a.by, "at": t, "key": turn_key }));
-                c.execute("UPDATE bot_turns SET steers = ? WHERE id = ?", params![Value::Array(list).to_string(), turn])?;
-            }
-            c.execute(
-                "INSERT INTO bot_inbox (owner_id, bot_id, key, kind, payload, created_at) VALUES (?, ?, ?, 'steer', ?, ?) ON CONFLICT (key) DO NOTHING",
-                params![bot.owner_id, bot.id, format!("steer:{turn_key}"), json!({ "session": s.id, "turn": turn }).to_string(), t],
-            )?;
-            c.execute("UPDATE bot_sessions SET updated_at = ? WHERE id = ?", params![t, s.id])?;
+        if let Some(turn) = steer_on(c, &bot, &s.id, &a.by, &message, &turn_key)? {
             return Ok((turn, vec![], Promises::default()));
         }
+        let t = now();
         let seq: i64 = c.query_row("SELECT COALESCE(MAX(seq), 0) + 1 FROM bot_turns WHERE session_id = ?", [s.id.as_str()], |r| r.get(0))?;
         c.execute(
             "INSERT INTO bot_turns (id, session_id, seq, key, origin, asked_by, principal, attended, message, model, state, created_at) VALUES (?, ?, ?, ?, 'chat', ?, ?, ?, ?, ?, 'queued', ?)",
@@ -312,6 +318,213 @@ pub(crate) async fn message(State(code): S, caller: Caller, Path((owner, handle,
     code.push_bot_session(&s.id);
     let v = turns_json(&code, &s.id, Some(&turn))?.into_iter().next().ok_or_else(|| Error::NotFound(format!("turn {turn}")))?;
     Ok(Json(v))
+}
+
+// ── a person's chat with a bot (§2.1) ──
+
+/// A turn in a person's chat with a bot: the chat is made the first time; a message while the
+/// same asker's turn runs steers it; anything else queues behind the chat's other turns.
+pub(crate) struct ChatAsk<'a> {
+    pub bot: &'a BotRow,
+    /// Whose chat: the person (`own_…`), or the bot that asks.
+    pub person: &'a str,
+    /// Who asked; `None` when no one is waiting (a scheduled ask).
+    pub asked_by: Option<&'a str>,
+    pub principal: &'a str,
+    pub attended: bool,
+    /// `chat`, `schedule`.
+    pub origin: &'a str,
+    pub message: &'a str,
+    pub model: Option<String>,
+    pub key: &'a str,
+}
+
+/// What [`chat_send`] did: the chat, its turn (a new one, or the one steered or asked before
+/// with the same key), and whether a turn was queued now.
+pub(crate) struct Sent {
+    pub session: String,
+    pub turn: String,
+    pub new: bool,
+}
+
+/// The bot's chat with `person`, if they have one.
+pub(crate) fn chat_of(db: &code_sql::Db, bot_id: &str, person: &str) -> code_sql::Result<Option<String>> {
+    db.query_row("SELECT id FROM bot_sessions WHERE bot_id = ? AND subject_kind = 'chat' AND subject_id = ? AND open = 1", params![bot_id, person], |r| r.get(0)).optional()
+}
+
+/// [`ChatAsk`], in one write; the owner's engine is woken after it.
+pub(crate) fn chat_send(code: &Code, a: &ChatAsk<'_>) -> Result<Sent> {
+    let repo = chat_repo(code, a.bot, a.principal)?;
+    let (made, queued) = (new_id("bss"), new_id("btn"));
+    let (sent, kept, mut promised) = code.db.sql().write(|c| -> Result<(Sent, Vec<Kept>, Promises)> {
+        if let Some((turn, session)) = c.query_row("SELECT id, session_id FROM bot_turns WHERE key = ?", [a.key], |r| Ok((r.get(0)?, r.get(1)?))).optional()? {
+            return Ok((Sent { session, turn, new: false }, vec![], Promises::default()));
+        }
+        let t = now();
+        let found: Option<String> =
+            c.query_row("SELECT id FROM bot_sessions WHERE bot_id = ? AND subject_kind = 'chat' AND subject_id = ? AND open = 1", params![a.bot.id, a.person], |r| r.get(0)).optional()?;
+        let (session, new_chat) = match found {
+            Some(s) => (s, false),
+            None => {
+                c.execute(
+                    "INSERT INTO bot_sessions (id, bot_id, subject_kind, subject_id, repo_id, started_by, created_at, updated_at) VALUES (?, ?, 'chat', ?, ?, ?, ?, ?)",
+                    params![made, a.bot.id, a.person, repo.id, a.person, t, t],
+                )?;
+                (made.clone(), true)
+            }
+        };
+        // Writing to the bot is reading what it said.
+        if a.asked_by == Some(a.person) {
+            c.execute(MARK_READ, params![t, session])?;
+        }
+        if let Some(by) = a.asked_by
+            && let Some(turn) = steer_on(c, a.bot, &session, by, a.message, a.key)?
+        {
+            return Ok((Sent { session, turn, new: false }, vec![], Promises::default()));
+        }
+        let seq: i64 = c.query_row("SELECT COALESCE(MAX(seq), 0) + 1 FROM bot_turns WHERE session_id = ?", [session.as_str()], |r| r.get(0))?;
+        c.execute(
+            "INSERT INTO bot_turns (id, session_id, seq, key, origin, asked_by, principal, attended, message, model, state, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?)",
+            params![queued, session, seq, a.key, a.origin, a.asked_by, a.principal, a.attended as i64, a.message, a.model, t],
+        )?;
+        c.execute(
+            "INSERT INTO bot_inbox (owner_id, bot_id, key, kind, payload, created_at) VALUES (?, ?, ?, 'chat', ?, ?) ON CONFLICT (key) DO NOTHING",
+            params![a.bot.owner_id, a.bot.id, a.key, json!({ "session": session, "turn": queued }).to_string(), t],
+        )?;
+        c.execute("UPDATE bot_sessions SET updated_at = ? WHERE id = ?", params![t, session])?;
+        let mut promised = Promises::default();
+        let kept = super::events::turn(c, &mut promised, &session, if new_chat { "session.opened" } else { "turn.queued" }, Some(&queued))?.into_iter().collect();
+        Ok((Sent { session, turn: queued.clone(), new: true }, kept, promised))
+    })?;
+    emit_comments(code, &mut promised, kept);
+    code.wake_automations(&a.bot.owner_id);
+    code.push_bot_session(&sent.session);
+    Ok(sent)
+}
+
+/// A chat read up to now (`?1` the time, `?2` the chat): the time, and the newest turn that had
+/// ended by then, which tells a reply in the same second from one before it.
+const MARK_READ: &str = "UPDATE bot_sessions SET read_at = ?1, read_seq = (SELECT COALESCE(MAX(seq), 0) FROM bot_turns WHERE session_id = ?2 AND ended_at IS NOT NULL) WHERE id = ?2";
+
+/// `?before=<seq>&limit=<n>`: a page of a chat's turns, the newest before `before`.
+#[derive(serde::Deserialize)]
+pub(crate) struct ChatPage {
+    before: Option<i64>,
+    limit: Option<i64>,
+}
+
+/// The bot, and the caller as its asker (whose chat it is).
+fn chat_caller(code: &Code, caller: &Caller, owner: &str, handle: &str) -> Result<(BotRow, Asker)> {
+    let o = member_owner(code, caller, owner)?;
+    let bot = bot_or_404(code, &o, handle)?;
+    let a = asker(code, caller, &bot)?;
+    Ok((bot, a))
+}
+
+/// `GET /v1/code/agents/{owner}/bots/{handle}/chat` (→ `Chat`): the caller's chat with the bot, its
+/// newest turns first in pages (`before`, `limit`); an empty chat before their first message.
+pub(crate) async fn chat(State(code): S, caller: Caller, Path((owner, handle)): Path<(String, String)>, crate::api::Q(q): crate::api::Q<ChatPage>) -> Result<Json<Value>> {
+    let (bot, a) = chat_caller(&code, &caller, &owner, &handle)?;
+    let page = super::api::Page::chat(q.before, q.limit);
+    Ok(Json(super::api::chat_view(&code, &caller, &bot, &a.by, page)?))
+}
+
+/// `POST …/chat` (`{message, model, key}` → `Turn`): a message to the bot in the caller's chat. 201
+/// when it queued a turn; 200 when it steered the caller's turn under way, or the key was sent
+/// before.
+pub(crate) async fn chat_post(State(code): S, caller: Caller, Path((owner, handle)): Path<(String, String)>, Body(b): Body) -> Result<(StatusCode, Json<Value>)> {
+    let (bot, a) = chat_caller(&code, &caller, &owner, &handle)?;
+    let message = message_of(&b)?;
+    let key = key_of(&b)?;
+    let model = model_of(&b)?.or(bot.model.clone());
+    let key = format!("chat:{}:{}:{key}", bot.id, a.by);
+    let ask = ChatAsk { bot: &bot, person: &a.by, asked_by: Some(&a.by), principal: &a.principal, attended: a.attended, origin: "chat", message: &message, model, key: &key };
+    let sent = chat_send(&code, &ask)?;
+    let v = turns_json(&code, &sent.session, Some(&sent.turn))?.into_iter().next().ok_or_else(|| Error::NotFound(format!("turn {}", sent.turn)))?;
+    Ok((if sent.new { StatusCode::CREATED } else { StatusCode::OK }, Json(v)))
+}
+
+/// `POST …/chat/stop` (→ `Chat`): the caller's chat's turn under way is interrupted and what's
+/// queued behind it doesn't start; the chat stays, and the next message starts a new turn.
+pub(crate) async fn chat_stop(State(code): S, caller: Caller, Path((owner, handle)): Path<(String, String)>) -> Result<Json<Value>> {
+    let (bot, a) = chat_caller(&code, &caller, &owner, &handle)?;
+    if let Some(s) = chat_of(code.db.sql(), &bot.id, &a.by)? {
+        code.stop_session(&s, &code.bot_actor(&caller)).await?;
+    }
+    Ok(Json(super::api::chat_view(&code, &caller, &bot, &a.by, super::api::Page::chat(None, None))?))
+}
+
+/// `POST …/chat/read` (→ 204): the caller has read their chat up to now (its `unread` is 0). One
+/// write, no event.
+pub(crate) async fn chat_read(State(code): S, caller: Caller, Path((owner, handle)): Path<(String, String)>) -> Result<StatusCode> {
+    let (bot, a) = chat_caller(&code, &caller, &owner, &handle)?;
+    if let Some(s) = chat_of(code.db.sql(), &bot.id, &a.by)? {
+        let t = now();
+        code.db.sql().execute(MARK_READ, params![t, s])?;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The most fresh starts a chat keeps (the oldest go).
+const FRESH_KEPT: usize = 50;
+
+/// `POST …/chat/fresh` (→ `Chat`): the chat's next turn begins a new conversation with the bot,
+/// with nothing said before; the transcript stays, and `fresh` marks where (after the newest turn
+/// that started). Nothing new when nothing has run since the last fresh start.
+pub(crate) async fn chat_fresh(State(code): S, caller: Caller, Path((owner, handle)): Path<(String, String)>) -> Result<Json<Value>> {
+    let (bot, a) = chat_caller(&code, &caller, &owner, &handle)?;
+    if let Some(s) = chat_of(code.db.sql(), &bot.id, &a.by)? {
+        let marked = code.db.sql().write(|c| -> code_sql::Result<bool> {
+            let after: i64 = c.query_row("SELECT COALESCE(MAX(seq), 0) FROM bot_turns WHERE session_id = ? AND state NOT IN ('queued', 'held')", [s.as_str()], |r| r.get(0))?;
+            let fresh: String = c.query_row("SELECT fresh FROM bot_sessions WHERE id = ?", [s.as_str()], |r| r.get(0))?;
+            let mut list: Vec<Value> = serde_json::from_str(&fresh).unwrap_or_default();
+            if after == 0 || list.last().and_then(|m| m["after"].as_i64()) == Some(after) {
+                return Ok(false);
+            }
+            list.push(json!({ "at": now(), "after": after }));
+            let list = list.split_off(list.len().saturating_sub(FRESH_KEPT));
+            c.execute("UPDATE bot_sessions SET fresh = ?, updated_at = ? WHERE id = ?", params![Value::Array(list).to_string(), now(), s])?;
+            Ok(true)
+        })?;
+        if marked {
+            code.push_bot_session(&s);
+        }
+    }
+    Ok(Json(super::api::chat_view(&code, &caller, &bot, &a.by, super::api::Page::chat(None, None))?))
+}
+
+/// Inside a write at startup (`bot_chats_one_per_person`): each person's chat sessions with a bot
+/// (and test chats, gone with the dashboard's test step) become one chat, the newest, with every
+/// turn in order (oldest session first) and the older sessions' requests and chat-thread bindings,
+/// read up to now.
+pub(crate) fn fold_chats(c: &code_sql::Conn<'_>) -> code_sql::Result<()> {
+    let people: Vec<(String, String)> = c.query("SELECT DISTINCT bot_id, started_by FROM bot_sessions WHERE subject_kind IN ('chat', 'test')", (), |r| Ok((r.get(0)?, r.get(1)?)))?;
+    for (bot, person) in people {
+        let sessions: Vec<String> =
+            c.query("SELECT id FROM bot_sessions WHERE bot_id = ? AND started_by = ? AND subject_kind IN ('chat', 'test') ORDER BY created_at, id", params![bot, person], |r| r.get(0))?;
+        let Some(keep) = sessions.last().cloned() else { continue };
+        let mut turns: Vec<String> = Vec::new();
+        for s in &sessions {
+            turns.extend(c.query::<String>("SELECT id FROM bot_turns WHERE session_id = ? ORDER BY seq", [s.as_str()], |r| r.get(0))?);
+        }
+        // Out of the way of `(session_id, seq)` first, then numbered in order.
+        for t in &turns {
+            c.execute("UPDATE bot_turns SET seq = -seq - 1000000 WHERE id = ?", [t.as_str()])?;
+        }
+        for (i, t) in turns.iter().enumerate() {
+            c.execute("UPDATE bot_turns SET session_id = ?, seq = ? WHERE id = ?", params![keep, i as i64 + 1, t])?;
+        }
+        for s in sessions.iter().filter(|s| **s != keep) {
+            c.execute("UPDATE bot_requests SET session_id = ? WHERE session_id = ?", params![keep, s])?;
+            c.execute("UPDATE chat_bot_threads SET session_id = ? WHERE session_id = ?", params![keep, s])?;
+            c.execute("UPDATE bot_schedules SET last_session = ? WHERE last_session = ?", params![keep, s])?;
+            c.execute("DELETE FROM bot_sessions WHERE id = ?", [s.as_str()])?;
+        }
+        c.execute("UPDATE bot_sessions SET subject_kind = 'chat', subject_id = ?, open = 1, ended = NULL WHERE id = ?", params![person, keep])?;
+        // What was said before is read: the old chats were each read where they were had.
+        c.execute(MARK_READ, params![now(), keep])?;
+    }
+    Ok(())
 }
 
 /// `POST …/sessions/{id}/stop` (→ `Session`): a writer of its subject's repo, one of the owner's

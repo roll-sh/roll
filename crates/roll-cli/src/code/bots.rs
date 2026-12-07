@@ -83,8 +83,8 @@ pub enum BotCmd {
         /// owner/handle
         bot: String,
     },
-    /// Ask a bot something: in a chat, or on a change or an issue (its open session there gets
-    /// the message). Follows the turn until it ends and prints its answer.
+    /// Ask a bot something: in your chat with it, or on a change or an issue (its open session
+    /// there gets the message). Follows the turn until it ends and prints its answer.
     Ask {
         /// owner/handle
         bot: String,
@@ -97,11 +97,11 @@ pub enum BotCmd {
         work: Option<String>,
         #[arg(long)]
         model: Option<String>,
-        /// Print the session and return without following the turn.
+        /// Print the session (or chat) and return without following the turn.
         #[arg(long)]
         no_wait: bool,
     },
-    /// A bot's sessions, newest first.
+    /// A bot's work on changes and issues, newest first (your chat is `ask`'s).
     Sessions {
         /// owner/handle
         bot: String,
@@ -109,12 +109,13 @@ pub enum BotCmd {
         #[arg(long)]
         open: bool,
     },
-    /// Stop a session: its running turn is interrupted, and it says what it kept.
+    /// Stop a session (or, with none, your chat): its running turn is interrupted, and it says
+    /// what it kept.
     Stop {
         /// owner/handle
         bot: String,
-        /// The session (`bss_…`).
-        session: String,
+        /// The session (`bss_…`); without one, your chat.
+        session: Option<String>,
     },
     /// Emergency stop (§5.9): every open session of a bot (`owner/handle`) or of all an owner's
     /// bots (`owner`) stops, and no new turn starts until it's off. Any member pulls it; only an
@@ -216,7 +217,7 @@ pub enum ScheduleCmd {
     },
     /// Remove one (`bsc_…`).
     Rm { id: String },
-    /// Run one now (`bsc_…`), and print the session it opened.
+    /// Run one now (`bsc_…`): a turn in your chat with the bot; prints it.
     Run { id: String },
 }
 
@@ -358,11 +359,32 @@ fn key() -> String {
 
 fn session_line(v: &Value) {
     let subject = match v["subject"]["kind"].as_str() {
-        Some("chat" | "test") => "chat".to_string(),
+        Some("chat") => "chat".to_string(),
         _ => format!("{}#{}", s(&v["subject"]["repo"]), s(&v["subject"]["number"])),
     };
     let open = if v["open"] == true { "open" } else { "ended" };
     println!("{:<20} {:<9} {:<6} {:<24} {}", s(&v["id"]), s(&v["display"]), open, subject, ago(v["updated_at"].as_i64().unwrap_or(0)));
+}
+
+/// Ask a bot for work on a subject (`body` has it): a new session, or, with its session there
+/// open already, a message to that one; the session and its turn.
+async fn work_turn(c: &Client<'_>, p: &str, body: Value) -> anyhow::Result<(String, String)> {
+    let (status, v) = c.send(Method::POST, &format!("{p}/sessions"), Some(body.clone())).await?;
+    if status.is_success() {
+        let turn = v["turns"].as_array().and_then(|t| t.last()).map(|t| s(&t["id"])).unwrap_or_default();
+        return Ok((s(&v["id"]), turn));
+    }
+    if v["code"] == "session_open"
+        && let Some(open) = v["error"].as_str().and_then(|e| e.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_')).find(|w| w.starts_with("bss_")))
+    {
+        let mut m = json!({ "message": body["message"], "key": body["key"] });
+        if !body["model"].is_null() {
+            m["model"] = body["model"].clone();
+        }
+        let t = c.post(&format!("{p}/sessions/{}/messages", enc(open)), m).await?;
+        return Ok((open.to_string(), s(&t["id"])));
+    }
+    bail!("{}", super::err(status, &v))
 }
 
 /// Follow `turn` of the session at `p` until it ends, printing what it's doing as it changes;
@@ -479,33 +501,28 @@ pub async fn bot(c: &Client<'_>, json_out: bool, cmd: BotCmd) -> anyhow::Result<
         BotCmd::Ask { bot, message, change, work, model, no_wait } => {
             let p = path(&bot)?;
             let subject = match (change, work) {
-                (Some(r), _) => json!({ "kind": "change", "id": s(&c.item("changes", &r).await?.1["id"]) }),
-                (None, Some(r)) => json!({ "kind": "work", "id": s(&c.item("work", &r).await?.1["id"]) }),
-                (None, None) => json!({ "kind": "chat" }),
+                (Some(r), _) => Some(json!({ "kind": "change", "id": s(&c.item("changes", &r).await?.1["id"]) })),
+                (None, Some(r)) => Some(json!({ "kind": "work", "id": s(&c.item("work", &r).await?.1["id"]) })),
+                (None, None) => None,
             };
             let key = key();
-            let mut body = json!({ "subject": subject, "message": message, "key": key });
+            let mut body = json!({ "message": message, "key": key });
             if let Some(m) = &model {
                 body["model"] = json!(m);
             }
-            // A subject with the bot's session open already: the message goes to it.
-            let (status, v) = c.send(Method::POST, &format!("{p}/sessions"), Some(body)).await?;
-            let (session, turn) = if status.is_success() {
-                let turn = v["turns"].as_array().and_then(|t| t.last()).map(|t| s(&t["id"])).unwrap_or_default();
-                (s(&v["id"]), turn)
-            } else if v["code"] == "session_open"
-                && let Some(open) = v["error"].as_str().and_then(|e| e.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_')).find(|w| w.starts_with("bss_")))
-            {
-                let mut m = json!({ "message": message, "key": key });
-                if let Some(model) = &model {
-                    m["model"] = json!(model);
+            let (session, turn, sp) = match subject {
+                // No subject: a message in the caller's chat with the bot.
+                None => {
+                    let t = c.post(&format!("{p}/chat"), body).await?;
+                    (s(&t["session"]), s(&t["id"]), format!("{p}/chat"))
                 }
-                let t = c.post(&format!("{p}/sessions/{}/messages", enc(open)), m).await?;
-                (open.to_string(), s(&t["id"]))
-            } else {
-                bail!("{}", super::err(status, &v));
+                Some(subject) => {
+                    body["subject"] = subject;
+                    let (session, turn) = work_turn(c, &p, body).await?;
+                    let sp = format!("{p}/sessions/{}", enc(&session));
+                    (session, turn, sp)
+                }
             };
-            let sp = format!("{p}/sessions/{}", enc(&session));
             if no_wait {
                 let v = c.get(&sp).await?;
                 if json_out {
@@ -532,12 +549,16 @@ pub async fn bot(c: &Client<'_>, json_out: bool, cmd: BotCmd) -> anyhow::Result<
             }
             let list = v.as_array().cloned().unwrap_or_default();
             if list.is_empty() {
-                println!("no sessions yet: ask it with `roll code bot ask {bot} \"…\"`");
+                println!("no work yet: ask it on a change with `roll code bot ask {bot} --change owner/repo#N \"…\"`");
             }
             list.iter().for_each(session_line);
         }
         BotCmd::Stop { bot, session } => {
-            let v = c.post(&format!("{}/sessions/{}/stop", path(&bot)?, enc(&session)), json!({})).await?;
+            let p = path(&bot)?;
+            let v = match session {
+                Some(session) => c.post(&format!("{p}/sessions/{}/stop", enc(&session)), json!({})).await?,
+                None => c.post(&format!("{p}/chat/stop"), json!({})).await?,
+            };
             if json_out {
                 return pretty(&v);
             }
@@ -639,7 +660,7 @@ pub async fn bot(c: &Client<'_>, json_out: bool, cmd: BotCmd) -> anyhow::Result<
                     if json_out {
                         return pretty(&v);
                     }
-                    session_line(&v);
+                    println!("{} {} in {}", s(&v["id"]), s(&v["state"]), s(&v["session"]));
                     return Ok(());
                 }
             };

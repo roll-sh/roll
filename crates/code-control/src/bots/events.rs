@@ -60,12 +60,8 @@ pub(crate) fn data(code: &Code, kind: &str, subject: &str) -> Result<Option<Valu
     let s: Value = serde_json::from_str(subject).unwrap_or_default();
     let session = s["session"].as_str().unwrap_or_default();
     let Some((bot, summary)) = summary_of(code, session)? else { return Ok(None) };
-    let chat = matches!(summary["subject"]["kind"].as_str(), Some("chat" | "test"));
+    let chat = summary["subject"]["kind"] == "chat";
     let mut out = json!({ "action": s["action"], "bot": public_bot_json(code, &Caller::Anonymous, &bot)?, "session": summary });
-    // A chat's title is its first words: never out.
-    if chat {
-        out["session"]["subject"]["title"] = json!(if out["session"]["subject"]["kind"] == "test" { "Test chat" } else { "Chat" });
-    }
     match kind {
         "bot" => {
             let turn = match s["turn"].as_str() {

@@ -95,7 +95,8 @@ CREATE TABLE IF NOT EXISTS bot_instructions (
     created_at INTEGER NOT NULL,
     PRIMARY KEY (bot_id, rev)
 );
--- One session per (bot, subject) while it is open.
+-- One session per (bot, subject) while it is open. A chat's subject is its person (`own_…`, or
+-- the bot that asks): one chat per (bot, person), always open.
 CREATE TABLE IF NOT EXISTS bot_sessions (
     id TEXT PRIMARY KEY,
     bot_id TEXT NOT NULL,
@@ -318,6 +319,14 @@ pub(crate) const COLUMNS: &[(&str, &str, &str)] = &[
     // The goal an issue is part of, and its acceptance criteria (§5.7).
     ("work_items", "parent_id", "TEXT"),
     ("work_items", "acceptance", "TEXT NOT NULL DEFAULT '[]'"),
+    // A chat's fresh starts (§2.1): `[{"at", "after"}]`, `after` the newest turn's seq then.
+    ("bot_sessions", "fresh", "TEXT NOT NULL DEFAULT '[]'"),
+    // When a chat's person last read it (Unix seconds): its `unread` counts what came after.
+    ("bot_sessions", "read_at", "INTEGER"),
+    ("bot_sessions", "read_seq", "INTEGER NOT NULL DEFAULT 0"),
+    // The Slack or Discord thread a chat turn was asked from (`chat_bot_threads.id`): its report
+    // goes back there.
+    ("bot_turns", "chat_thread", "TEXT"),
 ];
 
 /// The longest instructions are (16 KiB).

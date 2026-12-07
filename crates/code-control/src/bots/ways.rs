@@ -22,7 +22,7 @@ const CHECK_TAIL: usize = 16 << 10;
 /// A turn an event asks of a bot, queued inside the event's own write.
 pub(crate) struct Queue<'a> {
     pub bot: &'a BotRow,
-    /// `change` or `work`.
+    /// `change` or `work`; `chat` for an answer in a person's chat (its subject is the person).
     pub kind: &'a str,
     pub subject: &'a str,
     pub repo: &'a RepoRow,
@@ -69,7 +69,8 @@ pub(crate) fn queue_turn(code: &Code, c: &Conn<'_>, promised: &mut Promises, q: 
         }
     };
     let mut kept = Vec::new();
-    if !has_tracking {
+    // A chat has no tracking comment: its turns are the conversation.
+    if !has_tracking && q.kind != "chat" {
         let tracking = new_id("cmt");
         c.execute(
             "INSERT INTO comments (id, subject_kind, subject_id, repo_id, author, body, tracking, acks, created_at) VALUES (?, ?, ?, ?, ?, ?, 1, '[]', ?)",

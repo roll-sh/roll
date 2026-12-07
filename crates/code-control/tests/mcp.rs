@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 const MCP: &str = "/v1/code/mcp";
 
 /// The tools docs/code/mcp.md lists.
-const TOOLS: [&str; 88] = [
+const TOOLS: [&str; 90] = [
     "list_repos", "search", "fetch", "search_code", "read_file", "list_tree", "log", "blame", "get_changeset", "compare", "create_change", "revise_change", "land", "get_change",
     "list_changes", "claim_work", "heartbeat_work", "release_work", "complete_work", "list_work", "create_work", "comment", "review", "queue_status",
     "request_ai_review", "list_agent_machines", "list_agent_threads", "create_agent_thread", "send_agent_message", "respond_agent_request",
@@ -25,20 +25,20 @@ const TOOLS: [&str; 88] = [
     "stop_preview", "retry_agent_automation_run", "enable_agent_automation", "disable_agent_automation", "delete_agent_automation", "get_agent_automation_catalog",
     "test_agent_automation",
     "list_agent_sandboxes", "stop_agent_sandbox", "get_agent_sandbox_usage",
-    "comment_change", "comment_work", "list_bots", "bot_session", "ask_bot", "message_bot", "stop_bot_session", "report",
+    "comment_change", "comment_work", "list_bots", "bot_session", "ask_bot", "bot_chat", "chat_bot", "message_bot", "stop_bot_session", "report",
     "remember", "delegate_work", "set_work_blockers", "update_work_plan", "mentionable",
 ];
 /// The agents tools (not repo-scoped: `agent_tools_drive_a_machine_like_their_routes`,
 /// `agent_tools_work_in_roll_code_like_their_routes`, `automation_tools_map_onto_their_routes` and
 /// `bot_tools_map_onto_their_routes`).
-const AGENT_TOOLS: usize = 32;
+const AGENT_TOOLS: usize = 34;
 /// The ones that only read (`readOnlyHint`).
-const READ_ONLY: [&str; 35] = [
+const READ_ONLY: [&str; 36] = [
     "list_repos", "search", "fetch", "search_code", "read_file", "list_tree", "log", "blame", "get_changeset", "compare", "get_change", "list_changes", "list_work", "queue_status", "list_refs",
     "get_commit_statuses", "get_work", "get_ai_review_pricing", "get_review_usage", "list_ai_reviews", "get_reviewer", "get_review_rules",
     "list_review_learnings", "get_repo_audit", "get_agent_automation_catalog", "list_agent_sandboxes", "get_agent_sandbox_usage",
     "list_agent_machines", "list_agent_threads", "list_agent_automations", "list_agent_automation_runs", "get_agent_automation_run",
-    "list_bots", "bot_session", "mentionable",
+    "list_bots", "bot_session", "bot_chat", "mentionable",
 ];
 
 struct Client<'a> {
@@ -1280,13 +1280,17 @@ async fn bot_tools_map_onto_their_routes() {
     let session = sessions[0]["id"].as_str().unwrap().to_string();
     let read = person.tool("bot_session", json!({ "owner": "ada", "bot": "rev", "session": session })).await;
     assert_eq!(read["turns"][0]["origin"].as_str(), Some("mention"), "{read}");
-    // ask_bot, message_bot, stop_bot_session and report are their routes.
+    // message_bot, stop_bot_session, chat_bot, bot_chat and report are their routes.
     let more = person.tool("message_bot", json!({ "owner": "ada", "bot": "rev", "session": session, "message": "and the docs", "key": "m1" })).await;
     assert_eq!(more["session"].as_str(), Some(session.as_str()), "{more}");
     let stopped = person.tool("stop_bot_session", json!({ "owner": "ada", "bot": "rev", "session": session })).await;
     assert_eq!((stopped["open"].as_bool(), stopped["ended"].as_str()), (Some(false), Some("stopped")), "{stopped}");
-    let chat = person.tool("ask_bot", json!({ "owner": "ada", "bot": "rev", "subject": { "kind": "chat" }, "message": "hi", "key": "c1" })).await;
-    assert_eq!((chat["subject"]["kind"].as_str(), chat["turns"][0]["origin"].as_str()), (Some("chat"), Some("chat")), "{chat}");
+    let again = person.tool("ask_bot", json!({ "owner": "ada", "bot": "rev", "subject": { "kind": "work", "id": item["id"] }, "message": "once more", "key": "w2" })).await;
+    assert_eq!((again["subject"]["kind"].as_str(), again["open"].as_bool()), (Some("work"), Some(true)), "{again}");
+    let said = person.tool("chat_bot", json!({ "owner": "ada", "bot": "rev", "message": "hi", "key": "c1" })).await;
+    assert_eq!(said["origin"].as_str(), Some("chat"), "{said}");
+    let chat = person.tool("bot_chat", json!({ "owner": "ada", "bot": "rev", "limit": 5 })).await;
+    assert_eq!((chat["id"].clone(), chat["turns"][0]["id"].clone()), (said["session"].clone(), said["id"].clone()), "{chat}");
     let refused = person.tool_err("report", json!({ "owner": "ada", "bot": "rev", "session": chat["id"], "status": "done", "summary": "x" })).await;
     assert!(refused.contains("Only a bot's turn reports"), "{refused}");
     let kept = person.tool("remember", json!({ "owner": "ada", "bot": "rev", "text": "ada likes small commits", "repo": "ada/app" })).await;
@@ -1700,6 +1704,8 @@ fn every_tool_says_whether_it_holds_an_outsiders_words() {
         ("bot_session", "turns start only from a writer's words (docs/code/bots.md §7.2)"),
         ("ask_bot", "the caller's own words, and only a writer's start a turn (docs/code/bots.md §7.2)"),
         ("message_bot", "the caller's own words, and only a writer's start a turn (docs/code/bots.md §7.2)"),
+        ("bot_chat", "the caller's own chat: their words and the bot's answers to them"),
+        ("chat_bot", "the caller's own words, in their own chat"),
         ("stop_bot_session", "the session as it ends"),
         ("report", "nothing: the bot's own report goes in"),
         ("remember", "the note as kept, from the bot or its admins"),

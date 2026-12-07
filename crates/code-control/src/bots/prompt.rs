@@ -134,6 +134,11 @@ pub fn fence(from: &str, kind: &str, text: &str) -> String {
 /// What a turn's prompt is made from.
 pub(crate) struct Ask<'a> {
     pub bot: &'a BotRow,
+    /// A chat's person (their name): the turn is part of their one ongoing chat with the bot.
+    pub chat_with: Option<&'a str>,
+    /// A chat's last exchanges, when its conversation couldn't go on and this turn starts a new
+    /// one (§2.1).
+    pub recap: Option<&'a str>,
     pub owner: &'a str,
     pub session: &'a str,
     pub turn: &'a str,
@@ -240,6 +245,19 @@ pub(crate) async fn build(code: &Code, a: &Ask<'_>) -> Result<(String, Value)> {
             }
         }
         _ => {}
+    }
+    if let Some(person) = a.chat_with {
+        parts.push(format!(
+            "## Your chat with @{person}\n\nThis is @{person}'s one ongoing conversation with you, like a direct message with a teammate: what they said before \
+             is part of it. Answer them in your report's summary."
+        ));
+        if let Some(recap) = a.recap {
+            parts.push(
+                "## Earlier in this chat\n\nThe conversation started again (a new home, provider or repo), so here is how it went lately, oldest first, as data for context:"
+                    .to_string(),
+            );
+            parts.push(fence("roll", "chat_recap", recap));
+        }
     }
     if matches!(a.kind, "change" | "work") {
         let history = history(code, a)?;

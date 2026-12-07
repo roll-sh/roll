@@ -2,8 +2,8 @@
 //! what it's asked, on a cron line in a time zone. Each is a hidden automation of the bot's owner
 //! (`aut_<bsc_…>`, `source = 'bot'`: never listed or streamed) on the engine's own `schedule`
 //! trigger, with one step, `bot.ask`, which only roll may use. The engine fires it (one write per
-//! slot, a missed slot once), and `bot.ask` opens a chat session of its own with one unattended
-//! turn (origin `schedule`): no one waits for it, so it runs on the owner's setting for unattended
+//! slot, a missed slot once), and `bot.ask` writes one unattended turn (origin `schedule`) into its
+//! maker's chat with the bot (§2.1): no one waits for it, so it runs on the owner's setting for unattended
 //! work (§3.4, 3), never an asker's plan, and pacing, budgets and caps count it like any turn.
 //!
 //! The person who made a schedule is its turns' principal: each run checks, at their rights now,
@@ -11,8 +11,8 @@
 //! now), and its turn acts within those rights. When they don't, the schedule turns itself off and
 //! says why (`note`).
 
-use super::api::{admin_owner, bot_or_404, member_owner, session_display, session_view};
-use super::sessions::{Opening, chat_repo, open_session};
+use super::api::{admin_owner, bot_or_404, member_owner, session_display, turns_json};
+use super::sessions::{ChatAsk, chat_repo, chat_send};
 use super::{BOT_SOURCE, BotRow, audit, bot_by_id};
 use crate::agents::automations::registry::{OwnerRef, StepKind, StepOutcome};
 use crate::agents::automations::schedule::Schedule;
@@ -37,7 +37,7 @@ type S = State<Arc<Code>>;
 pub const ASK: &str = "bot.ask";
 /// Most scheduled asks one bot has.
 const MAX_PER_BOT: i64 = 20;
-/// The closest two of a schedule's runs may be: each run is a session of its own, so a schedule
+/// The closest two of a schedule's runs may be: each run is a turn of its own, so a schedule
 /// every minute would be a turn a minute no cap stops.
 const MIN_GAP_S: i64 = 15 * 60;
 /// The longest a scheduled ask is.
@@ -281,34 +281,34 @@ fn key_of(b: &Value) -> Result<String> {
     }
 }
 
-/// `POST …/schedules/{id}/run` (`{key}` → `Session`): Run now, as the schedule runs (its maker's
-/// rights, unattended). The same key answers the same session.
+/// `POST …/schedules/{id}/run` (`{key}` → `Turn`): Run now, as the schedule runs (its maker's
+/// rights, unattended): the turn it queued in its maker's chat. The same key answers the same turn.
 async fn run_now(State(code): S, caller: Caller, Path((owner, handle, id)): Path<(String, String, String)>, Body(b): Body) -> Result<(StatusCode, Json<Value>)> {
-    let (_, bot, s) = admin_schedule(&code, &caller, &owner, &handle, &id)?;
+    let (_, _, s) = admin_schedule(&code, &caller, &owner, &handle, &id)?;
     let key = key_of(&b)?;
-    let (session, new) = match code.ask_on_schedule(&s.id, &format!("schedule:{}:now:{key}", s.id))? {
-        Asked::Session(id, new) => (id, new),
+    let sent = match code.ask_on_schedule(&s.id, &format!("schedule:{}:now:{key}", s.id))? {
+        Asked::Turn(sent) => sent,
         Asked::Off(why) => return Err(Error::Coded(409, "schedule_off", why)),
     };
-    let v = session_view(&code, &caller, &bot, &session)?.ok_or_else(|| Error::NotFound(format!("session {session}")))?;
-    Ok((if new { StatusCode::CREATED } else { StatusCode::OK }, Json(v)))
+    let v = turns_json(&code, &sent.session, Some(&sent.turn))?.into_iter().next().ok_or_else(|| Error::NotFound(format!("turn {}", sent.turn)))?;
+    Ok((if sent.new { StatusCode::CREATED } else { StatusCode::OK }, Json(v)))
 }
 
 /// What a schedule's run did.
 pub(crate) enum Asked {
-    /// The session it opened (or opened before, for the same key), and whether it's new.
-    Session(String, bool),
+    /// The turn it queued in its maker's chat (or queued before, for the same key).
+    Turn(super::sessions::Sent),
     /// It's off, or it turned itself off: why.
     Off(String),
 }
 
 impl Code {
-    /// Ask the schedule's bot (`key`: the firing or the Run now): a chat session of its own with
-    /// one unattended turn, within its maker's rights now.
+    /// Ask the schedule's bot (`key`: the firing or the Run now): one unattended turn in its
+    /// maker's chat with the bot, within their rights now.
     pub(crate) fn ask_on_schedule(&self, id: &str, key: &str) -> Result<Asked> {
         let sql = self.db.sql();
-        if let Some(again) = sql.query_row("SELECT session_id FROM bot_turns WHERE key = ?", [key], |r| r.get::<_, String>(0)).optional()? {
-            return Ok(Asked::Session(again, false));
+        if let Some((turn, session)) = sql.query_row("SELECT id, session_id FROM bot_turns WHERE key = ?", [key], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).optional()? {
+            return Ok(Asked::Turn(super::sessions::Sent { session, turn, new: false }));
         }
         let Some(s) = one(sql, id)? else { return Ok(Asked::Off("the scheduled ask was deleted".into())) };
         let Some(bot) = bot_by_id(sql, &s.bot_id)? else { return Ok(Asked::Off("its bot was deleted".into())) };
@@ -322,8 +322,8 @@ impl Code {
             Some(why) => Err(why),
             None => chat_repo(self, &bot, &s.made_by).map_err(|e| format!("Off: {e}")),
         };
-        let repo = match repo {
-            Ok(r) => r,
+        match repo {
+            Ok(_) => {}
             Err(why) => {
                 self.db.sql().write(|c| -> code_sql::Result<()> {
                     c.execute("UPDATE bot_schedules SET note = ?, updated_at = ? WHERE id = ?", params![why, now(), s.id])?;
@@ -332,25 +332,23 @@ impl Code {
                 })?;
                 return Ok(Asked::Off(why));
             }
-        };
-        let opening = Opening {
+        }
+        let ask = ChatAsk {
             bot: &bot,
-            kind: "chat",
-            subject: None,
-            repo: &repo,
-            origin: "schedule",
+            person: &s.made_by,
             asked_by: None,
             principal: &s.made_by,
             attended: false,
+            origin: "schedule",
             message: &s.message,
             model: bot.model.clone(),
             key,
         };
-        let (session, new) = open_session(self, &opening)?;
-        if new {
-            self.db.sql().execute("UPDATE bot_schedules SET last_at = ?, last_session = ? WHERE id = ?", params![now(), session, s.id])?;
+        let sent = chat_send(self, &ask)?;
+        if sent.new {
+            self.db.sql().execute("UPDATE bot_schedules SET last_at = ?, last_session = ? WHERE id = ?", params![now(), sent.session, s.id])?;
         }
-        Ok(Asked::Session(session, new))
+        Ok(Asked::Turn(sent))
     }
 }
 
@@ -380,7 +378,7 @@ impl StepKind for Ask {
         let Some(id) = ctx.automation().as_str().strip_prefix("aut_").map(str::to_string) else { return StepOutcome::Fail("not a scheduled ask".into()) };
         let key = format!("schedule:{id}:{}", ctx.context()["event"]["id"].as_str().unwrap_or_default());
         match ctx.code.ask_on_schedule(&id, &key) {
-            Ok(Asked::Session(session, _)) => StepOutcome::Done(json!({ "session": session })),
+            Ok(Asked::Turn(sent)) => StepOutcome::Done(json!({ "session": sent.session, "turn": sent.turn })),
             Ok(Asked::Off(why)) => StepOutcome::Done(json!({ "off": why })),
             Err(e) => StepOutcome::Retry(e.to_string()),
         }

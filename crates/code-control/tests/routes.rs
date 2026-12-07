@@ -442,6 +442,24 @@ async fn bot_routes_follow_the_auth_matrix() {
     assert_eq!(call(a, "POST", &format!("{bots}/estop"), Some(&json!({})), acme).await, StatusCode::BAD_REQUEST);
     assert_eq!(call(a, "POST", &format!("{bots}/spare/pause"), None, acme).await, OK);
     assert_eq!(call(a, "POST", &format!("{bots}/spare/resume"), None, acme).await, OK);
+    // A person's own chat with a bot (its route, never a session): the operator's (as the bot's
+    // maker) and a person's; an org's own token has none, and a bot chats only with a bot whose
+    // allow list names it.
+    let chat = format!("{bots}/spare/chat");
+    for (who, token, read, said) in [
+        ("admin", Some(ADMIN), OK, StatusCode::BAD_REQUEST),
+        ("owner", acme, FORBIDDEN, FORBIDDEN),
+        ("its bot", agent, FORBIDDEN, FORBIDDEN),
+        ("review app", app_in, NOT_FOUND, NOT_FOUND),
+        ("another owner", other, NOT_FOUND, NOT_FOUND),
+        ("anonymous", None, UNAUTHORIZED, UNAUTHORIZED),
+    ] {
+        assert_eq!(call(a, "GET", &chat, None, token).await, read, "{who}: GET {chat}");
+        assert_eq!(call(a, "POST", &chat, Some(&json!({})), token).await, said, "{who}: POST {chat} without a message");
+        for (p, ok) in [("stop", OK), ("fresh", OK), ("read", StatusCode::NO_CONTENT)] {
+            assert_eq!(call(a, "POST", &format!("{chat}/{p}"), None, token).await, if read == OK { ok } else { read }, "{who}: POST {chat}/{p}");
+        }
+    }
     // A scheduled ask runs within its maker's rights: a person's, never an org's token or the
     // operator's.
     let every_day = json!({ "message": "tidy up", "cron": "0 9 * * *" });

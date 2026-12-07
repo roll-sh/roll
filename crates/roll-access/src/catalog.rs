@@ -2808,6 +2808,13 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/code/agents/{owner}/bots/{handle}/sessions/{id}/messages", "agents", W, one(&["owner"], "owner")),
     row("POST", "/v1/code/agents/{owner}/bots/{handle}/sessions/{id}/stop", "agents", W, one(&["owner"], "owner")),
     row("POST", "/v1/code/agents/{owner}/bots/{handle}/sessions/{id}/report", "agents", W, one(&["owner"], "owner")),
+    // A person's chat with a bot (§2.1): reading it is read; saying something, stopping it,
+    // starting it fresh and marking it read are write. Only the caller's own chat is reached.
+    row("GET", "/v1/code/agents/{owner}/bots/{handle}/chat", "agents", R, one(&["owner"], "owner")),
+    row("POST", "/v1/code/agents/{owner}/bots/{handle}/chat", "agents", W, one(&["owner"], "owner")),
+    row("POST", "/v1/code/agents/{owner}/bots/{handle}/chat/stop", "agents", W, one(&["owner"], "owner")),
+    row("POST", "/v1/code/agents/{owner}/bots/{handle}/chat/fresh", "agents", W, one(&["owner"], "owner")),
+    row("POST", "/v1/code/agents/{owner}/bots/{handle}/chat/read", "agents", W, one(&["owner"], "owner")),
     // An org's pool (§6.3): reading it is read, setting it up, changing and removing it its
     // admins'. A member adds and tunes their own account (write); the sign-in's poll is write
     // too, because its answer is what files the account. Nothing here answers a credential: a

@@ -807,7 +807,16 @@ Bot = {id /* bot_… */, owner, handle, display_name, role, avatar: Avatar,
        instructions_rev, busy /* open sessions with a turn not yet ended */, display: DisplayState /* its most urgent open session's */,
        created_by, created_at, updated_at,
        usd_month /* this month's turns' usage.usd (keys only) */, last_activity: number | null,
-       waiting: {reason, text, resume_at: number | null /* s; the dashboard words it */} | null /* its oldest held turn's */}
+       waiting: {reason, text, resume_at: number | null /* s; the dashboard words it */} | null /* its oldest held turn's */,
+       chat?: ChatSummary | null /* the caller's own chat with it: null before they wrote to it (and for a caller who
+                                   can't chat: an org's token); absent in a `bot` event that isn't the caller's own */}
+ChatSummary = {id /* bss_…: the chat */, display: DisplayState, updated_at,
+               last: {text /* the first line, plain, ≤ 200 characters */, at, from: "bot" | "me" | "roll"} | null
+                     /* the newest turn's: the bot's answer once it reported; else roll's words for an end without one (a
+                        failure, a refusal); else what was asked: "me" for the person's own words, "roll" for a schedule's
+                        or a carry-on's. A stopped turn's last word is what was asked. */,
+               unread /* the bot's finished replies (done, failed, refused) and the requests it raised since the person
+                         last read the chat (`…/chat/read`, or writing to it) */}
 BotCreate = {handle, display_name, avatar?: Avatar /* null: a generated face with no seed */, role?, visibility? /* "public" */, can_lead?, provider, model?, effort?, credential?,
              endpoint_id?, teammates?, home: HomeInput, instructions /* at most 64 KiB */, access: BotAccess[], budget?}
 BotPatch  = any of BotCreate's fields but instructions and access, plus allow?: string[] /* bots that may summon it: ids or "owner/handle" */, fix_checks?
@@ -852,24 +861,43 @@ POST   /v1/code/agents/{owner}/bots/{handle}/schedules ScheduledAskInput → 201
 PATCH  /v1/code/agents/{owner}/bots/{handle}/schedules/{id} Partial<ScheduledAskInput> → ScheduledAsk
        admin, as a person: the editor becomes its maker; turning it on clears `note`.
 DELETE /v1/code/agents/{owner}/bots/{handle}/schedules/{id} → 204                     admin; a run under way stops
-POST   /v1/code/agents/{owner}/bots/{handle}/schedules/{id}/run {key} → 201 Session   admin: runs it now (200 and the same session for the same `key`).
+POST   /v1/code/agents/{owner}/bots/{handle}/schedules/{id}/run {key} → 201 Turn      admin: runs it now (200 and the same turn for the same `key`).
        409 `schedule_off` when its maker can no longer manage the bot: it turns off, and `note` says why.
-       Each run (a firing or this) opens a chat session of its own with one unattended turn (`origin: "schedule"`,
-       `asked_by: null`, `principal`: its maker), paid by the owner's unattended setting, never anyone's plan, and
-       counted against pacing, budgets and caps like any turn.
+       Each run (a firing or this) is one unattended turn in its maker's chat with the bot (`origin: "schedule"`,
+       `asked_by: null`, `principal`: its maker), after the turns before it, paid by the owner's unattended setting,
+       never anyone's plan, and counted against pacing, budgets and caps like any turn. `last.session` is that chat.
 GET    /v1/code/agents/{owner}/bots/{handle}/audit?before= → AuditEntry[]             admin; newest first, 50 a page
 GET    /v1/code/agents/{owner}/bots/{handle}/usage?month=2026-12 → BotUsage            member; the month's turns that ran (this month by default; 400 a bad month)
-GET    /v1/code/agents/{owner}/bots/{handle}/sessions?open=1&before= → SessionSummary[]   member; newest first, 50 a page
+GET    /v1/code/agents/{owner}/bots/{handle}/chat?before=&limit= → Chat
+       the caller's own chat with the bot (a person; the operator's is the bot's maker's; a bot's, when the bot's
+       allow list names it: 403 `cannot_summon` otherwise). One per (bot, person), never closed; nobody else reads it,
+       an admin neither. A page of turns, the newest `limit` (30; at most 100) before the turn `before` (its `seq`), oldest
+       first in the page; `older` is the next `before` (null at the start). An empty chat (`id: null`) before their first message.
+POST   /v1/code/agents/{owner}/bots/{handle}/chat {message, key, model?} → 201 Turn
+       a message to the bot in the caller's chat (made at the first): a steer when their own turn's run is under
+       way (running or waiting; 200, the turn steered: its `steers`), else a turn queued after the ones before it (201). The same `key` again
+       answers the same turn (200). Writing to the chat reads it (`unread` 0). Turns run one at a time, in order,
+       in the repo the bot may write first (then by name) of those it may act in within the caller's rights.
+       403 `cannot_summon`, 413 `too_large`.
+POST   /v1/code/agents/{owner}/bots/{handle}/chat/stop → Chat
+       the caller's turn under way is interrupted (as `…/sessions/{id}/stop` does) and what's queued behind it stops;
+       the chat stays, reads `stopped`, and the next message is a new turn.
+POST   /v1/code/agents/{owner}/bots/{handle}/chat/fresh → Chat
+       the next turn begins a new conversation with the bot, told nothing said before: a `fresh` marker after the
+       newest turn that started (none before any did; again with nothing run since, the same one). Nothing is deleted.
+POST   /v1/code/agents/{owner}/bots/{handle}/chat/read → 204
+       the caller has read their chat up to now (`unread` 0). Idempotent; one write; no event.
+GET    /v1/code/agents/{owner}/bots/{handle}/sessions?open=1&before= → SessionSummary[]   member; newest first, 50 a page;
+       work only (change and issue sessions): a chat is never here
 GET    /v1/code/agents/{owner}/bots/{handle}/sessions/{id} → Session   member; anyone else who sees the bot and reads the subject's repo; 404 otherwise
-POST   /v1/code/agents/{owner}/bots/{handle}/sessions {subject: {kind: "chat" | "test" /* a test chat: the bot page's Try it, a chat like any other */ | "change" | "work", id? /* a change's or issue's id */}, message, key, model?}
+       (and for a chat: it's `…/chat`'s)
+POST   /v1/code/agents/{owner}/bots/{handle}/sessions {subject: {kind: "change" | "work", id /* a change's or issue's id */}, message, key, model?}
        → 201 Session (200 and the same session for the same `key` from the same person)
-       member who may summon it: on a change or an issue, a writer of its repo the bot may act in; a chat runs
-       in the repo the bot may write first (then by name) of those it may act in. 403 `cannot_summon`,
+       a writer of the subject's repo the bot may act in. 400 any other subject (a chat is `…/chat`), 403 `cannot_summon`,
        409 `session_open` (it has an open session on that subject: message it; the message names it), 413 `too_large`.
 POST   /v1/code/agents/{owner}/bots/{handle}/sessions/{id}/messages {message, key, model?} → Turn
-       a steer when the same person's turn is under way (sent on its next step: the turn's `steers`), else a
-       new queued turn after the ones before it. A chat's are its owner's members'; on a change or an issue,
-       its repo's writers'. 409 `session_closed`.
+       a steer when the same person's turn's run is under way (running or waiting; sent on its next step: the
+       turn's `steers`), else a new queued turn after the ones before it; its repo's writers'. 409 `session_closed`.
 POST   /v1/code/agents/{owner}/bots/{handle}/sessions/{id}/stop → Session
        a writer of its subject's repo, one of the owner's members, or someone who asked it (403 others):
        queued turns stop at once and the session closes; a running turn is interrupted on its home, `stopping`
@@ -899,8 +927,8 @@ least of the bot's own access, the rights now of whoever asked (a turn's princip
 personal bot, its person's: worked out on every request, never cached.
 
 ```
-Subject        = {kind: "change" | "work" | "chat" | "test", id, repo: string | null, number: number | null,
-                  title /* a chat's: its first message's first line (80 characters at most), else "Chat" or "Test chat"; "" for a change or issue that's gone */}
+Subject        = {kind: "change" | "work" | "chat", id /* a chat's: null */, repo: string | null, number: number | null,
+                  title /* a chat's: "Chat"; "" for a change or issue that's gone */}
 SessionSummary = {id /* bss_… */, bot, handle, owner, subject: Subject, open, ended: "done" | "stopped" | "failed" | "closed" | null,
                   display: DisplayState /* needs_you while a request is open */, waiting_for: string | null /* the person an open request waits for */,
                   held: {reason, text, resume_at: number | null} | null /* its oldest held turn's, as Bot.waiting */,
@@ -911,7 +939,11 @@ SessionSummary = {id /* bss_… */, bot, handle, owner, subject: Subject, open, 
 Session = SessionSummary & {tracking: string | null /* its tracking comment */, thread_id: string | null, turns: Turn[], requests: BotRequest[] /* oldest first */,
            live: SessionLive | null /* the turn under way; null when none */,
            logs: WorkLog[] /* each of its latest 10 turns that ran, newest first, its own plan and steps; members only ([] for others) */}
-Turn    = {id /* btn_… */, session, seq, origin: "mention" | "chat" | "carry_on" /* the continuation after a plan's limit */ | …, asked_by: string | null, principal, attended, message,
+Chat    = Session & {older: number | null /* the `before` of the page before this one */,
+           fresh: {at, after /* the seq of the newest turn before it */}[] /* where the person started fresh, oldest first; the latest 50 */,
+           read_at: number | null, summary: ChatSummary | null}
+          /* turns: one page (see `…/chat`); requests: the page's turns' and every open one */
+Turn    = {id /* btn_… */, session, seq, origin: "mention" | "chat" | "schedule" /* a scheduled ask, in its maker's chat */ | "carry_on" /* the continuation after a plan's limit */ | …, asked_by: string | null, principal, attended, message,
            model: string | null, state: "queued" | "dispatching" | "running" | "waiting" | "held" | "stopping" | "done" | "failed" | "stopped" | "refused",
            reason: string | null /* no_report, needs_input, stopped, turn_minutes, home_refused, clone_failed; and the credential's and the limits' (Settings, below) */,
            reason_text: string | null /* the words its end or hold showed (a chat has no tracking comment); null for a plain done
@@ -1239,7 +1271,7 @@ GET /v1/code/owners/{owner}/bots/{handle}/activity?before= → PublicActivity[] 
 A `bot` event is a bot's session in the repo moving: `{action: "session.opened" | "turn.queued" | "turn.started" | "turn.held" | "turn.finished" | "session.stopped" | "session.ended",
 bot: PublicBot, session: SessionSummary, turn: Turn | null}`; a `bot_request` event is one of its requests: `{action: "opened" | "answered" | "expired" | "withdrawn",
 bot: PublicBot, session: SessionSummary, request: BotRequest}`. Each is promised in the write that made the change and read once it committed, so it's the
-state that change made. A chat's (and a test chat's) words aren't in them: the turn's `message`, `reply`, `steers` and its report's `summary` and `left`
+state that change made. A chat's words aren't in them: the turn's `message`, `reply`, `steers` and its report's `summary` and `left`
 are empty, and a request's `body` and answer `text` too. The agents stream (Agents, "Events") has a bot's record and its requests as `bot` and `bot_request` too.
 A `comment` event is `{action: "created" | "edited" | "deleted", comment: Comment, subject: Comment["subject"]}` (Bots, "Comments"); a bot's tracking comment is one too.
 A `budget` event is `{budget: {project, project_name, percent /* 80, 100 */, spent_usd_month, max_usd_month},
@@ -1406,8 +1438,13 @@ GET /v1/code/agents/{owner}/events?threads=…&after=<cursor> → SSE, events na
        event: canvas           id: <cursor>   data: {type: "canvas", cursor, revision, updated_at}
        event: settings         id: <cursor>   data: {type: "settings", cursor, revision, updated_at}
        event: bot_session      (no id)        data: {type: "bot_session", session: Session /* whole, as an admin sees it (Bots) */}
-                                              the newest `updated_at` wins; `GET …/bots/{handle}/sessions/{id}` reads it again after a reconnect
-       event: bot              (no id)        data: {type: "bot", bot: Bot}   the bot's record as its list reads it (busy, display, waiting), when a session of it moves
+                                              the newest `updated_at` wins; `GET …/bots/{handle}/sessions/{id}` reads it again after a reconnect.
+                                              A chat's goes only to its person's own stream (`/v1/code/agents/<their name>/events`),
+                                              never the bot's owner's: its `summary` is their ChatSummary, and `GET …/bots/{handle}/chat`
+                                              reads it again
+       event: bot              (no id)        data: {type: "bot", bot: Bot}   the bot's record as its list reads it (busy, display, waiting), when a session of it moves.
+                                              On the owner's stream without `chat` (keep yours); when a chat moved, its person's
+                                              own stream gets it with their `chat` too
        event: bot_request      (no id)        data: {type: "bot_request", item: InboxItem}   each request of that session, as Needs you shows it
                                               neither replays: `GET …/bots` and `GET /v1/code/bots/inbox` read them again after a reconnect
        Load /state, then open /events?after=<state.cursor>: a snapshot plus everything with a newer

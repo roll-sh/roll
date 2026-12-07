@@ -647,6 +647,9 @@ impl Db {
         sql.migrate("work_items_parent_index", |c| c.execute_batch("CREATE INDEX IF NOT EXISTS work_parent ON work_items (parent_id)"))?;
         // A token named `agent:<x>` is a bot's (docs/code/bots.md §4.1): ones from before bots
         // name no bot record and go (roll isn't public: no compatibility path).
+        // A person has one chat with a bot (docs/code/bots.md §2.1): their earlier chat sessions
+        // (and test chats) fold into the newest, oldest turns first.
+        sql.migrate("bot_chats_one_per_person", crate::bots::sessions::fold_chats)?;
         sql.migrate("agent_tokens_need_a_bot", |c| {
             c.execute("DELETE FROM owner_tokens WHERE name LIKE 'agent:%' AND bot_id IS NULL", ())?;
             Ok(())

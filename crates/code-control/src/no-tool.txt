@@ -184,7 +184,10 @@ DELETE /v1/code/agents/{owner}/bots/pool/signins/{id}                           
 POST /v1/code/agents/{owner}/bots/pool/signins/{id}/finish                      a credential's: the address a person pastes, sealed in their browser
 PATCH /v1/code/agents/{owner}/bots/pool/accounts/{id}                           a credential's: a person's account in the pool
 DELETE /v1/code/agents/{owner}/bots/pool/accounts/{id}                          a credential's: a person's account in the pool
-GET /v1/code/agents/{owner}/bots/{handle}/sessions                              no tool yet (bot_session reads one; slice 3 adds ask_bot)
+GET /v1/code/agents/{owner}/bots/{handle}/sessions                              no tool yet (bot_session reads one; a chat is bot_chat)
+POST /v1/code/agents/{owner}/bots/{handle}/chat/stop                            a person's: the Stop button in their chat
+POST /v1/code/agents/{owner}/bots/{handle}/chat/fresh                           a person's: starting their chat over is their call
+POST /v1/code/agents/{owner}/bots/{handle}/chat/read                            the dashboard's: what a person has seen of their chat
 GET /v1/code/changes/{id}/bot-sessions                                          no tool yet (bot_session reads one)
 GET /v1/code/changes/{id}/comments                                              no tool yet (comment_change posts)
 DELETE /v1/code/changes/{id}/comments/{cid}                                     a person's: removing a comment in the conversation

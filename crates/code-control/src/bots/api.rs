@@ -33,6 +33,10 @@ pub(crate) fn routes() -> Router<Arc<Code>> {
         .route("/v1/code/agents/{owner}/bots/{handle}/sessions/{id}/messages", axum::routing::post(super::sessions::message))
         .route("/v1/code/agents/{owner}/bots/{handle}/sessions/{id}/stop", axum::routing::post(super::sessions::stop))
         .route("/v1/code/agents/{owner}/bots/{handle}/sessions/{id}/report", axum::routing::post(super::sessions::report))
+        .route("/v1/code/agents/{owner}/bots/{handle}/chat", get(super::sessions::chat).post(super::sessions::chat_post))
+        .route("/v1/code/agents/{owner}/bots/{handle}/chat/stop", axum::routing::post(super::sessions::chat_stop))
+        .route("/v1/code/agents/{owner}/bots/{handle}/chat/fresh", axum::routing::post(super::sessions::chat_fresh))
+        .route("/v1/code/agents/{owner}/bots/{handle}/chat/read", axum::routing::post(super::sessions::chat_read))
         .route("/v1/code/changes/{id}/comments", get(super::comments::list_change).post(super::comments::post_change))
         .route("/v1/code/changes/{id}/comments/{cid}", axum::routing::patch(super::comments::edit_change).delete(super::comments::delete_change))
         .route("/v1/code/work/{id}/comments", get(super::comments::list_work).post(super::comments::post_work))
@@ -209,14 +213,27 @@ fn urgency(d: &str) -> u8 {
     }
 }
 
-/// The bot's busy count and display state: its open sessions with a turn not yet ended.
+/// The bot's busy count and display state: its open sessions with a turn not yet ended. A chat
+/// counts only while a turn of it is under way (it never closes, so how it last ended says
+/// nothing about the bot now), and a chat waiting on its person reads as thinking: that's theirs
+/// to see in their own chat, not everyone's.
 pub(crate) fn bot_activity(code: &Code, bot_id: &str) -> Result<(u64, &'static str)> {
-    let open: Vec<String> = code.db.sql().query("SELECT id FROM bot_sessions WHERE bot_id = ? AND open = 1", [bot_id], |r| r.get(0))?;
+    let open: Vec<(String, String)> = code.db.sql().query(
+        &format!(
+            "SELECT s.id, s.subject_kind FROM bot_sessions s WHERE s.bot_id = ? AND s.open = 1 \
+             AND (s.subject_kind != 'chat' OR EXISTS (SELECT 1 FROM bot_turns t WHERE t.session_id = s.id AND t.state IN ({ACTIVE_TURNS})))"
+        ),
+        [bot_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
     let (mut busy, mut display) = (0, "done");
-    for id in open {
+    for (id, kind) in open {
         let (active, _) = turn_states(code, &id)?;
         busy += u64::from(active.is_some());
-        let d = session_display(code, &id)?;
+        let d = match session_display(code, &id)? {
+            "needs_you" if kind == "chat" => "thinking",
+            d => d,
+        };
         if urgency(d) > urgency(display) {
             display = d;
         }
@@ -362,9 +379,15 @@ pub(crate) struct SessionRow {
     started_by: String,
     created_at: i64,
     updated_at: i64,
+    /// A chat's fresh starts, `[{at, after}]`.
+    fresh: String,
+    /// When a chat's person last read it.
+    read_at: Option<i64>,
+    /// The newest of its turns that had ended when it was read.
+    read_seq: i64,
 }
 
-pub(crate) const SESSION_COLS: &str = "id, bot_id, subject_kind, subject_id, open, ended, tracking, branch, change_id, thread_id, started_by, created_at, updated_at";
+pub(crate) const SESSION_COLS: &str = "id, bot_id, subject_kind, subject_id, open, ended, tracking, branch, change_id, thread_id, started_by, created_at, updated_at, fresh, read_at, read_seq";
 
 pub(crate) fn session_row(r: &code_sql::Row<'_>) -> code_sql::Result<SessionRow> {
     Ok(SessionRow {
@@ -381,29 +404,34 @@ pub(crate) fn session_row(r: &code_sql::Row<'_>) -> code_sql::Result<SessionRow>
         started_by: r.get(10)?,
         created_at: r.get(11)?,
         updated_at: r.get(12)?,
+        fresh: r.get(13)?,
+        read_at: r.get(14)?,
+        read_seq: r.get(15)?,
     })
 }
 
-/// A chat's title: its first message's first line (at most 80 characters), else "Chat" ("Test
-/// chat" for a test). A change or issue that's gone is "".
-fn chat_title(code: &Code, s: &SessionRow) -> Result<String> {
-    if !matches!(s.subject_kind.as_str(), "chat" | "test") {
-        return Ok(String::new());
+/// Whether `caller` reads the chat `s`: its own person (or the bot that asked in it, or a bot's
+/// turn acting for that person), and roll itself (`Caller::Admin`: the stream and events, which
+/// send each chat to its person alone). Nobody else, not even the bot owner's admins.
+pub(crate) fn reads_chat(caller: &Caller, s: &SessionRow) -> bool {
+    let person = s.subject_id.as_str();
+    match caller {
+        Caller::Admin => true,
+        Caller::Owner { bot: Some(b), .. } => b.bot.id == person || (b.bot.id == s.bot_id && b.principal.as_deref() == Some(person)),
+        Caller::Owner { id, .. } => id == person,
+        _ => false,
     }
-    let first: Option<String> = code.db.sql().query_row("SELECT message FROM bot_turns WHERE session_id = ? ORDER BY seq LIMIT 1", [s.id.as_str()], |r| r.get(0)).optional()?;
-    let line = first.as_deref().and_then(|m| m.lines().map(str::trim).find(|l| !l.is_empty())).map(|l| match l.char_indices().nth(80) {
-        Some((i, _)) => format!("{}…", &l[..i]),
-        None => l.to_string(),
-    });
-    Ok(line.unwrap_or_else(|| if s.subject_kind == "test" { "Test chat" } else { "Chat" }.to_string()))
 }
 
-/// `SessionSummary`, or `None` when `caller` can't read its subject's repo.
+/// `SessionSummary`, or `None` when `caller` can't read its subject's repo (a chat: when it isn't
+/// theirs).
 pub(crate) fn summary_json(code: &Code, caller: &Caller, b: &BotRow, s: &SessionRow) -> Result<Option<Value>> {
     let subject = match subject_of(code, &s.subject_kind, &s.subject_id)? {
         Some((r, v)) if Code::can_read(caller, &r) => v,
         Some(_) => return Ok(None),
-        None => json!({ "kind": s.subject_kind, "id": s.subject_id, "repo": null, "number": null, "title": chat_title(code, s)? }),
+        None if s.subject_kind == "chat" && !reads_chat(caller, s) => return Ok(None),
+        None if s.subject_kind == "chat" => json!({ "kind": "chat", "id": null, "repo": null, "number": null, "title": "Chat" }),
+        None => json!({ "kind": s.subject_kind, "id": s.subject_id, "repo": null, "number": null, "title": "" }),
     };
     let states = turn_states(code, &s.id)?;
     let turns: i64 = code.db.sql().query_row("SELECT COUNT(*) FROM bot_turns WHERE session_id = ?", [s.id.as_str()], |r| r.get(0))?;
@@ -418,9 +446,35 @@ pub(crate) fn summary_json(code: &Code, caller: &Caller, b: &BotRow, s: &Session
     })))
 }
 
+/// Which of a session's turns an answer carries: a chat's newest `limit` before `before` (its
+/// history comes a page at a time), a work session's all.
+#[derive(Clone, Copy)]
+pub(crate) struct Page {
+    before: i64,
+    limit: i64,
+}
+
+/// A chat's page of turns by default, and at most.
+pub(crate) const CHAT_PAGE: i64 = 30;
+const CHAT_PAGE_MAX: i64 = 100;
+
+impl Page {
+    pub(crate) fn chat(before: Option<i64>, limit: Option<i64>) -> Page {
+        Page { before: before.unwrap_or(i64::MAX), limit: limit.unwrap_or(CHAT_PAGE).clamp(1, CHAT_PAGE_MAX) }
+    }
+
+    const ALL: Page = Page { before: i64::MAX, limit: i64::MAX };
+}
+
 /// `Session`: the summary with its turns and requests, or `None` when `caller` can't read its
-/// subject's repo.
+/// subject's repo (or, a chat, when it isn't theirs). A chat's are its newest page ([`CHAT_PAGE`]).
 pub(crate) fn session_json(code: &Code, caller: &Caller, b: &BotRow, s: &SessionRow) -> Result<Option<Value>> {
+    session_page_json(code, caller, b, s, if s.subject_kind == "chat" { Page::chat(None, None) } else { Page::ALL })
+}
+
+/// [`session_json`] with a page of its turns: `older` is the `before` of the page before it (null
+/// at the first turn); a chat's requests are its open ones and those of the page's turns.
+fn session_page_json(code: &Code, caller: &Caller, b: &BotRow, s: &SessionRow, page: Page) -> Result<Option<Value>> {
     let Some(mut v) = summary_json(code, caller, b, s)? else { return Ok(None) };
     v["tracking"] = json!(s.tracking);
     v["thread_id"] = json!(s.thread_id);
@@ -428,17 +482,130 @@ pub(crate) fn session_json(code: &Code, caller: &Caller, b: &BotRow, s: &Session
     let members = Code::bot_member(caller, &b.owner_id);
     v["live"] = super::turn::live_of_session(code, &s.id, members);
     v["logs"] = json!(if members { super::turn::logs_of_session(code, &s.id) } else { vec![] });
-    v["turns"] = json!(turns_json(code, &s.id, None)?);
-    v["requests"] = json!(super::requests::of_session(code, &s.id)?.iter().map(|r| super::requests::request_json(code, r)).collect::<Vec<_>>());
+    let turns = turns_query(code, &s.id, None, page)?;
+    let first = turns.first().and_then(|t| t["seq"].as_i64());
+    let older = match first {
+        Some(seq) if seq > 1 => code.db.sql().query_row("SELECT MAX(seq) FROM bot_turns WHERE session_id = ? AND seq < ?", params![s.id, seq], |r| r.get::<_, Option<i64>>(0))?.map(|_| seq),
+        _ => None,
+    };
+    let requests = if s.subject_kind == "chat" {
+        super::requests::of_chat_page(code, &s.id, first.unwrap_or(i64::MAX), page.before)?
+    } else {
+        super::requests::of_session(code, &s.id)?
+    };
+    v["turns"] = json!(turns);
+    v["older"] = json!(older);
+    v["requests"] = json!(requests.iter().map(|r| super::requests::request_json(code, r)).collect::<Vec<_>>());
+    if s.subject_kind == "chat" {
+        v["fresh"] = parse_json(&s.fresh, json!([]));
+        v["read_at"] = json!(s.read_at);
+        v["summary"] = chat_summary(code, s)?;
+    }
     Ok(Some(v))
+}
+
+/// The first line of a chat's text as a row shows it: plain, at most 200 characters.
+fn plain_line(text: &str) -> String {
+    let line = text.lines().map(|l| l.trim().trim_start_matches(['#', '>', '*', '-', ' '])).find(|l| !l.is_empty()).unwrap_or("");
+    super::turn::first_line(line, 200)
+}
+
+/// `ChatSummary` (a bot's row in its person's list): the chat's last line, who said it, how many
+/// of the bot's replies and requests came since its person last read it, and when it moved.
+pub(crate) fn chat_summary(code: &Code, s: &SessionRow) -> Result<Value> {
+    // (origin, asked_by, message, state, report, reason_text, created_at, ended_at)
+    type Newest = (String, Option<String>, String, String, Option<String>, Option<String>, i64, Option<i64>);
+    let sql = code.db.sql();
+    let newest: Option<Newest> = sql
+        .query_row(
+            "SELECT origin, asked_by, message, state, report, reason_text, created_at, ended_at FROM bot_turns WHERE session_id = ? ORDER BY seq DESC LIMIT 1",
+            [s.id.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
+        )
+        .optional()?;
+    let last = newest.map(|(origin, asked_by, message, state, report, reason_text, created_at, ended_at)| {
+        let summary = report.as_deref().map(|r| parse_json(r, Value::Null)).and_then(|r| r["summary"].as_str().map(str::to_string)).filter(|t| !t.trim().is_empty());
+        let asked = || {
+            let from = match asked_by.as_deref() {
+                Some(a) if a == s.subject_id && origin != super::turn::CARRY_ON_ORIGIN => "me",
+                _ => "roll",
+            };
+            json!({ "text": plain_line(&message), "at": created_at, "from": from })
+        };
+        match (state.as_str(), summary, reason_text, ended_at) {
+            // A stop is the person's own: the chat's last word is still what they asked.
+            ("stopped", _, _, _) => asked(),
+            (_, Some(t), _, Some(at)) => json!({ "text": plain_line(&t), "at": at, "from": "bot" }),
+            ("done" | "failed" | "refused", None, Some(t), Some(at)) => json!({ "text": plain_line(&t), "at": at, "from": "roll" }),
+            _ => asked(),
+        }
+    });
+    // Unread: the bot's replies (turns ended since the read: later, or in its second but past the
+    // newest turn ended then) and its requests since, a request's turn counted once.
+    let read = s.read_at.unwrap_or(0);
+    let unread: i64 = sql.query_row(
+        "SELECT (SELECT COUNT(*) FROM bot_turns t WHERE t.session_id = ?1 AND t.state IN ('done', 'failed', 'refused') AND (t.ended_at > ?2 OR (t.ended_at = ?2 AND t.seq > ?3))) \
+         + (SELECT COUNT(*) FROM bot_requests q WHERE q.session_id = ?1 AND (q.created_at > ?2 OR (q.created_at = ?2 AND q.state = 'open')) \
+            AND NOT EXISTS (SELECT 1 FROM bot_turns t WHERE t.id = q.turn_id AND t.state IN ('done', 'failed', 'refused') AND (t.ended_at > ?2 OR (t.ended_at = ?2 AND t.seq > ?3))))",
+        params![s.id, read, s.read_seq],
+        |r| r.get(0),
+    )?;
+    Ok(json!({ "id": s.id, "display": session_display(code, &s.id)?, "last": last, "unread": unread, "updated_at": s.updated_at }))
+}
+
+/// The caller's chat with `b` (`Chat`, a page of it), or an empty one before their first message.
+pub(crate) fn chat_view(code: &Code, caller: &Caller, b: &BotRow, person: &str, page: Page) -> Result<Value> {
+    let found = code
+        .db
+        .sql()
+        .query_row(&format!("SELECT {SESSION_COLS} FROM bot_sessions WHERE bot_id = ? AND subject_kind = 'chat' AND subject_id = ? AND open = 1"), params![b.id, person], session_row)
+        .optional()?;
+    if let Some(s) = found
+        && let Some(v) = session_page_json(code, caller, b, &s, page)?
+    {
+        return Ok(v);
+    }
+    Ok(json!({
+        "id": null, "bot": b.id, "handle": b.handle, "owner": code.owner_name_of(&b.owner_id),
+        "subject": { "kind": "chat", "id": null, "repo": null, "number": null, "title": "Chat" },
+        "open": true, "ended": null, "display": "done", "waiting_for": null, "held": null, "halted": null, "branch": null, "change_id": null,
+        "turn_count": 0, "started_by": code.owner_name_of(person), "created_at": null, "updated_at": null, "tracking": null, "thread_id": null,
+        "live": null, "logs": [], "turns": [], "older": null, "requests": [], "fresh": [], "read_at": null, "summary": null,
+    }))
+}
+
+/// `Bot` as `caller` reads it in their list: with `chat`, their own chat's `ChatSummary` (null
+/// before they wrote to it, and for a caller who can't chat: an org's token).
+pub(crate) fn bot_view(code: &Code, caller: &Caller, b: &BotRow) -> Result<Value> {
+    let mut v = bot_json(code, b)?;
+    v["chat"] = match super::sessions::asker(code, caller, b).ok() {
+        Some(a) => chat_summary_of(code, b, &a.by)?,
+        None => Value::Null,
+    };
+    Ok(v)
+}
+
+/// `person`'s `ChatSummary` with `b`, or null.
+pub(crate) fn chat_summary_of(code: &Code, b: &BotRow, person: &str) -> Result<Value> {
+    let found = code
+        .db
+        .sql()
+        .query_row(&format!("SELECT {SESSION_COLS} FROM bot_sessions WHERE bot_id = ? AND subject_kind = 'chat' AND subject_id = ? AND open = 1"), params![b.id, person], session_row)
+        .optional()?;
+    found.map_or(Ok(Value::Null), |s| chat_summary(code, &s))
 }
 
 /// A session's `Turn`s, or the one turn `only`.
 pub(crate) fn turns_json(code: &Code, session_id: &str, only: Option<&str>) -> Result<Vec<Value>> {
-    let rows: Vec<Value> = code.db.sql().query(
+    turns_query(code, session_id, only, Page::ALL)
+}
+
+/// A session's `Turn`s in a page, oldest first (the newest `page.limit` before `page.before`).
+fn turns_query(code: &Code, session_id: &str, only: Option<&str>, page: Page) -> Result<Vec<Value>> {
+    let mut rows: Vec<Value> = code.db.sql().query(
         "SELECT id, session_id, seq, origin, asked_by, principal, attended, message, model, state, reason, resume_at, credential, home, thread_id, run_id, loaded, usage, \
-         created_at, started_at, ended_at, report, steers, reason_text FROM bot_turns WHERE session_id = ? AND (? IS NULL OR id = ?) ORDER BY seq",
-        params![session_id, only, only],
+         created_at, started_at, ended_at, report, steers, reason_text FROM bot_turns WHERE session_id = ? AND (? IS NULL OR id = ?) AND seq < ? ORDER BY seq DESC LIMIT ?",
+        params![session_id, only, only, page.before, page.limit],
         |r| {
             Ok(json!({
                 "id": r.get::<_, String>(0)?, "session": r.get::<_, String>(1)?, "seq": r.get::<_, i64>(2)?, "origin": r.get::<_, String>(3)?,
@@ -454,6 +621,7 @@ pub(crate) fn turns_json(code: &Code, session_id: &str, only: Option<&str>) -> R
             }))
         },
     )?;
+    rows.reverse();
     let machine: Option<String> = code.db.sql().query_row("SELECT machine_id FROM bot_sessions WHERE id = ?", [session_id], |r| r.get(0)).optional()?.flatten();
     Ok(rows
         .into_iter()
@@ -731,7 +899,7 @@ fn handle_taken(o: &Owner, handle: &str) -> Error {
 async fn list(State(code): S, caller: Caller, Path(owner): Path<String>) -> Result<Json<Vec<Value>>> {
     let o = member_owner(&code, &caller, &owner)?;
     let bots = code.db.sql().query(&format!("SELECT {BOT_COLS} FROM bots WHERE owner_id = ? ORDER BY handle_lower"), [o.id.as_str()], bot_row)?;
-    Ok(Json(bots.iter().map(|b| bot_json(&code, b)).collect::<Result<_>>()?))
+    Ok(Json(bots.iter().map(|b| bot_view(&code, &caller, b)).collect::<Result<_>>()?))
 }
 
 async fn create(State(code): S, caller: Caller, Path(owner): Path<String>, Body(b): Body) -> Result<(StatusCode, Json<Value>)> {
@@ -783,7 +951,7 @@ async fn create(State(code): S, caller: Caller, Path(owner): Path<String>, Body(
 async fn show(State(code): S, caller: Caller, Path((owner, handle)): Path<(String, String)>) -> Result<Json<Value>> {
     let o = member_owner(&code, &caller, &owner)?;
     let b = bot_or_404(&code, &o, &handle)?;
-    Ok(Json(bot_json(&code, &b)?))
+    Ok(Json(bot_view(&code, &caller, &b)?))
 }
 
 async fn edit(State(code): S, caller: Caller, Path((owner, handle)): Path<(String, String)>, Body(p): Body) -> Result<Json<Value>> {
@@ -979,7 +1147,9 @@ async fn sessions(State(code): S, caller: Caller, Path((owner, handle)): Path<(S
     let b = bot_or_404(&code, &o, &handle)?;
     let open_only = matches!(q.open.as_deref(), Some("1" | "true"));
     let rows = code.db.sql().query(
-        &format!("SELECT {SESSION_COLS} FROM bot_sessions WHERE bot_id = ? AND (? = 0 OR open = 1) AND updated_at < ? ORDER BY updated_at DESC, id DESC LIMIT ?"),
+        &format!(
+            "SELECT {SESSION_COLS} FROM bot_sessions WHERE bot_id = ? AND subject_kind IN ('change', 'work') AND (? = 0 OR open = 1) AND updated_at < ? ORDER BY updated_at DESC, id DESC LIMIT ?"
+        ),
         params![b.id, open_only as i64, q.before.unwrap_or(i64::MAX), PAGE],
         session_row,
     )?;
@@ -994,7 +1164,13 @@ async fn session(State(code): S, caller: Caller, Path((owner, handle, id)): Path
     let o = code.owner_or_404(&owner)?;
     let not_found = || Error::NotFound(format!("session {id}"));
     let b = bot_by_handle(code.db.sql(), &o.id, &handle)?.ok_or_else(not_found)?;
-    let s = code.db.sql().query_row(&format!("SELECT {SESSION_COLS} FROM bot_sessions WHERE id = ? AND bot_id = ?"), params![id, b.id], session_row).optional()?.ok_or_else(not_found)?;
+    // A chat is reached by its own route (`…/chat`), by its own person.
+    let s = code
+        .db
+        .sql()
+        .query_row(&format!("SELECT {SESSION_COLS} FROM bot_sessions WHERE id = ? AND bot_id = ? AND subject_kind != 'chat'"), params![id, b.id], session_row)
+        .optional()?
+        .ok_or_else(not_found)?;
     // Its owner's members see it; anyone else, when they read the subject's repo.
     let member = Code::bot_member(&caller, &o.id);
     match session_json(&code, &caller, &b, &s)? {

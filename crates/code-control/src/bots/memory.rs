@@ -215,7 +215,7 @@ async fn remember(State(code): S, caller: Caller, Path((owner, handle)): Path<(S
                 .optional()?;
             let (session, learned_in, kind) = found.ok_or_else(|| Error::Forbidden("This token's turn is gone.".into()))?;
             let in_private = learned_in.as_deref().and_then(|r| code.db.repo_by_id(r).ok().flatten()).is_some_and(|r| r.visibility == Visibility::Private);
-            let members_chat = matches!(kind.as_str(), "chat" | "test") && bot.visibility == "members";
+            let members_chat = kind == "chat" && bot.visibility == "members";
             (json!({ "kind": "turn", "turn": turn, "session": session }), named_private || in_private || members_chat)
         }
         Some(_) => return Err(Error::Forbidden("Only the bot itself, or its admins, add to its memory.".into())),

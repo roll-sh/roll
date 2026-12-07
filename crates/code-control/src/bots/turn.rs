@@ -503,17 +503,30 @@ impl Code {
             .optional()?)
     }
 
-    /// Push a session, whole (as its owner's admins see it), on the owner's agents stream (§9.2).
+    /// Push a session, whole (as its owner's admins see it), on the owner's agents stream (§9.2). A
+    /// chat goes to its person's own stream alone, never the bot owner's: `bot_session`, its
+    /// requests, and the bot's record with their `chat` summary. The owner's stream gets the
+    /// bot's record without `chat` (each reader's own; absent means keep yours).
     pub(crate) fn push_bot_session(&self, session: &str) {
         let Ok(Some((owner, v))) = super::api::session_value(self, session) else { return };
-        let hub = self.agents.hub(&owner);
-        let requests: Vec<Value> = v["requests"].as_array().cloned().unwrap_or_default();
         let bot = v["bot"].as_str().and_then(|b| bot_by_id(self.db.sql(), b).ok().flatten());
+        let person = (v["subject"]["kind"] == "chat").then(|| self.db.sql().query_row("SELECT subject_id FROM bot_sessions WHERE id = ?", [session], |r| r.get::<_, String>(0)).ok()).flatten();
+        let hub = self.agents.hub(person.as_deref().unwrap_or(&owner));
+        let requests: Vec<Value> = v["requests"].as_array().cloned().unwrap_or_default();
         let _ = hub.events.send(Arc::new(agent_proto::StreamEvent::BotSession { session: Box::new(v.clone()) }));
         // The bot's own record and its requests (§9.2), so its list and Needs you follow along.
         let Some(bot) = bot else { return };
-        if let Ok(b) = super::api::bot_json(self, &bot) {
-            let _ = hub.events.send(Arc::new(agent_proto::StreamEvent::Bot { bot: Box::new(b) }));
+        if let Ok(mut b) = super::api::bot_json(self, &bot) {
+            if let Some(p) = &person {
+                b["chat"] = super::api::chat_summary_of(self, &bot, p).unwrap_or(Value::Null);
+                let _ = hub.events.send(Arc::new(agent_proto::StreamEvent::Bot { bot: Box::new(b.clone()) }));
+                if let Some(o) = b.as_object_mut() {
+                    o.remove("chat");
+                }
+            }
+            if person.as_deref() != Some(owner.as_str()) {
+                let _ = self.agents.hub(&owner).events.send(Arc::new(agent_proto::StreamEvent::Bot { bot: Box::new(b) }));
+            }
         }
         let Ok(public) = super::api::public_bot_json(self, &Caller::Admin, &bot) else { return };
         for request in requests {
@@ -546,7 +559,7 @@ impl Code {
             // The provider's own questions end with its run.
             kept.extend(super::requests::withdraw_thread(c, &mut promised, &t.id)?);
             // Asked from chat: the report goes back to the thread.
-            crate::chatops::bots::queue_report(c, &s.id, &t.id)?;
+            crate::chatops::bots::queue_report(c, &t.id)?;
             c.execute("UPDATE owner_tokens SET expires_at = ? WHERE turn_id = ? AND (expires_at IS NULL OR expires_at > ?)", params![at + TURN_TOKEN_GRACE_S, t.id, at + TURN_TOKEN_GRACE_S])?;
             // Its real cost (`usage`) replaces what was reserved (§7.4).
             super::limits::release(c, &t.id)?;
@@ -566,9 +579,10 @@ impl Code {
             {
                 kept.extend(insert_answer(self, c, &mut promised, &bot, &s.subject_kind, &s.subject_id, repo, answer, &format!("answer:{}", t.id))?);
             }
-            // Three failures in a row close the session (§2.2).
+            // Three failures in a row close a work session (§2.2); a chat never closes.
             let last: Vec<String> = c.query("SELECT state FROM bot_turns WHERE session_id = ? ORDER BY seq DESC LIMIT ?", params![s.id, FAILS_CLOSE as i64], |r| r.get(0))?;
-            if last.len() == FAILS_CLOSE && last.iter().all(|st| matches!(st.as_str(), "failed" | "refused")) {
+            if s.subject_kind != "chat"
+                && last.len() == FAILS_CLOSE && last.iter().all(|st| matches!(st.as_str(), "failed" | "refused")) {
                 c.execute("UPDATE bot_sessions SET open = 0, ended = 'failed' WHERE id = ? AND open = 1", [s.id.as_str()])?;
                 kept.extend(super::requests::withdraw(c, &mut promised, &s.id, None)?);
                 c.execute(
@@ -582,8 +596,8 @@ impl Code {
             if let Some(l) = &end.carry_on {
                 let next = new_id("btn");
                 let n = c.execute(
-                    "INSERT INTO bot_turns (id, session_id, seq, key, origin, asked_by, principal, attended, message, model, state, reason, reason_text, resume_at, created_at) \
-                     SELECT ?, ?, (SELECT MAX(seq) + 1 FROM bot_turns WHERE session_id = ?), ?, ?, asked_by, principal, attended, ?, model, 'queued', ?, ?, ?, ? \
+                    "INSERT INTO bot_turns (id, session_id, seq, key, origin, asked_by, principal, attended, message, model, state, reason, reason_text, resume_at, created_at, chat_thread) \
+                     SELECT ?, ?, (SELECT MAX(seq) + 1 FROM bot_turns WHERE session_id = ?), ?, ?, asked_by, principal, attended, ?, model, 'queued', ?, ?, ?, ?, chat_thread \
                      FROM bot_turns WHERE id = ? AND EXISTS (SELECT 1 FROM bot_sessions WHERE id = ? AND open = 1) ON CONFLICT (key) DO NOTHING",
                     params![next, s.id, s.id, format!("carry_on:{}", t.id), CARRY_ON_ORIGIN, CARRY_ON, l.reason, l.waiting, l.resume_at, at, t.id, s.id],
                 )?;
@@ -854,7 +868,7 @@ fn orphaned(code: &Code, turn: &str, status: RunState) {
 
 async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
     let turn = turn_of(ctx);
-    let Some((t, s, bot)) = load(code, &turn).map_err(retry)? else { return Ok(StepOutcome::Done(json!({ "skip": true }))) };
+    let Some((t, mut s, bot)) = load(code, &turn).map_err(retry)? else { return Ok(StepOutcome::Done(json!({ "skip": true }))) };
     if !ctx.state().is_object() {
         ctx.set_state(json!({ "turn": t.id }));
     }
@@ -889,6 +903,18 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
     if let Some((reason, text, resume_at)) = waiting {
         code.hold_until(&t, &s, &reason, &text, Some(resume_at)).map_err(retry)?;
         return Ok(StepOutcome::Wait { after: Duration::from_secs((resume_at - now()).clamp(0, 3600) as u64 + 1) });
+    }
+    // A chat works in the bot's best repo within its asker's rights now (§2.1).
+    if s.subject_kind == "chat" {
+        match super::sessions::chat_repo(code, &bot, &t.principal) {
+            Ok(r) if s.repo_id.as_deref() != Some(r.id.as_str()) => {
+                code.db.sql().execute("UPDATE bot_sessions SET repo_id = ? WHERE id = ?", params![r.id, s.id]).map_err(retry)?;
+                s.repo_id = Some(r.id);
+            }
+            Ok(_) => {}
+            Err(Error::Coded(_, _, text)) => return refused(code, &t, "no_access", text),
+            Err(e) => return Err(retry(e)),
+        }
     }
     // 1. Rights, now (§4.1).
     let Some(repo) = s.repo_id.as_deref().and_then(|r| code.db.repo_by_id(r).ok().flatten()) else {
@@ -975,15 +1001,21 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
             None => return Ok(StepOutcome::Wait { after: Duration::from_secs(2) }),
         },
     };
-    // 5. The branch: the session's, the change's when the bot may push it, else its own.
+    // The conversation goes on where the last turn left it, or starts again, with a recap of the
+    // chat when it couldn't go on (a new home, provider or repo, the thread gone).
+    let continuing = continuing_thread(code, &s, &bot, &m, project.as_ref()).map_err(retry)?;
+    // 5. The branch: the session's, the change's when the bot may push it, else its own. A chat's
+    // new conversation gets one of its own (`…-<turn>`): the last one's worktree keeps its branch.
+    let own = format!("bot/{}/{}", bot.handle, s.id.trim_start_matches("bss_").chars().take(8).collect::<String>());
     let branch = match &s.branch {
         _ if bot.can_lead => String::new(),
+        Some(_) if s.subject_kind == "chat" && continuing.is_none() => format!("{own}-{}", t.id.trim_start_matches("btn_").chars().take(8).collect::<String>()),
         Some(b) => b.clone(),
         None => {
             let change = (s.subject_kind == "change").then(|| code.db.change(&s.subject_id).ok().flatten()).flatten();
             match change.and_then(|c| c.branch).filter(|b| rights.may_push(code, &repo, &code_store::full_ref(b))) {
                 Some(b) => b,
-                None => format!("bot/{}/{}", bot.handle, s.id.trim_start_matches("bss_").chars().take(8).collect::<String>()),
+                None => own,
             }
         }
     };
@@ -996,8 +1028,15 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
         Some(a) if a.starts_with("bot_") => Some(bot_by_id(code.db.sql(), a).ok().flatten().map_or_else(|| a.to_string(), |b| b.handle)),
         a => a.map(|a| code.owner_name_of(a)),
     };
+    let recap = match &continuing {
+        None if s.subject_kind == "chat" => recap_of(code, &s, &t).map_err(retry)?,
+        _ => None,
+    };
+    let chat_with = (s.subject_kind == "chat").then(|| code.owner_name_of(&s.subject_id));
     let ask = super::prompt::Ask {
         bot: &bot,
+        chat_with: chat_with.as_deref(),
+        recap: recap.as_deref(),
         owner: &owner_name,
         session: &s.id,
         turn: &t.id,
@@ -1014,10 +1053,10 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
     let (prompt, loaded) = super::prompt::build(code, &ask).await.map_err(retry)?;
     // 7. The turn's token: the bot's API and MCP credential, until its end plus the grace.
     let token = code.mint_turn_token(&t.id, now() + TURN_MAX.as_secs() as i64 + TURN_TOKEN_GRACE_S).map_err(retry)?;
-    let continuing = s.thread_id.clone().filter(|_| s.machine_id.as_deref() == Some(m.id.as_str()));
     let base = continuing.as_deref().map_or(0, |th| runs_of(code, &m.id, th).iter().map(|r| r.ordinal).max().unwrap_or(0));
     let title = match crate::bots::api::subject_of(code, &s.subject_kind, &s.subject_id).ok().flatten() {
         Some((r, v)) => format!("@{} on {}#{}", bot.handle, r.full_name(), v["number"]),
+        None if s.subject_kind == "chat" => format!("@{} with @{}", bot.handle, code.owner_name_of(&s.subject_id)),
         None => format!("@{} in {}", bot.handle, repo.full_name()),
     };
     let api = code.config.api_url.trim_end_matches('/');
@@ -1076,6 +1115,57 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
     }
     ctx.set_state(st);
     Ok(StepOutcome::Done(out))
+}
+
+/// After a chat's latest fresh start: the seq of the newest turn that had started then (0: none).
+fn fresh_after(code: &Code, session: &str) -> code_sql::Result<i64> {
+    let fresh: Option<String> = code.db.sql().query_row("SELECT fresh FROM bot_sessions WHERE id = ?", [session], |r| r.get(0)).optional()?;
+    Ok(fresh.map(|f| parse_json(&f, json!([]))).and_then(|l| l.as_array().and_then(|l| l.last()).and_then(|m| m["after"].as_i64())).unwrap_or(0))
+}
+
+/// The session's thread on `m`, when this turn goes on in its conversation: the thread is still
+/// there with the bot's provider and the repo's project, and no fresh start came after the last
+/// turn that ran on it. `None`: the turn starts a new conversation.
+fn continuing_thread(code: &Code, s: &SessionRow, bot: &BotRow, m: &MachineRow, project: Option<&ProjectId>) -> code_sql::Result<Option<String>> {
+    let Some(thread) = s.thread_id.clone().filter(|_| s.machine_id.as_deref() == Some(m.id.as_str())) else { return Ok(None) };
+    let Some((machine, th)) = crate::agents::store::thread_of(code.db.sql(), &m.owner_id, &thread)? else { return Ok(None) };
+    if machine != m.id || th.provider.0 != bot.provider || project.is_some_and(|p| *p != th.project) {
+        return Ok(None);
+    }
+    let last_ran: i64 = code.db.sql().query_row("SELECT COALESCE(MAX(seq), 0) FROM bot_turns WHERE session_id = ? AND thread_id = ?", params![s.id, thread], |r| r.get(0))?;
+    Ok((last_ran > fresh_after(code, &s.id)?).then_some(thread))
+}
+
+/// The exchanges a chat's recap carries, at most, and how much of each side.
+const RECAP_TURNS: i64 = 6;
+const RECAP_ASKED: usize = 500;
+const RECAP_ANSWER: usize = 1500;
+
+/// What a chat's new conversation is told of the one it can't go on in (§2.1): the chat's last
+/// exchanges since its latest fresh start, oldest first and bounded. `None` with nothing to tell.
+fn recap_of(code: &Code, s: &SessionRow, t: &TurnRow) -> code_sql::Result<Option<String>> {
+    let rows: Vec<(String, Option<String>, String, Option<String>)> = code.db.sql().query(
+        "SELECT origin, asked_by, message, report FROM bot_turns WHERE session_id = ? AND seq > ? AND seq < (SELECT seq FROM bot_turns WHERE id = ?) \
+         AND state IN ('done', 'failed', 'stopped') ORDER BY seq DESC LIMIT ?",
+        params![s.id, fresh_after(code, &s.id)?, t.id, RECAP_TURNS],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+    let cut = |text: &str, max: usize| if text.chars().count() <= max { text.trim().to_string() } else { format!("{}…", text.chars().take(max).collect::<String>().trim_end()) };
+    let lines: Vec<String> = rows
+        .into_iter()
+        .rev()
+        .map(|(origin, asked_by, message, report)| {
+            let who = match asked_by.as_deref() {
+                Some(a) if origin != CARRY_ON_ORIGIN && !a.starts_with("bot_") => format!("@{}", code.owner_name_of(a)),
+                _ if origin == "schedule" => "A scheduled ask".to_string(),
+                _ => "roll".to_string(),
+            };
+            let answer = report.as_deref().map(|r| parse_json(r, Value::Null)).and_then(|r| r["summary"].as_str().map(str::to_string)).filter(|a| !a.trim().is_empty());
+            let answered = answer.map_or_else(|| "(no answer: the turn stopped or failed first)".to_string(), |a| cut(&a, RECAP_ANSWER));
+            format!("{who} said:\n{}\n\nYou answered:\n{answered}", cut(&message, RECAP_ASKED))
+        })
+        .collect();
+    Ok((!lines.is_empty()).then(|| lines.join("\n\n---\n\n")))
 }
 
 /// The bot's home machine: its machine, or its sandbox (made the first time and kept in the
@@ -1236,7 +1326,9 @@ async fn report(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
     // The provider's own approvals and questions are the session's requests (for the asker when a
     // person asked, else the repo's writers), and close when they're answered anywhere.
     if let Some(r) = &run {
-        let for_user = t.asked_by.as_deref().filter(|a| !a.starts_with("bot_") && *a != super::OPERATOR);
+        // A chat's are its person's.
+        let person = (s.subject_kind == "chat").then_some(s.subject_id.as_str());
+        let for_user = t.asked_by.as_deref().or(person).filter(|a| !a.starts_with("bot_") && *a != super::OPERATOR);
         let on = super::requests::OnThread { session: &s.id, turn: &t.id, for_user, handle: &bot.handle, machine: &machine, thread: &thread, run: r.id.as_str() };
         if super::requests::sync_thread(code, &on).map_err(retry)? {
             code.push_bot_session(&s.id);
@@ -1387,20 +1479,30 @@ async fn report(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
 }
 
 /// Inside a write: stop a session (§5.9). Queued and held turns stop; the active one is
-/// `stopping` (its `bot.report` interrupts it and ends it); an inbox row wakes it. The session
-/// closes. Whether it was open. Whoever stopped it is `by` (`own_…`, or a bot's id).
+/// `stopping` (its `bot.report` interrupts it and ends it); an inbox row wakes it. A work session
+/// closes; a chat stays open. `None` when it wasn't open, else the turn that was under way.
+/// Whoever stopped it is `by` (`own_…`, or a bot's id).
 pub(crate) fn stop_on(c: &Conn<'_>, promised: &mut Promises, kept: &mut Vec<Kept>, session: &str, by: &str) -> code_sql::Result<Option<Option<String>>> {
-    let found: Option<(String, String, i64)> = c
-        .query_row("SELECT b.owner_id, b.id, s.open FROM bot_sessions s JOIN bots b ON b.id = s.bot_id WHERE s.id = ?", [session], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+    let found: Option<(String, String, i64, String)> = c
+        .query_row("SELECT b.owner_id, b.id, s.open, s.subject_kind FROM bot_sessions s JOIN bots b ON b.id = s.bot_id WHERE s.id = ?", [session], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
         .optional()?;
-    let Some((owner_id, bot_id, open)) = found else { return Ok(None) };
+    let Some((owner_id, bot_id, open, kind)) = found else { return Ok(None) };
     if open == 0 {
         return Ok(None);
     }
     let at = now();
-    c.execute("UPDATE bot_sessions SET open = 0, ended = 'stopped', updated_at = ? WHERE id = ?", params![at, session])?;
+    // A chat stays (its next message starts a new turn); only its turns stop.
+    if kind == "chat" {
+        c.execute("UPDATE bot_sessions SET updated_at = ? WHERE id = ?", params![at, session])?;
+    } else {
+        c.execute("UPDATE bot_sessions SET open = 0, ended = 'stopped', updated_at = ? WHERE id = ?", params![at, session])?;
+    }
     kept.extend(super::requests::withdraw(c, promised, session, None)?);
-    kept.extend(super::events::turn(c, promised, session, "session.stopped", None)?);
+    if kind != "chat" {
+        kept.extend(super::events::turn(c, promised, session, "session.stopped", None)?);
+    }
     // Its words follow the end, never the hold it was in.
     let name: Option<String> = if by.starts_with("bot_") {
         c.query_row("SELECT '@' || handle FROM bots WHERE id = ?", [by], |r| r.get(0)).optional()?

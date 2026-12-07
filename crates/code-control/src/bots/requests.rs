@@ -400,10 +400,23 @@ pub(crate) fn of_session(code: &Code, session: &str) -> Result<Vec<RequestRow>> 
     Ok(code.db.sql().query(&format!("SELECT {COLS} FROM bot_requests WHERE session_id = ? ORDER BY created_at, id"), [session], row)?)
 }
 
+/// A chat's requests for one page of its turns (seq `from` up to `before`) and every open one.
+pub(crate) fn of_chat_page(code: &Code, session: &str, from: i64, before: i64) -> Result<Vec<RequestRow>> {
+    Ok(code.db.sql().query(
+        &format!(
+            "SELECT {COLS} FROM bot_requests WHERE session_id = ?1 AND (state = 'open' OR turn_id IN (SELECT id FROM bot_turns WHERE session_id = ?1 AND seq >= ?2 AND seq < ?3)) \
+             ORDER BY created_at, id LIMIT 200"
+        ),
+        params![session, from, before],
+        row,
+    )?)
+}
+
 /// The person a session's open request waits for (`SessionSummary.waiting_for`), when one does;
 /// `Some(None)` when an open request names no one (any writer answers it).
 pub(crate) fn waiting_for(code: &Code, session: &str) -> Result<Option<Option<String>>> {
-    Ok(of_session(code, session)?.into_iter().find(|r| r.shown_state() == "open").map(|r| r.for_user.map(|u| code.owner_name_of(&u))))
+    let open: Vec<RequestRow> = code.db.sql().query(&format!("SELECT {COLS} FROM bot_requests WHERE session_id = ? AND state = 'open' ORDER BY created_at, id LIMIT 50"), [session], row)?;
+    Ok(open.into_iter().find(|r| r.shown_state() == "open").map(|r| r.for_user.map(|u| code.owner_name_of(&u))))
 }
 
 pub(crate) fn by_id(code: &Code, id: &str) -> Result<Option<RequestRow>> {
@@ -420,7 +433,7 @@ fn caller_id(caller: &Caller) -> Option<String> {
 }
 
 /// Whether `caller` may answer `r`: the person it's for, or, when it names no one, a writer of
-/// the session's repo. A bot answers nothing.
+/// the session's repo (a chat's: its own person). A bot answers nothing.
 fn may_answer(code: &Code, caller: &Caller, r: &RequestRow) -> Result<bool> {
     if caller.bot().is_some() {
         return Ok(false);
@@ -432,7 +445,11 @@ fn may_answer(code: &Code, caller: &Caller, r: &RequestRow) -> Result<bool> {
     match &r.for_user {
         Some(u) => Ok(me.as_deref() == Some(u.as_str())),
         None => {
-            let repo: Option<String> = code.db.sql().query_row("SELECT repo_id FROM bot_sessions WHERE id = ?", [r.session.as_str()], |x| x.get(0)).optional()?.flatten();
+            let (kind, subject, repo): (String, String, Option<String>) =
+                code.db.sql().query_row("SELECT subject_kind, subject_id, repo_id FROM bot_sessions WHERE id = ?", [r.session.as_str()], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?)))?;
+            if kind == "chat" {
+                return Ok(me.as_deref() == Some(subject.as_str()));
+            }
             Ok(match repo.and_then(|id| code.db.repo_by_id(&id).ok().flatten()) {
                 Some(repo) => Code::writes(caller, &repo),
                 None => false,
@@ -595,6 +612,10 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, Path((owner, id))
                     let origin = origin.as_str();
                     let q = Queue { bot: &bot, kind: &kind, subject: &subject, repo: &repo, origin, asked_by: Some(&me), principal: &me, attended: true, message: &words, key: &key };
                     kept.extend(queue_turn(&code, c, &mut promised, &q)?.kept);
+                    // Asked from a Slack or Discord thread: the answer's turn reports there too.
+                    if let Some(t) = &turn {
+                        c.execute("UPDATE bot_turns SET chat_thread = (SELECT chat_thread FROM bot_turns WHERE id = ?) WHERE key = ? AND chat_thread IS NULL", params![t.id, key])?;
+                    }
                 }
             }
         }
