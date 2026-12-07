@@ -3,6 +3,7 @@
  * of a workspace project per change, with a branch of every data resource. Change both together.
  */
 
+import { apiPath } from "./api-path";
 import { withSession } from "./code-token";
 import type { NoteRecording, ReplayData } from "./preview-recording";
 
@@ -882,7 +883,7 @@ export async function notePicture(id: string, note: string, n: number): Promise<
 /** A kept session's replay (`GET …/sessions/{session}`), or `null` when it's gone (past the
  * project's days, or the rule turned off). Untrusted, for the sandboxed player only. */
 export async function sessionRecording(id: string, session: string): Promise<SessionRecording | null> {
-  const res = await fetch(`${ROLL_API}${one(id)}/sessions/${encodeURIComponent(session)}`, withSession({ headers: apiHeaders(), cache: "no-store" }));
+  const res = await fetch(`${ROLL_API}${apiPath(`${one(id)}/sessions/${encodeURIComponent(session)}`)}`, withSession({ headers: apiHeaders(), cache: "no-store" }));
   onApiStatus(res.status);
   if (res.status === 404) return null;
   if (!res.ok) throw new Error(`${res.status} ${res.statusText}`.trim());
@@ -896,7 +897,7 @@ export async function sessionPicture(id: string, session: string, n: number): Pr
 }
 
 async function replayPicture(url: string): Promise<string | null> {
-  const res = await fetch(url, withSession({ headers: apiHeaders(), cache: "no-store" }));
+  const res = await fetch(`${ROLL_API}${apiPath(url.slice(ROLL_API.length))}`, withSession({ headers: apiHeaders(), cache: "no-store" }));
   onApiStatus(res.status);
   const type = (res.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
   if (!res.ok || !PICTURE_TYPES.includes(type)) return null;
