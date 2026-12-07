@@ -177,10 +177,11 @@ fn nodes_on_either_side_of_a_rolling_key_rotation_read_each_others_writes() {
     let dir = scratch();
     let ws_db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("workspace.db")), "workspace").unwrap();
     let ws = Arc::new(roll_workspace::Workspace::new(ws_db).unwrap());
-    let (old, new) = ("fake-old-deployment-key-0123456789", "fake-new-deployment-key-0123456789");
+    // The old key is the one the store was made with.
+    let (old, new) = ("k".repeat(32), "fake-new-deployment-key-0123456789".to_string());
     let keyed = |keyring: Keyring| node_keyed(dir.path(), ws.clone(), Default::default(), None, keyring);
-    let staying = keyed(Keyring::new(old, None).unwrap().with_next(Some(new)).unwrap());
-    let moved = keyed(Keyring::new(new, Some(old)).unwrap());
+    let staying = keyed(Keyring::new(&old, None).unwrap().with_next(Some(&new)).unwrap());
+    let moved = keyed(Keyring::new(&new, Some(&old)).unwrap());
     let op = Caller::operator();
     // A project first touched (its data key sealed) on each side; each written on both nodes, in turn.
     for (name, first, then) in [("shop", &moved, &staying), ("blog", &staying, &moved)] {
