@@ -1,6 +1,7 @@
 import { HorizonMark, type MarkState } from "@roll/brand";
 import { Check, Copy, X } from "lucide-react";
 import { createContext, useCallback, useContext, useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useModal } from "../use-modal";
 import { prettyBody, prettyJson, type MsgState, type RunStatus } from "@/lib/tasks-api";
 import { SkeletonLines } from "../loading";
 import { useMarkActions, useMarkBusy } from "../mark-state";
@@ -282,45 +283,11 @@ export function Segmented<T extends string>({
   );
 }
 
-const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
-
-/**
- * Right-hand detail drawer, a modal dialog over the page: focus moves into it and stays there, Escape
- * or a click outside closes it, and focus goes back to what opened it.
- */
+/** Right-hand detail drawer, a modal dialog over the page (`useModal`): Escape or a click outside closes it. */
 export function Drawer({ title, onClose, children, actions }: { title: ReactNode; onClose: () => void; children: ReactNode; actions?: ReactNode }) {
   const panel = useRef<HTMLElement>(null);
   const titleId = useId();
-  const close = useRef(onClose);
-  close.current = onClose;
-  useEffect(() => {
-    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    panel.current?.focus({ preventScroll: true });
-    const onKey = (e: KeyboardEvent) => {
-      const el = panel.current;
-      // A dialog over the drawer (a confirm) has its own Escape and Tab.
-      const inner = (e.target as Element | null)?.closest?.("[role=dialog],[role=alertdialog]");
-      if (!el || (inner && inner !== el)) return;
-      if (e.key === "Escape" && !e.defaultPrevented) return close.current();
-      if (e.key !== "Tab") return;
-      const all = [...el.querySelectorAll<HTMLElement>(FOCUSABLE)].filter((x) => x.getClientRects().length > 0);
-      if (!all.length) return e.preventDefault();
-      const [first, last] = [all[0], all[all.length - 1]];
-      const at = document.activeElement;
-      if (e.shiftKey && (at === first || at === el || !el.contains(at))) {
-        e.preventDefault();
-        last.focus();
-      } else if (!e.shiftKey && (at === last || !el.contains(at))) {
-        e.preventDefault();
-        first.focus();
-      }
-    };
-    document.addEventListener("keydown", onKey);
-    return () => {
-      document.removeEventListener("keydown", onKey);
-      if (opener?.isConnected) opener.focus({ preventScroll: true });
-    };
-  }, []);
+  useModal(panel, onClose);
   return (
     <div className="fixed inset-0 z-40 flex justify-end bg-(--scrim)" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
       <aside ref={panel} role="dialog" aria-modal="true" aria-labelledby={titleId} tabIndex={-1} className="drawer-in flex h-full w-full max-w-2xl flex-col border-l border-line bg-panel outline-none">
