@@ -3,7 +3,9 @@
 -- in index_fetch_heap), idx_tup_read for every index tuple the scan returns, the entries of dead
 -- versions too until kill_prior_tuple marks them, and EXPLAIN ANALYZE's Heap Fetches the scan's
 -- total over its loops and workers. Serial with every page all-visible, after an UPDATE of 200
--- rows, and in parallel after VACUUM.
+-- rows, and in parallel after VACUUM; in parallel again after a DELETE without VACUUM (pages not
+-- all-visible), and with a transaction's own DELETE not committed. A count(*) through the scan
+-- reads none of its columns: its runs are counted, not made rows, with the same counters.
 CREATE TABLE a352i_t (id int PRIMARY KEY, v int NOT NULL, pad text);
 INSERT INTO a352i_t SELECT g, g % 97, repeat('x', 100) FROM generate_series(1, 200000) g;
 VACUUM (ANALYZE) a352i_t;
@@ -33,3 +35,14 @@ SELECT count(*) FROM a352i_t;
 SELECT pg_stat_force_next_flush();
 SELECT idx_scan, idx_tup_read, idx_tup_fetch FROM pg_stat_user_indexes WHERE indexrelname = 'a352i_t_pkey';
 SELECT idx_scan, idx_tup_fetch FROM pg_stat_user_tables WHERE relname = 'a352i_t';
+DELETE FROM a352i_t WHERE id % 500 = 3;
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT count(*) FROM a352i_t;
+SELECT count(*) FROM a352i_t;
+SELECT pg_stat_force_next_flush();
+SELECT idx_scan, idx_tup_read, idx_tup_fetch FROM pg_stat_user_indexes WHERE indexrelname = 'a352i_t_pkey';
+SELECT idx_scan, idx_tup_fetch FROM pg_stat_user_tables WHERE relname = 'a352i_t';
+BEGIN;
+DELETE FROM a352i_t WHERE id % 250 = 11;
+SELECT count(*) FROM a352i_t;
+ROLLBACK;
+SELECT count(*) FROM a352i_t;

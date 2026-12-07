@@ -1174,6 +1174,23 @@ fn split_need(d: &Decode, plan: &super::vector::AggPlan, agg: bool) -> Option<Ve
     (upto > kc).then(|| plan.need.iter().enumerate().map(|(c, &n)| n && c <= kc).collect())
 }
 
+/// Whether an index-only scan's rows go the batch way: its plan reads nothing of them (no
+/// filter, stage, key column or computed value, no group key, every aggregate a count(*) with a
+/// count state), so a run is counted, not decoded (`Pre::decode_none`). Its chunk's fill is the
+/// same either way: the entries the snapshot sees, their heap fetches counted as PostgreSQL's
+/// index-only scan counts them (`IndexChunk::fetch_in`, `sizing::IosVis`). The row path made a
+/// row of every entry, its key columns decoded (`Decode::ios_row`), to count it.
+fn ios_counts(d: &Decode, spec: Option<&super::partial::Spec>) -> bool {
+    use super::partial::Partial;
+    d.filter.is_none()
+        && !d.filtered
+        && d.stages.is_empty()
+        && !d.with_key
+        && d.extra.is_empty()
+        && d.topk.is_none()
+        && spec.is_some_and(|s| s.keys.is_empty() && s.words.is_none() && s.aggs.iter().all(|(k, _, st)| k.is_none() && matches!(st, Partial::Count(_))))
+}
+
 /// For an aggregating scan whose only stage is a hash join's probe of an integer key
 /// (`Probe::int_key_col`; an inner or right join, no condition beyond the keys), the outer
 /// columns its joined rows have: those the scan's row has (`need` and not `late`) that the
@@ -1268,7 +1285,7 @@ impl<'a> Pre<'a> {
 
     /// `new`'s kernels (the same for every chunk of the scan: `Decode::vplan` keeps them).
     fn compile(d: &Decode, spec: Option<&super::partial::Spec>, probe: Option<usize>) -> Option<VPlan> {
-        if d.ios.is_some()
+        if (d.ios.is_some() && !ios_counts(d, spec))
             || !d.raw.is_empty()
             || d.topk.is_some()
             || (spec.is_some() && !d.extra.is_empty())

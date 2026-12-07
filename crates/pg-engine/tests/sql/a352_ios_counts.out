@@ -138,3 +138,57 @@ idx_scan:int8 | idx_tup_fetch:int8
 11 | 23534
 -- SELECT 1
 
+> DELETE FROM a352i_t WHERE id % 500 = 3
+-- DELETE 400
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT count(*) FROM a352i_t
+QUERY PLAN:text
+Finalize Aggregate (actual rows=1.00 loops=1)
+  ->  Gather (actual rows=3.00 loops=1)
+        Workers Planned: 2
+        Workers Launched: 2
+        ->  Partial Aggregate (actual rows=1.00 loops=3)
+              ->  Parallel Index Only Scan using a352i_t_pkey on a352i_t (actual rows=66533.33 loops=3)
+                    Heap Fetches: 23014
+                    Index Searches: 1
+-- EXPLAIN
+
+> SELECT count(*) FROM a352i_t
+count:int8
+199600
+-- SELECT 1
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT idx_scan, idx_tup_read, idx_tup_fetch FROM pg_stat_user_indexes WHERE indexrelname = 'a352i_t_pkey'
+idx_scan:int8 | idx_tup_read:int8 | idx_tup_fetch:int8
+13 | 1604800 | 68762
+-- SELECT 1
+
+> SELECT idx_scan, idx_tup_fetch FROM pg_stat_user_tables WHERE relname = 'a352i_t'
+idx_scan:int8 | idx_tup_fetch:int8
+13 | 68762
+-- SELECT 1
+
+> BEGIN
+-- BEGIN
+
+> DELETE FROM a352i_t WHERE id % 250 = 11
+-- DELETE 800
+
+> SELECT count(*) FROM a352i_t
+count:int8
+198800
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> SELECT count(*) FROM a352i_t
+count:int8
+199600
+-- SELECT 1
+
