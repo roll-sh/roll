@@ -22,11 +22,13 @@ const metrics = (box: HTMLElement | null) => {
  * Keep the end of a live log in view while the reader is at it, and leave them be once they
  * scroll up to read (T3 Code's transcript): when `change` moves and they were within `NEAR` px of
  * the end, it scrolls there (smoothly; at once with reduced motion). Scrolling back down to the
- * end follows again. `start`: follow from the first render (a chat opens at its newest message).
+ * end follows again. `start`: follow from the first render (a chat opens at its newest message,
+ * there at once rather than scrolling through everything above it).
  */
 export function useFollowEnd(end: RefObject<HTMLElement | null>, change: unknown, start = false) {
   const reduced = useReducedMotion();
   const pinned = useRef(start);
+  const opened = useRef(!start);
   const box = useRef<HTMLElement | null>(null);
   useEffect(() => {
     const el = end.current;
@@ -49,7 +51,8 @@ export function useFollowEnd(end: RefObject<HTMLElement | null>, change: unknown
     box.current ??= scroller(end.current);
     const m = metrics(box.current);
     if (m.gap <= 1) return;
-    const to = { top: m.height, behavior: reduced ? ("auto" as const) : ("smooth" as const) };
+    const to = { top: m.height, behavior: reduced || !opened.current ? ("auto" as const) : ("smooth" as const) };
+    opened.current = true;
     if (box.current) box.current.scrollTo?.(to);
     else if (m.height > window.innerHeight) window.scrollTo(to);
   }, [change, reduced, end]);

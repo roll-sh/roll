@@ -21,7 +21,7 @@ import { RunsOn } from "./runs-on";
 import { Busy, PlanList, StepRow, TurnWhy } from "./session-parts";
 import { StateGlyph } from "./state-glyph";
 import { useFollowEnd } from "./follow";
-import { BotsCrumb, ShrinkButton } from "./expanded";
+import { BotsCrumb } from "./expanded";
 
 /** How many of a turn's work log entries show before "Show N earlier steps". */
 const RECENT = 12;
@@ -121,7 +121,7 @@ export function SessionScreen({ owner, handle, id }: { owner: string; handle: st
       </AppShell>
     );
   return (
-    <AppShell crumb={crumb} actions={<ShrinkButton view={{ kind: "bot", owner, handle, session: id }} />} wide>
+    <AppShell crumb={crumb} wide>
       {s.status === "loading" || who.status === "loading" ? (
         <Rows n={5} />
       ) : s.status === "absent" ? (

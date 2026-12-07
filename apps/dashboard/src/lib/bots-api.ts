@@ -23,7 +23,7 @@ export type BotCredential = "inherit" | CredentialMode;
 export type Teammates = "owner_plan" | "ask_owner" | "asker_plan";
 /** `stopped`: its last turn was stopped. */
 export type DisplayState = "thinking" | "working" | "needs_you" | "blocked" | "done" | "failed" | "stopped";
-export type SubjectKind = "change" | "work" | "chat" | "test";
+export type SubjectKind = "change" | "work" | "chat";
 export type Home =
   | { kind: "machine"; id: string; label: string }
   /** `size`: one of the server's sandbox sizes (`GET …/sandboxes`). */
@@ -89,6 +89,25 @@ export interface Bot {
   last_activity: number | null;
   /** Why it waits: its oldest held turn's reason, words and when it looks again; null when none is held. */
   waiting: Held | null;
+  /**
+   * The caller's own chat with it: null before they wrote to it (and for a caller who can't chat);
+   * absent in a `bot` event that isn't the caller's own (keep the one shown).
+   */
+  chat?: ChatSummary | null;
+}
+/** The caller's one chat with a bot, as its row in the sidebar says it. */
+export interface ChatSummary {
+  id: string;
+  display: DisplayState;
+  updated_at: number;
+  /**
+   * The newest turn's last word (its first line, plain, at most 200 characters): the bot's answer,
+   * roll's words for an end without one, else what was asked (`me`; `roll` for a schedule's or a
+   * carry-on's).
+   */
+  last: { text: string; at: number; from: "bot" | "me" | "roll" } | null;
+  /** The bot's finished replies and requests since the person last read the chat. */
+  unread: number;
 }
 /** A held turn's reason, its words and when it looks again (Unix seconds): `Bot.waiting`, `SessionSummary.held`. */
 export interface Held {
@@ -176,14 +195,15 @@ export interface AuditEntry {
 
 export interface Subject {
   kind: SubjectKind;
-  id: string;
+  /** A chat's is null. */
+  id: string | null;
   repo: string | null;
   number: number | null;
-  /** A chat's is its first message's first line, else "Chat" or "Test chat"; "" for a change or issue that's gone. */
+  /** A chat's is "Chat"; "" for a change or issue that's gone. */
   title: string;
 }
 export interface SessionCreate {
-  subject: { kind: "chat" | "test" } | { kind: "change" | "work"; id: string };
+  subject: { kind: "change" | "work"; id: string };
   message: string;
   model?: string | null;
   key: string;
@@ -218,6 +238,19 @@ export interface Session extends SessionSummary {
   live: SessionLive | null;
   /** A work log for each of its latest 10 turns that ran, newest first, kept after they end (members only; `[]` for anyone else). */
   logs: WorkLog[];
+}
+/**
+ * The caller's one chat with a bot (`GET …/chat`): a session that never closes, one page of its
+ * turns (oldest first), the page before it (`older`, null at the start), where the person started
+ * fresh, and when they last read it. An empty chat has `id: null` until the first message.
+ */
+export interface Chat extends Omit<Session, "id"> {
+  id: string | null;
+  older: number | null;
+  /** Where the person started fresh, oldest first: after the turn whose `seq` is `after`. */
+  fresh: { at: number; after: number }[];
+  read_at: number | null;
+  summary: ChatSummary | null;
 }
 export type TurnState = "queued" | "dispatching" | "running" | "waiting" | "held" | "stopping" | "done" | "failed" | "stopped" | "refused";
 export type DecidedBy = "owner.unattended" | "bot.teammates" | "bot.credential" | "owner.default_credential" | "pool.when_limited" | `request:${string}`;
@@ -708,7 +741,7 @@ export interface GoalChild {
 
 /**
  * Something a bot is asked on a schedule (§5.1): a cron line in a time zone, on or off, when it
- * runs next. Each run (a firing or Run now) is a chat session of its own with one unattended turn,
+ * runs next. Each run (a firing or Run now) is one unattended turn in its maker's chat with the bot,
  * acting within the rights of its maker (`created_by`, the last to set it up or edit it) now; when
  * they can no longer manage the bot it turns itself off and `note` says why. The server works out
  * `next_run_at`; the dashboard never evaluates cron itself.
@@ -722,7 +755,7 @@ export interface ScheduledAsk {
   enabled: boolean;
   /** Unix seconds; null while it's off. */
   next_run_at: number | null;
-  /** The last run: when, its session and how it went. */
+  /** The last run: when, its maker's chat and how it went. */
   last: { at: number; session: string; display: DisplayState } | null;
   /** Why it turned itself off; null otherwise. */
   note: string | null;
@@ -754,15 +787,15 @@ const botBase = (owner: string, handle: string) => `/v1/code/agents/${e(owner)}/
 
 /** A bot's profile: `/{owner}/@{handle}`. */
 export const botHref = (owner: string, handle: string) => `/${e(owner)}/@${e(handle)}`;
-/** Where a session's subject is on the site: a pull request's or an issue's page; null for chats and tests. */
+/** Where a session's subject is on the site: a pull request's or an issue's page; null for a chat. */
 export function subjectHref(s: Pick<Subject, "kind" | "repo" | "number">): string | null {
   if (!s.repo || s.number === null || (s.kind !== "change" && s.kind !== "work")) return null;
   return `/${s.repo}/${s.kind === "change" ? "changes" : "work"}/${s.number}`;
 }
-/** What a subject is called: its title (a chat's first line), or "Chat"/"Test chat" when it has none. */
+/** What a subject is called: its title, or "Chat" / "Untitled" when it has none. */
 export function subjectTitle(s: Pick<Subject, "kind" | "title">): string {
   if (s.title.trim()) return s.title;
-  return s.kind === "test" ? "Test chat" : s.kind === "chat" ? "Chat" : "Untitled";
+  return s.kind === "chat" ? "Chat" : "Untitled";
 }
 /** How a bot is written: `@rev` among its owner's repos, `@owner/rev` elsewhere. */
 export const mentionOf = (bot: { owner: string; handle: string }, repo?: string | null) =>
@@ -855,15 +888,30 @@ export function createBotsApi(base: string, token?: string | (() => string | und
     setAccess: (owner: string, handle: string, access: BotAccess[]) => send<BotAccess[]>("PUT", `${botBase(owner, handle)}/access`, access),
     usage: (owner: string, handle: string, month?: string) => get<BotUsage>(`${botBase(owner, handle)}/usage${month ? `?month=${e(month)}` : ""}`),
     audit: (owner: string, handle: string, before?: number) => get<AuditEntry[]>(`${botBase(owner, handle)}/audit${before ? `?before=${before}` : ""}`),
+    /** Its work: sessions on changes and issues, newest first (a chat is never here). */
     botSessions: (owner: string, handle: string, open = false) => list<SessionSummary>(`${botBase(owner, handle)}/sessions${open ? "?open=1" : ""}`),
-    /** A chat, a test chat (New bot's, once the bot is made) or a session on a change or an issue. */
+    /** A session on a change or an issue. */
     startSession: (owner: string, handle: string, body: SessionCreate) => send<SessionView>("POST", `${botBase(owner, handle)}/sessions`, body),
+    /** The caller's one chat with it: the newest `limit` turns before the turn `before` (its `seq`). */
+    chat: (owner: string, handle: string, before?: number | null, limit?: number) => {
+      const q = [before != null ? `before=${before}` : "", limit ? `limit=${limit}` : ""].filter(Boolean).join("&");
+      return get<Chat>(`${botBase(owner, handle)}/chat${q ? `?${q}` : ""}`);
+    },
+    /** A message in the caller's chat: a steer while their turn runs, else a turn queued after the rest. */
+    say: (owner: string, handle: string, body: { message: string; key: string; model?: string | null }) => send<Turn>("POST", `${botBase(owner, handle)}/chat`, body),
+    /** Stop the caller's turn under way and what's queued behind it; the chat stays. */
+    stopChat: (owner: string, handle: string) => send<Chat>("POST", `${botBase(owner, handle)}/chat/stop`, {}),
+    /** The next turn starts a new conversation (a `fresh` marker); nothing is deleted. */
+    freshChat: (owner: string, handle: string) => send<Chat>("POST", `${botBase(owner, handle)}/chat/fresh`, {}),
+    /** The caller has read their chat up to now. */
+    readChat: (owner: string, handle: string) => send<null>("POST", `${botBase(owner, handle)}/chat/read`, {}),
     /** A bot's scheduled asks, oldest first (members read; admins, as people, make and change them). */
     schedules: (owner: string, handle: string) => list<ScheduledAsk>(`${botBase(owner, handle)}/schedules`),
     addSchedule: (owner: string, handle: string, body: ScheduledAskInput) => send<ScheduledAsk>("POST", `${botBase(owner, handle)}/schedules`, body),
     editSchedule: (owner: string, handle: string, id: string, body: Partial<ScheduledAskInput>) => send<ScheduledAsk>("PATCH", `${botBase(owner, handle)}/schedules/${e(id)}`, body),
     removeSchedule: (owner: string, handle: string, id: string) => send<null>("DELETE", `${botBase(owner, handle)}/schedules/${e(id)}`),
-    runSchedule: (owner: string, handle: string, id: string) => send<SessionView>("POST", `${botBase(owner, handle)}/schedules/${e(id)}/run`, { key: newKey() }),
+    /** Runs it now: a turn in its maker's chat. */
+    runSchedule: (owner: string, handle: string, id: string) => send<Turn>("POST", `${botBase(owner, handle)}/schedules/${e(id)}/run`, { key: newKey() }),
 
     settings: (owner: string) => get<OwnerBotSettings>(`/v1/code/agents/${e(owner)}/bots/settings`),
     saveSettings: (owner: string, s: Partial<OwnerBotSettings>) => send<OwnerBotSettings>("PUT", `/v1/code/agents/${e(owner)}/bots/settings`, s),

@@ -5,7 +5,7 @@
  * `display` and what the page shows between two reads can't disagree.
  */
 
-import type { ActivityKind, BotRequest, DecidedBy, DisplayState, Halted, Home, LiveStep, PlanItem, SessionLive, SessionSummary, SessionView, StepKind, Subject, Turn, TurnCredential, WorkLog } from "./bots-api";
+import type { ActivityKind, BotRequest, DecidedBy, DisplayState, Halted, Home, HomeOption, LiveStep, PlanItem, SessionLive, SessionSummary, SessionView, StepKind, Subject, Turn, TurnCredential, WorkLog } from "./bots-api";
 
 // ── the seven states ──
 
@@ -129,6 +129,21 @@ export function modelName(id: string | null, provider: string): string {
   return g ? `GPT-${g[1]}` : id;
 }
 
+/**
+ * A bot's model by the name its computer gives it ("Fake 1", "Opus 5.5"): the model its home's
+ * provider lists, else one any home lists, else `modelName`'s guess from the id. Left on the
+ * provider's default, that default's name.
+ */
+export function modelLabel(b: { model: string | null; provider: string; home: Home }, homes?: readonly HomeOption[] | null): string {
+  const own = homes?.find((h) => (b.home.kind === "machine" ? h.home.kind === "machine" && h.home.id === b.home.id : h.home.kind === "sandbox"));
+  const providers = [own, ...(homes ?? [])].flatMap((h) => h?.providers.filter((p) => p.id === b.provider) ?? []);
+  for (const p of providers) {
+    const m = b.model ? p.models.find((x) => x.id === b.model) : (p.models.find((x) => x.default) ?? null);
+    if (m?.name) return m.name;
+  }
+  return modelName(b.model, b.provider);
+}
+
 /** Where a turn ran: "@ana's Mac", "its own sandbox". */
 export function homeText(home: Home | null): string | null {
   if (!home) return null;
@@ -248,7 +263,7 @@ function bareArg(kind: StepKind, arg: string): string {
 
 /** A subject in one short line: "rollhq/clsx#8 · Fix the parser", or a chat's title. */
 export function subjectLine(s: Pick<Subject, "kind" | "repo" | "number" | "title">): string {
-  const title = s.title.trim() || (s.kind === "test" ? "Test chat" : s.kind === "chat" ? "Chat" : "Untitled");
+  const title = s.title.trim() || (s.kind === "chat" ? "Chat" : "Untitled");
   return s.repo && s.number !== null ? `${s.repo}#${s.number} · ${title}` : title;
 }
 
@@ -436,6 +451,9 @@ export function sessionLine(s: Pick<SessionSummary, "handle" | "display" | "wait
 }
 
 const LIMITS: ReadonlySet<string> = new Set(["plan_limit", "pool_limited"]);
+
+/** A turn that stopped at a plan's limit: not a failure to worry about, it carries on when the limit resets. */
+export const hitLimit = (t: Pick<Turn, "reason">) => !!t.reason && LIMITS.has(t.reason);
 
 /** The turn roll starts once a plan's limit resets: its message is roll's instruction to the bot, not a person's words. */
 export const carriesOn = (t: Pick<Turn, "origin">) => t.origin === "carry_on";

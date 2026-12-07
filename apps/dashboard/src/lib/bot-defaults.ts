@@ -20,8 +20,9 @@ export interface Look {
   handle: string;
   seed: string | null;
   color: BotColor;
-  /** "What should it do?" in the maker's words, or a preset's role. */
+  /** What it does in a line: its role's, unless the maker wrote their own. */
   role: string;
+  /** Its role (the engineer when none is picked). */
   template: BotTemplate["id"] | null;
 }
 
@@ -31,7 +32,7 @@ export function defaultHome(homes: readonly HomeOption[]): HomeOption | null {
 }
 
 export function newBotDraft(look: Look, options: BotOptions | null, personal: boolean): BotCreate {
-  const t = TEMPLATES.find((x) => x.id === look.template) ?? null;
+  const t = TEMPLATES.find((x) => x.id === (look.template ?? "engineer")) ?? null;
   const home = defaultHome(options?.homes ?? []);
   const p = home?.providers.find((x) => x.auth === "ready") ?? home?.providers[0] ?? null;
   const model = p?.models.find((m) => m.default) ?? p?.models[0] ?? null;
@@ -41,7 +42,7 @@ export function newBotDraft(look: Look, options: BotOptions | null, personal: bo
     handle: look.handle,
     display_name: look.name.trim(),
     avatar: { kind: "generated", seed: look.seed, color: look.color },
-    role,
+    role: role || t?.role || "",
     visibility: personal ? "members" : "public",
     can_lead: !!t?.lead,
     provider: p?.id ?? "claude",
@@ -49,7 +50,7 @@ export function newBotDraft(look: Look, options: BotOptions | null, personal: bo
     effort: t && model?.efforts.includes(t.effort) ? t.effort : effort,
     credential: "inherit",
     home: home?.home ?? { kind: "sandbox" },
-    instructions: t && t.role === role ? t.instructions : roleInstructions(role),
+    instructions: t && (!role || t.role === role) ? t.instructions : roleInstructions(role),
     access: (options?.repos ?? []).map((r) => ({ repo: r.repo, level: t?.level === "read" ? "read" : r.level })),
   };
 }

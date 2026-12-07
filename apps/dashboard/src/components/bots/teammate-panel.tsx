@@ -1,13 +1,13 @@
 import { useLocation, useNavigate } from "@tanstack/react-router";
 import { LucideProvider, X } from "lucide-react";
 import { useInbox } from "@/lib/bots-inbox";
-import { closeTeammate, expandTeammate, setPanelPane, setPanelSession, type PanelView } from "@/lib/bots-panel";
+import { closeTeammate, expandTeammate, setPanelPane, type PanelView } from "@/lib/bots-panel";
 import { NeedsYouList } from "./needs-you";
 import { TeammateBot } from "./teammate";
 
 /**
  * What the teammate panel shows (docs/code/bots.md §10.2), in its frame (`TeammateHost`): one bot
- * (`TeammateBot` in its dock form, whose header holds history, "…" and close) or Needs you.
+ * (`TeammateBot` in its dock form: the viewer's chat with it, its profile and work sliding over it) or Needs you.
  * Switching what it shows crossfades in place; the frame stays put.
  */
 export function TeammatePanel({ view }: { view: PanelView }) {
@@ -24,13 +24,12 @@ export function TeammatePanel({ view }: { view: PanelView }) {
           <TeammateBot
             owner={view.owner}
             handle={view.handle}
-            session={view.session}
             pane={view.pane ?? "chat"}
+            group={view.group}
             form="dock"
-            onSession={setPanelSession}
             onPane={setPanelPane}
             onClose={closeTeammate}
-            onExpand={(session) => expand({ kind: "bot", owner: view.owner, handle: view.handle, session: session || undefined })}
+            onExpand={() => expand({ kind: "bot", owner: view.owner, handle: view.handle })}
           />
         )}
       </div>

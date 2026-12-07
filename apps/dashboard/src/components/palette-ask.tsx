@@ -62,9 +62,9 @@ export function PaletteAsk({ onClose }: { onClose: () => void }) {
         ),
         // The chat opens in the teammate panel beside the page: asking never leaves it.
         send: async (text) => {
-          const session = await askBot(asking.owner, asking.handle, text);
+          await askBot(asking.owner, asking.handle, text);
           onClose();
-          openTeammate({ kind: "bot", owner: asking.owner, handle: asking.handle, session });
+          openTeammate({ kind: "bot", owner: asking.owner, handle: asking.handle });
         },
         clear: () => (setAsking(null), setDraft("")),
         draft,

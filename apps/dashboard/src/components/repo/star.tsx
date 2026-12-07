@@ -25,7 +25,8 @@ export function StarButton({ repo }: { repo: Repo }) {
   const inside = (
     <>
       <StarMark on={star.on} />
-      {star.on ? "Starred" : "Star"}
+      {/* In a narrow repo bar (a teammate panel beside the page) the mark and the count say it. */}
+      <span className="@max-[60rem]/bar:sr-only">{star.on ? "Starred" : "Star"}</span>
       {star.count > 0 && <span className="font-mono text-[11.5px] font-normal text-muted tabular-nums">{star.count.toLocaleString("en-US")}</span>}
     </>
   );

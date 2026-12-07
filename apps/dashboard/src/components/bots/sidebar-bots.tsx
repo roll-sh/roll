@@ -1,10 +1,11 @@
 import { useReducedMotion } from "@roll/brand";
-import { ChevronDown, MessageCircleQuestion, Plus, Square } from "lucide-react";
-import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
+import { ChevronDown, MessageCircleQuestion, MoreHorizontal, Plus, Square } from "lucide-react";
+import { Suspense, useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
+import { onDemand } from "@/components/on-demand";
 import { createPortal } from "react-dom";
 import { useInbox } from "@/lib/bots-inbox";
 import { botAppHref, INBOX_HREF, openTeammate, sameView, useTeammatePanel, type PanelView } from "@/lib/bots-panel";
-import { putTeamSession, teamRows, useTeam, type TeamRow } from "@/lib/bots-team";
+import { putTeamChat, putTeamSession, rosterLine, teamRows, useTeam, type TeamRow } from "@/lib/bots-team";
 import { planOf, planProgress, subjectLine } from "@/lib/bot-state";
 import { useViewer } from "@/lib/viewer";
 import { openNewBot } from "./new-bot-open";
@@ -12,18 +13,23 @@ import { BotAvatar } from "./bot-avatar";
 import { colorVars, useBotColor } from "@/lib/bot-color";
 import { Clock, Countdown } from "./clock";
 
+/** A row's menu, with its code (Base UI's) loaded the first time one opens. */
+const RowMenu = onDemand(() => import("./bot-row-menu").then((m) => m.RowMenu));
+
 /** How many rows show before "Show all". */
-const FIRST = 6;
+const FIRST = 8;
 const HEAD = 28;
 
 /**
- * The sidebar's Bots (docs/code/bots.md §10.2): the viewer's bots as teammates at the next desk,
- * on every page. Each row is the bot's living head, its name and one quiet line of what it's doing
- * right now (what it reads or runs, what it asks, a hold counting down; nothing when it's idle),
- * with a clock while it works. Asking you first, then working, on hold, idle, off; a row that
- * changes place slides there. Needs you sits at the top while anything waits on the viewer. A row
- * opens the bot in the teammate panel beside the page; hovering it shows what it's on. Nothing
- * where this roll has no bots or nobody's signed in.
+ * The sidebar's Bots (docs/code/bots.md §10.2): the viewer's bots as a messenger's roster, on every
+ * page. Each row is the bot's living head, its name, the time of its chat's last line, and one
+ * quiet line under them: what it's doing right now while it works, asks or waits (with a clock or a
+ * countdown); why it can't run; else the last line of the viewer's chat with it ("You: …"), or what
+ * it does when they never wrote to it. Replies they haven't read show as an accent count, the name
+ * a step brighter. Asking you first, then working, on hold, idle, off, the latest talked-to first
+ * within each; a row that changes place slides there. Needs you sits at the top while anything
+ * waits on the viewer. A row opens the bot's chat in the teammate panel beside the page; a
+ * right-click or its "…" has the rest. Nothing where this roll has no bots or nobody's signed in.
  */
 export function SidebarBots() {
   const viewer = useViewer();
@@ -136,7 +142,7 @@ function Rows({ rows, current }: { rows: TeamRow[]; current: PanelView | null })
   return (
     <ul ref={list} className="relative flex flex-col gap-px">
       {rows.map((r) => (
-        <li key={r.bot.id} data-id={r.bot.id}>
+        <li key={r.bot.id} data-id={r.bot.id} className="group/row relative">
           <BotRowView row={r} current={current?.kind === "bot" && current.owner.toLowerCase() === r.bot.owner.toLowerCase() && current.handle.toLowerCase() === r.bot.handle.toLowerCase()} />
         </li>
       ))}
@@ -183,9 +189,15 @@ function BotRowView({ row: r, current }: { row: TeamRow; current: boolean }) {
   const b = r.bot;
   const ref = useRef<HTMLAnchorElement>(null);
   const card = useHoverCard(ref);
-  const view: PanelView = { kind: "bot", owner: b.owner, handle: b.handle, ...(r.ask ? { session: r.ask.request.session } : {}) };
-  const label = `${b.display_name}${r.line ? `: ${r.line}${r.arg ? ` ${r.arg}` : ""}` : ""}`;
+  const view: PanelView = { kind: "bot", owner: b.owner, handle: b.handle };
+  const line = rosterLine(r);
+  const unread = r.chat?.unread ?? 0;
+  const label = `${b.display_name}${unread ? `, ${unread} unread` : ""}${line ? `: ${line.text}` : ""}`;
   const color = useBotColor(b.owner, b.handle, b.avatar);
+  const [menu, setMenu] = useState<{ x: number; y: number } | "button" | null>(null);
+  const more = useRef<HTMLButtonElement>(null);
+  const now = Math.floor(Date.now() / 1000);
+  const at = r.chat?.last?.at ?? null;
   return (
     <>
       <PanelLink
@@ -195,36 +207,81 @@ function BotRowView({ row: r, current }: { row: TeamRow; current: boolean }) {
         current={current}
         label={label}
         tint={colorVars(color).fill}
-        className="flex h-[42px] items-center gap-2.5 rounded-lg px-2"
+        className="flex h-[44px] items-center gap-2.5 rounded-lg px-2"
+        onContextMenu={(e) => {
+          e.preventDefault();
+          setMenu({ x: e.clientX, y: e.clientY });
+        }}
         {...card.trigger}
       >
         <BotAvatar owner={b.owner} handle={b.handle} avatar={b.avatar} size={HEAD} state={r.state} activity={r.activity} asleep={r.asleep} />
         <span className="min-w-0 flex-1 leading-tight">
-          <span className="flex items-center gap-1.5">
-            <span className={`truncate text-[12.5px] font-medium ${r.kind === "off" ? "text-muted" : ""}`}>{b.display_name}</span>
-            {r.since !== null && r.kind === "working" && <Clock from={r.since} running now={Math.floor(Date.now() / 1000)} className="ml-auto shrink-0 !text-[10.5px] text-subtle" />}
+          <span className="flex items-baseline gap-1.5">
+            <span className={`truncate text-[12.5px] ${unread ? "font-semibold text-fg" : r.kind === "off" ? "font-medium text-muted" : "font-medium"}`}>{b.display_name}</span>
+            {/* The time, or its clock while it works; the "…" takes its place under the pointer. */}
+            <span className="ml-auto shrink-0 transition-opacity duration-150 group-hover/row:opacity-0 group-focus-within/row:opacity-0">
+              {r.since !== null && r.kind === "working" ? <Clock from={r.since} running now={now} className="!text-[10.5px] text-subtle" /> : at ? <span className="font-mono text-[10.5px] text-subtle tabular-nums">{shortTime(at, now)}</span> : null}
+            </span>
           </span>
-          <RowLine row={r} />
+          <span className="mt-0.5 flex min-w-0 items-center gap-1.5">
+            <RowLine row={r} line={line} unread={unread > 0} />
+            {unread > 0 && (
+              <span aria-hidden className="grid h-4 min-w-4 shrink-0 place-items-center rounded-full bg-accent px-1 font-mono text-[10px] leading-none font-medium text-bg tabular-nums">
+                {unread > 99 ? "99+" : unread}
+              </span>
+            )}
+          </span>
         </span>
       </PanelLink>
-      {card.open && ref.current && createPortal(<HoverCard row={r} anchor={ref.current} {...card.surface} />, document.body)}
+      <button
+        ref={more}
+        type="button"
+        aria-label={`${b.display_name}: more`}
+        aria-haspopup="menu"
+        onClick={() => setMenu("button")}
+        className={`absolute top-1.5 right-1.5 grid size-6 place-items-center rounded-md text-muted transition-opacity duration-150 outline-none hover:bg-fg/[0.08] hover:text-fg focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-accent/60 ${menu ? "opacity-100" : "opacity-0 group-hover/row:opacity-100"}`}
+      >
+        <MoreHorizontal className="size-3.5" />
+      </button>
+      {menu && (
+        <Suspense fallback={null}>
+          <RowMenu row={r} at={menu === "button" ? more.current : menu} onClose={() => setMenu(null)} />
+        </Suspense>
+      )}
+      {card.open && r.session && ref.current && createPortal(<HoverCard row={r} anchor={ref.current} {...card.surface} />, document.body)}
     </>
   );
 }
 
-/** The row's second line: what it's doing, quietly; a new step fades in where the last one was. */
-function RowLine({ row: r }: { row: TeamRow }) {
-  if (!r.line) return null;
-  const tone = r.tone === "accent" && r.kind === "asks" ? "text-accent" : r.tone === "danger" ? "text-danger/90" : r.kind === "working" ? "text-muted" : "text-subtle";
+/** "14:05" today, "Tue" this week, "7 Dec" before: when the chat's last line was said. */
+export function shortTime(at: number, now: number): string {
+  const d = new Date(at * 1000);
+  const n = new Date(now * 1000);
+  if (d.toDateString() === n.toDateString()) return d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+  if (now - at < 6 * 86_400) return d.toLocaleDateString(undefined, { weekday: "short" });
+  return d.toLocaleDateString(undefined, { day: "numeric", month: "short" });
+}
+
+/** The row's second line: what it's doing, quietly, or the chat's last line; a new step fades in where the last one was. */
+function RowLine({ row: r, line, unread }: { row: TeamRow; line: ReturnType<typeof rosterLine>; unread: boolean }) {
+  if (!line) return <span className="min-w-0 flex-1" />;
+  if (line.kind === "doing") {
+    const tone = r.kind === "asks" ? "text-accent" : r.tone === "danger" ? "text-danger/90" : r.kind === "working" ? "text-muted" : "text-subtle";
+    return (
+      <span key={`${r.kind}:${r.line}:${r.arg}`} className={`fade-in flex min-w-0 flex-1 items-baseline gap-1 text-[11px] ${tone}`}>
+        <span className={`shrink-0 truncate ${r.kind === "working" ? "shimmer" : ""} ${r.arg ? "" : "min-w-0 flex-1"}`}>{r.line}</span>
+        {r.arg && <span className={`min-w-0 truncate ${r.code ? "font-mono text-[10.5px]" : ""} text-subtle`}>{r.arg}</span>}
+        {r.until !== null && (
+          <span className="shrink-0 text-subtle">
+            · <Countdown at={r.until} />
+          </span>
+        )}
+      </span>
+    );
+  }
   return (
-    <span key={`${r.kind}:${r.line}:${r.arg}`} className={`fade-in mt-0.5 flex min-w-0 items-baseline gap-1 text-[11px] ${tone}`}>
-      <span className={`shrink-0 truncate ${r.kind === "working" ? "shimmer" : ""} ${r.arg ? "" : "min-w-0 flex-1"}`}>{r.line}</span>
-      {r.arg && <span className={`min-w-0 truncate ${r.code ? "font-mono text-[10.5px]" : ""} text-subtle`}>{r.arg}</span>}
-      {r.until !== null && (
-        <span className="shrink-0 text-subtle">
-          · <Countdown at={r.until} />
-        </span>
-      )}
+    <span key={`${line.kind}:${line.text}`} className={`fade-in min-w-0 flex-1 truncate text-[11px] ${line.kind === "why" ? "text-muted" : unread ? "text-fg/80" : "text-subtle"}`}>
+      {line.text}
     </span>
   );
 }
@@ -272,7 +329,8 @@ function HoverCard({ row: r, anchor, onPointerEnter, onPointerLeave }: { row: Te
     setStopping(true);
     try {
       const { viewerBots } = await import("@/lib/bots-api");
-      putTeamSession(await viewerBots.stop(b.owner, b.handle, s.id));
+      if (s.subject.kind === "chat") putTeamChat(b.id, await viewerBots.stopChat(b.owner, b.handle));
+      else putTeamSession(await viewerBots.stop(b.owner, b.handle, s.id));
     } catch {
       setStopping(false);
     }
@@ -299,7 +357,7 @@ function HoverCard({ row: r, anchor, onPointerEnter, onPointerLeave }: { row: Te
       </div>
       {s && (
         <div className="mt-2.5 space-y-2 border-t border-line pt-2.5">
-          <p className="truncate text-[12px] text-subtle">{subjectLine(s.subject)}</p>
+          <p className="truncate text-[12px] text-subtle">{s.subject.kind === "chat" ? "In your chat" : subjectLine(s.subject)}</p>
           {shownPlan.length > 0 && (
             <ol className="space-y-0.5">
               {shownPlan.map((it, i) => (

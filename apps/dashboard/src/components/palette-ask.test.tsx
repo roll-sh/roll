@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const navigate = vi.hoisted(() => vi.fn());
-const bots = vi.hoisted(() => ({ bots: vi.fn(), startSession: vi.fn(), inbox: vi.fn() }));
+const bots = vi.hoisted(() => ({ bots: vi.fn(), say: vi.fn(), inbox: vi.fn() }));
 
 vi.mock("@tanstack/react-router", async (orig) => ({ ...(await orig<typeof import("@tanstack/react-router")>()), useNavigate: () => navigate, useLocation: () => "/app" }));
 vi.mock("@/lib/bots-api", async (orig) => ({ ...(await orig()), viewerBots: bots }));
@@ -25,11 +25,11 @@ beforeEach(() => {
   resetTeammatePanel();
   bots.inbox.mockReset().mockResolvedValue([]);
   bots.bots.mockReset().mockImplementation(async (owner: string) => (owner === "acme" ? [row("rev", "acme")] : [row("tidy", "ada")]));
-  bots.startSession.mockReset().mockResolvedValue({ id: "bss_9" });
+  bots.say.mockReset().mockResolvedValue({ id: "btn_1", session: "bss_9", state: "queued" });
 });
 
 describe("⌘K asks a bot", () => {
-  it("lists the viewer's bots on @, turns the line into an ask to the one picked, and opens the chat it starts in the teammate panel", async () => {
+  it("lists the viewer's bots on @, turns the line into an ask to the one picked, and opens the viewer's chat with it in the teammate panel", async () => {
     const onClose = vi.fn();
     show(onClose);
     const box = screen.getByRole("combobox", { name: "Go to or ask" });
@@ -41,9 +41,9 @@ describe("⌘K asks a bot", () => {
     await userEvent.type(ask, "why does clsx(0) drop the zero?{Enter}");
 
     // Beside the page, not a page of its own.
-    await waitFor(() => expect(teammatePanel.get()).toMatchObject({ open: true, view: { kind: "bot", owner: "acme", handle: "rev", session: "bss_9" } }));
+    await waitFor(() => expect(teammatePanel.get()).toMatchObject({ open: true, view: { kind: "bot", owner: "acme", handle: "rev" } }));
     expect(navigate).not.toHaveBeenCalled();
-    expect(bots.startSession).toHaveBeenCalledWith("acme", "rev", expect.objectContaining({ subject: { kind: "chat" }, message: "why does clsx(0) drop the zero?" }));
+    expect(bots.say).toHaveBeenCalledWith("acme", "rev", expect.objectContaining({ message: "why does clsx(0) drop the zero?" }));
     expect(onClose).toHaveBeenCalled();
   });
 
@@ -56,11 +56,11 @@ describe("⌘K asks a bot", () => {
     expect(ask).toHaveValue("which of the code and the README is right?");
 
     await userEvent.type(ask, "{Enter}");
-    await waitFor(() => expect(bots.startSession).toHaveBeenCalledWith("acme", "rev", expect.objectContaining({ message: "which of the code and the README is right?" })));
+    await waitFor(() => expect(bots.say).toHaveBeenCalledWith("acme", "rev", expect.objectContaining({ message: "which of the code and the README is right?" })));
   });
 
   it("goes back to the list on Escape, and keeps the line when the bot can't be asked", async () => {
-    bots.startSession.mockRejectedValue(new Error("@rev is paused"));
+    bots.say.mockRejectedValue(new Error("@rev is paused"));
     const onClose = vi.fn();
     show(onClose);
     await userEvent.type(screen.getByRole("combobox", { name: "Go to or ask" }), "@rev{Enter}");

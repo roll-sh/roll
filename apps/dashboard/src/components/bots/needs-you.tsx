@@ -5,7 +5,7 @@ import { AppShell } from "@/components/app-shell";
 import { Link } from "@/components/link";
 import { subjectHref, subjectTitle, viewerBots, type InboxItem, type RequestKind } from "@/lib/bots-api";
 import { goalHref } from "@/lib/bot-goal";
-import { sessionHref } from "@/lib/bots-panel";
+import { botAppHref, sessionHref } from "@/lib/bots-panel";
 import { dropInboxItem, refreshInbox, restoreInboxItem, useInbox } from "@/lib/bots-inbox";
 import { useBotStream } from "@/lib/bots-live";
 import { useOrgs } from "@/lib/org-scope";
@@ -159,7 +159,7 @@ function Today({ now }: { now: number }) {
           </Link>
         ))}
         {shown.map((x) => (
-          <Link key={x.id} href={sessionHref(x.owner, x.handle, x.id)} className="flex min-w-0 items-center gap-2.5 px-4 py-2.5 text-[13px] transition-colors duration-150 hover:bg-fg/[0.025]">
+          <Link key={x.id} href={x.subject.kind === "chat" ? botAppHref(x.owner, x.handle) : sessionHref(x.owner, x.handle, x.id)} className="flex min-w-0 items-center gap-2.5 px-4 py-2.5 text-[13px] transition-colors duration-150 hover:bg-fg/[0.025]">
             <StateGlyph state={x.display} word={false} />
             <span className="shrink-0 font-medium">@{x.handle}</span>
             <span className="min-w-0 flex-1 truncate text-muted" title={sessionLine(x, now) ?? undefined}>
@@ -194,8 +194,9 @@ export function InboxCard({ item, now, onAnswered, here = false }: { item: Inbox
   const r = item.request;
   const x = useAnswer(r, item.owner, (said) => onAnswered(item, said), () => restoreInboxItem(item));
   const subject = subjectHref(item.subject);
-  const session = sessionHref(item.owner, item.bot.handle, r.session);
-  const subjectWord = item.subject.kind === "change" ? "Pull request" : item.subject.kind === "work" ? "Issue" : item.subject.kind === "chat" ? "A chat" : "A test chat";
+  // A chat's request opens the chat (the panel inside the dashboard); work's, its session's screen.
+  const session = item.subject.kind === "chat" ? botAppHref(item.owner, item.bot.handle) : sessionHref(item.owner, item.bot.handle, r.session);
+  const subjectWord = item.subject.kind === "change" ? "Pull request" : item.subject.kind === "work" ? "Issue" : "Your chat";
   return (
     <article
       tabIndex={0}
@@ -239,7 +240,7 @@ export function InboxCard({ item, now, onAnswered, here = false }: { item: Inbox
             keys
             after={
               <>
-                {item.subject.kind === "work" && r.kind === "plan" && (
+                {item.subject.kind === "work" && r.kind === "plan" && item.subject.id && (
                   <Link href={goalHref(item.owner, item.bot.handle, item.subject.id)} className="inline-flex h-8 items-center gap-1 rounded-lg px-2 text-[12.5px] text-muted hover:text-fg">
                     Read the plan
                     <ArrowUpRight className="size-3.5" />
@@ -247,7 +248,7 @@ export function InboxCard({ item, now, onAnswered, here = false }: { item: Inbox
                 )}
                 {!here && (
                   <Link href={session} className="ml-auto inline-flex h-8 items-center gap-1 rounded-lg px-2 text-[12.5px] text-muted hover:text-fg max-sm:min-h-9">
-                    Session
+                    {item.subject.kind === "chat" ? "Chat" : "Session"}
                     <ArrowUpRight className="size-3.5" />
                   </Link>
                 )}

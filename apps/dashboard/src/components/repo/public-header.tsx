@@ -85,7 +85,7 @@ export function PublicShell({ crumb, search, tabs, flush = false, feed = true, c
             <HeaderAccount />
           </div>
         </div>
-        {tabs && <div className={`${PAGE} flex h-11 items-end gap-4`}>{tabs}</div>}
+        {tabs && <div className={`${PAGE} @container/bar flex h-11 items-end gap-4`}>{tabs}</div>}
         <NavProgress />
       </header>
       <div id="main" tabIndex={-1} className="flex min-w-0 flex-1 flex-col outline-none" style={{ "--public-top": tabs ? WITH_TABS : BAR } as CSSProperties}>

@@ -38,7 +38,7 @@ function app(at: string) {
     ),
   });
   const page = (path: string, name: string) => createRoute({ getParentRoute: () => root, path, component: () => <Page name={name} /> });
-  const router = createRouter({ routeTree: root.addChildren([page("/a", "Home"), page("/b", "A repo"), page("/app/bots/acme/rev/sessions/bss_1", "Rev's session, expanded")]), history: createMemoryHistory({ initialEntries: [at] }) });
+  const router = createRouter({ routeTree: root.addChildren([page("/a", "Home"), page("/b", "A repo"), page("/app/bots/acme/rev", "Rev, expanded")]), history: createMemoryHistory({ initialEntries: [at] }) });
   render(<RouterProvider router={router} />);
   return router;
 }
@@ -65,7 +65,8 @@ describe("the teammate panel", () => {
 
   it("reads the addresses links from pull requests, Slack and mail use as the panel expanded", () => {
     expect(panelViewOf("/app/bots/acme/rev")).toEqual({ kind: "bot", owner: "acme", handle: "rev" });
-    expect(panelViewOf("/app/bots/acme/rev/sessions/bss_1")).toEqual({ kind: "bot", owner: "acme", handle: "rev", session: "bss_1" });
+    // A work session is a page of its own; the chat is the bot.
+    expect(panelViewOf("/app/bots/acme/rev/sessions/bss_1")).toBeNull();
     expect(panelViewOf("/app/bots/inbox")).toEqual({ kind: "inbox" });
     // A lead's goal, new bot and settings need the window; someone else's bot's profile stays a page.
     expect(panelViewOf("/app/bots/new")).toBeNull();
@@ -75,10 +76,10 @@ describe("the teammate panel", () => {
     expect(panelViewOf("/acme/@rev", () => true)).toEqual({ kind: "bot", owner: "acme", handle: "rev" });
   });
 
-  it("opens a deep link to a session as the panel expanded, and docks again on the way back", async () => {
+  it("opens a deep link to a bot as the panel expanded, and docks again on the way back", async () => {
     resetTeammatePanel({ open: true, view: { kind: "bot", owner: "acme", handle: "rev" } });
-    const router = app("/app/bots/acme/rev/sessions/bss_1");
-    expect(await screen.findByRole("heading", { name: "Rev's session, expanded" })).toBeInTheDocument();
+    const router = app("/app/bots/acme/rev");
+    expect(await screen.findByRole("heading", { name: "Rev, expanded" })).toBeInTheDocument();
     expect(screen.queryByRole("complementary", { name: "Teammate" })).not.toBeInTheDocument();
 
     await act(() => router.navigate({ href: "/b" }));

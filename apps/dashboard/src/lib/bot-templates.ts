@@ -1,14 +1,17 @@
 /**
- * What a new bot can start from (docs/code/bots.md §10.2, the new-bot dialog's "What should it
- * do?"): a one-line role and instructions with the three starter headings everyone converges on
- * (How you work · What you never do · When to ask), written without the bot's name so any name
- * fits. Plain Markdown; the person edits all of it later in Settings.
+ * The roles a new bot starts from (docs/code/bots.md §10.2, the new-bot popup's row of roles): a
+ * one-line role and instructions with the three starter headings everyone converges on (How you
+ * work · What you never do · When to ask), written without the bot's name so any name fits. Plain
+ * Markdown; the person edits all of it later in its profile. The engineer is the default; the
+ * manager leads (`can_lead`: plans a goal and hands its pieces to other bots) and writes no code.
  */
 
 export interface BotTemplate {
-  id: "reviewer" | "fixer" | "writer" | "lead";
-  /** The chip's word. */
+  id: "engineer" | "reviewer" | "writer" | "manager";
+  /** The card's word. */
   label: string;
+  /** What the card says under it. */
+  blurb: string;
   role: string;
   instructions: string;
   /** A reviewer only reads; the rest may push their own branches where the maker can. */
@@ -22,8 +25,22 @@ const sections = (work: string, never: string, ask: string) => `## How you work\
 
 export const TEMPLATES: BotTemplate[] = [
   {
+    id: "engineer",
+    label: "Engineer",
+    blurb: "Fixes issues and builds what it's asked, on its own branch.",
+    role: "Fixes the issues it's handed and builds what it's asked, then opens a pull request.",
+    level: "write",
+    effort: "medium",
+    instructions: sections(
+      "- Reproduce a bug first, with a failing test when you can.\n- Make the smallest change that does it, and keep the test.\n- Push to your own branch and open a pull request that says what changed.",
+      "- Change behaviour you weren't asked about.\n- Turn a failing test off to make a check pass.\n- Rewrite code you weren't asked to touch.",
+      "- The code and the docs disagree and either could be right.\n- A change would alter what people's code sees.",
+    ),
+  },
+  {
     id: "reviewer",
     label: "Reviewer",
+    blurb: "Reads pull requests and says what would break.",
     role: "Reviews pull requests and says what it found.",
     level: "read",
     effort: "high",
@@ -34,20 +51,9 @@ export const TEMPLATES: BotTemplate[] = [
     ),
   },
   {
-    id: "fixer",
-    label: "Fixer",
-    role: "Fixes the issues it's handed and the checks that fail.",
-    level: "write",
-    effort: "medium",
-    instructions: sections(
-      "- Reproduce the bug first, with a failing test when you can.\n- Make the smallest change that fixes it, and keep the test.\n- Push to your own branch and open a pull request that says what changed.",
-      "- Change behaviour the issue didn't ask about.\n- Turn a failing test off to make a check pass.\n- Rewrite code you weren't asked to touch.",
-      "- The code and the docs disagree and either could be right.\n- A fix would change what people's code sees.",
-    ),
-  },
-  {
     id: "writer",
     label: "Writer",
+    blurb: "Keeps docs, changelogs and release notes true.",
     role: "Writes and updates docs, changelogs and release notes.",
     level: "write",
     effort: "medium",
@@ -58,16 +64,17 @@ export const TEMPLATES: BotTemplate[] = [
     ),
   },
   {
-    id: "lead",
-    label: "Lead",
-    role: "Plans a feature into issues and hands them to the other bots.",
+    id: "manager",
+    label: "Manager",
+    blurb: "Plans a goal, hands the pieces to other bots, checks them and reports. Writes no code.",
+    role: "Plans a goal, hands the pieces to other bots, checks them and reports. Writes no code.",
     level: "write",
     effort: "high",
     lead: true,
     instructions: sections(
-      "- Turn a goal into a short plan of small issues, each with what done looks like.\n- Hand each issue to the bot that fits it, in the order they depend on each other.\n- Keep the goal's status up to date as parts land.",
-      "- Write the code yourself.\n- Start work before a person approves the plan.",
-      "- The goal is unclear or too big for one plan.\n- A part keeps failing.",
+      "- Turn a goal into a short plan of small issues, each with what done looks like.\n- Hand each issue to the bot that fits it, in the order they depend on each other.\n- Check each piece as it lands against what done looks like, and send back what falls short.\n- Report where the goal stands: what landed, what's left, what's stuck.",
+      "- Write or push code yourself.\n- Start work before a person approves the plan.",
+      "- The goal is unclear or too big for one plan.\n- A piece keeps failing, or two bots need the same code at once.",
     ),
   },
 ];

@@ -1,73 +1,178 @@
-import { ArrowUp, CornerDownLeft, Square } from "lucide-react";
-import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { ArrowUp, CalendarClock, Square } from "lucide-react";
+import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { Markdown } from "@/components/code/markdown";
 import type { MarkState } from "@roll/brand";
 import { useMarkActions, useMarkBusy } from "@/components/mark-state";
-import type { BotRequest, LiveStep, SessionView, Turn } from "@/lib/bots-api";
-import { activeTurn, carriesOn, carryOnLine, duration, stepsOf } from "@/lib/bot-state";
+import type { Avatar, BotRequest, Chat, LiveStep, PlanItem, Turn } from "@/lib/bots-api";
+import { activeTurn, carriesOn, carryOnLine, duration, hitLimit, stepsOf } from "@/lib/bot-state";
 import { activityOf } from "@/lib/bot-activity";
 import { BotAvatar } from "./bot-avatar";
 import { useFollowEnd } from "./follow";
 import { DenialNote, RequestChoices, RequestWords, RequestWordsBox, useAnswer } from "./request-answer";
-import { Busy, StepRow, TurnWhy } from "./session-parts";
+import { Busy, PlanList, StepRow, TurnWhy } from "./session-parts";
 
 /**
- * A chat with a bot, as its teammate panel shows it (docs/code/bots.md §10.2 B): the person's message, then the bot's work as it happens (its last steps,
- * shimmering while they run) and its answer streaming in with a caret, the way the AI thinking
- * UI does it (AGENTS.md): the mark thinks while it works and plays success when the answer is in.
+ * The viewer's one conversation with a bot (docs/code/bots.md §10.2), as a messenger shows it: what
+ * they said on the right, the bot's work as it happens (its last steps, shimmering while they run)
+ * and its answer streaming in with a caret on the left, roll's own lines (a routine's ask, a
+ * carry-on, where they started fresh, a new day) quiet in the middle, and what the bot asks as a
+ * card where it asks it. Each kind of line is one component (`LINES`): a new one is one more entry.
+ * The mark thinks while it works and plays success when the answer is in (AGENTS.md).
  */
 
 const GOING: ReadonlySet<Turn["state"]> = new Set(["queued", "dispatching", "running", "waiting", "stopping"]);
 
-export function ChatTranscript({ session: s, empty, owner, handle, avatar, onChanged }: { session: SessionView | null; empty: ReactNode; owner: string; handle: string; avatar?: Parameters<typeof BotAvatar>[0]["avatar"]; onChanged?: () => void }) {
-  const turns = s?.turns ?? [];
-  const going = !!s && !!activeTurn(s.turns) && GOING.has(activeTurn(s.turns)!.state);
+export type ChatLine =
+  | { kind: "day"; key: string; at: number }
+  | { kind: "fresh"; key: string; at: number }
+  | { kind: "turn"; key: string; turn: Turn }
+  | { kind: "ask"; key: string; request: BotRequest };
+
+/**
+ * The transcript's lines from a chat: its turns in order, a day line where the day changes, a
+ * "started fresh" line after the turn each marker follows, and its open requests at the end.
+ */
+export function chatLines(c: Pick<Chat, "turns" | "requests" | "fresh">): ChatLine[] {
+  const out: ChatLine[] = [];
+  const marks = [...c.fresh].sort((a, b) => a.after - b.after);
+  let m = 0;
+  let day = "";
+  const first = c.turns[0]?.seq ?? Infinity;
+  // A marker from before the page shown belongs to an older page.
+  while (m < marks.length && marks[m].after < first - 1) m++;
+  for (const t of c.turns) {
+    while (m < marks.length && marks[m].after < t.seq) {
+      out.push({ kind: "fresh", key: `fresh:${marks[m].after}`, at: marks[m].at });
+      m++;
+    }
+    const d = new Date(t.created_at * 1000).toDateString();
+    if (d !== day) {
+      out.push({ kind: "day", key: `day:${d}`, at: t.created_at });
+      day = d;
+    }
+    out.push({ kind: "turn", key: t.id, turn: t });
+  }
+  for (; m < marks.length; m++) out.push({ kind: "fresh", key: `fresh:${marks[m].after}`, at: marks[m].at });
+  for (const r of c.requests) if (r.state === "open") out.push({ kind: "ask", key: r.id, request: r });
+  return out;
+}
+
+export interface ChatContext {
+  owner: string;
+  handle: string;
+  avatar?: Avatar;
+  chat: Pick<Chat, "turns" | "requests" | "logs" | "live">;
+  /** The plan of the turn under way (`turn`), shown on its side while it works. */
+  plan: { turn: string | null; items: PlanItem[] };
+  /** What a routine's turn says it is ("Weekdays at 09:00"), by its message. */
+  routine: (message: string) => string | null;
+  onChanged?: () => void;
+}
+
+const LINES: { [K in ChatLine["kind"]]: (p: { line: Extract<ChatLine, { kind: K }>; ctx: ChatContext; last: boolean }) => ReactNode } = {
+  day: ({ line }) => <Quiet>{dayWord(line.at)}</Quiet>,
+  fresh: ({ line }) => (
+    <div role="separator" aria-label="Started fresh" className="flex items-center gap-3 py-1 text-[11.5px] text-subtle">
+      <span className="h-px flex-1 bg-line" />
+      <span>Started fresh · {timeWord(line.at)}</span>
+      <span className="h-px flex-1 bg-line" />
+    </div>
+  ),
+  turn: ({ line, ctx, last }) => <TurnLines turn={line.turn} ctx={ctx} asked={last && ctx.chat.requests.some((r) => r.state === "open")} />,
+  ask: ({ line, ctx }) => <ChatAsk request={line.request} owner={ctx.owner} handle={ctx.handle} onChanged={ctx.onChanged} />,
+};
+
+export function ChatTranscript({ ctx, fresh, empty, start }: { ctx: ChatContext; fresh: Chat["fresh"]; empty: ReactNode; start: ReactNode }) {
+  const s = ctx.chat;
+  const t = activeTurn(s.turns);
+  const going = !!t && GOING.has(t.state);
   useMarkBusy(going);
   useSuccessWhenDone(going);
   const end = useRef<HTMLDivElement>(null);
-  const last = turns.at(-1);
-  const asks = s?.requests.filter((r) => r.state === "open") ?? [];
+  const last = s.turns.at(-1);
+  const asks = s.requests.filter((r) => r.state === "open");
   // The newest in view while the reader is at the end; scrolled up to read, it leaves them be.
-  useFollowEnd(end, `${s?.id}:${turns.length}:${last?.state}:${last?.reply?.length ?? 0}:${s ? stepsOf(s).length : 0}:${asks.map((r) => r.id).join()}`, true);
-  if (!turns.length)
+  useFollowEnd(end, `${last?.id}:${last?.state}:${last?.reply?.length ?? 0}:${last ? stepsOf(s, last.id).length : 0}:${asks.map((r) => r.id).join()}:${fresh.length}`, true);
+  if (!s.turns.length && !fresh.length)
     return (
       <>
         {empty}
         <div ref={end} />
       </>
     );
+  const lines = chatLines({ turns: s.turns, requests: s.requests, fresh });
+  const lastTurn = lines.findLast((l) => l.kind === "turn");
   return (
-    <ol className="space-y-6">
-      {turns.map((t) => (
-        <li key={t.id} className="space-y-3">
-          {/* roll's own carry-on after a plan's limit isn't a person's words: a line, not a bubble. */}
-          {carriesOn(t) ? (
-            <p className="bot-arrive text-center text-[12px] text-subtle">{carryOnLine(t)}</p>
-          ) : (
-            <div className="bot-arrive flex justify-end">
-              <p className="max-w-[85%] rounded-2xl rounded-br-md border border-line bg-fg/[0.045] px-3.5 py-2 text-[13.5px] leading-relaxed whitespace-pre-wrap text-fg">{t.message}</p>
-            </div>
-          )}
-          {/* What was said while it worked: it read each between steps. */}
-          {t.steers.map((m, i) => (
-            <div key={i} className="bot-arrive flex justify-end">
-              <p className="max-w-[85%] rounded-2xl rounded-br-md border border-line bg-fg/[0.045] px-3.5 py-2 text-[13.5px] leading-relaxed whitespace-pre-wrap text-fg">{m.text}</p>
-            </div>
-          ))}
-          <BotTurn turn={t} steps={s ? stepsOf(s, t.id) : []} owner={owner} handle={handle} avatar={avatar} asked={t === last && asks.length > 0} />
-        </li>
-      ))}
-      {asks.map((r) => (
-        <li key={r.id}>
-          <ChatAsk request={r} owner={owner} handle={handle} onChanged={onChanged} />
-        </li>
-      ))}
+    <>
+      {start}
+      <ol className="space-y-6">
+        {lines.map((l) => {
+          const Line = LINES[l.kind] as (p: { line: ChatLine; ctx: ChatContext; last: boolean }) => ReactNode;
+          return (
+            <li key={l.key}>
+              <Line line={l} ctx={ctx} last={l === lastTurn} />
+            </li>
+          );
+        })}
+      </ol>
       <div ref={end} />
-    </ol>
+    </>
   );
 }
 
-/** A request of the chat's session, answered in the chat with the same card as everywhere else. */
+/** roll's own line in the middle of the conversation. */
+function Quiet({ children, icon }: { children: ReactNode; icon?: ReactNode }) {
+  return <p className="bot-arrive flex items-center justify-center gap-1.5 text-center text-[11.5px] text-subtle">{icon}{children}</p>;
+}
+
+const sameDay = (a: Date, b: Date) => a.toDateString() === b.toDateString();
+function dayWord(at: number): string {
+  const d = new Date(at * 1000);
+  const now = new Date();
+  if (sameDay(d, now)) return "Today";
+  if (sameDay(d, new Date(now.getTime() - 86_400_000))) return "Yesterday";
+  return d.toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short", ...(d.getFullYear() === now.getFullYear() ? {} : { year: "numeric" }) });
+}
+const timeWord = (at: number) => {
+  const d = new Date(at * 1000);
+  const t = d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+  return sameDay(d, new Date()) ? t : `${d.toLocaleDateString(undefined, { day: "numeric", month: "short" })}, ${t}`;
+};
+
+function Mine({ children }: { children: ReactNode }) {
+  return (
+    <div className="bot-arrive flex justify-end">
+      <p className="max-w-[85%] rounded-2xl rounded-br-md bg-fg/[0.07] px-3.5 py-2 text-[13.5px] leading-relaxed whitespace-pre-wrap text-fg">{children}</p>
+    </div>
+  );
+}
+
+/** One turn: what started it (the person's words, a routine, a carry-on), what was said while it ran, and the bot's side. */
+function TurnLines({ turn: t, ctx, asked }: { turn: Turn; ctx: ChatContext; asked: boolean }) {
+  const first = t.message.split("\n").find((l) => l.trim())?.trim() ?? "";
+  return (
+    <div className="space-y-3">
+      {carriesOn(t) ? (
+        <Quiet>{carryOnLine(t)}</Quiet>
+      ) : t.origin === "schedule" ? (
+        <Quiet icon={<CalendarClock aria-hidden className="size-3.5 shrink-0" />}>
+          <span>
+            {ctx.routine(t.message) ?? "A routine"} · <span className="text-muted">{first.length > 90 ? `${first.slice(0, 90)}…` : first}</span>
+          </span>
+        </Quiet>
+      ) : (
+        <Mine>{t.message}</Mine>
+      )}
+      {/* What was said while it worked: it read each between steps. */}
+      {t.steers.map((m, i) => (
+        <Mine key={i}>{m.text}</Mine>
+      ))}
+      <BotTurn turn={t} steps={stepsOf(ctx.chat, t.id)} plan={ctx.plan.turn === t.id ? ctx.plan.items : []} owner={ctx.owner} handle={ctx.handle} avatar={ctx.avatar} asked={asked} />
+    </div>
+  );
+}
+
+/** A request of the chat, answered in the chat with the same card as everywhere else. */
 function ChatAsk({ request: r, owner, handle, onChanged }: { request: BotRequest; owner: string; handle: string; onChanged?: () => void }) {
   const x = useAnswer(r, owner, () => onChanged?.());
   return (
@@ -82,7 +187,7 @@ function ChatAsk({ request: r, owner, handle, onChanged }: { request: BotRequest
   );
 }
 
-function BotTurn({ turn: t, steps, owner, handle, avatar, asked }: { turn: Turn; steps: LiveStep[]; owner: string; handle: string; avatar?: Parameters<typeof BotAvatar>[0]["avatar"]; asked: boolean }) {
+function BotTurn({ turn: t, steps, plan, owner, handle, avatar, asked }: { turn: Turn; steps: LiveStep[]; plan: PlanItem[]; owner: string; handle: string; avatar?: Avatar; asked: boolean }) {
   const going = GOING.has(t.state);
   // A stop's report is its line below; it isn't said twice.
   const reply = t.state === "stopped" && t.reply?.trim() === t.reason_text?.trim() ? null : (t.reply ?? null);
@@ -91,13 +196,18 @@ function BotTurn({ turn: t, steps, owner, handle, avatar, asked }: { turn: Turn;
   return (
     <div className="flex gap-3">
       <span className="mt-0.5 shrink-0">
-          <BotAvatar owner={owner} handle={handle} avatar={avatar} size={24} state={t.state === "waiting" ? "needs_you" : going ? (steps.at(-1)?.status === "running" ? "working" : "thinking") : undefined} activity={going ? (activityOf(steps.at(-1)) ?? (t.state === "running" && t.reply ? "writing" : null)) : null} />
-        </span>
+        <BotAvatar owner={owner} handle={handle} avatar={avatar} size={24} state={t.state === "waiting" ? "needs_you" : going ? (steps.at(-1)?.status === "running" ? "working" : "thinking") : undefined} activity={going ? (activityOf(steps.at(-1)) ?? (t.state === "running" && t.reply ? "writing" : null)) : null} />
+      </span>
       <div className="min-w-0 flex-1 space-y-2">
         {going && !reply && t.state !== "waiting" && (
           <p className="text-[13px]">
             <Busy on>{t.state === "queued" ? "Queued…" : t.state === "stopping" ? "Stopping…" : steps.length ? "Working…" : "Thinking…"}</Busy>
           </p>
+        )}
+        {going && plan.length > 0 && (
+          <div className="rounded-xl border border-line bg-fg/[0.02] px-3 py-2.5">
+            <PlanList plan={plan} moving={t.state === "running"} />
+          </div>
         )}
         {shown.length > 0 && (
           <ul className="border-l border-line pl-3">
@@ -120,9 +230,16 @@ function BotTurn({ turn: t, steps, owner, handle, avatar, asked }: { turn: Turn;
             </div>
           ))}
         {t.state === "waiting" && !asked && <p className="text-[13px] text-muted">Waiting for an answer</p>}
-        {t.state === "failed" && <p className="text-[13px] leading-relaxed text-danger">{t.reason_text ? <TurnWhy turn={t} owner={owner} handle={handle} /> : "It failed."}</p>}
+        {t.state === "failed" && <p className={`text-[13px] leading-relaxed ${hitLimit(t) ? "text-muted" : "text-danger"}`}>{t.reason_text ? <TurnWhy turn={t} owner={owner} handle={handle} /> : "It failed."}</p>}
         {t.state === "refused" && <p className="text-[13px] leading-relaxed text-muted">{t.reason_text || t.reason ? <TurnWhy turn={t} owner={owner} handle={handle} /> : "It didn't run."}</p>}
-        {t.state === "stopped" && (t.reason_text ? <p className="text-[13px] leading-relaxed text-muted"><TurnWhy turn={t} owner={owner} handle={handle} /></p> : !reply && <p className="text-[13px] text-muted">Stopped.</p>)}
+        {t.state === "stopped" &&
+          (t.reason_text ? (
+            <p className="text-[13px] leading-relaxed text-muted">
+              <TurnWhy turn={t} owner={owner} handle={handle} />
+            </p>
+          ) : (
+            !reply && <p className="text-[13px] text-muted">Stopped.</p>
+          ))}
         {t.state === "held" && (
           <p className="text-[13px] leading-relaxed text-muted">
             <span className="text-fg/80">On hold. </span>
@@ -132,6 +249,46 @@ function BotTurn({ turn: t, steps, owner, handle, avatar, asked }: { turn: Turn;
       </div>
     </div>
   );
+}
+
+/**
+ * Loads the page before the first turn shown when the reader scrolls up near it, keeping what they
+ * were reading where it was. Nothing loads until the reader has been at the end once: a chat opens
+ * at its newest message, and the top of it showing for a moment on the way there isn't a reader
+ * scrolling back. A page too short to scroll loads the one before it straight away.
+ */
+export function useOlderOnScroll(box: React.RefObject<HTMLElement | null>, more: boolean, load: () => Promise<boolean>, firstTurn: string | undefined) {
+  const before = useRef<{ height: number; top: number; first: string | undefined } | null>(null);
+  const seenEnd = useRef(false);
+  const check = useRef<() => void>(() => {});
+  check.current = () => {
+    const root = box.current;
+    if (!root || !more || before.current) return;
+    if (root.scrollHeight - root.scrollTop - root.clientHeight < 48) seenEnd.current = true;
+    if (!seenEnd.current || root.scrollTop > 240) return;
+    before.current = { height: root.scrollHeight, top: root.scrollTop, first: firstTurn };
+    void load().then((ok) => {
+      if (!ok) before.current = null;
+    });
+  };
+  useEffect(() => {
+    const root = box.current;
+    if (!root) return;
+    const on = () => check.current();
+    root.addEventListener("scroll", on, { passive: true });
+    return () => root.removeEventListener("scroll", on);
+  }, [box]);
+  useLayoutEffect(() => {
+    const b = before.current;
+    const root = box.current;
+    if (b && root && b.first !== firstTurn) {
+      root.scrollTop = root.scrollHeight - b.height + b.top;
+      before.current = null;
+    }
+    // After a page (or the first one), still near the top: the one before it.
+    const t = window.setTimeout(() => check.current(), 0);
+    return () => window.clearTimeout(t);
+  }, [firstTurn, box, more]);
 }
 
 /** The mark plays success once when the work it was thinking about ends (a no-op outside the provider). */
@@ -151,10 +308,10 @@ export function useSuccessWhenDone(going: boolean) {
 }
 
 /**
- * The composer (docs/code/bots.md §10.2.5): live while the bot runs. Enter sends; while it works on
- * your turn the message steers it (it reads it at its next step), and on someone else's it waits
- * for its own turn. Shift+Enter is a new line. Stop sits beside it while it runs and says
- * "Stopping…" until the run says it stopped. There's no interrupt: a stop ends the session.
+ * The composer (docs/code/bots.md §10.2.5): one pill at the foot of the conversation, live while the
+ * bot runs. Enter sends; while it works on your turn the message steers it (it reads it at its next
+ * step). Shift+Enter is a new line. Stop sits in it while a turn runs and says "Stopping…" until
+ * the run says it stopped; the chat stays.
  */
 export function Composer({
   running,
@@ -217,6 +374,7 @@ export function Composer({
     e.preventDefault();
     void go();
   };
+  const said = error ?? note;
   return (
     <div>
       <form
@@ -224,7 +382,7 @@ export function Composer({
           e.preventDefault();
           void go();
         }}
-        className="flex items-end gap-2 rounded-xl border border-line-2 bg-panel px-3 py-2 shadow-[0_1px_0_var(--line)] transition-colors duration-150 focus-within:border-line-3"
+        className="flex items-end gap-2 rounded-[22px] border border-line-2 bg-panel py-1.5 pr-1.5 pl-4 inset-shadow-highlight transition-colors duration-150 focus-within:border-line-3"
       >
         <textarea
           ref={area}
@@ -239,34 +397,28 @@ export function Composer({
           onKeyDown={onKeyDown}
           aria-label={label}
           placeholder={placeholder}
-          className="max-h-[200px] min-h-[24px] min-w-0 flex-1 resize-none bg-transparent py-[3px] text-[13.5px] leading-relaxed outline-none placeholder:text-subtle disabled:opacity-50"
+          className="max-h-[200px] min-h-[24px] min-w-0 flex-1 resize-none self-center bg-transparent py-[5px] text-[13.5px] leading-relaxed outline-none placeholder:text-subtle disabled:opacity-50"
         />
         {running && onStop && (
           <button
             type="button"
             onClick={onStop}
             disabled={stopping}
-            className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg border border-line px-2 text-[12px] text-muted transition-colors duration-150 hover:border-line-2 hover:text-fg disabled:opacity-70"
+            className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full border border-line-2 px-3 text-[12px] text-muted transition-colors duration-150 hover:border-line-3 hover:text-fg disabled:opacity-70"
           >
             <Square aria-hidden className="size-3.5" />
             {stopping ? <Busy on>Stopping…</Busy> : "Stop"}
           </button>
         )}
-        <button type="submit" disabled={!text.trim() || sending || disabled} aria-label="Send" className="grid size-7 max-sm:size-9 shrink-0 place-items-center rounded-lg bg-fg text-bg transition-opacity duration-150 disabled:opacity-25 outline-none focus-visible:ring-2 focus-visible:ring-accent/60">
+        <button type="submit" disabled={!text.trim() || sending || disabled} aria-label="Send" className="grid size-8 shrink-0 place-items-center rounded-full bg-fg text-bg transition-opacity duration-150 disabled:opacity-25 outline-none focus-visible:ring-2 focus-visible:ring-accent/60 max-sm:size-9">
           <ArrowUp className="size-4" />
         </button>
       </form>
-      <div className="mt-1.5 flex min-h-[18px] items-center justify-between gap-3 px-1 text-[11.5px] text-subtle">
-        <span aria-live="polite" className={error ? "text-danger" : ""}>
-          {error ?? note ?? ""}
-        </span>
-        <span className="hidden items-center gap-2 sm:flex">
-          <span className="inline-flex items-center gap-1">
-            <CornerDownLeft className="size-3.5" aria-hidden /> sends · <kbd className="font-mono">⇧</kbd>
-            <CornerDownLeft className="size-3.5" aria-hidden /> new line
-          </span>
-        </span>
-      </div>
+      {said && (
+        <p aria-live="polite" className={`mt-1.5 px-4 text-[11.5px] ${error ? "text-danger" : "text-subtle"}`}>
+          {said}
+        </p>
+      )}
     </div>
   );
 }

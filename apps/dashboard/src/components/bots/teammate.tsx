@@ -1,68 +1,71 @@
 import { useNavigate } from "@tanstack/react-router";
-import { ArrowLeft, ArrowUpRight, History, Maximize2, MoreHorizontal, Pause, Play, Plus, Settings2, Trash2, X } from "lucide-react";
+import { ChevronDown, Eraser, ListTodo, Maximize2, Minimize2, MoreHorizontal, Pause, Play, Trash2, UserRound, X } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "@/components/agents/ui/menu";
+import { Menu, MenuItem, MenuPopup, MenuRadioGroup, MenuRadioItem, MenuSeparator, MenuTrigger } from "@/components/agents/ui/menu";
 import { Link } from "@/components/link";
-import { newKey, subjectHref, subjectTitle, viewerBots, type BotRow, type SessionSummary, type SessionView } from "@/lib/bots-api";
+import { viewerBots, type BotRow, type SessionSummary } from "@/lib/bots-api";
 import { blockerOf, type Blocker } from "@/lib/bot-blocker";
 import { colorVars, useBotColor } from "@/lib/bot-color";
-import { activeTurn, planOf, sessionLine, subjectLine } from "@/lib/bot-state";
+import { activeTurn, modelLabel, planOf, sessionLine, subjectLine } from "@/lib/bot-state";
+import { cronText } from "@/lib/automations-ui";
 import { newer, usePollWhenDown, useBotStream } from "@/lib/bots-live";
 import { useInbox } from "@/lib/bots-inbox";
 import { sessionHref, type PanelPane } from "@/lib/bots-panel";
-import { putTeamBot, putTeamSession, teamRow, useTeam, type TeamRow } from "@/lib/bots-team";
+import { putTeamBot, teamRow, useTeam, withChat, type TeamRow } from "@/lib/bots-team";
 import { ago } from "@/lib/time";
-import { errorText, Failed, ghost, Rows, sheet, useLoad, useWho } from "./app-ui";
+import { errorText, Failed, Rows, useLoad, useWho } from "./app-ui";
 import { BotAvatar } from "./bot-avatar";
-import { BotSettings, gone, removeBot, type SettingsGroup } from "./bot-settings";
-import { ChatTranscript, Composer } from "./chat";
+import { BotChip } from "./bot-chip";
+import { gone, ProfileBody, removeBot, SETTINGS_GROUPS, type SettingsGroup } from "./bot-settings";
+import { ChatTranscript, Composer, useOlderOnScroll, type ChatContext } from "./chat";
 import { Clock, Countdown, useNow } from "./clock";
 import { useOwnerContext, predict, type OwnerContext } from "./owner-context";
-import { PlanList } from "./session-parts";
 import { StateGlyph } from "./state-glyph";
+import { useChat } from "./use-chat";
 
-const GOING: ReadonlySet<string> = new Set(["queued", "dispatching", "running", "waiting", "stopping"]);
 const icon = "grid size-8 place-items-center rounded-lg text-muted transition-colors duration-150 hover:bg-fg/[0.06] hover:text-fg outline-none focus-visible:ring-2 focus-visible:ring-accent/60 data-popup-open:bg-fg/[0.06] data-popup-open:text-fg";
 
 export interface TeammateProps {
   owner: string;
   handle: string;
-  /** One of its sessions as the chat; "" a new chat; none: what it's doing now, else its latest open chat. */
-  session?: string;
+  /** What slides over the chat: nothing, the profile (at `group`), or its work. */
   pane: PanelPane;
+  group?: string;
+  /** `dock`: the panel beside any page; `page`: the panel expanded to the window. */
   form: "dock" | "page";
-  onSession: (id: string | undefined) => void;
-  onPane: (pane: PanelPane) => void;
+  onPane: (pane: PanelPane, group?: string) => void;
   /** The panel's ×. */
   onClose?: () => void;
   /** Open full view (the panel expanded to the window). */
-  onExpand?: (session?: string) => void;
-  /** The settings group to open first (a link to its budget opens Advanced). */
-  settings?: SettingsGroup;
+  onExpand?: () => void;
+  /** Back into the panel beside the page it came from (the expanded page's). */
+  onShrink?: () => void;
 }
 
+const groupOf = (g: string | undefined): SettingsGroup | null => (g && (SETTINGS_GROUPS as readonly string[]).includes(g) ? (g as SettingsGroup) : null);
+
 /**
- * A bot as a teammate (docs/code/bots.md §10.2): a chat, and nothing else at first sight. One line
- * of chrome (its head, its name, what it's doing or why it can't, and history, "…" and close); the
- * conversation, which starts from "Ask Lead anything" and a few suggestions; the composer. Its
- * earlier chats (history) and its settings slide over the chat inside it. Two forms: `dock`, the
- * panel beside any page, and `page`, the panel expanded to the window, with its settings beside the
- * chat where there's room.
+ * A bot as a teammate (docs/code/bots.md §10.2): the viewer's one conversation with it, like a
+ * messenger's. A slim header (its living head, its name and the "bot" chip, one line of what it's
+ * doing or what it does, its model, "…"), a quiet line of the work it has open on issues and pull
+ * requests, the conversation in one readable column, and the composer at its foot. Its profile
+ * and its work list slide in from the right as a sheet (over the chat in the panel; beside it on
+ * a wide expanded page). Two forms: `dock`, the panel beside any page, and `page`, the panel
+ * expanded to the window.
  */
 export function TeammateBot(p: TeammateProps) {
-  const { owner, handle, form } = p;
+  const { owner, handle } = p;
   const who = useWho();
   const team = useTeam();
   const bot = useLoad(who.status === "in" ? () => viewerBots.appBot(owner, handle) : null, [owner, handle, who.status]);
   // The team's copy moves on every page; the bot's own read fills in until it's there.
   const mine = team.bots.find((x) => x.owner.toLowerCase() === owner.toLowerCase() && x.handle.toLowerCase() === handle.toLowerCase());
-  const b = bot.data && mine ? (newer(bot.data, mine) ? mine : bot.data) : (bot.data ?? mine ?? null);
+  const b = bot.data && mine ? (newer(bot.data, mine) ? mine : withChat(bot.data, mine)) : (bot.data ?? mine ?? null);
   const live = useBotStream(b ? [b.owner] : [], (ev) => {
-    if (ev.type === "bot" && b && ev.bot.id === b.id && newer(b, ev.bot)) bot.set(ev.bot);
+    if (ev.type === "bot" && b && ev.bot.id === b.id && newer(b, ev.bot)) bot.set(withChat(ev.bot, b));
   });
   usePollWhenDown(live || !b, () => void bot.reload());
   const ctx = useOwnerContext(b ? b.owner : null, !!b && b.owner !== who.handle);
-  const [group, setGroup] = useState<SettingsGroup | null>(p.settings ?? null);
   const changed = (n: Partial<BotRow>) => {
     if (!b) return;
     const next = { ...b, ...n };
@@ -74,40 +77,22 @@ export function TeammateBot(p: TeammateProps) {
   if (!b && bot.status === "absent") return <Note>No bot @{handle} in {owner}. It may have been renamed or deleted.</Note>;
   if (!b && bot.status === "error") return <Failed what={`@${handle}`} error={bot.error} onRetry={() => void bot.reload()} />;
   if (!b) return null;
-  const settings = (g: SettingsGroup | null = null) => (setGroup(g), p.onPane("settings"));
-  const header = <Header bot={b} ctx={ctx} viewer={who.handle} props={p} onSettings={settings} onChanged={changed} />;
-  const chat = <Chat bot={b} chosen={p.session} props={p} />;
-  const history = (
-    <Over open={p.pane === "history"} title="Chats" onBack={() => p.onPane("chat")}>
-      <HistoryList bot={b} current={p.session} onPick={p.onSession} />
-    </Over>
-  );
-  const sheetOver = (
-    <Over open={p.pane === "settings"} title="Settings" onBack={() => p.onPane("chat")} className={form === "page" ? "lg:hidden" : ""}>
-      <BotSettings bot={b} ctx={ctx} viewer={who.handle} onChanged={changed} open={group} />
-    </Over>
-  );
-  if (form === "page")
-    return (
-      <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_400px]">
-        <section className={`${sheet} relative flex h-[calc(100svh-7.5rem)] min-h-[480px] flex-col overflow-hidden`}>
-          {header}
-          {chat}
-          {history}
-          {sheetOver}
-        </section>
-        <aside className={`${sheet} hidden self-start px-4 py-2 lg:block`}>
-          <h2 className="px-0.5 pt-2 pb-1 text-[13px] font-semibold tracking-[-0.015em]">Settings</h2>
-          <BotSettings bot={b} ctx={ctx} viewer={who.handle} onChanged={changed} open={group} />
-        </aside>
-      </div>
-    );
+  return <Messenger key={b.id} bot={b} ctx={ctx} viewer={who.handle} props={p} onChanged={changed} />;
+}
+
+function Messenger({ bot: b, ctx, viewer, props: p, onChanged }: { bot: BotRow; ctx: OwnerContext | null; viewer: string | null; props: TeammateProps; onChanged: (b: Partial<BotRow>) => void }) {
+  const chat = useChat(b, viewer);
+  const sheetOpen = p.pane === "profile" || p.pane === "work";
   return (
-    <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
-      {header}
-      {chat}
-      {history}
-      {sheetOver}
+    <div className="relative flex min-h-0 flex-1 overflow-hidden">
+      <div className="flex min-w-0 flex-1 flex-col">
+        <Header bot={b} ctx={ctx} viewer={viewer} props={p} onChanged={onChanged} onFresh={() => void chat.fresh().catch(() => null)} />
+        <WorkLine bot={b} />
+        <Conversation bot={b} ctx={ctx} c={chat} form={p.form} />
+      </div>
+      <Sheet open={sheetOpen} push={p.form === "page"} title={p.pane === "work" ? "Work" : "Profile"} onClose={() => p.onPane("chat")}>
+        {p.pane === "work" ? <WorkList bot={b} /> : <ProfileBody bot={b} ctx={ctx} viewer={viewer} onChanged={(n) => onChanged(n)} open={groupOf(p.group)} />}
+      </Sheet>
     </div>
   );
 }
@@ -117,45 +102,53 @@ function Note({ children }: { children: ReactNode }) {
 }
 
 /**
- * What slides over the chat (history, settings): the whole panel, a back arrow and its title, in
- * from the right (240 ms, the drawer curve) and back out; still, inert and hidden while shut. It
- * mounts on first opening and stays, so going back and forth keeps where it was.
+ * The sheet that slides in from the right (240 ms, the drawer curve) and back out: over the chat,
+ * or, on a wide expanded page (`push`, from 1280 px), beside it, the conversation making room. It
+ * mounts on first opening and stays, so going back and forth keeps where it was; still, inert and
+ * hidden while shut. Escape closes it.
  */
-function Over({ open, title, onBack, className = "", children }: { open: boolean; title: string; onBack: () => void; className?: string; children: ReactNode }) {
+function Sheet({ open, push, title, onClose, children }: { open: boolean; push: boolean; title: string; onClose: () => void; children: ReactNode }) {
   const [ever, setEver] = useState(open);
   useEffect(() => {
     if (open) setEver(true);
   }, [open]);
-  const back = useRef<HTMLButtonElement>(null);
+  const close = useRef<HTMLButtonElement>(null);
   useEffect(() => {
-    if (open) back.current?.focus({ preventScroll: true });
+    if (open) close.current?.focus({ preventScroll: true });
   }, [open]);
   if (!ever) return null;
+  const wrap = push
+    ? `absolute inset-y-0 right-0 z-30 w-full max-w-[420px] min-[1280px]:relative min-[1280px]:inset-auto min-[1280px]:z-auto min-[1280px]:max-w-none min-[1280px]:shrink-0 min-[1280px]:overflow-hidden min-[1280px]:transition-[width] min-[1280px]:duration-[240ms] min-[1280px]:ease-drawer motion-reduce:transition-none ${open ? "min-[1280px]:w-[400px]" : "min-[1280px]:w-0"}`
+    : "absolute inset-0 z-30";
   return (
-    <div
-      inert={!open}
-      aria-hidden={!open}
-      onKeyDown={(e) => {
-        if (e.key === "Escape" && open && !(e.target instanceof HTMLTextAreaElement || e.target instanceof HTMLInputElement)) {
-          e.preventDefault();
-          onBack();
-        }
-      }}
-      className={`absolute inset-0 z-20 flex flex-col bg-sheet transition-[translate,opacity] duration-[240ms] ease-drawer motion-reduce:transition-none ${open ? "translate-x-0 opacity-100" : "pointer-events-none translate-x-6 opacity-0"} ${className}`}
-    >
-      <header className="flex h-14 shrink-0 items-center gap-2 border-b border-line px-2.5">
-        <button ref={back} type="button" onClick={onBack} aria-label="Back to the chat" className={icon}>
-          <ArrowLeft className="size-4" />
-        </button>
-        <h2 className="text-[14px] font-semibold tracking-[-0.02em]">{title}</h2>
-      </header>
-      <div className="@container min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pb-6">{children}</div>
+    <div className={`${wrap} ${open ? "" : "pointer-events-none"}`}>
+      <aside
+        inert={!open}
+        aria-hidden={!open}
+        aria-label={title}
+        onKeyDown={(e) => {
+          if (e.key === "Escape" && open && !(e.target instanceof HTMLTextAreaElement || e.target instanceof HTMLInputElement)) {
+            e.preventDefault();
+            e.stopPropagation();
+            onClose();
+          }
+        }}
+        className={`absolute inset-y-0 right-0 flex w-full flex-col bg-sheet transition-[translate,opacity] duration-[240ms] ease-drawer motion-reduce:transition-none ${push ? "border-l border-line-2 shadow-sheet min-[1280px]:w-[400px] min-[1280px]:shadow-none" : ""} ${open ? "translate-x-0 opacity-100" : "translate-x-6 opacity-0"}`}
+      >
+        <header className="flex h-14 shrink-0 items-center gap-2 border-b border-line pr-2.5 pl-4">
+          <h2 className="flex-1 text-[14px] font-semibold tracking-[-0.02em]">{title}</h2>
+          <button ref={close} type="button" onClick={onClose} aria-label={`Close ${title.toLowerCase()}`} title="Close (Esc)" className={icon}>
+            <X className="size-4" />
+          </button>
+        </header>
+        <div className="@container min-h-0 flex-1 overflow-y-auto overscroll-contain px-4">{children}</div>
+      </aside>
     </div>
   );
 }
 
-/** The one line of chrome: the head, the name, a state line only when there's something to say, and three buttons. */
-function Header({ bot: b, ctx, viewer, props: p, onSettings, onChanged }: { bot: BotRow; ctx: OwnerContext | null; viewer: string | null; props: TeammateProps; onSettings: (g?: SettingsGroup | null) => void; onChanged: (b: Partial<BotRow>) => void }) {
+/** The slim header: the head, the name with its chip, one line under it; its model, "…", and close or shrink. */
+function Header({ bot: b, ctx, viewer, props: p, onChanged, onFresh }: { bot: BotRow; ctx: OwnerContext | null; viewer: string | null; props: TeammateProps; onChanged: (b: Partial<BotRow>) => void; onFresh: () => void }) {
   const team = useTeam();
   const inbox = useInbox(true);
   const navigate = useNavigate();
@@ -163,7 +156,8 @@ function Header({ bot: b, ctx, viewer, props: p, onSettings, onChanged }: { bot:
   const now = Math.floor(Date.now() / 1000);
   const r = teamRow(b, team.sessions[b.id] ?? [], inbox.items, now, !!ctx?.settings.estop, inbox.status === "ready" ? viewer : null);
   const admin = !!ctx?.options?.manage;
-  const pauses = admin || (b.personal && !!viewer && b.owner_user === viewer);
+  const mineToo = b.personal && !!viewer && b.owner_user === viewer;
+  const pauses = admin || mineToo;
   const blocker = blockerOf(b, { ownerStopped: !!ctx?.settings.estop, homes: ctx?.options?.homes ?? null, decision: predict(b, ctx, viewer), pauses, admin });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -182,45 +176,57 @@ function Header({ bot: b, ctx, viewer, props: p, onSettings, onChanged }: { bot:
   const fix = (k: NonNullable<Blocker["fix"]>["kind"]) => {
     if (k === "resume") return void run(() => viewerBots.resume(b.owner, b.handle));
     if (k === "unstop") return void run(() => viewerBots.estop(b.owner, b.handle, false));
-    if (k === "model") return onSettings("model");
+    if (k === "model") return p.onPane("profile", "model");
     void navigate({ href: "/app/agents" });
   };
   const stopped = b.estop || !!ctx?.settings.estop || b.state === "stopped";
+  const page = p.form === "page";
   return (
     <header className="relative shrink-0 border-b border-line" style={{ ["--tint" as string]: colorVars(color).fill }}>
-      {/* A hint of its colour behind its head, fading out across the header. */}
+      {/* A hint of its colour behind its head. */}
       <span aria-hidden className="pointer-events-none absolute inset-0 bg-[color-mix(in_oklab,var(--tint)_6%,transparent)]" />
-      <div className="relative flex min-h-14 items-center gap-3 py-2.5 pr-2 pl-4">
-        <BotAvatar owner={b.owner} handle={b.handle} avatar={b.avatar} size={32} state={r.state} activity={r.activity} asleep={r.asleep} look />
-        <div className="min-w-0 flex-1">
-          <h2 className="truncate text-[14.5px] leading-tight font-semibold tracking-[-0.025em]">{b.display_name}</h2>
-          <StateLine row={r} blocker={error ? { text: error, fix: null, until: null } : blocker} busy={busy} onFix={fix} now={now} />
-        </div>
-        <button type="button" onClick={() => p.onPane(p.pane === "history" ? "chat" : "history")} aria-label="Earlier chats" title="Earlier chats" className={icon}>
-          <History className="size-4" />
+      <div className={`relative flex min-h-14 items-center gap-3 py-2 pr-2 ${page ? "pl-4 sm:pl-5" : "pl-4"}`}>
+        <button type="button" onClick={() => p.onPane(p.pane === "profile" ? "chat" : "profile")} aria-label={`${b.display_name}'s profile`} className="shrink-0 rounded-full outline-none focus-visible:ring-2 focus-visible:ring-accent/60">
+          <BotAvatar owner={b.owner} handle={b.handle} avatar={b.avatar} size={page ? 34 : 32} state={r.state} activity={r.activity} asleep={r.asleep} look />
         </button>
+        <div className="min-w-0 flex-1">
+          <h1 className="flex min-w-0 items-center gap-1.5 leading-tight">
+            <span className="truncate text-[14.5px] font-semibold tracking-[-0.025em]">{b.display_name}</span>
+            <BotChip />
+          </h1>
+          <StateLine row={r} about={b.role} blocker={error ? { text: error, fix: null, until: null } : blocker} busy={busy} onFix={fix} now={now} />
+        </div>
+        <ModelChip bot={b} ctx={ctx} edits={admin || mineToo} onChanged={onChanged} narrow={!page} />
         <Menu>
           <MenuTrigger aria-label="More" title="More" className={icon}>
             <MoreHorizontal className="size-4" />
           </MenuTrigger>
           <MenuPopup align="end" className="min-w-44">
+            <MenuItem onClick={() => p.onPane("profile")}>
+              <UserRound className="size-3.5" />
+              Profile
+            </MenuItem>
+            <MenuItem onClick={onFresh}>
+              <Eraser className="size-3.5" />
+              Start fresh
+            </MenuItem>
+            <MenuItem onClick={() => p.onPane("work")}>
+              <ListTodo className="size-3.5" />
+              Work
+            </MenuItem>
             {pauses && !stopped && (
               <MenuItem disabled={busy} onClick={() => void run(() => (b.state === "active" ? viewerBots.pause(b.owner, b.handle) : viewerBots.resume(b.owner, b.handle)))}>
                 {b.state === "active" ? <Pause className="size-3.5" /> : <Play className="size-3.5" />}
                 {b.state === "active" ? "Pause" : "Resume"}
               </MenuItem>
             )}
-            <MenuItem onClick={() => onSettings(null)}>
-              <Settings2 className="size-3.5" />
-              Settings
-            </MenuItem>
             {p.form === "dock" && p.onExpand && (
-              <MenuItem onClick={() => p.onExpand?.(p.session)}>
+              <MenuItem onClick={() => p.onExpand?.()}>
                 <Maximize2 className="size-3.5" />
                 Open full view
               </MenuItem>
             )}
-            {(admin || (b.personal && b.owner_user === viewer)) && (
+            {(admin || mineToo) && (
               <>
                 <MenuSeparator />
                 <MenuItem
@@ -230,7 +236,7 @@ function Header({ bot: b, ctx, viewer, props: p, onSettings, onChanged }: { bot:
                     void run(async () => {
                       await viewerBots.remove(b.owner, b.handle);
                       gone(b);
-                      if (p.form === "page") void navigate({ href: "/app" });
+                      if (page) void navigate({ href: "/app" });
                     });
                   }}
                 >
@@ -241,6 +247,11 @@ function Header({ bot: b, ctx, viewer, props: p, onSettings, onChanged }: { bot:
             )}
           </MenuPopup>
         </Menu>
+        {p.onShrink && (
+          <button type="button" onClick={p.onShrink} aria-label="Shrink" title="Back into the panel beside the page" className={icon}>
+            <Minimize2 className="size-4" />
+          </button>
+        )}
         {p.onClose && (
           <button type="button" onClick={p.onClose} aria-label="Close" title="Close (Esc)" className={icon}>
             <X className="size-4" />
@@ -251,11 +262,52 @@ function Header({ bot: b, ctx, viewer, props: p, onSettings, onChanged }: { bot:
   );
 }
 
+/** The model as a quiet chip; for someone who may change it, a picker of the models its computer has. */
+function ModelChip({ bot: b, ctx, edits, onChanged, narrow }: { bot: BotRow; ctx: OwnerContext | null; edits: boolean; onChanged: (b: Partial<BotRow>) => void; narrow: boolean }) {
+  const homes = ctx?.options?.homes ?? null;
+  const label = modelLabel(b, homes);
+  const home = homes?.find((h) => (b.home.kind === "machine" ? h.home.kind === "machine" && h.home.id === b.home.id : h.home.kind === "sandbox"));
+  const models = home?.providers.find((x) => x.id === b.provider)?.models ?? [];
+  const value = b.model ?? models.find((m) => m.default)?.id ?? null;
+  const chip = `inline-flex h-7 min-w-0 shrink items-center gap-1 rounded-full border border-line-2 px-2.5 text-[12px] text-muted transition-colors duration-150 ${narrow ? "max-w-[112px] max-sm:hidden" : "max-w-[180px] max-sm:hidden"}`;
+  if (!edits || models.length < 2)
+    return (
+      <span className={chip} title={`Model: ${label}`}>
+        <span className="truncate">{label}</span>
+      </span>
+    );
+  return (
+    <Menu>
+      <MenuTrigger aria-label={`Model: ${label}`} title="Model" className={`${chip} hover:border-line-3 hover:text-fg outline-none focus-visible:ring-2 focus-visible:ring-accent/60 data-popup-open:text-fg`}>
+        <span className="truncate">{label}</span>
+        <ChevronDown aria-hidden className="size-3.5 shrink-0" />
+      </MenuTrigger>
+      <MenuPopup align="end" className="min-w-44">
+        <MenuRadioGroup
+          value={value}
+          onValueChange={(v) => {
+            const model = String(v);
+            if (model === value) return;
+            onChanged({ model });
+            void viewerBots.patch(b.owner, b.handle, { model }).then(onChanged, () => onChanged({ model: b.model }));
+          }}
+        >
+          {models.map((m) => (
+            <MenuRadioItem key={m.id} value={m.id} closeOnClick>
+              {m.name}
+            </MenuRadioItem>
+          ))}
+        </MenuRadioGroup>
+      </MenuPopup>
+    </Menu>
+  );
+}
+
 /**
  * What it's doing ("Reading src/lib.rs · 0:23"), what it asks, or why it can't run with the one
- * thing that fixes it; nothing when it's idle and able.
+ * thing that fixes it; idle and able, what it does.
  */
-function StateLine({ row: r, blocker, busy, onFix, now }: { row: TeamRow; blocker: Blocker | null; busy: boolean; onFix: (k: NonNullable<Blocker["fix"]>["kind"]) => void; now: number }) {
+function StateLine({ row: r, about, blocker, busy, onFix, now }: { row: TeamRow; about: string; blocker: Blocker | null; busy: boolean; onFix: (k: NonNullable<Blocker["fix"]>["kind"]) => void; now: number }) {
   const doing = r.kind === "working" || r.kind === "asks";
   if (!doing && blocker)
     return (
@@ -273,7 +325,12 @@ function StateLine({ row: r, blocker, busy, onFix, now }: { row: TeamRow; blocke
         )}
       </p>
     );
-  if (!r.line) return null;
+  if (!r.line || (r.kind === "idle" && r.tone !== "danger"))
+    return about ? (
+      <p key="about" className="fade-in mt-0.5 truncate text-[12px] text-muted">
+        {about}
+      </p>
+    ) : null;
   return (
     <p key={`${r.kind}:${r.line}:${r.arg}`} className={`fade-in mt-0.5 flex min-w-0 items-baseline gap-1.5 text-[12px] ${r.kind === "asks" ? "text-accent" : r.tone === "danger" ? "text-danger" : r.kind === "working" ? "text-fg/80" : "text-muted"}`}>
       <span className={`min-w-0 truncate ${r.kind === "working" ? "shimmer" : ""}`}>
@@ -290,7 +347,7 @@ function StateLine({ row: r, blocker, busy, onFix, now }: { row: TeamRow; blocke
   );
 }
 
-/** Suggestions for an empty chat: believable asks for an engineer bot (a lead plans first). */
+/** Suggestions for an empty chat: believable asks for what it does (a manager plans first). */
 export function suggestions(b: Pick<BotRow, "can_lead" | "role">): string[] {
   if (b.can_lead) return ["Plan a feature", "What's left on the current goal?", "Break an issue into parts"];
   if (/review/i.test(b.role)) return ["Review the open pull requests", "What changed this week?", "Look for risky code"];
@@ -299,99 +356,94 @@ export function suggestions(b: Pick<BotRow, "can_lead" | "role">): string[] {
 }
 
 /**
- * The conversation: the session it's on, live (the one asking the viewer first, then the one it's
- * working on), else its latest open chat, or the one picked from history. Empty, its head looks at
- * you over one short line and a few suggestions that fill the composer. While it works, its plan
- * sits above. The composer steers it while it works and, idle, carries the chat on or starts one.
+ * The conversation: the transcript in one readable column, sitting at the foot of the page like a
+ * messenger's (older turns load as the reader scrolls up), and the composer under it. Empty, the
+ * bot says hello there, in roll's words, with a few things to ask.
  */
-function Chat({ bot: b, chosen, props: p }: { bot: BotRow; chosen?: string; props: TeammateProps }) {
-  const team = useTeam();
-  const inbox = useInbox(true);
-  const live = team.sessions[b.id] ?? [];
-  const asking = inbox.items.find((i) => i.bot.id === b.id)?.request.session;
-  const [fresh, setFresh] = useState(false);
+function Conversation({ bot: b, ctx, c, form }: { bot: BotRow; ctx: OwnerContext | null; c: ReturnType<typeof useChat>; form: "dock" | "page" }) {
   const [fill, setFill] = useState<{ text: string; at: number } | null>(null);
-  // The latest open chat, read once, for when it isn't on anything.
-  const [chat, setChat] = useState<string | null | undefined>(undefined);
-  const busyId = asking ?? live[0]?.id;
-  useEffect(() => setFresh(chosen === ""), [chosen]);
-  useEffect(() => {
-    if (chosen || busyId || chat !== undefined) return;
-    let on = true;
-    void viewerBots.botSessions(b.owner, b.handle).then(
-      (l) => on && setChat(l?.find((s) => s.subject.kind === "chat" && s.open)?.id ?? null),
-      () => on && setChat(null),
-    );
-    return () => {
-      on = false;
-    };
-  }, [chosen, busyId, chat, b.owner, b.handle]);
-  const id = fresh ? null : (chosen ?? busyId ?? chat ?? null);
-  const [session, setSession] = useState<SessionView | null>(null);
-  const shown = session && session.id === id ? session : null;
-  useEffect(() => {
-    if (!id) return setSession(null);
-    const known = live.find((s) => s.id === id);
-    if (known) setSession(known);
-    let on = true;
-    void viewerBots.session(b.owner, b.handle, id).then((s) => on && setSession((x) => (x && x.id === s.id && newer(s, x) ? x : s)), () => null);
-    return () => {
-      on = false;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [id, b.owner, b.handle]);
-  // Whole sessions on the owner's stream: the shown one is kept as it is now.
-  const streamed = useBotStream([b.owner], (ev) => {
-    if (ev.type === "bot_session" && ev.session.id === id) setSession((s) => (!s || s.id !== id || newer(s, ev.session) ? ev.session : s));
-  });
-  const turn = shown ? activeTurn(shown.turns) : null;
-  const going = !!turn && GOING.has(turn.state);
-  const held = turn?.state === "held";
-  useEffect(() => {
-    if (streamed || (!going && !held) || !id) return;
-    const t = window.setInterval(() => void viewerBots.session(b.owner, b.handle, id).then(setSession, () => null), going ? 3000 : 15_000);
-    return () => window.clearInterval(t);
-  }, [streamed, going, held, id, b.owner, b.handle]);
-  const [stopping, setStopping] = useState(false);
-  useEffect(() => {
-    if (!going) setStopping(false);
-  }, [going]);
-  const reread = () => id && void viewerBots.session(b.owner, b.handle, id).then((s) => (setSession(s), putTeamSession(s)), () => null);
-  const send = async (message: string) => {
-    if (!shown || !shown.open) {
-      const s = await viewerBots.startSession(b.owner, b.handle, { subject: { kind: "chat" }, message, key: newKey() });
-      setFresh(false);
-      setChat(s.id);
-      setSession(s);
-      putTeamSession(s);
-      if (chosen !== undefined) p.onSession(s.id);
-      return;
-    }
-    await viewerBots.message(b.owner, b.handle, shown.id, { message, key: newKey() });
-    reread();
-  };
-  const off = b.estop || b.state !== "active";
-  const plan = shown ? planOf(shown) : [];
-  const newChat = () => {
-    setFresh(true);
-    if (chosen) p.onSession("");
-  };
-  // Just made (and nothing asked yet): it says hello.
-  const greets = !shown && Date.now() / 1000 - b.created_at < 15 * 60;
-  const empty = (
-    <div className="flex min-h-full flex-col items-center justify-center gap-4 py-10 text-center">
-      <BotAvatar owner={b.owner} handle={b.handle} avatar={b.avatar} size={80} asleep={off} look />
-      <div className="space-y-1">
-        {greets && <p className="bot-arrive text-[15px] font-semibold tracking-[-0.025em]">Hi, I&apos;m {b.display_name}.</p>}
-        <p className={greets ? "text-[13px] text-muted" : "text-[15px] font-semibold tracking-[-0.025em]"}>{greets ? "Ask me anything." : `Ask ${b.display_name} anything`}</p>
+  const box = useRef<HTMLDivElement>(null);
+  const chat = c.chat;
+  useOlderOnScroll(box, chat?.older != null, c.older, chat?.turns[0]?.id);
+  const routines = useRoutines(b, !!chat?.turns.some((t) => t.origin === "schedule"));
+  const off = b.estop || b.state !== "active" || !!ctx?.settings.estop;
+  const going = c.going;
+  const plan = chat && going ? planOf(chat) : [];
+  const column = form === "page" ? "max-w-[760px] px-4 sm:px-6" : "max-w-[760px] px-4";
+  const ctxChat: ChatContext | null = chat
+    ? {
+        owner: b.owner,
+        handle: b.handle,
+        avatar: b.avatar,
+        chat,
+        plan: { turn: activeTurn(chat.turns)?.id ?? null, items: plan },
+        routine: (m) => routines.find((x) => x.message.trim() === m.trim())?.when ?? null,
+        onChanged: () => void c.reload(),
+      }
+    : null;
+  const empty = <Hello bot={b} off={off} onPick={(text) => setFill({ text, at: Date.now() })} />;
+  return (
+    <>
+      <div ref={box} className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
+        <div className={`mx-auto flex min-h-full w-full flex-col justify-end pt-6 pb-4 ${column}`}>
+          {c.state.status === "loading" ? (
+            <Rows n={3} />
+          ) : c.state.status === "error" ? (
+            <Failed what="the chat" error={c.state.error} onRetry={() => void c.reload()} />
+          ) : (
+            ctxChat && (
+              <ChatTranscript
+                ctx={ctxChat}
+                fresh={chat!.fresh}
+                empty={empty}
+                start={
+                  chat!.older != null ? (
+                    <div className="pb-6">
+                      {c.olderBusy && <Rows n={2} />}
+                    </div>
+                  ) : (
+                    <p className="pb-6 text-center text-[11.5px] text-subtle">The start of your chat with {b.display_name}</p>
+                  )
+                }
+              />
+            )
+          )}
+        </div>
+      </div>
+      <div className={`mx-auto w-full shrink-0 pb-3 ${column} ${form === "page" ? "sm:pb-5" : ""}`}>
+        <Composer
+          running={going}
+          fill={fill}
+          label={`Message ${b.display_name}`}
+          placeholder={off ? (b.estop || ctx?.settings.estop ? "Stopped" : "Paused") : going ? "Tell it something while it works" : `Message ${b.display_name}`}
+          disabled={off}
+          onSend={(m) => c.send(m)}
+          stopping={c.stopping}
+          onStop={() => void c.stop().catch(() => null)}
+        />
+      </div>
+    </>
+  );
+}
+
+/** An empty chat's first line: the bot saying hello in roll's words (not a recorded message), and a few things to ask. */
+function Hello({ bot: b, off, onPick }: { bot: BotRow; off: boolean; onPick: (text: string) => void }) {
+  return (
+    <div className="bot-arrive space-y-3">
+      <div className="flex items-start gap-3">
+        <BotAvatar owner={b.owner} handle={b.handle} avatar={b.avatar} size={36} asleep={off} look />
+        <div className="min-w-0 pt-0.5">
+          <p className="text-[14px] font-semibold tracking-[-0.02em]">Hi, I&apos;m {b.display_name}.</p>
+          <p className="mt-0.5 text-[13px] leading-relaxed text-muted">{b.role ? `${b.role.replace(/\.$/, "")}. Ask me anything.` : "Ask me anything."}</p>
+        </div>
       </div>
       {!off && (
-        <div className="flex max-w-[360px] flex-wrap justify-center gap-1.5">
+        <div className="flex flex-wrap gap-1.5 pl-12">
           {suggestions(b).map((q) => (
             <button
               key={q}
               type="button"
-              onClick={() => setFill({ text: q, at: Date.now() })}
+              onClick={() => onPick(q)}
               className="rounded-full border border-line-2 px-3 py-1.5 text-[12.5px] text-muted transition-colors duration-150 hover:border-line-3 hover:bg-fg/[0.04] hover:text-fg outline-none focus-visible:ring-2 focus-visible:ring-accent/60"
             >
               {q}
@@ -401,128 +453,85 @@ function Chat({ bot: b, chosen, props: p }: { bot: BotRow; chosen?: string; prop
       )}
     </div>
   );
-  const where = shown ? subjectHref(shown.subject) : null;
-  const ended = shown && !going && (shown.subject.kind === "chat" || !shown.open);
-  return (
-    <>
-      {shown && (shown.subject.kind !== "chat" || ended) && (
-        <div className="flex shrink-0 items-center gap-2 border-b border-line px-4 py-1.5 text-[12px] text-subtle">
-          <span className="min-w-0 flex-1 truncate">
-            {shown.subject.kind !== "chat" &&
-              (where ? (
-                <Link href={where} className="text-muted hover:text-fg">
-                  {subjectLine(shown.subject)}
-                </Link>
-              ) : (
-                <span className="text-muted">{subjectTitle(shown.subject)}</span>
-              ))}
-            {shown.subject.kind === "chat" && <span>{ago(shown.updated_at, Math.floor(Date.now() / 1000))}</span>}
-          </span>
-          {ended && (
-            <button type="button" onClick={newChat} className="inline-flex shrink-0 items-center gap-1 text-muted hover:text-fg">
-              <Plus className="size-3.5" />
-              New chat
-            </button>
-          )}
-          {shown.subject.kind !== "chat" &&
-            (p.form === "dock" ? (
-              <button type="button" onClick={() => p.onExpand?.(shown.id)} title="Its whole work log, terminal and checks" className="inline-flex shrink-0 items-center gap-1 text-muted hover:text-fg">
-                Details
-                <Maximize2 className="size-3.5" />
-              </button>
-            ) : (
-              <Link href={sessionHref(b.owner, b.handle, shown.id)} className="inline-flex shrink-0 items-center gap-1 text-muted hover:text-fg">
-                Details
-                <ArrowUpRight className="size-3.5" />
-              </Link>
-            ))}
-        </div>
-      )}
-      <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 py-4">
-        {plan.length > 0 && going && (
-          <div className="mb-5 rounded-xl border border-line bg-fg/[0.02] px-3.5 py-3">
-            <PlanList plan={plan} moving={turn?.state === "running"} />
-          </div>
-        )}
-        <ChatTranscript session={shown} owner={b.owner} handle={b.handle} avatar={b.avatar} onChanged={reread} empty={id && !shown ? <Rows n={2} /> : empty} />
-      </div>
-      <div className="shrink-0 px-3 pt-1 pb-1">
-        <Composer
-          running={going}
-          fill={fill}
-          label={`Message ${b.display_name}`}
-          placeholder={off ? (b.estop ? "Stopped" : "Paused") : going ? "Tell it something while it works" : `Message ${b.display_name}`}
-          disabled={off}
-          onSend={send}
-          stopping={stopping}
-          onStop={() => {
-            if (!shown) return;
-            setStopping(true);
-            void viewerBots.stop(b.owner, b.handle, shown.id).then((s) => (setSession(s), putTeamSession(s)), () => setStopping(false));
-          }}
-        />
-      </div>
-    </>
-  );
 }
 
-/** Earlier chats and work, newest first; picking one shows it, New chat starts over. */
-function HistoryList({ bot: b, current, onPick }: { bot: BotRow; current?: string; onPick: (id: string | undefined) => void }) {
-  const list = useLoad(() => viewerBots.botSessions(b.owner, b.handle), [b.owner, b.handle]);
-  const { reload, set } = list;
-  const rows0 = list.status === "ready" ? list.data : null;
-  const live = useBotStream([b.owner], (ev) => {
-    if (ev.type !== "bot_session" || ev.session.bot !== b.id || !rows0) return;
-    const shown = rows0.find((s) => s.id === ev.session.id);
-    const next = summaryOf(ev.session);
-    if (shown && !newer(shown, next)) return;
-    set(shown ? rows0.map((s) => (s.id === next.id ? next : s)) : [next, ...rows0]);
-  });
-  usePollWhenDown(live, () => void reload());
-  const now = useNow(true, Math.floor(Date.now() / 1000));
-  const rows = (list.status === "ready" ? (list.data ?? []) : []).filter((s) => s.subject.kind !== "test");
+/** Its routines, read once when the chat has one of their turns, as "Weekdays at 09:00" by what they ask. */
+function useRoutines(b: BotRow, needed: boolean): { message: string; when: string }[] {
+  const [list, setList] = useState<{ message: string; when: string }[]>([]);
+  useEffect(() => {
+    if (!needed) return;
+    let on = true;
+    void viewerBots
+      .schedules(b.owner, b.handle)
+      .then((xs) => on && setList((xs ?? []).map((x) => ({ message: x.message, when: cronText(x.cron) ?? "A routine" }))))
+      .catch(() => null);
+    return () => {
+      on = false;
+    };
+  }, [needed, b.owner, b.handle]);
+  return list;
+}
+
+/** Its open work on issues and pull requests, read again when its sessions move. */
+function useOpenWork(b: BotRow) {
+  const team = useTeam();
+  const moved = (team.sessions[b.id] ?? [])
+    .filter((s) => s.subject.kind !== "chat")
+    .map((s) => `${s.id}:${s.display}`)
+    .join();
+  return useLoad(() => viewerBots.botSessions(b.owner, b.handle, true), [b.owner, b.handle, moved, b.busy], 60_000);
+}
+
+const shortSubject = (s: SessionSummary) => (s.subject.number == null ? subjectLine(s.subject) : s.subject.kind === "change" ? `PR #${s.subject.number}` : `#${s.subject.number}`);
+
+/** One quiet line under the header while it has work open: "Working on #12 · PR #40", each its session's screen. */
+function WorkLine({ bot: b }: { bot: BotRow }) {
+  const work = useOpenWork(b);
+  const open = (work.status === "ready" ? (work.data ?? []) : []).filter((s) => s.open && s.subject.kind !== "chat");
+  if (!open.length) return null;
+  const shown = open.slice(0, 3);
+  const asks = open.some((s) => s.display === "needs_you");
   return (
-    <div className="pt-3">
-      <button type="button" onClick={() => onPick("")} className={`${ghost} mb-3 w-full justify-center`}>
-        <Plus className="size-3.5" />
-        New chat
-      </button>
-      {list.status === "loading" ? (
-        <Rows n={4} />
-      ) : list.status === "error" ? (
-        <Failed what="its chats" error={list.error} onRetry={() => void list.reload()} />
-      ) : !rows.length ? (
-        <p className="py-8 text-center text-[13px] text-muted">No chats yet.</p>
-      ) : (
-        <ul className="space-y-px">
-          {rows.map((s) => {
-            const line = sessionLine(s, now);
-            return (
-              <li key={s.id}>
-                <button
-                  type="button"
-                  onClick={() => onPick(s.id)}
-                  aria-current={s.id === current ? "true" : undefined}
-                  className={`flex w-full items-center gap-3 rounded-lg px-2.5 py-2 text-left transition-colors duration-150 outline-none focus-visible:ring-2 focus-visible:ring-accent/60 ${s.id === current ? "bg-fg/[0.06]" : "hover:bg-fg/[0.04]"}`}
-                >
-                  <StateGlyph state={s.display} word={false} />
-                  <span className="min-w-0 flex-1">
-                    <span className="block truncate text-[13px]">{s.subject.kind === "chat" ? subjectTitle(s.subject) : subjectLine(s.subject)}</span>
-                    {line && <span className="block truncate text-[11.5px] text-subtle">{line}</span>}
-                  </span>
-                  <span className="shrink-0 text-[11.5px] text-subtle tabular-nums">{ago(s.updated_at, now)}</span>
-                </button>
-              </li>
-            );
-          })}
-        </ul>
-      )}
+    <div className="fade-in flex h-8 shrink-0 items-center gap-1.5 overflow-hidden border-b border-line px-4 text-[12px] text-subtle">
+      <span className={`shrink-0 ${asks ? "text-accent" : ""}`}>{asks ? "Asks you on" : "Working on"}</span>
+      {shown.map((s, i) => (
+        <span key={s.id} className="flex min-w-0 shrink items-center gap-1.5">
+          {i > 0 && <span aria-hidden>·</span>}
+          <Link href={sessionHref(b.owner, b.handle, s.id)} title={subjectLine(s.subject)} className="truncate font-mono text-[11.5px] text-muted transition-colors hover:text-fg">
+            {shortSubject(s)}
+          </Link>
+        </span>
+      ))}
+      {open.length > shown.length && <span className="shrink-0">+{open.length - shown.length}</span>}
     </div>
   );
 }
 
-/** A session's row from the whole record the stream carries. */
-function summaryOf(s: SessionView): SessionSummary {
-  const { id, bot, handle, owner, subject, open, ended, display, waiting_for, held, halted, branch, change_id, turn_count, started_by, created_at, updated_at } = s;
-  return { id, bot, handle, owner, subject, open, ended, display, waiting_for, held, halted, branch, change_id, turn_count, started_by, created_at, updated_at };
+/** Its work on issues and pull requests, newest first: each opens its session's screen. */
+function WorkList({ bot: b }: { bot: BotRow }) {
+  const list = useLoad(() => viewerBots.botSessions(b.owner, b.handle), [b.owner, b.handle]);
+  const now = useNow(true, Math.floor(Date.now() / 1000));
+  if (list.status === "loading") return <Rows n={4} className="pt-3" />;
+  if (list.status === "error") return <Failed what="its work" error={list.error} onRetry={() => void list.reload()} />;
+  const rows = (list.status === "ready" ? (list.data ?? []) : []).filter((s) => s.subject.kind !== "chat");
+  if (!rows.length) return <p className="py-10 text-center text-[13px] text-muted">No work on issues or pull requests yet. Mention @{b.handle} on one, or hand it an issue.</p>;
+  return (
+    <ul className="space-y-px py-3">
+      {rows.map((s) => {
+        const line = sessionLine(s, now);
+        return (
+          <li key={s.id}>
+            <Link href={sessionHref(b.owner, b.handle, s.id)} className="flex items-center gap-3 rounded-lg px-2.5 py-2 transition-colors duration-150 outline-none hover:bg-fg/[0.04] focus-visible:ring-2 focus-visible:ring-accent/60">
+              <StateGlyph state={s.display} word={false} />
+              <span className="min-w-0 flex-1">
+                <span className="block truncate text-[13px]">{subjectLine(s.subject)}</span>
+                {line && <span className="block truncate text-[11.5px] text-subtle">{line}</span>}
+              </span>
+              <span className="shrink-0 font-mono text-[11px] text-subtle tabular-nums">{ago(s.updated_at, now)}</span>
+            </Link>
+          </li>
+        );
+      })}
+    </ul>
+  );
 }

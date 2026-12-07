@@ -1,4 +1,5 @@
-import { History, RotateCcw } from "lucide-react";
+import { ChevronDown, RotateCcw } from "lucide-react";
+import { Collapse } from "@/components/agents/animated-height";
 import { useEffect, useMemo, useState } from "react";
 import { ApiError } from "@/lib/code-call";
 import { diffLines, type Line } from "@/lib/diff";
@@ -8,10 +9,10 @@ import { errorText, Failed, field, ghost, Rows, SavedNote, sheet, solid, Tag, us
 import { useNow } from "./clock";
 
 /**
- * A bot's instructions (docs/code/bots.md §7.8): the text, edited in place and saved as a new
- * version (a save that raced someone else's says so and keeps both), and every version beside it.
- * Picking one shows what changed between it and the one before, line by line, and can put it back
- * in the editor to save again.
+ * A bot's instructions (docs/code/bots.md §7.8): the text, edited in place across the whole width
+ * and saved as a new version (a save that raced someone else's says so and keeps both). Its
+ * versions fold under the line that says which one this is; picking one shows what changed between
+ * it and the one before, line by line, and can put it back in the editor to save again.
  */
 export function InstructionsEditor({ owner, handle, onSaved }: { owner: string; handle: string; onSaved: (rev: number) => void }) {
   const cur = useLoad(() => viewerBots.instructions(owner, handle), [owner, handle]);
@@ -37,7 +38,8 @@ function Editor({ owner, handle, current, onSaved }: { owner: string; handle: st
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [savedAt, setSavedAt] = useState<number | null>(null);
-  const [picked, setPicked] = useState<number | null>(current.revisions.length > 1 ? current.rev : null);
+  const [picked, setPicked] = useState<number | null>(null);
+  const [versions, setVersions] = useState(false);
   const now = useNow(false, Math.floor(Date.now() / 1000));
   const dirty = text !== current.text;
   const save = async () => {
@@ -54,7 +56,7 @@ function Editor({ owner, handle, current, onSaved }: { owner: string; handle: st
     }
   };
   return (
-    <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_300px]">
+    <div className="space-y-3">
       <form
         className="min-w-0 space-y-3"
         onSubmit={(e) => {
@@ -62,12 +64,41 @@ function Editor({ owner, handle, current, onSaved }: { owner: string; handle: st
           if (dirty) void save();
         }}
       >
-        <div className="flex items-baseline justify-between gap-3">
-          <p className="text-[12.5px] text-muted">
-            Version {current.rev} · by @{current.edited_by}, {ago(current.created_at, now)}
-          </p>
+        <div className="flex items-center justify-between gap-3">
+          <button
+            type="button"
+            aria-expanded={versions}
+            onClick={() => setVersions((v) => !v)}
+            disabled={current.revisions.length < 2}
+            className="-ml-1 inline-flex min-w-0 items-center gap-1 rounded-md px-1 text-[12.5px] text-muted transition-colors duration-150 hover:text-fg disabled:hover:text-muted outline-none focus-visible:ring-2 focus-visible:ring-accent/60"
+          >
+            <span className="truncate">
+              Version {current.rev} · by @{current.edited_by} · {ago(current.created_at, now)}
+            </span>
+            {current.revisions.length > 1 && <ChevronDown aria-hidden className={`size-3.5 shrink-0 transition-transform duration-200 motion-reduce:transition-none ${versions ? "rotate-180" : ""}`} />}
+          </button>
           <SavedNote at={savedAt} />
         </div>
+        <Collapse open={versions}>
+          <ol className={`${sheet} mb-1 divide-y divide-line overflow-hidden`} aria-label="Versions">
+            {current.revisions.map((r) => (
+              <li key={r.rev}>
+                <button
+                  type="button"
+                  aria-pressed={picked === r.rev}
+                  onClick={() => setPicked(picked === r.rev ? null : r.rev)}
+                  className={`flex w-full items-center gap-2.5 px-3 py-2 text-left transition-colors duration-150 ${picked === r.rev ? "bg-fg/[0.05]" : "hover:bg-fg/[0.025]"}`}
+                >
+                  <span className="w-6 shrink-0 font-mono text-[12px] text-subtle tabular-nums">v{r.rev}</span>
+                  <span className="min-w-0 flex-1 truncate text-[12.5px]">@{r.edited_by}</span>
+                  {r.rev === current.rev && <Tag>Current</Tag>}
+                  <span className="shrink-0 text-[11.5px] text-subtle">{ago(r.created_at, now)}</span>
+                </button>
+              </li>
+            ))}
+          </ol>
+          {picked !== null && <VersionDiff key={picked} owner={owner} handle={handle} rev={picked} onRestore={(t) => setText(t)} />}
+        </Collapse>
         <textarea
           aria-label="Instructions"
           value={text}
@@ -78,8 +109,8 @@ function Editor({ owner, handle, current, onSaved }: { owner: string; handle: st
               if (dirty) void save();
             }
           }}
-          rows={22}
-          className={`${field} min-h-[420px] resize-y font-mono text-[12.5px] leading-[1.7]`}
+          rows={18}
+          className={`${field} min-h-[320px] w-full resize-y font-mono text-[12.5px] leading-[1.7]`}
         />
         <div className="flex flex-wrap items-center justify-between gap-3">
           <span className={`text-[12px] ${error ? "text-danger" : "text-subtle"}`}>{error ?? (dirty ? "Unsaved. The next turn reads the saved version." : "Every turn reads this version. ⌘S saves.")}</span>
@@ -95,30 +126,6 @@ function Editor({ owner, handle, current, onSaved }: { owner: string; handle: st
           </span>
         </div>
       </form>
-      <aside className="min-w-0 space-y-3">
-        <p className="flex items-center gap-1.5 text-[12.5px] font-medium">
-          <History className="size-3.5 text-subtle" />
-          Versions
-        </p>
-        <ol className={`${sheet} divide-y divide-line overflow-hidden`}>
-          {current.revisions.map((r) => (
-            <li key={r.rev}>
-              <button
-                type="button"
-                aria-pressed={picked === r.rev}
-                onClick={() => setPicked(picked === r.rev ? null : r.rev)}
-                className={`flex w-full items-center gap-2.5 px-3.5 py-2.5 text-left transition-colors duration-150 ${picked === r.rev ? "bg-fg/[0.05]" : "hover:bg-fg/[0.025]"}`}
-              >
-                <span className="w-6 shrink-0 font-mono text-[12px] text-subtle tabular-nums">v{r.rev}</span>
-                <span className="min-w-0 flex-1 truncate text-[12.5px]">@{r.edited_by}</span>
-                {r.rev === current.rev && <Tag>Current</Tag>}
-                <span className="shrink-0 text-[11.5px] text-subtle">{ago(r.created_at, now)}</span>
-              </button>
-            </li>
-          ))}
-        </ol>
-      </aside>
-      {picked !== null && <VersionDiff key={picked} owner={owner} handle={handle} rev={picked} onRestore={(t) => setText(t)} />}
     </div>
   );
 }
@@ -142,7 +149,7 @@ function VersionDiff({ owner, handle, rev, onRestore }: { owner: string; handle:
   const added = lines.filter((l) => l.kind === "add").length;
   const removed = lines.filter((l) => l.kind === "del").length;
   return (
-    <section className={`${sheet} bot-arrive overflow-hidden lg:col-span-2`}>
+    <section className={`${sheet} bot-arrive mb-1 overflow-hidden`}>
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line px-4 py-2.5">
         <p className="text-[13px] font-medium">
           {rev > 1 ? `What version ${rev} changed` : "Version 1"}

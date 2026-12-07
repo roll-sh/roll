@@ -7,7 +7,7 @@ import { viewerBots, type BotColor } from "@/lib/bots-api";
 import { faceSeeds, freeColor, botColor } from "@/lib/bot-color";
 import { newBotDraft, uniqueHandle } from "@/lib/bot-defaults";
 import { handleFrom, handleProblem, TEMPLATES, type BotTemplate } from "@/lib/bot-templates";
-import { openTeammate } from "@/lib/bots-panel";
+import { isExpandedPage, openTeammate, panelHref, type PanelView } from "@/lib/bots-panel";
 import { addTeamBot, useTeam } from "@/lib/bots-team";
 import { useOrgs } from "@/lib/org-scope";
 import { useViewer } from "@/lib/viewer";
@@ -18,11 +18,13 @@ import { setNewBotOpen, useNewBotOpen } from "./new-bot-open";
 import { readOwnerContext } from "./owner-context";
 
 /**
- * New bot (docs/code/bots.md §10.2): a small dialog, one decision at a time. The face, large and
+ * New bot (docs/code/bots.md §10.2): a small popup, one decision at a time. The face, large and
  * alive, changing as the person chooses; a name (the handle follows it, made unique, shown small
- * and editable on a click); a face from a row with a shuffle for more; a colour; and, if they like,
- * one line of what it should do (or a preset). Create makes it with everything else defaulted
- * (`newBotDraft`), closes into the sidebar and opens the new bot's panel, where it greets.
+ * and editable on a click); a face from a row with a shuffle for more; a colour; and its role, one
+ * row of small cards (an engineer unless they pick another; a manager leads other bots and writes
+ * no code). Create makes it with everything else defaulted (`newBotDraft`), closes into the sidebar
+ * and opens the new bot's chat, where it says hello. It's made where the viewer is: the org of the
+ * page they're on, else the sidebar's.
  */
 export function NewBotDialog() {
   const asked = useNewBotOpen();
@@ -42,7 +44,16 @@ export function NewBotDialog() {
       label="New bot"
       className="pop row-start-2 flex max-h-[calc(100dvh-1.5rem)] w-[min(440px,100%)] min-w-0 flex-col overflow-y-auto rounded-2xl text-fg"
     >
-      <Form key={key} owner={asked?.owner} onClose={close} />
+      <Form
+        key={key}
+        owner={asked?.owner}
+        onClose={close}
+        onMade={(view) => {
+          // Made from a bot's page, where the panel doesn't show: its own page instead.
+          if (isExpandedPage(pathname)) void navigate({ href: panelHref(view) });
+          else openTeammate(view);
+        }}
+      />
     </DialogSheet>
   );
 }
@@ -53,14 +64,15 @@ interface Place {
   label: string;
 }
 
-function Form({ owner: askedOwner, onClose }: { owner?: string; onClose: () => void }) {
+function Form({ owner: askedOwner, onClose, onMade }: { owner?: string; onClose: () => void; onMade: (view: PanelView) => void }) {
   const viewer = useViewer();
   const me = viewer.status === "signed_in" ? viewer.handle : null;
   const { orgs, scope } = useOrgs();
   const team = useTeam();
+  const where = useLocation({ select: (l) => l.pathname + (l.searchStr ?? "") });
   const places = useMemo<Place[]>(() => [...orgs.map((o) => ({ owner: o.name, org: true, label: o.display_name || o.name })), ...(me ? [{ owner: me, org: false, label: "you" }] : [])], [orgs, me]);
-  // Whose: the org the sidebar is on, else the person's own.
-  const start = askedOwner ?? orgs.find((o) => o.id === scope)?.name ?? me ?? places[0]?.owner ?? "";
+  // Whose: the org of the page they're on, else the org the sidebar is on, else the person's own.
+  const start = askedOwner ?? pageOwner(where, places) ?? orgs.find((o) => o.id === scope)?.name ?? me ?? places[0]?.owner ?? "";
   const [owner, setOwner] = useState(start);
   useEffect(() => {
     if (!owner && start) setOwner(start);
@@ -77,8 +89,7 @@ function Form({ owner: askedOwner, onClose }: { owner?: string; onClose: () => v
   // A colour none of the owner's bots has yet, until one is picked.
   const [picked, setPicked] = useState<BotColor | null>(null);
   const color = picked ?? freeColor(taken, seed ?? "new");
-  const [role, setRole] = useState("");
-  const [template, setTemplate] = useState<BotTemplate["id"] | null>(null);
+  const [template, setTemplate] = useState<BotTemplate["id"]>("engineer");
   const [making, setMaking] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const nameField = useRef<HTMLInputElement>(null);
@@ -93,12 +104,6 @@ function Form({ owner: askedOwner, onClose }: { owner?: string; onClose: () => v
   const problem = handle ? handleProblem(handle) : null;
   const ready = !!name.trim() && !!handle && !problem && !!place && !making;
 
-  const pickTemplate = (t: BotTemplate) => {
-    const on = template !== t.id;
-    setTemplate(on ? t.id : null);
-    setRole(on ? t.role : "");
-  };
-
   const create = async () => {
     if (!ready || !place) return;
     setMaking(true);
@@ -110,10 +115,10 @@ function Form({ owner: askedOwner, onClose }: { owner?: string; onClose: () => v
       const h = handleEdited ? handle : await uniqueHandle(handle, free);
       if (!h || (handleEdited && !(await free(h)))) throw new Error(`@${handle} is taken in ${place.owner}. Pick another handle.`);
       const personal = place.org && !ctx?.options?.manage;
-      const bot = await viewerBots.create(place.owner, newBotDraft({ name, handle: h, seed, color, role, template }, ctx?.options ?? null, personal));
+      const bot = await viewerBots.create(place.owner, newBotDraft({ name, handle: h, seed, color, role: "", template }, ctx?.options ?? null, personal));
       addTeamBot(bot);
       onClose();
-      openTeammate({ kind: "bot", owner: bot.owner, handle: bot.handle });
+      onMade({ kind: "bot", owner: bot.owner, handle: bot.handle });
     } catch (e) {
       setError(errorText(e));
       setMaking(false);
@@ -198,30 +203,24 @@ function Form({ owner: askedOwner, onClose }: { owner?: string; onClose: () => v
         <Field label="Colour">
           <ColorRow value={color} onPick={setPicked} />
         </Field>
-        <Field label="What should it do?" optional>
-          <input
-            value={role}
-            maxLength={120}
-            onChange={(e) => {
-              setRole(e.target.value);
-              if (template && e.target.value !== TEMPLATES.find((t) => t.id === template)?.role) setTemplate(null);
-            }}
-            placeholder="Reviews pull requests"
-            aria-label="What should it do?"
-            className="w-full rounded-lg border border-line bg-bg/40 px-2.5 py-1.5 text-[13px] outline-none transition-colors duration-150 placeholder:text-subtle focus:border-line-2"
-          />
-          <div className="mt-2 flex flex-wrap gap-1.5">
-            {TEMPLATES.map((t) => (
-              <button
-                key={t.id}
-                type="button"
-                aria-pressed={template === t.id}
-                onClick={() => pickTemplate(t)}
-                className={`h-7 rounded-full border px-2.5 text-[12px] transition-colors duration-150 outline-none focus-visible:ring-2 focus-visible:ring-accent/60 ${template === t.id ? "border-line-3 bg-fg/[0.07] text-fg" : "border-line text-muted hover:border-line-2 hover:text-fg"}`}
-              >
-                {t.label}
-              </button>
-            ))}
+        <Field label="Role">
+          <div role="radiogroup" aria-label="Role" className="grid grid-cols-2 gap-1.5">
+            {TEMPLATES.map((t) => {
+              const on = template === t.id;
+              return (
+                <button
+                  key={t.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={on}
+                  onClick={() => setTemplate(t.id)}
+                  className={`rounded-xl border px-3 py-2 text-left transition-colors duration-150 outline-none focus-visible:ring-2 focus-visible:ring-accent/60 ${on ? "border-line-3 bg-fg/[0.06]" : "border-line hover:border-line-2 hover:bg-fg/[0.03]"}`}
+                >
+                  <span className={`block text-[12.5px] font-medium ${on ? "text-fg" : "text-fg/85"}`}>{t.label}</span>
+                  <span className="mt-0.5 block text-[11.5px] leading-snug text-muted">{t.blurb}</span>
+                </button>
+              );
+            })}
           </div>
         </Field>
       </div>
@@ -242,16 +241,26 @@ function Form({ owner: askedOwner, onClose }: { owner?: string; onClose: () => v
   );
 }
 
-function Field({ label, optional = false, children }: { label: string; optional?: boolean; children: React.ReactNode }) {
+function Field({ label, children }: { label: string; children: React.ReactNode }) {
   return (
     <div>
-      <p className="mb-1.5 text-[11.5px] font-medium text-subtle">
-        {label}
-        {optional && <span className="font-normal"> · optional</span>}
-      </p>
+      <p className="mb-1.5 text-[11.5px] font-medium text-subtle">{label}</p>
       {children}
     </div>
   );
+}
+
+/** The owner a page is about, when the viewer can make a bot there: `/rollhq/clsx`, `/app/bots/rollhq/…`, `?owner=rollhq`. */
+export function pageOwner(href: string, places: readonly Place[]): string | null {
+  const [path, query = ""] = href.split("?");
+  const named = new URLSearchParams(query).get("owner");
+  const parts = path.split("/").filter(Boolean);
+  const candidates = [named, parts[0] === "app" ? (parts[1] === "bots" ? parts[2] : null) : parts[0]?.replace(/^@/, "")].filter((x): x is string => !!x);
+  for (const c of candidates) {
+    const p = places.find((x) => x.owner.toLowerCase() === decodeURIComponent(c).toLowerCase());
+    if (p?.org) return p.owner;
+  }
+  return null;
 }
 
 /** "in rollhq ▾": only when the person can make a bot in more than one place. */

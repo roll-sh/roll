@@ -13,14 +13,14 @@
 import { createContext, useEffect, useSyncExternalStore } from "react";
 
 /**
- * What the panel shows of a bot over its chat: nothing (the chat), its earlier chats, or its
- * settings sliding over the chat. The chat is what it's doing now, or `session` when one was picked.
+ * What slides over a bot's chat (the viewer's one conversation with it): nothing, its profile (at
+ * one of its groups), or the list of its work on issues and pull requests.
  */
-export type PanelPane = "chat" | "history" | "settings";
+export type PanelPane = "chat" | "profile" | "work";
 
 export type PanelView =
-  /** One bot: its chat (one of its sessions when picked), with history or settings over it. */
-  | { kind: "bot"; owner: string; handle: string; session?: string; pane?: PanelPane }
+  /** One bot: the viewer's chat with it, with its profile or its work over it. */
+  | { kind: "bot"; owner: string; handle: string; pane?: PanelPane; group?: string }
   /** Needs you: every request waiting on the viewer. */
   | { kind: "inbox" };
 
@@ -78,14 +78,9 @@ export function closeTeammate() {
   if (state.open) set({ open: false });
 }
 
-/** Slide history or settings over the shown bot's chat ("chat": back to it). */
-export function setPanelPane(pane: PanelPane) {
-  if (state.view?.kind === "bot") set({ view: { ...state.view, pane } });
-}
-
-/** Show one of the shown bot's sessions as its chat (`undefined`: a new chat, or what it's doing now). */
-export function setPanelSession(session: string | undefined) {
-  if (state.view?.kind === "bot") set({ view: { ...state.view, pane: "chat", session } });
+/** Slide the profile (at `group`) or the work list over the shown bot's chat ("chat": back to it). */
+export function setPanelPane(pane: PanelPane, group?: string) {
+  if (state.view?.kind === "bot") set({ view: { kind: "bot", owner: state.view.owner, handle: state.view.handle, ...(pane === "chat" ? {} : { pane }), ...(group ? { group } : {}) } });
 }
 
 const e = encodeURIComponent;
@@ -93,30 +88,30 @@ export const botAppHref = (owner: string, handle: string) => `/app/bots/${e(owne
 export const sessionHref = (owner: string, handle: string, id: string) => `${botAppHref(owner, handle)}/sessions/${e(id)}`;
 export const INBOX_HREF = "/app/bots/inbox";
 
-/** The panel's view as a page: its expanded address. */
+/** The panel's view as a page: its expanded address (its profile at `?settings=`). */
 export function panelHref(view: PanelView): string {
   if (view.kind === "inbox") return INBOX_HREF;
-  return view.session ? sessionHref(view.owner, view.handle, view.session) : botAppHref(view.owner, view.handle);
+  const at = view.pane === "profile" ? `?settings=${e(view.group ?? "look")}` : "";
+  return botAppHref(view.owner, view.handle) + at;
 }
 
-const PAGE = /^\/app\/bots\/([^/?#]+)\/([^/?#]+)\/?(?:sessions\/([^/?#]+))?\/?$/;
+const PAGE = /^\/app\/bots\/([^/?#]+)\/([^/?#]+)\/?$/;
 const PROFILE = /^\/([^/?#@]+)\/@([^/?#]+)\/?$/;
 
 /**
  * The view a dashboard address opens in the panel, or null for anything the panel doesn't show
- * (a goal, new bot, settings: those need the window). A bot's profile (`/{owner}/@{handle}`)
- * opens the panel only on a bot the viewer works with (`knows`); anyone else's stays a page.
+ * (a session's work, a goal, new bot, settings: those need the window). A bot's profile
+ * (`/{owner}/@{handle}`) opens the panel only on a bot the viewer works with (`knows`); anyone
+ * else's stays a page.
  */
 export function panelViewOf(href: string, knows: (owner: string, handle: string) => boolean = knownBot): PanelView | null {
   const [path] = href.split("#")[0].split("?");
   if (path === INBOX_HREF || path === `${INBOX_HREF}/`) return { kind: "inbox" };
   const m = PAGE.exec(path);
   if (m) {
-    const [, o, h, session] = m;
+    const [, o, h] = m;
     if (["inbox", "new", "settings"].includes(o)) return null;
-    const owner = decodeURIComponent(o);
-    const handle = decodeURIComponent(h);
-    return session ? { kind: "bot", owner, handle, session: decodeURIComponent(session) } : { kind: "bot", owner, handle };
+    return { kind: "bot", owner: decodeURIComponent(o), handle: decodeURIComponent(h) };
   }
   const p = PROFILE.exec(path);
   if (p) {
@@ -128,8 +123,8 @@ export function panelViewOf(href: string, knows: (owner: string, handle: string)
 }
 
 /**
- * Whether `pathname` is the panel expanded: a bot's page, one of its sessions, Needs you. The panel
- * is the page there, so it isn't docked too, and links on it go where they say. A lead's goal, new
+ * Whether `pathname` is the panel expanded: a bot's chat, Needs you. The panel is the page there,
+ * so it isn't docked too, and links on it go where they say. A session's work, a lead's goal, new
  * bot and the owner's settings are pages of their own, with the panel beside them.
  */
 export const isExpandedPage = (pathname: string) => panelViewOf(pathname, () => false) !== null;
@@ -219,5 +214,5 @@ export function sameView(a: PanelView | null, b: PanelView | null): boolean {
   if (a.kind !== b.kind) return false;
   if (a.kind === "inbox") return true;
   const c = b as typeof a;
-  return a.owner.toLowerCase() === c.owner.toLowerCase() && a.handle.toLowerCase() === c.handle.toLowerCase() && (a.pane ?? "chat") === (c.pane ?? "chat") && a.session === c.session;
+  return a.owner.toLowerCase() === c.owner.toLowerCase() && a.handle.toLowerCase() === c.handle.toLowerCase() && (a.pane ?? "chat") === (c.pane ?? "chat");
 }

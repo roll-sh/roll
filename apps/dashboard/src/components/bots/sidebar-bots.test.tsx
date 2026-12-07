@@ -10,11 +10,11 @@ vi.mock("@/lib/viewer", async (orig) => ({ ...(await orig()), useViewer: () => (
 
 const { SidebarBots } = await import("./sidebar-bots");
 const { RequestChoices, useAnswer } = await import("./request-answer");
-const { applyTeamEvent, resetTeam } = await import("@/lib/bots-team");
+const { applyTeamEvent, markChatRead, resetTeam } = await import("@/lib/bots-team");
 const { resetInbox } = await import("@/lib/bots-inbox");
 
 const bot = (handle: string, over: Partial<BotRow> = {}) =>
-  ({ id: `bot_${handle}`, owner: "acme", handle, display_name: handle[0].toUpperCase() + handle.slice(1), avatar: { kind: "generated" }, state: "active", estop: false, busy: 0, display: "done", waiting: null, updated_at: T0, personal: false, ...over }) as unknown as BotRow;
+  ({ id: `bot_${handle}`, owner: "acme", handle, display_name: handle[0].toUpperCase() + handle.slice(1), avatar: { kind: "generated" }, state: "active", estop: false, busy: 0, display: "done", waiting: null, updated_at: T0, personal: false, home: { kind: "sandbox", size: "small" }, chat: null, ...over }) as unknown as BotRow;
 const ask: BotRequest = request({ title: "@rev needs your answer", body: "Keep going with the rest?", options: [{ id: "next", label: "Keep going", primary: true }] });
 const item: InboxItem = { owner: "acme", bot: publicBot(), request: ask, subject: session().subject };
 const rowOf = (name: string) => within(screen.getByRole("region", { name: "Bots" })).getAllByRole("listitem").find((l) => l.textContent?.startsWith(name))!;
@@ -54,6 +54,31 @@ describe("the sidebar's bots", () => {
     act(() => applyTeamEvent({ type: "bot_session", session: session({ open: false, display: "done", updated_at: T0 + 9, turns: [turn({ state: "done" })] }) }));
     expect(rowOf("Rev")).not.toHaveTextContent(/Reading|Asks/);
     expect(order()).toEqual(["Fixer", "Rev", "Scribe"]);
+  });
+
+  it("reads like a messenger: each chat's last line, newest first, its unread count until it's read, what it's doing while it works", async () => {
+    const chat = (text: string, from: "bot" | "me", at: number, unread: number) => ({ id: "bss_c", display: "done" as const, updated_at: at, last: { text, at, from }, unread });
+    resetTeam({
+      status: "ready",
+      owners: ["acme"],
+      bots: [bot("rev", { chat: chat("why does clsx(0) drop the zero?", "me", T0 + 1, 0) }), bot("fixer", { chat: chat("Fixed the retry and opened PR #40.", "bot", T0 + 3, 2) }), bot("scribe", { role: "Writes the docs." } as Partial<BotRow>)],
+      sessions: {},
+    });
+    render(<SidebarBots />);
+    const link = (name: string) => within(rowOf(name)).getAllByRole("link")[0];
+    await waitFor(() => expect(order()).toEqual(["Fixer", "Rev", "Scribe"]));
+    expect(link("Fixer")).toHaveAccessibleName("Fixer, 2 unread: Fixed the retry and opened PR #40.");
+    expect(link("Rev")).toHaveAccessibleName("Rev: You: why does clsx(0) drop the zero?");
+    // Never written to: what it's for.
+    expect(link("Scribe")).toHaveAccessibleName("Scribe: Writes the docs.");
+
+    // Read in the panel: the count goes, the line stays.
+    act(() => markChatRead("bot_fixer"));
+    expect(link("Fixer")).toHaveAccessibleName("Fixer: Fixed the retry and opened PR #40.");
+
+    // While it works, the line is what it's doing.
+    act(() => applyTeamEvent({ type: "bot_session", session: session({ display: "working", updated_at: T0 + 5, live: liveOf(step({ status: "running", arg: "src/retry.ts" })) }) }));
+    expect(link("Rev")).toHaveAccessibleName(/^Rev: Reading.*src\/retry\.ts/);
   });
 
   it("drops a request answered in the panel's chat from Needs you at once", async () => {

@@ -7,7 +7,7 @@ import { Switch } from "@/components/ui";
 import { cronText } from "@/lib/automations-ui";
 import { viewerBots, type BotRow, type ScheduledAsk, type ScheduledAskInput } from "@/lib/bots-api";
 import { ApiError } from "@/lib/code-call";
-import { sessionHref } from "@/lib/bots-panel";
+import { botAppHref } from "@/lib/bots-panel";
 import { ago, formatDateTime } from "@/lib/time";
 import { DotLine, errorText, Failed, ghost, Rows, Section, solid, useLoad } from "./app-ui";
 import { useNow } from "./clock";
@@ -31,9 +31,9 @@ function nextText(at: number, now: number): string {
 }
 
 /**
- * A bot's scheduled asks (docs/code/bots.md §5.1): what it's asked and when, in words, when it runs
- * next, on or off, who set it up; each edited in place, with Run now. Each run is a chat session of
- * its own, unattended, acting within the rights its maker has now: when they can no longer manage
+ * A bot's routines, its scheduled asks (docs/code/bots.md §5.1): what it's asked and when, in words,
+ * when it runs next, on or off, who set it up; each edited in place, with Run now. Each run is an
+ * unattended turn in its maker's chat with the bot, acting within the rights its maker has now: when they can no longer manage
  * the bot it turns itself off, and its note says why. Members read them; admins (as people) make
  * and change them. The when is the automations' schedule field (`ScheduleField`), so a bot's
  * schedule and an automation's read and parse the same. A roll without bots has no section.
@@ -43,7 +43,7 @@ export function Schedules({ bot: b, manage, bare = false }: { bot: BotRow; manag
   if (list.status === "absent") return bare ? <p className="text-[13px] text-muted">Schedules aren&apos;t on this roll yet.</p> : null;
   if (bare) return <ScheduleList bot={b} list={list} manage={manage} />;
   return (
-    <Section id="schedules" title="Schedules" lead={`Things @${b.handle} is asked on a schedule. Each run is a chat of its own that no one waits on: it runs on the owner's setting for unattended work, within the rights of whoever set it up.`}>
+    <Section id="schedules" title="Routines" lead={`Things @${b.handle} is asked on a schedule. Each run is a turn in the chat of whoever set it up, that no one waits on: it runs on the owner's setting for unattended work, within their rights.`}>
       <ScheduleList bot={b} list={list} manage={manage} />
     </Section>
   );
@@ -69,7 +69,7 @@ function ScheduleList({ bot: b, list, manage }: { bot: BotRow; list: ReturnType<
       ) : (
         !adding && (
           <p className="rounded-xl border border-dashed border-line px-4 py-4 text-[13px] leading-relaxed text-muted">
-            {manage ? "Nothing yet. Ask it something every morning or every Monday; each run is a chat you can open." : "Nothing yet. An admin can set one up."}
+            {manage ? "Nothing yet. Ask it something every morning or every Monday; each run shows in your chat with it." : "Nothing yet. An admin can set one up."}
           </p>
         )
       )}
@@ -126,9 +126,9 @@ function ScheduleRow({ bot: b, item: x, now, manage, onSaved, onRemoved }: { bot
     setBusy("run");
     setError(null);
     try {
-      const s = await viewerBots.runSchedule(b.owner, b.handle, x.id);
-      setStarted(sessionHref(b.owner, b.handle, s.id));
-      onSaved({ ...x, last: { at: Math.floor(Date.now() / 1000), session: s.id, display: s.display } });
+      const t = await viewerBots.runSchedule(b.owner, b.handle, x.id);
+      setStarted(botAppHref(b.owner, b.handle));
+      onSaved({ ...x, last: { at: Math.floor(Date.now() / 1000), session: t.session, display: t.state === "failed" || t.state === "refused" ? "failed" : t.state === "done" ? "done" : t.state === "stopped" ? "stopped" : "working" } });
     } catch (e) {
       // Its maker can't manage the bot any more: the server turned it off and says why.
       if (e instanceof ApiError && e.status === 409) {
@@ -154,7 +154,7 @@ function ScheduleRow({ bot: b, item: x, now, manage, onSaved, onRemoved }: { bot
             <span>set up by @{x.created_by}</span>
             {x.enabled && x.next_run_at ? <span title={formatDateTime(x.next_run_at)}>next {nextText(x.next_run_at, now)}</span> : <span>Off</span>}
             {x.last && (
-              <Link href={sessionHref(b.owner, b.handle, x.last.session)} className="inline-flex items-center gap-1.5 rounded outline-none hover:text-fg focus-visible:ring-2 focus-visible:ring-accent/70">
+              <Link href={botAppHref(b.owner, b.handle)} className="inline-flex items-center gap-1.5 rounded outline-none hover:text-fg focus-visible:ring-2 focus-visible:ring-accent/70">
                 <StateGlyph state={x.last.display} word={false} />
                 ran {ago(x.last.at, now)}
               </Link>

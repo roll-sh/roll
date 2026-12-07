@@ -39,7 +39,7 @@ export function FaceRow({ owner, handle = "new-bot", seeds, value, color, onPick
   );
 }
 
-export function ColorRow({ value, onPick }: { value: BotColor; onPick: (c: BotColor) => void }) {
+export function ColorRow({ value, onPick, size = 24 }: { value: BotColor; onPick: (c: BotColor) => void; size?: number }) {
   return (
     <div role="radiogroup" aria-label="Colour" className="flex flex-wrap items-center gap-2">
       {BOT_COLORS.map((c) => {
@@ -53,8 +53,8 @@ export function ColorRow({ value, onPick }: { value: BotColor; onPick: (c: BotCo
             aria-label={NAME[c]}
             title={NAME[c]}
             onClick={() => onPick(c)}
-            className={`relative size-6 rounded-full outline-none transition-transform duration-150 focus-visible:ring-2 focus-visible:ring-accent/60 focus-visible:ring-offset-2 focus-visible:ring-offset-(--bg) ${on ? "" : "hover:scale-110 motion-reduce:hover:scale-100"}`}
-            style={{ background: colorVars(c).fill }}
+            className={`relative rounded-full outline-none transition-transform duration-150 focus-visible:ring-2 focus-visible:ring-accent/60 focus-visible:ring-offset-2 focus-visible:ring-offset-(--bg) ${on ? "" : "hover:scale-110 motion-reduce:hover:scale-100"}`}
+            style={{ background: colorVars(c).fill, width: size, height: size }}
           >
             <span aria-hidden className={`absolute -inset-[3px] rounded-full border-[1.5px] border-fg/80 transition-opacity duration-150 ${on ? "opacity-100" : "opacity-0"}`} />
           </button>

@@ -11,7 +11,7 @@
  */
 
 import { useEffect, useSyncExternalStore } from "react";
-import type { BotRow, DisplayState, InboxItem, SessionView, Turn } from "./bots-api";
+import type { BotRow, Chat, ChatSummary, DisplayState, InboxItem, SessionView, Turn } from "./bots-api";
 import type { BotLiveEvent } from "./bots-events";
 import { activeTurn, live, planOf, stepLine } from "./bot-state";
 import { activityOf, type Activity } from "./bot-activity";
@@ -19,6 +19,7 @@ import { newer, useBotStream, usePollWhenDown } from "./bots-live";
 import { useInbox } from "./bots-inbox";
 import { setKnownBots } from "./bots-panel";
 import { assignColors } from "./bot-color";
+import { blockerOf } from "./bot-blocker";
 
 export interface TeamState {
   status: "idle" | "loading" | "ready" | "absent" | "error";
@@ -70,7 +71,7 @@ export async function loadTeam(owners: string[]): Promise<void> {
     if (mine !== reading) return;
     if (lists.every((l) => l === null)) return set({ status: "absent", bots: [], sessions: {}, owners });
     const bots = lists.flatMap((l) => l ?? []);
-    const busy = bots.filter((b) => b.state === "active" && !b.estop && (b.busy > 0 || live(b.display)));
+    const busy = bots.filter((b) => b.state === "active" && !b.estop && (b.busy > 0 || live(b.display) || (!!b.chat && live(b.chat.display))));
     const found = await Promise.all(busy.map((b) => sessionsOf(b).catch(() => [] as SessionView[])));
     if (mine !== reading) return;
     const sessions: Record<string, SessionView[]> = {};
@@ -96,13 +97,27 @@ const keepNewer = (b: BotRow) => {
   return shown && newer(b, shown) ? shown : b;
 };
 
-/** A busy bot's open sessions that are going, read whole (their live step and plan). */
+/**
+ * A busy bot's sessions that are going, read whole (their live step and plan): its work, and the
+ * viewer's own chat with it when that's what's going (a chat is never in its work list).
+ */
 async function sessionsOf(b: BotRow): Promise<SessionView[]> {
   const { viewerBots } = await import("./bots-api");
-  const open = (await viewerBots.botSessions(b.owner, b.handle, true)) ?? [];
+  const open = b.busy > 0 || live(b.display) ? ((await viewerBots.botSessions(b.owner, b.handle, true)) ?? []) : [];
   const live3 = open.filter((s) => s.open && live(s.display)).sort((x, y) => y.updated_at - x.updated_at).slice(0, 3);
-  const whole = await Promise.all(live3.map((s) => viewerBots.session(b.owner, b.handle, s.id).catch(() => null)));
+  const whole = await Promise.all([
+    ...live3.map((s) => viewerBots.session(b.owner, b.handle, s.id).catch(() => null)),
+    b.chat && live(b.chat.display) ? viewerBots.chat(b.owner, b.handle, null, 5).then(chatSession, () => null) : Promise.resolve(null),
+  ]);
   return whole.filter((s): s is SessionView => !!s && going(s));
+}
+
+/** A chat as the team keeps it: a session like the others (it has an id once anyone wrote to it). */
+export const chatSession = (c: Chat): SessionView | null => (c.id ? ({ ...c, id: c.id } as SessionView) : null);
+
+/** The bot as an event says it, keeping the viewer's chat when the event doesn't carry it (the owner's stream). */
+export function withChat(next: BotRow, shown: BotRow | null | undefined): BotRow {
+  return "chat" in next || !shown || shown.chat === undefined ? next : { ...next, chat: shown.chat };
 }
 
 /**
@@ -113,9 +128,9 @@ async function sessionsOf(b: BotRow): Promise<SessionView[]> {
 export function applyTeamEvent(ev: BotLiveEvent) {
   if (state.status !== "ready") return;
   if (ev.type === "bot") {
-    const nb = ev.bot;
-    if (!state.owners.some((o) => same(o, nb.owner))) return;
-    const shown = state.bots.find((b) => b.id === nb.id);
+    if (!state.owners.some((o) => same(o, ev.bot.owner))) return;
+    const shown = state.bots.find((b) => b.id === ev.bot.id);
+    const nb = withChat(ev.bot, shown);
     if (shown && !newer(shown, nb)) return;
     set({ bots: shown ? state.bots.map((b) => (b.id === nb.id ? nb : b)) : [...state.bots, nb] });
     return;
@@ -123,6 +138,9 @@ export function applyTeamEvent(ev: BotLiveEvent) {
   if (ev.type !== "bot_session") return;
   const s = ev.session;
   if (!state.bots.some((b) => b.id === s.bot)) return;
+  // The viewer's own chat (only their stream has it): its summary is the bot's row's last line.
+  const summary = (s as SessionView & { summary?: ChatSummary | null }).summary;
+  if (s.subject.kind === "chat" && summary) setChat(s.bot, summary);
   const list = state.sessions[s.bot] ?? [];
   const shown = list.find((x) => x.id === s.id);
   if (shown && !newer(shown, s)) return;
@@ -135,7 +153,40 @@ export function applyTeamEvent(ev: BotLiveEvent) {
 /** Put a bot's record in at once (an answer to pause, resume or stop), before its event says so. */
 export function putTeamBot(b: BotRow) {
   if (!state.bots.some((x) => x.id === b.id)) return;
-  set({ bots: state.bots.map((x) => (x.id === b.id ? { ...x, ...b } : x)) });
+  set({ bots: state.bots.map((x) => (x.id === b.id ? withChat({ ...x, ...b }, x) : x)) });
+}
+
+/** The viewer's chat with a bot as it is now (an event's summary, or read just now). */
+function setChat(bot: string, chat: ChatSummary) {
+  const b = state.bots.find((x) => x.id === bot);
+  if (!b || (b.chat && b.chat.updated_at > chat.updated_at)) return;
+  if (b.chat && JSON.stringify(b.chat) === JSON.stringify(chat)) return;
+  set({ bots: state.bots.map((x) => (x.id === bot ? { ...x, chat } : x)) });
+}
+
+/** Something changed the viewer's chat with a bot elsewhere (Start fresh from the sidebar): whoever shows it reads it again. */
+const chatReaders = new Map<string, Set<() => void>>();
+export function onChatChanged(bot: string, read: () => void): () => void {
+  const set_ = chatReaders.get(bot) ?? new Set();
+  set_.add(read);
+  chatReaders.set(bot, set_);
+  return () => void set_.delete(read);
+}
+export function chatChanged(bot: string) {
+  chatReaders.get(bot)?.forEach((f) => f());
+}
+
+/** The viewer read their chat with a bot: its unread mark goes at once (the server's read says so too). */
+export function markChatRead(bot: string) {
+  const b = state.bots.find((x) => x.id === bot);
+  if (b?.chat?.unread) set({ bots: state.bots.map((x) => (x.id === bot && x.chat ? { ...x, chat: { ...x.chat, unread: 0 } } : x)) });
+}
+
+/** The viewer's chat with a bot, read or answered just now. */
+export function putTeamChat(bot: string, c: Chat) {
+  if (c.summary) setChat(bot, c.summary);
+  const s = chatSession(c);
+  if (s) applyTeamEvent({ type: "bot_session", session: s });
 }
 
 /** A bot just made here: in the team at once (its owner's stream says so a moment later). */
@@ -201,6 +252,8 @@ export interface TeamRow {
   session: SessionView | null;
   /** The viewer's request it opens on, when it asks them. */
   ask: InboxItem | null;
+  /** The viewer's chat with it: its last line and how many of its replies they haven't read. */
+  chat: ChatSummary | null;
 }
 
 const RUNNING: ReadonlySet<Turn["state"]> = new Set(["queued", "dispatching", "running", "stopping"]);
@@ -216,7 +269,7 @@ export function askLine(r: InboxItem["request"]): string {
 }
 
 export function teamRow(bot: BotRow, sessions: readonly SessionView[], asks: readonly InboxItem[], now: number, ownerStopped = false, me: string | null = null): TeamRow {
-  const base = { bot, activity: null, asleep: false, arg: null, code: false, since: null, until: null, session: null, ask: null } as const;
+  const base = { bot, activity: null, asleep: false, arg: null, code: false, since: null, until: null, session: null, ask: null, chat: bot.chat ?? null } as const;
   if (bot.estop || ownerStopped || bot.state === "stopped") return { ...base, kind: "off", state: undefined, asleep: true, line: "Stopped", tone: "muted" };
   if (bot.state !== "active") return { ...base, kind: "off", state: undefined, asleep: true, line: "Paused", tone: "muted" };
   const ask = asks.find((i) => i.bot.id === bot.id && i.request.state === "open") ?? null;
@@ -266,11 +319,38 @@ export function teamRow(bot: BotRow, sessions: readonly SessionView[], asks: rea
 /** Which of a bot's sessions its row is about: one waiting on someone, then one working, then the rest. */
 const weight = (s: SessionView) => (s.display === "needs_you" ? 0 : s.display === "working" || s.display === "thinking" ? 1 : 2);
 
-/** The rows in the section's order: asking you, working, on hold, idle, off; by name within each. */
+/**
+ * The rows in the section's order: asking you, working, on hold, idle, off; within each, the one
+ * the viewer talked with last first (a messenger's roster), then by name.
+ */
 export function teamRows(s: Pick<TeamState, "bots" | "sessions">, asks: readonly InboxItem[], now: number, stopped: (owner: string) => boolean = () => false, me: string | null = null): TeamRow[] {
+  const talked = (r: TeamRow) => r.chat?.last?.at ?? 0;
   return s.bots
     .map((b) => teamRow(b, s.sessions[b.id] ?? [], asks, now, stopped(b.owner), me))
-    .sort((a, b) => RANK[a.kind] - RANK[b.kind] || a.bot.display_name.localeCompare(b.bot.display_name) || a.bot.handle.localeCompare(b.bot.handle));
+    .sort((a, b) => RANK[a.kind] - RANK[b.kind] || talked(b) - talked(a) || a.bot.display_name.localeCompare(b.bot.display_name) || a.bot.handle.localeCompare(b.bot.handle));
+}
+
+/** What a roster row's second line says, and how. */
+export interface RosterLine {
+  /** `doing`: what it's doing now (the row's own line); `why`: why it can't run; `last`: the chat's last line; `about`: what it does. */
+  kind: "doing" | "why" | "last" | "about";
+  text: string;
+  /** Who said the last line: "You: …" for the viewer's own words. */
+  from?: "bot" | "me" | "roll";
+}
+
+/**
+ * A roster row's second line (docs/code/bots.md §10.2): while it works, asks or waits, what it's
+ * doing now; one that can't run, why; else the last line of the viewer's chat with it ("You: …" for
+ * their own words), or, never written to, what it does.
+ */
+export function rosterLine(r: TeamRow): RosterLine | null {
+  if (r.kind !== "idle" && r.kind !== "off" && r.line) return { kind: "doing", text: r.arg ? `${r.line} ${r.arg}` : r.line };
+  const why = blockerOf(r.bot, { ownerStopped: r.kind === "off" && !r.bot.estop && r.bot.state === "active", homes: null, decision: null, pauses: false, admin: false });
+  if (why) return { kind: "why", text: why.text.replace(/\. It takes no work.*$/, ".") };
+  const last = r.chat?.last;
+  if (last) return { kind: "last", text: last.from === "me" ? `You: ${last.text}` : last.text, from: last.from };
+  return r.bot.role ? { kind: "about", text: r.bot.role } : null;
 }
 
 /**

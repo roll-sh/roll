@@ -56,7 +56,9 @@ export function RepoCrumb({ repo }: { repo: Pick<Repo, "owner" | "owner_kind" | 
 /**
  * The header's second row on a repo's pages: the section tabs, then the live numbers and what the
  * viewer can do with the repo (Connect an agent, New change, Clone). Writers' actions show once
- * the browser knows who's looking; the row keeps its height either way.
+ * the browser knows who's looking; the row keeps its height either way. What gives way as it
+ * narrows goes by the row's own width, not the window's: a teammate panel beside the page
+ * narrows it too.
  */
 export function RepoBar({ repo }: { repo: Repo }) {
   const viewer = useViewer();
@@ -66,13 +68,13 @@ export function RepoBar({ repo }: { repo: Repo }) {
     <>
       <RepoTabs repo={repo} writer={writer} />
       <div className="flex shrink-0 items-center gap-2 self-center">
-        <span className="mr-2 max-xl:hidden">
+        <span className="mr-2 @max-[68rem]/bar:hidden">
           <LiveStrip />
         </span>
         {writer && (
           <>
             <button type="button" onClick={() => setAgent(true)} className={raised} aria-label="Connect an agent">
-              <Bot className="size-3.5" /> <span className="max-lg:hidden">Connect an agent</span>
+              <Bot className="size-3.5" /> <span className="@max-[60rem]/bar:hidden">Connect an agent</span>
             </button>
             <NewChange repo={repo} />
           </>
@@ -140,8 +142,8 @@ function NewChange({ repo }: { repo: Repo }) {
       className={raised}
       label={
         <>
-          <GitPullRequestCreate className="size-3.5" /> <span className="max-lg:hidden">New pull request</span>
-          <span className="sr-only lg:hidden">New pull request</span>
+          <GitPullRequestCreate className="size-3.5" /> <span className="@max-[60rem]/bar:hidden">New pull request</span>
+          <span className="sr-only @min-[60rem]/bar:hidden">New pull request</span>
         </>
       }
     >

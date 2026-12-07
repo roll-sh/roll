@@ -121,10 +121,10 @@ describe("a bot's schedules", () => {
 
   it("runs one now and links its chat", async () => {
     bots.schedules.mockResolvedValue([made()]);
-    bots.runSchedule.mockResolvedValue({ id: "bss_9", display: "working" });
+    bots.runSchedule.mockResolvedValue({ id: "btn_9", session: "bss_9", state: "queued" });
     render(<Schedules bot={rev} manage />);
     await userEvent.click(await screen.findByRole("button", { name: "Run now: List the flaky tests" }));
     expect(bots.runSchedule).toHaveBeenCalledWith("acme", "rev", "bsc_1");
-    expect(await screen.findByRole("link", { name: "Open the chat" })).toHaveAttribute("href", expect.stringContaining("bss_9"));
+    expect(await screen.findByRole("link", { name: "Open the chat" })).toHaveAttribute("href", "/app/bots/acme/rev");
   });
 });

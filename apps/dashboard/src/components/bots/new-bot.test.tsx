@@ -73,13 +73,13 @@ describe("making a bot", () => {
     expect(screen.getByTestId("team")).toHaveTextContent("rev-2");
   });
 
-  it("saves the face, colour and preset chosen", async () => {
+  it("saves the face, colour and role chosen", async () => {
     render(<NewBotDialog />);
     await userEvent.type(await screen.findByRole("textbox", { name: "Name" }), "Ivy");
     const faces = within(screen.getByRole("radiogroup", { name: "Face" })).getAllByRole("radio");
     await userEvent.click(faces[3]);
     await userEvent.click(within(screen.getByRole("radiogroup", { name: "Colour" })).getByRole("radio", { name: "Violet" }));
-    await userEvent.click(screen.getByRole("button", { name: "Reviewer" }));
+    await userEvent.click(within(screen.getByRole("radiogroup", { name: "Role" })).getByRole("radio", { name: /^Reviewer/ }));
     await userEvent.click(screen.getByRole("button", { name: "Create" }));
 
     await vi.waitFor(() => expect(bots.create).toHaveBeenCalled());
@@ -88,5 +88,18 @@ describe("making a bot", () => {
     expect(faces[3].getAttribute("value")).toBeTruthy();
     expect(sent.role).toMatch(/review/i);
     expect(sent.access).toEqual([{ repo: "ada/web", level: "read" }]);
+    expect(sent.can_lead).toBe(false);
+  });
+
+  it("makes a manager: it can lead, and its instructions keep it from writing code", async () => {
+    render(<NewBotDialog />);
+    await userEvent.type(await screen.findByRole("textbox", { name: "Name" }), "Lead");
+    await userEvent.click(within(screen.getByRole("radiogroup", { name: "Role" })).getByRole("radio", { name: /^Manager/ }));
+    await userEvent.click(screen.getByRole("button", { name: "Create" }));
+
+    await vi.waitFor(() => expect(bots.create).toHaveBeenCalled());
+    const sent = bots.create.mock.calls[0][1] as BotCreate;
+    expect(sent.can_lead).toBe(true);
+    expect(sent.role).toMatch(/hands the pieces to other bots/i);
   });
 });

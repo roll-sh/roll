@@ -32,7 +32,13 @@ describe("the bots client", () => {
     await api.options("acme");
     await api.create("acme", { handle: "rev", display_name: "Rev", avatar: { kind: "generated", seed: "x" } } as Parameters<typeof api.create>[1]);
     await api.patch("acme", "rev", { budget: { monthly_usd: null, session_usd: null, turn_minutes: 60 } });
-    await api.startSession("acme", "rev", { subject: { kind: "test" }, message: "hi", key: "k1" });
+    await api.startSession("acme", "rev", { subject: { kind: "work", id: "wi_1" }, message: "hi", key: "k1" });
+    await api.chat("acme", "rev");
+    await api.chat("acme", "rev", 43);
+    await api.say("acme", "rev", { message: "why does clsx(0) drop the zero?", key: "k3" });
+    await api.stopChat("acme", "rev");
+    await api.freshChat("acme", "rev");
+    await api.readChat("acme", "rev");
     await api.message("acme", "rev", "bss_1", { message: "also the docs", key: "k2" });
     await api.stop("acme", "rev", "bss_1");
     await api.pause("acme", "rev");
@@ -79,8 +85,15 @@ describe("the bots client", () => {
       "GET /v1/code/agents/acme/bots/options",
       'POST /v1/code/agents/acme/bots {"handle":"rev","display_name":"Rev","avatar":{"kind":"generated","seed":"x"}}',
       'PATCH /v1/code/agents/acme/bots/rev {"budget":{"monthly_usd":null,"session_usd":null,"turn_minutes":60}}',
-      // New bot's test chat is a session on the made bot.
-      'POST /v1/code/agents/acme/bots/rev/sessions {"subject":{"kind":"test"},"message":"hi","key":"k1"}',
+      // A session is work on a change or an issue; the person's one chat is `…/chat`.
+      'POST /v1/code/agents/acme/bots/rev/sessions {"subject":{"kind":"work","id":"wi_1"},"message":"hi","key":"k1"}',
+      "GET /v1/code/agents/acme/bots/rev/chat",
+      // Older turns: the page before the turn `before`.
+      "GET /v1/code/agents/acme/bots/rev/chat?before=43",
+      'POST /v1/code/agents/acme/bots/rev/chat {"message":"why does clsx(0) drop the zero?","key":"k3"}',
+      "POST /v1/code/agents/acme/bots/rev/chat/stop {}",
+      "POST /v1/code/agents/acme/bots/rev/chat/fresh {}",
+      "POST /v1/code/agents/acme/bots/rev/chat/read {}",
       'POST /v1/code/agents/acme/bots/rev/sessions/bss_1/messages {"message":"also the docs","key":"k2"}',
       "POST /v1/code/agents/acme/bots/rev/sessions/bss_1/stop {}",
       "POST /v1/code/agents/acme/bots/rev/pause {}",
