@@ -60,7 +60,7 @@ CREATE TABLE IF NOT EXISTS ci_runner_jobs (
     attempt INTEGER NOT NULL DEFAULT 0,
     runner_id TEXT,
     lease_until INTEGER,
-    -- waiting | claimed | running | ended | lost | cancelled
+    -- waiting | claimed | running | stopping (a person stopped it) | ended | lost | cancelled
     state TEXT NOT NULL,
     -- sha256 of the live attempt's grant (rlg_…): it opens that attempt's tree, nothing else.
     grant_hash TEXT,
@@ -214,7 +214,7 @@ pub(crate) fn forget_repo(c: &Conn<'_>, repo_id: &str) -> code_sql::Result<()> {
     for t in ["ci_runner_repos", "ci_runner_fallback", "ci_runner_results", "ci_runner_main"] {
         c.execute(&format!("DELETE FROM {t} WHERE repo_id = ?"), [repo_id])?;
     }
-    c.execute("UPDATE ci_runner_jobs SET state = 'lost', grant_hash = NULL WHERE repo_id = ? AND state IN ('waiting', 'claimed', 'running')", [repo_id])?;
+    c.execute("UPDATE ci_runner_jobs SET state = 'lost', grant_hash = NULL WHERE repo_id = ? AND state IN ('waiting', 'claimed', 'running', 'stopping')", [repo_id])?;
     Ok(())
 }
 
@@ -224,7 +224,7 @@ pub(crate) fn forget_owner(c: &Conn<'_>, owner_id: &str) -> code_sql::Result<()>
     for id in ids {
         void_passes(c, &id, None)?;
         c.execute("DELETE FROM ci_runner_repos WHERE runner_id = ?", [&id])?;
-        c.execute("UPDATE ci_runner_jobs SET state = 'lost', grant_hash = NULL WHERE runner_id = ? AND state IN ('claimed', 'running')", [&id])?;
+        c.execute("UPDATE ci_runner_jobs SET state = 'lost', grant_hash = NULL WHERE runner_id = ? AND state IN ('claimed', 'running', 'stopping')", [&id])?;
     }
     c.execute("UPDATE ci_runners SET revoked_at = ?, token_hash = 'revoked:' || id, seen_until = 0 WHERE owner_id = ? AND revoked_at IS NULL", params![code_sql::now_ms(), owner_id])?;
     Ok(())
@@ -244,7 +244,7 @@ pub fn revoke_runner(db: &code_sql::Db, owner_id: &str, id: &str) -> code_sql::R
         c.execute("DELETE FROM ci_runner_repos WHERE runner_id = ?", [id])?;
         // The token's hash is replaced: nothing can look the runner up by it any more.
         c.execute("UPDATE ci_runners SET revoked_at = ?, token_hash = 'revoked:' || id, seen_until = 0 WHERE id = ?", params![now, id])?;
-        c.execute("UPDATE ci_runner_jobs SET state = 'lost', grant_hash = NULL WHERE runner_id = ? AND state IN ('claimed', 'running')", [id])?;
+        c.execute("UPDATE ci_runner_jobs SET state = 'lost', grant_hash = NULL WHERE runner_id = ? AND state IN ('claimed', 'running', 'stopping')", [id])?;
         Ok(Some(repos))
     })
 }
@@ -301,7 +301,7 @@ pub fn disable(db: &code_sql::Db, repo_id: &str, runner_id: &str) -> code_sql::R
             return Ok(false);
         }
         void_passes(c, runner_id, Some(repo_id))?;
-        c.execute("UPDATE ci_runner_jobs SET state = 'lost', grant_hash = NULL WHERE runner_id = ? AND repo_id = ? AND state IN ('claimed', 'running')", params![runner_id, repo_id])?;
+        c.execute("UPDATE ci_runner_jobs SET state = 'lost', grant_hash = NULL WHERE runner_id = ? AND repo_id = ? AND state IN ('claimed', 'running', 'stopping')", params![runner_id, repo_id])?;
         Ok(true)
     })
 }
@@ -426,7 +426,7 @@ pub fn claim(db: &code_sql::Db, id: &str, attempt: i64, runner: &RunnerRow, leas
         if enabled.is_none() || live.is_none() {
             return Ok(Claimed::Declined("no such job"));
         }
-        let held: i64 = c.query_row("SELECT COUNT(*) FROM ci_runner_jobs WHERE runner_id = ? AND state IN ('claimed', 'running')", [&runner.id], |r| r.get(0))?;
+        let held: i64 = c.query_row("SELECT COUNT(*) FROM ci_runner_jobs WHERE runner_id = ? AND state IN ('claimed', 'running', 'stopping')", [&runner.id], |r| r.get(0))?;
         if held >= max {
             return Ok(Claimed::Declined("the runner holds as many jobs as it may"));
         }
@@ -470,16 +470,15 @@ pub enum Renewal {
 pub fn renew(db: &code_sql::Db, id: &str, attempt: i64, runner: &str, lease_until: i64) -> code_sql::Result<Renewal> {
     db.write(|c| {
         let n = c.execute(
-            "UPDATE ci_runner_jobs SET lease_until = ? WHERE id = ? AND attempt = ? AND runner_id = ? AND state IN ('claimed', 'running') AND deadline + ? > ?",
+            "UPDATE ci_runner_jobs SET lease_until = ? WHERE id = ? AND attempt = ? AND runner_id = ? AND state IN ('claimed', 'running', 'stopping') AND deadline + ? > ?",
             params![lease_until, id, attempt, runner, lease_until - code_sql::now_ms(), code_sql::now_ms()],
         )?;
-        if n == 1 {
-            return Ok(Renewal::Renewed);
-        }
         let state: Option<(String, i64, Option<String>)> =
             c.query_row("SELECT state, attempt, runner_id FROM ci_runner_jobs WHERE id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
         Ok(match state {
-            Some((s, a, Some(r))) if s == "cancelled" && a == attempt && r == runner => Renewal::Cancelled,
+            // A person stopped it: the runner stops the job and sends what it printed, then its end.
+            Some((s, a, Some(r))) if (s == "cancelled" || s == "stopping") && a == attempt && r == runner => Renewal::Cancelled,
+            _ if n == 1 => Renewal::Renewed,
             _ => Renewal::Gone,
         })
     })
@@ -499,7 +498,7 @@ pub enum Ending {
 pub fn end(db: &code_sql::Db, id: &str, attempt: i64, runner: &str, end: &str) -> code_sql::Result<Ending> {
     db.write(|c| {
         let n = c.execute(
-            "UPDATE ci_runner_jobs SET state = 'ended', ended_json = ?, grant_hash = NULL WHERE id = ? AND attempt = ? AND runner_id = ? AND state = 'running'",
+            "UPDATE ci_runner_jobs SET state = 'ended', ended_json = ?, grant_hash = NULL WHERE id = ? AND attempt = ? AND runner_id = ? AND state IN ('running', 'stopping')",
             params![end, id, attempt, runner],
         )?;
         if n == 1 {
@@ -540,7 +539,7 @@ pub fn still_waiting(db: &code_sql::Db, id: &str) -> code_sql::Result<bool> {
 /// deadline and a lease) has passed. Whether it was given up here.
 pub fn lose(db: &code_sql::Db, id: &str, attempt: i64, now: i64, lease_ms: i64) -> code_sql::Result<bool> {
     let n = db.execute(
-        "UPDATE ci_runner_jobs SET state = 'lost', grant_hash = NULL WHERE id = ? AND attempt = ? AND state IN ('claimed', 'running') AND (lease_until < ? OR deadline + ? < ?)",
+        "UPDATE ci_runner_jobs SET state = 'lost', grant_hash = NULL WHERE id = ? AND attempt = ? AND state IN ('claimed', 'running', 'stopping') AND (lease_until < ? OR deadline + ? < ?)",
         params![id, attempt, now, lease_ms, now],
     )?;
     Ok(n == 1)
@@ -549,7 +548,7 @@ pub fn lose(db: &code_sql::Db, id: &str, attempt: i64, now: i64, lease_ms: i64) 
 /// Stop a job that hasn't ended (its run was dropped: a cancel, the queue's timeout). Waiting:
 /// never offered again; running: its runner hears it at its next call.
 pub fn cancel(db: &code_sql::Db, id: &str) -> code_sql::Result<()> {
-    db.execute("UPDATE ci_runner_jobs SET state = 'cancelled', grant_hash = NULL WHERE id = ? AND state IN ('waiting', 'claimed', 'running')", [id])?;
+    db.execute("UPDATE ci_runner_jobs SET state = 'cancelled', grant_hash = NULL WHERE id = ? AND state IN ('waiting', 'claimed', 'running', 'stopping')", [id])?;
     Ok(())
 }
 
@@ -573,6 +572,12 @@ pub fn put_main(db: &code_sql::Db, repo: &str, check: &str, runner: &str, inputs
 /// A runner's last pass of a check on the default branch: (inputs, changeset).
 pub fn main_pass(db: &code_sql::Db, repo: &str, check: &str, runner: &str) -> code_sql::Result<Option<(String, String)>> {
     db.query_row("SELECT inputs, changeset FROM ci_runner_main WHERE repo_id = ? AND check_name = ? AND runner_id = ?", params![repo, check, runner], |r| Ok((r.get(0)?, r.get(1)?))).optional()
+}
+
+/// A person stopped a running attempt: its runner hears it at its next call, stops the job, and
+/// may still send what it printed up to then and its end. Whether it was running.
+pub fn stop(db: &code_sql::Db, id: &str, attempt: i64) -> code_sql::Result<bool> {
+    Ok(db.execute("UPDATE ci_runner_jobs SET state = 'stopping' WHERE id = ? AND attempt = ? AND state = 'running'", params![id, attempt])? == 1)
 }
 
 /// Stop a job only while it still waits (a fallback to roll's own runner). Whether it did.

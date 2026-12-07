@@ -155,6 +155,11 @@ pub async fn oom_killed(name: &str) -> bool {
     docker(&["inspect", "-f", "{{.State.OOMKilled}}", name]).await.is_ok_and(|s| s == "true")
 }
 
+/// Kill a job's container now (its timeout, a stop): its attach then ends with what it printed.
+pub async fn kill(name: &str) {
+    let _ = docker(&["kill", name]).await;
+}
+
 /// Stop and remove a job's container, with every process in it; idempotent.
 pub async fn remove(name: &str) {
     let _ = docker(&["rm", "-f", "-v", name]).await;

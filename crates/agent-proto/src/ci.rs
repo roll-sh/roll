@@ -166,10 +166,14 @@ pub enum End {
     },
 }
 
-/// `POST …/ended`'s body.
+/// `POST …/ended`'s body. It comes after every piece of the job's output the runner could send.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Ended {
     pub end: End,
+    /// Why the output the runner sent stops short of what the job printed, when it does (the job's
+    /// output couldn't be read to its end, or couldn't all be sent): roll's log says so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short: Option<String>,
     /// Preparing: the tree's download, the image, the container.
     pub prepare_ms: u64,
     /// The job itself.

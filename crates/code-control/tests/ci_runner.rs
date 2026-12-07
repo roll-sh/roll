@@ -614,3 +614,46 @@ async fn a_runner_that_floods_roll_is_slowed_and_cut_off() {
     .unwrap();
     assert_eq!(closed, Some(4429));
 }
+
+#[tokio::test]
+async fn a_stopped_runs_output_up_to_the_stop_is_kept() {
+    let w = world(TOML).await;
+    let token = register(&w, "box").await;
+    enable(&w, "box", json!([])).await;
+    let mut ws = link(&w, &token).await;
+    let via = Arc::new(Via::default());
+    let checks = check_change(&w, &via, json!({ "src/lib": { "content": "two" } }), true);
+    let o = offer(&mut ws, 10).await.unwrap();
+    let (job, attempt) = (o["job"].as_str().unwrap().to_string(), o["attempt"].as_u64().unwrap());
+    assert_eq!(call(&w, &token, &job_url(&job, attempt, "claim"), b"{}".to_vec()).await.0, StatusCode::OK);
+    assert_eq!(call(&w, &token, &format!("{}?seq=1", job_url(&job, attempt, "output")), b"before the stop\n".to_vec()).await.0, StatusCode::OK);
+    // A person cancels the change's run while it goes.
+    let runs = w.app.code.db.ci_runs(&w.repo.id, &code_control::ci::RunFilter { limit: 10, ..Default::default() }).unwrap();
+    let n = runs.iter().find(|r| r.status == "running").expect("a running run").number;
+    let app = w.app.router.clone();
+    let cancel = tokio::spawn(async move {
+        let req = Request::builder().method("POST").uri(format!("/v1/code/repos/acme/web/ci/runs/{n}/cancel")).body(Body::empty()).unwrap();
+        tower::ServiceExt::oneshot(app, req).await.unwrap().status()
+    });
+    // The runner hears it at its next call, sends what the job printed up to then, and its end.
+    let mut told = false;
+    for _ in 0..50 {
+        let (s, v) = call(&w, &token, &job_url(&job, attempt, "renew"), b"{}".to_vec()).await;
+        if s == StatusCode::OK && v["cancel"] == true {
+            told = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(told, "the runner was told to stop");
+    let (s, v) = call(&w, &token, &format!("{}?seq=2", job_url(&job, attempt, "output")), b"killed after this\n".to_vec()).await;
+    assert_eq!((s, v["cancel"].as_bool()), (StatusCode::OK, Some(true)), "{v}");
+    let body = json!({ "end": { "kind": "couldnt", "whose": "runner", "why": "roll stopped it" }, "prepare_ms": 1, "run_ms": 5 });
+    assert_eq!(call(&w, &token, &job_url(&job, attempt, "ended"), body.to_string().into_bytes()).await.0, StatusCode::OK);
+    assert!(cancel.await.unwrap().is_success());
+    let k = the(&checks.await.unwrap()).clone();
+    assert_eq!(k.status, CheckStatus::Cancelled, "{k:?}");
+    let text = log_text(&w, &k).await;
+    assert!(text.contains("before the stop") && text.contains("killed after this"), "{text}");
+    assert_eq!(run_record(&w, &k).await["log"]["incomplete"], false);
+}

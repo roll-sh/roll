@@ -8,6 +8,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 
+/// How long a killed job's output is read on (its timeout, a stop, a lost lease).
+const KILL_DRAIN: Duration = Duration::from_secs(10);
 /// What one output call carries at most (roll takes up to 1 MiB).
 const OUTPUT_BATCH: usize = 256 << 10;
 const OUTPUT_EVERY: Duration = Duration::from_millis(250);
@@ -143,7 +145,7 @@ fn couldnt(whose: Whose, why: String) -> End {
 
 async fn execute(shared: &Arc<Shared>, start: &Start, name: &str, dir: &Path, mut halt: watch::Receiver<Option<Halt>>, halt_tx: watch::Sender<Option<Halt>>) -> Ended {
     let t0 = Instant::now();
-    let fail = |end: End| Ended { end, prepare_ms: t0.elapsed().as_millis() as u64, run_ms: 0 };
+    let fail = |end: End| Ended { end, short: None, prepare_ms: t0.elapsed().as_millis() as u64, run_ms: 0 };
     // The tree, with this attempt's grant (never the runner's token).
     let tree = dir.join("tree");
     if let Err(e) = fetch_tree(shared, start, dir, &tree).await {
@@ -174,30 +176,45 @@ async fn execute(shared: &Arc<Shared>, start: &Start, name: &str, dir: &Path, mu
     let (tx, rx) = mpsc::channel::<Vec<u8>>(64);
     let pump = tokio::spawn(send_output(shared.clone(), start.job.clone(), start.attempt, rx, halt_tx));
     let timeout = Duration::from_millis(start.timeout_ms.max(1));
-    let job = async {
+    let mut job = Box::pin(async {
         match shared.cfg.engine {
             Engine::Docker => container::attach(name, tx).await,
             Engine::Fake => Ok(fake(&start.run, &env, tx).await),
         }
-    };
+    });
     let got = tokio::select! {
-        r = tokio::time::timeout(timeout, job) => Ok(r),
+        r = tokio::time::timeout(timeout, &mut job) => Ok(r),
         h = halted(&mut halt) => Err(h),
     };
+    let mut short = None;
     let end = match got {
         Ok(Ok(Ok(137))) if shared.cfg.engine == Engine::Docker && container::oom_killed(name).await => End::OutOfMemory,
         Ok(Ok(Ok(code))) => End::Exited { code },
         Ok(Ok(Err(c))) => End::Couldnt { whose: c.whose, about: c.about, why: c.why },
-        Ok(Err(_)) => End::TimedOut,
-        Err(Some(Halt::Lost)) => couldnt(Whose::Runner, "its lease couldn't be renewed, so the runner stopped it".into()),
-        Err(_) => couldnt(Whose::Runner, "roll stopped it".into()),
+        stopped => {
+            // Still running (its timeout, a stop, a lost lease): killed, and its output read on
+            // to its end, so what it printed up to then still goes to roll.
+            if shared.cfg.engine == Engine::Docker {
+                container::kill(name).await;
+            }
+            if tokio::time::timeout(KILL_DRAIN, &mut job).await.is_err() {
+                short = Some(format!("the runner killed the job and couldn't read what it printed after that within {} s", KILL_DRAIN.as_secs()));
+            }
+            match stopped {
+                Ok(_) => End::TimedOut,
+                Err(Some(Halt::Lost)) => couldnt(Whose::Runner, "its lease couldn't be renewed, so the runner stopped it".into()),
+                Err(_) => couldnt(Whose::Runner, "roll stopped it".into()),
+            }
+        }
     };
+    // Its output's end: the pump finishes once the attach is gone.
+    drop(job);
     if shared.cfg.engine == Engine::Docker {
         container::remove(name).await;
     }
-    // Every byte it printed goes before its end.
-    let _ = pump.await;
-    Ended { end, prepare_ms: prepared.as_millis() as u64, run_ms: t0.elapsed().saturating_sub(prepared).as_millis() as u64 }
+    // Every byte it printed goes before its end; one that couldn't go is said.
+    let unsent = pump.await.ok().flatten();
+    Ended { end, short: short.or(unsent), prepare_ms: prepared.as_millis() as u64, run_ms: t0.elapsed().saturating_sub(prepared).as_millis() as u64 }
 }
 
 /// Until roll says stop (or the lease is lost): why.
@@ -287,7 +304,8 @@ async fn download(shared: &Shared, start: &Start, dir: &Path, tree: &Path) -> Re
 
 /// The job's output to roll in numbered calls, batched; past [`OUTPUT_CAP`] one line says so and
 /// the rest is dropped. roll may answer "stop".
-async fn send_output(shared: Arc<Shared>, job: String, attempt: u32, mut rx: mpsc::Receiver<Vec<u8>>, halt: watch::Sender<Option<Halt>>) {
+/// `Some(why)` when not all of it could go.
+async fn send_output(shared: Arc<Shared>, job: String, attempt: u32, mut rx: mpsc::Receiver<Vec<u8>>, halt: watch::Sender<Option<Halt>>) -> Option<String> {
     let mut seq = 0u64;
     let mut sent = 0u64;
     let mut buf: Vec<u8> = Vec::new();
@@ -319,11 +337,11 @@ async fn send_output(shared: Arc<Shared>, job: String, attempt: u32, mut rx: mps
         }
         sent += piece.len() as u64;
         seq += 1;
-        let mut failures = 0u32;
+        let (mut failures, mut waits) = (0u32, 0u32);
         // Sent until taken: a 429 waits what roll asks (the job's output backs up meanwhile, and
-        // the job with it); a few failures on the way are tried again; roll refusing the
-        // attempt stops it.
-        while failures < 3 {
+        // the job with it); a few failures on the way are tried again. Told to stop, it goes on
+        // sending: what the job printed up to the stop still counts.
+        loop {
             let r = shared.http.post(format!("{}?seq={seq}", url(&shared, &job, attempt, "output"))).bearer_auth(&shared.cfg.token).body(piece.clone()).send().await;
             match r {
                 Ok(r) if r.status().is_success() => {
@@ -332,23 +350,24 @@ async fn send_output(shared: Arc<Shared>, job: String, attempt: u32, mut rx: mps
                     }
                     break;
                 }
-                Ok(r) if r.status() == reqwest::StatusCode::TOO_MANY_REQUESTS => {
-                    if halt.borrow().is_some() {
-                        return;
-                    }
+                Ok(r) if r.status() == reqwest::StatusCode::TOO_MANY_REQUESTS && waits < 120 => {
+                    waits += 1;
                     tokio::time::sleep(retry_after(&r)).await;
                 }
+                // roll refuses the attempt (it was given up): nothing more of it is taken.
                 Ok(r) if r.status().is_client_error() => {
                     let _ = halt.send(Some(Halt::Cancelled));
-                    return;
+                    return Some(format!("roll refused the job's output ({})", r.status()));
                 }
-                _ => {
+                _ if failures < 3 => {
                     tokio::time::sleep(Duration::from_millis(300 << failures)).await;
                     failures += 1;
                 }
+                _ => return Some("the runner couldn't send all of the job's output to roll".into()),
             }
         }
     }
+    None
 }
 
 /// [`Engine::Fake`]: prints its command with `$NAME`s replaced by the job's environment, and

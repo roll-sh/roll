@@ -242,6 +242,23 @@ impl CheckStatus {
     }
 }
 
+/// The longest link a check or a commit status may carry.
+pub const LINK_MAX: usize = 2048;
+
+/// Whether `u` is a link a check or status may carry: an absolute `http://` or `https://` URL with
+/// a host, at most [`LINK_MAX`] bytes. They come from outside reporters (a writer's or an agent's
+/// token, a review app, an outside CI), and the dashboard and the hosts' statuses link them: a
+/// `javascript:` or `data:` one would run for whoever clicks it. Checked when one is reported and
+/// again when one is read, so a row stored before the rule links nothing.
+pub fn web_link(u: &str) -> bool {
+    u.len() <= LINK_MAX && url::Url::parse(u).is_ok_and(|p| matches!(p.scheme(), "http" | "https") && p.host_str().is_some_and(|h| !h.is_empty()))
+}
+
+/// [`web_link`]'s refusal, for the field `field`.
+pub fn not_a_link(field: &str) -> String {
+    format!("{field} must be an absolute http:// or https:// URL with a host, at most {LINK_MAX} characters")
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Check {
     pub name: String,

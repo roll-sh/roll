@@ -541,6 +541,64 @@ async fn a_jobs_background_process_is_gone_with_its_container() {
     assert_eq!(docker::docker(&["ps", "-aq", "--filter", &running, "--filter", "label=sh.roll.code=check"]).await.unwrap(), "");
 }
 
+/// A check printing as fast as it can: everything it printed is kept, and past the cap the log is
+/// cut and says so, never short and unmarked; the summary ends with its last line either way.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fast_checks_output_is_kept_whole_or_cut_at_its_cap() {
+    let _serial = SERIAL.lock().await;
+    if !docker_or_skip().await {
+        return;
+    }
+    let (code, _dir) = bare();
+    // About 26 MB and 2.3 MB, each in about a second.
+    let toml = format!(
+        "[checks.flood]\nimage = \"{IMAGE}\"\nrun = \"seq 1 2000000 | sed 's/^/unit /'; echo done\"\n\
+         [checks.fast]\nimage = \"{IMAGE}\"\nrun = \"seq 1 180000 | sed 's/^/unit /'; echo done\"\n"
+    );
+    let (repo, _) = landed(&code, "fast", json!({ "roll.toml": { "content": toml } })).await;
+    let c = ci();
+    let change = code.create_change(&repo, &Caller::Admin, &json!({ "title": "c", "message": "c", "files": { "x": { "content": "1" } } }), None).await.unwrap();
+    let settings = code.settings(&repo).await;
+    let cs = code.store.resolve(&repo.id, &change.head).unwrap().unwrap();
+    let numbers = [change.number];
+    let job = code_control::ci::Job { repo: &repo, settings: &settings, stage: code_control::ci::Stage::Change, cs, trusted: true, change: Some(&change), base: None, only: None, probe: false, changes: &numbers, rerun: None };
+    code.ci_check(&job, &c.runner, &|| true, &|_| {}).await.unwrap();
+    let get = async |path: String| {
+        let req = Request::builder().uri(path).body(Body::empty()).unwrap();
+        let res = code_control::api::router(code.clone()).oneshot(req).await.unwrap();
+        serde_json::from_slice::<Value>(&axum::body::to_bytes(res.into_body(), 64 << 20).await.unwrap()).unwrap()
+    };
+    let runs = get(format!("/v1/code/changes/{}/runs", change.id)).await["runs"].clone();
+    let run = |name: &str| runs.as_array().unwrap().iter().find(|r| r["check"] == name).cloned().unwrap();
+    let log = async |r: &Value| {
+        let (mut text, mut offset) = (String::new(), 0);
+        loop {
+            let v = get(format!("/v1/code/repos/acme/fast/ci/runs/{}/log?offset={offset}&limit=1048576", r["number"])).await;
+            text.push_str(v["text"].as_str().unwrap());
+            offset = v["next"].as_u64().unwrap();
+            if offset >= v["size"].as_u64().unwrap() {
+                return text;
+            }
+        }
+    };
+    let (flood, fast) = (run("flood"), run("fast"));
+    for r in [&flood, &fast] {
+        assert_eq!((r["status"].as_str(), r["log"]["incomplete"].as_bool()), (Some("success"), Some(false)), "{r}");
+        assert!(r["summary"].as_str().unwrap().ends_with("done"), "{}", r["summary"]);
+    }
+    let fast_log = log(&fast).await;
+    let want: String = (1..=180_000).map(|i| format!("unit {i}\n")).chain(["done\n".to_string()]).collect();
+    assert_eq!(fast["log"]["cut"], false, "{fast}");
+    assert!(fast_log == want, "{} bytes of {}, ending {:?}", fast_log.len(), want.len(), &fast_log[fast_log.len().saturating_sub(80)..]);
+    let flood_log = log(&flood).await;
+    let cap = code_control::ci::RunsConfig::default().log_cap;
+    assert_eq!(flood["log"]["cut"], true, "{flood}");
+    let marker = code_control::ci::logs::cut_marker(cap);
+    assert!(flood_log.ends_with(&marker), "ends {:?}", &flood_log[flood_log.len().saturating_sub(300)..]);
+    assert_eq!(flood_log.len() as u64, cap + marker.len() as u64);
+    assert!(flood_log.starts_with("unit 1\nunit 2\n"));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_untrusted_tree_gets_no_blessed_state() {
     let _serial = SERIAL.lock().await;

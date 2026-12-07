@@ -336,8 +336,10 @@ async fn output(State(code): S, Path((job, attempt)): Path<(String, String)>, cr
     if j.attempt != attempt || j.runner_id.as_deref() != Some(runner.id.as_str()) {
         return Err(Error::Conflict("this attempt isn't live".into()));
     }
+    // Stopped by a person, the job's output up to the stop is still taken (and the runner told).
+    let stopping = j.state == "stopping";
     match j.state.as_str() {
-        "running" => {}
+        "running" | "stopping" => {}
         "cancelled" => return Ok(renewed(&code, true)),
         "claimed" => return Err(Error::Conflict("the job hasn't started".into())),
         _ => return Err(Error::Conflict("this attempt isn't live (it was lost, or it ended)".into())),
@@ -351,7 +353,7 @@ async fn output(State(code): S, Path((job, attempt)): Path<(String, String)>, cr
     let (tx, rx) = tokio::sync::oneshot::channel();
     waiter.send(Event::Output { attempt, seq: q.seq, data, reply: tx }).await.map_err(|_| Error::Conflict("this job isn't waiting any more".into()))?;
     rx.await.map_err(|_| Error::Conflict("this job isn't waiting any more".into()))??;
-    Ok(renewed(&code, false))
+    Ok(renewed(&code, stopping))
 }
 
 /// An attempt's end: taken once (fenced on the live attempt and its holder); the same end again
@@ -369,6 +371,7 @@ async fn ended(State(code): S, Path((job, attempt)): Path<(String, String)>, hea
     if let agent_proto::ci::End::Couldnt { why, .. } = &mut kept.end {
         why.clear();
     }
+    kept.short = kept.short.map(|_| String::new());
     let text = serde_json::to_string(&kept).unwrap_or_default();
     match store::end(code.db.sql(), &j.id, attempt, &runner.id, &text)? {
         Ending::Ended => {

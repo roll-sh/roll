@@ -75,8 +75,24 @@ A run's whole output is kept in object storage, the store code-store keeps blobs
   on, and the end of its output is in the run's summary]`, and `log.cut` is true. The job isn't
   stopped, and the summary still holds the last 3.5 KB of output (masked, then without the end
   of a value at its start, which the cut can split).
-- **The end** of a log is written out with up to five tries; if object storage still refuses,
-  `log.incomplete` says the log stops short.
+- **Read to its end.** A job's output is read until Docker has sent all of it, however fast the
+  job printed: when the job ends, its stream is read to its end before its container is removed
+  (removing it would end the stream with whatever Docker hadn't sent yet). That wait is bounded so
+  a stuck daemon can't hold a runner: 60 s after the job exited, 10 s after roll killed it (its
+  timeout, a person's cancel: what it printed up to the kill is kept), and 10 s with nothing
+  coming. Docker sends a line at a time: a local daemon sent 2 million lines in 8.3 s under load,
+  and the most a log takes (16 MiB and the 64 KiB past it) is about 1.3 million lines of ordinary
+  length. Once the log is full the rest isn't read at all: the summary's end comes from Docker's
+  copy of the output's last lines.
+- **Incomplete.** A log that stops short of the job's output says so: `log.incomplete` is true,
+  `log.short_why` says why, and the log ends with a line saying `[roll: the log stops short here:
+  …]`. That's when Docker's stream broke or hadn't ended within the bound, the job's container
+  went away while it ran, the runner couldn't read the output on the CLI or Fargate paths, or
+  object storage refused the log's end after five tries. A log is never short without saying so.
+- **Fargate** keeps a run's output in CloudWatch Logs: it's read once the task stopped, a page at
+  a time from its start, until CloudWatch gives the same token back or the log is full (then the
+  summary takes the last lines). A run that timed out on Fargate is stopped without being read:
+  its log is empty and says so.
 - **Readers** get only bytes already in object storage. A read is a byte range (at most 1 MiB),
   or the last `tail` bytes; a piece never splits a UTF-8 character, and `next` says where the
   next one starts.
@@ -248,6 +264,12 @@ What's charged:
   before it started cost nothing.
 - **A run on the owner's own runner** costs nothing from roll, and its record says so
   (`cost.free`, and `runner: {class: "self", id, name}`); usage counts it as a free run.
+
+Each free run's record says why as a kind as well as in words (`cost.free_kind`: `no_rates`,
+`roll`, `probe`, `unrunnable`, `stopped`, `not_run`, `lost`, `own_runner`), and usage counts the
+free runs by it (`free`: no rates, roll's failure, a probe, an unrunnable `roll.toml`, stopped
+before it started, the owner's own runner; usage from before roll kept why is `unrecorded`).
+Skipped and reused checks are `not_run`, counted apart.
 - **The wait for room and the image pull** are never charged: the meter starts once the run has
   its room (on Docker the image is pulled before that) and its secrets.
 

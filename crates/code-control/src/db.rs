@@ -428,7 +428,8 @@ fn check_row(r: &Row<'_>) -> code_sql::Result<Check> {
         name: r.get(0)?,
         status: CheckStatus::parse(&r.get::<_, String>(1)?).unwrap_or(CheckStatus::Queued),
         source: r.get(2)?,
-        url: r.get(3)?,
+        // Reported before links were checked: shown without one.
+        url: r.get::<_, Option<String>>(3)?.filter(|u| crate::model::web_link(u)),
         summary: r.get(4)?,
         started_at: r.get(5)?,
         finished_at: r.get(6)?,
@@ -472,6 +473,15 @@ pub struct NewChange<'a> {
 /// Columns added after their table first shipped: `(table, column, declaration)`. Added on open
 /// when missing; idempotent, so several nodes may start at once.
 const COLUMNS: &[(&str, &str, &str)] = &[
+    // CI records from before a log said why it stops short, and a run why it was free as a kind.
+    ("ci_runs", "log_short_why", "TEXT"),
+    ("ci_runs", "free_kind", "TEXT"),
+    ("ci_usage", "free_no_rates", "INTEGER NOT NULL DEFAULT 0"),
+    ("ci_usage", "free_roll", "INTEGER NOT NULL DEFAULT 0"),
+    ("ci_usage", "free_probe", "INTEGER NOT NULL DEFAULT 0"),
+    ("ci_usage", "free_unrunnable", "INTEGER NOT NULL DEFAULT 0"),
+    ("ci_usage", "free_stopped", "INTEGER NOT NULL DEFAULT 0"),
+    ("ci_usage", "free_own_runner", "INTEGER NOT NULL DEFAULT 0"),
     // Databases from before roll's reviewer recorded how a review was made.
     ("reviews", "ai", "TEXT"),
     // Databases from before `changes.trusted`.

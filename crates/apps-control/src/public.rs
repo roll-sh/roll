@@ -1031,14 +1031,15 @@ async fn check_access(apps: &Arc<Apps>, service: &str, env: &str, req: &mut Requ
 /// to its other hosts, and refuses a cookie's request another site's page made
 /// ([`crate::preview_gate`]).
 async fn gate_access(apps: &Arc<Apps>, service: &str, env: &str, req: &mut Request) -> Option<Response> {
+    let preview = env.starts_with("pv-");
+    // The browser's visit cookie, roll's alone whichever way it's let in ([`TeamVisit`]), and
+    // taken out even once the preview is open to all: the app never sees it.
+    let link_visit = if preview { take_cookie(req, &host_only(apps, link_visit_cookie(env))).filter(|v| link_visit_ok(v)) } else { None };
     let access = match apps.access(service, env).await {
         Ok(Some(a)) => a,
         Ok(None) => return None,
         Err(_) => return Some(page(StatusCode::SERVICE_UNAVAILABLE, "Unavailable", "This environment's access couldn't be checked. Try again in a few seconds.")),
     };
-    let preview = env.starts_with("pv-");
-    // The browser's visit cookie, roll's alone whichever way it's let in ([`TeamVisit`]).
-    let link_visit = if preview { take_cookie(req, &host_only(apps, link_visit_cookie(env))).filter(|v| link_visit_ok(v)) } else { None };
     // A fork's preview: its code registers no service worker, and CI's token never opens it.
     let fork = preview && (access.untrusted || apps.gate(&apps.live(service, env)).await.map_or(true, |g| g.fork_csp.is_some()));
     if preview {

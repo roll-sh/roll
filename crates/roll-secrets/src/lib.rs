@@ -485,6 +485,12 @@ pub fn open_db(target: &Target, pg: code_sql::PgOptions) -> Result<Db> {
 pub struct Secrets {
     db: Db,
     keys: std::result::Result<Keyring, String>,
+    /// Why the deployment key given opens none of the store's data keys (unseal.rs,
+    /// `KeyCheck::Wrong`): every route answers 503 with it, and nothing is sealed or minted.
+    key_refused: Option<String>,
+    /// `ROLL_SECRETS_AUDIT_REQUIRED`: a read of values answers only once its audit row is
+    /// committed (audit.rs, `Secrets::audit_read`).
+    audit_required: std::sync::atomic::AtomicBool,
     key_source: KeySource,
     workspace: Arc<roll_workspace::Workspace>,
     links: Links,
@@ -648,6 +654,8 @@ impl Secrets {
         db.ensure_schema(audit::SCHEMA)?;
         // The head's MAC (audit.rs, `head_msg`): a head without one isn't roll's.
         db.add_column("audit_heads", "mac", "TEXT")?;
+        // `GET …/audit?key=` reads `audit_key_rows`: the rows written before it, once.
+        db.migrate("secrets-audit-key-rows", audit::backfill_key_rows)?;
         // The events feed (events.rs): a row's event, written with it.
         db.add_column("audit", "event", "TEXT")?;
         db.add_column("audit", "event_data", "TEXT")?;
@@ -748,6 +756,15 @@ impl Secrets {
         db.add_column("environments", "purge_at", "INTEGER")?;
         // What a change request does besides changing keys: `delete_environment` (requests.rs).
         db.add_column("requests", "action", "TEXT")?;
+        // A request's sealed values go when it's applied, closed or stale (requests.rs,
+        // `drop_values`): those already so, once.
+        db.migrate("secrets-request-values-dropped", |c| {
+            let ids: Vec<String> = c.query("SELECT id FROM requests WHERE state IN ('applied', 'closed', 'stale')", (), |r| r.get(0))?;
+            for id in ids {
+                requests::drop_values(c, &id).map_err(|e| code_sql::Error::Other(e.to_string()))?;
+            }
+            Ok(())
+        })?;
         // Listing requests by state (`GET …/requests?state=`) pages in SQL, newest first.
         db.ensure_schema("CREATE INDEX IF NOT EXISTS requests_env_state ON requests (env_id, state, at, id);")?;
         // Deleted before the window: already erased, waiting only for revocations.
@@ -914,8 +931,30 @@ impl Secrets {
         db.add_column("shares", "key", "TEXT")?;
         // The deployment key's id and check, for a sealed start's check (unseal.rs).
         unseal::ensure_schema(&db)?;
+        // Which deployment key sealed a project's data key inside (its id, as kms: rows carry it):
+        // health counts a rotation's progress by it, and the sweeper reseals what isn't the
+        // current key's. NULL: not known yet (written before it, or unwrapped from a customer's
+        // key); the sweeper opens those once.
+        db.add_column("projects", "kek_id", "TEXT")?;
+        db.ensure_schema("CREATE INDEX IF NOT EXISTS projects_kek ON projects (kek_id);")?;
+        // When a node took a project's data key to reseal it (sweep.rs, `reseal_keys`).
+        db.add_column("projects", "resealing_at", "INTEGER")?;
+        // A deployment key that opens none of the store's data keys (a typo, a rotation without
+        // ROLL_SECRET_KEY_PREVIOUS) serves nothing: every route answers 503 with why, and no
+        // digest or issuer key is made under it.
+        let mut opts = opts;
+        let mut key_refused = None;
+        if let Ok(keys) = &opts.keyring
+            && let Some(why) = unseal::record_key(&db, keys)?
+        {
+            key_refused = Some(why.clone());
+            opts.keyring = Err(why);
+        }
+        // Every project's audit log starts with a head roll MACed (audit.rs): one whose head and
+        // rows were deleted then can't start again as a new log. Projects from before have theirs
+        // made once, at the first start with the deployment key.
         if let Ok(keys) = &opts.keyring {
-            unseal::record_key(&db, keys)?;
+            db.migrate("secrets-audit-head-per-project", |c| audit::head_every_project(c, keys).map_err(|e| code_sql::Error::Other(e.to_string())))?;
         }
         // Rotators are a link kind of roll secrets' own: they call out through rolld.
         let mut links = opts.links;
@@ -1024,7 +1063,7 @@ impl Secrets {
         if let (Some(github), Ok(keys)) = (&opts.github, &opts.keyring) {
             links.register(Arc::new(github_app::Provider { db: db.clone(), keys: keys.clone(), unwrap: unwrap.clone(), github: github.clone() }));
         }
-        Ok(Secrets { db, keys: opts.keyring, key_source: opts.key_source, workspace, links, syncs: opts.syncs, deliver: opts.deliver, grants: opts.grants, people: opts.people, workloads: opts.workloads, gateway_links: opts.gateways, unwrap: unwrap.clone(), open: opts.open, trust_forwarded_for: opts.trust_forwarded_for, web_url: opts.web_url, outside: opts.outside, directory: opts.directory, github: opts.github, oidc: Default::default(), logins: Default::default(), answers: Default::default(), reads_per_minute: read::READS_PER_MINUTE.into(), code_refs: Default::default(), reach_holders: Default::default(), sts: opts.sts.clone(), clouds: opts.clouds, public_api, aws_server_id: Default::default(), crls, live_fps: Default::default(), issuer_keys: Default::default(), issuer_rotate_days: issuer::ROTATE_DAYS.into(), audit_keys: Default::default(), audit_rotate_days: audit_key::ROTATE_DAYS.into(), digests: Default::default(), health_cache: Default::default(), counters: Default::default(), acme: Default::default(), recorder: Default::default(), validity: Default::default(), bound_hosts: Default::default(), uses: Default::default(), delete_window_days: deleted::WINDOW_DAYS.into(), machines_max: identities::CHAINS_MAX.into(), scan_candidates: std::sync::Mutex::new(leaks::Candidates { minute: leaks::TOKEN_SCAN_CANDIDATES_PER_MINUTE, hour: leaks::TOKEN_SCAN_CANDIDATES_PER_HOUR }), purge_sink_grace_hours: deleted::SINK_GRACE_HOURS.into(), notifier: Default::default(), public_ca: Default::default() })
+        Ok(Secrets { db, keys: opts.keyring, key_refused, audit_required: Default::default(), key_source: opts.key_source, workspace, links, syncs: opts.syncs, deliver: opts.deliver, grants: opts.grants, people: opts.people, workloads: opts.workloads, gateway_links: opts.gateways, unwrap: unwrap.clone(), open: opts.open, trust_forwarded_for: opts.trust_forwarded_for, web_url: opts.web_url, outside: opts.outside, directory: opts.directory, github: opts.github, oidc: Default::default(), logins: Default::default(), answers: Default::default(), reads_per_minute: read::READS_PER_MINUTE.into(), code_refs: Default::default(), reach_holders: Default::default(), sts: opts.sts.clone(), clouds: opts.clouds, public_api, aws_server_id: Default::default(), crls, live_fps: Default::default(), issuer_keys: Default::default(), issuer_rotate_days: issuer::ROTATE_DAYS.into(), audit_keys: Default::default(), audit_rotate_days: audit_key::ROTATE_DAYS.into(), digests: Default::default(), health_cache: Default::default(), counters: Default::default(), acme: Default::default(), recorder: Default::default(), validity: Default::default(), bound_hosts: Default::default(), uses: Default::default(), delete_window_days: deleted::WINDOW_DAYS.into(), machines_max: identities::CHAINS_MAX.into(), scan_candidates: std::sync::Mutex::new(leaks::Candidates { minute: leaks::TOKEN_SCAN_CANDIDATES_PER_MINUTE, hour: leaks::TOKEN_SCAN_CANDIDATES_PER_HOUR }), purge_sink_grace_hours: deleted::SINK_GRACE_HOURS.into(), notifier: Default::default(), public_ca: Default::default() })
     }
 
     pub fn links(&self) -> &Links {
@@ -1033,6 +1072,11 @@ impl Secrets {
 
     fn keys(&self) -> Result<&Keyring> {
         self.keys.as_ref().map_err(|why| Error::Unavailable(why.clone()))
+    }
+
+    /// Why this node serves nothing: its deployment key opens none of the store's data keys.
+    pub fn key_refused(&self) -> Option<&str> {
+        self.key_refused.as_deref()
     }
 
     /// The project's data key, creating the project's secrets (its key and default
@@ -1053,10 +1097,12 @@ impl Secrets {
                 let now = self.db.now_ms()?;
                 self.db.write(|c| {
                     let n = c.execute(
-                        "INSERT INTO projects (project_id, dek, seq, created_at) VALUES (?, ?, 0, ?) ON CONFLICT (project_id) DO NOTHING",
-                        code_sql::params![project, sealed, now],
+                        "INSERT INTO projects (project_id, dek, kek_id, seq, created_at) VALUES (?, ?, ?, 0, ?) ON CONFLICT (project_id) DO NOTHING",
+                        code_sql::params![project, sealed, keys.current_id(), now],
                     )?;
                     if n == 1 {
+                        // Its audit log's head, MACed, before any row (audit.rs, `append`).
+                        audit::start_head(c, keys, project, now)?;
                         // Born at roll secrets' policy (guardrails.rs).
                         let floors = guardrails::read(c)?;
                         for (i, (slug, name)) in DEFAULT_ENVIRONMENTS.iter().enumerate() {
@@ -1114,7 +1160,7 @@ impl Secrets {
                 None => Some(new),
             };
             if let Some(new) = new {
-                self.db.write(|c| c.execute("UPDATE projects SET dek = ? WHERE project_id = ? AND dek = ?", [new.as_str(), project, sealed.as_str()]))?;
+                self.db.write(|c| c.execute("UPDATE projects SET dek = ?, kek_id = ? WHERE project_id = ? AND dek = ?", [new.as_str(), keys.current_id(), project, sealed.as_str()]))?;
                 self.unwrap.forget(&sealed);
             }
         }
@@ -1122,24 +1168,18 @@ impl Secrets {
     }
 
     /// The deployment key's state: where it came from, and whether every project's data key is
-    /// sealed with it (after a key rotation).
+    /// sealed with it (after a key rotation). Counted by the key id written with each seal
+    /// (`projects.kek_id`): nothing is opened, and nothing written. A key the sweeper hasn't seen
+    /// since it was written without one counts as not resealed until it has.
     pub fn health(&self) -> Result<serde_json::Value> {
         let resealed = match &self.keys {
             Ok(keys) => {
-                let rows = self.db.read(|c| c.query("SELECT project_id, dek FROM projects", (), |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))))?;
-                // A customer-wrapped key says which deployment key sealed it inside (KMS isn't asked).
-                let old = rows
-                    .iter()
-                    .filter(|(p, d)| match kms::sealed_by(d) {
-                        Some(id) => id != keys.current_id(),
-                        None => keys.open_dek(p, d).map(|(_, r)| r.is_some()).unwrap_or(true),
-                    })
-                    .count();
+                let (all, old) = self.db.read(|c| c.query_row("SELECT COUNT(*), COALESCE(SUM(CASE WHEN kek_id IS NULL OR kek_id <> ? THEN 1 ELSE 0 END), 0) FROM projects", [keys.current_id()], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))))?;
                 // The issuer's signing key and the audit log's digest keys are sealed with the
-                // deployment key too: resealed here, and the previous key isn't "done with" while one
-                // still needs it.
-                let issuer_old = if self.clouds.is_some() { issuer::reseal(&self.db, keys)? } else { 0 } + audit_key::reseal(&self.db, keys)?;
-                if old == 0 && issuer_old == 0 { serde_json::json!("all") } else { serde_json::json!(rows.len() - old) }
+                // deployment key too (a handful of rows): the previous key isn't "done with" while
+                // one still needs it. The sweeper reseals them.
+                let issuer_old = if self.clouds.is_some() { issuer::reseal(&self.db, keys, false)? } else { 0 } + audit_key::reseal(&self.db, keys, false)?;
+                if old == 0 && issuer_old == 0 { serde_json::json!("all") } else { serde_json::json!(all - old) }
             }
             Err(_) => serde_json::Value::Null,
         };
@@ -1149,7 +1189,7 @@ impl Secrets {
             .into_iter()
             .map(|(kid, at)| serde_json::json!({ "kid": kid, "pulled_at": at, "detail": format!("roll's issuer key {kid} was pulled: tokens it signed no longer verify, and a cloud trust or verifier that pinned it (not roll's JWKS) needs the new key") }))
             .collect();
-        Ok(serde_json::json!({ "ok": self.keys.is_ok(), "key": self.key_source, "fips": FIPS, "resealed": resealed, "customer_managed": customer_managed, "issuer_pulled": pulled, "links": self.links.kinds().map(|p| p.kind().to_string()).collect::<Vec<_>>(), "syncs": self.syncs.kinds().map(|t| t.kind().to_string()).collect::<Vec<_>>() }))
+        Ok(serde_json::json!({ "ok": self.keys.is_ok(), "error": self.key_refused, "key": self.key_source, "fips": FIPS, "resealed": resealed, "customer_managed": customer_managed, "issuer_pulled": pulled, "links": self.links.kinds().map(|p| p.kind().to_string()).collect::<Vec<_>>(), "syncs": self.syncs.kinds().map(|t| t.kind().to_string()).collect::<Vec<_>>() }))
     }
 }
 

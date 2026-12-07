@@ -60,11 +60,13 @@ CREATE TABLE IF NOT EXISTS ci_runs (
     log_bytes INTEGER NOT NULL DEFAULT 0,
     log_cut INTEGER NOT NULL DEFAULT 0,
     log_incomplete INTEGER NOT NULL DEFAULT 0,
+    log_short_why TEXT,
     billed_ms INTEGER,
     cost_nanos INTEGER,
     price_nanos INTEGER,
     charged_to TEXT,
     free_why TEXT,
+    free_kind TEXT,
     stopped_by TEXT,
     runner TEXT,
     runner_name TEXT,
@@ -92,6 +94,12 @@ CREATE TABLE IF NOT EXISTS ci_usage (
     runs INTEGER NOT NULL DEFAULT 0,
     not_run INTEGER NOT NULL DEFAULT 0,
     free_runs INTEGER NOT NULL DEFAULT 0,
+    free_no_rates INTEGER NOT NULL DEFAULT 0,
+    free_roll INTEGER NOT NULL DEFAULT 0,
+    free_probe INTEGER NOT NULL DEFAULT 0,
+    free_unrunnable INTEGER NOT NULL DEFAULT 0,
+    free_stopped INTEGER NOT NULL DEFAULT 0,
+    free_own_runner INTEGER NOT NULL DEFAULT 0,
     preparing_ms INTEGER NOT NULL DEFAULT 0,
     running_ms INTEGER NOT NULL DEFAULT 0,
     billed_ms INTEGER NOT NULL DEFAULT 0,
@@ -187,6 +195,8 @@ pub struct Finished {
     pub running_ms: Option<i64>,
     pub first_output_ms: Option<i64>,
     pub log: LogProgress,
+    /// Why the log stops short of the job's output, when it does.
+    pub log_short: Option<String>,
     pub charge: Charge,
     pub stopped_by: Option<String>,
     /// The owner's own runner it ran on; none: roll's.
@@ -203,13 +213,50 @@ pub struct Charge {
     pub price: i64,
     /// `owner`, `roll` (its own failure, or a probe roll asked for), or `none`.
     pub to: &'static str,
-    /// Why it's free, when it is.
-    pub free: Option<String>,
+    /// Why it's free, when it is: the kind, and the reason as the record says it.
+    pub free: Option<(Free, String)>,
 }
 
 impl Charge {
-    pub fn free(why: impl Into<String>) -> Charge {
-        Charge { to: "none", free: Some(why.into()), ..Charge::default() }
+    pub fn free(kind: Free, why: impl Into<String>) -> Charge {
+        Charge { to: "none", free: Some((kind, why.into())), ..Charge::default() }
+    }
+}
+
+/// Why a run cost its owner nothing (docs/code/ci-runs.md, "Metering"), as a record and the
+/// owner's usage count it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Free {
+    /// It ran, on a node with no runner rates set (`ROLL_CODE_RUNNER_RATES`).
+    NoRates,
+    /// roll couldn't run it: its own failure (roll's cost when something ran).
+    Roll,
+    /// roll ran it on the base to decide a batch's failure: roll's cost.
+    Probe,
+    /// What its roll.toml asks for can't run (no such image, a size beyond the node…): nothing ran.
+    Unrunnable,
+    /// Stopped or cancelled before its job started.
+    Stopped,
+    /// Decided without running: skipped, reused, tested tree, deferred, blocked, removed.
+    NotRun,
+    /// Its node went away before it ended.
+    Lost,
+    /// It ran on the owner's own runner (docs/code/ci-runners.md): their machine, not roll's.
+    OwnRunner,
+}
+
+impl Free {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Free::NoRates => "no_rates",
+            Free::Roll => "roll",
+            Free::Probe => "probe",
+            Free::Unrunnable => "unrunnable",
+            Free::Stopped => "stopped",
+            Free::NotRun => "not_run",
+            Free::Lost => "lost",
+            Free::OwnRunner => "own_runner",
+        }
     }
 }
 
@@ -318,11 +365,13 @@ pub struct RunRow {
     pub log_bytes: i64,
     pub log_cut: bool,
     pub log_incomplete: bool,
+    pub log_short_why: Option<String>,
     pub billed_ms: Option<i64>,
     pub cost_nanos: Option<i64>,
     pub price_nanos: Option<i64>,
     pub charged_to: Option<String>,
     pub free_why: Option<String>,
+    pub free_kind: Option<String>,
     pub stopped_by: Option<String>,
     /// The owner's own runner it ran on (its id and name); none: roll's.
     pub runner: Option<(String, String)>,
@@ -333,7 +382,7 @@ pub struct RunRow {
 
 const COLUMNS: &str = "repo_id, number, check_name, stage, change_id, changes, changeset, tree, trusted, decision, reason, from_changeset, from_stage, from_run, retry_of, rerun_by, \
     status, outcome, exit_code, whose, about, summary, warm, warm_why, node, process, cpus, memory_mb, queued_ms, preparing_ms, running_ms, first_output_ms, log_bytes, log_cut, \
-    billed_ms, cost_nanos, price_nanos, charged_to, free_why, stopped_by, created_at, started_at, finished_at, log_incomplete, runner, runner_name";
+    billed_ms, cost_nanos, price_nanos, charged_to, free_why, stopped_by, created_at, started_at, finished_at, log_incomplete, log_short_why, free_kind, runner, runner_name";
 
 fn row(r: &code_sql::Row<'_>) -> code_sql::Result<RunRow> {
     Ok(RunRow {
@@ -381,7 +430,9 @@ fn row(r: &code_sql::Row<'_>) -> code_sql::Result<RunRow> {
         started_at: r.get(41)?,
         finished_at: r.get(42)?,
         log_incomplete: r.get::<_, i64>(43)? != 0,
-        runner: match (r.get::<_, Option<String>>(44)?, r.get::<_, Option<String>>(45)?) {
+        log_short_why: r.get(44)?,
+        free_kind: r.get(45)?,
+        runner: match (r.get::<_, Option<String>>(46)?, r.get::<_, Option<String>>(47)?) {
             (Some(id), name) => Some((id, name.unwrap_or_default())),
             _ => None,
         },
@@ -432,8 +483,8 @@ impl Db {
                 let settled = n.status != CheckStatus::Queued;
                 c.execute(
                     "INSERT INTO ci_runs (repo_id, number, check_name, stage, change_id, changes, changeset, tree, trusted, decision, reason, from_changeset, from_stage, from_run, \
-                     retry_of, rerun_by, status, outcome, summary, charged_to, free_why, process, created_at, finished_at) \
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                     retry_of, rerun_by, status, outcome, summary, charged_to, free_why, free_kind, process, created_at, finished_at) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     params![
                         repo_id,
                         number,
@@ -456,6 +507,7 @@ impl Db {
                         n.summary,
                         settled.then_some("none"),
                         settled.then(|| format!("it didn't run ({})", n.decision.as_str())),
+                        settled.then_some(Free::NotRun.as_str()),
                         PROCESS.as_str(),
                         t,
                         settled.then_some(t),
@@ -495,7 +547,7 @@ impl Db {
     /// still queued.
     pub(crate) fn cancel_queued_ci_run(&self, repo_id: &str, number: i64, by: &str) -> Result<bool> {
         let n = self.sql().execute(
-            "UPDATE ci_runs SET status = 'cancelled', outcome = 'cancelled', stopped_by = ?, summary = ?, charged_to = 'none', free_why = 'it was cancelled before it started', finished_at = ? \
+            "UPDATE ci_runs SET status = 'cancelled', outcome = 'cancelled', stopped_by = ?, summary = ?, charged_to = 'none', free_why = 'it was cancelled before it started', free_kind = 'stopped', finished_at = ? \
              WHERE repo_id = ? AND number = ? AND status = 'queued' AND stage = 'change' AND change_id IS NOT NULL",
             params![by, format!("cancelled by {by} before it started"), now(), repo_id, number],
         )?;
@@ -510,8 +562,8 @@ impl Db {
         Ok(self.sql().write(|c| {
             c.execute(
                 "UPDATE ci_runs SET status = ?, outcome = ?, exit_code = ?, whose = ?, about = ?, summary = COALESCE(?, summary), warm = ?, warm_why = ?, cpus = ?, memory_mb = ?, \
-                 queued_ms = ?, preparing_ms = ?, running_ms = ?, first_output_ms = ?, log_bytes = ?, log_cut = ?, log_incomplete = ?, billed_ms = ?, cost_nanos = ?, price_nanos = ?, charged_to = ?, \
-                 free_why = ?, stopped_by = ?, runner = ?, runner_name = ?, finished_at = ? WHERE repo_id = ? AND number = ?",
+                 queued_ms = ?, preparing_ms = ?, running_ms = ?, first_output_ms = ?, log_bytes = ?, log_cut = ?, log_incomplete = ?, log_short_why = ?, billed_ms = ?, cost_nanos = ?, price_nanos = ?, \
+                 charged_to = ?, free_why = ?, free_kind = ?, stopped_by = ?, runner = ?, runner_name = ?, finished_at = ? WHERE repo_id = ? AND number = ?",
                 params![
                     status,
                     f.outcome,
@@ -530,11 +582,13 @@ impl Db {
                     f.log.bytes as i64,
                     f.log.cut as i64,
                     f.log.incomplete as i64,
+                    f.log_short,
                     f.charge.billed_ms,
                     f.charge.cost,
                     f.charge.price,
                     f.charge.to,
-                    f.charge.free,
+                    f.charge.free.as_ref().map(|(_, why)| why.clone()),
+                    f.charge.free.as_ref().map(|(kind, _)| kind.as_str()),
                     f.stopped_by,
                     f.runner.as_ref().map(|r| r.id.clone()),
                     f.runner.as_ref().map(|r| r.name.clone()),
@@ -548,11 +602,18 @@ impl Db {
             let owner = f.charge.to == "owner";
             let not_run = f.outcome == "not_run";
             let (charged, unrun, free) = (owner as i64, not_run as i64, (!owner && !not_run) as i64);
+            // A free run is counted once more under its reason.
+            let kind = f.charge.free.as_ref().map(|(k, _)| *k).filter(|_| free == 1);
+            let is = |k: Free| (kind == Some(k)) as i64;
             c.execute(
-                "INSERT INTO ci_usage (owner_id, repo_id, check_name, month, repo_name, runs, not_run, free_runs, preparing_ms, running_ms, billed_ms, cost_nanos, price_nanos, roll_cost_nanos) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                "INSERT INTO ci_usage (owner_id, repo_id, check_name, month, repo_name, runs, not_run, free_runs, free_no_rates, free_roll, free_probe, free_unrunnable, free_stopped, \
+                 free_own_runner, preparing_ms, running_ms, billed_ms, cost_nanos, price_nanos, roll_cost_nanos) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
                  ON CONFLICT (owner_id, repo_id, check_name, month) DO UPDATE SET repo_name = excluded.repo_name, runs = ci_usage.runs + excluded.runs, \
-                 not_run = ci_usage.not_run + excluded.not_run, free_runs = ci_usage.free_runs + excluded.free_runs, preparing_ms = ci_usage.preparing_ms + excluded.preparing_ms, \
+                 not_run = ci_usage.not_run + excluded.not_run, free_runs = ci_usage.free_runs + excluded.free_runs, \
+                 free_no_rates = ci_usage.free_no_rates + excluded.free_no_rates, free_roll = ci_usage.free_roll + excluded.free_roll, \
+                 free_probe = ci_usage.free_probe + excluded.free_probe, free_unrunnable = ci_usage.free_unrunnable + excluded.free_unrunnable, \
+                 free_stopped = ci_usage.free_stopped + excluded.free_stopped, free_own_runner = ci_usage.free_own_runner + excluded.free_own_runner, preparing_ms = ci_usage.preparing_ms + excluded.preparing_ms, \
                  running_ms = ci_usage.running_ms + excluded.running_ms, billed_ms = ci_usage.billed_ms + excluded.billed_ms, \
                  cost_nanos = ci_usage.cost_nanos + excluded.cost_nanos, price_nanos = ci_usage.price_nanos + excluded.price_nanos, \
                  roll_cost_nanos = ci_usage.roll_cost_nanos + excluded.roll_cost_nanos",
@@ -565,6 +626,12 @@ impl Db {
                     charged,
                     unrun,
                     free,
+                    is(Free::NoRates),
+                    is(Free::Roll),
+                    is(Free::Probe),
+                    is(Free::Unrunnable),
+                    is(Free::Stopped),
+                    is(Free::OwnRunner),
                     if owner { f.preparing_ms.unwrap_or(0) } else { 0 },
                     if owner { f.running_ms.unwrap_or(0) } else { 0 },
                     if owner { f.charge.billed_ms } else { 0 },
@@ -631,7 +698,7 @@ impl Db {
     pub(crate) fn lose_ci_run(&self, repo_id: &str, number: i64, log_bytes: u64) -> Result<()> {
         self.sql().execute(
             "UPDATE ci_runs SET status = 'cancelled', outcome = 'lost', log_bytes = ?, charged_to = 'none', billed_ms = 0, cost_nanos = 0, price_nanos = 0, \
-             free_why = 'the node running it stopped, or the repo moved to another node, before it ended', finished_at = ? \
+             free_why = 'the node running it stopped, or the repo moved to another node, before it ended', free_kind = 'lost', finished_at = ? \
              WHERE repo_id = ? AND number = ? AND status IN ('queued', 'running')",
             params![log_bytes as i64, now(), repo_id, number],
         )?;
@@ -679,7 +746,8 @@ impl Db {
 
     /// An owner's usage in `month`, a row per repo and check (`repo_id` narrows it to one repo).
     pub(crate) fn ci_usage(&self, owner_id: &str, month: &str, repo_id: Option<&str>) -> Result<Vec<UsageRow>> {
-        let cols = "repo_id, repo_name, check_name, runs, not_run, free_runs, preparing_ms, running_ms, billed_ms, cost_nanos, price_nanos, roll_cost_nanos";
+        let cols = "repo_id, repo_name, check_name, runs, not_run, free_runs, preparing_ms, running_ms, billed_ms, cost_nanos, price_nanos, roll_cost_nanos, \
+            free_no_rates, free_roll, free_probe, free_unrunnable, free_stopped, free_own_runner";
         let map = |r: &code_sql::Row<'_>| {
             Ok(UsageRow {
                 repo_id: r.get(0)?,
@@ -694,6 +762,12 @@ impl Db {
                 cost_nanos: r.get(9)?,
                 price_nanos: r.get(10)?,
                 roll_cost_nanos: r.get(11)?,
+                free_no_rates: r.get(12)?,
+                free_roll: r.get(13)?,
+                free_probe: r.get(14)?,
+                free_unrunnable: r.get(15)?,
+                free_stopped: r.get(16)?,
+                free_own_runner: r.get(17)?,
             })
         };
         Ok(match repo_id {
@@ -717,6 +791,15 @@ pub struct UsageRow {
     pub cost_nanos: i64,
     pub price_nanos: i64,
     pub roll_cost_nanos: i64,
+    /// Free runs by reason ([`Free`]): ran with no rates set, roll's failure, a probe, an
+    /// unrunnable roll.toml, stopped before its job started. Usage from before roll kept the
+    /// reason counts its free runs in none of them.
+    pub free_no_rates: i64,
+    pub free_roll: i64,
+    pub free_probe: i64,
+    pub free_unrunnable: i64,
+    pub free_stopped: i64,
+    pub free_own_runner: i64,
 }
 
 /// Nano-dollars as the API shows them: the exact integer, and dollars to the micro-dollar.
@@ -734,11 +817,11 @@ pub fn money(cost: i64, price: i64) -> Value {
 impl RunRow {
     /// As the API shows it (docs/code/http-api.md, "CI runs"). `live`: the log's progress on this
     /// node while the run goes.
-    pub fn view(&self, repo: &str, change_number: Option<u64>, live: Option<LogProgress>) -> Value {
+    pub fn view(&self, repo: &str, change_number: Option<u64>, live: Option<(LogProgress, Option<String>)>) -> Value {
         let ended = self.finished_at.is_some();
         let log = match live {
-            Some(p) if !ended => json!({ "bytes": p.bytes, "cut": p.cut, "incomplete": p.incomplete, "live": true }),
-            _ => json!({ "bytes": self.log_bytes, "cut": self.log_cut, "incomplete": self.log_incomplete, "live": false }),
+            Some((p, why)) if !ended => json!({ "bytes": p.bytes, "cut": p.cut, "incomplete": p.incomplete, "short_why": why, "live": true }),
+            _ => json!({ "bytes": self.log_bytes, "cut": self.log_cut, "incomplete": self.log_incomplete, "short_why": self.log_short_why, "live": false }),
         };
         let outcome = self.outcome.as_ref().map(|kind| {
             json!({ "kind": kind, "exit_code": self.exit_code, "whose": self.whose, "about": self.about, "stopped_by": self.stopped_by })
@@ -751,6 +834,7 @@ impl RunRow {
             m["billed_ms"] = json!(self.billed_ms.unwrap_or(0));
             m["charged_to"] = json!(to);
             m["free"] = json!(self.free_why);
+            m["free_kind"] = json!(self.free_kind);
             m
         });
         json!({

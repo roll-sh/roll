@@ -228,6 +228,37 @@ impl Tail {
         self.first
     }
 
+    /// Whether the run's log takes nothing more (it reached its cap): reading the output on is
+    /// only for the summary's end then.
+    pub fn full(&self) -> bool {
+        self.log.as_ref().is_some_and(code_control::ci::RunLog::full)
+    }
+
+    /// The run's log stops short of the job's output, for this reason (said in the log and its
+    /// record).
+    pub fn short(&self, why: &str) {
+        if let Some(log) = &self.log {
+            log.short(why);
+        }
+    }
+
+    /// A person's stop of the run, when the output goes to a run's log.
+    pub fn stopping(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
+        self.log.as_ref().map(code_control::ci::RunLog::stopping)
+    }
+
+    /// The output's true end, read apart from the stream when that wasn't read to its end: the
+    /// summary's from now on. The log isn't given it (it has what it took, in order).
+    pub fn end_with(&mut self, end: &[u8]) {
+        if end.is_empty() {
+            return;
+        }
+        // A fetched end starts at a line; cut to the cap, it may not.
+        self.dropped = end.len() > self.cap;
+        self.buf.clear();
+        self.buf.extend(&end[end.len().saturating_sub(self.cap)..]);
+    }
+
     pub fn push(&mut self, data: &[u8]) {
         if self.first.is_none() && !data.is_empty() {
             self.first = Some(std::time::Instant::now());
@@ -258,13 +289,15 @@ impl Tail {
     }
 }
 
-/// Read a child's output into a shared tail until EOF.
+/// Read a child's output into a shared tail until EOF. A read that fails first leaves the run's
+/// log short, said so.
 pub async fn drain(mut r: impl AsyncRead + Unpin, tail: std::sync::Arc<parking_lot::Mutex<Tail>>) {
     let mut buf = [0u8; 8192];
     loop {
         match r.read(&mut buf).await {
-            Ok(0) | Err(_) => return,
+            Ok(0) => return,
             Ok(n) => tail.lock().push(&buf[..n]),
+            Err(e) => return tail.lock().short(&format!("reading the job's output from the docker CLI failed ({e})")),
         }
     }
 }
@@ -449,6 +482,11 @@ impl Isolation for Docker {
             return Err(c.into());
         }
         Ok(status.code().unwrap_or(-1))
+    }
+
+    async fn stop(&self, name: &str) -> bool {
+        // `docker start --attach` passes on what the job printed up to the kill, then exits.
+        docker(&["kill", name]).await.is_ok()
     }
 
     async fn start(&self, name: &str, port: u16) -> anyhow::Result<SocketAddr> {

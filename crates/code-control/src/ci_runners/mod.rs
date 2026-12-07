@@ -91,6 +91,9 @@ struct Budget {
 const PREPARE: Duration = Duration::from_secs(600);
 /// How long a claim waits for the run's start (its values read, its grant made).
 const START_WAIT: Duration = Duration::from_secs(30);
+/// How long a stopped job's runner may take to send what it printed up to the stop, and its end
+/// (within the run's own grace for a stop, `ci::STOP_GRACE`).
+const STOP_DRAIN: Duration = Duration::from_secs(15);
 
 /// What the link and the job calls hand a run waiting on this node.
 pub(crate) enum Event {
@@ -212,6 +215,8 @@ pub enum RunnerEnd {
     Exited(i32),
     TimedOut,
     OutOfMemory,
+    /// A person stopped it: roll CI records the run as cancelled by them.
+    Stopped,
     Couldnt { cause: Cause, about: Option<About>, why: String },
 }
 
@@ -404,11 +409,32 @@ impl Code {
         let mut hard = Instant::now() + job.timeout + PREPARE + cfg.lease;
         let mut seq = 0u64;
         let mut looked = Instant::now();
+        // A person stopping the run (`RunLog::stop`): the runner stops the job and sends what it
+        // printed up to then; how long that may take.
+        let mut stopping = log.stopping();
+        let mut drain_until: Option<Instant> = None;
+        // Whatever ends the run before the runner's end: the log may lack what it hadn't sent.
+        let gone_short = |why: &str| log.short(&format!("runner {} {why}, so the log may stop short of what the job printed", runner.name));
         loop {
-            let ev = tokio::select! {
-                ev = rx.recv() => ev,
-                _ = tokio::time::sleep_until(lease_until.min(hard).min(looked + Duration::from_secs(2)).into()) => None,
+            let draining = drain_until.is_some();
+            let stop_now = async {
+                if !draining && stopping.wait_for(|s| *s).await.is_ok() {
+                    return true;
+                }
+                std::future::pending::<bool>().await
             };
+            let wake = drain_until.unwrap_or(hard).min(lease_until).min(hard).min(looked + Duration::from_secs(2));
+            let (ev, stopped) = tokio::select! {
+                ev = rx.recv() => (ev, false),
+                s = stop_now => (None, s),
+                _ = tokio::time::sleep_until(wake.into()) => (None, false),
+            };
+            if stopped {
+                // From now on its renewals and output answer "stop"; its output still counts.
+                let _ = store::stop(self.db.sql(), &row.id, attempt);
+                drain_until = Some(Instant::now() + STOP_DRAIN);
+                continue;
+            }
             match ev {
                 Some(Event::Output { attempt: a, seq: n, data, reply }) => {
                     let r = if a != attempt {
@@ -446,6 +472,12 @@ impl Code {
                             RunnerEnd::Couldnt { cause, about: if cause == Cause::Spec { about } else { None }, why: format!("on runner {}: {why}", runner.name) }
                         }
                     };
+                    if let Some(short) = ended.short {
+                        let short: String = short.chars().take(4096).collect();
+                        let short: String = log.mask_text(&short).chars().take(300).collect();
+                        log.short(&format!("on runner {}: {short}", runner.name));
+                    }
+                    let end = if drain_until.is_some() { RunnerEnd::Stopped } else { end };
                     return Dispatched::Ran(RunnerRun {
                         runner: on,
                         end,
@@ -461,6 +493,11 @@ impl Code {
                 Some(_) => {}
                 None => {
                     let now = Instant::now();
+                    if drain_until.is_some_and(|d| now >= d) {
+                        gone_short(&format!("didn't send its end within {} s of the stop", STOP_DRAIN.as_secs()));
+                        let _ = store::cancel(self.db.sql(), &row.id);
+                        return Dispatched::Couldnt { cause: Cause::Roll, about: None, why: "stopped".into(), runner: Some(on) };
+                    }
                     if now >= lease_until.min(hard) {
                         if store::lose(self.db.sql(), &row.id, attempt, code_sql::now_ms(), cfg.lease.as_millis() as i64).unwrap_or(false) {
                             let why = if now >= hard {
@@ -468,6 +505,7 @@ impl Code {
                             } else {
                                 format!("runner {} went away while it ran (its lease of {} s wasn't renewed)", runner.name, cfg.lease.as_secs())
                             };
+                            gone_short("gave no end");
                             return Dispatched::Couldnt { cause: Cause::Roll, about: None, why, runner: Some(on) };
                         }
                         // The database says it's live (a renewal whose notice didn't reach this
@@ -482,6 +520,7 @@ impl Code {
                             && (j.state == "lost" || j.attempt != attempt)
                         {
                             let why = format!("runner {} was disabled or revoked while it ran", runner.name);
+                            gone_short("was disabled or revoked before its end");
                             return Dispatched::Couldnt { cause: Cause::Roll, about: None, why, runner: Some(on) };
                         }
                     }

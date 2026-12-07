@@ -54,9 +54,11 @@ function RollLine({ children }: { children: ReactNode }) {
 export function LogExcerpt({ text, className = "" }: { text: string; className?: string }) {
   const lines = useMemo(() => text.replace(/\n$/, "").split("\n"), [text]);
   return (
-    <pre dir="ltr" className={`overflow-x-auto font-mono text-[11.5px] leading-5 [unicode-bidi:isolate] ${className}`}>
+    // Wrapped, not scrolled: a check's column is narrow, and a sideways scroller there is out of a
+    // keyboard's reach (axe `scrollable-region-focusable`). The run page shows the lines unwrapped.
+    <pre dir="ltr" className={`font-mono text-[11.5px] leading-5 [unicode-bidi:isolate] ${className}`}>
       {lines.map((l, i) => (
-        <div key={i} className="min-h-5 whitespace-pre">
+        <div key={i} className="min-h-5 whitespace-pre-wrap [overflow-wrap:anywhere]">
           <LogSegs segs={shown(l).segs} />
         </div>
       ))}

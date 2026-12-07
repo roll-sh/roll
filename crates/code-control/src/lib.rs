@@ -904,21 +904,38 @@ impl Code {
         }
     }
 
-    /// Cut an owner off at once (its person's account was disabled, docs/accounts.md): every
-    /// token it holds stops working and every machine's link closes. Re-enabling the account
-    /// gives none of them back.
+    /// Cut an owner off at once (its person's account was disabled, docs/accounts.md, or an admin
+    /// cut them off, docs/permissions.md): every token it holds stops working and every machine's
+    /// link closes. Re-enabling the account gives none of them back.
     pub async fn suspend_owner(&self, owner_id: &str) -> Result<()> {
+        self.end_owner_tokens(owner_id)?;
+        self.end_owner_machines(owner_id).await?;
+        Ok(())
+    }
+
+    /// [`Code::suspend_owner`]'s first half: every token the owner holds is deleted. How many.
+    pub fn end_owner_tokens(&self, owner_id: &str) -> Result<usize> {
+        let mut n = 0;
         for t in self.db.tokens(owner_id)? {
             if let Some(id) = t["id"].as_str() {
                 self.db.delete_token(owner_id, id)?;
+                n += 1;
             }
         }
+        Ok(n)
+    }
+
+    /// [`Code::suspend_owner`]'s second half: every live machine of the owner's is revoked (its
+    /// `rlm_` token and its `rlg_` grants end, its link closes); the daemon and its data stay on
+    /// the machine. How many.
+    pub async fn end_owner_machines(&self, owner_id: &str) -> Result<usize> {
+        let mut n = 0;
         for m in agents::store::machines(self.db.sql(), owner_id)? {
-            if !m.revoked {
-                agents::api::revoke(self, owner_id, &m.id).await?;
+            if !m.revoked && agents::api::revoke(self, owner_id, &m.id).await? {
+                n += 1;
             }
         }
-        Ok(())
+        Ok(n)
     }
 
     /// Whether `name` could be a new owner's name: valid, not reserved, not taken.

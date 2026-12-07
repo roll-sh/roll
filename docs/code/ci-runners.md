@@ -196,7 +196,15 @@ the runner kills the job if it can't renew. So:
 
 ## Logs
 
-A job's output goes to its run's log ([ci-runs.md](ci-runs.md#logs)) as on roll's own runner:
+A job's output goes to its run's log ([ci-runs.md](ci-runs.md#logs)) as on roll's own runner,
+**read to its end** before the run is recorded: the runner reads the job's output until Docker has
+sent all of it, sends every piece, and only then its end. A job its runner kills (its timeout, a
+person's cancel, a lease it lost) is read on for 10 s for what it printed up to the kill. A
+person's cancel reaches the runner at its next call ("stop"); roll keeps taking the job's output
+for up to 15 s, then records the run as cancelled. A log that stops short of what the job printed
+says why (`log.short_why`, and a last line in the log): the runner couldn't read or send all of it
+(it says so in its end), or it went away, was disabled or revoked, or didn't send its end in time
+after a stop. As on roll's own runner:
 the same 16 MiB cap, the same masker, and the log is **armed with the attempt's values before any
 output is taken**. Output a runner sends before its attempt started is refused, so a runner can't
 make roll store output unmasked by sending it early. Output comes in numbered calls (at most

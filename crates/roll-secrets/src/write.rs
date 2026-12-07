@@ -1601,7 +1601,12 @@ impl Secrets {
             // Stale before protected: a writer whose read is out of date learns that, rather than
             // opening a request for it.
             check_versions(c, &env.id, &items, expect)?;
-            let force = force || own_alone(&items, caller);
+            // A restore's own load into the empty project it claimed (`projects.restoring`,
+            // backup.rs): written before the archive's protection is set, whatever protection the
+            // project was born with (production under a policy's `production_approvals`). An
+            // archive that protects anything was asked `decides_for_others` before.
+            let restoring = via == Via::Restore && c.query_row("SELECT restoring FROM projects WHERE project_id = ?", [project], |r| r.get::<_, Option<String>>(0))?.is_some();
+            let force = force || restoring || own_alone(&items, caller);
             if env.needs_request() && !force {
                 return Err(Error::Conflict("approval_required", format!("{} is protected: open a change request", env.slug)));
             }
