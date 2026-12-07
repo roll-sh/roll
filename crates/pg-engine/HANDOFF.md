@@ -29968,6 +29968,59 @@ part's processes each run once were not measured on PostgreSQL and are not count
 by the executor's shape they would be, as a plain Hash's input is. The cases above that vary on
 PostgreSQL itself stay the engine's one count.
 
+## Sorts and groupings, round 34: an external sort's final merge by the packed keys alone, one integer key packed at once (`cand/a362-26`, agent 362)
+
+`cand/a362-26`: one code commit and this section; BENCH "Sorts and groupings, round 34" has
+the table. Round 33 has the int sort's merge by part: of its output's 0.69 G, the heap's
+replace-top with the bookkeeping around it 0.33 and each row's key packed again 0.115. The
+vector a row was left (the `Node::next` interface's; only rows an OFFSET discards could go
+without it, and the coordinator asked for nothing built for those alone).
+
+**What changed** (`exec/extsort.rs`, `exec/fastsort.rs`).
+1. `Merge::next_packed`, for a sort whose keys pack (`Sorted::MergePacked`, chosen once when
+   the merge is made). A row its source read ahead is packed, replaces the heap's top by the
+   numbers (`replace_top_packed`) and the old top is returned. `next_entry` returns the row
+   with its source, its tape bytes and the next row's, which a merge pass counts and the
+   final merge doesn't; they went through three returns a row, and the keys were taken out
+   of the merge and put back around the call. When the source's read-ahead rows are used
+   up, its run is at its end, or a row's keys don't pack, `next` does that step as before.
+2. `fastsort::Packer::key` of one integer key gives its marker and bits at once, what the
+   loop over the keys' classes and widths made of them (the same number: a narrower value
+   in a wider column, NULLs by NULLS FIRST / LAST, DESC).
+3. `replace_top_packed` writes an entry's packed key where it moves, not a swap of two.
+
+**Three variants that cost sorts of text, and why.** A helper that gains a second caller is
+no longer inlined into its first, and the function the text path runs (`next_entry`)
+changes with it. Measured on `SELECT b ... ORDER BY b OFFSET 999999`: the packed path
+calling `replace_top` for a row that doesn't pack, +1.0% (37 instructions a row); the path
+inside `next`, with the row put back instead, +0.34%; its own function but reading the
+source's next rows itself (`read_sized_rows` a second time), +0.21%. As landed both helpers
+have the one caller they had: +0.10%, with count(DISTINCT text) at +0.05%.
+
+**Checks.** Unit test `one_integer_key_packs_in_order`: each width, DESC, NULLS FIRST, a
+narrower value in a wider column packing as that value, a value of another class or wider
+than the column left to the values' comparison. Golden `a362_sort_scan` (merges at 64 kB and
+the default work_mem, the rows of equal keys in the merge's order, DESC and NULLS FIRST keys,
+expression keys, a window's sort) unchanged and passing against a fresh PostgreSQL 18.6
+recording. Checked quick-check on `31e99f5ea2`, on origin `b083147586`: all ok (463 tests in
+12 binaries, the same under `verify-checked`, regress 51148/51150 with none newly differing,
+isolation 1647/1648, pg_dump 14609). Mutants, each failing the golden: one integer key
+packed without its DESC; its NULL always placed first; an entry moved up the heap leaving its
+packed key behind; a row read ahead entering the heap with a key of nothing. A fifth, the
+merged row not cut to the input's columns, passes it, and passes two statements written to
+catch it (`SELECT *` over a merge with an expression key, not kept): nothing above a sort
+reads a row past its columns, so the cut can't be seen; it stays, as `next` has it.
+
+**Measured** (BENCH; plain dist n27 = `acf4271d63` with the integer kernels, n32 = the change
+on it): `ORDER BY a` 2.391 -> 2.269 G (-5.1%; 1.16x PostgreSQL's 1.948, 1.23x before), two
+keys -1.7%, a bound of 100,000 on tape -1.4%, the window query -1.1%; text sorts +0.10% and
++0.05%; sorts in memory and the 100,000 groups level; TPC-H SF1's 22 65.544 -> 65.538 G with
+every hash equal.
+
+**Left.** The run-building half of an external sort (0.63 G of the int sort: sorting the
+packed keys 0.29, pushing rows and keys 0.20) and the scan feeding it (0.55 G) were not
+touched. A merge of keys that don't pack (text) still returns each row through `next_entry`.
+
 ## Sorts and groupings, round 33: integer arithmetic keys computed in 64 bits; where the 100,000 groups and the int sort's merge spend (`cand/a362-25`, agent 362)
 
 `cand/a362-25`: one code commit, one tests commit and this section; BENCH "Sorts and groupings, round 33" has

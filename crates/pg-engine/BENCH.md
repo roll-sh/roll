@@ -6192,6 +6192,34 @@ read's path but its projection's open.
 
 `tools/crash-binary.py` on n11 (seed 1, 7 rounds): ok.
 
+## Sorts and groupings, round 34: an external sort's final merge by the packed keys alone (2026-12-07, agent 362)
+
+HANDOFF "Sorts and groupings, round 34" has what it means. Lane C at 6.4 foreign cores, plain
+dist builds on `acf4271d63` with round 33's integer kernels, the bulk script's 1M rows, G
+user instructions a statement, alternated twice in one hold: **n27** round 33, **n32** with
+the final merge by the packed keys and one integer key packed at once.
+
+| statement | n27 | n32 | |
+|---|---|---|---|
+| `SELECT a ... ORDER BY a OFFSET 999999` | 2.3910 | 2.2694 | -5.09% |
+| `SELECT id ... ORDER BY a % 1000, c DESC OFFSET 999999` | 4.6617 | 4.5804 | -1.74% |
+| `SELECT id, a ... ORDER BY a LIMIT 10 OFFSET 99990` (on tape) | 4.0938 | 4.0364 | -1.40% |
+| the window query (`PARTITION BY a % 1000 ORDER BY c`) | 7.7002 | 7.6191 | -1.05% |
+| `SELECT b ... ORDER BY b OFFSET 999999` | 3.7001 | 3.7039 | +0.10% |
+| `count(DISTINCT b)` | 5.2719 | 5.2748 | +0.05% |
+| `SELECT id, a ... ORDER BY a LIMIT 10 OFFSET 19990` | 3.3231, 3.3317 | 3.3307, 3.3310 | within the base's two runs |
+| `SELECT a ... ORDER BY a LIMIT 10` | 0.7738 | 0.7738 | +0.00% |
+| the 100,000 groups | 2.1103 | 2.1101 | -0.01% |
+
+Results equal in every cell. TPC-H SF1's 22 (a warm-up pass, each query in its own window):
+65.544 -> 65.538 G, every result hash equal.
+
+The earlier variants on the text sort (`ORDER BY b`, same base): +1.00% (n28), +0.34% (n29),
++0.21% (n30); HANDOFF has what each did.
+
+Against PostgreSQL 18.6 and pgrust (round 31's scouting numbers): the int sort 2.269 against
+1.948 and 3.059 (1.16x PostgreSQL; 1.23x before), two keys 4.580 against 2.755 and 3.491.
+
 ## Sorts and groupings, round 33: integer arithmetic keys computed in 64 bits (2026-12-07, agent 362)
 
 HANDOFF "Sorts and groupings, round 33" has what it means. Lane C at 5.4 foreign cores, plain
