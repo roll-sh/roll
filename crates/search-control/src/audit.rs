@@ -198,6 +198,7 @@ pub const ROUTES: &[(&str, &str, Does)] = &[
     ("POST", "/keys", Action("cluster.key.create")),
     ("DELETE", "/keys/{key}", Action("cluster.key.delete")),
     ("PUT", "/repositories/{name}", Action("cluster.repository.put")),
+    ("POST", "/connectors/roll-stream", Action("cluster.connector.stream_link")),
     ("POST", "/migrate/inspect", Reads),
     ("POST", "/migrate", Action("cluster.migrate.start")),
     ("POST", "/browser-keys", Action("cluster.browser_key.create")),

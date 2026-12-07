@@ -22,6 +22,7 @@ pub mod json_scan;
 pub mod postgres;
 pub mod rules;
 pub mod s3;
+pub mod stream;
 
 use super::connectors::{CONNECTORS, SYNC_JOBS};
 use super::now_nanos_string;
@@ -80,6 +81,10 @@ pub struct Syncs {
     closing: std::sync::atomic::AtomicBool,
     /// The cluster's key, owner and slot pool ([`crate::slots`]), set by its first [`run_due`].
     identity: std::sync::OnceLock<(String, String, Arc<Slots>)>,
+    /// The running syncs that are `roll_stream` connectors': never a reason the cluster is in use.
+    streams: parking_lot::Mutex<HashSet<String>>,
+    /// The host asked running stream syncs to stop after their page ([`Syncs::yield_streams`]).
+    yielding: std::sync::atomic::AtomicBool,
 }
 
 impl Syncs {
@@ -108,6 +113,26 @@ impl Syncs {
 
     fn end(&self, connector: &str) {
         self.running.lock().remove(connector);
+        self.streams.lock().remove(connector);
+    }
+
+    /// Whether every running sync is a `roll_stream` connector's (and one runs): such syncs keep
+    /// the cluster loaded while they write, but are no use of it, so they don't move its idle clock.
+    pub fn only_streams(&self) -> bool {
+        let running = self.running.lock();
+        let streams = self.streams.lock();
+        !running.is_empty() && running.iter().all(|c| streams.contains(c))
+    }
+
+    /// The cluster is idle past its timeout but for stream syncs: they stop after their page,
+    /// their cursors saved, and the next load goes on from there.
+    pub fn yield_streams(&self) {
+        self.yielding.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether a stream sync was asked to yield (the ask is taken).
+    fn take_yield(&self) -> bool {
+        self.yielding.swap(false, std::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -176,6 +201,10 @@ pub fn next_due(cluster: &Cluster, st: &crate::meta::ClusterState, syncs: Option
     let mut runnable = HashSet::new();
     for (id, c) in st.metadata.xpack.iter(CONNECTORS) {
         if !syncs_here(cluster, st, id, c) {
+            continue;
+        }
+        // A stream connector's schedule never wakes a sleeping cluster (`stream`, "Cost").
+        if syncs.is_none() && str_of(c, "service_type") == stream::SERVICE {
             continue;
         }
         runnable.insert(id.as_str());
@@ -506,14 +535,20 @@ pub fn mark_current(st: &mut crate::meta::ClusterState, now_ms: i64) -> crate::e
     store::put(st, EXISTING.0, EXISTING.1, obj! { "at" => now_ms }, now_ms).map(|_| ())
 }
 
-/// Makes connector `id` the cluster's own: its syncs run from now on.
+/// Makes connector `id` the cluster's own: its syncs run from now on. One that was waiting (a
+/// branch's inherited copy, or one from before roll ran syncs) keeps no `roll_stream` link: the
+/// link is a credential the cluster's owner didn't give (`stream::forget_link`).
 pub fn adopt(st: &mut crate::meta::ClusterState, id: &str, now_ms: i64) -> crate::error::EsResult<()> {
     mark_current(st, now_ms)?;
-    crate::branch::adopt_connector(st, id, now_ms)?;
+    let mut waited = crate::branch::adopt_connector(st, id, now_ms)?;
     if let Some(Value::Obj(mut rec)) = st.metadata.xpack.get(RECORDS, id).cloned()
         && rec.shift_remove("waiting").is_some()
     {
+        waited = true;
         store::put(st, RECORDS, id, Value::Obj(rec), now_ms)?;
+    }
+    if waited {
+        stream::forget_link(st, id, now_ms)?;
     }
     Ok(())
 }
@@ -701,8 +736,12 @@ async fn run(cluster: &Arc<Cluster>, job_id: &str, cid: &str) {
         // `suspend` recorded the job.
         Err(Stop::Suspended) => return,
     };
+    let streamed = cluster.state().metadata.xpack.get(CONNECTORS, cid).is_some_and(|c| str_of(c, "service_type") == stream::SERVICE);
+    // A stream's job that found nothing new leaves no record (one a minute would pile up), and
+    // runs no refresh to count what didn't change.
+    let idle = streamed && matches!(outcome, Outcome::Completed) && counters.processed == 0;
     let total = match outcome {
-        Outcome::Completed => count(cluster, cid).await,
+        Outcome::Completed if !idle => count(cluster, cid).await,
         _ => None,
     };
     let (jid, cid) = (job_id.to_string(), cid.to_string());
@@ -710,17 +749,61 @@ async fn run(cluster: &Arc<Cluster>, job_id: &str, cid: &str) {
         .update(move |st| {
             let now = crate::time::now_millis();
             let t = now_nanos_string();
-            if let Some(Value::Obj(mut j)) = st.metadata.xpack.get(SYNC_JOBS, &jid).cloned() {
+            let retry_at = if streamed { backoff_streak(st, &cid, &jid, matches!(outcome, Outcome::Failed(_)), now)? } else { None };
+            if idle {
+                store::remove(st, SYNC_JOBS, &jid);
+            } else if let Some(Value::Obj(mut j)) = st.metadata.xpack.get(SYNC_JOBS, &jid).cloned() {
                 counters.write(&mut j);
                 if let Some(n) = total {
                     j.insert("total_document_count".into(), n.into());
                 }
                 settle_job(&mut j, &outcome, &t);
+                if let (Some(at), Some(e)) = (retry_at, j.get("error").and_then(Value::as_str).map(str::to_string)) {
+                    j.insert("error".into(), capped(format!("{e} (its schedule tries again from {})", crate::xpack::watcher::exec::fmt_ms(at))).into());
+                }
                 store::put(st, SYNC_JOBS, &jid, Value::Obj(j), now)?;
             }
             settle_connector(st, &cid, &outcome, Some((&counters, cursor)), &t, now)
         })
         .await;
+}
+
+/// The longest a failing `roll_stream` connector's schedule waits before trying again.
+const STREAM_BACKOFF_MAX_MS: i64 = 3_600_000;
+
+/// A `roll_stream` connector's streak of failed syncs (its stream gone, its maker refused, …):
+/// only the newest failed job of a streak is kept, and its schedules wait 1 minute, doubling to
+/// [`STREAM_BACKOFF_MAX_MS`], before the next job (moving their anchors on). A sync that ends
+/// otherwise ends the streak. When it waits: from when (Unix ms).
+fn backoff_streak(st: &mut crate::meta::ClusterState, cid: &str, job: &str, failed: bool, now: i64) -> crate::error::EsResult<Option<i64>> {
+    let mut rec = st.metadata.xpack.get(RECORDS, cid).and_then(Value::as_object).cloned().unwrap_or_default();
+    if !failed {
+        if rec.shift_remove("stream_failures").is_some() {
+            store::put(st, RECORDS, cid, Value::Obj(rec), now)?;
+        }
+        return Ok(None);
+    }
+    let n = rec.get("stream_failures").and_then(Value::as_i64).unwrap_or(0) + 1;
+    let wait = (60_000i64 << (n - 1).clamp(0, 6)).min(STREAM_BACKOFF_MAX_MS);
+    let at = now + wait;
+    rec.insert("stream_failures".into(), n.into());
+    let mut anchors = rec.get("anchors").and_then(Value::as_object).cloned().unwrap_or_default();
+    for kind in ["full", "incremental"] {
+        anchors.insert(kind.into(), at.into());
+    }
+    rec.insert("anchors".into(), Value::Obj(anchors));
+    store::put(st, RECORDS, cid, Value::Obj(rec), now)?;
+    let older: Vec<String> = st
+        .metadata
+        .xpack
+        .iter(SYNC_JOBS)
+        .filter(|(id, j)| id.as_str() != job && connector_of(j) == cid && str_of(j, "status") == "error")
+        .map(|(id, _)| id.clone())
+        .collect();
+    for id in older {
+        store::remove(st, SYNC_JOBS, &id);
+    }
+    Ok(Some(at))
 }
 
 /// The documents in a connector's index after its sync.
@@ -744,8 +827,10 @@ async fn sync(cluster: &Arc<Cluster>, job_id: &str, cid: &str, principal: Option
     if job_type == "access_control" {
         return Err(Stop::Failed("access control syncs aren't supported by roll's connectors".into()));
     }
-    let full = job_type == "full";
     let service = str_of(&connector, "service_type").to_string();
+    // A stream's jobs, full or incremental, go on from its cursor: nothing is ever "unseen".
+    let streamed = service == stream::SERVICE;
+    let full = job_type == "full" && !streamed;
     let values = config::Values::open(cluster, &connector).map_err(|e| Stop::Failed(e.reason().to_string()))?;
     let index = connector.get("index_name").and_then(Value::as_str).filter(|i| !i.is_empty()).ok_or_else(|| Stop::Failed("the connector has no [index_name]".into()))?.to_string();
     let filtering = job.pointer(&["connector", "filtering"]).cloned().unwrap_or(Value::Null);
@@ -789,6 +874,7 @@ async fn sync(cluster: &Arc<Cluster>, job_id: &str, cid: &str, principal: Option
     let advanced = rules::advanced(&filtering).cloned();
     let result = match service.as_str() {
         "postgresql" => postgres::sync(&values, &mut sink, full, &cursor, &egress).await,
+        stream::SERVICE => stream::sync(cluster, cid, &values, &mut sink, &cursor).await,
         crawler::SERVICE => crawler::sync(cid, &values, &mut sink, full, &cursor, advanced.as_ref(), &egress).await,
         _ => s3::sync(&values, &mut sink, full, &cursor, advanced.as_ref(), &egress).await,
     };
@@ -1329,6 +1415,19 @@ mod tests {
         assert_ne!(elsewhere.get("found").and_then(Value::as_bool), Some(true), "{elsewhere:?}");
         let created = call(&c, "GET", "/elsewhere", "").await;
         assert_eq!(created.pointer(&["error", "type"]).and_then(Value::as_str), Some("index_not_found_exception"), "the pipeline's target was created: {created:?}");
+    }
+
+    /// A `roll_stream` connector's schedule never wakes a sleeping cluster: the unloaded view's due
+    /// time (what the host records to wake it) leaves it out, while a loaded cluster runs it.
+    #[tokio::test]
+    async fn a_stream_connectors_schedule_never_wakes_a_sleeping_cluster() {
+        let c = Arc::new(Cluster::open(ClusterConfig::new("c"), Arc::new(MemoryStore::new())).await.unwrap());
+        call(&c, "PUT", "/_connector/s", r#"{"index_name":"content-s","is_native":true,"service_type":"roll_stream"}"#).await;
+        call(&c, "PUT", "/_connector/s/_configuration", r#"{"values":{"stream":"st_1","topic":"orders"}}"#).await;
+        call(&c, "PUT", "/_connector/s/_scheduling", r#"{"scheduling":{"incremental":{"enabled":true,"interval":"0 * * * * ?"}}}"#).await;
+        assert!(next_due(&c, &c.state(), Some(&c.xpack.connector_syncs)).is_some(), "loaded, it runs on its schedule");
+        assert_eq!(next_due(&c, &c.state(), None), None, "asleep, its schedule wakes nothing");
+        assert_eq!(crate::opensearch::jobs::next_due(&c, &c.state()), None);
     }
 
     /// A sync running here whose statement outlasts the stale time isn't due again (the

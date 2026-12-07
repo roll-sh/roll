@@ -717,3 +717,63 @@ async fn a_branch_runs_no_inherited_sync_until_the_connector_is_its_own() {
     assert_eq!(at(&job, "status").as_str(), Some("error"), "it ran (the fake refused it): {job:?}");
     assert_eq!(got.lock().unwrap().first().map(String::as_str), Some("pw-branch-4"));
 }
+
+/// A branch never keeps a `roll_stream` connector's link (who linked it, and so whose rights on
+/// the stream it reads with). Putting the connector again through the branch's own endpoint, with
+/// no link from roll's API, doesn't make the parent's link the branch's: it would read the
+/// parent's stream, records past the branch point included, as the parent's maker, for whoever
+/// administers the branch.
+#[tokio::test]
+async fn a_branch_never_reads_a_stream_as_its_parents_maker() {
+    use search_es::xpack::entsearch::sync::stream::{self as rs, Batch, Failure, Read, RollStreams};
+    #[derive(Default)]
+    struct Fake {
+        reads: std::sync::Mutex<Vec<String>>,
+    }
+    #[async_trait::async_trait]
+    impl RollStreams for Fake {
+        async fn resolve(&self, s: &str, _t: &str) -> Result<String, Failure> {
+            Ok(s.to_string())
+        }
+        async fn reaches(&self, _m: &str, _s: &str) -> bool {
+            true
+        }
+        async fn read(&self, maker: &str, _s: &str, _t: &str, _r: &Read) -> Result<Batch, Failure> {
+            self.reads.lock().unwrap().push(maker.to_string());
+            Ok(Batch::default())
+        }
+    }
+    let fake = Arc::new(Fake::default());
+    let mut cfg = ClusterConfig::new("stream-branch");
+    cfg.connector_slots = Some(slots());
+    cfg.branch_of = Some("parent".into());
+    cfg.streams = Some(rs::Streams(fake.clone()));
+    let b = Arc::new(Cluster::open(cfg, Arc::new(MemoryStore::new())).await.unwrap());
+    // The branch's copy of its parent's state: a connector roll's API linked, as usr_parent.
+    let put = r#"{"index_name":"content-orders","is_native":true,"service_type":"roll_stream","name":"feed"}"#;
+    let link = rs::Link { maker: "usr_parent".into(), stream: "st_parent".into(), topic: "orders".into() }.to_json();
+    let mut r = EsRequest::new("PUT", "/_connector/feed");
+    r.headers.push(("content-type".into(), "application/json".into()));
+    r.headers.push((rs::LINK_HEADER.into(), link));
+    r.body = put.to_string().into();
+    let resp = search_es::handle(&b, r).await;
+    assert!(resp.status < 300, "{}", String::from_utf8_lossy(&resp.body));
+    let values = r#"{"values":{"stream":"st_parent","topic":"orders"}}"#;
+    assert_eq!(call(&b, "PUT", "/_connector/feed/_configuration", Some(values)).await.0, 200);
+    search_es::branch::mark_inherited(&b).await.unwrap();
+    b.enable_background_tasks();
+
+    // The branch's admin makes it the branch's own through the cluster's endpoint (no link
+    // header: the edge strips it), then syncs it.
+    let (s, _, t) = call(&b, "PUT", "/_connector/feed", Some(put)).await;
+    assert_eq!(s, 200, "{t}");
+    assert_eq!(call(&b, "PUT", "/_connector/feed/_configuration", Some(values)).await.0, 200);
+    // (A stream job that reads nothing leaves no record, so wait on the reads, not the job.)
+    start(&b, "feed", "incremental").await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while fake.reads.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let reads = fake.reads.lock().unwrap().clone();
+    assert!(reads.is_empty(), "the branch read the parent's stream as {reads:?}");
+}
