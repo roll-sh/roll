@@ -702,7 +702,7 @@ function makeClient(options: ClientOptions, login?: ReturnType<typeof relogin>) 
       }
       due = next;
       schedule();
-      for (const id of v.leases) handed.add(id);
+      if (o.revokeOnStop) for (const id of v.leases) handed.add(id);
       await o.onChange(v);
       // Taken: the leases it replaced are no longer in use.
       if (o.revokeOnStop) {
