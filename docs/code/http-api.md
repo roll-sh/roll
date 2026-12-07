@@ -797,7 +797,8 @@ DisplayState = "thinking" | "working" | "needs_you" | "blocked" | "done" | "fail
   /* with no active turn, a last turn `refused` reads "blocked" when a person can fix its reason (asker_no_plan, no_access,
      no_endpoint, no_pool, no_home, estop, cap), "stopped" when a person decided (declined, bot_stopped, personal_bots_off),
      else "failed" (docs/code/bots.md §2.3) */
-Avatar      = {kind: "generated", seed: string | null /* the New bot page's shuffle: up to 64 of a-z, A-Z, 0-9, - and _ */}
+Avatar      = {kind: "generated", seed: string | null /* which face: up to 64 of a-z, A-Z, 0-9, - and _ */,
+               color: "blue" | "sky" | "teal" | "green" | "lime" | "yellow" | "red" | "pink" | "violet" | "slate" | null /* null: drawn from its name */}
 Bot = {id /* bot_… */, owner, handle, display_name, role, avatar: Avatar,
        visibility: "public" | "members", state: "active" | "paused" | "stopped", estop /* its own emergency stop */,
        can_lead, personal, owner_user: string | null /* a personal bot's person */,

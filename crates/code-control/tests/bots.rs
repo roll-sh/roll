@@ -208,8 +208,8 @@ async fn an_agent_token_needs_a_bot() {
     let names = |list: &Value| list.as_array().unwrap().iter().filter_map(|t| t["name"].as_str().map(str::to_string)).collect::<Vec<_>>();
     assert!(names(&w.a.req("GET", "/v1/code/owners/acme/tokens", None, A).await.1).contains(&"agent:rev".to_string()), "named for the bot's handle");
     // Renamed (and its face shuffled): the token is the bot's under its new name.
-    let (s, v) = w.a.req("PATCH", "/v1/code/agents/acme/bots/rev", Some(json!({ "handle": "reviewer", "avatar": { "kind": "generated", "seed": "k3x9" } })), A).await;
-    assert_eq!((s, v["handle"].as_str(), v["avatar"]["seed"].as_str()), (StatusCode::OK, Some("reviewer"), Some("k3x9")), "{v}");
+    let (s, v) = w.a.req("PATCH", "/v1/code/agents/acme/bots/rev", Some(json!({ "handle": "reviewer", "avatar": { "kind": "generated", "seed": "k3x9", "color": "violet" } })), A).await;
+    assert_eq!((s, v["handle"].as_str(), v["avatar"]["seed"].as_str(), v["avatar"]["color"].as_str()), (StatusCode::OK, Some("reviewer"), Some("k3x9"), Some("violet")), "{v}");
     assert!(names(&w.a.req("GET", "/v1/code/owners/acme/tokens", None, A).await.1).contains(&"agent:reviewer".to_string()));
     assert_eq!(w.a.req("GET", "/v1/code/repos/acme/web", None, t).await.0, StatusCode::OK);
     // A taken handle and a bad one.

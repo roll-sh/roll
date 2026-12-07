@@ -103,13 +103,18 @@ fn home_json(code: &Code, home: &str) -> (Value, bool) {
     }
 }
 
+/// The colours a bot's face may have (§10.1): names, the dashboard holds their tokens. No orange.
+pub(crate) const AVATAR_COLORS: [&str; 10] = ["blue", "sky", "teal", "green", "lime", "yellow", "red", "pink", "violet", "slate"];
+
 pub(crate) fn avatar_json(avatar: &str) -> Value {
     // Only generated avatars exist until the upload route does (a later slice).
-    json!({ "kind": "generated", "seed": parse_json(avatar, json!({}))["seed"].as_str() })
+    let a = parse_json(avatar, json!({}));
+    json!({ "kind": "generated", "seed": a["seed"].as_str(), "color": a["color"].as_str() })
 }
 
-/// The stored `avatar` from an `Avatar` (`None`: not given): a generated face, with the seed the
-/// New bot page's shuffle picked (§10.1). Uploaded images come with their route.
+/// The stored `avatar` from an `Avatar` (`None`: not given): a generated face, with the seed and
+/// the colour its maker picked (§10.1; either may be left to the dashboard, which then draws
+/// them from the bot's name). Uploaded images come with their route.
 fn avatar_input(v: Option<&Value>) -> Result<Option<String>> {
     let v = match v {
         None => return Ok(None),
@@ -119,13 +124,18 @@ fn avatar_input(v: Option<&Value>) -> Result<Option<String>> {
     if v["kind"] != "generated" {
         return Err(bad("avatar.kind is generated (uploading an image isn't here yet)"));
     }
+    let mut out = json!({ "kind": "generated" });
     match v.get("seed") {
-        None | Some(Value::Null) => Ok(Some(json!({ "kind": "generated" }).to_string())),
-        Some(Value::String(seed)) if !seed.is_empty() && seed.len() <= 64 && seed.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') => {
-            Ok(Some(json!({ "kind": "generated", "seed": seed }).to_string()))
-        }
-        Some(_) => Err(bad("avatar.seed is up to 64 letters, digits, - or _")),
+        None | Some(Value::Null) => {}
+        Some(Value::String(seed)) if !seed.is_empty() && seed.len() <= 64 && seed.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') => out["seed"] = json!(seed),
+        Some(_) => return Err(bad("avatar.seed is up to 64 letters, digits, - or _")),
     }
+    match v.get("color") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(color)) if AVATAR_COLORS.contains(&color.as_str()) => out["color"] = json!(color),
+        Some(_) => return Err(bad(format!("avatar.color is one of: {}", AVATAR_COLORS.join(", ")))),
+    }
+    Ok(Some(out.to_string()))
 }
 
 fn budget_json(budget: &str) -> Value {
