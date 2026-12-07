@@ -84,6 +84,7 @@ pub fn open_with(secret: &[u8; 32], context: &str, sealed: &SealedSecret) -> Res
 mod tests {
     #[test]
     fn a_box_opens_only_with_its_key_and_context() {
+        use base64::Engine as _;
         let (secret, public) = super::key_pair();
         assert!(super::check_public(&public).is_ok());
         // What sealing refuses, the check refuses first: a short key, and a low-order point.
