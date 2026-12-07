@@ -133,7 +133,7 @@ impl Env {
             mail: MailConfig::Outbox(outbox.clone()),
             github: Some(provider(Provider::Github, "github-client", fake.clone())),
             google: Some(provider(Provider::Google, "google-client", format!("{fake}/google"))),
-            secret_key: Some(Secret::new("0123456789abcdef0123456789abcdef")),
+            secret_key: Some("0123456789abcdef0123456789abcdef".into()),
             open: false,
             // The fake SSO provider is on 127.0.0.1.
             sso_allow_private: true,

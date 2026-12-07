@@ -83,11 +83,12 @@ fn transient(e: impl std::fmt::Display) -> BackendError {
 }
 
 impl FargateSandboxes {
-    /// `secret_key`: `ROLL_SECRET_KEY`, which seals what a start needs. `rates`: AWS's
-    /// (`ROLL_SANDBOX_RATES`), needed outside the regions [`fargate_rates`] knows.
-    pub fn new(fargate: Arc<Fargate>, secret_key: &str, rates: Option<ResourceRates>) -> anyhow::Result<FargateSandboxes> {
+    /// `keys`: the deployment key, which seals what a start needs (its previous and next keys
+    /// open too, while a rotation runs). `rates`: AWS's (`ROLL_SANDBOX_RATES`), needed outside the
+    /// regions [`fargate_rates`] knows.
+    pub fn new(fargate: Arc<Fargate>, keys: &roll_keyring::DeploymentKeys, rates: Option<ResourceRates>) -> anyhow::Result<FargateSandboxes> {
         let template = fargate.cfg.sandbox_task.clone().ok_or_else(|| anyhow::anyhow!("ROLL_SANDBOX_BACKEND=fargate needs ROLL_CODE_FARGATE_SANDBOX_TASK"))?;
-        let sealer = Sealer::new(secret_key).map_err(|e| anyhow::anyhow!("ROLL_SECRET_KEY: {e}"))?;
+        let sealer = Sealer::with_keys(keys).map_err(|e| anyhow::anyhow!("ROLL_SECRET_KEY: {e}"))?;
         let region = fargate.cfg.region.clone().or_else(|| fargate.cfg.endpoint.as_ref().map(|_| "us-east-1".to_string()));
         let rates = rates.or_else(|| region.as_deref().and_then(fargate_rates)).ok_or_else(|| {
             anyhow::anyhow!("roll has no Fargate rates for {}: set ROLL_SANDBOX_RATES to AWS's (sandboxes cost what AWS charges plus roll's markup)", region.as_deref().unwrap_or("this region (AWS_REGION is unset)"))

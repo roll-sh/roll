@@ -93,23 +93,28 @@ pub(crate) fn open_with(key: &[u8; 32], aad: &str, raw: &[u8]) -> Result<Zeroizi
     open_raw(&cipher(key), aad, raw)
 }
 
-/// The key-encryption keys: the current one, and the previous one while data keys are resealed.
+/// The key-encryption keys: the current one, the previous one while data keys are resealed, and
+/// the next one while a fleet moves to it (opened, never sealed with: docs/secrets.md, "Key
+/// rotation").
 #[derive(Clone)]
 pub struct Keyring {
     current: prim::Aead,
     previous: Option<prim::Aead>,
+    next: Option<prim::Aead>,
     /// What tells the current key from others without revealing it (a customer-wrapped data key
     /// records which deployment key sealed it inside: kms.rs).
     current_id: String,
     previous_id: Option<String>,
+    next_id: Option<String>,
     /// The keys' 128-bit checks ([`roll_keyshares::deployment_key_check`]): what a sealed start
     /// compares, since another key with a given 48-bit id can be found.
     current_check: String,
     previous_check: Option<String>,
-    /// The audit chain's head MAC keys (audit.rs), current and previous: a database writer without
-    /// the deployment key can't move the head.
+    next_check: Option<String>,
+    /// The audit chain's head MAC keys (audit.rs), current, previous and next: a database writer
+    /// without the deployment key can't move the head.
     audit: Zeroizing<[u8; 32]>,
-    audit_previous: Option<Zeroizing<[u8; 32]>>,
+    audit_others: Vec<Zeroizing<[u8; 32]>>,
     /// This deployment's AWS login server ID, when no other is configured (identities.rs).
     aws_server_id: String,
 }
@@ -152,7 +157,33 @@ fn audit_key(secret: &str) -> Zeroizing<[u8; 32]> {
 impl Keyring {
     pub fn new(current: &str, previous: Option<&str>) -> Result<Keyring, CryptoError> {
         let previous = previous.filter(|p| !p.trim().is_empty());
-        Ok(Keyring { current: kek(current)?, previous: previous.map(kek).transpose()?, current_id: kek_id(current), previous_id: previous.map(kek_id), current_check: roll_keyshares::deployment_key_check(current), previous_check: previous.map(roll_keyshares::deployment_key_check), audit: audit_key(current), audit_previous: previous.map(audit_key), aws_server_id: derived_hex::<16>(current, b"aws:server-id:v1") })
+        Ok(Keyring {
+            current: kek(current)?,
+            previous: previous.map(kek).transpose()?,
+            next: None,
+            current_id: kek_id(current),
+            previous_id: previous.map(kek_id),
+            next_id: None,
+            current_check: roll_keyshares::deployment_key_check(current),
+            previous_check: previous.map(roll_keyshares::deployment_key_check),
+            next_check: None,
+            audit: audit_key(current),
+            audit_others: previous.map(audit_key).into_iter().collect(),
+            aws_server_id: derived_hex::<16>(current, b"aws:server-id:v1"),
+        })
+    }
+
+    /// With the next deployment key (`ROLL_SECRET_KEY_NEXT`): what it seals opens here, and a head
+    /// it MACed checks, but nothing is sealed with it, so a node opens what nodes already on it
+    /// write before any node writes with it.
+    pub fn with_next(mut self, next: Option<&str>) -> Result<Keyring, CryptoError> {
+        if let Some(next) = next.filter(|n| !n.trim().is_empty()) {
+            self.next = Some(kek(next)?);
+            self.next_id = Some(kek_id(next));
+            self.next_check = Some(roll_keyshares::deployment_key_check(next));
+            self.audit_others.push(audit_key(next));
+        }
+        Ok(self)
     }
 
     /// The audit chain's head MAC of `msg` (audit.rs), with the current deployment key.
@@ -160,10 +191,10 @@ impl Keyring {
         URL_SAFE_NO_PAD.encode(prim::hmac(self.audit.as_ref(), msg))
     }
 
-    /// Whether `tag` is the current or the previous deployment key's [`Keyring::audit_mac`] of `msg`.
+    /// Whether `tag` is the current, previous or next deployment key's [`Keyring::audit_mac`] of `msg`.
     pub(crate) fn audit_mac_ok(&self, msg: &[u8], tag: &str) -> bool {
         let Ok(tag) = URL_SAFE_NO_PAD.decode(tag) else { return false };
-        std::iter::once(&self.audit).chain(self.audit_previous.as_ref()).any(|k| prim::hmac_verify(k.as_ref(), msg, &tag))
+        std::iter::once(&self.audit).chain(&self.audit_others).any(|k| prim::hmac_verify(k.as_ref(), msg, &tag))
     }
 
     /// The current deployment key's id.
@@ -186,6 +217,15 @@ impl Keyring {
         self.previous_check.as_deref()
     }
 
+    /// The next deployment key's id and check, while a fleet moves to it.
+    pub fn next_id(&self) -> Option<&str> {
+        self.next_id.as_deref()
+    }
+
+    pub fn next_check(&self) -> Option<&str> {
+        self.next_check.as_deref()
+    }
+
     /// An AWS login server ID unique to this deployment: 32 hex characters derived from the
     /// current deployment key under its own label (it reveals nothing of the key).
     pub fn aws_server_id(&self) -> &str {
@@ -205,11 +245,15 @@ impl Keyring {
     }
 
     /// Open a stored data key. The second value is the data key resealed with the current key,
-    /// when it only opened with the previous one (store it).
+    /// when it only opened with the previous one (store it). One the next key sealed (a node
+    /// already moved to it) stays as it is.
     pub fn open_dek(&self, project: &str, sealed: &str) -> Result<(Dek, Option<String>), CryptoError> {
         let raw = sealed.strip_prefix("v1:").and_then(|s| STANDARD.decode(s).ok()).ok_or(CryptoError::Dek)?;
         let aad = dek_aad(project);
         if let Ok(k) = open_raw(&self.current, &aad, &raw) {
+            return Ok((Dek::from_raw(&k), None));
+        }
+        if let Some(k) = self.next.as_ref().and_then(|n| open_raw(n, &aad, &raw).ok()) {
             return Ok((Dek::from_raw(&k), None));
         }
         let prev = self.previous.as_ref().ok_or(CryptoError::Dek)?;
@@ -225,13 +269,17 @@ impl Keyring {
         seal_raw(&self.current, &format!("roll-secrets:hop:{context}"), msg)
     }
 
-    /// Open [`Keyring::seal_hop`]'s output (with the previous key too, while rotating).
+    /// Open [`Keyring::seal_hop`]'s output (with the previous and next keys too, while rotating).
     pub fn open_hop(&self, context: &str, raw: &[u8]) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
         let aad = format!("roll-secrets:hop:{context}");
-        open_raw(&self.current, &aad, raw).or_else(|e| match &self.previous {
-            Some(p) => open_raw(p, &aad, raw),
-            None => Err(e),
-        })
+        let mut last = open_raw(&self.current, &aad, raw);
+        for k in self.previous.iter().chain(&self.next) {
+            if last.is_ok() {
+                break;
+            }
+            last = open_raw(k, &aad, raw);
+        }
+        last
     }
 }
 
