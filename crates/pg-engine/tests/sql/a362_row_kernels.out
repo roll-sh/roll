@@ -436,6 +436,44 @@ ERROR 22012: division by zero
 > SELECT id FROM a362_rx WHERE id < 10 ORDER BY s - t, id
 ERROR 22003: smallint out of range
 
+> SELECT b + d AS k, b - e AS l, count(*), md5(string_agg(id::text, ',')) FROM a362_rx WHERE id IN (4, 5, 6, 7) GROUP BY 1, 2 ORDER BY 1, 2
+k:int8 | l:int8 | count:int8 | md5:text
+-9223372036854775808 | -9223372036854775806 | 1 | 8f14e45fceea167a5a36dedd4bea2543
+0 | -2 | 1 | e4da3b7fbbce2345d7772b0674a318d5
+9223372036854775807 | 9223372036854775805 | 1 | 1679091c5a880faf6fb5e6087eb1b2dc
+NULL | NULL | 1 | a87ff679a2f3e71d9181a67b7542122c
+-- SELECT 4
+
+> SELECT b + d AS k, id % 2 AS l, count(*), md5(string_agg(id::text, ',')) FROM a362_rx WHERE id < 10 AND id <> 3 GROUP BY 1, 2 ORDER BY 1, 2
+ERROR 22003: bigint out of range
+
+> SELECT b - d AS k, id % 2 AS l, count(*), md5(string_agg(id::text, ',')) FROM a362_rx WHERE id IN (1, 5, 6) GROUP BY 1, 2 ORDER BY 1, 2
+ERROR 22003: bigint out of range
+
+> SELECT id FROM a362_rx WHERE id IN (4, 5, 6, 7) ORDER BY b + d DESC NULLS LAST, b - e, id
+id:int4
+6
+5
+7
+4
+-- SELECT 4
+
+> SELECT id FROM a362_rx WHERE id IN (5, 6, 7) ORDER BY b * d, id
+id:int4
+5
+6
+7
+-- SELECT 3
+
+> SELECT id FROM a362_rx WHERE id < 10 ORDER BY b + d, id
+ERROR 22003: bigint out of range
+
+> SELECT id FROM a362_rx WHERE id < 10 ORDER BY b - d, id
+ERROR 22003: bigint out of range
+
+> SELECT id FROM a362_rx WHERE id < 10 ORDER BY b * e, id
+ERROR 22003: bigint out of range
+
 > SELECT count(*), md5(string_agg(id::text, ',')) FROM (SELECT id FROM a362_rx WHERE id <> 3 ORDER BY b % d, i % e, s % t, id) o
 count:int8 | md5:text
 2997 | 039c918bec96d0c6e00642b903e3af57

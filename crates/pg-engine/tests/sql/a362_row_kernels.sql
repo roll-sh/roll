@@ -101,6 +101,15 @@ SELECT b * d AS k, id % 2 AS l, count(*), md5(string_agg(id::text, ',')) FROM a3
 SELECT id FROM a362_rx WHERE id < 10 AND id <> 3 ORDER BY b % d, i % e DESC NULLS LAST, id;
 SELECT id FROM a362_rx WHERE id < 10 ORDER BY b % d, id;
 SELECT id FROM a362_rx WHERE id < 10 ORDER BY s - t, id;
+-- (int8 sums, differences and products as keys: at the limits, and past them)
+SELECT b + d AS k, b - e AS l, count(*), md5(string_agg(id::text, ',')) FROM a362_rx WHERE id IN (4, 5, 6, 7) GROUP BY 1, 2 ORDER BY 1, 2;
+SELECT b + d AS k, id % 2 AS l, count(*), md5(string_agg(id::text, ',')) FROM a362_rx WHERE id < 10 AND id <> 3 GROUP BY 1, 2 ORDER BY 1, 2;
+SELECT b - d AS k, id % 2 AS l, count(*), md5(string_agg(id::text, ',')) FROM a362_rx WHERE id IN (1, 5, 6) GROUP BY 1, 2 ORDER BY 1, 2;
+SELECT id FROM a362_rx WHERE id IN (4, 5, 6, 7) ORDER BY b + d DESC NULLS LAST, b - e, id;
+SELECT id FROM a362_rx WHERE id IN (5, 6, 7) ORDER BY b * d, id;
+SELECT id FROM a362_rx WHERE id < 10 ORDER BY b + d, id;
+SELECT id FROM a362_rx WHERE id < 10 ORDER BY b - d, id;
+SELECT id FROM a362_rx WHERE id < 10 ORDER BY b * e, id;
 SELECT count(*), md5(string_agg(id::text, ',')) FROM (SELECT id FROM a362_rx WHERE id <> 3 ORDER BY b % d, i % e, s % t, id) o;
 DROP TABLE a362_rx;
 DROP TABLE a362_rk;
