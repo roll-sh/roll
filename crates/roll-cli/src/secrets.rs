@@ -8368,9 +8368,13 @@ pub async fn ssh_command(api: &Api, a: Ssh) -> anyhow::Result<()> {
     let mut signals = crate::mask::Signals::new()?;
     // The directory is the user's alone (0700) and goes when roll does, key and all.
     let dir = tempfile::Builder::new().prefix("roll-ssh-").tempdir().context("making a private directory for the key")?;
-    let mut cmd = tokio::select! {
-        cmd = ssh_prepared(api, &a, dir.path()) => cmd?,
-        sig = signals.ending() => {
+    let prepared = tokio::select! {
+        cmd = ssh_prepared(api, &a, dir.path()) => Ok(cmd),
+        sig = signals.ending() => Err(sig),
+    };
+    let mut cmd = match prepared {
+        Ok(cmd) => cmd?,
+        Err(sig) => {
             drop(dir);
             crate::mask::die_by(sig);
         }
@@ -8624,7 +8628,8 @@ async fn unrenewed(c: &Client<'_>, leases: &[String], command: &str) {
     }
     let mut named = vec![];
     for (list, ids) in lists {
-        let Ok(all) = c.call(Method::GET, list, None).await else { continue };
+        // Only to say when: never held up (a token whose rules ask a person waits on one).
+        let Ok(Ok(all)) = tokio::time::timeout(std::time::Duration::from_secs(5), c.call(Method::GET, list, None)).await else { continue };
         named.extend(all.as_array().into_iter().flatten().filter(|l| ids.iter().any(|id| l["id"] == id.as_str())).map(|l| format!("{} (its lease ends {})", s(&l["key"]), utc_ms(l["expires_at"].as_i64().unwrap_or(0)))));
     }
     let which = if named.is_empty() { format!("{} dynamic credential{}", leases.len(), if leases.len() == 1 { "" } else { "s" }) } else { named.join(", ") };
