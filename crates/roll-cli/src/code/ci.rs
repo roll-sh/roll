@@ -68,6 +68,51 @@ pub enum CiCmd {
     /// Throw away what CI keeps for owner/repo (build outputs and caches of landed runs): the next
     /// checks start from the default branch's tree. Whoever manages the repo.
     Reset { repo: String },
+    /// Runners on your own machines: register one, enable it for a repo, run it (`up`).
+    #[command(subcommand)]
+    Runner(RunnerCmd),
+}
+
+/// `roll code ci runner …` (docs/code/ci-runners.md).
+#[derive(Subcommand)]
+pub enum RunnerCmd {
+    /// Register a runner for an owner and print its token, once (those who manage the owner).
+    Add {
+        owner: String,
+        /// What to call it: letters, digits, dots, dashes, underscores.
+        name: String,
+    },
+    /// An owner's runners: online or not, and the repos that enabled them.
+    #[command(alias = "ls")]
+    List { owner: String },
+    /// Revoke a runner: its token and link stop at once, its passes stop counting, and what it
+    /// was running is roll's to run again.
+    Revoke { owner: String, runner: String },
+    /// The runners owner/repo's checks go to, what each may receive, and the fallback.
+    Show { repo: String },
+    /// Let owner/repo's checks run on one of the owner's runners (the repo's managers). It gets
+    /// none of the repo's secrets environments unless named here.
+    Enable {
+        repo: String,
+        runner: String,
+        /// A secrets environment this runner may receive for the repo's checks (repeat it).
+        #[arg(long = "env", value_name = "ENVIRONMENT")]
+        environments: Vec<String>,
+    },
+    /// Stop owner/repo's checks going to a runner: its passes there stop counting.
+    Disable { repo: String, runner: String },
+    /// Whether owner/repo's checks run on roll's own runner when none of its runners takes them
+    /// (off: they wait for one).
+    Fallback {
+        repo: String,
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+    },
+    /// Run this machine's runner until it's stopped: it takes the owner's jobs over one outbound
+    /// link and runs each in a hardened container of this machine's Docker. Linux and macOS.
+    Up(super::runner::Up),
+    /// Which runner a token is, as roll answers it (without taking jobs).
+    Status(super::runner::TokenArgs),
 }
 
 /// The API's JSON as a terminal can be shown it (`--json`): a check's output is its code's text.
@@ -134,6 +179,9 @@ fn show(r: &Value) {
         }
         println!("  outcome   {said}");
     }
+    if r["runner"]["class"] == "self" {
+        println!("  runner    {} (the owner's own machine)", printable(&s(&r["runner"]["name"])));
+    }
     if let Some(w) = r["warm"].as_object() {
         println!("  workspace {}", printable(&s(&w["why"].clone())));
     }
@@ -177,6 +225,7 @@ fn print_log(text: &str, carry: &mut String, last: bool) {
 
 pub(super) async fn ci(c: &Client<'_>, json_out: bool, cmd: CiCmd) -> anyhow::Result<()> {
     match cmd {
+        CiCmd::Runner(cmd) => return runner(c, json_out, cmd).await,
         CiCmd::Reset { repo } => {
             let v = c.post(&format!("{}/ci/reset", Spec::parse(&repo)?.path()), json!({})).await?;
             if json_out {
@@ -367,4 +416,95 @@ async fn follow_log(c: &Client<'_>, json_out: bool, base: &str, tail: Option<u64
             bail!("the log's stream ended before the run did: follow it again with `--tail`");
         }
     }
+}
+
+fn runner_line(r: &Value) -> String {
+    let state = if r["online"] == true { "online" } else { "offline" };
+    let repos: Vec<String> = r["repos"].as_array().into_iter().flatten().filter_map(Value::as_str).map(printable).collect();
+    format!("{:<24} {:<8} {}  {}", printable(&s(&r["name"])), state, s(&r["id"]), if repos.is_empty() { "enabled for no repo".into() } else { repos.join(", ") })
+}
+
+fn repo_runners(v: &Value) {
+    println!("{} · fallback to roll's own runner: {}", s(&v["repo"]), if v["fallback"] == true { "on" } else { "off" });
+    let runners = v["runners"].as_array().cloned().unwrap_or_default();
+    if runners.is_empty() {
+        println!("  no runner enabled: checks run on roll's own runner");
+    }
+    for r in runners {
+        let envs: Vec<String> = r["environments"].as_array().into_iter().flatten().filter_map(Value::as_str).map(printable).collect();
+        let envs = if envs.is_empty() { "no secrets environments".to_string() } else { envs.join(", ") };
+        println!("  {:<24} {:<8} receives {envs}", printable(&s(&r["name"])), if r["online"] == true { "online" } else { "offline" });
+    }
+}
+
+async fn runner(c: &Client<'_>, json_out: bool, cmd: RunnerCmd) -> anyhow::Result<()> {
+    let v = match cmd {
+        RunnerCmd::Add { owner, name } => {
+            let v = c.post(&format!("/v1/code/owners/{}/ci/runners", enc(&owner)), json!({ "name": name })).await?;
+            if !json_out {
+                println!("registered runner {} ({}) for {owner}", printable(&s(&v["runner"]["name"])), s(&v["runner"]["id"]));
+                println!("its token, shown once (keep it in a file only the runner's user reads):\n{}", s(&v["token"]));
+                println!("then: roll ci runner up --token-file <file>, and enable it for a repo: roll ci runner enable {owner}/<repo> {}", s(&v["runner"]["name"]));
+                return Ok(());
+            }
+            v
+        }
+        RunnerCmd::List { owner } => {
+            let v = c.get(&format!("/v1/code/owners/{}/ci/runners", enc(&owner))).await?;
+            if !json_out {
+                let rs = v["runners"].as_array().cloned().unwrap_or_default();
+                if rs.is_empty() {
+                    println!("no runners: roll ci runner add {owner} <name>");
+                }
+                for r in rs {
+                    println!("{}", runner_line(&r));
+                }
+                return Ok(());
+            }
+            v
+        }
+        RunnerCmd::Revoke { owner, runner } => {
+            c.call(Method::DELETE, &format!("/v1/code/owners/{}/ci/runners/{}", enc(&owner), enc(&runner)), None).await?;
+            if !json_out {
+                println!("revoked runner {}", printable(&runner));
+                return Ok(());
+            }
+            json!({ "revoked": runner })
+        }
+        RunnerCmd::Show { repo } => {
+            let v = c.get(&format!("{}/ci/runners", Spec::parse(&repo)?.path())).await?;
+            if !json_out {
+                repo_runners(&v);
+                return Ok(());
+            }
+            v
+        }
+        RunnerCmd::Enable { repo, runner, environments } => {
+            let v = c.call(Method::PUT, &format!("{}/ci/runners/{}", Spec::parse(&repo)?.path(), enc(&runner)), Some(json!({ "environments": environments }))).await?;
+            if !json_out {
+                repo_runners(&v);
+                return Ok(());
+            }
+            v
+        }
+        RunnerCmd::Disable { repo, runner } => {
+            c.call(Method::DELETE, &format!("{}/ci/runners/{}", Spec::parse(&repo)?.path(), enc(&runner)), None).await?;
+            if !json_out {
+                println!("{repo}'s checks no longer go to {}", printable(&runner));
+                return Ok(());
+            }
+            json!({ "disabled": runner })
+        }
+        RunnerCmd::Fallback { repo, state } => {
+            let v = c.patch(&format!("{}/ci/runners", Spec::parse(&repo)?.path()), json!({ "fallback": state == "on" })).await?;
+            if !json_out {
+                repo_runners(&v);
+                return Ok(());
+            }
+            v
+        }
+        RunnerCmd::Up(up) => return super::runner::up(&c.api.base, up).await,
+        RunnerCmd::Status(t) => return super::runner::status(&c.api.base, json_out, t).await,
+    };
+    out(&v)
 }

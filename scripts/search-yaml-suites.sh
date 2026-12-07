@@ -242,7 +242,7 @@ start_es() {
 # Stops the container and waits until Docker has removed it (--rm removal is asynchronous).
 stop_es() {
   local name=${ES_CONTAINER:-roll-es-yaml}
-  docker rm -f "$name" >/dev/null 2>&1 || true
+  docker rm -fv "$name" >/dev/null 2>&1 || true
   for _ in $(seq 1 60); do
     docker container inspect "$name" >/dev/null 2>&1 || return 0
     sleep 1

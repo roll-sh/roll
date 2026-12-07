@@ -42,7 +42,8 @@ SealKey key = SealKey.generate();
 v = c.resolveSealed("production", "", "app:web", key);
 
 // Reload when the environment changes (a long poll: within a second or two); dynamic
-// credentials' leases are renewed meanwhile. close() stops it.
+// credentials' leases are renewed meanwhile. close() stops it. A change that doesn't resolve (a
+// link down for a moment) keeps the running values and is read again after a backoff.
 Watch w = c.watch("production", WatchOptions.of(vals -> reload(vals.values())).onError(e -> log.warn(e.getMessage())));
 
 // Read per request? Keep answers 30 s, then ask for what changed since (`…/values/delta`:

@@ -420,7 +420,7 @@ function SessionRow({ session: s, open, onToggle, onPath, onPreview }: { session
         onClick={onToggle}
         aria-expanded={open}
         aria-label={`${s.by} on ${s.path || "/"}, ${whyWords(s.why)}${s.error ? `: ${s.error}` : ""}`}
-        className="block w-full px-3 py-2.5 text-left outline-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent"
+        className="block w-full px-3 py-2.5 text-left outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-accent"
       >
         <div className="flex items-center gap-2 text-[13px]">
           <span className="shrink-0 font-medium text-soft">{s.by}</span>

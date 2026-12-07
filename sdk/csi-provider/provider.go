@@ -363,12 +363,12 @@ func (s *provider) client(ctx context.Context, p params, attrs, ref map[string]s
 		if l, ok := s.logins.get(key, time.Now()); ok && !fresh {
 			return &secrets.Client{API: p.api, Token: l.token, Project: l.project, HTTP: s.http}, key, nil
 		}
-		c, err := secrets.Login(ctx, p.api, p.identity, t)
+		// The login through the provider's own client (its timeout) too.
+		c, err := secrets.Login(ctx, p.api, p.identity, t, secrets.LoginHTTP(s.http))
 		if err != nil {
 			return nil, "", fmt.Errorf("logging in as %s: %w", p.identity, err)
 		}
 		s.logins.put(key, cachedLogin{token: c.Token, project: c.Project, at: time.Now()})
-		c.HTTP = s.http
 		return c, key, nil
 	}
 	if t := strings.TrimSpace(ref["token"]); t != "" {
@@ -422,11 +422,14 @@ func (s *provider) strict(ctx context.Context, c *secrets.Client, project string
 		return nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+c.Token)
-	res, err := s.http.Do(req)
+	res, err := noRedirects(s.http).Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("reading %s:%s: %w", p.environment, p.path, err)
 	}
 	defer res.Body.Close()
+	if res.StatusCode >= 300 && res.StatusCode < 400 {
+		return nil, fmt.Errorf("reading %s:%s: roll answered %s: a redirect is never followed (the pod's token would go with it), so set parameters.api to where it points", p.environment, p.path, res.Status)
+	}
 	body, err := io.ReadAll(io.LimitReader(res.Body, 16<<20))
 	if err != nil {
 		return nil, err
@@ -450,6 +453,15 @@ func (s *provider) strict(ctx context.Context, c *secrets.Client, project string
 		return nil, errors.New("roll's answer isn't JSON")
 	}
 	return &a, nil
+}
+
+// noRedirects is h never following a redirect, as every call through the Go client is: Go keeps
+// Authorization on a redirect to the same host, whatever the scheme, so a 307 from https:// to
+// http:// would send the pod's token in the clear.
+func noRedirects(h *http.Client) *http.Client {
+	own := *h
+	own.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return &own
 }
 
 // render turns the values into the files the driver writes.

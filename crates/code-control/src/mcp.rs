@@ -587,6 +587,8 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("rerun_ci_check", "POST", "/v1/code/repos/{owner}/{repo}/ci/runs/{number}/rerun"),
     ("get_ci_usage", "GET", "/v1/code/owners/{owner}/ci/usage"),
     ("get_ci_usage", "GET", "/v1/code/repos/{owner}/{repo}/ci/usage"),
+    ("list_ci_runners", "GET", "/v1/code/owners/{owner}/ci/runners"),
+    ("list_ci_runners", "GET", "/v1/code/repos/{owner}/{repo}/ci/runners"),
     ("list_agent_machines", "GET", "/v1/code/agents/{owner}/machines"),
     ("list_agent_threads", "GET", "/v1/code/agents/{owner}/state"),
     ("list_agent_threads", "GET", "/v1/code/agents/{owner}/machines"),
@@ -1192,6 +1194,14 @@ fn every_tool() -> Vec<Value> {
             "Read CI usage",
             "What CI runs cost in a month (default this UTC month), per repo and check, with totals: runs charged, decided without running (not_run, free) and roll's own (free_runs), preparing, running and billed time, what the runner's provider charged (cost), roll's markup and the price. Only runs that ran are charged. With repo, that repo only. Those who manage the owner.",
             json!({ "owner": s("The owner"), "repo": s("Only this one of the owner's repositories: its name, or \"owner/repo\""), "month": s("YYYY-MM") }),
+            &["owner"],
+            true,
+        ),
+        tool(
+            "list_ci_runners",
+            "List CI runners",
+            "Where CI runs besides roll's own runners: the owner's runners on their own machines (online or not, the repos that enabled each; those who manage the owner), or with repo the runners that repo's checks go to, the secrets environments each may receive, and whether checks fall back to roll's own runner (the repo's writers). Registering, enabling and revoking runners are a person's, in the dashboard or `roll ci runner`.",
+            json!({ "owner": s("The owner"), "repo": s("Only this one of the owner's repositories: its name, or \"owner/repo\"") }),
             &["owner"],
             true,
         ),
@@ -1950,6 +1960,17 @@ async fn run(c: &Call<'_>, name: &str, args: &Value) -> std::result::Result<Outc
                     pass(c.get(&format!("{base}/ci/usage{month}")).await)
                 }
                 None => pass(c.get(&format!("/v1/code/owners/{}/ci/usage{month}", seg(owner))).await),
+            }
+        }
+        "list_ci_runners" => {
+            let owner = str_arg(args, "owner").ok_or_else(|| fail("owner is required"))?;
+            match str_arg(args, "repo") {
+                Some(repo) => {
+                    let full = if repo.contains('/') { repo.to_string() } else { format!("{owner}/{repo}") };
+                    let base = repo_base(&full)?;
+                    pass(c.get(&format!("{base}/ci/runners")).await)
+                }
+                None => pass(c.get(&format!("/v1/code/owners/{}/ci/runners", seg(owner))).await),
             }
         }
         other => fail(format!("unknown tool {other}")),

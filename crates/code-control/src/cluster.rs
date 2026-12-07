@@ -554,6 +554,7 @@ impl Code {
             Target::Work(id) => one("SELECT repo_id FROM work_items WHERE id = ?", id),
             Target::Agents(owner) => self.db.owner(owner).ok().flatten().map(|o| format!("{AGENTS_KEY}{}", o.id)),
             Target::RepoId(id) => self.db.repo_by_id(id).ok().flatten().map(|r| r.id),
+            Target::CiJob(id) => one("SELECT repo_id FROM ci_runner_jobs WHERE id = ?", id),
         }
     }
 
@@ -601,6 +602,8 @@ enum Target {
     Agents(String),
     /// A repo by its id (a file document: `f.<repo id>.…`).
     RepoId(String),
+    /// A CI runner's job (`/v1/code/ci/jobs/{job}/…`): its run waits on the repo's owner.
+    CiJob(String),
 }
 
 fn decode(s: &str) -> String {
@@ -615,6 +618,7 @@ fn classify(path: &str) -> Option<Target> {
         ["v1", "code", "changes", id, ..] => Target::Change(decode(id)),
         ["v1", "code", "threads", id, ..] => Target::Thread(decode(id)),
         ["v1", "code", "work", id, ..] => Target::Work(decode(id)),
+        ["v1", "code", "ci", "jobs", id, ..] => Target::CiJob(decode(id)),
         // A document is a change or a work item, by its (decoded) id's prefix, as the handler reads it.
         ["v1", "code", "documents", id] => match decode(id) {
             id if id.starts_with("chg_") => Target::Change(id),
@@ -632,7 +636,7 @@ fn classify(path: &str) -> Option<Target> {
     };
     match &t {
         Target::Repo(o, r) if o.is_empty() || r.is_empty() => None,
-        Target::Change(id) | Target::Thread(id) | Target::Work(id) | Target::Agents(id) | Target::RepoId(id) if id.is_empty() => None,
+        Target::Change(id) | Target::Thread(id) | Target::Work(id) | Target::Agents(id) | Target::RepoId(id) | Target::CiJob(id) if id.is_empty() => None,
         _ => Some(t),
     }
 }

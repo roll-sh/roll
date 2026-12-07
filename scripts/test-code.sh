@@ -76,7 +76,7 @@ mapfile -t targets < <(default_targets)
 # One per checkout: two runs on one machine don't take each other's container.
 ddb=roll-cloud-cluster-ddb-$(printf %s "$PWD" | cksum | cut -d' ' -f1)
 cleanup=()
-trap 'for c in "${cleanup[@]}"; do docker rm -f "$c" >/dev/null 2>&1 || true; done' EXIT
+trap 'for c in "${cleanup[@]}"; do docker rm -fv "$c" >/dev/null 2>&1 || true; done' EXIT
 start_dynamodb() {
   [[ -n ${ROLL_CLUSTER_TEST_DYNAMODB:-} ]] && return 0
   docker info >/dev/null 2>&1 || return 1

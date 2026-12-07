@@ -130,6 +130,7 @@ Repos are `"owner/repo"`. Changes are `"chg_…"` or `"owner/repo#N"`, and work 
 | `read_ci_log` | a run's whole output, masked, a piece at a time (offset and limit, or the last `tail` bytes); call again from `next` to follow it | `GET …/ci/runs/{number}/log` |
 | `cancel_ci_run`, `rerun_ci_check` | stop a change's run; run its check again on the change's head (a fork's only after approve-run) | `POST …/ci/runs/{number}/cancel`, `POST …/rerun` |
 | `get_ci_usage` | what CI runs cost in a month: per repo and check, the provider's cost, roll's markup and the price | `GET /owners/{owner}/ci/usage`, `GET /repos/{owner}/{repo}/ci/usage` |
+| `list_ci_runners` | the owner's runners on their own machines, or the ones a repo's checks go to (what each may receive, the fallback) | `GET /owners/{owner}/ci/runners`, `GET /repos/{owner}/{repo}/ci/runners` |
 
 The agents tools (docs/code/agents.md) take `owner`, and a `machine` by id (`mch_…`) or name.
 Commands take an optional `id`, the idempotency key (a fresh one by default). Whatever the

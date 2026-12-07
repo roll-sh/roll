@@ -1038,7 +1038,7 @@ impl Runtime for Docker {
             }
             let tar = b.into_inner()?;
             if let Err(e) = self.copy_to(&spec.name, "/", Box::new(std::io::Cursor::new(tar))).await {
-                let _ = docker(&["rm", "-f", &spec.name]).await;
+                let _ = docker(&["rm", "-fv", &spec.name]).await;
                 return Err(e.context("writing its files"));
             }
         }
@@ -1478,7 +1478,7 @@ impl Runtime for Docker {
         let (s, e, r) = (format!("label={LABEL}={service}"), format!("label={LABEL}.env={env}"), format!("label={LABEL}.role=peer"));
         let Ok(listed) = docker(&["ps", "-a", "--filter", &s, "--filter", &e, "--filter", &r, "--format", "{{.Names}}"]).await else { return };
         for n in listed.lines().map(str::trim).filter(|n| !n.is_empty()) {
-            let _ = docker(&["rm", "-f", n]).await;
+            let _ = docker(&["rm", "-fv", n]).await;
         }
         // A closed environment's peer's way out goes with it.
         self.remove_network(&format!("{name}-out")).await;
@@ -1495,7 +1495,7 @@ impl Runtime for Docker {
         let (relays, others): (Vec<&str>, Vec<&str>) = on.lines().filter(|l| !l.trim().is_empty()).partition(|n| n.starts_with(super::links::NAME_PREFIX) || n.starts_with(super::egress::NAME_PREFIX));
         if others.is_empty() {
             for r in relays {
-                let _ = docker(&["rm", "-f", r]).await;
+                let _ = docker(&["rm", "-fv", r]).await;
             }
             let _ = docker(&["network", "rm", name]).await;
             if let Some(p) = &self.egress {
@@ -1570,8 +1570,41 @@ impl Runtime for Docker {
     }
 
     async fn exec_output(&self, name: &str, command: &str, timeout: Duration, max: usize) -> anyhow::Result<super::ExecOutput> {
+        self.exec_output_env(name, command, &[], timeout, max).await
+    }
+
+    async fn exec_output_env(&self, name: &str, command: &str, env: &[(&str, &str)], timeout: Duration, max: usize) -> anyhow::Result<super::ExecOutput> {
         use tokio::io::AsyncReadExt;
         anyhow::ensure!(name.starts_with(super::PREFIX), "{name} isn't a roll apps instance");
+        // Values through an env file (0600, removed once it ran), as a container's are: never in
+        // the docker CLI's arguments, and Docker's exec record keeps no environment.
+        let env_file = match env.is_empty() {
+            true => None,
+            false => {
+                let mut lines = String::new();
+                for (k, v) in env {
+                    anyhow::ensure!(!v.contains('\n'), "{k} has a line break, which an env file can't take");
+                    lines.push_str(&format!("{k}={v}\n"));
+                }
+                tokio::fs::create_dir_all(&self.scratch).await?;
+                let path = self.scratch.join(format!("exec-{}.env", crate::model::random(16)));
+                write_private(&path, lines.as_bytes()).await?;
+                Some(path)
+            }
+        };
+        struct Gone(Option<std::path::PathBuf>);
+        impl Drop for Gone {
+            fn drop(&mut self) {
+                if let Some(p) = self.0.take() {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
+        let _gone = Gone(env_file.clone());
+        let mut args: Vec<String> = vec!["exec".into(), "-i".into()];
+        if let Some(p) = &env_file {
+            args.extend(["--env-file".into(), p.display().to_string()]);
+        }
         // Killed in the container at its timeout, with everything it started: ending `docker exec`
         // here leaves the command running, and `timeout` kills only its own child. It runs in a
         // process group of its own (`setsid`, busybox's and util-linux's) that a watcher kills
@@ -1581,8 +1614,9 @@ impl Runtime for Docker {
         // of its own.
         let secs = timeout.as_secs().max(1).to_string();
         let wrap = r#"c=$(cat); if command -v setsid >/dev/null 2>&1; then setsid sh -c "$c" </dev/null & p=$!; setsid sh -c 'sleep "$0"; kill -9 -"$1"' "$0" "$p" >/dev/null 2>&1 & w=$!; else sh -c "$c" </dev/null & p=$!; (sleep "$0"; kill -9 "$p") >/dev/null 2>&1 & w=$!; fi; wait "$p"; r=$?; kill -9 -"$w" 2>/dev/null || kill -9 "$w" 2>/dev/null; exit "$r""#;
+        args.extend([name.to_string(), "sh".into(), "-c".into(), wrap.into(), secs]);
         let mut child = Command::new("docker")
-            .args(["exec", "-i", name, "sh", "-c", wrap, &secs])
+            .args(&args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1858,7 +1892,7 @@ impl Runtime for Docker {
     async fn reap_egress(&self, used: &super::egress::InUse) {
         let Some(p) = &self.egress else { return };
         for (network, digest) in p.reap(used) {
-            let _ = docker(&["rm", "-f", &super::egress::relay_name(&network, &digest)]).await;
+            let _ = docker(&["rm", "-fv", &super::egress::relay_name(&network, &digest)]).await;
         }
     }
 
@@ -2276,7 +2310,7 @@ async fn drop_dead_relays(key: &str) {
         let Ok(src) = docker(&["inspect", "-f", "{{range .Mounts}}{{.Source}}{{end}}", relay]).await else { continue };
         // Gone for certain: a directory this process may not read (another rolld's) is no proof.
         if !src.trim().is_empty() && matches!(std::fs::symlink_metadata(src.trim()), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
-            let _ = docker(&["rm", "-f", relay]).await;
+            let _ = docker(&["rm", "-fv", relay]).await;
         }
     }
 }
@@ -2433,7 +2467,7 @@ async fn metadata_probe(runtime: Option<&str>, pool: &super::subnets::NetworkPoo
     args.extend([VOLUME_IMAGE, "sh", "-c", METADATA_PROBE]);
     // Its image may need pulling first.
     let ran = docker_within(&args, Some(Duration::from_secs(300))).await;
-    let _ = docker(&["rm", "-f", &name]).await;
+    let _ = docker(&["rm", "-fv", &name]).await;
     let _ = docker(&["network", "rm", &name]).await;
     Ok(ran.context("the probe's container")?.lines().any(|l| l.trim() == "answered"))
 }
@@ -2443,7 +2477,7 @@ async fn remove_probes() {
     let label = format!("label={LABEL}=probe");
     if let Ok(ids) = docker(&["ps", "-aq", "--filter", &label]).await {
         for id in ids.lines().map(str::trim).filter(|l| !l.is_empty()) {
-            let _ = docker(&["rm", "-f", id]).await;
+            let _ = docker(&["rm", "-fv", id]).await;
         }
     }
     if let Ok(ids) = docker(&["network", "ls", "-q", "--filter", &label]).await {

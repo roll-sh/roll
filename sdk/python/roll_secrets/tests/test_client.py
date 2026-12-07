@@ -721,3 +721,53 @@ class AWatchAfterAFailedRead(unittest.TestCase):
         s["limited"] = False
         self.assertTrue(got[1].wait(5))
         self.assertGreaterEqual(s["reads"][-1] - s["refused"], 0.95)
+
+
+class Unresolved(BaseHTTPRequestHandler):
+    """A rolld whose first read after the digest moves has a problem (a link down for a moment), and
+    whose next read, the digest unchanged, resolves."""
+
+    state = {"digest": "d1", "broken": False}
+
+    def log_message(self, *_):
+        pass
+
+    def answer(self, body):
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(json.dumps(body).encode())
+
+    def do_GET(self):
+        self.answer({"digest": Unresolved.state["digest"]})
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        s = Unresolved.state
+        if s["broken"]:
+            s["broken"] = False
+            return self.answer({"values": {}, "problems": [{"key": "DB_PASSWORD", "problem": "the link didn't answer"}], "leases": [], "digest": s["digest"]})
+        self.answer({"values": {"DB_PASSWORD": "fake-" + s["digest"]}, "problems": [], "leases": [], "digest": s["digest"]})
+
+
+class AWatchAfterAChangeThatDidntResolve(unittest.TestCase):
+    def test_reads_it_again_though_the_digest_stays(self):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Unresolved)
+        threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
+        self.addCleanup(server.shutdown)
+        c = roll_secrets.Client(f"http://127.0.0.1:{server.server_address[1]}", "rlt_x", project="prj_1")
+        seen, errors, stop = [], [], threading.Event()
+        got = [threading.Event() for _ in range(2)]
+
+        def on_change(v):
+            seen.append(v.values["DB_PASSWORD"])
+            got[len(seen) - 1].set()
+
+        watching = threading.Thread(target=c.watch, args=("production", on_change), kwargs={"every": 0.05, "stop": stop, "on_error": errors.append})
+        watching.start()
+        self.addCleanup(watching.join)
+        self.addCleanup(stop.set)
+        self.assertTrue(got[0].wait(5))
+        Unresolved.state.update(digest="d2", broken=True)
+        self.assertTrue(got[1].wait(5), "the change was never read again")
+        self.assertEqual((seen, [e.code for e in errors]), (["fake-d1", "fake-d2"], ["unresolved"]))
