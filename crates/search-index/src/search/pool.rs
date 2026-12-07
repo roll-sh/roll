@@ -13,9 +13,13 @@
 //! warm workers.
 //! Jobs own everything they touch (`Arc`s), so no job outlives
 //! borrowed data; a job that panics is reported by the caller's result channel closing.
+//! Every job names its [`Kind`], and the time it spent queued is counted by kind ([`waits`]):
+//! one clock read at each end and a few relaxed atomic adds, no lock.
 
 use std::collections::VecDeque;
 use std::sync::OnceLock;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering::Relaxed;
 use std::thread::Thread;
 use std::time::{Duration, Instant};
 
@@ -25,6 +29,113 @@ use parking_lot::Mutex;
 pub const IDLE: Duration = Duration::from_secs(2);
 
 type Job = Box<dyn FnOnce() + Send + 'static>;
+
+/// What a pool job does, for its queue-time counters ([`waits`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// A search's slices, shards, k-NN segments or fetch units.
+    Search,
+    /// `_bulk` documents prepared ahead of the sequential loop.
+    BulkPrep,
+    /// `_bulk` items applied to their shards, one shard per index.
+    BulkApply,
+    /// A refresh broadcast to an index's shards.
+    Refresh,
+    /// Anything else (a response's gzip chunks).
+    Other,
+}
+
+impl Kind {
+    pub const ALL: [Kind; 5] = [Kind::Search, Kind::BulkPrep, Kind::BulkApply, Kind::Refresh, Kind::Other];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Search => "search",
+            Kind::BulkPrep => "bulk_prep",
+            Kind::BulkApply => "bulk_apply",
+            Kind::Refresh => "refresh",
+            Kind::Other => "other",
+        }
+    }
+}
+
+/// Queue-time buckets: bucket `b` counts waits of `[2^(b-1), 2^b)` µs (bucket 0: under 1 µs),
+/// the last everything from about 4 s.
+pub const WAIT_BUCKETS: usize = 24;
+
+/// One kind's counters, on cache lines of its own (workers of different kinds add at once).
+#[repr(align(128))]
+struct Counters {
+    jobs: AtomicU64,
+    wait_ns: AtomicU64,
+    buckets: [AtomicU64; WAIT_BUCKETS],
+    /// [`help_each_index`] calls, their indices, and the indices their calling thread ran
+    /// itself (all of them when every worker was busy).
+    calls: AtomicU64,
+    indices: AtomicU64,
+    inline: AtomicU64,
+}
+
+static COUNTERS: [Counters; 5] = [const { Counters::new() }; 5];
+
+impl Counters {
+    const fn new() -> Counters {
+        Counters {
+            jobs: AtomicU64::new(0),
+            wait_ns: AtomicU64::new(0),
+            buckets: [const { AtomicU64::new(0) }; WAIT_BUCKETS],
+            calls: AtomicU64::new(0),
+            indices: AtomicU64::new(0),
+            inline: AtomicU64::new(0),
+        }
+    }
+
+    fn of(k: Kind) -> &'static Counters {
+        &COUNTERS[k as usize]
+    }
+
+    fn waited(&self, d: Duration) {
+        let ns = d.as_nanos().min(u64::MAX as u128) as u64;
+        let b = (64 - (ns / 1000).leading_zeros() as usize).min(WAIT_BUCKETS - 1);
+        self.jobs.fetch_add(1, Relaxed);
+        self.wait_ns.fetch_add(ns, Relaxed);
+        self.buckets[b].fetch_add(1, Relaxed);
+    }
+}
+
+/// A kind's queue-time counters since the process started.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Waits {
+    pub jobs: u64,
+    /// Total time its jobs spent queued, enqueue to start.
+    pub wait_ns: u64,
+    /// Jobs by queue time (see [`WAIT_BUCKETS`]).
+    pub buckets: [u64; WAIT_BUCKETS],
+    /// Fan-outs ([`for_each_index`], [`help_each_index`]), their indices, and the indices the
+    /// calling thread ran itself.
+    pub calls: u64,
+    pub indices: u64,
+    pub inline: u64,
+}
+
+/// Every kind's queue-time counters, in [`Kind::ALL`] order.
+pub fn waits() -> Vec<(Kind, Waits)> {
+    Kind::ALL
+        .iter()
+        .map(|&k| {
+            let c = Counters::of(k);
+            let w = Waits {
+                jobs: c.jobs.load(Relaxed),
+                wait_ns: c.wait_ns.load(Relaxed),
+                buckets: std::array::from_fn(|b| c.buckets[b].load(Relaxed)),
+                calls: c.calls.load(Relaxed),
+                indices: c.indices.load(Relaxed),
+                inline: c.inline.load(Relaxed),
+            };
+            (k, w)
+        })
+        .collect()
+}
 /// Dropped by the worker once it is back in the pool (see [`execute_held`]).
 type Hold = Option<Box<dyn Send + 'static>>;
 
@@ -34,10 +145,19 @@ struct Pool {
     idle: Duration,
 }
 
+struct Queued {
+    job: Job,
+    hold: Hold,
+    sink: Option<crate::cpu::Sink>,
+    kind: Kind,
+    at: Instant,
+}
+
 #[derive(Default)]
 struct State {
-    /// Jobs with the CPU sink of the request that queued them ([`crate::cpu`]).
-    queue: VecDeque<(Job, Hold, Option<crate::cpu::Sink>)>,
+    /// Jobs with the CPU sink of the request that queued them ([`crate::cpu`]), their kind and
+    /// when they were queued.
+    queue: VecDeque<Queued>,
     threads: usize,
     /// Parked workers, most recently idle last: work goes to the top of the stack. A worker
     /// that just finished has a warm cache and a core still awake, while one parked for long
@@ -107,8 +227,8 @@ pub fn in_worker() -> bool {
 
 /// Runs `job` on a worker: the most recently idle one, a new one while under one per core,
 /// else the next free one.
-pub fn execute(job: Job) {
-    pool().execute(job, None);
+pub fn execute(kind: Kind, job: Job) {
+    pool().execute(kind, job, None);
 }
 
 /// [`execute`], and drops `hold` only once the worker that ran `job` is back in the pool
@@ -116,8 +236,8 @@ pub fn execute(job: Job) {
 /// jobs by a channel closing passes a sender clone here: when the channel closes, every
 /// worker of the search has re-parked, so the next search wakes the same warm threads
 /// instead of whichever parked earlier (results arrive before a worker gets back).
-pub fn execute_held(job: Job, hold: Box<dyn Send + 'static>) {
-    pool().execute(job, Some(hold));
+pub fn execute_held(kind: Kind, job: Job, hold: Box<dyn Send + 'static>) {
+    pool().execute(kind, job, Some(hold));
 }
 
 /// Runs `f(0)`, …, `f(n - 1)` on the calling thread and up to `helpers` pool workers, and
@@ -129,19 +249,19 @@ pub fn execute_held(job: Job, hold: Box<dyn Send + 'static>) {
 /// index left and never touches `f`, so the pointer is never used once this returns. The
 /// caller claims indices too, so the call completes even when every worker is busy with
 /// searches (it then runs everything itself). Inside a worker, everything runs inline.
-pub fn for_each_index(n: usize, helpers: usize, f: &(dyn Fn(usize) + Sync)) {
+pub fn for_each_index(kind: Kind, n: usize, helpers: usize, f: &(dyn Fn(usize) + Sync)) {
     if in_worker() {
         (0..n).for_each(f);
         return;
     }
-    help_each_index(n, helpers, f);
+    help_each_index(kind, n, helpers, f);
 }
 
 /// [`for_each_index`], also inside a pool worker (a shard's query phase that runs on a worker
 /// splits into segment slices this way). It cannot deadlock: a thread only ever waits for
 /// indices another thread has claimed and is running, never for one still queued, and a
 /// claimed index only waits on work nested inside it, so every wait ends.
-pub fn help_each_index(n: usize, helpers: usize, f: &(dyn Fn(usize) + Sync)) {
+pub fn help_each_index(kind: Kind, n: usize, helpers: usize, f: &(dyn Fn(usize) + Sync)) {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     if n == 0 {
@@ -163,13 +283,15 @@ pub fn help_each_index(n: usize, helpers: usize, f: &(dyn Fn(usize) + Sync)) {
     unsafe impl Send for Shared {}
     unsafe impl Sync for Shared {}
     impl Shared {
-        /// Claims and runs indices until none is left.
-        fn drain(&self) {
+        /// Claims and runs indices until none is left; returns how many it ran.
+        fn drain(&self) -> usize {
+            let mut ran = 0;
             loop {
                 let i = self.next.fetch_add(1, Ordering::AcqRel);
                 if i >= self.n {
-                    return;
+                    return ran;
                 }
+                ran += 1;
                 // SAFETY: `i < n` was claimed before the caller saw `done == n`, so the caller
                 // is still waiting and `f` is alive.
                 let f = unsafe { &*self.f };
@@ -190,9 +312,15 @@ pub fn help_each_index(n: usize, helpers: usize, f: &(dyn Fn(usize) + Sync)) {
     let shared = Arc::new(Shared { f, n, next: AtomicUsize::new(0), done: Mutex::new((0, None)), caller: std::thread::current() });
     for _ in 0..helpers.min(n - 1) {
         let s = shared.clone();
-        execute(Box::new(move || s.drain()));
+        execute(kind, Box::new(move || {
+            s.drain();
+        }));
     }
-    shared.drain();
+    let mine = shared.drain();
+    let c = Counters::of(kind);
+    c.calls.fetch_add(1, Relaxed);
+    c.indices.fetch_add(n as u64, Relaxed);
+    c.inline.fetch_add(mine as u64, Relaxed);
     loop {
         let mut d = shared.done.lock();
         if d.0 == n {
@@ -217,11 +345,12 @@ impl Pool {
         Pool { state: Mutex::new(State::default()), max, idle }
     }
 
-    fn execute(&'static self, job: Job, hold: Hold) {
+    fn execute(&'static self, kind: Kind, job: Job, hold: Hold) {
         // The job's CPU is charged to the request that queued it.
         let sink = crate::cpu::current();
+        let at = Instant::now();
         let mut st = self.state.lock();
-        st.queue.push_back((job, hold, sink));
+        st.queue.push_back(Queued { job, hold, sink, kind, at });
         if let Some((_, t)) = st.idle.pop() {
             drop(st);
             t.unpark();
@@ -239,11 +368,12 @@ impl Pool {
                 let mut st = self.state.lock();
                 st.threads -= 1;
                 if st.threads == 0
-                    && let Some((j, h, sink)) = st.queue.pop_front()
+                    && let Some(q) = st.queue.pop_front()
                 {
                     drop(st);
-                    crate::cpu::charge(sink, j);
-                    drop(h);
+                    Counters::of(q.kind).waited(q.at.elapsed());
+                    crate::cpu::charge(q.sink, q.job);
+                    drop(q.hold);
                 }
             }
         }
@@ -254,8 +384,9 @@ impl Pool {
         let mut st = self.state.lock();
         let mut hold: Hold = None;
         loop {
-            if let Some((job, h, sink)) = st.queue.pop_front() {
+            if let Some(Queued { job, hold: h, sink, kind, at }) = st.queue.pop_front() {
                 drop(st);
+                Counters::of(kind).waited(at.elapsed());
                 // The previous job's hold goes once this worker has its next job.
                 drop(hold.take());
                 // A panicking job only drops its result sender; the worker carries on.
@@ -300,7 +431,7 @@ mod tests {
     fn run_held<T: Send + 'static>(p: &'static Pool, job: impl FnOnce() -> T + Send + 'static) -> T {
         let (tx, rx) = std::sync::mpsc::channel();
         let held = tx.clone();
-        p.execute(Box::new(move || tx.send(job()).unwrap()), Some(Box::new(held)));
+        p.execute(Kind::Other, Box::new(move || tx.send(job()).unwrap()), Some(Box::new(held)));
         let v = rx.recv().unwrap();
         // Closed only when the hold drops too.
         assert!(rx.recv().is_err());
@@ -315,7 +446,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel::<()>();
         for _ in 0..2 {
             let (g, h) = (gate.clone(), tx.clone());
-            p.execute(Box::new(move || {
+            p.execute(Kind::Other, Box::new(move || {
                 g.wait();
             }), Some(Box::new(h)));
         }
@@ -349,6 +480,7 @@ mod tests {
         for i in 0..200 {
             let (done, tx) = (done.clone(), tx.clone());
             p.execute(
+                Kind::Other,
                 Box::new(move || {
                     if i % 50 == 7 {
                         panic!("job {i}");
@@ -375,7 +507,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         for _ in 0..4 {
             let tx = tx.clone();
-            p.execute(Box::new(move || tx.send(()).unwrap()), None);
+            p.execute(Kind::Other, Box::new(move || tx.send(()).unwrap()), None);
         }
         for _ in 0..4 {
             rx.recv().unwrap();
@@ -392,7 +524,7 @@ mod tests {
     fn global_pool_runs_held_jobs() {
         let (tx, rx) = std::sync::mpsc::channel();
         let held = tx.clone();
-        execute_held(Box::new(move || tx.send(in_worker()).unwrap()), Box::new(held));
+        execute_held(Kind::Other, Box::new(move || tx.send(in_worker()).unwrap()), Box::new(held));
         assert!(rx.recv().unwrap());
         assert!(rx.recv().is_err());
     }
@@ -403,7 +535,7 @@ mod tests {
         for n in [0usize, 1, 2, 7, 64, 1000] {
             let hits: Vec<AtomicUsize> = (0..n).map(|_| AtomicUsize::new(0)).collect();
             let threads = Mutex::new(std::collections::HashSet::new());
-            for_each_index(n, 8, &|i| {
+            for_each_index(Kind::Other, n, 8, &|i| {
                 hits[i].fetch_add(1, Ordering::Relaxed);
                 threads.lock().insert(std::thread::current().id());
                 if n == 1000 {
@@ -422,7 +554,7 @@ mod tests {
     fn for_each_index_resumes_panics() {
         let done = AtomicUsize::new(0);
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            for_each_index(50, 4, &|i| {
+            for_each_index(Kind::Other, 50, 4, &|i| {
                 if i == 17 {
                     panic!("index 17");
                 }

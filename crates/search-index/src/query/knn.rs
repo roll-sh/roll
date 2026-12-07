@@ -233,7 +233,7 @@ fn run_segments<T: Sync>(tasks: &[T], f: &(dyn Fn(&T) -> Vec<(u32, f32)> + Sync)
     }
     let slots: Vec<parking_lot::Mutex<Vec<(u32, f32)>>> = tasks.iter().map(|_| parking_lot::Mutex::new(Vec::new())).collect();
     let helpers = pool::physical_cores().saturating_sub(1).min(tasks.len() - 1);
-    pool::help_each_index(tasks.len(), helpers, &|i| *slots[i].lock() = f(&tasks[i]));
+    pool::help_each_index(pool::Kind::Search, tasks.len(), helpers, &|i| *slots[i].lock() = f(&tasks[i]));
     slots.into_iter().map(|m| m.into_inner()).collect()
 }
 

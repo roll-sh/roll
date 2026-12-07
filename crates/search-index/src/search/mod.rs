@@ -1345,7 +1345,7 @@ impl Searcher {
             // for a slice that hasn't started.
             type Slot<C> = parking_lot::Mutex<(Option<C>, Option<Result<()>>)>;
             let slots: Vec<Slot<M::C>> = collectors.into_iter().map(|c| parking_lot::Mutex::new((Some(c), None))).collect();
-            pool::help_each_index(slices.len(), slices.len() - 1, &|i| {
+            pool::help_each_index(pool::Kind::Search, slices.len(), slices.len() - 1, &|i| {
                 let mut slot = slots[i].lock();
                 let mut c = slot.0.take().expect("each slice runs once");
                 let r = search_partitions(&slices[i], w.as_ref(), &mut c, ctl);
@@ -1432,6 +1432,7 @@ fn run_slices<C: Collector + Send + 'static>(
     for (i, (parts, mut c)) in slices.zip(collectors).enumerate() {
         let (w, ctl, tx, hold) = (w.clone(), ctl.clone(), tx.clone(), tx.clone());
         pool::execute_held(
+            pool::Kind::Search,
             Box::new(move || {
                 let r = search_partitions(&parts, w.as_ref(), &mut c, &ctl).map(|_| c);
                 let _ = tx.send((i + 1, r));

@@ -134,12 +134,13 @@ def main(out, label):
     probes, done = [], threading.Event()
     pt = threading.Thread(target=lambda: probes.extend(probe(0, done)))
     pt.start()
+    t_busy = time.time()
     n, s = bulk_phase(RATE, BUSY_S)
     done.set()
     pt.join()
     stop_ext.set()
     after = stats(conn)
-    res["busy"] = {**summary(probes), "docs_s": round(n / s), "segs_end": after["segs"],
+    res["busy"] = {**summary(probes), "docs_s": round(n / s), "t0": t_busy, "t1": t_busy + s, "segs_end": after["segs"],
                    "refreshes": after["refreshes"] - before["refreshes"], "refresh_ms": after["refresh_ms"] - before["refresh_ms"]}
     res["idle_after"] = summary(probe(IDLE_S))
     res["load_end"] = load()

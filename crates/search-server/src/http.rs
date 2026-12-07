@@ -972,7 +972,7 @@ fn gzip_chunked(body: &[u8], chunk: usize, helpers: usize) -> Option<Vec<u8>> {
     let parts: Vec<&[u8]> = body.chunks(chunk).collect();
     type Part = parking_lot::Mutex<Option<(Vec<u8>, flate2::Crc)>>;
     let outs: Vec<Part> = (0..parts.len()).map(|_| parking_lot::Mutex::new(None)).collect();
-    search_index::search::pool::for_each_index(parts.len(), helpers.min(parts.len() - 1), &|i| {
+    search_index::search::pool::for_each_index(search_index::search::pool::Kind::Other, parts.len(), helpers.min(parts.len() - 1), &|i| {
         let deflated = deflate_part(parts[i], i + 1 == parts.len());
         let mut crc = flate2::Crc::new();
         crc.update(parts[i]);
