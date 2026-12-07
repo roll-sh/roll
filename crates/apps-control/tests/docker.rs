@@ -603,12 +603,13 @@ async fn a_layout_missing_a_layer_puts_no_image_in_the_daemon() {
     let blob = dir.path().join("blobs/sha256").join(layer.strip_prefix("sha256:").unwrap());
     let kept = std::fs::read(&blob).unwrap();
     std::fs::remove_file(&blob).unwrap();
-    let missing = apps_control::runtime::layout::into_daemon(dir.path(), &manifest, &tag, Duration::from_secs(120)).await;
-    assert!(missing.is_err(), "a pull missing a layer succeeded");
+    let missing = apps_control::runtime::layout::into_daemon(dir.path(), &manifest, &tag, Duration::from_secs(120), &Default::default()).await;
+    // The image's own failure (the registry was reached): it doesn't count against the node.
+    assert!(matches!(missing, Err(apps_control::runtime::layout::PullError::Image(_))), "a pull missing a layer: {missing:?}");
     assert!(docker(&["image", "inspect", &tag]).await.is_err(), "{tag} was made without its layer");
     assert_eq!(pulls().await, left, "the failed pull left an image under its own name");
     std::fs::write(&blob, kept).unwrap();
-    apps_control::runtime::layout::into_daemon(dir.path(), &manifest, &tag, Duration::from_secs(120)).await.unwrap();
+    apps_control::runtime::layout::into_daemon(dir.path(), &manifest, &tag, Duration::from_secs(120), &Default::default()).await.unwrap();
     let layers = docker(&["image", "inspect", "-f", "{{json .RootFS.Layers}}", &tag]).await;
     let _ = docker(&["image", "rm", &tag]).await;
     assert_eq!(layers.unwrap(), json!([diff_id]).to_string());

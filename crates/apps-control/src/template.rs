@@ -399,8 +399,7 @@ else d.createUser({ user: e.ROLL_USER, pwd: e.ROLL_PASSWORD, roles: was ? was.ro
 
 /// [`Template::converge`]'s: root signed in with this environment's password, else the backup's
 /// environment's, then given this environment's; the app user as [`MONGODB_GRANT`] makes it.
-const MONGODB_CONVERGE: &str = concat!(
-    "mongosh --quiet --norc mongodb://127.0.0.1:27017/admin --eval '
+const MONGODB_CONVERGE: &str = "mongosh --quiet --norc mongodb://127.0.0.1:27017/admin --eval '
 const e = process.env;
 const a = db.getSiblingDB(\"admin\");
 let ok = false;
@@ -417,8 +416,7 @@ const was = e.ROLL_OLD_USER ? d.getUser(e.ROLL_OLD_USER) : null;
 if (d.getUser(e.ROLL_USER)) d.updateUser(e.ROLL_USER, { pwd: e.ROLL_PASSWORD });
 else d.createUser({ user: e.ROLL_USER, pwd: e.ROLL_PASSWORD, roles: was ? was.roles : [{ role: \"readWrite\", db: e.ROLL_DB }] });
 }
-'"
-);
+'";
 
 const MONGODB_DROP: &str = mongosh!("if (e.ROLL_DROP_USER && d.getUser(e.ROLL_DROP_USER)) d.dropUser(e.ROLL_DROP_USER);\n");
 

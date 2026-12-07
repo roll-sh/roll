@@ -1856,12 +1856,19 @@ impl Runtime for Docker {
             }
         }
         let ours: std::collections::HashSet<String> = projects.iter().map(|p| build_network_name(p)).collect();
-        // The OCI layouts of builders of no project (this home's only).
+        // The OCI layouts of builders of no project (this home's only), and those no build used
+        // for a day (a build touches its own as it starts).
         if let Ok(listed) = std::fs::read_dir(layouts_beside(&self.scratch)) {
             for d in listed.filter_map(|e| e.ok()) {
                 let name = d.file_name().to_string_lossy().into_owned();
                 if !builders.contains(&name) && !ours.contains(&name) {
                     let _ = std::fs::remove_dir_all(d.path());
+                    continue;
+                }
+                for l in std::fs::read_dir(d.path()).into_iter().flatten().filter_map(|e| e.ok()) {
+                    if l.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > LAYOUT_IDLE) {
+                        let _ = std::fs::remove_dir_all(l.path());
+                    }
                 }
             }
         }
@@ -2572,8 +2579,15 @@ impl DockerBuilder {
         self
     }
 
-    /// A layout of `builder`'s no other build holds, and its hold.
+    /// A layout of `builder`'s no other build holds, and its hold; touched, so the sweep
+    /// ([`LAYOUT_IDLE`]) leaves it be while it's used.
     fn layout(&self, root: &std::path::Path, builder: &str) -> (PathBuf, tokio::sync::OwnedMutexGuard<()>) {
+        let (dir, hold) = self.free_layout(root, builder);
+        let _ = std::fs::create_dir_all(&dir).and_then(|_| std::fs::File::open(&dir)?.set_modified(std::time::SystemTime::now()));
+        (dir, hold)
+    }
+
+    fn free_layout(&self, root: &std::path::Path, builder: &str) -> (PathBuf, tokio::sync::OwnedMutexGuard<()>) {
         let mut held = self.held.lock();
         let all = held.entry(builder.to_string()).or_default();
         for (i, m) in all.iter().enumerate() {
@@ -2593,14 +2607,33 @@ pub fn layouts_beside(scratch: &std::path::Path) -> PathBuf {
     scratch.with_file_name("layouts")
 }
 
-/// The most a layout keeps: past it, every blob but the last image's goes after its pull.
-const LAYOUT_MAX: u64 = 1 << 30;
+/// A layout no build used for this long goes in the build networks' sweep (a project that
+/// stopped deploying keeps none).
+const LAYOUT_IDLE: Duration = Duration::from_secs(24 * 3600);
 
-/// Pulls from loopback that failed one after another; at [`LOOPBACK_GIVE_UP`] this process
-/// builds with `--load` only (a daemon that can't reach this host's loopback in a way
-/// [`loopback_pulls`] couldn't tell).
+/// Pulls from loopback whose registry got no request, one after another (the daemon couldn't
+/// reach this host's loopback in a way [`loopback_pulls`] couldn't tell; a failure of the image's
+/// own doesn't count); at [`LOOPBACK_GIVE_UP`] this process builds with `--load` for
+/// [`LOOPBACK_COOLDOWN`], then tries again.
 static LOOPBACK_FAILED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 const LOOPBACK_GIVE_UP: u32 = 3;
+/// Until when (unix ms) builds use `--load` only.
+static LOOPBACK_OFF_UNTIL: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+const LOOPBACK_COOLDOWN: Duration = Duration::from_secs(600);
+
+/// Whether loopback pulls are off now, after failures ([`LOOPBACK_GIVE_UP`]).
+fn loopback_off() -> bool {
+    code_sql::now_ms() < LOOPBACK_OFF_UNTIL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A loopback pull the registry never saw: the third in a row turns them off for a while.
+fn loopback_unreached() {
+    if LOOPBACK_FAILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1 >= LOOPBACK_GIVE_UP {
+        LOOPBACK_FAILED.store(0, std::sync::atomic::Ordering::Relaxed);
+        LOOPBACK_OFF_UNTIL.store(code_sql::now_ms() + LOOPBACK_COOLDOWN.as_millis() as i64, std::sync::atomic::Ordering::Relaxed);
+        tracing::warn!(minutes = LOOPBACK_COOLDOWN.as_secs() / 60, "apps: the daemon didn't reach the loopback registry three times in a row: images go in with --load for a while");
+    }
+}
 
 /// Whether the daemon can pull from a registry on this host's 127.0.0.1 over plain HTTP: it's on
 /// a local socket ([`Engine::local`]; not a remote host), it isn't rootless (its network
@@ -2709,9 +2742,12 @@ impl Builder for DockerBuilder {
         // `--load` (the whole image as a tarball) otherwise, and again for a build whose pull
         // failed.
         let mut layout = match (&job.egress, &self.layouts) {
-            (Some(e), Some(root)) if LOOPBACK_FAILED.load(std::sync::atomic::Ordering::Relaxed) < LOOPBACK_GIVE_UP && loopback_pulls().await => Some(self.layout(root, &e.builder)),
+            (Some(e), Some(root)) if !loopback_off() && loopback_pulls().await => Some(self.layout(root, &e.builder)),
             _ => None,
         };
+        // One timeout for the build, whether it's sent again with `--load` or not.
+        let deadline = tokio::time::Instant::now() + job.timeout;
+        let mut again = false;
         loop {
             let mut cmd = Command::new("docker");
             cmd.env_clear();
@@ -2796,7 +2832,8 @@ impl Builder for DockerBuilder {
             if let Some(v) = &job.layers {
                 cmd.env(apps_build::LAYERS_ARG, v).arg("--build-arg").arg(apps_build::LAYERS_ARG);
             }
-            if job.no_cache {
+            // (Sent again with `--load`, the build is the one just made: all of it cached.)
+            if job.no_cache && !again {
                 cmd.args(["--no-cache", "--pull"]);
             }
             let mut child = cmd
@@ -2811,7 +2848,7 @@ impl Builder for DockerBuilder {
             let err = tokio::spawn(pump(child.stderr.take().expect("piped"), log.clone()));
             let status = tokio::select! {
                 s = child.wait() => s?,
-                _ = tokio::time::sleep(job.timeout) => {
+                _ = tokio::time::sleep_until(deadline) => {
                     let _ = child.kill().await;
                     bail!("the build took longer than {} minutes", job.timeout.as_secs() / 60);
                 }
@@ -2827,24 +2864,28 @@ impl Builder for DockerBuilder {
             if let Some((dir, _)) = &layout {
                 let began = std::time::Instant::now();
                 let pulled = match image_digest(&std::fs::read(&metadata).unwrap_or_default()) {
-                    Some(root) => super::layout::into_daemon(dir, &root, &job.tag, Duration::from_secs(600)).await,
-                    None => Err(anyhow::anyhow!("the build's metadata names no image")),
+                    Some(root) => super::layout::into_daemon(dir, &root, &job.tag, Duration::from_secs(600), &cancel).await,
+                    None => Err(super::layout::PullError::Image(anyhow::anyhow!("the build's metadata names no image"))),
                 };
                 match pulled {
                     Ok((keep, sent)) => {
                         LOOPBACK_FAILED.store(0, std::sync::atomic::Ordering::Relaxed);
                         log.line(format!("pulled the image into Docker from the builder's layout in {} ms ({:.1} MB it didn't have)", began.elapsed().as_millis(), sent as f64 / 1e6));
                         let dir = dir.clone();
-                        let _ = tokio::task::spawn_blocking(move || super::layout::prune(&dir, &keep, LAYOUT_MAX)).await;
+                        let _ = tokio::task::spawn_blocking(move || super::layout::prune(&dir, &keep)).await;
                     }
+                    Err(super::layout::PullError::Canceled) => bail!("canceled"),
                     Err(e) => {
                         // A layout that let a pull down goes whole; the image comes from the builder's
                         // cache again, sent with `--load`.
-                        LOOPBACK_FAILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        tracing::warn!(error = %format!("{e:#}"), "apps: an image couldn't be pulled from its builder's layout");
-                        log.line(format!("the image couldn't be pulled into Docker from the builder's layout ({e:#}): sending it whole"));
+                        if matches!(e, super::layout::PullError::Unreached(_)) {
+                            loopback_unreached();
+                        }
+                        tracing::warn!(error = %e, "apps: an image couldn't be pulled from its builder's layout");
+                        log.line(format!("the image couldn't be pulled into Docker from the builder's layout ({e}): sending it whole"));
                         let _ = std::fs::remove_dir_all(dir);
                         layout = None;
+                        again = true;
                         continue;
                     }
                 }
