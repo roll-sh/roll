@@ -29820,6 +29820,92 @@ part's processes each run once were not measured on PostgreSQL and are not count
 by the executor's shape they would be, as a plain Hash's input is. The cases above that vary on
 PostgreSQL itself stay the engine's one count.
 
+## Sorts and groupings, round 33: integer arithmetic keys computed in 64 bits; where the 100,000 groups and the int sort's merge spend (`cand/a362-25`, agent 362)
+
+`cand/a362-25`: one code commit, one tests commit and this section; BENCH "Sorts and groupings, round 33" has
+the table. The coordinator asked for the 100,000-group query's profile and its levers before
+anything was built (3.72x pgrust after round 32), then the int sort's merge.
+
+**The 100,000 groups by part** (`SELECT a % 100000, count(*), sum(c) ... GROUP BY 1` over 1M
+rows, round 32's build, 2.241 G; instructions:upp with LBR stacks): the scan making each row
+a vector 0.98 G (`Decode::row_with` and `decode_row_need_spare` 0.48, the chunk reader 0.24,
+`run_rows` 0.12, `ScanNode::next` / `next_par` 0.18 a row at a time), the key's kernel 0.26
+(`K::num` 0.20 of it), the allocator and the rows' drops 0.22, feeding the aggregates 0.12,
+hashing, comparing and the table's model 0.15, the spill's model 0.01, samples at unmapped
+addresses 0.40 (11 to 19% of every profile of this build, with a non-precise event too: not
+resolved). The levers sent, by size: (1) the aggregation reading the scan's batches of the
+columns it reads, no vector a row (about -0.5 to -0.6 G; written as a prototype, not in this
+candidate); (2) the integer kernels in 64 bits (this candidate); (3) a single integer key
+looked up by its number on the row path (about -0.08 G); (4) the aggregates' feeders made
+once (about -0.05 G).
+
+**What changed** (`exec/kernel.rs` only; agent 351 agreed). `K::num` gave an integer
+operator's value as an exact 128-bit number and a scale: three calls for `a % 100000` (the
+operator and its two operands), each returning the number through memory, with the range
+checks and conversions between them: 204 instructions a row. `K::int` computes the same in
+64 bits: `Cols::int` reads a column the row has as an int2, int4 or int8 value (a row that
+isn't values, agent 356's lazy rows, answers "ask `num`": those paths run the code they
+ran), `IntOp::apply64` is `apply`'s arithmetic on i64 (a sum, difference or product past an
+int8 is past its result type too; `%` was in 64 bits already), and `K::run`'s integer arm
+tries it before `num`. A column or a constant operand is read in place, not through a call.
+
+**PostgreSQL's errors and edges stay the evaluator's.** The kernel computes a value or says
+"not computed"; an overflow of the result type and a zero divisor are not computed, and
+`eval` then raises PostgreSQL's error as before (`smallint out of range`, `integer out of
+range`, `bigint out of range`, `division by zero`, each with its routine). The smallest value
+`% -1` is 0 at each width (`wrapping_rem`). `/` is not a kernel operator: the smallest value
+`/ -1` raises as it did.
+
+**Checks.** Unit test `an_integer_operator_in_64_bits_is_the_128_bit_one`: `apply64` equals
+`apply` for every operator and result type over each type's limits and their neighbours.
+Golden `a362_row_kernels` (recorded from PostgreSQL 18.6): + a table with each type's limits
+in its rows: the values at the limits, `% -1`, mixed widths, 34 statements that raise (14
+bigint, 8 integer and 6 smallint out of range, 6 division by zero; `+ - *` for each type and
+mix, `%` by zero, the smallest value `/ -1`), as a projection's outputs, a grouping's keys
+(aggregated row by row) and a sort's keys. Checked quick-check on the tests commit's tree (`5e47741565`, before its message was
+completed), on origin `0d1aa5205e`: all ok (450 tests in 10 binaries, the same under
+`verify-checked`, regress 51148/51150 with none newly differing, isolation 1647/1648, pg_dump
+14609). Mutants,
+each failing the golden: an int4 result past its range given; an int2 one; a sum, a
+difference and a product past an int8 wrapping; a zero divisor giving 0; a NULL operand
+giving 0. The wrapping sum passed the golden as first written (its int8 sums were
+projections' outputs only, in statements that didn't reach the 64-bit path): the tests commit
+adds int8 sums, differences and products as grouping and sort keys.
+
+**A quick-check that tested another tree.** The first quick-check of this candidate said all
+ok, but its plain test stage had run a unit-test binary of another commit (its log had a test
+that only the merge cuts' commit holds). The chain built in two worktrees over one target
+directory; cargo's artifact names don't hold the worktree's path, and a source older than an
+artifact the other worktree built counts as fresh. The chain now touches the crate's root
+after every checkout (`~/.cache/a362/chain9.sh`); the quick-check above is the rerun, which
+compiled (792 s). `cand/a362-24`'s gate was gone over for this: its quick-check compiled
+(1154 s) and each of its golden and mutant steps followed a checkout that changed sources.
+
+**Found on the way.** The first version recursed without end on an operand that is neither a
+column, a constant nor an integer operator (`K::int` asked itself); the golden's first run
+overflowed the stack. Such an operand now answers "ask `num`".
+
+**Measured** (BENCH; plain dist b25 = `acf4271d63` against n27 = the change on it): 135
+instructions less for every row whose key or output is integer arithmetic. The 100,000 groups
+2.246 -> 2.110 G (-6.0%; 3.72x -> 3.49x pgrust's 0.604), `ORDER BY a % 1000, c DESC` -2.8%
+(all rows) and -4.5% (LIMIT 10), the window query -1.7%, sorts without arithmetic 0.00%,
+TPC-H SF1's 22 65.554 -> 65.535 G with every hash equal.
+
+**The int sort's merge by part** (`SELECT a ... ORDER BY a OFFSET 999999`, 2.385 G, external
+merge; no build was asked before a report). The merge's output 0.69 G: its heap's
+replace-top with the bookkeeping around it 0.33, each tape row decoded into a vector 0.19,
+that row's key packed again from its values 0.115, the row the OFFSET discards dropped 0.05.
+Building the runs 0.63 (sorting the packed keys 0.29, pushing rows and keys 0.20, writing
+0.07). The scan and projection feeding the sort 0.55. Unmapped 0.20. The vector a row is the
+`Node::next` interface's: only rows an OFFSET discards could go without one, and that was
+not built. Two cuts that help every external sort are written for the next candidate: one
+integer key packed at once (`fastsort::Packer::key`), and the final merge taking the row
+alone by the packed keys (`extsort::Merge::next`).
+
+**Left.** Lever 1's prototype (agents 352 and 360 agreed to `ScanNode::next_flat` and
+`ParScan::next_flat`; 352 reviews the scan.rs lines before a push). Levers 3 and 4 if they
+still show after it.
+
 ## An Incremental Sort under a LIMIT as nodeIncrementalSort and tuplesort run it (`cand/a362-24`, agent 362)
 
 `cand/a362-24`: two code commits and this section (`cand/a362-22` was the first of them alone; it was not landed, its cost on large bounds measured first: below). The coordinator asked for the bounded sorts of an Incremental Sort checked

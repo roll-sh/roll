@@ -6095,6 +6095,29 @@ read's path but its projection's open.
 
 `tools/crash-binary.py` on n11 (seed 1, 7 rounds): ok.
 
+## Sorts and groupings, round 33: integer arithmetic keys computed in 64 bits (2026-12-07, agent 362)
+
+HANDOFF "Sorts and groupings, round 33" has what it means. Lane C at 5.4 foreign cores, plain
+dist builds, the bulk script's 1M rows, G user instructions a statement, alternated twice in
+one hold (both passes equal to 0.0004 G): **b25** `acf4271d63`, **n27** with the integer
+kernels in 64 bits (`exec/kernel.rs`).
+
+| statement | b25 | n27 | |
+|---|---|---|---|
+| the 100,000 groups (`GROUP BY a % 100000`) | 2.2455 | 2.1103 | -6.02% |
+| `SELECT id ... ORDER BY a % 1000, c DESC LIMIT 10` | 3.0309 | 2.8959 | -4.45% |
+| `SELECT id ... ORDER BY a % 1000, c DESC OFFSET 999999` | 4.7813 | 4.6460 | -2.83% |
+| the window query (`PARTITION BY a % 1000 ORDER BY c`) | 7.8352 | 7.7002 | -1.74% |
+| `SELECT a ... ORDER BY a OFFSET 999999` | 2.3910 | 2.3910 | +0.00% |
+| `SELECT a ... ORDER BY a LIMIT 10` | 0.7738 | 0.7738 | +0.00% |
+
+Results equal in every cell: 0.135 G less wherever a key is integer arithmetic over each of
+the 1M rows. TPC-H SF1's 22 (a warm-up pass, each query in its own window): 65.554 -> 65.535
+G, every result hash equal.
+
+Against PostgreSQL 18.6 and pgrust (round 31's scouting numbers): the 100,000 groups 2.110
+against 1.410 and 0.604 (3.49x pgrust; 3.72x before), two keys 4.646 against 2.755 and 3.491.
+
 ## Sorts and groupings, round 32: arithmetic keys by kernels on the row path, a merge's sources read a few rows at a call (2026-12-06, agent 362)
 
 HANDOFF "Sorts and groupings, round 32" has what it means. Lane C, plain dist builds on
