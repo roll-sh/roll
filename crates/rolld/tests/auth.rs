@@ -984,8 +984,20 @@ async fn mcp_search_with_a_project_token() {
     assert_eq!(s, 403, "a cluster in another project: {refused}");
     // The web crawler's site verifications are the cluster's: its project's write starts, checks
     // and drops one there (the check finds no record and says so), and another project's
-    // cluster refuses all three.
-    let (s, v) = tool("search_verify_site", serde_json::json!({ "cluster": "ada-alpha", "domain": "ada-alpha.invalid" })).await;
+    // cluster refuses all three. A check looks a name up outside roll, so after the documents
+    // read above the flow guard would ask a person (docs/mcp.md, "Flow guard"): a token of hers
+    // that has read nothing makes these calls.
+    let rules = serde_json::json!([{ "product": "search", "resources": [{ "project": alpha }], "actions": { "read": "allow", "write": "allow" } }]);
+    let sites = as_ada(reqwest::Method::POST, "/v1/access/tokens".into(), serde_json::json!({ "name": "sites", "rules": rules })).await["token"].as_str().unwrap().to_string();
+    let site_tool = |name: &'static str, arguments: serde_json::Value| {
+        let req = http.post(format!("{api}/v1/mcp")).bearer_auth(&sites).header("accept", "application/json").json(&serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": arguments } }));
+        async move {
+            let v: serde_json::Value = req.send().await.unwrap().json().await.unwrap();
+            let r = v["result"].clone();
+            (r["structuredContent"]["http_status"].as_u64().unwrap_or(if r["isError"] == true { 0 } else { 200 }), r)
+        }
+    };
+    let (s, v) = site_tool("search_verify_site", serde_json::json!({ "cluster": "ada-alpha", "domain": "ada-alpha.invalid" })).await;
     assert_eq!(s, 200, "{v}");
     let site = v["structuredContent"]["site"].as_str().unwrap_or_else(|| panic!("{v}")).to_string();
     for (name, cluster, want) in [("search_check_site_verification", "ada-alpha", 200), ("search_delete_site_verification", "ada-alpha", 200), ("search_verify_site", other.as_str(), 403), ("search_check_site_verification", other.as_str(), 403), ("search_delete_site_verification", other.as_str(), 403)] {
@@ -993,7 +1005,7 @@ async fn mcp_search_with_a_project_token() {
             "search_verify_site" => serde_json::json!({ "cluster": cluster, "domain": "ada-alpha.invalid" }),
             _ => serde_json::json!({ "cluster": cluster, "site": site }),
         };
-        assert_eq!(tool(name, args).await.0, want, "{name} on {cluster}");
+        assert_eq!(site_tool(name, args).await.0, want, "{name} on {cluster}");
     }
     // Refused as the gate refuses (never a 404 or an empty answer): what's missing, and where the
     // person can allow it.
