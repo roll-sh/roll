@@ -515,20 +515,27 @@ impl Apps {
     /// Follow `made` (environment, deployment) until none is queued or in progress, for
     /// [`FOLLOW`] at most: their states then.
     async fn follow(self: &Arc<Self>, service: &str, made: &[(String, String)]) -> Result<Vec<Redeployed>> {
+        let made: Vec<(String, String, String)> = made.iter().map(|(env, id)| (service.to_string(), env.clone(), id.clone())).collect();
+        Ok(self.follow_all(&made).await?.into_iter().map(|(_, d)| d).collect())
+    }
+
+    /// [`Apps::follow`] of deployments (service, environment, deployment) of several services.
+    pub(crate) async fn follow_all(self: &Arc<Self>, made: &[(String, String, String)]) -> Result<Vec<(String, Redeployed)>> {
         let mut changes = self.subscribe_changes();
         let deadline = tokio::time::Instant::now() + FOLLOW;
+        let services: HashSet<String> = made.iter().map(|(s, _, _)| s.clone()).collect();
         loop {
-            let ids: Vec<(String, String)> = made.to_vec();
-            let now: Vec<Redeployed> = self
-                .db(move |s| ids.iter().map(|(env, id)| Ok(Redeployed { environment: env.clone(), id: id.clone(), status: s.deployment(id)?.status })).collect::<Result<Vec<_>>>())
+            let ids = made.to_vec();
+            let now: Vec<(String, Redeployed)> = self
+                .db(move |s| ids.iter().map(|(svc, env, id)| Ok((svc.clone(), Redeployed { environment: env.clone(), id: id.clone(), status: s.deployment(id)?.status }))).collect::<Result<Vec<_>>>())
                 .await?;
-            if now.iter().all(|d| !d.status.pending()) || tokio::time::Instant::now() >= deadline {
+            if now.iter().all(|(_, d)| !d.status.pending()) || tokio::time::Instant::now() >= deadline {
                 return Ok(now);
             }
-            // A change of the service, or a second (a missed message, another node's write).
+            // A change of one of the services, or a second (a missed message, another node's write).
             loop {
                 match tokio::time::timeout(Duration::from_secs(1), changes.recv()).await {
-                    Ok(Ok(s)) if s != service => continue,
+                    Ok(Ok(s)) if !services.contains(&s) => continue,
                     _ => break,
                 }
             }
@@ -596,6 +603,8 @@ impl Apps {
                 Err(e) => tracing::warn!(service = %row.service, kind = row.kind.as_str(), r#ref = %row.r#ref, error = %e, "apps: a link revocation's try wasn't recorded"),
             }
         }
+        // And templates' rotated passwords, as their own (`template_rotate.rs`).
+        self.template_revoke_pass(now).await;
         revoked
     }
 
@@ -632,11 +641,16 @@ impl Apps {
     /// in its window, whatever its deployment (an old one's template made again while it slept;
     /// no deployment named). Empty: nothing.
     async fn holding(self: &Arc<Self>, r: &Revocation) -> Result<Vec<(String, Option<String>)>> {
-        let (sid, since) = (r.service.clone(), r.since);
-        let only = Retire::of(&r.kept).map(|x| x.env);
+        self.holding_in(&r.service, r.since, r.until, r.windows.clone(), Retire::of(&r.kept).map(|x| x.env)).await
+    }
+
+    /// [`Apps::holding`] of `service` for a credential current from `since` to `until` (each
+    /// environment's window ending sooner where `windows` says), in `only` or every standard
+    /// environment. What its instances and templates read is known on the service's owner; another
+    /// node judges by its deployments alone.
+    pub(crate) async fn holding_in(self: &Arc<Self>, service: &str, since: i64, until: i64, windows: std::collections::BTreeMap<String, i64>, only: Option<String>) -> Result<Vec<(String, Option<String>)>> {
+        let sid = service.to_string();
         // Each environment's window: a handed-over credential's ends at that environment's move.
-        let windows = r.windows.clone();
-        let until = r.until;
         let window = move |env: &str| windows.get(env).copied().unwrap_or(until).min(until);
         let w = window.clone();
         let (uses, actives, made) = self
@@ -658,17 +672,17 @@ impl Apps {
             .await?;
         let mut out: Vec<(String, Option<String>)> = made.iter().filter(|(id, _, st)| actives.contains(id) || st.pending() || *st == DeployStatus::Ready).map(|(id, env, _)| (env.clone(), Some(id.clone()))).collect();
         for env in &uses {
-            if self.lives.lock().get(&crate::env_key(&r.service, env)).is_some_and(|l| l.built_within(since, window(env))) {
+            if self.lives.lock().get(&crate::env_key(service, env)).is_some_and(|l| l.built_within(since, window(env))) {
                 out.push((env.clone(), None));
             }
         }
-        let names = self.deps.runtime.list(Some(&r.service)).await;
+        let names = self.deps.runtime.list(Some(service)).await;
         for (id, env, _) in &made {
             if out.iter().any(|(_, d)| d.as_ref() == Some(id)) {
                 continue;
             }
-            let prefix = crate::live::instance_prefix(&r.service, env, id);
-            let live = self.lives.lock().get(&crate::env_key(&r.service, env)).cloned();
+            let prefix = crate::live::instance_prefix(service, env, id);
+            let live = self.lives.lock().get(&crate::env_key(service, env)).cloned();
             if names.iter().any(|n| n.starts_with(&prefix)) || live.is_some_and(|l| l.serving(id).is_some() || l.draining().contains(id)) {
                 out.push((env.clone(), Some(id.clone())));
             }

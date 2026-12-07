@@ -98,11 +98,15 @@ impl Template {
                 ("MYSQL_USER", "app".into()),
                 ("MYSQL_PASSWORD", crate::model::random(32)),
             ],
-            // The root user lives in `admin`; the URL's database is the app's.
+            // The root user lives in `admin`, for backups and you; links get the app user, made in
+            // the app's database with `readWrite` on it once a deploy is live
+            // (`Apps::mongodb_app_user`).
             Template::Mongodb => vec![
                 ("MONGO_INITDB_ROOT_USERNAME", "root".into()),
                 ("MONGO_INITDB_ROOT_PASSWORD", crate::model::random(32)),
                 ("MONGO_INITDB_DATABASE", "app".into()),
+                ("MONGO_APP_USERNAME", "app".into()),
+                ("MONGO_APP_PASSWORD", crate::model::random(32)),
             ],
             // The server makes this user, an administrator with every permission on the vhost,
             // on its first start (no `guest`). Its node's data is kept under its node name,
@@ -152,12 +156,16 @@ impl Template {
                     ("MYSQL_DATABASE".into(), db.clone()),
                 ])
             }
-            // The root user, authenticated against `admin` where the image made it.
+            // The app user, authenticated against the app's database where it lives; a service made
+            // before it had one links root (against `admin`) until its next deploy makes it.
             Template::Mongodb => {
-                let (user, password) = (get("MONGO_INITDB_ROOT_USERNAME")?, get("MONGO_INITDB_ROOT_PASSWORD")?);
                 let db = own.get("MONGO_INITDB_DATABASE").filter(|v| !v.is_empty()).map_or("app", String::as_str);
+                let (user, password, auth) = match (get("MONGO_APP_USERNAME"), get("MONGO_APP_PASSWORD")) {
+                    (Ok(u), Ok(p)) => (u, p, ""),
+                    _ => (get("MONGO_INITDB_ROOT_USERNAME")?, get("MONGO_INITDB_ROOT_PASSWORD")?, "?authSource=admin"),
+                };
                 Ok(vec![
-                    ("MONGODB_URL".into(), format!("mongodb://{}:{}@{host}:{port}/{}?authSource=admin", enc(user), enc(password), enc(db))),
+                    ("MONGODB_URL".into(), format!("mongodb://{}:{}@{host}:{port}/{}{auth}", enc(user), enc(password), enc(db))),
                     ("MONGODB_HOST".into(), host.to_string()),
                     ("MONGODB_PORT".into(), port.to_string()),
                     ("MONGODB_USER".into(), user.clone()),
@@ -214,6 +222,116 @@ impl Template {
             ),
         }
     }
+
+    /// The variables naming the user a link hands out, and its password: what a rotation changes.
+    pub fn link_user(self) -> (&'static str, &'static str) {
+        match self {
+            Template::Mysql => ("MYSQL_USER", "MYSQL_PASSWORD"),
+            Template::Mongodb => ("MONGO_APP_USERNAME", "MONGO_APP_PASSWORD"),
+            Template::Rabbitmq => ("RABBITMQ_DEFAULT_USER", "RABBITMQ_DEFAULT_PASS"),
+        }
+    }
+
+    /// Whether the server holds two passwords for one user (MySQL's dual passwords, 8.0.14 on):
+    /// a rotation adds the new one and later discards the old. MongoDB and RabbitMQ hold one, so a
+    /// rotation makes a second user like the first ([`Template::next_user`]) and later drops the
+    /// first.
+    pub fn dual(self) -> bool {
+        self == Template::Mysql
+    }
+
+    /// The user a swap makes in place of `user`: `app` and `app_2` take turns, so the names stay
+    /// two (only one rotation's old user waits at a time).
+    pub fn next_user(user: &str) -> String {
+        match user.strip_suffix("_2") {
+            Some(base) if !base.is_empty() => base.to_string(),
+            _ => format!("{user}_2"),
+        }
+    }
+
+    /// A user name a rotation's commands take: letters, digits, `_`, `-` and `.`, as the
+    /// templates make them (a name in a MySQL statement is quoted, never escaped).
+    pub fn user_ok(user: &str) -> bool {
+        (1..=32).contains(&user.len()) && user.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+    }
+
+    /// Run in the running instance with `ROLL_USER` and `ROLL_PASSWORD` in its environment (never
+    /// on a command line): MySQL's user gets the password beside its current one; MongoDB's and
+    /// RabbitMQ's user is made with it (or given it, when a try before made it), with the roles,
+    /// tags and permissions `ROLL_OLD_USER` has (none named: MongoDB's `readWrite` on `ROLL_DB`).
+    /// A MySQL password comes SQL-quoted ([`sql_quoted`]); the server's own credentials are the
+    /// instance's environment's, as its dumps' are.
+    pub fn grant(self) -> &'static str {
+        match self {
+            Template::Mysql => concat!(
+                "printf \"ALTER USER '%s'@'%%' IDENTIFIED BY '%s' RETAIN CURRENT PASSWORD;\\n\" \"$ROLL_USER\" \"$ROLL_PASSWORD\" ",
+                "| MYSQL_PWD=\"$MYSQL_ROOT_PASSWORD\" mysql -uroot",
+            ),
+            Template::Mongodb => MONGODB_GRANT,
+            Template::Rabbitmq => concat!(
+                "set -e; tab=$(printf '\\t'); l() { rabbitmqctl --quiet --no-table-headers \"$@\"; }; ",
+                "if l list_users | cut -f1 | grep -qxF \"$ROLL_USER\"; then printf '%s' \"$ROLL_PASSWORD\" | rabbitmqctl --quiet change_password \"$ROLL_USER\" >/dev/null; ",
+                "else printf '%s' \"$ROLL_PASSWORD\" | rabbitmqctl --quiet add_user \"$ROLL_USER\" >/dev/null; fi; ",
+                "tags=$(l list_users | while IFS= read -r x; do [ \"${x%%\"$tab\"*}\" = \"$ROLL_OLD_USER\" ] || continue; t=${x#*\"$tab\"}; t=${t#[}; t=${t%]}; printf '%s' \"$t\" | tr ',' ' '; done); ",
+                "rabbitmqctl --quiet set_user_tags \"$ROLL_USER\" $tags >/dev/null; ",
+                "l list_user_permissions \"$ROLL_OLD_USER\" | while IFS= read -r x; do v=${x%%\"$tab\"*}; r=${x#*\"$tab\"}; c=${r%%\"$tab\"*}; r=${r#*\"$tab\"}; w=${r%%\"$tab\"*}; r=${r#*\"$tab\"}; ",
+                "rabbitmqctl --quiet set_permissions -p \"$v\" \"$ROLL_USER\" \"$c\" \"$w\" \"$r\" >/dev/null; done",
+            ),
+        }
+    }
+
+    /// Run once nothing holds the old password: MySQL's `ROLL_USER` keeps only its new one;
+    /// MongoDB's and RabbitMQ's `ROLL_DROP_USER` is dropped (none: nothing to do). Run again, it
+    /// changes nothing.
+    pub fn revoke(self) -> &'static str {
+        match self {
+            Template::Mysql => "printf \"ALTER USER '%s'@'%%' DISCARD OLD PASSWORD;\\n\" \"$ROLL_USER\" | MYSQL_PWD=\"$MYSQL_ROOT_PASSWORD\" mysql -uroot",
+            Template::Mongodb => MONGODB_DROP,
+            Template::Rabbitmq => "if rabbitmqctl --quiet --no-table-headers list_users | cut -f1 | grep -qxF \"$ROLL_DROP_USER\"; then rabbitmqctl --quiet delete_user \"$ROLL_DROP_USER\" >/dev/null; fi",
+        }
+    }
+
+    /// A grant undone (its new value wasn't stored): MySQL's `ROLL_USER` back to `ROLL_OLD_PASSWORD`
+    /// alone; a swap's new user (`ROLL_DROP_USER`) dropped, as [`Template::revoke`] drops one.
+    pub fn undo(self) -> &'static str {
+        match self {
+            Template::Mysql => concat!(
+                "printf \"ALTER USER '%s'@'%%' IDENTIFIED BY '%s' RETAIN CURRENT PASSWORD; ALTER USER '%s'@'%%' DISCARD OLD PASSWORD;\\n\" \"$ROLL_USER\" \"$ROLL_OLD_PASSWORD\" \"$ROLL_USER\" ",
+                "| MYSQL_PWD=\"$MYSQL_ROOT_PASSWORD\" mysql -uroot",
+            ),
+            Template::Mongodb | Template::Rabbitmq => self.revoke(),
+        }
+    }
+}
+
+/// `body` run by mongosh as root (the instance's own `MONGO_INITDB_ROOT_*`), signed in from its
+/// script so no password is in its arguments; `d` is `ROLL_DB`.
+macro_rules! mongosh {
+    ($body:literal) => {
+        concat!(
+            "mongosh --quiet --norc mongodb://127.0.0.1:27017/admin --eval '
+const e = process.env;
+db.getSiblingDB(\"admin\").auth(e.MONGO_INITDB_ROOT_USERNAME, e.MONGO_INITDB_ROOT_PASSWORD);
+const d = db.getSiblingDB(e.ROLL_DB);
+",
+            $body,
+            "'"
+        )
+    };
+}
+
+const MONGODB_GRANT: &str = mongosh!(
+    "const was = e.ROLL_OLD_USER ? d.getUser(e.ROLL_OLD_USER) : null;
+if (d.getUser(e.ROLL_USER)) d.updateUser(e.ROLL_USER, { pwd: e.ROLL_PASSWORD });
+else d.createUser({ user: e.ROLL_USER, pwd: e.ROLL_PASSWORD, roles: was ? was.roles : [{ role: \"readWrite\", db: e.ROLL_DB }] });
+"
+);
+
+const MONGODB_DROP: &str = mongosh!("if (e.ROLL_DROP_USER && d.getUser(e.ROLL_DROP_USER)) d.dropUser(e.ROLL_DROP_USER);\n");
+
+/// `s` inside a MySQL single-quoted string (the server's default `sql_mode`, where `\` escapes).
+pub fn sql_quoted(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('\'', "''")
 }
 
 #[cfg(test)]
@@ -233,11 +351,16 @@ mod tests {
     }
 
     #[test]
-    fn a_mongodb_link_is_a_url_against_admin() {
-        let own: BTreeMap<String, String> = [("MONGO_INITDB_ROOT_USERNAME", "root"), ("MONGO_INITDB_ROOT_PASSWORD", "p@ss/w:rd"), ("MONGO_INITDB_DATABASE", "app")].into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    fn a_mongodb_link_is_the_app_user_and_root_only_before_it_had_one() {
+        let mut own: BTreeMap<String, String> = [("MONGO_INITDB_ROOT_USERNAME", "root"), ("MONGO_INITDB_ROOT_PASSWORD", "p@ss/w:rd"), ("MONGO_INITDB_DATABASE", "app")].into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
         let v: BTreeMap<String, String> = Template::Mongodb.link_vars("db.production.internal", 27017, &own).unwrap().into_iter().collect();
         assert_eq!(v["MONGODB_URL"], "mongodb://root:p%40ss%2Fw%3Ard@db.production.internal:27017/app?authSource=admin");
-        assert_eq!((v["MONGODB_PORT"].as_str(), v["MONGODB_PASSWORD"].as_str()), ("27017", "p@ss/w:rd"));
+        own.extend([("MONGO_APP_USERNAME".to_string(), "app_2".to_string()), ("MONGO_APP_PASSWORD".to_string(), "s3cr:t".to_string())]);
+        let v: BTreeMap<String, String> = Template::Mongodb.link_vars("db.production.internal", 27017, &own).unwrap().into_iter().collect();
+        assert_eq!(v["MONGODB_URL"], "mongodb://app_2:s3cr%3At@db.production.internal:27017/app");
+        assert_eq!((v["MONGODB_USER"].as_str(), v["MONGODB_PASSWORD"].as_str()), ("app_2", "s3cr:t"));
+        assert_eq!((Template::next_user("app"), Template::next_user("app_2")), ("app_2".to_string(), "app".to_string()));
+        assert_eq!(sql_quoted(r"it's\"), r"it''s\\");
     }
 
     #[test]
