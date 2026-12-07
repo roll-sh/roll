@@ -1685,7 +1685,7 @@ impl Store {
                 "INSERT INTO grant_secrets (hash, grant_id, kind, expires_at, created_at) VALUES (?, ?, ?, ?, ?)",
                 params![hash(&token), id, secret_kind, secret_expiry, now],
             )?;
-            Ok(())
+            Ok::<_, Error>(())
         })?;
         Ok((self.get(&id)?, token))
     }
