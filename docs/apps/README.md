@@ -6920,15 +6920,30 @@ variables in the same environment at each deploy, so it's always what `db` has n
 environment of `web` gets `db`'s staging environment. When `db` has none, the variables are left
 out and the deploy's log says so: they never fall back to production's. Previews get none.
 
-**Changing a password.** The image applies `MYSQL_*` only to an empty data directory, so you
-change a password in two steps:
+**Rotating the password** (RDS's and Atlas' in-place rotation, Render's credentials). The image
+applies `MYSQL_*` only to an empty data directory, so a new `MYSQL_PASSWORD` alone would change
+what links send but not the server. Rotate it instead: `roll apps rotate-password -s db [-e
+staging]`, the Rotate password button on `db`'s environment, the MCP tool
+`apps_rotate_template`, or `POST …/environments/{env}/template/rotate` (admin on `db`, and a
+redeploy of each linked service):
 
-1. Change it in MySQL: `ALTER USER 'app'@'%' IDENTIFIED BY '…'`, run through
-   `roll apps shell -s db`.
-2. Set `MYSQL_PASSWORD` on `db` to the same value, then redeploy the apps that link it.
+1. roll changes it in the running server first. MySQL keeps two passwords for one user (dual
+   passwords), so `app` gets the new one beside the old: `ALTER USER … RETAIN CURRENT PASSWORD`.
+   The statement goes in on `mysql`'s stdin, and the password in the command's environment from a
+   0600 env file (`docker exec --env-file`), never a command line or the log.
+2. It stores the new `MYSQL_PASSWORD`, sealed, where `db`'s variables are: roll apps' rows, or
+   its roll secrets folder (as you) once they moved there.
+3. It redeploys every service that links `db` in that environment and follows them.
+4. Once no deployment from before the rotation runs, is live or is still to go live in any of them
+   (their old instances drained), a pass every 10 s discards the old password (`ALTER USER …
+   DISCARD OLD PASSWORD`): new logins with it are refused from then on. A linked service whose
+   redeploy failed keeps the old one working until its next deploy goes live.
 
-The link's rotate route answers 400 for a service link: there is no credential of the link's
-own to replace.
+One rotation waits at a time: a second answers 409, naming the linked services that still run
+with the last one's old password. A rotation that stopped between the server and the store (a
+restart) is finished or undone by the same pass. `MYSQL_ROOT_PASSWORD` isn't rotated: the dumps
+use it, and it's no link's. The link's own rotate route still answers 400 for a service link:
+there's no credential of the link's own to replace.
 
 **Backups and restore.** The volume is backed up as any volume is ("Volume backups"): daily, the
 newest seven kept, by hand with `roll apps backups -s db --now`. Before each backup, roll runs
@@ -6980,6 +6995,10 @@ The references read the link's variables at each deploy. Ghost's are the same wi
 
 Tests: `api.rs::the_mysql_template_makes_a_private_database_a_link_reaches` (fake runtime) covers
 the service, its sealed variables, the refusal, the link and a new password in the next deploy.
+`api.rs::a_template_password_rotates_in_place_and_the_old_one_goes_after_the_switch` (fake
+runtime) covers a rotation for each template: the server's command with the password in its
+environment only, the linked service redeployed with the new URL, and the old password revoked
+only once its old deployment stopped.
 `docker.rs::the_mysql_template_answers_a_linked_service_on_docker` (`pnpm test:apps --docker`)
 starts it for real: a linked worker's query through the link's variables, and a backup's dump.
 Measured on ai-server (2026-12-04, load around 50, the image already pulled): live 11.4 s after
@@ -7006,25 +7025,43 @@ Render's private services). Payload, Strapi on Mongo and older Node stacks run o
   project's network only. `run.public: true` is a 400, at creation and in Settings. `roll apps
   proxy -s db` reaches it from your machine.
 - **Its credentials:** `MONGO_INITDB_ROOT_USERNAME` is `root` and `MONGO_INITDB_ROOT_PASSWORD` is
-  32 random characters, made when the service is; `MONGO_INITDB_DATABASE` is `app`. All three are
-  sealed service variables that go to the instance as environment values, never on a command
-  line. The image makes the root user in `admin` on its first start.
+  32 random characters, made when the service is; `MONGO_INITDB_DATABASE` is `app`. The image
+  makes the root user in `admin` on its first start. Root is for backups and you; links get an
+  **app user**: `MONGO_APP_USERNAME` is `app` and `MONGO_APP_PASSWORD` is 32 random characters,
+  made in the `app` database with `readWrite` on it only. The first start makes it too:
+  `MONGO_APP_INIT` is a script kept as a file at
+  `/docker-entrypoint-initdb.d/roll-app-user.js` ("Variables as files"), which the image runs once,
+  as root, after it made root. All five credentials are sealed service variables that go to the
+  instance as environment values, never on a command line.
+- **Services made before the app user:** they linked root. Their next deploy (any deploy of `db`
+  that goes live) makes the app user in the running server and stores its variables, sealed, in
+  roll apps' own rows; the services that link `db` get it from their next deploy, and the
+  environment's log says so. Each deploy of `db` also gives the app user its stored password
+  again, so a volume restored from before it, or a password changed by hand, agrees with what
+  links send.
 - **Its size, uptime and volume:** as MySQL's: 1 CPU and 1 GiB, one instance that stays up, a
   300 s health timeout and 60 s to shut down, and 10 GB at `/data/db`, one writer.
 
 **The link.** `roll apps link service db -s web` (or `links = ["db"]`) gives `web`:
 
-- `MONGODB_URL=mongodb://root:<password>@db.production.internal:27017/app?authSource=admin` (each
-  part percent-encoded; the user is authenticated against `admin`, where the image made it)
+- `MONGODB_URL=mongodb://app:<password>@db.production.internal:27017/app` (each part
+  percent-encoded; the user is authenticated against `app`, where it lives). A service made
+  before the app user links `root:<password>@…/app?authSource=admin` until its next deploy.
 - `MONGODB_HOST`, `MONGODB_PORT`, `MONGODB_USER`, `MONGODB_PASSWORD` and `MONGODB_DATABASE`
 
 It reads `db`'s variables in the same environment at each deploy, from its roll secrets folder
 once they've moved there, as MySQL's link does. Payload takes `DATABASE_URI = "${{ MONGODB_URL }}"`.
 
-**Changing the password.** The image applies `MONGO_INITDB_*` only to an empty data directory:
-change it in MongoDB first (`db.getSiblingDB("admin").changeUserPassword("root", "…")` through
-`roll apps shell -s db`), then set `MONGO_INITDB_ROOT_PASSWORD` on `db` to the same value and
-redeploy the apps that link it.
+**Rotating the password.** As MySQL's ("MySQL"): `roll apps rotate-password -s db`, the button,
+`apps_rotate_template`. MongoDB keeps one password per user, so the rotation makes a second user
+like the first (`app_2`, with `app`'s roles; `app` and `app_2` take turns), stores
+`MONGO_APP_USERNAME` and `MONGO_APP_PASSWORD`, redeploys the linked services, and drops the old
+user once nothing from before runs. The script goes to `mongosh` as its argument and holds no
+password: it signs in as root and reads the new one from its environment. On a service made
+before the app user, the rotation makes it and stops there (root stays, and links move to the app
+user with the redeploys). Root's own password is yours to change: change it in MongoDB first
+(`db.getSiblingDB("admin").changeUserPassword("root", "…")` through `roll apps shell -s db`), then
+set `MONGO_INITDB_ROOT_PASSWORD` on `db` and redeploy `db` (the dumps read it from the instance).
 
 **Backups and restore.** The volume is backed up daily, the newest seven kept ("Volume backups").
 Before each backup, roll runs `mongodump --gzip --archive` of every database in the running
@@ -7045,10 +7082,12 @@ transactions across documents), no point-in-time recovery, upgrades and users th
 node.
 
 Tests: `api.rs::the_mongodb_template_makes_a_private_database_a_link_reaches` (fake runtime)
-covers the service, its sealed password, the refusal, the link, and the link after the variables
-move into the folder. `docker.rs::the_mongodb_template_answers_a_linked_service_on_docker`
+covers the service, its sealed passwords, the refusal, the link as the app user, a service from
+before the app user (root until its next deploy makes one), and the link after the variables move
+into the folder. `docker.rs::the_mongodb_template_answers_a_linked_service_on_docker`
 (`pnpm test:apps --docker`) starts it for real: a linked worker's insert and read through
-`MONGODB_URL`, and a backup's dump.
+`MONGODB_URL` as the app user, a backup's dump, and a rotation: the worker redeployed as `app_2`,
+and `app`'s password refused once its deployment is gone.
 
 ## RabbitMQ
 
@@ -7094,10 +7133,13 @@ template, Render's private services). Celery, MassTransit and Spring AMQP run on
 It reads `mq`'s variables in the same environment at each deploy, from its roll secrets folder
 once they've moved there, as MySQL's link does. Celery takes `CELERY_BROKER_URL = "${{ AMQP_URL }}"`.
 
-**Changing the password.** The image applies `RABBITMQ_DEFAULT_*` only to an empty data
-directory: change it in RabbitMQ first (`rabbitmqctl change_password app '…'` through `roll apps
-shell -s mq`, where only the instance sees its arguments), then set `RABBITMQ_DEFAULT_PASS` on
-`mq` to the same value and redeploy the apps that link it.
+**Rotating the password.** As MySQL's ("MySQL"): `roll apps rotate-password -s mq`, the button,
+`apps_rotate_template`. RabbitMQ keeps one password per user, so the rotation makes a second user
+like the first (`app_2`, with `app`'s tags and its permissions on every vhost; `app` and `app_2`
+take turns): `rabbitmqctl add_user` reads its password on stdin. It stores
+`RABBITMQ_DEFAULT_USER` and `RABBITMQ_DEFAULT_PASS` (the image reads them on an empty data
+directory only, so they just name the user now), redeploys the linked services, and deletes the
+old user once nothing from before runs. Topic permissions aren't copied.
 
 **Backups and restore.** The volume is backed up daily, the newest seven kept ("Volume backups").
 Before each backup, roll runs `rabbitmqctl export_definitions` in the running instance into
