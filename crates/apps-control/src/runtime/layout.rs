@@ -144,17 +144,22 @@ impl Image {
         let port = listener.local_addr()?.port();
         let repository = format!("{REPOSITORY_PREFIX}{}", crate::model::random(26));
         let reference = format!("127.0.0.1:{port}/{repository}@{}", self.root);
-        let registry = Arc::new(Registry { image: self, prefix: format!("/v2/{repository}/") });
+        let sent = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let registry = Arc::new(Registry { image: self, prefix: format!("/v2/{repository}/"), sent: sent.clone() });
         let task = tokio::spawn(async move {
             // Dropped with the task: every connection ends with the pull.
             let mut connections = tokio::task::JoinSet::new();
             loop {
-                let Ok((stream, _)) = listener.accept().await else { continue };
+                let Ok((stream, _)) = listener.accept().await else {
+                    // Out of descriptors, say: not a busy loop.
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                };
                 connections.spawn(connection(registry.clone(), stream));
                 while connections.try_join_next().is_some() {}
             }
         });
-        Ok(OnePull { reference, task })
+        Ok(OnePull { reference, task, sent })
     }
 }
 
@@ -163,6 +168,14 @@ pub struct OnePull {
     /// `127.0.0.1:<port>/roll-apps-pull/<token>@sha256:…`.
     pub reference: String,
     task: tokio::task::JoinHandle<()>,
+    sent: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl OnePull {
+    /// The bytes of blobs sent so far: what the daemon didn't have.
+    pub fn sent(&self) -> u64 {
+        self.sent.load(std::sync::atomic::Ordering::Relaxed)
+    }
 }
 
 impl Drop for OnePull {
@@ -175,6 +188,7 @@ struct Registry {
     image: Image,
     /// `/v2/<repository>/`.
     prefix: String,
+    sent: Arc<std::sync::atomic::AtomicU64>,
 }
 
 type Body = UnsyncBoxBody<Bytes, std::io::Error>;
@@ -242,7 +256,7 @@ impl Registry {
                 _ => return empty(StatusCode::NOT_FOUND),
             }
         } else {
-            StreamBody::new(chunks(file.take(size))).boxed_unsync()
+            StreamBody::new(chunks(file.take(size), self.sent.clone())).boxed_unsync()
         };
         let mut r = Response::new(body);
         let h = r.headers_mut();
@@ -254,28 +268,34 @@ impl Registry {
 }
 
 /// A file as body frames of at most 256 KiB, as it's read.
-fn chunks(file: tokio::io::Take<tokio::fs::File>) -> impl futures::Stream<Item = std::io::Result<Frame<Bytes>>> {
-    futures::stream::try_unfold(file, |mut file| async move {
+fn chunks(file: tokio::io::Take<tokio::fs::File>, sent: Arc<std::sync::atomic::AtomicU64>) -> impl futures::Stream<Item = std::io::Result<Frame<Bytes>>> {
+    futures::stream::try_unfold(file, move |mut file| {
+        let sent = sent.clone();
+        async move {
         let mut buf = vec![0u8; 256 << 10];
         let n = file.read(&mut buf).await?;
         if n == 0 {
             return Ok(None);
         }
         buf.truncate(n);
+        sent.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
         Ok(Some((Frame::data(Bytes::from(buf)), file)))
+        }
     })
 }
 
 /// The image `root` of the layout at `dir` into the daemon as `tag`: pulled by digest from a
 /// [`OnePull`] within `within`, then given its name. The pull's own name is removed whatever
-/// happened, so a failed pull leaves nothing. What the image reaches, for [`prune`].
-pub async fn into_daemon(dir: &Path, root: &str, tag: &str, within: Duration) -> anyhow::Result<HashSet<String>> {
+/// happened, so a failed pull leaves nothing. What the image reaches, for [`prune`], and the bytes
+/// of blobs the daemon took.
+pub async fn into_daemon(dir: &Path, root: &str, tag: &str, within: Duration) -> anyhow::Result<(HashSet<String>, u64)> {
     let (dir_, root_) = (dir.to_path_buf(), root.to_string());
     let image = tokio::task::spawn_blocking(move || Image::open(&dir_, &root_)).await??;
     let digests = image.digests();
     let pull = image.serve().await?;
     let r = pull.reference.clone();
     let pulled = super::docker::docker_within(&["pull", "-q", &r], Some(within)).await;
+    let sent = pull.sent();
     drop(pull);
     let named = match pulled {
         Ok(_) => super::docker::docker(&["tag", &r, tag]).await.map(|_| ()),
@@ -283,7 +303,7 @@ pub async fn into_daemon(dir: &Path, root: &str, tag: &str, within: Duration) ->
     };
     let _ = super::docker::docker(&["image", "rm", &r]).await;
     named?;
-    Ok(digests)
+    Ok((digests, sent))
 }
 
 /// After a pull, with no build writing to the layout at `dir`: its index (buildx adds an entry

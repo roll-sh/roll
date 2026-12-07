@@ -684,6 +684,10 @@ async fn a_warm_redeploy_is_measured_and_held_to_a_ceiling() {
         // storage's on a new one), and only the one-line change built.
         let (_, log) = call(&w.api, "GET", &format!("{env}/deploys/{dep}/logs?tail=400"), None, "application/json", None).await;
         assert!(log.as_array().unwrap().iter().all(|l| !l["text"].as_str().unwrap_or("").contains("added 1 package")), "the dependency installed again: {log}");
+        // How the image reached the daemon, and BuildKit's export.
+        for l in log.as_array().unwrap().iter().filter_map(|l| l["text"].as_str()).filter(|t| t.contains("into Docker") || (["exporting", "copying", "sending"].iter().any(|w| t.contains(w)) && t.ends_with("done"))) {
+            eprintln!("  {l}");
+        }
         (Phases::of(&d, asked, answered), d)
     };
     let cached = |d: &Value| d["build_steps"].as_array().map(|v| v.iter().filter(|s| s["cached"] == true).count()).unwrap_or(0);
@@ -705,7 +709,7 @@ async fn a_warm_redeploy_is_measured_and_held_to_a_ceiling() {
     let spread = |v: &[Phases]| (v.iter().map(|p| p.total).min().unwrap(), v.iter().map(|p| p.total).max().unwrap());
     eprintln!("MEASURED a warm redeploy on one node, median of {}: {} (spread {:?} ms)", node.len(), node_m.line(), spread(&node));
     eprintln!("MEASURED a redeploy on a new builder reading roll storage's layers, median of {}: {} (spread {:?} ms)", fresh.len(), fresh_m.line(), spread(&fresh));
-    within_ceiling("a warm redeploy on one node", Duration::from_millis(node_m.total as u64), 15_000);
+    within_ceiling("a warm redeploy on one node", Duration::from_millis(node_m.total as u64), 11_000);
     within_ceiling("a redeploy on a new builder reading roll storage's layers", Duration::from_millis(fresh_m.total as u64), 36_000);
     assert_eq!(delete_for_good(&w.api, &id).await.0, StatusCode::NO_CONTENT);
     let _ = apps_control::runtime::docker::docker(&["network", "rm", &apps_control::network_name(&w.project, "production")]).await;

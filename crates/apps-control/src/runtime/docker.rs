@@ -2797,9 +2797,9 @@ impl Builder for DockerBuilder {
                     None => Err(anyhow::anyhow!("the build's metadata names no image")),
                 };
                 match pulled {
-                    Ok(keep) => {
+                    Ok((keep, sent)) => {
                         LOOPBACK_FAILED.store(0, std::sync::atomic::Ordering::Relaxed);
-                        log.line(format!("pulled the image into Docker from the builder's layout in {} ms", began.elapsed().as_millis()));
+                        log.line(format!("pulled the image into Docker from the builder's layout in {} ms ({:.1} MB it didn't have)", began.elapsed().as_millis(), sent as f64 / 1e6));
                         let dir = dir.clone();
                         let _ = tokio::task::spawn_blocking(move || super::layout::prune(&dir, &keep, LAYOUT_MAX)).await;
                     }
