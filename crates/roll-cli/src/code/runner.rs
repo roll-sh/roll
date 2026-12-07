@@ -151,7 +151,7 @@ impl TokenArgs {
 /// Which runner the token is, as roll answers it.
 pub async fn status(api: &str, json_out: bool, t: TokenArgs) -> anyhow::Result<()> {
     let token = t.token()?;
-    let r = reqwest::Client::new().get(format!("{}/v1/code/ci/connect", api.trim_end_matches('/'))).bearer_auth(&token).send().await?;
+    let r = crate::http().build()?.get(format!("{}/v1/code/ci/connect", api.trim_end_matches('/'))).bearer_auth(&token).send().await?;
     anyhow::ensure!(r.status() != reqwest::StatusCode::UNAUTHORIZED, "roll refuses this token: the runner was revoked, or never existed");
     anyhow::ensure!(r.status().is_success(), "roll answered {}", r.status());
     let v: serde_json::Value = r.json().await?;

@@ -1,6 +1,7 @@
 import { HorizonMark, type MarkState } from "@roll/brand";
 import { Check, Copy, X } from "lucide-react";
-import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useModal } from "../use-modal";
 import { prettyBody, prettyJson, type MsgState, type RunStatus } from "@/lib/tasks-api";
 import { SkeletonLines } from "../loading";
 import { useMarkActions, useMarkBusy } from "../mark-state";
@@ -282,18 +283,18 @@ export function Segmented<T extends string>({
   );
 }
 
-/** Right-hand detail drawer. Escape or a click outside closes it. */
+/** Right-hand detail drawer, a modal dialog over the page (`useModal`): Escape or a click outside closes it. */
 export function Drawer({ title, onClose, children, actions }: { title: ReactNode; onClose: () => void; children: ReactNode; actions?: ReactNode }) {
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  const panel = useRef<HTMLElement>(null);
+  const titleId = useId();
+  useModal(panel, onClose);
   return (
-    <div className="fixed inset-0 z-40 flex justify-end bg-black/40" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <aside className="drawer-in flex h-full w-full max-w-2xl flex-col border-l border-line bg-panel">
+    <div className="fixed inset-0 z-40 flex justify-end bg-(--scrim)" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
+      <aside ref={panel} role="dialog" aria-modal="true" aria-labelledby={titleId} tabIndex={-1} className="drawer-in flex h-full w-full max-w-2xl flex-col border-l border-line bg-panel outline-none">
         <div className="flex h-14 shrink-0 items-center gap-3 border-b border-line px-5">
-          <div className="min-w-0 flex-1 truncate text-[14px] font-medium">{title}</div>
+          <div id={titleId} className="min-w-0 flex-1 truncate text-[14px] font-medium">
+            {title}
+          </div>
           {actions}
           <button onClick={onClose} className={iconBtn} aria-label="Close">
             <X className="size-4" strokeWidth={1.5} />

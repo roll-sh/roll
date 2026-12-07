@@ -1,10 +1,11 @@
 import { LucideProvider, Menu, X } from "lucide-react";
 import { useLocation, useNavigate } from "@tanstack/react-router";
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { WaitingApprovals } from "./access/waiting";
 import { AgentsControl } from "./agents/agents-control";
 import { AskPanel } from "./ask";
 import { ShellDialogSheet as DialogSheet } from "./lazy-dialogs";
+import { useModal } from "./use-modal";
 import { ContentBoundary } from "./error-page";
 import { GoKeys } from "./go-keys";
 import { NavProgress } from "./loading";
@@ -128,12 +129,7 @@ export function AppShell({
           </div>
         </div>
 
-        {drawer && (
-          <div className="fixed inset-0 z-40 md:hidden" onMouseDown={(e) => e.target === e.currentTarget && setDrawer(false)}>
-            <div className="absolute inset-0 bg-[var(--scrim)]" onClick={() => setDrawer(false)} />
-            <aside className="rise absolute inset-y-0 left-0 w-64 border-r border-line-2 bg-bg shadow-sheet">{sidebar}</aside>
-          </div>
-        )}
+        {drawer && <PhoneNav onClose={() => setDrawer(false)}>{sidebar}</PhoneNav>}
 
         <NewProjectHost />
         <ConfirmHost />
@@ -156,6 +152,20 @@ export function AppShell({
         </DialogSheet>
       </div>
     </LucideProvider>
+  );
+}
+
+/** The sidebar on a phone, over the page: a modal dialog (focus in and kept there, Escape closes it). */
+function PhoneNav({ onClose, children }: { onClose: () => void; children: ReactNode }) {
+  const panel = useRef<HTMLElement>(null);
+  useModal(panel, onClose);
+  return (
+    <div className="fixed inset-0 z-40 md:hidden" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
+      <div className="absolute inset-0 bg-(--scrim)" onClick={onClose} />
+      <aside ref={panel} role="dialog" aria-modal="true" aria-label="Navigation" tabIndex={-1} className="rise absolute inset-y-0 left-0 w-64 border-r border-line-2 bg-bg shadow-sheet outline-none">
+        {children}
+      </aside>
+    </div>
   );
 }
 

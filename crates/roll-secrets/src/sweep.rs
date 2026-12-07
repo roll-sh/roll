@@ -1142,6 +1142,7 @@ impl Secrets {
         self.expire_shares()?;
         self.expire_value_requests()?;
         self.reseal_keys();
+        self.rekey_data_keys();
         self.sweep_identity_logins()?;
         if let Err(e) = self.sweep_machine_chains() {
             tracing::warn!("sweeping machine chains failed: {e}");

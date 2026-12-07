@@ -20,7 +20,7 @@
 //!   a fleet answers any request; each read-then-write (using a nonce, claiming a challenge or an
 //!   order, issuing) is one write. Expired nonces, orders and certificates go in the sweep.
 
-mod bindings;
+pub(crate) mod bindings;
 mod http;
 mod jws;
 

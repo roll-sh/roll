@@ -130,6 +130,9 @@ pub struct Config {
     /// Where a person reaches rolld's API from their mail program (its public URL): the one-click
     /// unsubscribe link in the mail about notes. `None`: mail goes without one.
     pub api_url: Option<String>,
+    /// roll's dashboard (`https://roll.example`): a kept session's link opens its player there.
+    /// `None`: the link is the dashboard's path alone.
+    pub web_url: Option<String>,
 }
 
 impl Default for Config {
@@ -148,6 +151,7 @@ impl Default for Config {
             new_errors_every: Duration::from_secs(300),
             mask_base_for: Duration::from_secs(24 * 3600),
             api_url: None,
+            web_url: None,
         }
     }
 }

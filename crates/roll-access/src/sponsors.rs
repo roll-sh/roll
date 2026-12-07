@@ -15,11 +15,12 @@
 //! does on its own here writes its own audit row.
 
 use crate::api::{Who, actor, blocking, may_touch, who};
-use crate::store::{Grant, SUSPENDED_ADMIN, SUSPENDED_OFFBOARDED, SUSPENDED_PERSON, SUSPENDED_REVIEW};
+use crate::store::{Grant, SUSPENDED_ADMIN, SUSPENDED_OFFBOARDED, SUSPENDED_ORG, SUSPENDED_PERSON, SUSPENDED_REVIEW};
 use crate::{Access, Error, Result, mail_name, new_id};
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::Extensions;
+use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -56,49 +57,65 @@ struct SuspendBody {
 
 /// `POST /v1/access/tokens/{id}/suspend {note?}`: an admin, or a person for a grant they own or
 /// sponsor (themselves or with a token of theirs). A token of no person's with `admin` on `access`
-/// suspends what it covers, as it may revoke it; that counts as an admin's suspension.
-pub(crate) async fn suspend(State(a): S, ext: Extensions, Path(id): Path<String>, raw: axum::body::Bytes) -> Result<Json<Value>> {
+/// suspends what it covers, as it may revoke it; that counts as an admin's suspension. An org's
+/// owner or admin suspends a grant inside the org (docs/permissions.md, "Org admins").
+pub(crate) async fn suspend(State(a): S, ext: Extensions, Path(id): Path<String>, raw: axum::body::Bytes) -> Result<Response> {
     let b: SuspendBody = body(&raw)?;
     let who = who(&a, &ext)?;
     let target = grant(&a, &id).await?;
+    let mut org = None;
     let (why, by) = match &who {
         Who::Operator => (SUSPENDED_ADMIN, actor(&ext)),
         Who::User(u) if answers_for(&u.user, &target) => (SUSPENDED_PERSON, u.user.clone()),
-        Who::User(_) => return Err(not_found(&id)),
-        Who::Grant(g) => match g.user.as_deref() {
-            Some(u) if answers_for(u, &target) => (SUSPENDED_PERSON, g.id.to_string()),
-            Some(_) => return Err(not_found(&id)),
-            None => {
-                may_touch(&a, g, &target).await?;
-                (SUSPENDED_ADMIN, g.id.to_string())
+        Who::Grant(g) if g.user.as_deref().is_some_and(|u| answers_for(u, &target)) => (SUSPENDED_PERSON, g.id.to_string()),
+        Who::Grant(g) if g.user.is_none() => {
+            may_touch(&a, g, &target).await?;
+            (SUSPENDED_ADMIN, g.id.to_string())
+        }
+        Who::User(_) | Who::Grant(_) => match crate::api::org_stopper(&a, &who, &id).await? {
+            Some((_, o)) => {
+                let by = o.by.clone();
+                org = Some(o);
+                (SUSPENDED_ORG, by)
             }
+            None => return Err(not_found(&id)),
         },
     };
     let (by2, id2) = (by.clone(), id.clone());
     let g = blocking(a.clone(), move |a| a.store.suspend(&id2, why, &by2, b.note.as_deref())).await?;
     a.ended_cards(&g);
     a.told_suspended(&g, &by);
-    Ok(Json(json!(g)))
+    let mut res = Json(json!(g)).into_response();
+    if let Some(o) = org {
+        res.extensions_mut().insert(o);
+    }
+    Ok(res)
 }
 
 /// `POST /v1/access/tokens/{id}/resume`: it works again from its next request. A person's call,
 /// never a token's: an admin resumes any suspension; a person who owns or sponsors it resumes one
-/// a person made, and its sponsor one a missed review made. An admin's suspension, and one for a
-/// sponsor's offboarding, are an admin's to lift.
+/// a person or an org admin made, and its sponsor one a missed review made. An admin's suspension,
+/// and one for a sponsor's offboarding, are an admin's to lift. An org admin stops, never resumes
+/// (403 for a grant inside their org, 404 for any other).
 pub(crate) async fn resume(State(a): S, ext: Extensions, Path(id): Path<String>) -> Result<Json<Value>> {
     let who = who(&a, &ext)?;
     let target = grant(&a, &id).await?;
-    let person = match who {
+    let person = match &who {
         Who::Operator => None,
         Who::Grant(_) => return Err(Error::Forbidden("a person resumes a suspended token (its page, or roll token resume), never a token".into())),
-        Who::User(u) if answers_for(&u.user, &target) => Some(u.user),
-        Who::User(_) => return Err(not_found(&id)),
+        Who::User(u) if answers_for(&u.user, &target) => Some(u.user.clone()),
+        Who::User(_) => {
+            return Err(match crate::api::org_stopper(&a, &who, &id).await? {
+                Some(_) => Error::Forbidden("an org admin stops tokens, never resumes them: its owner or a roll admin does".into()),
+                None => not_found(&id),
+            });
+        }
     };
     let sponsor = target.sponsor.clone();
     let g = blocking(a.clone(), move |a| {
         a.store.resume(&id, |why| match &person {
             None => Ok(()),
-            Some(_) if why == SUSPENDED_PERSON => Ok(()),
+            Some(_) if why == SUSPENDED_PERSON || why == SUSPENDED_ORG => Ok(()),
             Some(p) if why == SUSPENDED_REVIEW && sponsor.as_deref() == Some(p.as_str()) => Ok(()),
             Some(_) => Err(Error::Forbidden("an admin suspended it, or its sponsor was offboarded: an admin resumes it".into())),
         })

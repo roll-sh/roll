@@ -8130,6 +8130,11 @@ impl Store {
         })
     }
 
+    /// Every key starting with `prefix`, and its value.
+    pub fn states_from(&self, prefix: &str) -> Result<Vec<(String, String)>> {
+        Ok(self.db.query("SELECT key, value FROM state WHERE substr(key, 1, ?) = ?", params![prefix.len() as i64, prefix], |r| Ok((r.get(0)?, r.get(1)?)))?)
+    }
+
     pub fn set_state(&self, key: &str, value: &str) -> Result<()> {
         self.write(|c| {
             c.execute("DELETE FROM state WHERE key = ?", [key])?;

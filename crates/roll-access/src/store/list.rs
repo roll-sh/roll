@@ -90,6 +90,9 @@ pub struct ListQuery {
     /// the database narrows it by `grant_names`; the caller checks the rules themselves.
     pub product: Option<String>,
     pub resource: Option<String>,
+    /// Only those with a rule naming one of these (an org and its projects): the database narrows
+    /// it by `grant_names`; the caller checks the rules themselves. Empty: no such filter.
+    pub names: Vec<String>,
     pub after: Option<Cursor>,
     pub limit: usize,
 }
@@ -135,6 +138,10 @@ impl Store {
                 args.push(Sql::Text(r.clone()));
             }
             sql.push(')');
+        }
+        if !q.names.is_empty() {
+            sql.push_str(&format!(" AND g.id IN (SELECT grant_id FROM grant_names WHERE name IN ({}))", vec!["?"; q.names.len()].join(", ")));
+            args.extend(q.names.iter().map(|n| Sql::Text(n.clone())));
         }
         if let Some(c) = &q.after {
             sql.push_str(" AND (g.created_at < ? OR (g.created_at = ? AND g.id < ?))");

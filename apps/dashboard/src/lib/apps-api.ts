@@ -1375,6 +1375,18 @@ export interface Rotation {
   live: boolean;
 }
 
+/** What a template's password rotation did (`POST …/template/rotate`, docs/apps/http-api.md). */
+export interface TemplateRotation {
+  template: ServiceTemplate;
+  /** The user its links get now (MongoDB's and RabbitMQ's take turns: `app`, `app_2`). */
+  user: string;
+  /** The linked services' redeploys, followed until they settled. */
+  deployments: { service: string; environment: string; id: string; status: DeployStatus }[];
+  /** Linked services not redeployed, and why: they keep the old password until their next deploy. */
+  waiting: string[];
+  live: boolean;
+}
+
 /** `reference`: one of its own with `${{ … }}` in it, filled in at the deploy. */
 export type VariableSource = "service" | "secret" | "link" | "roll" | "reference";
 
@@ -2345,6 +2357,8 @@ export const appsApi = {
   pushStates: (id: string, e: string) => call<PushState[]>("GET", `${env(id, e)}/push`),
   /** A new `ROLL_CONFIG_URL` token (a leaked address): the old one reads until a deploy made after it is live. */
   rotateConfig: (id: string, e: string) => call<Environment>("POST", `${env(id, e)}/config/rotate`),
+  /** A template's password changed in its server, the services that link it redeployed with it; the old one revoked once nothing that linked it before runs. */
+  rotateTemplate: (id: string, e: string) => call<TemplateRotation>("POST", `${env(id, e)}/template/rotate`),
   /** `expect`: the deployment of `from` that was looked at; a 409 when `from` runs another now. */
   promote: (id: string, e: string, from: string, expect?: string) => call<Deployment>("POST", `${env(id, e)}/promote`, { from, ...(expect ? { expect } : {}) }),
   backups: (id: string, e: string) => call<Backup[]>("GET", `${env(id, e)}/volume/backups`),

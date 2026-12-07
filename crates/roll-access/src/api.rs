@@ -122,17 +122,21 @@ fn change_name(method: &axum::http::Method, route: &str) -> String {
 async fn audit_changes(State(a): S, req: axum::extract::Request, next: axum::middleware::Next) -> Response {
     let method = req.method().clone();
     let route = req.extensions().get::<axum::extract::MatchedPath>().map(|m| m.as_str().to_string()).unwrap_or_default();
-    if method == axum::http::Method::GET || req.extensions().get::<roll_auth::Grant>().is_some() || route == "/v1/access/check" || route == "/v1/access/simulate" {
+    if method == axum::http::Method::GET || route == "/v1/access/check" || route == "/v1/access/simulate" {
         return next.run(req).await;
     }
+    // A token's requests are the gate's rows, but for an org admin's stop, which names the org.
+    let by_token = req.extensions().get::<roll_auth::Grant>().is_some();
     // The path's own ids, where the route names them: `{id}` (a token, an approval, a sink) and
     // `{approval}`. A device's code isn't kept: it's a short secret, and the grant is in the answer.
     let named: Vec<(String, String)> = route.split('/').zip(req.uri().path().split('/')).filter(|(p, _)| p.starts_with('{') && *p != "{code}").map(|(p, v)| (p.to_string(), v.to_string())).collect();
     let (by, ip) = (actor(req.extensions()), req.extensions().get::<roll_auth::ClientIp>().map(|c| c.0.to_string()));
     let res = next.run(req).await;
-    if !res.status().is_success() {
+    let org = res.extensions().get::<crate::org_admins::OrgStop>().cloned();
+    if !res.status().is_success() || (by_token && org.is_none()) {
         return res;
     }
+    let by = org.as_ref().map_or(by, |o| o.by.clone());
     let id = named.iter().find(|(p, _)| p == "{id}").map(|(_, v)| v.clone());
     let about_token = route.starts_with("/v1/access/tokens/");
     let grant_id = res.extensions().get::<Changed>().map(|c| c.0.clone()).or_else(|| id.clone().filter(|_| about_token));
@@ -163,9 +167,10 @@ async fn audit_changes(State(a): S, req: axum::extract::Request, next: axum::mid
             user: Some(by.clone()).filter(|b| b.starts_with("usr_")),
             connection: None,
             rule: None,
-            args: Some(match factor {
-                Some(f) => json!({ "by": by, "fresh_factor": f.as_str() }),
-                None => json!({ "by": by }),
+            args: Some(match (factor, &org) {
+                (Some(f), _) => json!({ "by": by, "fresh_factor": f.as_str() }),
+                (None, Some(o)) => json!({ "by": by, "org": o.org }),
+                (None, None) => json!({ "by": by }),
             }),
             ip,
             duration_ms: 0,
@@ -239,6 +244,26 @@ async fn visible_grant(a: &Arc<Access>, who: &Who, id: &str) -> crate::Result<cr
     let id2 = id.to_string();
     let g = blocking(a.clone(), move |a| a.store.get(&id2)).await?;
     if visible(who, &g) { Ok(g) } else { Err(Error::NotFound(format!("no token {id}"))) }
+}
+
+/// The grant `id` and the org `who` stops it as, when they don't see it otherwise: one they own
+/// or admin that it stays inside (docs/permissions.md, "Org admins"). The operator sees it anyway.
+pub(crate) async fn org_stopper(a: &Arc<Access>, who: &Who, id: &str) -> crate::Result<Option<(crate::store::Grant, crate::org_admins::OrgStop)>> {
+    let user = match who {
+        Who::User(u) => u.user.clone(),
+        Who::Grant(g) => match &g.user {
+            Some(u) => u.to_string(),
+            None => return Ok(None),
+        },
+        Who::Operator => return Ok(None),
+    };
+    let id2 = id.to_string();
+    let g = match blocking(a.clone(), move |a| a.store.get(&id2)).await {
+        Ok(g) => g,
+        Err(Error::NotFound(_)) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    Ok(a.stops_as(&user, &g).await?.map(|org| (g, crate::org_admins::OrgStop { org, by: user })))
 }
 
 /// Who acted, for the record: the signed-in admin (`usr_…`, docs/accounts.md), else the operator's
@@ -482,6 +507,9 @@ struct ListFilter {
     status: Option<String>,
     /// Exactly this hint (`rlt_…a1b2`): a pasted token's, never the token.
     hint: Option<String>,
+    /// Only the tokens inside this org (its id or name): every rule names the org or its projects.
+    /// Its owners and admins see these whoever made them (docs/permissions.md, "Org admins").
+    org: Option<String>,
 }
 
 impl ListFilter {
@@ -525,6 +553,7 @@ impl ListFilter {
             statuses,
             product: self.product.clone(),
             resource: self.resource.clone(),
+            names: Vec::new(),
             after,
             limit,
         })
@@ -551,9 +580,25 @@ fn made_for(g: &crate::store::Grant, product: &str, resource: Option<&str>) -> b
 
 /// A page of the grants `who` sees, each with its last 24 hours' requests (`activity`: allowed,
 /// denied, asked): `{tokens, next}`. A user sees their own and those they sponsor.
+///
+/// With `org`, the tokens inside it, whoever's (docs/permissions.md, "Org admins"): its owners'
+/// and admins' view, and the operator's; anyone else gets 404, as for an org they aren't in.
 async fn list(State(a): S, ext: Extensions, Query(f): Query<ListFilter>) -> crate::Result<Json<Value>> {
     let who = who(&a, &ext)?;
-    let q = f.query(who.mine().map(str::to_string))?;
+    let reach = match &f.org {
+        None => None,
+        Some(_) if f.kind.is_some() => return Err(Error::BadRequest("org lists tokens and connections, not workload logins".into())),
+        Some(org) => {
+            let runner = match &who {
+                Who::Operator => None,
+                Who::Grant(g) => g.user.as_deref().map(str::to_string),
+                Who::User(u) => Some(u.user.clone()),
+            };
+            Some(a.org_reach(runner, org).await?.1)
+        }
+    };
+    let mut q = f.query(if reach.is_some() { None } else { who.mine().map(str::to_string) })?;
+    q.names = reach.clone().unwrap_or_default();
     let now = code_sql::now_ms();
     let (grants, more, activity) = blocking(a, move |a| {
         let (grants, more) = a.store.grants_page(&q, now)?;
@@ -564,7 +609,10 @@ async fn list(State(a): S, ext: Extensions, Query(f): Query<ListFilter>) -> crat
     let next = more.then(|| grants.last().map(|g| crate::store::Cursor::of(g).encode())).flatten();
     let out: Vec<Value> = grants
         .into_iter()
-        .filter(|g| sees(&who, g))
+        .filter(|g| match &reach {
+            Some(r) => crate::org_admins::inside(g, r),
+            None => sees(&who, g),
+        })
         // `grant_names` narrowed it; a rule's own resources decide (an approval's rule doesn't).
         .filter(|g| f.product.as_deref().is_none_or(|p| made_for(g, p, f.resource.as_deref())))
         .map(|g| {
@@ -1014,16 +1062,28 @@ async fn decide_token(a: Arc<Access>, ext: &Extensions, id: String, approve: boo
     Ok(Json(json!(g)))
 }
 
-async fn revoke(State(a): S, ext: Extensions, Path(id): Path<String>) -> crate::Result<Json<Value>> {
+async fn revoke(State(a): S, ext: Extensions, Path(id): Path<String>) -> crate::Result<Response> {
     let who = who(&a, &ext)?;
-    let target = visible_grant(&a, &who, &id).await?;
-    if let Who::Grant(g) = who {
+    // One of the orgs they run, for a token inside it they don't otherwise see.
+    let (target, org) = match visible_grant(&a, &who, &id).await {
+        Ok(g) => (g, None),
+        Err(Error::NotFound(m)) => match org_stopper(&a, &who, &id).await? {
+            Some((g, o)) => (g, Some(o)),
+            None => return Err(Error::NotFound(m)),
+        },
+        Err(e) => return Err(e),
+    };
+    if let (Who::Grant(g), None) = (&who, &org) {
         // A grant revokes itself, or tokens it covers.
-        may_touch(&a, &g, &target).await?;
+        may_touch(&a, g, &target).await?;
     }
     let g = blocking(a.clone(), move |a| a.store.revoke(&id)).await?;
     a.ended_cards(&g);
-    Ok(Json(json!(g)))
+    let mut res = Json(json!(g)).into_response();
+    if let Some(o) = org {
+        res.extensions_mut().insert(o);
+    }
+    Ok(res)
 }
 
 #[derive(Deserialize)]

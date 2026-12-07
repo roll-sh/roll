@@ -2079,6 +2079,9 @@ static ROWS: &[Row] = &[
     // A customer-managed key wrapping the project's data key: seeing, setting and removing it are
     // the project admin's (it decides whether roll can read the project at all).
     row("*", "/v1/secrets/projects/{project}/kms", "secrets", ADMIN, one(&["project"], "project")),
+    // Rotating the project's data key (a new one seals; the sweeper re-encrypts and destroys the
+    // older one): the project admin's, as the wrapping is.
+    row("POST", "/v1/secrets/projects/{project}/kms/rotate-data-key", "secrets", ADMIN, one(&["project"], "project")),
     // AWS roles a project registers for dynamic credentials: listing is a read; adding one (roll
     // assumes it to check) and deleting one are admin.
     row("GET", "/v1/secrets/projects/{project}/aws-roles", "secrets", R, one(&["project"], "project")),
@@ -2380,6 +2383,10 @@ static ROWS: &[Row] = &[
     // A new credential for a link, the service redeployed with it and the old one revoked:
     // admin on the service (its credentials), and reveal on the resource, as linking it.
     row("POST", "/v1/apps/services/{id}/links/{kind}/{ref}/rotate", "apps", ADMIN, one(PG, "service")).lends(Lend::Path("kind", "ref")).needs_too(apps_rotate_also),
+    // A template's password, changed in its server (its credentials, as a link's are) and written
+    // to its roll secrets folder once its variables moved; the services that link it are
+    // redeployed only where the grant also deploys them (roll apps asks for each).
+    row("POST", "/v1/apps/services/{id}/environments/{env}/template/rotate", "apps", ADMIN, one(PG, "service")).env(EnvFrom::Param("env")).writes_too(WritesToo::ServiceFolder),
     row("*", "/v1/apps/services/{id}", "apps", M, one(PG, "service")),
     // A worker scaled on a stream group's lag or a queue's depth (a roll queue's, a Redis list's) has apps read it for it, and a web service's
     // pushes consume one (and dead-letter into it): read there too, write with a dead letter.

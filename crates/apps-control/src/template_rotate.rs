@@ -1,0 +1,426 @@
+//! A template's password rotated in place (docs/apps/README.md, "Rotating a template's password";
+//! RDS's and Atlas' rotation, Render's credentials): `POST …/environments/{env}/template/rotate`.
+//! The image reads its `*_PASSWORD` variables on its first start only, so a new value alone
+//! changes what links hand out, not the server. A rotation changes the server first, in the
+//! running instance, with the new password in the command's environment (never its command line):
+//!
+//! - **MySQL** holds two passwords for one user (dual passwords): the link's user gets the new one
+//!   beside the old (`RETAIN CURRENT PASSWORD`), and the old one is discarded later.
+//! - **MongoDB and RabbitMQ** hold one, so a second user is made like the first (its roles, or its
+//!   tags and permissions), `app` and `app_2` taking turns, and the first is dropped later. A
+//!   MongoDB service made before it had an app user gets one (`readWrite` on the app's database)
+//!   and keeps root, which links stop getting.
+//!
+//! Then the new password (and user) is stored, sealed, where the service's variables are (its
+//! roll secrets folder once they moved), and every service that links it in the environment is
+//! redeployed and followed. The old password is revoked by [`Apps::revoke_pass`] once nothing
+//! made before the rotation runs in any of them ([`Apps::holding_in`]), so no instance loses its
+//! database midway. One rotation waits at a time: a second is a 409 until the first's old password
+//! is revoked. What's left to do is a [`Pending`] in the store, so a restart finishes it.
+
+use crate::model::{InstanceState, LinkKind};
+use crate::rotate::Redeployed;
+use crate::template::{Template, sql_quoted};
+use crate::{Apps, Audit, Code, Error, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// How long a rotation stopped between the server and the store waits before the pass finishes
+/// or undoes it (a rotation still going is never that slow to store).
+const STALE_MS: i64 = 10 * 60_000;
+
+/// What a rotation left to do, kept in `state` (no secret: the new password's hash only).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Pending {
+    /// The user links hand out from it on.
+    user: String,
+    /// The user dropped once nothing holds the old password (a swap); none for MySQL, whose old
+    /// password is discarded, nor for MongoDB's first app user (root stays).
+    drop: Option<String>,
+    /// The new password was stored (false: the rotation is between the server and the store).
+    stored: bool,
+    /// Deployments made up to then may hold the old password (the database's clock).
+    at: i64,
+    /// SHA-256 of the new password: whether it was stored, when a rotation stopped midway.
+    hash: String,
+    /// Failed revocations, and when the next try is due.
+    #[serde(default)]
+    tries: u32,
+    #[serde(default)]
+    next: i64,
+}
+
+const KEY: &str = "template-rotation:";
+
+fn key(service: &str, env: &str) -> String {
+    format!("{KEY}{service}/{env}")
+}
+
+fn hash(password: &str) -> String {
+    use sha2::Digest;
+    hex::encode(sha2::Sha256::digest(password.as_bytes()))
+}
+
+/// What a rotation did.
+#[derive(Clone, Debug, Serialize)]
+pub struct TemplateRotation {
+    pub template: &'static str,
+    /// The user links get now (MySQL's and RabbitMQ's alternate with each rotation but MySQL's).
+    pub user: String,
+    /// The linked services' redeploys, followed until they settled.
+    pub deployments: Vec<LinkedRedeploy>,
+    /// Linked services that weren't redeployed, and why: they run with the old password, which is
+    /// revoked only after their next deploy.
+    pub waiting: Vec<String>,
+    /// Every redeploy is live (false: one is still going, or waits for an approval).
+    pub live: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct LinkedRedeploy {
+    pub service: String,
+    #[serde(flatten)]
+    pub deployment: Redeployed,
+}
+
+impl Apps {
+    /// `POST …/environments/{env}/template/rotate`, on a task of its own: the request waits for
+    /// it, but a client that goes away doesn't stop it between the server and the store.
+    pub async fn rotate_template(self: &Arc<Self>, service: &str, env: &str, who: crate::integrations::Asker<'_>, actor: Option<String>) -> Result<TemplateRotation> {
+        let (this, service, env) = (self.clone(), service.to_string(), env.to_string());
+        let (operator, user, grant) = (who.operator, who.user.cloned(), who.grant.cloned());
+        tokio::spawn(async move {
+            let who = crate::integrations::Asker { operator, user: user.as_ref(), grant: grant.as_ref() };
+            this.rotate_template_in(&service, &env, who, actor).await
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("the rotation stopped: {e}")))?
+    }
+
+    async fn rotate_template_in(self: &Arc<Self>, service: &str, env: &str, who: crate::integrations::Asker<'_>, actor: Option<String>) -> Result<TemplateRotation> {
+        let (svc, row) = self.service_env(service, env).await?;
+        let t = svc.template.as_deref().and_then(|t| Template::parse(t).ok()).ok_or_else(|| Error::BadRequest(format!("{} isn't made from a template: its passwords are the app's", svc.name)))?;
+        if row.active.is_none() {
+            return Err(Error::Refused(Code::NotDeployed, format!("nothing is deployed in {env} yet")));
+        }
+        let inst = self.running_instance(service, env).ok_or_else(|| Error::Conflict(format!("no instance of {} is running in {env}: its password is changed in the server, so it has to be up", svc.name)))?;
+        let (own, ..) = self.own_values(&svc, Some(&row)).await.map_err(|e| Error::Internal(format!("{}'s variables: {e:#}", svc.name)))?;
+        let (user_var, password_var) = t.link_user();
+        let get = |k: &str| own.get(k).filter(|v| !v.is_empty()).cloned();
+        // MongoDB's first app user (a service made before it had one): made, and root stays.
+        let first = t == Template::Mongodb && (get(user_var).is_none() || get(password_var).is_none());
+        let (old_user, old_password) = match first {
+            true => (None, None),
+            false => {
+                let u = get(user_var).ok_or_else(|| Error::Conflict(format!("{user_var} isn't set on {}", svc.name)))?;
+                (Some(u), Some(get(password_var).ok_or_else(|| Error::Conflict(format!("{password_var} isn't set on {}", svc.name)))?))
+            }
+        };
+        if let Some(u) = old_user.as_deref().filter(|u| !Template::user_ok(u)) {
+            return Err(Error::Conflict(format!("{user_var} is {u:?}: a rotation takes a user of letters, digits, _, - and . only")));
+        }
+        let user = match (&old_user, t.dual()) {
+            (Some(u), true) => u.clone(),
+            (Some(u), false) => Template::next_user(u),
+            (None, _) => "app".to_string(),
+        };
+        let drop = old_user.clone().filter(|_| !t.dual());
+        // The services that link it here, each redeployed as the caller may: checked before
+        // anything changes.
+        let targets = self.linked_here(&svc.project, service, env).await?;
+        if let Some(g) = who.grant {
+            let action = if env == crate::model::PRODUCTION { roll_auth::scope::Action::Deploy } else { roll_auth::scope::Action::Write };
+            for (id, name, ephemeral, _) in &targets {
+                if g.allows(&crate::gate_resource(&svc.project, Some(id.as_str()), env, *ephemeral), action) != roll_auth::scope::Outcome::Allow {
+                    return Err(Error::Forbidden(format!("rotating {}'s password redeploys {name}, which needs {} on it in {env}: nothing was rotated", svc.name, action.as_str())));
+                }
+            }
+        }
+        let password = crate::model::random(32);
+        let at = self.db(|s| s.now()).await?;
+        let pending = Pending { user: user.clone(), drop: drop.clone(), stored: false, at, hash: hash(&password), tries: 0, next: 0 };
+        let (k, v) = (key(service, env), serde_json::to_string(&pending).expect("serializes"));
+        if !self.db(move |s| s.claim_state(&k, &v)).await? {
+            return Err(Error::Conflict(self.rotation_waits(&svc, env).await));
+        }
+        let unclaim = || async {
+            let k = key(service, env);
+            let _ = self.db(move |s| s.take_state(&k)).await;
+        };
+        // The server first: both passwords work until the old one is revoked.
+        let db = get("MONGO_INITDB_DATABASE").unwrap_or_else(|| "app".into());
+        let sent = if t == Template::Mysql { sql_quoted(&password) } else { password.clone() };
+        let env_of = |extra: &[(&'static str, String)]| -> Vec<(&'static str, String)> {
+            let mut e = vec![("ROLL_USER", user.clone()), ("ROLL_PASSWORD", sent.clone()), ("ROLL_OLD_USER", old_user.clone().unwrap_or_default()), ("ROLL_DB", db.clone())];
+            e.extend(extra.iter().cloned());
+            e
+        };
+        if let Err(e) = self.run_in(&inst, t.grant(), &env_of(&[]), &password).await {
+            unclaim().await;
+            return Err(Error::Conflict(format!("{}'s server didn't take the new password, so nothing changed: {e}", svc.name)));
+        }
+        // Then the variables, where the service keeps them; audited with that write.
+        let mut set = BTreeMap::new();
+        set.insert(password_var.to_string(), password.clone());
+        if old_user.as_deref() != Some(user.as_str()) {
+            set.insert(user_var.to_string(), user.clone());
+        }
+        let names: Vec<String> = targets.iter().map(|(_, n, _, _)| n.clone()).collect();
+        let entry = Audit::service("template.rotated", service, env, actor.clone(), json!({ "template": t.name(), "user": user, "linked": names }));
+        let stored = self.audit_change(entry, self.store_rotated(&svc, env, set, who)).await;
+        if let Err(e) = stored {
+            // Undone at the server: MySQL's old password alone again, a swap's new user dropped.
+            let undo = env_of(&[("ROLL_OLD_PASSWORD", old_password.as_deref().map(sql_quoted).unwrap_or_default()), ("ROLL_DROP_USER", user.clone())]);
+            let undone = match first && t == Template::Mongodb {
+                // (MongoDB's first app user stays: harmless, and the next try updates it.)
+                true => Ok(()),
+                false => self.run_in(&inst, t.undo(), &undo, &password).await,
+            };
+            unclaim().await;
+            return Err(match undone {
+                Ok(()) => e,
+                Err(u) => Error::Conflict(format!("{e}; and the server still has the new password beside the old one ({u})")),
+            });
+        }
+        // Stored: deployments made from now on read the new one. Nothing to revoke for MongoDB's
+        // first app user.
+        let at = self.db(|s| s.now()).await?;
+        let k = key(service, env);
+        let done = drop.is_none() && !t.dual();
+        let value = serde_json::to_string(&Pending { stored: true, at, ..pending }).expect("serializes");
+        self.db(move |s| if done { s.take_state(&k).map(|_| ()) } else { s.set_state(&k, &value) }).await?;
+        self.logs.sink(format!("env:{service}/{env}"), crate::logs::Stream::System).line(match done {
+            true => format!("links get the app user {user} from their next deploy (root stays, for backups and you)"),
+            false => format!("password rotated: links get {user}'s new one from their next deploy; the old one works until nothing that linked it before runs"),
+        });
+        self.settings_changed();
+        self.changed(service);
+        while self.db(|s| s.now()).await? <= at {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        // The linked services, redeployed with it and followed.
+        let message = format!("Rotate {}'s password", svc.name);
+        let (mut made, mut waiting) = (Vec::new(), Vec::new());
+        for (id, name, _, active) in &targets {
+            if !active {
+                waiting.push(format!("{name}: nothing deployed in {env}"));
+                continue;
+            }
+            match self.redeploy(id, env, json!({ "message": message }), actor.clone(), None).await {
+                Ok(d) => made.push((id.clone(), env.to_string(), d.id)),
+                Err(e) => waiting.push(format!("{name}: {e}")),
+            }
+        }
+        let settled = self.follow_all(&made).await?;
+        let live = settled.iter().all(|(_, d)| !d.status.pending() && d.status != crate::model::DeployStatus::Ready);
+        let deployments = settled.into_iter().map(|(service, deployment)| LinkedRedeploy { service, deployment }).collect();
+        Ok(TemplateRotation { template: t.name(), user, deployments, waiting, live })
+    }
+
+    /// The services of `project` that link `service`, with their `env`: (id, name, ephemeral,
+    /// something deployed there). Those without the environment aren't listed.
+    async fn linked_here(self: &Arc<Self>, project: &str, service: &str, env: &str) -> Result<Vec<(String, String, bool, bool)>> {
+        let (sid, p, e) = (service.to_string(), project.to_string(), env.to_string());
+        self.db(move |s| {
+            let mut out = Vec::new();
+            for id in s.linking(LinkKind::Service, &sid)? {
+                let Ok(other) = s.service(&id) else { continue };
+                if other.project != p {
+                    continue;
+                }
+                if let Ok(row) = s.environment(&id, &e) {
+                    out.push((id, other.name, row.ephemeral, row.active.is_some()));
+                }
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    /// The template's new values stored where its variables are: its roll secrets folder (as the
+    /// caller) once they moved there, else roll apps' own rows; sealed either way. A folder that
+    /// asks for a change request keeps the request, and roll apps' rows (which win over it) take
+    /// the values now.
+    async fn store_rotated(self: &Arc<Self>, svc: &crate::store::ServiceRow, env: &str, set: BTreeMap<String, String>, who: crate::integrations::Asker<'_>) -> Result<()> {
+        let names: Vec<String> = set.keys().cloned().collect();
+        let v = self.change_variables(&svc.id, env, json!({ "set": set, "seal": names }), Some(who), false).await?;
+        if v.get("request").is_some() {
+            let (sid, e, seal) = (svc.id.clone(), env.to_string(), names.into_iter().collect::<BTreeSet<_>>());
+            self.db(move |s| s.change_variables_made(&sid, &e, &set, &[], &seal, &BTreeMap::new())).await?;
+        }
+        Ok(())
+    }
+
+    /// The template's instance running in `env` on this node (the service's owner).
+    fn running_instance(self: &Arc<Self>, service: &str, env: &str) -> Option<String> {
+        self.live(service, env).instances().into_iter().find(|i| i.state() == InstanceState::Running).map(|i| i.name.clone())
+    }
+
+    /// `command` in instance `name` with `env` in its environment; its stderr (300 characters,
+    /// `secret` never) as the error when it fails.
+    async fn run_in(self: &Arc<Self>, name: &str, command: &str, env: &[(&'static str, String)], secret: &str) -> std::result::Result<(), String> {
+        let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        match self.deps.runtime.exec_output_env(name, command, &env, Duration::from_secs(120), 4096).await {
+            Ok(o) if o.code == Some(0) => Ok(()),
+            Ok(o) => {
+                let mut why = String::from_utf8_lossy(&o.stderr).into_owned();
+                if !secret.is_empty() {
+                    why = why.replace(secret, "…");
+                }
+                let why: String = why.trim().chars().take(300).collect();
+                Err(format!("{}: {why}", o.code.map_or("timed out".to_string(), |c| format!("exit {c}"))))
+            }
+            Err(e) => Err(format!("{e:#}")),
+        }
+    }
+
+    /// The 409 for a rotation while the last one's old password still waits: which linked
+    /// services still run with it.
+    async fn rotation_waits(self: &Arc<Self>, svc: &crate::store::ServiceRow, env: &str) -> String {
+        let k = key(&svc.id, env);
+        let p: Option<Pending> = self.db(move |s| s.get_state(&k)).await.ok().flatten().and_then(|v| serde_json::from_str(&v).ok());
+        let Some(p) = p.filter(|p| p.stored) else { return format!("{}'s password is being rotated in {env} now", svc.name) };
+        let holding = self.template_holders(&svc.project, &svc.id, env, p.at).await.unwrap_or_default();
+        match holding.is_empty() {
+            true => format!("{}'s last rotation in {env} is revoking its old password now: try again in a minute", svc.name),
+            false => format!("{}'s last rotation in {env} keeps its old password until {} {} redeployed (deployments from before it still run): redeploy them, then rotate", svc.name, holding.join(", "), if holding.len() == 1 { "is" } else { "are" }),
+        }
+    }
+
+    /// The services linking `service` that may still run in `env` with the password current
+    /// before `at`.
+    async fn template_holders(self: &Arc<Self>, project: &str, service: &str, env: &str, at: i64) -> Result<Vec<String>> {
+        let mut out = Vec::new();
+        for (id, name, _, _) in self.linked_here(project, service, env).await? {
+            if !self.holding_in(&id, 0, at, BTreeMap::new(), Some(env.to_string())).await?.is_empty() {
+                out.push(name);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Each template rotation's old password revoked once nothing that linked it before runs, on
+    /// the template's owner (where its instance runs); a rotation that stopped between the server
+    /// and the store finished or undone. From [`Apps::revoke_pass`].
+    pub(crate) async fn template_revoke_pass(self: &Arc<Self>, now: i64) {
+        let Ok(rows) = self.db(|s| s.states_from(KEY)).await else { return };
+        for (k, v) in rows {
+            let Some((service, env)) = k.strip_prefix(KEY).and_then(|r| r.split_once('/')) else { continue };
+            let Ok(p) = serde_json::from_str::<Pending>(&v) else { continue };
+            if !self.owns(service) || p.next > now || (!p.stored && now - p.at < STALE_MS) {
+                continue;
+            }
+            // (A deleted service's rows go with it.)
+            if let Err(e) = self.template_revoke(service, env, p, now).await.or_else(|e| if matches!(e, Error::NotFound(_)) { Ok(()) } else { Err(e) }) {
+                tracing::warn!(service, env, error = %e, "apps: a template rotation's old password wasn't revoked; tried again");
+            }
+        }
+    }
+
+    async fn template_revoke(self: &Arc<Self>, service: &str, env: &str, p: Pending, now: i64) -> Result<()> {
+        let (svc, row) = self.service_env(service, env).await?;
+        let Some(t) = svc.template.as_deref().and_then(|t| Template::parse(t).ok()) else { return Ok(()) };
+        let Some(inst) = self.running_instance(service, env) else { return Ok(()) };
+        let log = self.logs.sink(format!("env:{service}/{env}"), crate::logs::Stream::System);
+        let (user_var, password_var) = t.link_user();
+        let (own, ..) = self.own_values(&svc, Some(&row)).await.map_err(|e| Error::Internal(format!("{e:#}")))?;
+        let k = key(service, env);
+        if !p.stored {
+            // Stopped between the server and the store: stored after all (its hash is what the
+            // variables hold), or undone at the server.
+            let current = own.get(password_var).cloned().unwrap_or_default();
+            if hash(&current) == p.hash {
+                let (value, k) = (serde_json::to_string(&Pending { stored: true, at: now, ..p }).expect("serializes"), k.clone());
+                return self.db(move |s| s.set_state(&k, &value)).await;
+            }
+            let quoted = sql_quoted(&current);
+            let undo = [("ROLL_USER", own.get(user_var).cloned().unwrap_or_default()), ("ROLL_OLD_PASSWORD", quoted), ("ROLL_DROP_USER", p.user.clone()), ("ROLL_DB", own.get("MONGO_INITDB_DATABASE").cloned().unwrap_or_else(|| "app".into()))];
+            // (A swap whose new user is the variables' still is MongoDB's first app user: kept.)
+            if t.dual() || own.get(user_var) != Some(&p.user) {
+                self.run_in(&inst, t.undo(), &undo, &current).await.map_err(Error::Conflict)?;
+            }
+            self.db(move |s| s.take_state(&k)).await?;
+            log.line("a password rotation that stopped before its new password was stored was undone: the old one is the only one");
+            return Ok(());
+        }
+        let holding = self.template_holders(&svc.project, service, env, p.at).await?;
+        if !holding.is_empty() {
+            return Ok(());
+        }
+        let revoke = [("ROLL_USER", p.user.clone()), ("ROLL_DROP_USER", p.drop.clone().unwrap_or_default()), ("ROLL_DB", own.get("MONGO_INITDB_DATABASE").cloned().unwrap_or_else(|| "app".into()))];
+        match self.run_in(&inst, t.revoke(), &revoke, "").await {
+            Ok(()) => {
+                self.db(move |s| s.take_state(&k)).await?;
+                log.line(match &p.drop {
+                    Some(u) => format!("the rotated password's old user {u} was dropped: nothing that linked it before runs"),
+                    None => "the rotated password's old one was discarded: nothing that linked it before runs".to_string(),
+                });
+                self.changed(service);
+                Ok(())
+            }
+            Err(e) => {
+                // Tried again, waiting twice as long each time (an hour at most).
+                let tries = p.tries + 1;
+                let wait = (10_000i64 << tries.min(9)).min(3_600_000);
+                if p.tries == 0 {
+                    log.line(format!("the rotated password's old one couldn't be revoked yet ({e}): it still works; tried again, less and less often"));
+                }
+                let value = serde_json::to_string(&Pending { tries, next: now + wait, ..p }).expect("serializes");
+                self.db(move |s| s.set_state(&k, &value)).await?;
+                Err(Error::Conflict(e))
+            }
+        }
+    }
+
+    /// After a MongoDB environment's deployment went live: its app user made as its variables say
+    /// (a new service's first deploy; a volume restored from before it) or given its password
+    /// again, so the variables and the server agree. A service made before it had one gets one,
+    /// and links get it from their next deploy. Not on the first start itself (an init script):
+    /// the image's init phase listens on 127.0.0.1 only, which a longer one makes roll's start
+    /// check refuse.
+    pub(crate) async fn mongodb_app_user(self: &Arc<Self>, service: &str, env: &str) {
+        let k = key(service, env);
+        // A rotation in progress owns the users.
+        if self.db(move |s| s.get_state(&k)).await.ok().flatten().is_some() {
+            return;
+        }
+        let Ok((svc, row)) = self.service_env(service, env).await else { return };
+        let Some(inst) = self.running_instance(service, env) else { return };
+        let Ok((own, ..)) = self.own_values(&svc, Some(&row)).await else { return };
+        let get = |k: &str| own.get(k).filter(|v| !v.is_empty()).cloned();
+        let log = self.logs.sink(format!("env:{service}/{env}"), crate::logs::Stream::System);
+        let db = get("MONGO_INITDB_DATABASE").unwrap_or_else(|| "app".into());
+        match (get("MONGO_APP_USERNAME"), get("MONGO_APP_PASSWORD")) {
+            (Some(user), Some(password)) => {
+                let vars = [("ROLL_USER", user), ("ROLL_PASSWORD", password.clone()), ("ROLL_OLD_USER", String::new()), ("ROLL_DB", db)];
+                if let Err(e) = self.run_in(&inst, Template::Mongodb.grant(), &vars, &password).await {
+                    log.line(format!("the app user links get couldn't be checked in MongoDB: {e}"));
+                }
+            }
+            _ => {
+                let password = crate::model::random(32);
+                let env_vars = [("ROLL_USER", "app".to_string()), ("ROLL_PASSWORD", password.clone()), ("ROLL_OLD_USER", String::new()), ("ROLL_DB", db)];
+                if let Err(e) = self.run_in(&inst, Template::Mongodb.grant(), &env_vars, &password).await {
+                    log.line(format!("links still get root: the app user couldn't be made ({e}); tried again at the next deploy"));
+                    return;
+                }
+                // roll apps' own sealed rows (they win over a folder's): no person is here to
+                // write a folder as.
+                let set: BTreeMap<String, String> = [("MONGO_APP_USERNAME".to_string(), "app".to_string()), ("MONGO_APP_PASSWORD".to_string(), password)].into();
+                let seal: BTreeSet<String> = set.keys().cloned().collect();
+                let (sid, e) = (service.to_string(), env.to_string());
+                match self.db(move |s| s.change_variables_made(&sid, &e, &set, &[], &seal, &BTreeMap::new())).await {
+                    Ok(()) => {
+                        self.audit("template.app_user", service, env, None, json!({ "user": "app" })).await;
+                        log.line("made the app user links get (readWrite on the app's database): they get it from their next deploy, and root stays for backups and you");
+                        self.changed(service);
+                    }
+                    Err(e) => log.line(format!("links still get root: the app user's password couldn't be stored ({e}); tried again at the next deploy")),
+                }
+            }
+        }
+    }
+}

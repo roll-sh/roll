@@ -2641,6 +2641,108 @@ async fn the_mysql_template_makes_a_private_database_a_link_reaches() {
     assert_eq!((file.apps["db"].template.as_deref(), file.apps["db"].image.as_deref(), file.apps["blog"].links.as_slice()), (Some("mysql"), None, &["db".to_string()][..]), "{}", out["roll_toml"]);
 }
 
+/// A template's password rotated in place (README, "MySQL", "Rotating the password"): changed in
+/// the running server first, with the new password in the command's environment only, then
+/// stored, and the services that link it redeployed with it. The old one is revoked only once no
+/// deployment from before runs in any of them: a linked service whose redeploy failed keeps it
+/// working, and a second rotation waits meanwhile. MySQL's user keeps its name (dual passwords);
+/// MongoDB's and RabbitMQ's swap to a second user and drop the first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_template_password_rotates_in_place_and_the_old_one_goes_after_the_switch() {
+    let w = world().await;
+    let (st, db) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "db", "template": "mysql" }))).await;
+    assert_eq!(st, StatusCode::CREATED, "{db}");
+    let id = db["id"].as_str().unwrap().to_string();
+    settled(&w, &id, "production", db["environments"][0]["latest"]["id"].as_str().unwrap()).await;
+    // Two services link it; `jobs`'s redeploys fail, so its old deployment stays live.
+    let mut linked = Vec::new();
+    for name in ["blog", "jobs"] {
+        let (app, _) = image_service(&w, name, json!({"port": 80})).await;
+        let app_id = app["id"].as_str().unwrap().to_string();
+        call(&w.api, "PUT", &format!("/v1/apps/services/{app_id}/links/service/{id}"), Some(json!({}))).await;
+        let base = format!("/v1/apps/services/{app_id}/environments/production");
+        call(&w.api, "PATCH", &format!("{base}/variables"), Some(json!({"set": {"FAKE_ECHO": "DATABASE_URL"}}))).await;
+        let (_, r) = call(&w.api, "POST", &format!("{base}/redeploy"), Some(json!({}))).await;
+        settled(&w, &app_id, "production", r["id"].as_str().unwrap()).await;
+        linked.push((app_id, app, r["id"].as_str().unwrap().to_string()));
+    }
+    let jobs = linked[1].0.clone();
+    call(&w.api, "PATCH", &format!("/v1/apps/services/{jobs}"), Some(json!({"run": {"health_path": "/healthz", "health_timeout_s": 1}}))).await;
+    call(&w.api, "PATCH", &format!("/v1/apps/services/{jobs}/environments/production/variables"), Some(json!({"set": {"FAKE_UNHEALTHY": "1"}}))).await;
+    let old = call(&w.api, "GET", &format!("/v1/apps/services/{}/environments/production/variables/values", linked[0].0), None).await.1["MYSQL_PASSWORD"].as_str().unwrap().to_string();
+    let rotate = format!("/v1/apps/services/{id}/environments/production/template/rotate");
+    let ran = || w.fake.commands_env.lock().clone();
+    let before = ran().len();
+    let (st, r) = call(&w.api, "POST", &rotate, None).await;
+    assert_eq!((st, &r["user"]), (StatusCode::OK, &json!("app")), "{r}");
+    // The server took the new one first: a statement on mysql's stdin, the password only in its
+    // environment.
+    let (_, command, env) = ran()[before].clone();
+    let new = env.iter().find(|(k, _)| k == "ROLL_PASSWORD").unwrap().1.clone();
+    assert!(command.contains("RETAIN CURRENT PASSWORD") && !command.contains(&new) && new.len() == 32 && new != old, "{command}");
+    // blog's redeploy carries it; jobs's failed and still runs the old one.
+    let deps = r["deployments"].as_array().unwrap();
+    let blog = deps.iter().find(|d| d["service"] == linked[0].0.as_str()).unwrap();
+    assert_eq!(blog["status"], "active", "{r}");
+    assert!(deps.iter().any(|d| d["service"] == jobs.as_str() && d["status"] == "failed"), "{r}");
+    let (_, body) = visit_deployment(&w, &host(&linked[0].1["environments"][0]["url"]), blog["id"].as_str().unwrap()).await;
+    assert_eq!(body["vars"]["DATABASE_URL"], format!("mysql://app:{new}@db.production.internal:3306/app"), "{body}");
+    let (_, listed) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/environments/production/variables"), None).await;
+    assert!(listed["vars"].as_array().unwrap().iter().any(|x| x["name"] == "MYSQL_PASSWORD" && x["sealed"] == true), "{listed}");
+    // While jobs runs with the old one it stays, and a second rotation waits, naming it.
+    for _ in 0..3 {
+        w.apps.revoke_pass(code_sql::now_ms()).await;
+    }
+    assert_eq!(ran().len(), before + 1, "nothing revoked: {:?}", &ran()[before..]);
+    let (st, e) = call(&w.api, "POST", &rotate, None).await;
+    assert!(st == StatusCode::CONFLICT && e.to_string().contains("jobs"), "{e}");
+    // jobs deployed again: once nothing from before runs, the old password is discarded.
+    call(&w.api, "PATCH", &format!("/v1/apps/services/{jobs}/environments/production/variables"), Some(json!({"unset": ["FAKE_UNHEALTHY"]}))).await;
+    let (_, d) = call(&w.api, "POST", &format!("/v1/apps/services/{jobs}/environments/production/redeploy"), Some(json!({}))).await;
+    assert_eq!(settled(&w, &jobs, "production", d["id"].as_str().unwrap()).await["status"], "active");
+    for _ in 0..400 {
+        if ran().len() > before + 1 {
+            break;
+        }
+        w.apps.revoke_pass(code_sql::now_ms()).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let (_, command, _) = ran()[before + 1].clone();
+    assert!(command.contains("DISCARD OLD PASSWORD"), "{command}");
+    for (app_id, _, was) in &linked {
+        assert!(!w.fake.instances(app_id).iter().any(|(_, d, _)| d == was), "revoked only once {app_id}'s old deployment stopped");
+    }
+    let (_, act) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/activity"), None).await;
+    assert!(act.to_string().contains("template.rotated") && !act.to_string().contains(&new), "audited, never a value: {act}");
+    // MongoDB and RabbitMQ hold one password per user: a second user like the first, dropped once
+    // nothing from before runs.
+    for (template, url) in [("mongodb", "MONGODB_URL"), ("rabbitmq", "AMQP_URL")] {
+        let (_, t) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": format!("{template}-db"), "template": template }))).await;
+        let tid = t["id"].as_str().unwrap().to_string();
+        settled(&w, &tid, "production", t["environments"][0]["latest"]["id"].as_str().unwrap()).await;
+        let (app, _) = image_service(&w, &format!("{template}-app"), json!({"port": 80})).await;
+        let app_id = app["id"].as_str().unwrap().to_string();
+        call(&w.api, "PUT", &format!("/v1/apps/services/{app_id}/links/service/{tid}"), Some(json!({}))).await;
+        call(&w.api, "PATCH", &format!("/v1/apps/services/{app_id}/environments/production/variables"), Some(json!({"set": {"FAKE_ECHO": url}}))).await;
+        let before = ran().len();
+        let (st, r) = call(&w.api, "POST", &format!("/v1/apps/services/{tid}/environments/production/template/rotate"), None).await;
+        assert_eq!((st, &r["user"]), (StatusCode::OK, &json!("app_2")), "{r}");
+        let grant = ran().into_iter().skip(before).find(|(_, _, e)| e.iter().any(|(k, v)| k == "ROLL_USER" && v == "app_2")).unwrap_or_else(|| panic!("{:?}", &ran()[before..]));
+        let new = grant.2.iter().find(|(k, _)| k == "ROLL_PASSWORD").unwrap().1.clone();
+        assert!(grant.2.contains(&("ROLL_OLD_USER".into(), "app".into())) && !grant.1.contains(&new), "{grant:?}");
+        let (_, body) = visit_deployment(&w, &host(&app["environments"][0]["url"]), r["deployments"][0]["id"].as_str().unwrap()).await;
+        assert!(body["vars"][url].as_str().unwrap().starts_with(&format!("{}://app_2:{new}@", if template == "mongodb" { "mongodb" } else { "amqp" })), "{body}");
+        for _ in 0..400 {
+            if ran().iter().skip(before).any(|(_, _, e)| e.contains(&("ROLL_DROP_USER".into(), "app".into()))) {
+                break;
+            }
+            w.apps.revoke_pass(code_sql::now_ms()).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(ran().iter().skip(before).any(|(_, _, e)| e.contains(&("ROLL_DROP_USER".into(), "app".into()))), "app dropped: {:?}", &ran()[before..]);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_link_puts_its_variables_in_the_instances() {
     let w = world().await;
@@ -7526,7 +7628,7 @@ async fn a_team_visitors_note_carries_a_session_replay() {
     }
     assert_eq!(send("pv-team", "GET", "/__roll/recording", &team, Body::empty()).await.unwrap().status(), StatusCode::NOT_FOUND, "nothing of one goes out");
     let anyone = "roll_access_pv-open=junk";
-    assert!(text(send("pv-open", "GET", "/__roll/feedback.js", anyone, Body::empty()).await.unwrap()).await.contains("recorder = null(host, CANVAS)"), "an outsider's button records nothing");
+    assert!(text(send("pv-open", "GET", "/__roll/feedback.js", anyone, Body::empty()).await.unwrap()).await.contains("recorder = null(host, CANVAS, !!SESSIONS)"), "an outsider's button records nothing");
     assert_eq!(send("pv-open", "POST", "/__roll/recording", anyone, Body::from("{}")).await.unwrap().status(), StatusCode::NOT_FOUND, "nor uploads");
     // Past 2 MiB, in chunks with no length said: refused, nothing handed on.
     let chunks = futures::stream::iter((0..33).map(|_| Ok::<_, std::io::Error>(bytes::Bytes::from(vec![b' '; 64 << 10]))));
@@ -9395,22 +9497,45 @@ async fn the_mongodb_template_makes_a_private_database_a_link_reaches() {
     let (_, v) = call(&w.api, "GET", &format!("{app_base}/variables/values"), None).await;
     let password = v["MONGODB_PASSWORD"].as_str().unwrap_or_else(|| panic!("{v}")).to_string();
     assert_eq!(password.len(), 32, "generated");
-    assert_eq!(v["MONGODB_URL"], format!("mongodb://root:{password}@db.production.internal:27017/app?authSource=admin"), "{v}");
+    // The app user (readWrite on its database, made once its first deploy is live), never root.
+    assert_eq!(v["MONGODB_URL"], format!("mongodb://app:{password}@db.production.internal:27017/app"), "{v}");
+    // A service made before the app user links root until its next deploy makes one.
+    call(&w.api, "PATCH", &format!("{base}/variables"), Some(json!({"unset": ["MONGO_APP_USERNAME", "MONGO_APP_PASSWORD"]}))).await;
+    let (_, v) = call(&w.api, "GET", &format!("{app_base}/variables/values"), None).await;
+    assert!(v["MONGODB_URL"].as_str().unwrap().starts_with("mongodb://root:"), "{v}");
+    let before = w.fake.commands_env.lock().len();
+    let (_, d) = call(&w.api, "POST", &format!("{base}/redeploy"), Some(json!({}))).await;
+    settled(&w, &id, "production", d["id"].as_str().unwrap()).await;
+    let mut made = None;
+    for _ in 0..400 {
+        made = w.fake.commands_env.lock().iter().skip(before).find(|(_, c, e)| c.contains("createUser") && e.contains(&("ROLL_USER".into(), "app".into()))).cloned();
+        let (_, v) = call(&w.api, "GET", &format!("{app_base}/variables/values"), None).await;
+        if made.is_some() && v["MONGODB_URL"].as_str().is_some_and(|u| u.starts_with("mongodb://app:")) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let (_, command, env) = made.expect("the app user made in the server");
+    let made_pw = env.iter().find(|(k, _)| k == "ROLL_PASSWORD").unwrap().1.clone();
+    assert!(!command.contains(&made_pw), "{command}");
+    let (_, v) = call(&w.api, "GET", &format!("{app_base}/variables/values"), None).await;
+    assert_eq!(v["MONGODB_URL"], format!("mongodb://app:{made_pw}@db.production.internal:27017/app"), "{v}");
 
-    // Moved into its folder, and changed there: the linked service's next deploy reads that.
+    // Its variables in its folder, and changed there: the linked service's next deploy reads that
+    // (the app user it made is roll apps' own, which wins over the folder's).
     let (st, m) = call(&w.api, "POST", &format!("{base}/variables/move"), None).await;
     assert_eq!(st, StatusCode::OK, "{m}");
     let (_, d) = call(&w.api, "POST", &format!("{base}/redeploy"), Some(json!({}))).await;
     settled(&w, &id, "production", d["id"].as_str().unwrap()).await;
     assert_eq!(call(&w.api, "GET", &format!("{base}/variables"), None).await.1["store"]["state"], "folder");
-    for k in KEYS.lock().iter_mut().filter(|k| k.0 == id && k.1 == "MONGO_INITDB_ROOT_PASSWORD") {
-        k.2 = "moved-0123456789".into();
+    for k in KEYS.lock().iter_mut().filter(|k| k.0 == id && k.1 == "MONGO_INITDB_DATABASE") {
+        k.2 = "shop".into();
     }
     call(&w.api, "PATCH", &format!("{app_base}/variables"), Some(json!({"set": {"FAKE_ECHO": "MONGODB_URL"}}))).await;
     let (_, r) = call(&w.api, "POST", &format!("{app_base}/redeploy"), Some(json!({}))).await;
     settled(&w, &app_id, "production", r["id"].as_str().unwrap()).await;
     let (st, body) = visit_deployment(&w, &host(&app["environments"][0]["url"]), r["id"].as_str().unwrap()).await;
-    assert_eq!((st, &body["vars"]["MONGODB_URL"]), (StatusCode::OK, &json!("mongodb://root:moved-0123456789@db.production.internal:27017/app?authSource=admin")), "{body}");
+    assert_eq!((st, &body["vars"]["MONGODB_URL"]), (StatusCode::OK, &json!(format!("mongodb://app:{made_pw}@db.production.internal:27017/shop"))), "{body}");
 }
 
 /// RabbitMQ from its template (README, "RabbitMQ"), made and linked as MongoDB is: a private TCP
