@@ -699,10 +699,20 @@ instance). Only public keys come to roll.
   (`ssh_keys::UNVERIFIED_UNTIL_MS`, checked on every connection). The
   account page marks them and proves one with "Prove" (a challenge for that key, then its
   signature).
-- Ed25519, ECDSA (P-256/384/521) and RSA of 2048 bits or more; not DSA, not certificates, and
-  not the `sk-` hardware forms yet (their signatures say whether the key was touched, and
-  neither ssh-key nor russh checks that, so "touch required" wouldn't hold), never a private key (400 says to paste the `.pub` line). At most 20 a
-  person. A key is on one account only (409 otherwise: it couldn't say who signed in).
+- Ed25519, ECDSA (P-256/384/521), RSA of 2048 bits or more, and security keys' (FIDO, as
+  GitHub and GitLab take them: `sk-ssh-ed25519@openssh.com` and
+  `sk-ecdsa-sha2-nistp256@openssh.com`, `ssh-keygen -t ed25519-sk`); not DSA, not certificates,
+  never a private key (400 says to paste the `.pub` line). At most 20 a person. A key is on one
+  account only (409 otherwise: it couldn't say who signed in).
+- A security key signs as OpenSSH's PROTOCOL.u2f says (`sshsig.rs`): `SHA-256(application) ‖
+  flags ‖ counter ‖ SHA-256(data)`, the flags and counter after the signature. Its proof must
+  have been made with a touch: a signature without the user-presence flag is 400
+  `bad_signature` ("wasn't touched"), as `ssh-keygen -Y verify` refuses it. The challenge's
+  command names `~/.ssh/id_ed25519_sk` or `id_ecdsa_sk`.
+- roll apps' SSH listener doesn't sign security keys in yet: russh (0.65) verifies their
+  signatures but doesn't hand its handler the signature's flags, so the listener couldn't refuse
+  one made without a touch. It refuses their algorithms (`KEY_ALGORITHMS` in
+  `apps-control/src/ssh.rs`) until russh passes the flags on.
 - The listener finds a key by its SHA-256 fingerprint (as `ssh-keygen -lf` prints it) on every
   connection and asks for its person as they are now: a person who can't sign in any more
   (disabled, deleted, outside the allowed domains) has no key. What they may reach is decided by

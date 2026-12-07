@@ -921,8 +921,8 @@ pub enum AppsCmd {
     SshKeySign {
         /// The challenge's nonce.
         nonce: String,
-        /// The key's private half (default: ~/.ssh/id_ed25519, id_ecdsa or id_rsa, the first
-        /// that exists).
+        /// The key's private half (default: ~/.ssh/id_ed25519, id_ecdsa, id_rsa, id_ed25519_sk
+        /// or id_ecdsa_sk, the first that exists).
         #[arg(short = 'i', long)]
         key: Option<PathBuf>,
     },
@@ -2429,7 +2429,7 @@ fn ssh_key_sign(nonce: &str, key: Option<PathBuf>) -> anyhow::Result<()> {
     let command = |key: &str| format!("printf '%s' '{nonce}' | ssh-keygen -Y sign -n roll-ssh-key -f {key}");
     let key = key.or_else(|| {
         let ssh = crate::sys::home()?.join(".ssh");
-        ["id_ed25519", "id_ecdsa", "id_rsa"].into_iter().map(|f| ssh.join(f)).find(|p| p.is_file())
+        ["id_ed25519", "id_ecdsa", "id_rsa", "id_ed25519_sk", "id_ecdsa_sk"].into_iter().map(|f| ssh.join(f)).find(|p| p.is_file())
     });
     let Some(key) = key else {
         println!("{}", command("~/.ssh/id_ed25519"));
