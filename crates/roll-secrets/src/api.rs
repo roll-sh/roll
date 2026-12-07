@@ -131,6 +131,7 @@ pub fn router(s: Arc<Secrets>) -> Router {
         .route("/v1/secrets/findings", get(all_health))
         .route(&format!("{P}/rotations"), get(rotations))
         .route(&format!("{P}/kms"), get(kms_key).put(set_kms_key).delete(unset_kms_key))
+        .route(&format!("{P}/kms/rotate-data-key"), post(rotate_data_key))
         .route(&format!("{P}/aws-roles"), get(aws_roles).post(add_aws_role))
         .route(&format!("{P}/aws-roles/{{id}}"), axum::routing::delete(delete_aws_role).patch(update_aws_role))
         .route(&format!("{P}/aws-users"), get(aws_users).post(add_aws_user))
@@ -1721,9 +1722,17 @@ struct KmsBody {
     key: String,
 }
 
-/// The customer-managed key wrapping the project's data key (`{key: null}` when none).
+/// The customer-managed key wrapping the project's data key (`{key: null}` when none), and the
+/// project's data keys: which seals, which older ones are still held and how much they still seal.
 async fn kms_key(State(s): S, Who(c): Who, Path(project): Path<String>) -> crate::Result<Response> {
-    Ok(ok(json!({ "key": blocking(s, move |s| s.kms_key(&project, &c)).await? })))
+    let (key, data_key) = blocking(s, move |s| Ok((s.kms_key(&project, &c)?, s.data_keys(&project, &c)?))).await?;
+    Ok(ok(json!({ "key": key, "data_key": data_key })))
+}
+
+/// A new current data key for the project; the sweeper re-encrypts what older keys sealed and then
+/// destroys them (docs/secrets.md, "Rotating a project's data key").
+async fn rotate_data_key(State(s): S, Who(c): Who, Path(project): Path<String>) -> crate::Result<Response> {
+    Ok(ok(json!({ "data_key": blocking(s, move |s| s.rotate_data_key(&project, &c)).await? })))
 }
 
 async fn set_kms_key(State(s): S, Who(c): Who, Path(project): Path<String>, b: Bytes) -> crate::Result<Response> {

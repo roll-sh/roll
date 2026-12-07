@@ -108,7 +108,7 @@ pub struct NewAtlasProject {
 /// Its two managed users take turns (turns.rs), named `login` in a credential's handle.
 const TURNS: crate::turns::Turns = crate::turns::Turns { table: "atlas_projects", kind: KIND, key: "login" };
 
-fn aad(project: &str, id: &str) -> String {
+pub(crate) fn aad(project: &str, id: &str) -> String {
     format!("roll-secrets:atlas:{project}:{id}:client_secret")
 }
 
