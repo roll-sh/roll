@@ -2492,6 +2492,7 @@ fn over_root(mut root: roll_secrets::Values, own: roll_secrets::Values) -> (roll
     root.values.extend(own.values);
     root.problems.extend(own.problems);
     root.leases.extend(own.leases);
+    root.lease_ends.extend(own.lease_ends);
     root.dynamic.extend(own.dynamic);
     root.withheld.extend(own.withheld);
     root.sensitive.extend(own.sensitive);

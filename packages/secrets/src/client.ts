@@ -1,6 +1,7 @@
 import { SecretsError } from "./errors.js";
 import { openSealed, publicKey } from "./seal.js";
 import { redacted } from "./redact.js";
+import { renewIn, retryable, retryIn } from "./leases.js";
 import type { Deleted, ExportFormat, Lease, Problem, SealedValues, Secret, SecretInfo, Totp, TransitPublicKey, Values, ValuesDelta, Written } from "./types.js";
 
 export type ClientOptions = {
@@ -61,8 +62,18 @@ export type WatchOptions = {
    * until it resolves (the digest may not move when a link recovers).
    */
   onError?: (error: unknown) => void;
-  /** How often `Values.leases` are renewed (default 10 minutes, as `roll run --watch`). */
+  /**
+   * How often a lease whose end the answer doesn't say (a server before `lease_ends`) is renewed
+   * (default 10 minutes), until a renewal says when it ends. A lease whose end is known is renewed
+   * at two thirds of the life it has left, as `roll run --watch` renews.
+   */
   renewMs?: number;
+  /**
+   * Revoke the watch's dynamic credentials' leases when it no longer hands them out: the ones a
+   * change replaced once `onChange` has taken the new values, and the current ones when it stops
+   * (the promise `stop` returns waits for those). Off by default: a lease then ends with its TTL.
+   */
+  revokeOnStop?: boolean;
 };
 
 const enc = encodeURIComponent;
@@ -627,26 +638,78 @@ function makeClient(options: ClientOptions, login?: ReturnType<typeof relogin>) 
 
   /**
    * Calls `onChange` with the values now, then follows the digest and calls it again whenever they
-   * change, renewing the dynamic leases of the latest values every 10 minutes meanwhile (as
-   * `roll run --watch` does). It long-polls (a change arrives within a second or two); a server
-   * that answers at once is asked again every `intervalMs`. Returns the function that stops it.
+   * change, renewing the dynamic leases of the latest values meanwhile, each at two thirds of the
+   * life it has left (as `roll run --watch` does; a renewal that fails is tried again with a
+   * backoff, well before the lease ends). It long-polls (a change arrives within a second or two);
+   * a server that answers at once is asked again every `intervalMs`. Returns the function that
+   * stops it, whose promise settles once `revokeOnStop` has revoked the leases.
    */
-  function watch(environment: string, o: WatchOptions): () => void {
+  function watch(environment: string, o: WatchOptions): () => Promise<void> {
     const every = Math.max(1, o.intervalMs ?? 5000);
     const fail = o.onError ?? (() => {});
     let stopped = false;
     // Stopping abandons a held long poll (nothing is called back after stop).
     const abort = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
-    let leases: string[] = [];
+    // The latest values' leases, each with when it's next renewed.
+    let due = new Map<string, { end: number | null; at: number; failures: number }>();
+    let renewTimer: ReturnType<typeof setTimeout> | undefined;
+    let renewing = false;
+    // Leases handed to `onChange` and not revoked (`revokeOnStop`).
+    let handed = new Set<string>();
     let last: string | null = null;
     // Always a fresh read: the digest moved, so a kept answer is the old one. Only what changed
     // since the values this watch holds.
     const held: Held = { last: null, off: false };
     const load = () => (o.consumer ? resolve(environment, { consumer: o.consumer, path: o.path }) : deltaValues(environment, o.path, held));
+    const schedule = () => {
+      clearTimeout(renewTimer);
+      if (stopped || renewing || !due.size) return;
+      const next = Math.min(...[...due.values()].map((d) => d.at));
+      renewTimer = setTimeout(renewDue, Math.min(2 ** 31 - 1, Math.max(0, next - Date.now())));
+    };
+    const renewDue = async () => {
+      renewing = true;
+      for (const [id, d] of due) {
+        if (stopped || d.at > Date.now()) continue;
+        try {
+          const l = await renew(id);
+          d.end = typeof l?.expires_at === "number" ? l.expires_at : d.end;
+          d.failures = 0;
+          const wait = renewIn(d.end, Date.now(), Math.max(1, o.renewMs ?? 600_000));
+          if (wait === null) due.delete(id);
+          else d.at = Date.now() + wait;
+        } catch (e) {
+          if (!stopped) fail(e);
+          const status = e instanceof SecretsError ? e.status : 0;
+          const after = e instanceof SecretsError && e.retryAfter !== null ? Math.min(e.retryAfter, 3600) * 1000 : null;
+          const wait = retryable(status) ? retryIn(++d.failures, d.end, Date.now(), after, Math.random()) : null;
+          if (wait === null) due.delete(id);
+          else d.at = Date.now() + wait;
+        }
+      }
+      renewing = false;
+      schedule();
+    };
     const take = async (v: Values) => {
-      leases = v.leases;
+      const next = new Map<string, { end: number | null; at: number; failures: number }>();
+      for (const id of v.leases) {
+        const end = v.lease_ends?.[id] ?? null;
+        const wait = renewIn(end, Date.now(), Math.max(1, o.renewMs ?? 600_000));
+        const kept = due.get(id);
+        if (kept) next.set(id, kept);
+        else if (wait !== null) next.set(id, { end, at: Date.now() + wait, failures: 0 });
+      }
+      due = next;
+      schedule();
+      for (const id of v.leases) handed.add(id);
       await o.onChange(v);
+      // Taken: the leases it replaced are no longer in use.
+      if (o.revokeOnStop) {
+        const now = new Set(v.leases);
+        for (const id of handed) if (!now.has(id)) revoke(id).catch(fail);
+        handed = now;
+      }
     };
     // Rounds that failed in a row: the wait after one grows with them (`watchBackoff`).
     let failures = 0;
@@ -687,18 +750,14 @@ function makeClient(options: ClientOptions, login?: ReturnType<typeof relogin>) 
       }
       if (!stopped) timer = setTimeout(tick, next);
     };
-    const renewing = setInterval(
-      () => {
-        for (const l of leases) renew(l).catch(fail);
-      },
-      Math.max(1, o.renewMs ?? 600_000),
-    );
     void tick();
-    return () => {
+    return async () => {
       stopped = true;
       abort.abort();
       clearTimeout(timer);
-      clearInterval(renewing);
+      clearTimeout(renewTimer);
+      if (o.revokeOnStop) await Promise.all([...handed].map((id) => revoke(id).catch(() => {})));
+      handed.clear();
     };
   }
 
