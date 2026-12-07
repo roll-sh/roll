@@ -8123,6 +8123,10 @@ struct Batching {
     ocols: Option<Vec<bool>>,
     otypes: Vec<crate::types::DataType>,
     oktypes: Vec<crate::types::DataType>,
+    /// The outer rows' tuple length while their columns (`okept`, those of `ocols`) are
+    /// fixed-width values.
+    olen: super::workmem::FixedLen,
+    okept: Vec<usize>,
     cat: Arc<crate::catalog::Catalog>,
     /// The table's rows' keys, while it has one batch (`build_hashed`).
     prekeys: Option<Vec<Vec<Value>>>,
@@ -8849,6 +8853,8 @@ impl HashJoinNode {
             ocols,
             otypes: Vec::new(),
             oktypes: key_types(&self.lkeys),
+            olen: Default::default(),
+            okept: Vec::new(),
             cat,
             prekeys,
             preints,
@@ -8986,12 +8992,18 @@ impl HashJoinNode {
             }
             let tlen = match tlen {
                 Some(l) => l,
-                None => {
-                    if b.otypes.is_empty() {
-                        b.otypes = crate::sql::paths::analyzejoins::col_types(&self.left_plan);
+                None => match b.olen.get(&row) {
+                    Some(l) => l,
+                    None => {
+                        if b.otypes.is_empty() {
+                            b.otypes = crate::sql::paths::analyzejoins::col_types(&self.left_plan);
+                            b.okept = (0..row.len()).filter(|&i| b.ocols.as_ref().is_none_or(|c| c.get(i).copied().unwrap_or(false))).collect();
+                        }
+                        let l = super::workmem::minimal_tuple_len_cols(&row, &b.otypes, b.ocols.as_deref(), ctx);
+                        b.olen.learn(&row, &b.okept, l);
+                        l
                     }
-                    super::workmem::minimal_tuple_len_cols(&row, &b.otypes, b.ocols.as_deref(), ctx)
-                }
+                },
             };
             b.hj.save_outer(batch, hash, &row, tlen, ctx)?;
         }
