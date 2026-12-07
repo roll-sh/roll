@@ -3889,8 +3889,10 @@ service's: "Notes on every preview", below).
     says "passed" or "failed at step 3: …" in the list, and the editor marks that step. The
     editor adds a check after any step or first ("text is visible", "element is shown",
     "element isn't shown", "URL path is"). The preview's sheet and the change's preview panel list
-    each flow that didn't pass: failed (red), broken on main, or stopped; a failed checkpoint in
-    the review says "failed at step 1" where a page says its percent.
+    each flow that didn't pass: failed (red), broken on main, stopped, or flaky (passed on its
+    second try, with how its first failed); a failed checkpoint in the review says "failed at
+    step 1" where a page says its percent. A flow's last run in the list says when it passed only
+    on its second try, and "flaky in 3 of its last 20 runs" where it was.
   `a_flow_from_a_recording_replays_and_its_checkpoint_is_reviewed`,
   `a_typed_step_without_its_value_is_never_replayed`, `a_forks_preview_runs_no_flow_before_approval`,
   `a_flow_edited_after_a_change_branched_is_no_false_diff`,
