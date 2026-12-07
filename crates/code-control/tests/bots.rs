@@ -1013,7 +1013,7 @@ async fn an_asker_without_a_plan_is_offered_setup_never_another_plan() {
     let ana = w.plan_on(&url, "ana").await;
     w.set("bo", RepoPermission::Write);
     assert_eq!(w.a.req("PATCH", "/v1/code/agents/acme/bots/rev", Some(json!({ "credential": "inherit" })), A).await.0, StatusCode::OK);
-    let setup = "Can't start: You haven't set up a plan for bots in acme. **Set it up** (about 2 minutes)";
+    let setup = "Can't start: @bo has no plan set up for @rev to run on in acme: they can set one up in Settings → Bots → You (about 2 minutes)";
     let (change, session) = w.mention("bo", "@rev fix the lint").await;
     let t = w.tracking_until(&change, setup).await;
     assert!(!t["body"].as_str().unwrap().contains("key"), "no key is offered: {t}");
@@ -1027,11 +1027,14 @@ async fn an_asker_without_a_plan_is_offered_setup_never_another_plan() {
     w.settings(json!({ "asker_fallback": "ep" })).await;
     let (change, session) = w.mention("bo", "@rev fix the lint, please").await;
     let t = w.tracking_until(&change, setup).await;
-    assert!(t["body"].as_str().unwrap().ends_with(" · **Run on the org's key 'Org key'**"), "{t}");
+    assert!(t["body"].as_str().unwrap().ends_with("(about 2 minutes), or run this one on the org's key 'Org key'."), "{t}");
     let (_, inbox) = w.as_person("bo", "GET", "/v1/code/bots/inbox", None).await;
     let r = &inbox[0]["request"];
     assert_eq!((r["kind"].as_str(), r["options"][0]["id"].as_str(), r["session"].as_str()), (Some("credential"), Some("fallback"), Some(session.as_str())), "{inbox}");
-    let (s, a) = w.as_person("bo", "POST", &format!("/v1/code/agents/acme/bots/requests/{}/answer", r["id"].as_str().unwrap()), Some(json!({ "option": "fallback" }))).await;
+    let answer = format!("/v1/code/agents/acme/bots/requests/{}/answer", r["id"].as_str().unwrap());
+    let (s, e) = w.as_person("bo", "POST", &answer, Some(json!({ "text": "just run it" }))).await;
+    assert_eq!((s, e["code"].as_str(), e["error"].as_str().or(e["message"].as_str())), (StatusCode::BAD_REQUEST, Some("bad_option"), Some("Words can't answer this: whose plan pays is one of its answers (\"Run on the org's key 'Org key'\").")), "{e}");
+    let (s, a) = w.as_person("bo", "POST", &answer, Some(json!({ "option": "fallback" }))).await;
     assert_eq!(s, StatusCode::OK, "{a}");
     home.nth("bot.start", 1).await;
     let v = w.session_until(&session, "the ask again, on the key", |v| v["turns"][1]["state"] == "running").await;
@@ -1612,6 +1615,45 @@ async fn the_sweep_wakes_a_lead_only_when_its_subtree_changed() {
     w.a.code.bots_sweep("acme").await.unwrap();
     w.a.code.bots_sweep("acme").await.unwrap();
     assert_eq!(w.lead_turns("sweep"), 2);
+}
+
+/// §5.7, 6: a lead's issue that waits for another runs once that one is done. Ana, who answers
+/// for the goal, reaches acme/web only through the org; the waiting issue's turn holds
+/// (`blocked_by`) and, when its blocker is done, starts within her rights (never `no_access`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_leads_waiting_issue_runs_once_its_blocker_is_done() {
+    let w = world().await;
+    w.a.code.automations.set_tick(std::time::Duration::from_millis(50));
+    let url = w.a.serve().await;
+    let home = Home::connect(&w, &url, "acme").await;
+    w.lead(Some(&home.machine)).await;
+    let goal = w.issue("Add SSO", json!({})).await;
+    assert_eq!(w.as_person("ana", "PATCH", &format!("/v1/code/work/{goal}"), Some(json!({ "delegate": "lead" }))).await.0, StatusCode::OK);
+    let session = w.a.req("GET", &format!("/v1/code/work/{goal}/bot-sessions"), None, A).await.1[0]["id"].as_str().unwrap().to_string();
+    let (_, token) = lead_started(&home.nth("bot.start", 1).await);
+    let plan = json!({ "text": "Two parts.", "base_rev": 0, "children": [{ "title": "IdP config", "bot": "rev" }, { "title": "Login button", "bot": "rev", "after": [1] }] });
+    assert_eq!(w.a.req("PUT", &format!("/v1/code/work/{goal}/plan"), Some(plan), Some(&token)).await.0, StatusCode::OK);
+    assert_eq!(w.as_person("ana", "POST", &format!("/v1/code/work/{goal}/plan/approve"), Some(json!({ "rev": 1 }))).await.0, StatusCode::OK);
+    let mut kids = Vec::new();
+    for title in ["IdP config", "Login button"] {
+        let (s, v) = w.a.req("POST", "/v1/code/repos/acme/web/work", Some(json!({ "title": title, "parent_id": goal })), Some(&token)).await;
+        assert_eq!(s, StatusCode::CREATED, "{v}");
+        kids.push((v["id"].as_str().unwrap().to_string(), v["number"].as_u64().unwrap()));
+    }
+    assert_eq!(w.a.req("PUT", &format!("/v1/code/work/{}/blockers", kids[1].0), Some(json!({ "blocked_by": [kids[0].1] })), Some(&token)).await.0, StatusCode::OK);
+    assert_eq!(w.a.req("PATCH", &format!("/v1/code/work/{}", kids[1].0), Some(json!({ "delegate": "rev" })), Some(&token)).await.0, StatusCode::OK);
+    let waiting = w.a.req("GET", &format!("/v1/code/work/{}/bot-sessions", kids[1].0), None, A).await.1[0]["id"].as_str().unwrap().to_string();
+    let v = w.session_until(&waiting, "the waiting issue holds", |v| v["turns"][0]["reason"] == "blocked_by").await;
+    let principal: String = w.a.code.db.sql().query_row("SELECT principal FROM bot_turns WHERE session_id = ?", [waiting.as_str()], |r| r.get(0)).unwrap();
+    assert_eq!(principal, w.ids["ana"], "the lead's issues run within the rights of whoever answers for the goal: {v}");
+    let (s, _) = w.a.req("POST", &format!("/v1/code/agents/acme/bots/lead/sessions/{session}/report"), Some(json!({ "status": "done", "summary": "Handed out." })), Some(&token)).await;
+    assert!(s.is_success());
+    // Its blocker is done: the waiting issue starts, on rev's home, at once.
+    assert_eq!(w.as_person("ana", "PATCH", &format!("/v1/code/work/{}", kids[0].0), Some(json!({ "state": "done" }))).await.0, StatusCode::OK);
+    let (_, _, prompt, _, _) = started(&home.nth("bot.start", 2).await);
+    assert!(prompt.contains("Login button"), "{prompt}");
+    let v = w.session_until(&waiting, "the waiting issue runs", |v| v["turns"][0]["state"] == "running").await;
+    assert_eq!(v["turns"][0]["reason"], Value::Null, "{v}");
 }
 
 /// No checks to plan: the queue lands what it's given.

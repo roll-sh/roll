@@ -51,7 +51,7 @@ pub(crate) fn cap(code: &Code, bot: &BotRow, t: &TurnRow) -> Result<Option<Strin
     }
     let (day, ..) = today_and_month();
     let n: i64 = code.db.sql().query_row("SELECT COUNT(*) FROM bot_turns WHERE session_id = ? AND created_at >= ? AND id != ?", params![t.session, day, t.id], |r| r.get(0))?;
-    Ok((n >= TURNS_A_DAY).then(|| format!("@{} has taken {TURNS_A_DAY} turns on this today. It picks up tomorrow, or when you ask.", bot.handle)))
+    Ok((n >= TURNS_A_DAY).then(|| format!("@{} has taken {TURNS_A_DAY} turns on this today. It picks up tomorrow, or when a person asks it.", bot.handle)))
 }
 
 /// §6.6, 8: a plan account already running [`PLAN_LIVE`] sessions holds the next.

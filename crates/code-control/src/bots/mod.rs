@@ -516,15 +516,14 @@ impl Code {
         Ok(Arc::new(BotCaller { bot, turn, principal, owner_user, repos }))
     }
 
-    /// Who can fix a bot's settings, as server texts say it: `you` for a person's own bots (they
-    /// manage them), `an admin` for an org's. Capitalised at the start of a sentence.
-    pub(crate) fn fixer(&self, owner_id: &str, capital: bool) -> &'static str {
-        let personal = self.db.owner_by_id(owner_id).ok().flatten().is_some_and(|o| o.kind == OwnerKind::User);
-        match (personal, capital) {
-            (true, false) => "you",
-            (true, true) => "You",
-            (false, false) => "an admin",
-            (false, true) => "An admin",
+    /// Who can fix a bot's settings, as server texts say it to whoever reads them (the session is
+    /// seen by more than its asker): the person by name (`@ada`) for a person's own bots, `an
+    /// admin` for an org's. `capital`: at the start of a sentence.
+    pub(crate) fn fixer(&self, owner_id: &str, capital: bool) -> String {
+        match self.db.owner_by_id(owner_id).ok().flatten() {
+            Some(o) if o.kind == OwnerKind::User => format!("@{}", o.name),
+            _ if capital => "An admin".into(),
+            _ => "an admin".into(),
         }
     }
 

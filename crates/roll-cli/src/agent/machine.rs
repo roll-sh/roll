@@ -260,9 +260,11 @@ fn fake_providers() -> Option<Vec<Arc<dyn Provider>>> {
         return None;
     }
     let caps = agent_proto::Capabilities::default();
+    // A bot's scripted long turn (`roll:long`) takes steers as it goes, as Claude and Codex do.
+    let steers = agent_proto::Capabilities { steer: true, ..caps };
     Some(vec![
-        FakeProvider::with("fake", caps, Script::Demo),
-        FakeProvider::with("echo", caps, Script::Echo),
+        FakeProvider::with("fake", steers, Script::Demo),
+        FakeProvider::with("echo", steers, Script::Echo),
         FakeProvider::with("orchestrate", caps, Script::Orchestrate),
     ])
 }

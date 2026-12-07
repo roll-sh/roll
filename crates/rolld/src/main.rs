@@ -1040,6 +1040,9 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         c.code.relay_through(gated.clone());
         // Searches across repos keep a scoped grant's repos before cutting a page.
         c.code.set_grant_reach(std::sync::Arc::new(access::CodeReach(access.clone())));
+        // Automations (bots' turns among them) start only now: a held turn read before the orgs
+        // were plugged in saw its asker reach nothing and was refused.
+        c.code.release_automations();
     }
     // A press on one of roll apps' cards in chat is a request through the gate as that person.
     if let Some(a) = &apps {
@@ -1394,6 +1397,8 @@ async fn start_code(
     // Docker on this host, or a Fargate task per run (ROLL_CODE_RUNNER; isolation.rs).
     let isolation = isolation::setup(home, &mut code_config.sandboxes, args.secret_key().as_deref().map(String::as_str)).await?;
     let code = code_control::Code::open(code_config, objects)?;
+    // The engine starts once main has plugged in orgs, the gate and secrets (below, then main).
+    code.defer_automations();
     match (&code.config.database, code.cluster()) {
         (_, Some(c)) => info!(node = %c.node_id(), url = %c.config().advertise_url, backend = c.backend_name(), "roll code: cluster node (data on Postgres)"),
         (Some(_), None) => info!("roll code: one node on Postgres"),
@@ -1414,7 +1419,6 @@ async fn start_code(
         info!(webhook = linear.webhook_secret.is_some(), "roll code: Linear app configured");
     }
     code.configure_linear(linear);
-    code.start_automations();
     match &code.config.review.hosted {
         Some(h) => info!(provider = %h.provider, "roll code: hosted reviewer configured"),
         None => info!("roll code: no hosted reviewer (owners can bring their own key)"),

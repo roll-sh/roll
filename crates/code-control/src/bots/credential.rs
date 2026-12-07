@@ -319,9 +319,14 @@ fn mode(code: &Code, bot: &BotRow, t: &TurnRow, repo: &RepoRow, mode: &str, by: 
                 Some(h) if h.providers.iter().any(|p| p == &bot.provider) => Decision::Run { credential, home: Some((h.home, a.to_string())) },
                 _ => {
                     let fallback = owner_settings(db, plans)?.asker_fallback;
-                    let mut text = format!("You haven't set up a plan for bots in {plans_name}. **Set it up** (about 2 minutes)");
-                    if let Some(f) = &fallback {
-                        text.push_str(&format!(" · **Run on the org's key '{}'**", endpoint_name(code, plans, f).unwrap_or_else(|| f.clone())));
+                    let mut text = format!(
+                        "@{} has no plan set up for @{} to run on in {plans_name}: they can set one up in Settings → Bots → You (about 2 minutes)",
+                        code.owner_name_of(a),
+                        bot.handle
+                    );
+                    match &fallback {
+                        Some(f) => text.push_str(&format!(", or run this one on the org's key '{}'.", endpoint_name(code, plans, f).unwrap_or_else(|| f.clone()))),
+                        None => text.push('.'),
                     }
                     Decision::Refuse { credential: Some(credential), reason: "asker_no_plan", text, offer: fallback }
                 }

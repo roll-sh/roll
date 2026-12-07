@@ -866,6 +866,11 @@ impl Code {
 
     fn emit_work(&self, w: &WorkItem) {
         self.emit(&w.repo_id, "work", serde_json::to_value(w).unwrap_or_default());
+        if matches!(w.state, WorkState::Done | WorkState::Closed)
+            && let Err(e) = self.blocker_finished(&w.id)
+        {
+            tracing::warn!(work = %w.id, error = %e, "bots: waking the issues that waited for this one");
+        }
     }
 
     /// Where a change's head left the default branch: its merge base, so a branch with several

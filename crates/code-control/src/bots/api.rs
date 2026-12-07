@@ -136,36 +136,55 @@ fn budget_json(budget: &str) -> Value {
     })
 }
 
-/// A session's display state (§2.3) from its turns and the live step the mirror shows (`working`
-/// while that's a tool call). A turn waiting to start reads as thinking: the bot has it.
-pub(crate) fn display_of(active: Option<&str>, last: Option<&str>, live: &Value, asking: bool) -> &'static str {
+/// Refusals a person can fix (§2.3, §6.6): the session reads Blocked, and the reason's words say
+/// who and how. Refusals a person decided (`declined`, `bot_stopped`, `personal_bots_off`) read
+/// Stopped; any other refusal (`no_repo`) reads Failed.
+pub(crate) const FIXABLE: [&str; 7] = ["asker_no_plan", "no_access", "no_endpoint", "no_pool", "no_home", "estop", "cap"];
+const DECIDED: [&str; 3] = ["declined", "bot_stopped", "personal_bots_off"];
+
+/// A session's display state (§2.3) from its turns (the active one's state; the newest one's
+/// state and reason) and the live step the mirror shows (`working` while that's a tool call). A
+/// turn waiting to start reads as thinking: the bot has it.
+pub(crate) fn display_of(active: Option<&str>, last: Option<(&str, Option<&str>)>, live: &Value, asking: bool) -> &'static str {
     match active {
         _ if asking => "needs_you",
         Some("waiting") => "needs_you",
         Some("held") => "blocked",
         Some("running") if live["step"]["status"] == "running" => "working",
         Some(_) => "thinking",
-        None if matches!(last, Some("failed" | "refused")) => "failed",
-        // Stopped by a person (or roll): never shown as done.
-        None if last == Some("stopped") => "stopped",
-        None => "done",
+        None => match last {
+            Some(("refused", Some(r))) if FIXABLE.contains(&r) => "blocked",
+            Some(("refused", Some(r))) if DECIDED.contains(&r) => "stopped",
+            Some(("failed" | "refused", _)) => "failed",
+            // Stopped by a person (or roll): never shown as done.
+            Some(("stopped", _)) => "stopped",
+            _ => "done",
+        },
     }
 }
 
-/// The states of a session's newest unfinished turn and of its newest turn.
-pub(crate) fn turn_states(code: &Code, session_id: &str) -> Result<(Option<String>, Option<String>)> {
+/// A session's newest unfinished turn's state, and its newest turn's state and reason.
+pub(crate) type TurnStates = (Option<String>, Option<(String, Option<String>)>);
+
+/// The states of a session's newest unfinished turn and of its newest turn (with its reason).
+pub(crate) fn turn_states(code: &Code, session_id: &str) -> Result<TurnStates> {
     let sql = code.db.sql();
     let active: Option<String> =
         sql.query_row(&format!("SELECT state FROM bot_turns WHERE session_id = ? AND state IN ({ACTIVE_TURNS}) ORDER BY seq LIMIT 1"), [session_id], |r| r.get(0)).optional()?;
-    let last: Option<String> = sql.query_row("SELECT state FROM bot_turns WHERE session_id = ? ORDER BY seq DESC LIMIT 1", [session_id], |r| r.get(0)).optional()?;
+    let last = sql.query_row("SELECT state, reason FROM bot_turns WHERE session_id = ? ORDER BY seq DESC LIMIT 1", [session_id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
     Ok((active, last))
+}
+
+/// [`display_of`] with [`turn_states`]' answer.
+pub(crate) fn display_with(states: &TurnStates, live: &Value, asking: bool) -> &'static str {
+    display_of(states.0.as_deref(), states.1.as_ref().map(|(s, r)| (s.as_str(), r.as_deref())), live, asking)
 }
 
 /// A session's display state now (§2.3), as anyone outside its owner sees it.
 pub(crate) fn session_display(code: &Code, id: &str) -> Result<&'static str> {
-    let (active, last) = turn_states(code, id)?;
+    let states = turn_states(code, id)?;
     let asking = super::requests::waiting_for(code, id)?.is_some();
-    Ok(display_of(active.as_deref(), last.as_deref(), &super::turn::live_of_session(code, id, false), asking))
+    Ok(display_with(&states, &super::turn::live_of_session(code, id, false), asking))
 }
 
 /// How urgent a display state is, for a bot's own (the most urgent of its open sessions').
@@ -365,13 +384,13 @@ pub(crate) fn summary_json(code: &Code, caller: &Caller, b: &BotRow, s: &Session
         Some(_) => return Ok(None),
         None => json!({ "kind": s.subject_kind, "id": s.subject_id, "repo": null, "number": null, "title": chat_title(code, s)? }),
     };
-    let (active, last) = turn_states(code, &s.id)?;
+    let states = turn_states(code, &s.id)?;
     let turns: i64 = code.db.sql().query_row("SELECT COUNT(*) FROM bot_turns WHERE session_id = ?", [s.id.as_str()], |r| r.get(0))?;
     let live = super::turn::live_of_session(code, &s.id, false);
     let waiting = super::requests::waiting_for(code, &s.id)?;
     Ok(Some(json!({
         "id": s.id, "bot": s.bot_id, "handle": b.handle, "owner": code.owner_name_of(&b.owner_id), "subject": subject, "open": s.open,
-        "ended": s.ended, "display": display_of(active.as_deref(), last.as_deref(), &live, waiting.is_some()), "waiting_for": waiting.flatten(),
+        "ended": s.ended, "display": display_with(&states, &live, waiting.is_some()), "waiting_for": waiting.flatten(),
         "held": held_where(code, "s.id", &s.id)?, "branch": s.branch,
         "change_id": s.change_id, "turn_count": turns, "started_by": code.owner_name_of(&s.started_by),
         "created_at": s.created_at, "updated_at": s.updated_at,

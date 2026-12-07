@@ -106,9 +106,9 @@ The six states a person sees are one vocabulary everywhere:
 | Thinking | `LoaderCircle`, turning once every 1.6 s | A turn started and is reading or reasoning. |
 | Working | `CircleDot`, accent | A turn is running tools: editing, running commands, pushing. |
 | Needs you | `MessageCircleQuestion`, accent | A request is open for a person. |
-| Blocked | `CirclePause`, muted | A turn is on hold: a limit, a budget, an offline home, a blocker, a pause. |
+| Blocked | `CirclePause`, muted | A turn is on hold (a limit, a budget, an offline home, a blocker, a pause), or the last was refused for something a person can fix (no plan set up, no access, no key chosen…). |
 | Done | `CircleCheck`, muted | The last turn finished and nothing is queued. |
-| Failed | `CircleX`, danger | The last turn failed and nothing newer is queued. |
+| Failed | `CircleX`, danger | The last turn failed (or was refused for something no one can fix) and nothing newer is queued. |
 
 With reduced motion, `LoaderCircle` doesn't turn. Every glyph has its word next to it, or as
 its `aria-label` when the word doesn't fit.
@@ -419,7 +419,13 @@ never stored, so it can't go stale:
 3. **Working**: the active turn is `running` and the mirror's latest activity is a tool call.
 4. **Thinking**: the active turn is `dispatching`/`running` with no activity yet, or the
    latest activity is reasoning or text.
-5. **Failed**: no active turn, and the latest turn is `failed` or `refused`.
+5. With no active turn, the latest turn decides:
+   - `refused` for a reason a person can fix (`asker_no_plan`, `no_access`, `no_endpoint`,
+     `no_pool`, `no_home`, `estop`, `cap`): **Blocked**. Its `reason_text` says who and how.
+   - `refused` because a person decided (`declined`, `bot_stopped`, `personal_bots_off`): **Stopped**.
+   - `failed`, or `refused` for anything else (`no_repo`): **Failed**. A refusal isn't the bot
+     failing, so Failed is kept for what can't be fixed.
+   - `stopped`: **Stopped**.
 6. **Done**: anything else.
 
 These are derived too:
@@ -1152,8 +1158,11 @@ That's a `bot_member_homes` row. Their turns run there, under their own name.
 
 **When the asker has none.** The turn is refused (`asker_no_plan`). The tracking comment
 replies to the asker:
-- "You haven't set up a plan for bots in acme. **Set it up** (about 2 minutes)"
-- and, only when the org set `asker_fallback`: "· **Run on the org's key 'acme-anthropic'**".
+- "@bo has no plan set up for @rev to run on in acme: they can set one up in Settings → Bots → You
+  (about 2 minutes)."
+- and, only when the org set `asker_fallback`, it ends instead "…(about 2 minutes), or run this one
+  on the org's key 'acme-anthropic'." Plain text: everyone who can see the session reads it, so it
+  names the asker; the dashboard draws the "Set it up" button from `reason`.
 
 Clicking the second answers a `credential` request: `decided_by: "request:brq_…"`. A turn never
 runs on another member's plan.
@@ -1592,7 +1601,7 @@ above decide a scoped token.
 - Relay commands carry the turn id as their command id, so a daemon never runs one twice
   (AGENTS.md, "Command ids are idempotency keys").
 
-### 8.6 As built (slices 1 to 10)
+### 8.6 As built (slices 1 to 11)
 
 Where the build differs from this design, both here and in `http-api.md`:
 
@@ -1846,11 +1855,34 @@ Where the build differs from this design, both here and in `http-api.md`:
   - `SessionSummary.held` is the session's oldest held turn (`{reason, text, resume_at}`).
   - Reviewers that are a bot of the repo's owner carry `bot: {id, handle}`. Audit rows carry
     `bot` (`@handle` or null), and an `access` row's repos are full names.
-  - Texts never carry a clock time (the dashboard shows `resume_at` in the reader's zone). They say
-    "you" when the owner is the person reading their own bots and "an admin" for an org.
+  - Texts never carry a clock time (the dashboard shows `resume_at` in the reader's zone). Who can
+    fix something is named: "@ana" for a person's own bots, "an admin" for an org's; never "you",
+    since everyone who can see a session reads its texts.
   - A sandbox home's size is one of the server's sandbox sizes (`GET …/sandboxes`), the first when
     none is named; `small`/`medium`/`large` are gone. `…/bots/options` lists the CLIs the sandbox
     image carries (`claude`, `codex`) with `auth: "missing"` and no models.
+- From the second run against a real server:
+  - The automation engine (bots' turns among them) starts only once rolld has plugged in the orgs a
+    person reaches, the gate and secrets (`Code::defer_automations`, then `release_automations`).
+    Started earlier, a held turn looked at during startup read its asker's org rights as none and
+    was refused `no_access` for good (a lead's waiting issue on clsx was).
+  - An issue reaching done or closed wakes at once the turns held waiting for it (`blocked_by`);
+    before, only the sweep or the held turn's next look (30 s) did.
+  - `asker_no_plan` reads "@bo has no plan set up for @rev to run on in acme: they can set one up in
+    Settings → Bots → You (about 2 minutes)[, or run this one on the org's key 'K']." Plain text,
+    naming the asker. `no_access` says which side lacks it: the bot ("An admin can give @rev access
+    to it in its settings") or the asker ("@ana needs access to it first: an admin of acme can give
+    it"). The daily cap says "…or when a person asks it."
+  - A session whose last turn was refused reads `blocked` when a person can fix the reason, `stopped`
+    when a person decided, else `failed` (§2.3).
+  - A lead's plan request says "2 issues" ("1 issue"), and every text people read says issue, not
+    child (the field names stay `children`).
+  - Words alone to a `credential` request: 400 `bad_option`, "Words can't answer this: whose plan
+    pays is one of its answers ("Run on mine", "Decline")."
+  - The fake providers (`ROLL_AGENT_FAKE=1`) script a bot's turn from what was asked:
+    `roll:long <steps> <ms>` (a plan, then read, search, edit, test and text steps), `roll:ask` (a
+    question with two choices, halfway) and `roll:limit <seconds>` (the plan's limit at the end).
+    `fake` and `echo` steer natively, so a steer reaches a running turn.
 - `GET …/comments` has no MCP tool yet (`no-tool.txt`); `comment_change`, `comment_work`,
   `list_bots`, `bot_session`, `ask_bot`, `message_bot`, `stop_bot_session`, `report`,
   `delegate_work`, `set_work_blockers` and `update_work_plan` are tools; the plan's and the
@@ -2139,6 +2171,7 @@ with `agent-proto`'s), so the two can't drift.
 export type CredentialMode = "owner_plan" | "pool" | "asker_plan" | "endpoint";
 export type BotCredential = "inherit" | CredentialMode;
 export type Teammates = "owner_plan" | "ask_owner" | "asker_plan";
+// A last turn `refused` reads "blocked" (a reason a person can fix), "stopped" (a person decided) or "failed" (§2.3).
 export type DisplayState = "thinking" | "working" | "needs_you" | "blocked" | "done" | "failed" | "stopped";
 export type SubjectKind = "change" | "work" | "chat" | "test";
 export type Home =

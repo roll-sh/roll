@@ -872,7 +872,12 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
     let (rights, caller) = code.turn_caller(&bot, &t).map_err(retry)?;
     if !rights.repos.contains_key(&repo.id) {
         let who = code.owner_name_of(&t.principal);
-        return refused(code, &t, "no_access", format!("@{} can't reach {} within @{who}'s rights.", bot.handle, repo.full_name()));
+        let granted = code.db.sql().query_row("SELECT 1 FROM bot_access WHERE bot_id = ? AND repo_id = ?", params![bot.id, repo.id], |_| Ok(())).optional().map_err(retry)?.is_some();
+        let fix = match granted {
+            true => format!("@{who} needs access to it first: an admin of {} can give it", repo.owner),
+            false => format!("{} can give @{} access to it in its settings", code.fixer(&bot.owner_id, true), bot.handle),
+        };
+        return refused(code, &t, "no_access", format!("@{} can't reach {} within @{who}'s rights. {fix}.", bot.handle, repo.full_name()));
     }
     // An issue that waits for others holds until they're done (§6.6, row 19).
     if !bot.can_lead

@@ -13,11 +13,24 @@
 //! `TurnEnded(Interrupted)` when a turn is running, like the real providers. A session started
 //! with `fork` is a new conversation; the test reads what it was forked from (or the turn it
 //! resumed at) in its `config`. Turn refs are numbered per conversation, across its sessions.
+//!
+//! A roll bot's turn ([`BOT_REPORT`] in its prompt, on Echo or Demo) answers through roll's
+//! `report` tool. Words in what the person asked script it, so a bot can be seen working (tests
+//! and the local preview only: these providers exist only under `ROLL_AGENT_FAKE=1`):
+//! - [`LONG`] `<steps> <ms>` (`roll:long 12 500`; 12 and 500 when left out): a plan, then that
+//!   many steps that far apart (reading, searching, editing, running the tests, a line of text),
+//!   each `running` then done. Between steps it checks it's still the live turn, so a stop ends
+//!   it there with what it did kept, and says each steer that came meanwhile (`Steered: …`).
+//! - [`ASK`] (`roll:ask`): halfway (at once without [`LONG`]) it asks a question with two choices
+//!   on its thread and waits for the answer; `Stop here` reports at once.
+//! - [`LIMIT`] `<seconds>` (`roll:limit 30`; 60 when left out): after its steps the turn fails on
+//!   the plan's limit (`PlanLimit`, resetting that far ahead), without a report.
 
 use super::{Item, McpServer, Provider, ProviderConfig, ProviderEvent, RollbackStyle, Session, SessionConfig, TurnEnd, TurnInput};
 use agent_proto::{
     Approval, ApprovalAction, AuthStatus, Capabilities, ChangeKind, ContextUsage, Decision, FileChange, InteractionMode, ModelInfo, ModelOption, NodeBody,
-    NodeStatus, OptionChoice, OptionRole, ProviderId, ProviderInfo, RequestBody, Response, RuntimeMode, ToolCall, ToolKind, Usage,
+    NodeStatus, OptionChoice, OptionRole, ProviderId, ProviderInfo, Question, QuestionOption, RequestBody, Response, RuntimeMode, Todo, TodoStatus, ToolCall,
+    ToolKind, Usage,
 };
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -63,6 +76,17 @@ pub const GATEWAY_PROBE: &str = "roll:gateway-probe";
 /// In a roll bot's prompt (docs/code/bots.md §7.1): an Echo or Demo session with a `roll` MCP
 /// server answers the turn through its `report` tool ([`FakeSession::bot_turn`]).
 pub const BOT_REPORT: &str = "Call the `report` tool of the `roll` MCP server exactly once";
+
+/// In what a person asked a bot ([`BOT_REPORT`]): `roll:long <steps> <ms>`, a long turn.
+pub const LONG: &str = "roll:long";
+/// In what a person asked a bot: a question with two choices, halfway through.
+pub const ASK: &str = "roll:ask";
+/// In what a person asked a bot: `roll:limit <seconds>`, the turn ends on its plan's limit.
+pub const LIMIT: &str = "roll:limit";
+/// The choices [`ASK`] offers; the second reports at once.
+pub const ASK_CHOICES: [&str; 2] = ["Keep going", "Stop here"];
+/// The most steps and the longest pause a [`LONG`] turn takes.
+const LONG_MAX: (u32, u64) = (500, 60_000);
 
 /// [`GATEWAY_PROBE`]'s request from a process environment: `gateway: <status> <text>`, the
 /// response's first text block (or, on an error, its body, cut to 300 bytes).
@@ -684,24 +708,156 @@ impl FakeSession {
     }
 
     /// A roll bot's turn ([`BOT_REPORT`] in its prompt): answers `echo: <what was asked>` through
-    /// roll code's `report` tool, as the prompt says, then ends the turn.
+    /// roll code's `report` tool, as the prompt says, then ends the turn. [`LONG`], [`ASK`] and
+    /// [`LIMIT`] in what was asked script it (the module's doc).
     async fn bot_turn(self, said: String, generation: u32) {
         let quoted = |key: &str| said.split(&format!("{key} \"")).nth(1).and_then(|r| r.split('"').next()).unwrap_or_default().to_string();
         let asked = said.split("(they may summon you)\n\n").nth(1).or_else(|| said.split("```").nth(1)).unwrap_or_default();
-        let asked = asked.split("\n\n## ").next().unwrap_or_default().trim();
+        let asked = asked.split("\n\n## ").next().unwrap_or_default().trim().to_string();
         let server = self.config.mcp.iter().find(|s| s.name == "roll").cloned().expect("checked in send");
+        let script = BotScript::of(&asked);
         tokio::time::sleep(DEMO_STEP).await;
+        let mut summary = format!("echo: {asked}");
+        if script.scripted() {
+            match self.scripted(&script, generation).await {
+                Some(Worked::Done(n)) => summary = format!("Did {n} steps for: {asked}"),
+                Some(Worked::Stopped(n)) => summary = format!("Stopped here, as asked, after {n} steps, for: {asked}"),
+                Some(Worked::Limited) | None => return,
+            }
+        }
         let mcp = match Mcp::connect(&server).await {
             Ok(mcp) => mcp,
             Err(e) => return self.conclude(generation, &format!("roll's MCP server didn't answer: {e:#}"), TurnEnd::Failed(format!("{e:#}"))),
         };
-        let args = json!({ "owner": quoted("owner"), "bot": quoted("bot"), "session": quoted("session"), "status": "done", "summary": format!("echo: {asked}"), "changed": null, "left": [] });
+        let args = json!({ "owner": quoted("owner"), "bot": quoted("bot"), "session": quoted("session"), "status": "done", "summary": summary, "changed": null, "left": [] });
         let text = match self.tool(&mcp, "report", args).await {
             Ok((_, false)) => "Reported.".to_string(),
             Ok((v, true)) => format!("The report was refused: {v}"),
             Err(e) => format!("The report failed: {e:#}"),
         };
         self.conclude(generation, &text, TurnEnd::Completed);
+    }
+
+    /// A scripted bot turn's work, up to its report: `None` once it's no longer the live turn
+    /// (stopped: what it did stays), [`Worked::Limited`] when it ended on the plan's limit.
+    async fn scripted(&self, script: &BotScript, generation: u32) -> Option<Worked> {
+        // Steers before this turn are an earlier turn's.
+        let mut steered = self.calls().iter().filter(|c| matches!(c, Call::Steer(_))).count();
+        let plan = self.next_item();
+        let todos = ["Read the code", "Find the callers", "Make the change", "Run the tests"];
+        let emit_plan = |done: usize| {
+            let items = todos
+                .iter()
+                .enumerate()
+                .map(|(i, t)| Todo {
+                    text: (*t).into(),
+                    status: match i.cmp(&done) {
+                        std::cmp::Ordering::Less => TodoStatus::Completed,
+                        std::cmp::Ordering::Equal => TodoStatus::InProgress,
+                        std::cmp::Ordering::Greater => TodoStatus::Pending,
+                    },
+                })
+                .collect();
+            ProviderEvent::Item(Item { id: plan.clone(), parent: None, status: NodeStatus::Running, body: NodeBody::Todos { items } })
+        };
+        if script.steps > 0 {
+            self.emit(emit_plan(0));
+        }
+        let ask_at = script.ask.then_some(script.steps / 2);
+        for n in 0..=script.steps {
+            if !self.live(generation) {
+                return None;
+            }
+            for c in self.calls().iter().filter(|c| matches!(c, Call::Steer(_))).skip(steered) {
+                let Call::Steer(text) = c else { continue };
+                steered += 1;
+                let line = text.rsplit_once("</roll-context>\n\n").map_or(text.as_str(), |(_, t)| t).trim();
+                let id = self.next_item();
+                self.emit(self.message(&id, &format!("Steered: {}", line.lines().next().unwrap_or_default()), NodeStatus::Completed));
+            }
+            if ask_at == Some(n) {
+                match self.ask(generation).await? {
+                    true => {}
+                    false => return Some(Worked::Stopped(n)),
+                }
+            }
+            if n == script.steps {
+                break;
+            }
+            self.emit(emit_plan(n as usize * todos.len() / script.steps as usize));
+            self.step(n, script.every, generation).await;
+        }
+        if !self.live(generation) {
+            return None;
+        }
+        if script.steps > 0 {
+            self.emit(emit_plan(todos.len()));
+        }
+        if let Some(after) = script.limit {
+            let resets_at = now_ms() + after.as_millis() as u64;
+            self.emit(ProviderEvent::PlanLimit { resets_at: Some(resets_at) });
+            self.emit(ProviderEvent::TurnEnded(TurnEnd::Failed("You've hit your usage limit.".into())));
+            return Some(Worked::Limited);
+        }
+        Some(Worked::Done(script.steps))
+    }
+
+    /// Step `n` of a [`LONG`] turn: a tool call running for `every` then done, or a line of text.
+    async fn step(&self, n: u32, every: Duration, generation: u32) {
+        let file = ["src/lib.rs", "src/parse.rs", "src/main.rs", "README.md"][n as usize / 5 % 4];
+        let tool = |name: &str, kind, title: String, input: Value| ToolCall { name: name.into(), kind, title, input, output: None, exit_code: None, files: Vec::new() };
+        let (call, done) = match n % 5 {
+            0 => (tool("Read", ToolKind::Read, format!("Read {file}"), json!({ "file_path": file })), None),
+            1 => (tool("Grep", ToolKind::Search, "Search \"parse(\"".into(), json!({ "pattern": "parse(" })), Some("3 matches".to_string())),
+            2 => {
+                let mut t = tool("Edit", ToolKind::Edit, file.into(), json!({ "file_path": file }));
+                let diff = format!("--- a/{file}\n+++ b/{file}\n@@ -1,2 +1,3 @@\n-let x = 1;\n+let x = 2;\n+let y = x + 1;\n");
+                t.files = vec![FileChange { path: file.into(), change: ChangeKind::Modify, diff: Some(diff) }];
+                (t, None)
+            }
+            3 => (tool("Bash", ToolKind::Command, "cargo test".into(), json!({ "command": "cargo test" })), Some("test result: ok. 12 passed; 0 failed".to_string())),
+            _ => {
+                let id = self.next_item();
+                self.emit(self.message(&id, &format!("Step {}: that part reads right; on to the next.", n + 1), NodeStatus::Completed));
+                tokio::time::sleep(every).await;
+                return;
+            }
+        };
+        let id = self.next_item();
+        let item = |status, call: ToolCall| ProviderEvent::Item(Item { id: id.clone(), parent: None, status, body: NodeBody::Tool(call) });
+        self.emit(item(NodeStatus::Running, call.clone()));
+        tokio::time::sleep(every).await;
+        if !self.live(generation) {
+            return;
+        }
+        let exit_code = (call.kind == ToolKind::Command).then_some(0);
+        self.emit(item(NodeStatus::Completed, ToolCall { output: done, exit_code, ..call }));
+    }
+
+    /// [`ASK`]'s question on the thread: whether to keep going, once answered; `None` once it's
+    /// no longer the live turn.
+    async fn ask(&self, generation: u32) -> Option<bool> {
+        let id = format!("{}-ask", self.next_item());
+        let options = ASK_CHOICES.iter().map(|l| QuestionOption { label: (*l).into(), description: None }).collect();
+        let question = Question { id: "next".into(), header: "Next".into(), question: "Keep going with the rest?".into(), options, multi: false };
+        self.emit(ProviderEvent::Request { id: id.clone(), item: None, body: RequestBody::Questions { questions: vec![question] } });
+        loop {
+            let notified = self.inner.changed.notified();
+            let answer = self.calls().into_iter().find_map(|c| match c {
+                Call::Respond { request, response: Response::Answers { answers } } if request == id => Some(answers.get("next").cloned().unwrap_or_default()),
+                Call::Respond { request, .. } if request == id => Some(String::new()),
+                _ => None,
+            });
+            if let Some(a) = answer {
+                let line = self.next_item();
+                self.emit(self.message(&line, &format!("Answered: {}", if a.is_empty() { "(nothing)" } else { a.as_str() }), NodeStatus::Completed));
+                return Some(a != ASK_CHOICES[1]);
+            }
+            if !self.live(generation) {
+                return None;
+            }
+            let _ = tokio::time::timeout(Duration::from_millis(250), notified).await;
+        }
     }
 
     /// A [`Script::Orchestrate`] wake: notes each result it carries.
@@ -749,6 +905,45 @@ fn wake_result(line: &str) -> Option<(&str, &str, &str)> {
     let title = rest.get(..close)?.strip_prefix('(')?;
     let status = rest.get(close + 3..)?.split(']').next()?;
     Some((task, title, status))
+}
+
+/// What a bot's words ask a scripted turn to do ([`LONG`], [`ASK`], [`LIMIT`]).
+#[derive(Debug, PartialEq)]
+struct BotScript {
+    steps: u32,
+    every: Duration,
+    ask: bool,
+    limit: Option<Duration>,
+}
+
+impl BotScript {
+    fn of(asked: &str) -> BotScript {
+        let words: Vec<&str> = asked.split_whitespace().collect();
+        let after = |key: &str| words.iter().position(|w| *w == key).map(|i| words[i + 1..].iter().map_while(|w| w.parse::<u64>().ok()).collect::<Vec<u64>>());
+        let long = after(LONG);
+        let steps = long.as_ref().map_or(0, |n| n.first().copied().unwrap_or(12).min(LONG_MAX.0 as u64) as u32);
+        let every = Duration::from_millis(long.as_ref().and_then(|n| n.get(1).copied()).unwrap_or(500).min(LONG_MAX.1));
+        let limit = after(LIMIT).map(|n| Duration::from_secs(n.first().copied().unwrap_or(60)));
+        BotScript { steps, every, ask: words.contains(&ASK), limit }
+    }
+
+    fn scripted(&self) -> bool {
+        self.steps > 0 || self.ask || self.limit.is_some()
+    }
+}
+
+/// How a scripted bot turn's work went.
+enum Worked {
+    /// Every step done.
+    Done(u32),
+    /// The person answered [`ASK`] with "Stop here" after this many steps.
+    Stopped(u32),
+    /// It ended on the plan's limit (no report).
+    Limited,
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
 /// The little Streamable HTTP MCP client an agent has: JSON replies, read up to
@@ -931,6 +1126,65 @@ mod tests {
             isolated: false,
             provider: None,
         }
+    }
+
+    /// A bot's prompt asking `asked`, with a `roll` MCP server that isn't there (a scripted turn
+    /// only reaches it to report).
+    fn bot(cwd: &std::path::Path, asked: &str) -> (SessionConfig, TurnInput) {
+        let mut cfg = config(cwd);
+        cfg.mcp = vec![McpServer { name: "roll".into(), url: "http://127.0.0.1:9/v1/code/mcp".into(), headers: Default::default() }];
+        let text = format!("{BOT_REPORT}.\n\n@ana asked (they may summon you)\n\n{asked}");
+        (cfg, TurnInput { text, attachments: Vec::new() })
+    }
+
+    fn says(events: &[ProviderEvent], prefix: &str) -> bool {
+        events.iter().any(|e| matches!(e, ProviderEvent::Item(Item { body: NodeBody::Message { text }, .. }) if text.starts_with(prefix)))
+    }
+
+    /// `roll:long` works in steps (a plan, then tools each running then done), says a steer at its
+    /// next step and stops where it is when interrupted; `roll:ask` asks with two choices and waits;
+    /// `roll:limit` ends the turn on the plan's limit, resetting that far ahead.
+    #[tokio::test]
+    async fn a_scripted_bot_turn_works_in_steps_takes_steers_asks_and_hits_its_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = FakeProvider::with("fake", Capabilities { steer: true, ..Capabilities::default() }, Script::Demo);
+        let (cfg, input) = bot(dir.path(), "roll:long 40 30 fix the parser");
+        let (s, mut rx) = p.start(cfg).await.unwrap();
+        s.send(input).await.unwrap();
+        let mut seen = until(&mut rx, |e| matches!(e, ProviderEvent::Item(Item { status: NodeStatus::Completed, body: NodeBody::Tool(t), .. }) if t.kind == ToolKind::Search)).await;
+        assert!(seen.iter().any(|e| matches!(e, ProviderEvent::Item(Item { body: NodeBody::Todos { items }, .. }) if items.len() == 4)), "a plan first: {seen:?}");
+        assert!(seen.iter().any(|e| matches!(e, ProviderEvent::Item(Item { status: NodeStatus::Running, body: NodeBody::Tool(t), .. }) if t.kind == ToolKind::Read)), "{seen:?}");
+        s.steer(TurnInput { text: "use the new API".into(), attachments: Vec::new() }).await.unwrap();
+        seen.extend(until(&mut rx, |e| matches!(e, ProviderEvent::Item(Item { body: NodeBody::Message { text }, .. }) if text.starts_with("Steered:"))).await);
+        assert!(says(&seen, "Steered: use the new API"), "{seen:?}");
+        s.interrupt().await.unwrap();
+        until(&mut rx, |e| matches!(e, ProviderEvent::TurnEnded(TurnEnd::Interrupted))).await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let mut after = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            after.push(e);
+        }
+        assert!(!after.iter().any(|e| matches!(e, ProviderEvent::Item(Item { status: NodeStatus::Running, .. }) | ProviderEvent::TurnEnded(_))), "nothing after the stop: {after:?}");
+
+        // Asked halfway, it waits; the answer goes on; at the end the plan's limit.
+        let (cfg, input) = bot(dir.path(), "roll:long 2 10 roll:ask roll:limit 30 tidy up");
+        let (s, mut rx) = p.start(cfg).await.unwrap();
+        s.send(input).await.unwrap();
+        let asked = until(&mut rx, |e| matches!(e, ProviderEvent::Request { .. })).await;
+        let Some(ProviderEvent::Request { id, body: RequestBody::Questions { questions }, .. }) = asked.last() else { panic!("{asked:?}") };
+        let labels: Vec<&str> = questions[0].options.iter().map(|o| o.label.as_str()).collect();
+        assert_eq!(labels, ASK_CHOICES);
+        let answers = [("next".to_string(), ASK_CHOICES[0].to_string())].into();
+        s.respond(id, &Response::Answers { answers }).await.unwrap();
+        let before = now_ms();
+        let ended = until(&mut rx, |e| matches!(e, ProviderEvent::TurnEnded(_))).await;
+        assert!(says(&ended, "Answered: Keep going"), "{ended:?}");
+        let at = ended.iter().find_map(|e| match e {
+            ProviderEvent::PlanLimit { resets_at } => *resets_at,
+            _ => None,
+        });
+        assert!(at.is_some_and(|at| at >= before + 29_000 && at <= now_ms() + 30_000), "{ended:?}");
+        assert!(matches!(ended.last(), Some(ProviderEvent::TurnEnded(TurnEnd::Failed(_)))), "{ended:?}");
     }
 
     #[tokio::test]

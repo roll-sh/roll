@@ -305,6 +305,17 @@ async fn put_blockers(State(code): State<Arc<Code>>, caller: Caller, Path(id): P
     Ok(Json(blockers_json(&code, &w.id)?))
 }
 
+impl Code {
+    /// `work_id` is done or closed: turns held waiting for it (`blocked_by`) look again now.
+    pub(crate) fn blocker_finished(&self, work_id: &str) -> Result<()> {
+        let waited = self.db.sql().query_row("SELECT 1 FROM work_blockers WHERE blocked_by = ? LIMIT 1", [work_id], |_| Ok(())).optional()?.is_some();
+        if waited {
+            self.wake_reason("blocked_by")?;
+        }
+        Ok(())
+    }
+}
+
 /// Whether `from` waits for `to`, directly or through others.
 fn waits_for(c: &Conn<'_>, from: &str, to: &str) -> code_sql::Result<bool> {
     let mut seen = std::collections::BTreeSet::new();
@@ -483,7 +494,7 @@ fn parse_children(code: &Code, r: &RepoRow, v: Option<&Value>, cap: i64) -> Resu
         Some(_) => return Err(Error::Invalid("children is a list".into())),
     };
     if list.len() as i64 > cap {
-        return Err(Error::Coded(429, "cap", format!("A plan has at most {cap} children: the lead's cap on a goal's issues.")));
+        return Err(Error::Coded(429, "cap", format!("A plan makes at most {cap} issues: the lead's cap on a goal's issues.")));
     }
     let mut out = Vec::new();
     for (i, ch) in list.iter().enumerate() {
@@ -506,7 +517,7 @@ fn parse_children(code: &Code, r: &RepoRow, v: Option<&Value>, cap: i64) -> Resu
                         after.push(n);
                     }
                 }
-                _ => return Err(Error::Invalid(format!("{at}.after names {a}: a child follows only earlier children, by their 1-based position"))),
+                _ => return Err(Error::Invalid(format!("{at}.after names {a}: an issue follows only earlier ones, by their 1-based position"))),
             }
         }
         out.push(json!({ "title": title.chars().take(300).collect::<String>(), "bot": bot, "acceptance": acceptance, "after": after }));
@@ -570,7 +581,7 @@ async fn put_plan(State(code): State<Arc<Code>>, caller: Caller, Path(id): Path<
             let budget_line = budget.map_or_else(String::new, |u| format!(" It estimates ${u:.2}."));
             let payload = json!({
                 "title": format!("@{handle}'s plan for #{}, v{rev}", w.number),
-                "body": format!("{} children.{budget_line} Approve it to start, or ask for changes.", children.len()),
+                "body": format!("{} issue{}.{budget_line} Approve it to start, or ask for changes.", children.len(), if children.len() == 1 { "" } else { "s" }),
                 "options": [{ "id": "approve", "label": "Approve plan", "primary": true }, { "id": "revise", "label": "Ask for changes" }],
                 "data": { "for": "plan", "work": w.id, "rev": rev },
             });
@@ -656,8 +667,8 @@ pub(crate) fn approve_on(
         )?;
     }
     let message = format!(
-        "@{name} approved your plan v{rev} for #{n}. Make each child with `create_work` (its `parent_id` is \"{id}\", with its `acceptance`), set their order with \
-         `set_work_blockers`, then hand each child that waits for nothing to its bot with `delegate_work`. Report what you handed out.",
+        "@{name} approved your plan v{rev} for #{n}. Make each issue with `create_work` (its `parent_id` is \"{id}\", with its `acceptance`), set their order with \
+         `set_work_blockers`, then hand each issue that waits for nothing to its bot with `delegate_work`. Report what you handed out.",
         name = who(code, by),
         n = w.number,
         id = w.id,
@@ -1106,11 +1117,12 @@ async fn get_goal(State(code): State<Arc<Code>>, caller: Caller, Path(id): Path<
         };
         let (display, started_at, ended_at) = match &ch.session {
             Some(s) => {
-                let (active, last) = super::api::turn_states(&code, s)?;
+                let states = super::api::turn_states(&code, s)?;
+                let active = &states.0;
                 let asking = super::requests::waiting_for(&code, s)?.is_some();
                 let live = super::turn::live_of_session(&code, s, false);
                 let span: (Option<i64>, Option<i64>) = sql.query_row("SELECT MIN(started_at), MAX(ended_at) FROM bot_turns WHERE session_id = ?", [s.as_str()], |x| Ok((x.get(0)?, x.get(1)?)))?;
-                (Some(super::api::display_of(active.as_deref(), last.as_deref(), &live, asking)), span.0, if active.is_none() { span.1 } else { None })
+                (Some(super::api::display_with(&states, &live, asking)), span.0, if active.is_none() { span.1 } else { None })
             }
             None => (None, None, None),
         };

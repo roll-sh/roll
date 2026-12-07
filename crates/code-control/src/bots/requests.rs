@@ -204,7 +204,11 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, Path((owner, id))
         Some(opt) if !options.contains(opt) => return Err(Error::Coded(400, "bad_option", format!("{opt} isn't one of this request's answers: {}.", options.join(", ")))),
         // Words alone answer a request with options too (they reach the bot), except a credential
         // choice: whose plan pays is one of its options, never words.
-        None if !options.is_empty() && (text.is_none() || r.kind == "credential") => return Err(Error::Coded(400, "bad_option", format!("Pick one of: {}.", options.join(", ")))),
+        None if r.kind == "credential" && !options.is_empty() => {
+            let labels: Vec<String> = r.payload["options"].as_array().into_iter().flatten().filter_map(|o| o["label"].as_str().map(|l| format!("\"{l}\""))).collect();
+            return Err(Error::Coded(400, "bad_option", format!("Words can't answer this: whose plan pays is one of its answers ({}).", labels.join(", "))));
+        }
+        None if !options.is_empty() && text.is_none() => return Err(Error::Coded(400, "bad_option", format!("Pick one of: {}.", options.join(", ")))),
         None if text.is_none() => return Err(Error::Invalid("text is required: this request asks for words".into())),
         _ => {}
     }

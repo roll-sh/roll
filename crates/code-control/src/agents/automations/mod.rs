@@ -63,6 +63,9 @@ pub struct Automations {
     pub(crate) wake: Arc<tokio::sync::Notify>,
     /// The engine runs on this node.
     pub(crate) started: AtomicBool,
+    /// The engine waits for [`Code::release_automations`] (rolld, until it has wired the orgs,
+    /// the gate and secrets in: a run read before that would see a person reach nothing).
+    pub(crate) deferred: AtomicBool,
     /// Runs being worked on here.
     pub(crate) working: Mutex<HashSet<String>>,
     /// Owners kicked lately (their lease holder works on them).

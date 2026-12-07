@@ -794,6 +794,9 @@ BotAccess   = {repo /* "owner/name" */, level: "read" | "write"}
 BotBudget   = {monthly_usd: number | null /* on a key, null is $50 a month */, session_usd: number | null, turn_minutes /* 60: a turn past it is interrupted */,
                goal_children /* a lead's cap on one goal's issues (and a plan's), 1 to 200; 30 */}
 DisplayState = "thinking" | "working" | "needs_you" | "blocked" | "done" | "failed" | "stopped" /* its last turn was stopped */
+  /* with no active turn, a last turn `refused` reads "blocked" when a person can fix its reason (asker_no_plan, no_access,
+     no_endpoint, no_pool, no_home, estop, cap), "stopped" when a person decided (declined, bot_stopped, personal_bots_off),
+     else "failed" (docs/code/bots.md §2.3) */
 Avatar      = {kind: "generated", seed: string | null /* the New bot page's shuffle: up to 64 of a-z, A-Z, 0-9, - and _ */}
 Bot = {id /* bot_… */, owner, handle, display_name, role, avatar: Avatar,
        visibility: "public" | "members", state: "active" | "paused" | "stopped", estop /* its own emergency stop */,
@@ -1017,7 +1020,8 @@ GET  /v1/code/agents/{owner}/bots/audit?before= → AuditEntry[]                
 GET  /v1/code/agents/{owner}/bots/options → BotOptions                          member: the owner's machines (and a sandbox when this server runs them), its endpoints by name, the repos the caller may grant
 POST /v1/code/agents/{owner}/bots/requests/{id}/answer {option?, text?} → BotRequest
      the person it's for, or a writer of the session's repo when it names no one (404 others; 403 a bot). `{owner}` is the
-     bot's owner or the session repo's. 400 `bad_option` (not one of its options; words when it has none), 409 `answered`,
+     bot's owner or the session repo's. 400 `bad_option` (not one of its options; neither an option nor words; words alone to a `credential` request: whose plan
+     pays is always one of its options), 409 `answered`,
      410 `expired`. In one write: a `credential` request's choice goes on its waiting turn (`mine`: the person's plan,
      `asker`: the asker's, `decline`: refused `declined`), an offer runs the refused ask again on the org's key, and a
      question's (or a blocked bot's) words are the session's next turn, asked by whoever answered.

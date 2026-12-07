@@ -417,9 +417,27 @@ impl Code {
         self.cluster().is_none_or(|c| c.owns(&format!("{}{owner_id}", crate::cluster::AGENTS_KEY)))
     }
 
+    /// Keep the engine from starting, whatever asks, until [`Code::release_automations`]. A host
+    /// that plugs things in after [`Code::open`] (the orgs a person reaches, the gate, secrets)
+    /// calls this first: a held bot turn looked at before then reads its asker's rights as none
+    /// and is refused for good.
+    pub fn defer_automations(&self) {
+        self.automations.deferred.store(true, Ordering::SeqCst);
+    }
+
+    /// Everything's plugged in: start the engine ([`Code::defer_automations`]).
+    pub fn release_automations(&self) {
+        self.automations.deferred.store(false, Ordering::SeqCst);
+        self.start_automations();
+    }
+
     /// Start the engine on this node (idempotent; needs a Tokio runtime). Runs, schedules and
     /// events left by a previous process are picked up at its first round.
+    /// Until [`Code::release_automations`] when [`Code::defer_automations`] was called.
     pub fn start_automations(&self) {
+        if self.automations.deferred.load(Ordering::SeqCst) {
+            return;
+        }
         if tokio::runtime::Handle::try_current().is_err() || self.automations.started.swap(true, Ordering::SeqCst) {
             return;
         }
