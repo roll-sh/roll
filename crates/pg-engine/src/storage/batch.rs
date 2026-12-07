@@ -199,6 +199,14 @@ pub struct LazyRows {
     pub(super) found: Vec<u32>,
 }
 
+/// Where `LazyRows::row_from` found its last row: a run and a block, by their places. Any
+/// value is valid for any batch (a place out of range or of another batch is searched again).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RowCursor {
+    run: usize,
+    blk: usize,
+}
+
 /// Rows `at..at + n` of a batch are rows `row..row + n` of the column block of buffer `buf`.
 #[derive(Clone, Copy, Debug)]
 pub struct ColRun {
@@ -221,6 +229,34 @@ impl LazyRows {
         let at = self.runs.partition_point(|r| r.at + r.n <= i);
         let r = self.runs.get(at).filter(|r| r.at <= i)?;
         Some((self.block(r.buf), r.row + (i - r.at)))
+    }
+
+    /// `row_of` for a reader going through the batch's rows mostly in order (a dense fetch's
+    /// entries): the run and the block found last are looked at first (`c`), so a row costs no
+    /// search through the runs nor the blocks. Any order is answered right: a row before the
+    /// run found last is searched for.
+    #[inline]
+    pub fn row_from(&self, i: usize, c: &mut RowCursor) -> Option<(&Arc<super::sst::Block>, u32)> {
+        let i = i as u32;
+        let mut k = c.run;
+        if self.runs.get(k).is_none_or(|r| r.at > i) {
+            k = self.runs.partition_point(|r| r.at + r.n <= i);
+        }
+        // (Runs are in batch order: one that ends at or before row `i` is passed, and so are
+        // all before it.)
+        while self.runs.get(k).is_some_and(|r| r.at + r.n <= i) {
+            k += 1;
+        }
+        c.run = k;
+        let r = self.runs.get(k).filter(|r| r.at <= i)?;
+        // (Blocks are in buffer order, as the runs refer to them.)
+        if self.blocks.get(c.blk).is_none_or(|(x, _)| *x != r.buf) {
+            c.blk = match self.blocks.get(c.blk + 1) {
+                Some((x, _)) if *x == r.buf => c.blk + 1,
+                _ => self.blocks.binary_search_by_key(&r.buf, |(x, _)| *x).expect("a column block's buffer"),
+            };
+        }
+        Some((&self.blocks[c.blk].1, r.row + (i - r.at)))
     }
 
     /// How many rows are left unmade.
