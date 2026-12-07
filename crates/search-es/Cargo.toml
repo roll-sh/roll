@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 # The TLS provider (ring here; the FIPS one in a FIPS build).
 roll-tls.workspace = true
+roll-keyring.workspace = true
 anyhow.workspace = true
 # Streaming a connector's Postgres rows (`xpack::entsearch::sync::postgres`).
 futures-util.workspace = true

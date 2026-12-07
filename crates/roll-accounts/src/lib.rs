@@ -358,8 +358,10 @@ pub struct Config {
     pub mail: MailConfig,
     pub github: Option<ProviderConfig>,
     pub google: Option<ProviderConfig>,
-    /// `ROLL_SECRET_KEY`: seals TOTP seeds. Without it TOTP can't be turned on.
-    pub secret_key: Option<Secret>,
+    /// The deployment key rolld holds (`ROLL_SECRET_KEY`, or a wrapped or sealed one): seals TOTP
+    /// seeds and SSO secrets, and its previous and next keys open them too while a rotation runs.
+    /// Without it TOTP can't be turned on.
+    pub secret_key: Option<roll_keyring::DeploymentKeys>,
     /// The gate checks nothing (a daemon on loopback without `ROLL_ADMIN_TOKEN`): anyone may use
     /// the admin routes, as every other route.
     pub open: bool,
@@ -384,7 +386,8 @@ impl Config {
             mail,
             github: app("ROLL_ACCOUNTS_GITHUB_CLIENT_ID", "ROLL_ACCOUNTS_GITHUB_CLIENT_SECRET").map(|a| ProviderConfig::new(Provider::Github, a)),
             google: app("ROLL_ACCOUNTS_GOOGLE_CLIENT_ID", "ROLL_ACCOUNTS_GOOGLE_CLIENT_SECRET").map(|a| ProviderConfig::new(Provider::Google, a)),
-            secret_key: var("ROLL_SECRET_KEY").map(|k| Secret::new(&k)),
+            // rolld hands it over (it may be wrapped by a key service or come from a sealed start).
+            secret_key: None,
             open,
             sso_allow_private: var("ROLL_ACCOUNTS_SSO_ALLOW_PRIVATE").is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
         }

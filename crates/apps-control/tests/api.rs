@@ -13012,6 +13012,12 @@ async fn plain_ssh_runs_commands_in_an_instance_as_the_person() {
         }
     }
     assert_eq!(refused, 6, "six refused offers, then the connection ended");
+    // A security key on her account is refused when offered: russh doesn't show the listener
+    // whether it was touched, so the listener takes none.
+    let sk = russh::keys::PublicKey::from(russh::keys::ssh_key::public::SkEd25519::new(*ada.public_key().key_data().ed25519().unwrap(), "ssh:"));
+    keys.0.lock().insert(sk.fingerprint(HashAlg::Sha256).to_string(), "usr_ada".into());
+    let mut h = russh::client::connect(Arc::new(russh::client::Config::default()), addr, Client).await.unwrap();
+    assert!(matches!(h.authenticate_publickey_with(slug.clone(), sk, None, &mut NoSign).await, Ok(r) if !r.success()), "a security key is refused before it signs");
 
     // A key removed from her account mid-connection: the next session is refused and the
     // connection ends.

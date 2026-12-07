@@ -448,7 +448,7 @@ mod tests {
         let setting = azure.wrap(target, key, crate::DEPLOYMENT_KEY).await.unwrap();
         assert!(setting.starts_with(&format!("{target}/{VERSION}:")) && !setting.contains(key), "{setting}");
         let chosen = crate::Chosen::from_env(|k| (k == "ROLL_SECRET_KEY_AZURE_KV").then(|| setting.clone())).unwrap().unwrap();
-        assert_eq!(chosen.unwrap(&azure).await.unwrap().0.as_str(), key);
+        assert_eq!(chosen.keys(Some(&azure)).await.unwrap().current(), key);
         let other = azure.wrap(target, key, Context(&[("roll", "apps")])).await.unwrap();
         assert_eq!(azure.unwrap(&other, crate::DEPLOYMENT_KEY).await.unwrap_err(), "Azure Key Vault opened it, but it wasn't wrapped for roll=secrets: not the deployment key");
 
