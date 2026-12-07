@@ -692,7 +692,11 @@ impl HashTable {
                         KEPT_STORED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         (h, len, Vec::new(), Some(b.into()))
                     }
-                    _ => (h, len, crate::storage::row::decode_row(b)?, None),
+                    _ => {
+                        let mut row = Vec::new();
+                        super::spill::decode_spilled(b, &mut row)?;
+                        (h, len, row, None)
+                    }
                 })
             };
             while let Some((h, len, row, stored)) = r.next_with(&mut self.files, entry)? {

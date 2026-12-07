@@ -394,6 +394,82 @@ pub fn put_tagged_raw(buf: &mut Vec<u8>, tag: [u32; 2], enc: &[u8]) {
     buf.extend_from_slice(enc);
 }
 
+/// `storage::row::decode_row` of a spilled row's encoding, into `out` (emptied first): NULLs,
+/// the fixed-width kinds and text decoded here, in line; any other value (and a value cut
+/// short) by `storage::row::decode_value`, as `decode_row` decodes it.
+pub fn decode_spilled(b: &[u8], out: &mut Vec<Value>) -> Result<()> {
+    use crate::storage::row::{decode_value, tag};
+    out.clear();
+    let mut pos = 0;
+    let n = crate::storage::sst::get_varint(b, &mut pos)? as usize;
+    // (At least a byte a value: the count can't ask for more than the bytes hold. A new
+    // vector made with room for exactly so many, as decode_row's: `reserve` would make
+    // room for four values at least, and grow through `finish_grow`.)
+    let n_max = n.min(b.len());
+    if out.capacity() == 0 {
+        *out = Vec::with_capacity(n_max);
+    } else {
+        out.reserve_exact(n_max);
+    }
+    for _ in 0..n {
+        macro_rules! fixed {
+            ($w:expr, $f:expr) => {
+                match b.get(pos + 1..pos + 1 + $w) {
+                    Some(x) => {
+                        pos += 1 + $w;
+                        $f(x.try_into().unwrap())
+                    }
+                    None => decode_value(b, &mut pos)?,
+                }
+            };
+        }
+        let v = match b.get(pos).copied() {
+            Some(tag::NULL) => {
+                pos += 1;
+                Value::Null
+            }
+            Some(tag::FALSE) => {
+                pos += 1;
+                Value::Bool(false)
+            }
+            Some(tag::TRUE) => {
+                pos += 1;
+                Value::Bool(true)
+            }
+            Some(tag::INT2) => fixed!(2, |x| Value::Int2(i16::from_le_bytes(x))),
+            Some(tag::INT4) => fixed!(4, |x| Value::Int4(i32::from_le_bytes(x))),
+            Some(tag::INT8) => fixed!(8, |x| Value::Int8(i64::from_le_bytes(x))),
+            Some(tag::FLOAT4) => fixed!(4, |x| Value::Float4(f32::from_le_bytes(x))),
+            Some(tag::FLOAT8) => fixed!(8, |x| Value::Float8(f64::from_le_bytes(x))),
+            Some(tag::DATE) => fixed!(4, |x| Value::Date(i32::from_le_bytes(x))),
+            Some(tag::TIME) => fixed!(8, |x| Value::Time(i64::from_le_bytes(x))),
+            Some(tag::TIMESTAMP) => fixed!(8, |x| Value::Timestamp(i64::from_le_bytes(x))),
+            Some(tag::TIMESTAMPTZ) => fixed!(8, |x| Value::Timestamptz(i64::from_le_bytes(x))),
+            Some(tag::OID) => fixed!(4, |x| Value::Oid(u32::from_le_bytes(x))),
+            // (Text as `decode_value` makes it, `storage::row::text`; its length or bytes cut
+            // short go that way, for its error.)
+            Some(tag::TEXT) => {
+                let mut p = pos + 1;
+                let body = crate::storage::sst::get_varint(b, &mut p).ok().and_then(|n| {
+                    let end = p.checked_add(usize::try_from(n).ok()?)?;
+                    Some((b.get(p..end)?, end))
+                });
+                match body {
+                    Some((t, end)) => {
+                        let v = Value::Text(crate::storage::row::text(t)?);
+                        pos = end;
+                        v
+                    }
+                    None => decode_value(b, &mut pos)?,
+                }
+            }
+            _ => decode_value(b, &mut pos)?,
+        };
+        out.push(v);
+    }
+    Ok(())
+}
+
 /// Rows of a temporary file, read in order.
 pub struct RowReader {
     file: Rc<File>,
@@ -411,11 +487,23 @@ impl RowReader {
 
     /// A row `put_tagged_row` wrote.
     pub fn read_tagged_row(&mut self) -> Result<Option<([u32; 2], Vec<Value>)>> {
-        let Some(t) = self.take(8)? else { return Ok(None) };
-        let tag = [u32::from_le_bytes(t[..4].try_into().unwrap()), u32::from_le_bytes(t[4..].try_into().unwrap())];
-        let row = self.read_row()?.ok_or_else(|| Error::new(code::INTERNAL_ERROR, "temporary file ended early"))?;
-        Ok(Some((tag, row)))
+        let mut row = Vec::new();
+        Ok(self.read_tagged_row_into(&mut row)?.map(|tag| (tag, row)))
     }
+
+    /// `read_tagged_row` into `row` (its tag returned; None: the rows' end, `row` untouched).
+    pub fn read_tagged_row_into(&mut self, row: &mut Vec<Value>) -> Result<Option<[u32; 2]>> {
+        if self.at == self.buf.len() && self.pos == self.end {
+            return Ok(None);
+        }
+        let t = self.take(12)?.ok_or_else(|| Error::new(code::INTERNAL_ERROR, "temporary file ended early"))?;
+        let w = |i: usize| u32::from_le_bytes(t[i..i + 4].try_into().unwrap());
+        let (tag, len) = ([w(0), w(4)], w(8) as usize);
+        let b = self.take(len)?.ok_or_else(|| Error::new(code::INTERNAL_ERROR, "temporary file ended early"))?;
+        decode_spilled(b, row)?;
+        Ok(Some(tag))
+    }
+
     /// A row `put_tagged_row` wrote, as stored: its tag and its encoding (`decode_row`
     /// reads it).
     pub fn read_tagged_raw(&mut self) -> Result<Option<([u32; 2], &[u8])>> {
@@ -453,7 +541,8 @@ impl RowReader {
             if b.len() - 8 < len {
                 break;
             }
-            let row = crate::storage::row::decode_row(&b[8..8 + len])?;
+            let mut row = Vec::new();
+            decode_spilled(&b[8..8 + len], &mut row)?;
             self.at += 8 + len;
             taken += 8 + len;
             out.push_back((w, row));
@@ -466,7 +555,9 @@ impl RowReader {
             return Ok(None);
         };
         let b = self.take(len)?.ok_or_else(|| Error::new(code::INTERNAL_ERROR, "temporary file ended early"))?;
-        crate::storage::row::decode_row(b).map(Some)
+        let mut row = Vec::new();
+        decode_spilled(b, &mut row)?;
+        Ok(Some(row))
     }
 
     /// The next `n` bytes, refilling the buffer as needed.
@@ -490,5 +581,112 @@ impl RowReader {
         let s = &self.buf[self.at..self.at + n];
         self.at += n;
         Ok(Some(s))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::DataType;
+    use crate::types::array::ArrayValue;
+
+    /// A value of every kind a spilled row may hold that `storage::row` encodes without
+    /// outside state: the fixed-width kinds (their edges, a float's NaN, -0 and infinities),
+    /// text and bytea of 0, 1, 126, 127 and 128 bytes, numerics, arrays, a composite, ranges
+    /// and the other varlenas.
+    fn samples() -> Vec<Value> {
+        use crate::types::range::Range;
+        let text = |n: usize| Value::text("é".repeat(n / 2) + &"x".repeat(n % 2));
+        let mut v = vec![
+            Value::Bool(false),
+            Value::Bool(true),
+            Value::Int2(i16::MIN),
+            Value::Int2(-1),
+            Value::Int4(i32::MAX),
+            Value::Int4(0),
+            Value::Int8(i64::MIN),
+            Value::Int8(7),
+            Value::Float4(-0.0),
+            Value::Float4(f32::INFINITY),
+            Value::Float8(f64::NAN),
+            Value::Float8(f64::NEG_INFINITY),
+            Value::Float8(1.5),
+            Value::Date(i32::MIN),
+            Value::Date(9000),
+            Value::Time(86_399_999_999),
+            Value::Timestamp(i64::MAX),
+            Value::Timestamptz(-1),
+            Value::Oid(u32::MAX),
+            Value::Char(b'x'),
+            Value::Timetz(1, -2),
+            Value::Interval(crate::types::Interval::new(1, 2, 3)),
+            Value::Uuid(crate::types::Uuid128::new(0x1234)),
+            Value::Tid(3, 4),
+            Value::Money(-12345),
+            Value::PgLsn(1 << 40),
+            Value::Xid8(42),
+            Value::Macaddr([1, 2, 3, 4, 5, 6]),
+            Value::Macaddr8([1, 2, 3, 4, 5, 6, 7, 8]),
+            Value::Bits(10, Arc::from(&[0xffu8, 0xc0][..])),
+            Value::Inet(Arc::from(&[10u8, 0, 0, 1][..]), 24),
+            Value::Ext(3, Arc::from(&[9u8, 8, 7][..])),
+            Value::Json("{\"a\": 1}".into()),
+            Value::Jsonb(Arc::new(crate::types::json::parse_jsonb(r#"{"a": [1, 2]}"#).unwrap())),
+            Value::Array(Arc::new(ArrayValue::from_vec(DataType::Int4, vec![Value::Int4(1), Value::Null]))),
+            Value::Array(Arc::new(ArrayValue::from_vec(DataType::Text, vec![text(127), Value::Null, text(0)]))),
+            Value::Record(Arc::new(vec![Value::Int4(1), Value::Null, text(128), Value::numeric("-1.25".parse().unwrap())])),
+            Value::Range(Arc::new(Range { empty: false, lower: Some(Value::Int4(1)), upper: None, lower_inc: true, upper_inc: false })),
+            Value::Range(Arc::new(Range::empty())),
+            Value::Multirange(Arc::new(vec![Range { empty: false, lower: Some(Value::Int8(1)), upper: Some(Value::Int8(5)), lower_inc: true, upper_inc: false }])),
+        ];
+        for n in [0, 1, 126, 127, 128] {
+            v.push(text(n));
+            v.push(Value::bytea(vec![7u8; n]));
+        }
+        for s in ["0", "-123.4500", "9223372036854775808", "-12345678901234567890123.25"] {
+            v.push(Value::numeric(s.parse().unwrap()));
+        }
+        v
+    }
+
+    /// Rows of the samples: each alone, all together, and all together with a NULL in each
+    /// place in turn (and NULLs only).
+    fn rows() -> Vec<Vec<Value>> {
+        let all = samples();
+        let mut rows: Vec<Vec<Value>> = all.iter().map(|v| vec![v.clone()]).collect();
+        rows.push(all.clone());
+        for i in 0..=all.len() {
+            let mut r = all.clone();
+            r.insert(i, Value::Null);
+            rows.push(r.clone());
+            if i < all.len() {
+                r[i + 1] = Value::Null;
+                rows.push(r);
+            }
+        }
+        rows.push(vec![Value::Null; 3]);
+        rows.push(Vec::new());
+        rows
+    }
+
+    /// `decode_spilled` makes what `storage::row::decode_row` makes of every row (compared
+    /// by their encodings and their Debug, a NaN not being equal to itself), into a vector
+    /// that held another row.
+    #[test]
+    fn decode_spilled_is_decode_row() {
+        let mut out = vec![Value::text("left over")];
+        for r in rows() {
+            let enc = crate::storage::row::encode_row(&r);
+            let want = crate::storage::row::decode_row(&enc).unwrap();
+            decode_spilled(&enc, &mut out).unwrap();
+            assert_eq!(format!("{out:?}"), format!("{want:?}"));
+            assert_eq!(crate::storage::row::encode_row(&out), enc);
+            // (Cut short: an error, as decode_row's.)
+            if enc.len() > 1 {
+                let cut = &enc[..enc.len() - 1];
+                assert!(decode_spilled(cut, &mut out).is_err(), "{r:?}");
+                assert!(crate::storage::row::decode_row(cut).is_err());
+            }
+        }
     }
 }
