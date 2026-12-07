@@ -279,8 +279,19 @@ async fn an_inference_endpoint_keyed_by_a_secret_follows_its_rotation() {
     // cluster that took the old name.
     let (s, b) = send(Method::POST, &format!("/v1/search/clusters/{cluster}/restore"), json!({ "name": "emb-back" })).await;
     assert!(s < 300, "{b}");
+    // Queued (202): the 2-second pass pushes it.
     let (s, b) = send(Method::POST, &format!("{syncs}/{sync}/run"), Value::Null).await;
-    assert_eq!((s, b["status"].as_str()), (200, Some("ok")), "{b}");
+    assert_eq!((s, b["queued"].as_bool()), (202, Some(true)), "{b}");
+    let started = Instant::now();
+    loop {
+        let (_, l) = send(Method::GET, &syncs, Value::Null).await;
+        let row = l["syncs"].as_array().into_iter().flatten().find(|x| x["id"].as_str() == Some(sync.as_str())).cloned().unwrap_or_default();
+        if row.get("queued").is_none() && row["status"] == "ok" {
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(30), "the queued run never pushed: {row}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
     let infer = json!({ "method": "POST", "path": "/_inference/text_embedding/emb", "body": { "input": "hello" } });
     let (_, b) = send(Method::POST, &format!("/v1/search/clusters/{other}/request"), infer.clone()).await;
     assert_eq!(b["status"].as_u64(), Some(200), "{b}");

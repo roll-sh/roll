@@ -29,9 +29,9 @@ export function SyncsView() {
   const [error, setError] = useState<string | null>(null);
   const syncs = list.data?.syncs ?? [];
   const kinds = list.data?.kinds ?? [];
-  // A sync just made (or due) pushes within seconds: its row follows, read again every 2 s while
-  // one is pending, for 30 s at most (a paused or stuck one waits for Run now or a reload).
-  const pending = syncs.some((s) => s.status === "pending");
+  // A sync just made (or due, or a Run now queued) pushes within seconds: its row follows, read
+  // again every 2 s while one is pending, for 30 s at most (a paused or stuck one waits for a reload).
+  const pending = syncs.some((s) => s.status === "pending" || s.queued);
   const reads = useRef(0);
   useEffect(() => {
     if (!pending) {

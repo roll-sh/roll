@@ -3808,7 +3808,12 @@ mod tests {
         let id = made["id"].as_str().unwrap();
         assert_eq!(made["subject"], json!(format!("roll-secrets:{project}:sync:{id}")), "the subject its trust names");
         let (st, ran) = call(&router, "POST", &format!("{syncs}/{id}/run"), None).await;
-        assert_eq!((st, ran["status"].as_str()), (200, Some("ok")), "{ran}");
+        // Queued: the next pass pushes it.
+        assert_eq!((st, ran["queued"].as_bool()), (202, Some(true)), "{ran}");
+        let s = fed.secrets.get().unwrap().clone();
+        tokio::task::spawn_blocking(move || s.sweep_due_syncs().unwrap()).await.unwrap();
+        let (_, listed) = call(&router, "GET", &syncs, None).await;
+        assert_eq!(listed["syncs"][0]["status"], "ok", "{listed}");
         let seen = fed.seen.lock().unwrap().clone();
         let routes: Vec<&str> = seen.iter().map(|(r, _, _)| r.as_str()).collect();
         assert_eq!(
@@ -3852,7 +3857,12 @@ mod tests {
         let (st, made) = call(&router, "POST", &syncs, Some(sync("production"))).await;
         assert_eq!(st, 201, "{made}");
         let (st, ran) = call(&router, "POST", &format!("{syncs}/{}/run", made["id"].as_str().unwrap()), None).await;
-        assert_eq!((st, ran["status"].as_str()), (200, Some("ok")), "{ran}");
+        // Queued: the next pass pushes it.
+        assert_eq!((st, ran["queued"].as_bool()), (202, Some(true)), "{ran}");
+        let s = fed.secrets.get().unwrap().clone();
+        tokio::task::spawn_blocking(move || s.sweep_due_syncs().unwrap()).await.unwrap();
+        let (_, listed) = call(&router, "GET", &syncs, None).await;
+        assert_eq!(listed["syncs"][0]["status"], "ok", "{listed}");
         let seen = fed.seen.lock().unwrap().clone();
         let signed_in = seen.iter().filter(|(r, _, _)| r == "POST /contoso.onmicrosoft.com/oauth2/v2.0/token").count();
         assert_eq!(signed_in, 2, "the made-up project's assertion, refused; then the push's");
