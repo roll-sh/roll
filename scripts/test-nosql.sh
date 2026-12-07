@@ -68,7 +68,7 @@ if [[ $unit_only == 0 ]]; then
     exit 1
   fi
   started=()
-  cleanup() { [[ ${#started[@]} -gt 0 ]] && docker rm -f "${started[@]}" >/dev/null 2>&1 || true; }
+  cleanup() { [[ ${#started[@]} -gt 0 ]] && docker rm -fv "${started[@]}" >/dev/null 2>&1 || true; }
   trap cleanup EXIT
   wait_cql() { # container, cqlsh args...
     local c=$1; shift

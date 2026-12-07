@@ -126,13 +126,14 @@ pub enum KeyCheck {
 }
 
 /// Whether `keys` is this store's deployment key: the check recorded by [`record_key`] (the
-/// current key's, or the previous one's during a rotation), else a project's data key opening
+/// current key's, or the previous or next one's during a rotation), else a project's data key opening
 /// with it. Ids only say [`KeyCheck::IdOnly`].
 pub fn check_key(db: &Db, keys: &Keyring) -> Result<KeyCheck> {
-    let ours = |x: &str, current: &str, previous: Option<&str>| x == current || Some(x) == previous;
+    // The next key's too (`ROLL_SECRET_KEY_NEXT`): nodes already on it record theirs.
+    let ours = |x: &str, current: &str, others: [Option<&str>; 2]| x == current || others.contains(&Some(x));
     let recorded: Option<(String, Option<String>)> = db.read(|c| c.query_row("SELECT kek_id, key_check FROM deployment_key WHERE id = 1", (), |r| Ok((r.get(0)?, r.get(1)?))).optional())?;
     let recorded_check = recorded.as_ref().and_then(|(_, check)| check.as_deref());
-    if recorded_check.is_some_and(|c| ours(c, keys.current_check(), keys.previous_check())) {
+    if recorded_check.is_some_and(|c| ours(c, keys.current_check(), [keys.previous_check(), keys.next_check()])) {
         return Ok(KeyCheck::Matches);
     }
     let sealed = db.read(|c| c.query("SELECT project_id, dek FROM projects WHERE dek LIKE 'v1:%' LIMIT 100", (), |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))))?;
@@ -148,7 +149,7 @@ pub fn check_key(db: &Db, keys: &Keyring) -> Result<KeyCheck> {
     if ids.peek().is_none() {
         return Ok(KeyCheck::Unknown);
     }
-    Ok(if ids.any(|id| ours(&id, keys.current_id(), keys.previous_id())) { KeyCheck::IdOnly } else { KeyCheck::Wrong })
+    Ok(if ids.any(|id| ours(&id, keys.current_id(), [keys.previous_id(), keys.next_id()])) { KeyCheck::IdOnly } else { KeyCheck::Wrong })
 }
 
 /// Record the deployment key's id and check when it's the store's (or the store is new), so a
@@ -161,6 +162,12 @@ pub(crate) fn record_key(db: &Db, keys: &Keyring) -> Result<Option<String>> {
         let why = format!("roll secrets' deployment key ({}) opens none of the store's data keys: a wrong ROLL_SECRET_KEY, or a rotation without ROLL_SECRET_KEY_PREVIOUS set to the key before it. Nothing is served until rolld starts with the store's key", keys.current_id());
         tracing::error!("{why}");
         return Ok(Some(why));
+    }
+    // A store already on this node's next key (`ROLL_SECRET_KEY_NEXT`: other nodes moved first)
+    // keeps that record; this node's older key isn't written back over it.
+    let recorded: Option<String> = db.read(|c| c.query_row("SELECT key_check FROM deployment_key WHERE id = 1", (), |r| r.get(0)).optional())?.flatten();
+    if recorded.is_some() && recorded.as_deref() == keys.next_check() {
+        return Ok(None);
     }
     let now = db.now_ms()?;
     db.write(|c| {
@@ -177,15 +184,20 @@ pub(crate) fn record_key(db: &Db, keys: &Keyring) -> Result<Option<String>> {
 /// the issuer's): only while the store's recorded key is this node's current or previous one. A
 /// node still on an older key during a rotation another node finished (its recorded check is the
 /// new key's) makes none: what it made would open nowhere else.
+/// The next key (`ROLL_SECRET_KEY_NEXT`) doesn't count: a node not yet moved to it makes nothing
+/// once the store is on it.
 pub(crate) fn may_mint(db: &Db, keys: &Keyring) -> Result<bool> {
-    db.read(|c| recorded_is_ours(c, keys))
+    db.read(|c| recorded(c).map(|r| r.is_none_or(|check| check == keys.current_check() || Some(check.as_str()) == keys.previous_check())))
 }
 
-/// Whether the store's recorded deployment key is one this node has (current or previous). No
-/// record yet counts as its own.
+/// Whether the store's recorded deployment key is one this node has (current, previous or next).
+/// No record yet counts as its own.
 pub(crate) fn recorded_is_ours(c: &code_sql::Conn<'_>, keys: &Keyring) -> Result<bool> {
-    let recorded: Option<Option<String>> = c.query_row("SELECT key_check FROM deployment_key WHERE id = 1", (), |r| r.get(0)).optional()?;
-    Ok(recorded.flatten().is_none_or(|check| check == keys.current_check() || Some(check.as_str()) == keys.previous_check()))
+    Ok(recorded(c)?.is_none_or(|check| check == keys.current_check() || [keys.previous_check(), keys.next_check()].contains(&Some(check.as_str()))))
+}
+
+fn recorded(c: &code_sql::Conn<'_>) -> Result<Option<String>> {
+    Ok(c.query_row("SELECT key_check FROM deployment_key WHERE id = 1", (), |r| r.get(0)).optional()?.flatten())
 }
 
 struct Pending {

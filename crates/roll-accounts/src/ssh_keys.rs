@@ -34,11 +34,10 @@ const CHALLENGE_MS: i64 = 10 * 60_000;
 /// sign nobody in (docs/accounts.md, "SSH keys").
 pub const UNVERIFIED_UNTIL_MS: i64 = 1_803_859_200_000;
 
-/// The key types roll takes: OpenSSH's current ones. Not DSA, not certificates, and not the `sk-`
-/// hardware forms yet: their signatures carry whether the key was touched, and neither the key
-/// library nor the SSH one checks that, so a key made to require a touch would sign in without
-/// one.
-const TYPES: [&str; 5] = ["ssh-ed25519", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521", "ssh-rsa"];
+/// The key types roll takes: OpenSSH's current ones, and the hardware (`sk-`) forms GitHub and
+/// GitLab take, whose proof must have been made with a touch ([`crate::sshsig`]). Not DSA, and
+/// not certificates.
+const TYPES: [&str; 7] = ["ssh-ed25519", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521", "ssh-rsa", "sk-ssh-ed25519@openssh.com", "sk-ecdsa-sha2-nistp256@openssh.com"];
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct SshKey {
@@ -79,7 +78,7 @@ pub fn parse(line: &str) -> std::result::Result<(String, String, String), &'stat
         return Err("that's a private key: paste the .pub file's line, and keep the private key to yourself");
     }
     if !TYPES.contains(&kind) {
-        return Err("roll takes ssh-ed25519, ecdsa-sha2-nistp256/384/521 and ssh-rsa of 2048 bits or more (not sk-… hardware keys yet)");
+        return Err("roll takes ssh-ed25519, ecdsa-sha2-nistp256/384/521, ssh-rsa of 2048 bits or more, and the security key forms sk-ssh-ed25519@openssh.com and sk-ecdsa-sha2-nistp256@openssh.com");
     }
     let blob = base64::engine::general_purpose::STANDARD.decode(b64).map_err(|_| BAD)?;
     // The blob names its own type first; an RSA one then has its exponent and modulus.
@@ -152,6 +151,8 @@ impl Accounts {
         let file = match kind.as_str() {
             "ssh-ed25519" => "id_ed25519",
             "ssh-rsa" => "id_rsa",
+            "sk-ssh-ed25519@openssh.com" => "id_ed25519_sk",
+            "sk-ecdsa-sha2-nistp256@openssh.com" => "id_ecdsa_sk",
             _ => "id_ecdsa",
         };
         let command = format!("printf '%s' '{nonce}' | ssh-keygen -Y sign -n {} -f ~/.ssh/{file}", sshsig::NAMESPACE);
@@ -322,7 +323,10 @@ mod tests {
         // What `ssh-keygen -lf` prints for it (the SSH listener finds keys by this).
         assert_eq!((kind.as_str(), fp.as_str()), ("ssh-ed25519", "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU"));
         assert!(parse("ssh-dss AAAAB3NzaC1kc3MAAACBAP").is_err());
-        assert!(parse("sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29t").unwrap_err().contains("not sk-"));
+        // A security key's, as `ssh-keygen -lf` prints it; a certificate is refused.
+        let sk = "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAINSoElFleH+nN83FoLqqepJjN+y7Gs5lrn7qXjBqQZyuAAAABHNzaDo= user@example.com";
+        assert_eq!(parse(sk).unwrap().2, "SHA256:6gcI7q24Uf/4jZEyRdzDIZ2x5pW2AxPAQt/lgHoHae0");
+        assert!(parse("ssh-ed25519-cert-v01@openssh.com AAAAIHNzaC1lZDI1NTE5LWNlcnQtdjAxQG9wZW5zc2guY29t").is_err());
         assert!(parse("-----BEGIN OPENSSH PRIVATE KEY-----").unwrap_err().contains("private key"));
         // The blob names another type than the line does.
         assert!(parse("ssh-rsa AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl").is_err());

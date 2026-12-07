@@ -84,7 +84,7 @@ cleanup() {
     kill "$server_pid" 2>/dev/null || true
     wait "$server_pid" 2>/dev/null || true
   fi
-  if [[ -n $localstack ]]; then docker rm -f "$localstack" >/dev/null 2>&1 || true; fi
+  if [[ -n $localstack ]]; then docker rm -fv "$localstack" >/dev/null 2>&1 || true; fi
   rm -rf "$work"
 }
 trap cleanup EXIT

@@ -1359,6 +1359,8 @@ impl Engine {
             Ok(Some(f)) => (f.on_copy, f.own_data.clone()),
             _ => (false, None),
         };
+        // Whether the flows' browser ran (a backend that takes no screenshot takes none of them).
+        let flows_taken = matches!(&flows_shot, Ok(Some(f)) if f.shot.is_some());
         let opts = crate::ports::ShotOptions { pages: first_paths, hide: hide.clone(), openapi, endpoints, states, flows: Vec::new(), browsers, crops, stories, modes, login, changed, stories_first, story_runs, pages_only: false };
         // The page's words are its code's: what it was given is masked before they're kept (and
         // reach the pull request's comment); a run whose masks can't be read fails as a run.
@@ -1414,6 +1416,11 @@ impl Engine {
                     pages.push(crate::ports::PageShot { path: e.clone(), png: shot.png.clone(), errors, report });
                 }
                 pages.extend(self.other_services_pages(r, &first.name, &entries, &hide, storybook.as_ref()).await);
+                // A flow's checkpoint its run didn't bring back is no pass: it fails its flow there
+                // (main's replay of the same steps failing the same way is main's), and holds.
+                if flows_taken {
+                    pages.extend(super::flows::untaken_checkpoints(&ran_flows, &pages));
+                }
                 // Keeping it compares PNGs (with the push before, every page): CPU work, off the
                 // runtime's workers.
                 // Another browser's page, or a flow's checkpoint, only when this run took it: a

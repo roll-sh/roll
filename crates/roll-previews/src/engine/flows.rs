@@ -90,6 +90,8 @@ impl Engine {
     /// screenshot ([`Engine::flows_due`]).
     async fn flows_changed(&self, project: &str) {
         for r in self.store.rows(Some(project)).unwrap_or_default() {
+            // A value given to a typed step is masked in its words from now on.
+            self.stale_masks(&r.id);
             if !self.is_main(&r).await {
                 continue;
             }
@@ -179,16 +181,22 @@ impl Engine {
         Ok(None)
     }
 
-    /// The copies a flows' run makes, gone where one is left (a crash before they went), found by
-    /// their name.
+    /// The copies a flows' run makes, gone where one is left (a crash before they went, or a
+    /// delete that failed), found by their name where each product makes them.
     pub(super) async fn clear_flow_copies(&self, r: &Row) -> anyhow::Result<()> {
-        let name = flows_copy_name(&r.id);
-        for res in self.store.resources(&r.id)? {
+        self.clear_copies(&r.id, &flows_copy_name(&r.id)).await
+    }
+
+    /// Preview `id`'s copies of its branches named `name` ([`Brancher::snapshot`]), deleted where
+    /// a product still has one. Never the preview's own branch or its parent, whatever a product
+    /// answers.
+    pub(super) async fn clear_copies(&self, id: &str, name: &str) -> anyhow::Result<()> {
+        for res in self.store.resources(id)? {
             let Some(branch) = &res.r#ref else { continue };
             let b = self.brancher(res.kind)?.clone();
-            if let Some(left) = b.find(&res.parent, &name).await? {
-                b.delete_snapshot(&res.parent, branch, &left, None, &name).await?;
-            }
+            let Some(left) = b.find_snapshot(&res.parent, branch, name).await? else { continue };
+            anyhow::ensure!(left != *branch && left != res.parent, "refusing to delete {}:{}'s {left} as a copy: it's the preview's branch or its parent", res.kind.as_str(), res.parent);
+            b.delete_snapshot(&res.parent, branch, &left, None, name).await?;
         }
         Ok(())
     }
@@ -196,15 +204,40 @@ impl Engine {
     /// What a screenshot run of `r` replays: every flow of its project recorded on its repo and
     /// its first service, each up to its first step it can't replay; none on a fork's preview at
     /// a head nobody approved (its code would be driven with the team's steps before a writer
-    /// looked at it).
+    /// looked at it), and on one a writer approved, none of the values given to typed steps (its
+    /// code would get them, as it would `github.login`'s): each stops before its first.
     pub fn flows_for_run(&self, r: &Row) -> Result<Vec<FlowRun>> {
         let approved = r.trusted || (r.state != State::AwaitingApproval && self.store.ran_head(&r.id)?.as_deref() == Some(r.build()));
         let Some(first) = self.store.services(&r.id)?.into_iter().next() else { return Ok(Vec::new()) };
         if !approved {
             return Ok(Vec::new());
         }
-        Ok(self.store.flows(&r.project_id)?.iter().filter(|f| f.runs_on(&r.repo, &first.name)).map(|f| FlowRun::of(&f.name, &f.page, &f.steps)).collect())
+        Ok(self.store.flows(&r.project_id)?.iter().filter(|f| f.runs_on(&r.repo, &first.name)).map(|f| FlowRun::replayed(&f.name, &f.page, &f.steps, r.trusted)).collect())
     }
+}
+
+/// The checkpoints of `ran` that `pages` (what a flows' run brought back) hasn't: a page that broke
+/// without a word, or a run whose report couldn't be read. Each fails its flow at its checkpoint,
+/// on a blank picture, so a flow that didn't run whole never passes.
+pub(super) fn untaken_checkpoints(ran: &[FlowRun], pages: &[crate::ports::PageShot]) -> Vec<crate::ports::PageShot> {
+    let mut out = Vec::new();
+    for f in ran {
+        for (k, page) in f.pages().into_iter().enumerate() {
+            if pages.iter().any(|p| p.path == page) {
+                continue;
+            }
+            let report = crate::PageReport { step: Some("its checkpoint wasn't taken: the browser's run brought back nothing of it".into()), step_at: Some(f.checkpoint_step(k + 1)), ..Default::default() };
+            out.push(crate::ports::PageShot { path: page, png: blank_png(), errors: 0, report });
+        }
+    }
+    out
+}
+
+/// One white pixel, as a PNG.
+fn blank_png() -> Vec<u8> {
+    let mut out = Vec::new();
+    let _ = image::RgbaImage::from_pixel(1, 1, image::Rgba([255, 255, 255, 255])).write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png);
+    out
 }
 
 /// The name of the copies a flows' run makes of each branch: never the preview's own branch's

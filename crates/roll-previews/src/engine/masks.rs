@@ -89,6 +89,8 @@ impl Engine {
         // What the app's sign-in types as written (`github.login`): it may be a password someone
         // pasted, and the app's code can print what it's sent.
         values.extend(s.github.login.iter().flat_map(|l| l.steps.literals()));
+        // What the project's flows type (a typed step's given value): the same, for its replays.
+        values.extend(self.store.flows(&r.project_id)?.iter().flat_map(|f| f.given()));
         let mut all = self.log_masks.lock();
         let m = all.entry(id.to_string()).or_default();
         m.read_at = now;
