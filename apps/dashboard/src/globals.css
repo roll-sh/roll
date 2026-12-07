@@ -60,10 +60,11 @@
     --line: #ebebeb;
     --line-2: #dcdcdc;
     /* The accent, ok and danger hues a step darker, so they read as text on white (AA, 4.5:1):
-       #4c8dff was 3.2:1, #3ddc84 1.6:1, #ff3b30 3.1:1 (docs/dashboard-polish.md, "Accessibility"). */
+       #4c8dff was 3.2:1, #3ddc84 1.6:1, #ff3b30 3.1:1 (docs/dashboard-polish.md, "Accessibility").
+       Danger reads on its own 10% tint too (an error box, `bg-danger/10`): #d61c11 was 3.9:1 there. */
     --accent: #2065df;
     --ok: #167b43;
-    --danger: #d61c11;
+    --danger: #bf160c;
     --ansi-yellow: #7a6a00;
     --ansi-magenta: #8f2fa3;
     --ansi-cyan: #0b6f7c;
