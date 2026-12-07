@@ -2674,7 +2674,8 @@ async fn a_template_password_rotates_in_place_and_the_old_one_goes_after_the_swi
     let ran = || w.fake.commands_env.lock().clone();
     let before = ran().len();
     let (st, r) = call(&w.api, "POST", &rotate, None).await;
-    assert_eq!((st, &r["user"]), (StatusCode::OK, &json!("app")), "{r}");
+    // (A 202: jobs's redeploy failed, so not every one is live.)
+    assert_eq!((st, &r["user"], &r["live"]), (StatusCode::ACCEPTED, &json!("app"), &json!(false)), "{r}");
     // The server took the new one first: a statement on mysql's stdin, the password only in its
     // environment.
     let (_, command, env) = ran()[before].clone();
@@ -2696,6 +2697,11 @@ async fn a_template_password_rotates_in_place_and_the_old_one_goes_after_the_swi
     assert_eq!(ran().len(), before + 1, "nothing revoked: {:?}", &ran()[before..]);
     let (st, e) = call(&w.api, "POST", &rotate, None).await;
     assert!(st == StatusCode::CONFLICT && e.to_string().contains("jobs"), "{e}");
+    // So does a rollback of db that would put its variables back.
+    let first = db["environments"][0]["latest"]["id"].as_str().unwrap().to_string();
+    let rollback = format!("/v1/apps/services/{id}/environments/production/deploys/{first}/rollback");
+    let (st, e) = call(&w.api, "POST", &rollback, Some(json!({}))).await;
+    assert!(st == StatusCode::CONFLICT && e.to_string().contains("jobs"), "{e}");
     // jobs deployed again: once nothing from before runs, the old password is discarded.
     call(&w.api, "PATCH", &format!("/v1/apps/services/{jobs}/environments/production/variables"), Some(json!({"unset": ["FAKE_UNHEALTHY"]}))).await;
     let (_, d) = call(&w.api, "POST", &format!("/v1/apps/services/{jobs}/environments/production/redeploy"), Some(json!({}))).await;
@@ -2709,6 +2715,13 @@ async fn a_template_password_rotates_in_place_and_the_old_one_goes_after_the_swi
     }
     let (_, command, _) = ran()[before + 1].clone();
     assert!(command.contains("DISCARD OLD PASSWORD"), "{command}");
+    // Rolled back to its deployment from before the rotation, db keeps the password the server
+    // takes now (links' next deploys carry it), and says so.
+    let (st, rb) = call(&w.api, "POST", &rollback, Some(json!({}))).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{rb}");
+    settled(&w, &id, "production", rb["id"].as_str().unwrap()).await;
+    let (_, v) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/environments/production/variables/values"), None).await;
+    assert_eq!(v["MYSQL_PASSWORD"], new.as_str(), "the rollback kept the server's password");
     for (app_id, _, was) in &linked {
         assert!(!w.fake.instances(app_id).iter().any(|(_, d, _)| d == was), "revoked only once {app_id}'s old deployment stopped");
     }
@@ -3347,6 +3360,27 @@ async fn a_volume_is_backed_up_and_restored() {
     assert!(trail.to_string().contains("audit.volume.restored"), "{trail}");
     let (st, _) = call(&w.api, "POST", &format!("{base}/123/restore"), None).await;
     assert_eq!(st, StatusCode::NOT_FOUND);
+    // A template's users and passwords come back with its files: once it runs on the restored
+    // ones, its server is set to the variables (root signing in, the passwords in the command's
+    // environment only).
+    let (_, t) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "mysql", "template": "mysql" }))).await;
+    let tid = t["id"].as_str().unwrap().to_string();
+    settled(&w, &tid, "production", t["environments"][0]["latest"]["id"].as_str().unwrap()).await;
+    let tbase = format!("/v1/apps/services/{tid}/environments/production/volume/backups");
+    let (_, tb) = call(&w.api, "POST", &tbase, None).await;
+    let before = w.fake.commands_env.lock().len();
+    assert_eq!(call(&w.api, "POST", &format!("{tbase}/{}/restore", tb["id"].as_str().unwrap()), None).await.0, StatusCode::OK);
+    let converged = || w.fake.commands_env.lock().iter().skip(before).find(|(_, c, _)| c.contains("ALTER USER 'root'")).cloned();
+    for _ in 0..400 {
+        if converged().is_some() {
+            break;
+        }
+        w.apps.revoke_pass(code_sql::now_ms()).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let (_, command, env) = converged().expect("the restored server set to the variables");
+    let root = env.iter().find(|(k, _)| k == "ROLL_ROOT_PASSWORD").map(|(_, v)| v.clone()).unwrap();
+    assert!(root.len() == 32 && !command.contains(&root) && env.iter().any(|(k, v)| k == "ROLL_USER" && v == "app"), "{command}");
     // Staging seeded from production's backup (Fly's restore elsewhere): production's files on
     // staging's volume, what staging had backed up first under its own name.
     let staging_volume = apps_control::volume_name(&id, "staging");
@@ -9597,7 +9631,7 @@ async fn the_rabbitmq_template_makes_a_private_broker_a_link_reaches() {
     let (_, d) = call(&w.api, "POST", &format!("{base}/redeploy"), Some(json!({}))).await;
     settled(&w, &id, "production", d["id"].as_str().unwrap()).await;
     assert_eq!(call(&w.api, "GET", &format!("{base}/variables"), None).await.1["store"]["state"], "folder");
-    for k in KEYS.lock().iter_mut().filter(|k| k.0 == id && k.1 == "RABBITMQ_DEFAULT_PASS") {
+    for k in KEYS.lock().iter_mut().filter(|k| k.0 == id && k.1 == "RABBITMQ_APP_PASSWORD") {
         k.2 = "moved-0123456789".into();
     }
     call(&w.api, "PATCH", &format!("{app_base}/variables"), Some(json!({"set": {"FAKE_ECHO": "AMQP_URL"}}))).await;

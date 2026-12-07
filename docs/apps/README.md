@@ -1210,7 +1210,11 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
 - A service's variables reach only its own instances. They're stored sealed
   (the deployment key rolld holds, `ROLL_SECRET_KEY` or the same key wrapped or sealed, AES-256-GCM;
   a rotation's previous and next keys open them too, docs/secrets.md "Key rotation"; only a node
-  with no deployment key uses a key file under `<home>/apps/key` made 0600 on first start), never
+  with no deployment key uses a key file under `<home>/apps/key` made 0600 on first start; a node
+  given the deployment key since, such as one whose key came from a key service before rolld read
+  that for apps, still opens what the file sealed, after the deployment's keys, and seals with the
+  deployment key only, so a value moves to it when it's next written; its start logs that once,
+  and the file stays until you remove it), never
   logged, and never in a `RunTask` or `StartBuild` request (a task's come from its
   own environment file, a build's from its own Secrets Manager secret, each deleted once read; an
   environment file a node died before deleting is swept by any node every ten minutes once it's
@@ -2044,7 +2048,11 @@ copy would read them, and that can take less than deploying where they are). A s
   Railway's rollbacks: a bad variable change is undone by rolling back), the change in the
   activity as `variables.restored`; `keep_variables` (`roll apps rollback --keep-variables`) runs
   its image with today's. Links' and roll's own variables are resolved again, as at any deploy;
-  a deployment that never went live (a no-traffic try-out) has none kept.
+  a deployment that never went live (a no-traffic try-out) has none kept. A template's server
+  (MySQL, MongoDB, RabbitMQ) holds its users and passwords in its data, so a rollback of it keeps
+  those variables as they are (the entry's `kept` names them; Render's and Heroku's managed
+  databases never let a code rollback touch credentials), and waits with a 409 while a rotation's
+  old password does.
 
 ### Preview environments
 
@@ -5723,17 +5731,26 @@ the daemon pulls it from a registry rolld serves on loopback for that one pull
 - **Builds never reach it**: BuildKit runs on a network with no address of the host's and no route
   out ("Builds"), and a container's 127.0.0.1 is its own. ai-server has `route_localnet` off on
   every interface, so no packet from a bridge reaches the host's loopback. Nothing roll runs uses
-  the host's network. Anything on the host that could reach the port would still need the token.
+  the host's network. The token keeps out callers that can't list the host's processes: it's in
+  `docker pull`'s arguments (`/proc/<pid>/cmdline`) for the pull's few seconds, so a local user of
+  the host could fetch that image meanwhile. A fleet node has no such user, and the `docker`
+  group sees every image anyway.
 - **The layouts** are one per build at a time on each builder
   (`<home>/apps/layouts/<builder>/<n>`): two builds of one project never write to one layout.
-  After a pull, a layout over 1 GiB keeps only that image's blobs. A project's go with its
-  builders, and the build networks' sweep removes those of no project.
+  After a pull, a layout keeps only that image's blobs (the daemon has the image; only its blobs
+  spare the next export writing them again). A project's go with its builders, and the build
+  networks' sweep (every ten minutes) removes those of no project and any no build used for a
+  day. So a node keeps at most one image per build slot of each project that built in the last
+  day, beside BuildKit's cache and the daemon's own copy.
 - **Where it can't work, `--load`**: a daemon that isn't on a local socket (a remote host), a
   rootless one (its loopback is its own namespace's), one whose insecure ranges leave out
   `127.0.0.0/8` (`docker info`, asked once a process), the daemon's own BuildKit (no project
   builder), and CodeBuild (it pushes to ECR). A pull that fails anyway removes the layout and
-  sends that build's image with `--load`. After three failures in a row, the process uses
-  `--load` only.
+  sends that build's image with `--load`, from the build just made (all cached: never
+  `--no-cache` again), within the build's one timeout. After three pulls in a row whose registry
+  got no request (the daemon couldn't reach it), the process uses `--load` for ten minutes, then
+  tries again; a failure of the image's own (another platform's, too deep) counts for that build
+  only. A canceled deploy stops its pull.
 
 ## Image size and cold starts
 
@@ -6881,6 +6898,18 @@ the sweep (one node on the fleet, hourly) removes them. A daily backup that fail
 environment's log and is a `volume.backup_failed` event, notified by default; the last one that
 worked stays. `a_volume_is_backed_up_and_restored`.
 
+A template's server (MySQL, MongoDB, RabbitMQ) keeps its users and passwords in its files, so a
+backup from before a password rotation, or another environment's, brings back other ones than the
+variables name. Once the restored server runs, roll sets it to the variables, as RDS keeps a
+restored instance's master password: the administrator and the link user get the variables'
+passwords, root signing in with this environment's password, else the backup environment's
+(RabbitMQ's `rabbitmqctl` with the Erlang cookie on the volume). The passwords go in the command's
+environment only, as a rotation's do. A rotation whose old password still waits keeps it working
+(MySQL's `RETAIN CURRENT PASSWORD`; the old MongoDB or RabbitMQ user stays until its revoke). It's
+the pass every 10 s on the service's owner that does it, from a record the restore leaves, so a
+restart still does it; one that fails is said once in the environment's log and tried again,
+waiting twice as long each time.
+
 ## MySQL
 
 roll has no MySQL product: MySQL is a **template**, an image service of the project that roll
@@ -6946,8 +6975,9 @@ redeploy of each linked service):
 
 One rotation waits at a time: a second answers 409, naming the linked services that still run
 with the last one's old password. A rotation that stopped between the server and the store (a
-restart) is finished or undone by the same pass. `MYSQL_ROOT_PASSWORD` isn't rotated: the dumps
-use it, and it's no link's. The link's own rotate route still answers 400 for a service link:
+restart) is finished or undone by the same pass, and an undo that fails waits twice as long each
+time, as a revoke does. `MYSQL_ROOT_PASSWORD` isn't rotated: the dumps use it, and it's no link's.
+The answer is a 202 with `live: false` unless every redeploy went live. The link's own rotate route still answers 400 for a service link:
 there's no credential of the link's own to replace.
 
 **Backups and restore.** The volume is backed up as any volume is ("Volume backups"): daily, the
@@ -7044,8 +7074,9 @@ Render's private services). Payload, Strapi on Mongo and older Node stacks run o
   that goes live) makes the app user in the running server and stores its variables, sealed, in
   roll apps' own rows; the services that link `db` get it from their next deploy, and the
   environment's log says so. Each deploy of `db` also gives the app user its stored password
-  again, so a volume restored from before it, or a password changed by hand, agrees with what
-  links send.
+  again, so a password changed by hand agrees with what links send (a volume restore sets it
+  then, "Volume backups"). That runs under the same claim a rotation takes, so the two never
+  make the user with different passwords: a rotation meanwhile is a 409, and one going on wins.
 - **Its size, uptime and volume:** as MySQL's: 1 CPU and 1 GiB, one instance that stays up, a
   300 s health timeout and 60 s to shut down, and 10 GB at `/data/db`, one writer.
 
@@ -7116,11 +7147,20 @@ template, Render's private services). Celery, MassTransit and Spring AMQP run on
   project's network only. `run.public: true` is a 400, at creation and in Settings. The
   management UI and HTTP API listen on 15672, which is never public either: `roll apps proxy -s mq
   --port 15672` opens it at `http://127.0.0.1:15672` on your machine.
-- **Its credentials:** `RABBITMQ_DEFAULT_USER` is `app` and `RABBITMQ_DEFAULT_PASS` is 32 random
+- **Its credentials:** `RABBITMQ_DEFAULT_USER` is `admin` and `RABBITMQ_DEFAULT_PASS` is 32 random
   characters, made when the service is; `RABBITMQ_DEFAULT_VHOST` is `/`. The server makes that
   user, an administrator with every permission on the vhost, on its first start; there's no
-  `guest`. They're sealed service variables that go to the instance as environment values, never
-  on a command line.
+  `guest`. It's for backups and you. Links get an **app user**: `RABBITMQ_APP_USERNAME` is `app`
+  and `RABBITMQ_APP_PASSWORD` is 32 random characters, with every permission on the vhost and no
+  tags, so it can't use the management API to make users, read password hashes or change
+  policies. roll makes it with `rabbitmqctl` (signed in with the Erlang cookie, the password on
+  stdin) as soon as the first deploy is live, as MongoDB's app user is made ("MongoDB"). All six
+  are sealed service variables that go to the instance as environment values, never on a command
+  line.
+- **Services made before the app user:** they linked the administrator (`app`). Their next deploy
+  makes an app user named `client` (never the administrator's name, nor the one a rotation swaps
+  it for) and stores its variables; links move to it with their next deploys, and the
+  administrator stays.
 - **Its node name and Erlang cookie:** RabbitMQ keeps its data under its node name, which is
   otherwise the host name, a new one each deploy. `RABBITMQ_NODENAME=rabbit@localhost` (sealed
   with the rest) keeps the volume's vhosts, queues and messages the next instance's. The Erlang
@@ -7133,8 +7173,8 @@ template, Render's private services). Celery, MassTransit and Spring AMQP run on
 
 **The link.** `roll apps link service mq -s worker` (or `links = ["mq"]`) gives `worker`:
 
-- `AMQP_URL=amqp://app:<password>@mq.production.internal:5672/%2F` (each part percent-encoded,
-  the vhost `/` too, as the AMQP URI spec says)
+- `AMQP_URL=amqp://app:<password>@mq.production.internal:5672/%2F` (the app user; each part
+  percent-encoded, the vhost `/` too, as the AMQP URI spec says)
 - `RABBITMQ_HOST`, `RABBITMQ_PORT`, `RABBITMQ_USER`, `RABBITMQ_PASSWORD` and `RABBITMQ_VHOST`
 
 It reads `mq`'s variables in the same environment at each deploy, from its roll secrets folder
@@ -7142,11 +7182,13 @@ once they've moved there, as MySQL's link does. Celery takes `CELERY_BROKER_URL 
 
 **Rotating the password.** As MySQL's ("MySQL"): `roll apps rotate-password -s mq`, the button,
 `apps_rotate_template`. RabbitMQ keeps one password per user, so the rotation makes a second user
-like the first (`app_2`, with `app`'s tags and its permissions on every vhost; `app` and `app_2`
-take turns): `rabbitmqctl add_user` reads its password on stdin. It stores
-`RABBITMQ_DEFAULT_USER` and `RABBITMQ_DEFAULT_PASS` (the image reads them on an empty data
-directory only, so they just name the user now), redeploys the linked services, and deletes the
-old user once nothing from before runs. Topic permissions aren't copied.
+like the app user (`app_2`, with `app`'s tags and its permissions on every vhost; `app` and
+`app_2` take turns): `rabbitmqctl add_user` reads its password on stdin. It stores
+`RABBITMQ_APP_USERNAME` and `RABBITMQ_APP_PASSWORD`, redeploys the linked services, and deletes the
+old user once nothing from before runs. Topic permissions aren't copied. On a service made before
+the app user, the rotation makes it and stops there. The administrator's password is yours to
+change: `rabbitmqctl change_password admin` in `roll apps shell -s mq`, then set
+`RABBITMQ_DEFAULT_PASS`.
 
 **Backups and restore.** The volume is backed up daily, the newest seven kept ("Volume backups").
 Before each backup, roll runs `rabbitmqctl export_definitions` in the running instance into

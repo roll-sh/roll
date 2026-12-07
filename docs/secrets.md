@@ -964,7 +964,9 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
   product reads `ROLL_SECRET_KEY` itself. A key shorter than 32 characters, or settings in
   conflict ("One KMS at a time"), stop rolld from starting, named. Without any key, a single node
   generates a key file at `<home>/secrets.key` (mode 0600) for roll secrets alone and logs that it
-  did (roll apps and roll search keep keys of their own then; the other products go without). A
+  did (roll apps and roll search keep keys of their own then, and once given the deployment key
+  still open what those sealed, sealing with the deployment key only; the other products go
+  without). A
   node using the system database refuses to serve secrets without `ROLL_SECRET_KEY` (every route
   answers 503 and says why), because nodes must share the key.
 - **The deployment key from AWS KMS.** Instead of the key itself, a node can hold it encrypted:
