@@ -196,8 +196,8 @@ pub fn start(
     let store = open_store(args, home)?;
     // A preview's own variables sealed at rest with the deployment key (as roll's reviewer keys
     // are); without one they're kept as written.
-    if let Some(key) = args.secret_key() {
-        match code_review::secret::Sealer::new(&key) {
+    if let Some(keys) = args.deployment_key() {
+        match code_review::secret::Sealer::with_keys(keys) {
             Ok(s) => {
                 store.set_sealer(Arc::new(VarsSealer(s)))?;
             }

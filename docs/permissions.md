@@ -2147,7 +2147,9 @@ database could edit or delete its rows. As CloudTrail's log file validation does
 secrets' audit log does (docs/secrets.md, "Tamper evidence"), the log is a hash chain with signed
 digests, so such a change shows. It reuses `crates/roll-secrets-chain` (the hash construction, the
 digests, the keys and the walk that checks them); roll-access's rows have a canonical form of
-their own there (`access.rs`). It's on with `ROLL_SECRET_KEY`; without the key nothing is chained
+their own there (`access.rs`). It's on with the deployment key (`ROLL_SECRET_KEY`, or the same key wrapped or sealed; a
+rotation's previous and next keys check heads and open the digest key too: docs/secrets.md, "Key
+rotation"); without the key nothing is chained
 (a chain without a key proves nothing to a database writer) and rows go by age as before.
 
 - **The chain.** Every row gets a `seq` (1, 2, 3… for the whole deployment) and `hash =

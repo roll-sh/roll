@@ -126,13 +126,14 @@ pub enum KeyCheck {
 }
 
 /// Whether `keys` is this store's deployment key: the check recorded by [`record_key`] (the
-/// current key's, or the previous one's during a rotation), else a project's data key opening
+/// current key's, or the previous or next one's during a rotation), else a project's data key opening
 /// with it. Ids only say [`KeyCheck::IdOnly`].
 pub fn check_key(db: &Db, keys: &Keyring) -> Result<KeyCheck> {
-    let ours = |x: &str, current: &str, previous: Option<&str>| x == current || Some(x) == previous;
+    // The next key's too (`ROLL_SECRET_KEY_NEXT`): nodes already on it record theirs.
+    let ours = |x: &str, current: &str, others: [Option<&str>; 2]| x == current || others.contains(&Some(x));
     let recorded: Option<(String, Option<String>)> = db.read(|c| c.query_row("SELECT kek_id, key_check FROM deployment_key WHERE id = 1", (), |r| Ok((r.get(0)?, r.get(1)?))).optional())?;
     let recorded_check = recorded.as_ref().and_then(|(_, check)| check.as_deref());
-    if recorded_check.is_some_and(|c| ours(c, keys.current_check(), keys.previous_check())) {
+    if recorded_check.is_some_and(|c| ours(c, keys.current_check(), [keys.previous_check(), keys.next_check()])) {
         return Ok(KeyCheck::Matches);
     }
     let sealed = db.read(|c| c.query("SELECT project_id, dek FROM projects WHERE dek LIKE 'v1:%' LIMIT 100", (), |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))))?;
@@ -148,7 +149,7 @@ pub fn check_key(db: &Db, keys: &Keyring) -> Result<KeyCheck> {
     if ids.peek().is_none() {
         return Ok(KeyCheck::Unknown);
     }
-    Ok(if ids.any(|id| ours(&id, keys.current_id(), keys.previous_id())) { KeyCheck::IdOnly } else { KeyCheck::Wrong })
+    Ok(if ids.any(|id| ours(&id, keys.current_id(), [keys.previous_id(), keys.next_id()])) { KeyCheck::IdOnly } else { KeyCheck::Wrong })
 }
 
 /// Record the deployment key's id and check when it's the store's (or the store is new), so a

@@ -916,11 +916,19 @@ KEK seals each project's random 32-byte data key  (aad "roll-secrets:dek:<projec
 data key encrypts every value                     (aad "roll-secrets:v1:<project>:<secret id>:<version>")
 ```
 
-- **The deployment key** is `ROLL_SECRET_KEY` (at least 32 characters), the key that already seals
-  review keys, chat tokens and sandboxes. Without it, a single node generates a key file at
-  `<home>/secrets.key` (mode 0600) and logs that it did. A node using the system database refuses to
-  serve secrets without `ROLL_SECRET_KEY` (every route answers 503 and says why), because nodes must
-  share the key.
+- **The deployment key** is `ROLL_SECRET_KEY` (at least 32 characters), or the same key wrapped by
+  a key service (below) or given by a sealed start's shares ("Starting sealed"). rolld resolves it
+  once, before any product starts, and hands that one key to every product that seals with it:
+  roll secrets, roll apps' variables, accounts' authenticator seeds and SSO secrets, roll-access's
+  audit chain and MCP Events' signing keys, the edge's certificates, roll search's cluster
+  secrets, roll code's reviewer keys, chat tokens, webhooks and sandboxes, audit sinks, MCP
+  Events' webhooks, the MCP gateway's upstream credentials and previews' own variables. No
+  product reads `ROLL_SECRET_KEY` itself. A key shorter than 32 characters, or settings in
+  conflict ("One KMS at a time"), stop rolld from starting, named. Without any key, a single node
+  generates a key file at `<home>/secrets.key` (mode 0600) for roll secrets alone and logs that it
+  did (roll apps and roll search keep keys of their own then; the other products go without). A
+  node using the system database refuses to serve secrets without `ROLL_SECRET_KEY` (every route
+  answers 503 and says why), because nodes must share the key.
 - **The deployment key from AWS KMS.** Instead of the key itself, a node can hold it encrypted:
   `ROLL_SECRET_KEY_KMS` is the base64 `CiphertextBlob` of
   `aws kms encrypt --key-id <key> --plaintext fileb://key --encryption-context roll=secrets`.
@@ -928,8 +936,8 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
   roll cloud), so the plaintext key is never in the environment or on disk, a stolen environment
   is useless without KMS access, and every startup is a CloudTrail event. The encryption context
   binds the ciphertext to roll secrets. Rotation works the same with `ROLL_SECRET_KEY_KMS_PREVIOUS`.
-  If KMS can't decrypt it, every route answers 503 with KMS's error code (never key material), and
-  health reports `"key": "kms"`.
+  Every KMS call ends after 10 seconds. If KMS can't decrypt it, rolld doesn't start, and says why
+  with KMS's error code (never key material); health reports `"key": "kms"`.
 - **The deployment key from Google Cloud KMS.** The same with a key in Cloud KMS:
   `ROLL_SECRET_KEY_GCP_KMS` holds the key's name and the ciphertext,
   `projects/<project>/locations/<location>/keyRings/<ring>/cryptoKeys/<key>:<base64 ciphertext>`,
@@ -954,8 +962,8 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
   way is refused, so `key wrap --gcp` never prints a setting that wouldn't open.
   rolld's account needs `roles/cloudkms.cryptoKeyDecrypter` on the key, and whoever wraps it
   `roles/cloudkms.cryptoKeyEncrypter`. Rotation works the same with
-  `ROLL_SECRET_KEY_GCP_KMS_PREVIOUS`. If Cloud KMS can't decrypt it, every route answers 503 with
-  Google's status (`403 PERMISSION_DENIED`, never key material), and health reports
+  `ROLL_SECRET_KEY_GCP_KMS_PREVIOUS`. If Cloud KMS can't decrypt it, rolld doesn't start, and says
+  why with Google's status (`403 PERMISSION_DENIED`, never key material); health reports
   `"key": "gcp-kms"`.
 - **The deployment key from Azure Key Vault.** The same with a key in Key Vault or a Managed HSM:
   `ROLL_SECRET_KEY_AZURE_KV` holds the key's id, with its version, and the wrapped key,
@@ -974,8 +982,8 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
   `IDENTITY_ENDPOINT`, else the instance metadata service; `AZURE_CLIENT_ID` picks a user-assigned
   one). rolld's identity needs the key's unwrap or decrypt permission (Key Vault Crypto Service
   Encryption User, or Managed HSM Crypto User), and whoever wraps it wrap or encrypt. Rotation
-  works the same with `ROLL_SECRET_KEY_AZURE_KV_PREVIOUS`. If Azure can't unwrap it, every route
-  answers 503 with Azure's codes (`403 Forbidden (ForbiddenByRbac)`, never key material), and
+  works the same with `ROLL_SECRET_KEY_AZURE_KV_PREVIOUS`. If Azure can't unwrap it, rolld doesn't
+  start, and says why with Azure's codes (`403 Forbidden (ForbiddenByRbac)`, never key material);
   health reports `"key": "azure-kv"`.
 - **The deployment key from Vault Transit.** The same with a Transit key in HashiCorp Vault or
   OpenBao: `ROLL_SECRET_KEY_VAULT_TRANSIT` holds the key's API URL and Transit's ciphertext,
@@ -992,9 +1000,9 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
   token (`VAULT_KUBERNETES_ROLE`, the mount `VAULT_KUBERNETES_PATH`, default `kubernetes`). rolld's
   policy needs `update` on `<mount>/decrypt/<name>`, and whoever wraps it on `<mount>/encrypt/<name>`.
   Rotation works the same with `ROLL_SECRET_KEY_VAULT_TRANSIT_PREVIOUS` (rotating the Transit key
-  itself needs nothing from roll: older versions still decrypt). If Vault can't decrypt it, every
-  route answers 503 with Vault's status and error (`403 permission denied`, never key material),
-  and health reports `"key": "vault-transit"`. `pnpm test:secrets --docker` runs it against a real
+  itself needs nothing from roll: older versions still decrypt). If Vault can't decrypt it, rolld
+  doesn't start, and says why with Vault's status and error (`403 permission denied`, never key
+  material); health reports `"key": "vault-transit"`. `pnpm test:secrets --docker` runs it against a real
   OpenBao (2.7.3, dev mode): wrapping with every field roll sends, unwrapping, `associated_data`
   refusing another context, a rotated key still opening the old version's ciphertext, and
   `roll secrets key wrap --vault`.
@@ -1012,20 +1020,53 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
   A token whose OAEP knows only SHA-1 (SoftHSM 2.6) refuses SHA-256, and then the setting says
   `rsa-oaep-sha1:` (a FIPS build refuses that: "A FIPS build"). Make the key on the HSM with its own tools, sensitive and not extractable.
   Rotation works the same with `ROLL_SECRET_KEY_PKCS11_PREVIOUS`. If the token can't unwrap it,
-  every route answers 503 with the PKCS#11 function and return value (`C_Decrypt:
-  EncryptedDataInvalid`, never key material), and health reports `"key": "pkcs11"`. `roll` on
+  rolld doesn't start, and says why with the PKCS#11 function and return value (`C_Decrypt:
+  EncryptedDataInvalid`, never key material); health reports `"key": "pkcs11"`. `roll` on
   Windows on Arm doesn't speak PKCS#11 (no bindings for it): wrap the key on another machine.
-- **One KMS at a time.** rolld refuses to start with the settings of two (a `_PREVIOUS` counts),
-  and names them. Moving the key to another KMS doesn't change the key: wrap the same key with the
-  new one, set its setting and drop the old one's. The key shares (next section) stay the recovery
-  path whatever wraps the key.
+- **One KMS at a time.** rolld refuses to start with the settings of two (a `_PREVIOUS` or `_NEXT`
+  counts), and names them. Moving the key to another KMS doesn't change the key: wrap the same key
+  with the new one, set its setting and drop the old one's. The key shares (next section) stay the
+  recovery path whatever wraps the key.
+- **No setting is ignored.** Each of the three keys (current, previous, next) comes from exactly one
+  setting: in the clear (`ROLL_SECRET_KEY`, `ROLL_SECRET_KEY_PREVIOUS`, `ROLL_SECRET_KEY_NEXT`) or
+  wrapped by the one key service (`ROLL_SECRET_KEY_KMS`, `…_KMS_PREVIOUS`, `…_KMS_NEXT`, and the
+  same for `_GCP_KMS`, `_AZURE_KV`, `_VAULT_TRANSIT` and `_PKCS11`). Mixing is fine: moving from a
+  key in the clear onto a KMS and a new key at once is `ROLL_SECRET_KEY_KMS=<the new key, wrapped>`
+  with `ROLL_SECRET_KEY_PREVIOUS=<the old key>`. rolld refuses to start, naming both, when one key
+  is set twice (`ROLL_SECRET_KEY` beside `ROLL_SECRET_KEY_KMS`, or `ROLL_SECRET_KEY_PREVIOUS` beside
+  `ROLL_SECRET_KEY_KMS_PREVIOUS`), and when a previous or next key is set without a current one.
 - **Split into shares.** `roll secrets key split` and `combine` hold the deployment key as N-of-M
   shares, and rolld can start sealed and be unsealed by them, with the key never in its
   environment or on its disk (see "Splitting the deployment key" and "Starting sealed").
-- **Key rotation.** Set the new key as `ROLL_SECRET_KEY` and the old one as
-  `ROLL_SECRET_KEY_PREVIOUS`. A data key that opens only with the previous key is resealed with the
-  new key on first use, so the previous key can be dropped once `GET /v1/secrets/health` reports
-  `"resealed": all`.
+- **Key rotation.** Set the new key as `ROLL_SECRET_KEY` (or wrapped, as above) and the old one as
+  `ROLL_SECRET_KEY_PREVIOUS`. Every product seals with the new key from then on and opens with
+  either (see "The deployment key" above for the list). A roll secrets data key that opens only
+  with the previous key is resealed with the new key on first use, and the sweeper reseals the
+  issuer's and audit digests' keys; `GET /v1/secrets/health` reports `"resealed": all` once
+  roll secrets is done. Other products reseal only what they write again: the edge's certificates
+  at renewal, roll-access's audit chain head at its next row, its digest and MCP Events keys at
+  their scheduled rotation (90 days), and sandboxes at their next start; the rest (apps
+  variables, authenticator seeds, SSO secrets, reviewer keys, chat tokens, webhooks, search
+  cluster secrets, sinks and MCP upstream credentials, previews' variables) stay sealed with the
+  previous key until they're set again. So keep `ROLL_SECRET_KEY_PREVIOUS` set after roll secrets
+  reports `"resealed": all`: drop it only once each of those was written again, or when losing
+  what wasn't (people enrol their authenticator again, owners enter their keys again) is the
+  point, as after a leak.
+- **Rotating a fleet.** Nodes restart one at a time, so for a while some have the new key and some
+  the old. `ROLL_SECRET_KEY_NEXT` is a key a node opens with (and checks MACs with) but never seals
+  with, so the two halves read each other's writes:
+  1. On every node, add `ROLL_SECRET_KEY_NEXT=<new key>` and restart them one by one. Nothing is
+     sealed with it yet.
+  2. On every node, set `ROLL_SECRET_KEY=<new key>`, `ROLL_SECRET_KEY_PREVIOUS=<old key>`, and drop
+     `ROLL_SECRET_KEY_NEXT`; restart them one by one. A node already moved seals with the new key,
+     which the nodes not yet moved open as their next key; they seal with the old one, which the
+     moved nodes open as their previous key. Audit heads MACed on either side check on both.
+  3. Drop `ROLL_SECRET_KEY_PREVIOUS` as the previous point says.
+
+  Without step 1, a node still on the old key can't open what a moved node resealed, and breaks
+  audit heads a moved node MACed. With a key service, `_KMS_NEXT` (`_GCP_KMS_NEXT`, …) holds the
+  next key wrapped. A sealed start takes no previous or next key: finish a rotation before
+  starting sealed.
 - **Values are bound to their row.** The associated data names the project, the secret's id and its
   version. A ciphertext copied to another row, project or version doesn't decrypt.
 - **Fingerprints.** Each version stores `fp`, the first 8 bytes of HMAC-SHA256(fingerprint key,
@@ -1099,8 +1140,9 @@ roll secrets unseal                                   # each holder: their share
   posts first. It can't be set beside `ROLL_SECRET_KEY`,
   `ROLL_SECRET_KEY_KMS`, `ROLL_SECRET_KEY_GCP_KMS`, `ROLL_SECRET_KEY_AZURE_KV`,
   `ROLL_SECRET_KEY_VAULT_TRANSIT`, `ROLL_SECRET_KEY_PKCS11` or their
-  `_PREVIOUS`: finish a rotation (health reports `"resealed": all`)
-  before starting sealed, and split the new key.
+  `_PREVIOUS` and `_NEXT` (nor `ROLL_SECRET_KEY_PREVIOUS` or `_NEXT`): finish a rotation (health
+  reports `"resealed": all`, and the other products' data is written again: "Encryption", "Key
+  rotation") before starting sealed, and split the new key.
 - **Unsealing.** `POST /v1/secrets/unseal {"share": "rlks_…"}` takes one share and answers the
   progress, `{"sealed": true, "have": 1, "need": 3}`; `GET` answers the same without a share. No
   answer or log carries a share. `roll secrets unseal` reads the share without echo on a terminal

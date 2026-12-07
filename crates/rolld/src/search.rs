@@ -324,7 +324,7 @@ impl Search {
     /// in the system database and acknowledgements once writes are in object storage.
     #[allow(clippy::too_many_arguments)]
     /// `open`: the daemon enforces no operator token (one person's own node).
-    pub async fn start(home: &Path, args: &SearchArgs, storage: &StorageConfig, public_host: &str, node: &str, cluster: &Arc<roll_cluster::Cluster>, system_database: Option<&str>, db_connections: usize, public: Option<&crate::edge::Public>, secret_key: Option<&str>, open: bool, fleet_names: &[String]) -> anyhow::Result<Self> {
+    pub async fn start(home: &Path, args: &SearchArgs, storage: &StorageConfig, public_host: &str, node: &str, cluster: &Arc<roll_cluster::Cluster>, system_database: Option<&str>, db_connections: usize, public: Option<&crate::edge::Public>, keys: Option<&roll_keyring::DeploymentKeys>, open: bool, fleet_names: &[String]) -> anyhow::Result<Self> {
         let mut cfg = SearchConfig::local(home.join("search"));
         let fleet = (cluster.backend_name() != "memory").then(|| cluster.clone());
         cfg.node_name = node.to_string();
@@ -396,7 +396,7 @@ impl Search {
         // a key of its own (`<home>/search/key`, search_control::control::node_key), a fleet
         // refuses to start search (every node opens every password), and clients' secrets are
         // refused unless --search-allow-unsealed-secrets.
-        cfg.sealer = secret_key.and_then(search_control::Sealer::from_secret);
+        cfg.sealer = keys.and_then(search_control::Sealer::from_keys);
         cfg.unsealed_secrets = args.search_allow_unsealed_secrets;
         // Behind the edge, cluster URLs name `<cluster>.search.<region>.<domain>` over HTTPS.
         if let Some(p) = public {

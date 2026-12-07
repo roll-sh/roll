@@ -1203,8 +1203,10 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
   left behind). It never removes another home's network, nor `roll-apps-build`, which every
   rolld on the host shares.
 - A service's variables reach only its own instances. They're stored sealed
-  (`ROLL_SECRET_KEY`, AES-256-GCM; locally a key file under `<home>/apps/key` made 0600 on first
-  start), never logged, and never in a `RunTask` or `StartBuild` request (a task's come from its
+  (the deployment key rolld holds, `ROLL_SECRET_KEY` or the same key wrapped or sealed, AES-256-GCM;
+  a rotation's previous and next keys open them too, docs/secrets.md "Key rotation"; only a node
+  with no deployment key uses a key file under `<home>/apps/key` made 0600 on first start), never
+  logged, and never in a `RunTask` or `StartBuild` request (a task's come from its
   own environment file, a build's from its own Secrets Manager secret, each deleted once read; an
   environment file a node died before deleting is swept by any node every ten minutes once it's
   twice the start timeout old, `Runtime::sweep`).
@@ -7626,9 +7628,6 @@ feature/roll-search 7f92c2f28, the held apps work being wip/roll-apps-next (pair
     a shell (it reads them all: roll secrets' choice, so an apps admin without reveal on a
     protected environment doesn't get its values that way); secrets' `ForApps` answers it by its own rules (`Caller::allows(Reveal, …)`, protected
     environments, a token's scope).
-  - Seal with secrets' `Keyring` (`ROLL_SECRET_KEY_PREVIOUS`, `ROLL_SECRET_KEY_KMS`), not
-    `ROLL_SECRET_KEY` alone, so a key rotation by secrets' guide keeps apps' sealed variables,
-    registry logins and target URLs readable, and KMS works on a fleet.
   - `SecretSource` gains `digest`, on `Secrets::digest(project, env, path, caller)` (what `roll
     run --watch` polls: keys, versions, fingerprints and links; it decrypts nothing and isn't
     audited), for `needs_deploy`'s minute-long cache. Since secrets' #74 a live link's digest

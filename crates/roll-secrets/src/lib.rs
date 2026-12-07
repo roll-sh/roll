@@ -1090,7 +1090,8 @@ impl Secrets {
         // Sealed by the previous deployment key (a rotation): resealed with the current one. A
         // wrapped key stays wrapped by the same customer key; if KMS won't wrap it now, the key
         // still opened, so the read goes on and the sweeper tries again.
-        let stale_wrap = kms::sealed_by(&sealed).is_some_and(|id| id != keys.current_id());
+        // One the next key sealed (a node already on it) isn't: it would only be labelled back.
+        let stale_wrap = kms::sealed_by(&sealed).is_some_and(|id| id != keys.current_id() && Some(id.as_str()) != keys.next_id());
         if let Some(new) = resealed.or_else(|| stale_wrap.then(|| inner.clone())) {
             let new = match kms::wrapped_by(&sealed) {
                 Some(key) => match self.unwrap.rewrap(&key, project, keys.current_id(), &new) {

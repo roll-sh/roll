@@ -594,7 +594,7 @@ async fn a_preview_is_a_task_the_node_proxies_to_and_stops() {
 #[tokio::test(flavor = "multi_thread")]
 async fn sandboxes_are_tasks_that_start_again_with_their_sealed_env() {
     let e = env().await;
-    let b = FargateSandboxes::new(e.fargate.clone(), "a-secret-key-for-sealing-at-least-32-bytes!", None).unwrap();
+    let b = FargateSandboxes::new(e.fargate.clone(), &"a-secret-key-for-sealing-at-least-32-bytes!".into(), None).unwrap();
     // What AWS charges for the size each runs at, at its us-east-1 ARM rates: 2 vCPU and 4 GB; 4
     // vCPU, 16 GB and 12 GiB of storage past the 20 every task has. Asleep, nothing.
     let cost = |i: usize| b.hourly_cost(&default_sizes()[i]);

@@ -317,44 +317,13 @@ impl Api {
     }
 }
 
-/// The deployment key: the one a sealed start's shares gave (`ROLL_SECRET_KEY_SEALED`), the one
-/// wrapper whose setting is set (`ROLL_SECRET_KEY_KMS`, `_GCP_KMS`, `_AZURE_KV`, `_VAULT_TRANSIT`, `_PKCS11`: a ciphertext,
-/// unwrapped at startup), `ROLL_SECRET_KEY`, else (one node) a generated key file.
+/// roll secrets' key-encryption keys: the deployment key rolld unwrapped at startup
+/// ([`deployment_key`], or a sealed start's shares), else (one node) a generated key file of
+/// roll secrets' own.
 fn keyring(args: &crate::Args, home: &Path, shared: bool) -> (Result<Keyring, String>, KeySource) {
-    use roll_secrets_wrap::{Chosen, Kind};
-    if let Some(k) = &args.unsealed_key {
-        return (Keyring::new(k, None).map_err(|e| e.to_string()), KeySource::Shares);
-    }
-    let env = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
-    match Chosen::from_env(env) {
-        // rolld refused to start with two (`check_wrappers`); this is for completeness.
-        Err(e) => return (Err(e), KeySource::Missing),
-        Ok(Some(chosen)) => {
-            let run = async {
-                let wrapper: Box<dyn roll_secrets_wrap::Wrapper> = match chosen.kind {
-                    Kind::AwsKms => Box::new(AwsKms(aws_config::defaults(aws_config::BehaviorVersion::latest()).load().await)),
-                    Kind::GcpKms => Box::new(roll_secrets_wrap::gcp::GcpKms::from_env()?),
-                    Kind::AzureKeyVault => Box::new(roll_secrets_wrap::azure::AzureKeyVault::from_env()?),
-                    Kind::VaultTransit => Box::new(roll_secrets_wrap::vault::VaultTransit::from_env()?),
-                    Kind::Pkcs11 => Box::new(roll_secrets_wrap::pkcs11::Pkcs11::from_env()?),
-                };
-                let (key, previous) = chosen.unwrap(&*wrapper).await?;
-                Keyring::new(&key, previous.as_deref().map(String::as_str)).map_err(|e| e.to_string())
-            };
-            let keyring = tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(run));
-            let source = match chosen.kind {
-                Kind::AwsKms => KeySource::Kms,
-                Kind::GcpKms => KeySource::GcpKms,
-                Kind::AzureKeyVault => KeySource::AzureKv,
-                Kind::VaultTransit => KeySource::VaultTransit,
-                Kind::Pkcs11 => KeySource::Pkcs11,
-            };
-            return (keyring, source);
-        }
-        Ok(None) => {}
-    }
-    if let Some(k) = args.secret_key() {
-        return (Keyring::new(&k, env("ROLL_SECRET_KEY_PREVIOUS").as_deref()).map_err(|e| e.to_string()), KeySource::Env);
+    if let Some(keys) = args.deployment_key() {
+        let keyring = Keyring::new(keys.current(), keys.previous()).and_then(|k| k.with_next(keys.next())).map_err(|e| e.to_string());
+        return (keyring, args.key_source.unwrap_or(KeySource::Env));
     }
     if shared {
         return (Err("roll secrets needs ROLL_SECRET_KEY on every node that shares the system database".into()), KeySource::Missing);
@@ -374,11 +343,50 @@ fn keyring(args: &crate::Args, home: &Path, shared: bool) -> (Result<Keyring, St
     (Keyring::new(&key, None).map_err(|e| e.to_string()), KeySource::File)
 }
 
-/// Refuse to start with two wrappers' settings: the deployment key comes from one at a time.
+/// The deployment key from the environment (docs/secrets.md, "Encryption"): `ROLL_SECRET_KEY`,
+/// or one key service's setting (`ROLL_SECRET_KEY_KMS`, `_GCP_KMS`, `_AZURE_KV`, `_VAULT_TRANSIT`,
+/// `_PKCS11`: a ciphertext), with a rotation's `_PREVIOUS` and `_NEXT` keys, each in the clear or
+/// wrapped. A wrapped one is unwrapped here, once, before any product starts; a node whose key
+/// service won't unwrap it doesn't start, and says why (the service's code, never key material).
+/// None when nothing is set.
+pub async fn deployment_key() -> anyhow::Result<Option<(roll_keyring::DeploymentKeys, KeySource)>> {
+    use roll_secrets_wrap::{Chosen, Kind};
+    let Some(chosen) = Chosen::from_env(|k| std::env::var(k).ok()).map_err(anyhow::Error::msg)? else { return Ok(None) };
+    let wrapper: Option<Box<dyn roll_secrets_wrap::Wrapper>> = match chosen.kind {
+        None => None,
+        Some(Kind::AwsKms) => Some(Box::new(AwsKms(aws_kms_config(aws_config::defaults(aws_config::BehaviorVersion::latest()).load().await)))),
+        Some(Kind::GcpKms) => Some(Box::new(roll_secrets_wrap::gcp::GcpKms::from_env().map_err(anyhow::Error::msg)?)),
+        Some(Kind::AzureKeyVault) => Some(Box::new(roll_secrets_wrap::azure::AzureKeyVault::from_env().map_err(anyhow::Error::msg)?)),
+        Some(Kind::VaultTransit) => Some(Box::new(roll_secrets_wrap::vault::VaultTransit::from_env().map_err(anyhow::Error::msg)?)),
+        Some(Kind::Pkcs11) => Some(Box::new(roll_secrets_wrap::pkcs11::Pkcs11::from_env().map_err(anyhow::Error::msg)?)),
+    };
+    let keys = chosen.keys(wrapper.as_deref()).await.map_err(|e| anyhow::anyhow!("the deployment key: {e}"))?;
+    let source = match chosen.wrapped_current() {
+        None => KeySource::Env,
+        Some(Kind::AwsKms) => KeySource::Kms,
+        Some(Kind::GcpKms) => KeySource::GcpKms,
+        Some(Kind::AzureKeyVault) => KeySource::AzureKv,
+        Some(Kind::VaultTransit) => KeySource::VaultTransit,
+        Some(Kind::Pkcs11) => KeySource::Pkcs11,
+    };
+    Ok(Some((keys, source)))
+}
+
 pub use syncs::check_fake;
 
+/// Refuse to start with the deployment key's settings in conflict (two key services, one key set
+/// twice, a previous or next key without a current one): none is ever ignored.
 pub fn check_wrappers() -> anyhow::Result<()> {
     roll_secrets_wrap::Chosen::from_env(|k| std::env::var(k).ok()).map(drop).map_err(anyhow::Error::msg)
+}
+
+/// AWS KMS calls end after [`KMS_TIMEOUT`] (the SDK's default has a connect timeout only): a KMS
+/// that accepts and then stalls fails the call, rather than holding startup or a request's thread.
+const KMS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn aws_kms_config(conf: aws_config::SdkConfig) -> aws_config::SdkConfig {
+    let timeouts = aws_config::timeout::TimeoutConfig::builder().operation_timeout(KMS_TIMEOUT).build();
+    conf.into_builder().timeout_config(timeouts).build()
 }
 
 /// AWS KMS holding the deployment key (`ROLL_SECRET_KEY_KMS`: the base64 `CiphertextBlob` of `aws
@@ -437,11 +445,11 @@ pub struct CustomerKms {
 
 impl CustomerKms {
     pub fn new(conf: Option<aws_config::SdkConfig>) -> CustomerKms {
-        CustomerKms { conf: tokio::sync::OnceCell::new_with(conf) }
+        CustomerKms { conf: tokio::sync::OnceCell::new_with(conf.map(aws_kms_config)) }
     }
 
     async fn client(&self, key: &str) -> Result<aws_sdk_kms::Client, String> {
-        let conf = self.conf.get_or_init(|| aws_config::load_defaults(aws_config::BehaviorVersion::latest())).await;
+        let conf = self.conf.get_or_init(|| async { aws_kms_config(aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await) }).await;
         // arn:aws:kms:<region>:<account>:key/<id>: the key's own region.
         let region = key.split(':').nth(3).filter(|r| !r.is_empty()).ok_or("the key's ARN names no region")?;
         Ok(aws_sdk_kms::Client::from_conf(aws_sdk_kms::config::Builder::from(conf).region(aws_sdk_kms::config::Region::new(region.to_string())).build()))

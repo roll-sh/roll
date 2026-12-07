@@ -1,7 +1,7 @@
 //! A sealed start (`ROLL_SECRET_KEY_SEALED`, docs/secrets.md "Starting sealed"): before any
 //! product starts, the API serves only roll secrets' unseal (`roll_secrets::unseal`; everything
 //! else, health included, answers 503 `sealed`) until a threshold of the deployment key's shares
-//! give the key back. It then reaches every product in memory through `Args::secret_key`, never
+//! give the key back. It then reaches every product in memory through `Args::deployment_key`, never
 //! the environment or a file. Each node of a fleet unseals on its own, as Vault's do: an
 //! unsealed node handing the key to the others would make whatever authenticates nodes to each
 //! other (the cluster secret, in their environment) worth the key itself.
@@ -18,7 +18,7 @@ use zeroize::Zeroizing;
 /// What may not be set beside `ROLL_SECRET_KEY_SEALED`: the key would then be in the environment
 /// after all (finish a rotation before starting sealed), or wrapped by a KMS.
 fn other_sources() -> impl Iterator<Item = &'static str> {
-    ["ROLL_SECRET_KEY", "ROLL_SECRET_KEY_PREVIOUS"].into_iter().chain(roll_secrets_wrap::Kind::settings())
+    roll_secrets_wrap::PLAIN.into_iter().chain(roll_secrets_wrap::Kind::settings())
 }
 
 /// The API's listener, shared with the sealed server so it outlives it.
