@@ -31871,6 +31871,30 @@ format 4's alone), format 5 not.
 check without its overhead); against format 4 DELETE +15.6%, VACUUM +4.5%, ANALYZE +8.2%, the rest as
 `cand/a356-9` below. The default stays off.
 
+**The flip table on the shipped build, 2026-12-07** (PGO **pm5**, origin `e9899d585b`; BENCH
+"Storage format 5: the flip table on the shipped build, with and without (B)"). The flip rule (the
+default flips only when nothing measured is worse with format 5) **is not met. The default stays off.**
+- **Better with format 5:**
+  - the 22: -9.7% (60.46 -> 54.61 G);
+  - peak memory over the 22: -17.5%;
+  - the store: -5.3%;
+  - range reads on TPC-H data: -9.9% / -11.3%; point selects there: -1.9%;
+  - after the bulk DELETE: the sums -15.1%, `count_after` -20.5%.
+- **Worse with format 5:**
+  - the bulk DELETE: +21.8%. About 2.3 points of that is the per-row key allocation agent 351 has a
+    fix for (`SstWriter::add_row`, pending).
+  - `pgbench_accounts`' primary-key range reads: +14.8% at 100 rows, +27.2% at 1,000 rows.
+  - select-only: +7.5% at 8 clients, +2.1% at 32.
+  - TPC-H queries: q14 +20.7%, q05 +4.3%, q16 +0.9%, q13 +0.6%.
+  - the TPC-H SF1 load: +5.0%.
+  - TPC-B-like: +1.2% / +3.4% (exact counts of the connection threads).
+  - the bulk script's ANALYZE: +2.1%; its `count(*)` steps: +2.0%; INSERT ... SELECT: +0.3%.
+- **With (B)** (`cand/a356-11`: the DELETE's rewrite writes rows):
+  - The DELETE is +0.6% against format 4, and every later bulk step is level with format 4. That
+    includes the sums' and `count_after`'s gains, which go away: the table stays in row blocks
+    until a compaction.
+  - The whole bulk script: +0.1% against format 4, where format 5 without (B) is +2.1%.
+
 **`cand/a356-14`** (plain dist, **r40** on `1303d649ef`; VACUUM and ANALYZE over column blocks): with
 the table in column blocks, format 4 against format 5 is VACUUM **-8.2%** (was +4.1%) and ANALYZE
 +0.8% (was +6.3%); format 4 unchanged. **Still worse with format 5:** ANALYZE +0.8% on a table in
@@ -32003,6 +32027,68 @@ unit tests and `parallel_scan`, switch off and on: pass.
 **Left**: format 5's DELETE +15.6%, ANALYZE +8.2% and VACUUM +4.5% against format 4. How to go on
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
+
+## Storage format 5: the flip table on the shipped build, with and without (B) (agent 356)
+
+The coordinator asked for this re-measure for the user's decision on the default. The question is
+what flipping `ROLL_COLBLOCKS` on would cost and gain on the shipped build, with the bulk DELETE's
+rewrite writing columns (origin) and writing rows ((B), `cand/a356-11`, held). BENCH "Storage format
+5: the flip table on the shipped build, with and without (B)" has every cell, the runs and how they
+were made. The binaries are two PGO builds from one profile, trained once with the switch off and
+once on: **pm5** is origin `e9899d585b`, and **pm5b** is that plus (B) (`f9be339396`). Both formats
+ran on the same binary, two alternating runs each. **The default stays off.**
+
+**What flipping gains** (format 4 -> format 5, pm5):
+- TPC-H: the 22 -9.7% (60.46 -> 54.61 G). q17 -57%, q12 -32%, q01 -30% and q10 -22% lead, and 16
+  of the 22 are lower. Every result hash is equal.
+- Peak memory over the 22: -17.5% (1,653 -> 1,363 MB). The store of TPC-H SF1: -5.3% (584 -> 553 MB).
+- Range reads on a table's own key (TPC-H `orders`, 400 and 4,000 rows): -9.9% / -11.3%. Point
+  selects there: -1.9%.
+- Scans of the bulk script's table after its DELETE (which rewrote it into column blocks): `sum`
+  -15.1%, `count_after` -20.5%.
+- Idle sessions use the same memory.
+
+**What flipping costs**, largest first:
+1. **The bulk DELETE: +21.8%** (3.38 -> 4.12 G). The rewrite encodes column blocks. About 2.3
+   points of that is a key `Vec` allocated per row, because `SstWriter::add_row`'s fast path
+   excludes column blocks. Agent 351 has the fix (sst.rs only) and lands it after this table.
+   (B) takes the DELETE to +0.6%.
+2. **Primary-key range reads that go through an index: +14.8% at 100 rows, +27.2% at 1,000 rows**
+   (`pgbench_accounts`, whose primary key is added after the load, so a read is an `Index Scan`
+   that fetches the rows by key). This hasn't been measured with column blocks before: the earlier
+   flip tables' range reads were on `orders`, whose rows are read in place. In format 5's profile,
+   `ScanNode::each_picked_cols` is 52% and `fetch_dense_cols` 12%. Format 4 spends that work in
+   `run_each_kept_picked` 44% and `fetch_dense_ref` 10%, so the keyed fetch decodes each picked row
+   from the columns at a higher cost than the row path. **Select-only** (one row by key) is +7.5% at
+   8 clients and +2.1% at 32: `each_picked_point_cols` and `PointReader::get_raw_found` against
+   `point::file_get`.
+3. **TPC-H q14: +20.7%** (0.874 -> 1.056 G); q05 +4.3%, q16 +0.9%, q13 +0.6%. Format 4 moved since
+   the 2026-12-01 table (q14 1.164 -> 0.874 G on PGO), format 5 less (1.309 -> 1.056).
+4. **The TPC-H SF1 load: +5.0%** (567.5 -> 595.7 G). Compactions encode the column blocks.
+5. **TPC-B-like: +1.2% at 8 clients, +3.4% at 32** (the connection threads' exact counts).
+6. The bulk script's ANALYZE +2.1%, its two `count(*)` steps +2.0%, INSERT ... SELECT +0.3%. VACUUM
+   is -0.7% (`cand/a356-14`).
+
+**What (B) changes** (pm5b, format 5, against pm5):
+- The bulk DELETE: +0.6% against format 4 (was +21.8%). The whole bulk script: +0.1% against format
+  4 (format 5 without (B): +2.1%).
+- **Its price:** the table the DELETE rewrote stays in row blocks until a compaction re-encodes it,
+  and a read-only table is never compacted. So the gains on reads after the DELETE go away: the sums
+  are level with format 4 instead of -15.1%, and `count_after` is level instead of -20.5%. ANALYZE
+  and the `count(*)` steps are level too (format 5 without (B): +2.0-2.1%).
+- Nothing outside the bulk script changes, because nothing else rewrites.
+
+**Profile staleness.** The profile was trained on `b604719151`; `e9899d585b` changed only planning
+code since. The builds report 0.55% of the hot functions' counts dropped, the largest being
+`Ddl::measure_rows_with` (VACUUM's measure, 0.25%). The same binary runs both formats.
+
+**Next, if the flip is pursued**, by what the rule needs:
+1. The keyed fetch from column blocks (`each_picked_cols`, `fetch_dense_cols`, the point path).
+   It is the largest cost outside the DELETE, and it touches every OLTP workload.
+2. The DELETE: 351's allocation fix first. Then (B), or the encode cost itself (the round-trip
+   check stays in full: the user's call).
+3. q14 and q05.
+4. The load's encode.
 
 ## Storage format 5: VACUUM decodes indexed columns straight from column blocks; ANALYZE's sampled rows made once (`cand/a356-14`, agent 356)
 

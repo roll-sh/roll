@@ -7592,6 +7592,128 @@ Exact counts with format 5 (three runs each, alternating, G): q11 r31 1.6362, 1.
 1,290, its header closure 0 / 262, `put_ints` 0 / 296, `encode_lens` 0 / 285, `add_from` 2,601 /
 2,872, LZ4 `compress_internal` 4,460 / 3,456.
 
+## Storage format 5: the flip table on the shipped build, with and without (B) (2026-12-07, agent 356)
+
+HANDOFF "Storage format 5: the flip table on the shipped build, with and without (B)" has what it
+means for the flip.
+- **Binaries.** `tools/dist-pgo.sh --profdata` from one merged profile: two trainings of
+  `b604719151` (origin `88862ea1a1` + `cand/a356-14`), one with the switch off and one with it on
+  (the same instrumented binary).
+  - **pm5**: origin's `e9899d585b`.
+  - **pm5b**: `f9be339396`, that is `e9899d585b` + `cand/a356-11`'s `b37c2f60ed` ((B): a bulk
+    DELETE's rewrite writes rows).
+  - From `b604719151` to `e9899d585b` only planning code changed (`exec/search.rs`,
+    `exec/sizing.rs`, `sql/binder/dml.rs`, `sql/plan.rs`). The build reports 0.55% of the hot
+    functions' counts dropped, the largest being `Ddl::measure_rows_with` (0.25%). One binary runs
+    both formats, so the stale profile weighs on both columns alike.
+- **Data.**
+  - TPC-H SF1 as pm5 loaded it in each form (the first load of each kept).
+  - The OLTP and TPC-B-like cells make their own data (`pgbench -i -I dtGvp -s 32`) with the
+    switch as the column says.
+- **Runs.** Two alternating runs of each column:
+  - lane A: TPC-H; the OLTP and TPC-B-like cells, copies `pm5x?` of the same binary for the
+    second run;
+  - lane B: the range and point reads on TPC-H data and the keyed reads' profiles;
+  - lane C: the load and the bulk script.
+- Foreign load was 0-3.6 cores on the lanes; instructions decide. Every TPC-H result hash is equal.
+
+| | format 4 | format 5 | | the runs (format 4 / format 5) |
+|---|---|---|---|---|
+| TPC-H q01 (G) | 5.728 | 4.008 | -30.0% | 5727738708, 5727704482 / 4008002017, 4008087717 |
+| TPC-H q02 (G) | 1.378 | 1.298 | -5.8% | 1386236793, 1369693780 / 1298124130, 1297822565 |
+| TPC-H q03 (G) | 3.008 | 2.928 | -2.7% | 3007444150, 3007605855 / 2930039173, 2925470215 |
+| TPC-H q04 (G) | 0.848 | 0.827 | -2.5% | 848334116, 847017520 / 828485031, 824944653 |
+| TPC-H q05 (G) | 1.630 | 1.699 | +4.3% | 1628982271, 1630383604 / 1699006297, 1699225355 |
+| TPC-H q06 (G) | 2.632 | 2.508 | -4.7% | 2631582959, 2631644753 / 2508428760, 2508125999 |
+| TPC-H q07 (G) | 2.022 | 1.868 | -7.6% | 2021802972, 2022132810 / 1868982189, 1866778221 |
+| TPC-H q08 (G) | 0.901 | 0.882 | -2.2% | 901845093, 901082096 / 881988496, 881793441 |
+| TPC-H q09 (G) | 6.175 | 5.969 | -3.3% | 6176553277, 6172628509 / 5969151206, 5968516317 |
+| TPC-H q10 (G) | 4.017 | 3.128 | -22.1% | 4018685892, 4016195208 / 3129121345, 3127156702 |
+| TPC-H q11 (G) | 0.428 | 0.397 | -7.4% | 428712679, 427341711 / 396484854, 396537810 |
+| TPC-H q12 (G) | 5.594 | 3.796 | -32.1% | 5593502431, 5593892981 / 3792031113, 3800904130 |
+| TPC-H q13 (G) | 3.097 | 3.115 | +0.6% | 3100488679, 3092539435 / 3119496147, 3110126866 |
+| TPC-H q14 (G) | 0.874 | 1.056 | +20.7% | 874501536, 874216317 / 1055115908, 1056085572 |
+| TPC-H q15 (G) | 1.008 | 0.989 | -1.9% | 1008514145, 1008349581 / 989435290, 989301655 |
+| TPC-H q16 (G) | 1.675 | 1.689 | +0.9% | 1675072614, 1674799213 / 1688453639, 1690139373 |
+| TPC-H q17 (G) | 1.289 | 0.552 | -57.1% | 1288770559, 1288283525 / 551497641, 553313923 |
+| TPC-H q18 (G) | 12.550 | 12.388 | -1.3% | 12553114574, 12547437654 / 12383639757, 12391828493 |
+| TPC-H q19 (G) | 0.345 | 0.333 | -3.5% | 344875193, 345503212 / 333110801, 333317441 |
+| TPC-H q20 (G) | 0.492 | 0.479 | -2.7% | 492049275, 492043079 / 477052110, 480512544 |
+| TPC-H q21 (G) | 4.358 | 4.291 | -1.5% | 4357187206, 4358097581 / 4287829034, 4294082260 |
+| TPC-H q22 (G) | 0.409 | 0.407 | -0.5% | 408792688, 408772494 / 406114452, 407115849 |
+| TPC-H, the 22 (G) | 60.456 | 54.606 | -9.7% | 60.475 / 60.437 ; 54.602 / 54.611 |
+| VmHWM over the 22 (MB) | 1,653 | 1,363 | -17.5% | 1692756, 1692948 / 1395956, 1396032 |
+| TPC-H SF1 load (user G) | 567.52 | 595.72 | +5.0% | 565.38, 569.67 / 597.25, 594.19 |
+| the loaded store (MB) | 584 | 553 | -5.3% |  |
+| bulk copy_in (G) | 5.768 | 5.768 | +0.0% | 5.7676, 5.7679 / 5.7679, 5.7679 |
+| bulk create_index (G) | 2.780 | 2.776 | -0.1% | 2.7692, 2.7906 / 2.7715, 2.7812 |
+| bulk create_unique_index (G) | 1.486 | 1.486 | +0.0% | 1.4863, 1.4855 / 1.4863, 1.4864 |
+| bulk copy_out (G) | 1.749 | 1.749 | -0.0% | 1.7494, 1.7494 / 1.7494, 1.7494 |
+| bulk insert_select (G) | 3.845 | 3.855 | +0.3% | 3.8452, 3.8453 / 3.8554, 3.8553 |
+| bulk update_half (G) | 8.653 | 8.653 | +0.0% | 8.6540, 8.6511 / 8.6535, 8.6532 |
+| bulk delete_quarter (G) | 3.383 | 4.120 | +21.8% | 3.3831, 3.3831 / 4.1195, 4.1213 |
+| bulk vacuum (G) | 1.065 | 1.057 | -0.7% | 1.0647, 1.0647 / 1.0570, 1.0570 |
+| bulk analyze (G) | 0.389 | 0.397 | +2.1% | 0.3886, 0.3886 / 0.3967, 0.3967 |
+| bulk count_after (G) | 0.273 | 0.217 | -20.5% | 0.2730, 0.2731 / 0.2170, 0.2170 |
+| bulk seq_count (G) | 0.130 | 0.132 | +2.0% | 0.1296, 0.1296 / 0.1323, 0.1322 |
+| bulk seq_sum (G) | 0.251 | 0.213 | -15.1% | 0.2514, 0.2513 / 0.2134, 0.2133 |
+| bulk count_star (G) | 0.129 | 0.132 | +2.0% | 0.1295, 0.1295 / 0.1321, 0.1321 |
+| bulk sum_a (G) | 0.251 | 0.213 | -15.1% | 0.2512, 0.2513 / 0.2133, 0.2132 |
+| bulk, the whole script (G) | 30.15 | 30.77 | +2.1% |  |
+| range read, 400 rows, TPC-H orders (instructions / read, 8 clients) | 429,687 | 386,963 | -9.9% | 429961, 429413 / 386781, 387145 |
+| range read, 4,000 rows, TPC-H orders (instructions / read, 8 clients) | 3,332,381 | 2,955,632 | -11.3% | 3312527, 3352235 / 2957679, 2953585 |
+| point select, TPC-H orders (instructions / read, 8 clients) | 34,512 | 33,861 | -1.9% | 35478, 33547 / 35024, 32698 |
+| OLTP select-only, 8 clients (user instructions / txn) | 27,170 | 29,196 | +7.5% | 27243, 27097 / 29664, 28727 |
+| OLTP select-only, 32 clients (user instructions / txn) | 28,029 | 28,614 | +2.1% | 26752, 29306 / 28774, 28453 |
+| OLTP 100-row primary-key range read, pgbench_accounts (user instructions / read) | 225,640 | 259,090 | +14.8% | 227630, 223651 / 255196, 262985 |
+| OLTP 1,000-row primary-key range read, pgbench_accounts (user instructions / read) | 1,395,897 | 1,775,290 | +27.2% | 1402551, 1389243 / 1777193, 1773386 |
+| OLTP idle, 1 session (MB anon+shmem) | 10.5 | 9.9 | -5.7% | 10.5, 10.5 / 10.5, 9.3 |
+| OLTP idle, 100 sessions (MB anon+shmem) | 39.0 | 39.0 | -0.1% | 39.1, 39.0 / 38.9, 39.1 |
+| OLTP idle, 1,000 sessions (MB anon+shmem) | 293.4 | 293.2 | -0.1% | 294.0, 292.8 / 293.8, 292.7 |
+| TPC-B-like, 8 clients (connection threads' user instructions / txn, exact) | 219,946 | 222,574 | +1.2% | 215089, 224803 / 226530, 218617 |
+| TPC-B-like, 8 clients (all threads' user instructions / txn, 333's measure) | 264,149 | 246,781 | -6.6% | 240389, 287909 / 251625, 241937 |
+| TPC-B-like, 32 clients (connection threads' user instructions / txn, exact) | 218,984 | 226,358 | +3.4% | 216312, 221655 / 224082, 228635 |
+| TPC-B-like, 32 clients (all threads' user instructions / txn, 333's measure) | 245,480 | 253,566 | +3.3% | 241428, 249533 / 252399, 254732 |
+
+TPC-B-like: format 4's second 8-client run (`pm5xf4`, 2.8 cores of foreign load) ran an L0
+compaction inside its window, so its all-threads count (287,909) is high; the connection threads'
+exact counts are the steadier row.
+
+**(B)**, the bulk script on pm5b with format 5, against pm5 with format 4 and with format 5. Two
+alternating runs of each; the means:
+
+| bulk step (G) | format 4 | format 5 | format 5 with (B) | (B) against format 4 | (B) against format 5 |
+|---|---|---|---|---|---|
+| copy_in | 5.768 | 5.768 | 5.768 | -0.0% | -0.0% |
+| create_index | 2.780 | 2.776 | 2.781 | +0.0% | +0.2% |
+| create_unique_index | 1.486 | 1.486 | 1.486 | +0.0% | -0.0% |
+| copy_out | 1.749 | 1.749 | 1.749 | -0.0% | +0.0% |
+| insert_select | 3.845 | 3.855 | 3.855 | +0.3% | -0.0% |
+| update_half | 8.653 | 8.653 | 8.652 | -0.0% | -0.0% |
+| delete_quarter | 3.383 | 4.120 | 3.402 | +0.6% | -17.4% |
+| vacuum | 1.065 | 1.057 | 1.065 | -0.0% | +0.7% |
+| analyze | 0.389 | 0.397 | 0.389 | -0.0% | -2.0% |
+| count_after | 0.273 | 0.217 | 0.273 | +0.0% | +25.8% |
+| seq_count | 0.130 | 0.132 | 0.130 | +0.0% | -2.0% |
+| seq_sum | 0.251 | 0.213 | 0.251 | -0.0% | +17.8% |
+| count_star | 0.129 | 0.132 | 0.129 | -0.0% | -2.0% |
+| sum_a | 0.251 | 0.213 | 0.251 | -0.0% | +17.8% |
+| the whole script | 30.15 | 30.77 | 30.18 | +0.1% | -1.9% |
+
+**The keyed reads, by symbol** (`~/.cache/a356/s344/bench/rprof.sh`: oltp.sh's cell under `perf record -a` of
+the server's CPUs, `instructions:u -c 200003`, one run each, shares of the connection threads):
+- **1,000-row range read on `pgbench_accounts`.** The plan is the same with both formats (`Index
+  Scan using pgbench_accounts_pkey`, one index search, 1,000 rows).
+  - Format 4: `run_each_kept_picked` 44.4%, `Block::run_rows_derived` 11.5%,
+    `ScanNode::next_raw_ref` 10.6%, `ScanNode::fetch_dense_ref` 9.8%, `Block::run_rows_to`
+    8.0 + 2.2%.
+  - Format 5: `ScanNode::each_picked_cols` 52.4%, `ScanNode::fetch_dense_cols` 12.1%,
+    `Block::run_rows_derived` 5.9%, `Cursor::run_into_cols` 4.6%, `LazyRows::block_at` 3.3%, and
+    libc's copies (unsymbolled `0x1722xx`) about 10%.
+- **Select-only, 8 clients.** Format 5's point read: `each_picked_point_cols` 4.3% and
+  `PointReader::get_raw_found` 4.1%, where format 4 has `point::file_get` 5.6% and
+  `each_picked_point` 2.5%.
+
 ## Storage format 5, cand/a356-14: VACUUM and ANALYZE over column blocks (2026-12-06, agent 356)
 
 HANDOFF "Storage format 5: VACUUM decodes indexed columns straight from column blocks ...". Plain dist
