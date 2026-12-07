@@ -443,6 +443,40 @@ impl IncrMem {
         st.mem_total[g] += kb;
         st.mem_max[g] = st.mem_max[g].max(kb);
     }
+
+    /// Tuplesort `g`'s count, begun for its next sort (tuplesort_reset).
+    fn begin(&mut self, g: usize) -> &mut crate::exec::workmem::SortMem {
+        let allowed = self.allowed;
+        match &mut self.mem[g] {
+            Some(m) => {
+                m.begin_batch();
+                m
+            }
+            none => none.insert(crate::exec::workmem::SortMem::new(allowed)),
+        }
+    }
+
+    /// A sort of tuplesort `g` ended in memory with `used` bytes counted: what
+    /// tuplesort_get_stats reports of it (`group`).
+    fn note(&mut self, g: usize, used: i64, st: &mut IncrStats) {
+        self.max[g] = self.max[g].max(used);
+        let kb = ((self.max[g] + 1023) / 1024) as u64;
+        st.mem_total[g] += kb;
+        st.mem_max[g] = st.mem_max[g].max(kb);
+    }
+}
+
+/// What a bounded Incremental Sort's node gives its sorts to run them as tuplesort does
+/// (`IncrSort::group_sort`): the node's tuplesorts allow a bound, and a sort with one makes
+/// its bounded heap, goes to tape or quicksorts by its tuples' memory
+/// (`workmem::SortMem::put_bounded`), as a Sort's under a LIMIT.
+pub struct Exact<'a, T> {
+    /// What tuplesort counts of an item's tuple when it comes, and gives back when it frees it.
+    pub sizes: &'a dyn Fn(&T) -> (i64, i64),
+    /// A sort gone to tape (0: a full sort's, 1: a prefix group's): its items sorted as
+    /// tuplesort's runs and their merge sort them, and its file's kB (0: it stayed in
+    /// memory after all). None: an error, which the node keeps.
+    pub tape: &'a mut dyn FnMut(Vec<T>, usize) -> Option<(Vec<T>, u64)>,
 }
 
 /// DEFAULT_MIN_GROUP_SIZE and DEFAULT_MAX_FULL_SORT_GROUP_SIZE.
@@ -466,7 +500,7 @@ pub fn incremental_sort<T: Clone>(
     let mut input = input.into_iter();
     let mut sorter = IncrSort::<T, false>::new(bound);
     let mut out: Vec<T> = Vec::new();
-    while let Some(batch) = sorter.next_batch(&mut input, full, suffix, same, stats, None) {
+    while let Some(batch) = sorter.next_batch(&mut input, full, suffix, same, stats, None, None) {
         out.extend(batch);
     }
     out
@@ -506,6 +540,11 @@ pub struct IncrSort<T, const CHECK: bool> {
     paused: bool,
     /// The tuplesorts' memory, counted when `next_batch` is given the tuples' lengths.
     pub mem: IncrMem,
+    /// ExecIncrementalSort's nTuples as it loads a prefix group: the rows read for it, and
+    /// before them the full sort's it was moved from when it loads the group in the call
+    /// that sorted them (not when a later call moved them: the count starts over there).
+    /// What the group adds to the rows a bound has had (bound_Done).
+    loaded: usize,
 }
 
 /// tuplesort with an optional bound: (rows, whether the bounded heap was used), counted as a
@@ -540,7 +579,103 @@ impl<T: Clone, const CHECK: bool> IncrSort<T, CHECK> {
             group_no: 0,
             paused: false,
             mem: IncrMem::default(),
+            loaded: 0,
         }
+    }
+
+    /// A sort of the node's: `incr_group_sort`, or with `exact` tuplesort's own course for
+    /// a node with a bound. Each tuple is counted as it comes; a sort with a bound makes its
+    /// heap once more than twice the bound came or more than the bound when memory ran out
+    /// (its memory then the array, the tuples kept and those make_bounded_heap replaced
+    /// without freeing them), goes to tape when memory ran out before (`Exact::tape`), else
+    /// quicksorts every tuple; a sort without one goes to tape when memory runs out.
+    #[allow(clippy::too_many_arguments)]
+    fn group_sort(
+        &mut self,
+        rows: Vec<T>,
+        b: Option<usize>,
+        c: &mut Cmp<T>,
+        st: &mut IncrStats,
+        g: usize,
+        len: Option<&dyn Fn(&T) -> i64>,
+        exact: Option<&mut Exact<'_, T>>,
+    ) -> (Vec<T>, bool) {
+        let Some(x) = exact else {
+            if let Some(len) = len {
+                self.mem.group(rows.iter().map(len), g, st);
+            }
+            return incr_group_sort(rows, b, c, st, g);
+        };
+        st.groups[g] += 1;
+        let m = self.mem.begin(g);
+        // (Some(the tuples put when the heap is made), or None: the tape.)
+        let mut turn: Option<Option<usize>> = None;
+        for (i, t) in rows.iter().enumerate() {
+            let put = match b {
+                Some(b) => m.put_bounded((x.sizes)(t).0, b),
+                None => Some(m.put((x.sizes)(t).0)),
+            };
+            match put {
+                Some(false) => {}
+                Some(true) => {
+                    turn = Some(None);
+                    break;
+                }
+                None => {
+                    turn = Some(Some(i + 1));
+                    break;
+                }
+            }
+        }
+        match turn {
+            None => {
+                let used = m.used();
+                st.methods[g] |= 2;
+                self.mem.note(g, used, st);
+                (tuplesort(rows, None, c), false)
+            }
+            Some(Some(at)) => {
+                let array = m.array();
+                let mut heap = Bounded::new(b.unwrap_or(0));
+                let mut rows = rows.into_iter();
+                for t in rows.by_ref().take(at) {
+                    heap.push_initial(t);
+                }
+                let mut leaked = 0i64;
+                heap.heapify(c, &mut |t, gone| {
+                    if gone == Gone::Leaked {
+                        leaked += (x.sizes)(t).1;
+                    }
+                });
+                for t in rows {
+                    heap.put(t, c);
+                }
+                let out = heap.finish(c);
+                let used = array + leaked + out.iter().map(|t| (x.sizes)(t).1).sum::<i64>();
+                st.methods[g] |= 1;
+                self.mem.note(g, used, st);
+                (out, true)
+            }
+            Some(None) => match (x.tape)(rows, g) {
+                Some((out, kb)) if kb > 0 => {
+                    st.methods[g] |= 8;
+                    st.disk_groups[g] += 1;
+                    st.disk_total[g] += kb;
+                    st.disk_max[g] = st.disk_max[g].max(kb);
+                    (out, false)
+                }
+                Some((out, _)) => {
+                    st.methods[g] |= 2;
+                    (out, false)
+                }
+                None => (Vec::new(), false),
+            },
+        }
+    }
+
+    /// tuplesort_set_bound's bound (a LIMIT above), if any.
+    pub fn bound(&self) -> Option<usize> {
+        self.bound
     }
 
     /// The prefix group being loaded stopped at `check_at` rows: its rows so far (`next_batch`
@@ -580,6 +715,7 @@ impl<T: Clone, const CHECK: bool> IncrSort<T, CHECK> {
         same: &mut dyn FnMut(&T, &T) -> bool,
         stats: &mut IncrStats,
         len: Option<&dyn Fn(&T) -> i64>,
+        exact: Option<&mut Exact<'_, T>>,
     ) -> IncrSt {
         self.prefix.clear();
         let mut n = 0;
@@ -610,13 +746,14 @@ impl<T: Clone, const CHECK: bool> IncrSort<T, CHECK> {
                 self.check_at = self.check_first;
                 self.group_no += 1;
             }
+            // (A call that came here from reading a batch starts its count over; the one
+            // that sorted the full batch sets it after this, `next_batch`.)
+            self.loaded = 0;
             IncrSt::LoadPrefix
         } else {
             let b = self.bound.map(|b| b.saturating_sub(self.bound_done));
-            if let Some(len) = len {
-                self.mem.group(self.prefix.iter().map(len), 1, stats);
-            }
-            let (rows, _) = incr_group_sort(std::mem::take(&mut self.prefix), b, suffix, stats, 1);
+            let group = std::mem::take(&mut self.prefix);
+            let (rows, _) = self.group_sort(group, b, suffix, stats, 1, len, exact);
             self.prefixsorted = rows.into_iter();
             if let Some(bd) = self.bound {
                 self.bound_done = bd.min(self.bound_done + n);
@@ -636,6 +773,8 @@ impl<T: Clone, const CHECK: bool> IncrSort<T, CHECK> {
         stats: &mut IncrStats,
         // The tuples' lengths as tuplesort counts them (t_len), to count the sorts' memory.
         len: Option<&dyn Fn(&T) -> i64>,
+        // A node with a bound: its sorts run as tuplesort's (`group_sort`).
+        mut exact: Option<&mut Exact<'_, T>>,
     ) -> Option<Vec<T>> {
         let bound = self.bound;
         loop {
@@ -658,10 +797,7 @@ impl<T: Clone, const CHECK: bool> IncrSort<T, CHECK> {
                     loop {
                         let Some(t) = input.next() else {
                             self.outer_done = true;
-                            if let Some(len) = len {
-                                self.mem.group(batch.iter().map(len), 0, stats);
-                            }
-                            let (rows, _) = incr_group_sort(std::mem::take(&mut batch), set_bound, full, stats, 0);
+                            let (rows, _) = self.group_sort(std::mem::take(&mut batch), set_bound, full, stats, 0, len, exact.as_deref_mut());
                             self.fullsorted = rows.into_iter();
                             self.st = IncrSt::ReadFull;
                             break;
@@ -678,10 +814,7 @@ impl<T: Clone, const CHECK: bool> IncrSort<T, CHECK> {
                             if let Some(b) = bound {
                                 self.bound_done = b.min(self.bound_done + batch.len());
                             }
-                            if let Some(len) = len {
-                                self.mem.group(batch.iter().map(len), 0, stats);
-                            }
-                            let (rows, _) = incr_group_sort(std::mem::take(&mut batch), set_bound, full, stats, 0);
+                            let (rows, _) = self.group_sort(std::mem::take(&mut batch), set_bound, full, stats, 0, len, exact.as_deref_mut());
                             self.fullsorted = rows.into_iter();
                             self.st = IncrSt::ReadFull;
                             break;
@@ -689,13 +822,16 @@ impl<T: Clone, const CHECK: bool> IncrSort<T, CHECK> {
                         if batch.len() > MAX_FULL_SORT_GROUP {
                             self.pivot = None;
                             let n = batch.len();
-                            if let Some(len) = len {
-                                self.mem.group(batch.iter().map(len), 0, stats);
-                            }
-                            let (rows, used) = incr_group_sort(std::mem::take(&mut batch), set_bound, full, stats, 0);
+                            let (rows, used) = self.group_sort(std::mem::take(&mut batch), set_bound, full, stats, 0, len, exact.as_deref_mut());
                             self.fullsorted = rows.into_iter();
                             self.remaining = if used { cur_bound.map_or(n, |c| c.min(n)) } else { n };
-                            self.st = self.switch(suffix, same, stats, len);
+                            // (ExecIncrementalSort's nTuples goes on from the full sort's
+                            // when this call loads the prefix group too.)
+                            let moved = self.remaining;
+                            self.st = self.switch(suffix, same, stats, len, exact.as_deref_mut());
+                            if self.st == IncrSt::LoadPrefix {
+                                self.loaded = moved;
+                            }
                             break;
                         }
                     }
@@ -706,7 +842,7 @@ impl<T: Clone, const CHECK: bool> IncrSort<T, CHECK> {
                     if self.outer_done {
                         self.done = true;
                     } else {
-                        self.st = if self.remaining > 0 { self.switch(suffix, same, stats, len) } else { IncrSt::LoadFull };
+                        self.st = if self.remaining > 0 { self.switch(suffix, same, stats, len, exact.as_deref_mut()) } else { IncrSt::LoadFull };
                     }
                     if let Some(b) = bound {
                         out.truncate(b - self.emitted);
@@ -717,7 +853,6 @@ impl<T: Clone, const CHECK: bool> IncrSort<T, CHECK> {
                     }
                 }
                 IncrSt::LoadPrefix => {
-                    let mut n = 0;
                     loop {
                         let Some(t) = input.next() else {
                             self.outer_done = true;
@@ -725,7 +860,7 @@ impl<T: Clone, const CHECK: bool> IncrSort<T, CHECK> {
                         };
                         if self.pivot.as_ref().is_some_and(|p| same(p, &t)) {
                             self.prefix.push(t);
-                            n += 1;
+                            self.loaded += 1;
                             if CHECK && self.prefix.len() >= self.check_at {
                                 self.paused = true;
                                 return None;
@@ -736,14 +871,12 @@ impl<T: Clone, const CHECK: bool> IncrSort<T, CHECK> {
                         }
                     }
                     let b = bound.map(|b| b.saturating_sub(self.bound_done));
-                    if let Some(len) = len {
-                        self.mem.group(self.prefix.iter().map(len), 1, stats);
-                    }
-                    let (rows, _) = incr_group_sort(std::mem::take(&mut self.prefix), b, suffix, stats, 1);
+                    let group = std::mem::take(&mut self.prefix);
+                    let (rows, _) = self.group_sort(group, b, suffix, stats, 1, len, exact.as_deref_mut());
                     self.prefixsorted = rows.into_iter();
                     self.st = IncrSt::ReadPrefix;
                     if let Some(bd) = bound {
-                        self.bound_done = bd.min(self.bound_done + n);
+                        self.bound_done = bd.min(self.bound_done + self.loaded);
                     }
                 }
             }

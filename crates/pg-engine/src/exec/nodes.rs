@@ -4184,7 +4184,20 @@ struct IncrSortNode {
     /// Its tuples' column types and the columns they have (None: all), to count the sorts'
     /// memory under EXPLAIN ANALYZE (`pgsort::IncrMem`); None: a sort nothing shows.
     tup: Option<(Vec<crate::types::DataType>, Option<Vec<bool>>)>,
+    /// A node with a bound: whether its sorts must be run by their memory as tuplesort runs
+    /// them (`pgsort::Exact`). Not when no sort of it can go to tape or make its heap before
+    /// twice its bound (`bounded_heap_sure` of its fixed-width tuples) and nothing shows
+    /// their memory: the sorts by their counts alone are those then. Decided at the first
+    /// batch.
+    exact: Option<bool>,
+    /// The most disk a full sort and a prefix group's sort of a node with a bound took so
+    /// far (kB): tuplesort_get_stats of every later sort of that tuplesort is its.
+    disk: [u64; 2],
 }
+
+/// The most rows a full sort of an Incremental Sort holds (DEFAULT_MAX_FULL_SORT_GROUP_SIZE
+/// and the one that takes it past).
+const MAX_FULL_SORT_ROWS: usize = 65;
 
 /// An Incremental Sort's prefix groups past work_mem (not with a bound): a group is counted
 /// as tuplesort counts its tuples once it has `FIRST` rows, then at checkpoints as it grows
@@ -4277,19 +4290,93 @@ impl IncrSortNode {
             self.sorter.mem.allowed = super::workmem::work_mem(ctx);
         }
         let len = len.as_ref().map(|f| f as &dyn Fn(&(Vec<Value>, Row)) -> i64);
-        let batch = self.sorter.next_batch(&mut keyed, &mut cf, &mut cs, &mut same, &mut stats, len);
-        if let Some(e) = read_err.or(err).or(cf.err).or(cs.err) {
+        // A node with a bound: its sorts as tuplesort runs them, by their tuples' memory.
+        let bound = self.sorter.bound();
+        let exact = match (self.exact, bound, &self.tup) {
+            (Some(e), ..) => e,
+            (None, Some(b), Some((types, mask))) => {
+                let sure = bounded_tuple_max(types, mask.as_deref(), keys)
+                    .is_some_and(|l| super::workmem::bounded_heap_sure(super::workmem::work_mem(ctx), b.max(MAX_FULL_SORT_ROWS), l));
+                *self.exact.insert(ctx.instrumented() || !sure)
+            }
+            _ => *self.exact.insert(false),
+        };
+        // (Sized as the sort tuple a Sort of these keys holds: `ExtSort::bounded_sizes`.)
+        let sizer = match (exact, &self.tup) {
+            (true, Some((types, mask))) => {
+                Some(super::extsort::ExtSort::new(keys, types.clone(), mask.clone(), None, false, ctx).bounded())
+            }
+            _ => None,
+        };
+        let sizes = |t: &(Vec<Value>, Row)| -> (i64, i64) {
+            let Some(s) = &sizer else { return (0, 0) };
+            if !(0..keys.len()).any(|i| s.is_appended(i)) {
+                return s.bounded_sizes(&t.1, ctx);
+            }
+            let mut row = t.1.clone();
+            for (i, v) in t.0.iter().enumerate() {
+                if s.is_appended(i) {
+                    row.push(v.clone());
+                }
+            }
+            s.bounded_sizes(&row, ctx)
+        };
+        let mut tape_err: Option<crate::error::Error> = None;
+        // A sort gone to tape: an ExtSort of its rows with the keys evaluated for them, read
+        // back whole (a batch is what the node holds anyway).
+        let mut tape = |rows: Vec<(Vec<Value>, Row)>, g: usize| -> Option<(Vec<(Vec<Value>, Row)>, u64)> {
+            let (types, mask) = self.tup.as_ref()?;
+            let r = (|| -> Result<(Vec<(Vec<Value>, Row)>, u64)> {
+                let mut es = super::extsort::ExtSort::new(keys, types.clone(), mask.clone(), None, false, ctx).bounded();
+                for (k, mut r) in rows {
+                    for (i, v) in k.into_iter().enumerate() {
+                        if es.is_appended(i) {
+                            r.push(v);
+                        }
+                    }
+                    es.put_extended(r, None, ctx)?;
+                }
+                let (mut out, method, kb) = es.finish(ctx)?;
+                let mut sorted = Vec::new();
+                while let Some(r) = out.next(ctx)? {
+                    ctx.check()?;
+                    // (A full sort's rows may be moved to a prefix group's sort, which
+                    // compares their keys; a prefix group's are only given out.)
+                    let k = if g == 0 { key_values(keys, &r, ctx)? } else { Vec::new() };
+                    sorted.push((k, r));
+                }
+                Ok((sorted, if method.on_disk() { kb } else { 0 }))
+            })();
+            match r {
+                Ok(x) => Some(x),
+                Err(e) => {
+                    tape_err = Some(e);
+                    None
+                }
+            }
+        };
+        if exact {
+            self.sorter.mem.allowed = super::workmem::work_mem(ctx);
+        }
+        let mut ex = super::pgsort::Exact { sizes: &sizes, tape: &mut tape };
+        let batch = self.sorter.next_batch(&mut keyed, &mut cf, &mut cs, &mut same, &mut stats, len, exact.then_some(&mut ex));
+        if let Some(e) = read_err.or(err).or(cf.err).or(cs.err).or(tape_err) {
             return Err(e);
         }
-        // (After a prefix group on disk, tuplesort_get_stats of every later one is its.)
-        let disk_kb = self.spill.as_ref().map_or(0, |s| s.disk_kb);
+        for g in 0..2 {
+            self.disk[g] = self.disk[g].max(stats.disk_max[g]);
+        }
+        // (After a sort on disk, tuplesort_get_stats of every later one of that tuplesort
+        // is its.)
+        let disk = [self.disk[0], self.disk[1].max(self.spill.as_ref().map_or(0, |s| s.disk_kb))];
         ctx.count(self.key, |st| {
-            for g in 0..2 {
+            for (g, &disk_kb) in disk.iter().enumerate() {
                 st.incr.groups[g] += stats.groups[g];
-                if g == 1 && disk_kb > 0 {
+                if disk_kb > 0 {
                     st.incr.methods[g] |= 8;
                     st.incr.disk_groups[g] += stats.groups[g];
                     st.incr.disk_total[g] += disk_kb * stats.groups[g];
+                    st.incr.disk_max[g] = st.incr.disk_max[g].max(disk_kb);
                     continue;
                 }
                 st.incr.methods[g] |= stats.methods[g];
@@ -4668,6 +4755,8 @@ pub(super) fn incremental_sort(input: BoxNode, keys: Vec<SortKey>, presorted: us
         batch: Vec::new().into_iter(),
         spill: None,
         tup: None,
+        exact: None,
+        disk: [0; 2],
     })
 }
 
@@ -4779,6 +4868,8 @@ impl SortNode {
             batch: Vec::new().into_iter(),
             spill,
             tup,
+            exact: None,
+            disk: [0; 2],
         })
     }
 
