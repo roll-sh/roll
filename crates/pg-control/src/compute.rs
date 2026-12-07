@@ -371,7 +371,7 @@ impl DockerDriver {
         if state.is_ok_and(|s| s == want) {
             return Ok(());
         }
-        let _ = docker(&["rm", "-f", &name]).await;
+        let _ = docker(&["rm", "-fv", &name]).await;
         let project = format!("roll.project={project_id}");
         let front = format!("roll.front={endpoint_id}");
         let inner = format!("name={network},alias={WAL_HOST}");
@@ -475,7 +475,7 @@ impl DockerDriver {
     /// labelled `roll.egress=<id>`.
     pub async fn close_egress(&self, id: &str) -> anyhow::Result<()> {
         for relay in self.egress_ids(id).await? {
-            match docker(&["rm", "-f", &relay]).await {
+            match docker(&["rm", "-fv", &relay]).await {
                 Err(e) if !e.to_string().contains("No such container") => return Err(e),
                 _ => {}
             }
@@ -505,7 +505,7 @@ impl DockerDriver {
             return;
         }
         for relay in relays.lines().filter(|r| !r.trim().is_empty()) {
-            let _ = docker(&["rm", "-f", relay.trim()]).await;
+            let _ = docker(&["rm", "-fv", relay.trim()]).await;
         }
         if docker(&["ps", "-aq", "--filter", &filter]).await.is_ok_and(|on| on.is_empty())
             && let Err(e) = docker(&["network", "rm", &name]).await
@@ -517,7 +517,7 @@ impl DockerDriver {
     /// Start a compute and return the host port Postgres is published on, once it accepts queries.
     pub async fn run(&self, spec: &RunSpec<'_>, ready_timeout: Duration) -> anyhow::Result<u16> {
         let name = container_name(spec.endpoint_id);
-        let _ = docker(&["rm", "-f", &name]).await;
+        let _ = docker(&["rm", "-fv", &name]).await;
         let network = self.ensure_network(spec.project_id).await?;
         self.ensure_front(spec.endpoint_id, &network, spec.project_id).await?;
         std::fs::create_dir_all(spec.data_dir)?;
@@ -569,7 +569,7 @@ impl DockerDriver {
                 Ok(()) => return self.port(spec.endpoint_id).await,
                 Err(e) if fresh && attempt < 3 && e.to_string().contains("has wrong ownership") => {
                     warn!(container = %name, attempt, "fresh cluster hit the ownership race; initialising again");
-                    let _ = docker(&["rm", "-f", &name]).await;
+                    let _ = docker(&["rm", "-fv", &name]).await;
                     let pgdata = host_pgdata(spec.data_dir, spec.pg_version);
                     std::fs::remove_dir_all(&pgdata).or_else(|e| match e.kind() {
                         std::io::ErrorKind::NotFound => Ok(()),
@@ -635,7 +635,7 @@ impl DockerDriver {
     /// Remove an endpoint's compute and its front ([`Self::drop_network`] then takes the
     /// project's network once it's the last).
     pub async fn remove(&self, endpoint_id: &str) -> anyhow::Result<()> {
-        let _ = docker(&["rm", "-f", &container_name(endpoint_id), &front_name(endpoint_id)]).await;
+        let _ = docker(&["rm", "-fv", &container_name(endpoint_id), &front_name(endpoint_id)]).await;
         Ok(())
     }
 
@@ -854,7 +854,7 @@ pg_archivecleanup "$PGDATA/pg_wal" "$REDO"
         ])
         .await;
         if out.is_err() {
-            let _ = docker(&["rm", "-f", &name]).await;
+            let _ = docker(&["rm", "-fv", &name]).await;
         }
         out.map(drop)
     }

@@ -35,7 +35,7 @@ if ! docker info >/dev/null 2>&1; then
 fi
 docker image inspect "$IMAGE" >/dev/null 2>&1 || docker pull -q "$IMAGE"
 # The tests start LocalStack (and a relay for Lambda functions) themselves; clean up after.
-cleanup() { docker rm -f roll-localstack-tests roll-localstack-relay >/dev/null 2>&1 || true; }
+cleanup() { docker rm -fv roll-localstack-tests roll-localstack-relay >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 cleanup
 

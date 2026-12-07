@@ -15,7 +15,7 @@ name=roll-watcher-notify-capture-$$
 work=$(mktemp -d)
 http=39280 proxy=39281 smtp=39225
 docker_() { if docker info >/dev/null 2>&1; then docker "$@"; else sg docker -c "docker $(printf '%q ' "$@")"; fi; }
-cleanup() { docker_ rm -f "$name" >/dev/null 2>&1 || true; [ -n "${fakes:-}" ] && kill "$fakes" 2>/dev/null || true; rm -rf "$work"; }
+cleanup() { docker_ rm -fv "$name" >/dev/null 2>&1 || true; [ -n "${fakes:-}" ] && kill "$fakes" 2>/dev/null || true; rm -rf "$work"; }
 trap cleanup EXIT
 
 cd "$work"

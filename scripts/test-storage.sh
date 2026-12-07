@@ -39,7 +39,7 @@ CRATES=(-p s3-proto -p s3-select -p s3-image -p s3-store -p s3-server -p s3-cont
 # DynamoDB Local for the cluster tests' DynamoDB runs (tests/cluster.rs; they skip without
 # Docker). ROLL_CLUSTER_TEST_DYNAMODB set: use that one.
 ddb=roll-cloud-storage-ddb-$$
-trap 'docker rm -f "$ddb" >/dev/null 2>&1 || true' EXIT
+trap 'docker rm -fv "$ddb" >/dev/null 2>&1 || true' EXIT
 if [[ -z ${ROLL_CLUSTER_TEST_DYNAMODB:-} ]] && docker info >/dev/null 2>&1; then
   docker run -d --rm --name "$ddb" -p 127.0.0.1::8000 "$DYNAMODB_IMAGE" >/dev/null
   port=$(docker port "$ddb" 8000/tcp | head -1 | sed 's/.*://')

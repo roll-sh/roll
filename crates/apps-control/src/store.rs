@@ -1029,12 +1029,17 @@ CREATE INDEX IF NOT EXISTS service_transfers_to ON service_transfers (to_project
 CREATE INDEX IF NOT EXISTS service_transfers_from ON service_transfers (from_project, created_at);
 ";
 
-/// Variable values at rest: AES-256-GCM under a key derived from `ROLL_SECRET_KEY` (or the node's
-/// own key file), with the row's identity as associated data. Stored as base64 of
+/// Variable values at rest: AES-256-GCM under a key derived from the deployment key (or the
+/// node's own key file), with the row's identity as associated data. Stored as base64 of
 /// `rav1 ‖ nonce ‖ ciphertext`. It also holds the key mails' unsubscribe links are signed with,
-/// derived from the same secret (so every node checks a link any node made).
+/// derived from the same secret (so every node checks a link any node made). Sealed and signed with
+/// the current deployment key; opened and checked with the previous and next ones too, while a
+/// rotation runs (docs/secrets.md, "Key rotation").
 #[derive(Clone)]
-pub struct Sealer(Aes256Gcm, [u8; 32]);
+pub struct Sealer(roll_keyring::Ring<SealerKey>);
+
+#[derive(Clone)]
+struct SealerKey(Aes256Gcm, [u8; 32]);
 
 impl std::fmt::Debug for Sealer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1043,22 +1048,38 @@ impl std::fmt::Debug for Sealer {
 }
 
 impl Sealer {
+    /// One secret alone (a node's own key file).
     pub fn new(secret: &str) -> anyhow::Result<Sealer> {
+        Ok(Sealer(roll_keyring::Ring::of(Sealer::key(secret)?)))
+    }
+
+    /// The deployment key: its current key seals, every one opens.
+    pub fn with_keys(keys: &roll_keyring::DeploymentKeys) -> anyhow::Result<Sealer> {
+        Ok(Sealer(keys.ring(Sealer::key)?))
+    }
+
+    fn key(secret: &str) -> anyhow::Result<SealerKey> {
         anyhow::ensure!(secret.trim().len() >= 32, "the apps sealing key must be at least 32 characters");
         let key = Sha256::digest(format!("roll-apps-variables:{}", secret.trim()).as_bytes());
         let links = Sha256::digest(format!("roll-apps-unsubscribe:{}", secret.trim()).as_bytes());
-        Ok(Sealer(Aes256Gcm::new_from_slice(&key).expect("32-byte key"), links.into()))
+        Ok(SealerKey(Aes256Gcm::new_from_slice(&key).expect("32-byte key"), links.into()))
     }
 
     /// The key an email notification's one-click unsubscribe link is signed with.
     pub(crate) fn unsubscribe_key(&self) -> &[u8] {
-        &self.1
+        &self.0.sealing().1
+    }
+
+    /// Whether `check` holds for a key a link may have been signed with (the previous and next
+    /// deployment keys' too).
+    pub(crate) fn any_unsubscribe_key(&self, mut check: impl FnMut(&[u8]) -> bool) -> bool {
+        self.0.any(|k| check(&k.1))
     }
 
     fn seal(&self, aad: &str, value: &str) -> String {
         let mut nonce = [0u8; 12];
         getrandom::fill(&mut nonce).expect("system randomness");
-        let ct = self.0.encrypt(Nonce::from_slice(&nonce), Payload { msg: value.as_bytes(), aad: aad.as_bytes() }).expect("encrypt");
+        let ct = self.0.sealing().0.encrypt(Nonce::from_slice(&nonce), Payload { msg: value.as_bytes(), aad: aad.as_bytes() }).expect("encrypt");
         let mut out = b"rav1".to_vec();
         out.extend_from_slice(&nonce);
         out.extend(ct);
@@ -1073,7 +1094,7 @@ impl Sealer {
             return Err(bad());
         }
         let (nonce, ct) = rest.split_at(12);
-        let pt = self.0.decrypt(Nonce::from_slice(nonce), Payload { msg: ct, aad: aad.as_bytes() }).map_err(|_| bad())?;
+        let pt = self.0.open(|k| k.0.decrypt(Nonce::from_slice(nonce), Payload { msg: ct, aad: aad.as_bytes() }).ok()).ok_or_else(bad)?;
         String::from_utf8(pt).map_err(|_| bad())
     }
 }
@@ -7449,6 +7470,10 @@ impl Store {
     /// The key mails' one-click unsubscribe links are signed with ([`Sealer`]).
     pub(crate) fn unsubscribe_key(&self) -> &[u8] {
         self.sealer.unsubscribe_key()
+    }
+
+    pub(crate) fn any_unsubscribe_key(&self, check: impl FnMut(&[u8]) -> bool) -> bool {
+        self.sealer.any_unsubscribe_key(check)
     }
 
     /// What `person` asked of `project`'s email (`None`: everything its targets send them).

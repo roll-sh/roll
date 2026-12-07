@@ -68,7 +68,7 @@ module RollSecrets
     epk = Seal.unb64(box.fetch("epk"))
     nonce = Seal.unb64(box.fetch("nonce"))
     ct = Seal.unb64(box.fetch("ct"))
-    raise ArgumentError unless box["v"] == 1 && epk.bytesize == 32 && nonce.bytesize == 12 && ct.bytesize >= 16
+    raise ArgumentError unless box["v"].is_a?(Integer) && box["v"] == 1 && epk.bytesize == 32 && nonce.bytesize == 12 && ct.bytesize >= 16
     shared = key.derive(Seal.public_from(epk))
     raise ArgumentError if shared.bytes.all?(&:zero?)
     k = OpenSSL::KDF.hkdf(shared, salt: epk + Seal.public_bytes(key), info: Seal::INFO, length: 32, hash: "SHA256")

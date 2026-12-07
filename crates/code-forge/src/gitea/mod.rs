@@ -373,7 +373,7 @@ impl Forge for Client {
             },
             Err(()) => None,
         };
-        Ok(crate::forge::Me { name: me.login.clone(), id: (me.id > 0).then(|| me.id.to_string()), product: product.map(str::to_string) })
+        Ok(crate::forge::Me { name: me.login.clone(), id: (me.id > 0).then(|| me.id.to_string()), product: product.map(str::to_string), bot: false })
     }
 
     async fn ensure_hook(&self, repo: &RepoPath, hook: &HookSpec) -> Result<String> {

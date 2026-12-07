@@ -20,8 +20,8 @@ public final class WatchOptions {
 
     /**
      * {@code onChange} gets the values at the start and again each time they change. Values that
-     * don't resolve never reach it: what's running keeps the previous ones. An exception it throws
-     * goes to {@link #onError}.
+     * don't resolve never reach it: what's running keeps the previous ones, and they're read again
+     * after a backoff until they resolve. An exception it throws goes to {@link #onError}.
      */
     public static WatchOptions of(Consumer<Values> onChange) {
         return new WatchOptions(onChange);

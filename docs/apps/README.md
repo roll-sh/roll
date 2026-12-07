@@ -1208,8 +1208,10 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
   left behind). It never removes another home's network, nor `roll-apps-build`, which every
   rolld on the host shares.
 - A service's variables reach only its own instances. They're stored sealed
-  (`ROLL_SECRET_KEY`, AES-256-GCM; locally a key file under `<home>/apps/key` made 0600 on first
-  start), never logged, and never in a `RunTask` or `StartBuild` request (a task's come from its
+  (the deployment key rolld holds, `ROLL_SECRET_KEY` or the same key wrapped or sealed, AES-256-GCM;
+  a rotation's previous and next keys open them too, docs/secrets.md "Key rotation"; only a node
+  with no deployment key uses a key file under `<home>/apps/key` made 0600 on first start), never
+  logged, and never in a `RunTask` or `StartBuild` request (a task's come from its
   own environment file, a build's from its own Secrets Manager secret, each deleted once read; an
   environment file a node died before deleting is swept by any node every ten minutes once it's
   twice the start timeout old, `Runtime::sweep`).
@@ -6016,8 +6018,11 @@ scp -P 2222 dump.sql shop-prod@roll.example.com:/tmp/  # sftp's protocol (OpenSS
   over a nonce roll issued for it (`ssh-keygen -Y sign`, or `roll apps ssh-key-sign <nonce>`), so
   nobody adds someone else's public key as theirs. Keys added before that proof are accepted
   until 2027-03-01 (marked unverified; proving one keeps it). Ed25519, ECDSA and RSA
-  of 2048 bits or more (not the `sk-` hardware forms yet: nothing here checks that one was
-  touched), at most 20, each on one account only (a key on two
+  of 2048 bits or more sign in. Security keys (`sk-ssh-ed25519@openssh.com`,
+  `sk-ecdsa-sha2-nistp256@openssh.com`) can be added, proved with a touch, but don't sign in
+  here yet: russh verifies their signatures without handing the listener the user-presence
+  flag, so it couldn't refuse a signature made without a touch, and the listener refuses their
+  algorithms (`KEY_ALGORITHMS`). At most 20 keys, each on one account only (a key on two
   couldn't say who signed in). The listener finds the key by its SHA-256 fingerprint on every
   connection; a person who can't sign in any more (disabled, deleted, outside the allowed
   domains) has none. It's looked up again before each session a connection opens and every
@@ -7794,9 +7799,6 @@ feature/roll-search 7f92c2f28, the held apps work being wip/roll-apps-next (pair
     a shell (it reads them all: roll secrets' choice, so an apps admin without reveal on a
     protected environment doesn't get its values that way); secrets' `ForApps` answers it by its own rules (`Caller::allows(Reveal, …)`, protected
     environments, a token's scope).
-  - Seal with secrets' `Keyring` (`ROLL_SECRET_KEY_PREVIOUS`, `ROLL_SECRET_KEY_KMS`), not
-    `ROLL_SECRET_KEY` alone, so a key rotation by secrets' guide keeps apps' sealed variables,
-    registry logins and target URLs readable, and KMS works on a fleet.
   - `SecretSource` gains `digest`, on `Secrets::digest(project, env, path, caller)` (what `roll
     run --watch` polls: keys, versions, fingerprints and links; it decrypts nothing and isn't
     audited), for `needs_deploy`'s minute-long cache. Since secrets' #74 a live link's digest

@@ -31,6 +31,7 @@ import {
 import { stripAiHeader } from "@/lib/ai-review";
 import { hostName } from "@/lib/hosts";
 import { noteCropUrl } from "@/lib/previews-api";
+import { noteWords, replyOf } from "@/lib/preview-replies";
 import { btn, input, primary } from "../ui";
 import { AiReviewHeader } from "./ai";
 import { Markdown } from "./markdown";
@@ -312,8 +313,11 @@ export function ReviewTimeline({
         const note = notes.get(r.id);
         const dim = r.dismissed || r.stale;
         const opened = threads.filter((t) => t.review === r.id).length;
+        // A reply to a preview's note names the note by its words, linked, not by its review id.
+        const reply = replyOf(r.body);
+        const to = reply && noteWords(reviews.find((x) => x.id === reply.note)?.body ?? "");
         return (
-          <li key={r.id} className={`rise flex gap-3 ${dim ? "opacity-70" : ""}`}>
+          <li key={r.id} id={`review-${r.id}`} className="rise flex scroll-mt-20 gap-3">
             <ReviewerAvatar reviewer={r.reviewer} size={24} />
             <div className="min-w-0 flex-1 space-y-1.5">
               <p className="flex flex-wrap items-center gap-x-2 gap-y-1">
@@ -341,7 +345,23 @@ export function ReviewTimeline({
                 r.verdict === "approve" && note && !note.counted && !r.dismissed && <p className="text-[11px] text-subtle">Doesn&apos;t count{note.reason ? `: ${note.reason}` : ""}</p>
               )}
               {r.ai && <AiReviewHeader ai={r.ai} />}
-              {r.body.trim() && <Markdown source={r.ai ? stripAiHeader(r.body) : r.body} />}
+              {reply ? (
+                <>
+                  <p className="text-[12px] text-muted">
+                    Reply on the preview to{" "}
+                    {to ? (
+                      <a href={`#review-${reply.note}`} className="text-accent hover:underline">
+                        &ldquo;{to}&rdquo;
+                      </a>
+                    ) : (
+                      "a note"
+                    )}
+                  </p>
+                  <Markdown source={reply.text} />
+                </>
+              ) : (
+                r.body.trim() && <Markdown source={r.ai ? stripAiHeader(r.body) : r.body} />
+              )}
               {previewId && r.body.startsWith("**Feedback on the preview** · ") && <NoteCrop previewId={previewId} note={r.id} />}
               {opened > 0 && (
                 <p className="text-[11px] text-subtle">

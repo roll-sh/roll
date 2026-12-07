@@ -53,7 +53,14 @@ pub struct ChangeDraft {
     pub state: ChangeState,
     pub draft: bool,
     pub url: Option<String>,
+    /// The account that opened it, as the host names it to roll (what `can_push` and roll's own
+    /// account are compared with): GitLab's and Gitea's username, Bitbucket Cloud's `{uuid}`,
+    /// Bitbucket Data Center's login, Azure's unique name. `None` where the record doesn't say
+    /// (a GitLab delivery whose actor isn't the author).
     pub author: Option<String>,
+    /// How the host shows that account to people, where it isn't `author` (Bitbucket Cloud's
+    /// nickname for its `{uuid}`); `None`: `author` is it.
+    pub author_name: Option<String>,
     /// The head repository's path when it isn't the base repository (a fork). `None` for
     /// same-repo merge requests. A fork's code is outside code: `trusted: false` in roll.
     pub fork: Option<String>,

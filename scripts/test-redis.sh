@@ -40,11 +40,11 @@ cargo clippy "${CRATES[@]}" -p rolld -p roll-cli --all-targets -- -D warnings
 # DynamoDB Local for the cluster tests' DynamoDB backend (they run on the memory backend too;
 # without Docker the DynamoDB ones skip themselves).
 ddb=roll-cloud-redis-ddb
-trap 'docker rm -f "$ddb" >/dev/null 2>&1 || true' EXIT
+trap 'docker rm -fv "$ddb" >/dev/null 2>&1 || true' EXIT
 start_dynamodb() {
   [[ -n ${ROLL_CLUSTER_TEST_DYNAMODB:-} ]] && return 0
   docker info >/dev/null 2>&1 || return 1
-  docker rm -f "$ddb" >/dev/null 2>&1 || true
+  docker rm -fv "$ddb" >/dev/null 2>&1 || true
   docker run -d --rm --name "$ddb" -p 127.0.0.1::8000 "$DYNAMODB_IMAGE" >/dev/null || return 1
   local port
   port=$(docker port "$ddb" 8000/tcp | head -1 | sed 's/.*://')

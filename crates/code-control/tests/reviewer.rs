@@ -1936,7 +1936,7 @@ async fn config_and_key_errors_give_up_without_retrying() {
 
     // A sealed key, then the server's secret is gone or changed.
     for secret in [None, Some("a-different-secret-of-at-least-32-chars")] {
-        let t = setup(move |c, _| c.review.secret_key = secret.map(str::to_string)).await;
+        let t = setup(move |c, _| c.review.secret_key = secret.map(Into::into)).await;
         let owner = t.a.code.db.owner("acme").unwrap().unwrap();
         let row = code_control::ai::store::OwnerProvider {
             provider: "anthropic".into(),

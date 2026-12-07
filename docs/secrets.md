@@ -111,7 +111,10 @@ behave alike in these places:
   never more than its interval; at least a 429's `Retry-After` (at most an hour); and the whole
   interval after a 401 or 403, since asking again soon won't change it. It never stops by itself:
   each failure goes to its error callback (each client's error carries a 429's `retryAfter`), and a
-  token given `reveal` back recovers without a restart. When the first values' callback throws,
+  token given `reveal` back recovers without a restart. A change that doesn't resolve (a link
+  down for a moment while a rotator rotates it) is such a failure: the running values stay, and
+  it's read again after the same backoff until it resolves, whether or not the digest moves again
+  (it may not when the link recovers), as `roll run --watch` does. When the first values' callback throws,
   nothing is running yet, so the next round delivers the same values again; after that, a callback
   that throws waits for the next change. Closing Java's watch (and so a Spring
   context with `roll.secrets.refresh`) starts no request once it has begun, cancels the one in
@@ -121,7 +124,7 @@ behave alike in these places:
   call to roll goes out with redirects off, whatever client the caller handed in, and the caller's
   own is never changed: Go's `HTTP` and Java's `httpClient` are copied with redirects off (Java's
   only when it follows them), TypeScript's `fetch` is called with `redirect: "manual"`, and
-  Python's urllib, Ruby's Net::HTTP and .NET's own `HttpClient` follow none. A 301, 302, 303, 307
+  Python's http.client, Ruby's Net::HTTP and .NET's own `HttpClient` follow none. A 301, 302, 303, 307
   or 308 is the client's error with the code `redirect`, naming the status and nothing of the
   body (a browser's opaque redirect is status 0): set the API's URL to where it points. .NET can't
   change an `HttpClient` from outside, so one passed in `RollSecretsOptions.HttpClient` must be
@@ -150,7 +153,7 @@ behave alike in these places:
   | --- | --- |
   | `roll` (the CLI, `roll run`, `roll agent up`) | `--insecure-http`, or `ROLL_INSECURE_HTTP=1` |
   | TypeScript (`@roll/secrets`) | `insecureHttp: true`, or `ROLL_INSECURE_HTTP=1` |
-  | Go (`sdk/go/secrets`) | `Client.InsecureHTTP`, or `ROLL_INSECURE_HTTP=1` |
+  | Go (`sdk/go/secrets`) | `Client.InsecureHTTP` (a login's: `secrets.LoginInsecureHTTP()`), or `ROLL_INSECURE_HTTP=1` |
   | Python (`roll_secrets`) | `insecure_http=True` (`Client`, `login_with_identity`), or `ROLL_INSECURE_HTTP=1` |
   | Java | `Builder.insecureHttp(true)`, or `ROLL_INSECURE_HTTP=1` |
   | .NET | `RollSecretsOptions.InsecureHttp`, or `ROLL_INSECURE_HTTP=1` |
@@ -170,15 +173,27 @@ behave alike in these places:
   kind only (never the URL's token or a value), so `except SecretsError: use_cached()` holds in an
   outage. A read (a GET) that got no answer or a 5xx is tried again `retries` times (2 by default,
   0 for none; Go's `Retries`: 0 is the default, negative none) after 250 ms and then 500 ms, with
-  jitter; never a write, and never a 4xx. A 2xx whose body doesn't parse (a proxy's page, a body
-  cut short) is the client's error too, status 0 and the code `invalid`, with no cause: a JSON
-  parser's error can quote the body (Ruby's message, Python's `.doc`, V8's `SyntaxError`, a byte
-  or a number in Go's), so it's dropped, never wrapped.
+  jitter; never a write, and never a 4xx. A body that stops short of its length (the connection
+  cut) is no answer too (`io`, and a read is tried again), and one over 16 MiB fails. A 2xx whose
+  body doesn't parse (a proxy's page) is the client's error too, status 0 and the code `invalid`,
+  with no cause: a JSON parser's error can quote the body (Ruby's message, Python's `.doc`, V8's
+  `SyntaxError`, a byte or a number in Go's), so it's dropped, never wrapped. Every request has a
+  timeout, a long poll's wait on top: TypeScript's `timeoutMs` (30 s; 0 for none), Python's and
+  Ruby's `timeout` (30 s), Java's and .NET's 30 s, Go's `HTTP` client's (60 s by default). A
+  login's options in Go (`secrets.LoginHTTP(h)`, `secrets.LoginInsecureHTTP()`) apply to the login
+  and every renewal.
+- **Connections are kept.** TypeScript's `fetch` and the Go, Java and .NET clients keep
+  connections to roll open between requests; Python (http.client) and Ruby (Net::HTTP) keep one
+  per client and thread, reopened after an error or once the server closed it, through the proxy
+  the environment names (`HTTPS_PROXY`, `NO_PROXY`), so a watch's long polls and a service's reads
+  pay one TLS handshake, not one each. Against a fake rolld on loopback (300 reads in a row):
+  Python 0.92 → 0.43 ms a read in plain http and 3.7 → 0.49 ms over TLS; Ruby 1.4 → 0.24 ms and
+  6.8 → 0.31 ms.
 - **Leases.** `renew` (`Renew`, `RenewAsync`) pushes a dynamic credential's lease out; `revoke`
   (`Revoke`, `RevokeAsync`) ends it now (`DELETE …/leases/{id}`), for a consumer that's done with
   it before its TTL. The Lambda extension revokes its sandbox's leases at SHUTDOWN.
 - **Printed, a `Values` names its keys only.** Go's `String`/`GoString`/`Format`/`LogValue`,
-  Python's `__repr__`, Java's `toString`, .NET's and Ruby's `inspect`, and TypeScript's
+  Python's `__repr__`, Java's `toString`, .NET's `ToString`, Ruby's `inspect`, and TypeScript's
   `toString`, `toJSON` and `util.inspect` say `Values{keys: […], problems: n, leases: n}`, so a
   logged or stringified answer never carries a value; the values are read through `values`.
 
@@ -319,7 +334,11 @@ do. It speaks the same HTTP API as the CLI and the clients, with a roll token or
   secret is in the state (sensitive). Any change replaces it, and destroying it revokes it.
 - **`roll_machine_client`** is roll-access's: a machine client that signs in with CI's own OIDC
   token or a public key, never a secret (docs/permissions.md, "Machine clients"). It needs the operator's token.
-- **`data.roll_secrets_values`** is an environment's resolved values, for another provider.
+- **`data.roll_secrets_values`** is an environment's resolved values, for another provider. It
+  never issues a dynamic credential (`dynamic=false`): each plan and refresh would issue one, kept
+  in the state with nothing to renew or revoke it. Those keys are left out and named in
+  `dynamic_keys`; the ephemeral `roll_secrets_values` reads them (`dynamic = true`, revoked when the
+  run ends).
 - **What a project registers itself**: **`roll_secrets_ca`** (domains, `allow_ip`, `max_days`; the
   CA's `certificate` out), **`roll_secrets_ssh_ca`** (principals, host domains; its `public_key` and
   `known_hosts` out), **`roll_secrets_transit_key`** (an encryption key, with `deletion_protection` on by
@@ -455,7 +474,12 @@ id-token: write`. A job using it: [GitHub Actions](secrets/platforms.md#github-a
   space-separated, any case) exports one anyway. GitHub's runner refuses `NODE_OPTIONS` from `GITHUB_ENV` itself since 2.309.0
   ([changelog](https://github.blog/changelog/2023-10-05-github-actions-node_options-is-now-restricted-from-github_env/)).
   The step's outputs (`export: false`) steer nothing and get every value.
-- No dependencies: Node's own `fetch`, nothing to bundle or audit.
+- No dependencies: Node's own `fetch`, nothing to bundle or audit. No call to roll follows a
+  redirect (`redirect: "manual"`): a 3xx fails the step naming the status, so the job's OIDC token
+  goes nowhere else ("No client follows a redirect").
+- **Dynamic credentials are left out** (`dynamic=false`) and named, as Ansible and the CSI provider
+  read: each read issues one, and nothing would revoke it when the job ends. `dynamic: true` reads
+  them; each then works until its lease's TTL.
 - **`client-id: mcl_…`** signs the job in to roll for any product as a trusted machine client
   (docs/permissions.md, "Machine clients": `roll token client create --github owner/repo`), with
   the same OIDC token, and exports that token, masked first, as `ROLL_TOKEN`; with an
@@ -582,7 +606,12 @@ Three ways, as the best products offer (the steps for each, and a sidecar agent:
   `spec.rolloutRestart` names the Deployments, StatefulSets and DaemonSets that read the Secret: a change restarts them (`kubectl rollout
   restart`'s annotation), each one that opts in with a `roll.sh/restart-on` annotation naming the
   RollSecret (so a RollSecret's author can't restart a workload that didn't ask). One that couldn't
-  be restarted waits in `status.pendingRestarts` and is tried again on every pass.
+  be restarted waits in `status.pendingRestarts` and is tried again on every pass. The operator
+  never reads a dynamic credential (`dynamic=false`): each read would issue one, and its lease ends
+  at its TTL without moving the digest, so the Secret (and pods' environment, until they restart)
+  would hold a dead credential with nothing saying so. Those keys are left out of the Secret, named
+  in `status.dynamicKeys` and in a Warning event (`DynamicKeysLeftOut`); a pod reads them itself (the
+  CSI provider with `dynamic: "true"`, or a client).
 - **Push (the `kubernetes` sync)**: roll writes a Secret with credentials for the cluster it holds,
   sealed. For clusters roll can reach and the operator can't run in.
 
@@ -919,11 +948,19 @@ KEK seals each project's random 32-byte data key  (aad "roll-secrets:dek:<projec
 data key encrypts every value                     (aad "roll-secrets:v1:<project>:<secret id>:<version>")
 ```
 
-- **The deployment key** is `ROLL_SECRET_KEY` (at least 32 characters), the key that already seals
-  review keys, chat tokens and sandboxes. Without it, a single node generates a key file at
-  `<home>/secrets.key` (mode 0600) and logs that it did. A node using the system database refuses to
-  serve secrets without `ROLL_SECRET_KEY` (every route answers 503 and says why), because nodes must
-  share the key.
+- **The deployment key** is `ROLL_SECRET_KEY` (at least 32 characters), or the same key wrapped by
+  a key service (below) or given by a sealed start's shares ("Starting sealed"). rolld resolves it
+  once, before any product starts, and hands that one key to every product that seals with it:
+  roll secrets, roll apps' variables, accounts' authenticator seeds and SSO secrets, roll-access's
+  audit chain and MCP Events' signing keys, the edge's certificates, roll search's cluster
+  secrets, roll code's reviewer keys, chat tokens, webhooks and sandboxes, audit sinks, MCP
+  Events' webhooks, the MCP gateway's upstream credentials and previews' own variables. No
+  product reads `ROLL_SECRET_KEY` itself. A key shorter than 32 characters, or settings in
+  conflict ("One KMS at a time"), stop rolld from starting, named. Without any key, a single node
+  generates a key file at `<home>/secrets.key` (mode 0600) for roll secrets alone and logs that it
+  did (roll apps and roll search keep keys of their own then; the other products go without). A
+  node using the system database refuses to serve secrets without `ROLL_SECRET_KEY` (every route
+  answers 503 and says why), because nodes must share the key.
 - **The deployment key from AWS KMS.** Instead of the key itself, a node can hold it encrypted:
   `ROLL_SECRET_KEY_KMS` is the base64 `CiphertextBlob` of
   `aws kms encrypt --key-id <key> --plaintext fileb://key --encryption-context roll=secrets`.
@@ -931,8 +968,8 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
   roll cloud), so the plaintext key is never in the environment or on disk, a stolen environment
   is useless without KMS access, and every startup is a CloudTrail event. The encryption context
   binds the ciphertext to roll secrets. Rotation works the same with `ROLL_SECRET_KEY_KMS_PREVIOUS`.
-  If KMS can't decrypt it, every route answers 503 with KMS's error code (never key material), and
-  health reports `"key": "kms"`.
+  Every KMS call ends after 10 seconds. If KMS can't decrypt it, rolld doesn't start, and says why
+  with KMS's error code (never key material); health reports `"key": "kms"`.
 - **The deployment key from Google Cloud KMS.** The same with a key in Cloud KMS:
   `ROLL_SECRET_KEY_GCP_KMS` holds the key's name and the ciphertext,
   `projects/<project>/locations/<location>/keyRings/<ring>/cryptoKeys/<key>:<base64 ciphertext>`,
@@ -957,8 +994,8 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
   way is refused, so `key wrap --gcp` never prints a setting that wouldn't open.
   rolld's account needs `roles/cloudkms.cryptoKeyDecrypter` on the key, and whoever wraps it
   `roles/cloudkms.cryptoKeyEncrypter`. Rotation works the same with
-  `ROLL_SECRET_KEY_GCP_KMS_PREVIOUS`. If Cloud KMS can't decrypt it, every route answers 503 with
-  Google's status (`403 PERMISSION_DENIED`, never key material), and health reports
+  `ROLL_SECRET_KEY_GCP_KMS_PREVIOUS`. If Cloud KMS can't decrypt it, rolld doesn't start, and says
+  why with Google's status (`403 PERMISSION_DENIED`, never key material); health reports
   `"key": "gcp-kms"`.
 - **The deployment key from Azure Key Vault.** The same with a key in Key Vault or a Managed HSM:
   `ROLL_SECRET_KEY_AZURE_KV` holds the key's id, with its version, and the wrapped key,
@@ -977,8 +1014,8 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
   `IDENTITY_ENDPOINT`, else the instance metadata service; `AZURE_CLIENT_ID` picks a user-assigned
   one). rolld's identity needs the key's unwrap or decrypt permission (Key Vault Crypto Service
   Encryption User, or Managed HSM Crypto User), and whoever wraps it wrap or encrypt. Rotation
-  works the same with `ROLL_SECRET_KEY_AZURE_KV_PREVIOUS`. If Azure can't unwrap it, every route
-  answers 503 with Azure's codes (`403 Forbidden (ForbiddenByRbac)`, never key material), and
+  works the same with `ROLL_SECRET_KEY_AZURE_KV_PREVIOUS`. If Azure can't unwrap it, rolld doesn't
+  start, and says why with Azure's codes (`403 Forbidden (ForbiddenByRbac)`, never key material);
   health reports `"key": "azure-kv"`.
 - **The deployment key from Vault Transit.** The same with a Transit key in HashiCorp Vault or
   OpenBao: `ROLL_SECRET_KEY_VAULT_TRANSIT` holds the key's API URL and Transit's ciphertext,
@@ -995,9 +1032,9 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
   token (`VAULT_KUBERNETES_ROLE`, the mount `VAULT_KUBERNETES_PATH`, default `kubernetes`). rolld's
   policy needs `update` on `<mount>/decrypt/<name>`, and whoever wraps it on `<mount>/encrypt/<name>`.
   Rotation works the same with `ROLL_SECRET_KEY_VAULT_TRANSIT_PREVIOUS` (rotating the Transit key
-  itself needs nothing from roll: older versions still decrypt). If Vault can't decrypt it, every
-  route answers 503 with Vault's status and error (`403 permission denied`, never key material),
-  and health reports `"key": "vault-transit"`. `pnpm test:secrets --docker` runs it against a real
+  itself needs nothing from roll: older versions still decrypt). If Vault can't decrypt it, rolld
+  doesn't start, and says why with Vault's status and error (`403 permission denied`, never key
+  material); health reports `"key": "vault-transit"`. `pnpm test:secrets --docker` runs it against a real
   OpenBao (2.7.3, dev mode): wrapping with every field roll sends, unwrapping, `associated_data`
   refusing another context, a rotated key still opening the old version's ciphertext, and
   `roll secrets key wrap --vault`.
@@ -1015,34 +1052,64 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
   A token whose OAEP knows only SHA-1 (SoftHSM 2.6) refuses SHA-256, and then the setting says
   `rsa-oaep-sha1:` (a FIPS build refuses that: "A FIPS build"). Make the key on the HSM with its own tools, sensitive and not extractable.
   Rotation works the same with `ROLL_SECRET_KEY_PKCS11_PREVIOUS`. If the token can't unwrap it,
-  every route answers 503 with the PKCS#11 function and return value (`C_Decrypt:
-  EncryptedDataInvalid`, never key material), and health reports `"key": "pkcs11"`. `roll` on
+  rolld doesn't start, and says why with the PKCS#11 function and return value (`C_Decrypt:
+  EncryptedDataInvalid`, never key material); health reports `"key": "pkcs11"`. `roll` on
   Windows on Arm doesn't speak PKCS#11 (no bindings for it): wrap the key on another machine.
-- **One KMS at a time.** rolld refuses to start with the settings of two (a `_PREVIOUS` counts),
-  and names them. Moving the key to another KMS doesn't change the key: wrap the same key with the
-  new one, set its setting and drop the old one's. The key shares (next section) stay the recovery
-  path whatever wraps the key.
+- **One KMS at a time.** rolld refuses to start with the settings of two (a `_PREVIOUS` or `_NEXT`
+  counts), and names them. Moving the key to another KMS doesn't change the key: wrap the same key
+  with the new one, set its setting and drop the old one's. The key shares (next section) stay the
+  recovery path whatever wraps the key.
+- **No setting is ignored.** Each of the three keys (current, previous, next) comes from exactly one
+  setting: in the clear (`ROLL_SECRET_KEY`, `ROLL_SECRET_KEY_PREVIOUS`, `ROLL_SECRET_KEY_NEXT`) or
+  wrapped by the one key service (`ROLL_SECRET_KEY_KMS`, `…_KMS_PREVIOUS`, `…_KMS_NEXT`, and the
+  same for `_GCP_KMS`, `_AZURE_KV`, `_VAULT_TRANSIT` and `_PKCS11`). Mixing is fine: moving from a
+  key in the clear onto a KMS and a new key at once is `ROLL_SECRET_KEY_KMS=<the new key, wrapped>`
+  with `ROLL_SECRET_KEY_PREVIOUS=<the old key>`. rolld refuses to start, naming both, when one key
+  is set twice (`ROLL_SECRET_KEY` beside `ROLL_SECRET_KEY_KMS`, or `ROLL_SECRET_KEY_PREVIOUS` beside
+  `ROLL_SECRET_KEY_KMS_PREVIOUS`), and when a previous or next key is set without a current one.
 - **Split into shares.** `roll secrets key split` and `combine` hold the deployment key as N-of-M
   shares, and rolld can start sealed and be unsealed by them, with the key never in its
   environment or on its disk (see "Splitting the deployment key" and "Starting sealed").
-- **Key rotation.** Set the new key as `ROLL_SECRET_KEY` and the old one as
-  `ROLL_SECRET_KEY_PREVIOUS`. A data key that opens only with the previous key is resealed with the
-  new key on first use, and the sweeper reseals the rest in passes of 500 (50 of them
-  customer-wrapped, which ask KMS), each claimed by one node: projects nobody reads and deleted
-  projects in their recovery window too, and the issuer's and the digest keys' data keys. Each
-  seal records which deployment key made it (its id), and health counts those, opening nothing
-  and writing nothing: the previous key can be dropped once `GET /v1/secrets/health` reports
-  `"resealed": all`. A data key written before roll recorded the id counts as not resealed until
-  the sweeper has opened it once.
+- **Key rotation.** Set the new key as `ROLL_SECRET_KEY` (or wrapped, as above) and the old one as
+  `ROLL_SECRET_KEY_PREVIOUS`. Every product seals with the new key from then on and opens with
+  either (see "The deployment key" above for the list). A roll secrets data key that opens only
+  with the previous key is resealed with the new key on first use, and the sweeper reseals the
+  rest in passes of 500 (50 of them customer-wrapped, which ask KMS), each claimed by one node:
+  projects nobody reads and deleted projects in their recovery window too, and the issuer's and the
+  digest keys' data keys. Each seal records which deployment key made it (its id), and health
+  counts those, opening nothing and writing nothing: roll secrets is done with the previous key
+  once `GET /v1/secrets/health` reports `"resealed": all`. A data key written before roll recorded
+  the id counts as not resealed until the sweeper has opened it once. Other products reseal only
+  what they write again: the edge's certificates at renewal, roll-access's audit chain head at its
+  next row, its digest and MCP Events keys at their scheduled rotation (90 days), and sandboxes at
+  their next start; the rest (apps variables, authenticator seeds, SSO secrets, reviewer keys, chat
+  tokens, webhooks, search cluster secrets, sinks and MCP upstream credentials, previews'
+  variables) stay sealed with the previous key until they're set again. So keep
+  `ROLL_SECRET_KEY_PREVIOUS` set after roll secrets reports `"resealed": all`: drop it only once
+  each of those was written again, or when losing what wasn't (people enrol their authenticator
+  again, owners enter their keys again) is the point, as after a leak.
 - **A wrong key serves nothing.** A deployment key that opens none of the store's data keys (a
   typo, or a rotation without `ROLL_SECRET_KEY_PREVIOUS`) is refused at start: every roll secrets
   route answers 503 `wrong_key` saying so, and no digest or issuer key is made under it. Restart
   with the store's key.
-- **Several nodes.** A node whose deployment key isn't the one the store last recorded (one not yet
-  restarted while others rotated) neither breaks nor replaces what the others wrote: a write that
-  would append to an audit log the new key MACed fails with 503 and leaves the head as it was, and
-  it makes no signing key of its own. Restart every node with the new key and the previous one;
-  writes to those projects fail on the nodes not yet restarted until they are.
+- **Several nodes.** A node whose deployment keys don't include the one the store last recorded
+  (one not yet restarted while others rotated, without the next key below) neither breaks nor
+  replaces what the others wrote: a write that would append to an audit log the new key MACed
+  fails with 503 and leaves the head as it was, and it makes no signing key of its own. Rotate a
+  fleet in two steps, as the next point says, and no node is ever in that state.
+- **Rotating a fleet.** Nodes restart one at a time, so for a while some have the new key and some
+  the old. `ROLL_SECRET_KEY_NEXT` is a key a node opens with (and checks MACs with) but never seals
+  with, so the two halves read each other's writes:
+  1. On every node, add `ROLL_SECRET_KEY_NEXT=<new key>` and restart them one by one. Nothing is
+     sealed with it yet.
+  2. On every node, set `ROLL_SECRET_KEY=<new key>`, `ROLL_SECRET_KEY_PREVIOUS=<old key>`, and drop
+     `ROLL_SECRET_KEY_NEXT`; restart them one by one. A node already moved seals with the new key,
+     which the nodes not yet moved open as their next key; they seal with the old one, which the
+     moved nodes open as their previous key. Audit heads MACed on either side check on both.
+  3. Drop `ROLL_SECRET_KEY_PREVIOUS` as "Key rotation" says.
+
+  With a key service, `_KMS_NEXT` (`_GCP_KMS_NEXT`, …) holds the next key wrapped. A sealed start
+  takes no previous or next key: finish a rotation before starting sealed.
 - **Values are bound to their row.** The associated data names the project, the secret's id and its
   version. A ciphertext copied to another row, project or version doesn't decrypt.
 - **Fingerprints.** Each version stores `fp`, the first 8 bytes of HMAC-SHA256(fingerprint key,
@@ -1116,8 +1183,9 @@ roll secrets unseal                                   # each holder: their share
   posts first. It can't be set beside `ROLL_SECRET_KEY`,
   `ROLL_SECRET_KEY_KMS`, `ROLL_SECRET_KEY_GCP_KMS`, `ROLL_SECRET_KEY_AZURE_KV`,
   `ROLL_SECRET_KEY_VAULT_TRANSIT`, `ROLL_SECRET_KEY_PKCS11` or their
-  `_PREVIOUS`: finish a rotation (health reports `"resealed": all`)
-  before starting sealed, and split the new key.
+  `_PREVIOUS` and `_NEXT` (nor `ROLL_SECRET_KEY_PREVIOUS` or `_NEXT`): finish a rotation (health
+  reports `"resealed": all`, and the other products' data is written again: "Encryption", "Key
+  rotation") before starting sealed, and split the new key.
 - **Unsealing.** `POST /v1/secrets/unseal {"share": "rlks_…"}` takes one share and answers the
   progress, `{"sealed": true, "have": 1, "need": 3}`; `GET` answers the same without a share. No
   answer or log carries a share. `roll secrets unseal` reads the share without echo on a terminal

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createClient } from "../src/index.js";
+import { createClient, SecretsError } from "../src/index.js";
 import type { Values } from "../src/index.js";
 
 const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
@@ -9,9 +9,11 @@ const until = async (ok: () => boolean) => {
   assert.ok(ok(), "timed out");
 };
 
-test("watch follows the digest, keeps values that don't resolve, renews leases and stops", async () => {
+test("watch follows the digest, reads a change that didn't resolve again, renews leases and stops", async () => {
   let digest = "d1";
   let served: Values = { values: { A: "1" }, problems: [], leases: ["lse_1"], dynamic: ["PW"], linked: [] };
+  // Once: a read with a problem (a link down for a moment), then `served` again.
+  let broken = false;
   const calls: string[] = [];
   const fetch = (async (url: string | URL | Request, init?: RequestInit) => {
     const u = new URL(String(url));
@@ -19,7 +21,11 @@ test("watch follows the digest, keeps values that don't resolve, renews leases a
     assert.equal((init?.headers as Record<string, string>).authorization, "Bearer rlt_test");
     if (u.pathname === "/v1/secrets/whoami") return json({ principal: "token:tok_1", project: "prj_1" });
     if (u.pathname.endsWith("/digest")) return json({ digest });
-    if (u.pathname.endsWith("/values")) return json(served);
+    if (u.pathname.endsWith("/values")) {
+      if (!broken) return json(served);
+      broken = false;
+      return json({ values: {}, problems: [{ key: "B", problem: "the link didn't answer" }], leases: [], dynamic: [], linked: [] });
+    }
     if (u.pathname.endsWith("/renew")) return json({ id: "lse_1" });
     return new Response(JSON.stringify({ error: "no" }), { status: 404 });
   }) as typeof globalThis.fetch;
@@ -34,13 +40,13 @@ test("watch follows the digest, keeps values that don't resolve, renews leases a
   assert.ok(calls.includes("GET /v1/secrets/projects/prj_1/environments/staging/digest"), "the token's own project");
   await until(() => calls.includes("POST /v1/secrets/projects/prj_1/leases/lse_1/renew"));
 
-  // A change that doesn't resolve keeps the values; the next change goes through.
-  served = { values: {}, problems: [{ key: "B", problem: "${X} doesn't exist" }], leases: [], dynamic: [], linked: [] };
+  // A change that doesn't resolve keeps the values, and is read again after a backoff though the
+  // digest doesn't move again.
+  served = { values: { A: "2" }, problems: [], leases: [], dynamic: [], linked: [] };
+  broken = true;
   digest = "d2";
   await until(() => errors.length === 1);
-  assert.equal(seen.length, 1);
-  served = { values: { A: "2" }, problems: [], leases: [], dynamic: [], linked: [] };
-  digest = "d3";
+  assert.ok(errors[0] instanceof SecretsError && errors[0].code === "unresolved");
   await until(() => seen.length === 2);
   assert.deepEqual(seen[1].values, { A: "2" });
 

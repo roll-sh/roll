@@ -23,7 +23,7 @@ case "${1:-}" in
 esac
 docker() { sg docker -c "docker $(printf '%q ' "$@")"; }
 names=(roll-es-snapshots-955 roll-es-snapshots-8 roll-es-snapshots-minio)
-cleanup() { for n in "${names[@]}"; do docker rm -f "$n" >/dev/null 2>&1 || true; done; }
+cleanup() { for n in "${names[@]}"; do docker rm -fv "$n" >/dev/null 2>&1 || true; done; }
 trap cleanup EXIT
 work=$(mktemp -d "${TMPDIR:-/tmp}/roll-es-snapshots.XXXXXX")
 chmod 777 "$work"

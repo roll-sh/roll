@@ -540,19 +540,16 @@ means a different structure, not a label.
 Ranked by what a person notices first. The top item is in progress.
 
 1. **Other threads' dashboard work as it lands**: CI's next fixes ("fast output lost, check URLs"),
-   the CI runner on people's own machines, previews' flow failures and project sessions list.
+   the CI runner on people's own machines, previews' next flow work (on the e2e's kept rolld:
+   `pv-restart.sh`, then `review-1206/flows-real.py`; turn `github.baseline` back on first).
    Sweep, axe and drive each; CI's harness is `review-1206/ci.mjs` on a change with `roll.toml`
    checks.
-2. **A real flows run, driven (#2005, #2068, #2092)**: previews' e2e failure was the script's
-   own (#2102 makes its first page load as a browser does). Once it's on main, run it kept
-   (`pv-run.sh`, Docker; mind the disk), insert a flow with a check (the previews thread's recipe),
-   and read its result in a preview's sheet and in the flows list.
-3. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
+2. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
    groups and dialogs show at first render; the secrets thread's UI, mid-review); storage's pages
    borrowing tasks' `ui.tsx` (Drawer, `iconBtn`, `LoadMore`, `Spinner`) and with it `tasks-api`
    (6 KiB) on a bucket; ⌘K putting a service ahead of the Services page for "services" (it ranks
    the same way for every kind).
-4. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
+3. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
    far: Base UI 194 KiB and the motion library 126 beyond Home, which its design calls for
    (docs/code/agents-design.md; the agents thread's); `agents-api` on every page (21 KiB, mostly the
    stream decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
@@ -929,6 +926,22 @@ own `scripts/preview-cost.sh` kept running, people signed in through a mail outb
   now, #2105).
 - search's "From a roll stream" (#2063) asked for a stream and topic as blank text: it offers the
   person's streams and the chosen one's topics as they type, any name or id still taken (#2106).
+- A real flows run, at last (previews' e2e kept on main fb9f912eb2 after #2102 and #2110): a
+  passing flow and one checking for an element that isn't there, run on main's preview, then on
+  the change's after a push (`broken_on_main`). Driven in the Rules dialog, the preview sheet and
+  the change page, at 1440 and 390 px in both schemes (`review-1206/flows-real.mjs`,
+  `flows-results.mjs`). On a wide dialog a failed run's reason wrapped right-aligned into a ragged
+  block (its own line under the row now), and the run's one reason it couldn't use copies of the
+  data was said under every flow (once under the list when it's the same). axe found two things
+  under 4.5:1 that fixtures never showed: the change page dimmed stale and dismissed reviews to
+  2.9:1 (their chip says it; no dimming) and an opened preview row's subtle text was 4.24:1
+  (muted there) (#2117).
+- axe over real data (`review-1206/a11y-real.mjs`: 26 pages against the e2e's kept rolld, both
+  schemes): the Databases page's SQL box had no name, and secrets' "+2 previews" header note,
+  shown only when a project has preview environments, was 2.07:1 (#2119). Every page is clean after.
+- A reply to a preview's note on the change page read "Reply on the preview · `rv_n8ccm8ne32vrf1`":
+  it names the note by its words now, linked to it in the timeline (the body, previews' and code's
+  contract, is unchanged; the helpers are `lib/preview-replies.ts`, #2122).
 - Read and nothing to change: roll CI's follow-up (an outside reporter's link http(s) only, why a
   log is incomplete), access's checkup saying when its scan looked (#2084), and the cut-off naming
   code tokens and machine links (#2093).

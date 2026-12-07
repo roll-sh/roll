@@ -281,7 +281,7 @@ fn held_by_old_name(c: &Conn<'_>, owner_id: &str, name_lower: &str, id: &str) ->
 /// A change row without its checks (and repo full name), filled in by the caller.
 const CHANGE_COLS: &str = "id, repo_id, number, title, body, author, state, base, head, revision, work_item, branch, github_pr, \
                            github_url, preview, landed_as, conflict, created_at, updated_at, trusted, draft, \
-                           (run_approved_head IS NOT NULL AND run_approved_head = head), labels, preview_hold, github_author, host";
+                           (run_approved_head IS NOT NULL AND run_approved_head = head), labels, preview_hold, github_author, host, host_author";
 
 fn change_row(r: &Row<'_>) -> code_sql::Result<Change> {
     Ok(Change {
@@ -301,7 +301,7 @@ fn change_row(r: &Row<'_>) -> code_sql::Result<Change> {
         github_pr: r.get::<_, Option<i64>>(12)?.map(|n| n as u64),
         github_url: r.get(13)?,
         origin: match (r.get::<_, Option<String>>(25)?.as_deref().and_then(code_forge::HostKind::parse), r.get::<_, Option<i64>>(12)?) {
-            (Some(host), Some(n)) => Some(crate::model::Origin { host, number: n as u64, url: r.get(13)? }),
+            (Some(host), Some(n)) => Some(crate::model::Origin { host, number: n as u64, url: r.get(13)?, author: r.get(26)? }),
             _ => None,
         },
         checks: Vec::new(),
@@ -586,6 +586,8 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     // Host connections from before roll noticed a refused token and a token could be replaced.
     ("host_connections", "refused_at", "INTEGER"),
     ("host_connections", "replaced_at", "INTEGER"),
+    // Databases from before a change kept how its host shows the account that opened it.
+    ("changes", "host_author", "TEXT"),
 ];
 
 impl Db {

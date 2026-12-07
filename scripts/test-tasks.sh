@@ -43,7 +43,7 @@ fi
 # DynamoDB Local for the fleet tests' DynamoDB runs (tests/fleet.rs: leases in DynamoDB; they
 # skip without it). ROLL_CLUSTER_TEST_DYNAMODB set: use that one.
 cluster_ddb=roll-cloud-tasks-ddb-$$
-trap 'docker rm -f "$cluster_ddb" >/dev/null 2>&1 || true' EXIT
+trap 'docker rm -fv "$cluster_ddb" >/dev/null 2>&1 || true' EXIT
 if [[ $unit_only == 0 && -z ${ROLL_CLUSTER_TEST_DYNAMODB:-} ]] && docker info >/dev/null 2>&1; then
   docker run -d --rm --name "$cluster_ddb" -p 127.0.0.1::8000 "$DYNAMODB_IMAGE" >/dev/null
   port=$(docker port "$cluster_ddb" 8000/tcp | head -1 | sed 's/.*://')
@@ -70,7 +70,7 @@ if [[ $unit_only == 0 ]]; then
     exit 1
   fi
   ddb=roll-tasks-ddb-$$ s3=roll-tasks-s3-$$ minio=roll-tasks-minio-$$
-  trap 'docker rm -f "$ddb" "$s3" "$minio" "$cluster_ddb" >/dev/null 2>&1 || true' EXIT
+  trap 'docker rm -fv "$ddb" "$s3" "$minio" "$cluster_ddb" >/dev/null 2>&1 || true' EXIT
 
   # The log store on S3.
   docker run -d --rm --name "$minio" -p 127.0.0.1::9000 -e MINIO_ROOT_USER=roll -e MINIO_ROOT_PASSWORD=roll-tasks-test \
@@ -92,7 +92,7 @@ if [[ $unit_only == 0 ]]; then
   AWS_ACCESS_KEY_ID=roll AWS_SECRET_ACCESS_KEY=roll-tasks-test AWS_REGION=us-east-1 \
   AWS_ENDPOINT_URL="http://127.0.0.1:$minio_port" ROLL_TASKS_E2E_LOG=s3://roll-tasks-log/e2e \
     cargo test -p tasks --features fleet --test fleet ${args[@]+"${args[@]}"}
-  docker rm -f "$minio" >/dev/null 2>&1 || true
+  docker rm -fv "$minio" >/dev/null 2>&1 || true
 
   # DynamoDB.
   docker run -d --rm --name "$ddb" -p 127.0.0.1::8000 "$DYNAMODB_IMAGE" -jar DynamoDBLocal.jar -inMemory -sharedDb >/dev/null

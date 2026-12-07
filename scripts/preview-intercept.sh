@@ -35,7 +35,7 @@ cleanup() {
     kill "$PID" 2>/dev/null || true
     for _ in $(seq 1 20); do kill -0 "$PID" 2>/dev/null || break; sleep 0.5; done
     kill -9 "$PID" 2>/dev/null || true
-    for c in $(docker ps -aq --filter "label=sh.roll.code.home=$HOME_DIR"); do docker rm -f "$c" >/dev/null 2>&1 || true; done
+    for c in $(docker ps -aq --filter "label=sh.roll.code.home=$HOME_DIR"); do docker rm -fv "$c" >/dev/null 2>&1 || true; done
     for n in $(docker network ls -q --filter "label=sh.roll.code.home=$HOME_DIR"); do docker network rm "$n" >/dev/null 2>&1 || true; done
   fi
 }
