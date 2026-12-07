@@ -375,6 +375,27 @@ fn approval_pending(text: &str) -> Option<(String, String)> {
     Some((id, url))
 }
 
+/// Every HTTP client roll builds: it follows no redirect (docs/secrets.md, "No client follows a
+/// redirect"). A followed 307 or 308 sends the request's body again wherever it points (a value, a
+/// workload's OIDC token), to any host and in the clear to an `http://` one; [`refuse_redirect`]
+/// turns one into an error instead.
+pub(crate) fn http() -> reqwest::ClientBuilder {
+    reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())
+}
+
+/// A 301, 302, 303, 307 or 308 from `base` (rolld, or a proxy or ingress in front of it), as an
+/// error with the code `redirect` naming the status and where it pointed: roll follows none.
+pub(crate) fn refuse_redirect(base: &str, res: &reqwest::Response) -> anyhow::Result<()> {
+    use reqwest::StatusCode as S;
+    let status = res.status();
+    if ![S::MOVED_PERMANENTLY, S::FOUND, S::SEE_OTHER, S::TEMPORARY_REDIRECT, S::PERMANENT_REDIRECT].contains(&status) {
+        return Ok(());
+    }
+    let to = res.headers().get(reqwest::header::LOCATION).and_then(|l| l.to_str().ok()).filter(|l| l.len() <= 300 && !l.chars().any(char::is_control)).map(|l| format!(" to {l}")).unwrap_or_default();
+    let message = format!("{base} answered {status}{to}, and roll doesn't follow redirects (a followed one sends the request, its token or body, wherever it points): set ROLL_API_URL, or `roll login <url>`, to the address it should use");
+    Err(ApiStatus { status, message, code: Some("redirect".into()) }.into())
+}
+
 /// No answer from `base`: how to point the CLI at another roll.
 pub(crate) fn unreachable(base: &str) -> String {
     format!("can't reach {base} (is it running?). To use another roll, set ROLL_API_URL or run `roll login <url>`")
@@ -411,6 +432,7 @@ impl Api {
             req = req.header(k, v);
         }
         let res = req.send().await.with_context(|| unreachable(&self.base))?;
+        refuse_redirect(&self.base, &res)?;
         if !res.status().is_success() {
             let status = res.status();
             let text = res.text().await.unwrap_or_default();
@@ -434,6 +456,7 @@ impl Api {
             req = req.header(k, v);
         }
         let res = req.send().await.with_context(|| unreachable(&self.base))?;
+        refuse_redirect(&self.base, &res)?;
         if !res.status().is_success() {
             let status = res.status();
             let text = res.text().await.unwrap_or_default();
@@ -457,6 +480,7 @@ impl Api {
             req = req.header(k, v);
         }
         let res = req.send().await.with_context(|| format!("can't reach {} (is it running?)", self.base))?;
+        refuse_redirect(&self.base, &res)?;
         let status = res.status();
         let text = res.text().await.unwrap_or_default();
         let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
@@ -576,6 +600,7 @@ impl Api {
             }
         };
         let res = res.with_context(|| unreachable(&self.base))?;
+        refuse_redirect(&self.base, &res)?;
         let status = res.status();
         warn_expiry(res.headers());
         let next = res.headers().get("x-roll-next-after").and_then(|v| v.to_str().ok()).map(str::to_string);
@@ -618,6 +643,7 @@ impl Api {
             req = req.header(k, v);
         }
         let res = req.send().await.with_context(|| unreachable(&self.base))?;
+        refuse_redirect(&self.base, &res)?;
         let status = res.status();
         let text = res.text().await?;
         if !status.is_success() {
@@ -636,6 +662,7 @@ impl Api {
             req = req.header(k, v);
         }
         let res = req.send().await.with_context(|| unreachable(&self.base))?;
+        refuse_redirect(&self.base, &res)?;
         let status = res.status();
         let bytes = res.bytes().await?;
         if !status.is_success() {
@@ -819,7 +846,7 @@ async fn main() -> anyhow::Result<()> {
     if plain_http_elsewhere(&base) && !cli.insecure_http && !matches!(cli.cmd, Cmd::Completions { .. }) {
         bail!("{base} is plain http:// to another machine: roll's token would cross the network in the clear. Use https://, or --insecure-http (ROLL_INSECURE_HTTP=1) on a network you trust");
     }
-    let http = reqwest::Client::new();
+    let http = http().build()?;
     // `roll login`'s, last: any credential set for this run wins over it (a workload's identity, a
     // streams key too).
     let identity = std::env::var("ROLL_IDENTITY").is_ok_and(|v| !v.trim().is_empty());
@@ -884,7 +911,7 @@ async fn main() -> anyhow::Result<()> {
             }
             // Through an outage: don't wait on a hung rolld, and a workload identity's login that
             // gets no answer goes on to the fallback (whose key is ROLL_FALLBACK_KEY then).
-            let timed = Api { http: reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(5)).timeout(std::time::Duration::from_secs(30)).build()?, ..api };
+            let timed = Api { http: crate::http().connect_timeout(std::time::Duration::from_secs(5)).timeout(std::time::Duration::from_secs(30)).build()?, ..api };
             let api = match secrets_api(&timed).await {
                 Ok(a) => a,
                 Err(e) if secrets::no_answer(&e) => {
@@ -1234,5 +1261,32 @@ mod tests {
         }
         let stale: Vec<&&str> = secrets::HELP_GROUPS.iter().flat_map(|(_, n)| n.iter()).filter(|n| !names.iter().any(|m| m == **n)).collect();
         assert!(stale.is_empty(), "secrets::HELP_GROUPS names no such subcommand: {stale:?}");
+    }
+
+    /// Every client roll builds is [`http`]'s, which follows no redirect (the 74th review: two of
+    /// them followed up to ten, re-sending values and OIDC tokens wherever a 307 pointed).
+    #[test]
+    fn every_http_client_comes_from_the_one_that_follows_no_redirect() {
+        fn walk(dir: &std::path::Path, found: &mut Vec<String>) {
+            for e in std::fs::read_dir(dir).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk(&p, found);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    let text = std::fs::read_to_string(&p).unwrap();
+                    // Spelled in pieces, so this test's own lines aren't one.
+                    let made = ["Client::new(", "Client::builder(", "Client::default(", "ClientBuilder::new("].map(|c| format!("reqwest::{c}"));
+                    let ours = format!("{}::builder().redirect(reqwest::redirect::Policy::none())", "reqwest::Client");
+                    for (i, line) in text.lines().enumerate() {
+                        if made.iter().any(|c| line.contains(c.as_str())) && line.trim() != ours {
+                            found.push(format!("{}:{}", p.display(), i + 1));
+                        }
+                    }
+                }
+            }
+        }
+        let mut found = vec![];
+        walk(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut found);
+        assert!(found.is_empty(), "build HTTP clients with crate::http() (no redirects): {found:?}");
     }
 }

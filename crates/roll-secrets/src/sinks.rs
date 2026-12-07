@@ -174,11 +174,11 @@ impl std::fmt::Debug for NewSink {
     }
 }
 
-fn sink_aad(project: &str, id: &str) -> String {
+pub(crate) fn sink_aad(project: &str, id: &str) -> String {
     format!("roll-secrets:sink:{project}:{id}")
 }
 
-fn token_aad(project: &str, id: &str) -> String {
+pub(crate) fn token_aad(project: &str, id: &str) -> String {
     format!("roll-secrets:sink-token:{project}:{id}")
 }
 

@@ -104,7 +104,7 @@ pub(crate) fn key_aad(project: &str, id: &str) -> String {
     format!("roll-secrets:github-app:{project}:{id}")
 }
 
-fn token_aad(project: &str, id: &str) -> String {
+pub(crate) fn token_aad(project: &str, id: &str) -> String {
     format!("roll-secrets:github-app-token:{project}:{id}")
 }
 
