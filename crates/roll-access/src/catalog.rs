@@ -1663,6 +1663,7 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/streams/{s}/topics", "streams", R, one(&["s"], "stream")),
     row("POST", "/v1/streams/{s}/topics", "streams", W, one(&["s"], "stream")),
     row("GET", "/v1/streams/{s}/topics/{t}", "streams", R, one(&["s"], "stream")),
+    row("GET", "/v1/streams/{s}/topics/{t}/offsets", "streams", R, one(&["s"], "stream")),
     row("PATCH", "/v1/streams/{s}/topics/{t}", "streams", Act::Body(topic_change_action), one(&["s"], "stream")),
     row("DELETE", "/v1/streams/{s}/topics/{t}", "streams", D, one(&["s"], "stream")),
     row("GET", "/v1/streams/{s}/groups", "streams", R, one(&["s"], "stream")),

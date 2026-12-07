@@ -23,6 +23,8 @@ struct Node {
     rest: String,
     /// What the node's handlers put in roll's audit log (roll-access's, behind the real gate).
     events: Arc<Events>,
+    /// roll streams on the node, when it runs them ([`StreamsFleet`]).
+    broker: Option<Arc<stream_broker::Broker>>,
     _home: tempfile::TempDir,
 }
 
@@ -40,8 +42,40 @@ async fn node(id: &str, leases: &MemoryStore, objects: &search_store::Objects, c
     node_with(id, leases, objects, catalog, |_| {}).await
 }
 
+/// roll streams on the fleet beside search, as rolld runs both on a node: every node's broker on
+/// one streams catalog and one object store, sharing the node's membership and API port.
+struct StreamsFleet {
+    db: code_sql::Db,
+    base: stream_broker::Config,
+    _dir: tempfile::TempDir,
+}
+
+impl StreamsFleet {
+    fn new() -> StreamsFleet {
+        let dir = tempfile::tempdir().unwrap();
+        let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("streams.db")), "streams").unwrap();
+        StreamsFleet { db, base: stream_broker::Config::local(dir.path().to_path_buf()), _dir: dir }
+    }
+}
+
+/// No Kafka connection reaches these nodes (the connector reads over HTTP).
+struct NoSplice;
+
+impl stream_broker::fleet::Splicer for NoSplice {
+    fn splice(&self, _: &roll_cluster::Node, _: Box<dyn stream_broker::fleet::Io>, _: stream_broker::fleet::Hop) -> futures::future::BoxFuture<'static, std::io::Result<()>> {
+        Box::pin(async { Err(std::io::Error::other("no Kafka connections in this test")) })
+    }
+}
+
 /// [`node`] with `f` applied to its config.
 async fn node_with(id: &str, leases: &MemoryStore, objects: &search_store::Objects, catalog: &Arc<search_control::store::Store>, f: impl FnOnce(&mut SearchConfig)) -> Node {
+    node_full(id, leases, objects, catalog, f, None).await
+}
+
+/// [`node_with`], running roll streams too when `streams` is given: its records route is what
+/// `roll_stream` connectors read, in process as rolld wires it, roll-access letting the operator
+/// read every stream.
+async fn node_full(id: &str, leases: &MemoryStore, objects: &search_store::Objects, catalog: &Arc<search_control::store::Store>, f: impl FnOnce(&mut SearchConfig), streams: Option<&StreamsFleet>) -> Node {
     let home = tempfile::tempdir().unwrap();
     let api_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let api = format!("http://{}", api_listener.local_addr().unwrap());
@@ -61,17 +95,43 @@ async fn node_with(id: &str, leases: &MemoryStore, objects: &search_store::Objec
     let control = Control::with_catalog(cfg, objects.clone(), catalog.clone()).await.unwrap();
     control.join(cluster.clone()).unwrap();
     let events = Arc::new(Events::default());
-    let router = search_control::api::router(control.clone())
+    let mut router = search_control::api::router(control.clone())
         .merge(search_control::cluster::internal_router(control.clone(), cluster.clone()))
         .layer(axum::middleware::from_fn_with_state(events.clone(), gate))
         .layer(axum::middleware::from_fn_with_state(cluster.clone(), roll_cluster::accept_forwarded));
+    let mut broker = None;
+    if let Some(sf) = streams {
+        let mut cfg = sf.base.clone();
+        cfg.home = home.path().join("streams");
+        cfg.listen = "127.0.0.1:0".parse().unwrap();
+        cfg.http_url = api.clone();
+        let mut fleet = stream_broker::fleet::Fleet::new(cluster.clone(), Arc::new(NoSplice));
+        fleet.linger = Duration::from_millis(5);
+        let b = stream_broker::Broker::on_fleet(cfg, sf.db.clone(), fleet).await.unwrap();
+        tokio::spawn(b.clone().run());
+        let streams_router = stream_broker::http::router(b.clone());
+        let routes = Arc::new(std::sync::OnceLock::new());
+        let _ = routes.set(streams_router.clone());
+        let found = b.clone();
+        control.set_streams(Arc::new(search_control::streams::Routed {
+            routes,
+            resolve: Arc::new(move |s: &str, t: &str| {
+                let find = || found.find_stream(s).filter(|x| x.topic(t).is_some()).map(|x| x.id.clone());
+                find().or_else(|| found.refresh_streams().ok().and_then(|_| find())).ok_or_else(|| search_control::streams::Failure::Refused(format!("no topic {t} in {s}")))
+            }),
+            reaches: Arc::new(|maker: &str, _: &str| maker == "operator"),
+            may_link: Arc::new(|_, _, _| Box::pin(async { true })),
+        }));
+        router = router.merge(streams_router);
+        broker = Some(b);
+    }
     tokio::spawn(async move { axum::serve(api_listener, router).await });
     // As rolld serves a fleet node's REST port; `x-test-client` from loopback (this test's
     // "load balancer") names the client.
     let opts = search_server::ListenOptions { client: search_server::ClientAddresses::new(Some("x-test-client"), Some("127.0.0.0/8")).unwrap(), ..Default::default() };
     let front = control.clone();
     tokio::spawn(async move { search_control::cluster::serve_front(rest_listener, front, &opts, std::future::pending()).await });
-    Node { control, cluster, api, rest, events, _home: home }
+    Node { control, cluster, api, rest, events, broker, _home: home }
 }
 
 /// What rolld's gate does on every node, behind `accept_forwarded` (rolld's outermost layer), from
@@ -476,11 +536,16 @@ async fn a_remote_on_another_node_is_searched_through_the_signed_forward() {
 
 /// Two nodes that see each other, sharing `leases`, objects and a catalog, each with `f` applied.
 async fn two_nodes(name: &str, f: impl Fn(&mut SearchConfig)) -> (Node, Node) {
+    two_nodes_with(name, f, None).await
+}
+
+/// [`two_nodes`], both running roll streams too when `streams` is given.
+async fn two_nodes_with(name: &str, f: impl Fn(&mut SearchConfig), streams: Option<&StreamsFleet>) -> (Node, Node) {
     let leases = MemoryStore::new();
     let objects = search_store::test_objects(name);
     let catalog = Arc::new(search_control::store::Store::memory().unwrap());
-    let a = node_with("a", &leases, &objects, &catalog, &f).await;
-    let b = node_with("b", &leases, &objects, &catalog, &f).await;
+    let a = node_full("a", &leases, &objects, &catalog, &f, streams).await;
+    let b = node_full("b", &leases, &objects, &catalog, &f, streams).await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     while a.cluster.nodes().len() != 2 || b.cluster.nodes().len() != 2 {
         assert!(tokio::time::Instant::now() < deadline, "the nodes never saw each other");
@@ -697,6 +762,115 @@ async fn a_drain_hands_a_running_sync_to_the_next_owner() {
     assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 2, "the sync ran again once: {v}");
     assert!(!v["error"].as_str().unwrap_or_default().contains("stopped checking in"), "{v}");
     assert!(other.cluster.owns(&key));
+}
+
+/// A roll stream's topic into an index across the fleet (docs/search/guides/roll-streams.md): the
+/// stream's owner and the cluster's owner are different nodes, so every page is read through the
+/// records route's forward. The cluster's owner drains mid-sync and the next owner goes on from the
+/// committed cursor: every record is in the index once, and no page before the cursor is sent
+/// again. Asleep, the cluster is woken only once the topic has records past its cursor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stream_link_moves_with_its_cluster_and_wakes_it() {
+    let streams = StreamsFleet::new();
+    let (a, b) = two_nodes_with(
+        "fleet-stream",
+        |c| {
+            c.job_wake_interval = Some(Duration::from_millis(200));
+            // Its every-second schedule is looked at that often while it sleeps (a minute at most
+            // otherwise).
+            c.stream_wake_look = Duration::from_millis(200);
+            // Two pages a second: the drain lands mid-sync.
+            c.node_settings.push((search_es::xpack::entsearch::sync::MAX_DOCS_PER_SECOND.into(), "1000".into()));
+        },
+        Some(&streams),
+    )
+    .await;
+    let http = reqwest::Client::new();
+    let (st, _, _) = a.broker.as_ref().unwrap().create_stream("shop", Default::default()).unwrap();
+    let sid = st.id.clone();
+    let (s, v) = call(&http, reqwest::Method::POST, format!("{}/v1/streams/{sid}/topics", a.api), None, Some(json!({"name": "orders", "partitions": 2}))).await;
+    assert!(s < 300, "{s} {v}");
+    let produce = |from: usize, to: usize| {
+        let records: Vec<Value> = (from..to).map(|i| json!({"key": format!("o-{i}"), "value": {"n": i}})).collect();
+        let req = call(&http, reqwest::Method::POST, format!("{}/v1/streams/{sid}/topics/orders/records", b.api), None, Some(json!({"records": records})));
+        async move {
+            let (s, v) = req.await;
+            assert!(s < 300, "{s} {v}");
+        }
+    };
+    const N: usize = 4000;
+    for at in (0..N).step_by(500) {
+        produce(at, at + 500).await;
+    }
+    // A cluster whose owner isn't the stream's.
+    let stream_owner = a.cluster.preferred(&stream_broker::fleet::key(&sid)).unwrap().id;
+    let name = (0..64).map(|i| format!("feed-{i}")).find(|n| a.cluster.preferred(&search_control::cluster::key(n)).is_some_and(|o| o.id != stream_owner)).unwrap();
+    let (s, c) = call(&http, reqwest::Method::POST, format!("{}/v1/search/clusters", a.api), None, Some(json!({"name": name}))).await;
+    assert_eq!(s, 200, "{c}");
+    let pw = c["password"].as_str().unwrap().to_string();
+    let es = |n: &Node, method: reqwest::Method, path: &str, body: Option<Value>| call(&http, method, format!("{}{path}", n.rest), Some((name.as_str(), pw.as_str())), body);
+    let link = json!({"stream": "shop", "topic": "orders", "id": "feed", "interval": "* * * * * ?"});
+    let (s, v) = call(&http, reqwest::Method::POST, format!("{}/v1/search/clusters/{name}/connectors/roll-stream", b.api), None, Some(link)).await;
+    assert_eq!(s, 201, "{v}");
+    let key = search_control::cluster::key(&name);
+    let (owner, other) = if a.cluster.owns(&key) { (&a, &b) } else { (&b, &a) };
+    assert_ne!(owner.cluster.node_id(), stream_owner, "the cluster's owner reads the stream through the forward");
+    let jobs = |n: &Node| {
+        let r = es(n, reqwest::Method::GET, "/_connector/_sync_job?connector_id=feed&size=100", None);
+        async move { r.await.1["results"].as_array().cloned().unwrap_or_default() }
+    };
+    // Two pages in (more than one page is ever sent again), the owner drains.
+    eventually(30, async || {
+        let j = jobs(owner).await;
+        (j.iter().any(|j| j["status"] == "in_progress" && j["indexed_document_count"].as_i64().unwrap_or(0) >= 1000), j)
+    })
+    .await
+    .expect("the sync runs on the cluster's owner");
+    owner.cluster.drain(Duration::from_secs(20)).await;
+    let count = |n: &Node| {
+        let refresh = es(n, reqwest::Method::POST, "/content-orders/_refresh", None);
+        let counted = es(n, reqwest::Method::GET, "/content-orders/_count", None);
+        async move {
+            refresh.await;
+            counted.await.1["count"].as_i64().unwrap_or(-1)
+        }
+    };
+    eventually(60, async || {
+        let n = count(other).await;
+        (n == N as i64, n)
+    })
+    .await
+    .expect("the next owner finishes the topic");
+    // Every record once; only the page in flight at the drain was sent twice.
+    let (_, hits) = es(other, reqwest::Method::POST, "/content-orders/_search", Some(json!({"size": N, "version": true, "_source": false}))).await;
+    let hits = hits["hits"]["hits"].as_array().cloned().unwrap_or_default();
+    assert_eq!(hits.len(), N);
+    let again = hits.iter().filter(|h| h["_version"].as_i64() != Some(1)).count();
+    assert!(again <= search_es::xpack::entsearch::sync::stream::PAGE_RECORDS, "{again} records indexed again: the next owner didn't resume from the cursor");
+
+    // Asleep: nothing past the cursor keeps it asleep through the sweeps; records past it wake it.
+    eventually(30, async || {
+        let j = jobs(other).await;
+        (!j.iter().any(|j| matches!(j["status"].as_str(), Some("pending" | "in_progress"))), j)
+    })
+    .await
+    .expect("the sync settles");
+    assert!(other.control.node.unload(&name).await);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(![&a, &b].iter().any(|n| n.control.node.loaded().iter().any(|l| **l == *name)), "woken with nothing to read");
+    produce(N, N + 10).await;
+    eventually(30, async || {
+        let loaded = other.control.node.loaded();
+        (loaded.iter().any(|l| **l == *name), loaded)
+    })
+    .await
+    .expect("records past the cursor wake the cluster");
+    eventually(30, async || {
+        let n = count(other).await;
+        (n == N as i64 + 10, n)
+    })
+    .await
+    .expect("the woken cluster reads them");
 }
 
 /// A scroll and a point in time whose parts live on two owner nodes: the local cluster's on
