@@ -1385,7 +1385,7 @@ mod tests {
         // script is told not to record.
         let script = |cookie: String| send(Request::get("/__roll/feedback.js").header(header::HOST, host).header(header::COOKIE, cookie).body(axum::body::Body::empty()).unwrap());
         assert_eq!(upload(&own, recording.clone()).await, (200, false, "{}".to_string()));
-        assert!(script(cookie(&id)).await.2.contains("recorder = null(host, CANVAS)"));
+        assert!(script(cookie(&id)).await.2.contains("recorder = null(host, CANVAS, !!SESSIONS)"));
         let _ = store.sealer.set(Arc::new(Hex));
         assert!(script(cookie(&id)).await.2.contains("new MutationObserver"));
         // From the page's own origin only, read no further than its cap, and only a recording.
