@@ -562,8 +562,8 @@ async fn policy(State(s): S, Who(c): Who, Path((project, env)): Path<(String, St
 async fn folders(State(s): S, Who(c): Who, Path((project, env)): Path<(String, String)>, Query(q): Q) -> crate::Result<Response> {
     let path = crate::names::path(&path_of(&q))?;
     let p = path.clone();
-    let folders = blocking(s, move |s| s.folders(&project, &env, &p, &c)).await?;
-    Ok(ok(json!({ "path": path, "folders": folders })))
+    let (folders, can) = blocking(s, move |s| Ok::<_, Error>((s.folders(&project, &env, &p, &c)?, c.can(&project, &env, &p)))).await?;
+    Ok(ok(json!({ "path": path, "folders": folders, "can": can })))
 }
 
 #[derive(Deserialize)]
@@ -1107,7 +1107,7 @@ async fn resolve(State(s): S, Who(c): Who, Path((project, env)): Path<(String, S
         Some((to, context)) => {
             let plain = zeroize::Zeroizing::new(serde_json::to_vec(&v.values).expect("JSON"));
             let sealed = crate::crypto::seal_to(&to, &context, &plain).map_err(|e| Error::BadRequest(e.to_string()))?;
-            ok(json!({ "sealed": sealed, "context": context, "problems": v.problems, "leases": v.leases, "dynamic": v.dynamic, "linked": v.linked, "followed": v.followed, "placeholders": v.placeholders }))
+            ok(json!({ "sealed": sealed, "context": context, "problems": v.problems, "leases": v.leases, "lease_ends": v.lease_ends, "dynamic": v.dynamic, "linked": v.linked, "followed": v.followed, "placeholders": v.placeholders }))
         }
     };
     Ok(secret_response(out))

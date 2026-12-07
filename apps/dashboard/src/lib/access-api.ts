@@ -6,7 +6,7 @@
 
 import { withSession } from "./code-token";
 import { approvalPath as approval, approvalsApi, askedBecause, isRoot, PRODUCT_NAMES, productName, query } from "./access-approvals";
-import { apiHeaders, call, ROLL_API } from "./roll-api";
+import { apiHeaders, call, apiUrl, ROLL_API } from "./roll-api";
 
 export { approvableTogether, approvalsApi, approvalWhere, askedBecause, productName, RISKY } from "./access-approvals";
 
@@ -1442,7 +1442,7 @@ export const accessApi = {
   audit: (f: AuditFilter = {}) => call<AuditEvent[]>("GET", `/v1/access/audit${query(f)}`),
   /** The log as CSV (a spreadsheet) or JSON lines (a log tool), for a download. */
   auditExport: async (f: AuditFilter = {}, format: "csv" | "jsonl" = "csv") => {
-    const res = await fetch(`${ROLL_API}/v1/access/audit${query({ ...f, format })}`, withSession({ headers: apiHeaders(), cache: "no-store" }));
+    const res = await fetch(apiUrl(`/v1/access/audit${query({ ...f, format })}`), withSession({ headers: apiHeaders(), cache: "no-store" }));
     if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
     return res.blob();
   },

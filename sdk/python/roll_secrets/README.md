@@ -25,6 +25,9 @@ key = roll_secrets.generate_key()               # sealed to a key only this proc
 v = c.resolve_sealed("production", "app:web", key)
 
 c.watch("production", lambda v: reload(v.values))   # until `stop` (a threading.Event) is set
+# Each dynamic credential's lease is renewed at two thirds of the life it has left (a failed renewal
+# tried again well before it ends); revoke_on_stop=True revokes the leases a change replaced, then
+# the last ones when `stop` is set (docs/secrets.md, "Renewing leases").
 # A change that doesn't resolve (a link down for a moment) keeps the running values and is read
 # again after a backoff until it resolves.
 

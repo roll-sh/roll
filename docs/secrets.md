@@ -195,7 +195,10 @@ behave alike in these places:
   6.8 → 0.31 ms.
 - **Leases.** `renew` (`Renew`, `RenewAsync`) pushes a dynamic credential's lease out; `revoke`
   (`Revoke`, `RevokeAsync`) ends it now (`DELETE …/leases/{id}`), for a consumer that's done with
-  it before its TTL. The Lambda extension revokes its sandbox's leases at SHUTDOWN.
+  it before its TTL. A `Values` says when each lease ends (`lease_ends`, Go's `LeaseEnds`, Java's
+  `leaseEnds()`, .NET's `LeaseEnds`), and a watch renews each at two thirds of the life it has
+  left, revoking what it no longer hands out when asked (`revokeOnStop`): ["Renewing
+  leases"](#renewing-leases). The Lambda extension revokes its sandbox's leases at SHUTDOWN.
 - **Printed, a `Values` names its keys only.** Go's `String`/`GoString`/`Format`/`LogValue`,
   Python's `__repr__`, Java's `toString`, .NET's `ToString`, Ruby's `inspect`, and TypeScript's
   `toString`, `toJSON` and `util.inspect` say `Values{keys: […], problems: n, leases: n}`, so a
@@ -272,6 +275,52 @@ included; its README loads values into a Rails app at boot):
 c = RollSecrets.from_env
 c.watch("staging") { |v| reload(v.values) }
 ```
+
+### Renewing leases
+
+A dynamic credential lives as long as its lease (`ttl_minutes`: 15 minutes to 7 days; below,
+"Links"). Every answer that issues one says when each lease ends: `lease_ends` maps each of
+`leases` to its end (Unix ms, the lease list's `expires_at`), in a values read, a resolve (its
+sealed form too, in the clear beside the box: an id and a time, never a value) and a watcher's
+delta read. A renewal's answer (`Lease`) says the new end. Vault answers `lease_duration` the
+same way, and Vault Agent renews at two thirds of it.
+
+Everything of roll's that renews (`roll run --watch`, `roll secrets render --watch`, `roll secrets
+agent`, the six clients' watches) follows one schedule:
+
+- **Two thirds of the life left.** A lease is renewed once two thirds of the life it had left when
+  its end was said have passed (at least a second later): a 60-minute lease at 40 minutes, a
+  15-minute one at 10. Its renewal's answer says the new end, and the next renewal is two thirds
+  of the way to that.
+- **A failed renewal is tried again before the lease ends.** One that got no answer, a 429 or a
+  5xx is tried again after 1 s, doubling up to a minute, with jitter (between half and all of it),
+  at least a 429's `Retry-After`, and never later than half the life the lease has left: a
+  15-minute lease whose renewal fails at 10 minutes is tried about ten times before it ends, not
+  once 10 minutes later. Any other refusal won't change by asking again (409: the lease ended, it
+  would outlive its 30 days, or its resource left the project; 403: the caller may no longer
+  renew it), so the lease ends when it's due and the next change's read issues a new one. A
+  watch's error callback sees each failure; `roll run` names the lease and when it ends.
+- **A server before `lease_ends`.** A lease whose end the answer doesn't say is renewed 10 minutes
+  after it was issued (`renewMs`, `RenewEvery`, `renew_every`, Java's `renewEvery`), as every watch
+  did before, and from then on as its renewal's answer says.
+
+`sdk/testdata/lease-schedule.json` holds the schedule's cases; roll-cli's and each client's tests
+check them (`leases.rs`, `leases.test.ts`, `leases_test.go`, `TheRenewalSchedule`,
+`theRenewalScheduleMatchesEveryClients`, `TheRenewalScheduleMatchesEveryClients`,
+`TheRenewalScheduleTest`).
+
+**Revoking.** `roll run --watch` revokes the leases a restart replaced once the command that held
+them has stopped, and its last ones when the command ends (`--keep-leases` leaves them to their
+TTL). A client's watch does the same when asked to: `revokeOnStop` (Go's `Watch.RevokeOnStop`,
+Python's and Ruby's `revoke_on_stop`, Java's `WatchOptions.revokeOnStop(true)`, .NET's
+`WatchOptions.RevokeOnStop`). A lease a change replaced is revoked once the change callback has
+taken the new values (one it threw on keeps the old ones, which are revoked once a later change is
+taken or the watch stops), and the current ones when the watch stops: TypeScript's `stop()` (its
+promise settles once they're revoked), Go's `ctx` ending (before `Watch` returns), Python's and
+Ruby's `stop` (before `watch` returns), Java's `close()` and .NET's `Dispose`/`DisposeAsync`
+(after the watch's loop ends). It's off by default: what a watch hands on can outlive it (a file
+it wrote, a process it configured), and a lease left alone ends with its TTL. Revoking is best
+effort: a failure goes to the error callback (none once stopped), and the lease ends with its TTL.
 
 ## On Windows
 
@@ -679,9 +728,10 @@ to install. An app moves between it and the Lambda extension unchanged:
   folders kept; past it, the one read longest ago goes. `--prefetch production:/,staging:/api`
   (`ROLL_PREFETCH`) reads folders before the agent answers. A folder with a key that doesn't
   resolve is never kept. A folder holding a dynamic credential is kept only within its leases: the
-  agent renews each lease when it keeps the folder (that's when it learns when the lease ends), then
-  every 10 minutes or at half its life, as `roll run --watch` does, and stops keeping the folder
-  when a renewal fails or a fifth of the soonest lease's life is left. Nothing is written to disk
+  answer says when each ends (from a server before `lease_ends`, the agent renews each lease when
+  it keeps the folder, to learn it), the agent renews them at two thirds of the soonest one's life
+  left (["Renewing leases"](#renewing-leases)), and stops keeping the folder when a renewal fails
+  or a fifth of the soonest lease's life is left. Nothing is written to disk
   but the token file.
 - **Logs** go to stderr: a line per request without its query string (`GET /secrets/DATABASE_URL 200
   1ms`), folders that changed, lease ids and roll's error messages, never a value.
@@ -2242,8 +2292,10 @@ A link is `{kind, ref, field, mode, options}`:
   long-running consumer renews instead of restarting: `POST …/leases/{id}/renew` pushes the expiry
   out by the link's TTL (at most 30 days from issue), and the provider follows where the product
   enforces its own expiry (a Postgres role's `VALID UNTIL`). A resource no longer the project's (moved
-  to another project, or off the canvas) isn't renewed: 409, and its lease ends when it's due. `roll run --watch` renews its leases
-  every 10 minutes, revokes the ones a restart replaced once the command holding them has stopped,
+  to another project, or off the canvas) isn't renewed: 409, and its lease ends when it's due. An
+  answer that issues one says when each lease ends (`lease_ends`). `roll run --watch` renews each
+  lease at two thirds of the life it has left, a failed renewal tried again well before it ends
+  (["Renewing leases"](#renewing-leases)), revokes the ones a restart replaced once the command holding them has stopped,
   and revokes the last ones when the command ends (`--keep-leases` leaves them to their TTL).
   `roll run` without `--watch` execs the command, so nothing renews them: it says so on stderr,
   naming the keys and when each lease ends (the lease list's `expires_at`), and runs anyway, since a
@@ -4935,8 +4987,9 @@ roll completions bash|zsh|fish|powershell
     group) and roll exits non-zero, saying the token was refused: the process it fed doesn't
     outlive it. Anything else (no answer, a 5xx, a refusal of one read) keeps it running and
     trying. `roll secrets render --watch` does the same, its file left as it was.
-  - **Dynamic credentials end with what used them.** Their leases are renewed every 10 minutes; a
-    restart revokes the ones it replaced once the old command has stopped, and the command's end
+  - **Dynamic credentials end with what used them.** Each lease is renewed at two thirds of the
+    life it has left, and a renewal that got no answer, a 429 or a 5xx is tried again with a
+    backoff, well before the lease ends (["Renewing leases"](#renewing-leases)); a restart revokes the ones it replaced once the old command has stopped, and the command's end
     revokes the last ones (best effort, a failure named by the lease's route). `--keep-leases`
     leaves them to their TTL.
 - `roll secrets edit` opens the folder's own keys as a `.env` in `$EDITOR` (a 0600 file under
@@ -9094,7 +9147,7 @@ isn't in the workspace is 404.
 | `GET /environments/{env}/folder-policies` | | `FolderPolicy[]` |
 | `PUT /environments/{env}/folder-policies?path=` | `{approvals?, approvers?, approval_ttl_days?}` | `FolderPolicy` (`admin`: a standing admin's signed-in session or the operator, any other token or a call through roll's MCP server 403 `needs_session`; `approval_ttl_days` 1–30, kept when absent, 7 for a new policy) |
 | `DELETE /environments/{env}/folder-policies?path=` | | 204; 404 when the folder has none (`admin`, as `PUT`) |
-| `GET /environments/{env}/folders?path=` | | `{path, folders: Folder[]}` |
+| `GET /environments/{env}/folders?path=` | | `{path, folders: Folder[], can: Action[]}` (`can`: of `read`, `reveal`, `write`, `delete` and `admin`, what the caller may do in the folder, or be asked for at the gate (`ask`); a rule limited to some keys counts. The dashboard offers only these; every request is still decided on its own) |
 | `POST /environments/{env}/folders` | `{path}` | 201 `Folder` |
 | `DELETE /environments/{env}/folders?path=&retire_now=` | | `{change: Change \| null}` (`retire_now=true`: every key's, as a delete's; other people's personal values under it go too, but `keys` counts only shared keys and the caller's own, and `change` is `null` when it deleted only others', as the change view shows it) |
 | `GET /environments/{env}/imports?path=` | | `Import[]` |
@@ -9131,7 +9184,7 @@ isn't in the workspace is 404.
 | `POST /environments/{env}/reach/cut-off?path=&key=` | `{why, tokens?, identities?, leases?, placeholders?, shares?, syncs?, backups?, freeze?}` | `CutOff`: what was cut, what was left to the operator (`skipped`: tokens reaching beyond the project) and what failed, with why (a project admin's; idempotent) |
 | `DELETE /environments/{env}/reach/cut-off?path=` | | 204: the folder's freeze lifted (a project admin's by their standing role, never an elevation's: 403; 404 when it isn't frozen) |
 | `GET /environments/{env}/digest?path=&since=&wait=` | | `{digest}` (read: changes when the values would; a rule limited to some keys gets the digest of those keys alone, which no other key's write moves; a live link counts its value's keyed fingerprint as the product answers, read at most every 10 s, and at once when roll rotates it or the product's own password, reset or restore route changes it). With `since` (a digest the caller has) and `wait` (seconds, at most 25), a long poll: it answers as soon as the digest differs, else with the same one when `wait` runs out (at most 32 held per caller, an admin's session counting as its person and not as the one `operator`, and each login of a workload identity on its own; at most 512 per workload identity, so a fleet on one identity still holds its polls; and 4096 per node; past that it answers at once); `roll run --watch`, `roll secrets render --watch` and every runtime client's watch (TypeScript, Go, Python, Java, .NET and Ruby) use it (and roll apps' redeploys in process, through `SecretSource::wait_digest`: one held poll per environment), so a change to the project's own values reaches them in a second or two (a live link's product-side change, or another project's shared folder, within about 10 s) |
-| `POST /environments/{env}/resolve` | `{path?, consumer, seal_to?, seal_version?, untrusted?, dynamic?, codes?, placeholders?, placeholder_minutes?, maker?}` | `Values` or `{sealed, context, problems, leases, dynamic, linked, followed, placeholders}` (`placeholders: true`: each key bound to hosts is an `rlph_…` placeholder in `values`, named in `placeholders`, for 1 to 43,200 minutes (default 1,440); refused for a workload identity's login; `maker`: who made the consumer, who must reveal here; not a sensitive key's for a reader that couldn't read it unless its binding has `untrusted`; not a key holding a reference, which is left out as a problem; `dynamic: false`: a consumer that can't renew leases, such as a preview's service, gets no dynamic credential; those keys are left out, named in `dynamic`; a key linked to a resource the ephemeral environment branched is left out and named in `followed`, in the clear beside a sealed box: names only) |
+| `POST /environments/{env}/resolve` | `{path?, consumer, seal_to?, seal_version?, untrusted?, dynamic?, codes?, placeholders?, placeholder_minutes?, maker?}` | `Values` or `{sealed, context, problems, leases, lease_ends, dynamic, linked, followed, placeholders}` (`placeholders: true`: each key bound to hosts is an `rlph_…` placeholder in `values`, named in `placeholders`, for 1 to 43,200 minutes (default 1,440); refused for a workload identity's login; `maker`: who made the consumer, who must reveal here; not a sensitive key's for a reader that couldn't read it unless its binding has `untrusted`; not a key holding a reference, which is left out as a problem; `dynamic: false`: a consumer that can't renew leases, such as a preview's service, gets no dynamic credential; those keys are left out, named in `dynamic`; a key linked to a resource the ephemeral environment branched is left out and named in `followed`, in the clear beside a sealed box: names only) |
 | `GET /environments/{env}/changes?before=&limit=` | | `Change[]` newest first (without the changes that only wrote another person's personal values; `keys` never counts those) |
 | `POST /environments/{env}/changes` | `Batch` | 201 `Applied` |
 | `POST /environments/{env}/diff` | `{dotenv} \| {json}, path?` | `{added, changed, same, missing, references, linked}`: a local copy against the folder by fingerprint, names only (`reveal`, audited) |
@@ -9395,7 +9448,7 @@ type Change = { seq: number; environment: string; path: string; message: string;
 type ChangeDetail = Change & { items: Item[]; state?: { key: string; path: string; version: number; fp: string; comment: string; tags: string[]; link: Link | null; at: number }[] };
 // what: added | changed | deleted | comment | tags | link | rotated
 type Version = { version: number; seq: number; op: "set" | "delete"; what: string[]; purged: boolean; fp: string | null; comment: string; tags: string[]; link: Link | null; at: number; by: string };
-type Values = { values: Record<string, string>; problems: { key: string; problem: string }[]; leases: string[]; dynamic: string[]; linked: string[]; links?: Linked[]; plain?: string[]; withheld: string[]; sensitive: string[]; followed: Followed[]; placeholders?: Placeholder[]; digest?: string; seq?: number }; // digest (with ?digest=1, not with seq or at): the folder's `…/digest`, taken just before this read; seq: with ?seq= or ?at=, the change the values are as of; links: linked's keys with what each links, {name, kind, ref} (the provider's resource kind and the resource; names only), so a consumer that replaces some resources with its own (roll apps' environments with data of their own) leaves out only the keys reaching those; placeholders: keys bound to hosts answered as rlph_… in values (a resolve that asked); plain: of linked, keys whose link field isn't a credential (a host, a port), which a consumer hiding secret values in logs may show (every other value is a secret); followed: keys linked to what the ephemeral environment's preview branched, not in values; leases: ids of dynamic credentials issued; dynamic: the keys holding one; linked: keys from any link (addresses a consumer on another network rewrites)
+type Values = { values: Record<string, string>; problems: { key: string; problem: string }[]; leases: string[]; lease_ends?: Record<string, number>; dynamic: string[]; linked: string[]; links?: Linked[]; plain?: string[]; withheld: string[]; sensitive: string[]; followed: Followed[]; placeholders?: Placeholder[]; digest?: string; seq?: number }; // digest (with ?digest=1, not with seq or at): the folder's `…/digest`, taken just before this read; seq: with ?seq= or ?at=, the change the values are as of; links: linked's keys with what each links, {name, kind, ref} (the provider's resource kind and the resource; names only), so a consumer that replaces some resources with its own (roll apps' environments with data of their own) leaves out only the keys reaching those; placeholders: keys bound to hosts answered as rlph_… in values (a resolve that asked); plain: of linked, keys whose link field isn't a credential (a host, a port), which a consumer hiding secret values in logs may show (every other value is a secret); followed: keys linked to what the ephemeral environment's preview branched, not in values; leases: ids of dynamic credentials issued; lease_ends: when each of them ends (ms, the lease list's expires_at; absent with none: a consumer renews before then without asking, "Renewing leases"); dynamic: the keys holding one; linked: keys from any link (addresses a consumer on another network rewrites)
 type ValuesDelta = Values & { delta: boolean; digest: string; basis?: string; removed: string[]; stamps: Record<string, string> }; // delta: only the keys changed since the answer held are in values (and their stamps in stamps), removed the names it no longer answers, every list the folder's whole; not delta: the full set, every key's stamp; basis (sent back with the next claim) absent when the stamps couldn't be worked out
 type Grid = { path: string; environments: string[]; rows: { key: string; cells: Record<string, Cell | null>; status: "same" | "different" | "missing"; required: boolean }[]; folders: string[]; previews: number };
 type Reach = { environment: string; path: string; key: string | null; protected: boolean; untrusted: boolean; tokens: Holder[]; identities: Holder[]; syncs: { id: string; kind: string; target: unknown; last_synced_at: number | null }[]; placeholders: { id: string; key: string; consumer: string; maker: string | null; through: string; expires_at: number }[]; projects: string[]; imported_by: string[]; truncated: boolean; readers: { actor: string; last_at: number; reads: number }[]; uncounted: string }; // untrusted: checks, sandboxes and previews may read it (not protected)

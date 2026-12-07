@@ -827,4 +827,70 @@ class RollSecretsTest {
         RuntimeException bad = assertThrows(IllegalArgumentException.class, () -> Json.object("{\"k\":\"fake-value-123\""));
         assertFalse(bad.getMessage().contains("fake-value-123"));
     }
+
+    /** The cases {@code roll run --watch} and every client check (sdk/testdata/lease-schedule.json). */
+    @Test
+    void theRenewalScheduleMatchesEveryClients() throws Exception {
+        Map<String, Object> f = Json.object(java.nio.file.Files.readString(java.nio.file.Path.of("../../testdata/lease-schedule.json")));
+        java.util.function.Function<Object, Long> num = x -> x instanceof Number n ? n.longValue() : null;
+        for (Map<String, Object> c : Json.objects(f, "renew")) {
+            assertEquals(num.apply(c.get("in")), LeaseSchedule.renewIn(num.apply(c.get("end")), Json.num(c, "now"), LeaseSchedule.RENEW_EVERY_MS), c.toString());
+        }
+        for (Map<String, Object> c : Json.objects(f, "retry")) {
+            double random = ((Number) c.get("random")).doubleValue();
+            assertEquals(num.apply(c.get("in")), LeaseSchedule.retryIn((int) Json.num(c, "failures"), num.apply(c.get("end")), Json.num(c, "now"), num.apply(c.get("retry_after")), random), c.toString());
+        }
+        for (Map<String, Object> c : Json.objects(f, "retryable")) {
+            assertEquals(c.get("retry"), LeaseSchedule.retryable((int) Json.num(c, "status")), c.toString());
+        }
+    }
+
+    /**
+     * A lease the answer says ends in 1.5 s is renewed at two thirds of that (not at once, nor every
+     * {@code renewEvery}); with {@code revokeOnStop}, the lease a change replaced is revoked, and
+     * the last one when the watch is closed.
+     */
+    @Test
+    void aWatchRenewsBeforeTheEndAndRevokesOnStop() throws Exception {
+        AtomicInteger n = new AtomicInteger(1);
+        List<Long> renewed = java.util.Collections.synchronizedList(new ArrayList<>());
+        List<String> revoked = java.util.Collections.synchronizedList(new ArrayList<>());
+        try (FakeRolld rolld = new FakeRolld(r -> {
+            String lease = "lse_" + n.get();
+            if (r.path.equals(ENV + "/digest")) {
+                r.answer(200, Map.of("digest", "d" + n.get()));
+            } else if (r.path.equals(ENV + "/values")) {
+                r.answer(200, Map.of("values", Map.of("API_KEY", "fake-key-" + lease), "problems", List.of(), "leases", List.of(lease), "lease_ends", Map.of(lease, System.currentTimeMillis() + 1500)));
+            } else if (r.path.endsWith("/renew")) {
+                renewed.add(System.nanoTime());
+                r.answer(200, Map.of("id", lease, "expires_at", System.currentTimeMillis() + 600_000));
+            } else if (r.method.equals("DELETE")) {
+                revoked.add(r.path.substring(r.path.lastIndexOf('/') + 1));
+                r.answer(204, null);
+            } else {
+                r.answer(404, Map.of("error", "not found"));
+            }
+        })) {
+            RollSecrets c = RollSecrets.builder(k -> null).api(rolld.url()).token("rlt_fake").project("prj_a").build();
+            BlockingQueue<List<String>> seen = new LinkedBlockingQueue<>();
+            long began = System.nanoTime();
+            try (Watch w = c.watch("production", WatchOptions.of(v -> seen.add(v.leases())).every(Duration.ofMillis(20)).renewEvery(Duration.ofMillis(10)).revokeOnStop(true))) {
+                assertEquals(List.of("lse_1"), seen.poll(5, TimeUnit.SECONDS));
+                assertTrue(w.running());
+                for (long t = System.nanoTime(); renewed.isEmpty() && System.nanoTime() - t < 5_000_000_000L; ) {
+                    Thread.sleep(5);
+                }
+                Thread.sleep(100);
+                assertEquals(1, renewed.size(), "renewed once: the renewal's answer says when it ends");
+                assertTrue(renewed.get(0) - began >= 900_000_000L, "renewed at two thirds of its 1.5 s, not at once");
+                n.set(2);
+                assertEquals(List.of("lse_2"), seen.poll(5, TimeUnit.SECONDS));
+                for (long t = System.nanoTime(); revoked.isEmpty() && System.nanoTime() - t < 5_000_000_000L; ) {
+                    Thread.sleep(5);
+                }
+                assertEquals(List.of("lse_1"), List.copyOf(revoked));
+            }
+            assertEquals(List.of("lse_1", "lse_2"), List.copyOf(revoked));
+        }
+    }
 }
