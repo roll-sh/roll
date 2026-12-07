@@ -12,6 +12,7 @@ import { isProblem, logFilter, logLevel } from "@/lib/preview-logs";
 import { formatBytes } from "@/lib/roll-api";
 import { Head, Label, Rows, Stat, Tabs } from "./inspector";
 import { FeedbackForm, replyBody, replyOf, type PreviewFeedback } from "./preview-feedback";
+import { FlowResults } from "./preview-flows";
 import { MentionText, MentionTextarea } from "./preview-mentions";
 import { NoteReplay } from "./preview-replay";
 import { Sessions } from "./preview-sessions";
@@ -554,7 +555,9 @@ export function PreviewSheet({
                 ) : (
                   <>
                     <span className="text-soft">
-                      {p.visual_review.pages.some((pg) => pg.path !== UNTAKEN_STORIES)
+                      {p.visual_review.pages.some((pg) => pg.failed && !pg.by)
+                        ? `A flow failed where ${p.visual_review.branch}'s doesn't`
+                        : p.visual_review.pages.some((pg) => pg.path !== UNTAKEN_STORIES)
                         ? `Differs from ${p.visual_review.branch} by ${Math.max(p.visual_review.percent, 0.1).toFixed(1)}%`
                         : `${storiesUntaken(p.visual_review.untaken ?? 0)} the change touched weren't taken (past the run's 40, or out of its time)`}
                       : waiting for a review{p.visual_review.required ? " before it can land" : ""}.
@@ -588,7 +591,11 @@ export function PreviewSheet({
                         {busy === `accept:group:${pg.group}` ? "Accepting…" : `Accept the ${all.filter((x) => x.group === pg.group).length} changed the same way`}
                       </button>
                     )}
-                    {pg.path !== UNTAKEN_STORIES && <span className="shrink-0 font-mono text-[11px] tabular-nums text-subtle">{Math.max(pg.percent, 0.1).toFixed(1)}%</span>}
+                    {pg.failed ? (
+                      <span className="shrink-0 text-[11px] text-danger">failed at step {pg.failed.step}</span>
+                    ) : (
+                      pg.path !== UNTAKEN_STORIES && <span className="shrink-0 font-mono text-[11px] tabular-nums text-subtle">{Math.max(pg.percent, 0.1).toFixed(1)}%</span>
+                    )}
                     {pg.unstable && <span className="shrink-0 text-subtle" title="Two captures a second apart differ: the difference may be only that">moves by itself</span>}
                     {pg.by ? (
                       <span className="ml-auto shrink-0 text-subtle">accepted by {pg.by}</span>
@@ -605,6 +612,9 @@ export function PreviewSheet({
                   </li>
                 ))}
               </ul>
+            )}
+            {p.visual_review?.flows && (
+              <FlowResults flows={p.visual_review.flows.map((f) => ({ name: f.name, state: f.state, step: f.failed?.step, why: f.failed?.why ?? f.stop }))} branch={p.visual_review.branch} />
             )}
             {p.visual_review?.state === "changed" && p.visual_review.pages.some((pg) => pg.unstable && !pg.by) && (
               <p className="mt-1 text-[11.5px] text-subtle">
@@ -1319,7 +1329,21 @@ function PageChecks({ page, branch }: { page: PageCheck; branch: string }) {
   if (!page.step && !page.base_none && !page.play && !slow && !a11y.length && !seo.length && !broken.length && !page.against?.text?.added_n && !page.against?.text?.removed_n) return null;
   return (
     <div className="mb-1.5 space-y-0.5 text-[11.5px]">
-      {page.step && <p className="break-words text-danger">Its steps stopped at {page.step}: taken as it was then.</p>}
+      {page.step && page.step_at ? (
+        <p className="break-words text-danger">
+          Its flow failed at step {page.step_at}: {page.step}
+          {page.against?.flow_main === undefined
+            ? ""
+            : page.against.flow_main === null
+              ? `, where ${branch}'s passes`
+              : page.against.flow_main.step === page.step_at && page.against.flow_main.why === page.step
+                ? `, and the same way on ${branch}: broken there, not this change's`
+                : `, where ${branch}'s fails at step ${page.against.flow_main.step}`}
+          . Taken where it stopped.
+        </p>
+      ) : (
+        page.step && <p className="break-words text-danger">Its steps stopped at {page.step}: taken as it was then.</p>
+      )}
       {page.base_none && <p className="break-words text-muted">{page.base_none.charAt(0).toUpperCase() + page.base_none.slice(1)}. It isn&apos;t reviewed against {branch} until there is one.</p>}
       {page.play === "failed" && (
         <p className="break-words text-danger">
