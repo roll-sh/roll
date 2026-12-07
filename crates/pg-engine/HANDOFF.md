@@ -29533,6 +29533,114 @@ part's processes each run once were not measured on PostgreSQL and are not count
 by the executor's shape they would be, as a plain Hash's input is. The cases above that vary on
 PostgreSQL itself stay the engine's one count.
 
+## An Incremental Sort under a LIMIT as nodeIncrementalSort and tuplesort run it (`cand/a362-24`, agent 362)
+
+`cand/a362-24`: two code commits and this section (`cand/a362-22` was the first of them alone; it was not landed, its cost on large bounds measured first: below). The coordinator asked for the bounded sorts of an Incremental Sort checked
+against PostgreSQL 18.6 after `cand/a362-19` (a Sort under a LIMIT). They differed: of 44
+probe plans (groups of 10 rows and of 6,000 behind an index on the leading key, `LIMIT` from
+5 to 13,000, work_mem 4 MB and 64 kB) 23 printed other Sort Method / Memory lines, and the
+rows differed too, at the default work_mem as well.
+
+**What was wrong, against nodeIncrementalSort.c.**
+1. *The rows a bound has had* (bound_Done). When a full sort's batch grows past 64 rows of
+   one prefix group, ExecIncrementalSort sorts it, moves its rows to the prefix group's
+   tuplesort and goes on loading that group in the same call: its count nTuples goes on from
+   the batch's rows (65, or the bound's worth when the full sort used its heap), so the group
+   adds all its rows to bound_Done. The engine counted only the rows read after the batch,
+   65 short, so every later sort had a bound 65 too large: other rows among equal keys
+   (`LIMIT 7000` over groups of 6,000, at any work_mem), and a later full sort that
+   PostgreSQL bounds (fewer than 32 rows wanted: "top-N heapsort") ran unbounded. (When the
+   rows are moved by a later call, the batch holding several prefix groups, PostgreSQL's
+   count starts at nothing: the engine had that case right. `IncrSort::loaded`.)
+2. *The sorts' course.* Each sort is a tuplesort with TUPLESORT_ALLOWBOUNDED, as a Sort's
+   under a LIMIT: its tuples aset.c chunks, and with a bound the heap once more than twice
+   the bound came or more than the bound when memory ran out, the tape when memory ran out
+   before, else a quicksort (HANDOFF "A Sort under a LIMIT as tuplesort runs it"). The engine
+   took the heap by the count alone and never the tape: a prefix group whose bound doesn't
+   fit work_mem came out in the heap's order and as "top-N heapsort", where PostgreSQL shows
+   "external merge" and its merge's order.
+3. *The sorts' memory.* A heap's memory is the tuple array, the tuples kept and those
+   make_bounded_heap replaced without freeing them; the engine counted every tuple of the
+   group (425 kB for `LIMIT 10` over a group of 6,000, PostgreSQL 25 kB).
+4. *A tuplesort that was on disk once* reports that for its later sorts (maxSpace keeps
+   disk before memory): "Pre-sorted Groups: 2  Sort Method: external merge" where the
+   second group's sort was a heap in memory. The engine had this for sorts without a bound
+   only.
+
+**What changed.** `pgsort::IncrSort::group_sort` runs each sort of a node with a bound
+(`pgsort::Exact`, from the node): every tuple counted as it comes
+(`SortMem::put_bounded`, the count begun anew for each sort as tuplesort_reset begins it),
+then the heap (`Bounded::heapify` at the tuple PostgreSQL makes it at, the leaked tuples
+counted), the tape (`Exact::tape`: the node sorts the rows through an `ExtSort` with the keys
+evaluated for them and reads them back: a batch is what the node holds anyway) or the
+quicksort of every row. `IncrSortNode::fill` gives the tuples' sizes as a Sort of the same
+keys sizes them (`ExtSort::bounded_sizes`) and keeps the most disk each tuplesort took
+(`IncrSortNode::disk`). A node whose tuples are of fixed widths and whose bound's sorts are
+sure to take the heap by the count (`workmem::bounded_heap_sure`) runs as before when
+nothing shows its memory: those sorts are the same ones. Nodes without a bound are untouched
+(`IncrSpill`).
+
+**The second commit: the same sureness sort by sort.** The node-wide test fails for a bound
+that doesn't fit half of work_mem (`LIMIT 10 OFFSET 499990`), and then every sort of the node
+sized each of its tuples, about 310 instructions a row sorted, with a sizer made for each
+batch: +3.0% to +5.3% on such statements (table below). A sort can't run out of memory, and
+no growth of its array is refused, while the tuples that decide its course by the count
+(twice the bound and one, or all of them when fewer come) fit half of work_mem with their
+array at their largest size. So where the node's tuples are of fixed widths
+(`IncrSortNode::tuple_max`) and nothing shows the sorts' memory, such a sort
+(`pgsort::Exact::sure`) is the heap at twice the bound and one or the quicksort:
+`incr_group_sort`, the code from before, and no tuple is sized. A prefix group of 6,000
+two-integer rows at 64 kB isn't sure and runs the exact course; at 4 MB it is. Under EXPLAIN
+ANALYZE every sort runs the exact course: its memory is what is shown. The sizer is made for
+the first sort that sizes a tuple.
+
+**Not done.** A full sort (65 rows at most) that goes to tape gets its rows' keys evaluated
+again after the tape (a volatile key would differ); it takes tuples of about 600 bytes at
+64 kB. PostgreSQL's prefix sort compares the suffix keys only; the tape's sort compares all
+the keys, which order a prefix group the same way.
+
+**Checks.** Golden `a362_bounded_sort` has the probe: 40 EXPLAIN ANALYZE plans of
+Incremental Sorts under a LIMIT (groups of 10 rows and of 6,000; bounds inside a full sort,
+inside a group, at its end and past it; a text suffix key; 4 MB and 64 kB), every Full-sort
+and Pre-sorted Groups line as 18.6 prints it, and the rows among equal keys in each outcome
+(the plain statements take the sort-by-sort shortcut where it holds, the EXPLAIN ANALYZE ones
+never). `a6_incremental_sort_analyze` unchanged. Checked quick-check on the second code
+commit `bb219edead`: all ok (449 tests in 10 binaries, the same under `verify-checked`, regress
+51148/51150 with none newly differing, isolation 1647/1648, pg_dump 14609). Mutants, each failing the golden: the batch's rows left out of the
+count; a group's sort counting no memory; the leaked tuples not counted; a tuplesort
+forgetting it was on disk; the sorts run by their memory only under EXPLAIN ANALYZE; every
+sort of fixed-width tuples taken as sure to fit.
+
+**Measured.** Plain dist, user instructions of the statement (G), alternated twice, lane C at
+4.3 to 7.2 foreign cores; b25 = `acf4271d63`, n25 = the first commit on it, n26 = both. The
+Incremental Sort cells are 1M rows behind an index on the leading key (100 groups of 10,000
+rows; for "groups of 10" an index on a key of 100,000 values), `ORDER BY g, a LIMIT 10 OFFSET
+n` with seqscan, bitmapscan and sort off; the script checks the plan before it measures.
+
+| statement | b25 | n25 | n26 | n26 / b25 |
+|---|---|---|---|---|
+| Incremental Sort, LIMIT 10 OFFSET 90 | 0.7807 | 0.7808 | 0.7808 | +0.01% |
+| Incremental Sort, OFFSET 19,990 | 0.2075 | 0.2138 | 0.2075 | 0.00% |
+| Incremental Sort, OFFSET 499,990, groups of 10,000 | 4.4275 | 4.5826 | 4.4216 | -0.13% |
+| Incremental Sort, OFFSET 499,990, groups of 10 | 3.5439 | 3.7329 | 3.5552 | +0.32% |
+| Incremental Sort, no bound (OFFSET 999,999) | 8.7494 | 8.7484 | 8.7444, 8.7843 | -0.06%, +0.40% |
+| Sort, LIMIT 10 | 0.7738 | 0.7738 | 0.7739 | +0.01% |
+| Sort, LIMIT 10, wide rows | 2.4723 | 2.4732 | 2.4732 | +0.04% |
+| Sort, bound 20,000 | 3.3290 | 3.3322 | 3.3249 | -0.12% |
+| Sort, bound 100,000 (tape) | 4.0938 | 4.0959 | 4.0959 | +0.05% |
+| int sort, 1M rows | 2.3910 | 2.3880 | 2.3880 | -0.13% |
+| 100,000 groups | 2.2611 | 2.2611 | 2.2610 | -0.01% |
+
+TPC-H SF1's 22: 65.566 -> 65.563 G (b25 / n25) and 65.534 -> 65.519 G (b25 / n26, the
+later run), every hash equal. Results equal in every cell. The +0.32% left where the prefix
+groups are 10 rows is the test once a batch (work_mem read, the fit of its tuples): 23
+instructions a row; the node without a bound runs code the change doesn't touch (its second
+run's +0.40% is the lane's noise).
+
+**The first measurement of these cells was wrong and is not above:** the script made the
+indexes and ran VACUUM in one multi-statement call, which fails as a whole, so the plans were
+plain sorts. It now runs them one by one and stops unless EXPLAIN shows an Incremental Sort.
+
 ## Sorts and groupings, round 32: arithmetic keys by kernels on the row path, a merge's sources read a few rows at a call; count(DISTINCT) by hashing looked at and left (`cand/a362-20`, agent 362)
 
 `cand/a362-20`: two code commits (`fb078fffc2`, `780aedb6aa`) on `cand/a362-19t` and this section; BENCH "Sorts and
