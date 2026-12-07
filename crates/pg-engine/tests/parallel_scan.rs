@@ -1886,6 +1886,73 @@ fn modelled_index_only_counts_inner() {
     assert_eq!(delta(a, ios_stats(&mut s)), [1, 200084, 4888, 4888]);
 }
 
+#[test]
+fn an_index_only_count_tests_the_pages_at_each_fill() {
+    on_session_thread(index_only_count_per_fill_inner);
+}
+
+/// A count(*) through a modelled heap's index-only scan read in parallel counts its entries
+/// without making them while every page is all-visible (`IndexChunk::fill_count`), and asks at
+/// each fill: another session's update between two fills of the scan makes pages not
+/// all-visible, and the fills after it count the fetches of their entries on those pages by
+/// key (`sizing::IosVis`), never more than a scan from the start would. The count is the
+/// scan's snapshot's.
+fn index_only_count_per_fill_inner() {
+    use pg_engine::exec::parscan::ROWS_COUNTED_FROM_INDEX;
+    use std::sync::atomic::Ordering::Relaxed;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    s.query(
+        "CREATE TABLE t (id int PRIMARY KEY, v int NOT NULL, pad text); \
+         INSERT INTO t SELECT g, g % 97, repeat('x', 100) FROM generate_series(1, 200000) g",
+    )
+    .unwrap();
+    s.query("VACUUM (ANALYZE) t").unwrap();
+    let sets = "SET enable_seqscan = off; SET enable_bitmapscan = off; SET max_parallel_workers_per_gather = 1; \
+                SET parallel_setup_cost = 0; SET parallel_tuple_cost = 0; SET min_parallel_index_scan_size = 0";
+    s.query(sets).unwrap();
+    let count = "SELECT count(*) FROM t";
+    assert!(out(&mut s, &format!("EXPLAIN {count}")).iter().any(|l| l.contains("Parallel Index Only Scan using t_pkey")));
+    // Every page all-visible: the entries counted, not made, no fetch.
+    let (a, c0) = (ios_stats(&mut s), ROWS_COUNTED_FROM_INDEX.load(Relaxed));
+    assert_eq!(out(&mut s, count), ["[Int8(200000)]"]);
+    assert_eq!(delta(a, ios_stats(&mut s)), [1, 200000, 0, 0]);
+    assert!(ROWS_COUNTED_FROM_INDEX.load(Relaxed) > c0, "no entry counted without being made");
+    // The scan stopped after 8 fills; another session updates rows all over the table; the
+    // fills after it fetch the entries on the pages that are no longer all-visible.
+    let (a, c0) = (ios_stats(&mut s), ROWS_COUNTED_FROM_INDEX.load(Relaxed));
+    let reached = pg_engine::exec::parscan::pause_index_only_after(8);
+    let e = engine.clone();
+    let scan = std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(move || {
+            pg_engine::stack::set_limit(60 << 20);
+            pg_engine::exec::sizing::with_max_versions(400_000, || {
+                let mut s = e.connect(2, "postgres", "postgres", "t").unwrap();
+                s.query(sets).unwrap();
+                out(&mut s, count)
+            })
+        })
+        .unwrap();
+    let paused = reached.recv_timeout(Duration::from_secs(120));
+    let counted = ROWS_COUNTED_FROM_INDEX.load(Relaxed) - c0;
+    s.query("SET enable_seqscan = on; SET enable_indexscan = off").unwrap();
+    s.query("UPDATE t SET v = v + 1 WHERE id % 1000 = 7").unwrap();
+    pg_engine::exec::parscan::resume_index_only();
+    paused.expect("the scan stopped between two fills");
+    assert_eq!(scan.join().unwrap(), ["[Int8(200000)]"]);
+    let d = delta(a, ios_stats(&mut s));
+    assert!(counted > 0, "no fill before the pause counted its entries");
+    assert!(d[2] > 0 && d[2] == d[3], "no fetch after the pages changed: {d:?}");
+    // (A scan from the start now: every entry on those pages fetched.)
+    s.query("SET enable_seqscan = off; SET enable_indexscan = on").unwrap();
+    let a = ios_stats(&mut s);
+    assert_eq!(out(&mut s, count), ["[Int8(200000)]"]);
+    let whole = delta(a, ios_stats(&mut s));
+    assert!(d[2] <= whole[2], "{d:?} fetched mid-scan, {whole:?} from the start");
+}
+
 /// A sort reads its scan's chunks on the session's thread, each row made of the columns the
 /// projection below the sort reads (`nodes::read_in_chunks`), and so does an aggregation that
 /// reads its rows one by one: the rows the serial scan gives, in its order, so rows of equal

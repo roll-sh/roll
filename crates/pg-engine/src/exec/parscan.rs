@@ -2211,6 +2211,9 @@ pub struct IndexChunk {
     /// An index-only scan of a modelled heap's index: each entry taken as PostgreSQL's
     /// index-only scan takes it (`sizing::IosVis`: a page not all-visible is a heap fetch).
     pub vis: Option<super::sizing::IosVis>,
+    /// `fill_count` passed the test pause's point for this fill (`pause_index_only_after`):
+    /// its fill's `fetch_in` doesn't stop there again.
+    paused: bool,
 }
 
 /// Where a chunk's entries come from.
@@ -2228,6 +2231,12 @@ const FETCH: usize = 256;
 /// its chunks wait before their first entries until released, to have another session write
 /// after the scan's snapshot and before it reaches any page (`pause_index_only`).
 static IOS_PAUSE_ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The fills the armed pause lets go by before it stops one (`pause_index_only_after`).
+static IOS_PAUSE_SKIP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// For tests: index entries an index-only chunk counted without making them (`IndexChunk::
+/// fill_count`).
+#[doc(hidden)]
+pub static ROWS_COUNTED_FROM_INDEX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static IOS_PAUSE: std::sync::Mutex<(Option<std::sync::mpsc::Sender<()>>, bool)> = std::sync::Mutex::new((None, false));
 static IOS_RESUME: std::sync::Condvar = std::sync::Condvar::new();
 
@@ -2236,6 +2245,14 @@ static IOS_RESUME: std::sync::Condvar = std::sync::Condvar::new();
 /// go on.
 #[doc(hidden)]
 pub fn pause_index_only() -> std::sync::mpsc::Receiver<()> {
+    pause_index_only_after(0)
+}
+
+/// `pause_index_only`, the scan's chunks first reading `fills` batches of entries in all (a
+/// count's fills too, `IndexChunk::fill_count`): it stops between two fills.
+#[doc(hidden)]
+pub fn pause_index_only_after(fills: u32) -> std::sync::mpsc::Receiver<()> {
+    IOS_PAUSE_SKIP.store(fills, std::sync::atomic::Ordering::Release);
     let (reached, rx) = std::sync::mpsc::channel();
     *IOS_PAUSE.lock().unwrap_or_else(|e| e.into_inner()) = (Some(reached), false);
     IOS_PAUSE_ARMED.store(true, std::sync::atomic::Ordering::Release);
@@ -2254,6 +2271,10 @@ pub fn resume_index_only() {
 #[cold]
 #[inline(never)]
 fn ios_pause() {
+    use std::sync::atomic::Ordering::{AcqRel, Acquire};
+    if IOS_PAUSE_SKIP.try_update(AcqRel, Acquire, |n| n.checked_sub(1)).is_ok() {
+        return;
+    }
     let mut g = IOS_PAUSE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(reached) = g.0.take() {
         let _ = reached.send(());
@@ -2274,7 +2295,7 @@ impl IndexChunk {
     }
 
     fn with(entries: Entries, fetch: Option<(Arc<crate::storage::Store>, u64)>) -> IndexChunk {
-        IndexChunk { entries, fetch, err: None, done: false, ents: RowBatch::default(), rows: RowBatch::default(), lz: LazyRows::default(), mask: None, vis: None }
+        IndexChunk { entries, fetch, err: None, done: false, ents: RowBatch::default(), rows: RowBatch::default(), lz: LazyRows::default(), mask: None, vis: None, paused: false }
     }
 
     /// The rows of the next `FETCH` entries into `b`, in the entries' order.
@@ -2286,12 +2307,12 @@ impl IndexChunk {
     /// into `b` unmade, noted in `lazy`.
     #[inline(always)]
     fn fetch_in<const L: bool>(&mut self, b: &mut RowBatch, mut lazy: Option<&mut LazyRows>) -> Result<()> {
-        let IndexChunk { entries, fetch, err, done, ents, rows, lz, mask, vis } = self;
+        let IndexChunk { entries, fetch, err, done, ents, rows, lz, mask, vis, paused } = self;
         ents.clear();
         // (Each entry's data key, in the entries' order.)
         let ds: Vec<&[u8]> = match entries {
             Entries::Scan(scan) => {
-                if vis.is_some() && IOS_PAUSE_ARMED.load(std::sync::atomic::Ordering::Relaxed) {
+                if vis.is_some() && IOS_PAUSE_ARMED.load(std::sync::atomic::Ordering::Relaxed) && !std::mem::take(paused) {
                     ios_pause();
                 }
                 while ents.len() < FETCH {
@@ -2411,6 +2432,41 @@ impl IndexChunk {
 }
 
 impl FillRows for IndexChunk {
+    /// An index-only chunk's entries counted, none made (`Reader::next_count`), where no
+    /// entry's data key is needed: no visibility model of the heap, or every page all-visible
+    /// as it watches them, asked at each fill (a page made not all-visible between two fills
+    /// is counted as fetches by its entries' keys from that fill on). The entries are those
+    /// `fill` makes (the index scan's at the snapshot, `TxnScan::fill_count`), counted as rows
+    /// from entries the same. Any other chunk: `fill`, counted.
+    fn fill_count(&mut self, b: &mut RowBatch, max: usize) -> Result<usize> {
+        use std::sync::atomic::Ordering::Relaxed;
+        // (The test pause's point, as `fetch_in`'s: before the fill's entries, so a write
+        // between two fills is seen by the second's test of the pages.)
+        if self.vis.is_some() && IOS_PAUSE_ARMED.load(Relaxed) && matches!(self.entries, Entries::Scan(_)) {
+            ios_pause();
+            self.paused = true;
+        }
+        if self.fetch.is_none()
+            && self.err.is_none()
+            && !self.done
+            && self.vis.as_ref().is_none_or(super::sizing::IosVis::all_visible)
+            && let Entries::Scan(scan) = &mut self.entries
+        {
+            self.paused = false;
+            let n = scan.fill_count(b, max)?;
+            b.clear();
+            self.done = n == 0;
+            super::scan::ROWS_FROM_INDEX_ENTRIES.fetch_add(n as u64, Relaxed);
+            ROWS_COUNTED_FROM_INDEX.fetch_add(n as u64, Relaxed);
+            return Ok(n);
+        }
+        b.clear();
+        self.fill(b, max)?;
+        let n = b.len();
+        b.clear();
+        Ok(n)
+    }
+
     fn fill(&mut self, b: &mut RowBatch, _max: usize) -> Result<()> {
         // (None pushed means done: entries whose rows are all invisible are passed over.)
         let n = b.len();

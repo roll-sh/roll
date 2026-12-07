@@ -3093,15 +3093,17 @@ impl Block {
     /// is one (user keys are prefix-free: `keys::put_bytes` ends a string with `00 01`, an
     /// integer is 8 bytes). A restart's entry stores its key whole: one whose bytes differ from
     /// those the last row's key stored itself, where it stored them, is another key; one equal
-    /// there is left to the merge, which may find it the same. It ends on the first entry
-    /// `run_rows` leaves to the merge (a deletion, a version past the snapshot, a derived value)
-    /// and after `max` rows, `pos` put there afresh (`at`: a stop a block at most, past the
+    /// there is left to the merge, which may find it the same. An index's derived entries are
+    /// rows like any other here (no value is read; `vf` is their key tail's length: one with an
+    /// empty tail, 0, stops the walk as a deletion does, and the merge decides it).
+    /// It ends on the first entry `run_rows` leaves to the merge (a deletion, a version past the
+    /// snapshot) and after `max` rows, `pos` put there afresh (`at`: a stop a block at most, past the
     /// rows of one), or past the block's end. When it took a row, the last one's user key and
     /// version go into `decided` and `decided_ts`, as `position` leaves a key: its older
     /// versions at the next block's start are passed there.
     #[inline(never)]
     pub(crate) fn run_count(&self, pos: &mut BlockPos, ts: u64, max: usize, decided: &mut Vec<u8>, decided_ts: &mut u64) -> usize {
-        debug_assert!(!self.is_cols() && !self.derived && pos.i < self.len);
+        debug_assert!(!self.is_cols() && pos.i < self.len);
         let hk = pos.key();
         if hk.len() < 8 {
             self.step(pos);
@@ -3140,7 +3142,7 @@ impl Block {
             };
             let seen = fts && own || !fts && !u64::from_be_bytes(b[p + ukn..p + unshared].try_into().unwrap()) <= ts;
             let same_tail = shared == 0 && ukn == klen && b.get(p + toff..p + klen) == Some(tail);
-            if n >= max || us & F_DERIVED != 0 || vf == 0 || !seen || same_tail {
+            if n >= max || vf == 0 || !seen || same_tail {
                 #[cfg(test)]
                 COUNT_SAME_TAIL.fetch_add(same_tail as u64, std::sync::atomic::Ordering::Relaxed);
                 p = at;

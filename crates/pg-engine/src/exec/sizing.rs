@@ -4085,6 +4085,12 @@ impl IosVis {
         Arc::new((ctx.sess.db.xids().snapshot(own), own))
     }
 
+    /// Whether every page of the heap is all-visible as the model watches it (`Fetcher::
+    /// all_visible`): `entries` then counts no fetch and reads no key.
+    pub fn all_visible(&self) -> bool {
+        self.fetcher.all_visible()
+    }
+
     /// The entries whose rows are `keys` taken (`Fetcher::index_only`).
     pub fn entries(&mut self, keys: &[&[u8]]) {
         use std::sync::atomic::Ordering::Relaxed;

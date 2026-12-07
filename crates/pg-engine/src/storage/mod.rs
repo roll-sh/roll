@@ -5499,7 +5499,7 @@ impl Scan {
 
     /// `fill_batch` for a reader that reads nothing of the rows (a bare `count(*)`): how many
     /// rows it would hand out, up to `max`, none pushed. Where the next row is the head of a
-    /// row block whose every entry is in the range and before every other source's head, the
+    /// row block (a table's, or an index's with derived values) whose every entry is in the range and before every other source's head, the
     /// block's rows after it are counted where they lie (`sst::Block::run_count`: no key made);
     /// any other row goes `fill_batch`'s way into `scratch` (up to `COUNT_SOME` at a time),
     /// counted there.
@@ -5516,7 +5516,6 @@ impl Scan {
             let bound = self.merge.bounded.then_some(self.merge.bound.as_slice());
             if let Cursor::Level { block: Some(b), pos, end, whole, .. } = &mut self.merge.sources[i]
                 && !b.is_cols()
-                && !b.derived()
                 && (*whole || end.is_empty())
                 && bound.is_none_or(|x| b.last_key().is_some_and(|l| sst::short_cmp(l, x).is_lt()))
             {
@@ -8280,7 +8279,8 @@ mod tests {
     /// its key) and come as the row-at-a-time scan (`Scan::next`) and the snapshot have them:
     /// blocks mixing derived values and stored ones, an indexed value five entries share,
     /// versions the snapshot doesn't see, deleted entries, entries written again with a value of
-    /// their own; runs stopped mid-block by the batch's room and by the range's ends.
+    /// their own; runs stopped mid-block by the batch's room and by the range's ends. Counted
+    /// alone (`fill_count`), as many.
     #[test]
     fn runs_take_derived_index_entries() {
         let dir = tempfile::tempdir().unwrap();
@@ -8336,6 +8336,22 @@ mod tests {
                     // (Past a batch's first row, derived entries come in the block's run.)
                     if max > 1 {
                         assert!(sst::DERIVED_RUN.load(Ordering::Relaxed) > before, "batches of {max}, at {ts}: no derived entry in a run");
+                    }
+                    // (Counted alone, a bare count(*)'s fill: as many, a derived block's rows
+                    // counted where they lie, `Block::run_count`.)
+                    let before = sst::COUNT_RUN.load(Ordering::Relaxed);
+                    let mut sc = s.scan_raw(&start, &end, ts);
+                    let mut counted = 0;
+                    loop {
+                        let m = sc.fill_count(&mut b, max).unwrap();
+                        if m == 0 {
+                            break;
+                        }
+                        counted += m;
+                    }
+                    assert_eq!(counted, expect.len(), "counted in fills of {max}, at {ts}, from {start:?}");
+                    if max > 1 && start.is_empty() {
+                        assert!(sst::COUNT_RUN.load(Ordering::Relaxed) > before, "fills of {max}, at {ts}: no derived entry counted in a run");
                     }
                 }
             }
