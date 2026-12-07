@@ -3824,7 +3824,8 @@ and rules (its signing rule, egress, spend limits) without holding later pushes;
 that didn't is in the answer's `failed`. The old project's networks go once nothing runs on them.
 Its domains, variables, environments and history go with it. Link keys roll apps wrote in its
 folders leave the old project first, as a transfer's do (below; a move with links is refused, so
-these are only keys a refused delete left there before); what stays is in the answer's `left_out`.
+these are only keys a refused delete left there before), as the mover; what stays is in the
+answer's `left_out`, kept to be tried again as the mover (as a transfer's are, as its offerer).
 Admin on the service, and admin on apps in the target project for a scoped token or a person's
 session (a rule on the service's id alone would match it anywhere); another owner's project is a
 403. `api.rs::a_service_moves_to_another_project`.
@@ -3862,21 +3863,26 @@ nothing moved), and in that same write:
   its bill until its new owner resumes an environment (`roll apps env -e production --resume`,
   `PUT … {paused: false}`), which loads its live deployment with the project's variables as they
   are then. A paused environment deploys nothing, from a push, a hook, a tag or a person.
-- **Its link keys leave the old project's folders**, right after the write, while the old project
-  still stands for the service (its home moves with its card, after): the keys roll apps recorded
-  writing for its links (`link_keys`: only the folder's own `no-inherit` keys linked to that
-  resource, never a key a person put there) are deleted from each environment's
-  `/services/<id>` as whoever accepts it, with roll secrets' immediate retire (#2016), so the
-  bucket, stream, queue and search credentials it issued for them end at once. Nothing reads them
-  once the service has moved, and its new project's links write their own. An accept the write
-  refuses (cancelled or expired meanwhile, a name or a route taken in the target, something new
-  on the old side) deletes nothing, so the service keeps running on working credentials. A delete
-  roll secrets refuses (the acceptor can't write the old project, it needs approval) never holds
-  the transfer: the keys stay, `left_out` counts them, the old side's trail names them and why
-  (`service.transfer_keys_left`), and they're kept (`left_link_keys`) for the service's next
-  move or delete to try again, which succeeds only where the old project still stands for it (an
-  operator's project); elsewhere whoever may write that project deletes them there. The old
-  folder itself stays: it holds the variables the service moved there, the old owner's.
+- **Its link keys leave the old project's folders**, right after the write: the keys roll apps
+  recorded writing for its links (`link_keys`: only the folder's own `no-inherit` keys linked to
+  that resource, never a key a person put there) are deleted from each environment's
+  `/services/<id>` with roll secrets' immediate retire (#2016), so the bucket, stream, queue and
+  search credentials it issued for them end at once. Nothing reads them once the service has
+  moved, and its new project's links write their own. They go **as whoever offered it**, at their
+  rights now: the offer records them as roll secrets records a maker (`operator`, `usr_…`,
+  `token:<id>`, from what rolld's gate put on the offer), and roll secrets'
+  `delete_keys_as_maker` checks those rights at the delete and audits it as `apps:move:<id>`
+  acting for them. The accepter is the other owner, whose token or session usually can't touch
+  the old project; only if the offerer may not (their rights went since, or the environment asks
+  for approval) is it tried as the accepter. An accept the write refuses (cancelled or expired
+  meanwhile, a name or a route taken in the target, something new on the old side) deletes
+  nothing, so the service keeps running on working credentials. A delete refused both ways never
+  holds the transfer: the keys stay, `left_out` counts them, the old side's trail names them and
+  why (`service.transfer_keys_left`), and they're kept (`left_link_keys`, with the offerer and
+  the refusal) to be tried again as the offerer every hour by the prune sweep, and at the
+  service's next move or delete. That record outlives the service's purge: it goes only once its
+  keys are gone. Whoever may write that project can also delete them there. The old folder itself
+  stays: it holds the variables the service moved there, the old owner's.
 - **What was its old owner's is dropped**: links either way (their own credentials go to the
   revocation queue, their branches to the branch cleanup, both retried until done), `roll://`
   references, logins (Git, registry, roll's GitHub App), deploy hooks, the image tag it followed
