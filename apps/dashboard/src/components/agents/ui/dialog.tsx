@@ -86,7 +86,13 @@ export function DialogSheet({
   const [mounted, setMounted] = useState(false);
   useLayoutEffect(() => setMounted(true), []);
   const shown = open && mounted;
-  if (shown && !origin.current && typeof window !== "undefined") origin.current = openedFrom();
+  // What had focus as it opened, for focus to go back to however it closes: Base UI gives it back
+  // only when it closed the dialog itself, not when the caller did (the palette's own Escape, a jump).
+  const opener = useRef<HTMLElement | null>(null);
+  if (shown && !origin.current && typeof window !== "undefined") {
+    origin.current = openedFrom();
+    opener.current = document.activeElement instanceof HTMLElement && document.activeElement !== document.body ? document.activeElement : null;
+  }
   if (!shown) origin.current = null;
   const popup = useRef<HTMLDivElement | null>(null);
   // A callback ref: Base UI mounts the popup a commit after `open` turns on, so an effect on `open`
@@ -121,6 +127,7 @@ export function DialogSheet({
               "outline-none transition-[scale,opacity] duration-200 ease-(--ease-drawer) data-ending-style:scale-98 data-ending-style:opacity-0 data-ending-style:duration-[170ms] data-ending-style:ease-in motion-safe:data-starting-style:scale-98 motion-safe:data-starting-style:opacity-0 motion-reduce:transition-none [-webkit-app-region:no-drag]",
               className,
             )}
+            finalFocus={() => (opener.current?.isConnected ? opener.current : true)}
             style={style}
           >
             {children}
