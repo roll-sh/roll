@@ -55,6 +55,31 @@ pub(super) fn fuzzy_better(a: &ExNode, b: &ExNode) -> bool {
     }
 }
 
+/// add_path over two paths in one order (the ORDER BY's: a Sort over the cheapest path and a
+/// path that comes sorted), compare_path_costs_fuzzily: `a` stays when `b` is more than 1%
+/// dearer in total; within 1% of each other, when `b` is more than 1% dearer to start; within
+/// that too, the cheaper.
+pub(super) fn fuzzy_better_ordered(a: &ExNode, b: &ExNode) -> bool {
+    const FUZZ: f64 = 1.01;
+    let (da, db) = (disabled_nodes(a), disabled_nodes(b));
+    if da != db {
+        return da < db;
+    }
+    if b.total_cost > a.total_cost * FUZZ {
+        return true;
+    }
+    if a.total_cost > b.total_cost * FUZZ {
+        return false;
+    }
+    if b.startup_cost > a.startup_cost * FUZZ {
+        return true;
+    }
+    if a.startup_cost > b.startup_cost * FUZZ {
+        return false;
+    }
+    cheaper(a, b)
+}
+
 /// A plan with a Gather (or Gather Merge) in it.
 pub(super) fn has_gather(n: &ExNode) -> bool {
     matches!(n.node_type, "Gather" | "Gather Merge") || n.children.iter().any(has_gather)
@@ -836,6 +861,19 @@ impl Builder<'_, '_> {
                 _ => "GroupAggregate",
             };
             a.title = format!("{mode} {base}");
+            // (A Partial Aggregate returns its states: an aggregate's column as wide as its
+            // transition type, set_pathtarget_cost_width over the partial Aggref.)
+            if mode == "Partial" {
+                let extra: i64 = aggs
+                    .iter()
+                    .enumerate()
+                    .map(|(k, x)| match crate::sql::paths::parallel::partial_state_width(x) {
+                        Some(w) => w as i64 - serial.cols.get(groups.len() + k).map_or(w as i64, |c| c.width as i64),
+                        None => 0,
+                    })
+                    .sum();
+                a.width = (a.width as i64 + extra).max(0) as u32;
+            }
             a.details.retain(|d| {
                 !matches!(d, Detail::HashAggInfo(_) | Detail::List("Group Key", _))
             });
@@ -1004,12 +1042,23 @@ impl Builder<'_, '_> {
         }
         // (add_path: fuzzily the same cost, the one in order stays.)
         let mut best: Option<ExNode> = None;
+        // (And the cheapest one in order beside an unordered best: more than 1% dearer, it
+        // stays for its pathkeys, which an ORDER BY above may take without a Sort.)
+        let mut ordered: Option<ExNode> = None;
         for f in finals {
+            if !f.order.is_empty() && ordered.as_ref().is_none_or(|o| cheaper(&f, o)) {
+                ordered = Some(f.clone());
+            }
             if best.as_ref().is_none_or(|b| fuzzy_better(&f, b)) {
                 best = Some(f);
             }
         }
-        let f = best?;
+        let mut f = best?;
+        if f.order.is_empty()
+            && let Some(o) = ordered
+        {
+            f.alt = Some(Box::new(o));
+        }
         // (Over a Gather already, the serial plan isn't parallel safe either: plain cost
         // decides.)
         par_beats(&f, serial).then_some(f)
@@ -1281,17 +1330,19 @@ thread_local! {
 
 /// Notes the plan nodes `n` shows, when `analyzed_plan` asks.
 pub(super) fn note_shown(n: &ExNode) {
-    fn walk(n: &ExNode, set: &mut std::collections::HashSet<usize>) {
-        set.extend(n.key);
-        for c in n.children.iter().chain(&n.subplans) {
-            walk(c, set);
-        }
-    }
     SHOWN_KEYS.with(|s| {
         if let Some(set) = s.borrow_mut().as_mut() {
-            walk(n, set);
+            shown_keys(n, set);
         }
     });
+}
+
+/// The plan nodes the tree `n` shows, into `set`.
+pub(super) fn shown_keys(n: &ExNode, set: &mut std::collections::HashSet<usize>) {
+    set.extend(n.key);
+    for c in n.children.iter().chain(&n.subplans) {
+        shown_keys(c, set);
+    }
 }
 
 /// The plan EXPLAIN ANALYZE runs: the statement's plan with each join group whose
@@ -1305,19 +1356,75 @@ pub fn analyzed_plan(
     ctx: &ExecCtx,
     params: &[crate::types::Value],
 ) -> Option<Arc<Plan>> {
-    fn has_alt(p: &Plan) -> bool {
-        matches!(p, Plan::Join { meta, .. } if meta.par_alt.0.is_some() || meta.ord_alt.0.is_some() || meta.ord_alt_start.0.is_some())
-            || plan_inputs(p).into_iter().any(|c| has_alt(c))
+    shown_plan(plan, hidden_rtes, o, ctx, params, true)
+}
+
+/// The plan a statement runs: `plan` with each join group whose grouping (or DISTINCT) EXPLAIN
+/// shows reading its sorted tree (`JoinMeta::ord_alt`, `ord_alt_start`) running that tree, as
+/// PostgreSQL runs the path its plan was made from. The planner keeps the group's cheapest
+/// tree as the plan and the sorted one beside it for the grouping to choose; a plain run ran
+/// the cheapest tree whatever EXPLAIN showed (a hash join under a plan shown as a presorted
+/// nested loop: other float sums than PostgreSQL's, and no early stop under a LIMIT). None:
+/// the plan as it is. (Not the parallel tree, `par_alt`: EXPLAIN ANALYZE's alone.)
+pub fn ordered_plan(plan: &Arc<Plan>, hidden_rtes: usize, ctx: &ExecCtx) -> Option<Arc<Plan>> {
+    shown_plan(plan, hidden_rtes, &super::estimate_options(), ctx, &[], false)
+}
+
+/// What binding a statement takes from one build of its EXPLAIN tree (`run_plan`).
+pub struct RunPlan {
+    /// `ordered_plan`'s: the plan to run, when it isn't the plan as planned.
+    pub plan: Option<Arc<Plan>>,
+    /// `total_and_gathers` of the plan as planned: its run's, when `plan` is None.
+    pub total: f64,
+    pub gathers: Vec<super::GatherAt>,
+}
+
+/// `ordered_plan` without an EXPLAIN build of its own: the tree shown is read off the tree a
+/// run builds for its Gathers anyway (`total_and_gathers`, the builder's same choices without
+/// the names and the text), built here once as the statement is bound; its total and Gathers
+/// come back with it, so a run of the plan as planned builds nothing more
+/// (`BoundQuery::gathers`). None, and nothing built: a plan with no sorted tree kept beside a
+/// join group's cheapest. Debug builds check the plan against `ordered_plan`'s where it is
+/// bound (`binder::Analyzed::bound_plan`).
+pub fn run_plan(plan: &Arc<Plan>, ctx: &ExecCtx) -> Option<RunPlan> {
+    if !has_alt(plan, &ordered_alts) {
+        return None;
     }
+    let mut shown = std::collections::HashSet::new();
+    let (total, gathers) = super::tree_total_gathers(plan, ctx, Some(&mut shown));
+    Some(RunPlan { plan: swapped(plan, &shown, &ordered_alts), total, gathers })
+}
+
+/// A join group's trees kept beside its plan that a run takes when EXPLAIN shows them: the
+/// sorted ones.
+fn ordered_alts(meta: &crate::sql::plan::JoinMeta) -> Vec<Arc<Plan>> {
+    [meta.ord_alt.0.clone(), meta.ord_alt_start.0.clone()].into_iter().flatten().collect()
+}
+
+fn has_alt(p: &Plan, alts: &dyn Fn(&crate::sql::plan::JoinMeta) -> Vec<Arc<Plan>>) -> bool {
+    matches!(p, Plan::Join { meta, .. } if !alts(meta).is_empty()) || plan_inputs(p).into_iter().any(|c| has_alt(c, alts))
+}
+
+/// `plan` with each join group one of whose kept trees (`alts`) the explained tree shows
+/// (`shown`: its plan nodes) running that tree. None: none is shown.
+fn swapped(
+    plan: &Arc<Plan>,
+    shown: &std::collections::HashSet<usize>,
+    alts: &dyn Fn(&crate::sql::plan::JoinMeta) -> Vec<Arc<Plan>>,
+) -> Option<Arc<Plan>> {
     fn keys(p: &Plan, out: &mut Vec<usize>) {
         out.push(addr(p));
         for c in plan_inputs(p) {
             keys(c, out);
         }
     }
-    fn swap(p: &mut Plan, shown: &std::collections::HashSet<usize>) -> bool {
+    fn swap(
+        p: &mut Plan,
+        shown: &std::collections::HashSet<usize>,
+        alts: &dyn Fn(&crate::sql::plan::JoinMeta) -> Vec<Arc<Plan>>,
+    ) -> bool {
         if let Plan::Join { meta, .. } = p {
-            for alt in [meta.par_alt.0.clone(), meta.ord_alt.0.clone(), meta.ord_alt_start.0.clone()].into_iter().flatten() {
+            for alt in alts(meta) {
                 let mut ks = Vec::new();
                 keys(&alt, &mut ks);
                 if ks.iter().any(|k| shown.contains(k)) {
@@ -1328,13 +1435,28 @@ pub fn analyzed_plan(
         }
         let mut any = false;
         for c in plan_inputs_mut(p) {
-            if has_alt(c) {
-                any |= swap(Arc::make_mut(c), shown);
+            if has_alt(c, alts) {
+                any |= swap(Arc::make_mut(c), shown, alts);
             }
         }
         any
     }
-    if !has_alt(plan) {
+    let mut p = (**plan).clone();
+    swap(&mut p, shown, alts).then(|| Arc::new(p))
+}
+
+fn shown_plan(
+    plan: &Arc<Plan>,
+    hidden_rtes: usize,
+    o: &Options,
+    ctx: &ExecCtx,
+    params: &[crate::types::Value],
+    parallel: bool,
+) -> Option<Arc<Plan>> {
+    let alts = |meta: &crate::sql::plan::JoinMeta| -> Vec<Arc<Plan>> {
+        meta.par_alt.0.clone().filter(|_| parallel).into_iter().chain(ordered_alts(meta)).collect()
+    };
+    if !has_alt(plan, &alts) {
         return None;
     }
     let mut o = o.clone();
@@ -1343,6 +1465,5 @@ pub fn analyzed_plan(
     SHOWN_KEYS.with(|s| *s.borrow_mut() = Some(Default::default()));
     let _ = explain(plan, hidden_rtes, &o, ctx, params, None, 0.0, 0.0);
     let shown = SHOWN_KEYS.with(|s| s.borrow_mut().take())?;
-    let mut p = (**plan).clone();
-    swap(&mut p, &shown).then(|| Arc::new(p))
+    swapped(plan, &shown, &alts)
 }

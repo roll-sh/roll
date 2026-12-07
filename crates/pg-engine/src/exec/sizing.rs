@@ -1731,13 +1731,14 @@ fn save_toast(
             btrees
                 .entry(toast_oid + 1)
                 .or_insert_with(|| Btree::build(toast_index_opts(), Vec::new()));
-            let heap = &heaps[&toast_oid];
+            let heap = heaps.get_mut(&toast_oid).expect("the TOAST table's heap");
             index_insert(
                 btrees,
                 heap,
                 v,
                 vec![(toast_oid + 1, toast_index_key(x.id, seq), false)],
                 tid,
+                None,
             );
         }
         out.push(x);
@@ -2436,16 +2437,33 @@ fn vis_of<'a>(xids: &'a Xids, t: &Table, ctx: &'a ExecCtx) -> Vis<'a> {
     v.with_multis(&ctx.sess.db.multis)
 }
 
-/// Add a btree entry for a new heap tuple at `tid`.
+/// Add a btree entry for a new heap tuple at `tid`. Returns the dead tuples the unique
+/// checks' heap fetches reclaimed (pgstat_update_heap_dead_tuples).
 fn index_insert(
     btrees: &mut FastMap<u32, Btree>,
-    heap: &Heap,
+    heap: &mut Heap,
     v: &Vis,
     entries: Vec<(u32, Key, bool)>,
     tid: Tid,
-) {
-    // (heap_hot_search_buffer: an entry goes when no version of its HOT chain is visible.)
-    let dead = |t: Tid| heap.chain_dead(t, v);
+    pinned: Option<u32>,
+) -> u64 {
+    // (_bt_check_unique fetches each live entry with the new entry's key from the heap,
+    // table_index_fetch_tuple_check: heapam_index_fetch_tuple prunes the entry's page first
+    // (heap_page_prune_opt), then heap_hot_search_buffer finds whether any version of its HOT
+    // chain is visible; the entry goes when none is. The prune can't take a page the
+    // statement's own scan has pinned, `pinned`: an UPDATE's row's page, whose second pin
+    // fails ConditionalLockBufferForCleanup. A row updated again then finds the page its old
+    // versions are on pruned, its freed line pointers and space reused: what puts the next
+    // moved row there.)
+    let heap = std::cell::RefCell::new(heap);
+    let reclaimed = std::cell::Cell::new(0u64);
+    let dead = |t: Tid| {
+        let mut h = heap.borrow_mut();
+        if Some(t.0) != pinned {
+            reclaimed.set(reclaimed.get() + h.prune_opt(t.0, v));
+        }
+        h.chain_dead(t, v)
+    };
     for (oid, key, unchanged) in entries {
         if let Some(bt) = btrees.get_mut(&oid) {
             bt.insert(
@@ -2458,6 +2476,7 @@ fn index_insert(
             );
         }
     }
+    reclaimed.get()
 }
 
 /// toast_save_datum / toast_delete_datum open the table's TOAST relation with
@@ -3040,6 +3059,14 @@ pub fn est_btrees_vacuumed(t: &Table, partial: &[u32], live: f64, db: &Database)
 /// Whether a version of a table too big to model has out-of-line values that go
 /// (toast_delete_datum): deleted (`new` None), or replaced by an update's new values.
 fn toast_gone(t: &Table, old: &[Value], new: Option<&[Value]>, ctx: &ExecCtx) -> bool {
+    // (Only a column of a varlena type goes out of line, `toast_layout_full`: an update that
+    // leaves each of those as it was replaces none of the old version's out-of-line values,
+    // which isn't laid out again to find them.)
+    if let Some(n) = new
+        && !t.columns.iter().enumerate().any(|(i, c)| relsize::typlen(&c.ty) == -1 && !same(n.get(i), old.get(i)))
+    {
+        return false;
+    }
     old.iter().any(may_toast)
         && layout(t, old, ctx, &HashSet::new())
             .1
@@ -3220,7 +3247,8 @@ pub fn inserted_with(
         let tid = heap.insert(key, len, xid, cid, mode);
         heap.settle_left(&v);
         let entries = entries.into_iter().map(|(o, k)| (o, k, false)).collect();
-        index_insert(btrees, heap, &v, entries, tid);
+        let reclaimed = index_insert(btrees, heap, &v, entries, tid, None);
+        super::pgstat::count_reclaimed(ctx, t.oid, reclaimed);
         gist_log(gist_logs, &gist, tid);
         // (`check_size`, without taking the lock again.)
         big = heap.versions() > max_versions();
@@ -3234,20 +3262,7 @@ pub fn inserted_with(
 
 /// The columns an index's entries depend on, each passed to `f` (one may come more than once).
 pub(crate) fn each_index_column(bix: &BoundIndex, f: &mut dyn FnMut(usize)) {
-    let mut add = |e: &Expr| {
-        e.walk(&mut |x| {
-            if let Expr::Col(i, _) = x {
-                f(*i);
-            }
-        })
-    };
-    for k in &bix.keys {
-        add(k);
-    }
-    if let Some(p) = &bix.predicate {
-        add(p);
-    }
-    for &i in &bix.index.include {
+    for &i in bix.cols() {
         f(i);
     }
 }
@@ -3255,21 +3270,8 @@ pub(crate) fn each_index_column(bix: &BoundIndex, f: &mut dyn FnMut(usize)) {
 /// Whether every column index `bix`'s entries depend on (`each_index_column`) is the same in
 /// `old` and `new`.
 fn columns_unchanged(bix: &BoundIndex, old: &[Value], new: &[Value]) -> bool {
-    let mut unchanged = true;
-    let mut check = |e: &Expr| {
-        e.walk(&mut |x| {
-            if let Expr::Col(i, _) = x {
-                unchanged &= same(old.get(*i), new.get(*i));
-            }
-        })
-    };
-    for k in &bix.keys {
-        check(k);
-    }
-    if let Some(p) = &bix.predicate {
-        check(p);
-    }
-    unchanged && bix.index.include.iter().all(|&i| same(old.get(i), new.get(i)))
+    // (`same` reads nothing else: the first column that differs answers.)
+    bix.cols().iter().all(|&i| same(old.get(i), new.get(i)))
 }
 
 fn same(a: Option<&Value>, b: Option<&Value>) -> bool {
@@ -3472,8 +3474,10 @@ pub fn updated(
         let gist = gist_entries(t.oid, indexes, new, None, ctx)?;
         let mut rf = db.relfiles.of(t.oid).write();
         let RelFiles { heaps, btrees, gist_logs, .. } = &mut *rf;
-        if let Some(heap) = heaps.get(&t.oid) {
-            index_insert(btrees, heap, &v, ents, tid);
+        if let Some(heap) = heaps.get_mut(&t.oid) {
+            // (The scan's pin on the updated row's page: its prune can't run there.)
+            let reclaimed = index_insert(btrees, heap, &v, ents, tid, kept.map(|k| k.0.0));
+            super::pgstat::count_reclaimed(ctx, t.oid, reclaimed);
         }
         gist_log(gist_logs, &gist, tid);
     }
@@ -4288,8 +4292,10 @@ pub struct Kills {
     /// The key columns of the last row returned in the first range, and keys returned
     /// since the last marking.
     at: Option<Vec<u8>>,
-    since: usize,
-    every: usize,
+    /// (u32s: `every` stops at 1024. With `pending` one word, the marker is the size it was
+    /// before `pending`: `ScanNode` holds it inline.)
+    since: u32,
+    every: u32,
     /// Every heap page all-visible when the scan began, if it was found so: no entry can
     /// be dead while that holds, so there is nothing to mark.
     visible: Option<crate::catalog::heapsim::VisWatch>,
@@ -4300,11 +4306,9 @@ pub struct Kills {
     queued: Option<(Option<Vec<u8>>, Option<Vec<u8>>)>,
     queued_once: bool,
     /// The entries its marks walked (those not LP_DEAD already: what _bt_readpage returns,
-    /// idx_tup_read), the rows the scan reported (`passed`, `rows_read`), and the entries
+    /// idx_tup_read) less the rows the scan reported (`passed`, `rows_read`) and the entries
     /// past those rows it has counted (`take_read`).
-    walked: u64,
-    rows: u64,
-    counted: u64,
+    pending: i64,
 }
 
 impl Kills {
@@ -4337,7 +4341,7 @@ impl Kills {
             .then(|| ctx.txn.borrow().xid_if_assigned());
         let strip = |k: &[u8]| k.strip_prefix(prefix).map(<[u8]>::to_vec);
         let ranges = ranges.iter().map(|(lo, hi)| (strip(lo), strip(hi))).collect();
-        let mut k = Kills { db: ctx.sess.db.clone(), table, index, prefix: prefix.to_vec(), temp, rev, ranges, from: None, at: None, since: 0, every: 1, visible, queued: None, queued_once: false, walked: 0, rows: 0, counted: 0 };
+        let mut k = Kills { db: ctx.sess.db.clone(), table, index, prefix: prefix.to_vec(), temp, rev, ranges, from: None, at: None, since: 0, every: 1, visible, queued: None, queued_once: false, pending: 0 };
         k.from = k.start();
         Some(k)
     }
@@ -4372,7 +4376,7 @@ impl Kills {
                 k.since = 0;
                 k.every = 1;
                 k.queued_once = false;
-                (k.walked, k.rows, k.counted) = (0, 0, 0);
+                k.pending = 0;
                 if k.temp.is_some() {
                     k.temp = Some(ctx.txn.borrow().xid_if_assigned());
                 }
@@ -4404,7 +4408,7 @@ impl Kills {
     /// A row whose entry's key columns are `key` (a storage key, the index's prefix first)
     /// comes out: the entries before it were passed.
     pub fn passed(&mut self, key: &[u8]) {
-        self.rows += 1;
+        self.pending -= 1;
         if self.visible.as_ref().is_some_and(crate::catalog::heapsim::VisWatch::holds) {
             return;
         }
@@ -4481,7 +4485,7 @@ impl Kills {
 
     /// `n` rows the scan returned without `passed` (a parallel scan's chunks').
     pub fn rows_read(&mut self, n: u64) {
-        self.rows += n;
+        self.pending -= n as i64;
     }
 
     /// The index tuples its marks walked past the rows the scan returned, not taken yet:
@@ -4489,9 +4493,9 @@ impl Kills {
     /// new ones), which PostgreSQL's index scan reads and counts in idx_tup_read too. (The
     /// rows whose entries no mark has walked yet count against them: never more than were.)
     pub fn take_read(&mut self) -> u64 {
-        let n = self.walked.saturating_sub(self.rows).saturating_sub(self.counted);
-        self.counted += n;
-        n
+        let n = self.pending.max(0);
+        self.pending -= n;
+        n as u64
     }
 
     /// Nothing left to mark: dropping it now or later does nothing (a scan that ended,
@@ -4515,7 +4519,7 @@ impl Kills {
             None => Vis::new(xids).with_multis(&self.db.multis),
         };
         let walked = mark_passed(&self.db, self.table, self.index, &v, &[(lo.as_deref(), hi.as_deref())], true, false);
-        self.walked += walked.map_or(0, |e| e.len() as u64);
+        self.pending += walked.map_or(0, |e| e.len() as i64);
     }
 }
 
@@ -7171,7 +7175,7 @@ impl CopyLoad {
                     };
                     tids.push(heap.insert(&p.key, p.len, xid, cid, mode));
                 }
-                let Some(heap) = heaps.get(&table) else {
+                let Some(heap) = heaps.get_mut(&table) else {
                     return;
                 };
                 if wait {
@@ -7188,7 +7192,10 @@ impl CopyLoad {
                     }
                 } else {
                     let entries = p.entries.into_iter().map(|(o, k)| (o, k, false)).collect();
-                    index_insert(btrees, heap, &v, entries, tids[i]);
+                    let reclaimed = index_insert(btrees, heap, &v, entries, tids[i], None);
+                    if let Some(ctx) = ctx {
+                        super::pgstat::count_reclaimed(ctx, table, reclaimed);
+                    }
                 }
                 gist_log(gist_logs, &p.gist, tids[i]);
                 keys.push(p.key);

@@ -1,0 +1,253 @@
+> CREATE TABLE a362_rk (id int, s smallint, b bigint, n numeric(12,2), m numeric, f float8)
+-- CREATE TABLE
+
+> INSERT INTO a362_rk
+>   SELECT i, (i % 300)::smallint, i::bigint * 1000003, (i % 1000) / 4.0, CASE WHEN i % 7 = 0 THEN NULL ELSE i / 3.0 END, i / 8.0
+>   FROM generate_series(1, 5000) i
+-- INSERT 0 5000
+
+> INSERT INTO a362_rk VALUES (NULL, NULL, NULL, NULL, NULL, NULL), (0, 0, 0, 0, 0, 0), (-7, -7, -7, -7.50, -7.5, -7.5)
+-- INSERT 0 3
+
+> ANALYZE a362_rk
+-- ANALYZE
+
+> SELECT id, id + 1 AS a, id - 10 AS b, id * 3 AS c, id % 7 AS d, s + s AS e, s * id AS f, b % 97 AS g, b + id AS h, id - b AS i
+> FROM a362_rk WHERE id IN (1, 2, 299, 4999, 5000, 0, -7) OR id IS NULL ORDER BY id
+id:int4 | a:int4 | b:int4 | c:int4 | d:int4 | e:int2 | f:int4 | g:int8 | h:int8 | i:int8
+-7 | -6 | -17 | -21 | 0 | -14 | 49 | -7 | -14 | 0
+0 | 1 | -10 | 0 | 0 | 0 | 0 | 0 | 0 | 0
+1 | 2 | -9 | 3 | 1 | 2 | 1 | 30 | 1000004 | -1000002
+2 | 3 | -8 | 6 | 2 | 4 | 4 | 60 | 2000008 | -2000004
+299 | 300 | 289 | 897 | 5 | 598 | 89401 | 46 | 299001196 | -299000598
+4999 | 5000 | 4989 | 14997 | 1 | 398 | 994801 | 8 | 4999019996 | -4999009998
+5000 | 5001 | 4990 | 15000 | 2 | 400 | 1000000 | 38 | 5000020000 | -5000010000
+NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL
+-- SELECT 8
+
+> SELECT f, id % 10 AS a, id % 7 AS b, id * 2 AS c, n * 2 AS d FROM a362_rk WHERE id IN (1, 2, 299, 4999, 5000, 0, -7) ORDER BY 2, 3, 1
+f:float8 | a:int4 | b:int4 | c:int4 | d:numeric
+-7.5 | -7 | 0 | -14 | -15.00
+0 | 0 | 0 | 0 | 0.00
+625 | 0 | 2 | 10000 | 0.00
+0.125 | 1 | 1 | 2 | 0.50
+0.25 | 2 | 2 | 4 | 1.00
+624.875 | 9 | 1 | 9998 | 499.50
+37.375 | 9 | 5 | 598 | 149.50
+-- SELECT 7
+
+> SELECT count(*), sum(a), sum(b), sum(c), sum(d) FROM (SELECT f, id % 10 AS a, id % 7 AS b, id * 2 AS c, n * 2 AS d FROM a362_rk OFFSET 0) p
+count:int8 | sum:int8 | sum:int8 | sum:int8 | sum:numeric
+5003 | 22493 | 14997 | 25004986 | 1248735.00
+-- SELECT 1
+
+> SELECT pg_typeof(id + 1), pg_typeof(s + s), pg_typeof(s * id), pg_typeof(b % 97), pg_typeof(b + id), pg_typeof(n * 2), pg_typeof(n + m) FROM a362_rk LIMIT 1
+pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype
+integer | smallint | integer | bigint | bigint | numeric | numeric
+-- SELECT 1
+
+> SELECT id, n * 2 AS a, n + 1 AS b, n - 0.005 AS c, n * n AS d, m + n AS e, m * 3 AS f, n * id AS g
+> FROM a362_rk WHERE id IN (1, 2, 7, 333, 4999, 0, -7) OR id IS NULL ORDER BY id
+id:int4 | a:numeric | b:numeric | c:numeric | d:numeric | e:numeric | f:numeric | g:numeric
+-7 | -15.00 | -6.50 | -7.505 | 56.2500 | -15.00 | -22.5 | 52.50
+0 | 0.00 | 1.00 | -0.005 | 0.0000 | 0.00 | 0 | 0.00
+1 | 0.50 | 1.25 | 0.245 | 0.0625 | 0.58333333333333333333 | 0.99999999999999999999 | 0.25
+2 | 1.00 | 1.50 | 0.495 | 0.2500 | 1.16666666666666666667 | 2.00000000000000000001 | 1.00
+7 | 3.50 | 2.75 | 1.745 | 3.0625 | NULL | NULL | 12.25
+333 | 166.50 | 84.25 | 83.245 | 6930.5625 | 194.2500000000000000 | 333.0000000000000000 | 27722.25
+4999 | 499.50 | 250.75 | 249.745 | 62375.0625 | 1916.0833333333333333 | 4998.9999999999999999 | 1248500.25
+NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL
+-- SELECT 8
+
+> SELECT count(*), sum(id % 7), sum(id * 3 - s), sum(b % 97), sum(n * 2), sum(m + n), md5(string_agg((id % 11)::text || '/' || (n * 3)::text, ',' ORDER BY id)) FROM a362_rk
+count:int8 | sum:int8 | sum:int8 | sum:numeric | sum:numeric | sum:numeric | md5:text
+5003 | 14997 | 36769786 | 240027 | 1248735.00 | 4107068.75000000000000000000 | b9694383d5e0f79d44bbc1fc8cdde54f
+-- SELECT 1
+
+> SELECT id % 7 AS k, count(*), sum(id), min(n), max(b) FROM a362_rk GROUP BY 1 ORDER BY 1
+k:int4 | count:int8 | sum:int8 | min:numeric | max:int8
+0 | 716 | 1786778 | -7.50 | 4998014994
+1 | 715 | 1787500 | 0.25 | 4999014997
+2 | 715 | 1788215 | 0.00 | 5000015000
+3 | 714 | 1783929 | 0.00 | 4994014982
+4 | 714 | 1784643 | 0.00 | 4995014985
+5 | 714 | 1785357 | 0.00 | 4996014988
+6 | 714 | 1786071 | 0.00 | 4997014991
+NULL | 1 | NULL | NULL | NULL
+-- SELECT 8
+
+> SELECT s % 4 AS k, id % 3 AS l, count(*), sum(f) FROM a362_rk GROUP BY 1, 2 ORDER BY 1, 2
+k:int4 | l:int4 | count:int8 | sum:float8
+-3 | -1 | 1 | -7.5
+0 | 0 | 417 | 130104
+0 | 1 | 417 | 130312.5
+0 | 2 | 417 | 130521
+1 | 0 | 416 | 129948
+1 | 1 | 417 | 130156.125
+1 | 2 | 417 | 130364.625
+2 | 0 | 417 | 130416.75
+2 | 1 | 416 | 130000
+2 | 2 | 417 | 130208.25
+3 | 0 | 417 | 130260.375
+3 | 1 | 417 | 130468.875
+3 | 2 | 416 | 130052
+NULL | NULL | 1 | NULL
+-- SELECT 14
+
+> SELECT n * 2 AS k, count(*) FROM a362_rk WHERE id % 250 < 3 GROUP BY 1 ORDER BY 1 LIMIT 12
+k:numeric | count:int8
+-15.00 | 1
+0.00 | 6
+0.50 | 5
+1.00 | 5
+125.00 | 5
+125.50 | 5
+126.00 | 5
+250.00 | 5
+250.50 | 5
+251.00 | 5
+375.00 | 5
+375.50 | 5
+-- SELECT 12
+
+> SELECT count(*), sum(c) FROM (SELECT b % 1000 AS k, count(*) AS c FROM a362_rk GROUP BY 1) g
+count:int8 | sum:numeric
+1002 | 5003
+-- SELECT 1
+
+> SELECT s % 4 AS k, id % 3 AS l, count(*), md5(string_agg(id::text, ',')) FROM a362_rk GROUP BY 1, 2 ORDER BY 1, 2
+k:int4 | l:int4 | count:int8 | md5:text
+-3 | -1 | 1 | 74687a12d3915d3c4d83f1af7b3683d5
+0 | 0 | 417 | 2b5dd2e17f07b5a3edf6ab601db650d7
+0 | 1 | 417 | 0f436afbae177ef5c1743e3d03b94938
+0 | 2 | 417 | 13294a99a161e7b0b09e8eaf1ed5ffe2
+1 | 0 | 416 | a8c2b8ceaba016c92ad315ef57c5c47f
+1 | 1 | 417 | 4a345112b95ba99c15d18931aba1544e
+1 | 2 | 417 | b276779753806d90d27ac43ad4a7db65
+2 | 0 | 417 | a0b8345453ef7196d0968ac5a38fae60
+2 | 1 | 416 | d4317b443308c8e2c3a534b9141039f6
+2 | 2 | 417 | 3088bff8698bccf196182917c1cc77aa
+3 | 0 | 417 | 96334cf30ce40395b9f950ad385b6f9a
+3 | 1 | 417 | ce8282d43377a83ed9e731553646afec
+3 | 2 | 416 | 27bfdd64e9a2c3b4fd4dffc0e447bf4d
+NULL | NULL | 1 | NULL
+-- SELECT 14
+
+> SELECT n * 2 AS k, id % 2 AS l, count(*), md5(string_agg(id::text, ',')) FROM a362_rk WHERE id % 250 < 3 GROUP BY 1, 2 ORDER BY 1, 2 LIMIT 12
+k:numeric | l:int4 | count:int8 | md5:text
+-15.00 | -1 | 1 | 74687a12d3915d3c4d83f1af7b3683d5
+0.00 | 0 | 6 | adb3b48e0cd214ba17eb0584d2653161
+0.50 | 1 | 5 | d7c9600dfe02537f778ab1516469683a
+1.00 | 0 | 5 | 9ffb226f8bf1cb6e4d6940cfa069429d
+125.00 | 0 | 5 | 16b240f291c184b61c4b811fcb2985fe
+125.50 | 1 | 5 | 23a3a637e5364a01a4654916064af73b
+126.00 | 0 | 5 | d65a76c39a8a4e3a7d2deb56688c7ff4
+250.00 | 0 | 5 | 1c8fd7371a822bc2404cebdc09a86711
+250.50 | 1 | 5 | 1b32660d27d50d5aa55a0b8dfdbddbd4
+251.00 | 0 | 5 | 1e11b181d595b9c8621ca459d7f0e666
+375.00 | 0 | 5 | 56cc74f3df707337b1b99c490d2ea515
+375.50 | 1 | 5 | 4cf76ad53e35abf152aea06bf0243349
+-- SELECT 12
+
+> SELECT id FROM a362_rk ORDER BY id % 10, f DESC LIMIT 12
+id:int4
+-7
+5000
+4990
+4980
+4970
+4960
+4950
+4940
+4930
+4920
+4910
+4900
+-- SELECT 12
+
+> SELECT id, s FROM a362_rk ORDER BY s * 2 DESC NULLS LAST, id % 5, id LIMIT 12
+id:int4 | s:int2
+299 | 299
+599 | 299
+899 | 299
+1199 | 299
+1499 | 299
+1799 | 299
+2099 | 299
+2399 | 299
+2699 | 299
+2999 | 299
+3299 | 299
+3599 | 299
+-- SELECT 12
+
+> SELECT count(*), md5(string_agg(id::text, ',')) FROM (SELECT id FROM a362_rk ORDER BY id % 13, n * 2 DESC, id) o
+count:int8 | md5:text
+5003 | 9532a0d55f6d1b74d34359a5f753e596
+-- SELECT 1
+
+> SET work_mem = '64kB'
+-- SET
+
+> SELECT count(*), md5(string_agg(id::text, ',')) FROM (SELECT id FROM a362_rk ORDER BY id % 13, n * 2 DESC, id) o
+count:int8 | md5:text
+5003 | 9532a0d55f6d1b74d34359a5f753e596
+-- SELECT 1
+
+> SELECT id % 7 AS k, count(*), sum(id) FROM a362_rk GROUP BY 1 ORDER BY 1
+k:int4 | count:int8 | sum:int8
+0 | 716 | 1786778
+1 | 715 | 1787500
+2 | 715 | 1788215
+3 | 714 | 1783929
+4 | 714 | 1784643
+5 | 714 | 1785357
+6 | 714 | 1786071
+NULL | 1 | NULL
+-- SELECT 8
+
+> SELECT count(*), sum(c), sum(k), sum(l) FROM (SELECT b % 1000 AS k, id % 2 AS l, count(*) AS c FROM a362_rk GROUP BY 1, 2) g
+count:int8 | sum:numeric | sum:numeric | sum:int8
+1002 | 5003 | 499493 | 499
+-- SELECT 1
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT b % 1000 AS k, id % 2 AS l, count(*) AS c FROM a362_rk GROUP BY 1, 2
+QUERY PLAN:text
+HashAggregate (actual rows=1002.00 loops=1)
+  Group Key: (b % '1000'::bigint), (id % 2)
+  Batches: 5  Memory Usage: 137kB  Disk Usage: 200kB
+  ->  Seq Scan on a362_rk (actual rows=5003.00 loops=1)
+-- EXPLAIN
+
+> RESET work_mem
+-- RESET
+
+> SELECT id % (id - 3) FROM a362_rk WHERE id BETWEEN 1 AND 5 ORDER BY id
+ERROR 22012: division by zero
+
+> SELECT id, 10 % s FROM a362_rk WHERE id BETWEEN 298 AND 301 ORDER BY id
+ERROR 22012: division by zero
+
+> SELECT id * 1000000 FROM a362_rk WHERE id > 4990 ORDER BY id
+ERROR 22003: integer out of range
+
+> SELECT s * s FROM a362_rk WHERE id BETWEEN 180 AND 185 ORDER BY id
+ERROR 22003: smallint out of range
+
+> SELECT b * b FROM a362_rk WHERE id > 4000 ORDER BY id LIMIT 3
+ERROR 22003: bigint out of range
+
+> SELECT id % (id - 3) AS k, count(*) FROM a362_rk WHERE id BETWEEN 1 AND 5 GROUP BY 1
+ERROR 22012: division by zero
+
+> SELECT id FROM a362_rk WHERE id BETWEEN 1 AND 5 ORDER BY 7 % (id - 3), id
+ERROR 22012: division by zero
+
+> SELECT (-2147483647 - id) % -1, -2147483648 % (id - 2) FROM a362_rk WHERE id = 1
+?column?:int4 | ?column?:int4
+0 | 0
+-- SELECT 1
+
+> DROP TABLE a362_rk
+-- DROP TABLE
+

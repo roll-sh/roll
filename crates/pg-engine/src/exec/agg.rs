@@ -2917,6 +2917,9 @@ pub struct AggNode {
     spent: Option<BoxNode>,
     /// `partial_run` refused this node's input (`partial_run`).
     no_parts: std::cell::Cell<bool>,
+    /// The grouping keys that are arithmetic over the row, as kernels (`nodes::arith_kernels`),
+    /// made at the first run and kept for the next ones (a correlated SubPlan's).
+    key_kernels: std::cell::OnceCell<Option<Box<[Option<super::kernel::K>]>>>,
     /// Whether its input was offered to `nodes::whole_scan` (once: the node it gave stays).
     whole_tried: std::cell::Cell<bool>,
     /// The plan the node's input and expressions are of when they aren't `plan`'s: the same
@@ -2943,6 +2946,7 @@ impl AggNode {
             stream: None,
             spent: None,
             no_parts: std::cell::Cell::new(false),
+            key_kernels: std::cell::OnceCell::new(),
             whole_tried: std::cell::Cell::new(false),
             narrow: None,
         }
@@ -3545,6 +3549,10 @@ impl AggNode {
                     input = super::nodes::whole_scan(self.plan.as_deref(), input, ctx);
                 }
                 input.read_whole(ctx);
+                // (And in the input's order, row by row: a sequential scan's from its chunks.
+                // At the table's width: made of the columns read alone and widened again here,
+                // the 100,000-group query below took 2.61 G against 2.54 G.)
+                super::nodes::read_in_chunks(&mut input, ctx)?;
             }
             // (A batch of spilled rows being aggregated.)
             let mut batch: Option<super::hashspill::Batch> = None;
@@ -3598,6 +3606,9 @@ impl AggNode {
             }
             // (The key is made in one vector, copied only for a new group.)
             let mut key: Vec<Value> = Vec::with_capacity(self.groups.len());
+            // (Keys that are arithmetic over the row: by kernels, `a % 100000` at a tenth of
+            // `eval`'s cost.)
+            let key_kernels = self.key_kernels.get_or_init(|| super::nodes::arith_kernels(self.groups.iter()));
             // (A part's group: its key and states, `GroupsIter::next`.)
             let (mut part_key, mut part_states) = (Vec::new(), Vec::new());
             loop {
@@ -3689,8 +3700,17 @@ impl AggNode {
                 };
                 ctx.check()?;
                 key.clear();
-                for g in &self.groups {
-                    key.push(eval(g, &row, ctx)?);
+                match key_kernels {
+                    None => {
+                        for g in &self.groups {
+                            key.push(eval(g, &row, ctx)?);
+                        }
+                    }
+                    Some(ks) => {
+                        for (g, k) in self.groups.iter().zip(ks.iter()) {
+                            key.push(super::nodes::eval_with(k.as_ref(), g, &row, ctx)?);
+                        }
+                    }
                 }
                 let again = match last_on {
                     true => last.filter(|&g| !key.is_empty() && groups[g].0 == key),
@@ -4156,8 +4176,12 @@ impl AggNode {
         if sorted.is_empty() || sorted.len() > order.len() {
             return false;
         }
+        // (Or a column equal to the group key in every row: a nested loop's outer column the
+        // inner side's index condition equates with it.)
+        let equal = input.equal_cols();
         let in_order = sorted.iter().zip(&order).all(|(&(g, desc, nf), &(col, idesc, inf))| {
-            matches!(self.groups.get(g), Some(crate::sql::expr::Expr::Col(c, _)) if *c == col)
+            matches!(self.groups.get(g), Some(crate::sql::expr::Expr::Col(c, _))
+                if *c == col || equal.contains(&(*c, col)) || equal.contains(&(col, *c)))
                 && desc == idesc
                 && nf == inf
         });

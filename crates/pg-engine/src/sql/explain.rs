@@ -7,7 +7,7 @@
 
 mod parallel;
 mod overexplain;
-pub use parallel::analyzed_plan;
+pub use parallel::{RunPlan, analyzed_plan, ordered_plan, run_plan};
 pub(crate) mod pwagg;
 
 use super::binder::ast::{const_str, inner, with_pos};
@@ -530,6 +530,8 @@ struct ExNode {
     win_seq: usize,
     /// A CTE Scan: its CTE's id (its tuplestore's counters, `exec::cte_key`).
     cte_id: Option<usize>,
+    /// A Seq Scan of a table: the table (0: not one). For `gather_nodes`.
+    seq_rel: u32,
     /// An Append member's columns as a node above names them (a set operation's sort).
     out_names: Vec<String>,
     node_type: &'static str,
@@ -6160,8 +6162,20 @@ impl Builder<'_, '_> {
                     // (cost_subqueryscan charges cpu_tuple_cost a row unless the query reads
                     // the subquery's columns as they are, trivial_pathtarget; setrefs drops
                     // the scan either way when it returns the physical target list. Taken
-                    // here when the query reads none of them: `count(*)` over it.)
-                    if self.needed.get(&key).is_some_and(|m| !m.is_empty() && m.iter().all(|x| !x)) {
+                    // here when the query reads none of them (`count(*)` over it), or not
+                    // those the planner made NULLs for that (remove_unused_subquery_outputs:
+                    // a window function nothing reads, `paths::unused`). Not modelled: a
+                    // plain column left unread, and columns all read in another order than
+                    // the subquery's, are charged by PostgreSQL too.)
+                    let unread = self.needed.get(&key).is_some_and(|m| {
+                        !m.is_empty()
+                            && (m.iter().all(|x| !x)
+                                || matches!(&**input, Plan::Project { exprs, .. }
+                                    if exprs.len() == cols.len()
+                                        && exprs.iter().zip(m).any(|(e, x)| !x && matches!(e, Expr::Const(Value::Null, _)))
+                                        && exprs.iter().zip(m).all(|(e, x)| *x || matches!(e, Expr::Const(Value::Null, _)))))
+                    });
+                    if unread {
                         let x = b.node.rows * costs::CPU_TUPLE_COST;
                         b.node.total_cost += x;
                         b.node.hidden_cost += x;
@@ -6749,6 +6763,14 @@ impl Builder<'_, '_> {
                         Some(r) => self.fold_filter(c, &r, key, false),
                         // (Every clause a run condition: the subquery's scan stays when it
                         // projects.)
+                        // (Under a node that takes the scan's physical target list it is
+                        // trivial after all, its charge made: the Project arm's twin.)
+                        None if self.sub_alias.is_some() && !self.trivial_subquery(input, key) && PHYSICAL_TLIST.get() == key => {
+                            let x = c.node.rows * costs::CPU_TUPLE_COST;
+                            c.node.total_cost += x;
+                            c.node.hidden_cost += x;
+                            c
+                        }
                         None if self.sub_alias.is_some() && !self.trivial_subquery(input, key) => {
                             self.subquery_scan(c, key)
                         }
@@ -7513,9 +7535,43 @@ impl Builder<'_, '_> {
                     && !under_filter
                     && !self.trivial_subquery(p, addr(p))
                 {
-                    let saved = self.sub_alias.replace(info);
-                    let b = self.subquery_scan(built, addr(p));
+                    // (Under a node that takes its input's physical target list, the scan
+                    // returns the subquery's columns as they are and is trivial after all.
+                    // Its charge was made before that: cost_subqueryscan's "edge cases where
+                    // createplan.c will apply a different targetlist".)
+                    if PHYSICAL_TLIST.get() == addr(p) {
+                        let mut built = built;
+                        let x = built.node.rows * costs::CPU_TUPLE_COST;
+                        built.node.total_cost += x;
+                        built.node.hidden_cost += x;
+                        return built;
+                    }
+                    // (Above its scan the columns are the subquery's own, by its alias: the
+                    // order its rows come in too, convert_subquery_pathkeys.)
+                    let names: Vec<Name> = info.1.iter().map(|col| Name::col(&info.0, col)).collect();
+                    let renamed = names.len() == built.exported.len();
+                    let needed = self.needed.get(&addr(p)).cloned();
+                    let order = renamed.then(|| {
+                        let map: Vec<usize> = (0..names.len()).collect();
+                        self.subquery_order(&built, &map, &names, None, needed.as_ref())
+                    });
+                    let saved = self.sub_alias.replace(info.clone());
+                    let mut b = self.subquery_scan(built, addr(p));
                     self.sub_alias = saved;
+                    if let Some(order) = order {
+                        self.whole_vars.insert(quote_ident(&info.0), info.1.len());
+                        b.node.order = order;
+                        if self.o.verbose {
+                            b.node.output = names
+                                .iter()
+                                .enumerate()
+                                .filter(|(i, _)| needed.as_ref().is_none_or(|m| m.get(*i).copied().unwrap_or(true)))
+                                .map(|(_, n)| self.pick(n, Cx::Output))
+                                .collect();
+                        }
+                        b.internal = names.clone();
+                        b.exported = names;
+                    }
                     return b;
                 }
                 built
@@ -8251,7 +8307,7 @@ impl Builder<'_, '_> {
                         rest.push(*a);
                     }
                     for x in extra {
-                        if parallel::fuzzy_better(&x, &n) {
+                        if parallel::fuzzy_better_ordered(&x, &n) {
                             rest.push(std::mem::replace(&mut n, x));
                         } else {
                             rest.push(x);
@@ -8470,6 +8526,20 @@ impl Builder<'_, '_> {
                             f.key = Some(k);
                         }
                     }
+                }
+                // (add_path at the ordered relation: its Sort is costed for the rows the LIMIT
+                // reads (limit_tuples), and a path already in that order that is more than 1%
+                // dearer in total than it and no more than 1% sooner to start is dominated:
+                // the LIMIT doesn't get to take it for its low start.)
+                if count > 0.0
+                    && off >= 0.0
+                    && forms[0].node_type == "Sort"
+                    && let Some(below) = forms[0].children.first()
+                {
+                    let (st, tot) = costs::sort_cost(below.total_cost, below.rows, below.width, Some(count + off));
+                    let first = forms.remove(0);
+                    forms.retain(|f| f.order.is_empty() || !(f.total_cost > tot * 1.01 && st <= f.startup_cost * 1.01));
+                    forms.insert(0, first);
                 }
                 forms.extend(serial);
                 // (A Gather Merge of sorted partial plans: also as create_ordered_paths
@@ -8861,12 +8931,61 @@ impl Builder<'_, '_> {
                     // (A semi join's side made unique is sorted whole, its input's order
                     // unused: create_unique_path costs cost_sort without pathkeys and
                     // create_unique_plan sorts.)
-                    for o in c.node.order.iter().filter(|_| !semi_unique) {
-                        let base = presorted_name(o);
-                        if names.contains(&base) && !ord.iter().any(|k| presorted_name(k) == base) {
-                            ord.push(o.clone());
-                        } else {
-                            break;
+                    // (A key of the input's order by its own name, or by the name of a column
+                    // equal to it in every row, `ExNode::order_eq`: a join's other side's.)
+                    let keys_in_order = |node: &ExNode| -> Vec<String> {
+                        let mut out: Vec<String> = Vec::new();
+                        for (oi, o) in node.order.iter().enumerate() {
+                            let own = Some(o).filter(|o| names.contains(&presorted_name(o)));
+                            let eq = || node.order_eq.get(oi).and_then(|e| e.iter().find(|x| names.contains(&presorted_name(x))));
+                            match own.or_else(eq) {
+                                Some(k) if !out.iter().any(|x| presorted_name(x) == presorted_name(k)) => out.push(k.clone()),
+                                _ => break,
+                            }
+                        }
+                        out
+                    };
+                    if !semi_unique {
+                        ord = keys_in_order(&c.node);
+                    }
+                    // (create_distinct_paths reads every path of the input relation: a join
+                    // group's tree that comes in the keys' order (`JoinMeta::ord_alt`, kept by
+                    // the search for the DISTINCT) under the Unique as it is, when that costs
+                    // less than the cheapest tree sorted. The hashed form stays over the
+                    // cheapest.)
+                    let mut sorted_tree: Option<ExNode> = None;
+                    if !semi_unique && ord.is_empty() {
+                        let cols: Vec<Expr> = (0..c.exported.len()).map(|i| Expr::Col(i, DataType::Unknown)).collect();
+                        let mut limit = costs::sort_cost(c.node.total_cost, c.node.rows, c.node.width, None).1;
+                        let inc = crate::sql::paths::Gucs::read(self.ctx).incremental_sort;
+                        for a in self.ord_alt_nodes(input, &cols, &[], &c) {
+                            // (In the order of all the keys as it is; of the first of them
+                            // under an Incremental Sort, costed as the node below is.)
+                            let pre = keys_in_order(&a);
+                            let total = if pre.len() == names.len() {
+                                a.total_cost
+                            } else if !pre.is_empty() && inc {
+                                let pre_cols: Vec<ColInfo> = pre
+                                    .iter()
+                                    .filter_map(|k| named.iter().find(|x| x.1 == presorted_name(k)).map(|x| x.0))
+                                    .filter_map(|i| a.cols.get(i).cloned())
+                                    .collect();
+                                let ng = if pre_cols.len() < pre.len() || pre_cols.iter().any(|x| x.var.is_none()) {
+                                    a.rows.clamp(1.0, costs::DEFAULT_NUM_DISTINCT)
+                                } else {
+                                    self.num_groups(&pre_cols, a.rows)
+                                };
+                                costs::incremental_sort_cost(a.startup_cost, a.total_cost, a.rows, a.width, ng, None).1
+                            } else {
+                                continue;
+                            };
+                            if total < limit && parallel::disabled_nodes(&a) <= parallel::disabled_nodes(&c.node) {
+                                limit = total;
+                                sorted_tree = Some(a);
+                            }
+                        }
+                        if let Some(a) = &sorted_tree {
+                            ord = keys_in_order(a);
                         }
                     }
                     // An append relation whose members all come in an order the keys
@@ -8908,7 +9027,7 @@ impl Builder<'_, '_> {
                     ord.extend(rest);
                     let g = crate::sql::paths::Gucs::read(self.ctx);
                     let merged_none = merged.is_none();
-                    let mut input_node = merged.unwrap_or_else(|| c.node.clone());
+                    let mut input_node = merged.or(sorted_tree).unwrap_or_else(|| c.node.clone());
                     if physical {
                         input_node.output = exact_out.clone();
                     }
@@ -13074,7 +13193,11 @@ impl Builder<'_, '_> {
                 n.operation = Some("Select");
                 n
             }
-            _ => ExNode::new("Seq Scan"),
+            _ => {
+                let mut n = ExNode::new("Seq Scan");
+                n.seq_rel = t.oid;
+                n
+            }
         };
         let schema = self.ctx.catalog().schema_name(t.schema).to_string();
         self.target(
@@ -14051,8 +14174,9 @@ impl Builder<'_, '_> {
                 n.children.push(child.child("Subquery"));
                 c.node = n;
                 }
-                // (Above it, its columns are the subquery's.)
-                if setop && sub.is_some() {
+                // (Above it, its columns are the subquery's: a set operation's, and a
+                // subquery of windows' whose scan is made here.)
+                if sub.is_some() {
                     c.internal = names.clone();
                     c.exported = names;
                 }
@@ -14143,7 +14267,15 @@ impl Builder<'_, '_> {
             key_ids.extend(sq.iter().map(|s| s.id));
         }
         let saved_keys = std::mem::replace(&mut self.key_sub_ids, key_ids);
-        let mut c = self.node(input);
+        let mut c = {
+            // (A plain aggregate reading its input as it comes: with group keys, or an
+            // aggregate's own DISTINCT or ORDER BY, a Sort may stand between, which asks for
+            // a small target list, CP_SMALL_TLIST; a hashed grouping on plain columns would
+            // take the physical one too, which isn't known here yet.)
+            let physical = groups.is_empty() && sets.is_none() && !aggs.iter().any(|a| a.distinct || !a.order_by.is_empty());
+            let _physical = crate::scoped::set(&PHYSICAL_TLIST, if physical { addr(input) } else { 0 }, "explain::PHYSICAL_TLIST");
+            self.node(input)
+        };
         self.agg_input = saved_input;
         // (The join group's tree sorted on some group keys, `JoinMeta::ord_alt`: an input
         // of the sorted grouping too.)
@@ -15647,8 +15779,14 @@ impl Builder<'_, '_> {
                 forms.push(*a);
             }
             if f.order.is_empty() {
-                let sorted: Vec<&ExNode> =
-                    std::iter::once(&serial).chain(forms.iter()).filter(|x| !x.order.is_empty()).collect();
+                // (Its own form in order, a Finalize GroupAggregate over a Gather Merge, among
+                // them.)
+                let own = f.alt.take();
+                let sorted: Vec<&ExNode> = std::iter::once(&serial)
+                    .chain(forms.iter())
+                    .chain(own.as_deref())
+                    .filter(|x| !x.order.is_empty())
+                    .collect();
                 let total = sorted.iter().copied().reduce(|b, x| if parallel::cheaper(x, b) { x } else { b });
                 let start = sorted.iter().copied().reduce(|b, x| {
                     if (parallel::disabled_nodes(x), x.startup_cost) < (parallel::disabled_nodes(b), b.startup_cost) {
@@ -17673,6 +17811,29 @@ impl Builder<'_, '_> {
                     }
                 }
             }
+            // (An inner nested loop whose inner scan is parameterized by an equality with a
+            // column of the outer side, `inner.x = outer.y` as its index condition: the two
+            // are one equivalence class's, so the outer side's order on y is the join's order
+            // on x too, as a merge join's keys are. A grouping or DISTINCT on x reads it
+            // presorted.)
+            if method == JoinMethod::NestLoop && kind == JoinKind::Inner && !swapped && !params.is_empty() {
+                for (j, k) in param_equalities(right) {
+                    let Some(pe @ Expr::Col(..)) = params.get(k) else { continue };
+                    if j >= r.exported.len() {
+                        continue;
+                    }
+                    let a = self.show(pe, &l.exported, Cx::Upper);
+                    let b = self.show(&Expr::Col(j, pe.ty()), &r.exported, Cx::Upper);
+                    for (i, o) in n.order.iter().enumerate() {
+                        if let Some(rest) = o.strip_prefix(a.as_str())
+                            && (rest.is_empty() || rest.starts_with(' '))
+                            && !n.order_eq[i].iter().any(|x| x.strip_suffix(rest) == Some(b.as_str()))
+                        {
+                            n.order_eq[i].push(format!("{b}{rest}"));
+                        }
+                    }
+                }
+            }
         }
         // (The outer side's scan reading a system column has no physical target list
         // either, use_physical_tlist refusing: its reltarget, the columns used above, then
@@ -18484,6 +18645,7 @@ pub(crate) fn pop_cte_estimates(n: usize) {
 /// Per-statement scratch back at rest (`scoped::reset_statement_scratch`).
 pub(crate) fn reset_scratch() {
     FILTER_OVER_WINDOW.set(false);
+    PHYSICAL_TLIST.set(0);
     MERGE_MEMBERS.set(false);
     UNDER_PW.set(false);
     UNDER_LOCK_ROWS.set(0);
@@ -18504,6 +18666,7 @@ pub(crate) fn unsettled(out: &mut Vec<&'static str>) {
         ("explain::CTE_ESTIMATES", CTE_ESTIMATES.with_borrow(|m| !m.is_empty())),
         ("explain::CTE_ORDERS", CTE_ORDERS.with_borrow(|m| !m.is_empty())),
         ("explain::FILTER_OVER_WINDOW", FILTER_OVER_WINDOW.get()),
+        ("explain::PHYSICAL_TLIST", PHYSICAL_TLIST.get() != 0),
         ("explain::MERGE_MEMBERS", MERGE_MEMBERS.get()),
         ("explain::UNDER_PW", UNDER_PW.get()),
         ("explain::INH_SCANS", INH_SCANS.with_borrow(|m| !m.is_empty())),
@@ -18615,6 +18778,10 @@ thread_local! {
     static CTE_ORDERS: std::cell::RefCell<Vec<(String, Vec<SortKey>)>> = const { std::cell::RefCell::new(Vec::new()) };
     /// Converting a filter's input that is a FROM subquery's windows.
     static FILTER_OVER_WINDOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Converting the input of a node that asks it for no exact target list (an Aggregate:
+    /// create_agg_plan's CP_LABEL_TLIST): that input's address (0: none). A FROM subquery's
+    /// scan there takes its physical target list (use_physical_tlist).
+    static PHYSICAL_TLIST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Converting the projection under a top one that only drops resjunk columns, over a
     /// foreign join or upper relation: it is the level's top (`foreign_junk`).
     static FOREIGN_TOP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -19967,7 +20134,15 @@ impl Render<'_> {
                     } else {
                         regrown_buckets.unwrap_or(nb0 as u64)
                     };
-                    let kb = self.memory_kb(n, 9);
+                    // (A Parallel Hash: its batches' chunks, of the tuples the executor hashed.)
+                    let builders = n.children.first().map_or(0, |c| c.workers) as u64 + self.leader as u64;
+                    let tuples = self.instr.zip(n.key).filter(|_| n.parallel_aware).and_then(|(i, k)| {
+                        i.hash_tuples
+                            .borrow()
+                            .get(&k)
+                            .map(|b| crate::exec::hashjoin::parallel_memory_kb(b, nb, nb0 as u64, nbatch, builders))
+                    });
+                    let kb = tuples.unwrap_or_else(|| self.memory_kb(n, 9));
                     (nb, nb0 as u64, nbatch, nbatch0 as u64, kb)
                     };
                     if text {
@@ -21489,7 +21664,7 @@ pub fn gathers(plan: &Arc<Plan>, ctx: &ExecCtx) -> Vec<GatherAt> {
 }
 
 /// A Gather or Gather Merge as EXPLAIN places it (`gathers`).
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct GatherAt {
     /// The plan node under it (the top of the part its workers run; None: none of the
     /// executor's).
@@ -21498,6 +21673,20 @@ pub struct GatherAt {
     pub workers: usize,
     /// The Parallel Hash Joins of its part.
     pub parallel_hashes: Vec<ParallelHash>,
+    /// The sequential scans of its part every process running the part starts (`SeqScanAt`).
+    pub seq_scans: Vec<SeqScanAt>,
+}
+
+/// A Seq Scan of a Gather's part, as the processes running the part run it: a Parallel Seq
+/// Scan, which the leader and each worker start once and read between them; or (`whole`) a
+/// plain one below a Hash that isn't parallel, which every process running the part reads
+/// to its end for its own table. (pg_stat_*_tables counts each process's scan.)
+#[derive(Clone, Copy, Debug)]
+pub struct SeqScanAt {
+    /// Its table. (Not its plan node: EXPLAIN's tree may be of a plan made again, whose
+    /// nodes aren't the executor's.)
+    pub rel: u32,
+    pub whole: bool,
 }
 
 /// A Parallel Hash Join: its inner side's plan node (the Parallel Hash's) and what
@@ -21518,6 +21707,16 @@ pub struct ParallelHash {
 /// `estimate`'s total and `gathers` from one tree (a custom plan needs its cost and its
 /// Gathers both).
 pub fn total_and_gathers(plan: &Arc<Plan>, ctx: &ExecCtx) -> (f64, Vec<GatherAt>) {
+    tree_total_gathers(plan, ctx, None)
+}
+
+/// `total_and_gathers`; `shown`: the plan nodes its tree shows are put there too
+/// (`parallel::run_plan`).
+fn tree_total_gathers(
+    plan: &Arc<Plan>,
+    ctx: &ExecCtx,
+    mut shown: Option<&mut std::collections::HashSet<usize>>,
+) -> (f64, Vec<GatherAt>) {
     let o = estimate_options();
     let mut b = estimate_builder(plan, ctx, &o);
     // A Gather or Gather Merge costs at least parallel_setup_cost: a plan whose every node
@@ -21546,11 +21745,17 @@ pub fn total_and_gathers(plan: &Arc<Plan>, ctx: &ExecCtx) -> (f64, Vec<GatherAt>
                     "serial bound of {plan:?}"
                 );
             }
+            if let Some(s) = shown.as_deref_mut() {
+                parallel::shown_keys(&n, s);
+            }
             return (n.total_cost, Vec::new());
         }
         b = estimate_builder(plan, ctx, &o);
     }
     let n = b.level(plan);
+    if let Some(s) = shown {
+        parallel::shown_keys(&n, s);
+    }
     let mut out = Vec::new();
     gather_nodes(&n, crate::sql::paths::parallel::ParCfg::read(ctx).leader, &mut out);
     (n.total_cost, out)
@@ -21596,11 +21801,30 @@ fn gather_nodes(n: &ExNode, leader: bool, out: &mut Vec<GatherAt>) {
         }
         n.children.iter().for_each(|c| parallel_hashes(c, leader, out));
     }
+    // (The Seq Scans of a Gather's part, not past another Gather: the parallel ones, and
+    // the plain ones below a Hash that isn't parallel. A plain scan elsewhere in the part is
+    // a nested loop's inner side, run again for each outer row whoever has it: its scans
+    // add up to the outer rows however many processes there are.)
+    fn seq_scans(n: &ExNode, hashed: bool, out: &mut Vec<SeqScanAt>) {
+        if matches!(n.node_type, "Gather" | "Gather Merge") {
+            return;
+        }
+        if n.node_type == "Seq Scan" {
+            if n.seq_rel != 0 && (n.parallel_aware || hashed) {
+                out.push(SeqScanAt { rel: n.seq_rel, whole: !n.parallel_aware });
+            }
+            return;
+        }
+        let hashed = hashed || (n.node_type == "Hash" && !n.parallel_aware);
+        n.children.iter().for_each(|c| seq_scans(c, hashed, out));
+    }
     if matches!(n.node_type, "Gather" | "Gather Merge") {
         let workers = n.details.iter().map(|d| if let Detail::Workers(w) = d { *w } else { 0 }).sum();
         let mut parallel = Vec::new();
         n.children.iter().for_each(|c| parallel_hashes(c, leader, &mut parallel));
-        out.push(GatherAt { part: n.children.first().and_then(first_key), workers, parallel_hashes: parallel });
+        let mut scans = Vec::new();
+        n.children.iter().for_each(|c| seq_scans(c, false, &mut scans));
+        out.push(GatherAt { part: n.children.first().and_then(first_key), workers, parallel_hashes: parallel, seq_scans: scans });
     }
     n.children.iter().for_each(|c| gather_nodes(c, leader, out));
 }
@@ -21692,6 +21916,32 @@ fn plan_estimate(n: ExNode, width_of: usize) -> PlanEstimate {
         unique_keys: n.unique_keys.clone(),
         cols,
     }
+}
+
+/// A parameterized scan's equalities of one of its columns with a value of the outer side,
+/// `col = $k` either way round, of one type: (the column, the parameter).
+pub(crate) fn param_equalities(p: &Plan) -> Vec<(usize, usize)> {
+    let Plan::Scan(s) = p else { return Vec::new() };
+    let Some(f) = &s.filter else { return Vec::new() };
+    let mut parts = Vec::new();
+    conjuncts(f, &mut parts);
+    parts
+        .iter()
+        .filter_map(|q| {
+            let Expr::Call(d, args, _) = q else { return None };
+            if d.name != "=" || args.len() != 2 {
+                return None;
+            }
+            match (&args[0], &args[1]) {
+                (Expr::Col(j, t), Expr::Outer(1, k, u)) | (Expr::Outer(1, k, u), Expr::Col(j, t))
+                    if t.without_typmod() == u.without_typmod() =>
+                {
+                    Some((*j, *k))
+                }
+                _ => None,
+            }
+        })
+        .collect()
 }
 
 /// A LATERAL join's right side with the join clauses its parameterized path checks
@@ -22040,7 +22290,23 @@ thread_local! {
 fn final_cheaper(p: &Plan, a: (f64, f64), b: (f64, f64)) -> bool {
     match FINAL_NODE.get() {
         Some((at, f)) if at == addr(p) => a.0 + f * (a.1 - a.0) <= b.0 + f * (b.1 - b.0),
-        _ => a.1 <= b.1,
+        // (add_path over two paths in the same order, compare_path_costs_fuzzily: one more
+        // than 1% dearer in total loses; within that, one more than 1% dearer to start
+        // loses; within that too, the cheaper in total stays.)
+        _ => {
+            const FUZZ: f64 = 1.01;
+            if a.1 > b.1 * FUZZ {
+                false
+            } else if b.1 > a.1 * FUZZ {
+                true
+            } else if a.0 > b.0 * FUZZ {
+                false
+            } else if b.0 > a.0 * FUZZ {
+                true
+            } else {
+                a.1 <= b.1
+            }
+        }
     }
 }
 

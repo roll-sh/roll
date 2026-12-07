@@ -469,6 +469,7 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
             key: 0,
             need: None,
             narrow: None,
+            target: None,
         }),
         Plan::Barrier { input, .. } => return open(input, ctx),
         Plan::Context {
@@ -622,6 +623,9 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
                 piped: false,
                 passed: false,
                 plain: None,
+                whole: false,
+                run: None,
+                kernels: None,
             })
         }
         Plan::ProjectSet { input, exprs, srfs } => Box::new(ProjectSetNode {
@@ -685,6 +689,8 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
             };
             if over_scan && let Some(keys) = super::window::sort_keys_for(calls, ctx) {
                 let sort = Arc::new(Plan::Sort { input: input.clone(), keys: keys.clone() });
+                // (Its tuple is the one PostgreSQL's Sort holds: the windows' input target.)
+                ctx.sort_target.set(super::window::sort_tuple(calls, need.as_deref()));
                 let node = super::window::WindowNode::new(open_need(&sort, need.clone(), ctx)?, calls.clone());
                 return Ok(Box::new(node.presorted(&keys).holding(sort).counted(plan, input, need, ctx)));
             }
@@ -696,6 +702,7 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
         }
         Plan::Sort { input, keys } => {
             let bound = ctx.sort_bound.take();
+            let target = ctx.sort_target.take();
             // (A grouping's rows in the sort's order already, as they're made: PostgreSQL's
             // plan has no Sort, and its rows go up as the grouping makes them.)
             if super::pghash::sort_elided(plan, ctx) {
@@ -724,6 +731,7 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
                     bound,
                     need: need.map(Box::from),
                     narrow: None,
+                    target,
                 }));
             }
             if let Some(d) = distinct_presort(plan, ctx) {
@@ -738,6 +746,7 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
                     bound,
                     need: None,
                     narrow: None,
+                    target,
                 }));
             }
             let need = nd::add(need.map(<[bool]>::to_vec), nd::keys(keys));
@@ -756,6 +765,7 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
                 bound,
                 need: need.map(Box::from),
                 narrow: None,
+                target,
             })
         }
         Plan::Limit {
@@ -2790,7 +2800,7 @@ struct ProjectNode {
     computed: Option<(usize, Vec<Option<usize>>)>,
     tried: bool,
     /// A bounded sort above's wish (`topk_below`), for the scan when the key is computed there.
-    topk: Option<super::TopK>,
+    topk: Option<super::TopWish>,
     /// Per expression, the input column it is when no other expression reads that column:
     /// moved out of the input row rather than copied (`NOT_MOVED`: evaluated). None: every
     /// expression is evaluated (decided at the first row, `project_moves`).
@@ -2804,6 +2814,23 @@ struct ProjectNode {
     /// Its plan's expressions, when the input makes its rows of the columns they read alone
     /// (`Node::project_columns`) and `exprs` are those over such rows (`compute_below`).
     plain: Option<Vec<Expr>>,
+    /// Every row is read (`Node::whole_in_order`): a sequential scan below is asked for its
+    /// rows made of the columns read, from its chunks (`compute_below`).
+    whole: bool,
+    /// The scan's rows a batch at a call (`Node::next_run`) once it reads its chunks so, in
+    /// reverse: taken from the end.
+    run: Option<Vec<Row>>,
+    /// The arithmetic among `exprs` as kernels (`arith_kernels`), made at the first row.
+    kernels: Option<Box<[Option<super::kernel::K>]>>,
+}
+
+/// Before `input`'s first row, for a reader of all its rows in their order (a sort, an
+/// aggregation that reads its input whole): a sequential scan reads its chunks on this
+/// thread (`Computed::whole`), and a projection over one asks it for the columns it reads.
+pub(super) fn read_in_chunks(input: &mut BoxNode, ctx: &ExecCtx) -> Result<()> {
+    input.whole_in_order(ctx);
+    input.compute_in_workers(super::Computed { whole: true, ..Default::default() }, ctx)?;
+    Ok(())
 }
 
 const NOT_MOVED: u32 = u32::MAX;
@@ -2861,12 +2888,42 @@ fn projected_item(p: &mut ProjectNode, ctx: &ExecCtx) -> Result<Option<super::pi
         Some(Item::Part(x)) => Some(Item::Part(x)),
         Some(Item::Row(r, l)) => Some(Item::Row(
             match &p.moves {
-                Some(m) => project_moving(&p.exprs, m, r, ctx)?,
+                Some(m) => project_moving(&p.exprs, m, p.kernels.as_deref(), r, ctx)?,
                 None => eval_all(&p.exprs, &r, ctx)?,
             },
             l,
         )),
     })
+}
+
+/// The arithmetic among `exprs` as kernels (`kernel::K::Int`, `K::Num`: integer + − × % and
+/// numeric + − × computed as numbers), for a node that evaluates its expressions a row at a
+/// time (a projection's outputs, a grouping's keys, a sort's keys that aren't columns);
+/// None: there is none. `eval` of `a % 1000` made a value of each operand, checked the
+/// call's strictness and called the function through its definition, about 600
+/// instructions; the kernel reads the column's number and makes the result.
+pub(super) fn arith_kernels<'a>(exprs: impl Iterator<Item = &'a Expr>) -> Option<Box<[Option<super::kernel::K>]>> {
+    use super::kernel::K;
+    let ks: Box<[Option<K>]> = exprs
+        .map(|e| match e {
+            Expr::Call(..) => super::kernel::compile(e).filter(|k| matches!(k, K::Int { .. } | K::Num { .. })),
+            _ => None,
+        })
+        .collect();
+    ks.iter().any(Option::is_some).then_some(ks)
+}
+
+/// `eval` of `e` over `row`: by its kernel `k` (`arith_kernels`) where it has one and the
+/// kernel computes the value (it leaves a zero divisor, an overflow and whatever else isn't
+/// plain numbers to `eval`, which reports it).
+#[inline]
+pub(super) fn eval_with(k: Option<&super::kernel::K>, e: &Expr, row: &[Value], ctx: &ExecCtx) -> Result<Value> {
+    if let Some(k) = k
+        && let Some(v) = k.run(row)
+    {
+        return Ok(v);
+    }
+    eval(e, row, ctx)
 }
 
 /// `ProjectNode::moves` of `exprs`: None when no column can move.
@@ -2896,7 +2953,7 @@ fn project_moves(exprs: &[Expr]) -> Option<Box<[u32]>> {
 /// The projection of `r` with `moves`: the evaluated expressions first, in order (they read
 /// the row whole), then the moved columns taken out of it.
 #[inline(never)]
-fn project_moving(exprs: &[Expr], moves: &[u32], mut r: Row, ctx: &ExecCtx) -> Result<Row> {
+fn project_moving(exprs: &[Expr], moves: &[u32], kernels: Option<&[Option<super::kernel::K>]>, mut r: Row, ctx: &ExecCtx) -> Result<Row> {
     // Bound retained slot storage when a narrow result comes from a wide input.
     if r.capacity() <= moves.len().saturating_mul(3) && moves.iter().enumerate().all(|(i, &m)| {
         m != NOT_MOVED && (m as usize) < r.len() && (i == 0 || moves[i - 1] < m)
@@ -2910,11 +2967,11 @@ fn project_moving(exprs: &[Expr], moves: &[u32], mut r: Row, ctx: &ExecCtx) -> R
         return Ok(r);
     }
     let mut out = Vec::with_capacity(exprs.len());
-    for (e, &m) in exprs.iter().zip(moves) {
+    for (i, (e, &m)) in exprs.iter().zip(moves).enumerate() {
         out.push(match e {
             // (An output nothing reads, `open_node`'s NULL: no call to `eval`.)
             Expr::Const(Value::Null, _) => Value::Null,
-            _ if m == NOT_MOVED || m as usize >= r.len() => eval(e, &r, ctx)?,
+            _ if m == NOT_MOVED || m as usize >= r.len() => eval_with(kernels.and_then(|k| k[i].as_ref()), e, &r, ctx)?,
             _ => Value::Null,
         });
     }
@@ -2964,7 +3021,7 @@ mod projection_tests {
                 let want: Vec<_> = moves.iter().map(|&i| values[i as usize].clone()).collect();
                 let row = Vec::from(values);
                 let (ptr, cap) = (row.as_ptr(), row.capacity());
-                let out = project_moving(&exprs, &moves, row, ctx).unwrap();
+                let out = project_moving(&exprs, &moves, None, row, ctx).unwrap();
                 assert_eq!(out, want);
                 if cap <= moves.len().saturating_mul(3) {
                     assert_eq!((out.as_ptr(), out.capacity()), (ptr, cap));
@@ -2977,7 +3034,7 @@ mod projection_tests {
             let (kept, discarded) = (Arc::downgrade(&keep), Arc::downgrade(&discard));
             let mut row = vec![Value::Text(discard), Value::Null, Value::Text(keep)];
             row.resize(128, Value::Null);
-            let out = project_moving(&[col(1), col(2)], &[1, 2], row, ctx).unwrap();
+            let out = project_moving(&[col(1), col(2)], &[1, 2], None, row, ctx).unwrap();
             assert_eq!(out, vec![Value::Null, Value::text("keep")]);
             assert_eq!(out.capacity(), 2, "wide input storage is not retained");
             assert!(discarded.upgrade().is_none(), "unselected values dropped before returning");
@@ -3035,7 +3092,7 @@ mod projection_tests {
                 let row = vec![Value::text("zero"), Value::Null, Value::text("two")];
                 let moves = project_moves(&exprs).unwrap();
                 let want = eval_all(&exprs, &row, ctx);
-                let got = project_moving(&exprs, &moves, row, ctx);
+                let got = project_moving(&exprs, &moves, None, row, ctx);
                 match (got, want) {
                     (Ok(g), Ok(w)) => assert_eq!(g, w),
                     (Err(g), Err(w)) => assert_eq!((g.code, &g.message), (w.code, &w.message)),
@@ -3063,7 +3120,7 @@ mod projection_tests {
             let mut p = ProjectNode {
                 input: Box::new(Items([Item::Part(part), Item::Row(row, 2)].into())),
                 exprs: vec![col(0), col(2)], moves: Some(vec![0, 2].into_boxed_slice()),
-                computed: None, tried: true, topk: None, piped: true, passed: false, plain: None,
+                computed: None, tried: true, topk: None, piped: true, passed: false, plain: None, whole: false, run: None, kernels: None,
             };
             match projected_item(&mut p, ctx).unwrap().unwrap() {
                 Item::Part(part) => {
@@ -3126,16 +3183,41 @@ impl ProjectNode {
             let mapped = self.exprs.iter().map(|e| n.expr(e)).collect::<Option<Vec<_>>>();
             // (Not when they read every column up to their last: nothing before it to leave out.)
             if n.cols.len() < need.len()
-                && let Some(mapped) = mapped
+                && let Some(mapped) = &mapped
                 && self.input.project_columns(&n.cols, ctx)
             {
-                self.plain = Some(std::mem::replace(&mut self.exprs, mapped));
+                self.plain = Some(std::mem::replace(&mut self.exprs, mapped.clone()));
                 self.moves = project_moves(&self.exprs);
+            } else if self.whole
+                && !n.cols.is_empty()
+                && let Some(mapped) = mapped
+                // (Not when the scan's workers may compute one of them, below.)
+                && !self.exprs.iter().any(|e| matches!(super::kernel::compile(e), Some(super::kernel::K::Dist(..))))
+            {
+                // (Every row read: a sequential scan's chunks read on this thread, each row
+                // made of those columns where the scan can (it says so by the rows' length).
+                // As projected already where the expressions are those columns in their order.)
+                let c = super::Computed { proj: Some(n.cols.clone()), whole: true, ..Default::default() };
+                match self.input.compute_in_workers(c, ctx)? {
+                    // (That many columns: those, or every column of the table when they are.)
+                    Some(w) if w == n.cols.len() => {
+                        self.passed = mapped.len() == w && mapped.iter().enumerate().all(|(i, e)| matches!(e, Expr::Col(c, _) if *c == i));
+                        self.plain = Some(std::mem::replace(&mut self.exprs, mapped));
+                        self.moves = if self.passed { None } else { project_moves(&self.exprs) };
+                        self.run = Some(Vec::new());
+                        return Ok(());
+                    }
+                    Some(_) => {
+                        self.run = Some(Vec::new());
+                        return Ok(());
+                    }
+                    None => {}
+                }
             }
         }
         // Large bounds build worker heaps without discarding rows. Their shallow slots
         // alone must fit work_mem before enabling numeric column computation.
-        let numeric = self.topk.is_some_and(|t| super::parscan::topk_slots_fit(t.k, super::workmem::work_mem(ctx) as usize))
+        let numeric = self.topk.as_ref().is_some_and(|w| super::parscan::topk_slots_fit(w.t.k, super::workmem::work_mem(ctx) as usize))
             && self.exprs.iter().all(direct_numeric_col);
         let mut kernels = Vec::new();
         let places: Vec<Option<usize>> = self
@@ -3175,8 +3257,8 @@ impl ProjectNode {
             })
             .collect();
         // (The sort's key among the computed values.)
-        let topk = self.topk.and_then(|t| Some(super::TopK { col: (*places.get(t.col)?)?, ..t }));
-        if let Some(base) = self.input.compute_in_workers(super::Computed { extra: kernels, drop, raw, topk, any_order: false, proj: None }, ctx)? {
+        let topk = self.topk.as_ref().and_then(|w| Some(super::TopWish { t: super::TopK { col: (*places.get(w.t.col)?)?, ..w.t }, heap: w.heap.clone() }));
+        if let Some(base) = self.input.compute_in_workers(super::Computed { extra: kernels, drop, raw, topk, any_order: false, proj: None, whole: false }, ctx)? {
             self.computed = Some((base, places));
         }
         Ok(())
@@ -3255,14 +3337,15 @@ impl Node for ProjectNode {
     /// (What the first row decided stays: the input rescanned is the same node, making the
     /// same columns; not when a parallel scan below computes its expressions.)
     fn rescan(&mut self, ctx: &ExecCtx) -> Result<bool> {
-        if self.computed.is_some() || self.piped {
+        // (Nor when the scan's chunks are read for it, `run`.)
+        if self.computed.is_some() || self.piped || self.run.is_some() {
             return Ok(false);
         }
         self.input.rescan(ctx)
     }
 
     fn can_rescan(&self) -> bool {
-        self.computed.is_none() && !self.piped && self.input.can_rescan()
+        self.computed.is_none() && !self.piped && self.run.is_none() && self.input.can_rescan()
     }
 
     /// (Its expressions are its plan's, merged as `merge_moves` merges them again; what the
@@ -3271,12 +3354,46 @@ impl Node for ProjectNode {
         self.input.restartable(ctx)
     }
 
-    /// Its input's order, as far as its leading columns are passed through as they are.
+    /// Its outputs that are one input column passed through twice, or two that are equal in
+    /// every row of the input (a join's output that reads either side's equated column).
+    fn equal_cols(&self) -> Vec<(usize, usize)> {
+        let cols: Vec<(usize, usize)> = self
+            .exprs
+            .iter()
+            .enumerate()
+            .filter_map(|(p, e)| match e {
+                Expr::Col(c, _) => Some((p, *c)),
+                _ => None,
+            })
+            .collect();
+        if cols.len() > 64 {
+            return Vec::new();
+        }
+        let below = self.input.equal_cols();
+        let same = |a: usize, b: usize| a == b || below.contains(&(a, b)) || below.contains(&(b, a));
+        let mut out = Vec::new();
+        for (i, &(p, c)) in cols.iter().enumerate() {
+            for &(q, d) in &cols[i + 1..] {
+                if same(c, d) {
+                    out.push((p, q));
+                }
+            }
+        }
+        out
+    }
+
+    /// Its input's order, as far as its leading columns (or columns equal to them in every
+    /// row, `equal_cols`) are passed through as they are.
     fn key_order(&self) -> Option<Vec<(usize, bool, bool)>> {
         let below = self.input.key_order()?;
+        let equal = self.input.equal_cols();
+        let passed = |c: usize| self.exprs.iter().position(|e| matches!(e, Expr::Col(i, _) if *i == c));
         let mut out = Vec::new();
         for (c, desc, nf) in below {
-            match self.exprs.iter().position(|e| matches!(e, Expr::Col(i, _) if *i == c)) {
+            let at = passed(c).or_else(|| {
+                equal.iter().find_map(|&(a, b)| if a == c { passed(b) } else if b == c { passed(a) } else { None })
+            });
+            match at {
                 Some(p) => out.push((p, desc, nf)),
                 None => break,
             }
@@ -3297,10 +3414,13 @@ impl Node for ProjectNode {
     }
 
     fn restart(&mut self, ctx: &ExecCtx) -> Result<()> {
-        let ProjectNode { input, exprs, computed, tried, topk, moves, piped, passed, plain } = self;
+        let ProjectNode { input, exprs, computed, tried, topk, moves, piped, passed, plain, whole, run, kernels } = self;
         if let Some(p) = plain.take() {
             *exprs = p;
         }
+        *kernels = None;
+        *whole = false;
+        *run = None;
         *computed = None;
         *passed = false;
         *tried = false;
@@ -3313,8 +3433,22 @@ impl Node for ProjectNode {
     fn next(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
         if !self.tried {
             self.compute_below(ctx)?;
+            // (Of the expressions as they are evaluated from here: over the rows the input
+            // makes for them.)
+            self.kernels = arith_kernels(self.exprs.iter());
         }
-        let Some(mut r) = self.input.next(ctx)? else {
+        let r = match &mut self.run {
+            None => self.input.next(ctx)?,
+            Some(run) => match run.pop() {
+                Some(r) => Some(r),
+                None => {
+                    self.input.next_run(run, ctx)?;
+                    run.reverse();
+                    run.pop()
+                }
+            },
+        };
+        let Some(mut r) = r else {
             return Ok(None);
         };
         if self.passed {
@@ -3336,9 +3470,16 @@ impl Node for ProjectNode {
             return Ok(Some(out));
         }
         if let Some(m) = &self.moves {
-            return project_moving(&self.exprs, m, r, ctx).map(Some);
+            return project_moving(&self.exprs, m, self.kernels.as_deref(), r, ctx).map(Some);
         }
-        Ok(Some(eval_all(&self.exprs, &r, ctx)?))
+        let Some(ks) = &self.kernels else {
+            return Ok(Some(eval_all(&self.exprs, &r, ctx)?));
+        };
+        let mut out = Vec::with_capacity(self.exprs.len());
+        for (e, k) in self.exprs.iter().zip(ks.iter()) {
+            out.push(eval_with(k.as_ref(), e, &r, ctx)?);
+        }
+        Ok(Some(out))
     }
 
     /// (Only when the projection is the input's columns as they are.)
@@ -3368,7 +3509,8 @@ impl Node for ProjectNode {
         if !self.tried {
             self.compute_below(ctx)?;
         }
-        if !self.passed {
+        // (Not a sort's rows, `whole`: read by `next`.)
+        if !self.passed || self.whole {
             return Ok(None);
         }
         self.input.each_picked(f, ctx)
@@ -3396,6 +3538,10 @@ impl Node for ProjectNode {
         self.input.read_whole(ctx);
     }
 
+    fn whole_in_order(&mut self, _ctx: &ExecCtx) {
+        self.whole = !self.tried;
+    }
+
     fn next_item(&mut self, ctx: &ExecCtx) -> Result<Option<super::pipe::Item>> {
         if !self.piped {
             return Ok(self.next(ctx)?.map(|r| super::pipe::Item::Row(r, super::pipe::ALL)));
@@ -3403,8 +3549,8 @@ impl Node for ProjectNode {
         projected_item(self, ctx)
     }
 
-    fn topk_below(&mut self, t: super::TopK) -> bool {
-        if self.tried || (t.keep_ties && !self.exprs.iter().all(direct_numeric_col)) {
+    fn topk_below(&mut self, t: super::TopWish) -> bool {
+        if self.tried || (t.t.keep_ties && !self.exprs.iter().all(direct_numeric_col)) {
             return false;
         }
         self.topk = Some(t);
@@ -3815,12 +3961,73 @@ pub fn sort_rows_bounded(
     Ok(sorted.into_iter().map(|(_, r)| r).collect())
 }
 
-/// `sort_rows_bounded` of the input's rows (`bound` > 0), read a row at a time into
-/// tuplesort's bounded sort (`pgsort::Bounded`), so that only the rows that may still be
-/// among the first `bound` are kept: the same rows in the same order.
-/// (Also the rows read, those a parallel scan's heap skipped included.)
-fn sort_input_bounded(input: &mut BoxNode, keys: &[SortKey], bound: usize, ctx: &ExecCtx) -> Result<(Vec<Row>, usize)> {
-    let mut f = |a: &(Vec<Value>, Row), b: &(Vec<Value>, Row)| -> Result<Ordering> {
+/// The most bytes (t_len) a sort's tuple of these columns can have, when every one is of a
+/// fixed width (None: a varlena among them): the header with a null bitmap, each column
+/// read above at its width with a full alignment's padding, and the keys that aren't
+/// columns (the tuple's resjunk columns) the same way. Not the exact length: an upper bound.
+fn bounded_tuple_max(types: &[crate::types::DataType], mask: Option<&[bool]>, keys: &[SortKey]) -> Option<i64> {
+    let fixed = |t: &crate::types::DataType| {
+        let l = crate::catalog::relsize::typlen(t) as i64;
+        (l > 0).then_some(l + 7)
+    };
+    let mut data = 0i64;
+    for (i, t) in types.iter().enumerate() {
+        if mask.is_none_or(|m| m.get(i).copied().unwrap_or(false)) {
+            data += fixed(t)?;
+        }
+    }
+    let mut natts = types.len() as i64;
+    for k in keys.iter().filter(|k| !matches!(k.expr, Expr::Col(..))) {
+        data += fixed(&k.expr.ty())?;
+        natts += 1;
+    }
+    Some(24 + (natts / 8 + 1 + 7) / 8 * 8 + 8 + data)
+}
+
+/// What a bounded sort of its input came to (`sort_input_bounded`).
+enum BoundedSort {
+    /// Sorted in memory (its first `bound` rows; a quicksort of them all or the bounded
+    /// heap), with tuplesort_get_stats's method and kilobytes.
+    Mem(Vec<Row>, (super::extsort::SortMethod, u64)),
+    /// Its tuples went to tape before a bounded heap could be made: a sort of them all,
+    /// every row put, to `finish`; and how its rows are held narrowed.
+    Tape(Box<super::extsort::ExtSort>, Option<(Narrow, Vec<SortKey>)>),
+}
+
+/// A bounded tuplesort (`bound` > 0: a LIMIT above) of the input's rows, read a row at a
+/// time, as tuplesort.c's puttuple_common runs it. While every tuple is in memory
+/// (TSS_INITIAL) its memory is counted as PostgreSQL counts it (`SortMem::put_bounded`,
+/// `ExtSort::bounded_sizes`), and that decides what the sort becomes:
+/// - the bounded heap (`pgsort::Bounded`), once more than twice the bound came, or more than
+///   the bound when memory ran out: only the rows that may still be among the first `bound`
+///   are kept from there, and `heap` is set, which lets a parallel scan's workers below
+///   drop rows that heap would discard (`TopWish`);
+/// - a sort on tape of all the rows, when memory ran out (or the tuple array could grow no
+///   more) at the bound's worth of tuples or fewer: the bound doesn't fit work_mem, and
+///   PostgreSQL's rows of equal keys then come in its merge's order;
+/// - a quicksort of all the rows, when the input ended first.
+///
+/// EXPLAIN ANALYZE's memory is tuplesort's count at the end: the tuple array as it had
+/// grown, the tuples kept, and those make_bounded_heap replaced at the heap's top without
+/// freeing them (`pgsort::Gone::Leaked`); a sort of one by-reference column's datums, which
+/// counts nothing for a datum coming and its chunk for one freed, ends below nothing, and
+/// PostgreSQL then shows "still in progress" and 0 kB.
+#[allow(clippy::too_many_arguments)]
+fn sort_input_bounded(
+    input: &mut BoxNode,
+    keys: &[SortKey],
+    types: &[crate::types::DataType],
+    mask: Option<&Vec<bool>>,
+    need: Option<&[bool]>,
+    bound: usize,
+    heap: &std::sync::atomic::AtomicBool,
+    ctx: &ExecCtx,
+) -> Result<BoundedSort> {
+    use super::extsort::SortMethod;
+    use super::pgsort::Gone;
+    // (A row's keys, the row, and what tuplesort gives back when it frees its tuple.)
+    type Item = (Vec<Value>, Row, u32);
+    let mut f = |a: &Item, b: &Item| -> Result<Ordering> {
         for (i, k) in keys.iter().enumerate() {
             match compare_values(&a.0[i], &b.0[i], k, ctx)? {
                 Ordering::Equal => {}
@@ -3833,26 +4040,129 @@ fn sort_input_bounded(input: &mut BoxNode, keys: &[SortKey], bound: usize, ctx: 
     let mut sort = super::pgsort::Bounded::new(bound);
     // (The key vector of a row discarded at once serves the next.)
     let mut spare = Vec::with_capacity(keys.len());
-    let mut n = 0;
-    while let Some(r) = input.next(ctx)? {
+    // The sort as it would go to tape, for its tuples' sizes; how it would hold its rows
+    // narrowed; and TSS_INITIAL's count. Made at the first row.
+    let mut probe: Option<(super::extsort::ExtSort, Option<(Narrow, Vec<SortKey>)>, super::workmem::SortMem)> = None;
+    let mut initial = true;
+    // (Tuples sized after the heap is made only for EXPLAIN ANALYZE's memory.)
+    let counted = ctx.instr.borrow().is_some();
+    let (mut array, mut leaked, mut freed) = (0i64, 0i64, 0i64);
+    let mut tape = false;
+    while let Some(mut r) = input.next(ctx)? {
         ctx.check()?;
-        n += 1;
         let mut key: Vec<Value> = std::mem::take(&mut spare);
         key.clear();
-        for k in keys {
-            key.push(eval(&k.expr, &r, ctx)?);
+        let mut chunk = 0u32;
+        let mut charge = 0i64;
+        if initial || counted {
+            let (sizer, ..) = probe.get_or_insert_with(|| {
+                let narrow = narrow_sort(need, r.len(), keys);
+                let s = super::extsort::ExtSort::new(keys, types.to_vec(), mask.cloned(), narrow.as_ref(), false, ctx).bounded();
+                (s, narrow, super::workmem::SortMem::new(super::workmem::work_mem(ctx)))
+            });
+            // (The keys that aren't columns are evaluated once: after the row for its size,
+            // and from there into its key.)
+            let len = r.len();
+            sizer.extend(&mut r, ctx)?;
+            let mut at = len;
+            for (i, k) in keys.iter().enumerate() {
+                key.push(if sizer.is_appended(i) {
+                    at += 1;
+                    r[at - 1].clone()
+                } else {
+                    eval(&k.expr, &r, ctx)?
+                });
+            }
+            let (c, free) = sizer.bounded_sizes(&r, ctx);
+            r.truncate(len);
+            charge = c;
+            chunk = free.clamp(0, u32::MAX as i64) as u32;
+        } else {
+            for k in keys {
+                key.push(eval(&k.expr, &r, ctx)?);
+            }
         }
-        if let Some((k, _)) = sort.put((key, r), &mut cmp) {
+        if initial {
+            let Some((.., mem)) = &mut probe else { unreachable!("the probe is made at the first row") };
+            let put = mem.put_bounded(charge, bound);
+            sort.push_initial((key, r, chunk));
+            match put {
+                Some(false) => {}
+                Some(true) => {
+                    tape = true;
+                    break;
+                }
+                None => {
+                    initial = false;
+                    array = mem.array();
+                    sort.heapify(&mut cmp, &mut |t, g| match g {
+                        Gone::Leaked => leaked += t.2 as i64,
+                        Gone::Freed => freed += t.2 as i64,
+                    });
+                    heap.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            continue;
+        }
+        let back = match counted {
+            true => sort.put_seen((key, r, chunk), &mut cmp, &mut |t, _| freed += t.2 as i64),
+            false => sort.put((key, r, chunk), &mut cmp),
+        };
+        if let Some((k, _, c)) = back {
+            freed += c as i64;
             spare = k;
         }
     }
-    let skipped = input.take_skipped();
-    sort.skip(skipped);
+    if tape {
+        let Some((mut s, narrow, _)) = probe else { unreachable!("the probe is made at the first row") };
+        if let Some(e) = cmp.err {
+            return Err(e);
+        }
+        // The rows so far, each with the keys evaluated for it, as the sort on tape takes
+        // them: its own count reaches the same tuple and writes its first run there.
+        let n = narrow.as_ref().map(|(n, _)| n);
+        for (key, mut row, _) in sort.into_initial() {
+            for (i, v) in key.into_iter().enumerate() {
+                if s.is_appended(i) {
+                    row.push(v);
+                }
+            }
+            s.put_extended(row, n, ctx)?;
+        }
+        while let Some(r) = input.next(ctx)? {
+            ctx.check()?;
+            s.put(r, n, ctx)?;
+        }
+        return Ok(BoundedSort::Tape(Box::new(s), narrow));
+    }
+    // (Rows a parallel scan's workers dropped: the heap was in use, and would have
+    // discarded them.)
+    sort.skip(input.take_skipped());
+    let heaped = sort.is_heap();
     let sorted = sort.finish(&mut cmp);
     if let Some(e) = cmp.err {
         return Err(e);
     }
-    Ok((sorted.into_iter().map(|(_, r)| r).collect(), n + skipped))
+    let stats = match (&probe, heaped) {
+        // (No row: the tuple array as it starts.)
+        (None, _) => (SortMethod::Quicksort, super::workmem::SortMem::new(super::workmem::work_mem(ctx)).used()),
+        (Some((.., mem)), false) => (SortMethod::Quicksort, mem.used()),
+        (Some((s, ..)), true) => {
+            let used = match s.is_datum() {
+                true => array - freed,
+                false => array + leaked + sorted.iter().map(|t| t.2 as i64).sum::<i64>(),
+            };
+            // (tuplesort_updatemax records a count only when it is above the last one,
+            // nothing at first: a count that ended at or below nothing leaves the sort
+            // "still in progress", 0 kB.)
+            match used > 0 {
+                true => (SortMethod::TopN, used),
+                false => (SortMethod::None, 0),
+            }
+        }
+    };
+    let stats = (stats.0, (stats.1.max(0) as u64).div_ceil(1024));
+    Ok(BoundedSort::Mem(sorted.into_iter().map(|(_, r, _)| r).collect(), stats))
 }
 
 /// An Incremental Sort: a Sort whose input is sorted on its first `presorted` keys
@@ -4128,6 +4438,8 @@ struct SortNode {
     /// The full sort held its rows narrowed to `need` (`Narrow`; its keys over them): they
     /// come out widened.
     narrow: Option<(Narrow, Vec<SortKey>)>,
+    /// The tuple PostgreSQL's Sort holds, where the node above said (`ExecCtx::sort_target`).
+    target: Option<Rc<[Expr]>>,
 }
 
 /// Rows held with only the columns read of them: a full sort's (the columns read above it
@@ -4144,8 +4456,13 @@ impl Narrow {
     /// For rows of `width` columns: None when too few columns would go (the copies cost
     /// more than they save).
     pub(super) fn of(need: &[bool], width: usize) -> Option<Narrow> {
+        Narrow::dropping(need, width, 4)
+    }
+
+    /// `of` when at least `min` columns would go.
+    pub(super) fn dropping(need: &[bool], width: usize, min: usize) -> Option<Narrow> {
         let cols: Box<[u32]> = (0..width).filter(|&i| need.get(i).copied().unwrap_or(false)).map(|i| i as u32).collect();
-        (width - cols.len() >= 4).then_some(Narrow { cols, width })
+        (width - cols.len() >= min.max(1)).then_some(Narrow { cols, width })
     }
 
     /// The columns a narrowed row keeps.
@@ -4270,6 +4587,20 @@ fn sort_counted(
             .collect()
     });
     let held = held.filter(|_| held_keys.is_some());
+    // Every row is read, in order: a sequential scan's from its chunks (`read_in_chunks`),
+    // made of the held columns alone where those are in the table's order (`picked`: the
+    // scan says so by the rows' length).
+    let mut picked = false;
+    match &held {
+        Some(cols) if !cols.is_empty() && cols.len() < width && cols.windows(2).all(|w| w[0] < w[1]) => {
+            let c = super::Computed { proj: Some(cols.iter().map(|&c| c as u32).collect()), whole: true, ..Default::default() };
+            match input.compute_in_workers(c, ctx)? {
+                Some(w) => picked = w == cols.len(),
+                None => read_in_chunks(&mut input, ctx)?,
+            }
+        }
+        _ => read_in_chunks(&mut input, ctx)?,
+    }
     let mut sort: Option<super::extsort::ExtSort> = None;
     let mut fits = false;
     while let Some(mut r) = input.next(ctx)? {
@@ -4278,7 +4609,7 @@ fn sort_counted(
             Some(s) => s,
             None => {
                 // (Rows of another width than the plan's types: held whole.)
-                fits = held.is_some() && r.len() == width;
+                fits = held.is_some() && (picked || r.len() == width);
                 sort.insert(match (fits, &held, &held_keys) {
                     (true, Some(cols), Some(k)) => {
                         let t = cols.iter().map(|&c| types[c].clone()).collect();
@@ -4288,7 +4619,7 @@ fn sort_counted(
                 })
             }
         };
-        if fits && let Some(cols) = &held {
+        if fits && !picked && let Some(cols) = &held {
             r = cols.iter().map(|&c| std::mem::replace(&mut r[c], Value::Null)).collect();
         }
         s.put(r, None, ctx)?;
@@ -4412,6 +4743,7 @@ fn sort_presorted_node(
         bound: None,
         need: None,
         narrow: None,
+        target: None,
     })
 }
 
@@ -4486,39 +4818,64 @@ impl Node for SortNode {
                         // A numeric multikey sort can prune by its first key only when
                         // ties still reach the full sort for the remaining comparisons.
                         let keep_ties = self.keys.len() > 1;
+                        // (Set once this sort's bounded heap is in use, or from the start
+                        // when it is sure to be for any input of more than twice the bound,
+                        // its tuples being of fixed widths: otherwise the sort may go to
+                        // tape, which takes every row.)
+                        let sure = bounded_tuple_max(&self.types, self.mask.as_deref(), &self.keys)
+                            .is_some_and(|len| super::workmem::bounded_heap_sure(super::workmem::work_mem(ctx), b, len));
+                        let heap = Arc::new(std::sync::atomic::AtomicBool::new(sure));
                         if let Some(k) = self.keys.first()
                             && k.using.is_none()
                             && let Expr::Col(col, _) = k.expr
                             && (!keep_ties || self.keys.iter().all(|k| k.using.is_none() && direct_numeric_col(&k.expr)))
                         {
-                            input.topk_below(super::TopK { col, desc: k.desc, nulls_first: k.nulls_first, k: b, keep_ties });
+                            let t = super::TopK { col, desc: k.desc, nulls_first: k.nulls_first, k: b, keep_ties };
+                            input.topk_below(super::TopWish { t, heap: heap.clone() });
                         }
-                        let (rows, n) = sort_input_bounded(&mut input, &self.keys, b, ctx)?;
-                        if let Some(instr) = ctx.instr.borrow().as_ref() {
-                            let st = super::extsort::bounded_stats(&rows, n, b, &self.keys, &self.types, ctx);
-                            instr.update(self.key, |s| s.sort = Some(st));
+                        match sort_input_bounded(&mut input, &self.keys, &self.types, self.mask.as_ref(), self.need.as_deref(), b, &heap, ctx)? {
+                            BoundedSort::Mem(rows, st) => {
+                                if let Some(instr) = ctx.instr.borrow().as_ref() {
+                                    instr.update(self.key, |s| s.sort = Some(st));
+                                }
+                                rows
+                            }
+                            // (The bound didn't fit work_mem: the full sort's runs and merge.)
+                            BoundedSort::Tape(sort, narrow) => {
+                                self.narrow = narrow;
+                                let (out, method, kb) = sort.finish(ctx)?;
+                                if let Some(instr) = ctx.instr.borrow().as_ref() {
+                                    instr.update(self.key, |s| s.sort = Some((method, kb)));
+                                }
+                                self.out = out;
+                                return self.next_out(ctx);
+                            }
                         }
-                        rows
                     }
                     None => {
                         // tuplesort: in memory while work_mem holds the rows, else runs on
                         // disk merged as they're read; the rows held narrowed to the columns
                         // read (`Narrow`), decided at the first.
                         let mut sort: Option<super::extsort::ExtSort> = None;
+                        read_in_chunks(&mut input, ctx)?;
                         while let Some(r) = input.next(ctx)? {
                             ctx.check()?;
                             let s = match &mut sort {
                                 Some(s) => s,
                                 None => {
                                     self.narrow = narrow_sort(self.need.as_deref(), r.len(), &self.keys);
-                                    sort.insert(super::extsort::ExtSort::new(
+                                    let s = sort.insert(super::extsort::ExtSort::new(
                                         &self.keys,
                                         self.types.clone(),
                                         self.mask.clone(),
                                         self.narrow.as_ref(),
                                         false,
                                         ctx,
-                                    ))
+                                    ));
+                                    if let Some(t) = &self.target {
+                                        s.layout(t);
+                                    }
+                                    s
                                 }
                             };
                             s.put(r, self.narrow.as_ref().map(|(n, _)| n), ctx)?;
@@ -5351,7 +5708,8 @@ impl Node for UniqueNode {
                 Some(pre) if pre > 0 && pre <= ordered && pre < self.keys.len() && (self.early || self.counted.is_some()) => {
                     sort_presorted(input, &self.keys, types, None, pre, self.counted, ctx)
                 }
-                _ => sort_all(input, &self.keys, types, None, None, ctx)?,
+                // (Counted for the Sort EXPLAIN shows below the Unique: its tuplesort's figures.)
+                _ => sort_all(input, &self.keys, types, None, self.counted.filter(|_| self.below == Some(0)), ctx)?,
             });
         }
         let Some(sorted) = self.sorted.as_mut() else { return Ok(None) };
@@ -7267,6 +7625,21 @@ impl Node for NestLoopNode {
         }
     }
 
+    /// An inner join's parameterized inner scan equates a column of its own with a column of
+    /// the outer row (`inner.x = outer.y`, its index condition): equal in every joined row.
+    fn equal_cols(&self) -> Vec<(usize, usize)> {
+        if self.kind != JoinKind::Inner || self.params.is_empty() {
+            return Vec::new();
+        }
+        crate::sql::explain::param_equalities(&self.right_plan)
+            .into_iter()
+            .filter_map(|(j, k)| match self.params.get(k) {
+                Some(Expr::Col(i, _)) if j < self.nright => Some((*i, self.nleft + j)),
+                _ => None,
+            })
+            .collect()
+    }
+
     fn next(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
         match self.step(ctx)? {
             None => Ok(None),
@@ -7428,16 +7801,73 @@ struct InnerStats {
     bytes: [u64; 32],
     rows: u64,
     types: Vec<crate::types::DataType>,
+    tuples: HashTuples,
+}
+
+/// The tuples a Hash puts in its table, (hash value, t_len) in the order they come: a
+/// Parallel Hash's Memory Usage in EXPLAIN (`hashjoin::parallel_memory_kb`).
+struct HashTuples {
+    /// The hashed rows' column types, and the tuple's columns in the Hash's target list
+    /// order (`HashJoinNode::hash_order`).
+    types: Vec<crate::types::DataType>,
+    order: Vec<usize>,
+    ktypes: Vec<crate::types::DataType>,
+    keep_nulls: bool,
+    cat: Arc<crate::catalog::Catalog>,
+    lens: super::workmem::OrderLen,
+    out: Vec<(u32, u32)>,
+}
+
+impl HashTuples {
+    /// A row of keys `k` (as evaluated, not normalised) hashed: a NULL key's only when the
+    /// join keeps the hashed side's unmatched rows.
+    fn push(&mut self, k: &[Value], r: &[Value], ctx: &ExecCtx) {
+        if self.keep_nulls || !k.iter().any(Value::is_null) {
+            self.out.push((super::pghash::combine(k, &self.ktypes, Some(&self.cat)), self.lens.of(r, &self.types, &self.order, ctx) as u32));
+        }
+    }
+
+    /// Kept for EXPLAIN under the hashed side's nodes (`hashed_keys`).
+    fn record(self, plan: &Arc<Plan>, instr: &super::Instr) {
+        let tuples: Arc<[(u32, u32)]> = self.out.into();
+        for k in hashed_keys(plan) {
+            instr.hash_tuples.borrow_mut().entry(k).or_default().push(tuples.clone());
+        }
+    }
+}
+
+/// The nodes EXPLAIN may key a Hash of `plan`'s rows by: its own, and those below its Sorts
+/// and projections (EXPLAIN's plan may hash a relation where this one merges, its node
+/// keyed by the scan).
+fn hashed_keys(plan: &Arc<Plan>) -> Vec<usize> {
+    let mut keys = vec![Arc::as_ptr(plan) as usize];
+    let mut p: &Plan = plan;
+    while let Plan::Sort { input, .. } | Plan::Project { input, .. } = p {
+        keys.push(Arc::as_ptr(input) as usize);
+        p = input;
+    }
+    keys
 }
 
 impl InnerStats {
-    fn new(plan: &Plan) -> InnerStats {
+    /// A hash join's inner rows under EXPLAIN ANALYZE (`join`'s, whole rows of `plan`).
+    fn new(join: &HashJoinNode, plan: &Plan, ctx: &ExecCtx) -> InnerStats {
         let types = crate::sql::paths::analyzejoins::col_types(plan);
-        InnerStats { counts: HashMap::default(), bytes: [0; 32], rows: 0, types }
+        let tuples = HashTuples {
+            types: types.clone(),
+            order: join.hash_order(types.len(), join.inner_cols().as_deref()),
+            ktypes: key_types(&join.rkeys),
+            keep_nulls: matches!(join.kind, JoinKind::Right | JoinKind::Full),
+            cat: ctx.catalog(),
+            lens: Default::default(),
+            out: Vec::new(),
+        };
+        InnerStats { counts: HashMap::default(), bytes: [0; 32], rows: 0, types, tuples }
     }
 
     fn add(&mut self, r: &[Value], keys: &[Expr], ctx: &ExecCtx) -> Result<()> {
         let k = eval_all(keys, r, ctx)?;
+        self.tuples.push(&k, r, ctx);
         *self.counts.entry(format!("{k:?}")).or_default() += 1;
         let text = |v: &Value, ty: &crate::types::DataType| crate::types::text::format_value(v, ty, ctx.fmt());
         for ((v, ty), b) in r.iter().zip(&self.types).zip(self.bytes.iter_mut()) {
@@ -7453,14 +7883,9 @@ impl InnerStats {
         let Some(instr) = ctx.instr.borrow().clone() else { return };
         let max = self.counts.values().copied().max().unwrap_or(0);
         // (The bunching and the values' sizes under the inner relation's own nodes too, below a merge
-        // join's Sort and the projection over its scan: EXPLAIN's plan may hash that
-        // relation where this one merges, its node keyed by the scan.)
-        let mut keys = vec![Arc::as_ptr(plan) as usize];
-        let mut p: &Plan = plan;
-        while let Plan::Sort { input, .. } | Plan::Project { input, .. } = p {
-            keys.push(Arc::as_ptr(input) as usize);
-            p = input;
-        }
+        // join's Sort and the projection over its scan: `hashed_keys`.)
+        let keys = hashed_keys(plan);
+        self.tuples.record(plan, &instr);
         for k in keys {
             instr.update(k, |s| {
                 s.hash_max_group = s.hash_max_group.max(max);
@@ -7521,6 +7946,12 @@ struct HashJoinNode {
     /// such a join); `merge_ended` once an outer row passes them.
     merge_end: Option<Option<(Vec<SortKey>, Vec<Value>)>>,
     merge_ended: bool,
+    /// Under EXPLAIN ANALYZE, the outer rows as a Hash of them would hold them
+    /// (`HashTuples`), until the outer side ends: EXPLAIN shows the sides the other way
+    /// round when its costs say so, PostgreSQL hashing these rows.
+    outer_tuples: Option<HashTuples>,
+    /// `msim` or `outer_tuples` may be set: the probe's per-row work for them.
+    rare: bool,
     /// The planner's estimate of the inner side (rows, width), which sizes PostgreSQL's
     /// table: a planned hash join's table is modelled (`hashjoin`), and batched past
     /// hash_mem.
@@ -7730,6 +8161,8 @@ impl HashJoinNode {
             kbuf: Vec::new(),
             outer_first: meta.outer_first,
             merge_end: None,
+            outer_tuples: None,
+            rare: meta.method == Some(crate::sql::plan::JoinMethod::Merge),
             merge_ended: false,
             inner_est: meta.hash_inner.filter(|_| meta.method != Some(crate::sql::plan::JoinMethod::Merge)),
             msim: (meta.method == Some(crate::sql::plan::JoinMethod::Merge)
@@ -7776,9 +8209,10 @@ impl HashJoinNode {
         if let Some(est) = self.inner_est {
             return self.build_hashed(est, ctx);
         }
+        self.start_outer_tuples(ctx);
         // (The inner columns the output and condition read, and the keys': the inner rows are
         // read with only those, the keys over them.)
-        let narrow = self.inner_narrow(ctx);
+        let narrow = self.inner_narrow(4, ctx);
         let rows = match &narrow {
             Some((n, need, _)) => super::collect_need(&self.right_plan, Some(need.clone()), ctx, |r| n.shrink(r))?,
             // (Still told the columns read: a Sort below counts its tuples by them.)
@@ -7786,7 +8220,7 @@ impl HashJoinNode {
         };
         // (EXPLAIN ANALYZE: how the rows bunch on their keys, which batching can't split.)
         if ctx.instr.borrow().is_some() {
-            let mut st = InnerStats::new(&self.right_plan);
+            let mut st = InnerStats::new(self, &self.right_plan, ctx);
             for r in &rows {
                 st.add(r, &self.rkeys, ctx)?;
             }
@@ -7815,14 +8249,15 @@ impl HashJoinNode {
 
 impl HashJoinNode {
     /// The inner rows narrowed to the columns the join's output, its condition and its keys
-    /// read (`Narrow`), the mask the inner side is opened with, and the keys over the
-    /// narrowed rows. None: whole rows (under EXPLAIN ANALYZE, whose sizes read them).
-    fn inner_narrow(&self, ctx: &ExecCtx) -> Option<(Narrow, Vec<bool>, Vec<Expr>)> {
+    /// read (`Narrow`, when `min` columns or more go), the mask the inner side is opened with,
+    /// and the keys over the narrowed rows. None: whole rows (under EXPLAIN ANALYZE, whose
+    /// sizes read them).
+    fn inner_narrow(&self, min: usize, ctx: &ExecCtx) -> Option<(Narrow, Vec<bool>, Vec<Expr>)> {
         if ctx.instrumented() {
             return None;
         }
         let inner = self.inner_cols()?;
-        let n = Narrow::of(&inner, self.nright)?;
+        let n = Narrow::dropping(&inner, self.nright, min)?;
         let keys = self.rkeys.iter().map(|e| n.expr(e)).collect::<Option<Vec<_>>>()?;
         Some((n, inner, keys))
     }
@@ -8064,10 +8499,69 @@ impl HashJoinNode {
 }
 
 impl HashJoinNode {
+    /// The Hash's tuple's columns, in its target list's order (the columns read above first):
+    /// places in the inner rows of `width` columns, of those in `cols` (None: all).
+    fn hash_order(&self, width: usize, cols: Option<&[bool]>) -> Vec<usize> {
+        let inner = |c: usize| cols.is_none_or(|m| m.get(c).copied().unwrap_or(false));
+        let up = |c: usize| self.above.as_ref().is_none_or(|m| m.get(c).copied().unwrap_or(false));
+        let first = (0..width).filter(|&c| inner(c) && up(c));
+        let rest = (0..width).filter(|&c| inner(c) && !up(c));
+        first.chain(rest).collect()
+    }
+
+    /// Under EXPLAIN ANALYZE, the outer rows as a Hash of them would hold them
+    /// (`outer_tuples`; whether EXPLAIN hashes them is its own): their columns read above
+    /// or by the keys, those read above first.
+    fn start_outer_tuples(&mut self, ctx: &ExecCtx) {
+        if !ctx.instrumented() {
+            return;
+        }
+        let types = crate::sql::paths::analyzejoins::col_types(&self.left_plan);
+        let up = |c: usize| self.keep.as_ref().is_none_or(|m| m.get(c).copied().unwrap_or(false));
+        let mut read: Vec<bool> = (0..types.len()).map(up).collect();
+        if !self.lkeys.iter().all(|e| super::need::mark(e, &mut read)) {
+            read.iter_mut().for_each(|r| *r = true);
+        }
+        let first = (0..types.len()).filter(|&c| read.get(c).copied().unwrap_or(false) && up(c));
+        let rest = (0..types.len()).filter(|&c| read.get(c).copied().unwrap_or(false) && !up(c));
+        self.rare = true;
+        self.outer_tuples = Some(HashTuples {
+            order: first.chain(rest).collect(),
+            types,
+            ktypes: key_types(&self.lkeys),
+            // (PostgreSQL's Right / Full join keeps its hashed side's unmatched rows.)
+            keep_nulls: matches!(self.kind, JoinKind::Left | JoinKind::Full),
+            cat: ctx.catalog(),
+            lens: Default::default(),
+            out: Vec::new(),
+        });
+    }
+
+    /// The outer side ended: its rows' tuples kept for EXPLAIN (`start_outer_tuples`).
+    fn end_outer_tuples(&mut self, ctx: &ExecCtx) {
+        if let Some(t) = self.outer_tuples.take()
+            && let Some(instr) = ctx.instr.borrow().clone()
+        {
+            t.record(&self.left_plan, &instr);
+        }
+    }
+
     /// A planned hash join's build: the inner rows go into PostgreSQL's table as its Hash
     /// puts them there (`hashjoin::HashTable`), into batches past hash_mem.
     fn build_hashed(&mut self, est: (f64, u32), ctx: &ExecCtx) -> Result<()> {
-        let narrow = self.inner_narrow(ctx);
+        self.start_outer_tuples(ctx);
+        // (create_hashjoin_plan's skew column: one clause, over an outer column.)
+        let useskew = skew_column(&self.lkeys).is_some_and(|c| crate::sql::explain::pwagg::origin(&self.left_plan, c).is_some());
+        // (A Parallel Hash's table is shared by the participants: their combined hash_mem
+        // when it holds the table whole.)
+        let ph = ctx.parallel_hashes.borrow().iter().find(|p| p.inner == Arc::as_ptr(&self.right_plan) as usize).copied();
+        let shared = ph.as_ref().and_then(|p| super::hashjoin::HashTable::new_shared(p, ctx));
+        let mut hj = shared.unwrap_or_else(|| super::hashjoin::HashTable::new(est.0, est.1, useskew, ctx));
+        // (A table in batches, or a Parallel Hash's, narrowed for any column that goes: each
+        // batch's table would keep only the others anyway (`Built::compact`, a copy a row at
+        // each batch's load), the batch files hold only those, and a Parallel Hash's scan
+        // workers make the narrowed rows. Other builds: when four or more go.)
+        let narrow = self.inner_narrow(if ph.is_some() || hj.batched() { 1 } else { 4 }, ctx);
         let cols = self.inner_cols();
         let types = crate::sql::paths::analyzejoins::col_types(&self.right_plan);
         // (The Hash's tuple has the columns of its target list: a narrowed row's all.)
@@ -8076,31 +8570,19 @@ impl HashJoinNode {
             None => (types.clone(), cols.clone()),
         };
         // (The tuple's columns in the Hash's target list order, as places in the rows read.)
-        let order: Vec<usize> = {
-            let inner = |c: usize| cols.as_ref().is_none_or(|m| m.get(c).copied().unwrap_or(false));
-            let up = |c: usize| self.above.as_ref().is_none_or(|m| m.get(c).copied().unwrap_or(false));
-            let first = (0..types.len()).filter(|&c| inner(c) && up(c));
-            let rest = (0..types.len()).filter(|&c| inner(c) && !up(c));
-            first
-                .chain(rest)
-                .map(|c| narrow.as_ref().map_or(Some(c), |(n, ..)| n.place(c)))
-                .collect::<Option<Vec<usize>>>()
-                .unwrap_or_default()
-        };
+        let order: Vec<usize> = self
+            .hash_order(types.len(), cols.as_deref())
+            .into_iter()
+            .map(|c| narrow.as_ref().map_or(Some(c), |(n, ..)| n.place(c)))
+            .collect::<Option<Vec<usize>>>()
+            .unwrap_or_default();
         let rkeys = narrow.as_ref().map_or_else(|| self.rkeys.clone(), |(_, _, k)| k.clone());
         let ktypes = key_types(&rkeys);
         let keep_nulls = matches!(self.kind, JoinKind::Right | JoinKind::Full);
-        // (create_hashjoin_plan's skew column: one clause, over an outer column.)
-        let useskew = skew_column(&self.lkeys).is_some_and(|c| crate::sql::explain::pwagg::origin(&self.left_plan, c).is_some());
-        // (A Parallel Hash's table is shared by the participants: their combined hash_mem
-        // when it holds the table whole.)
-        let ph = ctx.parallel_hashes.borrow().iter().find(|p| p.inner == Arc::as_ptr(&self.right_plan) as usize).copied();
-        let shared = ph.as_ref().and_then(|p| super::hashjoin::HashTable::new_shared(p, ctx));
-        let mut hj = shared.unwrap_or_else(|| super::hashjoin::HashTable::new(est.0, est.1, useskew, ctx));
         if useskew && hj.wants_skew() {
             hj.build_skew(&skew_mcvs(&self.left_plan, &self.lkeys, ctx));
         }
-        let mut st = ctx.instr.borrow().is_some().then(|| InnerStats::new(&self.right_plan));
+        let mut st = ctx.instr.borrow().is_some().then(|| InnerStats::new(self, &self.right_plan, ctx));
         let cat = ctx.catalog();
         let need = narrow.as_ref().map_or_else(|| tcols.clone(), |(_, n, _)| Some(n.clone()));
         // (The keys of the rows in the table, in its rows' order while it has one batch: the
@@ -8262,7 +8744,20 @@ impl HashJoinNode {
     fn load_batch(&mut self, ctx: &ExecCtx) -> Result<()> {
         let b = self.batching.as_mut().unwrap();
         let (rows, table, decoded) = b.hj.take_batch();
-        let ints = b.preints.take().filter(|p| p.len() == rows.len());
+        // (A batch's table of rows read back or moved: one integer key that is a column of
+        // them, read there while every one is an integer.)
+        let ints = b.preints.take().filter(|p| p.len() == rows.len()).or_else(|| match &b.rkeys[..] {
+            [Expr::Col(c, _)] if decoded.is_none() && self.rnorm.first().is_none_or(|n| *n == super::pipe::Norm::Int) => rows
+                .iter()
+                .map(|r| match r.get(*c) {
+                    Some(Value::Int4(x)) => Some(*x as i64),
+                    Some(Value::Int8(x)) => Some(*x),
+                    Some(Value::Int2(x)) => Some(*x as i64),
+                    _ => None,
+                })
+                .collect::<Option<Vec<i64>>>(),
+            _ => None,
+        });
         let mut by_key = Vec::with_capacity(if ints.is_some() { 0 } else { rows.len() });
         match b.prekeys.take().filter(|p| p.len() == rows.len()) {
             // (The keys are `ints`.)
@@ -8321,14 +8816,36 @@ impl HashJoinNode {
                     Some(r) => r,
                     None => match self.left.next(ctx)? {
                         Some(r) => r,
-                        None => return Ok(None),
+                        None => {
+                            if let Some(t) = self.outer_tuples.take()
+                                && let Some(instr) = ctx.instr.borrow().clone()
+                            {
+                                t.record(&self.left_plan, &instr);
+                            }
+                            return Ok(None);
+                        }
                     },
                 };
-                let k = eval_all(&self.lkeys, &r, ctx)?;
-                if !fill_outer && k.iter().any(Value::is_null) {
-                    continue;
+                if let Some(t) = &mut self.outer_tuples {
+                    t.push(&eval_all(&self.lkeys, &r, ctx)?, &r, ctx);
                 }
-                (r, super::pghash::combine(&k, &b.oktypes, Some(&b.cat)), None)
+                // (One key that is a column: hashed where it is, no vector made for it.)
+                let h = match &self.lkeys[..] {
+                    [Expr::Col(c, _)] if *c < r.len() => {
+                        if !fill_outer && r[*c].is_null() {
+                            continue;
+                        }
+                        super::pghash::combine(std::slice::from_ref(&r[*c]), &b.oktypes, Some(&b.cat))
+                    }
+                    _ => {
+                        let k = eval_all(&self.lkeys, &r, ctx)?;
+                        if !fill_outer && k.iter().any(Value::is_null) {
+                            continue;
+                        }
+                        super::pghash::combine(&k, &b.oktypes, Some(&b.cat))
+                    }
+                };
+                (r, h, None)
             } else {
                 let Some(rd) = b.outer.as_mut() else { return Ok(None) };
                 match b.hj.read(rd)? {
@@ -8342,14 +8859,15 @@ impl HashJoinNode {
                 return Ok(Some(row));
             }
             ctx.check()?;
-            let row: Row = match &b.ocols {
-                Some(c) => row
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, v)| if c.get(i).copied().unwrap_or(true) { v } else { Value::Null })
-                    .collect(),
-                None => row,
-            };
+            // (The columns nothing reads go as NULLs, in the row itself.)
+            let mut row = row;
+            if let Some(c) = &b.ocols {
+                for (v, &k) in row.iter_mut().zip(c.iter()) {
+                    if !k && !matches!(v, Value::Null) {
+                        *v = Value::Null;
+                    }
+                }
+            }
             let tlen = match tlen {
                 Some(l) => l,
                 None => {
@@ -8585,8 +9103,16 @@ impl HashJoinNode {
                         for (e, n) in self.lkeys.iter().zip(&self.lnorm) {
                             k.push(super::pipe::norm(eval(e, &l, ctx)?, *n));
                         }
-                        if self.msim.is_some() {
-                            self.merge_reads(Some(&k), Some(&l[..]), ctx)?;
+                        // (EXPLAIN ANALYZE's per-row work, a merge join's walk or the outer
+                        // rows' tuples (`next_outer` has them when batched): one test a row
+                        // otherwise.)
+                        if self.rare {
+                            if !batched && let Some(t) = &mut self.outer_tuples {
+                                t.push(&eval_all(&self.lkeys, &l, ctx)?, &l, ctx);
+                            }
+                            if self.msim.is_some() {
+                                self.merge_reads(Some(&k), Some(&l[..]), ctx)?;
+                            }
                         }
                         if self.merge
                             && matches!(self.kind, JoinKind::Inner | JoinKind::Semi)
@@ -8601,6 +9127,7 @@ impl HashJoinNode {
                         self.cur = Some((l, span, 0, false));
                     }
                     None => {
+                        self.end_outer_tuples(ctx);
                         if matches!(self.kind, JoinKind::Right | JoinKind::Full) {
                             // (The rows the workers matched, with the ones matched here.)
                             if let Some(m) = self.shared_matched.take() {
@@ -8687,6 +9214,36 @@ impl HashJoinNode {
 }
 
 impl Node for HashJoinNode {
+    /// A merge join's rows come in its outer side's order (the engine reads the outer side
+    /// a row at a time and looks its matches up among the inner rows): an inner, left, semi
+    /// or anti join run in one batch, before its first row.
+    fn key_order(&self) -> Option<Vec<(usize, bool, bool)>> {
+        if !self.merge
+            || self.batching.is_some()
+            || self.level != super::pipe::ALL
+            || self.cur.is_some()
+            || !matches!(self.kind, JoinKind::Inner | JoinKind::Left | JoinKind::Semi | JoinKind::Anti)
+        {
+            return None;
+        }
+        self.left.key_order()
+    }
+
+    /// An inner merge join's key columns are equal on its two sides in every row.
+    fn equal_cols(&self) -> Vec<(usize, usize)> {
+        if !self.merge || self.kind != JoinKind::Inner {
+            return Vec::new();
+        }
+        self.lkeys
+            .iter()
+            .zip(&self.rkeys)
+            .filter_map(|(l, r)| match (l, r) {
+                (Expr::Col(i, _), Expr::Col(j, _)) => Some((*i, self.nleft + *j)),
+                _ => None,
+            })
+            .collect()
+    }
+
     fn next(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
         match self.step(ctx)? {
             None => Ok(None),

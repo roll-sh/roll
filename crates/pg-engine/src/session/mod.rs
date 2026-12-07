@@ -281,6 +281,71 @@ pub struct Portal {
     planned: Option<Arc<BoundQuery>>,
 }
 
+/// The session's bound portals: the unnamed one in a slot of its own (each Bind naming no
+/// portal replaces it, and Execute takes it out for its run and puts it back), the named
+/// ones by name.
+#[derive(Default)]
+pub struct Portals {
+    unnamed: Option<Portal>,
+    named: hashbrown::HashMap<String, Portal>,
+}
+
+impl Portals {
+    pub fn get(&self, name: &str) -> Option<&Portal> {
+        match name.is_empty() {
+            true => self.unnamed.as_ref(),
+            false => self.named.get(name),
+        }
+    }
+
+    pub fn get_mut(&mut self, name: &str) -> Option<&mut Portal> {
+        match name.is_empty() {
+            true => self.unnamed.as_mut(),
+            false => self.named.get_mut(name),
+        }
+    }
+
+    pub fn contains_key(&self, name: &str) -> bool {
+        self.get(name).is_some()
+    }
+
+    pub fn remove(&mut self, name: &str) -> Option<Portal> {
+        match name.is_empty() {
+            true => self.unnamed.take(),
+            false => self.named.remove(name),
+        }
+    }
+
+    pub fn insert(&mut self, name: String, p: Portal) -> Option<Portal> {
+        match name.is_empty() {
+            true => self.unnamed.replace(p),
+            false => self.named.insert(name, p),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.unnamed = None;
+        self.named.clear();
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &Portal> {
+        self.unnamed.iter().chain(self.named.values())
+    }
+
+    /// The portals' names, the unnamed one's ("") first.
+    pub fn names(&self) -> Vec<String> {
+        self.unnamed.iter().map(|_| String::new()).chain(self.named.keys().cloned()).collect()
+    }
+}
+
+impl std::ops::Index<&String> for Portals {
+    type Output = Portal;
+
+    fn index(&self, name: &String) -> &Portal {
+        self.get(name).expect("a portal")
+    }
+}
+
 /// How far a portal's statement has run (its PortalStatus, and the rows PortalRun holds).
 enum PortalRun {
     /// Not run yet: the next Execute runs it.
@@ -377,7 +442,7 @@ pub struct Session {
     /// The analysis of the statement a Parse last bound, when it plans again alone
     /// (`litplan::analyzed_bound`).
     last_unplanned: Option<Arc<crate::sql::binder::Analyzed>>,
-    pub portals: hashbrown::HashMap<String, Portal>,
+    pub portals: Portals,
     pub cancel: Arc<AtomicBool>,
     /// The server's loop clears `cancel` when it waits for the client (else a transaction's
     /// start does: an embedded caller's cancel ends with the statement it meant).
@@ -948,7 +1013,7 @@ impl Session {
             return Err(e);
         }
         if commit && let Err(e) = (|| {
-            let names: Vec<_> = self.portals.keys().cloned().collect();
+            let names = self.portals.names();
             for name in names {
                 self.close_portal(&name)?;
             }
@@ -1926,6 +1991,19 @@ impl Session {
         params: &[Value],
         cursor: bool,
     ) -> Result<Arc<BoundQuery>> {
+        self.bound_with(p, stmt, params, cursor, false)
+    }
+
+    /// `bound_as`; `as_planned`: for EXPLAIN of a statement of its own (`p` is kept by nobody
+    /// else), `Binder::as_planned`.
+    pub(super) fn bound_with(
+        &mut self,
+        p: &Prepared,
+        stmt: &Node,
+        params: &[Value],
+        cursor: bool,
+        as_planned: bool,
+    ) -> Result<Arc<BoundQuery>> {
         self.ensure_txn();
         // (A binding that left its PL/pgSQL calls for planning is only an analysis: a plan
         // to run is bound again, running them. Nor is one kept or reused for a cursor, or
@@ -1989,6 +2067,8 @@ impl Session {
             let mut b = Binder::new(ctx, types);
             b.no_params = no_params;
             b.defer_procs = defer_procs;
+            // (Not an analysis that is kept to be planned again.)
+            b.as_planned = as_planned && !keep_unplanned;
             b.proc_memo = memo.clone();
             b.param_domains = domains;
             // (The query's own level: 1.)
@@ -2446,7 +2526,7 @@ impl Session {
                 // The Gathers' workers (other backends see them while the statement runs); the
                 // part below each Gather that only the workers would run (its locks end with
                 // them).
-                let _launched = crate::exec::parallel_part::start(&bq.plan, &bq.perms.locks, ctx, count_workers, parallel_workers_alone, &mut workers, &bq.gathers);
+                let _launched = crate::exec::parallel_part::start(&bq.plan, &bq.perms.locks, ctx, count_workers, parallel_workers_alone, &mut workers, &bq.gathers, &bq.found);
                 // ExecutorRun begins (past ExecutorStart's permission checks): the RowDescription
                 // goes out, so an error from here on follows it.
                 let mut feed = sink.as_deref_mut().map(|k| sink::Feed::new(k, &bq.cols));

@@ -78,9 +78,27 @@ pub struct BoundQuery {
     /// Its EXPLAIN total cost, found with the Gathers when a plan choice needs it
     /// (`Session::plan_cost`), with the plan it is of.
     pub cost: std::sync::OnceLock<(Arc<Plan>, f64)>,
+    /// The Gathers of its EXPLAIN tree where that tree was built as it was bound
+    /// (`Analyzed::run_plan`), with the plan: `gathers` is made of them the first time it runs.
+    pub found: std::sync::OnceLock<(Arc<Plan>, Arc<[crate::sql::explain::GatherAt]>)>,
     /// What planning ran or left of its immutable PL/pgSQL calls over constants
     /// (evaluate_function).
     pub procs: Procs,
+}
+
+impl BoundQuery {
+    /// Its total cost and the Gathers of its EXPLAIN tree are `found`
+    /// (`explain::total_and_gathers` of its plan, made as it was bound): kept, so its first
+    /// run and a plan choice build that tree no more (`exec::parallel_part::start`,
+    /// `Session::plan_cost`).
+    fn keep_found(&self, found: Option<(f64, Vec<crate::sql::explain::GatherAt>)>, ctx: &ExecCtx) {
+        let Some((total, gathers)) = found else { return };
+        let _ = self.found.set((self.plan.clone(), gathers.into()));
+        // (A lone scan's cost is its access path's, `paths::planned_total`: not the tree's.)
+        if crate::sql::paths::planned_total(&self.plan, ctx, false).is_none() {
+            let _ = self.cost.set((self.plan.clone(), total));
+        }
+    }
 }
 
 /// A statement's immutable PL/pgSQL calls over constants, which PostgreSQL's planner runs
@@ -144,6 +162,8 @@ pub struct Analyzed {
     /// Where its SELECT's own level placed the WHERE (`Binder::keep_site`).
     site: Option<Arc<custom::WhereSite>>,
     procs: Procs,
+    /// `Binder::as_planned`.
+    as_planned: bool,
 }
 
 /// What `Analyzed::plan` plans.
@@ -195,7 +215,8 @@ impl Analyzed {
             crate::sql::paths::check_planned_total(&plan, ctx, &settled);
             crate::sql::paths::check_rechoose(&plan, choice, ctx, &settled);
         }
-        Ok(BoundQuery {
+        let (plan, found) = self.run_plan(plan, hidden_rtes, ctx);
+        let bq = BoundQuery {
             plan,
             cols: self.cols.clone(),
             params: self.params.clone(),
@@ -204,8 +225,11 @@ impl Analyzed {
             param_domains: self.param_domains.clone(),
             gathers: Default::default(),
             cost: Default::default(),
+            found: Default::default(),
             procs: self.procs.clone(),
-        })
+        };
+        bq.keep_found(found, ctx);
+        Ok(bq)
     }
 
     /// `plan`, once.
@@ -230,7 +254,8 @@ impl Analyzed {
             crate::sql::paths::check_planned_total(&plan, ctx, &settled);
             crate::sql::paths::check_rechoose(&plan, choice, ctx, &settled);
         }
-        Ok(BoundQuery {
+        let (plan, found) = self.run_plan(plan, hidden_rtes, ctx);
+        let bq = BoundQuery {
             plan,
             cols: self.cols,
             params: self.params,
@@ -239,8 +264,52 @@ impl Analyzed {
             param_domains: self.param_domains,
             gathers: Default::default(),
             cost: Default::default(),
+            found: Default::default(),
             procs: self.procs.clone(),
-        })
+        };
+        bq.keep_found(found, ctx);
+        Ok(bq)
+    }
+
+    /// The plan a run of the statement takes: `plan` (as planned), with each join group
+    /// whose grouping or DISTINCT EXPLAIN shows reading its sorted tree running that tree
+    /// (`explain::run_plan`: one build of the tree a run builds for its Gathers). With the
+    /// total and the Gathers that build found, when the plan stays as planned: its run's.
+    /// (Debug builds: the plan is the one a build of EXPLAIN's own tree gives,
+    /// `explain::ordered_plan`, unless the sizes or statistics changed between the two.)
+    fn run_plan(
+        &self,
+        plan: Arc<Plan>,
+        #[cfg_attr(not(debug_assertions), allow(unused_variables))] hidden_rtes: usize,
+        ctx: &ExecCtx,
+    ) -> (Arc<Plan>, Option<(f64, Vec<crate::sql::explain::GatherAt>)>) {
+        if self.as_planned {
+            return (plan, None);
+        }
+        #[cfg(debug_assertions)]
+        let (cat0, (run, reads)) = (ctx.catalog(), crate::sql::literals::observing(|| crate::sql::explain::run_plan(&plan, ctx)));
+        #[cfg(not(debug_assertions))]
+        let run = crate::sql::explain::run_plan(&plan, ctx);
+        let Some(run) = run else { return (plan, None) };
+        #[cfg(debug_assertions)]
+        {
+            let shown = crate::sql::explain::ordered_plan(&plan, hidden_rtes, ctx);
+            let same = match (&run.plan, &shown) {
+                (None, None) => true,
+                (Some(a), Some(b)) => format!("{a:?}") == format!("{b:?}"),
+                _ => false,
+            };
+            assert!(
+                same || !crate::sql::literals::unchanged_since(ctx, &cat0, &reads),
+                "the plan to run isn't the tree EXPLAIN shows: {:?} for {:?}",
+                run.plan,
+                shown
+            );
+        }
+        match run.plan {
+            Some(p) => (p, None),
+            None => (plan, Some((run.total, run.gathers))),
+        }
     }
 
     /// The plan, planned, with the range table entries it hides.
@@ -877,6 +946,12 @@ pub struct Binder<'b, 'a> {
     /// An analysis to be kept: where its SELECT's own level placed the WHERE is noted
     /// (`custom::WhereSite`), for custom plans made from it (`Analyzed::bind_values`).
     pub keep_site: bool,
+    /// The statement is bound to be explained, not run or kept (EXPLAIN of a statement that
+    /// isn't a prepared one's): its plan stays as the planner left it. EXPLAIN shows the same
+    /// tree for it as for the plan a run takes (`explain::ordered_plan`, which costs a build
+    /// of that tree), and EXPLAIN ANALYZE swaps in the trees it shows itself
+    /// (`explain::analyzed_plan`).
+    pub as_planned: bool,
     pub(crate) where_site: custom::Sites,
     /// Relations that exist but can't be referenced here (the other side of a MERGE NOT
     /// MATCHED clause), for errors.
@@ -1045,6 +1120,7 @@ impl<'b, 'a> Binder<'b, 'a> {
             param_consts: false,
             kept_casts: false,
             keep_site: false,
+            as_planned: false,
             where_site: custom::Sites::None,
             unreachable: Vec::new(),
             in_merge: false,
@@ -1527,6 +1603,7 @@ impl<'b, 'a> Binder<'b, 'a> {
             replannable: self.planned_in_analysis == start,
             site: None,
             procs: self.procs.clone(),
+            as_planned: self.as_planned,
         }
     }
 
@@ -2587,6 +2664,48 @@ impl<'b, 'a> Binder<'b, 'a> {
             let folded = Expr::Const(v, to);
             self.note_const_coll(&e, &folded);
             return Ok(folded);
+        }
+        // eval_const_expressions over a cast of a cast that leaves its value as it is (a
+        // RelabelType once the length coercions known to fit are dropped: varchar_support
+        // and the like, `costs::binary_coercible`): stacked RelabelTypes become the top one,
+        // or nothing when that gives the value its own type back (applyRelabelType):
+        // `v8::varchar(10)::text` is `(v8)::text`, `t::varchar::text` is `t`. And a length
+        // coercion whose input was relabeled to its type first (`v8::text::varchar(10)`: the
+        // parser hides that relabeling, coerce_type_typmod's hideInputCoercion) runs over the
+        // inner value, of a length it doesn't know. Not in a tree kept for display.
+        // (Among the built-in types whose modifier is the type's own here: a user-defined
+        // base type's length coercion is its own function's, a domain's cast checks.)
+        let modelled = |t: &DataType| {
+            use DataType as T;
+            matches!(
+                t,
+                T::Text | T::Varchar(_) | T::Bpchar(_) | T::Xml | T::Numeric(_) | T::Timestamp(_) | T::Timestamptz(_)
+                    | T::Time(_) | T::Timetz(_) | T::Interval(_) | T::Bit(_) | T::Varbit(_) | T::Int4 | T::Oid | T::Cidr
+                    | T::Inet | T::Regclass | T::Regtype | T::Regproc | T::Regprocedure | T::Regnamespace | T::Regrole
+                    | T::Regconfig | T::Regdictionary | T::Regoper | T::Regoperator | T::Regcollation
+            )
+        };
+        if !self.deparse
+            && let Expr::Cast(_, a, b, _) = &e
+            && *b == from
+            && modelled(a)
+            && modelled(b)
+            && modelled(&to)
+            && crate::sql::costs::binary_coercible(a, b)
+        {
+            let relabel = crate::sql::costs::binary_coercible(&from, &to);
+            let strings = |t: &DataType| matches!(t, DataType::Text | DataType::Varchar(_));
+            let coerced = !relabel && strings(a) && strings(&from) && to.typmod() >= 0 && !from.same_base(&to) && {
+                crate::sql::costs::binary_coercible(&from, &to.without_typmod())
+            };
+            if relabel || coerced {
+                let Expr::Cast(inner, a, ..) = e else { unreachable!("matched above") };
+                return Ok(match () {
+                    _ if relabel && a == to => *inner,
+                    _ if relabel => Expr::Cast(inner, a, to, explicit),
+                    _ => Expr::Cast(inner, a.without_typmod(), to, explicit),
+                });
+            }
         }
         Ok(Expr::Cast(Box::new(e), from, to, explicit))
     }

@@ -2483,6 +2483,10 @@ impl Cluster for Engine {
         v
     }
 
+    fn has_backend(&self, pid: i32) -> bool {
+        self.backends.lock().contains_key(&pid)
+    }
+
     fn start_parallel_workers(&self, leader: i32, n: usize, max_workers: usize, participating: bool, rels: Arc<[u32]>) -> Vec<i32> {
         let mut backends = self.backends.lock();
         let Some(l) = backends.get_mut(&leader) else { return Vec::new() };

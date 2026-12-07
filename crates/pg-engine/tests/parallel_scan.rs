@@ -156,6 +156,27 @@ fn seq_read(s: &mut Session) -> String {
     out(s, "SELECT seq_scan, seq_tup_read FROM pg_stat_user_tables WHERE relname = 'big'").join(",")
 }
 
+/// The sequential scans of `table` that the workers of `queries`' plans start beside the
+/// leader's, as pg_stat_user_tables counts them (PostgreSQL's too): the workers planned, for
+/// each Parallel Seq Scan of the table EXPLAIN shows under a Gather. (The sessions here have
+/// no backend of their own: their Gathers count the workers planned.)
+fn worker_scans(s: &mut Session, queries: &[&str], table: &str) -> i64 {
+    let scan = format!("Parallel Seq Scan on {table}");
+    let mut n = 0;
+    for q in queries {
+        let mut workers = 0;
+        for line in out(s, &format!("EXPLAIN (COSTS OFF) {q}")) {
+            if let Some(w) = line.split("Workers Planned: ").nth(1) {
+                workers = w.chars().take_while(char::is_ascii_digit).collect::<String>().parse().unwrap_or(0);
+            }
+            if line.contains(&scan) {
+                n += workers;
+            }
+        }
+    }
+    n
+}
+
 /// One test at a time: they check process-wide counters of parallel scans.
 static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -236,9 +257,11 @@ fn parallel_scans_match_serial_inner() {
     let (a, i, b) = (since_setup(&stat_serial), since_setup(&stat_inline), since_setup(&stat_parallel));
     assert_eq!(a.len(), 2, "{stat_serial}");
     // (seq_scan and seq_tup_read: twice and three times the serial run's, less the stats
-    // query itself.)
+    // query itself; and in the parallel run a scan for each worker of each parallel scan.)
     assert_eq!(i, [2 * a[0], 2 * a[1]], "{stat_serial} {stat_inline}");
-    assert_eq!(b[0], 3 * a[0], "{stat_serial} {stat_parallel}");
+    let workers = worker_scans(&mut s, QUERIES, "big");
+    assert!(workers > 0, "parallel plans");
+    assert_eq!(b[0], 3 * a[0] + workers, "{stat_serial} {stat_parallel}");
     // (An error stops a scan at the first row it meets that fails: the serial scan meets it in
     // the updated table's heap order, the workers in storage order, a few hundred rows apart.)
     assert!((b[1] - 3 * a[1]).abs() <= 1000, "{stat_serial} {stat_parallel}");
@@ -371,7 +394,10 @@ fn parallel_joins_match_serial_inner() {
     };
     let (a, b) = (n(&stat_serial), n(&stat_parallel));
     assert_eq!(a.len(), 2, "{stat_serial}");
-    assert_eq!(b[0], 2 * a[0], "{stat_serial} {stat_parallel}");
+    // (And in the parallel run a scan for each worker of each parallel scan of it.)
+    let workers = worker_scans(&mut s, JOIN_QUERIES, "big");
+    assert!(workers > 0, "parallel plans");
+    assert_eq!(b[0], 2 * a[0] + workers, "{stat_serial} {stat_parallel}");
     assert_eq!(b[1], 2 * a[1], "{stat_serial} {stat_parallel}");
     assert!(serial[13][0].starts_with("ERROR: integer out of range"), "{:?}", serial[13]);
     assert!(serial[14][0].starts_with("ERROR: division by zero"), "{:?}", serial[14]);
@@ -480,13 +506,23 @@ fn probe_keys_read_from_an_index_inner() {
     let n = |st: &str| -> Vec<i64> { st.split('(').skip(1).map(|x| x.split(')').next().unwrap().parse().unwrap()).collect() };
     let (z, a, b) = (n(&stat_before), n(&stat_serial), n(&stat_parallel));
     assert_eq!(a.len(), 4, "{stat_serial}");
-    assert_eq!((b[0] - a[0], b[1] - a[1]), (a[0] - z[0], a[1] - z[1]), "{stat_before} {stat_serial} {stat_parallel}");
+    // (And in the parallel run a scan for each worker of each parallel scan of it.)
+    let workers = worker_scans(&mut s, KEYED_QUERIES, "bigk");
+    assert!(workers > 0, "parallel plans");
+    assert_eq!((b[0] - a[0], b[1] - a[1]), (a[0] - z[0] + workers, a[1] - z[1]), "{stat_before} {stat_serial} {stat_parallel}");
     assert!(a[1] - z[1] > 6 * 420_000, "{stat_before} {stat_serial}");
     assert_eq!((a[2], a[3], b[2], b[3]), (0, 0, 0, 0), "{stat_serial} {stat_parallel}");
     // The table's files written again (VACUUM: in a store writing column blocks, storage
     // format 5, as column blocks, whose rows of other keys a scan passes over by their key
     // columns, `Scan::pass_keys`): the same rows, and every row counted as read still.
+    let need0 = pg_engine::exec::scan::NEED_BLOCK_ROWS.load(Relaxed);
     s.query("VACUUM bigk").unwrap();
+    if std::env::var("ROLL_COLBLOCKS").is_ok_and(|v| v == "1") {
+        // (VACUUM's measure of a table in column blocks: the rows' indexed columns decoded from
+        // the blocks, `decode_table_row_need_block`, no row made; debug builds make them all.)
+        let decoded = pg_engine::exec::scan::NEED_BLOCK_ROWS.load(Relaxed) - need0;
+        assert!(cfg!(debug_assertions) || decoded > 0, "VACUUM's rows decoded from the columns: {decoded}");
+    }
     let blocks = || pg_engine::exec::parscan::KEYED_BLOCK_PASSED.load(Relaxed);
     let col_rows = || pg_engine::exec::parscan::COL_ROWS.load(Relaxed);
     let passed_cols = || pg_engine::exec::parscan::PASSED_COL_ROWS.load(Relaxed);
@@ -501,7 +537,8 @@ fn probe_keys_read_from_an_index_inner() {
         assert_eq!(a.0, b.0, "{q}: after VACUUM");
     }
     let (z, a, b) = (n(&st0), n(&st1), n(&st2));
-    assert_eq!((b[0] - a[0], b[1] - a[1]), (a[0] - z[0], a[1] - z[1]), "after VACUUM: {st0} {st1} {st2}");
+    let workers = worker_scans(&mut s, KEYED_QUERIES, "bigk");
+    assert_eq!((b[0] - a[0], b[1] - a[1]), (a[0] - z[0] + workers, a[1] - z[1]), "after VACUUM: {st0} {st1} {st2}");
     // A scan no batch kernel reads, its rows sent on as they are (a hash join's build side, as
     // TPC-H q14's part): in a store writing column blocks, each decoded from the blocks'
     // columns (`run_rows_cols`), never made.
@@ -579,6 +616,73 @@ fn last_level_only(s: &Session) {
 /// Key ranges read from the last level alone (`storage::walk`).
 fn walked_ranges() -> u64 {
     pg_engine::storage::walk::RANGES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[test]
+fn dense_fetches_match_a_scan() {
+    on_session_thread(dense_fetches_match_a_scan_inner);
+}
+
+/// pgbench's range read (`SELECT abalance FROM pgbench_accounts WHERE aid BETWEEN ...`): a
+/// primary key added after the rows, read by an index scan that fetches its entries' rows a
+/// dense run at a time (`ScanNode::fetch_dense_ref`; in a store writing column blocks
+/// `fetch_dense_cols`, the rows matched to the entries by their keys' values and left unmade).
+/// Its rows are a sequential scan's, in ranges across blocks, with in one range: a gap of rows
+/// deleted and compacted away, rows updated since (their new versions in the memtable, over the
+/// block's), a row deleted since (its deletion in the memtable).
+fn dense_fetches_match_a_scan_inner() {
+    use pg_engine::exec::scan::DENSE_COL_ROWS;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    s.query(
+        "CREATE TABLE acc (aid int NOT NULL, bid int, abalance int, filler char(84)); \
+         INSERT INTO acc SELECT i, (i - 1) / 1000 + 1, i % 977, '' FROM generate_series(1, 20000) i; \
+         ALTER TABLE acc ADD PRIMARY KEY (aid); \
+         DELETE FROM acc WHERE aid BETWEEN 5040 AND 5047 OR aid = 5100",
+    )
+    .unwrap();
+    s.query("VACUUM ANALYZE acc").unwrap();
+    last_level_only(&s);
+    s.query("UPDATE acc SET abalance = -aid WHERE aid IN (5060, 5061, 12345); DELETE FROM acc WHERE aid = 5070").unwrap();
+    let ranges = [(5001, 5100), (5001, 6000), (4990, 5200), (5065, 5075), (12000, 12999), (1, 1000), (19500, 20100)];
+    let read = |s: &mut Session, index: bool| -> Vec<Vec<String>> {
+        let set = match index {
+            true => "SET enable_seqscan = off; SET enable_bitmapscan = off; SET enable_indexscan = on",
+            false => "SET enable_seqscan = on; SET enable_bitmapscan = off; SET enable_indexscan = off",
+        };
+        s.query(set).unwrap();
+        let mut got = Vec::new();
+        for (a, b) in ranges {
+            for q in [
+                format!("SELECT abalance FROM acc WHERE aid BETWEEN {a} AND {b}"),
+                format!("SELECT aid, abalance FROM acc WHERE aid BETWEEN {a} AND {b} ORDER BY aid"),
+            ] {
+                if index {
+                    let plan = out(s, &format!("EXPLAIN (COSTS OFF) {q}")).join(" ");
+                    assert!(plan.contains("Index Scan using acc_pkey"), "{q}: {plan}");
+                }
+                let mut rows = out(s, &q);
+                // (The first form has no order: a sequential scan's need not be the key's.)
+                if !q.contains("ORDER BY") {
+                    rows.sort();
+                }
+                got.push(rows);
+            }
+        }
+        got
+    };
+    let scanned = read(&mut s, false);
+    let d0 = DENSE_COL_ROWS.load(std::sync::atomic::Ordering::Relaxed);
+    let fetched = read(&mut s, true);
+    for (i, (a, b)) in scanned.iter().zip(&fetched).enumerate() {
+        assert_eq!(a, b, "range {:?}, form {}", ranges[i / 2], i % 2);
+    }
+    assert_eq!(scanned[1].len(), 100 - 9 - 1, "the range with the gap and the deletion");
+    if std::env::var("ROLL_COLBLOCKS").is_ok_and(|v| v == "1") {
+        let d = DENSE_COL_ROWS.load(std::sync::atomic::Ordering::Relaxed) - d0;
+        assert!(d > 3_000, "entries matched to rows of column blocks: {d}");
+    }
 }
 
 #[test]
@@ -1006,6 +1110,31 @@ fn parallel_scans_of_modelled_heaps_inner() {
     }
     assert!(serial[0].len() > 100 && serial[3].len() == 12, "{:?} {:?}", serial[0].len(), serial[3]);
     assert!(serial[9][0].starts_with("ERROR: different vector dimensions 4 and 3"), "{:?}", serial[9]);
+    // A bound that doesn't fit work_mem: the sort goes to tape, as PostgreSQL's, which takes
+    // every row, so the workers drop none for it (its rows of equal keys come in the
+    // merge's order, the serial run's). The first: twenty tuples of 4 kB, ten of which fill
+    // 64 kB, so the sort is on tape before its heap could be made, and a bound small enough
+    // for a worker's chunk to have dropped rows had the sort's heap been in use (the same
+    // statement with a short string drops them: the heap is made at the 41st row).
+    s.query("SET work_mem = '64kB'").unwrap();
+    let skipped = pg_engine::exec::parscan::topk_skipped();
+    assert_eq!(out(&mut s, "SELECT id, left(s, 8) FROM vt ORDER BY v <-> '[3,1,4,1]' LIMIT 20").len(), 20);
+    assert!(pg_engine::exec::parscan::topk_skipped() > skipped, "the heap in use: workers drop rows");
+    for q in [
+        "SELECT id, repeat(s, 40) FROM vt ORDER BY v <-> '[3,1,4,1]' LIMIT 20",
+        "SELECT id, s FROM vt ORDER BY v <-> '[3,1,4,1]' LIMIT 600",
+        "SELECT id, g FROM vt ORDER BY v <=> '[1,1,0,2]' DESC LIMIT 300 OFFSET 2000",
+    ] {
+        s.query("SET max_parallel_workers_per_gather = 0").unwrap();
+        let want = out(&mut s, q);
+        assert!(want.len() >= 20 && !want[0].starts_with("ERROR"), "{q}: {:?}", want.first().map(|r| &r[..r.len().min(80)]));
+        s.query("SET max_parallel_workers_per_gather = 2").unwrap();
+        let (started, skipped) = (pg_engine::exec::parscan::started(), pg_engine::exec::parscan::topk_skipped());
+        assert_eq!(out(&mut s, q), want, "{q}");
+        assert!(pg_engine::exec::parscan::started() > started, "workers ran: {q}");
+        assert_eq!(pg_engine::exec::parscan::topk_skipped(), skipped, "a sort on tape takes every row: {q}");
+    }
+    s.query("RESET work_mem").unwrap();
     // After an update the heap isn't in key order: serial scans, in the model's order.
     s.query("UPDATE vt SET g = g + 1 WHERE id % 1000 = 0").unwrap();
     let started = pg_engine::exec::parscan::started();
@@ -1564,11 +1693,18 @@ fn parallel_workers_use_execution_context_after_parse_inner() {
     let mut s = engine.connect(pid, "postgres", "postgres", "parse_context").unwrap();
     s.query("CREATE TABLE p171_parallel AS SELECT g AS a FROM generate_series(1,3000000) g; ANALYZE p171_parallel").unwrap();
     let sql = "SELECT a FROM p171_parallel WHERE a % 3000000 = 0";
-    fn counts(s: &mut Session) -> (i64, i64) {
+    // (The workers planned and launched, and the table's sequential scans: the leader's and
+    // one for each worker launched, as pg_stat_user_tables counts a Parallel Seq Scan.)
+    fn counts(s: &mut Session) -> (i64, i64, i64) {
         s.query("SELECT pg_stat_force_next_flush(); SELECT pg_stat_clear_snapshot()").unwrap();
-        let r = s.query("SELECT parallel_workers_to_launch, parallel_workers_launched FROM pg_stat_database WHERE datname = 'postgres'").unwrap();
+        let r = s
+            .query(
+                "SELECT d.parallel_workers_to_launch, d.parallel_workers_launched, t.seq_scan \
+                 FROM pg_stat_database d, pg_stat_user_tables t WHERE d.datname = 'postgres' AND t.relname = 'p171_parallel'",
+            )
+            .unwrap();
         match r.last().unwrap().rows[0].as_slice() {
-            [Value::Int8(a), Value::Int8(b)] => (*a, *b),
+            [Value::Int8(a), Value::Int8(b), Value::Int8(c)] => (*a, *b, *c),
             row => panic!("worker counts: {row:?}"),
         }
     }
@@ -1592,14 +1728,14 @@ fn parallel_workers_use_execution_context_after_parse_inner() {
         }
         s.sync().unwrap();
         let after = counts(&mut s);
-        let delta = (after.0 - before.0, after.1 - before.1);
-        println!("{name}: worker to_launch/launched delta={delta:?}");
+        let delta = (after.0 - before.0, after.1 - before.1, after.2 - before.2);
+        println!("{name}: worker to_launch/launched and seq_scan delta={delta:?}");
         deltas.push(delta);
     }
     drop(s);
     engine.unregister_backend(pid);
     engine.shutdown();
-    assert_eq!(deltas, [(2, 2), (2, 2)], "actual worker launches follow settings at first execution");
+    assert_eq!(deltas, [(2, 2, 3), (2, 2, 3)], "actual worker launches follow settings at first execution, and each launched worker counts its scan");
 }
 
 const REORDERED_QUERIES: &[&str] = &[
@@ -1815,4 +1951,111 @@ fn modelled_index_only_counts_inner() {
     paused.expect("the scan stopped before its entries");
     assert_eq!(scan.join().unwrap(), ["[Int8(200000)]"]);
     assert_eq!(delta(a, ios_stats(&mut s)), [1, 200084, 4888, 4888]);
+}
+
+/// A sort reads its scan's chunks on the session's thread, each row made of the columns the
+/// projection below the sort reads (`nodes::read_in_chunks`), and so does an aggregation that
+/// reads its rows one by one: the rows the serial scan gives, in its order, so rows of equal
+/// keys leave the sort as they did (sorted in memory and merged from runs), a float sum adds
+/// in the same order, and the scan is counted as the serial one's. Tables stored in heap order
+/// and not (updated; rows put in freed space), modelled and past the model, with workers on
+/// and off.
+#[test]
+fn a_sort_reads_its_scans_chunks_in_the_serial_scans_order() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(move || {
+            pg_engine::stack::set_limit(60 << 20);
+            pg_engine::exec::sizing::with_max_versions(30_000, sorts_over_chunks)
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn sorts_over_chunks() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    let make = |s: &mut Session, name: &str, rows: usize| {
+        s.query(&format!("CREATE TABLE {name} (id int, k int, f float8, d date, b bool, t text, pad text)")).unwrap();
+        s.query(&format!(
+            "INSERT INTO {name} SELECT i, CASE WHEN i % 53 = 0 THEN NULL ELSE (i * 7919) % 40 END, \
+             CASE WHEN i % 61 = 0 THEN 'NaN'::float8 WHEN i % 67 = 0 THEN '-0'::float8 ELSE ((i % 9) / 4.0)::float8 END, \
+             DATE '2020-01-01' + (i % 5), i % 3 = 0, 't' || (i % 7), repeat('p', 40) FROM generate_series(1, {rows}) i"
+        ))
+        .unwrap();
+    };
+    // In heap order; updated (new versions at the end and in other pages); rows deleted,
+    // the space vacuumed and filled again; past the model; past the model and updated.
+    make(&mut s, "st_plain", 20000);
+    make(&mut s, "st_updated", 20000);
+    s.query("UPDATE st_updated SET k = k + 1 WHERE id % 10 = 3").unwrap();
+    make(&mut s, "st_filled", 20000);
+    s.query("DELETE FROM st_filled WHERE id % 7 = 2 AND id < 9000").unwrap();
+    s.query("VACUUM st_filled").unwrap();
+    s.query("INSERT INTO st_filled SELECT i, i % 40, i % 5, DATE '2021-01-01', true, 'new', 'p' FROM generate_series(20001, 21500) i").unwrap();
+    make(&mut s, "st_big", 45000);
+    make(&mut s, "st_big_updated", 45000);
+    s.query("UPDATE st_big_updated SET k = k + 1 WHERE id % 10 = 3").unwrap();
+    for t in ["st_plain", "st_updated", "st_filled", "st_big", "st_big_updated"] {
+        s.query(&format!("ANALYZE {t}")).unwrap();
+    }
+    let sorts = [
+        "SELECT k FROM {t} ORDER BY k",
+        "SELECT k, id FROM {t} ORDER BY k",
+        "SELECT id FROM {t} ORDER BY k % 10, f DESC",
+        "SELECT id, t FROM {t} ORDER BY f, k DESC NULLS LAST",
+        "SELECT id FROM {t} ORDER BY d DESC, b",
+        "SELECT id, k FROM {t} ORDER BY b DESC, k NULLS FIRST",
+        "SELECT id FROM {t} ORDER BY t",
+        "SELECT id, k FROM {t} ORDER BY k LIMIT 30 OFFSET 700",
+        "SELECT id FROM {t} ORDER BY k % 4 OFFSET 19990",
+        "SELECT count(*), sum(r * (id % 11)) FROM (SELECT id, row_number() OVER (PARTITION BY k % 5 ORDER BY f) AS r FROM {t}) w",
+        // (Aggregations that read their rows one by one, in the scan's order.)
+        "SELECT k % 7, count(*), sum(id / 7.0::float8), md5(string_agg(id::text, ',')) FROM {t} GROUP BY 1",
+        "SELECT sum(id / 7.0::float8), md5(string_agg(t || id, ',')), max(d) FROM {t}",
+    ];
+    let stat = |s: &mut Session, t: &str| {
+        out(s, "SELECT pg_stat_force_next_flush()");
+        out(s, &format!("SELECT seq_scan, seq_tup_read FROM pg_stat_user_tables WHERE relname = '{t}'")).join(",")
+    };
+    let mut inline = Vec::new();
+    for workers in [0, 2] {
+        for mem in ["4MB", "64kB"] {
+            s.query(&format!("SET max_parallel_workers_per_gather = {workers}; SET work_mem = '{mem}'")).unwrap();
+            for t in ["st_plain", "st_updated", "st_filled", "st_big", "st_big_updated"] {
+                for q in sorts {
+                    let q = q.replace("{t}", t);
+                    let before = stat(&mut s, t);
+                    let serial = pg_engine::exec::parscan::without_serial_inline(|| out(&mut s, &q));
+                    let between = stat(&mut s, t);
+                    let started = pg_engine::exec::parscan::inline_started();
+                    let chunks = out(&mut s, &q);
+                    if pg_engine::exec::parscan::inline_started() > started {
+                        inline.push(format!("{workers} {mem} {q}"));
+                    }
+                    assert_eq!(serial, chunks, "{q} (workers {workers}, work_mem {mem})");
+                    let n = |st: &str| -> Vec<i64> { st.split(['(', ')']).filter_map(|x| x.parse().ok()).collect() };
+                    let (a, b, c) = (n(&before), n(&between), n(&stat(&mut s, t)));
+                    let delta = |x: &[i64], y: &[i64]| x.iter().zip(y).map(|(x, y)| y - x).collect::<Vec<_>>();
+                    assert_eq!(delta(&a, &b), delta(&b, &c), "{q}: the scan's statistics (workers {workers}, work_mem {mem})");
+                }
+            }
+        }
+    }
+    // The sorts of the tables whose stored order is the serial scan's took the chunks, with
+    // workers on and off.
+    eprintln!("read in chunks: {inline:#?}");
+    for must in [
+        "0 4MB SELECT k FROM st_plain ORDER BY k",
+        "2 64kB SELECT k FROM st_plain ORDER BY k",
+        "0 64kB SELECT id FROM st_big ORDER BY k % 10, f DESC",
+        "2 4MB SELECT id FROM st_big ORDER BY k % 10, f DESC",
+        "0 4MB SELECT k % 7, count(*), sum(id / 7.0::float8), md5(string_agg(id::text, ',')) FROM st_big GROUP BY 1",
+        "2 4MB SELECT sum(id / 7.0::float8), md5(string_agg(t || id, ',')), max(d) FROM st_plain",
+    ] {
+        assert!(inline.iter().any(|q| q == must), "{must}: not read in chunks; those were {inline:#?}");
+    }
 }

@@ -531,6 +531,9 @@ pub struct SstWriter {
     block: Vec<u8>,
     block_entries: usize,
     prev_key: Vec<u8>,
+    /// `add_row`'s key (user key + version) when it goes `add_from`'s way: one buffer for every
+    /// row, not one each.
+    row_key: Vec<u8>,
     /// Per block: last key, offset, length, entries.
     index: Vec<(Vec<u8>, u64, u32, u32)>,
     /// Writes format 2 (`FORMAT`): the store's files; a transaction's runs are format 1.
@@ -787,6 +790,7 @@ impl SstWriter {
             block: Vec::with_capacity(BLOCK_TARGET + 1024),
             block_entries: 0,
             prev_key: Vec::new(),
+            row_key: Vec::new(),
             index: Vec::new(),
             v2,
             zc: None,
@@ -1138,10 +1142,13 @@ impl SstWriter {
             && self.prev_key[ul..] == version[..]
             && self.b2.ts == Some(*version);
         if !fast {
-            let mut key = Vec::with_capacity(klen);
+            let mut key = std::mem::take(&mut self.row_key);
+            key.clear();
             key.extend_from_slice(ukey);
             key.extend_from_slice(version);
-            return self.add_from(&key, Some(value), None);
+            let r = self.add_from(&key, Some(value), None);
+            self.row_key = key;
+            return r;
         }
         #[inline(always)]
         fn varint(out: &mut Vec<u8>, v: usize) {
@@ -1712,6 +1719,21 @@ pub struct SstReader {
 /// Derived index entries a block run took (`Block::run_rows_to`).
 #[cfg(test)]
 pub(super) static DERIVED_RUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Rows `Block::run_count` counted, and of them the ones at a restart whose key is as long as
+/// the row's before (told apart by the bytes that row stored itself).
+#[cfg(test)]
+pub(super) static COUNT_RUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+pub(super) static COUNT_RESTART: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Restart entries `Block::run_count` left to the merge for being equal to the row before
+/// where that row stored its own bytes.
+#[cfg(test)]
+pub(super) static COUNT_SAME_TAIL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Older versions `Block::run_count` passed whose version is partly the entry before's (a
+/// suffix under 8 bytes).
+#[cfg(test)]
+pub(super) static COUNT_CARRIED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The longest key `Block::run_rows` makes in a buffer of its own (a table's row keys are 12 to
 /// 24 bytes; an index entry's often more: those go the general way).
@@ -3063,6 +3085,107 @@ impl Block {
         Some(out)
     }
 
+    /// `run_rows` for a reader that reads nothing of the rows (a bare `count(*)`, `Scan::
+    /// fill_count`): how many rows it would take, none pushed, no key made. The caller counted
+    /// `pos`'s entry as a row (its key's newest version the snapshot sees) and knows every entry
+    /// of the block is in the scan's range and before every other source's head. The older
+    /// versions of a row's key are passed here: an entry sharing all of the user key before it
+    /// is one (user keys are prefix-free: `keys::put_bytes` ends a string with `00 01`, an
+    /// integer is 8 bytes). A restart's entry stores its key whole: one whose bytes differ from
+    /// those the last row's key stored itself, where it stored them, is another key; one equal
+    /// there is left to the merge, which may find it the same. It ends on the first entry
+    /// `run_rows` leaves to the merge (a deletion, a version past the snapshot, a derived value)
+    /// and after `max` rows, `pos` put there afresh (`at`: a stop a block at most, past the
+    /// rows of one), or past the block's end. When it took a row, the last one's user key and
+    /// version go into `decided` and `decided_ts`, as `position` leaves a key: its older
+    /// versions at the next block's start are passed there.
+    #[inline(never)]
+    pub(crate) fn run_count(&self, pos: &mut BlockPos, ts: u64, max: usize, decided: &mut Vec<u8>, decided_ts: &mut u64) -> usize {
+        debug_assert!(!self.is_cols() && !self.derived && pos.i < self.len);
+        let hk = pos.key();
+        if hk.len() < 8 {
+            self.step(pos);
+            return 0;
+        }
+        let b = &self.data[..];
+        let (mut p, mut i) = (pos.next as usize, pos.i + 1);
+        // (The last row's user key's length, the bytes it stored itself and where in the key
+        // they start: the head's key whole.)
+        let mut klen = hk.len() - 8;
+        let (mut tail, mut toff) = (&hk[..klen], 0);
+        // (Where the last row's version is: `usize::MAX`, the block's.)
+        let mut vat = usize::MAX;
+        let own = self.version() <= ts;
+        let mut n = 0;
+        while i < self.len {
+            let at = p;
+            let (shared, us, vf) = head(b, &mut p);
+            let unshared = us >> 2;
+            if shared >= klen {
+                // (The last row's user key again: an older version, passed.)
+                #[cfg(test)]
+                COUNT_CARRIED.fetch_add((shared > klen) as u64, std::sync::atomic::Ordering::Relaxed);
+                p += unshared;
+                i += 1;
+                continue;
+            }
+            let fts = us & F_TS != 0;
+            let ukn = match fts {
+                true => unshared,
+                false if unshared >= 8 => unshared - 8,
+                false => {
+                    p = at;
+                    break;
+                }
+            };
+            let seen = fts && own || !fts && !u64::from_be_bytes(b[p + ukn..p + unshared].try_into().unwrap()) <= ts;
+            let same_tail = shared == 0 && ukn == klen && b.get(p + toff..p + klen) == Some(tail);
+            if n >= max || us & F_DERIVED != 0 || vf == 0 || !seen || same_tail {
+                #[cfg(test)]
+                COUNT_SAME_TAIL.fetch_add(same_tail as u64, std::sync::atomic::Ordering::Relaxed);
+                p = at;
+                break;
+            }
+            #[cfg(test)]
+            COUNT_RESTART.fetch_add((shared == 0 && ukn == klen) as u64, std::sync::atomic::Ordering::Relaxed);
+            vat = if fts { usize::MAX } else { p + ukn };
+            (tail, toff) = (&b[p..p + ukn], shared);
+            klen = shared + ukn;
+            n += 1;
+            p += unshared;
+            i += 1;
+        }
+        let _ = p;
+        #[cfg(test)]
+        COUNT_RUN.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+        let ver = match vat {
+            usize::MAX => self.ts,
+            at => b[at..at + 8].try_into().unwrap(),
+        };
+        if i >= self.len {
+            if n > 0 {
+                let l = self.last_key().expect("a block's last key");
+                decided.clear();
+                decided.extend_from_slice(&l[..l.len() - 8]);
+                *decided_ts = !u64::from_be_bytes(ver);
+            }
+            pos.i = self.len;
+            return n;
+        }
+        // (Stopped on entry `i`: the entry before it read afresh, its key the last row's.)
+        if i > pos.i + 1 {
+            self.at(i - 1, pos);
+            if n > 0 {
+                let k = pos.key();
+                decided.clear();
+                decided.extend_from_slice(&k[..k.len() - 8]);
+                *decided_ts = !u64::from_be_bytes(ver);
+            }
+        }
+        self.step(pos);
+        n
+    }
+
     /// `pos` past the block's last entry, none of the entries between read.
     pub(crate) fn skip_rest(&self, pos: &mut BlockPos) {
         pos.i = self.len;
@@ -3080,6 +3203,20 @@ impl Block {
     pub fn rows_into(&self, rows: &[u32], mask: Option<&[bool]>, out: &mut Vec<u8>, ends: &mut Vec<usize>) {
         let c = self.cols.as_ref().expect("a column block");
         c.dir.rows_into(&self.data, rows, mask, out, ends);
+    }
+
+    /// Row `row` of a column block onto `out` (`ColDir::row_into`).
+    pub fn row_into(&self, row: u32, mask: Option<&[bool]>, out: &mut Vec<u8>) {
+        let c = self.cols.as_ref().expect("a column block");
+        c.dir.row_into(&self.data, row as usize, mask, out);
+    }
+
+    /// Row `row` of a column block in a buffer of its length (`ColDir::row_vec`). Out of line:
+    /// its caller (ANALYZE's `stored_row`) stays as small as it was for rows of other blocks.
+    #[inline(never)]
+    pub fn row_vec(&self, row: u32) -> Vec<u8> {
+        let c = self.cols.as_ref().expect("a column block");
+        c.dir.row_vec(&self.data, row as usize)
     }
 
     /// `run_rows`, with (`STOP`) or without a stop, of a column block's rows (`COL`) or not; `DER`:
@@ -5632,7 +5769,13 @@ fn prefetch(b: &[u8], lines: usize) {
     let _ = (b, lines);
 }
 
+#[inline]
 fn word(b: &[u8]) -> u64 {
+    // (8 bytes there: one load. A copy of up to 8 was a call to memcpy, the length in a register:
+    // a seek's restart search and its block index's took one or two a key.)
+    if let Some(x) = b.first_chunk::<8>() {
+        return u64::from_be_bytes(*x);
+    }
     let mut w = [0u8; 8];
     let n = b.len().min(8);
     w[..n].copy_from_slice(&b[..n]);

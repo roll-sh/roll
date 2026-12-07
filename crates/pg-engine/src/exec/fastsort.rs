@@ -111,6 +111,166 @@ fn numeric_key(n: &crate::types::numeric::Numeric, out: &mut Vec<u8>) {
     }
 }
 
+/// The bytes a non-NULL value of a fixed-width class packs into (`fixed_bits`): `encode`'s,
+/// but an integer's own width, where `encode` gives every integer eight (None: text and
+/// numerics, whose bytes vary).
+fn fixed_width(v: &Value) -> Option<u32> {
+    Some(match v {
+        Value::Bool(_) => 1,
+        Value::Int2(_) => 2,
+        Value::Int4(_) | Value::Date(_) => 4,
+        Value::Int8(_) | Value::Oid(_) | Value::Char(_) | Value::Float4(_) | Value::Float8(_) => 8,
+        Value::Time(_) | Value::Timestamp(_) | Value::Timestamptz(_) => 8,
+        _ => return None,
+    })
+}
+
+/// A non-NULL value of a fixed-width class as a number of `width` bytes (its own width or
+/// more, `fixed_width`) that orders as `encode`'s bytes after the marker do: a float's as
+/// there; a signed integer's, date's or time's with its sign bit flipped at that width.
+#[inline]
+fn fixed_bits(v: &Value, width: u32, desc: bool) -> u64 {
+    let mask = if width == 8 { u64::MAX } else { (1u64 << (8 * width)) - 1 };
+    let bits = match v {
+        Value::Float4(_) | Value::Float8(_) => {
+            let f = v.as_f64().unwrap_or(0.0);
+            if f.is_nan() {
+                u64::MAX
+            } else {
+                let f = if f == 0.0 { 0.0 } else { f };
+                let b = f.to_bits();
+                if b >> 63 == 1 { !b } else { b | (1 << 63) }
+            }
+        }
+        Value::Bool(b) => *b as u64,
+        Value::Date(d) => (*d as i64 as u64).wrapping_add(1 << (8 * width - 1)) & mask,
+        Value::Time(t) | Value::Timestamp(t) | Value::Timestamptz(t) => (*t as u64) ^ (1 << 63),
+        v => (v.as_i64().unwrap_or(0) as u64).wrapping_add(1 << (8 * width - 1)) & mask,
+    };
+    if desc { !bits & mask } else { bits }
+}
+
+/// How items' keys pack into one number each that orders as their `encode`d bytes do: per
+/// key its width in bytes (its widest value's; 0: NULL in every item) and whether it has
+/// its marker byte (some item's value is NULL: with none, the byte is 1 in every item and
+/// decides nothing). None: more than 16 bytes in all.
+fn packing(keys: &[(u32, bool)]) -> Option<(Vec<(u32, bool)>, u32)> {
+    let total: u32 = keys.iter().map(|&(w, nulls)| w + u32::from(nulls)).sum();
+    (total <= 16).then(|| (keys.to_vec(), total))
+}
+
+/// Item `i`'s keys packed (`packing`): each key's marker, where the key has one, then its
+/// value's bytes (zeros for a NULL, which `encode` leaves out: every NULL of a key packs
+/// alike, and its marker alone orders it against the others).
+#[inline]
+fn pack<'a>(i: usize, keys: &[SortKey], fields: &[(u32, bool)], key: &impl Fn(usize, usize) -> &'a Value) -> u128 {
+    let mut acc: u128 = 0;
+    for (k, (sk, &(w, nulls))) in keys.iter().zip(fields).enumerate() {
+        let v = key(i, k);
+        if nulls {
+            let m = if !v.is_null() { 1 } else if sk.nulls_first { 0 } else { 2 };
+            acc = (acc << 8) | m;
+        }
+        if w > 0 {
+            let bits = if v.is_null() { 0 } else { fixed_bits(v, w, sk.desc) };
+            acc = (acc << (8 * w)) | bits as u128;
+        }
+    }
+    acc
+}
+
+/// Rows' sort keys packed one row at a time (a merge of sorted runs compares the rows at its
+/// heap's top, not a batch): the keys are columns of types whose values are of one
+/// fixed-width class, every key with its marker byte (a NULL may come), 16 bytes or fewer in
+/// all. Two rows' numbers compare as `compare_values` compares their keys in turn.
+pub struct Packer {
+    /// Per key: its column, its values' class and width, DESC, NULLS FIRST.
+    fields: Vec<(usize, Class, u32, bool, bool)>,
+}
+
+impl Packer {
+    pub fn of(keys: &[SortKey]) -> Option<Packer> {
+        use crate::types::DataType as T;
+        let mut total = 0;
+        let mut fields = Vec::with_capacity(keys.len());
+        for k in keys {
+            if k.using.is_some() {
+                return None;
+            }
+            let crate::sql::expr::Expr::Col(c, ty) = &k.expr else { return None };
+            let (class, w) = match ty {
+                T::Int2 => (Class::Int, 2),
+                T::Int4 => (Class::Int, 4),
+                T::Int8 | T::Oid => (Class::Int, 8),
+                T::Float4 | T::Float8 => (Class::Float, 8),
+                T::Bool => (Class::Bool, 1),
+                T::Date => (Class::Date, 4),
+                T::Time(_) | T::Timestamp(_) | T::Timestamptz(_) => (Class::Micros, 8),
+                _ => return None,
+            };
+            total += w + 1;
+            fields.push((*c, class, w, k.desc, k.nulls_first));
+        }
+        (total <= 16 && !fields.is_empty()).then_some(Packer { fields })
+    }
+
+    /// `row`'s keys as one number (None: a key's value isn't of its column's class or is
+    /// wider than its type, or the row has no such column: compare the values).
+    #[inline]
+    pub fn key(&self, row: &[Value]) -> Option<u128> {
+        let mut acc: u128 = 0;
+        for &(c, cl, w, desc, nulls_first) in &self.fields {
+            let v = row.get(c)?;
+            if v.is_null() {
+                acc = ((acc << 8) | if nulls_first { 0 } else { 2 }) << (8 * w);
+            } else {
+                if class(v) != Some(cl) || fixed_width(v).is_none_or(|vw| vw > w) {
+                    return None;
+                }
+                acc = (((acc << 8) | 1) << (8 * w)) | fixed_bits(v, w, desc) as u128;
+            }
+        }
+        Some(acc)
+    }
+}
+
+/// `order_with`'s sort and tie check over items' packed keys `k` (numbers ordering as the
+/// items' encoded bytes: `pack`), the item's index beside each: Rust's sort of the pairs,
+/// no bytes reached through an index for a comparison. As the bytes' path below.
+fn order_packed<K: Ord + Copy>(k: Vec<K>, same: impl Fn(usize, usize) -> bool, bound: Option<usize>) -> Vec<usize> {
+    let n = k.len();
+    let mut pairs: Vec<(K, u32)> = k.iter().copied().zip(0..n as u32).collect();
+    let want = match bound {
+        Some(b) if b < n => {
+            if b == 0 {
+                return Vec::new();
+            }
+            pairs.select_nth_unstable(b);
+            // (A tie across the cut: which of the tied rows are kept can be seen.)
+            let cut = pairs[b].0;
+            pairs.truncate(b);
+            pairs.sort_unstable();
+            if pairs[b - 1].0 == cut { None } else { Some(b) }
+        }
+        _ => {
+            pairs.sort_unstable();
+            Some(n)
+        }
+    };
+    if let Some(want) = want
+        && !pairs[..want].windows(2).any(|w| w[0].0 == w[1].0 && !same(w[0].1 as usize, w[1].1 as usize))
+    {
+        return pairs.into_iter().map(|p| p.1 as usize).collect();
+    }
+    drop(pairs);
+    // Rows with equal keys that differ: Postgres's sort, from the rows' order, comparing
+    // their packed keys (the same outcomes as comparing the values).
+    let mut f = |a: &u32, b: &u32| Ok(k[*a as usize].cmp(&k[*b as usize]));
+    let mut cmp = super::pgsort::Cmp::new(&mut f);
+    let sorted = super::pgsort::tuplesort((0..n as u32).collect(), bound, &mut cmp);
+    sorted.into_iter().map(|i| i as usize).collect()
+}
+
 /// Two values the same in every way (not just comparing equal: 1.0 and 1.00 differ).
 fn same_value(a: &Value, b: &Value) -> bool {
     match (a, b) {
@@ -163,12 +323,16 @@ pub fn order_with<'a>(
     if n < 2 || n > u32::MAX as usize || keys.is_empty() || keys.iter().any(|k| k.using.is_some()) {
         return None;
     }
-    // Every key's non-NULL values of one class that encodes.
+    // Every key's non-NULL values of one class that encodes; where the class is of fixed
+    // widths, its values' widest (`fixed`: None once a key's isn't), and whether it has NULLs.
+    let mut fixed: Option<Vec<(u32, bool)>> = Some(Vec::with_capacity(keys.len()));
     for k in 0..keys.len() {
         let mut c: Option<Class> = None;
+        let mut nulls = false;
         for i in 0..n {
             let v = key(i, k);
             if v.is_null() {
+                nulls = true;
                 continue;
             }
             let vc = class(v)?;
@@ -177,6 +341,33 @@ pub fn order_with<'a>(
             }
             c = Some(vc);
         }
+        let width = match c {
+            // (NULL in every item: its marker alone.)
+            None => Some(0),
+            Some(Class::Bool) => Some(1),
+            Some(Class::Date) => Some(4),
+            Some(Class::Float | Class::Micros) => Some(8),
+            // (Integers of two, four or eight bytes: the widest among them.)
+            Some(Class::Int) if fixed.is_some() => {
+                (0..n).map(|i| key(i, k)).filter(|v| !v.is_null()).try_fold(0, |w: u32, v| Some(w.max(fixed_width(v)?)))
+            }
+            Some(Class::Int | Class::Text | Class::Numeric) => None,
+        };
+        fixed = fixed.and_then(|mut f| {
+            f.push((width?, nulls));
+            Some(f)
+        });
+    }
+    // Keys of fixed widths, 16 bytes or fewer in all (integers, floats, dates and times,
+    // booleans): each item's as one number, sorted beside its index. (A run of a spilling
+    // sort by an integer spent three quarters of its time comparing nine-byte slices
+    // through their indexes.)
+    if let Some((fields, total)) = fixed.as_deref().and_then(packing) {
+        let packed = |i: usize| pack(i, keys, &fields, &key);
+        return Some(match total <= 8 {
+            true => order_packed((0..n).map(|i| packed(i) as u64).collect(), same, bound),
+            false => order_packed((0..n).map(packed).collect::<Vec<u128>>(), same, bound),
+        });
     }
     let mut buf: Vec<u8> = Vec::with_capacity(n * 10 * keys.len());
     let mut ends: Vec<usize> = Vec::with_capacity(n);
@@ -291,6 +482,86 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Fixed-width keys packed into a number order as their bytes do: every pair of rows of
+    /// two keys, with and without NULLs among them (the marker byte kept or dropped), each
+    /// direction and NULL place.
+    #[test]
+    fn packed_keys_order_as_their_bytes() {
+        let ints: Vec<Value> = [i64::MIN, -5, 0, 1, i64::MAX].iter().map(|&i| Value::Int8(i)).collect();
+        let floats: Vec<Value> = [f64::NEG_INFINITY, -2.5, -0.0, 0.0, 3.0, f64::NAN].iter().map(|&f| Value::Float8(f)).collect();
+        let dates: Vec<Value> = [i32::MIN, -1, 0, 7, i32::MAX].iter().map(|&d| Value::Date(d)).collect();
+        let bools = vec![Value::Bool(false), Value::Bool(true)];
+        let ints4: Vec<Value> = [i32::MIN, -5, 0, 1, i32::MAX].iter().map(|&i| Value::Int4(i)).collect();
+        let ints2: Vec<Value> = [i16::MIN, -5, 0, 1, i16::MAX].iter().map(|&i| Value::Int2(i)).collect();
+        // (Integers of two widths in one key: packed at the wider.)
+        let mixed: Vec<Value> = ints2.iter().chain(&ints4).cloned().collect();
+        let sk = |desc, nulls_first| SortKey { expr: crate::sql::expr::Expr::Col(0, crate::types::DataType::Int8), desc, nulls_first, using: None };
+        let mut packed = 0;
+        for (xs, ys) in [(&ints, &floats), (&dates, &ints), (&bools, &dates), (&floats, &bools), (&ints4, &floats), (&mixed, &ints2), (&ints2, &ints)] {
+            for with_nulls in [false, true] {
+                let (mut xs, mut ys) = (xs.clone(), ys.clone());
+                if with_nulls {
+                    xs.push(Value::Null);
+                    ys.push(Value::Null);
+                }
+                let rows: Vec<[Value; 2]> = xs.iter().flat_map(|x| ys.iter().map(move |y| [x.clone(), y.clone()])).collect();
+                for (d0, n0, d1, n1) in [(false, false, false, false), (true, false, false, true), (false, true, true, false), (true, true, true, true)] {
+                    let keys = [sk(d0, n0), sk(d1, n1)];
+                    let widths: Vec<(u32, bool)> =
+                        (0..2).map(|k| (rows.iter().filter_map(|r| fixed_width(&r[k])).max().unwrap(), with_nulls)).collect();
+                    // (Two eight-byte keys with their markers: 18 bytes, not packed.)
+                    let Some((fields, total)) = packing(&widths) else {
+                        assert!(widths.iter().map(|&(w, n)| w + u32::from(n)).sum::<u32>() > 16);
+                        continue;
+                    };
+                    assert!(total <= 16);
+                    packed += 1;
+                    let key = |i: usize, k: usize| &rows[i][k];
+                    for a in 0..rows.len() {
+                        for b in 0..rows.len() {
+                            let (mut x, mut y) = (Vec::new(), Vec::new());
+                            for k in 0..2 {
+                                encode(&rows[a][k], keys[k].desc, keys[k].nulls_first, &mut x);
+                                encode(&rows[b][k], keys[k].desc, keys[k].nulls_first, &mut y);
+                            }
+                            // (Rows of one key's NULL and another's value differ in length: the
+                            // bytes' order is still the keys' order, the marker deciding first.)
+                            let want = compare(&rows[a][0], &rows[b][0], d0, n0).then(compare(&rows[a][1], &rows[b][1], d1, n1));
+                            assert_eq!(x.cmp(&y), want, "{:?} {:?}", rows[a], rows[b]);
+                            assert_eq!(pack(a, &keys, &fields, &key).cmp(&pack(b, &keys, &fields, &key)), want, "{:?} {:?} nulls={with_nulls}", rows[a], rows[b]);
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(packed, 52, "every pair but the two eight-byte keys with NULLs");
+    }
+
+    /// A row's keys packed alone (`Packer`, a merge's) order as `compare_values` orders them.
+    #[test]
+    fn a_rows_packed_keys_order_as_its_values() {
+        use crate::types::DataType as T;
+        let col = |c, ty, desc, nulls_first| SortKey { expr: crate::sql::expr::Expr::Col(c, ty), desc, nulls_first, using: None };
+        let ints: Vec<Value> = [i32::MIN, -5, 0, 1, i32::MAX].iter().map(|&i| Value::Int4(i)).chain([Value::Null]).collect();
+        let floats: Vec<Value> = [f64::NEG_INFINITY, -2.5, -0.0, 0.0, 3.0, f64::NAN].iter().map(|&f| Value::Float8(f)).chain([Value::Null]).collect();
+        let rows: Vec<Vec<Value>> = ints.iter().flat_map(|x| floats.iter().map(move |y| vec![x.clone(), y.clone()])).collect();
+        for (d0, n0, d1, n1) in [(false, false, false, false), (true, false, false, true), (false, true, true, false), (true, true, true, true)] {
+            let p = Packer::of(&[col(0, T::Int4, d0, n0), col(1, T::Float8, d1, n1)]).expect("two fixed-width keys");
+            for a in &rows {
+                for b in &rows {
+                    let want = compare(&a[0], &b[0], d0, n0).then(compare(&a[1], &b[1], d1, n1));
+                    assert_eq!(p.key(a).unwrap().cmp(&p.key(b).unwrap()), want, "{a:?} {b:?}");
+                }
+            }
+        }
+        // (A text key, a value of another class than its column's, three eight-byte keys: not packed.)
+        assert!(Packer::of(&[col(0, T::Text, false, false)]).is_none());
+        assert!(Packer::of(&[col(0, T::Int8, false, false), col(1, T::Int8, false, false)]).is_none());
+        let p = Packer::of(&[col(0, T::Int4, false, false)]).unwrap();
+        assert!(p.key(&[Value::text("x")]).is_none());
+        assert!(p.key(&[Value::Int8(1)]).is_none() && p.key(&[Value::Int2(1)]).is_some());
     }
 
     #[test]

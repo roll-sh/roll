@@ -152,9 +152,10 @@ pub struct Decode {
     /// NULL in a row the filter passed where it was read (`Lazy::into_row_passed`), not
     /// decoded (a comment a LIKE reads, then a string made per row only to be dropped).
     pub late: Option<Arc<[bool]>>,
-    /// A bounded sort's wish over computed value `topk.col` (`Node::topk_below`): each
-    /// chunk's rows its own bounded heap discards are dropped (`Top`).
-    pub topk: Option<super::TopK>,
+    /// A bounded sort's wish over computed value `topk.t.col` (`Node::topk_below`): each
+    /// chunk's rows its own bounded heap discards are dropped (`Top`), once the sort's
+    /// heap is in use (`TopWish::heap`).
+    pub topk: Option<super::TopWish>,
     /// The rows come as stored (`TxnScan::raw`): the out-of-line values of the columns
     /// read come from here, read by each worker for the rows it keeps (`LazyBuf::reader`).
     pub toast: Option<Arc<crate::txn::toast::Source>>,
@@ -311,10 +312,13 @@ pub fn late_cols(need: Option<&[bool]>, above: Option<&[bool]>, types: &[crate::
 /// A chunk's bounded heap of a bounded sort's keys (`Decode::topk`). A row its heap
 /// discards, once the chunk has had more than twice the bound of the scan's rows, the
 /// sort's own heap would discard too: the chunk's rows before it are rows of the sort's input
-/// before it, so the sort's heap holds keys no greater than this one's then, and the sort
-/// uses its heap at all (more than twice the bound of rows). So it needn't be sent.
+/// before it, so the sort's heap holds keys no greater than this one's then. So it needn't
+/// be sent, once the sort uses its heap at all, which the sort says (`on`: it may still go
+/// to tape instead, its bound not fitting work_mem, or quicksort every row).
 struct Top {
     t: super::TopK,
+    /// `TopWish::heap` (None: a heap in use from the start, for tests).
+    on: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// The scan's rows (filtered) of the chunk so far.
     seen: usize,
     /// The bound's smallest keys so far, the greatest first.
@@ -349,6 +353,22 @@ impl Ord for TopKey {
 }
 
 impl Top {
+    /// Whether the sort above has its bounded heap in use (`on`: asked until it has, never
+    /// after).
+    #[inline]
+    fn heap_in_use(&mut self) -> bool {
+        match &self.on {
+            None => true,
+            Some(on) => {
+                let set = on.load(std::sync::atomic::Ordering::Relaxed);
+                if set {
+                    self.on = None;
+                }
+                set
+            }
+        }
+    }
+
     /// Whether the scan's row with key `key` can be dropped (else it is kept in the heap).
     fn drops(&mut self, key: &Value) -> bool {
         self.seen += 1;
@@ -359,6 +379,7 @@ impl Top {
                 std::cmp::Ordering::Equal => !self.t.keep_ties,
                 std::cmp::Ordering::Less => false,
             })
+            && self.heap_in_use()
         {
             return true;
         }
@@ -1081,6 +1102,9 @@ pub fn fill_source<F: FillRows + 'static>(f: F, bulk: bool) -> Source {
 /// Rows a fill asks for at a time.
 const FILL: usize = 256;
 
+/// Rows a count's fill counts at a time (`Reader::next_count`).
+const COUNT_FILL: usize = FILL * 16;
+
 /// A scan's batch kernels (`vector`) over a fill's rows decoded as columns
 /// (`storage::cols`): the filter's outcome per row, and the bottom hash join probe's lookup
 /// (`pipe::Probe::int_key_col`). A row they can't decide (`odd`: a value its column's
@@ -1634,6 +1658,24 @@ impl<'a> Pre<'a> {
         self.live_set = false;
     }
 
+    /// Whether the plan reads nothing of the rows and the batch aggregates them all whatever
+    /// they hold, so its rows can be counted alone (`Reader::next_count`): no filter, probe or
+    /// group key, every aggregate a count(*) whose state is a count. `Partials::batch_run` then
+    /// refuses no run (its refusals are other arguments' and states', a key's, a sum's
+    /// overflow), nor `batch_row` a row (count(*)'s value is a constant).
+    fn counts(&self, spec: &super::partial::Spec) -> bool {
+        use super::partial::Partial;
+        let p = &self.plan;
+        self.agg
+            && !p.reads
+            && p.filter.is_none()
+            && p.probe.is_none()
+            && p.keys.is_empty()
+            && spec.words.is_none()
+            && p.args.len() == spec.aggs.len()
+            && p.args.iter().zip(&spec.aggs).all(|(a, (_, _, st))| matches!((a, st), (super::vector::AggArg::Star, Partial::Count(_))))
+    }
+
     /// `live` for the run `decode` decoded (made only where read: `aggregate`, `eval_nums`).
     fn fill_live(&mut self) {
         use super::vector::Tri;
@@ -1972,6 +2014,31 @@ impl<'c> Reader<'c> {
             self.batch.advance();
         }
         Some(Ok(start..start + n))
+    }
+
+    /// Whether `next_count` may give the next runs: a fill read a batch at a time, all of it
+    /// taken, by no key and with no rows left unmade.
+    fn can_count(&self) -> bool {
+        matches!(self.src, Source::Fill(_)) && self.lazy.is_none() && self.want.is_none() && self.batch.remaining() == 0
+    }
+
+    /// `next_run` for a reader that reads nothing of the rows (`Pre::counts`): how many, none
+    /// of them in `batch` (`FillRows::fill_count`), as a run of that length.
+    fn next_count(&mut self) -> Option<Result<std::ops::Range<usize>>> {
+        let Source::Fill(f) = &mut *self.src else { return None };
+        if self.left == 0 || self.done {
+            return None;
+        }
+        let n = match f.fill_count(self.batch, self.left.min(COUNT_FILL)) {
+            Ok(n) => n,
+            Err(e) => return Some(Err(e)),
+        };
+        if n == 0 {
+            self.done = true;
+            return None;
+        }
+        self.left -= n;
+        Some(Ok(0..n))
     }
 
     /// `next_row` of a reader of column blocks' rows without `Pre` (storage format 5,
@@ -3246,13 +3313,13 @@ fn run_rows_in<'d, const C: bool>(
         let mut read = 0u32;
         let mut n = 0u32;
         let mut err = None;
-        let mut top = d.topk.map(|t| Top { t, seen: 0, heap: std::collections::BinaryHeap::new() });
+        let mut top = d.topk.as_ref().map(|w| Top { t: w.t, on: Some(w.heap.clone()), seen: 0, heap: std::collections::BinaryHeap::new() });
         let mut skipped = 0u32;
         // (A row's length before its computed values.)
         let base = d.missing.len() + usize::from(d.with_key);
         // Column-only projections can inspect the first key before making a row.
         let mut top_col = if d.ios.is_none() && d.need_raw.is_none() && d.raw.is_empty() && d.extra.iter().all(|k| matches!(k, K::Col(_))) {
-            d.topk.and_then(|t| match d.extra.get(t.col) {
+            d.topk.as_ref().and_then(|w| match d.extra.get(w.t.col) {
                 Some(K::Col(col)) => Some(*col),
                 _ => None,
             })
@@ -3695,12 +3762,18 @@ fn partial_chunk<'d>(
     let mut pre_off = false;
     // (What each decoded row comes to, `Pre::fates`.)
     let mut fates: Vec<u8> = Vec::new();
+    // (Rows only counted, none read (`Pre::counts`): from the second run on, once the batch
+    // aggregated one.)
+    let mut counting = false;
     loop {
         if pre_off {
             pre = None;
         }
         if let Some(pre) = &mut pre {
-            let run = scan.next_run();
+            let run = match counting {
+                true => scan.next_count(),
+                false => scan.next_run(),
+            };
             if !matches!(run, Some(Ok(_))) {
                 scan.credit_all();
             }
@@ -3724,9 +3797,26 @@ fn partial_chunk<'d>(
             let pa_run = run.len();
             // (The whole run at once where the batch decides every row; else row by row.)
             if pre.aggregate(&mut pa) {
+                counting = counting || (pre.counts(spec) && scan.can_count());
                 read += pa_run as u64;
                 pre.worth(pa_run, pa_run as u64);
                 RUN_ROWS.fetch_add(pa_run as u64, std::sync::atomic::Ordering::Relaxed);
+                if full(&pa) && !send_part(&mut pa, &mut read) {
+                    return (false, pa);
+                }
+                continue;
+            }
+            // (A counted run's rows aren't in the batch for the row path. Unreachable: `Pre::
+            // counts` takes only plans the batch aggregates whole. Were one refused, its rows go
+            // into the part one at a time as the row path's kernel adds them, which reads no
+            // column of a count(*).)
+            if counting {
+                debug_assert!(false, "a counted run the batch didn't aggregate");
+                for r in 0..pa_run {
+                    let added = pa.batch_row(&pre.plan, &pre.cols, &pre.nums, r);
+                    debug_assert!(added, "a counted row the part didn't take");
+                }
+                read += pa_run as u64;
                 if full(&pa) && !send_part(&mut pa, &mut read) {
                     return (false, pa);
                 }
@@ -4269,7 +4359,7 @@ mod tests {
                             let mut sort = Bounded::new(bound);
                             let mut cmp = Cmp::new(&mut f);
                             for part in items.chunks(chunk) {
-                                let mut top = Top { t, seen: 0, heap: std::collections::BinaryHeap::new() };
+                                let mut top = Top { t, on: None, seen: 0, heap: std::collections::BinaryHeap::new() };
                                 for row in part {
                                     if top.drops(&row.0) {
                                         skipped += 1;

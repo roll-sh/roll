@@ -148,6 +148,11 @@ pub trait Cluster: Send + Sync {
     }
     /// The Gather's workers exit.
     fn end_parallel_workers(&self, _leader: i32, _pids: &[i32]) {}
+    /// Whether `pid` is a backend other sessions see (pg_stat_activity has it; one a
+    /// Gather's workers are started for). A session used in-process without one has none.
+    fn has_backend(&self, _pid: i32) -> bool {
+        false
+    }
     /// What the cluster's sessions share, by pg_shmem_allocations' names: (name, bytes).
     fn shared_memory(&self) -> Vec<(&'static str, i64)> {
         Vec::new()

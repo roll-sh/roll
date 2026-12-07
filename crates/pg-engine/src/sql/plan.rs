@@ -968,8 +968,18 @@ pub struct WindowCall {
     /// The FROM subquery whose window this is: its alias and column names (EXPLAIN's
     /// Subquery Scan over it).
     pub subquery: Option<Arc<(String, Vec<String>)>>,
+    /// With `subquery`: the projection right over these windows was that subquery's top node
+    /// when it was bound (its select list, no ORDER BY, LIMIT or DISTINCT of its own above).
+    pub sub_top: bool,
     /// The named window it is computed over (`OVER w`): EXPLAIN shows the window by it.
     pub name: Option<String>,
+    /// On a query level's first call: the target list PostgreSQL's planner gives the windows'
+    /// input (make_window_input_target), as expressions over the input's row: the level's
+    /// target entries that are window keys, whole and in the target list's order (resjunk
+    /// ones: a window's ORDER BY keys before its PARTITION BY ones), then the input columns
+    /// the other entries read. The tuple the Sort below a WindowAgg holds, in this order
+    /// (`exec::window::sort_tuple`).
+    pub input_target: Option<Arc<[Expr]>>,
 }
 
 #[derive(Clone, Debug)]
@@ -1054,7 +1064,7 @@ pub struct BoundTrigger {
     pub ri: Option<(u32, u32)>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct BoundIndex {
     pub index: Arc<Index>,
     /// Key expressions over the table row (plain columns become Col(i)).
@@ -1065,6 +1075,47 @@ pub struct BoundIndex {
     /// Per key column, the collation its entries are keyed under (`binder::key_colls`;
     /// empty: all by bytes).
     pub colls: Vec<Option<crate::storage::keys::KeyColl>>,
+    /// The table's columns its keys, predicate and INCLUDE columns read (`cols`), found the
+    /// first time they are asked for: what an UPDATE and the size model look at for every
+    /// row, without walking the expressions again. (Empty when made: a copy with other keys
+    /// or predicate, `search::unpredicated`, starts empty too.)
+    pub col_list: std::sync::OnceLock<Vec<usize>>,
+}
+
+/// (Without `col_list`: whether the cache is filled yet says nothing of the plan, and plans
+/// are compared by their `Debug` text, `litplan::same_plan`.)
+impl std::fmt::Debug for BoundIndex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BoundIndex")
+            .field("index", &self.index)
+            .field("keys", &self.keys)
+            .field("predicate", &self.predicate)
+            .field("constraint", &self.constraint)
+            .field("colls", &self.colls)
+            .finish()
+    }
+}
+
+impl BoundIndex {
+    /// The table's columns its keys, predicate and INCLUDE columns read, in that order, each
+    /// as often as they name it (`columns_of`).
+    pub fn cols(&self) -> &[usize] {
+        self.col_list.get_or_init(|| Self::columns_of(&self.keys, self.predicate.as_ref(), &self.index.include))
+    }
+
+    /// `cols` of an index with these keys, predicate and INCLUDE columns.
+    pub fn columns_of(keys: &[Expr], predicate: Option<&Expr>, include: &[usize]) -> Vec<usize> {
+        let mut out = Vec::new();
+        for e in keys.iter().chain(predicate) {
+            e.walk(&mut |x| {
+                if let Expr::Col(i, _) = x {
+                    out.push(*i);
+                }
+            });
+        }
+        out.extend_from_slice(include);
+        out
+    }
 }
 
 #[derive(Clone, Debug)]

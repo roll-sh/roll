@@ -3,6 +3,8 @@
 
 pub(crate) mod catmerge;
 mod bulklocks;
+mod wkey;
+use wkey::{WK, WKey};
 pub mod locks;
 pub mod multixact;
 pub mod procs;
@@ -1119,7 +1121,7 @@ pub struct TxnState {
     /// transaction's), as pruning and VACUUM see it held back.
     xmin: Option<xids::SnapshotXmin>,
     /// Buffered writes: each key's latest (`Ent`), since the last spill.
-    writes: BTreeMap<Vec<u8>, Ent>,
+    writes: BTreeMap<WKey, Ent>,
     /// Undo log: (key, what the buffer held before), for savepoints and snapshots, since
     /// the last spill. A write's place in it (`journal_base` on) is its journal position.
     journal: Vec<(Vec<u8>, Option<Ent>)>,
@@ -2188,7 +2190,7 @@ impl TxnState {
             c.bump();
         }
         c.unview();
-        let (cid, ts) = match self.writes.get(CATALOG_KEY) {
+        let (cid, ts) = match self.writes.get(WK::of(CATALOG_KEY)) {
             Some(e) => (e.cid, e.ts),
             None => (
                 self.runs_get(CATALOG_KEY, LATEST)?.and_then(|e| e.1),
@@ -2196,7 +2198,7 @@ impl TxnState {
             ),
         };
         self.writes.insert(
-            CATALOG_KEY.to_vec(),
+            WKey(CATALOG_KEY.to_vec()),
             Ent {
                 v: Some(Bytes::new()),
                 cid,
@@ -2245,7 +2247,7 @@ impl TxnState {
             cid: Some(self.write_cid),
             ts: self.position() as u64 + 1,
         };
-        let prev = self.writes.insert(key.clone(), ent);
+        let prev = self.writes.insert(WKey(key.clone()), ent);
         if let Some(p) = &prev {
             self.buf_bytes += p.v.as_ref().map_or(0, |v| v.len());
         }
@@ -2275,17 +2277,17 @@ impl TxnState {
         let dir = self.db.store.spill_dir().join(self.id.to_string());
         let runs = Self::runs_in(&mut self.runs, dir, &self.rdels, self.db.store.compress());
         // Each key's newest version (the buffer's) before its older ones (the journal's).
-        let mut cur = self.writes.iter().peekable();
+        let mut cur = self.writes.iter().rev().peekable();
         let mut old = older.into_iter().peekable();
         let mut versions = std::iter::from_fn(|| {
             let take_cur = match (cur.peek(), old.peek()) {
                 (None, None) => return None,
                 (Some(_), None) => true,
                 (None, Some(_)) => false,
-                (Some((ck, _)), Some((ok, _))) => ck.as_slice() <= ok.as_slice(),
+                (Some((ck, _)), Some((ok, _))) => ck.0.as_slice() <= ok.as_slice(),
             };
             if take_cur {
-                cur.next().map(|(k, e)| (k.clone(), e.clone()))
+                cur.next().map(|(k, e)| (k.0.clone(), e.clone()))
             } else {
                 old.next()
             }
@@ -2363,11 +2365,11 @@ impl TxnState {
         }
         let gone: Vec<Vec<u8>> = self
             .writes
-            .range::<[u8], _>((Bound::Included(start.as_slice()), Bound::Excluded(end.as_slice())))
-            .map(|(k, _)| k.clone())
+            .range::<WK, _>(wk_range(start.as_slice(), end.as_slice()))
+            .map(|(k, _)| k.0.clone())
             .collect();
         for k in gone {
-            let prev = self.writes.remove(&k);
+            let prev = self.writes.remove(WK::of(&k));
             self.buf_bytes += k.len() + 120;
             self.journal.push((k, prev));
         }
@@ -2387,7 +2389,7 @@ impl TxnState {
 
     /// This transaction's latest write of `key`: (value, command id); None: it wrote none.
     fn buf_get(&self, key: &[u8]) -> Result<Option<(Option<Bytes>, Option<u32>)>> {
-        match self.writes.get(key) {
+        match self.writes.get(WK::of(key)) {
             Some(e) => Ok(Some((e.v.clone(), e.cid))),
             None => self.runs_get_cov(key, LATEST),
         }
@@ -2800,7 +2802,7 @@ impl TxnState {
         if !self.savepoints.is_empty() || !self.rdels.iter().any(|r| r.contains(&start) && r.end.as_slice() >= rows_end.as_slice()) {
             return Ok(false);
         }
-        let wrote = self.writes.range::<[u8], _>((Bound::Included(start.as_slice()), Bound::Excluded(end.as_slice()))).next().is_some();
+        let wrote = self.writes.range::<WK, _>(wk_range(start.as_slice(), end.as_slice())).next().is_some();
         Ok(!wrote && self.runs.as_ref().is_none_or(|r| r.scan(&start, &end, LATEST).next().is_none()))
     }
 
@@ -2889,9 +2891,9 @@ impl TxnState {
         }
         let mut linkable = Vec::new();
         let mut rest = Vec::new();
-        for (k, e) in std::mem::take(&mut self.writes) {
+        for (k, e) in std::mem::take(&mut self.writes).into_iter().rev() {
             if fresh(&k) && e.v.is_some() {
-                linkable.push((k, e));
+                linkable.push((k.0, e));
             } else {
                 rest.push((k, e));
             }
@@ -2953,7 +2955,7 @@ impl TxnState {
     /// current command's version is the newest, in the write buffer (no reader can tell the
     /// two apart, so there is nothing to journal), else a `put`.
     pub fn restamp(&mut self, key: &[u8], value: Vec<u8>) -> Result<()> {
-        if let Some(e) = self.writes.get_mut(key)
+        if let Some(e) = self.writes.get_mut(WK::of(key))
             && e.cid == Some(self.write_cid)
             && let Some(old) = &e.v
         {
@@ -2973,7 +2975,7 @@ impl TxnState {
     pub fn put_new_index_entry(&mut self, key: Vec<u8>, value: Vec<u8>) -> Result<()> {
         if self.read_only
             || !self.savepoints.is_empty()
-            || self.writes.contains_key(key.as_slice())
+            || self.writes.contains_key(WK::of(key.as_slice()))
             || self.runs_get(&key, LATEST)?.is_some()
         {
             return self.put(key, value);
@@ -2984,7 +2986,7 @@ impl TxnState {
             cid: Some(self.write_cid),
             ts: self.position() as u64,
         };
-        self.writes.insert(key, ent);
+        self.writes.insert(WKey(key), ent);
         self.wrote = true;
         self.cur_xid();
         self.maybe_spill()
@@ -3008,7 +3010,7 @@ impl TxnState {
             None => {
                 let written = self
                     .writes
-                    .range::<[u8], _>((Bound::Included(start), Bound::Excluded(end)))
+                    .range::<WK, _>(wk_range(start, end))
                     .next()
                     .is_some()
                     || match &self.runs {
@@ -3044,7 +3046,7 @@ impl TxnState {
         if self.read_only || !self.savepoints.is_empty() {
             return Ok(false);
         }
-        if self.writes.range::<[u8], _>((Bound::Included(start), Bound::Excluded(end))).next().is_some() {
+        if self.writes.range::<WK, _>(wk_range(start, end)).next().is_some() {
             return Ok(false);
         }
         Ok(match &self.runs {
@@ -3129,7 +3131,7 @@ impl TxnState {
             || !self.rdels.is_empty()
             || self.ddl_reads.is_some()
             || snap != self.snapshot_ts
-            || self.writes.range::<[u8], _>((Bound::Included(start), Bound::Excluded(end))).next().is_some()
+            || self.writes.range::<WK, _>(wk_range(start, end)).next().is_some()
             || self.runs.as_ref().is_some_and(|r| r.scan(start, end, LATEST).next().is_some())
         {
             return Ok(None);
@@ -3153,12 +3155,12 @@ impl TxnState {
     /// nothing the new file holds, until a compaction drops it.
     fn rewrite_runs(
         p: &crate::storage::rewrite::Prepared,
-        writes: &BTreeMap<Vec<u8>, Ent>,
+        writes: &BTreeMap<WKey, Ent>,
         runs: &Runs,
         linked: &[Arc<crate::storage::sst::SstReader>],
     ) -> Option<Vec<usize>> {
         let (start, end) = p.range();
-        if writes.range::<[u8], _>((Bound::Included(start), Bound::Excluded(end))).next().is_some() || runs.scan(start, end, LATEST).next().is_some() {
+        if writes.range::<WK, _>(wk_range(start, end)).next().is_some() || runs.scan(start, end, LATEST).next().is_some() {
             crate::storage::rewrite::note("rewrite dropped at commit: other writes of the transaction in the table".into());
             return None;
         }
@@ -3287,7 +3289,7 @@ impl TxnState {
                     let start = &g[0][..g[0].len().min(8)];
                     let end = crate::storage::keys::prefix_end(start);
                     self.writes
-                        .range::<[u8], _>((Bound::Included(start), Bound::Excluded(end.as_slice())))
+                        .range::<WK, _>(wk_range(start, end.as_slice()))
                         .next()
                         .is_some()
                         || self.runs.as_ref().is_some_and(|r| r.scan(start, &end, LATEST).next().is_some())
@@ -3418,18 +3420,18 @@ impl TxnState {
             crate::storage::point::First::Unknown => return Ok(None),
         };
         let range = (Bound::Included(start), Bound::Excluded(end));
-        let mine = self.writes.range::<[u8], _>(range).find_map(|(k, e)| Some((k, e.v.clone()?)));
+        let mine = self.writes.range::<WK, _>(wk_bounds(range)).rev().find_map(|(k, e)| Some((k, e.v.clone()?)));
         let first = match (mine, below) {
             // (Our write of a key replaces the store's version.)
-            (Some((k, v)), Some((bk, _))) if k.as_slice() <= bk.as_slice() => Some((k.clone(), v)),
+            (Some((k, v)), Some((bk, _))) if k.0.as_slice() <= bk.as_slice() => Some((k.0.clone(), v)),
             (_, Some((bk, bv))) => {
                 // (The store's first key under a delete of ours: its next one would count.)
-                if self.writes.get(bk.as_slice()).is_some_and(|e| e.v.is_none()) {
+                if self.writes.get(WK::of(bk.as_slice())).is_some_and(|e| e.v.is_none()) {
                     return Ok(None);
                 }
                 Some((bk, bv))
             }
-            (Some((k, v)), None) => Some((k.clone(), v)),
+            (Some((k, v)), None) => Some((k.0.clone(), v)),
             (None, None) => None,
         };
         // (Debug builds: the merging scan at the same snapshot finds the same.)
@@ -3466,7 +3468,7 @@ impl TxnState {
             self.journal[at..]
                 .iter()
                 .filter(|(k, _)| k.as_slice() >= start && k.as_slice() < end)
-                .map(|(k, prev)| (k.clone(), self.writes.get(k).and_then(|e| e.v.clone()), prev.as_ref().and_then(|p| p.v.clone())))
+                .map(|(k, prev)| (k.clone(), self.writes.get(WK::of(k)).and_then(|e| e.v.clone()), prev.as_ref().and_then(|p| p.v.clone())))
                 .collect(),
         )
     }
@@ -3491,8 +3493,9 @@ impl TxnState {
         end: &[u8],
     ) -> impl Iterator<Item = (Vec<u8>, Option<Bytes>)> + 'a {
         self.writes
-            .range::<[u8], _>((Bound::Included(start), Bound::Excluded(end)))
-            .map(|(k, e)| (k.clone(), e.v.clone()))
+            .range::<WK, _>(wk_range(start, end))
+            .rev()
+            .map(|(k, e)| (k.0.clone(), e.v.clone()))
     }
 
     /// What lies under the buffer in [start, end): the spilled writes as of journal mark
@@ -3647,7 +3650,7 @@ impl TxnState {
             // (Nothing in the buffer then: a spilled write, or none. The runs as of the mark:
             // a run written since, a statement's deferred entry deletes, isn't seen.)
             Some(None) => Ok(self.runs_get_cov(key, st.mark as u64)?.map(|e| e.0)),
-            None => match self.writes.get(key) {
+            None => match self.writes.get(WK::of(key)) {
                 Some(e) => Ok(Some(e.v.clone())),
                 None => Ok(self.runs_get_cov(key, st.mark as u64)?.map(|e| e.0)),
             },
@@ -3723,7 +3726,7 @@ impl TxnState {
         let range = (Bound::Included(start), Bound::Excluded(end));
         if st.mark < self.journal_base
             || self.runs.is_some()
-            || self.writes.range::<[u8], _>(range).next().is_some()
+            || self.writes.range::<WK, _>(wk_bounds(range)).next().is_some()
             || st.prev.range::<[u8], _>(range).next().is_some()
             || self.rdels.iter().any(|r| r.ts <= st.mark as u64 && r.overlaps(start, end))
         {
@@ -3748,7 +3751,7 @@ impl TxnState {
         let range = (Bound::Included(start), Bound::Excluded(end));
         if st.mark < self.journal_base
             || self.runs.is_some()
-            || self.writes.range::<[u8], _>(range).next().is_some()
+            || self.writes.range::<WK, _>(wk_bounds(range)).next().is_some()
             || st.prev.range::<[u8], _>(range).next().is_some()
             || self.rdels.iter().any(|r| r.ts <= st.mark as u64 && r.overlaps(start, end))
         {
@@ -3763,7 +3766,7 @@ impl TxnState {
     pub fn end_now(&self, start: &[u8], end: &[u8], last: bool) -> Option<Option<(Vec<u8>, Bytes)>> {
         let range = (Bound::Included(start), Bound::Excluded(end));
         if self.runs.is_some()
-            || self.writes.range::<[u8], _>(range).next().is_some()
+            || self.writes.range::<WK, _>(wk_bounds(range)).next().is_some()
             || !self.own_excluded(start, end, LATEST).is_empty()
         {
             return None;
@@ -4637,10 +4640,10 @@ impl TxnState {
             self.buf_bytes = self.buf_bytes.saturating_sub(2 * k.len() + 120);
             match prev {
                 Some(e) => {
-                    self.writes.insert(k, e);
+                    self.writes.insert(WKey(k), e);
                 }
                 None => {
-                    self.writes.remove(&k);
+                    self.writes.remove(WK::of(&k));
                 }
             }
         }
@@ -4860,16 +4863,16 @@ impl TxnState {
         match self.runs.take() {
             None => {
                 writes.reserve(self.writes.len());
-                for (k, e) in std::mem::take(&mut self.writes) {
-                    if k.as_slice() == CATALOG_KEY {
+                for (k, e) in std::mem::take(&mut self.writes).into_iter().rev() {
+                    if k.0.as_slice() == CATALOG_KEY {
                         new_catalog = true;
                     } else {
-                        writes.push((k, e.v));
+                        writes.push((k.0, e.v));
                     }
                 }
             }
             Some(mut runs) => {
-                new_catalog = self.writes.contains_key(CATALOG_KEY)
+                new_catalog = self.writes.contains_key(WK::of(CATALOG_KEY))
                     || match runs.get(CATALOG_KEY, LATEST) {
                         Ok(w) => w.is_some(),
                         Err(e) => {
@@ -4885,7 +4888,7 @@ impl TxnState {
                 }
                 let writes = &self.writes;
                 (linked, linked_tables) = runs.take_linkable(|a, b| {
-                    writes.range::<[u8], _>((Bound::Included(a), Bound::Included(b))).next().is_some()
+                    writes.range::<WK, _>((Bound::Included(WK::of(b)), Bound::Included(WK::of(a)))).next().is_some()
                 });
                 rewrite = prepared.and_then(|p| Self::rewrite_runs(&p, &self.writes, &runs, &linked).map(|at| (p, at)));
                 let keys = self.writes.len() + runs.entries();
@@ -5515,13 +5518,24 @@ pub(crate) fn sort_by_key_after<T>(items: &mut Vec<T>, skip: usize, key: impl Fn
     items.extend(order.into_iter().map(|(_, i)| taken[i].take().expect("each item once")));
 }
 
+/// The write buffer's bounds of the byte keys in `r` (`wkey`: the buffer holds its keys in
+/// reverse, so the bounds trade places; a range of it then yields them last first).
+fn wk_bounds<'a>(r: (Bound<&'a [u8]>, Bound<&'a [u8]>)) -> (Bound<&'a WK>, Bound<&'a WK>) {
+    (r.1.map(WK::of), r.0.map(WK::of))
+}
+
+/// `wk_bounds` of the byte keys in [start, end).
+fn wk_range<'a>(start: &'a [u8], end: &'a [u8]) -> (Bound<&'a WK>, Bound<&'a WK>) {
+    (Bound::Excluded(WK::of(end)), Bound::Included(WK::of(start)))
+}
+
 /// A spilled transaction's writes for its commit, in key order: each key's last, the
 /// buffer's over the runs' (the catalog's stand-in left out).
-fn spilled_writes(mem: BTreeMap<Vec<u8>, Ent>, runs: Box<Runs>) -> SpilledWrites {
+fn spilled_writes(mem: BTreeMap<WKey, Ent>, runs: Box<Runs>) -> SpilledWrites {
     let mut lower = runs.scan(&[], &[], LATEST);
     let mut lower_head: Option<(Vec<u8>, Option<Bytes>)> = None;
     let mut lower_done = false;
-    let mut upper = mem.into_iter().peekable();
+    let mut upper = mem.into_iter().rev().peekable();
     Box::new(std::iter::from_fn(move || {
         // (The runs' files live as long as the stream.)
         let _runs = &runs;
@@ -5537,7 +5551,7 @@ fn spilled_writes(mem: BTreeMap<Vec<u8>, Ent>, runs: Box<Runs>) -> SpilledWrites
                 (None, None) => return None,
                 (Some(_), None) => std::cmp::Ordering::Less,
                 (None, Some(_)) => std::cmp::Ordering::Greater,
-                (Some((uk, _)), Some((lk, _))) => uk.cmp(lk),
+                (Some((uk, _)), Some((lk, _))) => uk.0.cmp(lk),
             };
             let (k, v) = match ord {
                 std::cmp::Ordering::Greater => lower_head.take().unwrap(),
@@ -5546,7 +5560,7 @@ fn spilled_writes(mem: BTreeMap<Vec<u8>, Ent>, runs: Box<Runs>) -> SpilledWrites
                         lower_head = None;
                     }
                     let (k, e) = upper.next().unwrap();
-                    (k, e.v)
+                    (k.0, e.v)
                 }
             };
             if k.as_slice() != CATALOG_KEY {
@@ -5744,6 +5758,32 @@ impl TxnScan {
         self.fill_batch_in::<false>(batch, max, None, None)
     }
 
+    /// `fill_batch` for a reader that reads nothing of the rows (a bare `count(*)`): how many
+    /// rows, up to `max`. With none of the transaction's writes left in the range and no row
+    /// held, the store's count (`Scan::fill_count`); else the rows `fill_batch` gives, counted.
+    pub fn fill_count(&mut self, scratch: &mut crate::storage::batch::RowBatch, max: usize) -> Result<usize> {
+        let o = &mut self.inner;
+        if o.upper_head.is_none() && !o.upper_done {
+            match o.upper.next() {
+                Some(e) => o.upper_head = Some(e?),
+                None => o.upper_done = true,
+            }
+        }
+        if o.upper_done
+            && o.upper_head.is_none()
+            && o.lower_head.is_none()
+            && !o.lower_done
+            && let Lower::Store(s) = &mut o.lower
+        {
+            return s.fill_count(scratch, max);
+        }
+        scratch.clear();
+        self.fill_batch(scratch, max)?;
+        let n = scratch.len();
+        scratch.clear();
+        Ok(n)
+    }
+
     /// Whether the store's scan has column blocks among its sources (storage format 5).
     pub fn has_cols(&self) -> bool {
         matches!(&self.inner.lower, Lower::Store(s) if s.has_cols())
@@ -5828,6 +5868,10 @@ impl crate::storage::batch::FillRows for TxnScan {
 
     fn fill_keyed(&mut self, b: &mut crate::storage::batch::RowBatch, max: usize, want: &mut dyn crate::storage::batch::WantKeys) -> Result<()> {
         self.fill_batch_in::<false>(b, max, None, Some(want))
+    }
+
+    fn fill_count(&mut self, b: &mut crate::storage::batch::RowBatch, max: usize) -> Result<usize> {
+        self.fill_count(b, max)
     }
 
     fn lazy(&self) -> bool {

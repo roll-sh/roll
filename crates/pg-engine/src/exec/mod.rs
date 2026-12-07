@@ -69,8 +69,8 @@ pub struct Computed {
     /// Of those, the ones each value reads as a distance's column argument and nothing else
     /// reads: not decoded, the distance computed over the stored bytes (`K::dist_raw`).
     pub raw: Vec<usize>,
-    /// A bounded sort's wish over value `topk.col` (`Node::topk_below`).
-    pub topk: Option<TopK>,
+    /// A bounded sort's wish over value `topk.t.col` (`Node::topk_below`).
+    pub topk: Option<TopWish>,
     /// Nothing reads the rows' order (a Parallel Hash's inner side, whose participants
     /// insert in no set order): a modelled heap's rows may come as stored, not put in heap
     /// order first.
@@ -79,6 +79,11 @@ pub struct Computed {
     /// them: a hash join's inner rows as its table holds them (`nodes::Narrow`). A scan that
     /// makes them so says it by the length it returns (`Node::compute_in_workers`).
     pub proj: Option<Box<[u32]>>,
+    /// Nothing but the rows is asked for, by a reader of every one of them in the scan's
+    /// order (a sort, an aggregation of them all; `nodes::read_in_chunks`): an unfiltered
+    /// sequential scan reads its chunks on this thread, with workers on or off, where its
+    /// serial path makes each row at a higher cost. With `proj`, of those columns alone.
+    pub whole: bool,
 }
 
 /// What a bounded sort wants of the rows below it (`Node::topk_below`): its bound, and its
@@ -107,6 +112,16 @@ impl TopK {
             }
         }
     }
+}
+
+/// A bounded sort's wish with its word on when it holds (`Node::topk_below`): `heap` is set
+/// once the sort's bounded heap is in use. Until then no row may be dropped for the wish:
+/// the sort may still quicksort all its rows (its input ending early) or go to tape (its
+/// bound not fitting work_mem), and either takes every row.
+#[derive(Clone, Debug)]
+pub struct TopWish {
+    pub t: TopK,
+    pub heap: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// A row as `Node::each_stored` hands it out.
@@ -292,7 +307,7 @@ pub trait Node {
     /// that may be among its first `k` by column `col` (`TopK`): a parallel scan's workers
     /// computing that column may drop rows its bounded heap would discard as they come
     /// (`take_skipped` counts them). True when this node passes it on.
-    fn topk_below(&mut self, _t: TopK) -> bool {
+    fn topk_below(&mut self, _t: TopWish) -> bool {
         false
     }
 
@@ -313,6 +328,13 @@ pub trait Node {
         None
     }
 
+    /// Pairs of this node's columns that hold equal values in every row it returns (a nested
+    /// loop's outer column and the inner column an index condition equates with it), before
+    /// its first row: its rows' order by one is their order by the other.
+    fn equal_cols(&self) -> Vec<(usize, usize)> {
+        Vec::new()
+    }
+
     /// `key_order` of a node whose order depends on how it will run (a grouping that streams
     /// its sorted groups), before its first row.
     fn output_order(&self, _ctx: &ExecCtx) -> Option<Vec<(usize, bool, bool)>> {
@@ -331,6 +353,12 @@ pub trait Node {
     /// it gives, where that shows in nothing (a nested loop its outer rows, a batch's inner
     /// index scans read together: `NestLoopNode::ahead`).
     fn read_whole(&mut self, _ctx: &ExecCtx) {}
+
+    /// Before its first row: every row of this node will be read, in its order
+    /// (`nodes::read_in_chunks`). A projection over a sequential scan then has the scan make
+    /// its rows of the columns the expressions read, a chunk at a time on this thread
+    /// (`Computed::whole` with `proj`): the same rows in the same order.
+    fn whole_in_order(&mut self, _ctx: &ExecCtx) {}
 
     /// A projection's expressions, before its first row: an aggregation above may read its
     /// rows through them (`pipeline_projected`).
@@ -583,6 +611,10 @@ pub struct ExecCtx<'a> {
     /// `need` under EXPLAIN ANALYZE (which reads whole rows): what a Sort counts its
     /// tuples by all the same (`extsort`), set and taken as `need` is.
     pub logical_need: Cell<Option<Rc<[bool]>>>,
+    /// Set right before opening a Sort the executor puts under a window, taken as it opens:
+    /// the tuple PostgreSQL's Sort holds there (`window::sort_tuple`), which it counts its
+    /// tuples by (`extsort::ExtSort::layout`).
+    pub sort_target: Cell<Option<Rc<[crate::sql::expr::Expr]>>>,
     /// Planner estimates the executor sizes hash tables by, per plan node.
     pub estimates: RefCell<HashMap<usize, f64>>,
     /// The planner's view of aggregation and grouping nodes (`pghash::agg_estimate`).
@@ -763,6 +795,10 @@ pub fn cte_key(id: usize) -> usize {
 #[derive(Debug, Default)]
 pub struct Instr {
     pub nodes: RefCell<HashMap<usize, NodeStats>>,
+    /// A hash join's inner tuples as its Hash hashed them, (hash value, t_len), a list a
+    /// build, keyed by the Hash's node (a Parallel Hash's Memory Usage in EXPLAIN:
+    /// `hashjoin::parallel_memory_kb`).
+    pub hash_tuples: RefCell<HashMap<usize, Vec<Arc<[(u32, u32)]>>>>,
 }
 
 impl Instr {
@@ -853,6 +889,10 @@ impl Node for InstrNode {
 
     fn key_order(&self) -> Option<Vec<(usize, bool, bool)>> {
         self.inner.key_order()
+    }
+
+    fn equal_cols(&self) -> Vec<(usize, usize)> {
+        self.inner.equal_cols()
     }
 
     fn output_order(&self, ctx: &ExecCtx) -> Option<Vec<(usize, bool, bool)>> {
@@ -1152,6 +1192,7 @@ impl<'a> ExecCtx<'a> {
             scan_bound: Cell::new(None),
             need: Cell::new(None),
             logical_need: Cell::new(None),
+            sort_target: Cell::new(None),
             estimates: RefCell::default(),
             agg_estimates: RefCell::default(),
             exists_hash: RefCell::default(),
@@ -1287,6 +1328,7 @@ impl<'a> ExecCtx<'a> {
             scan_bound: Cell::new(None),
             need: Cell::new(None),
             logical_need: Cell::new(None),
+            sort_target: Cell::new(None),
             estimates: RefCell::default(),
             agg_estimates: RefCell::default(),
             exists_hash: RefCell::default(),

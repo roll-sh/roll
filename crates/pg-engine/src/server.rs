@@ -616,6 +616,13 @@ impl Conn {
     /// The errors and warnings sent since the last call go to the server log (the session's,
     /// or before there is one, the connection's backend), with `statement`.
     fn log_sent(&mut self, s: Option<&Session>, pid: i32, statement: Option<&str>) {
+        // (Most messages: nothing to log.)
+        if self.sent.is_empty()
+            && LIVE_SENT.with(|l| l.borrow().is_empty())
+            && s.is_none_or(|s| s.state.log_only.borrow().is_empty() && !s.state.temp.any_logged())
+        {
+            return;
+        }
         let mut sent = LIVE_SENT.with(|l| std::mem::take(&mut *l.borrow_mut()));
         sent.append(&mut self.sent);
         if let Some(s) = s {

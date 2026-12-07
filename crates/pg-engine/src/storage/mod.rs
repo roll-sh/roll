@@ -5497,6 +5497,48 @@ impl Scan {
         }
     }
 
+    /// `fill_batch` for a reader that reads nothing of the rows (a bare `count(*)`): how many
+    /// rows it would hand out, up to `max`, none pushed. Where the next row is the head of a
+    /// row block whose every entry is in the range and before every other source's head, the
+    /// block's rows after it are counted where they lie (`sst::Block::run_count`: no key made);
+    /// any other row goes `fill_batch`'s way into `scratch` (up to `COUNT_SOME` at a time),
+    /// counted there.
+    pub fn fill_count(&mut self, scratch: &mut batch::RowBatch, max: usize) -> Result<usize> {
+        const COUNT_SOME: usize = 256;
+        scratch.clear();
+        if self.rows.is_some() || self.merge.cols || !self.rdels.is_empty() {
+            self.fill_batch(scratch, max)?;
+            return Ok(scratch.len());
+        }
+        let mut n = 0;
+        while n < max {
+            let Some(i) = self.position::<false>()? else { break };
+            let bound = self.merge.bounded.then_some(self.merge.bound.as_slice());
+            if let Cursor::Level { block: Some(b), pos, end, whole, .. } = &mut self.merge.sources[i]
+                && !b.is_cols()
+                && !b.derived()
+                && (*whole || end.is_empty())
+                && bound.is_none_or(|x| b.last_key().is_some_and(|l| sst::short_cmp(l, x).is_lt()))
+            {
+                let d = self.decided.get_or_insert_with(Vec::new);
+                n += 1 + b.run_count(pos, self.ts, max - n - 1, d, &mut self.decided_ts);
+                continue;
+            }
+            // (Left at the head for `fill_batch`'s own `position`, which finds it again: not as
+            // a key decided already, `fill_rest`.)
+            if let Some(d) = &mut self.decided {
+                d.clear();
+            }
+            self.fill_batch(scratch, (max - n).min(COUNT_SOME))?;
+            if scratch.is_empty() {
+                break;
+            }
+            n += scratch.len();
+            scratch.clear();
+        }
+        Ok(n)
+    }
+
     /// `fill_batch_with` of a scan without column blocks: its code as before format 5 (a
     /// function of its own, so the branch to the column blocks' instance changes none of it).
     #[inline(never)]
@@ -8110,6 +8152,127 @@ mod tests {
         s.flush_memtables().unwrap();
         check(&model, t1, "an L0 file over it, the snapshot before", 0);
         check(&model, t2, "an L0 file over it", 2);
+    }
+
+    /// `fill_count` (a bare `count(*)`'s fill) counts the rows `fill_batch` hands out and the
+    /// snapshot sees, at snapshots between updates and deletions, a block's rows counted
+    /// without their keys (`sst::Block::run_count`). The keys are the executor's (`keys`): an
+    /// integer, then a string. Integers share their first bytes, and strings start with
+    /// others ("ab", then "abc" after the same integer: a string ends `00 01`, so neither key
+    /// begins the other). One key's versions span blocks, its newest seen in the middle of
+    /// them at one snapshot; older versions keep part of their version from the entry before.
+    /// Keys at restarts equal to the row before where it stored its own bytes, but another key.
+    /// The same with a memtable over the files.
+    #[test]
+    fn counts_without_keys_match_the_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path(), StoreOptions { background: false, ..opts() }).unwrap();
+        let mut model = Model::new();
+        let key = |i: i64, t: &str| {
+            let mut k = b"tabl0001".to_vec();
+            keys::put_int_key(&mut k, i);
+            keys::encode_value(&mut k, &crate::types::Value::Text(t.into()), false);
+            k
+        };
+        // (Integers whose encodings share 7 bytes, and 6.)
+        let ints: Vec<i64> = (0..1500).chain(65_530..65_545).chain([1 << 20, (1 << 20) + 1]).collect();
+        let texts = ["ab", "abc", "abd", "a\0b", "b"];
+        let mut all: Vec<Vec<u8>> = ints.iter().flat_map(|&i| texts.iter().map(move |t| key(i, t))).collect();
+        // (Integers (2m, 1), (2m, 2), (2m + 1, 2) in a word's last two bytes: the second stores its
+        // last byte and the string alone, the third has those bytes where the second has them and
+        // differs before. At a restart it is another key the walk can't tell from the bytes the
+        // row before stored: left to the merge, which counts it.)
+        all.extend((0..400i64).flat_map(|h| [(1 << 24) + h * 512 + 1, (1 << 24) + h * 512 + 2, (1 << 24) + h * 512 + 256 + 2]).map(|i| key(i, "x")));
+        all.sort();
+        // (No key begins another: one that did would begin every key between them too.)
+        assert!(all.windows(2).all(|w| !w[1].starts_with(&w[0])), "a key begins the next one");
+        let write = |s: &Arc<Store>, model: &mut Model, w: Vec<(Vec<u8>, Option<Bytes>)>| {
+            let ts = s.commit(w.clone(), |_| Ok(())).unwrap();
+            for (k, v) in w {
+                model.entry(k).or_default().push((ts, v));
+            }
+            ts
+        };
+        for c in all.chunks(2000) {
+            write(&s, &mut model, c.iter().map(|k| (k.clone(), Some(Bytes::from(format!("v0-{}", k.len()))))).collect());
+        }
+        s.flush_memtables().unwrap();
+        s.compact().unwrap();
+        let t0 = s.visible_ts();
+        // (Held to the end: every compaction keeps the versions after it.)
+        let _pin = s.pin(t0);
+        write(&s, &mut model, all.iter().enumerate().filter(|(i, _)| i % 7 == 3 || i % 11 == 5).map(|(i, k)| (k.clone(), (i % 11 != 5).then(|| Bytes::from(format!("v1-{i}"))))).collect());
+        let t1 = s.visible_ts();
+        // (One key written again and again, deleted once in the middle.)
+        let hot = key(700, "abc");
+        let mut mid = 0;
+        for g in 0..600 {
+            let v = (g != 300).then(|| Bytes::from(format!("hot-{g:04}-{}", "x".repeat(30))));
+            let ts = write(&s, &mut model, vec![(hot.clone(), v)]);
+            if g == 450 {
+                mid = ts;
+            }
+        }
+        s.flush_memtables().unwrap();
+        s.compact().unwrap();
+        assert!(s.view().l0.is_empty());
+        let t2 = s.visible_ts();
+        // (A block ends inside the hot key's versions: its last entry is one of them, not the oldest.)
+        let oldest = model[&hot][0].0;
+        let v = s.view();
+        assert!(
+            v.l1.iter().any(|f| (0..f.block_count()).any(|j| user_key(f.block_last_key(j)) == hot.as_slice() && key_ts(f.block_last_key(j)) != oldest)),
+            "no block ends inside the hot key's versions"
+        );
+        drop(v);
+        let (start, end) = (b"tabl0001".to_vec(), b"tabl0002".to_vec());
+        // (`keyless`: a run counted some rows without their keys.)
+        let check = |model: &Model, ts: u64, what: &str, keyless: bool| {
+            let want = model_at(model, ts).len();
+            for max in [1usize, 7, 256, 4096] {
+                let before = sst::COUNT_RUN.load(Ordering::Relaxed);
+                let mut b = batch::RowBatch::default();
+                let mut sc = s.scan_raw(&start, &end, ts);
+                let mut n = 0;
+                loop {
+                    let m = sc.fill_count(&mut b, max).unwrap();
+                    assert!(m <= max, "{what}: {m} rows counted for {max}");
+                    if m == 0 {
+                        break;
+                    }
+                    n += m;
+                }
+                assert_eq!(n, want, "{what}: counted in fills of {max}");
+                let mut sc = s.scan_raw(&start, &end, ts);
+                let mut rows = 0;
+                loop {
+                    b.clear();
+                    sc.fill_batch(&mut b, max).unwrap();
+                    if b.is_empty() {
+                        break;
+                    }
+                    rows += b.len();
+                }
+                assert_eq!(rows, want, "{what}: rows in batches of {max}");
+                if keyless && max > 1 {
+                    assert!(sst::COUNT_RUN.load(Ordering::Relaxed) > before, "{what}: no rows counted keyless in fills of {max}");
+                }
+            }
+        };
+        let (restarts, carried, same) = (sst::COUNT_RESTART.load(Ordering::Relaxed), sst::COUNT_CARRIED.load(Ordering::Relaxed), sst::COUNT_SAME_TAIL.load(Ordering::Relaxed));
+        check(&model, t0, "the load's snapshot", true);
+        check(&model, t1, "after updates and deletions", true);
+        check(&model, mid, "the hot key's newest seen among its versions", true);
+        check(&model, t2, "after the hot key's writes", true);
+        assert!(sst::COUNT_RESTART.load(Ordering::Relaxed) > restarts, "no row at a restart told apart from the row before");
+        assert!(sst::COUNT_CARRIED.load(Ordering::Relaxed) > carried, "no older version passed that keeps part of the version before");
+        assert!(sst::COUNT_SAME_TAIL.load(Ordering::Relaxed) > same, "no restart's key equal to the row before's own bytes left to the merge");
+        // (A memtable over the files: updates, deletions, the hot key again.)
+        write(&s, &mut model, all.iter().enumerate().filter(|(i, _)| i % 13 == 1).map(|(i, k)| (k.clone(), (i % 5 != 0).then(|| Bytes::from(format!("v2-{i}"))))).collect());
+        write(&s, &mut model, vec![(hot.clone(), None)]);
+        let t3 = s.visible_ts();
+        check(&model, t2, "a memtable over it, the snapshot before", false);
+        check(&model, t3, "a memtable over it", false);
     }
 
     /// An index's entries whose values are the rows' keys they end with, stored derived

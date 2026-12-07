@@ -10,7 +10,7 @@ use super::spill::{RowReader, TempFile};
 use super::workmem::{self, BLCKSZ, SortMem, TAPE_BLOCK_DATA};
 use super::{ExecCtx, Row};
 use crate::error::Result;
-use crate::sql::expr::{Expr, eval};
+use crate::sql::expr::Expr;
 use crate::sql::plan::SortKey;
 use crate::types::{DataType, Value};
 use std::cmp::Ordering;
@@ -85,6 +85,9 @@ pub struct ExtSort {
     /// aren't columns (resjunk); and the ones read above (the others count as NULLs).
     types: Vec<DataType>,
     mask: Option<Vec<bool>>,
+    /// The sorted tuple's columns where a target list says them (`layout`), in its order:
+    /// places in a row with its appended keys. The tuple is counted over these.
+    order: Option<Vec<usize>>,
     /// tuplesort_begin_datum (PostgreSQL's sort input is one column, the one read): that
     /// column; its values aren't counted in memory.
     datum: Option<usize>,
@@ -100,6 +103,12 @@ pub struct ExtSort {
     /// Rows were held narrowed: their tape bytes can't be counted again from them, so merge
     /// passes aren't followed block by block (`TapeSim`).
     narrowed: bool,
+    /// The appended keys that are arithmetic, as kernels (`nodes::arith_kernels`; by key).
+    kernels: Option<Box<[Option<super::kernel::K>]>>,
+    /// A bounded sort's (a LIMIT above the Sort: nodeSort's TUPLESORT_ALLOWBOUNDED). Its
+    /// tuples are aset.c chunks, counted with their headers and rounding, where an unbounded
+    /// sort's are a bump context's (`sizes`); gone to tape, it is a sort like any other.
+    bounded: bool,
 }
 
 /// What a sort's rows come out of.
@@ -176,6 +185,7 @@ impl ExtSort {
                 if let [c] = cols[..] { Some(c) } else { None }
             },
             mask,
+            order: None,
             types,
             mem: SortMem::new(workmem::work_mem(ctx)),
             rows: Vec::new(),
@@ -184,7 +194,78 @@ impl ExtSort {
             tapes: None,
             random,
             narrowed: false,
+            kernels: super::nodes::arith_kernels(keys.iter().map(|k| &k.expr)),
+            bounded: false,
         }
+    }
+
+    /// The sorted tuple is `target`: expressions over the input's row, each one of its columns
+    /// or a key of the sort, as PostgreSQL's plan has the Sort's target list (a window's
+    /// input: `window::sort_tuple`). Alignment padding follows the list's order, and a column
+    /// only a computed key reads is no column of it. Before the first row; nothing changes
+    /// when an entry is neither a column nor a key.
+    pub(super) fn layout(&mut self, target: &[Expr]) {
+        fn bare(mut e: &Expr) -> &Expr {
+            while let Expr::Collate(x, ..) | Expr::Relabel(x, _) = e {
+                e = x;
+            }
+            e
+        }
+        let order: Option<Vec<usize>> = target
+            .iter()
+            .map(|e| match bare(e) {
+                Expr::Col(i, _) => (*i < self.full).then_some(*i),
+                e => self
+                    .given
+                    .iter()
+                    .zip(&self.cols)
+                    .find(|(k, c)| **c >= self.width && bare(&k.expr).same_as(e))
+                    .map(|(_, c)| self.full + (c - self.width)),
+            })
+            .collect();
+        if let Some(order) = order.filter(|o| !o.is_empty()) {
+            self.datum = if let [c] = order[..] { Some(c) } else { None };
+            self.order = Some(order);
+        }
+    }
+
+    /// This sort as a bounded one's (`bounded`), before its first row.
+    pub(super) fn bounded(mut self) -> ExtSort {
+        self.bounded = true;
+        self
+    }
+
+    /// Whether the key at `i` is appended to the rows (not a column of them).
+    pub(super) fn is_appended(&self, i: usize) -> bool {
+        self.cols[i] >= self.width
+    }
+
+    /// What a bounded sort counts of the tuple `row` (with its appended keys, `extend`) when
+    /// it comes, and gives back when it frees it (free_sort_tuple): its aset.c chunk both
+    /// times; for a sort of one column's datums nothing when it comes (tuplesort_putdatum
+    /// counts none), and its copy's chunk when freed if it is passed by reference (so such
+    /// a sort's count goes down with every tuple it discards).
+    pub(super) fn bounded_sizes(&self, row: &[Value], ctx: &ExecCtx) -> (i64, i64) {
+        match self.datum {
+            None => {
+                let m = self.sizes(row, ctx).0;
+                (m, m)
+            }
+            Some(c) => {
+                let (v, ty) = (&row[c], &self.types[c]);
+                let l = crate::catalog::relsize::typlen(ty);
+                if v.is_null() || (l > 0 && l <= 8) {
+                    return (0, 0);
+                }
+                let text = |v: &Value, t: &DataType| crate::types::text::format_value(v, t, ctx.fmt());
+                (0, workmem::aset_chunk(crate::catalog::relsize::datum_width(v, ty, &text) as i64))
+            }
+        }
+    }
+
+    /// PostgreSQL's sort is of one column's datums (`datum`).
+    pub(super) fn is_datum(&self) -> bool {
+        self.datum.is_some()
     }
 
     /// An input row (of the input's columns), narrowed by `narrow` to be held.
@@ -193,12 +274,38 @@ impl ExtSort {
         if self.appended > 0 {
             row.reserve_exact(self.appended);
         }
-        for (k, &c) in self.given.iter().zip(&self.cols) {
+        for (i, (k, &c)) in self.given.iter().zip(&self.cols).enumerate() {
             if c >= self.width {
-                let v = eval(&k.expr, &row, ctx)?;
+                let v = super::nodes::eval_with(self.kernels.as_ref().and_then(|ks| ks[i].as_ref()), &k.expr, &row, ctx)?;
                 row.push(v);
             }
         }
+        self.put_sized(row, narrow, ctx)
+    }
+
+    /// The keys that aren't columns of `row` evaluated and put after its columns, as `put`
+    /// puts them (a bounded sort sizes its tuples before it knows where they go).
+    pub(super) fn extend(&self, row: &mut Row, ctx: &ExecCtx) -> Result<()> {
+        if self.appended > 0 {
+            row.reserve_exact(self.appended);
+        }
+        for (i, (k, &c)) in self.given.iter().zip(&self.cols).enumerate() {
+            if c >= self.width {
+                let v = super::nodes::eval_with(self.kernels.as_ref().and_then(|ks| ks[i].as_ref()), &k.expr, row, ctx)?;
+                row.push(v);
+            }
+        }
+        Ok(())
+    }
+
+    /// `put` of a row that has its appended keys (`extend`).
+    pub(super) fn put_extended(&mut self, row: Row, narrow: Option<&super::nodes::Narrow>, ctx: &ExecCtx) -> Result<()> {
+        self.put_sized(row, narrow, ctx)
+    }
+
+    /// (`put`'s and `put_extended`'s: the row with its keys counted and held.)
+    #[inline(always)]
+    fn put_sized(&mut self, mut row: Row, narrow: Option<&super::nodes::Narrow>, ctx: &ExecCtx) -> Result<()> {
         let (tuplen, tape) = self.sizes(&row, ctx);
         if let Some(n) = narrow {
             self.narrowed = true;
@@ -236,8 +343,12 @@ impl ExtSort {
             };
             return (0, 4 + n + trail);
         }
-        let len = workmem::minimal_tuple_len_of(row, &self.types, self.mask.as_deref(), ctx);
-        (workmem::maxalign(len), len - workmem::MINIMAL_TUPLE_DATA_OFFSET + 4 + trail)
+        let len = match &self.order {
+            Some(order) => workmem::minimal_tuple_len_order(row, &self.types, order, ctx),
+            None => workmem::minimal_tuple_len_of(row, &self.types, self.mask.as_deref(), ctx),
+        };
+        let mem = if self.bounded { workmem::aset_chunk(len) } else { workmem::maxalign(len) };
+        (mem, len - workmem::MINIMAL_TUPLE_DATA_OFFSET + 4 + trail)
     }
 
     /// dumptuples: the rows so far sorted and written as the next run.
@@ -514,7 +625,16 @@ fn merge_runs(mut t: Tapes, keys: Vec<SortKey>, width: usize, random: bool, mem:
 /// delete_top): (row, source, its tape bytes) entries, the top the smallest.
 pub struct Merge {
     heap: Vec<(Row, usize, u32)>,
+    /// The heap's rows' keys packed into numbers, entry by entry (`fastsort::Packer`), while
+    /// every row read has had keys that pack (`packer`): the heap compares them, not the
+    /// rows' values through `compare_values` (the same outcomes). Not kept up once a row's
+    /// keys didn't pack (`packer` None): the values are compared from there.
+    packed: Vec<u128>,
+    packer: Option<super::fastsort::Packer>,
     srcs: Vec<RowReader>,
+    /// Each source's rows read ahead of the heap's need (`RowReader::read_sized_rows`: a few
+    /// that lay whole in its buffer), the next one first.
+    ahead: Vec<VecDeque<(u32, Row)>>,
     keys: Vec<SortKey>,
     width: usize,
     /// Keeps the runs' file open while they're read.
@@ -532,6 +652,11 @@ fn cmp(a: &Row, b: &Row, keys: &[SortKey], ctx: &ExecCtx) -> Result<Ordering> {
     Ok(Ordering::Equal)
 }
 
+/// The most rows, and encoded bytes of rows, a merge's source reads ahead at a call
+/// (`Merge::ahead`).
+const AHEAD_ROWS: usize = 32;
+const AHEAD_BYTES: usize = 4096;
+
 impl Merge {
     fn begin(file: TempFile, srcs: Vec<RowReader>, keys: Vec<SortKey>, width: usize, ctx: &ExecCtx) -> Result<(Merge, Vec<Option<u32>>)> {
         let (mut m, firsts) = Merge::begin_borrowed(srcs, &keys, ctx)?;
@@ -544,26 +669,64 @@ impl Merge {
     /// beginmerge: each source's first row into the heap; their tape bytes (None: the source
     /// is empty).
     fn begin_borrowed(mut srcs: Vec<RowReader>, keys: &[SortKey], ctx: &ExecCtx) -> Result<(Merge, Vec<Option<u32>>)> {
-        let mut heap: Vec<(Row, usize, u32)> = Vec::with_capacity(srcs.len());
+        let mut m = Merge {
+            heap: Vec::with_capacity(srcs.len()),
+            packed: Vec::with_capacity(srcs.len()),
+            packer: super::fastsort::Packer::of(keys),
+            srcs: Vec::new(),
+            ahead: Vec::new(),
+            keys: Vec::new(),
+            width: usize::MAX,
+            _file: None,
+        };
         let mut firsts = Vec::with_capacity(srcs.len());
         for (i, s) in srcs.iter_mut().enumerate() {
             let first = s.read_sized_row()?;
             firsts.push(first.as_ref().map(|f| f.0));
             if let Some((w, r)) = first {
                 // tuplesort_heap_insert.
-                let mut j = heap.len();
-                heap.push((r, i, w));
+                let mut j = m.heap.len();
+                let pk = m.pack(&r);
+                m.heap.push((r, i, w));
+                m.packed.push(pk);
                 while j > 0 {
                     let p = (j - 1) >> 1;
-                    if cmp(&heap[j].0, &heap[p].0, keys, ctx)? != Ordering::Less {
+                    if m.cmp_at(j, p, keys, ctx)? != Ordering::Less {
                         break;
                     }
-                    heap.swap(j, p);
+                    m.heap.swap(j, p);
+                    if m.packer.is_some() {
+                        m.packed.swap(j, p);
+                    }
                     j = p;
                 }
             }
         }
-        Ok((Merge { heap, srcs, keys: Vec::new(), width: usize::MAX, _file: None }, firsts))
+        m.ahead = srcs.iter().map(|_| VecDeque::new()).collect();
+        m.srcs = srcs;
+        Ok((m, firsts))
+    }
+
+    /// `row`'s packed keys for the heap (0, and no more packing, once a row's don't pack).
+    #[inline]
+    fn pack(&mut self, row: &[Value]) -> u128 {
+        let Some(p) = &self.packer else { return 0 };
+        match p.key(row) {
+            Some(k) => k,
+            None => {
+                self.packer = None;
+                0
+            }
+        }
+    }
+
+    /// The heap's entries `i` and `j` compared.
+    #[inline]
+    fn cmp_at(&self, i: usize, j: usize, keys: &[SortKey], ctx: &ExecCtx) -> Result<Ordering> {
+        match self.packer {
+            Some(_) => Ok(self.packed[i].cmp(&self.packed[j])),
+            None => cmp(&self.heap[i].0, &self.heap[j].0, keys, ctx),
+        }
     }
 
     /// The next row (the input's columns only).
@@ -584,13 +747,21 @@ impl Merge {
             return Ok(None);
         }
         let src = self.heap[0].1;
-        let read = self.srcs[src].read_sized_row()?;
+        // (The source's next row: read with a few after it, up to 4 kB of them.)
+        let read = match self.ahead[src].pop_front() {
+            Some(r) => Some(r),
+            None => {
+                self.srcs[src].read_sized_rows(&mut self.ahead[src], AHEAD_ROWS, AHEAD_BYTES)?;
+                self.ahead[src].pop_front()
+            }
+        };
         let got = read.as_ref().map(|r| r.0);
         let next = match read {
             Some((w, r)) => (r, src, w),
             // tuplesort_heap_delete_top: the last entry replaces the top.
             None => {
                 let last = self.heap.pop().unwrap();
+                self.packed.pop();
                 if self.heap.is_empty() {
                     return Ok(Some((last.0, last.1, last.2, None)));
                 }
@@ -603,6 +774,14 @@ impl Merge {
 
     /// tuplesort_heap_replace_top: `t` sifted down from the top; the old top returned.
     fn replace_top(&mut self, t: (Row, usize, u32), keys: &[SortKey], ctx: &ExecCtx) -> Result<(Row, u32)> {
+        // (Keys that pack: the numbers' loop. A row whose keys don't ends the packing here,
+        // and it is sifted by the rows' values with the others, as below.)
+        if self.packer.is_some() {
+            let tk = self.pack(&t.0);
+            if self.packer.is_some() {
+                return Ok(self.replace_top_packed(t, tk));
+            }
+        }
         let n = self.heap.len();
         let mut i = 0;
         loop {
@@ -623,48 +802,31 @@ impl Merge {
         let old = std::mem::replace(&mut self.heap[i], t);
         Ok((old.0, old.2))
     }
-}
 
-/// tuplesort_get_stats of a bounded sort (a LIMIT above) that read `n` rows and kept `kept`
-/// (the first `bound`): the bounded heap once more than twice the bound came, else a
-/// quicksort of all of them; its tuples counted by their aset.c chunks.
-pub fn bounded_stats(
-    kept: &[Row],
-    n: usize,
-    bound: usize,
-    keys: &[SortKey],
-    types: &[DataType],
-    ctx: &ExecCtx,
-) -> (SortMethod, u64) {
-    let held = n.min(2 * bound + 1);
-    let mut size = 1024usize;
-    for c in 0..held {
-        if c + 1 >= size {
-            size *= 2;
+    /// `replace_top` by the entries' packed keys (`packed`, `tk`: `t`'s).
+    fn replace_top_packed(&mut self, t: (Row, usize, u32), tk: u128) -> (Row, u32) {
+        let n = self.heap.len();
+        let mut i = 0;
+        loop {
+            let mut j = 2 * i + 1;
+            if j >= n {
+                break;
+            }
+            if j + 1 < n && self.packed[j] > self.packed[j + 1] {
+                j += 1;
+            }
+            if tk <= self.packed[j] {
+                break;
+            }
+            self.heap.swap(i, j);
+            self.packed.swap(i, j);
+            i = j;
         }
+        let old = std::mem::replace(&mut self.heap[i], t);
+        self.packed[i] = tk;
+        (old.0, old.2)
     }
-    // (A text first key: its value copied per tuple as well, as measured on PostgreSQL 18.6.)
-    let text_key = keys.first().is_some_and(|k| {
-        matches!(k.expr.ty(), DataType::Text | DataType::Varchar(_) | DataType::Bpchar(_))
-    });
-    let per = |r: &Row| -> i64 {
-        let mut b = workmem::aset_chunk(workmem::minimal_tuple_len(r, types, ctx));
-        if text_key && let Ok(Value::Text(s)) = eval(&keys[0].expr, r, ctx) {
-            b += workmem::maxalign(s.len() as i64 + 4) + 8;
-        }
-        b
-    };
-    let sum: i64 = kept.iter().map(per).sum();
-    let array = workmem::aset_chunk(size as i64 * 24);
-    let (method, tuples) = if n > 2 * bound {
-        (SortMethod::TopN, sum)
-    } else {
-        let avg = if kept.is_empty() { 0 } else { sum / kept.len() as i64 };
-        (SortMethod::Quicksort, avg * n as i64)
-    };
-    (method, ((array + tuples) as u64).div_ceil(1024))
 }
-
 
 /// A run's rows packed as they come in (`spill::put_row`, one buffer) and their keys' values
 /// beside them: the run is sorted by the keys and written in its order without reaching rows

@@ -130,6 +130,7 @@ impl Binder<'_, '_> {
                 keys,
                 predicate,
                 constraint,
+                col_list: std::sync::OnceLock::new(),
             });
         }
         Ok(out)
