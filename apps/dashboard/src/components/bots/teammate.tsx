@@ -7,10 +7,10 @@ import { viewerBots, type BotRow, type SessionSummary } from "@/lib/bots-api";
 import { blockerOf, type Blocker } from "@/lib/bot-blocker";
 import { colorVars, useBotColor } from "@/lib/bot-color";
 import { activeTurn, modelLabel, planOf, sessionLine, subjectLine } from "@/lib/bot-state";
-import { cronText } from "@/lib/automations-ui";
+import { routineWhen } from "@/lib/bot-together";
 import { newer, usePollWhenDown, useBotStream } from "@/lib/bots-live";
 import { useInbox } from "@/lib/bots-inbox";
-import { sessionHref, type PanelPane } from "@/lib/bots-panel";
+import { botAppHref, sessionHref, type PanelPane } from "@/lib/bots-panel";
 import { putTeamBot, teamRow, useTeam, withChat, type TeamRow } from "@/lib/bots-team";
 import { ago } from "@/lib/time";
 import { errorText, Failed, Rows, useLoad, useWho } from "./app-ui";
@@ -33,6 +33,8 @@ export interface TeammateProps {
   group?: string;
   /** `dock`: the panel beside any page; `page`: the panel expanded to the window. */
   form: "dock" | "page";
+  /** A turn of the chat to land on (a link to it, `#turn-btn_…`). */
+  turn?: string;
   onPane: (pane: PanelPane, group?: string) => void;
   /** The panel's ×. */
   onClose?: () => void;
@@ -88,7 +90,7 @@ function Messenger({ bot: b, ctx, viewer, props: p, onChanged }: { bot: BotRow; 
       <div className="flex min-w-0 flex-1 flex-col">
         <Header bot={b} ctx={ctx} viewer={viewer} props={p} onChanged={onChanged} onFresh={() => void chat.fresh().catch(() => null)} />
         <WorkLine bot={b} />
-        <Conversation bot={b} ctx={ctx} c={chat} form={p.form} />
+        <Conversation bot={b} ctx={ctx} c={chat} form={p.form} landing={p.turn} />
       </div>
       <Sheet open={sheetOpen} push={p.form === "page"} title={p.pane === "work" ? "Work" : "Profile"} onClose={() => p.onPane("chat")}>
         {p.pane === "work" ? <WorkList bot={b} /> : <ProfileBody bot={b} ctx={ctx} viewer={viewer} onChanged={(n) => onChanged(n)} open={groupOf(p.group)} />}
@@ -181,6 +183,7 @@ function Header({ bot: b, ctx, viewer, props: p, onChanged, onFresh }: { bot: Bo
   };
   const stopped = b.estop || !!ctx?.settings.estop || b.state === "stopped";
   const page = p.form === "page";
+  const goal = useGoalLine(b);
   return (
     <header className="relative shrink-0 border-b border-line" style={{ ["--tint" as string]: colorVars(color).fill }}>
       {/* A hint of its colour behind its head. */}
@@ -194,7 +197,7 @@ function Header({ bot: b, ctx, viewer, props: p, onChanged, onFresh }: { bot: Bo
             <span className="truncate text-[14.5px] font-semibold tracking-[-0.025em]">{b.display_name}</span>
             <BotChip />
           </h1>
-          <StateLine row={r} about={b.role} blocker={error ? { text: error, fix: null, until: null } : blocker} busy={busy} onFix={fix} now={now} />
+          <StateLine row={r} about={goal ?? b.role} blocker={error ? { text: error, fix: null, until: null } : blocker} busy={busy} onFix={fix} now={now} />
         </div>
         <ModelChip bot={b} ctx={ctx} edits={admin || mineToo} onChanged={onChanged} narrow={!page} />
         <Menu>
@@ -360,12 +363,14 @@ export function suggestions(b: Pick<BotRow, "can_lead" | "role">): string[] {
  * messenger's (older turns load as the reader scrolls up), and the composer under it. Empty, the
  * bot says hello there, in roll's words, with a few things to ask.
  */
-function Conversation({ bot: b, ctx, c, form }: { bot: BotRow; ctx: OwnerContext | null; c: ReturnType<typeof useChat>; form: "dock" | "page" }) {
+function Conversation({ bot: b, ctx, c, form, landing }: { bot: BotRow; ctx: OwnerContext | null; c: ReturnType<typeof useChat>; form: "dock" | "page"; landing?: string }) {
   const [fill, setFill] = useState<{ text: string; at: number } | null>(null);
   const box = useRef<HTMLDivElement>(null);
   const chat = c.chat;
   useOlderOnScroll(box, chat?.older != null, c.older, chat?.turns[0]?.id);
   const routines = useRoutines(b, !!chat?.turns.some((t) => t.origin === "schedule"));
+  const goals = useGoalLinks(b, !!chat?.turns.some((t) => t.origin === "progress"));
+  const landed = useLanding(box, landing, c);
   const off = b.estop || b.state !== "active" || !!ctx?.settings.estop;
   const going = c.going;
   const plan = chat && going ? planOf(chat) : [];
@@ -378,6 +383,9 @@ function Conversation({ bot: b, ctx, c, form }: { bot: BotRow; ctx: OwnerContext
         chat,
         plan: { turn: activeTurn(chat.turns)?.id ?? null, items: plan },
         routine: (m) => routines.find((x) => x.message.trim() === m.trim())?.when ?? null,
+        goalHref: goals.goal,
+        issueHref: goals.issue,
+        landed,
         onChanged: () => void c.reload(),
       }
     : null;
@@ -455,7 +463,68 @@ function Hello({ bot: b, off, onPick }: { bot: BotRow; off: boolean; onPick: (te
   );
 }
 
-/** Its routines, read once when the chat has one of their turns, as "Weekdays at 09:00" by what they ask. */
+/**
+ * Lands on a turn a link named (`#turn-btn_…`): once the chat is read it scrolls that turn into
+ * the middle of the view (reading older pages, a few at most, until it's there) and gives it a
+ * faint wash that fades. Returns the turn landed on.
+ */
+function useLanding(box: React.RefObject<HTMLDivElement | null>, turn: string | undefined, c: ReturnType<typeof useChat>): string | null {
+  const [landed, setLanded] = useState<string | null>(null);
+  const tries = useRef(0);
+  const chat = c.chat;
+  useEffect(() => {
+    tries.current = 0;
+    setLanded(null);
+  }, [turn]);
+  useEffect(() => {
+    if (!turn || !chat || landed === turn) return;
+    if (chat.turns.some((t) => t.id === turn)) return setLanded(turn);
+    if (chat.older != null && tries.current < 5 && !c.olderBusy) {
+      tries.current++;
+      void c.older();
+    }
+  }, [turn, chat, landed, box, c]);
+  useEffect(() => {
+    if (!landed) return;
+    // After the lines are drawn (and the chat's own scroll to its end, which stops following now).
+    const t = window.setTimeout(() => box.current?.querySelector(`[data-turn="${CSS.escape(landed)}"]`)?.scrollIntoView({ block: "center" }), 120);
+    return () => window.clearTimeout(t);
+  }, [landed, box]);
+  return landed;
+}
+
+/**
+ * Where a manager's goals and their issues are, for roll's lines about them: its sessions on issues
+ * (a goal is one), by number. Read once when the chat has such a line.
+ */
+function useGoalLinks(b: BotRow, needed: boolean) {
+  const [list, setList] = useState<SessionSummary[]>([]);
+  useEffect(() => {
+    if (!needed) return;
+    let on = true;
+    void viewerBots
+      .botSessions(b.owner, b.handle)
+      .then((xs) => on && setList((xs ?? []).filter((s) => s.subject.kind === "work" && s.subject.number != null)))
+      .catch(() => null);
+    return () => {
+      on = false;
+    };
+  }, [needed, b.owner, b.handle]);
+  const of = (n: number | null) => (n == null ? undefined : list.find((s) => s.subject.number === n));
+  return {
+    goal: (n: number) => {
+      const s = of(n);
+      return s?.subject.id ? `${botAppHref(b.owner, b.handle)}/goals/${encodeURIComponent(s.subject.id)}` : null;
+    },
+    // An issue of a goal is in the goal's repo.
+    issue: (n: number, goal: number | null) => {
+      const repo = of(goal)?.subject.repo ?? list[0]?.subject.repo;
+      return repo ? `/${repo}/work/${n}` : null;
+    },
+  };
+}
+
+/** Its routines, read once when the chat has one of their turns, as "Every weekday at 9:00" by what they ask. */
 function useRoutines(b: BotRow, needed: boolean): { message: string; when: string }[] {
   const [list, setList] = useState<{ message: string; when: string }[]>([]);
   useEffect(() => {
@@ -463,13 +532,27 @@ function useRoutines(b: BotRow, needed: boolean): { message: string; when: strin
     let on = true;
     void viewerBots
       .schedules(b.owner, b.handle)
-      .then((xs) => on && setList((xs ?? []).map((x) => ({ message: x.message, when: cronText(x.cron) ?? "A routine" }))))
+      .then((xs) => on && setList((xs ?? []).map((x) => ({ message: x.message, when: routineWhen(x, Math.floor(Date.now() / 1000)) }))))
       .catch(() => null);
     return () => {
       on = false;
     };
   }, [needed, b.owner, b.handle]);
   return list;
+}
+
+/**
+ * A manager's open goal in a few words for its header ("Goal #18 · 0 of 1 done · 1 quiet"), from
+ * the goal's own digest: its newest open session on an issue that's a goal. Null for any other bot.
+ */
+function useGoalLine(b: BotRow): string | null {
+  const work = useOpenWork(b);
+  const open = b.can_lead && work.status === "ready" ? (work.data ?? []).find((s) => s.open && s.subject.kind === "work" && s.subject.id) : undefined;
+  const id = open?.subject.id ?? null;
+  const goal = useLoad(id ? () => viewerBots.goal(id) : null, [id], 60_000);
+  if (!open || goal.status !== "ready" || !goal.data) return null;
+  const g = goal.data;
+  return g.digest ? `Goal #${g.work.number} · ${g.digest.replace(/\.$/, "")}` : `Goal #${g.work.number} · ${g.state === "planning" ? "planning" : g.work.title}`;
 }
 
 /** Its open work on issues and pull requests, read again when its sessions move. */

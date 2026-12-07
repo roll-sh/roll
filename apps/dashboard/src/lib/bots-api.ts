@@ -94,6 +94,10 @@ export interface Bot {
    * absent in a `bot` event that isn't the caller's own (keep the one shown).
    */
   chat?: ChatSummary | null;
+  /** The lead it reports to, by handle (a manager's team: docs/code/bots.md §5.11); null for none. */
+  reports_to: string | null;
+  /** The bots that report to it, by handle: a lead's team. */
+  team: string[];
 }
 /** The caller's one chat with a bot, as its row in the sidebar says it. */
 export interface ChatSummary {
@@ -139,6 +143,8 @@ export interface BotCreate {
   instructions: string;
   access: BotAccess[];
   budget?: Partial<BotBudget>;
+  /** A lead of the owner it reports to. */
+  reports_to?: string | null;
 }
 export interface BotPatch {
   handle?: string;
@@ -157,6 +163,47 @@ export interface BotPatch {
   allow?: string[];
   fix_checks?: boolean;
   budget?: Partial<BotBudget>;
+  /** A lead of the owner; 400 when it names no lead, `cycle` when that lead reports (through its leads) to this bot, `too_deep` past 8 leads up. */
+  reports_to?: string | null;
+}
+
+/**
+ * What a bot's turn changed of bots and routines (docs/code/bots.md §4.4), a receipt on the turn:
+ * roll's one line ("Made @ivy") and, while `undoable` and not `undone_at`, an Undo for the person
+ * the turn worked for or an admin (`POST …/actions/{id}/undo`; 409 `undone`, `in_use`, `not_undoable`).
+ */
+export type BotActionKind = "bot.created" | "self.updated" | "bot.updated" | "bot.paused" | "bot.resumed" | "routine.created" | "routine.updated" | "routine.removed";
+export interface BotAction {
+  id: string;
+  kind: BotActionKind;
+  /** A bot (`bot_…`) or a routine (`bsc_…`). */
+  target: string;
+  text: string;
+  at: number;
+  undone_at: number | null;
+  undoable: boolean;
+}
+
+/**
+ * A message a bot's turn sent another bot (§5.10): `ask` wants the answer, `work` hands work over
+ * and wants the report, `tell` wants nothing back. The receiving turn (`turn`) is a turn in the root
+ * person's own chat with `bot`; `reply` is its report's first lines, or roll's words for a stall
+ * or a failure.
+ */
+export interface Exchange {
+  id: string;
+  /** The receiver's handle. */
+  bot: string;
+  owner: string;
+  /** The sender's handle. */
+  from: string;
+  mode: "ask" | "work" | "tell";
+  message: string;
+  state: "sent" | "running" | "answered" | "stopped" | "stalled" | "failed";
+  reply: string | null;
+  turn: string | null;
+  at: number;
+  ended_at: number | null;
 }
 export interface Instructions {
   rev: number;
@@ -278,12 +325,24 @@ export interface Turn {
   id: string;
   session: string;
   seq: number;
-  /** `carry_on`: roll's own turn after a plan's limit reset (its message is roll's words to the bot, not a person's). */
-  origin: "mention" | "delegate" | "review" | "check" | "chat" | "palette" | "schedule" | "webhook" | "slack" | "discord" | "lead" | "sweep" | "carry_on";
+  /**
+   * `carry_on`: roll's own turn after a plan's limit reset (its message is roll's words to the bot,
+   * not a person's). `exchange`: another bot's message (`relayed_by`); `bot`: the answers to what
+   * this bot sent, coming back; `progress`: roll's line about a manager's goal, with no model turn.
+   */
+  origin: "mention" | "delegate" | "review" | "check" | "chat" | "palette" | "schedule" | "webhook" | "slack" | "discord" | "lead" | "sweep" | "carry_on" | "exchange" | "bot" | "progress";
   asked_by: string | null;
   principal: string;
   attended: boolean;
   message: string;
+  /** The bot that sent it (a handle): an `exchange` turn's. */
+  relayed_by: string | null;
+  /** The person's turn the chain started from. */
+  root_turn: string | null;
+  /** What it sent other bots. */
+  exchanges: Exchange[];
+  /** What it changed of bots and routines: its receipts. */
+  actions: BotAction[];
   model: string | null;
   state: TurnState;
   /**
@@ -374,6 +433,8 @@ export interface OwnerBotSettings {
   tz: string;
   /** Read-only: what "auto" means now. */
   effective_default: CredentialMode;
+  /** Agents a worker's turn may run at once, 0 to 4 (2); 0: none (§5.13). */
+  agents_per_turn: number;
   updated_by: string | null;
   updated_at: number | null;
 }
@@ -638,6 +699,14 @@ export interface SessionLive {
   step: LiveStep | null;
   /** The plan as the agent last wrote it (agents' `Todo`). */
   plan: PlanItem[];
+  /** The agents its turn started (§5.13), from the mirror. */
+  agents: LiveAgent[];
+}
+/** An agent a bot's turn started: its thread on the agents surface. */
+export interface LiveAgent {
+  thread: string;
+  title: string;
+  state: "running" | "waiting" | "done" | "failed" | "stopped";
 }
 /**
  * One of `Session.logs`: a turn's work log, the steps the work log and a finished tracking comment
@@ -753,6 +822,10 @@ export interface ScheduledAsk {
   cron: string;
   timezone: string;
   enabled: boolean;
+  /** Runs once (at its cron's minute, UTC), then turns itself off ("Ran once."). */
+  once: boolean;
+  /** Checked before the model runs; a firing whose check fails asks nothing (`note` says why). */
+  only_if: RoutineCondition | null;
   /** Unix seconds; null while it's off. */
   next_run_at: number | null;
   /** The last run: when, its maker's chat and how it went. */
@@ -763,10 +836,16 @@ export interface ScheduledAsk {
   created_at: number;
   updated_at: number;
 }
+/** `default_branch_moved`: the repo's default branch moved since the last run; `open_changes`: it has open changes. */
+export type RoutineCondition = "default_branch_moved" | "open_changes";
+/** `cron` or `at`; at most 20 a bot, 5 of them one person's (409 `too_many`). */
 export interface ScheduledAskInput {
   message: string;
   /** Five fields. Two firings under 15 minutes apart: 400 `too_often`. */
-  cron: string;
+  cron?: string;
+  /** Unix seconds, at least a minute ahead: once, at that minute. */
+  at?: number;
+  only_if?: RoutineCondition | null;
   /** IANA; "UTC" when absent. */
   timezone?: string;
   /** On when absent. */
@@ -910,6 +989,8 @@ export function createBotsApi(base: string, token?: string | (() => string | und
     addSchedule: (owner: string, handle: string, body: ScheduledAskInput) => send<ScheduledAsk>("POST", `${botBase(owner, handle)}/schedules`, body),
     editSchedule: (owner: string, handle: string, id: string, body: Partial<ScheduledAskInput>) => send<ScheduledAsk>("PATCH", `${botBase(owner, handle)}/schedules/${e(id)}`, body),
     removeSchedule: (owner: string, handle: string, id: string) => send<null>("DELETE", `${botBase(owner, handle)}/schedules/${e(id)}`),
+    /** Undo a turn's receipt (the person it worked for, or an admin): 409 `undone` the second time. */
+    undoAction: (owner: string, handle: string, id: string) => send<BotAction>("POST", `${botBase(owner, handle)}/actions/${e(id)}/undo`, {}),
     /** Runs it now: a turn in its maker's chat. */
     runSchedule: (owner: string, handle: string, id: string) => send<Turn>("POST", `${botBase(owner, handle)}/schedules/${e(id)}/run`, { key: newKey() }),
 

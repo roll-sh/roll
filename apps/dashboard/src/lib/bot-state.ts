@@ -329,7 +329,8 @@ export function ackText(session: Pick<SessionView, "turns" | "requests" | "displ
 }
 
 const lowerFirst = (s: string) => (/^[A-Z][a-z]/.test(s) ? s[0].toLowerCase() + s.slice(1) : s);
-const upperFirst = (s: string) => (s ? s[0].toUpperCase() + s.slice(1) : s);
+// The sentence's first word gets a capital, except the name: roll is lowercase wherever it's written.
+const upperFirst = (s: string) => (s && !/^roll\b/.test(s) ? s[0].toUpperCase() + s.slice(1) : s);
 
 // ── why a turn holds, didn't run or stopped ──
 

@@ -1,9 +1,10 @@
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { BotRow, Chat } from "@/lib/bots-api";
 import { session, T0, turn } from "@/test/bots";
 
-const bots = vi.hoisted(() => ({ chat: vi.fn(), readChat: vi.fn() }));
+const bots = vi.hoisted(() => ({ chat: vi.fn(), readChat: vi.fn(), undoAction: vi.fn() }));
 vi.mock("@/lib/bots-api", async (orig) => ({ ...(await orig()), viewerBots: bots }));
 vi.mock("@/lib/bots-live", async (orig) => ({ ...(await orig()), useBotStream: () => true }));
 
@@ -26,10 +27,11 @@ const chat = (): Chat =>
     summary,
   }) as unknown as Chat;
 
+const changed = vi.fn();
 function Open() {
   const c = useChat(rev, "ada");
   if (!c.chat) return <p>Loading</p>;
-  return <ChatTranscript ctx={{ owner: "acme", handle: "rev", chat: c.chat, plan: { turn: null, items: [] }, routine: () => null }} fresh={c.chat.fresh} empty={<p>Say hi</p>} start={null} />;
+  return <ChatTranscript ctx={{ owner: "acme", handle: "rev", chat: c.chat, plan: { turn: null, items: [] }, routine: () => null, onChanged: changed }} fresh={c.chat.fresh} empty={<p>Say hi</p>} start={null} />;
 }
 const show = () =>
   render(
@@ -42,6 +44,8 @@ const visibility = (v: "visible" | "hidden") => Object.defineProperty(document, 
 beforeEach(() => {
   bots.chat.mockReset().mockImplementation(async () => chat());
   bots.readChat.mockReset().mockResolvedValue(null);
+  bots.undoAction.mockReset();
+  changed.mockReset();
   visibility("visible");
 });
 afterEach(() => visibility("visible"));
@@ -66,5 +70,41 @@ describe("a bot's one chat", () => {
     visibility("visible");
     act(() => void document.dispatchEvent(new Event("visibilitychange")));
     await waitFor(() => expect(bots.readChat).toHaveBeenCalledWith("acme", "rev"));
+  });
+});
+
+describe("bots working together in the chat", () => {
+  const withTurns = (...turns: ReturnType<typeof turn>[]) => bots.chat.mockImplementation(async () => ({ ...chat(), turns, fresh: [] }));
+
+  it("reads another bot's message as that bot's, and the answers coming back as theirs, never as the person's", async () => {
+    withTurns(
+      turn({ id: "btn_1", seq: 1, session: "bss_c", origin: "exchange", relayed_by: "fixer", asked_by: "ada", message: "Can you review the retry fix?", state: "done", reply: "Looks right.", ended_at: T0 + 5 }),
+      turn({ id: "btn_2", seq: 2, session: "bss_c", origin: "bot", asked_by: "ada", message: "[From @fixer · answered]\nMerged it.", state: "done", reply: "Good.", created_at: T0 + 20, ended_at: T0 + 30 }),
+    );
+    show();
+    const asked = await screen.findByRole("group", { name: "@fixer asked" });
+    expect(within(asked).getByText("Can you review the retry fix?")).toBeInTheDocument();
+    expect(within(asked).getByRole("link", { name: "@fixer" })).toHaveAttribute("href", "/app/bots/acme/fixer");
+    expect(screen.getByText(/answered/)).toBeInTheDocument();
+    expect(screen.queryByRole("group", { name: "You said" })).toBeNull();
+  });
+
+  it("puts a change back with a receipt's Undo, and reads the chat again when it was already undone", async () => {
+    const action = (id: string, text: string) => ({ id, kind: "bot.paused" as const, target: "bot_ivy", text, at: T0 + 3, undone_at: null, undoable: true });
+    withTurns(turn({ id: "btn_1", seq: 1, session: "bss_c", origin: "chat", message: "pause ivy and quill", state: "done", reply: "Paused both.", actions: [action("bac_1", "Paused @ivy"), action("bac_2", "Paused @quill")], ended_at: T0 + 5 }));
+    bots.undoAction.mockResolvedValueOnce({ ...action("bac_1", "Paused @ivy"), undone_at: T0 + 9, undoable: false });
+    show();
+    const receipts = await screen.findByRole("list", { name: "What it changed" });
+    const [ivy, quill] = within(receipts).getAllByRole("listitem");
+    await userEvent.click(within(ivy).getByRole("button", { name: "Undo" }));
+    expect(bots.undoAction).toHaveBeenCalledWith("acme", "rev", "bac_1");
+    expect(await within(ivy).findByText("Undone")).toBeInTheDocument();
+
+    const { ApiError } = await import("@/lib/code-call");
+    bots.undoAction.mockRejectedValueOnce(new ApiError("already undone", 409, { code: "undone" }));
+    changed.mockClear();
+    await userEvent.click(within(quill).getByRole("button", { name: "Undo" }));
+    await waitFor(() => expect(changed).toHaveBeenCalled());
+    expect(within(quill).queryByText(/already undone/)).toBeNull();
   });
 });

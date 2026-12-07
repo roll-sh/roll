@@ -71,6 +71,9 @@ describe("the bots client", () => {
     await api.addSchedule("acme", "rev", { message: "List the flaky tests", cron: "0 9 * * 1-5" });
     await api.editSchedule("acme", "rev", "bsc_1", { enabled: false });
     await api.removeSchedule("acme", "rev", "bsc_1");
+    await api.addSchedule("acme", "rev", { message: "Ship the release notes", at: 1_797_000_000, only_if: "default_branch_moved" });
+    await api.undoAction("acme", "lead", "bac_1");
+    await api.patch("acme", "fixer", { reports_to: "lead" });
     await api.digest("2026-12-07");
     const asked = fetch.mock.calls.map(([url, init]) => `${init?.method} ${String(url).replace("http://roll.test", "")}${init?.body ? ` ${init.body}` : ""}`);
     expect(asked).toEqual([
@@ -130,6 +133,10 @@ describe("the bots client", () => {
       'POST /v1/code/agents/acme/bots/rev/schedules {"message":"List the flaky tests","cron":"0 9 * * 1-5"}',
       'PATCH /v1/code/agents/acme/bots/rev/schedules/bsc_1 {"enabled":false}',
       "DELETE /v1/code/agents/acme/bots/rev/schedules/bsc_1",
+      // Once, at a minute, and only when the default branch moved.
+      'POST /v1/code/agents/acme/bots/rev/schedules {"message":"Ship the release notes","at":1797000000,"only_if":"default_branch_moved"}',
+      "POST /v1/code/agents/acme/bots/lead/actions/bac_1/undo {}",
+      'PATCH /v1/code/agents/acme/bots/fixer {"reports_to":"lead"}',
       "GET /v1/code/bots/digest?date=2026-12-07",
     ]);
   });

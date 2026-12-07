@@ -1,5 +1,5 @@
 import { useReducedMotion } from "@roll/brand";
-import { ChevronDown, MessageCircleQuestion, MoreHorizontal, Plus, Square } from "lucide-react";
+import { ChevronDown, ChevronRight, MessageCircleQuestion, MoreHorizontal, Plus, Square } from "lucide-react";
 import { Suspense, useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { onDemand } from "@/components/on-demand";
 import { createPortal } from "react-dom";
@@ -7,6 +7,7 @@ import { useInbox } from "@/lib/bots-inbox";
 import { botAppHref, INBOX_HREF, openTeammate, sameView, useTeammatePanel, type PanelView } from "@/lib/bots-panel";
 import { putTeamChat, putTeamSession, rosterLine, teamRows, useTeam, type TeamRow } from "@/lib/bots-team";
 import { planOf, planProgress, subjectLine } from "@/lib/bot-state";
+import { groupTeams, type Grouped } from "@/lib/bot-together";
 import { useViewer } from "@/lib/viewer";
 import { openNewBot } from "./new-bot-open";
 import { BotAvatar } from "./bot-avatar";
@@ -19,6 +20,36 @@ const RowMenu = onDemand(() => import("./bot-row-menu").then((m) => m.RowMenu));
 /** How many rows show before "Show all". */
 const FIRST = 8;
 const HEAD = 28;
+
+/** The managers whose teams the viewer folded, kept in this browser. */
+const FOLDED = "roll.bots.folded";
+function readFolded(): string[] {
+  try {
+    const v: unknown = JSON.parse(localStorage.getItem(FOLDED) ?? "[]");
+    return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
+}
+function useFolded(): [ReadonlySet<string>, (id: string) => void] {
+  const [folded, setFolded] = useState<string[]>([]);
+  useEffect(() => setFolded(readFolded()), []);
+  const toggle = (id: string) =>
+    setFolded((f) => {
+      const next = f.includes(id) ? f.filter((x) => x !== id) : [...f, id];
+      try {
+        localStorage.setItem(FOLDED, JSON.stringify(next));
+      } catch {
+        // Not kept; it still folds on this page.
+      }
+      return next;
+    });
+  return [new Set(folded), toggle];
+}
+
+/** Bots this tab has shown in the roster: one that wasn't, arriving later (just made), slides in. */
+const shownBots = new Set<string>();
+let rosterSeeded = false;
 
 /**
  * The sidebar's Bots (docs/code/bots.md §10.2): the viewer's bots as a messenger's roster, on every
@@ -37,13 +68,16 @@ export function SidebarBots() {
   const inbox = useInbox(viewer.status === "signed_in");
   const panel = useTeammatePanel();
   const [all, setAll] = useState(false);
+  const [folded, fold] = useFolded();
   // The count the Needs you row keeps while it folds away.
   const shownAsks = useRef(0);
   const now = Math.floor(Date.now() / 1000);
   // Grown in (its height, then there) the first time the team is read; on later pages it's simply there.
   const ready = team.status === "ready";
   if (viewer.status !== "signed_in" || team.status === "absent") return null;
-  const rows = teamRows(team, inbox.items, now, undefined, inbox.status === "ready" ? viewer.handle : null);
+  const sorted = teamRows(team, inbox.items, now, undefined, inbox.status === "ready" ? viewer.handle : null);
+  // A manager's team sits under it (bots.md §5.11), folded where the viewer folded it.
+  const rows = groupTeams(sorted, (r) => r.bot, (id) => folded.has(id));
   const asks = inbox.items.length;
   if (asks) shownAsks.current = asks;
   const first = rows.slice(0, FIRST);
@@ -51,7 +85,8 @@ export function SidebarBots() {
   const current = panel.open ? panel.view : null;
   return (
     <section aria-label="Bots" className={`grid shrink-0 transition-[grid-template-rows,opacity] duration-200 ease-out motion-reduce:transition-none ${ready ? "grid-rows-[1fr] opacity-100" : "grid-rows-[0fr] opacity-0"}`}>
-      <div className="min-h-0 overflow-hidden">
+      {/* Its clip box takes in the sidebar's gutter, where a manager's fold sits. */}
+      <div className="-ml-2.5 min-h-0 overflow-hidden pl-2.5">
         <div className="mt-4 flex items-center justify-between px-2 pb-1 text-[11px] font-medium text-subtle">
           <span className="flex items-center gap-1.5">
             Bots
@@ -87,13 +122,13 @@ export function SidebarBots() {
             Make your first bot
           </button>
         ) : (
-          <Rows rows={first} current={current} />
+          <Rows rows={first} current={current} folded={folded} onFold={fold} />
         )}
         {rest.length > 0 && (
           <>
             <div className={`grid transition-[grid-template-rows] duration-200 ease-out motion-reduce:transition-none ${all ? "grid-rows-[1fr]" : "grid-rows-[0fr]"}`} inert={!all}>
-              <div className="min-h-0 overflow-hidden">
-                <Rows rows={rest} current={current} />
+              <div className="-ml-2.5 min-h-0 overflow-hidden pl-2.5">
+                <Rows rows={rest} current={current} folded={folded} onFold={fold} />
               </div>
             </div>
             <button
@@ -103,7 +138,7 @@ export function SidebarBots() {
               className="flex h-7 w-full items-center gap-1.5 rounded-md px-2 text-[11px] text-subtle transition-colors hover:text-fg"
             >
               <ChevronDown className={`size-3.5 transition-transform duration-200 motion-reduce:transition-none ${all ? "rotate-180" : ""}`} />
-              {all ? "Show fewer" : `Show all ${rows.length}`}
+              {all ? "Show fewer" : `Show all ${sorted.length}`}
             </button>
           </>
         )}
@@ -116,11 +151,17 @@ export function SidebarBots() {
  * The rows, in order. A row that moves (it started asking, it went idle) slides from where it was
  * to where it is (220 ms, ease-out; still with reduced motion), never jumps.
  */
-function Rows({ rows, current }: { rows: TeamRow[]; current: PanelView | null }) {
+function Rows({ rows, current, folded, onFold }: { rows: Grouped<TeamRow>[]; current: PanelView | null; folded: ReadonlySet<string>; onFold: (id: string) => void }) {
   const list = useRef<HTMLUListElement>(null);
   const tops = useRef(new Map<string, number>());
   const reduced = useReducedMotion();
-  const order = rows.map((r) => r.bot.id).join();
+  const order = rows.map((r) => r.item.bot.id).join();
+  // The first roster this tab draws is simply there; a bot that joins it later slides in.
+  const fresh = rosterSeeded ? rows.filter((r) => !shownBots.has(r.item.bot.id)).map((r) => r.item.bot.id) : [];
+  useEffect(() => {
+    for (const r of rows) shownBots.add(r.item.bot.id);
+    rosterSeeded = true;
+  });
   useLayoutEffect(() => {
     const el = list.current;
     if (!el) return;
@@ -141,9 +182,11 @@ function Rows({ rows, current }: { rows: TeamRow[]; current: PanelView | null })
   }, [order, reduced]);
   return (
     <ul ref={list} className="relative flex flex-col gap-px">
-      {rows.map((r) => (
-        <li key={r.bot.id} data-id={r.bot.id} className="group/row relative">
-          <BotRowView row={r} current={current?.kind === "bot" && current.owner.toLowerCase() === r.bot.owner.toLowerCase() && current.handle.toLowerCase() === r.bot.handle.toLowerCase()} />
+      {rows.map(({ item: r, depth, team }) => (
+        <li key={r.bot.id} data-id={r.bot.id} data-depth={depth || undefined} className={`group/row relative ${fresh.includes(r.bot.id) ? "bot-row-in" : ""}`} style={depth ? { paddingLeft: depth * 14 } : undefined}>
+          {/* A report hangs off its manager on a hairline. */}
+          {depth > 0 && <span aria-hidden className="absolute top-0 bottom-0 w-px bg-line" style={{ left: depth * 14 - 3 }} />}
+          <BotRowView row={r} depth={depth} team={team} folded={folded.has(r.bot.id)} onFold={team ? () => onFold(r.bot.id) : undefined} current={current?.kind === "bot" && current.owner.toLowerCase() === r.bot.owner.toLowerCase() && current.handle.toLowerCase() === r.bot.handle.toLowerCase()} />
         </li>
       ))}
     </ul>
@@ -185,7 +228,7 @@ function PanelLink({ view, href, current, className, children, label, onClick, t
   );
 }
 
-function BotRowView({ row: r, current }: { row: TeamRow; current: boolean }) {
+function BotRowView({ row: r, current, depth = 0, team = 0, folded = false, onFold }: { row: TeamRow; current: boolean; depth?: number; team?: number; folded?: boolean; onFold?: () => void }) {
   const b = r.bot;
   const ref = useRef<HTMLAnchorElement>(null);
   const card = useHoverCard(ref);
@@ -218,6 +261,11 @@ function BotRowView({ row: r, current }: { row: TeamRow; current: boolean }) {
         <span className="min-w-0 flex-1 leading-tight">
           <span className="flex items-baseline gap-1.5">
             <span className={`truncate text-[12.5px] ${unread ? "font-semibold text-fg" : r.kind === "off" ? "font-medium text-muted" : "font-medium"}`}>{b.display_name}</span>
+            {team > 0 && (
+              <span className="shrink-0 font-mono text-[10.5px] text-subtle tabular-nums" aria-label={`a team of ${team}`}>
+                {team}
+              </span>
+            )}
             {/* The time, or its clock while it works; the "…" takes its place under the pointer. */}
             <span className="ml-auto shrink-0 transition-opacity duration-150 group-hover/row:opacity-0 group-focus-within/row:opacity-0">
               {r.since !== null && r.kind === "working" ? <Clock from={r.since} running now={now} className="!text-[10.5px] text-subtle" /> : at ? <span className="font-mono text-[10.5px] text-subtle tabular-nums">{shortTime(at, now)}</span> : null}
@@ -233,6 +281,19 @@ function BotRowView({ row: r, current }: { row: TeamRow; current: boolean }) {
           </span>
         </span>
       </PanelLink>
+      {onFold && (
+        <button
+          type="button"
+          onClick={onFold}
+          aria-expanded={!folded}
+          aria-label={`${folded ? "Show" : "Hide"} ${b.display_name}'s team`}
+          title={folded ? "Show its team" : "Hide its team"}
+          style={{ left: depth * 14 - 11 }}
+          className="absolute inset-y-0 grid w-[11px] place-items-center rounded text-subtle opacity-70 transition-[opacity,color] duration-150 outline-none hover:text-fg hover:opacity-100 focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-accent/60 group-hover/row:opacity-100"
+        >
+          <ChevronRight className={`size-[11px] transition-transform duration-200 motion-reduce:transition-none ${folded ? "" : "rotate-90"}`} />
+        </button>
+      )}
       <button
         ref={more}
         type="button"

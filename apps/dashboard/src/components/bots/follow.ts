@@ -23,9 +23,10 @@ const metrics = (box: HTMLElement | null) => {
  * scroll up to read (T3 Code's transcript): when `change` moves and they were within `NEAR` px of
  * the end, it scrolls there (smoothly; at once with reduced motion). Scrolling back down to the
  * end follows again. `start`: follow from the first render (a chat opens at its newest message,
- * there at once rather than scrolling through everything above it).
+ * there at once rather than scrolling through everything above it). `hold`: the reader was taken to
+ * something above the end (a link to one turn), so it stops following until they reach the end.
  */
-export function useFollowEnd(end: RefObject<HTMLElement | null>, change: unknown, start = false) {
+export function useFollowEnd(end: RefObject<HTMLElement | null>, change: unknown, start = false, hold: unknown = null) {
   const reduced = useReducedMotion();
   const pinned = useRef(start);
   const opened = useRef(!start);
@@ -46,6 +47,9 @@ export function useFollowEnd(end: RefObject<HTMLElement | null>, change: unknown
     target.addEventListener("scroll", on, { passive: true });
     return () => target.removeEventListener("scroll", on);
   }, [end]);
+  useLayoutEffect(() => {
+    if (hold) pinned.current = false;
+  }, [hold]);
   useLayoutEffect(() => {
     if (!pinned.current || !end.current) return;
     box.current ??= scroller(end.current);

@@ -2,6 +2,7 @@ import { useNavigate } from "@tanstack/react-router";
 import { OctagonX, Users } from "lucide-react";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { AppShell } from "@/components/app-shell";
+import { Segmented } from "@/components/agents/ui/toggle-group";
 import { Select } from "@/components/agents/ui/select";
 import { Link } from "@/components/link";
 import { Switch } from "@/components/ui";
@@ -105,8 +106,8 @@ export function OwnerSettings({ owner: asked, tab }: { owner: string | undefined
 
 // ── How bots pay ──
 
-type PayFields = Pick<OwnerBotSettings, "default_credential" | "default_endpoint" | "unattended" | "unattended_endpoint" | "asker_fallback" | "personal_bots" | "second_person" | "digest_hour" | "tz">;
-const PAY_KEYS: (keyof PayFields)[] = ["default_credential", "default_endpoint", "unattended", "unattended_endpoint", "asker_fallback", "personal_bots", "second_person", "digest_hour", "tz"];
+type PayFields = Pick<OwnerBotSettings, "default_credential" | "default_endpoint" | "unattended" | "unattended_endpoint" | "asker_fallback" | "personal_bots" | "second_person" | "digest_hour" | "tz" | "agents_per_turn">;
+const PAY_KEYS: (keyof PayFields)[] = ["default_credential", "default_endpoint", "unattended", "unattended_endpoint", "asker_fallback", "personal_bots", "second_person", "digest_hour", "tz", "agents_per_turn"];
 
 function HowBotsPay({ owner, org, admin, settings, pool, options, onSaved }: { owner: string; org: boolean; admin: boolean; settings: OwnerBotSettings; pool: Pool | null; options: BotOptions | null; onSaved: () => void }) {
   const pick = (s: OwnerBotSettings) => Object.fromEntries(PAY_KEYS.map((k) => [k, s[k]])) as PayFields;
@@ -238,6 +239,21 @@ function HowBotsPay({ owner, org, admin, settings, pool, options, onSaved }: { o
                 <Toggle label="A second person" means="A bot's change lands only after a writer other than whoever asked for it approves it." checked={v.second_person} onChange={(b) => set({ second_person: b })} />
               </div>,
             )}
+          {fold(
+            "agents",
+            "Agents",
+            v.agents_per_turn ? `${v.agents_per_turn} at once a turn` : "Bots start none",
+            <div className={`${sheet} space-y-2.5 px-4 py-3.5`}>
+              <p className="text-[13px]">Agents a bot may start at once</p>
+              <Segmented
+                label="Agents a bot may start at once"
+                value={String(v.agents_per_turn ?? 2)}
+                onChange={(n) => set({ agents_per_turn: Number(n) })}
+                options={["0", "1", "2", "3", "4"].map((n) => ({ value: n, label: n }))}
+              />
+              <p className="text-[12px] leading-relaxed text-subtle">A bot's turn can split its work across agents on its own computer, with its own plan or key. They count where that plan's live sessions count, and they stop when the turn ends. A manager starts none.</p>
+            </div>,
+          )}
           {fold("preview", "What it comes to", "Each case, and which setting decides it", <Preview bot={{ ...INHERITING, personal: false }} ctx={{ org, settings: draft, pool, options, home: null, settingsHref: settingsHref(owner) }} />)}
         </div>
         {/* No digest hour here: roll keeps `digest_hour` but sends no digest message (there's no

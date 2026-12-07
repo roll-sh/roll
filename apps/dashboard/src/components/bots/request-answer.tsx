@@ -4,6 +4,8 @@ import { Markdown } from "@/components/code/markdown";
 import { ApiError } from "@/lib/code-call";
 import { viewerBots, type BotRequest } from "@/lib/bots-api";
 import { approvalOf, wordsAnswer, wordsPlaceholder } from "@/lib/bot-state";
+import { manageOf, manageTitle } from "@/lib/bot-together";
+import { TeammateHead } from "./chat-together";
 import { errorText } from "./app-ui";
 import { Busy } from "./session-parts";
 import { dropInboxItem } from "@/lib/bots-inbox";
@@ -75,11 +77,29 @@ export function useAnswer(r: BotRequest, owner: string, onAnswered: (said: strin
 
 /**
  * What it asks. An approval is worded as what it is: what the bot wants to run (the command in
- * mono) or change (its files), and why it says it needs to; anything else is its title and body.
+ * mono) or change (its files), and why it says it needs to; a bot's change to another bot that
+ * needs the person's yes (§4.4) names the bot it would change, with its head, and what changes;
+ * anything else is its title and body.
  */
-export function RequestWords({ request: r, handle, size = "card" }: { request: BotRequest; handle: string; size?: "card" | "inline" }) {
-  const a = approvalOf(r);
+export function RequestWords({ request: r, handle, owner, size = "card" }: { request: BotRequest; handle: string; owner?: string; size?: "card" | "inline" }) {
   const head = size === "card" ? "text-[14px] leading-snug" : "text-[13.5px]";
+  const m = manageOf(r);
+  if (m)
+    return (
+      <div className="flex items-start gap-3">
+        {owner && (
+          <span className="mt-0.5 shrink-0">
+            <TeammateHead owner={owner} handle={m.target} size={28} />
+          </span>
+        )}
+        <div className="min-w-0">
+          <p className={`${head} font-medium text-pretty text-fg`}>{manageTitle(m)}</p>
+          <p className="mt-0.5 text-[13px] text-muted">{m.change}</p>
+          <p className="mt-1 text-[12px] text-subtle">Nothing changes unless you approve.</p>
+        </div>
+      </div>
+    );
+  const a = approvalOf(r);
   if (!a)
     return (
       <>
@@ -119,7 +139,9 @@ const DENIALS: ReadonlySet<string> = new Set(["decline", "cancel"]);
 export function RequestChoices({ answering: x, keys = false, after, size = "card" }: { answering: Answering; keys?: boolean; after?: ReactNode; size?: "card" | "inline" }) {
   const r = x.request;
   const h = size === "card" ? "h-8 px-3" : "h-7 px-2.5";
-  const approval = r.kind === "approval";
+  // A bot's change to bots is a yes or a no: Approve is the one press, and Decline ends nothing.
+  const manage = !!manageOf(r);
+  const approval = r.kind === "approval" && !manage;
   const button = (o: BotRequest["options"][number], i: number) => {
     const stop = approval && o.id === "cancel";
     return (
@@ -130,7 +152,7 @@ export function RequestChoices({ answering: x, keys = false, after, size = "card
         onClick={() => void x.answer(o.id, o.label)}
         title={approval && o.id === "decline" ? "It doesn't run this, and tries another way" : stop ? "It doesn't run this, and its turn ends" : undefined}
         className={`inline-flex ${h} items-center gap-2 rounded-lg text-[12.5px] font-medium transition outline-none focus-visible:ring-2 focus-visible:ring-accent/70 disabled:opacity-50 max-sm:min-h-9 ${
-          o.primary ? "bg-fg text-bg hover:opacity-90" : stop ? "border border-danger/40 text-danger hover:border-danger/70" : "border border-line text-fg/85 hover:border-line-2 hover:text-fg"
+          o.primary || (manage && o.id === "approve") ? "bg-fg text-bg hover:opacity-90" : stop ? "border border-danger/40 text-danger hover:border-danger/70" : "border border-line text-fg/85 hover:border-line-2 hover:text-fg"
         }`}
       >
         {x.busy === o.id ? <Busy on>{o.label}…</Busy> : o.label}
@@ -166,6 +188,13 @@ export function DenialNote({ request: r }: { request: BotRequest }) {
 /** The line for words: an answer on its own, or a note with a choice (an approval's or whose plan pays). */
 export function RequestWordsBox({ answering: x, handle, className = "" }: { answering: Answering; handle: string; className?: string }) {
   const r = x.request;
+  // A yes or a no to a bot's change to bots takes no words.
+  if (manageOf(r))
+    return x.error ? (
+      <p role="alert" className="mt-2 text-[12px] text-danger">
+        {x.error}
+      </p>
+    ) : null;
   return (
     <>
       <form

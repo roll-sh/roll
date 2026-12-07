@@ -1,4 +1,4 @@
-import { ArrowUp, CalendarClock, Square } from "lucide-react";
+import { ArrowUp, CalendarClock, CircleAlert, Square } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { Markdown } from "@/components/code/markdown";
 import type { MarkState } from "@roll/brand";
@@ -6,7 +6,9 @@ import { useMarkActions, useMarkBusy } from "@/components/mark-state";
 import type { Avatar, BotRequest, Chat, LiveStep, PlanItem, Turn } from "@/lib/bots-api";
 import { activeTurn, carriesOn, carryOnLine, duration, hitLimit, stepsOf } from "@/lib/bot-state";
 import { activityOf } from "@/lib/bot-activity";
+import { agentsRan, turnStart } from "@/lib/bot-together";
 import { BotAvatar } from "./bot-avatar";
+import { AgentsRan, AgentsStrip, AnswersBack, Exchanges, FromBot, ProgressCard, Receipts } from "./chat-together";
 import { useFollowEnd } from "./follow";
 import { DenialNote, RequestChoices, RequestWords, RequestWordsBox, useAnswer } from "./request-answer";
 import { Busy, PlanList, StepRow, TurnWhy } from "./session-parts";
@@ -64,8 +66,13 @@ export interface ChatContext {
   chat: Pick<Chat, "turns" | "requests" | "logs" | "live">;
   /** The plan of the turn under way (`turn`), shown on its side while it works. */
   plan: { turn: string | null; items: PlanItem[] };
-  /** What a routine's turn says it is ("Weekdays at 09:00"), by its message. */
+  /** What a routine's turn says it is ("Every weekday at 9:00"), by its message. */
   routine: (message: string) => string | null;
+  /** Where a manager's goal (by its issue's number) and the issues roll's lines name go; null where it isn't known. */
+  goalHref?: (n: number) => string | null;
+  issueHref?: (n: number, goal: number | null) => string | null;
+  /** The turn a link landed on: it shows a faint wash as it scrolls into view. */
+  landed?: string | null;
   onChanged?: () => void;
 }
 
@@ -92,7 +99,7 @@ export function ChatTranscript({ ctx, fresh, empty, start }: { ctx: ChatContext;
   const last = s.turns.at(-1);
   const asks = s.requests.filter((r) => r.state === "open");
   // The newest in view while the reader is at the end; scrolled up to read, it leaves them be.
-  useFollowEnd(end, `${last?.id}:${last?.state}:${last?.reply?.length ?? 0}:${last ? stepsOf(s, last.id).length : 0}:${asks.map((r) => r.id).join()}:${fresh.length}`, true);
+  useFollowEnd(end, `${last?.id}:${last?.state}:${last?.reply?.length ?? 0}:${last ? stepsOf(s, last.id).length : 0}:${asks.map((r) => r.id).join()}:${fresh.length}`, true, ctx.landed);
   if (!s.turns.length && !fresh.length)
     return (
       <>
@@ -108,8 +115,9 @@ export function ChatTranscript({ ctx, fresh, empty, start }: { ctx: ChatContext;
       <ol className="space-y-6">
         {lines.map((l) => {
           const Line = LINES[l.kind] as (p: { line: ChatLine; ctx: ChatContext; last: boolean }) => ReactNode;
+          const turn = l.kind === "turn" ? l.turn.id : undefined;
           return (
-            <li key={l.key}>
+            <li key={l.key} data-turn={turn} className={turn && turn === ctx.landed ? "bot-landed -mx-2 rounded-xl px-2 py-1" : undefined}>
               <Line line={l} ctx={ctx} last={l === lastTurn} />
             </li>
           );
@@ -141,25 +149,35 @@ const timeWord = (at: number) => {
 
 function Mine({ children }: { children: ReactNode }) {
   return (
-    <div className="bot-arrive flex justify-end">
+    <div className="bot-arrive flex justify-end" role="group" aria-label="You said">
       <p className="max-w-[85%] rounded-2xl rounded-br-md bg-fg/[0.07] px-3.5 py-2 text-[13.5px] leading-relaxed whitespace-pre-wrap text-fg">{children}</p>
     </div>
   );
 }
 
-/** One turn: what started it (the person's words, a routine, a carry-on), what was said while it ran, and the bot's side. */
+/**
+ * One turn: what started it (the person's words, a routine, a carry-on, another bot's message, the
+ * answers coming back), what was said while it ran, and the bot's side. roll's line about a
+ * manager's goal is the whole turn.
+ */
 function TurnLines({ turn: t, ctx, asked }: { turn: Turn; ctx: ChatContext; asked: boolean }) {
   const first = t.message.split("\n").find((l) => l.trim())?.trim() ?? "";
+  const start = carriesOn(t) ? ({ kind: "carry_on" } as const) : turnStart(t);
+  if (start.kind === "progress") return <ProgressCard message={t.reply?.trim() || t.message} at={t.ended_at ?? t.created_at} goalHref={ctx.goalHref ?? (() => null)} issueHref={ctx.issueHref ?? (() => null)} />;
   return (
     <div className="space-y-3">
-      {carriesOn(t) ? (
+      {start.kind === "carry_on" ? (
         <Quiet>{carryOnLine(t)}</Quiet>
-      ) : t.origin === "schedule" ? (
+      ) : start.kind === "routine" ? (
         <Quiet icon={<CalendarClock aria-hidden className="size-3.5 shrink-0" />}>
           <span>
             {ctx.routine(t.message) ?? "A routine"} · <span className="text-muted">{first.length > 90 ? `${first.slice(0, 90)}…` : first}</span>
           </span>
         </Quiet>
+      ) : start.kind === "exchange" ? (
+        <FromBot owner={ctx.owner} from={start.from} message={t.message} />
+      ) : start.kind === "answers" ? (
+        <AnswersBack owner={ctx.owner} from={start.from} />
       ) : (
         <Mine>{t.message}</Mine>
       )}
@@ -167,7 +185,7 @@ function TurnLines({ turn: t, ctx, asked }: { turn: Turn; ctx: ChatContext; aske
       {t.steers.map((m, i) => (
         <Mine key={i}>{m.text}</Mine>
       ))}
-      <BotTurn turn={t} steps={stepsOf(ctx.chat, t.id)} plan={ctx.plan.turn === t.id ? ctx.plan.items : []} owner={ctx.owner} handle={ctx.handle} avatar={ctx.avatar} asked={asked} />
+      <BotTurn turn={t} ctx={ctx} steps={stepsOf(ctx.chat, t.id)} plan={ctx.plan.turn === t.id ? ctx.plan.items : []} asked={asked} />
     </div>
   );
 }
@@ -177,7 +195,7 @@ function ChatAsk({ request: r, owner, handle, onChanged }: { request: BotRequest
   const x = useAnswer(r, owner, () => onChanged?.());
   return (
     <div role="group" aria-label={`@${handle} asks`} className="bot-arrive ml-9 rounded-xl border border-accent/30 bg-accent/[0.04] px-3.5 py-3">
-      <RequestWords request={r} handle={handle} size="inline" />
+      <RequestWords request={r} handle={handle} owner={owner} size="inline" />
       <div className="mt-3">
         <RequestChoices answering={x} size="inline" />
         <DenialNote request={r} />
@@ -187,8 +205,13 @@ function ChatAsk({ request: r, owner, handle, onChanged }: { request: BotRequest
   );
 }
 
-function BotTurn({ turn: t, steps, plan, owner, handle, avatar, asked }: { turn: Turn; steps: LiveStep[]; plan: PlanItem[]; owner: string; handle: string; avatar?: Avatar; asked: boolean }) {
+function BotTurn({ turn: t, ctx, steps, plan, asked }: { turn: Turn; ctx: ChatContext; steps: LiveStep[]; plan: PlanItem[]; asked: boolean }) {
+  const { owner, handle, avatar } = ctx;
   const going = GOING.has(t.state);
+  // The agents it started: live while it runs, what its log kept after.
+  const agents = going && ctx.plan.turn === t.id ? (ctx.chat.live?.agents ?? []) : [];
+  const ran = going ? [] : agentsRan(ctx.chat.logs.find((l) => l.turn === t.id));
+  const watching = agents.some((a) => a.state === "running");
   // A stop's report is its line below; it isn't said twice.
   const reply = t.state === "stopped" && t.reply?.trim() === t.reason_text?.trim() ? null : (t.reply ?? null);
   const streaming = t.state === "running" && !!reply;
@@ -196,7 +219,7 @@ function BotTurn({ turn: t, steps, plan, owner, handle, avatar, asked }: { turn:
   return (
     <div className="flex gap-3">
       <span className="mt-0.5 shrink-0">
-        <BotAvatar owner={owner} handle={handle} avatar={avatar} size={24} state={t.state === "waiting" ? "needs_you" : going ? (steps.at(-1)?.status === "running" ? "working" : "thinking") : undefined} activity={going ? (activityOf(steps.at(-1)) ?? (t.state === "running" && t.reply ? "writing" : null)) : null} />
+        <BotAvatar owner={owner} handle={handle} avatar={avatar} size={24} state={t.state === "waiting" ? "needs_you" : going ? (steps.at(-1)?.status === "running" ? "working" : "thinking") : undefined} activity={going ? (activityOf(steps.at(-1)) ?? (watching ? "running" : t.state === "running" && t.reply ? "writing" : null)) : null} />
       </span>
       <div className="min-w-0 flex-1 space-y-2">
         {going && !reply && t.state !== "waiting" && (
@@ -209,6 +232,7 @@ function BotTurn({ turn: t, steps, plan, owner, handle, avatar, asked }: { turn:
             <PlanList plan={plan} moving={t.state === "running"} />
           </div>
         )}
+        <AgentsStrip agents={agents} />
         {shown.length > 0 && (
           <ul className="border-l border-line pl-3">
             {shown.map((st) => (
@@ -217,10 +241,14 @@ function BotTurn({ turn: t, steps, plan, owner, handle, avatar, asked }: { turn:
           </ul>
         )}
         {!going && steps.length > 0 && t.started_at && (
-          <p className="text-[12px] text-subtle">
-            {steps.length} {steps.length === 1 ? "step" : "steps"} · {duration((t.ended_at ?? t.started_at) - t.started_at)}
+          <p className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] text-subtle">
+            <span>
+              {steps.length} {steps.length === 1 ? "step" : "steps"} · {duration((t.ended_at ?? t.started_at) - t.started_at)}
+            </span>
+            <AgentsRan threads={ran} />
           </p>
         )}
+        <Exchanges list={t.exchanges ?? []} />
         {reply &&
           (streaming ? (
             <p className="caret text-[13.5px] leading-relaxed whitespace-pre-wrap text-fg/90">{reply}</p>
@@ -229,8 +257,17 @@ function BotTurn({ turn: t, steps, plan, owner, handle, avatar, asked }: { turn:
               <Markdown source={reply} className="text-fg/90" />
             </div>
           ))}
+        <Receipts owner={owner} handle={handle} actions={t.actions ?? []} onChanged={ctx.onChanged} />
         {t.state === "waiting" && !asked && <p className="text-[13px] text-muted">Waiting for an answer</p>}
-        {t.state === "failed" && <p className={`text-[13px] leading-relaxed ${hitLimit(t) ? "text-muted" : "text-danger"}`}>{t.reason_text ? <TurnWhy turn={t} owner={owner} handle={handle} /> : "It failed."}</p>}
+        {t.state === "failed" &&
+          (hitLimit(t) ? (
+            <p className="text-[13px] leading-relaxed text-muted">{t.reason_text ? <TurnWhy turn={t} owner={owner} handle={handle} /> : "It failed."}</p>
+          ) : (
+            <p className="flex items-start gap-2 text-[13px] leading-relaxed text-muted">
+              <CircleAlert aria-hidden className="mt-[3px] size-3.5 shrink-0 text-danger" />
+              <span className="min-w-0">{t.reason_text ? <TurnWhy turn={t} owner={owner} handle={handle} /> : "It failed."}</span>
+            </p>
+          ))}
         {t.state === "refused" && <p className="text-[13px] leading-relaxed text-muted">{t.reason_text || t.reason ? <TurnWhy turn={t} owner={owner} handle={handle} /> : "It didn't run."}</p>}
         {t.state === "stopped" &&
           (t.reason_text ? (

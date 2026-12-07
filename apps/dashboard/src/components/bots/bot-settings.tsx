@@ -6,11 +6,12 @@ import { Collapse } from "@/components/agents/animated-height";
 import { Select } from "@/components/agents/ui/select";
 import { confirmAction } from "@/components/confirm-dialog";
 import { Switch } from "@/components/ui";
-import { viewerBots, type AuditEntry, type BotAccess, type BotCredential, type BotPatch, type BotRow, type Teammates } from "@/lib/bots-api";
+import { viewerBots, type AuditEntry, type BotAccess, type BotCredential, type BotPatch, type BotRow, type ScheduledAsk, type Teammates } from "@/lib/bots-api";
 import { botColor, faceSeeds, type BotColor } from "@/lib/bot-color";
 import { KEY_MONTHLY_USD, modelLabel, providerName, runsOn } from "@/lib/bot-state";
 import { cronText } from "@/lib/automations-ui";
-import { dropTeamBot, useTeamFace } from "@/lib/bots-team";
+import { routineWhen } from "@/lib/bot-together";
+import { dropTeamBot, putTeamBot, teamBot, useTeam, useTeamFace } from "@/lib/bots-team";
 import { ago, formatDateTime } from "@/lib/time";
 import { BudgetAlert, errorText, Failed, field, ghost, Rows, SavedNote, sheet, useLoad } from "./app-ui";
 import { BotAvatar } from "./bot-avatar";
@@ -24,7 +25,7 @@ import { useNow } from "./clock";
 import { Schedules } from "./schedules";
 
 /** The profile's groups a link may open (`?settings=model`); the bot page's route has the same list. */
-export const SETTINGS_GROUPS = ["look", "work", "memory", "model", "pays", "access", "schedules", "activity", "advanced"] as const;
+export const SETTINGS_GROUPS = ["look", "work", "memory", "model", "pays", "access", "schedules", "team", "activity", "advanced"] as const;
 export type SettingsGroup = (typeof SETTINGS_GROUPS)[number];
 
 /**
@@ -60,6 +61,7 @@ export function ProfileBody({ bot: b, ctx, viewer, onChanged, open: first = null
         {g("pays", "Who pays", decision?.kind === "run" ? upper(runsOn(decision.credential, null).replace(/^runs on /, "")) : "Nothing yet", ctx ? <RunsOnForm bot={b} ctx={ctx} onSave={patch} /> : <Rows n={3} />)}
         {g("access", "Access", access.status === "ready" ? accessLine(access.data) : "…", <AccessForm bot={b} repos={ctx?.options?.repos ?? null} cur={access} />)}
         {g("schedules", "Routines", routines.status === "ready" ? routinesLine(routines.data ?? []) : "…", <Schedules bot={b} manage={!!ctx?.options?.manage} bare />)}
+        {g("team", "Team", teamLine(b), <TeamForm bot={b} manage={!!ctx?.options?.manage} onChanged={onChanged} />)}
         {g("activity", "Activity", "Who changed what", <AuditLog owner={b.owner} handle={b.handle} />)}
         {g(
           "advanced",
@@ -220,9 +222,9 @@ function InPlace({ value, label, max, placeholder, className, multiline = false,
 
 /** One group: its heading and current value in a row that opens it (the height eases). Bots' settings use it too. */
 /** The Routines group's line: the one that's on, how many are, or none. */
-function routinesLine(xs: readonly { cron: string; enabled: boolean }[]): string {
+function routinesLine(xs: readonly ScheduledAsk[]): string {
   const on = xs.filter((x) => x.enabled);
-  if (on.length === 1) return cronText(on[0].cron) ?? "One routine";
+  if (on.length === 1) return routineWhen(on[0], Math.floor(Date.now() / 1000));
   if (on.length > 1) return `${on.length} routines`;
   if (xs.length) return xs.length === 1 ? "One routine, off" : `${xs.length} routines, off`;
   return "None yet";
@@ -361,6 +363,112 @@ function AdvancedForm({ bot: b, ctx, viewer, onSave, onChanged }: { bot: BotRow;
       <Line title="Delete" hint="Its chats and memory go. What it pushed stays.">
         <RemoveButton bot={b} viewer={viewer} />
       </Line>
+      {error && <p className="text-[12px] text-danger">{error}</p>}
+    </div>
+  );
+}
+
+/** The picker's value for no manager (a handle is never empty or upper case). */
+const NOBODY = "Nobody";
+
+/** The Team group's line: who it reports to and, for a manager, how many report to it. */
+function teamLine(b: BotRow): string {
+  const to = b.reports_to ? `Reports to @${b.reports_to}` : null;
+  const team = b.can_lead ? (b.team.length ? `${b.team.length} ${b.team.length === 1 ? "bot reports" : "bots report"} to it` : "No team yet") : null;
+  return [to, team].filter(Boolean).join(" · ") || "Reports to no one";
+}
+
+/**
+ * Who it reports to (one of the owner's managers, or nobody) and, for a manager, its team: their
+ * heads, each with Remove, and Add for a bot of the owner's that has no manager yet (§5.11). Only the
+ * owner's admins change either; the server refuses a loop or a team too deep, and says so here.
+ */
+function TeamForm({ bot: b, manage, onChanged }: { bot: BotRow; manage: boolean; onChanged: (b: BotRow) => void }) {
+  const team = useTeam();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const mine = team.bots.filter((x) => x.owner.toLowerCase() === b.owner.toLowerCase() && x.id !== b.id);
+  const managers = mine.filter((x) => x.can_lead);
+  const reports = b.team.map((h) => teamBot(team, b.owner, h) ?? h);
+  const free = mine.filter((x) => !x.can_lead && !x.reports_to && !b.team.includes(x.handle));
+  const act = async (f: () => Promise<void>) => {
+    setBusy(true);
+    setError(null);
+    try {
+      await f();
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  // Another bot's manager changes: its record, and this one's team.
+  const setReport = (other: BotRow, to: string | null) =>
+    act(async () => {
+      putTeamBot({ ...other, ...(await viewerBots.patch(other.owner, other.handle, { reports_to: to })) });
+      onChanged({ ...b, team: to ? [...b.team, other.handle] : b.team.filter((h) => h !== other.handle) });
+    });
+  return (
+    <div className="space-y-6">
+      <Labeled label="Reports to">
+        {manage ? (
+          <Select
+            label="Reports to"
+            value={b.reports_to ?? NOBODY}
+            disabled={busy}
+            className="w-full"
+            onChange={(v) => void act(async () => onChanged({ ...b, ...(await viewerBots.patch(b.owner, b.handle, { reports_to: v === NOBODY ? null : v })) }))}
+            options={[{ value: NOBODY, label: "Nobody" }, ...managers.map((m) => ({ value: m.handle, label: `${m.display_name} · @${m.handle}` }))]}
+          />
+        ) : (
+          <p className="text-[13px] text-muted">{b.reports_to ? `@${b.reports_to}` : "Nobody"}</p>
+        )}
+        <p className="mt-1.5 text-[12px] text-subtle">{managers.length ? "Its manager may ask it for work without an allow list." : `${b.owner} has no manager yet. Turn on Manager under Advanced on one.`}</p>
+      </Labeled>
+      {b.can_lead && (
+        <div>
+          <p className="mb-2 text-[11.5px] font-medium text-subtle">Its team</p>
+          {reports.length ? (
+            <ul className="divide-y divide-line rounded-lg border border-line">
+              {reports.map((r) =>
+                typeof r === "string" ? (
+                  <li key={r} className="px-3 py-2 font-mono text-[12.5px] text-muted">@{r}</li>
+                ) : (
+                  <li key={r.id} className="flex items-center gap-2.5 px-3 py-2">
+                    <BotAvatar owner={r.owner} handle={r.handle} avatar={r.avatar} size={22} />
+                    <span className="min-w-0 flex-1 truncate text-[13px]">
+                      {r.display_name} <span className="font-mono text-[12px] text-subtle">@{r.handle}</span>
+                    </span>
+                    {manage && (
+                      <button type="button" disabled={busy} onClick={() => void setReport(r, null)} className="text-[12px] text-subtle transition-colors duration-150 hover:text-fg disabled:opacity-40">
+                        Remove
+                      </button>
+                    )}
+                  </li>
+                ),
+              )}
+            </ul>
+          ) : (
+            <p className="text-[12.5px] text-subtle">No team yet. Ask it to make a bot, or set "Reports to" on one.</p>
+          )}
+          {manage && free.length > 0 && (
+            <div className="mt-2.5">
+              <Select
+                label="Add to its team"
+                value={null}
+                placeholder="Add a bot"
+                disabled={busy}
+                className="w-full"
+                onChange={(id) => {
+                  const other = free.find((x) => x.id === id);
+                  if (other) void setReport(other, b.handle);
+                }}
+                options={free.map((x) => ({ value: x.id, label: `${x.display_name} · @${x.handle}` }))}
+              />
+            </div>
+          )}
+        </div>
+      )}
       {error && <p className="text-[12px] text-danger">{error}</p>}
     </div>
   );

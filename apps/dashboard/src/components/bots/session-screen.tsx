@@ -43,12 +43,16 @@ const ORIGIN: Record<Turn["origin"], [person: string, none: string]> = {
   lead: ["asked through its lead", "Its lead gave it this"],
   sweep: ["asked through its lead's sweep", "Its lead's sweep gave it this"],
   carry_on: ["", ""],
+  exchange: ["", "Another bot asked it"],
+  bot: ["", "Its teammates' answers came back"],
+  progress: ["", "roll's line about its goal"],
 };
 
 const originLine = (t: Turn) => {
   if (carriesOn(t)) return carryOnLine(t);
+  if (t.origin === "exchange" && t.relayed_by) return `@${t.relayed_by} asked it`;
   const [person, none] = ORIGIN[t.origin];
-  if (!t.asked_by) return none;
+  if (!t.asked_by || !person) return none;
   return person.startsWith("'") ? `@${t.asked_by}${person}` : `@${t.asked_by} ${person}`;
 };
 

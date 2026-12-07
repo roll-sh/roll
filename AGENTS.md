@@ -234,7 +234,11 @@ The product should feel alive: dots react to the cursor and the marks "think". E
     or history; Start fresh is a marker), the sidebar's rows are a roster (each chat's last line,
     its time and unread count), and everything else is behind the header's "…" and the profile
     sheet (identity and look, then folded groups); a bot is made in a small popup from a name, a
-    face, a colour and a role, every other choice defaulted (`lib/bot-defaults.ts`). Never a row of tabs or a page of
+    face, a colour and a role, every other choice defaulted (`lib/bot-defaults.ts`). Bots working
+    together show in the one chat (another bot's message as that bot's, exchanges, receipts with
+    Undo, manage approvals, an agents strip; `chat-together.tsx`, `lib/bot-together.ts`), a
+    manager's team folds under it in the roster, and a face is told apart at 24px without its
+    colour, by its build, eyes, top and mouth (`faceKey`). Never a row of tabs or a page of
     fields, and no machinery on the surface unless it's why the bot can't run (`lib/bot-blocker.ts`).
   - roll's own reviewer is `crates/code-review` (providers, prompts, modes, pricing; no routes),
     `crates/code-index` (symbols, references and trigram search per repo, following the default

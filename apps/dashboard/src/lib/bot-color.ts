@@ -9,6 +9,7 @@
 
 import { useSyncExternalStore } from "react";
 import { BOT_COLORS, type Avatar, type BotColor } from "./bots-api";
+import { faceKey } from "./bot-face";
 import { random } from "./portrait";
 
 export { BOT_COLORS, type BotColor };
@@ -98,7 +99,21 @@ export function freeColor(taken: readonly BotColor[], seed: string): BotColor {
   return BOT_COLORS[start];
 }
 
-/** `n` faces' seeds for a picker: letters and digits, as the server takes them. */
-export function faceSeeds(n = 8): string[] {
-  return Array.from({ length: n }, () => Math.random().toString(36).slice(2, 10));
+/**
+ * `n` faces' seeds for a picker: letters and digits, as the server takes them. No two look alike
+ * (`faceKey`), and none looks like one of `taken` (the owner's bots' `seedOf`) while there are
+ * others to offer.
+ */
+export function faceSeeds(n = 8, taken: readonly string[] = []): string[] {
+  const seen = new Set(taken.map(faceKey));
+  const out: string[] = [];
+  for (let tries = 0; out.length < n; tries++) {
+    const seed = Math.random().toString(36).slice(2, 10);
+    // The face is drawn from `seedOf`'s name for the seed.
+    const key = faceKey(`bot:${seed}`);
+    if (seen.has(key) && tries < 400) continue;
+    seen.add(key);
+    out.push(seed);
+  }
+  return out;
 }

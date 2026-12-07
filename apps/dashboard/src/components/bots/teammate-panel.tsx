@@ -26,6 +26,7 @@ export function TeammatePanel({ view }: { view: PanelView }) {
             handle={view.handle}
             pane={view.pane ?? "chat"}
             group={view.group}
+            turn={view.turn}
             form="dock"
             onPane={setPanelPane}
             onClose={closeTeammate}

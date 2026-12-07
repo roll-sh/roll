@@ -2225,13 +2225,17 @@ top and bottom, vertical sides), drawn by `BotAvatar`, so "that's a bot" never r
 outline alone:
 - The generated face (`lib/bot-face.ts` `botFace`) is drawn from the seed (the bot, or its chosen
   `avatar.seed`), in a fixed order so a face never changes when a part is added:
-  - eyes: round, tall, wide, square, dots, slits, a visor, or a single eye; their spacing and height,
-  - a mouth (from 28px): a dash, a short or wide one, dots, a level meter, a smile, an "o", or none,
-  - on the top edge (strong marks from 20px, quiet ones from 40px): a notch, a seam, bolts, a bar,
-    a dot or dots, a band,
+  - its build, a shade of the ink over part of the hexagon (at every size): bare, a screen its
+    eyes sit on, a band across them, a cap or a jaw,
+  - eyes: round, tall, wide, square, small, sleepy (lids), a visor bar, or one big eye; their
+    spacing and height,
+  - its top (from 20px): an antenna, a notch, a seam, a bar, ears at its sides, or nothing,
+  - a mouth (from 20px, heavier below 32): a line, a smile, an "o", a grill, dots, or none,
   - brows (from 36px): flat, tilted or high; cheeks (from 40px).
-  Two features always read as a face at 16px. It stays a calm face in a hexagon: no mascot, no
-  expression beyond what the state gives it.
+  The four (build, eyes, top, mouth: `faceKey`) are what tell two bots apart at 24px without
+  their colour; a picker's faces (`faceSeeds`) differ in them from each other and from the
+  owner's bots. Two features always read as a face at 16px. It stays a calm face in a hexagon:
+  no mascot, no expression beyond what the state gives it.
 - An uploaded image is clipped to the same hexagon, and is the face: it moves with the head.
 
 **Colour.** A bot's head has a colour (`avatar.color`, one of `blue`, `sky`, `teal`, `green`,
@@ -2321,6 +2325,11 @@ below Projects; the phone's drawer has it too)
 - The header's count is only what waits on the viewer; **Needs you** sits at the top while there
   is any and folds away (200 ms) when the last one is answered. **+** opens New bot (screen 3).
 - The first eight rows show; **Show all N** opens the rest in place.
+- A manager's team sits under it (`groupTeams`, `lib/bot-together.ts`: each report after its
+  manager, indented 14px with a hairline guide, in the order the rows sort), with the team's
+  size in mono after its name and a chevron in the gutter that folds it away (kept per browser,
+  `roll.bots.folded`). A bot that just joined the roster slides in (200 ms; none under reduced
+  motion).
 - Hovering a row (300 ms; focus at once; not on touch) shows a `pop` card: its head, its name,
   what it's doing (else its role), what it's on, the plan around its current item, and **Stop**
   while it works. Nothing else.
@@ -2349,8 +2358,25 @@ below Projects; the phone's drawer has it too)
   kind of line, so a new kind is one entry in `LINES`), at the foot like a messenger's, in a
   column about 760px wide:
   - the person's words in a bubble, the bot's reply beside its head; a routine's turn as roll's
-    quiet line ("Weekdays at 09:00 · …"), a carry-on and "Started fresh · 14:06" quiet too; a day
-    line where the day changes,
+    quiet line with its schedule ("Every weekday at 9:00 · …"), a carry-on and "Started fresh ·
+    14:06" quiet too; a day line where the day changes,
+  - bots together (`components/bots/chat-together.tsx`, read by `lib/bot-together.ts`): what a
+    turn sent another bot is a line under its reply ("Asked/Handed to/Told @fixer", its head,
+    the message on one line that opens, a live state while it waits, then the answer folded under
+    it, or Stalled or Didn't answer); the name opens the viewer's chat with that bot at the
+    answering turn (`#turn-<id>`, scrolled to and washed once). In the receiver's chat another
+    bot's message reads "@rev asked" with @rev's head, never as the person's words; the answers
+    coming back read "@fixer answered", quietly,
+  - what a turn changed (`Turn.actions`) as quiet receipts with **Undo** (then "Undone"; a 409
+    `undone` reads the chat again); a made bot's receipt has its head and opens it,
+  - a bot's change that needs the person (§4.4, deleting a bot, its access, leading) as a card:
+    "@lead wants to delete @ivy", the target's head, one line of what changes, Approve and
+    Decline; it's in Needs you too,
+  - the agents a working turn started as a strip under its plan (title, a state glyph, the
+    running ones pulsing calmly, "Open on the canvas"); after the turn, "2 agents ran",
+  - roll's lines about a manager's goal (`progress`) as a card naming the goal and its issues,
+    each `#n` a link; the header's state line says the goal's progress,
+  - a failed turn's line is quiet, with a danger glyph,
   - older turns load as the reader scrolls up, keeping their place; the chat opens at its end,
   - working: its plan and live steps; a request: its card (`RequestChoices`, the one card
     everywhere),
@@ -2378,7 +2404,11 @@ below Projects; the phone's drawer has it too)
   at a time: **Instructions** (full width; its versions fold under "Version 3 · by @ada · 9h
   ago", each a diff; the one thing with a Save), **Memory**, **Model** (where it runs, provider,
   model and effort), **Who pays** (the credential picker, §10.3), **Access**, **Routines**
-  (scheduled asks), **Activity** (the audit log), **Advanced** (budget, who sees it, teammates,
+  (each in words, "Every weekday at 9:00" or "Once, tomorrow 14:00", its condition, Run now,
+  Edit, Remove and a switch to pause it; **New routine**: what it's asked, Repeats or Once, and
+  Only if; one line saying so for whoever isn't an admin), **Team** (Reports to: one of the
+  owner's managers or nobody; a manager's team as heads with Remove, and Add a bot), **Activity**
+  (the audit log), **Advanced** (budget, who sees it, teammates,
   Manager, emergency stop, delete). `?settings=<group>` on the expanded address opens it there
   (a turn held on its budget links to Advanced). Machinery shows only when it's the person's
   problem.
@@ -2432,11 +2462,14 @@ over Home)
   - the face, large (112px) and alive, looking at the pointer, changing as the person chooses,
   - **Name**, focused; the handle follows it silently, shown small as `@rev` and editable on a
     click, made unique when it's taken (`rev-2`, …),
-  - **Face**: a row of seven faces in the chosen colour and a shuffle for more,
+  - **Face**: a row of seven faces in the chosen colour, none like the owner's bots' or each
+    other's (`faceSeeds`), and a shuffle for more,
   - **Colour**: the ten swatches, starting on one the owner's bots don't have yet,
   - **Role**: four cards, Engineer (the default), Reviewer, Writer and Manager ("Plans a goal,
     hands the pieces to other bots, checks them and reports. Writes no code."; made with
     `can_lead` and a manager's instructions) (`lib/bot-templates.ts`),
+  - **Reports to**, only when the role isn't Manager and the owner has managers: a row of chips,
+    Nobody (the default) and each manager with its head,
   - **Create** (Enter).
   "in rollhq ▾" beside the handle only when the person can make a bot in more than one place; it
   starts on the owner of the page the viewer is on, else the org the sidebar is on.
@@ -2500,8 +2533,9 @@ sidebar's Bots section)
 - Paying puts the common case first: **What bots run on** (`default_credential` as radio rows:
   Automatic, the org's pool, each asker's plan, a key or endpoint, with the plan-credits note,
   §6.5), open. Then one-line folds with their current value: "When no one asked" (`unattended`),
-  "Someone with no plan" (`asker_fallback`), "Rules" (`personal_bots`, `second_person`), "What it
-  comes to" (the preview). The emergency stop is last.
+  "Someone with no plan" (`asker_fallback`), "Rules" (`personal_bots`, `second_person`), "Agents"
+  (`agents_per_turn`, "Agents a bot may start at once", 0–4), "What it comes to" (the preview).
+  The emergency stop is last.
 - **You**: your plan for bots (a home and its providers) and your accounts in the pool.
 - Non-admins read it, with one line saying who changes it.
 
@@ -2582,11 +2616,15 @@ screen drives the mark.
   `state-glyph.tsx`, `runs-on.tsx`, `ack-row.tsx`, `tracking-comment.tsx`, `bot-card.tsx`,
   `credential-picker.tsx`, `goal-view.tsx`, `needs-you.tsx`, `memory-list.tsx`, `pool.tsx`,
   `mention-list.tsx`, `comments.tsx`, `sidebar-bots.tsx`, `teammate-host.tsx`,
-  `teammate-panel.tsx`, `teammate.tsx`, `expanded.tsx`, `bot-settings.tsx`, `look.tsx`,
-  `new-bot.tsx`, `new-bot-open.tsx`, `owner-settings.tsx`.
+  `teammate-panel.tsx`, `teammate.tsx`, `use-chat.ts` (the viewer's one chat with a bot: read,
+  paged, followed live), `chat.tsx`, `chat-together.tsx` (bots together in the chat: exchanges,
+  receipts, the agents strip, roll's goal lines), `bot-row-menu.tsx` (a roster row's menu),
+  `expanded.tsx`, `bot-settings.tsx`, `look.tsx`, `new-bot.tsx`, `new-bot-open.tsx`,
+  `owner-settings.tsx`.
 - `apps/dashboard/src/lib/bot-face.ts`, `bot-color.ts` (colours and the neighbour rule),
-  `bot-defaults.ts` (what a new bot gets), `bot-blocker.ts` (why it can't run), `bot-motion.ts`
-  and `bot-head.ts`.
+  `bot-defaults.ts` (what a new bot gets), `bot-blocker.ts` (why it can't run), `bot-together.ts`
+  (who started a turn, exchanges, manage approvals, routines in words, teams in the roster; pure),
+  `bot-motion.ts` and `bot-head.ts`.
 - Routes:
   - `routes/$owner/@{$handle}.tsx` (TanStack's prefixed parameter; a static prefix outranks the
     bare `$repo`, which is to be confirmed when the route tree is generated),
@@ -2630,6 +2668,8 @@ export interface Bot {
   instructions_rev: number; busy: number; display: DisplayState;
   created_by: string; created_at: number; updated_at: number;
   waiting: { reason: string; text: string; resume_at: number | null } | null; // its oldest held turn's
+  reports_to: string | null;  // its manager's handle (§5.11)
+  team: string[];             // the bots that report to it, by handle
   chat?: ChatSummary | null;  // the caller's own chat: null before they wrote; absent in a `bot` event not on their stream
 }
 export interface ChatSummary {
@@ -2637,9 +2677,14 @@ export interface ChatSummary {
   last: { text: string; at: number; from: "bot" | "me" | "roll" } | null; // the first line, plain, ≤ 200 characters
   unread: number;             // the bot's finished replies and its requests since the person last read it
 }
-export interface ScheduledAskInput { message: string; cron: string; timezone?: string; enabled?: boolean }
+export type RoutineCondition = "default_branch_moved" | "open_changes";
+export interface ScheduledAskInput {
+  message: string; cron?: string; timezone?: string; at?: number; // `at` (s): once, instead of a cron
+  only_if?: RoutineCondition | null; enabled?: boolean;
+}
 export interface ScheduledAsk {
   id: string; bot: string; message: string; cron: string; timezone: string; enabled: boolean;
+  once: boolean; only_if: RoutineCondition | null;
   next_run_at: number | null;   // s; null while it's off
   last: { at: number; session: string; display: DisplayState } | null; // session: its maker's chat
   note: string | null;          // why it turned itself off
@@ -2651,12 +2696,14 @@ export interface BotCreate {
   can_lead?: boolean; provider: string; model?: string | null; effort?: string | null;
   credential?: BotCredential; endpoint_id?: string | null; teammates?: Teammates;
   home: HomeInput; instructions: string; access: BotAccess[]; budget?: Partial<BotBudget>;
+  reports_to?: string | null;
 }
 export interface BotPatch {
   handle?: string; display_name?: string; role?: string; visibility?: "public" | "members";
   can_lead?: boolean; provider?: string; model?: string | null; effort?: string | null;
   credential?: BotCredential; endpoint_id?: string | null; teammates?: Teammates;
   home?: HomeInput; allow?: string[]; fix_checks?: boolean; budget?: Partial<BotBudget>;
+  reports_to?: string | null;
 }
 export interface Instructions {
   rev: number; text: string; edited_by: string; created_at: number;
@@ -2716,8 +2763,13 @@ export interface Loaded {
 export interface Turn {
   id: string; session: string; seq: number;
   origin: "mention" | "delegate" | "review" | "check" | "chat" | "palette" | "schedule"
-        | "webhook" | "slack" | "discord" | "lead" | "sweep" | "carry_on";
+        | "webhook" | "slack" | "discord" | "lead" | "sweep" | "carry_on"
+        | "exchange" | "bot" | "progress"; // another bot's message, the answers back, roll's goal line
   asked_by: string | null; principal: string; attended: boolean; message: string;
+  relayed_by: string | null;  // exchange: the bot whose message it is
+  root_turn: string | null;   // bot: the turn whose exchanges these answer
+  exchanges: Exchange[];      // what this turn sent other bots
+  actions: BotAction[];       // what this turn changed, each a receipt (POST …/actions/{id}/undo)
   model: string | null; state: TurnState; reason: string | null; reason_text: string | null;
   resume_at: number | null; credential: TurnCredential | null; home: Home | null;
   thread_id: string | null; run_id: string | null; loaded: Loaded;
@@ -2739,7 +2791,18 @@ export interface LiveStep {
   lines: { added: number; removed: number } | null;  // an edit with diffs
 }
 export interface PlanItem { text: string; status: "pending" | "in_progress" | "completed" | "cancelled" }
-export interface SessionLive { step: LiveStep | null; plan: PlanItem[] }
+export interface SessionLive { step: LiveStep | null; plan: PlanItem[]; agents: LiveAgent[] }
+export interface LiveAgent { thread: string; title: string; state: "running" | "waiting" | "done" | "failed" | "stopped" }
+export interface Exchange {
+  id: string; bot: string; owner: string; from: string; mode: "ask" | "work" | "tell"; message: string;
+  state: "sent" | "running" | "answered" | "stopped" | "stalled" | "failed";
+  reply: string | null; turn: string | null; at: number; ended_at: number | null;
+}
+export interface BotAction {
+  id: string; kind: "bot.created" | "self.updated" | "bot.updated" | "bot.paused" | "bot.resumed"
+    | "routine.created" | "routine.updated" | "routine.removed";
+  target: string; text: string; at: number; undone_at: number | null; undoable: boolean;
+}
 export interface WorkLog { turn: string; plan: PlanItem[]; steps: LiveStep[]; activity_at: number | null }
 export type RequestKind =
   | "question" | "approval" | "plan" | "approve_run" | "access" | "credential" | "review_ready" | "budget" | "blocked";
@@ -2759,6 +2822,7 @@ export interface OwnerBotSettings {
   asker_fallback: string | null; personal_bots: boolean; second_person: boolean;
   estop: boolean; estop_by: string | null; estop_at: number | null;
   digest_hour: number; tz: string;
+  agents_per_turn: number;   // agents a bot's turn may start at once, 0–4 (§5.13)
   effective_default: CredentialMode; // read-only: what "auto" means now
   updated_by: string | null; updated_at: number | null;
 }

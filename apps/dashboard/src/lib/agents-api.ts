@@ -313,6 +313,8 @@ export interface Thread {
   archived_at: Millis | null;
   /** Settled, snoozed, seen: kept by the daemon, so every device agrees. */
   inbox: Inbox;
+  /** A roll bot's chat with one person, and the agents it starts: that person's roll id. Only they see it (docs/code/bots.md §5.13). */
+  private_to?: string;
 }
 
 /** Where a thread sits in the inbox (T3's settle and snooze state). */
@@ -1441,6 +1443,10 @@ export type Command =
       pool?: BotPool;
       /** A lead's turn (§7.5): no checkout, an empty directory of its own. */
       lead?: boolean;
+      /** How many agents the turn may run at once (§5.13); none when absent. */
+      agents?: number;
+      /** The person whose chat this is (`Thread.private_to`). */
+      private_to?: string;
     }
   | {
       type: "thread.configure";
@@ -2048,6 +2054,7 @@ const threadD = obj<Thread>({
     }),
     () => ({ ...EMPTY_INBOX }),
   ),
+  private_to: optional(str),
 });
 const changeKindD = literal("add", "modify", "delete", "rename");
 const fileStatD = obj<FileStat>({ path: str, change: changeKindD, additions: int, deletions: int });
@@ -2540,6 +2547,8 @@ export const commandD: Decoder<Command> = tagged("type", {
       isolated: optional(bool),
       pool: optional(obj<BotPool>({ base_url: str, client: str, sealed: sealedSecretD })),
       lead: optional(bool),
+      agents: optional(int),
+      private_to: optional(str),
     }),
   ),
   "thread.configure": cmd<"thread.configure">(

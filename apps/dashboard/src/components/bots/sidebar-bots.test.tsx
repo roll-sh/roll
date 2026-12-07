@@ -81,6 +81,32 @@ describe("the sidebar's bots", () => {
     expect(link("Rev")).toHaveAccessibleName(/^Rev: Reading.*src\/retry\.ts/);
   });
 
+  it("groups a manager's team under it, and folds it away until it's shown again", async () => {
+    try {
+      localStorage.removeItem("roll.bots.folded");
+    } catch {}
+    resetTeam({
+      status: "ready",
+      owners: ["acme"],
+      bots: [bot("lead", { can_lead: true, team: ["fixer", "scribe"] } as Partial<BotRow>), bot("rev"), bot("fixer", { reports_to: "lead" } as Partial<BotRow>), bot("scribe", { reports_to: "lead" } as Partial<BotRow>)],
+      sessions: {},
+    });
+    const first = render(<SidebarBots />);
+    await waitFor(() => expect(order()).toEqual(["Lead", "Fixer", "Scribe", "Rev"]));
+    expect(within(rowOf("Lead")).getByLabelText("a team of 2")).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: "Hide Lead's team" }));
+    expect(order()).toEqual(["Lead", "Rev"]);
+    expect(within(rowOf("Lead")).getByLabelText("a team of 2")).toBeInTheDocument();
+
+    // Folded stays folded the next time the sidebar shows.
+    first.unmount();
+    render(<SidebarBots />);
+    await waitFor(() => expect(order()).toEqual(["Lead", "Rev"]));
+    await userEvent.click(screen.getByRole("button", { name: "Show Lead's team" }));
+    expect(order()).toEqual(["Lead", "Fixer", "Scribe", "Rev"]);
+  });
+
   it("drops a request answered in the panel's chat from Needs you at once", async () => {
     bots.inbox.mockResolvedValue([item]);
     act(() => applyTeamEvent({ type: "bot_session", session: session({ display: "needs_you", waiting_for: "ada", updated_at: T0 + 5, requests: [ask] }) }));

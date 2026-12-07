@@ -20,7 +20,7 @@ export type PanelPane = "chat" | "profile" | "work";
 
 export type PanelView =
   /** One bot: the viewer's chat with it, with its profile or its work over it. */
-  | { kind: "bot"; owner: string; handle: string; pane?: PanelPane; group?: string }
+  | { kind: "bot"; owner: string; handle: string; pane?: PanelPane; group?: string; turn?: string }
   /** Needs you: every request waiting on the viewer. */
   | { kind: "inbox" };
 
@@ -87,6 +87,10 @@ const e = encodeURIComponent;
 export const botAppHref = (owner: string, handle: string) => `/app/bots/${e(owner)}/${e(handle)}`;
 export const sessionHref = (owner: string, handle: string, id: string) => `${botAppHref(owner, handle)}/sessions/${e(id)}`;
 export const INBOX_HREF = "/app/bots/inbox";
+/** One turn of the viewer's chat with a bot: its expanded address, landing on that turn (`#turn-btn_…`). */
+export const turnHref = (owner: string, handle: string, turn: string) => `${botAppHref(owner, handle)}#turn-${e(turn)}`;
+/** The turn an address lands on (`#turn-btn_…`), if any. */
+export const turnOfHash = (hash: string): string | undefined => /^#?turn-([\w-]+)$/.exec(hash)?.[1];
 
 /** The panel's view as a page: its expanded address (its profile at `?settings=`). */
 export function panelHref(view: PanelView): string {
@@ -111,7 +115,8 @@ export function panelViewOf(href: string, knows: (owner: string, handle: string)
   if (m) {
     const [, o, h] = m;
     if (["inbox", "new", "settings"].includes(o)) return null;
-    return { kind: "bot", owner: decodeURIComponent(o), handle: decodeURIComponent(h) };
+    const turn = turnOfHash(href.split("#")[1] ?? "");
+    return { kind: "bot", owner: decodeURIComponent(o), handle: decodeURIComponent(h), ...(turn ? { turn } : {}) };
   }
   const p = PROFILE.exec(path);
   if (p) {

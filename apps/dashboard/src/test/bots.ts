@@ -26,6 +26,10 @@ export const turn = (over: Partial<Turn> = {}): Turn => ({
   principal: "ada",
   attended: true,
   message: "@rev the retry test is flaky, can you look?",
+  relayed_by: null,
+  root_turn: null,
+  exchanges: [],
+  actions: [],
   model: null,
   state: "running",
   reason: null,
@@ -83,7 +87,7 @@ export const step = (over: Partial<LiveStep> = {}): LiveStep => ({
   ...over,
 });
 
-export const liveOf = (step: LiveStep | null, plan: PlanItem[] = []): SessionLive => ({ step, plan });
+export const liveOf = (step: LiveStep | null, plan: PlanItem[] = [], agents: SessionLive["agents"] = []): SessionLive => ({ step, plan, agents });
 export const logOf = (steps: LiveStep[], over: Partial<WorkLog> = {}): WorkLog => ({ turn: "btn_1", plan: [], steps, activity_at: T0 + 5, ...over });
 
 export const session = (over: Partial<SessionView> = {}): SessionView => ({

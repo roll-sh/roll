@@ -226,7 +226,7 @@ export function InboxCard({ item, now, onAnswered, here = false }: { item: Inbox
         </time>
       </header>
       <div className="px-4 pt-3.5 pb-4">
-        <RequestWords request={r} handle={item.bot.handle} />
+        <RequestWords request={r} handle={item.bot.handle} owner={item.owner} />
         {!here && item.subject.title && subject && <p className="mt-2 truncate text-[12px] text-subtle">On “{item.subject.title}”</p>}
         {r.deadline && (
           <p className="mt-2 text-[12px] text-subtle">

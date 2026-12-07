@@ -179,8 +179,10 @@ export function BotAvatar({
                 {/* One shade in its own hue under the face, so the head has a little volume. */}
                 <g data-part="shell" transform={frame.shell || undefined} clipPath={`url(#hex${id})`}>
                   <rect x={0} y={s * 0.7} width={s} height={s * 0.35} fill={tint.ink} opacity={0.08} />
+                  {face.plate?.on === "shell" && <rect x={px(face.plate.rect.x)} y={px(face.plate.rect.y)} width={px(face.plate.rect.w)} height={px(face.plate.rect.h)} fill={tint.ink} opacity={face.plate.opacity} />}
                 </g>
                 <g data-part="features" transform={frame.features || undefined} fill={tint.ink}>
+                  {face.plate?.on === "features" && <rect x={px(face.plate.rect.x)} y={px(face.plate.rect.y)} width={px(face.plate.rect.w)} height={px(face.plate.rect.h)} rx={px(face.plate.rect.r)} opacity={face.plate.opacity} />}
                   {face.notch && <path d={face.notch} transform={`scale(${s})`} />}
                   {face.marks.map((m, i) => (
                     <rect key={`m${i}`} x={px(m.x)} y={px(m.y)} width={px(m.w)} height={px(m.h)} rx={px(m.r)} />
@@ -192,6 +194,9 @@ export function BotAvatar({
                     const m = d.part === "mouth" ? mouthDot++ : -1;
                     return <circle key={i} data-part={m >= 0 ? "mouth" : undefined} transform={(m >= 0 && frame.mouth[m]) || undefined} cx={px(d.x)} cy={px(d.y)} r={px(d.r)} opacity={d.opacity} />;
                   })}
+                  {face.bars.map((m, i) => (
+                    <rect key={`g${i}`} data-part="mouth" transform={frame.mouth[i] || undefined} x={px(m.x)} y={px(m.y)} width={px(m.w)} height={px(m.h)} rx={px(m.r)} />
+                  ))}
                   {face.mouth && <rect data-part="mouth" transform={frame.mouth[0] || undefined} x={px(face.mouth.x)} y={px(face.mouth.y)} width={px(face.mouth.w)} height={px(face.mouth.h)} rx={px(face.mouth.r)} />}
                   {face.smile && (
                     <g data-part="mouth" transform={frame.mouth[0] || undefined}>

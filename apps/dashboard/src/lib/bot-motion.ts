@@ -397,8 +397,10 @@ export function rigOf(face: BotFace | null, size: number): Rig {
       : face.smile
         ? { kind: "dash", at: [{ cx: 0.5 * size, cy: face.smile.y * size }] }
         : mouthDots.length
-        ? { kind: mouthDots.length > 3 ? "levels" : "dots", at: mouthDots.map((d) => ({ cx: d.x * size, cy: d.y * size })) }
-        : null,
+          ? { kind: "dots", at: mouthDots.map((d) => ({ cx: d.x * size, cy: d.y * size })) }
+          : face.bars.length
+            ? { kind: "levels", at: face.bars.map((b) => ({ cx: (b.x + b.w / 2) * size, cy: (b.y + b.h / 2) * size })) }
+            : null,
   };
 }
 
@@ -454,7 +456,8 @@ export function frameOf(p: Pose, rig: Rig): Frame {
       }
       if (rig.mouth!.kind === "dots") return mouth.push(move(0, -m * 0.02 * s * Math.max(0, Math.sin(p.talk + i * 1.25))));
       const g = 1 + 0.55 * m * (0.5 + 0.5 * Math.sin(p.talk + i * 1.7));
-      return mouth.push(about(d.cx, d.cy, g, g));
+      // A grill's bars, each a little taller in turn.
+      return mouth.push(about(d.cx, d.cy, 1, g));
     });
   }
   // The ring around the hexagon is the frame and never moves, so the outline tilts and leans only

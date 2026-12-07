@@ -3,7 +3,7 @@ import { BotPage } from "@/components/bots/bot-page";
 import { pageHead } from "@/lib/head";
 
 // The profile's groups a link may open (`?settings=advanced`); bot-settings.tsx has the same list.
-const GROUPS = ["look", "work", "memory", "model", "pays", "access", "schedules", "activity", "advanced"] as const;
+const GROUPS = ["look", "work", "memory", "model", "pays", "access", "schedules", "team", "activity", "advanced"] as const;
 type Group = (typeof GROUPS)[number];
 
 /** A bot's teammate panel expanded to the window: the viewer's chat with it, its profile sliding in (docs/code/bots.md §10.2). */

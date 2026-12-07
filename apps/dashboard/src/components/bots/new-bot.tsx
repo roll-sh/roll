@@ -4,7 +4,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { DialogSheet } from "@/components/agents/ui/dialog";
 import { Menu, MenuPopup, MenuRadioGroup, MenuRadioItem, MenuTrigger } from "@/components/agents/ui/menu";
 import { viewerBots, type BotColor } from "@/lib/bots-api";
-import { faceSeeds, freeColor, botColor } from "@/lib/bot-color";
+import { faceSeeds, freeColor, botColor, seedOf } from "@/lib/bot-color";
 import { newBotDraft, uniqueHandle } from "@/lib/bot-defaults";
 import { handleFrom, handleProblem, TEMPLATES, type BotTemplate } from "@/lib/bot-templates";
 import { isExpandedPage, openTeammate, panelHref, type PanelView } from "@/lib/bots-panel";
@@ -83,13 +83,19 @@ function Form({ owner: askedOwner, onClose, onMade }: { owner?: string; onClose:
   const [handle, setHandle] = useState("");
   const [editingHandle, setEditingHandle] = useState(false);
   const [handleEdited, setHandleEdited] = useState(false);
-  const [seeds, setSeeds] = useState(() => faceSeeds(7));
+  // Faces unlike the owner's bots' (and unlike each other).
+  const takenFaces = () => team.bots.filter((b) => b.owner.toLowerCase() === owner.toLowerCase()).map((b) => seedOf(b.owner, b.handle, b.avatar));
+  const [seeds, setSeeds] = useState(() => faceSeeds(7, takenFaces()));
   const [seed, setSeed] = useState<string | null>(() => seeds[0]);
   const taken = team.bots.filter((b) => b.owner.toLowerCase() === owner.toLowerCase()).map((b) => botColor(b.owner, b.handle, b.avatar));
   // A colour none of the owner's bots has yet, until one is picked.
   const [picked, setPicked] = useState<BotColor | null>(null);
   const color = picked ?? freeColor(taken, seed ?? "new");
   const [template, setTemplate] = useState<BotTemplate["id"]>("engineer");
+  // Who it reports to, offered only when the owner has a manager and this one won't be one.
+  const managers = team.bots.filter((b) => b.owner.toLowerCase() === owner.toLowerCase() && b.can_lead);
+  const [lead, setLead] = useState<string | null>(null);
+  const reportsTo = template !== "manager" && managers.some((m) => m.handle === lead) ? lead : null;
   const [making, setMaking] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const nameField = useRef<HTMLInputElement>(null);
@@ -115,7 +121,7 @@ function Form({ owner: askedOwner, onClose, onMade }: { owner?: string; onClose:
       const h = handleEdited ? handle : await uniqueHandle(handle, free);
       if (!h || (handleEdited && !(await free(h)))) throw new Error(`@${handle} is taken in ${place.owner}. Pick another handle.`);
       const personal = place.org && !ctx?.options?.manage;
-      const bot = await viewerBots.create(place.owner, newBotDraft({ name, handle: h, seed, color, role: "", template }, ctx?.options ?? null, personal));
+      const bot = await viewerBots.create(place.owner, { ...newBotDraft({ name, handle: h, seed, color, role: "", template }, ctx?.options ?? null, personal), ...(reportsTo ? { reports_to: reportsTo } : {}) });
       addTeamBot(bot);
       onClose();
       onMade({ kind: "bot", owner: bot.owner, handle: bot.handle });
@@ -194,7 +200,7 @@ function Form({ owner: askedOwner, onClose, onMade }: { owner?: string; onClose:
             size={30}
             onPick={setSeed}
             onShuffle={() => {
-              const next = faceSeeds(7);
+              const next = faceSeeds(7, takenFaces());
               setSeeds(next);
               setSeed(next[0]);
             }}
@@ -223,6 +229,28 @@ function Form({ owner: askedOwner, onClose, onMade }: { owner?: string; onClose:
             })}
           </div>
         </Field>
+        {template !== "manager" && managers.length > 0 && (
+          <Field label="Reports to">
+            <div role="radiogroup" aria-label="Reports to" className="flex flex-wrap gap-1.5">
+              {[null, ...managers].map((m) => {
+                const on = (m?.handle ?? null) === reportsTo;
+                return (
+                  <button
+                    key={m?.id ?? "nobody"}
+                    type="button"
+                    role="radio"
+                    aria-checked={on}
+                    onClick={() => setLead(m?.handle ?? null)}
+                    className={`inline-flex h-7 items-center gap-1.5 rounded-full border pr-2.5 text-[12px] transition-colors duration-150 outline-none focus-visible:ring-2 focus-visible:ring-accent/60 ${m ? "pl-1" : "pl-2.5"} ${on ? "border-line-3 bg-fg/[0.06] text-fg" : "border-line text-muted hover:border-line-2 hover:text-fg"}`}
+                  >
+                    {m && <BotAvatar owner={m.owner} handle={m.handle} avatar={m.avatar} size={18} />}
+                    {m ? m.display_name : "Nobody"}
+                  </button>
+                );
+              })}
+            </div>
+          </Field>
+        )}
       </div>
 
       {error && (

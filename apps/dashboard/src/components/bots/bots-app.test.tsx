@@ -102,21 +102,21 @@ describe("a bot's schedules", () => {
   const rev = { owner: "acme", handle: "rev", estop: false } as import("@/lib/bots-api").BotRow;
   const made = (over: Partial<import("@/lib/bots-api").ScheduledAsk> = {}) => ({ id: "bsc_1", bot: "bot_rev", message: "List the flaky tests", cron: "0 9 * * 1-5", timezone: "UTC", enabled: true, next_run_at: T0 + 3600, last: null, note: null, created_by: "ada", created_at: T0, updated_at: T0, ...over });
 
-  it("adds one that asks on weekdays by default, then switches it off", async () => {
+  it("adds one that asks every weekday by default, then pauses it", async () => {
     bots.schedules.mockResolvedValue([]);
     bots.addSchedule.mockResolvedValue(made());
     bots.editSchedule.mockResolvedValue(made({ enabled: false, next_run_at: null }));
     render(<Schedules bot={rev} manage />);
-    await userEvent.click(await screen.findByRole("button", { name: "Add a schedule" }));
+    await userEvent.click(await screen.findByRole("button", { name: "New routine" }));
     await userEvent.type(screen.getByRole("textbox", { name: "What it's asked" }), "List the flaky tests");
-    await userEvent.click(screen.getByRole("button", { name: "Add schedule" }));
+    await userEvent.click(screen.getByRole("button", { name: "Add routine" }));
     expect(bots.addSchedule).toHaveBeenCalledWith("acme", "rev", expect.objectContaining({ message: "List the flaky tests", cron: "0 9 * * 1-5", enabled: true }));
-    expect(await screen.findByText(/Weekdays at 09:00, UTC/)).toBeInTheDocument();
+    expect(await screen.findByText(/Every weekday at 9:00/)).toBeInTheDocument();
 
     await userEvent.click(screen.getByRole("switch", { name: "On: List the flaky tests" }));
     expect(bots.editSchedule).toHaveBeenCalledWith("acme", "rev", "bsc_1", { enabled: false });
     await waitFor(() => expect(screen.getByRole("switch", { name: "On: List the flaky tests" })).toHaveAttribute("aria-checked", "false"));
-    expect(screen.getByText("Off")).toBeInTheDocument();
+    expect(screen.getByText("Paused")).toBeInTheDocument();
   });
 
   it("runs one now and links its chat", async () => {
