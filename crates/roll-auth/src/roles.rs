@@ -275,12 +275,18 @@ pub fn names_project(scope: &Scope, project: &str) -> bool {
 /// project, and nothing they don't allow asks a person instead (`ask_otherwise`). Read as data, not
 /// evaluated: anything it can't prove confined reaches further.
 pub fn confined_to(scope: &Scope, ask_otherwise: bool, project: &str) -> bool {
+    confined_within(scope, ask_otherwise, |p| p == project)
+}
+
+/// [`confined_to`] for a set of projects: every rule names only projects `inside` holds (an org's,
+/// docs/permissions.md, "Org admins"), by the same reading.
+pub fn confined_within(scope: &Scope, ask_otherwise: bool, inside: impl Fn(&str) -> bool) -> bool {
     !ask_otherwise
         && scope.0.iter().all(|r| match &r.resources {
             Resources::All => false,
             Resources::Some(sel) => sel.iter().all(|s| match s {
-                Selector::Project { project: p } => p == project,
-                Selector::Id { id, .. } => r.product == "secrets" && id == project,
+                Selector::Project { project: p } => inside(p),
+                Selector::Id { id, .. } => r.product == "secrets" && inside(id),
             }),
         })
 }

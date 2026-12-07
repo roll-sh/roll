@@ -5930,6 +5930,55 @@ async fn a_suspended_token_is_refused_at_once_and_works_again_when_resumed() {
     assert_eq!(d.call(&tok, Method::GET, "/v1/projects", None).await.0, StatusCode::OK);
 }
 
+/// docs/permissions.md, "Org admins": an org's admin lists, suspends and revokes the tokens inside
+/// the org, whoever made them; one also reaching a project outside it isn't there for them (404);
+/// they never resume (403), its owner does; losing the role ends it on the next request.
+#[tokio::test]
+async fn an_org_admin_stops_the_tokens_inside_their_org() {
+    let d = Daemon::new(50);
+    for (u, h) in [("usr_ann", "ann"), ("usr_bob", "bob"), ("usr_cat", "cat")] {
+        d.people.add(u, h);
+    }
+    let ann = roll_workspace::Actor { id: "usr_ann".into(), user: Some("usr_ann".into()), ..Default::default() };
+    let org = d.workspace.create_org(&ann, Some("usr_ann"), "acme", None).unwrap();
+    let (invite, _) = d.workspace.org_invite(&ann, "acme", None, Some("bob@acme.test"), "admin").unwrap();
+    d.workspace.answer_org_invite("usr_bob", &invite.id, true, None).unwrap();
+    let inside = d.workspace.create(&org.id, "web", "", None).unwrap().id;
+    let outside = d.workspace.create("", "ops", "", None).unwrap().id;
+    let rule = |p: &str| json!({ "product": "secrets", "resources": [{ "project": p }], "actions": { "read": "allow" } });
+    let mut made = vec![];
+    for (name, rules) in [("ci", json!([rule(&inside)])), ("wide", json!([rule(&inside), rule(&outside)]))] {
+        let (s, g) = d.as_user("usr_cat", Method::POST, "/v1/access/tokens", Some(json!({ "name": name, "rules": rules }))).await;
+        assert_eq!(s, StatusCode::CREATED, "{g}");
+        made.push(g["grant"]["id"].as_str().unwrap().to_string());
+    }
+    let (ci, wide) = (made[0].clone(), made[1].clone());
+    let at = |id: &str, what: &str| format!("/v1/access/tokens/{id}/{what}");
+
+    // bob runs acme: he sees cat's token inside it, not the one reaching further; cat doesn't run it.
+    let (s, page) = d.as_user("usr_bob", Method::GET, "/v1/access/tokens?org=acme", None).await;
+    let ids: Vec<&str> = page["tokens"].as_array().unwrap().iter().filter_map(|g| g["id"].as_str()).collect();
+    assert_eq!((s, ids), (StatusCode::OK, vec![ci.as_str()]), "{page}");
+    assert_eq!(d.as_user("usr_cat", Method::GET, "/v1/access/tokens?org=acme", None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(d.as_user("usr_bob", Method::POST, &at(&wide, "suspend"), None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(d.as_user("usr_bob", Method::DELETE, &format!("/v1/access/tokens/{wide}"), None).await.0, StatusCode::NOT_FOUND);
+
+    // He suspends it, named with the org in the audit log; he can't resume it, its owner can.
+    let (s, g) = d.as_user("usr_bob", Method::POST, &at(&ci, "suspend"), None).await;
+    assert_eq!((s, &g["suspended"]["why"], &g["suspended"]["by"]), (StatusCode::OK, &json!("org_admin"), &json!("usr_bob")), "{g}");
+    d.audit_until(&format!("/v1/access/audit?grant={ci}"), |l| l.as_array().is_some_and(|a| a.iter().any(|e| e["decision"] == "suspend" && e["args"]["by"] == "usr_bob" && e["args"]["org"] == org.id.as_str()))).await;
+    let (s, _) = d.as_user("usr_bob", Method::POST, &at(&ci, "resume"), None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert_eq!(d.as_user("usr_cat", Method::POST, &at(&ci, "resume"), None).await.0, StatusCode::OK);
+
+    // Demoted to member, the next request is a stranger's.
+    d.workspace.set_org_role(&ann, "acme", "usr_bob", "member").unwrap();
+    assert_eq!(d.as_user("usr_bob", Method::GET, "/v1/access/tokens?org=acme", None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(d.as_user("usr_bob", Method::DELETE, &format!("/v1/access/tokens/{ci}"), None).await.0, StatusCode::NOT_FOUND);
+    let (s, g) = d.as_user("usr_ann", Method::DELETE, &format!("/v1/access/tokens/{ci}"), None).await;
+    assert_eq!((s, g["revoked_at"].is_number()), (StatusCode::OK, true), "an owner revokes it: {g}");
+}
+
 /// docs/permissions.md, "Access reviews": with the policy's `reviews`, a sponsored token due for
 /// review is on its sponsor's attention list and alert feed once; confirming starts the clock
 /// again; a review missed by a quarter of the period suspends it (never revokes), with an alert;

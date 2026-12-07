@@ -13,6 +13,7 @@ import {
   BASE_REPO_PERMISSIONS,
   coversOrgRole,
   grantableOrgRoles,
+  managesOrg,
   orgsApi,
   type BaseProjectRole,
   type BaseRepoPermission,
@@ -26,12 +27,14 @@ import { confirmAction } from "../confirm-dialog";
 import { NameHint, useOwnerName } from "../code/names";
 import { btn, Connecting, CopyButton, danger, ErrorNote, input, primary, useCopy } from "../ui";
 import { useSiteHost } from "@/lib/site";
+import { OrgTokens } from "./org-tokens";
 
 /** The org-only settings sections, in the settings nav's order (`OwnerSettings`). */
 export const ORG_SECTIONS = [
   ["members", "Members"],
   ["invites", "Invitations"],
   ["base", "Base permissions"],
+  ["tokens", "Tokens"],
   ["rename", "Rename"],
   ["danger", "Delete"],
 ] as const;
@@ -79,6 +82,7 @@ export function OrgSettings({ org, onChanged }: { org: Org; onChanged: () => voi
           Open billing <ArrowUpRight className="size-3.5" strokeWidth={1.5} />
         </Link>
       </Section>
+      {managesOrg(org.role) && <OrgTokens org={org} />}
       <Rename org={org} />
       {(org.role == null || org.role === "owner") && <DeleteOrg org={org} />}
     </>

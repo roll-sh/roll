@@ -28,6 +28,7 @@ pub mod members;
 pub mod event_subs;
 pub mod events_key;
 pub mod oauth;
+mod org_admins;
 pub mod rate;
 pub mod reach;
 pub mod simulate;

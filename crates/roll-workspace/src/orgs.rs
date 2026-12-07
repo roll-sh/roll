@@ -933,6 +933,30 @@ impl Workspace {
         matches!(manages, Ok(Some(org)) if self.owners.get().is_some_and(|o| o.trusts(&org, kind, &r#ref)))
     }
 
+    /// The org `r` names (its id, its name or a name it had) and what's in it: the org itself, then
+    /// the projects in its namespace, as `org.lost` names them. With `user`, only when they're one of
+    /// its owners or admins now: whose tokens they may stop (docs/permissions.md, "Org admins").
+    /// Read on every request, never cached; `None` when there's no such org, or `user` doesn't run it.
+    pub fn org_admin_reach(&self, user: Option<&str>, r: &str) -> Result<Option<(String, Vec<String>)>> {
+        self.db.read(|c| {
+            let Some((id, _)) = locate(c, r)? else { return Ok(None) };
+            if let Some(u) = user
+                && !matches!(role_in(c, &id, u)?, Some(OrgRole::Owner | OrgRole::Admin))
+            {
+                return Ok(None);
+            }
+            Ok(Some((id.clone(), reach_of(c, &id)?)))
+        })
+    }
+
+    /// [`Workspace::org_admin_reach`] for every org `user` is an owner or admin of now, by id.
+    pub fn org_admin_reaches(&self, user: &str) -> Result<Vec<(String, Vec<String>)>> {
+        self.db.read(|c| {
+            let orgs: Vec<String> = c.query("SELECT org_id FROM org_members WHERE user_id = ? AND role IN ('owner', 'admin') ORDER BY org_id", [user], |r| r.get(0))?;
+            orgs.into_iter().map(|o| Ok((o.clone(), reach_of(c, &o)?))).collect()
+        })
+    }
+
     /// What `user` reaches of each of their orgs' roll code owners, read on every request roll
     /// code serves them (never cached).
     pub fn org_reach(&self, user: &str) -> Result<Vec<OrgReach>> {

@@ -482,7 +482,7 @@ type Grant = {
   client?: { id: string; name: string; uri?: string }; // OAuth only
   rate_per_minute?: number; // 1–100,000 requests a minute across the fleet (each node a share); absent: no limit
   sponsor?: string;      // usr_…: who answers for a grant no person owns ("Sponsors, suspending and access reviews")
-  suspended?: { at: number; why: "admin" | "person" | "review_missed" | "sponsor_offboarded"; by: string; note?: string }; // refused with 401 suspended
+  suspended?: { at: number; why: "admin" | "person" | "org_admin" | "review_missed" | "sponsor_offboarded"; by: string; note?: string }; // refused with 401 suspended
   reviewed_at?: number;  // its sponsor's last confirmation: an access review's clock
 };
 
@@ -3078,6 +3078,35 @@ again and make new tokens: disable them (docs/accounts.md, "Offboarding") to kee
 in the dashboard lists each person's tokens and connections (`GET /v1/access/tokens?user=`) beside
 "Sign out and revoke everything"; the CLI is `roll access people revoke <user> --why …`.
 
+## Org admins
+
+An org's owners and admins (docs/orgs.md) stop the tokens inside their org, so an org of 200
+people doesn't wait on roll's one admin, after Entra's administrative units (an admin role scoped to
+part of a tenant) and Agent ID's sponsors, who disable but don't re-enable
+(`crates/roll-access/src/org_admins.rs`). Decided 2026-12-06 (safest; the stopping half only):
+
+- **Inside the org** is a grant whose every rule, its temporary ones too, names only the org or a
+  project in its namespace, and that asks for nothing else: the reading of a removal's revocations
+  and roll secrets' cut-off (`roll_auth::roles::confined_within`). Which projects are the org's is
+  the workspace's (a project's owner, never a canvas), read with the person's org role on every
+  request (`Workspace::org_admin_reach`), never cached: losing the role ends it at once. A decoy
+  or a workload login is never inside.
+- **They list** them, whoever's, with `GET /v1/access/tokens?org={org}` (its name or `org_…`; the
+  same pages and filters as the rest, not `kind=workload`; `access_list_tokens`'s `org`). The
+  operator may ask too. Anyone else gets 404, as for an org they aren't in.
+- **They suspend and revoke** them (`…/suspend`, `DELETE /v1/access/tokens/{id}`, the same tools),
+  from their session or a token of theirs that may. A suspension's `why` is `org_admin`, `by` the
+  admin; its owner or sponsor is told and may resume it, as a roll admin may. A grant reaching
+  anything outside the org (another org's project, `*`, a product-wide resource) isn't there for
+  them: 404, so they don't learn it exists.
+- **Never more:** making, changing, widening, rotating and resuming stay with its owner or a roll
+  admin (an org admin's resume is 403). An admin who can stop but not grant can't raise anyone's
+  reach.
+- **Audited:** each stop's row (source `access`) names the admin (`args.by`) and the org
+  (`args.org`), a token's call included.
+- The dashboard's org settings show "Tokens in this org" to its owners and admins, with Suspend
+  and Revoke, never Resume.
+
 ## Sponsors, suspending and access reviews
 
 After Entra Agent ID's sponsors and lifecycle workflows and Okta for AI Agents' owners: an agent's
@@ -3140,8 +3169,8 @@ losing it, and is looked at again on a schedule (`crates/roll-access/src/sponsor
   covers, as it may revoke it (counted as an admin's). Anyone else gets 404.
 - `POST /v1/access/tokens/{id}/resume` (`roll token resume <id>`): it works again from its next
   request, and a sponsored grant's review clock starts again. A person's call, never a token's (no
-  MCP tool): an admin resumes any; its owner or sponsor resumes a person's suspension, and its
-  sponsor a missed review's. An admin's suspension and a sponsor's offboarding are an admin's to
+  MCP tool): an admin resumes any; its owner or sponsor resumes a person's or an org admin's
+  suspension, and its sponsor a missed review's. An admin's suspension and a sponsor's offboarding are an admin's to
   lift (403).
 - Every suspend and resume is in the audit log (source `access`, decision `suspend` or `resume`,
   who in `args.by`); roll's own suspensions write a row with `args.by: "roll"` and why. The person
@@ -3313,7 +3342,9 @@ change and roll's own clients changed with it):
   several joined by commas; `live` works now, `suspended` is stopped until resumed, a revoked one
   is `revoked` even past its expiry), `hint` (exactly that hint, `rlt_…a1b2`: a pasted token's,
   worked out by the caller; a `hint` or `q` holding a secret is a `400`), `product` and `resource`
-  (as before) and `kind=workload`. A person sees their own and those they sponsor, whatever they ask.
+  (as before), `kind=workload` and `org` (the tokens inside an org, its owners' and admins' view:
+  "Org admins"). A person sees their own and those they sponsor, whatever they ask, and with `org`
+  the org's.
   A filter on `product` can leave a page short of `limit` while `next` is set: a rule the database
   narrowed to is checked against the rules themselves.
 - **Activity** is each row's last 24 hours (this hour and the 23 before) `{allowed, denied,
