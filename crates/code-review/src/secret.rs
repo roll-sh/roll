@@ -1,6 +1,8 @@
 //! Bring-your-own provider keys at rest: AES-256-GCM under a key derived from the server's
-//! `ROLL_SECRET_KEY`, with the owner's id as associated data (a ciphertext copied to another
-//! owner doesn't decrypt). Stored as `v1:` + base64(nonce ‖ ciphertext).
+//! deployment key (`ROLL_SECRET_KEY`, or a wrapped or sealed one), with the owner's id as
+//! associated data (a ciphertext copied to another owner doesn't decrypt). Stored as `v1:` +
+//! base64(nonce ‖ ciphertext). Sealed with the current deployment key; opened with the previous and
+//! next ones too, while a rotation runs (docs/secrets.md, "Key rotation").
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -9,7 +11,7 @@ use sha2::{Digest, Sha256};
 
 #[derive(Clone)]
 pub struct Sealer {
-    cipher: Aes256Gcm,
+    ciphers: roll_keyring::Ring<Aes256Gcm>,
 }
 
 impl std::fmt::Debug for Sealer {
@@ -27,18 +29,28 @@ pub enum SecretError {
 }
 
 impl Sealer {
+    /// One deployment key alone.
     pub fn new(secret: &str) -> Result<Sealer, SecretError> {
+        Ok(Sealer { ciphers: roll_keyring::Ring::of(Sealer::cipher(secret)?) })
+    }
+
+    /// The deployment key rolld holds: its current key seals, every one opens.
+    pub fn with_keys(keys: &roll_keyring::DeploymentKeys) -> Result<Sealer, SecretError> {
+        Ok(Sealer { ciphers: keys.ring(Sealer::cipher)? })
+    }
+
+    fn cipher(secret: &str) -> Result<Aes256Gcm, SecretError> {
         if secret.trim().len() < 32 {
             return Err(SecretError::WeakKey);
         }
         let key = Sha256::digest(format!("roll-review-keys:{}", secret.trim()).as_bytes());
-        Ok(Sealer { cipher: Aes256Gcm::new_from_slice(&key).expect("32-byte key") })
+        Ok(Aes256Gcm::new_from_slice(&key).expect("32-byte key"))
     }
 
     pub fn seal(&self, owner_id: &str, plaintext: &str) -> String {
         let mut nonce = [0u8; 12];
         getrandom::fill(&mut nonce).expect("system randomness");
-        let ct = self.cipher.encrypt(Nonce::from_slice(&nonce), Payload { msg: plaintext.as_bytes(), aad: owner_id.as_bytes() }).expect("encrypt");
+        let ct = self.ciphers.sealing().encrypt(Nonce::from_slice(&nonce), Payload { msg: plaintext.as_bytes(), aad: owner_id.as_bytes() }).expect("encrypt");
         let mut out = nonce.to_vec();
         out.extend(ct);
         format!("v1:{}", base64::engine::general_purpose::STANDARD.encode(out))
@@ -51,7 +63,7 @@ impl Sealer {
             return Err(SecretError::Open);
         }
         let (nonce, ct) = raw.split_at(12);
-        let pt = self.cipher.decrypt(Nonce::from_slice(nonce), Payload { msg: ct, aad: owner_id.as_bytes() }).map_err(|_| SecretError::Open)?;
+        let pt = self.ciphers.open(|c| c.decrypt(Nonce::from_slice(nonce), Payload { msg: ct, aad: owner_id.as_bytes() }).ok()).ok_or(SecretError::Open)?;
         String::from_utf8(pt).map_err(|_| SecretError::Open)
     }
 }

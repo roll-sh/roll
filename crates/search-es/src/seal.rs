@@ -57,7 +57,9 @@ fn label(kind: &str) -> &str {
 /// Seals and opens a cluster's stored secrets, and makes the web crawler's site verification
 /// tokens ([`Sealer::site_token`]) under a key of their own.
 pub struct Sealer {
-    cipher: Aes256Gcm,
+    /// The current deployment key's seals; the previous and next ones' open too, while a rotation
+    /// runs (docs/secrets.md, "Key rotation").
+    ciphers: roll_keyring::Ring<Aes256Gcm>,
     site_key: [u8; 32],
 }
 
@@ -70,6 +72,18 @@ impl std::fmt::Debug for Sealer {
 impl Sealer {
     /// The sealer of a deployment secret (at least 32 bytes of it).
     pub fn from_secret(secret: &str) -> Option<Arc<Sealer>> {
+        let (cipher, site_key) = Sealer::derive(secret)?;
+        Some(Arc::new(Sealer { ciphers: roll_keyring::Ring::of(cipher), site_key }))
+    }
+
+    /// The deployment key's sealer: its current key seals and makes site tokens, every one opens.
+    pub fn from_keys(keys: &roll_keyring::DeploymentKeys) -> Option<Arc<Sealer>> {
+        let site_key = Sealer::derive(keys.current())?.1;
+        let ciphers = keys.ring(|k| Sealer::derive(k).map(|(c, _)| c).ok_or(())).ok()?;
+        Some(Arc::new(Sealer { ciphers, site_key }))
+    }
+
+    fn derive(secret: &str) -> Option<(Aes256Gcm, [u8; 32])> {
         if secret.trim().len() < 32 {
             return None;
         }
@@ -77,7 +91,7 @@ impl Sealer {
         let (mut key, mut site_key) = ([0u8; 32], [0u8; 32]);
         hk.expand(b"roll search: sealed cluster secrets v1", &mut key).ok()?;
         hk.expand(b"roll search: crawler site verification tokens v1", &mut site_key).ok()?;
-        Some(Arc::new(Sealer { cipher: Aes256Gcm::new(&key.into()), site_key }))
+        Some((Aes256Gcm::new(&key.into()), site_key))
     }
 
     /// The token `identity` publishes to verify `site` for the web crawler: HMAC-SHA256 of the
@@ -100,7 +114,7 @@ impl Sealer {
 
     fn seal(&self, kind: &str, plain: &str) -> String {
         let nonce: [u8; 12] = rand::random();
-        let ct = self.cipher.encrypt(Nonce::from_slice(&nonce), Payload { msg: plain.as_bytes(), aad: kind.as_bytes() }).expect("AES-GCM sealing doesn't fail");
+        let ct = self.ciphers.sealing().encrypt(Nonce::from_slice(&nonce), Payload { msg: plain.as_bytes(), aad: kind.as_bytes() }).expect("AES-GCM sealing doesn't fail");
         let mut out = nonce.to_vec();
         out.extend_from_slice(&ct);
         format!("{PREFIX}{}", STANDARD.encode(out))
@@ -123,7 +137,7 @@ impl Sealer {
             return None;
         }
         let (nonce, ct) = raw.split_at(12);
-        let plain = self.cipher.decrypt(Nonce::from_slice(nonce), Payload { msg: ct, aad: kind.as_bytes() }).ok()?;
+        let plain = self.ciphers.open(|c| c.decrypt(Nonce::from_slice(nonce), Payload { msg: ct, aad: kind.as_bytes() }).ok())?;
         String::from_utf8(plain).ok()
     }
 }

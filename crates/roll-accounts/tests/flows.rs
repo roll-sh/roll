@@ -133,7 +133,7 @@ impl Env {
             mail: MailConfig::Outbox(outbox.clone()),
             github: Some(provider(Provider::Github, "github-client", fake.clone())),
             google: Some(provider(Provider::Google, "google-client", format!("{fake}/google"))),
-            secret_key: Some(Secret::new("0123456789abcdef0123456789abcdef")),
+            secret_key: Some("0123456789abcdef0123456789abcdef".into()),
             open: false,
             // The fake SSO provider is on 127.0.0.1.
             sso_allow_private: true,
@@ -1750,20 +1750,30 @@ async fn a_person_exports_their_own_data() {
     assert_eq!(env.call(&mut b, Method::POST, "/v1/accounts/me/export", None).await.json["code"], "reauth_required");
 }
 
-/// An Ed25519 SSH key made in-process: its `.pub` line, its fingerprint, and the armored
-/// signature `ssh-keygen -Y sign -n roll-ssh-key` would make with it.
-struct SshKeyPair(ring::signature::Ed25519KeyPair, Vec<u8>);
+/// An Ed25519 SSH key made in-process (a security key's, `sk-ssh-ed25519@openssh.com`, when its
+/// third field is set): its `.pub` line, its fingerprint, and the armored signature
+/// `ssh-keygen -Y sign -n roll-ssh-key` would make with it.
+struct SshKeyPair(ring::signature::Ed25519KeyPair, Vec<u8>, bool);
+
+const SK_ED25519: &str = "sk-ssh-ed25519@openssh.com";
 
 impl SshKeyPair {
     fn new(seed: u8) -> SshKeyPair {
         use ring::signature::KeyPair as _;
         let pair = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[seed; 32]).unwrap();
         let blob = ssh_strings(&[b"ssh-ed25519", pair.public_key().as_ref()]);
-        SshKeyPair(pair, blob)
+        SshKeyPair(pair, blob, false)
+    }
+
+    fn security_key(seed: u8) -> SshKeyPair {
+        use ring::signature::KeyPair as _;
+        let pair = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[seed; 32]).unwrap();
+        let blob = ssh_strings(&[SK_ED25519.as_bytes(), pair.public_key().as_ref(), b"ssh:"]);
+        SshKeyPair(pair, blob, true)
     }
 
     fn line(&self) -> String {
-        format!("ssh-ed25519 {} ada@laptop", base64::engine::general_purpose::STANDARD.encode(&self.1))
+        format!("{} {} ada@laptop", if self.2 { SK_ED25519 } else { "ssh-ed25519" }, base64::engine::general_purpose::STANDARD.encode(&self.1))
     }
 
     fn fingerprint(&self) -> String {
@@ -1771,9 +1781,21 @@ impl SshKeyPair {
     }
 
     fn sign(&self, message: &str) -> String {
+        self.sign_touched(message, true)
+    }
+
+    /// A security key signs `SHA-256("ssh:") ‖ flags ‖ counter ‖ SHA-256(data)` (PROTOCOL.u2f),
+    /// its flags saying whether it was `touched`.
+    fn sign_touched(&self, message: &str, touched: bool) -> String {
         let digest = sha2::Sha512::digest(message.as_bytes());
         let signed = [&b"SSHSIG"[..], &ssh_strings(&[b"roll-ssh-key", b"", b"sha512", &digest])].concat();
-        let signature = ssh_strings(&[b"ssh-ed25519", self.0.sign(&signed).as_ref()]);
+        let signature = if self.2 {
+            let trailer = [u8::from(touched), 0, 0, 0, 1];
+            let data = [&Sha256::digest(b"ssh:")[..], &trailer[..], &Sha256::digest(&signed)[..]].concat();
+            [&ssh_strings(&[SK_ED25519.as_bytes(), self.0.sign(&data).as_ref()])[..], &trailer].concat()
+        } else {
+            ssh_strings(&[b"ssh-ed25519", self.0.sign(&signed).as_ref()])
+        };
         let blob = [&b"SSHSIG"[..], &1u32.to_be_bytes(), &ssh_strings(&[&self.1, b"roll-ssh-key", b"", b"sha512", &signature])].concat();
         format!("-----BEGIN SSH SIGNATURE-----\n{}\n-----END SSH SIGNATURE-----\n", base64::engine::general_purpose::STANDARD.encode(blob))
     }
@@ -1853,6 +1875,17 @@ async fn ssh_keys_sign_one_person_in_to_the_ssh_listener() {
     }
     let told = told.expect("ada is mailed").to_string();
     assert!(told.contains(&fp) && !told.contains(public_key.split(' ').nth(1).unwrap()) && !told.contains("bob"), "{told}");
+    // A security key (`sk-ssh-ed25519@openssh.com`) is added only with a proof made with a touch.
+    let sk = SshKeyPair::security_key(4);
+    let challenge = env.call(&mut ada, Method::POST, "/v1/accounts/me/ssh-keys/challenge", Some(json!({ "public_key": sk.line() }))).await.json;
+    let nonce = challenge["nonce"].as_str().unwrap().to_string();
+    assert!(challenge["command"].as_str().unwrap().ends_with("-f ~/.ssh/id_ed25519_sk"), "{challenge}");
+    let untouched = env.call(&mut ada, Method::POST, "/v1/accounts/me/ssh-keys", add(sk.line(), sk.sign_touched(&nonce, false))).await;
+    assert_eq!(untouched.json["code"], "bad_signature", "{}", untouched.json);
+    assert!(untouched.json.to_string().contains("touched"), "{}", untouched.json);
+    let made = env.call(&mut ada, Method::POST, "/v1/accounts/me/ssh-keys", add(sk.line(), sk.sign(&nonce))).await;
+    assert_eq!((made.status, made.json["kind"].as_str()), (StatusCode::CREATED, Some(SK_ED25519)), "{}", made.json);
+    assert!(env.accounts.ssh_key_person(&sk.fingerprint(), false).unwrap().is_some());
     // Proving a key is sudo mode: an old session can't start.
     env.accounts.set_sudo_window(1);
     tokio::time::sleep(Duration::from_millis(20)).await;
