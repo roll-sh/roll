@@ -1791,7 +1791,7 @@ impl SshKeyPair {
         let signed = [&b"SSHSIG"[..], &ssh_strings(&[b"roll-ssh-key", b"", b"sha512", &digest])].concat();
         let signature = if self.2 {
             let trailer = [u8::from(touched), 0, 0, 0, 1];
-            let data = [&Sha256::digest(b"ssh:")[..], &trailer, &Sha256::digest(&signed)].concat();
+            let data = [&Sha256::digest(b"ssh:")[..], &trailer[..], &Sha256::digest(&signed)[..]].concat();
             [&ssh_strings(&[SK_ED25519.as_bytes(), self.0.sign(&data).as_ref()])[..], &trailer].concat()
         } else {
             ssh_strings(&[b"ssh-ed25519", self.0.sign(&signed).as_ref()])
