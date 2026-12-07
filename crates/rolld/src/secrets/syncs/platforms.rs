@@ -12,7 +12,7 @@
 //! value or a token.
 
 use super::{bad, block_on, target};
-use roll_secrets::syncs::{Push, Resources, SyncField, SyncTarget};
+use roll_secrets::syncs::{Push, Resources, SYNC_MARK, SyncField, SyncTarget};
 use roll_secrets::{Error, Result, Value};
 use serde_json::{Value as Json, json};
 use std::time::Duration;
@@ -496,6 +496,8 @@ impl SyncTarget for Cloudflare {
 
 /// The label that marks a Secret roll writes: it never replaces one without it.
 const K8S_OWNER: (&str, &str) = ("app.kubernetes.io/managed-by", "roll-secrets");
+/// The label naming the sync whose Secret it is ([`Push::mark`]).
+const K8S_SYNC: &str = "roll.sh/sync";
 /// A Secret's largest size (Kubernetes' limit).
 const K8S_MAX: usize = 1 << 20;
 
@@ -591,7 +593,7 @@ impl SyncTarget for Kubernetes {
         let mut secret = json!({
             "apiVersion": "v1",
             "kind": "Secret",
-            "metadata": { "name": k.secret, "namespace": k.namespace, "labels": { K8S_OWNER.0: K8S_OWNER.1 }, "annotations": { "roll.sh/project": p.project, "roll.sh/environment": p.environment, "roll.sh/path": p.path } },
+            "metadata": { "name": k.secret, "namespace": k.namespace, "labels": { K8S_OWNER.0: K8S_OWNER.1, K8S_SYNC: p.mark }, "annotations": { "roll.sh/project": p.project, "roll.sh/environment": p.environment, "roll.sh/path": p.path } },
             "type": "Opaque",
             "data": data,
         });
@@ -600,9 +602,10 @@ impl SyncTarget for Kubernetes {
             let (req, verb) = if status == reqwest::StatusCode::NOT_FOUND {
                 (client.post(&base), "creating")
             } else if status.is_success() {
-                // Only a Secret roll made: never someone's own of the same name.
-                if now["metadata"]["labels"][K8S_OWNER.0] != K8S_OWNER.1 {
-                    return Err(bad(format!("{what} exists and isn't roll's (no {}={} label): pick another name", K8S_OWNER.0, K8S_OWNER.1)));
+                // Only a Secret this sync made: never someone's own, or another sync's, of that name.
+                let labels = &now["metadata"]["labels"];
+                if let Err(why) = p.claims(labels[K8S_OWNER.0] == K8S_OWNER.1, labels[K8S_SYNC].as_str()) {
+                    return Err(bad(format!("{what} {why}: pick another name")));
                 }
                 secret["metadata"]["resourceVersion"] = now["metadata"]["resourceVersion"].clone();
                 (client.put(format!("{base}/{}", k.secret)), "replacing")
@@ -894,17 +897,21 @@ impl SyncTarget for GoogleSecrets {
                 Some(key) => self.token(key, &what).await?,
                 None => p.cloud_token.ok_or_else(|| bad(format!("{what}: a federated sync signs in with roll's issuer")))?.expose().to_string(),
             };
-            let ours = |v: &Json| v["labels"][GSM_LABEL.0] == GSM_LABEL.1;
+            let ours = |v: &Json| p.claims(v["labels"][GSM_LABEL.0] == GSM_LABEL.1, v["labels"][SYNC_MARK].as_str());
             for name in p.changed {
                 let Some(v) = p.values.get(name) else { continue };
                 let id = format!("{}{name}", t.prefix);
                 let at = urlencoding::encode(&id);
                 let (status, got) = self.0.send(self.0.client.get(format!("{base}/{at}")).bearer_auth(&token), &what).await?;
-                if status.is_success() && !ours(&got) {
-                    return Err(Error::Link(format!("{what}: {id} exists and roll didn't create it (no {}={} label): roll never writes to it", GSM_LABEL.0, GSM_LABEL.1)));
+                // Someone else's (or another sync's): left alone, the rest still push.
+                if status.is_success()
+                    && let Err(why) = ours(&got)
+                {
+                    p.owned.refuse(name, format!("{id} {why}"));
+                    continue;
                 }
                 if status == reqwest::StatusCode::NOT_FOUND {
-                    let body = json!({ "replication": { "automatic": {} }, "labels": { GSM_LABEL.0: GSM_LABEL.1 } });
+                    let body = json!({ "replication": { "automatic": {} }, "labels": { GSM_LABEL.0: GSM_LABEL.1, SYNC_MARK: p.mark } });
                     let (status, got) = self.0.send(self.0.client.post(format!("{base}?secretId={at}")).bearer_auth(&token).json(&body), &what).await?;
                     if !status.is_success() {
                         return Err(Error::Link(format!("{what}: creating {id}: {status} {}", status_of(&got))));
@@ -923,7 +930,7 @@ impl SyncTarget for GoogleSecrets {
                 let at = urlencoding::encode(&id);
                 let (status, got) = self.0.send(self.0.client.get(format!("{base}/{at}")).bearer_auth(&token), &what).await?;
                 // Gone already, or someone else's: nothing of roll's to delete. Unknown: stop.
-                if status == reqwest::StatusCode::NOT_FOUND || (status.is_success() && !ours(&got)) {
+                if status == reqwest::StatusCode::NOT_FOUND || (status.is_success() && ours(&got).is_err()) {
                     continue;
                 }
                 if !status.is_success() {
@@ -1031,24 +1038,32 @@ impl SyncTarget for AzureKeyVault {
         block_on(async {
             let token = azure_token(&self.0, &self.0.client, &self.0.azure_login, p, &t.tenant, &t.client_id, t.auth.as_ref().ok().map(String::as_str), AKV_SCOPE, &what).await?;
             let token = token.as_str();
-            let ours = |v: &Json| v["tags"]["managed-by"] == "roll-secrets";
+            let ours = |v: &Json| p.claims(v["tags"]["managed-by"] == "roll-secrets", v["tags"][SYNC_MARK].as_str());
             for name in p.changed {
                 let Some(v) = p.values.get(name) else { continue };
                 let (status, got) = self.0.send(self.0.client.get(url(name, "/secrets")).bearer_auth(token), &what).await?;
-                if status.is_success() && !ours(&got) {
-                    return Err(Error::Link(format!("{what}: {name} exists and roll didn't create it (no managed-by=roll-secrets tag): roll never writes to it")));
+                // Someone else's (or another sync's): left alone, the rest still push.
+                if status.is_success()
+                    && let Err(why) = ours(&got)
+                {
+                    p.owned.refuse(name, format!("{} {why}", akv_name(name)));
+                    continue;
                 }
                 // Whether it's roll's must be known before writing: a refused read stops here.
                 if !status.is_success() && status != reqwest::StatusCode::NOT_FOUND {
                     return Err(Error::Link(format!("{what}: reading {name}: {status} {}", code_of(&got))));
                 }
-                let body = json!({ "value": v.expose(), "tags": { "managed-by": "roll-secrets" }, "contentType": "roll-secrets" });
+                let body = json!({ "value": v.expose(), "tags": { "managed-by": "roll-secrets", SYNC_MARK: p.mark }, "contentType": "roll-secrets" });
                 let mut put = self.0.send(self.0.client.put(url(name, "/secrets")).bearer_auth(token).json(&body), &what).await?;
                 // Deleted before, and kept by the vault's soft delete: recover it only if it was roll's.
                 if put.0 == reqwest::StatusCode::CONFLICT && code_of(&put.1) == "Conflict" {
                     let (status, deleted) = self.0.send(self.0.client.get(format!("{vault}/deletedsecrets/{}?{AKV_API}", urlencoding::encode(&akv_name(name)))).bearer_auth(token), &what).await?;
-                    if !status.is_success() || !ours(&deleted) {
+                    if !status.is_success() {
                         return Err(Error::Link(format!("{what}: {name} is soft-deleted and roll can't tell it was its own ({status}): roll never recovers it")));
+                    }
+                    if let Err(why) = ours(&deleted) {
+                        p.owned.refuse(name, format!("{} (soft-deleted) {why}", akv_name(name)));
+                        continue;
                     }
                     let (status, got) = self.0.send(self.0.client.post(format!("{vault}/deletedsecrets/{}/recover?{AKV_API}", urlencoding::encode(&akv_name(name)))).bearer_auth(token), &what).await?;
                     if !status.is_success() {
@@ -1062,7 +1077,7 @@ impl SyncTarget for AzureKeyVault {
             }
             for name in p.removed {
                 let (status, got) = self.0.send(self.0.client.get(url(name, "/secrets")).bearer_auth(token), &what).await?;
-                if status == reqwest::StatusCode::NOT_FOUND || (status.is_success() && !ours(&got)) {
+                if status == reqwest::StatusCode::NOT_FOUND || (status.is_success() && ours(&got).is_err()) {
                     continue;
                 }
                 if !status.is_success() {
@@ -1505,26 +1520,35 @@ impl SyncTarget for TerraformCloud {
         let base = format!("{}/workspaces/{ws}/vars", self.0.terraform);
         let api = |r: reqwest::RequestBuilder| r.bearer_auth(token).header("content-type", "application/vnd.api+json");
         block_on(async {
-            // The workspace's variables of this category, by key: (id, ours).
+            // The workspace's variables of this category, by key: (id, whose): roll's mark in the
+            // description, with this sync's (`managed by roll secrets (roll-sync <mark>)`) or alone
+            // (from before it).
             let (status, v) = self.0.send(api(self.0.client.get(&base)), &what).await?;
             if !status.is_success() {
                 return Err(Error::Link(format!("{what}: listing variables: {status}")));
             }
-            let mut have: std::collections::BTreeMap<String, (String, bool)> = Default::default();
+            let mut have: std::collections::BTreeMap<String, (String, std::result::Result<(), String>)> = Default::default();
+            let mine = format!("{TFC_MARK} ({SYNC_MARK} {})", p.mark);
             for x in v["data"].as_array().into_iter().flatten() {
                 let a = &x["attributes"];
                 if a["category"] == category.as_str()
                     && let (Some(k), Some(id)) = (a["key"].as_str(), x["id"].as_str())
                 {
-                    have.insert(k.to_string(), (id.to_string(), a["description"] == TFC_MARK));
+                    let d = a["description"].as_str().unwrap_or_default();
+                    let mark = d.strip_prefix(TFC_MARK).and_then(|m| m.strip_prefix(&format!(" ({SYNC_MARK} "))).and_then(|m| m.strip_suffix(')'));
+                    have.insert(k.to_string(), (id.to_string(), p.claims(d == TFC_MARK || mark.is_some(), mark)));
                 }
             }
             for name in p.changed {
                 let Some(v) = p.values.get(name) else { continue };
-                let attributes = json!({ "key": name, "value": v.expose(), "category": category, "sensitive": true, "description": TFC_MARK });
+                let attributes = json!({ "key": name, "value": v.expose(), "category": category, "sensitive": true, "description": mine });
                 let req = match have.get(name.as_str()) {
-                    Some((_, false)) => return Err(Error::Link(format!("{what}: {name} exists and roll didn't create it: roll never writes to it"))),
-                    Some((id, true)) => self.0.client.patch(format!("{base}/{id}")).json(&json!({ "data": { "type": "vars", "id": id, "attributes": attributes } })),
+                    // Someone else's (or another sync's): left alone, the rest still push.
+                    Some((_, Err(why))) => {
+                        p.owned.refuse(name, format!("{name} {why}"));
+                        continue;
+                    }
+                    Some((id, Ok(()))) => self.0.client.patch(format!("{base}/{id}")).json(&json!({ "data": { "type": "vars", "id": id, "attributes": attributes } })),
                     None => self.0.client.post(&base).json(&json!({ "data": { "type": "vars", "attributes": attributes } })),
                 };
                 let (status, _) = self.0.send(api(req), &what).await?;
@@ -1533,7 +1557,7 @@ impl SyncTarget for TerraformCloud {
                 }
             }
             for name in p.removed {
-                let Some((id, true)) = have.get(name.as_str()) else { continue };
+                let Some((id, Ok(()))) = have.get(name.as_str()) else { continue };
                 let (status, _) = self.0.send(api(self.0.client.delete(format!("{base}/{id}"))), &what).await?;
                 if !status.is_success() && status != reqwest::StatusCode::NOT_FOUND {
                     return Err(Error::Link(format!("{what}: deleting {name}: {status}")));
@@ -2300,9 +2324,11 @@ impl SyncTarget for SecretsManager {
         block_on(async {
             let (status, described) = self.0.send(call("DescribeSecret", json!({ "SecretId": t.secret_name })), &what).await?;
             if status.is_success() {
-                let ours = described["Tags"].as_array().into_iter().flatten().any(|g| g["Key"] == SM_TAG.0 && g["Value"] == SM_TAG.1);
-                if !ours {
-                    return Err(Error::Link(format!("{what}: the secret exists and roll didn't create it (no {}={} tag): roll never replaces it", SM_TAG.0, SM_TAG.1)));
+                let tags = described["Tags"].as_array().into_iter().flatten();
+                let managed = tags.clone().any(|g| g["Key"] == SM_TAG.0 && g["Value"] == SM_TAG.1);
+                let mark = tags.clone().find(|g| g["Key"] == SYNC_MARK).and_then(|g| g["Value"].as_str());
+                if let Err(why) = p.claims(managed, mark) {
+                    return Err(Error::Link(format!("{what}: the secret {why}")));
                 }
                 let (status, v) = self.0.send(call("PutSecretValue", json!({ "SecretId": t.secret_name, "SecretString": secret.as_str() })), &what).await?;
                 if !status.is_success() {
@@ -2336,7 +2362,7 @@ impl SyncTarget for SecretsManager {
                 "Name": t.secret_name,
                 "SecretString": secret.as_str(),
                 "Description": format!("roll secrets: {} {}", p.environment, p.path),
-                "Tags": [{ "Key": SM_TAG.0, "Value": SM_TAG.1 }],
+                "Tags": [{ "Key": SM_TAG.0, "Value": SM_TAG.1 }, { "Key": SYNC_MARK, "Value": p.mark }],
             });
             if let Some(k) = &t.kms_key_id {
                 body["KmsKeyId"] = json!(k);
@@ -2676,7 +2702,7 @@ impl SyncTarget for AzureAppConfig {
         // No label is `%00`, App Configuration's null label.
         let label = t.label.as_deref().map(|l| urlencoding::encode(l).into_owned()).unwrap_or_else(|| "%00".into());
         let url = |name: &str| format!("{store}/kv/{}?label={label}&{AAC_API}", urlencoding::encode(&format!("{}{name}", t.prefix)));
-        let ours = |v: &Json| v["tags"]["managed-by"] == "roll-secrets";
+        let ours = |v: &Json| p.claims(v["tags"]["managed-by"] == "roll-secrets", v["tags"][SYNC_MARK].as_str());
         block_on(async {
             let token = azure_token(h, &h.client, &h.azure_login, p, &t.tenant, &t.client_id, t.auth.as_ref().ok().map(String::as_str), &aac_scope(&t.store), &what).await?;
             let token = token.as_str();
@@ -2684,13 +2710,17 @@ impl SyncTarget for AzureAppConfig {
                 let Some(v) = p.values.get(name) else { continue };
                 // Whether it's roll's must be known before writing: a refused read stops here.
                 let (status, got) = h.send(h.client.get(url(name)).bearer_auth(token), &what).await?;
-                if status.is_success() && !ours(&got) {
-                    return Err(Error::Link(format!("{what}: {}{name} exists and roll didn't create it (no managed-by=roll-secrets tag): roll never writes to it", t.prefix)));
+                // Someone else's (or another sync's): left alone, the rest still push.
+                if status.is_success()
+                    && let Err(why) = ours(&got)
+                {
+                    p.owned.refuse(name, format!("{}{name} {why}", t.prefix));
+                    continue;
                 }
                 if !status.is_success() && status != reqwest::StatusCode::NOT_FOUND {
                     return Err(Error::Link(format!("{what}: reading {}{name}: {status} {}", t.prefix, aac_code(&got))));
                 }
-                let body = json!({ "value": v.expose(), "tags": { "managed-by": "roll-secrets" } });
+                let body = json!({ "value": v.expose(), "tags": { "managed-by": "roll-secrets", SYNC_MARK: p.mark } });
                 let put = h.client.put(url(name)).bearer_auth(token).header("content-type", "application/vnd.microsoft.appconfig.kv+json").body(serde_json::to_vec(&body).expect("JSON"));
                 let (status, got) = h.send(put, &what).await?;
                 if !status.is_success() {
@@ -2700,7 +2730,7 @@ impl SyncTarget for AzureAppConfig {
             for name in p.removed {
                 let (status, got) = h.send(h.client.get(url(name)).bearer_auth(token), &what).await?;
                 // Gone already, or someone else's: nothing of roll's to delete.
-                if status == reqwest::StatusCode::NOT_FOUND || (status.is_success() && !ours(&got)) {
+                if status == reqwest::StatusCode::NOT_FOUND || (status.is_success() && ours(&got).is_err()) {
                     continue;
                 }
                 if !status.is_success() {
@@ -2859,12 +2889,13 @@ impl SyncTarget for VaultKv {
             let metadata = format!("{base}/v1/{}/metadata/{}", v.mount, v.path);
             let (status, got) = h.send(with(h.client.get(&metadata), Some(token.as_str())), &what).await?;
             if status.is_success() {
-                if got["data"]["custom_metadata"][VAULT_MARK.0] != VAULT_MARK.1 {
-                    return Err(Error::Link(format!("{what}: the secret exists and roll didn't create it (no {}={} custom metadata): roll never replaces it", VAULT_MARK.0, VAULT_MARK.1)));
+                let meta = &got["data"]["custom_metadata"];
+                if let Err(why) = p.claims(meta[VAULT_MARK.0] == VAULT_MARK.1, meta[SYNC_MARK].as_str()) {
+                    return Err(Error::Link(format!("{what}: the secret {why}")));
                 }
             } else if status == reqwest::StatusCode::NOT_FOUND {
                 // Marked first: a write that fails after it leaves a secret roll still knows as its own.
-                let mark = json!({ "custom_metadata": { VAULT_MARK.0: VAULT_MARK.1, "roll-environment": p.environment, "roll-path": p.path } });
+                let mark = json!({ "custom_metadata": { VAULT_MARK.0: VAULT_MARK.1, SYNC_MARK: p.mark, "roll-environment": p.environment, "roll-path": p.path } });
                 let (status, _) = h.send(with(h.client.post(&metadata), Some(token.as_str())).json(&mark), &what).await?;
                 if !status.is_success() {
                     return Err(Error::Link(format!("{what}: marking it roll's: {status}")));
@@ -3048,6 +3079,9 @@ mod tests {
         push_names(t, target, credentials, aws, ("NEW", "v-123"), "OLD", "OLD").await.0
     }
 
+    /// The pushing sync's mark ([`Push::mark`]).
+    const MARK: &str = "0123456789abcdef0123456789abcdef";
+
     /// Check `target`, then push `set` (changed) and remove `gone`, as a sync that made `made`.
     async fn push_names(t: Arc<dyn SyncTarget>, target: Json, credentials: &[(&str, &str)], aws: Option<roll_secrets::aws::Session>, set: (&str, &str), gone: &str, made: &str) -> (Result<()>, Arc<roll_secrets::syncs::Owned>) {
         let credentials: BTreeMap<String, Value> = credentials.iter().map(|(k, v)| (k.to_string(), Value::new(v.to_string()))).collect();
@@ -3073,6 +3107,7 @@ mod tests {
                 aws: aws.as_ref(),
                 cloud_token: None,
                 owned: &held,
+                mark: MARK,
             };
             t.push(&target, &p)
         })
@@ -3598,7 +3633,7 @@ mod tests {
                 let values = BTreeMap::from([("THEIRS".to_string(), Value::new("v-123".to_string()))]);
                 let creds = BTreeMap::from([("AZURE_SECRET".to_string(), Value::new("fake-client-secret".to_string()))]);
                 let changed = vec!["THEIRS".to_string()];
-                let p = Push { sync: "syn_1", project: "prj_1", resources: &BTreeSet::new(), environment: "production", path: "/", digest: "d", at: 0, values: &values, changed: &changed, removed: &[], secret: None, credentials: &creds, aws: None, cloud_token: None, owned: &Default::default() };
+                let p = Push { sync: "syn_1", project: "prj_1", resources: &BTreeSet::new(), environment: "production", path: "/", digest: "d", at: 0, values: &values, changed: &changed, removed: &[], secret: None, credentials: &creds, aws: None, cloud_token: None, owned: &Default::default(), mark: MARK };
                 AzureAppConfig(guarded(&base)).push(&t, &p)
             }
         })
