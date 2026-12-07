@@ -15,10 +15,12 @@
 //! and a connector's sync fails.
 
 use crate::control::{Control, ControlError, Result};
+use crate::store::StreamWakeRow;
+use search_es::xpack::entsearch::sync::stream;
 use async_trait::async_trait;
 use futures::future::BoxFuture;
 use search_es::EsRequest;
-use search_es::xpack::entsearch::sync::stream::{Batch, LINK_HEADER, Link, Read, Record, Start};
+use search_es::xpack::entsearch::sync::stream::{Batch, LINK_HEADER, Link, Read, Record, Start, positions};
 /// What rolld implements and returns (its crate doesn't name search-es).
 pub use search_es::xpack::entsearch::sync::stream::{Failure, RollStreams};
 use serde::Deserialize;
@@ -206,6 +208,116 @@ impl Control {
     }
 }
 
+/// A failed wake's rows are looked at again this much later (ms).
+const WAKE_RETRY_MS: i64 = 60_000;
+
+/// The ends (`p:end,…`) a wake was for.
+fn ends_key(ends: &[(i32, i64, i64)]) -> String {
+    let mut e: Vec<(i32, i64)> = ends.iter().map(|&(p, _, end)| (p, end)).collect();
+    e.sort_unstable();
+    e.iter().map(|(p, end)| format!("{p}:{end}")).collect::<Vec<_>>().join(",")
+}
+
+impl Control {
+    /// As cluster `cluster` unloads: keeps its linked `roll_stream` connectors (link, cursor, when
+    /// their schedule fires next) in the catalog, so [`Self::wake_for_streams`] knows when it has
+    /// something to read.
+    pub(crate) async fn note_stream_wakes(&self, cluster: &search_es::cluster::Cluster, st: &search_es::meta::ClusterState) {
+        let Ok(c) = self.get(&cluster.name).await else { return };
+        let rows: Vec<StreamWakeRow> = stream::wakes(cluster, st)
+            .into_iter()
+            .map(|w| StreamWakeRow {
+                connector: w.connector,
+                stream: w.link.stream,
+                topic: w.link.topic,
+                maker: w.link.maker,
+                cursor: w.cursor.unwrap_or_default(),
+                start: if w.start == Start::Latest { "latest" } else { "earliest" }.into(),
+                crons: serde_json::to_string(&w.crons).unwrap_or_else(|_| "[]".into()),
+                due_at: Some(w.due),
+                woke_for: None,
+            })
+            .collect();
+        if let Err(e) = self.store.put_stream_wakes(&c.id, &rows).await {
+            tracing::warn!(cluster = c.name, error = %e, "recording a search cluster's stream connectors failed");
+        }
+    }
+
+    /// Cluster `name` loaded: its scheduler runs its stream connectors itself.
+    pub(crate) async fn pause_stream_wakes(&self, name: &str) {
+        let Ok(c) = self.get(name).await else { return };
+        if let Err(e) = self.store.pause_stream_wakes(&c.id).await {
+            tracing::warn!(cluster = name, error = %e, "pausing a search cluster's stream wakes failed");
+        }
+    }
+
+    /// Wakes a sleeping cluster when a linked topic has records past its connector's cursor, as the
+    /// connector's schedule fires (every `job_wake_interval`, with the other background jobs). Each
+    /// due row asks roll streams where the topic's partitions end (its offsets route: open logs and
+    /// the chunk index, no partition opened) as the connector's maker, and wakes the cluster only
+    /// when a read from the cursor would get records ([`stream::has_news`]) and the same ends
+    /// didn't wake it before with its cursor still unmoved, so a sync that reads nothing (a cursor
+    /// past the end, records retention dropped) never wakes it in a loop. The wake is an ordinary
+    /// load, billed as loaded time; the cluster sleeps again after its idle timeout (stream syncs
+    /// aren't use).
+    pub(crate) async fn wake_for_streams(&self) {
+        let now = crate::meter::now_ms();
+        let due = match self.store.due_stream_wakes(now).await {
+            Ok(d) => d,
+            Err(e) => {
+                tracing::warn!(error = %e, "listing due stream connectors of sleeping search clusters failed");
+                return;
+            }
+        };
+        let Ok(hub) = self.streams.get() else { return };
+        let mut by_cluster: BTreeMap<String, Vec<StreamWakeRow>> = BTreeMap::new();
+        for (id, row) in due {
+            by_cluster.entry(id).or_default().push(row);
+        }
+        for (id, rows) in by_cluster {
+            let Ok(c) = self.get(&id).await else { continue };
+            // Another node's to wake, or loaded: its rows stay due for whoever may.
+            if !self.may_wake(&c) {
+                continue;
+            }
+            let mut news = Vec::new();
+            for r in &rows {
+                let crons: Vec<String> = serde_json::from_str(&r.crons).unwrap_or_default();
+                let later = stream::next_look(&crons, now).unwrap_or(now + WAKE_RETRY_MS);
+                let start = if r.start == "latest" { Start::Latest } else { Start::Earliest };
+                let cursor = Some(r.cursor.as_str()).filter(|c| !c.is_empty());
+                let found = match hub.ends(&r.maker, &r.stream, &r.topic).await {
+                    Ok(ends) if stream::has_news(cursor, start, &ends) => Some(ends_key(&ends)).filter(|k| r.woke_for.as_deref() != Some(k)),
+                    Ok(_) => None,
+                    Err(e) => {
+                        tracing::debug!(cluster = c.name, connector = r.connector, error = e.message(), "reading a linked topic's end offsets failed");
+                        None
+                    }
+                };
+                match found {
+                    Some(k) => news.push((r, k)),
+                    None => {
+                        let _ = self.store.set_stream_wake(&c.id, &r.connector, Some(later), r.woke_for.as_deref()).await;
+                    }
+                }
+            }
+            if news.is_empty() {
+                continue;
+            }
+            // Recorded before the load (which pauses the rows): the same ends never wake it again
+            // unless its cursor moves.
+            for (r, k) in &news {
+                let _ = self.store.set_stream_wake(&c.id, &r.connector, None, Some(k)).await;
+            }
+            if !self.wake_for_jobs(&c).await {
+                for (r, _) in &news {
+                    let _ = self.store.set_stream_wake(&c.id, &r.connector, Some(now + WAKE_RETRY_MS), r.woke_for.as_deref()).await;
+                }
+            }
+        }
+    }
+}
+
 /// Stream `stream`'s id (by id or name) when it has topic `topic` (rolld's: the broker's catalog).
 pub type ResolveFn = Arc<dyn Fn(&str, &str) -> std::result::Result<String, Failure> + Send + Sync>;
 /// Whether a maker may read stream `stream` now (rolld's: roll-access). Blocking.
@@ -294,6 +406,27 @@ impl Routed {
         }
     }
 
+    /// Where each partition of `topic` stands, (partition, log start, end), from roll streams'
+    /// offsets route (`GET /v1/streams/{s}/topics/{t}/offsets`: open logs and the chunk index, no
+    /// partition opened; on a fleet, on the stream's owner), once `reaches` says `maker` still reads
+    /// the stream.
+    pub async fn ends(&self, maker: &str, stream: &str, topic: &str) -> std::result::Result<Vec<(i32, i64, i64)>, Failure> {
+        if !RollStreams::reaches(self, maker, stream).await {
+            return Err(Failure::Refused("whoever linked this connector may no longer read the stream".into()));
+        }
+        let (status, body) = self.get(format!("/v1/streams/{}/topics/{}/offsets", enc(stream), enc(topic)), 1 << 20).await?;
+        if !(200..300).contains(&status) {
+            return Err(Self::refusal(status, &body));
+        }
+        let v: Value = serde_json::from_slice(&body).map_err(|e| Failure::Unavailable(format!("the stream's answer doesn't parse: {e}")))?;
+        let mut out = Vec::new();
+        for p in v["partitions"].as_array().into_iter().flatten() {
+            let (Some(n), Some(start), Some(end)) = (p["partition"].as_i64(), p["log_start_offset"].as_i64(), p["end_offset"].as_i64()) else { continue };
+            out.push((n as i32, start, end));
+        }
+        Ok(out)
+    }
+
     /// Whether `acting` may read `topic` of `stream` through its records route now (the
     /// operator's own request: always).
     pub async fn may_link(&self, acting: Option<&(String, bool)>, stream: &str, topic: &str) -> bool {
@@ -358,13 +491,7 @@ impl RollStreams for Routed {
             return Err(Self::refusal(status, &body));
         }
         let view: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-        let given: BTreeMap<i32, i64> = r
-            .cursor
-            .iter()
-            .flat_map(|c| c.split(','))
-            .filter_map(|x| x.split_once('.'))
-            .filter_map(|(p, o)| Some((p.parse().ok()?, o.parse().ok()?)))
-            .collect();
+        let given = positions(r.cursor.as_deref());
         // Where each partition stands: the cursor's, else where a read with this cursor starts it.
         let mut at = BTreeMap::new();
         let mut ends = BTreeMap::new();

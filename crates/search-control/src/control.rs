@@ -1299,25 +1299,31 @@ impl Control {
                     Err(e) => tracing::warn!(error = %e, "listing search clusters with due jobs failed"),
                 }
                 c.wake_for_suggestions().await;
+                c.wake_for_streams().await;
             }
         });
     }
 
-    async fn wake_for_jobs(&self, c: &SearchCluster) {
+    /// Wakes sleeping cluster `c` here, if this node is the one to (billed as loaded time, as any
+    /// load is). Whether it loaded.
+    pub(crate) async fn wake_for_jobs(&self, c: &SearchCluster) -> bool {
         // At its spend cap its jobs wait (still due) until the cap lifts.
-        if c.spend_capped_at.is_some() || self.node.get_loaded(&c.name).is_some() || self.wakes.is_deleting(&c.name) {
-            return;
-        }
-        if let Some(l) = self.cluster_leases()
-            && l.cluster().preferred(&crate::cluster::key(&c.name)).is_none_or(|n| n.id != l.cluster().node_id())
-        {
-            return;
+        if !self.may_wake(c) {
+            return false;
         }
         if let Err(e) = self.node.open(spec_for(c)).await {
             // Tried again a minute on, not every pass.
             tracing::info!(cluster = c.name, error = %e, "waking a search cluster for its due jobs failed");
             self.note_wake_at(&c.name, Some(crate::meter::now_ms() + 60_000)).await;
+            return false;
         }
+        true
+    }
+
+    /// Whether sleeping cluster `c` is this node's to wake now: not at its spend cap, not loaded
+    /// or being deleted, and (on a fleet) placed here.
+    pub(crate) fn may_wake(&self, c: &SearchCluster) -> bool {
+        c.spend_capped_at.is_none() && self.node.get_loaded(&c.name).is_none() && !self.wakes.is_deleting(&c.name) && self.wakes_here(&c.name)
     }
 
     /// Whether this node is the one to wake sleeping cluster `name` for its background work:
