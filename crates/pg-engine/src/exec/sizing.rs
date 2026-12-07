@@ -827,12 +827,31 @@ fn option(opts: &[String], name: &str) -> Option<String> {
     })
 }
 
-/// A table's fillfactor (percent). (Read per row a load writes: `option`'s value without
-/// its copy.)
+/// A table's fillfactor (percent). (Read per row a load or an UPDATE past the model writes:
+/// the last options read on this thread and their answer are kept, compared by their text,
+/// so an ALTER TABLE ... SET or RESET is read at once.)
 pub fn heap_fillfactor(t: &Table) -> usize {
-    // (Each row past the model asks: another option is passed over by its first bytes, not
-    // split and trimmed.)
-    t.options
+    if t.options.is_empty() {
+        return 100;
+    }
+    thread_local! {
+        static LAST: std::cell::RefCell<(Vec<String>, usize)> = const { std::cell::RefCell::new((Vec::new(), 100)) };
+    }
+    if let Some(ff) = LAST.with(|l| {
+        let l = l.borrow();
+        (l.0 == t.options).then_some(l.1)
+    }) {
+        return ff;
+    }
+    let ff = fillfactor_of(&t.options);
+    LAST.with(|l| *l.borrow_mut() = (t.options.clone(), ff));
+    ff
+}
+
+/// `heap_fillfactor` of table options `options`.
+fn fillfactor_of(options: &[String]) -> usize {
+    // (Another option is passed over by its first bytes, not split and trimmed.)
+    options
         .iter()
         .find_map(|o| {
             if !o.trim_start().as_bytes().get(..10).is_some_and(|k| k.eq_ignore_ascii_case(b"fillfactor")) {

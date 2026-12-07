@@ -378,7 +378,8 @@ impl Lps {
         // `full` is laid out again in slot order (a version at a time would move the last
         // whole one into each freed place, and look for its slot).
         let old = std::mem::take(&mut self.full);
-        let mut keep = Vec::new();
+        // (At most what was there: no growing a version at a time.)
+        let mut keep = Vec::with_capacity(old.len());
         for s in &mut self.slots {
             if s.tag() != T_FULL {
                 continue;
@@ -394,6 +395,11 @@ impl Lps {
             }
             *s = Slot::of(T_FULL, keep.len() as u64);
             keep.push(t);
+        }
+        // (The versions that took their small form release their room: most of the page's,
+        // once every snapshot sees its writers.)
+        if keep.len() < keep.capacity() / 2 {
+            keep.shrink_to_fit();
         }
         self.full = keep;
         if oldest == u64::MAX {
