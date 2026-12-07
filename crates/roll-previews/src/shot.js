@@ -87,6 +87,18 @@ listeners.add((m) => {
   else if (m.method === "Network.responseReceived" && p.response?.status >= 400) keep(failed, `${p.response.status} ${p.response.url}`);
   else if (m.method === "Network.loadingFailed" && !p.canceled) keep(failed, `${p.errorText} ${p.requestId}`);
 });
+// The page's requests still unanswered, by id: when each was sent (an event stream's never ends,
+// so it isn't one). A flow's wait that ran out while one sent in the last 10 s was still out is
+// timing, tried once more; on a page at rest, the step can't run (docs/previews.md, "A flow that
+// fails only on timing is replayed once more").
+const unanswered = new Map();
+listeners.add((m) => {
+  const p = m.params || {};
+  if (m.method === "Network.requestWillBeSent" && p.type !== "EventSource") {
+    if (unanswered.size >= 1000) unanswered.delete(unanswered.keys().next().value);
+    unanswered.set(p.requestId, Date.now());
+  } else if (m.method === "Network.loadingFinished" || m.method === "Network.loadingFailed") unanswered.delete(p.requestId);
+});
 // Every check below runs in a world of its own (an isolated world, as an extension's content
 // scripts do): the page's DOM, but none of its JavaScript, so its code can't replace JSON,
 // String, PerformanceObserver or axe and report what it likes. Without that world, no check.
@@ -519,29 +531,36 @@ const step = async (sessionId, s, until) => {
   return "a step roll doesn't know";
 };
 // One step of a flow: its element waited for (5 s at most), then done as a state's step is. A
-// typed step without its value is never typed.
+// typed step without its value is never typed. What stopped it, if anything: {why, waited}
+// (`waited`: what it waited for never came, an element or an assertion).
 const flowStep = async (sessionId, s, until) => {
   const target = typeof s.click === "string" ? s.click : Array.isArray(s.type) ? s.type[0] : Array.isArray(s.press) ? s.press[0] : null;
+  let came = true;
   if (typeof target === "string") {
     const by = Math.min(until, Date.now() + 5000);
+    came = false;
     while (Date.now() < by) {
       const r = await checkIn({ expression: `!!document.querySelector(${JSON.stringify(target)})`, returnByValue: true }, sessionId).catch(() => null);
-      if (r?.result?.value === true) break;
+      if (r?.result?.value === true) {
+        came = true;
+        break;
+      }
       await sleep(100);
     }
   }
-  if (typeof s.click === "string") return step(sessionId, { click: s.click }, until);
-  if (Array.isArray(s.type) && s.type.length === 2) return typeof s.type[1] === "string" ? step(sessionId, { type: s.type }, until) : `type ${s.type[0]}: its value wasn't kept; give one in the flow`;
+  const said = (why) => (why ? { why, waited: !came } : null);
+  if (typeof s.click === "string") return said(await step(sessionId, { click: s.click }, until));
+  if (Array.isArray(s.type) && s.type.length === 2) return said(typeof s.type[1] === "string" ? await step(sessionId, { type: s.type }, until) : `type ${s.type[0]}: its value wasn't kept; give one in the flow`);
   if (Array.isArray(s.press) && s.press.length === 2 && typeof s.press[0] === "string") {
     const r = await checkIn({ expression: `(() => { const el = document.querySelector(${JSON.stringify(s.press[0])}); if (!el) return false; el.focus(); return true; })()`, returnByValue: true }, sessionId).catch(() => null);
-    return r?.result?.value === true ? step(sessionId, { press: s.press[1] }, until) : `press ${s.press[0]}: nothing matched`;
+    return said(r?.result?.value === true ? await step(sessionId, { press: s.press[1] }, until) : `press ${s.press[0]}: nothing matched`);
   }
   if (typeof s.scroll === "number") {
     await checkIn({ expression: `scrollTo(0, ${Math.max(0, Math.min(Math.floor(s.scroll), 100000))})`, returnByValue: true }, sessionId).catch(() => null);
     await sleep(150);
     return null;
   }
-  if (typeof s.wait === "number") return step(sessionId, { wait: s.wait }, until);
+  if (typeof s.wait === "number") return said(await step(sessionId, { wait: s.wait }, until));
   // An assertion: waited for up to 5 s (the page may still be answering the step before), then
   // failed. Its words and selector go in as JSON string literals, only ever compared.
   const holds = ASSERTS.find(([k]) => typeof s[k] === "string");
@@ -556,9 +575,9 @@ const flowStep = async (sessionId, s, until) => {
     }
     if (got?.result?.value === true) return null;
     const now = k === "path" ? await checkIn({ expression: "location.pathname", returnByValue: true }, sessionId).catch(() => null) : null;
-    return said(s[k], String(now?.result?.value ?? "").slice(0, 100));
+    return { why: said(s[k], String(now?.result?.value ?? "").slice(0, 100)), waited: true };
   }
-  return "a step roll doesn't know";
+  return { why: "a step roll doesn't know", waited: false };
 };
 // A flow's assertions: [key, the check's expression for its JSON-quoted value, what a failure says].
 // Shown means it has a box (`display: none` and detached aren't).
@@ -569,15 +588,23 @@ const ASSERTS = [
   ["absent", (sel) => `!(${SHOWN(sel)})`, (sel) => `absent ${sel}: still shown`],
   ["path", (p) => `location.pathname === ${p}`, (p, now) => `path is ${p}: it's ${now}`],
 ];
+// Whether the page is still loading: a request it sent in the last 10 s unanswered, or its
+// document not loaded yet (or unreadable: a page between documents).
+const loading = async (sessionId) => {
+  const now = Date.now();
+  if ([...unanswered.values()].some((at) => now - at < 10000)) return true;
+  const r = await checkIn({ expression: "document.readyState", returnByValue: true }, sessionId).catch(() => null);
+  return r?.result?.value !== "complete";
+};
 // Whether the page is still on the preview's origin (a flow's page may have left it).
 const onOrigin = async (sessionId) => {
   const here = await checkIn({ expression: "location.origin", returnByValue: true }, sessionId).catch(() => null);
   return here?.result?.value === new URL(process.env.URL).origin;
 };
 // A flow's replay ($FLOWS' `live`: {name, i, shots, until, failed}) on from where it is to its
-// `k`th checkpoint: null, or what stopped it ({why, at}: `at` the step that failed, 1 on, of its
-// steps as listed; none where roll stopped it before a value to give). Its 20 s are the whole
-// flow's.
+// `k`th checkpoint: null, or what stopped it ({why, at, timing}: `at` the step that failed, 1 on,
+// of its steps as listed, none where roll stopped it before a value to give; `timing`: its 20 s
+// ran out, or a wait did while the page was still loading). Its 20 s are the whole flow's.
 const replayFlow = async (sessionId, flow, live, k) => {
   const steps = (Array.isArray(flow.steps) ? flow.steps : []).slice(0, 30);
   while (live.i < steps.length) {
@@ -587,11 +614,11 @@ const replayFlow = async (sessionId, flow, live, k) => {
       if (++live.shots >= k) return null;
       continue;
     }
-    if (Date.now() > live.until) return { why: "its 20 s were up", at };
+    if (Date.now() > live.until) return { why: "its 20 s were up", at, timing: true };
     // Never a step on a page another origin serves (a link away, a redirect).
     if (!(await onOrigin(sessionId))) return { why: "the page left the preview's origin", at };
     const failed = await flowStep(sessionId, s || {}, live.until);
-    if (failed) return { why: failed, at };
+    if (failed) return { why: failed.why, at, timing: Date.now() >= live.until || (failed.waited && (await loading(sessionId))) };
     await sleep(150);
   }
   return { why: typeof flow.stop === "string" ? flow.stop.slice(0, 200) : "its steps ended before this checkpoint", at: null };
@@ -1106,6 +1133,7 @@ const tryIt = async (sessionId) => {
     }
     if (stepFailed) page.step = stepFailed;
     if (stepFailed && stepAt) page.step_at = stepAt;
+    if (stepFailed && stepAt && flowAt && live?.failed?.timing) page.timing = true;
     if (stepMs != null) page.step_ms = stepMs;
     // The same checks as the first page's, each bounded in time.
     const value = async (expression, wait) => {

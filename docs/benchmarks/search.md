@@ -457,8 +457,71 @@ second).
   merge. This is a backlog that clears, not unbounded growth: the quiet bench found 11 segments
   29 s after the writes stopped. Repro: `RATE=34000 CHECKPOINTS_GIB=1 SKIP_COLD=1 EXTRA="--stats-file …"`
   `scripts/bench-search-size.sh`, then read the stats file's `reserved` and `merging` while
-  `_stats`' `merges.total` stops moving. The fix is in "Next".
+  `_stats`' `merges.total` stops moving. Fixed: "Small merges beside a large one" below.
 - `_count` matched the acknowledged documents in every run, and nothing failed.
+
+#### Small merges beside a large one
+
+The fix for the stall above. An eighth of the merge memory is now kept for small merges (those
+reserving at most half of it), and a natural merge is planned to fit the other seven eighths
+(architecture.md, "Write path"): BP is left out when its phase doesn't fit, and the spill
+streams keep less in memory when the writer's doesn't. Large merges start only within those
+seven eighths, or alone among large merges; small ones start in their own room whatever the
+large ones hold. On this node that is 448 MiB for large merges and 64 MiB kept for merges of
+32 MiB or less (a first-tier merge here reserves 12–35 MiB).
+
+The same paced run, once, from `main` with #2133 plus this change (`640e37bc05`), against the
+two paced runs above:
+
+| | paced 34,000 (1), before | paced 34,000 (2), before | paced 34,000, after |
+| --- | ---: | ---: | ---: |
+| documents, indexing time | 7.2M, 210 s | 7.2M, 210 s | 7.2M, 210 s |
+| docs/s | 33,881 | 34,071 | 34,071 |
+| foreign cores (mean), load | 1.65, 20–39 | 1.8, 33–55 | 2.6, 30–157 |
+| most reserved at once (limit 512 MiB) | not recorded | 511 MiB | 452 MiB |
+| longest time with no merge finishing (5 s samples) | **55 s, to the end of indexing** | 5 s | 5 s |
+| merges finished while indexing | 84 | 104 | 113 |
+| segments past the first minute | **14–305** | 10–56 | 13–41 |
+| segments at the 1 GiB checkpoint | **314** | 26 | 29 |
+| `text_match` p50, 1 client, checkpoint / quiet | **36.3** / 3.8 ms | 4.5 / 2.7 ms | 4.6 / 1.7 ms |
+| `filter_count` p50, 1 client, checkpoint / quiet | 16.6 / 3.4 ms | 4.1 / 3.9 ms | 5.1 / 2.5 ms |
+| anonymous memory, peak | 1,538 MiB | 970 MiB | 1,108 MiB |
+| merges written without BP to fit | 0 | 0 | 1 (5,190,470 documents) |
+
+- **The merge that stalled run (1) ran beside the small ones.** Run (1)'s stall began at 155 s,
+  when a merge of about 5.2M documents started. The after run reached the same merge at about
+  170 s: 5,190,470 documents. Its BP phase (768 MiB of forward index, plus 44 bytes a
+  document) didn't fit the 448 MiB, so it was planned without BP and reserved 399–415 MiB.
+  While it ran, `merges_total` went from 90 to 113 and segments stayed at 18–30.
+- **Within the limit.** The most reserved at any one-second check was 452 MiB: the large
+  merges' 448 MiB at most, plus small ones. `_count` matched the 7,155,000 acknowledged
+  documents, and nothing failed.
+- **The reservations were the right size; the rule was the problem.** In run (1) the 5.2M-document
+  merge grew the process's anonymous memory by about 830 MiB (707 → 1,537 MiB at 150–155 s):
+  BP built its forward index to its 768 MiB budget. In run (2) the merge that reserved 482 MiB
+  grew it by 300–330 MiB in the 5 s samples, which can miss BP's peak. #1677's probe measured
+  1.0× on a 2^18-document merge sampled every 2 ms. The part that can overstate is the
+  quarter of headroom on BP's list. That headroom is capacity that is never written, so it
+  isn't resident: BP's part of a reservation is at most 1.25× what BP holds. It stays, because
+  the merge's whole reservation measured 1.0×. So the stall came from one rule, not from an
+  overestimate: one merge that the limit let run alone could hold the whole limit.
+- **The cost: BP on the largest merges of a small node.** With a 4 GiB node budget, BP now
+  reorders merges whose phase fits 448 MiB (about 2M of these documents), where before it
+  went up to its own 768 MiB cap. At 1 GiB, the quiet bench found no loss (`text_match` 1.7 ms
+  against 2.7–3.8). The share grows with the node: with an 8 GiB node budget it is 896 MiB,
+  more than BP's cap. Keeping BP on those merges is in Next: a forward index of 4 bytes a
+  posting, or on disk as Lucene's is.
+- **What the kept room doesn't cover.** A merge that can't be fitted (only HNSW graphs and doc
+  maps can't) still runs alone among large merges, past the 448 MiB. Small merges still run
+  beside it, and their room bounds what they add. BP's fan-out still borrows every free pool
+  thread while it runs (up to about 10 s here, `lent` 4). That time is spent merging, not
+  waiting, so it was left as it is.
+
+Gate: the deterministic test `search_index::merge::budget::tests::small_merges_run_beside_a_large_one_within_the_limit`
+(a large merge holds the most it may, or 510 of 512 MiB unfitted; small merges on its pool
+threads and on another shard start and finish 100 times while it runs, within the limit, or
+within the large one plus the room). It fails with #1677's rule put back. Raw outputs:
+`~/.cache/rsearch/t3-77576928-merge/` on the machine that ran it.
 
 #### Several shards
 

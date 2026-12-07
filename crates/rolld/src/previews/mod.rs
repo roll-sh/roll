@@ -271,6 +271,8 @@ pub fn start(
             let mut c = roll_previews::engine::Config { domain, port: Some(args.api.port()), mail: Some(format!("127.0.0.1:{}", args.previews_smtp.port())), otlp: Some(format!("127.0.0.1:{}", args.api.port())), ..Default::default() };
             // Where a mail's one-click unsubscribe link reaches rolld (as roll apps' does).
             c.api_url = Some(args.code_public_url.clone().unwrap_or_else(|| format!("http://{}:{}", args.public_host, args.api.port())).trim_end_matches('/').to_string());
+            // Where a kept session's link opens its player.
+            c.web_url = Some(code.code.config.web_url.clone()).filter(|w| !w.trim().is_empty());
             // A masked base serves new branches this long (0: each masks its own copy), a week at most.
             if let Some(h) = std::env::var("ROLL_PREVIEWS_MASK_BASE_HOURS").ok().and_then(|v| v.parse::<u64>().ok()) {
                 c.mask_base_for = std::time::Duration::from_secs(h.min(168) * 3600);

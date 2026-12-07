@@ -458,7 +458,8 @@ impl Apps {
     /// variables say (a new service's first deploy) or given its password again, so the
     /// variables and the server agree. A service made before it had one gets one, and links get
     /// it from their next deploy. Not on the first start itself (an init script): the image's
-    /// init phase listens on 127.0.0.1 only, which a longer one makes roll's start check refuse.
+    /// init phase listens on 127.0.0.1 only, and one longer than the start check's grace for that
+    /// (10 s) fails the start.
     /// Under the users' claim: a rotation that starts meanwhile is a 409, and one going on owns the
     /// users (this waits for the next deploy).
     pub(crate) async fn template_app_user(self: &Arc<Self>, service: &str, env: &str) {

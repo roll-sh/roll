@@ -1979,12 +1979,13 @@ Ranked; the top item is in progress. Updated as work lands (the watchdog reads t
 Working order (2026-12-07; the product review's gaps, ~/.local/share/roll-review/search/product-review-2026-11-30.md
 on the watchdog's machine, are folded in):
 - **what the size ceiling's scale runs found** (gap 5; [benchmarks, "The scale runs"](../benchmarks/search.md#the-scale-runs-2026-12-07)):
-  - one merge whose memory reservation fills the node's merge memory (an eighth of the node's
-    budget, 512 MiB in an 8 GiB container) runs alone, and every other merge waits for it.
-    At 34,000 docs/s a shard went from 35 to 305 segments in 55 s, and a top-10 match went from
-    6 to 36 ms. Fix: let small pool merges start beside a large one (cap one merge's share of
-    the limit, BP's budget with it, or keep room for small merges), with a `merge::budget`
-    test: a reservation that fills the limit, and a small merge that still starts;
+  - BP on the largest merges of a small node: since the merge memory keeps room for small
+    merges, a natural merge whose BP phase doesn't fit seven eighths of it is written in merge
+    order (448 MiB with a 4 GiB node budget, about 2M access-log documents; [benchmarks, "Small
+    merges beside a large one"](../benchmarks/search.md#small-merges-beside-a-large-one)).
+    Halve BP's forward index (built in two passes over the postings, 4 bytes a posting instead
+    of 8), or keep it on disk as Lucene's `BPIndexReorderer` does, and measure the largest
+    merges' query speed with and without BP;
   - a cluster on the fleet runs one write at a time, so one tenant alone indexed 47,000 docs/s
     with half the node idle (four tenants together: 24,000 each, fairly shared). Whether a
     cluster's write pool should follow its plan or the node's idle CPU is a pricing and
@@ -2030,8 +2031,11 @@ on the watchdog's machine, are folded in):
   change, and clusters an older roll gave hidden `.kibana*` indices (compatibility.md's OSD
   section has the one-line fix; roll can't tell which it hid itself).
 
-Landed 2026-12-07: the size ceiling's runs with several shards and tenants and #1677's rerun on
-its final version (benchmarks, "The scale runs"; `search-dev --tenants`).
+Landed 2026-12-07: a large merge no longer stops small ones (an eighth of the merge memory kept
+for small merges, natural merges planned to fit the rest; at 34,000 docs/s, 13–41 segments where
+the stall reached 305, benchmarks "Small merges beside a large one"); the size ceiling's runs
+with several shards and tenants and #1677's rerun on its final version (benchmarks, "The scale
+runs"; `search-dev --tenants`).
 
 Landed 2026-12-05 to 07: searches ahead of bulk work (#1888, gap 5: scheduled refreshes on
 threads of their own, `_bulk` off the reactor, writes holding at most half the node's slots; a
