@@ -767,7 +767,7 @@ async fn answer<B: RequestBody>(
     use search_es::xpack::security::audit::{ACTOR_HEADER, CLIENT_ADDRESS_HEADER};
     if !matches!(origin, Origin::Internal) {
         es.headers.retain(|(k, _)| {
-            ![CLIENT_ADDRESS_HEADER, ACTOR_HEADER, search_es::secret_refs::MAKER_HEADER, search_es::xpack::security::DORMANT_KEY_HEADER].iter().any(|h| k.eq_ignore_ascii_case(h))
+            ![CLIENT_ADDRESS_HEADER, ACTOR_HEADER, search_es::secret_refs::MAKER_HEADER, search_es::xpack::entsearch::sync::stream::LINK_HEADER, search_es::xpack::security::DORMANT_KEY_HEADER].iter().any(|h| k.eq_ignore_ascii_case(h))
         });
     }
     if let Origin::Client(ip) = origin {

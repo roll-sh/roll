@@ -1064,7 +1064,8 @@ async fn cancel_stops_a_run_and_frees_its_room_and_rerun_runs_it() {
 
 /// A run is charged its provider's cost for its size and time, plus roll's markup, to the
 /// nano-dollar: a run of a few hundred milliseconds costs something. A check decided without
-/// running, and one roll couldn't run, cost the owner nothing; the usage adds up to the runs.
+/// running, one roll couldn't run, and one on a node with no rates cost the owner nothing; the
+/// usage adds up to the runs and says why each free one was.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn usage_is_the_runs_cost_plus_the_markup_and_what_didnt_run_is_free() {
     let toml = format!("{TOML}[checks.docs]\nimage = \"busybox\"\nrun = \"true\"\npaths = [\"docs/**\"]\n");
@@ -1082,20 +1083,25 @@ async fn usage_is_the_runs_cost_plus_the_markup_and_what_didnt_run_is_free() {
     *iso.fail.lock() = Some(|| anyhow::anyhow!("the daemon went away"));
     let c2 = a.change(json!({ "src/y": { "content": "2" } })).await;
     check_change(&a, runner, &c2).await.unwrap();
+    // A node with no rates set: its runs are free, and say so.
+    *iso.fail.lock() = None;
+    let c3 = a.change(json!({ "src/z": { "content": "3" } })).await;
+    check_change(&a, Arc::new(code_preview::CheckRunner::new(iso.clone(), 2)), &c3).await.unwrap();
     let ran = run_of(&a, &c1, "test").await;
     let cost = &ran["cost"];
     assert_eq!(cost["charged_to"], "owner", "{ran}");
     let (c, p) = (cost["cost_nanos"].as_i64().unwrap(), cost["price_nanos"].as_i64().unwrap());
     assert!(c > 0 && cost["billed_ms"].as_i64().unwrap() >= 300, "{ran}");
     assert!((p - c * 12 / 10).abs() <= 1 && cost["markup_nanos"].as_i64() == Some(p - c), "the price is the cost plus 20%: {cost}");
-    for (k, ch, to) in [("docs", &c1, "none"), ("docs", &c2, "none"), ("test", &c2, "roll")] {
+    for (k, ch, to, why) in [("docs", &c1, "none", "not_run"), ("docs", &c2, "none", "not_run"), ("test", &c2, "roll", "roll"), ("test", &c3, "none", "no_rates")] {
         let r = run_of(&a, ch, k).await;
-        assert_eq!((r["cost"]["charged_to"].as_str(), r["cost"]["price_nanos"].as_i64()), (Some(to), Some(0)), "{r}");
+        assert_eq!((r["cost"]["charged_to"].as_str(), r["cost"]["price_nanos"].as_i64(), r["cost"]["free_kind"].as_str()), (Some(to), Some(0), Some(why)), "{r}");
     }
     let (s, u) = api(&a.code, "GET", "/v1/code/owners/acme/ci/usage").await;
     assert_eq!(s, 200, "{u}");
     let t = &u["totals"];
-    assert_eq!((t["runs"].as_i64(), t["not_run"].as_i64(), t["free_runs"].as_i64()), (Some(1), Some(2), Some(1)), "{u}");
+    assert_eq!((t["runs"].as_i64(), t["not_run"].as_i64(), t["free_runs"].as_i64()), (Some(1), Some(3), Some(2)), "{u}");
+    assert_eq!(t["free"], json!({ "no_rates": 1, "roll": 1, "probe": 0, "unrunnable": 0, "stopped": 0, "unrecorded": 0 }), "{u}");
     assert_eq!((t["cost_nanos"].as_i64(), t["price_nanos"].as_i64(), t["markup_nanos"].as_i64()), (Some(c), Some(p), Some(p - c)), "{u}");
     assert_eq!(u["markup_percent"], 20);
     let (_, r) = api(&a.code, "GET", "/v1/code/repos/acme/web/ci/usage").await;
@@ -1304,7 +1310,7 @@ impl Runner for PrintsFirst {
 }
 
 /// Output before the values (a runner's bug) can't be masked: none of it, nor what follows, is
-/// stored, and the log says it's incomplete.
+/// stored, and the log says it's incomplete, and why, in its one line.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn output_before_the_values_is_never_stored() {
     let a = app(false, TOML).await;
@@ -1315,5 +1321,7 @@ async fn output_before_the_values_is_never_stored() {
     let (_, log) = api(&a.code, "GET", &format!("/v1/code/repos/acme/web/ci/runs/{n}/log")).await;
     assert!(!log["text"].as_str().unwrap().contains("misused-secret"), "{log}");
     assert_eq!(run["summary"], "ok, said ***", "{run}");
-    assert_eq!((run["log"]["incomplete"].as_bool(), a.code.stored_log_bytes(&a.repo.id, n).await), (Some(true), 0), "{run}");
+    let said = code_control::ci::logs::short_marker(run["log"]["short_why"].as_str().unwrap());
+    assert_eq!((run["log"]["incomplete"].as_bool(), log["text"].as_str()), (Some(true), Some(said.as_str())), "{run}");
+    assert_eq!(a.code.stored_log_bytes(&a.repo.id, n).await, said.len() as u64);
 }

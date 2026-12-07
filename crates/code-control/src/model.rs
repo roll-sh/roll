@@ -242,6 +242,23 @@ impl CheckStatus {
     }
 }
 
+/// The longest link a check or a commit status may carry.
+pub const LINK_MAX: usize = 2048;
+
+/// Whether `u` is a link a check or status may carry: an absolute `http://` or `https://` URL with
+/// a host, at most [`LINK_MAX`] bytes. They come from outside reporters (a writer's or an agent's
+/// token, a review app, an outside CI), and the dashboard and the hosts' statuses link them: a
+/// `javascript:` or `data:` one would run for whoever clicks it. Checked when one is reported and
+/// again when one is read, so a row stored before the rule links nothing.
+pub fn web_link(u: &str) -> bool {
+    u.len() <= LINK_MAX && url::Url::parse(u).is_ok_and(|p| matches!(p.scheme(), "http" | "https") && p.host_str().is_some_and(|h| !h.is_empty()))
+}
+
+/// [`web_link`]'s refusal, for the field `field`.
+pub fn not_a_link(field: &str) -> String {
+    format!("{field} must be an absolute http:// or https:// URL with a host, at most {LINK_MAX} characters")
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Check {
     pub name: String,
@@ -744,6 +761,23 @@ pub struct PreviewVisualReview {
     /// Refused: why (one line).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Each of the project's flows replayed at its head (docs/previews.md, "Flows"): `passed`,
+    /// `failed` (its checkpoint then waits in `pages`, `failed` set), `broken_on_main` (main's
+    /// same steps fail the same way: holds nothing) or `stopped` (by roll, before a value to give).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flows: Vec<PreviewFlowResult>,
+}
+
+/// A flow's result on a change's preview.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PreviewFlowResult {
+    pub name: String,
+    pub state: String,
+    /// Failed or broken on main: the step (1 on) and why.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
 }
 
 /// A visual review's entry (`pages[].path`) for the stories the change touched that the run
@@ -763,9 +797,21 @@ pub struct PreviewPageReview {
     /// It moves by itself (two captures a second apart differ): the difference may be only that.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unstable: bool,
+    /// A flow's checkpoint under review because its flow failed there where main's didn't:
+    /// "step 4: click #pay: nothing matched".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed: Option<String>,
 }
 
 impl PreviewVisualReview {
+    /// A failed flow's checkpoint nobody accepted: its flow's name and what it says.
+    pub fn flow_failed(&self) -> Option<(&str, &str)> {
+        self.pages.iter().filter(|p| p.by.is_none()).find_map(|p| {
+            let name = p.path.strip_prefix("flow:")?.rsplit_once('.')?.0;
+            Some((name, p.failed.as_deref()?))
+        })
+    }
+
     /// How many stories the change touched weren't taken, when nobody accepted them as not taken.
     pub fn untaken_waiting(&self) -> Option<u32> {
         (self.untaken > 0 && self.pages.iter().any(|p| p.path == UNTAKEN_STORIES && p.by.is_none())).then_some(self.untaken)
