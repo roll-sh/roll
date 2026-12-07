@@ -421,3 +421,36 @@ func TestALoginNeverFollowsARedirect(t *testing.T) {
 		t.Fatalf("the redirect's target got %q", got)
 	}
 }
+
+// A strict read (parameters.dynamic: "true") never follows a redirect either: the pod's token
+// stays with roll, and the mount fails.
+func TestAStrictReadNeverFollowsARedirect(t *testing.T) {
+	var got []string
+	var mu sync.Mutex
+	elsewhere := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		got = append(got, r.Method+" "+r.URL.Path+" "+r.Header.Get("Authorization"))
+		mu.Unlock()
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte(`{"values":{"DATABASE_URL":"fake"},"digest":"d1"}`))
+	}))
+	t.Cleanup(elsewhere.Close)
+	real := fakeRoll(t)
+	roll := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/values") {
+			http.Redirect(w, r, elsewhere.URL+r.URL.RequestURI(), http.StatusTemporaryRedirect)
+			return
+		}
+		real.Config.Handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(roll.Close)
+	_, mount := driver(t, roll.URL)
+	if _, err := mount(context.Background(), &mountRequest{Attributes: attributes(roll.URL, map[string]string{"dynamic": "true"})}); err == nil || !strings.Contains(err.Error(), "redirect is never followed") {
+		t.Fatalf("the mount: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != 0 {
+		t.Fatalf("the redirect's target got %q", got)
+	}
+}

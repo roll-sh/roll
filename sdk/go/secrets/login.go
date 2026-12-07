@@ -18,30 +18,43 @@ import (
 // settings. The answer's client is limited to the identity's project, environments and folders,
 // and logs in again with the same OIDC token before its roll token ends (FromEnv reads a fresh
 // OIDC token each time; LoginWithIdentity takes where to get one).
-func Login(ctx context.Context, api, identity, oidcToken string) (*Client, error) {
-	return LoginWithIdentity(ctx, api, identity, func(context.Context) (string, error) { return oidcToken, nil })
+func Login(ctx context.Context, api, identity, oidcToken string, opts ...LoginOption) (*Client, error) {
+	return LoginWithIdentity(ctx, api, identity, func(context.Context) (string, error) { return oidcToken, nil }, opts...)
 }
+
+// LoginOption sets up the client a login makes, before its first login: the logins (that one and
+// every renewal) go out as it says too.
+type LoginOption func(*Client)
+
+// LoginHTTP sends the client's requests, its logins too, through h (Client.HTTP; a redirect is
+// still never followed).
+func LoginHTTP(h *http.Client) LoginOption { return func(c *Client) { c.HTTP = h } }
+
+// LoginInsecureHTTP is Client.InsecureHTTP for this client, its logins too: a plain http:// API on
+// another machine, the OIDC token and the roll token in the clear (a network you trust). Without
+// it, only ROLL_INSECURE_HTTP=1 allows one.
+func LoginInsecureHTTP() LoginOption { return func(c *Client) { c.InsecureHTTP = true } }
 
 // LoginFunc is Login with the OIDC token from source, asked again for each login: for a token
 // that changes (a file Kubernetes rotates, one a cloud's API mints on demand).
-func LoginFunc(ctx context.Context, api, identity string, source func(context.Context) (string, error)) (*Client, error) {
-	return LoginWithIdentity(ctx, api, identity, source)
+func LoginFunc(ctx context.Context, api, identity string, source func(context.Context) (string, error), opts ...LoginOption) (*Client, error) {
+	return LoginWithIdentity(ctx, api, identity, source, opts...)
 }
 
 // LoginWithIdentity is a client logged in as the workload identity `identity`, as FromEnv makes
 // one: tokenSource is called for a fresh OIDC token at each login (this first one, then before the
 // roll token ends and when the server refuses it), so a token file that's replaced on disk keeps
 // working. OIDCTokenFromEnv is the source FromEnv uses.
-func LoginWithIdentity(ctx context.Context, api, identity string, tokenSource func(context.Context) (string, error)) (*Client, error) {
-	return login(ctx, api, identity, oidcProof(tokenSource))
+func LoginWithIdentity(ctx context.Context, api, identity string, tokenSource func(context.Context) (string, error), opts ...LoginOption) (*Client, error) {
+	return login(ctx, api, identity, oidcProof(tokenSource), opts...)
 }
 
 // LoginAWS logs in as an AWS identity (docs/secrets.md, "AWS IAM") with the machine's own AWS
 // credentials (AWSCredentialsFromEnv, read again for each login): a GetCallerIdentity signed for
 // region (empty: STS's global endpoint) naming serverID (empty: the API's URL), which roll sends
 // to STS.
-func LoginAWS(ctx context.Context, api, identity, region, serverID string) (*Client, error) {
-	return login(ctx, api, identity, awsProof(api, region, serverID, AWSCredentialsFromEnv))
+func LoginAWS(ctx context.Context, api, identity, region, serverID string, opts ...LoginOption) (*Client, error) {
+	return login(ctx, api, identity, awsProof(api, region, serverID, AWSCredentialsFromEnv), opts...)
 }
 
 // proof is what a login carries besides the identity: an OIDC token, or a signed AWS request.
@@ -70,8 +83,11 @@ func awsProof(api, region, serverID string, creds func(context.Context) (AWSCred
 	}
 }
 
-func login(ctx context.Context, api, identity string, source proof) (*Client, error) {
+func login(ctx context.Context, api, identity string, source proof, opts ...LoginOption) (*Client, error) {
 	c := &Client{API: api, login: &relogin{identity: identity, source: source}}
+	for _, o := range opts {
+		o(c)
+	}
 	if err := c.login.renew(ctx, c); err != nil {
 		return nil, err
 	}
@@ -126,7 +142,7 @@ func (l *relogin) renewLocked(ctx context.Context, c *Client) error {
 		Project   string `json:"project"`
 		ExpiresAt int64  `json:"expires_at"`
 	}
-	anon := &Client{API: c.API, HTTP: c.HTTP}
+	anon := &Client{API: c.API, HTTP: c.HTTP, InsecureHTTP: c.InsecureHTTP}
 	if err := anon.call(ctx, http.MethodPost, "/v1/secrets/login", body, &a); err != nil {
 		return err
 	}
