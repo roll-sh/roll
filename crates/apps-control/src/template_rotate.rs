@@ -53,8 +53,10 @@ struct Pending {
     next: i64,
 }
 
+const KEY: &str = "template-rotation:";
+
 fn key(service: &str, env: &str) -> String {
-    format!("template-rotation:{service}/{env}")
+    format!("{KEY}{service}/{env}")
 }
 
 fn hash(password: &str) -> String {
@@ -132,7 +134,7 @@ impl Apps {
         if let Some(g) = who.grant {
             let action = if env == crate::model::PRODUCTION { roll_auth::scope::Action::Deploy } else { roll_auth::scope::Action::Write };
             for (id, name, ephemeral, _) in &targets {
-                if g.allows(&crate::gate_resource(&svc.project, Some(id), env, *ephemeral), action) != roll_auth::scope::Outcome::Allow {
+                if g.allows(&crate::gate_resource(&svc.project, Some(id.as_str()), env, *ephemeral), action) != roll_auth::scope::Outcome::Allow {
                     return Err(Error::Forbidden(format!("rotating {}'s password redeploys {name}, which needs {} on it in {env}: nothing was rotated", svc.name, action.as_str())));
                 }
             }
@@ -264,7 +266,11 @@ impl Apps {
         match self.deps.runtime.exec_output_env(name, command, &env, Duration::from_secs(120), 4096).await {
             Ok(o) if o.code == Some(0) => Ok(()),
             Ok(o) => {
-                let why: String = String::from_utf8_lossy(&o.stderr).replace(secret, "…").trim().chars().take(300).collect();
+                let mut why = String::from_utf8_lossy(&o.stderr).into_owned();
+                if !secret.is_empty() {
+                    why = why.replace(secret, "…");
+                }
+                let why: String = why.trim().chars().take(300).collect();
                 Err(format!("{}: {why}", o.code.map_or("timed out".to_string(), |c| format!("exit {c}"))))
             }
             Err(e) => Err(format!("{e:#}")),
@@ -300,15 +306,16 @@ impl Apps {
     /// the template's owner (where its instance runs); a rotation that stopped between the server
     /// and the store finished or undone. From [`Apps::revoke_pass`].
     pub(crate) async fn template_revoke_pass(self: &Arc<Self>, now: i64) {
-        for l in self.lives().into_iter().filter(|l| self.owns(&l.service)) {
-            let k = key(&l.service, &l.env);
-            let Ok(Some(v)) = self.db(move |s| s.get_state(&k)).await else { continue };
+        let Ok(rows) = self.db(|s| s.states_from(KEY)).await else { return };
+        for (k, v) in rows {
+            let Some((service, env)) = k.strip_prefix(KEY).and_then(|r| r.split_once('/')) else { continue };
             let Ok(p) = serde_json::from_str::<Pending>(&v) else { continue };
-            if p.next > now || (!p.stored && now - p.at < STALE_MS) {
+            if !self.owns(service) || p.next > now || (!p.stored && now - p.at < STALE_MS) {
                 continue;
             }
-            if let Err(e) = self.template_revoke(&l.service, &l.env, p, now).await {
-                tracing::warn!(service = %l.service, env = %l.env, error = %e, "apps: a template rotation's old password wasn't revoked; tried again");
+            // (A deleted service's rows go with it.)
+            if let Err(e) = self.template_revoke(service, env, p, now).await.or_else(|e| if matches!(e, Error::NotFound(_)) { Ok(()) } else { Err(e) }) {
+                tracing::warn!(service, env, error = %e, "apps: a template rotation's old password wasn't revoked; tried again");
             }
         }
     }
@@ -385,8 +392,8 @@ impl Apps {
         let db = get("MONGO_INITDB_DATABASE").unwrap_or_else(|| "app".into());
         match (get("MONGO_APP_USERNAME"), get("MONGO_APP_PASSWORD")) {
             (Some(user), Some(password)) => {
-                let env = [("ROLL_USER", user), ("ROLL_PASSWORD", password.clone()), ("ROLL_OLD_USER", String::new()), ("ROLL_DB", db)];
-                if let Err(e) = self.run_in(&inst, Template::Mongodb.grant(), &env, &password).await {
+                let vars = [("ROLL_USER", user), ("ROLL_PASSWORD", password.clone()), ("ROLL_OLD_USER", String::new()), ("ROLL_DB", db)];
+                if let Err(e) = self.run_in(&inst, Template::Mongodb.grant(), &vars, &password).await {
                     log.line(format!("the app user links get couldn't be checked in MongoDB: {e}"));
                 }
             }
