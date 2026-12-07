@@ -1,10 +1,8 @@
-import { Bot, BotMessageSquare, House, Plus, Search } from "lucide-react";
+import { Bot, House, Plus, Search } from "lucide-react";
 import { useLocation } from "@tanstack/react-router";
 import type { ReactNode } from "react";
 import { Link } from "@/components/link";
 import { requestSignIn } from "@/lib/code-token";
-import { useInbox } from "@/lib/bots-inbox";
-import { useViewer } from "@/lib/viewer";
 import { hideAgents, showAgents, useAgentsSurface } from "@/lib/agents-surface";
 import { monthOf, projectMonth, usd } from "@/lib/workspace-resources";
 import type { WorkspaceProject } from "@/lib/workspace-api";
@@ -21,6 +19,7 @@ import { ActiveElevations, ElevationOfferNote } from "./elevation-notes";
 import { liveThreads, SidebarAgents, threadsOf, useAgents } from "./agents";
 import { openNewProject } from "./new-project-open";
 import { ProjectIcon } from "./project-icon";
+import { SidebarBots } from "../bots/sidebar-bots";
 
 const row =
   "flex items-center gap-2.5 rounded-lg border px-2 py-1.5 transition-colors duration-150 motion-reduce:transition-none";
@@ -28,8 +27,9 @@ const row =
 /**
  * The dashboard's sidebar: the nav (Agents is a row in it), the projects (their icons, what their
  * agents are doing, this month's spend; a project's repositories are on its canvas, so code has
- * no row of its own), the agents live right now, and the month's spend across
- * everything. Agents open over the page beside it, so the sidebar stays in reach; while they're
+ * no row of its own), the bots as teammates (each one's living head and what it's doing; a bot
+ * opens in the teammate panel beside the page), the agents live right now, and the month's spend
+ * across everything. Agents open over the page beside it, so the sidebar stays in reach; while they're
  * open theirs is the nav's current row, not the page's under them.
  */
 export function Sidebar({ onSearch }: { onSearch: (from: HTMLElement) => void }) {
@@ -68,9 +68,9 @@ export function Sidebar({ onSearch }: { onSearch: (from: HTMLElement) => void })
         Home
       </SideLink>
       <AgentsLink open={agentsOpen} />
-      <BotsLink active={!agentsOpen && pathname.startsWith("/app/bots")} />
 
       <Projects pathname={pathname} covered={agentsOpen} />
+      <SidebarBots />
       <SidebarAgents />
 
       {billing.status === "ready" ? (
@@ -197,37 +197,6 @@ function AgentsLink({ open }: { open: boolean }) {
       >
         <Plus className="size-3.5" />
       </button>
-    </div>
-  );
-}
-
-/**
- * Bots' row in the nav (docs/code/bots.md §10.2.4): every bot the viewer can use, and how many
- * questions and approvals wait on them (accent, and Needs you is where the count leads). Hidden
- * where this roll serves no bots.
- */
-function BotsLink({ active }: { active: boolean }) {
-  const viewer = useViewer();
-  const inbox = useInbox(viewer.status === "signed_in");
-  if (inbox.status === "absent") return null;
-  const waiting = inbox.items.length;
-  return (
-    <div className={`${navRow(active)} pr-1`}>
-      <Link href="/app/bots" onClick={() => hideAgents()} aria-current={active ? "page" : undefined} className="flex h-full min-w-0 flex-1 items-center gap-2">
-        <BotMessageSquare className="size-3.5" />
-        Bots
-      </Link>
-      {waiting > 0 && (
-        <Link
-          href="/app/bots/inbox"
-          onClick={() => hideAgents()}
-          aria-label={`${waiting} waiting for you`}
-          title={`${waiting} waiting for you`}
-          className="grid h-5 min-w-5 shrink-0 place-items-center rounded-md px-1 font-mono text-[10.5px] text-accent tabular-nums transition-colors hover:bg-fg/[0.06]"
-        >
-          {waiting}
-        </Link>
-      )}
     </div>
   );
 }

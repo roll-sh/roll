@@ -1,7 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type TextareaHTMLAttributes } from "react";
 import { Portrait } from "@/components/repo/avatar";
 import { viewerBots, type MentionOption } from "@/lib/bots-api";
-import { BotAvatar } from "./bot-avatar";
+import { LiveBotAvatar } from "./live-avatar";
 import { BotChip } from "./bot-chip";
 
 /** The `@word` being typed at the caret, if any: where it starts and what's typed after the `@`. */
@@ -184,7 +184,7 @@ export function MentionTextarea({ value, onValue, repo, onBots, onKeyDown, class
                 className={`flex cursor-default items-center gap-2.5 rounded-lg px-2.5 py-1.5 transition-colors duration-100 ${i === active ? "bg-fg/[0.06]" : ""}`}
               >
                 {o.kind === "bot" ? (
-                  <BotAvatar owner={o.owner ?? repo.split("/")[0]} handle={o.name.split("/").pop()!} avatar={o.avatar} size={20} />
+                  <LiveBotAvatar owner={o.owner ?? repo.split("/")[0]} handle={o.name.split("/").pop()!} avatar={o.avatar} size={20} />
                 ) : (
                   <Portrait name={o.name} size={20} />
                 )}

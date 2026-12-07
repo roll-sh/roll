@@ -9,7 +9,7 @@ import type { Repo } from "@/lib/code-api";
 import { ago } from "@/lib/time";
 import { canChange, useViewer } from "@/lib/viewer";
 import { AckRow } from "./ack-row";
-import { BotAvatar } from "./bot-avatar";
+import { LiveBotAvatar } from "./live-avatar";
 import { BotChip } from "./bot-chip";
 import { MentionTextarea } from "./mention-list";
 import { TrackingComment, type ViewerSeat } from "./tracking-comment";
@@ -136,7 +136,7 @@ function CommentCard({ comment: c, sessions, now, onDrop }: { comment: Shown; se
       <header className="flex min-w-0 items-center gap-2 px-4 pt-3 text-[13px]">
         {bot ? (
           <>
-            <BotAvatar owner={bot.owner} handle={bot.handle} size={20} />
+            <LiveBotAvatar owner={bot.owner} handle={bot.handle} size={20} />
             <Link href={botHref(bot.owner, bot.handle)} className="font-medium text-fg outline-none hover:underline focus-visible:underline">
               @{bot.handle}
             </Link>

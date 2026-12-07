@@ -2,7 +2,7 @@ import { Link } from "@/components/link";
 import type { PublicBot } from "@/lib/bots-api";
 import { botHref } from "@/lib/bots-api";
 import { providerName } from "@/lib/bot-state";
-import { BotAvatar } from "./bot-avatar";
+import { LiveBotAvatar } from "./live-avatar";
 import { BotChip } from "./bot-chip";
 import { StateGlyph } from "./state-glyph";
 
@@ -21,7 +21,7 @@ export function BotCard({ bot: b }: { bot: PublicBot }) {
       className="group flex h-full flex-col rounded-xl border border-line bg-panel p-5 outline-none transition-[border-color,translate] duration-200 ease-out-soft hover:-translate-y-0.5 hover:border-line-2 focus-visible:ring-2 focus-visible:ring-accent/70 motion-reduce:transition-none motion-reduce:hover:translate-y-0"
     >
       <div className="flex items-start gap-3.5">
-        <BotAvatar owner={b.owner} handle={b.handle} avatar={b.avatar} size={40} state={b.display} />
+        <LiveBotAvatar owner={b.owner} handle={b.handle} avatar={b.avatar} size={40} state={b.display} />
         <div className="min-w-0 flex-1">
           <p className="flex min-w-0 items-center gap-2">
             <span className="truncate text-[14.5px] font-semibold tracking-[-0.02em]">{b.display_name}</span>

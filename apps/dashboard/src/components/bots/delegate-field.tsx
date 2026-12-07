@@ -4,7 +4,7 @@ import { Link } from "@/components/link";
 import { Portrait } from "@/components/repo/avatar";
 import { useDismiss } from "@/components/ui";
 import { botHref, viewerBots, type MentionOption, type SessionSummary, type WorkPerson } from "@/lib/bots-api";
-import { BotAvatar } from "./bot-avatar";
+import { LiveBotAvatar } from "./live-avatar";
 import { BotChip } from "./bot-chip";
 import { StateGlyph } from "./state-glyph";
 
@@ -83,7 +83,7 @@ export function DelegateField({
         <div className="flex min-h-[30px] min-w-0 items-center gap-2 pt-1">
           {current ? (
             <>
-              <BotAvatar owner={current.owner} handle={current.handle} size={20} state={state ?? undefined} />
+              <LiveBotAvatar owner={current.owner} handle={current.handle} size={20} state={state ?? undefined} />
               <Link href={botHref(current.owner, current.handle)} className="truncate font-medium text-fg/90 hover:underline">
                 @{current.handle}
               </Link>
@@ -200,7 +200,7 @@ function Picker({ repo, onPick, disabled }: { repo: string; onPick: (b: Picked) 
                 onKeyDown={(e) => e.key === "Enter" && choose(o)}
                 className={`flex cursor-default items-center gap-2.5 rounded-lg px-2.5 py-1.5 ${i === active ? "bg-fg/[0.06]" : ""}`}
               >
-                <BotAvatar owner={o.owner ?? repo.split("/")[0]} handle={o.name.split("/").pop()!} avatar={o.avatar} size={20} />
+                <LiveBotAvatar owner={o.owner ?? repo.split("/")[0]} handle={o.name.split("/").pop()!} avatar={o.avatar} size={20} />
                 <span className="min-w-0 flex-1">
                   <span className="flex items-center gap-1.5">
                     <span className="truncate text-[13px]">{o.display_name}</span>

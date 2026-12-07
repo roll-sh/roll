@@ -270,3 +270,22 @@ export function useWho(): { status: "loading" | "in" | "out"; handle: string | n
   if (viewer.status === "checking" || session.status === "loading") return { status: "loading", handle: null };
   return { status: "out", handle: null };
 }
+
+/** A bot's month against its budget: from 80 %, then spent (work on a key waits). */
+export function BudgetAlert({ spent, budget, fallback = false, handle, href }: { spent: number; budget: number; fallback?: boolean; handle: string; href?: string }) {
+  const over = spent >= budget;
+  const of = fallback ? `${usd(budget)} (the default on a key)` : usd(budget);
+  return (
+    <div role="status" className={`flex flex-wrap items-center gap-3 rounded-xl border px-4 py-2.5 text-[13px] ${over ? "border-danger/40 bg-danger/[0.05]" : "border-line-2 bg-fg/[0.03]"}`}>
+      <span className="min-w-0 flex-1">
+        <span className="font-medium">{over ? `@${handle} has spent its ${of} for this month.` : `@${handle} has spent ${Math.round((spent / budget) * 100)}% of its budget.`}</span>{" "}
+        <span className="text-muted">{over ? "Work on a key waits until the 1st, or until its budget is raised." : `${usd(spent)} of ${of}. At 100% work on a key waits.`}</span>
+      </span>
+      {href && (
+        <Link href={href} className={ghost}>
+          {over ? "Raise the budget" : "Budget"}
+        </Link>
+      )}
+    </div>
+  );
+}

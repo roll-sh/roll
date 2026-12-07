@@ -30,6 +30,7 @@ import {
   type Tone,
 } from "@/lib/review";
 import { BotAvatar } from "@/components/bots/bot-avatar";
+import { LiveBotAvatar } from "@/components/bots/live-avatar";
 import { stripAiHeader } from "@/lib/ai-review";
 import { viewerBots } from "@/lib/bots-api";
 import { hostName } from "@/lib/hosts";
@@ -204,7 +205,7 @@ export function ReviewStatusView({
             ).map((r) =>
               r.bot && repo ? (
                 <li key={r.name} className="flex items-center gap-2 text-[12px]">
-                  <BotAvatar owner={repo.split("/")[0]} handle={r.bot.handle} size={16} />
+                  <LiveBotAvatar owner={repo.split("/")[0]} handle={r.bot.handle} size={16} />
                   <span className="font-medium">@{r.bot.handle}</span>
                   <BotChip />
                   {r.required && <span className="text-[10px] text-subtle">required</span>}

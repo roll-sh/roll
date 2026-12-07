@@ -1,3 +1,4 @@
+import { closeTeammate, isExpandedPage } from "@/lib/bots-panel";
 import { useNavigate } from "@tanstack/react-router";
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { confirmAction } from "@/components/confirm-dialog";
@@ -6,8 +7,7 @@ import { viewerBots, type AuditEntry, type BotAccess, type BotCredential, type B
 import { KEY_MONTHLY_USD } from "@/lib/bot-state";
 import { cronText } from "@/lib/automations-ui";
 import { ago, formatDateTime } from "@/lib/time";
-import { errorText, Failed, field, ghost, Rows, SavedNote, Section, sheet, solid, useLoad } from "./app-ui";
-import { BudgetAlert } from "./bot-page";
+import { BudgetAlert, errorText, Failed, field, ghost, Rows, SavedNote, Section, sheet, solid, useLoad } from "./app-ui";
 import { BotCredentialPicker } from "./credential-picker";
 import { LevelToggle } from "./new-bot";
 import type { OwnerContext } from "./owner-context";
@@ -203,7 +203,9 @@ function Remove({ bot: b }: { bot: BotRow; viewer: string | null }) {
           setBusy(true);
           try {
             await viewerBots.remove(b.owner, b.handle);
-            void navigate({ href: "/app/bots" });
+            // It's gone from the sidebar with the next read; the panel (or its page) closes.
+            closeTeammate();
+            if (isExpandedPage(window.location.pathname)) void navigate({ href: "/app" });
           } catch (e) {
             setError(errorText(e));
             setBusy(false);

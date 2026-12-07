@@ -1,6 +1,6 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { Activity, Info } from "lucide-react";
-import { BotAvatar } from "@/components/bots/bot-avatar";
+import { LiveBotAvatar } from "@/components/bots/live-avatar";
 import { BotChip } from "@/components/bots/bot-chip";
 import { BotProfile, type BotTab } from "@/components/bots/bot-profile";
 import { Link } from "@/components/link";
@@ -55,7 +55,7 @@ function BotPage() {
           <span aria-hidden className="text-line-2 max-sm:hidden">
             /
           </span>
-          <BotAvatar owner={b.owner} handle={b.handle} avatar={b.avatar} size={22} />
+          <LiveBotAvatar owner={b.owner} handle={b.handle} avatar={b.avatar} size={22} />
           <span className="truncate font-medium">@{b.handle}</span>
           <BotChip />
         </span>

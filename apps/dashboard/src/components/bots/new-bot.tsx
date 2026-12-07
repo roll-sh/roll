@@ -1,3 +1,4 @@
+import { useNavigate } from "@tanstack/react-router";
 import { ArrowUpRight, Check, LoaderCircle, Shuffle, X } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { Select } from "@/components/agents/ui/select";
@@ -12,7 +13,8 @@ import { BotAvatar } from "./bot-avatar";
 import { ChatTranscript, Composer } from "./chat";
 import { BotCredentialPicker } from "./credential-picker";
 import { useOwnerContext } from "./owner-context";
-import { botAppHref } from "./bots-list";
+import { botAppHref } from "@/lib/bots-panel";
+import { BotsCrumb } from "./expanded";
 
 /**
  * New bot (`/app/bots/new`, docs/code/bots.md §10.2.3): a page, not a dialog. The form on the left
@@ -35,15 +37,7 @@ export function NewBot({ owner: asked, template }: { owner?: string; template?: 
 
   return (
     <AppShell
-      crumb={
-        <span className="flex items-center gap-1.5">
-          <Link href="/app/bots" className="text-muted hover:text-fg">
-            Bots
-          </Link>
-          <span className="text-line-3">/</span>
-          New bot
-        </span>
-      }
+      crumb={<BotsCrumb parts={["New bot"]} />}
       wide
     >
       {who.status === "out" ? (
@@ -73,6 +67,7 @@ type Ctx = NonNullable<ReturnType<typeof useOwnerContext>>;
 type Seat = { owner: string; org: boolean; label: string; admin: boolean };
 
 function Form({ owner, owners, onOwner, seat, ctx, me, template }: { owner: string; owners: Seat[]; onOwner: (o: string) => void; seat: Seat; ctx: Ctx; me: string | null; template?: string }) {
+  const navigate = useNavigate();
   const start = TEMPLATES.find((t) => t.id === template) ?? null;
   const [name, setName] = useState(start?.name ?? "");
   const [handle, setHandle] = useState(start ? handleFrom(start.name) : "");
@@ -374,9 +369,9 @@ function Form({ owner, owners, onOwner, seat, ctx, me, template }: { owner: stri
             {error ? <span className="text-danger">{error}</span> : ready ? `Makes @${handle} in ${owner}. Then you can try it here in a test chat.` : !name.trim() ? "A name is all it needs." : (problem ?? (free === "taken" ? "Choose another handle." : "Choose a key."))}
           </span>
           <span className="flex gap-2">
-            <Link href="/app/bots" className={ghost}>
+            <button type="button" onClick={() => (window.history.length > 1 ? window.history.back() : void navigate({ href: "/app" }))} className={ghost}>
               Cancel
-            </Link>
+            </button>
             <button type="submit" disabled={!ready || making} className={solid}>
               {making ? <span className="shimmer">Making…</span> : "Make bot"}
             </button>

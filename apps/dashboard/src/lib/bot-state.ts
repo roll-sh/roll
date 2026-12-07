@@ -5,7 +5,7 @@
  * `display` and what the page shows between two reads can't disagree.
  */
 
-import type { ActivityKind, BotRequest, DecidedBy, DisplayState, Halted, Home, LiveStep, PlanItem, SessionLive, SessionSummary, SessionView, StepKind, Turn, TurnCredential, WorkLog } from "./bots-api";
+import type { ActivityKind, BotRequest, DecidedBy, DisplayState, Halted, Home, LiveStep, PlanItem, SessionLive, SessionSummary, SessionView, StepKind, Subject, Turn, TurnCredential, WorkLog } from "./bots-api";
 
 // ── the seven states ──
 
@@ -244,6 +244,12 @@ const SAID: Partial<Record<StepKind, RegExp>> = {
 function bareArg(kind: StepKind, arg: string): string {
   const bare = SAID[kind] ? arg.replace(SAID[kind]!, "") : arg;
   return bare.trim() ? bare : arg;
+}
+
+/** A subject in one short line: "rollhq/clsx#8 · Fix the parser", or a chat's title. */
+export function subjectLine(s: Pick<Subject, "kind" | "repo" | "number" | "title">): string {
+  const title = s.title.trim() || (s.kind === "test" ? "Test chat" : s.kind === "chat" ? "Chat" : "Untitled");
+  return s.repo && s.number !== null ? `${s.repo}#${s.number} · ${title}` : title;
 }
 
 /** The plan's progress: how many items are done, of how many, and the one in progress. */

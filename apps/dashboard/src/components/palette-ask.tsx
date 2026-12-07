@@ -3,6 +3,7 @@ import { useMemo, useRef, useState } from "react";
 import { useSession } from "@/lib/accounts-session";
 import { showAgents } from "@/lib/agents-surface";
 import { askBot, usePaletteBots } from "@/lib/bots-palette";
+import { openTeammate, panelViewOf } from "@/lib/bots-panel";
 import { useInbox } from "@/lib/bots-inbox";
 import { botJumps, findJumps, jumpTargets, type BotJump, type JumpAction } from "@/lib/jump";
 import { useKnownEnvs } from "@/lib/known-envs";
@@ -17,7 +18,7 @@ import { openNewProject } from "./workspace/new-project-open";
  * ⌘K: go to a page, a project's page or a resource by name, or do one of the shell's actions
  * (lib/jump.ts), or ask roll. Bots are a group of it (docs/code/bots.md §10.2.13): `@` or a bot's
  * name lists the viewer's bots with their faces and states; picking one turns the line into an ask
- * to it, and Enter starts a chat with it and opens that session.
+ * to it, and Enter starts a chat with it and opens that chat in the teammate panel beside the page.
  */
 export function PaletteAsk({ onClose }: { onClose: () => void }) {
   const ws = useWorkspace();
@@ -57,10 +58,11 @@ export function PaletteAsk({ onClose }: { onClose: () => void }) {
             <span className="font-medium">@{asking.handle}</span>
           </>
         ),
+        // The chat opens in the teammate panel beside the page: asking never leaves it.
         send: async (text) => {
-          const href = await askBot(asking.owner, asking.handle, text);
+          const session = await askBot(asking.owner, asking.handle, text);
           onClose();
-          void navigate({ href });
+          openTeammate({ kind: "bot", owner: asking.owner, handle: asking.handle, tab: "now", session });
         },
         clear: () => (setAsking(null), setDraft("")),
         draft,
@@ -84,7 +86,10 @@ export function PaletteAsk({ onClose }: { onClose: () => void }) {
           return setAsking(j.bot);
         }
         onClose();
-        if ("href" in j) void navigate({ href: j.href });
+        // Needs you (and anything else the teammate panel shows) opens beside the page.
+        const panel = "href" in j ? panelViewOf(j.href) : null;
+        if (panel) openTeammate(panel);
+        else if ("href" in j) void navigate({ href: j.href });
         else act[j.action]();
       }}
     />

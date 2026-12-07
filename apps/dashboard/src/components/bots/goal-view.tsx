@@ -12,8 +12,9 @@ import { duration } from "@/lib/bot-state";
 import { ago, formatDateTime } from "@/lib/time";
 import { errorText, Failed, FirstRun, ghost, Rows, sheet, solid, Tag, usd, useLoad, useWho } from "./app-ui";
 import { usePollWhenDown, useBotStream } from "@/lib/bots-live";
-import { BotAvatar } from "./bot-avatar";
-import { botAppHref } from "./bots-list";
+import { LiveBotAvatar } from "./live-avatar";
+import { botAppHref, sessionHref } from "@/lib/bots-panel";
+import { BotsCrumb } from "./expanded";
 import { useNow } from "./clock";
 import { Busy } from "./session-parts";
 import { GOAL_WORD, MOVING, Spent, TeamLine, WaitingFace } from "./goal-parts";
@@ -71,17 +72,14 @@ export function GoalView({ owner, handle, work }: { owner: string; handle: strin
   useMarkBusy(!!goal && goal.children.some((c) => c.display === "working" || c.display === "thinking"));
 
   const crumb = (
-    <span className="flex min-w-0 items-center gap-1.5">
-      <Link href="/app/bots" className="shrink-0 text-muted hover:text-fg">
-        Bots
-      </Link>
-      <span className="text-line-3">/</span>
-      <Link href={botAppHref(owner, handle)} className="shrink-0 text-muted hover:text-fg">
-        @{handle}
-      </Link>
-      <span className="text-line-3">/</span>
-      <span className="truncate">{goal ? `Goal #${goal.work.number}` : "Goal"}</span>
-    </span>
+    <BotsCrumb
+      parts={[
+        <Link key="bot" href={botAppHref(owner, handle)} className="hover:text-fg">
+          @{handle}
+        </Link>,
+        goal ? `Goal #${goal.work.number}` : "Goal",
+      ]}
+    />
   );
   if (who.status === "out")
     return (
@@ -115,7 +113,7 @@ function Screen({ goal, bots, viewer, onChanged }: { goal: Goal; bots: BotRow[];
   return (
     <div className="space-y-5">
       <header className={`${sheet} flex flex-wrap items-center gap-x-5 gap-y-3 px-5 py-4`}>
-        <BotAvatar owner={lead.owner} handle={lead.handle} avatar={lead.avatar} size={40} state={laneState(goal.children)} />
+        <LiveBotAvatar owner={lead.owner} handle={lead.handle} avatar={lead.avatar} size={40} state={laneState(goal.children)} />
         <div className="min-w-0 flex-1">
           <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[12.5px] text-muted">
             <span>
@@ -354,7 +352,7 @@ function PlanPart({ n, part, bots, owner }: { n: number; part: Plan["children"][
           <span className="inline-flex items-center gap-1.5">
             {bot ? (
               <>
-                <BotAvatar owner={owner} handle={bot.handle} avatar={bot.avatar} size={16} />@{bot.handle}
+                <LiveBotAvatar owner={owner} handle={bot.handle} avatar={bot.avatar} size={16} />@{bot.handle}
               </>
             ) : part.bot ? (
               "A bot you can't see"
@@ -390,7 +388,7 @@ function PlanPart({ n, part, bots, owner }: { n: number; part: Plan["children"][
 /* ── the tree ───────────────────────────────────────────────────────────── */
 
 /** Where a part's card links: its session, else its issue. */
-const partHref = (c: GoalChild, repo: string) => (c.session && c.bot ? `${botAppHref(c.bot.owner, c.bot.handle)}/sessions/${c.session}` : workHref(repo, c.work.number));
+const partHref = (c: GoalChild, repo: string) => (c.session && c.bot ? sessionHref(c.bot.owner, c.bot.handle, c.session) : workHref(repo, c.work.number));
 
 /** A part's last line: its pull request, what it waits for, or how long it has run. */
 function PartFoot({ c, now }: { c: GoalChild; now: number }) {
@@ -535,7 +533,7 @@ function Board({ board, repo, owner, now }: { board: GoalBoard; repo: string; ow
               <div className="flex min-w-0 items-center gap-2.5">
                 {lane.child.bot ? (
                   <>
-                    <BotAvatar owner={lane.child.bot.owner || owner} handle={lane.child.bot.handle} avatar={lane.child.bot.avatar} size={28} state={laneState(kids)} />
+                    <LiveBotAvatar owner={lane.child.bot.owner || owner} handle={lane.child.bot.handle} avatar={lane.child.bot.avatar} size={28} state={laneState(kids)} />
                     <span className="min-w-0">
                       <Link href={botAppHref(lane.child.bot.owner || owner, lane.child.bot.handle)} className="block truncate text-[13px] font-medium hover:underline">
                         @{lane.child.bot.handle}
@@ -587,7 +585,7 @@ function PartList({ board, repo, now }: { board: GoalBoard; repo: string; now: n
             <span className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[12px] text-subtle">
               {c.bot && (
                 <span className="inline-flex items-center gap-1.5 text-muted">
-                  <BotAvatar owner={c.bot.owner} handle={c.bot.handle} avatar={c.bot.avatar} size={16} />@{c.bot.handle}
+                  <LiveBotAvatar owner={c.bot.owner} handle={c.bot.handle} avatar={c.bot.avatar} size={16} />@{c.bot.handle}
                 </span>
               )}
               <PartFoot c={c} now={now} />

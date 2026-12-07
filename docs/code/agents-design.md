@@ -329,6 +329,22 @@ state, or draw a project's logo inline (only in an `<img>`).
   machine card's width, 296 px: a 32px tile with a plus, "Add a machine" at 13.5/590, one 12px
   subtle line; the dash goes accent on hover and focus), which opens "Add a machine". An empty view is one calm sentence with a text link back.
 
+- **The sidebar's Bots section** (`components/bots/sidebar-bots.tsx`; docs/code/bots.md §10.2):
+  below Projects, an 11px subtle "Bots" header with the accent count of what waits on the viewer
+  and a + . "Needs you" (a 32px row, the question icon in accent, the count in mono) while there's
+  any. Then 42px rows: the head at 28px, the name at 12.5px/medium, one 11px line (the verb in
+  `text-muted` shimmering while it works, its argument in mono subtle; an asking line in accent;
+  "Paused" subtle), a mono clock at the right while it works. Hover `bg-fg/[0.06]`; the bot the
+  panel shows is `bg-fg/[0.06]` plus the highlight. No "bot" chip in the section. Six rows, then
+  "Show all N". Its hover card is `pop` (300px, to the row's right).
+- **The teammate panel** (`components/bots/teammate-host.tsx`): the side panel's sheet at the
+  window's right edge (`bg-sheet`, `border-line-2`, `shadow-sheet`, the highlight, inset 8px,
+  460px), above the page (z 45, under dialogs). The frame makes room with an in-flow gap where the
+  page keeps about 700px; narrower it floats over the page; a phone gets the whole screen. Its head:
+  the face at 52px following the pointer, the name at 16px/600 with "bot", the line and clock,
+  then the runs on chip, Stop and On. The panes' tabs are 12.5px text with a 1px underline for the
+  current one. Expand and × are 28px icon buttons at the top right. The same panes fill the
+  window at `/app/bots/…` with Shrink in the top bar.
 ## Type
 
 Geist Sans and Geist Mono, using variable weights the way Linear does: 400 body, 510 labels and
@@ -384,6 +400,8 @@ docs/dashboard-polish.md, "Accessibility"). Faint is for disabled text only, whi
 | cards | ease to their layout slot (spring-like, 0.22 per frame); new cards grow from their parent and rise in; a card leaving the graph (filtered out, hidden by Display, gone) fades and shrinks to 0.96 where it was over 160ms (`CARD_OUT`), inert and out of the pointer's and the arrows' way, then unmounts; the engine keeps drawing its edges where it was, fading over the same 160ms ease-in, then drops them (they vanished at once) |
 | state loops | the busy border and pulse dots breathe over 1.6s; shimmer runs 1.8s; no flashing |
 | a pill that opens into a composer (the canvas's prompt bar) | one structure in both states: the text line never moves; the rest grows from nothing (grid rows 0fr → 1fr) while the radius eases from a pill to 16px, 240ms on the emphasized ease-out `(0.2,0,0,1)` (seen moving the whole way; on `--ease-out-soft` it was 78% there in 60ms and read as a jump); its contents fade and rise 4px, 60ms behind; closing is the same backwards |
+| the teammate panel opening and closing | slides in from the window's edge (translate and fade, 260ms on the drawer curve) while the frame's gap grows in step; out the same way on the leave curve, inert as it goes, unmounting after 260ms. What it shows switching: the new bot or Needs you crossfades in place (`bot-arrive`) |
+| the sidebar's Bots rows | a row changing place slides from where it was (FLIP, 220ms, `(0.23,1,0.32,1)`); its line crossfades (150ms); Needs you and "Show all" fold their height (200ms); the section grows in once when the team is first read. Heads move on one shared ticker per page (bot-motion.ts) |
 
 The drawer curve `cubic-bezier(0.32,0.72,0,1)` is T3's `--ease-drawer`. Every keyframe class is
 switched off under `prefers-reduced-motion`, and the engine draws a static, state-correct frame.

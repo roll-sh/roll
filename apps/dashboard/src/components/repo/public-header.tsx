@@ -1,7 +1,10 @@
 import { HorizonMark, RollLogo } from "@roll/brand";
+import { useLocation } from "@tanstack/react-router";
 import { LucideProvider } from "lucide-react";
 import type { CSSProperties, ReactNode } from "react";
 import { Link } from "@/components/link";
+import { InShell, ROOM, useDocked, useHostsPanel } from "@/lib/bots-panel";
+import { useViewer } from "@/lib/viewer";
 import { NavProgress } from "../loading";
 import { useMarkState } from "../mark-state";
 import { HeaderAccount } from "./header-account";
@@ -32,11 +35,21 @@ const WITH_TABS = "6.25rem";
  * repo's file finder) and the viewer's way in (Sign in, or Dashboard and their avatar's menu);
  * under it the page's tabs and actions, when it has them. Then the page, and a quiet footer (none under a workspace).
  * What sticks below the header reads its height from `--public-top`.
+ *
+ * For someone signed in it hosts the teammate panel too (docs/code/bots.md §10.2): a bot opened from
+ * a pull request's or an issue's comments docks beside the page (the page makes room from 1200 px; narrower, it floats over the page),
+ * and links to bots open it rather than leaving.
  */
 export function PublicShell({ crumb, search, tabs, flush = false, feed = true, children }: { crumb?: ReactNode; search?: ReactNode; tabs?: ReactNode; /** The way to the feed, beside the search; off on the feed itself. */ feed?: boolean; /** The page is a workspace as tall as the window: nothing under it, so its panes never ride up over a footer. */ flush?: boolean; children: ReactNode }) {
   const { state } = useMarkState();
+  const signedIn = useViewer().status === "signed_in";
+  useHostsPanel(signedIn);
+  const pathname = useLocation({ select: (l) => l.pathname });
+  const docked = useDocked(pathname) && signedIn;
   return (
     <LucideProvider strokeWidth={1.5}>
+      <InShell.Provider value={signedIn}>
+      <div className="flex min-w-0 flex-1 flex-col transition-[padding] duration-[260ms] ease-drawer motion-reduce:transition-none max-[1199px]:!pr-0" style={{ paddingRight: docked ? ROOM : 0 }}>
       <a href="#main" className="sr-only rounded-md bg-panel px-3 py-1.5 text-[13px] text-fg focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50">
         Skip to content
       </a>
@@ -87,6 +100,8 @@ export function PublicShell({ crumb, search, tabs, flush = false, feed = true, c
           </div>
         </footer>
       )}
+      </div>
+      </InShell.Provider>
     </LucideProvider>
   );
 }

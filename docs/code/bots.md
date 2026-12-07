@@ -487,7 +487,7 @@ CREATE TABLE owner_bot_settings (
 | Pool caps | `bot_pools.max_live`, `monthly_usd` | 2 live turns per account in good standing; no money cap (subscriptions cost nothing per turn) | org admins | Pool → "Limits" |
 | Members' personal bots in org repos | `personal_bots` | on | org admins | Settings → Bots → "Members' bots" |
 | A bot's change needs a second person | `second_person` | off | owner admins | Settings → Bots → "Approval" |
-| Emergency stop | `estop` | off | owner admins, and any writer can turn it **on** | Settings → Bots (a red switch) and `/app/bots` |
+| Emergency stop | `estop` | off | owner admins, and any writer can turn it **on** | Settings → Bots (a red switch) and the owner's bots settings (`/app/bots/settings`) |
 
 `join_policy`:
 - `own_choice`: only a member adds their own account, and only they or an admin can take it
@@ -1994,8 +1994,9 @@ There's no tool for these routes, and each gets a line in `no-tool.txt` saying w
 
 The public pages (a bot's profile, the Bots tab, comments on changes and issues) follow the
 dashboard's rules: monochrome, hairlines, flat panels, accent only for busy and active states.
-What floats is `pop`. The agents surface and the dashboard's frame (`/app/bots`, the agents
-popup, sessions) follow `docs/code/agents-design.md`.
+What floats is `pop`. The agents surface and the dashboard's frame (the sidebar's Bots section,
+the teammate panel and its expanded pages under `/app/bots/…`, the agents popup) follow
+`docs/code/agents-design.md`.
 
 Everywhere:
 - no orange, no decorative gradients,
@@ -2061,6 +2062,59 @@ percent or two of the size). Small amplitudes, never a mascot.
 
 ### 10.2 Screens
 
+Bots live beside the work, not on a page of their own: a section of the dashboard's sidebar
+(screen A) and a teammate panel docked at the right of every page (screen B). There's no list of
+bots page; the addresses under `/app/bots/…` are the panel expanded to the window.
+
+**A. The sidebar's Bots section** (`components/bots/sidebar-bots.tsx`, on every dashboard page,
+below Projects; the phone's drawer has it too)
+- One row per bot the viewer works with (theirs and their orgs'): the living head at 28px
+  (`BotAvatar` with its state and `activity`, "writing" while the answer streams, asleep when
+  off or paused), the name, and one quiet line of what it's doing: "Reading src/lib.rs",
+  "Running `cargo test`", "Asks: Keep going with the rest?", "On hold · 0:29", "Paused";
+  nothing when idle. A clock while it works. No "bot" chip inside the section.
+- The row model is `teamRow` (`lib/bots-team.ts`, pure): a question waiting on the viewer
+  first, then working, on hold, idle, off (stopped or paused); by name within each. A row that
+  changes place slides there (220 ms, FLIP); its line crossfades (150 ms).
+- The header's count is only what waits on the viewer; **Needs you** sits at the top while there
+  is any and folds away (200 ms) when the last one is answered. **+** is new bot.
+- The first six rows show; **Show all N** opens the rest in place.
+- Hovering a row (300 ms; focus at once; not on touch) shows a `pop` card: what it's on and who
+  asked, the plan around its current item ("2 of 4 done"), and **Stop**.
+- A row is a link to the bot's expanded address; a plain click opens the panel instead.
+- It follows the bots live through the owners' one stream each (`useTeamFollow`, held at the
+  document's root so a page change never drops them), reading again only while a stream is down;
+  Needs you stops its own poll while they're live.
+
+**B. The teammate panel** (`components/bots/teammate-host.tsx`, `teammate-panel.tsx`,
+`teammate.tsx`; its store `lib/bots-panel.ts`)
+- A floating sheet at the window's right edge (460 px, a hairline and top highlight, `bg-sheet`),
+  sliding in over 260 ms on the drawer curve. The page makes room for it where it keeps about
+  700 px (the dashboard from 1400 px, a public page from 1200 px); narrower, it floats over the
+  page; on a phone it's the whole screen. Escape or × closes it; focus goes in as it opens and
+  back where it came from as it closes.
+- It belongs to the document, not a page: it stays open on the same bot while the viewer moves
+  around (Home, a project, a repo or pull request page for someone signed in), and the tab
+  remembers it across a reload.
+- Inside: the head at 52px following the pointer, the name, "bot", the line and clock (the
+  row's), the runs on chip, On/Paused, and **Stop** while it works. Then its panes: **Now** (the
+  live session, its plan, work log and request card, or a chat; the composer steers while it
+  works and starts a chat when it's idle), Sessions, Instructions, Memory, Settings and Audit.
+  The same components as the expanded page, never a second chat or session view.
+- **Needs you** opens it on the requests (the same list as `/app/bots/inbox`); an asking row
+  opens straight to its card. Answering anywhere (the panel, a session, a pull request) takes the
+  request out of Needs you and the count at once.
+- **Expand** fills the window at the view's address; **Shrink** comes back to the page it was
+  expanded from (Back does too). A deep link (a tracking comment, Slack, mail) lands expanded.
+- Inside the dashboard's frame (and a public page's, for someone signed in) a plain click on a
+  link to a bot, one of its sessions, Needs you, or the profile of a bot the viewer works with
+  opens the panel (`components/link.tsx`); a modified click, a new tab and the expanded pages
+  still go where the link says. Public pages for others keep linking to the profile.
+- ⌘K's "ask a bot" sends, then opens the chat it started in the panel.
+- Heads shown elsewhere (mention lists, a goal's lanes, the profile, comments) live as the row
+  does for a bot the viewer works with (`LiveBotAvatar`); a chat's, a session's and a tracking
+  comment's head act out their own live step.
+
 **1. The Bots tab** (`/{owner}?tab=bots`; add `"bots"` to `OwnerTab`,
 `apps/dashboard/src/lib/owner-page.ts:9`, and to the tab map in `components/owner/owner-tabs.tsx`)
 - Layout: a grid of `BotCard`s, 3 across at ≥1024px and 1 on phones. A card shows:
@@ -2085,7 +2139,7 @@ percent or two of the size). Small amplitudes, never a mascot.
   with `--viz-*` by kind, as person profiles are.
 - A members-only bot is 404 to others.
 
-**3. New bot** (`/app/bots/new`, a page in the dashboard frame)
+**3. New bot** (`/app/bots/new`, a page in the dashboard frame, from the section's **+**)
 - A single column of sections: Who (owner select) · Name (handle with a live availability
   check, display name, role) · Avatar (generated, or upload) · Home (machine list with online
   dots, or "A private sandbox") · Model (provider, model and effort from the home's
@@ -2094,10 +2148,12 @@ percent or two of the size). Small amplitudes, never a mascot.
 - **Make @rev**. After that the page shows "Setting up its home…" with the sign-in card when
   it's needed (`components/agents/sign-in.tsx`), then **Say hello**, which runs the test chat.
 
-**4. A bot's settings** (`/app/bots/$owner/$handle`, tabs by search param)
-- The tabs are Overview · Instructions · Memory · Access · How it pays · Budget · Audit.
-- **Overview**: open sessions (`SessionSummary` rows), usage this month (mono numbers), and
-  Pause / Stop all / Delete.
+**4. A bot, expanded** (`/app/bots/$owner/$handle`, the pane by `?tab=`; a session at
+`…/sessions/$id`; a lead's goal at `…/goals/$work`)
+- The panel's panes filling the window: Now · Sessions · Instructions · Memory · Settings ·
+  Audit, with **Shrink** and **Profile** in the top bar and "Bots / @rev" as the crumb.
+- **Settings**: what it is, where it runs and how it pays, its budget, and Pause / Emergency
+  stop / Remove.
 - **Instructions**: an editor and revisions on the right; each revision opens as a diff.
 - **Memory**: a list of entries with:
   - a "private" tag where it applies,
@@ -2126,7 +2182,8 @@ percent or two of the size). Small amplitudes, never a mascot.
   so the org's fallback key ran it".
 - Non-admins never see which pool account served a turn. roll doesn't know that either.
 
-**7. Needs you** (`/app/bots/inbox`, and a count on the Bots row of the sidebar's nav)
+**7. Needs you** (the panel's requests view, expanded at `/app/bots/inbox`; the count in the
+sidebar's Bots section)
 - A list of `InboxItem`s grouped by owner. Each row has the bot, the question in one line, the
   subject, the deadline (mono) and its options as buttons. The primary option is accent, the
   rest are plain.
@@ -2176,8 +2233,9 @@ percent or two of the size). Small amplitudes, never a mascot.
   the hexagon and "bot".
 - A bot that would hold right now shows why, as a muted line ("on hold: plan at 82%").
 
-**13. The command palette** (`components/agents/command-palette.tsx`)
-- "Ask a bot…" picks a bot, then a subject (this change or issue, or a chat).
+**13. The command palette** (`components/palette-ask.tsx`)
+- `@` lists the viewer's bots; the line asks the one picked, which starts a chat and opens it in
+  the teammate panel.
 
 **14. A bot session in the agents surface**
 - It opens in the existing conversation sheet (transcript, work log, composer, request cards,
@@ -2221,15 +2279,20 @@ bot screen drives the mark.
 - `apps/dashboard/src/lib/bots-api.ts`: the client and the types in §10.6.
 - `apps/dashboard/src/lib/bot-state.ts`: the display state (§2.3) and the runs on text, pure
   and tested.
-- `apps/dashboard/src/components/bots/`: `bot-avatar.tsx`, `bot-chip.tsx`, `state-glyph.tsx`,
-  `runs-on.tsx`, `ack-row.tsx`, `tracking-comment.tsx`, `bot-card.tsx`, `credential-picker.tsx`,
-  `plan-card.tsx`, `goal-tree.tsx`, `needs-you.tsx`, `memory-list.tsx`, `pool-admin.tsx`,
-  `pool-member.tsx`, `pool-signin.tsx`, `seats.tsx`, `mention-list.tsx`, `comments.tsx`.
+- `apps/dashboard/src/lib/bots-team.ts` (the viewer's bots followed live, and the row model),
+  `lib/bots-panel.ts` (the panel's store, its addresses and the shell's link rule).
+- `apps/dashboard/src/components/bots/`: `bot-avatar.tsx`, `live-avatar.tsx`, `bot-chip.tsx`,
+  `state-glyph.tsx`, `runs-on.tsx`, `ack-row.tsx`, `tracking-comment.tsx`, `bot-card.tsx`,
+  `credential-picker.tsx`, `goal-view.tsx`, `needs-you.tsx`, `memory-list.tsx`, `pool.tsx`,
+  `mention-list.tsx`, `comments.tsx`, `sidebar-bots.tsx`, `teammate-host.tsx`,
+  `teammate-panel.tsx`, `teammate.tsx`, `expanded.tsx`.
 - `apps/dashboard/src/components/owner/settings-bots.tsx`.
 - Routes:
   - `routes/$owner/@{$handle}.tsx` (TanStack's prefixed parameter; a static prefix outranks the
     bare `$repo`, which is to be confirmed when the route tree is generated),
-  - `routes/app/bots/index.tsx`, `new.tsx`, `inbox.tsx`, `$owner.$handle.tsx`.
+  - `routes/app/bots/new.tsx`, `inbox.tsx`, `settings.tsx`, `$owner/$handle/index.tsx`,
+    `$owner/$handle/sessions/$id.tsx`, `$owner/$handle/goals/$work.tsx` (no index: the
+    sidebar's section is the list).
 
 No new top-level route and no file in `public/`, so no new reserved owner name
 (`names.rs`, `reserved-names.ts`).

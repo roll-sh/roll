@@ -6,7 +6,7 @@ import { useLoad } from "./app-ui";
 import { useRepoBotEvents } from "../repo/live";
 import { usePollWhenDown } from "@/lib/bots-live";
 import { useEffect, useRef } from "react";
-import { BotAvatar } from "./bot-avatar";
+import { LiveBotAvatar } from "./live-avatar";
 import { GOAL_WORD, MOVING, Spent, TeamLine } from "./goal-parts";
 import { StateGlyph } from "./state-glyph";
 
@@ -47,7 +47,7 @@ export function GoalStrip({ goal: g, viewer }: { goal: Goal; viewer: string | nu
   return (
     <section aria-label="This issue is a goal" className="bot-arrive overflow-hidden rounded-xl border border-line bg-panel">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3">
-        <BotAvatar owner={lead.owner} handle={lead.handle} avatar={lead.avatar} size={24} state={laneState(g.children)} />
+        <LiveBotAvatar owner={lead.owner} handle={lead.handle} avatar={lead.avatar} size={24} state={laneState(g.children)} />
         <p className="min-w-0 flex-1 text-[13px]">
           <span className="text-muted">A goal led by </span>
           <span className="font-medium">@{lead.handle}</span>

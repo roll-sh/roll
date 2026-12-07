@@ -47,7 +47,7 @@ Monorepo for roll, serverless infrastructure. Use pnpm for the web side (`apps/*
   in `bg-panel` with a plain border: over a panel it reads as part of it. Rows inside one hover
   with `bg-fg/[0.06]`, not `bg-panel-2` (that's the surface's own colour).
 - **Exception: the agents surface and the dashboard's frame** (popup, `/app/agents`, desktop
-  Agents window; the dashboard shell, its projects sidebar and the project canvas). At the user's
+  Agents window; the dashboard shell, its projects sidebar and Bots section, the teammate panel and the project canvas). At the user's
   request they have layered surfaces, soft shadows on floating things, glass popovers and
   Linear-style weights. Their rules are in `docs/code/agents-design.md`. Everything else above still
   applies there (accent, no orange, Horizon, motion).
@@ -214,7 +214,11 @@ The product should feel alive: dots react to the cursor and the marks "think". E
     decided it. A lead writes no code: that's grants (`refuse_lead_code`), not prompts. Wake-ups
     are durable (`bot_inbox`, written with their cause; a lead's from the sweep, keyed by its
     subtree's fingerprint): never drive a bot from the broadcast channel. Tests:
-    `code-control/tests/bots.rs`, the pool's in `agent-host/tests/pool.rs`.
+    `code-control/tests/bots.rs`, the pool's in `agent-host/tests/pool.rs`. In the dashboard a bot lives in the
+    sidebar's Bots section and the teammate panel beside every page (`lib/bots-panel.ts`,
+    `lib/bots-team.ts`; docs/code/bots.md §10.2), its head moving with what it's doing
+    (`lib/bot-motion.ts`; still under reduced motion): a link to a bot opens the panel;
+    `/app/bots/…` are the panel expanded, the addresses links from outside use.
   - roll's own reviewer is `crates/code-review` (providers, prompts, modes, pricing; no routes),
     `crates/code-index` (symbols, references and trigram search per repo, following the default
     branch) and `crates/code-control/src/ai/` (jobs, metering, routes).

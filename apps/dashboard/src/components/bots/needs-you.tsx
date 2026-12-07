@@ -4,16 +4,17 @@ import { AnimatedHeight } from "@/components/agents/animated-height";
 import { AppShell } from "@/components/app-shell";
 import { Link } from "@/components/link";
 import { subjectHref, subjectTitle, viewerBots, type InboxItem, type RequestKind } from "@/lib/bots-api";
-import { sessionHref } from "@/lib/bots-palette";
+import { goalHref } from "@/lib/bot-goal";
+import { sessionHref } from "@/lib/bots-panel";
 import { dropInboxItem, refreshInbox, restoreInboxItem, useInbox } from "@/lib/bots-inbox";
 import { useBotStream } from "@/lib/bots-live";
 import { useOrgs } from "@/lib/org-scope";
 import { duration, sessionLine } from "@/lib/bot-state";
 import { ago, formatDateTime } from "@/lib/time";
-import { Failed, FirstRun, ghost, H1, LEAD, NoBotsHere, Rows, sheet, Tag, usd, useLoad, useWho } from "./app-ui";
+import { Failed, FirstRun, H1, LEAD, NoBotsHere, Rows, sheet, Tag, usd, useLoad, useWho } from "./app-ui";
 import { StateGlyph } from "./state-glyph";
 import { BotAvatar } from "./bot-avatar";
-import { botAppHref } from "./bots-list";
+import { BotsCrumb, ShrinkButton } from "./expanded";
 import { useNow } from "./clock";
 import { DenialNote, RequestChoices, RequestWords, RequestWordsBox, useAnswer } from "./request-answer";
 
@@ -40,7 +41,8 @@ const deadlineWord = (r: InboxItem["request"]) => {
 const SAID_MS = 1400;
 
 /**
- * Needs you (`/app/bots/inbox`, docs/code/bots.md §10.2.7): every question, plan and approval bots
+ * Needs you (the top of the sidebar's Bots and the teammate panel; expanded, `/app/bots/inbox`;
+ * docs/code/bots.md §10.2): every question, plan and approval bots
  * have waiting on the viewer, across every owner, oldest first. Each is answered where it is: one
  * press on a choice (or its number key), or a line in their own words. An answered card says what
  * it sent, then folds away; one whose answer failed stays, saying why.
@@ -48,8 +50,34 @@ const SAID_MS = 1400;
 export function NeedsYou() {
   const who = useWho();
   const inbox = useInbox(who.status === "in");
+  const now = useNow(true, Math.floor(Date.now() / 1000));
+  const waiting = inbox.items.length;
+  return (
+    <AppShell crumb={<BotsCrumb parts={["Needs you"]} />} actions={<ShrinkButton view={{ kind: "inbox" }} />}>
+      <div className="mx-auto max-w-3xl space-y-6">
+        <header>
+          <h1 className={`${H1} flex items-baseline gap-2.5`}>
+            Needs you
+            {waiting > 0 && <span className="font-mono text-[15px] font-normal tracking-normal text-accent tabular-nums">{waiting}</span>}
+          </h1>
+          <p className={`${LEAD} mt-1.5 max-w-[60ch]`}>Questions and approvals bots are waiting on, oldest first. Answer here and the bot goes on at once.</p>
+        </header>
+        <NeedsYouList />
+        {who.status === "in" && inbox.status !== "absent" && <Today now={now} />}
+      </div>
+    </AppShell>
+  );
+}
+
+/**
+ * The requests themselves, oldest first, each answered in place; an answered one says what was
+ * sent, then folds away. The page's list and the teammate panel's (`dense`: a narrower column).
+ */
+export function NeedsYouList({ dense = false }: { dense?: boolean }) {
+  const who = useWho();
+  const inbox = useInbox(who.status === "in");
   // Requests move on their bots' owners' streams: every owner this viewer answers for (theirs and
-  // their orgs'), followed while the page is open; the store stops polling while all are live.
+  // their orgs'), followed while it's shown; the store stops polling while all are live.
   const { orgs } = useOrgs();
   useBotStream(who.status === "in" ? [who.handle ?? "", ...orgs.map((o) => o.name)] : [], () => {}, true);
   const now = useNow(true, Math.floor(Date.now() / 1000));
@@ -77,62 +105,27 @@ export function NeedsYou() {
     const open = inbox.items.filter((i) => !leaving.has(i.request.id)).map((item) => ({ item, said: null as string | null, folding: false }));
     return [...open, ...[...leaving.values()]].sort((a, b) => a.item.request.created_at - b.item.request.created_at);
   }, [inbox.items, leaving]);
-  const waiting = inbox.items.length;
 
-  const crumb = (
-    <span className="flex min-w-0 items-center gap-1.5">
-      <Link href="/app/bots" className="text-muted hover:text-fg">
-        Bots
-      </Link>
-      <span className="text-line-3">/</span>
-      <span className="truncate">Needs you</span>
-    </span>
-  );
+  if (who.status === "out") return <div className={`${sheet} px-6 py-8 text-center text-[13px] text-muted`}>Sign in to see what bots are waiting on.</div>;
+  if (who.status === "loading" || inbox.status === "idle" || (inbox.status === "loading" && !rows.length)) return <Rows n={3} />;
+  if (inbox.status === "absent") return <NoBotsHere />;
+  if (inbox.status === "error" && !rows.length) return <Failed what="what's waiting on you" error={inbox.error ?? ""} onRetry={() => void refreshInbox()} />;
+  if (!rows.length)
+    return (
+      <FirstRun face={{ owner: "inbox", handle: "inbox", avatar: { kind: "generated", seed: "needs-you" } }} size={dense ? 52 : 64} title="Nothing waits on you">
+        When a bot asks you something or needs an approval, it shows here and as a count on Bots in the sidebar.
+      </FirstRun>
+    );
   return (
-    <AppShell crumb={crumb}>
-      <div className="mx-auto max-w-3xl space-y-6">
-        <header>
-          <h1 className={`${H1} flex items-baseline gap-2.5`}>
-            Needs you
-            {waiting > 0 && <span className="font-mono text-[15px] font-normal tracking-normal text-accent tabular-nums">{waiting}</span>}
-          </h1>
-          <p className={`${LEAD} mt-1.5 max-w-[60ch]`}>Questions and approvals bots are waiting on, oldest first. Answer here and the bot goes on at once.</p>
-        </header>
-        {who.status === "out" ? (
-          <div className={`${sheet} px-6 py-8 text-center text-[13px] text-muted`}>Sign in to see what bots are waiting on.</div>
-        ) : who.status === "loading" || inbox.status === "idle" || (inbox.status === "loading" && !rows.length) ? (
-          <Rows n={3} />
-        ) : inbox.status === "absent" ? (
-          <NoBotsHere />
-        ) : inbox.status === "error" && !rows.length ? (
-          <Failed what="what's waiting on you" error={inbox.error ?? ""} onRetry={() => void refreshInbox()} />
-        ) : !rows.length ? (
-          <FirstRun
-            face={{ owner: "inbox", handle: "inbox", avatar: { kind: "generated", seed: "needs-you" } }}
-            size={64}
-            title="Nothing waits on you"
-            action={
-              <Link href="/app/bots" className={ghost}>
-                See your bots
-              </Link>
-            }
-          >
-            When a bot asks you something or needs an approval, it shows here and as a count on Bots in the sidebar.
-          </FirstRun>
-        ) : (
-          <ol className="space-y-3" aria-label="Waiting on you, oldest first">
-            {rows.map((r) => (
-              <li key={r.item.request.id}>
-                <AnimatedHeight closed={r.folding} onClosed={() => gone(r.item.request.id)}>
-                  <div className="pb-0.5">{r.said !== null ? <Said item={r.item} said={r.said} /> : <InboxCard item={r.item} now={now} onAnswered={answered} />}</div>
-                </AnimatedHeight>
-              </li>
-            ))}
-          </ol>
-        )}
-        {who.status === "in" && inbox.status !== "absent" && <Today now={now} />}
-      </div>
-    </AppShell>
+    <ol className={dense ? "space-y-2.5" : "space-y-3"} aria-label="Waiting on you, oldest first">
+      {rows.map((r) => (
+        <li key={r.item.request.id}>
+          <AnimatedHeight closed={r.folding} onClosed={() => gone(r.item.request.id)}>
+            <div className="pb-0.5">{r.said !== null ? <Said item={r.item} said={r.said} /> : <InboxCard item={r.item} now={now} onAnswered={answered} />}</div>
+          </AnimatedHeight>
+        </li>
+      ))}
+    </ol>
   );
 }
 
@@ -201,7 +194,7 @@ export function InboxCard({ item, now, onAnswered, here = false }: { item: Inbox
   const r = item.request;
   const x = useAnswer(r, item.owner, (said) => onAnswered(item, said), () => restoreInboxItem(item));
   const subject = subjectHref(item.subject);
-  const session = `${botAppHref(item.owner, item.bot.handle)}/sessions/${encodeURIComponent(r.session)}`;
+  const session = sessionHref(item.owner, item.bot.handle, r.session);
   const subjectWord = item.subject.kind === "change" ? "Pull request" : item.subject.kind === "work" ? "Issue" : item.subject.kind === "chat" ? "A chat" : "A test chat";
   return (
     <article
@@ -247,7 +240,7 @@ export function InboxCard({ item, now, onAnswered, here = false }: { item: Inbox
             after={
               <>
                 {item.subject.kind === "work" && r.kind === "plan" && (
-                  <Link href={`${botAppHref(item.owner, item.bot.handle)}/goals/${encodeURIComponent(item.subject.id)}`} className="inline-flex h-8 items-center gap-1 rounded-lg px-2 text-[12.5px] text-muted hover:text-fg">
+                  <Link href={goalHref(item.owner, item.bot.handle, item.subject.id)} className="inline-flex h-8 items-center gap-1 rounded-lg px-2 text-[12.5px] text-muted hover:text-fg">
                     Read the plan
                     <ArrowUpRight className="size-3.5" />
                   </Link>

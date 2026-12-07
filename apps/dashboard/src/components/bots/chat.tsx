@@ -5,6 +5,7 @@ import type { MarkState } from "@roll/brand";
 import { useMarkActions, useMarkBusy } from "@/components/mark-state";
 import type { BotRequest, LiveStep, SessionView, Turn } from "@/lib/bots-api";
 import { activeTurn, carriesOn, carryOnLine, duration, stepsOf } from "@/lib/bot-state";
+import { activityOf } from "@/lib/bot-activity";
 import { BotAvatar } from "./bot-avatar";
 import { useFollowEnd } from "./follow";
 import { DenialNote, RequestChoices, RequestWords, RequestWordsBox, useAnswer } from "./request-answer";
@@ -91,7 +92,7 @@ function BotTurn({ turn: t, steps, owner, handle, avatar, asked }: { turn: Turn;
   return (
     <div className="flex gap-3">
       <span className="mt-0.5 shrink-0">
-          <BotAvatar owner={owner} handle={handle} avatar={avatar} size={24} state={t.state === "waiting" ? "needs_you" : going ? (steps.at(-1)?.status === "running" ? "working" : "thinking") : undefined} />
+          <BotAvatar owner={owner} handle={handle} avatar={avatar} size={24} state={t.state === "waiting" ? "needs_you" : going ? (steps.at(-1)?.status === "running" ? "working" : "thinking") : undefined} activity={going ? (activityOf(steps.at(-1)) ?? (t.state === "running" && t.reply ? "writing" : null)) : null} />
         </span>
       <div className="min-w-0 flex-1 space-y-2">
         {going && !reply && t.state !== "waiting" && (

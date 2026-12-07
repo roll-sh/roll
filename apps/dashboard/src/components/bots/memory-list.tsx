@@ -6,7 +6,7 @@ import { Link } from "@/components/link";
 import { viewerBots, type MemoryEntry } from "@/lib/bots-api";
 import { ago } from "@/lib/time";
 import { DotLine, errorText, Failed, field, ghost, Rows, sheet, solid, Tag, useLoad } from "./app-ui";
-import { botAppHref } from "./bots-list";
+import { sessionHref } from "@/lib/bots-panel";
 import { useNow } from "./clock";
 
 const UNDO_MS = 6000;
@@ -173,7 +173,7 @@ function Entry({ entry: m, owner, handle, now, onForget, onEdited }: { entry: Me
               <DotLine className="min-w-0">
                 {m.repo ? <span className="font-mono text-[11.5px]">{m.repo}</span> : <span>Every repository</span>}
                 {m.source.kind === "turn" ? (
-                  <Link href={`${botAppHref(owner, handle)}/sessions/${encodeURIComponent(m.source.session)}`} className="hover:text-fg">
+                  <Link href={sessionHref(owner, handle, m.source.session)} className="hover:text-fg">
                     Learned in a session
                   </Link>
                 ) : (

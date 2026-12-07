@@ -1,7 +1,7 @@
 /**
  * ⌘K's bots (docs/code/bots.md §10.2.13): the bots the viewer can ask, from their own and each of
  * their orgs', read when the palette opens; and the ask itself, which starts a chat turn with one
- * (the call the bot page's Chat tab makes) and says where its session is. The client loads with the
+ * (the call the panel's composer makes) and says which session it is. The client loads with the
  * palette (`import()`), never with the shell.
  */
 
@@ -36,12 +36,9 @@ export function usePaletteBots(on: boolean): PaletteBots {
   return me ? s : { status: "absent", bots: [] };
 }
 
-/** Where a bot's session opens: `/app/bots/{owner}/{handle}/sessions/{id}`. */
-export const sessionHref = (owner: string, handle: string, id: string) => `/app/bots/${encodeURIComponent(owner)}/${encodeURIComponent(handle)}/sessions/${encodeURIComponent(id)}`;
-
-/** Ask a bot from ⌘K: a chat turn with `message`. Resolves to its session's page. */
+/** Ask a bot from ⌘K: a chat turn with `message`. Resolves to its session's id. */
 export async function askBot(owner: string, handle: string, message: string): Promise<string> {
   const { viewerBots, newKey } = await import("./bots-api");
   const s = await viewerBots.startSession(owner, handle, { subject: { kind: "chat" }, message, key: newKey() });
-  return sessionHref(owner, handle, s.id);
+  return s.id;
 }

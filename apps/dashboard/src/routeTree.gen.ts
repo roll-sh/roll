@@ -51,7 +51,6 @@ import { Route as AppAppsIndexRouteImport } from './routes/app/apps/index'
 import { Route as AppAppsIdRouteImport } from './routes/app/apps/$id'
 import { Route as AppAppsAlertsRouteImport } from './routes/app/apps/alerts'
 import { Route as AppAppsVisitRouteImport } from './routes/app/apps/visit'
-import { Route as AppBotsIndexRouteImport } from './routes/app/bots/index'
 import { Route as AppBotsInboxRouteImport } from './routes/app/bots/inbox'
 import { Route as AppBotsNewRouteImport } from './routes/app/bots/new'
 import { Route as AppBotsSettingsRouteImport } from './routes/app/bots/settings'
@@ -315,11 +314,6 @@ const AppAppsAlertsRoute = AppAppsAlertsRouteImport.update({
 const AppAppsVisitRoute = AppAppsVisitRouteImport.update({
   id: '/app/apps/visit',
   path: '/app/apps/visit',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const AppBotsIndexRoute = AppBotsIndexRouteImport.update({
-  id: '/app/bots/',
-  path: '/app/bots/',
   getParentRoute: () => rootRouteImport,
 } as any)
 const AppBotsInboxRoute = AppBotsInboxRouteImport.update({
@@ -658,7 +652,6 @@ export interface FileRoutesByFullPath {
   '/app/access/': typeof AppAccessIndexRoute
   '/app/agents/': typeof AppAgentsIndexRoute
   '/app/apps/': typeof AppAppsIndexRoute
-  '/app/bots/': typeof AppBotsIndexRoute
   '/app/code/': typeof AppCodeIndexRoute
   '/app/nosql/': typeof AppNosqlIndexRoute
   '/app/queues/': typeof AppQueuesIndexRoute
@@ -755,7 +748,6 @@ export interface FileRoutesByTo {
   '/app/access': typeof AppAccessIndexRoute
   '/app/agents': typeof AppAgentsIndexRoute
   '/app/apps': typeof AppAppsIndexRoute
-  '/app/bots': typeof AppBotsIndexRoute
   '/app/code': typeof AppCodeIndexRoute
   '/app/nosql': typeof AppNosqlIndexRoute
   '/app/queues': typeof AppQueuesIndexRoute
@@ -854,7 +846,6 @@ export interface FileRoutesById {
   '/app/access/': typeof AppAccessIndexRoute
   '/app/agents/': typeof AppAgentsIndexRoute
   '/app/apps/': typeof AppAppsIndexRoute
-  '/app/bots/': typeof AppBotsIndexRoute
   '/app/code/': typeof AppCodeIndexRoute
   '/app/nosql/': typeof AppNosqlIndexRoute
   '/app/queues/': typeof AppQueuesIndexRoute
@@ -954,7 +945,6 @@ export interface FileRouteTypes {
     | '/app/access/'
     | '/app/agents/'
     | '/app/apps/'
-    | '/app/bots/'
     | '/app/code/'
     | '/app/nosql/'
     | '/app/queues/'
@@ -1051,7 +1041,6 @@ export interface FileRouteTypes {
     | '/app/access'
     | '/app/agents'
     | '/app/apps'
-    | '/app/bots'
     | '/app/code'
     | '/app/nosql'
     | '/app/queues'
@@ -1149,7 +1138,6 @@ export interface FileRouteTypes {
     | '/app/access/'
     | '/app/agents/'
     | '/app/apps/'
-    | '/app/bots/'
     | '/app/code/'
     | '/app/nosql/'
     | '/app/queues/'
@@ -1242,7 +1230,6 @@ export interface RootRouteChildren {
   AppAccessIndexRoute: typeof AppAccessIndexRoute
   AppAgentsIndexRoute: typeof AppAgentsIndexRoute
   AppAppsIndexRoute: typeof AppAppsIndexRoute
-  AppBotsIndexRoute: typeof AppBotsIndexRoute
   AppCodeIndexRoute: typeof AppCodeIndexRoute
   AppNosqlIndexRoute: typeof AppNosqlIndexRoute
   AppQueuesIndexRoute: typeof AppQueuesIndexRoute
@@ -1559,13 +1546,6 @@ declare module '@tanstack/react-router' {
       path: '/app/apps/visit'
       fullPath: '/app/apps/visit'
       preLoaderRoute: typeof AppAppsVisitRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/app/bots/': {
-      id: '/app/bots/'
-      path: '/app/bots'
-      fullPath: '/app/bots/'
-      preLoaderRoute: typeof AppBotsIndexRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/app/bots/inbox': {
@@ -2057,7 +2037,6 @@ const rootRouteChildren: RootRouteChildren = {
   AppAccessIndexRoute: AppAccessIndexRoute,
   AppAgentsIndexRoute: AppAgentsIndexRoute,
   AppAppsIndexRoute: AppAppsIndexRoute,
-  AppBotsIndexRoute: AppBotsIndexRoute,
   AppCodeIndexRoute: AppCodeIndexRoute,
   AppNosqlIndexRoute: AppNosqlIndexRoute,
   AppQueuesIndexRoute: AppQueuesIndexRoute,

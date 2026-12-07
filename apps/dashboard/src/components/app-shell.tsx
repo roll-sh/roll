@@ -11,6 +11,7 @@ import { MarkLogo } from "./mark-state";
 import { ReauthDialog } from "./reauth-dialog";
 import { Link } from "@/components/link";
 import { useSession } from "@/lib/accounts-session";
+import { InShell, ROOM, useDocked, useHostsPanel } from "@/lib/bots-panel";
 import { rememberPlace } from "@/lib/recent-places";
 import { useUnreachableSince } from "@/lib/reach";
 import { ROLL_API } from "@/lib/roll-api";
@@ -60,6 +61,15 @@ export function AppShell({
   const column = full ? "" : wide ? "max-w-[1480px]" : "max-w-6xl";
 
   useEffect(() => setDrawer(false), [pathname]);
+  // The teammate panel docks beside the page (components/bots/teammate-host.tsx, at the document's
+  // root so pages come and go under it): the frame makes room for it from 1400 px (where the page keeps
+  // 700 px beside the sidebar; narrower, it floats over the page), and a bot opened
+  // from the phone's drawer closes the drawer.
+  useHostsPanel();
+  const docked = useDocked(pathname);
+  useEffect(() => {
+    if (docked) setDrawer(false);
+  }, [docked]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -87,6 +97,7 @@ export function AppShell({
 
   return (
     <LucideProvider strokeWidth={1.5}>
+      <InShell.Provider value={true}>
       <div data-agents className={`flex w-full ${bleed ? "h-svh overflow-hidden" : "min-h-svh"}`}>
         {/* The first stop for a keyboard: past the sidebar and the top bar, to the page. */}
         <a href="#main" className="sr-only rounded-md bg-panel px-3 py-1.5 text-[12.5px] text-fg shadow-pop focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50">
@@ -139,6 +150,12 @@ export function AppShell({
             )}
           </div>
         </div>
+        {/* Room for the docked teammate panel: it grows with the panel's slide (the same 260 ms), so the page narrows in step. */}
+        <div
+          aria-hidden
+          className={`hidden shrink-0 transition-[width] duration-[260ms] motion-reduce:transition-none min-[1400px]:block ${docked ? "ease-drawer" : "ease-[cubic-bezier(0.4,0,0.2,1)]"}`}
+          style={{ width: docked ? ROOM : 0 }}
+        />
 
         {drawer && (
           <div className="fixed inset-0 z-40 md:hidden" onMouseDown={(e) => e.target === e.currentTarget && setDrawer(false)}>
@@ -168,6 +185,7 @@ export function AppShell({
           <PaletteAsk onClose={() => setPaletteOpen(false)} />
         </DialogSheet>
       </div>
+      </InShell.Provider>
     </LucideProvider>
   );
 }

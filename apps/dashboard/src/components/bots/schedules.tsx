@@ -7,7 +7,7 @@ import { Switch } from "@/components/ui";
 import { cronText } from "@/lib/automations-ui";
 import { viewerBots, type BotRow, type ScheduledAsk, type ScheduledAskInput } from "@/lib/bots-api";
 import { ApiError } from "@/lib/code-call";
-import { sessionHref } from "@/lib/bots-palette";
+import { sessionHref } from "@/lib/bots-panel";
 import { ago, formatDateTime } from "@/lib/time";
 import { DotLine, errorText, Failed, ghost, Rows, Section, solid, useLoad } from "./app-ui";
 import { useNow } from "./clock";

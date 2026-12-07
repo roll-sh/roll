@@ -12,7 +12,7 @@ import { copyPlain } from "@/lib/clipboard";
 import { activityDays, activityStats, STATES } from "@/lib/bot-state";
 import type { Layer } from "@/lib/profile";
 import { ago } from "@/lib/time";
-import { BotAvatar } from "./bot-avatar";
+import { LiveBotAvatar } from "./live-avatar";
 import { modelText } from "./bot-card";
 import { BotChip } from "./bot-chip";
 import { RollingNumber } from "./clock";
@@ -51,7 +51,7 @@ function Card({ bot: b, org }: { bot: PublicBot; org: boolean }) {
   return (
     <div className="min-w-0">
       <div className="flex items-center gap-5 lg:block">
-        <BotAvatar owner={b.owner} handle={b.handle} avatar={b.avatar} size={256} state={b.display} className="size-24 lg:size-64" />
+        <LiveBotAvatar owner={b.owner} handle={b.handle} avatar={b.avatar} size={256} state={b.display} className="size-24 lg:size-64" />
         <div className="min-w-0 lg:mt-[22px]">
           <h1 className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1 text-[24px] leading-[1.1] font-semibold tracking-[-0.045em] text-balance lg:text-[27px]">
             {b.display_name}

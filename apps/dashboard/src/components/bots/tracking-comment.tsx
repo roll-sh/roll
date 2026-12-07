@@ -6,6 +6,7 @@ import { Link } from "@/components/link";
 import { botHref, newKey, viewerBots, type BotRequest, type Comment, type SessionView, type Turn } from "@/lib/bots-api";
 import { activeTurn, answersRequest, carriesOn, duration, foldLine, latestTurn, live, planOf, planProgress, againLine, stateWord, stepLine, stepsOf, turnWhy } from "@/lib/bot-state";
 import { ago } from "@/lib/time";
+import { activityOf } from "@/lib/bot-activity";
 import { BotAvatar } from "./bot-avatar";
 import { BotChip } from "./bot-chip";
 import { Clock, useNow } from "./clock";
@@ -118,7 +119,7 @@ export function TrackingComment({
           aria-expanded={open}
           className="group -my-1 flex min-w-0 flex-1 items-center gap-2.5 rounded-lg py-1 text-left outline-none focus-visible:ring-2 focus-visible:ring-accent/70"
         >
-          <BotAvatar owner={owner} handle={handle} size={20} state={s.display} />
+          <BotAvatar owner={owner} handle={handle} size={20} state={s.display} activity={going ? activityOf(s.live?.step) : null} />
           <span className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-0.5 text-[13px]">
             <span className="flex shrink-0 items-center gap-1.5">
               <span className="font-medium text-fg">@{handle}</span>

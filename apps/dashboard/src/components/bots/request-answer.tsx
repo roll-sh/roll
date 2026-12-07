@@ -6,6 +6,7 @@ import { viewerBots, type BotRequest } from "@/lib/bots-api";
 import { approvalOf, wordsAnswer, wordsPlaceholder } from "@/lib/bot-state";
 import { errorText } from "./app-ui";
 import { Busy } from "./session-parts";
+import { dropInboxItem } from "@/lib/bots-inbox";
 
 /**
  * A bot's request answered in place, the one way everywhere it shows (Needs you, the session, the
@@ -52,6 +53,8 @@ export function useAnswer(r: BotRequest, owner: string, onAnswered: (said: strin
     setError(null);
     try {
       await viewerBots.answer(owner, r.id, option ? { option, text: words } : { text: words });
+      // Answered wherever it was (the panel, a session, a pull request): out of Needs you and the sidebar's count at once.
+      dropInboxItem(r.id);
       onAnswered(words && option ? `${said}: “${words}”` : said);
     } catch (e) {
       onFailed?.();

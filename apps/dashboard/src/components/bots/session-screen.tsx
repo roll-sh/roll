@@ -11,8 +11,9 @@ import { changedFiles, foldSteps, keptLine, type LogEntry } from "@/lib/bot-work
 import { ago, formatDateTime } from "@/lib/time";
 import { errorText, Failed, Rows, sheet, Tag, useLoad, useWho } from "./app-ui";
 import { newer, useBotStream } from "@/lib/bots-live";
+import { activityOf } from "@/lib/bot-activity";
 import { BotAvatar } from "./bot-avatar";
-import { botAppHref } from "./bots-list";
+import { botAppHref } from "@/lib/bots-panel";
 import { Composer, useSuccessWhenDone } from "./chat";
 import { Clock, useNow } from "./clock";
 import { InboxCard } from "./needs-you";
@@ -20,6 +21,7 @@ import { RunsOn } from "./runs-on";
 import { Busy, PlanList, StepRow, TurnWhy } from "./session-parts";
 import { StateGlyph } from "./state-glyph";
 import { useFollowEnd } from "./follow";
+import { BotsCrumb, ShrinkButton } from "./expanded";
 
 /** How many of a turn's work log entries show before "Show N earlier steps". */
 const RECENT = 12;
@@ -103,17 +105,14 @@ export function SessionScreen({ owner, handle, id }: { owner: string; handle: st
   useSuccessWhenDone(going);
 
   const crumb = (
-    <span className="flex min-w-0 items-center gap-1.5">
-      <Link href="/app/bots" className="shrink-0 text-muted hover:text-fg">
-        Bots
-      </Link>
-      <span className="text-line-3">/</span>
-      <Link href={botAppHref(owner, handle)} className="shrink-0 text-muted hover:text-fg">
-        @{handle}
-      </Link>
-      <span className="text-line-3">/</span>
-      <span className="truncate">{v ? subjectTitle(v.subject) : "Session"}</span>
-    </span>
+    <BotsCrumb
+      parts={[
+        <Link key="bot" href={botAppHref(owner, handle)} className="hover:text-fg">
+          @{handle}
+        </Link>,
+        v ? subjectTitle(v.subject) : "Session",
+      ]}
+    />
   );
   if (who.status === "out")
     return (
@@ -122,7 +121,7 @@ export function SessionScreen({ owner, handle, id }: { owner: string; handle: st
       </AppShell>
     );
   return (
-    <AppShell crumb={crumb} wide>
+    <AppShell crumb={crumb} actions={<ShrinkButton view={{ kind: "bot", owner, handle, tab: "now", session: id }} />} wide>
       {s.status === "loading" || who.status === "loading" ? (
         <Rows n={5} />
       ) : s.status === "absent" ? (
@@ -190,7 +189,7 @@ function Screen({ session: s, bot, going, onChanged }: { session: SessionView; b
   return (
     <div className="space-y-5">
       <header className={`${sheet} flex flex-wrap items-center gap-x-5 gap-y-3 px-5 py-4`}>
-        <BotAvatar owner={s.owner} handle={s.handle} avatar={bot?.avatar} size={40} state={s.display} />
+        <BotAvatar owner={s.owner} handle={s.handle} avatar={bot?.avatar} size={40} state={s.display} activity={activityOf(s.live?.step)} />
         {/* At least this wide before the numbers move to a row of their own, so the title reads; on a phone, beside the avatar. */}
         <div className="min-w-0 flex-1 basis-[min(calc(100%_-_3.75rem),24rem)]">
           <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[12.5px] text-muted">
@@ -380,7 +379,7 @@ function TurnBlock({ turn: t, carried, branch, steps, latest, asked, now, handle
       </div>
       <div className="flex gap-3">
         <span className="mt-0.5 shrink-0">
-          <BotAvatar owner={owner} handle={handle} avatar={avatar} size={24} state={t.state === "waiting" ? "needs_you" : going ? (steps.at(-1)?.status === "running" ? "working" : "thinking") : undefined} />
+          <BotAvatar owner={owner} handle={handle} avatar={avatar} size={24} state={t.state === "waiting" ? "needs_you" : going ? (steps.at(-1)?.status === "running" ? "working" : "thinking") : undefined} activity={going ? (activityOf(steps.at(-1)) ?? (t.state === "running" && t.reply ? "writing" : null)) : null} />
         </span>
         <div className="min-w-0 flex-1 space-y-2">
           {entries.length > 0 && !latest && (

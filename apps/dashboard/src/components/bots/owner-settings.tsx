@@ -12,6 +12,7 @@ import { useOrgs } from "@/lib/org-scope";
 import { ago } from "@/lib/time";
 import { ChoiceList, errorText, Failed, field, FirstRun, H1, LEAD, NoBotsHere, Rows, SavedNote, Section, sheet, solid, Tabs, Tag, useLoad, useWho, type ChoiceOption } from "./app-ui";
 import { AuditLog } from "./bot-settings";
+import { BotsCrumb } from "./expanded";
 import { useNow } from "./clock";
 import { EndpointSelect, MEANS, Preview } from "./credential-picker";
 import { readOwnerContext } from "./owner-context";
@@ -50,15 +51,7 @@ export function OwnerSettings({ owner: asked, tab }: { owner: string | undefined
   const current = tabs.some((t) => t.id === tab) ? tab : "pay";
   const refresh = () => setVersion((v) => v + 1);
 
-  const crumb = (
-    <span className="flex min-w-0 items-center gap-1.5">
-      <Link href="/app/bots" className="text-muted hover:text-fg">
-        Bots
-      </Link>
-      <span className="text-line-3">/</span>
-      <span className="truncate">Settings</span>
-    </span>
-  );
+  const crumb = <BotsCrumb parts={["Settings"]} />;
   if (who.status === "out")
     return (
       <AppShell crumb={crumb}>
