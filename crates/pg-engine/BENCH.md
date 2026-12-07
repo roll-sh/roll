@@ -7885,6 +7885,57 @@ Exact counts with format 5 (three runs each, alternating, G): q11 r31 1.6362, 1.
 1,290, its header closure 0 / 262, `put_ints` 0 / 296, `encode_lens` 0 / 285, `add_from` 2,601 /
 2,872, LZ4 `compress_internal` 4,460 / 3,456.
 
+## Storage format 5, cand/a356-16: a dense fetch's rows matched by their keys' values (2026-12-07, agent 356)
+
+HANDOFF "Storage format 5: a dense fetch's rows matched to its index entries by their keys' values".
+Plain dist on `7f063d2714`: **h21** that head, **r41** the candidate (`9c843aa1a2`). Lanes and
+windows as cand/a356-4's.
+
+**The keyed reads without waits** (`~/.cache/a356/s344/bench/kb.sh`, lane B):
+- A fresh server on `pgbench -i -I dtGvp -s 32`, then `CHECKPOINT`.
+- One simple-protocol message per read kind: a `PREPARE` of pgbench's statement, then 4,000 /
+  2,000 / 300 `EXECUTE`s on fixed keys. A session never waits between them, so the connection
+  threads' socket polling (50 µs) is out of the count.
+- The count is user instructions of the server's cgroup per statement, three runs after a
+  warm-up. Two alternating pairs; the median of each arm's three runs:
+
+| read (instructions / statement) | switch | pair 1: h21 -> r41 | pair 2: h21 -> r41 |
+|---|---|---|---|
+| 1,000 rows by primary key range | on | 2,217,887 -> 2,074,143 **-6.48%** | 2,210,350 -> 2,069,584 **-6.37%** |
+| 100 rows by primary key range | on | 404,075 -> 391,727 **-3.06%** | 398,927 -> 387,022 **-2.98%** |
+| one row by primary key | on | 54,942 -> 54,726 -0.39% | 52,019 -> 52,221 +0.39% |
+| 1,000 rows by primary key range | off | 2,122,278 -> 2,119,158 -0.15% | 2,119,360 -> 2,122,107 +0.13% |
+| 100 rows by primary key range | off | 395,841 -> 391,218 -1.17% | 391,015 -> 396,062 +1.29% |
+| one row by primary key | off | 55,407 -> 52,721 -4.85% | 52,656 -> 55,417 +5.24% |
+
+- Switch off: the first arm in each pair costs more, whichever binary it is. Over both pairs the
+  100-row read is +0.06% and the one-row read +0.07%.
+- Within an arm's three runs, the 1,000-row read varies by at most 0.003%, the 100-row read by
+  0.9%, and the one-row read by 3.5% (a reading every run makes of the polling threads).
+
+**pgbench's cells** (`s344/bench/oltp.sh`: 8 clients, `-M prepared`, user instructions per read;
+two alternating pairs, lanes A / B):
+- These swing with foreign load. Pair 1 had 1.5-2.9 cores of it, pair 2 0.3-2.0. A slower run polls
+  more per read.
+- Switch on: r1000 2,162,189 -> 2,000,273 (-7.5%) and 2,114,872 -> 1,948,905 (-7.8%); r100
+  331,131 -> 310,422 (-6.3%) and 308,138 -> 298,403 (-3.2%).
+- Switch off: r1000 -5.3% / -0.5%, r100 -1.2% / +1.1%, S8 +11.4% / -7.8%.
+- The pipelined forms (10 statements a transaction) still wait per transaction and are left out.
+
+**Format 4 against format 5 on r41, pgbench's cells** (pair 2): r1000 +13.2% (h21: +22.1%), r100
++7.9% (h21: +12.7%).
+
+**Unchanged** (gate2, two alternating pairs):
+- Switch off: the 22 -0.04 / +0.02% (q13 +0.69 / +0.41%, a hash aggregate this doesn't touch), the
+  bulk steps within +-0.3%.
+- TPC-H-data reads at 8 clients:
+  - 400 rows: -0.02 / -0.27%;
+  - 4,000 rows: +11.81% in pair 1, where h21's own run read 3,402,035 against its 3,804,760 in
+    pair 2; -0.04% in pair 2;
+  - point reads: -2.39 / +0.31%.
+- Switch on: the 22 +0.04 / +0.02%, the bulk steps within +-0.6%.
+- These reads don't take the dense fetch: TPC-H's tables are read by their own key.
+
 ## Storage format 5: the flip table on the shipped build, with and without (B) (2026-12-07, agent 356)
 
 HANDOFF "Storage format 5: the flip table on the shipped build, with and without (B)" has what it

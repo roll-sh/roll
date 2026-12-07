@@ -32309,6 +32309,11 @@ format 4's alone), format 5 not.
 check without its overhead); against format 4 DELETE +15.6%, VACUUM +4.5%, ANALYZE +8.2%, the rest as
 `cand/a356-9` below. The default stays off.
 
+**`cand/a356-16`** (plain dist, **r41** on `7f063d2714`; a dense fetch's rows matched by their keys'
+values): range reads through an index with format 5, 1,000 rows -6.4%, 100 rows -3.0% (keyed reads
+with no waits); against format 4 in pgbench's cells, r1000 +22.1% -> +13.2% and r100 +12.7% ->
++7.9%. Format 4 is level. The default stays off.
+
 **The flip table on the shipped build, 2026-12-07** (PGO **pm5**, origin `e9899d585b`; BENCH
 "Storage format 5: the flip table on the shipped build, with and without (B)"). The flip rule (the
 default flips only when nothing measured is worse with format 5) **is not met. The default stays off.**
@@ -32465,6 +32470,79 @@ unit tests and `parallel_scan`, switch off and on: pass.
 **Left**: format 5's DELETE +15.6%, ANALYZE +8.2% and VACUUM +4.5% against format 4. How to go on
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
+
+## Storage format 5: a dense fetch's rows matched to its index entries by their keys' values (`cand/a356-16`, agent 356)
+
+Measured on origin's `7f063d2714`; handed in rebased onto `375cda5c05`, whose 12 commits since touch
+none of its files. Builds, plain dist: **h21** that head, **r41** this candidate (`9c843aa1a2`). BENCH "Storage format 5, cand/a356-16" has every cell. This is Step 1 of the plan
+for format 5's largest cost outside the bulk DELETE: range reads through an index. On the shipped
+build those were +14.8% (100 rows) and +27.2% (1,000 rows) against format 4, on pgbench's
+`pgbench_accounts`, whose primary key is added after its rows.
+
+**Where it was** (a profile of the shipped pm5, `instructions:u -c 4000003`, the 1,000-row read):
+- Both formats run the same plan: an Index Scan that fetches its entries' rows a dense run at a
+  time.
+- Format 5's fetch, `ScanNode::fetch_dense_cols`, compared keys as bytes. That was every entry's
+  key with the next one's (`dense_keys`), then every row's key with the entry it was matched to:
+  libc `memcmp` calls, about 7% of the read.
+- Format 4's `fetch_dense_ref` reads each key once as a number. It had been changed so, and
+  format 5's copy hadn't.
+- Every row of the batch left unmade was also found again from scratch: `LazyRows::row_of`'s
+  search of the runs, and `block_at`'s binary search of the blocks (about 3.5%). That happened
+  once in the fetch and again in `each_picked_cols`.
+
+**What changed** (format 5's functions; format 4's code as it was):
+- `fetch_dense_cols` takes `fetch_dense_ref`'s one-pass test and match.
+  - Each entry is matched by its key's value against the row's actual key, every one of them.
+  - An entry with no row gets `NO_ROW`.
+  - A row key of another shape in the range ends the dense fetch: the batch goes
+    `fetch_entries`' way, as format 4's does.
+- `LazyRows::row_from` with a `RowCursor` finds a batch row's run and block from the last ones
+  found. It searches only for a row before them, so any order is answered right. It replaces
+  `row_of` in the fetch and in `each_picked_cols`.
+- `DENSE_COL_ROWS` counts the entries matched to rows left unmade, for the test.
+
+**Measured** (r41 against h21, two alternating pairs):
+- **The keyed reads without waits** (a new harness: one `PREPARE` and thousands of `EXECUTE`s in
+  one message, so no socket polling is counted; within-arm spread 0.003% at 1,000 rows).
+  - Switch on: 1,000 rows **-6.48 / -6.37%**, 100 rows **-3.06 / -2.98%**, one row
+    -0.39 / +0.39%.
+  - Switch off, level: 1,000 rows -0.15 / +0.13%; 100 rows -1.17 / +1.29% and one row
+    -4.85 / +5.24%, where the first arm of each pair costs more whichever binary it is
+    (+0.06% / +0.07% over both pairs).
+- **pgbench's cells** (8 clients, with the socket polling; foreign load 0.3-2.9 cores).
+  - Switch on: r1000 -7.5 / -7.8%, r100 -6.3 / -3.2%.
+  - Switch off: within their spread (r1000 -5.3 / -0.5%, r100 -1.2 / +1.1%, S8 +11.4 / -7.8%).
+- **Format 4 against format 5**, pgbench's cells on r41: r1000 +13.2% (was +22.1% on h21), r100
+  +7.9% (was +12.7%).
+- **The 22, the bulk script and the TPC-H-data reads**, switch off and on: level. Those reads
+  don't take the dense fetch.
+
+**Tests.**
+- `parallel_scan::dense_fetches_match_a_scan`: pgbench's range read on a table whose primary key
+  was added after its rows.
+  - Ranges across blocks.
+  - In one range: a gap of rows deleted and compacted away, rows updated since (their new
+    versions in the memtable, over the block's), and a row deleted since.
+  - Two forms of each read, against a sequential scan's rows. With `ROLL_COLBLOCKS=1` it asserts
+    the entries were matched to rows of column blocks.
+- The new test, the storage unit tests and all of `parallel_scan`, switch off and on, and
+  clippy: pass, on the commit as handed in.
+
+**Checks** on `9c843aa1a2` (this code):
+- Quick-check (`QC_CHECKED=1`) with the switch off: 514 tests in 26 binaries, verify-checked,
+  regress, isolation, pg_dump (14,609), crash seeds 1-3 x 2.
+- Quick-check with the switch on (the diagnostic commit: 2,677 column blocks written in regress):
+  the same.
+- With the switch on: `disk_full`, the full-disk power cut with column blocks and the L0 merge's.
+  Pass.
+- `tools/crash-binary.py` on r41 with `ROLL_COLBLOCKS=1`: seeds 1-5, `--power drop` seeds 1-5 and
+  `--kinds rewrite` seeds 1-5. Pass.
+
+**What's left of the gap** (r1000 +13%, r100 +8%, select-only): `each_picked_cols`' own loop
+(`pick_col`, `picked_into`, the offer), the lazy runs' bookkeeping in `run_into_cols`, and format
+5's single-row path (`get_raw_found`, `l1_find_col`, `each_picked_point_cols`). Step 0 of the
+plan, a line-table build of the base, places them before the next step.
 
 ## Storage format 5: the flip table on the shipped build, with and without (B) (agent 356)
 
