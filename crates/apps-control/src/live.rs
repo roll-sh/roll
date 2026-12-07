@@ -37,8 +37,6 @@ pub fn instance_prefix(service: &str, env: &str, deployment: &str) -> String {
 const CRASH_WINDOW: Duration = Duration::from_secs(600);
 /// How long an instance over `run.busy_cpu` stays held after its last busy sample.
 const BUSY_HOLD: Duration = Duration::from_secs(30);
-/// How long an instance may listen on its port on loopback only before its start fails saying so.
-const LOOPBACK_GRACE: Duration = Duration::from_secs(10);
 
 /// What instances of the active deployment are made from.
 #[derive(Clone, Debug)]
@@ -634,6 +632,9 @@ pub struct LiveConfig {
     pub scale_down_after: Duration,
     /// Between two probes of a starting instance.
     pub probe_every: Duration,
+    /// How long a starting instance may listen on its port on loopback only before its start
+    /// fails saying so (an image's init phase, MongoDB's, listens on 127.0.0.1 for a while).
+    pub loopback_grace: Duration,
     /// Requests that may wait for one environment's wake; more get a 503 at once.
     pub max_waiters: u32,
     /// Between two health checks of a running web instance (its `health_path`, when set).
@@ -653,6 +654,7 @@ impl Default for LiveConfig {
             drain: Duration::from_secs(30),
             scale_down_after: Duration::from_secs(60),
             probe_every: Duration::from_millis(10),
+            loopback_grace: Duration::from_secs(10),
             max_waiters: 1000,
             health_every: Duration::from_secs(10),
             health_failures: 3,
@@ -1082,7 +1084,7 @@ impl EnvLive {
                 if looked.elapsed() >= Duration::from_secs(2) {
                     looked = Instant::now();
                     match self.port_hint(&inst.name, run).await {
-                        Some((why, true)) if on_loopback.get_or_insert(looked).elapsed() >= LOOPBACK_GRACE => {
+                        Some((why, true)) if on_loopback.get_or_insert(looked).elapsed() >= self.cfg.loopback_grace => {
                             self.crashed(inst, &why);
                             return Err(WakeError::Failed(why));
                         }

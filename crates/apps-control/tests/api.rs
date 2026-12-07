@@ -498,6 +498,7 @@ async fn world_full(setup: impl FnOnce(&mut AppsConfig), objects: bool, deps_set
     let mut cfg = AppsConfig::new(dir.path().to_path_buf());
     cfg.live.worker_grace = Duration::from_millis(20);
     cfg.live.probe_every = Duration::from_millis(2);
+    cfg.live.loopback_grace = Duration::ZERO;
     cfg.live.drain = Duration::from_millis(50);
     cfg.supersede_every = Duration::from_millis(50);
     cfg.notify_every = Duration::from_millis(20);
@@ -2192,8 +2193,9 @@ async fn a_deploy_that_fails_its_health_check_leaves_the_old_one_serving() {
     call(&w.api, "PATCH", &format!("/v1/apps/services/{id}"), Some(json!({"run": {"pre_deploy": "exit 0"}}))).await;
     let (_, d4) = call(&w.api, "POST", &format!("{base}/deploys"), Some(json!({}))).await;
     assert_eq!(settled(&w, id, "production", d4["id"].as_str().unwrap()).await["status"], "active");
-    // An app on its port but only on loopback fails at once (nothing can ever reach it), not at
-    // the end of its health timeout, and says where to listen.
+    // An app on its port but only on loopback fails once it stays so (`loopback_grace`, none
+    // here; nothing can ever reach it), not at the end of its health timeout, and says where to
+    // listen.
     let (st, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "local", "source": {"kind": "image", "image": "nginx:1.27"}, "run": {"port": 8080, "min_instances": 1, "health_timeout_s": 4}, "variables": {"FAKE_LISTEN": "127.0.0.1:8080"} }))).await;
     assert_eq!(st, StatusCode::CREATED, "{svc}");
     let t = Instant::now();
