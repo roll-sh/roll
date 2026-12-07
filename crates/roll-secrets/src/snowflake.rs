@@ -135,7 +135,7 @@ const DAY_MS: i64 = 24 * 60 * 60_000;
 /// The most of an answer read from Snowflake.
 const ANSWER_MAX: usize = 1024 * 1024;
 
-fn aad(project: &str, id: &str) -> String {
+pub(crate) fn aad(project: &str, id: &str) -> String {
     format!("roll-secrets:snowflake:{project}:{id}:admin_key")
 }
 

@@ -368,8 +368,11 @@ of that machine's Docker hardened as here.
 The pool is written against `code_preview::pool::Backend`, which says nothing about Docker: make
 the store ready, run a job over layers or over a copy of a tree, write a run's writable layer or
 a sealed layer from a tar and whiteouts, list a run's layer and its merged view, keep or drop a
-run's layer, flatten, list and drop layers. The next wave puts the same pool on Fargate, agent37
-sandboxes and customers' own machines through a job-pulling agent; what's written and promoted
+run's layer, flatten, list and drop layers. The next wave puts the same pool on customers' own
+machines and on **hosted runners on roll's own machines**: a `vm`-tier machine per key running the
+same runner, asleep between jobs at disk cost and woken by a job
+([ci-agent.md](ci-agent.md#7-hosted-checks-on-rolls-machines-revision-3)). That replaces the
+earlier plan of Fargate and agent37 for hosted checks. What's written and promoted
 (`pool/layers.rs`) stays the same.
 
 Not done yet:
@@ -386,8 +389,6 @@ Not done yet:
 - **Image pulls go to any host a tenant names**, from the daemon. Closing it takes an allowlist of
   registries (or a pull-through proxy roll controls) between the daemon and the network, with
   `PublicOnly` rules for a registry a tenant chooses.
-- a page for runs and logs in the dashboard (run records, whole logs with a live stream, the runs
-  API, MCP tools, `roll code ci …` and metering are [ci-runs.md](ci-runs.md)).
 
 ## Measured
 

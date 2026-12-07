@@ -1,8 +1,9 @@
 //! Sessions kept without a note (docs/previews.md, "Sessions kept without a note"): a team
 //! visitor's session replay, kept when their page hit an error, a failed request or a rage click
 //! (or a small sample), read by whoever reads the preview's notes, one preview's at a time or a
-//! project's in one list. Each carries a timeline: its page's errors, as the recorder heard them,
-//! and its visitor's failed or slow requests through roll, as a note carries its own.
+//! project's in one list. Each carries a timeline: its page's errors, console lines and page
+//! changes, as the recorder heard them, and its visitor's every request through roll in the time
+//! it covers (a waterfall), and a sealed summary of what its person did that its list filters by.
 
 use super::*;
 
@@ -44,10 +45,10 @@ impl Engine {
     /// `visitor`: their visit, counted as a note's uploads are), only while
     /// [`Engine::session_days`] says so, read and cleaned as a note's
     /// ([`crate::recording::clean`]) and kept sealed within the caps. Its timeline: the page's
-    /// errors in it, and the visitor's own requests through roll (`lines`, newest first, as the
-    /// proxy kept them; `received`: when the page sent it, ms) that failed or were slow, each a
-    /// note's request line ([`crate::notes::note_requests`]) masked as a note's are; errors'
-    /// words masked too, and neither kept when the masks can't be read
+    /// errors, console lines and page changes in it, and the visitor's own requests through roll
+    /// (`lines`, newest first, as the proxy kept them; `received`: when the page sent it, ms), each
+    /// a note's request line ([`crate::notes::request_line`]) with its path masked as a note's
+    /// is; the page's words masked too, and none of it kept when the masks can't be read
     /// ([`crate::recording::session_log`]). Its id, or `None` where none is kept.
     #[allow(clippy::too_many_arguments)]
     pub async fn keep_session(&self, id: &str, user: &str, visitor: &str, service: &str, why: &str, bytes: Vec<u8>, lines: Vec<crate::RequestLine>, received: i64) -> Result<Option<String>> {
@@ -61,8 +62,9 @@ impl Engine {
         let canvas = self.store.settings(&r.project_id)?.replay_canvas;
         let masks = self.masks(id).await.ok();
         let lines: Vec<crate::RequestLine> = match &masks {
-            Some(m) => crate::notes::note_requests(lines.into_iter().filter(crate::recording::worth_a_line))
+            Some(m) => lines
                 .into_iter()
+                .map(crate::notes::request_line)
                 .map(|mut l| {
                     l.path = code_control::ci::mask(&l.path, m);
                     l.trace = None;
@@ -91,19 +93,36 @@ impl Engine {
         Ok(self.store.now_ms()? - crate::store::days_ms(days))
     }
 
-    /// `GET …/sessions`: the preview's kept sessions, newest first.
+    /// `GET …/sessions`: the preview's kept sessions, newest first, each with its link.
     pub fn sessions(&self, id: &str) -> Result<Vec<crate::Session>> {
         let r = self.store.row(id)?;
-        self.store.sessions(id, self.sessions_since(&r)?)
+        let mut sessions = self.store.sessions(id, self.sessions_since(&r)?)?;
+        for s in &mut sessions {
+            s.link = self.session_link(&r.project_id, id, &s.id, None);
+        }
+        Ok(sessions)
+    }
+
+    /// Where roll's dashboard opens a kept session's player (`at`: a moment on its recording's
+    /// clock, ms; none: where it ends): the project's previews page, which reads it through
+    /// `GET …/sessions/{session}`, so only those who read the preview's notes see anything there.
+    /// The link names the session, never anything it holds.
+    pub fn session_link(&self, project: &str, preview: &str, session: &str, at: Option<u64>) -> String {
+        let web = self.cfg.web_url.as_deref().unwrap_or("").trim_end_matches('/');
+        let at = at.map(|t| format!("&at={t}")).unwrap_or_default();
+        format!("{web}/app/projects/{}/previews?session={}&of={}{at}", crate::visit::encode(project), crate::visit::encode(session), crate::visit::encode(preview))
     }
 
     /// `GET …/projects/{project}/sessions`: the project's kept sessions on `rows` (the previews the
     /// caller reads, each asked as a preview's notes are), newest first, past the project's days,
-    /// that pass `f` and whose page or errors hold `q` (any case), `limit` of them; where the next
-    /// page starts (`None`: the last); and the people they're of (on those previews, at most
-    /// [`PEOPLE_LISTED`]). A page reads at most [`SESSIONS_SCANNED`] sessions, a batch at a time,
-    /// and opens a summary only to search it or to list its session: a search that finds fewer
-    /// than `limit` in them ends the page there, with a `next` that goes on after the last read.
+    /// that pass `f` (its `did` and `then` read from each one's sealed summary:
+    /// [`crate::recording::did`]) and whose page, errors or request paths hold `q` (any case),
+    /// `limit` of them, each with a link at its first error; where the next page starts (`None`:
+    /// the last); and the people they're of (on those previews, at most [`PEOPLE_LISTED`]). A page
+    /// reads at most [`SESSIONS_SCANNED`] sessions, a batch at a time, and opens a summary only to
+    /// search or filter it or to list its session, never a recording: a search or filter that
+    /// finds fewer than `limit` in them ends the page there, with a `next` that goes on after the
+    /// last read.
     pub fn project_sessions(&self, project: &str, rows: &[Row], mut f: crate::store::SessionFilter, q: &str, limit: usize) -> Result<(Vec<crate::ProjectSession>, Option<String>, Vec<String>)> {
         let days = self.store.settings(project)?.sessions.days;
         let since = self.store.now_ms()? - crate::store::days_ms(days);
@@ -122,10 +141,17 @@ impl Engine {
                 scanned += 1;
                 f.after = Some((row.session.at, row.session.id.clone()));
                 let Some(r) = readable.get(row.preview.as_str()) else { continue };
-                let log = (!q.is_empty()).then(|| self.store.session_log(&row));
+                let log = (!q.is_empty() || f.did.is_some()).then(|| self.store.session_log(&row));
                 if let Some(log) = &log
+                    && !q.is_empty()
                     && !row.session.path.to_lowercase().contains(&q)
                     && !log.errors.iter().any(|e| e.to_lowercase().contains(&q))
+                    && !log.paths.iter().any(|p| p.to_lowercase().contains(&q))
+                {
+                    continue;
+                }
+                if let (Some(log), Some(did)) = (&log, &f.did)
+                    && !crate::recording::did(log, did, f.then.as_ref())
                 {
                     continue;
                 }
@@ -134,6 +160,9 @@ impl Engine {
                     break 'scan;
                 }
                 let log = log.unwrap_or_else(|| self.store.session_log(&row));
+                let mut session = row.session;
+                let at = crate::recording::Step::Error.when(&log).map(|(first, _)| first);
+                session.link = self.session_link(project, &r.id, &session.id, at);
                 out.push(crate::ProjectSession {
                     preview: r.id.clone(),
                     title: r.title.clone(),
@@ -144,8 +173,9 @@ impl Engine {
                     error: log.errors.first().cloned(),
                     errors: log.errors.len(),
                     requests: log.requests,
+                    console: log.console,
                     outside: !r.trusted,
-                    session: row.session,
+                    session,
                 });
             }
             if ended {

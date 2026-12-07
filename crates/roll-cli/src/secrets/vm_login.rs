@@ -29,7 +29,7 @@ const METADATA_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The link-local metadata servers: directly, never redirected.
 fn metadata_client() -> anyhow::Result<reqwest::Client> {
-    Ok(reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).timeout(METADATA_TIMEOUT).build()?)
+    Ok(crate::http().no_proxy().timeout(METADATA_TIMEOUT).build()?)
 }
 
 /// A platform's identity token for `audience` (`ROLL_OIDC_AUDIENCE`, default the server's URL).
@@ -355,6 +355,7 @@ async fn exchange(api: &Api, identity: &str, step: &str, body: Value, bootstrap:
         req = req.header(k, v);
     }
     let res = req.send().await.with_context(|| format!("can't reach {} for the machine credential", api.base))?;
+    crate::refuse_redirect(&api.base, &res)?;
     let status = res.status();
     let v: Value = res.json().await.unwrap_or(Value::Null);
     if !status.is_success() {

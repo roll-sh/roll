@@ -7480,6 +7480,59 @@ async fn a_signed_in_person_manages_only_their_own_projects_secrets() {
     assert_eq!(api.sync.pushes.lock().unwrap().len(), pushed, "a token-made sync stops too once she can't sign in");
 }
 
+/// docs/secrets.md, "Rotating a project's data key": a new data key seals from then on, the sweeper
+/// re-encrypts what the older one sealed (values, their history, a CA's private key) and then
+/// destroys it, audited; a purged value's old ciphertext opens with nothing the store holds after.
+#[tokio::test]
+async fn a_rotated_data_key_re_encrypts_everything_then_the_older_one_is_destroyed() {
+    let api = Api::new().await;
+    api.set("production", "STRIPE_KEY", "fake-old").await;
+    api.set("production", "STRIPE_KEY", "fake-new").await;
+    api.secrets.set_public_api("https://roll.example".into());
+    let ca = api.ok(Method::POST, "/cas", Some(json!({ "name": "internal", "domains": ["svc.internal"] }))).await;
+    let p = api.project.clone();
+    let (id, old): (String, Vec<u8>) = api.db.read(move |c| c.query_row("SELECT secret_id, value FROM versions WHERE project_id = ? AND key = 'STRIPE_KEY' AND version = 1", [p.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))).unwrap();
+    assert_eq!(api.ok(Method::GET, "/kms", None).await["data_key"], json!({ "current": 0, "older": [], "rotated_at": null, "left": 0, "unreadable": 0 }));
+
+    let r = api.ok(Method::POST, "/kms/rotate-data-key", None).await;
+    assert_eq!((&r["data_key"]["current"], &r["data_key"]["older"]), (&json!(1), &json!([0])), "{r}");
+    // Both versions, the current value and the CA's key.
+    assert_eq!(r["data_key"]["left"], 4, "{r}");
+    let (s, e) = api.call(Method::POST, "/kms/rotate-data-key", None).await;
+    assert_eq!((s, &e["code"]), (StatusCode::CONFLICT, &json!("rekeying")), "{e}");
+    assert_eq!(api.secrets.health().unwrap()["rekeying"], 1);
+    // Everything reads before the sweep, and what's written now is sealed by the new key.
+    assert_eq!(api.values("production", "/").await["values"]["STRIPE_KEY"], "fake-new");
+    api.set("production", "OTHER", "fake-other").await;
+    assert_eq!(api.ok(Method::GET, "/kms", None).await["data_key"]["left"], 4);
+
+    api.secrets.set_rekey_grace_ms(0);
+    api.secrets.sweep().unwrap();
+    let k = api.ok(Method::GET, "/kms", None).await;
+    assert_eq!((&k["data_key"]["current"], &k["data_key"]["older"], &k["data_key"]["left"]), (&json!(1), &json!([]), &json!(0)), "{k}");
+    assert_eq!(api.secrets.health().unwrap()["rekeying"], 0);
+    let v = api.values("production", "/").await;
+    assert_eq!((&v["values"]["STRIPE_KEY"], &v["values"]["OTHER"]), (&json!("fake-new"), &json!("fake-other")));
+    assert_eq!(api.ok(Method::GET, "/environments/production/secrets/STRIPE_KEY/versions/1/value", None).await["value"], "fake-old");
+    let link = json!({ "kind": "pki", "ref": ca["id"], "field": "certificate", "mode": "dynamic", "options": { "names": ["api.svc.internal"], "ttl_minutes": 60 } });
+    api.ok(Method::PUT, "/environments/production/secrets/TLS_CERT", Some(json!({ "link": link }))).await;
+    let cert = api.values("production", "/").await["values"]["TLS_CERT"].clone();
+    assert!(cert.as_str().is_some_and(|c| c.starts_with("-----BEGIN CERTIFICATE-----")), "the CA's key re-encrypted: {cert}");
+    let audit = api.ok(Method::GET, "/audit?action=project.data_key", None).await;
+    let said: Vec<&str> = audit.as_array().unwrap().iter().map(|a| a["summary"].as_str().unwrap()).collect();
+    assert!(said.len() == 2 && said.iter().any(|s| s.starts_with("destroyed data key 0")), "{said:?}");
+    assert_eq!(api.ok(Method::GET, "/audit/verify", None).await["ok"], true);
+
+    // After a leak, the old value is purged: what it was sealed as opens with no key the project holds.
+    api.ok(Method::POST, "/environments/production/secrets/STRIPE_KEY/purge", None).await;
+    let p = api.project.clone();
+    let sealed: String = api.db.read(move |c| c.query_row("SELECT dek FROM projects WHERE project_id = ?", [p.as_str()], |r| r.get(0))).unwrap();
+    assert!(sealed.starts_with("v2:"), "{sealed}");
+    let (ring, _) = Keyring::new(&"k".repeat(32), None).unwrap().open_dek(&api.project, &sealed).unwrap();
+    assert_eq!((ring.current_id(), ring.old_ids()), (1, vec![]));
+    assert!(ring.open(&roll_secrets::crypto::value_aad(&api.project, &id, 1), &old).is_err());
+}
+
 #[tokio::test]
 async fn a_customer_managed_key_wraps_the_data_key_and_revoking_it_locks_roll_out() {
     let api = Api::new().await;

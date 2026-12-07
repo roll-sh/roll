@@ -26,7 +26,7 @@
   // What went wrong on the page, sent with a note (the person sees it in roll before posting it):
   // uncaught errors since this script ran, and requests answered 400 or more, earlier ones too
   // (the browser's own resource timings, buffered). Paths only, never a query, each cut short.
-  // Nothing of the page's is wrapped (console, fetch): its devtools stay its own.
+  // Nothing of the page's is wrapped here (the recorder hears the console where sessions are kept).
   const errors = [], failed = new Map();
   const cut = (s, n) => String(s).replace(/\s+/g, " ").trim().slice(0, n);
   // Sessions kept for the team (docs/previews.md, "Sessions kept without a note"): where the
@@ -103,7 +103,7 @@
   // the project records them (`replay_canvas`; roll's cleaner drops them otherwise anyway).
   const CANVAS = typeof __ROLL_CANVAS__ !== "undefined" && __ROLL_CANVAS__;
   let recorder = null;
-  try { recorder = __ROLL_RECORDER__(host, CANVAS); } catch { recorder = null; }
+  try { recorder = __ROLL_RECORDER__(host, CANVAS, !!SESSIONS); } catch { recorder = null; }
   // A kept session: 5 s after the first thing that went wrong (what it did next is in it), at
   // most 3 a page load, each a minute after the last one's moment; with nothing wrong, 1 page
   // load in 10 sends one sample after a minute. Sent to this preview's host, which keeps it for
