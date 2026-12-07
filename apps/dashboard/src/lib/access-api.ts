@@ -161,11 +161,22 @@ export interface AgentSees {
   live: boolean;
 }
 
-/** What cutting a person off ended (`POST /v1/access/people/{user}/revoke`). `sessions` and
- *  `upstream_sign_ins` are there when this server ended them. */
+/** What cutting a person off ended (`POST /v1/access/people/{user}/revoke`). `sessions`,
+ *  `upstream_sign_ins`, `code_tokens` and `machine_links` are there when this server ended them. */
 export interface PersonRevoked {
   user: string;
-  ended: { tokens: number; connections: number; machine_clients: number; approvals: number; sessions?: number; upstream_sign_ins?: number };
+  ended: {
+    tokens: number;
+    connections: number;
+    machine_clients: number;
+    approvals: number;
+    sessions?: number;
+    upstream_sign_ins?: number;
+    /** roll code owner tokens. */
+    code_tokens?: number;
+    /** Agent machines whose link closed (their `rlm_` token revoked). */
+    machine_links?: number;
+  };
   revoked: Grant[];
 }
 
@@ -366,6 +377,15 @@ export interface Checkup {
     why: string;
     fix: "approve" | "tighten" | "expire" | "revoke" | "limit_addresses" | "rotate_client" | "rotate_identity" | "resume" | "confirm" | "sponsor";
   }[];
+}
+
+/**
+ * The checkup's answer (`GET /v1/access/checkup`): `narrower` findings are the hourly scan's, worked
+ * out at `computed_at` (`null`: not yet); every other finding is live.
+ */
+export interface CheckupAnswer {
+  computed_at: number | null;
+  tokens: Checkup[];
 }
 
 /** Checkup findings, most serious first. */
@@ -1361,8 +1381,9 @@ export const accessApi = {
   /** A page of one person's tokens, connections and machine clients (revoked ones too), for People. */
   tokensOf: (user: string, q: TokenQuery = {}) => call<TokenPage>("GET", tokenListPath({ ...q, user })),
   /** Cut a person off at once (an admin's): every token, connection and machine client of theirs
-   *  revoked, their pending approvals closed, their sessions ended (unless `sessions: false`) and
-   *  their sign-ins to upstream MCP servers. Safe to call again. */
+   *  revoked, their pending approvals closed, their sessions ended (unless `sessions: false`), their
+   *  sign-ins to upstream MCP servers, their roll code tokens and their agent machines' links. Safe
+   *  to call again. */
   revokePerson: (user: string, why: string, sessions = true) => call<PersonRevoked>("POST", `/v1/access/people/${encodeURIComponent(user)}/revoke`, { why, sessions }),
   /** A step-up's proposal, the signed-in person's own (an error for anyone else's). */
   stepUp: (id: string) => call<StepUp>("GET", `/v1/access/oauth/step-ups/${encodeURIComponent(id)}`),
@@ -1374,7 +1395,7 @@ export const accessApi = {
   update: (id: string, patch: Partial<NewGrant>) => call<Grant>("PATCH", token(id), patch),
   revoke: (id: string) => call<Grant>("DELETE", token(id)),
   /** The live tokens that need attention, each with its findings and their fixes. */
-  checkup: () => call<Checkup[]>("GET", "/v1/access/checkup"),
+  checkup: () => call<CheckupAnswer>("GET", "/v1/access/checkup"),
   /** Who can do one action on one resource, a page by id (an admin's; a person gets their own lines). */
   whoCan: (q: { product: string; resource?: string; action: Action; environment?: string; index?: string; limit?: number; after?: string }) =>
     call<Reach>("GET", `/v1/access/reach${query(q)}`),

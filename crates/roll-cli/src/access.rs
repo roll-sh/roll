@@ -1760,15 +1760,17 @@ pub async fn token(api: &Api, json_out: bool, cmd: Token, credential: &Credentia
         Token::WhoCan(args) => who_can(api, json_out, args).await?,
         Token::Policy(args) => policy(api, json_out, *args).await?,
         Token::Checkup => {
-            let list = api.get("/v1/access/checkup").await?;
+            let answer = api.get("/v1/access/checkup").await?;
             if json_out {
-                println!("{}", serde_json::to_string_pretty(&list)?);
+                println!("{}", serde_json::to_string_pretty(&answer)?);
                 return Ok(());
             }
-            let list = list.as_array().cloned().unwrap_or_default();
+            let list = answer["tokens"].as_array().cloned().unwrap_or_default();
             if list.is_empty() {
                 println!("nothing needs attention");
             }
+            // Narrower rules are the hourly scan's, so they say when it ran.
+            let scanned = when(&answer["computed_at"]);
             for c in &list {
                 println!("{}  {}", s(&c["grant"]["id"]), s(&c["grant"]["name"]));
                 for f in c["findings"].as_array().into_iter().flatten() {
@@ -1782,7 +1784,8 @@ pub async fn token(api: &Api, json_out: bool, cmd: Token, credential: &Credentia
                         "rotate_identity" => "roll token client list, then roll token client rotate <mcl_…> --issuer <its issuer> --subject <one project's or repository's subject> (e.g. --issuer https://oidc.circleci.com/org/<org id> --subject 'org/<org id>/project/<project id>/user/*')".to_string(),
                         other => other.to_string(),
                     };
-                    println!("  {}: {fix}", s(&f["why"]));
+                    let why = if f["kind"] == "narrower" { format!("{} (as of {scanned})", s(&f["why"])) } else { s(&f["why"]) };
+                    println!("  {why}: {fix}");
                 }
             }
         }

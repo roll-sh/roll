@@ -2338,7 +2338,7 @@ async fn a_persons_token_past_the_policy_waits_for_an_admin() {
     let (_, early) = d.as_user("usr_alice", Method::POST, "/v1/access/tokens", Some(json!({ "name": "early", "rules": early_rules }))).await;
     let early_id = early["grant"]["id"].as_str().unwrap().to_string();
     assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({ "approve_people": ["reveal", "admin"] }))).await.0, StatusCode::OK);
-    let kinds = |list: &Value, id: &str| list.as_array().unwrap().iter().find(|c| c["grant"]["id"] == json!(id)).map(|c| c["findings"].as_array().unwrap().iter().map(|f| f["kind"].as_str().unwrap().to_string()).collect::<Vec<_>>()).unwrap_or_default();
+    let kinds = |list: &Value, id: &str| list["tokens"].as_array().unwrap().iter().find(|c| c["grant"]["id"] == json!(id)).map(|c| c["findings"].as_array().unwrap().iter().map(|f| f["kind"].as_str().unwrap().to_string()).collect::<Vec<_>>()).unwrap_or_default();
     let (_, admins) = d.call(OPERATOR, Method::GET, "/v1/access/checkup", None).await;
     assert_eq!(kinds(&admins, &early_id).first().map(String::as_str), Some("unapproved"), "{admins}");
     assert_eq!(d.call(OPERATOR, Method::POST, &format!("/v1/access/tokens/{early_id}/approve"), None).await.0, StatusCode::OK);
@@ -2374,10 +2374,10 @@ async fn a_persons_token_past_the_policy_waits_for_an_admin() {
     assert_eq!(d.as_user("usr_alice", Method::PATCH, &format!("/v1/access/tokens/{id}"), Some(json!({ "rules": [{ "product": "*", "resources": "*", "actions": { "admin": "allow" } }] }))).await.0, StatusCode::CONFLICT);
     // It leads an admin's checkup; hers doesn't list it (she sees it waits, and it isn't hers to decide).
     let (_, admins) = d.call(OPERATOR, Method::GET, "/v1/access/checkup", None).await;
-    let first = admins.as_array().unwrap().iter().find(|c| c["grant"]["id"] == json!(id)).map(|c| c["findings"][0]["kind"].clone());
+    let first = admins["tokens"].as_array().unwrap().iter().find(|c| c["grant"]["id"] == json!(id)).map(|c| c["findings"][0]["kind"].clone());
     assert_eq!(first, Some(json!("pending")), "{admins}");
     let (_, hers) = d.as_user("usr_alice", Method::GET, "/v1/access/checkup", None).await;
-    assert!(hers.as_array().unwrap().iter().all(|c| c["findings"].as_array().unwrap().iter().all(|f| f["kind"] != "pending")), "{hers}");
+    assert!(hers["tokens"].as_array().unwrap().iter().all(|c| c["findings"].as_array().unwrap().iter().all(|f| f["kind"] != "pending")), "{hers}");
     // She can't approve her own, nor can a token; an admin can.
     assert_eq!(d.as_user("usr_alice", Method::POST, &format!("/v1/access/tokens/{id}/approve"), None).await.0, StatusCode::FORBIDDEN);
     assert_eq!(d.call(plain["token"].as_str().unwrap(), Method::POST, &format!("/v1/access/tokens/{id}/approve"), None).await.0, StatusCode::FORBIDDEN);
@@ -2687,7 +2687,7 @@ async fn a_persons_token_acts_as_them() {
         assert_eq!(d.as_user("usr_bob", Method::GET, &format!("/v1/access/tokens/{id}/tighten"), None).await.0, StatusCode::NOT_FOUND, "nor read what it did");
         assert_eq!(d.as_user("usr_bob", Method::GET, &format!("/v1/access/tokens/{id}/networks"), None).await.0, StatusCode::NOT_FOUND, "nor where from");
         let (_, bobs) = d.as_user("usr_bob", Method::GET, "/v1/access/checkup", None).await;
-        assert!(bobs.as_array().unwrap().iter().all(|e| e["grant"]["id"] != json!(id)), "nor its checkup: {bobs}");
+        assert!(bobs["tokens"].as_array().unwrap().iter().all(|e| e["grant"]["id"] != json!(id)), "nor its checkup: {bobs}");
         assert_eq!(d.as_user("usr_bob", Method::POST, &format!("/v1/access/tokens/{id}/tighten"), Some(json!({ "from": [] }))).await.0, StatusCode::NOT_FOUND, "nor tighten it");
 
         // Her token's `ask` is hers to decide (bob can't); approved, it runs once.
@@ -3222,7 +3222,7 @@ async fn a_machine_client_trades_its_credential_for_a_token_its_rules_bound() {
     assert_eq!(assert_with(jwt).await.0, StatusCode::UNAUTHORIZED, "a replayed assertion");
     // The checkup nudges a client on a secret toward a key (or CI's own identity), not one on a key.
     let (_, check) = d.call(OPERATOR, Method::GET, "/v1/access/checkup", None).await;
-    let kinds = |grant: &Value| check.as_array().unwrap().iter().find(|c| c["grant"]["id"] == *grant).map(|c| c["findings"].as_array().unwrap().iter().map(|f| f["kind"].as_str().unwrap().to_string()).collect::<Vec<_>>()).unwrap_or_default();
+    let kinds = |grant: &Value| check["tokens"].as_array().unwrap().iter().find(|c| c["grant"]["id"] == *grant).map(|c| c["findings"].as_array().unwrap().iter().map(|f| f["kind"].as_str().unwrap().to_string()).collect::<Vec<_>>()).unwrap_or_default();
     assert!(kinds(&made["grant"]["id"]).contains(&"secret_client".to_string()) && !kinds(&keyed["grant"]["id"]).contains(&"secret_client".to_string()), "{check}");
 
     // Rotated, it keeps its id: kept a minute, the old secret works beside the new one; rotated
@@ -3644,8 +3644,10 @@ async fn gate_latency() {
 }
 
 /// The access checkup names the tokens that need attention and why, each finding with its fix:
-/// admin over everything and never expiring; used for less than its rules allow; a well-scoped,
-/// expiring token that uses what it has only wants a sponsor (the operator's tokens have none).
+/// admin over everything and never expiring; used for less than its rules allow (the hourly scan's
+/// stored finding, answered with when it was worked out); a well-scoped, expiring token that uses
+/// what it has only wants a sponsor (the operator's tokens have none). A revoked token leaves the
+/// answer at once, stored findings and all.
 #[tokio::test]
 async fn the_checkup_names_what_needs_attention() {
     let d = Daemon::new(50);
@@ -3656,29 +3658,26 @@ async fn the_checkup_names_what_needs_attention() {
     for t in [&wide, &fit] {
         assert_eq!(d.call(t, Method::GET, "/v1/projects", None).await.0, StatusCode::OK);
     }
-    // The audit writer records the calls after they're answered, and when each token was last
-    // used is written by another task (the checkup reads both): wait for all of it, not a fixed
-    // time.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    loop {
-        let audited = [&wide_id, &fit_id].iter().all(|id| d.access.store.activity(&[id.to_string()], code_sql::now_ms()).unwrap().contains_key(id.as_str()));
-        let mut used = true;
-        for id in [&wide_id, &fit_id] {
-            used &= d.call(OPERATOR, Method::GET, &format!("/v1/access/tokens/{id}"), None).await.1["last_used_at"].is_i64();
-        }
-        if audited && used {
-            break;
-        }
-        assert!(std::time::Instant::now() < deadline, "the calls were never audited");
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    let (_, list) = d.call(OPERATOR, Method::GET, "/v1/access/checkup", None).await;
-    let kinds = |id: &str| -> Vec<String> {
-        list.as_array().unwrap().iter().find(|e| e["grant"]["id"] == id).map(|e| e["findings"].as_array().unwrap().iter().map(|f| f["kind"].as_str().unwrap().to_string()).collect()).unwrap_or_default()
+    used_and_audited(&d, &[&wide_id, &fit_id]).await;
+    let kinds = |list: &Value, id: &str| -> Vec<String> {
+        list["tokens"].as_array().unwrap().iter().find(|e| e["grant"]["id"] == id).map(|e| e["findings"].as_array().unwrap().iter().map(|f| f["kind"].as_str().unwrap().to_string()).collect()).unwrap_or_default()
     };
-    assert_eq!(kinds(&root), ["everything", "never_expires", "no_sponsor"], "{list}");
-    assert_eq!(kinds(&wide_id), ["narrower", "no_sponsor"], "{list}");
-    assert_eq!(kinds(&fit_id), ["no_sponsor"], "{list}");
+    // Before any scan the answer is the live findings alone, and says nothing was worked out yet.
+    let (_, list) = d.call(OPERATOR, Method::GET, "/v1/access/checkup", None).await;
+    assert!(list["computed_at"].is_null(), "{list}");
+    assert_eq!(kinds(&list, &root), ["everything", "never_expires", "no_sponsor"], "{list}");
+    assert_eq!(kinds(&list, &wide_id), ["no_sponsor"], "{list}");
+    // After a scan it answers the stored findings, with when.
+    d.access.checkup_scan().unwrap();
+    let (_, list) = d.call(OPERATOR, Method::GET, "/v1/access/checkup", None).await;
+    assert!(list["computed_at"].is_i64(), "{list}");
+    assert_eq!(kinds(&list, &root), ["everything", "never_expires", "no_sponsor"], "{list}");
+    assert_eq!(kinds(&list, &wide_id), ["narrower", "no_sponsor"], "{list}");
+    assert_eq!(kinds(&list, &fit_id), ["no_sponsor"], "{list}");
+    // Revoked, it's gone from the answer at once, though the scan that found it hasn't run again.
+    assert_eq!(d.call(OPERATOR, Method::DELETE, &format!("/v1/access/tokens/{wide_id}"), None).await.0, StatusCode::OK);
+    let (_, list) = d.call(OPERATOR, Method::GET, "/v1/access/checkup", None).await;
+    assert!(!list["tokens"].as_array().unwrap().iter().any(|e| e["grant"]["id"] == wide_id.as_str()), "{list}");
 
     // The hourly look keeps what it saw: the first only remembers; a token made broad since is new,
     // on the operator's alert feed with its fix; looking again finds nothing new.
@@ -3699,10 +3698,52 @@ async fn the_checkup_names_what_needs_attention() {
     let (s, made) = d.as_user("usr_gone", Method::POST, "/v1/access/tokens", Some(json!({ "name": "theirs", "rules": [{ "product": "postgres", "resources": "*", "actions": { "read": "allow" } }] }))).await;
     assert_eq!(s, StatusCode::CREATED, "{made}");
     let theirs = made["grant"]["id"].as_str().unwrap().to_string();
-    let listed = |l: &Value| l.as_array().unwrap().iter().any(|e| e["grant"]["id"] == theirs.as_str());
+    let listed = |l: &Value| l["tokens"].as_array().unwrap().iter().any(|e| e["grant"]["id"] == theirs.as_str());
     assert!(listed(&d.call(OPERATOR, Method::GET, "/v1/access/checkup", None).await.1), "a live person's token is checked");
     d.people.remove("usr_gone");
     assert!(!listed(&d.call(OPERATOR, Method::GET, "/v1/access/checkup", None).await.1), "a disabled person's token isn't");
+}
+
+/// The audit writer records calls after they're answered, and when each token was last used is
+/// written by another task (the checkup reads both): wait for all of it, not a fixed time.
+async fn used_and_audited(d: &Daemon, ids: &[&str]) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let audited = ids.iter().all(|id| d.access.store.activity(&[id.to_string()], code_sql::now_ms()).unwrap().contains_key(*id));
+        let mut used = true;
+        for id in ids {
+            used &= d.call(OPERATOR, Method::GET, &format!("/v1/access/tokens/{id}"), None).await.1["last_used_at"].is_i64();
+        }
+        if audited && used {
+            return;
+        }
+        assert!(std::time::Instant::now() < deadline, "the calls were never audited");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+/// Each checkup scan checks a batch of the recently used tokens, never-checked ones first and then
+/// the longest since checked, keeping the others' last checks: with more used tokens than a batch,
+/// two scans together cover every one of them.
+#[tokio::test]
+async fn checkup_scans_take_turns_over_every_used_token() {
+    let d = Daemon::with(50, |c| c.checkup_batch = 2);
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        let (t, id) = d.token(json!([{ "product": "*", "resources": "*", "actions": { "read": "allow" } }]), json!({})).await;
+        assert_eq!(d.call(&t, Method::GET, "/v1/projects", None).await.0, StatusCode::OK);
+        ids.push(id);
+    }
+    used_and_audited(&d, &ids.iter().map(String::as_str).collect::<Vec<_>>()).await;
+    let narrower = |list: &Value| ids.iter().filter(|id| list["tokens"].as_array().unwrap().iter().any(|e| e["grant"]["id"] == id.as_str() && e["findings"].as_array().unwrap().iter().any(|f| f["kind"] == "narrower"))).count();
+    d.access.checkup_scan().unwrap();
+    let (_, first) = d.call(OPERATOR, Method::GET, "/v1/access/checkup", None).await;
+    assert_eq!(narrower(&first), 2, "one batch: {first}");
+    d.access.checkup_scan().unwrap();
+    let (_, second) = d.call(OPERATOR, Method::GET, "/v1/access/checkup", None).await;
+    assert_eq!(narrower(&second), 3, "the next batch starts with the one left: {second}");
+    // The answer's time is its oldest check: the first scan's, still kept for one of them.
+    assert_eq!(second["computed_at"], first["computed_at"], "{first} {second}");
 }
 
 /// A machine client trusting a CI identity that the shared-issuer rule refuses now (CircleCI became
@@ -3719,7 +3760,7 @@ async fn the_checkup_names_a_machine_client_a_shared_issuer_now_refuses() {
     let one = d.access.store.create_machine_client(&new("one project"), identity("org/0f1e2d3c/project/9a8b7c6d/user/*"), by()).unwrap().1.id;
     let (s, rows) = d.call(OPERATOR, Method::GET, "/v1/access/checkup", None).await;
     assert_eq!(s, StatusCode::OK, "{rows}");
-    let kinds = |id: &str| rows.as_array().unwrap().iter().find(|r| r["grant"]["id"] == id).map(|r| r["findings"].as_array().unwrap().iter().map(|f| (f["kind"].as_str().unwrap().to_string(), f["fix"].as_str().unwrap().to_string())).collect::<Vec<_>>()).unwrap_or_default();
+    let kinds = |id: &str| rows["tokens"].as_array().unwrap().iter().find(|r| r["grant"]["id"] == id).map(|r| r["findings"].as_array().unwrap().iter().map(|f| (f["kind"].as_str().unwrap().to_string(), f["fix"].as_str().unwrap().to_string())).collect::<Vec<_>>()).unwrap_or_default();
     // First of its findings: its next sign-in fails, before it never expiring matters.
     assert_eq!(kinds(&broad).first(), Some(&("refused_identity".to_string(), "rotate_identity".to_string())), "{rows}");
     assert!(!kinds(&one).iter().any(|(k, _)| k == "refused_identity"), "{rows}");
@@ -5872,7 +5913,7 @@ async fn a_suspended_token_is_refused_at_once_and_works_again_when_resumed() {
     assert_eq!((s, &refused["code"]), (StatusCode::UNAUTHORIZED, &json!("suspended")), "{refused}");
     assert_eq!(d.call(OPERATOR, Method::GET, &format!("/v1/access/tokens/{id}"), None).await.1["rules"][0]["product"], "postgres", "kept whole");
     let (_, sams) = d.as_user("usr_sam", Method::GET, "/v1/access/checkup", None).await;
-    assert!(sams.as_array().unwrap().iter().any(|e| e["grant"]["id"] == id.as_str() && e["findings"][0]["kind"] == "suspended"), "its sponsor's attention list: {sams}");
+    assert!(sams["tokens"].as_array().unwrap().iter().any(|e| e["grant"]["id"] == id.as_str() && e["findings"][0]["kind"] == "suspended"), "its sponsor's attention list: {sams}");
     d.audit_until(&format!("/v1/access/audit?grant={id}"), |l| l.as_array().is_some_and(|a| a.iter().any(|e| e["decision"] == "suspend"))).await;
     assert_eq!(d.as_user("usr_sam", Method::POST, &at("suspend"), None).await.0, StatusCode::CONFLICT, "already");
 
