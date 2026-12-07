@@ -44,6 +44,8 @@ export function ProjectPreviews({
   resolve,
   reviewPage,
   onFeedbackPosted,
+  session: linked,
+  onSessionClosed,
 }: {
   project: WorkspaceProject;
   inventory: Map<string, ResourceView>;
@@ -59,6 +61,10 @@ export function ProjectPreviews({
   reviewPage?: string;
   /** The note was posted: drop it from the address, so it isn't offered again. */
   onFeedbackPosted?: () => void;
+  /** A kept session a link names (`?session=…&of=…&at=…`): the sessions open on its player. */
+  session?: { session: string; of: string; at?: number };
+  /** Its player was closed: drop it from the address. */
+  onSessionClosed?: () => void;
 }) {
   const { list, error, reload, put } = usePreviews(project.id);
   useWarm(SHEET, !!list);
@@ -68,7 +74,7 @@ export function ProjectPreviews({
   // The project's open notes in the list's place, and the one whose thread the sheet shows.
   const [inNotes, setInNotes] = useState(!!notesFirst);
   // The project's kept sessions in the list's place (as its notes are).
-  const [inSessions, setInSessions] = useState(false);
+  const [inSessions, setInSessions] = useState(!!linked);
   const listing = !inNotes && !inSessions;
   const [picked, setPicked] = useState<{ preview: string; note: string } | null>(null);
   const [resolved, setResolved] = useState(0);
@@ -174,7 +180,7 @@ export function ProjectPreviews({
                 Notes
                 {noted.open > 0 && <span className={`font-mono tabular-nums ${noted.unanswered ? "text-accent" : "text-subtle"}`}>{noted.open}</span>}
               </button>
-              {settings?.sessions?.on && (
+              {(settings?.sessions?.on || linked) && (
                 <button
                   className={`${btn} ${inSessions ? "border-line-3 bg-fg/[0.07]" : ""}`}
                   onClick={() => {
@@ -237,7 +243,7 @@ export function ProjectPreviews({
               }}
             />
           )}
-          {inSessions && <ProjectSessions projectId={project.id} previews={list ?? []} onOpen={(id) => setOpenId(id)} />}
+          {inSessions && <ProjectSessions projectId={project.id} previews={list ?? []} onOpen={(id) => setOpenId(id)} linked={linked} onCloseLinked={onSessionClosed} />}
           {listing && list && list.length >= FILTER_FROM && <ListFilter list={list} text={text} show={show} onText={setText} onShow={setShow} />}
           {listing && list && list.length > 0 && (() => {
             // Filtered only once there are enough to need it (a short list is read at a glance).

@@ -59,13 +59,24 @@ pub const SAMPLED_KEPT: usize = 5;
 pub const PROJECT_SESSION_BYTES: usize = 64 << 20;
 /// A replay's timeline (docs/previews.md, "A kept session's errors and requests"): the most of
 /// its page's errors a recording keeps (the last ones), each a line as a note's is
-/// ([`crate::notes::page_line`]); the most requests roll adds to a kept session
-/// ([`crate::notes::NOTE_REQUESTS`], a note's), and the most bytes they add. A request is
-/// one when it failed (400 or more) or took [`SLOW_MS`] or longer.
+/// ([`crate::notes::page_line`]); the most of its console's lines (`console.error` and
+/// `console.warn`, the last ones), each such a line too; the most of its page changes; the most
+/// requests roll adds to a kept session (its visitor's every one through roll in the time it
+/// covers: as many as roll's proxy keeps, [`crate::runtime::REQUESTS_KEPT`]), and the most bytes
+/// they add. A request is a failed or slow one when it failed (400 or more) or took [`SLOW_MS`]
+/// or longer: those are kept first when they don't all fit.
 pub const LOG_ERRORS: usize = 20;
-pub const LOG_REQUESTS: usize = crate::notes::NOTE_REQUESTS;
-pub const LOG_BYTES: usize = 32 << 10;
+pub const LOG_CONSOLE: usize = 50;
+pub const LOG_NAVS: usize = 50;
+pub const LOG_REQUESTS: usize = crate::runtime::REQUESTS_KEPT;
+pub const LOG_BYTES: usize = 48 << 10;
 pub const SLOW_MS: u64 = 1000;
+/// What a kept session's summary says a person did (its `did`, [`LogSummary`]): at most this many
+/// distinct selectors clicked, pages visited and statuses answered, and request paths for search.
+pub const DID_CLICKS: usize = 32;
+pub const DID_VISITS: usize = 16;
+pub const DID_STATUSES: usize = 16;
+pub const SUMMARY_PATHS: usize = 50;
 
 /// Why a page sent a session (`?why=`), as the page says (its code shares the recorder's realm):
 /// the words roll knows, each once, in this order; none of them is a sample. Never what bounds
@@ -175,10 +186,16 @@ enum Event {
     /// What canvas `id` draws, from then on: a small `data:` picture of it.
     Canvas { t: u64, id: u32, d: String },
     /// An uncaught error or a rejected promise on the page (`m`: its message, the page's words),
-    /// as the recorder heard it; never a `console` call (nothing of the page's is wrapped).
+    /// as the recorder heard it.
     Error { t: u64, m: String },
-    /// A request of the visitor's that roll's proxy answered, failed or slow: roll's own word,
-    /// added as a session is kept ([`session_log`]). One a page sends is dropped.
+    /// A `console.error` or `console.warn` the page made (`l`: `error` or `warn`; `m`: its
+    /// arguments as one line, the page's words), heard where its sessions are kept. Only a kept
+    /// session keeps them, masked ([`session_log`]); a note's recording doesn't ([`for_note`]).
+    Console { t: u64, l: String, m: String },
+    /// The page's address changed to `path` (never its query), or a segment started on it.
+    Nav { t: u64, path: String },
+    /// A request of the visitor's that roll's proxy answered (`t`: when it was sent): roll's own
+    /// word, added as a session is kept ([`session_log`]). One a page sends is dropped.
     Req { t: u64, method: String, path: String, status: u16, ms: u64 },
 }
 
@@ -563,7 +580,7 @@ pub fn clean(bytes: &[u8], origin: Option<&str>, canvas: bool) -> Result<String,
         return Err("a recording starts with a snapshot".into());
     }
     // The page's path only, as a note's is.
-    rec.path = format!("/{}", rec.path.split(['?', '#']).next().unwrap_or("").trim_start_matches('/')).chars().filter(|c| !c.is_whitespace() && !c.is_control()).take(300).collect();
+    rec.path = page_path(&rec.path);
     let mut known: HashMap<u32, Known> = HashMap::new();
     let mut listed = Listed::new(origin, &rec.path);
     let mut kept = Kept::default();
@@ -663,23 +680,48 @@ pub fn clean(bytes: &[u8], origin: Option<&str>, canvas: bool) -> Result<String,
                 *m = crate::notes::page_line(m);
                 *keep = !m.is_empty();
             }
+            // The same, of a console's error or warning (the last [`LOG_CONSOLE`]).
+            Event::Console { l, m, .. } => {
+                *m = crate::notes::page_line(m);
+                *keep = !m.is_empty() && matches!(l.as_str(), "error" | "warn");
+            }
+            // A page's path as the recording's own is (the last [`LOG_NAVS`]).
+            Event::Nav { path, .. } => *path = page_path(path),
             // Only roll says what its proxy answered.
             Event::Req { .. } => *keep = false,
             Event::Scroll { .. } | Event::Move { .. } | Event::Size { .. } => {}
         }
     }
-    let errors = rec.events.iter().zip(&keep).filter(|(e, k)| **k && matches!(e, Event::Error { .. })).count();
-    let mut over = errors.saturating_sub(LOG_ERRORS);
-    for (e, k) in rec.events.iter().zip(keep.iter_mut()) {
-        if over > 0 && *k && matches!(e, Event::Error { .. }) {
-            *k = false;
-            over -= 1;
+    // The last so many of each kind of line: the earliest go.
+    let kinds: [(usize, fn(&Event) -> bool); 3] = [(LOG_ERRORS, |e| matches!(e, Event::Error { .. })), (LOG_CONSOLE, |e| matches!(e, Event::Console { .. })), (LOG_NAVS, |e| matches!(e, Event::Nav { .. }))];
+    for (most, of) in kinds {
+        let n = rec.events.iter().zip(&keep).filter(|(e, k)| **k && of(e)).count();
+        let mut over = n.saturating_sub(most);
+        for (e, k) in rec.events.iter().zip(keep.iter_mut()) {
+            if over > 0 && *k && of(e) {
+                *k = false;
+                over -= 1;
+            }
         }
     }
     let mut keep = keep.into_iter();
     rec.events.retain(|_| keep.next().unwrap_or(false));
     rec.pictures = listed.list;
     serde_json::to_string(&rec).map_err(|e| e.to_string())
+}
+
+/// A page's path as a recording keeps it: no query or fragment, no space or control character,
+/// 300 characters at most, from `/`.
+fn page_path(path: &str) -> String {
+    format!("/{}", path.split(['?', '#']).next().unwrap_or("").trim_start_matches('/')).chars().filter(|c| !c.is_whitespace() && !c.is_control()).take(300).collect()
+}
+
+/// A cleaned recording as a note keeps it: without its console's lines, which only a kept
+/// session masks ([`session_log`]).
+pub fn for_note(json: &str) -> String {
+    let Ok(mut rec) = serde_json::from_str::<Recording>(json) else { return json.to_string() };
+    rec.events.retain(|e| !matches!(e, Event::Console { .. }));
+    serde_json::to_string(&rec).unwrap_or_else(|_| json.to_string())
 }
 
 /// The pictures in nodes just read in: an element's, and a `<style>`'s text's.
@@ -709,29 +751,37 @@ pub fn summary(json: &str) -> (String, u64) {
     serde_json::from_str::<Summary>(json).map(|s| (s.path, s.at.saturating_sub(s.events.first().map_or(s.at, |e| e.t)))).unwrap_or_default()
 }
 
-/// What a kept session's timeline holds besides its page's own errors: the requests roll's proxy
-/// answered its visitor (`lines`, newest first, at most [`LOG_REQUESTS`], their paths masked as a
-/// note's are), each on the recording's clock (`received`: when roll got it, which the page sent
-/// at its moment). Only failed or slow ones from the time it covers, within [`LOG_BYTES`] and the
-/// recording's [`MAX`]; and its errors' words masked with `masks` (the preview's values, as its
-/// note's lines are). Without `masks` (they couldn't be read) neither is kept: no line without its
-/// masks. Only ever a cleaned recording ([`clean`]).
+/// What a kept session's timeline holds besides what its page heard: the requests roll's proxy
+/// answered its visitor (`lines`, newest first, their paths masked as a note's are), every one
+/// sent in the time it covers, each on the recording's clock at when it was sent (`received`:
+/// when roll got the upload, which the page sent at its moment): its network waterfall. Within
+/// [`LOG_REQUESTS`], [`LOG_BYTES`] and the recording's [`MAX`], the failed or slow ones first,
+/// then the newest. Its errors', console lines' and page changes' words are masked with `masks`
+/// (the preview's values, as its note's lines are). Without `masks` (they couldn't be read) none of
+/// them is kept: no line without its masks. Only ever a cleaned recording ([`clean`]).
 pub fn session_log(json: &str, masks: Option<&[String]>, lines: &[crate::RequestLine], received: i64) -> String {
     let Ok(mut rec) = serde_json::from_str::<Recording>(json) else { return json.to_string() };
     let first = rec.events.first().map_or(rec.at, |e| e.t());
     let Some(masks) = masks else {
-        rec.events.retain(|e| !matches!(e, Event::Error { .. }));
+        rec.events.retain(|e| !matches!(e, Event::Error { .. } | Event::Console { .. } | Event::Nav { .. }));
         return serde_json::to_string(&rec).unwrap_or_else(|_| json.to_string());
     };
     for e in &mut rec.events {
-        if let Event::Error { m, .. } = e {
-            *m = crate::notes::page_line(&code_control::ci::mask(m, masks));
+        match e {
+            Event::Error { m, .. } | Event::Console { m, .. } => *m = crate::notes::page_line(&code_control::ci::mask(m, masks)),
+            Event::Nav { path, .. } => *path = page_path(&code_control::ci::mask(path, masks)),
+            _ => {}
         }
     }
     let mut budget = LOG_BYTES.min(MAX.saturating_sub(json.len()));
     let mut added = Vec::new();
-    for l in lines.iter().filter(|l| worth_a_line(l)).take(LOG_REQUESTS) {
-        let Some(t) = u64::try_from(rec.at as i64 - (received - l.at)).ok().filter(|t| (first..=rec.at).contains(t)) else { continue };
+    let (bad, fine): (Vec<_>, Vec<_>) = lines.iter().partition(|l| worth_a_line(l));
+    for l in bad.into_iter().chain(fine) {
+        if added.len() == LOG_REQUESTS {
+            break;
+        }
+        let sent = l.at - l.ms as i64;
+        let Some(t) = u64::try_from(rec.at as i64 - (received - sent)).ok().filter(|t| (first..=rec.at).contains(t)) else { continue };
         let e = Event::Req { t, method: l.method.clone(), path: l.path.clone(), status: l.status, ms: l.ms };
         let n = serde_json::to_string(&e).map_or(usize::MAX, |s| s.len() + 1);
         if n > budget {
@@ -755,47 +805,133 @@ pub fn session_log(json: &str, masks: Option<&[String]>, lines: &[crate::Request
     serde_json::to_string(&rec).unwrap_or_else(|_| json.to_string())
 }
 
-/// A request a session's timeline shows: one that failed, or a slow one.
+/// A failed or slow request.
 pub fn worth_a_line(l: &crate::RequestLine) -> bool {
     l.status >= 400 || l.ms >= SLOW_MS
 }
 
-/// What a kept session's list says of its timeline, and searches: its errors' words (each once,
-/// in order) and how many requests it shows.
+/// What a kept session's list says of its timeline, searches and filters by: its errors' words
+/// (each once, in order), how many requests and console lines it shows, its requests' paths
+/// (each once, [`SUMMARY_PATHS`] at most) and what its person did ([`Did`]). Sealed beside the
+/// recording, so neither a search nor a filter opens one.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct LogSummary {
     pub errors: Vec<String>,
     pub requests: usize,
+    #[serde(default)]
+    pub console: usize,
+    #[serde(default)]
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub did: Vec<Did>,
 }
 
-/// A kept recording's [`LogSummary`].
+/// One thing a session's person did or met, and when (on its recording's clock, ms): the first
+/// time and the last. `k`: `click` (`v`: the selector), `visit` (`v`: the page's path), `error`
+/// (an uncaught one; `v` empty) or `status` (`v`: a request's status, as digits).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Did {
+    pub k: String,
+    #[serde(default)]
+    pub v: String,
+    pub first: u64,
+    pub last: u64,
+}
+
+/// A step a project's sessions are filtered by (`did`, `then`): `click:<selector>`,
+/// `visit:<path>`, `error`, or `status:<n>` (a request answered `n` or more).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Step {
+    Click(String),
+    Visit(String),
+    Error,
+    Status(u16),
+}
+
+impl Step {
+    /// A step as a filter names it, or `None`.
+    pub fn parse(s: &str) -> Option<Step> {
+        if s == "error" {
+            return Some(Step::Error);
+        }
+        let (k, v) = s.split_once(':')?;
+        match k {
+            "click" if selector_ok(v) => Some(Step::Click(v.to_string())),
+            "visit" if v.starts_with('/') && v.len() <= 300 => Some(Step::Visit(page_path(v))),
+            "status" => v.parse::<u16>().ok().filter(|n| (100..=599).contains(n)).map(Step::Status),
+            _ => None,
+        }
+    }
+
+    /// The first and last time a session's summary says this happened, or `None`.
+    pub fn when(&self, s: &LogSummary) -> Option<(u64, u64)> {
+        let hits = s.did.iter().filter(|d| match self {
+            Step::Click(sel) => d.k == "click" && d.v == *sel,
+            Step::Visit(path) => d.k == "visit" && d.v == *path,
+            Step::Error => d.k == "error",
+            Step::Status(n) => d.k == "status" && d.v.parse::<u16>().is_ok_and(|v| v >= *n),
+        });
+        hits.fold(None, |w, d| Some(w.map_or((d.first, d.last), |(f, l): (u64, u64)| (f.min(d.first), l.max(d.last)))))
+    }
+}
+
+/// Whether a session's summary holds `did`, and `then` after it (some time `then` happened at or
+/// after the first time `did` did).
+pub fn did(s: &LogSummary, did: &Step, then: Option<&Step>) -> bool {
+    let Some((first, _)) = did.when(s) else { return false };
+    then.is_none_or(|b| b.when(s).is_some_and(|(_, last)| first <= last))
+}
+
+/// A kept recording's [`LogSummary`] (a session's, after [`session_log`]).
 pub fn log_summary(json: &str) -> LogSummary {
-    #[derive(Deserialize)]
-    struct Line {
-        k: String,
-        #[serde(default)]
-        m: String,
-    }
-    #[derive(Deserialize)]
-    struct Log {
-        events: Vec<Line>,
-    }
-    let Ok(log) = serde_json::from_str::<Log>(json) else { return LogSummary::default() };
+    let Ok(rec) = serde_json::from_str::<Recording>(json) else { return LogSummary::default() };
     let mut s = LogSummary::default();
-    for e in log.events {
-        match e.k.as_str() {
-            "error" if !s.errors.contains(&e.m) => s.errors.push(e.m),
-            "req" => s.requests += 1,
+    let mut did: Vec<Did> = Vec::new();
+    let mut note = |k: &str, v: &str, t: u64, most: usize| {
+        if let Some(d) = did.iter_mut().find(|d| d.k == k && d.v == v) {
+            (d.first, d.last) = (d.first.min(t), d.last.max(t));
+        } else if did.iter().filter(|d| d.k == k).count() < most {
+            did.push(Did { k: k.into(), v: v.into(), first: t, last: t });
+        }
+    };
+    let mut navs = false;
+    for e in &rec.events {
+        match e {
+            Event::Error { t, m } => {
+                if !s.errors.contains(m) {
+                    s.errors.push(m.clone());
+                }
+                note("error", "", *t, 1);
+            }
+            Event::Console { .. } => s.console += 1,
+            Event::Req { t, path, status, .. } => {
+                s.requests += 1;
+                if s.paths.len() < SUMMARY_PATHS && !s.paths.contains(path) {
+                    s.paths.push(path.clone());
+                }
+                note("status", &status.to_string(), *t, DID_STATUSES);
+            }
+            Event::Click { t, sel: Some(sel), .. } => note("click", sel, *t, DID_CLICKS),
+            Event::Nav { t, path } => {
+                navs = true;
+                note("visit", path, *t, DID_VISITS);
+            }
             _ => {}
         }
     }
+    // A recording from a recorder that told no page change: its page, all along.
+    if !navs && let Some(first) = rec.events.first() {
+        note("visit", &rec.path, first.t(), DID_VISITS);
+        note("visit", &rec.path, rec.at, DID_VISITS);
+    }
+    s.did = did;
     s
 }
 
 impl Event {
     fn t(&self) -> u64 {
         match self {
-            Event::Snap { t, .. } | Event::Mut { t, .. } | Event::Scroll { t, .. } | Event::Move { t, .. } | Event::Click { t, .. } | Event::Input { t, .. } | Event::Key { t, .. } | Event::Size { t, .. } | Event::Canvas { t, .. } | Event::Error { t, .. } | Event::Req { t, .. } => *t,
+            Event::Snap { t, .. } | Event::Mut { t, .. } | Event::Scroll { t, .. } | Event::Move { t, .. } | Event::Click { t, .. } | Event::Input { t, .. } | Event::Key { t, .. } | Event::Size { t, .. } | Event::Canvas { t, .. } | Event::Error { t, .. } | Event::Console { t, .. } | Event::Nav { t, .. } | Event::Req { t, .. } => *t,
         }
     }
 }
