@@ -2292,7 +2292,7 @@ mod tests {
 
     impl Drop for Postgres18 {
         fn drop(&mut self) {
-            let _ = std::process::Command::new("docker").args(["rm", "-f", &self.container]).output();
+            let _ = std::process::Command::new("docker").args(["rm", "-fv", &self.container]).output();
         }
     }
 
@@ -3363,7 +3363,7 @@ mod tests {
     impl Drop for PgControlComputes {
         fn drop(&mut self) {
             let label = format!("label=roll.home={}", self.0);
-            for (list, rm) in [(["ps", "-a", "{{.Names}}"], &["rm", "-f"][..]), (["network", "ls", "{{.Name}}"], &["network", "rm"][..])] {
+            for (list, rm) in [(["ps", "-a", "{{.Names}}"], &["rm", "-fv"][..]), (["network", "ls", "{{.Name}}"], &["network", "rm"][..])] {
                 let Ok(out) = std::process::Command::new("docker").args(&list[..2]).args(["--filter", &label, "--format", list[2]]).output() else { continue };
                 let names: Vec<String> = String::from_utf8_lossy(&out.stdout).split_whitespace().map(String::from).collect();
                 if !names.is_empty() {

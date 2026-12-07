@@ -335,7 +335,7 @@ impl Drop for Ci {
         let filter = format!("label=sh.roll.code.ci={}", self.prefix);
         if let Ok(o) = Command::new("docker").args(["ps", "-aq", "--filter", &filter]).output() {
             for id in String::from_utf8_lossy(&o.stdout).split_whitespace() {
-                let _ = Command::new("docker").args(["rm", "-f", id]).output();
+                let _ = Command::new("docker").args(["rm", "-fv", id]).output();
             }
         }
         if let Ok(o) = Command::new("docker").args(["volume", "ls", "-q", "--filter", &filter]).output() {
