@@ -213,14 +213,23 @@ pub struct LazyRows {
     gaps: Vec<(u32, u32)>,
     /// `Scan::pass_keys`' rows of a block (a buffer kept).
     pub(super) found: Vec<u32>,
+    /// Counts the times its runs were taken apart or replaced (`clear`, `adopt`, `make`), so a
+    /// `RowCursor`'s run from before isn't used (runs only added or extended keep it right).
+    generation: u32,
 }
 
-/// Where `LazyRows::row_from` found its last row: a run and a block, by their places. Any
-/// value is valid for any batch (a place out of range or of another batch is searched again).
+/// Where `LazyRows::row_from` found its last row: a run and a block, by their places, and the
+/// run's rows (`at..end`, from block row `row`) while the runs are those it was found in
+/// (`generation`). Any value is valid for any batch (a place out of range or of another batch is
+/// searched again).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RowCursor {
     run: usize,
     blk: usize,
+    at: u32,
+    end: u32,
+    row: u32,
+    generation: u32,
 }
 
 /// Rows `at..at + n` of a batch are rows `row..row + n` of the column block of buffer `buf`.
@@ -251,9 +260,19 @@ impl LazyRows {
     /// entries): the run and the block found last are looked at first (`c`), so a row costs no
     /// search through the runs nor the blocks. Any order is answered right: a row before the
     /// run found last is searched for.
-    #[inline]
+    #[inline(always)]
     pub fn row_from(&self, i: usize, c: &mut RowCursor) -> Option<(&Arc<super::sst::Block>, u32)> {
         let i = i as u32;
+        // (In the run found last: no search, no call.)
+        if c.generation == self.generation && i >= c.at && i < c.end {
+            return Some((&self.blocks[c.blk].1, c.row + (i - c.at)));
+        }
+        self.row_from_runs(i, c)
+    }
+
+    /// `row_from` of a row outside the run found last: the runs searched from it.
+    #[inline(never)]
+    fn row_from_runs(&self, i: u32, c: &mut RowCursor) -> Option<(&Arc<super::sst::Block>, u32)> {
         let mut k = c.run;
         if self.runs.get(k).is_none_or(|r| r.at > i) {
             k = self.runs.partition_point(|r| r.at + r.n <= i);
@@ -272,6 +291,7 @@ impl LazyRows {
                 _ => self.blocks.binary_search_by_key(&r.buf, |(x, _)| *x).expect("a column block's buffer"),
             };
         }
+        (c.at, c.end, c.row, c.generation) = (r.at, r.at + r.n, r.row, self.generation);
         Some((&self.blocks[c.blk].1, r.row + (i - r.at)))
     }
 
@@ -286,6 +306,7 @@ impl LazyRows {
         debug_assert!(self.runs.is_empty() && self.blocks.is_empty(), "rows of a batch it no longer describes");
         std::mem::swap(&mut self.blocks, &mut other.blocks);
         std::mem::swap(&mut self.runs, &mut other.runs);
+        self.generation = self.generation.wrapping_add(1);
         other.clear();
     }
 
@@ -293,6 +314,7 @@ impl LazyRows {
     pub fn clear(&mut self) {
         self.blocks.clear();
         self.runs.clear();
+        self.generation = self.generation.wrapping_add(1);
         self.gaps.clear();
     }
 
@@ -483,6 +505,7 @@ impl LazyRows {
             rows.clear();
         }
         let mut left = Vec::with_capacity(self.runs.len());
+        self.generation = self.generation.wrapping_add(1);
         let (mut at, mut rows, mut ends) = (Vec::new(), Vec::new(), Vec::new());
         let mut group = None;
         for run in std::mem::take(&mut self.runs) {

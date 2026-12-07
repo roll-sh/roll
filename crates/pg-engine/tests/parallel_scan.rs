@@ -629,60 +629,91 @@ fn dense_fetches_match_a_scan() {
 /// `fetch_dense_cols`, the rows matched to the entries by their keys' values and left unmade).
 /// Its rows are a sequential scan's, in ranges across blocks, with in one range: a gap of rows
 /// deleted and compacted away, rows updated since (their new versions in the memtable, over the
-/// block's), a row deleted since (its deletion in the memtable).
+/// block's), a row deleted since (its deletion in the memtable). The same through other
+/// indexes of the table: a unique one whose entries a run of one key isn't looked for in
+/// (`distinct_entries`), with rows updated not in place (an indexed column changed: its entries
+/// of one key at two versions); a deferrable unique constraint's and a nullable unique index's,
+/// which are looked through for runs of one key; and one of many rows a key.
 fn dense_fetches_match_a_scan_inner() {
     use pg_engine::exec::scan::DENSE_COL_ROWS;
     let dir = tempfile::tempdir().unwrap();
     let engine = open(dir.path());
     let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
     s.query(
-        "CREATE TABLE acc (aid int NOT NULL, bid int, abalance int, filler char(84)); \
-         INSERT INTO acc SELECT i, (i - 1) / 1000 + 1, i % 977, '' FROM generate_series(1, 20000) i; \
+        "CREATE TABLE acc (aid int NOT NULL, bid int, abalance int, filler char(84), u int NOT NULL, dd int NOT NULL, nn int, note text); \
+         INSERT INTO acc SELECT i, (i - 1) / 1000 + 1, i % 977, '', i + 100000, i + 200000, CASE WHEN i % 50 = 0 THEN NULL ELSE i + 300000 END \
+           FROM generate_series(1, 20000) i; \
          ALTER TABLE acc ADD PRIMARY KEY (aid); \
+         CREATE UNIQUE INDEX acc_u ON acc (u); \
+         ALTER TABLE acc ADD CONSTRAINT acc_dd UNIQUE (dd) DEFERRABLE; \
+         CREATE UNIQUE INDEX acc_nn ON acc (nn); \
+         CREATE INDEX acc_bid ON acc (bid); \
          DELETE FROM acc WHERE aid BETWEEN 5040 AND 5047 OR aid = 5100",
     )
     .unwrap();
     s.query("VACUUM ANALYZE acc").unwrap();
     last_level_only(&s);
-    s.query("UPDATE acc SET abalance = -aid WHERE aid IN (5060, 5061, 12345); DELETE FROM acc WHERE aid = 5070").unwrap();
+    // (bid changed: not in place, every index given a new entry of the row's key.)
+    s.query("UPDATE acc SET abalance = -aid, bid = bid + 30 WHERE aid IN (5060, 5061, 12345); DELETE FROM acc WHERE aid = 5070").unwrap();
     let ranges = [(5001, 5100), (5001, 6000), (4990, 5200), (5065, 5075), (12000, 12999), (1, 1000), (19500, 20100)];
-    let read = |s: &mut Session, index: bool| -> Vec<Vec<String>> {
+    // (Each index, the offset of its column's values from aid's.)
+    let ixs = [("aid", 0, "acc_pkey"), ("u", 100000, "acc_u"), ("dd", 200000, "acc_dd"), ("nn", 300000, "acc_nn")];
+    let read = |s: &mut Session, index: bool| -> Vec<(String, Vec<String>)> {
         let set = match index {
             true => "SET enable_seqscan = off; SET enable_bitmapscan = off; SET enable_indexscan = on",
             false => "SET enable_seqscan = on; SET enable_bitmapscan = off; SET enable_indexscan = off",
         };
         s.query(set).unwrap();
-        let mut got = Vec::new();
-        for (a, b) in ranges {
-            for q in [
-                format!("SELECT abalance FROM acc WHERE aid BETWEEN {a} AND {b}"),
-                format!("SELECT aid, abalance FROM acc WHERE aid BETWEEN {a} AND {b} ORDER BY aid"),
-            ] {
-                if index {
-                    let plan = out(s, &format!("EXPLAIN (COSTS OFF) {q}")).join(" ");
-                    assert!(plan.contains("Index Scan using acc_pkey"), "{q}: {plan}");
-                }
-                let mut rows = out(s, &q);
-                // (The first form has no order: a sequential scan's need not be the key's.)
-                if !q.contains("ORDER BY") {
-                    rows.sort();
-                }
-                got.push(rows);
+        let mut qs = Vec::new();
+        for (c, off, ix) in ixs {
+            for (a, b) in ranges {
+                let (a, b) = (a + off, b + off);
+                qs.push((format!("SELECT abalance FROM acc WHERE {c} BETWEEN {a} AND {b}"), ix));
+                qs.push((format!("SELECT aid, abalance FROM acc WHERE {c} BETWEEN {a} AND {b} ORDER BY {c}"), ix));
             }
+        }
+        for (a, b) in [(5, 6), (13, 13), (36, 36)] {
+            qs.push((format!("SELECT aid, abalance FROM acc WHERE bid BETWEEN {a} AND {b}"), "acc_bid"));
+        }
+        let mut got = Vec::new();
+        for (q, ix) in qs {
+            if index {
+                let plan = out(s, &format!("EXPLAIN (COSTS OFF) {q}")).join(" ");
+                assert!(plan.contains(&format!("Index Scan using {ix} ")), "{q}: {plan}");
+            }
+            let mut rows = out(s, &q);
+            // (A form without ORDER BY has no order: a sequential scan's need not be the key's.)
+            if !q.contains("ORDER BY") {
+                rows.sort();
+            }
+            got.push((q, rows));
         }
         got
     };
     let scanned = read(&mut s, false);
     let d0 = DENSE_COL_ROWS.load(std::sync::atomic::Ordering::Relaxed);
     let fetched = read(&mut s, true);
-    for (i, (a, b)) in scanned.iter().zip(&fetched).enumerate() {
-        assert_eq!(a, b, "range {:?}, form {}", ranges[i / 2], i % 2);
+    for ((q, a), (_, b)) in scanned.iter().zip(&fetched) {
+        assert_eq!(a, b, "{q}");
     }
-    assert_eq!(scanned[1].len(), 100 - 9 - 1, "the range with the gap and the deletion");
+    assert_eq!(scanned[1].1.len(), 100 - 9 - 1, "the range with the gap and the deletion");
+    assert_eq!(scanned[scanned.len() - 1].1.len(), 2, "the rows updated into bid 36");
     if std::env::var("ROLL_COLBLOCKS").is_ok_and(|v| v == "1") {
         let d = DENSE_COL_ROWS.load(std::sync::atomic::Ordering::Relaxed) - d0;
-        assert!(d > 3_000, "entries matched to rows of column blocks: {d}");
+        assert!(d > 12_000, "entries matched to rows of column blocks: {d}");
     }
+    // A prepared statement executed again after the table's values may be compressed
+    // (`sizing::tracked`, asked once an execution): its rows with such a value, in a column
+    // block, are put back, not sent as stored.
+    s.query("PREPARE notes(int) AS SELECT aid, note FROM acc WHERE aid BETWEEN $1 AND $1 + 99").unwrap();
+    let before = out(&mut s, "EXECUTE notes(9001)");
+    assert_eq!(before.len(), 100);
+    s.query("UPDATE acc SET note = repeat('abcdef', 20000) WHERE aid = 9050").unwrap();
+    last_level_only(&s);
+    let after = out(&mut s, "EXECUTE notes(9001)");
+    assert_eq!(after.len(), 100);
+    let long = "abcdef".repeat(20000);
+    assert_eq!(after.iter().filter(|r| r.contains(&long)).count(), 1, "the compressed value put back");
 }
 
 #[test]
