@@ -333,6 +333,15 @@ impl Drop for LayerRef {
     }
 }
 
+/// What the last look at the node's host said: the refusal it means, if any (`None` before the
+/// first), until when it stands, and whether a new look is under way.
+#[derive(Default)]
+struct HostLook {
+    refusal: Option<Option<String>>,
+    until: Option<Instant>,
+    looking: bool,
+}
+
 /// What the last probe of layered volumes said.
 #[derive(Default)]
 struct Probe {
@@ -470,8 +479,10 @@ pub struct Pool {
     layered: tokio::sync::Mutex<Probe>,
     /// Why this node's checks run cold, while they do ([`Pool::cold_because`]).
     cold_because: Mutex<Option<String>>,
-    /// The last look at the host: until when it stands, and the refusal it means, if any.
-    host: tokio::sync::Mutex<Option<(Instant, Option<String>)>>,
+    /// The last look at the host ([`Pool::host_guard`]).
+    host: Mutex<HostLook>,
+    /// Held while the first look is taken: checks wait for that one only.
+    first_look: tokio::sync::Mutex<()>,
     graveyard: Arc<Mutex<Vec<String>>>,
     collecting: tokio::sync::Mutex<()>,
     /// Background work (promotions, flattening, writable layers removed) still under way.
@@ -495,7 +506,8 @@ impl Pool {
             slots: Mutex::new(HashMap::new()),
             layered: tokio::sync::Mutex::new(Probe::default()),
             cold_because: Mutex::new(None),
-            host: tokio::sync::Mutex::new(None),
+            host: Mutex::new(HostLook::default()),
+            first_look: tokio::sync::Mutex::new(()),
             graveyard: Arc::new(Mutex::new(Vec::new())),
             collecting: tokio::sync::Mutex::new(()),
             tasks: AtomicUsize::new(0),
@@ -703,18 +715,46 @@ impl Pool {
         Ok((room, image))
     }
 
-    /// Whether checks may run here as far as the node's host goes ([`HostAccess`]): looked at on
-    /// the first check, then every 10 minutes, and every 30 s while the host answers (a rule
-    /// added is seen soon). A probe that fails, or can't tell, is said and doesn't refuse.
-    async fn host_guard(&self) -> Result<(), Couldnt> {
-        let mut h = self.host.lock().await;
-        if let Some((until, refusal)) = &*h
-            && Instant::now() < *until
-        {
-            return refusal.clone().map_or(Ok(()), |why| Err(Couldnt::roll(why)));
-        }
+    /// Whether checks may run here as far as the node's host goes ([`HostAccess`]). Looked at on
+    /// the first check, which waits for it; after that every 10 minutes, and every 30 s while the
+    /// host answers (a rule added is seen soon), in the background: checks go by the last look
+    /// meanwhile. A look that fails, or can't tell, is said and doesn't refuse.
+    async fn host_guard(self: &Arc<Self>) -> Result<(), Couldnt> {
+        let known = {
+            let mut h = self.host.lock();
+            if h.refusal.is_some() && !h.looking && h.until.is_none_or(|t| Instant::now() >= t) {
+                h.looking = true;
+                let pool = self.clone();
+                tokio::spawn(async move {
+                    let (refusal, wait) = pool.look_at_host().await;
+                    *pool.host.lock() = HostLook { refusal: Some(refusal), until: Some(Instant::now() + wait), looking: false };
+                });
+            }
+            h.refusal.clone()
+        };
+        let refusal = match known {
+            Some(r) => r,
+            None => {
+                let _first = self.first_look.lock().await;
+                let done = self.host.lock().refusal.clone();
+                match done {
+                    Some(r) => r,
+                    None => {
+                        let (refusal, wait) = self.look_at_host().await;
+                        *self.host.lock() = HostLook { refusal: Some(refusal.clone()), until: Some(Instant::now() + wait), looking: false };
+                        refusal
+                    }
+                }
+            }
+        };
+        refusal.map_or(Ok(()), |why| Err(Couldnt::roll(why)))
+    }
+
+    /// A look at the node's host: the refusal it means under [`HostAccess`], and when to look
+    /// again.
+    async fn look_at_host(&self) -> (Option<String>, Duration) {
         let backend = self.backend.name();
-        let (refusal, wait) = match self.backend.host_open().await {
+        match self.backend.host_open().await {
             Ok(Host::Closed) => (None, Duration::from_secs(600)),
             Ok(Host::Open(what)) => match self.config.host_access {
                 HostAccess::Refuse => {
@@ -735,9 +775,7 @@ impl Pool {
                 tracing::warn!(backend, error = %format!("{e:#}"), "roll CI: couldn't look at what this node's checks reach of its host");
                 (None, Duration::from_secs(30))
             }
-        };
-        *h = Some((Instant::now() + wait, refusal.clone()));
-        refusal.map_or(Ok(()), |why| Err(Couldnt::roll(why)))
+        }
     }
 
     /// Run `job` for check `key.check` on `tree` in `room` ([`Pool::admit`]): warm on the blessed

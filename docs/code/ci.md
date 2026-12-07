@@ -16,7 +16,8 @@ the Docker backend) and `crates/code-preview/src/runner.rs` (the checks runner o
 1. **Room.** The run waits for room on the node: its `cpus` and `memory` (`roll.toml`, default 1
    CPU and 1 GiB) against the node's bound (`ROLL_CODE_NODE_CPUS`, `ROLL_CODE_NODE_MEMORY_MB`).
    Runs are packed by what they ask for; there are no slots.
-2. **Image.** The check's image is pulled if it isn't on the node.
+2. **Image.** roll asks the check's image's registry for its digest, and the check runs that
+   digest, pulled if the node doesn't have it ([Images](#images)).
    Everything that refuses a check without its secrets (its size, its image) is decided here,
    before any secret is read (`Pool::admit`). Only then are the values of its `secrets`
    environment read, for a run about to start: a check waiting for room holds none, so an
@@ -245,7 +246,9 @@ Roll CI's check containers, warm or cold, get (`DockerBackend::config`, and
 - a process limit (1024),
 - memory without swap and a CPU limit,
 - gVisor's `runsc` when Docker has it (`ROLL_CODE_RUNNER_RUNTIME`),
-- a bridge network of their own (`roll-code-checks`) with traffic between its containers off,
+- a bridge network of their own (`roll-ci-checks`, its bridge on the host named the same) with
+  traffic between its containers off, and no `host.docker.internal` entry
+  ([The host](#the-host)),
 - only the capabilities a check needs:
   - kept: `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `FSETID`, `SETUID`, `SETGID` and `KILL`. Package
     managers running as root need them: `apt-get` switches user, and `apk` and `dpkg` `chown`.
@@ -260,6 +263,93 @@ could make what roll reads as overlayfs' own in its layer (a whiteout device, a
 says what's wrong where running cold would hide it. roll previews' seed runs
 and preview jobs start through the CLI path with the flags they always had (`Job::hardened`
 false).
+
+### Images
+
+A node's Docker is shared: an image on it may be roll's own, another owner's (pulled with its
+credentials, or built by roll apps), and a registry host a check names is one the daemon would
+dial. So a check never runs its `image` by name (`code_preview::images`, `Images::pin`):
+
+1. The name is parsed as Docker parses it (`rust:1` is `docker.io/library/rust:1`). A name that
+   isn't one is refused.
+2. Its registry must be one the node pulls from (`ROLL_CODE_RUNNER_REGISTRIES`). By default these
+   are `docker.io`, `ghcr.io`, `quay.io`, `gcr.io`, `*.gcr.io`, `*.pkg.dev`, `public.ecr.aws`,
+   `mcr.microsoft.com`, `registry.gitlab.com` and `registry.k8s.io`.
+3. roll asks the registry for the manifest's digest **anonymously**: a `HEAD` of the manifest
+   (Docker Hub doesn't count it as a pull), with the registry's token service when it asks for
+   one. The client:
+   - uses HTTPS only,
+   - connects only to public addresses (`roll_net::PublicOnly`, and `literal_private_host` for
+     IP literals), for the registry and its token service alike,
+   - follows no redirect,
+   - reads at most 64 KiB of a token and 4 MiB of a manifest, whatever the registry says it
+     sends.
+4. The check runs `<name>@sha256:<digest>`. A digest names content: when the node already has
+   it, whoever pulled it, it is exactly what the registry gives anyone, and its layers are
+   reused. When the node doesn't have it, Docker pulls that digest.
+
+An answer stands for 5 minutes per reference, so a tag that moves is followed within 5 minutes
+(before, a tag pulled once stayed as it was). While a registry can't be reached
+or errors, its last answer stands for up to a day. So a warm check pays nothing for this, and a
+node's first check of an image pays one or two small requests.
+
+Refused, as the table's (`Spec`, `Image`): a name that isn't one, a registry the node doesn't
+pull from, one on (or resolving to) a private address, one that redirects, and an image the
+registry gives only with credentials or doesn't have (401, 403, 404). That covers an image that
+exists only on the node. roll CI runs **public images**: a registry's credentials for an owner
+aren't taken yet (below).
+
+`ROLL_CODE_RUNNER_REGISTRIES=public` allows any registry on a public address. There roll's own
+requests are guarded as above, but the daemon's pull isn't: it resolves the host again, and it
+follows the registry's redirects for layers. So a registry a tenant runs could still point the
+daemon's pull at a private address (below). The default list doesn't allow that: it names
+registries whose hosts and layer CDNs their operators run.
+`ROLL_CODE_RUNNER_REGISTRY_ALLOW_PRIVATE=1` lets the listed registries be on private addresses
+(over plain HTTP for an IP literal), for development or an operator's own internal registry. It
+needs a list, never `public`.
+
+### The host
+
+A container on a bridge network reaches the host at the bridge's address (its gateway), and
+whatever listens there, or on every address, answers it: `sshd`, a database bound to
+`0.0.0.0`, another container's published port. Docker has no network option against it: that
+traffic is the host's input, which only the host's firewall decides. So:
+
+- **What roll does.** Check containers get no `host.docker.internal` entry. Their network's
+  bridge has a fixed name, `roll-ci-checks` (`ci_runner::docker::CHECKS_NETWORK`), so one rule
+  can name it. The node probes the host (`DockerBackend::host_open`) before its first check,
+  which waits for it, then every 10 minutes (every 30 s while the host answers) in the
+  background, with checks going by the last answer meanwhile. rolld listens on the gateway's
+  address, and a throwaway container on the checks' network tries that port and every port the
+  host listens on everywhere or on the gateway (`/proc/net/tcp`, at most 64).
+- **What it does about it** (`ROLL_CODE_RUNNER_HOST_ACCESS`). With `refuse`, while anything
+  answers, every check is roll's failure, and the failure names the ports and this section.
+  That's the default for a locked daemon (an admin or operator token set). With `allow`, checks
+  run, and the node logs what they can reach. That's the default for an open daemon (development,
+  a node only trusted repos use). A rolld that doesn't run in the Docker host's network (it can't
+  listen on the gateway) can't tell, logs that, and doesn't refuse.
+- **What the deployer adds**, once per node, before the first run. This is a rule on the host's
+  input, dropping everything from the checks' bridge:
+
+  ```sh
+  # iptables (iptables-nft too), before any rule that accepts:
+  sudo iptables -I INPUT 1 -i roll-ci-checks -j DROP
+  # or nftables, in the table and chain that filter input:
+  sudo nft insert rule inet filter input iifname "roll-ci-checks" drop
+  # or ufw:
+  sudo ufw insert 1 deny in on roll-ci-checks
+  ```
+
+  Make the rule persistent the way the host keeps its others (`netfilter-persistent save`, ufw
+  keeps its own). Matching on the interface covers every host address a check could dial: the
+  gateway, `docker0`'s, and the host's public one. It needs no exception for DNS: Docker's
+  resolver for the network answers inside each container's own network namespace. The checks'
+  network has no IPv6. A deployer who enables IPv6 on it adds the same rule with `ip6tables`.
+
+The rule was checked in a Docker-in-Docker daemon (Docker 29.10, iptables-nft), so no real
+host's firewall was changed. Without it, a check on `roll-ci-checks` reached a listener on the
+gateway. With it, the listener didn't answer, and the check's DNS and its HTTP to the internet
+still worked.
 
 ## When a check can't run
 
@@ -282,13 +372,15 @@ pool's Engine API and the CLI's single-use containers) use one rule for a refuse
 
 | What happened | `cause`, `about` |
 |---|---|
+| The image isn't a reference, its registry isn't one the node pulls from, is on a private address or redirects, or it doesn't give the image without credentials ([Images](#images)) | `Spec`, `Image` |
 | The registry refused the image: a pull answered 400, 401, 403 or 404 | `Spec`, `Image` |
 | The container couldn't start and Docker's state says 126 or 127 (no usable `sh`) | `Spec`, `Image` |
 | The container couldn't start: the image's `USER` (or group) isn't in its `/etc/passwd` | `Spec`, `Image` |
 | roll secrets refused the environment (missing, protected, not the repo's) | `Spec`, `Secrets` |
 | The check asks for more than the node runs at once | `Spec`, `Size` |
 | The `roll.toml` doesn't load | `Spec`, `Table` |
-| Anything else: the daemon erroring or unreachable, a registry erroring or a registry host that doesn't resolve (it can't be told from an outage here), roll secrets starting, the store, a container that went away | `Roll`, none |
+| The node's host answers its checks and `ROLL_CODE_RUNNER_HOST_ACCESS` is `refuse` ([The host](#the-host)) | `Roll`, none |
+| Anything else: the daemon erroring or unreachable, a registry erroring or a registry host that doesn't resolve (it can't be told from an outage here; a registry that answered within the last day is taken at its last answer), roll secrets starting, the store, a container that went away | `Roll`, none |
 
 Out of memory comes from the container's own cgroup event (Docker's `OOMKilled`).
 
@@ -353,6 +445,9 @@ environment), and code from outside the repo never sees it.
 | `ROLL_CODE_RUNNER_DISK_ENTRIES` | `5000000` | the most entries the blessed states and runs' layers hold before the least recently used state goes |
 | `ROLL_CODE_RUNNER_RUNTIME` | `auto` | `auto` (`runsc` when Docker has it), `default`, or a runtime's name |
 | `ROLL_CODE_RUNNER_CAPS` | `CHOWN,DAC_OVERRIDE,FOWNER,FSETID,SETUID,SETGID,KILL` | the capabilities check containers keep (`none`: none) |
+| `ROLL_CODE_RUNNER_REGISTRIES` | `docker.io,ghcr.io,quay.io,gcr.io,*.gcr.io,*.pkg.dev,public.ecr.aws,mcr.microsoft.com,registry.gitlab.com,registry.k8s.io` | the registries check images may come from (`host[:port]`, `*.suffix`), or `public` for any on a public address ([Images](#images)) |
+| `ROLL_CODE_RUNNER_REGISTRY_ALLOW_PRIVATE` | off | `1`: the listed registries may be on private addresses (development, an operator's own registry) |
+| `ROLL_CODE_RUNNER_HOST_ACCESS` | `refuse` on a locked daemon, `allow` on an open one | whether checks run while the node's host answers them ([The host](#the-host)) |
 | `ROLL_CODE_RUNNER_CONCURRENCY` | `2` | on Fargate only: checks at once from one node (each its own task) |
 | `ROLL_CODE_RUNNER_RATES` | Fargate: AWS's for us-east-1 and eu-west-1; Docker: none (runs cost nothing) | what a vCPU-hour and a GB-hour cost the node's provider (`vcpu=USD,memory_gb=USD`): [ci-runs.md](ci-runs.md#metering) |
 | `ROLL_CODE_RUNNER_MARKUP_PERCENT` | `20` | roll's markup on that cost |
@@ -374,18 +469,22 @@ sandboxes and customers' own machines through a job-pulling agent; what's writte
 
 Not done yet:
 
-- **Checks can reach the host's gateway** (`host.docker.internal`), as they could before this
-  model: whatever listens on the host's bridge address is reachable from a check. Closing it
-  takes the checks' network without the host-gateway entry plus a firewall rule dropping traffic
-  from the checks' bridge to the host's own addresses, with roll's products a check needs reached
-  through a proxy on that bridge (as roll previews' egress does).
-- **A check's `image` can name any image already on the node**, including roll's own and other
-  tenants' (a pulled private image stays on the node). Closing it takes pulling every check image
-  by the tenant's own credentials (or checking a registry's answer for them) before use, keyed per
-  owner, rather than `image_present`.
-- **Image pulls go to any host a tenant names**, from the daemon. Closing it takes an allowlist of
-  registries (or a pull-through proxy roll controls) between the daemon and the network, with
-  `PublicOnly` rules for a registry a tenant chooses.
+- **The host's firewall rule** is the deployer's ([The host](#the-host)). roll refuses checks on a
+  locked node until the rule is there, but can't add it itself.
+- **Private images.** A check can't use a registry's credentials yet. Taking them means an
+  owner's registry credentials sealed with `ROLL_SECRET_KEY`, the same anonymous-first `HEAD`
+  sent with them, and the answer cached per owner and reference (not per reference, as now). A
+  pull by digest then passes those credentials to the daemon for that one pull
+  (`X-Registry-Auth`).
+- **The daemon's own pull, with `ROLL_CODE_RUNNER_REGISTRIES=public`**: roll checks a
+  registry's address, but the daemon resolves it again and follows the registry's redirects for
+  layers, so a registry a tenant runs could point it at a private address. Closing that takes the
+  daemon's pulls through an egress proxy roll runs (dockerd's `proxies`, connecting only to
+  public addresses). The default list doesn't have this gap.
+- **Fargate and previews.** On Fargate (`ROLL_CODE_RUNNER=fargate`) a check's image is pulled by
+  ECS, by name, from the task's subnet, and the registry list isn't applied there. roll
+  previews' containers pull by name through the `docker` CLI with the node's own `docker login`,
+  and keep their `host.docker.internal` (they reach roll's data there).
 - a page for runs and logs in the dashboard (run records, whole logs with a live stream, the runs
   API, MCP tools, `roll code ci …` and metering are [ci-runs.md](ci-runs.md)).
 

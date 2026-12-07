@@ -98,8 +98,8 @@ runner` commands work everywhere.
 - **Docker** (rootful or rootless) and its CLI. The runner's user must be able to use the
   daemon: the `docker` group, or rootless Docker. **The runner itself never needs root.** It
   drives Docker through the `docker` CLI: it makes, starts, inspects and removes its jobs'
-  containers, pulls their images, and makes a bridge network for them (`roll-code-checks`, with
-  traffic between its containers off).
+  containers, pulls their images, and makes a bridge network for them (`roll-ci-checks`, its
+  bridge on the machine named the same, with traffic between its containers off).
 - **Access to the Docker daemon is root on that machine** (that's Docker's model, and the reason
   the `docker` group is root-equivalent). So the runner, its Docker daemon and the machine are
   one trust domain. Rootless Docker narrows that to the runner's user.
@@ -109,8 +109,16 @@ runner` commands work everywhere.
   capabilities a check needs, memory without swap, a CPU limit, 1024 processes; no
   `host.docker.internal` name is added), but a container is not a VM: a job that breaks out of
   it reaches the machine, and with it the runner's token, the jobs going at the time and their
-  values. As on roll's own nodes ([ci.md](ci.md), "On the fleet"), a job can still reach
-  whatever listens on the machine's own address on the jobs' bridge network.
+  values. A job can still reach whatever listens on the machine's own address on the jobs'
+  bridge network. On roll's own nodes that's closed by a firewall rule on the bridge
+  ([ci.md](ci.md#the-host)); the runner doesn't check for it, since the machine is yours, but
+  the same one-line rule (`iptables -I INPUT 1 -i roll-ci-checks -j DROP`) closes it here too.
+- **Images.** A runner pulls with the machine's own Docker and whatever `docker login` it has,
+  from any registry your repositories' `roll.toml` names, and runs images already on the
+  machine. roll's nodes don't do that: there a check runs only what its registry gives anyone,
+  by digest, from a list of registries ([ci.md](ci.md#images)). A runner only ever runs one
+  owner's jobs, so the images and registries are that owner's to choose. A private image works
+  on a runner (log the machine's Docker in), which it doesn't on roll's nodes yet.
 - So: **run a runner on a machine (or VM) dedicated to CI**, not a workstation with other
   people's data or credentials, and enable it only for repositories whose writers you'd let run
   code on it. Recycling the machine now and then (a fresh VM a day) bounds how long anything a
