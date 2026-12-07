@@ -2062,6 +2062,34 @@ client, (I30 s - I10 s) / (ops30 - ops10) of the server's cgroup): 54,633 -> 54,
 <- 56,440 (n3 first), 55,969 -> 53,588: +0.4%, +1.1%, -4.3%, foreign load 2.2-3.6 cores; b0 alone
 ranges 54.6-56.0 k. Noise: no aggregate runs in a point select.
 
+## Short write transactions: the kill pass's HOT chains walked by reference (2026-12-07, agent 351)
+
+HANDOFF "Short write transactions: the kill pass's HOT chains walked by reference, two size-model
+trims" has what changed. Plain dist builds:
+- **b32**: `d95e035e81`'s code.
+- **n65**: the two commits on it.
+
+| | b32 | n65 | % |
+|---|---:|---:|---:|
+| **TPC-B-like, 32 clients, 480,000 seeded, exact connection instructions a transaction** | **275,499 / 269,688** | **270,753 / 267,787** | **-1.2** |
+| the same, 160,000 with LBR profiles | 265,374 | 260,467 | -1.8 |
+| sampled: `Kills::done` / `Heap::chain_dead` | 11.7k / 4.4k | 6.85k / 0.45k | |
+| sampled: `Lps::settle` / `heap_fillfactor` | 3.0k / 0.5k | 2.4k / 0 | |
+| end state, failed transactions | equal, 0 | equal, 0 | |
+| bulk script: UPDATE half (B/N/N/B) | 9.764 / 9.764 | 9.759 / 9.758 | -0.06 |
+| bulk script: ctids, xmins, upd/hot/newpage, sizes, row check | equal | equal | |
+| TPC-H's 22 once (two runs an arm) | 11.4178 / 11.3940 | 11.4022 / 11.4029 | level |
+
+OLTP (one client, 40,000 operations, user instructions an operation over the server's cgroup):
+
+| Case | b32 | n65 |
+|---|---:|---:|
+| point_select | 67,528 / 65,193 | 74,649 / 66,322 |
+| range_scan_100 | 270,139 / 268,672 | 273,628 / 271,303 |
+| secondary_lookup | 228,724 / 225,773 | 232,577 / 228,791 |
+| insert | 82,765 / 87,820 | 82,372 / 81,237 |
+| update_indexed | 81,942 / 82,033 | 84,763 / 86,716 |
+
 ## Short write transactions: the commit path, measured and dropped (2026-12-07, agent 351)
 
 HANDOFF "Short write transactions: the commit path and a Bind's UTF8 text, measured and dropped"

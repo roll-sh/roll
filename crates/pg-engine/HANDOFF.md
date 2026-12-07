@@ -10633,6 +10633,98 @@ and confirm on PGO:
 Agent 218's short-transaction stack (ten steps, `wip/a218`) was gated this way and landed: BENCH
 "Profile-guided build", part 2.
 
+## Short write transactions: the kill pass's HOT chains walked by reference, two size-model trims (agent 351)
+
+`cand/a351-26`: two code commits on origin's `bcd60a5805` and this section, measured on
+`d95e035e81`'s code. b32 is that code (`82b11d9cea`, docs only on it); n65 is the two commits on
+it. The rebase was clean, and the code is the same. BENCH "Short write transactions: the kill
+pass's HOT chains walked by reference" has the tables.
+
+**Built:**
+1. **Size model** (`catalog/heapsim/lps.rs`, `exec/sizing.rs`):
+   - `Lps::settle` sizes the versions it keeps up front: its `keep` list grew a version at a time
+     to the page's size.
+     - When fewer than half are kept it gives the rest of its room back, so a page whose versions
+       all settle releases them as before (`settling_waits_for_snapshots_and_preserves_tuple_fields`).
+     - That release was added after n65 was measured, after quick-check's lib tests caught it. It
+       runs only when more than half of a page's whole versions settle at once; TPC-B's hot pages
+       settle one or two of dozens.
+   - `heap_fillfactor` keeps the last options it read on the thread and their answer, compared by
+     their text, so an ALTER TABLE ... SET or RESET is read at once. It parsed the option strings
+     for every row a load or an UPDATE past the model writes.
+   - Test: `models_kept::fillfactor_follows_alter_table` reads it across SET 60, RESET and SET 30,
+     with another table's options read between each.
+2. **Kill pass** (`catalog/heapsim.rs`, `lps.rs`): `Heap::chain_dead` walks a HOT chain through
+   `Lps::link`.
+   - A whole version is taken by reference, not copied (`Lps::get` built a 32-byte `Tup` per
+     step).
+   - A small slot's version, which has no next version, is decoded only as the chain's last.
+   - The walk keeps up to 16 versions on the stack (8 spilled on TPC-B's tellers and branches).
+   - The answer is unchanged, asked newest first as cand/a351-23 made it.
+
+**Results** (plain dist):
+- **TPC-B-like, 32 clients, 480,000 seeded, lane A** (B/N/N/B): the connection threads' exact
+  instructions a transaction are b32 275,499 and 269,688, n65 270,753 and 267,787. That is −3.3k
+  on the means (−1.2%), inside b32's own 5.8k spread. End states are equal and no transaction
+  failed.
+- **LBR profiles of each** (160,000): b32 265,374, n65 260,467 (−4.9k).
+  - `Kills::done` 11.7k → 6.85k, `Heap::chain_dead` 4.4k → 0.45k: the kill pass is about −4k of
+    it.
+  - `Lps::settle` 3.0k → 2.4k and `heap_fillfactor` 0.5k → 0: the size model about −1k.
+- **The bulk script** (B/N/N/B):
+  - UPDATE half 9.764 → 9.758 / 9.759 (−0.06%, the same every run); every other step level.
+  - Equal: the ctids after the COPY and the UPDATE, xmins 754/758, upd/hot/newpage 500,000 / 0 /
+    500,000, the relation sizes, the row check.
+  - Disk use differs by 4-16 KB run to run on b32 alone (51,820 / 51,820 / 51,836). The files
+    that differ are a few bytes apart in each database's compressed SSTs, init's too.
+- **TPC-H SF 0.1**: the 22 once level (b32 11.4178 / 11.3940, n65 11.4022 / 11.4029), hashes
+  equal.
+- **OLTP**: every case inside each arm's spread.
+- **crash-binary** against n65: seeds 1-3, `--power drop` 1-3 and `--power keep --set
+  synchronous_commit=off` 1-3, all ok.
+
+**Dropped:** `KeyMap::find` first asking the hash table on a cursor miss. It already stops its
+forward search near the cursor (`FORWARD_MAX`) and guesses by interpolation, so there was nothing
+to take.
+
+**Parked: a per-chain "not all dead" memo.**
+- What remains of the kill pass is spread thin (n65 profile, about 6.9k a transaction):
+  - the leaf walk, about 2.0k;
+  - the bookkeeping, about 1.5k (a `Vis` per mark, xids);
+  - the dead checks.
+- A memo of a chain's answer (live while its newest version is) would cut most of the checks,
+  about −2k on TPC-B. The memo would be per (page, root line pointer), invalidated by a per-page
+  change counter that every insert, update and prune bumps.
+- Risks:
+  - The memo is written from scans holding the model's read lock, so it needs interior mutability
+    (atomics or a striped mutex) inside heapsim.
+  - The counter must be bumped on every path that changes a page's line pointers: prune, VACUUM,
+    a rollback's undo, settle, compact.
+  - A missed bump is a wrong LP_DEAD mark, which changes idx_tup_read and later plans.
+- Gates: the one-client seeded byte-identical TPC-B, crash_ctids, and a property test against
+  the walk.
+
+**Found, not fixed here: the heap model doesn't follow ALTER TABLE ... SET / RESET (fillfactor).**
+- The model takes its fillfactor when it's made (`Heap::new(heap_fillfactor(t))`), and nothing
+  changes it.
+- A golden recorded from PostgreSQL 18 (an INSERT and moved UPDATEs after SET (fillfactor = 30) in
+  a transaction) differs from the first statement after the SET: 44 pages against 49.
+- Base behaves the same: the memo above isn't read on the modelled write path.
+- The fix is the next candidate.
+
+Verification:
+- Debug: the size model's lib tests (16), `big_tables bulk_delete` (2), `models_kept` (7).
+- `tools/quick-check.sh` with `QC_CHECKED=1` on `ef250edff2` (the code head on `375cda5c05`): all ok.
+  - 446 tests in 10 binaries, and the same under verify-checked.
+  - regress 51,148 / 51,150 units, 0 newly differing; isolation 1,647 / 1,648; pg_dump 14,609 passed.
+  - A first run failed `lps::tests::settling_waits_for_snapshots_and_preserves_tuple_fields`, which the release above fixed.
+  - It wasn't run again after the rebase onto `bcd60a5805`: da43e110a0 adds one method of its own
+    to `exec/sizing.rs` (`IosVis::all_visible`) and touches nothing these commits change.
+
+**Lines replaced** (for the push guard): in `catalog/heapsim.rs`, three lines of `chain_dead`'s
+walk that my own `19a2539924` added (2026-12-07, cand/a351-23). Every other replaced line is from
+2026-11-21 or older.
+
 ## Short write transactions: the commit path and a Bind's UTF8 text, measured and dropped; a single-search memtable update parked (agent 351)
 
 `cand/a351-25`: this section alone, no code. Two commits were built, measured, and dropped (local
