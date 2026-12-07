@@ -236,8 +236,8 @@ function HowBotsPay({ owner, org, admin, settings, pool, options, onSaved }: { o
             </div>
           </Section>
         )}
-        {/* No "Daily digest" here: roll keeps `digest_hour` and `tz` but sends no digest yet
-            (bots.md, "Not built yet"), so offering its hour would promise a message that never comes. */}
+        {/* No digest hour here: roll keeps `digest_hour` but sends no digest message (there's no
+            feed for it), so offering its hour would promise one. The day is read on Needs you. */}
       </fieldset>
       {admin && (
         <div className={`sticky bottom-4 z-10 flex items-center justify-between gap-3 rounded-xl border border-line-2 bg-sheet/95 px-4 py-2.5 shadow-pop backdrop-blur transition-[opacity,translate] duration-200 ease-out ${dirty || error ? "translate-y-0 opacity-100" : "pointer-events-none translate-y-2 opacity-0"}`}>
@@ -368,7 +368,7 @@ function YouTab({ owner, viewer, label, pool }: { owner: string; viewer: string 
 function MyPlan({ owner, setup, options, onSaved }: { owner: string; setup: MemberSetup; options: BotOptions | null; onSaved: (s: MemberSetup) => void }) {
   // Only a computer of the person's own: a private sandbox for a member's plan isn't built.
   const homes = (options?.homes ?? []).filter((h) => h.home.kind === "machine");
-  const keyOf = (h: MemberSetup["home"] | BotOptions["homes"][number]["home"] | null) => (!h ? "" : h.kind === "machine" ? `machine:${h.id}` : `sandbox:${"size" in h ? h.size : "medium"}`);
+  const keyOf = (h: MemberSetup["home"] | BotOptions["homes"][number]["home"] | null) => (!h ? "" : h.kind === "machine" ? `machine:${h.id}` : `sandbox:${"size" in h && h.size ? h.size : ""}`);
   const [home, setHome] = useState(keyOf(setup.home));
   const [providers, setProviders] = useState(setup.providers);
   const [busy, setBusy] = useState(false);
@@ -430,7 +430,7 @@ function MyPlan({ owner, setup, options, onSaved }: { owner: string; setup: Memb
         <span className="flex items-center gap-2">
           <SavedNote at={savedAt} />
           {setup.home && (
-            <button type="button" disabled={busy} onClick={() => void save(true)} className="h-7 rounded-lg px-2.5 text-[12.5px] text-muted hover:text-danger">
+            <button type="button" disabled={busy} onClick={() => void save(true)} className="h-7 max-sm:h-9 rounded-lg px-2.5 text-[12.5px] text-muted hover:text-danger">
               Stop offering it
             </button>
           )}

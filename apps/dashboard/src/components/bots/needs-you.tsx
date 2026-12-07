@@ -5,11 +5,15 @@ import { AppShell } from "@/components/app-shell";
 import { Markdown } from "@/components/code/markdown";
 import { Link } from "@/components/link";
 import { ApiError } from "@/lib/code-call";
-import { subjectHref, viewerBots, type InboxItem, type RequestKind } from "@/lib/bots-api";
+import { subjectHref, subjectTitle, viewerBots, type InboxItem, type RequestKind } from "@/lib/bots-api";
+import { sessionHref } from "@/lib/bots-palette";
 import { dropInboxItem, refreshInbox, restoreInboxItem, useInbox } from "@/lib/bots-inbox";
-import { duration } from "@/lib/bot-state";
+import { useBotStream } from "@/lib/bots-live";
+import { useOrgs } from "@/lib/org-scope";
+import { duration, wordsAnswer, wordsPlaceholder } from "@/lib/bot-state";
 import { ago, formatDateTime } from "@/lib/time";
-import { errorText, Failed, FirstRun, ghost, H1, LEAD, NoBotsHere, Rows, sheet, Tag, useWho } from "./app-ui";
+import { errorText, Failed, FirstRun, ghost, H1, LEAD, NoBotsHere, Rows, sheet, Tag, usd, useLoad, useWho } from "./app-ui";
+import { StateGlyph } from "./state-glyph";
 import { BotAvatar } from "./bot-avatar";
 import { botAppHref } from "./bots-list";
 import { useNow } from "./clock";
@@ -55,6 +59,10 @@ const SAID_MS = 1400;
 export function NeedsYou() {
   const who = useWho();
   const inbox = useInbox(who.status === "in");
+  // Requests move on their bots' owners' streams: every owner this viewer answers for (theirs and
+  // their orgs'), followed while the page is open; the store stops polling while all are live.
+  const { orgs } = useOrgs();
+  useBotStream(who.status === "in" ? [who.handle ?? "", ...orgs.map((o) => o.name)] : [], () => {}, true);
   const now = useNow(true, Math.floor(Date.now() / 1000));
   // Answered cards, kept a moment after the store drops them so they can say so and fold.
   const [leaving, setLeaving] = useState<Map<string, { item: InboxItem; said: string; folding: boolean }>>(new Map());
@@ -133,8 +141,52 @@ export function NeedsYou() {
             ))}
           </ol>
         )}
+        {who.status === "in" && inbox.status !== "absent" && <Today now={now} />}
       </div>
     </AppShell>
+  );
+}
+
+/**
+ * The viewer's day (`GET /v1/code/bots/digest`, UTC): each running goal they can read (done of
+ * all, what's blocked, who it needs, spend) and the bots' sessions that moved today. Nothing when
+ * there's nothing to say. (roll sends no digest message: this is where it's read.)
+ */
+function Today({ now }: { now: number }) {
+  const d = useLoad(() => viewerBots.digest(), []);
+  if (d.status !== "ready") return null;
+  const { goals, sessions } = d.data;
+  if (!goals.length && !sessions.length) return null;
+  const shown = sessions.slice(0, 8);
+  return (
+    <section aria-label="Today" className="space-y-2.5 pt-4">
+      <h2 className="px-1 text-[12px] font-medium text-subtle">Today</h2>
+      <div className={`${sheet} divide-y divide-line overflow-hidden`}>
+        {goals.map((g) => (
+          <Link key={g.work.id} href={`/${g.work.repo}/work/${g.work.number}`} className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5 px-4 py-3 text-[13px] transition-colors duration-150 hover:bg-fg/[0.025]">
+            <span className="min-w-0 flex-1 truncate">
+              <span className="text-subtle">Goal </span>
+              {g.work.title}
+            </span>
+            <span className="shrink-0 text-[12px] text-muted tabular-nums">
+              {g.done} of {g.total} done
+              {g.blocked.length > 0 && ` · ${g.blocked.length} waiting`}
+              {g.needs.length > 0 && ` · needs ${g.needs.map((n) => `@${n.user}`).join(", ")}`}
+              {g.usd > 0 && ` · ${usd(g.usd)}`}
+            </span>
+          </Link>
+        ))}
+        {shown.map((x) => (
+          <Link key={x.id} href={sessionHref(x.owner, x.handle, x.id)} className="flex min-w-0 items-center gap-2.5 px-4 py-2.5 text-[13px] transition-colors duration-150 hover:bg-fg/[0.025]">
+            <StateGlyph state={x.display} word={false} />
+            <span className="shrink-0 font-medium">@{x.handle}</span>
+            <span className="min-w-0 flex-1 truncate text-muted">{subjectTitle(x.subject)}</span>
+            <span className="shrink-0 text-[12px] text-subtle tabular-nums">{ago(x.updated_at, now)}</span>
+          </Link>
+        ))}
+        {sessions.length > shown.length && <p className="px-4 py-2 text-[12px] text-subtle">and {sessions.length - shown.length} more sessions</p>}
+      </div>
+    </section>
   );
 }
 
@@ -159,8 +211,6 @@ export function InboxCard({ item, now, onAnswered }: { item: InboxItem; now: num
   const [error, setError] = useState<string | null>(null);
   const subject = subjectHref(item.subject);
   const session = `${botAppHref(item.owner, item.bot.handle)}/sessions/${encodeURIComponent(r.session)}`;
-  // With choices, one is the answer and words go with it as a note; without, the words are the answer.
-  const choices = r.options.length > 0;
   const answer = async (option: string | null, said: string) => {
     if (busy) return;
     const words = text.trim() || null;
@@ -257,19 +307,19 @@ export function InboxCard({ item, now, onAnswered }: { item: InboxItem; now: num
           onSubmit={(e) => {
             e.preventDefault();
             const words = text.trim();
-            if (words && !choices) void answer(null, `“${words}”`);
+            if (words && wordsAnswer(r)) void answer(null, `“${words}”`);
           }}
         >
           <input
             value={text}
             onChange={(e) => setText(e.target.value)}
-            aria-label={choices ? `A note to @${item.bot.handle} with your choice` : `Answer @${item.bot.handle}`}
-            placeholder={choices ? "Add a note to go with your choice (optional)" : `Answer @${item.bot.handle}`}
+            aria-label={`Answer @${item.bot.handle} in words`}
+            placeholder={wordsPlaceholder(r, item.bot.handle)}
             className="h-8 min-w-0 flex-1 bg-transparent text-[13px] outline-none placeholder:text-subtle"
           />
-          {!choices && <button type="submit" disabled={!text.trim() || busy !== null} aria-label="Send" className="grid size-6 max-sm:size-9 place-items-center rounded-md bg-fg text-bg transition disabled:opacity-30 outline-none focus-visible:ring-2 focus-visible:ring-accent/60">
+          <button type="submit" disabled={!text.trim() || busy !== null || !wordsAnswer(r)} aria-label="Send" className="grid size-6 max-sm:size-9 place-items-center rounded-md bg-fg text-bg transition disabled:opacity-30 outline-none focus-visible:ring-2 focus-visible:ring-accent/60">
             {busy === "text" ? <span className="size-1.5 animate-pulse rounded-full bg-bg motion-reduce:animate-none" /> : <ArrowUp className="size-3.5" />}
-          </button>}
+          </button>
         </form>
         {error && (
           <p role="alert" className="mt-2 text-[12px] text-danger">

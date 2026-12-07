@@ -1,6 +1,7 @@
 import { CircleCheck, CircleDashed, CircleX, Eye, MessageSquare, Pencil, Trash2, UserPlus } from "lucide-react";
 import { forwardRef, useCallback, useEffect, useState } from "react";
 import { Picker, type PickerOption } from "../agents/ui/picker";
+import { BotChip } from "../bots/bot-chip";
 import {
   codeApi,
   type Change,
@@ -115,10 +116,13 @@ export function ReviewStatusView({
   status,
   requests = [],
   ended,
+  repo,
 }: {
   summary: ReviewSummary | undefined;
   status: ReviewStatus | null;
   requests?: ReviewRequest[];
+  /** The change's repo: its owner's bots among the reviewers show their face and handle. */
+  repo?: string;
   /** The change landed or closed: a review still pending isn't awaited any more. */
   ended?: "landed" | "closed";
 }) {
@@ -194,18 +198,38 @@ export function ReviewStatusView({
         <div>
           <p className="text-[11px] text-subtle">Waiting on</p>
           <ul className="mt-1 space-y-1">
-            {(pending.length ? pending.map((r) => ({ name: requestName(r.reviewer), required: r.required })) : status!.pending.map((r) => ({ name: reviewerName(r), required: true }))).map((r) => (
-              <li key={r.name} className="flex items-center gap-2 text-[12px]">
-                <CircleDashed className="size-3.5 shrink-0 animate-pulse text-accent motion-reduce:animate-none" />
-                <span className="font-mono">{r.name}</span>
-                {r.required && <span className="text-[10px] text-subtle">required</span>}
-              </li>
-            ))}
+            {(pending.length
+              ? pending.map((r) => ({ name: requestName(r.reviewer), required: r.required, bot: botOf(r.reviewer, status) }))
+              : status!.pending.map((r) => ({ name: reviewerName(r), required: true, bot: r.bot ?? null }))
+            ).map((r) =>
+              r.bot && repo ? (
+                <li key={r.name} className="flex items-center gap-2 text-[12px]">
+                  <BotAvatar owner={repo.split("/")[0]} handle={r.bot.handle} size={16} />
+                  <span className="font-medium">@{r.bot.handle}</span>
+                  <BotChip />
+                  {r.required && <span className="text-[10px] text-subtle">required</span>}
+                </li>
+              ) : (
+                <li key={r.name} className="flex items-center gap-2 text-[12px]">
+                  <CircleDashed className="size-3.5 shrink-0 animate-pulse text-accent motion-reduce:animate-none" />
+                  <span className="font-mono">{r.name}</span>
+                  {r.required && <span className="text-[10px] text-subtle">required</span>}
+                </li>
+              ),
+            )}
           </ul>
         </div>
       )}
     </div>
   );
+}
+
+/** A requested reviewer that's one of the repo owner's bots: the status names it (`Reviewer.bot`). */
+function botOf(r: ReviewRequest["reviewer"], status: ReviewStatus | null): { id: string; handle: string } | null {
+  if (typeof r !== "string" && r.bot) return r.bot;
+  const name = typeof r === "string" ? r.replace(/^agent:/, "") : r.kind === "agent" ? r.name : null;
+  if (!name) return null;
+  return status?.pending.find((p) => p.bot && (p.name === name || p.bot.handle === name))?.bot ?? null;
 }
 
 const requestName = (r: ReviewRequest["reviewer"]) =>

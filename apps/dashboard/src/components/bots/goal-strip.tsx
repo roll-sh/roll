@@ -3,18 +3,34 @@ import { Link } from "@/components/link";
 import { viewerBots, type Goal } from "@/lib/bots-api";
 import { goalHref, laneState, planLine, planWaits } from "@/lib/bot-goal";
 import { useLoad } from "./app-ui";
+import { useRepoBotEvents } from "../repo/live";
+import { usePollWhenDown } from "@/lib/bots-live";
+import { useEffect, useRef } from "react";
 import { BotAvatar } from "./bot-avatar";
 import { GOAL_WORD, MOVING, Spent, TeamLine } from "./goal-parts";
 import { StateGlyph } from "./state-glyph";
 
 /**
- * An issue's goal, if it's a lead's (docs/code/bots.md §5.7): read as the viewer, again every 10 s
- * while it moves. Nothing (not an error) when the issue isn't a goal, the viewer can't see it, or
- * this roll runs no leads.
+ * An issue's goal, if it's a lead's (docs/code/bots.md §5.7): read as the viewer, and again when the
+ * repo's stream says the goal or one of its parts moved (a bot's turn or request, an issue); every
+ * 30 s only while that stream is down. Nothing (not an error) when the issue isn't a goal, the
+ * viewer can't see it, or this roll runs no leads.
  */
 export function useGoal(work: string, on: boolean): Goal | null {
-  const g = useLoad(on ? () => viewerBots.goal(work) : null, [work, on], 10_000);
-  return g.status === "ready" ? g.data : null;
+  const g = useLoad(on ? () => viewerBots.goal(work) : null, [work, on]);
+  const goal = g.status === "ready" ? g.data : null;
+  const ids = new Set([work, ...(goal?.children.map((c) => c.work.id) ?? [])]);
+  const soon = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const { reload } = g;
+  const up = useRepoBotEvents((e) => {
+    const id = e.kind === "comment" ? e.data.subject.id : e.kind === "work" ? e.data.id : e.data.session.subject.id;
+    if (!ids.has(id) || e.kind === "comment") return;
+    clearTimeout(soon.current);
+    soon.current = setTimeout(() => void reload(), 150);
+  });
+  useEffect(() => () => clearTimeout(soon.current), []);
+  usePollWhenDown(!on || g.status !== "ready" || !!up, () => void reload());
+  return goal;
 }
 
 /**
@@ -37,7 +53,7 @@ export function GoalStrip({ goal: g, viewer }: { goal: Goal; viewer: string | nu
           <span className="font-medium">@{lead.handle}</span>
           <span className="ml-2 inline-flex h-[18px] translate-y-[-1px] items-center rounded-[5px] border border-line px-1.5 align-middle text-[10.5px] font-medium text-muted">{GOAL_WORD[g.state]}</span>
         </p>
-        <Link href={href} className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md px-1.5 text-[12.5px] text-accent outline-none hover:underline focus-visible:ring-2 focus-visible:ring-accent/70 max-sm:-ml-1.5 max-sm:basis-full">
+        <Link href={href} className="inline-flex h-7 max-sm:h-9 shrink-0 items-center gap-1 rounded-md px-1.5 text-[12.5px] text-accent outline-none hover:underline focus-visible:ring-2 focus-visible:ring-accent/70 max-sm:-ml-1.5 max-sm:basis-full">
           Open the team view
           <ArrowRight className="size-3.5" />
         </Link>

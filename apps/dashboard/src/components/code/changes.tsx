@@ -549,7 +549,7 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                 <ChecksPart repo={r.full_name} change={c} policy={r.land_policy} required={r.required_checks} />
                 <Part title="Review">
                   <div className="space-y-4">
-                    <ReviewStatusView summary={c.review} status={review.status} requests={review.requests} ended={c.state === "landed" || c.state === "closed" ? c.state : undefined} />
+                    <ReviewStatusView repo={c.repo} summary={c.review} status={review.status} requests={review.requests} ended={c.state === "landed" || c.state === "closed" ? c.state : undefined} />
                     {writer && reviewable && <RequestReview change={c} busy={busy} run={run} />}
                   </div>
                 </Part>

@@ -1,5 +1,5 @@
 import { useReducedMotion } from "@roll/brand";
-import { CircleCheck, CircleDot, CirclePause, CircleX, LoaderCircle, MessageCircleQuestion, type LucideIcon } from "lucide-react";
+import { CircleCheck, CircleDot, CirclePause, CircleStop, CircleX, LoaderCircle, MessageCircleQuestion, type LucideIcon } from "lucide-react";
 import { useLayoutEffect, useRef, useState } from "react";
 import type { DisplayState } from "@/lib/bots-api";
 import { STATES } from "@/lib/bot-state";
@@ -11,6 +11,7 @@ const GLYPH: Record<DisplayState, { icon: LucideIcon; color: string }> = {
   blocked: { icon: CirclePause, color: "text-muted" },
   done: { icon: CircleCheck, color: "text-muted" },
   failed: { icon: CircleX, color: "text-danger" },
+  stopped: { icon: CircleStop, color: "text-muted" },
 };
 
 const WORD: Record<DisplayState, string> = {
@@ -20,6 +21,7 @@ const WORD: Record<DisplayState, string> = {
   blocked: "text-muted",
   done: "text-muted",
   failed: "text-danger",
+  stopped: "text-muted",
 };
 
 function Icon({ state, className = "" }: { state: DisplayState; className?: string }) {
@@ -30,7 +32,7 @@ function Icon({ state, className = "" }: { state: DisplayState; className?: stri
 }
 
 /**
- * A session's state as one glyph of six (docs/code/bots.md §1: lucide, 14 px, 1.5 stroke), with
+ * A session's state as one glyph of seven (docs/code/bots.md §1: lucide, 14 px, 1.5 stroke), with
  * its word beside it, or as its accessible name when `word` is off. Only Thinking and Working
  * move, and only they and Needs you use the accent. A change of state crossfades over 200 ms;
  * with reduced motion it swaps, and Thinking's circle holds still.

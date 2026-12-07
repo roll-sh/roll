@@ -4,6 +4,7 @@ import { confirmAction } from "@/components/confirm-dialog";
 import { Switch } from "@/components/ui";
 import { viewerBots, type AuditEntry, type BotAccess, type BotCredential, type BotRow, type Teammates } from "@/lib/bots-api";
 import { KEY_MONTHLY_USD } from "@/lib/bot-state";
+import { cronText } from "@/lib/automations-ui";
 import { ago, formatDateTime } from "@/lib/time";
 import { errorText, Failed, field, ghost, Rows, SavedNote, Section, sheet, solid, useLoad } from "./app-ui";
 import { BudgetAlert } from "./bot-page";
@@ -15,7 +16,7 @@ import { Schedules } from "./schedules";
 
 /**
  * A bot's settings (docs/code/bots.md §10.2.4): what its turns run on (the picker, §10.3), what it
- * may touch, its schedules (where the server has them) and what it may spend, each saved on its own;
+ * may touch, its schedules and what it may spend, each saved on its own;
  * then removing it.
  */
 export function BotSettings({ bot: b, ctx, viewer, onChanged }: { bot: BotRow; ctx: OwnerContext | null; viewer: string | null; onChanged: (b: BotRow) => void }) {
@@ -28,7 +29,7 @@ export function BotSettings({ bot: b, ctx, viewer, onChanged }: { bot: BotRow; c
       <Section id="access" title="What it may touch" lead="Repositories it can read, and those it can push its own branches to. Never more than the person who grants it can.">
         <AccessForm bot={b} repos={ctx?.options?.repos ?? null} />
       </Section>
-      <Schedules bot={b} />
+      <Schedules bot={b} manage={!!ctx?.options?.manage} />
       <Section id="budget" title="What it may spend" lead="Keys cost money per turn; plans don't. With no monthly budget set, a bot on a key may spend $50 a month. When it's spent, work on a key waits until the 1st or until the budget is raised.">
         <BudgetForm bot={b} onSave={(budget) => patch({ budget })} />
       </Section>
@@ -120,10 +121,11 @@ function BudgetForm({ bot: b, onSave }: { bot: BotRow; onSave: (budget: BotRow["
   const [monthly, setMonthly] = useState(b.budget.monthly_usd?.toString() ?? "");
   const [session, setSession] = useState(b.budget.session_usd?.toString() ?? "");
   const [minutes, setMinutes] = useState(String(b.budget.turn_minutes));
+  const [children, setChildren] = useState(String(b.budget.goal_children ?? 30));
   const usage = useLoad(() => viewerBots.usage(b.owner, b.handle), [b.owner, b.handle]);
   const s = useSave();
-  const next = { monthly_usd: money(monthly), session_usd: money(session), turn_minutes: Math.max(1, Math.min(240, Number(minutes) || 60)) };
-  const dirty = next.monthly_usd !== b.budget.monthly_usd || next.session_usd !== b.budget.session_usd || next.turn_minutes !== b.budget.turn_minutes;
+  const next = { monthly_usd: money(monthly), session_usd: money(session), turn_minutes: Math.max(1, Math.min(240, Number(minutes) || 60)), goal_children: Math.max(1, Math.min(200, Number(children) || 30)) };
+  const dirty = next.monthly_usd !== b.budget.monthly_usd || next.session_usd !== b.budget.session_usd || next.turn_minutes !== b.budget.turn_minutes || next.goal_children !== b.budget.goal_children;
   const spent = usage.status === "ready" ? usage.data.usd : (b.usd_month ?? 0);
   // No budget set: $50 a month on a key (a plan's turns cost nothing, so they count for none).
   const cap = next.monthly_usd ?? KEY_MONTHLY_USD;
@@ -160,6 +162,13 @@ function BudgetForm({ bot: b, onSave }: { bot: BotRow; onSave: (budget: BotRow["
             <input inputMode="numeric" value={minutes} onChange={(e) => setMinutes(e.target.value.replace(/\D/g, ""))} className={`${field} font-mono`} />
             <span className="block text-[11.5px] text-subtle">A turn past it stops.</span>
           </label>
+          {b.can_lead && (
+            <label className="block space-y-1">
+              <span className="block text-[11.5px] text-subtle">Issues a goal</span>
+              <input inputMode="numeric" value={children} onChange={(e) => setChildren(e.target.value.replace(/\D/g, ""))} className={`${field} font-mono`} />
+              <span className="block text-[11.5px] text-subtle">1 to 200: the most a plan or a goal makes.</span>
+            </label>
+          )}
         </div>
       </div>
       <SaveRow dirty={dirty} {...s} />
@@ -279,19 +288,22 @@ const REFUSED: Record<string, string> = {
   no_unattended: "nothing pays for work no one is waiting for",
 };
 
-/** The bot-only actions, which an owner's log (every bot's rows, none saying which) words as "a bot". */
-const BOT_ACTIONS = new Set(["edited", "access", "instructions", "memory.add", "memory.edit", "memory.delete", "paused", "resumed", "turn.credential", "turn.refused"]);
+/** The rows about one bot, which an owner's log says by its handle ("paused @rev"). */
+const BOT_ACTIONS = new Set(["edited", "access", "instructions", "memory.add", "memory.edit", "memory.delete", "estop.on", "estop.off", "paused", "resumed", "turn.credential", "turn.refused", "schedule.add", "schedule.edit", "schedule.remove", "schedule.off"]);
 
 /**
- * One audit row in words. `owner`: the owner's log, where a bot's rows don't say which bot it was
- * (the row has no bot), so "it" becomes "a bot".
+ * One audit row in words. `owner`: the owner's log, where each bot's row names the bot (`bot`) for
+ * "it" (a row from before rows named theirs says "a bot").
  */
 export function auditLine(a: AuditEntry, owner = false): string {
   const line = auditWords(a);
   if (!owner || !BOT_ACTIONS.has(a.action)) return line;
-  if (a.action === "instructions") return line.replace("instructions", "a bot's instructions,");
-  if (a.action === "turn.credential" || a.action === "turn.refused") return line.replace("a turn", "a bot's turn").replace(/\bit (was|had|has|can't)\b/, "the bot $1");
-  return line.replace(/\bits\b/g, "a bot's").replace(/\bit\b/g, "a bot");
+  const who = a.bot ? (a.bot.startsWith("@") ? a.bot : `@${a.bot}`) : "a bot";
+  const whose = a.bot ? `${who}'s` : "a bot's";
+  if (a.action === "instructions") return line.replace("instructions", `${whose} instructions,`);
+  if (a.action === "turn.credential" || a.action === "turn.refused") return line.replace("a turn", `a turn of ${who}`).replace(/\bit (was|had|has|can't)\b/, `${a.bot ? who : "the bot"} $1`);
+  if (a.action.startsWith("schedule.")) return line.replace("a schedule", `a schedule of ${who}`);
+  return line.replace(/\bits\b/g, whose).replace(/\bit\b/g, who);
 }
 
 function auditWords(a: AuditEntry): string {
@@ -305,8 +317,10 @@ function auditWords(a: AuditEntry): string {
     case "deleted":
       return `removed @${s("handle")}`;
     case "access": {
-      const n = Array.isArray(d.repos) ? d.repos.length : 0;
-      return n ? `changed what it may touch (${n} ${n === 1 ? "repository" : "repositories"})` : "took away every repository it could touch";
+      const repos = Array.isArray(d.repos) ? (d.repos as { repo?: string; level?: string }[]) : [];
+      if (!repos.length) return "took away every repository it could touch";
+      const named = repos.slice(0, 3).map((r) => `${r.repo ?? "?"}${r.level === "write" ? " (write)" : ""}`).join(", ");
+      return `set what it may touch: ${named}${repos.length > 3 ? ` and ${repos.length - 3} more` : ""}`;
     }
     case "instructions":
       return `saved instructions version ${s("rev")}`;
@@ -320,6 +334,18 @@ function auditWords(a: AuditEntry): string {
       return "turned on the emergency stop";
     case "estop.off":
       return "turned the emergency stop off";
+    case "owner_estop.on":
+      return "turned on the emergency stop for every bot";
+    case "owner_estop.off":
+      return "turned the emergency stop for every bot off";
+    case "schedule.add":
+      return `added a schedule (${cronText(s("cron")) ?? s("cron")}, ${s("timezone").replace(/_/g, " ")})`;
+    case "schedule.edit":
+      return d.enabled === false ? "switched off a schedule" : "changed a schedule";
+    case "schedule.remove":
+      return "removed a schedule";
+    case "schedule.off":
+      return `switched off a schedule: @${s("made_by")}, who set it up, can no longer manage it`;
     case "paused":
       return "paused it";
     case "resumed":

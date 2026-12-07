@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { ApiError } from "@/lib/code-call";
 import { missing, newKey, viewerBots, type Comment, type SessionSummary, type SessionView } from "@/lib/bots-api";
 import { live, mentions } from "@/lib/bot-state";
+import { useRepoBotEvents } from "../repo/live";
 
 export interface ConvSubject {
   kind: "change" | "work";
@@ -18,15 +20,16 @@ export type ConversationState =
   | { status: "error"; error: string }
   | { status: "ready"; comments: Shown[]; sessions: SessionView[] };
 
-/** How often a page with a bot at work asks again; and with none, still, so a new mention shows up. */
-const BUSY_MS = 2000;
-const QUIET_MS = 20_000;
+/** While the repo's stream is down: how often a page with a bot at work asks again, and with none. */
+const BUSY_MS = 5000;
+const QUIET_MS = 30_000;
 
 /**
  * A pull request's conversation or an issue's comments, with the bot sessions on it: read as the
- * viewer, read again every 2 s while a bot is busy here (20 s otherwise, and never in a hidden
- * tab), and a posted comment shown at once with its bots' acknowledgements predicted, then
- * replaced by what the API answered.
+ * viewer, and again when the repo's stream says something here moved (a comment, a tracking
+ * comment's edit, a bot's turn or request). While that stream is down, read every 5 s while a
+ * bot is busy here (30 s otherwise; never in a hidden tab). A posted comment shows at once with
+ * its bots' acknowledgements predicted, then what the API answered.
  */
 export function useConversation(subject: ConvSubject, viewer: string | null) {
   const [state, setState] = useState<ConversationState>({ status: "loading" });
@@ -65,9 +68,19 @@ export function useConversation(subject: ConvSubject, viewer: string | null) {
     };
   }, [load]);
 
+  // Events about this subject read it again, a burst once.
+  const soon = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const streamUp = useRepoBotEvents((e) => {
+    const id = e.kind === "comment" ? e.data.subject.id : e.kind === "work" ? e.data.id : e.data.session.subject.id;
+    if (id !== subj.current.id) return;
+    clearTimeout(soon.current);
+    soon.current = setTimeout(() => void load(), 120);
+  });
+  useEffect(() => () => clearTimeout(soon.current), []);
+
   const busy = state.status === "ready" && (state.sessions.some((s) => live(s.display)) || mine.some((c) => c.pending));
   useEffect(() => {
-    if (state.status !== "ready") return;
+    if (state.status !== "ready" || streamUp) return;
     let timer: ReturnType<typeof setTimeout>;
     const next = () => {
       timer = setTimeout(
@@ -79,13 +92,20 @@ export function useConversation(subject: ConvSubject, viewer: string | null) {
       );
     };
     next();
+    return () => clearTimeout(timer);
+  }, [state.status, busy, load, streamUp]);
+  // A stream that comes back, or a tab shown again, may have missed events: read it again once.
+  const ready = state.status === "ready";
+  const wasUp = useRef(streamUp);
+  useEffect(() => {
+    if (streamUp && wasUp.current === false && ready) void load();
+    wasUp.current = streamUp;
+  }, [streamUp, ready, load]);
+  useEffect(() => {
     const back = () => document.visibilityState === "visible" && void load();
     document.addEventListener("visibilitychange", back);
-    return () => {
-      clearTimeout(timer);
-      document.removeEventListener("visibilitychange", back);
-    };
-  }, [state.status, busy, load]);
+    return () => document.removeEventListener("visibilitychange", back);
+  }, [load]);
 
   /** Post a comment: shown at once, its mentions of `bots` acknowledged at once, then the API's. */
   const post = useCallback(
@@ -117,6 +137,11 @@ export function useConversation(subject: ConvSubject, viewer: string | null) {
         void load();
         return true;
       } catch (e) {
+        // Too many too fast: nothing was posted; the words go back in the box with a plain line.
+        if (e instanceof ApiError && e.status === 429) {
+          setMine((m) => m.filter((c) => c.id !== id));
+          return "That's 10 comments here in a minute. Wait a moment, then send it again.";
+        }
         const failed = missing(e) ? "Comments aren't on this roll yet." : e instanceof Error ? e.message : String(e);
         setMine((m) => m.map((c) => (c.id === id ? { ...c, pending: false, failed } : c)));
         return false;

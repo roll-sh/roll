@@ -130,7 +130,7 @@ function Form({ owner, owners, onOwner, seat, ctx, me, template }: { owner: stri
     if (mdl && !mdl.efforts.includes(effort)) setEffort(mdl.efforts.includes("medium") ? "medium" : mdl.efforts[0]);
   }, [mdl, effort]);
   const avatar: Avatar = { kind: "generated", seed };
-  const homeInput: HomeInput = home?.home ?? { kind: "sandbox", size: "medium" };
+  const homeInput: HomeInput = home?.home ?? { kind: "sandbox" };
   const draft: BotCreate = {
     handle,
     display_name: name.trim(),
@@ -264,7 +264,7 @@ function Form({ owner, owners, onOwner, seat, ctx, me, template }: { owner: stri
                     setAccess((a) => a.map((x) => ({ ...x, level: tt.level === "write" && repos.find((r) => r.repo === x.repo)?.level === "write" ? "write" : "read" })));
                   }
                 }}
-                className={`h-7 shrink-0 rounded-lg border px-2.5 text-[12.5px] transition-colors duration-150 ${templateId === t.id ? "border-line-3 bg-fg/[0.05] text-fg" : "border-line text-muted hover:border-line-2 hover:text-fg"}`}
+                className={`h-7 max-sm:h-9 shrink-0 rounded-lg border px-2.5 text-[12.5px] transition-colors duration-150 ${templateId === t.id ? "border-line-3 bg-fg/[0.05] text-fg" : "border-line text-muted hover:border-line-2 hover:text-fg"}`}
               >
                 {t.name}
               </button>
@@ -430,7 +430,7 @@ export function LevelToggle({ value, max, onChange, disabled, label }: { value: 
           disabled={disabled || (l === "write" && max !== "write")}
           title={l === "write" && max !== "write" ? "You can only read this repository, so it can only read it too." : undefined}
           onClick={() => onChange(l)}
-          className={`rounded-md px-2 py-0.5 text-[12px] transition-colors duration-150 disabled:cursor-not-allowed ${value === l ? "bg-fg/[0.08] text-fg" : "text-subtle hover:text-fg"}`}
+          className={`relative rounded-md px-2 py-0.5 text-[12px] transition-colors duration-150 pointer-coarse:after:absolute pointer-coarse:after:-inset-y-2 pointer-coarse:after:inset-x-0 pointer-coarse:after:content-[''] disabled:cursor-not-allowed ${value === l ? "bg-fg/[0.08] text-fg" : "text-subtle hover:text-fg"}`}
         >
           {l === "read" ? "Read" : "Write"}
         </button>
@@ -439,7 +439,7 @@ export function LevelToggle({ value, max, onChange, disabled, label }: { value: 
   );
 }
 
-/** What a home offers; a sandbox lists none (the server's gap), so it offers what the computers do, or Claude and Codex. */
+/** What a home offers (a sandbox lists its own); one that lists none offers what the computers do. */
 function providersOf(home: HomeOption | null, homes: HomeOption[]): HomeOption["providers"] {
   if (home?.providers.length) return home.providers;
   const seen = new Map<string, HomeOption["providers"][number]>();

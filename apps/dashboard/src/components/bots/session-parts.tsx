@@ -3,7 +3,7 @@ import { Circle, CircleCheck, Eye, FileText, Globe, LoaderCircle, MessageSquare,
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Link } from "@/components/link";
 import type { LiveStep, PlanItem, StepKind, Turn } from "@/lib/bots-api";
-import { budgetHref, planProgress, startsAgain, stepLine, turnWhy } from "@/lib/bot-state";
+import { againLine, budgetHref, planProgress, stepLine, turnWhy } from "@/lib/bot-state";
 
 const STEP_ICON: Record<StepKind, LucideIcon> = {
   read: FileText,
@@ -98,8 +98,8 @@ export function Busy({ on, children, className = "" }: { on: boolean; children: 
 
 /**
  * Why a turn holds, didn't run or stopped, in plain words (`turnWhy`), with when a held one starts
- * again in the viewer's own time, and "Raise the budget" on a turn held on its budget: editing it
- * wakes the turn at once (no request is opened for a budget).
+ * again in the viewer's own time, "Raise the budget" on a turn held on its budget (editing it wakes
+ * the turn at once; no request is opened for a budget), and "Set it up" when its asker has no plan.
  */
 export function TurnWhy({ turn, owner, handle, className = "" }: { turn: Pick<Turn, "state" | "reason" | "reason_text" | "resume_at">; owner: string; handle: string; className?: string }) {
   const why = turnWhy(turn, handle);
@@ -108,12 +108,20 @@ export function TurnWhy({ turn, owner, handle, className = "" }: { turn: Pick<Tu
   return (
     <span className={className}>
       {why.text}
-      {why.resume_at != null && why.resume_at > now && <span className="text-subtle"> It {startsAgain(why.resume_at, now)}.</span>}
+      {againLine(why, now) && <span className="text-subtle">{againLine(why, now)}</span>}
       {why.raise && (
         <>
           {" "}
           <Link href={budgetHref(owner, handle)} className="whitespace-nowrap text-accent hover:underline">
             Raise the budget
+          </Link>
+        </>
+      )}
+      {why.plan && (
+        <>
+          {" "}
+          <Link href={`/app/bots/settings?owner=${encodeURIComponent(owner)}&tab=you`} className="whitespace-nowrap text-accent hover:underline">
+            Set it up
           </Link>
         </>
       )}

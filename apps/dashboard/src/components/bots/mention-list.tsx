@@ -196,7 +196,7 @@ export function MentionTextarea({ value, onValue, repo, onBots, onKeyDown, class
                   </span>
                   {o.kind === "bot" && (o.hold || o.role) && <span className="block truncate text-[11.5px] text-subtle">{o.hold ? `on hold: ${o.hold}` : o.role}</span>}
                 </span>
-                {o.kind === "bot" && !o.hold && o.busy !== undefined && (
+                {o.kind === "bot" && !o.hold && o.busy != null && (
                   <span className="shrink-0 font-mono text-[11px] text-subtle tabular-nums">{o.busy ? `${o.busy} running` : "free"}</span>
                 )}
               </div>

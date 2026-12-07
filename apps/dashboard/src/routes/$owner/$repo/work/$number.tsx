@@ -130,7 +130,21 @@ function IssuePage() {
             <span className={`font-mono text-[12.5px] ${w.priority === 0 ? "text-danger" : w.priority === 1 ? "text-fg" : "text-muted"}`}>P{w.priority}</span>
           </Side>
           <Side title="Pull requests">
-            {w.changes.length ? (
+            {w.linked?.length ? (
+              <ul className="grid gap-2">
+                {w.linked.map((c) => (
+                  <li key={c.id}>
+                    <Link href={changeHref(repo.full_name, c.number)} className="group flex min-w-0 items-start gap-1.5 text-[12.5px] leading-snug">
+                      <GitPullRequest className={`mt-px size-3.5 shrink-0 ${c.state === "landed" ? "text-muted" : "text-accent"}`} />
+                      <span className="min-w-0">
+                        <span className="text-fg group-hover:underline">{c.title || "Untitled"}</span> <span className="font-mono text-[11.5px] text-subtle">#{c.number}</span>
+                        {c.state !== "open" && <span className="text-subtle"> · {c.state}</span>}
+                      </span>
+                    </Link>
+                  </li>
+                ))}
+              </ul>
+            ) : w.changes.length ? (
               <ul className="grid gap-1.5">
                 {w.changes.map((id) => (
                   <li key={id}>

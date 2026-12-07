@@ -248,7 +248,7 @@ export function PoolView({ org, label = org, pool: initial, admin, viewer, optio
       )}
 
       {admin && (
-        <Section title="Remove the pool" lead="Its machine stops the proxy and deletes every sign-in in it. Bots set to the pool wait until you choose something else for them. Members aren't told: let them know.">
+        <Section title="Remove the pool" lead="Its machine stops the proxy and deletes every sign-in in it. Bots set to the pool wait until you choose something else for them. Each member whose account was in it is told.">
           <button
             type="button"
             onClick={async () => {

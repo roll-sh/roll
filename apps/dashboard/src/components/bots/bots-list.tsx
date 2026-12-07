@@ -5,10 +5,11 @@ import { Link } from "@/components/link";
 import { Switch } from "@/components/ui";
 import { viewerBots, type BotRow } from "@/lib/bots-api";
 import { useInbox } from "@/lib/bots-inbox";
+import { newer, usePollWhenDown, useBotStream } from "@/lib/bots-live";
 import { TEMPLATES } from "@/lib/bot-templates";
 import { useOrgs } from "@/lib/org-scope";
 import { ago } from "@/lib/time";
-import { activeTurn, budgetHref, budgetOf, modelName, startsAgain, turnWhy, type Why } from "@/lib/bot-state";
+import { againLine, budgetHref, budgetOf, heldWhy, modelName } from "@/lib/bot-state";
 import { useWho, errorText, Failed, ghost, H1, LEAD, NoBotsHere, Rows, sheet, solid, Tag, usd } from "./app-ui";
 import { BotAvatar } from "./bot-avatar";
 import { useNow } from "./clock";
@@ -61,6 +62,30 @@ export function BotsList() {
       on = false;
     };
   }, [owners, who.status, orgStatus, version]);
+
+  // Each bot's record moves with its sessions on its owner's stream (busy, display, why it waits);
+  // the list is read again only while a stream is down, and Needs you follows the same streams.
+  const live = useBotStream(
+    groups ? owners.map((o) => o.owner) : [],
+    (ev) => {
+      if (ev.type !== "bot") return;
+      const nb = ev.bot;
+      setGroups((gs) => {
+        if (!gs) return gs;
+        let changed = false;
+        const next = gs.map((g) => {
+          if (g.owner.toLowerCase() !== nb.owner.toLowerCase() || !g.bots) return g;
+          const shown = g.bots.find((x) => x.id === nb.id);
+          if (shown && !newer(shown, nb)) return g;
+          changed = true;
+          return { ...g, bots: shown ? g.bots.map((x) => (x.id === nb.id ? nb : x)) : [...g.bots, nb] };
+        });
+        return changed ? next : gs;
+      });
+    },
+    true,
+  );
+  usePollWhenDown(live || !groups, () => setVersion((v) => v + 1), 60_000);
 
   const all = groups?.flatMap((g) => g.bots ?? []) ?? [];
   const absent = groups !== null && groups.every((g) => g.bots === null);
@@ -158,29 +183,6 @@ function OwnerGroup({ group: g, viewer, onChanged }: { group: Group; viewer: str
   );
 }
 
-/**
- * Why a bot that's on hold waits, in its server's words: read from its first open session on hold
- * (a bot's row doesn't carry its turns' reasons), only while the row says it's blocked.
- */
-function useHoldWhy(b: BotRow, blocked: boolean): Why | null {
-  const [why, setWhy] = useState<Why | null>(null);
-  useEffect(() => {
-    if (!blocked) return setWhy(null);
-    let on = true;
-    void (async () => {
-      const open = await viewerBots.botSessions(b.owner, b.handle, true).catch(() => []);
-      const held = (open ?? []).find((x) => x.display === "blocked") ?? null;
-      const s = held ? await viewerBots.session(b.owner, b.handle, held.id).catch(() => null) : null;
-      const t = s ? activeTurn(s.turns) : null;
-      if (on) setWhy(t ? turnWhy(t, b.handle) : null);
-    })();
-    return () => {
-      on = false;
-    };
-  }, [blocked, b.owner, b.handle]);
-  return why;
-}
-
 function Row({ bot: initial, ctx, viewer, onChanged }: { bot: BotRow; ctx: ReturnType<typeof useOwnerContext>; viewer: string | null; onChanged: () => void }) {
   const [b, setB] = useState(initial);
   useEffect(() => setB(initial), [initial]);
@@ -190,18 +192,17 @@ function Row({ bot: initial, ctx, viewer, onChanged }: { bot: BotRow; ctx: Retur
   const decision = predict(b, ctx, viewer);
   const on = b.state === "active";
   const display = b.estop || ctx?.settings.estop ? "blocked" : b.display;
-  // Pausing and resuming are an admin's.
-  const admin = !!ctx?.options?.manage;
+  // Pausing and resuming are an admin's, and a personal bot's person's.
+  const admin = !!ctx?.options?.manage || (b.personal && !!viewer && b.owner_user === viewer);
   const limit = budgetOf(b, decision?.kind === "run" && decision.credential.mode === "endpoint");
   const budget = limit?.usd ?? null;
   const spent = b.usd_month ?? 0;
   const pct = budget ? Math.min(100, (spent / budget) * 100) : 0;
-  const why = useHoldWhy(b, display === "blocked" && !b.estop && !ctx?.settings.estop && on);
+  const why = b.waiting && !b.estop && !ctx?.settings.estop && on ? heldWhy(b.waiting, b.handle) : null;
   // Held on its budget: the server's words say so; with none read yet, a spent budget on a key does.
   const monthSpent = !!budget && spent >= budget;
   const raise = why ? why.raise : monthSpent && b.busy > 0;
-  const nowSec = Math.floor(Date.now() / 1000);
-  const again = why?.resume_at && why.resume_at > nowSec ? ` It ${startsAgain(why.resume_at, nowSec)}.` : "";
+  const again = againLine(why, now);
   const href = botAppHref(b.owner, b.handle);
   const toggle = async (v: boolean) => {
     setBusy(true);
@@ -281,7 +282,7 @@ function Row({ bot: initial, ctx, viewer, onChanged }: { bot: BotRow; ctx: Retur
       </span>
       <span className="hidden text-right text-[12px] text-subtle tabular-nums lg:block">{b.last_activity ? ago(b.last_activity, now) : "Never"}</span>
       <span className="relative z-10 col-start-2 row-start-1 flex justify-end lg:col-start-auto lg:row-start-auto">
-        <span title={admin ? undefined : "Only an admin pauses or resumes it."}>
+        <span title={admin ? undefined : b.personal ? `Only @${b.owner_user} or an admin pauses or resumes it.` : "Only an admin pauses or resumes it."}>
           <Switch checked={on} disabled={busy || b.estop || !admin} onChange={(v) => void toggle(v)} aria-label={`@${b.handle} takes work`} />
         </span>
       </span>

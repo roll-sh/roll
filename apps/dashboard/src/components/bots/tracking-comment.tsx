@@ -4,7 +4,7 @@ import { Collapse } from "@/components/agents/animated-height";
 import { Markdown } from "@/components/code/markdown";
 import { Link } from "@/components/link";
 import { botHref, newKey, viewerBots, type BotRequest, type Comment, type SessionView, type Turn } from "@/lib/bots-api";
-import { activeTurn, answersRequest, duration, foldLine, latestTurn, live, planOf, planProgress, startsAgain, stateWord, stepLine, stepsOf, turnWhy } from "@/lib/bot-state";
+import { activeTurn, answersRequest, duration, foldLine, latestTurn, live, planOf, planProgress, againLine, stateWord, stepLine, stepsOf, turnWhy, wordsAnswer, wordsPlaceholder } from "@/lib/bot-state";
 import { ago } from "@/lib/time";
 import { BotAvatar } from "./bot-avatar";
 import { BotChip } from "./bot-chip";
@@ -26,7 +26,7 @@ function whyLine(turn: Turn | null, handle: string): string | null {
   const why = turn ? turnWhy(turn, handle) : null;
   if (!why) return null;
   const now = Math.floor(Date.now() / 1000);
-  const again = why.resume_at != null && why.resume_at > now ? ` It ${startsAgain(why.resume_at, now)}.` : "";
+  const again = againLine(why, now);
   return (why.text + again).replace(/`([^`]*)`/g, "$1");
 }
 
@@ -52,6 +52,8 @@ function nowLine(s: SessionView, turn: Turn | null): { text: string; busy: boole
       return { text: whyLine(turn, s.handle) ?? "It didn't finish", busy: false };
     case "done":
       return { text: turn ? foldLine(turn, stepsOf(s, turn.id).length) : "Done", busy: false };
+    case "stopped":
+      return { text: whyLine(turn, s.handle) ?? "Stopped", busy: false };
   }
 }
 
@@ -96,7 +98,7 @@ export function TrackingComment({
     return (
       <article id={comment?.id} className="rounded-xl border border-line bg-panel">
         <Head owner={owner} handle={handle} state={s?.display ?? "done"} sub={comment ? ago(comment.edited_at ?? comment.created_at, now) : null} teamHref={teamHref} />
-        {comment?.body.trim() && <Markdown source={comment.body} className="border-t border-line px-4 py-3" />}
+        {comment?.body.trim() && <Markdown source={teamHref ? belowCard(comment.body) : comment.body} className="border-t border-line px-4 py-3" />}
       </article>
     );
   }
@@ -121,8 +123,7 @@ export function TrackingComment({
               <span className="font-medium text-fg">@{handle}</span>
               <BotChip />
             </span>
-            {/* roll's display reads a stopped turn as done; its glyph isn't a check. */}
-            <StateGlyph state={turn?.state === "stopped" && s.display === "done" ? "blocked" : s.display} label={stateWord(s.display, turn)} className="shrink-0 text-[12.5px]" />
+            <StateGlyph state={s.display} label={stateWord(s.display, turn)} className="shrink-0 text-[12.5px]" />
             <span className="min-w-0 basis-full truncate text-[12.5px] text-muted sm:basis-auto sm:flex-1">
               <span className="mr-2 text-subtle max-sm:hidden" aria-hidden>
                 ·
@@ -274,6 +275,15 @@ function Turns({ session: s, going }: { session: SessionView; going: boolean }) 
 }
 
 /**
+ * A goal's tracking comment carries roll's card of the goal on top, then `---`, then the lead's
+ * line. Where the page shows the goal's strip, the card would say it twice: only the line is kept.
+ */
+export function belowCard(body: string): string {
+  const parts = body.split(/\n-{3,}\n/);
+  return parts.length > 1 ? parts.slice(1).join("\n---\n").trim() : body;
+}
+
+/**
  * A turn stopped while it was held keeps its hold's words on the turn ("…is offline. The turn
  * starts when it's back."); the tracking comment says how it ended ("Stopped by @ada… Nothing had
  * started."). The card says what the comment says.
@@ -323,7 +333,6 @@ function RequestCard({ request: r, owner, handle, viewer, now, onChanged }: { re
   const [text, setText] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const choices = r.options.length > 0;
   const answer = async (option: string | null) => {
     const words = text.trim() || null;
     setBusy(option ?? "text");
@@ -377,21 +386,19 @@ function RequestCard({ request: r, owner, handle, viewer, now, onChanged }: { re
         className="mt-2.5 ml-[22px] flex items-center gap-1.5 rounded-lg border border-line bg-bg/40 pr-1 pl-2.5 transition-colors focus-within:border-line-2"
         onSubmit={(e) => {
           e.preventDefault();
-          if (text.trim() && !choices) void answer(null);
+          if (text.trim() && wordsAnswer(r)) void answer(null);
         }}
       >
         <input
           value={text}
           onChange={(e) => setText(e.target.value)}
-          aria-label={choices ? `A note to @${handle} with your choice` : `Answer @${handle}`}
-          placeholder={choices ? "Add a note to go with your choice (optional)" : `Answer @${handle}`}
+          aria-label={`Answer @${handle} in words`}
+          placeholder={wordsPlaceholder(r, handle)}
           className="h-8 min-w-0 flex-1 bg-transparent text-[13px] outline-none placeholder:text-subtle"
         />
-        {!choices && (
-          <button type="submit" disabled={!text.trim() || busy !== null} aria-label="Send" className="grid size-6 max-sm:size-9 place-items-center rounded-md bg-fg text-bg transition disabled:opacity-30 outline-none focus-visible:ring-2 focus-visible:ring-accent/60">
-            <ArrowUp className="size-3.5" />
-          </button>
-        )}
+        <button type="submit" disabled={!text.trim() || busy !== null || !wordsAnswer(r)} aria-label="Send" className="grid size-6 max-sm:size-9 place-items-center rounded-md bg-fg text-bg transition disabled:opacity-30 outline-none focus-visible:ring-2 focus-visible:ring-accent/60">
+          <ArrowUp className="size-3.5" />
+        </button>
       </form>
       {error && <p className="mt-2 ml-[22px] text-[12px] text-danger">{error}</p>}
     </div>

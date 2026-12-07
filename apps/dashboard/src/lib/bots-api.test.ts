@@ -61,6 +61,11 @@ describe("the bots client", () => {
     await api.goal("wi_1");
     await api.plan("wi_1");
     await api.approvePlan("wi_1", 2);
+    await api.schedules("acme", "rev");
+    await api.addSchedule("acme", "rev", { message: "List the flaky tests", cron: "0 9 * * 1-5" });
+    await api.editSchedule("acme", "rev", "bsc_1", { enabled: false });
+    await api.removeSchedule("acme", "rev", "bsc_1");
+    await api.digest("2026-12-07");
     const asked = fetch.mock.calls.map(([url, init]) => `${init?.method} ${String(url).replace("http://roll.test", "")}${init?.body ? ` ${init.body}` : ""}`);
     expect(asked).toEqual([
       "GET /v1/code/owners/acme/bots",
@@ -107,19 +112,23 @@ describe("the bots client", () => {
       "GET /v1/code/work/wi_1/goal",
       "GET /v1/code/work/wi_1/plan",
       'POST /v1/code/work/wi_1/plan/approve {"rev":2}',
+      "GET /v1/code/agents/acme/bots/rev/schedules",
+      // Its time zone is UTC and it's on when not said.
+      'POST /v1/code/agents/acme/bots/rev/schedules {"message":"List the flaky tests","cron":"0 9 * * 1-5"}',
+      'PATCH /v1/code/agents/acme/bots/rev/schedules/bsc_1 {"enabled":false}',
+      "DELETE /v1/code/agents/acme/bots/rev/schedules/bsc_1",
+      "GET /v1/code/bots/digest?date=2026-12-07",
     ]);
   });
 
-  it("offers the owner's bots to mention where the server has no mention list", async () => {
-    const bots = [
-      { id: "bot_rev", owner: "acme", handle: "rev", display_name: "Rev", role: "Reviews", avatar: { kind: "generated", seed: null } },
-      { id: "bot_fix", owner: "acme", handle: "fixer", display_name: "Fixer", role: "Fixes", avatar: { kind: "generated", seed: null } },
-    ];
-    const fetch = vi.fn(async (url: string) => (url.includes("/mentionable") ? new Response(JSON.stringify({ error: "not found" }), { status: 404 }) : new Response(JSON.stringify(bots), { status: 200 })));
+  it("asks the repo's mention list, and reads a roll without bots as none", async () => {
+    const fetch = answer(200, [{ kind: "bot", id: "bot_rev", name: "rev", owner: "acme", display_name: "Rev", role: "Reviews", avatar: null, busy: 1, hold: null }]);
     vi.stubGlobal("fetch", fetch);
-    const got = await createBotsApi("http://roll.test").mentionable("acme/web", "re");
-    expect(got?.map((o) => [o.kind, o.id, o.name])).toEqual([["bot", "bot_rev", "rev"]]);
-    expect(String(fetch.mock.calls.at(-1)?.[0])).toBe("http://roll.test/v1/code/owners/acme/bots");
+    const api = createBotsApi("http://roll.test");
+    expect((await api.mentionable("acme/web", "re"))?.map((o) => [o.kind, o.id, o.busy])).toEqual([["bot", "bot_rev", 1]]);
+    expect(String(fetch.mock.calls[0][0])).toBe("http://roll.test/v1/code/repos/acme/web/mentionable?q=re");
+    vi.stubGlobal("fetch", answer(404, { error: "not found" }));
+    expect(await api.mentionable("acme/web", "")).toBeNull();
   });
 });
 

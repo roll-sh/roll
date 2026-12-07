@@ -7,7 +7,7 @@
 
 import type { ActivityKind, BotRequest, DecidedBy, DisplayState, Home, LiveStep, PlanItem, SessionLive, SessionView, StepKind, Turn, TurnCredential, WorkLog } from "./bots-api";
 
-// ── the six states ──
+// ── the seven states ──
 
 export interface StateMeta {
   label: string;
@@ -24,10 +24,11 @@ export const STATES: Record<DisplayState, StateMeta> = {
   blocked: { label: "On hold", busy: false, tone: "muted" },
   done: { label: "Done", busy: false, tone: "muted" },
   failed: { label: "Failed", busy: false, tone: "danger" },
+  stopped: { label: "Stopped", busy: false, tone: "muted" },
 };
 
 /** Whether a session is still going: something a person may watch change. */
-export const live = (d: DisplayState) => d !== "done" && d !== "failed";
+export const live = (d: DisplayState) => d !== "done" && d !== "failed" && d !== "stopped";
 
 const ACTIVE: ReadonlySet<Turn["state"]> = new Set(["queued", "dispatching", "running", "waiting", "held", "stopping"]);
 
@@ -49,7 +50,8 @@ export function latestTurn(turns: readonly Turn[]): Turn | null {
  * A session's display state, in §2.3's order: an open request is Needs you; a held turn is
  * Blocked; a running turn whose latest activity is a tool call is Working, and one that has
  * started but is between tools (or hasn't done anything yet) is Thinking; with nothing going on,
- * a last turn that failed or was refused is Failed, and anything else is Done. A turn waiting for
+ * a last turn that failed or was refused is Failed, one that was stopped is Stopped, and anything
+ * else is Done. A turn waiting for
  * the thread's own request (the mirror's) is Needs you too. A queued or stopping turn is still
  * going: it reads as Thinking.
  */
@@ -64,11 +66,12 @@ export function displayState(s: { turns: readonly Turn[]; requests: readonly Bot
     return "thinking";
   }
   const latest = latestTurn(s.turns);
+  if (latest?.state === "stopped") return "stopped";
   return latest && (latest.state === "failed" || latest.state === "refused") ? "failed" : "done";
 }
 
 /**
- * A turn's steps, oldest first: its work log (proposed `Session.log`) when that's this turn's, else
+ * A turn's steps, oldest first: its work log (`Session.log`) when that's this turn's, else
  * the live step `Session.live` carries while it runs. `turn` absent: the latest turn's.
  */
 export function stepsOf(s: { live?: SessionLive | null; log?: WorkLog | null }, turn?: string | null): LiveStep[] {
@@ -84,7 +87,6 @@ export function planOf(s: { live?: SessionLive | null; log?: WorkLog | null }): 
 export function stateWord(display: DisplayState, turn: Turn | null): string {
   if (turn?.state === "queued") return "Queued";
   if (turn?.state === "stopping") return "Stopping";
-  if (turn?.state === "stopped" && display === "done") return "Stopped";
   return STATES[display].label;
 }
 
@@ -270,6 +272,10 @@ const REASON: Record<string, (handle: string) => string> = {
   paused: (h) => `@${h} is paused. It picks this up when it's resumed.`,
   plan_busy: () => "Its plan already has two bot sessions running. It starts when one of them ends.",
   plan_paced: () => "Its plan is near its limit, and work no one is waiting for pauses at 80% of it.",
+  plan_limit: (h) => `@${h} reached its plan's limit.`,
+  pool_limited: () => "Every account in the org's pool is limited.",
+  pool_busy: () => "The org's pool is running as many turns as it takes at once.",
+  blocked_by: () => "It waits for the issues before it to be done.",
   budget: (h) => `@${h} has used its budget for this month.`,
   cap: (h) => `@${h} has taken 50 turns on this today. It picks up tomorrow, or when you ask.`,
   turn_minutes: () => "Stopped at its time limit. Say 'continue' to go on.",
@@ -299,35 +305,73 @@ export interface Why {
   resume_at: number | null;
   /** Held on its budget: offer "Raise the budget". */
   raise: boolean;
+  /** Refused because its asker has no plan for the owner's bots: offer "Set it up". */
+  plan: boolean;
+  /** What it does at `resume_at`: a plan's limit "carries on", anything else "starts again". */
+  verb: "starts again" | "carries on" | "tries again";
+}
+
+/** A plan's limit (`plan_limit`, `pool_limited`) in the bot's name, from the server's first-person words. */
+function limitText(t: Pick<Turn, "state" | "reason" | "reason_text">, handle: string): string {
+  const said = t.reason_text ?? "";
+  const plan = /I hit (.+?) plan's limit/.exec(said)?.[1];
+  const what = t.reason === "pool_limited" || !plan ? "Every account in the org's pool is limited" : `@${handle} reached ${plan.replace(/^the /, "its ")} plan's limit`;
+  const unknown = /didn't say when/.test(said) ? ", and it didn't say when that resets" : "";
+  if (t.state === "held") return `${what}${unknown}.`;
+  return `${what}${unknown}. It carries on ${unknown ? "in an hour" : "when that resets"}.`;
 }
 
 /**
  * Why a turn holds, was refused, failed or stopped, in plain words: the server's own (`reason_text`,
- * without the tracking comment's "Can't start:" or "Failed:" and, for a paced plan, the "until
- * 14:20:" the server writes in its own time zone: `resume_at` says when, in the viewer's), else a
- * sentence for its `reason`. A turn held on its budget offers raising it: it looks again at once
- * when the budget is edited (and every ten minutes); no request is opened for it.
+ * without the tracking comment's "Can't start:" or "Failed:", and without a held turn's "until …:",
+ * which `resume_at` says in the viewer's own clock: the server's words never carry a time), else a
+ * sentence for its `reason`. A plan's limit is said in the bot's name ("@rev reached @ana's Claude
+ * plan's limit."), not the bot's first person. A turn held on its budget offers raising it: it
+ * looks again at once when the budget is edited (and every ten minutes); no request is opened.
  */
 export function turnWhy(t: Pick<Turn, "state" | "reason" | "reason_text" | "resume_at">, handle: string): Why | null {
   if (t.state !== "held" && t.state !== "refused" && t.state !== "failed" && t.state !== "stopped") return null;
+  const held = t.state === "held";
+  const limit = t.reason === "plan_limit" || t.reason === "pool_limited";
   let text = (t.reason_text ?? "").trim().replace(/^(Can't start|Failed):\s*/i, "");
-  if (t.reason === "plan_paced") text = text.replace(/^until [^:]*\d:\d\d:\s*/i, "");
-  const raise = t.state === "held" && t.reason === "budget";
+  if (held && t.resume_at != null) text = text.replace(/^(until [^:]*|for an hour):\s*/i, "");
+  if (limit && /I hit|pool is limited|every account/i.test(text)) text = limitText(t, handle);
+  const raise = held && t.reason === "budget";
   // The button says it; the server's sentence names where.
   if (raise) text = text.replace(/\s*An admin can raise it in [^.]*\.$/, "");
+  // Its link (the tracking comment's markdown) is ours to draw: "Set it up" goes to the You tab.
+  const plan = t.reason === "asker_no_plan";
+  if (plan) text = text.replace(/\s*\*\*Set it up\*\*[^.]*$/, ".").replace(/\.\.$/, ".");
+  text = text.replace(/\*\*([^*]+)\*\*/g, "$1");
   if (!text) text = REASON[t.reason ?? ""]?.(handle) ?? "";
-  if (!text && t.state === "held") text = "It waits.";
+  if (!text && held) text = "It waits.";
   if (!text) return null;
-  return { text: upperFirst(text), resume_at: t.state === "held" ? t.resume_at : null, raise };
+  const verb = limit ? (/didn't say when/.test(t.reason_text ?? "") ? "tries again" : "carries on") : "starts again";
+  return { text: upperFirst(text), resume_at: held ? t.resume_at : null, raise, plan, verb };
+}
+
+/** A held hold's words from `Bot.waiting` or `SessionSummary.held`, as `turnWhy` says a held turn's. */
+export function heldWhy(h: { reason: string; text: string; resume_at: number | null }, handle: string): Why | null {
+  return turnWhy({ state: "held", reason: h.reason, reason_text: h.text, resume_at: h.resume_at }, handle);
+}
+
+/** "at 14:05" in the viewer's own time; another day, "Mon 14:05"; further, "Dec 14". */
+export function clockAt(at: number, now: number): string {
+  const d = new Date(at * 1000);
+  const time = d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
+  if (new Date(now * 1000).toDateString() === d.toDateString()) return `at ${time}`;
+  if (at - now < 6 * 86_400) return `${d.toLocaleDateString(undefined, { weekday: "short" })} ${time}`;
+  return d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
 }
 
 /** "starts again at 14:05" in the viewer's own time; another day, "starts again Mon 14:05". */
-export function startsAgain(at: number, now: number): string {
-  const d = new Date(at * 1000);
-  const time = d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
-  if (new Date(now * 1000).toDateString() === d.toDateString()) return `starts again at ${time}`;
-  if (at - now < 6 * 86_400) return `starts again ${d.toLocaleDateString(undefined, { weekday: "short" })} ${time}`;
-  return `starts again ${d.toLocaleDateString(undefined, { month: "short", day: "numeric" })}`;
+export function startsAgain(at: number, now: number, verb: Why["verb"] = "starts again"): string {
+  return `${verb} ${clockAt(at, now)}`;
+}
+
+/** The sentence after a hold's words, " It carries on at 14:05.", or "" when it isn't waiting for a time. */
+export function againLine(why: Pick<Why, "resume_at" | "verb"> | null, now: number): string {
+  return why?.resume_at != null && why.resume_at > now ? ` It ${startsAgain(why.resume_at, now, why.verb)}.` : "";
 }
 
 /** A bot's monthly budget on a key when none is set (the server's `KEY_MONTHLY_USD`). */
@@ -347,6 +391,16 @@ export function budgetOf(b: { budget: { monthly_usd: number | null }; usd_month?
 /** Where a bot's budget is set: its page's Settings. */
 export const budgetHref = (owner: string, handle: string) => `/app/bots/${encodeURIComponent(owner)}/${encodeURIComponent(handle)}?tab=settings#budget`;
 
+
+/**
+ * Whether words alone answer `r`: a request without choices, or with them (the words reach the bot),
+ * except a credential request, where whose plan pays is one of its choices, never words.
+ */
+export const wordsAnswer = (r: Pick<BotRequest, "kind" | "options">): boolean => r.options.length === 0 || r.kind !== "credential";
+
+/** The placeholder of a request's words box. */
+export const wordsPlaceholder = (r: Pick<BotRequest, "kind" | "options">, handle: string): string =>
+  r.options.length === 0 ? `Answer @${handle}` : wordsAnswer(r) ? "Or answer in words (a choice takes them as a note)" : "A note to go with your choice";
 
 /**
  * Whether the viewer is who a request waits for: the person it names, or, when it names nobody,

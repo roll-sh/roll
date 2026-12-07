@@ -1,9 +1,8 @@
 /**
  * Client for roll bots (docs/code/bots.md): named teammates under an owner that people mention,
  * delegate issues to and ask for reviews. The types and routes are the server's as built
- * (docs/code/http-api.md, "Bots"; bots.md §8.6), slices 1 to 10, field for field; change both
- * together. What the dashboard needs that the server doesn't give yet is marked "Proposed" or "Not
- * built", each saying why, and every reader of it lives without it (a 404 reads as none).
+ * (docs/code/http-api.md, "Bots"; bots.md §8.6), through slice 11, field for field; change both
+ * together. Where this roll has no bots, every route 404s and every reader lives without it.
  *
  * In the browser, calls go out as the viewer (their session or saved token), quietly: a public page
  * never asks anyone to sign in. Public pages (an owner's Bots tab, a bot's profile) read on the
@@ -13,7 +12,7 @@
  */
 
 import { ApiError, codeCall } from "./code-call";
-import { getToken, withSession } from "./code-token";
+import { getToken } from "./code-token";
 import type { SealedSecret } from "./agents-api";
 import { ROLL_API } from "./roll-api";
 
@@ -22,16 +21,19 @@ import { ROLL_API } from "./roll-api";
 export type CredentialMode = "owner_plan" | "pool" | "asker_plan" | "endpoint";
 export type BotCredential = "inherit" | CredentialMode;
 export type Teammates = "owner_plan" | "ask_owner" | "asker_plan";
-export type DisplayState = "thinking" | "working" | "needs_you" | "blocked" | "done" | "failed";
+/** `stopped`: its last turn was stopped. */
+export type DisplayState = "thinking" | "working" | "needs_you" | "blocked" | "done" | "failed" | "stopped";
 export type SubjectKind = "change" | "work" | "chat" | "test";
 export type Home =
   | { kind: "machine"; id: string; label: string }
-  | { kind: "sandbox"; id: string | null; size: "small" | "medium" | "large"; label: string };
-export type HomeInput = { kind: "machine"; id: string } | { kind: "sandbox"; size: "small" | "medium" | "large" };
+  /** `size`: one of the server's sandbox sizes (`GET …/sandboxes`). */
+  | { kind: "sandbox"; id: string | null; size: string; label: string };
+/** A sandbox with no size takes the server's first. */
+export type HomeInput = { kind: "machine"; id: string } | { kind: "sandbox"; size?: string };
 /**
  * A generated face, seeded by `seed` (New bot's Shuffle: up to 64 of a-z, A-Z, 0-9, - and _), or by
- * the bot's owner and handle when it's null (§10.1). `image` is proposed with the avatar upload
- * (`PUT …/avatar`), which the server hasn't built: nothing offers an upload until it has.
+ * the bot's owner and handle when it's null (§10.1). The server makes no `image` (there's no
+ * upload); a face reads one if it ever comes.
  */
 export type Avatar = { kind: "generated"; seed?: string | null } | { kind: "image"; url: string };
 
@@ -40,6 +42,8 @@ export interface BotBudget {
   monthly_usd: number | null;
   session_usd: number | null;
   turn_minutes: number;
+  /** A lead's cap on one goal's issues (and a plan's children): 1 to 200, 30 when unset. */
+  goal_children: number;
 }
 /** `repo`: "owner/name". */
 export interface BotAccess {
@@ -80,8 +84,14 @@ export interface Bot {
   /** This month's turns' `usage.usd` (keys only). */
   usd_month: number;
   last_activity: number | null;
-  /** Always null until schedules (slice 11); `BotSchedule` is proposed. */
-  schedule: BotSchedule | null;
+  /** Why it waits: its oldest held turn's reason, words and when it looks again; null when none is held. */
+  waiting: Held | null;
+}
+/** A held turn's reason, its words and when it looks again (Unix seconds): `Bot.waiting`, `SessionSummary.held`. */
+export interface Held {
+  reason: string;
+  text: string;
+  resume_at: number | null;
 }
 export interface BotCreate {
   handle: string;
@@ -147,6 +157,8 @@ export interface BotUsage {
 }
 export interface AuditEntry {
   id: number;
+  /** The bot the row is about, `@handle`; null for the owner's own settings. */
+  bot: string | null;
   actor: string;
   action: string;
   detail: Record<string, unknown>;
@@ -158,6 +170,7 @@ export interface Subject {
   id: string;
   repo: string | null;
   number: number | null;
+  /** A chat's is its first message's first line, else "Chat" or "Test chat"; "" for a change or issue that's gone. */
   title: string;
 }
 export interface SessionCreate {
@@ -176,6 +189,8 @@ export interface SessionSummary {
   ended: "done" | "stopped" | "failed" | "closed" | null;
   display: DisplayState;
   waiting_for: string | null;
+  /** Why its turn waits: its oldest held turn's. */
+  held: Held | null;
   branch: string | null;
   change_id: string | null;
   turn_count: number;
@@ -236,15 +251,15 @@ export interface Turn {
   reason: string | null;
   /** The words its end or hold showed (a chat has no tracking comment). */
   reason_text: string | null;
-  /** A held turn's: when it looks again (`plan_paced`: the window's reset). Unix seconds. */
+  /** A held turn's: when it looks again (`plan_paced`, `plan_limit`, `pool_limited`: the reset). Unix seconds. */
   resume_at: number | null;
   credential: TurnCredential | null;
   home: Home | null;
   thread_id: string | null;
   run_id: string | null;
   loaded: Loaded;
-  /** Kept as the run goes. `usd` on a key only; `input`, `output` and `cache_read` once it has run. */
-  usage: { tokens: number; minutes: number; usd: number | null; input?: number; output?: number; cache_read?: number };
+  /** Kept as the run goes. `usd` on a key only; `input`, `output` and `cache_read` are 0 until known. */
+  usage: { tokens: number; minutes: number; usd: number | null; input: number; output: number; cache_read: number };
   report: Report | null;
   /** Its report's summary; while it runs, what it has written so far (64 KiB at most). */
   reply: string | null;
@@ -286,7 +301,7 @@ export interface BotRequest {
   created_at: number;
   answered_at: number | null;
 }
-/** One of its options, or words when it has none (400 `bad_option` otherwise). */
+/** One of its options, or words alone (a request with options takes words too). */
 export interface RequestAnswer {
   option?: string;
   text?: string | null;
@@ -528,14 +543,14 @@ export interface InboxItem {
   request: BotRequest;
   subject: Subject;
 }
-/** Not built (§5.7, 9): nothing reads it until the server answers it. */
+/** A person's day (UTC) across their owner and orgs: the running goals they can read and the sessions that moved. */
 export interface Digest {
   date: string;
-  goals: { owner: string; work: WorkRef; done: number; total: number; blocked: WorkRef[]; needs: { user: string; count: number }[]; usd: number }[];
+  goals: { owner: string; work: WorkRef & { repo: string }; done: number; total: number; blocked: WorkRef[]; needs: { user: string; count: number }[]; usd: number }[];
   sessions: SessionSummary[];
 }
 
-// ── Proposed: what the dashboard needs that §10.6 doesn't give yet ──
+// ── a session's live work and work log (http-api.md, Bots: `SessionLive`, `WorkLog`) ──
 
 /**
  * A step of the live turn, as the tracking comment and the session row show it: one tool call,
@@ -587,10 +602,7 @@ export interface WorkLog {
 /** `GET …/sessions/{id}` as the dashboard reads it. */
 export type SessionView = Session;
 
-/**
- * The mention list's row is §10.6's `Mentionable`. Proposed: `GET /v1/code/repos/{owner}/{repo}/
- * mentionable` isn't built; without it the list offers the bots the viewer can read (`ownerBots`).
- */
+/** The mention list's row (`GET /v1/code/repos/{owner}/{repo}/mentionable`). */
 export type MentionOption = Mentionable;
 
 /** One revision of a bot's instructions with its text (`GET …/instructions/{rev}`). */
@@ -602,26 +614,11 @@ export interface InstructionsRevision {
 }
 
 /**
- * Proposed (slice 11): when a bot takes work (on/off by hours, pause until). `Bot.schedule` is null
- * until then. Work that arrives outside the hours would be held (`off_hours`) until they start.
- */
-export interface BotSchedule {
-  mode: "always" | "hours";
-  /** 0 = Sunday … 6 = Saturday. */
-  days: number[];
-  /** "09:00", in `tz`. */
-  from: string;
-  to: string;
-  tz: string;
-  /** Unix seconds: paused until then, then back on its own. */
-  pause_until: number | null;
-}
-
-/**
  * What the New bot form and the credential picker may choose from, for one owner, in one read
  * (`GET …/bots/options`): the owner's machines and, when this server runs them, a sandbox (whose
  * providers aren't known until it's made: its list is empty), each with its providers' sign-in
- * state and models; the endpoints by name (never a key); and the repos the caller can grant.
+ * state and models (a sandbox lists the CLIs its image carries, `auth: "missing"` and no models
+ * until it's made); the endpoints by name (never a key); and the repos the caller can grant.
  */
 export interface BotOptions {
   homes: HomeOption[];
@@ -641,8 +638,8 @@ export interface HomeOption {
  * A lead's goal as the team view reads it (§5.7, `GET /v1/code/work/{id}/goal`): the plan and its
  * revisions, each child with its bot, state, blockers, spend and pull request, and roll's lines
  * about it. A lead makes at most 30 issues a goal and 10 an hour, and hands one issue out at most
- * 3 times (the 4th opens a `blocked` request for the goal's approver). The goal's status comment
- * and `WorkItem.parent_id`/`acceptance` in answers aren't built.
+ * 3 times (the 4th opens a `blocked` request for the goal's approver). The goal's tracking comment
+ * carries roll's card of it on top (server-written).
  */
 export interface Goal {
   work: WorkRef & { repo: string };
@@ -691,13 +688,11 @@ export interface GoalChild {
 }
 
 /**
- * Something a bot is asked on a schedule (§11, "a schedule" among the ways in; turns with origin
- * `schedule`): what it's asked, when (a cron line in a time zone, as automations' schedule trigger
- * takes it), on or off, and when it runs next. Each run is a chat session of its own, unattended
- * (§6.4: unattended work runs on the owner's `unattended` setting). §8 has no route for these;
- * proposed: `GET|POST …/bots/{handle}/schedules`, `PATCH|DELETE …/schedules/{id}`, and
- * `POST …/schedules/{id}/run` (Run now, with an idempotency key) answering the session it started.
- * The server works out `next_run_at`; the dashboard never evaluates cron itself.
+ * Something a bot is asked on a schedule (§5.1): a cron line in a time zone, on or off, when it
+ * runs next. Each run (a firing or Run now) is a chat session of its own with one unattended turn,
+ * acting within the rights of its maker (`created_by`, the last to set it up or edit it) now; when
+ * they can no longer manage the bot it turns itself off and `note` says why. The server works out
+ * `next_run_at`; the dashboard never evaluates cron itself.
  */
 export interface ScheduledAsk {
   id: string;
@@ -710,15 +705,20 @@ export interface ScheduledAsk {
   next_run_at: number | null;
   /** The last run: when, its session and how it went. */
   last: { at: number; session: string; display: DisplayState } | null;
+  /** Why it turned itself off; null otherwise. */
+  note: string | null;
   created_by: string;
   created_at: number;
   updated_at: number;
 }
 export interface ScheduledAskInput {
   message: string;
+  /** Five fields. Two firings under 15 minutes apart: 400 `too_often`. */
   cron: string;
-  timezone: string;
-  enabled: boolean;
+  /** IANA; "UTC" when absent. */
+  timezone?: string;
+  /** On when absent. */
+  enabled?: boolean;
 }
 
 /** A bot as `/app/bots` and its page read it. */
@@ -740,7 +740,7 @@ export function subjectHref(s: Pick<Subject, "kind" | "repo" | "number">): strin
   if (!s.repo || s.number === null || (s.kind !== "change" && s.kind !== "work")) return null;
   return `/${s.repo}/${s.kind === "change" ? "changes" : "work"}/${s.number}`;
 }
-/** What a subject is called: its title, or "Chat"/"Test chat" for a chat (roll gives a chat no title). */
+/** What a subject is called: its title (a chat's first line), or "Chat"/"Test chat" when it has none. */
 export function subjectTitle(s: Pick<Subject, "kind" | "title">): string {
   if (s.title.trim()) return s.title;
   return s.kind === "test" ? "Test chat" : s.kind === "chat" ? "Chat" : "Untitled";
@@ -790,21 +790,10 @@ export function createBotsApi(base: string, token?: string | (() => string | und
     answer: (owner: string, request: string, body: RequestAnswer) => send<BotRequest>("POST", `/v1/code/agents/${e(owner)}/bots/requests/${e(request)}/answer`, body),
 
     /**
-     * Who the mention list offers in a repo. The route is proposed; where this roll doesn't answer it
-     * (404, 401 or 403, as rolld does), the repo owner's bots the caller may see (`ownerBots`), filtered
-     * by the word typed.
+     * Who the mention list offers in a repo (at most 20, narrowed by `q`): the bots whose work the
+     * caller's mention would start, then people. Null where this roll has no bots.
      */
-    mentionable: async (repo: string, q: string): Promise<MentionOption[] | null> => {
-      const got = await list<MentionOption>(`/v1/code/repos/${repo.split("/").map(e).join("/")}/mentionable?q=${e(q)}`);
-      if (got) return got;
-      const owner = repo.split("/")[0];
-      const bots = await list<PublicBot>(ownerBotsPath(owner));
-      if (!bots) return null;
-      const word = q.toLowerCase();
-      return bots
-        .filter((b) => !word || b.handle.toLowerCase().includes(word) || b.display_name.toLowerCase().includes(word))
-        .map((b) => ({ kind: "bot", id: b.id, name: b.handle, owner: b.owner, display_name: b.display_name, role: b.role, avatar: b.avatar, busy: null, hold: null }));
-    },
+    mentionable: (repo: string, q: string) => list<MentionOption>(`/v1/code/repos/${repo.split("/").map(e).join("/")}/mentionable?q=${e(q)}`),
     /** Set or clear an issue's delegate (a bot's id); the person stays its assignee. */
     delegate: (work: string, bot: string | null) => send<unknown>("PATCH", `/v1/code/work/${e(work)}`, { delegate: bot }),
 
@@ -827,11 +816,9 @@ export function createBotsApi(base: string, token?: string | (() => string | und
     create: (owner: string, body: BotCreate) => send<Bot>("POST", `/v1/code/agents/${e(owner)}/bots`, body),
     patch: (owner: string, handle: string, body: BotPatch) => send<BotRow>("PATCH", botBase(owner, handle), body),
     remove: (owner: string, handle: string) => send<null>("DELETE", botBase(owner, handle)),
-    /** Proposed (not built): a square PNG or WebP, at most 512 KiB. Nothing calls it until the server has it. */
-    avatar: (owner: string, handle: string, image: Blob) => sendBlob<Bot>("PUT", `${botBase(owner, handle)}/avatar`, image),
-    /** Admins: new turns hold (`paused`); a running one finishes. */
+    /** Admins, and a personal bot's person: new turns hold (`paused`); a running one finishes. */
     pause: (owner: string, handle: string) => send<Bot>("POST", `${botBase(owner, handle)}/pause`, {}),
-    /** Admins: held turns look again at once. */
+    /** As `pause`: held turns look again at once. */
     resume: (owner: string, handle: string) => send<Bot>("POST", `${botBase(owner, handle)}/resume`, {}),
     /** On: any member; off: an admin (403 a member). On stops each of its open sessions. */
     estop: (owner: string, handle: string, on: boolean) => send<Bot>("POST", `${botBase(owner, handle)}/estop`, { on }),
@@ -852,7 +839,7 @@ export function createBotsApi(base: string, token?: string | (() => string | und
     botSessions: (owner: string, handle: string, open = false) => list<SessionSummary>(`${botBase(owner, handle)}/sessions${open ? "?open=1" : ""}`),
     /** A chat, a test chat (New bot's, once the bot is made) or a session on a change or an issue. */
     startSession: (owner: string, handle: string, body: SessionCreate) => send<SessionView>("POST", `${botBase(owner, handle)}/sessions`, body),
-    /** Proposed (slice 11): a bot's scheduled asks; null where this roll has none (none has yet). */
+    /** A bot's scheduled asks, oldest first (members read; admins, as people, make and change them). */
     schedules: (owner: string, handle: string) => list<ScheduledAsk>(`${botBase(owner, handle)}/schedules`),
     addSchedule: (owner: string, handle: string, body: ScheduledAskInput) => send<ScheduledAsk>("POST", `${botBase(owner, handle)}/schedules`, body),
     editSchedule: (owner: string, handle: string, id: string, body: Partial<ScheduledAskInput>) => send<ScheduledAsk>("PATCH", `${botBase(owner, handle)}/schedules/${e(id)}`, body),
@@ -887,20 +874,12 @@ export function createBotsApi(base: string, token?: string | (() => string | und
 
     /** The viewer's Needs you across every owner, newest first (at most 200); null where this roll has no bots. */
     inbox: () => list<InboxItem>("/v1/code/bots/inbox"),
-    /** Not built (§5.7, 9): the morning digest. Nothing calls it until the server has it. */
+    /** The viewer's day (UTC; today without a date): running goals they can read and the sessions that moved. */
     digest: (date?: string) => get<Digest>(`/v1/code/bots/digest${date ? `?date=${e(date)}` : ""}`),
     goal: (work: string) => get<Goal>(`/v1/code/work/${e(work)}/goal`),
     plan: (work: string) => get<Plan>(`/v1/code/work/${e(work)}/plan`),
     approvePlan: (work: string, rev: number) => send<Plan>("POST", `/v1/code/work/${e(work)}/plan/approve`, { rev }),
   };
-
-  async function sendBlob<T>(method: string, path: string, body: Blob): Promise<T> {
-    const t = typeof token === "function" ? token() : token;
-    const res = await fetch(`${base}${path}`, withSession({ method, body, headers: { "content-type": body.type || "application/octet-stream", ...(t ? { authorization: `Bearer ${t}` } : {}) } }));
-    const data = await res.json().catch(() => null);
-    if (!res.ok) throw new ApiError((data as { error?: string } | null)?.error ?? `${res.status} ${res.statusText}`, res.status, data);
-    return data as T;
-  }
 }
 
 /** roll bots from the browser, as the viewer. */

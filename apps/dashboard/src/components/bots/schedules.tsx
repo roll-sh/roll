@@ -6,9 +6,10 @@ import { Link } from "@/components/link";
 import { Switch } from "@/components/ui";
 import { cronText } from "@/lib/automations-ui";
 import { viewerBots, type BotRow, type ScheduledAsk, type ScheduledAskInput } from "@/lib/bots-api";
+import { ApiError } from "@/lib/code-call";
 import { sessionHref } from "@/lib/bots-palette";
 import { ago, formatDateTime } from "@/lib/time";
-import { errorText, Failed, ghost, Rows, Section, solid, useLoad } from "./app-ui";
+import { DotLine, errorText, Failed, ghost, Rows, Section, solid, useLoad } from "./app-ui";
 import { useNow } from "./clock";
 import { StateGlyph } from "./state-glyph";
 
@@ -30,23 +31,24 @@ function nextText(at: number, now: number): string {
 }
 
 /**
- * A bot's scheduled asks (docs/code/bots.md §11, "a schedule"): what it's asked and when, in words,
- * when it runs next, on or off; each edited in place, with Run now. Each run is a chat session of
- * its own, unattended. The when is the automations' schedule field (`ScheduleField`), so a bot's
- * schedule and an automation's read and parse the same. Proposed: a server without the routes
- * (404) hides the whole section.
+ * A bot's scheduled asks (docs/code/bots.md §5.1): what it's asked and when, in words, when it runs
+ * next, on or off, who set it up; each edited in place, with Run now. Each run is a chat session of
+ * its own, unattended, acting within the rights its maker has now: when they can no longer manage
+ * the bot it turns itself off, and its note says why. Members read them; admins (as people) make
+ * and change them. The when is the automations' schedule field (`ScheduleField`), so a bot's
+ * schedule and an automation's read and parse the same. A roll without bots has no section.
  */
-export function Schedules({ bot: b }: { bot: BotRow }) {
+export function Schedules({ bot: b, manage }: { bot: BotRow; manage: boolean }) {
   const list = useLoad(() => viewerBots.schedules(b.owner, b.handle), [b.owner, b.handle], 60_000);
   if (list.status === "absent") return null;
   return (
-    <Section id="schedules" title="Schedules" lead={`Things @${b.handle} is asked on a schedule. Each run is a chat of its own that no one waits on, so it runs on the owner's setting for unattended work.`}>
-      <ScheduleList bot={b} list={list} />
+    <Section id="schedules" title="Schedules" lead={`Things @${b.handle} is asked on a schedule. Each run is a chat of its own that no one waits on: it runs on the owner's setting for unattended work, within the rights of whoever set it up.`}>
+      <ScheduleList bot={b} list={list} manage={manage} />
     </Section>
   );
 }
 
-function ScheduleList({ bot: b, list }: { bot: BotRow; list: ReturnType<typeof useLoad<ScheduledAsk[]>> }) {
+function ScheduleList({ bot: b, list, manage }: { bot: BotRow; list: ReturnType<typeof useLoad<ScheduledAsk[]>>; manage: boolean }) {
   const [adding, setAdding] = useState(false);
   const addButton = useRef<HTMLButtonElement>(null);
   const now = useNow(false, Math.floor(Date.now() / 1000));
@@ -60,13 +62,13 @@ function ScheduleList({ bot: b, list }: { bot: BotRow; list: ReturnType<typeof u
       {rows.length > 0 ? (
         <ul className="divide-y divide-line overflow-hidden rounded-xl border border-line">
           {rows.map((x) => (
-            <ScheduleRow key={x.id} bot={b} item={x} now={now} onSaved={put} onRemoved={() => drop(x.id)} />
+            <ScheduleRow key={x.id} bot={b} item={x} now={now} manage={manage} onSaved={put} onRemoved={() => drop(x.id)} />
           ))}
         </ul>
       ) : (
         !adding && (
           <p className="rounded-xl border border-dashed border-line px-4 py-4 text-[13px] leading-relaxed text-muted">
-            Nothing scheduled. Ask @{b.handle} something every morning or every Monday, and it runs on its own, each time in a chat you can open.
+            {manage ? `Nothing scheduled. Ask @${b.handle} something every morning or every Monday, and it runs on its own, each time in a chat you can open.` : "Nothing scheduled. An admin can ask it something on a schedule."}
           </p>
         )
       )}
@@ -89,7 +91,7 @@ function ScheduleList({ bot: b, list }: { bot: BotRow; list: ReturnType<typeof u
           />
         </div>
       </Collapse>
-      {!adding && (
+      {!adding && manage && (
         <button ref={addButton} type="button" onClick={() => setAdding(true)} className={ghost}>
           <Plus className="size-3.5" />
           Add a schedule
@@ -99,7 +101,7 @@ function ScheduleList({ bot: b, list }: { bot: BotRow; list: ReturnType<typeof u
   );
 }
 
-function ScheduleRow({ bot: b, item: x, now, onSaved, onRemoved }: { bot: BotRow; item: ScheduledAsk; now: number; onSaved: (x: ScheduledAsk) => void; onRemoved: () => void }) {
+function ScheduleRow({ bot: b, item: x, now, manage, onSaved, onRemoved }: { bot: BotRow; item: ScheduledAsk; now: number; manage: boolean; onSaved: (x: ScheduledAsk) => void; onRemoved: () => void }) {
   const [editing, setEditing] = useState(false);
   const [busy, setBusy] = useState<"toggle" | "run" | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -127,7 +129,14 @@ function ScheduleRow({ bot: b, item: x, now, onSaved, onRemoved }: { bot: BotRow
       setStarted(sessionHref(b.owner, b.handle, s.id));
       onSaved({ ...x, last: { at: Math.floor(Date.now() / 1000), session: s.id, display: s.display } });
     } catch (e) {
-      setError(errorText(e));
+      // Its maker can't manage the bot any more: the server turned it off and says why.
+      if (e instanceof ApiError && e.status === 409) {
+        setError("It's off: whoever set it up can no longer manage this bot. Edit it to run it as you.");
+        void viewerBots.schedules(b.owner, b.handle).then((all) => {
+          const now = all?.find((r) => r.id === x.id);
+          if (now) onSaved(now);
+        });
+      } else setError(errorText(e));
     } finally {
       setBusy(null);
     }
@@ -137,27 +146,22 @@ function ScheduleRow({ bot: b, item: x, now, onSaved, onRemoved }: { bot: BotRow
       <div className="flex items-start gap-3 px-4 py-3">
         <div className="min-w-0 flex-1">
           <p className={`line-clamp-2 text-[13px] leading-snug text-pretty ${x.enabled ? "text-fg" : "text-muted"}`}>{x.message}</p>
-          <p className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[12px] text-subtle">
+          <DotLine className="mt-1 text-[12px] text-subtle">
             <span>
               {words ?? <span className="font-mono">{x.cron}</span>}, {x.timezone.replace(/_/g, " ")}
             </span>
-            <span aria-hidden>·</span>
-            {x.enabled && x.next_run_at ? (
-              <span title={formatDateTime(x.next_run_at)}>next {nextText(x.next_run_at, now)}</span>
-            ) : (
-              <span>Off</span>
-            )}
+            <span>set up by @{x.created_by}</span>
+            {x.enabled && x.next_run_at ? <span title={formatDateTime(x.next_run_at)}>next {nextText(x.next_run_at, now)}</span> : <span>Off</span>}
             {x.last && (
-              <>
-                <span aria-hidden>·</span>
-                <Link href={sessionHref(b.owner, b.handle, x.last.session)} className="inline-flex items-center gap-1.5 rounded outline-none hover:text-fg focus-visible:ring-2 focus-visible:ring-accent/70">
-                  <StateGlyph state={x.last.display} word={false} />
-                  ran {ago(x.last.at, now)}
-                </Link>
-              </>
+              <Link href={sessionHref(b.owner, b.handle, x.last.session)} className="inline-flex items-center gap-1.5 rounded outline-none hover:text-fg focus-visible:ring-2 focus-visible:ring-accent/70">
+                <StateGlyph state={x.last.display} word={false} />
+                ran {ago(x.last.at, now)}
+              </Link>
             )}
-          </p>
+          </DotLine>
+          {x.note && !x.enabled && <p className="mt-1 text-[12px] text-muted">{x.note}</p>}
         </div>
+        {manage && (
         <div className="flex shrink-0 items-center gap-1.5">
           <button type="button" onClick={() => void run()} disabled={!!busy || b.estop} className={`${ghost} max-sm:px-2`} aria-label={`Run now: ${x.message}`} title="Run now">
             <Play className="size-3.5" />
@@ -170,14 +174,15 @@ function ScheduleRow({ bot: b, item: x, now, onSaved, onRemoved }: { bot: BotRow
             aria-expanded={editing}
             aria-label={`Edit: ${x.message}`}
             title="Edit"
-            className="grid size-7 place-items-center rounded-lg text-muted transition-colors duration-150 outline-none hover:bg-fg/[0.06] hover:text-fg focus-visible:ring-2 focus-visible:ring-accent/70"
+            className="grid size-7 max-sm:size-9 place-items-center rounded-lg text-muted transition-colors duration-150 outline-none hover:bg-fg/[0.06] hover:text-fg focus-visible:ring-2 focus-visible:ring-accent/70"
           >
             <Pencil className="size-3.5" />
           </button>
-          <span className="grid h-7 place-items-center pl-1">
+          <span className="grid h-7 max-sm:h-9 place-items-center pl-1">
             <Switch checked={x.enabled} disabled={busy === "toggle"} onChange={(v) => void toggle(v)} aria-label={`On: ${x.message}`} />
           </span>
         </div>
+        )}
       </div>
       {(error || started) && (
         <p role={error ? "alert" : "status"} className={`fade-in px-4 pb-3 -mt-1 text-[12px] ${error ? "text-danger" : "text-muted"}`}>
@@ -214,8 +219,8 @@ function ScheduleRow({ bot: b, item: x, now, onSaved, onRemoved }: { bot: BotRow
 }
 
 function ScheduleForm({ bot: b, initial, onSaved, onCancel, onRemoved }: { bot: BotRow; initial: ScheduledAsk | null; onSaved: (x: ScheduledAsk) => void; onCancel: () => void; onRemoved?: () => void }) {
-  const fresh = (): ScheduledAskInput => ({ message: initial?.message ?? "", cron: initial?.cron ?? "0 9 * * 1-5", timezone: initial?.timezone ?? localZone(), enabled: initial?.enabled ?? true });
-  const [v, setV] = useState<ScheduledAskInput>(fresh);
+  const fresh = (): Required<ScheduledAskInput> => ({ message: initial?.message ?? "", cron: initial?.cron ?? "0 9 * * 1-5", timezone: initial?.timezone ?? localZone(), enabled: initial?.enabled ?? true });
+  const [v, setV] = useState<Required<ScheduledAskInput>>(fresh);
   const [busy, setBusy] = useState<"save" | "remove" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const dirty = !initial || v.message !== initial.message || v.cron !== initial.cron || v.timezone !== initial.timezone;

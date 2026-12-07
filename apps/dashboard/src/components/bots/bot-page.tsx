@@ -5,7 +5,8 @@ import { confirmAction } from "@/components/confirm-dialog";
 import { Link } from "@/components/link";
 import { Switch } from "@/components/ui";
 import { botHref, newKey, subjectHref, subjectTitle, viewerBots, type BotRow, type SessionSummary, type SessionView } from "@/lib/bots-api";
-import { activeTurn, budgetOf, modelName } from "@/lib/bot-state";
+import { activeTurn, againLine, budgetOf, heldWhy, modelName } from "@/lib/bot-state";
+import { newer, usePollWhenDown, useBotStream } from "@/lib/bots-live";
 import { ago } from "@/lib/time";
 import { DotLine, errorText, Failed, FirstRun, ghost, NoBotsHere, Rows, sheet, solid, Tabs, Tag, usd, useLoad, useWho } from "./app-ui";
 import { BotAvatar } from "./bot-avatar";
@@ -31,8 +32,13 @@ import type { BotPageTab } from "@/lib/bots-tabs";
  */
 export function BotPage({ owner, handle, tab }: { owner: string; handle: string; tab: BotPageTab }) {
   const who = useWho();
-  const bot = useLoad(who.status === "in" ? () => viewerBots.appBot(owner, handle) : null, [owner, handle, who.status], 15_000);
+  const bot = useLoad(who.status === "in" ? () => viewerBots.appBot(owner, handle) : null, [owner, handle, who.status]);
   const b = bot.data;
+  // Its record moves with its sessions on the owner's stream; a slow read only while that's down.
+  const live = useBotStream(b ? [b.owner] : [], (ev) => {
+    if (ev.type === "bot" && b && ev.bot.id === b.id && newer(b, ev.bot)) bot.set(ev.bot);
+  });
+  usePollWhenDown(live || !b, () => void bot.reload());
   const ctx = useOwnerContext(b ? owner : null, !!b && !(b.owner === who.handle));
   const crumb = (
     <span className="flex min-w-0 items-center gap-1.5">
@@ -115,8 +121,11 @@ function Header({ bot: b, viewer, ctx, onChanged }: { bot: BotRow; viewer: strin
   const stopped = b.estop || !!ctx?.settings.estop;
   const display = stopped ? "blocked" : b.display;
   const decision = predict(b, ctx, viewer);
-  // Pausing, resuming and turning a stopped bot back on are an admin's; anyone here can stop it.
+  // Turning a stopped bot back on is an admin's; pausing and resuming too, and a personal bot's
+  // person's; anyone here can stop it.
   const admin = !!ctx?.options?.manage;
+  const pauses = admin || (b.personal && !!viewer && b.owner_user === viewer);
+  const waiting = !stopped && b.state === "active" && b.waiting ? heldWhy(b.waiting, b.handle) : null;
   const limit = budgetOf(b, decision?.kind === "run" && decision.credential.mode === "endpoint");
   const budget = limit?.usd ?? null;
   const spent = b.usd_month ?? 0;
@@ -162,7 +171,7 @@ function Header({ bot: b, viewer, ctx, onChanged }: { bot: BotRow; viewer: strin
           </p>
           <p className="mt-2 max-w-[68ch] text-[13px] leading-relaxed text-muted">{b.role}</p>
           <DotLine className="mt-2.5 text-[12.5px]">
-            {b.busy > 0 && !stopped ? <StateGlyph state={display} label={`${b.busy} live`} /> : <span className="text-muted">{stopped ? "Stopped" : b.state === "paused" ? "Paused" : "Idle"}</span>}
+            {b.busy > 0 && !stopped && b.state === "active" ? <StateGlyph state={display} label={`${b.busy} live`} /> : <span className="text-muted">{stopped ? "Stopped" : b.state === "paused" ? "Paused" : "Idle"}</span>}
             <span className="text-muted">{modelName(b.model, b.provider)}{b.effort ? `, ${b.effort} effort` : ""}</span>
             {decision?.kind === "run" ? <RunsOn credential={decision.credential} home={b.home} handle={b.handle} org={!!ctx?.org} /> : <span className="text-subtle">{b.home.label}</span>}
             {budget ? (
@@ -171,11 +180,17 @@ function Header({ bot: b, viewer, ctx, onChanged }: { bot: BotRow; viewer: strin
               </span>
             ) : null}
           </DotLine>
+          {waiting && (
+            <p className="mt-2 max-w-[68ch] text-[12.5px] leading-relaxed text-muted">
+              <span className="text-fg/85">On hold:</span> {waiting.text.charAt(0).toLowerCase() + waiting.text.slice(1)}
+              {againLine(waiting, Math.floor(Date.now() / 1000))}
+            </p>
+          )}
         </div>
         <div className="flex shrink-0 items-center gap-2">
-          <label title={admin ? undefined : "Only an admin pauses or resumes it."} className="flex h-7 max-sm:h-9 items-center gap-2 rounded-lg border border-line px-2.5 text-[12.5px] text-muted">
+          <label title={pauses ? undefined : b.personal ? `Only @${b.owner_user} or an admin pauses or resumes it.` : "Only an admin pauses or resumes it."} className="flex h-7 max-sm:h-9 items-center gap-2 rounded-lg border border-line px-2.5 text-[12.5px] text-muted">
             {b.state === "active" ? "On" : "Paused"}
-            <Switch checked={b.state === "active"} disabled={busy || stopped || !admin} onChange={(v) => void run(() => (v ? viewerBots.resume(b.owner, b.handle) : viewerBots.pause(b.owner, b.handle)))} aria-label={`@${b.handle} takes work`} />
+            <Switch checked={b.state === "active"} disabled={busy || stopped || !pauses} onChange={(v) => void run(() => (v ? viewerBots.resume(b.owner, b.handle) : viewerBots.pause(b.owner, b.handle)))} aria-label={`@${b.handle} takes work`} />
           </label>
           {!b.estop && (
             <button
@@ -199,9 +214,20 @@ function Header({ bot: b, viewer, ctx, onChanged }: { bot: BotRow; viewer: strin
 }
 
 function Sessions({ bot: b }: { bot: BotRow }) {
-  const list = useLoad(() => viewerBots.botSessions(b.owner, b.handle), [b.owner, b.handle], 10_000);
+  const list = useLoad(() => viewerBots.botSessions(b.owner, b.handle), [b.owner, b.handle]);
+  // Each session moves on the owner's stream, whole: its row is kept as it is now (a new one goes
+  // on top). A slow read only while the stream is down.
+  const { reload, set } = list;
+  const rows0 = list.status === "ready" ? list.data : null;
+  const live = useBotStream([b.owner], (ev) => {
+    if (ev.type !== "bot_session" || ev.session.bot !== b.id || !rows0) return;
+    const shown = rows0.find((s) => s.id === ev.session.id);
+    const next = summaryOf(ev.session);
+    if (shown && !newer(shown, next)) return;
+    set(shown ? rows0.map((s) => (s.id === next.id ? next : s)) : [next, ...rows0]);
+  });
+  usePollWhenDown(live, () => void reload());
   // Stopping a bot ends its sessions: read them again at once, not at the next poll.
-  const { reload } = list;
   const stateSeen = useRef(`${b.estop}:${b.state}`);
   useEffect(() => {
     const now = `${b.estop}:${b.state}`;
@@ -244,6 +270,13 @@ function Sessions({ bot: b }: { bot: BotRow }) {
   );
 }
 
+/** Why a session's turn waits, in a few words, with when it looks again in the reader's clock. */
+function heldLine(s: SessionSummary, now: number): string {
+  const why = s.held ? heldWhy(s.held, s.handle) : null;
+  if (!why) return "on hold";
+  return `on hold: ${why.text.charAt(0).toLowerCase()}${why.text.slice(1).replace(/\.$/, "")}${againLine(why, now).replace(/^ It /, ", ").replace(/\.$/, "")}`;
+}
+
 export function BudgetAlert({ spent, budget, fallback = false, handle, href }: { spent: number; budget: number; fallback?: boolean; handle: string; href?: string }) {
   const over = spent >= budget;
   const of = fallback ? `${usd(budget)} (the default on a key)` : usd(budget);
@@ -262,6 +295,12 @@ export function BudgetAlert({ spent, budget, fallback = false, handle, href }: {
   );
 }
 
+/** A session's row from the whole record the stream carries. */
+function summaryOf(s: SessionView): SessionSummary {
+  const { id, bot, handle, owner, subject, open, ended, display, waiting_for, held, branch, change_id, turn_count, started_by, created_at, updated_at } = s;
+  return { id, bot, handle, owner, subject, open, ended, display, waiting_for, held, branch, change_id, turn_count, started_by, created_at, updated_at };
+}
+
 function SessionGroup({ title, rows, now, bot }: { title: string; rows: SessionSummary[]; now: number; bot: BotRow }) {
   return (
     <section>
@@ -271,26 +310,25 @@ function SessionGroup({ title, rows, now, bot }: { title: string; rows: SessionS
           const where = subjectHref(s.subject);
           return (
             <li key={s.id} className="relative flex items-center gap-3 px-4 py-3 transition-colors duration-150 hover:bg-fg/[0.025]">
-              {/* roll's display has no "stopped": a stopped session reads "done" there, not here. */}
-              <StateGlyph state={s.ended === "stopped" ? "blocked" : s.display} word={false} />
+              <StateGlyph state={s.display} word={false} />
               <Link href={`${botAppHref(bot.owner, bot.handle)}/sessions/${encodeURIComponent(s.id)}`} className="min-w-0 flex-1 outline-none after:absolute after:inset-0 focus-visible:after:ring-2 focus-visible:after:ring-accent/70">
-                <span className="block truncate text-[13.5px]">
-                  {s.subject.kind === "chat" && s.subject.title.trim() ? "Chat: " : ""}
-                  {subjectTitle(s.subject)}
-                </span>
+                <span className="block truncate text-[13.5px]">{subjectTitle(s.subject)}</span>
                 <span className="mt-0.5 block truncate text-[12px] text-muted">
                   {s.subject.repo ? (
                     <span className="font-mono text-[11.5px]">
                       {s.subject.repo}#{s.subject.number}
                     </span>
+                  ) : s.subject.kind === "test" ? (
+                    "Test chat"
                   ) : (
                     "Direct chat"
                   )}
+                  {/* What it waits on, or how it ended, first: on a phone the line truncates from the end.
+                      The words follow the glyph (`display`): `ended` is "stopped" for a finished chat a person closed too. */}
+                  {s.waiting_for ? ` · waiting for @${s.waiting_for}` : s.held ? ` · ${heldLine(s, now)}` : s.display === "stopped" || s.display === "failed" ? ` · ${s.display}` : ""}
                   <span className="text-subtle">
                     {" "}
                     · asked by @{s.started_by} · {s.turn_count} {s.turn_count === 1 ? "turn" : "turns"}
-                    {s.waiting_for && ` · waiting for @${s.waiting_for}`}
-                    {s.ended === "stopped" || s.ended === "failed" ? ` · ${s.ended}` : ""}
                   </span>
                 </span>
               </Link>
@@ -326,13 +364,17 @@ function Chat({ bot: b }: { bot: BotRow }) {
     if (chat) void viewerBots.session(b.owner, b.handle, chat.id).then(setSession, () => null);
   }, [list.status, list.data, b.owner, b.handle]);
   const going = !!session && !!activeTurn(session.turns) && ["queued", "dispatching", "running", "waiting", "stopping"].includes(activeTurn(session.turns)!.state);
-  // A held turn starts on its own (no event says so): read it again every five seconds.
   const held = !!session && activeTurn(session.turns)?.state === "held";
+  // The chat moves on the owner's stream, whole; while that's down, it's read again (every 3 s while
+  // it works, 15 s while a turn holds).
+  const live = useBotStream([b.owner], (ev) => {
+    if (ev.type === "bot_session" && ev.session.id === session?.id) setSession((s) => (s && newer(s, ev.session) ? ev.session : s));
+  });
   useEffect(() => {
-    if ((!going && !held) || !session) return;
-    const t = window.setInterval(() => void viewerBots.session(b.owner, b.handle, session.id).then(setSession, () => null), going ? 1000 : 5000);
+    if (live || (!going && !held) || !session) return;
+    const t = window.setInterval(() => void viewerBots.session(b.owner, b.handle, session.id).then(setSession, () => null), going ? 3000 : 15_000);
     return () => window.clearInterval(t);
-  }, [going, held, session?.id, b.owner, b.handle]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [live, going, held, session?.id, b.owner, b.handle]); // eslint-disable-line react-hooks/exhaustive-deps
   const send = async (message: string) => {
     if (!session || fresh) {
       const s = await viewerBots.startSession(b.owner, b.handle, { subject: { kind: "chat" }, message, key: newKey() });

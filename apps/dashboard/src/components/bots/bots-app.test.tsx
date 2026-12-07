@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "@/lib/code-call";
 import { publicBot, request, T0 } from "@/test/bots";
 
-const bots = vi.hoisted(() => ({ answer: vi.fn(), inbox: vi.fn(), schedules: vi.fn(), addSchedule: vi.fn(), editSchedule: vi.fn() }));
+const bots = vi.hoisted(() => ({ answer: vi.fn(), inbox: vi.fn(), schedules: vi.fn(), addSchedule: vi.fn(), editSchedule: vi.fn(), runSchedule: vi.fn() }));
 vi.mock("@/lib/bots-api", async (orig) => ({ ...(await orig()), viewerBots: bots }));
 
 const { InboxCard } = await import("./needs-you");
@@ -42,6 +42,15 @@ describe("Needs you", () => {
     expect(bots.answer).toHaveBeenCalledWith("acme", "brq_1", { option: "keep", text: null });
   });
 
+  it("answers a request with choices in words alone", async () => {
+    bots.answer.mockResolvedValue(request({ state: "answered" }));
+    const onAnswered = vi.fn();
+    render(<InboxCard item={item()} now={T0 + 60} onAnswered={onAnswered} />);
+    await userEvent.type(screen.getByRole("textbox", { name: "Answer @rev in words" }), "Keep it, but only on main{Enter}");
+    expect(bots.answer).toHaveBeenCalledWith("acme", "brq_1", { text: "Keep it, but only on main" });
+    await waitFor(() => expect(onAnswered).toHaveBeenCalled());
+  });
+
   it("keeps the card, saying why, when the answer fails", async () => {
     bots.answer.mockRejectedValue(new ApiError("This request was already answered.", 409, { error: "This request was already answered.", code: "answered" }));
     const onAnswered = vi.fn();
@@ -68,13 +77,13 @@ describe("the composer while a bot works", () => {
 
 describe("a bot's schedules", () => {
   const rev = { owner: "acme", handle: "rev", estop: false } as import("@/lib/bots-api").BotRow;
-  const made = (over: Partial<import("@/lib/bots-api").ScheduledAsk> = {}) => ({ id: "bsc_1", bot: "bot_rev", message: "List the flaky tests", cron: "0 9 * * 1-5", timezone: "UTC", enabled: true, next_run_at: T0 + 3600, last: null, created_by: "ada", created_at: T0, updated_at: T0, ...over });
+  const made = (over: Partial<import("@/lib/bots-api").ScheduledAsk> = {}) => ({ id: "bsc_1", bot: "bot_rev", message: "List the flaky tests", cron: "0 9 * * 1-5", timezone: "UTC", enabled: true, next_run_at: T0 + 3600, last: null, note: null, created_by: "ada", created_at: T0, updated_at: T0, ...over });
 
   it("adds one that asks on weekdays by default, then switches it off", async () => {
     bots.schedules.mockResolvedValue([]);
     bots.addSchedule.mockResolvedValue(made());
     bots.editSchedule.mockResolvedValue(made({ enabled: false, next_run_at: null }));
-    render(<Schedules bot={rev} />);
+    render(<Schedules bot={rev} manage />);
     await userEvent.click(await screen.findByRole("button", { name: "Add a schedule" }));
     await userEvent.type(screen.getByRole("textbox", { name: "What it's asked" }), "List the flaky tests");
     await userEvent.click(screen.getByRole("button", { name: "Add schedule" }));
@@ -85,5 +94,14 @@ describe("a bot's schedules", () => {
     expect(bots.editSchedule).toHaveBeenCalledWith("acme", "rev", "bsc_1", { enabled: false });
     await waitFor(() => expect(screen.getByRole("switch", { name: "On: List the flaky tests" })).toHaveAttribute("aria-checked", "false"));
     expect(screen.getByText("Off")).toBeInTheDocument();
+  });
+
+  it("runs one now and links its chat", async () => {
+    bots.schedules.mockResolvedValue([made()]);
+    bots.runSchedule.mockResolvedValue({ id: "bss_9", display: "working" });
+    render(<Schedules bot={rev} manage />);
+    await userEvent.click(await screen.findByRole("button", { name: "Run now: List the flaky tests" }));
+    expect(bots.runSchedule).toHaveBeenCalledWith("acme", "rev", "bsc_1");
+    expect(await screen.findByRole("link", { name: "Open the chat" })).toHaveAttribute("href", expect.stringContaining("bss_9"));
   });
 });

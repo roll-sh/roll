@@ -175,18 +175,21 @@ function CommentCard({ comment: c, sessions, now, onDrop }: { comment: Shown; se
 }
 
 /** The box at the end: markdown, mentions with their list, ⌘↵ to send. */
-function Composer({ repo, kind, onBots, onPost }: { repo: string; kind: "change" | "work"; onBots: (m: Map<string, { owner: string; handle: string }>) => void; onPost: (body: string) => Promise<boolean> }) {
+function Composer({ repo, kind, onBots, onPost }: { repo: string; kind: "change" | "work"; onBots: (m: Map<string, { owner: string; handle: string }>) => void; onPost: (body: string) => Promise<true | false | string> }) {
   const [body, setBody] = useState("");
   const [sending, setSending] = useState(false);
+  const [note, setNote] = useState<string | null>(null);
   const ready = body.trim().length > 0 && body.length <= MAX && !sending;
   const send = async () => {
     if (!ready) return;
     const text = body;
     setSending(true);
+    setNote(null);
     setBody("");
     const ok = await onPost(text);
     setSending(false);
-    if (!ok) setBody((b) => b || text);
+    if (ok !== true) setBody((b) => b || text);
+    if (typeof ok === "string") setNote(ok);
   };
   return (
     <form
@@ -213,10 +216,16 @@ function Composer({ repo, kind, onBots, onPost }: { repo: string; kind: "change"
         className="block min-h-[84px] w-full resize-y rounded-t-xl bg-transparent px-4 py-3 text-[13.5px] leading-[1.5] outline-none placeholder:text-subtle"
       />
       <div className="flex items-center justify-between gap-3 border-t border-line px-3 py-2">
-        <p className="truncate text-[12px] text-subtle">
-          Markdown · <kbd className="font-mono text-[11px]">@</kbd> to mention · <kbd className="font-mono text-[11px]">⌘↵</kbd> to send
-        </p>
-        <button type="submit" disabled={!ready} className="inline-flex h-7 shrink-0 items-center rounded-lg bg-fg px-3 text-[12.5px] font-medium text-bg transition hover:opacity-85 disabled:opacity-40">
+        {note ? (
+          <p role="alert" className="min-w-0 text-[12px] text-danger">
+            {note}
+          </p>
+        ) : (
+          <p className="truncate text-[12px] text-subtle">
+            Markdown · <kbd className="font-mono text-[11px]">@</kbd> to mention · <kbd className="font-mono text-[11px]">⌘↵</kbd> to send
+          </p>
+        )}
+        <button type="submit" disabled={!ready} className="inline-flex h-7 max-sm:h-9 shrink-0 items-center rounded-lg bg-fg px-3 text-[12.5px] font-medium text-bg transition hover:opacity-85 disabled:opacity-40">
           Comment
         </button>
       </div>

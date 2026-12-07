@@ -191,10 +191,10 @@ function Entry({ entry: m, owner, handle, now, onForget, onEdited }: { entry: Me
             </div>
           </div>
           <span className="flex shrink-0 gap-0.5 opacity-100 transition-opacity duration-150 sm:opacity-0 sm:group-focus-within:opacity-100 sm:group-hover:opacity-100">
-            <button type="button" onClick={() => setEditing(true)} aria-label="Edit" title="Edit" className="grid size-7 place-items-center rounded-md text-subtle hover:bg-fg/[0.06] hover:text-fg">
+            <button type="button" onClick={() => setEditing(true)} aria-label="Edit" title="Edit" className="grid size-7 max-sm:size-9 place-items-center rounded-md text-subtle hover:bg-fg/[0.06] hover:text-fg">
               <Pencil className="size-3.5" />
             </button>
-            <button type="button" onClick={onForget} aria-label="Forget" title="Forget" className="grid size-7 place-items-center rounded-md text-subtle hover:bg-fg/[0.06] hover:text-danger">
+            <button type="button" onClick={onForget} aria-label="Forget" title="Forget" className="grid size-7 max-sm:size-9 place-items-center rounded-md text-subtle hover:bg-fg/[0.06] hover:text-danger">
               <Trash2 className="size-3.5" />
             </button>
           </span>

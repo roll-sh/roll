@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { credential, liveOf, logOf, request, step, T0, turn } from "@/test/bots";
-import { ackText, activityDays, activityStats, answersRequest, clock, decidedBy, displayState, duration, foldLine, mentions, runsOn, stepLine } from "./bot-state";
+import { ackText, activityDays, activityStats, answersRequest, clock, decidedBy, displayState, duration, foldLine, mentions, runsOn, stepLine, wordsAnswer } from "./bot-state";
 
 describe("a session's display state (bots.md §2.3)", () => {
   it("is decided in order: a request, a hold, a tool running, a turn under way, a failure, done", () => {
@@ -96,4 +96,13 @@ it("counts a bot's profile from its activity: pull requests opened, reviews and 
   expect(days).toHaveLength(365);
   expect(days.at(-1)).toMatchObject({ day: 200, changes: 1, landings: 1, reviews: 0, agents: 0 });
   expect(days.at(-41)).toMatchObject({ day: 160, reviews: 1 });
+});
+
+describe("answering a request", () => {
+  it("takes words alone, except where whose plan pays must be chosen", () => {
+    const choices = [{ id: "keep", label: "Keep it", primary: true }];
+    expect(wordsAnswer(request({ kind: "question", options: [] }))).toBe(true);
+    expect(wordsAnswer(request({ kind: "plan", options: choices }))).toBe(true);
+    expect(wordsAnswer(request({ kind: "credential", options: choices }))).toBe(false);
+  });
 });

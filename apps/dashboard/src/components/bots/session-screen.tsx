@@ -10,6 +10,7 @@ import { activeTurn, foldLine, planOf, planProgress, stateWord, stepsOf } from "
 import { changedFiles, foldSteps, keptLine, type LogEntry } from "@/lib/bot-worklog";
 import { ago, formatDateTime } from "@/lib/time";
 import { errorText, Failed, Rows, sheet, Tag, useLoad, useWho } from "./app-ui";
+import { newer, useBotStream } from "@/lib/bots-live";
 import { BotAvatar } from "./bot-avatar";
 import { botAppHref } from "./bots-list";
 import { Composer, useSuccessWhenDone } from "./chat";
@@ -81,15 +82,20 @@ export function SessionScreen({ owner, handle, id }: { owner: string; handle: st
   const v = s.data;
   const active = v ? activeTurn(v.turns) : null;
   const going = !!active && GOING.has(active.state);
-  // Read again every second while it works, every five while a turn holds (it starts on its own:
-  // no event says so), every ten otherwise. A reload keeps what's shown.
-  const held = !!active && active.state === "held";
+  // It moves on its owner's stream, whole (each step, each turn, a held turn starting); while the
+  // stream is down it's read again, every 3 s while it works and 30 s otherwise. A reload keeps
+  // what's shown.
   const reload = s.reload;
+  const set = s.set;
+  const live = useBotStream(v ? [v.owner] : [], (ev) => {
+    if (ev.type === "bot_session" && v && ev.session.id === v.id && newer(v, ev.session)) set(ev.session);
+    if (ev.type === "bot" && bot.data && ev.bot.id === bot.data.id && newer(bot.data, ev.bot)) bot.set(ev.bot);
+  });
   useEffect(() => {
-    if (s.status !== "ready") return;
-    const t = window.setInterval(() => document.visibilityState === "visible" && void reload(), going ? 1000 : held ? 5000 : 10_000);
+    if (s.status !== "ready" || live) return;
+    const t = window.setInterval(() => document.visibilityState === "visible" && void reload(), going ? 3000 : 30_000);
     return () => window.clearInterval(t);
-  }, [going, held, s.status, reload]);
+  }, [going, live, s.status, reload]);
   useMarkBusy(going);
   useSuccessWhenDone(going);
 

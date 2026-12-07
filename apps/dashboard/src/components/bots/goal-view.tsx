@@ -11,6 +11,7 @@ import { childState, goalBoard, laneState, planLine, planWaits, type GoalBoard }
 import { duration } from "@/lib/bot-state";
 import { ago, formatDateTime } from "@/lib/time";
 import { errorText, Failed, FirstRun, ghost, Rows, sheet, solid, Tag, usd, useLoad, useWho } from "./app-ui";
+import { usePollWhenDown, useBotStream } from "@/lib/bots-live";
 import { BotAvatar } from "./bot-avatar";
 import { botAppHref } from "./bots-list";
 import { useNow } from "./clock";
@@ -54,11 +55,19 @@ export function GoalView({ owner, handle, work }: { owner: string; handle: strin
   const goal = g.data;
   const moving = !!goal && MOVING.has(goal.state);
   const reload = g.reload;
-  useEffect(() => {
-    if (g.status !== "ready" || !moving) return;
-    const t = window.setInterval(() => document.visibilityState === "visible" && void reload(), 5000);
-    return () => window.clearInterval(t);
-  }, [g.status, moving, reload]);
+  // The goal moves with its lead's and its parts' sessions, on their owners' streams: read it again
+  // when one of them does (a burst once). Every 30 s only while a stream is down.
+  const ids = new Set([work, ...(goal?.children.map((c) => c.work.id) ?? [])]);
+  const owners = [owner, ...(goal?.children.flatMap((c) => (c.bot ? [c.bot.owner] : [])) ?? [])];
+  const soon = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const live = useBotStream(goal ? owners : [], (ev) => {
+    const subject = ev.type === "bot_session" ? ev.session.subject.id : ev.type === "bot_request" ? ev.item.subject.id : null;
+    if (!subject || !ids.has(subject)) return;
+    clearTimeout(soon.current);
+    soon.current = setTimeout(() => void reload(), 150);
+  });
+  useEffect(() => () => clearTimeout(soon.current), []);
+  usePollWhenDown(live || g.status !== "ready" || !moving, () => void reload());
   useMarkBusy(!!goal && goal.children.some((c) => c.display === "working" || c.display === "thinking"));
 
   const crumb = (

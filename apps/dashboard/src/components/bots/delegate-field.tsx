@@ -96,7 +96,7 @@ export function DelegateField({
                   onClick={() => set(null)}
                   aria-label={`Take @${current.handle} off this issue`}
                   title="Take it off (stops its session; what it pushed stays)"
-                  className="ml-auto grid size-6 shrink-0 place-items-center rounded-md text-subtle transition-colors hover:bg-fg/[0.06] hover:text-fg disabled:opacity-40"
+                  className="ml-auto grid size-6 max-sm:size-9 shrink-0 place-items-center rounded-md text-subtle transition-colors hover:bg-fg/[0.06] hover:text-fg disabled:opacity-40"
                 >
                   <X className="size-3.5" />
                 </button>
@@ -170,7 +170,7 @@ function Picker({ repo, onPick, disabled }: { repo: string; onPick: (b: Picked) 
         aria-haspopup="listbox"
         aria-expanded={open}
         onClick={() => setOpen((o) => !o)}
-        className="-ml-1 inline-flex h-7 items-center gap-1.5 rounded-md px-1 text-muted transition-colors hover:bg-fg/[0.06] hover:text-fg disabled:opacity-40"
+        className="-ml-1 inline-flex h-7 max-sm:h-9 items-center gap-1.5 rounded-md px-1 text-muted transition-colors hover:bg-fg/[0.06] hover:text-fg disabled:opacity-40"
       >
         <Plus className="size-3.5" /> Delegate to a bot
       </button>

@@ -1,11 +1,15 @@
 /**
  * The viewer's Needs you (docs/code/bots.md §10.2.7) as one store: the inbox page shows it, the
- * sidebar's Bots row counts it. Read every 30 s while someone is signed in and the tab is visible,
- * and at once after an answer. Where this roll has no bots the count is 0 and nothing shows.
+ * sidebar's Bots row counts it. It follows `bot_request` events from whichever owners' streams a
+ * page holds (`bots-events.ts`): a request that moved on leaves at once, a new one is read in. It's
+ * read every 30 s too while someone is signed in and the tab is visible, except while a page
+ * follows every owner live (Needs you, the bots list), and at once after an answer. Where this
+ * roll has no bots the count is 0 and nothing shows.
  */
 
 import { useEffect, useSyncExternalStore } from "react";
 import type { InboxItem } from "./bots-api";
+import { inboxFollowed, onAnyBot, type BotLiveEvent } from "./bots-events";
 
 export interface InboxState {
   status: "idle" | "loading" | "ready" | "absent" | "error";
@@ -54,6 +58,27 @@ const subscribe = (l: () => void) => {
   return () => listeners.delete(l);
 };
 
+let soon: ReturnType<typeof setTimeout> | undefined;
+/**
+ * A request's event: one already shown is kept as it is now (gone once it isn't open); a new open
+ * one is read in with the rest (the route knows whether this viewer may answer it).
+ */
+export function applyInboxEvent(ev: BotLiveEvent) {
+  if (ev.type !== "bot_request") return;
+  const item = ev.item;
+  const shown = state.items.find((i) => i.request.id === item.request.id);
+  if (shown) {
+    if (item.request.state !== "open") return set({ items: state.items.filter((i) => i !== shown) });
+    if (JSON.stringify(shown) !== JSON.stringify(item)) set({ items: state.items.map((i) => (i === shown ? item : i)) });
+    return;
+  }
+  if (item.request.state !== "open") return;
+  clearTimeout(soon);
+  soon = setTimeout(() => void refreshInbox(), 250);
+}
+
+let off: (() => void) | null = null;
+
 /** The inbox, read while `on` (someone signed in). */
 export function useInbox(on: boolean): InboxState {
   const s = useSyncExternalStore(subscribe, () => state, () => state);
@@ -62,11 +87,16 @@ export function useInbox(on: boolean): InboxState {
     users++;
     if (users === 1) {
       void refreshInbox();
-      timer = setInterval(() => document.visibilityState === "visible" && void refreshInbox(), 30_000);
+      off = onAnyBot((ev) => applyInboxEvent(ev));
+      timer = setInterval(() => document.visibilityState === "visible" && !inboxFollowed() && void refreshInbox(), 30_000);
     }
     return () => {
       users--;
-      if (!users) clearInterval(timer);
+      if (!users) {
+        clearInterval(timer);
+        off?.();
+        off = null;
+      }
     };
   }, [on]);
   return s;

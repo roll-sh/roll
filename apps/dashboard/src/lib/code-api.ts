@@ -951,6 +951,8 @@ export interface Reviewer {
   name: string;
   /** The review app's id, for apps registered on roll. */
   app: string | null;
+  /** In a review status: an agent reviewer that's one of the repo owner's bots (roll bots). */
+  bot?: { id: string; handle: string };
 }
 
 export type Verdict = "approve" | "request_changes" | "comment";
@@ -1591,6 +1593,12 @@ export interface WorkItem {
   delegate?: WorkPerson | null;
   /** Change ids. */
   changes: string[];
+  /** The same changes, named; absent from an API without bots. */
+  linked?: { id: string; number: number; title: string; state: ChangeState }[];
+  /** The goal it's part of (roll bots' leads). */
+  parent_id?: string | null;
+  /** What done means for it; [] when none. */
+  acceptance?: { id: string; text: string; check: string | null }[];
   created_at: number;
   updated_at: number;
 }
@@ -1701,6 +1709,12 @@ export interface CodeEvents {
   budget: { budget: { project: string; project_name: string; percent: number; spent_usd_month: number; max_usd_month: number }; dashboard_url: string | null };
   /** Columns of a workspace project's parents its previews masked by default, each said once (roll previews). */
   masking: { masking: { project: string; project_name: string; resources: { resource: string; columns: number }[] }; dashboard_url: string | null };
+  /** A comment on a change or an issue (roll bots): its subject is `{kind, id, repo}`. */
+  comment: { action: "created" | "edited" | "deleted"; comment: { id: string }; subject: { kind: "change" | "work"; id: string; repo: string } };
+  /** A bot's session in the repo moved (roll bots: `SessionSummary` and `Turn` of `bots-api.ts`; a chat's words are empty). */
+  bot: { action: string; bot: { id: string; owner: string; handle: string }; session: { id: string; subject: { kind: string; id: string } }; turn: unknown };
+  /** One of a bot session's requests opened or moved on. */
+  bot_request: { action: "opened" | "answered" | "expired" | "withdrawn"; bot: { id: string; owner: string; handle: string }; session: { id: string; subject: { kind: string; id: string } }; request: { id: string } };
 }
 
 // ── client ──
@@ -2011,7 +2025,7 @@ export const isNotFound = (e: unknown) => e instanceof ApiError && e.status === 
 
 export type EventHandlers = { [K in keyof CodeEvents]?: (data: CodeEvents[K]) => void } & { open?: (open: boolean) => void };
 
-const EVENT_KINDS: (keyof CodeEvents)[] = ["landed", "change", "work", "check", "preview", "queue", "review", "thread", "push", "budget", "masking"];
+const EVENT_KINDS: (keyof CodeEvents)[] = ["landed", "change", "work", "check", "preview", "queue", "review", "thread", "push", "budget", "masking", "comment", "bot", "bot_request"];
 
 /** Route one raw event to its handler; unknown kinds and bad JSON are dropped. */
 export function dispatchEvent(handlers: EventHandlers, kind: string, data: string) {
