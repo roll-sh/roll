@@ -34,10 +34,20 @@
 //! reservation so it can't hold more ([`bp_budget`]: 8 bytes a posting it is expected to keep,
 //! with a quarter more room, at most 768 MiB), and about 28 bytes a document; the writer's is its
 //! spill streams that grow side by side (64 MiB each, never more than the data) and, for vector
-//! fields, the HNSW graph. Any merge starts only
-//! while every running merge's reservation and its own fit in [`MergeLimits::memory`], except
-//! when no shard of the node is merging (one always may), and forced merges (bounded by their
-//! slots). A shard waiting for memory waits like one waiting for an own thread. The shard reports
+//! fields, the HNSW graph.
+//!
+//! An eighth of [`MergeLimits::memory`] is kept for *small* merges, those reserving at most half
+//! of that, so a large merge never stops the small ones that keep a written shard's segment count
+//! down. A natural merge is planned to fit the rest, [`MergeBudget::largest`] ([`fit_merge`]): BP
+//! is left out when its phase doesn't fit (the merge is written in its merge order, as when BP
+//! outgrows its budget), then its spill streams keep less in memory. A large merge starts only
+//! while it fits in [`MergeBudget::largest`] beside the large and forced merges running and the
+//! small ones past their room, or alone among large merges (one always may: only HNSW graphs and
+//! doc maps can still be past it). A small one starts while it fits in the small merges' room or
+//! in what the large ones leave of theirs. So natural merges hold at most the limit, except one
+//! large merge alone past [`MergeBudget::largest`], beside which small ones hold at most their
+//! room. Forced merges always start (bounded by their slots) and count against the large merges'
+//! share. A shard waiting for memory waits like one waiting for an own thread. The shard reports
 //! what its running merges reserve ([`crate::shard::ShardStats::merges_memory_bytes`]), which a
 //! node counts against its memory budget.
 
@@ -96,7 +106,8 @@ impl std::fmt::Debug for MergeBudget {
             .field("limits", &self.limits)
             .field("merging", &t.root.merging)
             .field("lent", &t.root.extra)
-            .field("reserved", &t.reserved)
+            .field("reserved", &t.reserved())
+            .field("small", &t.small)
             .field("waiting", &t.waiting.len())
             .field("forcing", &t.forcing)
             .finish()
@@ -106,8 +117,11 @@ impl std::fmt::Debug for MergeBudget {
 #[derive(Default)]
 struct Tree {
     root: Level,
-    /// Bytes running merges reserved.
-    reserved: usize,
+    /// Bytes running merges reserved: small ones, large ones, and forced (and inline) ones,
+    /// which start whatever the limit.
+    small: usize,
+    large: usize,
+    unlimited: usize,
     /// Forced merges running, in all and by payer.
     forcing: usize,
     forcing_by: HashMap<Arc<str>, usize>,
@@ -121,6 +135,12 @@ struct Tree {
     forced_grants: u64,
     /// Shards waiting for an own thread or memory, in arrival order (share token, payer, wake).
     waiting: Vec<(u64, Option<Arc<str>>, Wake)>,
+}
+
+impl Tree {
+    fn reserved(&self) -> usize {
+        self.small.saturating_add(self.large).saturating_add(self.unlimited)
+    }
 }
 
 /// One level of the tree: what merges under it now.
@@ -179,7 +199,51 @@ impl MergeBudget {
 
     /// Bytes running merges reserved.
     pub fn reserved(&self) -> usize {
-        self.tree.lock().reserved
+        self.tree.lock().reserved()
+    }
+
+    /// Bytes running small merges reserved (part of [`MergeBudget::reserved`]).
+    pub fn reserved_small(&self) -> usize {
+        self.tree.lock().small
+    }
+
+    /// Memory kept for small merges: an eighth of the limit.
+    fn room(&self) -> usize {
+        self.limits.memory / 8
+    }
+
+    /// The most a natural merge is planned to reserve ([`fit_merge`]), and what large merges
+    /// hold together: the limit less the small merges' room.
+    pub fn largest(&self) -> usize {
+        self.limits.memory - self.room()
+    }
+
+    /// Whether a merge reserving `bytes` is small: at most half the small merges' room.
+    fn is_small(&self, bytes: usize) -> bool {
+        bytes <= self.room() / 2
+    }
+
+    /// Whether a merge reserving `bytes` may start now ([module docs](self)).
+    fn admits(&self, t: &Tree, bytes: usize) -> bool {
+        let (room, largest) = (self.room(), self.largest());
+        let held = t.large.saturating_add(t.unlimited);
+        if self.is_small(bytes) {
+            // Their room, and what large merges leave of theirs.
+            t.small.saturating_add(bytes) <= room.saturating_add(largest.saturating_sub(held))
+        } else {
+            // Small merges past their room hold part of the large merges' share.
+            let over = t.small.saturating_sub(room);
+            held.saturating_add(over).saturating_add(bytes) <= largest || (t.large == 0 && over == 0)
+        }
+    }
+
+    /// Counts `bytes` a merge admitted reserves.
+    fn hold(&self, t: &mut Tree, bytes: usize) {
+        if self.is_small(bytes) {
+            t.small = t.small.saturating_add(bytes);
+        } else {
+            t.large = t.large.saturating_add(bytes);
+        }
     }
 
     /// Shards waiting for an own thread or memory.
@@ -265,23 +329,18 @@ impl MergeShare {
         true
     }
 
-    fn memory_fits(&self, tree: &Tree, bytes: usize) -> bool {
-        tree.reserved.saturating_add(bytes) <= self.budget.limits.memory
-    }
-
     /// Whether [`MergeShare::try_take`] of `bytes` would succeed now.
     pub(crate) fn would_lend(&self, bytes: usize) -> bool {
         let t = self.budget.tree.lock();
-        self.fits(&t) && self.memory_fits(&t, bytes)
+        self.fits(&t) && self.budget.admits(&t, bytes)
     }
 
     /// Takes an own thread for the shard and reserves `bytes` for its merge, or queues the shard
-    /// to be woken (`wake`) when one may be free. The memory limit doesn't hold back the node's
-    /// only merging shard.
+    /// to be woken (`wake`) when one may be free. The memory limit doesn't hold back a large
+    /// merge alone among large ones, nor a small one in the small merges' room.
     pub(crate) fn try_enter(&self, bytes: usize, wake: impl FnOnce() -> bool + Send + 'static) -> bool {
         let mut t = self.budget.tree.lock();
-        let alone = t.root.merging == 0;
-        if t.root.merging >= self.budget.limits.own || !(alone || self.memory_fits(&t, bytes)) {
+        if t.root.merging >= self.budget.limits.own || !self.budget.admits(&t, bytes) {
             let payer = self.payer();
             match t.waiting.iter_mut().find(|(tok, _, _)| *tok == self.token) {
                 Some(w) => w.2 = Box::new(wake),
@@ -290,7 +349,7 @@ impl MergeShare {
             return false;
         }
         t.waiting.retain(|(tok, _, _)| *tok != self.token);
-        t.reserved = t.reserved.saturating_add(bytes);
+        self.budget.hold(&mut t, bytes);
         walk(&mut t.root, &self.path, &mut |l| l.merging += 1);
         true
     }
@@ -310,10 +369,10 @@ impl MergeShare {
     /// every level's share and the memory limit allow both.
     pub(crate) fn try_take(&self, bytes: usize) -> bool {
         let mut t = self.budget.tree.lock();
-        if !self.fits(&t) || !self.memory_fits(&t, bytes) {
+        if !self.fits(&t) || !self.budget.admits(&t, bytes) {
             return false;
         }
-        t.reserved += bytes;
+        self.budget.hold(&mut t, bytes);
         walk(&mut t.root, &self.path, &mut |l| l.extra += 1);
         true
     }
@@ -336,16 +395,29 @@ impl MergeShare {
         }
     }
 
-    /// Reserves `bytes` whatever the limit (a forced merge, bounded by its slots instead).
-    pub(crate) fn reserve(&self, bytes: usize) {
-        let mut t = self.budget.tree.lock();
-        t.reserved = t.reserved.saturating_add(bytes);
-    }
-
-    /// Gives `bytes` back. Then call [`MergeBudget::wake_waiters`] with no lock held.
+    /// Gives back `bytes` that [`MergeShare::try_enter`] or [`MergeShare::try_take`] reserved.
+    /// Then call [`MergeBudget::wake_waiters`] with no lock held.
     pub(crate) fn release(&self, bytes: usize) {
         let mut t = self.budget.tree.lock();
-        t.reserved = t.reserved.saturating_sub(bytes);
+        if self.budget.is_small(bytes) {
+            t.small = t.small.saturating_sub(bytes);
+        } else {
+            t.large = t.large.saturating_sub(bytes);
+        }
+    }
+
+    /// Reserves `bytes` whatever the limit: a forced merge (bounded by its slots instead) or one
+    /// on its caller's thread. They count against the large merges' share.
+    pub(crate) fn reserve_unlimited(&self, bytes: usize) {
+        let mut t = self.budget.tree.lock();
+        t.unlimited = t.unlimited.saturating_add(bytes);
+    }
+
+    /// Gives back what [`MergeShare::reserve_unlimited`] reserved. Then call
+    /// [`MergeBudget::wake_waiters`] with no lock held.
+    pub(crate) fn release_unlimited(&self, bytes: usize) {
+        let mut t = self.budget.tree.lock();
+        t.unlimited = t.unlimited.saturating_sub(bytes);
     }
 
     /// Waits for a forced-merge slot, held until the permit drops. Slots go to waiters by payer:
@@ -461,6 +533,39 @@ pub fn merge_bytes(docs: u64, bytes: u64, bp_ram: Option<usize>, spill: usize, h
     let bp = bp_ram.map_or(0, |ram| ram.saturating_add(docs.saturating_mul(28)));
     let writer = SPILL_STREAMS.saturating_mul(spill).min(bytes).saturating_add(hnsw);
     bp.max(writer).saturating_add(docs.saturating_mul(16))
+}
+
+/// How a merge runs within what it reserves ([`fit_merge`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MergePlan {
+    /// What it reserves ([`merge_bytes`]).
+    pub bytes: usize,
+    /// BP's postings hint and RAM budget, when it reorders.
+    pub bp: Option<(usize, usize)>,
+    /// BP was left out to fit: the merge is written in its merge order.
+    pub bp_dropped: bool,
+    /// Bytes each spill stream keeps in memory.
+    pub spill: usize,
+}
+
+/// The least a spill stream keeps in memory when a merge is fitted ([`fit_merge`]).
+pub const MIN_SPILL: usize = 1 << 20;
+
+/// Plans a merge ([`merge_bytes`]'s arguments, `bp` from [`bp_budget`] when it reorders) to
+/// reserve at most `cap` ([`MergeBudget::largest`]), with spill streams of `spill` bytes at most:
+/// the streams keep less in memory if the writer's phase doesn't fit (at least [`MIN_SPILL`]),
+/// and BP is left out if its phase doesn't. Only HNSW graphs and doc maps past `cap` can leave
+/// it over.
+pub fn fit_merge(docs: u64, bytes: u64, bp: Option<(usize, usize)>, spill: usize, hnsw: usize, cap: usize) -> MergePlan {
+    let maps = usize::try_from(docs).unwrap_or(usize::MAX).saturating_mul(16);
+    let mut spill = spill;
+    if merge_bytes(docs, bytes, None, spill, hnsw) > cap {
+        spill = (cap.saturating_sub(hnsw).saturating_sub(maps) / SPILL_STREAMS).clamp(MIN_SPILL, spill.max(MIN_SPILL));
+    }
+    // BP's phase alone: its forward index, its arrays and the doc maps.
+    let dropped = bp.is_some_and(|(_, ram)| merge_bytes(docs, 0, Some(ram), 0, 0) > cap);
+    let bp = if dropped { None } else { bp };
+    MergePlan { bytes: merge_bytes(docs, bytes, bp.map(|(_, ram)| ram), spill, hnsw), bp, bp_dropped: dropped, spill }
 }
 
 #[cfg(test)]
@@ -595,18 +700,28 @@ mod tests {
 
     #[test]
     fn extra_merges_wait_for_memory_and_own_merges_count() {
-        let b = budget(4, 8, 100);
+        // A limit of 800: small merges' room 100, a small merge 50 at most, large ones 700.
+        let b = budget(4, 8, 800);
+        assert_eq!(b.largest(), 700);
         let a = shard(&b, "p", "c", "s0");
-        enter(&a);
-        a.reserve(70); // its own merge: counted
-        assert!(!a.try_take(40), "70 + 40 is past the limit");
-        assert!(a.try_take(30));
-        assert_eq!((b.reserved(), b.lent()), (100, 1));
-        a.reserve(50);
-        assert_eq!(b.reserved(), 150, "a forced merge reserves past the limit");
-        a.release(150);
-        a.give(1);
-        assert_eq!(b.reserved(), 0);
+        assert!(a.try_enter(400, || true));
+        assert!(!a.try_take(400), "400 + 400 is past the large merges' 700");
+        assert!(a.try_take(300));
+        assert_eq!((b.reserved(), b.lent()), (700, 1));
+        assert!(!a.try_take(60), "a large one waits however little it needs");
+        assert!(a.try_take(50) && a.try_take(50), "small ones use their room");
+        assert_eq!((b.reserved(), b.reserved_small()), (800, 100));
+        a.reserve_unlimited(500);
+        assert_eq!(b.reserved(), 1300, "a forced merge reserves past the limit");
+        a.release(50);
+        assert!(a.try_take(50), "beside it the small ones keep their room");
+        a.release_unlimited(500);
+        for n in [400, 300, 50, 50] {
+            a.release(n);
+        }
+        a.give(4);
+        a.leave();
+        assert_eq!((b.reserved(), b.reserved_small()), (0, 0));
     }
 
     #[test]
@@ -669,15 +784,67 @@ mod tests {
 
     #[test]
     fn own_merges_wait_for_memory_unless_alone() {
-        let b = budget(0, 4, 100);
+        let b = budget(0, 4, 800);
         let a = shard(&b, "p1", "c", "s0");
         let z = shard(&b, "p2", "c", "s0");
-        assert!(a.try_enter(150, || true), "the node's only merging shard starts past the limit");
-        assert!(!z.try_enter(10, || true), "another waits for memory");
-        a.release(150);
+        let y = shard(&b, "p3", "c", "s0");
+        assert!(a.try_enter(1000, || true), "a large merge alone among large ones starts past the limit");
+        assert!(!z.try_enter(60, || true), "another large one waits for memory");
+        assert!(y.try_enter(50, || true), "a small one starts in the small merges' room");
+        assert_eq!(b.reserved(), 1050, "at most one large merge past the largest, plus the room");
+        a.release(1000);
         a.leave();
-        assert!(z.try_enter(10, || true));
-        assert_eq!(b.reserved(), 10);
+        b.wake_waiters();
+        assert!(z.try_enter(60, || true));
+        assert_eq!(b.reserved(), 110);
+    }
+
+    /// #2133's stall: at 34,000 docs/s one merge reserved 483-512 MiB of the node's 512 MiB and
+    /// every other merge waited for it for over 55 s, while segments went from 35 to 305. Now a
+    /// large merge planned to fit holds at most the largest reservation, and one that can't be
+    /// fitted (an HNSW graph) runs alone past it; either way the small merges arriving beside it
+    /// (on its shard's pool threads and on another shard's own thread) start and finish again and
+    /// again while it runs, within the limit, or within the large one plus the small merges' room.
+    #[test]
+    fn small_merges_run_beside_a_large_one_within_the_limit() {
+        let limit = 512 << 20;
+        let b = budget(4, 4, limit);
+        let room = limit / 8;
+        let big_shard = shard(&b, "p1", "c1", "s0");
+        let other = shard(&b, "p2", "c2", "s0");
+        // What run 1's large merge would reserve, planned to fit: its 768 MiB BP phase is left
+        // out, and the writer's is within the largest.
+        let fitted = fit_merge(5_000_000, 700 << 20, Some(bp_budget(100_000_000)), 64 << 20, 0, b.largest());
+        assert!(fitted.bp_dropped && fitted.bytes <= b.largest() && fitted.bytes > limit / 2, "{fitted:?}");
+        let small = 14 << 20; // a first-tier merge's reservation in that run
+        for (big, bound) in [(fitted.bytes, limit), (510 << 20, (510 << 20) + room)] {
+            assert!(big_shard.try_enter(big, || true));
+            let mut most = 0;
+            for _ in 0..100 {
+                // Up to 3 beside the shard's own merge (it runs `per_shard`, 4, at most).
+                let mut pool = 0;
+                while pool < 3 && big_shard.try_take(small) {
+                    pool += 1;
+                }
+                assert!(pool >= 1, "no pool merge started beside the large one ({big} reserved)");
+                assert!(other.try_enter(small, || true), "another shard's small merge waited for the large one ({big} reserved)");
+                most = most.max(b.reserved());
+                assert!(b.reserved() <= bound, "{} reserved past {bound}", b.reserved());
+                for _ in 0..pool {
+                    big_shard.release(small);
+                }
+                big_shard.give(pool);
+                other.release(small);
+                other.leave();
+                b.wake_waiters();
+            }
+            assert!(most > big, "the small merges ran beside it");
+            assert!(!other.try_enter(room, || true), "a second large merge waits for it");
+            other.forget();
+            big_shard.release(big);
+            big_shard.leave();
+            assert_eq!((b.reserved(), b.lent(), b.merging()), (0, 0, 0));
+        }
     }
 
     #[test]
@@ -770,6 +937,28 @@ mod tests {
         assert_eq!(bp_budget(1_000_000_000), (BP_MAX_BYTES / 8, BP_MAX_BYTES));
         assert_eq!(bp_budget(0), (1 << 16, 8 << 16));
         assert_eq!(hnsw_bytes(1000, 16), 1000 * (128 + 4 + 48));
+    }
+
+    #[test]
+    fn a_merge_is_fitted_to_the_largest_reservation() {
+        let docs = 1u64 << 18;
+        let maps = 16 * (1usize << 18);
+        // Fits as it is.
+        let p = fit_merge(docs, 10 << 30, Some((1 << 20, 8 << 20)), 64 << 20, 0, 1 << 30);
+        assert_eq!(p, MergePlan { bytes: (320 << 20) + maps, bp: Some((1 << 20, 8 << 20)), bp_dropped: false, spill: 64 << 20 });
+        // BP's phase past the cap: left out, the writer's fits.
+        let p = fit_merge(docs, 10 << 30, Some((64 << 20, 512 << 20)), 64 << 20, 0, 400 << 20);
+        assert!(p.bp_dropped && p.bp.is_none() && p.spill == 64 << 20 && p.bytes == (320 << 20) + maps, "{p:?}");
+        // The writer's past it too: its streams keep less in memory.
+        let p = fit_merge(docs, 10 << 30, None, 64 << 20, 0, 200 << 20);
+        assert!(p.spill < 64 << 20 && p.bytes <= 200 << 20 && !p.bp_dropped, "{p:?}");
+        // Only HNSW graphs and doc maps stay past it.
+        let p = fit_merge(docs, 10 << 30, None, 64 << 20, 300 << 20, 200 << 20);
+        assert_eq!(p.spill, MIN_SPILL);
+        assert_eq!(p.bytes, 5 * MIN_SPILL + (300 << 20) + maps);
+        // A forced merge is fitted to nothing.
+        let p = fit_merge(docs, 10 << 30, Some((64 << 20, 512 << 20)), 64 << 20, 0, usize::MAX);
+        assert!(!p.bp_dropped && p.bp.is_some());
     }
 
     #[test]
