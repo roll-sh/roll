@@ -111,7 +111,10 @@ behave alike in these places:
   never more than its interval; at least a 429's `Retry-After` (at most an hour); and the whole
   interval after a 401 or 403, since asking again soon won't change it. It never stops by itself:
   each failure goes to its error callback (each client's error carries a 429's `retryAfter`), and a
-  token given `reveal` back recovers without a restart. When the first values' callback throws,
+  token given `reveal` back recovers without a restart. A change that doesn't resolve (a link
+  down for a moment while a rotator rotates it) is such a failure: the running values stay, and
+  it's read again after the same backoff until it resolves, whether or not the digest moves again
+  (it may not when the link recovers), as `roll run --watch` does. When the first values' callback throws,
   nothing is running yet, so the next round delivers the same values again; after that, a callback
   that throws waits for the next change. Closing Java's watch (and so a Spring
   context with `roll.secrets.refresh`) starts no request once it has begun, cancels the one in
@@ -121,7 +124,7 @@ behave alike in these places:
   call to roll goes out with redirects off, whatever client the caller handed in, and the caller's
   own is never changed: Go's `HTTP` and Java's `httpClient` are copied with redirects off (Java's
   only when it follows them), TypeScript's `fetch` is called with `redirect: "manual"`, and
-  Python's urllib, Ruby's Net::HTTP and .NET's own `HttpClient` follow none. A 301, 302, 303, 307
+  Python's http.client, Ruby's Net::HTTP and .NET's own `HttpClient` follow none. A 301, 302, 303, 307
   or 308 is the client's error with the code `redirect`, naming the status and nothing of the
   body (a browser's opaque redirect is status 0): set the API's URL to where it points. .NET can't
   change an `HttpClient` from outside, so one passed in `RollSecretsOptions.HttpClient` must be
@@ -154,7 +157,7 @@ behave alike in these places:
   | --- | --- |
   | `roll` (the CLI, `roll run`, `roll agent up`) | `--insecure-http`, or `ROLL_INSECURE_HTTP=1` |
   | TypeScript (`@roll/secrets`) | `insecureHttp: true`, or `ROLL_INSECURE_HTTP=1` |
-  | Go (`sdk/go/secrets`) | `Client.InsecureHTTP`, or `ROLL_INSECURE_HTTP=1` |
+  | Go (`sdk/go/secrets`) | `Client.InsecureHTTP` (a login's: `secrets.LoginInsecureHTTP()`), or `ROLL_INSECURE_HTTP=1` |
   | Python (`roll_secrets`) | `insecure_http=True` (`Client`, `login_with_identity`), or `ROLL_INSECURE_HTTP=1` |
   | Java | `Builder.insecureHttp(true)`, or `ROLL_INSECURE_HTTP=1` |
   | .NET | `RollSecretsOptions.InsecureHttp`, or `ROLL_INSECURE_HTTP=1` |
@@ -174,15 +177,27 @@ behave alike in these places:
   kind only (never the URL's token or a value), so `except SecretsError: use_cached()` holds in an
   outage. A read (a GET) that got no answer or a 5xx is tried again `retries` times (2 by default,
   0 for none; Go's `Retries`: 0 is the default, negative none) after 250 ms and then 500 ms, with
-  jitter; never a write, and never a 4xx. A 2xx whose body doesn't parse (a proxy's page, a body
-  cut short) is the client's error too, status 0 and the code `invalid`, with no cause: a JSON
-  parser's error can quote the body (Ruby's message, Python's `.doc`, V8's `SyntaxError`, a byte
-  or a number in Go's), so it's dropped, never wrapped.
+  jitter; never a write, and never a 4xx. A body that stops short of its length (the connection
+  cut) is no answer too (`io`, and a read is tried again), and one over 16 MiB fails. A 2xx whose
+  body doesn't parse (a proxy's page) is the client's error too, status 0 and the code `invalid`,
+  with no cause: a JSON parser's error can quote the body (Ruby's message, Python's `.doc`, V8's
+  `SyntaxError`, a byte or a number in Go's), so it's dropped, never wrapped. Every request has a
+  timeout, a long poll's wait on top: TypeScript's `timeoutMs` (30 s; 0 for none), Python's and
+  Ruby's `timeout` (30 s), Java's and .NET's 30 s, Go's `HTTP` client's (60 s by default). A
+  login's options in Go (`secrets.LoginHTTP(h)`, `secrets.LoginInsecureHTTP()`) apply to the login
+  and every renewal.
+- **Connections are kept.** TypeScript's `fetch` and the Go, Java and .NET clients keep
+  connections to roll open between requests; Python (http.client) and Ruby (Net::HTTP) keep one
+  per client and thread, reopened after an error or once the server closed it, through the proxy
+  the environment names (`HTTPS_PROXY`, `NO_PROXY`), so a watch's long polls and a service's reads
+  pay one TLS handshake, not one each. Against a fake rolld on loopback (300 reads in a row):
+  Python 0.92 → 0.43 ms a read in plain http and 3.7 → 0.49 ms over TLS; Ruby 1.4 → 0.24 ms and
+  6.8 → 0.31 ms.
 - **Leases.** `renew` (`Renew`, `RenewAsync`) pushes a dynamic credential's lease out; `revoke`
   (`Revoke`, `RevokeAsync`) ends it now (`DELETE …/leases/{id}`), for a consumer that's done with
   it before its TTL. The Lambda extension revokes its sandbox's leases at SHUTDOWN.
 - **Printed, a `Values` names its keys only.** Go's `String`/`GoString`/`Format`/`LogValue`,
-  Python's `__repr__`, Java's `toString`, .NET's and Ruby's `inspect`, and TypeScript's
+  Python's `__repr__`, Java's `toString`, .NET's `ToString`, Ruby's `inspect`, and TypeScript's
   `toString`, `toJSON` and `util.inspect` say `Values{keys: […], problems: n, leases: n}`, so a
   logged or stringified answer never carries a value; the values are read through `values`.
 
@@ -323,7 +338,11 @@ do. It speaks the same HTTP API as the CLI and the clients, with a roll token or
   secret is in the state (sensitive). Any change replaces it, and destroying it revokes it.
 - **`roll_machine_client`** is roll-access's: a machine client that signs in with CI's own OIDC
   token or a public key, never a secret (docs/permissions.md, "Machine clients"). It needs the operator's token.
-- **`data.roll_secrets_values`** is an environment's resolved values, for another provider.
+- **`data.roll_secrets_values`** is an environment's resolved values, for another provider. It
+  never issues a dynamic credential (`dynamic=false`): each plan and refresh would issue one, kept
+  in the state with nothing to renew or revoke it. Those keys are left out and named in
+  `dynamic_keys`; the ephemeral `roll_secrets_values` reads them (`dynamic = true`, revoked when the
+  run ends).
 - **What a project registers itself**: **`roll_secrets_ca`** (domains, `allow_ip`, `max_days`; the
   CA's `certificate` out), **`roll_secrets_ssh_ca`** (principals, host domains; its `public_key` and
   `known_hosts` out), **`roll_secrets_transit_key`** (an encryption key, with `deletion_protection` on by
@@ -459,7 +478,12 @@ id-token: write`. A job using it: [GitHub Actions](secrets/platforms.md#github-a
   space-separated, any case) exports one anyway. GitHub's runner refuses `NODE_OPTIONS` from `GITHUB_ENV` itself since 2.309.0
   ([changelog](https://github.blog/changelog/2023-10-05-github-actions-node_options-is-now-restricted-from-github_env/)).
   The step's outputs (`export: false`) steer nothing and get every value.
-- No dependencies: Node's own `fetch`, nothing to bundle or audit.
+- No dependencies: Node's own `fetch`, nothing to bundle or audit. No call to roll follows a
+  redirect (`redirect: "manual"`): a 3xx fails the step naming the status, so the job's OIDC token
+  goes nowhere else ("No client follows a redirect").
+- **Dynamic credentials are left out** (`dynamic=false`) and named, as Ansible and the CSI provider
+  read: each read issues one, and nothing would revoke it when the job ends. `dynamic: true` reads
+  them; each then works until its lease's TTL.
 - **`client-id: mcl_…`** signs the job in to roll for any product as a trusted machine client
   (docs/permissions.md, "Machine clients": `roll token client create --github owner/repo`), with
   the same OIDC token, and exports that token, masked first, as `ROLL_TOKEN`; with an
@@ -586,7 +610,12 @@ Three ways, as the best products offer (the steps for each, and a sidecar agent:
   `spec.rolloutRestart` names the Deployments, StatefulSets and DaemonSets that read the Secret: a change restarts them (`kubectl rollout
   restart`'s annotation), each one that opts in with a `roll.sh/restart-on` annotation naming the
   RollSecret (so a RollSecret's author can't restart a workload that didn't ask). One that couldn't
-  be restarted waits in `status.pendingRestarts` and is tried again on every pass.
+  be restarted waits in `status.pendingRestarts` and is tried again on every pass. The operator
+  never reads a dynamic credential (`dynamic=false`): each read would issue one, and its lease ends
+  at its TTL without moving the digest, so the Secret (and pods' environment, until they restart)
+  would hold a dead credential with nothing saying so. Those keys are left out of the Secret, named
+  in `status.dynamicKeys` and in a Warning event (`DynamicKeysLeftOut`); a pod reads them itself (the
+  CSI provider with `dynamic: "true"`, or a client).
 - **Push (the `kubernetes` sync)**: roll writes a Secret with credentials for the cluster it holds,
   sealed. For clusters roll can reach and the operator can't run in.
 

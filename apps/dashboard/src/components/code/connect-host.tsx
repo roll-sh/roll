@@ -268,7 +268,11 @@ export function ReplaceToken({ owner, connection: c, onReplaced, onCancel }: { o
         value={token}
         onChange={setToken}
         placeholder={cred.placeholder}
-        hint={who ? `It must act as ${who}, as the old one did, so its repositories stay where they are.` : "Its repositories stay connected, so it must reach each of them as the old one did."}
+        hint={
+          (who ? `It must act as ${who}, as the old one did, so its repositories stay where they are.` : "Its repositories stay connected, so it must reach each of them as the old one did.") +
+          // GitLab makes a new bot for every access token: only a rotated one is the same account.
+          (c.kind === "gitlab" ? " For a project or group access token, rotate it on GitLab: a new one has a new bot." : "")
+        }
       />
       {error && <Problem>{error}</Problem>}
       <div className="flex items-center gap-2">

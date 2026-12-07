@@ -33,6 +33,11 @@ spec:
   owner's finalizers. Without it no Secret is made there, and every status says 403. A role of
   your own needs the same rule.
 - Values that don't resolve leave the Secret as it was, and the status names the key.
+- Dynamic credentials are never read (`dynamic=false`): each read would issue one, and its lease
+  ends at its TTL without moving the digest, so the Secret would hold a dead credential. They're
+  left out of the Secret and named in `status.dynamicKeys` and a Warning event
+  (`DynamicKeysLeftOut`). Read them in the pod (the CSI provider with `dynamic: "true"`, or a
+  client).
 - **What reads it restarts when it changes**, as Infisical's reload annotation and Vault Secrets
   Operator's `rolloutRestartTargets` do: `spec.rolloutRestart: [{kind: Deployment, name: web}]`
   (Deployments, StatefulSets and DaemonSets of the RollSecret's namespace) get a new
