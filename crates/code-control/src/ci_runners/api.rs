@@ -276,7 +276,9 @@ async fn claim(State(code): S, Path((job, attempt)): Path<(String, String)>, hea
     // The claiming process's own key: this attempt's values are sealed to it, whatever another
     // process with the same token said elsewhere.
     let body: agent_proto::ci::Claim = small_body(req).await?;
-    if body.seal_key.is_empty() || body.seal_key.len() > 64 {
+    // Checked whole before the claim: a key nothing can be sealed to never gets the attempt's
+    // values read for it (an audited read), and never costs the job an attempt.
+    if body.seal_key.len() > 64 || agent_proto::seal::check_public(&body.seal_key).is_err() {
         return Err(Error::Invalid("seal_key is the claiming process's public key (base64url, 32 bytes)".into()));
     }
     // The run waits on this node (on a cluster, the repo's owner): without it, nobody will read
@@ -403,8 +405,9 @@ async fn ended(State(code): S, Path((job, attempt)): Path<(String, String)>, hea
 /// 2. its runner's budget (429);
 /// 3. a place for the answer, on the node and among its owner's (503: a slow or stalled reader
 ///    of one owner never holds up another's beyond the owner's few places);
-/// 4. a permit to pack (503), held by the pack itself for as long as it runs, whatever the caller
-///    does: the work tree is leased only while it's packed, into a file of its own;
+/// 4. its owner's turn to pack and a permit to pack (503 each: one owner never holds every
+///    permit), held with the answer's place by the pack itself for as long as it runs, whatever
+///    the caller does: the work tree is leased only while it's packed, into a file of its own;
 /// 5. the fetch itself ([`store::MAX_TREE_FETCHES`] per attempt, taken in the write that checks
 ///    the grant again).
 ///
@@ -424,6 +427,9 @@ async fn tree(State(code): S, Path((job, attempt)): Path<(String, String)>, head
     let Some(slot) = code.ci_runners.answer(&cfg, &j.owner_id) else {
         return Ok(slow_down_503());
     };
+    let Some(turn) = code.ci_runners.pack(&cfg, &j.owner_id) else {
+        return Ok(slow_down_503());
+    };
     let Ok(permit) = code.ci_runners.trees(&cfg).try_acquire_owned() else {
         return Ok(slow_down_503());
     };
@@ -438,17 +444,19 @@ async fn tree(State(code): S, Path((job, attempt)): Path<(String, String)>, head
     });
     tokio::fs::create_dir_all(&dir).await.map_err(|e| Error::Internal(e.into()))?;
     let checkout = code.checkout(&j.repo_id, &cs).await.map_err(Error::Internal)?;
-    // The pack owns its permit and the lease: a caller that goes away mid-pack frees neither until
-    // the pack is done, so packs on the node never pass `tree_builds`.
-    let packing = tokio::task::spawn_blocking(move || -> anyhow::Result<tempfile::NamedTempFile> {
-        let _permit = permit;
+    // The pack owns its permit, its owner's turn, the answer's place and the lease: a caller that
+    // goes away mid-pack frees none of them until the pack is done. So packs on the node never
+    // pass `tree_builds`, an owner's never pass its turns, and a file being written for nobody
+    // still counts among the answers held (the disk bound).
+    let packing = tokio::task::spawn_blocking(move || -> anyhow::Result<(tempfile::NamedTempFile, super::AnswerSlot)> {
+        let (_permit, _turn) = (permit, turn);
         let mut f = tempfile::Builder::new().prefix("tree-").tempfile_in(&dir)?;
         roll_fetch::pack(std::io::BufWriter::new(f.as_file_mut()), &Default::default(), Some(checkout.path()), roll_fetch::Limits::default())?;
         drop(checkout);
-        Ok(f)
+        Ok((f, slot))
     });
-    let file = match tokio::time::timeout_at(deadline, packing).await {
-        Ok(Ok(Ok(f))) => f,
+    let (file, slot) = match tokio::time::timeout_at(deadline, packing).await {
+        Ok(Ok(Ok(packed))) => packed,
         Ok(Ok(Err(e))) => return Err(Error::Internal(e)),
         Ok(Err(e)) => return Err(Error::Internal(e.into())),
         Err(_) => return Err(Error::Unavailable("packing the tree took past its deadline".into())),

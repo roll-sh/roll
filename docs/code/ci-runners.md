@@ -37,7 +37,8 @@ check to a runner when its repository enabled one.
    over and the first one stops for good (it says so), whichever roll nodes their links reach:
    on the same node at once, on another node at the older link's next ping (within 20 s). Jobs
    either process already claimed still finish (each attempt's values are sealed to the process
-   that claimed it); those of the one that stops are torn down and run again. Two with the same
+   that claimed it); those of the one that stops are torn down: each ends as roll's failure (its lease lost), retried as
+   any of roll's own failures is. Two with the same
    token and `--state` refuse to share it (`<state>/<runner id>.lock`). Several runners may share
    a `--state`: each keeps its jobs under its own id.
 
@@ -239,7 +240,7 @@ A runner can make roll do only so much, whatever it sends: past a limit roll ans
 | A runner's renewals | a budget of their own: 5 a second per node, 20 at once (429), so busy jobs' output never starves a lease |
 | A runner's output | 4 MiB a second per node, 16 MiB at once (429); 1 MiB per call |
 | A job's output sent by a runner | 64 MiB (the log keeps 16 MiB) |
-| A job's tree | fetched at most twice per attempt (once, and once more after a failed transfer); nothing is spent before the attempt's grant is checked; packed to a file with the work tree leased only while it's packed (2 packs at once per node, each holding its permit until it's done whatever the caller does), then streamed from that file; 2 GiB, 1,000,000 entries (code-git's limits) |
+| A job's tree | fetched at most twice per attempt (once, and once more after a failed transfer); nothing is spent before the attempt's grant is checked; packed to a file with the work tree leased only while it's packed (2 packs at once per node and 1 per owner, each holding its permit, its owner's turn and its answer's place until it's done whatever the caller does), then streamed from that file; 2 GiB, 1,000,000 entries (code-git's limits) |
 | Tree answers held at once (a packed file, then its stream) | 4 per node, 2 per owner (503 past either); each ends, its file deleted, when it's read, abandoned, or 10 minutes after it began (a stalled reader's answer ends in an error). **Disk:** at most 4 × 2 GiB = 8 GiB of packed trees per node, of which one owner (however many runners it registers) holds at most 2 × 2 GiB = 4 GiB |
 | What a runner says about why a job couldn't run | 4 KiB read, masked, 500 characters kept on the run, never in the job's row |
 | Secrets environments a runner may receive per repository | 20 |

@@ -237,14 +237,21 @@ pub(crate) fn forget_repo(c: &Conn<'_>, repo_id: &str) -> code_sql::Result<()> {
 /// A runner leaves the jobs still waiting for it (of `repo`, or all), in the caller's write: a job
 /// left with no runner is given up at once (its run stops waiting and is roll's failure).
 fn leave_waiting(c: &Conn<'_>, runner: &str, repo: Option<&str>) -> code_sql::Result<()> {
+    // Only the jobs that waited for this runner are looked at (by the relation's index), never
+    // every waiting job: the ones it alone could take are lost, then it leaves them all.
+    const ALONE: &str = "UPDATE ci_runner_jobs SET state = 'lost' WHERE state = 'waiting' \
+                         AND id IN (SELECT job_id FROM ci_runner_job_runners WHERE runner_id = ?) \
+                         AND NOT EXISTS (SELECT 1 FROM ci_runner_job_runners r WHERE r.job_id = ci_runner_jobs.id AND r.runner_id <> ?)";
     match repo {
-        Some(r) => c.execute("DELETE FROM ci_runner_job_runners WHERE runner_id = ? AND job_id IN (SELECT id FROM ci_runner_jobs WHERE repo_id = ?)", params![runner, r])?,
-        None => c.execute("DELETE FROM ci_runner_job_runners WHERE runner_id = ?", [runner])?,
-    };
-    c.execute(
-        "UPDATE ci_runner_jobs SET state = 'lost' WHERE state = 'waiting' AND NOT EXISTS (SELECT 1 FROM ci_runner_job_runners r WHERE r.job_id = ci_runner_jobs.id)",
-        (),
-    )?;
+        Some(r) => {
+            c.execute(&format!("{ALONE} AND repo_id = ?"), params![runner, runner, r])?;
+            c.execute("DELETE FROM ci_runner_job_runners WHERE runner_id = ? AND job_id IN (SELECT id FROM ci_runner_jobs WHERE repo_id = ?)", params![runner, r])?;
+        }
+        None => {
+            c.execute(ALONE, params![runner, runner])?;
+            c.execute("DELETE FROM ci_runner_job_runners WHERE runner_id = ?", [runner])?;
+        }
+    }
     Ok(())
 }
 
@@ -594,13 +601,13 @@ pub fn tree_grant(db: &code_sql::Db, id: &str, attempt: i64, grant_hash: &str) -
 }
 
 /// Give up a claimed or started attempt this runner holds (its start failed): only that attempt,
-/// never another's.
-pub fn give_up(db: &code_sql::Db, id: &str, attempt: i64, runner: &str) -> code_sql::Result<()> {
-    db.execute(
+/// never another's. Whether it was still this runner's to give up.
+pub fn give_up(db: &code_sql::Db, id: &str, attempt: i64, runner: &str) -> code_sql::Result<bool> {
+    let n = db.execute(
         "UPDATE ci_runner_jobs SET state = 'lost', grant_hash = NULL WHERE id = ? AND attempt = ? AND runner_id = ? AND state IN ('claimed', 'running')",
         params![id, attempt, runner],
     )?;
-    Ok(())
+    Ok(n == 1)
 }
 
 /// One fetch of a live attempt's tree, taken in the same statement that checks its grant: the

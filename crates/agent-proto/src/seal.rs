@@ -43,6 +43,18 @@ pub fn seal_with(public: &str, context: &str, key: &str) -> Result<SealedSecret,
     Ok(SealedSecret { v: SEAL_VERSION, epk: B64.encode(epk), nonce: B64.encode(nonce), ct: B64.encode(ct) })
 }
 
+/// Whether `public` (base64url) is a key a box can be sealed to: 32 bytes, and not a low-order
+/// point (whose shared secret is all zero, whatever the other half). What [`seal_with`] refuses,
+/// said before anything is read to seal.
+pub fn check_public(public: &str) -> Result<(), String> {
+    let public: [u8; 32] = B64.decode(public).ok().and_then(|b| b.try_into().ok()).ok_or("a seal key is 32 bytes, base64url")?;
+    // Every clamped scalar is a multiple of the cofactor: a low-order point times any is zero.
+    if MontgomeryPoint(public).mul_clamped([0x42; 32]).to_bytes().iter().all(|b| *b == 0) {
+        return Err("that isn't a seal key".into());
+    }
+    Ok(())
+}
+
 /// A key pair for `roll-seal-v1` boxes: the secret half and its public half (base64url), as a
 /// CI runner makes one per process (never written anywhere).
 pub fn key_pair() -> (Zeroizing<[u8; 32]>, String) {
@@ -73,6 +85,15 @@ mod tests {
     #[test]
     fn a_box_opens_only_with_its_key_and_context() {
         let (secret, public) = super::key_pair();
+        assert!(super::check_public(&public).is_ok());
+        // What sealing refuses, the check refuses first: a short key, and a low-order point.
+        for bad in ["", "AAAA", &super::B64.encode([0u8; 32]), &super::B64.encode({
+            let mut one = [0u8; 32];
+            one[0] = 1;
+            one
+        })] {
+            assert!(super::check_public(bad).is_err() && super::seal_with(bad, "ci-job:cij_1:1", "s3cret").is_err(), "{bad:?}");
+        }
         let sealed = super::seal_with(&public, "ci-job:cij_1:1", "s3cret").unwrap();
         assert_eq!(super::open_with(&secret, "ci-job:cij_1:1", &sealed).unwrap().as_slice(), b"s3cret");
         assert!(super::open_with(&secret, "ci-job:cij_1:2", &sealed).is_err(), "another attempt's context");

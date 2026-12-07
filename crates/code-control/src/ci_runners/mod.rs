@@ -60,6 +60,9 @@ pub struct RunnerConfig {
     /// runners: each holds a file of up to 2 GiB until it's read or its deadline passes.
     pub tree_answers: usize,
     pub tree_answers_per_owner: usize,
+    /// Trees one owner's runners may have packing at once on a node, under `tree_builds`: one
+    /// owner's large trees never hold every pack.
+    pub tree_builds_per_owner: usize,
     /// How long one tree answer may take, packing and streaming: past it the body ends and its
     /// file goes, however slowly it's read.
     pub tree_answer_deadline: Duration,
@@ -82,6 +85,7 @@ impl Default for RunnerConfig {
             tree_builds: 2,
             tree_answers: 4,
             tree_answers_per_owner: 2,
+            tree_builds_per_owner: 1,
             tree_answer_deadline: Duration::from_secs(600),
             calls_per_sec: 20,
             renews_per_sec: 5,
@@ -107,6 +111,26 @@ struct Budget {
 pub(crate) struct Answers {
     total: usize,
     by_owner: HashMap<String, usize>,
+    /// Packs running, per owner.
+    packing: HashMap<String, usize>,
+}
+
+/// One owner's turn to pack a tree on this node, given back when the pack ends.
+pub(crate) struct PackTurn {
+    answers: Arc<Mutex<Answers>>,
+    owner: String,
+}
+
+impl Drop for PackTurn {
+    fn drop(&mut self) {
+        let mut a = self.answers.lock();
+        if let Some(n) = a.packing.get_mut(&self.owner) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                a.packing.remove(&self.owner);
+            }
+        }
+    }
 }
 
 /// One tree answer's place ([`Runners::answer`]): given back when it's dropped (the answer read,
@@ -220,6 +244,17 @@ impl Runners {
         a.total += 1;
         *a.by_owner.entry(owner.to_string()).or_insert(0) += 1;
         Some(AnswerSlot { answers: self.answers.clone(), owner: owner.to_string() })
+    }
+
+    /// `owner`'s turn to pack a tree here, when it has one free. Asked for after its answer's
+    /// place, so the map holds no more owners than there are places.
+    pub(crate) fn pack(&self, cfg: &RunnerConfig, owner: &str) -> Option<PackTurn> {
+        let mut a = self.answers.lock();
+        if a.packing.get(owner).copied().unwrap_or(0) >= cfg.tree_builds_per_owner.max(1) {
+            return None;
+        }
+        *a.packing.entry(owner.to_string()).or_insert(0) += 1;
+        Some(PackTurn { answers: self.answers.clone(), owner: owner.to_string() })
     }
 
     /// Whether a link of `runner` may open here now ([`RECONNECT_EVERY`]).
@@ -457,8 +492,15 @@ impl Code {
                         let _ = reply.send(Err(Error::Conflict("this attempt was given up before it started".into())));
                     }
                     Err(Startless::Couldnt(cause, about, why)) => {
-                        let _ = store::give_up(self.db.sql(), &row.id, attempt, &runner.id);
+                        let held = store::give_up(self.db.sql(), &row.id, attempt, &runner.id).unwrap_or(true);
                         let _ = reply.send(Err(Error::Conflict("the job can't start".into())));
+                        // Its attempt was given up while it started and isn't its own any more:
+                        // another runner may hold the job, and ending the run here would cancel
+                        // that one's attempt in this one's name. The run waits on; whoever holds
+                        // it next meets the same failure as its own.
+                        if !held {
+                            continue;
+                        }
                         return Dispatched::Couldnt { cause, about, why, runner: Some(RanOn { id: runner.id, name: runner.name }) };
                     }
                 },
