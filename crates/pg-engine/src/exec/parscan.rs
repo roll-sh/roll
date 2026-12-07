@@ -3091,6 +3091,9 @@ pub struct ParScan {
     /// The scan's probe's keys (`Decode::keyed`), for the rows its fills passed over by them
     /// (`trailing`).
     keyed: Option<Arc<KeySet>>,
+    /// Its rows are made of some columns alone, a batch in one vector (`Decode::proj`,
+    /// `run_rows_proj`): `next_flat` can hand the batches out whole.
+    flat: bool,
 }
 
 /// What an inline scan's chunks run with (a worker's own state, `work`).
@@ -3288,6 +3291,13 @@ fn run_rows<'d>(
         true => run_rows_passed(scan, out, d, stopped, scratch, lazy),
         false => run_rows_in::<false>(scan, out, d, stopped, scratch, lazy, held),
     }
+}
+
+/// Whether a scan decoding by `d` sends its rows as `Msg::Flat` batches (`run_rows`'s first
+/// case, for a store without column blocks, which `ScanNode::projects` has checked) and
+/// nothing else: no aggregation in parts, no pipeline stage.
+fn makes_flat(d: &Decode) -> bool {
+    d.spec.is_none() && d.stages.is_empty() && d.proj.as_ref().is_some_and(|cols| proj_keys(d, cols.len()).is_some())
 }
 
 /// The places, in a row of `Decode::proj`'s `width` columns, of the values the scan computes
@@ -4181,6 +4191,7 @@ impl ParScan {
         let rx = Arc::new(Mutex::new(rx));
         let d = Arc::new(d);
         let keyed = d.keyed.clone();
+        let flat = makes_flat(&d);
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tail_tx, tail) = match d.spec.as_ref().is_some_and(|s| s.unordered) {
             true => {
@@ -4221,6 +4232,7 @@ impl ParScan {
             inline: None,
             tail,
             keyed,
+            flat,
         };
         let ahead = workers.len() * AHEAD + 1;
         p.workers = workers;
@@ -4237,6 +4249,7 @@ impl ParScan {
         INLINE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let lazy = LazyBuf::new(&d);
         let keyed = d.keyed.clone();
+        let flat = makes_flat(&d);
         ParScan {
             pending: scans.into(),
             results: VecDeque::new(),
@@ -4250,6 +4263,7 @@ impl ParScan {
             inline: Some(Box::new(Inline { cur: None, d: Arc::new(d), scratch: Default::default(), lazy, batch: RowBatch::default() })),
             tail: None,
             keyed,
+            flat,
         }
     }
 
@@ -4322,6 +4336,89 @@ impl ParScan {
                 Ok(Msg::Flat(vals, width, over)) => self.batch = rows_of(vals, width as usize, over).into_iter(),
                 Ok(Msg::Seg(Seg::Part(p))) => return Ok(Some(Piece::Part(p))),
                 Ok(Msg::Seg(Seg::Rows(rows))) => self.seg = rows.into_iter(),
+                Ok(Msg::Err(e)) => {
+                    self.results.clear();
+                    self.pending.clear();
+                    if let Some(i) = &mut self.inline {
+                        i.cur = None;
+                    }
+                    return Err(e);
+                }
+                Ok(Msg::Done(read, skipped)) => {
+                    self.skipped += skipped as usize;
+                    SKIPPED.fetch_add(skipped as u64, std::sync::atomic::Ordering::Relaxed);
+                    self.carry += read;
+                    self.results.pop_front();
+                    self.hand_out();
+                }
+                Err(_) => return Err(internal("a parallel scan worker stopped")),
+            }
+        }
+    }
+}
+
+impl ParScan {
+    /// Whether the scan's rows come as batches `next_flat` hands out whole.
+    pub fn flat(&self) -> bool {
+        self.flat
+    }
+
+    /// The next batch of the scan's rows as its chunk's reader made it: their values side by
+    /// side in one vector, the rows' width, and the rows read for it (its own and those read
+    /// besides), none made a vector of its own (`next_piece` makes each one, `rows_of`).
+    /// None: the scan's end. For a scan whose rows are made of some columns alone
+    /// (`flat`), read whole by a node that takes every batch so from the first
+    /// (`Node::next_flat`).
+    pub fn next_flat(&mut self) -> Result<Option<(Vec<Value>, usize, u32)>> {
+        if !self.flat {
+            return Err(internal("a scan that doesn't make batches was asked for one"));
+        }
+        loop {
+            if self.results.is_empty()
+                && let Some(i) = &mut self.inline
+            {
+                // (As `next_piece`: a slice of the chunk at a time.)
+                let Inline { cur, d, scratch, lazy, batch } = &mut **i;
+                if cur.is_none() {
+                    *cur = self.pending.pop_front();
+                    batch.clear();
+                }
+                if let Some(c) = cur {
+                    let (out, rx) = channel();
+                    self.results.push_back(rx);
+                    let mut rd = Reader::new(c, batch, INLINE_SLICE).for_decode(d);
+                    run_rows(&mut rd, out, d, &|| false, scratch, lazy, None);
+                    let done = rd.done;
+                    drop(rd);
+                    if done {
+                        *cur = None;
+                    }
+                }
+            }
+            let Some(rx) = self.results.front() else {
+                return Ok(None);
+            };
+            match rx.recv() {
+                Ok(Msg::Flat(vals, width, over)) => {
+                    let width = (width as usize).max(1);
+                    let read = (vals.len() / width) as u32 + over + std::mem::take(&mut self.carry);
+                    return Ok(Some((vals, width, read)));
+                }
+                // (Rows made one by one after all: side by side here.)
+                Ok(Msg::Rows(rows)) => {
+                    let Some(width) = rows.first().map(|r| r.0.len().max(1)) else { continue };
+                    let mut read = std::mem::take(&mut self.carry);
+                    let mut vals = Vec::with_capacity(rows.len() * width);
+                    for (row, lvl, _, rd) in rows {
+                        if row.len() != width || lvl != 0 {
+                            return Err(internal("a scan's batch has rows of several widths"));
+                        }
+                        read += rd;
+                        vals.extend(row);
+                    }
+                    return Ok(Some((vals, width, read)));
+                }
+                Ok(Msg::Seg(_)) => return Err(internal("a scan read by batches sent an aggregation's parts")),
                 Ok(Msg::Err(e)) => {
                     self.results.clear();
                     self.pending.clear();

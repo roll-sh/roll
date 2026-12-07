@@ -7026,6 +7026,34 @@ impl Node for ScanNode {
         self.par.as_mut().map_or(0, |p| std::mem::take(&mut p.skipped))
     }
 
+    fn has_flat(&self) -> bool {
+        self.par.as_ref().is_some_and(|p| p.flat()) && self.plan.filter.is_none() && self.plan.limit.is_none()
+    }
+
+    /// (A parallel scan's batch whole, counted where `next_par` counts its rows: the rows
+    /// read once a batch, the scan's end as there.)
+    fn next_flat(&mut self, ctx: &ExecCtx) -> Result<Option<(Vec<Value>, usize)>> {
+        ctx.check()?;
+        let Some(par) = self.par.as_mut() else {
+            return Err(crate::error::internal("a scan without batches was asked for one"));
+        };
+        match par.next_flat()? {
+            Some((vals, width, read)) => {
+                self.count_read(read as i64, ctx);
+                self.emitted += vals.len() / width;
+                Ok(Some((vals, width)))
+            }
+            None => {
+                let n = par.trailing() as i64;
+                self.count_read(n, ctx);
+                self.count_ios_vis(ctx);
+                // (A modelled heap's pages, as the serial scan's end prunes them.)
+                self.prune_to(self.nblocks, ctx);
+                Ok(None)
+            }
+        }
+    }
+
     fn next_item(&mut self, ctx: &ExecCtx) -> Result<Option<super::pipe::Item>> {
         if self.par.is_some() {
             return self.next_par(ctx);
