@@ -9094,7 +9094,7 @@ isn't in the workspace is 404.
 | `GET /environments/{env}/folder-policies` | | `FolderPolicy[]` |
 | `PUT /environments/{env}/folder-policies?path=` | `{approvals?, approvers?, approval_ttl_days?}` | `FolderPolicy` (`admin`: a standing admin's signed-in session or the operator, any other token or a call through roll's MCP server 403 `needs_session`; `approval_ttl_days` 1–30, kept when absent, 7 for a new policy) |
 | `DELETE /environments/{env}/folder-policies?path=` | | 204; 404 when the folder has none (`admin`, as `PUT`) |
-| `GET /environments/{env}/folders?path=` | | `{path, folders: Folder[]}` |
+| `GET /environments/{env}/folders?path=` | | `{path, folders: Folder[], can: Action[]}` (`can`: of `read`, `reveal`, `write`, `delete` and `admin`, what the caller may do in the folder, or be asked for at the gate (`ask`); a rule limited to some keys counts. The dashboard offers only these; every request is still decided on its own) |
 | `POST /environments/{env}/folders` | `{path}` | 201 `Folder` |
 | `DELETE /environments/{env}/folders?path=&retire_now=` | | `{change: Change \| null}` (`retire_now=true`: every key's, as a delete's; other people's personal values under it go too, but `keys` counts only shared keys and the caller's own, and `change` is `null` when it deleted only others', as the change view shows it) |
 | `GET /environments/{env}/imports?path=` | | `Import[]` |

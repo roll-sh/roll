@@ -2,7 +2,7 @@ import { AtSign, BadgeCheck, Braces, Check, Clock, Copy, CornerDownRight, Eye, E
 import { useReducedMotion } from "@roll/brand";
 import { agoMs } from "@/lib/time";
 import { useWorkspace } from "@/lib/workspace-store";
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { ROLL_API } from "@/lib/roll-api";
 import type { AuditEntry, Cell, Link, Problem, Secret, Totp } from "@/lib/secrets-api";
 import { KIND_ICON } from "../workspace/kind";
@@ -65,6 +65,36 @@ export function useLoad<T>(load: () => Promise<T>, deps: unknown[]) {
   const set = (data: T) => setState({ data, error: null, loading: false });
   return { ...state, reload, set };
 }
+
+/** How many rows a long list mounts at first, and adds each time its end nears the view. */
+export const ROW_PAGE = 200;
+
+/**
+ * A long list's rows, mounted a page at a time (thousands of keys): `ROW_PAGE` at first, a page
+ * more each time `sentinel` (put after the rows) comes within 1,000px of its scroller's view, and
+ * at least `upTo` (a row to scroll to). Back to one page when `reset` changes (a new filter), never
+ * on a reload, so a write doesn't move the list under the pointer. Mounted rows keep
+ * `content-visibility: auto` (`offscreenRow`), so those out of view cost no layout or paint.
+ */
+export function useRowWindow(total: number, reset: string, upTo = 0) {
+  const [state, setState] = useState({ reset, limit: ROW_PAGE });
+  const limit = Math.max(state.reset === reset ? state.limit : ROW_PAGE, upTo + 1);
+  const sentinel = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    const el = sentinel.current;
+    if (!el || limit >= total) return;
+    // The nearest scroller is the root: a margin on the viewport alone stops at its clip.
+    let root: HTMLElement | null = el.parentElement;
+    while (root && !/(auto|scroll)/.test(getComputedStyle(root).overflowY)) root = root.parentElement;
+    const io = new IntersectionObserver((es) => es.some((e) => e.isIntersecting) && setState({ reset, limit: limit + ROW_PAGE }), { root, rootMargin: "1000px 0px" });
+    io.observe(el);
+    return () => io.disconnect();
+  }, [limit, total, reset]);
+  return { limit, sentinel: limit < total ? <div ref={sentinel} aria-hidden className="h-px" /> : null };
+}
+
+/** A list row the browser may skip laying out and painting while it's out of view (its last size kept). */
+export const offscreenRow = "[content-visibility:auto] [contain-intrinsic-size:auto_36px]";
 
 /** An API error where it happened, never swallowed; dismissable when `onDismiss` is given. */
 export function ErrorNote({ error, onDismiss, className = "" }: { error: string | null; onDismiss?: () => void; className?: string }) {
@@ -273,6 +303,9 @@ export function ApprovalMark({ approval }: { approval: NonNullable<AuditEntry["a
   );
 }
 
+/** Why a control is off: the caller's access here doesn't take it (the folder's `can`). */
+export const notOffered = (what: string) => `Your access here doesn't include ${what}`;
+
 /** How long a revealed value stays on screen. */
 export const REVEAL_MS = 20_000;
 
@@ -301,7 +334,7 @@ export function useMaskAgain(shown: unknown, hide: () => void) {
  * row goes. The value lives only in this component's state while it's shown. Copy fetches it
  * without showing it.
  */
-export function Reveal({ load, className = "" }: { load: () => Promise<{ value: string; problems?: Problem[] }>; className?: string }) {
+export function Reveal({ load, may = true, className = "" }: { load: () => Promise<{ value: string; problems?: Problem[] }>; /** The caller may reveal here (the folder's `can`): else the value stays masked, its controls off, saying why. */ may?: boolean; className?: string }) {
   const [shown, setShown] = useState<{ value: string; problems: Problem[] } | null>(null);
   const [busy, setBusy] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -345,32 +378,53 @@ export function Reveal({ load, className = "" }: { load: () => Promise<{ value: 
     setTimeout(() => setCopied(false), 1200);
   };
 
+  // The value is text beside the toggle, never inside it: a button's `aria-label` is its whole
+  // accessible name, so a value in its content is never read out. The toggle points at it
+  // (`aria-describedby`), so a screen reader reads the value as the toggle says "Hide the value".
+  const valueId = useId();
+  const seconds = Math.round(CLIPBOARD_MS / 1000);
+  if (!may) {
+    const why = notOffered("revealing values");
+    return (
+      <span className={`flex min-w-0 items-start gap-1 ${className}`} title={why}>
+        <span aria-hidden className="min-w-0 flex-1 overflow-hidden px-1 py-0.5 font-mono text-[12px] tracking-[0.12em] whitespace-nowrap text-faint">
+          ••••••••••
+        </span>
+        <span className="sr-only">Value hidden. {why}.</span>
+      </span>
+    );
+  }
   return (
     <span className={`group/reveal flex min-w-0 items-start gap-1 ${className}`}>
+      {shown ? (
+        <span id={valueId} data-revealed className="block max-h-40 min-w-0 flex-1 overflow-auto rounded px-1 py-0.5 font-mono text-[12px] break-all whitespace-pre-wrap text-fg">
+          {shown.value === "" ? <span className="text-subtle italic">empty</span> : shown.value}
+        </span>
+      ) : (
+        // The dots are a wider target for a pointer; the eye is the control.
+        <button onClick={toggle} aria-hidden tabIndex={-1} className="min-w-0 flex-1 overflow-hidden rounded px-1 py-0.5 text-left font-mono text-[12px] whitespace-nowrap text-subtle transition-colors hover:bg-fg/[0.04]">
+          {busy ? <span className="shimmer">revealing…</span> : <span className="tracking-[0.12em]">••••••••••</span>}
+        </button>
+      )}
       <button
         onClick={toggle}
         aria-label={shown ? "Hide the value" : "Reveal the value"}
-        className={`min-w-0 flex-1 overflow-hidden rounded px-1 py-0.5 text-left font-mono text-[12px] whitespace-nowrap transition-colors hover:bg-fg/[0.04] ${shown ? "text-fg" : "text-subtle"}`}
+        aria-expanded={!!shown}
+        aria-busy={busy}
+        aria-describedby={shown ? valueId : undefined}
+        className={`${iconButton} shrink-0`}
+        title={shown ? "Hide" : "Reveal (audited)"}
       >
-        {shown ? (
-          <span data-revealed className="block max-h-40 overflow-auto break-all whitespace-pre-wrap">
-            {shown.value === "" ? <span className="text-subtle italic">empty</span> : shown.value}
-          </span>
-        ) : busy ? (
-          <span className="shimmer">revealing…</span>
-        ) : (
-          <span aria-hidden className="tracking-[0.12em]">
-            ••••••••••
-          </span>
-        )}
-      </button>
-      <button onClick={toggle} className={`${iconButton} shrink-0`} aria-hidden tabIndex={-1} title={shown ? "Hide" : "Reveal (audited)"}>
         {shown ? <EyeOff className="size-3.5" /> : <Eye className="size-3.5" />}
       </button>
       <button onClick={copy} className={`${iconButton} shrink-0`} aria-label="Copy the value" title={copied ? "Copied: cleared from the clipboard after 90 s, or when you come back to this page after that" : "Copy (audited; cleared from the clipboard after 90 s, or when you come back to this page after that)"}>
         {copied ? <Check className="size-3.5 text-ok" /> : <Copy className="size-3.5" />}
       </button>
-      {error && <span className="shrink-0 text-[11px] text-danger">{error}</span>}
+      {/* Said politely: the copy (its check icon alone says nothing to a screen reader) and what failed. Not `display: contents`, which drops the role in some browsers. */}
+      <span role="status" className="flex shrink-0 items-start">
+        {copied && <span className="sr-only">Copied, cleared from the clipboard in {seconds} seconds</span>}
+        {error && <span className="shrink-0 text-[11px] text-danger">{error}</span>}
+      </span>
       {shown && shown.problems.length > 0 && (
         <span className="shrink-0 text-[11px] text-danger" title={shown.problems.map((p) => `${p.key}: ${p.problem}`).join("\n")}>
           {shown.problems.length} unresolved

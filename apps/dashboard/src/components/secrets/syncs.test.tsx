@@ -8,7 +8,9 @@ const sync = (status: string, synced_at: number | null) =>
 
 const listSyncs = vi.fn();
 // One context, as the page's is: a new api object each render would read the list on every render.
-const secrets = { api: { listSyncs }, standard: [], previews: [] };
+// Its folder's `can` (an admin's): the row offers Run now and Delete.
+const folders = vi.fn(async () => ({ path: "/api", folders: [], can: ["read", "reveal", "write", "delete", "admin"] }));
+const secrets = { api: { listSyncs, folders }, standard: [], previews: [] };
 vi.mock("./secrets-page", () => ({ useSecrets: () => secrets }));
 
 afterEach(() => vi.useRealTimers());
