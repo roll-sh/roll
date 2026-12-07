@@ -253,7 +253,7 @@ The rule lives in two functions in `model.rs`:
 | A culprit is named, a revert opened | every failing check `ran`; every bisecting step complete | `Service::after_main`, `Code::find_culprit` |
 | A post-merge run with a check roll couldn't do | the checks that `ran` and failed are reported and bisected; the head is never green; the one that couldn't run is retried | `Service::check_main` |
 | A removal counts | a trusted member, a readable table, nothing owed, nothing untrusted or unreadable before it | `Code::removed_by` |
-| A pass is stored | a completed run of a trusted head, not retried | `Code::ci_run`, `Code::ci_keep_pass` |
+| A pass is stored | a completed run of a trusted head, not retried; under the owner's runner it ran on, when it ran on one (only while that runner is still enabled) | `Code::ci_run`, `Code::ci_keep_pass` |
 | The default branch's last pass of a check | a completed, unretried pass on it, or a settled reused or tested-tree success there | `Code::ci_main_pass` (from `ci_run` and `ci_settled`) |
 | History is written | a completed run of a trusted head | `Code::ci_learn` |
 | A GitHub check run's conclusion | for roll's own checks, `success` or `skipped` only when `satisfied`; deferred is `action_required`; blocked or any other unsatisfied skip is `cancelled` (an outside report is mirrored as reported) | `github::notify` |
@@ -397,6 +397,15 @@ Trust has limits as well:
   trusted runs.
 - Passes never leave their repo.
 - A pass that needed a flaky retry isn't stored.
+- A pass carries where it ran: roll's own runner, or one of the owner's own runners
+  ([ci-runners.md](ci-runners.md)). Reuse and the tested-tree rule take a pass only from a runner
+  trusted at least as much as the run being decided: roll's passes stand for every run, a
+  runner's only for runs that would go to that same runner (one enabled for the check's repo and
+  environment; with two, neither's), so two runners never read each other's. The default
+  branch's skip since its last pass follows the same rule. With the repo's runner fallback on, only
+  roll's passes count (the run may land on roll's runner). Disabling or revoking a runner deletes
+  its passes in the same write, and so does moving the repo to another owner. The decision names
+  the runner (`from_runner`).
 
 The decision names where the pass came from (`from`, the changeset, and `stage`), so a person can
 look at that run.

@@ -138,6 +138,7 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route(&format!("{env}/deploys/{{dep}}/cancel"), post(cancel))
         .route(&format!("{env}/redeploy"), post(redeploy))
         .route(&format!("{env}/config/rotate"), post(rotate_config))
+        .route(&format!("{env}/template/rotate"), post(rotate_template))
         .route(&format!("{env}/push"), get(push_states))
         .route(&format!("{env}/promote"), post(promote))
         .route(&format!("{env}/hook"), post(put_hook).delete(delete_hook))
@@ -744,6 +745,14 @@ async fn put_link(State(apps): S, Path((id, kind, r)): Path<(String, String, Str
     }
     apps.settings_changed();
     ok(l)
+}
+
+/// A template's password changed in its server, stored, and the services that link it redeployed
+/// with it; the old one revoked once nothing that linked it before runs (`template_rotate.rs`).
+/// 202 while a redeploy is still going.
+async fn rotate_template(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions) -> R {
+    let rot = apps.rotate_template(&id, &env, asker(&ext), actor(&ext)).await?;
+    Ok((if rot.live { StatusCode::OK } else { StatusCode::ACCEPTED }, Json(rot)).into_response())
 }
 
 /// A new credential for the link, its environments redeployed with it, the old one revoked once

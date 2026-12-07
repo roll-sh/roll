@@ -203,6 +203,7 @@ fn writes() -> Vec<(&'static str, String)> {
         repo("POST", "/ci/suggest"),
         repo("POST", "/ci/runs/{run}/cancel"),
         repo("POST", "/ci/runs/{run}/rerun"),
+        repo("GET", "/ci/runners"),
         repo("GET", "/audit"),
         change("PATCH", ""),
         change("POST", "/enqueue"),
@@ -242,6 +243,9 @@ fn manages() -> Vec<(&'static str, String)> {
         repo("POST", "/queue/resume"),
         repo("POST", "/ci/reset"),
         repo("GET", "/ci/usage"),
+        repo("PATCH", "/ci/runners"),
+        repo("PUT", "/ci/runners/box"),
+        repo("DELETE", "/ci/runners/box"),
         repo("PUT", "/remote"),
         repo("POST", "/transfer"),
         ("POST", "/v1/code/changes/{change}/approve-run".into()),
@@ -257,6 +261,8 @@ fn owner_writes() -> Vec<(&'static str, String)> {
         ("POST", "/v1/code/owners/acme/hosts".into()),
         ("DELETE", "/v1/code/owners/acme/hosts/hc_x".into()),
         ("PUT", "/v1/code/owners/acme/hosts/hc_x".into()),
+        ("POST", "/v1/code/owners/acme/ci/runners".into()),
+        ("DELETE", "/v1/code/owners/acme/ci/runners/run_x".into()),
     ]
 }
 
@@ -342,6 +348,16 @@ async fn every_repo_route_follows_the_auth_matrix() {
     ] {
         assert_eq!(call(a, "GET", "/v1/code/owners/acme/tokens", None, token).await, want, "{who}");
         assert_eq!(call(a, "GET", "/v1/code/owners/acme/hosts", None, token).await, want, "{who}");
+        assert_eq!(call(a, "GET", "/v1/code/owners/acme/ci/runners", None, token).await, want, "{who}");
+    }
+    // A CI runner's link and its jobs' calls take only a runner's token (a job's tree only its
+    // attempt's grant): no caller's token opens them, the operator's included.
+    for (who, token) in [("admin", Some(ADMIN)), ("owner", acme), ("agent", agent), ("anonymous", None), ("unknown runner", Some("rlci_0000"))] {
+        assert_eq!(call(a, "GET", "/v1/code/ci/connect", None, token).await, UNAUTHORIZED, "{who}");
+        for what in ["claim", "renew", "output?seq=1", "ended"] {
+            assert_eq!(call(a, "POST", &format!("/v1/code/ci/jobs/cij_x/1/{what}"), Some(&json!({})), token).await, UNAUTHORIZED, "{who}: {what}");
+        }
+        assert_eq!(call(a, "GET", "/v1/code/ci/jobs/cij_x/1/tree", None, token).await, UNAUTHORIZED, "{who}: tree");
     }
     // What the owner's CI runs cost: those who manage it.
     for (who, token, want) in [("admin", Some(ADMIN), OK), ("owner", acme, OK), ("agent", agent, FORBIDDEN), ("another owner", other, FORBIDDEN), ("anonymous", None, UNAUTHORIZED)] {
@@ -396,6 +412,7 @@ async fn bad_tokens_are_401_on_every_route() {
         ("GET", "/v1/code/search?q=c".into()),
         ("GET", "/v1/code/github/installations".into()),
         ("GET", "/v1/code/owners/acme/ci/usage".into()),
+        ("GET", "/v1/code/owners/acme/ci/runners".into()),
     ]);
     for token in ["rlc_0000", "rla_0000", "hunter2", w.revoked.as_str()] {
         for (method, path) in &routes {

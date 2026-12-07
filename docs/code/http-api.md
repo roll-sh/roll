@@ -209,7 +209,9 @@ Check   = {name, status: "queued" | "running" | "success" | "failure" | "cancell
                        errored?: true /* roll couldn't run it (its runner, not the check): never a pass, never an excuse */,
                        unrunnable?: true /* its tree's roll.toml asks for what can't run (no such image…): the tree's failure */,
                        run?: number /* its run record (GET …/ci/runs/{run}): the whole log, timings, cost */,
-                       from_run?: number /* reused, tested_tree: the run whose pass stands, when known */}
+                       from_run?: number /* reused, tested_tree: the run whose pass stands, when known */,
+                       from_runner?: string /* reused, tested_tree, a skip since main's last pass: the owner's own runner
+                                               (run_…) that pass ran on; absent: roll's own (docs/code/ci-runners.md) */}
              /* roll CI's, on runner checks only (docs/code/ci-decisions.md); a reported check has none */,
            diagnosis?: {what, cause, look_at: [{path, why}] /* 5 at most */, model}
              /* a model's read of a failed runner check on a trusted change, with the owner's reviewer on: advice only */}
@@ -460,6 +462,8 @@ Run = {repo /* full name */, number, check, stage: RunStage,
        summary: string | null /* the end of its output (masked), as the change's check */,
        warm: {warm: bool, why: string} | null /* on the repo's kept state or a fresh copy, and why */,
        node: string | null /* "local", or the cluster node */,
+       runner: {class: "roll"} | {class: "self", id /* run_… */, name} /* where it ran: roll's own runner, or the
+                                                                          owner's own machine (free: cost.free says so) */,
        size: {cpus, memory_mb} | null,
        timings: {queued_ms, preparing_ms, running_ms, first_output_ms} | null /* each number | null; null until it started */,
        log: {bytes /* in object storage */, cut: bool /* passed the cap (16 MiB); the log says where */,
@@ -474,6 +478,7 @@ FreeKind = "no_rates" /* it ran on a node with no runner rates set */ | "roll" /
          | "probe" /* roll ran it on the base */ | "unrunnable" /* what its roll.toml asks for can't run */
          | "stopped" /* stopped or cancelled before its job started */
          | "not_run" /* skipped, reused, tested tree, deferred, blocked, removed */ | "lost" /* its node went away */
+         | "own_runner" /* it ran on the owner's own runner (docs/code/ci-runners.md) */
 Money = {cost_nanos /* what the runner's provider charged, nano-dollars */, markup_nanos, price_nanos /* cost + markup */,
          cost_usd, markup_usd, price_usd /* the same in dollars, to the micro-dollar */}
 RunList    = {repo, runs: Run[], next_before: number | null /* pass as before= for the next page */}
@@ -486,7 +491,7 @@ CiUsage = {owner, repo: string | null, month, markup_percent,
            totals: UsageAmounts}
 UsageAmounts = Money & {runs /* charged to the owner */, not_run /* decided without running, or blocked by a need: free */,
                         free_runs /* ran or tried at no charge to the owner: roll's failures, probes */,
-                        free: {no_rates, roll, probe, unrunnable, stopped /* free_runs by why (FreeKind) */,
+                        free: {no_rates, roll, probe, unrunnable, stopped, own_runner /* free_runs by why (FreeKind) */,
                                unrecorded /* counted before roll kept why */},
                         preparing_ms, running_ms, billed_ms /* the owner's runs */,
                         roll_cost_nanos /* what roll's own failures and probes cost roll */}
@@ -494,6 +499,89 @@ UsageAmounts = Money & {runs /* charged to the owner */, not_run /* decided with
 
 Repo `stats.queue_depth` (and `GET /v1/code`'s) counts changes waiting for the lander and in the
 merge queue.
+
+## CI runners
+
+Runners on owners' own machines (docs/code/ci-runners.md): registered to an owner, enabled per
+repo by its managers (a repo setting, never `roll.toml`), each job a hardened container of the
+machine's Docker. A run there is free (`Run.runner.class` is `self`); its passes stand only for
+runs that would go to that same runner, and go when it's disabled or revoked.
+
+```
+GET    /v1/code/owners/{owner}/ci/runners → {runners: CiRunner[]}
+                                    those who manage the owner (not agent tokens); anyone else 404
+POST   /v1/code/owners/{owner}/ci/runners {name} → 201 {runner: CiRunner, token /* rlci_…, answered once */}
+                                    those who manage the owner; name 1-64 of [A-Za-z0-9._-]; 409 when the owner
+                                    has a runner of that name, or 100 runners
+DELETE /v1/code/owners/{owner}/ci/runners/{runner} → 204
+                                    those who manage the owner; runner: its id or name. Its token stops at once, its
+                                    link closes (4401), its enablements go, its passes are void, and the attempts it
+                                    held are lost (roll's failure, retried as docs/code/ci-decisions.md says).
+                                    Audited `ci_runner_revoked` in each repo it was enabled for
+GET    /v1/code/repos/{owner}/{repo}/ci/runners → RepoRunners    the repo's writers
+PATCH  /v1/code/repos/{owner}/{repo}/ci/runners {fallback: bool} → RepoRunners
+                                    the repo's managers (not agent tokens): with fallback on, a check whose runners
+                                    are all away (or none takes it within a minute) runs on roll's own runner, and
+                                    so does one whose secrets environment no enabled runner may receive; off (the
+                                    default), it waits for one of them (an hour at most, then it's roll's failure).
+                                    Audited `ci_runner_fallback`
+PUT    /v1/code/repos/{owner}/{repo}/ci/runners/{runner} {environments?: string[]} → RepoRunners
+                                    the repo's managers; one of the owner's runners; environments: the secrets
+                                    environments it may receive for the repo's checks (default none; at most 20);
+                                    a protected environment never reaches a check, a runner's included. 404 for a
+                                    runner that isn't the owner's. Audited `ci_runner_enabled`
+DELETE /v1/code/repos/{owner}/{repo}/ci/runners/{runner} → 204
+                                    the repo's managers; its passes in the repo are void, and what it runs for the
+                                    repo now is lost. 404 when it isn't enabled. Audited `ci_runner_disabled`
+
+CiRunner    = {id /* run_… */, name, owner, registered_by, created_at,
+               online: bool /* its link was heard within the last minute */,
+               machine: RunnerHello | null /* what its last hello said: version, os, arch, slots, cpus, memory_mb, docker */,
+               repos: string[] /* full names of the repos that enabled it */}
+RepoRunners = {repo, fallback: bool,
+               runners: [{id, name, online: bool, environments: string[], enabled_by, enabled_at}]}
+```
+
+The runner's own calls take only its token (`Authorization: Bearer rlci_…`), looked up on every
+call; a job that isn't one of its owner's jobs that may go to it is a 404. On a cluster a job's
+calls run on its repo's owner (`/v1/code/ci/jobs/` is a routed prefix). The wire types are
+`agent_proto::ci`.
+
+```
+GET  /v1/code/ci/connect           WebSocket: RunnerFrame up (hello, pong, room), LinkFrame down (welcome, offer,
+                                   ping, notice); without an upgrade → {runner, name, owner}. 401 without a live
+                                   runner token. Close codes: 4400 protocol, 4401 revoked, 4409 replaced by a newer link (that runner
+                                   process stops), 4429 too many frames (120 a minute)
+POST /v1/code/ci/jobs/{job}/{attempt}/claim {seal_key} → Start
+                                   takes `attempt` of a waiting job, fenced in one write (the job waits at attempt − 1,
+                                   the runner is enabled for its repo, holds fewer leases than its slots, 16 at most);
+                                   the answer holds the attempt's grant, its env (no secret value) and `sealed_env`: the
+                                   values of a secrets environment the repo lets this runner receive, read now, sealed to
+                                   the claim's `seal_key` (the claiming process's public key, X25519 base64url;
+                                   agent_proto::seal, context `roll-ci-job:{job}:{attempt}`). 400 without a seal_key;
+                                   409 when it isn't waiting for that attempt or another runner took it; 503 when it
+                                   couldn't start in time
+POST /v1/code/ci/jobs/{job}/{attempt}/renew → {cancel: bool, lease_ms}
+                                   every lease_ms / 3; 409 once the attempt isn't live (lost, ended, another's)
+POST /v1/code/ci/jobs/{job}/{attempt}/output?seq=N  (raw bytes, at most 1 MiB) → {cancel, lease_ms}
+                                   numbered from 1; a number sent again is answered and not taken twice; 409 before
+                                   the attempt started (nothing is taken before the run's log is armed with its
+                                   values), out of order, or once it isn't live
+POST /v1/code/ci/jobs/{job}/{attempt}/ended {end, prepare_ms, run_ms} → {taken: true} | {taken: false, already: true}
+                                   taken once; the same attempt's end again is answered, never counted; 409 for an
+                                   attempt that isn't live (its lease lapsed, it was cancelled)
+GET  /v1/code/ci/jobs/{job}/{attempt}/tree → application/gzip (a roll_fetch bundle, no env), streamed
+                                   only with the attempt's grant (Bearer rlg_…), while it runs, before its deadline, at
+                                   most twice per attempt; 401 otherwise (the runner's own token included; nothing is spent
+                                   for a grant that doesn't open it); 503 while the node holds as many tree answers as it
+                                   may (4), or the owner does (2), or packs as many as it may (2): nothing spent, try again.
+                                   An answer ends 10 minutes after it began, in an error if it wasn't read to its end
+
+Every call above but the link's upgrade spends the runner's budget on the node (20 calls a second,
+200 at once; output also 4 MiB a second; renewals a budget of their own, 5 a second, 20 at once):
+past it, 429 with Retry-After. A runner's links open at most every 2 s per node (429 otherwise); a
+newer link replaces an older one on another node at the older one's next ping (4409).
+```
 
 ## Reviews
 

@@ -2380,6 +2380,10 @@ static ROWS: &[Row] = &[
     // A new credential for a link, the service redeployed with it and the old one revoked:
     // admin on the service (its credentials), and reveal on the resource, as linking it.
     row("POST", "/v1/apps/services/{id}/links/{kind}/{ref}/rotate", "apps", ADMIN, one(PG, "service")).lends(Lend::Path("kind", "ref")).needs_too(apps_rotate_also),
+    // A template's password, changed in its server (its credentials, as a link's are) and written
+    // to its roll secrets folder once its variables moved; the services that link it are
+    // redeployed only where the grant also deploys them (roll apps asks for each).
+    row("POST", "/v1/apps/services/{id}/environments/{env}/template/rotate", "apps", ADMIN, one(PG, "service")).env(EnvFrom::Param("env")).writes_too(WritesToo::ServiceFolder),
     row("*", "/v1/apps/services/{id}", "apps", M, one(PG, "service")),
     // A worker scaled on a stream group's lag or a queue's depth (a roll queue's, a Redis list's) has apps read it for it, and a web service's
     // pushes consume one (and dead-letter into it): read there too, write with a dead letter.
@@ -2687,6 +2691,12 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/code/repos/{owner}/{repo}/queue/pause", "code", ADMIN, one(REPO, "repo")),
     // What CI keeps for the repo, thrown away: the repo's managers'.
     row("POST", "/v1/code/repos/{owner}/{repo}/ci/reset", "code", ADMIN, one(REPO, "repo")),
+    // Which of the owner's own machines a repo's checks run on, and which secrets environments
+    // each receives (docs/code/ci-runners.md): its managers' (roll code checks manage too). Which
+    // runners there are is read like the repo.
+    row("*", "/v1/code/repos/{owner}/{repo}/ci/runners", "code", ADMIN, one(REPO, "repo")),
+    row("GET", "/v1/code/repos/{owner}/{repo}/ci/runners", "code", R, one(REPO, "repo")),
+    row("*", "/v1/code/repos/{owner}/{repo}/ci/runners/{runner}", "code", ADMIN, one(REPO, "repo")),
     // roll CI's runs and their logs: the repo's readers'. A log is what a check printed with its
     // secret values masked (a fork's approved head runs with the environment its roll.toml names,
     // masked the same), so it's read like the repo's code, never
@@ -2735,6 +2745,11 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/code/owners/{owner}/usage", "code", R, Tgt::Product),
     // What the owner's CI runs cost: spend, as their review usage (roll code asks for a manager).
     row("GET", "/v1/code/owners/{owner}/ci/usage", "code", R, Tgt::Product),
+    // An owner's CI runners (machines that run its repos' code): registering one answers its
+    // token, a credential: reveal. Listing and revoking them are the owner's managers'.
+    row("GET", "/v1/code/owners/{owner}/ci/runners", "code", ADMIN, Tgt::Product),
+    row("POST", "/v1/code/owners/{owner}/ci/runners", "code", REVEAL, Tgt::Product),
+    row("DELETE", "/v1/code/owners/{owner}/ci/runners/{runner}", "code", ADMIN, Tgt::Product),
     row("*", "/v1/code/review-apps/{id}", "code", ADMIN, Tgt::Product),
     row("*", "/v1/code/review-apps/{id}/", "code", ADMIN, Tgt::Product),
     row("GET", "/v1/code/github", "code", R, Tgt::Product),

@@ -68,6 +68,8 @@ CREATE TABLE IF NOT EXISTS ci_runs (
     free_why TEXT,
     free_kind TEXT,
     stopped_by TEXT,
+    runner TEXT,
+    runner_name TEXT,
     created_at INTEGER NOT NULL,
     started_at INTEGER,
     finished_at INTEGER,
@@ -97,6 +99,7 @@ CREATE TABLE IF NOT EXISTS ci_usage (
     free_probe INTEGER NOT NULL DEFAULT 0,
     free_unrunnable INTEGER NOT NULL DEFAULT 0,
     free_stopped INTEGER NOT NULL DEFAULT 0,
+    free_own_runner INTEGER NOT NULL DEFAULT 0,
     preparing_ms INTEGER NOT NULL DEFAULT 0,
     running_ms INTEGER NOT NULL DEFAULT 0,
     billed_ms INTEGER NOT NULL DEFAULT 0,
@@ -196,6 +199,8 @@ pub struct Finished {
     pub log_short: Option<String>,
     pub charge: Charge,
     pub stopped_by: Option<String>,
+    /// The owner's own runner it ran on; none: roll's.
+    pub runner: Option<crate::RanOn>,
 }
 
 /// What a run is charged, and to whom.
@@ -236,6 +241,8 @@ pub enum Free {
     NotRun,
     /// Its node went away before it ended.
     Lost,
+    /// It ran on the owner's own runner (docs/code/ci-runners.md): their machine, not roll's.
+    OwnRunner,
 }
 
 impl Free {
@@ -248,6 +255,7 @@ impl Free {
             Free::Stopped => "stopped",
             Free::NotRun => "not_run",
             Free::Lost => "lost",
+            Free::OwnRunner => "own_runner",
         }
     }
 }
@@ -365,6 +373,8 @@ pub struct RunRow {
     pub free_why: Option<String>,
     pub free_kind: Option<String>,
     pub stopped_by: Option<String>,
+    /// The owner's own runner it ran on (its id and name); none: roll's.
+    pub runner: Option<(String, String)>,
     pub created_at: i64,
     pub started_at: Option<i64>,
     pub finished_at: Option<i64>,
@@ -372,7 +382,7 @@ pub struct RunRow {
 
 const COLUMNS: &str = "repo_id, number, check_name, stage, change_id, changes, changeset, tree, trusted, decision, reason, from_changeset, from_stage, from_run, retry_of, rerun_by, \
     status, outcome, exit_code, whose, about, summary, warm, warm_why, node, process, cpus, memory_mb, queued_ms, preparing_ms, running_ms, first_output_ms, log_bytes, log_cut, \
-    billed_ms, cost_nanos, price_nanos, charged_to, free_why, stopped_by, created_at, started_at, finished_at, log_incomplete, log_short_why, free_kind";
+    billed_ms, cost_nanos, price_nanos, charged_to, free_why, stopped_by, created_at, started_at, finished_at, log_incomplete, log_short_why, free_kind, runner, runner_name";
 
 fn row(r: &code_sql::Row<'_>) -> code_sql::Result<RunRow> {
     Ok(RunRow {
@@ -422,6 +432,10 @@ fn row(r: &code_sql::Row<'_>) -> code_sql::Result<RunRow> {
         log_incomplete: r.get::<_, i64>(43)? != 0,
         log_short_why: r.get(44)?,
         free_kind: r.get(45)?,
+        runner: match (r.get::<_, Option<String>>(46)?, r.get::<_, Option<String>>(47)?) {
+            (Some(id), name) => Some((id, name.unwrap_or_default())),
+            _ => None,
+        },
     })
 }
 
@@ -549,7 +563,7 @@ impl Db {
             c.execute(
                 "UPDATE ci_runs SET status = ?, outcome = ?, exit_code = ?, whose = ?, about = ?, summary = COALESCE(?, summary), warm = ?, warm_why = ?, cpus = ?, memory_mb = ?, \
                  queued_ms = ?, preparing_ms = ?, running_ms = ?, first_output_ms = ?, log_bytes = ?, log_cut = ?, log_incomplete = ?, log_short_why = ?, billed_ms = ?, cost_nanos = ?, price_nanos = ?, \
-                 charged_to = ?, free_why = ?, free_kind = ?, stopped_by = ?, finished_at = ? WHERE repo_id = ? AND number = ?",
+                 charged_to = ?, free_why = ?, free_kind = ?, stopped_by = ?, runner = ?, runner_name = ?, finished_at = ? WHERE repo_id = ? AND number = ?",
                 params![
                     status,
                     f.outcome,
@@ -576,6 +590,8 @@ impl Db {
                     f.charge.free.as_ref().map(|(_, why)| why.clone()),
                     f.charge.free.as_ref().map(|(kind, _)| kind.as_str()),
                     f.stopped_by,
+                    f.runner.as_ref().map(|r| r.id.clone()),
+                    f.runner.as_ref().map(|r| r.name.clone()),
                     t,
                     repo_id,
                     number,
@@ -591,13 +607,13 @@ impl Db {
             let is = |k: Free| (kind == Some(k)) as i64;
             c.execute(
                 "INSERT INTO ci_usage (owner_id, repo_id, check_name, month, repo_name, runs, not_run, free_runs, free_no_rates, free_roll, free_probe, free_unrunnable, free_stopped, \
-                 preparing_ms, running_ms, billed_ms, cost_nanos, price_nanos, roll_cost_nanos) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                 free_own_runner, preparing_ms, running_ms, billed_ms, cost_nanos, price_nanos, roll_cost_nanos) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
                  ON CONFLICT (owner_id, repo_id, check_name, month) DO UPDATE SET repo_name = excluded.repo_name, runs = ci_usage.runs + excluded.runs, \
                  not_run = ci_usage.not_run + excluded.not_run, free_runs = ci_usage.free_runs + excluded.free_runs, \
                  free_no_rates = ci_usage.free_no_rates + excluded.free_no_rates, free_roll = ci_usage.free_roll + excluded.free_roll, \
                  free_probe = ci_usage.free_probe + excluded.free_probe, free_unrunnable = ci_usage.free_unrunnable + excluded.free_unrunnable, \
-                 free_stopped = ci_usage.free_stopped + excluded.free_stopped, preparing_ms = ci_usage.preparing_ms + excluded.preparing_ms, \
+                 free_stopped = ci_usage.free_stopped + excluded.free_stopped, free_own_runner = ci_usage.free_own_runner + excluded.free_own_runner, preparing_ms = ci_usage.preparing_ms + excluded.preparing_ms, \
                  running_ms = ci_usage.running_ms + excluded.running_ms, billed_ms = ci_usage.billed_ms + excluded.billed_ms, \
                  cost_nanos = ci_usage.cost_nanos + excluded.cost_nanos, price_nanos = ci_usage.price_nanos + excluded.price_nanos, \
                  roll_cost_nanos = ci_usage.roll_cost_nanos + excluded.roll_cost_nanos",
@@ -615,6 +631,7 @@ impl Db {
                     is(Free::Probe),
                     is(Free::Unrunnable),
                     is(Free::Stopped),
+                    is(Free::OwnRunner),
                     if owner { f.preparing_ms.unwrap_or(0) } else { 0 },
                     if owner { f.running_ms.unwrap_or(0) } else { 0 },
                     if owner { f.charge.billed_ms } else { 0 },
@@ -730,7 +747,7 @@ impl Db {
     /// An owner's usage in `month`, a row per repo and check (`repo_id` narrows it to one repo).
     pub(crate) fn ci_usage(&self, owner_id: &str, month: &str, repo_id: Option<&str>) -> Result<Vec<UsageRow>> {
         let cols = "repo_id, repo_name, check_name, runs, not_run, free_runs, preparing_ms, running_ms, billed_ms, cost_nanos, price_nanos, roll_cost_nanos, \
-            free_no_rates, free_roll, free_probe, free_unrunnable, free_stopped";
+            free_no_rates, free_roll, free_probe, free_unrunnable, free_stopped, free_own_runner";
         let map = |r: &code_sql::Row<'_>| {
             Ok(UsageRow {
                 repo_id: r.get(0)?,
@@ -750,6 +767,7 @@ impl Db {
                 free_probe: r.get(14)?,
                 free_unrunnable: r.get(15)?,
                 free_stopped: r.get(16)?,
+                free_own_runner: r.get(17)?,
             })
         };
         Ok(match repo_id {
@@ -781,6 +799,7 @@ pub struct UsageRow {
     pub free_probe: i64,
     pub free_unrunnable: i64,
     pub free_stopped: i64,
+    pub free_own_runner: i64,
 }
 
 /// Nano-dollars as the API shows them: the exact integer, and dollars to the micro-dollar.
@@ -843,6 +862,11 @@ impl RunRow {
             "summary": self.summary,
             "warm": self.warm.map(|w| json!({ "warm": w, "why": self.warm_why })),
             "node": self.node,
+            // Where it ran: roll's own runner, or the owner's (`self`).
+            "runner": match &self.runner {
+                Some((id, name)) => json!({ "class": "self", "id": id, "name": name }),
+                None => json!({ "class": "roll" }),
+            },
             "size": self.cpus.map(|c| json!({ "cpus": c, "memory_mb": self.memory_mb })),
             "timings": timings,
             "log": log,

@@ -231,8 +231,8 @@ export interface Grant {
 /** Why and since when a grant is suspended (docs/permissions.md, "Suspending a grant"). */
 export interface Suspension {
   at: number;
-  /** `admin` and `sponsor_offboarded`: only an admin lifts it; `person` and `review_missed`: its owner or sponsor may. */
-  why: "admin" | "person" | "review_missed" | "sponsor_offboarded";
+  /** `admin` and `sponsor_offboarded`: only an admin lifts it; `person`, `org_admin` (an admin of the org it stays inside) and `review_missed`: its owner or sponsor may. */
+  why: "admin" | "person" | "org_admin" | "review_missed" | "sponsor_offboarded";
   /** `operator`, a person (`usr_…`), a token (`tok_…`) or `roll`. */
   by: string;
   note?: string;
@@ -242,6 +242,7 @@ export interface Suspension {
 export const SUSPENDED_WHY: Record<Suspension["why"], string> = {
   admin: "an admin suspended it",
   person: "its owner or sponsor suspended it",
+  org_admin: "an admin of its org suspended it",
   review_missed: "its access review was missed",
   sponsor_offboarded: "its sponsor was offboarded",
 };
@@ -1504,6 +1505,8 @@ export interface TokenQuery {
   product?: string;
   resource?: string;
   kind?: "workload";
+  /** Only those inside this org (`org_…` or its name), whoever's: its owners' and admins' view. */
+  org?: string;
   /** Rows a page (the server's 500 when absent, at most 1,000). */
   limit?: number;
   after?: string;

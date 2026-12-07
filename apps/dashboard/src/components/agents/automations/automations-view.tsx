@@ -327,7 +327,7 @@ function TemplateCard({ template: t, selected, needsSetup }: { template: Automat
       onClick={() => setAgentsView({ kind: "automations", open: "new", template: t.id })}
       aria-label={`Use the template ${t.title}`}
       className={cn(
-        "group/tpl flex h-full w-full flex-col rounded-xl border bg-panel p-3.5 text-left shadow-card inset-shadow-highlight outline-none transition-[border-color,box-shadow,translate] duration-150 ease-out hover:-translate-y-px hover:border-line-3 hover:shadow-card-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent/70 motion-reduce:hover:translate-y-0",
+        "group/tpl flex h-full w-full flex-col rounded-xl border bg-panel p-3.5 text-left shadow-card inset-shadow-highlight outline-none transition-[border-color,box-shadow,translate] duration-150 ease-out hover:-translate-y-px hover:border-line-3 hover:shadow-card-hover focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-accent/70 motion-reduce:hover:translate-y-0",
         selected ? "border-accent/50" : "border-line-2",
       )}
     >

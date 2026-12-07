@@ -1,0 +1,30 @@
+[package]
+name = "ci-runner"
+description = "roll CI: the runner behind `roll ci runner up` (jobs from roll on an owner's own machine, each a hardened container of its Docker), and the check containers' hardening roll's nodes share"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The TLS provider (ring here; the FIPS one in a FIPS build).
+roll-tls.workspace = true
+agent-proto.workspace = true
+anyhow.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+getrandom.workspace = true
+# The tree a job gets: the bundle roll packs, unpacked by its rules for hostile trees.
+roll-fetch.workspace = true
+reqwest = { workspace = true, features = ["rustls", "stream"] }
+rustls-native-certs.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tokio-tungstenite = { workspace = true, features = ["rustls-tls-native-roots"] }
+tracing.workspace = true
+# The key an attempt's values are sealed to, wiped when the process ends.
+zeroize.workspace = true

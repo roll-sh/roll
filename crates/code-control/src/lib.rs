@@ -7,6 +7,7 @@ pub mod ai;
 pub mod api;
 pub mod broken;
 pub mod ci;
+pub mod ci_runners;
 pub mod chatops;
 pub mod checkout;
 pub mod cluster;
@@ -36,7 +37,7 @@ pub mod streams;
 pub mod trackers;
 pub mod webhooks;
 
-pub use ext::{About, Asker, Billing, JobEnd, Warmth, Cause, CredentialValue, FoundLeak, GrantReach, PreviewBackend, PushScan, Ran, Refused, Reread, Revealed, RunOutcome, Runner, SecretEnv, SecretsAsker, Stage, StoreCredential, StoreTarget, StoredCredential, Timings, Tree};
+pub use ext::{About, Asker, Billing, JobEnd, Warmth, Cause, CredentialValue, FoundLeak, GrantReach, PreviewBackend, PushScan, Ran, RanOn, Refused, Reread, Revealed, RunOutcome, Runner, SecretEnv, SecretsAsker, Stage, StoreCredential, StoreTarget, StoredCredential, Timings, Tree};
 pub use orgs::{OrgAccess, OrgReach, Orgs, RepoPermission};
 pub use service::{FileWrite, LandOutcome, WriteFiles};
 
@@ -127,6 +128,8 @@ pub struct Config {
     pub ci_retry: ci::Retry,
     /// roll CI's run records, logs and metering (docs/code/ci-runs.md).
     pub ci_runs: ci::RunsConfig,
+    /// CI runners' leases and waits (docs/code/ci-runners.md).
+    pub ci_runners: ci_runners::RunnerConfig,
 }
 
 /// What `Debug` shows for a key, a token or a secret.
@@ -165,6 +168,7 @@ impl std::fmt::Debug for Config {
             sandboxes,
             ci_retry,
             ci_runs,
+            ci_runners,
         } = self;
         f.debug_struct("Config")
             .field("home", home)
@@ -195,6 +199,7 @@ impl std::fmt::Debug for Config {
             .field("repo_idle_release", repo_idle_release)
             .field("sandboxes", sandboxes)
             .field("ci_retry", ci_retry)
+            .field("ci_runners", ci_runners)
             .field("ci_runs", ci_runs)
             .finish()
     }
@@ -296,6 +301,7 @@ impl Config {
             sandboxes: agents::sandbox::SandboxConfig::default(),
             ci_retry: ci::Retry::default(),
             ci_runs: ci::RunsConfig::default(),
+            ci_runners: ci_runners::RunnerConfig::default(),
         }
     }
 }
@@ -554,6 +560,8 @@ pub struct Code {
     pub(crate) ci_troubles: Mutex<HashMap<(String, &'static str), ci::Trouble>>,
     /// roll CI's runs going on this node: their logs and how to stop them (`ci::runs`).
     pub(crate) ci_live: ci::Live,
+    /// Runs waiting on owners' own runners here, and runners' links open here.
+    pub(crate) ci_runners: ci_runners::Runners,
     /// Where run logs go (code-store's object store: `code/<repo>/ci/…`).
     pub(crate) objects: pg_storage::Objects,
     /// `.roll/review.yaml` and CODEOWNERS per repo, at the default head they were read at.
@@ -714,6 +722,7 @@ impl Code {
             settings_cache: Mutex::new(HashMap::new()),
             ci_troubles: Mutex::new(HashMap::new()),
             ci_live: Default::default(),
+            ci_runners: Default::default(),
             objects: objects.clone(),
             review_configs: Mutex::new(HashMap::new()),
             review_facts: Cache::new(16_384),

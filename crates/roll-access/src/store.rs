@@ -386,7 +386,8 @@ pub struct Grant {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Suspension {
     pub at: i64,
-    /// [`SUSPENDED_ADMIN`], [`SUSPENDED_PERSON`], [`SUSPENDED_REVIEW`] or [`SUSPENDED_OFFBOARDED`].
+    /// [`SUSPENDED_ADMIN`], [`SUSPENDED_PERSON`], [`SUSPENDED_REVIEW`], [`SUSPENDED_OFFBOARDED`] or
+    /// [`SUSPENDED_ORG`].
     pub why: String,
     /// Who: `operator`, a person (`usr_…`), a token (`tok_…`), or `roll`.
     pub by: String,
@@ -404,6 +405,9 @@ pub const SUSPENDED_PERSON: &str = "person";
 pub const SUSPENDED_REVIEW: &str = "review_missed";
 /// Its sponsor was offboarded: an admin gives it a new sponsor (which resumes it) or resumes it.
 pub const SUSPENDED_OFFBOARDED: &str = "sponsor_offboarded";
+/// One of the owners or admins of the org it stays inside suspended it (docs/permissions.md, "Org
+/// admins"): its owner or sponsor may resume it, as a roll admin may; the org admin never does.
+pub const SUSPENDED_ORG: &str = "org_admin";
 
 /// Who an access token is for (`grant_secrets.audience`): `None`, roll's whole API.
 pub const AUDIENCE_MCP: &str = "mcp";
