@@ -3822,6 +3822,80 @@ lsm-states (lane A, b98 / n98 then n98 / b98; the mean of two): ranges level (ra
 level in both states); the point cells -0.5% / +0.6% (state a, point_simple / point) and -1.5% / +1.1% (state b),
 within each arm's own spread between its two runs (up to 2.2%, n98's state b point 34,714 and 33,967).
 
+## A count(*) through an index-only scan counts its runs: the plain dist pair (2026-12-07, agent 352)
+
+HANDOFF "A count(*) through an index-only scan counts its runs instead of making a row of every entry" has what
+changed. Plain dist builds (`tools/dist.sh`): **b100** = cand/a352-17's tip (`98561d363b`), **n100** = this
+candidate's code on it (`6b25a16158`; replayed onto origin `90f1ed55ee` with the same lines).
+
+### count(*) of TPC-H's part and lineitem (`tq-prof.sh`, lane C, B / N / N / B; user instructions a statement, perf stat over 10)
+
+| | b100 | n100 | n100 | b100 |
+|---|---:|---:|---:|---:|
+| part (200,000 rows) | 237.9 M | 87.38 M | 87.38 M | 237.2 M |
+| lineitem (5,999,795 rows) | 7.003 G | 2.364 G | 2.364 G | 6.895 G |
+
+part -63.2% (1,188 -> 437 a row), lineitem -65.9% (1,158 -> 394 a row). Both run as parallel index-only scans of
+the primary key. (n100's second part pass lost its perf helper to the idle-stop timer for 18 s and was run again:
+87,382,866 against the first's 87,381,261.)
+
+What is left of part's count (perf record of 20 statements, shares): the index walk `Block::run_rows_derived`
+46.4%, `IndexChunk::fill` 12.9%, `RowBatch::push_copy` 8.1% and libc's moves ~13%, `fill_live` / `batch_run` 1.2%
+each.
+
+### TPC-H SF1, the 22 (lane C, two passes each, b100 / n100 / n100 / b100; hashes equal in every pass)
+
+| | b100 -> n100, G user instructions |
+|---|---|
+| q01 | 6.0601 -> 6.0604 (+0.00%) |
+| q02 | 1.5352 -> 1.5350 (-0.01%) |
+| q03 | 3.2311 -> 3.2316 (+0.01%) |
+| q04 | 0.9216 -> 0.9216 (+0.00%) |
+| q05 | 1.7837 -> 1.7838 (+0.00%) |
+| q06 | 2.6920 -> 2.6919 (-0.00%) |
+| q07 | 2.2129 -> 2.2130 (+0.01%) |
+| q08 | 1.0115 -> 1.0115 (+0.00%) |
+| q09 | 6.8861 -> 6.8890 (+0.04%) |
+| q10 | 4.2439 -> 4.2437 (-0.00%) |
+| q11 | 0.4785 -> 0.4792 (+0.13%) |
+| q12 | 5.7069 -> 5.7068 (-0.00%) |
+| q13 | 3.5223 -> 3.5293 (+0.20%) |
+| q14 | 0.9670 -> 0.9668 (-0.02%) |
+| q15 | 1.0570 -> 1.0572 (+0.03%) |
+| q16 | 1.9588 -> 1.9596 (+0.04%) |
+| q17 | 1.3197 -> 1.3209 (+0.09%) |
+| q18 | 13.8822 -> 13.8902 (+0.06%) |
+| q19 | 0.3622 -> 0.3628 (+0.18%) |
+| q20 | 0.5421 -> 0.5415 (-0.10%) |
+| q21 | 4.6968 -> 4.6974 (+0.01%) |
+| q22 | 0.4455 -> 0.4455 (-0.01%) |
+| sum | 65.517 -> 65.539 (+0.03%) |
+
+No query of the 22 counts through an index-only scan; q13 is the query whose passes vary most.
+
+### The bulk script by step (lane C, B / N / N / B)
+
+Every step within 0.02 G of the other arm's (copy_in 6.291, update_half 9.765, copy_pk 17.82, count_after 0.272 on
+both), the checks the same in every pass.
+
+### l0probe (lane B, B / N / N / B; user instructions a read, the mean of two)
+
+| state | cell | b100 | n100 |
+|---|---|---:|---:|
+| l0_30 | point | 34,025 | 34,089 (+0.19%) |
+| l0_30 | range100 | 271,487 | 271,338 (-0.05%) |
+| l0_30 | range1k | 1,709,031 | 1,708,855 (-0.01%) |
+| l0mem | point | 34,206 | 34,192 (-0.04%) |
+| l0mem | range100 | 277,356 | 277,372 (+0.01%) |
+| l0mem | range1k | 1,753,118 | 1,753,313 (+0.01%) |
+| none | point | 33,448 | 33,449 (+0.00%) |
+| none | point_cold | 42,711 | 41,854 (-2.01%) |
+| none | range100 | 264,664 | 264,594 (-0.03%) |
+| none | range1k | 1,668,178 | 1,668,276 (+0.01%) |
+
+none/point_cold is a cold read: its passes differ by 7-10% within each arm (b100 44,782 and 40,640; n100 40,397 and
+43,310).
+
 ## A window's Sort holds PostgreSQL's tuple, stacked casts dropped: the plain dist pair (2026-12-06, agent 361)
 
 HANDOFF "Where the LIMIT statements' time goes, stacked no-op casts dropped at planning, a window's Sort holds

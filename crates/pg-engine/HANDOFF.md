@@ -26476,6 +26476,49 @@ Index Scan on a360_n_g.
 all ok (494 tests, the checked build, crash, regress 51,148 / 51,150 units matching and none newly differing,
 isolation, pg_dump), crash-binary seeds 1-3 and `--power drop`. Agents 360 and 362 told the parscan lines first; neither's work meets them.
 
+## A count(*) through an index-only scan counts its runs instead of making a row of every entry (agent 352)
+
+The coordinator's next item after cand/a352-17: TPC-H's count(*) of part and of lineitem run as parallel index-only
+scans of the primary key at ~1,170 user instructions a row, where cand/a352-17's keyless walk never applies.
+cand/a352-18.
+
+**Why it cost that.** `Pre::compile` refused every index-only scan (`d.ios.is_some()`), so a chunk of index entries
+went the row path: `IndexChunk::fetch_in` copied each entry into the batch (`push_copy`), `Reader::next_row_with`
+handed it on, and `partial_row` made it a row (`Decode::ios_row`: the key columns decoded into a new `Vec`) to count
+it. Shares of the statement (perf record): the row path and its `Value`s 33%, the allocator 19%, the chunk loop 14%,
+the entries' copies 9%, the index walk 17%.
+
+**What changed** (`exec/parscan.rs`). An index-only scan whose plan reads nothing of its rows (`ios_counts`: no
+filter, stage, key column, computed value or group key; every aggregate a count(*)) goes the batch way: a run is
+counted (`Pre::decode_none`, `Partials::batch_run`, then `Reader::next_count`), never made a row. The chunk's fill
+is the same, so everything PostgreSQL's index-only scan counts stays as it was: the entries the snapshot sees, a
+heap fetch for each on a page not all-visible (`IndexChunk::fetch_in`, `sizing::IosVis`: Heap Fetches,
+idx_tup_fetch), the rows read (idx_tup_read, from the chunk's count of rows read, as for the row path).
+
+Test: golden a352_ios_counts gains two cases recorded from PostgreSQL 18.6: in parallel after a DELETE without
+VACUUM (pages not all-visible: Heap Fetches 23,014, idx_tup_read and idx_tup_fetch, the count), and with the
+transaction's own DELETE not committed (its count, then the count after ROLLBACK).
+
+**Measured** (BENCH "A count(*) through an index-only scan counts its runs: the plain dist pair"): part 237.6 M ->
+87.4 M user instructions a statement (-63.2%, 1,188 -> 437 a row), lineitem 6.95 G -> 2.364 G (-65.9%, 1,158 ->
+394 a row); the 22 +0.03% (hashes equal), the bulk script and l0probe level.
+
+**Next: the entries themselves** (`IndexChunk::fill_count`). Of what is left, the index walk (`run_rows_derived`)
+is 46%, `IndexChunk::fill` 13%, the entries' copies (`push_copy` and its libc moves) ~21%. A count could walk the
+index's blocks without making the entries (`Block::run_count` taking derived entries: a count reads no derived
+value) and push nothing, where no entry's data key is needed: `IosVis` counts a heap fetch by each entry's data
+key, so only where the scan has no visibility model or every page is all-visible (`Fetcher::all_visible`). Estimate
+~437 -> ~150-200 a row. A design note to the coordinator first.
+
+**Noted: an index-only scan's row decodes every key column when `need` is None.** `Decode::ios_row` (and
+`row_with`) decode `cols[..ios_read(cols, need)]`; with the scan's `need` None (the ScanNode's, as for this count)
+that is every key column of the index, made into `Value`s in a new `Vec`, whatever the plan reads. Other
+index-only scans whose plan reads one column of a multi-column key, or none, pay for the others the same way. A
+`need` made from what the plan reads (the aggregates' arguments, the filter's columns, the output) would bound it.
+
+**Checks** (on the code commit): the a352_, explain and stat goldens, the lib tests (verify), quick-check with
+`QC_CHECKED=1`, crash-binary. Agents 360 and 362 told the parscan lines first; neither's work meets them.
+
 ## Where the LIMIT statements' time goes, stacked no-op casts dropped at planning, a window's Sort holds PostgreSQL's tuple (agent 361)
 
 After "A plain run executes the join tree EXPLAIN shows": the profile the coordinator asked for of the
