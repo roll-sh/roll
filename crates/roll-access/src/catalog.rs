@@ -1566,6 +1566,12 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/orgs/{org}/invites", "workspace", ADMIN, one(&["org"], "org")),
     row("DELETE", "/v1/orgs/{org}/invites/{invite}", "workspace", ADMIN, one(&["org"], "org")),
     row("POST", "/v1/orgs/{org}/invites/{invite}/resend", "workspace", ADMIN, one(&["org"], "org")),
+    // SCIM groups linked to the org (docs/orgs.md, "Groups from an identity provider"): managing
+    // members, so `admin`, as invites; the workspace also asks that the caller's rules cover an
+    // owner's to link or unlink one (only owners do), and that a person is in the group they link.
+    row("GET", "/v1/orgs/{org}/groups", "workspace", ADMIN, one(&["org"], "org")),
+    row("PUT", "/v1/orgs/{org}/groups/{group}", "workspace", ADMIN, one(&["org"], "org")),
+    row("DELETE", "/v1/orgs/{org}/groups/{group}", "workspace", ADMIN, one(&["org"], "org")),
     // An org's billing (docs/billing.md): its members read where it stands this month; its owners
     // and admins read statements (every resource's line) and set the spend cap. Checkout and the
     // portal answer a Stripe link that manages the org's payment: a person's signed-in session's,

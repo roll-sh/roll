@@ -10,7 +10,7 @@ NET=roll-apps-bench-net
 docker network create $NET >/dev/null 2>&1 || true
 mk() { # name port extra...
   local n=$1 p=$2; shift 2
-  docker rm -f "$n" >/dev/null 2>&1
+  docker rm -fv "$n" >/dev/null 2>&1
   docker create --name "$n" -p 127.0.0.1:$p:8080 "$@" $IMG sh -c 'mkdir -p /s && echo ok > /s/index.html && exec httpd -f -p 8080 -h /s' >/dev/null
 }
 base=(--memory 256m --memory-swap 256m --cpus 0.25 --pids-limit 4096 --security-opt no-new-privileges --cap-drop NET_RAW --cap-drop MKNOD --cap-drop AUDIT_WRITE --cap-drop SETFCAP)
@@ -34,5 +34,5 @@ for round in $(seq 7); do
   for v in a:18901 b:18902 c:18903 d:18904 e:18905; do line="$line ${v%%:*}=$(once bench-${v%%:*} ${v##*:})"; done
   echo "$line"
 done
-for v in a b c d e; do docker rm -f bench-$v >/dev/null; done
+for v in a b c d e; do docker rm -fv bench-$v >/dev/null; done
 docker network rm $NET >/dev/null

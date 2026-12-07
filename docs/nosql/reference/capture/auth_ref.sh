@@ -4,7 +4,7 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 d=$1; c=nosql-refs-$d
-cleanup() { docker rm -f "$c" >/dev/null 2>&1 || true; }
+cleanup() { docker rm -fv "$c" >/dev/null 2>&1 || true; }
 trap cleanup EXIT INT TERM
 while (( $(awk '/MemAvailable/ {print int($2/1048576)}' /proc/meminfo) < 6 )); do sleep 10; done
 docker network inspect nosql-conformance >/dev/null 2>&1 || docker network create nosql-conformance >/dev/null

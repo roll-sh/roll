@@ -36,6 +36,24 @@ api() { # api METHOD PATH [JSON]
 }
 jq_() { python3 -c "import json,sys; d=json.load(sys.stdin); print(eval(sys.argv[1], {'d': d}))" "$1"; }
 now_ms() { date +%s%3N; }
+# navigate JAR HOST PATH: a browser's page load on one of the preview's hosts (`Sec-Fetch-Mode:
+# navigate`, `Sec-Fetch-Dest: document`), with the cookies in JAR, following roll's redirects to
+# the preview's other hosts as a browser does and keeping what each sets. Prints the last answer,
+# head and body.
+navigate() {
+  local jar=$1 host=$2 path=$3 out to
+  for _ in $(seq 1 12); do
+    out=$(curl -sS -D - -c "$jar" -b "$jar" -H "Host: $host" -H "Sec-Fetch-Mode: navigate" -H "Sec-Fetch-Dest: document" "http://$API$path")
+    to=$(printf '%s' "$out" | tr -d '\r' | sed -n 's/^location: //Ip' | head -1)
+    case "$out" in "HTTP/1.1 30"[1278]*) ;; *) printf '%s' "$out"; return;; esac
+    case "$to" in
+      "http://"*.$DOMAIN*/*) host=${to#http://}; host=${host%%/*}; host=${host%%:*}; path=/${to#http://*/};;
+      /*) path=$to;;
+      *) printf '%s' "$out"; return;;
+    esac
+  done
+  echo "more than 12 redirects"
+}
 
 cleanup() {
   if [ "$KEEP" != "--keep" ] && [ -n "${PID:-}" ]; then
@@ -45,7 +63,7 @@ cleanup() {
     kill -9 "$PID" 2>/dev/null || true
     wait "$PID" 2>/dev/null || true
     # Only what this daemon made: its service containers and its Postgres computes.
-    for c in $(docker ps -aq --filter "label=sh.roll.code.home=$HOME_DIR") $(docker ps -aq --filter "label=roll.home=$HOME_DIR"); do docker rm -f "$c" >/dev/null 2>&1 || true; done
+    for c in $(docker ps -aq --filter "label=sh.roll.code.home=$HOME_DIR") $(docker ps -aq --filter "label=roll.home=$HOME_DIR"); do docker rm -fv "$c" >/dev/null 2>&1 || true; done
     # And the previews' own networks (egress roll) a delete just before the stop didn't reach.
     for n in $(docker network ls -q --filter "label=sh.roll.code.home=$HOME_DIR") $(docker network ls -q --filter "label=roll.home=$HOME_DIR"); do docker network rm "$n" >/dev/null 2>&1 || true; done
   fi
@@ -931,6 +949,12 @@ done
 # Skew protection (`skew_protection = true`): on the head's own host, a request naming the push
 # before reaches it; a page load gets the current push and the cookie naming it.
 EARLIER_REV=$(api GET "/v1/previews/$PV" | jq_ "d['earlier'][0]['revision']")
+# A page load is what a browser does, and a browser's first one since it took the link goes round
+# the preview's other services first (`/__roll/pass` on wiki's host, which keeps a cookie of its
+# own) and back; after it, a page load is the page.
+ROUND=$(navigate "$JAR" "$HOST" /)
+case "$ROUND" in "HTTP/"*" 200 "*"preview of change 1, third"*) ;; *) echo "a browser's first page load should go round the preview's services and land on the page: $ROUND"; exit 1;; esac
+grep -q "^#HttpOnly_wiki-[^[:space:]]*[[:space:]].*roll_access_$PV" "$JAR" || { echo "the round should leave wiki's host the visitor's cookie"; cat "$JAR"; exit 1; }
 SKEWED=$(curl -sS -b "$JAR" -H "Host: $HOST" -H "x-deployment-id: $EARLIER_REV" "http://$API/")
 [ "$SKEWED" = "preview of change 1, again" ] || { echo "a request naming the push before should reach it: $SKEWED"; exit 1; }
 SKEW_LOAD=$(curl -sS -D - -b "$JAR" -H "Host: $HOST" -H "Sec-Fetch-Dest: document" -H "x-deployment-id: $EARLIER_REV" "http://$API/")

@@ -124,6 +124,11 @@ impl Brancher for Postgres {
         }
     }
 
+    /// A copy is a branch of the project (its `parent_id` the preview's branch), named once in it.
+    async fn find_snapshot(&self, parent: &str, _from: &str, name: &str) -> anyhow::Result<Option<String>> {
+        Brancher::find(self, parent, name).await
+    }
+
     /// `Mode::Schema`: branched, then every user table emptied (`schema_only`). Either way the
     /// branch gets a role of its own for the preview's code (pg-control's `app_role`).
     async fn branch(&self, parent: &str, name: &str, mode: Mode) -> anyhow::Result<Branched> {
@@ -1650,8 +1655,13 @@ impl Brancher for Search {
     /// As the preview's branch goes: its data key revoked, its password changed, then deleted;
     /// its parent is the branch it was copied from (`parent_id` stays when that's gone; a reset
     /// from it keeps the branch's id, so the copy is still its child).
+    /// A copy found again after a crash comes with no `kept`: its data keys are found by their
+    /// name and revoked too, or a restore of the deleted copy would bring them back.
     async fn delete_snapshot(&self, _parent: &str, from: &str, snapshot: &str, kept: Option<&str>, name: &str) -> anyhow::Result<()> {
         self.retire(from, snapshot, kept).await?;
+        if kept.is_none() {
+            self.revoke_data_keys_named(snapshot, name).await?;
+        }
         self.delete(from, snapshot, name).await
     }
 
@@ -2282,7 +2292,7 @@ mod tests {
 
     impl Drop for Postgres18 {
         fn drop(&mut self) {
-            let _ = std::process::Command::new("docker").args(["rm", "-f", &self.container]).output();
+            let _ = std::process::Command::new("docker").args(["rm", "-fv", &self.container]).output();
         }
     }
 
@@ -3353,7 +3363,7 @@ mod tests {
     impl Drop for PgControlComputes {
         fn drop(&mut self) {
             let label = format!("label=roll.home={}", self.0);
-            for (list, rm) in [(["ps", "-a", "{{.Names}}"], &["rm", "-f"][..]), (["network", "ls", "{{.Name}}"], &["network", "rm"][..])] {
+            for (list, rm) in [(["ps", "-a", "{{.Names}}"], &["rm", "-fv"][..]), (["network", "ls", "{{.Name}}"], &["network", "rm"][..])] {
                 let Ok(out) = std::process::Command::new("docker").args(&list[..2]).args(["--filter", &label, "--format", list[2]]).output() else { continue };
                 let names: Vec<String> = String::from_utf8_lossy(&out.stdout).split_whitespace().map(String::from).collect();
                 if !names.is_empty() {

@@ -339,13 +339,7 @@ impl Engine {
     pub(super) async fn clear_replay_copies(&self, r: &Row, main: Option<&Row>) -> anyhow::Result<()> {
         let Some(main) = main else { return Ok(()) };
         for (p, name) in replay_copies(r, main) {
-            for res in self.store.resources(&p.id)? {
-                let Some(branch) = &res.r#ref else { continue };
-                let b = self.brancher(res.kind)?.clone();
-                if let Some(left) = b.find(&res.parent, &name).await? {
-                    b.delete_snapshot(&res.parent, branch, &left, None, &name).await?;
-                }
-            }
+            self.clear_copies(&p.id, &name).await?;
         }
         Ok(())
     }

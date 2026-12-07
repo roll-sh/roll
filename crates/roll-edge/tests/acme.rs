@@ -44,7 +44,7 @@ struct Cleanup;
 
 impl Drop for Cleanup {
     fn drop(&mut self) {
-        let _ = docker(&["rm", "-f", CA, DNS]);
+        let _ = docker(&["rm", "-fv", CA, DNS]);
         let _ = docker(&["network", "rm", NETWORK]);
     }
 }
@@ -105,7 +105,7 @@ async fn wildcards_are_issued_over_dns01_and_stored_sealed() {
         }
     }
     let _cleanup = Cleanup;
-    let _ = docker(&["rm", "-f", CA, DNS]);
+    let _ = docker(&["rm", "-fv", CA, DNS]);
     let _ = docker(&["network", "rm", NETWORK]);
     docker(&["network", "create", NETWORK]).unwrap();
     docker(&["run", "-d", "--name", DNS, "--network", NETWORK, "-p", "127.0.0.1::8055", CHALLTESTSRV, "-defaultIPv6", "", "-defaultIPv4", "127.0.0.1"]).unwrap();

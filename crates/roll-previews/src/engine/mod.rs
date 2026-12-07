@@ -1394,6 +1394,7 @@ pub use masks::ErrorMasks;
 pub use requests::{NoteRecording, error_span};
 mod requests;
 mod sessions;
+pub use sessions::SESSIONS_SCANNED;
 
 #[cfg(test)]
 mod tests {

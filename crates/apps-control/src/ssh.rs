@@ -97,7 +97,10 @@ const NODE_SPILL: usize = 512 << 20;
 const PERSON_SPILL: usize = 64 << 20;
 static SPILLED: AtomicUsize = AtomicUsize::new(0);
 
-/// The signature algorithms taken (and advertised in `server-sig-algs`): never `ssh-rsa`'s SHA-1.
+/// The signature algorithms taken (and advertised in `server-sig-algs`): never `ssh-rsa`'s SHA-1,
+/// and not security keys' (`sk-…@openssh.com`, which accounts take): russh verifies their
+/// signatures but doesn't hand [`russh::server::VerifiedPublicKey`] the signature's flags, so a
+/// signature made without a touch couldn't be refused here.
 const KEY_ALGORITHMS: &[russh::keys::Algorithm] = &[
     russh::keys::Algorithm::Ed25519,
     russh::keys::Algorithm::Ecdsa { curve: russh::keys::EcdsaCurve::NistP256 },

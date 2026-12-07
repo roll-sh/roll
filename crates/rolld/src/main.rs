@@ -336,9 +336,13 @@ struct Args {
     /// secrets key split` prints it; replaces ROLL_SECRET_KEY (docs/secrets.md, "Starting sealed").
     #[arg(long, env = "ROLL_SECRET_KEY_SEALED")]
     secret_key_sealed: Option<String>,
-    /// The deployment key a sealed start's shares gave: in memory only, never the environment.
+    /// The deployment key (`secrets::deployment_key`): a sealed start's shares, or the
+    /// environment's settings, any wrapped one unwrapped once at startup. In memory only.
     #[arg(skip)]
-    unsealed_key: Option<std::sync::Arc<zeroize::Zeroizing<String>>>,
+    deployment_key: Option<roll_keyring::DeploymentKeys>,
+    /// Where [`Args::deployment_key`] came from (roll secrets' health says).
+    #[arg(skip)]
+    key_source: Option<roll_secrets::KeySource>,
     /// Once every listener accepts, write where each one is to this file, as a JSON object of
     /// flag names and addresses (`{"api":"127.0.0.1:41234","s3":…}`; written to a temporary file
     /// and renamed). A listener given port 0 gets a port from the OS: tests start rolld that way
@@ -348,14 +352,12 @@ struct Args {
 }
 
 impl Args {
-    /// The deployment key: what a sealed start's shares gave this node, else `ROLL_SECRET_KEY`.
-    /// Every product that seals with it asks here (never the environment itself), so a sealed
-    /// start's key reaches them all in memory.
-    fn secret_key(&self) -> Option<zeroize::Zeroizing<String>> {
-        match &self.unsealed_key {
-            Some(k) => Some(zeroize::Zeroizing::new(k.as_str().to_string())),
-            None => std::env::var("ROLL_SECRET_KEY").ok().filter(|k| !k.trim().is_empty()).map(zeroize::Zeroizing::new),
-        }
+    /// The deployment key: what a sealed start's shares gave this node, else what
+    /// `ROLL_SECRET_KEY` or a key service's setting gave (unwrapped before any product starts),
+    /// with the previous and next keys of a rotation. Every product that seals with it asks here
+    /// (never the environment itself), so a wrapped or sealed key reaches them all in memory.
+    fn deployment_key(&self) -> Option<&roll_keyring::DeploymentKeys> {
+        self.deployment_key.as_ref()
     }
 
     /// The products this node runs: one set, from `--products` and the older switches.
@@ -463,8 +465,13 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     if let Some(s) = args.secret_key_sealed.as_deref().filter(|s| !s.trim().is_empty()) {
         let sealed = roll_secrets::unseal::Sealed::parse(s).map_err(anyhow::Error::msg)?;
         let Some((listener, key)) = sealed::unseal(&args, &home, sealed, &listeners).await? else { return Ok(()) };
-        args.unsealed_key = Some(std::sync::Arc::new(key));
+        args.deployment_key = Some(roll_keyring::DeploymentKeys::new(key, None, None).map_err(anyhow::Error::msg)?);
+        args.key_source = Some(roll_secrets::KeySource::Shares);
         api_listener = Some(listener);
+    } else if let Some((keys, source)) = secrets::deployment_key().await? {
+        // Unwrapped once, here, before any product starts: every product gets the same keys.
+        args.deployment_key = Some(keys);
+        args.key_source = Some(source);
     }
     let storage_opts = storage::StorageOpts::from(&args);
     let storage = match &args.s3_bucket {
@@ -536,7 +543,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
 
     // roll search: same object storage; the Elasticsearch REST listener and `/v1/search`.
     let search = match on.on(Product::Search) {
-        true => Some(search::Search::start(&home, &args.search, &storage, &args.public_host, &args.node, &cluster, args.code.cluster.system_database.as_deref(), args.db_budget()?.search, edge::Public::of(&args).as_ref(), args.secret_key().as_deref().map(String::as_str), !auth.enforcing(), &served_names::fleet_names(&args)).await?),
+        true => Some(search::Search::start(&home, &args.search, &storage, &args.public_host, &args.node, &cluster, args.code.cluster.system_database.as_deref(), args.db_budget()?.search, edge::Public::of(&args).as_ref(), args.deployment_key(), !auth.enforcing(), &served_names::fleet_names(&args)).await?),
         false => None,
     };
 
@@ -993,8 +1000,8 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         access.on_leaked("rpb_", move |secret, _why| e.revoke_leaked_bypass(secret));
     }
     // The audit log streamed to SIEMs (it needs ROLL_SECRET_KEY to keep each sink's secret).
-    access::sinks(&access, args.secret_key().as_deref().map(String::as_str));
-    access::event_hooks(&access, args.secret_key().as_deref().map(String::as_str));
+    access::sinks(&access, args.deployment_key());
+    access::event_hooks(&access, args.deployment_key());
     // Trusted machine clients' issuers' keys: the guarded client roll secrets' identities use.
     let _ = access.oidc_fetch.set(secrets::oidc_fetch(&args, !auth.enforcing()));
     // …and the issuers whose CI tokens open a project's private previews (`bypass_issuers`).
@@ -1018,7 +1025,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     let gateway_secrets = std::sync::Arc::new(secrets::ForMcp(secrets.clone())) as std::sync::Arc<dyn roll_mcp::gateway::SecretRefs>;
     // Its stdio servers run on roll apps, as services of their projects.
     let gateway_apps = apps.as_ref().map(|a| std::sync::Arc::new(apps::ForMcp::new(a.apps.clone(), access.clone())) as std::sync::Arc<dyn roll_mcp::gateway::stdio::Apps>);
-    let gateway = access::mcp_gateway(&access, args.secret_key().as_deref().map(String::as_str), Some(gateway_secrets), gateway_apps, auth.enforcing(), access::api_url(&args), args.web_url.clone());
+    let gateway = access::mcp_gateway(&access, args.deployment_key(), Some(gateway_secrets), gateway_apps, auth.enforcing(), access::api_url(&args), args.web_url.clone());
     if let Some(g) = &gateway {
         router = router.merge(roll_mcp::gateway::routes(g.clone()));
         logs::GatewayMetrics::start(g);
@@ -1401,7 +1408,7 @@ async fn start_code(
         // roll's reviewer: ROLL_REVIEW_PROVIDER, ROLL_REVIEW_ANTHROPIC_API_KEY, ROLL_SECRET_KEY, … (docs/code/reviews.md).
         review: {
             let mut review = code_control::ai::AiConfig::from_env();
-            review.secret_key = args.secret_key().map(|k| k.to_string());
+            review.secret_key = args.deployment_key().cloned();
             review
         },
         // roll code agents' sandboxes: ROLL_SANDBOX_BACKEND, ROLL_AGENT37_API_KEY, … (docs/code/agents.md).
@@ -1422,7 +1429,7 @@ async fn start_code(
         d.connections = args.db_budget()?.code;
     }
     // Docker on this host, or a Fargate task per run (ROLL_CODE_RUNNER; isolation.rs).
-    let isolation = isolation::setup(home, &mut code_config.sandboxes, args.secret_key().as_deref().map(String::as_str)).await?;
+    let isolation = isolation::setup(home, &mut code_config.sandboxes, args.deployment_key()).await?;
     let code = code_control::Code::open(code_config, objects)?;
     match (&code.config.database, code.cluster()) {
         (_, Some(c)) => info!(node = %c.node_id(), url = %c.config().advertise_url, backend = c.backend_name(), "roll code: cluster node (data on Postgres)"),

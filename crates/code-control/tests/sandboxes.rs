@@ -971,12 +971,12 @@ async fn the_sandbox_image_comes_online_with_its_token() {
         }
         if Instant::now() > deadline {
             let logs = std::process::Command::new("docker").args(["logs", "--tail", "50", &name]).output().unwrap();
-            let _ = std::process::Command::new("docker").args(["rm", "-f", &name]).output();
+            let _ = std::process::Command::new("docker").args(["rm", "-fv", &name]).output();
             panic!("never online: {m}\n{}{}", String::from_utf8_lossy(&logs.stdout), String::from_utf8_lossy(&logs.stderr));
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     };
-    let _ = std::process::Command::new("docker").args(["rm", "-f", &name]).output();
+    let _ = std::process::Command::new("docker").args(["rm", "-fv", &name]).output();
     assert_eq!((online["info"]["home"].as_str(), online["info"]["hostname"].is_string()), (Some("/home/roll"), true), "{online}");
     let providers = online["info"]["providers"].as_array().unwrap();
     for p in ["codex", "claude"] {

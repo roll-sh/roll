@@ -168,6 +168,35 @@ fn two_nodes_racing_on_one_environment_lose_no_change_and_share_no_number() {
     assert_eq!(reads.len(), 82);
 }
 
+/// A fleet moving to a new deployment key one node at a time (docs/secrets.md, "Key rotation"):
+/// once every node has it as `ROLL_SECRET_KEY_NEXT`, a node already moved (new key, the old one
+/// as previous) and one not yet (old key, the new one as next) read each other's writes, and the
+/// audit chain stays intact whichever of them MACed its head last.
+#[test]
+fn nodes_on_either_side_of_a_rolling_key_rotation_read_each_others_writes() {
+    let dir = scratch();
+    let ws_db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("workspace.db")), "workspace").unwrap();
+    let ws = Arc::new(roll_workspace::Workspace::new(ws_db).unwrap());
+    // The old key is the one the store was made with.
+    let (old, new) = ("k".repeat(32), "fake-new-deployment-key-0123456789".to_string());
+    let keyed = |keyring: Keyring| node_keyed(dir.path(), ws.clone(), Default::default(), None, keyring);
+    let staying = keyed(Keyring::new(&old, None).unwrap().with_next(Some(&new)).unwrap());
+    let moved = keyed(Keyring::new(&new, Some(&old)).unwrap());
+    let op = Caller::operator();
+    // A project first touched (its data key sealed) on each side; each written on both nodes, in turn.
+    for (name, first, then) in [("shop", &moved, &staying), ("blog", &staying, &moved)] {
+        let project = ws.create("", name, "", None).unwrap().id;
+        for (n, s) in [first, then, first, then].into_iter().enumerate() {
+            s.batch(&project, "production", Batch { path: None, message: None, ops: vec![set("API_KEY", &format!("fake-{n}"))], if_seq: None, confirm: None }, &op).unwrap();
+        }
+        for s in [&moved, &staying] {
+            assert_eq!(s.values(&project, "production", "/", true, None, &op).unwrap().values["API_KEY"].expose(), "fake-3");
+            let chain = s.verify_audit(&project, Default::default(), &op).unwrap();
+            assert!(chain.ok, "{chain:?}");
+        }
+    }
+}
+
 #[test]
 fn a_digest_one_node_keeps_moves_at_once_with_what_another_node_changes() {
     let dir = scratch();
