@@ -27003,6 +27003,51 @@ sets once, before its chunks start, would count those too.
 **Checks** (on the code commit): the lib tests, parallel_scan's index-only tests, the a352_ goldens, quick-check with
 `QC_CHECKED=1`, crash-binary. Agents 360 and 362 told the parscan lines first; neither's work meets them.
 
+## A scan's batch read for its values alone leaves a row block's keys unmade (agent 352)
+
+The bulk script's count after its DELETE is `SELECT count(*), sum(c)`: it reads a column, so cand/a352-17's keyless
+count never applied, and the block run (`Block::run_rows_to`) made and pushed every row's key, 140 user instructions
+a row of 362 (Intel PT; the column decode `Pre::decode` 170, the rest the chunks' plumbing). cand/a352-20.
+
+**What changed** (`storage/sst.rs`, `storage/mod.rs`, `storage/batch.rs`, `txn/mod.rs`, `exec/parscan.rs`).
+
+- A scan's batch read for its values alone (`Pre::keyless`: no key column, computed value, raw row, bounded sort,
+  projection, stage, probe or probe's keys, not an index-only scan) asks its fills for that (`Reader::keyless`,
+  `FillRows::fill_values`; the default fills, so every other source is as before).
+- `TxnScan::fill_values` passes it to the store with none of the transaction's writes left in the range, no row
+  held and no values put back; `Scan::fill_values`, where the next row heads a table's row block wholly inside the
+  range and before every other source's head, pushes that head with its key and the block's rows after it as their
+  values alone (`Block::run_values`, `RowBatch::push_value`: no key made).
+- A row the row path reads (a value the batch can't decode) reads its key only for a value stored out of line
+  (`Lazy`: `toast::value_key`), so `run_values` stops at such a value (`toast::has_external`), and that row comes
+  with its key; a derived value stops it too.
+- `run_values` is `run_count`'s walk, a copy of its own. Built first as one const-generic walk for both (the value
+  offset and push dead in the count's instance), the count's loop came out laid out anew and an index-only count
+  of lineitem cost 3.7% more (585.9 -> 607.9 M); the copy keeps `run_count` as it was.
+
+Tests: `storage::tests::counts_without_keys_match_the_rows` reads its snapshots with `fill_values` too (the same
+values in order, some rows without their keys, every value stored out of line with its key); golden
+`a352_keyless_values` recorded from PostgreSQL 18.6 (count and sums over a table with TOASTed text, in parallel and
+serially, after an UPDATE and a DELETE, with a transaction's own writes).
+
+**Measured** (BENCH "A scan's batch read for its values alone: the plain dist pair"): count_after 0.272 -> 0.256 G
+(-5.9%); TPC-H q01 -2.41% (6.060 -> 5.914 G), the 22 -0.29% on the handed-in build, hashes equal; the index-only
+counts, the bulk script's other steps and l0probe level (range1k -0.3%). (The pair's build had `push_key`'s
+`#[inline(always)]` lost to an edit; with it back, q06, q16 and q18's -0.2 to -0.4% in the pair are gone, q01's
+and count_after's the same.)
+
+**Dropped: the column decode a step at a time** (`cols::walk_rows`, not built). The decode is 170 instructions a
+row of count_after (`walk_row`: three steps a row, each a dispatch, its fields reloaded, a bounds-checked value and
+its tag). A walk of each step over all the run's rows was proposed and written, then dropped unbuilt: it is the
+design HANDOFF already measured twice, agent 362's `walk_cols` ("Dropped: the typed walk a step at a time over the
+batch's rows": 201 against 197 a row on this count) and agent 360's round 28 (chunks of 64 rows: q06's columns 481
+against 395). A step's cost is its bounds checks, tag compare and slot store, not the dispatch.
+`~/.cache/a352/patches/a352-21-walk-rows-step-at-a-time-dropped.patch`. Parked, a design note first: per-value
+bounds checks inside a row already checked once against its length, and fewer slot stores.
+
+**Checks** (on the code commit): the lib tests, the a352_ goldens, quick-check with `QC_CHECKED=1`, crash-binary.
+Agents 356 and 360 told the lines first; neither's work meets them.
+
 ## Where the LIMIT statements' time goes, stacked no-op casts dropped at planning, a window's Sort holds PostgreSQL's tuple (agent 361)
 
 After "A plain run executes the join tree EXPLAIN shows": the profile the coordinator asked for of the

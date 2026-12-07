@@ -4179,6 +4179,90 @@ Every step within 0.003 G of the other arm's (count_after 0.272 on both), the ch
 
 none/point_cold is a cold read: b102's own passes are 40,288 and 43,776.
 
+## A scan's batch read for its values alone: the plain dist pair (2026-12-07, agent 352)
+
+HANDOFF "A scan's batch read for its values alone leaves a row block's keys unmade" has what changed. Plain dist
+builds (`tools/dist.sh`): **b104** = origin `bcd60a5805`, **n105** = this candidate's code on it (`0847b097f3`; replayed
+onto origin `782bf8095c` with the same lines).
+
+### The count after the bulk script's DELETE (`SELECT count(*), sum(c)`, 750,000 rows)
+
+The bulk script's count_after step (lane C, B / N / N / B): 0.272 / 0.272 G -> 0.256 / 0.256 G, -5.9%. Every other
+step within 0.02 G of the other arm's, the checks the same in every pass.
+
+One statement under Intel PT (user instructions; origin against the candidate's first build, whose `run_values`
+is the one measured):
+
+| | origin | +run_values |
+|---|---:|---:|
+| the statement | 271.2 M | 254.7 M |
+| the block walk | `run_rows_to` 105.0 M | `run_values` 86.9 M |
+| `Pre::decode` | 127.7 M | 127.7 M |
+
+### TPC-H SF1, the 22 (lane C, two passes each, b104 / n105 / n105 / b104; hashes equal in every pass)
+
+| | b104 -> n105, G user instructions |
+|---|---|
+| q01 | 6.0604 -> 5.9143 (-2.41%) |
+| q02 | 1.5329 -> 1.5329 (-0.00%) |
+| q03 | 3.2299 -> 3.2299 (-0.00%) |
+| q04 | 0.9216 -> 0.9223 (+0.07%) |
+| q05 | 1.7826 -> 1.7813 (-0.07%) |
+| q06 | 2.6920 -> 2.6861 (-0.22%) |
+| q07 | 2.2127 -> 2.2116 (-0.05%) |
+| q08 | 1.0097 -> 1.0088 (-0.09%) |
+| q09 | 6.8958 -> 6.8887 (-0.10%) |
+| q10 | 4.2468 -> 4.2433 (-0.08%) |
+| q11 | 0.4805 -> 0.4794 (-0.23%) |
+| q12 | 5.7075 -> 5.7075 (+0.00%) |
+| q13 | 3.5267 -> 3.5129 (-0.39%) |
+| q14 | 0.9688 -> 0.9681 (-0.07%) |
+| q15 | 1.0571 -> 1.0557 (-0.13%) |
+| q16 | 1.9606 -> 1.9540 (-0.34%) |
+| q17 | 1.3204 -> 1.3201 (-0.03%) |
+| q18 | 13.8920 -> 13.8413 (-0.36%) |
+| q19 | 0.3623 -> 0.3624 (+0.02%) |
+| q20 | 0.5387 -> 0.5390 (+0.05%) |
+| q21 | 4.6994 -> 4.6960 (-0.07%) |
+| q22 | 0.4456 -> 0.4457 (+0.02%) |
+| sum | 65.544 -> 65.301 (-0.37%) |
+
+q01 aggregates its scan of lineitem from the batch (`Pre`, with its filter): the path the keyless fill takes (not
+profiled apart). q13 is the
+query whose passes vary most (b104's own 3.519 and 3.534).
+
+The handed-in build (**n106**, `903d80ac24` on `782bf8095c`: the pair's code with `RowBatch::push_key`'s
+`#[inline(always)]` back, which an edit had moved onto `push_value`), one pass: q01 5.9143, q06 2.6924, q11 0.4783,
+q16 1.9601, q18 13.8824, the 22 65.354 G (-0.29% against b104), hashes equal; count_after 0.256 G, every other step
+of the bulk script as above. q06, q16 and q18's -0.2 to -0.4% in the pair came with the lost attribute.
+
+### count(*) of part and lineitem (index-only scans; `tq-prof.sh`, B / N / N / B, M user instructions)
+
+| | b104 | n105 | n105 | b104 |
+|---|---:|---:|---:|---:|
+| part | 43.86 | 43.61 | 43.63 | 43.85 |
+| lineitem | 585.92 | 585.58 | 585.69 | 585.83 |
+
+(The candidate's first build, its `run_count` an instance of a walk shared with `run_values`: part 44.12 / 44.13,
+lineitem 607.87 / 607.87 against the same base. HANDOFF says why, and what this build keeps.)
+
+### l0probe (lane B, B / N / N / B; user instructions a read, the mean of two)
+
+| state | cell | b104 | n105 |
+|---|---|---:|---:|
+| l0_30 | point | 32,959 | 32,950 (-0.03%) |
+| l0_30 | range100 | 271,253 | 270,660 (-0.22%) |
+| l0_30 | range1k | 1,711,000 | 1,705,972 (-0.29%) |
+| l0mem | point | 33,096 | 33,127 (+0.09%) |
+| l0mem | range100 | 276,550 | 276,554 (+0.00%) |
+| l0mem | range1k | 1,755,174 | 1,749,866 (-0.30%) |
+| none | point | 32,342 | 32,346 (+0.01%) |
+| none | point_cold | 42,946 | 43,436 (+1.14%) |
+| none | range100 | 263,824 | 263,862 (+0.01%) |
+| none | range1k | 1,670,425 | 1,665,228 (-0.31%) |
+
+none/point_cold is a cold read: n105's own passes are 43,012 and 43,859.
+
 ## A window's Sort holds PostgreSQL's tuple, stacked casts dropped: the plain dist pair (2026-12-06, agent 361)
 
 HANDOFF "Where the LIMIT statements' time goes, stacked no-op casts dropped at planning, a window's Sort holds
