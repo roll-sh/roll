@@ -7,7 +7,7 @@ import { appHref } from "@/lib/app-path";
 import { getToken, setToken } from "@/lib/code-token";
 import type { Org } from "@/lib/orgs-api";
 import { useViewer, type Viewer } from "@/lib/viewer";
-import { useDismiss, walkArrows } from "../ui";
+import { useDismiss, walkArrows } from "../menu-keys";
 import { Monogram } from "./avatar";
 
 const FOCUS = "outline-none focus-visible:ring-2 focus-visible:ring-accent/70";

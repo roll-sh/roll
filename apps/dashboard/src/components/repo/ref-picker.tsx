@@ -3,7 +3,8 @@ import { ChevronDown, GitBranch } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { codeApi, type Ref } from "@/lib/code-api";
 import { shortId } from "@/lib/code-names";
-import { Connecting, useDismiss, walkArrows } from "../ui";
+import { Connecting } from "../ui";
+import { useDismiss, walkArrows } from "../menu-keys";
 
 /** Switch the page to another ref, keeping the section and path. `to` builds the URL for a rev. */
 export function RefPicker({ repo, rev, kind, path = "" }: { repo: string; rev: string; kind: "tree" | "blob" | "commits"; path?: string }) {

@@ -4,7 +4,7 @@ import { OwnerHero } from "@/components/owner/owner-hero";
 import { OwnerOverview, OwnerRepositories } from "@/components/owner/owner-repos";
 import { Monogram } from "@/components/repo/avatar";
 import { PAGE, PublicShell } from "@/components/repo/public-header";
-import { Connecting } from "@/components/ui";
+import { Connecting } from "@/components/loading";
 import { canonicalOn } from "@/lib/code-meta";
 import { pageHead } from "@/lib/head";
 import { ownerTabs, pickTab, readFilter } from "@/lib/owner-page";
