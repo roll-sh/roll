@@ -2720,8 +2720,8 @@ async fn a_template_password_rotates_in_place_and_the_old_one_goes_after_the_swi
     let (st, rb) = call(&w.api, "POST", &rollback, Some(json!({}))).await;
     assert_eq!(st, StatusCode::ACCEPTED, "{rb}");
     settled(&w, &id, "production", rb["id"].as_str().unwrap()).await;
-    let (_, v) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/environments/production/variables/values"), None).await;
-    assert_eq!(v["MYSQL_PASSWORD"], new.as_str(), "the rollback kept the server's password");
+    let (_, v) = call(&w.api, "GET", &format!("/v1/apps/services/{}/environments/production/variables/values", linked[0].0), None).await;
+    assert_eq!(v["MYSQL_PASSWORD"], new.as_str(), "the rollback kept the server's password: {v}");
     for (app_id, _, was) in &linked {
         assert!(!w.fake.instances(app_id).iter().any(|(_, d, _)| d == was), "revoked only once {app_id}'s old deployment stopped");
     }
