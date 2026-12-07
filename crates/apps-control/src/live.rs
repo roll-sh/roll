@@ -37,6 +37,8 @@ pub fn instance_prefix(service: &str, env: &str, deployment: &str) -> String {
 const CRASH_WINDOW: Duration = Duration::from_secs(600);
 /// How long an instance over `run.busy_cpu` stays held after its last busy sample.
 const BUSY_HOLD: Duration = Duration::from_secs(30);
+/// How long an instance may listen on its port on loopback only before its start fails saying so.
+const LOOPBACK_GRACE: Duration = Duration::from_secs(10);
 
 /// What instances of the active deployment are made from.
 #[derive(Clone, Debug)]
@@ -1056,7 +1058,7 @@ impl EnvLive {
         *inst.started_at.lock() = Some(now_ms());
         inst.health_fails.store(0, Ordering::SeqCst);
         *inst.cpu_seen.lock() = None;
-        let (mut looked, mut hint) = (Instant::now(), None);
+        let (mut looked, mut hint, mut on_loopback) = (Instant::now(), None, None::<Instant>);
         match (run.kind, addr) {
             (RunType::Web, Some(a)) => loop {
                 // A TCP service is up when its port accepts; a UDP one once it runs (nothing to
@@ -1074,16 +1076,23 @@ impl EnvLive {
                     break;
                 }
                 // Not answering for a while: where it listens instead, if anywhere (the most common
-                // first-deploy mistake). On its port but only on loopback can never be reached.
+                // first-deploy mistake). On its port but only on loopback can never be reached, once
+                // it stays so: an image's init phase (MongoDB's, as its root user is made) listens
+                // on 127.0.0.1 for a while before the server proper starts.
                 if looked.elapsed() >= Duration::from_secs(2) {
                     looked = Instant::now();
                     match self.port_hint(&inst.name, run).await {
-                        Some((why, true)) => {
+                        Some((why, true)) if on_loopback.get_or_insert(looked).elapsed() >= LOOPBACK_GRACE => {
                             self.crashed(inst, &why);
                             return Err(WakeError::Failed(why));
                         }
-                        Some((why, false)) => hint = Some(why),
-                        None => {}
+                        Some((why, fatal)) => {
+                            if !fatal {
+                                on_loopback = None;
+                            }
+                            hint = Some(why);
+                        }
+                        None => on_loopback = None,
                     }
                 }
                 if Instant::now() >= deadline {
