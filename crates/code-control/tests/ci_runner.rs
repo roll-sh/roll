@@ -790,3 +790,178 @@ async fn one_token_on_two_processes_each_gets_its_own_sealed_values_and_the_newe
     .unwrap();
     assert_eq!(closed, Some(4409));
 }
+
+/// `roll ci runner login`: the machine asks for a code, a person who manages the owner confirms
+/// it (the agents' approve and lookup don't take a runner's code, and a wrong code is a guess,
+/// counted), and the machine's poll takes the runner's token once, registered by that person.
+#[tokio::test]
+async fn a_runner_signs_in_with_a_code_its_owners_manager_confirms() {
+    let w = world(TOML).await;
+    let (s, login) = w.app.req("POST", "/v1/code/ci/runners/login", Some(json!({ "name": "build-box", "hostname": "bb1", "os": "linux" })), None).await;
+    assert_eq!(s, StatusCode::OK, "{login}");
+    let (code, device) = (login["user_code"].as_str().unwrap().to_string(), login["device_code"].as_str().unwrap().to_string());
+    assert!(login["verification_uri"].as_str().unwrap().ends_with(&format!("/app/agents/connect?code={code}&for=ci-runner")), "{login}");
+    let poll = || w.app.req("POST", "/v1/code/ci/runners/login/poll", Some(json!({ "device_code": device })), None);
+    assert_eq!(poll().await.1["status"], "pending");
+    // Not an agent machine's login: the agents' routes don't find it, nor its poll.
+    assert_eq!(w.app.req("GET", &format!("/v1/code/agents/acme/login/{code}"), None, None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(w.app.req("POST", "/v1/code/agents/acme/login/approve", Some(json!({ "user_code": code })), None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(w.app.req("POST", "/v1/code/agents/login/poll", Some(json!({ "device_code": device })), None).await.1["status"], "expired");
+    // What the person confirming sees: the machine it is.
+    let p = w.app.ok("GET", &format!("/v1/code/owners/acme/ci/runners/login/{}", code.to_lowercase().replace('-', "")), None).await;
+    assert_eq!((p["name"].as_str(), p["hostname"].as_str(), p["os"].as_str()), (Some("build-box"), Some("bb1"), Some("linux")), "{p}");
+    let (s, _) = w.app.req("POST", "/v1/code/owners/acme/ci/runners/login/approve", Some(json!({ "user_code": code })), None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (_, got) = poll().await;
+    assert_eq!((got["status"].as_str(), got["owner"].as_str(), got["name"].as_str()), (Some("approved"), Some("acme"), Some("build-box")), "{got}");
+    let token = got["token"].as_str().unwrap().to_string();
+    assert!(roll_auth::credentials::checksum_ok(&token), "a checksummed rlci_ token");
+    // Once: the login is gone.
+    assert_eq!(poll().await.1["status"], "expired");
+    let (s, me) = w.app.raw("GET", "/v1/code/ci/connect", None, Some(&token)).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&me).contains("build-box"));
+    let runners = w.app.ok("GET", "/v1/code/owners/acme/ci/runners", None).await;
+    assert_eq!(runners["runners"][0]["registered_by"], "admin", "{runners}");
+    // Codes are short: wrong ones are counted per person (the agents' two misses above too, one
+    // count for both kinds), and past ten they're refused a while.
+    let mut said = Vec::new();
+    for _ in 0..10 {
+        said.push(w.app.req("POST", "/v1/code/owners/acme/ci/runners/login/approve", Some(json!({ "user_code": "BCDF-GHJK" })), None).await.0);
+    }
+    assert_eq!((said[0], said[7], said[8], said[9]), (StatusCode::NOT_FOUND, StatusCode::NOT_FOUND, StatusCode::TOO_MANY_REQUESTS, StatusCode::TOO_MANY_REQUESTS));
+}
+
+/// A runner token found leaked (roll code's landings, GitHub's secret scanning: roll-access hands
+/// an `rlci_` token to `Code::revoke_leaked_runner`) is revoked on sight, as a manager's revoke:
+/// its link closes, the job it held is roll's failure, and each repo it served audits where it
+/// was found. Its tokens are checksummed roll secrets, so scanners know one when they see it.
+#[tokio::test]
+async fn a_leaked_runner_token_is_revoked_on_sight() {
+    let w = world(TOML).await;
+    let token = register(&w, "box").await;
+    assert_eq!(roll_auth::credentials::kind_in(&format!("CI_TOKEN={token}")), Some("a roll token"), "{token}");
+    enable(&w, "box", json!([])).await;
+    let mut ws = link(&w, &token).await;
+    let via = Arc::new(Via::default());
+    let checks = check_change(&w, &via, json!({ "src/lib": { "content": "two" } }), true);
+    let o = offer(&mut ws, 10).await.unwrap();
+    let (job, attempt) = (o["job"].as_str().unwrap().to_string(), o["attempt"].as_u64().unwrap());
+    assert_eq!(call(&w, &token, &job_url(&job, attempt, "claim"), claim_body()).await.0, StatusCode::OK);
+    let what = w.app.code.revoke_leaked_runner(&token, "found in acme/site .env at 1a2b3c").expect("a live runner's token");
+    assert!(what.contains("acme") && what.contains("box"), "{what}");
+    assert_eq!(w.app.code.revoke_leaked_runner(&token, "found again"), None, "revoked once");
+    let closed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match ws.next().await {
+                Some(Ok(Message::Close(c))) => return c.map(|c| u16::from(c.code)),
+                Some(Ok(_)) => continue,
+                _ => return None,
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(closed, Some(4401));
+    assert_eq!(w.app.raw("GET", "/v1/code/ci/connect", None, Some(&token)).await.0, StatusCode::UNAUTHORIZED);
+    let k = the(&checks.await.unwrap()).clone();
+    assert!(k.decision.as_ref().unwrap().errored, "roll's failure, retried: {k:?}");
+    let audit = w.app.ok("GET", "/v1/code/repos/acme/web/audit", None).await.to_string();
+    assert!(audit.contains("ci_runner_revoked") && audit.contains("found in acme/site .env at 1a2b3c"), "{audit}");
+}
+
+/// roll secrets whose reads for one runner (`slow`) wait until the test lets them go, then fail
+/// (`fail`) or answer; any other runner's are answered at once.
+#[derive(Default)]
+struct SlowSecrets {
+    slow: parking_lot::Mutex<String>,
+    gate: tokio::sync::Semaphore,
+    fail: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl code_control::SecretEnv for SlowSecrets {
+    async fn for_repo(&self, _: &str, _: &str, consumer: &str) -> anyhow::Result<Vec<(String, String)>> {
+        let slow = self.slow.lock().clone();
+        if consumer.ends_with(&format!("@runner:{slow}")) {
+            self.gate.acquire().await?.forget();
+            anyhow::ensure!(!self.fail.load(Ordering::SeqCst), "roll secrets didn't answer");
+        }
+        Ok(vec![("DEPLOY_TOKEN".into(), "s3cret-staging-value".into())])
+    }
+    async fn for_owner(&self, _: &str, _: &str, _: &str, _: &str, _: code_control::Asker<'_>) -> anyhow::Result<code_control::Revealed> {
+        anyhow::bail!("not in this test")
+    }
+    async fn leaks(&self, _: &str, _: Vec<String>) -> anyhow::Result<Vec<code_control::FoundLeak>> {
+        Ok(Vec::new())
+    }
+}
+
+/// A claim whose start outlives its wait is given up and another runner claims the next attempt;
+/// when the first start then ends, failing or not, it touches nothing of the attempt the second
+/// runner holds: that one starts, runs and counts.
+#[tokio::test]
+async fn a_start_that_outlived_its_claim_never_ends_the_next_runners_attempt() {
+    let w = world_with(&format!("{TOML}secrets = \"staging\"\n"), |c| {
+        c.start_wait = Duration::from_secs(2);
+        c.lease = Duration::from_secs(10);
+    })
+    .await;
+    let (slow_token, quick_token) = (register(&w, "slow").await, register(&w, "quick").await);
+    enable(&w, "slow", json!(["staging"])).await;
+    enable(&w, "quick", json!(["staging"])).await;
+    let runners = w.app.ok("GET", "/v1/code/owners/acme/ci/runners", None).await;
+    let id_of = |name: &str| runners["runners"].as_array().unwrap().iter().find(|r| r["name"] == name).unwrap()["id"].as_str().unwrap().to_string();
+    let (slow_id, quick_id) = (id_of("slow"), id_of("quick"));
+    let secrets = Arc::new(SlowSecrets::default());
+    *secrets.slow.lock() = slow_id;
+    let via = Arc::new(Via { secrets: Some(secrets.clone() as Arc<dyn code_control::SecretEnv>), ..Via::default() });
+    let mut ws = link(&w, &slow_token).await;
+    // Once the start fails (roll secrets didn't answer), once it succeeds: neither may end the
+    // attempt the quick runner holds by then.
+    for fails in [true, false] {
+        secrets.fail.store(fails, Ordering::SeqCst);
+        let checks = check_change(&w, &via, json!({ "src/lib": { "content": format!("fails {fails}") } }), true);
+        // This check's job (the last one's may be offered again while it waited at attempt 1).
+        let job = loop {
+            let o = offer(&mut ws, 10).await.unwrap();
+            if o["attempt"] == 1 {
+                break o["job"].as_str().unwrap().to_string();
+            }
+        };
+        // The slow runner's start waits on roll secrets past the claim's wait: given up.
+        let (s, v) = call(&w, &slow_token, &job_url(&job, 1, "claim"), claim_body()).await;
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+        // The quick runner claims the next attempt, and holds it before the slow start ends.
+        let quick = {
+            let (app, path, token) = (w.app.router.clone(), job_url(&job, 2, "claim"), quick_token.clone());
+            tokio::spawn(async move {
+                let req = Request::builder().method("POST").uri(path).header("authorization", format!("Bearer {token}")).body(Body::from(claim_body())).unwrap();
+                let resp = tower::ServiceExt::oneshot(app, req).await.unwrap();
+                let status = resp.status();
+                let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+                (status, serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null))
+            })
+        };
+        for _ in 0..100 {
+            let j = code_control::ci_runners::store::job(w.app.code.db.sql(), &job).unwrap().unwrap();
+            if j.attempt == 2 && j.runner_id.as_deref() == Some(quick_id.as_str()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let j = code_control::ci_runners::store::job(w.app.code.db.sql(), &job).unwrap().unwrap();
+        assert_eq!((j.attempt, j.runner_id.as_deref()), (2, Some(quick_id.as_str())), "the quick runner holds attempt 2");
+        // The slow start ends now.
+        secrets.gate.add_permits(1);
+        let (s, start) = quick.await.unwrap();
+        assert_eq!(s, StatusCode::OK, "the quick runner's attempt starts: {start}");
+        assert_eq!(start["attempt"], 2);
+        let (s, v) = call(&w, &quick_token, &format!("{}?seq=1", job_url(&job, 2, "output")), b"ok\n".to_vec()).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(ended(&w, &quick_token, &job, 2, 0).await.0, StatusCode::OK);
+        let k = the(&checks.await.unwrap()).clone();
+        assert_eq!(k.status, CheckStatus::Success, "fails {fails}: {k:?}");
+        assert_eq!(run_record(&w, &k).await["runner"]["name"], "quick");
+    }
+}

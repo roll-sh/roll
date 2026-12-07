@@ -21,10 +21,11 @@
 //!   tested-tree rule read it only for a run that would go to that same runner, and disabling or
 //!   revoking the runner voids them.
 //!
-//! The link is `link.rs`, the routes `api.rs`, the tables `store.rs`.
+//! The link is `link.rs`, the routes `api.rs`, device login `login.rs`, the tables `store.rs`.
 
 pub mod api;
 pub mod link;
+pub mod login;
 pub mod store;
 
 use crate::ci::RunLog;
@@ -53,6 +54,9 @@ pub struct RunnerConfig {
     pub claim_wait: Duration,
     /// Without it, how long it waits before roll gives up on it as its own failure (an hour).
     pub wait: Duration,
+    /// How long a claim waits for its attempt to start (the attempt's values read, its grant
+    /// made): past it the claim is given up and another may claim the next attempt (30 s).
+    pub start_wait: Duration,
     /// Trees packed for runners at once on a node (packing only: the permit lives as long as the
     /// pack, whatever the caller does). Past it a fetch is answered 503 and tried again.
     pub tree_builds: usize,
@@ -82,6 +86,7 @@ impl Default for RunnerConfig {
             lease: Duration::from_secs(30),
             claim_wait: Duration::from_secs(60),
             wait: Duration::from_secs(3600),
+            start_wait: Duration::from_secs(30),
             tree_builds: 2,
             tree_answers: 4,
             tree_answers_per_owner: 2,
@@ -155,8 +160,6 @@ impl Drop for AnswerSlot {
 
 /// The most a job may take to prepare on its runner (the tree, the image), beyond its timeout.
 const PREPARE: Duration = Duration::from_secs(600);
-/// How long a claim waits for the run's start (its values read, its grant made).
-const START_WAIT: Duration = Duration::from_secs(30);
 /// How long a stopped job's runner may take to send what it printed up to the stop, and its end
 /// (within the run's own grace for a stop, `ci::STOP_GRACE`).
 const STOP_DRAIN: Duration = Duration::from_secs(15);
@@ -352,6 +355,43 @@ fn environment_of(spec: &str) -> Option<String> {
 }
 
 impl Code {
+    /// Revoke a runner, as `by` (a manager, or `roll` for a leaked token, `leaked` saying where it
+    /// was found): its token stops at once, its link closes here (on other nodes at their next
+    /// ping), its enablements go, its passes are void and the attempts it held are lost (each run
+    /// ends as roll's failure and is retried), all in one write; then audited in each repo it was
+    /// enabled for. False when it was revoked already.
+    pub(crate) fn revoke_ci_runner(&self, r: &store::RunnerRow, by: &str, leaked: Option<&str>) -> crate::Result<bool> {
+        let Some(repos) = store::revoke_runner(self.db.sql(), &r.owner_id, &r.id)? else { return Ok(false) };
+        self.ci_runners.kick(&r.id, link::CLOSE_REVOKED);
+        let mut what = serde_json::json!({ "runner": r.id, "name": r.name });
+        if let Some(at) = leaked {
+            what["leaked"] = serde_json::json!(at.chars().take(300).collect::<String>());
+        }
+        for repo in repos {
+            self.db.audit(&repo, by, "ci_runner_revoked", &what)?;
+        }
+        Ok(true)
+    }
+
+    /// A runner token found where it shouldn't be (roll-access's leak scanning: roll code's
+    /// landings, GitHub's secret scanning; rolld registers this with `Access::on_leaked`): the
+    /// runner is revoked on sight, as a manager's revoke does it, with `why` (where it was found)
+    /// in each repo's audit. What it was, or `None` when no live runner has it.
+    pub fn revoke_leaked_runner(&self, token: &str, why: &str) -> Option<String> {
+        let r = store::runner_by_token(self.db.sql(), &crate::hash_token(token)).ok()??;
+        match self.revoke_ci_runner(&r, "roll", Some(why)) {
+            Ok(true) => {}
+            Ok(false) => return None,
+            Err(e) => {
+                warn!(runner = %r.id, error = %e, "revoking a leaked CI runner token");
+                return None;
+            }
+        }
+        let owner = crate::agents::store::owner_name(self.db.sql(), &r.owner_id).ok().flatten().unwrap_or_default();
+        warn!(runner = %r.id, owner = %owner, "a leaked CI runner token was revoked");
+        Some(format!("{owner}'s CI runner {} ({})", r.name, r.id))
+    }
+
     /// Where a check of `repo_id` with secrets `environment` goes: a tree holding code from
     /// outside the repo always runs on roll's own runner.
     pub fn ci_runner_route(&self, repo_id: &str, environment: Option<&str>, trusted: bool) -> crate::Result<Route> {

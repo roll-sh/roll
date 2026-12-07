@@ -267,7 +267,7 @@ async fn logins_are_capped_per_client_and_a_full_table_never_locks_others_out() 
     db.execute("DELETE FROM agent_logins", ()).unwrap();
     let caps = LoginCaps { per_client: 5, total: 6 };
     let m = LoginMachine { name: "m", hostname: None, os: None };
-    let add = |n: &str, client: &str| store::create_login(db, &format!("hash-{n}"), &format!("CODE-{n}"), &m, client, caps).unwrap();
+    let add = |n: &str, client: &str| store::create_login(db, &format!("hash-{n}"), &format!("CODE-{n}"), &m, client, caps, store::LoginKind::Machine).unwrap();
     for n in ["A1", "A2", "A3", "A4"] {
         assert!(matches!(add(n, "ip:a"), NewLogin::Created));
         std::thread::sleep(Duration::from_millis(2));
@@ -276,7 +276,7 @@ async fn logins_are_capped_per_client_and_a_full_table_never_locks_others_out() 
     assert!(matches!(add("A5", "ip:a"), NewLogin::Created));
     assert!(matches!(add("A6", "ip:a"), NewLogin::Busy), "a's own cap");
     assert!(matches!(add("C1", "ip:c"), NewLogin::Created), "full, and still not refused");
-    let left = |code: &str| store::pending_login(db, code).unwrap().is_some();
+    let left = |code: &str| store::pending_login(db, code, store::LoginKind::Machine).unwrap().is_some();
     assert!(!left("CODE-A1") && left("CODE-A2") && left("CODE-B1") && left("CODE-C1"));
     assert!(matches!(add("D1", "ip:d"), NewLogin::Created));
     assert!(!left("CODE-A2") && left("CODE-B1") && left("CODE-C1") && left("CODE-D1"));

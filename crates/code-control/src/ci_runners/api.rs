@@ -11,7 +11,7 @@
 //!   runner's is a 404 like one that doesn't exist.
 
 use super::store::{self, Claimed, Ending, Renewal, RunnerRow};
-use super::{Event, START_WAIT};
+use super::Event;
 use crate::api::Body;
 use crate::model::RepoRow;
 use crate::{Caller, Code, Error, Result, hash_token};
@@ -42,7 +42,12 @@ pub fn routes() -> Router<Arc<Code>> {
         .route("/v1/code/ci/jobs/{job}/{attempt}/output", post(output))
         .route("/v1/code/ci/jobs/{job}/{attempt}/ended", post(ended))
         .route("/v1/code/ci/jobs/{job}/{attempt}/tree", get(tree))
+        .route("/v1/code/ci/runners/login", post(super::login::start))
+        .route("/v1/code/ci/runners/login/poll", post(super::login::poll))
         .route("/v1/code/owners/{owner}/ci/runners", get(list).post(register))
+        .route("/v1/code/owners/{owner}/ci/runners/login/approve", post(super::login::approve))
+        .route("/v1/code/owners/{owner}/ci/runners/login/deny", post(super::login::deny))
+        .route("/v1/code/owners/{owner}/ci/runners/login/{user_code}", get(super::login::pending))
         .route("/v1/code/owners/{owner}/ci/runners/{runner}", delete(revoke))
         .route("/v1/code/repos/{owner}/{repo}/ci/runners", get(repo_runners).patch(repo_settings))
         .route("/v1/code/repos/{owner}/{repo}/ci/runners/{runner}", put(enable).delete(disable))
@@ -65,12 +70,14 @@ fn runner_of(code: &Code, headers: &HeaderMap) -> Result<RunnerRow> {
     }
 }
 
-/// A runner's token: `rlci_` and 48 hex characters.
-fn new_runner_token() -> String {
-    format!("rlci_{}", crate::chatops::random_hex(24))
+/// A runner's token: a checksummed roll secret (`rlci_`, `roll_auth::credentials::new_secret`), so
+/// one pasted into a file or a repository is found and revoked (`Code::revoke_leaked_runner`).
+/// Tokens made before (`rlci_` and 48 hex characters) still work; only these are found.
+pub(super) fn new_runner_token() -> String {
+    roll_auth::credentials::new_secret("rlci_")
 }
 
-fn runner_name(v: Option<&Value>) -> Result<String> {
+pub(super) fn runner_name(v: Option<&Value>) -> Result<String> {
     let name = v.and_then(Value::as_str).map(str::trim).unwrap_or_default();
     if name.is_empty() || name.len() > 64 || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) {
         return Err(Error::Invalid("name is 1 to 64 letters, digits, dots, dashes or underscores".into()));
@@ -131,11 +138,9 @@ async fn revoke(State(code): S, caller: Caller, Path((owner, runner)): Path<(Str
     let o = code.owner_or_404(&owner)?;
     code.check_manages_owner(&caller, &o, "revoke CI runners of")?;
     let r = store::runner(code.db.sql(), &o.id, &runner)?.ok_or_else(|| Error::NotFound(format!("runner {runner}")))?;
-    let repos = store::revoke_runner(code.db.sql(), &o.id, &r.id)?.ok_or_else(|| Error::NotFound(format!("runner {runner}")))?;
-    code.ci_runners.kick(&r.id, super::link::CLOSE_REVOKED);
     let by = caller.identity().unwrap_or_else(|| "someone".into());
-    for repo in repos {
-        code.db.audit(&repo, &by, "ci_runner_revoked", &json!({ "runner": r.id, "name": r.name }))?;
+    if !code.revoke_ci_runner(&r, &by, None)? {
+        return Err(Error::NotFound(format!("runner {runner}")));
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -297,7 +302,7 @@ async fn claim(State(code): S, Path((job, attempt)): Path<(String, String)>, hea
         let _ = store::unclaim(code.db.sql(), &j.id, attempt, &runner.id);
         return Err(Error::Conflict("this job isn't waiting any more".into()));
     }
-    match tokio::time::timeout(START_WAIT, rx).await {
+    match tokio::time::timeout(code.config.ci_runners.start_wait, rx).await {
         Ok(Ok(Ok(start))) => Ok(Json(start).into_response()),
         Ok(Ok(Err(e))) => Err(e),
         _ => {

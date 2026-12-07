@@ -1072,7 +1072,7 @@ impl Access {
         rate.div_ceil(nodes).max(1)
     }
 
-    /// A product's own leaked secrets (apps' deploy hooks, `rlk_`; previews', `rlb_` and `rpb_`): found wherever roll's are
+    /// A product's own leaked secrets (apps' deploy hooks, `rlk_`; previews', `rlb_` and `rpb_`; roll CI's runner tokens, `rlci_`): found wherever roll's are
     /// (roll code's landings, GitHub's secret scanning), revoked by `revoke`, which says what it
     /// revoked (`None`: nothing live).
     pub fn on_leaked(&self, prefix: &'static str, revoke: impl Fn(&str, &str) -> Option<String> + Send + Sync + 'static) {
@@ -1207,6 +1207,7 @@ impl Access {
                             "rlp_" => Some("accounts".to_string()),
                             "rlq_" => Some("secrets".to_string()),
                             "rlph" => Some("secrets".to_string()),
+                            "rlci" => Some("code".to_string()),
                             _ => None,
                         }),
                         action: Some("admin".into()),

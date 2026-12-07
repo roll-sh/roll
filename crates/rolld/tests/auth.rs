@@ -1826,6 +1826,44 @@ async fn cutting_a_person_off_ends_their_code_tokens_and_machine_links() {
     assert_eq!((s, &again["ended"]["code_tokens"], &again["ended"]["machine_links"]), (200, &serde_json::json!(0), &serde_json::json!(0)), "{again}");
 }
 
+/// A CI runner's token that lands in a repository is revoked on sight: roll code's landing scan
+/// hands it to roll-access, which gives an `rlci_` token back to roll code to revoke
+/// (docs/code/ci-runners.md, "A leaked runner token").
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_runner_token_that_lands_is_revoked() {
+    let home = tempfile::tempdir().unwrap();
+    let env = vec![("ROLL_ADMIN_TOKEN", TOKEN.to_string()), ("ROLL_PRODUCTS", "code".to_string())];
+    let mut cmd = rolld(home.path(), &[], &env);
+    let started = common::on_any_port(&mut cmd, common::LISTENERS, home.path());
+    let mut child = cmd.stdout(Stdio::null()).spawn().expect("rolld starts");
+    let api = started.addrs(&mut child).await.url("api");
+    let _d = Rolld(child);
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().unwrap();
+    let up = std::time::Instant::now();
+    while !http.get(format!("{api}/v1/info")).bearer_auth(TOKEN).send().await.is_ok_and(|r| r.status().is_success()) {
+        assert!(up.elapsed() < Duration::from_secs(60), "rolld didn't answer");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let post = |path: &str, body: serde_json::Value| http.post(format!("{api}{path}")).bearer_auth(TOKEN).json(&body).send();
+    assert!(post("/v1/code/owners", serde_json::json!({ "name": "acme" })).await.unwrap().status().is_success());
+    assert!(post("/v1/code/repos", serde_json::json!({ "owner": "acme", "name": "site" })).await.unwrap().status().is_success());
+    let reg: serde_json::Value = post("/v1/code/owners/acme/ci/runners", serde_json::json!({ "name": "box" })).await.unwrap().json().await.unwrap();
+    let token = reg["token"].as_str().unwrap_or_else(|| panic!("{reg}")).to_string();
+    let runner = |t: String| {
+        let (http, api) = (http.clone(), api.clone());
+        async move { http.get(format!("{api}/v1/code/ci/connect")).bearer_auth(t).send().await.unwrap().status().as_u16() }
+    };
+    assert_eq!(runner(token.clone()).await, 200);
+    let landed = post("/v1/code/repos/acme/site/land", serde_json::json!({ "message": "oops", "files": { ".env": { "content": format!("CI_RUNNER_TOKEN={token}\n") } } })).await.unwrap();
+    assert!(landed.status().is_success(), "{}", landed.text().await.unwrap_or_default());
+    // The scanner reads what landed every few seconds.
+    let found = std::time::Instant::now();
+    while runner(token.clone()).await != 401 {
+        assert!(found.elapsed() < Duration::from_secs(60), "the landed runner token still works");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
 /// A person's first `roll login` then `roll run`, as the CLI makes them: Bob, a developer in
 /// `shop` (development and production), allows `roll login`'s preset on the consent screen with his
 /// session, once; a client that only calls itself roll's CLI is refused that preset. His

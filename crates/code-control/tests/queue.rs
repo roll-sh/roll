@@ -51,6 +51,9 @@ struct QueueRunner {
     all_bad: std::sync::atomic::AtomicBool,
     /// Repos whose kept state the runner was told to drop.
     dropped: parking_lot::Mutex<Vec<String>>,
+    /// Each run prints a line, runs until roll stops it, then prints what it printed up to the
+    /// stop and returns (as the pool's runner reads a stopped job's output to its end).
+    talks: std::sync::atomic::AtomicBool,
 }
 
 impl QueueRunner {
@@ -90,7 +93,15 @@ impl Runner for QueueRunner {
             .collect())
     }
 
-    async fn run(&self, _repo: &RepoRow, _change: Option<&Change>, tree: &Tree<'_>, check: &Check, _log: &code_control::ci::RunLog) -> anyhow::Result<Ran> {
+    async fn run(&self, _repo: &RepoRow, _change: Option<&Change>, tree: &Tree<'_>, check: &Check, log: &code_control::ci::RunLog) -> anyhow::Result<Ran> {
+        if self.talks.load(Ordering::SeqCst) {
+            let mut stopping = log.stopping();
+            log.mask(&[]);
+            log.write(b"printed before the timeout\n");
+            let _ = stopping.wait_for(|s| *s).await;
+            log.write(b"printed up to the stop\n");
+            return Ok(Check { status: CheckStatus::Failure, summary: Some("killed".into()), ..check.clone() }.into());
+        }
         if let Some(g) = &self.gate {
             g.acquire().await?.forget();
         }
@@ -2316,6 +2327,29 @@ async fn a_timed_out_check_never_ran() {
     let k = res.checks.iter().find(|k| k.name == "ci").unwrap();
     assert_eq!(k.status, CheckStatus::Failure);
     assert!(!k.ran() && res.incomplete, "{k:?}");
+}
+
+/// roll CI: a check the merge queue's timeout stops is stopped as a person's cancel stops one: its
+/// runner sends what the job printed up to the stop, the run is recorded with all of it, and its
+/// log says it ends there because of the timeout. It still never counts as having run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_check_the_queues_timeout_stops_keeps_what_it_printed() {
+    let runner = Arc::new(QueueRunner { talks: true.into(), ..QueueRunner::default() });
+    let a = queue_app("[queue]\ntimeout = 1\n", runner).await;
+    let r = a.code.find_repo("acme", "api").unwrap();
+    let head = a.code.head(&r).unwrap().unwrap();
+    let settings = a.code.settings(&r).await;
+    let res = a.code.test_at(&r, &settings, &head, None, None, code_control::queue::Under::main()).await.unwrap();
+    let k = res.checks.iter().find(|k| k.name == "ci").unwrap();
+    assert!(k.status == CheckStatus::Failure && !k.ran() && res.incomplete, "{k:?}");
+    assert!(k.summary.as_deref().is_some_and(|s| s.contains("timeout (1s) ran out")), "{k:?}");
+    let runs = a.code.db.ci_runs(&r.id, &code_control::ci::RunFilter { limit: 10, ..Default::default() }).unwrap();
+    let run = runs.iter().find(|x| x.check == "ci").expect("the stopped check's run is recorded");
+    assert_eq!((run.status.as_str(), run.stopped_by.as_deref()), ("cancelled", Some("roll")), "{run:?}");
+    assert!(run.log_incomplete && run.log_short_why.as_deref().is_some_and(|w| w.contains("timeout (1s) ran out")), "{run:?}");
+    let log = a.ok("GET", &format!("{P}/ci/runs/{}/log", run.number), None).await;
+    let text = log["text"].as_str().unwrap_or_default();
+    assert!(text.contains("printed before the timeout") && text.contains("printed up to the stop"), "{text}");
 }
 
 /// roll CI: an external report never stands for a runner check: `source: "runner"` is refused,
