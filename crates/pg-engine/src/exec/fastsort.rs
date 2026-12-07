@@ -218,6 +218,23 @@ impl Packer {
     /// wider than its type, or the row has no such column: compare the values).
     #[inline]
     pub fn key(&self, row: &[Value]) -> Option<u128> {
+        // (One integer key, the commonest: its marker and bits at once, what the loop below
+        // makes of them. A merge packs the key of every row it reads from tape: the loop's
+        // class and width tests and shifts were 115 instructions a row.)
+        if let [(c, Class::Int, w, desc, nulls_first)] = self.fields[..] {
+            let x = match row.get(c)? {
+                Value::Int4(x) if w >= 4 => Some(*x as i64),
+                Value::Int8(x) if w == 8 => Some(*x),
+                Value::Int2(x) => Some(*x as i64),
+                Value::Null => return Some((if nulls_first { 0u128 } else { 2 }) << (8 * w)),
+                _ => None,
+            };
+            if let Some(x) = x {
+                let mask = if w == 8 { u64::MAX } else { (1u64 << (8 * w)) - 1 };
+                let bits = (x as u64).wrapping_add(1 << (8 * w - 1)) & mask;
+                return Some((1u128 << (8 * w)) | (if desc { !bits & mask } else { bits }) as u128);
+            }
+        }
         let mut acc: u128 = 0;
         for &(c, cl, w, desc, nulls_first) in &self.fields {
             let v = row.get(c)?;
@@ -562,6 +579,37 @@ mod tests {
         let p = Packer::of(&[col(0, T::Int4, false, false)]).unwrap();
         assert!(p.key(&[Value::text("x")]).is_none());
         assert!(p.key(&[Value::Int8(1)]).is_none() && p.key(&[Value::Int2(1)]).is_some());
+    }
+
+    /// One integer key (`Packer::key`'s own path) orders as `compare_values` orders it, at
+    /// each width and with NULLs; a narrower value in a wider column packs as that value.
+    #[test]
+    fn one_integer_key_packs_in_order() {
+        use crate::types::DataType as T;
+        let col = |ty, desc, nulls_first| SortKey { expr: crate::sql::expr::Expr::Col(0, ty), desc, nulls_first, using: None };
+        let sets: [(T, Vec<Value>); 3] = [
+            (T::Int2, [i16::MIN, -1, 0, 1, i16::MAX].iter().map(|&i| Value::Int2(i)).collect()),
+            (T::Int4, [i32::MIN, -70_000, -1, 0, 1, 70_000, i32::MAX].iter().map(|&i| Value::Int4(i)).collect()),
+            (T::Int8, [i64::MIN, -(1 << 40), -1, 0, 1, 1 << 40, i64::MAX].iter().map(|&i| Value::Int8(i)).collect()),
+        ];
+        for (ty, vals) in sets {
+            let vals: Vec<Value> = vals.into_iter().chain([Value::Null]).collect();
+            for (desc, nulls_first) in [(false, false), (true, false), (false, true), (true, true)] {
+                let p = Packer::of(&[col(ty.clone(), desc, nulls_first)]).unwrap();
+                for a in &vals {
+                    for b in &vals {
+                        let (ka, kb) = (p.key(std::slice::from_ref(a)).unwrap(), p.key(std::slice::from_ref(b)).unwrap());
+                        assert_eq!(ka.cmp(&kb), compare(a, b, desc, nulls_first), "{a:?} {b:?} {desc} {nulls_first}");
+                    }
+                }
+            }
+        }
+        let p = Packer::of(&[col(T::Int8, true, false)]).unwrap();
+        assert_eq!(p.key(&[Value::Int4(-5)]), p.key(&[Value::Int8(-5)]));
+        assert_eq!(p.key(&[Value::Int2(9)]), p.key(&[Value::Int8(9)]));
+        // (Not an integer value of the column's width or less: left to the values' comparison.)
+        assert!(Packer::of(&[col(T::Int2, false, false)]).unwrap().key(&[Value::Int4(1)]).is_none());
+        assert!(p.key(&[Value::Float8(1.0)]).is_none());
     }
 
     #[test]
