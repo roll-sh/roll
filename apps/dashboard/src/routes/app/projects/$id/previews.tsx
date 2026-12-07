@@ -30,7 +30,8 @@ function Page() {
   const project = ws.projects.find((p) => p.id === id);
   if (!project) return null;
   const moment = Number(at);
-  const linked = session && of ? { session: String(session), of: String(of), at: at !== undefined && Number.isFinite(moment) ? moment : undefined } : undefined;
+  // Only ids shaped as roll makes them: an address someone was sent names the session.
+  const linked = session && of && /^pvs_[A-Za-z0-9]{1,64}$/.test(String(session)) && /^pv_[A-Za-z0-9]{1,64}$/.test(String(of)) ? { session: String(session), of: String(of), at: at !== undefined && Number.isFinite(moment) ? moment : undefined } : undefined;
   return (
     <ProjectPreviews
       key={project.id}

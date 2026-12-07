@@ -1,5 +1,6 @@
 /** Client for the rolld control-plane API (Postgres: crates/pg-control/src/api.rs; streams: crates/stream-broker/src/http; Redis: redis-api.ts). */
 
+import { apiPath } from "./api-path";
 import { operatorHeaders, requestSignIn, withSession } from "./code-token";
 import { startEarly, viaEarly } from "./prefetch";
 import { withReauth } from "./reauth";
@@ -187,7 +188,7 @@ async function answerOnce<T>(method: string, path: string, body?: unknown, heade
   let res: Response;
   try {
     res = await reaching(fetch(
-      `${ROLL_API}${path}`,
+      `${ROLL_API}${apiPath(path)}`,
       withSession({
         method,
         headers: headers ? { ...apiHeaders(body), ...headers } : apiHeaders(body),
