@@ -107,6 +107,10 @@ enum Cmd {
     /// Source control for agents: repos, changes, work items, landing.
     #[command(subcommand)]
     Code(code::Code),
+    /// roll CI (`roll code ci`): runs, logs, usage, and runners on your own machines
+    /// (`roll ci runner up`).
+    #[command(subcommand)]
+    Ci(code::ci::CiCmd),
     /// roll's model gateway from a config file, on a machine without `roll agent up` (`serve`,
     /// `client add|list|revoke`).
     Gateway(gateway::Gateway),
@@ -868,6 +872,12 @@ async fn main() -> anyhow::Result<()> {
         Cmd::Db(cmd) => cmd,
         Cmd::Agent(cmd) => return agent::run(&api.base, cli.json, cmd).await,
         Cmd::Gateway(cmd) => return gateway::run(cli.json, cmd).await,
+        Cmd::Ci(cmd) => {
+            // As `roll code ci`.
+            let token = if token_flag { cli.token } else { std::env::var("ROLL_CODE_TOKEN").ok() };
+            let code_api = Api { base: api.base.clone(), http: api.http.clone(), key: token.filter(|t| !t.is_empty()).or(admin), headers: api.headers.clone(), login: None };
+            return code::run(&code_api, cli.json, code::Code::Ci(cmd)).await;
+        }
         Cmd::Code(cmd) => {
             // `--token` on the command line wins; otherwise ROLL_CODE_TOKEN (not the tasks token).
             let token = if token_flag { cli.token } else { std::env::var("ROLL_CODE_TOKEN").ok() };

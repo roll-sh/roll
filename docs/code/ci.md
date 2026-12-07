@@ -361,6 +361,10 @@ environment), and code from outside the repo never sees it.
 
 `ROLL_CODE_RUNNER=fargate` keeps one Fargate task per check run in this change, cold.
 
+An owner's own machines can run its repos' checks: [ci-runners.md](ci-runners.md) (`roll ci runner
+up`). A trusted check of a repo whose managers enabled a runner goes to it, each job a container
+of that machine's Docker hardened as here.
+
 The pool is written against `code_preview::pool::Backend`, which says nothing about Docker: make
 the store ready, run a job over layers or over a copy of a tree, write a run's writable layer or
 a sealed layer from a tar and whiteouts, list a run's layer and its merged view, keep or drop a

@@ -15,6 +15,7 @@ aws-sdk-cloudwatchlogs.workspace = true
 aws-sdk-ecs.workspace = true
 axum.workspace = true
 bytes.workspace = true
+ci-runner.workspace = true
 code-control.workspace = true
 code-review.workspace = true
 code-store.workspace = true
