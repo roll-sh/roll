@@ -1,0 +1,474 @@
+/**
+ * A bot's head as a body (docs/code/bots.md §10.1): what it does in each state, as poses over time,
+ * and how a pose becomes the avatar's transforms. Pure (no DOM, no clock): `bot-head.ts` runs it
+ * on the page's one ticker, and the server and reduced motion draw `restPose`, so the first paint
+ * and a still head say the state the same way.
+ *
+ * The head has depth. Turning it moves the hexagon a little and narrows it, moves the features
+ * further than the outline, and the eyes further still; so it reads as a head turning, not a
+ * sticker sliding. Everything is small: someone at the next desk, not a mascot.
+ */
+
+import type { DisplayState } from "./bots-api";
+import type { Activity } from "./bot-activity";
+import type { BotFace } from "./bot-face";
+import { random } from "./portrait";
+
+/** What the head acts out: a display state, refined by the activity while it works. */
+export type Behaviour =
+  | "idle"
+  | "done"
+  | "thinking"
+  | "busy"
+  | Activity
+  | "asking"
+  | "blocked"
+  | "failed"
+  | "stopped"
+  | "asleep"
+  | "waiting";
+
+export function behaviourOf({ state, activity, asleep, waiting }: { state?: DisplayState; activity?: Activity | null; asleep?: boolean; waiting?: boolean }): Behaviour {
+  if (waiting) return "waiting";
+  if (asleep) return "asleep";
+  switch (state) {
+    case "working":
+      return activity ?? "busy";
+    case "thinking":
+      // Thinking covers writing text (bots.md §2.3): a caller that knows it's writing says so.
+      return activity === "writing" ? "writing" : "thinking";
+    case "needs_you":
+      return "asking";
+    case "blocked":
+      return "blocked";
+    case "failed":
+      return "failed";
+    case "done":
+      return "done";
+    case "stopped":
+      return "stopped";
+    default:
+      return "idle";
+  }
+}
+
+const BUSY: ReadonlySet<Behaviour> = new Set(["thinking", "busy", "reading", "searching", "editing", "running", "writing"]);
+export const isBusy = (b: Behaviour) => BUSY.has(b);
+
+/**
+ * A bot's own way of moving, from its seed: its tempo and where it is in its loops (so a list of
+ * bots never moves as one), which side it tilts to, and how much it tilts, nods and sways.
+ */
+export interface Temperament {
+  /** Loop speed, 0.86–1.14. */
+  tempo: number;
+  /** Seconds into every loop it starts at. */
+  phase: number;
+  side: 1 | -1;
+  tilt: number;
+  nod: number;
+  sway: number;
+  /** Mean seconds between blinks, and between idle glances. */
+  blinkEvery: number;
+  glanceEvery: number;
+}
+
+export function temperament(seed: string): Temperament {
+  const next = random(`motion:${seed.toLowerCase()}`);
+  return {
+    tempo: 0.86 + next() * 0.28,
+    phase: next() * 12,
+    side: next() < 0.5 ? -1 : 1,
+    tilt: 0.75 + next() * 0.55,
+    nod: 0.75 + next() * 0.55,
+    sway: 0.7 + next() * 0.6,
+    blinkEvery: 3.6 + next() * 2.8,
+    glanceEvery: 8 + next() * 7,
+  };
+}
+
+/**
+ * One moment of the head. Offsets are shares of the picture's size; angles in degrees.
+ * `turn` (−1 left … 1 right) and `pitch` (−1 up … 1 down) are where the head faces; `eyeX`/`eyeY`
+ * where the eyes look within it. `open` is the lids (1 open, 0 shut); `mouth` how much it's
+ * talking and `talk` the talking's phase.
+ */
+export interface Pose {
+  tilt: number;
+  x: number;
+  y: number;
+  lean: number;
+  turn: number;
+  pitch: number;
+  eyeX: number;
+  eyeY: number;
+  open: number;
+  mouth: number;
+  talk: number;
+}
+
+export const NEUTRAL: Pose = { tilt: 0, x: 0, y: 0, lean: 0, turn: 0, pitch: 0, eyeX: 0, eyeY: 0, open: 1, mouth: 0, talk: 0 };
+export const CHANNELS = ["tilt", "x", "y", "lean", "turn", "pitch", "eyeX", "eyeY", "open", "mouth"] as const;
+
+const TAU = Math.PI * 2;
+const clamp = (v: number, lo: number, hi: number) => (v < lo ? lo : v > hi ? hi : v);
+const smooth = (v: number) => {
+  const t = clamp(v, 0, 1);
+  return t * t * (3 - 2 * t);
+};
+const wave = (t: number, period: number, at = 0) => Math.sin(TAU * (t / period + at));
+const frac = (v: number) => v - Math.floor(v);
+/** 1 inside [a, b] of a cycle, easing in and out over `edge`. */
+const within = (u: number, a: number, b: number, edge: number) => smooth((u - a) / edge) * (1 - smooth((u - b + edge) / edge));
+/** A stable coin for the k-th cycle. */
+const coin = (k: number, salt: number) => frac(Math.sin(k * 127.1 + salt * 311.7) * 43758.5453);
+
+/** The still pose that says a behaviour: the server's first paint, reduced motion, and where each loop is centred. */
+export function restPose(b: Behaviour, tm: Temperament): Pose {
+  const side = tm.side;
+  switch (b) {
+    case "thinking":
+      return { ...NEUTRAL, tilt: side * 5 * tm.tilt, y: -0.004, turn: side * 0.2, pitch: -0.3, eyeX: side * 0.6, eyeY: -0.75 };
+    case "reading":
+      return { ...NEUTRAL, tilt: side * 1, turn: 0, pitch: 0.3, eyeX: -0.2, eyeY: 0.05 };
+    case "searching":
+      return { ...NEUTRAL, tilt: side * 1.5, turn: side * 0.35, pitch: -0.05, eyeX: side * 0.75 };
+    case "editing":
+      return { ...NEUTRAL, tilt: side * 1.5, y: 0.008, pitch: 0.5, eyeY: 0.65 };
+    case "running":
+      return { ...NEUTRAL, y: 0.006, lean: 0.035, pitch: 0.15, eyeY: 0.12 };
+    case "writing":
+      return { ...NEUTRAL, y: -0.005, pitch: -0.2, eyeY: -0.15, mouth: 0.5, talk: 1.2 };
+    case "busy":
+      return { ...NEUTRAL, pitch: 0.05, eyeX: 0, eyeY: 0.05 };
+    case "asking":
+      return { ...NEUTRAL, tilt: side * 4.5 * tm.tilt, pitch: -0.05, eyeY: -0.05 };
+    case "blocked":
+      return { ...NEUTRAL, tilt: -side * 2, y: 0.012, pitch: 0.35, eyeY: 0.3, open: 0.42 };
+    case "failed":
+      return { ...NEUTRAL, tilt: -side * 1.5, y: 0.014, pitch: 0.4, eyeY: 0.25, open: 0 };
+    case "asleep":
+      return { ...NEUTRAL, tilt: side * 3, y: 0.014, pitch: 0.35, eyeY: 0.2, open: 0 };
+    default:
+      return NEUTRAL;
+  }
+}
+
+/** What a picture this size keeps (docs/code/bots.md §10.1, "Sizes"). */
+export const keeps = (size: number) => ({
+  /** Below 20 px only the eyes move: the head, the outline and the features stay put. */
+  head: size >= 20,
+  blink: size >= 20,
+  glance: size >= 24,
+  /** The slow loops of a still state (breathing, asleep, on hold). */
+  breathe: size >= 40,
+  /** The slightest breathing at rest. */
+  idleBreathe: size >= 64,
+});
+
+/** Whether a behaviour moves on its own at this size (it needs frames while it holds). */
+export function loops(b: Behaviour, size: number): boolean {
+  if (isBusy(b)) return true;
+  const k = keeps(size);
+  if (b === "blocked" || b === "asleep") return k.breathe;
+  if (b === "idle" || b === "done") return k.idleBreathe;
+  return false;
+}
+
+/**
+ * Where the head is in a behaviour's loop at `t` loop-seconds (real time × tempo, plus the bot's
+ * phase). Busy loops are 1–2.4 s; a still state's breathing is slower.
+ */
+export function loopPose(b: Behaviour, t: number, tm: Temperament, size: number): Pose {
+  const p = restPose(b, tm);
+  const side = tm.side;
+  const k = keeps(size);
+  switch (b) {
+    case "thinking": {
+      p.tilt += 1.4 * tm.sway * wave(t, 2.4);
+      p.x += 0.004 * tm.sway * wave(t, 2.4, 0.25);
+      p.turn += 0.06 * wave(t, 2.4, 0.1);
+      // Now and then it looks elsewhere: the other side, a moment, and back.
+      const cycle = 5.2;
+      const n = Math.floor(t / cycle);
+      if (coin(n, tm.phase) < 0.5) {
+        const away = within(frac(t / cycle), 0.5, 0.82, 0.08);
+        p.eyeX += (-side * 0.55 - p.eyeX) * away;
+        p.eyeY += (-0.35 - p.eyeY) * away;
+        p.turn += -side * 0.25 * away;
+      }
+      return p;
+    }
+    case "reading": {
+      // Along a line (most of the beat), back to the start of the next one (quickly), four lines a page.
+      const line = 1.7;
+      const u = frac(t / line);
+      const row = Math.floor(t / line) % 4;
+      const along = u < 0.8 ? -0.65 + 1.3 * (0.25 * (u / 0.8) + 0.75 * smooth(u / 0.8)) : 0.65 - 1.3 * smooth((u - 0.8) / 0.2);
+      p.eyeX = along;
+      p.eyeY = -0.25 + row * 0.18;
+      p.turn = along * 0.22;
+      p.pitch += row * 0.04;
+      p.tilt += along * 0.8;
+      return p;
+    }
+    case "searching": {
+      // Left, a look, right, a look, back.
+      const u = frac(t / 2.6);
+      const look = -smooth(u / 0.12) * (1 - smooth((u - 0.4) / 0.15)) + smooth((u - 0.4) / 0.15) * (1 - smooth((u - 0.8) / 0.15)) * 1;
+      const dir = side * look;
+      p.eyeX = dir * 0.8;
+      p.turn = dir * 0.42;
+      p.tilt = dir * 1.6;
+      return p;
+    }
+    case "editing": {
+      // Small steady nods over the keys; the eyes drift along the line it's typing.
+      const tap = Math.max(0, Math.sin((TAU * t) / 0.62)) ** 2;
+      p.y += 0.006 * tm.nod * tap;
+      p.pitch += 0.1 * tap;
+      p.eyeX = 0.35 * wave(t, 3.6);
+      p.turn = 0.06 * wave(t, 3.6);
+      return p;
+    }
+    case "running": {
+      // Leaning in, watching, still but for a small wait-bob.
+      p.y += 0.004 * tm.nod * wave(t, 1.8);
+      p.lean += 0.004 * wave(t, 1.8, 0.25);
+      return p;
+    }
+    case "writing": {
+      // Head up, talking quietly: the mouth's beat is uneven, like speech; a small nod with the phrase.
+      const say = 0.55 + 0.25 * wave(t, 0.53) + 0.2 * wave(t, 0.31, 0.3);
+      const pause = 1 - within(frac(t / 3.3), 0.78, 0.98, 0.06);
+      p.mouth = clamp(say, 0, 1) * pause;
+      p.talk = (TAU * t) / 0.42;
+      p.y += 0.003 * tm.nod * wave(t, 2.2);
+      p.turn = 0.08 * wave(t, 4.4);
+      return p;
+    }
+    case "busy": {
+      // The plain busy pose: the eyes go side to side, the head a little with them.
+      p.eyeX = 0.6 * wave(t, 2.4);
+      p.turn = 0.14 * wave(t, 2.4);
+      p.tilt = side * 0.8 * tm.sway * wave(t, 4.8);
+      return p;
+    }
+    case "blocked":
+    case "asleep": {
+      if (!k.breathe) return p;
+      p.y += 0.005 * wave(t, 3.6);
+      p.lean += 0.006 * wave(t, 3.6, 0.2);
+      return p;
+    }
+    case "idle":
+    case "done": {
+      if (!k.idleBreathe) return p;
+      p.y += 0.002 * wave(t, 4);
+      p.lean += 0.003 * wave(t, 4, 0.2);
+      return p;
+    }
+    default:
+      return p;
+  }
+}
+
+/**
+ * How long until the loop's current gesture ends, so leaving it finishes the gesture rather than
+ * cutting it (a nod, a line, a look): at most `cap` seconds, else 0 and the springs carry it.
+ */
+export function beatLeft(b: Behaviour, t: number, cap = 0.45): number {
+  const beat: Partial<Record<Behaviour, number>> = { thinking: 1.2, reading: 1.7, searching: 0.65, editing: 0.62, running: 0.9, writing: 0.42, busy: 1.2 };
+  const n = beat[b];
+  if (!n) return 0;
+  const left = n - (t % n);
+  return left <= cap ? left : 0;
+}
+
+/** A one-off movement on entering a state, seen only when the state changes while it's shown. */
+export type Gesture = "nod" | "ask" | "shake";
+
+export function gestureOf(from: Behaviour | null, to: Behaviour): Gesture | null {
+  if (!from || from === to) return null;
+  if (to === "failed") return "shake";
+  if (to === "asking") return "ask";
+  if (to === "done" && isBusy(from)) return "nod";
+  return null;
+}
+
+export const GESTURE_SECONDS: Record<Gesture, number> = { nod: 0.7, ask: 0.9, shake: 0.6 };
+
+/** A gesture's offsets `s` seconds after it starts. */
+export function gesturePose(g: Gesture, s: number, tm: Temperament): Partial<Pose> {
+  const u = clamp(s / GESTURE_SECONDS[g], 0, 1);
+  const bump = Math.sin(Math.PI * u) ** 2;
+  switch (g) {
+    case "nod":
+      return { y: 0.02 * tm.nod * bump, pitch: 0.35 * bump };
+    case "ask": {
+      // It comes round first, then one small nod as it starts asking.
+      const v = clamp((s - 0.25) / 0.55, 0, 1);
+      const nod = Math.sin(Math.PI * v) ** 2;
+      return { y: 0.016 * tm.nod * nod, pitch: 0.25 * nod };
+    }
+    case "shake": {
+      // One small shake (AGENTS.md: "error: red plus a small jolt"), eyes still open while it shakes.
+      const fade = 1 - smooth(u);
+      const sh = Math.sin(TAU * 2 * u) * fade;
+      return { turn: 0.7 * sh, x: 0.016 * sh, tilt: 2 * sh, open: 1 - smooth((u - 0.6) / 0.4) };
+    }
+  }
+}
+
+/** A blink's closing, 0–1, `s` seconds into it: down quickly, up a little slower. */
+export function blinkAt(s: number): number {
+  if (s < 0 || s > 0.2) return 0;
+  return s < 0.07 ? smooth(s / 0.07) : s < 0.09 ? 1 : 1 - smooth((s - 0.09) / 0.11);
+}
+export const BLINK_SECONDS = 0.2;
+
+/** Which behaviours blink, glance, and turn toward the pointer. */
+export const blinks = (b: Behaviour) => b !== "failed" && b !== "asleep" && b !== "stopped" && b !== "waiting" && b !== "blocked";
+export const glances = (b: Behaviour) => b === "idle" || b === "done";
+/** `near`: the head turns toward a pointer that comes close; `page`: it faces the pointer wherever it is. */
+export function attends(b: Behaviour, look: boolean): "none" | "near" | "page" {
+  if (b === "asking") return "page";
+  if (b === "idle" || b === "done") return look ? "page" : "near";
+  return "none";
+}
+
+/** Where the pointer is from the head: a direction (each −1…1) and how much it pulls (0–1). */
+export interface Pull {
+  x: number;
+  y: number;
+  w: number;
+}
+
+/** The pull of a pointer `dx`, `dy` px from the centre of a picture `size` px wide. */
+export function pullOf(dx: number, dy: number, size: number, mode: "near" | "page"): Pull {
+  const far = Math.hypot(dx, dy);
+  const reach = mode === "page" ? Infinity : Math.max(size * 3.5, 110);
+  const w = mode === "page" ? 1 : 1 - smooth((far - reach * 0.45) / (reach * 0.55));
+  // Full turn from a picture's width (or 160 px) away; nearer, in proportion.
+  const k = Math.min(1, far / Math.max(size, 160)) / (far || 1);
+  return { x: clamp(dx * k, -1, 1), y: clamp(dy * k, -1, 1), w };
+}
+
+/** A pose turned toward the pointer: asking faces it (head and eyes), idle turns a little. */
+export function attend(p: Pose, pull: Pull, b: Behaviour): Pose {
+  if (!pull.w) return p;
+  const face = b === "asking" ? 1 : 0.55;
+  return {
+    ...p,
+    turn: p.turn + pull.x * 0.4 * face * pull.w,
+    pitch: p.pitch + pull.y * 0.3 * face * pull.w,
+    eyeX: p.eyeX + (pull.x * 0.75 - p.eyeX) * pull.w,
+    eyeY: p.eyeY + (pull.y * 0.6 - p.eyeY) * pull.w,
+  };
+}
+
+// ── from a pose to the picture ──
+
+/** The face's parts in pixels, as the transforms need them. */
+export interface Rig {
+  size: number;
+  eyes: { cx: number; cy: number }[];
+  /** An eye's height scale when shut, and its width scale (shut eyes are a little wider). */
+  shutY: number;
+  shutX: number;
+  mouth: { kind: "dash" | "dots" | "levels"; at: { cx: number; cy: number }[] } | null;
+}
+
+export function rigOf(face: BotFace | null, size: number): Rig {
+  if (!face) return { size, eyes: [], shutY: 1, shutX: 1, mouth: null };
+  const e = face.eyes[0];
+  const small = size < 28;
+  const shutH = small ? 0.06 : 0.04;
+  const mouthDots = face.dots.filter((d) => d.part === "mouth");
+  return {
+    size,
+    eyes: face.eyes.map((r) => ({ cx: (r.x + r.w / 2) * size, cy: (r.y + r.h / 2) * size })),
+    shutY: Math.min(1, shutH / e.h),
+    shutX: (Math.max(e.w, 0.15) * 1.04) / e.w,
+    mouth: face.mouth
+      ? { kind: "dash", at: [{ cx: (face.mouth.x + face.mouth.w / 2) * size, cy: (face.mouth.y + face.mouth.h / 2) * size }] }
+      : mouthDots.length
+        ? { kind: mouthDots.length > 3 ? "levels" : "dots", at: mouthDots.map((d) => ({ cx: d.x * size, cy: d.y * size })) }
+        : null,
+  };
+}
+
+/** Every transform the picture carries, as SVG `transform` attributes ("" for none). */
+export interface Frame {
+  head: string;
+  shell: string;
+  features: string;
+  eyes: string;
+  eye: string[];
+  mouth: string[];
+}
+
+const n = (v: number) => {
+  const r = Math.round(v * 100) / 100;
+  return r === 0 ? "0" : String(r);
+};
+const about = (cx: number, cy: number, sx: number, sy: number) =>
+  Math.abs(sx - 1) < 0.002 && Math.abs(sy - 1) < 0.002 ? "" : `translate(${n(cx)} ${n(cy)}) scale(${sx.toFixed(3)} ${sy.toFixed(3)}) translate(${n(-cx)} ${n(-cy)})`;
+const move = (x: number, y: number) => (Math.abs(x) < 0.005 && Math.abs(y) < 0.005 ? "" : `translate(${n(x)} ${n(y)})`);
+const join = (...parts: string[]) => parts.filter(Boolean).join(" ");
+
+/**
+ * A pose as transforms. The head turns about its neck (low in the hexagon); the outline moves a
+ * little and narrows as it turns; the features move further (the parallax that makes it a head);
+ * the eyes further still. Small pictures move their features and eyes a little more, so the
+ * motion still reads at 24 px; below 20 px only the eyes move.
+ */
+export function frameOf(p: Pose, rig: Rig): Frame {
+  const s = rig.size;
+  const c = s / 2;
+  const neck = s * 0.82;
+  const amp = s < 32 ? 1.3 : s < 64 ? 1.12 : 1;
+  const k = keeps(s);
+  const open = clamp(p.open, 0, 1);
+  const sy = Math.max(rig.shutY, open);
+  const sx = 1 + (rig.shutX - 1) * (1 - open);
+  const eyes = k.head
+    ? move((p.eyeX * 0.048 * amp + p.turn * 0.016) * s, (p.eyeY * 0.035 * amp + p.pitch * 0.012) * s)
+    : move((p.eyeX * 0.05 + p.turn * 0.04) * s, (p.eyeY * 0.04 + p.pitch * 0.03) * s);
+  const mouth: string[] = [];
+  if (rig.mouth) {
+    const m = clamp(p.mouth, 0, 1);
+    rig.mouth.at.forEach((d, i) => {
+      if (m < 0.01) return mouth.push("");
+      if (rig.mouth!.kind === "dash") {
+        const o = 0.5 + 0.5 * Math.sin(p.talk);
+        return mouth.push(about(d.cx, d.cy, 1 - 0.14 * m * o, 1 + 1.3 * m * o));
+      }
+      if (rig.mouth!.kind === "dots") return mouth.push(move(0, -m * 0.02 * s * Math.max(0, Math.sin(p.talk + i * 1.25))));
+      const g = 1 + 0.55 * m * (0.5 + 0.5 * Math.sin(p.talk + i * 1.7));
+      return mouth.push(about(d.cx, d.cy, g, g));
+    });
+  }
+  // The ring around the hexagon is the frame and never moves, so the outline tilts and leans only
+  // a little (its corners stay inside the ring's gap) and the face takes the rest of the tilt:
+  // the eye line says the head is tilted, and the face turning further than its outline is depth.
+  const shellTilt = clamp(p.tilt * 0.4, -2.5, 2.5);
+  const faceTilt = p.tilt - shellTilt;
+  const lean = clamp(p.lean, -0.025, 0.025);
+  return {
+    head: k.head
+      ? join(
+          move(p.x * s, p.y * s),
+          Math.abs(shellTilt) < 0.02 ? "" : `rotate(${shellTilt.toFixed(2)} ${n(c)} ${n(c)})`,
+          about(c, neck, 1 + lean, 1 + lean),
+        )
+      : "",
+    shell: k.head ? join(move(p.turn * 0.014 * s, p.pitch * 0.01 * s), about(c, c, 1 - Math.abs(p.turn) * 0.035, 1 - Math.abs(p.pitch) * 0.025)) : "",
+    features: k.head
+      ? join(move(p.turn * 0.05 * amp * s, p.pitch * 0.04 * amp * s), Math.abs(faceTilt) < 0.02 ? "" : `rotate(${faceTilt.toFixed(2)} ${n(c)} ${n(s * 0.56)})`)
+      : "",
+    eyes,
+    eye: rig.eyes.map((e) => about(e.cx, e.cy, sx, sy)),
+    mouth,
+  };
+}

@@ -2012,10 +2012,46 @@ outline alone:
   with a forehead light or cheeks on some at larger sizes. The seed (the bot, or its shuffled
   `avatar.seed`) picks a lit head with dark features or a dark head with lit ones, the eyes'
   shape and spacing, and the mouth. Two eyes read as a face at 16px.
-- It's alive, calmly: from 36px the eyes blink now and then (each bot on its own beat); while
-  the bot is busy they travel side to side; from 96px they follow the pointer. Blocked
-  half-shuts them; failed, or a bot that's off, shuts them. Reduced motion stops all of it.
-- An uploaded image is clipped to the same hexagon.
+- An uploaded image is clipped to the same hexagon, and is the face: it moves with the head.
+
+**The living head.** A bot looks like a teammate at the next desk who is visibly doing
+something, readable from the corner of an eye at sidebar size. The head (the hexagon and
+everything in it) moves as one body, with depth: turning, the outline moves a little and
+narrows, the features move further, the eyes further still. It tilts (a few degrees: the outline
+at most 2.5°, inside the ring's gap, and the face the rest), turns, nods, bobs and leans (a
+percent or two of the size). Small amplitudes, never a mascot.
+
+| State | What the head does |
+| --- | --- |
+| Idle, Done | almost still: a blink every few seconds, a rare glance, the slightest breathing from 64px; a pointer that comes near turns the head a little toward it (`look`, on from 96px: wherever it is). Done arriving from busy: one nod |
+| Thinking | head tilted to its side, eyes up and away, a slow sway (2.4 s); now and then it looks the other way |
+| Working | by `activity` (`activityOf(live.step)`, `lib/bot-activity.ts`): **reading** (read, web, review) the eyes run along a line and drop to the next, the head following; **searching** left, right, back; **editing** eyes down, small steady nods; **running** (command, test, push) leans in and watches, a small wait-bob; **writing** (comment, its report; or `activity="writing"` while it thinks) head up, the mouth's dots or dash move quietly. A plan or nothing known: the eyes go side to side |
+| Needs you | turns to face the pointer (else straight out), tilts its head, one small nod as it starts asking; then waits, looking at you |
+| On hold | head a little down, eyes half shut, slow breathing (3.6 s, from 40px) |
+| Failed | one small shake when it happens, then eyes shut, head down |
+| Stopped | still |
+| Asleep (off) | head down, eyes shut, slow breathing (from 40px), dimmed |
+
+- Entering a state is a movement: critically damped springs (no overshoot), the head round in
+  about 300ms. Leaving a loop finishes the gesture it's in (a line, a nod) when that ends within
+  0.45 s. One-off gestures (nod, shake) and blinks play only when the state changes on screen.
+- Each bot's seed gives it a temperament (`temperament`): its tempo, its place in every loop,
+  the side it tilts to, how much it tilts, nods and sways, so a list never moves in unison.
+- Sizes: below 20px only the eyes move (travel and lids) and the state is the dot; from 20px
+  the head moves and blinks; glances from 24px; the slow breathing of a still state from 40px;
+  at rest from 64px. Under 32px the features and eyes travel a little further, so it reads.
+- Reduced motion: nothing moves, and the pose still says the state (tilted and looking up for
+  Thinking, eyes down for editing, facing out and tilted for Needs you, head down and lids half
+  shut for On hold, shut for Failed and asleep). The server draws the same rest pose, so the
+  first paint matches hydration.
+- Cost: no CSS animation; `lib/bot-head.ts` runs every avatar on one `requestAnimationFrame`
+  ticker and writes SVG `transform`s only when they change. A head that has settled with
+  nothing to do leaves the loop; when none moves there are no frames, only one timer for the next
+  blink. Offscreen (one shared IntersectionObserver) and in a hidden tab, nothing runs. Measured
+  in headless Chrome: 20 avatars at 24px in a sidebar, 0.1–0.27ms of script and 0.15–0.42ms of
+  style and layout a frame; 100, at most 0.33ms and 0.92ms.
+- The ring and the dot are the frame: they never move with the head.
+- The pose model is `lib/bot-motion.ts` (pure); the ticker and springs are `lib/bot-head.ts`.
 
 - From 24px up, the bot's display state is a 1.5px ring around the hexagon: accent while
   Working, muted while Blocked, danger when Failed, none when Done.

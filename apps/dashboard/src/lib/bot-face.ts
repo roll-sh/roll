@@ -27,6 +27,8 @@ export interface FaceDot {
   y: number;
   r: number;
   opacity: number;
+  /** The mouth's (it moves while the bot writes), the forehead's or a cheek's. */
+  part: "mouth" | "brow" | "cheek";
 }
 
 export interface BotFace {
@@ -92,14 +94,14 @@ export function botFace(seed: string, size: number, expression: Expression = "re
     // Under 56 px the mouth is drawn heavier, so it's still a mouth at 36.
     const m = size < 56 ? 1.3 : 1;
     if (mouthKind === "dash") mouth = { x: 0.5 - 0.085, y: y - 0.02 * m, w: 0.17, h: 0.04 * m, r: 0.02 * m };
-    else if (mouthKind === "dots") for (const dx of [-0.082, 0, 0.082]) dots.push({ x: 0.5 + dx, y, r: 0.024 * m, opacity: 1 });
-    else if (mouthKind === "levels") levels.forEach((l, i) => dots.push({ x: 0.5 + (i - 2) * 0.066, y, r: (0.015 + l * 0.018) * m, opacity: 0.6 + l * 0.4 }));
+    else if (mouthKind === "dots") for (const dx of [-0.082, 0, 0.082]) dots.push({ x: 0.5 + dx, y, r: 0.024 * m, opacity: 1, part: "mouth" });
+    else if (mouthKind === "levels") levels.forEach((l, i) => dots.push({ x: 0.5 + (i - 2) * 0.066, y, r: (0.015 + l * 0.018) * m, opacity: 0.6 + l * 0.4, part: "mouth" }));
   }
   if (size >= 48) {
-    if (top < 0.3) dots.push({ x: 0.5, y: 0.235, r: 0.027, opacity: 0.6 });
-    else if (top < 0.55) for (const dx of [-0.07, 0, 0.07]) dots.push({ x: 0.5 + dx, y: 0.245, r: 0.016, opacity: 0.45 });
+    if (top < 0.3) dots.push({ x: 0.5, y: 0.235, r: 0.027, opacity: 0.6, part: "brow" });
+    else if (top < 0.55) for (const dx of [-0.07, 0, 0.07]) dots.push({ x: 0.5 + dx, y: 0.245, r: 0.016, opacity: 0.45, part: "brow" });
   }
-  if (size >= 56 && cheeks) for (const dx of [-0.31, 0.31]) dots.push({ x: 0.5 + dx, y: 0.6, r: 0.02, opacity: 0.4 });
+  if (size >= 56 && cheeks) for (const dx of [-0.31, 0.31]) dots.push({ x: 0.5 + dx, y: 0.6, r: 0.02, opacity: 0.4, part: "cheek" });
 
   return { lit, eyes: [eye(0.5 - half), eye(0.5 + half)], mouth, dots, blink };
 }

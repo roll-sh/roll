@@ -1,8 +1,11 @@
 import { useReducedMotion } from "@roll/brand";
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { Avatar, DisplayState } from "@/lib/bots-api";
+import type { Activity } from "@/lib/bot-activity";
 import { botFace, type Expression } from "@/lib/bot-face";
+import { Head, type HeadSpec } from "@/lib/bot-head";
 import { hexPath } from "@/lib/bot-hex";
+import { type Behaviour, behaviourOf, frameOf, restPose, rigOf, temperament } from "@/lib/bot-motion";
 import { STATES } from "@/lib/bot-state";
 
 /** The ring's or dot's colour for a state; none when Done (and Thinking reads as Working's). */
@@ -14,8 +17,8 @@ const TONE: Partial<Record<DisplayState, string>> = {
   failed: "text-danger",
 };
 
-/** What the eyes do in a state: half shut while blocked, shut when it failed. */
-const EYES: Partial<Record<DisplayState, Expression>> = { blocked: "low", failed: "shut" };
+/** What the lids say (`data-eyes`): half shut on hold, shut when it failed or sleeps. */
+const LIDS: Partial<Record<Behaviour, Expression>> = { blocked: "low", failed: "shut", asleep: "shut" };
 
 /** Whether a class list sets the box's size (`size-24`, `lg:w-64`), so the picture scales to it rather than to `size`. */
 const sizedBy = (className?: string) => !!className && /(^|\s)([\w-]+:)*(size|w|h)-/.test(className);
@@ -23,75 +26,54 @@ const sizedBy = (className?: string) => !!className && /(^|\s)([\w-]+:)*(size|w|
 /** A name for the face: the same bot is the same face everywhere it appears. */
 export const botSeed = (owner: string, handle: string) => `bot:${owner.toLowerCase()}/${handle.toLowerCase()}`;
 
-/** How far the eyes travel, as a share of the picture: side to side while busy, and toward the pointer. */
-const TRAVEL = 0.034;
-
 /**
- * The eyes follow the pointer on a large picture (a profile, the new-bot page): a short way, eased,
- * one write a frame. Nothing moves with reduced motion.
+ * The head's motion: a `Head` on the page's one ticker, made after the first paint (the rest
+ * pose, as the server drew it) and told of every change. With reduced motion it joins no ticker
+ * and writes each state's rest pose as the state changes.
  */
-function useLook(on: boolean, size: number) {
-  const ref = useRef<SVGGElement>(null);
-  const reduced = useReducedMotion();
+function useHead(root: React.RefObject<HTMLSpanElement | null>, spec: HeadSpec, picture: string) {
+  const head = useRef<Head | null>(null);
+  const latest = useRef(spec);
+  latest.current = spec;
   useEffect(() => {
-    const g = ref.current;
-    const svg = g?.ownerSVGElement;
-    if (!on || reduced || !g || !svg) return;
-    let frame = 0;
-    let at: { x: number; y: number } | null = null;
-    const draw = () => {
-      frame = 0;
-      if (!at) {
-        g.style.transform = "";
-        return;
-      }
-      const box = svg.getBoundingClientRect();
-      if (!box.width) return;
-      const dx = at.x - (box.left + box.width / 2);
-      const dy = at.y - (box.top + box.height / 2);
-      const far = Math.hypot(dx, dy);
-      // Full travel from a picture's width away; nearer, in proportion.
-      const reach = (Math.min(1, far / Math.max(box.width, 160)) * TRAVEL * size) / (far || 1);
-      g.style.transform = `translate(${(dx * reach).toFixed(2)}px, ${(dy * reach).toFixed(2)}px)`;
-    };
-    const ask = () => {
-      if (!frame) frame = requestAnimationFrame(draw);
-    };
-    const move = (e: PointerEvent) => {
-      at = { x: e.clientX, y: e.clientY };
-      ask();
-    };
-    const leave = () => {
-      at = null;
-      ask();
-    };
-    window.addEventListener("pointermove", move, { passive: true });
-    document.documentElement.addEventListener("pointerleave", leave);
+    const svg = root.current?.querySelector("svg");
+    if (!root.current || !svg) return;
+    const one = (s: string) => svg.querySelector<SVGElement>(`[data-part=${s}]`);
+    const all = (s: string) => [...svg.querySelectorAll<SVGElement>(`[data-part=${s}]`)];
+    const h = new Head({ root: root.current, head: one("head"), shell: all("shell"), features: one("features"), eyes: one("eyes"), eye: all("eye"), mouth: all("mouth") }, latest.current);
+    head.current = h;
     return () => {
-      window.removeEventListener("pointermove", move);
-      document.documentElement.removeEventListener("pointerleave", leave);
-      if (frame) cancelAnimationFrame(frame);
-      g.style.transform = "";
+      h.stop();
+      head.current = null;
     };
-  }, [on, reduced, size]);
-  return ref;
+  }, [root, picture]);
+  const { behaviour, reduced, look, rig, temperament: tm } = spec;
+  useEffect(() => {
+    head.current?.set(latest.current);
+  }, [behaviour, reduced, look, rig, tm]);
 }
 
 /**
  * A bot's picture (docs/code/bots.md §10.1). A person is a round field of dots and an org a
  * rounded square of them; a bot is a **face in a hexagon**: two eyes and a small mouth
  * (`botFace`), on a lit head or a dark one, so it reads as a bot at 16 px and from the corner of
- * an eye. An uploaded image is clipped to the same hexagon.
+ * an eye. An uploaded image is clipped to the same hexagon, and is the face.
  *
- * It's alive, calmly: from 36 px the eyes blink now and then (each bot on its own beat), while the
- * bot is busy they travel side to side, and with `look` (on by default from 96 px) they follow
- * the pointer. Blocked half-shuts them; failed, or `asleep` (a bot that's off), shuts them. With
- * `state`, from 24 px up a 1.5 px ring says it (accent while busy or asking, muted while blocked,
- * danger when failed, none when done) and breathes only while busy; below 24 px it's a 6 px dot at
- * the lower right. The "bot" chip goes beside its name wherever it's named.
+ * It's a teammate at the next desk: the head (the hexagon and everything in it) moves as one body,
+ * with depth, and what it does says what the bot is doing. Thinking, it tilts its head and looks
+ * up and away; working, it reads along lines, looks around, nods over the keys, leans in to watch a
+ * command, or talks (`activity`, from `activityOf(live.step)`); needing you, it turns to you and
+ * nods once; on hold, head down and eyes half shut; failed, one small shake, then eyes shut; done,
+ * one nod. At rest it blinks now and then and turns a little toward a pointer that comes near (with
+ * `look`, on from 96 px, wherever the pointer is). `asleep` (off or paused): head down, eyes shut,
+ * dimmed. Reduced motion holds each state's pose, still. With `state`, from 24 px up a 1.5 px ring
+ * says it (accent while busy or asking, muted while blocked, danger when failed, none when done)
+ * and breathes only while busy; below 24 px it's a 6 px dot at the lower right. The ring and dot
+ * are the frame: they never move with the head. The "bot" chip goes beside its name wherever it's
+ * named.
  *
- * `waiting`: a part that hasn't started (a goal's child before its turn): dimmed, the eyes at rest
- * and still (no blink, no travel, no look), and no ring or dot whatever `state` says.
+ * `waiting`: a part that hasn't started (a goal's child before its turn): dimmed, the head at rest
+ * and still, and no ring or dot whatever `state` says.
  *
  * `size` is in px. A `className` may carry spacing or opacity; one that sizes it (`size-24
  * lg:size-64`) draws it at `size` and lets it scale, its hairline staying one pixel.
@@ -102,6 +84,7 @@ export function BotAvatar({
   avatar,
   size = 40,
   state,
+  activity,
   asleep = false,
   waiting = false,
   look,
@@ -112,20 +95,32 @@ export function BotAvatar({
   avatar?: Avatar | null;
   size?: number;
   state?: DisplayState;
-  /** The bot is off: eyes shut, dimmed. */
+  /** What it's doing while it works (`activityOf(live.step)`); "writing" also while it thinks. */
+  activity?: Activity | null;
+  /** The bot is off or paused: head down, eyes shut, dimmed. */
   asleep?: boolean;
-  /** A part that hasn't started: dimmed, eyes at rest and still, no ring. */
+  /** A part that hasn't started: dimmed, the head at rest and still, no ring. */
   waiting?: boolean;
-  /** The eyes follow the pointer. On from 96 px unless said otherwise. */
+  /** At rest, the head and eyes follow the pointer wherever it is. On from 96 px unless said otherwise. */
   look?: boolean;
   className?: string;
 }) {
   const id = useId().replace(/:/g, "");
   const s = size;
+  const root = useRef<HTMLSpanElement>(null);
   const image = avatar?.kind === "image" ? avatar.url : null;
   const seed = avatar?.kind === "generated" && avatar.seed ? `bot:${avatar.seed}` : botSeed(owner, handle);
-  const expression: Expression = asleep ? "shut" : waiting ? "rest" : ((state && EYES[state]) ?? "rest");
-  const face = image ? null : botFace(seed, s, expression);
+  const behaviour = behaviourOf({ state, activity, asleep, waiting });
+  const face = useMemo(() => (image ? null : botFace(seed, s)), [image, seed, s]);
+  const rig = useMemo(() => rigOf(face, s), [face, s]);
+  const tm = useMemo(() => temperament(seed), [seed]);
+  const reduced = useReducedMotion();
+  useHead(root, { behaviour, rig, temperament: tm, look: look ?? s >= 96, reduced }, `${s}:${image ?? seed}`);
+  // The pose React draws is the first one (the server's, and hydration's): after that the head
+  // moves the picture itself, and a render must not put an old pose back under it.
+  const [first] = useState(behaviour);
+  const frame = useMemo(() => frameOf(restPose(first, tm), rig), [first, tm, rig]);
+
   const tone = state && !waiting ? TONE[state] : undefined;
   // A ring or dot stays while the picture shows a state at all, so one that starts (Done →
   // Working) or ends fades rather than pops, in the colour it last had.
@@ -138,70 +133,70 @@ export function BotAvatar({
   // (the svg's overflow shows), so a ring never moves what's around the avatar.
   const gap = s >= 64 ? 3 : 2;
   const busy = state && !waiting ? STATES[state].busy : false;
-  // A bot that stops being busy finishes the sweep it's in (it ends with the eyes in the middle)
-  // rather than snapping back.
-  const scanning = !!busy && s >= 20;
-  const [sweep, setSweep] = useState(scanning);
-  const reduced = useReducedMotion();
-  useEffect(() => {
-    if (scanning) setSweep(true);
-    else if (reduced) setSweep(false);
-  }, [scanning, reduced]);
-  const eyes = useLook(!!face && !waiting && (look ?? s >= 96) && expression === "rest", s);
   const px = (n: number) => (n * s).toFixed(2);
   // A lit head carries dark features; a dark head, lit ones.
   const ink = face?.lit ? "fill-bg" : "fill-fg";
+  let mouthDot = 0;
+  // Generous: the image moves inside its hexagon as the head turns, so it's drawn a little larger.
+  const bleed = 0.07 * s;
   return (
     <span
+      ref={root}
       aria-hidden
       data-bot-avatar
       data-waiting={waiting || undefined}
       className={`relative block shrink-0 ${className ?? ""}`}
       style={sizedBy(className) ? undefined : { width: s, height: s }}
     >
-      <svg viewBox={`0 0 ${s} ${s}`} className={`block size-full overflow-visible transition-opacity duration-200 ease-out ${asleep ? "opacity-60" : waiting ? "opacity-45" : ""}`}>
-        {image ? (
-          <>
-            <defs>
-              <clipPath id={`hex${id}`}>
-                <path d={hexPath(s)} />
-              </clipPath>
-            </defs>
-            <path d={hexPath(s, -0.5)} className="fill-panel" />
-            <image href={image} width={s} height={s} preserveAspectRatio="xMidYMid slice" clipPath={`url(#hex${id})`} />
-            <path d={hexPath(s, -0.5)} fill="none" className="stroke-line-2" strokeWidth={1} vectorEffect="non-scaling-stroke" />
-          </>
-        ) : (
-          face && (
+      <svg viewBox={`0 0 ${s} ${s}`} className={`block size-full overflow-visible transition-opacity duration-300 ease-out ${asleep ? "opacity-60" : waiting ? "opacity-45" : ""}`}>
+        <g data-part="head" transform={frame.head || undefined}>
+          {image ? (
             <>
-              <path
-                d={hexPath(s, -0.5)}
-                className={face.lit ? "fill-fg" : "fill-panel-2 stroke-line-2"}
-                strokeWidth={face.lit ? 0 : 1}
-                vectorEffect="non-scaling-stroke"
-                data-head={face.lit ? "lit" : "dark"}
-              />
-              <g className={ink}>
-                {face.dots.map((d, i) => (
-                  <circle key={i} cx={px(d.x)} cy={px(d.y)} r={px(d.r)} opacity={d.opacity} />
-                ))}
-                {face.mouth && <rect x={px(face.mouth.x)} y={px(face.mouth.y)} width={px(face.mouth.w)} height={px(face.mouth.h)} rx={px(face.mouth.r)} />}
-                <g ref={eyes} className="bot-look">
-                  <g
-                    className={`${scanning || sweep ? "bot-scan" : ""} ${s >= 36 && expression === "rest" && !waiting ? "bot-blink" : ""}`}
-                    style={{ ["--bot-scan" as string]: `${px(TRAVEL)}px`, ["--bot-blink" as string]: `-${face.blink.toFixed(2)}s` }}
-                    data-eyes={expression}
-                    onAnimationIteration={(e) => e.animationName === "bot-scan" && !scanning && setSweep(false)}
-                  >
+              <defs>
+                <clipPath id={`hex${id}`}>
+                  <path d={hexPath(s)} />
+                </clipPath>
+              </defs>
+              <path data-part="shell" transform={frame.shell || undefined} d={hexPath(s, -0.5)} className="fill-panel" />
+              <g data-part="shell" transform={frame.shell || undefined} clipPath={`url(#hex${id})`}>
+                <g data-part="features" transform={frame.features || undefined}>
+                  <image href={image} x={-bleed} y={-bleed} width={s + 2 * bleed} height={s + 2 * bleed} preserveAspectRatio="xMidYMid slice" />
+                </g>
+              </g>
+              <path data-part="shell" transform={frame.shell || undefined} d={hexPath(s, -0.5)} fill="none" className="stroke-line-2" strokeWidth={1} vectorEffect="non-scaling-stroke" />
+            </>
+          ) : (
+            face && (
+              <>
+                <path
+                  data-part="shell"
+                  transform={frame.shell || undefined}
+                  d={hexPath(s, -0.5)}
+                  className={face.lit ? "fill-fg" : "fill-panel-2 stroke-line-2"}
+                  strokeWidth={face.lit ? 0 : 1}
+                  vectorEffect="non-scaling-stroke"
+                  data-head={face.lit ? "lit" : "dark"}
+                />
+                <g data-part="features" transform={frame.features || undefined} className={ink}>
+                  {face.dots.map((d, i) => {
+                    const m = d.part === "mouth" && !face.mouth ? mouthDot++ : -1;
+                    return (
+                      <circle key={i} data-part={m >= 0 ? "mouth" : undefined} transform={(m >= 0 && frame.mouth[m]) || undefined} cx={px(d.x)} cy={px(d.y)} r={px(d.r)} opacity={d.opacity} />
+                    );
+                  })}
+                  {face.mouth && (
+                    <rect data-part="mouth" transform={frame.mouth[0] || undefined} x={px(face.mouth.x)} y={px(face.mouth.y)} width={px(face.mouth.w)} height={px(face.mouth.h)} rx={px(face.mouth.r)} />
+                  )}
+                  <g data-part="eyes" transform={frame.eyes || undefined} data-eyes={LIDS[behaviour] ?? "rest"}>
                     {face.eyes.map((e, i) => (
-                      <rect key={i} className="bot-eye" x={px(e.x)} y={px(e.y)} width={px(e.w)} height={px(e.h)} rx={px(e.r)} />
+                      <rect key={i} data-part="eye" transform={frame.eye[i] || undefined} x={px(e.x)} y={px(e.y)} width={px(e.w)} height={px(e.h)} rx={px(e.r)} />
                     ))}
                   </g>
                 </g>
-              </g>
-            </>
-          )
-        )}
+              </>
+            )
+          )}
+        </g>
         {ring && (
           <g className={`transition-opacity duration-200 ease-out motion-reduce:transition-none ${tone ? "" : "opacity-0"}`}>
             <path
