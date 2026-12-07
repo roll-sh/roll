@@ -2062,6 +2062,32 @@ client, (I30 s - I10 s) / (ops30 - ops10) of the server's cgroup): 54,633 -> 54,
 <- 56,440 (n3 first), 55,969 -> 53,588: +0.4%, +1.1%, -4.3%, foreign load 2.2-3.6 cores; b0 alone
 ranges 54.6-56.0 k. Noise: no aggregate runs in a point select.
 
+## Short write transactions, lever 3: a HOT chain asked newest first (2026-12-07, agent 351)
+
+HANDOFF "Short write transactions, lever 3" has what changed. Plain dist builds:
+- **b30**: `e9899d585b`.
+- **n61**: the commit on it.
+
+| | b30 | n61 | % |
+|---|---:|---:|---:|
+| **TPC-B-like, 32 clients, 480,000 seeded, exact connection instructions a transaction** | **286,295 / 286,330** | **281,782 / 281,961** | **-1.5** |
+| end state (account, teller, branch, history digests), failed transactions | equal, 0 | equal, 0 | |
+| one client, 40,000 seeded, autovacuum off: ctid:xmin digests, sizes, n_tup_* | equal | equal | |
+| bulk script: UPDATE half | 9.764 | 9.765 | 0 |
+| bulk script: DELETE a quarter | 3.607 | 3.607 | 0 |
+| bulk script: VACUUM | 1.303 | 1.304 | +0.1 |
+| TPC-H's 22 once (two runs an arm) | 11.4783 / 11.4846 | 11.4802 / 11.4802 | level |
+
+OLTP (one client, 40,000 operations, user instructions an operation over the server's cgroup):
+
+| Case | b30 | n61 |
+|---|---:|---:|
+| point_select | 74,079 / 48,287 | 69,157 / 62,838 |
+| range_scan_100 | 292,200 / 269,098 | 268,399 / 275,650 |
+| secondary_lookup | 229,269 / 228,490 | 225,139 / 230,098 |
+| insert | 83,312 / 82,367 | 86,614 / 82,275 |
+| update_indexed | 86,764 / 83,689 | 82,702 / 82,921 |
+
 ## Short write transactions: per-statement work in the connection threads (2026-12-06, agent 351)
 
 HANDOFF "Short write transactions: TPC-B's per-statement work in the connection threads" has the

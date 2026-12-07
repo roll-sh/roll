@@ -10633,6 +10633,71 @@ and confirm on PGO:
 Agent 218's short-transaction stack (ten steps, `wip/a218`) was gated this way and landed: BENCH
 "Profile-guided build", part 2.
 
+## Short write transactions, lever 3: a HOT chain asked newest first (agent 351)
+
+`cand/a351-23`: one code commit on origin's `90f1ed55ee` and this section. It was measured on
+`e9899d585b`: b30 is that commit, and n61 is the commit on it. The rebase was clean, and the code
+is the same. BENCH "Short write transactions, lever 3" has the tables.
+
+**What it was.** HANDOFF "Short write transactions: TPC-B's per-statement work" parked the size
+model's kill pass at 12.1k instructions of a TPC-B transaction:
+- `Kills::done` → `Btree::kill_walk` → `kill_needed` → `Heap::chain_dead` 7.0k → `Vis::state`
+  4.5k.
+- `chain_dead` (kill_prior_tuple's all_dead) asked each version of a HOT chain whether it is
+  dead, from the root, and stopped at the first that isn't.
+- On an updated row between prunes (tellers and branches), the dead versions come first and the
+  live one last. So every scan of the row asked about every dead version before the live one.
+
+**Built** (`catalog/heapsim.rs`):
+- `chain_dead` walks the chain first, line pointers only (redirects followed, the versions kept
+  in a `SmallVec` of 8), then asks the versions newest first.
+- The answer is unchanged:
+  - true when the walk ends (a version not HOT-updated or with no next, or a dead or unused line
+    pointer) and every version on it is dead;
+  - false for a non-dead version, or a chain that doesn't end within the page's line pointers.
+- Every `chain_dead` caller gets the same answers: the kill pass, `index_scanned`, the btree
+  inserts' deletions.
+- This is not the per-(page, line pointer) memo first proposed. Asking in the other order needs
+  no state that pruning would have to invalidate.
+
+**Results** (plain dist):
+- **TPC-B-like, 32 clients, 480,000 seeded, lane A** (B/N/N/B): the connection threads' exact
+  instructions a transaction are b30 286,295 and 286,330, n61 281,782 and 281,961. That is
+  −4.4k (−1.5%), with every end state equal and no failed transaction.
+- **Byte-identical**: one client, 40,000 seeded transactions, autovacuum off on the four tables,
+  b30 / n61 / n61 / b30. Equal on all four runs (the two b30 runs equal too, so the run is
+  deterministic):
+  - the ctid:xmin digests of `pgbench_accounts`, `pgbench_tellers`, `pgbench_branches` and
+    `pgbench_history`;
+  - the relation sizes;
+  - `seq_scan` / `seq_tup_read` / `idx_scan` / `n_tup_upd` / `n_tup_hot_upd` / `n_dead_tup`;
+  - the balances.
+
+  Those runs' instruction counts follow their tps (the connection threads' polling) and say
+  nothing about speed.
+- **The bulk script** (one run an arm): every step within 0.1%.
+  - Equal: the ctids after COPY and after the UPDATE, xmins 754/758, `n_tup_upd` / hot / newpage
+    500,000 / 0 / 500,000.
+  - Equal: disk use and relation sizes after DELETE and VACUUM, the row check.
+- **TPC-H SF 0.1**: the 22 once level (b30 11.4783 and 11.4846, n61 11.4802 and 11.4802), hashes
+  equal.
+- **OLTP** (one client, 40,000 operations, B/N/N/B): every case inside each arm's own spread.
+- **crash-binary** against n61: seeds 1-3 and `--power drop` 1-3, all ok.
+
+Verification:
+- Debug: `sizing relsize btsim` lib tests (16), `big_tables bulk_delete` (2).
+- `tools/quick-check.sh` didn't run before the hand-in: free disk read 38-51 GB from 01:10 to
+  01:35 UTC, under the 70 GB start floor. The batch train is its quick-check, as the coordinator
+  allowed for this work. It stays queued here.
+
+**Lines replaced** (for the push guard): none added by a recent commit. They come from
+`2a71a91a59` and `0808ed9ac5` (2026-11-17).
+
+**Next in the TPC-B profile** (HANDOFF "Short write transactions: TPC-B's per-statement work"):
+- `sizing::updated` 13.5k;
+- commit 29.7k (`release_locks` 4.5k);
+- `extended_activity` 5.4k.
+
 ## Short write transactions: TPC-B's per-statement work in the connection threads (agent 351)
 
 `cand/a351-22`: two code commits on origin's `e9899d585b` and this section. They were measured on
