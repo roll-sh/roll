@@ -1101,7 +1101,7 @@ async fn usage_is_the_runs_cost_plus_the_markup_and_what_didnt_run_is_free() {
     assert_eq!(s, 200, "{u}");
     let t = &u["totals"];
     assert_eq!((t["runs"].as_i64(), t["not_run"].as_i64(), t["free_runs"].as_i64()), (Some(1), Some(3), Some(2)), "{u}");
-    assert_eq!(t["free"], json!({ "no_rates": 1, "roll": 1, "probe": 0, "unrunnable": 0, "stopped": 0, "unrecorded": 0 }), "{u}");
+    assert_eq!(t["free"], json!({ "no_rates": 1, "roll": 1, "probe": 0, "unrunnable": 0, "stopped": 0, "own_runner": 0, "unrecorded": 0 }), "{u}");
     assert_eq!((t["cost_nanos"].as_i64(), t["price_nanos"].as_i64(), t["markup_nanos"].as_i64()), (Some(c), Some(p), Some(p - c)), "{u}");
     assert_eq!(u["markup_percent"], 20);
     let (_, r) = api(&a.code, "GET", "/v1/code/repos/acme/web/ci/usage").await;
@@ -1324,4 +1324,54 @@ async fn output_before_the_values_is_never_stored() {
     let said = code_control::ci::logs::short_marker(run["log"]["short_why"].as_str().unwrap());
     assert_eq!((run["log"]["incomplete"].as_bool(), log["text"].as_str()), (Some(true), Some(said.as_str())), "{run}");
     assert_eq!(a.code.stored_log_bytes(&a.repo.id, n).await, said.len() as u64);
+}
+
+/// roll CI on an owner's own machine (docs/code/ci-runners.md): with a runner enabled for the
+/// repo, the merge queue's batch goes to it through the real runner (`ci_runner`, its fake
+/// engine) over a real link, its pass lands the change, the record names the runner, and nothing
+/// ran on roll's own (the isolation was never attached).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_runs_on_the_owners_runner_and_lands() {
+    let a = app_with(false, TOML, |c| c.ci_runners.lease = Duration::from_secs(3)).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = format!("http://{}", listener.local_addr().unwrap());
+    let router = code_control::api::router(a.code.clone());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let http = reqwest::Client::new();
+    let reg: Value = http.post(format!("{api}/v1/code/owners/acme/ci/runners")).json(&json!({ "name": "box" })).send().await.unwrap().json().await.unwrap();
+    let token = reg["token"].as_str().unwrap().to_string();
+    let r = http.put(format!("{api}/v1/code/repos/acme/web/ci/runners/box")).json(&json!({})).send().await.unwrap();
+    assert!(r.status().is_success());
+    let state = tempfile::tempdir().unwrap();
+    let cfg = ci_runner::Config { api: api.clone(), token, slots: 2, state: state.path().to_path_buf(), version: "test".into(), engine: ci_runner::Engine::Fake };
+    tokio::spawn(async move { ci_runner::up(cfg, |e| eprintln!("runner: {e:?}"), std::future::pending()).await });
+    let iso = Arc::new(FakeIsolation::default());
+    let runner = Arc::new(code_preview::CheckRunner::new(iso.clone(), 2));
+    a.code.set_runner(runner.clone());
+    Service::new(a.code.clone(), runner).start();
+    until("the runner's link", 10, || {
+        let rs = code_control::ci_runners::store::runners(a.code.db.sql(), &a.repo.owner_id).unwrap();
+        rs.iter().any(|r| r.seen_until > code_sql::now_ms()).then_some(())
+    })
+    .await;
+    a.code.update_repo(&code_control::Caller::Admin, "acme", "web", &json!({ "land_policy": "queue" })).await.unwrap();
+    a.code.start_queues().unwrap();
+    let c = a.change(json!({ "src/main": { "content": "two" } })).await;
+    a.enqueue(&c).await;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while a.landed(&c).is_none() {
+        if Instant::now() > deadline {
+            let runs = a.code.db.ci_runs(&a.repo.id, &code_control::ci::RunFilter { limit: 100, ..Default::default() }).unwrap();
+            let runs: Vec<String> = runs.iter().map(|r| format!("{} {} {} {:?} {:?} {:?}", r.number, r.stage, r.status, r.outcome, r.runner, r.summary)).collect();
+            let jobs: Vec<(String, String, i64, String)> = a.code.db.sql().query("SELECT id, state, attempt, check_name FROM ci_runner_jobs", (), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap();
+            panic!("the change never landed: {:?}\nruns: {runs:#?}\njobs: {jobs:?}", a.get(&c.id).state);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(iso.attaches.load(std::sync::atomic::Ordering::SeqCst), 0, "nothing ran on roll's own runner");
+    let runs = a.code.db.ci_runs(&a.repo.id, &code_control::ci::RunFilter { limit: 100, ..Default::default() }).unwrap();
+    let ran = runs.iter().find(|r| r.outcome.as_deref() == Some("passed")).expect("a run that passed");
+    assert_eq!(ran.runner.as_ref().map(|r| r.1.as_str()), Some("box"), "{ran:?}");
+    assert_eq!((ran.charged_to.as_deref(), ran.price_nanos), (Some("none"), Some(0)));
+    assert!(ran.summary.as_deref().unwrap_or_default().contains("on runner box"), "{:?}", ran.summary);
 }

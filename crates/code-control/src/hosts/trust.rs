@@ -112,9 +112,24 @@ pub(crate) enum Account {
 /// The account the repo's connection acts as on the host, learned from the host the first time
 /// it's needed (connections made before roll asked) and kept on the connection; a host that can't
 /// say is noted there too. A plain git remote has no connection and nothing to read: `Never`.
+///
+/// A connection that knows its account's name but not the host's id for it (Azure DevOps'
+/// connections from before roll kept it) asks again until it learns the id, which replacing its
+/// token compares from then on; until then the name it has stands, whatever the host answers.
 pub(crate) async fn account(code: &Code, side: &HostSide) -> Result<Account> {
     match (&side.learned, &side.account) {
-        (Some(Ok(())), Some(a)) => return Ok(Account::Known(code_forge::Me { name: a.clone(), id: side.account_id.clone(), product: None })),
+        (Some(Ok(())), Some(a)) => {
+            let known = code_forge::Me { name: a.clone(), id: side.account_id.clone(), product: None, bot: false };
+            let Some(conn) = side.remote.connection.as_deref().filter(|_| known.id.is_none()) else { return Ok(Account::Known(known)) };
+            let asked = crate::db::now();
+            return Ok(Account::Known(match side.forge.whoami().await {
+                Ok(me) if me.id.is_some() => {
+                    super::connections::set_account(code, conn, asked, Ok(&me))?;
+                    me
+                }
+                _ => known,
+            }));
+        }
         (Some(Err(note)), _) => return Ok(Account::Never(note.clone())),
         _ => {}
     }

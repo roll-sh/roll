@@ -25,6 +25,8 @@ key = roll_secrets.generate_key()               # sealed to a key only this proc
 v = c.resolve_sealed("production", "app:web", key)
 
 c.watch("production", lambda v: reload(v.values))   # until `stop` (a threading.Event) is set
+# A change that doesn't resolve (a link down for a moment) keeps the running values and is read
+# again after a backoff until it resolves.
 
 otp = c.totp("production", "REGISTRY_TOTP")      # a TOTP key's code: otp.code, otp.expires_at
 otp = roll_secrets.totp_at(v.values["REGISTRY_TOTP"])   # or from a seed already resolved
@@ -61,5 +63,9 @@ c = roll_secrets.login_with_identity(api, "idn_…", lambda: open(token_file).re
 No call to roll follows a redirect: a 3xx raises `SecretsError` with the code `redirect` (set the
 API's URL to where it points). GitHub Actions' OIDC token and the AWS calls are other services' and
 follow redirects as before, `Authorization` only to the same origin.
+
+A client keeps one connection to roll per thread (`http.client`), reopened after an error or once
+the server closed it, through the proxy the environment names (`HTTPS_PROXY`, `NO_PROXY`): a
+watch's long polls and repeated reads pay one TLS handshake, not one each.
 
 Tests: `PYTHONPATH=src python -m unittest discover -s tests` (CI's `sdk` job).

@@ -155,6 +155,9 @@ type fakeRolld struct {
 	value  string
 	extra  map[string]string // keys beside DB_URL
 	reads  int               // full reads (`…/values`)
+	// dynamic keys are issued only to a read without dynamic=false; issued counts those reads.
+	dynamic map[string]string
+	issued  int
 
 	delta    bool
 	basis    string
@@ -223,19 +226,28 @@ func (f *fakeRolld) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			f.fullSets++
 		}
 		values, stamps, removed := map[string]string{}, map[string]string{}, []string{}
+		all, left := f.values(), []string{}
+		for k, v := range f.dynamic {
+			if r.URL.Query().Get("dynamic") == "false" {
+				left = append(left, k)
+			} else {
+				all[k] = v
+				f.issued++
+			}
+		}
 		f.sent = nil
-		for k, v := range f.values() {
+		for k, v := range all {
 			if full || claim.Stamps[k] != stamp(k, v) {
 				values[k], stamps[k] = v, stamp(k, v)
 				f.sent = append(f.sent, k)
 			}
 		}
 		for k := range claim.Stamps {
-			if _, ok := f.values()[k]; !ok && !full {
+			if _, ok := all[k]; !ok && !full {
 				removed = append(removed, k)
 			}
 		}
-		write(200, map[string]any{"delta": !full, "digest": f.digest, "basis": f.basis, "values": values, "stamps": stamps, "removed": removed, "problems": []any{}})
+		write(200, map[string]any{"delta": !full, "digest": f.digest, "basis": f.basis, "values": values, "stamps": stamps, "removed": removed, "problems": []any{}, "dynamic": left})
 	default:
 		write(404, map[string]string{"error": "no route"})
 	}
@@ -549,5 +561,37 @@ func TestAWatchedNamespacesOperatorNeedsOnlyTheirRoles(t *testing.T) {
 	}
 	if _, ok := kubeAPI.status["team-c/web"]; ok || kubeAPI.secrets["team-c/web"] != nil {
 		t.Fatal("a RollSecret outside the watched namespaces was reconciled")
+	}
+}
+
+// A folder holding a dynamic credential: the operator never has one issued (each read would, and
+// its lease would end with the Secret still holding it), and the status and an event name it.
+func TestADynamicKeyIsLeftOutAndNamed(t *testing.T) {
+	kubeAPI := &fakeKube{secrets: map[string]*secretObj{}, status: map[string]rollStatus{}}
+	var rs rollSecret
+	rs.Metadata = meta{Name: "web", Namespace: "apps", UID: "uid-web", Generation: 1}
+	rs.Spec.Environment = "production"
+	kubeAPI.rs = append(kubeAPI.rs, rs)
+	rolld := &fakeRolld{digest: "d1", value: "postgres://db/one", delta: true, basis: "b1", dynamic: map[string]string{"AWS_SESSION": "fake-issued-credential"}}
+	k8s, roll := httptest.NewServer(kubeAPI), httptest.NewServer(rolld)
+	defer k8s.Close()
+	defer roll.Close()
+	o := &operator{
+		kube: &kube{api: k8s.URL, token: "sa", http: http.DefaultClient}, api: roll.URL, identity: "idn_cluster",
+		oidc: func() (string, error) { return "projected-sa-token", nil }, now: time.Now, clients: map[string]*secrets.Client{},
+		namespaces: map[string]bool{"apps": true},
+	}
+	if err := o.pass(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	s, st := kubeAPI.secrets["apps/web"], kubeAPI.status["apps/web"]
+	if s == nil || len(s.Data) != 1 || string(s.Data["DB_URL"]) != "postgres://db/one" || rolld.issued != 0 {
+		t.Fatalf("the Secret %+v, %d issued", s, rolld.issued)
+	}
+	if st.DynamicKeys != "AWS_SESSION" || st.Error != "" {
+		t.Fatalf("status %+v", st)
+	}
+	if len(kubeAPI.events) != 1 || !strings.Contains(kubeAPI.events[0], "Warning DynamicKeysLeftOut: not in the Secret: AWS_SESSION (dynamic credentials") {
+		t.Fatalf("events %q", kubeAPI.events)
 	}
 }

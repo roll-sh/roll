@@ -173,23 +173,6 @@ export function resolveFrom(query: string): string | undefined {
   return /^[A-Za-z0-9_-]{1,64}$/.test(id) ? id : undefined;
 }
 
-const REPLY = "**Reply on the preview** · ";
-
-/** A reply's review body: the note it answers (its review id), then the reply
- * (`roll_previews::notes::parse_reply` reads it back). */
-export function replyBody(note: string, text: string): string {
-  return `${REPLY}\`${note}\`\n\n${text.trim().slice(0, 2000)}`;
-}
-
-/** The note a review replies to, and the reply, if it is one. */
-export function replyOf(body: string): { note: string; text: string } | undefined {
-  const at = body.indexOf("\n\n");
-  if (at < 0 || !body.startsWith(REPLY)) return undefined;
-  const id = body.slice(REPLY.length, at).match(/^`([A-Za-z0-9_-]{1,64})`$/)?.[1];
-  const text = body.slice(at + 2).trim();
-  return id && text ? { note: id, text } : undefined;
-}
-
 /** The review's body: where on the preview, then the note, then (when kept) what went wrong on the
  * page, after the `<sub>` line so it's never read back as the note (`roll_previews::notes::parse`).
  * The page's own names (its path, the element's selector, its errors) come from the preview's

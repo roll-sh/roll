@@ -337,11 +337,13 @@ pub(crate) async fn upsert_change(code: &Code, side: &dyn Side, r: &RepoRow, d: 
     let id = match (d.state, existing) {
         (MrState::Open, None) => {
             let cs = change_changeset(code, side, r, d).await?;
+            // By the account that opened it, as the host shows it; a draft that doesn't say (the
+            // caller reads the merge request in full first) leaves it to the head's commit author.
             let input = json!({
                 "title": title,
                 "body": d.body,
                 "changeset": cs_id(&cs),
-                "author": d.author.clone().unwrap_or_else(|| side.kind().as_str().into()),
+                "author": shown_author(d),
                 "draft": d.draft,
             });
             let branch = same_repo.then_some(d.head_ref.as_str());
@@ -389,15 +391,24 @@ pub(crate) async fn upsert_change(code: &Code, side: &dyn Side, r: &RepoRow, d: 
     labels.sort_by_key(|l| !matches!(l.to_ascii_lowercase().as_str(), "no-preview" | "preview"));
     labels.truncate(20);
     let opener = side.opener(d);
+    let shown = opener.as_ref().map(|o| o.as_ref().and(shown_author(d)));
+    // A change made before roll read a merge request's author in full is named after its host
+    // (`gitlab`): the opener's name replaces that.
     code.db.sql().execute(
         "UPDATE changes SET github_pr = ?, github_url = ?, host = ?, github_author = CASE WHEN ? = 1 THEN ? ELSE github_author END, \
+         host_author = CASE WHEN ? = 1 THEN ? ELSE host_author END, author = CASE WHEN author = ? AND ? = 1 THEN ? ELSE author END, \
          title = ?, body = ?, labels = ?, updated_at = ? WHERE id = ?",
         params![
             d.number as i64,
             d.url,
             side.kind().as_str(),
             opener.is_some() as i64,
-            opener.flatten(),
+            opener.clone().flatten(),
+            shown.is_some() as i64,
+            shown.clone().flatten(),
+            side.kind().as_str(),
+            shown.as_ref().is_some_and(Option::is_some) as i64,
+            shown.flatten().unwrap_or_default(),
             title,
             d.body,
             serde_json::to_string(&labels).unwrap_or_else(|_| "[]".into()),
@@ -410,10 +421,19 @@ pub(crate) async fn upsert_change(code: &Code, side: &dyn Side, r: &RepoRow, d: 
     Ok(())
 }
 
+/// How the host shows the account that opened merge request `d` to people.
+fn shown_author(d: &ChangeDraft) -> Option<String> {
+    d.author_name.clone().or_else(|| d.author.clone()).map(|a| a.chars().take(200).collect())
+}
+
 /// The merge request's change already says what the host says.
-pub(crate) fn change_in_sync(code: &Code, r: &RepoRow, d: &ChangeDraft) -> Result<bool> {
+pub(crate) fn change_in_sync(code: &Code, side: &dyn Side, r: &RepoRow, d: &ChangeDraft) -> Result<bool> {
     let Some(id) = change_by_number(code, &r.id, d.number)? else { return Ok(false) };
     let c = code.change_or_404(&id)?;
+    // Who opened it, once the host names them (a change from before roll kept it learns it).
+    if side.opener(d).is_some_and(|o| o != c.github_author || (o.is_some() && c.origin.as_ref().and_then(|g| g.author.clone()) != shown_author(d))) {
+        return Ok(false);
+    }
     Ok(match d.state {
         MrState::Merged => c.state == ChangeState::Landed,
         MrState::Closed => matches!(c.state, ChangeState::Closed | ChangeState::Landed),
@@ -725,6 +745,7 @@ mod tests {
             draft: false,
             url: None,
             author: None,
+            author_name: None,
             fork: Some("eve/app".into()),
             outside: false,
             head_clone_url: Some("https://bitbucket.org/eve/app.git".into()),

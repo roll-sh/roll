@@ -141,6 +141,8 @@ impl Code {
             for c in self.db.changes_for_work(&w.id)? {
                 if let Ok(c) = self.change_or_404(&c)
                     && c.author == "roll"
+                    // An account on a host can be named roll too: a merge request it opened is its own.
+                    && c.github_author.is_none()
                     && c.title.starts_with("Revert: ")
                     && matches!(c.state, ChangeState::Open | ChangeState::Queued | ChangeState::Conflict)
                 {

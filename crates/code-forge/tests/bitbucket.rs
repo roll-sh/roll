@@ -145,7 +145,7 @@ fn pull_request(id: u64, state: &str, source_repo: &str, short: &str) -> Value {
         "description": "",
         "state": state,
         "draft": false,
-        "author": { "type": "user", "uuid": "{d301aafa-d676-4ee0-88be-962be7417567}" },
+        "author": { "type": "user", "uuid": "{d301aafa-d676-4ee0-88be-962be7417567}", "nickname": "ada", "display_name": "Ada Lovelace" },
         "source": {
             "branch": { "name": format!("topic-{id}") },
             "commit": { "hash": short },
@@ -281,7 +281,8 @@ async fn pull_requests_come_with_full_hashes_and_forks_recognised() {
     assert_eq!((same.outside, fork.outside, gone.fork.as_deref(), gone.outside), (false, false, None, true), "a deleted fork's code is outside");
     assert_eq!((same.head_sha.as_str(), same.state, same.fork.as_deref(), same.head_clone_url.as_deref()), (FULL, ChangeState::Open, None, None));
     assert_eq!((same.head_ref.as_str(), same.base_ref.as_str()), ("topic-1", "main"));
-    assert_eq!(same.author.as_deref(), Some("{d301aafa-d676-4ee0-88be-962be7417567}"));
+    // Told by its uuid, shown by its nickname.
+    assert_eq!((same.author.as_deref(), same.author_name.as_deref()), (Some("{d301aafa-d676-4ee0-88be-962be7417567}"), Some("ada")));
     assert_eq!((fork.state, fork.fork.as_deref()), (ChangeState::Closed, Some("grace/widgets")));
     assert_eq!(fork.head_clone_url.as_deref(), Some("https://bitbucket.org/grace/widgets.git"));
     assert_eq!((superseded.state, superseded.head_sha.as_str()), (ChangeState::Closed, "0123456789ab"));

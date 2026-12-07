@@ -40,7 +40,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("roll-csi-provider: %v", err)
 	}
-	p := &provider{http: &http.Client{Timeout: 30 * time.Second}, version: version, allowHTTP: *allowHTTP}
+	p := &provider{http: noRedirects(&http.Client{Timeout: 30 * time.Second}), version: version, allowHTTP: *allowHTTP}
 	// The Go client refuses plain http:// elsewhere unless told: -allow-http is that, for the
 	// cluster-local rolld its operator named.
 	if *allowHTTP {

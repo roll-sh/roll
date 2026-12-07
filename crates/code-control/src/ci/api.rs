@@ -238,13 +238,15 @@ impl Code {
             v["free_runs"] = json!(n(|r| r.free_runs));
             // Free runs by why; usage from before roll counted why is `unrecorded`.
             let (no_rates, roll, probe, unrunnable, stopped) = (n(|r| r.free_no_rates), n(|r| r.free_roll), n(|r| r.free_probe), n(|r| r.free_unrunnable), n(|r| r.free_stopped));
+            let own_runner = n(|r| r.free_own_runner);
             v["free"] = json!({
                 "no_rates": no_rates,
                 "roll": roll,
                 "probe": probe,
                 "unrunnable": unrunnable,
                 "stopped": stopped,
-                "unrecorded": (n(|r| r.free_runs) - no_rates - roll - probe - unrunnable - stopped).max(0),
+                "own_runner": own_runner,
+                "unrecorded": (n(|r| r.free_runs) - no_rates - roll - probe - unrunnable - stopped - own_runner).max(0),
             });
             v["preparing_ms"] = json!(n(|r| r.preparing_ms));
             v["running_ms"] = json!(n(|r| r.running_ms));

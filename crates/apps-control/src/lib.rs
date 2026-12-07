@@ -39,6 +39,7 @@ pub mod site_rules;
 pub mod tunnel;
 pub mod tcp;
 pub mod template;
+pub mod template_rotate;
 pub mod udp;
 pub mod refs;
 pub mod feedback;
