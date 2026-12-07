@@ -149,7 +149,10 @@ impl Template {
     /// (files copied while the server writes can disagree). The password goes in by the
     /// instance's own environment, never on a command line: `MYSQL_PWD` for mysqldump, and
     /// mongodump's prompt read from a pipe (`printf` is the shell's own, so no process has it in
-    /// its arguments).
+    /// its arguments). MongoDB's is gzipped, and only made when the volume has room for as much
+    /// as the database's files take (else it fails saying so, before writing anything); a failed
+    /// one leaves no partial file, and the last good one stays until a new one is whole.
+    /// It's in the data directory because the volume is the backup: mongod's dbpath is the volume.
     pub fn before_backup(self) -> &'static str {
         match self {
             Template::Mysql => concat!(
@@ -157,8 +160,11 @@ impl Template {
                 "> /var/lib/mysql/roll-dump.sql.tmp && mv /var/lib/mysql/roll-dump.sql.tmp /var/lib/mysql/roll-dump.sql",
             ),
             Template::Mongodb => concat!(
-                "printf '%s\\n' \"$MONGO_INITDB_ROOT_PASSWORD\" | mongodump --quiet --username \"$MONGO_INITDB_ROOT_USERNAME\" --authenticationDatabase admin ",
-                "--archive=/data/db/roll-dump.archive.tmp && mv /data/db/roll-dump.archive.tmp /data/db/roll-dump.archive",
+                "d=/data/db; f=\"$d/roll-dump.archive.gz\"; rm -f \"$f.tmp\"; ",
+                "need=$(du -sk --exclude=roll-dump.archive.gz --exclude=roll-dump.archive \"$d\" | cut -f1); free=$(df -Pk \"$d\" | awk 'NR == 2 { print $4 }'); ",
+                "if [ \"$free\" -lt \"$need\" ]; then echo \"no room for the dump: $free KiB free on the volume, and the database's files take $need KiB; grow the volume\" >&2; exit 28; fi; ",
+                "printf '%s\\n' \"$MONGO_INITDB_ROOT_PASSWORD\" | mongodump --quiet --gzip --username \"$MONGO_INITDB_ROOT_USERNAME\" --authenticationDatabase admin ",
+                "--archive=\"$f.tmp\" && mv \"$f.tmp\" \"$f\" && rm -f \"$d/roll-dump.archive\" || { r=$?; rm -f \"$f.tmp\"; exit $r; }",
             ),
         }
     }

@@ -242,7 +242,7 @@ Preview = {state: "creating" | "running" | "sleeping" | "failed", url: string | 
                           base_change?: {branch, percent, phone_percent: number | null, head?: string | null, load_ms?: number, a11y_added?: number, errors_added?: number, text?: TextDiff, links_added?: number, seo_added?: number, api?: TextDiff /* its API operations against the branch's */, api_breaking?: string[] /* what it breaks inside the operations both keep */, endpoints?: {path, ms, status, main_ms: number | null, slower, shape_changes?: {path, main, now: string | null}[]}[] /* github.endpoints' times against the branch's */} /* how much the page differs from the project's preview of the default branch */,
                           pages?: [{path, errors, percent: number | null, base_percent: number | null}] /* the project's other pages (github.pages): errors while each loaded, its change since the push before, against the default branch */,
                           speed_budget?: {load_ms, bytes} /* the project's github.budget (0: no limit), for roll/speed */,
-                          visual_review?: {state: 'unchanged' | 'changed' | 'accepted' | 'refused' /* refused: by is who, reason why; roll/visual fails */, branch, percent, by: string | null, required, head?, pages?: {path /* '': the first page; 'stories:untaken': the stories below */, percent, by: string | null}[] /* each page that differs, accepted per page */, untaken? /* stories the change touched its preview's run didn't take: under review until accepted as not taken */} /* the roll/visual status (the project's visual_review; required: a visual blocker too) */,
+                          visual_review?: {state: 'unchanged' | 'changed' | 'accepted' | 'refused' /* refused: by is who, reason why; roll/visual fails */, branch, percent, by: string | null, required, head?, pages?: {path /* '': the first page; 'stories:untaken': the stories below */, percent, by: string | null, failed? /* a flow's checkpoint under review because its flow failed there where main's same steps didn't: "step 4: click #pay: nothing matched" */}[] /* each page that differs, accepted per page */, untaken? /* stories the change touched its preview's run didn't take: under review until accepted as not taken */, flows?: {name, state: 'passed' | 'failed' | 'broken_on_main' | 'stopped', step?, why?}[] /* each of the project's flows replayed at its head (docs/previews.md, "A failed flow is its own result"); broken_on_main holds nothing */} /* the roll/visual status (the project's visual_review; required: a visual blocker too) */,
                           notes?: {path, note, by, crop_url?}[] /* the preview page's open notes, newest first, at most 10; untrusted text; crop_url: a public preview's signed picture of the note's element */, issues?: string[] /* the Linear issues the change names: `ENG-123` in its title, or at the start of its branch's last part (`ada/eng-123-fix`); at most 3 */} /* roll previews (docs/previews.md) */}
 Change  = {id, repo_id, repo /* full name */, number /* per-repo, from 1 */, title, body, author,
            state: "open" | "queued" | "landed" | "conflict" | "closed",
@@ -264,7 +264,7 @@ Change  = {id, repo_id, repo /* full name */, number /* per-repo, from 1 */, tit
 Blocker   = {kind: "state" | "draft" | "untrusted" | "checks" | "settings" /* queue repos: the default branch's roll.toml can't be used, the queue holds */
                    | "ci" /* queue repos: roll couldn't run the queue's checks lately; holds the queue, keeps no change out of line */ | "needs_approval" | "needs_codeowner" | "changes_requested"
                    | "unresolved_threads" | "review_pending" | "review_required"
-                   | "visual" /* its preview's pages differ from main's and nobody accepted them (visual_review = "required") */
+                   | "visual" /* its preview's pages differ from main's, or a flow failed where main's didn't, and nobody accepted them (visual_review = "required") */
                    | "secret_leak" /* it adds a roll secrets value; names keys, never values (docs/secrets.md) */
                    | "secret_missing" /* a notice, on a trusted change in a repo that isn't public: it reads an environment variable some roll secrets environment doesn't set (the key only) */
                    | "host_verdict" /* a notice, on a change from a host's merge request: roll's account's approval there couldn't be taken back (why), retried */
@@ -310,6 +310,9 @@ POST /v1/code/changes/{id}/checks {name, status, url?, summary?, head?, source?:
         Outside CI that filters by path reports a check it didn't need to run as `success`, with a
         summary saying so ("no changes under src/"): `skipped` keeps a required check unmet */
      head: the changeset the check ran on (any unique prefix); 409 if the change has moved past it
+     url: an absolute http:// or https:// URL with a host, at most 2048 characters, else 400 (the
+     dashboard and the hosts' statuses link it); a check stored before the rule with any other
+     link reads back with `url: null`
 POST /v1/code/changes/{id}/preview → Change · DELETE → Change
 GET  /v1/code/changes/{id}/unstored/{fingerprint} → UnstoredTarget            writers
 POST /v1/code/changes/{id}/unstored/{fingerprint}/store {key?, environment?, path?} → UnstoredStored     writers
@@ -457,10 +460,17 @@ Run = {repo /* full name */, number, check, stage: RunStage,
        size: {cpus, memory_mb} | null,
        timings: {queued_ms, preparing_ms, running_ms, first_output_ms} | null /* each number | null; null until it started */,
        log: {bytes /* in object storage */, cut: bool /* passed the cap (16 MiB); the log says where */,
-             incomplete: bool /* object storage refused its end */, live: bool /* still being written */},
+             incomplete: bool /* it stops short of the job's output: the runner couldn't read all of it,
+                                 or object storage refused its end; the log's last line says why */,
+             short_why: string | null /* that reason */, live: bool /* still being written */},
        cost: null /* not ended */ | Money & {billed_ms, charged_to: "owner" | "roll" | "none",
-                                             free: string | null /* why the owner pays nothing */},
+                                             free: string | null /* why the owner pays nothing */,
+                                             free_kind: FreeKind | null},
        created_at, started_at: number | null, finished_at: number | null}
+FreeKind = "no_rates" /* it ran on a node with no runner rates set */ | "roll" /* roll's failure */
+         | "probe" /* roll ran it on the base */ | "unrunnable" /* what its roll.toml asks for can't run */
+         | "stopped" /* stopped or cancelled before its job started */
+         | "not_run" /* skipped, reused, tested tree, deferred, blocked, removed */ | "lost" /* its node went away */
 Money = {cost_nanos /* what the runner's provider charged, nano-dollars */, markup_nanos, price_nanos /* cost + markup */,
          cost_usd, markup_usd, price_usd /* the same in dollars, to the micro-dollar */}
 RunList    = {repo, runs: Run[], next_before: number | null /* pass as before= for the next page */}
@@ -473,6 +483,8 @@ CiUsage = {owner, repo: string | null, month, markup_percent,
            totals: UsageAmounts}
 UsageAmounts = Money & {runs /* charged to the owner */, not_run /* decided without running, or blocked by a need: free */,
                         free_runs /* ran or tried at no charge to the owner: roll's failures, probes */,
+                        free: {no_rates, roll, probe, unrunnable, stopped /* free_runs by why (FreeKind) */,
+                               unrecorded /* counted before roll kept why */},
                         preparing_ms, running_ms, billed_ms /* the owner's runs */,
                         roll_cost_nanos /* what roll's own failures and probes cost roll */}
 ```
@@ -821,7 +833,8 @@ POST   /v1/code/repos/{owner}/{repo}/webhooks/{id}/deliveries/{did}/redeliver �
 POST   /v1/code/repos/{owner}/{repo}/statuses/{rev} {state, context? /* default "default" */, target_url?, description?}
        → 201 {changeset, git_commit: sha | null, status: Status, changes: string[] /* changes it became a check on */}
        writers; `rev` is a git commit (what CI knows), a changeset or a branch; 404 unknown; 400 bad state,
-       non-http(s) target_url, context over 100 characters
+       a target_url that isn't an absolute http(s) URL with a host of at most 2048 characters, context over
+       100 characters; a status stored before that rule with another link reads back with `target_url: null`
 GET    /v1/code/repos/{owner}/{repo}/statuses/{rev} → {changeset, git_commit, state /* combined */, total_count,
        statuses: Status[]}      readers; combined: failure if any failed or errored, else pending if any is
        pending (or there are none), else success

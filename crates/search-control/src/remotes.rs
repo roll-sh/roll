@@ -202,6 +202,7 @@ fn link_headers(req: &mut EsRequest) {
         !k.eq_ignore_ascii_case("authorization")
             && !k.eq_ignore_ascii_case("host")
             && !k.eq_ignore_ascii_case(search_es::secret_refs::MAKER_HEADER)
+            && !k.eq_ignore_ascii_case(search_es::xpack::entsearch::sync::stream::LINK_HEADER)
             && !k.eq_ignore_ascii_case(search_es::xpack::security::DORMANT_KEY_HEADER)
     });
 }

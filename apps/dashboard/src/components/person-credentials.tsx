@@ -17,6 +17,8 @@ export function endedText(e: PersonRevoked["ended"]): string {
   if (e.approvals) parts.push(plural(e.approvals, "pending approval"));
   if (e.sessions !== undefined) parts.push(plural(e.sessions, "session"));
   if (e.upstream_sign_ins) parts.push(plural(e.upstream_sign_ins, "sign-in to an MCP server", "sign-ins to MCP servers"));
+  if (e.code_tokens) parts.push(plural(e.code_tokens, "roll code token"));
+  if (e.machine_links) parts.push(plural(e.machine_links, "agent machine link"));
   return `Ended ${parts.join(", ")}.`;
 }
 
@@ -114,7 +116,7 @@ export function PersonCredentials({ user, name }: { user: string; name: string }
         >
           <p className="leading-relaxed text-muted">
             This ends at once, for {name}: {live.length === 1 && !next ? "their working token or connection" : `all ${count} of their working tokens and connections`} (refused on their next request, `roll login` and machine clients included), their pending approvals, their
-            sessions on every device and their own sign-ins to MCP servers roll fronts. Their account stays on, so they can sign in again; to keep them out, turn them off as well.
+            sessions on every device, their own sign-ins to MCP servers roll fronts, their roll code tokens and their agent machines&apos; links (the daemon and its data stay on the machine). Their account stays on, so they can sign in again; to keep them out, turn them off as well.
           </p>
           <div className="flex flex-wrap items-center gap-2">
             <input value={why} onChange={(e) => setWhy(e.target.value)} required maxLength={300} placeholder="Why (on every revoked token)" aria-label="Why" className={`${field} min-w-48 flex-1`} />

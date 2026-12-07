@@ -210,29 +210,43 @@ impl LayerCache {
 
     /// Everything under `project`'s prefix (at most [`MAX_LISTED`]), and whether there's more.
     pub async fn objects(&self, project: &str) -> anyhow::Result<(Vec<Object>, bool)> {
-        let prefix = Self::prefix(project)?;
+        self.listed(&Self::prefix(project)?).await
+    }
+
+    /// Everything under `prefix` (at most [`MAX_LISTED`]), and whether there's more.
+    async fn listed(&self, prefix: &str) -> anyhow::Result<(Vec<Object>, bool)> {
         let mut out = Vec::new();
         let mut cursor: Option<String> = None;
         loop {
-            let mut path = format!("/v1/storage/buckets/{BUCKET}/objects?limit=1000&prefix={}", enc(&prefix));
-            if let Some(c) = &cursor {
-                path.push_str(&format!("&cursor={}", enc(c)));
-            }
-            let page = match self.call("GET", &path, None).await? {
-                (404, _) => return Ok((Vec::new(), false)),
-                (s, v) if !(200..300).contains(&s) => anyhow::bail!("listing the layer cache: {s} {}", v.get("error").and_then(Value::as_str).unwrap_or("")),
-                (_, v) => v,
-            };
-            for o in page.get("objects").and_then(Value::as_array).into_iter().flatten() {
-                if let (Some(key), Some(size), Some(modified)) = (o.get("key").and_then(Value::as_str), o.get("size").and_then(Value::as_u64), o.get("last_modified").and_then(Value::as_i64)) {
-                    out.push(Object { key: key.to_string(), size, modified });
-                }
-            }
-            cursor = page.get("next_cursor").and_then(Value::as_str).filter(|c| !c.is_empty()).map(str::to_string);
+            let (page, next) = self.page(prefix, cursor.as_deref()).await?;
+            out.extend(page);
+            cursor = next;
             if cursor.is_none() || out.len() >= MAX_LISTED {
                 return Ok((out, cursor.is_some()));
             }
         }
+    }
+
+    /// One page (1,000 at most) of the objects under `prefix` after `cursor`, and the next
+    /// page's cursor. Nothing when the bucket doesn't exist yet.
+    async fn page(&self, prefix: &str, cursor: Option<&str>) -> anyhow::Result<(Vec<Object>, Option<String>)> {
+        let mut path = format!("/v1/storage/buckets/{BUCKET}/objects?limit=1000&prefix={}", enc(prefix));
+        if let Some(c) = cursor {
+            path.push_str(&format!("&cursor={}", enc(c)));
+        }
+        let page = match self.call("GET", &path, None).await? {
+            (404, _) => return Ok((Vec::new(), None)),
+            (s, v) if !(200..300).contains(&s) => anyhow::bail!("listing the layer cache: {s} {}", v.get("error").and_then(Value::as_str).unwrap_or("")),
+            (_, v) => v,
+        };
+        let objects = page
+            .get("objects")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|o| Some(Object { key: o.get("key")?.as_str()?.to_string(), size: o.get("size")?.as_u64()?, modified: o.get("last_modified")?.as_i64()? }))
+            .collect();
+        Ok((objects, page.get("next_cursor").and_then(Value::as_str).filter(|c| !c.is_empty()).map(str::to_string)))
     }
 
     /// The projects with a prefix in the bucket.
@@ -258,25 +272,80 @@ impl LayerCache {
     }
 
     /// `project`'s cache brought within its bounds ([`evictions`]), reading the manifests that
-    /// may stay to learn the layers they name: the bytes it holds after. Nothing goes when the
-    /// listing was cut ([`MAX_LISTED`]): keys list in order, `blobs/` before `manifests/`, so the
-    /// manifests that name the layers listed may be the part left out.
+    /// may stay to learn the layers they name: the bytes it holds after. One past
+    /// [`MAX_LISTED`] objects goes by [`LayerCache::evict_paged`].
     pub async fn evict(&self, project: &str, now: i64, uses: &Use) -> anyhow::Result<u64> {
         let (objects, more) = self.objects(project).await?;
         if more {
-            tracing::warn!(project, listed = objects.len(), "apps: the project's layer cache has more objects than a pass lists: nothing is evicted from it");
-            return Ok(objects.iter().map(|o| o.size).sum());
+            return self.evict_paged(project, now, uses).await;
         }
+        let named = self.named(project, &objects, now, uses).await?;
+        let Eviction { keys, left } = evictions(&objects, &named, now, KEEP_DAYS * 86_400_000, self.max_bytes, uses);
+        self.delete(&keys).await?;
+        Ok(left)
+    }
+
+    /// The layers each manifest of `objects` that may stay names ([`evictions`]' `named`).
+    async fn named(&self, project: &str, objects: &[Object], now: i64, uses: &Use) -> anyhow::Result<std::collections::HashMap<String, Option<Vec<String>>>> {
         let keep = KEEP_DAYS * 86_400_000;
         let mut named = std::collections::HashMap::new();
         for m in objects.iter().filter(|o| manifest(&o.key) && (o.modified >= now - keep.max(uses.hold) || uses.reading.contains(manifest_name(&o.key)))) {
             named.insert(m.key.clone(), self.manifest_layers(project, m).await?);
         }
-        let Eviction { keys, left } = evictions(&objects, &named, now, keep, self.max_bytes, uses);
+        Ok(named)
+    }
+
+    async fn delete(&self, keys: &[String]) -> anyhow::Result<()> {
         for chunk in keys.chunks(1000) {
             self.ok("POST", &format!("/v1/storage/buckets/{BUCKET}/delete"), Some(json!({ "keys": chunk }))).await?;
         }
-        Ok(left)
+        Ok(())
+    }
+
+    /// [`LayerCache::evict`] for a cache too large to list at once. Its manifests are listed on
+    /// their own (`manifests/`: one per environment and preview), so what they name is known
+    /// whole; those [`evictions`] lets go go first. Then `blobs/` a page at a time: a layer no
+    /// manifest left names and nobody touched within [`KEEP_DAYS`] goes; past the bound, a second
+    /// pass takes the ones untouched within a build's run too. Manifests themselves go only by
+    /// age here: dropping them by size needs every layer's size at once.
+    async fn evict_paged(&self, project: &str, now: i64, uses: &Use) -> anyhow::Result<u64> {
+        let prefix = Self::prefix(project)?;
+        let (manifests, more) = self.listed(&format!("{prefix}manifests/")).await?;
+        if more {
+            tracing::warn!(project, listed = manifests.len(), "apps: the project's layer cache has more manifests than a pass lists: nothing is evicted from it");
+            return Ok(manifests.iter().map(|o| o.size).sum());
+        }
+        let keep = KEEP_DAYS * 86_400_000;
+        let named = self.named(project, &manifests, now, uses).await?;
+        let gone = evictions(&manifests, &named, now, keep, u64::MAX, uses).keys;
+        self.delete(&gone).await?;
+        let kept: Vec<&Object> = manifests.iter().filter(|m| !gone.contains(&m.key)).collect();
+        let wanted: std::collections::HashSet<&str> = kept.iter().filter_map(|m| named.get(&m.key)?.as_ref()).flatten().map(String::as_str).collect();
+        // One that can't be read names every layer touched since its build began.
+        let since = kept.iter().filter(|m| !matches!(named.get(&m.key), Some(Some(_)))).map(|m| m.modified - uses.hold).min();
+        // The layers left after taking those nobody named or touched since `after`: their bytes.
+        let pass = async |after: i64| -> anyhow::Result<u64> {
+            let (mut left, mut cursor) = (0u64, None);
+            loop {
+                let (page, next) = self.page(&format!("{prefix}blobs/"), cursor.as_deref()).await?;
+                let (keeping, going): (Vec<Object>, Vec<Object>) = page.into_iter().partition(|l| wanted.contains(l.key.as_str()) || since.is_some_and(|t| l.modified >= t) || l.modified >= after);
+                self.delete(&going.into_iter().map(|l| l.key).collect::<Vec<_>>()).await?;
+                left += keeping.iter().map(|l| l.size).sum::<u64>();
+                match next {
+                    Some(n) => cursor = Some(n),
+                    None => return Ok(left),
+                }
+            }
+        };
+        let manifest_bytes = kept.iter().map(|m| m.size).sum::<u64>();
+        let mut bytes = manifest_bytes + pass(now - keep).await?;
+        if bytes > self.max_bytes {
+            bytes = manifest_bytes + pass(now - uses.hold).await?;
+        }
+        if bytes > self.max_bytes {
+            tracing::warn!(project, bytes, "apps: the project's layer cache is past its bound with every layer a manifest names: its manifests go by age only at this size");
+        }
+        Ok(bytes)
     }
 
     /// The layers manifest `m` names (`<prefix>blobs/<digest>`), or None when it can't be read
@@ -520,25 +589,35 @@ mod tests {
         assert_eq!(evictions(&[], &m, now, keep, 50, &uses), Eviction { keys: Vec::new(), left: 0 });
     }
 
-    /// A listing cut short may have left out the manifests that name the layers it has: nothing
-    /// goes, however old and over the bound.
+    /// A cache past what one listing holds is still bounded: its manifests listed on their own,
+    /// then its layers page by page, every old one no manifest names going, never one it does.
     #[tokio::test]
-    async fn a_cut_listing_evicts_nothing() {
-        struct Endless(Arc<std::sync::atomic::AtomicUsize>);
+    async fn a_cache_past_one_listing_is_evicted_page_by_page() {
+        const PAGES: usize = MAX_LISTED / 1000 + 1;
+        struct Big(parking_lot::Mutex<Vec<String>>);
         #[async_trait]
-        impl StorageControl for Endless {
-            async fn call(&self, method: &str, _path: &str, _body: Option<Value>) -> anyhow::Result<(u16, Value)> {
+        impl StorageControl for Big {
+            async fn call(&self, method: &str, path: &str, body: Option<Value>) -> anyhow::Result<(u16, Value)> {
                 if method == "POST" {
-                    self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    self.0.lock().extend(body.unwrap()["keys"].as_array().unwrap().iter().map(|k| k.as_str().unwrap().to_string()));
                     return Ok((200, json!({})));
                 }
-                let objects: Vec<Value> = (0..1000).map(|i| json!({ "key": format!("p/blobs/sha256:{i}"), "size": 1 << 20, "last_modified": 0 })).collect();
-                Ok((200, json!({ "objects": objects, "next_cursor": "more" })))
+                if path.contains("/download?") {
+                    return Ok((200, json!({ "layers": [{ "blob": "sha256:0-0" }] })));
+                }
+                if path.contains("prefix=p%2Fmanifests%2F") {
+                    return Ok((200, json!({ "objects": [{ "key": "p/manifests/svc.production", "size": 1, "last_modified": 100 * 86_400_000_i64 }] })));
+                }
+                let n: usize = path.split("cursor=").nth(1).map_or(0, |c| c.parse().unwrap());
+                let objects: Vec<Value> = (0..1000).map(|i| json!({ "key": format!("p/blobs/sha256:{n}-{i}"), "size": 1, "last_modified": 0 })).collect();
+                Ok((200, json!({ "objects": objects, "next_cursor": (n + 1 < PAGES).then(|| (n + 1).to_string()) })))
             }
         }
-        let deletes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let cache = LayerCache::new(Arc::new(Endless(deletes.clone())), "http://storage.invalid").with_max_bytes(1);
-        cache.evict("p", 100 * 86_400_000, &Use::default()).await.unwrap();
-        assert_eq!(deletes.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let storage = Arc::new(Big(parking_lot::Mutex::new(Vec::new())));
+        let cache = LayerCache::new(storage.clone(), "http://storage.invalid");
+        assert_eq!(cache.evict("p", 100 * 86_400_000, &Use::default()).await.unwrap(), 2, "the manifest and the layer it names");
+        let deleted = storage.0.lock();
+        assert_eq!(deleted.len(), PAGES * 1000 - 1);
+        assert!(!deleted.iter().any(|k| k == "p/blobs/sha256:0-0" || k.contains("manifests")));
     }
 }

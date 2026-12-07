@@ -66,7 +66,7 @@ impl Code {
     /// here.
     pub(crate) fn run_view(&self, r: &RepoRow, row: &RunRow) -> Value {
         let change = row.change_id.as_ref().and_then(|id| self.db.change(id).ok().flatten()).map(|c| c.number);
-        let live = self.ci_live.log(&r.id, row.number).map(|l| l.progress());
+        let live = self.ci_live.log(&r.id, row.number).map(|l| (l.progress(), l.short_why()));
         row.view(&r.full_name(), change, live)
     }
 
@@ -187,7 +187,7 @@ impl Code {
                 status: Some(CheckStatus::Failure),
                 outcome: "not_run".into(),
                 summary: Some(said.unwrap_or_else(|| "not run: the runner didn't plan it (see the change's roll.toml check)".into())),
-                charge: super::runs::Charge::free("it didn't run"),
+                charge: super::runs::Charge::free(super::runs::Free::NotRun, "it didn't run"),
                 ..Default::default()
             };
             let _ = self.db.finish_ci_run(&r.id, number, &check, &fin, &super::runs::UsageAdd { owner_id: &r.owner_id, repo_name: &r.full_name() });
@@ -236,6 +236,16 @@ impl Code {
             v["runs"] = json!(n(|r| r.runs));
             v["not_run"] = json!(n(|r| r.not_run));
             v["free_runs"] = json!(n(|r| r.free_runs));
+            // Free runs by why; usage from before roll counted why is `unrecorded`.
+            let (no_rates, roll, probe, unrunnable, stopped) = (n(|r| r.free_no_rates), n(|r| r.free_roll), n(|r| r.free_probe), n(|r| r.free_unrunnable), n(|r| r.free_stopped));
+            v["free"] = json!({
+                "no_rates": no_rates,
+                "roll": roll,
+                "probe": probe,
+                "unrunnable": unrunnable,
+                "stopped": stopped,
+                "unrecorded": (n(|r| r.free_runs) - no_rates - roll - probe - unrunnable - stopped).max(0),
+            });
             v["preparing_ms"] = json!(n(|r| r.preparing_ms));
             v["running_ms"] = json!(n(|r| r.running_ms));
             v["billed_ms"] = json!(n(|r| r.billed_ms));

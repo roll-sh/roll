@@ -823,7 +823,9 @@ key. The values themselves aren't re-encrypted; only the data key is wrapped.
   `kms:EncryptionContext:roll = secrets` and `kms:EncryptionContext:project = prj_…`. Setting a key
   encrypts and decrypts with it first, and also tries a made-up project: a key that would wrap any
   project's data key (another customer's, which roll's role may be allowed to use) is refused, so
-  no tenant can bind their project to someone else's key.
+  no tenant can bind their project to someone else's key. Only KMS refusing the made-up project
+  proves the pin: when it doesn't answer that try (a throttle, a timeout, a 5xx), the key isn't set
+  and the answer is 503 ("couldn't check the key's policy"), never a key bound unchecked.
 - **Format**: `kms:v1:<key>:<deployment key id>:<ciphertext>`, wrapping the data key as roll's
   deployment key seals it; the KMS encryption context is `{roll: secrets, project: <id>}`, in the
   key's own region.
@@ -831,8 +833,9 @@ key. The values themselves aren't re-encrypted; only the data key is wrapped.
   key) is kept in memory for 60 s, so a request doesn't wait on KMS. After that the project answers
   423 `kms_denied`, naming the key and KMS's reason, never a value (and `roll run --fallback`
   doesn't start from its file on it); a KMS that doesn't answer is 503. A refusal is remembered as
-  long, so a revoked project doesn't ask KMS at every request. Changing the wrapping (`PUT` or
-  `DELETE …/kms`) always asks KMS, never the memory: a revoked key can't be swapped out.
+  long, so a revoked project doesn't ask KMS at every request. Requests that miss the memory
+  together wait for one KMS call, not one each. Changing the wrapping (`PUT` or `DELETE …/kms`)
+  always asks KMS, never the memory: a revoked key can't be swapped out.
 - **Rotating the deployment key**: the id of the deployment key inside tells health which wrapped
   projects are still sealed by the previous one, and the sweeper reseals them (50 a pass), so the
   previous key is dropped only once health says `all`. A reseal KMS won't wrap leaves the project
@@ -1024,8 +1027,22 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
   environment or on its disk (see "Splitting the deployment key" and "Starting sealed").
 - **Key rotation.** Set the new key as `ROLL_SECRET_KEY` and the old one as
   `ROLL_SECRET_KEY_PREVIOUS`. A data key that opens only with the previous key is resealed with the
-  new key on first use, so the previous key can be dropped once `GET /v1/secrets/health` reports
-  `"resealed": all`.
+  new key on first use, and the sweeper reseals the rest in passes of 500 (50 of them
+  customer-wrapped, which ask KMS), each claimed by one node: projects nobody reads and deleted
+  projects in their recovery window too, and the issuer's and the digest keys' data keys. Each
+  seal records which deployment key made it (its id), and health counts those, opening nothing
+  and writing nothing: the previous key can be dropped once `GET /v1/secrets/health` reports
+  `"resealed": all`. A data key written before roll recorded the id counts as not resealed until
+  the sweeper has opened it once.
+- **A wrong key serves nothing.** A deployment key that opens none of the store's data keys (a
+  typo, or a rotation without `ROLL_SECRET_KEY_PREVIOUS`) is refused at start: every roll secrets
+  route answers 503 `wrong_key` saying so, and no digest or issuer key is made under it. Restart
+  with the store's key.
+- **Several nodes.** A node whose deployment key isn't the one the store last recorded (one not yet
+  restarted while others rotated) neither breaks nor replaces what the others wrote: a write that
+  would append to an audit log the new key MACed fails with 503 and leaves the head as it was, and
+  it makes no signing key of its own. Restart every node with the new key and the previous one;
+  writes to those projects fail on the nodes not yet restarted until they are.
 - **Values are bound to their row.** The associated data names the project, the secret's id and its
   version. A ciphertext copied to another row, project or version doesn't decrypt.
 - **Fingerprints.** Each version stores `fp`, the first 8 bytes of HMAC-SHA256(fingerprint key,
@@ -1466,14 +1483,26 @@ new version of its secret, and a delete makes a tombstone version, so history is
 
 After a leak and a rotation, the old value shouldn't stay readable in history.
 `POST …/secrets/{key}/purge?path= {before_version?}` (`admin`) drops the stored ciphertext of the
-key's older versions (default: all but the current one), which nothing can decrypt again. The
-history rows stay, marked `purged`, so history still says what changed and when. Revealing a purged
-version answers 404. A rollback that would need a purged value leaves that key as it is and says so
-in its `warnings`. A project can also keep old values for a while only
+key's older versions (default: all but the current one) from the database. The history rows stay,
+marked `purged`, so history still says what changed and when. Revealing a purged version answers
+404. A rollback that would need a purged value leaves that key as it is and says so in its
+`warnings`. A project can also keep old values for a while only
 (`PATCH /v1/secrets/projects/{project} {history_days}`, 1–3650, `null` for good): the sweeper purges
 versions older than that, never a secret's current version. `roll secrets purge` and a retention
 shorter than the project's say what they destroy and ask for the environment's or the project's
 name before they go ahead; where there's no terminal to ask on, they refuse unless `--yes`.
+- **Change requests.** A request carries its proposed values only while it can still be applied
+  (open, approved) or reopened (rejected): applying, closing it or its going stale drops them in
+  the same write, so what it wrote lives only in the key's history, where purge reaches it, and
+  `…/requests/{id}/values` answers 409 for it. A rejected request that proposed a value for the
+  purged key is closed and its values dropped by the purge, and retention does the same to
+  rejected requests older than `history_days`.
+- **Database copies.** A purge isn't crypto-shredding: the project's data key, which opened the
+  dropped ciphertext, still exists. A copy of the database from before the purge (a backup, a
+  snapshot, point-in-time recovery) still holds the ciphertext and the data key, sealed by the
+  deployment key: whoever has both that copy and the deployment key that sealed its data key reads
+  the purged value. It stays readable there until that copy expires or that deployment key is
+  destroyed (after a rotation, once nothing needs it as the previous key).
 
 ### References
 
@@ -2062,8 +2091,10 @@ A link is `{kind, ref, field, mode, options}`:
   holds it: it keeps working for `grace_minutes`, then the sweeper revokes it. A delete meant to end
   what the key reaches (an unlinked resource; a deleted service, whose folder roll apps' purge
   deletes so) asks for `retire_now` (an op's
-  field, `?retire_now=true` on a key's or a folder's `DELETE`, `Secrets::delete_folder_as_maker`'s
-  argument): with the delete's own permission, every credential the key held ends now, the
+  field, `?retire_now=true` on a key's or a folder's `DELETE`, the argument of
+  `Secrets::delete_folder_as_maker` and of `Secrets::delete_keys_as_maker`, which takes only the named
+  keys out of a folder as their stored maker may now, as roll apps does with a moved service's
+  link keys): with the delete's own permission, every credential the key held ends now, the
   current one and a previous version's still in its grace, each once no remaining key holds it
   (a pair's other key, a key of the same folder: a folder's delete takes them all). They're
   revoked after the change commits (a failed revoke is the sweeper's, at once), and a
@@ -6243,6 +6274,10 @@ with no keys left, a new restore takes the project over. In order:
    a warning says why. The restore's audit row says whether it came back.
 2. **Environments and keys.** Values are written before any environment is protected, so a restore
    isn't a change request; managed links issue fresh credentials from the restored registrations.
+   That holds for the protection the empty project was born with too (production needing approvals
+   under the policy's `production_approvals`): the restore's own writes into the project it claimed
+   go in, and the protection stays. An archive that protects anything needs the restorer to decide
+   for others, as setting that protection does.
 3. **Identities and syncs**, in one write, with no maker: identities come back disabled and syncs
    paused, with the reason `restored from a backup`. Each identity is checked first as making it
    is: its TTL, an AWS one's role pattern, a machine one's empty fields, an OIDC one's issuer URL
@@ -8466,6 +8501,18 @@ activity show it as "approved by …". This is how roll secrets does access requ
 `reveal` an approver grants, as Infisical's and 1Password's): a token that asks for `reveal`.
 Listing metadata isn't audited. Revealing, exporting, resolving and every write are.
 
+**When a read's row can't be written.** A write and its audit row commit together, or neither
+does. A read of values is answered first and its row written beside it, so by default a read whose
+row can't be written (the database failing, the log's head refused) still answers, and the failure
+is only in rolld's log: such a read goes unaudited. `ROLL_SECRETS_AUDIT_REQUIRED=1` (rolld's
+environment; `on`/`true` too, off unless set) makes reveals, exports, resolves, request reveals,
+one-time codes and backups answer only once their row is committed, else 503 `no_key` ("the read's
+audit row couldn't be written"), as Vault refuses a request no audit device logs. Reads are still
+written in batches, so it costs a wait on the batch, not a transaction each.
+
+**One key's rows** (`GET …/audit?key=K`) come from an index written with each row, not a scan of
+the project's log; rows from before the chain began (they have no `seq`) aren't found by key.
+
 **An admin account's session** acts with the operator's rights but is recorded as its person:
 `actor` is their `usr_…`, and `as_operator` is `true` (in CSV, an `as_operator` column), so the row
 still says it had the operator's rights. Vault's audit entries name the token's entity whatever its
@@ -8846,6 +8893,10 @@ with signed digests, so such a change shows:
 - **Older rows** written before the chain have no `seq` or hash: they count as `unchained`, the
   chain starts at the first row after them, and they're dropped by age as before. A row written by
   a node still running an older roll during an upgrade shows as `unchained` too.
+- **A deleted log**: every project's head is made, MACed, with the project (one from before has
+  its head made once, at the first start with the deployment key). Rows and head deleted together
+  don't read as a new log: `verify` reports `head` for a project with changes or chained rows and
+  no head, and roll writes nothing to it (a write there fails with 500).
 - **What it can't show without a sink**: someone holding both the database and `ROLL_SECRET_KEY`
   can rewrite anything and sign it again, MAC and digests alike. Someone who can write only the
   database can put back a copy of its rows and head from earlier: once that copy's newest digest is
@@ -8866,7 +8917,7 @@ isn't in the workspace is 404.
 
 | Route | Body | Answer |
 | --- | --- | --- |
-| `GET /v1/secrets/health` | | `{ok, fips, key: "env"\|"kms"\|"gcp-kms"\|"azure-kv"\|"vault-transit"\|"pkcs11"\|"file"\|"shares"\|"missing", resealed: "all"\|number\|null, customer_managed, issuer_pulled: {kid, pulled_at, detail}[], links: string[], syncs: string[]}` (`links`, `syncs`: the kinds registered; `issuer_pulled`: issuer keys an emergency rotation pulled in the last 30 days) |
+| `GET /v1/secrets/health` | | `{ok, error?, fips, key: "env"\|"kms"\|"gcp-kms"\|"azure-kv"\|"vault-transit"\|"pkcs11"\|"file"\|"shares"\|"missing", resealed: "all"\|number\|null, customer_managed, issuer_pulled: {kid, pulled_at, detail}[], links: string[], syncs: string[]}` (`links`, `syncs`: the kinds registered; `issuer_pulled`: issuer keys an emergency rotation pulled in the last 30 days; `error`: why a wrong deployment key serves nothing, when it is one, and every route then answers 503 `wrong_key`) |
 | `GET`, `POST /v1/secrets/unseal` | `{share}` (`POST`) | `{sealed, have?, need?, error?}`: a sealed node's progress (public; see "Starting sealed"); 429 with `Retry-After` past the limits |
 | `GET` | | `{project, environments: Environment[], previews: number, history_days: number \| null, validity_checks: "on" \| "off", leaks: {rotate: "managed" \| "off"}, breakglass: string[], deletion: {window_days, holds: string \| null}}` (`deletion`: what deleting the workspace project takes with it, as its refusal says it, and how many days it stays recoverable; `leaks.rotate`: "When a value leaks") |
 | `PATCH` | `{history_days?, validity_checks?: "on" \| "off", leaks?: {rotate: "managed" \| "off"}, breakglass?: string[]}` (`breakglass`: who may push past a pre-receive hook, at most 100 of a pusher's login through one hook's token, `alice@token:<id>` (taken once that token's hook has named a pusher), a bare `alice` (bound to the one scan-only token whose hook has named alice; 400 when none has, or several have), `token:<id>` and `*`; `[]` no one; a list that lets anyone past is a standing admin's signed-in session or the operator's (an elevation 403, any other token or a call through roll's MCP server 403 `needs_session`), `[]` any admin's; the answer is the list as stored, and `breakglass_hooks: {"token:<id>": name}`, each bound scan-only token's name as roll-access has it now) | what changed, as given (`admin`; validity checks audited as `validity.checks`, leak rotation as `leaks.rotate`, break glass as `scan.breakglass`) |
@@ -8934,7 +8985,7 @@ isn't in the workspace is 404.
 | `GET /environments/{env}/requests?state=&limit=&before=` | | `Request[]`, newest first (200 at most); with `limit` (1-200) or `before`: `{requests: Request[], next?}`, `next` the next page's `before` while more may follow (`state` filters in SQL, one of `Request.state`'s or a 400, folder reach after it: a page is read again, 10 times at most, until it's full) |
 | `POST /environments/{env}/requests` | `Batch` | 201 `Request` of the shared ops (the caller's `type: "personal"` ops are written with it, needing no approval; 400 when there are no others) |
 | `GET /environments/{env}/requests/{id}` | | `Request` |
-| `GET /environments/{env}/requests/{id}/values?key=&path=` | | `RequestValue[]` (`reveal`; audited: the value now and the one proposed; `key`: that item alone, 404 when the request doesn't change it) |
+| `GET /environments/{env}/requests/{id}/values?key=&path=` | | `RequestValue[]` (`reveal`; audited: the value now and the one proposed; `key`: that item alone, 404 when the request doesn't change it; 409 once it's applied, closed or stale, when it carries no value) |
 | `POST /environments/{env}/requests/{id}/review` | `{verdict: "approve"\|"reject", comment?}` | `Request` |
 | `POST /environments/{env}/requests/{id}/apply` | `{bypass?, reason?}` (`reason` required with `bypass`, audited; `bypass` as rollback's) | `Request` |
 | `POST /environments/{env}/requests/{id}/close` | | `Request` |

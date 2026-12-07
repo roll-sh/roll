@@ -1073,6 +1073,55 @@ impl Secrets {
         Ok(out)
     }
 
+    /// Deletes `keys` (shared values only) from `path` in `env` of `project` as `by` would now
+    /// (the maker's rights, checked on this call, never cached): roll apps taking a moved
+    /// service's link keys out of the project it left, as the person who offered the move, while
+    /// the rest of its folder (another owner's variables moved there) stays. One write through
+    /// [`Secrets::batch`], so its checks (rights key by key, protected environments, folder
+    /// policies), its change and its audit entry (as `by`, roll acting for them as `why`) are the
+    /// route's. Keys that aren't there any more are skipped, so a retry is safe. `Ok(n)`: how many
+    /// went (0: none was there, or the environment or project is gone). `Err(kept)`: none went,
+    /// and why, in roll secrets' words (never a value). `retire_now`: [`Op::Delete`]'s.
+    #[allow(clippy::too_many_arguments)]
+    pub fn delete_keys_as_maker(&self, project: &str, env: &str, path: &str, keys: &[String], by: &str, why: &str, retire_now: bool) -> Result<std::result::Result<usize, Kept>> {
+        let path = names::path(path)?;
+        let caller = match self.maker_caller(by, why) {
+            Ok(c) => c,
+            Err(Error::Forbidden(w)) => return Ok(Err(Kept::Forbidden(w))),
+            Err(e) => return Err(e),
+        };
+        // A key deleted meanwhile fails the write (`NotFound`): look again, a few times.
+        for _ in 0..3 {
+            let there: Vec<String> = match self.db.read(|c| -> Result<Vec<String>> {
+                let e = by_slug(c, project, env)?;
+                Ok(c.query("SELECT key FROM secrets WHERE env_id = ? AND path = ? AND owner = ''", [&e.id, &path], |r| r.get::<_, String>(0))?)
+            }) {
+                Ok(t) => t,
+                Err(Error::NotFound(_)) => return Ok(Ok(0)),
+                Err(e) => return Err(e),
+            };
+            let gone: Vec<&String> = keys.iter().filter(|k| there.contains(k)).collect();
+            if gone.is_empty() {
+                return Ok(Ok(0));
+            }
+            let batch = crate::write::Batch {
+                path: Some(path.clone()),
+                message: Some(why.chars().take(names::MESSAGE_MAX).collect()),
+                ops: gone.iter().map(|k| crate::write::Op::Delete { key: (*k).clone(), kind: None, path: None, if_version: None, retire_now }).collect(),
+                if_seq: None,
+                confirm: None,
+            };
+            match self.batch(project, env, batch, &caller) {
+                Ok(_) => return Ok(Ok(gone.len())),
+                Err(Error::NotFound(_)) => continue,
+                Err(Error::Forbidden(w)) => return Ok(Err(Kept::Forbidden(w))),
+                Err(Error::Conflict("approval_required", w)) => return Ok(Err(Kept::NeedsApproval(w))),
+                Err(e) => return Err(e),
+            }
+        }
+        Err(Error::Conflict("conflict", format!("{env}:{path}'s keys kept changing while roll deleted {why}'s: try again")))
+    }
+
     pub fn imports(&self, project: &str, slug: &str, path: &str, caller: &Caller) -> Result<Vec<Import>> {
         let path = names::path(path)?;
         caller.need(Action::Read, &Scope::at(project, slug, &path))?;

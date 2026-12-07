@@ -285,7 +285,8 @@ another platform](moving-from.md) maps Heroku, Railway, Render, Fly.io and Verce
   firewall lets the bridge in, the host's listeners and the cloud's metadata endpoint (ai-server's
   firewall drops them). So no build runs on the daemon's BuildKit:
   - **Each project has a builder of its own** (`roll-apps-buildkit-<project>`, `docker buildx`
-    with the docker-container driver, its image loaded into the daemon after), so no other
+    with the docker-container driver, its image pulled into the daemon after: "Images into the
+    daemon"), so no other
     tenant's steps run in its network namespace or read its cache. The builders run on the
     node's build network, `roll-apps-build`, made as a closed build's is ("Egress":
     `--internal`, with Docker 28's isolated gateway): no route out and no address of the host's.
@@ -468,8 +469,12 @@ another platform](moving-from.md) maps Heroku, Railway, Render, Fly.io and Verce
     delete path, and the hourly pass empties the prefix of any project with no service left
     (asked again just before, and never one with an object written within a build's run: a
     project made during the pass is having its first build). A pass lists at most 200,000
-    objects of a prefix; past that it evicts nothing from it and logs so (keys list in order,
-    `blobs/` before `manifests/`, so the manifests naming the listed layers may be left out).
+    objects of a prefix at once. Past that it lists `manifests/` on its own (one per
+    environment and preview), so what they name is known whole, lets the old ones go, then reads
+    `blobs/` a page at a time: a layer no manifest left names goes once nobody touched it for a
+    week, and, if the cache is still past its bound, once nobody touched it within a build's
+    run. At that size manifests go by age only (dropping them by size needs every layer's size
+    at once), and a cache still past its bound is logged.
     What a cache holds is metered hourly as `stored_gb_hours` (`layers`), shared by the
     project's services.
   - BuildKit's S3 cache works with roll storage as it is: path-style requests, SigV4 with a
@@ -1906,18 +1911,27 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
   `/admin` of its environment through a variable. Its folder's digest, read as the maker
   (`digest_as`), is part of what the environment goes live with, so a change there, or the maker
   losing it, reads as needing a deploy. Without a person (an internal write) it's refused, and a
-  variable copied into another environment, or restored by a rollback, loses its maker: setting
-  it again binds it.
+  variable copied into another environment loses its maker: setting it again binds it. A
+  rollback restores a reference with the maker it had then (each deployment's variables snapshot
+  keeps its makers, sealed with it), read as them again. One from a snapshot that kept none (made
+  before makers were kept, or before a move to another project) is bound to whoever rolls back,
+  as their `PATCH …/variables` would bind it: a 403 naming it when they may not reveal it. A
+  rollback without a person (one with its data, finishing later) leaves it to the deploy, which
+  binds it to whoever the restore's audit entry names, as below.
 - Same-environment references kept before makers were (roll secrets' 70th review, §2) are bound
   by the first deploy after the upgrade to the person the audit log says last set the variable
-  (a `PATCH …/variables` entry by a `usr_…`; never a token or the operator, and never a guess),
+  (a `PATCH …/variables` entry or a rollback's restore, by a `usr_…`; never a token or the
+  operator, and never a guess),
   as their write would be now (`SecretSource::bind_ref_person`), each in the audit trail as
   roll's (`audit.variables.bound`, no actor, naming the variable and the person). The rest still read as the
   service (`resolve_ref`, roll secrets' `resolve_for`) for 14 days from the first start of that
   version (`UNBOUND_REF_WINDOW_MS`, `state`'s `unbound-refs-since`), while the environment lists
   `VAR (roll://…): re-save this reference to keep it working…` in its `notices` and each deploy's
-  log says it. Past the window they're refused with the same words, so the deploy fails naming
-  them. Saving the variable again binds it. One that names a project
+  log says it. Past the window they're refused (`…it's refused since <date>`), so the deploy fails
+  naming them. Saving the variable again binds it. `notices` leave out one the next deploy binds
+  on its own (never tried, and the audit log names a person). One a deploy couldn't bind (nobody
+  named, or roll secrets refused them) is recorded (`variable_bind_tries`) and not tried again
+  until the variable is written, so no deploy reads the audit log for it again. One that names a project
   (`roll://acme@production/…`) is a 400, and so is one that reads as a reference only once
   trimmed or lowercased (` roll://…`, `ROLL://…`): roll secrets' parser trims, so only the exact
   form is let through, read the same everywhere. A reference that doesn't
@@ -2066,6 +2080,8 @@ to previews (`FeedbackNotes::keep_recording`), answered `201 {"recording": …}`
 else, and any other method, gets a 404 (`api.rs::a_team_visitors_note_carries_a_session_replay`).
 Each browser a link lets in is its own visitor for previews' replay limits: redeeming the link
 sets a random host-only `HttpOnly` visit cookie (roll's alone, never logged) when it has none.
+It's taken out of every request to a `pv-` environment before anything else, so the app never
+sees it, even once the preview is open to all.
 
 roll previews' share links (someone outside the team, until the link ends) open a preview
 environment too, through a port roll previews fills (`integrations::PreviewShares`,
@@ -2737,7 +2753,9 @@ A built service learns when what it builds on gets fixes (Railway's automatic se
 Heroku's stack updates). Each build keeps the digests of its Dockerfile's base images (its
 `FROM`s, not its own stages, `scratch` or a pinned one; `apps_build::base_images`) in the plan's
 `bases`: the digest BuildKit resolved the tag to and built on, read from its own record of the
-build (the provenance's materials in `buildx --metadata-file`, which no build step can write),
+build (the provenance's materials in `buildx --metadata-file`, which no build step can write;
+never a pinned `FROM tag@sha256:…`'s material, whose purl keeps the tag, and the registry's
+answer instead when two materials of one tag disagree),
 or, where the builder can't say (CodeBuild, an image reused without a build), as the registry
 says it right after (a manifest `HEAD`). Both are the tag's digest in its registry (an index's,
 for a multi-platform image), so the hourly comparison reads them alike. Each hour the owner asks the
@@ -3081,7 +3099,10 @@ An app may be `template = "mysql"` or `template = "mongodb"` in place of a sourc
 "MySQL" and "MongoDB" below): its image, run settings and sealed passwords are filled in when it's
 made, and an app that links it gets `DATABASE_URL` and `MYSQL_*`, or `MONGODB_URL` and
 `MONGODB_*`. A Compose file's `mongo` container comes in as `template = "mongodb"`, linked from
-what depends on it. `[databases]` declares what a service links by name: Postgres and Redis give their URLs, a
+what depends on it. A variable of the app's that pointed at a linked container under a name of
+its own (`MONGO_URL`, `MONGODB_URI`, `DATABASE_URI`) is kept as a reference to the link's URL
+(`MONGO_URL = "${{ MONGODB_URL }}"`), and the import's note names it; one of the link's own name
+(`DATABASE_URL` for Postgres) is left out, as the link sets it. `[databases]` declares what a service links by name: Postgres and Redis give their URLs, a
 bucket and a stream credentials of their own, a NoSQL database its login. A link may also name
 another app of the file, for its private and public URLs (Render's `fromService`); those are
 made after every app is, so the order doesn't matter, and a name can't be both an app and a
@@ -3841,16 +3862,19 @@ nothing moved), and in that same write:
   its bill until its new owner resumes an environment (`roll apps env -e production --resume`,
   `PUT … {paused: false}`), which loads its live deployment with the project's variables as they
   are then. A paused environment deploys nothing, from a push, a hook, a tag or a person.
-- **Its link keys leave the old project's folders**, just before the write, while the old project
-  still stands for the service: the keys roll apps recorded writing for its links (`link_keys`:
-  only the folder's own `no-inherit` keys linked to that resource, never a key a person put
-  there) are deleted from each environment's `/services/<id>` as whoever accepts it, with
-  roll secrets' immediate retire (#2016), so the bucket, stream, queue and search credentials it
-  issued for them end at once. Nothing reads them once the service is gone, and its new project's
-  links write their own. A delete roll secrets refuses (the acceptor can't write the old project,
-  it needs approval) never holds the transfer: the keys stay, `left_out` counts them, the old
-  side's trail names them and why, and they're kept (`left_link_keys`) for the service's next move
-  or delete to try again, which succeeds only where the old project still stands for it (an
+- **Its link keys leave the old project's folders**, right after the write, while the old project
+  still stands for the service (its home moves with its card, after): the keys roll apps recorded
+  writing for its links (`link_keys`: only the folder's own `no-inherit` keys linked to that
+  resource, never a key a person put there) are deleted from each environment's
+  `/services/<id>` as whoever accepts it, with roll secrets' immediate retire (#2016), so the
+  bucket, stream, queue and search credentials it issued for them end at once. Nothing reads them
+  once the service has moved, and its new project's links write their own. An accept the write
+  refuses (cancelled or expired meanwhile, a name or a route taken in the target, something new
+  on the old side) deletes nothing, so the service keeps running on working credentials. A delete
+  roll secrets refuses (the acceptor can't write the old project, it needs approval) never holds
+  the transfer: the keys stay, `left_out` counts them, the old side's trail names them and why
+  (`service.transfer_keys_left`), and they're kept (`left_link_keys`) for the service's next
+  move or delete to try again, which succeeds only where the old project still stands for it (an
   operator's project); elsewhere whoever may write that project deletes them there. The old
   folder itself stays: it holds the variables the service moved there, the old owner's.
 - **What was its old owner's is dropped**: links either way (their own credentials go to the
@@ -5648,7 +5672,7 @@ nothing and isn't advice; nothing is said before an hour of running.
 
 A deployment's own GET carries `build_steps` (Vercel's and Netlify's build steps): each of the
 Dockerfile's steps (`[2/4] RUN npm ci`, `[builder 3/5] COPY . .`), sending the build context,
-exporting the image (with `--load`, the tarball sent to the daemon) and writing the project's
+exporting the image (to the builder's OCI layout, or with `--load` the tarball sent to the daemon) and writing the project's
 layers to roll storage, in order, with how long it ran (`ms`), whether its cache answered (`cached`)
 and where the build failed (`failed`). They're read from BuildKit's plain progress as the build
 log is written (Docker's and CodeBuild's builds alike), so the log reads as it always did; a
@@ -5656,6 +5680,47 @@ step's own output can't pose as BuildKit's (BuildKit prefixes each of its lines 
 a time). Deployments shows them above the build log, each with a bar against the slowest, so a
 cold `npm ci` or a cache that stopped answering is the first thing seen.
 `api.rs::a_repo_service_builds_its_plan_deploys_on_push_and_rolls_back_without_a_build`.
+
+## Images into the daemon
+
+A build on a project's builder runs in BuildKit's container, so its image has to reach the Docker
+daemon after. `buildx --load` sends the whole image as a tarball every time, though a redeploy
+changes one small layer (1.7 s of a warm redeploy, "Measured"). So the image is exported to an OCI
+layout on disk instead (`--output type=oci,tar=false`), which gets only the blobs it lacks, and
+the daemon pulls it from a registry rolld serves on loopback for that one pull
+(`crates/apps-control/src/runtime/layout.rs`). The pull skips every layer the daemon has.
+
+- **Safe by construction**: the daemon checks every blob it takes against its digest. A layer
+  missing from the layout, or damaged, fails the pull and leaves no image under any name, and the
+  build sends its image with `--load` instead (below). A `docker load` of a partial archive is never used: on
+  Docker 29.9's containerd store it exits 0 with a tagged image that can't run.
+  `docker.rs::a_layout_missing_a_layer_puts_no_image_in_the_daemon`.
+- **The registry** listens on 127.0.0.1, on a port the kernel picks, only for the pull. It serves
+  one repository named by a random token (`roll-apps-pull/<26 characters>`), and in it only the
+  manifests and blobs the pull's image reaches, by digest: no tags, no listing, nothing else in
+  the layout, no other project's. GET and HEAD only. A manifest is read whole only up to 4 MiB and
+  checked against its digest before anything is served. A blob is served at its descriptor's
+  length, from a file of exactly that length opened without following links. A connection has
+  10 s to send its request, and the pull has 10 minutes.
+  `layout.rs::the_registry_serves_one_image_to_get_and_head_and_nothing_else`.
+- **Over plain HTTP**: Docker treats `127.0.0.0/8` as an insecure registry range by default
+  (`docker info`'s `InsecureRegistryCIDRs`). The containerd store still tries TLS first and goes
+  on over HTTP only when the answer is HTTP, so the registry answers a TLS hello with a plain
+  `HTTP/1.1 400`.
+- **Builds never reach it**: BuildKit runs on a network with no address of the host's and no route
+  out ("Builds"), and a container's 127.0.0.1 is its own. ai-server has `route_localnet` off on
+  every interface, so no packet from a bridge reaches the host's loopback. Nothing roll runs uses
+  the host's network. Anything on the host that could reach the port would still need the token.
+- **The layouts** are one per build at a time on each builder
+  (`<home>/apps/layouts/<builder>/<n>`): two builds of one project never write to one layout.
+  After a pull, a layout over 1 GiB keeps only that image's blobs. A project's go with its
+  builders, and the build networks' sweep removes those of no project.
+- **Where it can't work, `--load`**: a daemon that isn't on a local socket (a remote host), a
+  rootless one (its loopback is its own namespace's), one whose insecure ranges leave out
+  `127.0.0.0/8` (`docker info`, asked once a process), the daemon's own BuildKit (no project
+  builder), and CodeBuild (it pushes to ECR). A pull that fails anyway removes the layout and
+  sends that build's image with `--load`. After three failures in a row, the process uses
+  `--load` only.
 
 ## Image size and cold starts
 
@@ -6951,14 +7016,18 @@ change it in MongoDB first (`db.getSiblingDB("admin").changeUserPassword("root",
 redeploy the apps that link it.
 
 **Backups and restore.** The volume is backed up daily, the newest seven kept ("Volume backups").
-Before each backup, roll runs `mongodump --archive` of every database in the running instance into
-`/data/db/roll-dump.archive`, so each backup holds both the files and a consistent dump. The
-password goes to mongodump's prompt through a pipe from the instance's environment (the shell's
-own `printf`), never a command line. The environment's log says whether the dump worked.
+Before each backup, roll runs `mongodump --gzip --archive` of every database in the running
+instance into `/data/db/roll-dump.archive.gz`, so each backup holds both the files and a consistent
+dump. It's in mongod's data directory because that directory is the volume the backup copies. It
+runs only when the volume has as much free space as the database's files take, else the
+environment's log says "no room for the dump" and the backup keeps the files and the last good
+dump; a failed dump leaves no partial file. The password goes to mongodump's prompt through a pipe
+from the instance's environment (the shell's own `printf`), never a command line. The
+environment's log says whether the dump worked.
 
 `roll apps backups -s db --restore <id>` puts the files back, and mongod starts on them as after a
 crash. If a collection reads wrong, load the dump from `roll apps shell -s db`:
-`printf '%s\n' "$MONGO_INITDB_ROOT_PASSWORD" | mongorestore -u root --authenticationDatabase admin --drop --archive=/data/db/roll-dump.archive`.
+`printf '%s\n' "$MONGO_INITDB_ROOT_PASSWORD" | mongorestore -u root --authenticationDatabase admin --drop --gzip --archive=/data/db/roll-dump.archive.gz`.
 
 **Limits:** MySQL's ("MySQL"): one instance with no replica set (so no change streams or
 transactions across documents), no point-in-time recovery, upgrades and users the app's, and one
@@ -7282,43 +7351,46 @@ row is `roll up` of a two-file Node app against a real rolld, timed with curl ov
   warm BuildKit, after one untimed, then three on a builder made again before each
   (`docker buildx rm`: another node's, or one made again) that reads the project's layers from
   roll storage. Only BuildKit is new there; the Docker daemon still holds the earlier images.
-  Each run's median, and the spread over every redeploy in the three runs (load 3.5–22, the
-  runs before and after interleaved):
+  The image goes into the daemon through a loopback registry ("Images into the daemon"). Each
+  run's median, and the spread over every redeploy in three runs (2026-12-07, load 13–35 at the
+  start and end of every run, this change's binary and main's interleaved):
 
-  | Redeploy | Run 1 | Run 2 | Run 3 | Spread | Before (#2054's code, same runs) |
+  | Redeploy | Run 1 | Run 2 | Run 3 | Spread | Before (`--load`, same runs) |
   | --- | --- | --- | --- | --- | --- |
-  | warm BuildKit on one node | 4.6 s | 4.9 s | 4.8 s | 4.5–5.2 s | 5.0, 6.1, 6.1 s (4.7–12.9 s) |
-  | a new builder reading roll storage's layers | 11.6 s | 12.4 s | 12.4 s | 11.5–12.6 s | 13.9, 14.1, 14.6 s (11.6–15.3 s) |
+  | warm BuildKit on one node | 3.4 s | 3.5 s | 3.7 s | 3.2–4.2 s | 4.3, 4.3, 4.6 s (4.1–8.1 s) |
+  | a new builder reading roll storage's layers | 12.8 s | 11.5 s | 11.4 s | 10.8–21.9 s | 11.9, 12.4, 11.8 s (11.7–13.3 s) |
+
+  Over every redeploy of the three runs, warm went from 4.40 s to 3.46 s (−21%); a new builder
+  from 11.9 s to 11.5 s, within its spread. Seven earlier rounds, run while other builds took the
+  load to 40–66, agree on warm (median 4.74 → 4.41 s over all 35 redeploys each, 4.58 → 4.41 s
+  over the five rounds that started under 40) and say nothing either way on a new builder.
 
   Where it goes, from what the deployment records (`steps`, `build_steps`, `ready_ms`; the test
-  prints this for every redeploy), as the range of the three runs' medians:
+  prints this for every redeploy, with the pull's line from the build log), as medians over the
+  three runs:
 
   | Phase | Warm | New builder |
   | --- | --- | --- |
-  | the Dockerfile's steps (`npm install` cached; `COPY . .` and `npm prune` run) | 0.7–0.8 s | 4.7–5.1 s (the install's layer fetched from roll storage) |
-  | the image exported and sent to the daemon (`--load`'s tarball) | 1.7 s | 1.7–1.8 s |
+  | the Dockerfile's steps (`npm install` cached; `COPY . .` and `npm prune` run) | 0.7–0.8 s | 4.8–5.5 s (the install's layer fetched from roll storage) |
+  | the image exported: to the builder's layout (was `--load`'s tarball) | under 0.1 s (was 1.2–1.6 s) | under 0.1 s (was 1.3–1.6 s) |
   | the layers written to roll storage | 0.2 s | 0.2 s |
-  | the rest of the build step | 1.2–1.4 s (was 2.2–2.7 s) | 4.2–4.4 s (was 6.4–6.9 s) |
-  | start and health check | 0.72–0.86 s | 0.70–0.89 s |
-  | the switch, then the first answer | under 30 ms | under 30 ms |
+  | the rest of the build step, the pull included | 1.6–1.7 s (was 1.2–1.3 s) | 4.9–5.0 s (was 4.2–4.4 s) |
+  | of which the pull from loopback (only the changed layer's bytes) | 0.30–0.41 s | 0.30–0.41 s |
+  | start and health check | 0.8–0.9 s | 0.8–0.9 s |
+  | the switch, then the first answer | under 60 ms | under 30 ms |
 
-  The rest was cut three ways, each measured on its own (the median over every redeploy of three
-  runs, warm and new builder): the base image's digest is the one BuildKit resolved, read from its
-  provenance in the build's metadata file rather than asked of Docker Hub again (6.04 → 5.33 s
-  warm); generated Dockerfiles name no frontend, so BuildKit's own reads them and no
-  `docker/dockerfile:1` is resolved, or pulled on a new builder (5.33 → 5.21 s warm, 13.9 → 12.2 s
-  new); and a builder this process found running, whose container is still the same one, isn't
-  asked of `buildx inspect` again nor bootstrapped (5.21 → 4.80 s warm; nothing on a new builder,
-  as expected). What remains of the rest is the `buildx` CLI starting, the layer cache's session
-  handed over, the base's metadata, and the image inspected after. The largest phase left is
-  `--load`: BuildKit sends the whole 311 MB image to the daemon each time though only two small
-  layers changed. Exporting to an OCI layout kept per builder sends only the new blobs (0.45 s
-  against 2.2 s for the whole build with `--load`, on a test image), but the daemon then needs
-  them: a `docker load` of only the new blobs reports success even when a layer it lacks is
-  missing, leaving an image that can't be unpacked, so it would take a registry the daemon pulls
-  from on loopback (0.3 s), which isn't built. A first run of #2054's version, during which the
-  load rose to 57, measured 7.8 s and 27.8 s. The test fails past 15 s and 36 s, about three times
-  the medians, as the cold starts do (`ROLL_APPS_COLD_START_SLACK` applies).
+  Before that, #2067 cut the rest three ways, each measured on its own (the median over every
+  redeploy of three runs, warm and new builder): the base image's digest is the one BuildKit
+  resolved, read from its provenance in the build's metadata file rather than asked of Docker Hub
+  again (6.04 → 5.33 s warm); generated Dockerfiles name no frontend, so BuildKit's own reads
+  them and no `docker/dockerfile:1` is resolved, or pulled on a new builder (5.33 → 5.21 s warm,
+  13.9 → 12.2 s new); and a builder this process found running, whose container is still the
+  same one, isn't asked of `buildx inspect` again nor bootstrapped (5.21 → 4.80 s warm; nothing on
+  a new builder, as expected). What remains of the rest is the `buildx` CLI starting, the layer
+  cache's session handed over, the base's metadata, the pull and the image inspected after. A
+  first run of #2054's version, during which the load rose to 57, measured 7.8 s and 27.8 s. The
+  test fails past 11 s (15 s before the loopback pull) and 36 s, about three times the medians, as
+  the cold starts do (`ROLL_APPS_COLD_START_SLACK` applies).
 
 ## Builds in detail (apps-build)
 
@@ -7727,73 +7799,67 @@ scanning"), then objectives ("SLOs"), then Prometheus scraping ("The app's Prome
 3. *Waiting on a static build (no musl target on ai-server, and adding one is the shared toolchain's).* **A waker that takes every caller while the app starts** (Fly's proxy and Cloud Run hold requests through a cold start).
    - busybox `nc -l` takes only one caller, so a burst of private calls to a stopped service loses all but the first. That's a correctness bug, not a feature.
    - Build roll-fetch's `wake` mode: a static binary mounted read-only that accepts each caller, holds them, and hands them over once the app listens.
-4. **Images into the daemon without `--load`** (Railway's and Render's seconds-long redeploys; Fly's builder pushes only new layers).
-   - `--load` sends the whole image as a tarball: 1.7 s of a 4.8 s warm redeploy (README "Measured"), the largest phase.
-   - Keep an OCI layout per builder (`--output type=oci,tar=false`, 0.43–0.46 s). rolld serves it read-only on loopback, as a minimal registry, for one `docker pull` of only the missing layers (0.29–0.32 s), then retags.
-   - The builder never reaches it, so isolation is unchanged. Expected warm: about 3.4–3.6 s.
-   - Never `docker load` a partial archive: on Docker 29.9's containerd store it exits 0 with an image that can't run (#2067's PR body).
-   - Hold it to the ceilings in `docker.rs::a_warm_redeploy_is_measured_and_held_to_a_ceiling`, lowered with the new medians.
-5. **RabbitMQ as a service template** (Railway's RabbitMQ template, Render's private services).
+4. **RabbitMQ as a service template** (Railway's RabbitMQ template, Render's private services).
    - `TEMPLATES` is `["mysql", "mongodb"]`, and a Compose `rabbitmq` service imports as a bare image service (no volume, no link).
    - Use `rabbitmq:4-management` pinned by digest, on a volume (`/var/lib/rabbitmq`), with an `AMQP_URL` link through the same `Template` code, and the definitions exported before backups.
-6. **Templates' passwords that rotate, and an app user for MongoDB** (RDS's and Atlas' in-place rotation; Render's credentials).
+5. **Templates' passwords that rotate, and an app user for MongoDB** (RDS's and Atlas' in-place rotation; Render's credentials).
    - `MYSQL_PASSWORD` and `MONGO_INITDB_ROOT_PASSWORD` are read by the images on first init only. A new value changes what links send (`template.rs:111-115`) but not the server, so every linked service fails to authenticate.
    - Rotate by running `ALTER USER` or `db.changeUserPassword` in the instance (password over stdin, as the dumps take it), then redeploy the linked services.
    - Give MongoDB links an `app` user with `readWrite` on its database, not `root`.
-7. *With roll previews' owner.* **Previews' data through `data: "branch"`** (Render's and Heroku's preview databases).
+6. *With roll previews' owner.* **Previews' data through `data: "branch"`** (Render's and Heroku's preview databases).
    - `crates/rolld/src/previews/services.rs:229-250` still writes each branch's credentials into `pv-` environments as apps variables, beside apps' own `data: "branch"`. That's two ways to branch data and two cleanup paths.
    - Have previews set `data: "branch"` and let apps own the branch's lifecycle.
    - #1834 moved the adapters in process and kept both paths. One path also gives the `no-inherit` rule one place to guard.
-8. *With roll-accounts' owner.* **Hardware SSH keys** (GitHub's and GitLab's `sk-ssh-ed25519@openssh.com` and `sk-ecdsa-sha2-nistp256@openssh.com`).
+7. *With roll-accounts' owner.* **Hardware SSH keys** (GitHub's and GitLab's `sk-ssh-ed25519@openssh.com` and `sk-ecdsa-sha2-nistp256@openssh.com`).
    - `ssh_keys.rs:41` refuses them because neither library checks the user-presence flag.
    - Check the flag in `sshsig::check` and in the SSH listener's auth, then accept them. Teams that issue YubiKeys use those keys everywhere else.
-9. *Waiting on the user.* **Signed-in people, not just admins** (every competitor; roll search, secrets and previews do already).
+8. *Waiting on the user.* **Signed-in people, not just admins** (every competitor; roll search, secrets and previews do already).
    - Use `roll_auth::SignedIn` scoped through `Workspace::trusts`, with others' services answering 404. Today a project's developer can open a service's preview but gets a 403 on the service itself.
    - Letting non-admins run code on a node's Docker is the user's call first. The sandbox it needs exists (`ROLL_APPS_DOCKER_RUNTIME=runsc`, #1526), so their services would run only on runsc nodes with a runsc BuildKit worker (builds' `RUN` steps are still runc).
    - Its accepts need **Review 18 fixes**' offerer deletes (finding 3).
-10. *Waiting on the user.* **The fleet for real** (Fly Machines and Railway run on their own hosts; Cloud Run's starts are sub-second): the fleet runtime in the stack.
+9. *Waiting on the user.* **The fleet for real** (Fly Machines and Railway run on their own hosts; Cloud Run's starts are sub-second): the fleet runtime in the stack.
     - Set up the roles, project, security group and settings listed in "Not done yet", do a first run against AWS with its cold starts measured, and meter Fargate by allocation.
     - Proposed: run the Docker runtime on EC2 fleet nodes pulling from ECR, with the standby owner pre-pulling each new image, and use Fargate for overflow only. That brings the measured 155 ms cold starts and 13 ms resumes into production. Fargate can't suspend and takes tens of seconds to wake. It also unblocks GPUs.
-11. **Custom domains' TLS on the fleet for real** (Vercel's, Render's automatic certificates). Set the zone in "Not done yet" and turn on authenticated origin pulls for custom hostnames. Then issue a first domain through Let's Encrypt and Cloudflare.
-12. **EFS volumes, Cloud Map private DNS and TCP on the fleet** (Railway's volumes and private networking, Render's disks). Today the fleet refuses a service with a volume, so neither the MySQL nor the MongoDB template, nor **RabbitMQ as a service template**, runs there.
-13. *With the edge's owner (roll cloud).* **A certificate before the DNS moves** (Fly's `_acme-challenge` pre-issuing, Cloudflare for SaaS's TXT validation).
+10. **Custom domains' TLS on the fleet for real** (Vercel's, Render's automatic certificates). Set the zone in "Not done yet" and turn on authenticated origin pulls for custom hostnames. Then issue a first domain through Let's Encrypt and Cloudflare.
+11. **EFS volumes, Cloud Map private DNS and TCP on the fleet** (Railway's volumes and private networking, Render's disks). Today the fleet refuses a service with a volume, so neither the MySQL nor the MongoDB template, nor **RabbitMQ as a service template**, runs there.
+12. *With the edge's owner (roll cloud).* **A certificate before the DNS moves** (Fly's `_acme-challenge` pre-issuing, Cloudflare for SaaS's TXT validation).
     - `crates/roll-edge/src/saas.rs:116` hard-codes `ssl.method: "http"`, and ACME orders only for active domains, so moving a live production domain serves TLS errors until the certificate arrives.
     - Show TXT validation and ownership records before the domain is pointed. This shares plumbing with **Wildcard certificates**.
-14. **Static outbound IPs** (Railway's and Render's). *Waiting on the user's first AWS run.*
+13. **Static outbound IPs** (Railway's and Render's). *Waiting on the user's first AWS run.*
     - Build a NAT gateway with Elastic IPs on the fleet's subnets, listed in Settings, without stopping services from sleeping.
     - A roll-hosted app linked to a search cluster with an IP allowlist (search #243) needs them on the list. Until then such a cluster stays open.
-15. *Waiting on the edge's owner (roll cloud).* **Apex domains on DNS without ALIAS** (Vercel's and Render's anycast A records): a stable anycast A/AAAA pair for apex records, shown in the domain's DNS instructions.
-16. *Waiting on the edge's owner (roll cloud).* **Wildcard certificates** (Vercel's, Render's): DNS-01 on a delegated `_acme-challenge.<base>` CNAME into a zone roll writes (`roll_edge::acme`'s DNS solver at another name), then `DomainTls::wildcards` true there. The routing and verification are done.
-17. **Egress on the fleet** (Fargate). *Waiting on the fleet's first run.*
+14. *Waiting on the edge's owner (roll cloud).* **Apex domains on DNS without ALIAS** (Vercel's and Render's anycast A records): a stable anycast A/AAAA pair for apex records, shown in the domain's DNS instructions.
+15. *Waiting on the edge's owner (roll cloud).* **Wildcard certificates** (Vercel's, Render's): DNS-01 on a delegated `_acme-challenge.<base>` CNAME into a zone roll writes (`roll_edge::acme`'s DNS solver at another name), then `DomainTls::wildcards` true there. The routing and verification are done.
+16. **Egress on the fleet** (Fargate). *Waiting on the fleet's first run.*
     - Give each closed environment's tasks a security group with no outbound rule but the egress proxy's, with the proxy as a task or on the node.
     - Until then Fargate refuses `egress: roll` (409). EC2 Docker hosts (**The fleet for real**) would make this the same code as on one node.
-18. *Waiting on the edge's owner (roll cloud).* **gRPC from the internet** (Cloud Run's, Fly's): roll-edge's HTTPS listener offering `h2`, and setting `Host` from `:authority`, so Cloudflare's gRPC reaches h2c apps. Done here: `run.h2c` to the app, and trailers through the proxy.
-19. *Waiting on the fleet's first run.* **Cached answers across nodes and at the edge** (Vercel's, Netlify's).
+17. *Waiting on the edge's owner (roll cloud).* **gRPC from the internet** (Cloud Run's, Fly's): roll-edge's HTTPS listener offering `h2`, and setting `Host` from `:authority`, so Cloudflare's gRPC reaches h2c apps. Done here: `run.h2c` to the app, and trailers through the proxy.
+18. *Waiting on the fleet's first run.* **Cached answers across nodes and at the edge** (Vercel's, Netlify's).
     - Today only the owner's proxy keeps them.
     - Serving from another node needs the owner's word that the environment has no gate on each answer, a generation per environment for purges, and hits metered and logged where the owner reads them. The storage CDN's purge outbox could carry the purges.
-20. *Waiting on **Signed-in people, not just admins**.* **Policies for a whole owner** (Railway's Guardrails, 2026-04).
+19. *Waiting on **Signed-in people, not just admins**.* **Policies for a whole owner** (Railway's Guardrails, 2026-04).
     - Signed images and approvals are set per project or per environment. There's no owner-wide "production needs approval", "no public TCP", largest instance size or default spend cap.
     - It matters once people other than admins deploy.
-21. *Waiting on the edge's owner (roll cloud).* **Bring your own certificate** (Vercel's, Heroku's SNI, Fly's import): `PUT …/domains/{host}/certificate {cert_pem, key_pem}`, sealed, served by SNI at the edge, with expiry through `domain.expiring`.
-22. *Waiting on the user (who pays).* **"Why did it fail?" for any source and for crash loops** (Vercel's, Netlify's).
+20. *Waiting on the edge's owner (roll cloud).* **Bring your own certificate** (Vercel's, Heroku's SNI, Fly's import): `PUT …/domains/{host}/certificate {cert_pem, key_pem}`, sealed, served by SNI at the edge, with expiry through `domain.expiring`.
+21. *Waiting on the user (who pays).* **"Why did it fail?" for any source and for crash loops** (Vercel's, Netlify's).
     - A Git URL, GitHub App or upload service has no roll code owner to ask. The operator's provider under a per-project cap would do, and so would a crash loop after going live (`…/crashes/explain`).
     - Also open: a service may name any repo, so its failures are explained on that repo owner's bill.
-23. **Region** (Railway's, Fly's). *Waiting on the fleet.* Show the region on the overview and on each environment, defaulting to the project's databases' region, then a choice per environment once there's a second region.
-24. *Waiting on the fleet's second region (roll cloud).* **One environment in several regions** (Fly's regions, Railway's replicas, Cloud Run's multi-region): `run.regions: [{region, min_instances, max_instances}]`, with the edge sending each request to the nearest healthy region.
-25. **Checks from several locations with a quorum** (Better Stack, Checkly, Cloud Monitoring): `from: "public"` with `locations` and `fail_in`, and state per location. It needs probes off the owner node (roll cloud's edge).
-26. *Design first, with roll-accounts' owner: mail to addresses that aren't accounts (an open relay's risk) and its abuse limits.* **Status page subscribers** (Statuspage's, Better Stack's, Instatus').
+22. **Region** (Railway's, Fly's). *Waiting on the fleet.* Show the region on the overview and on each environment, defaulting to the project's databases' region, then a choice per environment once there's a second region.
+23. *Waiting on the fleet's second region (roll cloud).* **One environment in several regions** (Fly's regions, Railway's replicas, Cloud Run's multi-region): `run.regions: [{region, min_instances, max_instances}]`, with the edge sending each request to the nearest healthy region.
+24. **Checks from several locations with a quorum** (Better Stack, Checkly, Cloud Monitoring): `from: "public"` with `locations` and `fail_in`, and state per location. It needs probes off the owner node (roll cloud's edge).
+25. *Design first, with roll-accounts' owner: mail to addresses that aren't accounts (an open relay's risk) and its abuse limits.* **Status page subscribers** (Statuspage's, Better Stack's, Instatus').
     - `POST /subscribe` on the page's host, double opt-in through roll-accounts' outbox, limits per address and client, an unsubscribe link in every mail, and updates from a promised outbox.
     - Reuse #1728's signed unsubscribe (#1772 made its page work signed in).
-27. *Waiting on the edge's owner (roll cloud): a country the edge vouches for.* **Country rules and location headers** (Vercel's, Cloud Armor's): `countries` on firewall rules and a normalised `x-roll-ip-country`.
-28. **A model gateway for apps** (Vercel AI Gateway): `ROLL_AI_*` variables and per-service keys through `crates/model-gateway`, with usage metered to the service. The gateway runs only in an agent daemon today, so hosting it for apps is a design decision first.
-29. *Waiting on roll code (a tag event in its land log).* **A roll code repository's tags by pattern**: `deploy_tags` for a repo service, through the same tag path. Git URL services' tags are done.
-30. **A registry to `docker push` to** (Fly's registry.fly.io, Heroku's container registry).
+26. *Waiting on the edge's owner (roll cloud): a country the edge vouches for.* **Country rules and location headers** (Vercel's, Cloud Armor's): `countries` on firewall rules and a normalised `x-roll-ip-country`.
+27. **A model gateway for apps** (Vercel AI Gateway): `ROLL_AI_*` variables and per-service keys through `crates/model-gateway`, with usage metered to the service. The gateway runs only in an agent daemon today, so hosting it for apps is a design decision first.
+28. *Waiting on roll code (a tag event in its land log).* **A roll code repository's tags by pattern**: `deploy_tags` for a repo service, through the same tag path. Git URL services' tags are done.
+29. **A registry to `docker push` to** (Fly's registry.fly.io, Heroku's container registry).
     - Today a local image goes up as a whole `docker save` tar on every deploy (README "An image built on your machine"), with no layer reuse. `registry.rs` only pulls.
     - Low priority: GHCR plus an image service already works.
-    - **Images into the daemon without `--load`**'s loopback registry is a start on the serving side.
-31. **Keyless signatures and provenance pushed beside the image** (Fulcio certificates, Rekor's log; on the fleet, an OCI referrer in ECR so `cosign verify-attestation` finds it).
+    - The loopback registry of "Images into the daemon" is a start on the serving side.
+30. **Keyless signatures and provenance pushed beside the image** (Fulcio certificates, Rekor's log; on the fleet, an OCI referrer in ECR so `cosign verify-attestation` finds it).
     - Its base digests are BuildKit's own since #2067.
-32. *Waiting on the fleet (an EC2 capacity provider: Fargate has none).* **GPUs** (Cloud Run's, Fly's): `run.gpu`, Docker's device requests, the node's capacity in placement, a price. **The fleet for real**'s EC2 hosts unblock it.
-33. **The rest of a cold start** (Fly's suspend, Cloud Run's startup CPU boost).
+31. *Waiting on the fleet (an EC2 capacity provider: Fargate has none).* **GPUs** (Cloud Run's, Fly's): `run.gpu`, Docker's device requests, the node's capacity in placement, a price. **The fleet for real**'s EC2 hosts unblock it.
+32. **The rest of a cold start** (Fly's suspend, Cloud Run's startup CPU boost).
     - Done: the network in a sandbox (258 → 175 ms).
     - Next: snapshot restore (CRIU, which needs the host's Docker daemon with checkpoints on: the user's call), or Firecracker. Low value while Docker already starts in 155 ms and the fleet doesn't run it (**The fleet for real**).

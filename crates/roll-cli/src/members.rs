@@ -138,8 +138,9 @@ pub enum Access {
 #[derive(Subcommand)]
 pub enum AccessPeople {
     /// Cut a person off at once without disabling them: every token, `roll login`, MCP connection
-    /// and machine client of theirs is revoked, their pending approvals close, their sessions end
-    /// and their own sign-ins to the MCP gateway's upstreams. Safe to run again.
+    /// and machine client of theirs is revoked, their pending approvals close, their sessions end,
+    /// and so do their own sign-ins to the MCP gateway's upstreams, their roll code tokens and
+    /// their agent machines' links. Safe to run again.
     ///   roll access people revoke ada --why "laptop stolen"
     Revoke {
         /// A `usr_…` id or a handle.
@@ -516,6 +517,12 @@ pub async fn access(api: &Api, as_json: bool, cmd: Access) -> anyhow::Result<()>
             }
             if let Some(k) = e["upstream_sign_ins"].as_u64() {
                 println!("ended {k} sign-in(s) to MCP servers roll fronts");
+            }
+            if let Some(k) = e["code_tokens"].as_u64() {
+                println!("revoked {k} roll code token(s)");
+            }
+            if let Some(k) = e["machine_links"].as_u64() {
+                println!("closed {k} agent machine link(s)");
             }
         }
         Access::End { id, why } => {

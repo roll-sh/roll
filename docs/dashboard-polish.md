@@ -539,15 +539,15 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Other threads' dashboard work as it lands**: roll CI's pages (the code-hosting thread's next;
-   #2030 landed the client's types only), previews' project sessions list (their next), the code
-   hosts' agents' Add a project (#2015, swept; it needs a connected host to drive). Sweep, axe and
-   drive each.
-2. **A real flows run, driven (#2005, #2068)**: the settings side is driven with fixtures (#2024,
-   #2035, #2068). The previews thread has a recipe for a real run without a recording (a `flows` row
-   inserted on `scripts/preview-cost.sh`'s rolld): run it once disk allows Docker, then read the
-   flow's checkpoints in the visual review and its last run in the list. "Make a flow from this"
-   under a real recording still has no local recipe (the upload needs a team visitor's ticket).
+1. **Other threads' dashboard work as it lands**: CI's next fixes ("fast output lost, check URLs"),
+   the CI runner on people's own machines, previews' flow failures and project sessions list.
+   Sweep, axe and drive each; CI's harness is `review-1206/ci.mjs` on a change with `roll.toml`
+   checks.
+2. **A real flows run, driven (#2005, #2068)**: the settings side is driven with fixtures. The
+   previews thread's recipe needs `scripts/preview-cost.sh` kept running; on main at 894526fc94 it
+   failed at the docs-only push's page load (a 302 to the preview's pass instead of the page),
+   reported to them. Run it again once that passes. "Make a flow from this" under a real recording
+   still has no local recipe.
 3. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
    groups and dialogs show at first render; the secrets thread's UI, mid-review); storage's pages
    borrowing tasks' `ui.tsx` (Drawer, `iconBtn`, `LoadMore`, `Spinner`) and with it `tasks-api`
@@ -908,6 +908,14 @@ own `scripts/preview-cost.sh` kept running, people signed in through a mail outb
   People squeezed your name to "bea y…" (#2066). Every one of those pages is clean after.
 - Previews' flows on a copy of their data (#2068): a run that couldn't use copies says why under
   its flow, and one that did says "on a copy of the data"; driven at both widths, nothing to change.
+- roll CI's pages (#2076), driven with real runs: a change on a local repo with two `roll.toml`
+  checks the Docker runner ran (`test`, 400 coloured lines and a pause; `lint`, failing with exit
+  3), then the repo's CI tab, both runs' pages and the change's checks at 1440 and 390 px in both
+  schemes (`review-1206/ci.mjs`). The tab and the run pages are clean. On the change page a failed
+  check's log excerpt scrolled sideways in its narrow column out of a keyboard's reach (it wraps
+  now), a diff's file frame that scrolls couldn't take the keyboard (a labelled, focusable region
+  now), and light mode's comments, strings and diff line numbers were under 4.5:1 (a step darker
+  in light only) (#2083).
 
 Looked at and fixed on 2026-12-02:
 - Other threads' new pages this week (MCP gateway's project servers and prompts, access's "who

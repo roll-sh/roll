@@ -1087,6 +1087,7 @@ origins (browser search), once they're on main.
 | PUT | `/v1/search/clusters/{id}/remotes/{alias}` | link another cluster of the same owner as remote `alias` (above): `{cluster, skip_unavailable?, access?}` or `{cluster, skip_unavailable?, api_key}` → `{alias, cluster, cluster_id, mode, proxy_address, key_id, minted, skip_unavailable?}`; 404 for a cluster the caller can't link to, missing or not. `admin` on both clusters for roll-access |
 | DELETE | `/v1/search/clusters/{id}/remotes/{alias}` | unlink: the remote's settings and credentials go, a key roll made is revoked (204) |
 | PUT | `/v1/search/clusters/{id}/repositories/{name}` | `PUT _snapshot/{name}` (Elasticsearch's body and query: `verify`), the only way a repository's credential settings can be roll secrets references (`roll://ENV/KEY`): the caller must be able to reveal each (403 if not; 400 for a cluster no project stands for or a key that doesn't exist), and is kept as their maker (architecture.md "Snapshots") → the cluster's answer |
+| POST | `/v1/search/clusters/{id}/connectors/roll-stream` | a roll stream's topic into an index ([guides/roll-streams.md](guides/roll-streams.md)): `{stream, topic, index_name? (`content-<topic>` by default; a managed connector's index starts with `content-`, as in Elasticsearch), id?, name?, start? (earliest\|latest), id_from? (offset\|key), interval? (a Quartz cron, checked first)}` → 201 with the new `roll_stream` connector (as `GET _connector/{id}`), its first sync started. `write` on the cluster at the gate; `read` on the stream decided here by roll-access as the caller's own `GET /v1/streams/{s}/topics/{t}/records` (`Access::acting_may`: a token's rules with their project and the agent rules, a person's session now), and for the caller as the connector's maker. A refusal and a stream or topic that doesn't exist are the same 403, and nothing is made; a later step the cluster refuses takes a connector the request made away again. The caller is kept as the maker, and every page it reads asks roll-access again; a branch never inherits the link |
 | POST | `/v1/search/clusters/{id}/migrate/inspect` | list another Elasticsearch, OpenSearch, Algolia, Typesense or Meilisearch's indices for a migration ("Migrating into roll" above) |
 | POST | `/v1/search/clusters/{id}/migrate` | copy (or, `dry_run`, plan) picked indices' definitions and start their copy tasks (above) |
 | GET, PUT, DELETE | `/v1/search/clusters/{id}/indices/{index}` | Elasticsearch's `GET`/`PUT`/`DELETE /<index>`: mappings, settings and aliases; create (body: `mappings`, `settings`); delete |
@@ -1460,7 +1461,7 @@ through roll.
     `cluster.browser_key.create`/`.revoke`/`.rotate`/`.copy`/`.prune`,
     `cluster.remote.link`/`.unlink`, `cluster.alert.create`/`.delete`/`.test`,
     `cluster.site_verification.start`/`.delete`/`.check`, `cluster.console.request`,
-    `cluster.repository.put`, `cluster.migrate.start`, `cluster.index.create`/`.delete`/
+    `cluster.repository.put`, `cluster.connector.stream_link`, `cluster.migrate.start`, `cluster.index.create`/`.delete`/
     `.mapping.set`/`.settings.set`/`.refresh`/`.bulk`/`.delete_by_query`/`.update_by_query`,
     `cluster.doc.create`/`.put`/`.delete`, `cluster.synonyms.put`/`.delete`/`.rule.put`/
     `.rule.delete`, `cluster.query_rules.put`/`.delete`, `cluster.judgments.put`/`.delete`/
@@ -1975,55 +1976,56 @@ filtered listing; and the auth matrix's probe of storage's nested route (also br
 
 Ranked; the top item is in progress. Updated as work lands (the watchdog reads this list).
 
-Working order (2026-12-05; the product review's gaps, ~/.local/share/roll-review/search/product-review-2026-11-30.md
+Working order (2026-12-07; the product review's gaps, ~/.local/share/roll-review/search/product-review-2026-11-30.md
 on the watchdog's machine, are folded in):
-- **searches ahead of bulk work on a busy node** (gap 5, the size ceiling's follow-up; in
-  review, #1888: scheduled refreshes on refresh threads of their own, `_bulk` off the reactor,
-  writes holding at most half the node's running slots; a top-10 match at 20,000 docs/s: p90
-  173 → 12–13 ms, p99 392 → 31–34 ms, the same as with refreshes off; at full speed p99
-  0.70–1.24 s → 0.09–0.32 s, the rest CPU; docs/benchmarks/search.md, "Searches ahead of bulk").
-  Left after it: bulk preparation on a pool of its own if a sliced search shows it queueing
-  there;
-- then the size ceiling's runs on S3 and with several shards and tenants, and #1677's
-  before/after rerun on its final version when the disk allows;
-- the fleet front's HTTP/2 limits (#1514's LOW-1) and the audit follow-ups in item 36 (refused
-  reads coalesced, rolld's in-process calls attributed, a failed forward recorded): #1656, on
-  `fix/search-h2-limits-audit`, waits for the user's OK to finish it with a new agent;
+- **the size ceiling's runs on S3 and with several shards and tenants** (gap 5), and #1677's
+  before/after rerun on its final version, when the disk allows; then bulk preparation on a
+  pool of its own if a sliced search (`function_score`, several shards) shows it queueing
+  behind bulk work (#1888's leftover);
+- what roll streams into search (#2063, gap 11) leaves: waking a sleeping cluster when its
+  topic has records past the cursor (plan: at unload the control plane records each stream
+  connector's stream, topic and cursor in the catalog; the job-wake sweep asks roll streams for
+  the topic's end offsets from its chunk index and open logs, opening no partition, and wakes
+  the cluster only past the cursor); an MCP tool (`no-tool.txt` says `no tool yet`); a test of
+  rolld's own wiring and of a takeover on the fleet; grants narrowed to one topic once roll
+  streams names topics as resources; reads metered to the stream's owner;
+- what a cluster's metrics, slow logs and audit to the outside (#1954, #1972, #2044, gap 14)
+  leave: apps' `otlp` drains onto `roll-otlp` (roll apps'); an export to a second collector, or
+  metrics and logs to different URLs, which Datadog's agentless intakes need; billing an
+  export's CPU and egress (waits for the user's call on background CPU);
+- a roll-cli test that every `roll search` command has a row in [test-coverage.md](test-coverage.md),
+  as `every_code_command_is_in_the_coverage_map` does for `roll code`; then the map's
+  dashboard gaps and a browser-level run of the search pages against a real rolld, as
+  `scripts/agents-e2e.mjs` does for the agents (gap 10);
+- item 37 (Elasticsearch 9.6; [compatibility.md](compatibility.md#version-policy)): when 9.6.0
+  ships, compare its suite, then move the target (Kibana 9.6 waits on it), then ES|QL
+  federation over S3, slices and the `dense_vector` query;
+- region, uptime and a status page (gap 12: mostly not code; a region field is M);
+- single sign-on's next slices: OIDC (the browser flow, for Kibana and Dashboards) and SAML;
+- item 16 (cold start at size): the lazy-sections build rerun under one load before deciding;
+- the fleet front's HTTP/2 limits (#1514's LOW-1) and the audit follow-ups in item 36: #1656,
+  on `fix/search-h2-limits-audit`, waits for the user's OK to finish it with a new agent;
 - what cost that follows use (#1604) leaves: the price and any free tier (the user's call),
   whether merge CPU is billed (the user's call), a cap per person across their clusters;
 - what the actions (#1619) leave: health alerts' PagerDuty and email targets, `roll://`
   references for the accounts' secrets through roll's API, `http` and `reporting` email
   attachments, Jira actions, SNS channels and SES accounts;
-- single sign-on's next slices: OIDC (the browser flow, for Kibana and Dashboards) and SAML;
-- item 16 (cold start at size): the lazy-sections build rerun under one load before deciding;
-- the review's other gaps, in its order: dashboard component tests and a search coverage map
-  (10; in review: component tests of the flows that hold credentials or destroy data, and
-  [test-coverage.md](test-coverage.md) with its gaps; left: a browser-level run of the search
-  pages against a real rolld, as `scripts/agents-e2e.mjs` does for the agents, and the map's
-  dashboard gaps, Restore to a moment first); a path from roll streams into search (11); region, uptime and a status page (12); a
-  version policy (13; in review: compatibility.md's [Version policy](compatibility.md#version-policy),
-  measured against the `9.6` branch since 9.6.0 hasn't shipped; its features are item 37); a cluster's metrics, slow logs and audit to
-  the outside (14; landed #1954: a Prometheus scrape target per cluster; in review: push over
-  OTLP/HTTP, `PUT …/export` (search-control's `exports`; the guide's "Push over OTLP"): one
-  collector per cluster, its headers sealed and never answered, the URL checked as public and
-  sent through `roll_net::PublicOnly`; metrics per finished minute, the slow log by row id and
-  the audit objects by watermark, each stream's read position in the catalog, claimed in a write
-  on the cluster's owner, at least once, backing off threefold or as `Retry-After` asks, a
-  batch the collector never takes the cluster admin's to skip, paused while its maker can't
-  administer the cluster; the shared parts in a
-  new `roll-otlp` crate that roll-access's audit sinks now use too. Left: apps' `otlp` drains onto
-  `roll-otlp` (their header rules and answer reading are still their own: a per-node log tap
-  with its own API, too invasive for that PR); billing an export's CPU and egress (nothing
-  meters egress yet, and whether background CPU is billed is the user's call, as merges' is);
-  an export to a second collector, or metrics and logs to different URLs, which Datadog's agentless intakes need);
-  the cluster page's sixteen tabs (15: in review, #1949, grouped as
-  Overview, Data, Search, Logs and Operate, the cluster's use ordering them: a `logs-*` data
-  stream, a search application or a crawler connector);
 - the review LOWs left open: #1299's L-3 and L-8, #1354's H2, a pattern in
   `ignore_index_settings` dropping the shard count on a snapshot Elasticsearch wrote, #1551's
   LOW-5 (a drop recorded in the index's metadata), #1632's mapping cache rebuilt on every state
   change, and clusters an older roll gave hidden `.kibana*` indices (compatibility.md's OSD
   section has the one-line fix; roll can't tell which it hid itself).
+
+Landed 2026-12-05 to 07: searches ahead of bulk work (#1888, gap 5: scheduled refreshes on
+threads of their own, `_bulk` off the reactor, writes holding at most half the node's slots; a
+top-10 match at 20,000 docs/s, p99 392 → 34 ms); rolld's loopback exemption gone from search's
+allowlist (#1906); an app's Logs link reading its drains' cluster and stream (#1881);
+dashboard flow tests, a search coverage map and Restore to a moment's test and fix (#1944,
+#1955, gap 10); the cluster page's tabs grouped by job (#1949, #1964, gap 15); a version
+policy, measured against the 9.6 branch (#1973, gap 13); a cluster's metrics as a Prometheus
+scrape, pushed over OTLP through a shared `roll-otlp`, and both in the dashboard and
+`roll search export` (#1954, #1972, #2044, gap 14); roll streams into search through a
+`roll_stream` connector (#2063, gap 11).
 
 Landed 2026-12-03 to 05: the reset's follow-ups (#1642, #1724: the fleet's history window kept
 by every node, read before the config moves); cost that follows use (#1604, gap 1: CPU metered

@@ -196,12 +196,23 @@ fn signing_key(db: &Db, keys: &Keyring, checked: &Checked, issuer: &crate::issue
         }
         return Ok((r.kid.clone(), pair));
     }
+    refuse_to_mint(db, keys)?;
     let mine = only_rolls(all, keys, checked);
     let row = new_key(keys, db.now_ms()?, &next_legacy(db, keys, &mine, issuer)?)?;
     db.write(|c| insert(c, &row))?;
     tracing::info!(kid = %row.kid, "the audit log's digest key is made");
     let pair = open_row(keys, &row).map(|(p, _)| p).ok_or_else(|| Error::Internal("the audit log's new digest key doesn't open".into()))?;
     Ok((row.kid, pair))
+}
+
+/// Refused (503) when this node's deployment key isn't the store's recorded one (unseal.rs,
+/// `may_mint`): a key it made would open on no other node, and one made under a wrong key is
+/// trusted nowhere.
+pub(crate) fn refuse_to_mint(db: &Db, keys: &Keyring) -> Result<()> {
+    if crate::unseal::may_mint(db, keys)? {
+        return Ok(());
+    }
+    Err(Error::Unavailable(format!("this node's deployment key ({}) isn't the one the store last recorded (a rotation other nodes finished?): it makes no signing key", keys.current_id())))
 }
 
 /// Make the digest key if there's none of roll's (at startup, before the issuer's: a deployment's
@@ -244,13 +255,14 @@ pub(crate) fn verify_keys(db: &Db, keys: &Keyring, checked: &Checked, issuer: &c
     Ok(chain::Keys::from_jwks(&[jwks(db, keys, checked, issuer)?]))
 }
 
-/// Reseal every digest key's data key with the current deployment key; how many still need the
-/// previous one (health's `resealed`).
-pub(crate) fn reseal(db: &Db, keys: &Keyring) -> Result<usize> {
+/// Reseal every digest key's data key with the current deployment key (with `write`: the sweeper;
+/// health only counts); how many still need the previous one (health's `resealed`).
+pub(crate) fn reseal(db: &Db, keys: &Keyring, write: bool) -> Result<usize> {
     let rows: Vec<(String, String)> = db.read(|c| c.query("SELECT kid, sealed_dek FROM audit_keys WHERE pulled_at IS NULL", (), |r| Ok((r.get(0)?, r.get(1)?))))?;
     let mut old = 0;
     for (kid, sealed) in rows {
         match keys.open_dek(&dek_owner(&kid), &sealed) {
+            Ok((_, Some(_))) if !write => old += 1,
             Ok((_, Some(new))) => {
                 db.write(|c| c.execute("UPDATE audit_keys SET sealed_dek = ? WHERE kid = ? AND sealed_dek = ?", [new.as_str(), kid.as_str(), sealed.as_str()]))?;
             }
