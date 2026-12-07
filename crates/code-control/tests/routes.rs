@@ -385,6 +385,7 @@ async fn bot_routes_follow_the_auth_matrix() {
         format!("{bots}/options"),
         format!("{bots}/me"),
         format!("{bots}/bot/usage"),
+        format!("{bots}/bot/schedules"),
     ];
     // The admins' own reads: a bot manages nothing.
     let admin_reads = [format!("{bots}/seats"), format!("{bots}/audit"), format!("{bots}/bot/audit")];
@@ -402,6 +403,10 @@ async fn bot_routes_follow_the_auth_matrix() {
         ("POST", format!("{bots}/spare/estop")),
         ("POST", format!("{bots}/spare/pause")),
         ("POST", format!("{bots}/spare/resume")),
+        ("POST", format!("{bots}/spare/schedules")),
+        ("PATCH", format!("{bots}/spare/schedules/bsc_nope")),
+        ("DELETE", format!("{bots}/spare/schedules/bsc_nope")),
+        ("POST", format!("{bots}/spare/schedules/bsc_nope/run")),
         ("DELETE", format!("{bots}/spare")),
         ("POST", bots.to_string()),
     ];
@@ -437,11 +442,18 @@ async fn bot_routes_follow_the_auth_matrix() {
     assert_eq!(call(a, "POST", &format!("{bots}/estop"), Some(&json!({})), acme).await, StatusCode::BAD_REQUEST);
     assert_eq!(call(a, "POST", &format!("{bots}/spare/pause"), None, acme).await, OK);
     assert_eq!(call(a, "POST", &format!("{bots}/spare/resume"), None, acme).await, OK);
+    // A scheduled ask runs within its maker's rights: a person's, never an org's token or the
+    // operator's.
+    let every_day = json!({ "message": "tidy up", "cron": "0 9 * * *" });
+    for token in [acme, Some(ADMIN)] {
+        assert_eq!(call(a, "POST", &format!("{bots}/spare/schedules"), Some(&every_day), token).await, FORBIDDEN, "{token:?}: a schedule");
+    }
     assert_eq!(call(a, "DELETE", &format!("{bots}/spare"), None, acme).await, StatusCode::NO_CONTENT);
     assert_eq!(call(a, "GET", &format!("{bots}/spare"), None, acme).await, NOT_FOUND);
     // A person's Needs you: anyone signed in reads their own (none here); nobody else.
     for (token, want) in [(Some(ADMIN), OK), (acme, OK), (agent, OK), (other, OK), (None, UNAUTHORIZED)] {
         assert_eq!(call(a, "GET", "/v1/code/bots/inbox", None, token).await, want, "{token:?}: the inbox");
+        assert_eq!(call(a, "GET", "/v1/code/bots/digest", None, token).await, want, "{token:?}: the digest");
     }
     // Public: everyone, anonymous included.
     for token in [Some(ADMIN), acme, agent, app_in, other, None] {
@@ -465,6 +477,7 @@ async fn bot_routes_follow_the_auth_matrix() {
                 let base = format!("/v1/code/{kind}/{}", ids(repo));
                 assert_eq!(call(a, "GET", &format!("{base}/comments"), None, token).await, read[i], "{who}: comments on {repo}");
                 assert_eq!(call(a, "GET", &format!("{base}/bot-sessions"), None, token).await, read[i], "{who}: bot sessions on {repo}");
+                assert_eq!(call(a, "GET", &format!("/v1/code/repos/acme/{repo}/mentionable"), None, token).await, read[i], "{who}: who to mention on {repo}");
                 if kind == "work" {
                     // An issue with no plan and no lead: a reader learns there's none.
                     let none = if read[i] == OK { NOT_FOUND } else { read[i] };

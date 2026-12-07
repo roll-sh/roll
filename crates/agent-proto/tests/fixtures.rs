@@ -190,6 +190,23 @@ fn run_rec() -> Run {
         usage: Usage::default(),
         context: Some(ContextUsage { used_tokens: 18_500, max_tokens: None, total_processed_tokens: None, ..Default::default() }),
         error: None,
+        limit: None,
+    }
+}
+
+/// A run that stopped on the plan's limit.
+fn limited_run() -> Run {
+    Run {
+        id: RunId::from_suffix("8899aabbccddeeff"),
+        ordinal: 4,
+        status: RunStatus::Failed,
+        steers: vec![],
+        steered_at: vec![],
+        attachments: vec![],
+        completed_at: Some(T + 600),
+        error: Some("Claude usage limit reached. Send the message again once the limit resets.".into()),
+        limit: Some(RunLimit { resets_at: Some(T + 3_600_000) }),
+        ..run_rec()
     }
 }
 
@@ -214,6 +231,7 @@ fn entities() -> Vec<Entity> {
         Entity::Thread(shelved()[0].clone()),
         Entity::Thread(shelved()[1].clone()),
         Entity::Run(run_rec()),
+        Entity::Run(limited_run()),
         Entity::Node(node_rec(1, None, NodeStatus::Completed, NodeBody::Message { text: "Looking at the test.".into() })),
         Entity::Node(node_rec(2, None, NodeStatus::Completed, NodeBody::Reasoning { text: "The lease expires…".into() })),
         Entity::Node(node_rec(3, None, NodeStatus::Completed, NodeBody::Plan { text: "1. Reproduce\n2. Fix".into() })),
@@ -1317,13 +1335,15 @@ fn stream() -> Vec<StreamEvent> {
         StreamEvent::AutomationRun { cursor: 14, run: Box::new(automation_samples::run(automation::RunState::Waiting)) },
         StreamEvent::Notice { notice: automation_samples::notice() },
         StreamEvent::BotSession { session: Box::new(serde_json::json!({ "id": "bss_1", "bot": "bot_1", "handle": "rev", "live": { "step": { "id": "nod_1", "kind": "test", "arg": "cargo test", "count": null, "result": null, "status": "running", "started_at": 1_700_000_000, "ended_at": null, "output": null, "lines": null }, "plan": [] } })) },
+        StreamEvent::Bot { bot: Box::new(serde_json::json!({ "id": "bot_1", "owner": "acme", "handle": "rev", "state": "active", "busy": 1, "display": "blocked", "waiting": { "reason": "plan_paced", "resume_at": 1_700_000_600 } })) },
+        StreamEvent::BotRequest { item: Box::new(serde_json::json!({ "owner": "acme", "bot": { "id": "bot_1", "handle": "rev" }, "request": { "id": "brq_1", "session": "bss_1", "kind": "question", "state": "open" }, "subject": { "kind": "chat", "id": "bss_1" } })) },
     ]
 }
 
 fn covered_stream(e: &StreamEvent) {
     match e {
         StreamEvent::Entity(_) | StreamEvent::Machine { .. } | StreamEvent::MachineRemoved { .. } | StreamEvent::Delta { .. } | StreamEvent::Canvas { .. } | StreamEvent::Settings { .. } => {}
-        StreamEvent::Automation { .. } | StreamEvent::AutomationRemoved { .. } | StreamEvent::AutomationRun { .. } | StreamEvent::Notice { .. } | StreamEvent::BotSession { .. } => {}
+        StreamEvent::Automation { .. } | StreamEvent::AutomationRemoved { .. } | StreamEvent::AutomationRun { .. } | StreamEvent::Notice { .. } | StreamEvent::BotSession { .. } | StreamEvent::Bot { .. } | StreamEvent::BotRequest { .. } => {}
     }
 }
 

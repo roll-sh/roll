@@ -651,7 +651,21 @@ impl Code {
         let cfg = self.review_config_cached(&r.id);
         let mut v = serde_json::to_value(&s).map_err(|e| Error::Internal(e.into()))?;
         v["rules"] = serde_json::to_value(self.effective_rules(&r.id, &cfg)?).unwrap_or_default();
+        for list in ["pending", "changes_requested"] {
+            v[list].as_array_mut().into_iter().flatten().for_each(|who| self.name_bot(&r.owner_id, who));
+        }
+        v["approvals"].as_array_mut().into_iter().flatten().for_each(|a| self.name_bot(&r.owner_id, &mut a["reviewer"]));
         Ok(v)
+    }
+
+    /// An agent reviewer (`Reviewer` as JSON) that's one of the repo owner's bots, named by its
+    /// bot: `bot: {id, handle}`.
+    fn name_bot(&self, repo_owner: &str, who: &mut Value) {
+        if who["kind"] == "agent"
+            && let Some(b) = who["name"].as_str().and_then(|h| crate::bots::bot_by_handle(self.db.sql(), repo_owner, h).ok().flatten())
+        {
+            who["bot"] = json!({ "id": b.id, "handle": b.handle });
+        }
     }
 
     /// Whether anything requires a review on `r` (so a direct land on its default branch becomes a
@@ -1064,7 +1078,8 @@ impl Code {
     }
 
     pub fn review_requests_view(&self, c: &Change) -> Result<Vec<Value>> {
-        Ok(self.db.sql().query(
+        let owner: Option<String> = self.db.repo_by_id(&c.repo_id)?.map(|r| r.owner_id);
+        let mut out = self.db.sql().query(
             "SELECT reviewer_kind, reviewer_name, reviewer_app, head, required, requested_at, done_at FROM review_requests \
              WHERE change_id = ? ORDER BY rowid",
             [&c.id],
@@ -1084,7 +1099,11 @@ impl Code {
                     "done_at": row.get::<_, Option<i64>>(6)?,
                 }))
             },
-        )?)
+        )?;
+        if let Some(owner) = owner {
+            out.iter_mut().for_each(|v| self.name_bot(&owner, &mut v["reviewer"]));
+        }
+        Ok(out)
     }
 
     /// A change was opened or got a new revision: tell review apps, and ask the required ones

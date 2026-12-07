@@ -80,6 +80,10 @@ Machine            a daemon (hostname, os, providers and their auth state, onlin
   keeps each steer's text and when it came (`steers`, `steered_at`), so the transcript shows it
   after the work before it, as T3 does, not under the prompt. The queue
   drains only after a run completes: an interrupt (or a failure) holds it, as T3's Stop does.
+  A run that failed because the CLI rejected it on the account's plan limit (Claude Code's
+  blocking `rate_limit_event` or a 429 result, Muse's quota error) says so in `limit`
+  (`{resets_at?}`, the reset in ms when the CLI said): the adapter's `PlanLimit` event, kept only
+  on a failed run. Bots read it (bots.md §5.8).
   Queued messages are edited, reordered and sent now (`message.edit`, `message.reorder`,
   `message.promote`); "Turns" below has the rest.
 - **Handoffs.** A provider that joins a conversation it hasn't seen (a provider switch, a fork, a

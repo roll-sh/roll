@@ -411,6 +411,12 @@ export interface Run {
   /** The context window as the run left it. */
   context: ContextUsage | null;
   error: string | null;
+  /** A failed run stopped on the provider account's plan limit (not on the work), resetting at `resets_at` when the CLI said. */
+  limit?: RunLimit | null;
+}
+
+export interface RunLimit {
+  resets_at: Millis | null;
 }
 
 export type NodeStatus = "running" | "waiting" | "completed" | "failed" | "interrupted";
@@ -1671,7 +1677,11 @@ export type StreamEvent =
    * A roll bot's session moved on: the whole `Session` of `bots-api.ts` (with `live`), kept
    * whole here. No cursor; the newest `updated_at` wins.
    */
-  | { type: "bot_session"; session: Record<string, unknown> };
+  | { type: "bot_session"; session: Record<string, unknown> }
+  /** A roll bot changed: the whole `Bot` of `bots-api.ts`, kept whole here. No cursor; the newest `updated_at` wins. */
+  | { type: "bot"; bot: Record<string, unknown> }
+  /** A roll bot's request opened or moved on: `InboxItem` of `bots-api.ts`, upserted by `request.id`. No cursor. */
+  | { type: "bot_request"; item: Record<string, unknown> };
 
 /** `GET`/`PUT /v1/code/agents/{owner}/canvas`: the canvas as the owner arranged it (opaque here). */
 export interface SavedCanvas {
@@ -2063,6 +2073,7 @@ const runD = obj<Run>({
   usage: usageD,
   context: opt(contextD),
   error: opt(str),
+  limit: opt(obj<RunLimit>({ resets_at: opt(int) })),
 });
 const fileChangeD = obj<FileChange>({ path: str, change: changeKindD, diff: opt(str) });
 const toolFields = {
@@ -2685,6 +2696,8 @@ export const streamEventD: Decoder<StreamEvent> = tagged("type", {
   automation_run: obj<{ cursor: number; run: AutomationRun }>({ cursor: int, run: automationRunD }),
   notice: obj<{ notice: Notice }>({ notice: noticeD }),
   bot_session: obj<{ session: Record<string, unknown> }>({ session: jsonObjectD }),
+  bot: obj<{ bot: Record<string, unknown> }>({ bot: jsonObjectD }),
+  bot_request: obj<{ item: Record<string, unknown> }>({ item: jsonObjectD }),
 } satisfies Record<StreamEvent["type"], Decoder<object>>);
 
 /** The canvas document: any JSON object (the canvas parses it), kept whole. */

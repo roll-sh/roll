@@ -5,7 +5,7 @@
 //! choice on the waiting turn, or a new turn with the answer's words. The Needs-you inbox
 //! (`GET /v1/code/bots/inbox`) lists the open ones a person may answer, across every owner.
 
-use super::comments::emit_comments;
+use super::comments::{Kept, emit_comments};
 use super::ways::{Queue, queue_turn};
 use super::{bot_by_id, parse_json};
 use crate::agents::automations::registry::wake_run;
@@ -70,19 +70,36 @@ impl RequestRow {
     }
 }
 
-/// Inside a write: open a request, once per `key`.
+/// Inside a write: open a request, once per `key`, promising its `bot_request` event.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn open(c: &Conn<'_>, session: &str, turn: Option<&str>, kind: &str, for_user: Option<&str>, payload: &Value, deadline: Option<i64>, on_deadline: Option<&str>, key: &str) -> code_sql::Result<()> {
-    c.execute(
+pub(crate) fn open(
+    c: &Conn<'_>,
+    promised: &mut Promises,
+    session: &str,
+    turn: Option<&str>,
+    kind: &str,
+    for_user: Option<&str>,
+    payload: &Value,
+    deadline: Option<i64>,
+    on_deadline: Option<&str>,
+    key: &str,
+) -> code_sql::Result<Vec<Kept>> {
+    let id = new_id("brq");
+    let n = c.execute(
         "INSERT INTO bot_requests (id, session_id, turn_id, kind, for_user, payload, deadline, on_deadline, key, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (key) DO NOTHING",
-        params![new_id("brq"), session, turn, kind, for_user, payload.to_string(), deadline, on_deadline, key, now()],
+        params![id, session, turn, kind, for_user, payload.to_string(), deadline, on_deadline, key, now()],
     )?;
-    Ok(())
+    Ok(if n == 1 { super::events::request(c, promised, session, "opened", &id)?.into_iter().collect() } else { vec![] })
 }
 
-/// Inside a write: the open requests of a turn past their deadline are expired. How many.
-pub(crate) fn expire_turn(c: &Conn<'_>, turn: &str) -> code_sql::Result<usize> {
-    c.execute("UPDATE bot_requests SET state = 'expired' WHERE turn_id = ? AND state = 'open' AND deadline IS NOT NULL AND deadline <= ?", params![turn, now()])
+/// Inside a write: the open requests of a turn past their deadline are expired.
+pub(crate) fn expire_turn(c: &Conn<'_>, promised: &mut Promises, turn: &str) -> code_sql::Result<Vec<Kept>> {
+    let ids: Vec<String> = c.query("SELECT id FROM bot_requests WHERE turn_id = ? AND state = 'open' AND deadline IS NOT NULL AND deadline <= ?", params![turn, now()], |r| r.get(0))?;
+    let kept = super::events::requests(c, promised, &ids, "expired")?;
+    for id in &ids {
+        c.execute("UPDATE bot_requests SET state = 'expired' WHERE id = ? AND state = 'open'", [id.as_str()])?;
+    }
+    Ok(kept)
 }
 
 /// `BotRequest` (§10.6).
@@ -110,7 +127,7 @@ pub(crate) fn waiting_for(code: &Code, session: &str) -> Result<Option<Option<St
     Ok(of_session(code, session)?.into_iter().find(|r| r.shown_state() == "open").map(|r| r.for_user.map(|u| code.owner_name_of(&u))))
 }
 
-fn by_id(code: &Code, id: &str) -> Result<Option<RequestRow>> {
+pub(crate) fn by_id(code: &Code, id: &str) -> Result<Option<RequestRow>> {
     Ok(code.db.sql().query_row(&format!("SELECT {COLS} FROM bot_requests WHERE id = ?"), [id], row).optional()?)
 }
 
@@ -149,7 +166,10 @@ fn may_answer(code: &Code, caller: &Caller, r: &RequestRow) -> Result<bool> {
 struct Answered {
     owner: String,
     session: String,
-    kept: Vec<super::comments::Kept>,
+    kept: Vec<Kept>,
+    promised: Promises,
+    /// It had expired: nothing was answered (410).
+    expired: bool,
 }
 
 /// `POST /v1/code/agents/{owner}/bots/requests/{id}/answer` (§8.1): `{option, text}`.
@@ -182,7 +202,9 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, Path((owner, id))
     let options: Vec<String> = r.payload["options"].as_array().map(|l| l.iter().filter_map(|o| o["id"].as_str().map(str::to_string)).collect()).unwrap_or_default();
     match &option {
         Some(opt) if !options.contains(opt) => return Err(Error::Coded(400, "bad_option", format!("{opt} isn't one of this request's answers: {}.", options.join(", ")))),
-        None if !options.is_empty() => return Err(Error::Coded(400, "bad_option", format!("Pick one of: {}.", options.join(", ")))),
+        // Words alone answer a request with options too (they reach the bot), except a credential
+        // choice: whose plan pays is one of its options, never words.
+        None if !options.is_empty() && (text.is_none() || r.kind == "credential") => return Err(Error::Coded(400, "bad_option", format!("Pick one of: {}.", options.join(", ")))),
         None if text.is_none() => return Err(Error::Invalid("text is required: this request asks for words".into())),
         _ => {}
     }
@@ -199,14 +221,15 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, Path((owner, id))
         }
         _ => None,
     };
-    let mut promised = Promises::default();
     let done = code.db.sql().write(|c| -> code_sql::Result<std::result::Result<Answered, Error>> {
+        let mut promised = Promises::default();
         let at = now();
         let Some(cur) = c.query_row(&format!("SELECT {COLS} FROM bot_requests WHERE id = ?"), [id.as_str()], row).optional()? else { return Ok(Err(not_found())) };
         match cur.state.as_str() {
             "open" if cur.deadline.is_some_and(|d| d <= at) => {
+                let kept = super::events::request(c, &mut promised, &cur.session, "expired", &cur.id)?.into_iter().collect();
                 c.execute("UPDATE bot_requests SET state = 'expired' WHERE id = ? AND state = 'open'", [id.as_str()])?;
-                return Ok(Err(Error::Coded(410, "expired", "This request expired before it was answered.".into())));
+                return Ok(Ok(Answered { owner: bot.owner_id.clone(), session: cur.session.clone(), kept, promised, expired: true }));
             }
             "open" => {}
             "expired" => return Ok(Err(Error::Coded(410, "expired", "This request expired before it was answered.".into()))),
@@ -217,7 +240,7 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, Path((owner, id))
             "UPDATE bot_requests SET state = 'answered', answer = ?, answered_by = ?, answered_at = ? WHERE id = ? AND state = 'open'",
             params![answer.to_string(), me, at, id],
         )?;
-        let mut kept = Vec::new();
+        let mut kept: Vec<Kept> = Vec::new();
         let turn = cur.turn.as_deref().and_then(|t| super::turn::turn_by_id(code.db.sql(), t).ok().flatten());
         let purpose = cur.payload["data"]["for"].as_str().unwrap_or_default().to_string();
         match (cur.kind.as_str(), purpose.as_str()) {
@@ -279,19 +302,31 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, Path((owner, id))
                 }
             }
         }
-        Ok(Ok(Answered { owner: bot.owner_id.clone(), session: cur.session.clone(), kept }))
+        // Answered (not put back open above): its event first.
+        let mut all: Vec<Kept> = super::events::request(c, &mut promised, &cur.session, "answered", &cur.id)?.into_iter().collect();
+        all.extend(kept);
+        Ok(Ok(Answered { owner: bot.owner_id.clone(), session: cur.session.clone(), kept: all, promised, expired: false }))
     })??;
-    emit_comments(&code, &mut promised, done.kept);
-    code.wake_automations(&done.owner);
-    code.push_bot_session(&done.session);
+    let Answered { owner, session, kept, mut promised, expired } = done;
+    emit_comments(&code, &mut promised, kept);
+    code.wake_automations(&owner);
+    code.push_bot_session(&session);
+    if expired {
+        return Err(Error::Coded(410, "expired", "This request expired before it was answered.".into()));
+    }
     let r = by_id(&code, &id)?.ok_or_else(not_found)?;
     Ok(Json(request_json(&code, &r)))
 }
 
-/// Inside a write: a session's open requests are withdrawn (it stopped or closed).
-pub(crate) fn withdraw(c: &Conn<'_>, session: &str) -> code_sql::Result<()> {
-    c.execute("UPDATE bot_requests SET state = 'withdrawn' WHERE session_id = ? AND state = 'open'", [session])?;
-    Ok(())
+/// Inside a write: a session's open requests (of `kind`, or all) are withdrawn (it stopped or
+/// closed, or a newer plan replaces one).
+pub(crate) fn withdraw(c: &Conn<'_>, promised: &mut Promises, session: &str, kind: Option<&str>) -> code_sql::Result<Vec<Kept>> {
+    let ids: Vec<String> = c.query("SELECT id FROM bot_requests WHERE session_id = ? AND state = 'open' AND (? IS NULL OR kind = ?)", params![session, kind, kind], |r| r.get(0))?;
+    let kept = super::events::requests(c, promised, &ids, "withdrawn")?;
+    for id in &ids {
+        c.execute("UPDATE bot_requests SET state = 'withdrawn' WHERE id = ? AND state = 'open'", [id.as_str()])?;
+    }
+    Ok(kept)
 }
 
 /// `GET /v1/code/bots/inbox` (§8.4): the caller's Needs you across every owner: the open requests

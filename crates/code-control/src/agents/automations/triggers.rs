@@ -124,6 +124,25 @@ fn code_event(kind: &str) -> EventInfo {
                 "acks": [{ "bot": "bot_0123456789abcd", "handle": "rev", "at": 1_762_000_000 }], "created_at": 1_762_000_000, "edited_at": null },
                 "subject": { "kind": "change", "id": change_id, "repo": "acme/app" } }),
         ),
+        // `bots::events`: a bot's session and turns, and its requests (docs/code/bots.md §9.1).
+        "bot" => (
+            &["action", "bot.handle", "session.subject.kind", "turn.state", "turn.origin"],
+            json!({ "action": "turn.finished",
+                "bot": { "id": "bot_0123456789abcd", "owner": "acme", "handle": "rev", "display_name": "Rev", "role": "Reviews changes", "personal": false, "display": "done" },
+                "session": { "id": "bss_0123456789abcd", "bot": "bot_0123456789abcd", "handle": "rev", "owner": "acme",
+                    "subject": { "kind": "change", "id": change_id, "repo": "acme/app", "number": 12, "title": "Fix the flaky queue test" }, "open": true, "ended": null, "display": "done" },
+                "turn": { "id": "btn_0123456789abcd", "seq": 1, "origin": "mention", "asked_by": "ada", "state": "done", "message": "@rev the retry test is flaky",
+                    "report": { "status": "done", "summary": "Waited on the event instead of a timer.", "left": [] } } }),
+        ),
+        "bot_request" => (
+            &["action", "bot.handle", "request.kind", "request.state", "request.for_user"],
+            json!({ "action": "opened",
+                "bot": { "id": "bot_0123456789abcd", "owner": "acme", "handle": "rev", "display_name": "Rev", "role": "Reviews changes", "personal": false, "display": "needs_you" },
+                "session": { "id": "bss_0123456789abcd", "bot": "bot_0123456789abcd", "handle": "rev", "owner": "acme",
+                    "subject": { "kind": "change", "id": change_id, "repo": "acme/app", "number": 12, "title": "Fix the flaky queue test" }, "open": true, "ended": null, "display": "needs_you" },
+                "request": { "id": "brq_0123456789abcd", "session": "bss_0123456789abcd", "kind": "question", "for_user": "ada", "title": "@rev needs your answer",
+                    "body": "Should the retry wait on the event or poll?", "options": [], "state": "open", "answer": null } }),
+        ),
         _ => (&[], json!({})),
     };
     let mut data = data;

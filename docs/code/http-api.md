@@ -497,7 +497,8 @@ The design is in [reviews.md](reviews.md). People, agents, review apps, GitHub r
 own reviewer all leave the same records.
 
 ```
-Reviewer = {kind: "user" | "agent" | "app" | "roll", name, app: string | null /* the review app's id */}
+Reviewer = {kind: "user" | "agent" | "app" | "roll", name, app: string | null /* the review app's id */,
+            bot?: {id, handle} /* in ReviewStatus: an agent reviewer that's one of the repo owner's bots */}
 Review   = {id /* rv_… */, change, revision /* the change revision it reviewed */, head, reviewer: Reviewer,
             verdict: "approve" | "request_changes" | "comment", body, source: "roll" | the host's kind ("github", "gitlab", "gitea"…), url: string | null,
             outside: bool /* its author can't push to the repo (GitHub's author_association, or a roll caller without write access); MCP's lockdown withholds it */,
@@ -758,7 +759,9 @@ WorkItem = {id, repo_id, repo, number /* shares the per-repo counter with change
             outside: bool /* a GitHub issue whose author can't push (anyone could open it); MCP's lockdown withholds its text */,
             claimed_by: string | null, lease_until: number | null,
             assignee: WorkPerson | null /* the person who answers for it */, delegate: WorkPerson | null /* the bot doing it */,
-            changes: string[], created_at, updated_at}
+            changes: string[], linked: {id, number, title, state}[] /* the same changes, named */,
+            parent_id: string | null /* the goal it's part of */, acceptance: Acceptance[] /* [] when none */,
+            created_at, updated_at}
 WorkPerson = {kind: "person" | "bot", id /* own_… or bot_… */, name /* a person's name; a bot's handle, owner/handle from another owner */, display_name}
 
 GET   /v1/code/repos/{owner}/{repo}/work?state=&label= → WorkItem[]
@@ -785,11 +788,12 @@ a member of the owner (an org's people; the person for a personal bot); "admin" 
 never a bot. A bot's own token (`agent:<handle>`) reads as a member and manages nothing (403).
 
 ```
-Home        = {kind: "machine", id, label /* the machine's name */} | {kind: "sandbox", id: null, size: "small" | "medium" | "large", label}
-HomeInput   = {kind: "machine", id /* one of the owner's machines */} | {kind: "sandbox", size?}
+Home        = {kind: "machine", id, label /* the machine's name */} | {kind: "sandbox", id: null, size /* one of the server's sandbox sizes (GET …/sandboxes) */, label}
+HomeInput   = {kind: "machine", id /* one of the owner's machines */} | {kind: "sandbox", size? /* one of the server's sandbox sizes; none: its first */}
 BotAccess   = {repo /* "owner/name" */, level: "read" | "write"}
-BotBudget   = {monthly_usd: number | null /* on a key, null is $50 a month */, session_usd: number | null, turn_minutes /* 60: a turn past it is interrupted */}
-DisplayState = "thinking" | "working" | "needs_you" | "blocked" | "done" | "failed"
+BotBudget   = {monthly_usd: number | null /* on a key, null is $50 a month */, session_usd: number | null, turn_minutes /* 60: a turn past it is interrupted */,
+               goal_children /* a lead's cap on one goal's issues (and a plan's), 1 to 200; 30 */}
+DisplayState = "thinking" | "working" | "needs_you" | "blocked" | "done" | "failed" | "stopped" /* its last turn was stopped */
 Avatar      = {kind: "generated", seed: string | null /* the New bot page's shuffle: up to 64 of a-z, A-Z, 0-9, - and _ */}
 Bot = {id /* bot_… */, owner, handle, display_name, role, avatar: Avatar,
        visibility: "public" | "members", state: "active" | "paused" | "stopped", estop /* its own emergency stop */,
@@ -798,7 +802,8 @@ Bot = {id /* bot_… */, owner, handle, display_name, role, avatar: Avatar,
        teammates, home: Home, home_online, allow: string[], fix_checks, budget: BotBudget,
        instructions_rev, busy /* open sessions with a turn not yet ended */, display: DisplayState /* its most urgent open session's */,
        created_by, created_at, updated_at,
-       usd_month /* this month's turns' usage.usd (keys only) */, last_activity: number | null, schedule: null /* schedules are a later slice */}
+       usd_month /* this month's turns' usage.usd (keys only) */, last_activity: number | null,
+       waiting: {reason, text, resume_at: number | null /* s; the dashboard words it */} | null /* its oldest held turn's */}
 BotCreate = {handle, display_name, avatar?: Avatar /* null: a generated face with no seed */, role?, visibility? /* "public" */, can_lead?, provider, model?, effort?, credential?,
              endpoint_id?, teammates?, home: HomeInput, instructions /* at most 64 KiB */, access: BotAccess[], budget?}
 BotPatch  = any of BotCreate's fields but instructions and access, plus allow?: string[] /* bots that may summon it: ids or "owner/handle" */, fix_checks?
@@ -835,11 +840,24 @@ POST   /v1/code/agents/{owner}/bots/{handle}/memory {text, repo: string | null} 
        in one (its turn's subject) or in a chat of a members-only bot. 413 `too_large` (2 KiB), 429 `memory_full` (500).
 PATCH  /v1/code/agents/{owner}/bots/{handle}/memory/{id} {text} → MemoryEntry         admin; `edited_by` is them
 DELETE /v1/code/agents/{owner}/bots/{handle}/memory/{id} → 204                        admin
+GET    /v1/code/agents/{owner}/bots/{handle}/schedules → ScheduledAsk[]               member; oldest first
+POST   /v1/code/agents/{owner}/bots/{handle}/schedules ScheduledAskInput → 201 ScheduledAsk
+       admin, as a person (403 an org's token, the operator and a bot: each run acts within its maker's rights).
+       400 a bad cron (five fields) or timezone, 400 `too_often` (two firings under 15 minutes apart), 409 `too_many` (20 a bot),
+       413 `too_large` (16 KiB).
+PATCH  /v1/code/agents/{owner}/bots/{handle}/schedules/{id} Partial<ScheduledAskInput> → ScheduledAsk
+       admin, as a person: the editor becomes its maker; turning it on clears `note`.
+DELETE /v1/code/agents/{owner}/bots/{handle}/schedules/{id} → 204                     admin; a run under way stops
+POST   /v1/code/agents/{owner}/bots/{handle}/schedules/{id}/run {key} → 201 Session   admin: runs it now (200 and the same session for the same `key`).
+       409 `schedule_off` when its maker can no longer manage the bot: it turns off, and `note` says why.
+       Each run (a firing or this) opens a chat session of its own with one unattended turn (`origin: "schedule"`,
+       `asked_by: null`, `principal`: its maker), paid by the owner's unattended setting, never anyone's plan, and
+       counted against pacing, budgets and caps like any turn.
 GET    /v1/code/agents/{owner}/bots/{handle}/audit?before= → AuditEntry[]             admin; newest first, 50 a page
 GET    /v1/code/agents/{owner}/bots/{handle}/usage?month=2026-12 → BotUsage            member; the month's turns that ran (this month by default; 400 a bad month)
 GET    /v1/code/agents/{owner}/bots/{handle}/sessions?open=1&before= → SessionSummary[]   member; newest first, 50 a page
 GET    /v1/code/agents/{owner}/bots/{handle}/sessions/{id} → Session   member; anyone else who sees the bot and reads the subject's repo; 404 otherwise
-POST   /v1/code/agents/{owner}/bots/{handle}/sessions {subject: {kind: "chat" | "change" | "work", id? /* a change's or issue's id */}, message, key, model?}
+POST   /v1/code/agents/{owner}/bots/{handle}/sessions {subject: {kind: "chat" | "test" /* a test chat: the bot page's Try it, a chat like any other */ | "change" | "work", id? /* a change's or issue's id */}, message, key, model?}
        → 201 Session (200 and the same session for the same `key` from the same person)
        member who may summon it: on a change or an issue, a writer of its repo the bot may act in; a chat runs
        in the repo the bot may write first (then by name) of those it may act in. 403 `cannot_summon`,
@@ -857,14 +875,31 @@ POST   /v1/code/agents/{owner}/bots/{handle}/sessions/{id}/report Report → 204
        that has ended): the bot's terminal call. The turn ends when its run does.
 ```
 
+```
+ScheduledAskInput = {message, cron /* five fields */, timezone? /* IANA, "UTC" */, enabled? /* true */}
+ScheduledAsk = {id /* bsc_… */, bot, message, cron, timezone, enabled, next_run_at: number | null /* s; null when off */,
+                last: {at, session, display: DisplayState} | null, note: string | null /* why it turned itself off */,
+                created_by /* its maker: the last to set it up or edit it */, created_at, updated_at}
+Mentionable = {kind: "person" | "bot", id /* a person's owner name; a bot's id */, name /* what follows the @: `owner/handle` for another owner's bot */,
+               owner: string | null /* bots: whose */, display_name, role: string | null, avatar: Avatar | null,
+               busy: number | null /* bots: as Bot.busy */, hold: string | null /* bots: why a turn would wait now */}
+
+GET    /v1/code/repos/{owner}/{repo}/mentionable?q= → Mentionable[]
+       reader (404 others); at most 20, `q` narrowing by name. Bots only where the caller's mention would start
+       their work (the same rule as a comment's: a writer, a bot the bot allows), the repo's owner's then the
+       caller's own; then the repo's owner (a person) or the org's members the caller may see.
+```
+
 A bot's token is an owner token named `agent:<handle>` (Auth, below). Its rights on a repo are the
 least of the bot's own access, the rights now of whoever asked (a turn's principal) and, for a
 personal bot, its person's: worked out on every request, never cached.
 
 ```
-Subject        = {kind: "change" | "work" | "chat" | "test", id, repo: string | null, number: number | null, title}
+Subject        = {kind: "change" | "work" | "chat" | "test", id, repo: string | null, number: number | null,
+                  title /* a chat's: its first message's first line (80 characters at most), else "Chat" or "Test chat"; "" for a change or issue that's gone */}
 SessionSummary = {id /* bss_… */, bot, handle, owner, subject: Subject, open, ended: "done" | "stopped" | "failed" | "closed" | null,
                   display: DisplayState /* needs_you while a request is open */, waiting_for: string | null /* the person an open request waits for */,
+                  held: {reason, text, resume_at: number | null} | null /* its oldest held turn's, as Bot.waiting */,
                   branch: string | null, change_id: string | null,
                   turn_count, started_by, created_at, updated_at}
 Session = SessionSummary & {tracking: string | null /* its tracking comment */, thread_id: string | null, turns: Turn[], requests: BotRequest[] /* oldest first */,
@@ -873,11 +908,11 @@ Turn    = {id /* btn_… */, session, seq, origin: "mention" | "chat" | …, ask
            model: string | null, state: "queued" | "dispatching" | "running" | "waiting" | "held" | "stopping" | "done" | "failed" | "stopped" | "refused",
            reason: string | null /* no_report, needs_input, stopped, turn_minutes, home_refused, clone_failed; and the credential's and the limits' (Settings, below) */,
            reason_text: string | null /* the words its end or hold showed (a chat has no tracking comment) */,
-           resume_at: number | null /* a held turn's: when it looks again (`plan_paced`: the window's reset, seconds) */, credential: TurnCredential | null, home: Home | null,
+           resume_at: number | null /* a held turn's: when it looks again (`plan_paced`, `plan_limit`, `pool_limited`: the reset, seconds) */, credential: TurnCredential | null, home: Home | null,
            thread_id: string | null, run_id: string | null,
            loaded: {instructions_rev, memory: string[] /* bmm_… */, repo_files: {path, blob}[], skipped: {what /* a path or bmm_… */, why: "size" | "private"}[]},
            usage: {tokens /* input and output, as the CLI reports them */, minutes, usd: number | null /* on a key only: what the provider reported */,
-                   input, output, cache_read /* the tokens apart */} /* kept as the run goes */,
+                   input, output, cache_read /* the tokens apart; 0 until known */} /* kept as the run goes; every field always present */,
            report: Report | null, reply: string | null /* its report's summary; while it runs, what it has written so far (64 KiB at most) */,
            steers: {text, by, at}[], created_at, started_at: number | null, ended_at: number | null}
 TurnCredential = {mode: "owner_plan" | "asker_plan" | "endpoint" | "pool" | null /* null: nothing set for unattended work */,
@@ -936,8 +971,13 @@ session's `session_usd`, the bot's month (`monthly_usd`, $50 when null) and the 
 `monthly_cap_usd` (Billing), counting what's spent and reserved; past one it's held `budget`. The
 reservation is renewed while the turn runs, released when it ends (its `usage.usd` stays), and
 lapses if roll stops following it. A turn past `turn_minutes` is interrupted and stopped
-(`turn_minutes`: "Stopped after 60 minutes. Say 'continue' to go on."). A held turn waits at most
-8 days.
+(`turn_minutes`: "Stopped after 60 minutes. Say 'continue' to go on."). A run on a plan (or the
+org's pool) that the CLI stops on the plan's limit (the run's `limit`, agents.md) ends its turn
+`failed` with reason `plan_limit` (`pool_limited` on the pool): "Stopped: I hit @ana's Claude plan's
+limit. I'll carry on when it resets."; in the same write the same ask is queued again (`origin` the
+turn's, its message telling the agent to carry on), held with the same reason and `resume_at` the
+limit's reset (the CLI's, else the home's last report of the provider's full windows, else an hour
+on: "…and it didn't say when it resets"). A held turn waits at most 8 days.
 
 ```
 OwnerBotSettings = {default_credential: "auto" | "owner_plan" | "asker_plan" | "endpoint" | "pool", default_endpoint: string | null,
@@ -947,8 +987,13 @@ OwnerBotSettings = {default_credential: "auto" | "owner_plan" | "asker_plan" | "
                     updated_by: string | null, updated_at: number | null}
 MemberSetup = {home: Home | null, providers: string[], home_online, auth: {provider, auth: "ready" | "missing" | "unknown"}[]}
 Seat        = {member, turns_asked, turns_own_plan, turns_pool, minutes, tokens, bots: string[], pool_accounts: {id, state: PoolAccountState}[]}
-AuditEntry  = {id, actor /* a person's name, "@handle" for a bot, "roll" */, action, detail /* ids and setting names only */, at}
-BotOptions  = {homes: {home: HomeInput, label, online, providers: {id, name, auth, models: {id, name, default, efforts: string[]}[]}[]}[],
+AuditEntry  = {id, bot /* "@handle" the row is about; null for the owner's own */, actor /* a person's name, "@handle" for a bot, "roll" */, action, detail /* ids and setting names only; an `access` row's repos by name */, at}
+Digest      = {date /* YYYY-MM-DD */, goals: {owner, work: WorkRef /* with repo */, done, total, blocked: WorkRef[] /* not done, waiting on another */,
+                                    needs: {user, count}[] /* open requests by the person they're for; one for anyone isn't listed */, usd}[],
+               sessions: SessionSummary[]}
+BotOptions  = {homes: {home: HomeInput, label, online, providers: {id, name, auth, models: {id, name, default, efforts: string[]}[]}[]}[]
+                 /* a sandbox home lists the CLIs its image carries (claude, codex), auth "missing" and no models
+                    until its daemon says hello */,
                endpoints: {id, name, kind, keys_only}[], repos: {repo, level: "read" | "write"}[], manage}
 BotRequest  = {id /* brq_… */, session, turn: string | null, kind: "question" | "credential" | "blocked" | …, for_user: string | null,
                title, body, options: {id, label, primary}[] /* none: the answer is words */,
@@ -977,6 +1022,9 @@ POST /v1/code/agents/{owner}/bots/requests/{id}/answer {option?, text?} → BotR
      `asker`: the asker's, `decline`: refused `declined`), an offer runs the refused ask again on the org's key, and a
      question's (or a blocked bot's) words are the session's next turn, asked by whoever answered.
 GET  /v1/code/bots/inbox → InboxItem[]                                          signed in: the open requests the caller may answer, across owners, newest first (200)
+GET  /v1/code/bots/digest?date=YYYY-MM-DD → Digest                              a signed-in person: their day (UTC; today when no date) across their own owner and their
+                                                                                orgs: each running goal they can read, and the bots' sessions that moved that day
+                                                                                (newest first, 100); anyone else gets an empty one. 400 a bad date
 POST /v1/code/agents/{owner}/bots/estop {on} → OwnerBotSettings
      on: a member (403 a bot), off: an admin (403 a member). On sets `estop`, `estop_by`, `estop_at` and stops every
      open session of the owner's bots and of any bot in its repos in one write; turns are refused `estop` until it's off.
@@ -1031,6 +1079,8 @@ PATCH  /v1/code/agents/{owner}/bots/pool Partial<{join_policy, strategy, when_li
        admin; 400 `pool_for` (`bots_and_members`: not built), 400 `no_endpoint` (not one of the org's endpoints, or
        `fallback` without one). A new strategy goes to the host first. Held turns look again.
 DELETE /v1/code/agents/{owner}/bots/pool → 204                               admin: the host stops the proxy and deletes every sign-in, then the rows go
+       A `Notice` (`notice` on the stream, kept for `…/automations/notices`) goes to the org's and to
+       each member's own whose account was in it (but the person who deleted it).
 POST   /v1/code/agents/{owner}/bots/pool/signins {provider} → 201 PoolSignin
        member: under `own_choice` a person adds their own (403 `join_policy` for an org's token or the operator), under
        `org_accounts` an admin adds the org's (403 `join_policy` others). 400 `provider`.
@@ -1065,6 +1115,7 @@ Comment = {id /* cmt_… */, subject: {kind: "change" | "work", id, repo /* "own
 GET    /v1/code/changes/{id}/comments → Comment[]     reader; oldest first, at most 1,000; deleted ones left out
 POST   /v1/code/changes/{id}/comments {body, key?} → 201 Comment
        reader, signed in; a bot. 413 `too_large` (64 KiB). The same `key` from the same author → 200 and that comment.
+       429 `too_many_comments`: an author's 11th on the subject within a minute (tracking comments don't count).
 PATCH  /v1/code/changes/{id}/comments/{cid} {body} → Comment     its author (403 others); mentions aren't read again
 DELETE /v1/code/changes/{id}/comments/{cid} → 204                its author, or the repo's admins (people)
 GET|POST|PATCH|DELETE /v1/code/work/{id}/comments[/{cid}]        the same, on an issue
@@ -1157,7 +1208,12 @@ GET /v1/code/owners/{owner}/bots/{handle}/activity?before= → PublicActivity[] 
 ## Events (SSE)
 
 `GET /v1/code/repos/{owner}/{repo}/events` sends the event types `landed`, `change`, `work`, `check`,
-`preview`, `queue`, `review`, `thread`, `push`, `budget`, `masking` and `comment`. Repo webhooks get the same events with the same data.
+`preview`, `queue`, `review`, `thread`, `push`, `budget`, `masking`, `comment`, `bot` and `bot_request`. Repo webhooks get the same events with the same data.
+A `bot` event is a bot's session in the repo moving: `{action: "session.opened" | "turn.queued" | "turn.started" | "turn.held" | "turn.finished" | "session.stopped" | "session.ended",
+bot: PublicBot, session: SessionSummary, turn: Turn | null}`; a `bot_request` event is one of its requests: `{action: "opened" | "answered" | "expired" | "withdrawn",
+bot: PublicBot, session: SessionSummary, request: BotRequest}`. Each is promised in the write that made the change and read once it committed, so it's the
+state that change made. A chat's (and a test chat's) words aren't in them: the turn's `message`, `reply`, `steers` and its report's `summary` and `left`
+are empty, and a request's `body` and answer `text` too. The agents stream (Agents, "Events") has a bot's record and its requests as `bot` and `bot_request` too.
 A `comment` event is `{action: "created" | "edited" | "deleted", comment: Comment, subject: Comment["subject"]}` (Bots, "Comments"); a bot's tracking comment is one too.
 A `budget` event is `{budget: {project, project_name, percent /* 80, 100 */, spent_usd_month, max_usd_month},
 dashboard_url}`: the repo's workspace project's previews passed that share of their monthly budget
@@ -1324,6 +1380,9 @@ GET /v1/code/agents/{owner}/events?threads=…&after=<cursor> → SSE, events na
        event: settings         id: <cursor>   data: {type: "settings", cursor, revision, updated_at}
        event: bot_session      (no id)        data: {type: "bot_session", session: Session /* whole, as an admin sees it (Bots) */}
                                               the newest `updated_at` wins; `GET …/bots/{handle}/sessions/{id}` reads it again after a reconnect
+       event: bot              (no id)        data: {type: "bot", bot: Bot}   the bot's record as its list reads it (busy, display, waiting), when a session of it moves
+       event: bot_request      (no id)        data: {type: "bot_request", item: InboxItem}   each request of that session, as Needs you shows it
+                                              neither replays: `GET …/bots` and `GET /v1/code/bots/inbox` read them again after a reconnect
        Load /state, then open /events?after=<state.cursor>: a snapshot plus everything with a newer
        cursor is complete. A reconnect with Last-Event-ID (EventSource sends it) first gets what
        changed since, from the mirror (each record once, at its newest), then goes on live; cursors

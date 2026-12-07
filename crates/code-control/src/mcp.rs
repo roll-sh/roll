@@ -534,6 +534,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("comment_change", "POST", "/v1/code/changes/{id}/comments"),
     ("comment_work", "POST", "/v1/code/work/{id}/comments"),
     ("list_bots", "GET", "/v1/code/agents/{owner}/bots"),
+    ("mentionable", "GET", "/v1/code/repos/{owner}/{repo}/mentionable"),
     ("bot_session", "GET", "/v1/code/agents/{owner}/bots/{handle}/sessions/{id}"),
     ("ask_bot", "POST", "/v1/code/agents/{owner}/bots/{handle}/sessions"),
     ("message_bot", "POST", "/v1/code/agents/{owner}/bots/{handle}/sessions/{id}/messages"),
@@ -877,6 +878,14 @@ fn every_tool() -> Vec<Value> {
             "An owner's bots (named teammates that work on changes and issues when mentioned): each one's handle, role, model, home, what it's doing now (display) and how many sessions are busy.",
             json!({ "owner": s("Owner whose bots these are") }),
             &["owner"],
+            true,
+        ),
+        tool(
+            "mentionable",
+            "Who you can mention",
+            "The people and bots an @mention in a repo's comments can name: people by name; bots only when your mention would start their work (with how many sessions each has busy and why it would wait now).",
+            json!({ "repo": repo, "q": s("Narrow by name (default: everyone, at most 20)") }),
+            &["repo"],
             true,
         ),
         tool(
@@ -1733,6 +1742,10 @@ async fn run(c: &Call<'_>, name: &str, args: &Value) -> std::result::Result<Outc
         "list_bots" => {
             let owner = c.owner(args)?;
             pass(c.get(&format!("/v1/code/agents/{}/bots", seg(owner))).await)
+        }
+        "mentionable" => {
+            let base = c.repo(args)?;
+            pass(c.get(&format!("{base}/mentionable{}", query(&[("q", opt(args, "q"))]))).await)
         }
         "bot_session" => {
             let owner = c.owner(args)?;

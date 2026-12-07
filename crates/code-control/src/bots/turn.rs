@@ -25,7 +25,7 @@ use crate::agents::store::MachineRow;
 use crate::db::now;
 use crate::model::RepoRow;
 use crate::webhooks::Promises;
-use crate::{Caller, Code, Error, Result};
+use crate::{Caller, Code, Error, Result, new_id};
 use agent_proto::automation::{Retry, RunState, StepInfo, TriggerInfo};
 use agent_proto::{
     BotMcp, Command, Entity, ErrorCode, MachineId, Node, NodeBody, NodeStatus, ProjectId, ProviderId, RepoRef, Reply, SendMode, ThreadId, ThreadStatus, ToolCall, ToolKind,
@@ -43,6 +43,9 @@ pub const REPORT: &str = "bot.report";
 const TRACK_EVERY_MS: i64 = 5_000;
 /// A stop that hasn't reached an offline home is given up on after this long (§5.9).
 const ABANDON_MS: i64 = 10 * 60 * 1000;
+/// What a continuation after a plan's limit says to the agent (§5.8, 2).
+const CARRY_ON: &str = "Carry on with the work above: your last turn stopped when the plan's limit was reached, and it has reset.";
+
 /// Failed turns in a row that close a session (§2.2).
 const FAILS_CLOSE: usize = 3;
 /// The longest a turn runs before roll ends it.
@@ -57,13 +60,14 @@ pub(crate) fn register(code: &Arc<Code>) {
     r.register_trigger(Arc::new(Turns));
     r.register_step(Arc::new(Prepare));
     r.register_step(Arc::new(Report));
+    r.register_step(Arc::new(super::schedules::Ask));
 }
 
 fn retry(e: impl std::fmt::Display) -> StepOutcome {
     StepOutcome::Retry(e.to_string())
 }
 
-const ROLLS_OWN: &str = "bots' turns are roll's own: an automation can't use them";
+pub(crate) const ROLLS_OWN: &str = "bots' turns are roll's own: an automation can't use them";
 
 // ── the trigger ──
 
@@ -86,7 +90,7 @@ impl TriggerSource for Turns {
     }
 }
 
-fn step_info(kind: &str, title: &str, description: &str, output: &[&str]) -> StepInfo {
+pub(crate) fn step_info(kind: &str, title: &str, description: &str, output: &[&str]) -> StepInfo {
     StepInfo {
         kind: kind.into(),
         title: title.into(),
@@ -448,10 +452,6 @@ fn tracking_text(live: &Value, waiting: bool) -> String {
     out
 }
 
-fn clock(at: i64) -> String {
-    format!("{:02}:{:02} UTC", (at / 3600) % 24, (at / 60) % 60)
-}
-
 fn took(from: i64, to: i64) -> String {
     let s = (to - from).max(0);
     if s < 60 { format!("{s}s") } else { format!("{}m {}s", s / 60, s % 60) }
@@ -467,6 +467,8 @@ pub(crate) struct End {
     pub tracking: String,
     /// The answer, posted as the bot's comment on the subject.
     pub answer: Option<String>,
+    /// A plan's limit ended it (§5.8, 2): a continuation is queued in the same write, waiting.
+    pub carry_on: Option<super::limits::Limited>,
 }
 
 impl Code {
@@ -482,7 +484,20 @@ impl Code {
     /// Push a session, whole (as its owner's admins see it), on the owner's agents stream (§9.2).
     pub(crate) fn push_bot_session(&self, session: &str) {
         let Ok(Some((owner, v))) = super::api::session_value(self, session) else { return };
-        let _ = self.agents.hub(&owner).events.send(Arc::new(agent_proto::StreamEvent::BotSession { session: Box::new(v) }));
+        let hub = self.agents.hub(&owner);
+        let requests: Vec<Value> = v["requests"].as_array().cloned().unwrap_or_default();
+        let bot = v["bot"].as_str().and_then(|b| bot_by_id(self.db.sql(), b).ok().flatten());
+        let _ = hub.events.send(Arc::new(agent_proto::StreamEvent::BotSession { session: Box::new(v.clone()) }));
+        // The bot's own record and its requests (§9.2), so its list and Needs you follow along.
+        let Some(bot) = bot else { return };
+        if let Ok(b) = super::api::bot_json(self, &bot) {
+            let _ = hub.events.send(Arc::new(agent_proto::StreamEvent::Bot { bot: Box::new(b) }));
+        }
+        let Ok(public) = super::api::public_bot_json(self, &Caller::Admin, &bot) else { return };
+        for request in requests {
+            let item = json!({ "owner": self.owner_name_of(&bot.owner_id), "bot": public, "request": request, "subject": v["subject"] });
+            let _ = hub.events.send(Arc::new(agent_proto::StreamEvent::BotRequest { item: Box::new(item) }));
+        }
     }
 
     /// End a turn in one write: its state and reason, its token's grace (§4.1), the tracking
@@ -492,24 +507,26 @@ impl Code {
         let Some((t, s, bot)) = load(self, turn)? else { return Ok(()) };
         // A stopped turn says what it kept, as a report's `changed` (§5.9), unless it reported.
         let stopped = (end.state == "stopped").then(|| json!({ "status": "failed", "summary": end.tracking, "changed": kept_changed(self, &s, &bot.id), "left": [] }).to_string());
-        let mut promised = Promises::default();
-        let done = self.db.sql().write(|c| -> code_sql::Result<Option<Vec<Kept>>> {
+        let done = self.db.sql().write(|c| -> code_sql::Result<Option<(Vec<Kept>, Promises)>> {
+            let mut promised = Promises::default();
             let at = now();
             let n = c.execute(
-                &format!("UPDATE bot_turns SET state = ?, reason = ?, reason_text = ?, ended_at = ? WHERE id = ? AND state NOT IN ('{}')", ENDED.join("', '")),
+                &format!("UPDATE bot_turns SET state = ?, reason = ?, reason_text = ?, resume_at = NULL, ended_at = ? WHERE id = ? AND state NOT IN ('{}')", ENDED.join("', '")),
                 params![end.state, end.reason, end.tracking, at, t.id],
             )?;
             if n == 0 {
                 return Ok(None);
             }
+            let mut kept: Vec<Kept> = super::events::turn(c, &mut promised, &s.id, "turn.finished", Some(&t.id))?.into_iter().collect();
             if let Some(r) = &stopped {
                 c.execute("UPDATE bot_turns SET report = ? WHERE id = ? AND report IS NULL", params![r, t.id])?;
             }
+            // Asked from chat: the report goes back to the thread.
+            crate::chatops::bots::queue_report(c, &s.id, &t.id)?;
             c.execute("UPDATE owner_tokens SET expires_at = ? WHERE turn_id = ? AND (expires_at IS NULL OR expires_at > ?)", params![at + TURN_TOKEN_GRACE_S, t.id, at + TURN_TOKEN_GRACE_S])?;
             // Its real cost (`usage`) replaces what was reserved (§7.4).
             super::limits::release(c, &t.id)?;
             c.execute("DELETE FROM owner_tokens WHERE turn_id IS NOT NULL AND expires_at < ?", [at - 86_400])?;
-            let mut kept = Vec::new();
             if let Some(tc) = &s.tracking {
                 kept.extend(edit_tracking(self, c, &mut promised, tc, &end.tracking)?);
             }
@@ -518,7 +535,7 @@ impl Code {
                 let started_by: String = c.query_row("SELECT started_by FROM bot_sessions WHERE id = ?", [s.id.as_str()], |r| r.get(0))?;
                 let who = t.asked_by.clone().filter(|a| !a.starts_with("bot_") && a != super::OPERATOR).unwrap_or(started_by);
                 let payload = json!({ "title": format!("@{} needs your answer", bot.handle), "body": end.answer.clone().unwrap_or_default(), "options": [], "data": {} });
-                super::requests::open(c, &s.id, Some(&t.id), "question", Some(&who), &payload, None, None, &format!("question:{}", t.id))?;
+                kept.extend(super::requests::open(c, &mut promised, &s.id, Some(&t.id), "question", Some(&who), &payload, None, None, &format!("question:{}", t.id))?);
             }
             if let (Some(answer), Some(repo)) = (&end.answer, &s.repo_id)
                 && matches!(s.subject_kind.as_str(), "change" | "work")
@@ -529,18 +546,37 @@ impl Code {
             let last: Vec<String> = c.query("SELECT state FROM bot_turns WHERE session_id = ? ORDER BY seq DESC LIMIT ?", params![s.id, FAILS_CLOSE as i64], |r| r.get(0))?;
             if last.len() == FAILS_CLOSE && last.iter().all(|st| matches!(st.as_str(), "failed" | "refused")) {
                 c.execute("UPDATE bot_sessions SET open = 0, ended = 'failed' WHERE id = ? AND open = 1", [s.id.as_str()])?;
-                super::requests::withdraw(c, &s.id)?;
-                c.execute("UPDATE bot_turns SET state = 'stopped', reason = 'session_failed', ended_at = ? WHERE session_id = ? AND state IN ('queued', 'held')", params![at, s.id])?;
+                kept.extend(super::requests::withdraw(c, &mut promised, &s.id, None)?);
+                c.execute(
+                    "UPDATE bot_turns SET state = 'stopped', reason = 'session_failed', reason_text = ?, resume_at = NULL, ended_at = ? WHERE session_id = ? AND state IN ('queued', 'held')",
+                    params![format!("The session closed after {FAILS_CLOSE} failed turns in a row."), at, s.id],
+                )?;
+                kept.extend(super::events::turn(c, &mut promised, &s.id, "session.ended", None)?);
+            }
+            // A plan's limit (§5.8, 2): the same ask carries on once it resets, if the session is open.
+            if let Some(l) = &end.carry_on {
+                let next = new_id("btn");
+                let n = c.execute(
+                    "INSERT INTO bot_turns (id, session_id, seq, key, origin, asked_by, principal, attended, message, model, state, reason, reason_text, resume_at, created_at) \
+                     SELECT ?, ?, (SELECT MAX(seq) + 1 FROM bot_turns WHERE session_id = ?), ?, origin, asked_by, principal, attended, ?, model, 'queued', ?, ?, ?, ? \
+                     FROM bot_turns WHERE id = ? AND EXISTS (SELECT 1 FROM bot_sessions WHERE id = ? AND open = 1) ON CONFLICT (key) DO NOTHING",
+                    params![next, s.id, s.id, format!("carry_on:{}", t.id), CARRY_ON, l.reason, l.waiting, l.resume_at, at, t.id, s.id],
+                )?;
+                if n == 1 {
+                    kept.extend(super::events::turn(c, &mut promised, &s.id, "turn.queued", Some(&next))?);
+                }
             }
             c.execute("UPDATE bot_sessions SET updated_at = ? WHERE id = ?", params![at, s.id])?;
             c.execute(
                 "INSERT INTO bot_inbox (owner_id, bot_id, key, kind, payload, created_at) VALUES (?, ?, ?, 'next', ?, ?) ON CONFLICT (key) DO NOTHING",
                 params![bot.owner_id, bot.id, format!("next:{}", t.id), json!({ "session": s.id, "after": t.id }).to_string(), at],
             )?;
-            Ok(Some(kept))
+            Ok(Some((kept, promised)))
         })?;
-        if let Some(kept) = done {
+        if let Some((kept, mut promised)) = done {
             emit_comments(self, &mut promised, kept);
+            // A chat report, sent at once rather than at the worker's next pass.
+            crate::chatops::bots::send_reports(self, &t.id);
             self.wake_automations(&bot.owner_id);
             self.push_bot_session(&s.id);
             // A plan's session ended: one waiting for it may start (§6.6, 8).
@@ -551,25 +587,41 @@ impl Code {
         Ok(())
     }
 
+    /// One write whose events (`f` promises them) are emitted after it.
+    pub(crate) fn in_write(&self, f: impl Fn(&Conn<'_>, &mut Promises) -> code_sql::Result<Vec<Kept>>) -> Result<()> {
+        let (kept, mut promised) = self.db.sql().write(|c| {
+            let mut p = Promises::default();
+            let kept = f(c, &mut p)?;
+            Ok::<_, code_sql::Error>((kept, p))
+        })?;
+        emit_comments(self, &mut promised, kept);
+        Ok(())
+    }
+
     /// Hold a turn (§6.6): it waits, saying why on the tracking comment.
     fn hold_turn(&self, t: &TurnRow, s: &SessionRow, reason: &str, text: &str) -> Result<()> {
         self.hold_until(t, s, reason, text, None)
     }
 
-    /// Hold a turn until `resume_at` (Unix seconds), when its text starts "until 14:20: …".
+    /// Hold a turn until `resume_at` (Unix seconds), when its text starts "until …" (the words
+    /// never hold a clock time: each reader's own comes from `resume_at`).
     fn hold_until(&self, t: &TurnRow, s: &SessionRow, reason: &str, text: &str, resume_at: Option<i64>) -> Result<()> {
-        let mut promised = Promises::default();
         let line = if resume_at.is_some() { format!("Waiting {text}") } else { format!("Waiting: {text}") };
-        let kept = self.db.sql().write(|c| -> code_sql::Result<Vec<Kept>> {
+        let (kept, mut promised) = self.db.sql().write(|c| -> code_sql::Result<(Vec<Kept>, Promises)> {
+            let mut promised = Promises::default();
             let n = c.execute(
                 "UPDATE bot_turns SET state = 'held', reason = ?, reason_text = ?, resume_at = ? WHERE id = ? \
                  AND (state = 'dispatching' OR (state = 'held' AND (COALESCE(reason, '') != ? OR COALESCE(resume_at, 0) != ?)))",
                 params![reason, text, resume_at, t.id, reason, resume_at.unwrap_or(0)],
             )?;
-            match (&s.tracking, n) {
-                (Some(tc), 1) => Ok(edit_tracking(self, c, &mut promised, tc, &line)?.into_iter().collect()),
-                _ => Ok(vec![]),
+            let mut kept: Vec<Kept> = Vec::new();
+            if n == 1 {
+                kept.extend(super::events::turn(c, &mut promised, &s.id, "turn.held", Some(&t.id))?);
             }
+            if let (Some(tc), 1) = (&s.tracking, n) {
+                kept.extend(edit_tracking(self, c, &mut promised, tc, &line)?);
+            }
+            Ok((kept, promised))
         })?;
         if !kept.is_empty() {
             emit_comments(self, &mut promised, kept);
@@ -584,7 +636,7 @@ impl Code {
     fn credential_for(&self, bot: &BotRow, t: &TurnRow, s: &SessionRow, repo: &RepoRow) -> Result<Chosen> {
         use super::credential::Decision;
         // A request of this turn past its deadline has expired (§5.6: that's a decline).
-        self.db.sql().write(|c| super::requests::expire_turn(c, &t.id))?;
+        self.in_write(|c, p| super::requests::expire_turn(c, p, &t.id))?;
         let wait = Chosen::Done(StepOutcome::Wait { after: HELD_RETRY });
         match super::credential::decide(self, bot, t, repo)? {
             Decision::Run { credential, home } => {
@@ -601,7 +653,7 @@ impl Code {
                 if let (Some(endpoint), Some(asker)) = (offer, t.asked_by.as_deref()) {
                     let owner = if bot.personal() { repo.owner_id.clone() } else { bot.owner_id.clone() };
                     let payload = super::credential::offer_payload(self, &owner, &endpoint);
-                    self.db.sql().write(|c| super::requests::open(c, &s.id, Some(&t.id), "credential", Some(asker), &payload, None, None, &format!("offer:{}", t.id)))?;
+                    self.in_write(|c, p| super::requests::open(c, p, &s.id, Some(&t.id), "credential", Some(asker), &payload, None, None, &format!("offer:{}", t.id)))?;
                 }
                 Ok(Chosen::Done(match refused(self, t, reason, text) {
                     Ok(o) | Err(o) => o,
@@ -611,7 +663,7 @@ impl Code {
                 self.record_credential(bot, t, Some(&credential), None)?;
                 let payload = super::credential::ask_payload(self, bot, t, &asker, asker_has_plan);
                 let deadline = super::credential::ask_deadline();
-                self.db.sql().write(|c| super::requests::open(c, &s.id, Some(&t.id), "credential", Some(&person), &payload, Some(deadline), Some("decline"), &format!("credential:{}", t.id)))?;
+                self.in_write(|c, p| super::requests::open(c, p, &s.id, Some(&t.id), "credential", Some(&person), &payload, Some(deadline), Some("decline"), &format!("credential:{}", t.id)))?;
                 let text = format!("asking @{} whether to run this on their plan.", self.owner_name_of(&person));
                 self.hold_turn(t, s, "asking", &text)?;
                 self.push_bot_session(&s.id);
@@ -641,8 +693,10 @@ impl Code {
     /// Rewrite a session's tracking comment now.
     fn set_tracking(&self, s: &SessionRow, text: &str) -> Result<()> {
         let Some(tc) = &s.tracking else { return Ok(()) };
-        let mut promised = Promises::default();
-        let kept = self.db.sql().write(|c| edit_tracking(self, c, &mut promised, tc, text))?;
+        let (kept, mut promised) = self.db.sql().write(|c| {
+            let mut promised = Promises::default();
+            Ok::<_, code_sql::Error>((edit_tracking(self, c, &mut promised, tc, text)?, promised))
+        })?;
         if let Some(k) = kept {
             emit_comments(self, &mut promised, vec![k]);
         }
@@ -677,12 +731,12 @@ const HELD_RETRY: Duration = Duration::from_secs(30);
 const BUDGET_RETRY: Duration = Duration::from_secs(600);
 
 fn refused(code: &Code, t: &TurnRow, reason: &str, text: String) -> Step<StepOutcome> {
-    code.end_turn(&t.id, End { state: "refused", reason: Some(reason.into()), tracking: format!("Can't start: {text}"), answer: None }).map_err(retry)?;
+    code.end_turn(&t.id, End { state: "refused", reason: Some(reason.into()), tracking: format!("Can't start: {text}"), answer: None, carry_on: None }).map_err(retry)?;
     Ok(StepOutcome::Done(json!({ "refused": reason })))
 }
 
 fn failed(code: &Code, t: &TurnRow, reason: &str, text: String) -> Step<StepOutcome> {
-    code.end_turn(&t.id, End { state: "failed", reason: Some(reason.into()), tracking: format!("Failed: {text}"), answer: None }).map_err(retry)?;
+    code.end_turn(&t.id, End { state: "failed", reason: Some(reason.into()), tracking: format!("Failed: {text}"), answer: None, carry_on: None }).map_err(retry)?;
     Ok(StepOutcome::Done(json!({ "failed": reason })))
 }
 
@@ -768,7 +822,7 @@ fn orphaned(code: &Code, turn: &str, status: RunState) {
         RunState::Succeeded => return,
         _ => "roll couldn't take it to the end (the home kept refusing it, or it ran too long)".to_string(),
     };
-    if let Err(e) = code.end_turn(turn, End { state: "failed", reason: Some("run_ended".into()), tracking: format!("Failed: {text}."), answer: None }) {
+    if let Err(e) = code.end_turn(turn, End { state: "failed", reason: Some("run_ended".into()), tracking: format!("Failed: {text}."), answer: None, carry_on: None }) {
         tracing::warn!(turn, error = %e, "bots: ending an orphaned turn");
     }
 }
@@ -791,10 +845,25 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
     match t.state.as_str() {
         "dispatching" | "held" => {}
         "stopping" => {
-            code.end_turn(&t.id, End { state: "stopped", reason: Some("stopped".into()), tracking: stopped_text(code, &s, &t), answer: None }).map_err(retry)?;
+            code.end_turn(&t.id, End { state: "stopped", reason: Some("stopped".into()), tracking: stopped_text(code, &s, &t), answer: None, carry_on: None }).map_err(retry)?;
             return Ok(StepOutcome::Done(json!({ "skip": true })));
         }
         _ => return Ok(StepOutcome::Done(json!({ "skip": true }))),
+    }
+    // A continuation after a plan's limit waits until it resets (§5.8, 2).
+    let waiting: Option<(String, String, i64)> = code
+        .db
+        .sql()
+        .query_row(
+            "SELECT reason, reason_text, resume_at FROM bot_turns WHERE id = ? AND reason IN ('plan_limit', 'pool_limited') AND resume_at > ?",
+            params![t.id, now()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(retry)?;
+    if let Some((reason, text, resume_at)) = waiting {
+        code.hold_until(&t, &s, &reason, &text, Some(resume_at)).map_err(retry)?;
+        return Ok(StepOutcome::Wait { after: Duration::from_secs((resume_at - now()).clamp(0, 3600) as u64 + 1) });
     }
     // 1. Rights, now (§4.1).
     let Some(repo) = s.repo_id.as_deref().and_then(|r| code.db.repo_by_id(r).ok().flatten()) else {
@@ -826,7 +895,7 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
     let Some(m) = home(code, ctx, &bot, &t, member.as_ref()).await? else {
         let text = match &member {
             Some((_, who)) => format!("@{}'s plan for bots is on a machine that's gone: they can set it up again in Settings → Bots → You.", code.owner_name_of(who)),
-            None => format!("@{}'s home machine was removed: an admin can choose another.", bot.handle),
+            None => format!("@{}'s home machine was removed: {} can choose another.", bot.handle, code.fixer(&bot.owner_id, false)),
         };
         return refused(code, &t, "no_home", text);
     };
@@ -890,7 +959,13 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
     };
     // 6. The prompt.
     let owner_name = code.owner_name_of(&bot.owner_id);
-    let asked_by = t.asked_by.as_deref().map(|a| if a.starts_with("bot_") { bot_by_id(code.db.sql(), a).ok().flatten().map_or_else(|| a.to_string(), |b| b.handle) } else { code.owner_name_of(a) });
+    // A scheduled ask's words are its maker's (they still manage the bot: `schedules`), not data.
+    let scheduled = t.origin == "schedule";
+    let asked_by = match t.asked_by.as_deref() {
+        _ if scheduled => Some(code.owner_name_of(&t.principal)),
+        Some(a) if a.starts_with("bot_") => Some(bot_by_id(code.db.sql(), a).ok().flatten().map_or_else(|| a.to_string(), |b| b.handle)),
+        a => a.map(|a| code.owner_name_of(a)),
+    };
     let ask = super::prompt::Ask {
         bot: &bot,
         owner: &owner_name,
@@ -902,7 +977,7 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
         branch: &branch,
         asked_by,
         message: &t.message,
-        message_untrusted: !t.attended,
+        message_untrusted: !t.attended && !scheduled,
         origin: &t.origin,
     };
     let (prompt, loaded) = super::prompt::build(code, &ask).await.map_err(retry)?;
@@ -937,22 +1012,27 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
     };
     // 8. Running.
     let home = json!({ "kind": if m.sandbox.is_some() { "sandbox" } else { "machine" }, "id": m.id, "label": m.name });
-    let mut promised = Promises::default();
-    let kept = code
+    let (kept, mut promised) = code
         .db
         .sql()
-        .write(|c| -> code_sql::Result<Vec<Kept>> {
+        .write(|c| -> code_sql::Result<(Vec<Kept>, Promises)> {
+            let mut promised = Promises::default();
             let at = now();
+            let starting: bool = c.query_row("SELECT state IN ('dispatching', 'held') FROM bot_turns WHERE id = ?", [t.id.as_str()], |r| r.get(0))?;
             c.execute(
                 "UPDATE bot_turns SET state = CASE WHEN state IN ('dispatching', 'held') THEN 'running' ELSE state END, reason = NULL, reason_text = NULL, started_at = COALESCE(started_at, ?), \
                  credential = ?, home = ?, thread_id = ?, loaded = ?, model = COALESCE(model, ?) WHERE id = ?",
                 params![at, credential.to_string(), home.to_string(), thread, loaded.to_string(), bot.model, t.id],
             )?;
             c.execute("UPDATE bot_sessions SET machine_id = ?, thread_id = ?, branch = ?, updated_at = ? WHERE id = ?", params![m.id, thread, branch, at, s.id])?;
-            match &s.tracking {
-                Some(tc) => Ok(edit_tracking(code, c, &mut promised, tc, "Thinking…")?.into_iter().collect()),
-                None => Ok(vec![]),
+            let mut kept: Vec<Kept> = Vec::new();
+            if starting {
+                kept.extend(super::events::turn(c, &mut promised, &s.id, "turn.started", Some(&t.id))?);
             }
+            if let Some(tc) = &s.tracking {
+                kept.extend(edit_tracking(code, c, &mut promised, tc, "Thinking…")?);
+            }
+            Ok((kept, promised))
         })
         .map_err(retry)?;
     emit_comments(code, &mut promised, kept);
@@ -985,10 +1065,10 @@ async fn home(code: &Code, ctx: &mut StepContext, bot: &BotRow, t: &TurnRow, mem
                 return Ok(Some(m));
             }
             if code.sandboxes.backend.is_none() {
-                let text = format!("@{}'s home is a sandbox, and this server has none: an admin can give it a machine as its home.", bot.handle);
+                let text = format!("@{}'s home is a sandbox, and this server has none: {} can give it a machine as its home.", bot.handle, code.fixer(&bot.owner_id, false));
                 return Err(refused(code, t, "no_home", text).unwrap_or_else(|o| o));
             }
-            let size = h["size"].as_str().unwrap_or("small");
+            let size = h["size"].as_str();
             let name = format!("bot-{}", bot.handle);
             let base = format!("/v1/code/agents/{}/sandboxes", ctx.owner().name);
             let list = ctx.api(Method::GET, &base, None).await;
@@ -1027,7 +1107,10 @@ async fn project_on(code: &Code, ctx: &mut StepContext, m: &MachineRow, repo: &R
         return Ok(None);
     }
     let cmd = Command::ProjectAdd { path: String::new(), name: None, clone: Some(RepoRef { owner, repo: name }) };
-    let grant = crate::agents::grant_for(code, caller, m, &cmd).await.map_err(|e| StepOutcome::Fail(e.to_string()))?.map(|(g, _)| g);
+    let grant = match crate::agents::grant_for(code, caller, m, &cmd).await {
+        Ok(g) => g.map(|(g, _)| g),
+        Err(e) => return Err(failed(code, t, "clone_failed", format!("{} can't be cloned on the home: {e}", repo.full_name())).unwrap_or_else(|o| o)),
+    };
     match code.machine_command(m, format!("bot_{}_clone", t.id), "roll".into(), cmd, grant).await {
         Reply::Error(e) if matches!(e.code, ErrorCode::MachineOffline | ErrorCode::Timeout | ErrorCode::Internal) => Err(StepOutcome::Retry(e.message)),
         Reply::Error(e) => Err(failed(code, t, "clone_failed", format!("{} couldn't be cloned on the home: {}", repo.full_name(), e.message)).unwrap_or_else(|o| o)),
@@ -1043,7 +1126,7 @@ async fn project_on(code: &Code, ctx: &mut StepContext, m: &MachineRow, repo: &R
 
 fn stopped_text(code: &Code, s: &SessionRow, t: &TurnRow) -> String {
     let by = t.stopped_by.as_deref().map_or_else(|| "roll".to_string(), |b| format!("@{}", code.owner_name_of(b)));
-    format!("Stopped by {by} at {}.{}", clock(now()), kept_text(code, s, t))
+    format!("Stopped by {by}.{}", kept_text(code, s, t))
 }
 
 // ── bot.report ──
@@ -1173,9 +1256,9 @@ async fn report(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
         let since = st["stopping_since"].as_i64().unwrap_or(at_ms);
         if run_over || run.is_none() && !th.status.is_busy() || at_ms - since >= ABANDON_MS {
             let end = if st["overtime"].as_bool() == Some(true) {
-                End { state: "stopped", reason: Some("turn_minutes".into()), tracking: format!("Stopped after {minutes} minutes. Say 'continue' to go on."), answer: None }
+                End { state: "stopped", reason: Some("turn_minutes".into()), tracking: format!("Stopped after {minutes} minutes. Say 'continue' to go on."), answer: None, carry_on: None }
             } else {
-                End { state: "stopped", reason: Some("stopped".into()), tracking: stopped_text(code, &s, &t), answer: None }
+                End { state: "stopped", reason: Some("stopped".into()), tracking: stopped_text(code, &s, &t), answer: None, carry_on: None }
             };
             code.end_turn(&t.id, end).map_err(retry)?;
             return Ok(StepOutcome::Done(json!({ "state": "stopped" })));
@@ -1186,6 +1269,12 @@ async fn report(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
     // The end: its report, or a visible failure (§7.6).
     let started = t.started_at.unwrap_or(t.created_at);
     if run_over || th.status == ThreadStatus::Error && !th.status.is_busy() {
+        // The plan's limit, not the work (§5.8, 2): it carries on once the limit resets.
+        if let Some(l) = run.as_ref().and_then(|r| super::limits::limited(&bot, &credential, r, m.as_ref())) {
+            let end = End { state: "failed", reason: Some(l.reason.into()), tracking: l.ended.clone(), answer: None, carry_on: Some(l) };
+            code.end_turn(&t.id, end).map_err(retry)?;
+            return Ok(StepOutcome::Done(json!({ "state": "failed" })));
+        }
         let rep = t.report.as_deref().map(|r| parse_json(r, Value::Null)).filter(|r| r.is_object());
         let end = match rep {
             Some(r) => {
@@ -1196,14 +1285,16 @@ async fn report(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
                         reason: Some("reported_failure".into()),
                         tracking: format!("Failed after {}. Its report is below.", took(started, now())),
                         answer: Some(summary),
+                        carry_on: None,
                     },
                     Some("needs_input") => End {
                         state: "done",
                         reason: Some("needs_input".into()),
                         tracking: format!("Needs input, after {}. Its question is below.", took(started, now())),
                         answer: Some(summary),
+                        carry_on: None,
                     },
-                    _ => End { state: "done", reason: None, tracking: format!("Done in {}. Its answer is below.", took(started, now())), answer: Some(summary) },
+                    _ => End { state: "done", reason: None, tracking: format!("Done in {}. Its answer is below.", took(started, now())), answer: Some(summary), carry_on: None },
                 }
             }
             None => {
@@ -1214,7 +1305,7 @@ async fn report(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
                     .or_else(|| run.as_ref().and_then(|r| last_message(code, &machine, &thread, r.id.as_str())).map(|m| first_line(&m, 200)))
                     .unwrap_or_else(|| "nothing".into());
                 let text = format!("@{} stopped without saying what it did. Its last step was: {}.", bot.handle, step.trim_end_matches('.'));
-                End { state: "failed", reason: Some("no_report".into()), tracking: format!("Failed: {text}"), answer: None }
+                End { state: "failed", reason: Some("no_report".into()), tracking: format!("Failed: {text}"), answer: None, carry_on: None }
             }
         };
         let state = end.state;
@@ -1248,7 +1339,7 @@ async fn report(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
 /// Inside a write: stop a session (§5.9). Queued and held turns stop; the active one is
 /// `stopping` (its `bot.report` interrupts it and ends it); an inbox row wakes it. The session
 /// closes. Whether it was open. Whoever stopped it is `by` (`own_…`, or a bot's id).
-pub(crate) fn stop_on(c: &Conn<'_>, session: &str, by: &str) -> code_sql::Result<Option<Option<String>>> {
+pub(crate) fn stop_on(c: &Conn<'_>, promised: &mut Promises, kept: &mut Vec<Kept>, session: &str, by: &str) -> code_sql::Result<Option<Option<String>>> {
     let found: Option<(String, String, i64)> = c
         .query_row("SELECT b.owner_id, b.id, s.open FROM bot_sessions s JOIN bots b ON b.id = s.bot_id WHERE s.id = ?", [session], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .optional()?;
@@ -1258,8 +1349,19 @@ pub(crate) fn stop_on(c: &Conn<'_>, session: &str, by: &str) -> code_sql::Result
     }
     let at = now();
     c.execute("UPDATE bot_sessions SET open = 0, ended = 'stopped', updated_at = ? WHERE id = ?", params![at, session])?;
-    super::requests::withdraw(c, session)?;
-    c.execute("UPDATE bot_turns SET state = 'stopped', reason = 'stopped', stopped_by = ?, ended_at = ? WHERE session_id = ? AND state IN ('queued', 'held')", params![by, at, session])?;
+    kept.extend(super::requests::withdraw(c, promised, session, None)?);
+    kept.extend(super::events::turn(c, promised, session, "session.stopped", None)?);
+    // Its words follow the end, never the hold it was in.
+    let name: Option<String> = if by.starts_with("bot_") {
+        c.query_row("SELECT '@' || handle FROM bots WHERE id = ?", [by], |r| r.get(0)).optional()?
+    } else {
+        c.query_row("SELECT '@' || name FROM owners WHERE id = ?", [by], |r| r.get(0)).optional()?
+    };
+    let text = format!("Stopped by {}.", name.as_deref().unwrap_or(super::OPERATOR));
+    c.execute(
+        "UPDATE bot_turns SET state = 'stopped', reason = 'stopped', reason_text = ?, resume_at = NULL, stopped_by = ?, ended_at = ? WHERE session_id = ? AND state IN ('queued', 'held')",
+        params![text, by, at, session],
+    )?;
     c.execute("DELETE FROM bot_reservations WHERE turn_id IN (SELECT id FROM bot_turns WHERE session_id = ? AND state = 'stopped')", [session])?;
     let active: Option<String> =
         c.query_row("SELECT id FROM bot_turns WHERE session_id = ? AND state IN ('dispatching', 'running', 'waiting') ORDER BY seq LIMIT 1", [session], |r| r.get(0)).optional()?;
@@ -1279,15 +1381,14 @@ impl Code {
     pub(crate) async fn stop_session(&self, session: &str, by: &str) -> Result<()> {
         let Some(s) = session_by_id(self.db.sql(), session)? else { return Err(Error::NotFound(format!("session {session}"))) };
         let bot_owner: String = self.db.sql().query_row("SELECT b.owner_id FROM bot_sessions s JOIN bots b ON b.id = s.bot_id WHERE s.id = ?", [session], |r| r.get(0))?;
-        let mut promised = Promises::default();
-        let (stopped, kept) = self.db.sql().write(|c| -> code_sql::Result<_> {
-            let stopped = stop_on(c, session, by)?;
-            let mut kept = Vec::new();
+        let (stopped, kept, mut promised) = self.db.sql().write(|c| -> code_sql::Result<_> {
+            let (mut kept, mut promised) = (Vec::new(), Promises::default());
+            let stopped = stop_on(c, &mut promised, &mut kept, session, by)?;
             if let (Some(None), Some(tc)) = (&stopped, &s.tracking) {
                 let name = if by.starts_with("bot_") { "a bot".to_string() } else { format!("@{}", self.owner_name_of(by)) };
-                kept.extend(edit_tracking(self, c, &mut promised, tc, &format!("Stopped by {name} at {}. Nothing had started.", clock(now())))?);
+                kept.extend(edit_tracking(self, c, &mut promised, tc, &format!("Stopped by {name}. Nothing had started."))?);
             }
-            Ok((stopped, kept))
+            Ok((stopped, kept, promised))
         })?;
         emit_comments(self, &mut promised, kept);
         if stopped.is_some() {

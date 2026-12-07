@@ -125,13 +125,13 @@ pub(crate) fn runs_after(db: &code_sql::Db, owner_id: &str, cursor: u64, limit: 
         .collect())
 }
 
-/// The owner's hidden automations (one per bot, `source = 'bot'`): their runs are the bots'
-/// turns, shown as sessions, never in the automations lists or stream.
+/// The owner's hidden automations (`source = 'bot'`: one per bot, one per scheduled ask): their
+/// runs are the bots' turns, shown as sessions, never in the automations lists or stream.
 const HIDDEN: &str = "SELECT id FROM automations WHERE owner_id = ? AND source = 'bot'";
 
 /// Whether a run shows in the automations stream (a bot's turns don't).
 fn shown(r: &AutomationRun) -> bool {
-    r.event.source != crate::bots::BOT_SOURCE
+    !crate::bots::hidden_automation(r.automation.as_str())
 }
 
 pub(crate) fn event_of(db: &code_sql::Db, id: &str) -> code_sql::Result<Option<AutomationEvent>> {

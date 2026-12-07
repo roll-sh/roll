@@ -149,18 +149,19 @@ pub(crate) fn decide(code: &Code, bot: &BotRow, t: &TurnRow, repo: &RepoRow) -> 
     let db = code.db.sql();
     let owner = owner_settings(db, &bot.owner_id)?;
     let owner_name = code.owner_name_of(&bot.owner_id);
+    let fixer = code.fixer(&bot.owner_id, true);
     // 1. Stops.
     if owner.estop {
-        return Ok(refuse(None, "estop", format!("Bots are stopped for {owner_name}. An admin can turn them back on in Settings → Bots.")));
+        return Ok(refuse(None, "estop", format!("Bots are stopped for {owner_name}. {fixer} can turn them back on in Settings → Bots.")));
     }
     let repo_settings = if repo.owner_id == bot.owner_id { owner.clone() } else { owner_settings(db, &repo.owner_id)? };
     let repo_owner = code.db.owner_by_id(&repo.owner_id)?;
     let repo_owner_name = repo_owner.as_ref().map_or_else(|| repo.owner_id.clone(), |o| o.name.clone());
     if repo_settings.estop {
-        return Ok(refuse(None, "estop", format!("Bots are stopped for {repo_owner_name}. An admin can turn them back on in Settings → Bots.")));
+        return Ok(refuse(None, "estop", format!("Bots are stopped for {repo_owner_name}. {} can turn them back on in Settings → Bots.", code.fixer(&repo.owner_id, true))));
     }
     if bot.estop {
-        return Ok(refuse(None, "estop", format!("@{} is stopped (its emergency stop is on). An admin can turn it off on its page.", bot.handle)));
+        return Ok(refuse(None, "estop", format!("@{} is stopped (its emergency stop is on). {fixer} can turn it off on its page.", bot.handle)));
     }
     match bot.state.as_str() {
         "stopped" => return Ok(refuse(None, "bot_stopped", format!("@{} is stopped.", bot.handle))),
@@ -215,7 +216,7 @@ pub(crate) fn decide(code: &Code, bot: &BotRow, t: &TurnRow, repo: &RepoRow) -> 
         return Ok(Decision::Hold {
             credential: Some(credential),
             reason: "no_unattended",
-            text: "No credential for work no one is waiting for. An admin can set one in Settings → Bots.".into(),
+            text: format!("No credential for work no one is waiting for. {} can set one in Settings → Bots.", code.fixer(&bot.owner_id, true)),
         });
     }
     // 4. A personal bot asked by someone else: `teammates` decides.
@@ -297,7 +298,7 @@ fn mode(code: &Code, bot: &BotRow, t: &TurnRow, repo: &RepoRow, mode: &str, by: 
             None => refuse(
                 Some(credential_json(code, bot, "endpoint", by, None, None)),
                 "no_endpoint",
-                format!("@{} is set to run on a key, and none is chosen: an admin can pick one in its settings.", bot.handle),
+                format!("@{} is set to run on a key, and none is chosen: {} can pick one in its settings.", bot.handle, code.fixer(&bot.owner_id, false)),
             ),
         },
         "asker_plan" => {
@@ -306,11 +307,11 @@ fn mode(code: &Code, bot: &BotRow, t: &TurnRow, repo: &RepoRow, mode: &str, by: 
                     return Ok(Decision::Hold {
                         credential: None,
                         reason: "no_unattended",
-                        text: "No credential for work no one is waiting for. An admin can set one in Settings → Bots.".into(),
+                        text: format!("No credential for work no one is waiting for. {} can set one in Settings → Bots.", code.fixer(&bot.owner_id, true)),
                     });
                 }
                 // Asked by roll's operator (an open daemon) or a bot: no person's plan to run on.
-                let text = format!("@{} runs on the plan of whoever asks, and no person asked: an admin can pick a key or {plans_name}'s own plan in Settings → Bots.", bot.handle);
+                let text = format!("@{} runs on the plan of whoever asks, and no person asked: {} can pick a key or {plans_name}'s own plan in Settings → Bots.", bot.handle, code.fixer(&bot.owner_id, false));
                 return Ok(refuse(Some(credential_json(code, bot, "asker_plan", by, None, None)), "asker_no_plan", text));
             };
             let credential = credential_json(code, bot, "asker_plan", by, None, Some(a));

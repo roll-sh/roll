@@ -354,6 +354,7 @@ impl Host {
             usage: Usage::default(),
             context: None,
             error: None,
+            limit: None,
         };
         let run_id = run.id.clone();
         thread.run_count = ordinal;
@@ -814,6 +815,12 @@ impl Host {
             }
             // The account's, not the thread's: it goes on the provider's info.
             ProviderEvent::UsageLimits(limits) => self.usage_limits(&rt.thread.provider, &limits),
+            // The run's: kept if the turn it ends fails (`finish_run`).
+            ProviderEvent::PlanLimit { resets_at } => {
+                if let Some(active) = rt.active.as_mut() {
+                    active.run.limit = Some(agent_proto::RunLimit { resets_at });
+                }
+            }
             ProviderEvent::Exited { error } => {
                 rt.live = None;
                 rt.generation += 1;
@@ -1044,6 +1051,9 @@ impl Host {
         run.status = status;
         run.completed_at = Some(at);
         run.error = error.clone();
+        if status != RunStatus::Failed {
+            run.limit = None;
+        }
         run.usage = active.usage_done;
         if rt.git && rt.private.head.is_some() {
             match self.capture(rt, run.ordinal, Some(run.id.clone())).await {

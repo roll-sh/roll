@@ -544,14 +544,49 @@ async fn remove(State(code): S, caller: Caller, Path(owner): Path<String>) -> Re
         host_command(&code, &host, &format!("remove_{}", o.id), &caller.identity().unwrap_or_default(), Command::PoolRemove {}).await?;
     }
     let by = code.bot_actor(&caller);
-    code.db.sql().write(|c| -> code_sql::Result<()> {
+    let members = code.db.sql().write(|c| -> code_sql::Result<Vec<String>> {
         let at = now();
+        let members: Vec<String> =
+            c.query("SELECT DISTINCT member FROM pool_accounts WHERE owner_id = ? AND removed_at IS NULL AND member IS NOT NULL", [o.id.as_str()], |r| r.get(0))?;
         c.execute("UPDATE pool_accounts SET removed_at = ? WHERE owner_id = ? AND removed_at IS NULL", params![at, o.id])?;
         c.execute("DELETE FROM pool_signins WHERE owner_id = ?", [o.id.as_str()])?;
         c.execute("DELETE FROM bot_pools WHERE owner_id = ?", [o.id.as_str()])?;
-        audit(c, &o.id, None, &by, "pool.remove", &json!({}))
+        audit(c, &o.id, None, &by, "pool.remove", &json!({}))?;
+        Ok(members)
     })?;
+    removed_notices(&code, &o, &caller, members);
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// A deleted pool's notices (the automations' kept notices and the stream's `notice`): the org's
+/// admins on the org's, and each member whose account was in it on their own, since their
+/// sign-in went with it. Whoever deleted it isn't told.
+fn removed_notices(code: &Code, o: &Owner, caller: &Caller, members: Vec<String>) {
+    let by = caller.identity().map_or_else(|| "an admin".to_string(), |n| format!("@{n}"));
+    let at = code_sql::now_ms().max(0) as u64;
+    let title = format!("@{}'s pool was deleted", o.name);
+    let org = agent_proto::automation::Notice {
+        id: new_id("ntc"),
+        title: title.clone(),
+        body: format!("{by} deleted it, and every sign-in on it went with it. Bots that pay with the pool wait until an admin sets up another or picks another way to pay (Settings → Bots)."),
+        level: agent_proto::automation::NoticeLevel::Warning,
+        link: None,
+        automation: None,
+        run: None,
+        about: None,
+        at,
+    };
+    let mut told = vec![(o.id.clone(), org)];
+    for m in members.into_iter().filter(|m| *m != code.bot_actor(caller)) {
+        let body = format!("{by} deleted it, and your account's sign-in on it went with it. Add it again if the org makes a new one.");
+        told.push((m, agent_proto::automation::Notice { id: new_id("ntc"), body, title: title.clone(), ..told[0].1.clone() }));
+    }
+    for (owner_id, notice) in told {
+        if let Err(e) = crate::agents::automations::store::keep_notice(code.db.sql(), &owner_id, &notice) {
+            tracing::warn!(error = %e, "a deleted pool's notice wasn't kept");
+        }
+        let _ = code.agents.hub(&owner_id).events.send(Arc::new(agent_proto::StreamEvent::Notice { notice }));
+    }
 }
 
 // ── sign-ins ──

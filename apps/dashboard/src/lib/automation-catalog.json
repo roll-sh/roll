@@ -1364,6 +1364,114 @@
             }
           },
           "title": "comment"
+        },
+        {
+          "fields": [
+            "repo",
+            "action",
+            "bot.handle",
+            "session.subject.kind",
+            "turn.state",
+            "turn.origin"
+          ],
+          "kind": "bot",
+          "sample": {
+            "action": "turn.finished",
+            "bot": {
+              "display": "done",
+              "display_name": "Rev",
+              "handle": "rev",
+              "id": "bot_0123456789abcd",
+              "owner": "acme",
+              "personal": false,
+              "role": "Reviews changes"
+            },
+            "repo": "acme/app",
+            "repo_id": "rep_0123456789abcd",
+            "session": {
+              "bot": "bot_0123456789abcd",
+              "display": "done",
+              "ended": null,
+              "handle": "rev",
+              "id": "bss_0123456789abcd",
+              "open": true,
+              "owner": "acme",
+              "subject": {
+                "id": "chg_0123456789abcd",
+                "kind": "change",
+                "number": 12,
+                "repo": "acme/app",
+                "title": "Fix the flaky queue test"
+              }
+            },
+            "turn": {
+              "asked_by": "ada",
+              "id": "btn_0123456789abcd",
+              "message": "@rev the retry test is flaky",
+              "origin": "mention",
+              "report": {
+                "left": [],
+                "status": "done",
+                "summary": "Waited on the event instead of a timer."
+              },
+              "seq": 1,
+              "state": "done"
+            }
+          },
+          "title": "bot"
+        },
+        {
+          "fields": [
+            "repo",
+            "action",
+            "bot.handle",
+            "request.kind",
+            "request.state",
+            "request.for_user"
+          ],
+          "kind": "bot_request",
+          "sample": {
+            "action": "opened",
+            "bot": {
+              "display": "needs_you",
+              "display_name": "Rev",
+              "handle": "rev",
+              "id": "bot_0123456789abcd",
+              "owner": "acme",
+              "personal": false,
+              "role": "Reviews changes"
+            },
+            "repo": "acme/app",
+            "repo_id": "rep_0123456789abcd",
+            "request": {
+              "answer": null,
+              "body": "Should the retry wait on the event or poll?",
+              "for_user": "ada",
+              "id": "brq_0123456789abcd",
+              "kind": "question",
+              "options": [],
+              "session": "bss_0123456789abcd",
+              "state": "open",
+              "title": "@rev needs your answer"
+            },
+            "session": {
+              "bot": "bot_0123456789abcd",
+              "display": "needs_you",
+              "ended": null,
+              "handle": "rev",
+              "id": "bss_0123456789abcd",
+              "open": true,
+              "owner": "acme",
+              "subject": {
+                "id": "chg_0123456789abcd",
+                "kind": "change",
+                "number": 12,
+                "repo": "acme/app",
+                "title": "Fix the flaky queue test"
+              }
+            }
+          },
+          "title": "bot_request"
         }
       ],
       "source": "code",

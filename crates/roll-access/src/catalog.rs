@@ -2715,6 +2715,8 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/code/owners/{owner}/bots", "code", R, Tgt::Product),
     // A person's Needs you across every owner: only what they may answer.
     row("GET", "/v1/code/bots/inbox", "code", R, Tgt::Product),
+    // A person's day of goals and sessions across the owners they're in: only what they may read.
+    row("GET", "/v1/code/bots/digest", "code", R, Tgt::Product),
     row("GET", "/v1/code/owners/{owner}/bots/{handle}", "code", R, Tgt::Product),
     row("GET", "/v1/code/owners/{owner}/bots/{handle}/activity", "code", R, Tgt::Product),
     row("*", "/v1/code/review-apps/{id}", "code", ADMIN, Tgt::Product),
@@ -2792,6 +2794,12 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/code/agents/{owner}/bots/{handle}/estop", "agents", W, one(&["owner"], "owner")),
     row("POST", "/v1/code/agents/{owner}/bots/{handle}/pause", "agents", ADMIN, one(&["owner"], "owner")),
     row("POST", "/v1/code/agents/{owner}/bots/{handle}/resume", "agents", ADMIN, one(&["owner"], "owner")),
+    // Scheduled asks (§5.1): its members read them; setting one up, changing, removing and running
+    // one now are its admins' (each run acts within its maker's rights, checked when it runs).
+    row("GET", "/v1/code/agents/{owner}/bots/{handle}/schedules", "agents", R, one(&["owner"], "owner")),
+    row("*", "/v1/code/agents/{owner}/bots/{handle}/schedules", "agents", ADMIN, one(&["owner"], "owner")),
+    row("*", "/v1/code/agents/{owner}/bots/{handle}/schedules/{id}", "agents", ADMIN, one(&["owner"], "owner")),
+    row("POST", "/v1/code/agents/{owner}/bots/{handle}/schedules/{id}/run", "agents", ADMIN, one(&["owner"], "owner")),
     row("GET", "/v1/code/agents/{owner}/bots/{handle}/sessions", "agents", R, one(&["owner"], "owner")),
     row("GET", "/v1/code/agents/{owner}/bots/{handle}/sessions/{id}", "agents", R, one(&["owner"], "owner")),
     // Asking a bot for work, steering and stopping it are write (its turn runs at no more than

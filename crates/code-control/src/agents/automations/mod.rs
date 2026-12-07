@@ -21,7 +21,7 @@ pub(crate) mod defs;
 pub(crate) mod engine;
 pub mod filter;
 pub mod registry;
-mod schedule;
+pub(crate) mod schedule;
 pub(crate) mod steps;
 pub(crate) mod store;
 pub mod template;

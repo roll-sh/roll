@@ -169,6 +169,7 @@ GET /v1/code/agents/{owner}/bots/audit                                          
 GET /v1/code/agents/{owner}/bots/options                                        the dashboard's New bot form
 POST /v1/code/agents/{owner}/bots/requests/{id}/answer                          a person's call: whose plan pays and what a bot is told back is never an agent's
 GET /v1/code/bots/inbox                                                         a person's Needs you, in the dashboard
+GET /v1/code/bots/digest                                                        a person's day across their owners, in the dashboard
 POST /v1/code/agents/{owner}/bots/estop                                         a person's: stopping every bot is a person's call, never an agent's
 POST /v1/code/agents/{owner}/bots/{handle}/estop                                a person's: stopping a bot is a person's call, never an agent's
 POST /v1/code/agents/{owner}/bots/{handle}/pause                                a person's: pausing a bot is its admins' call
@@ -188,6 +189,11 @@ GET /v1/code/changes/{id}/bot-sessions                                          
 GET /v1/code/changes/{id}/comments                                              no tool yet (comment_change posts)
 DELETE /v1/code/changes/{id}/comments/{cid}                                     a person's: removing a comment in the conversation
 PATCH /v1/code/changes/{id}/comments/{cid}                                      a person's: editing their comment (a bot's tracking comment is edited by roll)
+GET /v1/code/agents/{owner}/bots/{handle}/schedules                             the dashboard's bot page: a schedule is a person's to set up
+POST /v1/code/agents/{owner}/bots/{handle}/schedules                            a person's: a scheduled ask runs within its maker's rights, so a person makes it
+PATCH /v1/code/agents/{owner}/bots/{handle}/schedules/{id}                      a person's: editing a schedule makes the editor its maker
+DELETE /v1/code/agents/{owner}/bots/{handle}/schedules/{id}                     a person's: removing a bot's schedule
+POST /v1/code/agents/{owner}/bots/{handle}/schedules/{id}/run                   a person's: Run now on the bot's page (ask_bot asks a bot)
 GET /v1/code/owners/{owner}/bots                                                the public profile's bots (list_bots is the owner's own)
 GET /v1/code/owners/{owner}/bots/{handle}                                       the public profile's bot page
 GET /v1/code/owners/{owner}/bots/{handle}/activity                              the public profile's bot page

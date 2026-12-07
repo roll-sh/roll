@@ -403,7 +403,7 @@ pub(crate) async fn delete(code: &Code, owner: &OwnerRef, id: &str) -> Result<bo
     })?;
     let Some((_, cursor, cancelled)) = done else { return Ok(false) };
     let _ = hub.events.send(Arc::new(StreamEvent::AutomationRemoved { cursor, automation: AutomationId(id.to_string()) }));
-    for r in cancelled.into_iter().filter(|r| r.event.source != crate::bots::BOT_SOURCE) {
+    for r in cancelled.into_iter().filter(|r| !crate::bots::hidden_automation(r.automation.as_str())) {
         let _ = hub.events.send(Arc::new(StreamEvent::AutomationRun { cursor: r.cursor, run: Box::new(r) }));
     }
     code.wake_automations(&owner.id);

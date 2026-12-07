@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 const MCP: &str = "/v1/code/mcp";
 
 /// The tools docs/code/mcp.md lists.
-const TOOLS: [&str; 87] = [
+const TOOLS: [&str; 88] = [
     "list_repos", "search", "fetch", "search_code", "read_file", "list_tree", "log", "blame", "get_changeset", "compare", "create_change", "revise_change", "land", "get_change",
     "list_changes", "claim_work", "heartbeat_work", "release_work", "complete_work", "list_work", "create_work", "comment", "review", "queue_status",
     "request_ai_review", "list_agent_machines", "list_agent_threads", "create_agent_thread", "send_agent_message", "respond_agent_request",
@@ -26,19 +26,19 @@ const TOOLS: [&str; 87] = [
     "test_agent_automation",
     "list_agent_sandboxes", "stop_agent_sandbox", "get_agent_sandbox_usage",
     "comment_change", "comment_work", "list_bots", "bot_session", "ask_bot", "message_bot", "stop_bot_session", "report",
-    "remember", "delegate_work", "set_work_blockers", "update_work_plan",
+    "remember", "delegate_work", "set_work_blockers", "update_work_plan", "mentionable",
 ];
 /// The agents tools (not repo-scoped: `agent_tools_drive_a_machine_like_their_routes`,
 /// `agent_tools_work_in_roll_code_like_their_routes`, `automation_tools_map_onto_their_routes` and
 /// `bot_tools_map_onto_their_routes`).
 const AGENT_TOOLS: usize = 32;
 /// The ones that only read (`readOnlyHint`).
-const READ_ONLY: [&str; 34] = [
+const READ_ONLY: [&str; 35] = [
     "list_repos", "search", "fetch", "search_code", "read_file", "list_tree", "log", "blame", "get_changeset", "compare", "get_change", "list_changes", "list_work", "queue_status", "list_refs",
     "get_commit_statuses", "get_work", "get_ai_review_pricing", "get_review_usage", "list_ai_reviews", "get_reviewer", "get_review_rules",
     "list_review_learnings", "get_repo_audit", "get_agent_automation_catalog", "list_agent_sandboxes", "get_agent_sandbox_usage",
     "list_agent_machines", "list_agent_threads", "list_agent_automations", "list_agent_automation_runs", "get_agent_automation_run",
-    "list_bots", "bot_session",
+    "list_bots", "bot_session", "mentionable",
 ];
 
 struct Client<'a> {
@@ -1184,6 +1184,7 @@ async fn every_tool_is_authorized_like_its_route() {
                 ("delegate_work", json!({ "work": wi, "bot": "rev" }), ("PATCH", format!("/v1/code/work/{wi}"), Some(json!({ "delegate": "rev" }))), false),
                 ("set_work_blockers", json!({ "work": wi, "blocked_by": [] }), ("PUT", format!("/v1/code/work/{wi}/blockers"), Some(json!({ "blocked_by": [] }))), false),
                 ("update_work_plan", json!({ "work": wi, "text": "p", "base_rev": 0 }), ("PUT", format!("/v1/code/work/{wi}/plan"), Some(json!({ "text": "p", "base_rev": 0 }))), false),
+                ("mentionable", json!({ "repo": f.repo }), get(format!("{p}/mentionable")), true),
             ];
             let mut seen = std::collections::HashSet::new();
             for (tool, args, (method, path, body), reads) in cases {
@@ -1695,6 +1696,7 @@ fn every_tool_says_whether_it_holds_an_outsiders_words() {
         ("comment_change", "the caller's own comment, as posted"),
         ("comment_work", "the caller's own comment, as posted"),
         ("list_bots", "the owner's bots, as its admins set them up"),
+        ("mentionable", "names: people's and bots' own, set by them or their admins"),
         ("bot_session", "turns start only from a writer's words (docs/code/bots.md §7.2)"),
         ("ask_bot", "the caller's own words, and only a writer's start a turn (docs/code/bots.md §7.2)"),
         ("message_bot", "the caller's own words, and only a writer's start a turn (docs/code/bots.md §7.2)"),

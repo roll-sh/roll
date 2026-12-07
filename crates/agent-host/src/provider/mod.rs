@@ -227,6 +227,9 @@ pub enum ProviderEvent {
     /// `rate_limit_event`, Muse's `usage/changed`): the windows it names replace the provider's
     /// ones of the same id ([`agent_proto::UsageLimits::apply`]). It may come between turns.
     UsageLimits(agent_proto::UsageLimits),
+    /// The turn about to end failed on the account's plan limit (the CLI's own rate-limit
+    /// rejection), resetting at `resets_at` when it said. Sent just before its `TurnEnded`.
+    PlanLimit { resets_at: Option<agent_proto::Millis> },
     /// The session ended (process exited). No more events follow.
     Exited { error: Option<String> },
 }

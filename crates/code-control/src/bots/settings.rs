@@ -368,20 +368,33 @@ struct Before {
     before: Option<i64>,
 }
 
+/// A page of the audit log: who did it (a person's name, `@handle` for a bot, `roll`), the bot
+/// it's about (`@handle`; null for the owner's own rows), and the detail, with the repos an
+/// `access` row names by their names now (a deleted repo keeps its id).
 fn audit_rows(code: &Code, column: &str, id: &str, before: Option<i64>) -> Result<Vec<Value>> {
-    let rows: Vec<(i64, String, String, String, i64)> = code.db.sql().query(
-        &format!("SELECT id, actor, action, detail, at FROM bot_audit WHERE {column} = ? AND (? IS NULL OR id < ?) ORDER BY id DESC LIMIT ?"),
+    let rows: Vec<(i64, Option<String>, String, String, String, i64)> = code.db.sql().query(
+        &format!("SELECT id, bot_id, actor, action, detail, at FROM bot_audit WHERE {column} = ? AND (? IS NULL OR id < ?) ORDER BY id DESC LIMIT ?"),
         params![id, before, before, AUDIT_PAGE],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
     )?;
+    let handle = |bot: &str| super::bot_by_id(code.db.sql(), bot).ok().flatten().map(|b| format!("@{}", b.handle));
     Ok(rows
         .into_iter()
-        .map(|(id, actor, action, detail, at)| {
-            let actor = match actor.strip_prefix("bot_").and_then(|_| super::bot_by_id(code.db.sql(), &actor).ok().flatten()) {
-                Some(b) => format!("@{}", b.handle),
+        .map(|(id, bot, actor, action, detail, at)| {
+            let actor = match actor.strip_prefix("bot_").and_then(|_| handle(&actor)) {
+                Some(h) => h,
                 None => code.owner_name_of(&actor),
             };
-            json!({ "id": id, "actor": actor, "action": action, "detail": parse_json(&detail, json!({})), "at": at })
+            let mut detail = parse_json(&detail, json!({}));
+            if action == "access" {
+                for r in detail["repos"].as_array_mut().into_iter().flatten() {
+                    if let Some(repo) = r["repo"].as_str().and_then(|id| code.db.repo_by_id(id).ok().flatten()) {
+                        r["repo"] = json!(repo.full_name());
+                    }
+                }
+            }
+            let bot = bot.map(|b| handle(&b).unwrap_or(b));
+            json!({ "id": id, "bot": bot, "actor": actor, "action": action, "detail": detail, "at": at })
         })
         .collect())
 }
@@ -474,7 +487,10 @@ async fn options(State(code): S, caller: Caller, Path(owner): Path<String>) -> R
         })
         .collect();
     if code.sandboxes.backend.is_some() {
-        homes.push(json!({ "home": { "kind": "sandbox", "size": "small" }, "label": "A private sandbox", "online": true, "providers": [] }));
+        // The sandbox image carries these two CLIs (deploy/agent/Dockerfile). A new sandbox has no
+        // sign-in, and its models are known only once its daemon says hello.
+        let carried = [("claude", "Claude Code"), ("codex", "Codex")].map(|(id, name)| json!({ "id": id, "name": name, "auth": "missing", "models": [] }));
+        homes.push(json!({ "home": { "kind": "sandbox", "size": code.sandboxes.sizes().first().map(|s| s.name.as_str()) }, "label": "A private sandbox", "online": true, "providers": carried }));
     }
     let endpoints: Vec<Value> = crate::agents::endpoints::list(code.db.sql(), &o.id)?
         .into_iter()

@@ -854,6 +854,7 @@ mod tests {
             usage: Usage::default(),
             context: None,
             error: None,
+            limit: None,
         }
     }
 

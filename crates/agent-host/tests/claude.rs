@@ -1051,6 +1051,7 @@ fn render(e: &ProviderEvent) -> String {
             let windows: Vec<String> = l.windows.iter().map(|w| format!("{}={}%", w.id, w.used_percent)).collect();
             format!("limits {}", windows.join(" "))
         }
+        ProviderEvent::PlanLimit { resets_at } => format!("plan limit, resets {}", resets_at.map_or_else(|| "?".into(), |r| r.to_string())),
         ProviderEvent::TurnEnded(TurnEnd::Completed) => "turn completed".into(),
         ProviderEvent::TurnEnded(TurnEnd::Interrupted) => "turn interrupted".into(),
         ProviderEvent::TurnEnded(TurnEnd::Failed(m)) => format!("turn failed: {m}"),

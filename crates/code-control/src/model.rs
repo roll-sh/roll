@@ -1347,8 +1347,23 @@ pub struct WorkItem {
     #[serde(skip)]
     pub delegate_id: Option<String>,
     pub changes: Vec<String>,
+    /// The same changes named (number, title, state), for a page to show them.
+    pub linked: Vec<LinkedChange>,
+    /// The goal it's part of (roll bots, docs/code/bots.md §5.7).
+    pub parent_id: Option<String>,
+    /// Its acceptance criteria: `[{id, text, check}]`.
+    pub acceptance: serde_json::Value,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+/// A change an issue links (`WorkItem.linked`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct LinkedChange {
+    pub id: String,
+    pub number: u64,
+    pub title: String,
+    pub state: String,
 }
 
 /// Who answers for an issue, or does it (`WorkItem.assignee`, `.delegate`): a person by their

@@ -94,16 +94,57 @@ pub(crate) fn paced(bot: &BotRow, t: &TurnRow, credential: &Value, m: &MachineRo
         .max_by_key(|w| w.resets_at)?;
     let resets = (w.resets_at? / 1000) as i64;
     let whose = credential["plan_of"].as_str().map_or_else(|| "the".to_string(), |p| format!("@{p}'s"));
-    let at = chrono::DateTime::from_timestamp(resets, 0).map(|d| d.format("%H:%M").to_string()).unwrap_or_default();
+    // When is `resume_at`'s, for each reader's own clock: no time in the words.
     Some((
         resets,
         format!(
-            "until {at}: {whose} {} plan is at {:.0}% of its {} window, and work no one is waiting for stops at {PACE_PERCENT:.0}%.",
+            "until the window resets: {whose} {} plan is at {:.0}% of its {} window, and work no one is waiting for stops at {PACE_PERCENT:.0}%.",
             p.name,
             w.used_percent,
             w.label.to_lowercase()
         ),
     ))
+}
+
+/// How long a continuation waits when nothing said when the limit resets.
+const LIMIT_UNKNOWN_S: i64 = 3600;
+
+/// A turn that stopped on its plan's limit, and the turn that carries on after it.
+pub(crate) struct Limited {
+    /// `plan_limit`, or `pool_limited` on the org's pool.
+    pub reason: &'static str,
+    /// The ended turn's last words.
+    pub ended: String,
+    /// The continuation's, while it waits (after "Waiting ").
+    pub waiting: String,
+    /// When it may run (Unix seconds).
+    pub resume_at: i64,
+}
+
+/// §5.8, 2: a run on a plan (or the org's pool) that failed on the plan's limit, as the CLI
+/// reported it (`Run.limit`). The continuation waits until the limit resets: when the CLI said,
+/// else when the home last said the provider's full windows reset, else an hour on. `None` for
+/// any other failure, or a run on a key.
+pub(crate) fn limited(bot: &BotRow, credential: &Value, run: &agent_proto::Run, m: Option<&MachineRow>) -> Option<Limited> {
+    let limit = run.limit.filter(|_| run.status == agent_proto::RunStatus::Failed)?;
+    let pool = credential["mode"] == "pool";
+    if !pool && !is_plan(credential) {
+        return None;
+    }
+    let p = m.and_then(|m| m.info.as_ref()).and_then(|i| i.providers.iter().find(|p| p.id.0 == bot.provider));
+    let now_ms = code_sql::now_ms().max(0) as u64;
+    let resets = limit.resets_at.or_else(|| p.and_then(|p| p.usage_limits.as_ref()).and_then(|l| l.reset_at())).filter(|r| *r > now_ms).map(|r| (r / 1000) as i64);
+    let name = p.map_or(bot.provider.as_str(), |p| p.name.as_str());
+    let what = match pool {
+        true => "every account in the org's pool is limited".to_string(),
+        false => format!("I hit {} {name} plan's limit", credential["plan_of"].as_str().map_or_else(|| "the".to_string(), |p| format!("@{p}'s"))),
+    };
+    // When is `resume_at`'s, for each reader's own clock: no time in the words.
+    let (ended, waiting) = match resets {
+        Some(_) => (format!("Stopped: {what}. I'll carry on when it resets."), format!("until the limit resets: {what}. I'll carry on then.")),
+        None => (format!("Stopped: {what}, and it didn't say when it resets. I'll try again in an hour."), format!("for an hour: {what}, and it didn't say when it resets.")),
+    };
+    Some(Limited { reason: if pool { "pool_limited" } else { "plan_limit" }, ended, waiting, resume_at: resets.unwrap_or_else(|| now() + LIMIT_UNKNOWN_S) })
 }
 
 /// A turn's real cost, its usage's `usd` (keys only).
@@ -125,6 +166,7 @@ pub(crate) fn reserve(code: &Code, bot: &BotRow, t: &TurnRow, credential: &Value
     let minutes = budget["turn_minutes"].as_i64().unwrap_or(TURN_MINUTES);
     let (_, month_start, month, month_name) = today_and_month();
     let owner_name = code.owner_name_of(&bot.owner_id);
+    let fixer = code.fixer(&bot.owner_id, true);
     let held = code.db.sql().write(|c| -> code_sql::Result<Option<String>> {
         let now_ms = code_sql::now_ms();
         if c.query_row("SELECT COUNT(*) FROM bot_reservations WHERE turn_id = ?", [t.id.as_str()], |r| r.get::<_, i64>(0))? > 0 {
@@ -158,20 +200,33 @@ pub(crate) fn reserve(code: &Code, bot: &BotRow, t: &TurnRow, credential: &Value
         };
         // The turn's goal first (§7.4): what its approved plan set aside.
         let goal = super::goals::goal_of_session(c, &t.session)?;
+        // What a hold says: what's true (the next turn's estimate doesn't fit what's left), never
+        // that money was spent when it wasn't.
+        let wont_fit = |next: &str, (cap, budget): (f64, String), used: f64, then: String| -> String {
+            // `+ 0.0`: never a negative zero.
+            let left = (cap - used).max(0.0) + 0.0;
+            format!("{next} (about ${estimate:.2}) doesn't fit in what's left of {budget}: ${left:.2}. {then}")
+        };
+        let me = format!("@{}'s next turn", bot.handle);
+        let raise = format!("{fixer} can raise it in @{} → Budget.", bot.handle);
         if let Some(g) = &goal
             && let Some(cap) = super::goals::goal_budget(c, g)?
-            && super::goals::goal_spent(c, g)? + estimate > cap
+            && let used = super::goals::goal_spent(c, g)?
+            && used + estimate > cap
         {
             let n: i64 = c.query_row("SELECT number FROM work_items WHERE id = ?", [g.as_str()], |r| r.get(0))?;
-            return Ok(Some(format!("Goal #{n} has used its ${cap:.2}. Approving a plan with a bigger budget lets its work go on.")));
+            let then = "Approving a plan with a bigger budget lets its work go on.".to_string();
+            return Ok(Some(wont_fit(&format!("Goal #{n}'s next turn"), (cap, format!("its ${cap:.2}")), used, then)));
         }
         if let Some(cap) = session_cap
-            && spent(c, "s.id", &t.session)? + estimate > cap
+            && let used = spent(c, "s.id", &t.session)?
+            && used + estimate > cap
         {
-            return Ok(Some(format!("@{} has used this session's ${cap:.2}. An admin can raise it in @{} → Budget.", bot.handle, bot.handle)));
+            return Ok(Some(wont_fit(&me, (cap, format!("this session's ${cap:.2}")), used, raise)));
         }
-        if spent(c, "b.id", &bot.id)? + estimate > monthly {
-            return Ok(Some(format!("@{} has used its ${monthly:.2} for {month_name}. An admin can raise it in @{} → Budget.", bot.handle, bot.handle)));
+        let used = spent(c, "b.id", &bot.id)?;
+        if used + estimate > monthly {
+            return Ok(Some(wont_fit(&me, (monthly, format!("its ${monthly:.2} for {month_name}")), used, raise)));
         }
         // The pool's key, when every account was limited: its own monthly cap (§6.3).
         if credential["decided_by"] == "pool.when_limited"
@@ -184,15 +239,18 @@ pub(crate) fn reserve(code: &Code, bot: &BotRow, t: &TurnRow, credential: &Value
             )?;
             let spent: f64 = usages.iter().filter(|(_, cr)| parse_json(cr.as_deref().unwrap_or("{}"), Value::Null)["decided_by"] == "pool.when_limited").map(|(u, _)| usd_of(u)).sum();
             if spent + estimate > cap {
-                return Ok(Some(format!("The pool's fallback key has used its ${cap:.2} for {month_name}. An admin can raise it in Settings → Bots → Pool.")));
+                let then = "An admin can raise it in Settings → Bots → Pool.".to_string();
+                return Ok(Some(wont_fit("The next turn on the pool's fallback key", (cap, format!("its ${cap:.2} for {month_name}")), spent, then)));
             }
         }
         let owner_cap: Option<f64> =
             c.query_row("SELECT monthly_cap_usd FROM owner_billing WHERE owner_id = ?", [bot.owner_id.as_str()], |r| r.get(0)).optional()?.flatten();
         if let Some(cap) = owner_cap
-            && spent(c, "b.owner_id", &bot.owner_id)? + super::goals::goals_reserved(c, &bot.owner_id, goal.as_deref())? + estimate > cap
+            && let used = spent(c, "b.owner_id", &bot.owner_id)? + super::goals::goals_reserved(c, &bot.owner_id, goal.as_deref())?
+            && used + estimate > cap
         {
-            return Ok(Some(format!("{owner_name}'s bots have used its ${cap:.2} for {month_name}. An admin can raise it in Settings → Billing.")));
+            let then = format!("{fixer} can raise it in Settings → Billing.");
+            return Ok(Some(wont_fit(&format!("@{}'s next turn", bot.handle), (cap, format!("{owner_name}'s ${cap:.2} for {month_name}")), used, then)));
         }
         c.execute(
             "INSERT INTO bot_reservations (id, owner_id, bot_id, turn_id, goal_id, month, usd, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (turn_id) DO NOTHING",

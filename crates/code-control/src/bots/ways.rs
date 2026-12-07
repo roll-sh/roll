@@ -56,6 +56,7 @@ pub(crate) fn queue_turn(code: &Code, c: &Conn<'_>, promised: &mut Promises, q: 
             Ok((r.get(0)?, r.get(1)?))
         })
         .optional()?;
+    let has_open = open.is_some();
     let (session, has_tracking) = match open {
         Some((s, tc)) => (s, tc.is_some()),
         None => {
@@ -78,7 +79,7 @@ pub(crate) fn queue_turn(code: &Code, c: &Conn<'_>, promised: &mut Promises, q: 
         let v = comment_value(&tracking, q.kind, q.subject, &q.repo.full_name(), bot_author(code, q.bot), QUEUED, true, json!([]), t, None);
         let e = event("created", &v);
         promised.promise(c, &q.repo.id, "comment", &tracking, Some(&e))?;
-        kept.push((q.repo.id.clone(), e));
+        kept.push(Kept::Comment(q.repo.id.clone(), e));
     }
     let turn = new_id("btn");
     let seq: i64 = c.query_row("SELECT COALESCE(MAX(seq), 0) + 1 FROM bot_turns WHERE session_id = ?", [session.as_str()], |r| r.get(0))?;
@@ -91,6 +92,7 @@ pub(crate) fn queue_turn(code: &Code, c: &Conn<'_>, promised: &mut Promises, q: 
         params![q.bot.owner_id, q.bot.id, q.key, q.origin, json!({ "session": session, "turn": turn, "subject": { "kind": q.kind, "id": q.subject, "repo": q.repo.id } }).to_string(), t],
     )?;
     c.execute("UPDATE bot_sessions SET updated_at = ? WHERE id = ?", params![t, session])?;
+    kept.extend(super::events::turn(c, promised, &session, if has_open { "turn.queued" } else { "session.opened" }, Some(&turn))?);
     Ok(Queued { session, new: true, kept })
 }
 
@@ -191,16 +193,17 @@ impl Code {
         let key = format!("delegate:{}:{}", w.id, new_id("dlg"));
         let answers = |id: &Option<String>| id.as_deref().map(|i| self.owner_name_of(i));
         let mut promised = Promises::default();
-        let (stopped, queued) = self.db.sql().write(|c| -> code_sql::Result<(Option<String>, Option<Queued>)> {
+        let (stopped, queued, stop_kept) = self.db.sql().write(|c| -> code_sql::Result<(Option<String>, Option<Queued>, Vec<Kept>)> {
+            let mut stop_kept = Vec::new();
             let t = now();
             if let Some(a) = &assignee {
                 c.execute("UPDATE work_items SET assignee = ?, updated_at = ? WHERE id = ?", params![a, t, w.id])?;
             }
-            let Some(d) = &delegate else { return Ok((None, None)) };
+            let Some(d) = &delegate else { return Ok((None, None, stop_kept)) };
             let new_id = d.as_ref().map(|b| b.id.clone());
             let old: Option<String> = c.query_row("SELECT delegate FROM work_items WHERE id = ?", [w.id.as_str()], |r| r.get(0))?;
             if old == new_id {
-                return Ok((None, None));
+                return Ok((None, None, stop_kept));
             }
             c.execute("UPDATE work_items SET delegate = ?, updated_at = ? WHERE id = ?", params![new_id, t, w.id])?;
             // Clearing or changing the delegate stops the previous one's session here (§5.9).
@@ -209,10 +212,10 @@ impl Code {
                 && let Some(s) = c.query_row("SELECT id FROM bot_sessions WHERE bot_id = ? AND subject_kind = 'work' AND subject_id = ? AND open = 1", params![old, w.id], |r| r.get::<_, String>(0)).optional()?
             {
                 let by = me.clone().or_else(|| handout.as_ref().map(|h| h.by.clone())).unwrap_or_else(|| super::OPERATOR.to_string());
-                stop_on(c, &s, &by)?;
+                stop_on(c, &mut promised, &mut stop_kept, &s, &by)?;
                 stopped = Some(s);
             }
-            let (Some(bot), Some(a)) = (d, &ask) else { return Ok((stopped, None)) };
+            let (Some(bot), Some(a)) = (d, &ask) else { return Ok((stopped, None, stop_kept)) };
             let who: Option<String> = c.query_row("SELECT assignee FROM work_items WHERE id = ?", [w.id.as_str()], |r| r.get(0))?;
             let reviewer = answers(&who).unwrap_or_else(|| self.owner_name_of(&a.principal));
             let parent = super::goals::parent_of(c, &w.id)?;
@@ -242,8 +245,9 @@ impl Code {
             if goal {
                 super::goals::open_goal(c, &w.id, &bot.id, &queued.session)?;
             }
-            Ok((stopped, Some(queued)))
+            Ok((stopped, Some(queued), stop_kept))
         })?;
+        emit_comments(self, &mut promised, stop_kept);
         let mut owners: Vec<String> = Vec::new();
         if let Some(s) = &stopped {
             if let Ok(o) = self.db.sql().query_row("SELECT b.owner_id FROM bot_sessions s JOIN bots b ON b.id = s.bot_id WHERE s.id = ?", [s.as_str()], |r| r.get::<_, String>(0)) {
@@ -316,13 +320,13 @@ impl Code {
 /// success clears the count; a failure on a head not counted yet counts, queues an unattended
 /// `check` turn while there have been at most [`CHECK_TRIES`], and on the next one opens the
 /// bot's `blocked` request instead. The bot owners to wake.
-pub(crate) fn on_check(c: &Conn<'_>, change_id: &str, head: &str, name: &str, status: CheckStatus, summary: Option<&str>) -> code_sql::Result<Vec<String>> {
+pub(crate) fn on_check(c: &Conn<'_>, promised: &mut Promises, change_id: &str, head: &str, name: &str, status: CheckStatus, summary: Option<&str>) -> code_sql::Result<(Vec<String>, Vec<Kept>)> {
     if !matches!(status, CheckStatus::Success | CheckStatus::Failure) {
-        return Ok(vec![]);
+        return Ok((vec![], vec![]));
     }
     let change: Option<(String, Option<String>, i64)> =
         c.query_row("SELECT repo_id, branch, number FROM changes WHERE id = ?", [change_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
-    let Some((repo_id, branch, number)) = change else { return Ok(vec![]) };
+    let Some((repo_id, branch, number)) = change else { return Ok((vec![], vec![])) };
     // (session, bot, its owner, handle, started_by, fix_checks, tracking)
     type Waking = (String, String, String, String, String, i64, Option<String>);
     let sessions: Vec<Waking> = c.query(
@@ -332,7 +336,7 @@ pub(crate) fn on_check(c: &Conn<'_>, change_id: &str, head: &str, name: &str, st
         params![repo_id, change_id, branch, head],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
     )?;
-    let mut wake = Vec::new();
+    let (mut wake, mut kept) = (Vec::new(), Vec::new());
     for (session, bot_id, owner_id, handle, started_by, fix_checks, _) in sessions {
         c.execute("UPDATE bot_sessions SET change_id = ? WHERE id = ? AND change_id IS NULL", params![change_id, session])?;
         if status == CheckStatus::Success {
@@ -359,10 +363,7 @@ pub(crate) fn on_check(c: &Conn<'_>, change_id: &str, head: &str, name: &str, st
             let last: String = last.chars().take(300).collect();
             let text = format!("I couldn't get `{name}` green after {CHECK_TRIES} tries. Last error: {last}");
             let payload = json!({ "title": format!("@{handle} is blocked on `{name}`"), "body": text, "options": [], "data": { "check": name, "change": change_id, "head": head } });
-            c.execute(
-                "INSERT INTO bot_requests (id, session_id, kind, for_user, payload, key, created_at) VALUES (?, ?, 'blocked', ?, ?, ?, ?) ON CONFLICT (key) DO NOTHING",
-                params![new_id("brq"), session, started_by, payload.to_string(), format!("blocked:{session}:{name}:{head}"), at],
-            )?;
+            kept.extend(super::requests::open(c, promised, &session, None, "blocked", Some(&started_by), &payload, None, None, &format!("blocked:{session}:{name}:{head}"))?);
             wake.push(owner_id);
             continue;
         }
@@ -391,9 +392,10 @@ pub(crate) fn on_check(c: &Conn<'_>, change_id: &str, head: &str, name: &str, st
             params![owner_id, bot_id, key, json!({ "session": session, "turn": turn, "check": name }).to_string(), at],
         )?;
         c.execute("UPDATE bot_sessions SET updated_at = ? WHERE id = ?", params![at, session])?;
+        kept.extend(super::events::turn(c, promised, &session, "turn.queued", Some(&turn))?);
         wake.push(owner_id);
     }
-    Ok(wake)
+    Ok((wake, kept))
 }
 
 /// The end of `text`, at most `max` bytes, cut on a character.

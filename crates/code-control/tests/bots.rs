@@ -86,6 +86,7 @@ async fn world() -> World {
     let (s, v) = w.a.req("POST", "/v1/code/agents/acme/bots", Some(body), A).await;
     assert_eq!(s, StatusCode::CREATED, "{v}");
     assert_eq!((v["handle"].as_str(), v["personal"].as_bool(), v["instructions_rev"].as_i64(), v["display"].as_str()), (Some("rev"), Some(false), Some(1), Some("done")), "{v}");
+    assert!(v["usd_month"].as_f64().is_some_and(|u| u == 0.0 && u.is_sign_positive()), "nothing spent is $0.00, never -$0.00: {v}");
     w
 }
 
@@ -186,6 +187,12 @@ async fn a_bots_rights_are_the_least_of_its_own_and_its_askers() {
     assert_eq!(w.as_person("bo", "PATCH", "/v1/code/agents/acme/bots/rev", Some(json!({ "role": "x" }))).await.0, StatusCode::FORBIDDEN);
     assert_eq!(w.as_person("bo", "GET", "/v1/code/agents/acme/bots/rev", None).await.0, StatusCode::OK);
     assert_eq!(w.as_person("bo", "GET", "/v1/code/agents/ana/bots", None).await.0, StatusCode::NOT_FOUND, "not his");
+    // Her bot is hers to pause and resume; Bo can't.
+    assert_eq!(w.as_person("bo", "POST", "/v1/code/agents/ana/bots/scribe/pause", None).await.0, StatusCode::NOT_FOUND);
+    let (s, v) = w.as_person("ana", "POST", "/v1/code/agents/ana/bots/scribe/pause", None).await;
+    assert_eq!((s, v["state"].as_str()), (StatusCode::OK, Some("paused")), "{v}");
+    let (s, v) = w.as_person("ana", "POST", "/v1/code/agents/ana/bots/scribe/resume", None).await;
+    assert_eq!((s, v["state"].as_str()), (StatusCode::OK, Some("active")), "{v}");
 }
 
 /// §4.1: a token named `agent:<x>` is a bot's: made only when the bot exists (400 `no_bot`),
@@ -274,6 +281,17 @@ async fn a_writers_mention_acks_in_its_own_request() {
     assert_eq!(w.as_person("bo", "PATCH", &one, Some(json!({ "body": "mine now" }))).await.0, StatusCode::FORBIDDEN);
     let (s, e) = w.as_person("ana", "PATCH", &one, Some(json!({ "body": "also the lint, please" }))).await;
     assert_eq!((s, e["body"].as_str(), e["edited_at"].is_i64()), (StatusCode::OK, Some("also the lint, please"), true), "{e}");
+
+    // A chat with it (in acme/web, which bo reads) is nobody else's: its public page shows the
+    // change and the issue only.
+    let chat = json!({ "subject": { "kind": "chat" }, "message": "hi", "key": "chat-1" });
+    assert_eq!(w.as_person("ana", "POST", "/v1/code/agents/acme/bots/rev/sessions", Some(chat)).await.0, StatusCode::CREATED);
+    let (_, did) = w.as_person("bo", "GET", "/v1/code/owners/acme/bots/rev/activity", None).await;
+    let mut kinds: Vec<&str> = did.as_array().unwrap().iter().map(|a| a["subject"]["kind"].as_str().unwrap()).collect();
+    kinds.sort();
+    assert_eq!(kinds, ["change", "work"], "{did}");
+    let (_, seen) = w.as_person("bo", "GET", "/v1/code/owners/acme/bots/rev", None).await;
+    assert_eq!(seen["stats"]["sessions"].as_i64(), Some(2), "{seen}");
 }
 
 /// §7.2: a reader's mention, a mention of a bot that can't act in the repo and a mention of
@@ -296,6 +314,14 @@ async fn a_readers_mention_starts_nothing() {
     assert_eq!(w.as_person("bo", "GET", &path, None).await.1.as_array().unwrap().len(), 1);
     assert_eq!(w.a.req("POST", &path, Some(json!({ "body": "hi" })), None).await.0, StatusCode::NOT_FOUND, "a private repo's change is nobody's to see");
     assert_eq!(w.a.req("POST", &path, Some(json!({ "body": "hi" })), A).await.0, StatusCode::FORBIDDEN);
+    // An author posts at most 10 comments a minute on a subject; a key already used still answers.
+    for i in 1..10 {
+        assert_eq!(w.as_person("bo", "POST", &path, Some(json!({ "body": format!("note {i}"), "key": format!("k{i}") }))).await.0, StatusCode::CREATED);
+    }
+    let (s, e) = w.as_person("bo", "POST", &path, Some(json!({ "body": "one more" }))).await;
+    assert_eq!((s, e["code"].as_str()), (StatusCode::TOO_MANY_REQUESTS, Some("too_many_comments")), "{e}");
+    assert_eq!(w.as_person("bo", "POST", &path, Some(json!({ "body": "note 1", "key": "k1" }))).await.0, StatusCode::OK, "the same post again");
+    assert_eq!(w.as_person("ana", "POST", &path, Some(json!({ "body": "mine" }))).await.0, StatusCode::CREATED, "another author's own count");
 }
 
 // ── slice 3: turns on a daemon ──
@@ -370,7 +396,10 @@ impl Home {
         let seq = Arc::new(AtomicU64::new(10));
         let pool: Arc<Mutex<Option<agent_proto::PoolStatus>>> = Arc::default();
         let home = Home { machine: machine.clone(), commands: commands.clone(), out: out.clone(), seq: seq.clone(), pool: pool.clone() };
-        send(&out, &seq, vec![json!({ "kind": "project", "id": "prj_web", "name": "web", "path": "/src/web", "repo": { "owner": "acme", "repo": "web" }, "created_at": 1, "updated_at": 1 })]);
+        // acme's machines have acme/web checked out; anyone else's clones it when asked.
+        if owner == "acme" {
+            send(&out, &seq, vec![json!({ "kind": "project", "id": "prj_web", "name": "web", "path": "/src/web", "repo": { "owner": "acme", "repo": "web" }, "created_at": 1, "updated_at": 1 })]);
+        }
         tokio::spawn(async move {
             // Each thread's runs so far.
             let mut runs: BTreeMap<String, u32> = BTreeMap::new();
@@ -390,7 +419,7 @@ impl Home {
                             continue;
                         };
                         commands.lock().unwrap().push((id.clone(), (*command).clone()));
-                        let n = commands.lock().unwrap().len();
+                        let n = commands.lock().unwrap().iter().filter(|(_, c)| matches!(c, Command::BotStart { .. })).count();
                         let reply = match &*command {
                             Command::BotStart { thread, .. } => {
                                 let t = thread.as_ref().map_or_else(|| format!("thr_bot{n}"), |t| t.0.clone());
@@ -404,6 +433,11 @@ impl Home {
                                 let r = format!("run_{}_{k}", thread.0);
                                 send(&out, &seq, vec![run_json(&r, &thread.0, k, "interrupted"), thread_json(&thread.0, "idle", None, k)]);
                                 Reply::Ok
+                            }
+                            Command::ProjectAdd { clone: Some(r), .. } => {
+                                let id = format!("prj_{}", r.repo);
+                                send(&out, &seq, vec![json!({ "kind": "project", "id": id, "name": r.repo, "path": format!("/src/{}", r.repo), "repo": r, "created_at": 1, "updated_at": 1 })]);
+                                Reply::Created { id }
                             }
                             Command::PoolSetup { .. } | Command::PoolStatus {} => match pool.lock().unwrap().clone() {
                                 Some(s) => Reply::PoolStatus(s),
@@ -522,6 +556,7 @@ impl World {
 #[tokio::test]
 async fn a_mention_runs_a_turn_on_the_fake_provider_and_reports() {
     let w = world().await;
+    let mut feed = w.a.code.subscribe();
     w.a.code.automations.set_tick(std::time::Duration::from_millis(50));
     let url = w.a.serve().await;
     let home = Home::start(&w, &url).await;
@@ -579,6 +614,17 @@ async fn a_mention_runs_a_turn_on_the_fake_provider_and_reports() {
     home.finish(thread, 2, "completed");
     let v = w.session_until(&session, "the second turn done", |v| v["turns"][1]["state"] == "done").await;
     assert_eq!((v["open"].as_bool(), v["display"].as_str(), v["live"].clone()), (Some(true), Some("done"), Value::Null), "{v}");
+    // The repo's feed (and its webhooks) heard each step as a `bot` event, the state it made.
+    let mut actions = Vec::new();
+    while let Ok(e) = feed.try_recv() {
+        if e.kind == "bot" && e.data["session"]["id"] == session.as_str() && e.data["action"] != "turn.held" {
+            if e.data["action"] == "turn.finished" && actions.iter().all(|a| a != "turn.finished") {
+                assert_eq!((e.data["turn"]["state"].as_str(), e.data["turn"]["message"].as_str()), (Some("done"), Some("@rev the retry test is flaky, can you look?")), "{}", e.data);
+            }
+            actions.push(e.data["action"].as_str().unwrap().to_string());
+        }
+    }
+    assert_eq!(actions, ["session.opened", "turn.started", "turn.queued", "turn.finished", "turn.started", "turn.finished"]);
 }
 
 /// §5.9: a writer's `@rev stop` stops the session: the running turn is interrupted on the home
@@ -600,10 +646,10 @@ async fn stop_interrupts_and_says_what_was_kept() {
     assert_eq!((s, stop["acks"].clone()), (StatusCode::CREATED, json!([])), "a stop starts no turn: {stop}");
     let (id, cmd) = home.nth("run.interrupt", 1).await;
     assert_eq!((id, matches!(cmd, Command::RunInterrupt { ref thread } if thread.0 == "thr_bot1")), (format!("bot_stop_{turn}"), true));
-    let t = w.tracking_until(&change, "Stopped by @ana at").await;
+    let t = w.tracking_until(&change, "Stopped by @ana.").await;
     assert!(t["body"].as_str().unwrap().ends_with("Nothing was pushed."), "{t}");
     let v = w.session_until(&session, "stopped", |v| v["turns"][0]["state"] == "stopped").await;
-    assert_eq!((v["open"].as_bool(), v["ended"].as_str(), v["display"].as_str()), (Some(false), Some("stopped"), Some("done")), "{v}");
+    assert_eq!((v["open"].as_bool(), v["ended"].as_str(), v["display"].as_str()), (Some(false), Some("stopped"), Some("stopped")), "{v}");
     let changed = &v["turns"][0]["report"]["changed"];
     assert_eq!((changed["pushed"].as_bool(), changed["commits"].as_u64()), (Some(false), Some(0)), "what it kept: {v}");
     assert!(changed["branch"].as_str().is_some_and(|b| b.starts_with("bot/rev/")), "{v}");
@@ -855,6 +901,10 @@ async fn every_turn_records_the_setting_that_chose_its_credential() {
             w.session_until(&session, "stopped", |v| v["turns"][0]["state"] == "stopped").await;
         } else {
             assert_eq!((t["reason"].as_str(), v["display"].as_str()), (Some("no_pool"), Some("blocked")), "{v}");
+            // Stopped while held: its words are the stop's, not the hold's.
+            assert_eq!(w.as_person("ana", "POST", &format!("{bot}/sessions/{session}/stop"), Some(json!({}))).await.0, StatusCode::OK);
+            let v = w.session_until(&session, "stopped", |v| v["turns"][0]["state"] == "stopped").await;
+            assert_eq!(v["turns"][0]["reason_text"].as_str(), Some("Stopped by @ana."), "{v}");
         }
     }
     assert_eq!(w.a.req("PUT", "/v1/code/agents/acme/bots/settings", Some(json!({ "default_credential": "pool" })), A).await.1["code"].as_str(), Some("no_pool"));
@@ -864,6 +914,17 @@ async fn every_turn_records_the_setting_that_chose_its_credential() {
     for case in [("owner_plan", "bot.credential"), ("asker_plan", "owner.default_credential"), ("endpoint", "owner.default_credential"), ("pool", "bot.credential")] {
         assert!(said.contains(&case), "{case:?}: {log}");
     }
+    // Ana's own machine had no checkout of acme/web: the turn on her plan cloned it there, with a
+    // grant for that one repo (her machine isn't acme's).
+    let cloned = ana.sent("project.add");
+    assert!(matches!(&cloned[..], [(_, Command::ProjectAdd { clone: Some(r), .. })] if r.owner == "acme" && r.repo == "web"), "{cloned:?}");
+    // The owner's log names each row's bot, and an access change names its repos.
+    assert!(w.a.req("PUT", &format!("{bot}/access"), Some(json!([{ "repo": "acme/web", "level": "write" }])), A).await.0.is_success());
+    let (_, log) = w.a.req("GET", "/v1/code/agents/acme/bots/audit", None, A).await;
+    let access = log.as_array().unwrap().iter().find(|e| e["action"] == "access").unwrap();
+    assert_eq!((access["bot"].as_str(), access["detail"]["repos"][0]["repo"].as_str()), (Some("@rev"), Some("acme/web")), "{access}");
+    let settings = log.as_array().unwrap().iter().find(|e| e["action"] == "settings").unwrap();
+    assert!(settings["bot"].is_null(), "the owner's own row: {settings}");
 }
 
 /// §5.6: a teammate who mentions a member's own bot doesn't spend the member's plan unasked. The
@@ -1099,8 +1160,8 @@ async fn unattended_turns_wait_at_80_percent_until_the_reset() {
     let t = &v["turns"][1];
     assert_eq!((t["state"].as_str(), t["resume_at"].as_i64()), (Some("held"), Some((resets / 1000) as i64)), "{v}");
     let said = "plan is at 82% of its 5-hour window, and work no one is waiting for stops at 80%.";
-    assert!(t["reason_text"].as_str().is_some_and(|r| r.starts_with("until ") && r.ends_with(&format!("@acme's Claude {said}"))), "{v}");
-    let tracking = w.tracking_until(&change, "Waiting until ").await;
+    assert!(t["reason_text"].as_str().is_some_and(|r| r.starts_with("until the window resets: ") && r.ends_with(&format!("@acme's Claude {said}"))), "{v}");
+    let tracking = w.tracking_until(&change, "Waiting until the window resets: ").await;
     assert!(tracking["body"].as_str().unwrap().ends_with(said), "{tracking}");
     assert_eq!(home.sent("bot.start").len(), 1, "held, not started");
     // The window resets: the turn runs.
@@ -1108,6 +1169,34 @@ async fn unattended_turns_wait_at_80_percent_until_the_reset() {
     let v = w.session_until(&session, "the check turn running", |v| v["turns"][1]["state"] == "running").await;
     assert_eq!((v["turns"][1]["reason"].clone(), v["turns"][1]["resume_at"].clone()), (Value::Null, Value::Null), "{v}");
     assert!(code_control::db::now_ms() as u64 >= resets, "not before the reset");
+}
+
+/// §5.8, 2: a turn whose CLI stops on the plan's limit ends `plan_limit`, saying so, and the
+/// same ask carries on in a turn held until the limit resets (when the CLI said), on the same
+/// thread.
+#[tokio::test]
+async fn a_plan_limit_mid_turn_carries_on_after_the_reset() {
+    let w = world().await;
+    w.a.code.automations.set_tick(std::time::Duration::from_millis(50));
+    let url = w.a.serve().await;
+    let home = Home::start(&w, &url).await;
+    let (change, session) = w.mention("ana", "@rev make the retry test pass").await;
+    home.nth("bot.start", 1).await;
+    let resets = code_control::db::now_ms() + 5_000;
+    let mut run = run_json("run_thr_bot1_1", "thr_bot1", 1, "failed");
+    run["error"] = json!("Claude usage limit reached. Send the message again once the limit resets.");
+    run["limit"] = json!({ "resets_at": resets });
+    send(&home.out, &home.seq, vec![run, thread_json("thr_bot1", "idle", None, 1)]);
+    let v = w.session_until(&session, "the limit held", |v| v["turns"][1]["state"] == "held").await;
+    let (ended, next) = (&v["turns"][0], &v["turns"][1]);
+    assert_eq!((ended["state"].as_str(), ended["reason"].as_str()), (Some("failed"), Some("plan_limit")), "{v}");
+    assert_eq!(ended["reason_text"].as_str(), Some("Stopped: I hit @acme's Claude plan's limit. I'll carry on when it resets."), "{v}");
+    assert_eq!((next["reason"].as_str(), next["resume_at"].as_i64(), next["origin"].as_str(), v["open"].as_bool()), (Some("plan_limit"), Some(resets / 1000), Some("mention"), Some(true)), "{v}");
+    w.tracking_until(&change, "Waiting until the limit resets: I hit @acme's Claude plan's limit.").await;
+    let (_, thread, prompt, _, _) = started(&home.nth("bot.start", 2).await);
+    assert!(code_control::db::now_ms() >= resets - 1000, "not before the reset");
+    assert_eq!(thread.as_deref(), Some("thr_bot1"), "the same conversation");
+    assert!(prompt.contains("the plan's limit"), "{prompt}");
 }
 
 /// §7.4: on a key, a turn's estimate (at least $0.50) is reserved in the write that checks the
@@ -1136,7 +1225,7 @@ async fn money_is_reserved_before_dispatch() {
     let month = chrono::Utc::now().format("%B").to_string();
     assert_eq!(
         (v["turns"][0]["state"].as_str(), v["turns"][0]["reason_text"].as_str()),
-        (Some("held"), Some(format!("@rev has used its $0.75 for {month}. An admin can raise it in @rev → Budget.").as_str())),
+        (Some("held"), Some(format!("@rev's next turn (about $0.50) doesn't fit in what's left of its $0.75 for {month}: $0.25. An admin can raise it in @rev → Budget.").as_str())),
         "{v}"
     );
     let turn2 = v["turns"][0]["id"].as_str().unwrap().to_string();
@@ -1233,6 +1322,7 @@ fn pool_status(state: agent_proto::PoolAccountState) -> agent_proto::PoolStatus 
 /// (`pool_limited`), or runs on the pool's key when it falls back; with one ready it runs on the
 /// bot's home with the pool's URL and a client key sealed to that home. Ana's account is hers to
 /// add and cap; once she's out of acme it's deleted from the pool before the next pool turn.
+/// Deleting the pool leaves a notice on acme's and on the member's whose account was in it.
 #[tokio::test]
 async fn pool_turns_hold_when_every_account_is_limited() {
     let w = world().await;
@@ -1309,6 +1399,18 @@ async fn pool_turns_hold_when_every_account_is_limited() {
     assert!(matches!(&gone, Command::PoolAccountRemove { account } if account == "claude-ana.json"), "{gone:?}");
     let (_, p) = w.a.req("GET", pool, None, A).await;
     assert_eq!(p["accounts"], json!([]), "{p}");
+
+    // Bo adds their account, then the pool is deleted: acme's admins and Bo are told, Ana isn't.
+    let (_, si) = w.as_person("bo", "POST", &format!("{pool}/signins"), Some(json!({ "provider": "claude" }))).await;
+    let (s, done) = w.as_person("bo", "POST", &format!("{pool}/signins/{}/finish", si["id"].as_str().unwrap()), Some(json!({ "sealed": a_box() }))).await;
+    assert_eq!((s, done["account"]["member"].as_str()), (StatusCode::OK, Some("bo")), "{done}");
+    assert_eq!(w.a.req("DELETE", pool, None, A).await.0, StatusCode::NO_CONTENT);
+    assert!(matches!(host.nth("pool.remove", 1).await.1, Command::PoolRemove {}));
+    let (_, org) = w.a.req("GET", "/v1/code/agents/acme/automations/notices", None, A).await;
+    assert_eq!((org[0]["title"].as_str(), org[0]["level"].as_str()), (Some("@acme's pool was deleted"), Some("warning")), "{org}");
+    let (_, bos) = w.as_person("bo", "GET", "/v1/code/agents/bo/automations/notices", None).await;
+    assert!(bos[0]["body"].as_str().is_some_and(|b| b.contains("your account's sign-in on it went with it")), "{bos}");
+    assert_eq!(w.as_person("ana", "GET", "/v1/code/agents/ana/automations/notices", None).await.1, json!([]));
 }
 
 impl World {
@@ -1387,9 +1489,16 @@ async fn a_lead_cannot_publish_code() {
     let (s, e) = w.a.req("POST", &format!("/v1/code/agents/acme/machines/{}/commands", home.machine), Some(clone), t).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{e}");
     assert!(home.sent("project.add").is_empty(), "nothing reached the home");
-    // It plans: v1 asks Ana, who answers for the goal.
+    // It plans: v1 asks Ana, who answers for the goal. The lead's cap on a goal's issues is an
+    // admin's setting, read when it plans.
     let plan = json!({ "text": "Two parts.", "budget_usd": 5.0, "base_rev": 0,
         "children": [{ "title": "IdP config", "bot": "rev", "acceptance": ["login works"] }, { "title": "Login button", "bot": "rev", "after": [1] }] });
+    let cap = |n: i64| json!({ "budget": { "goal_children": n } });
+    let (_, b) = w.a.req("PATCH", "/v1/code/agents/acme/bots/lead", Some(cap(1)), A).await;
+    assert_eq!(b["budget"]["goal_children"].as_i64(), Some(1), "{b}");
+    let (s, e) = w.a.req("PUT", &format!("/v1/code/work/{goal}/plan"), Some(plan.clone()), t).await;
+    assert_eq!((s, e["code"].as_str()), (StatusCode::TOO_MANY_REQUESTS, Some("cap")), "{e}");
+    assert_eq!(w.a.req("PATCH", "/v1/code/agents/acme/bots/lead", Some(cap(2)), A).await.0, StatusCode::OK);
     let (s, v) = w.a.req("PUT", &format!("/v1/code/work/{goal}/plan"), Some(plan.clone()), t).await;
     assert_eq!((s, v["rev"].as_i64(), v["written_by"].as_str(), v["children"][1]["after"].clone()), (StatusCode::OK, Some(1), Some("lead"), json!([1])), "{v}");
     let (s, e) = w.a.req("PUT", &format!("/v1/code/work/{goal}/plan"), Some(plan), t).await;
@@ -1432,6 +1541,18 @@ async fn the_sweep_wakes_a_lead_only_when_its_subtree_changed() {
     lead_report(token).await;
     home.finish(&thread, 1, "completed");
     w.bot_session_until("acme/lead", &session, "the planning turn ends", |v| v["turns"][0]["state"] == "done").await;
+    // The goal's tracking comment is its living status: the plan card on top, the turn under it.
+    let card = || {
+        let w = &w;
+        let goal = goal.clone();
+        async move {
+            let (_, list) = w.as_person("ana", "GET", &format!("/v1/code/work/{goal}/comments"), None).await;
+            list.as_array().unwrap().iter().find(|c| c["tracking"] == true).unwrap()["body"].as_str().unwrap().to_string()
+        }
+    };
+    let body = card().await;
+    let (top, under) = body.split_once("\n\n---\n\n").expect("a card");
+    assert!(top.ends_with(" · plan v1 waits for approval\n\n- IdP config (@rev)\n- Login button (@rev)") && under.starts_with("Done in "), "{body}");
     // Ana approves through the plan request: the lead's next turn breaks it down.
     let req = w.goal(&goal).await["request"]["id"].as_str().unwrap().to_string();
     let (s, v) = w.as_person("ana", "POST", &format!("/v1/code/agents/acme/bots/requests/{req}/answer"), Some(json!({ "option": "approve" }))).await;
@@ -1478,6 +1599,14 @@ async fn the_sweep_wakes_a_lead_only_when_its_subtree_changed() {
     let g = w.goal(&goal).await;
     assert_eq!((g["state"].as_str(), g["children"][1]["blocked_by"].clone(), g["children"][1]["after"].clone()), (Some("running"), json!([kids[0].1]), json!([kids[0].1])), "{g}");
     assert!(g["digest"].as_str().is_some_and(|d| d.starts_with("0 of 2 done · 1 blocked")), "{g}");
+    let body = card().await;
+    assert!(body.contains(" · plan v1, approved by @ana · 0 of 2 done · 1 blocked") && body.contains(&format!("\n- #{} Login button: Waiting for #{}.", kids[1].1, kids[0].1)), "{body}");
+    // §5.7, 9: Ana's day: the goal, where it is, and the sessions that moved.
+    let (s, d) = w.as_person("ana", "GET", "/v1/code/bots/digest", None).await;
+    let g = &d["goals"][0];
+    assert_eq!((s, g["owner"].as_str(), g["done"].as_u64(), g["total"].as_u64(), g["blocked"][0]["number"].as_u64()), (StatusCode::OK, Some("acme"), Some(0), Some(2), Some(kids[1].1)), "{d}");
+    assert!(d["sessions"].as_array().unwrap().iter().any(|x| x["id"] == session.as_str()), "{d}");
+    assert_eq!(w.as_person("ana", "GET", "/v1/code/bots/digest?date=2001-01-01", None).await.1["sessions"], json!([]), "another day");
     // An issue moves: the lead hears once.
     assert_eq!(w.as_person("ana", "PATCH", &format!("/v1/code/work/{}", kids[0].0), Some(json!({ "state": "review" }))).await.0, StatusCode::OK);
     w.a.code.bots_sweep("acme").await.unwrap();
@@ -1569,6 +1698,21 @@ async fn a_child_is_done_only_landed_green_and_reviewed() {
     assert!(g["children"][1]["digest"].as_str().is_some_and(|d| d.contains("green `test` at the landed head")), "{g}");
     status(at[1].clone(), "success").await;
     assert_eq!(w.goal(&goal).await["children"][1]["done"].as_bool(), Some(true));
+    // §5.7, 8: with the first taken out of the goal every issue is done, and at the last landing
+    // roll checks the goal's criteria that name a check, telling the lead.
+    let acceptance = json!([{ "text": "Sign-in works", "check": "e2e" }, { "text": "Docs say how" }]);
+    assert_eq!(w.as_person("ana", "PATCH", &format!("/v1/code/work/{goal}"), Some(json!({ "acceptance": acceptance }))).await.0, StatusCode::OK);
+    let (s, v) = w.as_person("ana", "PATCH", &format!("/v1/code/work/{}", kids[0]), Some(json!({ "parent_id": null }))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, v) = w.a.req("POST", &format!("/v1/code/repos/acme/web/statuses/{}", at[1]), Some(json!({ "context": "e2e", "state": "success" })), A).await;
+    assert!(s.is_success(), "{v}");
+    w.a.code.bots_sweep("acme").await.unwrap();
+    let told: String = w.a.code.db.sql().query_row(
+        "SELECT t.message FROM bot_turns t JOIN bot_sessions s ON s.id = t.session_id JOIN bots b ON b.id = s.bot_id WHERE b.handle = 'lead' AND t.origin = 'sweep' ORDER BY t.created_at DESC LIMIT 1",
+        code_sql::params![],
+        |r| r.get(0),
+    ).unwrap();
+    assert!(told.starts_with("Every issue of goal") && told.contains("- Sign-in works (`e2e`): met: it's green at ") && !told.contains("Docs say how ("), "{told}");
 }
 
 /// §7.4: a goal's turns on a key count against its approved plan's budget first. Approving sets the
@@ -1600,6 +1744,98 @@ async fn a_goals_turns_hold_at_its_budget() {
     assert_eq!(set_aside, 0.6);
     let v = w.bot_session_until("acme/lead", &session, "the next turn holds on the goal's budget", |v| v["turns"][1]["reason"] == "budget").await;
     let number = w.goal(&goal).await["work"]["number"].as_u64().unwrap();
-    assert_eq!(v["turns"][1]["reason_text"].as_str(), Some(format!("Goal #{number} has used its $0.60. Approving a plan with a bigger budget lets its work go on.").as_str()), "{v}");
+    let said = v["turns"][1]["reason_text"].as_str().unwrap();
+    let (head, tail) = (format!("Goal #{number}'s next turn (about $0.50) doesn't fit in what's left of its $0.60: $"), ". Approving a plan with a bigger budget lets its work go on.");
+    assert!(said.starts_with(&head) && said.ends_with(tail), "{v}");
     assert_eq!(home.sent("bot.start").len(), 1, "it never started");
+}
+
+// ── slice 11: more ways in ──
+
+impl World {
+    /// `user` writes acme's repos and manages acme (an admin), from their next request on.
+    fn admin(&self, user: &str, manages: bool) {
+        let orgs = Orgs(Arc::new(BTreeMap::from([(self.acme.clone(), OrgAccess { repos: Some(RepoPermission::Write), manages })])));
+        self.reach.by_user.lock().unwrap().insert(format!("usr_{user}"), orgs);
+    }
+}
+
+/// §11, "a schedule": an admin's scheduled ask runs on the engine's own cron trigger as a chat of
+/// its own, unattended, its words the maker's and its rights theirs (never more often than every
+/// 15 minutes; Run now with a key answers one session); its runs aren't the owner's automations.
+/// When its maker can no longer change the bot, it turns itself off saying so and asks nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scheduled_ask_runs_unattended_within_its_makers_rights() {
+    let w = world().await;
+    w.a.code.automations.set_tick(std::time::Duration::from_millis(50));
+    let url = w.a.serve().await;
+    let home = Home::start(&w, &url).await;
+    w.admin("ana", true);
+    let path = "/v1/code/agents/acme/bots/rev/schedules";
+    let (s, v) = w.as_person("ana", "POST", path, Some(json!({ "message": "Summarise yesterday's changes.", "cron": "*/5 * * * *", "timezone": "UTC" }))).await;
+    assert_eq!((s, v["error"].as_str().is_some()), (StatusCode::BAD_REQUEST, true), "too often: {v}");
+    let body = json!({ "message": "Summarise yesterday's changes.", "cron": "0 9 * * *", "timezone": "Europe/Budapest", "enabled": true });
+    let (s, sched) = w.as_person("ana", "POST", path, Some(body)).await;
+    assert_eq!(s, StatusCode::CREATED, "{sched}");
+    let id = sched["id"].as_str().unwrap().to_string();
+    assert_eq!((sched["created_by"].as_str(), sched["enabled"].as_bool(), sched["next_run_at"].is_i64(), sched["last"].clone()), (Some("ana"), Some(true), true, Value::Null), "{sched}");
+    assert_eq!(w.as_person("bo", "POST", &format!("{path}/{id}/run"), Some(json!({ "key": "k" }))).await.0, StatusCode::FORBIDDEN, "a reader runs nothing");
+    // Run now: a chat of its own, one unattended turn within Ana's rights, her words not fenced.
+    let (s, session) = w.as_person("ana", "POST", &format!("{path}/{id}/run"), Some(json!({ "key": "now-1" }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{session}");
+    let t = &session["turns"][0];
+    assert_eq!(
+        (session["subject"]["kind"].as_str(), t["origin"].as_str(), t["attended"].as_bool(), t["asked_by"].clone(), t["principal"].as_str()),
+        (Some("chat"), Some("schedule"), Some(false), Value::Null, Some("ana")),
+        "{session}"
+    );
+    let (_, _, prompt, _, _) = started(&home.nth("bot.start", 1).await);
+    assert!(prompt.contains("@ana set this up to run on a schedule") && prompt.contains("## What @ana asks (they may summon you)\n\nSummarise yesterday's changes."), "{prompt}");
+    let (s, again) = w.as_person("ana", "POST", &format!("{path}/{id}/run"), Some(json!({ "key": "now-1" }))).await;
+    assert_eq!((s, again["id"].clone()), (StatusCode::OK, session["id"].clone()), "the same key, the same session");
+    // The engine's cron trigger fires it.
+    w.a.code.db.sql().execute("UPDATE automations SET next_at = ? WHERE id = ?", code_sql::params![code_control::db::now_ms(), format!("aut_{id}")]).unwrap();
+    home.nth("bot.start", 2).await;
+    let (_, list) = w.as_person("ana", "GET", path, None).await;
+    let fired = list[0]["last"]["session"].as_str().unwrap().to_string();
+    assert_ne!(fired, session["id"].as_str().unwrap());
+    assert!(list[0]["next_run_at"].as_i64().unwrap() > code_control::db::now(), "the next slot: {list}");
+    let (_, autos) = w.a.req("GET", "/v1/code/agents/acme/automations", None, A).await;
+    assert_eq!(autos, json!([]), "a bot's schedules aren't the owner's automations");
+    // Ana is no longer an admin: the next firing asks nothing and turns the schedule off.
+    w.admin("ana", false);
+    w.a.code.db.sql().execute("UPDATE automations SET next_at = ? WHERE id = ?", code_sql::params![code_control::db::now_ms(), format!("aut_{id}")]).unwrap();
+    let deadline = tokio::time::Instant::now() + PATIENCE;
+    let off = loop {
+        let (_, list) = w.a.req("GET", path, None, A).await;
+        if list[0]["enabled"] == false {
+            break list[0].clone();
+        }
+        assert!(tokio::time::Instant::now() < deadline, "never turned off: {list}");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    assert_eq!((off["note"].as_str().map(|n| n.contains("@ana, who set it up, can no longer change @rev")), off["next_run_at"].clone()), (Some(true), Value::Null), "{off}");
+    assert_eq!(off["last"]["session"].as_str(), Some(fired.as_str()), "no new session");
+    assert_eq!(home.sent("bot.start").len(), 2);
+}
+
+#[tokio::test]
+async fn the_mention_list_offers_only_bots_the_caller_may_summon() {
+    let w = world().await;
+    let names = |v: &Value| v.as_array().unwrap().iter().map(|m| format!("{}:{}", m["kind"].as_str().unwrap(), m["name"].as_str().unwrap())).collect::<Vec<_>>();
+    // A writer: rev (which may act in web), then acme's people.
+    let (s, v) = w.as_person("ana", "GET", "/v1/code/repos/acme/web/mentionable", None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(names(&v), ["bot:rev", "person:ana", "person:bo"], "{v}");
+    assert_eq!((v[0]["busy"].as_u64(), v[0]["hold"].as_str(), v[0]["owner"].as_str()), (Some(0), None, Some("acme")), "{v}");
+    // `q` narrows it.
+    let (_, v) = w.as_person("ana", "GET", "/v1/code/repos/acme/web/mentionable?q=%40b", None).await;
+    assert_eq!(names(&v), ["person:bo"], "{v}");
+    // A reader's mention would start nothing: no bots, and no word of which.
+    let (_, v) = w.as_person("bo", "GET", "/v1/code/repos/acme/web/mentionable", None).await;
+    assert_eq!(names(&v), ["person:ana", "person:bo"], "{v}");
+    // A paused bot says why it would wait.
+    w.a.req("POST", "/v1/code/agents/acme/bots/rev/pause", None, A).await;
+    let (_, v) = w.as_person("ana", "GET", "/v1/code/repos/acme/web/mentionable?q=rev", None).await;
+    assert_eq!(v[0]["hold"].as_str(), Some("paused"), "{v}");
 }

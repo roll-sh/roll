@@ -80,16 +80,22 @@ fn subject_for(code: &Code, caller: &Caller, bot: &BotRow, a: &Asker, v: Option<
             }
             Ok((kind.to_string(), Some(sid), r))
         }
-        "chat" | "test" => {
-            // The repos it may write first, then by name.
-            let mut repos: Vec<(RepoRow, crate::RepoPermission)> = rights.repos.iter().filter_map(|(id, p)| code.db.repo_by_id(id).ok().flatten().map(|r| (r, *p))).collect();
-            repos.sort_by(|(a, pa), (b, pb)| pb.cmp(pa).then_with(|| a.full_name().cmp(&b.full_name())));
-            let repo = repos.into_iter().next().map(|(r, _)| r);
-            let r = repo.ok_or_else(|| cannot_summon(format!("@{} has no repo it may work in: an admin can give it access to one.", bot.handle)))?;
-            Ok((kind.to_string(), None, r))
-        }
+        "chat" | "test" => Ok((kind.to_string(), None, best_repo(code, bot, &rights)?)),
         _ => Err(Error::Invalid("subject.kind is chat, test, change or work".into())),
     }
+}
+
+/// A chat's repo: the bot's best within `rights` (the repos it may write first, then by name).
+fn best_repo(code: &Code, bot: &BotRow, rights: &super::BotCaller) -> Result<RepoRow> {
+    let mut repos: Vec<(RepoRow, crate::RepoPermission)> = rights.repos.iter().filter_map(|(id, p)| code.db.repo_by_id(id).ok().flatten().map(|r| (r, *p))).collect();
+    repos.sort_by(|(a, pa), (b, pb)| pb.cmp(pa).then_with(|| a.full_name().cmp(&b.full_name())));
+    repos.into_iter().next().map(|(r, _)| r).ok_or_else(|| cannot_summon(format!("@{} has no repo it may work in: {} can give it access to one.", bot.handle, code.fixer(&bot.owner_id, false))))
+}
+
+/// A chat's repo for a bot acting within `principal`'s rights now.
+pub(crate) fn chat_repo(code: &Code, bot: &BotRow, principal: &str) -> Result<RepoRow> {
+    let rights = code.bot_caller_with(bot.clone(), None, Some(principal.to_string()))?;
+    best_repo(code, bot, &rights)
 }
 
 fn message_of(b: &Value) -> Result<String> {
@@ -137,6 +143,81 @@ fn visible_session(code: &Code, caller: &Caller, owner: &str, handle: &str, id: 
     Ok((b, s, repo))
 }
 
+/// A new session and its first turn, as one write: its tracking comment on a change or an issue,
+/// the turn (keyed by its source, so the same key opens nothing twice) and its inbox row. The
+/// owner's engine is woken after it.
+pub(crate) struct Opening<'a> {
+    pub bot: &'a BotRow,
+    /// `chat`, `test`, `change` or `work`.
+    pub kind: &'a str,
+    /// The change's or issue's id; `None`: the session is its own subject (a chat).
+    pub subject: Option<&'a str>,
+    pub repo: &'a RepoRow,
+    /// `chat`, `schedule`, `webhook`, `slack`, `discord`.
+    pub origin: &'a str,
+    /// The asker (`own_…`, a bot's id); `None` when no one is waiting.
+    pub asked_by: Option<&'a str>,
+    pub principal: &'a str,
+    pub attended: bool,
+    pub message: &'a str,
+    pub model: Option<String>,
+    pub key: &'a str,
+}
+
+/// [`Opening`] done: the session's id, and whether it's new.
+pub(crate) fn open_session(code: &Code, o: &Opening<'_>) -> Result<(String, bool)> {
+    let (session, tracking, turn) = (new_id("bss"), new_id("cmt"), new_id("btn"));
+    let (bot, kind, r) = (o.bot, o.kind, o.repo);
+    let repo = r.full_name();
+    let made = code.db.sql().write(|c| -> Result<(String, bool, Vec<Kept>, Promises)> {
+        let mut promised = Promises::default();
+        if let Some(again) = c.query_row("SELECT session_id FROM bot_turns WHERE key = ?", [o.key], |r| r.get::<_, String>(0)).optional()? {
+            return Ok((again, false, vec![], promised));
+        }
+        let sid = o.subject.map_or_else(|| session.clone(), str::to_string);
+        if let Some(open) = c
+            .query_row("SELECT id FROM bot_sessions WHERE bot_id = ? AND subject_kind = ? AND subject_id = ? AND open = 1", params![bot.id, kind, sid], |r| r.get::<_, String>(0))
+            .optional()?
+        {
+            return Err(Error::Coded(409, "session_open", format!("@{} has an open session on this already: {open}. Message it instead.", bot.handle)));
+        }
+        let t = now();
+        c.execute(
+            "INSERT INTO bot_sessions (id, bot_id, subject_kind, subject_id, repo_id, started_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            params![session, bot.id, kind, sid, r.id, o.principal, t, t],
+        )?;
+        let mut kept = Vec::new();
+        if o.subject.is_some() {
+            c.execute(
+                "INSERT INTO comments (id, subject_kind, subject_id, repo_id, author, body, tracking, acks, created_at) VALUES (?, ?, ?, ?, ?, ?, 1, '[]', ?)",
+                params![tracking, kind, sid, r.id, bot.id, QUEUED, t],
+            )?;
+            c.execute("UPDATE bot_sessions SET tracking = ? WHERE id = ?", params![tracking, session])?;
+            let v = comment_value(&tracking, kind, &sid, &repo, bot_author(code, bot), QUEUED, true, json!([]), t, None);
+            let e = event("created", &v);
+            promised.promise(c, &r.id, "comment", &tracking, Some(&e))?;
+            kept.push(Kept::Comment(r.id.clone(), e));
+        }
+        c.execute(
+            "INSERT INTO bot_turns (id, session_id, seq, key, origin, asked_by, principal, attended, message, model, state, created_at) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, 'queued', ?)",
+            params![turn, session, o.key, o.origin, o.asked_by, o.principal, o.attended as i64, o.message, o.model, t],
+        )?;
+        c.execute(
+            "INSERT INTO bot_inbox (owner_id, bot_id, key, kind, payload, created_at) VALUES (?, ?, ?, 'chat', ?, ?) ON CONFLICT (key) DO NOTHING",
+            params![bot.owner_id, bot.id, o.key, json!({ "session": session, "turn": turn }).to_string(), t],
+        )?;
+        kept.extend(super::events::turn(c, &mut promised, &session, "session.opened", Some(&turn))?);
+        Ok((session.clone(), true, kept, promised))
+    })?;
+    let (id, new, kept, mut promised) = made;
+    if new {
+        emit_comments(code, &mut promised, kept);
+        code.wake_automations(&bot.owner_id);
+        code.push_bot_session(&id);
+    }
+    Ok((id, new))
+}
+
 /// `POST /v1/code/agents/{owner}/bots/{handle}/sessions` (`SessionCreate` → `Session`).
 pub(crate) async fn create(State(code): S, caller: Caller, Path((owner, handle)): Path<(String, String)>, Body(b): Body) -> Result<(StatusCode, Json<Value>)> {
     let o = member_owner(&code, &caller, &owner)?;
@@ -147,53 +228,20 @@ pub(crate) async fn create(State(code): S, caller: Caller, Path((owner, handle))
     let key = key_of(&b)?;
     let model = model_of(&b)?.or(bot.model.clone());
     let turn_key = format!("session:{}:{}:{key}", bot.id, a.by);
-    let (session, tracking, turn) = (new_id("bss"), new_id("cmt"), new_id("btn"));
-    let repo = r.full_name();
-    let mut promised = Promises::default();
-    let made = code.db.sql().write(|c| -> Result<(String, bool, Vec<Kept>)> {
-        if let Some(again) = c.query_row("SELECT session_id FROM bot_turns WHERE key = ?", [turn_key.as_str()], |r| r.get::<_, String>(0)).optional()? {
-            return Ok((again, false, vec![]));
-        }
-        let sid = subject.clone().unwrap_or_else(|| session.clone());
-        if let Some(open) = c
-            .query_row("SELECT id FROM bot_sessions WHERE bot_id = ? AND subject_kind = ? AND subject_id = ? AND open = 1", params![bot.id, kind, sid], |r| r.get::<_, String>(0))
-            .optional()?
-        {
-            return Err(Error::Coded(409, "session_open", format!("@{} has an open session on this already: {open}. Message it instead.", bot.handle)));
-        }
-        let t = now();
-        c.execute(
-            "INSERT INTO bot_sessions (id, bot_id, subject_kind, subject_id, repo_id, started_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            params![session, bot.id, kind, sid, r.id, a.principal, t, t],
-        )?;
-        let mut kept = Vec::new();
-        if subject.is_some() {
-            c.execute(
-                "INSERT INTO comments (id, subject_kind, subject_id, repo_id, author, body, tracking, acks, created_at) VALUES (?, ?, ?, ?, ?, ?, 1, '[]', ?)",
-                params![tracking, kind, sid, r.id, bot.id, QUEUED, t],
-            )?;
-            c.execute("UPDATE bot_sessions SET tracking = ? WHERE id = ?", params![tracking, session])?;
-            let v = comment_value(&tracking, &kind, &sid, &repo, bot_author(&code, &bot), QUEUED, true, json!([]), t, None);
-            let e = event("created", &v);
-            promised.promise(c, &r.id, "comment", &tracking, Some(&e))?;
-            kept.push((r.id.clone(), e));
-        }
-        c.execute(
-            "INSERT INTO bot_turns (id, session_id, seq, key, origin, asked_by, principal, attended, message, model, state, created_at) VALUES (?, ?, 1, ?, 'chat', ?, ?, ?, ?, ?, 'queued', ?)",
-            params![turn, session, turn_key, a.by, a.principal, a.attended as i64, message, model, t],
-        )?;
-        c.execute(
-            "INSERT INTO bot_inbox (owner_id, bot_id, key, kind, payload, created_at) VALUES (?, ?, ?, 'chat', ?, ?) ON CONFLICT (key) DO NOTHING",
-            params![bot.owner_id, bot.id, turn_key, json!({ "session": session, "turn": turn }).to_string(), t],
-        )?;
-        Ok((session.clone(), true, kept))
-    })?;
-    let (id, new, kept) = made;
-    if new {
-        emit_comments(&code, &mut promised, kept);
-        code.wake_automations(&bot.owner_id);
-        code.push_bot_session(&id);
-    }
+    let opening = Opening {
+        bot: &bot,
+        kind: &kind,
+        subject: subject.as_deref(),
+        repo: &r,
+        origin: "chat",
+        asked_by: Some(&a.by),
+        principal: &a.principal,
+        attended: a.attended,
+        message: &message,
+        model,
+        key: &turn_key,
+    };
+    let (id, new) = open_session(&code, &opening)?;
     let v = session_view(&code, &caller, &bot, &id)?.or(session_view(&code, &Caller::Admin, &bot, &id)?).ok_or_else(|| Error::NotFound(format!("session {id}")))?;
     Ok((if new { StatusCode::CREATED } else { StatusCode::OK }, Json(v)))
 }
@@ -216,9 +264,9 @@ pub(crate) async fn message(State(code): S, caller: Caller, Path((owner, handle,
     let model = model_of(&b)?.or(bot.model.clone());
     let turn_key = format!("message:{}:{}:{key}", s.id, a.by);
     let new_turn = new_id("btn");
-    let turn = code.db.sql().write(|c| -> Result<String> {
+    let (turn, kept, mut promised) = code.db.sql().write(|c| -> Result<(String, Vec<Kept>, Promises)> {
         if let Some(again) = c.query_row("SELECT id FROM bot_turns WHERE key = ?", [turn_key.as_str()], |r| r.get::<_, String>(0)).optional()? {
-            return Ok(again);
+            return Ok((again, vec![], Promises::default()));
         }
         let open: bool = c.query_row("SELECT open = 1 FROM bot_sessions WHERE id = ?", [s.id.as_str()], |r| r.get(0))?;
         if !open {
@@ -243,7 +291,7 @@ pub(crate) async fn message(State(code): S, caller: Caller, Path((owner, handle,
                 params![bot.owner_id, bot.id, format!("steer:{turn_key}"), json!({ "session": s.id, "turn": turn }).to_string(), t],
             )?;
             c.execute("UPDATE bot_sessions SET updated_at = ? WHERE id = ?", params![t, s.id])?;
-            return Ok(turn);
+            return Ok((turn, vec![], Promises::default()));
         }
         let seq: i64 = c.query_row("SELECT COALESCE(MAX(seq), 0) + 1 FROM bot_turns WHERE session_id = ?", [s.id.as_str()], |r| r.get(0))?;
         c.execute(
@@ -255,8 +303,11 @@ pub(crate) async fn message(State(code): S, caller: Caller, Path((owner, handle,
             params![bot.owner_id, bot.id, turn_key, json!({ "session": s.id, "turn": new_turn }).to_string(), t],
         )?;
         c.execute("UPDATE bot_sessions SET updated_at = ? WHERE id = ?", params![t, s.id])?;
-        Ok(new_turn.clone())
+        let mut promised = Promises::default();
+        let kept = super::events::turn(c, &mut promised, &s.id, "turn.queued", Some(&new_turn))?.into_iter().collect();
+        Ok((new_turn.clone(), kept, promised))
     })?;
+    emit_comments(&code, &mut promised, kept);
     code.wake_automations(&bot.owner_id);
     code.push_bot_session(&s.id);
     let v = turns_json(&code, &s.id, Some(&turn))?.into_iter().next().ok_or_else(|| Error::NotFound(format!("turn {turn}")))?;

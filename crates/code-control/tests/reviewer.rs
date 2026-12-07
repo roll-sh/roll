@@ -2400,6 +2400,9 @@ async fn a_bot_reviewer_never_approves() {
     let id = c["id"].as_str().unwrap();
     let reqs = ok(&t.a, "POST", &format!("/v1/code/changes/{id}/review-requests"), Some(json!({ "reviewer": "agent:rev", "required": true }))).await;
     assert_eq!((reqs[0]["reviewer"]["kind"].as_str(), reqs[0]["reviewer"]["name"].as_str(), reqs[0]["required"].as_bool()), (Some("agent"), Some("rev"), Some(true)), "{reqs}");
+    // Waited on as its bot, not as `agent:rev`.
+    let status = ok(&t.a, "GET", &format!("/v1/code/changes/{id}/review-status"), None).await;
+    assert_eq!(status["pending"][0]["bot"]["handle"].as_str(), Some("rev"), "{status}");
     let sessions = ok(&t.a, "GET", &format!("/v1/code/changes/{id}/bot-sessions"), None).await;
     let turn = &sessions[0]["turns"][0];
     assert_eq!((sessions.as_array().unwrap().len(), turn["origin"].as_str()), (1, Some("review")), "{sessions}");

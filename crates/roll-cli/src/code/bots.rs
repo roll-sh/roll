@@ -1,4 +1,4 @@
-//! `roll code bot list|create|show|edit|delete|ask|sessions|stop|instructions|memory|settings|pool`: an owner's bots over the HTTP
+//! `roll code bot list|create|show|edit|delete|ask|sessions|stop|instructions|memory|schedule|settings|pool`: an owner's bots over the HTTP
 //! API (docs/code/http-api.md, "Bots"; the design is docs/code/bots.md §11).
 
 use super::{Client, enc, pretty};
@@ -147,6 +147,14 @@ pub enum BotCmd {
         #[command(subcommand)]
         act: Option<MemoryCmd>,
     },
+    /// A bot's scheduled asks (§5.1): its schedules by default. Each run is an unattended turn
+    /// within the rights of the person who set it up, checked every time it runs.
+    Schedule {
+        /// owner/handle
+        bot: String,
+        #[command(subcommand)]
+        act: Option<ScheduleCmd>,
+    },
     /// An owner's bot settings (§3.1): how its bots pay, and its rules. `--set key=value` changes
     /// one (its admins), e.g. `--set default_credential=endpoint --set default_endpoint=ep`.
     Settings {
@@ -180,6 +188,47 @@ pub enum PoolCmd {
     Remove { id: String },
     /// Lend at most `percent` of each of your account's windows to the pool (1 to 100).
     Cap { id: String, percent: u8 },
+}
+
+#[derive(Subcommand)]
+pub enum ScheduleCmd {
+    /// Ask the bot `message` on a cron schedule (five fields, at least 15 minutes apart), e.g.
+    /// `add "0 9 * * 1-5" "triage new issues"`.
+    Add {
+        cron: String,
+        message: String,
+        /// An IANA timezone the cron reads in (default UTC).
+        #[arg(long)]
+        timezone: Option<String>,
+    },
+    /// Change one (`bsc_…`): you become the person it runs for.
+    Edit {
+        id: String,
+        #[arg(long)]
+        cron: Option<String>,
+        #[arg(long)]
+        message: Option<String>,
+        #[arg(long)]
+        timezone: Option<String>,
+        /// Turn it on (`true`) or off (`false`).
+        #[arg(long)]
+        enabled: Option<bool>,
+    },
+    /// Remove one (`bsc_…`).
+    Rm { id: String },
+    /// Run one now (`bsc_…`), and print the session it opened.
+    Run { id: String },
+}
+
+fn schedule_line(v: &Value) {
+    let next = match v["next_run_at"].as_i64().and_then(|at| chrono::DateTime::from_timestamp(at, 0)) {
+        Some(at) => format!("next {}", at.format("%Y-%m-%d %H:%M UTC")),
+        None => "off".to_string(),
+    };
+    println!("{}  {} {}  {next}  {}", s(&v["id"]), s(&v["cron"]), s(&v["timezone"]), s(&v["message"]).lines().next().unwrap_or_default());
+    if let Some(note) = v["note"].as_str() {
+        println!("  {note}");
+    }
 }
 
 #[derive(Subcommand)]
@@ -561,6 +610,46 @@ pub async fn bot(c: &Client<'_>, json_out: bool, cmd: BotCmd) -> anyhow::Result<
                     }
                     list.iter().for_each(memory_line);
                 }
+            }
+        }
+        BotCmd::Schedule { bot, act } => {
+            let p = format!("{}/schedules", path(&bot)?);
+            let v = match act {
+                None => c.get(&p).await?,
+                Some(ScheduleCmd::Add { cron, message, timezone }) => c.post(&p, json!({ "cron": cron, "message": message, "timezone": timezone.unwrap_or_else(|| "UTC".into()) })).await?,
+                Some(ScheduleCmd::Edit { id, cron, message, timezone, enabled }) => {
+                    let mut body = Map::new();
+                    for (k, v) in [("cron", cron.map(Value::from)), ("message", message.map(Value::from)), ("timezone", timezone.map(Value::from)), ("enabled", enabled.map(Value::from))] {
+                        if let Some(v) = v {
+                            body.insert(k.into(), v);
+                        }
+                    }
+                    c.call(Method::PATCH, &format!("{p}/{}", enc(&id)), Some(Value::Object(body))).await?
+                }
+                Some(ScheduleCmd::Rm { id }) => {
+                    c.call(Method::DELETE, &format!("{p}/{}", enc(&id)), None).await?;
+                    if json_out {
+                        return pretty(&json!({ "deleted": id }));
+                    }
+                    println!("removed {id}");
+                    return Ok(());
+                }
+                Some(ScheduleCmd::Run { id }) => {
+                    let v = c.post(&format!("{p}/{}/run", enc(&id)), json!({ "key": key() })).await?;
+                    if json_out {
+                        return pretty(&v);
+                    }
+                    session_line(&v);
+                    return Ok(());
+                }
+            };
+            if json_out {
+                return pretty(&v);
+            }
+            match v.as_array() {
+                Some(list) if list.is_empty() => println!("no schedules"),
+                Some(list) => list.iter().for_each(schedule_line),
+                None => schedule_line(&v),
             }
         }
         BotCmd::Settings { owner, set } => {

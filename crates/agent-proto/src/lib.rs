@@ -856,6 +856,18 @@ pub struct Run {
     pub context: Option<ContextUsage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// A failed run stopped on the provider account's plan limit (the CLI's own rate-limit
+    /// rejection), not on an error of the work. Absent from daemons before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<RunLimit>,
+}
+
+/// The plan limit a run stopped on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunLimit {
+    /// When the limit resets, when the CLI said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<Millis>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -3065,6 +3077,12 @@ pub enum StreamEvent {
     /// `bots-api.ts`, with `live` (the running step and plan, from the mirror). No SSE `id:`;
     /// the newest `updated_at` wins, and `GET …/sessions/{id}` reads it again.
     BotSession { session: Box<Value> },
+    /// A roll bot changed (§9.2): the whole `Bot` of `bots-api.ts` as its owner's members read it
+    /// (its state, busy count, display, why it waits). No SSE `id:`; the newest `updated_at` wins.
+    Bot { bot: Box<Value> },
+    /// A roll bot's request opened or moved on (§9.2): `InboxItem` of `bots-api.ts` (`{owner, bot,
+    /// request, subject}`), upserted by `request.id`. No SSE `id:`.
+    BotRequest { item: Box<Value> },
 }
 
 /// roll code's MCP server for one bot turn: its bearer token (the turn's, docs/code/bots.md

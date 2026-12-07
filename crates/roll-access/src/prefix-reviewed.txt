@@ -152,6 +152,7 @@ GET /v1/code/repos/{owner}/{repo}/learnings
 POST /v1/code/repos/{owner}/{repo}/learnings
 DELETE /v1/code/repos/{owner}/{repo}/learnings/{id}
 GET /v1/code/repos/{owner}/{repo}/log
+GET /v1/code/repos/{owner}/{repo}/mentionable
 GET /v1/code/repos/{owner}/{repo}/paths/{rev}
 GET /v1/code/repos/{owner}/{repo}/queue
 GET /v1/code/repos/{owner}/{repo}/readme/{rev}

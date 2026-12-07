@@ -25,6 +25,8 @@ type S = State<Arc<Code>>;
 
 /// The longest comment (64 KiB).
 pub const MAX_COMMENT: usize = 64 << 10;
+/// Comments one author (a person or a bot) posts on one subject in a minute; the next is a 429.
+pub const COMMENTS_A_MINUTE: i64 = 10;
 /// Most comments a list answers.
 const LIST_MAX: i64 = 1_000;
 /// What a bot's tracking comment says until its turn starts (slice 3 edits it as the turn goes).
@@ -214,7 +216,7 @@ fn acks_for(code: &Code, caller: &Caller, author: &Author, r: &RepoRow, body: &s
 enum Posted {
     /// The same `key` again: the comment it made then.
     Again(String),
-    New { promised: Promises, tracking: Vec<(String, BotRow)>, comment: Value, at: i64 },
+    New { promised: Promises, ev: Vec<Kept>, tracking: Vec<(String, BotRow)>, comment: Value, at: i64 },
 }
 
 async fn post(code: &Code, caller: &Caller, kind: &'static str, id: &str, b: &Value) -> Result<(StatusCode, Json<Value>)> {
@@ -258,7 +260,16 @@ async fn post(code: &Code, caller: &Caller, kind: &'static str, id: &str, b: &Va
             }
         }
         let t = now();
+        let recent: i64 = c.query_row(
+            "SELECT COUNT(*) FROM comments WHERE subject_kind = ? AND subject_id = ? AND author = ? AND tracking = 0 AND created_at > ?",
+            params![kind, sid, author_id, t - 60],
+            |r| r.get(0),
+        )?;
+        if recent >= COMMENTS_A_MINUTE {
+            return Err(Error::Coded(429, "too_many_comments", format!("At most {COMMENTS_A_MINUTE} comments a minute here: wait a minute and post again.")));
+        }
         let mut promised = Promises::default();
+        let mut ev: Vec<Kept> = Vec::new();
         // Each ack's session and turn first, so the comment's `acks` can name them.
         let (mut stored_acks, mut tracking) = (Vec::new(), Vec::new());
         for a in &acks {
@@ -267,6 +278,7 @@ async fn post(code: &Code, caller: &Caller, kind: &'static str, id: &str, b: &Va
                     Ok((r.get(0)?, r.get(1)?))
                 })
                 .optional()?;
+            let opened = open.is_none();
             let (session, has_tracking) = match open {
                 Some((s, t)) => (s, t.is_some()),
                 None => {
@@ -316,6 +328,7 @@ async fn post(code: &Code, caller: &Caller, kind: &'static str, id: &str, b: &Va
                 params![new_id("btn"), session, seq, turn_key, author_id, a.principal, a.attended as i64, text, a.bot.model, t],
             )?;
             let turn: String = c.query_row("SELECT id FROM bot_turns WHERE key = ?", [turn_key.as_str()], |r| r.get(0))?;
+            ev.extend(super::events::turn(c, &mut promised, &session, if opened { "session.opened" } else { "turn.queued" }, Some(&turn))?);
             let payload = json!({ "session": session, "turn": turn, "comment": comment_id, "subject": { "kind": kind, "id": sid, "repo": r.id } });
             c.execute(
                 "INSERT INTO bot_inbox (owner_id, bot_id, key, kind, payload, created_at) VALUES (?, ?, ?, 'mention', ?, ?) ON CONFLICT (key) DO NOTHING",
@@ -335,7 +348,7 @@ async fn post(code: &Code, caller: &Caller, kind: &'static str, id: &str, b: &Va
             let tc = comment_value(tid, kind, &sid, &repo, bot_author(code, bot), QUEUED, true, json!([]), t, None);
             promised.promise(c, &r.id, "comment", tid, Some(&event("created", &tc)))?;
         }
-        Ok(Posted::New { promised, tracking, comment, at: t })
+        Ok(Posted::New { promised, ev, tracking, comment, at: t })
     })?;
     let mut handles = HashMap::new();
     match posted {
@@ -343,7 +356,7 @@ async fn post(code: &Code, caller: &Caller, kind: &'static str, id: &str, b: &Va
             let c = code.db.sql().query_row(&format!("SELECT {COLS} FROM comments WHERE id = ?"), [again.as_str()], row)?;
             Ok((StatusCode::OK, Json(row_json(code, kind, &sid, &r, &c, &mut handles))))
         }
-        Posted::New { mut promised, tracking, comment, at } => {
+        Posted::New { mut promised, ev, tracking, comment, at } => {
             code.emit_kept(&mut promised, &r.id, "comment", event("created", &comment));
             // Wake-ups go through the inbox (`bot_inbox`), taken on the bots' owners' nodes.
             let mut owners: Vec<&str> = acks.iter().map(|a| a.bot.owner_id.as_str()).collect();
@@ -355,6 +368,7 @@ async fn post(code: &Code, caller: &Caller, kind: &'static str, id: &str, b: &Va
                 let tc = comment_value(tid, kind, &sid, &repo, bot_author(code, bot), QUEUED, true, json!([]), at, None);
                 code.emit_kept(&mut promised, &r.id, "comment", event("created", &tc));
             }
+            emit_comments(code, &mut promised, ev);
             if let Some(bot) = stop
                 && let Some(session) = code.open_session(&bot, kind, &sid)?
             {
@@ -473,12 +487,36 @@ pub(crate) async fn delete_work(State(code): S, caller: Caller, Path((id, cid)):
 
 // ── what a bot's turn writes ──
 
-/// A `comment` event to emit after a write: (repo id, event).
-pub(crate) type Kept = (String, Value);
+/// An event a write promised, to emit after it: a `comment` event (repo id, event), or a `bot` or
+/// `bot_request` event (repo id, kind, what it's about: its payload is read when it's emitted).
+pub(crate) enum Kept {
+    Comment(String, Value),
+    Bot(String, &'static str, String),
+}
 
 /// Rewrite a tracking comment's text inside a write, promising its `edited` event (§5.2, step 6).
 /// `None` when it's gone or says that already.
 pub(crate) fn edit_tracking(code: &Code, c: &code_sql::Conn<'_>, promised: &mut Promises, id: &str, body: &str) -> code_sql::Result<Option<Kept>> {
+    // A goal's card stays on top (§5.7, 2): the turn's words replace what's under it.
+    rewrite_tracking(code, c, promised, id, |old| match old.find(CARD_END) {
+        Some(i) => format!("{}{CARD_END}{body}", &old[..i]),
+        None => body.to_string(),
+    })
+}
+
+/// Between a goal's card and its lead's turn in the goal's tracking comment.
+pub(crate) const CARD_END: &str = "\n\n---\n\n";
+
+/// Inside a write: the goal's card on top of its tracking comment, what the lead's turn last
+/// said kept under it.
+pub(crate) fn set_card(code: &Code, c: &code_sql::Conn<'_>, promised: &mut Promises, id: &str, card: &str) -> code_sql::Result<Option<Kept>> {
+    rewrite_tracking(code, c, promised, id, |old| {
+        let under = old.find(CARD_END).map_or(old, |i| &old[i + CARD_END.len()..]);
+        format!("{card}{CARD_END}{under}")
+    })
+}
+
+fn rewrite_tracking(code: &Code, c: &code_sql::Conn<'_>, promised: &mut Promises, id: &str, f: impl FnOnce(&str) -> String) -> code_sql::Result<Option<Kept>> {
     let found: Option<(String, String, String, String, String, i64)> = c
         .query_row(
             "SELECT subject_kind, subject_id, repo_id, author, body, created_at FROM comments WHERE id = ? AND tracking = 1 AND deleted_at IS NULL",
@@ -487,6 +525,8 @@ pub(crate) fn edit_tracking(code: &Code, c: &code_sql::Conn<'_>, promised: &mut 
         )
         .optional()?;
     let Some((kind, sid, repo_id, author, old, created_at)) = found else { return Ok(None) };
+    let body = f(&old);
+    let body = body.as_str();
     if old == body {
         return Ok(None);
     }
@@ -496,7 +536,7 @@ pub(crate) fn edit_tracking(code: &Code, c: &code_sql::Conn<'_>, promised: &mut 
     let v = comment_value(id, &kind, &sid, &repo, author_json(code, &author), body, true, json!([]), created_at, Some(t));
     let e = event("edited", &v);
     promised.promise(c, &repo_id, "comment", id, Some(&e))?;
-    Ok(Some((repo_id, e)))
+    Ok(Some(Kept::Comment(repo_id, e)))
 }
 
 /// A bot's answer on its session's subject inside a write (once per `key`), promising its
@@ -516,13 +556,21 @@ pub(crate) fn insert_answer(code: &Code, c: &code_sql::Conn<'_>, promised: &mut 
     let v = comment_value(&id, kind, sid, &repo, bot_author(code, bot), body, false, json!([]), t, None);
     let e = event("created", &v);
     promised.promise(c, repo_id, "comment", &id, Some(&e))?;
-    Ok(Some((repo_id.to_string(), e)))
+    Ok(Some(Kept::Comment(repo_id.to_string(), e)))
 }
 
-/// Emit what [`edit_tracking`] and [`insert_answer`] promised.
+/// Emit what a write promised: [`edit_tracking`]'s and [`insert_answer`]'s comments, and the bot's
+/// events ([`super::events`]) with what they're about as it is now.
 pub(crate) fn emit_comments(code: &Code, promised: &mut Promises, kept: Vec<Kept>) {
-    for (repo_id, e) in kept {
-        code.emit_kept(promised, &repo_id, "comment", e);
+    for k in kept {
+        match k {
+            Kept::Comment(repo_id, e) => code.emit_kept(promised, &repo_id, "comment", e),
+            Kept::Bot(repo_id, kind, subject) => match super::events::data(code, kind, &subject) {
+                Ok(Some(d)) => code.emit_kept(promised, &repo_id, kind, d),
+                Ok(None) => {}
+                Err(e) => tracing::warn!(event = kind, error = %e, "bots: reading an event's payload; the outbox delivers it"),
+            },
+        }
     }
 }
 
@@ -537,4 +585,89 @@ fn stop_command(body: &str) -> Option<(Option<String>, String)> {
         Some((o, h)) => Some((Some(o.to_string()), h.to_ascii_lowercase())),
         None => Some((None, who.to_ascii_lowercase())),
     }
+}
+
+// ── the mention list ──
+
+/// Most rows the mention list answers.
+const MENTIONABLE_MAX: usize = 20;
+
+#[derive(serde::Deserialize)]
+pub(crate) struct MentionQuery {
+    #[serde(default)]
+    q: String,
+}
+
+/// `GET /v1/code/repos/{owner}/{repo}/mentionable?q=` (§10.5): who typing `@` here can name. The
+/// bots are the ones the caller's mention would summon (the same rule a comment's mention meets:
+/// [`summoner`]), with how busy each is and why it would hold now; nobody else is told which
+/// bots they couldn't. The people are the repo's owner, or the org's members the caller may see.
+pub(crate) async fn mentionable(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>, axum::extract::Query(q): axum::extract::Query<MentionQuery>) -> Result<Json<Vec<Value>>> {
+    let r = code.readable(&caller, &owner, &repo)?;
+    let q = q.q.trim().trim_start_matches('@').to_lowercase();
+    let hit = |name: &str, display: &str| q.is_empty() || name.to_lowercase().contains(&q) || display.to_lowercase().contains(&q);
+    let mut out = Vec::new();
+    if let Ok(author) = author(&code, &caller, &r) {
+        // The repo's owner's bots, then the caller's own (a person's bots, named `owner/handle`).
+        let mut owners = vec![r.owner_id.clone()];
+        if let Caller::Owner { id, .. } = &caller
+            && *id != r.owner_id
+        {
+            owners.push(id.clone());
+        }
+        for o in &owners {
+            let bots = code.db.sql().query(&format!("SELECT {} FROM bots WHERE owner_id = ? ORDER BY handle_lower", super::BOT_COLS), [o.as_str()], super::bot_row)?;
+            for b in bots {
+                if out.len() >= MENTIONABLE_MAX || !hit(&b.handle, &b.display_name) || summoner(&code, &caller, &author, &b, &r)?.is_none() {
+                    continue;
+                }
+                let owner_name = code.owner_name_of(&b.owner_id);
+                let name = if b.owner_id == r.owner_id { b.handle.clone() } else { format!("{owner_name}/{}", b.handle) };
+                let (busy, _) = super::api::bot_activity(&code, &b.id)?;
+                out.push(json!({
+                    "kind": "bot", "id": b.id, "name": name, "owner": owner_name, "display_name": b.display_name, "role": b.role,
+                    "avatar": super::api::avatar_json(&b.avatar), "busy": busy, "hold": hold_now(&code, &b, &r)?,
+                }));
+            }
+        }
+    }
+    let people: Vec<(String, &'static str)> = match code.db.owner_by_id(&r.owner_id)? {
+        Some(o) if o.kind == OwnerKind::User => vec![(o.id, "owner")],
+        Some(o) => match code.org_reach.get() {
+            Some(reach) => {
+                let member = caller.org(&o.id).is_some();
+                let people = reach.people(&o.id, member, 200).map_err(|e| Error::Unavailable(format!("reading orgs: {e}")))?;
+                people.members.into_iter().map(|m| (m.code_owner, if m.owner { "owner" } else { "member" })).collect()
+            }
+            None => vec![],
+        },
+        None => vec![],
+    };
+    let mut named = Vec::new();
+    for (id, role) in people {
+        if let Some(p) = code.db.owner_by_id(&id)?
+            && hit(&p.name, &p.display_name)
+        {
+            let display = if p.display_name.is_empty() { p.name.clone() } else { p.display_name };
+            named.push(json!({ "kind": "person", "id": p.name, "name": p.name, "owner": null, "display_name": display, "role": role, "avatar": null, "busy": null, "hold": null }));
+        }
+    }
+    named.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    out.extend(named.into_iter().take(MENTIONABLE_MAX.saturating_sub(out.len())));
+    Ok(Json(out))
+}
+
+/// Why a turn of `bot` in `r` would hold (or be refused) now, in a few words: an emergency stop,
+/// the bot paused or stopped, or what its oldest held turn waits on.
+fn hold_now(code: &Code, bot: &BotRow, r: &RepoRow) -> Result<Option<String>> {
+    let db = code.db.sql();
+    if super::credential::owner_settings(db, &bot.owner_id)?.estop || super::credential::owner_settings(db, &r.owner_id)?.estop || bot.estop {
+        return Ok(Some("emergency stop is on".into()));
+    }
+    match bot.state.as_str() {
+        "paused" => return Ok(Some("paused".into())),
+        "stopped" => return Ok(Some("stopped".into())),
+        _ => {}
+    }
+    Ok(super::api::waiting(code, &bot.id)?["text"].as_str().filter(|t| !t.is_empty()).map(str::to_string))
 }

@@ -30,6 +30,7 @@
 
 pub mod access;
 pub(crate) mod api;
+pub(crate) mod bots;
 mod cards;
 pub mod discord;
 mod follow;
@@ -213,7 +214,7 @@ pub fn enable_from_env(code: &Arc<Code>) -> anyhow::Result<bool> {
 /// Chat ops' tables, whether or not a platform is configured (steps and the GitHub trigger read
 /// them).
 pub(crate) fn ensure_schema(code: &Code) {
-    for schema in [SCHEMA, product::SCHEMA] {
+    for schema in [SCHEMA, product::SCHEMA, bots::SCHEMA] {
         if let Err(e) = code.db.sql().ensure_schema(schema) {
             tracing::warn!(error = %e, "chat ops' tables");
         }
@@ -437,6 +438,7 @@ pub(crate) fn delete_install(code: &Code, install_id: &str) -> Result<()> {
         c.execute("DELETE FROM chat_requests WHERE binding_id IN (SELECT id FROM chat_threads WHERE install_id = ?)", [install_id])?;
         c.execute("DELETE FROM chat_threads WHERE install_id = ?", [install_id])?;
         c.execute("DELETE FROM chat_notes WHERE install_id = ?", [install_id])?;
+        c.execute("DELETE FROM chat_bot_threads WHERE install_id = ?", [install_id])?;
         c.execute("DELETE FROM chat_people WHERE install_id = ?", [install_id])?;
         c.execute("DELETE FROM chat_link_codes WHERE install_id = ?", [install_id])?;
         c.execute("DELETE FROM chat_actions WHERE install_id = ? AND state = 'pending'", [install_id])?;
@@ -727,6 +729,7 @@ async fn run_action(code: &Arc<Code>, id: &str, expected: i64) {
     let Some((install_id, kind, payload, attempts)) = row else { return };
     let handled = match install_by_id(code, &install_id) {
         Ok(Some(install)) => match kind.as_str() {
+            "slack.bot_report" | "discord.bot_report" => bots::post_report(code, &install, &payload).await,
             k if k.starts_with("slack.") => slack::handle(code, &install, id, k, &payload).await,
             k if k.starts_with("discord.") => discord::handle(code, &install, id, k, &payload).await,
             _ => Handled::Fail(format!("unknown action {kind}")),

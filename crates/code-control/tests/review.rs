@@ -703,7 +703,8 @@ async fn contract_details_caller_comment_index_renames_and_apps() {
     // Review requests carry the Reviewer object.
     ok(&t.a, "POST", &format!("/v1/code/changes/{id}/review-requests"), Some(json!({ "reviewer": "agent:fixer" })), Some(ROOT), &[]).await;
     let reqs = ok(&t.a, "GET", &format!("/v1/code/changes/{id}/review-requests"), None, Some(ROOT), &[]).await;
-    assert_eq!(reqs[0]["reviewer"], json!({ "kind": "agent", "name": "fixer", "app": null }));
+    let reviewer = &reqs[0]["reviewer"];
+    assert_eq!((reviewer["kind"].as_str(), reviewer["name"].as_str(), &reviewer["app"], reviewer["bot"]["handle"].as_str()), (Some("agent"), Some("fixer"), &Value::Null, Some("fixer")), "{reviewer}");
 
     // review-settings: file and codeowners shapes when absent.
     let rs = ok(&t.a, "GET", "/v1/code/repos/acme/api/review-settings", None, Some(ROOT), &[]).await;

@@ -807,5 +807,40 @@
         }
       }
     }
+  },
+  {
+    "type": "bot",
+    "bot": {
+      "busy": 1,
+      "display": "blocked",
+      "handle": "rev",
+      "id": "bot_1",
+      "owner": "acme",
+      "state": "active",
+      "waiting": {
+        "reason": "plan_paced",
+        "resume_at": 1700000600
+      }
+    }
+  },
+  {
+    "type": "bot_request",
+    "item": {
+      "bot": {
+        "handle": "rev",
+        "id": "bot_1"
+      },
+      "owner": "acme",
+      "request": {
+        "id": "brq_1",
+        "kind": "question",
+        "session": "bss_1",
+        "state": "open"
+      },
+      "subject": {
+        "id": "bss_1",
+        "kind": "chat"
+      }
+    }
   }
 ]

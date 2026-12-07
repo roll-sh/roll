@@ -1162,3 +1162,89 @@ async fn a_products_card_is_pressed_by_a_linked_member() {
     let said = w.mock.calls_to("/webhooks/app1/tok-d2").remove(0);
     assert_eq!((said["content"].as_str(), said["flags"].as_u64()), (Some("approved"), Some(64)), "{said}");
 }
+
+/// docs/code/chatops.md, "Asking a bot": `@bot …` in Slack opens a chat session with acme's bot as
+/// the member who wrote it (their linked roll account, acme's member), a reply in that thread is
+/// a message to it as whoever wrote the reply, and each turn's report comes back to the thread.
+/// Someone the install doesn't allow, and a member roll can't tie to an account yet, start
+/// nothing.
+#[tokio::test]
+async fn a_slack_mention_of_a_bot_starts_a_turn() {
+    use code_control::chatops::product::ChatAccounts;
+    use code_control::{OrgAccess, OrgPeople, OrgReach, Orgs, RepoPermission};
+    /// ada (`usr_ada`, her code owner the second) writes acme's repos.
+    struct Reach(String, String);
+    impl OrgReach for Reach {
+        fn orgs(&self, user: &str) -> Result<Orgs, String> {
+            let acme = std::collections::BTreeMap::from([(self.0.clone(), OrgAccess { repos: Some(RepoPermission::Write), manages: false })]);
+            Ok(if user == "usr_ada" { Orgs(Arc::new(acme)) } else { Orgs::default() })
+        }
+        fn orgs_of_owner(&self, code_owner: &str) -> Result<Orgs, String> {
+            if code_owner == self.1 { self.orgs("usr_ada") } else { Ok(Orgs::default()) }
+        }
+        fn people(&self, _: &str, _: bool, _: usize) -> Result<OrgPeople, String> {
+            Ok(OrgPeople { count: 0, members: vec![] })
+        }
+    }
+    let w = world().await;
+    let install = w.install("T1").await;
+    let ada = w.a.code.create_user_owner("ada", "Ada").unwrap().unwrap();
+    w.a.code.set_org_reach(Arc::new(Reach(w.owner_id.clone(), ada.clone())));
+    let people = Arc::new(common::People::default());
+    w.a.code.set_chat_accounts(ChatAccounts { sessions: people.clone(), record: Arc::new(|_| {}) });
+    let (s, v) = w.a.req("POST", "/v1/code/repos", Some(json!({ "owner": "acme", "name": "web" })), Some(ADMIN)).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let (s, v) = w.a.req("PUT", "/v1/code/agents/acme/bots/bot/access", Some(json!([{ "repo": "acme/web", "level": "write" }])), Some(ADMIN)).await;
+    assert!(s.is_success(), "{v}");
+    let said = |id: &str, user: &str, text: &str, thread: Option<&str>, ts: &str| {
+        let kind = if text.contains("<@UBOT>") { "app_mention" } else { "message" };
+        let body = json!({ "type": "event_callback", "team_id": "T1", "event_id": id, "event_time": 1,
+            "event": { "type": kind, "user": user, "channel": "C1", "text": text, "ts": ts, "thread_ts": thread } })
+        .to_string();
+        signed("/v1/code/chat/slack/events", &body, "application/json", now_s())
+    };
+    let told = |user: &str| w.mock.calls_to("chat.postEphemeral").into_iter().filter(|c| c["user"] == user).map(|c| c["text"].as_str().unwrap_or_default().to_string()).collect::<Vec<_>>();
+    let sessions = || w.a.code.db.sql().query("SELECT id FROM bot_sessions", code_sql::params![], |r| r.get::<_, String>(0)).unwrap();
+    let turns = |s: &str| w.a.code.db.sql().query("SELECT asked_by, message FROM bot_turns WHERE session_id = ? ORDER BY seq", [s], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?))).unwrap();
+
+    // Someone the install doesn't allow: nothing, and they're told.
+    assert_eq!(send(&w.a, said("Ev1", "UEVE", "<@UBOT> @bot look at the login page", None, "1.1")).await.0, StatusCode::OK);
+    until("the stranger's notice", || !told("UEVE").is_empty()).await;
+    // A member roll doesn't know yet: a link to their account, to them alone, and no session.
+    assert_eq!(send(&w.a, said("Ev2", "UADA", "<@UBOT> @bot look at the login page", None, "1.2")).await.0, StatusCode::OK);
+    until("the member's link", || !told("UADA").is_empty()).await;
+    assert!(told("UADA")[0].contains("chat-link?code="), "{:?}", told("UADA"));
+    assert!(sessions().is_empty());
+
+    // Linked (as the product cards' test does it, by the person signed in): the mention opens a
+    // session as ada, acme's member, and its report comes back to the thread.
+    w.a.code.db.sql().execute("INSERT INTO chat_people (id, install_id, user_id, account, linked_at) VALUES ('chl_1', ?, 'UADA', 'usr_ada', 0)", [install.as_str()]).unwrap();
+    people.owners.lock().insert("usr_ada".into(), ada.clone());
+    assert_eq!(send(&w.a, said("Ev3", "UADA", "<@UBOT> @bot look at the login page", None, "1.3")).await.0, StatusCode::OK);
+    until("the session", || sessions().len() == 1 || told("UADA").len() > 1 || chatops::actions(&w.a.code).iter().any(|a| a.0.ends_with("Ev3") && a.2 != "pending")).await;
+    assert_eq!(sessions().len(), 1, "{:?} {:?}", told("UADA"), chatops::actions(&w.a.code));
+    let session = sessions().remove(0);
+    let t = turns(&session);
+    assert_eq!((t[0].0.as_deref(), t[0].1.contains("@bot look at the login page")), (Some(ada.as_str()), true), "asked as ada: {t:?}");
+    let reported = || w.mock.calls_to("chat.postMessage").into_iter().filter(|m| m["thread_ts"] == "1.3").collect::<Vec<_>>();
+    for _ in 0..300 {
+        if !reported().is_empty() {
+            break;
+        }
+        chatops::poll_once(&w.a.code).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let report = reported().remove(0);
+    let text = report["text"].as_str().unwrap();
+    assert!(text.starts_with("*@bot*: ") && text.contains(&format!("/app/bots/acme/bot/sessions/{session}")), "{text}");
+
+    // A reply in the thread is a message to the session, as whoever wrote it; the same reply
+    // delivered twice (its mention and its message) is one.
+    send(&w.a, said("Ev4", "UADA", "<@UBOT> and the signup page", Some("1.3"), "1.4")).await;
+    send(&w.a, said("Ev5", "UADA", "<@UBOT> and the signup page", Some("1.3"), "1.4")).await;
+    until("the reply's turn", || turns(&session).len() == 2 || told("UADA").len() > 1).await;
+    let t = turns(&session);
+    assert!(t.len() == 2 && t[1].0.as_deref() == Some(ada.as_str()) && t[1].1.contains("signup"), "{t:?} {:?}", told("UADA"));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(turns(&session).len(), 2, "one reply, once");
+}

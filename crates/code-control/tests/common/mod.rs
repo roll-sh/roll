@@ -23,11 +23,13 @@ pub fn app(admin_token: Option<&str>) -> App {
 }
 
 /// roll's accounts as linking asks them: a session that proved who it is lately (every one but
-/// `ses_old`), and what the accounts were mailed.
+/// `ses_old`), what the accounts were mailed, and the people who can sign in.
 #[derive(Default)]
 pub struct People {
     /// (the account, the subject, the text)
     pub mailed: parking_lot::Mutex<Vec<(String, String, String)>>,
+    /// The accounts (`usr_…`) that can sign in, with their roll code owner (`own_…`).
+    pub owners: parking_lot::Mutex<std::collections::BTreeMap<String, String>>,
 }
 
 impl roll_auth::Sessions for People {
@@ -43,6 +45,11 @@ impl roll_auth::Sessions for People {
     fn tell<'a>(&'a self, user: &'a str, subject: &'a str, text: &'a str) -> roll_auth::BoxFuture<'a, Result<(), String>> {
         self.mailed.lock().push((user.into(), subject.into(), text.into()));
         Box::pin(async { Ok(()) })
+    }
+    fn person<'a>(&'a self, user: &'a str) -> roll_auth::BoxFuture<'a, Result<Option<roll_auth::SignedIn>, String>> {
+        let owner = self.owners.lock().get(user).cloned();
+        let handle = user.trim_start_matches("usr_").to_string();
+        Box::pin(async move { Ok(owner.map(|o| roll_auth::SignedIn { user: user.into(), handle, admin: false, code_owner: Some(o), session: String::new() })) })
     }
 }
 

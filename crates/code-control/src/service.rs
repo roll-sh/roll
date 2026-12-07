@@ -1229,13 +1229,14 @@ impl Code {
         {
             check.summary = Some(s.chars().take(4000).collect());
         }
-        let Some((mut promised, wake)) = self.db.upsert_check(&c.id, head, &check)? else {
+        let Some((mut promised, wake, kept)) = self.db.upsert_check(&c.id, head, &check)? else {
             return Err(Error::Conflict(format!("change {} moved past {}; report the check for its current head", c.number, head.unwrap_or_default())));
         };
         let check = self.db.checks(&c.id)?.into_iter().find(|k| k.name == check.name && k.source == check.source).unwrap_or(check);
         self.emit_kept(&mut promised, &c.repo_id, "check", json!({ "change": c.id, "check": check }));
         let c = self.change_or_404(&c.id)?;
         self.emit_change_kept(&mut promised, &c);
+        crate::bots::comments::emit_comments(self, &mut promised, kept);
         for o in wake {
             self.wake_automations(&o);
         }

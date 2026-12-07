@@ -686,7 +686,7 @@ Each flow names existing functions with their file, and new ones as **new**.
    returns. The bot shows "Setting up its home…" until the sandbox's daemon says hello.
 4. If the home's provider isn't signed in (`AuthStatus::Missing`), the bot's page shows the
    machine card's sign-in. It's the same component as the machine card (`components/agents/sign-in.tsx`).
-5. **Test chat** (`POST …/bots/{handle}/sessions` with `subject_kind: "test"`) runs one turn
+5. **Test chat** (`POST …/bots/{handle}/sessions` with `subject: {kind: "test"}`) runs one turn
    so the person sees it answer before anyone else does.
 
 ### 5.2 A mention on a change
@@ -1340,7 +1340,7 @@ Use the same wording for OpenAI ("your ChatGPT plan", `codex`), Google and Copil
 | A chat | the person may use the bot: its owner's members (org) or its person (personal) |
 | Another bot or an app | it's in the target's `allow` list, and the target's owner allowed it |
 | A check, a land, a schedule, a webhook | the bot is set up for it: `fix_checks`, an automation the owner made |
-| Slack / Discord | through chat ops' rules unchanged: only the install's members, and only through `Code::automation_api` (docs/code/chatops.md) |
+| Slack / Discord | only the install's members, as the roll account they linked their chat identity to, through the API (`Code::as_person`, docs/code/chatops.md "Asking a bot") |
 
 Anyone else's mention is ignored with no ack, so a bot can't be used to probe who can summon
 it.
@@ -1511,6 +1511,10 @@ its own catalogue row: today the prefix row `/v1/code/agents/{owner}/` decides b
 | `POST …/bots/{handle}/sessions/{id}/messages` | as summoning (§7.2) | `{message, model, key}` → `Turn` | 409 `session_closed`; same `key` → the same `Turn` | W |
 | `POST …/bots/{handle}/sessions/{id}/stop` | writer, member, the asker | `{}` → `Session` | | W |
 | `POST …/bots/{handle}/sessions/{id}/report` | bot (that turn's token only) | `Report` → 204 | 409 `not_your_turn` | W |
+| `GET …/bots/{handle}/schedules` | member | → `ScheduledAsk[]` | | R |
+| `POST …/bots/{handle}/schedules` | admin, as a person | `ScheduledAskInput` → `ScheduledAsk` | 400 `too_often` (under 15 minutes apart), 409 `too_many` (20) | ADMIN |
+| `PATCH`, `DELETE …/bots/{handle}/schedules/{id}` | admin, as a person | `Partial<ScheduledAskInput>` → `ScheduledAsk`; 204 | | ADMIN |
+| `POST …/bots/{handle}/schedules/{id}/run` | admin | `{key}` → `Session` (Run now) | 409 `schedule_off` | ADMIN |
 | `POST …/bots/requests/{id}/answer` | the request's person, or any writer when it names none | `{option, text}` → `BotRequest` | 409 `answered`, 410 `expired` | W |
 | `GET …/bots/settings` | member | → `OwnerBotSettings` | | R |
 | `PUT …/bots/settings` | admin | `OwnerBotSettings` (without read-only fields) → `OwnerBotSettings` | 400 `no_endpoint`, 400 `no_pool` | ADMIN |
@@ -1528,7 +1532,7 @@ host's daemon (§6.3), and it answers 503 `pool_unreachable` when that daemon is
 | `GET …/bots/pool` | member: the pool's state and their own accounts; admin: everything | → `Pool` | 404 `no_pool` | R |
 | `POST …/bots/pool` | admin | `{host}` → `Pool` (`creating`) | 409 `pool_exists`, 400 `not_your_machine` | ADMIN |
 | `PATCH …/bots/pool` | admin | `PoolPatch` → `Pool` | 400 `no_endpoint` | ADMIN |
-| `DELETE …/bots/pool` | admin | → 204. The host deletes every sign-in. Members get a notice (not built, §8.6). | | ADMIN |
+| `DELETE …/bots/pool` | admin | → 204. The host deletes every sign-in. A notice (the automations' `Notice`, kept and on the stream) goes to the org (its admins read it) and to each member whose account was in it, on their own. | | ADMIN |
 | `POST …/bots/pool/signins` | member (their own account); admin (`org_accounts` only) | `{provider}` → `PoolSignin` | 403 `join_policy`, 400 `provider` | W |
 | `GET …/bots/pool/signins/{id}` | whoever started it | → `PoolSignin` | 404 | W |
 | `POST …/bots/pool/signins/{id}/finish` | whoever started it | `{sealed}` (the pasted address, sealed to `Pool.seal_key`) → `PoolSignin` | 400 `bad_box`, 410 `expired` (5 min) | W |
@@ -1639,8 +1643,7 @@ Where the build differs from this design, both here and in `http-api.md`:
   bot that doesn't exist; the test chat runs after Make, as `POST …/sessions` with
   `subject: {kind: "test"}`.
 - Seats: one row per org member (and whoever asked), turns of the org's bots or in its repos;
-  `pool_accounts` is `[]` until the pool. `usd_month` sums turns' `usage.usd`; `schedule` is null
-  until schedules.
+  `pool_accounts` is `[]` until the pool. `usd_month` sums turns' `usage.usd`.
 - Delegation (§5.3): a bot doesn't assign, and delegates only as a goal's lead (403 `cannot_summon`
   otherwise); the assignee is a person who can read the repo; the tracking comment doesn't link the change (the
   change links the issue). A review request names a bot as `agent:<handle>` (the repo owner's) or
@@ -1671,9 +1674,19 @@ Where the build differs from this design, both here and in `http-api.md`:
   what's pushed (`commits`: the bot's own among the branch's latest 100).
 - On an open daemon a bot's token (and a turn's) is still the bot's: "everyone is admin" never
   lifts its limits.
-- The agents stream carries `bot_session` only, the whole `Session` as an admin sees it, with no
-  SSE `id:` (the newest `updated_at` wins; a reconnect reads the session again). Turns ride in it;
-  `bot_turn` and `bot_request` aren't separate kinds (§9.2).
+- The agents stream carries `bot_session`, the whole `Session` as an admin sees it, with no
+  SSE `id:` (the newest `updated_at` wins; a reconnect reads the session again); turns ride in it.
+  With it come `bot` (the bot's record, `Bot`) and `bot_request` (each of that session's requests,
+  as an `InboxItem`), so a bot list and Needs you follow along without polling; `bot_turn` isn't a
+  kind (§9.2).
+- The webhook events (§9.1, slice 11) are two: `bot` (`session.opened`, `turn.queued`,
+  `turn.started`, `turn.held`, `turn.finished`, `session.stopped`, `session.ended`; payload
+  `{action, bot: PublicBot, session: SessionSummary, turn: Turn | null}`) and `bot_request`
+  (`opened`, `answered`, `expired`, `withdrawn`; `{action, bot, session, request: BotRequest}`),
+  to the session's repo's webhooks and its `/events` feed. The outbox row names the action and its
+  ids; the payload is read once the write committed. A chat's words (and a test chat's) never go
+  out: every repo hears that a chat ran, not what was said. A session in no repo (none left)
+  makes none. A deleted bot's sessions end with it and say nothing (its record is gone).
 - Limits (slice 8, `bots::limits`), checked in `bot.prepare` after the credential: `plan_busy`
   counts other sessions' live turns (dispatching to stopping) whose recorded credential names the
   same plan (`plan_of` and provider), and a plan turn's end wakes the turns held on it; `plan_paced`
@@ -1721,8 +1734,10 @@ Where the build differs from this design, both here and in `http-api.md`:
   - `Pool.error` says why the host couldn't be reached or set up.
   - `pool_for: bots_and_members` is refused (400 `pool_for`) until members' own agents can use
     the pool (slice 9b, not built).
-  - Members aren't notified when a pool is deleted, and an account without quota signals isn't
-    moved to the end of the routing order.
+  - A deleted pool's notice is the automations' `Notice` (kept in `automation_notices`, and
+    `notice` on the stream): one on the org's, which only its admins read, and one on each member's
+    own whose account was in it. Members with no account in it aren't told. An account without
+    quota signals isn't moved to the end of the routing order.
 - Leads (slice 10):
   - Any bot with `can_lead` is a lead in every turn: no project, no branch (`bot.start.lead`, the
     daemon gives it an empty folder under `<home>/leads`), and `lead_no_code` (403) on changes,
@@ -1751,16 +1766,91 @@ Where the build differs from this design, both here and in `http-api.md`:
     is the approve route. A plan request's answerer must write the repo (403 `not_a_writer`).
   - Hand-outs are counted as the sessions opened on an issue; the 4th answers 429 `cap` and opens a
     `blocked` request for the goal's approver.
-  - `PATCH /work/{id}` takes `parent_id` and `acceptance`; `WorkItem` doesn't answer them yet (the
-    goal read and the worker's turn message do). `WorkRef` adds `outside` (MCP's lockdown).
+  - `PATCH /work/{id}` takes `parent_id` and `acceptance`, and `WorkItem` answers them (and
+    `linked`: its changes by number, title and state). `WorkRef` adds `outside` (MCP's lockdown).
   - `GoalChild` adds `done`; `digest` (the goal's and each child's) is roll's own words, not the
     lead's.
-- Not built yet: the comments' 429, the avatar upload, the `bot` and `bot_request`
-  events, `mentionable`, the test run, a turn's `plan_limit` during a run (§5.8, 2: the CLI's
-  limit error isn't on the wire yet), the daily digest (`GET /v1/code/bots/digest`, §5.7, 9),
-  the goal's living status comment and plan card (§5.7, 2), the lead's last-landing check of each
-  acceptance criterion by its `check` (it's told to; roll doesn't check it), raising the per-goal
-  cap in the lead's settings, and members' own agents on the pool (slice 9b).
+- A plan's limit during a run (§5.8, 2) is on the wire as the daemon's `Run.limit`
+  (`{resets_at?}`, set when the CLI's own rate-limit rejection ends the turn: Claude Code's
+  `rate_limit_event` that blocks, or a 429 result; Muse's quota error). Codex's limit isn't on it:
+  no recorded transcript shows how its app server reports one. The turn ends `failed`/`plan_limit`
+  (`pool_limited` on the pool) and its continuation is queued in the same write, held until the
+  reset (an hour on when nothing said when); a third limit in a row closes the session like any
+  failure. The "Continue on key" offer isn't built.
+- The comments' 429 (`too_many_comments`) is an author's 11th comment on one subject within a
+  minute, counted in the post's own write; tracking comments don't count, and a repeated `key`
+  still answers its comment.
+- Leads, the rest of §5.7:
+  - The goal's tracking comment is its living status: a card on top (`**Goal #40** · plan v2,
+    approved by @ana · 1 of 3 done · …`, then the plan's children before there are issues, each
+    issue's roll-written line after), a `---`, and the lead's turn line under it. Plan writes,
+    approvals and asks for changes redraw it in their write; the sweep redraws it every pass. Turn
+    updates replace only what's under the line.
+  - At the last landing (every child done) the sweep checks each of the goal's criteria that
+    names a `check` against the newest commit status at the last landed head (or the change's own
+    report when it landed as its head), and tells the lead "met"/"not met" in its turn's message;
+    the result is part of the fingerprint, so a check turning green there wakes the lead again. The
+    other criteria stay the lead's to judge from the reviews; nothing is closed by roll.
+  - The per-goal cap is the lead's `budget.goal_children` (1 to 200, 30 when unset), an admin's
+    setting, read on every child and every plan write.
+  - The digest is `GET /v1/code/bots/digest?date=` (a person's day in UTC, not the owner's `tz`),
+    with `needs` counting only requests for a named person. The feed item at `digest_hour` isn't
+    built: there's no feed for it to go to.
+- Not built yet: the avatar upload, the test run, and members' own agents on the pool (slice 9b).
+- Scheduled asks (slice 11, §5.1) are records of their own (`bot_schedules`), each with a hidden
+  automation (`aut_bsc_…`, source `bot`) whose schedule trigger is the automations engine's own cron
+  and whose one step (`bot.ask`) opens the run: no second scheduler. `Bot.schedule` (working hours)
+  is dropped: a bot takes work whenever it's asked, and pausing it is `…/pause`.
+  - Each run (a firing, or Run now) is a chat session of its own with one unattended turn
+    (`origin: "schedule"`, `asked_by: null`), its principal the schedule's maker: the person who
+    set it up or last edited it (an editor becomes its maker). A schedule is a person's to make: an
+    org's token, the operator and a bot get 403.
+  - Every run checks its maker at their rights now (`Code::manages` on the bot's owner). When they
+    can no longer manage the bot, the schedule turns itself off, `ScheduledAsk.note` says why, the
+    audit log has `schedule.off`, and Run now answers 409 `schedule_off`; an admin turning it back
+    on (as themselves) clears the note.
+  - Two firings under 15 minutes apart are refused (`too_often`), and a bot has at most 20.
+  - The turn's prompt says who set it up and that nobody is waiting on a reply; its message is the
+    maker's words (they could summon the bot), not untrusted data.
+- The mention list (`GET /v1/code/repos/{o}/{r}/mentionable`, §10.2, 12) answers bots only where
+  the caller's mention would start their work (a comment's own rule), so a reader learns no bot
+  from it; the repo's owner's bots come first, then the caller's own (`owner/handle`). People are
+  the repo's owner (a person) or the org's members the caller may see; a person's `avatar` is null
+  (the dashboard draws their dot field). `hold` is an emergency stop, a paused or stopped bot, or
+  the words of its oldest held turn.
+- `Bot.waiting` is its oldest held turn's `{reason, text, resume_at}` (null when none is held).
+- Slack and Discord (slice 11, docs/code/chatops.md "Asking a bot") don't go through an
+  automation: a mention naming a bot of the install's owner opens a chat session through the API
+  as the member's linked roll account (`Code::as_person`, rolld's gate with `ActAsPerson`), so the
+  asker is that person, at their rights now, and an unlinked member gets the account link. The
+  session's thread is bound (`chat_bot_threads`); Slack replies there are messages; every turn's
+  report is queued as a chat action in the write that ends it. Discord's bot sees no messages, so
+  a Discord thread takes no replies. A mention naming no bot stays the `mention` trigger's.
+- Webhooks in (slice 11, §5.1) aren't built: an automation's `created_by` is a display identity,
+  not a person's owner id, and editing one doesn't change it, so a webhook turn has no maker to cap
+  it by now. It needs the automation to record its last editor as a person (as a scheduled ask
+  does) and a user-facing `bot.ask` step reading it, a change to the automations engine's records.
+- From the dashboard's first run against a real server:
+  - A bot's turn clones another owner's repo onto a person's machine only when that person is the
+    turn's asker (on their own plan) or the personal bot's own person, and they can read the repo
+    now (`persons_machine` in `agents/code.rs`): an agent grant is otherwise for the machine's own
+    owner's repos.
+  - A stopped session's `display` is `stopped` (it was `done`); a stopped held or queued turn's
+    `reason_text` is "Stopped by @name." and its `resume_at` is cleared.
+  - Public activity and stats count only changes and work items, never chats or test chats.
+  - A budget that doesn't fit says what's left ("doesn't fit in what's left of …: $0.00"), never
+    that money was spent. `usd_month` is never `-0`.
+  - A chat's subject `title` is its first message's first line (80 characters), "Chat" or "Test
+    chat" when that's empty; webhook payloads always get "Chat" or "Test chat", so a person's words
+    never leave roll.
+  - `SessionSummary.held` is the session's oldest held turn (`{reason, text, resume_at}`).
+  - Reviewers that are a bot of the repo's owner carry `bot: {id, handle}`. Audit rows carry
+    `bot` (`@handle` or null), and an `access` row's repos are full names.
+  - Texts never carry a clock time (the dashboard shows `resume_at` in the reader's zone). They say
+    "you" when the owner is the person reading their own bots and "an admin" for an org.
+  - A sandbox home's size is one of the server's sandbox sizes (`GET …/sandboxes`), the first when
+    none is named; `small`/`medium`/`large` are gone. `…/bots/options` lists the CLIs the sandbox
+    image carries (`claude`, `codex`) with `auth: "missing"` and no models.
 - `GET …/comments` has no MCP tool yet (`no-tool.txt`); `comment_change`, `comment_work`,
   `list_bots`, `bot_session`, `ask_bot`, `message_bot`, `stop_bot_session`, `report`,
   `delegate_work`, `set_work_blockers` and `update_work_plan` are tools; the plan's and the
@@ -2049,15 +2139,15 @@ with `agent-proto`'s), so the two can't drift.
 export type CredentialMode = "owner_plan" | "pool" | "asker_plan" | "endpoint";
 export type BotCredential = "inherit" | CredentialMode;
 export type Teammates = "owner_plan" | "ask_owner" | "asker_plan";
-export type DisplayState = "thinking" | "working" | "needs_you" | "blocked" | "done" | "failed";
+export type DisplayState = "thinking" | "working" | "needs_you" | "blocked" | "done" | "failed" | "stopped";
 export type SubjectKind = "change" | "work" | "chat" | "test";
 export type Home =
   | { kind: "machine"; id: string; label: string }
-  | { kind: "sandbox"; id: string | null; size: "small" | "medium" | "large"; label: string };
-export type HomeInput = { kind: "machine"; id: string } | { kind: "sandbox"; size: "small" | "medium" | "large" };
+  | { kind: "sandbox"; id: string | null; size: string; label: string };
+export type HomeInput = { kind: "machine"; id: string } | { kind: "sandbox"; size?: string };
 export type Avatar = { kind: "generated"; seed?: string | null } | { kind: "image"; url: string };
 
-export interface BotBudget { monthly_usd: number | null; session_usd: number | null; turn_minutes: number }
+export interface BotBudget { monthly_usd: number | null; session_usd: number | null; turn_minutes: number; goal_children: number }
 export interface BotAccess { repo: string; level: "read" | "write" } // repo: "owner/name"
 
 export interface Bot {
@@ -2069,6 +2159,16 @@ export interface Bot {
   home: Home; home_online: boolean; allow: string[]; fix_checks: boolean; budget: BotBudget;
   instructions_rev: number; busy: number; display: DisplayState;
   created_by: string; created_at: number; updated_at: number;
+  waiting: { reason: string; text: string; resume_at: number | null } | null; // its oldest held turn's
+}
+export interface ScheduledAskInput { message: string; cron: string; timezone?: string; enabled?: boolean }
+export interface ScheduledAsk {
+  id: string; bot: string; message: string; cron: string; timezone: string; enabled: boolean;
+  next_run_at: number | null;   // s; null while it's off
+  last: { at: number; session: string; display: DisplayState } | null;
+  note: string | null;          // why it turned itself off
+  created_by: string;           // its maker: each run acts within their rights now
+  created_at: number; updated_at: number;
 }
 export interface BotCreate {
   handle: string; display_name: string; role?: string; visibility?: "public" | "members";

@@ -37,6 +37,7 @@ pub(crate) fn routes() -> Router<Arc<Code>> {
         .route("/v1/code/changes/{id}/comments/{cid}", axum::routing::patch(super::comments::edit_change).delete(super::comments::delete_change))
         .route("/v1/code/work/{id}/comments", get(super::comments::list_work).post(super::comments::post_work))
         .route("/v1/code/work/{id}/comments/{cid}", axum::routing::patch(super::comments::edit_work).delete(super::comments::delete_work))
+        .route("/v1/code/repos/{owner}/{repo}/mentionable", get(super::comments::mentionable))
         .route("/v1/code/changes/{id}/bot-sessions", get(change_sessions))
         .route("/v1/code/work/{id}/bot-sessions", get(work_sessions))
         .route("/v1/code/owners/{owner}/bots", get(public_list))
@@ -46,6 +47,7 @@ pub(crate) fn routes() -> Router<Arc<Code>> {
         .merge(super::memory::routes())
         .merge(super::pool::routes())
         .merge(super::requests::routes())
+        .merge(super::schedules::routes())
         .merge(super::settings::routes())
         .merge(super::stops::routes())
 }
@@ -95,13 +97,13 @@ fn home_json(code: &Code, home: &str) -> (Value, bool) {
             (json!({ "kind": "machine", "id": id, "label": label }), m.is_some() && code.agents.online(id))
         }
         _ => {
-            let size = h["size"].as_str().unwrap_or("small");
+            let size = h["size"].as_str().or_else(|| code.sandboxes.sizes().first().map(|s| s.name.as_str())).unwrap_or_default();
             (json!({ "kind": "sandbox", "id": null, "size": size, "label": format!("A private sandbox ({size})") }), false)
         }
     }
 }
 
-fn avatar_json(avatar: &str) -> Value {
+pub(crate) fn avatar_json(avatar: &str) -> Value {
     // Only generated avatars exist until the upload route does (a later slice).
     json!({ "kind": "generated", "seed": parse_json(avatar, json!({}))["seed"].as_str() })
 }
@@ -128,7 +130,10 @@ fn avatar_input(v: Option<&Value>) -> Result<Option<String>> {
 
 fn budget_json(budget: &str) -> Value {
     let b = parse_json(budget, json!({}));
-    json!({ "monthly_usd": b["monthly_usd"].as_f64(), "session_usd": b["session_usd"].as_f64(), "turn_minutes": b["turn_minutes"].as_u64().unwrap_or(60) })
+    json!({
+        "monthly_usd": b["monthly_usd"].as_f64(), "session_usd": b["session_usd"].as_f64(), "turn_minutes": b["turn_minutes"].as_u64().unwrap_or(60),
+        "goal_children": super::goals::children_cap(budget),
+    })
 }
 
 /// A session's display state (§2.3) from its turns and the live step the mirror shows (`working`
@@ -141,6 +146,8 @@ pub(crate) fn display_of(active: Option<&str>, last: Option<&str>, live: &Value,
         Some("running") if live["step"]["status"] == "running" => "working",
         Some(_) => "thinking",
         None if matches!(last, Some("failed" | "refused")) => "failed",
+        // Stopped by a person (or roll): never shown as done.
+        None if last == Some("stopped") => "stopped",
         None => "done",
     }
 }
@@ -152,6 +159,13 @@ pub(crate) fn turn_states(code: &Code, session_id: &str) -> Result<(Option<Strin
         sql.query_row(&format!("SELECT state FROM bot_turns WHERE session_id = ? AND state IN ({ACTIVE_TURNS}) ORDER BY seq LIMIT 1"), [session_id], |r| r.get(0)).optional()?;
     let last: Option<String> = sql.query_row("SELECT state FROM bot_turns WHERE session_id = ? ORDER BY seq DESC LIMIT 1", [session_id], |r| r.get(0)).optional()?;
     Ok((active, last))
+}
+
+/// A session's display state now (§2.3), as anyone outside its owner sees it.
+pub(crate) fn session_display(code: &Code, id: &str) -> Result<&'static str> {
+    let (active, last) = turn_states(code, id)?;
+    let asking = super::requests::waiting_for(code, id)?.is_some();
+    Ok(display_of(active.as_deref(), last.as_deref(), &super::turn::live_of_session(code, id, false), asking))
 }
 
 /// How urgent a display state is, for a bot's own (the most urgent of its open sessions').
@@ -167,19 +181,41 @@ fn urgency(d: &str) -> u8 {
 }
 
 /// The bot's busy count and display state: its open sessions with a turn not yet ended.
-fn bot_activity(code: &Code, bot_id: &str) -> Result<(u64, &'static str)> {
+pub(crate) fn bot_activity(code: &Code, bot_id: &str) -> Result<(u64, &'static str)> {
     let open: Vec<String> = code.db.sql().query("SELECT id FROM bot_sessions WHERE bot_id = ? AND open = 1", [bot_id], |r| r.get(0))?;
     let (mut busy, mut display) = (0, "done");
     for id in open {
-        let (active, last) = turn_states(code, &id)?;
+        let (active, _) = turn_states(code, &id)?;
         busy += u64::from(active.is_some());
-        let asking = super::requests::waiting_for(code, &id)?.is_some();
-        let d = display_of(active.as_deref(), last.as_deref(), &super::turn::live_of_session(code, &id, false), asking);
+        let d = session_display(code, &id)?;
         if urgency(d) > urgency(display) {
             display = d;
         }
     }
     Ok((busy, display))
+}
+
+/// Why a bot is waiting: its oldest held turn's `{reason, text, resume_at}`, or null.
+pub(crate) fn waiting(code: &Code, bot_id: &str) -> Result<Value> {
+    held_where(code, "s.bot_id", bot_id)
+}
+
+/// The oldest held turn's `{reason, text, resume_at}` where `column` (`s.bot_id`, `s.id`) is
+/// `id`, or null.
+fn held_where(code: &Code, column: &str, id: &str) -> Result<Value> {
+    let held = code
+        .db
+        .sql()
+        .query_row(
+            &format!(
+                "SELECT t.reason, t.reason_text, t.resume_at FROM bot_turns t JOIN bot_sessions s ON s.id = t.session_id \
+                 WHERE {column} = ? AND t.state = 'held' ORDER BY t.created_at, t.id LIMIT 1"
+            ),
+            [id],
+            |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<i64>>(2)?)),
+        )
+        .optional()?;
+    Ok(held.map_or(Value::Null, |(reason, text, resume_at)| json!({ "reason": reason, "text": text.unwrap_or_default(), "resume_at": resume_at })))
 }
 
 pub(crate) fn bot_json(code: &Code, b: &BotRow) -> Result<Value> {
@@ -195,7 +231,7 @@ pub(crate) fn bot_json(code: &Code, b: &BotRow) -> Result<Value> {
         "teammates": b.teammates, "home": home, "home_online": home_online, "allow": json_list(&b.allow), "fix_checks": b.fix_checks,
         "budget": budget_json(&b.budget), "instructions_rev": rev, "busy": busy, "display": display,
         "created_by": code.owner_name_of(&b.created_by), "created_at": b.created_at, "updated_at": b.updated_at,
-        "usd_month": usd_month(code, &b.id)?, "last_activity": last_activity, "schedule": b.schedule.as_deref().map(|s| parse_json(s, Value::Null)),
+        "usd_month": usd_month(code, &b.id)?, "last_activity": last_activity, "waiting": waiting(code, &b.id)?,
     }))
 }
 
@@ -209,7 +245,8 @@ fn usd_month(code: &Code, bot_id: &str) -> Result<f64> {
         .db
         .sql()
         .query("SELECT t.usage FROM bot_turns t JOIN bot_sessions s ON s.id = t.session_id WHERE s.bot_id = ? AND t.created_at >= ?", params![bot_id, from], |r| r.get(0))?;
-    Ok(usages.iter().filter_map(|u| parse_json(u, json!({}))["usd"].as_f64()).sum())
+    // `+ 0.0`: an empty sum is a negative zero, which JSON would answer as `-0.0`.
+    Ok(usages.iter().filter_map(|u| parse_json(u, json!({}))["usd"].as_f64()).sum::<f64>() + 0.0)
 }
 
 /// Where a bot runs, in words a visitor may see: never a machine's own name.
@@ -228,7 +265,7 @@ fn public_home(code: &Code, b: &BotRow) -> Value {
 fn public_stats(code: &Code, caller: &Caller, bot_id: &str) -> Result<Value> {
     let rows = code.db.sql().query(
         "SELECT repo_id, COUNT(*), COUNT(CASE WHEN ended = 'done' THEN 1 END), COUNT(change_id), MAX(updated_at) \
-         FROM bot_sessions WHERE bot_id = ? AND repo_id IS NOT NULL GROUP BY repo_id",
+         FROM bot_sessions WHERE bot_id = ? AND repo_id IS NOT NULL AND subject_kind IN ('change', 'work') GROUP BY repo_id",
         [bot_id],
         |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?, r.get::<_, i64>(4)?)),
     )?;
@@ -273,7 +310,7 @@ pub(crate) fn subject_of(code: &Code, kind: &str, id: &str) -> Result<Option<(Re
 /// A session's row: what `SessionSummary` reads.
 pub(crate) struct SessionRow {
     id: String,
-    bot_id: String,
+    pub(crate) bot_id: String,
     subject_kind: String,
     subject_id: String,
     open: bool,
@@ -307,12 +344,26 @@ pub(crate) fn session_row(r: &code_sql::Row<'_>) -> code_sql::Result<SessionRow>
     })
 }
 
+/// A chat's title: its first message's first line (at most 80 characters), else "Chat" ("Test
+/// chat" for a test). A change or issue that's gone is "".
+fn chat_title(code: &Code, s: &SessionRow) -> Result<String> {
+    if !matches!(s.subject_kind.as_str(), "chat" | "test") {
+        return Ok(String::new());
+    }
+    let first: Option<String> = code.db.sql().query_row("SELECT message FROM bot_turns WHERE session_id = ? ORDER BY seq LIMIT 1", [s.id.as_str()], |r| r.get(0)).optional()?;
+    let line = first.as_deref().and_then(|m| m.lines().map(str::trim).find(|l| !l.is_empty())).map(|l| match l.char_indices().nth(80) {
+        Some((i, _)) => format!("{}…", &l[..i]),
+        None => l.to_string(),
+    });
+    Ok(line.unwrap_or_else(|| if s.subject_kind == "test" { "Test chat" } else { "Chat" }.to_string()))
+}
+
 /// `SessionSummary`, or `None` when `caller` can't read its subject's repo.
-fn summary_json(code: &Code, caller: &Caller, b: &BotRow, s: &SessionRow) -> Result<Option<Value>> {
+pub(crate) fn summary_json(code: &Code, caller: &Caller, b: &BotRow, s: &SessionRow) -> Result<Option<Value>> {
     let subject = match subject_of(code, &s.subject_kind, &s.subject_id)? {
         Some((r, v)) if Code::can_read(caller, &r) => v,
         Some(_) => return Ok(None),
-        None => json!({ "kind": s.subject_kind, "id": s.subject_id, "repo": null, "number": null, "title": "" }),
+        None => json!({ "kind": s.subject_kind, "id": s.subject_id, "repo": null, "number": null, "title": chat_title(code, s)? }),
     };
     let (active, last) = turn_states(code, &s.id)?;
     let turns: i64 = code.db.sql().query_row("SELECT COUNT(*) FROM bot_turns WHERE session_id = ?", [s.id.as_str()], |r| r.get(0))?;
@@ -320,7 +371,8 @@ fn summary_json(code: &Code, caller: &Caller, b: &BotRow, s: &SessionRow) -> Res
     let waiting = super::requests::waiting_for(code, &s.id)?;
     Ok(Some(json!({
         "id": s.id, "bot": s.bot_id, "handle": b.handle, "owner": code.owner_name_of(&b.owner_id), "subject": subject, "open": s.open,
-        "ended": s.ended, "display": display_of(active.as_deref(), last.as_deref(), &live, waiting.is_some()), "waiting_for": waiting.flatten(), "branch": s.branch,
+        "ended": s.ended, "display": display_of(active.as_deref(), last.as_deref(), &live, waiting.is_some()), "waiting_for": waiting.flatten(),
+        "held": held_where(code, "s.id", &s.id)?, "branch": s.branch,
         "change_id": s.change_id, "turn_count": turns, "started_by": code.owner_name_of(&s.started_by),
         "created_at": s.created_at, "updated_at": s.updated_at,
     })))
@@ -369,7 +421,7 @@ pub(crate) fn turns_json(code: &Code, session_id: &str, only: Option<&str>) -> R
             t["reply"] = super::turn::reply_of(code, machine.as_deref(), &t);
             for (k, default) in [
                 ("loaded", json!({ "instructions_rev": 0, "memory": [], "repo_files": [], "skipped": [] })),
-                ("usage", json!({ "tokens": 0, "minutes": 0, "usd": null })),
+                ("usage", json!({ "tokens": 0, "minutes": 0, "usd": null, "input": 0, "output": 0, "cache_read": 0 })),
             ] {
                 let mut v = parse_json(t[k].as_str().unwrap_or("{}"), json!({}));
                 if let (Some(obj), Some(d)) = (v.as_object_mut(), default.as_object()) {
@@ -402,6 +454,13 @@ pub(crate) fn session_view(code: &Code, caller: &Caller, b: &BotRow, id: &str) -
         return Ok(None);
     };
     session_json(code, caller, b, &s)
+}
+
+/// A session's bot and its `SessionSummary` as the owner's admins see it (for its events).
+pub(crate) fn summary_of(code: &Code, session: &str) -> Result<Option<(BotRow, Value)>> {
+    let Some(s) = code.db.sql().query_row(&format!("SELECT {SESSION_COLS} FROM bot_sessions WHERE id = ?"), [session], session_row).optional()? else { return Ok(None) };
+    let Some(b) = super::bot_by_id(code.db.sql(), &s.bot_id)? else { return Ok(None) };
+    Ok(summary_json(code, &Caller::Admin, &b, &s)?.map(|v| (b, v)))
 }
 
 /// A session whole, as its owner's admins see it, with the owner's id (for the agents stream).
@@ -459,7 +518,6 @@ fn nullable(v: Option<&Value>, what: &str) -> Result<Option<Option<String>>> {
 
 const CREDENTIALS: &[&str] = &["inherit", "owner_plan", "pool", "asker_plan", "endpoint"];
 const TEAMMATES: &[&str] = &["owner_plan", "ask_owner", "asker_plan"];
-const SIZES: &[&str] = &["small", "medium", "large"];
 
 /// The words after `…/bots/` that are routes of their own, so never a handle.
 const ROUTE_WORDS: &[&str] = &["settings", "me", "seats", "audit", "options", "test", "estop", "requests", "pool", "inbox", "digest"];
@@ -503,11 +561,14 @@ fn home_input(code: &Code, o: &Owner, v: &Value) -> Result<(String, Option<Vec<a
             Ok((json!({ "kind": "machine", "id": m.id }).to_string(), Some(m.info.map(|i| i.providers).unwrap_or_default())))
         }
         Some("sandbox") => {
-            let size = v.get("size").and_then(Value::as_str).unwrap_or("small");
-            if !SIZES.contains(&size) {
-                return Err(no_home(format!("A sandbox is {}.", SIZES.join(", "))));
+            // A size is one of the server's sandbox sizes; none is the server's default, decided
+            // when the sandbox is made.
+            let sizes = code.sandboxes.sizes();
+            match v.get("size") {
+                None | Some(Value::Null) => Ok((json!({ "kind": "sandbox" }).to_string(), None)),
+                Some(Value::String(s)) if sizes.iter().any(|x| &x.name == s) => Ok((json!({ "kind": "sandbox", "size": s }).to_string(), None)),
+                Some(_) => Err(no_home(format!("A sandbox's size is one of {}.", sizes.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", ")))),
             }
-            Ok((json!({ "kind": "sandbox", "size": size }).to_string(), None))
         }
         _ => Err(no_home("home is {\"kind\":\"machine\",\"id\":…} or {\"kind\":\"sandbox\",\"size\":…}.".into())),
     }
@@ -533,13 +594,19 @@ fn check_model(providers: Option<&[agent_proto::ProviderInfo]>, provider: &str, 
 fn budget_input(old: &str, v: Option<&Value>) -> Result<String> {
     let mut b = parse_json(old, json!({}));
     let Some(v) = v.filter(|v| !v.is_null()) else { return Ok(b.to_string()) };
-    let obj = v.as_object().ok_or_else(|| bad("budget is {monthly_usd, session_usd, turn_minutes}"))?;
+    let obj = v.as_object().ok_or_else(|| bad("budget is {monthly_usd, session_usd, turn_minutes, goal_children}"))?;
     for (k, val) in obj {
         match (k.as_str(), val) {
             ("monthly_usd" | "session_usd", Value::Null) => b[k] = Value::Null,
             ("monthly_usd" | "session_usd", Value::Number(n)) if n.as_f64().is_some_and(|f| f >= 0.0) => b[k] = val.clone(),
             ("turn_minutes", Value::Number(n)) if n.as_u64().is_some_and(|m| (1..=24 * 60).contains(&m)) => b[k] = val.clone(),
-            _ => return Err(bad(format!("budget.{k}: a number of dollars (or null), or turn_minutes from 1 to 1440"))),
+            ("goal_children", Value::Number(n)) if n.as_i64().is_some_and(|m| (1..=super::goals::CHILDREN_PER_GOAL_MAX).contains(&m)) => b[k] = val.clone(),
+            _ => {
+                return Err(bad(format!(
+                    "budget.{k}: a number of dollars (or null), turn_minutes from 1 to 1440, or goal_children from 1 to {}",
+                    super::goals::CHILDREN_PER_GOAL_MAX
+                )));
+            }
         }
     }
     Ok(b.to_string())
@@ -819,7 +886,10 @@ async fn remove(State(code): S, caller: Caller, Path((owner, handle)): Path<(Str
     let actor = code.bot_actor(&caller);
     code.db.sql().write(|c| {
         let t = now();
-        c.execute(&format!("UPDATE bot_turns SET state = 'stopped', reason = 'bot_deleted', ended_at = ? WHERE state IN ({ACTIVE_TURNS}) AND session_id IN (SELECT id FROM bot_sessions WHERE bot_id = ?)"), params![t, b.id])?;
+        c.execute(
+            &format!("UPDATE bot_turns SET state = 'stopped', reason = 'bot_deleted', reason_text = 'Its bot was deleted.', resume_at = NULL, ended_at = ? WHERE state IN ({ACTIVE_TURNS}) AND session_id IN (SELECT id FROM bot_sessions WHERE bot_id = ?)"),
+            params![t, b.id],
+        )?;
         c.execute("UPDATE bot_sessions SET open = 0, ended = 'stopped', updated_at = ? WHERE bot_id = ? AND open = 1", params![t, b.id])?;
         c.execute("DELETE FROM owner_tokens WHERE bot_id = ?", [b.id.as_str()])?;
         c.execute("DELETE FROM bot_access WHERE bot_id = ?", [b.id.as_str()])?;
@@ -827,6 +897,10 @@ async fn remove(State(code): S, caller: Caller, Path((owner, handle)): Path<(Str
         c.execute("DELETE FROM bot_memory WHERE bot_id = ?", [b.id.as_str()])?;
         c.execute("DELETE FROM bot_inbox WHERE bot_id = ?", [b.id.as_str()])?;
         c.execute("DELETE FROM bot_reservations WHERE bot_id = ?", [b.id.as_str()])?;
+        let schedules: Vec<String> = c.query("SELECT id FROM bot_schedules WHERE bot_id = ?", [b.id.as_str()], |r| r.get(0))?;
+        for s in schedules {
+            super::schedules::drop_on(c, &b.owner_id, &s)?;
+        }
         c.execute("DELETE FROM bots WHERE id = ?", [b.id.as_str()])?;
         audit(c, &o.id, Some(&b.id), &actor, "deleted", &json!({ "handle": b.handle }))?;
         Ok::<_, Error>(())
@@ -944,7 +1018,7 @@ struct Before {
 async fn public_activity(State(code): S, caller: Caller, Path((owner, handle)): Path<(String, String)>, Q(q): Q<Before>) -> Result<Json<Vec<Value>>> {
     let b = public_bot(&code, &caller, &owner, &handle)?;
     let rows = code.db.sql().query(
-        &format!("SELECT {SESSION_COLS} FROM bot_sessions WHERE bot_id = ? AND repo_id IS NOT NULL AND updated_at < ? ORDER BY updated_at DESC, id DESC LIMIT ?"),
+        &format!("SELECT {SESSION_COLS} FROM bot_sessions WHERE bot_id = ? AND repo_id IS NOT NULL AND subject_kind IN ('change', 'work') AND updated_at < ? ORDER BY updated_at DESC, id DESC LIMIT ?"),
         params![b.id, q.before.unwrap_or(i64::MAX), PAGE * 4],
         session_row,
     )?;

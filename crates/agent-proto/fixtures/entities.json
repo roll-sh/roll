@@ -332,6 +332,51 @@
     }
   },
   {
+    "kind": "run",
+    "id": "run_8899aabbccddeeff",
+    "thread": "thr_a1b2c3d4e5f60718",
+    "ordinal": 4,
+    "provider": "claude",
+    "model": "claude-opus-5-5",
+    "status": "failed",
+    "prompt": "The queue test fails one time in ten. Find out why.",
+    "idle_compaction": false,
+    "requested_at": 1762000000000,
+    "started_at": 1762000000020,
+    "completed_at": 1762000000600,
+    "stat": {
+      "files": 2,
+      "additions": 3,
+      "deletions": 1
+    },
+    "files": [
+      {
+        "path": "src/queue.rs",
+        "change": "modify",
+        "additions": 2,
+        "deletions": 1
+      },
+      {
+        "path": "tests/queue_flaky.rs",
+        "change": "add",
+        "additions": 1,
+        "deletions": 0
+      }
+    ],
+    "usage": {
+      "input_tokens": 0,
+      "output_tokens": 0,
+      "cached_tokens": 0
+    },
+    "context": {
+      "used_tokens": 18500
+    },
+    "error": "Claude usage limit reached. Send the message again once the limit resets.",
+    "limit": {
+      "resets_at": 1762003600000
+    }
+  },
+  {
     "kind": "node",
     "id": "nod_0000000000000001",
     "thread": "thr_a1b2c3d4e5f60718",

@@ -144,11 +144,13 @@ pub(super) fn repo_of(code: &Code, r: &RepoRef) -> Result<RepoRow> {
     }
 }
 
-/// The repo a command works on, checked: one of the machine's owner's, and `push` only for a
-/// sender who may write it.
+/// The repo a command works on, checked: one of the machine's owner's, or (a bot's turn on its
+/// asker's plan, docs/code/bots.md §6.2) one the machine's person can read now, when the turn
+/// acts within that person's rights; and `push` only for a sender who may write it. The bot's own
+/// rights (the least of the bot's, its asker's and its person's) are checked after.
 fn granted_repo(code: &Code, caller: &Caller, m: &MachineRow, asked: &RepoRef, push: bool) -> Result<RepoRow> {
     let r = repo_of(code, asked).map_err(|_| Error::NotFound(format!("repository {}/{}", asked.owner, asked.repo)))?;
-    if r.owner_id != m.owner_id {
+    if r.owner_id != m.owner_id && !persons_machine(code, caller, m, &r)? {
         return Err(Error::Invalid(format!("{}/{} isn't the machine's owner's: only their own repos open on their machines", asked.owner, asked.repo)));
     }
     if !Code::can_read(caller, &r) {
@@ -158,6 +160,18 @@ fn granted_repo(code: &Code, caller: &Caller, m: &MachineRow, asked: &RepoRef, p
         code.check_write(caller, &r)?;
     }
     Ok(r)
+}
+
+/// A bot's turn on a person's machine, the person being the one it acts for (its asker, on their
+/// own plan) or a personal bot's own person: the repo is one that person reads now, looked up on
+/// this request. The turn's own rights still decide what the grant reaches.
+fn persons_machine(code: &Code, caller: &Caller, m: &MachineRow, r: &RepoRow) -> Result<bool> {
+    let Some(b) = caller.bot() else { return Ok(false) };
+    let theirs = |who: &Option<String>| who.as_deref() == Some(m.owner_id.as_str());
+    if b.turn.is_none() || !(theirs(&b.principal) || theirs(&b.owner_user)) {
+        return Ok(false);
+    }
+    Ok(code.person_caller(&m.owner_id)?.is_some_and(|person| Code::can_read(&person, r)))
 }
 
 /// A grant for `r`; with `push`, it may push that one branch (`refs/heads/<push>`).

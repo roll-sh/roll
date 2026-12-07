@@ -13,6 +13,9 @@ use anyhow::Result;
 use code_sql::{Backend, Conn, OptionalExtension, Row, params};
 use serde_json::{Value, json};
 
+/// A recorded check's promises, the bot owners to wake, and the bots' comments to post.
+pub(crate) type Checked = (crate::webhooks::Promises, Vec<String>, Vec<crate::bots::comments::Kept>);
+
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS owners (
     id TEXT PRIMARY KEY,
@@ -395,7 +398,7 @@ pub struct RepoQueue {
 }
 
 const WORK_COLS: &str =
-    "id, repo_id, number, title, body, labels, priority, state, source, github_url, claimed_by, lease_until, created_at, updated_at, outside, assignee, delegate";
+    "id, repo_id, number, title, body, labels, priority, state, source, github_url, claimed_by, lease_until, created_at, updated_at, outside, assignee, delegate, parent_id, acceptance";
 
 fn work_row(r: &Row<'_>) -> code_sql::Result<WorkItem> {
     Ok(WorkItem {
@@ -414,6 +417,9 @@ fn work_row(r: &Row<'_>) -> code_sql::Result<WorkItem> {
         claimed_by: r.get(10)?,
         lease_until: r.get(11)?,
         changes: Vec::new(),
+        linked: Vec::new(),
+        parent_id: r.get(17)?,
+        acceptance: serde_json::from_str(&r.get::<_, String>(18)?).unwrap_or_else(|_| serde_json::json!([])),
         created_at: r.get(12)?,
         updated_at: r.get(13)?,
         outside: r.get::<_, i64>(14)? != 0,
@@ -1402,7 +1408,7 @@ impl Db {
     /// webhooks in the same transaction.
     /// Record a check, promising its events; a finished one on a bot's own head may queue the
     /// bot's turn in the same write (`bots::ways::on_check`). The promises, and the bot owners to wake.
-    pub fn upsert_check(&self, change_id: &str, head: Option<&str>, ch: &Check) -> Result<Option<(crate::webhooks::Promises, Vec<String>)>> {
+    pub(crate) fn upsert_check(&self, change_id: &str, head: Option<&str>, ch: &Check) -> Result<Option<Checked>> {
         self.write(|c| {
             let current: Option<(String, String, i64)> = c.query_row("SELECT head, repo_id, revision FROM changes WHERE id = ?", [change_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
             if let Some(head) = head
@@ -1448,11 +1454,11 @@ impl Db {
                 p.promise(c, repo, "check", change_id, Some(&json!({ "change": change_id, "check": row })))?;
                 p.promise(c, repo, "change", change_id, None)?;
             }
-            let wake = match &current {
-                Some((head, _, _)) => crate::bots::ways::on_check(c, change_id, head, &ch.name, ch.status, ch.summary.as_deref())?,
-                None => vec![],
+            let (wake, kept) = match &current {
+                Some((head, _, _)) => crate::bots::ways::on_check(c, &mut p, change_id, head, &ch.name, ch.status, ch.summary.as_deref())?,
+                None => (vec![], vec![]),
             };
-            Ok(Some((p, wake)))
+            Ok(Some((p, wake, kept)))
         })
     }
 
@@ -1523,7 +1529,10 @@ impl Db {
     }
 
     fn with_changes(&self, mut w: WorkItem) -> Result<WorkItem> {
-        w.changes = self.changes_for_work(&w.id)?;
+        w.linked = self.sql.query("SELECT id, number, title, state FROM changes WHERE work_item = ? ORDER BY number", [w.id.as_str()], |r| {
+            Ok(crate::model::LinkedChange { id: r.get(0)?, number: r.get::<_, i64>(1)? as u64, title: r.get(2)?, state: r.get(3)? })
+        })?;
+        w.changes = w.linked.iter().map(|c| c.id.clone()).collect();
         let owner: Option<String> = self.sql.query_row("SELECT owner_id FROM repos WHERE id = ?", [w.repo_id.as_str()], |r| r.get(0)).optional()?;
         w.assignee = w.assignee_id.as_deref().map(|id| crate::bots::ways::work_person(&self.sql, id, owner.as_deref())).transpose()?.flatten();
         w.delegate = w.delegate_id.as_deref().map(|id| crate::bots::ways::work_person(&self.sql, id, owner.as_deref())).transpose()?.flatten();

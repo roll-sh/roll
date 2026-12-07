@@ -12,6 +12,7 @@ pub(crate) mod api;
 pub(crate) mod authority;
 pub(crate) mod comments;
 pub(crate) mod credential;
+pub mod events;
 pub(crate) mod goals;
 pub(crate) mod inbox;
 pub(crate) mod limits;
@@ -20,11 +21,18 @@ pub(crate) mod pool;
 pub mod mentions;
 pub(crate) mod prompt;
 pub(crate) mod requests;
+pub(crate) mod schedules;
 pub(crate) mod sessions;
 pub(crate) mod settings;
 pub(crate) mod stops;
 pub(crate) mod turn;
 pub(crate) mod ways;
+
+/// Whether an automation is one of roll's own for bots (a bot's turns, `aut_bot_…`; a scheduled
+/// ask, `aut_bsc_…`): never listed, streamed or changed through the automations API.
+pub fn hidden_automation(id: &str) -> bool {
+    id.starts_with("aut_bot_") || id.starts_with("aut_bsc_")
+}
 
 /// The automations engine's source for bots' turns: each bot's hidden automation (one run per
 /// turn), its events and its steps (`bot.prepare`, `bot.report`).
@@ -272,6 +280,20 @@ CREATE TABLE IF NOT EXISTS bot_reservations (
     created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS bot_reservations_bot ON bot_reservations (bot_id, month);
+-- A bot's scheduled asks (`schedules`): what it's asked and who made it (its turns' principal).
+-- When it runs is its hidden automation's (`aut_<id>`: the cron line, the switch, `next_at`).
+CREATE TABLE IF NOT EXISTS bot_schedules (
+    id TEXT PRIMARY KEY,
+    bot_id TEXT NOT NULL,
+    message TEXT NOT NULL,
+    made_by TEXT NOT NULL,
+    note TEXT,
+    last_at INTEGER,
+    last_session TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS bot_schedules_bot ON bot_schedules (bot_id, created_at);
 "#;
 
 /// The columns bots add to tables: which bot and turn an owner token belongs to, and when a
@@ -291,9 +313,8 @@ pub(crate) const COLUMNS: &[(&str, &str, &str)] = &[
     ("work_items", "delegate", "TEXT"),
     // A credential a person picked for a turn by answering a request (§3.4, step 2).
     ("bot_turns", "choice", "TEXT"),
-    // A bot's own emergency stop (§5.9), and when it takes work (`BotSchedule`).
+    // A bot's own emergency stop (§5.9).
     ("bots", "estop", "INTEGER NOT NULL DEFAULT 0"),
-    ("bots", "schedule", "TEXT"),
     // The goal an issue is part of, and its acceptance criteria (§5.7).
     ("work_items", "parent_id", "TEXT"),
     ("work_items", "acceptance", "TEXT NOT NULL DEFAULT '[]'"),
@@ -337,12 +358,10 @@ pub struct BotRow {
     pub updated_at: i64,
     /// Its own emergency stop (§5.9): no turn starts while it's on.
     pub estop: bool,
-    /// JSON `BotSchedule`, or `None`: it takes work at any hour.
-    pub schedule: Option<String>,
 }
 
 pub(crate) const BOT_COLS: &str = "id, owner_id, handle, display_name, role, avatar, visibility, state, can_lead, provider, model, effort, credential, \
-     endpoint_id, teammates, home, owner_user, allow, fix_checks, budget, created_by, created_at, updated_at, estop, schedule";
+     endpoint_id, teammates, home, owner_user, allow, fix_checks, budget, created_by, created_at, updated_at, estop";
 
 pub(crate) fn bot_row(r: &Row<'_>) -> code_sql::Result<BotRow> {
     Ok(BotRow {
@@ -370,7 +389,6 @@ pub(crate) fn bot_row(r: &Row<'_>) -> code_sql::Result<BotRow> {
         created_at: r.get(21)?,
         updated_at: r.get(22)?,
         estop: r.get::<_, i64>(23)? != 0,
-        schedule: r.get(24)?,
     })
 }
 
@@ -496,6 +514,18 @@ impl Code {
             }
         }
         Ok(Arc::new(BotCaller { bot, turn, principal, owner_user, repos }))
+    }
+
+    /// Who can fix a bot's settings, as server texts say it: `you` for a person's own bots (they
+    /// manage them), `an admin` for an org's. Capitalised at the start of a sentence.
+    pub(crate) fn fixer(&self, owner_id: &str, capital: bool) -> &'static str {
+        let personal = self.db.owner_by_id(owner_id).ok().flatten().is_some_and(|o| o.kind == OwnerKind::User);
+        match (personal, capital) {
+            (true, false) => "you",
+            (true, true) => "You",
+            (false, false) => "an admin",
+            (false, true) => "An admin",
+        }
     }
 
     /// A person as a caller of their own (`own_…`, a user owner), with what they reach of their

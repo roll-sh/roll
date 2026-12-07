@@ -889,6 +889,38 @@ async fn a_bot_is_asked_listed_and_stopped() {
     assert_eq!(e.json(&["code", "bot", "estop", "acme", "--off"]).await["estop"].as_bool(), Some(false));
 }
 
+/// `roll code bot schedule`: a person's own bot asked on a schedule (theirs to set up: the
+/// operator's token is refused), changed, run now (the session it opened), turned off and removed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bot_is_asked_on_a_schedule() {
+    let e = env(Some("admin-secret")).await;
+    let op = |args: &[&'static str]| -> Vec<&'static str> { ["--token", "admin-secret"].into_iter().chain(args.iter().copied()).collect() };
+    e.ok(&op(&["code", "owners", "create", "ada", "--user"])).await;
+    e.ok(&op(&["code", "create", "ada/notes"])).await;
+    let token = e.ok(&op(&["code", "token", "create", "ada", "cli"])).await.trim().to_string();
+    fn as_ada<'a>(token: &'a str, args: &[&'a str]) -> Vec<&'a str> {
+        ["--token", token].into_iter().chain(args.iter().copied()).collect()
+    }
+    let token = token.as_str();
+    let ada = |args: &[&'static str]| as_ada(token, args);
+    e.ok(&ada(&["code", "bot", "create", "ada/helper", "--repo", "ada/notes"])).await;
+    assert!(e.ok(&ada(&["code", "bot", "schedule", "ada/helper"])).await.contains("no schedules"));
+    assert!(e.fails(&op(&["code", "bot", "schedule", "ada/helper", "add", "0 9 * * *", "tidy up"]), 1).await.contains("as a person"));
+    let err = e.fails(&ada(&["code", "bot", "schedule", "ada/helper", "add", "* * * * *", "tidy up"]), 1).await;
+    assert!(err.contains("15 minutes"), "{err}");
+    let made = e.json(&ada(&["code", "bot", "schedule", "ada/helper", "add", "0 9 * * 1-5", "tidy up", "--timezone", "Europe/Budapest"])).await;
+    let id: &'static str = Box::leak(made["id"].as_str().unwrap().to_string().into_boxed_str());
+    assert_eq!((made["enabled"].as_bool(), made["timezone"].as_str(), made["created_by"].as_str()), (Some(true), Some("Europe/Budapest"), Some("ada")), "{made}");
+    assert!(e.ok(&ada(&["code", "bot", "schedule", "ada/helper"])).await.contains("next "));
+    let run = e.json(&ada(&["code", "bot", "schedule", "ada/helper", "run", id])).await;
+    assert!(run["id"].as_str().unwrap().starts_with("bss_"), "{run}");
+    let off = e.json(&ada(&["code", "bot", "schedule", "ada/helper", "edit", id, "--enabled", "false", "--message", "tidy up, then say so"])).await;
+    assert_eq!((off["enabled"].as_bool(), off["next_run_at"].as_i64(), off["message"].as_str()), (Some(false), None, Some("tidy up, then say so")), "{off}");
+    assert!(e.ok(&ada(&["code", "bot", "schedule", "ada/helper"])).await.contains(" off "));
+    e.ok(&ada(&["code", "bot", "schedule", "ada/helper", "rm", id])).await;
+    assert_eq!(e.json(&ada(&["code", "bot", "schedule", "ada/helper"])).await, json!([]));
+}
+
 /// `roll code … | head`: a reader that goes away must end `roll` quietly, not with a panic.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_closed_pipe_ends_quietly() {
