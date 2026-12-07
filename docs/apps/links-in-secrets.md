@@ -192,10 +192,14 @@ test. The managed kinds and B's use came next (below).
   credential was handed over) is a 409: the keys keep the options they were issued with, and
   nothing reissues them. Unlink it and link it again.
 - **Moving away.** A service moved to another project or owner takes its link keys, live and
-  managed, out of the old project's folders before the move's write, as the mover, with
-  `retire_now` (#2016): its issued bucket, stream, queue and search credentials end at once. A
-  refusal never holds the move; the keys stay, named in `left_out`, recorded for the next move or
-  delete. The old `/services/<id>` folder stays: it holds the variables the service moved there,
+  managed, out of the old project's folders with `retire_now` (#2016): its issued bucket, stream,
+  queue and search credentials end at once. A move to another project of the same owner deletes
+  them before its write, as the mover. A transfer to another owner deletes them right after its
+  write, as whoever offered it, at their rights then (roll secrets' `delete_keys_as_maker`), and
+  as the accepter only if that's refused. A refusal never holds the move; the keys stay, named in
+  `left_out`, recorded (`left_link_keys`, with who made or offered the move) and tried again as
+  them by the prune sweep every hour and at the service's next move or delete, past its purge,
+  until they're gone. The old `/services/<id>` folder stays: it holds the variables the service moved there,
   which stay the old project's, and roll apps never deletes a folder it doesn't purge.
 - **Not done.** Two services that linked one resource with the same
   options before #1976 still share one credential in an environment until either folder's next

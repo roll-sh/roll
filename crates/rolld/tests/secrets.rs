@@ -1714,7 +1714,8 @@ async fn a_links_url_moves_into_the_folder_and_a_preview_gets_its_branchs_never_
     }
     assert!(puts(worker_key.clone()).await, "worker's key keeps working after web's rotation");
     // Moved to another owner's project, worker leaves no link key in this project's folder: they
-    // go as whoever accepts it, and the key roll secrets issued there ends at once.
+    // go as whoever offered it (this project's side), though the token accepting it may not touch
+    // this project's secrets, and the key roll secrets issued there ends at once.
     let cookie = sign_in(r, &outbox).await;
     let session: Value = r.http.get(format!("{}/v1/accounts/session", r.api)).header("cookie", &cookie).send().await.unwrap().json().await.unwrap();
     let hers = r.http.post(format!("{}/v1/workspace/projects", r.api)).header("cookie", &cookie).header("origin", DASHBOARD).header("x-roll-csrf", session["csrf"].as_str().unwrap()).json(&json!({ "name": "notes" }));
@@ -1733,10 +1734,16 @@ async fn a_links_url_moves_into_the_folder_and_a_preview_gets_its_branchs_never_
     for _ in 0..2 {
         r.call(reqwest::Method::DELETE, &format!("/v1/apps/services/{clash}"), None).await;
     }
-    let accepted = r.post(&accept, json!({})).await;
-    assert!(!accepted["left_out"].to_string().contains("links' keys"), "{accepted}");
+    let rules = json!([{ "product": "apps", "resources": [{ "project": hers }], "actions": { "read": "allow", "admin": "allow" } }]);
+    let theirs = r.post("/v1/access/tokens", json!({ "name": "notes-admin", "rules": rules })).await["token"].as_str().unwrap().to_string();
+    let accepted = r.http.post(format!("{}{accept}", r.api)).bearer_auth(&theirs).json(&json!({})).send().await.unwrap();
+    let (st, accepted) = (accepted.status().as_u16(), accepted.text().await.unwrap());
+    assert!(st == 200 && !accepted.contains("links' keys"), "{st} {accepted}");
     let old_folder = r.get(&format!("{secrets}/production/secrets?path=/services/{worker}")).await;
     assert!(old_folder.as_array().unwrap().iter().all(|k| k["link"].is_null()), "no link key stays behind: {old_folder}");
+    let audit = r.get(&format!("/v1/secrets/projects/{project}/audit?env=production")).await;
+    let by_offerer = audit.as_array().unwrap().iter().find(|e| e["actor"] == format!("apps:move:{worker}")).cloned();
+    assert!(by_offerer.is_some(), "deleted as whoever offered it, roll acting for them: {audit}");
     let began = Instant::now();
     while puts(worker_key.clone()).await {
         assert!(began.elapsed() < Duration::from_secs(60), "the key issued in the old project stops working");

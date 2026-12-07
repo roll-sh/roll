@@ -201,6 +201,8 @@ pub struct NodeConfig {
     /// Resolves the credential references clusters' snapshot repositories name
     /// (`search_es::secret_refs`); `None`: they're refused.
     pub secret_refs: Option<search_es::secret_refs::Resolver>,
+    /// roll streams, for clusters' `roll_stream` connectors; `None`: they fail.
+    pub streams: Option<search_es::xpack::entsearch::sync::stream::Streams>,
     /// Where branches' states were copied from (`search_es::ClusterConfig::lineage`); `None`:
     /// nowhere readable.
     pub lineages: Option<Arc<dyn Lineages>>,
@@ -251,6 +253,7 @@ impl Default for NodeConfig {
             audit: crate::audit::AuditConfig::default(),
             embedder: None,
             secret_refs: None,
+            streams: None,
             lineages: None,
         }
     }
@@ -369,9 +372,14 @@ impl Loaded {
     /// Running OpenSearch jobs (ISM steps) and connector syncs write through the cluster like
     /// requests do.
     fn pinned(&self) -> bool {
-        !self.cluster.tasks.is_empty()
-            || self.cluster.jobs.busy()
-            || self.cluster.xpack.connector_syncs.busy()
+        self.in_use_by_work() || self.cluster.xpack.connector_syncs.busy()
+    }
+
+    /// [`Loaded::pinned`] but for `roll_stream` connectors' syncs, which keep the cluster loaded
+    /// while they write but aren't a use of it: they never move its idle clock.
+    fn in_use_by_work(&self) -> bool {
+        let syncs = &self.cluster.xpack.connector_syncs;
+        !self.cluster.tasks.is_empty() || self.cluster.jobs.busy() || (syncs.busy() && !syncs.only_streams())
             || self.cluster.xpack.alerting_runs.busy()
             || self.cluster.xpack.watcher_runs.busy()
             // A following cluster stays loaded (a sleeping follower would lag without bound),
@@ -1689,6 +1697,7 @@ impl Node {
         cfg.catalog_id = spec.catalog_id.clone();
         cfg.owner = spec.owner.clone();
         cfg.secret_refs = self.cfg.secret_refs.clone();
+        cfg.streams = self.cfg.streams.clone();
         cfg.branch_of = spec.branch_of.clone();
         cfg.parent = spec.parent.clone();
         cfg.lineage = spec.parent.as_deref().and_then(|p| self.cfg.lineages.as_ref().map(|l| l.of(p)));
@@ -1827,12 +1836,19 @@ impl Node {
                 if l.held_by_contexts(now, self.cfg.context_pin) {
                     return false;
                 }
+                let limit = l.spec().idle_unload.or(default);
+                let idle_past = |l: &Loaded| limit.is_some_and(|t| l.in_flight() == 0 && now.saturating_sub(l.last_used.load(Ordering::SeqCst)) >= t.as_millis() as u64);
                 if l.pinned() {
-                    l.last_used.fetch_max(now, Ordering::SeqCst);
+                    if l.in_use_by_work() {
+                        l.last_used.fetch_max(now, Ordering::SeqCst);
+                    } else if idle_past(l) {
+                        // Only stream syncs hold it, and nobody uses it: they stop after their
+                        // page, and a later tick lets it go.
+                        l.cluster.xpack.connector_syncs.yield_streams();
+                    }
                     return false;
                 }
-                let Some(limit) = l.spec().idle_unload.or(default) else { return false };
-                l.in_flight() == 0 && now.saturating_sub(l.last_used.load(Ordering::SeqCst)) >= limit.as_millis() as u64 && self.may_drop(l, "idle")
+                idle_past(l) && self.may_drop(l, "idle")
             })
             .map(|(k, _)| k.clone())
             .collect()
@@ -3003,6 +3019,55 @@ mod tests {
         // Waking keeps the metadata.
         let r = n.handle(req("/idx", Some(basic("c1", "pw1")))).await;
         assert_eq!(r.status, 200);
+    }
+
+    /// A cluster nobody uses still sleeps at its idle timeout while a `roll_stream` connector reads
+    /// a topic that never runs dry: the sync isn't a use of it, so it stops after its page.
+    #[tokio::test]
+    async fn a_stream_sync_never_keeps_an_idle_cluster_awake() {
+        use search_es::xpack::entsearch::sync::stream::{Batch, Failure, LINK_HEADER, Link, Read, Record, RollStreams, Streams};
+        struct Endless(std::sync::atomic::AtomicI64);
+        #[async_trait::async_trait]
+        impl RollStreams for Endless {
+            async fn resolve(&self, s: &str, _t: &str) -> Result<String, Failure> {
+                Ok(s.into())
+            }
+            async fn reaches(&self, _m: &str, _s: &str) -> bool {
+                true
+            }
+            async fn read(&self, _m: &str, _s: &str, _t: &str, _r: &Read) -> Result<Batch, Failure> {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let o = self.0.fetch_add(1, Ordering::SeqCst);
+                let record = Record { partition: 0, offset: o, timestamp: 0, key: None, key_binary: false, value: Some(r#"{"n":1}"#.into()), binary: false, oversize: false };
+                Ok(Batch { records: vec![record], cursor: format!("0.{}", o + 1) })
+            }
+        }
+        let endless = Arc::new(Endless(Default::default()));
+        // In memory only here: the node may let what it indexed go when the cluster sleeps.
+        let cfg = NodeConfig { idle_unload: Some(Duration::from_millis(300)), streams: Some(Streams(endless.clone())), unload_memory_only: true, ..NodeConfig::default() };
+        let (n, _) = node(cfg);
+        let call = |method: &str, uri: &str, body: &str, link: bool| {
+            let mut r = EsRequest::json(method, uri, body.to_string());
+            r.headers.push(("Authorization".into(), basic("c1", "pw1")));
+            if link {
+                r.headers.push((LINK_HEADER.into(), Link { maker: "operator".into(), stream: "st".into(), topic: "t".into() }.to_json()));
+            }
+            r
+        };
+        assert!(n.handle(call("PUT", "/_connector/feed", r#"{"index_name":"content-feed","is_native":true,"service_type":"roll_stream"}"#, true)).await.status < 300);
+        assert!(n.handle(call("PUT", "/_connector/feed/_configuration", r#"{"values":{"stream":"st","topic":"t"}}"#, false)).await.status < 300);
+        assert!(n.handle(call("POST", "/_connector/_sync_job", r#"{"id":"feed"}"#, false)).await.status < 300);
+        // It reads, and the cluster goes to sleep all the same.
+        let slept = tokio::time::timeout(Duration::from_secs(10), async {
+            while endless.0.load(Ordering::SeqCst) < 3 || !n.loaded().is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        if slept.is_err() {
+            let jobs = n.handle(call("GET", "/_connector/_sync_job", "", false)).await;
+            panic!("still loaded {:?} after {} reads: {}", n.loaded(), endless.0.load(Ordering::SeqCst), String::from_utf8_lossy(&jobs.body));
+        }
     }
 
     #[tokio::test]

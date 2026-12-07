@@ -1566,6 +1566,12 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/orgs/{org}/invites", "workspace", ADMIN, one(&["org"], "org")),
     row("DELETE", "/v1/orgs/{org}/invites/{invite}", "workspace", ADMIN, one(&["org"], "org")),
     row("POST", "/v1/orgs/{org}/invites/{invite}/resend", "workspace", ADMIN, one(&["org"], "org")),
+    // SCIM groups linked to the org (docs/orgs.md, "Groups from an identity provider"): managing
+    // members, so `admin`, as invites; the workspace also asks that the caller's rules cover an
+    // owner's to link or unlink one (only owners do), and that a person is in the group they link.
+    row("GET", "/v1/orgs/{org}/groups", "workspace", ADMIN, one(&["org"], "org")),
+    row("PUT", "/v1/orgs/{org}/groups/{group}", "workspace", ADMIN, one(&["org"], "org")),
+    row("DELETE", "/v1/orgs/{org}/groups/{group}", "workspace", ADMIN, one(&["org"], "org")),
     // An org's billing (docs/billing.md): its members read where it stands this month; its owners
     // and admins read statements (every resource's line) and set the spend cap. Checkout and the
     // portal answer a Stripe link that manages the org's payment: a person's signed-in session's,
@@ -1895,6 +1901,9 @@ static ROWS: &[Row] = &[
     // admin, as an outside integration's setup is; stopping it too (it silences the audit
     // log's copy). Reading it (state, never the headers' values or the URL's query) is a read; a
     // test send to where it already points, a write, as a health alert's is.
+    // A roll stream's topic into the cluster: `read` on the stream is asked by search itself
+    // (`Grant::allows`, and roll-access for the maker on every read).
+    row("POST", "/v1/search/clusters/{id}/connectors/roll-stream", "search", W, one(PG, "cluster")),
     row("GET", "/v1/search/clusters/{id}/export", "search", R, one(PG, "cluster")),
     row("PUT", "/v1/search/clusters/{id}/export", "search", ADMIN, one(PG, "cluster")),
     row("DELETE", "/v1/search/clusters/{id}/export", "search", ADMIN, one(PG, "cluster")),
