@@ -2700,6 +2700,8 @@ static ROWS: &[Row] = &[
     row("*", "/v1/code/repos/{owner}/{repo}/ci/runners", "code", ADMIN, one(REPO, "repo")),
     row("GET", "/v1/code/repos/{owner}/{repo}/ci/runners", "code", R, one(REPO, "repo")),
     row("*", "/v1/code/repos/{owner}/{repo}/ci/runners/{runner}", "code", ADMIN, one(REPO, "repo")),
+    // The owner's runners a repo's managers may enable (names and states): its managers'.
+    row("GET", "/v1/code/repos/{owner}/{repo}/ci/runner-options", "code", ADMIN, one(REPO, "repo")),
     // roll CI's runs and their logs: the repo's readers'. A log is what a check printed with its
     // secret values masked (a fork's approved head runs with the environment its roll.toml names,
     // masked the same), so it's read like the repo's code, never

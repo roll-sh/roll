@@ -361,7 +361,7 @@ impl Code {
     /// ends as roll's failure and is retried), all in one write; then audited in each repo it was
     /// enabled for. False when it was revoked already.
     pub(crate) fn revoke_ci_runner(&self, r: &store::RunnerRow, by: &str, leaked: Option<&str>) -> crate::Result<bool> {
-        let Some(repos) = store::revoke_runner(self.db.sql(), &r.owner_id, &r.id)? else { return Ok(false) };
+        let Some(repos) = store::revoke_runner(self.db.sql(), &r.owner_id, &r.id, by)? else { return Ok(false) };
         self.ci_runners.kick(&r.id, link::CLOSE_REVOKED);
         let mut what = serde_json::json!({ "runner": r.id, "name": r.name });
         if let Some(at) = leaked {

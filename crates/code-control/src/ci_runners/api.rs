@@ -51,6 +51,7 @@ pub fn routes() -> Router<Arc<Code>> {
         .route("/v1/code/owners/{owner}/ci/runners/{runner}", delete(revoke))
         .route("/v1/code/repos/{owner}/{repo}/ci/runners", get(repo_runners).patch(repo_settings))
         .route("/v1/code/repos/{owner}/{repo}/ci/runners/{runner}", put(enable).delete(disable))
+        .route("/v1/code/repos/{owner}/{repo}/ci/runner-options", get(runner_options))
 }
 
 fn bearer(headers: &HeaderMap) -> Option<&str> {
@@ -100,9 +101,13 @@ fn view(code: &Code, r: &RunnerRow, owner: &str) -> Value {
         "owner": owner,
         "registered_by": r.registered_by,
         "created_at": r.created_at / 1000,
-        "online": r.seen_until > code_sql::now_ms(),
+        "online": r.revoked_at.is_none() && r.seen_until > code_sql::now_ms(),
+        "last_seen_at": r.last_seen.map(|t| t / 1000),
         "machine": r.info,
         "repos": repos,
+        "revoked": r.revoked_at.is_some(),
+        "revoked_at": r.revoked_at.map(|t| t / 1000),
+        "revoked_by": r.revoked_by,
     })
 }
 
@@ -113,7 +118,11 @@ async fn list(State(code): S, caller: Caller, Path(owner): Path<String>) -> Resu
     if !Code::manages(&caller, &o.id) {
         return Err(Error::NotFound(format!("owner {owner}")));
     }
-    let runners: Vec<Value> = store::runners(code.db.sql(), &o.id)?.iter().map(|r| view(&code, r, &o.name)).collect();
+    // The live ones, then those revoked lately (newest first): a revoke shows wherever the list is
+    // read, not only where it was made.
+    let mut all = store::runners(code.db.sql(), &o.id)?;
+    all.extend(store::revoked_lately(code.db.sql(), &o.id)?);
+    let runners: Vec<Value> = all.iter().map(|r| view(&code, r, &o.name)).collect();
     Ok(Json(json!({ "runners": runners })))
 }
 
@@ -156,6 +165,7 @@ fn repo_view(code: &Code, r: &RepoRow) -> Result<Value> {
                 "id": e.runner.id,
                 "name": e.runner.name,
                 "online": e.runner.seen_until > now,
+                "last_seen_at": e.runner.last_seen.map(|t| t / 1000),
                 "environments": e.environments,
                 "enabled_by": e.enabled_by,
                 "enabled_at": e.enabled_at / 1000,
@@ -168,6 +178,22 @@ fn repo_view(code: &Code, r: &RepoRow) -> Result<Value> {
 async fn repo_runners(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>) -> Result<Json<Value>> {
     let r = code.writable(&caller, &owner, &repo)?;
     Ok(Json(repo_view(&code, &r)?))
+}
+
+/// `GET …/ci/runner-options`: the owner's runners the repo's managers may enable, each by its name
+/// and state only: their machines and the other repos they serve are the owner's managers' to
+/// see (`GET /v1/code/owners/{owner}/ci/runners`). Its own route, not a field of the repo's
+/// runners (a read): the permission catalogue keeps it to those who manage the repo.
+async fn runner_options(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>) -> Result<Json<Value>> {
+    let r = code.readable(&caller, &owner, &repo)?;
+    code.check_manage(&caller, &r)?;
+    let enabled: Vec<String> = store::enabled(code.db.sql(), &r.id)?.into_iter().map(|e| e.runner.id).collect();
+    let now = code_sql::now_ms();
+    let runners: Vec<Value> = store::runners(code.db.sql(), &r.owner_id)?
+        .iter()
+        .map(|x| json!({ "id": x.id, "name": x.name, "online": x.seen_until > now, "last_seen_at": x.last_seen.map(|t| t / 1000), "enabled": enabled.contains(&x.id) }))
+        .collect();
+    Ok(Json(json!({ "repo": r.full_name(), "runners": runners })))
 }
 
 /// `{"fallback": true}`: the repo's checks run on roll's own runner when none of its runners

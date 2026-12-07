@@ -319,6 +319,11 @@ async fn a_runner_not_enabled_for_a_repo_and_an_untrusted_head_get_nothing() {
     enable(&w, "box", json!([])).await;
     let mut ws = link(&w, &token).await;
     let mut ws_other = link(&w, &other).await;
+    // What the repo's managers may enable: the owner's runners by name and state, nothing more.
+    let options = w.app.ok("GET", "/v1/code/repos/acme/web/ci/runner-options", None).await;
+    let seen: Vec<(&str, bool)> = options["runners"].as_array().unwrap().iter().map(|r| (r["name"].as_str().unwrap(), r["enabled"].as_bool().unwrap())).collect();
+    assert_eq!(seen, [("box", true), ("other", false)], "{options}");
+    assert!(options["runners"][0].get("machine").is_none() && options["runners"][0].get("repos").is_none(), "{options}");
     let via = Arc::new(Via::default());
     let checks = check_change(&w, &via, json!({ "src/lib": { "content": "two" } }), true);
     let o = offer(&mut ws, 10).await.expect("an offer to the enabled runner");
@@ -492,6 +497,8 @@ async fn a_runners_passes_stand_only_for_its_own_runs_and_go_when_it_is_disabled
     assert_eq!(via.here.load(Ordering::SeqCst), 1);
 }
 
+/// Revoking closes the link and stops the token; the owner's list still shows the runner a while,
+/// revoked (when, by whom, when it was last seen), and its name is free to register again.
 #[tokio::test]
 async fn revoking_a_runner_closes_its_link_and_its_token_stops_working() {
     let w = world(TOML).await;
@@ -500,6 +507,7 @@ async fn revoking_a_runner_closes_its_link_and_its_token_stops_working() {
     let runners = w.app.ok("GET", "/v1/code/owners/acme/ci/runners", None).await;
     let id = runners["runners"][0]["id"].as_str().unwrap().to_string();
     assert_eq!(runners["runners"][0]["online"], true, "{runners}");
+    assert!(runners["runners"][0]["last_seen_at"].is_i64() && runners["runners"][0]["revoked"] == false, "{runners}");
     assert!(runners.to_string().find("rlci_").is_none(), "a token is never listed");
     let (s, _) = w.app.req("DELETE", &format!("/v1/code/owners/acme/ci/runners/{id}"), None, None).await;
     assert_eq!(s, StatusCode::NO_CONTENT);
@@ -516,6 +524,14 @@ async fn revoking_a_runner_closes_its_link_and_its_token_stops_working() {
     .unwrap();
     assert_eq!(closed, Some(4401));
     assert_eq!(w.app.raw("GET", "/v1/code/ci/connect", None, Some(&token)).await.0, StatusCode::UNAUTHORIZED);
+    let listed = w.app.ok("GET", "/v1/code/owners/acme/ci/runners", None).await;
+    let r = &listed["runners"][0];
+    assert_eq!((r["id"].as_str(), r["revoked"].as_bool(), r["revoked_by"].as_str(), r["online"].as_bool()), (Some(id.as_str()), Some(true), Some("admin"), Some(false)), "{listed}");
+    assert!(r["revoked_at"].is_i64() && r["last_seen_at"].is_i64(), "{listed}");
+    register(&w, "box").await;
+    let listed = w.app.ok("GET", "/v1/code/owners/acme/ci/runners", None).await;
+    let states: Vec<(bool, &str)> = listed["runners"].as_array().unwrap().iter().map(|r| (r["revoked"].as_bool().unwrap(), r["name"].as_str().unwrap())).collect();
+    assert_eq!(states, [(false, "box"), (true, "box")], "the live one first, then the revoked one: {listed}");
 }
 
 #[tokio::test]

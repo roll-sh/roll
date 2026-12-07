@@ -591,6 +591,9 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("ci_runs", "runner", "TEXT"),
     ("ci_runs", "runner_name", "TEXT"),
     ("ci_runners", "link_id", "TEXT"),
+    // CI runners from before their list said when each was last seen and who revoked it.
+    ("ci_runners", "last_seen", "INTEGER"),
+    ("ci_runners", "revoked_by", "TEXT"),
     // Host connections from before roll noticed a refused token and a token could be replaced.
     ("host_connections", "refused_at", "INTEGER"),
     ("host_connections", "replaced_at", "INTEGER"),

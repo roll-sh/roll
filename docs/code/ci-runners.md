@@ -271,6 +271,7 @@ A runner can make roll do only so much, whatever it sends: past a limit roll ans
 | What | Limit |
 | --- | --- |
 | Runners per owner | 100 |
+| Revoked runners an owner's list still shows | those revoked in the last 7 days, the newest 20 (their names are free again at once) |
 | Jobs a runner holds at once | its `--slots`, 16 at most |
 | A lease | 30 s, renewed every 10 s |
 | Links of one runner | one: a newer one replaces it, on its node at once and on another node at the older link's next ping (20 s); opened at most every 2 s per node (429). A revoke stops the token at once; its links close at once on the node that revoked it, within one ping on others |

@@ -422,9 +422,14 @@ async fn follow_log(c: &Client<'_>, json_out: bool, base: &str, tail: Option<u64
 }
 
 fn runner_line(r: &Value) -> String {
+    let (name, id) = (printable(&s(&r["name"])), s(&r["id"]));
+    // Revoked lately: listed a while, with who revoked it.
+    if r["revoked"] == true {
+        return format!("{name:<24} {:<8} {id}  revoked by {}", "revoked", printable(&s(&r["revoked_by"])));
+    }
     let state = if r["online"] == true { "online" } else { "offline" };
     let repos: Vec<String> = r["repos"].as_array().into_iter().flatten().filter_map(Value::as_str).map(printable).collect();
-    format!("{:<24} {:<8} {}  {}", printable(&s(&r["name"])), state, s(&r["id"]), if repos.is_empty() { "enabled for no repo".into() } else { repos.join(", ") })
+    format!("{name:<24} {state:<8} {id}  {}", if repos.is_empty() { "enabled for no repo".into() } else { repos.join(", ") })
 }
 
 fn repo_runners(v: &Value) {
