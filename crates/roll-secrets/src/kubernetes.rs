@@ -174,7 +174,7 @@ impl Allowed {
     }
 }
 
-fn aad(project: &str, id: &str, what: &str) -> String {
+pub(crate) fn aad(project: &str, id: &str, what: &str) -> String {
     format!("roll-secrets:kubernetes:{project}:{id}:{what}")
 }
 

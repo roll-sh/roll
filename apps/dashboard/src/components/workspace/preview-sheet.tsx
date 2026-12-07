@@ -11,7 +11,8 @@ import { verdict, type VerdictTarget } from "@/lib/preview-verdict";
 import { isProblem, logFilter, logLevel } from "@/lib/preview-logs";
 import { formatBytes } from "@/lib/roll-api";
 import { Head, Label, Rows, Stat, Tabs } from "./inspector";
-import { FeedbackForm, replyBody, replyOf, type PreviewFeedback } from "./preview-feedback";
+import { FeedbackForm, type PreviewFeedback } from "./preview-feedback";
+import { replyBody, replyOf } from "@/lib/preview-replies";
 import { FlowResults } from "./preview-flows";
 import { MentionText, MentionTextarea } from "./preview-mentions";
 import { NoteReplay } from "./preview-replay";
@@ -614,7 +615,7 @@ export function PreviewSheet({
               </ul>
             )}
             {p.visual_review?.flows && (
-              <FlowResults flows={p.visual_review.flows.map((f) => ({ name: f.name, state: f.state, step: f.failed?.step, why: f.failed?.why ?? f.stop }))} branch={p.visual_review.branch} />
+              <FlowResults flows={p.visual_review.flows.map((f) => ({ name: f.name, state: f.state, step: f.failed?.step, why: f.failed?.why ?? f.stop, retried: f.retried ? `step ${f.retried.step}: ${f.retried.why}` : null }))} branch={p.visual_review.branch} />
             )}
             {p.visual_review?.state === "changed" && p.visual_review.pages.some((pg) => pg.unstable && !pg.by) && (
               <p className="mt-1 text-[11.5px] text-subtle">

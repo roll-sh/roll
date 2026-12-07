@@ -194,7 +194,7 @@ pub fn answer_context(id: &str, key: &str) -> String {
 }
 
 /// The associated data of a request's sealed secret key.
-fn key_aad(project: &str, id: &str) -> String {
+pub(crate) fn key_aad(project: &str, id: &str) -> String {
     format!("roll-secrets:value-request:{project}:{id}")
 }
 

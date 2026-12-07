@@ -58,6 +58,7 @@ pub fn pull_request_draft(pr: &PullRequest) -> ChangeDraft {
         draft: pr.draft,
         url: pr.html_url.clone(),
         author: pr.user.as_ref().map(|u| u.login.clone()),
+        author_name: None,
         head_clone_url: head_repo.and_then(|r| r.clone_url.clone()),
         labels: pr.labels.iter().map(|l| l.name.clone()).collect(),
         fork,

@@ -1978,10 +1978,23 @@ Ranked; the top item is in progress. Updated as work lands (the watchdog reads t
 
 Working order (2026-12-07; the product review's gaps, ~/.local/share/roll-review/search/product-review-2026-11-30.md
 on the watchdog's machine, are folded in):
-- **the size ceiling's runs on S3 and with several shards and tenants** (gap 5), and #1677's
-  before/after rerun on its final version, when the disk allows; then bulk preparation on a
-  pool of its own if a sliced search (`function_score`, several shards) shows it queueing
-  behind bulk work (#1888's leftover);
+- **what the size ceiling's scale runs found** (gap 5; [benchmarks, "The scale runs"](../benchmarks/search.md#the-scale-runs-2026-12-07)):
+  - BP on the largest merges of a small node: since the merge memory keeps room for small
+    merges, a natural merge whose BP phase doesn't fit seven eighths of it is written in merge
+    order (448 MiB with a 4 GiB node budget, about 2M access-log documents; [benchmarks, "Small
+    merges beside a large one"](../benchmarks/search.md#small-merges-beside-a-large-one)).
+    Halve BP's forward index (built in two passes over the postings, 4 bytes a posting instead
+    of 8), or keep it on disk as Lucene's `BPIndexReorderer` does, and measure the largest
+    merges' query speed with and without BP;
+  - a cluster on the fleet runs one write at a time, so one tenant alone indexed 47,000 docs/s
+    with half the node idle (four tenants together: 24,000 each, fairly shared). Whether a
+    cluster's write pool should follow its plan or the node's idle CPU is a pricing and
+    fairness call (the user's);
+  - a 4-shard top-10 search at full indexing speed takes twice a 1-shard one (p99 80 against
+    46 ms; the same at 20,000 docs/s). Measure the search pool's queue time there. Give bulk
+    preparation a pool of its own if the slices queue behind it (#1888's leftover);
+  - the runs on S3 (the cold start at 4–10 GiB, the takeover download) wait for S3 credentials
+    on the benchmark host (`ROLL_E2E_S3_BUCKET`); a local MinIO doesn't stand in for them;
 - what roll streams into search (#2063, gap 11) leaves: grants narrowed to one topic once roll
   streams names topics as resources; reads metered to the stream's owner (waking a sleeping
   cluster, the `search_link_stream` tool and the fleet and rolld tests are built);
@@ -1997,8 +2010,10 @@ on the watchdog's machine, are folded in):
 - region, uptime and a status page (gap 12: mostly not code; a region field is M);
 - single sign-on's next slices: OIDC (the browser flow, for Kibana and Dashboards) and SAML;
 - item 16 (cold start at size): the lazy-sections build rerun under one load before deciding;
-- the fleet front's HTTP/2 limits (#1514's LOW-1) and the audit follow-ups in item 36: #1656,
-  on `fix/search-h2-limits-audit`, waits for the user's OK to finish it with a new agent;
+- the fleet front's HTTP/2 limits (#1514's LOW-1) and the audit follow-ups in item 36: #1656 is
+  closed and parked (2026-12-07), its branch `fix/search-h2-limits-audit` kept: finishing it
+  needs a new agent, which waits for the user's OK; reopen it then (its head is from 12-03 and
+  needs a fresh merge of main);
 - what cost that follows use (#1604) leaves: the price and any free tier (the user's call),
   whether merge CPU is billed (the user's call), a cap per person across their clusters;
 - what the actions (#1619) leave: health alerts' PagerDuty and email targets, `roll://`
@@ -2009,6 +2024,12 @@ on the watchdog's machine, are folded in):
   LOW-5 (a drop recorded in the index's metadata), #1632's mapping cache rebuilt on every state
   change, and clusters an older roll gave hidden `.kibana*` indices (compatibility.md's OSD
   section has the one-line fix; roll can't tell which it hid itself).
+
+Landed 2026-12-07: a large merge no longer stops small ones (an eighth of the merge memory kept
+for small merges, natural merges planned to fit the rest; at 34,000 docs/s, 13–41 segments where
+the stall reached 305, benchmarks "Small merges beside a large one"); the size ceiling's runs
+with several shards and tenants and #1677's rerun on its final version (benchmarks, "The scale
+runs"; `search-dev --tenants`).
 
 Landed 2026-12-05 to 07: searches ahead of bulk work (#1888, gap 5: scheduled refreshes on
 threads of their own, `_bulk` off the reactor, writes holding at most half the node's slots; a

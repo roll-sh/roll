@@ -41,6 +41,7 @@ pub use roll_secrets_chain as chain;
 pub mod backup;
 mod backup_rows;
 pub mod crypto;
+pub mod data_keys;
 pub mod dotenv;
 mod envs;
 pub mod deleted_envs;
@@ -557,6 +558,8 @@ pub struct Secrets {
     bound_hosts: std::sync::OnceLock<Arc<dyn intercept::BoundHosts>>,
     /// Days a deleted project's secrets are kept to be recovered (deleted.rs).
     delete_window_days: std::sync::atomic::AtomicU32,
+    /// How long after a data key rotation its older keys may be destroyed at the earliest (data_keys.rs).
+    rekey_grace_ms: std::sync::atomic::AtomicI64,
     /// Machines one machine identity has at once (identities.rs).
     machines_max: std::sync::atomic::AtomicI64,
     /// A token's scanner budget in candidates (leaks.rs).
@@ -937,6 +940,13 @@ impl Secrets {
         // key); the sweeper opens those once.
         db.add_column("projects", "kek_id", "TEXT")?;
         db.ensure_schema("CREATE INDEX IF NOT EXISTS projects_kek ON projects (kek_id);")?;
+        // Data key rotation (data_keys.rs): when the current key was made, and while older keys
+        // are held, since when, which node re-encrypts (its claim) and where it is.
+        db.add_column("projects", "dek_rotated_at", "INTEGER")?;
+        db.add_column("projects", "rekey_since", "INTEGER")?;
+        db.add_column("projects", "rekey_claim", "TEXT")?;
+        db.add_column("projects", "rekey_claimed_at", "INTEGER")?;
+        db.add_column("projects", "rekey_cursor", "TEXT")?;
         // When a node took a project's data key to reseal it (sweep.rs, `reseal_keys`).
         db.add_column("projects", "resealing_at", "INTEGER")?;
         // A deployment key that opens none of the store's data keys (a typo, a rotation without
@@ -1063,7 +1073,7 @@ impl Secrets {
         if let (Some(github), Ok(keys)) = (&opts.github, &opts.keyring) {
             links.register(Arc::new(github_app::Provider { db: db.clone(), keys: keys.clone(), unwrap: unwrap.clone(), github: github.clone() }));
         }
-        Ok(Secrets { db, keys: opts.keyring, key_refused, audit_required: Default::default(), key_source: opts.key_source, workspace, links, syncs: opts.syncs, deliver: opts.deliver, grants: opts.grants, people: opts.people, workloads: opts.workloads, gateway_links: opts.gateways, unwrap: unwrap.clone(), open: opts.open, trust_forwarded_for: opts.trust_forwarded_for, web_url: opts.web_url, outside: opts.outside, directory: opts.directory, github: opts.github, oidc: Default::default(), logins: Default::default(), answers: Default::default(), reads_per_minute: read::READS_PER_MINUTE.into(), code_refs: Default::default(), reach_holders: Default::default(), sts: opts.sts.clone(), clouds: opts.clouds, public_api, aws_server_id: Default::default(), crls, live_fps: Default::default(), issuer_keys: Default::default(), issuer_rotate_days: issuer::ROTATE_DAYS.into(), audit_keys: Default::default(), audit_rotate_days: audit_key::ROTATE_DAYS.into(), digests: Default::default(), health_cache: Default::default(), counters: Default::default(), acme: Default::default(), recorder: Default::default(), validity: Default::default(), bound_hosts: Default::default(), uses: Default::default(), delete_window_days: deleted::WINDOW_DAYS.into(), machines_max: identities::CHAINS_MAX.into(), scan_candidates: std::sync::Mutex::new(leaks::Candidates { minute: leaks::TOKEN_SCAN_CANDIDATES_PER_MINUTE, hour: leaks::TOKEN_SCAN_CANDIDATES_PER_HOUR }), purge_sink_grace_hours: deleted::SINK_GRACE_HOURS.into(), notifier: Default::default(), public_ca: Default::default() })
+        Ok(Secrets { db, keys: opts.keyring, key_refused, audit_required: Default::default(), key_source: opts.key_source, workspace, links, syncs: opts.syncs, deliver: opts.deliver, grants: opts.grants, people: opts.people, workloads: opts.workloads, gateway_links: opts.gateways, unwrap: unwrap.clone(), open: opts.open, trust_forwarded_for: opts.trust_forwarded_for, web_url: opts.web_url, outside: opts.outside, directory: opts.directory, github: opts.github, oidc: Default::default(), logins: Default::default(), answers: Default::default(), reads_per_minute: read::READS_PER_MINUTE.into(), code_refs: Default::default(), reach_holders: Default::default(), sts: opts.sts.clone(), clouds: opts.clouds, public_api, aws_server_id: Default::default(), crls, live_fps: Default::default(), issuer_keys: Default::default(), issuer_rotate_days: issuer::ROTATE_DAYS.into(), audit_keys: Default::default(), audit_rotate_days: audit_key::ROTATE_DAYS.into(), digests: Default::default(), health_cache: Default::default(), counters: Default::default(), acme: Default::default(), recorder: Default::default(), validity: Default::default(), bound_hosts: Default::default(), uses: Default::default(), delete_window_days: deleted::WINDOW_DAYS.into(), rekey_grace_ms: data_keys::GRACE_MS.into(), machines_max: identities::CHAINS_MAX.into(), scan_candidates: std::sync::Mutex::new(leaks::Candidates { minute: leaks::TOKEN_SCAN_CANDIDATES_PER_MINUTE, hour: leaks::TOKEN_SCAN_CANDIDATES_PER_HOUR }), purge_sink_grace_hours: deleted::SINK_GRACE_HOURS.into(), notifier: Default::default(), public_ca: Default::default() })
     }
 
     pub fn links(&self) -> &Links {
@@ -1190,7 +1200,7 @@ impl Secrets {
             .into_iter()
             .map(|(kid, at)| serde_json::json!({ "kid": kid, "pulled_at": at, "detail": format!("roll's issuer key {kid} was pulled: tokens it signed no longer verify, and a cloud trust or verifier that pinned it (not roll's JWKS) needs the new key") }))
             .collect();
-        Ok(serde_json::json!({ "ok": self.keys.is_ok(), "error": self.key_refused, "key": self.key_source, "fips": FIPS, "resealed": resealed, "customer_managed": customer_managed, "issuer_pulled": pulled, "links": self.links.kinds().map(|p| p.kind().to_string()).collect::<Vec<_>>(), "syncs": self.syncs.kinds().map(|t| t.kind().to_string()).collect::<Vec<_>>() }))
+        Ok(serde_json::json!({ "ok": self.keys.is_ok(), "error": self.key_refused, "key": self.key_source, "fips": FIPS, "resealed": resealed, "customer_managed": customer_managed, "rekeying": self.rekeying()?, "issuer_pulled": pulled, "links": self.links.kinds().map(|p| p.kind().to_string()).collect::<Vec<_>>(), "syncs": self.syncs.kinds().map(|t| t.kind().to_string()).collect::<Vec<_>>() }))
     }
 }
 

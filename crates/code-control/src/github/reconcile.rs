@@ -107,7 +107,7 @@ pub(super) async fn reconcile(code: &Arc<Code>, hub: &Hub, repo_id: &str) -> Res
     let r = code.repo_by_id(repo_id)?;
     for pr in &prs {
         let d = mapping::pull_request_draft(pr);
-        if d.base_ref != r.default_branch || ingest::change_in_sync(code, &r, &d)? {
+        if d.base_ref != r.default_branch || ingest::change_in_sync(code, &side, &r, &d)? {
             continue;
         }
         match ingest::upsert_change(code, &sync::GitHubSide { hub, link: &link }, &r, &d).await {

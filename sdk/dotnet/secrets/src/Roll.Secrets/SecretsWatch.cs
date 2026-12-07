@@ -7,8 +7,8 @@ public sealed class WatchOptions
 {
     /// <summary>
     /// Gets the values at the start and again each time they change. Values that don't resolve
-    /// never reach it: what's running keeps the previous ones. An exception it throws goes to
-    /// <see cref="OnError"/>.
+    /// never reach it: what's running keeps the previous ones, and they're read again after a
+    /// backoff until they resolve. An exception it throws goes to <see cref="OnError"/>.
     /// </summary>
     public required Action<SecretValues> OnChange { get; init; }
 
@@ -129,6 +129,14 @@ public sealed class SecretsWatch : IDisposable, IAsyncDisposable
                     if (now != last)
                     {
                         v = await _client.LoadAsync(_env, _o, _held, ct).ConfigureAwait(false);
+                        if (v.Problems.Count > 0)
+                        {
+                            // A read that failed: `last` stays, so it's read again after the
+                            // backoff, whether or not the digest moves again (it may not when a
+                            // link recovers), as `roll run --watch` does.
+                            var p = v.Problems[0];
+                            throw new RollSecretsException(409, "unresolved", $"{_env} doesn't resolve: {p.Key}: {p.Description}");
+                        }
                     }
                 }
                 catch (Exception e) when (e is not OperationCanceledException || !_stopped)
@@ -149,16 +157,6 @@ public sealed class SecretsWatch : IDisposable, IAsyncDisposable
                 {
                     string? before = last;
                     last = now;
-                    if (v.Problems.Count > 0)
-                    {
-                        // Nothing running yet: try again next round. Otherwise the next change tries again.
-                        if (before is null)
-                        {
-                            last = null;
-                        }
-                        var p = v.Problems[0];
-                        throw new RollSecretsException(409, "unresolved", $"{_env} doesn't resolve: {p.Key}: {p.Description}");
-                    }
                     leases = v.Leases;
                     lock (_lock)
                     {
@@ -191,7 +189,7 @@ public sealed class SecretsWatch : IDisposable, IAsyncDisposable
             {
                 if (next == TimeSpan.Zero)
                 {
-                    next = _o.Every; // values that don't resolve, or OnChange threw: not at once
+                    next = _o.Every; // OnChange threw: not at once
                 }
                 Fail(e);
             }

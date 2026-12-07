@@ -557,6 +557,9 @@ pub struct FakeApps {
     /// What a page's run says of it besides its picture, by its entry (a flow checkpoint whose
     /// replay failed: `step` and `step_at`).
     pub page_report: Mutex<HashMap<String, roll_previews::PageReport>>,
+    /// What a preview's next flows' runs say of their pages, one map a run, before `page_report`
+    /// (a first try that fails on timing, and a second that passes).
+    pub flow_reports: Mutex<HashMap<String, std::collections::VecDeque<HashMap<String, roll_previews::PageReport>>>>,
     /// How many screenshot runs fail next (after saying what they were asked).
     pub fail_shots: AtomicUsize,
     /// Runs as each screenshot run takes its pages, with the run's preview, service and (on roll's
@@ -797,6 +800,7 @@ impl Apps for FakeApps {
             (opts.pages.clone(), Vec::new())
         };
         let dropped = self.drop_pages.lock().clone();
+        let this_run = if opts.flows.is_empty() { None } else { self.flow_reports.lock().get_mut(preview).and_then(|q| q.pop_front()) };
         let pages = asked
             .into_iter()
             .filter(|p| !dropped.contains(p))
@@ -805,7 +809,7 @@ impl Apps for FakeApps {
             .chain(opts.stories.iter().flat_map(|_| ["story:button--primary".to_string(), "story:button--secondary".to_string()]))
             .chain(opts.stories.iter().flat_map(|_| opts.stories_first.iter().filter(|i| !self.new_stories.lock().contains(i)).map(|i| format!("story:{i}")).collect::<Vec<_>>()))
             .chain(opts.stories.iter().filter(|_| !opts.changed.is_empty()).flat_map(|_| self.change_stories.lock().iter().map(|i| format!("story:{i}")).collect::<Vec<_>>()))
-            .map(|path| roll_previews::ports::PageShot { png: self.page_png.lock().get(&path).cloned().unwrap_or_else(|| png.clone()), report: self.page_report.lock().get(&path).cloned().unwrap_or_default(), path, errors: 0 })
+            .map(|path| roll_previews::ports::PageShot { png: self.page_png.lock().get(&path).cloned().unwrap_or_else(|| png.clone()), report: this_run.as_ref().and_then(|r| r.get(&path)).or(self.page_report.lock().get(&path)).cloned().unwrap_or_default(), path, errors: 0 })
             .collect();
         self.crops_asked.lock().extend(opts.crops.iter().map(|c| c.note.clone()));
         self.logins.lock().push((preview.to_string(), opts.login.clone()));

@@ -59,9 +59,22 @@ function plainHttpElsewhere(api) {
   return !(host === "localhost" || host === "::1" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host));
 }
 
+/**
+ * `fetchFn` to roll, never following a redirect (as every roll client): a followed 307 or 308 sends
+ * the body again wherever it points (the job's OIDC token, any host). A 3xx, or a browser-style
+ * opaque redirect, fails naming the status and nothing of the body.
+ */
+async function toRoll(fetchFn, url, init) {
+  const res = await fetchFn(url, { ...init, redirect: "manual" });
+  if (res.type !== "opaqueredirect" && !(res.status >= 300 && res.status < 400)) return res;
+  await res.body?.cancel().catch(() => {});
+  const status = res.type === "opaqueredirect" ? "a redirect" : `${res.status} ${res.statusText}`.trim();
+  throw new Error(`roll answered ${status}: a redirect is never followed (the job's token would go with it), so set api-url to where it points`);
+}
+
 /** Fails with roll's message (never a value). */
 async function call(fetchFn, api, method, path, token, body) {
-  const res = await fetchFn(api + path, {
+  const res = await toRoll(fetchFn, api + path, {
     method,
     headers: { ...(token ? { authorization: `Bearer ${token}` } : {}), ...(body ? { "content-type": "application/json" } : {}) },
     body: body ? JSON.stringify(body) : undefined,
@@ -98,7 +111,7 @@ async function oidcToken(fetchFn, env, audience) {
  */
 async function signIn(fetchFn, api, clientId, oidc) {
   const body = new URLSearchParams({ grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer", client_id: clientId, assertion: oidc });
-  const res = await fetchFn(`${api}/v1/access/oauth/token`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: body.toString() });
+  const res = await toRoll(fetchFn, `${api}/v1/access/oauth/token`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: body.toString() });
   let answer = {};
   try {
     answer = JSON.parse(await res.text());
@@ -234,9 +247,15 @@ async function run(env, out, fetchFn = fetch) {
   if (!project) throw new Error("which project? pass project");
   if (scanning) return scan(fetchFn, api, token, project, env, out);
   const path = input("path") || "/";
-  const v = await call(fetchFn, api, "GET", `/v1/secrets/projects/${encodeURIComponent(project)}/environments/${encodeURIComponent(environment)}/values?path=${encodeURIComponent(path)}`, token);
+  // No dynamic credential unless asked for: each read issues one, and nothing revokes it when the
+  // job ends (it lives until its lease's TTL), as Ansible and the CSI provider read.
+  const dynamic = input("dynamic") === "true";
+  const v = await call(fetchFn, api, "GET", `/v1/secrets/projects/${encodeURIComponent(project)}/environments/${encodeURIComponent(environment)}/values?path=${encodeURIComponent(path)}${dynamic ? "" : "&dynamic=false"}`, token);
   if (v.problems && v.problems.length) {
     throw new Error(`${environment} doesn't resolve: ${v.problems.map((p) => `${p.key}: ${p.problem}`).join("; ")}`);
+  }
+  if (!dynamic && v.dynamic && v.dynamic.length) {
+    out.write(`roll secrets: left out, dynamic credentials (dynamic: true reads them; each lives until its lease ends): ${[...v.dynamic].sort().join(", ")}\n`);
   }
   const keys = Object.keys(v.values).sort();
   // Masked first, every value whole and each of its lines: nothing below may print one unmasked.

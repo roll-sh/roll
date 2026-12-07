@@ -111,6 +111,10 @@ export function Flows({ projectId }: { projectId: string }) {
     };
   }, [projectId]);
   const put = (f: PreviewFlow) => setFlows((all) => (all ?? []).map((x) => (x.id === f.id ? f : x)));
+  // The flows replay in one run, so why it couldn't use copies is usually the same for all: said
+  // once under the list then, not under every row.
+  const ran = flows?.filter((f) => f.last_run) ?? [];
+  const ownData = ran.length > 1 && ran.every((f) => f.last_run?.own_data && f.last_run.own_data === ran[0].last_run?.own_data) ? (ran[0].last_run?.own_data ?? null) : null;
   return (
     <div className="block">
       <span className="mb-1 block text-[12px] font-medium">Flows</span>
@@ -125,7 +129,8 @@ export function Flows({ projectId }: { projectId: string }) {
                 {f.to_give > 0 && <span className="text-[11px] text-danger">{f.to_give} to give</span>}
                 <span className={`ml-auto text-[11px] ${f.last_run?.failed ? "text-danger" : "text-subtle"}`}>{lastRun(f)}</span>
               </button>
-              {f.last_run?.own_data && (
+              {f.last_run?.failed && open !== f.id && <span className="mt-0.5 block break-words text-[11px] text-danger">{f.last_run.failed.why}</span>}
+              {f.last_run?.own_data && !ownData && (
                 <span role="note" className="mt-0.5 block text-[11px] text-muted">
                   Ran on the preview&apos;s own data, so what it wrote stays there: {f.last_run.own_data}.
                 </span>
@@ -136,6 +141,11 @@ export function Flows({ projectId }: { projectId: string }) {
         </ul>
       ) : (
         flows && <span className="block text-[11.5px] text-subtle">None yet. Under a session&apos;s or a note&apos;s replay, &ldquo;Make a flow from this&rdquo; makes one.</span>
+      )}
+      {ownData && (
+        <span role="note" className="mt-1 block text-[11px] text-muted">
+          They ran on the preview&apos;s own data, so what they wrote stays there: {ownData}.
+        </span>
       )}
       {error && <span role="alert" className="mt-1 block text-[11px] text-danger">{error}</span>}
       <span className="mt-1 block text-[11px] text-subtle">
@@ -151,8 +161,17 @@ function lastRun(f: PreviewFlow): string {
   const r = f.last_run;
   if (!r) return "not run yet";
   const stopped = r.checkpoints.find((c) => c.step);
-  const said = r.failed ? `, failed at step ${r.failed.step}: ${r.failed.why}` : stopped ? `, stopped at ${stopped.step}` : ", passed";
-  return `ran ${since(r.at)} at ${r.head.slice(0, 7)}${r.on_copy ? " on a copy of the data" : ""}${said}`;
+  // A failed flow's reason is on its own line (#2117); a second try's first failure is said here.
+  const said = r.failed
+    ? `, failed at step ${r.failed.step}`
+    : stopped
+      ? `, stopped at ${stopped.step}`
+      : r.retried
+        ? `, passed on its second try (its first failed at step ${r.retried.step}: ${r.retried.why})`
+        : ", passed";
+  const flaky = r.recent?.filter((o) => o === "flaky").length ?? 0;
+  const often = flaky ? ` · flaky in ${flaky} of its last ${plural(r.recent?.length ?? 0, "run")}` : "";
+  return `ran ${since(r.at)} at ${r.head.slice(0, 7)}${r.on_copy ? " on a copy of the data" : ""}${said}${often}`;
 }
 
 /** One flow opened: read again with its typed values (the list only says one is set), which only
@@ -314,16 +333,19 @@ function CheckEditor({ step, onChange }: { step: FlowAssertion; onChange: (s: Fl
  * and the change (roll code's `visual_review.flows`) can give. */
 export interface FlowResultLine {
   name: string;
-  state: "passed" | "failed" | "broken_on_main" | "stopped";
+  state: "passed" | "failed" | "broken_on_main" | "stopped" | "flaky";
   step?: number | null;
   why?: string | null;
+  /** How its first try failed on timing, when it was replayed once more ("step 3: its 20 s were up"). */
+  retried?: string | null;
 }
 
 /**
  * Each flow's result at a change's head (docs/previews.md, "Flows"): passed; failed at a step,
  * where main's same steps don't (red: its checkpoint waits for a review); broken on main (it fails
- * the same way there: not the change's, and it holds nothing); or stopped by roll before a value to
- * give. Nothing when every flow passed.
+ * the same way there: not the change's, and it holds nothing); stopped by roll before a value to
+ * give; or flaky (it failed on timing and passed when replayed once more: it holds nothing).
+ * Nothing when every flow passed.
  */
 export function FlowResults({ flows, branch }: { flows: FlowResultLine[]; branch: string }) {
   if (flows.every((f) => f.state === "passed")) return null;
@@ -333,12 +355,14 @@ export function FlowResults({ flows, branch }: { flows: FlowResultLine[]; branch
         <li key={f.name} className={`break-words ${f.state === "failed" ? "text-danger" : f.state === "passed" ? "text-subtle" : "text-muted"}`}>
           <span className="font-mono">{f.name}</span> flow{" "}
           {f.state === "failed"
-            ? `failed at step ${f.step}: ${f.why}`
-            : f.state === "broken_on_main"
-              ? `is broken on ${branch}: it fails the same way there (step ${f.step}: ${f.why}), so it isn't this change's and holds nothing`
-              : f.state === "stopped"
-                ? `stopped: ${f.why}`
-                : "passed"}
+            ? `failed at step ${f.step}: ${f.why}${f.retried ? `, on its second try too (its first failed at ${f.retried})` : ""}`
+            : f.state === "flaky"
+              ? `passed on its second try, so it's flaky and holds nothing: its first failed at ${f.retried} on timing`
+              : f.state === "broken_on_main"
+                ? `is broken on ${branch}: it fails the same way there (step ${f.step}: ${f.why}), so it isn't this change's and holds nothing`
+                : f.state === "stopped"
+                  ? `stopped: ${f.why}`
+                  : "passed"}
         </li>
       ))}
     </ul>

@@ -288,7 +288,7 @@ fn random(n: usize) -> String {
 /// The client OAuth's calls go through: it never follows a redirect (a 307 from a token endpoint
 /// would send the refresh token wherever it points).
 fn oauth_client() -> reqwest::Client {
-    reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap_or_default()
+    crate::http().build().expect("an HTTP client")
 }
 
 pub async fn token(api: &str) -> Option<String> {

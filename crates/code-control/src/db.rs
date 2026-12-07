@@ -281,7 +281,7 @@ fn held_by_old_name(c: &Conn<'_>, owner_id: &str, name_lower: &str, id: &str) ->
 /// A change row without its checks (and repo full name), filled in by the caller.
 const CHANGE_COLS: &str = "id, repo_id, number, title, body, author, state, base, head, revision, work_item, branch, github_pr, \
                            github_url, preview, landed_as, conflict, created_at, updated_at, trusted, draft, \
-                           (run_approved_head IS NOT NULL AND run_approved_head = head), labels, preview_hold, github_author, host";
+                           (run_approved_head IS NOT NULL AND run_approved_head = head), labels, preview_hold, github_author, host, host_author";
 
 fn change_row(r: &Row<'_>) -> code_sql::Result<Change> {
     Ok(Change {
@@ -301,7 +301,7 @@ fn change_row(r: &Row<'_>) -> code_sql::Result<Change> {
         github_pr: r.get::<_, Option<i64>>(12)?.map(|n| n as u64),
         github_url: r.get(13)?,
         origin: match (r.get::<_, Option<String>>(25)?.as_deref().and_then(code_forge::HostKind::parse), r.get::<_, Option<i64>>(12)?) {
-            (Some(host), Some(n)) => Some(crate::model::Origin { host, number: n as u64, url: r.get(13)? }),
+            (Some(host), Some(n)) => Some(crate::model::Origin { host, number: n as u64, url: r.get(13)?, author: r.get(26)? }),
             _ => None,
         },
         checks: Vec::new(),
@@ -481,6 +481,7 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("ci_usage", "free_probe", "INTEGER NOT NULL DEFAULT 0"),
     ("ci_usage", "free_unrunnable", "INTEGER NOT NULL DEFAULT 0"),
     ("ci_usage", "free_stopped", "INTEGER NOT NULL DEFAULT 0"),
+    ("ci_usage", "free_own_runner", "INTEGER NOT NULL DEFAULT 0"),
     // Databases from before roll's reviewer recorded how a review was made.
     ("reviews", "ai", "TEXT"),
     // Databases from before `changes.trusted`.
@@ -583,9 +584,15 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("changes", "host", "TEXT"),
     // Databases from before roll CI's runs were records: a kept pass names its run.
     ("ci_results", "run", "INTEGER"),
+    // Databases from before runs could go to an owner's own runner: the record names it.
+    ("ci_runs", "runner", "TEXT"),
+    ("ci_runs", "runner_name", "TEXT"),
+    ("ci_runners", "link_id", "TEXT"),
     // Host connections from before roll noticed a refused token and a token could be replaced.
     ("host_connections", "refused_at", "INTEGER"),
     ("host_connections", "replaced_at", "INTEGER"),
+    // Databases from before a change kept how its host shows the account that opened it.
+    ("changes", "host_author", "TEXT"),
 ];
 
 impl Db {
@@ -603,6 +610,7 @@ impl Db {
             crate::broken::SCHEMA,
             crate::ci::SCHEMA,
             crate::ci::runs::SCHEMA,
+            crate::ci_runners::SCHEMA,
             crate::mcp::SCHEMA,
             crate::agents::SCHEMA,
             crate::agents::share::SCHEMA,
@@ -756,6 +764,7 @@ impl Db {
             for t in ["owner_tokens", "owner_redirects", "repo_redirects"] {
                 c.execute(&format!("DELETE FROM {t} WHERE owner_id = ?"), [id])?;
             }
+            crate::ci_runners::store::forget_owner(c, id)?;
             c.execute("DELETE FROM owners WHERE id = ?", [id])?;
             Ok(true)
         })
@@ -772,6 +781,8 @@ impl Db {
                 return Ok(NameClaim::Held(held));
             }
             c.execute("UPDATE repos SET owner_id = ?, updated_at = ? WHERE id = ?", params![to, now(), r.id])?;
+            // The old owner's CI runners: nothing of theirs counts, is offered or shows here now.
+            crate::ci_runners::store::forget_repo(c, &r.id)?;
             c.execute("DELETE FROM repo_redirects WHERE owner_id = ? AND name_lower = ?", params![to, name_lower])?;
             c.execute(
                 "INSERT INTO repo_redirects (owner_id, name_lower, repo_id) VALUES (?, ?, ?) ON CONFLICT (owner_id, name_lower) DO UPDATE SET repo_id = excluded.repo_id",
@@ -1007,6 +1018,7 @@ impl Db {
             c.execute("DELETE FROM ci_results WHERE repo_id = ?", [id])?;
             c.execute("DELETE FROM ci_history WHERE repo_id = ?", [id])?;
             c.execute("DELETE FROM ci_counters WHERE repo_id = ?", [id])?;
+            crate::ci_runners::store::forget_repo(c, id)?;
             Db::delete_repo_ci_runs(c, id)?;
             c.execute("DELETE FROM reviews WHERE repo_id = ?", [id])?;
             c.execute("DELETE FROM review_threads WHERE repo_id = ?", [id])?;

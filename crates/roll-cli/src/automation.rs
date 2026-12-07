@@ -150,7 +150,7 @@ fn print_run(r: &Value) {
 }
 
 pub async fn run(base: &str, json_out: bool, a: Automation) -> anyhow::Result<()> {
-    let c = Client { base: base.trim_end_matches('/').to_string(), token: a.token.filter(|t| !t.is_empty()), http: reqwest::Client::new() };
+    let c = Client { base: base.trim_end_matches('/').to_string(), token: a.token.filter(|t| !t.is_empty()), http: crate::http().build().expect("an HTTP client") };
     let root = format!("/v1/code/agents/{}/automations", enc(&a.owner));
     // An automation by id, or by its name.
     let id_of = |given: String| {

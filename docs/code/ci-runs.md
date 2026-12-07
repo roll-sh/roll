@@ -237,6 +237,7 @@ A run is charged for its **preparing and running time** (not the wait for room) 
 |---|---|---|
 | Fargate (`ROLL_CODE_RUNNER=fargate`) | AWS's on-demand Linux/ARM64 rates (the template roll cloud deploys is ARM64), built in for us-east-1 and eu-west-1: $0.03238 a vCPU-hour, $0.00356 a GB-hour, at the Fargate size the run rounds up to (`fargate_size`) | by the second, a minute at least, as AWS bills a task |
 | An operator's own node (Docker) | what the operator says: `ROLL_CODE_RUNNER_RATES` | by the millisecond |
+| The owner's own runner ([ci-runners.md](ci-runners.md)) | none: the owner's hardware | not charged |
 
 `ROLL_CODE_RUNNER_RATES` is `vcpu=USD,memory_gb=USD`, dollars an hour for one vCPU and one GB of
 memory (the format `ROLL_SANDBOX_RATES` takes; disk rates are ignored), and it replaces
@@ -261,12 +262,14 @@ What's charged:
   minute at least), plus the markup. Its record says who stopped it.
 - **A run roll lost** (its node restarted or the repo moved before it ended) and one cancelled
   before it started cost nothing.
+- **A run on the owner's own runner** costs nothing from roll, and its record says so
+  (`cost.free`, and `runner: {class: "self", id, name}`); usage counts it as a free run.
 
 Each free run's record says why as a kind as well as in words (`cost.free_kind`: `no_rates`,
-`roll`, `probe`, `unrunnable`, `stopped`, `not_run`, `lost`), and usage counts the free runs by
-it (`free`: no rates, roll's failure, a probe, an unrunnable `roll.toml`, stopped before it
-started; usage from before roll kept why is `unrecorded`). Skipped and reused checks are
-`not_run`, counted apart.
+`roll`, `probe`, `unrunnable`, `stopped`, `not_run`, `lost`, `own_runner`), and usage counts the
+free runs by it (`free`: no rates, roll's failure, a probe, an unrunnable `roll.toml`, stopped
+before it started, the owner's own runner; usage from before roll kept why is `unrecorded`).
+Skipped and reused checks are `not_run`, counted apart.
 - **The wait for room and the image pull** are never charged: the meter starts once the run has
   its room (on Docker the image is pulled before that) and its secrets.
 

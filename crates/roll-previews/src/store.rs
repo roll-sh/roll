@@ -485,8 +485,11 @@ CREATE TABLE IF NOT EXISTS note_recordings (
 -- `sessions` rule): cleaned as a note's (`recording::clean`), packed and sealed, bound to its
 -- preview and row. `why`: what the page said went wrong (`error,request,rage`; empty: a sample).
 -- `stored`: the sealed bytes (with `log`'s), counted against the project's cap. `log`: what its
--- timeline holds as its list says and searches it (`recording::LogSummary`), sealed; `''` for one
--- kept before. Gone with the preview, past the project's `days`, or when the rule is turned off.
+-- timeline holds as its list says, searches and filters it (`recording::LogSummary`), sealed; `''`
+-- for one kept before. `errors` and `top_status`: how many errors its page had and the highest
+-- status its requests were answered (0 before), so a filter on them narrows the rows read before
+-- any summary is opened. Gone with the preview, past the project's `days`, or when the rule is
+-- turned off.
 CREATE TABLE IF NOT EXISTS sessions (
     preview_id TEXT NOT NULL,
     project_id TEXT NOT NULL,
@@ -1148,7 +1151,9 @@ pub struct NewSession<'a> {
 
 /// What a project's list of kept sessions asks for ([`Store::project_sessions`]): each filter
 /// unset when empty (`why`: `error`, `request`, `rage` or `sample`), kept after `since` and up to
-/// `until` (ms), past `after` (a page's last `(at, id)`).
+/// `until` (ms), past `after` (a page's last `(at, id)`). `did` and `then` (what its person did,
+/// and after it) are read from each session's sealed summary by the engine; here only their
+/// errors and statuses narrow the rows, by the plain `errors` and `top_status`.
 #[derive(Clone, Debug, Default)]
 pub struct SessionFilter {
     pub by: String,
@@ -1157,6 +1162,18 @@ pub struct SessionFilter {
     pub since: i64,
     pub until: Option<i64>,
     pub after: Option<(i64, String)>,
+    pub did: Option<crate::recording::Step>,
+    pub then: Option<crate::recording::Step>,
+}
+
+impl SessionFilter {
+    /// What the steps ask of the plain columns: some error, and a status of at least so much.
+    fn narrows(&self) -> (bool, u16) {
+        let steps = || self.did.iter().chain(self.then.iter());
+        let error = steps().any(|s| *s == crate::recording::Step::Error);
+        let status = steps().filter_map(|s| if let crate::recording::Step::Status(n) = s { Some(*n) } else { None }).max().unwrap_or(0);
+        (error, status)
+    }
 }
 
 /// A row of a project's kept sessions: its preview, the session, and its sealed timeline summary.
@@ -1369,6 +1386,13 @@ impl Store {
         // A kept session's timeline, as its list says and searches it (sealed; `''` from before).
         if !db.has_column("sessions", "log")? {
             db.add_column("sessions", "log", "TEXT NOT NULL DEFAULT ''")?;
+        }
+        // What a filter on errors and statuses reads in the clear (0 for one kept before).
+        if !db.has_column("sessions", "errors")? {
+            db.add_column("sessions", "errors", "INTEGER NOT NULL DEFAULT 0")?;
+        }
+        if !db.has_column("sessions", "top_status")? {
+            db.add_column("sessions", "top_status", "INTEGER NOT NULL DEFAULT 0")?;
         }
         // Whose visit's page sent what waits for a note (`visit:<hash>`: [`Store::take_upload`]'s
         // key, never anything of the person): the waiting rows are capped per visitor, so nobody
@@ -3172,6 +3196,7 @@ impl Store {
                 unstable: report.unstable,
                 step: report.step,
                 step_at: report.step_at,
+                retried: report.retried,
                 step_ms: report.step_ms,
                 play: report.play,
                 play_error: report.play_error,
@@ -4103,10 +4128,19 @@ impl Store {
         })?)
     }
 
-    /// A flow's latest run, by its name (one deleted meanwhile records nothing).
+    /// A flow's latest run, by its name (one deleted meanwhile records nothing), its outcome added
+    /// to the last [`crate::flows::RECENT_RUNS`] its run before kept (`recent`: how often it's flaky).
     pub fn set_flow_run(&self, project: &str, name: &str, run: &crate::flows::LastRun) -> Result<()> {
-        let json = json_of(run)?;
-        self.db.write(|c| Ok::<_, Error>(c.execute("UPDATE flows SET last_run = ? WHERE project_id = ? AND name = ?", params![json, project, name]).map(drop)?))
+        self.db.write(|c| {
+            let before: Option<String> = c.query_row("SELECT last_run FROM flows WHERE project_id = ? AND name = ?", params![project, name], |r| r.get(0)).optional()?.flatten();
+            let mut run = run.clone();
+            run.recent = before.and_then(|b| serde_json::from_str::<crate::flows::LastRun>(&b).ok()).map(|b| b.recent).unwrap_or_default();
+            run.recent.push(run.outcome());
+            let over = run.recent.len().saturating_sub(crate::flows::RECENT_RUNS);
+            run.recent.drain(..over);
+            let json = json_of(&run)?;
+            Ok::<_, Error>(c.execute("UPDATE flows SET last_run = ? WHERE project_id = ? AND name = ?", params![json, project, name]).map(drop)?)
+        })
     }
 
     // ── deploy hooks: a secret URL that rebuilds a project's previews of some branches ──
@@ -4765,6 +4799,8 @@ impl Store {
         let sealed = sealer.seal(&session_aad(k.preview, &sid), &crate::recording::pack(json));
         let log = sealer.seal(&session_log_aad(k.preview, &sid), &serde_json::to_string(k.log).map_err(|e| Error::Internal(e.to_string()))?);
         let why = k.why.join(",");
+        let top_status = k.log.did.iter().filter(|d| d.k == "status").filter_map(|d| d.v.parse::<i64>().ok()).max().unwrap_or(0);
+        let errors = k.log.errors.len() as i64;
         let kept = self.db.write(|c| {
             let raw: Option<String> = c.query_row("SELECT json FROM settings WHERE project_id = ?", [k.project], |r| r.get(0)).optional()?;
             let rule = raw.and_then(|s| serde_json::from_str::<Settings>(&s).ok()).map(|s| s.sessions).unwrap_or_default();
@@ -4773,8 +4809,8 @@ impl Store {
             }
             c.execute("DELETE FROM sessions WHERE project_id = ? AND at <= ?", params![k.project, now - days_ms(rule.days)])?;
             c.execute(
-                "INSERT INTO sessions (preview_id, project_id, id, user_id, handle, service, path, why, ms, size, stored, sealed, log, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                params![k.preview, k.project, sid, k.user, k.handle, k.service, k.path, why, k.ms as i64, json.len() as i64, (sealed.len() + log.len()) as i64, sealed, log, now],
+                "INSERT INTO sessions (preview_id, project_id, id, user_id, handle, service, path, why, ms, size, stored, sealed, log, errors, top_status, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params![k.preview, k.project, sid, k.user, k.handle, k.service, k.path, why, k.ms as i64, json.len() as i64, (sealed.len() + log.len()) as i64, sealed, log, errors, top_status, now],
             )?;
             c.execute(
                 "DELETE FROM sessions WHERE preview_id = ?1 AND why = '' AND id NOT IN (SELECT id FROM sessions WHERE preview_id = ?1 AND why = '' ORDER BY at DESC, id LIMIT ?2)",
@@ -4804,7 +4840,7 @@ impl Store {
         Ok(self.db.read(|c| {
             c.query("SELECT id, handle, service, path, why, ms, size, at FROM sessions WHERE preview_id = ? AND at > ? ORDER BY at DESC, id", params![id, since], |r| {
                 let why: String = r.get(4)?;
-                Ok(crate::Session { id: r.get(0)?, by: r.get(1)?, service: r.get(2)?, path: r.get(3)?, why: why.split(',').filter(|w| !w.is_empty()).map(str::to_string).collect(), ms: r.get(5)?, size: r.get(6)?, at: r.get(7)? })
+                Ok(crate::Session { id: r.get(0)?, by: r.get(1)?, service: r.get(2)?, path: r.get(3)?, why: why.split(',').filter(|w| !w.is_empty()).map(str::to_string).collect(), ms: r.get(5)?, size: r.get(6)?, at: r.get(7)?, link: String::new() })
             })
         })?)
     }
@@ -4815,15 +4851,17 @@ impl Store {
     pub fn project_sessions(&self, project: &str, f: &SessionFilter, limit: usize) -> Result<Vec<ProjectSessionRow>> {
         let (after_at, after_id) = f.after.clone().unwrap_or((i64::MAX, String::new()));
         let why_like = format!("%,{},%", f.why);
+        let (error, status) = f.narrows();
         Ok(self.db.read(|c| {
             c.query(
                 "SELECT preview_id, id, handle, service, path, why, ms, size, at, log FROM sessions WHERE project_id = ?1 AND at > ?2 AND at <= ?3 \
                  AND (?4 = '' OR handle = ?4) AND (?5 = '' OR path = ?5) AND (?6 = '' OR (?6 = 'sample' AND why = '') OR (',' || why || ',') LIKE ?7) \
+                 AND (?11 = 0 OR errors > 0) AND top_status >= ?12 \
                  AND (at < ?8 OR (at = ?8 AND id < ?9)) ORDER BY at DESC, id DESC LIMIT ?10",
-                params![project, f.since, f.until.unwrap_or(i64::MAX), f.by, f.path, f.why, why_like, after_at, after_id, limit as i64],
+                params![project, f.since, f.until.unwrap_or(i64::MAX), f.by, f.path, f.why, why_like, after_at, after_id, limit as i64, error as i64, i64::from(status)],
                 |r| {
                     let why: String = r.get(5)?;
-                    let session = crate::Session { id: r.get(1)?, by: r.get(2)?, service: r.get(3)?, path: r.get(4)?, why: why.split(',').filter(|w| !w.is_empty()).map(str::to_string).collect(), ms: r.get(6)?, size: r.get(7)?, at: r.get(8)? };
+                    let session = crate::Session { id: r.get(1)?, by: r.get(2)?, service: r.get(3)?, path: r.get(4)?, why: why.split(',').filter(|w| !w.is_empty()).map(str::to_string).collect(), ms: r.get(6)?, size: r.get(7)?, at: r.get(8)?, link: String::new() };
                     Ok(ProjectSessionRow { preview: r.get(0)?, session, sealed_log: r.get(9)? })
                 },
             )

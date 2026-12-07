@@ -1267,6 +1267,10 @@ pub struct PageCheck {
     /// A flow's checkpoint: the step of its flow its replay failed at (1 on), when it failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_at: Option<u32>,
+    /// A flow's checkpoint taken on its second try, after its first failed on timing: how the
+    /// first failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retried: Option<crate::flows::FlowFailure>,
     /// A page state's slowest click or typing, to the next paint (ms): Interaction to Next
     /// Paint in the lab.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1309,6 +1313,15 @@ pub struct PageReport {
     /// None where roll stopped it before a value to give (only `step` says that).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_at: Option<u32>,
+    /// That failure was timing: a wait (an element, an assertion) or the flow's 20 s ran out while
+    /// the page was still loading, as the browser saw it. Replayed once more; a step that can't
+    /// run never is (docs/previews.md, "A flow that fails only on timing is replayed once more").
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub timing: bool,
+    /// Its flow's first try failed on timing, so this checkpoint is its second try's: how the
+    /// first failed. Without `step_at`, the flow passed on its second try (flaky).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retried: Option<crate::flows::FlowFailure>,
     /// Its slowest step's time to the next paint (ms).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_ms: Option<u32>,
@@ -1971,7 +1984,9 @@ pub struct Visitor {
 
 /// A team visitor's session kept without a note ([`Store::sessions`]): who, which page, what the
 /// page said went wrong (`error`, `request`, `rage`; none: a sample), how long it runs and its
-/// size (ms; the cleaned recording's bytes), and when it was kept (ms).
+/// size (ms; the cleaned recording's bytes), and when it was kept (ms). `link`: where roll's
+/// dashboard opens its player (at a moment, in a project's list: its first error's), which only
+/// those who read the preview's notes can follow ([`crate::Engine::session_link`]).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Session {
     pub id: String,
@@ -1982,12 +1997,14 @@ pub struct Session {
     pub ms: i64,
     pub size: i64,
     pub at: i64,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub link: String,
 }
 
 /// A kept session as a project's list shows it (`GET …/projects/{project}/sessions`): the
 /// session, the preview it's on (its title, and what it previews), and what its timeline holds:
-/// its first error's words, how many errors and how many requests. `outside`: a fork's preview's
-/// (its page's path and errors are the fork's code's words).
+/// its first error's words, how many errors, console lines and requests. `outside`: a fork's
+/// preview's (its page's path and errors are the fork's code's words).
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ProjectSession {
     #[serde(flatten)]
@@ -2002,6 +2019,7 @@ pub struct ProjectSession {
     pub error: Option<String>,
     pub errors: usize,
     pub requests: usize,
+    pub console: usize,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub outside: bool,
 }

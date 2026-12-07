@@ -369,7 +369,7 @@ pub async fn adopt(api: &Api, json_out: bool, a: Adopt, url: impl Fn(Client) -> 
     let terminal = std::io::stdin().is_terminal();
     // Without a terminal nobody can confirm: a dry run unless --yes.
     let dry = a.dry_run || (!a.yes && !terminal);
-    let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(5)).redirect(reqwest::redirect::Policy::none()).build()?;
+    let http = crate::http().timeout(std::time::Duration::from_secs(5)).build()?;
     let project = a.project.as_deref();
 
     let mut proposals = Vec::new();

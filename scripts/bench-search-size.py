@@ -13,7 +13,7 @@ run's env: URL (http://127.0.0.1:59321), WORKERS (8 bulk clients), BULK (5000 do
 CAP_S (1020 s of indexing), CHECKPOINTS_GIB (1,2,4,8,16: pause and bench when the store passes
 each), BENCH_S (10 s at 1 and at 8 query clients), MAX_DATA_GIB (30) and MIN_FREE_GIB (60): stop
 indexing once the data directory passes the one or the disk's free space drops below the other, RATE (documents a second across the clients;
-0, the default: as fast as the server takes them).
+0, the default: as fast as the server takes them), SHARDS (the index's primary shards: 1).
 
 The documents are scripts/bench-search-ecs.py's access log (about 450 bytes of JSON each), with
 real-time timestamps, generated as they're sent.
@@ -73,6 +73,8 @@ BENCH_S = float(os.environ.get("BENCH_S", "10"))
 RATE = float(os.environ.get("RATE", "0"))
 MAX_DATA_GIB = float(os.environ.get("MAX_DATA_GIB", "30"))
 MIN_FREE_GIB = float(os.environ.get("MIN_FREE_GIB", "60"))
+SHARDS = int(os.environ.get("SHARDS", "1"))
+MAPPING["settings"]["index.number_of_shards"] = SHARDS
 INDEX = "logs"
 
 
@@ -238,9 +240,12 @@ class Sampler:
 
 
 def stats(conn):
-    st, b = req(conn, "GET", f"/{INDEX}/_stats/store,segments,translog,merge,docs,refresh,flush")
-    j = json.loads(b)["_all"]["primaries"]
-    return {"store": j["store"]["size_in_bytes"], "docs": j["docs"]["count"], "segs": j["segments"]["count"], "seg_mem": j["segments"].get("memory_in_bytes"),
+    st, b = req(conn, "GET", f"/{INDEX}/_stats/store,segments,translog,merge,docs,refresh,flush?level=shards")
+    j = json.loads(b)
+    per = [s[0] for s in j["indices"][INDEX]["shards"].values()] if SHARDS > 1 else []
+    j = j["_all"]["primaries"]
+    return {"shard_segs": [s["segments"]["count"] for s in per], "shard_merges": [s["merges"]["current"] for s in per],
+            "store": j["store"]["size_in_bytes"], "docs": j["docs"]["count"], "segs": j["segments"]["count"], "seg_mem": j["segments"].get("memory_in_bytes"),
             "vmap": j["segments"].get("version_map_memory_in_bytes"), "translog": j["translog"].get("size_in_bytes"),
             "uncommitted": j["translog"].get("uncommitted_size_in_bytes"), "merges_cur": j["merges"]["current"], "merges_total": j["merges"]["total"],
             "merged_bytes": j["merges"]["total_size_in_bytes"], "flushes": j["flush"]["total"], "refreshes": j["refresh"]["total"]}
@@ -400,13 +405,13 @@ def main_summary(out):
     M = 1 << 20
 
     print("## growth (every ~60 s of ingest)")
-    print("| ingest s | docs (M) | store GiB | rate docs/s (last 5 s) | rate (last 60 s) | segs | merges cur | anon MiB | file MiB | own cores | foreign cores | load1 |")
+    print("| ingest s | docs (M) | store GiB | rate docs/s (last 5 s) | rate (last 60 s) | segs | segs per shard | merges cur | anon MiB | file MiB | own cores | foreign cores | load1 |")
     samples = [r for r in rows if r["kind"] == "sample"]
     last = None
     for r in samples:
         if last is None or r["ingest_s"] - last["ingest_s"] >= 60 or r is samples[-1]:
             r60 = (r["docs_acked"] - last["docs_acked"]) / max(1, r["ingest_s"] - last["ingest_s"]) if last else r["rate"]
-            print(f"| {r['ingest_s']} | {r['docs_acked'] / 1e6:.1f} | {r['store'] / G:.2f} | {r['rate']:,} | {r60:,.0f} | {r['segs']} | {r['merges_cur']} | {r['cg_anon'] / M:.0f} | {r['cg_file'] / M:.0f} | {r.get('own_cores')} | {r.get('foreign_cores_on_server_cpus')} | {r['load1']} |")
+            print(f"| {r['ingest_s']} | {r['docs_acked'] / 1e6:.1f} | {r['store'] / G:.2f} | {r['rate']:,} | {r60:,.0f} | {r['segs']} | {r.get('shard_segs') or '-'} | {r['merges_cur']} | {r['cg_anon'] / M:.0f} | {r['cg_file'] / M:.0f} | {r.get('own_cores')} | {r.get('foreign_cores_on_server_cpus')} | {r['load1']} |")
             last = r
     mx = max(samples, key=lambda r: r["cg_anon"])
     print(f"\npeak anon {mx['cg_anon'] / M:.0f} MiB at {mx['ingest_s']} s; peak translog {max(r['translog'] or 0 for r in samples) / M:.0f} MiB; "
@@ -419,7 +424,7 @@ def main_summary(out):
     print("\n## checkpoints (ingest paused)")
     for r in rows:
         if r["kind"] == "checkpoint":
-            print(f"- {r['label']}: docs {r['docs'] / 1e6:.1f} M, store {r['store'] / G:.2f} GiB, segs {r['segs']}, anon {r.get('cg_anon', 0) / M:.0f} MiB, merge wait {r.get('merge_wait_s')} s, load {r['load1']}")
+            print(f"- {r['label']}: docs {r['docs'] / 1e6:.1f} M, store {r['store'] / G:.2f} GiB, segs {r['segs']} {r.get('shard_segs') or ''}, anon {r.get('cg_anon', 0) / M:.0f} MiB, merge wait {r.get('merge_wait_s')} s, load {r['load1']}")
         if r["kind"] == "bench":
             print(f"  - conc {r['conc']}: {r['qps']} q/s over {r['secs']} s, own cores {r.get('own_cores')}, foreign {r.get('foreign_cores_on_server_cpus')}, load {r['load1']}")
             for q, v in r["per"].items():

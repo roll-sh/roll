@@ -10,7 +10,8 @@
 # Env: SERVER_CPUS (14-17,32-35), CLIENT_CPUS (10-13,28-31), MEM (8G), RUN (run1: the output
 # directory under <work dir>/out), LOCKS (files to flock for the run: a shared host's CPU lanes),
 # EXTRA (more search-dev arguments), SKIP_INGEST=1 (only the cold starts and the quiet bench, on
-# an existing data directory), KEEP_DATA=1 (keep <work dir>/data afterwards), and
+# an existing data directory), SKIP_COLD=1 (no cold starts), KEEP_DATA=1 (keep <work dir>/data
+# afterwards), and
 # bench-search-size.py run's env (CAP_S, CHECKPOINTS_GIB, MAX_DATA_GIB, MIN_FREE_GIB, RATE, ...).
 # The data directory (<work dir>/data) holds the index about 2.5 times (the local cache, and the
 # objects directory with the WAL and merged-away segments garbage collection hasn't taken yet):
@@ -58,11 +59,13 @@ fi
 # cache, and likely still in the page cache); (b) the local cache emptied, so every segment comes
 # from the object store (with no --s3-bucket, <data>/objects on the same disk: a lower bound).
 for i in 1 2; do
+  [ "${SKIP_COLD:-}" = 1 ] && break
   t=$(date +%s.%N); start_server
   taskset -c "$CCPU" $PY coldstart "a-restart-$i" "$t" | tee -a "$OUT/coldstart.jsonl"
   stop_server
 done
 for i in 1 2; do
+  [ "${SKIP_COLD:-}" = 1 ] && break
   rm -rf "$DATA/cache"
   t=$(date +%s.%N); start_server
   taskset -c "$CCPU" $PY coldstart "b-empty-cache-$i" "$t" | tee -a "$OUT/coldstart.jsonl"

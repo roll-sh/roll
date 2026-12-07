@@ -44,6 +44,9 @@ pub(crate) struct User {
     pub id: Option<u64>,
     #[serde(default)]
     pub username: Option<String>,
+    /// A project or group access token's bot (`/user` says; payloads don't).
+    #[serde(default)]
+    pub bot: bool,
 }
 
 // ── REST ──
@@ -265,6 +268,7 @@ impl MergeRequest {
             draft: self.draft || self.work_in_progress,
             url: self.web_url.clone(),
             author: self.author.as_ref().and_then(|u| u.username.clone()),
+            author_name: None,
             fork,
             outside: false,
             head_clone_url,
@@ -447,6 +451,7 @@ impl MergeRequestHook {
             state: change_state(&a.state),
             draft: a.draft || a.work_in_progress,
             author: author_of(self.user.as_ref(), a.author_id),
+            author_name: None,
             fork: fork.then(|| {
                 source.and_then(|s| s.path_with_namespace.clone()).unwrap_or_else(|| a.source_project_id.to_string())
             }),

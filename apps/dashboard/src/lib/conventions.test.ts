@@ -126,6 +126,11 @@ it("a solid red button's label is on the fill that reads (AA)", () => {
   expect(found, "White text on `bg-danger` is 3.5:1 in dark mode: use `bg-danger-fill` (globals.css).").toEqual([]);
 });
 
+it("a focus outline over `outline-none` names its style, so it shows", () => {
+  const found = files.flatMap((f) => f.src.split("\n").flatMap((l, i) => (/\boutline-none\b/.test(l) && /\bfocus(-visible|-within)?:outline-\d/.test(l) && !/\bfocus(-visible|-within)?:outline-(solid|dashed|dotted|double)\b/.test(l) ? [`${f.rel}:${i + 1}`] : [])));
+  expect(found, "Tailwind 4's `outline-none` sets the outline's style to none, so a focus `outline-2` alone draws nothing: add `focus-visible:outline-solid` (or use `outline-hidden`).").toEqual([]);
+});
+
 it("hovers and selections use the foreground colour, which shows in light mode too", () => {
   const found = files.flatMap((f) => (f.src.match(/\bbg-white\/\[[^\]]+\]/g) ?? []).map((m) => `${f.rel}: ${m}`));
   expect(found, "`bg-white/[…]` is white on white in light mode: use `bg-fg/[…]` (the same alpha reads the same in dark).").toEqual([]);

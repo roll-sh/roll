@@ -664,7 +664,7 @@ mod tests {
     /// dynamic credential's lease.
     #[test]
     fn a_kept_folder_is_fresh_within_its_ttl_and_its_leases() {
-        let store = Store::new("roll secrets agent", Api { base: String::new(), http: reqwest::Client::new(), key: None, headers: vec![], login: None }, "", Duration::from_secs(300), 0);
+        let store = Store::new("roll secrets agent", Api { base: String::new(), http: crate::http().build().expect("an HTTP client"), key: None, headers: vec![], login: None }, "", Duration::from_secs(300), 0);
         let read = Arc::new(Read::from(&json!({ "values": { "K": "fake-value" }, "digest": "d1" })));
         let now = Instant::now();
         let k = Kept { read: read.clone(), confirmed: now, leases: None };
