@@ -8,6 +8,13 @@
 //! and org projects exactly as it decides any project's. Every read-then-write is one
 //! `code_sql` write; anything another product keeps (the org's roll code owner) goes through
 //! [`OrgOwners`], outside the write, with what it did undone when the write fails.
+//!
+//! An org's owners link SCIM groups to it (docs/orgs.md, "Groups from an identity provider"):
+//! each of a linked group's people is a member, as `member` or `admin`, never `owner`. A
+//! membership's row holds the role they have (the higher of their own and their groups') and
+//! their own role apart (`direct`), so a group never takes or lowers what a person was given, and
+//! every write that changes a linked group's people, or a link, settles their memberships in the
+//! same transaction ([`follow_group`]).
 
 use crate::members::{self, Actor, hash_token, normal_email, random, record};
 use crate::{Error, Refusal, Result, Scope, Workspace, load, name_free, owner_of};
@@ -59,6 +66,15 @@ CREATE TABLE IF NOT EXISTS org_invites (
 CREATE INDEX IF NOT EXISTS org_invites_org ON org_invites (org_id);
 CREATE INDEX IF NOT EXISTS org_invites_user ON org_invites (user_id);
 CREATE INDEX IF NOT EXISTS org_invites_email ON org_invites (email);
+CREATE TABLE IF NOT EXISTS org_groups (
+    org_id TEXT NOT NULL,
+    group_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    added_by TEXT NOT NULL,
+    added_at INTEGER NOT NULL,
+    PRIMARY KEY (org_id, group_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS org_groups_group ON org_groups (group_id);
 ";
 
 /// The longest org name: a roll code owner's.
@@ -69,6 +85,8 @@ pub const MEMBERS_MAX: i64 = 5_000;
 pub const ORGS_MAX: i64 = 100;
 /// The most pending invites an org has.
 pub const INVITES_MAX: i64 = 500;
+/// The most groups linked to one org.
+pub const ORG_GROUPS_MAX: i64 = 50;
 
 /// `(project, role as stored)` for every project of `?1`'s orgs they reach: an owner or admin
 /// always, a member while the org's base project role isn't `none` (`groups::REACHES` asks the
@@ -155,6 +173,35 @@ pub struct OrgMember {
     /// Their account can't sign in now: they count for nothing, the last owner rule included.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub inactive: bool,
+    /// They're a member themselves (invited, or the org's maker), not only through `via`.
+    pub direct: bool,
+    /// The linked groups that make them a member, with the role each gives.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub via: Vec<OrgVia>,
+}
+
+/// A linked group that makes a person a member.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct OrgVia {
+    pub group: String,
+    pub name: String,
+    pub role: OrgRole,
+}
+
+/// A SCIM group linked to an org: its people are members with `role`.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct OrgGroup {
+    pub org: String,
+    pub group: String,
+    pub name: String,
+    /// `scim:<SSO connection id>`.
+    pub source: String,
+    /// `member` or `admin`, never `owner`.
+    pub role: OrgRole,
+    /// How many people are in the group.
+    pub members: i64,
+    pub added_by: String,
+    pub added_at: i64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -353,6 +400,148 @@ fn reach_of(c: &Conn<'_>, org: &str) -> Result<Vec<String>> {
 fn lost(c: &Conn<'_>, now: i64, org: &str, actor: &Actor, user: &str) -> Result<()> {
     let projects = reach_of(c, org)?;
     record(c, now, "org.lost", org, actor, Some(user), json!({ "projects": projects }))
+}
+
+/// `user`'s own role in `org` from its row: `direct` is NULL when it's `role` (every membership
+/// made by an invite or with the org), `none` when they're in only through linked groups.
+fn direct_of(role: &str, direct: Option<&str>) -> Option<OrgRole> {
+    match direct {
+        None => Some(OrgRole::stored(role)),
+        Some("none") => None,
+        Some(d) => Some(OrgRole::stored(d)),
+    }
+}
+
+/// The linked groups that make `user` a member of `org`, highest role first. A stored `owner` (a
+/// hand edit) reads as `admin`: a group never makes an owner.
+fn vias(c: &Conn<'_>, org: &str, user: &str) -> Result<Vec<OrgVia>> {
+    let rows: Vec<(String, String, String)> = c.query(
+        "SELECT og.group_id, g.name, og.role FROM org_groups og JOIN groups g ON g.id = og.group_id JOIN group_members gm ON gm.group_id = og.group_id WHERE og.org_id = ? AND gm.user_id = ? ORDER BY g.name, og.group_id",
+        [org, user],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let mut out: Vec<OrgVia> = rows.into_iter().map(|(group, name, role)| OrgVia { group, name, role: OrgRole::stored(&role).min(OrgRole::Admin) }).collect();
+    out.sort_by_key(|v| std::cmp::Reverse(v.role));
+    Ok(out)
+}
+
+/// What settling one membership did.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Settled {
+    Same,
+    Joined(OrgRole),
+    Left(OrgRole),
+    Changed(OrgRole, OrgRole),
+    /// A group would have made them a member, but the org or the person is at a limit.
+    Skipped,
+}
+
+/// Make `user`'s row in `org` say what their own role and their linked groups give now: the
+/// higher of the two, their own kept apart. Only the row changes; the caller records events.
+fn settle(c: &Conn<'_>, now: i64, org: &str, user: &str, added_by: &str) -> Result<Settled> {
+    let row: Option<(String, Option<String>)> = c.query_row("SELECT role, direct FROM org_members WHERE org_id = ? AND user_id = ?", [org, user], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+    let direct = row.as_ref().and_then(|(r, d)| direct_of(r, d.as_deref()));
+    let via = vias(c, org, user)?.first().map(|v| v.role);
+    let want = direct.max(via);
+    let stored_direct = |want: OrgRole| match direct {
+        Some(d) if d == want => None,
+        Some(d) => Some(d.as_str()),
+        None => Some("none"),
+    };
+    Ok(match (row, want) {
+        (None, None) => Settled::Same,
+        (None, Some(r)) => {
+            let members: i64 = c.query_row("SELECT COUNT(*) FROM org_members WHERE org_id = ?", [org], |x| x.get(0))?;
+            let orgs: i64 = c.query_row("SELECT COUNT(*) FROM org_members WHERE user_id = ?", [user], |x| x.get(0))?;
+            if members >= MEMBERS_MAX || orgs >= ORGS_MAX {
+                return Ok(Settled::Skipped);
+            }
+            c.execute("INSERT INTO org_members (org_id, user_id, role, direct, added_by, added_at) VALUES (?, ?, ?, ?, ?, ?)", params![org, user, r.as_str(), stored_direct(r), added_by, now])?;
+            Settled::Joined(r)
+        }
+        (Some((old, _)), None) => {
+            c.execute("DELETE FROM org_members WHERE org_id = ? AND user_id = ?", [org, user])?;
+            Settled::Left(OrgRole::stored(&old))
+        }
+        (Some((old, _)), Some(r)) => {
+            c.execute("UPDATE org_members SET role = ?, direct = ? WHERE org_id = ? AND user_id = ?", params![r.as_str(), stored_direct(r), org, user])?;
+            let old = OrgRole::stored(&old);
+            if old == r { Settled::Same } else { Settled::Changed(old, r) }
+        }
+    })
+}
+
+/// Settle `user`'s membership of `org` after a change to `group` (its people, or its link) and
+/// record what changed: a join, a role, or a leave through the org's own leave path (`org.remove`
+/// and `org.lost`, as a removal).
+fn settle_for_group(c: &Conn<'_>, now: i64, org: &str, user: &str, actor: &Actor, group: &str) -> Result<()> {
+    match settle(c, now, org, user, &actor.id)? {
+        Settled::Same => Ok(()),
+        Settled::Joined(r) => record(c, now, "org.join", org, actor, Some(user), json!({ "role": r, "group": group })),
+        Settled::Skipped => record(c, now, "org.join_skipped", org, actor, Some(user), json!({ "group": group, "why": format!("an org has at most {MEMBERS_MAX} members, and a person is in at most {ORGS_MAX} orgs") })),
+        Settled::Left(old) => {
+            record(c, now, "org.remove", org, actor, Some(user), json!({ "role": old, "group": group, "why": "no longer in a linked group" }))?;
+            lost(c, now, org, actor, user)
+        }
+        Settled::Changed(old, new) => {
+            record(c, now, "org.role", org, actor, Some(user), json!({ "old": old, "new": new, "group": group }))?;
+            if new < old { lost(c, now, org, actor, user) } else { Ok(()) }
+        }
+    }
+}
+
+/// `group`'s people `users` changed (added, removed, or the group deleted): their memberships of
+/// every org it's linked to follow, in the caller's write.
+pub(crate) fn follow_group(c: &Conn<'_>, now: i64, actor: &Actor, group: &str, users: &[String]) -> Result<()> {
+    let orgs: Vec<String> = c.query("SELECT org_id FROM org_groups WHERE group_id = ? ORDER BY org_id", [group], |r| r.get(0))?;
+    for org in &orgs {
+        for u in users {
+            settle_for_group(c, now, org, u, actor, group)?;
+        }
+    }
+    Ok(())
+}
+
+/// `group` is being deleted: its links go, and its people's memberships follow (call before its
+/// members are deleted; the links are gone when this returns).
+pub(crate) fn drop_group_links(c: &Conn<'_>, now: i64, actor: &Actor, group: &str) -> Result<()> {
+    let orgs: Vec<String> = c.query("SELECT org_id FROM org_groups WHERE group_id = ? ORDER BY org_id", [group], |r| r.get(0))?;
+    if orgs.is_empty() {
+        return Ok(());
+    }
+    let users: Vec<String> = c.query("SELECT user_id FROM group_members WHERE group_id = ? ORDER BY user_id", [group], |r| r.get(0))?;
+    c.execute("DELETE FROM org_groups WHERE group_id = ?", [group])?;
+    for org in &orgs {
+        record(c, now, "org.group_unlink", org, actor, None, json!({ "group": group, "why": "the group was deleted" }))?;
+        for u in &users {
+            settle_for_group(c, now, org, u, actor, group)?;
+        }
+    }
+    Ok(())
+}
+
+/// Who may link a group to an org besides being its owner: roll's operator (never a scoped
+/// token), or a person who is in the group (as D11 for a project's group roles: otherwise an
+/// owner could learn any group's people by linking it).
+fn may_link(c: &Conn<'_>, actor: &Actor, group: &str) -> Result<()> {
+    let Some(user) = &actor.user else {
+        return if actor.grant.is_none() { Ok(()) } else { Err(Error::Forbidden("a token of the operator's never links a group: roll's operator or an org owner in the group does".into())) };
+    };
+    if c.query_row("SELECT 1 FROM group_members WHERE group_id = ? AND user_id = ?", [group, user.as_str()], |r| r.get::<_, i64>(0)).optional()?.is_none() {
+        return Err(Error::Forbidden("only an org owner who is in the group links it".into()));
+    }
+    Ok(())
+}
+
+fn org_group_rows(c: &Conn<'_>, filter: &str, p: impl code_sql::Params) -> Result<Vec<OrgGroup>> {
+    Ok(c.query(
+        &format!("SELECT og.org_id, og.group_id, g.name, g.source, og.role, (SELECT COUNT(*) FROM group_members m WHERE m.group_id = og.group_id), og.added_by, og.added_at FROM org_groups og JOIN groups g ON g.id = og.group_id WHERE {filter} ORDER BY g.name, og.group_id"),
+        p,
+        |r| {
+            let role: String = r.get(4)?;
+            Ok(OrgGroup { org: r.get(0)?, group: r.get(1)?, name: r.get(2)?, source: r.get(3)?, role: OrgRole::stored(&role).min(OrgRole::Admin), members: r.get(5)?, added_by: r.get(6)?, added_at: r.get(7)? })
+        },
+    )?)
 }
 
 fn invite_rows(c: &Conn<'_>, filter: &str, p: impl code_sql::Params) -> Result<Vec<(OrgInvite, Option<String>)>> {
@@ -587,7 +776,7 @@ impl Workspace {
             for m in &members {
                 record(c, now, "org.lost", &id, actor, Some(m), json!({ "projects": [id] }))?;
             }
-            for t in ["org_members", "org_invites", "org_names"] {
+            for t in ["org_members", "org_invites", "org_names", "org_groups"] {
                 c.execute(&format!("DELETE FROM {t} WHERE org_id = ?"), [id.as_str()])?;
             }
             c.execute("DELETE FROM orgs WHERE id = ?", [id.as_str()])?;
@@ -605,33 +794,136 @@ impl Workspace {
 
     /// The org's members. Emails only for its admins.
     pub fn org_members(&self, actor: &Actor, r: &str) -> Result<Vec<OrgMember>> {
-        let (id, rows) = self.db.read(|c| {
+        let (id, rows, mut via) = self.db.read(|c| {
             let id = org_for(c, actor.scope(), r)?;
-            let rows: Vec<(String, String, String, i64)> = c.query("SELECT user_id, role, added_by, added_at FROM org_members WHERE org_id = ? ORDER BY added_at, user_id", [id.as_str()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
-            Ok::<_, Error>((id, rows))
+            let rows: Vec<MemberRow> = c.query("SELECT user_id, role, direct, added_by, added_at FROM org_members WHERE org_id = ? ORDER BY added_at, user_id", [id.as_str()], member_row)?;
+            let mut via: std::collections::HashMap<String, Vec<OrgVia>> = std::collections::HashMap::new();
+            let links: Vec<(String, String, String, String)> = c.query(
+                "SELECT gm.user_id, og.group_id, g.name, og.role FROM org_groups og JOIN groups g ON g.id = og.group_id JOIN group_members gm ON gm.group_id = og.group_id WHERE og.org_id = ? ORDER BY og.role = 'admin' DESC, g.name, og.group_id",
+                [id.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?;
+            for (user, group, name, role) in links {
+                via.entry(user).or_default().push(OrgVia { group, name, role: OrgRole::stored(&role).min(OrgRole::Admin) });
+            }
+            Ok::<_, Error>((id, rows, via))
         })?;
         let emails = actor.allowed(&id, Action::Admin);
-        Ok(rows.into_iter().map(|(user, role, added_by, added_at)| self.org_member(&id, user, OrgRole::stored(&role), added_by, added_at, emails)).collect())
+        Ok(rows.into_iter().map(|m| {
+            let v = via.remove(&m.user).unwrap_or_default();
+            self.org_member(&id, m, v, emails)
+        }).collect())
     }
 
-    fn org_member(&self, org: &str, user: String, role: OrgRole, added_by: String, added_at: i64, emails: bool) -> OrgMember {
-        let p = self.person(&user);
+    fn org_member(&self, org: &str, m: MemberRow, via: Vec<OrgVia>, emails: bool) -> OrgMember {
+        let p = self.person(&m.user);
         OrgMember {
             org: org.into(),
-            handle: p.as_ref().map_or_else(|| user.clone(), |p| p.handle.clone()),
+            handle: p.as_ref().map_or_else(|| m.user.clone(), |p| p.handle.clone()),
             email: p.as_ref().and_then(|p| p.email.clone()).filter(|_| emails),
             inactive: p.is_none(),
-            user,
-            role,
-            added_by,
-            added_at,
+            direct: direct_of(&m.role, m.direct.as_deref()).is_some(),
+            via,
+            role: OrgRole::stored(&m.role),
+            user: m.user,
+            added_by: m.added_by,
+            added_at: m.added_at,
         }
     }
 
     fn org_member_now(&self, org: &str, user: &str, emails: bool) -> Result<OrgMember> {
-        let row: Option<(String, String, i64)> = self.db.read(|c| Ok::<_, Error>(c.query_row("SELECT role, added_by, added_at FROM org_members WHERE org_id = ? AND user_id = ?", [org, user], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?))?;
-        let (role, added_by, added_at) = row.ok_or_else(|| Error::NotFound(format!("{user} isn't in the org")))?;
-        Ok(self.org_member(org, user.into(), OrgRole::stored(&role), added_by, added_at, emails))
+        let (row, via) = self.db.read(|c| {
+            let row = c.query_row("SELECT user_id, role, direct, added_by, added_at FROM org_members WHERE org_id = ? AND user_id = ?", [org, user], member_row).optional()?;
+            Ok::<_, Error>((row, vias(c, org, user)?))
+        })?;
+        let row = row.ok_or_else(|| Error::NotFound(format!("{user} isn't in the org")))?;
+        Ok(self.org_member(org, row, via, emails))
+    }
+
+    /// The SCIM groups linked to the org (its owners and admins).
+    pub fn org_groups(&self, actor: &Actor, r: &str) -> Result<Vec<OrgGroup>> {
+        let (id, rows) = self.db.read(|c| {
+            let id = org_for(c, actor.scope(), r)?;
+            let rows = org_group_rows(c, "og.org_id = ?", [id.as_str()])?;
+            Ok::<_, Error>((id, rows))
+        })?;
+        if !actor.allowed(&id, Action::Admin) {
+            return Err(Error::Forbidden("only the org's owners and admins see its linked groups".into()));
+        }
+        Ok(rows)
+    }
+
+    /// Link SCIM group `group` to the org as `role` (`member` or `admin`, never `owner`), or change
+    /// the role of its link: the org's owners (or roll's operator), and a person only for a group
+    /// they're in. Its people are members from this write on, as long as they're in the group.
+    pub fn link_org_group(&self, actor: &Actor, r: &str, group: &str, role: &str) -> Result<OrgGroup> {
+        let role = OrgRole::parse(role)?;
+        if role == OrgRole::Owner {
+            return Err(Error::BadRequest("a group never makes an org owner: owners are people (make someone an owner in Members)".into()));
+        }
+        let id = self.db.read(|c| org_for(c, actor.scope(), r))?;
+        if !actor.may_grant(&id, OrgRole::Owner.rules_role(), None) {
+            return Err(Error::Forbidden("only the org's owners link a group to it".into()));
+        }
+        let now = self.db.now_ms()?;
+        self.db.write(|c| {
+            let g = crate::groups::load(c, group)?.ok_or_else(|| Error::NotFound(format!("no group {group}")))?;
+            if g.connection().is_none() {
+                return Err(Error::BadRequest(format!("{} isn't from an identity provider: only a SCIM group is linked to an org", g.name)));
+            }
+            may_link(c, actor, group)?;
+            let old: Option<String> = c.query_row("SELECT role FROM org_groups WHERE org_id = ? AND group_id = ?", [id.as_str(), group], |r| r.get(0)).optional()?;
+            if old.is_none() {
+                let links: i64 = c.query_row("SELECT COUNT(*) FROM org_groups WHERE org_id = ?", [id.as_str()], |r| r.get(0))?;
+                if links >= ORG_GROUPS_MAX {
+                    return Err(Error::Limit(format!("an org links at most {ORG_GROUPS_MAX} groups")));
+                }
+                let joining: i64 = c.query_row(
+                    "SELECT COUNT(*) FROM group_members gm WHERE gm.group_id = ?1 AND NOT EXISTS (SELECT 1 FROM org_members om WHERE om.org_id = ?2 AND om.user_id = gm.user_id)",
+                    [group, id.as_str()],
+                    |r| r.get(0),
+                )?;
+                let members: i64 = c.query_row("SELECT COUNT(*) FROM org_members WHERE org_id = ?", [id.as_str()], |r| r.get(0))?;
+                if members + joining > MEMBERS_MAX {
+                    return Err(Error::Limit(format!("an org has at most {MEMBERS_MAX} members: {} would make {}", g.name, members + joining)));
+                }
+            }
+            c.execute(
+                "INSERT INTO org_groups (org_id, group_id, role, added_by, added_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (org_id, group_id) DO UPDATE SET role = excluded.role",
+                params![id, group, role.as_str(), actor.id, now],
+            )?;
+            record(c, now, "org.group_link", &id, actor, None, json!({ "group": group, "name": g.name, "role": role, "old": old }))?;
+            let users: Vec<String> = c.query("SELECT user_id FROM group_members WHERE group_id = ? ORDER BY user_id", [group], |r| r.get(0))?;
+            for u in &users {
+                settle_for_group(c, now, &id, u, actor, group)?;
+            }
+            Ok(())
+        })?;
+        self.run_events();
+        self.db.read(|c| org_group_rows(c, "og.org_id = ? AND og.group_id = ?", [id.as_str(), group]))?.pop().ok_or_else(|| Error::NotFound(format!("no group {group}")))
+    }
+
+    /// Unlink `group` from the org (its owners, or roll's operator): its people who aren't members
+    /// otherwise leave, through the org's leave path; a direct member stays as they were.
+    pub fn unlink_org_group(&self, actor: &Actor, r: &str, group: &str) -> Result<()> {
+        let id = self.db.read(|c| org_for(c, actor.scope(), r))?;
+        if !actor.may_grant(&id, OrgRole::Owner.rules_role(), None) {
+            return Err(Error::Forbidden("only the org's owners unlink a group".into()));
+        }
+        let now = self.db.now_ms()?;
+        self.db.write(|c| {
+            if c.execute("DELETE FROM org_groups WHERE org_id = ? AND group_id = ?", [id.as_str(), group])? == 0 {
+                return Err(Error::NotFound(format!("{group} isn't linked to the org")));
+            }
+            record(c, now, "org.group_unlink", &id, actor, None, json!({ "group": group }))?;
+            let users: Vec<String> = c.query("SELECT user_id FROM group_members WHERE group_id = ? ORDER BY user_id", [group], |r| r.get(0))?;
+            for u in &users {
+                settle_for_group(c, now, &id, u, actor, group)?;
+            }
+            Ok(())
+        })?;
+        self.run_events();
+        Ok(())
     }
 
     /// The org's owners who can sign in now (looked up before a write: accounts are another
@@ -655,9 +947,12 @@ impl Workspace {
             if old == OrgRole::Owner && role != OrgRole::Owner {
                 keeps_an_owner(c, &id, user, &signing)?;
             }
-            c.execute("UPDATE org_members SET role = ? WHERE org_id = ? AND user_id = ?", [role.as_str(), id.as_str(), user])?;
-            record(c, now, "org.role", &id, actor, Some(user), json!({ "old": old, "new": role }))?;
-            if role < old {
+            // Their own role; a linked group may keep them higher (settle takes the higher one).
+            c.execute("UPDATE org_members SET direct = ? WHERE org_id = ? AND user_id = ?", [role.as_str(), id.as_str(), user])?;
+            settle(c, now, &id, user, &actor.id)?;
+            let new = role_in(c, &id, user)?.unwrap_or(role);
+            record(c, now, "org.role", &id, actor, Some(user), json!({ "old": old, "new": new, "direct": role }))?;
+            if new < old {
                 lost(c, now, &id, actor, user)?;
             }
             Ok(())
@@ -677,6 +972,9 @@ impl Workspace {
             let Some(old) = role_in(c, &id, user)? else { return Err(Error::NotFound(format!("{user} isn't in the org"))) };
             if !leaving && !actor.may_grant(&id, old.rules_role(), None) {
                 return Err(Error::Forbidden(format!("you can't remove an org {}: it's more than your own role gives", old.as_str())));
+            }
+            if let Some(v) = vias(c, &id, user)?.first() {
+                return Err(Error::Managed(format!("in through {}, a group from your identity provider: take them out of it there, or unlink the group", v.name)));
             }
             if old == OrgRole::Owner {
                 keeps_an_owner(c, &id, user, &signing)?;
@@ -734,7 +1032,7 @@ impl Workspace {
             }
             // A pending invite to the same person replaced, only by someone who may give its role.
             let same: Vec<(String, String)> = c.query(
-                "SELECT id, role FROM org_invites WHERE org_id = ?1 AND state = 'pending' AND ((?2 IS NOT NULL AND user_id = ?2) OR (?3 IS NOT NULL AND email = ?3))",
+                "SELECT id, role FROM org_invites WHERE org_id = ?1 AND state = 'pending' AND ((CAST(?2 AS TEXT) IS NOT NULL AND user_id = ?2) OR (CAST(?3 AS TEXT) IS NOT NULL AND email = ?3))",
                 params![id, user, email],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
@@ -849,7 +1147,7 @@ impl Workspace {
     pub fn my_org_invites(&self, user: &str) -> Result<Vec<OrgInvite>> {
         let email = self.person(user).and_then(|p| p.email).map(|e| e.to_ascii_lowercase());
         let now = self.db.now_ms()?;
-        let rows = self.db.read(|c| invite_rows(c, "i.state = 'pending' AND i.expires_at > ?1 AND (i.user_id = ?2 OR (?3 IS NOT NULL AND i.email = ?3))", params![now, user, email]))?;
+        let rows = self.db.read(|c| invite_rows(c, "i.state = 'pending' AND i.expires_at > ?1 AND (i.user_id = ?2 OR (CAST(?3 AS TEXT) IS NOT NULL AND i.email = ?3))", params![now, user, email]))?;
         Ok(self.with_handles(rows))
     }
 
@@ -886,8 +1184,19 @@ impl Workspace {
                 record(c, now, "org.decline", &p.org, &actor, Some(user), json!({ "invite": p.id }))?;
                 return Ok(p.org);
             }
-            if role_in(c, &p.org, user)?.is_some() {
-                return Err(Error::Conflict("you're in this org already: an admin changes your role".into()));
+            let row: Option<(String, Option<String>)> = c.query_row("SELECT role, direct FROM org_members WHERE org_id = ? AND user_id = ?", [p.org.as_str(), user], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+            if let Some((r, d)) = &row {
+                if direct_of(r, d.as_deref()).is_some() {
+                    return Err(Error::Conflict("you're in this org already: an admin changes your role".into()));
+                }
+                // In through a group until now: the invite's role is their own from here on.
+                c.execute("UPDATE org_members SET direct = ? WHERE org_id = ? AND user_id = ?", [p.role.as_str(), p.org.as_str(), user])?;
+                let before = OrgRole::stored(r);
+                settle(c, now, &p.org, user, &p.created_by)?;
+                c.execute("UPDATE org_invites SET state = 'used', used_by = ?, used_at = ? WHERE id = ?", params![user, now, p.id])?;
+                let after = role_in(c, &p.org, user)?.unwrap_or(before);
+                record(c, now, "org.accept", &p.org, &actor, Some(user), json!({ "invite": p.id, "role": p.role, "old": before, "new": after }))?;
+                return Ok(p.org);
             }
             let members: i64 = c.query_row("SELECT COUNT(*) FROM org_members WHERE org_id = ?", [p.org.as_str()], |r| r.get(0))?;
             let orgs: i64 = c.query_row("SELECT COUNT(*) FROM org_members WHERE user_id = ?", [user], |r| r.get(0))?;
@@ -1070,6 +1379,19 @@ impl Workspace {
         self.run_events();
         Ok(p)
     }
+}
+
+/// An `org_members` row as answers read it.
+struct MemberRow {
+    user: String,
+    role: String,
+    direct: Option<String>,
+    added_by: String,
+    added_at: i64,
+}
+
+fn member_row(r: &code_sql::Row<'_>) -> code_sql::Result<MemberRow> {
+    Ok(MemberRow { user: r.get(0)?, role: r.get(1)?, direct: r.get(2)?, added_by: r.get(3)?, added_at: r.get(4)? })
 }
 
 fn scope_user<'a>(scope: Scope<'a>) -> Option<&'a str> {
