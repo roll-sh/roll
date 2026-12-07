@@ -65,7 +65,38 @@ export type RecordedEvent =
   | { k: "input"; t: number; sel: string; pw?: 1 }
   | { k: "key"; t: number; sel: string; key: string }
   | { k: "size"; t: number; w: number; h: number }
-  | { k: "canvas"; t: number; id: number; d: string };
+  | { k: "canvas"; t: number; id: number; d: string }
+  /** An uncaught error or rejected promise on the page (its words, one line): the timeline's. */
+  | { k: "error"; t: number; m: string }
+  /** A request of the visitor's that roll's proxy answered, failed or slow (roll's word): the timeline's. */
+  | { k: "req"; t: number; method: string; path: string; status: number; ms: number };
+
+/** One line of a replay's timeline (`timeline`): an error on the page or a request, at `t` on the
+ * recording's clock. */
+export type TimelineEntry =
+  | { kind: "error"; t: number; text: string }
+  | { kind: "request"; t: number; method: string; path: string; status: number; ms: number };
+
+/** The most lines a timeline shows, and the longest a line's words (roll keeps 20 errors and 50
+ * requests, 200 characters each: this holds whatever a recording says). */
+const TIMELINE_MAX = 100;
+const LINE_MAX = 300;
+
+/** A replay's timeline (docs/previews.md, "A kept session's errors and requests"): its page's
+ * errors and the requests roll added, in time, from `from` on (where the player starts). A
+ * recording from before has none. All of it is text to show, never anything else. */
+export function timeline(recording: Recording, from = 0): TimelineEntry[] {
+  const events = Array.isArray(recording.events) ? recording.events : [];
+  const out: TimelineEntry[] = [];
+  for (const e of events) {
+    if (!e || typeof e !== "object" || !Number.isFinite(e.t) || e.t < from) continue;
+    if (e.k === "error" && typeof e.m === "string") out.push({ kind: "error", t: e.t, text: e.m.slice(0, LINE_MAX) });
+    else if (e.k === "req" && typeof e.path === "string" && Number.isFinite(e.status) && Number.isFinite(e.ms))
+      out.push({ kind: "request", t: e.t, method: String(e.method ?? "").slice(0, 10), path: e.path.slice(0, LINE_MAX), status: e.status, ms: e.ms });
+    if (out.length >= TIMELINE_MAX) break;
+  }
+  return out.sort((a, b) => a.t - b.t);
+}
 
 export interface Recording {
   v: 1;

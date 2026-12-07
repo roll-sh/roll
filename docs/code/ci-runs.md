@@ -75,8 +75,24 @@ A run's whole output is kept in object storage, the store code-store keeps blobs
   on, and the end of its output is in the run's summary]`, and `log.cut` is true. The job isn't
   stopped, and the summary still holds the last 3.5 KB of output (masked, then without the end
   of a value at its start, which the cut can split).
-- **The end** of a log is written out with up to five tries; if object storage still refuses,
-  `log.incomplete` says the log stops short.
+- **Read to its end.** A job's output is read until Docker has sent all of it, however fast the
+  job printed: when the job ends, its stream is read to its end before its container is removed
+  (removing it would end the stream with whatever Docker hadn't sent yet). That wait is bounded so
+  a stuck daemon can't hold a runner: 60 s after the job exited, 10 s after roll killed it (its
+  timeout, a person's cancel: what it printed up to the kill is kept), and 10 s with nothing
+  coming. Docker sends a line at a time: a local daemon sent 2 million lines in 8.3 s under load,
+  and the most a log takes (16 MiB and the 64 KiB past it) is about 1.3 million lines of ordinary
+  length. Once the log is full the rest isn't read at all: the summary's end comes from Docker's
+  copy of the output's last lines.
+- **Incomplete.** A log that stops short of the job's output says so: `log.incomplete` is true,
+  `log.short_why` says why, and the log ends with a line saying `[roll: the log stops short here:
+  …]`. That's when Docker's stream broke or hadn't ended within the bound, the job's container
+  went away while it ran, the runner couldn't read the output on the CLI or Fargate paths, or
+  object storage refused the log's end after five tries. A log is never short without saying so.
+- **Fargate** keeps a run's output in CloudWatch Logs: it's read once the task stopped, a page at
+  a time from its start, until CloudWatch gives the same token back or the log is full (then the
+  summary takes the last lines). A run that timed out on Fargate is stopped without being read:
+  its log is empty and says so.
 - **Readers** get only bytes already in object storage. A read is a byte range (at most 1 MiB),
   or the last `tail` bytes; a piece never splits a UTF-8 character, and `next` says where the
   next one starts.
@@ -157,7 +173,30 @@ output can hold anything:
 - `roll code ci logs` prints it line by line through the CLI's log printer: colours kept, every
   other escape (titles, the clipboard, links, cursor moves) and control character dropped or
   shown as U+FFFD; `--json` escapes what a terminal would act on;
-- the dashboard renders it as text, never HTML.
+- the dashboard renders it as text, never HTML (`apps/dashboard/src/lib/ci-log.ts`): colours
+  (SGR) onto a fixed set of classes, every other escape and control character dropped or shown as
+  U+FFFD, bidi controls neutralised so a line can't reorder its neighbours, and links only where
+  the text spells an `http(s)://` URL (`rel="noopener noreferrer nofollow"`). A run of an
+  untrusted tree says it's an outside contributor's wherever it's shown.
+
+## In the dashboard
+
+- **A change's checks** (the change page): each roll CI check with its decision in words (ran,
+  skipped and why, reused from run N, deferred to the queue, retried, rerun by someone), how it
+  ended, warm or cold, how long, and its run. A failed one shows the end of its log inline. Writers
+  get Cancel (a going run) and Rerun (an ended one) on a change's own runs; the API's refusals
+  (409, 403 for a fork's head no writer approved, 422) are said in words.
+- **The run page** (`/{owner}/{repo}/ci/{n}`): the record (what it was for, the decision, trusted
+  or not, warm or cold and why, size, node, timings, cost with its breakdown) and the whole log,
+  followed from a byte offset while the run goes (`waiting` follows again; `end` says when the log
+  is incomplete or was cut, and roll's cut marker shows as roll's). Only the lines on screen are
+  in the page, so a 16 MiB log stays fast. `#L12` (`#L12-L20`) links lines; search, copy and
+  download take the whole log. The shared marks think while a run you're watching goes.
+- **A repo's CI tab** (`/{owner}/{repo}/ci`): its runs, newest first, filtered by check, status,
+  stage and change, paged as the API pages.
+- **CI run time** on the owner's settings (`#ci-usage`, beside the reviewer's spend): each repo
+  and check over a month, the provider's cost, roll's markup and the total; a runner with no
+  rates is said plainly.
 
 ## Who may
 
@@ -222,6 +261,12 @@ What's charged:
   minute at least), plus the markup. Its record says who stopped it.
 - **A run roll lost** (its node restarted or the repo moved before it ended) and one cancelled
   before it started cost nothing.
+
+Each free run's record says why as a kind as well as in words (`cost.free_kind`: `no_rates`,
+`roll`, `probe`, `unrunnable`, `stopped`, `not_run`, `lost`), and usage counts the free runs by
+it (`free`: no rates, roll's failure, a probe, an unrunnable `roll.toml`, stopped before it
+started; usage from before roll kept why is `unrecorded`). Skipped and reused checks are
+`not_run`, counted apart.
 - **The wait for room and the image pull** are never charged: the meter starts once the run has
   its room (on Docker the image is pulled before that) and its secrets.
 
@@ -253,8 +298,6 @@ is 3,744 nano-dollars, 4,493 with the markup.
 
 ## What's not here yet
 
-- A page for runs and logs in the dashboard (its contract is complete:
-  `apps/dashboard/src/lib/code-api.ts`, "CI runs").
 - Rerunning the default branch's or the merge queue's checks on request: they run again with the
   branch's next landing, or when the change is queued again.
 - Masking beyond the forms above (hex, other encoders).

@@ -1,20 +1,40 @@
 //! Each grant's month for unusual behaviour (crate::unusual): its requests that ran, counted per
 //! UTC day, product, action and upstream tool. The audit writer adds a batch's counts after writing
 //! its rows, off every request's path; an exchanged child's count is its root's, so a family is one
-//! pattern. What a person let through for the day is a pass beside the flow guard's
+//! pattern. The same write keeps each grant's own requests per hour by decision
+//! (`grant_activity`): the token list's `activity`, read without touching the audit log. What a person let through for the day is a pass beside the flow guard's
 //! (`flow_passes`), and what was told today is kept so every node tells it once.
 
 use super::*;
+use super::list::HOUR_MS;
 use crate::unusual::{DAY_MS, Pattern, WINDOW_DAYS, What, day_of};
 
 pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS grant_usage (grant_id TEXT NOT NULL, day INTEGER NOT NULL, product TEXT NOT NULL, action TEXT NOT NULL, tool TEXT NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (grant_id, day, product, action, tool));
+CREATE TABLE IF NOT EXISTS grant_activity (grant_id TEXT NOT NULL, hour INTEGER NOT NULL, allowed INTEGER NOT NULL, denied INTEGER NOT NULL, asked INTEGER NOT NULL, PRIMARY KEY (grant_id, hour));
 CREATE TABLE IF NOT EXISTS unusual_told (grant_id TEXT NOT NULL, what TEXT NOT NULL, day INTEGER NOT NULL, PRIMARY KEY (grant_id, what, day));
 ";
 
 /// When roll started counting (a setting, written once): a grant's learning window starts no
 /// earlier, so an upgrade finds nothing new.
 const SINCE: &str = "unusual_since";
+/// Whether `grant_activity` was filled from the audit log's last day (a setting, written once).
+const ACTIVITY_SINCE: &str = "activity_since";
+
+/// An audit row's decision as the activity counters keep it: `(allowed, denied, asked)`.
+fn decided(e: &AuditEvent) -> Option<(i64, i64, i64)> {
+    // The token's own requests: a change to it (`access`) or roll's act on it (`leak`,
+    // `workload`) is about it, not something it did.
+    if !matches!(e.source.as_str(), "api" | "mcp") {
+        return None;
+    }
+    match e.decision.as_str() {
+        "allow" => Some((1, 0, 0)),
+        "deny" => Some((0, 1, 0)),
+        "ask" | crate::flow::ASKED | crate::unusual::ASKED => Some((0, 0, 1)),
+        _ => None,
+    }
+}
 
 /// A grant's family root, from inside a write or read: its grandparent, else its parent, else
 /// itself (exchanges go [`MAX_EXCHANGE_DEPTH`] deep).
@@ -31,9 +51,9 @@ fn ran(e: &AuditEvent) -> bool {
     matches!(e.source.as_str(), "api" | "mcp") && (e.decision == "allow" || asked)
 }
 
-/// Count what a batch of audit rows used, per grant family, day, product, action and tool, in one
-/// write. A failure is logged: the rows are written already, and a count that's short only makes
-/// something look new.
+/// Count what a batch of audit rows used, per grant family, day, product, action and tool, and
+/// each grant's own requests per hour by decision, in one write. A failure is logged: the rows are
+/// written already, and a count that's short only makes something look new or quieter.
 pub(crate) fn count(db: &Db, events: &[AuditEvent]) {
     let mut n: std::collections::HashMap<(&str, i64, &str, &str, String), i64> = std::collections::HashMap::new();
     for e in events.iter().filter(|e| ran(e)) {
@@ -41,7 +61,13 @@ pub(crate) fn count(db: &Db, events: &[AuditEvent]) {
         let tool = crate::unusual::tool_of(&e.route, e.resource.as_deref()).unwrap_or_default();
         *n.entry((g, day_of(e.at), p, a, tool)).or_default() += 1;
     }
-    if n.is_empty() {
+    let mut hours: std::collections::HashMap<(&str, i64), (i64, i64, i64)> = std::collections::HashMap::new();
+    for e in events {
+        let (Some(g), Some((allowed, denied, asked))) = (e.grant_id.as_deref(), decided(e)) else { continue };
+        let h = hours.entry((g, e.at.div_euclid(HOUR_MS))).or_default();
+        *h = (h.0 + allowed, h.1 + denied, h.2 + asked);
+    }
+    if n.is_empty() && hours.is_empty() {
         return;
     }
     let r = db.write_unsynced(|c| {
@@ -49,6 +75,13 @@ pub(crate) fn count(db: &Db, events: &[AuditEvent]) {
             c.execute(
                 &format!("INSERT INTO grant_usage (grant_id, day, product, action, tool, n) VALUES ({ROOT}, ?2, ?3, ?4, ?5, ?6) ON CONFLICT (grant_id, day, product, action, tool) DO UPDATE SET n = grant_usage.n + excluded.n"),
                 params![g, day, p, a, tool, k],
+            )?;
+        }
+        for ((g, hour), (allowed, denied, asked)) in &hours {
+            c.execute(
+                "INSERT INTO grant_activity (grant_id, hour, allowed, denied, asked) VALUES (?, ?, ?, ?, ?) ON CONFLICT (grant_id, hour) DO UPDATE SET \
+                 allowed = grant_activity.allowed + excluded.allowed, denied = grant_activity.denied + excluded.denied, asked = grant_activity.asked + excluded.asked",
+                params![g, hour, allowed, denied, asked],
             )?;
         }
         Ok::<_, code_sql::Error>(())
@@ -65,8 +98,22 @@ impl Store {
         if !self.db.has_column("approvals", "unusual")? {
             self.db.add_column("approvals", "unusual", "TEXT")?;
         }
+        let now = code_sql::now_ms();
         self.db.write(|c| {
-            c.execute("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO NOTHING", params![SINCE, code_sql::now_ms().to_string()])?;
+            c.execute("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO NOTHING", params![SINCE, now.to_string()])?;
+            // An upgrade fills the token list's last day from the audit log, once (the claim and the
+            // fill are one write, so one node does it); an hour the writer counted already keeps
+            // the writer's count.
+            if c.execute("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO NOTHING", params![ACTIVITY_SINCE, now.to_string()])? == 1 {
+                c.execute(
+                    "INSERT INTO grant_activity (grant_id, hour, allowed, denied, asked) \
+                     SELECT grant_id, at / 3600000, SUM(CASE WHEN decision = 'allow' THEN 1 ELSE 0 END), SUM(CASE WHEN decision = 'deny' THEN 1 ELSE 0 END), \
+                     SUM(CASE WHEN decision IN ('ask', ?, ?) THEN 1 ELSE 0 END) FROM audit \
+                     WHERE at >= ? AND grant_id IS NOT NULL AND source IN ('api', 'mcp') GROUP BY grant_id, at / 3600000 \
+                     ON CONFLICT (grant_id, hour) DO NOTHING",
+                    params![crate::flow::ASKED, crate::unusual::ASKED, (now.div_euclid(HOUR_MS) - 23) * HOUR_MS],
+                )?;
+            }
             Ok::<_, Error>(())
         })
     }
@@ -113,6 +160,7 @@ impl Store {
         self.db.write(|c| {
             c.execute("DELETE FROM grant_usage WHERE day < ?", [day_of(now) - WINDOW_DAYS - 1])?;
             c.execute("DELETE FROM unusual_told WHERE day < ?", [day_of(now) - 1])?;
+            c.execute("DELETE FROM grant_activity WHERE hour < ?", [now.div_euclid(HOUR_MS) - 48])?;
             Ok::<_, Error>(())
         })
     }

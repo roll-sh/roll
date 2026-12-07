@@ -439,6 +439,50 @@ fn request_gates(c: &Conn<'_>, env: &EnvRow, r: &RequestRow) -> Result<Vec<crate
     crate::folder_policy::gates(c, env, &paths)
 }
 
+/// Drop the sealed values a request carries, in the caller's write: once it's applied, closed or
+/// stale its values live only in the keys' history (`versions`), where purge and retention reach
+/// them, and a rejected one's go when purge or retention reaches its keys ([`drop_rejected`]).
+pub(crate) fn drop_values(c: &Conn<'_>, id: &str) -> Result<()> {
+    let Some(raw) = c.query_row("SELECT ops FROM requests WHERE id = ?", [id], |r| r.get::<_, Vec<u8>>(0)).optional()? else { return Ok(()) };
+    let Ok(mut ops) = serde_json::from_slice::<Vec<StoredOp>>(&raw) else { return Ok(()) };
+    if ops.iter().all(|o| o.value.is_none()) {
+        return Ok(());
+    }
+    for o in &mut ops {
+        o.value = None;
+    }
+    c.execute("UPDATE requests SET ops = ? WHERE id = ?", params![serde_json::to_vec(&ops).expect("JSON"), id])?;
+    Ok(())
+}
+
+/// A rejected request (it can be reopened) still carries its proposed values: purge and retention
+/// reach them through here. The rejected requests of `env_id` (every environment of `project`
+/// with none) that carry a value for `slot` (folder, key; any with none), opened before `before`,
+/// are closed and their values dropped, in the caller's write: one reopened later would apply
+/// without what its reviewers saw. How many.
+pub(crate) fn drop_rejected(c: &Conn<'_>, project: &str, env_id: Option<&str>, slot: Option<(&str, &str)>, before: i64) -> Result<usize> {
+    let rows: Vec<(String, Vec<u8>)> = match env_id {
+        Some(env) => c.query("SELECT id, ops FROM requests WHERE env_id = ? AND state = 'rejected' AND at < ?", params![env, before], |r| Ok((r.get(0)?, r.get(1)?)))?,
+        None => c.query("SELECT id, ops FROM requests WHERE project_id = ? AND state = 'rejected' AND at < ?", params![project, before], |r| Ok((r.get(0)?, r.get(1)?)))?,
+    };
+    let mut n = 0;
+    for (id, raw) in rows {
+        let ops: Vec<StoredOp> = serde_json::from_slice(&raw).unwrap_or_default();
+        if !ops.iter().any(|o| o.value.is_some() && slot.is_none_or(|(path, key)| o.path == path && o.key == key)) {
+            continue;
+        }
+        drop_values(c, &id)?;
+        n += c.execute("UPDATE requests SET state = 'closed' WHERE id = ? AND state = 'rejected'", [&id])?;
+    }
+    Ok(n)
+}
+
+/// Whether a request in `state` still answers its proposed values: only while it can be applied
+/// (open, approved) or reopened (rejected).
+fn carries_values(state: &str) -> bool {
+    matches!(state, "open" | "approved" | "rejected")
+}
+
 fn load(c: &Conn<'_>, env: &EnvRow, id: &str) -> Result<RequestRow> {
     c.query_row(&format!("SELECT {COLUMNS} FROM requests WHERE id = ? AND env_id = ?"), [id, &env.id], request_row).optional()?.ok_or_else(|| Error::NotFound(format!("no request {id}")))
 }
@@ -580,6 +624,9 @@ impl Secrets {
             let r = load(c, &env, id)?;
             Ok::<_, Error>((env, r))
         })?;
+        if !carries_values(&r.state) {
+            return Err(Error::Conflict("conflict", format!("{id} is {}: what it changed is in each key's history, not the request", r.state)));
+        }
         let ops: Vec<StoredOp> = serde_json::from_slice(&r.ops).map_err(|_| Error::Internal("a request's operations aren't JSON".into()))?;
         // A personal value's op (a request opened before they stopped taking one) is its
         // person's alone: left out for anyone else, as `shown_items` leaves its item out, and
@@ -640,7 +687,7 @@ impl Secrets {
             });
         }
         let keys: Vec<String> = out.iter().map(|v| v.key.clone()).collect();
-        self.audit_now(project, caller, "request.reveal", Some(slug), Some(&r.path), &keys, &format!("revealed {id}'s values"));
+        self.audit_read(project, caller, "request.reveal", Some(slug), Some(&r.path), &keys, &format!("revealed {id}'s values"))?;
         Ok(out)
     }
 
@@ -1001,6 +1048,7 @@ impl Secrets {
             let (change, diffs) = crate::write::apply_approved(c, &dek, self.keys()?, &env, &prepared.items, crate::write::Via::Request, &message, caller, now, &admins)?;
             let seq = (!diffs.is_empty()).then_some(change.seq);
             c.execute("UPDATE requests SET state = 'applied', applied_seq = ? WHERE id = ? AND state = ?", params![seq, id, r.state])?;
+            drop_values(c, id)?;
             if bypass && !met {
                 audit::record(c, self.keys()?, project, caller, "approval.bypass", Some(slug), Some(&r.path), &[], &without(id), now)?;
             }
@@ -1009,7 +1057,12 @@ impl Secrets {
         if let Err(e) = res {
             self.discard(&prepared);
             if matches!(e, Error::Conflict("stale", _)) {
-                self.db.write(|c| c.execute("UPDATE requests SET state = 'stale' WHERE id = ? AND state = ?", [id, r.state.as_str()]))?;
+                self.db.write(|c| {
+                    if c.execute("UPDATE requests SET state = 'stale' WHERE id = ? AND state = ?", [id, r.state.as_str()])? == 1 {
+                        drop_values(c, id)?;
+                    }
+                    Ok::<_, Error>(())
+                })?;
             }
             return Err(e);
         }
@@ -1041,7 +1094,12 @@ impl Secrets {
             return Ok(());
         }
         let id = &r.id;
-        self.db.write(|c| c.execute("UPDATE requests SET state = 'stale' WHERE id = ? AND state = ?", [id.as_str(), r.state.as_str()]))?;
+        self.db.write(|c| {
+            if c.execute("UPDATE requests SET state = 'stale' WHERE id = ? AND state = ?", [id.as_str(), r.state.as_str()])? == 1 {
+                drop_values(c, id)?;
+            }
+            Ok::<_, Error>(())
+        })?;
         Err(Error::Conflict("stale", format!("{author}, who opened {id}, may no longer make the changes it carries in {slug} (they left the project, or their role there was narrowed): it isn't applied on their word; someone who may opens a new request")))
     }
 
@@ -1211,6 +1269,7 @@ impl Secrets {
                 return Err(Error::Conflict("conflict", format!("{id} is {}", r.state)));
             }
             c.execute("UPDATE requests SET state = 'closed' WHERE id = ?", [id])?;
+            drop_values(c, id)?;
             let event = crate::events::Event::new(crate::events::Kind::RequestDecided, serde_json::json!({ "request": id, "type": "change", "state": "closed" }));
             audit::record_event(c, self.keys()?, project, caller, "request.close", Some(slug), Some(&r.path), &[], &format!("closed {id}"), now, event)?;
             view(c, &env, load(c, &env, id)?, &st, caller)

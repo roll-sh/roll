@@ -762,6 +762,48 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         let a = access.clone();
         offboarding.on_offboarded("access.approvals", Box::new(move |user| a.person_offboarded(user).map(|_| ()).map_err(|e| e.to_string())));
     }
+    // An admin cutting a person off (docs/permissions.md, "Cutting a person off"): after their
+    // tokens and connections, their sessions end (sign out everywhere), unless the call keeps them.
+    {
+        let accounts = accounts.clone();
+        access.on_person_revoked("sessions", move |user, _by| {
+            let a = accounts.clone();
+            Box::pin(async move {
+                tokio::task::spawn_blocking(move || match a.revoke_sessions(&user) {
+                    Ok(n) => Ok(n),
+                    // Nobody by that id signs in: no session to end.
+                    Err(roll_accounts::Error::NotFound(_)) => Ok(0),
+                    Err(e) => Err(e.to_string()),
+                })
+                .await
+                .map_err(|e| e.to_string())?
+            })
+        });
+    }
+    // …and their roll code owner is cut off as a disabled person's is (`Code::suspend_owner`, in
+    // its two halves so the answer counts each): its tokens, then its machines' links (each `rlm_`
+    // token and its `rlg_` grants; the daemon and its data stay on the person's computer).
+    if let Some(code) = code.as_ref().map(|c| c.code.clone()) {
+        let owner_of = |accounts: std::sync::Arc<roll_accounts::Accounts>, user: String| async move {
+            tokio::task::spawn_blocking(move || accounts.code_owner_id(&user)).await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())
+        };
+        let (a, c) = (accounts.clone(), code.clone());
+        access.on_person_revoked("code_tokens", move |user, _by| {
+            let (a, c) = (a.clone(), c.clone());
+            Box::pin(async move {
+                let Some(owner) = owner_of(a, user).await? else { return Ok(0) };
+                tokio::task::spawn_blocking(move || c.end_owner_tokens(&owner)).await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())
+            })
+        });
+        let (a, c) = (accounts.clone(), code);
+        access.on_person_revoked("machine_links", move |user, _by| {
+            let (a, c) = (a.clone(), c.clone());
+            Box::pin(async move {
+                let Some(owner) = owner_of(a, user).await? else { return Ok(0) };
+                c.end_owner_machines(&owner).await.map_err(|e| e.to_string())
+            })
+        });
+    }
     // SCIM's groups are the workspace's (docs/members-v1-1.md): a person's grant reads their
     // group roles in the same query as their memberships.
     accounts.set_directory(std::sync::Arc::new(workspace::Directory(workspace.clone())));
@@ -996,6 +1038,13 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
                 }
             });
         }));
+        // An admin cutting a person off (docs/permissions.md, "Cutting a person off"): their own
+        // sign-ins to upstream MCP servers end, each connection's audit row naming who did it.
+        let gw = g.clone();
+        access.on_person_revoked("upstream_sign_ins", move |user, by| {
+            let g = gw.clone();
+            Box::pin(async move { g.drop_person(&user, &by).await })
+        });
         // Someone who can't sign in any more (disabled or deleted): their own sign-ins to upstream
         // MCP servers end, and the authorization servers are told (docs/mcp.md, "A person's own
         // sign-in"). A demoted admin keeps theirs: it never rested on being an admin.

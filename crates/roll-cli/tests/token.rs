@@ -62,7 +62,7 @@ async fn a_token_from_the_cli_is_held_to_its_rules() {
     let token = made["token"].as_str().unwrap().to_string();
     let id = made["grant"]["id"].as_str().unwrap().to_string();
     // Listed by what it's for: a rule on postgres, but not naming one database.
-    let ids = |args: &[&str]| json_of(&roll(&api, "", args)).as_array().unwrap().iter().map(|g| g["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let ids = |args: &[&str]| json_of(&roll(&api, "", args))["tokens"].as_array().unwrap().iter().map(|g| g["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
     assert_eq!(ids(&["--json", "token", "list", "--product", "postgres"]), vec![id.clone()]);
     assert!(ids(&["--json", "token", "list", "--product", "postgres", "--resource", "prj_a"]).is_empty());
     // Who can delete prj_a: the operator, and this token once a person approves.
@@ -101,10 +101,12 @@ async fn a_token_from_the_cli_is_held_to_its_rules() {
     // Tightened to what it used: read as before (a list names no project), delete only on prj_a,
     // still asking.
     std::thread::sleep(std::time::Duration::from_millis(200));
-    // The checkup says so first: it's narrower than its rules.
+    // The proposal says so first: it's narrower than its rules.
+    let proposal = json_of(&roll(&api, "", &["--json", "token", "tighten", &id]));
+    assert_eq!(proposal["narrower"], true, "{proposal}");
+    // The checkup answers its tokens with when its stored findings (narrower ones) were worked out.
     let check = json_of(&roll(&api, "", &["--json", "token", "checkup"]));
-    let mine = check.as_array().unwrap().iter().find(|c| c["grant"]["id"] == id.as_str()).expect("in the checkup");
-    assert!(mine["findings"].as_array().unwrap().iter().any(|f| f["kind"] == "narrower"), "{mine}");
+    assert!(check["tokens"].is_array() && check.get("computed_at").is_some(), "{check}");
     let tight = json_of(&roll(&api, "", &["--json", "token", "tighten", &id, "--apply"]));
     let rules = &tight["rules"];
     assert_eq!(rules, &json!([

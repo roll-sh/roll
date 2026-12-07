@@ -819,7 +819,10 @@ server (`docs/orchestration-v2/orchestrator-mcp-server.md` there), ported in
   of `agent_host::provider::fake` instead of the real ones (`pnpm test:agents`).
 - Machine tokens are stored as sha256 only, looked up on every connect (never cached), and only
   open `/v1/code/agents/connect` (`GET` the link; `DELETE` revokes the machine itself, for
-  `roll agent logout`). Revoking a machine closes its link at once.
+  `roll agent logout`). Revoking a machine closes its link at once. Disabling the person's account,
+  or an admin cutting them off (docs/permissions.md, "Cutting a person off"), revokes every machine
+  of theirs the same way (`Code::suspend_owner`): the link drops and the `rlm_` token and its
+  `rlg_` grants stop; the daemon and its local data stay on the machine.
 - Commands need `Code::owns` on the owner, and an agent token (`agent:<name>`) only drives
   threads, so agents can orchestrate agents without being able to reach past a thread's work
   (`code-control/src/agents/policy.rs`, one function for the routes and the MCP tools that

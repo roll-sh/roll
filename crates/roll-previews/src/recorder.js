@@ -12,6 +12,11 @@
 // is never read at all, not for its length. No <script> or <noscript>, no event handler, no
 // javascript: URL, and none of roll's own toolbar (`skip`, its host element).
 //
+// The page's uncaught errors and rejected promises go in too (`{k: "error"}`: the message, on one
+// line, cut to 200 characters, as a note's are), so a replay's timeline shows them at their
+// moment; at most ERRORS_SEG a segment, one again the same as the last only after a second.
+// Nothing of the page's is wrapped for it (`console`, `fetch`): its devtools stay its own.
+//
 // A click, typing into a field and Enter, Escape or Tab name their element by a stable selector
 // (`selectorOf`) so a flow can do the same again (docs/previews.md, "Flows"): which field was
 // typed into, never what.
@@ -712,6 +717,20 @@
     if (sel) push({ k: "key", t: now(), sel, key: e.key });
   };
   const onSize = every(150, () => push({ k: "size", t: now(), w: innerWidth, h: innerHeight }));
+  // An uncaught error or a rejected promise, for the replay's timeline.
+  const ERRORS_SEG = 20;
+  let lastError = null;
+  const onError = (e) => {
+    const cur = segs[segs.length - 1];
+    const r = e.type === "unhandledrejection" ? e.reason : null;
+    const m = String(e.type === "unhandledrejection" ? `Unhandled rejection: ${r instanceof Error ? r.message : r}` : e.message || "").replace(/\s+/g, " ").trim().slice(0, 200);
+    if (!m || !cur || (cur.errors | 0) >= ERRORS_SEG) return;
+    const t = now();
+    if (lastError && lastError.m === m && t - lastError.t < 1000) return;
+    lastError = { m, t };
+    cur.errors = (cur.errors | 0) + 1;
+    push({ k: "error", t, m });
+  };
   // A field changed: how much is in it now, as dots (a password field says nothing).
   const onInput = (e) => {
     const el = e.target;
@@ -782,6 +801,8 @@
     if (on) hear(document, true);
     else for (const doc of [...hearing]) try { hear(doc, false); } catch {}
     (on ? addEventListener : removeEventListener)("resize", onSize);
+    (on ? addEventListener : removeEventListener)("error", onError);
+    (on ? addEventListener : removeEventListener)("unhandledrejection", onError);
   };
   // The CSSOM's writes, heard where a page makes them (rrweb's way): each marks its sheet changed
   // and asks for a flush, half a second apart at most. Put back as they were when it stops.

@@ -154,12 +154,20 @@ pub fn check_key(db: &Db, keys: &Keyring) -> Result<KeyCheck> {
 
 /// Record the deployment key's id and check when it's the store's (or the store is new), so a
 /// sealed start can tell the right key from a wrong one before anything opens. A key that opens
-/// nothing here isn't recorded over the store's. One whose id alone matches is: it was given
+/// nothing here isn't recorded over the store's: why it's refused is returned, and roll secrets
+/// serves nothing with it (lib.rs). One whose id alone matches is recorded: it was given
 /// directly, or by a sealed start whose setting names it.
-pub(crate) fn record_key(db: &Db, keys: &Keyring) -> Result<()> {
+pub(crate) fn record_key(db: &Db, keys: &Keyring) -> Result<Option<String>> {
     if check_key(db, keys)? == KeyCheck::Wrong {
-        tracing::warn!(key = keys.current_id(), "roll secrets: this deployment key opens none of the store's data keys (a wrong ROLL_SECRET_KEY?)");
-        return Ok(());
+        let why = format!("roll secrets' deployment key ({}) opens none of the store's data keys: a wrong ROLL_SECRET_KEY, or a rotation without ROLL_SECRET_KEY_PREVIOUS set to the key before it. Nothing is served until rolld starts with the store's key", keys.current_id());
+        tracing::error!("{why}");
+        return Ok(Some(why));
+    }
+    // A store already on this node's next key (`ROLL_SECRET_KEY_NEXT`: other nodes moved first)
+    // keeps that record; this node's older key isn't written back over it.
+    let recorded: Option<String> = db.read(|c| c.query_row("SELECT key_check FROM deployment_key WHERE id = 1", (), |r| r.get(0)).optional())?.flatten();
+    if recorded.is_some() && recorded.as_deref() == keys.next_check() {
+        return Ok(None);
     }
     let now = db.now_ms()?;
     db.write(|c| {
@@ -169,7 +177,27 @@ pub(crate) fn record_key(db: &Db, keys: &Keyring) -> Result<()> {
             code_sql::params![keys.current_id(), keys.current_check(), now],
         )
     })?;
-    Ok(())
+    Ok(None)
+}
+
+/// Whether this node may make a key sealed under its deployment key (the audit log's digest key,
+/// the issuer's): only while the store's recorded key is this node's current or previous one. A
+/// node still on an older key during a rotation another node finished (its recorded check is the
+/// new key's) makes none: what it made would open nowhere else.
+/// The next key (`ROLL_SECRET_KEY_NEXT`) doesn't count: a node not yet moved to it makes nothing
+/// once the store is on it.
+pub(crate) fn may_mint(db: &Db, keys: &Keyring) -> Result<bool> {
+    db.read(|c| recorded(c).map(|r| r.is_none_or(|check| check == keys.current_check() || Some(check.as_str()) == keys.previous_check())))
+}
+
+/// Whether the store's recorded deployment key is one this node has (current, previous or next).
+/// No record yet counts as its own.
+pub(crate) fn recorded_is_ours(c: &code_sql::Conn<'_>, keys: &Keyring) -> Result<bool> {
+    Ok(recorded(c)?.is_none_or(|check| check == keys.current_check() || [keys.previous_check(), keys.next_check()].contains(&Some(check.as_str()))))
+}
+
+fn recorded(c: &code_sql::Conn<'_>) -> Result<Option<String>> {
+    Ok(c.query_row("SELECT key_check FROM deployment_key WHERE id = 1", (), |r| r.get(0)).optional()?.flatten())
 }
 
 struct Pending {

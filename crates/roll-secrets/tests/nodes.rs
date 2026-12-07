@@ -29,8 +29,8 @@ fn node_with(dir: &std::path::Path, ws: Arc<roll_workspace::Workspace>, links: L
     node_keyed(dir, ws, links, clouds, Keyring::new(&"k".repeat(32), None).unwrap())
 }
 
-fn node_keyed(dir: &std::path::Path, ws: Arc<roll_workspace::Workspace>, links: Links, clouds: Option<Clouds>, keyring: Keyring) -> Arc<Secrets> {
-    let opts = Options { keyring: Ok(keyring), key_source: roll_secrets::KeySource::Env, links, syncs: Default::default(), open: true, trust_forwarded_for: false, web_url: None, deliver: None, grants: None, people: None, kms: None, sts: None, outside: None, directory: None, github: None, clouds, workloads: None, gateways: None };
+fn node_keyed(dir: &std::path::Path, ws: Arc<roll_workspace::Workspace>, links: Links, clouds: Option<Clouds>, keys: Keyring) -> Arc<Secrets> {
+    let opts = Options { keyring: Ok(keys), key_source: roll_secrets::KeySource::Env, links, syncs: Default::default(), open: true, trust_forwarded_for: false, web_url: None, deliver: None, grants: None, people: None, kms: None, sts: None, outside: None, directory: None, github: None, clouds, workloads: None, gateways: None };
     Arc::new(Secrets::new(secrets_db(dir), ws, opts).unwrap())
 }
 
@@ -488,4 +488,71 @@ fn two_nodes_writing_events_never_leave_a_gap_a_follower_has_passed() {
     let all_scans: Vec<i64> = page.events.iter().filter(|e| e.kind == "scan.finding").map(|e| e.seq).collect();
     assert_eq!(scans.join().unwrap(), all_scans);
     assert!(b.verify_audit(&project, Default::default(), &caller).unwrap().ok);
+}
+
+/// The deployment key rotated one node at a time, as a fleet deploys: a node still on the old key
+/// never breaks a head the new key MACed (its write fails with 503 and leaves the head as it was)
+/// and makes no signing key of its own; restarted with the new key and the old one as previous, it
+/// writes on and the log verifies.
+#[test]
+fn a_rolling_key_rotation_never_breaks_a_head_or_makes_keys_on_a_node_left_behind() {
+    let dir = scratch();
+    let ws_db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("workspace.db")), "workspace").unwrap();
+    let ws = Arc::new(roll_workspace::Workspace::new(ws_db).unwrap());
+    let project = ws.create("", "shop", "", None).unwrap().id;
+    let (old, new) = ("k".repeat(32), "n".repeat(32));
+    let keyed = |current: &str, previous: Option<&str>| node_keyed(dir.path(), ws.clone(), Default::default(), None, Keyring::new(current, previous).unwrap());
+    let caller = Caller::operator();
+    let write = |s: &Secrets, v: &str| s.batch(&project, "production", Batch { path: None, message: None, ops: vec![set("K", v)], if_seq: None, confirm: None }, &caller);
+    let behind = keyed(&old, None);
+    write(&behind, "fake-1").unwrap();
+    let db = secrets_db(dir.path());
+    let signing_keys = || db.read(|c| c.query_row("SELECT (SELECT COUNT(*) FROM audit_keys) + (SELECT COUNT(*) FROM oidc_keys)", (), |r| r.get::<_, i64>(0))).unwrap();
+    let before = signing_keys();
+    // The first node restarted signs the log: its head is MACed under the new key, the project's
+    // data key still sealed by the old one.
+    let ahead = keyed(&new, Some(&old));
+    ahead.sweep_audit_chain(i64::MAX / 2).unwrap();
+    let e = write(&behind, "fake-2").unwrap_err();
+    assert!(matches!(e, roll_secrets::Error::Unavailable(_)), "{e}");
+    let later = db.now_ms().unwrap() + 2 * 3_600_000;
+    assert!(behind.sweep_audit_chain_at(i64::MAX / 2, later).is_err(), "no digest key of its own");
+    assert_eq!(signing_keys(), before);
+    let caught_up = keyed(&new, Some(&old));
+    write(&caught_up, "fake-3").unwrap();
+    let chain = caught_up.verify_audit(&project, Default::default(), &caller).unwrap();
+    assert!(chain.ok, "{chain:?}");
+    assert_eq!(signing_keys(), before);
+}
+
+/// After a rotation the sweepers reseal every data key, a project nobody reads and a deleted
+/// one's in its window too, each claimed by one node: health says `all` without a read, and a node
+/// with only the new key reads them.
+#[test]
+fn the_sweepers_reseal_data_keys_nobody_reads_after_a_rotation() {
+    let dir = scratch();
+    let ws_db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("workspace.db")), "workspace").unwrap();
+    let ws = Arc::new(roll_workspace::Workspace::new(ws_db).unwrap());
+    let (kept, gone) = (ws.create("", "shop", "", None).unwrap().id, ws.create("", "old", "", None).unwrap().id);
+    let (old, new) = ("k".repeat(32), "n".repeat(32));
+    let keyed = |current: &str, previous: Option<&str>| node_keyed(dir.path(), ws.clone(), Default::default(), None, Keyring::new(current, previous).unwrap());
+    let caller = Caller::operator();
+    let before = keyed(&old, None);
+    for p in [&kept, &gone] {
+        before.batch(p, "production", Batch { path: None, message: None, ops: vec![set("K", "fake-value")], if_seq: None, confirm: None }, &caller).unwrap();
+    }
+    ws.delete(roll_workspace::Scope::All, &gone, &axum::http::Request::new(()).into_parts().0).unwrap();
+    before.forget_project(&gone, &caller).unwrap();
+    let (a, b) = (keyed(&new, Some(&old)), keyed(&new, Some(&old)));
+    assert_ne!(a.health().unwrap()["resealed"], "all");
+    let both: Vec<_> = [a.clone(), b].into_iter().map(|s| std::thread::spawn(move || s.sweep().unwrap())).collect();
+    for h in both {
+        h.join().unwrap();
+    }
+    assert_eq!(a.health().unwrap()["resealed"], "all");
+    let after = keyed(&new, None);
+    assert_eq!(after.values(&kept, "production", "/", true, None, &caller).unwrap().values["K"].expose(), "fake-value");
+    let p = gone.clone();
+    let sealed: String = secrets_db(dir.path()).read(move |c| c.query_row("SELECT dek FROM projects WHERE project_id = ?", [p.as_str()], |r| r.get(0))).unwrap();
+    assert!(Keyring::new(&new, None).unwrap().open_dek(&gone, &sealed).is_ok(), "the deleted project's key too");
 }

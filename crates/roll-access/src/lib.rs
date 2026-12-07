@@ -351,6 +351,8 @@ pub struct Config {
     /// What seals MCP Events' webhook signing key, from `ROLL_SECRET_KEY` (events_key.rs); without
     /// it deliveries carry the HMAC only.
     pub events_key: Option<events_key::EventsKey>,
+    /// Tokens each checkup scan checks at most ([`checkup::SCAN_BATCH`]; tests lower it).
+    pub checkup_batch: usize,
 }
 
 impl Default for Config {
@@ -371,6 +373,7 @@ impl Default for Config {
             device_interval: std::time::Duration::from_secs(5),
             audit_key: None,
             events_key: None,
+            checkup_batch: checkup::SCAN_BATCH,
         }
     }
 }
@@ -583,6 +586,10 @@ pub struct DecoyUse {
 }
 
 type DecoyHook = Box<dyn Fn(&DecoyUse) + Send + Sync>;
+
+/// What else a person's cut-off ends, in another product ([`Access::on_person_revoked`]): given the
+/// person and who cut them off, how many it ended.
+type PersonHook = Box<dyn Fn(String, String) -> roll_auth::BoxFuture<'static, std::result::Result<usize, String>> + Send + Sync>;
 /// What follows an elevation's start (`false`) or end (`true`), from its outbox
 /// ([`Access::on_elevation`]); an error has it told again.
 type ElevationHook = Box<dyn Fn(&store::ElevationRow, bool) -> std::result::Result<(), String> + Send + Sync>;
@@ -773,6 +780,8 @@ pub struct Access {
     revokers: std::sync::RwLock<Vec<(&'static str, Revoker)>>,
     /// Who else hears a decoy's use ([`Access::on_decoy`]).
     decoy_hooks: std::sync::RwLock<Vec<DecoyHook>>,
+    /// What else a person's cut-off ends, by name ([`Access::on_person_revoked`]).
+    person_hooks: std::sync::RwLock<Vec<(&'static str, PersonHook)>>,
     pub(crate) elevation_hooks: std::sync::RwLock<Vec<ElevationHook>>,
     /// Grants' request limits on this node.
     pub limiter: rate::Limiter,
@@ -834,7 +843,7 @@ impl Access {
 
     /// On a database already open (tests: `code_sql::Db::open_or_test`, so they run on Postgres too).
     pub fn with_db(db: code_sql::Db, config: Config, resolvers: Resolvers) -> Result<Arc<Access>> {
-        Ok(Arc::new(Access { store: Store::with_audit_key(db, config.audit_key.clone())?, config, resolvers, chat: Default::default(), nodes: Default::default(), revokers: Default::default(), decoy_hooks: Default::default(), elevation_hooks: Default::default(), limiter: Default::default(), sinks: Default::default(), event_hooks: Default::default(), people: Default::default(), workspace: Default::default(), mail_gate: Default::default(), github_keys: Default::default(), registrations: Default::default(), oidc_fetch: Default::default(), oidc_keys: Default::default(), sign_ins: Default::default(), device_starts: Default::default(), device_guesses: Default::default(), dpop_seen: Default::default(), policy_cache: Default::default(), patterns: Default::default(), lifetime_cap: Default::default() }))
+        Ok(Arc::new(Access { store: Store::with_audit_key(db, config.audit_key.clone())?, config, resolvers, chat: Default::default(), nodes: Default::default(), revokers: Default::default(), decoy_hooks: Default::default(), person_hooks: Default::default(), elevation_hooks: Default::default(), limiter: Default::default(), sinks: Default::default(), event_hooks: Default::default(), people: Default::default(), workspace: Default::default(), mail_gate: Default::default(), github_keys: Default::default(), registrations: Default::default(), oidc_fetch: Default::default(), oidc_keys: Default::default(), sign_ins: Default::default(), device_starts: Default::default(), device_guesses: Default::default(), dpop_seen: Default::default(), policy_cache: Default::default(), patterns: Default::default(), lifetime_cap: Default::default() }))
     }
 
     /// The resource of `kind` named `id`, with its project and environment filled in.
@@ -1076,6 +1085,25 @@ impl Access {
     /// that stopped first, has it run again (`store::CLAIM_MS`).
     pub fn on_elevation(&self, f: impl Fn(&store::ElevationRow, bool) -> std::result::Result<(), String> + Send + Sync + 'static) {
         self.elevation_hooks.write().unwrap_or_else(|e| e.into_inner()).push(Box::new(f));
+    }
+
+    /// Something else a person's cut-off ends ([`Access::revoke_person`]), named for its answer's
+    /// counts (`sessions`: roll accounts' sign-ins; `upstream_sign_ins`: their own sign-ins to the
+    /// MCP gateway's upstreams). `f` gets the person and who cut them off, says how many it ended,
+    /// and is idempotent: a cut-off that failed part way is called again.
+    pub fn on_person_revoked(&self, name: &'static str, f: impl Fn(String, String) -> roll_auth::BoxFuture<'static, std::result::Result<usize, String>> + Send + Sync + 'static) {
+        self.person_hooks.write().unwrap_or_else(|e| e.into_inner()).push((name, Box::new(f)));
+    }
+
+    /// The hooks' names, in the order they run.
+    pub(crate) fn person_hook_names(&self) -> Vec<&'static str> {
+        self.person_hooks.read().unwrap_or_else(|e| e.into_inner()).iter().map(|(n, _)| *n).collect()
+    }
+
+    /// Run the cut-off hook `name` for `user`, by `by` (none registered: `None`).
+    pub(crate) fn person_hook(&self, name: &str, user: &str, by: &str) -> Option<roll_auth::BoxFuture<'static, std::result::Result<usize, String>>> {
+        let hooks = self.person_hooks.read().unwrap_or_else(|e| e.into_inner());
+        hooks.iter().find(|(n, _)| *n == name).map(|(_, f)| f(user.to_string(), by.to_string()))
     }
 
     /// A product that plants decoys of its own (roll secrets' decoy keys) hears each use, after the
@@ -1320,9 +1348,34 @@ impl Access {
         }
     }
 
+    /// The checkup's findings that cost an audit query per token, kept for its route to answer
+    /// (docs/permissions.md, "Stored findings"): `narrower` (its last 30 days needed less than its
+    /// rules). Each scan checks `checkup_batch` of the recently used live tokens: never-checked
+    /// ones (or checked with other rules) first, the most recently used of them first, then the
+    /// longest since checked. One write keeps what it checked and drops rows of tokens no longer
+    /// live; every other token keeps its last check.
+    pub fn checkup_scan(&self) -> Result<()> {
+        let now = code_sql::now_ms();
+        let since = now - checkup::UNUSED_DAYS * 86_400_000;
+        let (_, stored) = self.store.checkup_findings()?;
+        let live: Vec<store::Grant> = self.store.list()?.into_iter().filter(|g| g.live(now)).collect();
+        let live_ids: std::collections::HashSet<&str> = live.iter().map(|g| g.id.as_str()).collect();
+        let gone: Vec<String> = stored.keys().filter(|id| !live_ids.contains(id.as_str())).cloned().collect();
+        let mut recent: Vec<(&store::Grant, String)> = live.iter().filter(|g| g.last_used_at.is_some_and(|t| t >= since)).map(|g| (g, store::rules_stamp(&g.rules))).collect();
+        // `None` (never checked with these rules) sorts first.
+        recent.sort_by_key(|(g, stamp)| (stored.get(&g.id).filter(|c| c.stamp == *stamp).map(|c| c.computed_at), std::cmp::Reverse(g.last_used_at)));
+        let mut checked = Vec::new();
+        for (g, stamp) in recent.into_iter().take(self.config.checkup_batch) {
+            let used = self.store.used(&g.id, since)?;
+            checked.push((g.id.clone(), stamp, !used.is_empty() && tighten::tighten(&g.rules, &used) != g.rules));
+        }
+        self.store.keep_checkup(now, &checked, &gone)
+    }
+
     /// The checkup's new findings since its last look (a token gone broad, unused, roaming…), kept
-    /// for the operator's feed as `checkup_finding`: one node an hour (claimed in the store) runs
-    /// the operator's checkup and compares it with the set it kept last time. The first look only
+    /// for the operator's feed as `checkup_finding`: one node an hour (claimed in the store) scans
+    /// ([`Access::checkup_scan`]: that node alone writes the stored findings), runs the operator's
+    /// checkup and compares it with the set it kept last time. The first look only
     /// keeps the set (what was already there isn't news). At most 20 a look. How many.
     pub fn checkup_alerts(&self) -> Result<usize> {
         self.checkup_alerts_every(50 * 60_000)
@@ -1335,7 +1388,8 @@ impl Access {
         if !self.store.claim_alert("checkup_scan", now, every_ms)? {
             return Ok(0);
         }
-        let rows = api::checkup_rows(self, &api::Who::Operator)?;
+        self.checkup_scan()?;
+        let rows = api::checkup_rows(self, &api::Who::Operator)?.rows;
         let mut current = std::collections::BTreeSet::new();
         let mut found = Vec::new();
         for r in &rows {

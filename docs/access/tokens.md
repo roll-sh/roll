@@ -78,6 +78,10 @@ roll token revoke tok_…
 Rules: [permissions.md, "Suspending a grant"](../permissions.md#suspending-a-grant) and
 ["Revoking at once"](../permissions.md#revoking-at-once).
 
+To end everything one person holds (their tokens, `roll login`, MCP connections, machine clients,
+sessions, roll code tokens and agent machines' links), an admin runs `roll access people revoke <user> --why …` or uses People's "Sign out
+and revoke everything": [permissions.md, "Cutting a person off"](../permissions.md#cutting-a-person-off).
+
 ## More for a while
 
 A token that needs one more rule for a while asks a person for it:

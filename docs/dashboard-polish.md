@@ -539,24 +539,21 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Billing and the org pages with real data, on a phone and in light mode**: driven only at 1440
-   px in dark; the sweep sees billing off ("not set up"). With the stand-ins on: a person's and an
-   org's billing (usage past included, past due), the compare table, org settings and the switcher,
-   at 390 px and in light, then axe on them.
-2. **Other threads' dashboard work as it lands**: roll CI's runs and live logs (#2030), previews'
-   flows on their own data (fix/roll-previews-flow-data), the code hosts' agents' Add a project
-   (#2015, swept; it needs a connected host to drive). Sweep, axe and drive each.
-3. **"Make a flow from this" under a real session replay (#2005, #1963)**: the settings side is
-   driven (#2024, #2035). No one has a local recipe for a recorded session yet: the upload needs a
-   team visitor's ticket through the proxy (docs/previews.md, "Sessions kept without a note"); the
-   previews thread's `~/.cache/rpv/flows-hand/record.js` records a page without uploading. A
-   `flows` row inserted in the previews store is the shortcut for the replay side.
-4. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
+1. **Other threads' dashboard work as it lands**: CI's next fixes ("fast output lost, check URLs"),
+   the CI runner on people's own machines, previews' flow failures and project sessions list.
+   Sweep, axe and drive each; CI's harness is `review-1206/ci.mjs` on a change with `roll.toml`
+   checks.
+2. **A real flows run, driven (#2005, #2068)**: the settings side is driven with fixtures. The
+   previews thread's recipe needs `scripts/preview-cost.sh` kept running; on main at 894526fc94 it
+   failed at the docs-only push's page load (a 302 to the preview's pass instead of the page),
+   reported to them. Run it again once that passes. "Make a flow from this" under a real recording
+   still has no local recipe.
+3. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
    groups and dialogs show at first render; the secrets thread's UI, mid-review); storage's pages
    borrowing tasks' `ui.tsx` (Drawer, `iconBtn`, `LoadMore`, `Spinner`) and with it `tasks-api`
    (6 KiB) on a bucket; ⌘K putting a service ahead of the Services page for "services" (it ranks
    the same way for every kind).
-5. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
+4. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
    far: Base UI 194 KiB and the motion library 126 beyond Home, which its design calls for
    (docs/code/agents-design.md; the agents thread's); `agents-api` on every page (21 KiB, mostly the
    stream decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
@@ -903,6 +900,22 @@ own `scripts/preview-cost.sh` kept running, people signed in through a mail outb
   as projects did (`useFollowScope`, #2062). A failed payment showed only on billing and Home; the
   sidebar's card says it on every page (#2064). The drives keep each person's session now
   (`review-1206/lib-head.mjs.txt`), so sign-in codes aren't spent.
+- Billing and the org pages with real data at 390 and 1440 px, dark and light, with axe
+  (`review-1206/phone-billing.mjs`): on a phone the spend table hid what a machine was (it goes
+  under the resource now); the past-due banner was an `<li role="status">`, a list with no item in
+  it to axe (serious; the wrapper is the live region now), and on a phone its words were squeezed
+  beside its button; members' names and addresses were cut with no title, and your own row on
+  People squeezed your name to "bea y…" (#2066). Every one of those pages is clean after.
+- Previews' flows on a copy of their data (#2068): a run that couldn't use copies says why under
+  its flow, and one that did says "on a copy of the data"; driven at both widths, nothing to change.
+- roll CI's pages (#2076), driven with real runs: a change on a local repo with two `roll.toml`
+  checks the Docker runner ran (`test`, 400 coloured lines and a pause; `lint`, failing with exit
+  3), then the repo's CI tab, both runs' pages and the change's checks at 1440 and 390 px in both
+  schemes (`review-1206/ci.mjs`). The tab and the run pages are clean. On the change page a failed
+  check's log excerpt scrolled sideways in its narrow column out of a keyboard's reach (it wraps
+  now), a diff's file frame that scrolls couldn't take the keyboard (a labelled, focusable region
+  now), and light mode's comments, strings and diff line numbers were under 4.5:1 (a step darker
+  in light only) (#2083).
 
 Looked at and fixed on 2026-12-02:
 - Other threads' new pages this week (MCP gateway's project servers and prompts, access's "who

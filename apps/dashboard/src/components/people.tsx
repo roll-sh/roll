@@ -5,6 +5,7 @@ import { useOperatorToken } from "@/lib/code-token";
 import { AppShell } from "./app-shell";
 import { Link } from "./link";
 import { LoadFailed } from "./loading";
+import { PersonCredentials } from "./person-credentials";
 import { Connecting, EmptyPanel } from "./ui";
 import { copyPlain } from "@/lib/clipboard";
 
@@ -172,6 +173,7 @@ function PeopleList({ users, invites, policy, me, reload }: { users: User[]; inv
   const [added, setAdded] = useState<{ email: string; url: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [query, setQuery] = useState("");
+  const [open, setOpen] = useState<string | null>(null);
   const all = testers(users, invites, policy);
   const q = query.trim().toLowerCase();
   const shown = q ? all.filter((t) => [t.email, t.user?.name ?? "", t.user?.handle ?? ""].some((s) => s.toLowerCase().includes(q))) : all;
@@ -240,39 +242,45 @@ function PeopleList({ users, invites, policy, me, reload }: { users: User[]; inv
       ) : (
         <div className={`${card} mt-3`}>
           {shown.map((t) => (
-            <div key={t.key} className={`arrive flex flex-wrap items-center gap-3 border-t border-line px-4 py-2.5 transition-opacity duration-200 first:border-t-0 ${t.state === "off" ? "opacity-60" : ""}`}>
-              <span className="min-w-0 flex-1 leading-tight">
-                <span className="block truncate text-[12.5px]">
-                  {t.user ? t.user.name || t.user.handle : t.email}
-                  {t.admin && <span className="ml-2 text-[11px] text-accent">admin</span>}
+            <div key={t.key} className="border-t border-line first:border-t-0">
+              <div className={`arrive flex flex-wrap items-center gap-3 px-4 py-2.5 transition-opacity duration-200 ${t.state === "off" ? "opacity-60" : ""}`}>
+                <span className="min-w-0 flex-1 leading-tight">
+                  <span className="block truncate text-[12.5px]">
+                    {t.user ? t.user.name || t.user.handle : t.email}
+                    {t.admin && <span className="ml-2 text-[11px] text-accent">admin</span>}
+                  </span>
+                  <span className="block truncate text-[11px] text-subtle">
+                    {t.user ? `${t.email} · ` : ""}
+                    <span className={STATE[t.state].tone}>{STATE[t.state].label}</span>
+                    {t.user?.last_active_at ? ` · last here ${when(t.user.last_active_at)}` : t.invite ? ` · added ${when(t.invite.created_at)}` : ""}
+                  </span>
                 </span>
-                <span className="block truncate text-[11px] text-subtle">
-                  {t.user ? `${t.email} · ` : ""}
-                  <span className={STATE[t.state].tone}>{STATE[t.state].label}</span>
-                  {t.user?.last_active_at ? ` · last here ${when(t.user.last_active_at)}` : t.invite ? ` · added ${when(t.invite.created_at)}` : ""}
-                </span>
-              </span>
-              {t.invite && (
-                <>
-                  <button onClick={() => act(accountsApi.resendInvite(t.invite!.id).then(sent))} className={btn}>
-                    Send again
-                  </button>
-                  <button onClick={() => act(accountsApi.revokeInvite(t.invite!.id))} className={btn}>
-                    Remove
-                  </button>
-                </>
-              )}
-              {t.user && t.user.id === me && <span className="text-[11px] text-accent">You</span>}
-              {t.user && t.user.id !== me && (
-                <>
-                  <button onClick={() => act(accountsApi.updateUser(t.user!.id, { admin: !t.user!.admin }))} className={btn}>
-                    {t.user.admin ? "Remove admin" : "Make admin"}
-                  </button>
-                  <button onClick={() => act(accountsApi.updateUser(t.user!.id, { disabled: !t.user!.disabled }))} className={`${btn} ${t.user.disabled ? "" : "text-danger"}`}>
-                    {t.user.disabled ? "Turn on" : "Turn off"}
-                  </button>
-                </>
-              )}
+                {t.invite && (
+                  <>
+                    <button onClick={() => act(accountsApi.resendInvite(t.invite!.id).then(sent))} className={btn}>
+                      Send again
+                    </button>
+                    <button onClick={() => act(accountsApi.revokeInvite(t.invite!.id))} className={btn}>
+                      Remove
+                    </button>
+                  </>
+                )}
+                {t.user && t.user.id === me && <span className="text-[11px] text-accent">You</span>}
+                {t.user && t.user.id !== me && (
+                  <>
+                    <button onClick={() => setOpen(open === t.user!.id ? null : t.user!.id)} aria-expanded={open === t.user.id} className={btn}>
+                      Tokens
+                    </button>
+                    <button onClick={() => act(accountsApi.updateUser(t.user!.id, { admin: !t.user!.admin }))} className={btn}>
+                      {t.user.admin ? "Remove admin" : "Make admin"}
+                    </button>
+                    <button onClick={() => act(accountsApi.updateUser(t.user!.id, { disabled: !t.user!.disabled }))} className={`${btn} ${t.user.disabled ? "" : "text-danger"}`}>
+                      {t.user.disabled ? "Turn on" : "Turn off"}
+                    </button>
+                  </>
+                )}
+              </div>
+              {t.user && open === t.user.id && <PersonCredentials user={t.user.id} name={t.user.name || t.user.handle} />}
             </div>
           ))}
         </div>

@@ -1062,7 +1062,12 @@ impl roll_secrets::Deliver for Sent {
     fn check(&self, url: &str) -> roll_secrets::Result<()> {
         if url.starts_with("https://") { Ok(()) } else { Err(roll_secrets::Error::BadRequest("url is a public https:// URL".into())) }
     }
-    fn post(&self, _: &str, _: &str, _: &Secret, body: &Value) -> roll_secrets::Result<()> {
+    fn post(&self, url: &str, _: &str, _: &Secret, body: &Value) -> roll_secrets::Result<()> {
+        // A 429 with `Retry-After: 600`, as rolld reads one.
+        if url.starts_with("https://busy.example/") {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+            return Err(roll_secrets::Error::Throttled("busy.example answered 429 Too Many Requests".into(), roll_secrets::sinks::retry_after("600", now).unwrap()));
+        }
         self.0.lock().unwrap().push(body.clone());
         Ok(())
     }
@@ -1534,10 +1539,15 @@ impl roll_workspace::Owners for People {
 struct FakeKms {
     revoked: Mutex<bool>,
     pinned: Mutex<Option<String>>,
+    /// The probe of a key's policy (`prj_probe_…`) not answered: a throttle, a timeout.
+    probe_down: Mutex<bool>,
 }
 
 impl roll_secrets::kms::ProjectKms for FakeKms {
     fn encrypt(&self, key: &str, project: &str, plain: &[u8]) -> Result<Vec<u8>, String> {
+        if *self.probe_down.lock().unwrap() && project.starts_with("prj_probe_") {
+            return Err("ThrottlingException".into());
+        }
         if self.pinned.lock().unwrap().as_deref().is_some_and(|p| p != project) {
             return Err("AccessDeniedException".into());
         }
@@ -2697,6 +2707,18 @@ async fn protected_environments_take_change_requests_that_another_principal_appr
     let r = api.ok(Method::POST, &format!("/environments/production/requests/{id}/apply"), None).await;
     assert_eq!(r["state"], "applied");
     assert_eq!(api.values("production", "/").await["values"]["KEY"], "new");
+    // Applied, it carries no value any more: what it wrote is in KEY's history, where purge
+    // reaches it. A rejected request keeps its value (it can be reopened) until KEY is purged.
+    let (s, _) = api.call(Method::GET, &format!("/environments/production/requests/{id}/values"), None).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let ops: Vec<u8> = api.db.read(|c| c.query_row("SELECT ops FROM requests WHERE id = ?", [id], |r| r.get(0))).unwrap();
+    assert!(serde_json::from_slice::<Value>(&ops).unwrap()[0]["value"].is_null());
+    let turned_down = api.ok(Method::POST, "/environments/production/requests", Some(json!({ "ops": [{ "op": "set", "key": "KEY", "value": "fake-leaked" }] }))).await["id"].as_str().unwrap().to_string();
+    let (s, r) = api.as_member("lead", Method::POST, &format!("/environments/production/requests/{turned_down}/review"), Some(json!({ "verdict": "reject" }))).await;
+    assert_eq!((s, r["state"].as_str()), (StatusCode::OK, Some("rejected")), "{r}");
+    api.ok(Method::POST, "/environments/production/secrets/KEY/purge", None).await;
+    let (s, v) = api.call(Method::GET, &format!("/environments/production/requests/{turned_down}/values"), None).await;
+    assert!(s == StatusCode::CONFLICT && !v.to_string().contains("fake-leaked"), "{s} {v}");
 
     // An admin can bypass, saying why, and the bypass is in the audit log with the reason.
     let r = api.ok(Method::POST, "/environments/production/requests", Some(json!({ "ops": [{ "op": "set", "key": "KEY", "value": "newer" }] }))).await;
@@ -3756,7 +3778,8 @@ async fn a_sync_pushes_each_change_once_removes_deleted_keys_and_is_audited() {
     assert!(paused["paused_why"].as_str().is_some_and(|w| w.contains("its folder /services/web was deleted")), "{paused}");
 }
 
-/// roll apps' purge of a service's folder (`Secrets::delete_folder_as_maker`): deleted where
+/// roll apps' purge of a service's folder (`Secrets::delete_folder_as_maker`), and its moved
+/// service's link keys (`Secrets::delete_keys_as_maker`): deleted where
 /// whoever deleted the service may delete it now, as the folder-delete route does it (a sync on it
 /// pauses, the audit entry names the purge); kept where they may not, or where it needs a change
 /// request, and the answer names which, with no value.
@@ -3769,6 +3792,22 @@ async fn a_folder_deleted_as_its_maker_goes_only_where_they_may_now() {
     }
     let sync = api.ok(Method::POST, "/syncs", Some(json!({ "environment": "staging", "path": "/services/web", "kind": "fake", "target": { "name": "web" } }))).await;
     let (_, id) = api.gate.grant("purger", roll_secrets::access::rule(&api.project, Some(vec!["staging".into()]), None, &[Action::Read, Action::Delete]), None);
+    // A moved service's link keys (`Secrets::delete_keys_as_maker`): only the named keys go, as the
+    // one who offered the move may delete them now; the rest of the folder stays, and a retry is safe.
+    let (_, mover) = api.gate.grant("mover", roll_secrets::access::rule(&api.project, Some(vec!["staging".into()]), None, &[Action::Read, Action::Write, Action::Delete]), None);
+    for env in ["staging", "production"] {
+        api.ok(Method::PUT, &format!("/environments/{env}/secrets/WEB_LINK?path=/services/web"), Some(json!({ "value": "fake-link-value" }))).await;
+    }
+    let keys = ["WEB_LINK".to_string(), "NOT_THERE".to_string()];
+    let by = format!("token:{mover}");
+    assert_eq!(api.secrets.delete_keys_as_maker(&api.project, "staging", "/services/web", &keys, &by, "apps:move:svc_web", true).unwrap(), Ok(1));
+    assert_eq!(api.secrets.delete_keys_as_maker(&api.project, "staging", "/services/web", &keys, &by, "apps:move:svc_web", true).unwrap(), Ok(0));
+    let staging = api.values("staging", "/services/web").await;
+    assert!(staging["values"].get("WEB_LINK").is_none() && staging["values"]["WEB_KEY"] == "fake-web-value", "{staging}");
+    let refused = api.secrets.delete_keys_as_maker(&api.project, "production", "/services/web", &keys, &by, "apps:move:svc_web", true).unwrap();
+    assert!(matches!(&refused, Err(k) if k.name() == "forbidden") && !format!("{refused:?}").contains("fake-link-value"), "{refused:?}");
+    assert!(matches!(api.secrets.delete_keys_as_maker(&api.project, "production", "/services/web", &keys, "usr_gone", "apps:move:svc_web", true).unwrap(), Err(k) if k.name() == "forbidden"));
+    assert_eq!(api.values("production", "/services/web").await["values"]["WEB_LINK"], "fake-link-value");
     let done = api.secrets.delete_folder_as_maker(&api.project, "/services/web", &format!("token:{id}"), "apps:purge:svc_web", false).unwrap();
     assert_eq!(done.deleted, ["staging"], "{done:?}");
     assert!(matches!(&done.kept[..], [k] if k.environment == "production" && k.kept.name() == "forbidden"), "{done:?}");
@@ -3984,6 +4023,24 @@ async fn the_audit_log_exports_and_streams_to_a_sink_without_values() {
     let last: Vec<String> = batches(&id).last().unwrap()["events"].as_array().unwrap().iter().map(|e| e["action"].as_str().unwrap().to_string()).collect();
     assert_eq!(last[last.len() - 2..], ["secrets.write", "sink.delete"], "{last:?}");
     assert!(!api.ok(Method::GET, "/audit/sinks", None).await.to_string().contains(&id), "gone once it took them");
+    // An endpoint that answers 429 with `Retry-After` isn't tried again before then, past the
+    // first backoff's minute; a peer never asks for longer than the longest backoff, nor anything
+    // but seconds or a date.
+    let busy = api.ok(Method::POST, "/audit/sinks", Some(json!({ "url": "https://busy.example/roll" }))).await;
+    api.set("production", "BUSY", "x-busy").await;
+    api.db.write(|c| c.execute("UPDATE audit SET at = at - 60000", ())).unwrap();
+    let before = api.db.now_ms().unwrap();
+    sweep().await;
+    let listed = api.ok(Method::GET, "/audit/sinks", None).await;
+    let b = listed.as_array().unwrap().iter().find(|x| x["id"] == busy["id"]).unwrap();
+    let wait = b["retry_at"].as_i64().unwrap() - before;
+    assert!(b["status"] == "error" && (600_000..660_000).contains(&wait), "{b}");
+    let now = api.db.now_ms().unwrap();
+    let date = |ms: i64| httpdate::fmt_http_date(std::time::UNIX_EPOCH + std::time::Duration::from_millis(ms as u64));
+    use roll_secrets::sinks::retry_after;
+    assert!(retry_after(&date(now + 90_000), now).is_some_and(|w| (89_000..=90_000).contains(&w)));
+    assert_eq!((retry_after(&date(now - 90_000), now), retry_after(&date(now + 86_400_000), now)), (Some(0), Some(3_600_000)));
+    assert_eq!((retry_after("99999999999999999999999", now), retry_after("soon", now), retry_after("-5", now)), (Some(3_600_000), None, None));
 
     let (_, csv) = api.call(Method::GET, "/audit?format=csv", None).await;
     let csv = csv.as_str().unwrap();
@@ -4034,6 +4091,37 @@ async fn the_audit_log_is_a_signed_chain_that_shows_an_edit_and_a_deletion_and_s
     api.db.write(|c| c.execute("UPDATE audit_heads SET seq = 8, hash = (SELECT hash FROM audit WHERE project_id = ? AND seq = 8) WHERE project_id = ?", [p.as_str(), p.as_str()])).unwrap();
     let v = api.ok(Method::GET, "/audit/verify", None).await;
     assert_eq!((v["ok"].as_bool(), v["broken"]["seq"].as_i64(), v["broken"]["reason"].as_str()), (Some(false), Some(8), Some("head")), "{v}");
+
+    // The whole log and its head deleted: it doesn't start again as a new one.
+    api.db.write(|c| {
+        c.execute("DELETE FROM audit WHERE project_id = ?", [p.as_str()])?;
+        c.execute("DELETE FROM audit_heads WHERE project_id = ?", [p.as_str()])
+    })
+    .unwrap();
+    let (s, _) = api.call(Method::PUT, "/environments/production/secrets/G", Some(json!({ "value": "v" }))).await;
+    assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR, "nothing is written over a deleted log");
+    let v = api.ok(Method::GET, "/audit/verify", None).await;
+    assert_eq!((v["ok"].as_bool(), v["broken"]["reason"].as_str()), (Some(false), Some("head")), "{v}");
+}
+
+/// A deployment key that opens none of the store's data keys (a typo, a rotation without the key
+/// before it) serves nothing: every route answers 503 saying why, and no digest or issuer key is
+/// made under it.
+#[tokio::test]
+async fn a_wrong_deployment_key_serves_nothing_and_makes_no_keys() {
+    let api = Api::new().await;
+    api.set("staging", "KEY", "fake-value").await;
+    let signing_keys = || api.db.read(|c| c.query_row("SELECT (SELECT COUNT(*) FROM audit_keys) + (SELECT COUNT(*) FROM oidc_keys)", (), |r| r.get::<_, i64>(0))).unwrap();
+    let before = signing_keys();
+    let opts = Options { keyring: Ok(Keyring::new(&"w".repeat(32), None).unwrap()), key_source: roll_secrets::KeySource::Env, links: Default::default(), syncs: Default::default(), open: true, trust_forwarded_for: false, web_url: None, deliver: None, grants: None, people: None, clouds: Some(roll_secrets::clouds::Clouds { issuer: ISSUER_URL.into(), tokens: api.clouds.clone() }), kms: None, sts: None, outside: None, directory: None, github: None, workloads: None, gateways: None };
+    let wrong = Arc::new(Secrets::new(api.db.clone(), api.ws.clone(), opts).unwrap());
+    for path in ["/v1/secrets/health".to_string(), format!("/v1/secrets/projects/{}/environments/staging/values", api.project)] {
+        let resp = roll_secrets::router(wrong.clone()).oneshot(Request::get(&path).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        assert!(String::from_utf8_lossy(&body).contains("opens none of the store's data keys"), "{path}");
+    }
+    assert_eq!(signing_keys(), before);
 }
 
 #[tokio::test]
@@ -4358,6 +4446,11 @@ async fn health_lists_every_finding_in_every_environment_worst_first() {
     // Across projects: this one, with its findings.
     let all = api.ok(Method::GET, "/v1/secrets/findings", None).await;
     assert_eq!((all.as_array().map(Vec::len), all[0]["project"].as_str(), all[0]["findings"].as_array().map(Vec::len)), (Some(1), Some(api.project.as_str()), Some(6)));
+    // Each project's Health is worked out once and kept until it changes, never as one caller's
+    // answer: the staging token's comes from what the operator's just did, and holds only staging.
+    let (_, theirs) = api.req(Method::GET, "/v1/secrets/findings", None, Some(t.as_str())).await;
+    let theirs = theirs[0]["findings"].as_array().unwrap();
+    assert!(!theirs.is_empty() && theirs.iter().all(|f| f["environment"] == "staging"), "{theirs:?}");
     // A server's credential under a name a framework sends to every browser: the write warns and
     // health flags it; a publishable key under the same prefix is left alone.
     let w = api.ok(Method::PUT, "/environments/development/secrets/NEXT_PUBLIC_STRIPE_KEY", Some(json!({ "value": "sk_live_51Hx9Q2aBcD7eFgH8iJkLmN" }))).await;
@@ -6110,9 +6203,10 @@ async fn a_cloud_account_trusts_one_projects_token() {
     let (old, new) = ("k".repeat(32), "n".repeat(32));
     let rotated = reopen(&new, Some(&old));
     let p = api.project.clone();
-    // Any request reseals its project's key; health reseals the issuer's.
+    // Any request reseals its project's key; the sweeper reseals the rest, the issuer's among them.
     let s = tokio::task::spawn_blocking(move || {
         rotated.cloud_accounts(&p, &roll_secrets::Caller::operator()).unwrap();
+        rotated.sweep().unwrap();
         rotated.health().unwrap()
     })
     .await
@@ -7391,6 +7485,11 @@ async fn a_customer_managed_key_wraps_the_data_key_and_revoking_it_locks_roll_ou
     let api = Api::new().await;
     api.set("production", "STRIPE_KEY", "sk_live_123").await;
     let key = "arn:aws:kms:eu-west-1:123456789012:key/k1";
+    // KMS not answering the probe proves nothing about the key's policy: 503, and nothing bound.
+    *api.kms.probe_down.lock().unwrap() = true;
+    let (s, e) = api.call(Method::PUT, "/kms", Some(json!({ "key": key }))).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{e}");
+    *api.kms.probe_down.lock().unwrap() = false;
     // A key whose policy would wrap any project's data key (another customer's, say) is refused.
     let (s, e) = api.call(Method::PUT, "/kms", Some(json!({ "key": key }))).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{e}");
@@ -9890,6 +9989,7 @@ async fn a_policy_floor_holds_against_a_project_admin_and_new_projects_are_born_
 async fn a_restore_brings_back_nothing_below_the_policy() {
     let api = Api::new().await;
     api.set("staging", "PLATFORM_TOKEN", "fake-platform-token").await;
+    api.set("production", "PROD_TOKEN", "fake-prod-token").await;
     api.ok(Method::POST, "/syncs", Some(json!({ "environment": "staging", "kind": "fake", "target": { "name": "x", "token_key": "PLATFORM_TOKEN" } }))).await;
     api.ok(Method::PATCH, "", Some(json!({ "breakglass": ["*"] }))).await;
     let secret = [9u8; 32];
@@ -9897,7 +9997,7 @@ async fn a_restore_brings_back_nothing_below_the_policy() {
     let sealed: roll_secrets::crypto::Sealed = serde_json::from_value(b["sealed"].clone()).unwrap();
     let archive: Value = serde_json::from_slice(&roll_secrets::crypto::open_sealed(&secret, b["context"].as_str().unwrap(), &sealed).unwrap()).unwrap();
 
-    api.ok(Method::PUT, "/v1/secrets/policy", Some(json!({ "sync_kinds": [], "leaks_rotate": "managed", "no_breakglass": true }))).await;
+    api.ok(Method::PUT, "/v1/secrets/policy", Some(json!({ "sync_kinds": [], "leaks_rotate": "managed", "no_breakglass": true, "production_approvals": 1 }))).await;
     let (s, e) = api.call(Method::PATCH, "", Some(json!({ "breakglass": ["bob"] }))).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{e}");
     let (s, e) = api.call(Method::POST, "/syncs", Some(json!({ "environment": "staging", "kind": "fake", "target": { "name": "y", "token_key": "PLATFORM_TOKEN" } }))).await;
@@ -9909,6 +10009,10 @@ async fn a_restore_brings_back_nothing_below_the_policy() {
     assert!(r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("fake sync") && w.as_str().unwrap().contains("roll secrets' policy")), "{r}");
     let restored = api.ok(Method::GET, &to(""), None).await;
     assert_eq!((&restored["leaks"]["rotate"], &restored["breakglass"]), (&json!("managed"), &json!([])), "{restored}");
+    // Its production was born needing an approval: the restore's own load still went in, and the
+    // protection stays.
+    assert_eq!(api.ok(Method::GET, &to("/environments/production/values"), None).await["values"]["PROD_TOKEN"], "fake-prod-token");
+    assert_eq!(api.ok(Method::GET, &to("/environments/production"), None).await["approvals"], 1);
 }
 
 /// A project whose production isn't protected (made before new ones started with it protected) is
@@ -11742,6 +11846,16 @@ async fn every_due_subscription_is_served_within_two_passes() {
     let p = team.clone();
     let starved: i64 = api.db.read(move |c| c.query_row("SELECT COUNT(*) FROM notifications WHERE project_id = ? AND delivered = 0", [&p], |r| r.get(0))).unwrap();
     assert_eq!(starved, 0, "every subscription told within two passes ({} mails)", fake.mails.lock().unwrap().len());
+    // A read moves the audit head but carries no event: no subscription is taken for it.
+    let taken = |p: String| api.db.read(move |c| c.query_row("SELECT MAX(due_at) FROM notifications WHERE project_id = ?", [&p], |r| r.get::<_, i64>(0))).unwrap();
+    for _ in 0..2 {
+        api.secrets.sweep_notifications().unwrap();
+    }
+    let was = taken(team.clone());
+    let (s, _) = api.as_ada(Method::GET, &at("/environments/production/values?path=/"), None).await;
+    assert!(s.is_success());
+    api.secrets.sweep_notifications().unwrap();
+    assert_eq!(taken(team.clone()), was, "a read makes no subscription due");
 }
 
 /// docs/members-v1-1.md, "What an elevation gives" (D16), as roll secrets reads it: an elevation

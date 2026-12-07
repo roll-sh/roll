@@ -1576,14 +1576,19 @@ async fn a_variables_reference_reads_only_what_its_setter_may_reveal() {
 /// reads a link's key; an environment with data of its own gets its branches' URLs. Unlinking
 /// deletes the folder's keys, and a managed key's credential at once. A linked bucket's access key, a credential of the link's own, is
 /// issued by roll secrets per environment and per service: production's and staging's differ, a
-/// second service linking the bucket gets its own (rotating web's never ends it), a preview gets
+/// second service linking the bucket gets its own (rotating web's never ends it) and, moved to
+/// another owner, leaves none of its link keys in the old folder (that key ends), a preview gets
 /// neither, and the link's old shared key is revoked once nothing that may hold it runs (with
 /// Docker: not while a deployment made before the move still runs).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_links_url_moves_into_the_folder_and_a_preview_gets_its_branchs_never_productions() {
+    const DASHBOARD: &str = "https://roll.sh";
     let docker = std::env::var("ROLL_SECRETS_DOCKER").is_ok_and(|v| v == "1");
+    let home = Arc::new(tempfile::tempdir().unwrap());
+    let outbox = home.path().join("outbox");
+    let signs_in = [("ROLL_ACCOUNTS_OUTBOX", outbox.to_str().unwrap()), ("ROLL_DASHBOARD_ORIGIN", DASHBOARD)];
     // With search: the harness reads every rolld's search address.
-    let r = &Rolld::start(if docker { "postgres,apps,redis,search,storage" } else { "apps,redis,search,storage" }, docker).await;
+    let r = &Rolld::start_in(home, if docker { "postgres,apps,redis,search,storage" } else { "apps,redis,search,storage" }, docker, &signs_in, "/v1/info").await;
     let project = Project::new(r).await.id;
     let svc = r.post("/v1/apps/services", json!({ "project": project, "name": "web", "source": { "kind": "upload" } })).await;
     let web = svc["id"].as_str().unwrap().to_string();
@@ -1707,7 +1712,36 @@ async fn a_links_url_moves_into_the_folder_and_a_preview_gets_its_branchs_never_
         assert!(began.elapsed() < Duration::from_secs(60), "web's previous key is retired");
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    assert!(puts(worker_key).await, "worker's key keeps working after web's rotation");
+    assert!(puts(worker_key.clone()).await, "worker's key keeps working after web's rotation");
+    // Moved to another owner's project, worker leaves no link key in this project's folder: they
+    // go as whoever accepts it, and the key roll secrets issued there ends at once.
+    let cookie = sign_in(r, &outbox).await;
+    let session: Value = r.http.get(format!("{}/v1/accounts/session", r.api)).header("cookie", &cookie).send().await.unwrap().json().await.unwrap();
+    let hers = r.http.post(format!("{}/v1/workspace/projects", r.api)).header("cookie", &cookie).header("origin", DASHBOARD).header("x-roll-csrf", session["csrf"].as_str().unwrap()).json(&json!({ "name": "notes" }));
+    let hers = hers.send().await.unwrap().json::<Value>().await.unwrap()["id"].as_str().unwrap().to_string();
+    let offered = r.post(&format!("/v1/apps/services/{worker}/transfer"), json!({ "project": hers })).await;
+    let accept = format!("/v1/apps/transfers/{}/accept", offered["id"].as_str().unwrap());
+    // An accept its write refuses (a service of that name there now) leaves its keys, and the
+    // credentials it runs on, as they were.
+    let clash = r.post("/v1/apps/services", json!({ "project": hers, "name": "worker", "source": { "kind": "upload" } })).await["id"].as_str().unwrap().to_string();
+    let refused = r.http.post(format!("{}{accept}", r.api)).bearer_auth(TOKEN).json(&json!({})).send().await.unwrap();
+    let (st, why) = (refused.status().as_u16(), refused.text().await.unwrap());
+    assert!(st == 409 && why.contains("already has a service named worker"), "{st} {why}");
+    let old_folder = r.get(&format!("{secrets}/production/secrets?path=/services/{worker}")).await;
+    assert!(old_folder.as_array().unwrap().iter().any(|k| k["link"]["kind"] == "bucket"), "its link key stays: {old_folder}");
+    assert!(puts(worker_key.clone()).await, "its key still works");
+    for _ in 0..2 {
+        r.call(reqwest::Method::DELETE, &format!("/v1/apps/services/{clash}"), None).await;
+    }
+    let accepted = r.post(&accept, json!({})).await;
+    assert!(!accepted["left_out"].to_string().contains("links' keys"), "{accepted}");
+    let old_folder = r.get(&format!("{secrets}/production/secrets?path=/services/{worker}")).await;
+    assert!(old_folder.as_array().unwrap().iter().all(|k| k["link"].is_null()), "no link key stays behind: {old_folder}");
+    let began = Instant::now();
+    while puts(worker_key.clone()).await {
+        assert!(began.elapsed() < Duration::from_secs(60), "the key issued in the old project stops working");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
 
     // A preview based on production, as roll previews makes it: its branches' URLs as its own
     // keys, and what it branched named.

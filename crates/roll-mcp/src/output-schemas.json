@@ -110,7 +110,13 @@
  },
  "access_checkup": {
   "properties": {
-   "items": {
+   "computed_at": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "tokens": {
     "items": {
      "properties": {
       "findings": {
@@ -9838,6 +9844,36 @@
     ]
    },
    "notes": {
+    "type": [
+     "array",
+     "null"
+    ]
+   }
+  },
+  "type": "object"
+ },
+ "previews_project_sessions": {
+  "properties": {
+   "days": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "next": {},
+   "on": {
+    "type": [
+     "boolean",
+     "null"
+    ]
+   },
+   "people": {
+    "type": [
+     "array",
+     "null"
+    ]
+   },
+   "sessions": {
     "type": [
      "array",
      "null"

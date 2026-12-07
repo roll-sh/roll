@@ -1066,7 +1066,9 @@ impl Runtime {
     /// A team visitor's session replay (`POST /__roll/session?why=`), sent by their page when
     /// something went wrong on it: from this page (its own origin), read only as far as
     /// [`crate::recording::MAX`], kept sealed when the project keeps sessions
-    /// ([`crate::Engine::keep_session`]). `{session}`, or `{}` where nothing is kept.
+    /// ([`crate::Engine::keep_session`]), with this visitor's own requests through roll in the
+    /// last [`crate::notes::NOTE_REQUESTS_MS`] for its timeline (the lines this node kept, as
+    /// `/__roll/requests` reads them). `{session}`, or `{}` where nothing is kept.
     async fn own_session(&self, preview: &str, service: &str, user: &str, visitor: Option<&OwnVisit>, req: Request) -> Response {
         let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("").to_string();
         let origin = req.headers().get(header::ORIGIN).and_then(|h| h.to_str().ok()).unwrap_or("");
@@ -1077,8 +1079,10 @@ impl Runtime {
         let why = req.uri().query().unwrap_or("").split('&').filter_map(|kv| kv.split_once('=')).find(|(k, _)| *k == "why").map(|(_, v)| percent_decode(v)).unwrap_or_default();
         let Ok(bytes) = axum::body::to_bytes(req.into_body(), crate::recording::MAX).await else { return (StatusCode::PAYLOAD_TOO_LARGE, "a session is 2 MiB at most").into_response() };
         let Ok(engine) = self.engine() else { return StatusCode::SERVICE_UNAVAILABLE.into_response() };
+        let Ok(now) = self.store.now_ms() else { return (StatusCode::SERVICE_UNAVAILABLE, "try again").into_response() };
+        let lines = self.own_lines(preview, &OwnVisit(visitor.clone()), now - crate::notes::NOTE_REQUESTS_MS);
         let headers = [(header::CACHE_CONTROL, "no-store")];
-        match engine.keep_session(preview, user, visitor, service, &why, bytes.to_vec()).await {
+        match engine.keep_session(preview, user, visitor, service, &why, bytes.to_vec(), lines, now).await {
             Ok(Some(id)) => (StatusCode::CREATED, headers, axum::Json(serde_json::json!({ "session": id }))).into_response(),
             Ok(None) => (headers, axum::Json(serde_json::json!({}))).into_response(),
             Err(crate::Error::Conflict(m)) => (StatusCode::TOO_MANY_REQUESTS, m).into_response(),
@@ -1758,7 +1762,7 @@ impl Runtime {
         let Ok(now) = self.store.now_ms() else { return (StatusCode::SERVICE_UNAVAILABLE, "try again").into_response() };
         let since = now - crate::notes::NOTE_REQUESTS_MS;
         let lines: Vec<crate::RequestLine> = match visitor {
-            Some(me) => self.requests.lock().get(preview).map(|k| k.iter().rev().filter(|(l, who)| who.as_ref() == Some(me) && l.at >= since).take(crate::notes::NOTE_REQUESTS).map(|(l, _)| l.clone()).collect()).unwrap_or_default(),
+            Some(me) => self.own_lines(preview, me, since).into_iter().take(crate::notes::NOTE_REQUESTS).collect(),
             None => Vec::new(),
         };
         let count = lines.len();
@@ -1770,6 +1774,19 @@ impl Runtime {
             Err(crate::Error::Conflict(m)) => (StatusCode::TOO_MANY_REQUESTS, m).into_response(),
             Err(e) => e.into_response(),
         }
+    }
+
+    /// Visitor `me`'s own requests through roll on preview `preview` since `since` (ms), newest
+    /// first, as this node kept them.
+    fn own_lines(&self, preview: &str, me: &OwnVisit, since: i64) -> Vec<crate::RequestLine> {
+        self.requests.lock().get(preview).map(|k| k.iter().rev().filter(|(l, who)| who.as_ref() == Some(me) && l.at >= since).map(|(l, _)| l.clone()).collect()).unwrap_or_default()
+    }
+
+    /// A request line as the proxy keeps it for the visit whose page carries `visit` (its
+    /// `roll_own_` cookie), for tests that have no service to proxy to.
+    #[cfg(test)]
+    pub(crate) fn log_request(&self, preview: &str, line: crate::RequestLine, visit: &str) {
+        self.requests.lock().entry(preview.to_string()).or_default().push_back((line, Some(OwnVisit(crate::store::bypass_hash(visit)))));
     }
 
     /// A write to keep for replays on copies of the data (`replay_writes`): to a trusted change's
@@ -3635,6 +3652,8 @@ impl Runtime {
             Outcome::TimedOut => Ok((124, format!("timed out after {}s\n{}", job.seed.timeout_s, out.log))),
             Outcome::OutOfMemory => Ok((137, format!("ran out of memory ({} MiB)\n{}", job.seed.memory_mb, out.log))),
             Outcome::CouldntRun(c) => Err(c.into()),
+            // A seed has no run log, so no one can stop it this way.
+            Outcome::Stopped => Err(anyhow::anyhow!("the seed was stopped before it ended")),
         }
     }
 
