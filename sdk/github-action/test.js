@@ -25,7 +25,11 @@ function fakeFetch(values) {
       return b.identity === "idn_ci" && b.token === "the-oidc-token" ? json(200, { token: "rlt_workload", project: "prj_a" }) : json(401, { error: "no identity takes this token" });
     }
     if (auth !== "Bearer rlt_workload") return json(401, { error: "no token" });
-    if (u.pathname === "/v1/secrets/projects/prj_a/environments/staging/values") return json(200, { values, problems: [] });
+    if (u.pathname === "/v1/secrets/projects/prj_a/environments/staging/values") {
+      // A dynamic credential is issued only to a read without dynamic=false.
+      if (u.searchParams.get("dynamic") === "false") return json(200, { values, problems: [], dynamic: ["AWS_SESSION"] });
+      return json(200, { values: { ...values, AWS_SESSION: "fake-issued-session" }, problems: [], dynamic: [] });
+    }
     return json(404, { error: "no route" });
   };
   return { fetchFn, seen };
@@ -65,6 +69,11 @@ test("a job logs in with its OIDC token, masks every value and exports them", as
   for (const m of exported.matchAll(/^([A-Z_]+)<<(roll_[0-9a-f]+)\n([\s\S]*?)\n\2\n/gm)) parsed[m[1]] = m[3];
   assert.deepEqual(parsed, values);
   assert.match(fs.readFileSync(ghOut, "utf8"), /^keys<<(roll_[0-9a-f]+)\nDB_URL,PEM\n\1\n$/);
+  // A dynamic credential is left out and named (nothing would revoke it after the job), unless
+  // `dynamic: true` asks for it.
+  assert.match(printed, /left out, dynamic credentials \(dynamic: true reads them; each lives until its lease ends\): AWS_SESSION\n/);
+  assert.deepEqual(await run({ ...env, INPUT_DYNAMIC: "true", GITHUB_ENV: path.join(dir, "env-dynamic") }, out, fetchFn), ["AWS_SESSION", "DB_URL", "PEM"]);
+  assert.ok(printed.includes("::add-mask::fake-issued-session\n"));
   // A value whose name steers the runner's programs isn't exported (it'd reach every later step)
   // and is named, never shown, unless `allow` names it.
   const steering = { ...values, NODE_OPTIONS: "--require=/tmp/fake-evil.js", bash_env: "/tmp/fake-evil.sh" };
@@ -87,6 +96,22 @@ test("a job logs in with its OIDC token, masks every value and exports them", as
   // An identity that doesn't take the token: the job fails, saying why, with no value anywhere.
   const bad = { ...env, ACTIONS_ID_TOKEN_REQUEST_URL: "https://github.oidc/token", INPUT_IDENTITY: "idn_other" };
   await assert.rejects(run(bad, out, fetchFn), /no identity takes this token/);
+});
+
+test("a login answered with a redirect fails, and where it points gets nothing", async () => {
+  const seen = [];
+  const fetchFn = async (url, init = {}) => {
+    const u = new URL(url);
+    seen.push(`${u.host} ${init.redirect}`);
+    if (u.host === "github.oidc") return new Response(JSON.stringify({ value: "the-oidc-token" }));
+    // A proxy in front of roll sends the login on to another host.
+    if (u.host === "roll.test") return new Response(null, { status: 308, statusText: "Permanent Redirect", headers: { location: "https://elsewhere.test/v1/secrets/login" } });
+    return new Response(JSON.stringify({ token: "rlt_elsewhere" }));
+  };
+  const env = { "INPUT_API-URL": "https://roll.test", INPUT_IDENTITY: "idn_ci", INPUT_ENVIRONMENT: "staging", ACTIONS_ID_TOKEN_REQUEST_URL: "https://github.oidc/token", ACTIONS_ID_TOKEN_REQUEST_TOKEN: "gh-request", GITHUB_ENV: path.join(fs.mkdtempSync(path.join(os.tmpdir(), "roll-action-")), "env") };
+  await assert.rejects(run(env, { write: () => {} }, fetchFn), /roll answered 308 Permanent Redirect: a redirect is never followed/);
+  assert.deepEqual(seen, ["github.oidc undefined", "roll.test manual"], "nothing went to elsewhere.test");
+  await assert.rejects(run({ ...env, INPUT_IDENTITY: "", "INPUT_CLIENT-ID": "mcl_ci" }, { write: () => {} }, fetchFn), /a redirect is never followed/);
 });
 
 test("scan fails a change that adds a stored value, naming where and never the value", async () => {

@@ -76,6 +76,7 @@ resource "roll_secrets_sync" "github_org" {
   template    = "{{ENVIRONMENT}}__{{key}}"
 }
 
+# Into the state: never a dynamic credential (left out, named in dynamic_keys).
 data "roll_secrets_values" "production" {
   environment = "production"
 }

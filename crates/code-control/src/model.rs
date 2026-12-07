@@ -1387,13 +1387,18 @@ pub struct Origin {
     pub host: code_forge::HostKind,
     pub number: u64,
     pub url: Option<String>,
+    /// A change's: the account on the host that opened its merge request, as the host shows it
+    /// to people (never roll's own account there). It's a name on that host, not a roll user's,
+    /// and vouches for nothing in roll. `None` until the host names them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
 }
 
 impl Origin {
     /// A work item's `source` (`gitlab#12`) and URL.
     pub fn of_source(source: &str, url: Option<String>) -> Option<Origin> {
         let (host, number) = source.split_once('#')?;
-        Some(Origin { host: code_forge::HostKind::parse(host)?, number: number.parse().ok()?, url })
+        Some(Origin { host: code_forge::HostKind::parse(host)?, number: number.parse().ok()?, url, author: None })
     }
 }
 

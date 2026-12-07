@@ -33,6 +33,10 @@ inputs:
   audience:
     description: The OIDC token's audience (default the API's URL, as the identity expects).
     required: false
+  dynamic:
+    description: Read the folder's dynamic credentials too (true). Each read issues a new one, which nothing revokes when the job ends: it works until its lease's TTL. Without it they're left out and named.
+    required: false
+    default: "false"
   export:
     description: Export the values to the job's later steps as environment variables (true) or only to this step's outputs file (false).
     required: false

@@ -40,7 +40,8 @@ using var key = SealKey.Generate();
 v = await c.ResolveSealedAsync("production", "", "app:web", key);
 
 // Reload when the environment changes (a long poll: within a second or two); dynamic
-// credentials' leases are renewed meanwhile. Disposing it stops it.
+// credentials' leases are renewed meanwhile. Disposing it stops it. A change that doesn't resolve
+// (a link down for a moment) keeps the running values and is read again after a backoff.
 await using var w = c.Watch("production", new WatchOptions
 {
     OnChange = vals => Reload(vals.Values),
@@ -82,7 +83,7 @@ read longest ago goes).
 
 Errors are `RollSecretsException` (`Status`, `Code`: `forbidden`, `maker_unreachable`, `gone`,
 `approval_required`, `unresolved`…; the message is roll's `error`, else `<status> <reason>`); neither they
-nor `SecretValues.ToString()` hold a value (nor, for transit, a plaintext, ciphertext or signed
+nor `SecretValues.ToString()` (`Values{keys: […], problems: n, leases: n}`) hold a value (nor, for transit, a plaintext, ciphertext or signed
 input, nor `Totp.ToString()` its code), and `RollSecretsOptions` is a class whose `ToString()`
 doesn't print the token.
 

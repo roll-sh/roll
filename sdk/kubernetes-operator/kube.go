@@ -206,6 +206,9 @@ type rollStatus struct {
 	// RestartError is why they weren't (kept apart from Error, so an unchanged Secret still
 	// costs one digest per pass while a restart waits).
 	RestartError string `json:"restartError,omitempty"`
+	// DynamicKeys are the folder's keys left out of the Secret ("DB_URL,AWS_KEY"): dynamic
+	// credentials, never read by the operator (dynamic=false).
+	DynamicKeys string `json:"dynamicKeys,omitempty"`
 	// Conditions holds Ready (see ready).
 	Conditions []condition `json:"conditions,omitempty"`
 }

@@ -183,7 +183,7 @@ impl Client {
         if found.is_none() && read != Read::Atomic {
             return Err(ForgeError::TooMany(format!("more users match {name:?} than roll reads to find its own account")));
         }
-        let me = Me { name: found.as_ref().and_then(User::login).unwrap_or(name), id: Some(id.to_string()), product: None };
+        let me = Me { name: found.as_ref().and_then(User::login).unwrap_or(name), id: Some(id.to_string()), product: None, bot: false };
         let known = (me, found.map(|u| u.slug).filter(|s| !s.is_empty()));
         *self.me.lock().expect("me") = Some(known.clone());
         Ok(known)
