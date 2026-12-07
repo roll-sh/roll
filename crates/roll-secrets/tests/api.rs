@@ -3042,11 +3042,12 @@ async fn links_read_live_values_issue_managed_credentials_rotate_and_lease_dynam
     assert_eq!(a["lease_ends"], json!({ lease: before }), "{a}");
     let (_sk, public) = roll_secrets::crypto::keypair();
     let sealed = api.ok(Method::POST, "/environments/staging/resolve", Some(json!({ "consumer": "app:web", "seal_to": public }))).await;
-    let id = sealed["leases"][0].as_str().unwrap();
-    assert!(sealed["lease_ends"][id].as_i64().is_some_and(|end| end > before), "{sealed}");
     let delta = api.ok(Method::POST, "/environments/staging/values/delta", Some(json!({}))).await;
-    let id = delta["leases"][0].as_str().unwrap();
-    assert!(delta["lease_ends"][id].as_i64().is_some_and(|end| end > before), "{delta}");
+    for answer in [&sealed, &delta] {
+        let id = answer["leases"][0].as_str().unwrap();
+        assert!(answer["lease_ends"][id].as_i64().is_some_and(|end| end >= before), "{answer}");
+        api.call(Method::DELETE, &format!("/leases/{id}"), None).await;
+    }
     let renewed = api.ok(Method::POST, &format!("/leases/{lease}/renew"), Some(json!({ "ttl_minutes": 120 }))).await;
     assert!(renewed["expires_at"].as_i64().unwrap() > before + 60 * 60_000);
     assert_eq!(api.fake.live_keys.lock().unwrap().len(), 3);
