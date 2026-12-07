@@ -1719,7 +1719,20 @@ impl Access {
         tokio::spawn(async move {
             match chat.post(install.clone(), channel.clone(), a.clone()).await {
                 Ok(ts) => {
-                    let _ = tokio::task::spawn_blocking(move || me.store.set_approval_chat(&a.id, &serde_json::json!({ "install": install, "channel": channel, "ts": ts }))).await;
+                    // A change while the post was on its way found no card to edit ([`Access::changed`]
+                    // reads the reference stored here): once it's stored, the card catches up.
+                    let (m, id) = (me.clone(), a.id.clone());
+                    let now = tokio::task::spawn_blocking(move || {
+                        m.store.set_approval_chat(&id, &serde_json::json!({ "install": install, "channel": channel, "ts": ts }))?;
+                        m.store.approval(&id)
+                    })
+                    .await;
+                    match now {
+                        Ok(Ok(now)) if (&now.state, &now.approved_by) != (&a.state, &a.approved_by) => me.changed(&now),
+                        Ok(Ok(_)) => {}
+                        Ok(Err(e)) => tracing::warn!(error = %e, "keeping an approval's chat card"),
+                        Err(e) => tracing::warn!(error = %e, "keeping an approval's chat card"),
+                    }
                 }
                 Err(e) => tracing::warn!(error = %e, "posting an approval to chat"),
             }

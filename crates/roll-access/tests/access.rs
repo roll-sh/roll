@@ -988,14 +988,24 @@ async fn a_token_never_makes_a_stronger_one() {
     }
 }
 
-/// Records what would be posted to chat.
-#[derive(Default)]
-struct FakeChat(std::sync::Mutex<Vec<String>>);
+/// Records what would be posted to chat. A post answers once `posted` lets it, as a slow chat
+/// API would: until then roll has no reference to the message.
+struct FakeChat(std::sync::Mutex<Vec<String>>, Arc<tokio::sync::Semaphore>);
+
+impl Default for FakeChat {
+    fn default() -> Self {
+        FakeChat(Default::default(), Arc::new(tokio::sync::Semaphore::new(0)))
+    }
+}
 
 impl roll_access::ApprovalChat for FakeChat {
     fn post(&self, install: String, channel: String, a: roll_access::store::Approval) -> futures::future::BoxFuture<'static, Result<String, String>> {
         self.0.lock().unwrap().push(format!("post {install} {channel} {} {}", a.id, a.state));
-        Box::pin(async { Ok("1700.1".to_string()) })
+        let posted = self.1.clone();
+        Box::pin(async move {
+            posted.acquire().await.unwrap().forget();
+            Ok("1700.1".to_string())
+        })
     }
     fn update(&self, install: String, channel: String, ts: String, a: roll_access::store::Approval) -> futures::future::BoxFuture<'static, Result<(), String>> {
         self.0.lock().unwrap().push(format!("update {install} {channel} {ts} {} {}", a.id, a.state));
@@ -1009,7 +1019,7 @@ impl roll_access::ApprovalChat for FakeChat {
 
 /// With approvals going to a chat channel, a new approval is posted there; a press from another
 /// workspace, or from someone the operator didn't name, decides nothing; an approver's decides
-/// it, and the card follows.
+/// it, and the card follows, even when it was decided before the chat API answered the post.
 #[tokio::test(flavor = "multi_thread")]
 async fn approvals_are_posted_to_chat_and_decided_there() {
     let d = Daemon::new(50);
@@ -1040,8 +1050,14 @@ async fn approvals_are_posted_to_chat_and_decided_there() {
     assert!(other.is_err());
     let stranger = d.access.decide_from_chat(id.clone(), true, "slack:U2".into(), "chi_a".into()).await;
     assert!(stranger.is_err(), "only the approvers the operator named decide");
+    // Decided while the post is still on its way (its card edit, in the background, finds no
+    // message yet): the card catches up once the post answers.
     d.access.decide_from_chat(id.clone(), true, "slack:U1".into(), "chi_a".into()).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    chat.1.add_permits(1);
     seen(format!("update chi_a C9 1700.1 {id} approved")).await;
+    // From here on posts answer at once.
+    chat.1.add_permits(1_000);
     let (_, a) = d.call(OPERATOR, Method::GET, &format!("/v1/access/approvals/{id}"), None).await;
     assert_eq!((a["state"].as_str(), a["decided_by"].as_str()), (Some("approved"), Some("slack:U1")));
 
@@ -3850,9 +3866,10 @@ async fn the_token_list_pages_and_searches_on_the_server() {
     for _ in 0..2 {
         assert_eq!(d.call(&token, Method::DELETE, "/v1/projects/pa", None).await.0, StatusCode::FORBIDDEN);
     }
-    let log = d.audit_until(&format!("/v1/access/audit?grant={id}"), |l| l.as_array().is_some_and(|a| a.len() >= 5)).await;
-    let count = |d: &str| log.as_array().unwrap().iter().filter(|e| e["decision"] == d && matches!(e["source"].as_str(), Some("api" | "mcp"))).count() as i64;
-    let audited = json!({ "allowed": count("allow"), "denied": count("deny"), "asked": 0 });
+    // The token's own requests, not a row count: its creation is in the log too.
+    let count = |log: &Value, d: &str| log.as_array().map_or(0, |a| a.iter().filter(|e| e["decision"] == d && matches!(e["source"].as_str(), Some("api" | "mcp"))).count() as i64);
+    let log = d.audit_until(&format!("/v1/access/audit?grant={id}"), |l| (count(l, "allow"), count(l, "deny")) == (3, 2)).await;
+    let audited = json!({ "allowed": count(&log, "allow"), "denied": count(&log, "deny"), "asked": 0 });
     assert_eq!(audited, json!({ "allowed": 3, "denied": 2, "asked": 0 }), "{log}");
     let mut listed = Value::Null;
     for _ in 0..50 {
@@ -5912,11 +5929,13 @@ async fn a_missed_access_review_suspends_the_token_with_an_alert() {
     let before = d.call(OPERATOR, Method::GET, &format!("/v1/access/tokens/{id}"), None).await.1["reviewed_at"].as_i64().unwrap();
     std::thread::sleep(std::time::Duration::from_millis(5));
     let (s, g) = d.as_user("usr_sam", Method::POST, &format!("/v1/access/tokens/{id}/confirm"), None).await;
-    assert!(s == StatusCode::OK && g["reviewed_at"].as_i64().unwrap() > before, "{g}");
-    assert_eq!(d.access.review_scan_at(now + 4 * day + 1000).unwrap(), (1, 0));
+    let confirmed = g["reviewed_at"].as_i64().unwrap();
+    assert!(s == StatusCode::OK && confirmed > before, "{g}");
+    // From when it was confirmed, not `now`: a loaded run takes seconds to get here.
+    assert_eq!(d.access.review_scan_at(confirmed + 4 * day + 1000).unwrap(), (1, 0));
 
     // Missed: past due and the grace (a day), it's suspended, not revoked, and the alerts say so.
-    assert_eq!(d.access.review_scan_at(now + 5 * day + 1000).unwrap(), (0, 1));
+    assert_eq!(d.access.review_scan_at(confirmed + 5 * day + 1000).unwrap(), (0, 1));
     let (s, refused) = d.call(&tok, Method::GET, "/v1/projects", None).await;
     assert_eq!((s, &refused["why"]), (StatusCode::UNAUTHORIZED, &json!("review_missed")), "{refused}");
     let (_, ops) = d.call(OPERATOR, Method::GET, "/v1/access/alerts?after=0", None).await;
