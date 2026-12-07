@@ -1978,10 +1978,22 @@ Ranked; the top item is in progress. Updated as work lands (the watchdog reads t
 
 Working order (2026-12-07; the product review's gaps, ~/.local/share/roll-review/search/product-review-2026-11-30.md
 on the watchdog's machine, are folded in):
-- **the size ceiling's runs on S3 and with several shards and tenants** (gap 5), and #1677's
-  before/after rerun on its final version, when the disk allows; then bulk preparation on a
-  pool of its own if a sliced search (`function_score`, several shards) shows it queueing
-  behind bulk work (#1888's leftover);
+- **what the size ceiling's scale runs found** (gap 5; [benchmarks, "The scale runs"](../benchmarks/search.md#the-scale-runs-2026-12-07)):
+  - one merge whose memory reservation fills the node's merge memory (an eighth of the node's
+    budget, 512 MiB in an 8 GiB container) runs alone, and every other merge waits for it.
+    At 34,000 docs/s a shard went from 35 to 305 segments in 55 s, and a top-10 match went from
+    6 to 36 ms. Fix: let small pool merges start beside a large one (cap one merge's share of
+    the limit, BP's budget with it, or keep room for small merges), with a `merge::budget`
+    test: a reservation that fills the limit, and a small merge that still starts;
+  - a cluster on the fleet runs one write at a time, so one tenant alone indexed 47,000 docs/s
+    with half the node idle (four tenants together: 24,000 each, fairly shared). Whether a
+    cluster's write pool should follow its plan or the node's idle CPU is a pricing and
+    fairness call (the user's);
+  - a 4-shard top-10 search at full indexing speed takes twice a 1-shard one (p99 80 against
+    46 ms; the same at 20,000 docs/s). Measure the search pool's queue time there. Give bulk
+    preparation a pool of its own if the slices queue behind it (#1888's leftover);
+  - the runs on S3 (the cold start at 4–10 GiB, the takeover download) wait for S3 credentials
+    on the benchmark host (`ROLL_E2E_S3_BUCKET`); a local MinIO doesn't stand in for them;
 - what roll streams into search (#2063, gap 11) leaves: waking a sleeping cluster when its
   topic has records past the cursor (plan: at unload the control plane records each stream
   connector's stream, topic and cursor in the catalog; the job-wake sweep asks roll streams for
@@ -2017,6 +2029,9 @@ on the watchdog's machine, are folded in):
   LOW-5 (a drop recorded in the index's metadata), #1632's mapping cache rebuilt on every state
   change, and clusters an older roll gave hidden `.kibana*` indices (compatibility.md's OSD
   section has the one-line fix; roll can't tell which it hid itself).
+
+Landed 2026-12-07: the size ceiling's runs with several shards and tenants and #1677's rerun on
+its final version (benchmarks, "The scale runs"; `search-dev --tenants`).
 
 Landed 2026-12-05 to 07: searches ahead of bulk work (#1888, gap 5: scheduled refreshes on
 threads of their own, `_bulk` off the reactor, writes holding at most half the node's slots; a

@@ -10,7 +10,8 @@ env: URL (http://127.0.0.1:59322), WORKERS (8 bulk clients), BULK (5000 document
 (documents a second across the clients; 0: as fast as the server takes them), PRELOAD (documents
 indexed and force-merged first: 2,000,000), IDLE_S (10), BUSY_S (30), PROBE_HZ (5), REFRESH
 (`index.refresh_interval`: 1s), EXT_REFRESH_S (0: an extra client refreshes the index every so
-many seconds, as a background refresh would).
+many seconds, as a background refresh would), SHARDS (the index's primary shards: 1; a search
+of several fans out onto the node's search pool, which bulk preparation also uses).
 
 The documents and the mapping are scripts/bench-search-size.py's access log.
 """
@@ -32,6 +33,7 @@ BUSY_S = float(os.environ.get("BUSY_S", "30"))
 PROBE_HZ = float(os.environ.get("PROBE_HZ", "5"))
 REFRESH = os.environ.get("REFRESH", "1s")
 EXT_REFRESH_S = float(os.environ.get("EXT_REFRESH_S", "0"))
+SHARDS = int(os.environ.get("SHARDS", "1"))
 INDEX = "busy"
 QUERY = json.dumps({"query": {"match": {"message": "POST /cart 503"}}, "size": 10})
 
@@ -110,10 +112,11 @@ def main(out, label):
     req(conn, "DELETE", f"/{INDEX}")
     m = json.loads(json.dumps(size.MAPPING))
     m["settings"]["index.refresh_interval"] = REFRESH
+    m["settings"]["index.number_of_shards"] = SHARDS
     st, b = req(conn, "PUT", f"/{INDEX}", json.dumps(m))
     assert st == 200, b
     load = lambda: float(open("/proc/loadavg").read().split()[0])
-    res = {"label": label, "rate": RATE, "refresh": REFRESH, "ext_refresh_s": EXT_REFRESH_S, "load_start": load()}
+    res = {"label": label, "shards": SHARDS, "rate": RATE, "refresh": REFRESH, "ext_refresh_s": EXT_REFRESH_S, "load_start": load()}
     n, s = bulk_phase(0, 600, PRELOAD)
     req(conn, "POST", f"/{INDEX}/_refresh")
     req(conn, "POST", f"/{INDEX}/_forcemerge?max_num_segments=1")
