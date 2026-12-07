@@ -9,7 +9,7 @@ import { withSession } from "./code-token";
 import { noteRefusal } from "./elevation-offer";
 import { viaEarly } from "./prefetch";
 import { reaching } from "./reach";
-import { apiHeaders, onApiStatus, ROLL_API } from "./roll-api";
+import { apiHeaders, onApiStatus, apiUrl, ROLL_API } from "./roll-api";
 
 /** An answer that isn't 2xx: the API's `error`, its `code` (`approval_required`, `stale`, `conflict`…) and the status. */
 export class SecretsError extends Error {
@@ -54,7 +54,7 @@ export const earlyKey = (path: string) => `${ROLL_API}${path}|${JSON.stringify(a
 // `quiet`: started early, so it never asks for sign-in itself.
 export async function send<T>(method: string, path: string, body?: unknown, quiet = false): Promise<T> {
   const res = await reaching(fetch(
-    `${ROLL_API}${path}`,
+    apiUrl(path),
     withSession({
       method,
       headers: apiHeaders(body),

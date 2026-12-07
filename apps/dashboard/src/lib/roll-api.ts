@@ -10,6 +10,9 @@ import { noteRefusal } from "./elevation-offer";
 /** The API as browsers reach it (`VITE_ROLL_API`, built in), and the server's default. */
 export const ROLL_API = import.meta.env?.VITE_ROLL_API ?? "http://127.0.0.1:7070";
 
+/** A route of roll's API as a URL, its path checked (`apiPath`: no `.`/`..` segment from an id). */
+export const apiUrl = (path: string) => `${ROLL_API}${apiPath(path)}`;
+
 /** rolld as the server reaches it: `ROLL_API_URL` at runtime, else the public address. Server code only. */
 export const serverApi = () => process.env.ROLL_API_URL ?? ROLL_API;
 
@@ -188,7 +191,7 @@ async function answerOnce<T>(method: string, path: string, body?: unknown, heade
   let res: Response;
   try {
     res = await reaching(fetch(
-      `${ROLL_API}${apiPath(path)}`,
+      apiUrl(path),
       withSession({
         method,
         headers: headers ? { ...apiHeaders(body), ...headers } : apiHeaders(body),
