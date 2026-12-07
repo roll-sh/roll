@@ -8065,6 +8065,9 @@ struct HashJoinNode {
     outer_tuples: Option<HashTuples>,
     /// `msim` or `outer_tuples` may be set: the probe's per-row work for them.
     rare: bool,
+    /// The vector of the outer row the probe last finished with, while a batch's outer
+    /// rows are read from its file: the next one is decoded into it (`next_outer`).
+    spare: Row,
     /// The planner's estimate of the inner side (rows, width), which sizes PostgreSQL's
     /// table: a planned hash join's table is modelled (`hashjoin`), and batched past
     /// hash_mem.
@@ -8280,6 +8283,7 @@ impl HashJoinNode {
             merge_end: None,
             outer_tuples: None,
             rare: meta.method == Some(crate::sql::plan::JoinMethod::Merge),
+            spare: Vec::new(),
             merge_ended: false,
             inner_est: meta.hash_inner.filter(|_| meta.method != Some(crate::sql::plan::JoinMethod::Merge)),
             msim: (meta.method == Some(crate::sql::plan::JoinMethod::Merge)
@@ -8976,8 +8980,10 @@ impl HashJoinNode {
                 (r, h, None)
             } else {
                 let Some(rd) = b.outer.as_mut() else { return Ok(None) };
-                match b.hj.read(rd)? {
-                    Some((h, len, r)) => (r, h, Some(len as i64)),
+                // (Into the vector of the outer row the probe finished, `spare`.)
+                let mut r = std::mem::take(&mut self.spare);
+                match b.hj.read_into(rd, &mut r)? {
+                    Some((h, len)) => (r, h, Some(len as i64)),
                     None => return Ok(None),
                 }
             };
@@ -9342,6 +9348,9 @@ impl HashJoinNode {
                     JoinKind::Anti => return Ok(Some(Item::Row(l, level))),
                     _ => {}
                 }
+            }
+            if self.batching.as_ref().is_some_and(|b| b.outer.is_some()) {
+                self.spare = l;
             }
         }
     }
