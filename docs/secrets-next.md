@@ -4,6 +4,47 @@ The ranked work list and the log of roll secrets' review rounds. It's internal: 
 
 ## Next
 
+**State, 2026-12-07 14:05 CET.** The seventy-fourth review (the runtime surfaces) is done, and every finding from it is fixed on main. Landed since #2116, each with main's CI green:
+- #2121, security (the 74th's client and integration items):
+  - the CSI provider's strict read and the GitHub Action follow no redirect;
+  - the operator, the Action (unless `dynamic: true`) and `data.roll_secrets_values` leave dynamic keys out and name them;
+  - all six clients' watches retry a change that didn't resolve;
+  - the TypeScript client has a request timeout;
+  - Go logins can opt in to plain http;
+  - .NET's `ToString` prints counts;
+  - a box's `v` is compared as an integer;
+  - Python and Ruby keep one connection per client (TLS reads: 3.7 to 0.49 ms in Python, 6.8 to 0.31 ms in Ruby, on loopback).
+- #2135, security (the 74th's CLI items):
+  - every client the CLI builds follows no redirect (a unit test fails on any other constructor);
+  - `roll.toml` entries with control or bidi characters are ignored and everything printed from it is escaped;
+  - `roll ssh` removes its key on SIGINT, SIGTERM and SIGHUP (and Windows console events);
+  - the steering list gains `PS0`, zsh's prompts, `GLIBC_TUNABLES`, `FCEDIT` and `KUBECTL_EXTERNAL_DIFF`, matched in any case;
+  - `roll run` warns of leases nothing renews, `--watch` revokes replaced and last leases (`--keep-leases`);
+  - inherited `roll://` variables resolve;
+  - the CLI's references parse with the shared exact rule.
+- From the other threads: roll apps adds the same shell and loader names to its build-argument list (`steers_a_process`), keeping its own list.
+
+In flight: rotating a project's data key (the 73rd's §3.1; its work is backed up on `wip/secrets-rotate-data-key`). FIPS past step 1 waits on the user's four decisions:
+- MD5 and SHA-1 for non-security uses;
+- argon2 or PBKDF2;
+- Ed25519 or P-256;
+- the P-256 sealed box in all six clients at once.
+
+Ranked next:
+1. Land data-key rotation.
+2. Lease expiry in the values answer (the 74th's gap 1): `lease_ends` per lease, renewal at two thirds of the remaining life with backoff, in `roll run --watch`, the six clients and the Lambda extension (one round trip less per lease at a cold start); and revoking on stop in the clients' watches (gap 2, opt-in `revokeOnStop`).
+3. The seventy-fifth review (cold, read only). Candidates with no cold read lately: the dashboard's secrets pages since #2034; syncs and their platforms; links' providers in rolld.
+4. Rewriting other products' sealed data after a deployment-key rotation (apps variables, TOTP and SSO seeds, reviewer keys), so `_PREVIOUS` can go once roll secrets says `resealed: all`.
+5. Follow-ups:
+   - other registrations made as `operator`;
+   - GitHub App pushes to repos not linked to a secrets project;
+   - a Health warning for loose GitHub identities;
+   - .NET's handler.
+6. The 65th's remaining gaps:
+   - transit RSA and ECDSA P-256 keys and `auto_rotate_period`;
+   - renewing a root CA.
+7. FIPS past step 1, once the user decides.
+
 **State, 2026-12-07 08:50 CET.** The seventy-third review is done, and every finding from it is fixed on main. Landed since #2072, each with main's CI green:
 - #2080 (the 69th's §11): Home's Health is kept per project until its change number or audit head moves (at most 60 s), filtered for each caller after the cache; `missing` takes one view per (environment, folder); reads no longer make notification subscriptions due (`audit_heads.event_seq`); a sink waits out `Retry-After` (capped at the backoff's hour). The operator's Home on 200 fake projects: 1.23 s every load before, 7.9 ms after the first.
 - #2087: `Secrets::delete_keys_as_maker`, named keys out of a folder as their stored maker may now, for roll apps' moved services (#2097 uses it).
