@@ -17,7 +17,7 @@
 use crate::isolation::Couldnt;
 use code_control::About;
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -25,9 +25,11 @@ use std::time::{Duration, Instant};
 /// otherwise: the public ones CI images come from.
 pub const DEFAULT_REGISTRIES: [&str; 10] = ["docker.io", "ghcr.io", "quay.io", "gcr.io", "*.gcr.io", "*.pkg.dev", "public.ecr.aws", "mcr.microsoft.com", "registry.gitlab.com", "registry.k8s.io"];
 
-/// How long a registry's answer stands before it's asked again (a tag can move).
+/// How long a registry's answer stands before it's asked again (a tag can move): after it,
+/// checks go by the answer while the registry is asked in the background.
 const FRESH: Duration = Duration::from_secs(300);
-/// How long an answer still stands while its registry can't be reached or errors.
+/// How long an answer stands at most, the registry unreachable or erroring meanwhile: after it, a
+/// check waits for the registry's answer.
 const STALE: Duration = Duration::from_secs(24 * 3600);
 /// Answers kept at most.
 const CACHE_MAX: usize = 4096;
@@ -181,6 +183,8 @@ pub struct Images {
     client: reqwest::Client,
     /// Reference → (digest, when the registry said it).
     answers: Mutex<HashMap<String, (String, Instant)>>,
+    /// References whose registry is being asked again in the background.
+    asking: Mutex<HashSet<String>>,
 }
 
 static IMAGES: std::sync::OnceLock<Arc<Images>> = std::sync::OnceLock::new();
@@ -204,7 +208,7 @@ impl Images {
         if !allow_private {
             b = b.dns_resolver(roll_net::PublicOnly);
         }
-        Ok(Images { registries, allow_private, client: b.build()?, answers: Mutex::new(HashMap::new()) })
+        Ok(Images { registries, allow_private, client: b.build()?, answers: Mutex::new(HashMap::new()), asking: Mutex::new(HashSet::new()) })
     }
 
     /// `ROLL_CODE_RUNNER_REGISTRIES` (hosts, `*.suffix`es, or `public`; the defaults are
@@ -241,7 +245,7 @@ impl Images {
     /// this node pulls from, is on a private address, redirects, or doesn't give the image without
     /// credentials. A registry that can't be reached or errors is roll's, unless it answered
     /// within the last day.
-    pub async fn pin(&self, image: &str) -> Result<String, Couldnt> {
+    pub async fn pin(self: &Arc<Self>, image: &str) -> Result<String, Couldnt> {
         let spec = |why: String| Couldnt::spec(About::Image, why);
         let r = Reference::parse(image.trim()).ok_or_else(|| spec(format!("{image:?} isn't an image reference (lowercase name[:tag][@sha256:digest])")))?;
         if !self.registries.allows(&r.domain) {
@@ -249,35 +253,53 @@ impl Images {
         }
         let key = r.key();
         let known = self.answers.lock().get(&key).cloned();
-        if let Some((d, at)) = &known
-            && at.elapsed() < FRESH
-        {
-            return Ok(r.pinned(d));
+        match known {
+            Some((d, at)) if at.elapsed() < FRESH => return Ok(r.pinned(&d)),
+            // Older: this check goes by it while the registry is asked again (once per reference
+            // at a time), so no check waits on a registry that has answered before.
+            Some((d, at)) if at.elapsed() < STALE => {
+                if self.asking.lock().insert(key.clone()) {
+                    let (images, again) = (self.clone(), r.clone());
+                    tokio::spawn(async move {
+                        let key = again.key();
+                        match images.resolve(&again).await {
+                            Ok(d) => images.keep(key.clone(), d),
+                            // Refused now: the next check is refused too.
+                            Err(Unresolved::Refused(_)) => {
+                                images.answers.lock().remove(&key);
+                            }
+                            Err(Unresolved::Failed(why)) => tracing::warn!(image = %key, why = %why, "roll CI: an image's registry didn't answer; its answer from {} s ago stands", at.elapsed().as_secs()),
+                        }
+                        images.asking.lock().remove(&key);
+                    });
+                }
+                return Ok(r.pinned(&d));
+            }
+            _ => {}
         }
         match self.resolve(&r).await {
             Ok(d) => {
-                let mut a = self.answers.lock();
-                if a.len() >= CACHE_MAX && !a.contains_key(&key) {
-                    let oldest = a.iter().min_by_key(|(_, (_, at))| *at).map(|(k, _)| k.clone());
-                    if let Some(k) = oldest {
-                        a.remove(&k);
-                    }
-                }
-                a.insert(key, (d.clone(), Instant::now()));
+                self.keep(key, d.clone());
                 Ok(r.pinned(&d))
             }
             Err(Unresolved::Refused(why)) => {
                 self.answers.lock().remove(&key);
                 Err(spec(format!("{image}: {why}")))
             }
-            Err(Unresolved::Failed(why)) => match known {
-                Some((d, at)) if at.elapsed() < STALE => {
-                    tracing::warn!(image, why = %why, "roll CI: an image's registry didn't answer; using its answer from {} s ago", at.elapsed().as_secs());
-                    Ok(r.pinned(&d))
-                }
-                _ => Err(Couldnt::roll(format!("resolving {image}: {why}"))),
-            },
+            Err(Unresolved::Failed(why)) => Err(Couldnt::roll(format!("resolving {image}: {why}"))),
         }
+    }
+
+    /// A registry's answer, kept: the oldest goes when [`CACHE_MAX`] are.
+    fn keep(&self, key: String, digest: String) {
+        let mut a = self.answers.lock();
+        if a.len() >= CACHE_MAX && !a.contains_key(&key) {
+            let oldest = a.iter().min_by_key(|(_, (_, at))| *at).map(|(k, _)| k.clone());
+            if let Some(k) = oldest {
+                a.remove(&k);
+            }
+        }
+        a.insert(key, (digest, Instant::now()));
     }
 
     /// Where the registry's API is: HTTPS, never a private address (unless development allows

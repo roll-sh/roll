@@ -1176,7 +1176,7 @@ async fn measure_image_resolution() {
     for image in [IMAGE, "node:22-bookworm-slim", "rust:1", "ghcr.io/astral-sh/uv:latest"] {
         let mut first = Vec::new();
         for _ in 0..5 {
-            let images = Images::new(Registries::Listed(code_preview::images::DEFAULT_REGISTRIES.map(String::from).to_vec()), false).unwrap();
+            let images = Arc::new(Images::new(Registries::Listed(code_preview::images::DEFAULT_REGISTRIES.map(String::from).to_vec()), false).unwrap());
             let t = Instant::now();
             images.pin(image).await.unwrap();
             first.push(t.elapsed());

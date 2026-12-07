@@ -288,10 +288,11 @@ dial. So a check never runs its `image` by name (`code_preview::images`, `Images
    it, whoever pulled it, it is exactly what the registry gives anyone, and its layers are
    reused. When the node doesn't have it, Docker pulls that digest.
 
-An answer stands for 5 minutes per reference, so a tag that moves is followed within 5 minutes
-(before, a tag pulled once stayed as it was). While a registry can't be reached
-or errors, its last answer stands for up to a day. So a warm check pays nothing for this, and a
-node's first check of an image pays one or two small requests.
+An answer stands for 5 minutes per reference. After that, checks go by it while roll asks the
+registry again in the background, so a tag that moves is followed within minutes (before, a tag
+pulled once stayed as it was), and no check waits on a registry that has answered before. While
+a registry can't be reached or errors, its last answer stands for up to a day. So only a node's
+first check of an image pays for this: one or two small requests ([Measured](#measured)).
 
 Refused, as the table's (`Spec`, `Image`): a name that isn't one, a registry the node doesn't
 pull from, one on (or resolving to) a private address, one that redirects, and an image the
@@ -531,3 +532,25 @@ them, in `node:22-bookworm-slim`, on 8 successive landings, each checked cold an
 
 The first warm run builds everything, as a cold one does (9.5 s here). Load moves times by 2–4×
 between runs on this machine: compare the arms within one run.
+
+**What resolving images costs** ([Images](#images)), on ai-server, 2026-12-07 around 14:30, load
+21–25, Docker 29.9 with runc, debug build. One lane job ran `measure_cold_and_warm`
+(`MEASURE_ROUNDS=10`) twice: first with checks run by name and the host probe off, as before
+(two revert patches applied), then as shipped. Then it ran `measure_image_resolution`:
+
+| | before | after |
+|---|---|---|
+| a warm check's first output (n = 10 each) | 413 ms (376–440) | 415 ms (362–579) |
+| a cold check's first output (n = 10 each) | 431 ms (366–452) | 395 ms (362–505) |
+| preparing a warm check (n = 91 each) | 105 ms | 110 ms |
+
+| resolving an image | a node's first check of it (n = 5) | every other check |
+|---|---|---|
+| `busybox:1.37@sha256:…` (Docker Hub) | 621 ms (615–684) | 8 µs |
+| `node:22-bookworm-slim`, `rust:1` (Docker Hub) | 622–624 ms | 5–6 µs |
+| `ghcr.io/astral-sh/uv:latest` | 451 ms (434–477) | 13 µs |
+
+A warm check costs the same: within the noise, the answer is kept, and asking the registry again
+after 5 minutes happens beside the checks. A node's first check of an image pays one anonymous
+token and one `HEAD`, about 0.6 s to Docker Hub from here. An image the node doesn't have is
+pulled as before, by digest. Nothing is pulled again for a check that has the image.
