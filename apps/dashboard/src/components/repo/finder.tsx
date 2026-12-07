@@ -2,6 +2,7 @@ import { File, Keyboard, Search } from "lucide-react";
 import { useNavigate } from "@tanstack/react-router";
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { codeApi, isNotFound } from "@/lib/code-api";
+import { useModal } from "../use-modal";
 import { Connecting } from "../ui";
 
 const MAX_RESULTS = 50;
@@ -148,12 +149,16 @@ export function RepoKeys({ repo, defaultRev, children }: { repo: string; default
 
 /** `?`: the keys this page takes. */
 function KeysSheet({ onClose }: { onClose: () => void }) {
+  const panel = useRef<HTMLDivElement>(null);
+  useModal(panel, onClose);
   return (
     <div
+      ref={panel}
+      tabIndex={-1}
       role="dialog"
       aria-modal="true"
       aria-label="Keyboard shortcuts"
-      className="fixed inset-0 z-50 flex items-start justify-center bg-black/60 px-4 pt-[14vh] backdrop-blur-sm"
+      className="fixed inset-0 z-50 flex items-start justify-center bg-(--scrim) px-4 pt-[14vh] outline-none backdrop-blur-sm"
       onMouseDown={(e) => e.target === e.currentTarget && onClose()}
     >
       <div className="rise w-full max-w-sm overflow-hidden rounded-xl border border-line bg-panel">
@@ -256,9 +261,17 @@ function Finder({ repo, rev, onClose }: { repo: string; rev: string; onClose: ()
     [onClose, repo, rev, navigate],
   );
 
+  const panel = useRef<HTMLDivElement>(null);
+  useModal(panel, onClose);
+
   return (
     <div
-      className="fixed inset-0 z-50 flex items-start justify-center bg-black/60 px-4 pt-[14vh] backdrop-blur-sm"
+      ref={panel}
+      tabIndex={-1}
+      role="dialog"
+      aria-modal="true"
+      aria-label="Go to file"
+      className="fixed inset-0 z-50 flex items-start justify-center bg-(--scrim) px-4 pt-[14vh] outline-none backdrop-blur-sm"
       onMouseDown={(e) => e.target === e.currentTarget && onClose()}
     >
       <div className="rise w-full max-w-xl overflow-hidden rounded-xl border border-line bg-panel">
