@@ -1989,9 +1989,6 @@ on the watchdog's machine, are folded in):
     with half the node idle (four tenants together: 24,000 each, fairly shared). Whether a
     cluster's write pool should follow its plan or the node's idle CPU is a pricing and
     fairness call (the user's);
-  - a 4-shard top-10 search at full indexing speed takes twice a 1-shard one (p99 80 against
-    46 ms; the same at 20,000 docs/s). Measure the search pool's queue time there. Give bulk
-    preparation a pool of its own if the slices queue behind it (#1888's leftover);
   - the runs on S3 (the cold start at 4–10 GiB, the takeover download) wait for S3 credentials
     on the benchmark host (`ROLL_E2E_S3_BUCKET`); a local MinIO doesn't stand in for them;
 - what roll streams into search (#2063, gap 11) leaves: waking a sleeping cluster when its
@@ -2031,7 +2028,10 @@ on the watchdog's machine, are folded in):
   section has the one-line fix; roll can't tell which it hid itself).
 
 Landed 2026-12-07: the size ceiling's runs with several shards and tenants and #1677's rerun on
-its final version (benchmarks, "The scale runs"; `search-dev --tenants`).
+its final version (benchmarks, "The scale runs"; `search-dev --tenants`); searches first on the
+search pool (#1888's leftover: a 4-shard search's shards waited 36–54 ms there behind `_bulk`'s
+work, now about 6 ms; the pool's queue time is counted by kind; benchmarks, "Searches first on
+the pool").
 
 Landed 2026-12-05 to 07: searches ahead of bulk work (#1888, gap 5: scheduled refreshes on
 threads of their own, `_bulk` off the reactor, writes holding at most half the node's slots; a
