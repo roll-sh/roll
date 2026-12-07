@@ -693,21 +693,25 @@ pub fn clean(bytes: &[u8], origin: Option<&str>, canvas: bool) -> Result<String,
         }
     }
     // The last so many of each kind of line: the earliest go.
-    let kinds: [(usize, fn(&Event) -> bool); 3] = [(LOG_ERRORS, |e| matches!(e, Event::Error { .. })), (LOG_CONSOLE, |e| matches!(e, Event::Console { .. })), (LOG_NAVS, |e| matches!(e, Event::Nav { .. }))];
-    for (most, of) in kinds {
-        let n = rec.events.iter().zip(&keep).filter(|(e, k)| **k && of(e)).count();
-        let mut over = n.saturating_sub(most);
-        for (e, k) in rec.events.iter().zip(keep.iter_mut()) {
-            if over > 0 && *k && of(e) {
-                *k = false;
-                over -= 1;
-            }
-        }
-    }
+    keep_last(&rec.events, &mut keep, LOG_ERRORS, |e| matches!(e, Event::Error { .. }));
+    keep_last(&rec.events, &mut keep, LOG_CONSOLE, |e| matches!(e, Event::Console { .. }));
+    keep_last(&rec.events, &mut keep, LOG_NAVS, |e| matches!(e, Event::Nav { .. }));
     let mut keep = keep.into_iter();
     rec.events.retain(|_| keep.next().unwrap_or(false));
     rec.pictures = listed.list;
     serde_json::to_string(&rec).map_err(|e| e.to_string())
+}
+
+/// Of the events `of` picks that are kept, the last `most` only: the earliest go.
+fn keep_last(events: &[Event], keep: &mut [bool], most: usize, of: impl Fn(&Event) -> bool) {
+    let n = events.iter().zip(keep.iter()).filter(|(e, k)| **k && of(e)).count();
+    let mut over = n.saturating_sub(most);
+    for (e, k) in events.iter().zip(keep.iter_mut()) {
+        if over > 0 && *k && of(e) {
+            *k = false;
+            over -= 1;
+        }
+    }
 }
 
 /// A page's path as a recording keeps it: no query or fragment, no space or control character,
