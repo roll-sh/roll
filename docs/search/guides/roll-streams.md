@@ -181,8 +181,8 @@ position:
 
 1. As the cluster unloads, roll keeps each linked connector's stream, topic, position and schedule
    in its catalog.
-2. When the connector's schedule fires (every minute by default; `interval` sets it), roll reads the
-   topic's end offsets as whoever linked it. roll streams answer from the partitions' open logs
+2. When the connector's schedule fires (every minute by default; `interval` sets it, but roll looks
+   at most once a minute), roll reads the topic's end offsets as whoever linked it. roll streams answer from the partitions' open logs
    and their index of what's in object storage, so a closed partition stays closed and costs
    nothing.
 3. If a partition ends past the position (counting from where retention left the partition's
@@ -196,10 +196,14 @@ position:
   was (a topic made again under the same name, whose ends fall short of the old position, or
   records the stream dropped before they were read) isn't repeated for the same end offsets. Only
   new records wake the cluster again.
+  A wake whose sync can't move the position at all (the index refuses writes, say) makes roll wait
+  longer before the next one: 1 minute, doubling to an hour, until the position moves.
 - **Someone who can no longer read the stream wakes nothing.** The end offsets are read as the
-  link's maker, so a revoked link leaves the cluster asleep.
-- **At most one check a schedule.** A topic that gets a record a second and a schedule of every
-  minute wakes the cluster at most once a minute. Lengthen `interval` to batch more per wake.
+  link's maker, so a revoked link leaves the cluster asleep. So does a stream or topic that's gone.
+  roll then looks less and less often (1 minute, doubling to an hour) until it's linked again.
+- **At most one look a minute.** A topic that gets a record a second wakes the cluster at most once
+  a minute, whatever the schedule. Lengthen `interval` to batch more per wake.
+- **A cluster at its spend cap isn't woken.** Its links wait until the cap lifts.
 
 ## Limits
 

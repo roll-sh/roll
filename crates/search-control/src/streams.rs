@@ -62,6 +62,11 @@ impl RollStreams for Hub {
     }
 }
 
+/// Where a new link starts reading: `start`'s values (the first is the default).
+pub const STARTS: [&str; 2] = ["earliest", "latest"];
+/// What a document's `_id` comes from: `id_from`'s values (the first is the default).
+pub const ID_FROM: [&str; 2] = ["offset", "key"];
+
 /// A new link (`POST …/connectors/roll-stream`).
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -133,12 +138,12 @@ impl Control {
     /// before anything is made; a later step the cluster refuses takes a new connector away again.
     pub async fn link_stream(&self, id: &str, who: Linker, b: NewLink) -> Result<Value> {
         let c = self.get(id).await?;
-        let start = b.start.as_deref().unwrap_or("earliest");
-        if !matches!(start, "earliest" | "latest") {
+        let start = b.start.as_deref().unwrap_or(STARTS[0]);
+        if !STARTS.contains(&start) {
             return Err(invalid("[start] is earliest or latest"));
         }
-        let id_from = b.id_from.as_deref().unwrap_or("offset");
-        if !matches!(id_from, "offset" | "key") {
+        let id_from = b.id_from.as_deref().unwrap_or(ID_FROM[0]);
+        if !ID_FROM.contains(&id_from) {
             return Err(invalid("[id_from] is offset or key"));
         }
         if b.topic.is_empty() || b.stream.is_empty() {
@@ -208,9 +213,6 @@ impl Control {
     }
 }
 
-/// A failed wake's rows are looked at again this much later (ms).
-const WAKE_RETRY_MS: i64 = 60_000;
-
 /// The ends (`p:end,…`) a wake was for.
 fn ends_key(ends: &[(i32, i64, i64)]) -> String {
     let mut e: Vec<(i32, i64)> = ends.iter().map(|&(p, _, end)| (p, end)).collect();
@@ -219,6 +221,11 @@ fn ends_key(ends: &[(i32, i64, i64)]) -> String {
 }
 
 impl Control {
+    /// The first step of a stream wake row's backoff, and the shortest time between its looks (ms).
+    fn stream_look_ms(&self) -> i64 {
+        self.cfg.stream_wake_look.as_millis().min(i64::MAX as u128) as i64
+    }
+
     /// As cluster `cluster` unloads: keeps its linked `roll_stream` connectors (link, cursor, when
     /// their schedule fires next) in the catalog, so [`Self::wake_for_streams`] knows when it has
     /// something to read.
@@ -236,9 +243,10 @@ impl Control {
                 crons: serde_json::to_string(&w.crons).unwrap_or_else(|_| "[]".into()),
                 due_at: Some(w.due),
                 woke_for: None,
+                fails: 0,
             })
             .collect();
-        if let Err(e) = self.store.put_stream_wakes(&c.id, &rows).await {
+        if let Err(e) = self.store.put_stream_wakes(&c.id, &rows, crate::meter::now_ms(), self.stream_look_ms()).await {
             tracing::warn!(cluster = c.name, error = %e, "recording a search cluster's stream connectors failed");
         }
     }
@@ -252,14 +260,16 @@ impl Control {
     }
 
     /// Wakes a sleeping cluster when a linked topic has records past its connector's cursor, as the
-    /// connector's schedule fires (every `job_wake_interval`, with the other background jobs). Each
-    /// due row asks roll streams where the topic's partitions end (its offsets route: open logs and
-    /// the chunk index, no partition opened) as the connector's maker, and wakes the cluster only
-    /// when a read from the cursor would get records ([`stream::has_news`]) and the same ends
-    /// didn't wake it before with its cursor still unmoved, so a sync that reads nothing (a cursor
-    /// past the end, records retention dropped) never wakes it in a loop. The wake is an ordinary
-    /// load, billed as loaded time; the cluster sleeps again after its idle timeout (stream syncs
-    /// aren't use).
+    /// connector's schedule fires (every `job_wake_interval`, with the other background jobs; a
+    /// row is looked at once a `stream_wake_look` at most, whatever its schedule). Each due row asks
+    /// roll streams where the topic's partitions end (its offsets route: open logs and the chunk
+    /// index, no partition opened) as the connector's maker, and wakes the cluster only when a read
+    /// from the cursor would get records ([`stream::has_news`]) and the same ends didn't wake it
+    /// before with its cursor still unmoved, so a sync that reads nothing (a cursor past the end,
+    /// records retention dropped) never wakes it in a loop. A look refused (the maker lost read,
+    /// the stream or topic is gone) and a wake that left the cursor where it was back the row off,
+    /// doubling to an hour. The wake is an ordinary load, billed as loaded time; the cluster
+    /// sleeps again after its idle timeout (stream syncs aren't use).
     pub(crate) async fn wake_for_streams(&self) {
         let now = crate::meter::now_ms();
         let due = match self.store.due_stream_wakes(now).await {
@@ -270,34 +280,54 @@ impl Control {
             }
         };
         let Ok(hub) = self.streams.get() else { return };
+        let look = self.stream_look_ms();
         let mut by_cluster: BTreeMap<String, Vec<StreamWakeRow>> = BTreeMap::new();
         for (id, row) in due {
             by_cluster.entry(id).or_default().push(row);
         }
         for (id, rows) in by_cluster {
-            let Ok(c) = self.get(&id).await else { continue };
-            // Another node's to wake, or loaded: its rows stay due for whoever may.
+            let c = match self.get(&id).await {
+                Ok(c) => c,
+                // Gone: its rows go with it.
+                Err(ControlError::NotFound(_)) => {
+                    let _ = self.store.delete_stream_wakes(&id).await;
+                    continue;
+                }
+                Err(_) => continue,
+            };
+            // Another node's to wake: that node looks at its rows.
+            if !self.wakes_here(&c.name) {
+                continue;
+            }
+            // Loaded, being deleted or at its cap: looked at again later, never in the way of
+            // other clusters' rows.
             if !self.may_wake(&c) {
+                for r in &rows {
+                    let _ = self.store.set_stream_wake(&c.id, &r.connector, Some(now.saturating_add(look)), r.woke_for.as_deref(), r.fails).await;
+                }
                 continue;
             }
             let mut news = Vec::new();
             for r in &rows {
                 let crons: Vec<String> = serde_json::from_str(&r.crons).unwrap_or_default();
-                let later = stream::next_look(&crons, now).unwrap_or(now + WAKE_RETRY_MS);
+                let later = stream::next_look(&crons, now).unwrap_or(now).max(now.saturating_add(look));
                 let start = if r.start == "latest" { Start::Latest } else { Start::Earliest };
                 let cursor = Some(r.cursor.as_str()).filter(|c| !c.is_empty());
-                let found = match hub.ends(&r.maker, &r.stream, &r.topic).await {
-                    Ok(ends) if stream::has_news(cursor, start, &ends) => Some(ends_key(&ends)).filter(|k| r.woke_for.as_deref() != Some(k.as_str())),
-                    Ok(_) => None,
+                let (found, fails) = match hub.ends(&r.maker, &r.stream, &r.topic).await {
+                    Ok(ends) if stream::has_news(cursor, start, &ends) => (Some(ends_key(&ends)).filter(|k| r.woke_for.as_deref() != Some(k.as_str())), r.fails),
+                    Ok(_) => (None, r.fails),
+                    // Refused until someone links it again: later and later.
+                    Err(Failure::Refused(_)) => (None, r.fails + 1),
                     Err(e) => {
                         tracing::debug!(cluster = c.name, connector = r.connector, error = e.message(), "reading a linked topic's end offsets failed");
-                        None
+                        (None, r.fails)
                     }
                 };
                 match found {
                     Some(k) => news.push((r, k)),
                     None => {
-                        let _ = self.store.set_stream_wake(&c.id, &r.connector, Some(later), r.woke_for.as_deref()).await;
+                        let at = if fails > r.fails { later.max(now.saturating_add(crate::store::stream_wake_backoff(look, fails))) } else { later };
+                        let _ = self.store.set_stream_wake(&c.id, &r.connector, Some(at), r.woke_for.as_deref(), fails).await;
                     }
                 }
             }
@@ -305,13 +335,13 @@ impl Control {
                 continue;
             }
             // Recorded before the load (which pauses the rows): the same ends never wake it again
-            // unless its cursor moves.
+            // unless its cursor moves, and a wake that doesn't move it backs the row off at unload.
             for (r, k) in &news {
-                let _ = self.store.set_stream_wake(&c.id, &r.connector, None, Some(k.as_str())).await;
+                let _ = self.store.set_stream_wake(&c.id, &r.connector, None, Some(k.as_str()), r.fails).await;
             }
             if !self.wake_for_jobs(&c).await {
                 for (r, _) in &news {
-                    let _ = self.store.set_stream_wake(&c.id, &r.connector, Some(now + WAKE_RETRY_MS), r.woke_for.as_deref()).await;
+                    let _ = self.store.set_stream_wake(&c.id, &r.connector, Some(now.saturating_add(look)), r.woke_for.as_deref(), r.fails).await;
                 }
             }
         }

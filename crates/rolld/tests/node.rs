@@ -362,8 +362,9 @@ async fn a_linked_stream_wakes_its_sleeping_cluster() {
     wait_until("the cluster sleeps", 30, async || state().await == "asleep").await;
     let (s, v) = produce(3, 5).await;
     assert!(s < 300, "{v}");
-    // Nothing asks for the cluster: the sweep (every 15 s) wakes it for the new records.
-    wait_until("records past the cursor wake the cluster", 60, async || state().await == "loaded").await;
+    // Nothing asks for the cluster: the sweep (every 15 s; a row looked at once a minute at most)
+    // wakes it for the new records.
+    wait_until("records past the cursor wake the cluster", 100, async || state().await == "loaded").await;
     wait_until("the woken cluster reads them", 30, async || count().await == Some(5)).await;
 }
 

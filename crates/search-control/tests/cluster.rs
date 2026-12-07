@@ -776,6 +776,9 @@ async fn a_stream_link_moves_with_its_cluster_and_wakes_it() {
         "fleet-stream",
         |c| {
             c.job_wake_interval = Some(Duration::from_millis(200));
+            // Its every-second schedule is looked at that often while it sleeps (a minute at most
+            // otherwise).
+            c.stream_wake_look = Duration::from_millis(200);
             // Two pages a second: the drain lands mid-sync.
             c.node_settings.push((search_es::xpack::entsearch::sync::MAX_DOCS_PER_SECOND.into(), "1000".into()));
         },

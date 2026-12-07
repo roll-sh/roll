@@ -518,6 +518,7 @@ CREATE INDEX IF NOT EXISTS search_suggestions_due ON search_suggestions (due_at)
 CREATE TABLE IF NOT EXISTS search_stream_wakes (
   cluster_id TEXT NOT NULL, connector TEXT NOT NULL, stream TEXT NOT NULL, topic TEXT NOT NULL, maker TEXT NOT NULL,
   cursor TEXT NOT NULL DEFAULT '', start TEXT NOT NULL, crons TEXT NOT NULL, due_at INTEGER, woke_for TEXT,
+  fails INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (cluster_id, connector)
 );
 CREATE INDEX IF NOT EXISTS search_stream_wakes_due ON search_stream_wakes (due_at);
@@ -652,9 +653,23 @@ pub struct StreamWakeRow {
     /// The ends (`p:end,…`) the cluster was last woken for, while its cursor hasn't moved since:
     /// the same ends never wake it again.
     pub woke_for: Option<String>,
+    /// Looks refused (the maker lost read, the stream or topic is gone) or wakes that left the
+    /// cursor where it was, in a row: each one doubles the wait before the next look
+    /// ([`stream_wake_backoff`]).
+    pub fails: i64,
 }
 
-const STREAM_WAKE_COLS: &str = "connector, stream, topic, maker, cursor, start, crons, due_at, woke_for";
+const STREAM_WAKE_COLS: &str = "connector, stream, topic, maker, cursor, start, crons, due_at, woke_for, fails";
+
+/// The longest a stream wake row's backoff waits (ms).
+const STREAM_WAKE_BACKOFF_MAX_MS: i64 = 3_600_000;
+
+/// How long a stream wake row waits after `fails` failures in a row: `first_ms`, doubling, at most
+/// an hour.
+pub fn stream_wake_backoff(first_ms: i64, fails: i64) -> i64 {
+    let n = fails.clamp(1, 32) - 1;
+    first_ms.max(1).saturating_mul(1i64 << n.min(30)).min(STREAM_WAKE_BACKOFF_MAX_MS)
+}
 
 fn stream_wake_row_at(r: &Row, o: usize) -> code_sql::Result<StreamWakeRow> {
     Ok(StreamWakeRow {
@@ -667,6 +682,7 @@ fn stream_wake_row_at(r: &Row, o: usize) -> code_sql::Result<StreamWakeRow> {
         crons: r.get(o + 6)?,
         due_at: r.get(o + 7)?,
         woke_for: r.get(o + 8)?,
+        fails: r.get(o + 9)?,
     })
 }
 
@@ -2144,12 +2160,13 @@ impl Store {
         Ok(())
     }
 
-    /// Suggestion rows of live clusters due by `now_ms`, soonest first: (cluster id, row).
+    /// Suggestion rows of live clusters not at their spend cap, due by `now_ms`, soonest first:
+    /// (cluster id, row). A capped cluster's rows wait until the cap lifts, never ahead of others'.
     pub async fn due_suggestions(&self, now_ms: i64) -> anyhow::Result<Vec<(String, SuggestionsRow)>> {
         let cols: String = SUGGESTION_COLS.split(", ").map(|c| format!("s.{c}")).collect::<Vec<_>>().join(", ");
         let sql = format!(
             "SELECT s.cluster_id, {cols} FROM search_suggestions s JOIN search_clusters c ON c.id = s.cluster_id
-             WHERE c.deleting = 0 AND c.deleted_at IS NULL AND s.due_at <= ?1 ORDER BY s.due_at LIMIT 100"
+             WHERE c.deleting = 0 AND c.deleted_at IS NULL AND c.spend_capped_at IS NULL AND s.due_at <= ?1 ORDER BY s.due_at LIMIT 100"
         );
         Ok(self.db.read(|x| {
             x.query(&sql, params![now_ms], |r| {
@@ -2159,19 +2176,29 @@ impl Store {
         })?)
     }
 
-    /// Replaces cluster `id`'s stream wake rows with `rows` (as it unloads). A row whose cursor
-    /// didn't move since keeps what it was woken for.
-    pub async fn put_stream_wakes(&self, id: &str, rows: &[StreamWakeRow]) -> anyhow::Result<()> {
+    /// Replaces cluster `id`'s stream wake rows with `rows` (as it unloads, at `now`). A row whose
+    /// cursor didn't move since keeps what it was woken for; if a wake was for it, that wake read
+    /// nothing it could keep (an index refusing writes, say), so the row backs off (`first_ms`,
+    /// doubling) rather than wake the cluster again at every look while records keep coming.
+    pub async fn put_stream_wakes(&self, id: &str, rows: &[StreamWakeRow], now: i64, first_ms: i64) -> anyhow::Result<()> {
         self.db.write(|x| {
             let sql = format!("SELECT {STREAM_WAKE_COLS} FROM search_stream_wakes WHERE cluster_id = ?1");
             let old = x.query(&sql, params![id], |r| stream_wake_row_at(r, 0))?;
             x.execute("DELETE FROM search_stream_wakes WHERE cluster_id = ?1", params![id])?;
             for r in rows {
-                let woke_for = old.iter().find(|o| o.connector == r.connector && o.cursor == r.cursor).and_then(|o| o.woke_for.clone());
+                let (mut due_at, mut woke_for, mut fails) = (r.due_at, None, 0);
+                if let Some(o) = old.iter().find(|o| o.connector == r.connector && o.cursor == r.cursor) {
+                    woke_for = o.woke_for.clone();
+                    fails = o.fails;
+                    if woke_for.is_some() {
+                        fails += 1;
+                        due_at = due_at.map(|d| d.max(now.saturating_add(stream_wake_backoff(first_ms, fails))));
+                    }
+                }
                 x.execute(
-                    "INSERT INTO search_stream_wakes (cluster_id, connector, stream, topic, maker, cursor, start, crons, due_at, woke_for)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-                    params![id, r.connector, r.stream, r.topic, r.maker, r.cursor, r.start, r.crons, r.due_at, woke_for],
+                    "INSERT INTO search_stream_wakes (cluster_id, connector, stream, topic, maker, cursor, start, crons, due_at, woke_for, fails)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                    params![id, r.connector, r.stream, r.topic, r.maker, r.cursor, r.start, r.crons, due_at, woke_for, fails],
                 )?;
             }
             Ok::<(), code_sql::Error>(())
@@ -2186,18 +2213,35 @@ impl Store {
         Ok(())
     }
 
-    /// Sets when connector `connector`'s row is looked at next, and what it was woken for.
-    pub async fn set_stream_wake(&self, id: &str, connector: &str, due_at: Option<i64>, woke_for: Option<&str>) -> anyhow::Result<()> {
-        self.db.write(|x| x.execute("UPDATE search_stream_wakes SET due_at = ?3, woke_for = ?4 WHERE cluster_id = ?1 AND connector = ?2", params![id, connector, due_at, woke_for]))?;
+    /// Sets when connector `connector`'s row is looked at next, what it was woken for, and its
+    /// failures in a row.
+    pub async fn set_stream_wake(&self, id: &str, connector: &str, due_at: Option<i64>, woke_for: Option<&str>, fails: i64) -> anyhow::Result<()> {
+        self.db.write(|x| {
+            x.execute("UPDATE search_stream_wakes SET due_at = ?3, woke_for = ?4, fails = ?5 WHERE cluster_id = ?1 AND connector = ?2", params![id, connector, due_at, woke_for, fails])
+        })?;
         Ok(())
     }
 
-    /// Stream wake rows of live clusters due by `now_ms`, soonest first: (cluster id, row).
+    /// Cluster `id`'s stream wake rows, by connector.
+    pub async fn stream_wakes(&self, id: &str) -> anyhow::Result<Vec<StreamWakeRow>> {
+        let sql = format!("SELECT {STREAM_WAKE_COLS} FROM search_stream_wakes WHERE cluster_id = ?1 ORDER BY connector");
+        Ok(self.db.read(|x| x.query(&sql, params![id], |r| stream_wake_row_at(r, 0)))?)
+    }
+
+    /// Forgets cluster `id`'s stream wake rows (it's gone).
+    pub async fn delete_stream_wakes(&self, id: &str) -> anyhow::Result<()> {
+        self.db.write(|x| x.execute("DELETE FROM search_stream_wakes WHERE cluster_id = ?1", params![id]))?;
+        Ok(())
+    }
+
+    /// Stream wake rows of live clusters not at their spend cap, due by `now_ms`, soonest first:
+    /// (cluster id, row). A capped cluster's rows wait, still due, until the cap lifts, and never
+    /// hold up other clusters' rows.
     pub async fn due_stream_wakes(&self, now_ms: i64) -> anyhow::Result<Vec<(String, StreamWakeRow)>> {
         let cols: String = STREAM_WAKE_COLS.split(", ").map(|c| format!("w.{c}")).collect::<Vec<_>>().join(", ");
         let sql = format!(
             "SELECT w.cluster_id, {cols} FROM search_stream_wakes w JOIN search_clusters c ON c.id = w.cluster_id
-             WHERE c.deleting = 0 AND c.deleted_at IS NULL AND w.due_at IS NOT NULL AND w.due_at <= ?1 ORDER BY w.due_at LIMIT 200"
+             WHERE c.deleting = 0 AND c.deleted_at IS NULL AND c.spend_capped_at IS NULL AND w.due_at IS NOT NULL AND w.due_at <= ?1 ORDER BY w.due_at LIMIT 200"
         );
         Ok(self.db.read(|x| {
             x.query(&sql, params![now_ms], |r| {
@@ -3082,5 +3126,28 @@ mod site_tests {
         assert!(now <= lapsed + LAPSED_RECHECKS_FOR && now > lapsed + LAPSED_RECHECKS_FOR - 2 * DAY, "re-checked for a week: {}", (now - lapsed) / DAY);
         apply(&mut v, true, now);
         assert_eq!((v.status.as_str(), v.failures, v.verified_at, v.due_at), ("verified", 0, Some(now), Some(now + RECHECK_AFTER)));
+    }
+}
+
+#[cfg(test)]
+mod stream_wake_tests {
+    use super::*;
+
+    /// A spend-capped cluster's due stream wake rows wait for the cap to lift without holding up
+    /// anyone else's: 200 of them (more than a sweep's page) and another cluster's row still due.
+    #[tokio::test]
+    async fn capped_clusters_never_hold_up_others_wakes() {
+        let s = Store::memory().unwrap();
+        let capped = tests::cluster("srch_capped", "capped");
+        let other = tests::cluster("srch_other", "other");
+        s.insert(&capped, Caps::NONE).await.unwrap();
+        s.insert(&other, Caps::NONE).await.unwrap();
+        s.set_spend_capped("srch_capped", None, None, Some(1)).await.unwrap();
+        let row = |i: usize, due: i64| StreamWakeRow { connector: format!("c{i}"), stream: "st".into(), topic: "t".into(), maker: "m".into(), start: "earliest".into(), crons: "[]".into(), due_at: Some(due), ..Default::default() };
+        let rows: Vec<StreamWakeRow> = (0..200).map(|i| row(i, 1_000 + i as i64)).collect();
+        s.put_stream_wakes("srch_capped", &rows, 0, 60_000).await.unwrap();
+        s.put_stream_wakes("srch_other", &[row(0, 5_000)], 0, 60_000).await.unwrap();
+        let due = s.due_stream_wakes(10_000).await.unwrap();
+        assert_eq!(due.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["srch_other"]);
     }
 }
