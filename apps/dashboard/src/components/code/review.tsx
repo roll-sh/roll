@@ -313,7 +313,7 @@ export function ReviewTimeline({
         const dim = r.dismissed || r.stale;
         const opened = threads.filter((t) => t.review === r.id).length;
         return (
-          <li key={r.id} className={`rise flex gap-3 ${dim ? "opacity-70" : ""}`}>
+          <li key={r.id} className="rise flex gap-3">
             <ReviewerAvatar reviewer={r.reviewer} size={24} />
             <div className="min-w-0 flex-1 space-y-1.5">
               <p className="flex flex-wrap items-center gap-x-2 gap-y-1">
