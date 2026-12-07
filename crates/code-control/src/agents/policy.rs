@@ -68,6 +68,19 @@ pub(crate) fn agent_may(command: &Command, current: Option<(RuntimeMode, Interac
         Command::FsList { project: None, .. } => owner_only("list the machine's files outside a project"),
         Command::FsWrite { .. } => owner_only("write files"),
         Command::BotStart { .. } => Err("bot.start comes from roll's relay only".into()),
+        Command::PoolSetup { .. }
+        | Command::PoolSettings { .. }
+        | Command::PoolStatus {}
+        | Command::PoolSigninStart { .. }
+        | Command::PoolSigninFinish { .. }
+        | Command::PoolSigninStatus { .. }
+        | Command::PoolSigninCancel { .. }
+        | Command::PoolAccountSet { .. }
+        | Command::PoolAccountRemove { .. }
+        | Command::PoolClient { .. }
+        | Command::PoolClientRevoke { .. }
+        | Command::PoolCooldownReset {}
+        | Command::PoolRemove {} => Err("the pool's commands come from roll's relay only".into()),
         Command::ProjectAdd { .. } => owner_only("add projects"),
         Command::ProjectRemove { .. } => owner_only("remove projects"),
         Command::ProjectUpdate { .. } => owner_only("change a project's settings"),

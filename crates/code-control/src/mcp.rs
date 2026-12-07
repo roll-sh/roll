@@ -569,6 +569,9 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("get_commit_statuses", "GET", "/v1/code/repos/{owner}/{repo}/statuses/{rev}"),
     ("get_work", "GET", "/v1/code/work/{id}"),
     ("update_work", "PATCH", "/v1/code/work/{id}"),
+    ("delegate_work", "PATCH", "/v1/code/work/{id}"),
+    ("set_work_blockers", "PUT", "/v1/code/work/{id}/blockers"),
+    ("update_work_plan", "PUT", "/v1/code/work/{id}/plan"),
     ("release_agent_work", "DELETE", "/v1/code/agents/{owner}/threads/{thread}/work"),
     ("get_ai_review_pricing", "GET", "/v1/code/pricing"),
     ("get_review_usage", "GET", "/v1/code/owners/{owner}/usage"),
@@ -631,6 +634,7 @@ fn every_tool() -> Vec<Value> {
     let rev = s("Revision: a branch, tag, changeset (cs_…) or git commit; default: the default branch");
     let change = s("Change: \"chg_…\" or \"owner/repo#N\"");
     let work = s("Work item: \"wi_…\" or \"owner/repo#N\"");
+    let acceptance = json!({ "type": "array", "items": { "type": "object", "properties": { "id": { "type": "string" }, "text": { "type": "string" }, "check": { "type": ["string", "null"], "description": "The check that proves it" } }, "required": ["text"] }, "description": "Acceptance criteria" });
     let owner = s("Owner whose agents these are");
     let machine = s("Machine: its id (mch_…) or name");
     let command_id = s("Idempotency key: retrying with the same id never runs it twice (default: a new one)");
@@ -785,8 +789,11 @@ fn every_tool() -> Vec<Value> {
         tool(
             "create_work",
             "Create work",
-            "Open a work item (like an issue).",
-            json!({ "repo": repo, "title": s("Title"), "body": s("Description (markdown)"), "labels": json!({ "type": "array", "items": { "type": "string" } }), "priority": int("0 (P0, most urgent) to 3") }),
+            "Open a work item (like an issue). A goal's lead makes the goal's issues with parent_id (the goal) and their acceptance criteria.",
+            json!({
+                "repo": repo, "title": s("Title"), "body": s("Description (markdown)"), "labels": json!({ "type": "array", "items": { "type": "string" } }), "priority": int("0 (P0, most urgent) to 3"),
+                "parent_id": s("The goal it's part of (its id or #number), for a lead's child issue"), "acceptance": acceptance.clone(),
+            }),
             &["repo", "title"],
             false,
         ),
@@ -800,8 +807,43 @@ fn every_tool() -> Vec<Value> {
                 "labels": json!({ "type": "array", "items": { "type": "string" }, "description": "The labels it should have (replaces them)" }), "priority": int("0 (P0, most urgent) to 3"),
                 "assignee": json!({ "type": ["string", "null"], "description": "The person who answers for it (their name), or null for nobody" }),
                 "delegate": json!({ "type": ["string", "null"], "description": "The bot that does it (its handle, owner/handle or id), or null to take it back" }),
+                "parent_id": json!({ "type": ["string", "null"], "description": "The goal it's part of (its id or #number), or null for none" }),
+                "acceptance": acceptance.clone(),
             }),
             &["work"],
+            false,
+        ),
+        // A goal's lead (docs/code/bots.md §5.7): its plan, its issues' order, who does each.
+        tool(
+            "delegate_work",
+            "Delegate a work item",
+            "Hand a work item to a bot (it starts on it), or take it back with null. A goal's lead hands out the goal's issues once its plan is approved; the 4th hand-out of one issue asks a person instead.",
+            json!({ "work": work.clone(), "bot": json!({ "type": ["string", "null"], "description": "The bot (its handle, owner/handle or id), or null" }) }),
+            &["work", "bot"],
+            false,
+        ),
+        tool(
+            "set_work_blockers",
+            "Set what a work item waits for",
+            "The issues of the same repo this one waits for (replaces them; [] for none). A bot's turn on it holds until they're done. Two issues can't wait for each other.",
+            json!({ "work": work.clone(), "blocked_by": json!({ "type": "array", "items": { "type": ["string", "integer"] }, "description": "Issue ids or numbers" }) }),
+            &["work", "blocked_by"],
+            false,
+        ),
+        tool(
+            "update_work_plan",
+            "Write a goal's plan",
+            "Write the next revision of a goal's plan: its text, its child issues (title, bot, acceptance criteria, and after: the 1-based positions of earlier children it follows) and its budget. A lead's revision asks the person who answers for the goal to approve it. base_rev is the revision you read (0 for none): a newer one answers stale_rev.",
+            json!({
+                "work": work.clone(), "text": s("The plan (markdown, at most 32 KiB)"),
+                "children": json!({ "type": "array", "items": { "type": "object", "properties": {
+                    "title": { "type": "string" }, "bot": { "type": "string", "description": "The bot that does it (handle, owner/handle or id)" },
+                    "acceptance": acceptance.clone(), "after": { "type": "array", "items": { "type": "integer" }, "description": "1-based positions of earlier children" },
+                }, "required": ["title"] } }),
+                "budget_usd": json!({ "type": ["number", "null"], "description": "What the goal may spend on keys, set aside on approval" }),
+                "base_rev": int("The revision you read (0 when there's none)"),
+            }),
+            &["work", "base_rev"],
             false,
         ),
         tool(
@@ -1792,6 +1834,19 @@ async fn run(c: &Call<'_>, name: &str, args: &Value) -> std::result::Result<Outc
         "update_work" => {
             let id = c.work_id(args).await?;
             pass(c.api(Method::PATCH, &format!("/v1/code/work/{}", seg(&id)), Some(body_of(args, &["work"]))).await)
+        }
+        "delegate_work" => {
+            let id = c.work_id(args).await?;
+            let bot = args.get("bot").cloned().unwrap_or(Value::Null);
+            pass(c.api(Method::PATCH, &format!("/v1/code/work/{}", seg(&id)), Some(json!({ "delegate": bot }))).await)
+        }
+        "set_work_blockers" => {
+            let id = c.work_id(args).await?;
+            pass(c.api(Method::PUT, &format!("/v1/code/work/{}/blockers", seg(&id)), Some(body_of(args, &["work"]))).await)
+        }
+        "update_work_plan" => {
+            let id = c.work_id(args).await?;
+            pass(c.api(Method::PUT, &format!("/v1/code/work/{}/plan", seg(&id)), Some(body_of(args, &["work"]))).await)
         }
         "queue_status" => {
             let base = c.repo(args)?;

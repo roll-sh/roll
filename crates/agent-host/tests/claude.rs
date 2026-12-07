@@ -799,6 +799,7 @@ impl Replay {
             mcp: o.mcp,
             instructions: o.instructions,
             isolated: o.isolated,
+            provider: None,
         };
         let (session, rx) = claude.start(cfg.clone()).await.unwrap();
         Self { claude, cfg, session, rx, events: Vec::new(), prompts, argv, deltas: false, refs: false, context: false, _dir: dir, cwd }

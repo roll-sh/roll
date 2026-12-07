@@ -102,7 +102,31 @@
         "Authorization": "Bearer rlo_example"
       }
     },
-    "isolated": true
+    "isolated": true,
+    "pool": {
+      "base_url": "http://10.0.0.5:8317",
+      "client": "mch_home",
+      "sealed": {
+        "v": 1,
+        "epk": "3p7bfXt9wbTTW2HC7OQ1Nz-DQ8hbeGdNrfx-FG-IK08",
+        "nonce": "AAECAwQFBgcICQoL",
+        "ct": "bm90IGEgcmVhbCBrZXksIGp1c3QgYSBzaGFwZQ"
+      }
+    }
+  },
+  {
+    "type": "bot.start",
+    "provider": "claude",
+    "title": "@lead on acme/web#40",
+    "prompt": "You are @lead.",
+    "branch": "",
+    "mcp": {
+      "name": "roll",
+      "url": "https://roll.sh/v1/code/mcp",
+      "headers": {}
+    },
+    "isolated": true,
+    "lead": true
   },
   {
     "type": "thread.configure",
@@ -609,6 +633,73 @@
   {
     "type": "gateway.log.body",
     "seq": 42
+  },
+  {
+    "type": "pool.setup",
+    "settings": {
+      "strategy": "fill_first"
+    }
+  },
+  {
+    "type": "pool.settings",
+    "settings": {
+      "strategy": "weighted"
+    }
+  },
+  {
+    "type": "pool.status"
+  },
+  {
+    "type": "pool.signin.start",
+    "provider": "claude"
+  },
+  {
+    "type": "pool.signin.finish",
+    "signin": "psi_01",
+    "state": "st-1",
+    "sealed": {
+      "v": 1,
+      "epk": "3p7bfXt9wbTTW2HC7OQ1Nz-DQ8hbeGdNrfx-FG-IK08",
+      "nonce": "AAECAwQFBgcICQoL",
+      "ct": "bm90IGEgcmVhbCBrZXksIGp1c3QgYSBzaGFwZQ"
+    }
+  },
+  {
+    "type": "pool.signin.status",
+    "state": "st-1"
+  },
+  {
+    "type": "pool.signin.cancel",
+    "state": "st-1"
+  },
+  {
+    "type": "pool.account.set",
+    "account": "claude-ana.json",
+    "settings": {
+      "enabled": true,
+      "priority": 10,
+      "weight": 2,
+      "cap_percent": 50
+    }
+  },
+  {
+    "type": "pool.account.remove",
+    "account": "claude-ana.json"
+  },
+  {
+    "type": "pool.client",
+    "client": "mch_home",
+    "seal_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+  },
+  {
+    "type": "pool.client.revoke",
+    "client": "mch_home"
+  },
+  {
+    "type": "pool.cooldown.reset"
+  },
+  {
+    "type": "pool.remove"
   },
   {
     "type": "registry.install",

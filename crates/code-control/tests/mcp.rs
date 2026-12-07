@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 const MCP: &str = "/v1/code/mcp";
 
 /// The tools docs/code/mcp.md lists.
-const TOOLS: [&str; 84] = [
+const TOOLS: [&str; 87] = [
     "list_repos", "search", "fetch", "search_code", "read_file", "list_tree", "log", "blame", "get_changeset", "compare", "create_change", "revise_change", "land", "get_change",
     "list_changes", "claim_work", "heartbeat_work", "release_work", "complete_work", "list_work", "create_work", "comment", "review", "queue_status",
     "request_ai_review", "list_agent_machines", "list_agent_threads", "create_agent_thread", "send_agent_message", "respond_agent_request",
@@ -26,7 +26,7 @@ const TOOLS: [&str; 84] = [
     "test_agent_automation",
     "list_agent_sandboxes", "stop_agent_sandbox", "get_agent_sandbox_usage",
     "comment_change", "comment_work", "list_bots", "bot_session", "ask_bot", "message_bot", "stop_bot_session", "report",
-    "remember",
+    "remember", "delegate_work", "set_work_blockers", "update_work_plan",
 ];
 /// The agents tools (not repo-scoped: `agent_tools_drive_a_machine_like_their_routes`,
 /// `agent_tools_work_in_roll_code_like_their_routes`, `automation_tools_map_onto_their_routes` and
@@ -154,8 +154,10 @@ async fn transport_sessions_and_protocol() {
         // What can't be undone asks a person first: a closed change, a preview's data, an automation.
         let destructive = ["close_change", "stop_preview", "delete_agent_automation"].contains(&t["name"].as_str().unwrap());
         assert_eq!(t["annotations"]["destructiveHint"], destructive, "{}", t["name"]);
-        // A read, or only PUTs and DELETEs: retrying it is safe.
-        let idempotent = read_only || ["dequeue_change", "stop_preview", "release_agent_work", "delete_agent_automation"].contains(&t["name"].as_str().unwrap());
+        // A read, or only PUTs and DELETEs: retrying it is safe (a plan's `base_rev` answers the
+        // second one `stale_rev`, changing nothing).
+        let idempotent = read_only
+            || ["dequeue_change", "stop_preview", "release_agent_work", "delete_agent_automation", "set_work_blockers", "update_work_plan"].contains(&t["name"].as_str().unwrap());
         assert_eq!(t["annotations"]["idempotentHint"], idempotent, "{}", t["name"]);
         if open || ["read_file", "land", "comment"].contains(&t["name"].as_str().unwrap()) {
             assert_eq!(t["annotations"]["openWorldHint"], open, "{}", t["name"]);
@@ -1179,6 +1181,9 @@ async fn every_tool_is_authorized_like_its_route() {
                 ("comment_change", json!({ "change": ch, "body": "c" }), post(format!("/v1/code/changes/{ch}/comments"), json!({ "body": "c" })), false),
                 ("comment_work", json!({ "work": wi, "body": "c" }), post(format!("/v1/code/work/{wi}/comments"), json!({ "body": "c" })), false),
                 ("update_work", json!({ "work": wi, "title": "x" }), ("PATCH", format!("/v1/code/work/{wi}"), Some(json!({ "title": "x" }))), false),
+                ("delegate_work", json!({ "work": wi, "bot": "rev" }), ("PATCH", format!("/v1/code/work/{wi}"), Some(json!({ "delegate": "rev" }))), false),
+                ("set_work_blockers", json!({ "work": wi, "blocked_by": [] }), ("PUT", format!("/v1/code/work/{wi}/blockers"), Some(json!({ "blocked_by": [] }))), false),
+                ("update_work_plan", json!({ "work": wi, "text": "p", "base_rev": 0 }), ("PUT", format!("/v1/code/work/{wi}/plan"), Some(json!({ "text": "p", "base_rev": 0 }))), false),
             ];
             let mut seen = std::collections::HashSet::new();
             for (tool, args, (method, path, body), reads) in cases {
@@ -1634,6 +1639,7 @@ fn every_tool_says_whether_it_holds_an_outsiders_words() {
         "search", "fetch", "search_code", "read_file", "list_tree", "log", "blame", "get_changeset", "compare",
         "get_change", "list_changes", "revise_change", "update_change", "close_change", "start_preview", "enqueue_change", "set_change_lane", "queue_status",
         "list_work", "get_work", "claim_work", "heartbeat_work", "update_work", "complete_work", "release_work", "claim_agent_work",
+        "delegate_work", "set_work_blockers",
         "resolve_thread", "reopen_thread", "request_review", "get_commit_statuses",
         // A learning from before an outsider's reply stopped becoming one.
         "list_review_learnings",
@@ -1695,6 +1701,7 @@ fn every_tool_says_whether_it_holds_an_outsiders_words() {
         ("stop_bot_session", "the session as it ends"),
         ("report", "nothing: the bot's own report goes in"),
         ("remember", "the note as kept, from the bot or its admins"),
+        ("update_work_plan", "the plan as its goal's lead or a writer wrote it"),
     ];
     let mut tools: Vec<&str> = code_control::mcp::ROUTES.iter().map(|r| r.0).collect();
     tools.dedup();

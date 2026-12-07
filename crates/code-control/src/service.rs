@@ -662,6 +662,7 @@ impl Code {
 
     /// The changeset a write names, or a new one written from files.
     pub async fn write(&self, r: &RepoRow, caller: &Caller, w: &WriteFiles) -> Result<ChangesetId> {
+        Code::refuse_lead_code(caller)?;
         if let Some(id) = &w.changeset {
             return Ok(self.store.resolve_or_404(&r.id, id)?);
         }
@@ -902,6 +903,7 @@ impl Code {
         trusted: bool,
         start_work: bool,
     ) -> Result<Change> {
+        Code::refuse_lead_code(caller)?;
         let w: WriteFiles = serde_json::from_value(input.clone()).map_err(|e| Error::Invalid(e.to_string()))?;
         let s = |k: &str| input.get(k).and_then(Value::as_str).map(str::trim);
         let title = s("title").filter(|t| !t.is_empty()).map(str::to_string).or_else(|| w.message.as_deref().map(|m| m.lines().next().unwrap_or("").trim().to_string())).filter(|t| !t.is_empty()).ok_or_else(|| Error::Invalid("title is required".into()))?;

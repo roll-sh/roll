@@ -12,9 +12,11 @@ pub(crate) mod api;
 pub(crate) mod authority;
 pub(crate) mod comments;
 pub(crate) mod credential;
+pub(crate) mod goals;
 pub(crate) mod inbox;
 pub(crate) mod limits;
 pub(crate) mod memory;
+pub(crate) mod pool;
 pub mod mentions;
 pub(crate) mod prompt;
 pub(crate) mod requests;
@@ -292,6 +294,9 @@ pub(crate) const COLUMNS: &[(&str, &str, &str)] = &[
     // A bot's own emergency stop (§5.9), and when it takes work (`BotSchedule`).
     ("bots", "estop", "INTEGER NOT NULL DEFAULT 0"),
     ("bots", "schedule", "TEXT"),
+    // The goal an issue is part of, and its acceptance criteria (§5.7).
+    ("work_items", "parent_id", "TEXT"),
+    ("work_items", "acceptance", "TEXT NOT NULL DEFAULT '[]'"),
 ];
 
 /// The longest instructions are (16 KiB).

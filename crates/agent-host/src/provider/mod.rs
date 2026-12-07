@@ -101,6 +101,12 @@ pub struct SessionConfig {
     /// checkout can't add settings, hooks, MCP servers or instructions. Claude: user settings
     /// only and `--strict-mcp-config`; Codex: the project untrusted and its `AGENTS.md` unread.
     pub isolated: bool,
+    /// This session's own provider config, in place of the one the daemon configured (its
+    /// arguments and environment; the binary stays the provider's): a bot's turn on the org's
+    /// pool (docs/code/bots.md §6.3) gets the pool as its endpoint and none of the machine's own,
+    /// so no key of the machine's goes to the pool. Claude and Codex honour it; the pool serves
+    /// only them.
+    pub provider: Option<ProviderConfig>,
 }
 
 /// Where a forked session's conversation comes from.

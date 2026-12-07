@@ -153,6 +153,7 @@ fn reads() -> Vec<(&'static str, String)> {
         repo("/stargazers"),
         ("GET", "/v1/code/changes/{change}".into()),
         ("GET", "/v1/code/work/{work}".into()),
+        ("GET", "/v1/code/work/{work}/blockers".into()),
     ]
 }
 
@@ -191,6 +192,9 @@ fn writes() -> Vec<(&'static str, String)> {
         work("POST", "/heartbeat"),
         work("POST", "/release"),
         work("POST", "/complete"),
+        work("PUT", "/blockers"),
+        work("PUT", "/plan"),
+        work("POST", "/plan/approve"),
     ]
 }
 
@@ -461,6 +465,13 @@ async fn bot_routes_follow_the_auth_matrix() {
                 let base = format!("/v1/code/{kind}/{}", ids(repo));
                 assert_eq!(call(a, "GET", &format!("{base}/comments"), None, token).await, read[i], "{who}: comments on {repo}");
                 assert_eq!(call(a, "GET", &format!("{base}/bot-sessions"), None, token).await, read[i], "{who}: bot sessions on {repo}");
+                if kind == "work" {
+                    // An issue with no plan and no lead: a reader learns there's none.
+                    let none = if read[i] == OK { NOT_FOUND } else { read[i] };
+                    for p in ["plan", "goal"] {
+                        assert_eq!(call(a, "GET", &format!("{base}/{p}"), None, token).await, none, "{who}: the {p} of an issue on {repo}");
+                    }
+                }
                 assert_eq!(call(a, "POST", &format!("{base}/comments"), Some(&json!({ "body": "hi" })), token).await, post[i], "{who}: comments on {repo}");
             }
         }
@@ -480,6 +491,46 @@ async fn bot_routes_follow_the_auth_matrix() {
             assert_eq!(call(a, "DELETE", &one, None, agent).await, NOT_FOUND, "gone");
         }
     }
+}
+
+/// An org's pool (docs/code/bots.md §6.3): its members' to read and add their own accounts to,
+/// its admins' to set up, change and remove, never a bot's; another owner's is a 404. (A pool
+/// with a host and accounts is `bots.rs::pool_turns_hold_when_every_account_is_limited`.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pool_routes_follow_the_auth_matrix() {
+    let w = world().await;
+    let a = &w.a;
+    let (acme, agent, other, app_in) = (Some(w.acme.as_str()), Some(w.agent.as_str()), Some(w.other.as_str()), Some(w.app_in.as_str()));
+    let pool = "/v1/code/agents/acme/bots/pool";
+    let routes = [
+        ("GET", pool.to_string()),
+        ("PATCH", pool.to_string()),
+        ("DELETE", pool.to_string()),
+        ("POST", format!("{pool}/signins")),
+        ("GET", format!("{pool}/signins/psi_nope")),
+        ("DELETE", format!("{pool}/signins/psi_nope")),
+        ("POST", format!("{pool}/signins/psi_nope/finish")),
+        ("PATCH", format!("{pool}/accounts/pac_nope")),
+        ("DELETE", format!("{pool}/accounts/pac_nope")),
+    ];
+    // acme has no pool: its own callers reach the routes and find none.
+    for (who, token, want) in [
+        ("admin", Some(ADMIN), NOT_FOUND),
+        ("owner", acme, NOT_FOUND),
+        ("its bot", agent, FORBIDDEN),
+        ("review app", app_in, NOT_FOUND),
+        ("another owner", other, NOT_FOUND),
+        ("anonymous", None, UNAUTHORIZED),
+    ] {
+        for (m, p) in &routes {
+            assert_eq!(call(a, m, p, Some(&json!({})), token).await, want, "{who}: {m} {p}");
+        }
+        if token != acme && token != Some(ADMIN) {
+            assert_eq!(call(a, "POST", pool, Some(&json!({})), token).await, want, "{who}: POST {pool}");
+        }
+    }
+    // Setting one up: a bad body (no host) is the body's fault, not the caller's.
+    assert_eq!(call(a, "POST", pool, Some(&json!({})), acme).await, StatusCode::BAD_REQUEST);
 }
 
 /// What only people do (docs/code/bots.md §4.2), refused to a bot that may write the repo: landing,

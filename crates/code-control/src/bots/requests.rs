@@ -187,6 +187,18 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, Path((owner, id))
         _ => {}
     }
     let me = caller_id(&caller).ok_or(Error::Unauthorized)?;
+    // A plan is approved or sent back by a person who writes the goal's repo (§8.3).
+    let plan = match r.kind.as_str() {
+        "plan" => {
+            let repo = repo_id.as_deref().and_then(|x| code.db.repo_by_id(x).ok().flatten()).ok_or_else(not_found)?;
+            let work = r.payload["data"]["work"].as_str().and_then(|w| code.db.work(w).ok().flatten()).ok_or_else(not_found)?;
+            if !Code::writes(&caller, &repo) {
+                return Err(Error::Coded(403, "not_a_writer", "A person who writes the repo approves a plan or asks for changes.".into()));
+            }
+            Some((repo, work))
+        }
+        _ => None,
+    };
     let mut promised = Promises::default();
     let done = code.db.sql().write(|c| -> code_sql::Result<std::result::Result<Answered, Error>> {
         let at = now();
@@ -233,6 +245,23 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, Path((owner, id))
                 kept.extend(queue_turn(&code, c, &mut promised, &q)?.kept);
                 let choice = json!({ "mode": "endpoint", "request": cur.id, "by": me, "endpoint_id": cur.payload["data"]["endpoint"] });
                 c.execute("UPDATE bot_turns SET choice = ? WHERE key = ?", params![choice.to_string(), key])?;
+            }
+            // A lead's plan (§5.7, 3): approved, or sent back with the person's words.
+            ("plan", _) => {
+                let Some((repo, work)) = &plan else { return Ok(Err(not_found())) };
+                let rev = cur.payload["data"]["rev"].as_i64().unwrap_or(0);
+                if option.as_deref() == Some("approve") {
+                    match super::goals::approve_on(&code, c, &mut promised, repo, work, Some(&bot), rev, &me)? {
+                        Ok(q) => kept.extend(q.into_iter().flat_map(|q| q.kept)),
+                        Err(e) => {
+                            c.execute("UPDATE bot_requests SET state = 'open', answer = NULL, answered_by = NULL, answered_at = NULL WHERE id = ?", [id.as_str()])?;
+                            return Ok(Err(e));
+                        }
+                    }
+                } else {
+                    let key = format!("answer:{}", cur.id);
+                    kept.extend(super::goals::revise_on(&code, c, &mut promised, repo, work, &bot, rev, &me, text.as_deref(), &key)?.into_iter().flat_map(|q| q.kept));
+                }
             }
             // A question, or a bot that's stuck: the answer's words are the session's next turn.
             _ => {

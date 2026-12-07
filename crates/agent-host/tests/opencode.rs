@@ -461,6 +461,7 @@ fn session_config(cwd: &Path) -> SessionConfig {
         mcp: Vec::new(),
         instructions: Some("Be brief.".into()),
         isolated: false,
+        provider: None,
     }
 }
 

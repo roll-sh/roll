@@ -929,6 +929,7 @@ mod tests {
             mcp: Vec::new(),
             instructions: None,
             isolated: false,
+            provider: None,
         }
     }
 

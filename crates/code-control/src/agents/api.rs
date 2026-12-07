@@ -608,6 +608,8 @@ async fn command(
         agent_proto::Command::EndpointKey { .. } => return Err(Error::Forbidden("endpoint.key comes from roll's relay only".into())),
         // A bot's turn carries its token for roll code's MCP: only the bot's own dispatch sends it.
         agent_proto::Command::BotStart { .. } => return Err(Error::Forbidden("bot.start comes from roll's relay only".into())),
+        // The org's pool is managed only through its routes (docs/code/bots.md §8.2).
+        c if c.is_pool() => return Err(Error::Forbidden("the pool's commands come from roll's relay only".into())),
         agent_proto::Command::GatewayUpstreamKey { .. } => return Err(Error::Forbidden("gateway.upstream_key comes from roll's relay only".into())),
         // The gateway's settings hold no secret; an upstream's key arrives sealed to the host, and
         // a client key leaves it sealed to the machine named by `seal_key` (docs/code/gateway.md).

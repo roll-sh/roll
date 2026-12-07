@@ -2800,6 +2800,16 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/code/agents/{owner}/bots/{handle}/sessions/{id}/messages", "agents", W, one(&["owner"], "owner")),
     row("POST", "/v1/code/agents/{owner}/bots/{handle}/sessions/{id}/stop", "agents", W, one(&["owner"], "owner")),
     row("POST", "/v1/code/agents/{owner}/bots/{handle}/sessions/{id}/report", "agents", W, one(&["owner"], "owner")),
+    // An org's pool (§6.3): reading it is read, setting it up, changing and removing it its
+    // admins'. A member adds and tunes their own account (write); the sign-in's poll is write
+    // too, because its answer is what files the account. Nothing here answers a credential: a
+    // sign-in stays inside the pool's host.
+    row("GET", "/v1/code/agents/{owner}/bots/pool", "agents", R, one(&["owner"], "owner")),
+    row("*", "/v1/code/agents/{owner}/bots/pool", "agents", ADMIN, one(&["owner"], "owner")),
+    row("*", "/v1/code/agents/{owner}/bots/pool/signins", "agents", W, one(&["owner"], "owner")),
+    row("*", "/v1/code/agents/{owner}/bots/pool/signins/{id}", "agents", W, one(&["owner"], "owner")),
+    row("*", "/v1/code/agents/{owner}/bots/pool/signins/{id}/finish", "agents", W, one(&["owner"], "owner")),
+    row("*", "/v1/code/agents/{owner}/bots/pool/accounts/{id}", "agents", W, one(&["owner"], "owner")),
     row("*", "/v1/code/agents/{owner}/automations/{id}/secrets/{name}", "agents", ADMIN, one(&["owner"], "owner")),
     row("POST", "/v1/code/agents/{owner}/automations/{id}/webhook/secret", "agents", REVEAL, one(&["owner"], "owner")),
     // roll packages (docs/packages/http-api.md, "Access catalogue"): a package by its full name,

@@ -82,9 +82,9 @@ pub(crate) fn owner_settings(db: &code_sql::Db, owner_id: &str) -> code_sql::Res
     Ok(row.unwrap_or_default())
 }
 
-/// Whether an org has a pool (§6.3). No pool exists before slice 9 builds them.
-pub(crate) fn has_pool(_db: &code_sql::Db, _owner_id: &str) -> bool {
-    false
+/// Whether an org has a pool (§6.3).
+pub(crate) fn has_pool(db: &code_sql::Db, owner_id: &str) -> bool {
+    super::pool::has_pool(db, owner_id)
 }
 
 /// What `auto` means for an owner now (§3.1): the pool for an org that has one, each asker's
@@ -276,6 +276,11 @@ fn credential_json(code: &Code, bot: &BotRow, mode: &str, by: &str, endpoint: Op
     json!({ "mode": mode, "decided_by": by, "label": label, "provider": bot.provider, "endpoint_id": endpoint, "plan_of": plan_name, "pool_account": null })
 }
 
+/// A pool turn falling back to the pool's key when every account is limited (§6.3).
+pub(crate) fn pool_fallback(code: &Code, bot: &BotRow, endpoint: &str) -> Value {
+    credential_json(code, bot, "endpoint", "pool.when_limited", Some(endpoint), None)
+}
+
 /// The decided mode's own checks (§6.6, 5 to 7).
 #[allow(clippy::too_many_arguments)]
 fn mode(code: &Code, bot: &BotRow, t: &TurnRow, repo: &RepoRow, mode: &str, by: &str, endpoint: Option<String>, asker: Option<&str>) -> Result<Decision> {
@@ -321,12 +326,21 @@ fn mode(code: &Code, bot: &BotRow, t: &TurnRow, repo: &RepoRow, mode: &str, by: 
                 }
             }
         }
-        // The pool (§6.3) is slice 9: until an org can make one, a turn decided onto it waits.
-        _ => Decision::Hold {
-            credential: Some(credential_json(code, bot, "pool", by, None, None)),
-            reason: "no_pool",
-            text: format!("{plans_name} has no pool yet. An admin can choose another way to pay in Settings → Bots."),
-        },
+        // The org's pool (§6.3): only the org's members' bots run on it. Whether it can take the
+        // turn now (its host, its accounts, its live turns) is `bot.prepare`'s, once the home is
+        // known (`pool::dispatch`).
+        _ => {
+            let credential = credential_json(code, bot, "pool", by, None, None);
+            if !has_pool(db, plans) {
+                return Ok(Decision::Hold { credential: Some(credential), reason: "no_pool", text: format!("{plans_name} has no pool. An admin can set one up or choose another way to pay in Settings → Bots.") });
+            }
+            if let Some(p) = bot.owner_user.as_deref()
+                && !super::pool::still_member(code, plans, p)?
+            {
+                return Ok(refuse(Some(credential), "no_pool", format!("{plans_name}'s pool is for its members' bots.")));
+            }
+            Decision::Run { credential, home: None }
+        }
     })
 }
 

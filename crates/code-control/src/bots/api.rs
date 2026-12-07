@@ -42,7 +42,9 @@ pub(crate) fn routes() -> Router<Arc<Code>> {
         .route("/v1/code/owners/{owner}/bots", get(public_list))
         .route("/v1/code/owners/{owner}/bots/{handle}", get(public_show))
         .route("/v1/code/owners/{owner}/bots/{handle}/activity", get(public_activity))
+        .merge(super::goals::routes())
         .merge(super::memory::routes())
+        .merge(super::pool::routes())
         .merge(super::requests::routes())
         .merge(super::settings::routes())
         .merge(super::stops::routes())
@@ -144,7 +146,7 @@ pub(crate) fn display_of(active: Option<&str>, last: Option<&str>, live: &Value,
 }
 
 /// The states of a session's newest unfinished turn and of its newest turn.
-fn turn_states(code: &Code, session_id: &str) -> Result<(Option<String>, Option<String>)> {
+pub(crate) fn turn_states(code: &Code, session_id: &str) -> Result<(Option<String>, Option<String>)> {
     let sql = code.db.sql();
     let active: Option<String> =
         sql.query_row(&format!("SELECT state FROM bot_turns WHERE session_id = ? AND state IN ({ACTIVE_TURNS}) ORDER BY seq LIMIT 1"), [session_id], |r| r.get(0)).optional()?;

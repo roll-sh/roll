@@ -1528,7 +1528,7 @@ host's daemon (§6.3), and it answers 503 `pool_unreachable` when that daemon is
 | `GET …/bots/pool` | member: the pool's state and their own accounts; admin: everything | → `Pool` | 404 `no_pool` | R |
 | `POST …/bots/pool` | admin | `{host}` → `Pool` (`creating`) | 409 `pool_exists`, 400 `not_your_machine` | ADMIN |
 | `PATCH …/bots/pool` | admin | `PoolPatch` → `Pool` | 400 `no_endpoint` | ADMIN |
-| `DELETE …/bots/pool` | admin | → 204. The host deletes every sign-in. Members get a notice. | | ADMIN |
+| `DELETE …/bots/pool` | admin | → 204. The host deletes every sign-in. Members get a notice (not built, §8.6). | | ADMIN |
 | `POST …/bots/pool/signins` | member (their own account); admin (`org_accounts` only) | `{provider}` → `PoolSignin` | 403 `join_policy`, 400 `provider` | W |
 | `GET …/bots/pool/signins/{id}` | whoever started it | → `PoolSignin` | 404 | W |
 | `POST …/bots/pool/signins/{id}/finish` | whoever started it | `{sealed}` (the pasted address, sealed to `Pool.seal_key`) → `PoolSignin` | 400 `bad_box`, 410 `expired` (5 min) | W |
@@ -1588,7 +1588,7 @@ above decide a scoped token.
 - Relay commands carry the turn id as their command id, so a daemon never runs one twice
   (AGENTS.md, "Command ids are idempotency keys").
 
-### 8.6 As built (slices 1 to 8)
+### 8.6 As built (slices 1 to 10)
 
 Where the build differs from this design, both here and in `http-api.md`:
 
@@ -1641,8 +1641,8 @@ Where the build differs from this design, both here and in `http-api.md`:
 - Seats: one row per org member (and whoever asked), turns of the org's bots or in its repos;
   `pool_accounts` is `[]` until the pool. `usd_month` sums turns' `usage.usd`; `schedule` is null
   until schedules.
-- Delegation (§5.3): a bot can't assign or delegate (403 `cannot_summon`) until leads (slice 10); the
-  assignee is a person who can read the repo; the tracking comment doesn't link the change (the
+- Delegation (§5.3): a bot doesn't assign, and delegates only as a goal's lead (403 `cannot_summon`
+  otherwise); the assignee is a person who can read the repo; the tracking comment doesn't link the change (the
   change links the issue). A review request names a bot as `agent:<handle>` (the repo owner's) or
   by id. Failed checks are counted from any check source, inside the check's own write
   (`Db::upsert_check` → `bots::ways::on_check`), not a consumer after a cursor; the `blocked`
@@ -1679,8 +1679,8 @@ Where the build differs from this design, both here and in `http-api.md`:
   same plan (`plan_of` and provider), and a plan turn's end wakes the turns held on it; `plan_paced`
   reads the home's `usage_limits` as the relay last saved them (a window whose reset has passed
   counts for nothing) and looks again at the reset (at most an hour later); the turns cap (§7.5)
-  comes before the budget, so a capped turn reserves nothing; the budget's goal and pool checks
-  wait for goals (slice 10) and the pool (slice 9). Spent is this month's (UTC) `usage.usd` plus
+  comes before the budget, so a capped turn reserves nothing; the goal's budget comes first (slice 10) and
+  the pool's fallback key has its own cap (slice 9). Spent is this month's (UTC) `usage.usd` plus
   unlapsed reservations; a reservation lapses `turn_minutes` plus 10 minutes after it's made or
   renewed (renewed while the turn runs, when under 10 minutes are left). A turn held on its budget
   looks again every 10 minutes, and at once when the bot is edited.
@@ -1698,11 +1698,73 @@ Where the build differs from this design, both here and in `http-api.md`:
   in its repos. Pause and resume set the bot's `state`; resuming wakes its held turns. All four
   are in the audit log (`estop.on`, `estop.off`, `paused`, `resumed`). The CLI's `roll code bot
   estop` takes `owner/handle` for a bot or `owner` for all of an owner's bots.
-- Not built yet: the comments' 429, the avatar upload, the pool, the `bot` and `bot_request`
+- The pool (slice 9):
+  - The proxy is the binary `[pool] proxy` names in the host's `config.toml` (with an optional
+    `sha256` pin, `version`, `port`, `listen` and the `url` the org's other machines reach it
+    at): roll never downloads, builds or installs it. A machine without `[pool]` refuses
+    `pool.setup`; a sandbox host is refused (400 `pool_sandbox`) until an image carries the proxy.
+  - It runs as the daemon's own user, not a separate `pool` user (the daemon has no root); its
+    directory is 0700 and its config 0600, under the daemon's home.
+  - The daemon's commands are `pool.setup`, `pool.settings`, `pool.status`, `pool.signin.start`,
+    `pool.signin.finish`, `pool.signin.status`, `pool.signin.cancel`, `pool.account.set` (switch,
+    order and cap in one: §6.3's `pool.account.enable` and `pool.account.order` merged),
+    `pool.account.remove`, `pool.client` and `pool.client.revoke` (in place of `pool.keys`),
+    `pool.cooldown.reset` and `pool.remove`. The relay's commands route refuses every one (403).
+  - `pool.settings` changes only the routing (`PUT /config/routing/strategy`), never the whole
+    config.
+  - A pool turn's client key goes in `bot.start.pool` (sealed to the turn's home with
+    `roll-pool-client:<client>`), never as the home's endpoint, so a member's machine doesn't keep
+    the pool as its own endpoint; the session's provider gets the pool's address and that key in
+    place of the machine's endpoints.
+  - Which account served a turn isn't known to roll (`pool_account: null`); `requests_today` is
+    null; the proxy's usage by client key isn't read.
+  - `Pool.error` says why the host couldn't be reached or set up.
+  - `pool_for: bots_and_members` is refused (400 `pool_for`) until members' own agents can use
+    the pool (slice 9b, not built).
+  - Members aren't notified when a pool is deleted, and an account without quota signals isn't
+    moved to the end of the routing order.
+- Leads (slice 10):
+  - Any bot with `can_lead` is a lead in every turn: no project, no branch (`bot.start.lead`, the
+    daemon gives it an empty folder under `<home>/leads`), and `lead_no_code` (403) on changes,
+    file writes, git grants (clones, publishes, pulls) and pushes (`BotCaller::may_push`). It
+    isn't decided per turn origin.
+  - `bot.start.project` is optional (a lead's has none).
+  - `bot_goals` keeps `swept_at` (when the sweep last looked) and `updated_at`, not `quiet_since`:
+    a child's quiet time is read from its issue and its sessions; `work_plans` keeps
+    `changes_asked` (the last "Ask for changes" on that revision).
+  - `work_blockers` keeps every row; a blocker is open while its issue isn't `done` or `closed`
+    (the issue's state, which a landing sets, not the stricter "done" below).
+  - Approving reserves the plan's `budget_usd` whenever it's set (not only when a child runs on a
+    key), for 31 days, as a row with `turn_id` `goal:<work>`; a goal turn's own reservation
+    carries `goal_id`.
+  - A child's "done" (§5.7, 7) is computed, never stored: a landed change of the child with a
+    `landed` queue entry; each required check's newest commit status at the landed head is
+    `success` (with none, the change's own report when it landed as its head); and the newest
+    non-dismissed review by roll or by a bot that has no session on the child or its change
+    isn't `request_changes`. People's reviews don't count toward it (a bot's change needs a
+    person's approval to land anyway).
+  - The sweep runs in the automations round (an owner is due when a goal is `approved` or
+    `running` and its `swept_at` is 5 minutes old); `Code::bots_sweep` runs it now. When the lead
+    has a turn coming, the fingerprint moves on and no second turn is queued. Its message is
+    roll's line per child; issues' titles are marked as data and the turn is unattended.
+  - The plan request's `revise` answer queues the lead's turn with the person's words; `approve`
+    is the approve route. A plan request's answerer must write the repo (403 `not_a_writer`).
+  - Hand-outs are counted as the sessions opened on an issue; the 4th answers 429 `cap` and opens a
+    `blocked` request for the goal's approver.
+  - `PATCH /work/{id}` takes `parent_id` and `acceptance`; `WorkItem` doesn't answer them yet (the
+    goal read and the worker's turn message do). `WorkRef` adds `outside` (MCP's lockdown).
+  - `GoalChild` adds `done`; `digest` (the goal's and each child's) is roll's own words, not the
+    lead's.
+- Not built yet: the comments' 429, the avatar upload, the `bot` and `bot_request`
   events, `mentionable`, the test run, a turn's `plan_limit` during a run (§5.8, 2: the CLI's
-  limit error isn't on the wire yet), and the per-lead and per-goal caps (slice 10).
+  limit error isn't on the wire yet), the daily digest (`GET /v1/code/bots/digest`, §5.7, 9),
+  the goal's living status comment and plan card (§5.7, 2), the lead's last-landing check of each
+  acceptance criterion by its `check` (it's told to; roll doesn't check it), raising the per-goal
+  cap in the lead's settings, and members' own agents on the pool (slice 9b).
 - `GET …/comments` has no MCP tool yet (`no-tool.txt`); `comment_change`, `comment_work`,
-  `list_bots`, `bot_session`, `ask_bot`, `message_bot`, `stop_bot_session` and `report` are tools.
+  `list_bots`, `bot_session`, `ask_bot`, `message_bot`, `stop_bot_session`, `report`,
+  `delegate_work`, `set_work_blockers` and `update_work_plan` are tools; the plan's and the
+  goal's reads aren't (`no-tool.txt`).
 
 ---
 
@@ -2141,6 +2203,7 @@ export interface Pool {
   strategy: "round_robin" | "fill_first" | "weighted"; when_limited: "hold" | "fallback";
   fallback_endpoint: string | null; max_live: number | null; monthly_usd: number | null;
   live: number; live_limit: number; seal_key: string;
+  error: string | null; // why the host couldn't be reached or set up
   accounts: PoolAccount[]; // a member sees only their own
   created_by: string; created_at: number; updated_at: number;
 }
@@ -2157,7 +2220,9 @@ export interface PoolSignin {
   id: string; provider: string; url: string; state: "wait" | "ok" | "error";
   error: string | null; account: PoolAccount | null; expires_at: number;
 }
-export interface PoolSigninFinish { sealed: string }
+// The pasted address, sealed in the browser to `Pool.seal_key` with the context
+// `roll-pool-signin:<signin id>` (agents-api.ts `SealedSecret`), so a box for one sign-in never opens as another.
+export interface PoolSigninFinish { sealed: SealedSecret }
 
 export interface Comment {
   id: string; subject: { kind: "change" | "work"; id: string; repo: string };

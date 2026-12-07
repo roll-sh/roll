@@ -459,6 +459,9 @@ impl Code {
                 continue;
             }
             self.bot_inbox_round(&o).await;
+            if let Err(e) = self.sweep_goals(&o, false).await {
+                tracing::warn!(owner = %o, error = %e, "bots: sweeping goals");
+            }
             if let Err(e) = self.fire_schedules(&o).await {
                 tracing::warn!(owner = %o, error = %e, "automations: firing schedules");
             }
@@ -485,7 +488,7 @@ impl Code {
             &format!("SELECT owner_id FROM automations WHERE next_at IS NOT NULL AND next_at <= ? AND enabled = 1 AND deleted_at IS NULL \
              UNION SELECT owner_id FROM automation_events WHERE state = 'new' \
              UNION SELECT owner_id FROM automation_runs WHERE next_at IS NOT NULL AND next_at <= ? AND (claimed_until IS NULL OR claimed_until < ?) \
-             UNION {}", crate::bots::inbox::INBOX_DUE),
+             UNION {} UNION {}", crate::bots::inbox::INBOX_DUE, crate::bots::goals::goals_due(now / 1000)),
             params![now, now, now],
             |r| r.get(0),
         )?)

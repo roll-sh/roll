@@ -1124,6 +1124,77 @@ export interface RegistryList {
   error?: string;
 }
 
+// ── an org's pool (docs/code/bots.md §6.3; `crates/agent-proto/src/pool.rs`) ──
+
+export type PoolStrategy = "round_robin" | "fill_first" | "weighted";
+/** What `pool.setup` and `pool.settings` set: only the routing changes after setup. */
+export interface PoolSettings {
+  strategy: PoolStrategy;
+}
+/** One account's switch, order and cap (`pool.account.set`). */
+export interface PoolAccountSettings {
+  enabled: boolean;
+  priority: number;
+  weight: number;
+  /** 1 to 100. */
+  cap_percent: number;
+}
+export type PoolAccountState = "ready" | "limited" | "capped" | "signed_out" | "off" | "unknown";
+export interface PoolWindow {
+  id: string;
+  used_percent: number;
+  /** Unix seconds. */
+  resets_at: number | null;
+}
+export interface PoolHealth {
+  state: PoolAccountState;
+  windows: PoolWindow[];
+  recovery_stage: string | null;
+  checked_at: number | null;
+}
+/** An account as `pool.status` reports it: no sign-in, no email, no token. */
+export interface PoolAccountInfo {
+  name: string;
+  provider: string;
+  health: PoolHealth;
+  requests: number | null;
+}
+/** `pool.status`'s (and `pool.setup`'s) answer. */
+export interface PoolStatus {
+  running: boolean;
+  version: string;
+  /** How the org's other machines reach it; null: only the host itself. */
+  url: string | null;
+  local_url: string;
+  accounts: PoolAccountInfo[];
+  clients: string[];
+  error: string | null;
+}
+/** `pool.signin.start`'s answer. */
+export interface PoolSigninStarted {
+  url: string;
+  state: string;
+}
+export interface PoolSigninStatus {
+  state: "wait" | "ok" | "error";
+  error: string | null;
+  /** The proxy's name for the account it made, once `ok`. */
+  account: string | null;
+}
+/** `pool.client`'s answer: the client key sealed to the home that asked (`roll-pool-client:<client>`). */
+export interface PoolClientKey {
+  client: string;
+  sealed: SealedSecret;
+  url: string | null;
+  local_url: string;
+}
+/** `bot.start`'s pool: the turn's provider goes through it with this client key. */
+export interface BotPool {
+  base_url: string;
+  client: string;
+  sealed: SealedSecret;
+}
+
 export interface SettingsBase {
   worktree_dir: string;
   branch_prefix: string;
@@ -1348,7 +1419,8 @@ export type Command =
    */
   | {
       type: "bot.start";
-      project: ProjectId;
+      /** The repo's project on the machine; none for a lead's turn (`lead`). */
+      project?: ProjectId;
       provider: ProviderId;
       model?: string;
       effort?: string;
@@ -1359,6 +1431,10 @@ export type Command =
       branch: string;
       mcp: BotMcp;
       isolated?: boolean;
+      /** The org's pool for this turn (docs/code/bots.md §6.3). */
+      pool?: BotPool;
+      /** A lead's turn (§7.5): no checkout, an empty directory of its own. */
+      lead?: boolean;
     }
   | {
       type: "thread.configure";
@@ -1436,6 +1512,24 @@ export type Command =
   /** Newest first: after `after` (the live tail) or before `before` (paging back). */
   | { type: "gateway.log"; after?: number; before?: number; limit: number; errors?: boolean }
   | { type: "gateway.log.body"; seq: number }
+  /**
+   * An org's pool (docs/code/bots.md §6.3): only roll's relay sends these (the commands route
+   * refuses them with 403); each maps onto one of the proxy's management endpoints.
+   */
+  | { type: "pool.setup"; settings: PoolSettings }
+  | { type: "pool.settings"; settings: PoolSettings }
+  | { type: "pool.status" }
+  | { type: "pool.signin.start"; provider: string }
+  /** `sealed` is the pasted address, sealed to the host with `roll-pool-signin:<signin>`. */
+  | { type: "pool.signin.finish"; signin: string; state: string; sealed: SealedSecret }
+  | { type: "pool.signin.status"; state: string }
+  | { type: "pool.signin.cancel"; state: string }
+  | { type: "pool.account.set"; account: string; settings: PoolAccountSettings }
+  | { type: "pool.account.remove"; account: string }
+  | { type: "pool.client"; client: string; seal_key: string }
+  | { type: "pool.client.revoke"; client: string }
+  | { type: "pool.cooldown.reset" }
+  | { type: "pool.remove" }
   /** Install an agent of the ACP registry on the machine; replies once it's offered as `acp:<agent>`. */
   | { type: "registry.install"; agent: string }
   /** Remove an agent the daemon installed from the registry. */
@@ -1460,7 +1554,7 @@ export interface BotMcp {
 }
 
 /** Queries only answer; they never change state. */
-export const QUERIES: readonly CommandType[] = ["diff.get", "fs.list", "fs.read", "git.status", "terminal.scrollback", "registry.list", "gateway.status", "gateway.usage", "gateway.log", "gateway.log.body"];
+export const QUERIES: readonly CommandType[] = ["diff.get", "fs.list", "fs.read", "git.status", "terminal.scrollback", "registry.list", "gateway.status", "gateway.usage", "gateway.log", "gateway.log.body", "pool.signin.status"];
 
 export interface CommandRequest {
   /** The idempotency key: retrying with the same id never runs the command twice. */
@@ -1531,6 +1625,10 @@ export type Reply =
   | ({ type: "gateway_usage" } & UsageReport)
   | { type: "gateway_log"; entries: LogEntry[] }
   | ({ type: "gateway_log_body" } & LogBody)
+  | ({ type: "pool_status" } & PoolStatus)
+  | ({ type: "pool_signin" } & PoolSigninStarted)
+  | ({ type: "pool_signin_status" } & PoolSigninStatus)
+  | ({ type: "pool_client" } & PoolClientKey)
   | ({ type: "registry" } & RegistryList)
   | { type: "error"; code: ErrorCode; message: string };
 
@@ -2159,6 +2257,22 @@ const endpointSpecFields = {
 };
 const endpointSpecD = obj<EndpointSpec>(endpointSpecFields);
 const sealedSecretD = obj<SealedSecret>({ v: int, epk: str, nonce: str, ct: str });
+const poolSettingsD = obj<PoolSettings>({ strategy: withDefault(literal("round_robin", "fill_first", "weighted"), () => "round_robin" as const) });
+const poolHealthD = obj<PoolHealth>({
+  state: withDefault(literal("ready", "limited", "capped", "signed_out", "off", "unknown"), () => "unknown" as const),
+  windows: withDefault(array(obj<PoolWindow>({ id: str, used_percent: int, resets_at: opt(int) })), () => []),
+  recovery_stage: opt(str),
+  checked_at: opt(int),
+});
+const poolStatusD = obj<PoolStatus>({
+  running: bool,
+  version: str,
+  url: opt(str),
+  local_url: str,
+  accounts: array(obj<PoolAccountInfo>({ name: str, provider: str, health: poolHealthD, requests: opt(int) })),
+  clients: array(str),
+  error: opt(str),
+});
 const keyChangeD: Decoder<KeyChange> = tagged("type", {
   keep: obj<object>({}),
   clear: obj<object>({}),
@@ -2403,7 +2517,7 @@ export const commandD: Decoder<Command> = tagged("type", {
   ),
   "bot.start": cmd<"bot.start">(
     obj({
-      project: str,
+      project: optional(str),
       provider: str,
       model: optional(str),
       effort: optional(str),
@@ -2413,6 +2527,8 @@ export const commandD: Decoder<Command> = tagged("type", {
       branch: str,
       mcp: obj<BotMcp>({ name: str, url: str, headers: withDefault(map(str), () => ({})) }),
       isolated: optional(bool),
+      pool: optional(obj<BotPool>({ base_url: str, client: str, sealed: sealedSecretD })),
+      lead: optional(bool),
     }),
   ),
   "thread.configure": cmd<"thread.configure">(
@@ -2472,6 +2588,21 @@ export const commandD: Decoder<Command> = tagged("type", {
   "gateway.usage": cmd<"gateway.usage">(obj({ from: int, to: int, by: optional(usageByD), bucket: optional(usageBucketD) })),
   "gateway.log": cmd<"gateway.log">(obj({ after: optional(int), before: optional(int), limit: withDefault(int, () => 0), errors: optional(bool) })),
   "gateway.log.body": cmd<"gateway.log.body">(obj({ seq: int })),
+  "pool.setup": cmd<"pool.setup">(obj({ settings: poolSettingsD })),
+  "pool.settings": cmd<"pool.settings">(obj({ settings: poolSettingsD })),
+  "pool.status": cmd<"pool.status">(obj({})),
+  "pool.signin.start": cmd<"pool.signin.start">(obj({ provider: str })),
+  "pool.signin.finish": cmd<"pool.signin.finish">(obj({ signin: str, state: str, sealed: sealedSecretD })),
+  "pool.signin.status": cmd<"pool.signin.status">(obj({ state: str })),
+  "pool.signin.cancel": cmd<"pool.signin.cancel">(obj({ state: str })),
+  "pool.account.set": cmd<"pool.account.set">(
+    obj({ account: str, settings: obj<PoolAccountSettings>({ enabled: bool, priority: int, weight: int, cap_percent: int }) }),
+  ),
+  "pool.account.remove": cmd<"pool.account.remove">(obj({ account: str })),
+  "pool.client": cmd<"pool.client">(obj({ client: str, seal_key: str })),
+  "pool.client.revoke": cmd<"pool.client.revoke">(obj({ client: str })),
+  "pool.cooldown.reset": cmd<"pool.cooldown.reset">(obj({})),
+  "pool.remove": cmd<"pool.remove">(obj({})),
   "registry.install": cmd<"registry.install">(obj({ agent: str })),
   "registry.remove": cmd<"registry.remove">(obj({ agent: str })),
   "registry.list": cmd<"registry.list">(obj({})),
@@ -2513,6 +2644,10 @@ export const replyD: Decoder<Reply> = tagged("type", {
   gateway_usage: usageReportD,
   gateway_log: obj<{ entries: LogEntry[] }>({ entries: array(logEntryD) }),
   gateway_log_body: logBodyD,
+  pool_status: poolStatusD,
+  pool_signin: obj<PoolSigninStarted>({ url: str, state: str }),
+  pool_signin_status: obj<PoolSigninStatus>({ state: literal("wait", "ok", "error"), error: opt(str), account: opt(str) }),
+  pool_client: obj<PoolClientKey>({ client: str, sealed: sealedSecretD, url: opt(str), local_url: str }),
   registry: registryListD,
   pulled: pullResultD,
   cleaned: obj<CleanupReport>({ removed: array(str), kept: array(obj<{ thread: string; reason: KeptReason }>({ thread: str, reason: keptReasonD })) }),

@@ -372,11 +372,12 @@ impl Launch {
                 .collect();
             Some(McpFile::write(&json!({"mcpServers": servers})).context("writing the MCP config for Claude Code")?)
         };
-        let mut env = claude.cfg.get().env;
+        let own = cfg.provider.clone().unwrap_or_else(|| claude.cfg.get());
+        let mut env = own.env;
         env.extend(cfg.env.iter().cloned());
         Ok(Self {
             binary: claude.binary(),
-            pre_args: claude.cfg.get().args,
+            pre_args: own.args,
             env,
             cwd: cfg.cwd.clone(),
             model: models::compile(cfg.model.as_deref(), cfg.effort.as_deref(), &cfg.options),

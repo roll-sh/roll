@@ -63,6 +63,7 @@ pub mod automation;
 pub mod endpoint;
 pub mod gateway;
 pub mod identity;
+pub mod pool;
 pub mod registry;
 pub mod seal;
 
@@ -75,6 +76,10 @@ pub use gateway::{
     UsageReport, UsageRow, WireFormat, gateway_limits,
 };
 pub use identity::{IdentityColor, MachineAppearance, MachineKind, ProjectIcon, ProjectLogo};
+pub use pool::{
+    BotPool, PoolAccountInfo, PoolAccountSettings, PoolAccountState, PoolClientKey, PoolHealth, PoolSettings, PoolSigninStarted, PoolSigninState, PoolSigninStatus,
+    PoolStatus, PoolStrategy, PoolWindow, pool_limits,
+};
 pub use registry::{RegistryAgent, RegistryInstalled, RegistryIntegrity, RegistryKind, RegistryList, is_registry_id};
 
 /// A provider instance on a machine: `codex`, `claude`, or `acp:<name>` (an ACP agent from the
@@ -2202,7 +2207,9 @@ pub enum Command {
     /// (the commands route refuses it); answers `Reply::Created` with the thread.
     #[serde(rename = "bot.start")]
     BotStart {
-        project: ProjectId,
+        /// The repo's project on this machine; none for a lead (`lead`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<ProjectId>,
         provider: ProviderId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
@@ -2219,6 +2226,15 @@ pub enum Command {
         mcp: BotMcp,
         #[serde(default, skip_serializing_if = "is_false")]
         isolated: bool,
+        /// The org's pool (docs/code/bots.md §6.3): the turn's provider goes through it, as an
+        /// endpoint of the `cliproxy` kind for this turn only, with the client key sealed to this
+        /// home. Unset: the provider runs as the credential the relay decided.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pool: Option<BotPool>,
+        /// A lead's turn (docs/code/bots.md §7.5): it writes no code, so it gets no checkout. It
+        /// runs in an empty directory of its thread's own (no project, no worktree, no branch).
+        #[serde(default, skip_serializing_if = "is_false")]
+        lead: bool,
     },
     /// Change what future runs use. Switching provider hands the conversation over with a
     /// summary (T3's provider handoff).
@@ -2485,6 +2501,48 @@ pub enum Command {
     #[serde(rename = "gateway.log.body")]
     GatewayLogBody { seq: u64 },
 
+    // The org's pool (docs/code/bots.md §6.3; `pool.rs`). Only roll's relay sends these (the
+    // commands route refuses them): each maps onto one of the proxy's management endpoints.
+    /// Set the pool up on this machine (or check it's up): a management key kept in `agent.db`,
+    /// the proxy's fixed config, the proxy started. Running it again applies `settings` and
+    /// starts the proxy if it stopped. Answers `pool_status`.
+    #[serde(rename = "pool.setup")]
+    PoolSetup { settings: PoolSettings },
+    /// Change the routing (the only setting roll changes after setup).
+    #[serde(rename = "pool.settings")]
+    PoolSettings { settings: PoolSettings },
+    /// The proxy's accounts and their health, with each member's cap held (answers `pool_status`).
+    #[serde(rename = "pool.status")]
+    PoolStatus {},
+    /// Start a provider sign-in (answers `pool_signin`).
+    #[serde(rename = "pool.signin.start")]
+    PoolSigninStart { provider: String },
+    /// Finish one: `sealed` is the address the provider sent the browser to, sealed to this
+    /// daemon with [`pool::signin_context`]`(signin)`; its `state` must be the sign-in's.
+    #[serde(rename = "pool.signin.finish")]
+    PoolSigninFinish { signin: String, state: String, sealed: SealedSecret },
+    #[serde(rename = "pool.signin.status")]
+    PoolSigninStatus { state: String },
+    #[serde(rename = "pool.signin.cancel")]
+    PoolSigninCancel { state: String },
+    /// An account's switch, order and cap (the relay's whole row for it).
+    #[serde(rename = "pool.account.set")]
+    PoolAccountSet { account: String, settings: PoolAccountSettings },
+    /// Delete an account's sign-in from the proxy.
+    #[serde(rename = "pool.account.remove")]
+    PoolAccountRemove { account: String },
+    /// A client key for a bot home, made the first time and kept; sealed to `seal_key` (the
+    /// home's) with [`pool::client_context`]`(client)` (answers `pool_client`).
+    #[serde(rename = "pool.client")]
+    PoolClient { client: String, seal_key: String },
+    #[serde(rename = "pool.client.revoke")]
+    PoolClientRevoke { client: String },
+    #[serde(rename = "pool.cooldown.reset")]
+    PoolCooldownReset {},
+    /// Stop the proxy and delete everything of the pool on this machine, every sign-in included.
+    #[serde(rename = "pool.remove")]
+    PoolRemove {},
+
     // Queries.
     /// The diff of a run (checkpoint before → after), or of the whole thread when `run` is
     /// unset (base → now, including uncommitted work).
@@ -2521,6 +2579,26 @@ pub enum Command {
 }
 
 impl Command {
+    /// The org's pool's commands (`pool.*`): only roll's relay sends them.
+    pub fn is_pool(&self) -> bool {
+        matches!(
+            self,
+            Command::PoolSetup { .. }
+                | Command::PoolSettings { .. }
+                | Command::PoolStatus {}
+                | Command::PoolSigninStart { .. }
+                | Command::PoolSigninFinish { .. }
+                | Command::PoolSigninStatus { .. }
+                | Command::PoolSigninCancel { .. }
+                | Command::PoolAccountSet { .. }
+                | Command::PoolAccountRemove { .. }
+                | Command::PoolClient { .. }
+                | Command::PoolClientRevoke { .. }
+                | Command::PoolCooldownReset {}
+                | Command::PoolRemove {}
+        )
+    }
+
     /// Queries only answer; they never change state. The relay may retry them freely.
     pub fn is_query(&self) -> bool {
         matches!(
@@ -2534,6 +2612,7 @@ impl Command {
                 | Command::GatewayUsage { .. }
                 | Command::GatewayLog { .. }
                 | Command::GatewayLogBody { .. }
+                | Command::PoolSigninStatus { .. }
                 | Command::RegistryList {}
         )
     }
@@ -2581,6 +2660,10 @@ pub enum Reply {
     GatewayUsage(UsageReport),
     GatewayLog { entries: Vec<LogEntry> },
     GatewayLogBody(LogBody),
+    PoolStatus(PoolStatus),
+    PoolSignin(PoolSigninStarted),
+    PoolSigninStatus(PoolSigninStatus),
+    PoolClient(PoolClientKey),
     /// What `registry.list` found.
     Registry(RegistryList),
     Error(ReplyError),

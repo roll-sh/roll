@@ -244,6 +244,7 @@ fn session_config(cwd: &Path, runtime: RuntimeMode) -> SessionConfig {
         mcp: Vec::new(),
         instructions: None,
         isolated: false,
+        provider: None,
     }
 }
 

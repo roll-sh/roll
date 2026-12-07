@@ -762,21 +762,22 @@ WorkItem = {id, repo_id, repo, number /* shares the per-repo counter with change
 WorkPerson = {kind: "person" | "bot", id /* own_… or bot_… */, name /* a person's name; a bot's handle, owner/handle from another owner */, display_name}
 
 GET   /v1/code/repos/{owner}/{repo}/work?state=&label= → WorkItem[]
-POST  /v1/code/repos/{owner}/{repo}/work {title, body?, labels?, priority?} → WorkItem
+POST  /v1/code/repos/{owner}/{repo}/work {title, body?, labels?, priority?, parent_id?, acceptance?} → WorkItem
+      parent_id: the goal it's part of (its id or number, same repo); acceptance: Acceptance[] (Goals).
 POST  /v1/code/repos/{owner}/{repo}/work/claim {agent, labels?, lease_s?} → WorkItem | 204
 GET   /v1/code/repos/{owner}/{repo}/work/{number} → WorkItem
-GET   /v1/code/work/{id} → WorkItem · PATCH {title?, body?, labels?, priority?, state?, assignee?, delegate?} → WorkItem
+GET   /v1/code/work/{id} → WorkItem · PATCH {title?, body?, labels?, priority?, state?, assignee?, delegate?, parent_id?, acceptance?} → WorkItem
       assignee: a person's name who can read the repo, or null (400 otherwise). delegate: a bot (its id,
       handle or owner/handle; 400 `not_a_bot`), or null. Delegating asks the bot as the caller (Bots): in the
       same write its session on the issue and a `delegate` turn, and the caller answers for it when nobody
       does; 403 `cannot_summon` when the caller may not summon it, it can't reach the repo, or the caller is a
-      bot. Changing or clearing the delegate stops the previous bot's session there.
+      bot that isn't the goal's lead (Goals). Changing or clearing the delegate stops the previous bot's session there.
 POST  /v1/code/work/{id}/heartbeat | /release | /complete {agent?} → WorkItem
 ```
 
 ## Bots
 
-Named AI teammates (docs/code/bots.md is the design; these are its slices 1 to 8). A bot belongs to
+Named AI teammates (docs/code/bots.md is the design; these are its slices 1 to 10). A bot belongs to
 an owner: an org's bot, or a person's own (`personal`). The dashboard's types are `lib/bots-api.ts`,
 field for field. Errors from these routes also carry `code` (`{error, code}`), and a bot someone may
 not see is a 404, never a 403. People are named by their owner name. "Member" is `Code::manages` or
@@ -921,7 +922,8 @@ another member's: none is `asker_no_plan` (refused, with the org's `asker_fallba
 `credential` request when it set one). Unattended work never runs on an asker's plan: `auto` is the
 owner's `default_endpoint`, else the bot's own `owner_plan` or key, else held `no_unattended`. A
 member's own bot in an org whose `personal_bots` is off isn't acknowledged and is refused
-(`personal_bots_off`). The pool is held `no_pool` until orgs have pools. Each new credential and
+(`personal_bots_off`). A pool turn with no pool is held `no_pool` (a member's own bot whose person
+left the org is refused `no_pool`); the pool's own holds are below. Each new credential and
 each refusal is in the audit log (`turn.credential`, `turn.refused`).
 
 Then the limits (§5.8, §7.4, §7.5), in this order: one plan account (`owner_plan`, `asker_plan`:
@@ -944,7 +946,7 @@ OwnerBotSettings = {default_credential: "auto" | "owner_plan" | "asker_plan" | "
                     estop_at: number | null, digest_hour, tz, effective_default /* read-only: what auto means now */,
                     updated_by: string | null, updated_at: number | null}
 MemberSetup = {home: Home | null, providers: string[], home_online, auth: {provider, auth: "ready" | "missing" | "unknown"}[]}
-Seat        = {member, turns_asked, turns_own_plan, turns_pool, minutes, tokens, bots: string[], pool_accounts: []}
+Seat        = {member, turns_asked, turns_own_plan, turns_pool, minutes, tokens, bots: string[], pool_accounts: {id, state: PoolAccountState}[]}
 AuditEntry  = {id, actor /* a person's name, "@handle" for a bot, "roll" */, action, detail /* ids and setting names only */, at}
 BotOptions  = {homes: {home: HomeInput, label, online, providers: {id, name, auth, models: {id, name, default, efforts: string[]}[]}[]}[],
                endpoints: {id, name, kind, keys_only}[], repos: {repo, level: "read" | "write"}[], manage}
@@ -985,6 +987,68 @@ A report with `needs_input` opens a `question` for whoever asked (else the sessi
 teammate's ask of a member's own bot opens a `credential` request for the member with a 4-hour
 deadline; past it the turn is refused as declined.
 
+### The org's pool
+
+An org can pool its members' provider subscriptions for its bots (docs/code/bots.md §6.3). The
+pool is a proxy (CLIProxyAPI) on one of the org's machines, whose `config.toml` names it (`[pool]
+proxy = …`); roll sets it up and manages it only through the daemon's fixed `pool.*` commands.
+Sign-ins live only inside that proxy on that machine: never in roll's database, the relay or a
+reply. A member adds their own account: the dashboard (or `roll code bot pool add`) opens the
+provider's sign-in, and the address the provider sends them to is sealed in their browser to the
+host's `seal_key` (`roll-pool-signin:<signin id>` as the context) and passed on unopened. Nothing
+here answers a credential.
+
+A turn on the pool (`mode: "pool"`) asks the host for its status first (an account of someone who
+left the org is deleted then, before anything else uses the pool), then: the host away or the
+pool not running is held `pool_unreachable`; no account in good standing is held `pool_limited`
+until the soonest reset, or runs on `fallback_endpoint` when `when_limited` is `fallback`
+(`decided_by: "pool.when_limited"`, its month capped by `monthly_usd`, past it held `budget`);
+`max_live` turns (two per account in good standing without one) already on it is held `pool_busy`.
+Otherwise the host hands out a client key sealed to the turn's home and the turn runs through the
+pool's address (`local_url` on the host itself, its `url` elsewhere). Which account served a turn
+isn't known to roll (`pool_account: null`).
+
+```
+PoolAccountState = "ready" | "limited" | "capped" /* past its member's cap */ | "signed_out" | "off" | "unknown" /* no quota signals yet */
+PoolAccount = {id /* pac_… */, member: string | null /* null: the org's own */, added_by, provider: "claude" | "codex" | "antigravity",
+               label, enabled, priority, weight, cap_percent /* 1–100: the share of each window the member lends */,
+               health: {state: PoolAccountState, windows: {id, used_percent, resets_at: number | null}[],
+                        recovery_stage: string | null, checked_at: number | null},
+               requests_today: null, created_at}
+Pool        = {state: "creating" | "ready" | "unreachable" | "removing", host: {kind: "machine", id, label}, proxy_version,
+               pool_for: "bots", join_policy: "own_choice" | "org_accounts", strategy: "round_robin" | "fill_first" | "weighted",
+               when_limited: "hold" | "fallback", fallback_endpoint: string | null, max_live: number | null, monthly_usd: number | null,
+               live, live_limit, seal_key /* the host's: seal a sign-in's address to it */, error: string | null,
+               accounts: PoolAccount[] /* an admin sees all; a member their own */, created_by, created_at, updated_at}
+PoolSignin  = {id /* psi_… */, provider, url /* the provider's sign-in page */, state: "wait" | "ok" | "error", error: string | null,
+               account: PoolAccount | null /* once ok */, expires_at /* 5 minutes after it started */}
+
+GET    /v1/code/agents/{owner}/bots/pool → Pool                              member (403 a bot); 404 `no_pool`. Reads the host's status when it's online
+POST   /v1/code/agents/{owner}/bots/pool {host: {kind: "machine", id}} → 201 Pool
+       admin; an org (400 `not_an_org`); one of its machines (400 `not_your_machine`; `{kind: "sandbox"}`: 400 `pool_sandbox`,
+       not built); 409 `pool_exists`. Set up on the host now when it's online, else at the next read or pool turn.
+PATCH  /v1/code/agents/{owner}/bots/pool Partial<{join_policy, strategy, when_limited, fallback_endpoint, max_live, monthly_usd}> → Pool
+       admin; 400 `pool_for` (`bots_and_members`: not built), 400 `no_endpoint` (not one of the org's endpoints, or
+       `fallback` without one). A new strategy goes to the host first. Held turns look again.
+DELETE /v1/code/agents/{owner}/bots/pool → 204                               admin: the host stops the proxy and deletes every sign-in, then the rows go
+POST   /v1/code/agents/{owner}/bots/pool/signins {provider} → 201 PoolSignin
+       member: under `own_choice` a person adds their own (403 `join_policy` for an org's token or the operator), under
+       `org_accounts` an admin adds the org's (403 `join_policy` others). 400 `provider`.
+GET    /v1/code/agents/{owner}/bots/pool/signins/{id} → PoolSignin          whoever started it (404 others): asks the host; once `ok`, files the account
+                                                                              (cap 50%, "<name>'s Claude"; signing in again to one's own renews it)
+POST   /v1/code/agents/{owner}/bots/pool/signins/{id}/finish {sealed: SealedSecret} → PoolSignin
+       whoever started it; 400 `bad_box` (not a box, or the host couldn't open it or the address isn't this sign-in's),
+       410 `expired`, 409 `finished`.
+DELETE /v1/code/agents/{owner}/bots/pool/signins/{id} → 204                  whoever started it
+PATCH  /v1/code/agents/{owner}/bots/pool/accounts/{id} Partial<{enabled, label, cap_percent, priority, weight}> → PoolAccount
+       its member sets `label` and `cap_percent`, an admin `priority` and `weight` (403 the other's fields), either `enabled`;
+       404 anyone else. Goes to the host first. Turned on: held turns look again.
+DELETE /v1/code/agents/{owner}/bots/pool/accounts/{id} → 204                 its member or an admin (404 others): the host deletes its sign-in
+```
+
+A host that's away is 503 `pool_unreachable`; a host that lost its pool (its `[pool]` taken out, its
+home wiped) is 409 `pool_not_set_up` until the next read sets it up again.
+
 ### Comments
 
 A change's or an issue's conversation, for people and bots. Comments are a person's (signed in, or
@@ -1016,6 +1080,63 @@ session on the subject (or uses its open one), adds its tracking comment ("Queue
 session, queues a turn (keyed by the comment and bot, so a re-run adds nothing) and a `bot_inbox`
 row. Any other mention starts nothing and says nothing. Each new, edited or deleted comment is a
 `comment` event (Webhooks).
+
+### Goals
+
+A goal is an issue delegated to a bot with `can_lead` (docs/code/bots.md §5.7): the delegation opens
+the goal in `planning`. The lead writes the plan, a person who writes the repo approves it (or asks
+for changes, through the plan request), and the lead makes the goal's issues (`create_work` with
+`parent_id`), sets their order (`blockers`) and hands each one out (`PATCH /work/{id}` `delegate`).
+A lead writes no code: its turns have no checkout, and changes, file writes, git grants, clones
+and publishes answer 403 `lead_no_code`.
+
+```
+Acceptance = {id, text /* ≤ 1,000 bytes */, check: string | null /* a check that proves it */}
+PlanChild = {title, bot: string | null /* bot_… */, acceptance: Acceptance[], after: number[] /* 1-based positions of earlier children */}
+Plan = {work_id, rev, text, children: PlanChild[], budget_usd: number | null, written_by /* a person's name, a bot's handle */,
+        approved_by: string | null, approved_at: number | null, created_at,
+        revisions: {rev, written_by, approved_by, created_at}[]}
+WorkRef = {id, number, title, state}
+Goal = {work: WorkRef & {repo}, lead: PublicBot, state: "planning" | "approved" | "running" | "done" | "stopped",
+        plan: Plan | null, request: BotRequest | null /* the open plan request */,
+        changes_asked: {by, text: string | null, at} | null /* the last "Ask for changes" on the newest revision */,
+        children: GoalChild[], usd /* spent on the goal and its issues */, budget_usd: number | null /* the approved plan's */,
+        digest: string | null /* roll's words: "3 of 6 done · 1 blocked · …" */, updated_at}
+GoalChild = {work: WorkRef, bot: PublicBot | null, display: DisplayState | null, session: string | null,
+             blocked_by: number[] /* open blockers */, after: number[] /* every blocker */,
+             change: {number, title, state, checks: "passing" | "failing" | "pending" | null} | null,
+             usd, started_at: number | null, ended_at: number | null, quiet_since: number | null /* quiet for 30m */,
+             digest: string /* roll's line about it */, done: bool /* landed through the queue, green at the landed head, independently reviewed */}
+
+GET  /v1/code/work/{id}/blockers → {blocked_by: WorkRef[]}           reader; every blocker, done or not
+PUT  /v1/code/work/{id}/blockers {blocked_by: (id | number)[]} → the same
+     writer; a bot only as the lead of the issue's goal (403 `not_a_lead`, `not_your_goal`). Issues of
+     the same repo, at most 30; 400 `cycle` when one already waits for this issue. A turn on an issue with
+     an open blocker holds (`blocked_by`).
+GET  /v1/code/work/{id}/plan → Plan                                  reader; 404 when there's none
+PUT  /v1/code/work/{id}/plan {text, children, budget_usd, base_rev} → Plan
+     writer; a bot only as the goal's lead. A new revision on top of `base_rev` (0 for the first; 409
+     `stale_rev` otherwise); text ≤ 32 KiB (413), at most 30 children (429 `cap`), `bot` named as in
+     `delegate` (400 `not_a_bot`). A revision of an approved plan takes the goal back to `planning`. A
+     lead's opens a `plan` request (approve / revise) for the goal's assignee, or whoever delegated it.
+POST /v1/code/work/{id}/plan/approve {rev} → Plan
+     a person who writes the repo (403 `bot_approve` for a bot); 409 `stale_rev` unless `rev` is the
+     newest. In one write: the plan approved, the goal `approved` with the approver as its principal, the
+     plan request answered, the budget set aside for the goal (its turns on keys count against it, and the
+     owner's month counts what's left of it), and the lead's next turn queued. Approving again changes nothing.
+GET  /v1/code/work/{id}/goal → Goal                                  reader; 404 when the issue isn't a goal
+```
+
+Answering the plan request (`POST …/bots/requests/{id}/answer`) with `approve` is the approve above;
+with `revise` it records `changes_asked` and queues the lead's turn with the answer's words. A
+reader of the repo who isn't a writer gets 403 `not_a_writer`.
+
+A lead makes at most 10 issues an hour and 30 a goal (429 `cap`), only once the plan is approved
+(409 `plan_not_approved`). The 4th hand-out of one issue answers 429 `cap` and opens a `blocked`
+request for the goal's approver instead. The sweep runs every 5 minutes on the owner's agents node:
+it hashes each running goal's issues (states, their changes' heads and checks, open requests, done,
+quiet for 30 minutes) and queues the lead an unattended turn only when that differs from what it
+was last woken on, and none is coming already.
 
 ### Public bots
 

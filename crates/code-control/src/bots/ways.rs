@@ -135,11 +135,16 @@ impl Code {
     /// `PATCH /v1/code/work/{id}`'s `assignee` and `delegate` (§5.3), in one write: the columns, the
     /// previous delegate's session stopped, and a new delegate's session and `delegate` turn. The
     /// assignee is the person who answers for the issue; delegating without one makes it the
-    /// caller. A bot doesn't delegate (a lead's goal does, later).
+    /// caller. A bot only delegates as a lead, the children of its approved goal (§5.7, 4), and
+    /// then the goal's approver asks; delegating a goal to a lead opens the goal (§5.7, 1).
     pub(crate) async fn assign_work(&self, caller: &Caller, r: &RepoRow, w: &WorkItem, patch: &Value) -> Result<()> {
-        if caller.bot().is_some() {
-            return Err(Error::Coded(403, "cannot_summon", "A bot doesn't assign or delegate issues: a person does.".into()));
-        }
+        let handout = match caller.bot() {
+            Some(b) if !b.bot.can_lead || patch.get("assignee").is_some() || patch.get("delegate").is_none() => {
+                return Err(Error::Coded(403, "cannot_summon", "A bot doesn't assign or delegate issues: a person does, or a goal's lead hands out its issues.".into()));
+            }
+            Some(_) => Some(self.lead_handout(caller, w, patch.get("delegate").is_some_and(Value::is_string))?),
+            None => None,
+        };
         let me = match caller {
             Caller::Owner { id, .. } if self.db.owner_by_id(id)?.is_some_and(|o| o.kind == OwnerKind::User) => Some(id.clone()),
             _ => None,
@@ -167,7 +172,10 @@ impl Code {
         // A new delegate is asked by the caller, within the caller's rights.
         let ask = match &delegate {
             Some(Some(bot)) if w.delegate_id.as_deref() != Some(bot.id.as_str()) => {
-                let a = super::sessions::asker(self, caller, bot)?;
+                let a = match &handout {
+                    Some(h) => super::sessions::Asker { by: h.by.clone(), principal: h.principal.clone(), attended: h.attended },
+                    None => super::sessions::asker(self, caller, bot)?,
+                };
                 let rights = self.bot_caller_with(bot.clone(), None, Some(a.principal.clone()))?;
                 if !rights.repos.contains_key(&r.id) {
                     return Err(Error::Coded(403, "cannot_summon", format!("@{} has no access to {} within your rights.", bot.handle, r.full_name())));
@@ -200,20 +208,41 @@ impl Code {
             if let Some(old) = &old
                 && let Some(s) = c.query_row("SELECT id FROM bot_sessions WHERE bot_id = ? AND subject_kind = 'work' AND subject_id = ? AND open = 1", params![old, w.id], |r| r.get::<_, String>(0)).optional()?
             {
-                let by = me.clone().unwrap_or_else(|| super::OPERATOR.to_string());
+                let by = me.clone().or_else(|| handout.as_ref().map(|h| h.by.clone())).unwrap_or_else(|| super::OPERATOR.to_string());
                 stop_on(c, &s, &by)?;
                 stopped = Some(s);
             }
             let (Some(bot), Some(a)) = (d, &ask) else { return Ok((stopped, None)) };
             let who: Option<String> = c.query_row("SELECT assignee FROM work_items WHERE id = ?", [w.id.as_str()], |r| r.get(0))?;
             let reviewer = answers(&who).unwrap_or_else(|| self.owner_name_of(&a.principal));
-            let message = format!(
-                "Issue #{n} is delegated to you; @{reviewer} answers for it. Do it on your branch: push your work, open a change for it with `create_change` \
-                 (its `work` is #{n}, so it's linked to the issue), then ask @{reviewer} for a review with `request_review`. Your report says what changed and what's left.",
-                n = w.number
-            );
+            let parent = super::goals::parent_of(c, &w.id)?;
+            let goal = bot.can_lead && parent.is_none();
+            let mut message = if goal {
+                let base: i64 = c.query_row("SELECT COALESCE(MAX(rev), 0) FROM work_plans WHERE work_id = ?", [w.id.as_str()], |r| r.get(0))?;
+                format!(
+                    "Goal #{n} is delegated to you to lead; @{reviewer} answers for it. Plan it: read the issue, the code and the other issues, then write the plan \
+                     with `update_work_plan` (base_rev {base}): its text, the child issues with their bot, acceptance criteria and `after`, and `budget_usd`. \
+                     @{reviewer} approves it or asks for changes; you make no issue before it's approved.",
+                    n = w.number
+                )
+            } else {
+                format!(
+                    "Issue #{n} is delegated to you; @{reviewer} answers for it. Do it on your branch: push your work, open a change for it with `create_change` \
+                     (its `work` is #{n}, so it's linked to the issue), then ask @{reviewer} for a review with `request_review`. Your report says what changed and what's left.",
+                    n = w.number
+                )
+            };
+            if parent.is_some()
+                && let Some(criteria) = super::goals::acceptance_text(c, &w.id)?
+            {
+                message.push_str(&format!("\n\nIt's done when (its acceptance criteria):\n{criteria}"));
+            }
             let q = Queue { bot, kind: "work", subject: &w.id, repo: r, origin: "delegate", asked_by: Some(&a.by), principal: &a.principal, attended: a.attended, message: &message, key: &key };
-            Ok((stopped, Some(queue_turn(self, c, &mut promised, &q)?)))
+            let queued = queue_turn(self, c, &mut promised, &q)?;
+            if goal {
+                super::goals::open_goal(c, &w.id, &bot.id, &queued.session)?;
+            }
+            Ok((stopped, Some(queued)))
         })?;
         let mut owners: Vec<String> = Vec::new();
         if let Some(s) = &stopped {

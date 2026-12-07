@@ -176,6 +176,7 @@ fn session_config(cwd: &Path) -> SessionConfig {
         mcp: Vec::new(),
         instructions: None,
         isolated: false,
+        provider: None,
     }
 }
 

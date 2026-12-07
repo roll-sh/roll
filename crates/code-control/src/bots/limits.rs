@@ -36,7 +36,7 @@ fn is_plan(credential: &Value) -> bool {
 }
 
 /// The start of today and of this month (UTC), in Unix seconds; and the month as `2026-12`.
-fn today_and_month() -> (i64, i64, String, String) {
+pub(crate) fn today_and_month() -> (i64, i64, String, String) {
     use chrono::{Datelike, Utc};
     let d = Utc::now().date_naive();
     let day = d.and_hms_opt(0, 0, 0).map_or(0, |t| t.and_utc().timestamp());
@@ -107,7 +107,7 @@ pub(crate) fn paced(bot: &BotRow, t: &TurnRow, credential: &Value, m: &MachineRo
 }
 
 /// A turn's real cost, its usage's `usd` (keys only).
-fn usd_of(usage: &str) -> f64 {
+pub(crate) fn usd_of(usage: &str) -> f64 {
     parse_json(usage, json!({}))["usd"].as_f64().unwrap_or(0.0)
 }
 
@@ -156,6 +156,15 @@ pub(crate) fn reserve(code: &Code, bot: &BotRow, t: &TurnRow, credential: &Value
             )?;
             Ok(usages.iter().map(|u| usd_of(u)).sum::<f64>() + reserved.iter().sum::<f64>())
         };
+        // The turn's goal first (§7.4): what its approved plan set aside.
+        let goal = super::goals::goal_of_session(c, &t.session)?;
+        if let Some(g) = &goal
+            && let Some(cap) = super::goals::goal_budget(c, g)?
+            && super::goals::goal_spent(c, g)? + estimate > cap
+        {
+            let n: i64 = c.query_row("SELECT number FROM work_items WHERE id = ?", [g.as_str()], |r| r.get(0))?;
+            return Ok(Some(format!("Goal #{n} has used its ${cap:.2}. Approving a plan with a bigger budget lets its work go on.")));
+        }
         if let Some(cap) = session_cap
             && spent(c, "s.id", &t.session)? + estimate > cap
         {
@@ -164,16 +173,30 @@ pub(crate) fn reserve(code: &Code, bot: &BotRow, t: &TurnRow, credential: &Value
         if spent(c, "b.id", &bot.id)? + estimate > monthly {
             return Ok(Some(format!("@{} has used its ${monthly:.2} for {month_name}. An admin can raise it in @{} → Budget.", bot.handle, bot.handle)));
         }
+        // The pool's key, when every account was limited: its own monthly cap (§6.3).
+        if credential["decided_by"] == "pool.when_limited"
+            && let Some(cap) = super::pool::fallback_cap(c, &bot.owner_id)?
+        {
+            let usages: Vec<(String, Option<String>)> = c.query(
+                "SELECT t.usage, t.credential FROM bot_turns t JOIN bot_sessions s ON s.id = t.session_id JOIN bots b ON b.id = s.bot_id WHERE b.owner_id = ? AND t.created_at >= ?",
+                params![bot.owner_id, month_start],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let spent: f64 = usages.iter().filter(|(_, cr)| parse_json(cr.as_deref().unwrap_or("{}"), Value::Null)["decided_by"] == "pool.when_limited").map(|(u, _)| usd_of(u)).sum();
+            if spent + estimate > cap {
+                return Ok(Some(format!("The pool's fallback key has used its ${cap:.2} for {month_name}. An admin can raise it in Settings → Bots → Pool.")));
+            }
+        }
         let owner_cap: Option<f64> =
             c.query_row("SELECT monthly_cap_usd FROM owner_billing WHERE owner_id = ?", [bot.owner_id.as_str()], |r| r.get(0)).optional()?.flatten();
         if let Some(cap) = owner_cap
-            && spent(c, "b.owner_id", &bot.owner_id)? + estimate > cap
+            && spent(c, "b.owner_id", &bot.owner_id)? + super::goals::goals_reserved(c, &bot.owner_id, goal.as_deref())? + estimate > cap
         {
             return Ok(Some(format!("{owner_name}'s bots have used its ${cap:.2} for {month_name}. An admin can raise it in Settings → Billing.")));
         }
         c.execute(
-            "INSERT INTO bot_reservations (id, owner_id, bot_id, turn_id, goal_id, month, usd, expires_at, created_at) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?) ON CONFLICT (turn_id) DO NOTHING",
-            params![new_id("brs"), bot.owner_id, bot.id, t.id, month, estimate, now_ms + (minutes + 10) * 60_000, now()],
+            "INSERT INTO bot_reservations (id, owner_id, bot_id, turn_id, goal_id, month, usd, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (turn_id) DO NOTHING",
+            params![new_id("brs"), bot.owner_id, bot.id, t.id, goal, month, estimate, now_ms + (minutes + 10) * 60_000, now()],
         )?;
         c.execute("UPDATE bot_turns SET reserved_usd = ? WHERE id = ?", params![estimate, t.id])?;
         Ok(None)

@@ -805,8 +805,15 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
         let who = code.owner_name_of(&t.principal);
         return refused(code, &t, "no_access", format!("@{} can't reach {} within @{who}'s rights.", bot.handle, repo.full_name()));
     }
+    // An issue that waits for others holds until they're done (§6.6, row 19).
+    if !bot.can_lead
+        && let Some(text) = super::goals::blocked_text(code, &s.id).map_err(retry)?
+    {
+        code.hold_turn(&t, &s, "blocked_by", &text).map_err(retry)?;
+        return Ok(StepOutcome::Wait { after: HELD_RETRY });
+    }
     // 2. The credential (§3.4), every setting read now.
-    let (credential, member) = match code.credential_for(&bot, &t, &s, &repo).map_err(retry)? {
+    let (mut credential, member) = match code.credential_for(&bot, &t, &s, &repo).map_err(retry)? {
         Chosen::Run(c, member) => (c, member),
         Chosen::Done(o) => return Ok(o),
     };
@@ -833,6 +840,23 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
         code.hold_turn(&t, &s, "home_offline", &format!("@{}'s home, {}, is offline. The turn starts when it's back.", bot.handle, m.name)).map_err(retry)?;
         return Ok(StepOutcome::Wait { after: Duration::from_secs(30) });
     }
+    // On the org's pool (§6.3): its host now, its accounts, its live turns, and a client key
+    // sealed to this home; or the pool's key when every account is limited and it falls back.
+    let mut pool = None;
+    if credential["mode"] == "pool" {
+        let pool_owner = if bot.personal() { repo.owner_id.as_str() } else { bot.owner_id.as_str() };
+        match super::pool::dispatch(code, pool_owner, &t.id, &m).await.map_err(retry)? {
+            super::pool::OnPool::Run(p) => pool = Some(p),
+            super::pool::OnPool::Fallback(endpoint) => {
+                credential = super::credential::pool_fallback(code, &bot, &endpoint);
+                code.record_credential(&bot, &t, Some(&credential), None).map_err(retry)?;
+            }
+            super::pool::OnPool::Hold { reason, text, after } => {
+                code.hold_turn(&t, &s, reason, &text).map_err(retry)?;
+                return Ok(StepOutcome::Wait { after });
+            }
+        }
+    }
     // Caps (§7.5), then money on a key reserved in the write that checks the budgets (§7.4).
     if let Some(text) = super::limits::cap(code, &bot, &t).map_err(retry)? {
         return refused(code, &t, "cap", text);
@@ -844,10 +868,17 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
     if t.state == "held" {
         code.db.sql().execute("UPDATE bot_turns SET state = 'dispatching', reason = NULL, reason_text = NULL, resume_at = NULL WHERE id = ? AND state = 'held'", [t.id.as_str()]).map_err(retry)?;
     }
-    // 4. The repo on the home.
-    let Some(project) = project_on(code, ctx, &m, &repo, &caller, &t).await? else { return Ok(StepOutcome::Wait { after: Duration::from_secs(2) }) };
+    // 4. The repo on the home; a lead gets none, and no branch (§7.5).
+    let project = match bot.can_lead {
+        true => None,
+        false => match project_on(code, ctx, &m, &repo, &caller, &t).await? {
+            Some(p) => Some(ProjectId(p)),
+            None => return Ok(StepOutcome::Wait { after: Duration::from_secs(2) }),
+        },
+    };
     // 5. The branch: the session's, the change's when the bot may push it, else its own.
     let branch = match &s.branch {
+        _ if bot.can_lead => String::new(),
         Some(b) => b.clone(),
         None => {
             let change = (s.subject_kind == "change").then(|| code.db.change(&s.subject_id).ok().flatten()).flatten();
@@ -885,7 +916,7 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
     };
     let api = code.config.api_url.trim_end_matches('/');
     let cmd = Command::BotStart {
-        project: ProjectId(project),
+        project,
         provider: ProviderId(bot.provider.clone()),
         model: t.model.clone().or(bot.model.clone()),
         effort: bot.effort.clone(),
@@ -895,6 +926,8 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
         branch: branch.clone(),
         mcp: BotMcp { name: "roll".into(), url: format!("{api}/v1/code/mcp"), headers: BTreeMap::from([("Authorization".to_string(), format!("Bearer {token}"))]) },
         isolated: true,
+        pool,
+        lead: bot.can_lead,
     };
     let thread = match code.machine_command(&m, format!("bot_{}", t.id), "roll".into(), cmd, None).await {
         Reply::Created { id } => id,

@@ -314,6 +314,12 @@ GET /v1/code/changes/{id}/comments
 POST /v1/code/changes/{id}/comments
 DELETE /v1/code/changes/{id}/comments/{cid}
 PATCH /v1/code/changes/{id}/comments/{cid}
+GET /v1/code/work/{id}/blockers
+PUT /v1/code/work/{id}/blockers
+GET /v1/code/work/{id}/plan
+PUT /v1/code/work/{id}/plan
+POST /v1/code/work/{id}/plan/approve
+GET /v1/code/work/{id}/goal
 GET /v1/code/work/{id}/bot-sessions
 GET /v1/code/work/{id}/comments
 POST /v1/code/work/{id}/comments

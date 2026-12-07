@@ -78,6 +78,13 @@ impl Env {
         tokio::task::spawn_blocking(move || c.output().unwrap()).await.unwrap()
     }
 
+    /// `roll --json …`'s answer.
+    async fn json_of(&self, args: &[&str]) -> Value {
+        let out = self.run(&[&["--json"], args].concat()).await;
+        assert!(out.status.success(), "roll {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("roll {args:?}: not JSON ({e}): {}", String::from_utf8_lossy(&out.stdout)))
+    }
+
     async fn req(&self, method: &str, path: &str, body: Option<Value>) -> (reqwest::StatusCode, Value) {
         let mut b = self.http.request(method.parse().unwrap(), format!("{}{path}", self.api));
         if let Some(v) = body {
@@ -1025,4 +1032,112 @@ async fn a_bots_turn_runs_on_its_home_and_reports_through_mcp() {
     assert!(threads.iter().any(|t| t["worktree"]["branch"].as_str().is_some_and(|b| b.starts_with("bot/rev/"))), "{threads:?}");
     daemon.kill().unwrap();
     let _ = daemon.wait();
+}
+
+/// `roll code bot pool` end to end (docs/code/bots.md §6.3, §11): a machine whose `config.toml`
+/// names a "proxy" (a script that sleeps; CLIProxyAPI's management API is a fake on loopback)
+/// hosts the org's pool; `create` sets it up there, `add` prints the provider's sign-in link,
+/// reads the address the provider sends to from stdin, seals it to that machine for this sign-in
+/// and the account appears; `cap` and `remove` reach the proxy. The address's code goes to the
+/// proxy and nowhere else: not the relay's database or objects, not what roll or the daemon print.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pool_commands_add_an_account_sealed_to_the_pool_machine() {
+    use axum::http::{Method, StatusCode, Uri};
+    const CODE: &str = "CODE-SECRET-5150";
+    let seen: Arc<std::sync::Mutex<Vec<(String, String, Value)>>> = Arc::default();
+    let creds: Arc<std::sync::Mutex<Vec<Value>>> = Arc::default();
+    let (log_seen, creds2) = (seen.clone(), creds.clone());
+    let handler = move |method: Method, uri: Uri, body: axum::body::Bytes| {
+        let (seen, creds) = (log_seen.clone(), creds2.clone());
+        async move {
+            let path = uri.path().trim_start_matches("/v8/management").to_string();
+            let query = uri.query().unwrap_or_default().to_string();
+            let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            seen.lock().unwrap().push((method.to_string(), path.clone(), body.clone()));
+            let mut creds = creds.lock().unwrap();
+            let ok = (StatusCode::OK, axum::Json(json!({ "status": "ok" })));
+            match (method.as_str(), path.as_str()) {
+                ("GET", "/credentials") => (StatusCode::OK, axum::Json(json!({ "files": *creds }))),
+                ("GET", "/oauth/auth-url") => (StatusCode::OK, axum::Json(json!({ "url": "https://claude.ai/oauth/authorize?state=st-9", "state": "st-9" }))),
+                ("POST", "/oauth/callback") => {
+                    creds.push(json!({ "id": "claude-org.json", "name": "claude-org.json", "type": "claude", "provider": "claude", "disabled": false, "unavailable": false, "quota": { "signals": {} } }));
+                    ok
+                }
+                ("GET", "/oauth/status") => (StatusCode::OK, axum::Json(json!({ "status": "ok", "auth_id": "claude-org.json" }))),
+                ("DELETE", "/credentials") => {
+                    creds.retain(|c| format!("name={}", c["name"].as_str().unwrap_or_default()) != query);
+                    ok
+                }
+                _ => ok,
+            }
+        }
+    };
+    let app = axum::Router::new().route("/v8/management/{*rest}", axum::routing::any(handler));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let env = env().await;
+    let e = &env;
+    let proxy = e.dir.path().join("proxy.sh");
+    std::fs::write(&proxy, "#!/bin/sh\nexec sleep 600\n").unwrap();
+    std::fs::set_permissions(&proxy, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let config = std::fs::read_to_string(e.data.join("config.toml")).unwrap();
+    std::fs::write(e.data.join("config.toml"), format!("{config}\n[pool]\nproxy = {:?}\nport = {port}\n", proxy.to_str().unwrap())).unwrap();
+    e.login("box").await;
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&e.login).unwrap()).unwrap();
+    let machine = saved["machine"].as_str().unwrap().to_string();
+    let mut c = e.cmd(&["agent", "up"]);
+    c.env("ROLL_AGENT_FAKE", "1");
+    let mut daemon = c.spawn().unwrap();
+    let log = lines(&mut daemon);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !e.machines().await.first().is_some_and(|m| m["online"] == true && m["info"]["seal_key"].is_string()) {
+        assert!(Instant::now() < deadline, "never online: {:?}", e.machines().await);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let out = |o: &Output| format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+
+    let o = e.run(&["code", "bot", "pool", "acme", "create", "--machine", &machine]).await;
+    assert!(o.status.success() && out(&o).contains("pool on box: ready"), "{}", out(&o));
+    // The operator isn't a person: it adds the org's own accounts.
+    let (s, v) = e.req("PATCH", "/v1/code/agents/acme/bots/pool", Some(json!({ "join_policy": "org_accounts" }))).await;
+    assert!(s.is_success(), "{v}");
+
+    let mut add = e.cmd(&["code", "bot", "pool", "acme", "add", "claude"]);
+    add.stdin(Stdio::piped());
+    let o = tokio::task::spawn_blocking(move || {
+        let mut child = add.spawn().unwrap();
+        use std::io::Write;
+        child.stdin.take().unwrap().write_all(format!("http://localhost:54545/callback?code={CODE}&state=st-9\n").as_bytes()).unwrap();
+        child.wait_with_output().unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(o.status.success(), "{}", out(&o));
+    assert!(out(&o).contains("https://claude.ai/oauth/authorize?state=st-9") && out(&o).contains("added acme's Claude"), "{}", out(&o));
+    let callback: Vec<Value> = seen.lock().unwrap().iter().filter(|(m, p, _)| m == "POST" && p == "/oauth/callback").map(|(_, _, b)| b.clone()).collect();
+    assert_eq!(callback.len(), 1, "{callback:?}");
+    assert!(callback[0]["redirect_url"].as_str().is_some_and(|u| u.contains(CODE)), "{callback:?}");
+
+    let pool = e.json_of(&["code", "bot", "pool", "acme"]).await;
+    let account = pool["accounts"][0]["id"].as_str().unwrap_or_else(|| panic!("{pool}")).to_string();
+    let o = e.run(&["code", "bot", "pool", "acme", "cap", &account, "40"]).await;
+    assert!(o.status.success() && out(&o).contains("cap 40%"), "{}", out(&o));
+    let o = e.run(&["code", "bot", "pool", "acme", "remove", &account]).await;
+    assert!(o.status.success(), "{}", out(&o));
+    assert!(creds.lock().unwrap().is_empty(), "the proxy deleted its sign-in");
+    assert!(e.json_of(&["code", "bot", "pool", "acme"]).await["accounts"].as_array().unwrap().is_empty());
+
+    // The code went to the proxy and nowhere else.
+    let (_, state) = e.req("GET", "/v1/code/agents/acme/state", None).await;
+    assert!(!state.to_string().contains(CODE));
+    assert_eq!(files_holding(&e.dir.path().join("home"), CODE), Vec::<PathBuf>::new());
+    assert_eq!(files_holding(&e.dir.path().join("objects"), CODE), Vec::<PathBuf>::new());
+    // SAFETY: signalling the child this test started.
+    unsafe { libc::kill(daemon.id() as i32, libc::SIGINT) };
+    let status = tokio::task::spawn_blocking(move || wait_for(&mut daemon, Duration::from_secs(10))).await.unwrap().expect("stopped");
+    assert!(status.success(), "{status:?}");
+    let printed: Vec<String> = log.try_iter().collect();
+    assert!(!printed.iter().any(|l| l.contains(CODE)), "{printed:?}");
 }

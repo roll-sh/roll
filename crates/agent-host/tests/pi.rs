@@ -303,6 +303,7 @@ impl Harness {
             mcp: Vec::new(),
             instructions: None,
             isolated: false,
+            provider: None,
         }
     }
 

@@ -509,6 +509,7 @@ impl Host {
             mcp: vec![self.mcp.session_server(&t.id)],
             instructions: Some(super::instructions::for_thread(t)),
             isolated: false,
+            provider: None,
         };
         // A bot's turn: roll code's MCP server with the turn's token instead of this daemon's own
         // (both are `roll`; a bot delegates through roll code, docs/code/bots.md §6), and none of
@@ -516,6 +517,12 @@ impl Host {
         if let Some(bot) = &rt.private.bot {
             cfg.mcp = vec![crate::provider::McpServer { name: bot.mcp.name.clone(), url: bot.mcp.url.clone(), headers: bot.mcp.headers.clone().into_iter().collect() }];
             cfg.isolated = bot.isolated;
+            // On the org's pool: the pool is the provider's endpoint for this session, in place of
+            // the machine's own (whose key must never reach the pool's host).
+            if let Some(pool) = &bot.pool {
+                cfg.provider = Some(self.pool_use(&t.provider, pool)?);
+                cfg.env = Vec::new();
+            }
         }
         // A fork's first session settles how it gets its parent's conversation.
         let settling = cfg.resume.is_none() && matches!(rt.private.transfer, Some(super::Transfer::Pending { .. }));

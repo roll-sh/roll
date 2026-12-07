@@ -19,6 +19,9 @@ impl BotCaller {
     /// change is in `r` and its branch isn't the default branch. Never a tag, a delete's
     /// `refs/land/…` or anything else.
     pub fn may_push(&self, code: &Code, r: &RepoRow, refname: &str) -> bool {
+        if self.bot.can_lead {
+            return false;
+        }
         let Some(branch) = refname.strip_prefix("refs/heads/") else { return false };
         if branch == r.default_branch {
             return false;
@@ -56,6 +59,15 @@ impl Code {
         match caller.bot() {
             Some(_) => Err(Error::Coded(403, "bot_land", "Bots don't land. A person lands this change.".into())),
             None => Ok(()),
+        }
+    }
+
+    /// `403 lead_no_code`: a lead writes no code (§7.5): no change, no clone, no publish, no
+    /// git grant. Enforced here and in [`BotCaller::may_push`], not by its prompt.
+    pub(crate) fn refuse_lead_code(caller: &Caller) -> Result<()> {
+        match caller.bot() {
+            Some(b) if b.bot.can_lead => Err(Error::Coded(403, "lead_no_code", format!("@{} leads: it plans and hands out work, and writes no code.", b.bot.handle))),
+            _ => Ok(()),
         }
     }
 

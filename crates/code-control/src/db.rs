@@ -628,12 +628,17 @@ impl Db {
             crate::profile::SCHEMA,
             crate::stars::SCHEMA,
             crate::bots::SCHEMA,
+            crate::bots::pool::SCHEMA,
+            crate::bots::goals::SCHEMA,
         ] {
             sql.ensure_schema(schema)?;
         }
         for (table, column, decl) in COLUMNS.iter().chain(crate::bots::COLUMNS) {
             sql.add_column(table, column, decl)?;
         }
+        // A goal's children are read by their parent (bots.md §5.7); the column is newer than
+        // the table.
+        sql.migrate("work_items_parent_index", |c| c.execute_batch("CREATE INDEX IF NOT EXISTS work_parent ON work_items (parent_id)"))?;
         // A token named `agent:<x>` is a bot's (docs/code/bots.md §4.1): ones from before bots
         // name no bot record and go (roll isn't public: no compatibility path).
         sql.migrate("agent_tokens_need_a_bot", |c| {

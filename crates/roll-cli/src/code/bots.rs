@@ -1,4 +1,4 @@
-//! `roll code bot list|create|show|edit|delete|ask|sessions|stop|instructions|memory|settings`: an owner's bots over the HTTP
+//! `roll code bot list|create|show|edit|delete|ask|sessions|stop|instructions|memory|settings|pool`: an owner's bots over the HTTP
 //! API (docs/code/http-api.md, "Bots"; the design is docs/code/bots.md §11).
 
 use super::{Client, enc, pretty};
@@ -154,6 +154,32 @@ pub enum BotCmd {
         #[arg(long = "set", value_name = "KEY=VALUE")]
         set: Vec<String>,
     },
+    /// An org's pool of its members' subscriptions for its bots (§6.3): its status by default.
+    Pool {
+        owner: String,
+        #[command(subcommand)]
+        act: Option<PoolCmd>,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum PoolCmd {
+    /// The pool and its accounts (an admin sees every account, a member their own).
+    Status,
+    /// Set the pool up on one of the org's machines, whose config.toml names the proxy (its admins).
+    Create {
+        /// The machine's id.
+        #[arg(long)]
+        machine: String,
+    },
+    /// Add your own account (claude, codex or antigravity). Sign in at the link it prints, then
+    /// paste the address the provider sends you to: it isn't shown, and it's sealed to the pool's
+    /// machine before it leaves this one.
+    Add { provider: String },
+    /// Take an account out of the pool (`pac_…`): the pool's machine deletes its sign-in.
+    Remove { id: String },
+    /// Lend at most `percent` of each of your account's windows to the pool (1 to 100).
+    Cap { id: String, percent: u8 },
 }
 
 #[derive(Subcommand)]
@@ -550,6 +576,95 @@ pub async fn bot(c: &Client<'_>, json_out: bool, cmd: BotCmd) -> anyhow::Result<
                 println!("{k}: {}", if val.is_null() { "-".to_string() } else { s(val) });
             }
         }
+        BotCmd::Pool { owner, act } => pool(c, json_out, &owner, act.unwrap_or(PoolCmd::Status)).await?,
     }
     Ok(())
+}
+
+/// The one plain line where a pool is made and where an account is added (docs/code/bots.md §6.3).
+const POOL_TERMS: &str = "Pooled subscription sign-ins are outside the providers' terms (read 2026-12-06), and a provider can limit or close an account in the pool.";
+
+async fn pool(c: &Client<'_>, json_out: bool, owner: &str, act: PoolCmd) -> anyhow::Result<()> {
+    let p = format!("/v1/code/agents/{}/bots/pool", enc(owner));
+    match act {
+        PoolCmd::Status => {
+            let v = c.get(&p).await?;
+            if json_out {
+                return pretty(&v);
+            }
+            pool_show(&v);
+        }
+        PoolCmd::Create { machine } => {
+            eprintln!("{POOL_TERMS}");
+            let v = c.post(&p, json!({ "host": { "kind": "machine", "id": machine } })).await?;
+            if json_out {
+                return pretty(&v);
+            }
+            pool_show(&v);
+        }
+        PoolCmd::Add { provider } => {
+            let seal_key = s(&c.get(&p).await?["seal_key"]);
+            if seal_key.is_empty() {
+                bail!("the pool's machine hasn't connected with a roll that seals keys yet: try again once it's online");
+            }
+            let started = c.post(&format!("{p}/signins"), json!({ "provider": provider })).await?;
+            let id = s(&started["id"]);
+            eprintln!("{POOL_TERMS}\n");
+            eprintln!("Sign in at this link, in any browser:\n\n  {}\n", s(&started["url"]));
+            eprintln!("The provider then sends you to an address that may not load: copy it from the address bar.");
+            let address = crate::secrets::read_secret("the address", false)?;
+            let address = address.trim();
+            anyhow::ensure!(!address.is_empty(), "no address given: nothing sent");
+            let sealed = agent_proto::seal::seal_with(&seal_key, &agent_proto::pool::signin_context(&id), address).map_err(|e| anyhow::anyhow!("sealing the address: {e}"))?;
+            let mut v = c.post(&format!("{p}/signins/{}/finish", enc(&id)), json!({ "sealed": sealed })).await?;
+            for _ in 0..30 {
+                if v["state"] != "wait" {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                v = c.get(&format!("{p}/signins/{}", enc(&id))).await?;
+            }
+            if json_out {
+                return pretty(&v);
+            }
+            match v["state"].as_str() {
+                Some("ok") => println!("added {} ({}), lending {}% of each window", s(&v["account"]["label"]), s(&v["account"]["id"]), s(&v["account"]["cap_percent"])),
+                Some("error") => bail!("the sign-in failed: {}", s(&v["error"])),
+                _ => bail!("the pool's machine hasn't finished the sign-in yet: see `roll code bot pool {owner}` in a moment"),
+            }
+        }
+        PoolCmd::Remove { id } => {
+            c.call(Method::DELETE, &format!("{p}/accounts/{}", enc(&id)), None).await?;
+            if json_out {
+                return pretty(&json!({ "removed": id }));
+            }
+            println!("removed {id} from the pool");
+        }
+        PoolCmd::Cap { id, percent } => {
+            let v = c.patch(&format!("{p}/accounts/{}", enc(&id)), json!({ "cap_percent": percent })).await?;
+            if json_out {
+                return pretty(&v);
+            }
+            pool_account_line(&v);
+        }
+    }
+    Ok(())
+}
+
+fn pool_show(v: &Value) {
+    let error = v["error"].as_str().map(|e| format!(" ({e})")).unwrap_or_default();
+    println!("pool on {}: {}{error}", s(&v["host"]["label"]), s(&v["state"]));
+    println!("  routing  {}, when limited: {}", s(&v["strategy"]), s(&v["when_limited"]));
+    println!("  live     {} of {}", s(&v["live"]), s(&v["live_limit"]));
+    let accounts = v["accounts"].as_array().cloned().unwrap_or_default();
+    if accounts.is_empty() {
+        println!("  no accounts yet: roll code bot pool <org> add claude");
+    }
+    accounts.iter().for_each(pool_account_line);
+}
+
+fn pool_account_line(a: &Value) {
+    let windows: Vec<String> = a["health"]["windows"].as_array().into_iter().flatten().map(|w| format!("{} {}%", s(&w["id"]), s(&w["used_percent"]))).collect();
+    let on = if a["enabled"] == true { "" } else { " (off)" };
+    println!("{:<20} {:<28} {:<10} cap {}%{on}  {}", s(&a["id"]), s(&a["label"]), s(&a["health"]["state"]), s(&a["cap_percent"]), windows.join(", "));
 }

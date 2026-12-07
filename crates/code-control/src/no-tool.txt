@@ -173,6 +173,16 @@ POST /v1/code/agents/{owner}/bots/estop                                         
 POST /v1/code/agents/{owner}/bots/{handle}/estop                                a person's: stopping a bot is a person's call, never an agent's
 POST /v1/code/agents/{owner}/bots/{handle}/pause                                a person's: pausing a bot is its admins' call
 POST /v1/code/agents/{owner}/bots/{handle}/resume                               a person's: resuming a bot is its admins' call
+GET /v1/code/agents/{owner}/bots/pool                                           a credential's: the org's pool of its members' sign-ins
+POST /v1/code/agents/{owner}/bots/pool                                          a credential's: setting up the org's pool
+PATCH /v1/code/agents/{owner}/bots/pool                                         a credential's: the org's pool's settings
+DELETE /v1/code/agents/{owner}/bots/pool                                        a credential's: removing the org's pool and every sign-in in it
+POST /v1/code/agents/{owner}/bots/pool/signins                                  a credential's: a person adds their own account
+GET /v1/code/agents/{owner}/bots/pool/signins/{id}                              a credential's: a person's sign-in
+DELETE /v1/code/agents/{owner}/bots/pool/signins/{id}                           a credential's: a person's sign-in
+POST /v1/code/agents/{owner}/bots/pool/signins/{id}/finish                      a credential's: the address a person pastes, sealed in their browser
+PATCH /v1/code/agents/{owner}/bots/pool/accounts/{id}                           a credential's: a person's account in the pool
+DELETE /v1/code/agents/{owner}/bots/pool/accounts/{id}                          a credential's: a person's account in the pool
 GET /v1/code/agents/{owner}/bots/{handle}/sessions                              no tool yet (bot_session reads one; slice 3 adds ask_bot)
 GET /v1/code/changes/{id}/bot-sessions                                          no tool yet (bot_session reads one)
 GET /v1/code/changes/{id}/comments                                              no tool yet (comment_change posts)
@@ -181,6 +191,10 @@ PATCH /v1/code/changes/{id}/comments/{cid}                                      
 GET /v1/code/owners/{owner}/bots                                                the public profile's bots (list_bots is the owner's own)
 GET /v1/code/owners/{owner}/bots/{handle}                                       the public profile's bot page
 GET /v1/code/owners/{owner}/bots/{handle}/activity                              the public profile's bot page
+GET /v1/code/work/{id}/blockers                                                 no tool yet (set_work_blockers writes them; get_work's caller reads the issue)
+GET /v1/code/work/{id}/plan                                                     no tool yet (update_work_plan writes it; a lead's turn is told the revision it builds on)
+POST /v1/code/work/{id}/plan/approve                                            a person's call: approving a plan is never an agent's, nor a bot's
+GET /v1/code/work/{id}/goal                                                     the team view's read (the dashboard); a lead's sweep turn carries the same digest
 GET /v1/code/work/{id}/bot-sessions                                             no tool yet (bot_session reads one)
 GET /v1/code/work/{id}/comments                                                 no tool yet (comment_work posts)
 DELETE /v1/code/work/{id}/comments/{cid}                                        a person's: removing a comment on an issue

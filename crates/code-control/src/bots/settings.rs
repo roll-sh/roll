@@ -346,13 +346,15 @@ async fn seats(State(code): S, caller: Caller, Path(owner): Path<String>, Q(q): 
         seat.tokens += parse_json(&usage, json!({}))["tokens"].as_u64().unwrap_or(0);
         seat.bots.insert(handle);
     }
+    let mut accounts = super::pool::seat_accounts(&code, &o.id)?;
     Ok(Json(
         seats
             .into_iter()
             .map(|(who, s)| {
+                let pool_accounts = accounts.remove(&who).unwrap_or_default();
                 json!({
                     "member": code.owner_name_of(&who), "turns_asked": s.asked, "turns_own_plan": s.own_plan, "turns_pool": s.pool,
-                    "minutes": s.seconds / 60, "tokens": s.tokens, "bots": s.bots, "pool_accounts": [],
+                    "minutes": s.seconds / 60, "tokens": s.tokens, "bots": s.bots, "pool_accounts": pool_accounts,
                 })
             })
             .collect(),

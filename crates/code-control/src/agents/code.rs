@@ -207,6 +207,7 @@ pub(crate) async fn grant_for(code: &Code, caller: &Caller, m: &MachineRow, comm
                 // first commit (`first_commit`): onto its default branch while it has none, or as
                 // a change when nothing lands on it directly (a queue repo, required reviews).
                 None if t.cwd == p.path && p.git.as_ref().is_some_and(|g| g.head.is_none()) => {
+                    Code::refuse_lead_code(caller)?;
                     let r = granted_repo(code, caller, m, &repo, true)?;
                     if let Some(b) = caller.bot() {
                         return Err(Error::Coded(403, "bot_ref", crate::bots::authority::bot_ref_refusal(&b.bot.handle)));
@@ -230,6 +231,7 @@ pub(crate) async fn grant_for(code: &Code, caller: &Caller, m: &MachineRow, comm
         }
         _ => return Ok(None),
     };
+    Code::refuse_lead_code(caller)?;
     let r = granted_repo(code, caller, m, &asked, branch.is_some())?;
     let push_ref = match branch {
         Some(b) if b.trim().is_empty() || b.starts_with("refs/") => return Err(Error::Invalid(format!("the thread's branch {b:?} can't be published"))),

@@ -47,11 +47,12 @@ impl Codex {
         self.cfg.get().binary.clone().unwrap_or_else(|| PathBuf::from("codex"))
     }
 
-    fn spawn(&self, env: &[(String, String)], cwd: Option<&Path>) -> anyhow::Result<(std::sync::Arc<rpc::Rpc>, mpsc::UnboundedReceiver<rpc::Inbound>, rpc::Process)> {
+    fn spawn(&self, own: Option<&ProviderConfig>, env: &[(String, String)], cwd: Option<&Path>) -> anyhow::Result<(std::sync::Arc<rpc::Rpc>, mpsc::UnboundedReceiver<rpc::Inbound>, rpc::Process)> {
         let binary = self.binary();
-        let mut args = self.cfg.get().args.clone();
+        let cfg = own.cloned().unwrap_or_else(|| self.cfg.get());
+        let mut args = cfg.args.clone();
         args.push("app-server".into());
-        let env = self.cfg.get().env.iter().chain(env).cloned().collect();
+        let env = cfg.env.iter().chain(env).cloned().collect();
         rpc::spawn(rpc::Spawn { binary: &binary, args, env, cwd })
     }
 }
@@ -234,7 +235,7 @@ impl Codex {
     /// T3's `probeCodexAppServerProvider`: a short-lived app-server that only reads (`account/read`
     /// without a token refresh, `model/list`).
     async fn probe(&self) -> anyhow::Result<Probe> {
-        let (rpc, _inbound, process) = self.spawn(&[], None)?;
+        let (rpc, _inbound, process) = self.spawn(None, &[], None)?;
         let result = async {
             let init = initialize(&rpc).await?;
             let account: wire::AccountResponse = serde_json::from_value(rpc.request("account/read", json!({})).await?)?;
@@ -380,7 +381,7 @@ impl Provider for Codex {
     }
 
     async fn start(&self, cfg: SessionConfig) -> anyhow::Result<(Box<dyn Session>, mpsc::Receiver<ProviderEvent>)> {
-        let (rpc, inbound, process) = self.spawn(&cfg.env, Some(&cfg.cwd))?;
+        let (rpc, inbound, process) = self.spawn(cfg.provider.as_ref(), &cfg.env, Some(&cfg.cwd))?;
         let opened = tokio::time::timeout(START_TIMEOUT, async {
             initialize(&rpc).await?;
             open_thread(&rpc, &cfg).await
