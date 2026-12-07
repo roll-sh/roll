@@ -123,7 +123,7 @@ that use them.
 
 With every product on, a node lists 681 tools (~94k tokens; see [Toolsets](#toolsets)), past VS Code's
 and Cursor's limits. `/v1/mcp?tools=search` (or `X-MCP-Tools: search`) lists the access tools, `roll_find`
-(a resource by name or link, see [Finding a resource](#finding-a-resource)) and three tools instead, about 4k tokens whatever runs (the access tools ~3.3k, the three ~500, `roll_find` ~150). Search mode builds only what it lists: 25 ms at p50 end to end for the operator's connection and 35 ms for a token listing ten tools it used lately (82 ms and 167 ms before it stopped building the whole list first, twice for such a token; a debug rolld on 127.0.0.1, 2026-12-04, measured interleaved under the same load). This is the pattern of Cloudflare's code mode and
+(a resource by name or link, see [Finding a resource](#finding-a-resource)) and four tools instead, about 4k tokens whatever runs (the access tools ~3.3k, the four ~700, `roll_find` ~150). Search mode builds only what it lists: 25 ms at p50 end to end for the operator's connection and 35 ms for a token listing ten tools it used lately (82 ms and 167 ms before it stopped building the whole list first, twice for such a token; a debug rolld on 127.0.0.1, 2026-12-04, measured interleaved under the same load). This is the pattern of Cloudflare's code mode and
 GitHub's dynamic toolsets, applied to a stateless server. Beside them it lists the tools this token
 ran in the last two weeks (the 12 it ran most, from the audit log; each only if it may still use
 it), so an agent's everyday calls take no search first, as Atlassian's Rovo server lists its
@@ -132,14 +132,38 @@ connection has no grant, so it lists none:
 
 | Tool | What it does |
 | --- | --- |
-| `roll_find_tools` | Searches the tools this connection may use by what the agent wants to do (`query`, optional `product`, `limit` up to 25) and answers each match's name, description, input schema and which run tool takes it. With no query, it answers every tool's name and title. Words count by how rare they are among the tools, more in a name than a title than a description, and of two names holding the query, the one it covers more of comes first (`apps_deploy` before `apps_cancel_deploy`); a title that holds every word of the query counts double ("run a function now" is `tasks_invoke`, not `tasks_cancel_function_runs`). Question words (why, are, does) and plurals (`queries` is `query`) don't change a match. `search::finds` holds 73 everyday queries, across every product, to their tool. |
-| `roll_run_read` | Runs a read-only tool: `{"tool": …, "arguments": {…}}`. It refuses one that changes things. |
-| `roll_run` | Runs any tool the connection has. |
+| `roll_find_tools` | Searches the tools this connection may use by what the agent wants to do (`query`, optional `product`, `limit` up to 25) and answers each match's name, description, input schema and which run tool takes it (`run_with`). With no query, it answers every tool's name and title. Words count by how rare they are among the tools, more in a name than a title than a description, and of two names holding the query, the one it covers more of comes first (`apps_deploy` before `apps_cancel_deploy`); a title that holds every word of the query counts double ("run a function now" is `tasks_invoke`, not `tasks_cancel_function_runs`). Question words (why, are, does) and plurals (`queries` is `query`) don't change a match. `search::finds` holds 73 everyday queries, across every product, to their tool. |
+| `roll_run_read` | Runs a read-only tool: `{"tool": …, "arguments": {…}}`. |
+| `roll_run` | Runs a tool that changes things and isn't destructive, or a read-only one. |
+| `roll_run_destructive` | Runs a destructive, deploy, reveal or admin tool, or any other. |
 
-There are two run tools because clients decide what to run without asking from `readOnlyHint` and
-`destructiveHint`. A single generic call tool would hide them; `roll_run_read` is read-only and
-`roll_run` is destructive. A run tool appears only when there is something for it to run: a reader
-or a read-only connection has no `roll_run`.
+There are three run tools because clients decide what to run without asking, and most decide by
+tool name: Claude Code's permissions ignore `destructiveHint` (its issue #87452, closed as not
+planned). With one run tool for every write, a person's "always allow `mcp__roll__roll_run`" would
+approve `postgres_delete_project` and production deploys too; without it, every harmless write
+would ask. GitHub's toolsets keep real tool names for the same reason. Which run tool a tool needs
+is decided from its annotations and its catalogue actions (`_meta["roll/actions"]`; roll code's
+tools and an upstream's carry hints only):
+
+- `roll_run_destructive`: `destructiveHint: true` (or no `destructiveHint` on a tool that isn't
+  read-only, MCP's default), or any action that is `delete`, `deploy`, `admin` or `reveal`. A GET
+  that answers a credential is read-only and still goes here.
+- `roll_run_read`: read-only (`readOnlyHint: true`) and none of the above.
+- `roll_run`: everything else.
+
+`roll_find_tools`' `run_with` names the one. A run tool runs the tools at its level or below
+(`roll_run_destructive` runs a read too: the client asks more, never less), and refuses a riskier
+one with what to run it with: "`<tool>` changes things: run it with roll_run", or "`<tool>`
+deletes, deploys, reveals a secret or changes access or settings: run it with
+roll_run_destructive". `roll_run_read` is read-only, `roll_run` is `destructiveHint: false` and
+`roll_run_destructive` is `destructiveHint: true`. A run tool appears only when the connection has
+a tool of its level: a reader or a read-only connection has neither `roll_run` nor
+`roll_run_destructive`. Where roll writes Claude Code's settings (`roll mcp install`, and `adopt`
+through it, and `policy export`'s managed settings), it adds `mcp__roll__roll_run_destructive` to
+`permissions.ask`, merged with the person's own rules: an `ask` rule wins over an `allow` one, so
+even "always allow" for the whole server asks before a destructive run. `roll mcp config
+claude-code` says to add it. An Agent Plugin (`roll mcp plugin`) carries no permission rules (the
+format has none).
 
 A run is the tool it names from the first check on: the read-only check, the gate, approvals
 (`approval` goes in `arguments`) and the audit log see that tool as if the client had called it by
@@ -239,8 +263,8 @@ certificate's renewal at its CA, a plan or an import read from a public Git URL,
 preview domain's DNS check, and search's crawl tests and site checks.
 Every other tool's domain is roll's own (`false`). A tool that takes an outside address (`url`,
 `origin`, `domain`, `host`, `git`…) is open-world or names in a test why it reaches
-nothing (a filter, a stored setting). Search mode's `roll_run` is open-world when any
-tool it may run is; `roll_run_read` never is.
+nothing (a filter, a stored setting). Search mode's `roll_run` and `roll_run_destructive` are
+open-world when any tool they may run is; `roll_run_read` never is.
 
 ### Inspector
 

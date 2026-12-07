@@ -2024,6 +2024,11 @@ pub async fn mcp(api: &Api, json_out: bool, cmd: Mcp) -> anyhow::Result<()> {
             }
             check_toolsets(&toolsets)?;
             println!("{}", config(client, &with_mode(&server(&api.base), &toolsets, readonly, search, lockdown), with_token.as_deref()));
+            // Claude Code's permissions go by tool name: this one keeps its destructive runs asking
+            // (`roll mcp install` writes it).
+            if client == Client::ClaudeCode && search && !json_out {
+                eprintln!("then add \"{}\" to permissions.ask in ~/.claude/settings.json, so Claude Code asks before roll deletes or deploys anything", crate::mcp_install::CLAUDE_ASK);
+            }
         }
         Mcp::Plugin { out, toolsets, readonly, lockdown, all_tools } => {
             check_toolsets(&toolsets)?;

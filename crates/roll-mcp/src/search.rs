@@ -1,9 +1,11 @@
 //! Search mode, `/v1/mcp?tools=search` (docs/mcp.md, "Search mode"): instead of every tool (~240
 //! with every product on, ~25k tokens, past VS Code's 128-tool limit), the connection lists the
-//! access tools and three of these: [`FIND`] searches the tools it may use and answers their
-//! schemas, [`RUN_READ`] runs a read-only one and [`RUN`] runs any. Two run tools, so a client
-//! that runs read-only tools without asking can still tell them apart (`readOnlyHint`,
-//! `destructiveHint`), which one generic call tool would hide.
+//! access tools and these: [`FIND`] searches the tools it may use and answers their schemas, and
+//! three run tools run one by its [`Risk`]: [`RUN_READ`] a read-only one, [`RUN`] one that changes
+//! things and can be undone, [`RUN_DESTRUCTIVE`] any (one that deletes, deploys, reveals or
+//! administers too). Three, because clients decide what to run without asking by tool name
+//! (Claude Code's permissions ignore `destructiveHint`): one generic call tool, or one for every
+//! write, would make a person's "always allow" for harmless writes cover deletes and deploys too.
 //!
 //! A run is unwrapped into the tool it names before anything else looks at it ([`unwrap`]): the
 //! read-only connection's check, the gate, approvals and the audit log see that tool, exactly as
@@ -14,6 +16,14 @@ use serde_json::{Value, json};
 pub const FIND: &str = "roll_find_tools";
 pub const RUN_READ: &str = "roll_run_read";
 pub const RUN: &str = "roll_run";
+pub const RUN_DESTRUCTIVE: &str = "roll_run_destructive";
+/// Search mode's run tools, least to most a run of one can do.
+pub const RUNS: [&str; 3] = [RUN_READ, RUN, RUN_DESTRUCTIVE];
+
+/// Whether `name` is one of search mode's run tools.
+pub fn is_run(name: &str) -> bool {
+    RUNS.contains(&name)
+}
 /// Tools [`FIND`] answers with their schemas at most.
 const MAX_FOUND: usize = 25;
 const DEFAULT_FOUND: usize = 8;
@@ -74,6 +84,51 @@ fn is_read_only(t: &Value) -> bool {
     t["annotations"]["readOnlyHint"].as_bool() == Some(true)
 }
 
+/// Which run tool a tool needs (docs/mcp.md, "Search mode"), from its annotations and its
+/// catalogue actions (`_meta["roll/actions"]`; a fronted set's tool has none, so its hints decide).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Risk {
+    /// Read-only, and reveals nothing: [`RUN_READ`].
+    Read,
+    /// Changes things, and none of what [`Risk::Destructive`] is: [`RUN`].
+    Write,
+    /// `destructiveHint` (or no hint on a tool that isn't read-only: MCP's default is destructive),
+    /// or a `delete`, `deploy`, `admin` or `reveal` action: [`RUN_DESTRUCTIVE`].
+    Destructive,
+}
+
+impl Risk {
+    pub fn of(t: &Value) -> Risk {
+        let actions = t["_meta"]["roll/actions"].as_array();
+        let risky = actions.into_iter().flatten().any(|a| matches!(a.as_str(), Some("delete" | "deploy" | "admin" | "reveal")));
+        let destructive = match t["annotations"]["destructiveHint"].as_bool() {
+            Some(d) => d,
+            None => !is_read_only(t),
+        };
+        if risky || destructive {
+            Risk::Destructive
+        } else if is_read_only(t) {
+            Risk::Read
+        } else {
+            Risk::Write
+        }
+    }
+
+    /// The run tool for it.
+    pub fn run(self) -> &'static str {
+        RUNS[self as usize]
+    }
+
+    /// What a run tool may run: tools at its risk or below.
+    fn of_run(run: &str) -> Risk {
+        match run {
+            RUN_READ => Risk::Read,
+            RUN => Risk::Write,
+            _ => Risk::Destructive,
+        }
+    }
+}
+
 fn product(t: &Value) -> &str {
     t["_meta"]["roll/product"].as_str().unwrap_or("code")
 }
@@ -93,7 +148,7 @@ pub fn listed<'a>(all: impl IntoIterator<Item = &'a Value>) -> Vec<Value> {
         "name": FIND,
         "title": "Find roll tools",
         "description": format!(
-            "Search the tools this connection may use (products: {}) by what you want to do, e.g. \"create a postgres branch\" or \"redis keys\". Answers each match's name, description, input schema and whether it only reads. Run one with {RUN_READ} (read-only tools) or {RUN}. With no query, answers every tool's name and title. To find a resource (a project, a database, a service) by its name or a dashboard link, use roll_find.",
+            "Search the tools this connection may use (products: {}) by what you want to do, e.g. \"create a postgres branch\" or \"redis keys\". Answers each match's name, description, input schema and which run tool runs it (run_with): {RUN_READ}, {RUN} or {RUN_DESTRUCTIVE}. With no query, answers every tool's name and title. To find a resource (a project, a database, a service) by its name or a dashboard link, use roll_find.",
             products.join(", ")
         ),
         "inputSchema": { "type": "object", "properties": {
@@ -102,13 +157,24 @@ pub fn listed<'a>(all: impl IntoIterator<Item = &'a Value>) -> Vec<Value> {
             "limit": { "type": "integer", "description": format!("Matches answered with their schemas, 1–{MAX_FOUND} (default {DEFAULT_FOUND})") },
         }, "additionalProperties": false },
         "annotations": { "title": "Find roll tools", "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
-        // Search mode is these three: a client that defers tools (Claude Code's tool search)
+        // Search mode is these four: a client that defers tools (Claude Code's tool search)
         // loads them upfront, or the agent would have to search for the search tool.
         "_meta": { "roll/product": "access", "anthropic/alwaysLoad": true },
     }));
-    let open_world = rest.iter().any(|t| t["annotations"]["openWorldHint"] == true);
-    let run = |name: &str, title: &str, what: &str, read_only: bool| {
-        json!({
+    let risks: Vec<Risk> = rest.iter().map(|t| Risk::of(t)).collect();
+    for (risk, title, what) in [
+        (Risk::Read, "Run a read-only roll tool", "a read-only tool (run_with: roll_run_read)"),
+        (Risk::Write, "Run a roll tool that changes things", "a tool that changes things and isn't destructive (run_with: roll_run), or a read-only one"),
+        (Risk::Destructive, "Run a destructive roll tool", "a tool that deletes, deploys, reveals a secret or changes access and settings (run_with: roll_run_destructive), or any other"),
+    ] {
+        // A run tool is listed only when it has its own to run: a reader has no roll_run.
+        if !risks.contains(&risk) {
+            continue;
+        }
+        // It reaches outside roll when a tool it may run does (none read-only does).
+        let open_world = risk > Risk::Read && rest.iter().zip(&risks).any(|(t, r)| *r <= risk && t["annotations"]["openWorldHint"] == true);
+        let name = risk.run();
+        out.push(json!({
             "name": name,
             "title": title,
             "description": format!("Run {what} that {FIND} found: {{\"tool\": its name, \"arguments\": its arguments}}. The answer is that tool's own; approvals and refusals work as they do for it."),
@@ -116,16 +182,9 @@ pub fn listed<'a>(all: impl IntoIterator<Item = &'a Value>) -> Vec<Value> {
                 "tool": { "type": "string", "description": format!("The tool's name, as {FIND} answered it") },
                 "arguments": { "type": "object", "description": "The tool's arguments, as its input schema asks" },
             }, "required": ["tool"], "additionalProperties": false },
-            // A run reaches outside roll when a tool it may run does (none read-only does).
-            "annotations": { "title": title, "readOnlyHint": read_only, "destructiveHint": !read_only, "idempotentHint": read_only, "openWorldHint": !read_only && open_world },
+            "annotations": { "title": title, "readOnlyHint": risk == Risk::Read, "destructiveHint": risk == Risk::Destructive, "idempotentHint": risk == Risk::Read, "openWorldHint": open_world },
             "_meta": { "roll/product": "access", "anthropic/alwaysLoad": true },
-        })
-    };
-    if rest.iter().any(|t| is_read_only(t)) {
-        out.push(run(RUN_READ, "Run a read-only roll tool", "a read-only tool", true));
-    }
-    if rest.iter().any(|t| !is_read_only(t)) {
-        out.push(run(RUN, "Run a roll tool", "any tool", false));
+        }));
     }
     out
 }
@@ -222,7 +281,7 @@ pub fn find(all: &[Value], args: &Value) -> Value {
     let pool: Vec<&Value> = all.iter().filter(|t| product(t) != "access" && only.is_none_or(|p| product(t) == p)).collect();
     let query: String = args["query"].as_str().unwrap_or("").chars().take(300).collect();
     let limit = args["limit"].as_u64().map_or(DEFAULT_FOUND, |n| (n as usize).clamp(1, MAX_FOUND));
-    let entry = |t: &Value| json!({ "name": t["name"], "title": t["title"], "read_only": is_read_only(t), "run_with": if is_read_only(t) { RUN_READ } else { RUN } });
+    let entry = |t: &Value| json!({ "name": t["name"], "title": t["title"], "read_only": is_read_only(t), "run_with": Risk::of(t).run() });
     let structured = if query.trim().is_empty() {
         json!({ "tools": pool.iter().map(|t| entry(t)).collect::<Vec<_>>(), "total": pool.len() })
     } else {
@@ -270,7 +329,8 @@ pub fn find(all: &[Value], args: &Value) -> Value {
 /// `all` is what the connection may use; `hidden` finds one of roll's own tools that the grant's
 /// rules leave out of it. That one goes on as a call by its name would, to the gate, which answers
 /// its refusal (what it needs, where to widen it): a model gets the reason, not "no tool", and
-/// learns nothing a direct call wouldn't tell it. [`RUN_READ`] runs only a read-only tool.
+/// learns nothing a direct call wouldn't tell it. A run tool runs only tools at its [`Risk`] or
+/// below, and names the one to use for any other.
 pub fn unwrap<'a, T: std::borrow::Borrow<Value>>(all: &'a [T], hidden: impl Fn(&str) -> Option<&'a Value>, run: &str, args: &Value) -> Result<(String, Value), Value> {
     let fail = |text: String| json!({ "content": [{ "type": "text", "text": text }], "isError": true });
     let Some(name) = args["tool"].as_str() else { return Err(fail(format!("{run} needs \"tool\": a name {FIND} answered"))) };
@@ -279,12 +339,14 @@ pub fn unwrap<'a, T: std::borrow::Borrow<Value>>(all: &'a [T], hidden: impl Fn(&
         Some(v @ Value::Object(_)) => v.clone(),
         Some(_) => return Err(fail("\"arguments\" must be an object".into())),
     };
-    // `all` is the connection's own tools: never these three, so a run never runs a run.
-    let Some(t) = all.iter().map(std::borrow::Borrow::borrow).find(|t: &&Value| t["name"].as_str() == Some(name)).or_else(|| hidden(name).filter(|_| ![FIND, RUN, RUN_READ].contains(&name))) else {
+    // `all` is the connection's own tools: never these, so a run never runs a run.
+    let Some(t) = all.iter().map(std::borrow::Borrow::borrow).find(|t: &&Value| t["name"].as_str() == Some(name)).or_else(|| hidden(name).filter(|_| name != FIND && !is_run(name))) else {
         return Err(fail(format!("no tool {name:?} on this connection: call {FIND} to see what there is")));
     };
-    if run == RUN_READ && !is_read_only(t) {
-        return Err(fail(format!("{name} changes things: run it with {RUN}")));
+    match Risk::of(t) {
+        r if r <= Risk::of_run(run) => {}
+        Risk::Destructive => return Err(fail(format!("{name} deletes, deploys, reveals a secret or changes access or settings: run it with {RUN_DESTRUCTIVE}"))),
+        _ => return Err(fail(format!("{name} changes things: run it with {RUN}"))),
     }
     Ok((name.to_string(), inner))
 }
@@ -294,7 +356,7 @@ mod tests {
     use super::*;
 
     fn tool(name: &str, product: &str, read_only: bool, desc: &str) -> Value {
-        json!({ "name": name, "title": name.replace('_', " "), "description": desc, "inputSchema": { "type": "object" }, "annotations": { "readOnlyHint": read_only }, "_meta": { "roll/product": product } })
+        json!({ "name": name, "title": name.replace('_', " "), "description": desc, "inputSchema": { "type": "object" }, "annotations": { "readOnlyHint": read_only, "destructiveHint": false }, "_meta": { "roll/product": product } })
     }
 
     fn sample() -> Vec<Value> {
@@ -304,7 +366,47 @@ mod tests {
             tool("postgres_list_branches", "postgres", true, "List a project's branches"),
             tool("postgres_query", "postgres", true, "Run read-only SQL"),
             tool("redis_keys", "redis", true, "List keys matching a pattern"),
+            json!({ "name": "postgres_delete_project", "title": "Delete a project", "description": "Delete a project", "annotations": { "readOnlyHint": false, "destructiveHint": true }, "_meta": { "roll/product": "postgres", "roll/actions": ["delete"] } }),
         ]
+    }
+
+    /// Each kind of tool needs its own run tool, decided by its hints and its catalogue actions: a
+    /// client's per-name "always allow" for one never covers a riskier one.
+    #[test]
+    fn each_kind_of_tool_needs_its_run_tool() {
+        let t = |read_only: bool, destructive: Option<bool>, actions: &[&str]| {
+            let mut t = json!({ "name": "x", "annotations": { "readOnlyHint": read_only }, "_meta": { "roll/actions": actions } });
+            if let Some(d) = destructive {
+                t["annotations"]["destructiveHint"] = json!(d);
+            }
+            Risk::of(&t).run()
+        };
+        assert_eq!(t(true, Some(false), &["read"]), RUN_READ);
+        assert_eq!(t(false, Some(false), &["write"]), RUN);
+        assert_eq!(t(false, Some(true), &["write"]), RUN_DESTRUCTIVE, "destructiveHint");
+        for a in ["delete", "deploy", "admin", "reveal"] {
+            assert_eq!(t(false, Some(false), &["write", a]), RUN_DESTRUCTIVE, "{a}");
+        }
+        assert_eq!(t(true, Some(false), &["read", "reveal"]), RUN_DESTRUCTIVE, "a GET that answers a credential");
+        // An upstream's or a fronted set's tool: hints only, and MCP's default is destructive.
+        assert_eq!(t(false, None, &[]), RUN_DESTRUCTIVE);
+        assert_eq!(t(true, None, &[]), RUN_READ);
+
+        let all = sample();
+        let none = |_: &str| None;
+        let refused = |run: &str, tool: &str| unwrap(&all, none, run, &json!({ "tool": tool })).unwrap_err()["content"][0]["text"].as_str().unwrap().to_string();
+        assert!(refused(RUN, "postgres_delete_project").ends_with(&format!("run it with {RUN_DESTRUCTIVE}")));
+        assert!(refused(RUN_READ, "postgres_delete_project").ends_with(&format!("run it with {RUN_DESTRUCTIVE}")));
+        assert!(refused(RUN_READ, "postgres_create_branch").ends_with(&format!("run it with {RUN}")));
+        // A run tool runs anything below it too (the client asks more, never less).
+        for (run, tool) in [(RUN_DESTRUCTIVE, "postgres_delete_project"), (RUN_DESTRUCTIVE, "postgres_create_branch"), (RUN_DESTRUCTIVE, "postgres_query"), (RUN, "postgres_query")] {
+            assert_eq!(unwrap(&all, none, run, &json!({ "tool": tool })).unwrap().0, tool, "{run} {tool}");
+        }
+        let shown = listed(&all);
+        let ann = |n: &str| shown.iter().find(|t| t["name"] == n).unwrap()["annotations"].clone();
+        assert_eq!((ann(RUN_READ)["readOnlyHint"].clone(), ann(RUN)["destructiveHint"].clone(), ann(RUN_DESTRUCTIVE)["destructiveHint"].clone()), (json!(true), json!(false), json!(true)));
+        let found = find(&all, &json!({ "query": "delete a project" }));
+        assert_eq!(found["structuredContent"]["tools"][0]["run_with"], RUN_DESTRUCTIVE);
     }
 
     /// Search mode finds tools by words, best first, and its run tools run only what the connection
@@ -327,12 +429,12 @@ mod tests {
             let none = |_: &str| None;
             assert_eq!(unwrap(&all, none, RUN_READ, &json!({ "tool": "postgres_query", "arguments": { "sql": "select 1" } })).unwrap().0, "postgres_query");
             assert!(unwrap(&all, none, RUN_READ, &json!({ "tool": "postgres_create_branch" })).is_err(), "read-only run refuses a write");
-            assert!(unwrap(&all, none, RUN, &json!({ "tool": "postgres_delete_project" })).is_err(), "no such tool");
-            assert!(unwrap(&all, none, RUN, &json!({ "tool": RUN, "arguments": {} })).is_err(), "no run of a run");
+            assert!(unwrap(&all, none, RUN, &json!({ "tool": "postgres_drop_everything" })).is_err(), "no such tool");
+            assert!(RUNS.iter().all(|r| unwrap(&all, none, RUN_DESTRUCTIVE, &json!({ "tool": r, "arguments": {} })).is_err()), "no run of a run");
             assert_eq!(unwrap(&all, none, RUN, &json!({ "tool": "access_check" })).unwrap().0, "access_check");
             let shown = listed(&all);
             let names: Vec<&str> = shown.iter().map(|t| t["name"].as_str().unwrap()).collect();
-            assert_eq!(names, ["access_check", FIND, RUN_READ, RUN]);
+            assert_eq!(names, ["access_check", FIND, RUN_READ, RUN, RUN_DESTRUCTIVE]);
             assert_eq!(listed(&all[..1]).len(), 1, "nothing to find, nothing listed but access");
         }
     }

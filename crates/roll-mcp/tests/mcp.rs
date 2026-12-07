@@ -259,7 +259,7 @@ async fn tools_follow_the_tokens_rules() {
     // Search mode's tools load upfront in clients that defer tools (Claude Code's alwaysLoad).
     let (_, _, found) = d.http(OPERATOR, Method::POST, "/v1/mcp?tools=search", Some(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))).await;
     let search: Vec<&Value> = found["result"]["tools"].as_array().unwrap().iter().filter(|t| t["name"].as_str().is_some_and(|n| n.starts_with("roll_"))).collect();
-    assert!(search.len() == 4 && search.iter().all(|t| t["_meta"]["anthropic/alwaysLoad"] == true), "{found}");
+    assert!(search.len() == 5 && search.iter().all(|t| t["_meta"]["anthropic/alwaysLoad"] == true), "{found}");
     let all = names(&d.rpc(OPERATOR, "tools/list", json!({})).await);
     assert!(all.contains(&"postgres_delete_project".into()) && all.contains(&"workspace_list_projects".into()));
     // Not even one any token may call (apps_plan).
@@ -429,7 +429,7 @@ async fn a_connections_url_picks_its_tools() {
         };
         let listed = names(&rpc(at(""), "tools/list", json!({})).await);
         assert!(listed.contains(&"roll_find_tools".into()) && listed.contains(&"roll_run_read".into()) && !listed.iter().any(|n| n.starts_with("postgres_")), "{listed:?}");
-        assert!(!listed.contains(&"roll_run".into()), "a reader has nothing to run that changes things: {listed:?}");
+        assert!(!listed.contains(&"roll_run".into()) && !listed.contains(&"roll_run_destructive".into()), "a reader has nothing to run that changes things: {listed:?}");
         assert!(listed.contains(&"roll_find".into()), "finding a resource by name works in search mode too: {listed:?}");
         let found = rpc(at(""), "tools/call", json!({ "name": "roll_find_tools", "arguments": { "query": "list postgres projects" } })).await;
         assert_eq!(found["structuredContent"]["tools"][0]["name"], "postgres_list_projects", "{found}");
@@ -439,17 +439,22 @@ async fn a_connections_url_picks_its_tools() {
         // A write isn't roll_run_read's to run.
         let refused = rpc(at(""), "tools/call", json!({ "name": "roll_run_read", "arguments": { "tool": "postgres_delete_project", "arguments": { "project": "pa" } } })).await;
         assert_eq!(refused["isError"], true, "{refused}");
-        // A tool the rules hide answers the gate's refusal, word for word what a call by its name
-        // gets (what it needs, where to widen it), not "no tool on this connection".
-        let hidden = rpc(at(""), "tools/call", json!({ "name": "roll_run", "arguments": { "tool": "postgres_delete_project", "arguments": { "project": "pa" } } })).await;
+        // A destructive tool isn't roll_run's either: a client's "always allow roll_run" never
+        // covers a delete. The refusal names the run tool that takes it.
+        let through_run = rpc(at(""), "tools/call", json!({ "name": "roll_run", "arguments": { "tool": "postgres_delete_project", "arguments": { "project": "pa" } } })).await;
+        assert!(through_run["content"][0]["text"].as_str().unwrap().ends_with("run it with roll_run_destructive"), "{through_run}");
+        // Through roll_run_destructive it goes on: a tool the rules hide answers the gate's refusal,
+        // word for word what a call by its name gets (what it needs, where to widen it), not "no
+        // tool on this connection".
+        let hidden = rpc(at(""), "tools/call", json!({ "name": "roll_run_destructive", "arguments": { "tool": "postgres_delete_project", "arguments": { "project": "pa" } } })).await;
         let named = rpc(at(""), "tools/call", json!({ "name": "postgres_delete_project", "arguments": { "project": "pa" } })).await;
         assert_eq!((&hidden["content"][0]["text"], &hidden["structuredContent"]["needs"]["action"]), (&named["content"][0]["text"], &json!("delete")), "{hidden}");
         assert!(hidden["content"][0]["text"].as_str().unwrap().contains("/app/access/tokens/"), "{hidden}");
         // The operator's run of a write: roll_run_read refuses it, and a read-only connection lists no roll_run.
         let (_, _, op) = d.http(OPERATOR, Method::POST, &at(""), Some(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "roll_run_read", "arguments": { "tool": "postgres_delete_project", "arguments": { "project": "pa" } } } }))).await;
-        assert!(op["result"]["content"][0]["text"].as_str().unwrap().contains("roll_run"), "{op}");
+        assert!(op["result"]["content"][0]["text"].as_str().unwrap().ends_with("run it with roll_run_destructive"), "{op}");
         let (_, _, ro) = d.http(OPERATOR, Method::POST, &at("&readonly=1"), Some(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))).await;
-        assert!(!names(&ro["result"]).contains(&"roll_run".into()), "{ro}");
+        assert!(!names(&ro["result"]).iter().any(|n| n == "roll_run" || n == "roll_run_destructive"), "{ro}");
         let (s, _, _) = d.http(OPERATOR, Method::POST, "/v1/mcp?tools=some", Some(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "a name no tool has: refused, not silently empty");
         // Single tools picked (GitHub's X-MCP-Tools list) or dropped (exclusion wins): what's shown and
@@ -464,7 +469,7 @@ async fn a_connections_url_picks_its_tools() {
         assert_eq!(dropped["result"]["isError"], true, "{dropped}");
         // The audit log names the tool that ran, not the run tool.
         let log = d.audit_until(|l| l.as_array().is_some_and(|a| a.iter().any(|e| e["tool"] == "postgres_list_projects" && !e["grant_id"].is_null()))).await;
-        assert!(!log.as_array().unwrap().iter().any(|e| e["tool"] == "roll_run" || e["tool"] == "roll_run_read"), "{log}");
+        assert!(!log.as_array().unwrap().iter().any(|e| e["tool"].as_str().is_some_and(|t| t.starts_with("roll_run"))), "{log}");
         // A tool this token ran lately is listed beside search mode's own, and runs directly; one it
         // may not use isn't, whatever it ran.
         let listed = names(&rpc(at(""), "tools/list", json!({})).await);
