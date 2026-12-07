@@ -1313,7 +1313,7 @@ pub struct ServiceRow {
     pub build: Build,
     pub run: Run,
     pub created_at: i64,
-    /// The template it was made from (`mysql`, `mongodb`), kept for its life: it stays private, and a link
+    /// The template it was made from (`mysql`, `mongodb`, `rabbitmq`), kept for its life: it stays private, and a link
     /// to it reads its credentials ([`crate::template::Template`]).
     pub template: Option<String>,
 }
@@ -1955,7 +1955,7 @@ impl Store {
         // Whether other builders' files name its commands when its build doesn't say
         // (`build.read_builder_files`): a service made before they were read keeps its build.
         db.add_column("services", "builder_files", "INTEGER NOT NULL DEFAULT 0")?;
-        // The template a service was made from (`mysql`, `mongodb`).
+        // The template a service was made from (`mysql`, `mongodb`, `rabbitmq`).
         db.add_column("services", "template", "TEXT")?;
         db.add_column("runs", "instance", "TEXT")?;
         db.add_column("domains", "warned_at", "INTEGER")?;
