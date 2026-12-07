@@ -544,15 +544,12 @@ Ranked by what a person notices first. The top item is in progress.
    machines (after #2082), previews' next session work, apps' review 19. On the e2e's kept rolld
    (rebuild it from main first: it predates #2130's `did`/`then`): `pv-restart.sh`, then
    `review-1206/flows-real.py`; keyboard sweeps are `review-1206/focus-real.mjs` and `focus-return.mjs`.
-2. **The rest of the address-to-path ids**: `apiPath` guards the two call layers and previews'
-   replays; 21 direct `fetch` sites (downloads, uploads, streams) build their own URLs. List which
-   take an id from an address, and route those through `apiPath` too.
-3. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
+2. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
    groups and dialogs show at first render; the secrets thread's UI, mid-review); storage's pages
    borrowing tasks' `ui.tsx` (Drawer, `iconBtn`, `LoadMore`, `Spinner`) and with it `tasks-api`
    (6 KiB) on a bucket; ⌘K putting a service ahead of the Services page for "services" (it ranks
    the same way for every kind).
-4. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
+3. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
    far: Base UI 194 KiB and the motion library 126 beyond Home, which its design calls for
    (docs/code/agents-design.md; the agents thread's); `agents-api` on every page (21 KiB, mostly the
    stream decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
@@ -977,6 +974,10 @@ own `scripts/preview-cost.sh` kept running, people signed in through a mail outb
   row's right-hand slot; "failed twice" for one reason; "failed on timing at" (#2150). Its session
   filters (#2130) wrap at 390 px and pass axe; light mode's red text was 3.9:1 on its own tint in
   every error box (`#bf160c` now), and a failed load also said "No kept session matches" (#2153).
+- Every request to roll's API checks its path now, not only the two call layers: `apiUrl(path)`
+  (`lib/roll-api.ts`) for the 26 direct fetches and the upload a codemod rewrote (it parses nested
+  template literals), `streamSse` refusing a walking URL once instead of retrying it, and a
+  conventions rule against `fetch(`${ROLL_API}…`)` anywhere in `src/` (SECURITY, #2156).
 - Read and nothing to change: roll CI's follow-up (an outside reporter's link http(s) only, why a
   log is incomplete), access's checkup saying when its scan looked (#2084), and the cut-off naming
   code tokens and machine links (#2093).
