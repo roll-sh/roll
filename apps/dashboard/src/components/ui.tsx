@@ -282,7 +282,7 @@ export function Switch({ checked, onChange, disabled, "aria-label": ariaLabel }:
       aria-label={ariaLabel}
       disabled={disabled}
       onClick={() => onChange(!checked)}
-      className={`relative mt-0.5 inline-flex h-4 w-7 shrink-0 rounded-full border transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent motion-reduce:transition-none ${
+      className={`relative mt-0.5 inline-flex h-4 w-7 shrink-0 rounded-full border transition-colors duration-150 pointer-coarse:after:absolute pointer-coarse:after:-inset-x-1.5 pointer-coarse:after:-inset-y-2.5 pointer-coarse:after:content-[''] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent motion-reduce:transition-none ${
         checked ? "border-accent bg-accent" : "border-line-2 bg-panel-2"
       }`}
     >

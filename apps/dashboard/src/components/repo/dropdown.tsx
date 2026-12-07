@@ -2,7 +2,7 @@ import { useCallback, useRef, useState, type ReactNode } from "react";
 import { useDismiss } from "../menu-keys";
 
 /**
- * A button and the flat panel it opens under itself (Clone, New change): scales in from the
+ * A button and the floating panel it opens under itself (Clone, New change): scales in from the
  * button in 150 ms (none with reduced motion), and closes on a click outside or Escape, giving the
  * focus back.
  */
@@ -30,7 +30,7 @@ export function Dropdown({
       </button>
       <div
         inert={!open}
-        className={`absolute top-[calc(100%+8px)] z-30 rounded-xl border border-line-2 bg-panel p-4 transition-[opacity,transform] duration-150 ease-out-soft motion-reduce:transition-none ${
+        className={`absolute top-[calc(100%+8px)] pop z-30 rounded-xl p-4 transition-[opacity,scale] duration-150 ease-out-soft motion-reduce:transition-none ${
           align === "end" ? "right-0 origin-top-right" : "left-0 origin-top-left"
         } ${open ? "scale-100 opacity-100" : "pointer-events-none scale-95 opacity-0"} ${panelClassName}`}
       >

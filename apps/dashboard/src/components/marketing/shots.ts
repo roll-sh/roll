@@ -90,11 +90,11 @@ export const SHOTS = {
     label: "Merge queue",
     icon: GitMerge,
     beats: [
-      { title: "The merge queue", body: "Changes tested together on main's tip. Only trees that passed land, and nobody rebases by hand." },
-      { title: "A batch in flight", body: "Two changes rebased on the default branch and tested once, at its tip.", focus: [250, 424, 560, 272] },
+      { title: "The merge queue", body: "Pull requests tested together on main's tip. Only trees that passed land, and nobody rebases by hand." },
+      { title: "A batch in flight", body: "Two pull requests rebased on the default branch and tested once, at its tip.", focus: [250, 424, 560, 272] },
       { title: "The queue at a glance", body: "How many are waiting, how many landed in the last hour, and how long they waited.", focus: [250, 290, 810, 116] },
     ],
-    alt: "roll code's merge queue for a repo: a batch of two changes being tested, one waiting, and recent landings",
+    alt: "roll code's merge queue for a repo: a batch of two pull requests being tested, one waiting, and recent landings",
   },
   agents: {
     src: agents,

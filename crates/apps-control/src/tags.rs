@@ -308,11 +308,22 @@ impl Apps {
 
     /// Check every watched tag of the services this node owns; the deployments it started.
     pub async fn watch_tags(self: &Arc<Self>) -> Vec<String> {
+        self.watch_tags_of(|_| true).await
+    }
+
+    /// A tag of `repository` (`<host>/<owner>/<name>`) moved in roll's own registry: the services
+    /// this node owns that follow its tags are checked now, not at the next pass.
+    pub async fn roll_tag_moved(self: &Arc<Self>, repository: &str) -> Vec<String> {
+        let want = crate::model::image_repository(repository);
+        self.watch_tags_of(move |image| crate::model::image_repository(image) == want).await
+    }
+
+    async fn watch_tags_of(self: &Arc<Self>, of: impl Fn(&str) -> bool) -> Vec<String> {
         let mut started = Vec::new();
         let Ok(services) = self.db(|s| s.services(None)).await else { return started };
         for svc in services.into_iter().filter(|s| self.owns(&s.id)) {
             let Source::Image { image } = &svc.source else { continue };
-            if image.contains('@') {
+            if image.contains('@') || !of(image) {
                 continue;
             }
             let sid = svc.id.clone();
@@ -341,8 +352,12 @@ impl Apps {
         let Some(have) = live.image.as_deref().and_then(digest).map(str::to_string) else { return Ok(None) };
         self.check_registry(image).await.map_err(|e| crate::Error::BadRequest(e.to_string()))?;
         let sid = service.to_string();
-        let login = self.pull_login(&sid, image).await?;
-        let now = self.deps.runtime.remote_digest(image, login.as_ref()).await.map_err(|e| crate::Error::BadRequest(format!("{e:#}")))?;
+        // roll's own registry answers in process (no manifest `HEAD` over HTTP).
+        let (roll_pinned, login) = self.pull_plan(&sid, image).await?;
+        let now = match roll_pinned {
+            Some(p) => p,
+            None => self.deps.runtime.remote_digest(image, login.as_ref()).await.map_err(|e| crate::Error::BadRequest(format!("{e:#}")))?,
+        };
         let Some(now) = digest(&now).map(str::to_string) else { return Ok(None) };
         // Only a move past what was last acted on: a rollback (or a hook's other tag) isn't
         // undone, and a digest whose deploy failed isn't tried again every five minutes.

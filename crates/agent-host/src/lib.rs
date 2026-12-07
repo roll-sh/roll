@@ -17,6 +17,7 @@ pub mod mcp;
 pub mod git;
 pub mod logo;
 pub mod orchestrator;
+pub mod pool;
 pub mod provider;
 pub mod registry;
 pub mod relay;

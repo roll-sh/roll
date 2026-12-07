@@ -242,7 +242,7 @@ function BulkStrip({ data, ids, bulk, phone, hidden }: { data: AgentsData; ids: 
       ),
     },
     { key: "followup", node: <Act icon={<MessageSquarePlus />} label="Follow-up" disabled={busy || !can.followup} onClick={() => setWriting(true)} title="Send one message to every selected thread" /> },
-    { key: "publish", node: <Act icon={<GitPullRequestArrow />} label="Publish" n={count(can.publish)} disabled={busy || !can.publish} onClick={() => run({ kind: "publish" })} title="Publish each thread's work as a change" /> },
+    { key: "publish", node: <Act icon={<GitPullRequestArrow />} label="Publish" n={count(can.publish)} disabled={busy || !can.publish} onClick={() => run({ kind: "publish" })} title="Open a pull request of each thread's work" /> },
   ];
   // Restore only when something selected is on a shelf (picked in the Shelf, or archived rows shown).
   if (can.restore)

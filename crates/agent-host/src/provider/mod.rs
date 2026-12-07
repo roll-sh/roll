@@ -97,6 +97,16 @@ pub struct SessionConfig {
     pub mcp: Vec<McpServer>,
     /// Instructions appended to the provider's system prompt, if it takes them.
     pub instructions: Option<String>,
+    /// Start without the working directory's own config (docs/code/bots.md §7.1): a bot's
+    /// checkout can't add settings, hooks, MCP servers or instructions. Claude: user settings
+    /// only and `--strict-mcp-config`; Codex: the project untrusted and its `AGENTS.md` unread.
+    pub isolated: bool,
+    /// This session's own provider config, in place of the one the daemon configured (its
+    /// arguments and environment; the binary stays the provider's): a bot's turn on the org's
+    /// pool (docs/code/bots.md §6.3) gets the pool as its endpoint and none of the machine's own,
+    /// so no key of the machine's goes to the pool. Claude and Codex honour it; the pool serves
+    /// only them.
+    pub provider: Option<ProviderConfig>,
 }
 
 /// Where a forked session's conversation comes from.
@@ -217,6 +227,9 @@ pub enum ProviderEvent {
     /// `rate_limit_event`, Muse's `usage/changed`): the windows it names replace the provider's
     /// ones of the same id ([`agent_proto::UsageLimits::apply`]). It may come between turns.
     UsageLimits(agent_proto::UsageLimits),
+    /// The turn about to end failed on the account's plan limit (the CLI's own rate-limit
+    /// rejection), resetting at `resets_at` when it said. Sent just before its `TurnEnded`.
+    PlanLimit { resets_at: Option<agent_proto::Millis> },
     /// The session ended (process exited). No more events follow.
     Exited { error: Option<String> },
 }

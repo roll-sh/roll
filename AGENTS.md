@@ -12,6 +12,7 @@ Monorepo for roll, serverless infrastructure. Use pnpm for the web side (`apps/*
   - The same mark is used in the header, sidebar, favicon, avatar and every other place where the logo appears. Don't invent variants.
   - It has to be recognisable at 16px.
 - **The dot globe (`RollMark`) is a hero/status visual, not the logo.** Use it big: hero sections, loading screens and status. Never put it in a header.
+- **A bot's avatar is a face in a hexagon** (`BotAvatar`, `apps/dashboard/src/lib/bot-face.ts`), never a field of dots like a person's or an org's, and it always has the "bot" chip beside its name.
 - Geometry lives in `packages/brand/src/geometry.ts`.
   - Never redraw the mark by hand.
   - For static output, use `horizonSvg`, `avatarSvg` and `markSvg`.
@@ -30,13 +31,26 @@ Monorepo for roll, serverless infrastructure. Use pnpm for the web side (`apps/*
   - Never use orange. Never use gradients for decoration.
 - Colours come from the CSS variables in `apps/dashboard/src/globals.css` (Tailwind classes such as `bg-panel`, `text-muted`, `border-line` and `text-accent`) and from `@roll/brand/tokens` in JS.
   - Don't hard-code hex values in components.
+- **Exception: colour that says something** (at the user's request). A language has its own
+  colour wherever it's named (`apps/dashboard/src/lib/language-colors.ts`: one lightness for all of
+  them, `--lang-l`), and a person's profile (`components/owner/profile*.tsx`) colours its kinds of
+  contribution, tokens and models with the chart tokens (`--viz-*`; landings are the accent). A bot
+  has its own colour (`avatar.color`, one of ten `--bot-*` tokens in globals.css, one lightness like
+  the languages'): its head's fill and a faint tint behind its sidebar row and panel header, never
+  text, a button or a state; the ring around its head stays the accent, muted or danger. Still
+  no orange, and never colour as decoration.
 - Type is Geist Sans for UI and Geist Mono for ids, code and numbers.
   - Headlines use tight tracking (`-0.04em` to `-0.05em`) and weight 600.
   - Body text is 13–14px in the dashboard.
 - Icons are `lucide-react` at 14–16px with a 1.5 stroke.
 - Spacing is generous. Panels are flat (`bg-panel`, 1px border, radius 8–12) with no drop shadows.
+- **Exception: what floats** (at the user's request). A menu, a picker, a hover card or a tooltip
+  anywhere is `pop` (globals.css): a surface a step up from the panels under it, a hairline, a top
+  highlight and a soft deep shadow, arriving from its trigger with `pop-in`. Never a floating panel
+  in `bg-panel` with a plain border: over a panel it reads as part of it. Rows inside one hover
+  with `bg-fg/[0.06]`, not `bg-panel-2` (that's the surface's own colour).
 - **Exception: the agents surface and the dashboard's frame** (popup, `/app/agents`, desktop
-  Agents window; the dashboard shell, its projects sidebar and the project canvas). At the user's
+  Agents window; the dashboard shell, its projects sidebar and Bots section, the teammate panel and the project canvas). At the user's
   request they have layered surfaces, soft shadows on floating things, glass popovers and
   Linear-style weights. Their rules are in `docs/code/agents-design.md`. Everything else above still
   applies there (accent, no orange, Horizon, motion).
@@ -167,6 +181,13 @@ The product should feel alive: dots react to the cursor and the marks "think". E
     mirror stays fast-forward. `tests/roundtrip.rs` guards this.
   - Never size an allocation from a count or length in a pack or pkt-line. Bound it by the bytes
     present and `Limits`.
+  - A checkout's verbs are top-level in `roll` (`roll clone`, `status`, `commit`, `push`, `pull`,
+    `land`, `log`, `show`, `diff`, and `roll change`; `crates/roll-cli/src/code/checkout.rs`);
+    everything else is `roll code …`. They run the user's own git. roll's credential reaches it as
+    a header in the child's environment for the repo's URL only (`auth_env`): never an argument,
+    a file or `.git/config`. A checkout moves only with something that refuses to overwrite
+    uncommitted work (`git reset --keep`, a rebase's `--autostash`), never `reset --hard`. Hooks
+    and config are git's to run and read; add no remote.
   - Pushed trees are hostile: they can repeat names, and they can hold symlinks. Anything that
     writes a tree to disk goes through `Store::materialize`, which refuses an entry that already
     exists. Read files from a materialized tree with `symlink_metadata` first, as `roll.toml` is.
@@ -186,6 +207,39 @@ The product should feel alive: dots react to the cursor and the marks "think". E
     `Code::blockers`, and they read `.roll/review.yaml` and CODEOWNERS from the default branch's
     head, never from the change. The file can only tighten the repo's settings. A change's paths
     are everything since its merge base, never just its last commit.
+  - Bots (`crates/code-control/src/bots/`, docs/code/bots.md) are records under an owner (`bots`);
+    a token named `agent:<handle>` needs one. A bot acts at the least of its own access, its
+    asker's rights and (a personal bot) its person's, all read on every request (`BotCaller`); it
+    pushes only to `bot/<handle>/…` or the change it was asked on, never approves, lands or
+    resolves another's thread, and its changes are blocked by `bot_authored` until a person
+    approves. Which credential a turn uses is settings (owner, bot, member) read at dispatch in
+    one place (`bots/credential.rs`), never cached, and every turn records the setting that
+    decided it. A lead writes no code: that's grants (`refuse_lead_code`), not prompts. Wake-ups
+    are durable (`bot_inbox`, written with their cause; a lead's from the sweep, keyed by its
+    subtree's fingerprint): never drive a bot from the broadcast channel. Bots message each other
+    only as a turn in the root person's chat with the receiver (`bots/exchanges.rs`: its requests
+    go to that person, never to the sending bot, and every limit is a constant there). A bot's turn
+    changes bots only within its person's rights, while they wait on it, all in `bots/manage.rs`
+    (receipts with Undo; deleting, access and leading are the person's yes). Its agents run on its
+    own credential with no MCP, and a chat's threads are its person's alone in the agents mirror
+    (`private_to`). A bot reports to at most one lead of its owner (`reports_to`, no cycles): its
+    lead may ask it without an allow list (`bots::reports_to`), and a lead takes a goal from a chat
+    only while that person waits (`goals::lead_takes_goal`). Tests:
+    `code-control/tests/bots.rs`, the pool's in `agent-host/tests/pool.rs`. In the dashboard a bot lives in the
+    sidebar's Bots section and the teammate panel beside every page (`lib/bots-panel.ts`,
+    `lib/bots-team.ts`; docs/code/bots.md §10.2), its head moving with what it's doing
+    (`lib/bot-motion.ts`; still under reduced motion): a link to a bot opens the panel;
+    `/app/bots/…` are the panel expanded, the addresses links from outside use. Keep it simple (the
+    user's request): a messenger. The panel is one ongoing chat per person per bot (no chat list
+    or history; Start fresh is a marker), the sidebar's rows are a roster (each chat's last line,
+    its time and unread count), and everything else is behind the header's "…" and the profile
+    sheet (identity and look, then folded groups); a bot is made in a small popup from a name, a
+    face, a colour and a role, every other choice defaulted (`lib/bot-defaults.ts`). Bots working
+    together show in the one chat (another bot's message as that bot's, exchanges, receipts with
+    Undo, manage approvals, an agents strip; `chat-together.tsx`, `lib/bot-together.ts`), a
+    manager's team folds under it in the roster, and a face is told apart at 24px without its
+    colour, by its build, eyes, top and mouth (`faceKey`). Never a row of tabs or a page of
+    fields, and no machinery on the surface unless it's why the bot can't run (`lib/bot-blocker.ts`).
   - roll's own reviewer is `crates/code-review` (providers, prompts, modes, pricing; no routes),
     `crates/code-index` (symbols, references and trigram search per repo, following the default
     branch) and `crates/code-control/src/ai/` (jobs, metering, routes).
@@ -216,7 +270,8 @@ The product should feel alive: dots react to the cursor and the marks "think". E
     guarded client; never write a second verifier, and never make the shared-issuer rule optional.
   - Owner-management routes check `Code::manages`/`check_manage`, not `owns`/`check_write`:
     agent tokens (`agent:<name>`) work code but never manage the owner, and review only as their
-    own agent.
+    own agent. The one exception is a bot's turn changing the owner's bots for a person who
+    manages it and waits on it (`bots/manage.rs`, docs/code/bots.md §4.4).
   - Verdicts from outside decide only when the author can: GitHub reviews only from
     `OWNER`/`MEMBER`/`COLLABORATOR`, and roll's own approval only for a review that read every
     file (`code_review::engine::guard_approval`). Model output is untrusted data.
@@ -274,8 +329,8 @@ The product should feel alive: dots react to the cursor and the marks "think". E
     gate (`.github/workflows/ci.yml`) must finish in under a minute.
     `docs/code/test-coverage.md` maps features to tests; update it when you add or remove either.
     `code-control/tests/coverage_map.rs` and `roll-cli`'s `every_code_command_is_in_the_coverage_map`
-    fail when a route, MCP tool, event or `roll code` command has no row there, or a row names a
-    test that doesn't exist. Put new tests in the matching file:
+    fail when a route, MCP tool, event, `roll code` command or checkout verb has no row there, or a
+    row names a test that doesn't exist. Put new tests in the matching file:
     - storage and landing: `code-store/tests/{lander,store,roundtrip,advance}.rs`
     - the merge queue, reverts and bisecting: `code-control/tests/queue.rs` (fake runner)
     - work trees: `code-store/tests/checkout.rs` and `code-control/tests/checkout.rs`
@@ -290,7 +345,7 @@ The product should feel alive: dots react to the cursor and the marks "think". E
       payload fixtures from the host's own documentation or a real delivery)
     - checks and previews: `code-preview/tests/service.rs` (fake runner) and `docker.rs` (real
       Docker)
-    - the CLI: `roll-cli/tests/code.rs`
+    - the CLI (`roll code` and the checkout's verbs): `roll-cli/tests/code.rs`
     - dashboard logic: `apps/dashboard/src/**/*.test.ts` (vitest, node)
     - dashboard components: `apps/dashboard/src/**/*.test.tsx` (vitest, Testing Library, jsdom;
       helpers in `src/test/`)
@@ -366,6 +421,36 @@ The product should feel alive: dots react to the cursor and the marks "think". E
     (`pnpm test:apps --docker` prints them; the numbers live in docs/apps/README.md, "Measured").
   - After touching anything apps-related, run `pnpm test:apps` (`--docker` for real Docker). New
     tests go in `apps-control/tests/api.rs` (in process, fake runtime) or `tests/docker.rs`.
+- **Packages (roll packages: an OCI registry under roll code's owners; docs/packages/README.md):**
+  - `crates/oci-proto` is the wire with no I/O (digests and the streaming hasher, references,
+    manifests, scopes, the distribution API's errors and Docker's token challenge);
+    `crates/packages-control` is the store (on `code-sql`), blobs in `pg_storage::Objects` (one
+    object a blob, never rewritten; keys carry their age), `/v2` and `/v1/packages`, and its jobs
+    (garbage collection, retention, the trash, metering) on one node. rolld wires it in
+    `crates/rolld/src/packages.rs`; it needs roll code (`ROLL_PRODUCTS` naming `packages` without
+    `code` refuses to start). `docs/packages/http-api.md` is the contract with
+    `apps/dashboard/src/lib/packages-api.ts` and `roll-cli/src/packages.rs`: change them together.
+  - Names are `<host>/<owner>/<name>`, the owner a roll code owner. Who may do what is roll code's
+    (`Owners::permission`: an owner's admins manage, writers push, readers pull; an agent token
+    never manages), with a grant's rules on top (only `allow`: a registry client can't wait for a
+    person). A private package a caller can't read is a 404, never a 403.
+  - Registry tokens (`rlpk_…`) are random handles stored only as a hash, five minutes (roll apps'
+    an hour), and every `/v2` request re-checks the credential behind one: never cache a grant or
+    a token→caller mapping. `/v2` and `/v1/packages` are `Access::Product` in rolld's gate: the
+    registry decides its own callers (`Credentials`).
+  - roll apps pulls an image from roll's registry in process (`apps_control::integrations::Packages`):
+    a public package with no login, a private one only when the service's project's namespace
+    owns the package's owner, with a login minted for that service; anything else needs a login
+    by hand. Fargate refuses roll images, saying so.
+  - Never size an allocation from a length or count a client sent; uploads stream to object
+    storage and are hashed as they go. Never delete a blob a link references; unreferenced ones
+    wait out a quarantine (`QUARANTINE_MS`).
+  - After touching anything packages-related, run `pnpm test:packages` (`--docker`: Postgres and
+    real oras and helm against rolld) and, after changing registry behaviour,
+    `pnpm test:oci-conformance` (the distribution-spec's suite in Docker, compared with
+    `tests/oci-conformance/expected.txt`, which may only shrink). Put new tests in
+    `packages-control/tests/{registry,api,auth,gc,metering}.rs`, rolld's in `rolld/tests/packages.rs`,
+    the CLI's in `roll-cli/tests/packages.rs`.
 - **Accounts (sign-in to roll.sh):** `crates/roll-accounts` (docs/accounts.md: invites, email
   codes, GitHub, Google, TOTP), mounted by `crates/rolld/src/accounts.rs`. Sessions are hashed
   cookies that rolld's gate (`roll_auth::check`) resolves on every request, never cached, with
@@ -479,8 +564,16 @@ The product should feel alive: dots react to the cursor and the marks "think". E
   - Adapters own no roll ids: they turn the provider's native protocol into `ProviderEvent`s and
     are tested by replaying recorded transcripts through a fake binary. No test calls a real model
     or needs a provider login.
-  - The daemon runs the user's own installed provider CLIs with their own logins. Never read, copy,
-    relay in the clear or pool a provider credential (no subscription proxying). Endpoints (a base
+  - The daemon runs the user's own installed provider CLIs with their own logins. Never read, copy
+    or relay in the clear a provider credential. The one exception to "no pooling" (at the user's
+    request) is an org's own pool (docs/code/bots.md, "The org's pool"): a CLIProxyAPI instance on
+    the org's pool host (a machine it named, with `[pool]` in its config.toml; roll never downloads
+    or builds the proxy). Its sign-ins live only there; its daemon reaches the proxy's management
+    API only through the fixed `pool.*` commands (the relay's commands route refuses them) and
+    never downloads, uploads or logs a sign-in; its cloaking is off; a member's pasted sign-in and
+    the pool's client keys are sealed to the daemon that opens them, like endpoint keys. Absolute,
+    pool or not: roll's control plane, relay and database never hold a provider credential, and
+    nothing is shared across owners. Endpoints (a base
     URL and a key: CLIProxyAPI, a gateway) can be set from roll per machine (docs/code/agents.md,
     "Endpoints"): the browser seals the key to that daemon's `seal_key` (`lib/agents-seal.ts`), the
     relay only checks the box's shape and forwards it (never stores, logs or returns a key), and only
@@ -512,8 +605,10 @@ The product should feel alive: dots react to the cursor and the marks "think". E
     usage). One machine's daemon runs it in-process (`agent-host/src/gateway.rs`), managed only by
     `gateway.*` commands (no management HTTP API); members join through the relay
     (`code-control/src/agents/gateway.rs`) with a client key sealed straight to them. Never: a
-    consumer-subscription login as an upstream, a client presented as another, or another key of
-    the same provider after a 429. Every place a machine uses it shows `GatewayNotice` (its
+    consumer-subscription login as an upstream (the gateway is API keys only; an org's
+    subscriptions go through its pool, never the gateway), a client presented as another, or
+    another key of the same provider after a 429 (an org's pool moving a request to another of its
+    accounts is the pool's own routing, which the org chose). Every place a machine uses it shows `GatewayNotice` (its
     requests go out from the gateway's computer).
   - Chat ops (docs/code/chatops.md): `crates/code-chat` is the Slack and Discord wire (no roll
     types); `crates/code-control/src/chatops/` holds installs, the action queue, bindings, and the

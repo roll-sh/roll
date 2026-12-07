@@ -2168,7 +2168,74 @@ static TOOLS: &[Tool] = &[
     t("previews_list_flows", "A project's flows", "The project's flows: steps a team member took on a preview (clicks, typing, keys, scrolls), made from their session's replay and replayed by every screenshot run, each checkpoint a page of the visual review (flow:<name>.<n>). Each with its page, steps (a typed step's value null when nobody gave one: the replay stops there; {set: true} when one was given, which only the project's admins read), who made and changed it, its version and its last run (where each checkpoint stopped); and the latest makes, changes and deletes. Making and editing them is a person's, in the dashboard.", "previews", "GET", "/v1/previews/projects/{project}/flows", &[req("project", "Workspace project")]),
     t("previews_delete_hook", "Delete a deploy hook", "Delete one of a project's preview deploy hooks: its URL stops working.", "previews", "DELETE", "/v1/previews/projects/{project}/hooks/{hook}", &[req("project", "Workspace project"), req("hook", "Hook id")]).destructive(),
     t("previews_delete", "Delete a preview", "Tear a preview down with its branches.", "previews", "DELETE", "/v1/previews/{id}", &[req("id", "Preview id")]),
+    // roll packages (docs/packages/http-api.md): an OCI registry under roll code's owners. Pushing
+    // and pulling are the registry's (docker, helm, oras), never a tool.
+    t("packages_owner", "An owner's packages at a glance", "An owner's registry: how many packages it has, the registry host to push to (`<host>/<owner>/<name>`), and the bytes it stores (for its managers).", "packages", "GET", "/v1/packages/owners/{owner}", &[PKG_OWNER]),
+    t(
+        "packages_list",
+        "List an owner's packages",
+        "The packages of an owner you can read, newest change first: name, kind, visibility, linked repo, latest tags, pulls and size. deleted=true lists the trash instead (managers), which packages_restore brings back within 7 days.",
+        "packages",
+        "GET",
+        "/v1/packages/owners/{owner}/packages",
+        &[
+            PKG_OWNER,
+            q("q", Ty::Str, "Only packages whose name or description holds this"),
+            q("kind", Ty::Choice(&["container", "helm", "wasm", "artifact"]), "Only packages of this kind"),
+            q("visibility", Ty::Choice(&["public", "private"]), "Only public or only private packages"),
+            q("sort", Ty::Choice(&["updated", "name", "pulls"]), "Order: updated (default), name or pulls"),
+            q("deleted", Ty::Bool, "The trash instead (managers only)"),
+            q("limit", Ty::Int, "At most this many (1-200, default 50)"),
+            q("after", Ty::Str, "The X-Roll-Next-After of the previous page"),
+        ],
+    ),
+    t("packages_get", "Get a package", "A package: its kind, visibility (and whether it follows its linked repo's), description, tags, versions, pulls, size, retention, the pull command and what the caller may do.", "packages", "GET", "/v1/packages/owners/{owner}/packages/{name}", &[PKG_OWNER, PKG_NAME]),
+    t(
+        "packages_list_versions",
+        "List a package's versions",
+        "A package's versions (manifests pushed as themselves), newest push first: digest, tags, platforms, size, who pushed it and pulls. An index's children and referrers (signatures, SBOMs) are under their version, never versions.",
+        "packages",
+        "GET",
+        "/v1/packages/owners/{owner}/packages/{name}/versions",
+        &[
+            PKG_OWNER,
+            PKG_NAME,
+            q("tagged", Ty::Bool, "true: only tagged versions; false: only untagged ones"),
+            q("kind", Ty::Choice(&["container", "helm", "wasm", "artifact"]), "Only versions of this kind"),
+            q("limit", Ty::Int, "At most this many (1-200, default 50)"),
+            q("after", Ty::Str, "The X-Roll-Next-After of the previous page"),
+        ],
+    ),
+    t("packages_get_version", "Get a package version", "One manifest of a package (a child of an index too): its media type, config, layers or children, platforms, annotations, referrers, tags and the pull command.", "packages", "GET", "/v1/packages/owners/{owner}/packages/{name}/versions/{digest}", &[PKG_OWNER, PKG_NAME, PKG_DIGEST]),
+    t("packages_delete_version", "Delete a package version", "Delete a manifest and its tags: a pull by its digest or those tags fails from then on. Its layers go once nothing else uses them. Can't be undone.", "packages", "DELETE", "/v1/packages/owners/{owner}/packages/{name}/versions/{digest}", &[PKG_OWNER, PKG_NAME, PKG_DIGEST]).destructive(),
+    t(
+        "packages_list_tags",
+        "List a package's tags",
+        "A package's tags by name: the digest each points at, when it last moved and who moved it.",
+        "packages",
+        "GET",
+        "/v1/packages/owners/{owner}/packages/{name}/tags",
+        &[PKG_OWNER, PKG_NAME, q("limit", Ty::Int, "At most this many (1-200, default 50)"), q("after", Ty::Str, "The last tag of the previous page")],
+    ),
+    t("packages_untag", "Remove a tag", "Remove one tag from a package; the version it pointed at stays (retention may delete it later once it's untagged).", "packages", "DELETE", "/v1/packages/owners/{owner}/packages/{name}/tags/{tag}", &[PKG_OWNER, PKG_NAME, req("tag", "The tag")]),
+    t("packages_pulls", "A package's pulls", "Pulls of a package a day, for the last days, and by version.", "packages", "GET", "/v1/packages/owners/{owner}/packages/{name}/pulls", &[PKG_OWNER, PKG_NAME, q("days", Ty::Int, "Days back (1-365, default 30)")]),
+    t(
+        "packages_set_retention",
+        "Set a package's retention",
+        "Delete untagged versions older than some days (a version a kept one needs, its children and referrers, stays); clear it to keep every version.",
+        "packages",
+        "PUT",
+        "/v1/packages/owners/{owner}/packages/{name}/retention",
+        &[PKG_OWNER, PKG_NAME, bnull("untagged_days", Ty::Int, "Days an untagged version is kept (1-3650); clear it to keep every version")],
+    ),
+    t("packages_restore", "Restore a deleted package", "Bring a package back from the trash (7 days after its delete), with its versions and tags.", "packages", "POST", "/v1/packages/owners/{owner}/packages/{name}/restore", &[PKG_OWNER, PKG_NAME]).undoable(),
+    t("packages_for_repo", "A repo's packages", "The packages linked to a roll code repo that you can read (at most 100).", "packages", "GET", "/v1/packages/repos/{owner}/{repo}", &[req("owner", "The repo's owner"), req("repo", "The repo's name")]),
 ];
+
+/// A package's owner and name (`acme/shop/web` is owner `acme`, name `shop/web`).
+const PKG_OWNER: P = req("owner", "The package's owner: a person's handle or an org's name");
+const PKG_NAME: P = req("name", "The package's name after its owner (`shop/web` for acme/shop/web); slashes are fine");
+const PKG_DIGEST: P = req("digest", "A version's digest (sha256:…)");
 
 /// Read-only tools whose answer is what customers stored or what their code and visitors wrote
 /// (rows, values, objects, documents, messages and payloads, logs and error samples, pages, mail and
@@ -2366,6 +2433,10 @@ mod tests {
                 ("apps_deploy_vulnerabilities", "severity", severity),
                 ("storage_presign", "method", after(between(include_str!("../../s3-control/src/control.rs"), "pub fn presign(", "\n    }\n"), "!= \"")),
                 ("previews_screenshot", "diff", list(between(include_str!("../../roll-previews/src/api.rs"), "Some(d @ (", "))"))),
+                ("packages_list", "kind", list(between(include_str!("../../packages-control/src/api.rs"), "pub const KINDS", "];"))),
+                ("packages_list_versions", "kind", list(between(include_str!("../../packages-control/src/api.rs"), "pub const KINDS", "];"))),
+                ("packages_list", "visibility", list(between(include_str!("../../packages-control/src/api.rs"), "pub const VISIBILITIES", "];"))),
+                ("packages_list", "sort", list(between(include_str!("../../packages-control/src/api.rs"), "pub const SORTS", "];"))),
             ];
             let sets: Vec<(&str, &str, Vec<String>)> = sets.into_iter().chain(more).collect();
             let mut covered = std::collections::BTreeSet::new();
@@ -2802,6 +2873,7 @@ mod tests {
             (include_str!("../../../docs/search/README.md"), ""),
             (include_str!("../../../docs/nosql/contracts.md"), ""),
             (include_str!("../../../docs/storage/architecture.md"), ""),
+            (include_str!("../../../docs/packages/http-api.md"), ""),
         ];
         let norm = |p: &str| p.split('?').next().unwrap_or("").split('/').map(|s| if s.starts_with('{') { "{}" } else { s }).collect::<Vec<_>>().join("/").trim_end_matches('/').to_string();
         let listed: Vec<(String, String, String)> = include_str!("no-field.txt")

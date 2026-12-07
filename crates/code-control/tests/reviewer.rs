@@ -1230,6 +1230,9 @@ async fn expect(a: &App, cases: Vec<Case<'_>>) {
 
 /// An `agent:` token of acme: works code, never manages the owner.
 async fn agent_token(t: &T) -> String {
+    let acme = t.a.code.db.owner("acme").unwrap().unwrap();
+    let repos: Vec<String> = t.a.code.db.repos(Some(&acme.id)).unwrap().iter().map(|r| r.full_name()).collect();
+    t.a.bot("acme", "bot", &repos.iter().map(String::as_str).collect::<Vec<_>>(), Some(ROOT)).await;
     ok(&t.a, "POST", "/v1/code/owners/acme/tokens", Some(json!({ "name": "agent:bot" }))).await["token"].as_str().unwrap().to_string()
 }
 
@@ -2383,4 +2386,32 @@ async fn paths_rules_are_suggested_as_a_roll_toml_to_open() {
     let head = t.a.code.head(&r).unwrap().unwrap();
     let main = t.a.code.store.read_file(&r.id, &head, "roll.toml").await.unwrap().unwrap();
     assert_eq!(&main.data[..], CI_TOML.as_bytes(), "nothing applied");
+}
+
+/// bots.md §5.4, §4.2: a review requested of a bot opens its session with a `review` turn in the
+/// same request; the bot reviews as `agent:rev`, commenting or requesting changes, and is
+/// refused when it approves.
+#[tokio::test]
+async fn a_bot_reviewer_never_approves() {
+    let t = setup(|_, _| {}).await;
+    let bot = json!({ "handle": "rev", "provider": "claude", "home": { "kind": "sandbox" }, "access": [{ "repo": "acme/api", "level": "write" }] });
+    ok(&t.a, "POST", "/v1/code/agents/acme/bots", Some(bot)).await;
+    let c = change(&t, "count the header", json!({ "src/parse.rs": { "content": "pub fn parse_header(input: &str) -> usize {\n    input.len() + 1\n}\n" } })).await;
+    let id = c["id"].as_str().unwrap();
+    let reqs = ok(&t.a, "POST", &format!("/v1/code/changes/{id}/review-requests"), Some(json!({ "reviewer": "agent:rev", "required": true }))).await;
+    assert_eq!((reqs[0]["reviewer"]["kind"].as_str(), reqs[0]["reviewer"]["name"].as_str(), reqs[0]["required"].as_bool()), (Some("agent"), Some("rev"), Some(true)), "{reqs}");
+    // Waited on as its bot, not as `agent:rev`.
+    let status = ok(&t.a, "GET", &format!("/v1/code/changes/{id}/review-status"), None).await;
+    assert_eq!(status["pending"][0]["bot"]["handle"].as_str(), Some("rev"), "{status}");
+    let sessions = ok(&t.a, "GET", &format!("/v1/code/changes/{id}/bot-sessions"), None).await;
+    let turn = &sessions[0]["turns"][0];
+    assert_eq!((sessions.as_array().unwrap().len(), turn["origin"].as_str()), (1, Some("review")), "{sessions}");
+    assert!(turn["message"].as_str().is_some_and(|m| m.contains("never approve")), "{sessions}");
+    let token = ok(&t.a, "POST", "/v1/code/owners/acme/tokens", Some(json!({ "name": "agent:rev" }))).await["token"].as_str().unwrap().to_string();
+    let reviews = format!("/v1/code/changes/{id}/reviews");
+    let (s, v) = call(&t.a, "POST", &reviews, Some(json!({ "verdict": "approve", "body": "lgtm" })), Some(&token)).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("bot_approve")), "{v}");
+    let (s, v) = call(&t.a, "POST", &reviews, Some(json!({ "verdict": "request_changes", "body": "parse_header counts one byte too many" })), Some(&token)).await;
+    assert!(s.is_success(), "{s} {v}");
+    assert_eq!((v["verdict"].as_str(), v["reviewer"]["kind"].as_str(), v["reviewer"]["name"].as_str()), (Some("request_changes"), Some("agent"), Some("rev")), "{v}");
 }

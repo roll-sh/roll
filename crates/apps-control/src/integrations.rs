@@ -71,6 +71,29 @@ pub struct Landing {
     pub author: Option<String>,
 }
 
+/// roll packages: roll's own OCI registry (docs/packages/README.md, "roll apps"). An image whose
+/// registry is exactly [`Packages::host`] is resolved in process (no HTTP: no SSRF question, no
+/// private-host refusal) and pulled with a login minted for its one service.
+#[async_trait]
+pub trait Packages: Send + Sync {
+    /// The registry's host (`roll.sh`, `localhost:7070`).
+    fn host(&self) -> &str;
+    /// `image` for `service` of workspace project `project`: its digest (a tag resolved now) and
+    /// the login a pull uses (none for a public package; a registry token for this service and
+    /// package, an hour long, when the project owns the package's owner). `None`: `image`
+    /// isn't in roll's registry. `Err`: it is, and this service can't pull it (no such image, or
+    /// a private one its project doesn't own), said so a person can act.
+    async fn pull(&self, project: &str, service: &str, image: &str) -> anyhow::Result<Option<Pull>>;
+}
+
+/// What [`Packages::pull`] answers.
+#[derive(Clone, Debug)]
+pub struct Pull {
+    /// `<host>/<owner>/<name>@sha256:…`
+    pub pinned: String,
+    pub login: Option<crate::runtime::RegistryLogin>,
+}
+
 /// roll code repos (GitHub repos are mirrored into roll code, so they come this way too).
 #[async_trait]
 pub trait Sources: Send + Sync {

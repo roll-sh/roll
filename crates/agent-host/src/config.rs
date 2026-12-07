@@ -63,6 +63,28 @@ pub struct Config {
     /// `[registry] url`: where the ACP registry's index is fetched from (`None`: the official
     /// one, [`crate::registry::DEFAULT_URL`]).
     pub registry_url: Option<String>,
+    /// `[pool]`: this machine can host an org's pool (docs/code/bots.md §6.3). Unset: it can't.
+    pub pool: Option<PoolHost>,
+}
+
+/// `[pool]`: the CLIProxyAPI release this machine runs for an org's pool. roll never downloads
+/// or builds it: the machine's image (or its operator) puts the binary here, and `sha256`
+/// pins it (checked before every start).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PoolHost {
+    /// The proxy's binary.
+    pub proxy: PathBuf,
+    /// Its SHA-256, hex; unset: not checked.
+    pub sha256: Option<String>,
+    /// The release, as the pool's page shows it.
+    pub version: String,
+    /// The port it listens on.
+    pub port: u16,
+    /// The address it listens on besides loopback (`0.0.0.0`, the org's private network's);
+    /// unset: loopback only.
+    pub listen: Option<String>,
+    /// How the org's other machines reach it (`http://10.0.0.5:8317`); unset: only this one.
+    pub url: Option<String>,
 }
 
 /// `[delegation]`: limits on what agents may delegate through roll's orchestrator MCP.
@@ -107,6 +129,18 @@ struct File {
     projects: RawProjects,
     #[serde(default)]
     registry: RawRegistry,
+    pool: Option<RawPool>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawPool {
+    proxy: String,
+    sha256: Option<String>,
+    version: Option<String>,
+    port: Option<u16>,
+    listen: Option<String>,
+    url: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -220,6 +254,41 @@ impl Config {
         {
             anyhow::bail!("[registry] url {u:?} must be an http(s) URL");
         }
+        let pool = match file.pool {
+            None => None,
+            Some(p) => {
+                let proxy = p.proxy.trim();
+                if proxy.is_empty() {
+                    anyhow::bail!("[pool] proxy must name the proxy's binary");
+                }
+                let sha256 = p.sha256.map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty());
+                if let Some(h) = &sha256
+                    && (h.len() != 64 || !h.bytes().all(|b| b.is_ascii_hexdigit()))
+                {
+                    anyhow::bail!("[pool] sha256 must be 64 hex digits");
+                }
+                let url = p.url.map(|u| u.trim().trim_end_matches('/').to_string()).filter(|u| !u.is_empty());
+                if let Some(u) = &url
+                    && !reqwest::Url::parse(u).is_ok_and(|u| matches!(u.scheme(), "https" | "http") && u.path() == "/" && u.query().is_none())
+                {
+                    anyhow::bail!("[pool] url {u:?} must be an http(s) URL with no path");
+                }
+                let listen = p.listen.map(|l| l.trim().to_string()).filter(|l| !l.is_empty());
+                if let Some(l) = &listen
+                    && l.parse::<std::net::IpAddr>().is_err()
+                {
+                    anyhow::bail!("[pool] listen {l:?} must be an IP address");
+                }
+                Some(PoolHost {
+                    proxy: expand_tilde(proxy),
+                    sha256,
+                    version: p.version.map(|v| v.trim().to_string()).filter(|v| !v.is_empty()).unwrap_or_else(|| "unknown".into()),
+                    port: p.port.filter(|p| *p != 0).unwrap_or(8317),
+                    listen,
+                    url,
+                })
+            }
+        };
         Ok(Config {
             home: PathBuf::new(),
             providers: file.providers.into_iter().map(|(k, v)| (k, v.into())).collect(),
@@ -231,6 +300,7 @@ impl Config {
             clone_dir: file.code.clone_dir.filter(|d| !d.trim().is_empty()).map(|d| expand_tilde(d.trim())),
             pull_every: file.projects.pull_every.map(std::time::Duration::from_secs),
             registry_url,
+            pool,
         })
     }
 

@@ -313,6 +313,8 @@ struct Launch {
     /// roll's own MCP tools never ask (T3 pre-approves its MCP tools the same way).
     allowed_tools: Vec<String>,
     instructions: Option<String>,
+    /// [`SessionConfig::isolated`].
+    isolated: bool,
 }
 
 /// How a launch opens its conversation.
@@ -370,11 +372,12 @@ impl Launch {
                 .collect();
             Some(McpFile::write(&json!({"mcpServers": servers})).context("writing the MCP config for Claude Code")?)
         };
-        let mut env = claude.cfg.get().env;
+        let own = cfg.provider.clone().unwrap_or_else(|| claude.cfg.get());
+        let mut env = own.env;
         env.extend(cfg.env.iter().cloned());
         Ok(Self {
             binary: claude.binary(),
-            pre_args: claude.cfg.get().args,
+            pre_args: own.args,
             env,
             cwd: cfg.cwd.clone(),
             model: models::compile(cfg.model.as_deref(), cfg.effort.as_deref(), &cfg.options),
@@ -382,6 +385,7 @@ impl Launch {
             mcp,
             allowed_tools: cfg.mcp.iter().map(|s| format!("mcp__{}__*", s.name)).collect(),
             instructions: cfg.instructions.clone().filter(|i| !i.trim().is_empty()),
+            isolated: cfg.isolated,
         })
     }
 
@@ -396,7 +400,10 @@ impl Launch {
         if unsafe { libc::geteuid() } != 0 {
             push(&["--allow-dangerously-skip-permissions"]);
         }
-        push(&["--setting-sources", "user,project,local", "--thinking", "adaptive", "--thinking-display", "summarized"]);
+        // A bot's checkout is someone else's text: the user's own settings only, so it can't add
+        // hooks, permissions or instructions (docs/code/bots.md §7.1).
+        let sources = if self.isolated { "user" } else { "user,project,local" };
+        push(&["--setting-sources", sources, "--thinking", "adaptive", "--thinking-display", "summarized"]);
         let mut settings = json!({"showThinkingSummaries": true});
         // T3's `compileClaudeModelSelection` settings.
         if self.model.ultracode {
@@ -422,6 +429,10 @@ impl Launch {
         if let Some(mcp) = &self.mcp {
             a.push("--mcp-config".into());
             a.push(mcp.path.to_string_lossy().into_owned());
+        }
+        // Only roll's MCP servers: none from the checkout's `.mcp.json`.
+        if self.isolated {
+            a.push("--strict-mcp-config".into());
         }
         let mut push = |xs: &[&str]| a.extend(xs.iter().map(|x| x.to_string()));
         if !self.allowed_tools.is_empty() {

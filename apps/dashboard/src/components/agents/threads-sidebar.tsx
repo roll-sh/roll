@@ -416,7 +416,7 @@ export function ShelfStrip({ thread, now = Date.now() }: { thread: Thread; now?:
       : shelf === "snoozed"
         ? `Snoozed until ${new Date(thread.inbox.snooze!.until).toLocaleString(undefined, { weekday: "short", hour: "2-digit", minute: "2-digit" })}`
         : shelf === "settled"
-          ? `Settled ${shortAgo(thread.inbox.settle!.at, now)} ago${by === "inactivity" ? " after a quiet spell" : by === "landed" ? " when its change landed" : by === "closed" ? " when its change closed" : ""}`
+          ? `Settled ${shortAgo(thread.inbox.settle!.at, now)} ago${by === "inactivity" ? " after a quiet spell" : by === "landed" ? " when its pull request landed" : by === "closed" ? " when its pull request closed" : ""}`
           : null;
   const icon = shelf === "archived" ? <Archive /> : shelf === "snoozed" ? <AlarmClock /> : <Check />;
   return (

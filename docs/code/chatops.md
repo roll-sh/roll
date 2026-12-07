@@ -161,6 +161,30 @@ hands a press to the hook the host set (`Code::on_product_press`).
 - Access approvals (docs/permissions.md, "Approvals in chat") are older and stay as they are: the
   operator names their approvers and, for those who have one, their accounts.
 
+## Asking a bot
+
+A bot (docs/code/bots.md) is asked from chat by name (`chatops/bots.rs`): `@roll @rev look at the
+login page` in Slack (the first mention, `@handle` or `@owner/handle`, that names a bot of the
+install's owner, or of the owner it names), or `/roll prompt: @rev …` in Discord. A mention that
+names no bot stays the `mention` trigger's.
+
+- **As the person.** Only the install's members, and only once their chat identity is linked to
+  their roll account (as a product card's press: a member roll doesn't know yet gets the link,
+  alone). The session is opened through the API as that person (`Code::as_person`: rolld's gate
+  with `roll_auth::ActAsPerson`, decided as their session would be, now; roll code on its own asks
+  roll's accounts who they are now, and the company's sign-in policy, `acting_lacks`). So who may
+  ask which bot, and on which repo, is the bots API's own (`POST …/bots/{handle}/sessions`, a
+  `chat` subject, keyed by the message so a redelivery is the same turn), never chat ops'. A
+  refusal is told to the person alone.
+- **The thread** is bound to the session (`chat_bot_threads`). In Slack a reply there (with or
+  without a mention) is `POST …/sessions/{id}/messages` as whoever wrote it, keyed by its `ts` (a
+  mention in a thread comes as two events: one turn). An ended session says so. Discord's bot sees
+  no messages: each `/roll prompt: @rev …` is a session of its own.
+- **The report** of every turn of a bound session goes back to the thread: the write that ends the
+  turn queues a chat action (`<platform>.bot_report`, keyed by the turn), handled at once and
+  tried again like any. It's the bot's summary (or why it stopped), what it changed and left, and
+  the session's page; model output, so escaped for the platform and mentioning nobody.
+
 ## Triggers
 
 | Source | Events | Data | Config |

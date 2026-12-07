@@ -1504,3 +1504,40 @@ fn publish_falls_back_to_github_while_roll_is_down() {
     assert_eq!(opened[0].0, "Bearer ghp_the_users_own");
     assert_eq!((opened[0].1["base"].as_str(), opened[0].1["title"].as_str()), (Some("main"), Some("Fix it")));
 }
+
+/// A lead's turn (`bot.start` with `lead`; docs/code/bots.md §7.5) gets no checkout: no project of
+/// the repo is needed, its thread has no worktree or branch, and it runs in an empty directory of
+/// its own under the daemon's `leads` project, which is no repository. A worker's turn without a
+/// project is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_leads_turn_gets_no_checkout() {
+    let claude = FakeProvider::new("claude");
+    let w = World::new(vec![claude.clone()]).await;
+    let start = |lead: bool| Command::BotStart {
+        project: None,
+        provider: ProviderId::claude(),
+        model: None,
+        effort: None,
+        title: "@lead on acme/web#40".into(),
+        prompt: "Plan the goal.".into(),
+        thread: None,
+        branch: String::new(),
+        mcp: BotMcp { name: "roll".into(), url: "http://127.0.0.1:1/v1/code/mcp".into(), headers: Default::default() },
+        isolated: true,
+        pool: None,
+        lead,
+        agents: 0,
+        private_to: None,
+    };
+    assert!(is_err(&w.run(start(false)).await, ErrorCode::NotFound), "a worker needs its repo's project");
+    let Reply::Created { id } = w.run(start(true)).await else { panic!("the lead's turn didn't start") };
+    let t = w.wait_thread(&ThreadId(id), |_| true).await;
+    assert!(t.worktree.is_none(), "{t:?}");
+    let cwd = Path::new(&t.cwd);
+    assert!(cwd.is_dir() && std::fs::read_dir(cwd).unwrap().next().is_none(), "an empty directory: {cwd:?}");
+    assert!(!cwd.join(".git").exists() && !cwd.parent().unwrap().join(".git").exists(), "no repository: {cwd:?}");
+    let state = w.state().await;
+    let Some(Entity::Project(p)) = state.live.get(&(EntityKind::Project, t.project.0.clone())) else { panic!("its project") };
+    assert!(p.repo.is_none() && p.path == cwd.parent().unwrap().to_str().unwrap(), "{p:?}");
+    assert_eq!(claude.session(0).await.config.cwd, t.cwd);
+}

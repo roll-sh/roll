@@ -1,6 +1,6 @@
 import { HorizonMark } from "@roll/brand";
 import { ArrowUp, Check, CornerDownLeft } from "lucide-react";
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { answerFor, suggestions } from "@/lib/ask";
 import type { Jump } from "@/lib/jump";
 import { useMarkActions, useMarkState } from "./mark-state";
@@ -76,39 +76,95 @@ export function useAsk() {
 }
 
 /**
+ * Who the palette's one line asks instead of roll (a bot picked from the list, docs/code/bots.md
+ * §10.2.13): its chip sits before the text, Enter sends the line to it, and Escape or Backspace on
+ * an empty line goes back to the list.
+ */
+export interface AskTo {
+  /** What sits before the text: the bot's face and handle. */
+  chip: ReactNode;
+  /** "@rev": the field's name and placeholder. */
+  name: string;
+  /** Send the line; rejects with why it couldn't. */
+  send: (text: string) => Promise<void>;
+  clear: () => void;
+  /** What the line starts with: the words typed after "@rev " before it was picked. */
+  draft?: string;
+}
+
+/**
  * Ask roll; in the dashboard's ⌘K palette, also go places: `jumps` lists the places a query names
- * (lib/jump.ts), ↑ ↓ pick one, Enter opens it, and the last row asks roll instead.
+ * (lib/jump.ts), ↑ ↓ pick one, Enter opens it, and the last row asks roll instead. A row may lead
+ * with a picture (`icon`: a bot's face); with `to`, the line asks that bot instead of roll.
  */
 export function AskPanel({
   autoFocus = false,
   jumps,
   onJump,
   onEscape,
+  icon,
+  to = null,
 }: {
   autoFocus?: boolean;
   jumps?: (query: string) => Jump[];
   onJump?: (jump: Jump) => void;
   /** The palette closes on Escape, list open or not (the dialog's own Escape waits while the list is open). */
   onEscape?: () => void;
+  /** What leads a row, if anything: rows without one keep its room so the names line up. */
+  icon?: (jump: Jump) => ReactNode;
+  /** Ask this one instead of roll. */
+  to?: AskTo | null;
 }) {
   const { state } = useMarkState();
   const { phase, question, steps, step, text, ask, reset } = useAsk();
   const [value, setValue] = useState("");
   const [active, setActive] = useState(0);
+  const [sending, setSending] = useState(false);
+  const [failed, setFailed] = useState<string | null>(null);
+  const input = useRef<HTMLInputElement>(null);
   const list = useId();
-  const busy = phase === "thinking" || phase === "answering";
-  const found = jumps && phase === "idle" ? jumps(value) : [];
-  // Nothing typed: the places are the recent ones, with nothing to ask yet.
+  const toName = to?.name ?? null;
+  useEffect(() => {
+    // A new one to ask (or back to the list): a fresh line (or what was typed for it), the caret in it.
+    setValue(to?.draft ?? "");
+    setFailed(null);
+    setActive(0);
+    input.current?.focus();
+    // The chip coming or going re-lays the line out; keep the caret in it once that's done.
+    const f = requestAnimationFrame(() => input.current?.focus());
+    return () => cancelAnimationFrame(f);
+  }, [toName]);
+  const busy = phase === "thinking" || phase === "answering" || sending;
+  const found = jumps && phase === "idle" && !to ? jumps(value) : [];
+  // Nothing typed: the places are the recent ones, with nothing to ask yet. A line that starts
+  // with @ is looking for a bot: roll isn't asked that either.
   const empty = !value.trim();
+  const forBot = value.trim().startsWith("@");
   // The places, then "Ask roll" as the last row.
-  const rows = found.length ? found.length + (empty ? 0 : 1) : 0;
+  const rows = found.length ? found.length + (empty || forBot ? 0 : 1) : 0;
   const pick = Math.min(active, Math.max(rows - 1, 0));
 
   const submit = (q: string) => {
     if (busy) return;
+    if (to) {
+      if (!q.trim()) return;
+      setSending(true);
+      setFailed(null);
+      to.send(q.trim()).then(
+        () => setSending(false),
+        (e: unknown) => {
+          setSending(false);
+          setFailed(e instanceof Error ? e.message : String(e));
+          requestAnimationFrame(() => input.current?.focus());
+        },
+      );
+      return;
+    }
     ask(q);
     setValue("");
   };
+  const leads = icon ? found.map(icon) : [];
+  const anyLead = leads.some(Boolean);
   const pills = (
     <div className="mt-3 flex flex-wrap justify-center gap-2">
       {suggestions.map((s) => (
@@ -134,7 +190,9 @@ export function AskPanel({
         className="flex items-center gap-3 rounded-2xl border border-line-2 bg-panel/80 py-2 pr-2 pl-3 shadow-[0_8px_40px_-12px_rgba(0,0,0,0.6)] backdrop-blur focus-within:border-subtle"
       >
         <HorizonMark state={state} size={28} interactive={false} />
+        {to && <span className="pop-in flex shrink-0 items-center gap-1.5 rounded-md border border-line-2 bg-fg/[0.04] py-0.5 pr-2 pl-1 text-[13px]">{to.chip}</span>}
         <input
+          ref={input}
           autoFocus={autoFocus}
           value={value}
           onChange={(e) => {
@@ -142,6 +200,13 @@ export function AskPanel({
             setActive(0);
           }}
           onKeyDown={(e) => {
+            if (to && (e.key === "Escape" || (e.key === "Backspace" && !value)) && !sending) {
+              e.preventDefault();
+              // Escape here goes back one step, to the list; the dialog around it mustn't close too.
+              e.stopPropagation();
+              to.clear();
+              return;
+            }
             if (e.key === "Escape" && onEscape) {
               e.preventDefault();
               onEscape();
@@ -158,8 +223,8 @@ export function AskPanel({
             e.preventDefault();
             setActive((pick + (e.key === "ArrowDown" ? 1 : rows - 1)) % rows);
           }}
-          {...(jumps ? { role: "combobox", "aria-expanded": rows > 0, "aria-controls": list, "aria-activedescendant": rows ? `${list}-${pick}` : undefined, "aria-label": "Go to or ask" } : {})}
-          placeholder={busy ? "roll is thinking…" : jumps ? "Go to a project, a resource or a page, or ask roll" : "Ask roll anything about your infrastructure"}
+          {...(to ? { "aria-label": `Ask ${to.name}` } : jumps ? { role: "combobox", "aria-expanded": rows > 0, "aria-controls": list, "aria-activedescendant": rows ? `${list}-${pick}` : undefined, "aria-label": "Go to or ask" } : {})}
+          placeholder={to ? `Ask ${to.name} to…` : busy ? "roll is thinking…" : jumps ? "Go to a project, a resource or a page, @ a bot, or ask roll" : "Ask roll anything about your infrastructure"}
           disabled={busy}
           className="min-w-0 flex-1 bg-transparent text-[15px] outline-none placeholder:text-subtle disabled:opacity-60"
         />
@@ -173,11 +238,25 @@ export function AskPanel({
         </button>
       </form>
 
-      {rows > 0 ? (
+      {to ? (
+        <div aria-live="polite" className="mt-3 min-h-5 px-3 text-left text-[12.5px]">
+          {sending ? (
+            <p className="shimmer text-muted">Starting a chat with {to.name}…</p>
+          ) : failed ? (
+            <p role="alert" className="text-danger">
+              {failed}
+            </p>
+          ) : (
+            <p className="text-subtle">
+              Enter starts a chat and opens it · Esc goes back
+            </p>
+          )}
+        </div>
+      ) : rows > 0 ? (
         <>
-          <ul id={list} role="listbox" aria-label={empty ? "Recent" : "Places"} className="rise mt-3 rounded-2xl border border-line bg-panel/80 p-1.5 text-left backdrop-blur">
+          <ul id={list} role="listbox" aria-label={empty ? "Recent" : forBot ? "Bots" : "Places"} className="rise mt-3 rounded-2xl border border-line bg-panel/80 p-1.5 text-left backdrop-blur">
             {empty && <li role="presentation" className="px-3 pt-1.5 pb-1 text-[11px] font-medium text-muted">Recent</li>}
-            {[...found.map((j) => ({ key: j.id, label: j.label, hint: j.hint, go: () => onJump?.(j) })), ...(empty ? [] : [{ key: "ask", label: `Ask roll “${value.trim()}”`, hint: "", go: () => submit(value) }])].map((r, i) => (
+            {[...found.map((j, i) => ({ key: j.id, label: j.label, sub: "bot" in j ? j.bot.display_name : "", hint: j.hint, lead: leads[i] ?? null, go: () => onJump?.(j) })), ...(empty || forBot ? [] : [{ key: "ask", label: `Ask roll “${value.trim()}”`, sub: "", hint: "", lead: null, go: () => submit(value) }])].map((r, i) => (
               <li
                 key={r.key}
                 id={`${list}-${i}`}
@@ -188,7 +267,11 @@ export function AskPanel({
                 onClick={r.go}
                 className={`flex cursor-pointer items-center justify-between gap-3 rounded-lg px-3 py-2 text-[13.5px] ${i === pick ? "bg-fg/[0.06] text-fg" : "text-muted"}`}
               >
-                <span className="min-w-0 truncate">{r.label}</span>
+                <span className="flex min-w-0 items-center gap-2.5">
+                  {anyLead && <span className="grid size-4 shrink-0 place-items-center">{r.lead}</span>}
+                  <span className="truncate">{r.label}</span>
+                  {r.sub && <span className="truncate text-[12.5px] text-subtle">{r.sub}</span>}
+                </span>
                 <span className="flex shrink-0 items-center gap-2 text-[12px] text-muted">
                   {r.hint}
                   {i === pick && <CornerDownLeft className="size-3.5" aria-hidden />}
