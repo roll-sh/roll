@@ -26453,6 +26453,120 @@ expectation's relpartbound) and the three sqlbody goldens above; fixed as descri
 - New suites: Knex 3.3.0 (523, identical) and TypeORM 1.1.2 (3,078: 12 differ, all pgvector
   tests that fail on the reference image, which lacks the extension) are in `compat.sh`'s list.
 
+## A cursor's query and a writing statement's are planned and counted serial; the plain run's partial-path tree, measured and held (agent 361)
+
+From agent 360's question about agent 362's join (`SELECT count(*), sum(y.a::bigint) FROM bulk x JOIN bulk y ON
+x.id = y.id WHERE x.c > 1`): with workers allowed EXPLAIN shows PostgreSQL's `Parallel Hash Join` with the
+filtered `x` hashed, and the plain run builds its hash table on `y`. Making a plain run take the tree EXPLAIN
+shows under a Gather turned up two planner bugs of their own, which are this candidate (cand/a361-18, two
+commits, each with its golden); the change itself is measured and held (below).
+
+**1. Whether a query is a cursor's is read as each statement is planned** (`paths/parallel.rs`). PostgreSQL
+plans a DECLAREd cursor's query without workers (standard_planner without CURSOR_OPT_PARALLEL_OK). roll's flag
+for that (`SERIAL`) was read in `ParCfg::from_settings`, whose result is kept for every statement run under
+one set of settings (`Settings::planner`, once a generation). So the first statement planned after a SET
+decided for all after it: a cursor declared first left the later statements without workers (`EXPLAIN SELECT
+count(*)`: Aggregate over Seq Scan, where PostgreSQL shows the Gather), and a cursor declared after a plain
+statement was planned with them (`EXPLAIN DECLARE` showed the Gather). `ParCfg::read` applies the flag to its
+copy of the kept settings. Golden `a361_cursor_serial`.
+
+**2. The tree a run reads its Gathers off has standard_planner's rule** (`explain.rs` `tree_total_gathers`).
+EXPLAIN's own builder makes no parallel plan for a statement that writes, locks rows or calls a parallel
+unsafe function (`plan_hazard` 'u'); the tree a run builds for its Gathers and its cost didn't have the rule,
+so an INSERT ... SELECT, shown serial, counted a Gather's scans (pg_stat_user_tables.seq_scan +3 on the table
+its SELECT read; PostgreSQL 1). It builds the serial tree for such a plan. Golden `a361_writes_serial` (a
+DELETE's sub-select, SELECT ... FOR UPDATE and an unsafe function's SELECT matched before and are pinned
+with it).
+
+Commit 1 rewrites 6 lines of `paths/parallel.rs` from 2026-10-30 (`97482597c7`, `93244ee32f`; other agents',
+long landed); commit 2 only adds lines. No edit to `exec/nodes.rs` or `exec/mod.rs`.
+
+**Held: a plain run takes the partial path's tree** (local branch `a361-par-alt-held`, on these two commits;
+`~/.cache/a361/patches/par-alt-run-tree.patch`). The join search keeps a join group's cheapest tree as the
+plan and, where its cheapest partial path joins otherwise, that path's tree beside it (`JoinMeta::par_alt`);
+EXPLAIN shows the parallel plan along it. A run takes the sorted trees EXPLAIN shows (`ord_alt`,
+`ord_alt_start`: the sections before) but the partial path's only under EXPLAIN ANALYZE, so a plain run runs
+the serial tree's join under the plan shown. With `enable_parallel_hash = off` and a filter keeping 160 of
+20,000 rows PostgreSQL's parallel plan is a nested loop probing the other table's primary key
+(pg_stat_user_tables of that table after one run: seq_scan 0, idx_tup_fetch 160); roll's run reads it
+through with the serial plan's hash join (seq_scan 1, 20,000 rows read, no index fetch). The patch makes
+`run_plan` and `shown_plan` (`explain/parallel.rs`) swap in any kept tree the explained tree shows
+(`kept_alts`), with a second part of golden `a361_run_tree` for it (that statement's plain run, a prepared
+statement's two, and an INSERT's SELECT and a cursor of the same join keeping the serial tree: it needs the
+two commits above). Gated: quick-check with `QC_CHECKED=1` all ok on `2f963793ad` (472 tests in 11 binaries,
+regress 51148/51150, isolation 1647/1648, pg_dump 14609), crash-binary ok.
+
+Measured, plain dist pair b28 = `9db199d768` / n29 = `2f963793ad`, user instructions:
+
+| | b28 | n29 | |
+|---|---|---|---|
+| TPC-H q05 (G) | 1.7826 | 2.0711 | +16.2% |
+| TPC-H q08 (G) | 1.0087 | 0.8636 | -14.4% |
+| the 22 (G; hashes equal in every pass, all 582 EXPLAIN lines equal) | 65.527 | 65.638 | +0.17% |
+| agent 362's join, serial 4 MB / 2 workers 4 MB / 2 workers 1 MB (M) | 8,573.1 / 7,298.6 / 7,492.5 | 8,573.1 / 7,298.4 / 7,491.7 | the same |
+| prepared point select / parsed and planned each time (instructions; the probe data smaller than in the table below) | 25,730 / 43,262 | 25,727 / 43,259 | |
+
+q05 and q08 are the two of the 22 whose run tree changes (`ROLL_DUMP_PLAN`'s "run tree:" with the patch; q18's
+was swapped already, by its sorted tree). q05's run becomes PostgreSQL's parallel tree: customer joined to
+nation and region by hash, then nested loops into orders and lineitem by their indexes, where the serial tree
+hash-joined. The executor runs a Gather's part in the leader's thread (`exec/parallel_part.rs`), so a tree
+PostgreSQL chose because its cost is split over three processes is run by one. That is why it is held (the
+coordinator's decision): it goes with the executor item "run a Gather's join / aggregate part in the workers"
+(agents 360 / 362's area).
+
+Agent 362's join is not changed by the patch: it has no `par_alt`. EXPLAIN's join arm picks a partial hash
+join's sides itself (`explain.rs`, `swapped` in the hash join's partial cost) and hands the executor that as
+`GatherAt::parallel_hashes` (`ParallelHash::inner`: the plan's left input, the filtered `x`); the plan's Join
+keeps left = `x`, right = `y`, and the executor builds on its right. Building on the side shown is an
+executor change (agent 360's, whose worker build path is keyed to the present side).
+
+**Measured.** Plain dist pair for the two commits, **b28** = `9db199d768` (origin `bcd60a5805` and the cast
+candidate) / **n30** = `69bb21b2a5` (the two on it), the machine under other threads' load (foreign 1.7 to 7.3
+cores on the lanes), user instructions: nothing moves, as expected of changes that no statement of the
+measured sets reaches (no cursor, INSERT, row lock or unsafe function in them).
+
+| | b28 | n30 | |
+|---|---|---|---|
+| TPC-H SF1, the 22 (G; hashes equal in every pass, all 582 EXPLAIN lines equal) | 65.527 | 65.521 | -0.01% |
+| agent 362's join, serial 4 MB / 2 workers 4 MB / 2 workers 1 MB (M) | 8,601.9 / 7,298.9 / 7,492.8 | 8,601.8 / 7,298.4 / 7,493.0 | the same |
+| prepared point select (instructions a statement) | 25,844 to 25,850 | 25,837 to 25,846 | level |
+| point select parsed and planned each time | 43,300 to 43,302 | 43,296 to 43,297 | |
+
+(The prepared point select has a second level about 160 instructions lower, 25,678 to 25,696, that a whole
+pass of either binary may sit at: n30's first pass and two runs of b28's second did. The pipelined method's
+"5 instructions of spread" in BENCH is within one level.)
+
+**A correction to the section before** ("A number cast to a wider type ..."): its q13 -0.43% is not the
+cast's. q13 reads 3.503 to 3.550 G from pass to pass of one binary (b28's four passes alone: 3.5118, 3.5385,
+3.5477, 3.5324; that pair's own were b26 3.5166 and 3.5258, n27 3.5051 and 3.5070): no query of the 22 moved
+with the cast beyond its own spread. The line there is corrected.
+
+**Tests.** Recorded from PostgreSQL 18.6: `a361_cursor_serial` (the cursor first then EXPLAIN of the
+statement; the statement first then EXPLAIN DECLARE; the scans each run starts: 3 of the statement, 1 of the
+cursor); `a361_writes_serial` (plans and scans counted after a plain SELECT, an INSERT's SELECT, a DELETE's
+sub-select, SELECT ... FOR UPDATE, an unsafe function's SELECT, the same function declared safe). Each
+passes at its own commit.
+
+**Gates.** quick-check with `QC_CHECKED=1` on the pushed code head itself (`31c2d9f0aa`, the two commits on
+origin `782bf8095c`): all ok (178 tests in 10 binaries, the same on the checked build, regress 51148/51150
+with 0 newly differing, isolation 1647/1648, pg_dump 14609; clippy with nothing new in the changed files).
+Commit 1's golden at commit 1 and commit 2's two at commit 2, each alone. The plain dist pair above.
+`crash-binary` on n30: ok (seed 1786110512, 7 rounds of kills, 73 s).
+
+**Left.**
+
+- Under EXPLAIN ANALYZE a Parallel Hash Join whose hash side is empty shows its outer scan as run for one
+  row (`actual rows=0.33 loops=3`) and `Memory Usage: 8kB`; PostgreSQL shows `(never executed)` and `0kB`
+  (ExecHashJoin makes no first-outer-row read for a shared hash table). In `exec/nodes.rs`'s join node
+  (`reads_outer_first`): agent 360's.
+- CREATE TABLE AS (and SELECT INTO, a materialized view's refresh) runs its query without the Gather's
+  bookkeeping: pg_stat_user_tables counts 1 scan of a table PostgreSQL's workers scan 3 times. Measured with
+  `a361_writes_serial`'s table; `session/ddl/table.rs` `create_table_as` runs the plan with `collect`, not
+  through `parallel_part::start`.
+- The held patch, with the executor item it waits for (above).
+- From the sections before: widths and VERBOSE target lists of window subqueries; the small figures (next);
+  planning time.
+
 ## A number cast to a wider type is made without the walk through the casts (agent 361)
 
 Agent 360's item from agent 362's multi-batch join (`SELECT count(*), sum(y.a::bigint) FROM bulk x JOIN bulk y ON
@@ -26485,9 +26599,9 @@ machine was under other threads' load (2.9 to 8 foreign cores on the lanes), so 
 | point select parsed and planned each time | 43,271 | 43,263 | -8 (-0.02%) |
 
 The join returns 992,000 rows: 147 instructions a row less, the same in the three settings (the cast is made
-after the join, in the leader, whatever runs below). In the 22, q13 -0.43% is the one query
-that moves (which of its expressions is cast a row was not looked up); none is above +0.05% (q02, q18: inside
-the passes' spread). EXPLAIN of
+after the join, in the leader, whatever runs below). In the 22 no query moves beyond its own
+spread: q13's -0.43% is that query's pass-to-pass spread (3.503 to 3.550 G on one binary: the section "A
+cursor's query and a writing statement's ..." has the passes), not the cast; none is above +0.05% (q02, q18). EXPLAIN of
 the 22 with costs: all 582 lines the same.
 
 **Tests.** `tests/sql/a361_widen.sql`, recorded from PostgreSQL 18.6: each of the seven pairs at its type's

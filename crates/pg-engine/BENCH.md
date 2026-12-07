@@ -3613,6 +3613,84 @@ within 0.2%.
 | `ScanNode::fetch_dense_ref` | 8.8% |
 | libc `__memmove_evex_unaligned_erms` (from the executor, a little from `fill_batch_rows`) | ~3% |
 
+## A cursor's query and a writing statement's serial; the plain run's partial-path tree held: the plain dist pairs (2026-12-07, agent 361)
+
+HANDOFF "A cursor's query and a writing statement's are planned and counted serial; the plain run's
+partial-path tree, measured and held" has what changed. Plain dist builds (`tools/dist.sh`): **b28** =
+`9db199d768` (origin `bcd60a5805` with the cast candidate), **n30** = `69bb21b2a5` (cand/a361-18's two commits
+on it), **n29** = `2f963793ad` (those and the held patch). The machine was under other threads' load for the
+whole measurement (foreign 1.7 to 7.3 cores on the lanes): user instructions only.
+
+### cand/a361-18: TPC-H SF1, the 22 (lane C; b28 four passes, n30 two; hashes equal in every pass)
+
+EXPLAIN of the 22 with costs shown, b28 against n30: all 582 lines the same.
+
+| | b28 -> n30, G user instructions | passes |
+|---|---|---|
+| q01 | 6.0598 -> 6.0598 (+0.00%) | 4 / 2 |
+| q02 | 1.5353 -> 1.5335 (-0.12%) | 4 / 2 |
+| q03 | 3.2294 -> 3.2298 (+0.01%) | 4 / 2 |
+| q04 | 0.9218 -> 0.9216 (-0.03%) | 4 / 2 |
+| q05 | 1.7826 -> 1.7822 (-0.02%) | 4 / 2 |
+| q06 | 2.6919 -> 2.6919 (+0.00%) | 4 / 2 |
+| q07 | 2.2107 -> 2.2113 (+0.03%) | 4 / 2 |
+| q08 | 1.0087 -> 1.0085 (-0.02%) | 4 / 2 |
+| q09 | 6.8872 -> 6.8872 (-0.00%) | 4 / 2 |
+| q10 | 4.2464 -> 4.2397 (-0.16%) | 4 / 2 |
+| q11 | 0.4788 -> 0.4791 (+0.07%) | 4 / 2 |
+| q12 | 5.7086 -> 5.7102 (+0.03%) | 4 / 2 |
+| q13 | 3.5326 -> 3.5402 (+0.22%) | 4 / 2 |
+| q14 | 0.9689 -> 0.9678 (-0.12%) | 4 / 2 |
+| q15 | 1.0572 -> 1.0572 (+0.00%) | 4 / 2 |
+| q16 | 1.9605 -> 1.9599 (-0.03%) | 4 / 2 |
+| q17 | 1.3205 -> 1.3198 (-0.05%) | 4 / 2 |
+| q18 | 13.8831 -> 13.8794 (-0.03%) | 4 / 2 |
+| q19 | 0.3620 -> 0.3621 (+0.01%) | 4 / 2 |
+| q20 | 0.5385 -> 0.5386 (+0.02%) | 4 / 2 |
+| q21 | 4.6970 -> 4.6956 (-0.03%) | 4 / 2 |
+| q22 | 0.4456 -> 0.4457 (+0.00%) | 4 / 2 |
+| sum | 65.527 -> 65.521 (-0.01%) | |
+hashes: equal in every pass
+
+Agent 362's join (`bench/joinlane.sh`, 8 runs an arm a setting): serial 4 MB 8,601.9 / 8,601.8 M; 2 workers
+4 MB 7,297.8 to 7,299.9 / 7,295.5 to 7,299.0; 2 workers 1 MB 7,491.8 to 7,493.5 / 7,489.2 to 7,494.6. Point
+select, pipelined: prepared 25,844 to 25,850 / 25,837 to 25,846, with a second level 160 lower on either
+binary (25,696 twice in one b28 pass, 25,678 to 25,682 a whole n30 pass); parsed and planned each time
+43,300 to 43,302 / 43,296 to 43,297.
+
+### The held patch (a plain run takes the partial path's tree): the 22, b28 against n29
+
+| | b28 -> n29, G user instructions | passes |
+|---|---|---|
+| q01 | 6.0598 -> 6.0598 (+0.00%) | 4 / 2 |
+| q02 | 1.5353 -> 1.5335 (-0.12%) | 4 / 2 |
+| q03 | 3.2294 -> 3.2299 (+0.02%) | 4 / 2 |
+| q04 | 0.9218 -> 0.9217 (-0.01%) | 4 / 2 |
+| q05 | 1.7826 -> 2.0711 (+16.19%) | 4 / 2 |
+| q06 | 2.6919 -> 2.6920 (+0.01%) | 4 / 2 |
+| q07 | 2.2107 -> 2.2124 (+0.08%) | 4 / 2 |
+| q08 | 1.0087 -> 0.8636 (-14.39%) | 4 / 2 |
+| q09 | 6.8872 -> 6.8875 (+0.00%) | 4 / 2 |
+| q10 | 4.2464 -> 4.2409 (-0.13%) | 4 / 2 |
+| q11 | 0.4788 -> 0.4796 (+0.17%) | 4 / 2 |
+| q12 | 5.7086 -> 5.7070 (-0.03%) | 4 / 2 |
+| q13 | 3.5326 -> 3.5113 (-0.60%) | 4 / 2 |
+| q14 | 0.9689 -> 0.9687 (-0.02%) | 4 / 2 |
+| q15 | 1.0572 -> 1.0572 (-0.00%) | 4 / 2 |
+| q16 | 1.9605 -> 1.9605 (+0.00%) | 4 / 2 |
+| q17 | 1.3205 -> 1.3205 (+0.00%) | 4 / 2 |
+| q18 | 13.8831 -> 13.8786 (-0.03%) | 4 / 2 |
+| q19 | 0.3620 -> 0.3625 (+0.12%) | 4 / 2 |
+| q20 | 0.5385 -> 0.5389 (+0.07%) | 4 / 2 |
+| q21 | 4.6970 -> 4.6957 (-0.03%) | 4 / 2 |
+| q22 | 0.4456 -> 0.4455 (-0.02%) | 4 / 2 |
+| sum | 65.527 -> 65.638 (+0.17%) | |
+hashes: equal in every pass
+
+q05 and q08 are the two whose run tree changes. 362's join: the same to the last digit (it has no kept
+partial-path tree: HANDOFF). Prepared point select 25,730 / 25,727, parsed and planned each time 43,262 /
+43,259 (the same pass of each).
+
 ## A number cast to a wider type: the plain dist pair (2026-12-07, agent 361)
 
 HANDOFF "A number cast to a wider type is made without the walk through the casts" has what changed. Plain
