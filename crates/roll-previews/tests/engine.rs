@@ -3592,8 +3592,61 @@ async fn a_timing_failure_that_passes_on_its_second_try_is_flaky_and_holds_nothi
     let v = e.engine.store.preview(&id).unwrap().visual_review.unwrap();
     assert!(!v.pages.iter().any(|p| p.path == "flow:checkout.1") && v.state == VisualState::Unchanged, "nothing holds it: {v:?}");
     let ran = e.engine.store.flows(&e.project).unwrap()[0].last_run.clone().unwrap();
-    assert_eq!((ran.failed.as_ref(), ran.retried.as_ref(), ran.recent.last()), (None, Some(&first), Some(&FlowState::Flaky)), "{ran:?}");
+    assert_eq!((ran.failed.as_ref(), ran.retried.as_ref(), ran.recent_changes.last()), (None, Some(&first), Some(&FlowState::Flaky)), "{ran:?}");
     assert!(!e.pg.branches.lock().iter().any(|b| b.ends_with("-f")), "both runs' copies are gone: {:?}", e.pg.branches.lock());
+}
+
+/// On a preview of two services (web, api), a flow whose first try sent a write to another host
+/// than its page's own (here api's, outside the copies) and then failed on timing is never
+/// replayed: a second try would send that write again. It fails, and the activity says why.
+#[tokio::test]
+async fn a_flows_retry_never_sends_a_write_outside_the_copies_twice() {
+    use roll_previews::flows::{FlowFailure, FlowState};
+    let e = env(json!({ "enabled": true, "visual_review": "required", "github": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
+    let api = "api-pr1-shop.preview.test".to_string();
+    let first = roll_previews::PageReport { sent_elsewhere: vec![api.clone()], ..failed_at_1("its 20 s were up", true) };
+    let (id, runs, result) = flow_tried(&e, "chg_two", "cs_two2", vec![Some(first), None]).await;
+    assert_eq!(e.engine.store.services(&id).unwrap().len(), 2, "web and api");
+    assert_eq!(runs, 1, "never replayed");
+    assert_eq!((result.state, result.failed.as_ref(), result.retried.as_ref()), (FlowState::Failed, Some(&FlowFailure { step: 1, why: "its 20 s were up".into() }), None), "{result:?}");
+    let said: Vec<String> = e.engine.store.activity(&id).unwrap().into_iter().map(|a| a.message).collect();
+    assert!(said.iter().any(|m| m.contains("weren't tried again") && m.contains(&api)), "{said:?}");
+}
+
+/// A flow's history keeps main's runs apart from changes': a change's flake is counted with the
+/// changes', and where main's runs of the same steps never were flaky the change's result says so
+/// (it may have made the flow slower) and still holds nothing. An edit of its steps starts both
+/// again: how often the old steps were flaky says nothing of the new.
+#[tokio::test]
+async fn a_flows_history_keeps_main_apart_from_changes_and_restarts_after_an_edit() {
+    use roll_previews::flows::FlowState::{Flaky, Passed};
+    let e = env(json!({ "enabled": true, "visual_review": "required", "github": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
+    let (id, _, _) = flow_on_runtime(&e, "chg_hist").await;
+    let base = e.engine.store.rows(Some(&e.project)).unwrap().into_iter().find(|r| r.change_id.is_none()).unwrap();
+    passes_until(&e, "main's checkpoint", || e.engine.store.page_checks(&base.id).unwrap().iter().any(|p| p.path == "flow:checkout.1")).await;
+    let run = || e.engine.store.flows(&e.project).unwrap()[0].last_run.clone().unwrap();
+    // Main ran it a few times more, never flaky.
+    for _ in 0..roll_previews::flows::STEADY_RUNS {
+        e.engine.store.set_flow_run(&e.project, "checkout", &run(), true).unwrap();
+    }
+    let queue = [Some(failed_at_1("its 20 s were up", true)), None].into_iter().map(|r| r.into_iter().map(|r| ("flow:checkout.1".to_string(), r)).collect()).collect();
+    e.apps.flow_reports.lock().insert(id.clone(), queue);
+    e.code.edit("chg_hist", |c| c.head = "cs_hist2".into());
+    let result = || e.engine.store.preview(&id).unwrap().visual_review.filter(|v| v.head == "cs_hist2").and_then(|v| v.flows.into_iter().find(|f| f.name == "checkout"));
+    passes_until(&e, "the change's flow replayed at its push", || shot_at(&e, &id, "cs_hist2") && result().is_some()).await;
+    let r = result().unwrap();
+    let steady = run().recent.len();
+    assert!(steady > roll_previews::flows::STEADY_RUNS, "{:?}", run());
+    assert_eq!((r.state, r.steady_on_main), (Flaky, Some(steady as u32)), "{r:?}");
+    assert!(run().recent.iter().all(|o| *o == Passed) && run().recent_changes == [Flaky], "main's apart from the change's: {:?}", run());
+    let v = e.engine.store.preview(&id).unwrap().visual_review.unwrap();
+    assert_eq!(v.state, VisualState::Unchanged, "said, never held: {v:?}");
+    // Its steps edited: both start again.
+    let flow = e.engine.store.flows(&e.project).unwrap().remove(0);
+    let mut steps = flow.steps.clone();
+    steps.insert(0, roll_previews::flows::FlowStep::Wait(100));
+    e.engine.update_flow(&e.project, &flow.id, None, Some(&steps), Some(flow.version), "ada").await.unwrap();
+    assert!(run().recent.len() <= 1 && run().recent_changes.is_empty(), "{:?}", run());
 }
 
 /// A step that can't run (an element that isn't there on a page at rest) is never tried again:

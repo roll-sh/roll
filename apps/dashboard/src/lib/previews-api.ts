@@ -1014,7 +1014,8 @@ export interface FlowFailure {
  * steps didn't fail the same way (its checkpoint then under review), `broken_on_main` where they
  * did (it holds nothing), `stopped` by roll before a value to give, `flaky` where it failed on
  * timing and passed when replayed once more (it holds nothing). `retried`: how its first try
- * failed, when it was replayed once more. */
+ * failed, when it was replayed once more. `steady_on_main`: flaky here where main never was, how
+ * many of main's runs of its steps there are (none flaky; said, never held). */
 export interface FlowResult {
   name: string;
   state: "passed" | "failed" | "broken_on_main" | "stopped" | "flaky";
@@ -1022,6 +1023,7 @@ export interface FlowResult {
   page?: string | null;
   stop?: string | null;
   retried?: FlowFailure | null;
+  steady_on_main?: number | null;
 }
 
 /** A project's flow (`GET …/projects/{project}/flows`): steps a team member took, from a
@@ -1045,7 +1047,8 @@ export interface PreviewFlow {
    * preview's own data instead, where what it wrote stays (neither on a run from before copies). */
   /** `failed`: the step it failed at and why (none: it passed, or stopped before a value to give).
    * `retried`: its first try failed so on timing and it was replayed once more (without `failed`,
-   * it passed then: flaky). `recent`: its last 20 runs' outcomes, oldest first. */
+   * it passed then: flaky). `recent`: its last 20 runs' outcomes on main's previews since its steps
+   * last changed, oldest first; `recent_changes`: the same, on the other previews. */
   last_run: {
     preview: string;
     head: string;
@@ -1056,6 +1059,7 @@ export interface PreviewFlow {
     own_data?: string;
     retried?: FlowFailure | null;
     recent?: ("passed" | "failed" | "stopped" | "flaky")[];
+    recent_changes?: ("passed" | "failed" | "stopped" | "flaky")[];
   } | null;
 }
 

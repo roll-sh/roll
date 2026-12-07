@@ -112,14 +112,21 @@ pub struct LastRun {
     /// no `failed`, it passed on its second try (flaky).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retried: Option<FlowFailure>,
-    /// Its last [`RECENT_RUNS`] runs' outcomes, oldest first, on whichever preview ran it:
-    /// how often it's flaky.
+    /// Its last [`RECENT_RUNS`] runs' outcomes on main's previews since its steps last changed,
+    /// oldest first: how often it's flaky where nothing changes but the data's copy.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recent: Vec<FlowState>,
+    /// The same, of its runs on every other preview (changes' and branches'): each change's
+    /// code is its own, so they're never counted with main's.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_changes: Vec<FlowState>,
 }
 
-/// How many of a flow's runs its last run's `recent` keeps.
+/// How many of a flow's runs its last run's `recent` and `recent_changes` keep, each.
 pub const RECENT_RUNS: usize = 20;
+/// How many of main's runs of a flow's steps, none of them flaky, make a change's flake on them
+/// worth saying ([`FlowResult::steady_on_main`]).
+pub const STEADY_RUNS: usize = 5;
 
 /// Where a flow's replay failed: its `step`th step (1 on, of its steps as listed, checkpoints
 /// counted), and why (`click #pay: nothing matched`, `text "Order placed" isn't on the page`).
@@ -179,6 +186,10 @@ pub struct FlowResult {
     /// or failed on both tries).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retried: Option<FlowFailure>,
+    /// Flaky here where main never was: how many of main's runs of its steps there are (at least
+    /// [`STEADY_RUNS`]), none of them flaky. Said (the change may have made it slower), never held.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steady_on_main: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -497,11 +508,11 @@ pub fn results(pages: &[crate::PageCheck]) -> Vec<FlowResult> {
             match (failing, stopped) {
                 (Some((p, failure)), _) => {
                     let on_main = p.against.as_ref().and_then(|a| a.flow_main.as_ref()).is_some_and(|main| main.as_ref() == Some(&failure));
-                    FlowResult { name, state: if on_main { FlowState::BrokenOnMain } else { FlowState::Failed }, failed: Some(failure), page: Some(p.path.clone()), stop: None, retried }
+                    FlowResult { name, state: if on_main { FlowState::BrokenOnMain } else { FlowState::Failed }, failed: Some(failure), page: Some(p.path.clone()), stop: None, retried, steady_on_main: None }
                 }
-                (None, Some((_, p))) => FlowResult { name, state: FlowState::Stopped, failed: None, page: Some(p.path.clone()), stop: p.step.clone(), retried },
-                (None, None) if retried.is_some() => FlowResult { name, state: FlowState::Flaky, failed: None, page: None, stop: None, retried },
-                (None, None) => FlowResult { name, state: FlowState::Passed, failed: None, page: None, stop: None, retried: None },
+                (None, Some((_, p))) => FlowResult { name, state: FlowState::Stopped, failed: None, page: Some(p.path.clone()), stop: p.step.clone(), retried, steady_on_main: None },
+                (None, None) if retried.is_some() => FlowResult { name, state: FlowState::Flaky, failed: None, page: None, stop: None, retried, steady_on_main: None },
+                (None, None) => FlowResult { name, state: FlowState::Passed, failed: None, page: None, stop: None, retried: None, steady_on_main: None },
             }
         })
         .collect()

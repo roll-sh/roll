@@ -787,6 +787,10 @@ pub struct PreviewFlowResult {
     /// ("step 3: its 20 s were up"). Flaky, or failed on both tries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retried: Option<String>,
+    /// Flaky here where main never was: how many of main's runs of its steps there are, none of
+    /// them flaky (the change may have made it slower; said, never held).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steady_on_main: Option<u32>,
 }
 
 /// A visual review's entry (`pages[].path`) for the stories the change touched that the run
