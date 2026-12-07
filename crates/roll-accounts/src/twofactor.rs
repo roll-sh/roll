@@ -38,24 +38,28 @@ pub(crate) fn verify_code(code: &str, hash: &str) -> bool {
     PasswordHash::new(hash).is_ok_and(|h| hasher().verify_password(code.as_bytes(), &h).is_ok())
 }
 
-/// AES-256-GCM under a key derived from `ROLL_SECRET_KEY`, the user's id as associated data (a
+/// AES-256-GCM under a key derived from the deployment key, the user's id as associated data (a
 /// seed copied to another user doesn't open). Stored as `v1:` + base64(nonce ‖ ciphertext).
-pub(crate) struct Sealer(Aes256Gcm);
+/// Sealed with the current deployment key; opened with the previous and next ones too.
+pub(crate) struct Sealer(roll_keyring::Ring<Aes256Gcm>);
 
 impl Sealer {
-    fn new(secret: &str) -> Sealer {
-        Sealer::for_purpose("roll-accounts-totp", secret)
+    fn new(keys: &roll_keyring::DeploymentKeys) -> Sealer {
+        Sealer::for_purpose("roll-accounts-totp", keys)
     }
 
     /// A key of its own per purpose (TOTP seeds, SSO client secrets): one never opens the other's.
-    fn for_purpose(purpose: &str, secret: &str) -> Sealer {
-        let key = Sha256::digest(format!("{purpose}:{}", secret.trim()).as_bytes());
-        Sealer(Aes256Gcm::new_from_slice(&key).expect("32-byte key"))
+    fn for_purpose(purpose: &str, keys: &roll_keyring::DeploymentKeys) -> Sealer {
+        let ring = keys.ring(|secret| {
+            let key = Sha256::digest(format!("{purpose}:{}", secret.trim()).as_bytes());
+            Ok::<_, std::convert::Infallible>(Aes256Gcm::new_from_slice(&key).expect("32-byte key"))
+        });
+        Sealer(ring.unwrap_or_else(|e| match e {}))
     }
 
     pub(crate) fn seal(&self, user: &str, plain: &str) -> String {
         let nonce = random::<12>();
-        let ct = self.0.encrypt(Nonce::from_slice(&nonce), Payload { msg: plain.as_bytes(), aad: user.as_bytes() }).expect("encrypt");
+        let ct = self.0.sealing().encrypt(Nonce::from_slice(&nonce), Payload { msg: plain.as_bytes(), aad: user.as_bytes() }).expect("encrypt");
         format!("v1:{}", base64::engine::general_purpose::STANDARD.encode([&nonce[..], &ct].concat()))
     }
 
@@ -65,7 +69,7 @@ impl Sealer {
             return None;
         }
         let (nonce, ct) = raw.split_at(12);
-        let plain = self.0.decrypt(Nonce::from_slice(nonce), Payload { msg: ct, aad: user.as_bytes() }).ok()?;
+        let plain = self.0.open(|k| k.decrypt(Nonce::from_slice(nonce), Payload { msg: ct, aad: user.as_bytes() }).ok())?;
         String::from_utf8(plain).ok().map(zeroize::Zeroizing::new)
     }
 }
@@ -93,7 +97,7 @@ fn recovery_hash(code: &str) -> String {
 impl Accounts {
     fn sealer(&self) -> Result<Sealer> {
         match &self.config.secret_key {
-            Some(k) if k.expose().len() >= 32 => Ok(Sealer::new(k.expose())),
+            Some(k) if k.current().trim().len() >= 32 => Ok(Sealer::new(k)),
             _ => Err(Error::Unavailable("authenticator apps need ROLL_SECRET_KEY (at least 32 characters) on the server".into(), "secret_key")),
         }
     }
@@ -101,7 +105,7 @@ impl Accounts {
     /// What SSO client secrets are sealed with (the connection's id as associated data).
     pub(crate) fn sso_sealer(&self) -> Result<Sealer> {
         match &self.config.secret_key {
-            Some(k) if k.expose().len() >= 32 => Ok(Sealer::for_purpose("roll-accounts-sso", k.expose())),
+            Some(k) if k.current().trim().len() >= 32 => Ok(Sealer::for_purpose("roll-accounts-sso", k)),
             _ => Err(Error::Unavailable("SSO needs ROLL_SECRET_KEY (at least 32 characters) on the server: it seals the client secret".into(), "secret_key")),
         }
     }
@@ -109,7 +113,7 @@ impl Accounts {
     /// What seals an enterprise sign-in's grant (`ema.rs`): a key of its own.
     pub(crate) fn sso_grant_sealer(&self) -> Result<Sealer> {
         match &self.config.secret_key {
-            Some(k) if k.expose().len() >= 32 => Ok(Sealer::for_purpose("roll-accounts-sso-grant", k.expose())),
+            Some(k) if k.current().trim().len() >= 32 => Ok(Sealer::for_purpose("roll-accounts-sso-grant", k)),
             _ => Err(Error::Unavailable("enterprise-managed authorization needs ROLL_SECRET_KEY (at least 32 characters) on the server".into(), "secret_key")),
         }
     }
@@ -232,11 +236,11 @@ mod tests {
 
     #[test]
     fn seals_bind_the_user_and_codes_hash() {
-        let s = Sealer::new("0123456789abcdef0123456789abcdef");
+        let s = Sealer::new(&"0123456789abcdef0123456789abcdef".into());
         let sealed = s.seal("usr_a", "SEED");
         assert!(!sealed.contains("SEED"));
         assert_eq!(s.open("usr_a", &sealed).as_deref().map(String::as_str), Some("SEED"));
-        assert!(s.open("usr_b", &sealed).is_none() && Sealer::new("another key, 32 characters long!!").open("usr_a", &sealed).is_none());
+        assert!(s.open("usr_b", &sealed).is_none() && Sealer::new(&"another key, 32 characters long!!".into()).open("usr_a", &sealed).is_none());
         let h = hash_code("123456").unwrap();
         assert!(verify_code("123456", &h) && !verify_code("123457", &h));
         let (shown, kept) = recovery_code();

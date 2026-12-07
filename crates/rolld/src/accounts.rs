@@ -35,7 +35,7 @@ pub async fn open(args: &crate::Args, home: &Path, code: Option<Arc<code_control
     let api = args.code_public_url.clone().unwrap_or_else(|| format!("http://{}:{}", args.public_host, args.api.port()));
     let mut config = roll_accounts::Config::from_env(&api, &args.web_url, open);
     // The deployment key as every product has it (a sealed start's is in memory only).
-    config.secret_key = args.secret_key().map(|k| roll_accounts::Secret::new(k.trim()));
+    config.secret_key = args.deployment_key().cloned();
     tracing::info!(
         email = !matches!(config.mail, roll_accounts::MailConfig::Off),
         github = config.github.is_some(),

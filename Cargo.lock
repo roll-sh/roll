@@ -384,6 +384,7 @@ dependencies = [
  "roll-cluster",
  "roll-fetch",
  "roll-intercept",
+ "roll-keyring",
  "roll-net",
  "roll-oidc",
  "roll-secrets-ref",
@@ -2172,6 +2173,7 @@ dependencies = [
  "roll-billing",
  "roll-cluster",
  "roll-fetch",
+ "roll-keyring",
  "roll-net",
  "roll-secrets",
  "roll-workspace",
@@ -2308,6 +2310,7 @@ dependencies = [
  "redis-control",
  "reqwest",
  "roll-fetch",
+ "roll-keyring",
  "serde",
  "serde_json",
  "sha1 0.10.7",
@@ -2334,6 +2337,7 @@ dependencies = [
  "getrandom 0.4.3",
  "parking_lot",
  "reqwest",
+ "roll-keyring",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -8036,6 +8040,7 @@ dependencies = [
  "ring",
  "roll-auth",
  "roll-cluster",
+ "roll-keyring",
  "roll-net",
  "roll-oidc",
  "roll-otlp",
@@ -8077,6 +8082,7 @@ dependencies = [
  "reqwest",
  "ring",
  "roll-auth",
+ "roll-keyring",
  "roll-net",
  "roll-oidc",
  "roll-workspace",
@@ -8298,6 +8304,7 @@ dependencies = [
  "reqwest",
  "ring",
  "roll-dns-update",
+ "roll-keyring",
  "roll-tls",
  "serde",
  "serde_json",
@@ -8359,6 +8366,13 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-rustls 0.26.6",
+ "zeroize",
+]
+
+[[package]]
+name = "roll-keyring"
+version = "0.1.0"
+dependencies = [
  "zeroize",
 ]
 
@@ -8574,6 +8588,7 @@ dependencies = [
  "rand 0.8.8",
  "reqwest",
  "ring",
+ "roll-keyring",
  "roll-tls",
  "rsa 0.9.10",
  "serde",
@@ -8697,6 +8712,7 @@ dependencies = [
  "roll-edge",
  "roll-gateway",
  "roll-intercept",
+ "roll-keyring",
  "roll-keyshares",
  "roll-mcp",
  "roll-net",
@@ -9658,6 +9674,7 @@ dependencies = [
  "regex-automata",
  "regex-syntax",
  "reqwest",
+ "roll-keyring",
  "roll-net",
  "roll-oidc",
  "roll-tls",

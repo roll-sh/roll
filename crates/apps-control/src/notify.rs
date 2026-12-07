@@ -551,7 +551,7 @@ impl Apps {
         let text = String::from_utf8(base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(body).ok()?).ok()?;
         let [person, project, scope, until] = text.split('\n').collect::<Vec<_>>()[..] else { return None };
         let parts = ["unsubscribe", person, project, scope, until];
-        if !crate::public::same(&crate::challenge::mac(self.store.unsubscribe_key(), &parts), mac) || scope != UNSUBSCRIBE_SCOPE {
+        if !self.store.any_unsubscribe_key(|k| crate::public::same(&crate::challenge::mac(k, &parts), mac)) || scope != UNSUBSCRIBE_SCOPE {
             return None;
         }
         until.parse::<i64>().is_ok_and(|u| u >= code_sql::now_ms()).then(|| (person.to_string(), project.to_string()))

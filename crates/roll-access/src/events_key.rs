@@ -43,9 +43,10 @@ pub const PUBLISH_AHEAD_MS: i64 = 2 * 86_400_000;
 /// 5-minute freshness window, with a day's margin for receivers that check later.
 pub const RETIRE_AFTER_MS: i64 = 86_400_000;
 
-/// What sealing the signing keys needs of `ROLL_SECRET_KEY`. Never printed.
+/// What sealing the signing keys needs of the deployment key: the current one's seals, the
+/// previous and next ones' open too, while a rotation runs. Never printed.
 #[derive(Clone)]
-pub struct EventsKey(Arc<ring::aead::LessSafeKey>);
+pub struct EventsKey(Arc<roll_keyring::Ring<ring::aead::LessSafeKey>>);
 
 impl std::fmt::Debug for EventsKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -60,13 +61,22 @@ fn b64(b: &[u8]) -> String {
 impl EventsKey {
     /// From the deployment key (`ROLL_SECRET_KEY`, at least 32 characters, as the audit key's).
     pub fn new(secret: &str) -> Option<EventsKey> {
+        Some(EventsKey(Arc::new(roll_keyring::Ring::of(EventsKey::derive(secret)?))))
+    }
+
+    /// From the deployment key rolld holds (`ROLL_SECRET_KEY`, a wrapped or a sealed one).
+    pub fn with_keys(keys: &roll_keyring::DeploymentKeys) -> Option<EventsKey> {
+        Some(EventsKey(Arc::new(keys.ring(|k| EventsKey::derive(k).ok_or(())).ok()?)))
+    }
+
+    fn derive(secret: &str) -> Option<ring::aead::LessSafeKey> {
         let secret = secret.trim();
         if secret.len() < 32 {
             return None;
         }
         let root = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret.as_bytes());
         let seal = ring::hmac::sign(&root, b"roll-access:mcp-events-key:v1");
-        Some(EventsKey(Arc::new(ring::aead::LessSafeKey::new(ring::aead::UnboundKey::new(&ring::aead::AES_256_GCM, seal.as_ref()).ok()?))))
+        Some(ring::aead::LessSafeKey::new(ring::aead::UnboundKey::new(&ring::aead::AES_256_GCM, seal.as_ref()).ok()?))
     }
 
     fn seal(&self, aad: &str, plain: &[u8]) -> Result<String> {
@@ -75,7 +85,7 @@ impl EventsKey {
         let mut nonce = [0u8; 12];
         ring::rand::SystemRandom::new().fill(&mut nonce).map_err(|_| failed())?;
         let mut buf = plain.to_vec();
-        self.0.seal_in_place_append_tag(ring::aead::Nonce::assume_unique_for_key(nonce), ring::aead::Aad::from(aad.as_bytes()), &mut buf).map_err(|_| failed())?;
+        self.0.sealing().seal_in_place_append_tag(ring::aead::Nonce::assume_unique_for_key(nonce), ring::aead::Aad::from(aad.as_bytes()), &mut buf).map_err(|_| failed())?;
         Ok(format!("v1:{}", b64(&[&nonce[..], &buf].concat())))
     }
 
@@ -85,9 +95,10 @@ impl EventsKey {
             return None;
         }
         let (nonce, ct) = raw.split_at(12);
-        let mut buf = ct.to_vec();
-        let plain = self.0.open_in_place(ring::aead::Nonce::try_assume_unique_for_key(nonce).ok()?, ring::aead::Aad::from(aad.as_bytes()), &mut buf).ok()?;
-        Some(plain.to_vec())
+        self.0.open(|k| {
+            let mut buf = ct.to_vec();
+            k.open_in_place(ring::aead::Nonce::try_assume_unique_for_key(nonce).ok()?, ring::aead::Aad::from(aad.as_bytes()), &mut buf).ok().map(|p| p.to_vec())
+        })
     }
 }
 

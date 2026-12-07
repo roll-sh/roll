@@ -724,8 +724,8 @@ mod tests {
         let setting = gcp.wrap(name, key, crate::DEPLOYMENT_KEY).await.unwrap();
         assert!(setting.starts_with(&format!("{name}:")) && !setting.contains(key), "{setting}");
         let chosen = crate::Chosen::from_env(|k| (k == "ROLL_SECRET_KEY_GCP_KMS").then(|| setting.clone())).unwrap().unwrap();
-        let (got, previous) = chosen.unwrap(&gcp).await.unwrap();
-        assert_eq!((got.as_str(), previous), (key, None));
+        let got = chosen.keys(Some(&gcp)).await.unwrap();
+        assert_eq!((got.current(), got.previous()), (key, None));
         // The token was asked for with the service account's assertion, at the configured endpoint
         // (never the file's `token_uri`), and Cloud KMS was called with it.
         let token = format!("token roll@fake-project.iam.gserviceaccount.com {SCOPE}");
@@ -764,9 +764,9 @@ mod tests {
         });
         let federated = GcpKms::new(Some(&external.to_string()), at.clone()).unwrap();
         seen.lock().unwrap().clear();
-        let (got, _) = chosen.unwrap(&federated).await.unwrap();
+        let got = chosen.keys(Some(&federated)).await.unwrap();
         std::fs::remove_file(&subject).unwrap();
-        assert_eq!(got.as_str(), key);
+        assert_eq!(got.current(), key);
         let iam = "iam projects/-/serviceAccounts/roll@fake-project.iam.gserviceaccount.com:generateAccessToken";
         assert_eq!(*seen.lock().unwrap(), [format!("sts {audience} fake-oidc-subject-token"), iam.to_string(), format!("kms {name}:decrypt")]);
 
@@ -796,8 +796,8 @@ mod tests {
         let aws_at = Endpoints { aws_sts: Some(format!("{base}/aws/sts")), aws_containers: vec![format!("{base}/aws/")], ..at.clone() };
         for (vars, keys, first) in [(&pod[..], "ASIAFAKEPODIDENTITY", "aws pod identity".to_string()), (&irsa[..], "ASIAFAKEIRSA", "aws sts AssumeRoleWithWebIdentity arn:aws:iam::123456789012:role/fake-irsa".to_string())] {
             seen.lock().unwrap().clear();
-            let (got, _) = chosen.unwrap(&eks(vars, aws_at.clone())).await.unwrap();
-            assert_eq!(got.as_str(), key);
+            let got = chosen.keys(Some(&eks(vars, aws_at.clone()))).await.unwrap();
+            assert_eq!(got.current(), key);
             let seen = seen.lock().unwrap().clone();
             assert_eq!(seen[0], first);
             let subject = urlencoding::decode(seen[1].rsplit(' ').next().unwrap()).unwrap().into_owned();
@@ -805,7 +805,7 @@ mod tests {
             assert_eq!(&seen[2..], [iam.to_string(), format!("kms {name}:decrypt")]);
         }
         // A full URI elsewhere than AWS's own agent is refused before it's asked.
-        let e = chosen.unwrap(&eks(&pod, at.clone())).await.unwrap_err();
+        let e = chosen.keys(Some(&eks(&pod, at.clone()))).await.unwrap_err();
         assert!(e.contains("isn't AWS's container credentials agent"), "{e}");
         for path in [pod_token, irsa_token] {
             std::fs::remove_file(path).unwrap();

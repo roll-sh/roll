@@ -214,6 +214,7 @@ roll-secrets-wrap = { path = "crates/roll-secrets-wrap" }
 roll-tls = { path = "crates/roll-tls" }
 roll-debug-scan = { path = "crates/roll-debug-scan" }
 roll-keyshares = { path = "crates/roll-keyshares" }
+roll-keyring = { path = "crates/roll-keyring" }
 code-store = { path = "crates/code-store" }
 code-git = { path = "crates/code-git" }
 code-forge = { path = "crates/code-forge" }

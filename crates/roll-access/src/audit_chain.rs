@@ -70,14 +70,29 @@ pub(crate) fn migrate(db: &Db) -> code_sql::Result<()> {
     db.ensure_schema("CREATE UNIQUE INDEX IF NOT EXISTS audit_seq ON audit (seq);")
 }
 
-/// What the chain needs of `ROLL_SECRET_KEY`: the head's MAC key and the key the digest key is
-/// sealed with, each derived under its own label. Never printed.
+/// What the chain needs of the deployment key: the head's MAC key and the key the digest key is
+/// sealed with, each derived under its own label. The current deployment key's MAC and seal; the
+/// previous and next ones' check and open too, while a rotation runs. Never printed.
 #[derive(Clone)]
-pub struct AuditKey(Arc<Derived>);
+pub struct AuditKey(Arc<roll_keyring::Ring<Derived>>);
 
 struct Derived {
     mac: ring::hmac::Key,
     seal: ring::aead::LessSafeKey,
+}
+
+impl Derived {
+    fn new(secret: &str) -> Option<Derived> {
+        let secret = secret.trim();
+        if secret.len() < 32 {
+            return None;
+        }
+        let root = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret.as_bytes());
+        let derive = |label: &str| ring::hmac::sign(&root, label.as_bytes());
+        let mac = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, derive("roll-access:audit-head:v1").as_ref());
+        let seal = ring::aead::LessSafeKey::new(ring::aead::UnboundKey::new(&ring::aead::AES_256_GCM, derive("roll-access:audit-key:v1").as_ref()).ok()?);
+        Some(Derived { mac, seal })
+    }
 }
 
 impl std::fmt::Debug for AuditKey {
@@ -95,25 +110,22 @@ fn unb64(s: &str) -> Option<Vec<u8>> {
 }
 
 impl AuditKey {
-    /// From the deployment key (`ROLL_SECRET_KEY`, at least 32 characters).
+    /// From one deployment key (at least 32 characters).
     pub fn new(secret: &str) -> Option<AuditKey> {
-        let secret = secret.trim();
-        if secret.len() < 32 {
-            return None;
-        }
-        let root = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret.as_bytes());
-        let derive = |label: &str| ring::hmac::sign(&root, label.as_bytes());
-        let mac = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, derive("roll-access:audit-head:v1").as_ref());
-        let seal = ring::aead::LessSafeKey::new(ring::aead::UnboundKey::new(&ring::aead::AES_256_GCM, derive("roll-access:audit-key:v1").as_ref()).ok()?);
-        Some(AuditKey(Arc::new(Derived { mac, seal })))
+        Some(AuditKey(Arc::new(roll_keyring::Ring::of(Derived::new(secret)?))))
+    }
+
+    /// From the deployment key rolld holds (`ROLL_SECRET_KEY`, a wrapped or a sealed one).
+    pub fn with_keys(keys: &roll_keyring::DeploymentKeys) -> Option<AuditKey> {
+        Some(AuditKey(Arc::new(keys.ring(|k| Derived::new(k).ok_or(())).ok()?)))
     }
 
     fn mac(&self, msg: &[u8]) -> String {
-        b64(ring::hmac::sign(&self.0.mac, msg).as_ref())
+        b64(ring::hmac::sign(&self.0.sealing().mac, msg).as_ref())
     }
 
     fn mac_ok(&self, msg: &[u8], tag: &str) -> bool {
-        unb64(tag).is_some_and(|t| ring::hmac::verify(&self.0.mac, msg, &t).is_ok())
+        unb64(tag).is_some_and(|t| self.0.any(|k| ring::hmac::verify(&k.mac, msg, &t).is_ok()))
     }
 
     fn seal(&self, aad: &str, plain: &[u8]) -> String {
@@ -121,7 +133,7 @@ impl AuditKey {
         let mut nonce = [0u8; 12];
         ring::rand::SystemRandom::new().fill(&mut nonce).expect("system randomness");
         let mut buf = plain.to_vec();
-        self.0.seal.seal_in_place_append_tag(ring::aead::Nonce::assume_unique_for_key(nonce), ring::aead::Aad::from(aad.as_bytes()), &mut buf).expect("sealing");
+        self.0.sealing().seal.seal_in_place_append_tag(ring::aead::Nonce::assume_unique_for_key(nonce), ring::aead::Aad::from(aad.as_bytes()), &mut buf).expect("sealing");
         let mut out = nonce.to_vec();
         out.extend(buf);
         format!("v1:{}", b64(&out))
@@ -133,10 +145,11 @@ impl AuditKey {
             return None;
         }
         let (nonce, ct) = raw.split_at(12);
-        let mut buf = ct.to_vec();
-        let nonce = ring::aead::Nonce::try_assume_unique_for_key(nonce).ok()?;
-        let plain = self.0.seal.open_in_place(nonce, ring::aead::Aad::from(aad.as_bytes()), &mut buf).ok()?;
-        Some(plain.to_vec())
+        self.0.open(|k| {
+            let mut buf = ct.to_vec();
+            let nonce = ring::aead::Nonce::try_assume_unique_for_key(nonce).ok()?;
+            k.seal.open_in_place(nonce, ring::aead::Aad::from(aad.as_bytes()), &mut buf).ok().map(|p| p.to_vec())
+        })
     }
 }
 

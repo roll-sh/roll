@@ -76,7 +76,7 @@ mapfile -t targets < <(default_targets)
 # One per checkout: two runs on one machine don't take each other's container.
 ddb=roll-cloud-cluster-ddb-$(printf %s "$PWD" | cksum | cut -d' ' -f1)
 cleanup=()
-trap 'for c in "${cleanup[@]}"; do docker rm -f "$c" >/dev/null 2>&1 || true; done' EXIT
+trap 'for c in "${cleanup[@]}"; do docker rm -fv "$c" >/dev/null 2>&1 || true; done' EXIT
 start_dynamodb() {
   [[ -n ${ROLL_CLUSTER_TEST_DYNAMODB:-} ]] && return 0
   docker info >/dev/null 2>&1 || return 1
@@ -118,7 +118,7 @@ if [[ $docker == 1 ]]; then
     for _ in $(seq 60); do docker exec "$pg" pg_isready -U roll -h 127.0.0.1 >/dev/null 2>&1 && break; sleep 1; done
     pg_url="postgres://roll:roll@127.0.0.1:$port/roll?sslmode=disable"
     test_args() {
-      case "$1" in code-sql | roll-cluster | code-store | code-control | roll-workspace | roll-previews | roll-cli) default_args "$@" ;; *) return 1 ;; esac
+      case "$1" in code-sql | roll-cluster | code-store | code-control | roll-workspace | roll-previews | roll-access | roll-cli) default_args "$@" ;; *) return 1 ;; esac
     }
     start_dynamodb
     ROLL_CODE_TEST_DATABASE=$pg_url RUST_CLIPPY=0 rust_tests code-pg "${targets[@]}"
