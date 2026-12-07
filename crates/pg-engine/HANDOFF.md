@@ -10827,6 +10827,38 @@ Verification:
 **Lines replaced** (for the push guard): none added by a recent commit. The newest replaced line
 is from `f8fd406c72` (2026-11-16).
 
+## Format 5's rewrite: add_row's key in one buffer (agent 351)
+
+`cand/a351-24`: one code commit on origin's `90f1ed55ee` and this section. It was measured on
+`e9899d585b`: b30 is that commit, and n62 is the commit on it. The rebase was clean, and the
+code is the same. BENCH "Format 5's rewrite: add_row's key in one buffer" has the table.
+
+**What it was.** Agent 356 found that round 40 (`3ab08c5518`, the rewrite writing its rows by
+`SstWriter::add_row`) made format 5's DELETE +2.3% (4.250 → 4.346 G) while format 4's went
+−1.1%. Their profile put the extra in the rewrite thread: `Out::row` and malloc/free.
+- `add_row`'s fast path excludes column blocks, so under format 5 every row goes `add_from`'s
+  way.
+- That way allocated a `Vec` for the row's key (user key + version) per row.
+
+**Built** (`storage/sst.rs`): the key is put together in a buffer the writer keeps (`row_key`),
+taken for the call and given back. The bytes written and the codec choice are unchanged.
+
+**Results** (plain dist, lane C, `bulk.sh` with `ROLL_COLBLOCKS=1`, B/N/N/B):
+- **Format 5's DELETE a quarter: 4.330 / 4.332 → 4.288 / 4.288 G (−1.0%)**, the same every
+  run. That is about 0.044 of the 0.096 G round 40 added; the rest isn't this allocation.
+- Equal on both builds: bytes written (64.6 MB), disk use and relation sizes after it, the ctids
+  after the UPDATE, and the row check.
+- Format 4 doesn't take this path for a rewrite's rows (its fast path), so it was not measured
+  again.
+
+Verification:
+- Debug: the `storage::` lib tests (80 passed).
+- `tools/quick-check.sh` was not run: free disk read 31-51 GB, under the 70 GB start floor. The
+  batch train is its quick-check.
+
+**Lines replaced** (for the push guard): in `storage/sst.rs`, the four lines of `add_row`'s
+non-fast branch that my own `3ab08c5518` added (2026-12-05, round 40).
+
 ## Bulk writes, round 43: the UPDATE's size model by part; an index's columns found once (agent 351)
 
 `cand/a351-21`: one code commit on origin's `99ff470fc8` and this section, measured on `9f367bbbba` (b28) and the commit on it (n52, `b2213e3c10`).

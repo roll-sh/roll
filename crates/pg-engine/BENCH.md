@@ -2132,6 +2132,19 @@ above it:
 
 - crash-binary against n60: seeds 1-3 and `--power drop` 1-3, all ok.
 
+## Format 5's rewrite: add_row's key in one buffer (2026-12-07, agent 351)
+
+HANDOFF "Format 5's rewrite: add_row's key in one buffer" has what changed. Plain dist, lane C,
+`bulk.sh` with `ROLL_COLBLOCKS=1`:
+- **b30**: `e9899d585b`.
+- **n62**: the commit on it.
+
+| | b30 | n62 | % |
+|---|---:|---:|---:|
+| **DELETE a quarter** (B/N/N/B) | **4.330 / 4.332** | **4.288 / 4.288** | **-1.0** |
+| bytes written | 64.6 MB | 64.6 MB | |
+| disk use after it, relation sizes, ctids after the UPDATE, row check | equal | equal | |
+
 ## Bulk writes, round 43: an index's columns found once (2026-12-06, agent 351)
 
 HANDOFF "Bulk writes, round 43" has the size model's split, what changed, and VACUUM's shift.
