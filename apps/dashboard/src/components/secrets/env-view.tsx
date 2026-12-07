@@ -588,7 +588,7 @@ export function EnvView({ env, compact = false }: { env: Environment; compact?: 
                       insight={insightOf.get(s.key)}
                       maxAge={insights.data?.max_age_days ?? env.max_age_days}
                       selected={selected.has(rowId(s))}
-                      onSelect={s.source.kind === "own" ? (on, range) => select(s, on, range) : undefined}
+                      onSelect={s.source.kind === "own" && selectable.length > 0 ? (on, range) => select(s, on, range) : undefined}
                       focus={search.key === s.key}
                       can={can}
                       onWrite={write}
