@@ -5538,6 +5538,52 @@ impl Scan {
         Ok(n)
     }
 
+    /// `fill_batch` for a reader that reads the rows' values but no key (`batch::FillRows::
+    /// fill_values`: a scan's batch decoding columns, `parscan::Pre`): the same rows, in the
+    /// same order, up to `max`. Where the next row is the head of a table's row block whose every
+    /// entry is in the range and before every other source's head, its head is pushed with its
+    /// key and the block's rows after it as their values alone (`sst::Block::run_values`: no key
+    /// made; a value stored out of line stops it, and comes with its key). Any other row goes
+    /// `fill_batch`'s way, with its key.
+    pub fn fill_values(&mut self, batch: &mut batch::RowBatch, max: usize) -> Result<()> {
+        const SOME: usize = 256;
+        if self.rows.is_some() || self.merge.cols || !self.rdels.is_empty() || self.resolve {
+            return self.fill_batch(batch, max);
+        }
+        let target = batch.len() + max;
+        while batch.len() < target {
+            let Some(i) = self.position::<false>()? else { break };
+            let bound = self.merge.bounded.then_some(self.merge.bound.as_slice());
+            let c = &mut self.merge.sources[i];
+            let head = c.head().map(|(k, v)| (k.len().saturating_sub(8), v.is_some_and(toast::has_external)));
+            if let Some((ulen, false)) = head
+                && let Cursor::Level { block: Some(b), end, whole, .. } = &*c
+                && !b.is_cols()
+                && !b.derived()
+                && (*whole || end.is_empty())
+                && bound.is_none_or(|x| b.last_key().is_some_and(|l| sst::short_cmp(l, x).is_lt()))
+            {
+                c.push_head::<false>(ulen, batch, None);
+                let Cursor::Level { block: Some(b), pos, .. } = c else { unreachable!("a level's block") };
+                let buf = batch.buf_index(b.bytes());
+                let d = self.decided.get_or_insert_with(Vec::new);
+                b.run_values(pos, self.ts, target - batch.len(), batch, buf, d, &mut self.decided_ts);
+                continue;
+            }
+            // (Left at the head for `fill_batch`'s own `position`, which finds it again: not as
+            // a key decided already, `fill_rest`.)
+            if let Some(d) = &mut self.decided {
+                d.clear();
+            }
+            let n = batch.len();
+            self.fill_batch(batch, (target - batch.len()).min(SOME))?;
+            if batch.len() == n {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// `fill_batch_with` of a scan without column blocks: its code as before format 5 (a
     /// function of its own, so the branch to the column blocks' instance changes none of it).
     #[inline(never)]
@@ -8161,7 +8207,9 @@ mod tests {
     /// begins the other). One key's versions span blocks, its newest seen in the middle of
     /// them at one snapshot; older versions keep part of their version from the entry before.
     /// Keys at restarts equal to the row before where it stored its own bytes, but another key.
-    /// The same with a memtable over the files.
+    /// The same with a memtable over the files. Read for their values alone (`fill_values`), the
+    /// same values in order, some rows without their keys, every value stored out of line
+    /// with its key.
     #[test]
     fn counts_without_keys_match_the_rows() {
         let dir = tempfile::tempdir().unwrap();
@@ -8200,7 +8248,12 @@ mod tests {
         let t0 = s.visible_ts();
         // (Held to the end: every compaction keeps the versions after it.)
         let _pin = s.pin(t0);
-        write(&s, &mut model, all.iter().enumerate().filter(|(i, _)| i % 7 == 3 || i % 11 == 5).map(|(i, k)| (k.clone(), (i % 11 != 5).then(|| Bytes::from(format!("v1-{i}"))))).collect());
+        // (Some of them stored out of line, as their first byte says (`toast::has_external`).)
+        let v1 = |i: usize| match i % 21 {
+            3 => Bytes::from([&[row::ROW_HEADER_EXT][..], format!("ext-{i}").as_bytes()].concat()),
+            _ => Bytes::from(format!("v1-{i}")),
+        };
+        write(&s, &mut model, all.iter().enumerate().filter(|(i, _)| i % 7 == 3 || i % 11 == 5).map(|(i, k)| (k.clone(), (i % 11 != 5).then(|| v1(i)))).collect());
         let t1 = s.visible_ts();
         // (One key written again and again, deleted once in the middle.)
         let hot = key(700, "abc");
@@ -8226,7 +8279,7 @@ mod tests {
         drop(v);
         let (start, end) = (b"tabl0001".to_vec(), b"tabl0002".to_vec());
         // (`keyless`: a run counted some rows without their keys.)
-        let check = |model: &Model, ts: u64, what: &str, keyless: bool| {
+        let check = |model: &Model, ts: u64, what: &str, keyless_run: bool| {
             let want = model_at(model, ts).len();
             for max in [1usize, 7, 256, 4096] {
                 let before = sst::COUNT_RUN.load(Ordering::Relaxed);
@@ -8253,7 +8306,32 @@ mod tests {
                     rows += b.len();
                 }
                 assert_eq!(rows, want, "{what}: rows in batches of {max}");
-                if keyless && max > 1 {
+                // (Read for their values alone, `fill_values`: the same values in order, a row
+                // with a key the right one, a value stored out of line always with its key.)
+                let expect = model_at(model, ts);
+                let mut sc = s.scan_raw(&start, &end, ts);
+                let (mut got, mut keyless) = (Vec::new(), 0);
+                loop {
+                    b.clear();
+                    sc.fill_values(&mut b, max).unwrap();
+                    if b.is_empty() {
+                        break;
+                    }
+                    for i in 0..b.len() {
+                        let (k, _) = b.get(i);
+                        let v = b.value_bytes(i);
+                        let at = got.len();
+                        assert!(k.is_empty() || expect.get(at).is_some_and(|e| e.0 == k), "{what}: row {at}'s key in batches of {max}");
+                        assert!(!(k.is_empty() && toast::has_external(&v)), "{what}: an out-of-line value without its key");
+                        keyless += k.is_empty() as usize;
+                        got.push(v);
+                    }
+                }
+                assert_eq!(got, expect.iter().map(|e| e.1.clone()).collect::<Vec<_>>(), "{what}: values in batches of {max}");
+                if keyless_run && max > 1 {
+                    assert!(keyless > 0, "{what}: no row without its key in batches of {max}");
+                }
+                if keyless_run && max > 1 {
                     assert!(sst::COUNT_RUN.load(Ordering::Relaxed) > before, "{what}: no rows counted keyless in fills of {max}");
                 }
             }

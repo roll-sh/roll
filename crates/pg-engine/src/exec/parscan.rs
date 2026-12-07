@@ -1693,6 +1693,27 @@ impl<'a> Pre<'a> {
             && p.args.iter().zip(&spec.aggs).all(|(a, (_, _, st))| matches!((a, st), (super::vector::AggArg::Star, Partial::Count(_))))
     }
 
+    /// Whether the scan's rows are read for their values alone, none for its key (`Reader::
+    /// keyless`): no key column, computed value, raw row, bounded sort or projection, no stage,
+    /// probe or probe's keys, not an index-only scan. A row the row path takes reads its key only
+    /// for a value stored out of line (`Lazy`: `toast::value_key`), and such a row comes with its
+    /// key (`sst::Block::run_values`).
+    fn keyless(&self, d: &Decode) -> bool {
+        !d.with_key
+            && d.ios.is_none()
+            && d.stages.is_empty()
+            && d.keyed.is_none()
+            && d.extra.is_empty()
+            && d.raw.is_empty()
+            && d.need_raw.is_none()
+            && d.topk.is_none()
+            && d.ahead.is_none()
+            && d.proj.is_none()
+            && self.probe.is_none()
+            && self.join.is_none()
+            && self.split.is_none()
+    }
+
     /// `live` for the run `decode` decoded (made only where read: `aggregate`, `eval_nums`).
     fn fill_live(&mut self) {
         use super::vector::Tri;
@@ -1833,6 +1854,9 @@ struct Reader<'c> {
     /// Rows the fill passed, not handed, before the rows read so far (`credit`): the chunk's
     /// loop reads it while a row borrows the reader.
     passed: std::rc::Rc<std::cell::Cell<u64>>,
+    /// Its reader reads the rows' values and no key (`Pre::keyless`): fills leave a row block's
+    /// keys unmade (`FillRows::fill_values`).
+    keyless: bool,
 }
 
 impl Drop for Reader<'_> {
@@ -1944,7 +1968,7 @@ impl<'c> Reader<'c> {
             Source::Fill(f) if f.lazy() => Some(Box::default()),
             _ => None,
         };
-        Reader { src, batch, cur: None, left, done: false, skip: Vec::new(), skip_from: 0, lazy, mask: None, want: None, passed: Default::default() }
+        Reader { src, batch, cur: None, left, done: false, skip: Vec::new(), skip_from: 0, lazy, mask: None, want: None, passed: Default::default(), keyless: false }
     }
 
     /// The reader of `d`'s rows: rows of column blocks it leaves unmade are made of the columns
@@ -1989,8 +2013,9 @@ impl<'c> Reader<'c> {
 
     /// The fill of the batch, by the probe's keys when they're known (`want`).
     #[inline(always)]
-    fn fill_one(f: &mut Box<dyn FillRows>, batch: &mut RowBatch, want: &mut Option<Box<KeyWant>>) -> Result<()> {
+    fn fill_one(f: &mut Box<dyn FillRows>, batch: &mut RowBatch, want: &mut Option<Box<KeyWant>>, keyless: bool) -> Result<()> {
         match want {
+            None if keyless => f.fill_values(batch, FILL),
             None => f.fill(batch, FILL),
             Some(w) => f.fill_keyed(batch, FILL, &mut **w),
         }
@@ -2012,7 +2037,7 @@ impl<'c> Reader<'c> {
             Self::credit(&mut self.want, &self.passed, None);
             self.batch.clear();
             let r = match &mut self.lazy {
-                None => Self::fill_one(f, self.batch, &mut self.want),
+                None => Self::fill_one(f, self.batch, &mut self.want, self.keyless),
                 Some(l) => fill_lazy(f, self.batch, l, self.mask.as_deref()),
             };
             if let Err(e) = r {
@@ -2115,7 +2140,7 @@ impl<'c> Reader<'c> {
                     self.batch.clear();
                     self.skip.clear();
                     let r = match &mut self.lazy {
-                        None => Self::fill_one(f, self.batch, &mut self.want),
+                        None => Self::fill_one(f, self.batch, &mut self.want, self.keyless),
                         Some(l) => {
                             let r = fill_lazy(f, self.batch, l, self.mask.as_deref());
                             if l.placed() {
@@ -3832,6 +3857,8 @@ fn partial_chunk<'d>(
         true => Pre::new(d, Some(spec)),
         false => None,
     };
+    // (Rows read for their values alone: the fills leave a row block's keys unmade.)
+    scan.keyless = pre.as_ref().is_some_and(|p| p.keyless(d)) && scan.lazy.is_none() && scan.want.is_none();
     let mut pre_off = false;
     // (What each decoded row comes to, `Pre::fates`.)
     let mut fates: Vec<u8> = Vec::new();
@@ -3938,6 +3965,7 @@ fn partial_chunk<'d>(
             pre.repick(&fates);
             if !pre.worth(pa_run, taken) {
                 pre_off = true;
+                scan.keyless = false;
             }
             continue;
         }

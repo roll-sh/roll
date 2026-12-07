@@ -61,6 +61,14 @@ pub trait FillRows: Send {
         Ok(n)
     }
 
+    /// `fill` for a reader that reads the rows' values but no key (a scan's batch decoding
+    /// columns, `parscan::Pre::keyless`): the same rows, some of them without their keys (`RowBatch::
+    /// push_value`). A store `Scan` leaves a row block's keys unmade (`Scan::fill_values`); every
+    /// other source fills.
+    fn fill_values(&mut self, b: &mut RowBatch, max: usize) -> crate::error::Result<()> {
+        self.fill(b, max)
+    }
+
     /// Whether `fill_lazy` may leave rows unmade: a store scan with column blocks (storage
     /// format 5) among its sources.
     fn lazy(&self) -> bool {
@@ -129,6 +137,10 @@ impl FillRows for super::Scan {
         n
     }
 
+    fn fill_values(&mut self, b: &mut RowBatch, max: usize) -> crate::error::Result<()> {
+        self.fill_values(b, max)
+    }
+
     fn lazy(&self) -> bool {
         self.has_cols()
     }
@@ -157,6 +169,10 @@ impl<F: FillRows> FillRows for BulkFill<F> {
 
     fn fill_count(&mut self, b: &mut RowBatch, max: usize) -> crate::error::Result<usize> {
         super::bulk_read(|| self.0.fill_count(b, max))
+    }
+
+    fn fill_values(&mut self, b: &mut RowBatch, max: usize) -> crate::error::Result<()> {
+        super::bulk_read(|| self.0.fill_values(b, max))
     }
 
     fn lazy(&self) -> bool {
@@ -713,6 +729,13 @@ impl RowBatch {
         let prev = self.key_start(self.ents.len() - 1);
         self.keys.extend_from_within(prev..prev + shared);
         self.keys.extend_from_slice(suffix);
+        self.ents.push(Ent { key_end: self.keys.len() as u32, buf, off: off as u32, len: len as u32 });
+    }
+
+    /// A row without its key (`key` empty): its value `bufs[buf][off..off + len]` (`buf_index`),
+    /// for a reader that reads no key (`Scan::fill_values`).
+    #[inline(always)]
+    pub fn push_value(&mut self, buf: u32, off: usize, len: usize) {
         self.ents.push(Ent { key_end: self.keys.len() as u32, buf, off: off as u32, len: len as u32 });
     }
 
