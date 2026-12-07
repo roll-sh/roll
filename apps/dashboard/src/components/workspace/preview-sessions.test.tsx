@@ -128,10 +128,12 @@ it("filters the project's sessions, and a timeline line seeks the replay to its 
   await userEvent.click(screen.getByRole("button", { name: /ada on \/checkout, error: TypeError: price is undefined/ }));
   const frame = (await screen.findByTitle("The page as its reviewer had it")) as HTMLIFrameElement;
   await waitFor(() => expect(frame.contentDocument?.body.textContent).toBe("Payment failed"));
-  const lines = within(screen.getByRole("region", { name: "Errors and requests" }));
+  const lines = within(screen.getByRole("region", { name: "Console and network" }));
+  await userEvent.click(lines.getByRole("tab", { name: /Network/ }));
   await userEvent.click(lines.getByRole("button", { name: /Request: POST \/api\/pay 502 · 1\.2 s/ }));
   expect(frame.contentDocument?.body.textContent).toBe("Pay now");
   expect(screen.getByRole("slider", { name: "Where in the replay" })).toHaveAttribute("aria-valuetext", "0:01 of 0:05");
+  await userEvent.click(lines.getByRole("tab", { name: /Console/ }));
   await userEvent.click(lines.getByRole("button", { name: /Error: TypeError: price is undefined/ }));
   expect(frame.contentDocument?.body.textContent).toBe("Payment failed");
 });

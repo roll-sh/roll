@@ -1067,7 +1067,7 @@ impl Engine {
         let (store, id, service, visitor) = (self.store.clone(), id.to_string(), service.to_string(), visitor.to_string());
         tokio::task::spawn_blocking(move || {
             let json = crate::recording::clean(&bytes, Some(&origin), canvas).map_err(Error::BadRequest)?;
-            store.keep_recording(&id, &owner, &visitor, &service, &json)
+            store.keep_recording(&id, &owner, &visitor, &service, &crate::recording::for_note(&json))
         })
         .await
         .map_err(|e| Error::Internal(format!("reading a recording: {e}")))?

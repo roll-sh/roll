@@ -9,7 +9,8 @@ import { useWorkspace } from "@/lib/workspace-store";
  * the browser on to that service with its link (how a private preview's 401 page lets a signed-in
  * person in), `&fb_draft=` is a note from the preview page's feedback button to post (its draft
  * on roll; `&fb_note=…` where the preview keeps none), `&fb_page=` the page its Review asks to
- * accept, and `?view=notes` opens on the project's open notes. */
+ * accept, `?view=notes` opens on the project's open notes, and `?session=pvs_…&of=pv_…&at=` a kept
+ * session's player at a moment (its link: only those who read the preview's notes see it). */
 export const Route = createFileRoute("/app/projects/$id/previews")({
   head: () => pageHead({ title: "Previews" }),
   loader: ({ params }) => {
@@ -21,13 +22,15 @@ export const Route = createFileRoute("/app/projects/$id/previews")({
 
 function Page() {
   const { id } = Route.useParams();
-  const { preview, go, view } = Route.useSearch() as { preview?: string; go?: string; view?: string };
+  const { preview, go, view, session, of, at } = Route.useSearch() as { preview?: string; go?: string; view?: string; session?: string; of?: string; at?: string | number };
   const query = useLocation({ select: (l) => l.searchStr });
   const navigate = useNavigate();
   const ws = useWorkspace();
   const { feedback } = useFeedback(preview || undefined, query);
   const project = ws.projects.find((p) => p.id === id);
   if (!project) return null;
+  const moment = Number(at);
+  const linked = session && of ? { session: String(session), of: String(of), at: at !== undefined && Number.isFinite(moment) ? moment : undefined } : undefined;
   return (
     <ProjectPreviews
       key={project.id}
@@ -40,6 +43,8 @@ function Page() {
       resolve={resolveFrom(query)}
       reviewPage={reviewPageFrom(query)}
       onFeedbackPosted={() => void navigate({ to: ".", search: { preview, ...(view ? { view } : {}) }, replace: true })}
+      session={linked}
+      onSessionClosed={() => void navigate({ to: ".", search: { ...(preview ? { preview } : {}), ...(view ? { view } : {}) }, replace: true })}
     />
   );
 }
