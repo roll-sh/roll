@@ -136,6 +136,13 @@ public final class Watch implements AutoCloseable {
                     changed = !now.equals(last);
                     if (changed) {
                         v = client.load(env, o, held);
+                        if (!v.problems().isEmpty()) {
+                            // A read that failed: `last` stays, so it's read again after the
+                            // backoff, whether or not the digest moves again (it may not when a
+                            // link recovers), as `roll run --watch` does.
+                            Problem p = v.problems().get(0);
+                            throw new RollSecretsException(409, "unresolved", env + " doesn't resolve: " + p.key() + ": " + p.problem());
+                        }
                     }
                 } catch (RuntimeException e) {
                     // Never at once after a failed read: the digest still differs, so that would loop.
@@ -151,14 +158,6 @@ public final class Watch implements AutoCloseable {
                 if (changed) {
                     String before = last;
                     last = now;
-                    if (!v.problems().isEmpty()) {
-                        // Nothing running yet: try again next round. Otherwise the next change tries again.
-                        if (before == null) {
-                            last = null;
-                        }
-                        Problem p = v.problems().get(0);
-                        throw new RollSecretsException(409, "unresolved", env + " doesn't resolve: " + p.key() + ": " + p.problem());
-                    }
                     leases = v.leases();
                     synchronized (lock) {
                         if (stopped) {
@@ -177,7 +176,7 @@ public final class Watch implements AutoCloseable {
                 }
             } catch (RuntimeException e) {
                 if (next == 0) {
-                    next = o.every.toMillis(); // values that don't resolve, or OnChange threw: not at once
+                    next = o.every.toMillis(); // OnChange threw: not at once
                 }
                 fail(e);
             }

@@ -111,6 +111,10 @@ export function Flows({ projectId }: { projectId: string }) {
     };
   }, [projectId]);
   const put = (f: PreviewFlow) => setFlows((all) => (all ?? []).map((x) => (x.id === f.id ? f : x)));
+  // The flows replay in one run, so why it couldn't use copies is usually the same for all: said
+  // once under the list then, not under every row.
+  const ran = flows?.filter((f) => f.last_run) ?? [];
+  const ownData = ran.length > 1 && ran.every((f) => f.last_run?.own_data && f.last_run.own_data === ran[0].last_run?.own_data) ? (ran[0].last_run?.own_data ?? null) : null;
   return (
     <div className="block">
       <span className="mb-1 block text-[12px] font-medium">Flows</span>
@@ -125,7 +129,8 @@ export function Flows({ projectId }: { projectId: string }) {
                 {f.to_give > 0 && <span className="text-[11px] text-danger">{f.to_give} to give</span>}
                 <span className={`ml-auto text-[11px] ${f.last_run?.failed ? "text-danger" : "text-subtle"}`}>{lastRun(f)}</span>
               </button>
-              {f.last_run?.own_data && (
+              {f.last_run?.failed && open !== f.id && <span className="mt-0.5 block break-words text-[11px] text-danger">{f.last_run.failed.why}</span>}
+              {f.last_run?.own_data && !ownData && (
                 <span role="note" className="mt-0.5 block text-[11px] text-muted">
                   Ran on the preview&apos;s own data, so what it wrote stays there: {f.last_run.own_data}.
                 </span>
@@ -136,6 +141,11 @@ export function Flows({ projectId }: { projectId: string }) {
         </ul>
       ) : (
         flows && <span className="block text-[11.5px] text-subtle">None yet. Under a session&apos;s or a note&apos;s replay, &ldquo;Make a flow from this&rdquo; makes one.</span>
+      )}
+      {ownData && (
+        <span role="note" className="mt-1 block text-[11px] text-muted">
+          They ran on the preview&apos;s own data, so what they wrote stays there: {ownData}.
+        </span>
       )}
       {error && <span role="alert" className="mt-1 block text-[11px] text-danger">{error}</span>}
       <span className="mt-1 block text-[11px] text-subtle">
@@ -151,7 +161,7 @@ function lastRun(f: PreviewFlow): string {
   const r = f.last_run;
   if (!r) return "not run yet";
   const stopped = r.checkpoints.find((c) => c.step);
-  const said = r.failed ? `, failed at step ${r.failed.step}: ${r.failed.why}` : stopped ? `, stopped at ${stopped.step}` : ", passed";
+  const said = r.failed ? `, failed at step ${r.failed.step}` : stopped ? `, stopped at ${stopped.step}` : ", passed";
   return `ran ${since(r.at)} at ${r.head.slice(0, 7)}${r.on_copy ? " on a copy of the data" : ""}${said}`;
 }
 

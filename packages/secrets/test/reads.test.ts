@@ -102,6 +102,15 @@ test("no answer is a SecretsError (status 0, io); a read is tried again on 5xx, 
   assert.equal(seen.length - before, 1, "a 4xx isn't tried again");
 });
 
+test("a request that hangs ends with a SecretsError (status 0, timeout) after timeoutMs", async () => {
+  // Never answers; only the request's signal ends it.
+  const hung = ((_url: string | URL | Request, init?: RequestInit) =>
+    new Promise<Response>((_, reject) => init?.signal?.addEventListener("abort", () => reject(init.signal?.reason)))) as typeof globalThis.fetch;
+  const client = createClient({ api: "http://127.0.0.1", token: "rlt_fake", project: "prj_a", fetch: hung, retries: 0, timeoutMs: 50 });
+  const err = await client.values("staging").catch((e: unknown) => e);
+  assert.ok(err instanceof SecretsError && err.status === 0 && err.code === "timeout", String(err));
+});
+
 test("a 200 that isn't JSON is a SecretsError holding none of the body, read fresh or through the cache", async () => {
   // V8's SyntaxError quotes the start of a body like this one.
   const page = (async () => new Response("fake-s3cr3t page from a proxy", { status: 200 })) as typeof globalThis.fetch;

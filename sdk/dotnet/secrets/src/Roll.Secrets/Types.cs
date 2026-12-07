@@ -184,9 +184,12 @@ public sealed class SecretValues
     /// </summary>
     public string Digest { get; }
 
-    /// <summary>Names keys, never values.</summary>
+    /// <summary>
+    /// Names keys, never values, as every client's <c>Values{keys: […], problems: n, leases: n}</c>:
+    /// lease ids are counted, not printed (they're the handle for renew and revoke).
+    /// </summary>
     public override string ToString() =>
-        $"SecretValues {{ Keys = [{string.Join(", ", Values.Keys)}], Problems = {Problems.Count}, Leases = [{string.Join(", ", Leases)}], Dynamic = [{string.Join(", ", Dynamic)}], Linked = [{string.Join(", ", Linked)}] }}";
+        $"Values{{keys: [{string.Join(", ", Values.Keys.Order(StringComparer.Ordinal))}], problems: {Problems.Count}, leases: {Leases.Count}}}";
 }
 
 /// <summary>
