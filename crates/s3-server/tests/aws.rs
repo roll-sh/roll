@@ -564,7 +564,7 @@ listen(9000, guest)
 
 /// Start the relay and keep connections open to it; returns the URL functions use for roll.
 async fn relay(roll_port: u16) -> String {
-    let _ = Command::new("docker").args(["rm", "-f", RELAY]).output();
+    let _ = Command::new("docker").args(["rm", "-fv", RELAY]).output();
     let dir = tempfile::tempdir().unwrap().keep();
     std::fs::write(dir.join("relay.py"), RELAY_PY).unwrap();
     let port = free_port();

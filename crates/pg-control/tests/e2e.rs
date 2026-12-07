@@ -209,7 +209,7 @@ impl Drop for Harness {
         if let Ok(out) = std::process::Command::new("docker").args(["ps", "-aq", "--filter", &label]).output() {
             let ids: Vec<String> = String::from_utf8_lossy(&out.stdout).split_whitespace().map(String::from).collect();
             if !ids.is_empty() {
-                let _ = std::process::Command::new("docker").args(["rm", "-f"]).args(&ids).output();
+                let _ = std::process::Command::new("docker").args(["rm", "-fv"]).args(&ids).output();
             }
         }
         if let Ok(out) = std::process::Command::new("docker").args(["network", "ls", "-q", "--filter", &label]).output() {

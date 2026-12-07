@@ -25,12 +25,12 @@ GITD=""
 PRJ=""
 cleanup() {
   [ -n "${PID:-}" ] && { kill "$PID" 2>/dev/null || true; for _ in $(seq 1 20); do kill -0 "$PID" 2>/dev/null || break; sleep 0.5; done; kill -9 "$PID" 2>/dev/null || true; }
-  for c in $(docker ps -aq --filter "label=sh.roll.code.home=$H"); do docker rm -f "$c" >/dev/null; done
+  for c in $(docker ps -aq --filter "label=sh.roll.code.home=$H"); do docker rm -fv "$c" >/dev/null; done
   [ -n "$GITD" ] && kill "$GITD" 2>/dev/null
   [ -n "${GHD:-}" ] && kill "$GHD" 2>/dev/null
   for one in $SVC $SVC2 $SVC3; do
     s=${one#svc_}
-    for c in $(docker ps -aq --filter "name=^roll-apps-$s-"); do docker rm -f "$c" >/dev/null; done
+    for c in $(docker ps -aq --filter "name=^roll-apps-$s-"); do docker rm -fv "$c" >/dev/null; done
     for i in $(docker images --format '{{.Repository}}:{{.Tag}}' | grep "^roll-apps-$s:" || true); do docker rmi -f "$i" >/dev/null || true; done
     for v in $(docker volume ls -q | grep "^roll-apps-vol-$s-" || true); do docker volume rm -f "$v" >/dev/null || true; done
   done
@@ -39,12 +39,12 @@ cleanup() {
     # network) with its proxy: left running when rolld stops before the environment's delete.
     # The closed build's own egress proxy too: still attached, it keeps the build network from
     # going, and leaked networks use up Docker's address pools (closed deploys then fail).
-    for c in $(docker ps -aq --filter "name=roll-apps-egress-closed-${PRJ#prj_}" --filter "name=roll-apps-build-${PRJ#prj_}" --filter "name=roll-apps-egress-build-${PRJ#prj_}"); do docker rm -f "$c" >/dev/null; done
+    for c in $(docker ps -aq --filter "name=roll-apps-egress-closed-${PRJ#prj_}" --filter "name=roll-apps-build-${PRJ#prj_}" --filter "name=roll-apps-egress-build-${PRJ#prj_}"); do docker rm -fv "$c" >/dev/null; done
     docker buildx rm -f "roll-apps-build-${PRJ#prj_}" >/dev/null 2>&1 || true
     docker network rm "roll-apps-build-${PRJ#prj_}" >/dev/null 2>&1 || true
     # roll apps' link relays (`roll-apps-link-…`) stay attached to the project's networks and kept
     # every run's networks from going: 23 had piled up and Docker's address pools ran out.
-    for c in $(docker ps -aq --filter "name=^roll-apps-link-${PRJ#prj_}-" --filter "name=^roll-apps-link-closed-${PRJ#prj_}."); do docker rm -f "$c" >/dev/null; done
+    for c in $(docker ps -aq --filter "name=^roll-apps-link-${PRJ#prj_}-" --filter "name=^roll-apps-link-closed-${PRJ#prj_}."); do docker rm -fv "$c" >/dev/null; done
     for n in $(docker network ls --format '{{.Name}}' | grep -E "^roll-apps-(net-${PRJ#prj_}-|closed-${PRJ#prj_}\.)" || true); do docker network rm "$n" >/dev/null || true; done
   fi
 }

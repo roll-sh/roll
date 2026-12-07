@@ -65,7 +65,7 @@ pub async fn available() -> bool {
 }
 
 pub async fn remove(name: &str) {
-    let _ = docker(&["rm", "-f", name]).await;
+    let _ = docker(&["rm", "-fv", name]).await;
 }
 
 /// The daemon whose containers these are (`sh.roll.code.home=<its home>`): several daemons

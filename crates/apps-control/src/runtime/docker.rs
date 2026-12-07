@@ -1038,7 +1038,7 @@ impl Runtime for Docker {
             }
             let tar = b.into_inner()?;
             if let Err(e) = self.copy_to(&spec.name, "/", Box::new(std::io::Cursor::new(tar))).await {
-                let _ = docker(&["rm", "-f", &spec.name]).await;
+                let _ = docker(&["rm", "-fv", &spec.name]).await;
                 return Err(e.context("writing its files"));
             }
         }
@@ -1478,7 +1478,7 @@ impl Runtime for Docker {
         let (s, e, r) = (format!("label={LABEL}={service}"), format!("label={LABEL}.env={env}"), format!("label={LABEL}.role=peer"));
         let Ok(listed) = docker(&["ps", "-a", "--filter", &s, "--filter", &e, "--filter", &r, "--format", "{{.Names}}"]).await else { return };
         for n in listed.lines().map(str::trim).filter(|n| !n.is_empty()) {
-            let _ = docker(&["rm", "-f", n]).await;
+            let _ = docker(&["rm", "-fv", n]).await;
         }
         // A closed environment's peer's way out goes with it.
         self.remove_network(&format!("{name}-out")).await;
@@ -1495,7 +1495,7 @@ impl Runtime for Docker {
         let (relays, others): (Vec<&str>, Vec<&str>) = on.lines().filter(|l| !l.trim().is_empty()).partition(|n| n.starts_with(super::links::NAME_PREFIX) || n.starts_with(super::egress::NAME_PREFIX));
         if others.is_empty() {
             for r in relays {
-                let _ = docker(&["rm", "-f", r]).await;
+                let _ = docker(&["rm", "-fv", r]).await;
             }
             let _ = docker(&["network", "rm", name]).await;
             if let Some(p) = &self.egress {
@@ -1858,7 +1858,7 @@ impl Runtime for Docker {
     async fn reap_egress(&self, used: &super::egress::InUse) {
         let Some(p) = &self.egress else { return };
         for (network, digest) in p.reap(used) {
-            let _ = docker(&["rm", "-f", &super::egress::relay_name(&network, &digest)]).await;
+            let _ = docker(&["rm", "-fv", &super::egress::relay_name(&network, &digest)]).await;
         }
     }
 
@@ -2276,7 +2276,7 @@ async fn drop_dead_relays(key: &str) {
         let Ok(src) = docker(&["inspect", "-f", "{{range .Mounts}}{{.Source}}{{end}}", relay]).await else { continue };
         // Gone for certain: a directory this process may not read (another rolld's) is no proof.
         if !src.trim().is_empty() && matches!(std::fs::symlink_metadata(src.trim()), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
-            let _ = docker(&["rm", "-f", relay]).await;
+            let _ = docker(&["rm", "-fv", relay]).await;
         }
     }
 }
@@ -2433,7 +2433,7 @@ async fn metadata_probe(runtime: Option<&str>, pool: &super::subnets::NetworkPoo
     args.extend([VOLUME_IMAGE, "sh", "-c", METADATA_PROBE]);
     // Its image may need pulling first.
     let ran = docker_within(&args, Some(Duration::from_secs(300))).await;
-    let _ = docker(&["rm", "-f", &name]).await;
+    let _ = docker(&["rm", "-fv", &name]).await;
     let _ = docker(&["network", "rm", &name]).await;
     Ok(ran.context("the probe's container")?.lines().any(|l| l.trim() == "answered"))
 }
@@ -2443,7 +2443,7 @@ async fn remove_probes() {
     let label = format!("label={LABEL}=probe");
     if let Ok(ids) = docker(&["ps", "-aq", "--filter", &label]).await {
         for id in ids.lines().map(str::trim).filter(|l| !l.is_empty()) {
-            let _ = docker(&["rm", "-f", id]).await;
+            let _ = docker(&["rm", "-fv", id]).await;
         }
     }
     if let Ok(ids) = docker(&["network", "ls", "-q", "--filter", &label]).await {
