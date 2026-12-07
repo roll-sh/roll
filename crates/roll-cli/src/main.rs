@@ -1117,15 +1117,12 @@ mod tests {
         assert!(!plain_http_elsewhere("https://api.roll.example"));
     }
 
-    /// Every `roll code` command (and subcommand) has a row with tests in
-    /// docs/code/test-coverage.md, like the routes and MCP tools do (code-control's
-    /// `tests/coverage_map.rs`).
-    #[test]
-    fn every_code_command_is_in_the_coverage_map() {
+    /// Every runnable command under `roll <product>`, as `roll <product> <sub> …`. A group that
+    /// needs a subcommand (`roll code change`) runs nothing itself, so it isn't one.
+    fn commands_of(product: &'static str) -> Vec<String> {
         fn walk(c: &clap::Command, path: String, out: &mut Vec<String>) {
             for s in c.get_subcommands().filter(|s| s.get_name() != "help") {
                 let p = format!("{path} {}", s.get_name());
-                // A group that needs a subcommand (`roll code change`) runs nothing itself.
                 if !s.is_subcommand_required_set() || !s.has_subcommands() {
                     out.push(p.clone());
                 }
@@ -1134,18 +1131,25 @@ mod tests {
         }
         // The whole command tree, built as `roll` builds it on its main thread's stack (a test
         // thread's 2 MiB is too little for it in a debug build).
-        let commands = std::thread::Builder::new()
+        std::thread::Builder::new()
             .stack_size(16 << 20)
-            .spawn(|| {
+            .spawn(move || {
                 let cli = Cli::command();
-                let code = cli.find_subcommand("code").expect("roll code");
                 let mut commands = Vec::new();
-                walk(code, "roll code".into(), &mut commands);
+                walk(cli.find_subcommand(product).expect(product), format!("roll {product}"), &mut commands);
                 commands
             })
             .expect("a thread")
             .join()
-            .expect("the walk");
+            .expect("the walk")
+    }
+
+    /// Every `roll code` command (and subcommand) has a row with tests in
+    /// docs/code/test-coverage.md, like the routes and MCP tools do (code-control's
+    /// `tests/coverage_map.rs`).
+    #[test]
+    fn every_code_command_is_in_the_coverage_map() {
+        let commands = commands_of("code");
         assert!(commands.len() > 60, "{commands:?}");
         let doc = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/code/test-coverage.md")).unwrap();
         let missing: Vec<&String> = commands
@@ -1153,6 +1157,38 @@ mod tests {
             .filter(|c| !doc.lines().any(|l| l.starts_with(&format!("| `{c}`")) && l.contains("::")))
             .collect();
         assert!(missing.is_empty(), "no row with tests in docs/code/test-coverage.md for: {missing:?}");
+    }
+
+    /// Every `roll search` command has one row in docs/search/test-coverage.md, naming tests in
+    /// `tests/search.rs` that exist or saying it's a **gap**, and no row names a command `roll`
+    /// doesn't have.
+    #[test]
+    fn every_search_command_is_in_the_coverage_map() {
+        let commands = commands_of("search");
+        assert!(commands.len() > 60, "{commands:?}");
+        let doc = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/search/test-coverage.md")).unwrap();
+        let tests = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/search.rs")).unwrap();
+        // `| `roll search x y` | `test`, `test` |` → ("roll search x y", ["test", "test"])
+        let rows: Vec<(&str, Vec<&str>)> = doc
+            .lines()
+            .filter_map(|l| l.strip_prefix("| `roll search "))
+            .filter_map(|l| {
+                let (cmd, rest) = l.split_once('`')?;
+                let cell = rest.trim_start().strip_prefix('|')?.split('|').next()?;
+                Some((cmd, cell.split(',').map(|t| t.trim().trim_matches('`')).collect()))
+            })
+            .collect();
+        let missing: Vec<&String> =
+            commands.iter().filter(|c| rows.iter().filter(|(r, _)| format!("roll search {r}") == **c).count() != 1).collect();
+        assert!(missing.is_empty(), "not exactly one row in docs/search/test-coverage.md for: {missing:?}");
+        let stale: Vec<&str> = rows.iter().map(|(r, _)| *r).filter(|r| !commands.iter().any(|c| *c == format!("roll search {r}"))).collect();
+        assert!(stale.is_empty(), "rows in docs/search/test-coverage.md for no `roll search` command: {stale:?}");
+        let unknown: Vec<(&str, &str)> = rows
+            .iter()
+            .flat_map(|(r, ts)| ts.iter().map(move |t| (*r, *t)))
+            .filter(|(_, t)| *t != "**gap**" && (t.is_empty() || !tests.contains(&format!("fn {t}()"))))
+            .collect();
+        assert!(unknown.is_empty(), "rows in docs/search/test-coverage.md naming no test in tests/search.rs: {unknown:?}");
     }
 
     /// A refusal that names an elevation (docs/members-v1-1.md, "A refusal offers it") says the

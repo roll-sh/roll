@@ -1,7 +1,8 @@
 # Organisations (design)
 
 Status: **v1 built**: orgs, members, invites, base permissions, transfers, renames, the billing
-seam. What v1 leaves out is at the end ([Deferred](#deferred)).
+seam, and SCIM groups linked to an org ([Groups from an identity provider](#groups-from-an-identity-provider)).
+What v1 leaves out is at the end ([Deferred](#deferred)).
 
 An org is how roll works like GitHub: it owns repositories and projects, its members have roles,
 and it's what a billing plan will hang on. Before orgs, roll code had owners of kind `org` that
@@ -180,10 +181,42 @@ before the org is written; if the workspace write fails, the code owner is remov
 
 Each is one workspace write with its audit row (`member_events`: `org.create`, `org.update`,
 `org.rename`, `org.delete`, `org.invite`, `org.invite_revoke`, `org.accept`, `org.decline`,
-`org.role`, `org.remove`, `org.leave`, `project.transfer`), written to roll's audit log by
-roll-access. A removal or leave also records `org.lost` naming the org's projects, which ends the
-person's secrets leases and shares there and revokes their tokens confined to one they no longer
-reach, exactly as a group change does (`group.lost`).
+`org.role`, `org.remove`, `org.leave`, `org.join`, `org.join_skipped`, `org.group_link`,
+`org.group_unlink`, `project.transfer`), written to roll's audit log by roll-access. A removal or
+leave also records `org.lost` naming the org's projects, which ends the person's secrets leases and
+shares there and revokes their tokens confined to one they no longer reach, exactly as a group
+change does (`group.lost`).
+
+### Groups from an identity provider
+
+200 people shouldn't join one invite at a time. An org's owners link a SCIM group (a roll group
+its identity provider keeps, docs/members-v1-1.md, "SCIM `Groups`") to the org, and everyone in it
+is a member while the provider keeps them in it, as Okta's group push to app roles does.
+
+- **Linking**: `PUT /v1/orgs/{org}/groups/{group} {role}`, where the role is `member` or `admin`.
+  It's never `owner` (400): owners are people, as a project's group roles never hold owner (D10).
+  Only an org owner links, unlinks or changes a link (the caller's rules must cover an owner's;
+  admins see the list), or roll's operator (never a scoped token of theirs). A person links only
+  a group they're in (as D11: otherwise an owner could learn any group's people by linking it),
+  and only a SCIM group (400 for roll's own). At most 50 links per org; a link that would take
+  the org past 5,000 members is 409 `limit`. `DELETE` unlinks (an owner too).
+- **Membership follows the group in its write.** Each SCIM `PUT`/`PATCH`/`DELETE` on a linked
+  group, a link made, changed or removed, and roll's own group writes settle the memberships of the
+  people they touch in the same `code_sql` write: a person in a linked group is a member (`org.join`),
+  and one no linked group holds any more, who wasn't invited, leaves through the org's leave path
+  (`org.remove` and `org.lost`, as a removal: their tokens confined to the org's projects are
+  revoked and their secrets leases end). Their next request is decided without the org, on every
+  node, because the session grant is read live. A person the org or they are at a limit for
+  (5,000 members, 100 orgs) is skipped and recorded (`org.join_skipped`), never a SCIM error.
+- **A membership keeps its source.** A row holds the role the person has (the highest of their own
+  and their linked groups') and their own role apart (`direct`), so the two never clobber each
+  other. A group never lowers a direct member's role and never changes a direct owner; when the
+  group drops them they keep exactly what they were given. Changing a member's role sets their own
+  (a group may keep them higher); accepting an invite while in through a group makes the invite's
+  role theirs. A member kept in by a group can't be removed and can't leave (403 `managed`): their
+  identity provider takes them out of the group, or an owner unlinks it.
+- roll's own admins stay outside SCIM: the provider never reaches an admin (docs/accounts.md,
+  "SCIM"), so a group never makes one a member.
 
 ### Transfer
 
@@ -235,7 +268,9 @@ is `apps/dashboard/src/lib/orgs-api.ts`: change it and this section together.
 
 ```
 OrgRole = "owner" | "admin" | "member"
-OrgMember = {org, user, handle, email? /* admins only */, role: OrgRole, added_by, added_at, inactive?: true}
+OrgMember = {org, user, handle, email? /* admins only */, role: OrgRole, added_by, added_at, inactive?: true,
+             direct: boolean /* invited or the maker, not only through via */, via?: {group, name, role}[]}
+OrgGroup = {org, group /* grp_… */, name, source /* scim:… */, role: "member" | "admin", members, added_by, added_at}
 OrgInvite = {id /* oin_… */, org, org_name, handle: string | null, email: string | null, role: OrgRole,
              state: "pending", created_by, created_at, expires_at}
 ```
@@ -248,13 +283,16 @@ OrgInvite = {id /* oin_… */, org, org_name, handle: string | null, email: stri
 | `PATCH /v1/orgs/{org} {name?, display_name?, base_repo_permission?, base_project_role?}` | `admin` | `Org` |
 | `DELETE /v1/orgs/{org}` | `delete` | 204; 409 `not_empty` |
 | `GET /v1/orgs/{org}/members` | `read` | `OrgMember[]` |
-| `PATCH /v1/orgs/{org}/members/{user} {role}` | `admin` | `OrgMember`; 403 past your role; 409 `last_owner` |
-| `DELETE /v1/orgs/{org}/members/{user}` | `admin` | 204; 409 `last_owner` |
-| `DELETE /v1/orgs/{org}/members/me` | `read` | 204: leave; 409 `last_owner` |
+| `PATCH /v1/orgs/{org}/members/{user} {role}` | `admin` | `OrgMember`: their own role, a linked group may keep them higher; 403 past your role; 409 `last_owner` |
+| `DELETE /v1/orgs/{org}/members/{user}` | `admin` | 204; 403 `managed` while a linked group keeps them; 409 `last_owner` |
+| `DELETE /v1/orgs/{org}/members/me` | `read` | 204: leave; 403 `managed` while a linked group keeps them; 409 `last_owner` |
 | `GET /v1/orgs/{org}/invites` | `admin` | `OrgInvite[]` |
 | `POST /v1/orgs/{org}/invites {handle | email, role}` | `admin` | 201 `OrgInvite & {url}` |
 | `DELETE /v1/orgs/{org}/invites/{invite}` | `admin` | 204 |
 | `POST /v1/orgs/{org}/invites/{invite}/resend` | `admin` | 201 `OrgInvite & {url}`: a fresh link, the old one revoked; 403 past your role |
+| `GET /v1/orgs/{org}/groups` | `admin` | `OrgGroup[]` |
+| `PUT /v1/orgs/{org}/groups/{group} {role}` | `admin`, and an owner's rules | `OrgGroup`; 400 `owner` or not a SCIM group; 403 not an owner, or not in the group; 404 no group; 409 `limit` |
+| `DELETE /v1/orgs/{org}/groups/{group}` | `admin`, and an owner's rules | 204; 403 not an owner; 404 not linked |
 | `GET /v1/org-invites` | a person's session only | `OrgInvite[]` for them |
 | `POST /v1/org-invites/{invite}/accept` | a person's session only | `OrgMember` |
 | `POST /v1/org-invites/{invite}/decline` | a person's session only | 204 |
@@ -294,7 +332,9 @@ orgs(id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, display_name TEXT NOT NULL,
      code_owner TEXT, base_repo TEXT NOT NULL DEFAULT 'read', base_project TEXT NOT NULL DEFAULT 'viewer',
      created_by TEXT NOT NULL, created_at INTEGER NOT NULL);
 org_names(name TEXT PRIMARY KEY, org_id TEXT NOT NULL);       -- old names, for redirects
-org_members(org_id, user_id, role, added_by, added_at, PRIMARY KEY (org_id, user_id));
+org_members(org_id, user_id, role, added_by, added_at, direct, PRIMARY KEY (org_id, user_id));
+  -- direct: NULL when it's role (invited, or the maker), 'none' when only linked groups hold them
+org_groups(org_id, group_id, role, added_by, added_at, PRIMARY KEY (org_id, group_id));
 org_invites(id, org_id, token_hash UNIQUE, user_id, email, role, state, created_by, created_at,
             expires_at, used_by, used_at);
 ```
@@ -305,7 +345,9 @@ roll code keeps an owner's old names in `owner_redirects(name_lower, owner_id)`.
 
 - **Teams**: groups of an org's members with roles on its repos and projects (members-v1-1.md's
   groups are the model).
-- **SSO and SCIM for an org**: roll accounts' SSO connections are server-wide today.
+- **SSO for an org**: roll accounts' SSO connections are server-wide today. SCIM for an org is its
+  linked groups ([Groups from an identity provider](#groups-from-an-identity-provider)): a
+  connection's groups are linked, not the connection itself.
 - **Billing**: plans and invoices are docs/billing.md; seats aren't planned.
 - **Outside collaborators** on one repo, and members' per-repo permissions.
 - A base permission lowered doesn't end secrets leases at once (a removal does, through `org.lost`);
@@ -313,13 +355,16 @@ roll code keeps an owner's old names in `owner_redirects(name_lower, owner_id)`.
 - A person's own `rlc_` code tokens don't carry their orgs; their roll tokens do.
 - Deleting an org leaves its code owner's review apps, host connections and billing rows; it
   refuses while repos remain, so those are empty in practice.
-- The CLI has no `resend` or move-out command yet; the API and the dashboard do both.
+- The CLI has no `resend`, move-out or group link command yet; the API and the dashboard do all three.
 
 ## In the dashboard
 
 - **The org's page** (`/<org>`, public): its members see Projects and People (members with their
   roles; Leave on their own row); its owners and admins see Settings: the profile, Members (roles
-  up to the viewer's own, `coversOrgRole`), Invitations (by handle or email; resend, revoke), Base
+  up to the viewer's own, `coversOrgRole`; "via" names a member's linked groups, and such a member
+  has no Remove), Invitations (by handle or email; resend, revoke), Groups from your identity
+  provider (owners link a SCIM group they're in as member or admin, change its role, unlink it;
+  admins see the list), Base
   permissions, Rename (the page 308s from the old name) and, for owners, Delete (typed, refused
   while it holds anything). `lib/orgs-seam.ts` decides the tabs; `GET /v1/code`'s `caller.orgs`
   says what a person reaches of each org's owner, so repo pages show their actions too.
