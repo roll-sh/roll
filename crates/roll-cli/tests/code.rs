@@ -1699,9 +1699,9 @@ async fn ci_runs_show_logs_rerun_and_usage() {
     e.ok(&["code", "owners", "create", "acme", "--org"]).await;
     e.ok(&["code", "create", "acme/api"]).await;
     e.write("roll.toml", "[checks.t]\nimage = \"busybox\"\nrun = \"true\"\n");
-    e.ok(&["code", "land", "acme/api", "--base", "main", "-m", "init", "roll.toml"]).await;
+    e.ok(&["land", "-R", "acme/api", "--base", "main", "-m", "init", "roll.toml"]).await;
     e.write("x.txt", "x\n");
-    e.ok(&["code", "change", "create", "acme/api", "-t", "x", "--base", "main", "x.txt"]).await;
+    e.ok(&["change", "create", "acme/api", "-t", "x", "--base", "main", "x.txt"]).await;
     let code = e._code.clone();
     let r = code.find_repo("acme", "api").unwrap();
     let c = code.db.change_by_number(&r.id, 1).unwrap().unwrap();
@@ -1741,7 +1741,7 @@ async fn ci_runner_commands_and_up() {
     e.ok(&["code", "owners", "create", "acme", "--org"]).await;
     e.ok(&["code", "create", "acme/api"]).await;
     e.write("roll.toml", "[checks.t]\nimage = \"busybox\"\nrun = \"echo built by $CI\"\n");
-    e.ok(&["code", "land", "acme/api", "--base", "main", "-m", "init", "roll.toml"]).await;
+    e.ok(&["land", "-R", "acme/api", "--base", "main", "-m", "init", "roll.toml"]).await;
     let reg = e.json(&["ci", "runner", "add", "acme", "box"]).await;
     let token = reg["token"].as_str().unwrap().to_string();
     assert!(token.starts_with("rlci_"), "{reg}");
@@ -1764,7 +1764,7 @@ async fn ci_runner_commands_and_up() {
     }
     assert!(online, "`roll ci runner up` never came online");
     e.write("x.txt", "x\n");
-    e.ok(&["code", "change", "create", "acme/api", "-t", "x", "--base", "main", "x.txt"]).await;
+    e.ok(&["change", "create", "acme/api", "-t", "x", "--base", "main", "x.txt"]).await;
     let code = e._code.clone();
     let r = code.find_repo("acme", "api").unwrap();
     let c = code.db.change_by_number(&r.id, 1).unwrap().unwrap();

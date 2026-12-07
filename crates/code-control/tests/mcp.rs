@@ -1802,6 +1802,7 @@ async fn ci_tools_map_onto_their_routes() {
     let job = code_control::ci::Job { repo: &r, settings: &settings, stage: code_control::ci::Stage::Change, cs, trusted: true, change: Some(&change), base: None, only: None, probe: false, changes: &[change.number], rerun: None };
     a.code.ci_check(&job, &FailsTwoLines, &|| true, &|_| {}).await.unwrap();
     a.code.set_runner(std::sync::Arc::new(FailsTwoLines));
+    a.bot("acme", "bot", &["acme/web"], root).await;
     let mut tokens = Vec::new();
     for name in ["me", "agent:bot"] {
         let (_, t) = a.req("POST", "/v1/code/owners/acme/tokens", Some(json!({ "name": name })), root).await;

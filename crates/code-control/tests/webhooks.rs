@@ -1042,14 +1042,12 @@ async fn every_event_is_the_same_on_the_stream_and_in_webhooks() {
     // said). bot_request = {action, bot, session, request: BotRequest}.
     let made = json!({ "handle": "helper", "provider": "claude", "home": { "kind": "sandbox" }, "instructions": "Help.", "access": [{ "repo": "acme/api", "level": "write" }] });
     a.ok("POST", "/v1/code/agents/acme/bots", Some(made)).await;
-    let session = a.ok("POST", "/v1/code/agents/acme/bots/helper/sessions", Some(json!({ "subject": { "kind": "chat" }, "message": "what's in a.txt?", "key": "k1" }))).await;
-    let sid = session["id"].as_str().unwrap().to_string();
+    let asked = a.ok("POST", "/v1/code/agents/acme/bots/helper/chat", Some(json!({ "message": "what's in a.txt?", "key": "k1" }))).await;
+    let sid = asked["session"].as_str().unwrap().to_string();
     let got = ev.next("bot").await;
     assert_eq!(keys(&got), ["action", "bot", "session", "turn"]);
     assert_eq!((got["action"].as_str(), got["session"]["id"].as_str(), got["bot"]["handle"].as_str()), (Some("session.opened"), Some(sid.as_str()), Some("helper")), "{got}");
     assert_eq!((got["turn"]["message"].as_str(), got["turn"]["state"].is_string(), got["session"]["subject"]["title"].as_str()), (Some(""), true, Some("Chat")), "{got}");
-    // Its own people see the chat by its first words.
-    assert_eq!(session["subject"]["title"].as_str(), Some("what's in a.txt?"), "{session}");
     let rid = "brq_parity";
     a.code
         .db
