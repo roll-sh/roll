@@ -491,7 +491,7 @@ fn apps_area(method: &str, path: &str) -> Area {
             "private-network" => "configure",
             "visitors" if read => "observe",
             "visitors" => "configure",
-            "variables" | "domains" | "forms" | "volume" | "config" => "configure",
+            "variables" | "domains" | "forms" | "volume" | "config" | "template" => "configure",
             _ => return Area::Unplaced,
         },
         ["services", "activity"] | ["events"] => "observe",
