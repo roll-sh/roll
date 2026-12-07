@@ -167,7 +167,7 @@ impl Apps {
         let mut failed = Vec::new();
         for e in envs.iter().filter(|e| e.active.is_some()) {
             let active = e.active.clone().unwrap_or_default();
-            match self.rollback(&svc.id, &e.name, &active, Some("roll".into()), true, true).await {
+            match self.rollback(&svc.id, &e.name, &active, Some("roll".into()), true, true, None).await {
                 Ok(d) => {
                     let (sid, en, did) = (svc.id.clone(), e.name.clone(), d.id.clone());
                     let _ = self.db(move |s| s.clear_hold_if(&sid, &en, &did)).await;
@@ -317,7 +317,7 @@ impl Apps {
     /// finish is finished by accepting it again, and answers what it answered; once they're
     /// done, accepting it again is a 409 as for any transfer that isn't pending. `who`: the same
     /// request, as roll secrets asks it: the service's link keys leave its old project's folders
-    /// as them before the write ([`Apps::leave_link_keys`]).
+    /// as them right after the write ([`Apps::leave_moved_link_keys`]).
     pub async fn accept_transfer(self: &Arc<Self>, tid: &str, grants: [Option<&roll_auth::Grant>; 2], who: crate::integrations::Asker<'_>, actor: Option<String>) -> Result<Value> {
         let t = tid.to_string();
         let t = self.db(move |s| s.transfer(&t)).await?;
@@ -367,10 +367,16 @@ impl Apps {
         let sid = svc.id.clone();
         let envs = self.db(move |s| s.environments(&sid)).await?;
         let secrets: Vec<String> = self.project_secrets(&svc, &envs).await.into_iter().collect();
-        // While its old project still stands for it (its home moves after the write).
-        let left_keys = self.leave_link_keys(&svc, who).await;
         let (t2, by, svc2) = (t.clone(), actor.clone(), svc.clone());
-        let done = self.db(move |s| s.accept_transfer(&Accept { id: &t2.id, by: by.as_deref(), service: &svc2.id, from: &svc2.project, to: &t2.to_project, name: &svc2.name, secrets: &secrets, left_keys: &left_keys })).await?;
+        let mut done = self.db(move |s| s.accept_transfer(&Accept { id: &t2.id, by: by.as_deref(), service: &svc2.id, from: &svc2.project, to: &t2.to_project, name: &svc2.name, secrets: &secrets })).await?;
+        // Its link keys out of the old project's folders only now that the move is in (a write
+        // refused above leaves them, and the credentials it runs on, as they were), and while that
+        // project still stands for it: its home moves with its card, in the after-steps.
+        let kept = self.leave_moved_link_keys(&svc.id, &svc.project, who).await;
+        if !kept.is_empty() {
+            let (tid, from, sid) = (t.id.clone(), svc.project.clone(), svc.id.clone());
+            done.answer = self.db(move |s| s.transfer_keys_left(&tid, &sid, &from, &kept)).await?;
+        }
         for holder in &done.holders {
             self.changed(holder);
         }

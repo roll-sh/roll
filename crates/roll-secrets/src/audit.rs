@@ -51,7 +51,59 @@ CREATE TABLE IF NOT EXISTS audit_heads (
     digest_at INTEGER NOT NULL,
     start_seq INTEGER NOT NULL
 ) WITHOUT ROWID;
+-- `GET …/audit` pages a project's rows newest first.
+CREATE INDEX IF NOT EXISTS audit_project_id ON audit (project_id, id);
+-- Each chained row's keys, written with the row (`append`): `GET …/audit?key=` reads one key's
+-- rows without scanning the project's.
+CREATE TABLE IF NOT EXISTS audit_key_rows (
+    project_id TEXT NOT NULL,
+    key TEXT NOT NULL,
+    row_seq INTEGER NOT NULL,
+    PRIMARY KEY (project_id, key, row_seq)
+) WITHOUT ROWID;
 ";
+
+/// Fill `audit_key_rows` from the chained rows written before it (a migration, once).
+pub(crate) fn backfill_key_rows(c: &Conn<'_>) -> code_sql::Result<()> {
+    let mut after = 0i64;
+    loop {
+        let rows: Vec<(i64, String, i64, String)> = c.query("SELECT id, project_id, seq, keys FROM audit WHERE id > ? AND seq IS NOT NULL AND keys <> '[]' ORDER BY id LIMIT 5000", [after], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        let Some(last) = rows.last().map(|r| r.0) else { return Ok(()) };
+        for (_, project, seq, keys) in &rows {
+            for key in from_json::<Vec<String>>(keys) {
+                c.execute("INSERT INTO audit_key_rows (project_id, key, row_seq) VALUES (?, ?, ?) ON CONFLICT (project_id, key, row_seq) DO NOTHING", params![project, key, seq])?;
+            }
+        }
+        after = last;
+    }
+}
+
+/// A new project's head, MACed, before its first row: from then on a missing head is a break
+/// ([`append`] won't start another, `verify` reports it).
+pub(crate) fn start_head(c: &Conn<'_>, mac: &Keyring, project: &str, now: i64) -> Result<()> {
+    let tag = mac.audit_mac(&head_msg(project, 0, "", 1));
+    c.execute("INSERT INTO audit_heads (project_id, seq, hash, at, digest_seq, digest_at, start_seq, mac, event_seq) VALUES (?, 0, '', ?, 0, 0, 1, ?, 0) ON CONFLICT (project_id) DO NOTHING", params![project, now, tag])?;
+    Ok(())
+}
+
+/// A head for every project from before heads were made with the project (a migration, once, at
+/// the first start with the deployment key): deleted ones' logs are closed, and any without rows
+/// starts empty. A project with rows but no head (one whose rows were all unchained) starts its
+/// chain where it is.
+pub(crate) fn head_every_project(c: &Conn<'_>, mac: &Keyring) -> Result<()> {
+    let now = code_sql::now_ms();
+    let missing: Vec<String> = c.query("SELECT project_id FROM projects p WHERE closed_at IS NULL AND NOT EXISTS (SELECT 1 FROM audit_heads h WHERE h.project_id = p.project_id)", (), |r| r.get(0))?;
+    for project in missing {
+        start_head(c, mac, &project, now)?;
+    }
+    Ok(())
+}
+
+/// Whether `project` already has a log a missing head would hide: changes, or chained rows.
+fn has_history(c: &Conn<'_>, project: &str) -> Result<bool> {
+    let changes: i64 = c.query_row("SELECT COALESCE(MAX(seq), 0) FROM projects WHERE project_id = ?", [project], |r| r.get(0))?;
+    Ok(changes > 0 || c.query_row("SELECT 1 FROM audit WHERE project_id = ? AND seq IS NOT NULL LIMIT 1", [project], |r| r.get::<_, i64>(0)).optional()?.is_some())
+}
 
 /// What the head's MAC covers ([`Keyring::audit_mac`]): the project, the chain's last row and its
 /// hash, and where the log starts. A database writer can recompute every hash, but without the
@@ -178,14 +230,25 @@ fn append(c: &Conn<'_>, mac: &Keyring, project: &str, entries: &[New], start: Op
     let (last, prev, was_start, tag) = match take(c)? {
         Some(h) => h,
         None => {
-            // The project's first chained row: older rows stay unchained.
+            // Heads are made with their project: one gone from a project with history was
+            // deleted outside roll, with or without its rows, and the log doesn't start again as
+            // a new one. (A project an older node made gets its head with its first row.)
+            if has_history(c, project)? {
+                tracing::error!(project, "the audit log's head is gone from a project with history (deleted in the database): nothing is written to it");
+                return Err(Error::Internal(format!("{project}'s audit log has no head but has history: it was deleted outside roll, and roll won't start a new log over it")));
+            }
             let tag = mac.audit_mac(&head_msg(project, 0, "", 1));
-            c.execute("INSERT OR IGNORE INTO audit_heads (project_id, seq, hash, at, digest_seq, digest_at, start_seq, mac) VALUES (?, 0, '', ?, 0, 0, 1, ?)", params![project, at, tag])?;
+            c.execute("INSERT OR IGNORE INTO audit_heads (project_id, seq, hash, at, digest_seq, digest_at, start_seq, mac, event_seq) VALUES (?, 0, '', ?, 0, 0, 1, ?, 0)", params![project, at, tag])?;
             take(c)?.ok_or_else(|| Error::Internal("the audit chain's head vanished".into()))?
         }
     };
     let first = last - n + 1;
     let intact = tag.is_some_and(|t| mac.audit_mac_ok(&head_msg(project, first - 1, &prev, was_start), &t));
+    // A head MACed under a deployment key this node lacks (another node's, mid-rotation) isn't
+    // broken: the write fails here, and the head stays as it was, for a node with that key.
+    if !intact && !crate::unseal::recorded_is_ours(c, mac)? {
+        return Err(Error::Unavailable(format!("{project}'s audit log was last written under a deployment key this node doesn't have (the store's recorded key isn't {} or its previous one): give it ROLL_SECRET_KEY and ROLL_SECRET_KEY_PREVIOUS as the other nodes have them", mac.current_id())));
+    }
     if !intact {
         tracing::warn!(project, "the audit chain's head isn't one roll wrote (changed in the database): it stays broken and unsigned");
     }
@@ -209,6 +272,9 @@ fn append(c: &Conn<'_>, mac: &Keyring, project: &str, entries: &[New], start: Op
         v.as_deref().map_or(Null, Text)
     }
     let tag = intact.then(|| mac.audit_mac(&head_msg(project, last, &hash, start)));
+    // The newest row that carries an event (`event_seq`): what a subscription waits on
+    // (notifications.rs), so reads alone don't make every one due.
+    let event_seq = linked.iter().rev().find(|l| l.4.is_some()).and_then(|l| l.0.seq);
     let rows = linked
         .iter()
         .map(|(e, hash, keys, approval, kind, data, personal_of)| {
@@ -216,9 +282,11 @@ fn append(c: &Conn<'_>, mac: &Keyring, project: &str, entries: &[New], start: Op
             vec![Text(project), Int(e.seq.unwrap_or(0)), Text(hash), Int(e.at), Text(&e.actor), Text(&e.action), opt(&e.environment), opt(&e.path), Text(keys), Text(&e.summary), opt(&e.ip), opt(approval), opt(&e.digest), kind, opt(data), opt(personal_of), if e.as_operator { Int(1) } else { Null }]
         })
         .collect();
+    let keyed = linked.iter().flat_map(|(e, ..)| e.keys.iter().map(move |k| vec![Text(project), Text(k.as_str()), Int(e.seq.unwrap_or(0))])).collect();
     c.execute_pipeline(&[
         ("INSERT INTO audit (project_id, seq, hash, at, actor, action, env, path, keys, summary, ip, approval, digest, event, event_data, personal_of, as_operator) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", rows),
-        ("UPDATE audit_heads SET hash = ?, start_seq = ?, mac = ? WHERE project_id = ?", vec![vec![Text(&hash), Int(start), opt(&tag), Text(project)]]),
+        ("INSERT INTO audit_key_rows (project_id, key, row_seq) VALUES (?, ?, ?) ON CONFLICT (project_id, key, row_seq) DO NOTHING", keyed),
+        ("UPDATE audit_heads SET hash = ?, start_seq = ?, mac = ?, event_seq = COALESCE(?, event_seq) WHERE project_id = ?", vec![vec![Text(&hash), Int(start), opt(&tag), event_seq.map_or(Null, Int), Text(project)]]),
     ])?;
     Ok(last)
 }
@@ -281,11 +349,39 @@ impl Secrets {
     /// [`Secrets::audit_now`] with the row's event for the feed (events.rs).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn audit_now_event(&self, project: &str, caller: &Caller, action: &str, env: Option<&str>, path: Option<&str>, keys: &[String], summary: &str, event: Option<Event>) {
-        let res = self.db.now_ms().map_err(crate::Error::from).and_then(|now| self.keys().map(|mac| (now, mac)));
-        let res = res.map_err(|e| e.to_string()).and_then(|(now, mac)| self.record_batched(project, mac, (entry(caller, action, env, path, keys, summary, now), event, None)));
-        if let Err(e) = res {
+        if let Err(e) = self.try_audit(project, caller, action, env, path, keys, summary, event) {
             tracing::error!(project, action, "recording an audit row failed: {e}");
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_audit(&self, project: &str, caller: &Caller, action: &str, env: Option<&str>, path: Option<&str>, keys: &[String], summary: &str, event: Option<Event>) -> std::result::Result<(), String> {
+        let res = self.db.now_ms().map_err(crate::Error::from).and_then(|now| self.keys().map(|mac| (now, mac)));
+        res.map_err(|e| e.to_string()).and_then(|(now, mac)| self.record_batched(project, mac, (entry(caller, action, env, path, keys, summary, now), event, None)))
+    }
+
+    /// Record a read of values (a reveal, an export, a resolve, a backup) before it answers. By
+    /// default as [`Secrets::audit_now`]: a row that can't be written is logged and the read goes
+    /// on. With `ROLL_SECRETS_AUDIT_REQUIRED` ([`Secrets::set_audit_required`]) the read answers
+    /// only once its row is committed, else 503, as Vault refuses a request no audit device logs.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn audit_read(&self, project: &str, caller: &Caller, action: &str, env: Option<&str>, path: Option<&str>, keys: &[String], summary: &str) -> Result<()> {
+        match self.try_audit(project, caller, action, env, path, keys, summary, None) {
+            Ok(()) => Ok(()),
+            Err(e) if self.audit_required.load(std::sync::atomic::Ordering::Relaxed) => {
+                tracing::error!(project, action, "recording an audit row failed, so the read is refused (ROLL_SECRETS_AUDIT_REQUIRED): {e}");
+                Err(Error::Unavailable("the read's audit row couldn't be written, and this deployment answers no read it can't audit (ROLL_SECRETS_AUDIT_REQUIRED): try again".into()))
+            }
+            Err(e) => {
+                tracing::error!(project, action, "recording an audit row failed: {e}");
+                Ok(())
+            }
+        }
+    }
+
+    /// `ROLL_SECRETS_AUDIT_REQUIRED`: whether reads of values answer only once audited.
+    pub fn set_audit_required(&self, on: bool) {
+        self.audit_required.store(on, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Record `row` with whatever else is waiting for `project` ([`Recorder`]): written by this
@@ -357,8 +453,15 @@ impl Secrets {
         self.project(project)?;
         let limit = f.limit.unwrap_or(if f.format.is_some() { 10_000 } else { 100 }).clamp(1, 10_000);
         // Conditions only for the filters given: Postgres can't type `? IS NULL` parameters.
-        let mut sql = format!("SELECT {COLUMNS} FROM audit WHERE project_id = ? AND id < ?");
-        let mut args: Vec<code_sql::Value> = vec![code_sql::Value::Text(project.into()), code_sql::Value::Int(f.before.unwrap_or(i64::MAX))];
+        // One key's rows through `audit_key_rows`, newest first, so a key filter doesn't walk the
+        // project's rows (rows from before the chain began carry no seq, and aren't found by key).
+        let (mut sql, mut args): (String, Vec<code_sql::Value>) = match &f.key {
+            Some(k) => (
+                format!("SELECT {COLUMNS} FROM audit_key_rows k JOIN audit ON audit.project_id = k.project_id AND audit.seq = k.row_seq WHERE k.project_id = ? AND k.key = ? AND id < ?"),
+                vec![code_sql::Value::Text(project.into()), code_sql::Value::Text(k.clone()), code_sql::Value::Int(f.before.unwrap_or(i64::MAX))],
+            ),
+            None => (format!("SELECT {COLUMNS} FROM audit WHERE project_id = ? AND id < ?"), vec![code_sql::Value::Text(project.into()), code_sql::Value::Int(f.before.unwrap_or(i64::MAX))]),
+        };
         let mut cond = |clause: &str, v: Option<String>| {
             if let Some(v) = v {
                 sql.push_str(clause);
@@ -368,7 +471,6 @@ impl Secrets {
         cond(" AND env = ?", f.env.clone());
         cond(" AND actor = ?", f.actor.clone());
         cond(" AND action LIKE ?", f.action.as_ref().map(|a| format!("{a}%")));
-        cond(" AND keys LIKE ?", f.key.as_ref().map(|k| format!("%\"{k}\"%")));
         cond(" AND action <> ?", (f.digests == Some(false)).then(|| chain::DIGEST.to_string()));
         if let Some(since) = f.since {
             sql.push_str(" AND at >= ?");
@@ -398,7 +500,7 @@ impl Secrets {
                 args.push(code_sql::Value::Text(a.into()));
             }
         }
-        sql.push_str(" ORDER BY id DESC LIMIT ?");
+        sql.push_str(if f.key.is_some() { " ORDER BY k.row_seq DESC LIMIT ?" } else { " ORDER BY id DESC LIMIT ?" });
         args.push(code_sql::Value::Int(limit));
         let rows = self.db.read(|c| c.query(&sql, &args, row))?;
         // A token limited to some environments sees only their rows.
@@ -466,6 +568,10 @@ impl Secrets {
             } else if walked == seq && walk.last_hash() != Some(hash.as_str()) {
                 walk.broken(Some(seq), "rewritten", format!("the log through #{seq} isn't the one roll wrote"));
             }
+        } else if self.db.read(|c| has_history(c, project))? {
+            // Every project's head is made with it: none, with changes or chained rows, is a log
+            // deleted outside roll (rows and head), which would otherwise read as new.
+            walk.broken(None, "head", "the chain's head is gone: the log was deleted outside roll".into());
         }
         // Rows from before the chain began have no hash; one written after it began was added
         // outside roll (or by a node still running an older roll).
@@ -536,7 +642,7 @@ impl Secrets {
         self.db.write(|c| c.execute("DELETE FROM audit WHERE seq IS NULL AND at < ?", [cutoff]))?;
         let due: Vec<String> = self.db.read(|c| {
             c.query(
-                "SELECT h.project_id FROM audit_heads h WHERE (h.digest_at <= ?
+                "SELECT h.project_id FROM audit_heads h WHERE h.seq > 0 AND (h.digest_at <= ?
                  OR EXISTS (SELECT 1 FROM audit a WHERE a.project_id = h.project_id AND a.action = ? AND a.at < ? AND a.seq > h.start_seq))
                  AND NOT EXISTS (SELECT 1 FROM projects p WHERE p.project_id = h.project_id AND p.closed_at IS NOT NULL) LIMIT 500",
                 params![now - chain::DIGEST_EVERY_MS, chain::DIGEST, cutoff],
@@ -609,6 +715,7 @@ pub(crate) fn write_digest(c: &Conn<'_>, mac: &Keyring, project: &str, now: i64,
     let start = match cut {
         Some(at) => {
             c.execute("DELETE FROM audit WHERE project_id = ? AND seq < ?", params![project, at])?;
+            c.execute("DELETE FROM audit_key_rows WHERE project_id = ? AND row_seq < ?", params![project, at])?;
             at
         }
         None => start,

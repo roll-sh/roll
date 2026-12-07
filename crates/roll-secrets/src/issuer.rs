@@ -273,6 +273,7 @@ fn signing_key(db: &Db, keys: &Keyring) -> Result<(String, zeroize::Zeroizing<Ve
         }
         return Ok((r.kid, der));
     }
+    crate::audit_key::refuse_to_mint(db, keys)?;
     let (row, der) = new_key(keys, now)?;
     db.write(|c| insert(c, &row, now))?;
     Ok((row.kid, der))
@@ -352,13 +353,14 @@ pub(crate) fn jwks(db: &Db, keys: &Keyring, checked: &Checked) -> Result<Json> {
     Ok(json!({ "keys": live }))
 }
 
-/// Reseal every signing key's data key with the current deployment key; how many still need the
-/// previous one (health's `resealed`).
-pub(crate) fn reseal(db: &Db, keys: &Keyring) -> Result<usize> {
+/// Reseal every signing key's data key with the current deployment key (with `write`: the sweeper;
+/// health only counts); how many still need the previous one (health's `resealed`).
+pub(crate) fn reseal(db: &Db, keys: &Keyring, write: bool) -> Result<usize> {
     let rows: Vec<(String, String)> = db.read(|c| c.query("SELECT kid, sealed_dek FROM oidc_keys", (), |r| Ok((r.get(0)?, r.get(1)?))))?;
     let mut old = 0;
     for (kid, sealed) in rows {
         match keys.open_dek(&dek_owner(&kid), &sealed) {
+            Ok((_, Some(_))) if !write => old += 1,
             Ok((_, Some(new))) => {
                 db.write(|c| c.execute("UPDATE oidc_keys SET sealed_dek = ? WHERE kid = ? AND sealed_dek = ?", [new.as_str(), kid.as_str(), sealed.as_str()]))?;
             }

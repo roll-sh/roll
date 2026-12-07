@@ -1,8 +1,13 @@
 //! Sessions kept without a note (docs/previews.md, "Sessions kept without a note"): a team
 //! visitor's session replay, kept when their page hit an error, a failed request or a rage click
-//! (or a small sample), read by whoever reads the preview's notes.
+//! (or a small sample), read by whoever reads the preview's notes, one preview's at a time or a
+//! project's in one list. Each carries a timeline: its page's errors, as the recorder heard them,
+//! and its visitor's failed or slow requests through roll, as a note carries its own.
 
 use super::*;
+
+/// The most people a project's list of sessions names for its filter.
+pub const PEOPLE_LISTED: usize = 100;
 
 /// A kept session's recording as it's read ([`Engine::session_recording`]).
 pub struct SessionRecording {
@@ -33,9 +38,14 @@ impl Engine {
     /// Only a signed-in person's (`user`: the runtime let them in by a live team session;
     /// `visitor`: their visit, counted as a note's uploads are), only while
     /// [`Engine::session_days`] says so, read and cleaned as a note's
-    /// ([`crate::recording::clean`]) and kept sealed within the caps. Its id, or `None` where
-    /// none is kept.
-    pub async fn keep_session(&self, id: &str, user: &str, visitor: &str, service: &str, why: &str, bytes: Vec<u8>) -> Result<Option<String>> {
+    /// ([`crate::recording::clean`]) and kept sealed within the caps. Its timeline: the page's
+    /// errors in it, and the visitor's own requests through roll (`lines`, newest first, as the
+    /// proxy kept them; `received`: when the page sent it, ms) that failed or were slow, each a
+    /// note's request line ([`crate::notes::note_requests`]) masked as a note's are; errors'
+    /// words masked too, and neither kept when the masks can't be read
+    /// ([`crate::recording::session_log`]). Its id, or `None` where none is kept.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn keep_session(&self, id: &str, user: &str, visitor: &str, service: &str, why: &str, bytes: Vec<u8>, lines: Vec<crate::RequestLine>, received: i64) -> Result<Option<String>> {
         let r = self.store.row(id)?;
         if self.session_days(&r)?.is_none() {
             return Ok(None);
@@ -44,12 +54,26 @@ impl Engine {
         let origin = self.service_origin(id, service)?;
         let handle = self.store.visit_handle(id, user)?;
         let canvas = self.store.settings(&r.project_id)?.replay_canvas;
+        let masks = self.masks(id).await.ok();
+        let lines: Vec<crate::RequestLine> = match &masks {
+            Some(m) => crate::notes::note_requests(lines.into_iter().filter(crate::recording::worth_a_line))
+                .into_iter()
+                .map(|mut l| {
+                    l.path = code_control::ci::mask(&l.path, m);
+                    l.trace = None;
+                    l
+                })
+                .collect(),
+            None => Vec::new(),
+        };
         let (store, id, service, user, why) = (self.store.clone(), id.to_string(), service.to_string(), user.to_string(), why.to_string());
         tokio::task::spawn_blocking(move || {
             let json = crate::recording::clean(&bytes, Some(&origin), canvas).map_err(Error::BadRequest)?;
+            let json = crate::recording::session_log(&json, masks.as_deref(), &lines, received);
             let (path, ms) = crate::recording::summary(&json);
+            let log = crate::recording::log_summary(&json);
             let why = crate::recording::reasons(&why);
-            let k = crate::store::NewSession { preview: &id, project: &r.project_id, user: &user, handle: &handle, service: &service, path: &path, why: &why, ms };
+            let k = crate::store::NewSession { preview: &id, project: &r.project_id, user: &user, handle: &handle, service: &service, path: &path, why: &why, ms, log: &log };
             store.keep_session(&k, &json)
         })
         .await
@@ -66,6 +90,47 @@ impl Engine {
     pub fn sessions(&self, id: &str) -> Result<Vec<crate::Session>> {
         let r = self.store.row(id)?;
         self.store.sessions(id, self.sessions_since(&r)?)
+    }
+
+    /// `GET …/projects/{project}/sessions`: the project's kept sessions on `rows` (the previews the
+    /// caller reads, each asked as a preview's notes are), newest first, past the project's days,
+    /// that pass `f` and whose page or errors hold `q` (any case), `limit` of them; where the next
+    /// page starts (`None`: the last); and the people they're of (on those previews, at most
+    /// [`PEOPLE_LISTED`]).
+    pub fn project_sessions(&self, project: &str, rows: &[Row], mut f: crate::store::SessionFilter, q: &str, limit: usize) -> Result<(Vec<crate::ProjectSession>, Option<String>, Vec<String>)> {
+        let days = self.store.settings(project)?.sessions.days;
+        let since = self.store.now_ms()? - crate::store::days_ms(days);
+        f.since = f.since.max(since);
+        let readable: std::collections::HashMap<&str, &Row> = rows.iter().filter(|r| r.project_id == project && r.desired != crate::Desired::Deleted).map(|r| (r.id.as_str(), r)).collect();
+        let q = q.to_lowercase();
+        let (mut out, mut more) = (Vec::new(), false);
+        for row in self.store.project_sessions(project, &f)? {
+            let Some(r) = readable.get(row.preview.as_str()) else { continue };
+            let log = self.store.session_log(&row);
+            if !q.is_empty() && !row.session.path.to_lowercase().contains(&q) && !log.errors.iter().any(|e| e.to_lowercase().contains(&q)) {
+                continue;
+            }
+            if out.len() == limit {
+                more = true;
+                break;
+            }
+            out.push(crate::ProjectSession {
+                preview: r.id.clone(),
+                title: r.title.clone(),
+                change: r.change_id.clone(),
+                branch: r.branch.clone(),
+                number: r.number,
+                github_pr: r.github_pr,
+                error: log.errors.first().cloned(),
+                errors: log.errors.len(),
+                requests: log.requests,
+                outside: !r.trusted,
+                session: row.session,
+            });
+        }
+        let next = if more { out.last().map(|s| crate::notes::cursor(s.session.at, &s.session.id)) } else { None };
+        let people: std::collections::BTreeSet<String> = self.store.session_people(project, since)?.into_iter().filter(|(p, _)| readable.contains_key(p.as_str())).map(|(_, h)| h).collect();
+        Ok((out, next, people.into_iter().take(PEOPLE_LISTED).collect()))
     }
 
     /// `GET …/sessions/{session}`: a kept session's recording and the origin of its page's service

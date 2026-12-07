@@ -76,7 +76,7 @@ impl Apps {
                 let (sid, en) = (s.clone(), e.clone());
                 let active = this.db(move |st| st.environment(&sid, &en)).await.ok().and_then(|r| r.active);
                 let done = match active {
-                    Some(a) => this.rollback(&s, &e, &a, Some("roll".into()), true, false).await.map(|_| ()),
+                    Some(a) => this.rollback(&s, &e, &a, Some("roll".into()), true, false, None).await.map(|_| ()),
                     None => Ok(()),
                 };
                 match done {

@@ -5,7 +5,7 @@ import { changeHref, changesetHref, runHref } from "@/components/repo/paths";
 import { codeApi, type Change, type Run } from "@/lib/code-api";
 import { type CheckRow } from "@/lib/ci";
 import { followLog, type FollowState } from "@/lib/ci-follow";
-import { LogText } from "@/lib/ci-log";
+import { LogText, safeHref } from "@/lib/ci-log";
 import {
   actionRefusal,
   decisionWords,
@@ -211,6 +211,8 @@ export function ChangeChecks({ change, rows, required = [], gated = true, writer
         const ms = run ? runDuration(run) : null;
         const failed = !!run?.outcome && failedKinds.has(run.outcome.kind);
         const showTail = failed && run!.log.bytes > 0 && tails++ < 3;
+        // An outside reporter's link: only ever an http(s) one.
+        const link = row.url ? safeHref(row.url) : null;
         return (
           <li key={row.name} className="py-2.5">
             <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
@@ -234,8 +236,8 @@ export function ChangeChecks({ change, rows, required = [], gated = true, writer
                   </span>
                 )
               )}
-              {row.url && !run && (
-                <a href={row.url} target="_blank" rel="noopener noreferrer" className="text-subtle hover:text-fg" aria-label={`Open ${row.name}`}>
+              {link && !run && (
+                <a href={link} target="_blank" rel="noopener noreferrer" className="text-subtle hover:text-fg" aria-label={`Open ${row.name}`}>
                   <ExternalLink className="size-3.5" />
                 </a>
               )}
@@ -359,7 +361,7 @@ function LogStatus({ state, run }: { state: FollowState | null; run: Run }) {
   return (
     <span className="flex flex-wrap items-center gap-x-3 gap-y-1">
       <span>The log ended.</span>
-      {end.incomplete && <span className="text-danger">It is incomplete: object storage refused its end, so it stops short of what the job printed.</span>}
+      {end.incomplete && <span className="text-danger">It stops short of what the job printed{run.log.short_why ? `: ${run.log.short_why}` : ""}.</span>}
       {end.cut && <span className="text-muted">It was cut at its 16 MiB cap; the job went on, and the end of its output is in the run&apos;s summary below.</span>}
     </span>
   );
@@ -545,7 +547,7 @@ export function RunPage({ initial, writer, now, onRerun }: { initial: Run; write
             <Fact label="Log">
               <span className="font-mono tabular-nums">{(run.log.bytes / 1024).toLocaleString("en-US", { maximumFractionDigits: 1 })} KiB</span>
               {run.log.cut && <span className="text-muted"> · cut at its cap</span>}
-              {run.log.incomplete && <span className="text-danger"> · incomplete</span>}
+              {run.log.incomplete && <span className="text-danger" title={run.log.short_why ?? undefined}> · incomplete</span>}
             </Fact>
           </dl>
           <section className="rounded-xl border border-line bg-panel px-4 py-3">

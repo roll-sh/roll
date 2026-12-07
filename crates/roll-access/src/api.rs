@@ -25,6 +25,7 @@ pub fn router(access: Arc<Access>) -> Router {
         .route("/v1/access/simulate", post(crate::simulate::route))
         .route("/v1/access/tokens", get(list).post(create))
         .route("/v1/access/tokens/revoke", post(revoke_many))
+        .route("/v1/access/people/{user}/revoke", post(revoke_person))
         .route("/v1/access/tokens/{id}", get(get_one).patch(update).delete(revoke))
         .route("/v1/access/tokens/{id}/rotate", post(rotate))
         .route("/v1/access/tokens/{id}/suspend", post(crate::sponsors::suspend))
@@ -460,15 +461,74 @@ async fn check_held(a: &Arc<Access>, ext: &Extensions, c: &Check, held: &crate::
     Ok(Json(a.decide_held(held, req, at, with).await?.json()))
 }
 
-/// Grants, newest first, each with its last day's requests (`activity`: allowed, denied, asked).
-/// `GET /v1/access/tokens?product=&resource=`: only the tokens made for one product resource.
+/// `GET /v1/access/tokens`: a page of grants, newest first (docs/permissions.md, "Listing tokens").
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ListFilter {
+    /// Only the tokens made for one product (and with `resource`, one of its resources).
     product: Option<String>,
     resource: Option<String>,
-    /// `workload`: the workload tokens instead (the latest 500).
+    /// `workload`: the workload tokens instead.
     kind: Option<String>,
+    /// Rows in the page (500 when absent, at most [`crate::store::LIST_LIMIT_MAX`]).
+    limit: Option<usize>,
+    /// The previous page's `next`.
+    after: Option<String>,
+    /// A substring of the name, id or hint.
+    q: Option<String>,
+    /// Only this person's (`usr_…`): People's "Tokens and connections".
+    user: Option<String>,
+    /// `live`, `suspended`, `revoked` or `expired`, or several joined by commas.
+    status: Option<String>,
+    /// Exactly this hint (`rlt_…a1b2`): a pasted token's, never the token.
+    hint: Option<String>,
+}
+
+impl ListFilter {
+    fn query(&self, viewer: Option<String>) -> crate::Result<crate::store::ListQuery> {
+        use crate::store::{Cursor, LIST_LIMIT, LIST_LIMIT_MAX, Status};
+        if self.resource.is_some() && self.product.is_none() {
+            return Err(Error::BadRequest("resource needs product".into()));
+        }
+        let workloads = match self.kind.as_deref() {
+            None => false,
+            Some("workload") => true,
+            Some(k) => return Err(Error::BadRequest(format!("kind {k:?}: only workload"))),
+        };
+        let limit = self.limit.unwrap_or(LIST_LIMIT);
+        if !(1..=LIST_LIMIT_MAX).contains(&limit) {
+            return Err(Error::BadRequest(format!("limit is 1 to {LIST_LIMIT_MAX}")));
+        }
+        let after = match self.after.as_deref() {
+            None => None,
+            Some(a) => Some(Cursor::decode(a).ok_or_else(|| Error::BadRequest("after: not a cursor this list gave".into()))?),
+        };
+        let statuses = match self.status.as_deref() {
+            None => Vec::new(),
+            Some(s) => s
+                .split(',')
+                .map(|w| Status::parse(w.trim()).ok_or_else(|| Error::BadRequest(format!("status {w:?}: live, suspended, revoked or expired"))))
+                .collect::<crate::Result<Vec<_>>>()?,
+        };
+        // A pasted secret is never sent here: the caller turns it into its hint first.
+        // A cut-off paste, or one whose checksum fails, is still most of a secret: refuse any run of 12
+        // or more key characters after a prefix (a hint is `rlt_…a1b2`, so never matches).
+        if [&self.hint, &self.q].into_iter().flatten().any(|t| !crate::find_secrets(t).is_empty() || secret_fragment(t)) {
+            return Err(Error::BadRequest("send a token's hint (rlt_…a1b2), never the token".into()));
+        }
+        Ok(crate::store::ListQuery {
+            workloads,
+            viewer,
+            user: self.user.clone(),
+            q: self.q.clone(),
+            hint: self.hint.clone(),
+            statuses,
+            product: self.product.clone(),
+            resource: self.resource.clone(),
+            after,
+            limit,
+        })
+    }
 }
 
 /// Whether a rule of `g`'s is about `product` (by name, not `*`) and, with `resource`, names it
@@ -489,22 +549,23 @@ fn made_for(g: &crate::store::Grant, product: &str, resource: Option<&str>) -> b
     })
 }
 
-/// A user sees their own.
+/// A page of the grants `who` sees, each with its last 24 hours' requests (`activity`: allowed,
+/// denied, asked): `{tokens, next}`. A user sees their own and those they sponsor.
 async fn list(State(a): S, ext: Extensions, Query(f): Query<ListFilter>) -> crate::Result<Json<Value>> {
-    if f.resource.is_some() && f.product.is_none() {
-        return Err(Error::BadRequest("resource needs product".into()));
-    }
     let who = who(&a, &ext)?;
-    let workloads = match f.kind.as_deref() {
-        None => false,
-        Some("workload") => true,
-        Some(k) => return Err(Error::BadRequest(format!("kind {k:?}: only workload"))),
-    };
-    let mine = who.mine().map(str::to_string);
-    let (grants, activity) = blocking(a, move |a| Ok((if workloads { a.store.workloads(500, mine.as_deref())? } else { a.store.list()? }, a.store.activity()?))).await?;
+    let q = f.query(who.mine().map(str::to_string))?;
+    let now = code_sql::now_ms();
+    let (grants, more, activity) = blocking(a, move |a| {
+        let (grants, more) = a.store.grants_page(&q, now)?;
+        let ids: Vec<String> = grants.iter().map(|g| g.id.clone()).collect();
+        Ok((grants, more, a.store.activity(&ids, now)?))
+    })
+    .await?;
+    let next = more.then(|| grants.last().map(|g| crate::store::Cursor::of(g).encode())).flatten();
     let out: Vec<Value> = grants
         .into_iter()
         .filter(|g| sees(&who, g))
+        // `grant_names` narrowed it; a rule's own resources decide (an approval's rule doesn't).
         .filter(|g| f.product.as_deref().is_none_or(|p| made_for(g, p, f.resource.as_deref())))
         .map(|g| {
             let (allowed, denied, asked) = activity.get(&g.id).copied().unwrap_or_default();
@@ -513,7 +574,7 @@ async fn list(State(a): S, ext: Extensions, Query(f): Query<ListFilter>) -> crat
             v
         })
         .collect();
-    Ok(Json(json!(out)))
+    Ok(Json(json!({ "tokens": out, "next": next })))
 }
 
 async fn get_one(State(a): S, ext: Extensions, Path(id): Path<String>) -> crate::Result<Json<Value>> {
@@ -531,25 +592,47 @@ async fn get_one(State(a): S, ext: Extensions, Path(id): Path<String>) -> crate:
     Ok(Json(v))
 }
 
-/// Tokens checked for this many at most for a narrower tighten proposal (an audit query each).
-const CHECKUP_TIGHTEN: usize = 200;
-
-/// The access checkup: the live tokens that need attention, each with its findings and fixes.
+/// The access checkup: the live tokens that need attention, each with its findings and fixes, and
+/// when the stored ones were worked out (`computed_at`).
 async fn checkup(State(a): S, ext: Extensions) -> crate::Result<Json<Value>> {
     // A person's checkup is of their own tokens.
     let who = who(&a, &ext)?;
-    let out = blocking(a, move |a| checkup_rows(a, &who)).await?;
-    Ok(Json(json!(out)))
+    let found = blocking(a.clone(), move |a| checkup_rows(a, &who)).await?;
+    // No scan has run yet (the first answer after an upgrade): one node works the stored findings
+    // out in the background (claimed for ten minutes), and until then the answer is the live ones.
+    if !found.scanned {
+        tokio::task::spawn_blocking(move || {
+            let first = a.store.claim_alert("checkup_first", code_sql::now_ms(), 10 * 60_000).and_then(|claimed| if claimed { a.checkup_scan() } else { Ok(()) });
+            if let Err(e) = first {
+                tracing::warn!(error = %e, "working out the checkup's first findings");
+            }
+        });
+    }
+    Ok(Json(json!({ "computed_at": found.computed_at, "tokens": found.rows })))
+}
+
+/// The checkup as someone sees it ([`checkup_rows`]).
+pub(crate) struct CheckupRows {
+    /// The live tokens that need attention, each with its findings.
+    pub rows: Vec<Value>,
+    /// The oldest stored check of the tokens `who` sees (listed or not: a token left out was
+    /// checked too); `None` when none of them has been checked yet.
+    pub computed_at: Option<i64>,
+    /// A scan has run (on any node).
+    pub scanned: bool,
 }
 
 /// The checkup's rows as `who` sees them (the route's, and the hourly scan's as the operator).
-pub(crate) fn checkup_rows(a: &Access, who: &Who) -> crate::Result<Vec<Value>> {
+/// Everything but `narrower` is read live from the grants and two counts; `narrower` (an audit
+/// query per token) is the token's last stored check ([`Access::checkup_scan`]), when it's still
+/// live with the rules it was checked with.
+pub(crate) fn checkup_rows(a: &Access, who: &Who) -> crate::Result<CheckupRows> {
     let policy = a.policy_now();
     let now = code_sql::now_ms();
     let counts = a.store.network_counts()?;
     let machines: std::collections::HashMap<String, crate::store::ListedClient> = a.store.machine_clients()?.into_iter().map(|c| (c.grant_id.clone(), c)).collect();
-    let since = now - crate::checkup::UNUSED_DAYS * 86_400_000;
-    let mut checked = 0;
+    let (last_scan, stored) = a.store.checkup_findings()?;
+    let mut computed_at: Option<i64> = None;
     let mut out = Vec::new();
     // A disabled or deleted person's tokens are dead already (the gate refuses them), so nothing
     // on them needs fixing. Only a sure "gone" skips one: a lookup that failed keeps it.
@@ -561,15 +644,11 @@ pub(crate) fn checkup_rows(a: &Access, who: &Who) -> crate::Result<Vec<Value>> {
         {
             continue;
         }
-        // Whether its proposal is narrower: for tokens used lately, a bounded number of them.
-        let used_lately = g.last_used_at.is_some_and(|t| t >= since);
-        let narrower = if used_lately && checked < CHECKUP_TIGHTEN {
-            checked += 1;
-            let used = a.store.used(&g.id, since)?;
-            !used.is_empty() && crate::tighten::tighten(&g.rules, &used) != g.rules
-        } else {
-            false
-        };
+        let check = stored.get(&g.id).filter(|c| c.stamp == crate::store::rules_stamp(&g.rules));
+        if let Some(c) = check {
+            computed_at = Some(computed_at.map_or(c.computed_at, |t| t.min(c.computed_at)));
+        }
+        let narrower = check.is_some_and(|c| c.narrower);
         let machine = machines.get(&g.id).map(|c| crate::checkup::Machine {
             secret: !c.signs_with_key && c.trusts.is_none(),
             last_sign_in: c.last_sign_in,
@@ -595,7 +674,7 @@ pub(crate) fn checkup_rows(a: &Access, who: &Who) -> crate::Result<Vec<Value>> {
             }));
         }
     }
-    Ok(out)
+    Ok(CheckupRows { rows: out, computed_at, scanned: last_scan.is_some() })
 }
 
 /// The networks a token has been used from (its /24 or /48), with when first and last.
@@ -979,34 +1058,96 @@ impl Access {
         })
         .await
         .map_err(|e| Error::Internal(e.to_string()))??;
-        let at = code_sql::now_ms();
         for g in &revoked {
-            self.store.audit(&crate::store::AuditEvent {
-                id: crate::new_id("aud"),
-                at,
-                grant_id: Some(g.id.clone()),
-                grant_name: Some(g.name.clone()),
-                source: "access".into(),
-                tool: None,
-                method: "POST".into(),
-                route: "/v1/access/tokens/revoke".into(),
-                product: Some("access".into()),
-                action: Some("admin".into()),
-                resource: Some(format!("revoked by {by}: {why}").chars().take(300).collect()),
-                decision: "revoke".into(),
-                approval: None,
-                status: 200,
-                args: None,
-                ip: None,
-                duration_ms: 0,
-                client: None,
-                user: None,
-                connection: None,
-                rule: None,
-            });
+            self.audit_revoked(g, "/v1/access/tokens/revoke", by, &why);
         }
         Ok(revoked)
     }
+
+    /// A grant revoked in bulk (an incident's cut-off, a person's), in the audit log: who and why.
+    fn audit_revoked(&self, g: &crate::store::Grant, route: &str, by: &str, why: &str) {
+        self.store.audit(&crate::store::AuditEvent {
+            id: crate::new_id("aud"),
+            at: code_sql::now_ms(),
+            grant_id: Some(g.id.clone()),
+            grant_name: Some(g.name.clone()),
+            source: "access".into(),
+            tool: None,
+            method: "POST".into(),
+            route: route.into(),
+            product: Some("access".into()),
+            action: Some("admin".into()),
+            resource: Some(format!("revoked by {by}: {why}").chars().take(300).collect()),
+            decision: "revoke".into(),
+            approval: None,
+            status: 200,
+            args: None,
+            ip: None,
+            duration_ms: 0,
+            client: None,
+            user: None,
+            connection: None,
+            rule: None,
+        });
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RevokePerson {
+    why: String,
+    /// Their sessions end too (the default); `false` leaves them signed in.
+    #[serde(default = "yes")]
+    sessions: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// `POST /v1/access/people/{user}/revoke {why, sessions?}`: cut a person off at once
+/// (docs/permissions.md, "Cutting a person off"), as Okta's `DELETE /users/{id}/sessions?oauthTokens=true`
+/// does, without disabling them. The operator's (a roll admin is). One write revokes every live
+/// token, connection and machine client they own and closes their pending approvals; then their
+/// sessions end, and their own sign-ins to the gateway's upstreams. A second call ends nothing
+/// more and still answers 200; one that failed part way is called again.
+async fn revoke_person(State(a): S, ext: Extensions, Path(user): Path<String>, axum::Json(b): axum::Json<RevokePerson>) -> crate::Result<Json<Value>> {
+    operator_only(&a, &ext, "cut a person off")?;
+    let why = b.why.trim().to_string();
+    if why.is_empty() {
+        return Err(Error::BadRequest("say why: it's on every revoked token".into()));
+    }
+    if user.is_empty() || user.len() > 64 || !user.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+        return Err(Error::BadRequest("user is a person's id (usr_…)".into()));
+    }
+    let by = actor(&ext);
+    let (u, w) = (user.clone(), why.clone());
+    let out = blocking(a.clone(), move |a| a.store.revoke_person(&u, &w)).await?;
+    let route = format!("/v1/access/people/{user}/revoke");
+    for g in &out.revoked {
+        a.ended_cards(g);
+        a.audit_revoked(g, &route, &by, &why);
+    }
+    let mut ended = json!({ "tokens": out.tokens, "connections": out.connections, "machine_clients": out.machine_clients, "approvals": out.approvals });
+    let mut failed = Vec::new();
+    for name in a.person_hook_names() {
+        if name == "sessions" && !b.sessions {
+            continue;
+        }
+        let Some(run) = a.person_hook(name, &user, &by) else { continue };
+        match run.await {
+            Ok(n) => ended[name] = json!(n),
+            Err(e) => {
+                tracing::warn!(user = %user, hook = name, error = %e, "cutting a person off");
+                failed.push(name);
+            }
+        }
+    }
+    if !failed.is_empty() {
+        let n = out.revoked.len();
+        return Err(Error::Code(502, "incomplete", format!("{n} of their tokens and connections were revoked, but ending their {} failed: call again (nothing is revoked twice)", failed.join(" and ").replace('_', " "))));
+    }
+    Ok(Json(json!({ "user": user, "ended": ended, "revoked": out.revoked })))
 }
 
 /// Take back what an approval allowed a token for a while. The operator decides approvals, so
@@ -1976,16 +2117,11 @@ pub fn audit_csv(events: &[crate::store::AuditEvent], names: &std::collections::
 }
 
 async fn clients(State(a): S, ext: Extensions) -> crate::Result<Json<Value>> {
-    // Clients with a live connection, from the grants that name them (a user's own).
-    let who = who(&a, &ext)?;
-    let grants = blocking(a, |a| a.store.list()).await?;
-    let mut seen = std::collections::BTreeMap::new();
-    for g in grants.into_iter().filter(|g| g.revoked_at.is_none() && visible(&who, g)) {
-        if let Some(c) = g.client {
-            seen.entry(c.id.clone()).or_insert(c);
-        }
-    }
-    Ok(Json(json!(seen.into_values().collect::<Vec<_>>())))
+    // Clients with a live connection, from the grants that name them (a user's own): one row per
+    // client, read as such, never every grant.
+    let mine = who(&a, &ext)?.mine().map(str::to_string);
+    let clients = blocking(a, move |a| a.store.connected_clients(mine.as_deref())).await?;
+    Ok(Json(json!(clients)))
 }
 
 /// A client: registered here, or (an https URL) known by its metadata document. A token sees only
@@ -2008,6 +2144,14 @@ async fn client(State(a): S, ext: Extensions, Path(id): Path<String>) -> crate::
         out["not_allowed"] = json!(crate::evaluate::CLIENT_NOT_ALLOWED);
     }
     Ok(Json(out))
+}
+
+/// Whether `text` holds a prefix of roll's secrets followed by 12 or more key characters: most of a
+/// secret even when it's cut off or its checksum fails, so never sent as a search.
+fn secret_fragment(text: &str) -> bool {
+    crate::SECRET_PREFIXES.iter().any(|p| {
+        text.match_indices(p).any(|(i, _)| text[i + p.len()..].chars().take_while(|c| c.is_ascii_alphanumeric()).count() >= 12)
+    })
 }
 
 #[cfg(test)]
@@ -2049,3 +2193,4 @@ mod csv_tests {
         assert!(row2.lines().nth(1).unwrap().contains("\"x; '=HYPERLINK(1)|'@a\""), "{row2}");
     }
 }
+

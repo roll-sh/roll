@@ -484,8 +484,9 @@ CREATE TABLE IF NOT EXISTS note_recordings (
 -- A team visitor's session replay kept without a note (`POST /__roll/session`, the project's
 -- `sessions` rule): cleaned as a note's (`recording::clean`), packed and sealed, bound to its
 -- preview and row. `why`: what the page said went wrong (`error,request,rage`; empty: a sample).
--- `stored`: the sealed bytes, counted against the project's cap. Gone with the preview, past the
--- project's `days`, or when the rule is turned off.
+-- `stored`: the sealed bytes (with `log`'s), counted against the project's cap. `log`: what its
+-- timeline holds as its list says and searches it (`recording::LogSummary`), sealed; `''` for one
+-- kept before. Gone with the preview, past the project's `days`, or when the rule is turned off.
 CREATE TABLE IF NOT EXISTS sessions (
     preview_id TEXT NOT NULL,
     project_id TEXT NOT NULL,
@@ -1141,6 +1142,28 @@ pub struct NewSession<'a> {
     pub why: &'a [&'a str],
     /// How long it runs (ms).
     pub ms: u64,
+    /// Its timeline as its list says and searches it.
+    pub log: &'a crate::recording::LogSummary,
+}
+
+/// What a project's list of kept sessions asks for ([`Store::project_sessions`]): each filter
+/// unset when empty (`why`: `error`, `request`, `rage` or `sample`), kept after `since` and up to
+/// `until` (ms), past `after` (a page's last `(at, id)`).
+#[derive(Clone, Debug, Default)]
+pub struct SessionFilter {
+    pub by: String,
+    pub path: String,
+    pub why: String,
+    pub since: i64,
+    pub until: Option<i64>,
+    pub after: Option<(i64, String)>,
+}
+
+/// A row of a project's kept sessions: its preview, the session, and its sealed timeline summary.
+pub struct ProjectSessionRow {
+    pub preview: String,
+    pub session: crate::Session,
+    sealed_log: String,
 }
 
 /// A kept session's recording, opened: its JSON and the service whose page sent it.
@@ -1165,6 +1188,10 @@ fn flow_value_aad(project: &str, flow: &str, step: usize, sel: &str) -> String {
 
 fn session_aad(preview: &str, id: &str) -> String {
     format!("preview-session:{preview}:{id}")
+}
+
+fn session_log_aad(preview: &str, id: &str) -> String {
+    format!("preview-session-log:{preview}:{id}")
 }
 
 fn draft_aad(preview: &str, token: &str) -> String {
@@ -1338,6 +1365,10 @@ impl Store {
         // isn't a PNG.
         if !db.has_column("note_crops", "own")? {
             db.add_column("note_crops", "own", "TEXT")?;
+        }
+        // A kept session's timeline, as its list says and searches it (sealed; `''` from before).
+        if !db.has_column("sessions", "log")? {
+            db.add_column("sessions", "log", "TEXT NOT NULL DEFAULT ''")?;
         }
         // Whose visit's page sent what waits for a note (`visit:<hash>`: [`Store::take_upload`]'s
         // key, never anything of the person): the waiting rows are capped per visitor, so nobody
@@ -4696,6 +4727,7 @@ impl Store {
         let now = self.now_ms()?;
         let sid = format!("pvs_{}", new_token());
         let sealed = sealer.seal(&session_aad(k.preview, &sid), &crate::recording::pack(json));
+        let log = sealer.seal(&session_log_aad(k.preview, &sid), &serde_json::to_string(k.log).map_err(|e| Error::Internal(e.to_string()))?);
         let why = k.why.join(",");
         let kept = self.db.write(|c| {
             let raw: Option<String> = c.query_row("SELECT json FROM settings WHERE project_id = ?", [k.project], |r| r.get(0)).optional()?;
@@ -4705,8 +4737,8 @@ impl Store {
             }
             c.execute("DELETE FROM sessions WHERE project_id = ? AND at <= ?", params![k.project, now - days_ms(rule.days)])?;
             c.execute(
-                "INSERT INTO sessions (preview_id, project_id, id, user_id, handle, service, path, why, ms, size, stored, sealed, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                params![k.preview, k.project, sid, k.user, k.handle, k.service, k.path, why, k.ms as i64, json.len() as i64, sealed.len() as i64, sealed, now],
+                "INSERT INTO sessions (preview_id, project_id, id, user_id, handle, service, path, why, ms, size, stored, sealed, log, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params![k.preview, k.project, sid, k.user, k.handle, k.service, k.path, why, k.ms as i64, json.len() as i64, (sealed.len() + log.len()) as i64, sealed, log, now],
             )?;
             c.execute(
                 "DELETE FROM sessions WHERE preview_id = ?1 AND why = '' AND id NOT IN (SELECT id FROM sessions WHERE preview_id = ?1 AND why = '' ORDER BY at DESC, id LIMIT ?2)",
@@ -4739,6 +4771,45 @@ impl Store {
                 Ok(crate::Session { id: r.get(0)?, by: r.get(1)?, service: r.get(2)?, path: r.get(3)?, why: why.split(',').filter(|w| !w.is_empty()).map(str::to_string).collect(), ms: r.get(5)?, size: r.get(6)?, at: r.get(7)? })
             })
         })?)
+    }
+
+    /// A project's kept sessions that pass `f`, newest first (by time, then id), without their
+    /// recordings: every preview's, for the caller to keep those it reads. Bounded by the
+    /// sessions' own caps ([`crate::recording::PROJECT_SESSION_BYTES`] a project).
+    pub fn project_sessions(&self, project: &str, f: &SessionFilter) -> Result<Vec<ProjectSessionRow>> {
+        let (after_at, after_id) = f.after.clone().unwrap_or((i64::MAX, String::new()));
+        let why_like = format!("%,{},%", f.why);
+        Ok(self.db.read(|c| {
+            c.query(
+                "SELECT preview_id, id, handle, service, path, why, ms, size, at, log FROM sessions WHERE project_id = ?1 AND at > ?2 AND at <= ?3 \
+                 AND (?4 = '' OR handle = ?4) AND (?5 = '' OR path = ?5) AND (?6 = '' OR (?6 = 'sample' AND why = '') OR (',' || why || ',') LIKE ?7) \
+                 AND (at < ?8 OR (at = ?8 AND id < ?9)) ORDER BY at DESC, id DESC",
+                params![project, f.since, f.until.unwrap_or(i64::MAX), f.by, f.path, f.why, why_like, after_at, after_id],
+                |r| {
+                    let why: String = r.get(5)?;
+                    let session = crate::Session { id: r.get(1)?, by: r.get(2)?, service: r.get(3)?, path: r.get(4)?, why: why.split(',').filter(|w| !w.is_empty()).map(str::to_string).collect(), ms: r.get(6)?, size: r.get(7)?, at: r.get(8)? };
+                    Ok(ProjectSessionRow { preview: r.get(0)?, session, sealed_log: r.get(9)? })
+                },
+            )
+        })?)
+    }
+
+    /// A kept session as if kept at `at` (ms), for tests that list sessions in time.
+    #[cfg(test)]
+    pub(crate) fn kept_at(&self, preview: &str, id: &str, at: i64) {
+        self.db.write(|c| c.execute("UPDATE sessions SET at = ? WHERE preview_id = ? AND id = ?", params![at, preview, id]).map_err(Error::from)).unwrap();
+    }
+
+    /// The people a project's sessions kept after `since` are of, by preview (`(preview, handle)`).
+    pub fn session_people(&self, project: &str, since: i64) -> Result<Vec<(String, String)>> {
+        Ok(self.db.read(|c| c.query("SELECT DISTINCT preview_id, handle FROM sessions WHERE project_id = ? AND at > ?", params![project, since], |r| Ok((r.get(0)?, r.get(1)?))))?)
+    }
+
+    /// A row's timeline summary, opened: empty for one kept before sessions had one, or one that
+    /// doesn't open with this key.
+    pub fn session_log(&self, row: &ProjectSessionRow) -> crate::recording::LogSummary {
+        let opened = self.sealer.get().filter(|_| !row.sealed_log.is_empty()).and_then(|s| s.open(&session_log_aad(&row.preview, &row.session.id), &row.sealed_log));
+        opened.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default()
     }
 
     /// A kept session's recording, opened (kept after `since`): `None` when there's none, or it
@@ -5975,11 +6046,12 @@ mod tests {
     #[test]
     fn sessions_hold_their_caps_and_their_days() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        /// The deployment key, as big as the test wants a sealed session to be.
+        /// The deployment key, as big as the test wants a sealed session's recording to be.
         struct Padded(AtomicUsize);
         impl crate::ports::Sealer for Padded {
             fn seal(&self, aad: &str, plain: &str) -> String {
-                format!("v1:{}|{}|{}", hex::encode(aad), hex::encode(plain), "x".repeat(self.0.load(Ordering::SeqCst)))
+                let pad = if aad.starts_with("preview-session:") { self.0.load(Ordering::SeqCst) } else { 0 };
+                format!("v1:{}|{}|{}", hex::encode(aad), hex::encode(plain), "x".repeat(pad))
             }
             fn open(&self, aad: &str, sealed: &str) -> Option<String> {
                 let rest = sealed.strip_prefix(&format!("v1:{}|", hex::encode(aad)))?;
@@ -5997,7 +6069,7 @@ mod tests {
         let mut n = 0;
         // Kept one after another (each a moment later than the last).
         let mut keep = |preview: &str, why: &[&str]| {
-            let k = NewSession { preview, project: "prj_1", user: "usr_ada", handle: "ada", service: "web", path: "/checkout", why, ms: 4000 };
+            let k = NewSession { preview, project: "prj_1", user: "usr_ada", handle: "ada", service: "web", path: "/checkout", why, ms: 4000, log: &Default::default() };
             let id = store.keep_session(&k, r#"{"v":1}"#).unwrap().unwrap();
             n += 1;
             store.db.write(|c| c.execute("UPDATE sessions SET at = ? WHERE id = ?", params![now - 100_000 + n, id]).map_err(Error::from)).unwrap();
@@ -6037,7 +6109,7 @@ mod tests {
         assert!(!store.sessions(&a.id, since).unwrap().is_empty());
         store.put_settings("prj_1", &crate::Settings::default()).unwrap();
         assert!(store.sessions(&a.id, since).unwrap().is_empty(), "off keeps nothing");
-        let late = NewSession { preview: &a.id, project: "prj_1", user: "usr_ada", handle: "ada", service: "web", path: "/", why: &["error"], ms: 1 };
+        let late = NewSession { preview: &a.id, project: "prj_1", user: "usr_ada", handle: "ada", service: "web", path: "/", why: &["error"], ms: 1, log: &Default::default() };
         assert_eq!(store.keep_session(&late, r#"{"v":1}"#).unwrap(), None, "an upload read while it was on keeps nothing once it's off");
     }
 

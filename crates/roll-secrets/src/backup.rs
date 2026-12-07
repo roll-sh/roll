@@ -299,7 +299,7 @@ impl Secrets {
             archive.identities.len(),
             archive.syncs.len()
         );
-        self.audit_now(project, caller, "project.backup", None, None, &carried, &summary);
+        self.audit_read(project, caller, "project.backup", None, None, &carried, &summary)?;
         Ok(Backup { sealed, warnings })
     }
 

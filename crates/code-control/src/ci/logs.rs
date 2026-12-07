@@ -58,6 +58,11 @@ pub fn cut_marker(cap: u64) -> String {
     format!("\n[roll: the log was cut here, at its cap of {} MiB; the job went on, and the end of its output is in the run's summary]\n", cap >> 20)
 }
 
+/// The marker a log ends with when the job's output went on past what roll could keep of it.
+pub fn short_marker(why: &str) -> String {
+    format!("\n[roll: the log stops short here: {why}]\n")
+}
+
 /// The base64 characters of `value` that don't depend on what's around it, wherever it starts
 /// in a 3-byte group (`k` bytes in): a value encoded inside a longer text (an `Authorization:
 /// Basic` header) is still found.
@@ -416,6 +421,11 @@ struct Inner {
     meter: Mutex<Option<(crate::Billing, Instant)>>,
     flush: tokio::sync::Mutex<Flush>,
     progress: watch::Sender<LogProgress>,
+    /// Why the log stops short of the job's output, when it does (the first reason given).
+    short: Mutex<Option<String>>,
+    /// A person stopped the run: a runner that watches this stops its job and keeps what it
+    /// printed up to then ([`RunLog::stopping`]).
+    stop: watch::Sender<bool>,
     wake: tokio::sync::Notify,
     closed: AtomicBool,
 }
@@ -450,6 +460,8 @@ struct Flush {
     dirty: bool,
     /// The masker took its values.
     armed: bool,
+    /// The line saying why the log stops short was added (the last flush can be tried again).
+    short_said: bool,
 }
 
 impl RunLog {
@@ -464,8 +476,10 @@ impl RunLog {
             pending: Mutex::new(Pending::default()),
             arm: Mutex::new(Arm::Unarmed),
             meter: Mutex::new(None),
-            flush: tokio::sync::Mutex::new(Flush { shaper, chunk: Vec::new(), index: 0, out: 0, dirty: false, armed: false }),
+            flush: tokio::sync::Mutex::new(Flush { shaper, chunk: Vec::new(), index: 0, out: 0, dirty: false, armed: false, short_said: false }),
             progress,
+            short: Mutex::new(None),
+            stop: watch::channel(false).0,
             wake: Default::default(),
             closed: AtomicBool::new(closed),
         }))
@@ -513,7 +527,7 @@ impl RunLog {
             Arm::Refused(None) => Arm::Refused(Matcher::new(values)),
             Arm::Armed(m) | Arm::Refused(m) => {
                 tracing::error!(repo = %self.0.repo, run = self.0.number, "a run's secret values were given twice: the rest of its log is refused");
-                self.0.progress.send_modify(|p| p.incomplete = true);
+                self.short("roll's runner gave the check's secret values twice, so nothing after that is kept");
                 Arm::Refused(m)
             }
         };
@@ -559,7 +573,7 @@ impl RunLog {
                 Arm::Unarmed => {
                     tracing::error!(repo = %self.0.repo, run = self.0.number, "a run printed before its secret values were given: its log is refused");
                     *arm = Arm::Refused(None);
-                    self.0.progress.send_modify(|p| p.incomplete = true);
+                    self.short("the job printed before roll's runner gave it its secret values to mask, so none of its output is kept");
                     return;
                 }
             }
@@ -585,6 +599,43 @@ impl RunLog {
         *self.0.progress.borrow()
     }
 
+    /// The log stops short of the job's output, for this reason (the runner couldn't read all of
+    /// it, or the log refused it): `log.incomplete` says so, and the log ends with a line saying
+    /// why. The first reason given stands.
+    pub fn short(&self, why: &str) {
+        {
+            let mut s = self.0.short.lock();
+            if s.is_none() {
+                *s = Some(why.to_string());
+            }
+        }
+        self.0.progress.send_modify(|p| p.incomplete = true);
+    }
+
+    /// Why the log stops short, when it does.
+    pub fn short_why(&self) -> Option<String> {
+        self.0.short.lock().clone()
+    }
+
+    /// Whether the log takes nothing more: it reached its cap (and what masking it needs). A
+    /// runner can stop reading the job's output then; only its end still matters (the summary).
+    pub fn full(&self) -> bool {
+        self.0.pending.lock().full
+    }
+
+    /// Ask the runner to stop the job: whether a runner is watching ([`RunLog::stopping`]) and
+    /// will end once it has.
+    pub fn stop(&self) -> bool {
+        self.0.stop.send_replace(true);
+        self.0.stop.receiver_count() > 0
+    }
+
+    /// True once a person stopped the run: a runner that holds this stops its job, keeps what it
+    /// printed up to then, and returns.
+    pub fn stopping(&self) -> watch::Receiver<bool> {
+        self.0.stop.subscribe()
+    }
+
     pub fn subscribe(&self) -> watch::Receiver<LogProgress> {
         self.0.progress.subscribe()
     }
@@ -608,7 +659,11 @@ impl RunLog {
             let mut p = inner.pending.lock();
             (std::mem::take(&mut p.bytes), p.full)
         };
-        let data = f.shaper.take(&raw, last, full);
+        let mut data = f.shaper.take(&raw, last, full);
+        if last && !f.short_said && let Some(why) = inner.short.lock().clone() {
+            f.short_said = true;
+            data.extend_from_slice(short_marker(&why).as_bytes());
+        }
         if !data.is_empty() {
             f.chunk.extend_from_slice(&data);
             f.dirty = true;
@@ -667,7 +722,7 @@ impl RunLog {
             while !self.flush(true).await {
                 tries += 1;
                 if tries >= LAST_TRIES {
-                    self.0.progress.send_modify(|p| p.incomplete = true);
+                    self.short("object storage refused the end of the log");
                     break;
                 }
                 tokio::time::sleep(wait).await;

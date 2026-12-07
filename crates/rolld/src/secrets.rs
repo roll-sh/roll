@@ -689,6 +689,13 @@ pub fn open(args: &crate::Args, home: &Path, workspace: Arc<roll_workspace::Work
     if let Ok(n) = std::env::var("ROLL_SECRETS_READS_PER_MINUTE") {
         secrets.set_reads_per_minute(n.trim().parse().map_err(|_| anyhow::anyhow!("ROLL_SECRETS_READS_PER_MINUTE is a number of reads a minute (0: no limit), not {n:?}"))?);
     }
+    // Reads of values (reveals, exports, resolves, backups) answer only once their audit row is
+    // committed, else 503 (docs/secrets.md, "Audit log"): off unless set.
+    secrets.set_audit_required(match std::env::var("ROLL_SECRETS_AUDIT_REQUIRED").unwrap_or_default().trim() {
+        "" | "0" | "false" | "off" => false,
+        "1" | "true" | "on" => true,
+        v => anyhow::bail!("ROLL_SECRETS_AUDIT_REQUIRED is on or off, not {v:?}"),
+    });
     // Where clients reach rolld: a CA's certificates name its CRL there.
     secrets.set_public_api(args.code_public_url.clone().unwrap_or_else(|| format!("http://{}:{}", args.public_host, args.api.port())));
     // How often roll's issuer key rotates (90 days unless set).
@@ -3582,15 +3589,10 @@ impl roll_secrets::Workloads for Workloads {
         }
     }
 
-    /// Each token as roll-access answers it now: gone once revoked or expired, or (a person's own)
-    /// once its person can't sign in.
-    fn grants(&self) -> roll_secrets::Result<Vec<roll_auth::Grant>> {
-        let list = self.0.store.list().map_err(|e| Error::Internal(format!("listing roll-access's tokens: {e}")))?;
-        Ok(self.now(list.into_iter().filter(|g| g.revoked_at.is_none())))
-    }
-
     fn outliving(&self, days: u32) -> roll_secrets::Result<Vec<roll_secrets::guardrails::Outliving>> {
-        let list = self.0.store.list().map_err(|e| Error::Internal(format!("listing roll-access's tokens: {e}")))?;
+        // Every unrevoked one, whole: the operator's report names each token that outlives the
+        // guardrail, and a page would leave some out.
+        let list = self.0.store.unrevoked().map_err(|e| Error::Internal(format!("listing roll-access's tokens: {e}")))?;
         let (now, past) = (code_sql::now_ms(), code_sql::now_ms() + i64::from(days) * 86_400_000);
         Ok(list
             .into_iter()
@@ -4056,7 +4058,7 @@ fn bind_for_code(secrets: &Secrets, resource: &roll_secrets::ResourceRef, refere
 /// it is until the relay asks again (so does "roll secrets is starting", before this is reached).
 fn machine_refusal(e: roll_secrets::Refusal) -> anyhow::Error {
     match e {
-        roll_secrets::Refusal::Failed(e @ (Error::Db(_) | Error::Internal(_) | Error::Unavailable(_) | Error::TooMany(_) | Error::Link(_))) => e.into(),
+        roll_secrets::Refusal::Failed(e @ (Error::Db(_) | Error::Internal(_) | Error::Unavailable(_) | Error::TooMany(_) | Error::Link(_) | Error::Throttled(..))) => e.into(),
         e => code_control::Refused(e.to_string()).into(),
     }
 }

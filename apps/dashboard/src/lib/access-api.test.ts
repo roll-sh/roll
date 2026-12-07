@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { auditDays, namedId, sponsorOf, describeAlert, describeAskRule, redirectRegistered, stepUpId, broadRule, installLink, accessRequest, approversText, parseApprovers, deciderName, describeApprovalRule, gateProgress, rememberable, proposedRule, approvableTogether, byConcern, catalogFor, denyRedirect, draftOf, expiringSoon, grantMatches, mcpConfig, parseAuthorize, githubIdentity, githubStep, presetFor, presetRules, publicJwk, rulesOf, trustedLabel, statusOf, toolsetCost, pickArea, waitsForAdmin, withToolsets, type Approval, type Preset, idpFromForm, tieForAgents, untieForAgents } from "./access-api";
+import { auditDays, namedId, sponsorOf, describeAlert, describeAskRule, redirectRegistered, stepUpId, broadRule, installLink, accessRequest, approversText, parseApprovers, deciderName, describeApprovalRule, gateProgress, rememberable, proposedRule, approvableTogether, byConcern, catalogFor, denyRedirect, draftOf, expiringSoon, tokenSearch, mcpConfig, parseAuthorize, githubIdentity, githubStep, presetFor, presetRules, publicJwk, rulesOf, trustedLabel, statusOf, toolsetCost, pickArea, waitsForAdmin, withToolsets, type Approval, type Preset, idpFromForm, tieForAgents, untieForAgents } from "./access-api";
 
 const presets: Preset[] = [
   { id: "read-only", name: "Read only", description: "", rules: [{ product: "*", resources: "*", actions: { read: "allow" } }] },
@@ -60,16 +60,18 @@ describe("tokens", () => {
     expect(expiringSoon(list, now).map((x) => x.name)).toEqual(["sooner", "soon"]);
   });
 
-  it("filters by every word typed, and a pasted secret finds its own token", () => {
+  it("searches on the server, and a pasted secret is sent as its hint, never itself", () => {
     const secret = "rlt_abcdefghijklmnopqrstuvwxyz234567wxyz";
-    const g = (name: string, hint: string | null, product: string) => ({ name, id: `tok_${name}`, hint, client: undefined, user: "usr_ada", created_by: "operator", rules: [{ product, resources: "*" as const, actions: {} }] });
-    const list = [g("ci deploy", "rlt_…wxyz", "apps"), g("cursor", "rlt_…a1b2", "postgres")];
-    const names = (typed: string) => list.filter((x) => grantMatches(x, typed)).map((x) => x.name);
-    expect(names("")).toEqual(["ci deploy", "cursor"]);
-    expect(names("POSTGRES")).toEqual(["cursor"]);
-    expect(names("ci apps")).toEqual(["ci deploy"]);
-    expect(names("ci postgres")).toEqual([]);
-    expect(names(secret)).toEqual(["ci deploy"]);
+    expect(tokenSearch("")).toEqual({});
+    expect(tokenSearch("  ci deploy ")).toEqual({ q: "ci deploy" });
+    expect(tokenSearch(` ${secret} `)).toEqual({ hint: "rlt_…wxyz" });
+    expect(JSON.stringify(tokenSearch(secret))).not.toContain(secret.slice(4, 30));
+    // In a config line, a header or quotes; every prefix roll issues; a paste cut short.
+    const machine = "rlmc_abcdefghijklmnopqrstuvwxyz234567wxyz";
+    expect(tokenSearch(`ROLL_TOKEN=${secret}`)).toEqual({ hint: "rlt_…wxyz" });
+    expect(tokenSearch(`Authorization: Bearer ${machine}`)).toEqual({ hint: "rlmc_…wxyz" });
+    expect(tokenSearch(`"${secret}"`)).toEqual({ hint: "rlt_…wxyz" });
+    for (const typed of [secret.slice(0, 24), `ROLL_TOKEN=${machine.slice(0, 20)}`]) expect(JSON.stringify(tokenSearch(typed))).not.toMatch(/_[a-z2-7]{8,}/);
   });
 });
 

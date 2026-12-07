@@ -1177,7 +1177,7 @@ impl Secrets {
         self.read_quota(caller)?;
         let narrowed = self.caller_for(project, slug, caller)?;
         let (v, problems, leases) = self.reveal_entry(project, slug, &path, key, resolve, &narrowed)?;
-        self.audit_now(project, &narrowed, "secrets.reveal", Some(slug), Some(&path), &[key.to_string()], &format!("revealed {key}{}", lease_note(&leases)));
+        self.audit_read(project, &narrowed, "secrets.reveal", Some(slug), Some(&path), &[key.to_string()], &format!("revealed {key}{}", lease_note(&leases)))?;
         Ok((v, problems))
     }
 
@@ -1306,17 +1306,18 @@ impl Secrets {
         if let Some(p) = problem {
             return Err(Refusal::Unusable(format!("{key} doesn't resolve: {p}")));
         }
-        match once {
+        let audited = match once {
             Some(Once { by, use_id, purpose, to, .. }) => {
                 let to = match to {
                     Some(t) if names::sensitive(&e.row.tags) => format!(", a sensitive key, opted in for {use_id}, sent only to {t}"),
                     Some(t) => format!(", sent only to {t}"),
                     None => String::new(),
                 };
-                self.audit_now(project, by, "secrets.use", Some(slug), Some(path), &[key.to_string()], &format!("used {key} once for {} ({purpose}), as {}{to}", resource.consumer(), by.made_by()))
+                self.audit_read(project, by, "secrets.use", Some(slug), Some(path), &[key.to_string()], &format!("used {key} once for {} ({purpose}), as {}{to}", resource.consumer(), by.made_by()))
             }
-            None => self.audit_now(project, &narrowed, "secrets.resolve", Some(slug), Some(path), &[key.to_string()], &format!("resolved {key} for {consumer}{chosen}")),
-        }
+            None => self.audit_read(project, &narrowed, "secrets.resolve", Some(slug), Some(path), &[key.to_string()], &format!("resolved {key} for {consumer}{chosen}")),
+        };
+        audited.map_err(Refusal::Failed)?;
         Ok(Resolved { value, version: e.row.version, expires_at: e.row.expires_at, placeholder: None })
     }
 
@@ -1492,7 +1493,7 @@ impl Secrets {
             Some(c) => format!("resolved {} for {c}{as_placeholders}{}", crate::write::plural(keys.len(), "value"), lease_note(&leases)),
             None => format!("exported {}{}", crate::write::plural(keys.len(), "value"), lease_note(&leases)),
         };
-        self.audit_now(project, caller, action, Some(slug), Some(&path), &keys, &summary);
+        self.audit_read(project, caller, action, Some(slug), Some(&path), &keys, &summary)?;
         let ours = |e: &&Entry| !followed.iter().any(|f| f.name == e.row.key);
         let dynamic = entries.iter().filter(ours).filter(|e| e.row.link.as_ref().is_some_and(|l| l.mode == Mode::Dynamic)).map(|e| e.row.key.clone()).collect();
         let links: Vec<Linked> = entries.iter().filter(ours).filter_map(|e| e.row.link.as_ref().map(|l| Linked::of(&e.row.key, l))).collect();
@@ -1570,7 +1571,7 @@ impl Secrets {
             }
         }
         let keys: Vec<String> = values.keys().cloned().collect();
-        self.audit_now(project, caller, "secrets.export", Some(slug), Some(&path), &keys, &format!("exported {} as of change #{seq}", crate::write::plural(keys.len(), "value")));
+        self.audit_read(project, caller, "secrets.export", Some(slug), Some(&path), &keys, &format!("exported {} as of change #{seq}", crate::write::plural(keys.len(), "value")))?;
         Ok((seq, Values { values, problems, leases: vec![], dynamic: vec![], linked, links, plain, withheld, sensitive: vec![], followed, placeholders: vec![] }))
     }
 
@@ -2073,7 +2074,7 @@ impl Secrets {
         problems.extend(typed);
         let keys: Vec<String> = values.keys().cloned().collect();
         let gone = if removed.is_empty() { String::new() } else { format!(", {} no longer there", removed.len()) };
-        self.audit_now(project, &narrowed, "secrets.export", Some(slug), Some(&path), &keys, &format!("exported {} changed since the reader's last read{gone}{}", crate::write::plural(keys.len(), "value"), lease_note(&leases)));
+        self.audit_read(project, &narrowed, "secrets.export", Some(slug), Some(&path), &keys, &format!("exported {} changed since the reader's last read{gone}{}", crate::write::plural(keys.len(), "value"), lease_note(&leases)))?;
         let sent = changed.iter().filter(|k| values.contains_key(&*k.key)).map(|k| (k.key.to_string(), hex16(k.stamp))).collect();
         let mut out = lists(values, problems, removed, sent);
         out.values.leases = leases;
@@ -2155,7 +2156,7 @@ impl Secrets {
             }
             (None, None) => return Err(Error::NotFound(format!("version {version} of {key} is a deletion, or its value was purged"))),
         };
-        self.audit_now(project, caller, "secrets.reveal", Some(slug), Some(&path), &[key.to_string()], &format!("revealed version {version} of {key}"));
+        self.audit_read(project, caller, "secrets.reveal", Some(slug), Some(&path), &[key.to_string()], &format!("revealed version {version} of {key}"))?;
         Ok(v)
     }
 
