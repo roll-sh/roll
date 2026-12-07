@@ -1752,6 +1752,78 @@ async fn an_orgs_billing_is_read_by_its_members_and_run_by_its_admins() {
     assert_eq!(http.post(format!("{api}/v1/billing/stripe/webhook")).body("{}").send().await.unwrap().status(), 400);
 }
 
+/// docs/permissions.md, "Cutting a person off": an admin's cut-off ends the person's roll code
+/// owner tokens and their machines' links (`rlm_`) too, as disabling does, and nobody else's; a
+/// second call ends nothing more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cutting_a_person_off_ends_their_code_tokens_and_machine_links() {
+    let home = tempfile::tempdir().unwrap();
+    let env = vec![
+        ("ROLL_ADMIN_TOKEN", TOKEN.to_string()),
+        ("ROLL_DASHBOARD_ORIGIN", DASHBOARD.to_string()),
+        ("ROLL_PRODUCTS", "code".to_string()),
+        ("ROLL_ACCOUNTS_OUTBOX", home.path().join("outbox").display().to_string()),
+    ];
+    let mut cmd = rolld(home.path(), &[], &env);
+    let started = common::on_any_port(&mut cmd, common::LISTENERS, home.path());
+    let mut child = cmd.stdout(Stdio::null()).spawn().expect("rolld starts");
+    let api = started.addrs(&mut child).await.url("api");
+    let _d = Rolld(child);
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(30)).redirect(reqwest::redirect::Policy::none()).build().unwrap();
+    let up = std::time::Instant::now();
+    while !http.get(format!("{api}/v1/info")).bearer_auth(TOKEN).send().await.is_ok_and(|r| r.status().is_success()) {
+        assert!(up.elapsed() < Duration::from_secs(60), "rolld didn't answer");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // Each person mints a roll code token and connects a machine with their session.
+    let mut held = Vec::new();
+    for handle in ["ada", "bob"] {
+        let cookie = sign_in(&http, &api, &home.path().join("outbox"), &format!("{handle}@example.com")).await;
+        let session: serde_json::Value = http.get(format!("{api}/v1/accounts/session")).header("cookie", &cookie).send().await.unwrap().json().await.unwrap();
+        let csrf = session["csrf"].as_str().unwrap().to_string();
+        let as_them = |path: String, body: serde_json::Value| http.post(format!("{api}{path}")).header("cookie", &cookie).header("origin", DASHBOARD).header("x-roll-csrf", &csrf).json(&body);
+        let minted: serde_json::Value = as_them(format!("/v1/code/owners/{handle}/tokens"), serde_json::json!({ "name": "ci" })).send().await.unwrap().json().await.unwrap();
+        let token = minted["token"].as_str().unwrap_or_else(|| panic!("{minted}")).to_string();
+        let login: serde_json::Value = http.post(format!("{api}/v1/code/agents/login")).json(&serde_json::json!({ "name": "laptop" })).send().await.unwrap().json().await.unwrap();
+        let approved = as_them(format!("/v1/code/agents/{handle}/login/approve"), serde_json::json!({ "user_code": login["user_code"] })).send().await.unwrap();
+        assert_eq!(approved.status(), 204);
+        let polled: serde_json::Value = http.post(format!("{api}/v1/code/agents/login/poll")).json(&serde_json::json!({ "device_code": login["device_code"] })).send().await.unwrap().json().await.unwrap();
+        let machine = polled["token"].as_str().unwrap_or_else(|| panic!("{polled}")).to_string();
+        held.push((handle, token, machine));
+    }
+    let code_token = |t: String, handle: &'static str| {
+        let (http, api) = (http.clone(), api.clone());
+        async move { http.get(format!("{api}/v1/code/owners/{handle}/tokens")).bearer_auth(t).send().await.unwrap().status().as_u16() }
+    };
+    let link = |t: String| {
+        let (http, api) = (http.clone(), api.clone());
+        async move { http.get(format!("{api}/v1/code/agents/connect")).bearer_auth(t).send().await.unwrap().status().as_u16() }
+    };
+    for (handle, token, machine) in &held {
+        assert_eq!((code_token(token.clone(), handle).await, link(machine.clone()).await), (200, 200), "{handle}'s before");
+    }
+    let users: serde_json::Value = http.get(format!("{api}/v1/accounts/users")).bearer_auth(TOKEN).send().await.unwrap().json().await.unwrap();
+    let ada = users.as_array().unwrap().iter().find(|u| u["handle"] == "ada").unwrap()["id"].as_str().unwrap().to_string();
+    let cut = || {
+        let (http, api, ada) = (http.clone(), api.clone(), ada.clone());
+        async move {
+            let r = http.post(format!("{api}/v1/access/people/{ada}/revoke")).bearer_auth(TOKEN).json(&serde_json::json!({ "why": "laptop stolen" })).send().await.unwrap();
+            (r.status().as_u16(), r.json::<serde_json::Value>().await.unwrap())
+        }
+    };
+    let (s, r) = cut().await;
+    assert_eq!((s, &r["ended"]["code_tokens"], &r["ended"]["machine_links"]), (200, &serde_json::json!(1), &serde_json::json!(1)), "{r}");
+    // Hers stop on their next request; Bob's work on.
+    let (_, adas, adas_machine) = &held[0];
+    assert_eq!(code_token(adas.clone(), "ada").await, 401, "her roll code token after the cut-off");
+    assert_eq!(link(adas_machine.clone()).await, 401, "her machine's link after the cut-off");
+    let (_, bobs, bobs_machine) = &held[1];
+    assert_eq!((code_token(bobs.clone(), "bob").await, link(bobs_machine.clone()).await), (200, 200), "Bob's after hers is cut off");
+    // Again: nothing more, still 200.
+    let (s, again) = cut().await;
+    assert_eq!((s, &again["ended"]["code_tokens"], &again["ended"]["machine_links"]), (200, &serde_json::json!(0), &serde_json::json!(0)), "{again}");
+}
+
 /// A person's first `roll login` then `roll run`, as the CLI makes them: Bob, a developer in
 /// `shop` (development and production), allows `roll login`'s preset on the consent screen with his
 /// session, once; a client that only calls itself roll's CLI is refused that preset. His

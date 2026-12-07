@@ -773,6 +773,30 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
             })
         });
     }
+    // …and their roll code owner is cut off as a disabled person's is (`Code::suspend_owner`, in
+    // its two halves so the answer counts each): its tokens, then its machines' links (each `rlm_`
+    // token and its `rlg_` grants; the daemon and its data stay on the person's computer).
+    if let Some(code) = code.as_ref().map(|c| c.code.clone()) {
+        let owner_of = |accounts: std::sync::Arc<roll_accounts::Accounts>, user: String| async move {
+            tokio::task::spawn_blocking(move || accounts.code_owner_id(&user)).await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())
+        };
+        let (a, c) = (accounts.clone(), code.clone());
+        access.on_person_revoked("code_tokens", move |user, _by| {
+            let (a, c) = (a.clone(), c.clone());
+            Box::pin(async move {
+                let Some(owner) = owner_of(a, user).await? else { return Ok(0) };
+                tokio::task::spawn_blocking(move || c.end_owner_tokens(&owner)).await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())
+            })
+        });
+        let (a, c) = (accounts.clone(), code);
+        access.on_person_revoked("machine_links", move |user, _by| {
+            let (a, c) = (a.clone(), c.clone());
+            Box::pin(async move {
+                let Some(owner) = owner_of(a, user).await? else { return Ok(0) };
+                c.end_owner_machines(&owner).await.map_err(|e| e.to_string())
+            })
+        });
+    }
     // SCIM's groups are the workspace's (docs/members-v1-1.md): a person's grant reads their
     // group roles in the same query as their memberships.
     accounts.set_directory(std::sync::Arc::new(workspace::Directory(workspace.clone())));
