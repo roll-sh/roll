@@ -525,7 +525,8 @@ Fixed (2026-11-29):
   In light mode the accent, ok and danger colours were too light to read as text on white
   (`#4c8dff` 3.2:1, `#3ddc84` 1.6:1, `#ff3b30` 3.1:1). Light mode takes the same hues a step
   darker: `#2065df` (4.66:1, and 5.27:1 under white text), `#167b43` (4.71:1), `#d61c11`
-  (4.61:1). Dark mode keeps `#4c8dff`, which passes there.
+  (4.61:1), since `#bf160c` (#2153: an error box's red text on its own 10% tint, `bg-danger/10`,
+  was 3.9:1; 4.71:1 now). Dark mode keeps `#4c8dff`, which passes there.
 
   Ratios are the worst case over the surfaces each sits on. To go back, restore the left-hand
   values in globals.css (four lines a mode) and docs/code/agents-design.md's "Text levels"; the
@@ -539,18 +540,19 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Other threads' dashboard work as it lands**: previews' flaky flows (#2120) put a second try's
-   first failure in the row's right-hand slot (the ragged wrap #2117 took out) and say "…were up on
-   timing" and the same reason twice when a retry failed the same way: a line of its own, and one
-   reason. The CI runner on people's own machines (#2082). On the e2e's kept rolld: `pv-restart.sh`,
-   then `review-1206/flows-real.py` (turn `github.baseline` back on first); keyboard sweeps are
-   `review-1206/focus-real.mjs` and `focus-return.mjs`.
-2. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
+1. **Other threads' dashboard work as it lands**: code hosting's runner settings for people's own
+   machines (after #2082), previews' next session work, apps' review 19. On the e2e's kept rolld
+   (rebuild it from main first: it predates #2130's `did`/`then`): `pv-restart.sh`, then
+   `review-1206/flows-real.py`; keyboard sweeps are `review-1206/focus-real.mjs` and `focus-return.mjs`.
+2. **The rest of the address-to-path ids**: `apiPath` guards the two call layers and previews'
+   replays; 21 direct `fetch` sites (downloads, uploads, streams) build their own URLs. List which
+   take an id from an address, and route those through `apiPath` too.
+3. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
    groups and dialogs show at first render; the secrets thread's UI, mid-review); storage's pages
    borrowing tasks' `ui.tsx` (Drawer, `iconBtn`, `LoadMore`, `Spinner`) and with it `tasks-api`
    (6 KiB) on a bucket; ⌘K putting a service ahead of the Services page for "services" (it ranks
    the same way for every kind).
-3. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
+4. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
    far: Base UI 194 KiB and the motion library 126 beyond Home, which its design calls for
    (docs/code/agents-design.md; the agents thread's); `agents-api` on every page (21 KiB, mostly the
    stream decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
@@ -963,6 +965,18 @@ own `scripts/preview-cost.sh` kept running, people signed in through a mail outb
   closes, focus back to what opened it; no Base UI on those pages. Their scrims are `--scrim`.
 - apps' template password rotation (#2125): Rotate is off before a deploy and now says why, and
   "0 redeployed" is "nothing links it yet" (#2143).
+- previews' linked sessions (#2130) took `?of=` and `?session=` from the address into API paths.
+  `encodeURIComponent` keeps dots, so `of=..` walked the browser's call to another route of roll's
+  API with the viewer's session (GETs only, the answer dropped). `lib/api-path.ts` refuses a dot
+  segment in any spelling where requests leave the dashboard (`roll-api`, `code-call`, previews'
+  replay fetches), and the route takes only `pvs_…`/`pv_…` ids (SECURITY, #2148). My first try threw
+  while rendering and showed the next bug: a page's error under the dashboard's frame drew a whole
+  second frame inside the content area (`InFrame` under a layout that had drawn `AppShell`); inside
+  a frame it's only the content area now (#2149).
+- previews' flaky flows (#2120): a second try's first failure is on a line of its own, not in the
+  row's right-hand slot; "failed twice" for one reason; "failed on timing at" (#2150). Its session
+  filters (#2130) wrap at 390 px and pass axe; light mode's red text was 3.9:1 on its own tint in
+  every error box (`#bf160c` now), and a failed load also said "No kept session matches" (#2153).
 - Read and nothing to change: roll CI's follow-up (an outside reporter's link http(s) only, why a
   log is incomplete), access's checkup saying when its scan looked (#2084), and the cut-off naming
   code tokens and machine links (#2093).
