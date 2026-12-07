@@ -6,6 +6,7 @@ import { Markdown } from "@/components/code/markdown";
 import { Link } from "@/components/link";
 import { useMarkBusy } from "@/components/mark-state";
 import { viewerBots, type BotRow, type Goal, type GoalChild, type Plan } from "@/lib/bots-api";
+import { ApiError } from "@/lib/code-call";
 import { childState, goalBoard, laneState, planLine, planWaits, type GoalBoard } from "@/lib/bot-goal";
 import { duration } from "@/lib/bot-state";
 import { ago, formatDateTime } from "@/lib/time";
@@ -165,21 +166,16 @@ function Screen({ goal, bots, viewer, onChanged }: { goal: Goal; bots: BotRow[];
           </div>
 
           {goal.digest && (
-            <div className={`${sheet} flex gap-3 px-4 py-3`}>
-              <span className="mt-0.5 shrink-0">
-                <BotAvatar owner={lead.owner} handle={lead.handle} avatar={lead.avatar} size={20} />
+            <p className="px-1 text-[12.5px] text-muted">
+              {goal.digest}
+              <span className="text-subtle">
+                {" "}
+                · updated{" "}
+                <time dateTime={new Date(goal.updated_at * 1000).toISOString()} title={formatDateTime(goal.updated_at)}>
+                  {ago(goal.updated_at, now)}
+                </time>
               </span>
-              <p className="min-w-0 text-[13px] leading-relaxed text-fg/85">
-                <span className="text-subtle">
-                  @{lead.handle} ·{" "}
-                  <time dateTime={new Date(goal.updated_at * 1000).toISOString()} title={formatDateTime(goal.updated_at)}>
-                    {ago(goal.updated_at, now)}
-                  </time>
-                </span>
-                <br />
-                <Said text={goal.digest} />
-              </p>
-            </div>
+            </p>
           )}
 
           <Board board={board} repo={goal.work.repo} owner={lead.owner} now={now} />
@@ -226,7 +222,10 @@ function PlanCard({ goal, bots, viewer, onChanged }: { goal: Goal; bots: BotRow[
       await viewerBots.approvePlan(goal.work.id, p.rev);
       onChanged();
     } catch (e) {
-      setError(errorText(e));
+      if (e instanceof ApiError && e.status === 409) {
+        setError(`@${goal.lead.handle} has written a newer revision since. Read it before you approve.`);
+        onChanged();
+      } else setError(errorText(e));
     } finally {
       setBusy(null);
     }
@@ -272,7 +271,7 @@ function PlanCard({ goal, bots, viewer, onChanged }: { goal: Goal; bots: BotRow[
           <p className="text-[12px] text-subtle">
             Written by @{p.written_by} · {ago(p.created_at, Math.floor(Date.now() / 1000))}
             {p.revisions.length > 1 && <> · {p.revisions.length} revisions</>}
-            {p.budget_usd !== null && pending && <> · {usd(p.budget_usd)} is set aside when it&apos;s approved, for the parts that run on keys</>}
+            {p.budget_usd !== null && pending && <> · approving sets {usd(p.budget_usd)} aside for 31 days for the turns that run on keys</>}
           </p>
           {pending && mine && (
             <div className="space-y-3">
@@ -336,7 +335,7 @@ function PlanCard({ goal, bots, viewer, onChanged }: { goal: Goal; bots: BotRow[
 }
 
 function PlanPart({ n, part, bots, owner }: { n: number; part: Plan["children"][number]; bots: BotRow[]; owner: string }) {
-  const bot = bots.find((b) => b.id === part.bot || b.handle === part.bot);
+  const bot = part.bot ? bots.find((b) => b.id === part.bot) : undefined;
   return (
     <li className="flex gap-3 px-3.5 py-3">
       <span className="mt-px grid size-5 shrink-0 place-items-center rounded-full border border-line-2 font-mono text-[10.5px] text-subtle">{n}</span>
@@ -344,7 +343,15 @@ function PlanPart({ n, part, bots, owner }: { n: number; part: Plan["children"][
         <p className="text-[13px] font-medium">{part.title}</p>
         <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px] text-muted">
           <span className="inline-flex items-center gap-1.5">
-            {bot && <BotAvatar owner={owner} handle={bot.handle} avatar={bot.avatar} size={16} />}@{bot?.handle ?? part.bot}
+            {bot ? (
+              <>
+                <BotAvatar owner={owner} handle={bot.handle} avatar={bot.avatar} size={16} />@{bot.handle}
+              </>
+            ) : part.bot ? (
+              "A bot you can't see"
+            ) : (
+              "No bot chosen yet"
+            )}
           </span>
           {part.after.length > 0 && (
             <span className="inline-flex items-center gap-1 text-subtle">
@@ -387,7 +394,7 @@ function PartFoot({ c, now }: { c: GoalChild; now: number }) {
       <span className="inline-flex min-w-0 items-center gap-1.5">
         <Icon className="size-3.5 shrink-0" strokeWidth={1.5} />
         <span className="font-mono">#{c.change.number}</span>
-        <span className="truncate">{landed ? "landed" : checks === "passing" ? "checks pass" : checks === "failing" ? <span className="text-danger">checks fail</span> : checks === "pending" ? "checks running" : "open"}</span>
+        <span className="truncate">{landed ? "landed" : checks === "passing" ? "checks pass" : checks === "failing" ? <span className="text-danger">checks fail</span> : checks === "pending" ? "checks running" : c.change.state}</span>
       </span>
     );
   }
@@ -405,10 +412,20 @@ function PartState({ c }: { c: GoalChild }) {
       <WaitingFace bot={c.bot} />
       Waiting
     </span>
+  ) : st === "unfinished" ? (
+    <StateGlyph state="blocked" label="Not done yet" />
   ) : (
     <StateGlyph state={st} />
   );
 }
+
+/** An issue opened by someone who can't push: its title is theirs, not the lead's. */
+const Outside = ({ c }: { c: GoalChild }) =>
+  c.work.outside ? (
+    <span title="Opened by someone who can't push to the repo" className="ml-1.5 rounded-[5px] border border-line px-1 align-[1px] text-[10.5px] text-muted">
+      outside
+    </span>
+  ) : null;
 
 function PartCard({ c, repo, now, hot, onHot, mount }: { c: GoalChild; repo: string; now: number; hot: number | null; onHot: (n: number | null) => void; mount: (n: number, el: HTMLElement | null) => void }) {
   const dim = hot !== null && hot !== c.work.number;
@@ -426,6 +443,7 @@ function PartCard({ c, repo, now, hot, onHot, mount }: { c: GoalChild; repo: str
         </span>
         <span className="mt-1.5 line-clamp-2 block text-[13px] leading-snug">
           <span className="font-mono text-[12px] text-subtle">#{c.work.number}</span> {c.work.title}
+          <Outside c={c} />
         </span>
         {c.digest && (
           <span className="mt-1 line-clamp-2 block text-[12px] leading-snug text-muted">
@@ -550,6 +568,7 @@ function PartList({ board, repo, now }: { board: GoalBoard; repo: string; now: n
             </Row>
             <span className="line-clamp-2 block text-[13.5px] leading-snug">
               <span className="font-mono text-[12px] text-subtle">#{c.work.number}</span> {c.work.title}
+              <Outside c={c} />
             </span>
             {c.digest && (
               <span className="line-clamp-2 block text-[12.5px] leading-snug text-muted">
@@ -563,10 +582,10 @@ function PartList({ board, repo, now }: { board: GoalBoard; repo: string; now: n
                 </span>
               )}
               <PartFoot c={c} now={now} />
-              {(c.after ?? []).length > 0 && childState(c) !== "waiting" && (
+              {c.after.length > 0 && childState(c) !== "waiting" && (
                 <span className="inline-flex items-center gap-1">
                   <CornerDownRight className="size-3.5" />
-                  after {list((c.after ?? []).map((n) => `#${n}`))}
+                  after {list(c.after.map((n) => `#${n}`))}
                 </span>
               )}
             </span>

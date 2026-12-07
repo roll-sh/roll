@@ -1,19 +1,21 @@
-import { ArrowDown, ArrowUp, Check, ClipboardCopy, ExternalLink, GripVertical, LogIn, Server, Trash2, Box } from "lucide-react";
+import { ArrowDown, ArrowUp, Check, ClipboardCopy, ExternalLink, GripVertical, LogIn, RotateCw, Server, Trash2 } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
 import { useReducedMotion } from "@roll/brand";
 import { ProviderLogo } from "@/components/agents/provider-logo";
 import { confirmAction } from "@/components/confirm-dialog";
 import { Switch } from "@/components/ui";
 import { sealTo } from "@/lib/agents-seal";
-import { viewerBots, type BotOptions, type Pool, type PoolAccount, type PoolHealth, type PoolPatch, type PoolSignin } from "@/lib/bots-api";
+import { viewerBots, type BotOptions, type Pool, type PoolAccount, type PoolAccountState, type PoolPatch, type PoolProvider, type PoolSignin } from "@/lib/bots-api";
 import { copyPlain } from "@/lib/clipboard";
+import { ApiError } from "@/lib/code-call";
 import { duration, providerName } from "@/lib/bot-state";
 import { ChoiceList, errorText, field, ghost, Section, sheet, solid, Tag } from "./app-ui";
 import { useNow } from "./clock";
 import { EndpointSelect } from "./credential-picker";
 
 /**
- * An org's pool (docs/code/bots.md §6.3): made in a few steps by an admin; then its accounts
+ * An org's pool (docs/code/bots.md §6.3): made by an admin on one of the org's machines (one whose
+ * config.toml has `[pool]`: roll never installs the proxy); then its accounts
  * (whose, healthy or limited or signed out, how much of each window is used, the order bots try
  * them in, dragged or moved with the keyboard), how it routes and what happens when every account
  * is limited. A member adds their own account by signing in, pastes back the address their
@@ -24,7 +26,7 @@ import { EndpointSelect } from "./credential-picker";
 /** §6.3's one line, where the pool is made and where an account is added: small and plain. */
 export const POOL_TERMS = "Pooled subscription sign-ins are outside the providers' terms (read 2026-12-06), and a provider can limit or close an account in the pool.";
 
-const HEALTH: Record<PoolHealth["state"], { word: string; tone: string; dot: string }> = {
+const HEALTH: Record<PoolAccountState, { word: string; tone: string; dot: string }> = {
   ready: { word: "Ready", tone: "text-fg/85", dot: "bg-ok" },
   limited: { word: "Limited", tone: "text-fg/85", dot: "bg-fg/50" },
   capped: { word: "At its cap", tone: "text-muted", dot: "bg-fg/40" },
@@ -68,11 +70,24 @@ function Windows({ account: a }: { account: PoolAccount }) {
   );
 }
 
+/** The provider's logo for a pool account (the agents' logos are keyed by their own ids). */
+const poolLogo = (provider: PoolProvider | string) => ({ id: provider === "antigravity" ? "acp:antigravity" : provider, name: providerName(provider) });
+
+/** What a machine needs to host the pool, said once where it's made and where it fails. */
+function PoolNeeds({ org }: { org: string }) {
+  return (
+    <p className="text-[12.5px] leading-relaxed text-muted">
+      A pool runs on one of {org}&apos;s machines whose <span className="font-mono text-[12px]">config.toml</span> has a <span className="font-mono text-[12px]">[pool]</span> section naming the proxy (<span className="font-mono text-[12px]">proxy = &quot;/path/to/cli-proxy-api&quot;</span>). roll never downloads or installs it: put it on the machine, add the section, and restart <span className="font-mono text-[12px]">roll agent up</span>.
+    </p>
+  );
+}
+
 // ── making one ──
 
 export function CreatePool({ org, options, onMade }: { org: string; options: BotOptions | null; onMade: (p: Pool) => void }) {
-  const machines = (options?.homes ?? []).filter((h) => h.home.kind === "machine" && h.online);
-  const [host, setHost] = useState<string>("sandbox");
+  // Only the org's machines can host it: a sandbox can't yet (no image carries the proxy).
+  const machines = (options?.homes ?? []).flatMap((h) => (h.home.kind === "machine" ? [{ id: h.home.id, label: h.label, online: h.online }] : []));
+  const [host, setHost] = useState<string>(() => (machines.find((m) => m.online) ?? machines[0])?.id ?? "");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   return (
@@ -80,24 +95,28 @@ export function CreatePool({ org, options, onMade }: { org: string; options: Bot
       <div className="border-b border-line px-5 py-4">
         <p className="text-[14px] font-semibold tracking-[-0.02em]">Make a pool</p>
         <p className="mt-1 max-w-[62ch] text-[12.5px] leading-relaxed text-muted">
-          A pool is a proxy roll runs for {org}: members sign their own Claude or ChatGPT accounts in to it, and bots set to the pool run on them, one after another as each fills up. roll never sees the sign-ins.
+          A pool is a proxy on one of {org}&apos;s machines: members sign their own Claude or ChatGPT accounts in to it, and bots set to the pool run on them, one after another as each fills up. The sign-ins stay on that machine; roll never sees them.
         </p>
       </div>
       <ol className="divide-y divide-line">
-        <li className="px-5 py-4">
-          <p className="mb-2.5 text-[12.5px] font-medium">
+        <li className="space-y-2.5 px-5 py-4">
+          <p className="text-[12.5px] font-medium">
             <span className="mr-2 font-mono text-subtle">1</span>Where it runs
           </p>
-          <ChoiceList
-            name="pool-host"
-            label="Where the pool runs"
-            value={host}
-            onChange={setHost}
-            options={[
-              { value: "sandbox", label: "A roll sandbox", badge: <Tag>Recommended</Tag>, means: "Always on, small, and only the pool runs in it. It costs nothing while no bot is running." },
-              ...machines.map((m) => ({ value: m.home.kind === "machine" ? m.home.id : "", label: m.label, means: "Runs on that computer. The pool is offline whenever it is." })),
-            ]}
-          />
+          <PoolNeeds org={org} />
+          {machines.length ? (
+            <ChoiceList
+              name="pool-host"
+              label="Where the pool runs"
+              value={host}
+              onChange={setHost}
+              options={machines.map((m) => ({ value: m.id, label: m.label, means: m.online ? "Online. The pool is offline whenever this machine is." : "Offline now: the pool is set up when it's back." }))}
+            />
+          ) : (
+            <p className="rounded-lg border border-dashed border-line-2 px-3.5 py-3 text-[12.5px] leading-relaxed text-muted">
+              {org} has no machines yet. Run <span className="font-mono text-[12px]">roll agent up</span> on the computer that will host the pool, signed in to {org}, and it shows here.
+            </p>
+          )}
         </li>
         <li className="px-5 py-4">
           <p className="mb-1 text-[12.5px] font-medium">
@@ -112,12 +131,12 @@ export function CreatePool({ org, options, onMade }: { org: string; options: Bot
           {error && <span className="text-[12px] text-danger">{error}</span>}
           <button
             type="button"
-            disabled={busy}
+            disabled={busy || !host}
             onClick={async () => {
               setBusy(true);
               setError(null);
               try {
-                onMade(await viewerBots.createPool(org, { host: host === "sandbox" ? { kind: "sandbox" } : { kind: "machine", id: host } }));
+                onMade(await viewerBots.createPool(org, { host: { kind: "machine", id: host } }));
               } catch (e) {
                 setError(errorText(e));
                 setBusy(false);
@@ -141,28 +160,51 @@ export function PoolView({ org, label = org, pool: initial, admin, viewer, optio
   const now = useNow(true, Math.floor(Date.now() / 1000));
   // A pool being made, or a sign-in about to land: read it again shortly.
   useEffect(() => {
-    if (pool.state !== "creating") return;
+    if (pool.state !== "creating" && pool.state !== "removing") return;
     const t = window.setInterval(() => void viewerBots.pool(org).then((p) => p && setPool(p)), 1500);
     return () => window.clearInterval(t);
   }, [pool.state, org]);
+  const [checking, setChecking] = useState(false);
+  const [removeError, setRemoveError] = useState<string | null>(null);
   const reload = () => void viewerBots.pool(org).then((p) => (p ? setPool(p) : onGone()));
+  // Reading the pool sets it up again on its machine when it isn't ready.
+  const checkAgain = () => {
+    setChecking(true);
+    void viewerBots
+      .pool(org)
+      .then((p) => (p ? setPool(p) : onGone()), () => null)
+      .finally(() => setChecking(false));
+  };
   const mine = pool.accounts.filter((a) => a.member === viewer);
   const healthy = pool.accounts.filter((a) => a.enabled && a.health.state === "ready").length;
   return (
     <div className="space-y-10">
       <div className={`${sheet} flex flex-wrap items-center gap-x-6 gap-y-3 px-5 py-4`}>
         <span className="flex items-center gap-2.5">
-          <span className="grid size-8 place-items-center rounded-lg border border-line-2 text-muted">{pool.host.kind === "sandbox" ? <Box className="size-4" /> : <Server className="size-4" />}</span>
+          <span className="grid size-8 place-items-center rounded-lg border border-line-2 text-muted">
+            <Server className="size-4" />
+          </span>
           <span>
-            <span className="block text-[13.5px] font-medium">{pool.state === "creating" ? <span className="shimmer">Starting the pool…</span> : pool.state === "unreachable" ? "The pool isn't reachable" : pool.state === "removing" ? "Removing the pool…" : `${label}'s pool`}</span>
+            <span className="block text-[13.5px] font-medium">{pool.state === "creating" ? <span className="shimmer">Setting the pool up…</span> : pool.state === "unreachable" ? "The pool isn't running" : pool.state === "removing" ? "Removing the pool…" : `${label}'s pool`}</span>
             <span className="block text-[12px] text-muted">
-              On {pool.host.label} · {pool.proxy_version}
+              On {pool.host.label}
+              {pool.proxy_version ? ` · ${pool.proxy_version}` : ""}
             </span>
           </span>
         </span>
         <Stat label="Accounts" value={admin ? `${healthy} of ${pool.accounts.length} ready` : `${mine.length} yours`} />
         <Stat label="Running now" value={`${pool.live} of ${pool.live_limit}`} />
         <Stat label="Order" value={pool.strategy === "fill_first" ? "Fill one, then the next" : pool.strategy === "round_robin" ? "Take turns" : "By weight"} />
+        {pool.error && (
+          <div role="alert" className="basis-full space-y-2 border-t border-line pt-3">
+            <p className="text-[12.5px] leading-relaxed text-danger">{pool.error.charAt(0).toUpperCase() + pool.error.slice(1)}{/[.!?]$/.test(pool.error) ? "" : "."}</p>
+            {admin && <PoolNeeds org={label} />}
+            <button type="button" onClick={checkAgain} disabled={checking} className={ghost}>
+              <RotateCw className={`size-3.5 ${checking ? "animate-spin motion-reduce:animate-none" : ""}`} />
+              {checking ? "Checking…" : "Try again"}
+            </button>
+          </div>
+        )}
       </div>
 
       {admin ? (
@@ -206,17 +248,18 @@ export function PoolView({ org, label = org, pool: initial, admin, viewer, optio
       )}
 
       {admin && (
-        <Section title="Remove the pool" lead="The pool deletes every sign-in in it. Bots set to the pool stop until you choose something else for them.">
+        <Section title="Remove the pool" lead="Its machine stops the proxy and deletes every sign-in in it. Bots set to the pool wait until you choose something else for them. Members aren't told: let them know.">
           <button
             type="button"
             onClick={async () => {
-              if (!(await confirmAction(`Remove ${label}'s pool? Every sign-in in it is deleted.`, { action: "Remove", danger: true }))) return;
-              await viewerBots.removePool(org).then(onGone, () => null);
+              if (!(await confirmAction(`Remove ${label}'s pool? Every sign-in in it is deleted, and members aren't told.`, { action: "Remove", danger: true }))) return;
+              await viewerBots.removePool(org).then(onGone, (e) => setRemoveError(errorText(e)));
             }}
             className="inline-flex h-7 items-center rounded-lg border border-danger/40 px-2.5 text-[12.5px] text-danger transition-colors duration-150 hover:bg-danger/[0.08]"
           >
             Remove the pool
           </button>
+          {removeError && <p className="mt-2 text-[12px] text-danger">{removeError}</p>}
         </Section>
       )}
     </div>
@@ -272,17 +315,21 @@ function AccountOrder({ org, pool, now, viewer, onChanged, onReload }: { org: st
     // A poll that lands mid-drag waits for the drop.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pool.accounts]);
+  // Bots try the highest priority first: the top row gets the most, each one under it one less,
+  // and only the rows whose number changes are sent.
   const save = async (id: string, next: PoolAccount[], before: PoolAccount[]) => {
     const to = next.findIndex((a) => a.id === id);
     setOrder(next);
     setSaid(`${next[to].label} moved to ${to + 1} of ${next.length}.`);
     setError(null);
+    const ranked = next.map((x, i) => ({ ...x, priority: next.length - i }));
     try {
-      await viewerBots.patchAccount(org, id, { priority: to + 1 });
-      onChanged({ ...pool, accounts: next.map((x, i) => ({ ...x, priority: i + 1 })) });
+      for (const a of ranked) if (a.priority !== next.find((x) => x.id === a.id)?.priority) await viewerBots.patchAccount(org, a.id, { priority: a.priority });
+      onChanged({ ...pool, accounts: ranked });
     } catch (e) {
       setOrder(before);
       setError(errorText(e));
+      onReload();
     }
   };
   const move = (id: string, to: number, focus = false) => {
@@ -374,7 +421,7 @@ function AccountOrder({ org, pool, now, viewer, onChanged, onReload }: { org: st
               <GripVertical className="size-4" />
             </span>
             <span className="w-4 shrink-0 font-mono text-[12px] text-subtle tabular-nums">{i + 1}</span>
-            <ProviderLogo provider={{ id: a.provider, name: providerName(a.provider) }} className="size-4 shrink-0" />
+            <ProviderLogo provider={poolLogo(a.provider)} className="size-4 shrink-0" />
             <span className="min-w-0 flex-1">
               <span className="flex items-center gap-2">
                 <span className="truncate text-[13px] font-medium">{a.label}</span>
@@ -383,7 +430,7 @@ function AccountOrder({ org, pool, now, viewer, onChanged, onReload }: { org: st
               </span>
               <span className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-1">
                 <HealthWord account={a} now={now} />
-                <span className="text-[11.5px] text-subtle">{a.member ? `@${a.member}` : `added by @${a.added_by}`}{a.cap_percent < 100 ? ` · capped at ${a.cap_percent}%` : ""}{a.requests_today !== null ? ` · ${a.requests_today} today` : ""}</span>
+                <span className="text-[11.5px] text-subtle">{a.member ? `@${a.member}` : `added by @${a.added_by}`}{a.cap_percent < 100 ? ` · capped at ${a.cap_percent}%` : ""}</span>
               </span>
             </span>
             <span className="order-last w-full pl-[52px] sm:order-none sm:w-auto sm:pl-0">
@@ -433,7 +480,7 @@ function MyAccount({ org, account: a, now, onChanged }: { org: string; account: 
   return (
     <li className="space-y-3 px-4 py-3.5">
       <div className="flex flex-wrap items-center gap-3">
-        <ProviderLogo provider={{ id: a.provider, name: providerName(a.provider) }} className="size-4 shrink-0" />
+        <ProviderLogo provider={poolLogo(a.provider)} className="size-4 shrink-0" />
         <span className="min-w-0 flex-1">
           <span className="block truncate text-[13px] font-medium">{a.label}</span>
           <HealthWord account={a} now={now} />
@@ -484,7 +531,7 @@ function MyAccount({ org, account: a, now, onChanged }: { org: string; account: 
  * browser). The address holds a one-time code, so it's sealed here to the pool's own key before it
  * goes anywhere, and the field is cleared the moment it's sent.
  */
-export function AddAccount({ org, pool, onAdded }: { org: string; pool: Pick<Pool, "seal_key">; onAdded: () => void }) {
+export function AddAccount({ org, pool, onAdded }: { org: string; pool: Pick<Pool, "seal_key" | "state">; onAdded: () => void }) {
   const [signin, setSignin] = useState<PoolSignin | null>(null);
   const [phase, setPhase] = useState<"pick" | "starting" | "open" | "sending" | "waiting" | "done" | "failed">("pick");
   const [error, setError] = useState<string | null>(null);
@@ -554,7 +601,8 @@ export function AddAccount({ org, pool, onAdded }: { org: string; pool: Pick<Poo
     } catch (e) {
       if (el) el.value = "";
       setPhase("open");
-      setError(errorText(e).includes("expired") ? "That sign-in expired (they last five minutes). Start again." : errorText(e));
+      const said = errorText(e);
+      setError(e instanceof ApiError && e.status === 410 ? "That sign-in expired (they last five minutes). Start again." : e instanceof ApiError && e.status === 400 ? "The pool couldn't use that address. Copy the whole address from the page the sign-in ended on, and paste it again." : said);
     }
   };
   const cancel = () => {
@@ -565,14 +613,19 @@ export function AddAccount({ org, pool, onAdded }: { org: string; pool: Pick<Poo
   };
   return (
     <div className={`${sheet} overflow-hidden`}>
-      {phase === "pick" || phase === "starting" || phase === "failed" ? (
+      {(phase === "pick" || phase === "starting" || phase === "failed") && (pool.state !== "ready" || !pool.seal_key) ? (
+        <p className="px-4 py-4 text-[13px] text-muted">Accounts can be added once the pool is running on its machine.</p>
+      ) : phase === "pick" || phase === "starting" || phase === "failed" ? (
         <div className="flex flex-wrap gap-2 px-4 py-4">
-          {[
-            { id: "claude", name: "Claude" },
-            { id: "codex", name: "ChatGPT" },
-          ].map((p) => (
+          {(
+            [
+              { id: "claude", name: "Claude" },
+              { id: "codex", name: "ChatGPT" },
+              { id: "antigravity", name: "Antigravity" },
+            ] as const
+          ).map((p) => (
             <button key={p.id} type="button" disabled={phase === "starting"} onClick={() => void start(p.id)} className={`${ghost} h-9 px-3`}>
-              <ProviderLogo provider={p} className="size-4" />
+              <ProviderLogo provider={poolLogo(p.id)} className="size-4" />
               Sign in with {p.name}
             </button>
           ))}
@@ -583,7 +636,7 @@ export function AddAccount({ org, pool, onAdded }: { org: string; pool: Pick<Poo
             <Check className="size-3.5" />
           </span>
           <span className="min-w-0 flex-1 text-[13px]">
-            <span className="font-medium">{signin?.account?.label ?? "Your account"} is in the pool.</span> <span className="text-muted">Bots may use up to {signin?.account?.cap_percent ?? 80}% of it; change that above.</span>
+            <span className="font-medium">{signin?.account?.label ?? "Your account"} is in the pool.</span> <span className="text-muted">Bots may use up to {signin?.account?.cap_percent ?? 50}% of it; change that above.</span>
           </span>
           <button ref={another} type="button" onClick={cancel} className={ghost}>
             Add another
@@ -654,7 +707,7 @@ export function AddAccount({ org, pool, onAdded }: { org: string; pool: Pick<Poo
 }
 
 function PoolSettings({ org, pool, options, onSaved }: { org: string; pool: Pool; options: BotOptions | null; onSaved: (p: Pool) => void }) {
-  const keys = ["pool_for", "strategy", "when_limited", "fallback_endpoint", "join_policy", "max_live", "monthly_usd"] as const;
+  const keys = ["strategy", "when_limited", "fallback_endpoint", "join_policy", "max_live", "monthly_usd"] as const;
   const [v, setV] = useState<PoolPatch>(() => Object.fromEntries(keys.map((k) => [k, pool[k]])));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -712,19 +765,6 @@ function PoolSettings({ org, pool, options, onSaved }: { org: string; pool: Pool
           options={[
             { value: "own_choice", label: "Members choose to add their own", means: "Each member decides whether to add theirs, and how much of it bots may use." },
             { value: "org_accounts", label: "Only the org's own accounts", means: "Admins add accounts the org pays for. Members add none." },
-          ]}
-        />
-      </div>
-      <div>
-        <p className="mb-2 text-[12.5px] font-medium">Who can use it</p>
-        <ChoiceList
-          name="pool-for"
-          label="Who can use the pool"
-          value={v.pool_for!}
-          onChange={(pool_for) => setV({ ...v, pool_for })}
-          options={[
-            { value: "bots", label: "Bots only", means: "Only bots' turns run on the pool. Members use their own accounts for their own work." },
-            { value: "bots_and_members", label: "Bots and members' own agents", means: "Members' agents may run on the pool too, when they choose it on their computer." },
           ]}
         />
       </div>

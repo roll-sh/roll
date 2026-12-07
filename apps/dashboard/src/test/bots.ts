@@ -155,12 +155,15 @@ export const mentionable = (over: Partial<MentionOption> = {}): MentionOption =>
 });
 
 export const goalChild = (number: number, handle: string, over: Partial<GoalChild> = {}): GoalChild => ({
-  work: { id: `wi_${number}`, number, title: `Part ${number}`, state: "open" },
+  work: { id: `wi_${number}`, number, title: `Part ${number}`, state: "open", outside: false },
   bot: publicBot({ id: `bot_${handle}`, handle }),
   display: "working",
   session: null,
   blocked_by: [],
+  after: over.blocked_by ?? [],
   change: null,
+  digest: `@${handle} is on it.`,
+  done: false,
   usd: 0,
   started_at: T0,
   ended_at: null,

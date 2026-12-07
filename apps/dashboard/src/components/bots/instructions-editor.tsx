@@ -1,7 +1,7 @@
 import { History, RotateCcw } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { ApiError } from "@/lib/code-call";
-import { diffLines } from "@/lib/diff";
+import { diffLines, type Line } from "@/lib/diff";
 import { viewerBots, type Instructions, type InstructionsRevision } from "@/lib/bots-api";
 import { ago } from "@/lib/time";
 import { errorText, Failed, field, ghost, Rows, SavedNote, sheet, solid, Tag, useLoad } from "./app-ui";
@@ -137,7 +137,8 @@ function VersionDiff({ owner, handle, rev, onRestore }: { owner: string; handle:
       on = false;
     };
   }, [owner, handle, rev]);
-  const lines = useMemo(() => (pair ? diffLines(pair[0]?.text ?? "", pair[1].text) : []), [pair]);
+  // Against nothing (the first version), every line is new: "" would read as one unchanged blank line.
+  const lines = useMemo((): Line[] => (!pair ? [] : pair[0]?.text ? diffLines(pair[0].text, pair[1].text) : pair[1].text.split("\n").map((text, j) => ({ kind: "add", text, old: null, new: j + 1 }))), [pair]);
   const added = lines.filter((l) => l.kind === "add").length;
   const removed = lines.filter((l) => l.kind === "del").length;
   return (

@@ -198,7 +198,8 @@ function Row({ bot: initial, ctx, viewer, onChanged }: { bot: BotRow; ctx: Retur
   const pct = budget ? Math.min(100, (spent / budget) * 100) : 0;
   const why = useHoldWhy(b, display === "blocked" && !b.estop && !ctx?.settings.estop && on);
   // Held on its budget: the server's words say so; with none read yet, a spent budget on a key does.
-  const raise = why ? why.raise : !!budget && spent >= budget && b.busy > 0;
+  const monthSpent = !!budget && spent >= budget;
+  const raise = why ? why.raise : monthSpent && b.busy > 0;
   const nowSec = Math.floor(Date.now() / 1000);
   const again = why?.resume_at && why.resume_at > nowSec ? ` It ${startsAgain(why.resume_at, nowSec)}.` : "";
   const href = botAppHref(b.owner, b.handle);
@@ -252,8 +253,14 @@ function Row({ bot: initial, ctx, viewer, onChanged }: { bot: BotRow; ctx: Retur
       </Link>
       <span className="relative z-10 col-span-2 flex min-w-0 lg:col-span-1">
         {raise ? (
-          <Link href={budgetHref(b.owner, b.handle)} className="inline-flex h-[22px] max-w-full min-w-0 items-center rounded-md border border-danger/40 px-1.5 text-[11.5px] text-danger transition-colors duration-150 hover:bg-danger/[0.08]">
-            <span className="truncate">Budget spent · Raise the budget</span>
+          // Spent only when the month's is: a hold can be on a session's or a goal's budget, before
+          // anything is spent (the next turn's estimate is over it); the row's line says which.
+          <Link
+            href={budgetHref(b.owner, b.handle)}
+            title={why?.text}
+            className={`inline-flex h-[22px] max-w-full min-w-0 items-center rounded-md border px-1.5 text-[11.5px] transition-colors duration-150 ${monthSpent ? "border-danger/40 text-danger hover:bg-danger/[0.08]" : "border-line-2 text-muted hover:bg-fg/[0.06] hover:text-fg"}`}
+          >
+            <span className="truncate">{monthSpent ? "Budget spent · Raise the budget" : "Waits on a budget · Raise it"}</span>
           </Link>
         ) : decision && decision.kind !== "run" ? (
           <span title={decisionLine(decision)} className="inline-flex h-[22px] max-w-full min-w-0 items-center rounded-md border border-dashed border-line px-1.5 text-[11.5px] text-subtle">

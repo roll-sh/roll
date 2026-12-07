@@ -6,7 +6,7 @@ import { Contributions } from "@/components/owner/profile-calendar";
 import { Portrait } from "@/components/repo/avatar";
 import { PAGE } from "@/components/repo/public-header";
 import { useDismiss } from "@/components/ui";
-import { mentionOf, subjectHref, type PublicActivity, type PublicBot } from "@/lib/bots-api";
+import { mentionOf, subjectHref, subjectTitle, type PublicActivity, type PublicBot } from "@/lib/bots-api";
 import type { BotPage } from "@/lib/bots-read";
 import { copyPlain } from "@/lib/clipboard";
 import { activityDays, activityStats, STATES } from "@/lib/bot-state";
@@ -189,7 +189,9 @@ function Way({ icon: Icon, title, text }: { icon: typeof Eye; title: string; tex
 const MORE = 20;
 
 function Activity({ bot: b, activity, now }: { bot: PublicBot; activity: PublicActivity[] | null; now: number }) {
-  const list = useMemo(() => activity ?? [], [activity]);
+  // Only work on a pull request or an issue is public: a chat is its asker's (roll answers chats a
+  // repo was picked for too).
+  const list = useMemo(() => (activity ?? []).filter((a) => a.subject.kind === "change" || a.subject.kind === "work"), [activity]);
   const days = useMemo(() => activityDays(list, now), [list, now]);
   const stats = activityStats(list, now);
   const [layer, setLayer] = useState<Layer>("all");
@@ -289,10 +291,10 @@ function ActivityRow({ a, now }: { a: PublicActivity; now: number }) {
           <Icon className="size-3.5 shrink-0 text-subtle" />
           {href ? (
             <Link href={href} className="truncate font-medium text-fg outline-none after:absolute after:inset-0 hover:underline focus-visible:underline">
-              {a.subject.title}
+              {subjectTitle(a.subject)}
             </Link>
           ) : (
-            <span className="truncate font-medium">{a.subject.title}</span>
+            <span className="truncate font-medium">{subjectTitle(a.subject)}</span>
           )}
         </p>
       </div>

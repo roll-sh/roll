@@ -1,10 +1,9 @@
 /**
  * Client for roll bots (docs/code/bots.md): named teammates under an owner that people mention,
  * delegate issues to and ask for reviews. The types and routes are the server's as built
- * (docs/code/http-api.md, "Bots"; bots.md §8.6), field for field; change both together. What the
- * dashboard needs that the server doesn't give yet is marked "Proposed", each saying why, and every
- * reader of it lives without it (a 404 reads as none). The pool and leads' goals are being built:
- * their types are the design's (§10.6) until then.
+ * (docs/code/http-api.md, "Bots"; bots.md §8.6), slices 1 to 10, field for field; change both
+ * together. What the dashboard needs that the server doesn't give yet is marked "Proposed" or "Not
+ * built", each saying why, and every reader of it lives without it (a 404 reads as none).
  *
  * In the browser, calls go out as the viewer (their session or saved token), quietly: a public page
  * never asks anyone to sign in. Public pages (an owner's Bots tab, a bot's profile) read on the
@@ -325,34 +324,48 @@ export interface Seat {
   minutes: number;
   tokens: number;
   bots: string[];
-  pool_accounts: { id: string; state: PoolHealth["state"] }[];
+  pool_accounts: { id: string; state: PoolAccountState }[];
 }
 
+export type PoolAccountState = "ready" | "limited" | "capped" | "signed_out" | "off" | "unknown";
 export interface PoolHealth {
-  state: "ready" | "limited" | "capped" | "signed_out" | "off" | "unknown";
+  /** `capped`: past its member's cap; `unknown`: no quota signals yet. */
+  state: PoolAccountState;
   windows: { id: string; used_percent: number; resets_at: number | null }[];
   recovery_stage: string | null;
   checked_at: number | null;
 }
+/** The providers a member can add an account of (`pool_limits::PROVIDERS`). */
+export type PoolProvider = "claude" | "codex" | "antigravity";
 export interface PoolAccount {
   id: string;
+  /** null: the org's own. */
   member: string | null;
   added_by: string;
-  provider: string;
+  provider: PoolProvider;
   label: string;
   enabled: boolean;
+  /** -1000 to 1000: bots try the highest first (ties by age). */
   priority: number;
+  /** 1 to 1000. */
   weight: number;
+  /** 1 to 100: the share of each window the member lends (50 when added). */
   cap_percent: number;
   health: PoolHealth;
-  requests_today: number | null;
+  /** The proxy's count isn't read: always null. */
+  requests_today: null;
   created_at: number;
 }
+/**
+ * An org's pool: a proxy on one of its machines whose `config.toml` has `[pool]` (a sandbox can't
+ * host one yet: 400 `pool_sandbox`).
+ */
 export interface Pool {
   state: "creating" | "ready" | "unreachable" | "removing";
-  host: Home;
+  host: { kind: "machine"; id: string; label: string };
   proxy_version: string;
-  pool_for: "bots" | "bots_and_members";
+  /** Only the org's bots: members' own agents on the pool aren't built (400 `pool_for`). */
+  pool_for: "bots";
   join_policy: "own_choice" | "org_accounts";
   strategy: "round_robin" | "fill_first" | "weighted";
   when_limited: "hold" | "fallback";
@@ -361,18 +374,20 @@ export interface Pool {
   monthly_usd: number | null;
   live: number;
   live_limit: number;
+  /** The host's: seal a sign-in's address to it. Empty until the host has said it. */
   seal_key: string;
-  /** A member sees only their own. */
+  /** Why the host couldn't be reached or set up; null when it was. */
+  error: string | null;
+  /** An admin sees all; a member only their own. */
   accounts: PoolAccount[];
   created_by: string;
   created_at: number;
   updated_at: number;
 }
 export interface PoolCreate {
-  host: { kind: "sandbox" } | { kind: "machine"; id: string };
+  host: { kind: "machine"; id: string };
 }
 export interface PoolPatch {
-  pool_for?: Pool["pool_for"];
   join_policy?: Pool["join_policy"];
   strategy?: Pool["strategy"];
   when_limited?: Pool["when_limited"];
@@ -389,7 +404,7 @@ export interface PoolAccountPatch {
 }
 export interface PoolSignin {
   id: string;
-  provider: string;
+  provider: PoolProvider;
   url: string;
   state: "wait" | "ok" | "error";
   error: string | null;
@@ -398,8 +413,8 @@ export interface PoolSignin {
 }
 /**
  * The pasted address, sealed in the browser to `Pool.seal_key` (`roll-seal-v1`, associated data
- * `roll-pool-signin:<signin id>`). §10.6 types it as a string; proposed: the box as endpoint keys
- * send it (agents' `SealedSecret`), so both sides share one decoder.
+ * `roll-pool-signin:<signin id>`): the box endpoint keys are sent in. 400 `bad_box` when the host
+ * can't open it or the address isn't this sign-in's.
  */
 export interface PoolSigninFinish {
   sealed: SealedSecret;
@@ -423,10 +438,17 @@ export interface Acceptance {
 }
 export interface PlanChild {
   title: string;
-  bot: string;
+  /** A bot's id (`bot_…`); null: no bot chosen yet. */
+  bot: string | null;
   acceptance: Acceptance[];
+  /** 1-based positions of earlier children it follows. */
   after: number[];
 }
+/**
+ * A goal's plan, its newest revision. Writing one is on top of `base_rev` (409 `stale_rev`
+ * otherwise), and approving names the newest `rev` (409 `stale_rev` for an older one). At most 30
+ * children (429 `cap`).
+ */
 export interface Plan {
   work_id: string;
   rev: number;
@@ -444,6 +466,8 @@ export interface WorkRef {
   number: number;
   title: string;
   state: string;
+  /** Opened by someone who can't push to the repo (anyone could have): its title is theirs. */
+  outside: boolean;
 }
 export interface Mentionable {
   kind: "person" | "bot";
@@ -504,6 +528,7 @@ export interface InboxItem {
   request: BotRequest;
   subject: Subject;
 }
+/** Not built (§5.7, 9): nothing reads it until the server answers it. */
 export interface Digest {
   date: string;
   goals: { owner: string; work: WorkRef; done: number; total: number; blocked: WorkRef[]; needs: { user: string; count: number }[]; usd: number }[];
@@ -613,10 +638,11 @@ export interface HomeOption {
 }
 
 /**
- * A lead's goal as the team view reads it (§5.7): the plan and its revisions, each child with its
- * bot, state, blockers, spend and pull request, and the summary. §10.6 has the plan and the
- * blockers per issue; the view needs the subtree in one read. Proposed:
- * `GET /v1/code/work/{id}/goal`.
+ * A lead's goal as the team view reads it (§5.7, `GET /v1/code/work/{id}/goal`): the plan and its
+ * revisions, each child with its bot, state, blockers, spend and pull request, and roll's lines
+ * about it. A lead makes at most 30 issues a goal and 10 an hour, and hands one issue out at most
+ * 3 times (the 4th opens a `blocked` request for the goal's approver). The goal's status comment
+ * and `WorkItem.parent_id`/`acceptance` in answers aren't built.
  */
 export interface Goal {
   work: WorkRef & { repo: string };
@@ -625,14 +651,14 @@ export interface Goal {
   plan: Plan | null;
   /** The open plan request, while the plan waits for approval. */
   request: BotRequest | null;
-  /**
-   * Proposed: the last "Ask for changes" on the current revision, until the lead writes the next one
-   * and asks again. Without it, a plan being revised reads the same as one no one was asked about.
-   */
-  changes_asked?: { by: string; text: string; at: number } | null;
+  /** The last "Ask for changes" on the newest revision, until the lead writes the next one. */
+  changes_asked: { by: string; text: string | null; at: number } | null;
   children: GoalChild[];
+  /** Spent on the goal and its issues. */
   usd: number;
+  /** The approved plan's, set aside when it was approved. */
   budget_usd: number | null;
+  /** roll's words, not the lead's: "3 of 6 done · 1 blocked · …"; null with no children. */
   digest: string | null;
   updated_at: number;
 }
@@ -642,13 +668,10 @@ export interface GoalChild {
   display: DisplayState | null;
   /** The child's open session, for its row's door. */
   session: string | null;
-  /** The issues it's still waiting for. */
+  /** The issues it's still waiting for (open blockers: not `done` or `closed`). */
   blocked_by: number[];
-  /**
-   * Proposed: every issue it was set to follow, done or not (`work_blockers` keeps only open ones,
-   * and the tree draws the edges that are satisfied too). Absent: `blocked_by`.
-   */
-  after?: number[];
+  /** Every issue it was set to follow, done or not. */
+  after: number[];
   change: { number: number; title: string; state: string; checks: "passing" | "failing" | "pending" | null } | null;
   usd: number;
   started_at: number | null;
@@ -656,10 +679,15 @@ export interface GoalChild {
   /** Quiet for 30m (§7.5): when the sweep last saw it move. */
   quiet_since: number | null;
   /**
-   * Proposed: the lead's line about this part, from the same digest as the goal's (§9.4): where it
-   * is in a sentence. Absent or null: nothing said yet.
+   * roll's line about it, in a sentence: "Waiting for #12.", "Change #14 landed; not done until a
+   * review by roll or a bot other than @docs." (what's missing, when it isn't done).
    */
-  digest?: string | null;
+  digest: string;
+  /**
+   * Done only when its change landed through the merge queue, green at the landed head and
+   * reviewed by roll or a bot other than its worker (§5.7, 7). A session that ended `done` isn't.
+   */
+  done: boolean;
 }
 
 /**
@@ -711,6 +739,11 @@ export const botHref = (owner: string, handle: string) => `/${e(owner)}/@${e(han
 export function subjectHref(s: Pick<Subject, "kind" | "repo" | "number">): string | null {
   if (!s.repo || s.number === null || (s.kind !== "change" && s.kind !== "work")) return null;
   return `/${s.repo}/${s.kind === "change" ? "changes" : "work"}/${s.number}`;
+}
+/** What a subject is called: its title, or "Chat"/"Test chat" for a chat (roll gives a chat no title). */
+export function subjectTitle(s: Pick<Subject, "kind" | "title">): string {
+  if (s.title.trim()) return s.title;
+  return s.kind === "test" ? "Test chat" : s.kind === "chat" ? "Chat" : "Untitled";
 }
 /** How a bot is written: `@rev` among its owner's repos, `@owner/rev` elsewhere. */
 export const mentionOf = (bot: { owner: string; handle: string }, repo?: string | null) =>
@@ -854,7 +887,7 @@ export function createBotsApi(base: string, token?: string | (() => string | und
 
     /** The viewer's Needs you across every owner, newest first (at most 200); null where this roll has no bots. */
     inbox: () => list<InboxItem>("/v1/code/bots/inbox"),
-    /** Proposed with leads (slice 10): the morning digest. */
+    /** Not built (§5.7, 9): the morning digest. Nothing calls it until the server has it. */
     digest: (date?: string) => get<Digest>(`/v1/code/bots/digest${date ? `?date=${e(date)}` : ""}`),
     goal: (work: string) => get<Goal>(`/v1/code/work/${e(work)}/goal`),
     plan: (work: string) => get<Plan>(`/v1/code/work/${e(work)}/plan`),

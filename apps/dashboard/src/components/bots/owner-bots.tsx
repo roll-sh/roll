@@ -2,7 +2,6 @@ import { Plus } from "lucide-react";
 import { Link } from "@/components/link";
 import { EmptyPanel, primary } from "@/components/ui";
 import type { PublicBot } from "@/lib/bots-api";
-import { live } from "@/lib/bot-state";
 import { BotAvatar } from "./bot-avatar";
 import { BotCard } from "./bot-card";
 
@@ -17,7 +16,8 @@ export function OwnerBotsTab({ owner, bots, manager }: { owner: string; bots: Pu
   const byName = (a: PublicBot, b: PublicBot) => a.display_name.localeCompare(b.display_name, "en", { sensitivity: "base" });
   const team = bots.filter((b) => !b.personal).sort(byName);
   const own = bots.filter((b) => b.personal).sort(byName);
-  const busy = bots.filter((b) => live(b.display)).length;
+  // Working, not merely open: a bot on hold or waiting on someone isn't working now.
+  const busy = bots.filter((b) => b.display === "thinking" || b.display === "working").length;
   if (bots.length === 0)
     return manager ? (
       <EmptyPanel>

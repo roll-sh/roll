@@ -27,7 +27,7 @@ const INHERITING: BotForCredential = { handle: "bot", state: "active", personal:
 /**
  * Bots' settings for one owner (docs/code/bots.md §3.1, §3.3, §6): how its bots pay (the default,
  * what unattended work runs on, what an asker with no plan is offered, members' own bots, a
- * second person, the daily digest, the emergency stop), its pool, the member's own part ("You"),
+ * second person, the emergency stop), its pool, the member's own part ("You"),
  * seat usage and the owner's audit log. Admins change them; everyone else reads them.
  */
 export function OwnerSettings({ owner: asked, tab }: { owner: string | undefined; tab: OwnerTab }) {
@@ -236,16 +236,8 @@ function HowBotsPay({ owner, org, admin, settings, pool, options, onSaved }: { o
             </div>
           </Section>
         )}
-        <Section title="Daily digest" lead="One message a day for what bots did and what's waiting, to each member who uses them.">
-          <div className="flex flex-wrap items-center gap-3 text-[12.5px]">
-            <span>At</span>
-            <Select label="Hour of the digest" value={String(v.digest_hour)} onChange={(h) => set({ digest_hour: Number(h) })} options={Array.from({ length: 24 }, (_, h) => ({ value: String(h), label: `${String(h).padStart(2, "0")}:00` }))} className="w-28" />
-            <span>in</span>
-            <span className="w-48">
-              <input aria-label="Time zone" value={v.tz} onChange={(e) => set({ tz: e.target.value })} spellCheck={false} className={`${field} font-mono text-[12px]`} />
-            </span>
-          </div>
-        </Section>
+        {/* No "Daily digest" here: roll keeps `digest_hour` and `tz` but sends no digest yet
+            (bots.md, "Not built yet"), so offering its hour would promise a message that never comes. */}
       </fieldset>
       {admin && (
         <div className={`sticky bottom-4 z-10 flex items-center justify-between gap-3 rounded-xl border border-line-2 bg-sheet/95 px-4 py-2.5 shadow-pop backdrop-blur transition-[opacity,translate] duration-200 ease-out ${dirty || error ? "translate-y-0 opacity-100" : "pointer-events-none translate-y-2 opacity-0"}`}>
@@ -342,8 +334,11 @@ function PoolTab({ owner, label, admin, pool, options, viewer, onChanged }: { ow
 
 // ── You ──
 
-function YouTab({ owner, viewer, label, pool, options }: { owner: string; viewer: string | null; label: string; pool: Pool | null; options: BotOptions | null }) {
+function YouTab({ owner, viewer, label, pool }: { owner: string; viewer: string | null; label: string; pool: Pool | null; options: BotOptions | null }) {
   const me = useLoad(() => viewerBots.me(owner), [owner]);
+  // A member's plan runs on one of their own computers, never the org's (400 `not_your_home`): the
+  // homes are the person's own options, not the org's.
+  const own = useLoad(viewer ? () => viewerBots.options(viewer) : null, [viewer]);
   const mine = (pool?.accounts ?? []).filter((a) => a.member === viewer).length;
   if (me.status === "loading") return <Rows n={3} />;
   if (me.status === "absent") return <NoBotsHere />;
@@ -351,7 +346,7 @@ function YouTab({ owner, viewer, label, pool, options }: { owner: string; viewer
   return (
     <div className="space-y-10">
       <Section title="Your plan for bots" lead={`When ${label}'s bots run on each asker's plan, your turns run here: the official app, signed in as you. roll never sees or stores your sign-in.`}>
-        <MyPlan owner={owner} setup={me.data} options={options} onSaved={(s) => me.set(s)} />
+        <MyPlan owner={owner} setup={me.data} options={own.data} onSaved={(s) => me.set(s)} />
       </Section>
       <Section title="Your accounts in the pool" lead={pool ? "Add your own account, set how much of it bots may use, or take it out." : "This org has no pool."}>
         {pool ? (
@@ -371,7 +366,8 @@ function YouTab({ owner, viewer, label, pool, options }: { owner: string; viewer
 }
 
 function MyPlan({ owner, setup, options, onSaved }: { owner: string; setup: MemberSetup; options: BotOptions | null; onSaved: (s: MemberSetup) => void }) {
-  const homes = options?.homes ?? [];
+  // Only a computer of the person's own: a private sandbox for a member's plan isn't built.
+  const homes = (options?.homes ?? []).filter((h) => h.home.kind === "machine");
   const keyOf = (h: MemberSetup["home"] | BotOptions["homes"][number]["home"] | null) => (!h ? "" : h.kind === "machine" ? `machine:${h.id}` : `sandbox:${"size" in h ? h.size : "medium"}`);
   const [home, setHome] = useState(keyOf(setup.home));
   const [providers, setProviders] = useState(setup.providers);
@@ -407,11 +403,16 @@ function MyPlan({ owner, setup, options, onSaved }: { owner: string; setup: Memb
             setProviders((h?.providers ?? []).filter((p) => p.auth === "ready").map((p) => p.id).slice(0, 1));
           }}
           placeholder="Not set up"
-          options={homes.map((h) => ({ value: keyOf(h.home), label: h.label, hint: h.online ? (h.home.kind === "machine" ? "Your computer · online" : "A private sandbox") : "Offline" }))}
+          options={homes.map((h) => ({ value: keyOf(h.home), label: h.label, hint: h.online ? "Your computer · online" : "Offline" }))}
           className="w-72"
         />
         {setup.home && !setup.home_online && <Tag>Offline now</Tag>}
       </div>
+      {!homes.length && !setup.home && (
+        <p className="text-[12.5px] leading-relaxed text-muted">
+          No computer of yours is connected yet. Run <span className="font-mono text-[12px]">roll agent up</span> on yours, signed in as you, with the Claude or ChatGPT app signed in there.
+        </p>
+      )}
       {picked && (
         <fieldset className="space-y-2">
           <legend className="mb-1.5 text-[12.5px] font-medium">Which of your plans bots may use</legend>

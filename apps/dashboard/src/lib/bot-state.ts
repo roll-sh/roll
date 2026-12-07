@@ -123,7 +123,7 @@ export function runsOn(credential: TurnCredential | null, home: Home | null): st
       return "runs on the org's pool";
     case "owner_plan":
     case "asker_plan": {
-      const plan = `${credential.plan_of ? `@${credential.plan_of}'s` : "a"} ${providerName(credential.provider)} plan`;
+      const plan = `${credential.plan_of ? `@${credential.plan_of}'s` : article(providerName(credential.provider))} ${providerName(credential.provider)} plan`;
       return `runs on ${plan}${where ? ` · ${where}` : ""}`;
     }
     case "endpoint":
@@ -288,6 +288,9 @@ const REASON: Record<string, (handle: string) => string> = {
   no_report: () => "It ended without saying what it did.",
   bot_deleted: (h) => `@${h} was deleted.`,
 };
+
+/** "a" or "an" before a name: "an Echo plan", "a Claude plan". */
+export const article = (name: string) => (/^[aeiou]/i.test(name) ? "an" : "a");
 
 export interface Why {
   /** One or two plain sentences. */

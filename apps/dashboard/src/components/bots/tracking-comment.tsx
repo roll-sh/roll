@@ -65,7 +65,7 @@ function nowLine(s: SessionView, turn: Turn | null): { text: string; busy: boole
  */
 export function TrackingComment({
   comment,
-  session: s,
+  session,
   now,
   viewer,
   org,
@@ -81,6 +81,7 @@ export function TrackingComment({
   /** A lead's comment on its goal: the team view. */
   teamHref?: string;
 }) {
+  const s = endedAsSaid(session, comment);
   const author = comment?.author.kind === "bot" ? comment.author : null;
   const owner = s?.owner ?? author?.owner ?? "";
   const handle = s?.handle ?? author?.handle ?? "";
@@ -120,7 +121,8 @@ export function TrackingComment({
               <span className="font-medium text-fg">@{handle}</span>
               <BotChip />
             </span>
-            <StateGlyph state={s.display} label={stateWord(s.display, turn)} className="shrink-0 text-[12.5px]" />
+            {/* roll's display reads a stopped turn as done; its glyph isn't a check. */}
+            <StateGlyph state={turn?.state === "stopped" && s.display === "done" ? "blocked" : s.display} label={stateWord(s.display, turn)} className="shrink-0 text-[12.5px]" />
             <span className="min-w-0 basis-full truncate text-[12.5px] text-muted sm:basis-auto sm:flex-1">
               <span className="mr-2 text-subtle max-sm:hidden" aria-hidden>
                 ·
@@ -269,6 +271,18 @@ function Turns({ session: s, going }: { session: SessionView; going: boolean }) 
         ))}
     </div>
   );
+}
+
+/**
+ * A turn stopped while it was held keeps its hold's words on the turn ("…is offline. The turn
+ * starts when it's back."); the tracking comment says how it ended ("Stopped by @ada… Nothing had
+ * started."). The card says what the comment says.
+ */
+function endedAsSaid(s: SessionView | null, comment: Comment | null): SessionView | null {
+  const said = comment?.tracking ? comment.body.trim() : "";
+  const last = s ? latestTurn(s.turns) : null;
+  if (!s || !said || last?.state !== "stopped") return s;
+  return { ...s, turns: s.turns.map((t) => (t.id === last.id ? { ...t, reason_text: said } : t)) };
 }
 
 function StopButton({ session: s, onChanged }: { session: SessionView; onChanged: () => void }) {

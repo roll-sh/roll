@@ -1,5 +1,5 @@
 import type { Goal, GoalChild } from "@/lib/bots-api";
-import { goalSummary, spentShare } from "@/lib/bot-goal";
+import { childState, goalSummary, spentShare } from "@/lib/bot-goal";
 import { usd } from "./app-ui";
 import { BotAvatar } from "./bot-avatar";
 import { RollingText } from "./clock";
@@ -26,12 +26,12 @@ export function WaitingFace({ bot, size = 14 }: { bot: GoalChild["bot"]; size?: 
 /** "2 working · 1 needs you · 1 waiting · 1 done": each with its glyph, busiest first. */
 export function TeamLine({ children: kids, className = "" }: { children: readonly GoalChild[]; className?: string }) {
   const summary = goalSummary(kids);
-  const firstWaiting = kids.find((c) => !c.display)?.bot ?? null;
+  const firstWaiting = kids.find((c) => childState(c) === "waiting")?.bot ?? null;
   return (
     <p role="status" className={`flex flex-wrap items-center gap-x-4 gap-y-1 ${className}`}>
       {summary.map((x) => (
         <span key={x.key} className="inline-flex items-center gap-1.5">
-          {x.key === "waiting" ? <WaitingFace bot={firstWaiting} /> : <StateGlyph state={x.key} word={false} />}
+          {x.key === "waiting" ? <WaitingFace bot={firstWaiting} /> : <StateGlyph state={x.key === "unfinished" ? "blocked" : x.key} word={false} label={x.text} />}
           <span className={x.key === "needs_you" ? "text-fg" : "text-fg/80"}>{x.text}</span>
         </span>
       ))}

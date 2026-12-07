@@ -88,6 +88,8 @@ export interface AskTo {
   /** Send the line; rejects with why it couldn't. */
   send: (text: string) => Promise<void>;
   clear: () => void;
+  /** What the line starts with: the words typed after "@rev " before it was picked. */
+  draft?: string;
 }
 
 /**
@@ -123,8 +125,8 @@ export function AskPanel({
   const list = useId();
   const toName = to?.name ?? null;
   useEffect(() => {
-    // A new one to ask (or back to the list): a fresh line, the caret in it.
-    setValue("");
+    // A new one to ask (or back to the list): a fresh line (or what was typed for it), the caret in it.
+    setValue(to?.draft ?? "");
     setFailed(null);
     setActive(0);
     input.current?.focus();

@@ -1,5 +1,5 @@
 import { useLocation, useNavigate } from "@tanstack/react-router";
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { useSession } from "@/lib/accounts-session";
 import { showAgents } from "@/lib/agents-surface";
 import { askBot, usePaletteBots } from "@/lib/bots-palette";
@@ -34,6 +34,15 @@ export function PaletteAsk({ onClose }: { onClose: () => void }) {
   const places = useRecentPlaces();
   const here = useLocation({ select: (l) => l.pathname + (l.searchStr ?? "") });
   const [asking, setAsking] = useState<BotJump["bot"] | null>(null);
+  // "@rev which one is right?": the bot named, then the words for it, carried into its ask line.
+  const query = useRef("");
+  const [draft, setDraft] = useState("");
+  const addressed = (q: string) => {
+    const m = /^@([\w.-]+)\s+(\S[\s\S]*)$/.exec(q.trimStart());
+    if (!m) return null;
+    const named = targets.filter((j): j is BotJump => "bot" in j && j.bot.handle.toLowerCase() === m[1].toLowerCase());
+    return named.length === 1 ? { jump: named[0], words: m[2] } : null;
+  };
   const act: Record<JumpAction, () => void> = {
     "new-project": openNewProject,
     "agent-settings": () => showAgents({ kind: "settings", target: "owner" }),
@@ -53,18 +62,27 @@ export function PaletteAsk({ onClose }: { onClose: () => void }) {
           onClose();
           void navigate({ href });
         },
-        clear: () => setAsking(null),
+        clear: () => (setAsking(null), setDraft("")),
+        draft,
       }
     : null;
   return (
     <AskPanel
       autoFocus
-      jumps={(q) => (q.trim() ? findJumps(targets, q) : recentJumps(targets, places, here))}
+      jumps={(q) => {
+        query.current = q;
+        const to = addressed(q);
+        if (to) return [to.jump];
+        return q.trim() ? findJumps(targets, q) : recentJumps(targets, places, here);
+      }}
       onEscape={onClose}
       icon={(j) => ("bot" in j ? <BotAvatar owner={j.bot.owner} handle={j.bot.handle} avatar={j.bot.avatar} size={16} state={j.bot.display === "done" ? undefined : j.bot.display} asleep={j.bot.estop || j.bot.state !== "active"} /> : null)}
       to={to}
       onJump={(j) => {
-        if ("bot" in j) return setAsking(j.bot);
+        if ("bot" in j) {
+          setDraft(addressed(query.current)?.words ?? "");
+          return setAsking(j.bot);
+        }
         onClose();
         if ("href" in j) void navigate({ href: j.href });
         else act[j.action]();

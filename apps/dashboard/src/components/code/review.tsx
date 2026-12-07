@@ -28,7 +28,9 @@ import {
   type PendingReview,
   type Tone,
 } from "@/lib/review";
+import { BotAvatar } from "@/components/bots/bot-avatar";
 import { stripAiHeader } from "@/lib/ai-review";
+import { viewerBots } from "@/lib/bots-api";
 import { hostName } from "@/lib/hosts";
 import { noteCropUrl } from "@/lib/previews-api";
 import { btn, input, primary } from "../ui";
@@ -670,8 +672,8 @@ export const ReviewComposer = forwardRef<
 });
 
 /**
- * Who a review can be asked of without typing: roll, the owner's agents (its `agent:` tokens) and
- * its review apps. Only what the caller may list shows (a writer who doesn't manage the owner sees
+ * Who a review can be asked of without typing: roll, the owner's bots, its other agents (its
+ * `agent:` tokens) and its review apps. Only what the caller may list shows (a writer who doesn't manage the owner sees
  * roll and types the rest).
  */
 function useReviewers(owner: string): PickerOption[] {
@@ -679,11 +681,16 @@ function useReviewers(owner: string): PickerOption[] {
   useEffect(() => {
     let live = true;
     const roll: PickerOption = { id: "roll", label: "roll", hint: "roll's own review", icon: "agent" };
-    Promise.allSettled([codeApi.tokens(owner), codeApi.reviewApps(owner)]).then(([tokens, apps]) => {
+    Promise.allSettled([codeApi.tokens(owner), codeApi.reviewApps(owner), viewerBots.bots(owner)]).then(([tokens, apps, bots]) => {
       if (!live) return;
-      const agents = tokens.status === "fulfilled" ? tokens.value.filter((t) => t.name.startsWith("agent:")).map((t): PickerOption => ({ id: t.name, label: t.name.slice("agent:".length), hint: "agent", icon: "agent", group: "Agents" })) : [];
+      // `agent:<handle>` naming one of the owner's bots asks the bot: it reads as a bot, face and all
+      // (members list them; tokens only the owner's managers). A lead writes no code, so it reviews none.
+      const allBots = (bots.status === "fulfilled" ? bots.value : null) ?? [];
+      const isBot = new Set(allBots.map((b) => `agent:${b.handle}`));
+      const asBots = allBots.filter((b) => !b.can_lead).map((b): PickerOption => ({ id: `agent:${b.handle}`, label: `@${b.handle}`, hint: "bot", icon: <BotAvatar owner={b.owner} handle={b.handle} avatar={b.avatar} size={16} />, group: "Bots" }));
+      const agents = tokens.status === "fulfilled" ? tokens.value.filter((t) => t.name.startsWith("agent:") && !isBot.has(t.name)).map((t): PickerOption => ({ id: t.name, label: t.name.slice("agent:".length), hint: "agent", icon: "agent", group: "Agents" })) : [];
       const reviewApps = apps.status === "fulfilled" ? apps.value.map((a): PickerOption => ({ id: `app:${a.name}`, label: a.name, hint: "review app", icon: "workflow", group: "Review apps" })) : [];
-      setRows([roll, ...agents, ...reviewApps]);
+      setRows([roll, ...asBots, ...agents, ...reviewApps]);
     });
     return () => {
       live = false;

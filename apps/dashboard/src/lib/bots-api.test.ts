@@ -48,6 +48,19 @@ describe("the bots client", () => {
     await api.me("acme");
     await api.seats("acme", "2026-12");
     await api.inbox();
+    await api.pool("acme");
+    await api.createPool("acme", { host: { kind: "machine", id: "mch_1" } });
+    await api.patchPool("acme", { strategy: "fill_first", when_limited: "fallback", fallback_endpoint: "ep_1" });
+    await api.startSignin("acme", "claude");
+    await api.signin("acme", "psi_1");
+    await api.finishSignin("acme", "psi_1", { sealed: { v: 1 } as never });
+    await api.cancelSignin("acme", "psi_1");
+    await api.patchAccount("acme", "pac_1", { priority: 3 });
+    await api.removeAccount("acme", "pac_1");
+    await api.removePool("acme");
+    await api.goal("wi_1");
+    await api.plan("wi_1");
+    await api.approvePlan("wi_1", 2);
     const asked = fetch.mock.calls.map(([url, init]) => `${init?.method} ${String(url).replace("http://roll.test", "")}${init?.body ? ` ${init.body}` : ""}`);
     expect(asked).toEqual([
       "GET /v1/code/owners/acme/bots",
@@ -79,6 +92,21 @@ describe("the bots client", () => {
       "GET /v1/code/agents/acme/bots/me",
       "GET /v1/code/agents/acme/bots/seats?month=2026-12",
       "GET /v1/code/bots/inbox",
+      "GET /v1/code/agents/acme/bots/pool",
+      // A pool is on one of the org's machines: a sandbox can't host one yet.
+      'POST /v1/code/agents/acme/bots/pool {"host":{"kind":"machine","id":"mch_1"}}',
+      'PATCH /v1/code/agents/acme/bots/pool {"strategy":"fill_first","when_limited":"fallback","fallback_endpoint":"ep_1"}',
+      'POST /v1/code/agents/acme/bots/pool/signins {"provider":"claude"}',
+      "GET /v1/code/agents/acme/bots/pool/signins/psi_1",
+      // The pasted address goes only as the box sealed to the pool's machine.
+      'POST /v1/code/agents/acme/bots/pool/signins/psi_1/finish {"sealed":{"v":1}}',
+      "DELETE /v1/code/agents/acme/bots/pool/signins/psi_1",
+      'PATCH /v1/code/agents/acme/bots/pool/accounts/pac_1 {"priority":3}',
+      "DELETE /v1/code/agents/acme/bots/pool/accounts/pac_1",
+      "DELETE /v1/code/agents/acme/bots/pool",
+      "GET /v1/code/work/wi_1/goal",
+      "GET /v1/code/work/wi_1/plan",
+      'POST /v1/code/work/wi_1/plan/approve {"rev":2}',
     ]);
   });
 

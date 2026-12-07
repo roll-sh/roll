@@ -43,6 +43,18 @@ describe("⌘K asks a bot", () => {
     expect(onClose).toHaveBeenCalled();
   });
 
+  it("asks the bot a line names with what follows its handle, never roll", async () => {
+    show(vi.fn());
+    const box = screen.getByRole("combobox", { name: "Go to or ask" });
+    await waitFor(() => expect(bots.bots).toHaveBeenCalledWith("acme"));
+    await userEvent.type(box, "@rev which of the code and the README is right?{Enter}");
+    const ask = await screen.findByRole("textbox", { name: "Ask @rev" });
+    expect(ask).toHaveValue("which of the code and the README is right?");
+
+    await userEvent.type(ask, "{Enter}");
+    await waitFor(() => expect(bots.startSession).toHaveBeenCalledWith("acme", "rev", expect.objectContaining({ message: "which of the code and the README is right?" })));
+  });
+
   it("goes back to the list on Escape, and keeps the line when the bot can't be asked", async () => {
     bots.startSession.mockRejectedValue(new Error("@rev is paused"));
     const onClose = vi.fn();

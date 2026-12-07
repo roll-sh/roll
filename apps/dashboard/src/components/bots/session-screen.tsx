@@ -5,7 +5,7 @@ import { AppShell } from "@/components/app-shell";
 import { Markdown } from "@/components/code/markdown";
 import { Link } from "@/components/link";
 import { useMarkBusy } from "@/components/mark-state";
-import { newKey, subjectHref, viewerBots, type BotRow, type InboxItem, type LiveStep, type PublicBot, type SessionView, type Turn } from "@/lib/bots-api";
+import { newKey, subjectHref, subjectTitle, viewerBots, type BotRow, type InboxItem, type LiveStep, type PublicBot, type SessionView, type Turn } from "@/lib/bots-api";
 import { activeTurn, foldLine, planOf, planProgress, stateWord, stepsOf } from "@/lib/bot-state";
 import { changedFiles, foldSteps, keptLine, type LogEntry } from "@/lib/bot-worklog";
 import { ago, formatDateTime } from "@/lib/time";
@@ -103,7 +103,7 @@ export function SessionScreen({ owner, handle, id }: { owner: string; handle: st
         @{handle}
       </Link>
       <span className="text-line-3">/</span>
-      <span className="truncate">{v?.subject.title ?? "Session"}</span>
+      <span className="truncate">{v ? subjectTitle(v.subject) : "Session"}</span>
     </span>
   );
   if (who.status === "out")
@@ -149,7 +149,8 @@ function Screen({ session: s, bot, going, onChanged }: { session: SessionView; b
   const from = first?.started_at ?? first?.created_at ?? s.created_at;
   const to = going ? null : (last?.ended_at ?? s.updated_at);
   const usd = turns.reduce((a, t) => a + (t.usage.usd ?? 0), 0);
-  const onKey = turns.some((t) => t.usage.usd !== null);
+  // A turn on a key has a cost, $0 until its usage comes in (a held one has none yet).
+  const onKey = turns.some((t) => t.usage.usd !== null || t.credential?.mode === "endpoint");
   const tokens = turns.reduce((a, t) => a + t.usage.tokens, 0);
   const subject = subjectHref(s.subject);
   const writable = s.open;
@@ -197,8 +198,8 @@ function Screen({ session: s, bot, going, onChanged }: { session: SessionView; b
               </span>
             )}
           </p>
-          <h1 className="mt-0.5 line-clamp-2 text-[18px] leading-tight font-semibold tracking-[-0.03em] text-pretty" title={s.subject.title}>
-            {s.subject.title}
+          <h1 className="mt-0.5 line-clamp-2 text-[18px] leading-tight font-semibold tracking-[-0.03em] text-pretty" title={subjectTitle(s.subject)}>
+            {subjectTitle(s.subject)}
           </h1>
         </div>
         <dl className="flex flex-wrap items-center gap-x-5 gap-y-2 text-[12.5px]">

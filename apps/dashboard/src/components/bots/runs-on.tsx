@@ -1,7 +1,7 @@
 import { Cpu, KeyRound, Users } from "lucide-react";
 import { HoverCard } from "@/components/hover";
 import type { BotRequest, Home, TurnCredential } from "@/lib/bots-api";
-import { decidedBy, homeText, keyName, providerName, runsOn } from "@/lib/bot-state";
+import { article, decidedBy, homeText, keyName, providerName, runsOn } from "@/lib/bot-state";
 
 const ICON = { pool: Users, owner_plan: Cpu, asker_plan: Cpu, endpoint: KeyRound } as const;
 
@@ -69,7 +69,7 @@ function label(c: TurnCredential): string {
       return "The org's pool";
     case "owner_plan":
     case "asker_plan":
-      return `${c.plan_of ? `@${c.plan_of}'s` : "A"} ${providerName(c.provider)} plan`;
+      return `${c.plan_of ? `@${c.plan_of}'s` : (article(providerName(c.provider)) === "an" ? "An" : "A")} ${providerName(c.provider)} plan`;
     case "endpoint":
       return `Key '${keyName(c)}'`;
   }

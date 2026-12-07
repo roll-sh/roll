@@ -4,7 +4,7 @@ import { AppShell } from "@/components/app-shell";
 import { confirmAction } from "@/components/confirm-dialog";
 import { Link } from "@/components/link";
 import { Switch } from "@/components/ui";
-import { botHref, newKey, subjectHref, viewerBots, type BotRow, type SessionSummary, type SessionView } from "@/lib/bots-api";
+import { botHref, newKey, subjectHref, subjectTitle, viewerBots, type BotRow, type SessionSummary, type SessionView } from "@/lib/bots-api";
 import { activeTurn, budgetOf, modelName } from "@/lib/bot-state";
 import { ago } from "@/lib/time";
 import { DotLine, errorText, Failed, FirstRun, ghost, NoBotsHere, Rows, sheet, solid, Tabs, Tag, usd, useLoad, useWho } from "./app-ui";
@@ -200,6 +200,15 @@ function Header({ bot: b, viewer, ctx, onChanged }: { bot: BotRow; viewer: strin
 
 function Sessions({ bot: b }: { bot: BotRow }) {
   const list = useLoad(() => viewerBots.botSessions(b.owner, b.handle), [b.owner, b.handle], 10_000);
+  // Stopping a bot ends its sessions: read them again at once, not at the next poll.
+  const { reload } = list;
+  const stateSeen = useRef(`${b.estop}:${b.state}`);
+  useEffect(() => {
+    const now = `${b.estop}:${b.state}`;
+    if (stateSeen.current === now) return;
+    stateSeen.current = now;
+    void reload();
+  }, [b.estop, b.state, reload]);
   const now = useNow(true, Math.floor(Date.now() / 1000));
   const limit = budgetOf(b, false);
   const spent = b.usd_month ?? 0;
@@ -262,11 +271,12 @@ function SessionGroup({ title, rows, now, bot }: { title: string; rows: SessionS
           const where = subjectHref(s.subject);
           return (
             <li key={s.id} className="relative flex items-center gap-3 px-4 py-3 transition-colors duration-150 hover:bg-fg/[0.025]">
-              <StateGlyph state={s.display} word={false} />
+              {/* roll's display has no "stopped": a stopped session reads "done" there, not here. */}
+              <StateGlyph state={s.ended === "stopped" ? "blocked" : s.display} word={false} />
               <Link href={`${botAppHref(bot.owner, bot.handle)}/sessions/${encodeURIComponent(s.id)}`} className="min-w-0 flex-1 outline-none after:absolute after:inset-0 focus-visible:after:ring-2 focus-visible:after:ring-accent/70">
                 <span className="block truncate text-[13.5px]">
-                  {s.subject.kind === "chat" ? "Chat: " : ""}
-                  {s.subject.title}
+                  {s.subject.kind === "chat" && s.subject.title.trim() ? "Chat: " : ""}
+                  {subjectTitle(s.subject)}
                 </span>
                 <span className="mt-0.5 block truncate text-[12px] text-muted">
                   {s.subject.repo ? (
@@ -280,6 +290,7 @@ function SessionGroup({ title, rows, now, bot }: { title: string; rows: SessionS
                     {" "}
                     · asked by @{s.started_by} · {s.turn_count} {s.turn_count === 1 ? "turn" : "turns"}
                     {s.waiting_for && ` · waiting for @${s.waiting_for}`}
+                    {s.ended === "stopped" || s.ended === "failed" ? ` · ${s.ended}` : ""}
                   </span>
                 </span>
               </Link>
@@ -342,7 +353,7 @@ function Chat({ bot: b }: { bot: BotRow }) {
     <section className={`${sheet} flex min-h-[520px] flex-col overflow-hidden`}>
       <div className="flex items-center justify-between gap-3 border-b border-line px-4 py-2.5">
         <p className="text-[13px] font-medium">
-          {session && !fresh ? session.subject.title : "New chat"}
+          {session && !fresh ? subjectTitle(session.subject) : "New chat"}
           <span className="font-normal text-subtle"> · only you see this</span>
         </p>
         {session && !fresh && (
