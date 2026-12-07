@@ -2528,6 +2528,10 @@ pub struct Run {
     pub watch: bool,
     #[arg(long, default_value_t = 5, requires = "watch")]
     pub interval: u64,
+    /// With --watch: leave dynamic credentials' leases to end with their TTL. By default a restart
+    /// revokes the ones it replaced, and the end of the command revokes the last ones.
+    #[arg(long, requires = "watch")]
+    pub keep_leases: bool,
     /// Mask values in both of the command's streams, wherever they go (also `ROLL_MASK=1`, for a
     /// pod, a unit or Jenkins, whose step log is a file). By default: stderr when it isn't a
     /// terminal, and stdout only in CI and never into a file, since stdout is often data
@@ -8000,7 +8004,11 @@ async fn run_env(c: &Client<'_>, at: &At, r: &Run, held: &mut Option<Value>) -> 
         let text = std::fs::read_to_string(file).with_context(|| format!("reading {file}"))?;
         files.push(crate::secret_refs::parse_env_file(&text, file)?);
     }
-    let refs: Vec<crate::secret_refs::Ref> = files.iter().flatten().filter_map(|(_, v)| crate::secret_refs::Ref::parse(v).transpose()).collect::<anyhow::Result<_>>()?;
+    let shell = shell_refs(&files, r)?;
+    if !shell.is_empty() && held.is_none() {
+        eprintln!("roll run: resolving this shell's roll:// references: {}", shell.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>().join(", "));
+    }
+    let refs: Vec<crate::secret_refs::Ref> = files.iter().flatten().filter_map(|(_, v)| crate::secret_refs::Ref::parse(v).transpose()).chain(shell.iter().map(|(_, rf)| Ok(rf.clone()))).collect::<anyhow::Result<_>>()?;
     // `codes=1` moves without the digest: always the full read.
     let read = if r.watch && !r.totp_codes { read_delta(c, &format!("{}/values/delta?{}", c.env(&at.env), c.q()), &path, held).await } else { c.api.answer(Method::GET, &path, None).await };
     let v = match (read, &r.fallback) {
@@ -8018,7 +8026,7 @@ async fn run_env(c: &Client<'_>, at: &At, r: &Run, held: &mut Option<Value>) -> 
                 Ok(Err((_, m))) => m,
                 Ok(Ok(_)) => unreachable!(),
             };
-            return from_fallback(c, r, file, &header(0), &why, &files, &refs, digest_path);
+            return from_fallback(c, r, file, &header(0), &why, &files, &shell, &refs, digest_path);
         }
     };
     let problems: Vec<String> = v["problems"].as_array().into_iter().flatten().map(|p| format!("{}: {}", s(&p["key"]), s(&p["problem"]))).collect();
@@ -8036,7 +8044,7 @@ async fn run_env(c: &Client<'_>, at: &At, r: &Run, held: &mut Option<Value>) -> 
         (Ok(x), _) => x,
         // A referenced folder's read got no answer: the whole run starts from the file, as one
         // consistent fetch (this read's leases end with their time).
-        (Err(e), Some(file)) if no_answer(&e) => return from_fallback(c, r, file, &header(0), &format!("{e:#}"), &files, &refs, digest_path),
+        (Err(e), Some(file)) if no_answer(&e) => return from_fallback(c, r, file, &header(0), &format!("{e:#}"), &files, &shell, &refs, digest_path),
         (Err(e), _) => return Err(e),
     };
     leases.extend(more_leases);
@@ -8054,7 +8062,29 @@ async fn run_env(c: &Client<'_>, at: &At, r: &Run, held: &mut Option<Value>) -> 
             eprintln!("roll run: couldn't keep the fallback ({e:#})");
         }
     }
-    Ok((with_env_files(values, &files, &resolved, r)?, leases, follow))
+    Ok((with_env_files(values, &files, &shell, &resolved, r)?, leases, follow))
+}
+
+/// This shell's own variables whose value is a `roll://` reference (`docker run -e
+/// DB_URL=roll://…`, a CI job's `env:`, a manifest's), resolved as `op run` resolves `op://` ones:
+/// they're this machine's settings, as trusted as an env file. Decided by the one parser, exactly:
+/// a malformed one is an error naming the variable. Under `--override` an env file's entry wins, so
+/// a name one sets isn't read for the shell.
+fn shell_refs(files: &[Vec<(String, String)>], r: &Run) -> anyhow::Result<Vec<(String, crate::secret_refs::Ref)>> {
+    let mut out = vec![];
+    for (k, v) in std::env::vars_os() {
+        let (Some(k), Some(v)) = (k.to_str(), v.to_str()) else { continue };
+        if r.override_env && files.iter().flatten().any(|(name, _)| name == k) {
+            continue;
+        }
+        match roll_secrets_ref::Reference::parse(v) {
+            Ok(None) => {}
+            Ok(Some(rf)) => out.push((k.to_string(), crate::secret_refs::Ref { project: rf.project, env: rf.env, path: rf.path, key: rf.key })),
+            Err(e) => bail!("{k} in this shell: {e}"),
+        }
+    }
+    out.sort();
+    Ok(out)
 }
 
 /// A watch's read of a folder's values (`get`) through its delta route (`delta`): with the answer
@@ -8098,7 +8128,7 @@ async fn read_delta(c: &Client<'_>, delta: &str, get: &str, held: &mut Option<Va
 /// `roll run` started from the fallback file (`why`: what rolld didn't answer): the values kept
 /// for `want`, and the env files' references as they resolved then.
 #[allow(clippy::too_many_arguments)]
-fn from_fallback(c: &Client<'_>, r: &Run, file: &std::path::Path, want: &crate::fallback::Header, why: &str, files: &[Vec<(String, String)>], refs: &[crate::secret_refs::Ref], digest_path: String) -> anyhow::Result<(Vec<Var>, Vec<String>, Digests)> {
+fn from_fallback(c: &Client<'_>, r: &Run, file: &std::path::Path, want: &crate::fallback::Header, why: &str, files: &[Vec<(String, String)>], shell: &[(String, crate::secret_refs::Ref)], refs: &[crate::secret_refs::Ref], digest_path: String) -> anyhow::Result<(Vec<Var>, Vec<String>, Digests)> {
     let secret = crate::fallback::secret(c.api.key.as_deref())?;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis() as i64;
     let (values, h) = crate::fallback::read(file, &secret, want, now, crate::fallback::duration_ms(&r.fallback_max_age)?).with_context(|| format!("{why}; and the fallback didn't do"))?;
@@ -8109,13 +8139,14 @@ fn from_fallback(c: &Client<'_>, r: &Run, file: &std::path::Path, want: &crate::
     let kept: std::collections::HashMap<String, String> = kept.into_iter().collect();
     let resolved = refs.iter().map(|rf| kept.get(&rf.text()).map(|v| (rf.clone(), v.clone())).ok_or_else(|| anyhow::anyhow!("{why}; and {} isn't in the fallback (added after its last fetch)", rf.text()))).collect::<anyhow::Result<_>>()?;
     // A digest no folder has: the first one rolld answers reloads the command (`--watch`).
-    Ok((with_env_files(values, files, &resolved, r)?, Vec::new(), Digests::from([(digest_path, "fallback".into())])))
+    Ok((with_env_files(values, files, shell, &resolved, r)?, Vec::new(), Digests::from([(digest_path, "fallback".into())])))
 }
 
 /// The variables to set: the environment's values, then the env files' entries over them (plain
-/// values as written, references as `resolved` has them); the shell's own win unless `--override`.
-/// Each says whether its value came from roll (what masking conceals) or is an env file's own.
-fn with_env_files(env: Vec<(String, String)>, files: &[Vec<(String, String)>], resolved: &std::collections::HashMap<crate::secret_refs::Ref, String>, r: &Run) -> anyhow::Result<Vec<Var>> {
+/// values as written, references as `resolved` has them); the shell's own win unless `--override`,
+/// and so do its references (`shell`), resolved. Each says whether its value came from roll (what
+/// masking conceals) or is an env file's own.
+fn with_env_files(env: Vec<(String, String)>, files: &[Vec<(String, String)>], shell: &[(String, crate::secret_refs::Ref)], resolved: &std::collections::HashMap<crate::secret_refs::Ref, String>, r: &Run) -> anyhow::Result<Vec<Var>> {
     let mut env: Vec<Var> = env.into_iter().map(|(name, value)| Var { name, value, from_roll: true }).collect();
     for (k, raw) in files.iter().flatten() {
         let (value, from_roll) = match crate::secret_refs::Ref::parse(raw)? {
@@ -8124,13 +8155,21 @@ fn with_env_files(env: Vec<(String, String)>, files: &[Vec<(String, String)>], r
         };
         env.push(Var { name: k.clone(), value, from_roll });
     }
+    // The shell's references stand where its variables do: over roll's values, or, with
+    // `--override`, under them.
+    let theirs = shell.iter().map(|(k, rf)| Var { name: k.clone(), value: resolved[rf].clone(), from_roll: true });
+    if r.override_env {
+        env.splice(0..0, theirs);
+    } else {
+        env.extend(theirs);
+    }
     // A name set again (a file over the environment, a later file over an earlier one) is there
     // once, at its last place.
     let last: std::collections::HashMap<String, usize> = env.iter().enumerate().map(|(i, v)| (v.name.clone(), i)).collect();
     let mut at = 0;
     env.retain(|v| {
         at += 1;
-        last[&v.name] == at - 1 && (r.override_env || std::env::var_os(&v.name).is_none())
+        last[&v.name] == at - 1 && (r.override_env || std::env::var_os(&v.name).is_none() || shell.iter().any(|(k, _)| *k == v.name))
     });
     // A folder's writer is often narrower than whoever runs the command here: roll's values never
     // steer this machine's programs unless `--allow` says so (an env file's own values are this
@@ -8186,11 +8225,9 @@ async fn resolve_refs(c: &Client<'_>, refs: &[crate::secret_refs::Ref], watch: b
 
 /// The digest at each of `follow`'s paths.
 async fn digests(c: &Client<'_>, follow: &[String]) -> anyhow::Result<Digests> {
-    let mut all = Digests::new();
-    for p in follow {
-        all.insert(p.clone(), s(&c.call(Method::GET, p, None).await?["digest"]));
-    }
-    Ok(all)
+    // Asked together: a run referencing ten folders waits for the slowest, not their sum.
+    let asked = follow.iter().map(|p| async move { anyhow::Ok((p.clone(), s(&c.call(Method::GET, p, None).await?["digest"]))) });
+    Ok(futures::future::try_join_all(asked).await?.into_iter().collect())
 }
 
 type Digests = std::collections::BTreeMap<String, String>;
@@ -8292,6 +8329,7 @@ pub async fn run_command(api: &Api, r: Run) -> anyhow::Result<()> {
     if r.watch {
         return watch(&c, &at, &r, env, leases, follow, streams, held).await;
     }
+    unrenewed(&c, &leases, &r.command[0]).await;
     if streams.any() {
         return run_masked(&r, &env, streams).await;
     }
@@ -8476,6 +8514,9 @@ async fn watch(c: &Client<'_>, at: &At, r: &Run, mut env: Vec<Var>, mut leases: 
                 status = run.child.wait() => {
                     let status = status?;
                     run.drain().await;
+                    if !r.keep_leases {
+                        revoke_leases(c, &leases).await;
+                    }
                     crate::mask::exit_as(status);
                 }
                 // Passed on to its group: the command's exit ends roll.
@@ -8513,6 +8554,9 @@ async fn watch(c: &Client<'_>, at: &At, r: &Run, mut env: Vec<Var>, mut leases: 
                         if let Some(why) = repo_refusal(&c.project, at, &e) {
                             run.stop().await;
                             run.drain().await;
+                            if !r.keep_leases {
+                                revoke_leases(c, &leases).await;
+                            }
                             bail!("{why} (it became protected while this ran: stopped {})", r.command[0]);
                         }
                     }
@@ -8531,12 +8575,17 @@ async fn watch(c: &Client<'_>, at: &At, r: &Run, mut env: Vec<Var>, mut leases: 
                     eprintln!("roll run: {which} changed, restarting {}", r.command[0]);
                     backoff.reset();
                     env = next;
+                    // The command that held the old credentials is stopped before they're ended.
+                    let superseded: Vec<String> = leases.drain(..).filter(|l| !next_leases.contains(l)).collect();
                     leases = next_leases;
                     // As this read's answers gave them; references may have changed.
                     last = digests_since(c, &now, &next_follow).await;
                     follow = next_follow.into_keys().collect();
                     run.stop().await;
                     run.drain().await;
+                    if !r.keep_leases {
+                        revoke_leases(c, &superseded).await;
+                    }
                     break;
                 }
                 Err(e) => {
@@ -8548,6 +8597,38 @@ async fn watch(c: &Client<'_>, at: &At, r: &Run, mut env: Vec<Var>, mut leases: 
             }
         }
     }
+}
+
+/// Ends `leases` (each its route, `…/leases/{id}`) now, once nothing uses them: best effort, a
+/// failure said by the lease's route, never the run's.
+async fn revoke_leases(c: &Client<'_>, leases: &[String]) {
+    for l in leases {
+        if let Err(e) = c.call(Method::DELETE, l, None).await {
+            eprintln!("roll run: couldn't revoke lease {l} ({e}); it ends with its TTL");
+        }
+    }
+}
+
+/// `roll run` without `--watch` hands dynamic credentials to a command nothing renews them for
+/// (exec replaces roll): one stderr line naming them and when each lease ends, as the lease list
+/// says (each lease's route is its project's list and its id); just how many when it can't be read.
+async fn unrenewed(c: &Client<'_>, leases: &[String], command: &str) {
+    if leases.is_empty() {
+        return;
+    }
+    let mut lists: std::collections::BTreeMap<&str, Vec<String>> = Default::default();
+    for l in leases {
+        if let Some((list, id)) = l.rsplit_once('/') {
+            lists.entry(list).or_default().push(urlencoding::decode(id).map(|d| d.into_owned()).unwrap_or_else(|_| id.to_string()));
+        }
+    }
+    let mut named = vec![];
+    for (list, ids) in lists {
+        let Ok(all) = c.call(Method::GET, list, None).await else { continue };
+        named.extend(all.as_array().into_iter().flatten().filter(|l| ids.iter().any(|id| l["id"] == id.as_str())).map(|l| format!("{} (its lease ends {})", s(&l["key"]), utc_ms(l["expires_at"].as_i64().unwrap_or(0)))));
+    }
+    let which = if named.is_empty() { format!("{} dynamic credential{}", leases.len(), if leases.len() == 1 { "" } else { "s" }) } else { named.join(", ") };
+    eprintln!("roll run: {which}: nothing renews a dynamic credential once {command} runs (roll hands over to it), so it stops working when its lease ends. Use --watch to keep it renewed, or link it with a longer ttl");
 }
 
 /// How often `roll run --watch` renews its dynamic credentials' leases.
