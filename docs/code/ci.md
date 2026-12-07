@@ -305,7 +305,8 @@ Out of memory comes from the container's own cgroup event (Docker's `OOMKilled`)
   `ROLL_CODE_RUNNER_DISK_ENTRIES` (default 5,000,000), the least recently used state goes too.
 - **Candidates.** Every path that replaces or drops a waiting candidate (a newer one, the head
   moving on, the state moving, its slot going) removes its layer and volumes.
-- **A dropped run.** A run whose caller gives up part-way (the queue's timeout, a stopped queue)
+- **A dropped run.** A run whose caller gives up part-way (a stopped queue; the queue's timeout
+  first stops its runs as a person's cancel does, and drops what hasn't stopped 30 s later)
   removes its container, its writable layer and its volumes before its room is given back, and
   its container once more a minute later, as a create cut short may still finish (`Inflight`,
   `PoolCounts::aborted`).

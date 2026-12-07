@@ -598,6 +598,7 @@ async fn every_control_plane_route_needs_the_operator_token() {
         ("/v1/code/ci/connect", "CI runners' link: runner tokens"),
         ("/v1/code/ci/jobs/", "a CI runner's own calls about its jobs: its runner token, and the attempt's grant for the tree"),
         ("/v1/code/agents/login", "device login: its own codes"),
+        ("/v1/code/ci/runners/login", "a CI runner's device login: its own codes"),
         ("/v1/code/agents/shares/{id}", "public shares"),
         ("/v1/code/mcp", "roll code's own MCP server: grants use /v1/mcp"),
         ("/v1/code/review-apps", "review apps: their own tokens"),
