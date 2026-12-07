@@ -562,8 +562,8 @@ async fn policy(State(s): S, Who(c): Who, Path((project, env)): Path<(String, St
 async fn folders(State(s): S, Who(c): Who, Path((project, env)): Path<(String, String)>, Query(q): Q) -> crate::Result<Response> {
     let path = crate::names::path(&path_of(&q))?;
     let p = path.clone();
-    let folders = blocking(s, move |s| s.folders(&project, &env, &p, &c)).await?;
-    Ok(ok(json!({ "path": path, "folders": folders })))
+    let (folders, can) = blocking(s, move |s| Ok::<_, Error>((s.folders(&project, &env, &p, &c)?, c.can(&project, &env, &p)))).await?;
+    Ok(ok(json!({ "path": path, "folders": folders, "can": can })))
 }
 
 #[derive(Deserialize)]
