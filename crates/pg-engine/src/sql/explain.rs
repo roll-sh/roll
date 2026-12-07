@@ -21830,6 +21830,17 @@ fn tree_total_gathers(
 ) -> (f64, Vec<GatherAt>) {
     let o = estimate_options();
     let mut b = estimate_builder(plan, ctx, &o);
+    // (standard_planner: no parallel plan for a statement that writes, locks rows or calls a
+    // parallel unsafe function, as `explain`'s own builder has it. The tree a run reads its
+    // Gathers and its join groups' trees off is the one EXPLAIN shows.)
+    if b.par.is_some() && crate::sql::paths::parallel::plan_hazard(plan, &ctx.catalog()) == 'u' {
+        b.par = None;
+        let n = b.level(plan);
+        if let Some(s) = shown {
+            parallel::shown_keys(&n, s);
+        }
+        return (n.total_cost, Vec::new());
+    }
     // A Gather or Gather Merge costs at least parallel_setup_cost: a plan whose every node
     // costs less serially (with add_path's 1% fuzz) has none, and its serial tree, which
     // considers no partial paths, is its tree. (Not under debug_parallel_query.)
