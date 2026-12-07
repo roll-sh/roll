@@ -1895,6 +1895,9 @@ static ROWS: &[Row] = &[
     // admin, as an outside integration's setup is; stopping it too (it silences the audit
     // log's copy). Reading it (state, never the headers' values or the URL's query) is a read; a
     // test send to where it already points, a write, as a health alert's is.
+    // A roll stream's topic into the cluster: `read` on the stream is asked by search itself
+    // (`Grant::allows`, and roll-access for the maker on every read).
+    row("POST", "/v1/search/clusters/{id}/connectors/roll-stream", "search", W, one(PG, "cluster")),
     row("GET", "/v1/search/clusters/{id}/export", "search", R, one(PG, "cluster")),
     row("PUT", "/v1/search/clusters/{id}/export", "search", ADMIN, one(PG, "cluster")),
     row("DELETE", "/v1/search/clusters/{id}/export", "search", ADMIN, one(PG, "cluster")),

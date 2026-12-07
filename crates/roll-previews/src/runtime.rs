@@ -3926,6 +3926,8 @@ fn page_shots<'a>(asked: &[&String], said: &str, pngs: impl Iterator<Item = &'a 
         #[serde(default)]
         step: Option<String>,
         #[serde(default)]
+        step_at: Option<u32>,
+        #[serde(default)]
         step_ms: Option<f64>,
     }
     let said: Vec<Said> = serde_json::from_str(said.trim()).unwrap_or_default();
@@ -3933,6 +3935,8 @@ fn page_shots<'a>(asked: &[&String], said: &str, pngs: impl Iterator<Item = &'a 
     for (s, b64) in said.into_iter().zip(pngs).take(asked.len()) {
         let Ok(png) = base64::engine::general_purpose::STANDARD.decode(b64.trim()) else { continue };
         if png.starts_with(b"\x89PNG") && png.len() <= SCREENSHOT_MAX && asked.iter().any(|a| **a == s.path) && !out.iter().any(|p| p.path == s.path) {
+            // A flow's step its replay failed at: one of its 30, only with what it said.
+            let step_at = s.step_at.filter(|n| (1..=crate::flows::MAX_FLOW_STEPS as u32).contains(n)).filter(|_| s.step.is_some());
             // Read as the first page's are (the same bounds), from what this page's run wrote.
             let report = crate::PageReport {
                 a11y: s.a11y.and_then(|a| crate::PageA11y::parse(&serde_json::json!({ "a11y": a, "seo": s.seo }).to_string())),
@@ -3941,6 +3945,7 @@ fn page_shots<'a>(asked: &[&String], said: &str, pngs: impl Iterator<Item = &'a 
                 unstable: s.unstable,
                 // A state's step that found nothing (the page's own words in it: one bounded line).
                 step: s.step.map(|t| t.chars().filter(|c| !c.is_control()).take(200).collect()),
+                step_at,
                 // The page's own number: one that could be a time (a minute at most).
                 step_ms: s.step_ms.filter(|m| m.is_finite() && (0.0..=60_000.0).contains(m)).map(|m| m.round() as u32),
                 play: None,

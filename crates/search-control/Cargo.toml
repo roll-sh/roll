@@ -40,10 +40,13 @@ serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 thiserror.workspace = true
 tokio.workspace = true
+tower.workspace = true
 tower-http.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+# roll_stream connectors read a real broker in process (tests/control/roll_stream.rs).
+stream-broker.workspace = true
 search-embed.workspace = true
 flate2.workspace = true
 # The `gcs` and `azure` repository tests: a service account's key and its token endpoint, an
