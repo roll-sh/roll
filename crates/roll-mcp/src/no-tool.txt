@@ -121,6 +121,7 @@ POST /v1/search/clusters/{id}/browser-keys                                     a
 POST /v1/search/clusters/{id}/browser-keys/from-parent                         answers or sets a credential (a branch's own browser keys and signing secrets; roll previews' call)
 POST /v1/search/clusters/{id}/browser-keys/from-parent/prune                   roll previews' upkeep of a preview's search branch (the operator's): revokes copies of revoked parent keys
 POST /v1/search/clusters/{id}/browser-keys/{key}/rotate                        answers or sets a credential (a derivable browser key's signing secret)
+POST /v1/search/clusters/{id}/connectors/roll-stream                           no tool yet (docs/search/README.md, Next: a roll stream into search)
 PUT /v1/search/clusters/{id}/export                                            sets a credential (a collector's key in its headers: the caller's, sealed, never answered) and sends the cluster's logs out of roll: an admin's setup
 POST /v1/search/clusters/{id}/export/streams/{stream}/skip                     the cluster admin's call (what the collector never gets), never an agent's, as an audit sink's skip is
 GET /v1/search/clusters/{id}/indices/{index}/docs                              no such handler (only POST exists)
@@ -287,6 +288,9 @@ GET /v1/orgs/{org}/invites                                                     a
 POST /v1/orgs/{org}/invites                                                    a person's call: invites are a signed-in person's, and answer the invite link once (docs/orgs.md)
 DELETE /v1/orgs/{org}/invites/{invite}                                         a person's call: invites are a signed-in person's (docs/orgs.md)
 POST /v1/orgs/{org}/invites/{invite}/resend                                    a person's call: invites are a signed-in person's, and answer the invite link once (docs/orgs.md)
+GET /v1/orgs/{org}/groups                                                      a person's call: the groups an org's owners linked, beside its invites (docs/orgs.md)
+PUT /v1/orgs/{org}/groups/{group}                                              a person's call: linking a group makes everyone in it a member of the org (docs/orgs.md)
+DELETE /v1/orgs/{org}/groups/{group}                                           a person's call: unlinking a group takes its people out of the org (docs/orgs.md)
 PUT /v1/orgs/{org}/billing/cap                                                 a person's call: an org's spend cap is money it may be charged (docs/billing.md)
 POST /v1/orgs/{org}/billing/checkout                                           a person's call: Checkout answers a Stripe link that subscribes the org to a plan, with their signed-in session (docs/billing.md)
 POST /v1/orgs/{org}/billing/portal                                             a person's call: the portal answers a Stripe link to the org's payment methods and invoices, with their signed-in session (docs/billing.md)

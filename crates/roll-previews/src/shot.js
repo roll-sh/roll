@@ -440,10 +440,10 @@ const STATES = (() => {
   }
 })();
 // The project's flows ($FLOWS: name → {page, steps, stop?}; docs/previews.md, "Flows"): steps a
-// team member took, from their session replay, replayed from the page's load to each checkpoint
-// (`"shot"`; the page `flow:<name>.<n>` is its nth). Steps roll cut at one it can't replay come
-// with why (`stop`). Each element is waited for up to 5 s, all of them 20 s; the replay stays on
-// the preview's own origin.
+// team member took, from their session replay, and the assertions the team added, replayed once
+// from the page's load, each checkpoint (`"shot"`; the page `flow:<name>.<n>` is its nth) taken
+// on the way. Steps roll cut at one it can't replay come with why (`stop`). Each element is
+// waited for up to 5 s, all of them 20 s; the replay stays on the preview's own origin.
 const FLOWS = (() => {
   try {
     const f = JSON.parse(process.env.FLOWS || "{}");
@@ -533,30 +533,59 @@ const flowStep = async (sessionId, s, until) => {
     return null;
   }
   if (typeof s.wait === "number") return step(sessionId, { wait: s.wait }, until);
+  // An assertion: waited for up to 5 s (the page may still be answering the step before), then
+  // failed. Its words and selector go in as JSON string literals, only ever compared.
+  const holds = ASSERTS.find(([k]) => typeof s[k] === "string");
+  if (holds) {
+    const [k, test, said] = holds;
+    const by = Math.min(until, Date.now() + 5000);
+    let got = null;
+    for (;;) {
+      got = await checkIn({ expression: test(JSON.stringify(s[k])), returnByValue: true }, sessionId).catch(() => null);
+      if (got?.result?.value === true || Date.now() >= by) break;
+      await sleep(100);
+    }
+    if (got?.result?.value === true) return null;
+    const now = k === "path" ? await checkIn({ expression: "location.pathname", returnByValue: true }, sessionId).catch(() => null) : null;
+    return said(s[k], String(now?.result?.value ?? "").slice(0, 100));
+  }
   return "a step roll doesn't know";
 };
+// A flow's assertions: [key, the check's expression for its JSON-quoted value, what a failure says].
+// Shown means it has a box (`display: none` and detached aren't).
+const SHOWN = (sel) => `[...document.querySelectorAll(${sel})].some((el) => el.getClientRects().length > 0)`;
+const ASSERTS = [
+  ["text", (t) => `(() => { const w = (x) => String(x).replace(/\\s+/g, " ").trim(); return !!document.body && w(document.body.innerText).includes(w(${t})); })()`, (t) => `text "${t}" isn't on the page`],
+  ["present", (sel) => SHOWN(sel), (sel) => `present ${sel}: nothing shown matches`],
+  ["absent", (sel) => `!(${SHOWN(sel)})`, (sel) => `absent ${sel}: still shown`],
+  ["path", (p) => `location.pathname === ${p}`, (p, now) => `path is ${p}: it's ${now}`],
+];
 // Whether the page is still on the preview's origin (a flow's page may have left it).
 const onOrigin = async (sessionId) => {
   const here = await checkIn({ expression: "location.origin", returnByValue: true }, sessionId).catch(() => null);
   return here?.result?.value === new URL(process.env.URL).origin;
 };
-// A flow's steps from its page's load to its `k`th checkpoint: what stopped them, or null.
-const replayFlow = async (sessionId, flow, k) => {
-  const until = Date.now() + 20000;
-  let shots = 0;
-  for (const s of (Array.isArray(flow.steps) ? flow.steps : []).slice(0, 30)) {
+// A flow's replay ($FLOWS' `live`: {name, i, shots, until, failed}) on from where it is to its
+// `k`th checkpoint: null, or what stopped it ({why, at}: `at` the step that failed, 1 on, of its
+// steps as listed; none where roll stopped it before a value to give). Its 20 s are the whole
+// flow's.
+const replayFlow = async (sessionId, flow, live, k) => {
+  const steps = (Array.isArray(flow.steps) ? flow.steps : []).slice(0, 30);
+  while (live.i < steps.length) {
+    const s = steps[live.i++];
+    const at = live.i;
     if (s === "shot") {
-      if (++shots === k) return null;
+      if (++live.shots >= k) return null;
       continue;
     }
-    if (Date.now() > until) return "its 20 s were up";
+    if (Date.now() > live.until) return { why: "its 20 s were up", at };
     // Never a step on a page another origin serves (a link away, a redirect).
-    if (!(await onOrigin(sessionId))) return "the page left the preview's origin";
-    const failed = await flowStep(sessionId, s || {}, until);
-    if (failed) return failed;
+    if (!(await onOrigin(sessionId))) return { why: "the page left the preview's origin", at };
+    const failed = await flowStep(sessionId, s || {}, live.until);
+    if (failed) return { why: failed, at };
     await sleep(150);
   }
-  return typeof flow.stop === "string" ? flow.stop.slice(0, 200) : "its steps ended before this checkpoint";
+  return { why: typeof flow.stop === "string" ? flow.stop.slice(0, 200) : "its steps ended before this checkpoint", at: null };
 };
 const still = async (sessionId) => {
   await send("Runtime.evaluate", { expression: STILL }, sessionId).catch(() => null);
@@ -973,6 +1002,10 @@ const tryIt = async (sessionId) => {
   // page at its other widths (`@768`), each to $OUT.<n>.png, and what went wrong while each
   // loaded to $OUT.pages.json. Best effort too.
   const pages = [];
+  // The flow being replayed: each of its checkpoints after the first goes on from where the one
+  // before left the page (its steps run once: an order placed once), and once it failed, the
+  // rest are taken where it stopped.
+  let live = null;
   try {
     for (const [n, path] of JSON.parse(process.env.PAGES || "[]").slice(0, 10).entries()) {
       const width = /^@[1-9][0-9]*$/.test(path) ? Number(path.slice(1)) : null;
@@ -988,17 +1021,23 @@ const tryIt = async (sessionId) => {
       const state = /^state:[a-z0-9-]{1,40}$/.test(path) ? STATES[path.slice(6)] : null;
       const flowAt = /^flow:([a-z0-9-]{1,40})\.([1-3])$/.exec(path);
       const flow = flowAt && FLOWS[flowAt[1]] && typeof FLOWS[flowAt[1]] === "object" ? FLOWS[flowAt[1]] : null;
+      const k = flowAt ? Number(flowAt[2]) : 0;
+      const goesOn = !!flow && live?.name === flowAt[1] && (!!live.failed || live.shots === k - 1);
+      if (flow && !goesOn) live = { name: flowAt[1], i: 0, shots: 0, until: Date.now() + 20000, failed: null };
       const from = state || flow;
       const at = from && typeof from.page === "string" && /^\/(?!\/)[^\s#"'`\\]{0,199}$/.test(from.page) ? from.page : null;
       if (width) await send("Emulation.setDeviceMetricsOverride", { width, height: 900, deviceScaleFactor: 1, mobile: width < 600 }, sessionId);
       else await send("Emulation.clearDeviceMetricsOverride", {}, sessionId);
       const before = errors.length + failed.length;
-      const done = once("Page.loadEventFired");
-      await send("Page.navigate", { url: width || mode ? process.env.URL : new URL(at || (flowAt ? "/" : path), process.env.URL).href }, sessionId);
-      await Promise.race([done, sleep(10000)]);
-      await sleep(300);
+      if (!goesOn) {
+        const done = once("Page.loadEventFired");
+        await send("Page.navigate", { url: width || mode ? process.env.URL : new URL(at || (flowAt ? "/" : path), process.env.URL).href }, sessionId);
+        await Promise.race([done, sleep(10000)]);
+        await sleep(300);
+      }
       // A state's steps, at most 10, 15 s in all; the first that fails ends them.
       let stepFailed = null;
+      let stepAt = null;
       let stepMs = null;
       if (state) {
         await checkIn({ expression: "globalThis.__rollStepMs = 0", returnByValue: true }, sessionId).catch(() => null);
@@ -1012,19 +1051,28 @@ const tryIt = async (sessionId) => {
         await sleep(300);
         const slowest = await checkIn({ expression: "globalThis.__rollStepMs || 0", returnByValue: true }, sessionId).catch(() => null);
         if (typeof slowest?.result?.value === "number" && slowest.result.value > 0) stepMs = Math.round(slowest.result.value);
+      } else if (flowAt && !flow) {
+        stepFailed = "its flow wasn't given";
       } else if (flowAt) {
-        stepFailed = flow ? await replayFlow(sessionId, flow, Number(flowAt[2])) : "its flow wasn't given";
-        await sleep(300);
+        if (!live.failed) {
+          live.failed = await replayFlow(sessionId, flow, live, k);
+          await sleep(300);
+        }
+        stepFailed = live.failed?.why ?? null;
+        stepAt = live.failed?.at ?? null;
       }
       await still(sessionId);
       let shot = await send("Page.captureScreenshot", { format: "png" }, sessionId);
       // A flow's checkpoint is the preview's page only: one that left its origin (a click away,
       // a redirect, before or while it was taken) is a blank page, its checks too, and said.
+      // Its flow fails there (at the checkpoint), and goes no further.
       if (flowAt && !(await onOrigin(sessionId))) {
         await send("Page.navigate", { url: "about:blank" }, sessionId).catch(() => null);
         await sleep(200);
         shot = await send("Page.captureScreenshot", { format: "png" }, sessionId);
-        stepFailed = "the page left the preview's origin";
+        if (live && live.name === flowAt[1] && !live.failed?.at) live.failed = { why: "the page left the preview's origin", at: live.i };
+        stepFailed = live?.failed?.why ?? "the page left the preview's origin";
+        stepAt = live?.failed?.at ?? null;
       }
       fs.writeFileSync(`${process.env.OUT}.${n}.png`, Buffer.from(shot.data, "base64"));
       const page = { path, errors: errors.length + failed.length - before, unstable: await moves(sessionId, shot) };
@@ -1035,6 +1083,7 @@ const tryIt = async (sessionId) => {
         await send("Emulation.setTimezoneOverride", { timezoneId: "" }, sessionId).catch(() => null);
       }
       if (stepFailed) page.step = stepFailed;
+      if (stepFailed && stepAt) page.step_at = stepAt;
       if (stepMs != null) page.step_ms = stepMs;
       // The same checks as the first page's, each bounded in time.
       const value = async (expression, wait) => {

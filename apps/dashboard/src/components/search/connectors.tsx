@@ -1,13 +1,14 @@
-import { Globe, Play, Plus, Square } from "lucide-react";
+import { Globe, Play, Plus, Square, Waves } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { esJson, formatCount, type SearchCluster } from "@/lib/search-api";
 import { POLL_MS } from "../redis/shared";
 import { ago, btn, Connecting, ErrorNote, LoadError, Panel } from "../ui";
 import { CrawlSite } from "./crawl-site";
 import { Empty, errText, useLoad } from "./relevance-shared";
+import { StreamLink } from "./stream-link";
 
 /** The connectors roll runs syncs for (Elastic-managed ones of these services). */
-const RUN_BY_ROLL = ["postgresql", "s3", "roll_web_crawler"];
+const RUN_BY_ROLL = ["postgresql", "s3", "roll_web_crawler", "roll_stream"];
 
 type Connector = {
   id: string;
@@ -80,6 +81,7 @@ export function ConnectorsTab({ cluster, onOpenConsole }: { cluster: SearchClust
   const [actionError, setActionError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [crawling, setCrawling] = useState(false);
+  const [linking, setLinking] = useState(false);
   const syncing = rows?.some((r) => r.job && ACTIVE.includes(r.job.status)) ?? false;
 
   // Poll while a sync runs, so its counts move.
@@ -114,10 +116,24 @@ export function ConnectorsTab({ cluster, onOpenConsole }: { cluster: SearchClust
     setCrawling(false);
     reload();
   };
+  const linked = () => {
+    setLinking(false);
+    reload();
+  };
+  const streamButton = (
+    <button onClick={() => setLinking((x) => !x)} className={`${btn} shrink-0`} title="From a roll stream">
+      <Waves className="size-3.5" /> <span className="max-sm:sr-only">From a roll stream</span>
+    </button>
+  );
 
   return (
     <>
       <ErrorNote error={actionError} />
+      {linking && (
+        <Panel title="From a roll stream">
+          <StreamLink cluster={cluster} onCreated={linked} />
+        </Panel>
+      )}
       {crawling && rows && rows.length > 0 && (
         <Panel title="Crawl a site">
           <CrawlSite cluster={cluster} onCreated={crawled} />
@@ -132,6 +148,7 @@ export function ConnectorsTab({ cluster, onOpenConsole }: { cluster: SearchClust
               <button onClick={() => setCrawling((x) => !x)} className={`${btn} shrink-0`} title="Crawl a site">
                 <Globe className="size-3.5" /> <span className="max-sm:sr-only">Crawl a site</span>
               </button>
+              {streamButton}
               {createButton(true)}
             </div>
           )
@@ -143,10 +160,19 @@ export function ConnectorsTab({ cluster, onOpenConsole }: { cluster: SearchClust
           <div className="px-5 py-4 text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading connectors…" /></div>
         ) : rows.length === 0 ? (
           <>
-            <Empty title="Crawl a site" action={createButton(false)}>
+            <Empty
+              title="Crawl a site"
+              action={
+                <div className="flex gap-2">
+                  {streamButton}
+                  {createButton(false)}
+                </div>
+              }
+            >
               Point roll at a site: it reads robots.txt and the sitemaps, crawls the pages and keeps an index of them in step. Test a URL
-              first to see what would be indexed. A connector can also keep an index in step with a PostgreSQL database or an S3 bucket
-              (<span className="font-mono text-fg">postgresql</span>, <span className="font-mono text-fg">s3</span>).
+              first to see what would be indexed. A connector can also keep an index in step with a PostgreSQL database, an S3 bucket
+              or a roll stream&apos;s topic (<span className="font-mono text-fg">postgresql</span>, <span className="font-mono text-fg">s3</span>,{" "}
+              <span className="font-mono text-fg">roll_stream</span>).
             </Empty>
             <CrawlSite cluster={cluster} onCreated={crawled} />
           </>

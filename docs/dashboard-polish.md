@@ -543,11 +543,10 @@ Ranked by what a person notices first. The top item is in progress.
    the CI runner on people's own machines, previews' flow failures and project sessions list.
    Sweep, axe and drive each; CI's harness is `review-1206/ci.mjs` on a change with `roll.toml`
    checks.
-2. **A real flows run, driven (#2005, #2068)**: the settings side is driven with fixtures. The
-   previews thread's recipe needs `scripts/preview-cost.sh` kept running; on main at 894526fc94 it
-   failed at the docs-only push's page load (a 302 to the preview's pass instead of the page),
-   reported to them. Run it again once that passes. "Make a flow from this" under a real recording
-   still has no local recipe.
+2. **A real flows run, driven (#2005, #2068, #2092)**: previews' e2e failure was the script's
+   own (#2102 makes its first page load as a browser does). Once it's on main, run it kept
+   (`pv-run.sh`, Docker; mind the disk), insert a flow with a check (the previews thread's recipe),
+   and read its result in a preview's sheet and in the flows list.
 3. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
    groups and dialogs show at first render; the secrets thread's UI, mid-review); storage's pages
    borrowing tasks' `ui.tsx` (Drawer, `iconBtn`, `LoadMore`, `Spinner`) and with it `tasks-api`
@@ -916,6 +915,23 @@ own `scripts/preview-cost.sh` kept running, people signed in through a mail outb
   now), a diff's file frame that scrolls couldn't take the keyboard (a labelled, focusable region
   now), and light mode's comments, strings and diff line numbers were under 4.5:1 (a step darker
   in light only) (#2083).
+- access's token list searching on the server (#2074) invites pasting a token to find it. The
+  browser turned a pasted token into its hint only when the box held exactly a token: a config line
+  (`ROLL_TOKEN=rlt_…`), a header, quotes, roll's longer prefixes (`rlph_`, `rlbt_`, `rlmc_`,
+  `rpb_`) or a cut-off paste went out whole in the URL's `q`. A whole secret anywhere in the text
+  is sent as its hint now, any other run of a secret's characters is dropped to its prefix, tested
+  (SECURITY, #2088; the server-side scrub is the access thread's).
+- previews' project sessions list (#2079), driven with its route answered from a fixture: the
+  Previews header's buttons pushed Rules off a phone (they wrap), main's session read "main main",
+  and a session's cut error had no title (#2090).
+- previews' flow checks and failed results (#2092): the list and editor say where and why a flow
+  failed; on a phone a typed value was squeezed to "a val" beside the new Add a check (its own line
+  now, #2105).
+- search's "From a roll stream" (#2063) asked for a stream and topic as blank text: it offers the
+  person's streams and the chosen one's topics as they type, any name or id still taken (#2106).
+- Read and nothing to change: roll CI's follow-up (an outside reporter's link http(s) only, why a
+  log is incomplete), access's checkup saying when its scan looked (#2084), and the cut-off naming
+  code tokens and machine links (#2093).
 
 Looked at and fixed on 2026-12-02:
 - Other threads' new pages this week (MCP gateway's project servers and prompts, access's "who

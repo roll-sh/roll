@@ -717,6 +717,8 @@ impl Apps {
     /// ([`crate::runtime::Runtime::sweep_build_networks`]). Every ten minutes.
     pub async fn prune(self: &Arc<Self>) {
         let now = code_sql::now_ms();
+        // Link keys moves left in projects their services left, as who made or offered each move.
+        self.retry_left_link_keys_due().await;
         // Build networks nothing runs on, but never those of a project with a service (a build
         // may be setting one up).
         if let Ok(all) = self.db(|s| s.services(None)).await {

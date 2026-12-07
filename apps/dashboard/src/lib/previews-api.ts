@@ -163,11 +163,14 @@ export interface Preview {
     head: string;
     /** Each page that differs (`path` `""`: the first page) and who accepted it at this head: the change is accepted once every one is. */
     /** `group`: the pages changed the same way share one (accepted together with `…/visual/accept {group}`). */
-    pages: { path: string; percent: number; by: string | null; at: number | null; unstable?: boolean; group?: string | null; refused?: { by: string; at: number; reason: string } | null }[];
+    /** `failed`: a flow's checkpoint under review because its flow failed there where main's same steps didn't, whatever its picture. */
+    pages: { path: string; percent: number; by: string | null; at: number | null; unstable?: boolean; group?: string | null; refused?: { by: string; at: number; reason: string } | null; failed?: FlowFailure | null }[];
     /** Refused: why (one line). */
     reason?: string | null;
     /** Stories the change touched that the run didn't take (past its 40, or out of its time): one more entry in `pages`, at `UNTAKEN_STORIES`, accepted as not taken. */
     untaken?: number;
+    /** Each of the project's flows replayed at this head. */
+    flows?: FlowResult[];
   } | null;
   /** It also has a phone-width screenshot. */
   phone_screenshot?: boolean;
@@ -481,9 +484,12 @@ export interface PageCheck {
   a11y?: { issues: A11yIssue[]; lang: boolean; title: boolean; seo?: PageSeo | null } | null;
   links?: { checked: number; broken: { path: string; status: number }[] } | null;
   /** Against main's page at the same path. */
-  against?: { a11y_added: number | null; links_added: number | null; seo_added: number | null; text: TextDiff | null; step_ms?: number | null; play_broke?: boolean } | null;
-  /** A page state's step that found nothing (the state taken as it was then). */
+  /** `flow_main`: a flow checkpoint's main replay of the same steps there (`null` inside: it passed). */
+  against?: { a11y_added: number | null; links_added: number | null; seo_added: number | null; text: TextDiff | null; step_ms?: number | null; play_broke?: boolean; flow_main?: FlowFailure | null } | null;
+  /** A page state's step that found nothing (the state taken as it was then), or a flow checkpoint's. */
   step?: string | null;
+  /** A flow checkpoint whose replay failed: the step of its flow it failed at (1 on). */
+  step_at?: number | null;
   /** A page state's slowest click or typing to the next paint (ms): INP in the lab. */
   step_ms?: number | null;
   /** A story's interaction test (its `play` function) as Storybook ran it: `failed` when it, or the story's render, threw. */
@@ -948,14 +954,36 @@ export type SessionFilter = {
 /** One step of a flow (docs/previews.md, "Flows: recorded sessions as regression tests"): a
  * click, typing (`null`: the value was never kept, so the flow stops before it until one is
  * given; `{set: true}` in the project's list, where a given value is only said to be), a key,
- * the window's scroll, a wait, or `"shot"`, a checkpoint. */
+ * the window's scroll, a wait, `"shot"`, a checkpoint, or an assertion the team added: `text`
+ * visible on the page, an element `present` (shown) or `absent`, the URL's `path`. */
 export type FlowStep =
   | { click: string }
   | { type: [string, string | null | { set: true }] }
   | { press: [string, "Enter" | "Escape" | "Tab"] }
   | { scroll: number }
   | { wait: number }
-  | "shot";
+  | "shot"
+  | FlowAssertion;
+
+/** A flow's assertion: fails the flow at its step when it doesn't hold. */
+export type FlowAssertion = { text: string } | { present: string } | { absent: string } | { path: string };
+
+/** Where a flow's replay failed: its `step`th step (1 on, checkpoints counted) and why. */
+export interface FlowFailure {
+  step: number;
+  why: string;
+}
+
+/** A flow's result on a change's preview (`visual_review.flows`): `failed` where main's same
+ * steps didn't fail the same way (its checkpoint then under review), `broken_on_main` where they
+ * did (it holds nothing), `stopped` by roll before a value to give. */
+export interface FlowResult {
+  name: string;
+  state: "passed" | "failed" | "broken_on_main" | "stopped";
+  failed?: FlowFailure | null;
+  page?: string | null;
+  stop?: string | null;
+}
 
 /** A project's flow (`GET …/projects/{project}/flows`): steps a team member took, from a
  * session's or a note's replay, replayed in every screenshot run. `recorded`: what its recording
@@ -976,7 +1004,8 @@ export interface PreviewFlow {
   to_give: number;
   /** `on_copy`: it ran on a copy of the preview's data, deleted after; `own_data`: why it ran on the
    * preview's own data instead, where what it wrote stays (neither on a run from before copies). */
-  last_run: { preview: string; head: string; at: number; checkpoints: { page: string; step?: string }[]; on_copy?: boolean; own_data?: string } | null;
+  /** `failed`: the step it failed at and why (none: it passed, or stopped before a value to give). */
+  last_run: { preview: string; head: string; at: number; failed?: FlowFailure | null; checkpoints: { page: string; step?: string }[]; on_copy?: boolean; own_data?: string } | null;
 }
 
 /** A make, change or delete of a project's flow. */

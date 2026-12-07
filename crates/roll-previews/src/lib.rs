@@ -1261,9 +1261,12 @@ pub struct PageCheck {
     /// It moves by itself (two captures a second apart differ).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unstable: bool,
-    /// A page state's step that found nothing.
+    /// A page state's or a flow checkpoint's step that found nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step: Option<String>,
+    /// A flow's checkpoint: the step of its flow its replay failed at (1 on), when it failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_at: Option<u32>,
     /// A page state's slowest click or typing, to the next paint (ms): Interaction to Next
     /// Paint in the lab.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1301,6 +1304,11 @@ pub struct PageReport {
     /// taken as it was then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step: Option<String>,
+    /// A flow's checkpoint whose replay failed (a step that couldn't run, an assertion that
+    /// didn't hold, the page leaving the preview's origin): which of its flow's steps, 1 on.
+    /// None where roll stopped it before a value to give (only `step` says that).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_at: Option<u32>,
     /// Its slowest step's time to the next paint (ms).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_ms: Option<u32>,
@@ -1342,6 +1350,11 @@ pub struct PageAgainst {
     /// Its interaction test fails where main's same story's passes: the change broke it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub play_broke: bool,
+    /// A flow's checkpoint: how main's replay of the same steps went there (`None` inside: it
+    /// passed), when main has one ([`crate::flows::FlowRun::digest`]), at the change's merge
+    /// base or else at main's latest run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow_main: Option<Option<crate::flows::FlowFailure>>,
 }
 
 impl PageReport {
@@ -1354,6 +1367,7 @@ impl PageReport {
             text: self.text.as_deref().zip(main.text.as_deref()).map(|(now, then)| crate::visual::text_diff(then, now)),
             step_ms: main.step_ms.filter(|_| self.step_ms.is_some()),
             play_broke: self.play == Some(Play::Failed) && main.play == Some(Play::Passed),
+            flow_main: None,
         }
     }
 }
@@ -1382,6 +1396,10 @@ pub struct VisualReview {
     /// Refused: why (the latest refusal's, one line; `by` and `at` are its).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Each of the project's flows replayed at this head: passed, failed at a step (and its
+    /// checkpoint then under review, in `pages`), broken on main, or stopped by roll.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub flows: Vec<crate::flows::FlowResult>,
 }
 
 /// What a masked base's branch is named after (`pvbase-<rules>-<when>`): no preview's name starts so.
@@ -1410,6 +1428,10 @@ pub struct PageReview {
     /// Refused at this head: by whom, when, why.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refused: Option<Refusal>,
+    /// A flow's checkpoint whose replay failed at this step, where main's same steps didn't:
+    /// under review for that, whatever its picture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed: Option<crate::flows::FlowFailure>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]

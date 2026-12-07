@@ -8477,6 +8477,7 @@ async fn a_service_is_transferred_to_another_owner_who_accepts_it() {
         from_project: theirs.clone(),
         to_project: w.project.clone(),
         by: None,
+        offered_by: None,
         created_at: now - 8 * 86_400_000,
         expires_at: now - 86_400_000,
         state: "pending".into(),
