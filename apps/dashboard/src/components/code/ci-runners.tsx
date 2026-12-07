@@ -333,7 +333,7 @@ function Command({ id, label, text, copied, copy }: { id: string; label: ReactNo
     <li className="space-y-1">
       <p className="text-[12px] text-muted">{label}</p>
       <div className="flex items-start gap-1 rounded-lg border border-line bg-bg px-2.5 py-2">
-        <code className="min-w-0 flex-1 font-mono text-[11px] leading-relaxed break-all whitespace-pre-wrap">{text}</code>
+        <code className="min-w-0 flex-1 font-mono text-[11px] leading-relaxed break-words whitespace-pre-wrap">{text}</code>
         <CopyButton id={id} text={text} copied={copied} onCopy={copy} />
       </div>
     </li>
@@ -589,7 +589,8 @@ function EnabledRow({
   const state = full ? runnerState(full) : r.online ? "online" : "offline";
   return (
     <li className="border-b border-line px-5 py-3.5 last:border-0">
-      <div className="flex items-start gap-3">
+      {/* Its buttons go under it on a phone, so its facts keep the row's width. */}
+      <div className="flex flex-wrap items-start gap-3 sm:flex-nowrap">
         <RunnerIcon />
         <div className="min-w-0 flex-1">
           <p className="flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5 text-[13px]">
@@ -620,7 +621,7 @@ function EnabledRow({
           </p>
         </div>
         {manage && editing === null && !disabling && (
-          <div className="flex shrink-0 flex-wrap justify-end gap-1.5">
+          <div className="flex w-full shrink-0 flex-wrap gap-1.5 pl-10 sm:w-auto sm:justify-end sm:pl-0">
             <button type="button" onClick={() => setEditing(r.environments)} className={btn}>
               Secrets
             </button>
