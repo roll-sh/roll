@@ -984,6 +984,15 @@ async fn the_mongodb_template_answers_a_linked_service_on_docker() {
     a_template_answers_a_linked_service_on_docker("mongodb", apps_build::templates::MONGODB_IMAGE, start, "scheme=mongodb").await;
 }
 
+/// RabbitMQ from its template on real Docker (README, "RabbitMQ"), as MySQL's above: a worker
+/// publishes a message and gets it back through `AMQP_URL` (the image's own Erlang AMQP client),
+/// and the definitions are exported before a backup.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_rabbitmq_template_answers_a_linked_service_on_docker() {
+    let start = r#"until ERL_CRASH_DUMP_SECONDS=0 erl -noshell -pa /opt/rabbitmq/plugins/*/ebin -eval '{ok, _} = application:ensure_all_started(amqp_client), {ok, P} = amqp_uri:parse(os:getenv("AMQP_URL")), {ok, C} = amqp_connection:start(P), {ok, Ch} = amqp_connection:open_channel(C), {_, Q, _, _} = amqp_channel:call(Ch, {'"'"'queue.declare'"'"', 0, <<"t">>, false, true, false, false, false, []}), ok = amqp_channel:call(Ch, {'"'"'basic.publish'"'"', 0, <<>>, Q, false, false}, {amqp_msg, {'"'"'P_basic'"'"', undefined, undefined, undefined, 2, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined}, <<"42">>}), timer:sleep(200), {_, {amqp_msg, _, V}} = amqp_channel:call(Ch, {'"'"'basic.get'"'"', 0, Q, true}), io:format("answer=~s~n", [V]), halt(0).'; do sleep 1; done; echo "scheme=${AMQP_URL%%://*}"; exec sleep 3600"#;
+    a_template_answers_a_linked_service_on_docker("rabbitmq", apps_build::templates::RABBITMQ_IMAGE, start, "scheme=amqp").await;
+}
+
 /// A template's database, and a worker of the same image (it has the client) that links it and
 /// runs `start`: its output has `answer=42` and `scheme`.
 async fn a_template_answers_a_linked_service_on_docker(template: &str, image: &str, start: &str, scheme: &str) {
@@ -1032,7 +1041,7 @@ async fn a_template_answers_a_linked_service_on_docker(template: &str, image: &s
     let (st, b) = call(&w.api, "POST", &format!("{env}/volume/backups"), Some(json!({})), "application/json", None).await;
     assert!(st.is_success(), "{b}");
     let said = logs(env.clone()).await;
-    assert!(said.contains("database dumped beside its files"), "{said}");
+    assert!(said.contains("beside its files for the backup"), "{said}");
     eprintln!("MEASURED the {template} template: live {} ms after it was made (first start, data directory initialized), a linked worker's query answered at {} ms", started.as_millis(), queried.as_millis());
     for s in [&cid, &id] {
         assert_eq!(delete_for_good(&w.api, s).await.0, StatusCode::NO_CONTENT);

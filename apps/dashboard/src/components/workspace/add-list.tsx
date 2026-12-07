@@ -54,7 +54,7 @@ export function AddList({
   const kinds = CREATABLE.filter((k) => ws.kinds.has(k) && match(KIND_LABEL[k] + KIND_BLURB[k]));
   const deploy = kinds.filter((k) => k === "service");
   const data = kinds.filter((k) => k !== "service");
-  // Templates deploy through the deploy page; a database one (MySQL, MongoDB) is offered with the databases,
+  // Templates deploy through the deploy page; a database one (MySQL, MongoDB, RabbitMQ) is offered with the databases,
   // the apps as a line under Service. Both whatever the canvas holds: they were on the empty one only.
   const fromTemplates = ws.kinds.has("service") ? TEMPLATES.filter((t) => match(`${t.name} ${t.blurb} template${t.database ? " database" : ""}`)) : [];
   const templates = fromTemplates.filter((t) => !t.database);

@@ -1707,8 +1707,9 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
   port), checked to be the same project each time, and the links to a deleted service go with
   it. The canvas draws them like a database's. A scoped token needs `reveal` on the linked
   service, as on any linked resource. A service made from the MySQL template gives
-  `DATABASE_URL` and `MYSQL_*` instead, and one made from the MongoDB template `MONGODB_URL` and
-  `MONGODB_*`, with no prefix unless one is asked for ("MySQL", "MongoDB").
+  `DATABASE_URL` and `MYSQL_*` instead, one made from the MongoDB template `MONGODB_URL` and
+  `MONGODB_*`, and one made from the RabbitMQ template `AMQP_URL` and `RABBITMQ_*`, with no
+  prefix unless one is asked for ("MySQL", "MongoDB", "RabbitMQ").
 - **Credentials per link**: a kind whose product can make a credential per consumer does so
   once, when the link is made (`Resources::link`: a roll search API key, a native user for
   OpenSearch), instead of the resource's own password. Its variables are kept sealed with the
@@ -1837,7 +1838,7 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
     project's audit log) say which and why, in roll secrets' words (names, never a value).
     `rolld/tests/secrets.rs::each_service_reads_its_own_folder_and_its_variables_move_there_as_the_caller`.
   - **Read by other services**: a link to a template's database (MySQL's `DATABASE_URL` from its
-    `MYSQL_*`, MongoDB's `MONGODB_URL` from its `MONGO_INITDB_*`) and another service's `${{ <this>.NAME }}` read this service's own variables as its
+    `MYSQL_*`, MongoDB's `MONGODB_URL` from its `MONGO_INITDB_*`, RabbitMQ's `AMQP_URL` from its `RABBITMQ_DEFAULT_*`) and another service's `${{ <this>.NAME }}` read this service's own variables as its
     deploy reads them: its folder (resolved as this service, audited as it), then roll apps' own
     rows over it (`Apps::own_values`), never the environment's root or a closed environment's key
     bound to hosts, and never the service's link keys. A folder's `sensitive` key read by a reference seals the reference.
@@ -3095,14 +3096,16 @@ kind = "redis"
 kind = "bucket"            # postgres, redis, bucket, stream, nosql or search
 ```
 
-An app may be `template = "mysql"` or `template = "mongodb"` in place of a source (`[apps.db]`,
-"MySQL" and "MongoDB" below): its image, run settings and sealed passwords are filled in when it's
-made, and an app that links it gets `DATABASE_URL` and `MYSQL_*`, or `MONGODB_URL` and
-`MONGODB_*`. A Compose file's `mongo` container comes in as `template = "mongodb"`, linked from
-what depends on it. A variable of the app's that pointed at a linked container under a name of
-its own (`MONGO_URL`, `MONGODB_URI`, `DATABASE_URI`) is kept as a reference to the link's URL
-(`MONGO_URL = "${{ MONGODB_URL }}"`), and the import's note names it; one of the link's own name
-(`DATABASE_URL` for Postgres) is left out, as the link sets it. `[databases]` declares what a service links by name: Postgres and Redis give their URLs, a
+An app may be `template = "mysql"`, `template = "mongodb"` or `template = "rabbitmq"` in place of
+a source (`[apps.db]`, "MySQL", "MongoDB" and "RabbitMQ" below): its image, run settings and
+sealed passwords are filled in when it's made, and an app that links it gets `DATABASE_URL` and
+`MYSQL_*`, `MONGODB_URL` and `MONGODB_*`, or `AMQP_URL` and `RABBITMQ_*`. A Compose file's `mongo`
+container comes in as `template = "mongodb"` and its `rabbitmq` container as `template =
+"rabbitmq"`, linked from what depends on it. A variable of the app's that pointed at a linked
+container under a name of its own (`MONGO_URL`, `MONGODB_URI`, `DATABASE_URI`, `RABBITMQ_URL`) is
+kept as a reference to the link's URL (`MONGO_URL = "${{ MONGODB_URL }}"`, `RABBITMQ_URL =
+"${{ AMQP_URL }}"`), and the import's note names it; one of the link's own name (`DATABASE_URL`
+for Postgres, `AMQP_URL`) is left out, as the link sets it. `[databases]` declares what a service links by name: Postgres and Redis give their URLs, a
 bucket and a stream credentials of their own, a NoSQL database its login. A link may also name
 another app of the file, for its private and public URLs (Render's `fromService`); those are
 made after every app is, so the order doesn't matter, and a name can't be both an app and a
@@ -3146,8 +3149,8 @@ Metabase's health. That run is why Metabase stays up too: its JVM took minutes t
 after a sleep, and its heap now has three quarters of its memory (`JAVA_OPTS`). Plausible isn't one yet: its
 Elixir driver takes no `options` parameter from a URL, which a local endpoint needs. MySQL is in
 the gallery too (`mysql.toml`, a template service: "MySQL"), which is what Ghost and WordPress
-run on (that section has WordPress's file), and so is MongoDB (`mongodb.toml`: "MongoDB"), which
-Payload runs on. Their variables point
+run on (that section has WordPress's file), and so are MongoDB (`mongodb.toml`: "MongoDB"), which
+Payload runs on, and RabbitMQ (`rabbitmq.toml`: "RabbitMQ"). Their variables point
 at what roll gives them (`${{ DATABASE_URL }}`, `${{ ROLL_PUBLIC_URL }}`). They're offered on an
 empty project's canvas and in New service's "A template or a file", and listed at `/app/deploy`.
 `/app/deploy?template=umami` makes a new project from one, and `&project=<id>` applies it to
@@ -3453,7 +3456,8 @@ value:
 - a database is a service whose image is a database's own (`imports::railway_database`: an exact
   list, so `postgrest` or an exporter isn't one). A Postgres or Redis service that a variable
   reads is a roll database with its name, linked from each service that reads it, and so is a
-  MongoDB service, as an app of the `mongodb` template ("MongoDB"); one nothing reads, and a MySQL
+  MongoDB or RabbitMQ service, as an app of the `mongodb` or `rabbitmq` template ("MongoDB",
+  "RabbitMQ"); one nothing reads, and a MySQL
   service, is a note. A database service's own variables are never
   asked for;
 - each custom domain is a note with its `roll domains add <host> -s <service>`; a `railway.app`
@@ -3476,7 +3480,8 @@ of a value reaches the mapping):
   (`RailwayImported::rewrites`): a database's variable under another name is `${{ DATABASE_URL }}`
   (or `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `REDIS_URL`; a MongoDB service's
   `MONGO_URL`, `MONGOHOST`, `MONGOPORT`, `MONGOUSER` and `MONGOPASSWORD` are `MONGODB_URL` and its
-  parts), which reads the
+  parts; a RabbitMQ service's `RABBITMQ_URL`, `RABBITMQ_PRIVATE_URL`, `RABBITMQ_DEFAULT_USER` and
+  `RABBITMQ_DEFAULT_PASS` are `AMQP_URL` and its parts), which reads the
   link's variable; another service's variable or `PORT` keeps its shape with the service's name
   here, and its `RAILWAY_PRIVATE_DOMAIN` is `ROLL_PRIVATE_HOST`; one of Railway's own with a
   `ROLL_*` of the same meaning (`imports::RAILWAY_OWN`) is that;
@@ -7038,6 +7043,77 @@ covers the service, its sealed password, the refusal, the link, and the link aft
 move into the folder. `docker.rs::the_mongodb_template_answers_a_linked_service_on_docker`
 (`pnpm test:apps --docker`) starts it for real: a linked worker's insert and read through
 `MONGODB_URL`, and a backup's dump.
+
+## RabbitMQ
+
+RabbitMQ is a **template** too, made and linked as MongoDB is ("MongoDB"; Railway's RabbitMQ
+template, Render's private services). Celery, MassTransit and Spring AMQP run on it. Make one:
+
+- `roll apps create mq -p shop --template rabbitmq`
+- in roll.toml, `[apps.mq]` with `template = "rabbitmq"`. A Compose file's `rabbitmq` container
+  and a Railway project's RabbitMQ service import as one ("A project in one file", "From another
+  platform"), linked from the services that read it.
+- in the dashboard, "RabbitMQ" in the template gallery (`/app/deploy?template=rabbitmq`, and
+  among the databases in the Add list)
+
+`POST …/services {template: "rabbitmq"}` is what all three send. The service gets:
+
+- **Its image:** `rabbitmq:4-management`, pinned by its index's digest
+  (`apps_build::templates::RABBITMQ_IMAGE`).
+- **Its network:** a TCP service on 5672 that's never public, at `mq.<env>.internal:5672` on the
+  project's network only. `run.public: true` is a 400, at creation and in Settings. The
+  management UI and HTTP API listen on 15672, which is never public either: `roll apps proxy -s mq
+  --port 15672` opens it at `http://127.0.0.1:15672` on your machine.
+- **Its credentials:** `RABBITMQ_DEFAULT_USER` is `app` and `RABBITMQ_DEFAULT_PASS` is 32 random
+  characters, made when the service is; `RABBITMQ_DEFAULT_VHOST` is `/`. The server makes that
+  user, an administrator with every permission on the vhost, on its first start; there's no
+  `guest`. They're sealed service variables that go to the instance as environment values, never
+  on a command line.
+- **Its node name and Erlang cookie:** RabbitMQ keeps its data under its node name, which is
+  otherwise the host name, a new one each deploy. `RABBITMQ_NODENAME=rabbit@localhost` (sealed
+  with the rest) keeps the volume's vhosts, queues and messages the next instance's. The Erlang
+  cookie, which `rabbitmqctl` in the instance signs in with, is made by the server on its first
+  start at `/var/lib/rabbitmq/.erlang.cookie`, on the volume (the image's
+  `RABBITMQ_ERLANG_COOKIE` is deprecated); nothing outside the instance reaches the node's
+  distribution port.
+- **Its size, uptime and volume:** as MySQL's: 1 CPU and 1 GiB, one instance that stays up, a
+  300 s health timeout and 60 s to shut down, and 10 GB at `/var/lib/rabbitmq`, one writer.
+
+**The link.** `roll apps link service mq -s worker` (or `links = ["mq"]`) gives `worker`:
+
+- `AMQP_URL=amqp://app:<password>@mq.production.internal:5672/%2F` (each part percent-encoded,
+  the vhost `/` too, as the AMQP URI spec says)
+- `RABBITMQ_HOST`, `RABBITMQ_PORT`, `RABBITMQ_USER`, `RABBITMQ_PASSWORD` and `RABBITMQ_VHOST`
+
+It reads `mq`'s variables in the same environment at each deploy, from its roll secrets folder
+once they've moved there, as MySQL's link does. Celery takes `CELERY_BROKER_URL = "${{ AMQP_URL }}"`.
+
+**Changing the password.** The image applies `RABBITMQ_DEFAULT_*` only to an empty data
+directory: change it in RabbitMQ first (`rabbitmqctl change_password app` through `roll apps
+shell -s mq`, which reads it from its prompt), then set `RABBITMQ_DEFAULT_PASS` on `mq` to the same
+value and redeploy the apps that link it.
+
+**Backups and restore.** The volume is backed up daily, the newest seven kept ("Volume backups").
+Before each backup, roll runs `rabbitmqctl export_definitions` in the running instance into
+`/var/lib/rabbitmq/roll-definitions.json` (readable by root only): users and their password
+hashes, vhosts, permissions, queues, exchanges, bindings and policies, not messages. `rabbitmqctl`
+signs in with the Erlang cookie, so no password is in its arguments, its environment or the log.
+It runs only when the volume has room for twice the last export and a MiB, else the
+environment's log says "no room for the definitions" and the backup keeps the files and the last
+export; a failed export leaves no partial file. The environment's log says whether it worked.
+
+`roll apps backups -s mq --restore <id>` puts the files back, and the node starts on them with
+its queues and their persisted messages. If the definitions read wrong, load the export from
+`roll apps shell -s mq`: `rabbitmqctl import_definitions /var/lib/rabbitmq/roll-definitions.json`.
+
+**Limits:** MySQL's ("MySQL"): one node (no cluster, so no quorum queue replicas or streams
+across nodes), messages kept only on the volume, upgrades the app's, and one node of roll.
+
+Tests: `api.rs::the_rabbitmq_template_makes_a_private_broker_a_link_reaches` (fake runtime)
+covers the service, its sealed password, the refusals, the link, and the link after the
+variables move into the folder. `docker.rs::the_rabbitmq_template_answers_a_linked_service_on_docker`
+(`pnpm test:apps --docker`) starts it for real: a linked worker publishes a message and gets it
+back through `AMQP_URL`, and a backup's export.
 
 ## Log drains
 

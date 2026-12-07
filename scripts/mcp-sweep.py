@@ -659,7 +659,7 @@ if "--writes" in sys.argv:
         return f"sweep-{name}"
     # Arguments a tool can't require because only some of another's values need them, which its
     # default does: a notification's url (a webhook's; email, PagerDuty and Opsgenie take none), a
-    # drain's (a bucket drain takes none), a service's source (a template, MySQL or MongoDB, brings its own).
+    # drain's (a bucket drain takes none), a service's source (a template, MySQL, MongoDB or RabbitMQ, brings its own).
     REQUIRED_BY_DEFAULT = {"apps_add_notification": ["url"], "apps_add_drain": ["url"], "apps_create_service": ["source"]}
     writes = [t for t in tools if not t.get("annotations", {}).get("readOnlyHint") and "wait" not in t["name"] and (only is None or t["name"] == only)]
     writes.sort(key=lambda t: bool(t.get("annotations", {}).get("destructiveHint")))
