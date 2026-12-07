@@ -10,7 +10,9 @@ use code_control::model::{CheckStatus, OwnerKind, RepoRow};
 use code_control::{About, Caller, Cause, Code, Config, RunOutcome, Runner, Stage, Tree};
 use code_preview::engine::Engine;
 use code_preview::pool::Size;
-use code_preview::pool::docker::DockerBackend;
+use code_preview::images::{Images, Registries};
+use code_preview::pool::docker::{DockerBackend, Drain, HELPER_IMAGE};
+use code_preview::pool::{Host, HostAccess};
 use code_preview::{CheckRunner, Pool, PoolConfig, PreviewConfig, Previews, docker, route};
 use code_store::ChangesetId;
 use pg_storage::{Objects, StorageConfig};
@@ -140,9 +142,9 @@ async fn runner_reports_success_failure_and_timeouts() {
     assert!(summary.contains("exit code 3") && summary.contains("boom"), "{summary}");
     assert_eq!((slow.check.status, slow.outcome), (CheckStatus::Failure, RunOutcome::Ran));
     assert!(slow.check.summary.unwrap().contains("timed out"));
-    // Docker refuses the image itself (no registry asked): the table's, never an exit code.
+    // roll refuses the name itself (no registry asked): the table's, never an exit code.
     assert_eq!(noimage.outcome, RunOutcome::CouldntRun { cause: Cause::Spec, about: Some(About::Image) }, "{:?}", noimage.check.summary);
-    assert!(noimage.check.summary.unwrap().starts_with("this check can't run: pulling Not-A-Reference:1"));
+    assert!(noimage.check.summary.unwrap().starts_with("this check can't run: \"Not-A-Reference:1\" isn't an image reference"));
     // Nothing is left behind.
     assert_eq!(check_containers_after(30).await, "");
 
@@ -351,10 +353,15 @@ fn ci() -> Ci {
 }
 
 fn ci_with(tune: impl FnOnce(&mut PoolConfig)) -> Ci {
+    ci_on(tune, Images::current())
+}
+
+/// [`ci_with`], check images resolved by `images`.
+fn ci_on(tune: impl FnOnce(&mut PoolConfig), images: Arc<Images>) -> Ci {
     let prefix = format!("roll-ci-test-{}", docker::random_suffix());
-    let mut config = PoolConfig { node: Size { millicpus: 4000, memory_mb: 8192 }, disk_mb: 20 << 10, promote_every: Duration::ZERO, max_layers: 16, keep: Duration::from_secs(3600), promote_max_mb: 8 << 10, promote_max_entries: 600_000, disk_max_entries: 5_000_000 };
+    let mut config = PoolConfig { node: Size { millicpus: 4000, memory_mb: 8192 }, disk_mb: 20 << 10, promote_every: Duration::ZERO, max_layers: 16, keep: Duration::from_secs(3600), promote_max_mb: 8 << 10, promote_max_entries: 600_000, disk_max_entries: 5_000_000, host_access: code_preview::pool::HostAccess::Allow };
     tune(&mut config);
-    let pool = Pool::new(DockerBackend::with_prefix(Engine::local().expect("a local Docker socket"), &prefix), config);
+    let pool = Pool::new(DockerBackend::with_images(Engine::local().expect("a local Docker socket"), &prefix, Drain::default(), images), config);
     Ci { runner: CheckRunner::pooled(Arc::new(docker::Docker), pool.clone()), pool, prefix }
 }
 
@@ -1042,5 +1049,120 @@ async fn a_runner_on_this_machines_docker_runs_a_changes_checks() {
         }
         assert!(Instant::now() < deadline, "the runner left containers: {left}");
         tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+// ── what a check can reach of the node (docs/code/ci.md, "Images" and "The host") ──
+
+/// One check `t` of `image` running `run`, on a repo of its own, as a change's.
+async fn one_check(c: &Ci, name: &str, image: &str, run: &str) -> code_control::Ran {
+    let (code, _dir) = bare();
+    let toml = format!("[checks.t]\nimage = \"{image}\"\nrun = \"{run}\"\ntimeout = 60\n");
+    let (repo, cs) = landed(&code, name, json!({ "roll.toml": { "content": toml } })).await;
+    c.runner.run(&repo, None, &Tree { code: &code, repo: &repo.id, cs, stage: Stage::Change, trusted: true }, &code_preview::runner::queued("t"), &code_control::ci::RunLog::discard()).await.unwrap()
+}
+
+/// An image that's on the node only (another owner's private image, a build of roll's): a check
+/// naming it never runs, and the node's copy of a public image runs by its registry's digest.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_cant_run_an_image_that_is_only_on_the_node() {
+    let _serial = SERIAL.lock().await;
+    if !docker_or_skip().await {
+        return;
+    }
+    // Public content under a name no registry gives anyone: what a tenant's pull with its own
+    // credentials, or a local build, leaves on the node.
+    let local = format!("roll-ci-test-{}/private:v1", docker::random_suffix());
+    docker::docker(&["pull", "-q", HELPER_IMAGE]).await.unwrap();
+    docker::docker(&["image", "tag", HELPER_IMAGE, &local]).await.unwrap();
+    let c = ci();
+    let mine = one_check(&c, "theirs", &local, "echo ran").await;
+    let public = one_check(&c, "public", IMAGE, "echo ran").await;
+    let _ = docker::docker(&["image", "rm", &local]).await;
+    assert_eq!(mine.outcome, RunOutcome::CouldntRun { cause: Cause::Spec, about: Some(About::Image) }, "{:?}", mine.check.summary);
+    let s = mine.check.summary.unwrap();
+    assert!(s.contains("without credentials, or it doesn't exist") && !s.contains("ran\n"), "{s}");
+    assert_eq!(public.check.status, CheckStatus::Success, "{:?}", public.check.summary);
+}
+
+/// A registry host the node doesn't pull from is never dialled (by roll or the daemon); a listed
+/// one that redirects isn't followed, and the daemon is never asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_checks_image_never_makes_the_node_dial_a_host_it_doesnt_pull_from() {
+    let _serial = SERIAL.lock().await;
+    if !docker_or_skip().await {
+        return;
+    }
+    // Whatever connects or asks, recorded.
+    async fn recorder(answer: Option<String>) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let app = axum::Router::new().fallback(move |req: Request<Body>| {
+            let (log, answer) = (log.clone(), answer.clone());
+            async move {
+                log.lock().unwrap().push(format!("{} {}", req.method(), req.uri()));
+                match answer {
+                    Some(to) => axum::response::Response::builder().status(StatusCode::TEMPORARY_REDIRECT).header("location", to).body(Body::empty()).unwrap(),
+                    None => axum::response::Response::builder().status(StatusCode::NOT_FOUND).body(Body::empty()).unwrap(),
+                }
+            }
+        });
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        (addr, seen)
+    }
+    let (inside, inside_seen) = recorder(None).await;
+    // The node's own lists (the defaults): a private address isn't one.
+    let c = ci();
+    let r = one_check(&c, "private", &format!("{inside}/acme/app:v1"), "true").await;
+    assert_eq!(r.outcome, RunOutcome::CouldntRun { cause: Cause::Spec, about: Some(About::Image) }, "{:?}", r.check.summary);
+    assert!(r.check.summary.as_deref().unwrap().contains("this node pulls check images only from docker.io"), "{:?}", r.check.summary);
+    // A registry listed for development (a private one allowed) that redirects to another place.
+    let (registry, registry_seen) = recorder(Some(format!("http://{inside}/internal"))).await;
+    let images = Arc::new(Images::new(Registries::Listed(vec![registry.clone()]), true).unwrap());
+    let c = ci_on(|_| {}, images);
+    let r = one_check(&c, "redirects", &format!("{registry}/acme/app:v1"), "true").await;
+    assert_eq!(r.outcome, RunOutcome::CouldntRun { cause: Cause::Spec, about: Some(About::Image) }, "{:?}", r.check.summary);
+    assert!(r.check.summary.as_deref().unwrap().contains("a redirect, which roll doesn't follow"), "{:?}", r.check.summary);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // roll asked the listed registry once for the manifest; nothing went where it redirected,
+    // and the daemon (whose pull starts with `GET /v2/`) asked nothing.
+    assert_eq!(*registry_seen.lock().unwrap(), ["HEAD /v2/acme/app/manifests/v1"]);
+    assert!(inside_seen.lock().unwrap().is_empty(), "{:?}", inside_seen.lock().unwrap());
+}
+
+/// A check's container has no name for the node's host, and a node whose host answers on the
+/// checks' network refuses checks (`HostAccess::Refuse`) until the deployer's rule closes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_doesnt_reach_the_nodes_host() {
+    let _serial = SERIAL.lock().await;
+    if !docker_or_skip().await {
+        return;
+    }
+    let c = ci();
+    let r = one_check(&c, "hostless", IMAGE, "! grep -q host.docker.internal /etc/hosts && echo no host name").await;
+    assert_eq!(r.check.status, CheckStatus::Success, "{:?}", r.check.summary);
+    // What the probe says, against what a container on the checks' network reaches of the
+    // host's SSH port (a port most hosts listen on everywhere).
+    let host = c.pool.backend().host_open().await.unwrap();
+    let net = docker::Hardening::current().network.clone();
+    let gw = docker::docker(&["network", "inspect", "-f", "{{(index .IPAM.Config 0).Gateway}}", &net]).await.unwrap();
+    let ssh = docker::docker(&["run", "--rm", "--label", &format!("sh.roll.code.ci={}", c.prefix), "--network", &net, HELPER_IMAGE, "nc", "-z", "-w", "2", &gw, "22"]).await.is_ok();
+    let listens = std::fs::read_to_string("/proc/net/tcp").unwrap_or_default().lines().any(|l| l.split_whitespace().nth(1) == Some("00000000:0016") && l.split_whitespace().nth(3) == Some("0A"));
+    if ssh && listens {
+        assert!(matches!(&host, Host::Open(what) if what.contains("22") || what.contains("any port")), "{host:?}");
+    }
+    let refusing = ci_with(|c| c.host_access = HostAccess::Refuse);
+    let r = one_check(&refusing, "refused", IMAGE, "echo ran").await;
+    match &host {
+        Host::Open(_) => {
+            assert_eq!(r.outcome, RunOutcome::CouldntRun { cause: Cause::Roll, about: None }, "{:?}", r.check.summary);
+            assert!(r.check.summary.as_deref().unwrap().contains("this node's checks can reach its host"), "{:?}", r.check.summary);
+        }
+        _ => {
+            eprintln!("this host answers nothing on {net} ({host:?}): the refusal isn't exercised here");
+            assert_eq!(r.check.status, CheckStatus::Success, "{:?}", r.check.summary);
+        }
     }
 }

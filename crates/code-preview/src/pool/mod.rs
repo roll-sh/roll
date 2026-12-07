@@ -97,6 +97,29 @@ pub struct PoolConfig {
     /// The most entries the blessed states and runs' layers may hold: past it, as past
     /// `disk_mb`, the least recently used keys' states go (inodes run out before bytes do).
     pub disk_max_entries: u64,
+    /// What happens to checks when something on the node's host answers them ([`HostAccess`]).
+    pub host_access: HostAccess,
+}
+
+/// Whether checks run on a node whose host answers them on the checks' network (docs/code/ci.md,
+/// "The host"): `ROLL_CODE_RUNNER_HOST_ACCESS`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostAccess {
+    /// They don't: every check is roll's failure until the deployer's rule is in place.
+    Refuse,
+    /// They run, and the node says what they can reach (a node only trusted repos use).
+    Allow,
+}
+
+/// What a check can reach of the node's host, as the backend probed it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Host {
+    /// Nothing answered.
+    Closed,
+    /// Something answered: what.
+    Open(String),
+    /// The backend can't tell: why.
+    Unknown(String),
 }
 
 impl PoolConfig {
@@ -114,6 +137,7 @@ impl PoolConfig {
             promote_max_mb: 8 << 10,
             promote_max_entries: 600_000,
             disk_max_entries: 5_000_000,
+            host_access: HostAccess::Refuse,
         }
     }
 
@@ -147,6 +171,11 @@ impl PoolConfig {
         if let Some(n) = num("ROLL_CODE_RUNNER_PROMOTE_S")? {
             c.promote_every = Duration::from_secs_f64(n);
         }
+        c.host_access = match get("ROLL_CODE_RUNNER_HOST_ACCESS").map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            None | Some("") | Some("refuse") => HostAccess::Refuse,
+            Some("allow") => HostAccess::Allow,
+            Some(v) => anyhow::bail!("ROLL_CODE_RUNNER_HOST_ACCESS is refuse or allow, not {v:?}"),
+        };
         Ok(c)
     }
 }
@@ -213,8 +242,13 @@ pub trait Backend: Send + Sync {
     }
     /// How many layers a run can stack (a generation deeper than this is flattened first).
     fn max_lowers(&self) -> usize;
-    /// The image on this node: a registry refusing it is the table's `image`.
-    async fn ensure_image(&self, image: &str) -> Result<(), Couldnt>;
+    /// The image a check's `image` runs as on this node, there when this returns: a name it
+    /// mustn't run, or a registry refusing it, is the table's `image`.
+    async fn ensure_image(&self, image: &str) -> Result<String, Couldnt>;
+    /// What a check's container can reach of the node's host ([`HostAccess`]).
+    async fn host_open(&self) -> anyhow::Result<Host> {
+        Ok(Host::Closed)
+    }
     /// Run a job to its end in a container named `name`, its output into `tail`, and remove the
     /// container.
     async fn run(&self, name: &str, job: &Job, fs: Fs<'_>, tail: Arc<Mutex<Tail>>) -> Finished;
@@ -436,6 +470,8 @@ pub struct Pool {
     layered: tokio::sync::Mutex<Probe>,
     /// Why this node's checks run cold, while they do ([`Pool::cold_because`]).
     cold_because: Mutex<Option<String>>,
+    /// The last look at the host: until when it stands, and the refusal it means, if any.
+    host: tokio::sync::Mutex<Option<(Instant, Option<String>)>>,
     graveyard: Arc<Mutex<Vec<String>>>,
     collecting: tokio::sync::Mutex<()>,
     /// Background work (promotions, flattening, writable layers removed) still under way.
@@ -459,6 +495,7 @@ impl Pool {
             slots: Mutex::new(HashMap::new()),
             layered: tokio::sync::Mutex::new(Probe::default()),
             cold_because: Mutex::new(None),
+            host: tokio::sync::Mutex::new(None),
             graveyard: Arc::new(Mutex::new(Vec::new())),
             collecting: tokio::sync::Mutex::new(()),
             tasks: AtomicUsize::new(0),
@@ -657,11 +694,50 @@ impl Pool {
 
     /// Room on the node for `job` and its image on the node: everything that refuses a job
     /// without its secrets, decided before any is read. The room is held until the returned
-    /// [`Reservation`] (handed to [`Pool::run`]) goes.
-    pub async fn admit(self: &Arc<Self>, size: Size, image: &str) -> Result<Reservation, Couldnt> {
+    /// [`Reservation`] (handed to [`Pool::run`]) goes; the image is what the job runs
+    /// ([`Backend::ensure_image`]: `<name>@<digest>` on Docker).
+    pub async fn admit(self: &Arc<Self>, size: Size, image: &str) -> Result<(Reservation, String), Couldnt> {
+        self.host_guard().await?;
         let room = self.reserve(size).await?;
-        self.backend.ensure_image(image).await?;
-        Ok(room)
+        let image = self.backend.ensure_image(image).await?;
+        Ok((room, image))
+    }
+
+    /// Whether checks may run here as far as the node's host goes ([`HostAccess`]): looked at on
+    /// the first check, then every 10 minutes, and every 30 s while the host answers (a rule
+    /// added is seen soon). A probe that fails, or can't tell, is said and doesn't refuse.
+    async fn host_guard(&self) -> Result<(), Couldnt> {
+        let mut h = self.host.lock().await;
+        if let Some((until, refusal)) = &*h
+            && Instant::now() < *until
+        {
+            return refusal.clone().map_or(Ok(()), |why| Err(Couldnt::roll(why)));
+        }
+        let backend = self.backend.name();
+        let (refusal, wait) = match self.backend.host_open().await {
+            Ok(Host::Closed) => (None, Duration::from_secs(600)),
+            Ok(Host::Open(what)) => match self.config.host_access {
+                HostAccess::Refuse => {
+                    let why = format!("this node's checks can reach its host ({what}); the node's deployer adds the firewall rule in docs/code/ci.md (\"The host\"), or sets ROLL_CODE_RUNNER_HOST_ACCESS=allow on a node only trusted repos use");
+                    tracing::warn!(backend, "roll CI: {why}; checks are refused until it's closed");
+                    (Some(why), Duration::from_secs(30))
+                }
+                HostAccess::Allow => {
+                    tracing::warn!(backend, what = %what, "roll CI: this node's checks can reach its host (ROLL_CODE_RUNNER_HOST_ACCESS=allow): docs/code/ci.md, \"The host\"");
+                    (None, Duration::from_secs(600))
+                }
+            },
+            Ok(Host::Unknown(why)) => {
+                tracing::warn!(backend, why = %why, "roll CI: can't tell what this node's checks reach of its host");
+                (None, Duration::from_secs(600))
+            }
+            Err(e) => {
+                tracing::warn!(backend, error = %format!("{e:#}"), "roll CI: couldn't look at what this node's checks reach of its host");
+                (None, Duration::from_secs(30))
+            }
+        };
+        *h = Some((Instant::now() + wait, refusal.clone()));
+        refusal.map_or(Ok(()), |why| Err(Couldnt::roll(why)))
     }
 
     /// Run `job` for check `key.check` on `tree` in `room` ([`Pool::admit`]): warm on the blessed

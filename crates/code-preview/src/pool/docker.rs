@@ -17,9 +17,10 @@
 //! tree extracted into its own container instead, and no cache.
 
 use super::layers::{self, Listed, TarIn};
-use super::{Backend, End, Finished, Fs, Job, TooBig};
+use super::{Backend, End, Finished, Fs, Host, Job, TooBig};
 use crate::docker::{Hardening, LABEL, Tail, home_dir, home_label, random_suffix};
 use crate::engine::{DockerError, Engine, TooMuch};
+use crate::images::Images;
 use crate::isolation::{CACHE_DIR, CACHE_ENV, Couldnt};
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -105,6 +106,14 @@ fn usage_of(out: &[u8]) -> anyhow::Result<super::Usage> {
     }
 }
 
+/// The host probe's container: each port given (after the gateway's address) tried at once,
+/// those that answer printed.
+const HOST_PROBE: &str = r#"gw=$1; shift
+for p; do (nc -z -w 2 "$gw" "$p" && echo "$p") & done
+wait"#;
+/// The most ports the host probe tries: roll's own listener and the host's listening ones.
+const HOST_PROBE_PORTS: usize = 64;
+
 /// Everything under the roots given (`-mindepth 1`, and `$1` more find arguments), each kind
 /// after its marker, NUL-separated, ending in `@end` ([`layers::parse_listing`]).
 const LIST: &str = r#"depth=$1; shift
@@ -123,6 +132,8 @@ pub struct DockerBackend {
     helper: tokio::sync::Mutex<bool>,
     runtime: tokio::sync::OnceCell<Option<String>>,
     network: tokio::sync::OnceCell<()>,
+    /// What checks' `image`s run as ([`Images::pin`]).
+    images: Arc<Images>,
 }
 
 impl DockerBackend {
@@ -142,6 +153,12 @@ impl DockerBackend {
     /// [`DockerBackend::with_prefix`], reading a job's output to its end for at most `drain`
     /// (tests: a daemon that stalls).
     pub fn with_drain(engine: Engine, prefix: &str, drain: Drain) -> Arc<DockerBackend> {
+        Self::with_images(engine, prefix, drain, Images::current())
+    }
+
+    /// [`DockerBackend::with_drain`], checks' images resolved by `images` (tests: a registry of
+    /// their own).
+    pub fn with_images(engine: Engine, prefix: &str, drain: Drain, images: Arc<Images>) -> Arc<DockerBackend> {
         Arc::new(DockerBackend {
             engine,
             prefix: prefix.to_string(),
@@ -150,6 +167,7 @@ impl DockerBackend {
             helper: tokio::sync::Mutex::new(false),
             runtime: tokio::sync::OnceCell::new(),
             network: tokio::sync::OnceCell::new(),
+            images,
         })
     }
 
@@ -334,22 +352,31 @@ impl DockerBackend {
         }
     }
 
-    /// A job's container config: the hardening, its limits, its environment as values over the
-    /// socket.
-    async fn config(&self, job: &Job, mounts: Vec<Value>) -> anyhow::Result<Value> {
-        let h = Hardening::current();
-        let net = h.network.clone();
+    /// The checks' network, made if it isn't there: traffic between its containers off, and its
+    /// bridge named as the network, which the deployer's rule names (docs/code/ci.md, "The
+    /// host").
+    async fn ensure_network(&self) -> anyhow::Result<()> {
+        let net = Hardening::current().network.clone();
         self.network
             .get_or_try_init(|| async {
                 let config = json!({
                     "Name": net,
                     "Driver": "bridge",
-                    "Options": { "com.docker.network.bridge.enable_icc": "false" },
+                    "Options": { "com.docker.network.bridge.enable_icc": "false", "com.docker.network.bridge.name": net },
                     "Labels": { LABEL: "network" },
                 });
                 self.engine.network_ensure(&config).await
             })
-            .await?;
+            .await
+            .map(|_| ())
+    }
+
+    /// A job's container config: the hardening, its limits, its environment as values over the
+    /// socket. No `host.docker.internal`: a check has no business with the node's host.
+    async fn config(&self, job: &Job, mounts: Vec<Value>) -> anyhow::Result<Value> {
+        let h = Hardening::current();
+        let net = h.network.clone();
+        self.ensure_network().await?;
         // The cache's variables first: the job's own env wins.
         let mut env: Vec<(String, String)> = CACHE_ENV.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
         for (k, v) in &job.env {
@@ -363,7 +390,6 @@ impl DockerBackend {
             "CapDrop": ["ALL"],
             "CapAdd": h.caps,
             "NetworkMode": net,
-            "ExtraHosts": ["host.docker.internal:host-gateway"],
             "Memory": memory,
             "MemorySwap": memory,
             "NanoCpus": i64::from(job.size.millicpus) * 1_000_000,
@@ -480,6 +506,40 @@ fn status(e: &anyhow::Error) -> Option<u16> {
     e.downcast_ref::<DockerError>().map(|d| d.status)
 }
 
+/// The TCP ports the host listens on at `gateway` or on every address (`/proc/net/tcp`, and
+/// `tcp6`'s, which take IPv4 too), lowest first, at most [`HOST_PROBE_PORTS`]: what a check could
+/// reach there. Nothing where roll can't read them.
+fn host_listeners(gateway: std::net::IpAddr) -> Vec<u16> {
+    use std::io::Read;
+    let gw4 = match gateway {
+        std::net::IpAddr::V4(v) => format!("{:08X}", u32::from_le_bytes(v.octets())),
+        std::net::IpAddr::V6(_) => String::new(),
+    };
+    let mut ports = Vec::new();
+    for (file, any) in [("/proc/net/tcp", "00000000"), ("/proc/net/tcp6", "00000000000000000000000000000000")] {
+        let mut text = String::new();
+        // Bounded: a busy host's table can be long; the listening sockets come first in it.
+        if std::fs::File::open(file).and_then(|f| f.take(16 << 20).read_to_string(&mut text)).is_err() {
+            continue;
+        }
+        for line in text.lines().skip(1) {
+            let mut f = line.split_whitespace();
+            let (Some(_), Some(local), Some(_), Some(state)) = (f.next(), f.next(), f.next(), f.next()) else { continue };
+            let Some((addr, port)) = local.split_once(':') else { continue };
+            if state != "0A" || !(addr == any || (!gw4.is_empty() && addr == gw4)) {
+                continue;
+            }
+            if let Ok(p) = u16::from_str_radix(port, 16) {
+                ports.push(p);
+            }
+        }
+    }
+    ports.sort_unstable();
+    ports.dedup();
+    ports.truncate(HOST_PROBE_PORTS);
+    ports
+}
+
 fn is_id(s: &str) -> bool {
     s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -534,13 +594,16 @@ impl Backend for DockerBackend {
         (4000 - 2 * (root + 48)) / (root + 32)
     }
 
-    async fn ensure_image(&self, image: &str) -> Result<(), Couldnt> {
-        let present = self.engine.image_present(image).await.map_err(|e| Couldnt::roll(format!("{e:#}")))?;
+    async fn ensure_image(&self, image: &str) -> Result<String, Couldnt> {
+        // Never the name: what its registry gives anyone, by digest. Only then is the daemon
+        // asked, so it never dials a host the node doesn't pull from.
+        let pinned = self.images.pin(image).await?;
+        let present = self.engine.image_present(&pinned).await.map_err(|e| Couldnt::roll(format!("{e:#}")))?;
         if present {
-            return Ok(());
+            return Ok(pinned);
         }
-        match self.engine.pull(image).await {
-            Ok(()) => Ok(()),
+        match self.engine.pull(&pinned).await {
+            Ok(()) => Ok(pinned),
             // The registry says it doesn't exist or isn't ours, or the name isn't one: Docker's
             // status, or the same refusals the CLI path reads (`docker::image_refused`).
             Err(e) if matches!(status(&e), Some(400 | 401 | 403 | 404)) || e.downcast_ref::<DockerError>().is_some_and(|d| crate::docker::image_refused(&d.message)) => {
@@ -548,6 +611,59 @@ impl Backend for DockerBackend {
             }
             Err(e) => Err(Couldnt::roll(format!("pulling {image}: {e:#}"))),
         }
+    }
+
+    async fn host_open(&self) -> anyhow::Result<Host> {
+        self.ensure_network().await?;
+        let net = Hardening::current().network.clone();
+        let Some(gw) = self.engine.network_gateway(&net).await? else {
+            return Ok(Host::Unknown(format!("the network {net} has no IPv4 gateway")));
+        };
+        let ip: std::net::IpAddr = gw.parse()?;
+        // roll's own listener on the gateway: whether the host answers on a port nothing
+        // allowed. It fails where roll doesn't share the daemon's host network.
+        let listener = match tokio::net::TcpListener::bind((ip, 0)).await {
+            Ok(l) => l,
+            Err(e) => return Ok(Host::Unknown(format!("roll can't listen on the checks' gateway {gw} ({e}): it doesn't run in the Docker host's network"))),
+        };
+        let own = listener.local_addr()?.port();
+        let accept = tokio::spawn(async move { while listener.accept().await.is_ok() {} });
+        let mut ports = host_listeners(ip);
+        ports.retain(|p| *p != own);
+        ports.truncate(HOST_PROBE_PORTS - 1);
+        ports.insert(0, own);
+        let r = async {
+            if !self.engine.image_present(HELPER_IMAGE).await? {
+                self.engine.pull(HELPER_IMAGE).await?;
+            }
+            let name = format!("{}-hostprobe-{}", self.prefix, random_suffix());
+            let args: Vec<String> = ports.iter().map(u16::to_string).collect();
+            let mut cmd: Vec<&str> = vec!["sh", "-c", HOST_PROBE, "sh", &gw];
+            cmd.extend(args.iter().map(String::as_str));
+            // A check's network and nothing of the helper's: no capabilities, no mounts.
+            let host = json!({ "Init": true, "NetworkMode": net, "ReadonlyRootfs": true, "SecurityOpt": ["no-new-privileges"], "CapDrop": ["ALL"] });
+            let config = json!({ "Image": HELPER_IMAGE, "Cmd": cmd, "Labels": self.labels("ci"), "HostConfig": host });
+            let out = async {
+                self.engine.create(&name, &config).await?;
+                self.engine.start(&name).await?;
+                self.engine.wait(&name).await?;
+                self.engine.logs_end(&name, HOST_PROBE_PORTS, 4096).await
+            }
+            .await;
+            let _ = self.engine.remove(&name).await;
+            out
+        }
+        .await;
+        accept.abort();
+        let mut open: Vec<u16> = String::from_utf8_lossy(&r?).lines().filter_map(|l| l.trim().parse().ok()).filter(|p| ports.contains(p)).collect();
+        open.sort_unstable();
+        open.dedup();
+        Ok(match open.as_slice() {
+            [] => Host::Closed,
+            _ if open.contains(&own) => Host::Open(format!("any port of its address on the checks' network, {gw}: roll's own listener there answered")),
+            [p] => Host::Open(format!("port {p} at {gw}")),
+            ps => Host::Open(format!("ports {} at {gw}", ps.iter().map(u16::to_string).collect::<Vec<_>>().join(", "))),
+        })
     }
 
     async fn abort(&self, name: &str) {

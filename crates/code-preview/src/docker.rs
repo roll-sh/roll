@@ -373,7 +373,13 @@ impl Isolation for Docker {
             let why = format!("it asks for {} CPUs and {} MiB; this node has {cpus} CPUs and {} MiB", job.cpus, job.memory_mb, memory >> 20);
             return Err(Couldnt::spec(About::Size, why).into());
         }
-        ensure_image(&job.image).await?;
+        // A check runs what its registry gives anyone, by digest (crate::images); previews and
+        // their seeds run as they always have.
+        let image = match job.hardened {
+            true => crate::images::Images::current().pin(&job.image).await?,
+            false => job.image.clone(),
+        };
+        ensure_image(&image).await?;
         let workdir = job.kind.workdir();
         let mut args: Vec<String> = vec!["create".into(), "--name".into(), job.name.clone(), "--label".into(), format!("{LABEL}={}", job.kind.as_str())];
         if let Some(c) = &job.change {
@@ -408,7 +414,11 @@ impl Isolation for Docker {
                 if let (Kind::Preview, Some(port)) = (job.kind, job.port) {
                     args.extend(["--publish".into(), format!("127.0.0.1::{port}")]);
                 }
-                args.extend(["--workdir".into(), workdir.into(), "--add-host".into(), "host.docker.internal:host-gateway".into()]);
+                args.extend(["--workdir".into(), workdir.into()]);
+                // Previews reach roll's data on the host; a check has no business there.
+                if !job.hardened {
+                    args.extend(["--add-host".into(), "host.docker.internal:host-gateway".into()]);
+                }
             }
         }
         if job.hardened {
@@ -438,7 +448,7 @@ impl Isolation for Docker {
             args.push("--env".into());
             args.push(k.clone());
         }
-        args.extend(["--entrypoint".into(), "sh".into(), job.image.clone(), "-c".into(), job.run.clone()]);
+        args.extend(["--entrypoint".into(), "sh".into(), image, "-c".into(), job.run.clone()]);
         let argv: Vec<&str> = args.iter().map(String::as_str).collect();
         // The name can still be taken by a container whose removal is under way (a stop just
         // before this start: `rm -f` returns while Docker is still removing it): removed again

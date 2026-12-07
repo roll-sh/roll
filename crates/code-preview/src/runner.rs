@@ -125,9 +125,10 @@ fn finished(name: &str, status: CheckStatus, summary: String, started: i64) -> C
     }
 }
 
-/// Room for a run, held until it ends: on the pool, or one of this node's slots.
+/// Room for a run, held until it ends: on the pool (with the image it runs: `<name>@<digest>`),
+/// or one of this node's slots.
 enum Room<'a> {
-    Pool(#[allow(dead_code)] pool::Reservation),
+    Pool(pool::Reservation, String),
     Slot(#[allow(dead_code)] tokio::sync::SemaphorePermit<'a>),
 }
 
@@ -233,7 +234,7 @@ impl Runner for CheckRunner {
         // for room holds none: a protected or unlinked environment, a rotated value, isn't missed).
         let room = match &self.pool {
             Some(pool) => match pool.admit(Size::new(spec.cpus, spec.memory_mb), &spec.image).await {
-                Ok(r) => Room::Pool(r),
+                Ok((r, image)) => Room::Pool(r, image),
                 Err(c) => {
                     let mut r = couldnt_run(&check.name, c.cause, c.about, c.why, now());
                     r.timings = Some(Timings { queued: begun.elapsed(), sync: Duration::ZERO, run: Duration::ZERO, first_output: None, cpus: spec.cpus, memory_mb: spec.memory_mb, billing: None });
@@ -288,10 +289,10 @@ impl Runner for CheckRunner {
             log.meter(b);
         }
         let (end, how, mut timings) = match (&self.pool, room) {
-            (Some(pool), Room::Pool(room)) => {
+            (Some(pool), Room::Pool(room, image)) => {
                 let key = Key { repo: repo.id.clone(), check: check.name.clone(), image: spec.image.clone(), secrets: spec.secrets.clone() };
                 let job = pool::Job {
-                    image: spec.image.clone(),
+                    image,
                     run: spec.run.clone(),
                     env: spec.env.iter().map(|(k, v)| (k.clone(), v.clone())).chain(env.iter().cloned()).collect(),
                     size: Size::new(spec.cpus, spec.memory_mb),

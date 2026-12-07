@@ -8,6 +8,7 @@ use axum::http::{Method, Request, Response, StatusCode};
 use code_control::model::{CheckStatus, OwnerKind, RepoRow};
 use code_control::{About, Caller, Cause, Code, Config, Ran, Refused, RunOutcome, Runner, Stage, Tree};
 use code_preview::engine::Engine;
+use code_preview::images::{Images, Registries};
 use code_preview::pool::docker::{DockerBackend, Drain};
 use code_preview::pool::{Pool, PoolConfig, Size};
 use code_preview::{CheckRunner, docker};
@@ -100,7 +101,19 @@ fn stream(mode: Logs, mut removed: tokio::sync::watch::Receiver<bool>) -> Body {
 struct Fake {
     socket: std::path::PathBuf,
     seen: Arc<Mutex<Vec<String>>>,
+    /// The fake registry check images are named on (`host:port`).
+    registry: String,
     _dir: tempfile::TempDir,
+}
+
+/// A registry where every image is public, with one digest: on loopback, which only
+/// development's allowance (`ROLL_CODE_RUNNER_REGISTRY_ALLOW_PRIVATE`) lets roll ask.
+async fn registry() -> String {
+    let app = axum::Router::new().fallback(|| async { Response::builder().status(StatusCode::OK).header("docker-content-digest", format!("sha256:{}", "ab".repeat(32))).body(Body::empty()).unwrap() });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    addr.to_string()
 }
 
 async fn fake(refusing: Refusing) -> Fake {
@@ -183,7 +196,7 @@ async fn fake(refusing: Refusing) -> Fake {
     });
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    Fake { socket, seen, _dir: dir }
+    Fake { socket, seen, registry: registry().await, _dir: dir }
 }
 
 fn runner(f: &Fake) -> (CheckRunner, Arc<Pool>) {
@@ -191,8 +204,9 @@ fn runner(f: &Fake) -> (CheckRunner, Arc<Pool>) {
 }
 
 fn runner_draining(f: &Fake, drain: Drain) -> (CheckRunner, Arc<Pool>) {
-    let config = PoolConfig { node: Size { millicpus: 2000, memory_mb: 4096 }, disk_mb: 1 << 10, promote_every: Duration::ZERO, max_layers: 16, keep: Duration::from_secs(3600), promote_max_mb: 8 << 10, promote_max_entries: 600_000, disk_max_entries: 5_000_000 };
-    let pool = Pool::new(DockerBackend::with_drain(Engine::at(f.socket.clone()), "roll-ci-fake", drain), config);
+    let config = PoolConfig { node: Size { millicpus: 2000, memory_mb: 4096 }, disk_mb: 1 << 10, promote_every: Duration::ZERO, max_layers: 16, keep: Duration::from_secs(3600), promote_max_mb: 8 << 10, promote_max_entries: 600_000, disk_max_entries: 5_000_000, host_access: code_preview::pool::HostAccess::Allow };
+    let images = Images::new(Registries::Listed(vec![f.registry.clone()]), true).unwrap();
+    let pool = Pool::new(DockerBackend::with_images(Engine::at(f.socket.clone()), "roll-ci-fake", drain, Arc::new(images)), config);
     (CheckRunner::pooled(Arc::new(docker::Docker), pool.clone()), pool)
 }
 
@@ -227,12 +241,14 @@ fn couldnt(r: &Ran) -> (Cause, Option<About>) {
     }
 }
 
-const CHECK: &str = "[checks.t]\nimage = \"busybox:1.37\"\nrun = \"echo hi\"\n";
+fn check(f: &Fake) -> String {
+    format!("[checks.t]\nimage = \"{}/acme/busybox:1.37\"\nrun = \"echo hi\"\n", f.registry)
+}
 
 #[tokio::test]
 async fn an_image_the_registry_refuses_is_the_tables() {
     let f = fake(Refusing { pull: true, ..Default::default() }).await;
-    let (code, repo, cs, _dir) = repo("[checks.t]\nimage = \"nope/missing\"\nrun = \"echo hi\"\n").await;
+    let (code, repo, cs, _dir) = repo(&format!("[checks.t]\nimage = \"{}/nope/missing\"\nrun = \"echo hi\"\n", f.registry)).await;
     let r = ran(&runner(&f).0, &code, &repo, cs).await;
     assert_eq!(couldnt(&r), (Cause::Spec, Some(About::Image)), "{:?}", r.check.summary);
 }
@@ -240,7 +256,7 @@ async fn an_image_the_registry_refuses_is_the_tables() {
 #[tokio::test]
 async fn an_image_whose_user_doesnt_exist_is_the_tables() {
     let f = fake(Refusing { no_user: true, ..Default::default() }).await;
-    let (code, repo, cs, _dir) = repo(CHECK).await;
+    let (code, repo, cs, _dir) = repo(&check(&f)).await;
     let r = ran(&runner(&f).0, &code, &repo, cs).await;
     assert_eq!(couldnt(&r), (Cause::Spec, Some(About::Image)), "{:?}", r.check.summary);
 }
@@ -261,7 +277,7 @@ async fn secrets_roll_secrets_refuses_are_the_tables() {
         }
     }
     let f = fake(Refusing::default()).await;
-    let (code, repo, cs, _dir) = repo(&format!("{CHECK}secrets = \"production\"\n")).await;
+    let (code, repo, cs, _dir) = repo(&format!("{}secrets = \"production\"\n", check(&f))).await;
     let r = ran(&runner(&f).0.with_secrets(Arc::new(Protected)), &code, &repo, cs).await;
     assert_eq!(couldnt(&r), (Cause::Spec, Some(About::Secrets)), "{:?}", r.check.summary);
 }
@@ -269,7 +285,7 @@ async fn secrets_roll_secrets_refuses_are_the_tables() {
 #[tokio::test]
 async fn a_size_beyond_the_node_is_the_tables() {
     let f = fake(Refusing::default()).await;
-    let (code, repo, cs, _dir) = repo(&format!("{CHECK}cpus = 8\n")).await;
+    let (code, repo, cs, _dir) = repo(&format!("{}cpus = 8\n", check(&f))).await;
     let r = ran(&runner(&f).0, &code, &repo, cs).await;
     assert_eq!(couldnt(&r), (Cause::Spec, Some(About::Size)), "{:?}", r.check.summary);
 }
@@ -285,7 +301,7 @@ async fn a_roll_toml_that_doesnt_load_is_the_tables() {
 #[tokio::test]
 async fn a_daemon_error_is_rolls() {
     let f = fake(Refusing { create: true, ..Default::default() }).await;
-    let (code, repo, cs, _dir) = repo(CHECK).await;
+    let (code, repo, cs, _dir) = repo(&check(&f)).await;
     let r = ran(&runner(&f).0, &code, &repo, cs).await;
     assert_eq!(couldnt(&r), (Cause::Roll, None), "{:?}", r.check.summary);
 }
@@ -293,7 +309,7 @@ async fn a_daemon_error_is_rolls() {
 #[tokio::test]
 async fn without_layered_volumes_checks_run_cold() {
     let f = fake(Refusing { overlay: true, ..Default::default() }).await;
-    let (code, repo, cs, _dir) = repo(CHECK).await;
+    let (code, repo, cs, _dir) = repo(&check(&f)).await;
     let (runner, pool) = runner(&f);
     for _ in 0..2 {
         let r = ran(&runner, &code, &repo, cs).await;
@@ -316,7 +332,7 @@ async fn without_layered_volumes_checks_run_cold() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_dropped_run_leaves_no_container_volume_or_layer() {
     let f = fake(Refusing { hang: true, ..Default::default() }).await;
-    let (code, repo, cs, _dir) = repo(CHECK).await;
+    let (code, repo, cs, _dir) = repo(&check(&f)).await;
     let (runner, pool) = runner(&f);
     let runner = Arc::new(runner);
     let task = {
@@ -399,7 +415,7 @@ async fn checked(code: &Arc<Code>, repo: &RepoRow, runner: &CheckRunner) -> (Val
 #[tokio::test(flavor = "multi_thread")]
 async fn output_still_coming_when_the_job_ends_is_kept_whole() {
     let f = fake(Refusing { logs: Logs::Late, ..Default::default() }).await;
-    let (code, repo, _, _dir) = repo(CHECK).await;
+    let (code, repo, _, _dir) = repo(&check(&f)).await;
     let (run, log) = checked(&code, &repo, &runner(&f).0).await;
     let want: String = (1..=LATE_LINES).map(|i| format!("line {i}\n")).chain(["done\n".to_string()]).collect();
     assert!(log == want, "the log ends {:?}", &log[log.len().saturating_sub(200)..]);
@@ -411,7 +427,7 @@ async fn output_still_coming_when_the_job_ends_is_kept_whole() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stalled_output_stream_leaves_the_log_marked_incomplete() {
     let f = fake(Refusing { logs: Logs::Stall, ..Default::default() }).await;
-    let (code, repo, _, _dir) = repo(CHECK).await;
+    let (code, repo, _, _dir) = repo(&check(&f)).await;
     let drain = Drain { ended: Duration::from_secs(60), killed: Duration::from_secs(60), stall: Duration::from_millis(300) };
     let (run, log) = checked(&code, &repo, &runner_draining(&f, drain).0).await;
     assert_eq!((run["status"].as_str(), run["log"]["incomplete"].as_bool()), (Some("success"), Some(true)), "{run}");
@@ -425,7 +441,7 @@ async fn a_stalled_output_stream_leaves_the_log_marked_incomplete() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_full_log_stops_reading_and_the_summary_keeps_the_end() {
     let f = fake(Refusing { logs: Logs::Flood, ..Default::default() }).await;
-    let (code, repo, _, _dir) = repo_with(CHECK, |c| c.ci_runs.log_cap = 256 << 10).await;
+    let (code, repo, _, _dir) = repo_with(&check(&f), |c| c.ci_runs.log_cap = 256 << 10).await;
     let drain = Drain { ended: Duration::from_secs(60), killed: Duration::from_secs(60), stall: Duration::from_secs(60) };
     let started = std::time::Instant::now();
     let (run, log) = checked(&code, &repo, &runner_draining(&f, drain).0).await;

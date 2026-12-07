@@ -425,8 +425,8 @@ impl code_preview::pool::Backend for Counting {
     fn max_lowers(&self) -> usize {
         16
     }
-    async fn ensure_image(&self, _image: &str) -> Result<(), code_preview::isolation::Couldnt> {
-        Ok(())
+    async fn ensure_image(&self, image: &str) -> Result<String, code_preview::isolation::Couldnt> {
+        Ok(image.to_string())
     }
     async fn abort(&self, _: &str) {}
     async fn run(&self, _name: &str, job: &code_preview::pool::Job, _fs: code_preview::pool::Fs<'_>, _tail: Arc<Mutex<code_preview::docker::Tail>>) -> code_preview::pool::Finished {
@@ -477,7 +477,7 @@ async fn checks_pack_onto_the_node_by_what_they_ask_for() {
                 [checks.c]\nimage = \"busybox\"\nrun = \"300\"\n[checks.big]\nimage = \"busybox\"\nrun = \"300\"\ncpus = 2\n";
     let a = app(false, toml).await;
     let backend = Arc::new(Counting::default());
-    let config = code_preview::PoolConfig { node: Size { millicpus: 3000, memory_mb: 65536 }, disk_mb: 1 << 10, promote_every: Duration::ZERO, max_layers: 16, keep: Duration::from_secs(3600), promote_max_mb: 8 << 10, promote_max_entries: 600_000, disk_max_entries: 5_000_000 };
+    let config = code_preview::PoolConfig { node: Size { millicpus: 3000, memory_mb: 65536 }, disk_mb: 1 << 10, promote_every: Duration::ZERO, max_layers: 16, keep: Duration::from_secs(3600), promote_max_mb: 8 << 10, promote_max_entries: 600_000, disk_max_entries: 5_000_000, host_access: code_preview::pool::HostAccess::Allow };
     let pool = code_preview::Pool::new(backend.clone(), config);
     let runner = code_preview::CheckRunner::pooled(Arc::new(code_preview::docker::Docker), pool.clone());
     let cs = a.code.head(&a.repo).unwrap().unwrap();
@@ -869,7 +869,7 @@ async fn secrets_are_read_only_for_a_run_about_to_start() {
                 [checks.huge]\nimage = \"busybox\"\nrun = \"10\"\nsecrets = \"staging\"\ncpus = 4\n";
     let a = app(false, toml).await;
     let backend = Arc::new(Counting::default());
-    let config = code_preview::PoolConfig { node: Size { millicpus: 2000, memory_mb: 65536 }, disk_mb: 1 << 10, promote_every: Duration::ZERO, max_layers: 16, keep: Duration::from_secs(3600), promote_max_mb: 8 << 10, promote_max_entries: 600_000, disk_max_entries: 5_000_000 };
+    let config = code_preview::PoolConfig { node: Size { millicpus: 2000, memory_mb: 65536 }, disk_mb: 1 << 10, promote_every: Duration::ZERO, max_layers: 16, keep: Duration::from_secs(3600), promote_max_mb: 8 << 10, promote_max_entries: 600_000, disk_max_entries: 5_000_000, host_access: code_preview::pool::HostAccess::Allow };
     let pool = code_preview::Pool::new(backend.clone(), config);
     let secrets = Arc::new(CountingSecrets::default());
     let runner = Arc::new(code_preview::CheckRunner::pooled(Arc::new(code_preview::docker::Docker), pool).with_secrets(secrets.clone()));

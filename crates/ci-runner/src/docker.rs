@@ -80,8 +80,9 @@ impl Default for Hardening {
     }
 }
 
-/// The network checks join (unless a preview's own network is theirs).
-pub const CHECKS_NETWORK: &str = "roll-code-checks";
+/// The network checks join (unless a preview's own network is theirs), and its bridge's name on
+/// the host (at most 15 characters), which a firewall rule names (docs/code/ci.md, "The host").
+pub const CHECKS_NETWORK: &str = "roll-ci-checks";
 
 static HARDENING: std::sync::OnceLock<Hardening> = std::sync::OnceLock::new();
 static RUNTIME: tokio::sync::OnceCell<Option<String>> = tokio::sync::OnceCell::const_new();
@@ -159,7 +160,7 @@ impl Hardening {
                     if docker(&["network", "inspect", "-f", "{{.Name}}", &n]).await.is_ok() {
                         return Ok(());
                     }
-                    let mut args = vec!["network".to_string(), "create".into(), "--driver".into(), "bridge".into(), "--opt".into(), "com.docker.network.bridge.enable_icc=false".into(), "--label".into(), format!("{LABEL}=network")];
+                    let mut args = vec!["network".to_string(), "create".into(), "--driver".into(), "bridge".into(), "--opt".into(), "com.docker.network.bridge.enable_icc=false".into(), "--opt".into(), format!("com.docker.network.bridge.name={n}"), "--label".into(), format!("{LABEL}=network")];
                     args.push(n.clone());
                     let argv: Vec<&str> = args.iter().map(String::as_str).collect();
                     match docker(&argv).await {

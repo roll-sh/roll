@@ -1480,7 +1480,13 @@ async fn start_code(
         "docker" => {
             let get = |k: &str| std::env::var(k).ok();
             code_preview::docker::Hardening::from_env(get)?.install();
-            let config = code_preview::PoolConfig::from_env(get)?;
+            code_preview::images::Images::from_env(get)?.install();
+            let mut config = code_preview::PoolConfig::from_env(get)?;
+            // An open daemon (development: no admin or operator token) runs checks whatever its
+            // host answers, and says so; a locked one refuses them until it's closed.
+            if get("ROLL_CODE_RUNNER_HOST_ACCESS").is_none_or(|v| v.trim().is_empty()) && !code.config.locked() {
+                config.host_access = code_preview::pool::HostAccess::Allow;
+            }
             // The blessed state is made through the daemon's own socket; without one, every
             // check is cold.
             match code_preview::engine::Engine::local() {

@@ -13,6 +13,7 @@ pub mod data;
 pub mod docker;
 pub mod engine;
 pub mod fargate;
+pub mod images;
 pub mod isolation;
 pub mod pool;
 pub mod preview;

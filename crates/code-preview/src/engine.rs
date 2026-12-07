@@ -419,6 +419,14 @@ impl Engine {
         }
     }
 
+    /// A network's IPv4 gateway: the host's own address on it.
+    pub async fn network_gateway(&self, name: &str) -> anyhow::Result<Option<String>> {
+        let (_, body) = self.call(Method::GET, &format!("/networks/{}", enc(name)), empty(), None).await?;
+        let v: Value = serde_json::from_slice(&body)?;
+        let configs = v.pointer("/IPAM/Config").and_then(Value::as_array).cloned().unwrap_or_default();
+        Ok(configs.iter().filter_map(|c| c.get("Gateway")?.as_str()).find(|g| g.parse::<std::net::Ipv4Addr>().is_ok()).map(str::to_string))
+    }
+
     /// Run a short command in a running container (roll's own helper): its exit code and stdout
     /// (at most `max` bytes; stderr is dropped).
     pub async fn exec(&self, container: &str, cmd: &[&str], max: usize) -> anyhow::Result<(i64, Vec<u8>)> {
