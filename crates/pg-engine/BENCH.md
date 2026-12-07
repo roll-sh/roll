@@ -4838,6 +4838,64 @@ The first point cell is the noisy one in every run (round 22, round 3 of the ran
 | range100 | 275,040 | 277,332 | 273,390 (-0.6%) | 275,911 (-0.5%) |
 | range1k | 1,730,742 | 1,733,947 | 1,723,776 (-0.4%) | 1,726,997 (-0.4%) |
 
+## Analytic CPU, round 33: the multi-batch hash join's build through the scan's workers; a fixed-width tuple's length kept (2026-12-07, agent 360)
+
+HANDOFF "Analytic CPU, round 33" has what it means.
+- **Plain dist builds:**
+  - On `acf4271d63` with cand/a360-13 (before it landed): **a0** = the base, **a1** = + the build through the workers.
+  - On `90f1ed55ee`: **n29** = the base, **b1** = + the build through the workers, **b2** = + the kept length's first
+    form, **b3** = `cand/a360-14`'s code.
+- **The cell:** agent 362's join over `bulk` (1M rows, `~/.cache/a360/bench/hj.sh`), 5 runs a window, the arms
+  alternated in both orders.
+
+### The join, each part on its own (G user instructions, a run)
+
+| | 4 MB (8 batches) | 1 MB (32 batches) |
+|---|---:|---:|
+| a0 -> a1 (the build through the workers) | 8.889 -> 7.662 (-13.80%) | 9.100 -> 7.872 (-13.49%) |
+| b1 -> b2 (the kept length, first form) | 7.662 -> 7.426 (-3.07%) | 7.873 -> 7.620 (-3.22%) |
+| b1 -> b3 (the kept length) | 7.665 -> 7.422 (-3.17%) | 7.875 -> 7.617 (-3.28%) |
+| **n29 -> b3 (the hand-in's code)** | **8.888 -> 7.422 (-16.50%)** | **9.097 -> 7.618 (-16.26%)** |
+| PostgreSQL 18.6, same lane | 4.33 | |
+
+Results `992000|49598768000` and EXPLAIN ANALYZE's Hash lines (6944kB, 1760kB) the same in every run.
+
+### q14 and q02 by part (5 runs a window, n29 / b1 / b2 or b3 / b3 or b2 / b1 / n29)
+
+| | q14 | q02 |
+|---|---:|---:|
+| n29 -> b1 | 967.2 -> 967.1 M (-0.02%) | 1534.0 -> 1534.1 M (+0.01%) |
+| b1 -> b2 (first form) | 967.5 -> 977.9 M (+1.08%) | 1534.1 -> 1538.5 M (+0.29%) |
+| b1 -> b3 | 967.1 -> 968.8 M (+0.18%) | 1534.1 -> 1531.8 M (-0.15%) |
+
+### TPC-H SF1, the 22 (lane C, n29 / b3 / b3 / n29; hashes equal in every pass)
+
+| | n29 -> b3, G user instructions | passes |
+|---|---|---|
+| q01 | 6.0598 -> 6.0598 (-0.00%) | 2 / 2 |
+| q02 | 1.5357 -> 1.5349 (-0.06%) | 2 / 2 |
+| q03 | 3.2312 -> 3.2293 (-0.06%) | 2 / 2 |
+| q04 | 0.9222 -> 0.9215 (-0.08%) | 2 / 2 |
+| q05 | 1.7836 -> 1.7823 (-0.07%) | 2 / 2 |
+| q06 | 2.6920 -> 2.6920 (-0.00%) | 2 / 2 |
+| q07 | 2.2118 -> 2.2112 (-0.03%) | 2 / 2 |
+| q08 | 1.0110 -> 1.0088 (-0.22%) | 2 / 2 |
+| q09 | 6.8879 -> 6.8844 (-0.05%) | 2 / 2 |
+| q10 | 4.2485 -> 4.2447 (-0.09%) | 2 / 2 |
+| q11 | 0.4817 -> 0.4795 (-0.46%) | 2 / 2 |
+| q12 | 5.7067 -> 5.7083 (+0.03%) | 2 / 2 |
+| q13 | 3.5181 -> 3.5203 (+0.06%) | 2 / 2 |
+| q14 | 0.9676 -> 0.9680 (+0.04%) | 2 / 2 |
+| q15 | 1.0574 -> 1.0572 (-0.01%) | 2 / 2 |
+| q16 | 1.9593 -> 1.9590 (-0.02%) | 2 / 2 |
+| q17 | 1.3195 -> 1.3202 (+0.06%) | 2 / 2 |
+| q18 | 13.8877 -> 13.8910 (+0.02%) | 2 / 2 |
+| q19 | 0.3620 -> 0.3621 (+0.04%) | 2 / 2 |
+| q20 | 0.5384 -> 0.5384 (-0.00%) | 2 / 2 |
+| q21 | 4.6985 -> 4.6977 (-0.02%) | 2 / 2 |
+| q22 | 0.4454 -> 0.4455 (+0.03%) | 2 / 2 |
+| sum | 65.526 -> 65.516 (-0.02%) | |
+
 ## Analytic CPU, round 32: the multi-batch hash join by its parts; a Parallel Hash's Memory Usage (2026-12-06, agent 360)
 
 HANDOFF "Analytic CPU, round 32" has what it means.

@@ -28577,6 +28577,55 @@ rounds, `power_cut_at_every_point` and `power_cut_after_a_full_disk_at_every_poi
 count's walk is ~144 instructions a row in `run_rows_to` (n36, Intel PT) for an 8-byte value: varint decodes of shared / unshared /
 value length, the visibility test, the batch push (32 key bytes and a 16-byte entry a row).
 
+## Analytic CPU, round 33: the multi-batch hash join's build through the scan's workers; a fixed-width tuple's length kept (agent 360)
+
+BENCH "Analytic CPU, round 33" has the tables. Same cell as round 32: agent 362's scouting join
+`SELECT count(*), sum(y.a::bigint) FROM bulk x JOIN bulk y ON x.id = y.id WHERE x.c > 1` over 1M rows, at work_mem
+4 MB (8 batches) and 1 MB (32). It is measured on origin's `90f1ed55ee` and handed in as `cand/a360-14` on
+`d95e035e81`. Between them landed a351-23/24 (the size model's HOT chains, SstWriter's row key) and agent 352's count(*)
+through an index-only scan, none of which the join or the 22 runs.
+
+**What changed.**
+
+- **Lever A, the build reads its rows as a Parallel Hash's** (`HashJoinNode::build_hashed`). 362's worker path has
+  the scan's workers compute the keys and make the narrowed rows (`Node::compute_in_workers`, `Computed::extra`,
+  `proj`, `any_order`). It ran only when `ctx.parallel_hashes` found the build's inner plan.
+  - For this join, EXPLAIN shows the sides the other way round. It hashes the filtered `x`, which roll reads as its
+    outer side while it builds on `y`. So `ParallelHash.inner` named `x`, and the plain run's build never matched.
+  - Now a build whose inner rows are that Parallel Hash Join's Parallel Seq Scan outer side
+    (`ParallelHash.outer` with `outer_seq`) takes the path too. Its participants read those rows in no set order too.
+  - The shared table's sizing (`HashTable::new_shared`) still asks for EXPLAIN's own inner side.
+  - Each row the build took was a row of every column from the scan's `next`, decoded on this thread. Now it's a
+    narrowed row from the workers' flat batches, with its key computed there.
+- **A fixed-width tuple's length kept** (`workmem::FixedLen`, in `OrderLen` and `next_outer`'s `Batching::olen`).
+  The hash build worked out each row's MinimalTuple length value by value, and so did the outer rows a batched join
+  saves to a batch file: about 170 instructions a row each here. When the first row's tuple columns are all
+  fixed-width values, none NULL, its length is kept. A later row of the same value kinds at those columns gets it
+  after a test of each kind.
+  - The first form also tried to learn on every row that wasn't such a row. That cost q14 +1.08% and q02 +0.29%, on
+    a build whose tuple holds text. Now only the first row is looked at.
+- **a360_agg_narrow** sums the float column itself again, recorded from 18.6. It had used a numeric cast while
+  roll's row order there wasn't PostgreSQL's; a361-12 and a352-16 run PostgreSQL's plan and order now.
+
+**Measured** (BENCH has the tables; plain dist builds alternated, 5 runs a window):
+- **The join:** 8.888 → 7.422 G at 4 MB (-16.50%), 9.097 → 7.618 G at 1 MB (-16.26%), results equal, EXPLAIN
+  ANALYZE unchanged (18.6's Memory Usage 6,944 / 1,760 kB). PostgreSQL 18.6 is 4.33 G on this lane, so roll is 1.71×
+  it (2.05× after round 32).
+  - Each part on its own: the build through the workers -13.80 / -13.49%; the kept length -3.17 / -3.28%.
+- **The 22:** 65.526 → 65.516 G (-0.02%), every query within -0.46 / +0.06%, hashes equal. On 5-run windows in both
+  orders, q14 and q02: the build through the workers 0.00%; the kept length +0.18% / -0.15%.
+- **Checks:** `crash-binary.py` seeds 1-3 and `--power drop` seed 1: ok. The a360 goldens pass.
+  `quick-check.sh` with `QC_CHECKED=1` on this head: see the hand-in report.
+
+**Left** (a profile of the build through the workers, 7.66 G):
+- The outer side's batch files are ~10%: reading rows back is `decode_row`, a vector and four tagged values a row,
+  ~630 instructions; saving them is ~3%.
+- The build's inserts are 5.6%, mostly batch-file encodes.
+- The scan workers' rows of both tables are ~27%; the aggregate ~10%.
+- The outer scan's filter (`c > 1::float8`, a cast of a constant) is evaluated on this thread for each row (`eval_here`
+  and `cast_value_here`, ~3.7%), not in the workers.
+- Moving work into the workers doesn't lower the count here: perf stat counts the server's whole cgroup.
+
 ## Analytic CPU, round 32: the multi-batch hash join by its parts; a Parallel Hash's Memory Usage as PostgreSQL counts it (agent 360)
 
 BENCH "Analytic CPU, round 32" has the tables. The cell is agent 362's scouting join (`~/.cache/a362/bench/scout.sh`):
