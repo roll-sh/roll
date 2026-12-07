@@ -3175,7 +3175,7 @@ mod tests {
                 ("DELETE", "/v1/projects/shop-prod/secrets/OLD"),
             ]
         );
-        assert_eq!(calls[2].2["labels"], json!({ "managed-by": "roll-secrets" }));
+        assert_eq!(calls[2].2["labels"], json!({ "managed-by": "roll-secrets", "roll-sync": MARK }));
         assert_eq!(calls[3].2["payload"]["data"], "di0xMjM=", "base64 of v-123");
         // The token request is a JWT the service account's key signed (RS256), for Google's endpoint.
         let form = calls[0].2.as_str().unwrap();
@@ -3207,7 +3207,7 @@ mod tests {
             ]
         );
         assert!(calls[0].2.as_str().unwrap().contains("client_secret=s3cret%26%3D&scope=https%3A%2F%2Fvault.azure.net%2F.default"), "{}", calls[0].2);
-        assert_eq!((calls[2].2["value"].as_str(), calls[2].2["tags"].clone()), (Some("v-123"), json!({ "managed-by": "roll-secrets" })));
+        assert_eq!((calls[2].2["value"].as_str(), calls[2].2["tags"].clone()), (Some("v-123"), json!({ "managed-by": "roll-secrets", "roll-sync": MARK })));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -3275,7 +3275,7 @@ mod tests {
         let calls = seen.lock().unwrap().clone();
         let route: Vec<(&str, &str)> = calls.iter().map(|(m, p, _)| (m.as_str(), p.as_str())).collect();
         assert_eq!(route, [("GET", "/api/v2/workspaces/ws-abc/vars"), ("POST", "/api/v2/workspaces/ws-abc/vars"), ("DELETE", "/api/v2/workspaces/ws-abc/vars/var-old")]);
-        assert_eq!(calls[1].2["data"]["attributes"], json!({ "key": "NEW", "value": "v-123", "category": "env", "sensitive": true, "description": "managed by roll secrets" }));
+        assert_eq!(calls[1].2["data"]["attributes"], json!({ "key": "NEW", "value": "v-123", "category": "env", "sensitive": true, "description": format!("managed by roll secrets (roll-sync {MARK})") }));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -3306,7 +3306,7 @@ mod tests {
         let creds = [("AK", "AKIATEST"), ("SK", "aws-secret")];
         push(Arc::new(SecretsManager(http(&base))), t("shop/production"), &creds).await.expect("signed for secretsmanager, created");
         let created = seen.lock().unwrap().last().unwrap().2.clone();
-        assert_eq!((created["Name"].as_str(), created["Tags"].clone()), (Some("shop/production"), json!([{ "Key": "managed-by", "Value": "roll-secrets" }])));
+        assert_eq!((created["Name"].as_str(), created["Tags"].clone()), (Some("shop/production"), json!([{ "Key": "managed-by", "Value": "roll-secrets" }, { "Key": "roll-sync", "Value": MARK }])));
         assert_eq!(serde_json::from_str::<Json>(created["SecretString"].as_str().unwrap()).unwrap(), json!({ "NEW": "v-123" }));
         let theirs = push(Arc::new(SecretsManager(http(&base))), t("theirs/production"), &creds).await.unwrap_err().to_string();
         assert!(theirs.contains("roll didn't create it"), "{theirs}");
@@ -3388,7 +3388,7 @@ mod tests {
         let s = store.lock().unwrap()["shop-env"].clone();
         assert_eq!((s["data"].clone(), s["metadata"]["labels"][K8S_OWNER.0].as_str()), (json!({ "NEW": "di0xMjM=" }), Some("roll-secrets")));
         let theirs = push(k(), t("theirs"), &[("KUBE_TOKEN", "sa-token")]).await.unwrap_err().to_string();
-        assert!(theirs.contains("isn't roll's") && !theirs.contains("v-123"), "{theirs}");
+        assert!(theirs.contains("roll didn't create it") && !theirs.contains("v-123"), "{theirs}");
         assert!(Kubernetes { allow_private: false }.check("p", &BTreeSet::new(), &t("shop-env")).is_err(), "a private address");
     }
 
@@ -3529,6 +3529,8 @@ mod tests {
                 return match (method.as_str(), key) {
                     ("GET", "shop%3AOLD") => (StatusCode::OK, axum::Json(json!({ "key": "shop:OLD", "value": "old-v", "tags": { "managed-by": "roll-secrets" } }))),
                     ("GET", "shop%3ATHEIRS") => (StatusCode::OK, axum::Json(json!({ "key": "shop:THEIRS", "value": "their-v", "tags": {} }))),
+                    // Another sync's (another environment's, writing to the same store).
+                    ("GET", "shop%3ASTAGING") => (StatusCode::OK, axum::Json(json!({ "key": "shop:STAGING", "value": "staging-v", "tags": { "managed-by": "roll-secrets", "roll-sync": "fedcba9876543210fedcba9876543210" } }))),
                     ("GET", _) => (StatusCode::NOT_FOUND, axum::Json(Json::Null)),
                     _ => (StatusCode::OK, axum::Json(json!({}))),
                 };
@@ -3625,23 +3627,27 @@ mod tests {
             ]
         );
         assert!(calls[0].2.as_str().unwrap().contains("&scope=https%3A%2F%2Fshop-config.azconfig.io%2F.default"), "{}", calls[0].2);
-        assert_eq!(calls[2].2, json!({ "value": "v-123", "tags": { "managed-by": "roll-secrets" } }));
-        // Someone's own key-value, and a wrong client secret: refused, and no value in the error.
-        let theirs = tokio::task::spawn_blocking({
+        assert_eq!(calls[2].2, json!({ "value": "v-123", "tags": { "managed-by": "roll-secrets", "roll-sync": MARK } }));
+        // Someone's own key-value and another sync's are left alone, named under "not synced"
+        // with no value, and the free one still pushes.
+        let before = seen.lock().unwrap().len();
+        let refused = tokio::task::spawn_blocking({
             let (t, base) = (t.clone(), base.clone());
             move || {
-                let values = BTreeMap::from([("THEIRS".to_string(), Value::new("v-123".to_string()))]);
+                let values: BTreeMap<String, Value> = ["THEIRS", "STAGING", "FREE"].iter().map(|n| (n.to_string(), Value::new("v-123".to_string()))).collect();
                 let creds = BTreeMap::from([("AZURE_SECRET".to_string(), Value::new("fake-client-secret".to_string()))]);
-                let changed = vec!["THEIRS".to_string()];
-                let p = Push { sync: "syn_1", project: "prj_1", resources: &BTreeSet::new(), environment: "production", path: "/", digest: "d", at: 0, values: &values, changed: &changed, removed: &[], secret: None, credentials: &creds, aws: None, cloud_token: None, owned: &Default::default(), mark: MARK };
-                AzureAppConfig(guarded(&base)).push(&t, &p)
+                let changed: Vec<String> = values.keys().cloned().collect();
+                let owned = roll_secrets::syncs::Owned::default();
+                let p = Push { sync: "syn_1", project: "prj_1", resources: &BTreeSet::new(), environment: "production", path: "/", digest: "d", at: 0, values: &values, changed: &changed, removed: &[], secret: None, credentials: &creds, aws: None, cloud_token: None, owned: &owned, mark: MARK };
+                AzureAppConfig(guarded(&base)).push(&t, &p).map(|()| owned.refused())
             }
         })
         .await
         .unwrap()
-        .unwrap_err()
-        .to_string();
-        assert!(theirs.contains("roll didn't create it") && !theirs.contains("their-v") && !theirs.contains("v-123"), "{theirs}");
+        .unwrap();
+        assert!(refused["THEIRS"].contains("roll didn't create it") && refused["STAGING"].contains("another roll sync made it") && !format!("{refused:?}").contains("v-123"), "{refused:?}");
+        let puts: Vec<String> = seen.lock().unwrap()[before..].iter().filter(|(m, ..)| m == "PUT").map(|(_, p, _)| p.clone()).collect();
+        assert_eq!(puts, [at("FREE")], "only the free name is written");
         let wrong = push(Arc::new(AzureAppConfig(guarded(&base))), t.clone(), &[("AZURE_SECRET", "not-the-secret")]).await.unwrap_err().to_string();
         assert!(wrong.contains("invalid_client") && !wrong.contains("not-the-secret") && !wrong.contains("v-123"), "{wrong}");
         let mut evil = t;
