@@ -1351,20 +1351,38 @@ impl Code {
         let job = Job { repo: r, settings, stage: under.stage, cs: *cs, trusted: under.trusted, change: None, base: under.base, only: run_only.as_ref(), probe: under.probe, changes: under.changes, rerun: None };
         let timeout = Duration::from_secs(settings.queue.timeout_s);
         let mut incomplete = false;
-        let mut checks = match tokio::time::timeout(timeout, self.ci_check(&job, &*runner, &|| true, &report)).await {
+        // At the timeout the runs going are stopped as a person's stop does it: each runner stops
+        // its job and sends what it printed up to then, so every run is recorded with its output
+        // read to the stop and its log saying why it ends there. A plan that won't end is dropped
+        // after that grace (its runs, if any, recorded as stopped).
+        let (stop, stopping) = tokio::sync::watch::channel(None::<String>);
+        let at_stop: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let checking = self.ci_check_until(&job, &*runner, &|| true, &report, Some(&stopping));
+        tokio::pin!(checking);
+        let got = match tokio::time::timeout(timeout, &mut checking).await {
+            Ok(r) => Ok(r),
+            Err(_) => {
+                // What had begun by then ran out; anything else never ran.
+                *at_stop.lock() = running.lock().iter().map(|k| k.name.clone()).collect();
+                stop.send_replace(Some(format!("{ran_out}: roll stopped the job")));
+                Err(tokio::time::timeout(crate::ci::STOP_GRACE + Duration::from_secs(10), &mut checking).await.ok().and_then(Result::ok))
+            }
+        };
+        let mut checks = match got {
             Ok(Ok(checks)) => checks,
             // The runner couldn't plan at all (a plan the tree's roll.toml fails is a failed
             // check, not this): roll's side, retried.
             Ok(Err(e)) => vec![errored(FILE, format!("roll's runner couldn't plan this tree's checks: {e:#}"))],
-            // An empty or partial result is never a pass: what didn't finish fails, and so does
-            // a timeout that came before any check was even planned.
-            Err(_) => {
+            // An empty or partial result is never a pass: what didn't finish (or roll stopped)
+            // fails, and so does a timeout that came before any check was even planned.
+            Err(drained) => {
                 incomplete = true;
-                let mut all = running.lock().clone();
+                let mut all = drained.unwrap_or_else(|| running.lock().clone());
                 all.retain(|k| !absent.iter().any(|a| a.name == k.name));
-                for k in all.iter_mut().filter(|k| !k.status.finished()) {
+                let begun = at_stop.lock().clone();
+                for k in all.iter_mut().filter(|k| !k.status.finished() || k.status == CheckStatus::Cancelled) {
                     k.status = CheckStatus::Failure;
-                    k.summary = Some(ran_out.clone());
+                    k.summary = Some(if begun.contains(&k.name) { ran_out.clone() } else { format!("{ran_out} before it ran") });
                     k.finished_at = Some(now());
                     // It never finished: not a run (`ran()` false by construction).
                     k.decision = None;

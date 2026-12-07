@@ -1450,11 +1450,35 @@ async fn ci_runner_commands_and_up() {
     e.ok(&["code", "create", "acme/api"]).await;
     e.write("roll.toml", "[checks.t]\nimage = \"busybox\"\nrun = \"echo built by $CI\"\n");
     e.ok(&["code", "land", "acme/api", "--base", "main", "-m", "init", "roll.toml"]).await;
-    let reg = e.json(&["ci", "runner", "add", "acme", "box"]).await;
-    let token = reg["token"].as_str().unwrap().to_string();
-    assert!(token.starts_with("rlci_"), "{reg}");
+    // This machine signs in with a code someone who manages acme confirms; the token goes into a
+    // new file only its user reads, never the terminal.
+    let mut login = e.cmd(&["--json", "ci", "runner", "login", "--name", "box", "--token-file", "runner.token"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut out = std::io::BufReader::new(login.stdout.take().unwrap());
+    let (first, mut out) = tokio::task::spawn_blocking(move || {
+        let mut line = String::new();
+        std::io::BufRead::read_line(&mut out, &mut line).unwrap();
+        (line, out)
+    })
+    .await
+    .unwrap();
+    let asked: Value = serde_json::from_str(&first).unwrap_or_else(|e| panic!("{e}: {first}"));
+    assert!(asked["verification_uri"].as_str().unwrap().contains("for=ci-runner") && asked.get("device_code").is_none(), "{asked}");
+    let approve = reqwest::Client::new().post(format!("{}/v1/code/owners/acme/ci/runners/login/approve", e.api)).json(&json!({ "user_code": asked["user_code"] })).send().await.unwrap();
+    assert_eq!(approve.status().as_u16(), 204);
+    let (status, rest) = tokio::task::spawn_blocking(move || {
+        let mut rest = String::new();
+        std::io::Read::read_to_string(&mut out, &mut rest).unwrap();
+        (login.wait().unwrap(), rest)
+    })
+    .await
+    .unwrap();
+    assert!(status.success() && rest.contains("\"approved\"") && !rest.contains("rlci_"), "{status:?}: {rest}");
+    let file = e.work.join("runner.token");
+    #[cfg(unix)]
+    assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&file).unwrap().permissions()) & 0o777, 0o600);
+    assert!(std::fs::read_to_string(&file).unwrap().starts_with("rlci_"));
+    assert!(e.fails(&["ci", "runner", "login", "--token-file", "runner.token"], 1).await.contains("exists already"), "a token file is never overwritten");
     assert!(e.ok(&["ci", "runner", "add", "acme", "box2"]).await.contains("shown once"));
-    e.write("runner.token", &format!("{token}\n"));
     assert!(e.ok(&["code", "ci", "runner", "enable", "acme/api", "box"]).await.contains("no secrets environments"));
     assert!(e.ok(&["ci", "runner", "fallback", "acme/api", "off"]).await.contains("fallback to roll's own runner: off"));
     assert!(e.ok(&["ci", "runner", "show", "acme/api"]).await.contains("box"));

@@ -80,6 +80,9 @@ pub struct Agents {
     pulls: Mutex<HashMap<(String, String), (String, std::time::Instant)>>,
     /// Integration lookups served lately and sources cooling off a rate limit (`lookup.rs`).
     pub(crate) lookups: lookup::Cache,
+    /// Wrong device-login user codes each caller tried lately (`api::guessing`), machines' and
+    /// CI runners' alike: a user code is short, so guessing someone else's is bounded.
+    pub(crate) login_guesses: Mutex<HashMap<String, (std::time::Instant, u32)>>,
 }
 
 struct LinkHandle {

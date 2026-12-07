@@ -531,6 +531,9 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("agent_grants", "push_ref", "TEXT"),
     // Agents databases from before logins were capped per client.
     ("agent_logins", "client", "TEXT"),
+    // Device logins from before CI runners signed in with them (every older one is a machine's).
+    ("agent_logins", "kind", "TEXT NOT NULL DEFAULT 'machine'"),
+    ("agent_logins", "decided_by", "TEXT"),
     // Agents databases from before the mirror's quota.
     ("agent_machines", "records", "INTEGER NOT NULL DEFAULT 0"),
     ("agent_machines", "size", "INTEGER NOT NULL DEFAULT 0"),

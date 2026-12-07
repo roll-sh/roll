@@ -192,3 +192,30 @@ pub struct RunnerLogin {
     pub name: String,
     pub owner: String,
 }
+
+/// `POST /v1/code/ci/runners/login/poll` (`roll ci runner login`): `pending` until a person who
+/// manages an owner confirms the code, then the runner's token, once.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum RunnerLoginPoll {
+    Pending,
+    Approved { token: String, runner: String, name: String, owner: String },
+    /// Confirmed, but the runner couldn't be registered (its name was taken meanwhile, the owner
+    /// has as many runners as it may): why.
+    Refused { error: String },
+    Denied,
+    Expired,
+}
+
+/// Never the token.
+impl std::fmt::Debug for RunnerLoginPoll {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RunnerLoginPoll::Approved { runner, name, owner, .. } => write!(f, "Approved {{ runner: {runner:?}, name: {name:?}, owner: {owner:?} }}"),
+            RunnerLoginPoll::Pending => f.write_str("Pending"),
+            RunnerLoginPoll::Refused { error } => write!(f, "Refused {{ error: {error:?} }}"),
+            RunnerLoginPoll::Denied => f.write_str("Denied"),
+            RunnerLoginPoll::Expired => f.write_str("Expired"),
+        }
+    }
+}

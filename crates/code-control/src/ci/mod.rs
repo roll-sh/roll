@@ -146,6 +146,20 @@ struct Shared<'a> {
     /// Each check's table in the tree's roll.toml (for a failure's diagnosis).
     specs: &'a BTreeMap<String, String>,
     counters: parking_lot::Mutex<Counters>,
+    /// roll stopping every run of the head (why: the merge queue's timeout ran out), through the
+    /// drain a person's stop takes ([`Code::ci_check_until`]).
+    stop: Option<&'a RollStop>,
+}
+
+/// What [`Code::ci_check_until`] watches: `Some(why)` once roll stops the head's runs.
+pub type RollStop = tokio::sync::watch::Receiver<Option<String>>;
+
+/// Who ended a run before its runner did.
+enum Stopped {
+    /// A person (who).
+    By(String),
+    /// roll (why).
+    Roll(String),
 }
 
 fn short(cs: &str) -> String {
@@ -304,9 +318,10 @@ const UNMATCHED_BUDGET: usize = 2_000_000;
 const ROLL_TOML_BYTES: u64 = 64 << 10;
 /// Why a probe is free.
 const PROBE_FREE: &str = "roll ran it to ask whether it runs at all (a probe of the base): roll's cost";
-/// How long a run a person stopped may take to stop its job and keep what it printed up to then
-/// (a runner that watches [`RunLog::stopping`]; the pool's Docker runs read on for up to 10 s).
-const STOP_GRACE: Duration = Duration::from_secs(20);
+/// How long a run a person (or the merge queue's timeout) stopped may take to stop its job and
+/// keep what it printed up to then (a runner that watches [`RunLog::stopping`]; the pool's Docker
+/// runs read on for up to 10 s).
+pub(crate) const STOP_GRACE: Duration = Duration::from_secs(20);
 
 /// A tree's `roll.toml`, as the store holds it.
 pub enum RollTomlAt {
@@ -470,6 +485,14 @@ impl Code {
     /// its checks waited). Returns every check's final state (a broken `roll.toml` as a failed
     /// check). Without a `roll.toml` in the tree, nothing.
     pub async fn ci_check(&self, job: &Job<'_>, runner: &dyn Runner, live: &(dyn Fn() -> bool + Sync), report: &(dyn Fn(&Check) + Sync)) -> anyhow::Result<Vec<Check>> {
+        self.ci_check_until(job, runner, live, report, None).await
+    }
+
+    /// [`Code::ci_check`], until roll says to stop (`stop` turns `Some(why)`): each run going then
+    /// is stopped as a person's stop does it (its runner stops the job and sends what it printed
+    /// up to then, within [`STOP_GRACE`]), its log says it stops short and why, and it's recorded
+    /// as cancelled by roll; a check that hadn't started doesn't start.
+    pub(crate) async fn ci_check_until(&self, job: &Job<'_>, runner: &dyn Runner, live: &(dyn Fn() -> bool + Sync), report: &(dyn Fn(&Check) + Sync), stop: Option<&RollStop>) -> anyhow::Result<Vec<Check>> {
         let repo = &job.repo.id;
         let text = match self.roll_toml_at(repo, &job.cs).await? {
             RollTomlAt::None => return Ok(Vec::new()),
@@ -521,6 +544,11 @@ impl Code {
         let class = if job.stage == Stage::Change { crate::Stage::Change } else { crate::Stage::Landing };
         let tree = crate::Tree { code: self, repo, cs: job.cs, stage: class, trusted: job.trusted };
         let plan = runner.plan(job.repo, &tree).await?;
+        // roll stopped the head while it planned: nothing is recorded or run, and what was planned
+        // is answered as it is (queued: the caller says it never ran).
+        if stop.is_some_and(|s| s.borrow().is_some()) {
+            return Ok(plan.into_iter().filter(|k| job.only.is_none_or(|o| o.contains(&k.name))).collect());
+        }
         let mut out = Vec::new();
         let mut runs = Vec::new();
         let mut settled = Vec::new();
@@ -557,7 +585,7 @@ impl Code {
         let names: BTreeSet<String> = runs.iter().map(|d| d.check.name.clone()).collect();
         // Finished runs: name → passed.
         let (tx, rx) = tokio::sync::watch::channel(BTreeMap::<String, bool>::new());
-        let shared = Shared { job, runner, tree: &tree, tree_id: tree_id.as_deref(), live, report, prefixes: &prefixes, specs: &specs, counters: parking_lot::Mutex::new(counters) };
+        let shared = Shared { job, runner, tree: &tree, tree_id: tree_id.as_deref(), live, report, prefixes: &prefixes, specs: &specs, counters: parking_lot::Mutex::new(counters), stop };
         let futs = runs.into_iter().map(|d| {
             let (tx, mut rx, names, stats, shared) = (&tx, rx.clone(), &names, &stats, &shared);
             async move {
@@ -713,7 +741,7 @@ impl Code {
     /// ran and what it cost written when it ends. Returns the check as it ended and the check's
     /// own run time (for its history).
     async fn ci_attempt(&self, shared: &Shared<'_>, k: Check, number: Option<i64>) -> (Check, u64, Option<crate::RanOn>) {
-        let Shared { job, runner, tree, report, .. } = *shared;
+        let Shared { job, runner, tree, report, stop: roll_stop, .. } = *shared;
         let repo = &job.repo.id;
         report(&Check { status: CheckStatus::Running, started_at: Some(now()), ..k.clone() });
         let t0 = Instant::now();
@@ -743,24 +771,40 @@ impl Code {
         };
         // History keeps the check's own run time when the runner measured it (not the wait
         // for room or the sync, which say nothing of the check).
-        // A person stopping it: who. Nothing else ends this wait.
+        // A person stopping it (who), or roll (why). Nothing else ends this wait.
+        let mut roll_stop = roll_stop.cloned();
         let stopped = async {
-            match stop.as_mut() {
-                Some(rx) => {
-                    let by = rx.wait_for(|by| by.is_some()).await.map(|by| by.clone().unwrap_or_default());
-                    match by {
+            let person = async {
+                match stop.as_mut() {
+                    Some(rx) => match rx.wait_for(|by| by.is_some()).await.map(|by| by.clone().unwrap_or_default()) {
                         Ok(by) => by,
                         Err(_) => std::future::pending().await,
-                    }
+                    },
+                    None => std::future::pending().await,
                 }
-                None => std::future::pending().await,
+            };
+            let by_roll = async {
+                match roll_stop.as_mut() {
+                    Some(rx) => match rx.wait_for(|why| why.is_some()).await.map(|why| why.clone().unwrap_or_default()) {
+                        Ok(why) => why,
+                        Err(_) => std::future::pending().await,
+                    },
+                    None => std::future::pending().await,
+                }
+            };
+            // A head roll stopped before this check started: it doesn't start.
+            tokio::select! {
+                biased;
+                why = by_roll => Stopped::Roll(why),
+                by = person => Stopped::By(by),
             }
         };
         // Boxed so that dropping it drops the runner's future there and then.
         let mut run = Box::pin(runner.run(job.repo, job.change, tree, &k, &log));
         let got = tokio::select! {
-            r = &mut run => Ok(r),
+            biased;
             by = stopped => Err(by),
+            r = &mut run => Ok(r),
         };
         // A stopped run is charged for the time its job had, read before the log's last write.
         let stopped_charge = got.is_err().then(|| self.ci_stopped_charge(&log, job.probe));
@@ -770,13 +814,21 @@ impl Code {
             let _ = tokio::time::timeout(STOP_GRACE, &mut run).await;
         }
         drop(run);
+        // roll cut the job short: its log ends there, and says why (a runner's own reason, that it
+        // couldn't read all of it, stands first).
+        if let Err(Stopped::Roll(why)) = &got {
+            log.short(why);
+        }
         let progress = log.finish().await;
         let ran_on = got.as_ref().ok().and_then(|r| r.as_ref().ok()).and_then(|r| r.runner.clone());
         let (done, ms, fin) = match got {
-            // A person stopped it: the runner's future is dropped, which removes its container and
-            // gives its room back.
-            Err(by) => {
-                let line = format!("cancelled by {by}");
+            // A person (or roll) stopped it: the runner's future is dropped, which removes its
+            // container and gives its room back.
+            Err(stop) => {
+                let (line, by) = match stop {
+                    Stopped::By(by) => (format!("cancelled by {by}"), by),
+                    Stopped::Roll(why) => (format!("stopped: {why}"), "roll".to_string()),
+                };
                 let done = Check { status: CheckStatus::Cancelled, summary: Some(line.clone()), finished_at: Some(now()), ..k.clone() };
                 let fin = runs::Finished {
                     status: Some(CheckStatus::Cancelled),

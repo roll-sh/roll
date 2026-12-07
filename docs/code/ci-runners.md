@@ -13,14 +13,31 @@ check to a runner when its repository enabled one.
 
 ## Setting one up
 
-1. **Register the runner** (someone who manages the owner; an agent's token can't):
+1. **Sign the machine in** (on the machine, as the user the runner will run as):
+
+   ```sh
+   roll ci runner login --name build-box
+   ```
+
+   It prints a code and a link to the dashboard's connect page. Someone who manages the owner
+   opens it, checks the code, picks the owner and confirms: the page says what they're granting,
+   a machine that will run the checks of the owner's repositories that enable it and receive the
+   secret values of the secrets environments those repositories let it receive. The runner's
+   token (`rlci_…`) then goes straight into a new file only that user can read
+   (`--token-file`, default `~/.config/roll/ci-runner.token`, made 0600; never one that's there
+   already), never the terminal. The code works once and for 15 minutes; it's the agents' device
+   login underneath (`roll agent login`), with the same caps: an address's 20 waiting logins
+   count both kinds, and wrong codes are counted per person (past 10 in 10 minutes they're
+   refused a while). An agent's token can't confirm one, and neither can a token with only agents
+   rights: confirming is roll code's (`code` admin).
+
+   Without a browser at hand, a manager registers it and carries the token over by hand:
 
    ```sh
    roll ci runner add acme build-box
    ```
 
-   It prints the runner's token (`rlci_…`) **once**. Put it in a file only the runner's user can
-   read (`chmod 600`).
+   prints the token **once**; put it in a file only the runner's user can read (`chmod 600`).
 
 2. **Run it on the machine** (Linux or macOS, with Docker):
 
@@ -154,6 +171,22 @@ A runner is untrusted by roll: roll checks every claim it makes against its own 
 - **The runner's token** only opens its link and its jobs' calls: never git, the API, or another
   runner's jobs. It's stored by roll as a hash and looked up on every call; revoking the runner
   stops it at once and closes its link.
+
+## A leaked runner token
+
+A runner's token is a checksummed roll secret (`rlci_`, as roll's access tokens are;
+docs/permissions.md, "Leaked tokens"), so a scanner tells a real one from look-alike text. One
+found where it shouldn't be is **revoked on sight**, never just reported: in anything that lands
+in a roll code repository (read after it lands), and in GitHub's secret-scanning reports. The
+runner is revoked as `roll ci runner revoke` does it: its token stops at once, its link closes
+(4401, and the runner process stops for good), its enablements go, its passes are void, and the
+jobs it held are given up (each roll's failure, retried). Each repository it was enabled for
+audits it (`ci_runner_revoked` by `roll`, with where it was found), roll's audit log has the
+revocation (`source: "leak"`), and the operator's alerts say what was revoked and where it was
+found. Sign the machine in again (`roll ci runner login`) for a new token.
+
+Tokens from before checksums (`rlci_` and 48 hex characters) still work, but scanners don't know
+them: revoke such a runner and sign it in again to be covered.
 - **A repository that moves to another owner**, or is deleted, keeps nothing of its old owner's
   runners: their enablements, the fallback setting and every pass they kept there go in the
   move's own transaction, and the jobs waiting or running for it are given up (roll's failure,
@@ -211,7 +244,9 @@ A job's output goes to its run's log ([ci-runs.md](ci-runs.md#logs)) as on roll'
 sent all of it, sends every piece, and only then its end. A job its runner kills (its timeout, a
 person's cancel, a lease it lost) is read on for 10 s for what it printed up to the kill. A
 person's cancel reaches the runner at its next call ("stop"); roll keeps taking the job's output
-for up to 15 s, then records the run as cancelled. A log that stops short of what the job printed
+for up to 15 s, then records the run as cancelled. The merge queue's timeout stops a batch's job
+the same way: what it printed up to the stop is kept, and its log says the timeout stopped it. A
+log that stops short of what the job printed
 says why (`log.short_why`, and a last line in the log): the runner couldn't read or send all of it
 (it says so in its end), or it went away, was disabled or revoked, or didn't send its end in time
 after a stop. As on roll's own runner:
@@ -258,10 +293,6 @@ A runner can make roll do only so much, whatever it sends: past a limit roll ans
   running it on a runner needs roll to send layers and deltas (ci-agent.md, "The tree, layers and
   the grant"; phase H3 of section 7, shared with hosted runners). A runner's Docker still keeps
   its pulled images.
-- **Device login** (`roll ci runner login` with a code to confirm in the dashboard, as `roll agent
-  login` does): today a manager registers the runner and hands its token over.
-- **A leaked runner token** isn't revoked on sight yet (roll-access's `revoke_leaked` for
-  `rlci_`); revoke it with `roll ci runner revoke`.
 - Hosted runners: the same runner on roll's own machines, one `vm` machine per key, asleep
   between jobs (ci-agent.md, [section 7](ci-agent.md#7-hosted-checks-on-rolls-machines-revision-3),
   phases H0–H6; this replaces the agent37 plan of its P2). The namespace-per-job mode (P3) is

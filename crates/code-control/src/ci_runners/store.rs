@@ -150,24 +150,34 @@ fn runner_row(r: &Row<'_>) -> code_sql::Result<RunnerRow> {
     })
 }
 
-/// Register a runner; `None` when the owner has [`MAX_RUNNERS`] or the name is taken.
+/// Register a runner: `Err("limit")` when the owner has [`MAX_RUNNERS`], `Err("taken")` when the
+/// name is.
 pub fn insert_runner(db: &code_sql::Db, id: &str, owner_id: &str, name: &str, token_hash: &str, by: &str) -> code_sql::Result<Result<RunnerRow, &'static str>> {
+    db.write(|c| insert_runner_in(c, id, owner_id, name, token_hash, by))
+}
+
+/// [`insert_runner`], in the caller's write (a device login's poll takes the login and registers
+/// its runner in one transaction).
+pub(crate) fn insert_runner_in(c: &Conn<'_>, id: &str, owner_id: &str, name: &str, token_hash: &str, by: &str) -> code_sql::Result<Result<RunnerRow, &'static str>> {
     let now = code_sql::now_ms();
-    db.write(|c| {
-        let n: i64 = c.query_row("SELECT COUNT(*) FROM ci_runners WHERE owner_id = ? AND revoked_at IS NULL", [owner_id], |r| r.get(0))?;
-        if n >= MAX_RUNNERS {
-            return Ok(Err("limit"));
-        }
-        let taken: Option<String> = c.query_row("SELECT id FROM ci_runners WHERE owner_id = ? AND name = ? AND revoked_at IS NULL", params![owner_id, name], |r| r.get(0)).optional()?;
-        if taken.is_some() {
-            return Ok(Err("taken"));
-        }
-        c.execute(
-            "INSERT INTO ci_runners (id, owner_id, name, token_hash, registered_by, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-            params![id, owner_id, name, token_hash, by, now],
-        )?;
-        Ok(Ok(RunnerRow { id: id.into(), owner_id: owner_id.into(), name: name.into(), registered_by: by.into(), created_at: now, info: None, slots: 1, seen_until: 0, link_id: None }))
-    })
+    let n: i64 = c.query_row("SELECT COUNT(*) FROM ci_runners WHERE owner_id = ? AND revoked_at IS NULL", [owner_id], |r| r.get(0))?;
+    if n >= MAX_RUNNERS {
+        return Ok(Err("limit"));
+    }
+    let taken: Option<String> = c.query_row("SELECT id FROM ci_runners WHERE owner_id = ? AND name = ? AND revoked_at IS NULL", params![owner_id, name], |r| r.get(0)).optional()?;
+    if taken.is_some() {
+        return Ok(Err("taken"));
+    }
+    c.execute(
+        "INSERT INTO ci_runners (id, owner_id, name, token_hash, registered_by, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        params![id, owner_id, name, token_hash, by, now],
+    )?;
+    Ok(Ok(RunnerRow { id: id.into(), owner_id: owner_id.into(), name: name.into(), registered_by: by.into(), created_at: now, info: None, slots: 1, seen_until: 0, link_id: None }))
+}
+
+/// How many live runners an owner has.
+pub fn count(db: &code_sql::Db, owner_id: &str) -> code_sql::Result<i64> {
+    db.query_row("SELECT COUNT(*) FROM ci_runners WHERE owner_id = ? AND revoked_at IS NULL", [owner_id], |r| r.get(0))
 }
 
 /// The live runner a token belongs to (looked up on every use, never cached).

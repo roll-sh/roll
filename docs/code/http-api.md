@@ -510,14 +510,34 @@ runs that would go to that same runner, and go when it's disabled or revoked.
 ```
 GET    /v1/code/owners/{owner}/ci/runners → {runners: CiRunner[]}
                                     those who manage the owner (not agent tokens); anyone else 404
-POST   /v1/code/owners/{owner}/ci/runners {name} → 201 {runner: CiRunner, token /* rlci_…, answered once */}
+POST   /v1/code/owners/{owner}/ci/runners {name} → 201 {runner: CiRunner, token /* rlci_…, a checksummed roll secret, answered once */}
                                     those who manage the owner; name 1-64 of [A-Za-z0-9._-]; 409 when the owner
                                     has a runner of that name, or 100 runners
 DELETE /v1/code/owners/{owner}/ci/runners/{runner} → 204
                                     those who manage the owner; runner: its id or name. Its token stops at once, its
                                     link closes (4401), its enablements go, its passes are void, and the attempts it
                                     held are lost (roll's failure, retried as docs/code/ci-decisions.md says).
-                                    Audited `ci_runner_revoked` in each repo it was enabled for
+                                    Audited `ci_runner_revoked` in each repo it was enabled for. A token found leaked
+                                    (roll code's landings, GitHub's secret scanning) is revoked the same way, by
+                                    `roll`, the audit saying where it was found ({runner, name, leaked})
+POST   /v1/code/ci/runners/login {name, hostname?, os?} → DeviceLogin
+                                    no caller needed: `roll ci runner login` asks for a code. name: the runner's
+                                    name (as above, 400 otherwise). The agents' device login underneath ("Agents"
+                                    below): the same codes, caps (a client's 20 waiting logins count both kinds),
+                                    15 minutes' expiry; verification_uri is {web}/app/agents/connect?code=…&for=ci-runner
+POST   /v1/code/ci/runners/login/poll {device_code} → RunnerLoginPoll
+                                    no caller needed. The approved login is taken in the write that registers the
+                                    runner (registered_by: who approved it): its token is answered once
+GET    /v1/code/owners/{owner}/ci/runners/login/{user_code} → PendingLogin {user_code, name, hostname?, os?, created_at, expires_at}
+                                    which machine asks, shown before anyone approves it
+POST   /v1/code/owners/{owner}/ci/runners/login/approve {user_code /* any case, dash optional */, name?} → 204
+                                    registers the machine as one of the owner's runners, `name` renaming it; 409 when
+                                    the owner has a runner of that name, or 100 runners (checked again when the
+                                    runner takes its token: `refused`)
+POST   /v1/code/owners/{owner}/ci/runners/login/deny {user_code} → 204
+                                    These three: those who manage the owner (not agent tokens; a token needs code
+                                    admin, never an agents grant). 404 when no runner's login is waiting with the
+                                    code (an agent machine's included); wrong codes counted with the agents' (429)
 GET    /v1/code/repos/{owner}/{repo}/ci/runners → RepoRunners    the repo's writers
 PATCH  /v1/code/repos/{owner}/{repo}/ci/runners {fallback: bool} → RepoRunners
                                     the repo's managers (not agent tokens): with fallback on, a check whose runners
@@ -540,6 +560,9 @@ CiRunner    = {id /* run_… */, name, owner, registered_by, created_at,
                repos: string[] /* full names of the repos that enabled it */}
 RepoRunners = {repo, fallback: bool,
                runners: [{id, name, online: bool, environments: string[], enabled_by, enabled_at}]}
+RunnerLoginPoll = {status: "pending"} | {status: "approved", token /* rlci_…, answered once */, runner /* run_… */, name, owner}
+               | {status: "refused", error /* approved, but its name was taken or the owner has 100 runners since */}
+               | {status: "denied"} | {status: "expired"} /* also for an unknown code and after the token was answered */
 ```
 
 The runner's own calls take only its token (`Authorization: Bearer rlci_…`), looked up on every
@@ -993,7 +1016,9 @@ GET  /v1/code/agents/{owner}/login/{user_code} → PendingLogin {user_code, name
        which machine asks, shown before approving ("Approve ada-mbp (macOS)?")
 POST /v1/code/agents/{owner}/login/approve {user_code /* any case, dash optional */, name?} → 204
 POST /v1/code/agents/{owner}/login/deny {user_code} → 204
-       All three need Code::manages (the owner or admin, not agent tokens); 404 when no pending login has the code.
+       All three need Code::manages (the owner or admin, not agent tokens); 404 when no pending login has the code
+       (a CI runner's code included: those are decided under the owner's runners, "CI runners"). Wrong codes are
+       counted per caller, both kinds' together: past 10 in 10 minutes, all three answer 429 until the window passes.
 
 GET    /v1/code/agents/{owner}/machines → [Machine]   oldest first; owner's tokens (agents too), else 404
 POST   /v1/code/agents/{owner}/machines {name?} → 201 {machine: Machine, token /* rlm_…, shown once */}

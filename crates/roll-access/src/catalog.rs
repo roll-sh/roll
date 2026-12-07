@@ -2753,6 +2753,12 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/code/owners/{owner}/ci/runners", "code", ADMIN, Tgt::Product),
     row("POST", "/v1/code/owners/{owner}/ci/runners", "code", REVEAL, Tgt::Product),
     row("DELETE", "/v1/code/owners/{owner}/ci/runners/{runner}", "code", ADMIN, Tgt::Product),
+    // `roll ci runner login`: which machine a pending code is, and approving or denying it.
+    // Approving registers a machine that runs the owner's code and receives secret values (its
+    // token goes to the machine, never the caller): the owner's managers', as registering is.
+    row("GET", "/v1/code/owners/{owner}/ci/runners/login/{user_code}", "code", ADMIN, Tgt::Product),
+    row("POST", "/v1/code/owners/{owner}/ci/runners/login/approve", "code", ADMIN, Tgt::Product),
+    row("POST", "/v1/code/owners/{owner}/ci/runners/login/deny", "code", ADMIN, Tgt::Product),
     row("*", "/v1/code/review-apps/{id}", "code", ADMIN, Tgt::Product),
     row("*", "/v1/code/review-apps/{id}/", "code", ADMIN, Tgt::Product),
     row("GET", "/v1/code/github", "code", R, Tgt::Product),

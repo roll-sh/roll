@@ -149,7 +149,7 @@ fn new_user_code() -> String {
 }
 
 /// A user code as typed: any case, with or without the dash.
-fn normalize_user_code(s: &str) -> String {
+pub(crate) fn normalize_user_code(s: &str) -> String {
     let s: String = s.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_uppercase()).collect();
     if s.len() == 8 { format!("{}-{}", &s[..4], &s[4..]) } else { s }
 }
@@ -181,16 +181,22 @@ fn login_client(code: &Code, parts: &Parts) -> String {
 }
 
 async fn login(State(code): S, parts: Parts, Body(b): Body) -> Result<Response> {
+    start_login(&code, &parts, &b, store::LoginKind::Machine)
+}
+
+/// Start a device login of `kind` (`roll agent login`, `roll ci runner login`): its codes, within
+/// the per-client and total caps both kinds share.
+pub(crate) fn start_login(code: &Code, parts: &Parts, b: &Value, kind: store::LoginKind) -> Result<Response> {
     let name = machine_name(b.get("name"), "machine")?;
     let hostname = machine_detail(b.get("hostname"), "hostname")?;
     let os = machine_detail(b.get("os"), "os")?;
     let m = store::LoginMachine { name: &name, hostname: hostname.as_deref(), os: os.as_deref() };
-    let client = login_client(&code, &parts);
+    let client = login_client(code, parts);
     for _ in 0..8 {
         let device_code = format!("rld_{}", random_hex(32));
         let user_code = new_user_code();
-        match store::create_login(code.db.sql(), &hash_token(&device_code), &user_code, &m, &client, store::LOGIN_CAPS)? {
-            store::NewLogin::Created => return Ok(Json(store::login_response(device_code, user_code, &code.config.web_url)).into_response()),
+        match store::create_login(code.db.sql(), &hash_token(&device_code), &user_code, &m, &client, store::LOGIN_CAPS, kind)? {
+            store::NewLogin::Created => return Ok(Json(store::login_response(device_code, user_code, &code.config.web_url, kind)).into_response()),
             store::NewLogin::CodeTaken => continue,
             store::NewLogin::Busy => {
                 let msg = format!("{} logins from this address are waiting for approval; finish or let one expire first", store::MAX_PENDING_PER_CLIENT);
@@ -217,32 +223,78 @@ async fn poll(State(code): S, Body(b): Body) -> Result<Json<LoginPoll>> {
     Ok(Json(poll))
 }
 
-/// `GET …/login/{user_code}`: which machine a pending login is, before approving it.
-async fn pending_login(State(code): S, caller: Caller, Path((owner, user_code)): Path<(String, String)>) -> Result<Json<agent_proto::PendingLogin>> {
-    manageable(&code, &caller, &owner)?;
-    let user_code = normalize_user_code(&user_code);
-    store::pending_login(code.db.sql(), &user_code)?.map(Json).ok_or_else(|| Error::NotFound(format!("login {user_code} (it may have expired)")))
+/// Wrong user codes one caller may try in [`GUESS_WINDOW`] (lookups, approvals and denials, of
+/// machines' and CI runners' logins alike): past it they're answered 429 until the window passes.
+pub(crate) const MAX_GUESSES: u32 = 10;
+const GUESS_WINDOW: std::time::Duration = std::time::Duration::from_secs(600);
+
+fn guesser(caller: &Caller) -> String {
+    caller.identity().unwrap_or_else(|| "anonymous".into())
 }
 
-async fn approve(State(code): S, caller: Caller, Path(owner): Path<String>, Body(b): Body) -> Result<StatusCode> {
+/// The 429 for a caller past [`MAX_GUESSES`] wrong user codes lately, if they are.
+pub(crate) fn guessing(code: &Code, caller: &Caller) -> std::result::Result<(), Box<Response>> {
+    let g = code.agents.login_guesses.lock();
+    match g.get(&guesser(caller)) {
+        Some((since, n)) if since.elapsed() < GUESS_WINDOW && *n >= MAX_GUESSES => Err(crate::streams::too_many("too many wrong login codes lately: check the code the machine printed and try again in a few minutes")),
+        _ => Ok(()),
+    }
+}
+
+/// A user code that found no pending login: one more of the caller's guesses.
+pub(crate) fn guessed_wrong(code: &Code, caller: &Caller) {
+    let mut g = code.agents.login_guesses.lock();
+    if g.len() > 100_000 {
+        g.clear();
+    }
+    let e = g.entry(guesser(caller)).or_insert((std::time::Instant::now(), 0));
+    if e.0.elapsed() >= GUESS_WINDOW {
+        *e = (std::time::Instant::now(), 0);
+    }
+    e.1 += 1;
+}
+
+/// `GET …/login/{user_code}`: which machine a pending login is, before approving it.
+async fn pending_login(State(code): S, caller: Caller, Path((owner, user_code)): Path<(String, String)>) -> Result<Response> {
+    manageable(&code, &caller, &owner)?;
+    if let Err(r) = guessing(&code, &caller) {
+        return Ok(*r);
+    }
+    let user_code = normalize_user_code(&user_code);
+    match store::pending_login(code.db.sql(), &user_code, store::LoginKind::Machine)? {
+        Some(p) => Ok(Json(p).into_response()),
+        None => {
+            guessed_wrong(&code, &caller);
+            Err(Error::NotFound(format!("login {user_code} (it may have expired)")))
+        }
+    }
+}
+
+async fn approve(State(code): S, caller: Caller, Path(owner): Path<String>, Body(b): Body) -> Result<Response> {
     decide(&code, &caller, &owner, &b, true)
 }
 
-async fn deny(State(code): S, caller: Caller, Path(owner): Path<String>, Body(b): Body) -> Result<StatusCode> {
+async fn deny(State(code): S, caller: Caller, Path(owner): Path<String>, Body(b): Body) -> Result<Response> {
     decide(&code, &caller, &owner, &b, false)
 }
 
-fn decide(code: &Code, caller: &Caller, owner: &str, b: &Value, approve: bool) -> Result<StatusCode> {
+fn decide(code: &Code, caller: &Caller, owner: &str, b: &Value, approve: bool) -> Result<Response> {
     let o = manageable(code, caller, owner)?;
+    if let Err(r) = guessing(code, caller) {
+        return Ok(*r);
+    }
     let user_code = b.get("user_code").and_then(Value::as_str).map(normalize_user_code).filter(|s| !s.is_empty()).ok_or_else(|| Error::Invalid("user_code is required".into()))?;
     let name = match b.get("name") {
         None | Some(Value::Null) => None,
         v => Some(machine_name(v, "machine")?),
     };
-    if !store::decide_login(code.db.sql(), &user_code, &o.id, approve, name.as_deref())? {
+    let by = caller.identity().unwrap_or_else(|| "someone".into());
+    let d = store::Decision { kind: store::LoginKind::Machine, owner_id: &o.id, by: &by, approve, name: name.as_deref() };
+    if !store::decide_login(code.db.sql(), &user_code, &d)? {
+        guessed_wrong(code, caller);
         return Err(Error::NotFound(format!("login {user_code} (it may have expired)")));
     }
-    Ok(StatusCode::NO_CONTENT)
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 // ── machines ──

@@ -45,7 +45,12 @@ CREATE TABLE IF NOT EXISTS agent_logins (
     os TEXT,
     -- Who started it (`ip:<address>`, an IPv6 address's /64): pending logins are capped per
     -- client, and a full table makes room from the noisiest one.
-    client TEXT
+    client TEXT,
+    -- What it signs in: `machine` (`roll agent login`) or `ci_runner` (`roll ci runner login`).
+    -- Every read and decision is fenced on it: one kind's code never mints the other's token.
+    kind TEXT NOT NULL DEFAULT 'machine',
+    -- Who approved or denied it (their identity, never their token).
+    decided_by TEXT
 );
 CREATE TABLE IF NOT EXISTS agent_entities (
     owner_id TEXT NOT NULL,
@@ -316,6 +321,24 @@ pub struct LoginCaps {
 
 pub const LOGIN_CAPS: LoginCaps = LoginCaps { per_client: MAX_PENDING_PER_CLIENT, total: MAX_PENDING_LOGINS };
 
+/// What a device login signs in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoginKind {
+    /// An agent machine (`roll agent login`): a machine token (`rlm_…`).
+    Machine,
+    /// A CI runner (`roll ci runner login`, docs/code/ci-runners.md): a runner token (`rlci_…`).
+    CiRunner,
+}
+
+impl LoginKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LoginKind::Machine => "machine",
+            LoginKind::CiRunner => "ci_runner",
+        }
+    }
+}
+
 /// What a machine says about itself when it starts a login.
 pub struct LoginMachine<'a> {
     pub name: &'a str,
@@ -323,8 +346,10 @@ pub struct LoginMachine<'a> {
     pub os: Option<&'a str>,
 }
 
-/// Start a device login for `client` (who asked: [`super::api`]'s client key), within `caps`.
-pub fn create_login(db: &code_sql::Db, device_hash: &str, user_code: &str, m: &LoginMachine<'_>, client: &str, caps: LoginCaps) -> code_sql::Result<NewLogin> {
+/// Start a device login of `kind` for `client` (who asked: [`super::api`]'s client key), within
+/// `caps`. Both kinds count against one client's cap and the table's: a client can't wait on more
+/// logins by asking for the other kind.
+pub fn create_login(db: &code_sql::Db, device_hash: &str, user_code: &str, m: &LoginMachine<'_>, client: &str, caps: LoginCaps, kind: LoginKind) -> code_sql::Result<NewLogin> {
     let now = code_sql::now_ms();
     db.write(|c| {
         // Expired logins go here (anyone may start one, so they're bounded and swept).
@@ -357,19 +382,19 @@ pub fn create_login(db: &code_sql::Db, device_hash: &str, user_code: &str, m: &L
             }
         }
         let added = c.execute(
-            "INSERT INTO agent_logins (device_hash, user_code, status, name, created_at, expires_at, hostname, os, client) VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
-            params![device_hash, user_code, m.name, now, now + LOGIN_TTL_S * 1000, m.hostname, m.os, client],
+            "INSERT INTO agent_logins (device_hash, user_code, status, name, created_at, expires_at, hostname, os, client, kind) VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+            params![device_hash, user_code, m.name, now, now + LOGIN_TTL_S * 1000, m.hostname, m.os, client, kind.as_str()],
         )?;
         Ok(if added == 1 { NewLogin::Created } else { NewLogin::CodeTaken })
     })
 }
 
-/// A login still waiting for approval, by its user code.
-pub fn pending_login(db: &code_sql::Db, user_code: &str) -> code_sql::Result<Option<agent_proto::PendingLogin>> {
+/// A login of `kind` still waiting for approval, by its user code.
+pub fn pending_login(db: &code_sql::Db, user_code: &str, kind: LoginKind) -> code_sql::Result<Option<agent_proto::PendingLogin>> {
     let now = code_sql::now_ms();
     db.query_row(
-        "SELECT user_code, name, hostname, os, created_at, expires_at FROM agent_logins WHERE user_code = ? AND status = 'pending' AND expires_at >= ?",
-        params![user_code, now],
+        "SELECT user_code, name, hostname, os, created_at, expires_at FROM agent_logins WHERE user_code = ? AND status = 'pending' AND expires_at >= ? AND kind = ?",
+        params![user_code, now, kind.as_str()],
         |r| {
             Ok(agent_proto::PendingLogin {
                 user_code: r.get(0)?,
@@ -384,23 +409,92 @@ pub fn pending_login(db: &code_sql::Db, user_code: &str) -> code_sql::Result<Opt
     .optional()
 }
 
-/// Approve (`owner_id` set) or deny a pending login by its user code. False if there's no such
-/// pending login.
-pub fn decide_login(db: &code_sql::Db, user_code: &str, owner_id: &str, approve: bool, name: Option<&str>) -> code_sql::Result<bool> {
+/// A pending login's decision: who made it, for which owner, and (approving) the name it gets.
+pub struct Decision<'a> {
+    pub kind: LoginKind,
+    pub owner_id: &'a str,
+    pub by: &'a str,
+    pub approve: bool,
+    pub name: Option<&'a str>,
+}
+
+/// Approve (`owner_id` set) or deny a pending login of `d.kind` by its user code. False if there's
+/// no such pending login.
+pub fn decide_login(db: &code_sql::Db, user_code: &str, d: &Decision<'_>) -> code_sql::Result<bool> {
+    let now = code_sql::now_ms();
+    let status = if d.approve { "approved" } else { "denied" };
+    let name = if d.approve { d.name } else { None };
+    let n = db.execute(
+        "UPDATE agent_logins SET status = ?, owner_id = ?, decided_by = ?, name = COALESCE(?, name) WHERE user_code = ? AND status = 'pending' AND expires_at >= ? AND kind = ?",
+        params![status, d.owner_id, d.by, name, user_code, now, d.kind.as_str()],
+    )?;
+    Ok(n == 1)
+}
+
+/// An approved login, as it's taken: what the token is minted for.
+pub struct Approved {
+    pub owner_id: String,
+    /// The owner's name, read in the same write.
+    pub owner: String,
+    pub name: String,
+    pub decided_by: String,
+}
+
+/// What taking a login found ([`take_login`]).
+pub enum Taken<T> {
+    Pending,
+    /// Approved, and what `mint` made of it.
+    Approved(T),
+    /// Approved, but `mint` couldn't make it (the owner's limit, a name taken since): the reason.
+    Refused(&'static str),
+    Denied,
+    Expired,
+}
+
+/// A device login's row, as [`take_login`] reads it.
+struct LoginRow {
+    status: String,
+    name: String,
+    owner_id: Option<String>,
+    expires_at: i64,
+    decided_by: Option<String>,
+}
+
+/// A login of `kind` by its device code, in one write: still pending, or (decided) gone after
+/// this, so its token is minted once. `mint` makes what an approved one signs in, in that same
+/// write (it only touches the database; `Err` with a reason when it can't, which ends the login).
+pub fn take_login<T>(db: &code_sql::Db, device_hash: &str, kind: LoginKind, mint: impl Fn(&Conn<'_>, &Approved) -> code_sql::Result<Result<T, &'static str>>) -> code_sql::Result<Taken<T>> {
     let now = code_sql::now_ms();
     db.write(|c| {
-        let n = if approve {
-            c.execute(
-                "UPDATE agent_logins SET status = 'approved', owner_id = ?, name = COALESCE(?, name) WHERE user_code = ? AND status = 'pending' AND expires_at >= ?",
-                params![owner_id, name, user_code, now],
-            )?
-        } else {
-            c.execute(
-                "UPDATE agent_logins SET status = 'denied', owner_id = ? WHERE user_code = ? AND status = 'pending' AND expires_at >= ?",
-                params![owner_id, user_code, now],
-            )?
-        };
-        Ok(n == 1)
+        let found = c
+            .query_row("SELECT status, name, owner_id, expires_at, decided_by FROM agent_logins WHERE device_hash = ? AND kind = ?", params![device_hash, kind.as_str()], |r| {
+                Ok(LoginRow { status: r.get(0)?, name: r.get(1)?, owner_id: r.get(2)?, expires_at: r.get(3)?, decided_by: r.get(4)? })
+            })
+            .optional()?;
+        let Some(LoginRow { status, name, owner_id, expires_at, decided_by }) = found else { return Ok(Taken::Expired) };
+        match status.as_str() {
+            "approved" => {
+                let owner_id = owner_id.unwrap_or_default();
+                c.execute("DELETE FROM agent_logins WHERE device_hash = ?", [device_hash])?;
+                let Some(owner) = c.query_row("SELECT name FROM owners WHERE id = ?", [&owner_id], |r| r.get::<_, String>(0)).optional()? else {
+                    return Ok(Taken::Expired);
+                };
+                let a = Approved { owner_id, owner, name, decided_by: decided_by.unwrap_or_else(|| "someone".into()) };
+                Ok(match mint(c, &a)? {
+                    Ok(t) => Taken::Approved(t),
+                    Err(why) => Taken::Refused(why),
+                })
+            }
+            "denied" => {
+                c.execute("DELETE FROM agent_logins WHERE device_hash = ?", [device_hash])?;
+                Ok(Taken::Denied)
+            }
+            _ if expires_at < now => {
+                c.execute("DELETE FROM agent_logins WHERE device_hash = ?", [device_hash])?;
+                Ok(Taken::Expired)
+            }
+            _ => Ok(Taken::Pending),
+        }
     })
 }
 
@@ -408,40 +502,23 @@ pub fn decide_login(db: &code_sql::Db, user_code: &str, owner_id: &str, approve:
 /// (made by the caller) and is gone after: the token is handed out once.
 pub fn poll_login(db: &code_sql::Db, device_hash: &str, machine_id: &str, token_hash: &str) -> code_sql::Result<(LoginPoll, Option<MachineRow>)> {
     let now = code_sql::now_ms();
-    db.write(|c| {
-        let found: Option<(String, String, Option<String>, i64)> = c
-            .query_row("SELECT status, name, owner_id, expires_at FROM agent_logins WHERE device_hash = ?", [device_hash], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-            })
-            .optional()?;
-        let Some((status, name, owner_id, expires_at)) = found else { return Ok((LoginPoll::Expired, None)) };
-        match status.as_str() {
-            "approved" => {
-                let owner_id = owner_id.unwrap_or_default();
-                c.execute("DELETE FROM agent_logins WHERE device_hash = ?", [device_hash])?;
-                let Some(owner) = c.query_row("SELECT name FROM owners WHERE id = ?", [&owner_id], |r| r.get::<_, String>(0)).optional()? else {
-                    return Ok((LoginPoll::Expired, None));
-                };
-                match insert_machine(c, machine_id, &owner_id, &name, token_hash, now)? {
-                    Some(m) => Ok((LoginPoll::Approved { token: String::new(), machine: MachineId(machine_id.into()), owner }, Some(m))),
-                    None => Ok((LoginPoll::Denied, None)),
-                }
-            }
-            "denied" => {
-                c.execute("DELETE FROM agent_logins WHERE device_hash = ?", [device_hash])?;
-                Ok((LoginPoll::Denied, None))
-            }
-            _ if expires_at < now => {
-                c.execute("DELETE FROM agent_logins WHERE device_hash = ?", [device_hash])?;
-                Ok((LoginPoll::Expired, None))
-            }
-            _ => Ok((LoginPoll::Pending, None)),
-        }
+    let taken = take_login(db, device_hash, LoginKind::Machine, |c, a| Ok(insert_machine(c, machine_id, &a.owner_id, &a.name, token_hash, now)?.map(|m| (m, a.owner.clone())).ok_or("limit")))?;
+    Ok(match taken {
+        Taken::Approved((m, owner)) => (LoginPoll::Approved { token: String::new(), machine: MachineId(machine_id.into()), owner }, Some(m)),
+        Taken::Pending => (LoginPoll::Pending, None),
+        Taken::Expired => (LoginPoll::Expired, None),
+        Taken::Denied | Taken::Refused(_) => (LoginPoll::Denied, None),
     })
 }
 
-pub fn login_response(device_code: String, user_code: String, web_url: &str) -> DeviceLogin {
-    let verification_uri = format!("{}/app/agents/connect?code={user_code}", web_url.trim_end_matches('/'));
+pub fn login_response(device_code: String, user_code: String, web_url: &str, kind: LoginKind) -> DeviceLogin {
+    // The one confirmation page; `for` says which kind it confirms (a code typed in by hand is
+    // looked up as either).
+    let hint = match kind {
+        LoginKind::Machine => "",
+        LoginKind::CiRunner => "&for=ci-runner",
+    };
+    let verification_uri = format!("{}/app/agents/connect?code={user_code}{hint}", web_url.trim_end_matches('/'));
     DeviceLogin { device_code, user_code, verification_uri, interval: LOGIN_INTERVAL_S, expires_in: LOGIN_TTL_S as u32 }
 }
 

@@ -34,6 +34,19 @@ describe("ConnectAgents", () => {
     expect(screen.getByRole("link", { name: "Open your agents" })).toHaveAttribute("href", "#agents");
   });
 
+  it("registers a CI runner from its code, saying what the machine is given", async () => {
+    api.ciRunnerLogin.mockResolvedValue({ user_code: "BCDF-GHJK", name: "build-box", hostname: "bb1", os: "linux", created_at: 0, expires_at: 900_000 });
+    api.approveCiRunnerLogin.mockResolvedValue(null);
+    render(<ConnectAgents code="BCDF-GHJK" kind="runner" />);
+    expect(await screen.findByText("Register build-box (bb1, Linux) as a CI runner?")).toBeInTheDocument();
+    expect(agents.pendingLogin).not.toHaveBeenCalled();
+    expect(screen.getByText(/receive the secret values of the secrets environments/)).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole("combobox", { name: "Owner" })).toHaveTextContent("acme"));
+    await userEvent.click(screen.getByRole("button", { name: "Register runner" }));
+    expect(api.approveCiRunnerLogin).toHaveBeenCalledWith("acme", "BCDF-GHJK", undefined);
+    expect(await screen.findByText("Registered")).toBeInTheDocument();
+  });
+
   it("mints a machine token and shows it once", async () => {
     agents.addMachine.mockResolvedValue({
       machine: { id: "mch_1", name: "build-box", online: false, info: null, sandbox: null, created_at: 0, last_seen: null },

@@ -263,6 +263,9 @@ fn owner_writes() -> Vec<(&'static str, String)> {
         ("PUT", "/v1/code/owners/acme/hosts/hc_x".into()),
         ("POST", "/v1/code/owners/acme/ci/runners".into()),
         ("DELETE", "/v1/code/owners/acme/ci/runners/run_x".into()),
+        ("GET", "/v1/code/owners/acme/ci/runners/login/BCDF-GHJK".into()),
+        ("POST", "/v1/code/owners/acme/ci/runners/login/approve".into()),
+        ("POST", "/v1/code/owners/acme/ci/runners/login/deny".into()),
     ]
 }
 
@@ -359,6 +362,11 @@ async fn every_repo_route_follows_the_auth_matrix() {
         }
         assert_eq!(call(a, "GET", "/v1/code/ci/jobs/cij_x/1/tree", None, token).await, UNAUTHORIZED, "{who}: tree");
     }
+    // `roll ci runner login`'s own codes: no caller needed, whatever token comes along.
+    for (who, token) in [("anonymous", None), ("unknown token", Some("hunter2")), ("agent", agent)] {
+        assert_eq!(call(a, "POST", "/v1/code/ci/runners/login", Some(&json!({ "name": "box" })), token).await, OK, "{who}");
+        assert_eq!(call(a, "POST", "/v1/code/ci/runners/login/poll", Some(&json!({ "device_code": "rld_x" })), token).await, OK, "{who}");
+    }
     // What the owner's CI runs cost: those who manage it.
     for (who, token, want) in [("admin", Some(ADMIN), OK), ("owner", acme, OK), ("agent", agent, FORBIDDEN), ("another owner", other, FORBIDDEN), ("anonymous", None, UNAUTHORIZED)] {
         assert_eq!(call(a, "GET", "/v1/code/owners/acme/ci/usage", None, token).await, want, "{who}");
@@ -413,6 +421,7 @@ async fn bad_tokens_are_401_on_every_route() {
         ("GET", "/v1/code/github/installations".into()),
         ("GET", "/v1/code/owners/acme/ci/usage".into()),
         ("GET", "/v1/code/owners/acme/ci/runners".into()),
+        ("GET", "/v1/code/owners/acme/ci/runners/login/BCDF-GHJK".into()),
     ]);
     for token in ["rlc_0000", "rla_0000", "hunter2", w.revoked.as_str()] {
         for (method, path) in &routes {

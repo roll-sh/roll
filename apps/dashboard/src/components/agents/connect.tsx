@@ -1,5 +1,5 @@
 import { HorizonMark, RollMark } from "@roll/brand";
-import { Check, KeyRound, Laptop } from "lucide-react";
+import { Check, KeyRound, Laptop, Server } from "lucide-react";
 import { useEffect, useState } from "react";
 import { agentsApi, type MintedMachine, type PendingLogin } from "@/lib/agents-api";
 import { ApiError, codeApi, type Owner } from "@/lib/code-api";
@@ -58,54 +58,100 @@ function useOwners() {
   return { owners, error };
 }
 
+/** What a device login signs in: an agent machine (`roll agent login`) or a CI runner
+ *  (`roll ci runner login`, which opens this page with `&for=ci-runner`). */
+export type LoginKind = "machine" | "runner";
+
+/** Each kind's lookup, decision and words: one page confirms both. */
+const KINDS = {
+  machine: {
+    pending: (owner: string, code: string): Promise<PendingLogin> => agentsApi.pendingLogin(owner, code),
+    approve: (owner: string, code: string, name?: string) => agentsApi.approveLogin(owner, code, name),
+    deny: (owner: string, code: string) => agentsApi.denyLogin(owner, code),
+    command: "roll agent login",
+  },
+  runner: {
+    pending: async (owner: string, code: string): Promise<PendingLogin> => {
+      const p = await codeApi.ciRunnerLogin(owner, code);
+      return { ...p, hostname: p.hostname ?? null, os: p.os ?? null };
+    },
+    approve: async (owner: string, code: string, name?: string) => {
+      await codeApi.approveCiRunnerLogin(owner, code, name);
+    },
+    deny: async (owner: string, code: string) => {
+      await codeApi.denyCiRunnerLogin(owner, code);
+    },
+    command: "roll ci runner login",
+  },
+} as const;
+
+/** The pending login a code is, of either kind: the hinted kind first. `null` when neither is
+ *  waiting with it (a 404 from both); other failures throw. */
+async function findLogin(owner: string, code: string, hint?: LoginKind): Promise<{ kind: LoginKind; pending: PendingLogin } | null> {
+  const order: LoginKind[] = hint === "runner" ? ["runner", "machine"] : ["machine", "runner"];
+  for (const kind of order) {
+    try {
+      return { kind, pending: await KINDS[kind].pending(owner, code) };
+    } catch (e) {
+      if (!(e instanceof ApiError && e.status === 404)) throw e;
+    }
+  }
+  return null;
+}
+
 /**
- * `/app/agents/connect`: approve a device login (`roll agent login` opens this page with
- * `?code=`), or add a machine: the install steps, a code typed in by hand, or a token minted here.
+ * `/app/agents/connect`: approve a device login (`roll agent login` and `roll ci runner login`
+ * open this page with `?code=`), or add a machine: the install steps, a code typed in by hand, or
+ * a token minted here.
  */
-export function ConnectAgents({ code }: { code?: string }) {
+export function ConnectAgents({ code, kind }: { code?: string; kind?: LoginKind }) {
   return (
     <div className="mx-auto max-w-2xl space-y-6">
       <div className="flex items-center gap-3">
         <HorizonMark size={28} />
-        <h1 className="text-2xl font-semibold tracking-[-0.045em]">{code ? "Connect a machine" : "Add a machine"}</h1>
+        <h1 className="text-2xl font-semibold tracking-[-0.045em]">{code ? (kind === "runner" ? "Register a CI runner" : "Connect a machine") : "Add a machine"}</h1>
       </div>
-      {code ? <Approve code={code} /> : <AddMachine />}
+      {code ? <Approve code={code} hint={kind} /> : <AddMachine />}
     </div>
   );
 }
 
-function Approve({ code }: { code: string }) {
+function Approve({ code, hint }: { code: string; hint?: LoginKind }) {
   const { owners, error: ownersError } = useOwners();
   const [owner, setOwner] = useState<string>("");
   const [name, setName] = useState("");
   const [state, setState] = useState<"ready" | "approving" | "approved" | "denied" | "gone">("ready");
   const [error, setError] = useState<string | null>(null);
-  // Which machine asks, looked up before anyone approves (null while it loads, or if it can't be).
-  const [pending, setPending] = useState<PendingLogin | null>(null);
+  // Which machine asks, and what for, looked up before anyone approves (null while it loads, or
+  // if it can't be).
+  const [found, setFound] = useState<{ kind: LoginKind; pending: PendingLogin } | null>(null);
+  const kind: LoginKind = found?.kind ?? hint ?? "machine";
+  const pending = found?.pending ?? null;
   useEffect(() => {
     if (owners?.length && !owner) setOwner(owners[0]);
   }, [owners, owner]);
   useEffect(() => {
     if (!owner) return;
     let live = true;
-    agentsApi
-      .pendingLogin(owner, code)
-      .then((p) => live && setPending(p))
-      .catch((e: unknown) => {
-        // 404: nothing is waiting with this code; other failures leave the approval as it was.
-        if (live && e instanceof ApiError && e.status === 404) setState("gone");
-      });
+    findLogin(owner, code, hint)
+      .then((f) => {
+        if (!live) return;
+        // Nothing is waiting with this code; other failures leave the approval as it was.
+        if (f) setFound(f);
+        else setState("gone");
+      })
+      .catch(() => {});
     return () => {
       live = false;
     };
-  }, [owner, code]);
+  }, [owner, code, hint]);
 
   const act = async (approve: boolean) => {
     setState(approve ? "approving" : "ready");
     setError(null);
     try {
-      if (approve) await agentsApi.approveLogin(owner, code, name.trim() || undefined);
-      else await agentsApi.denyLogin(owner, code);
+      if (approve) await KINDS[kind].approve(owner, code, name.trim() || undefined);
+      else await KINDS[kind].deny(owner, code);
       setState(approve ? "approved" : "denied");
     } catch (e) {
       // 404: no login is waiting with this code (it expired, or was used).
@@ -121,8 +167,25 @@ function Approve({ code }: { code: string }) {
     return (
       <Panel title="This code isn't waiting any more">
         <p className="px-5 py-4 text-[13px] text-muted">
-          It expired or was already used. Run <code className="font-mono text-fg">roll agent login</code> again on the machine.
+          It expired or was already used. Run <code className="font-mono text-fg">{KINDS[kind].command}</code> again on the machine.
         </p>
+      </Panel>
+    );
+  if (state === "approved" && kind === "runner")
+    return (
+      <Panel title="Registered">
+        <div className="flex items-center gap-4 px-5 py-5">
+          <RollMark size={56} state="success" />
+          <div className="space-y-2 text-[13px]">
+            <p>
+              The machine is one of <span className="font-mono">{owner}</span>&apos;s CI runners. <code className="font-mono">roll ci runner login</code> saved its token
+              there; start it with <code className="font-mono">roll ci runner up --token-file …</code>.
+            </p>
+            <p className="text-muted">
+              It runs nothing until a repository enables it: <code className="font-mono">roll ci runner enable {owner}/&lt;repo&gt; {name.trim() || pending?.name || "<runner>"}</code>
+            </p>
+          </div>
+        </div>
       </Panel>
     );
   if (state === "approved")
@@ -145,21 +208,38 @@ function Approve({ code }: { code: string }) {
   if (state === "denied")
     return (
       <Panel title="Denied">
-        <p className="px-5 py-4 text-[13px] text-muted">The machine wasn&apos;t connected. Its login fails right away.</p>
+        <p className="px-5 py-4 text-[13px] text-muted">{kind === "runner" ? "The runner wasn't registered." : "The machine wasn't connected."} Its login fails right away.</p>
       </Panel>
     );
 
   return (
-    <Panel title={pending ? `Approve ${machineLabel(pending)}?` : "A machine wants to connect"}>
+    <Panel
+      title={
+        kind === "runner"
+          ? pending
+            ? `Register ${machineLabel(pending)} as a CI runner?`
+            : "A machine wants to be a CI runner"
+          : pending
+            ? `Approve ${machineLabel(pending)}?`
+            : "A machine wants to connect"
+      }
+    >
       <div className="space-y-4 px-5 py-4">
         <div className="flex items-center gap-3">
-          <Laptop className="size-5 text-muted" />
+          {kind === "runner" ? <Server className="size-5 text-muted" /> : <Laptop className="size-5 text-muted" />}
           <p className="text-[13px] text-muted">
-            Check that this code matches the one <code className="font-mono">roll agent login</code> printed.
+            Check that this code matches the one <code className="font-mono">{KINDS[kind].command}</code> printed.
           </p>
           <span className="ml-auto shrink-0 rounded-lg border border-line px-3 py-1.5 font-mono text-[15px] tracking-[0.12em]">{code}</span>
         </div>
-        <p className="text-[13px] text-muted">The machine runs agents for the owner you pick, with that owner&apos;s projects and threads.</p>
+        {kind === "runner" ? (
+          <p className="text-[13px] text-muted">
+            It becomes one of the owner&apos;s CI runners. It will run the checks of the owner&apos;s repositories that enable it, with their code, and receive the secret
+            values of the secrets environments those repositories let it receive. Approve only a machine dedicated to CI that you trust with that code and those values.
+          </p>
+        ) : (
+          <p className="text-[13px] text-muted">The machine runs agents for the owner you pick, with that owner&apos;s projects and threads.</p>
+        )}
         <div className="grid gap-3 sm:grid-cols-2">
           <label className="block space-y-1">
             <span className="text-[12px] text-subtle">Owner</span>
@@ -171,14 +251,20 @@ function Approve({ code }: { code: string }) {
               value={name}
               onChange={(e) => setName(e.target.value)}
               placeholder={pending?.name ?? "its hostname"}
-              aria-label="Machine name"
+              aria-label={kind === "runner" ? "Runner name" : "Machine name"}
               className={`${input} w-full`}
             />
           </label>
         </div>
         <div className="flex gap-2">
           <button className={primary} disabled={!owner || state !== "ready"} onClick={() => void act(true)}>
-            {state === "approving" ? <span className="shimmer">Connecting…</span> : "Connect machine"}
+            {state === "approving" ? (
+              <span className="shimmer">{kind === "runner" ? "Registering…" : "Connecting…"}</span>
+            ) : kind === "runner" ? (
+              "Register runner"
+            ) : (
+              "Connect machine"
+            )}
           </button>
           <button className={btn} disabled={!owner || state !== "ready"} onClick={() => void act(false)}>
             Deny

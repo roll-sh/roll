@@ -76,6 +76,9 @@ pub enum CiCmd {
 /// `roll code ci runner …` (docs/code/ci-runners.md).
 #[derive(Subcommand)]
 pub enum RunnerCmd {
+    /// Register this machine as a runner with a code someone who manages the owner confirms in
+    /// the dashboard; its token goes into a new 0600 file for `up --token-file`.
+    Login(super::runner::Login),
     /// Register a runner for an owner and print its token, once (those who manage the owner).
     Add {
         owner: String,
@@ -503,6 +506,7 @@ async fn runner(c: &Client<'_>, json_out: bool, cmd: RunnerCmd) -> anyhow::Resul
             }
             v
         }
+        RunnerCmd::Login(l) => return super::runner::login(&c.api.base, json_out, l).await,
         RunnerCmd::Up(up) => return super::runner::up(&c.api.base, up).await,
         RunnerCmd::Status(t) => return super::runner::status(&c.api.base, json_out, t).await,
     };

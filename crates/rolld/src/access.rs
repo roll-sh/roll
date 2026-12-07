@@ -560,8 +560,11 @@ pub fn chat(access: &Arc<Access>, code: &Arc<code_control::Code>) {
 }
 
 /// Leaked tokens: roll code reads what lands for roll grant secrets, and each live one is
-/// revoked (docs/permissions.md, "Leaked tokens").
+/// revoked (docs/permissions.md, "Leaked tokens"). roll CI's runner tokens (`rlci_`) are roll
+/// code's own: found the same way, the runner revoked by roll code.
 pub fn leaks(access: &Arc<Access>, code: &Arc<code_control::Code>) {
+    let c = code.clone();
+    access.on_leaked("rlci_", move |secret, why| c.revoke_leaked_runner(secret, why));
     let a = access.clone();
     code.on_leaked_secrets(Arc::new(move |text: String, at: String| {
         let found = roll_access::find_secrets(&text);

@@ -739,6 +739,19 @@ export interface CiRunner {
   repos: string[];
 }
 
+/** A `roll ci runner login` waiting for someone who manages the owner to confirm it: which machine
+ *  asks (`GET …/ci/runners/login/{code}`). */
+export interface CiRunnerLogin {
+  user_code: string;
+  /** The runner's name it asked for (`--name`, or its hostname). */
+  name: string;
+  hostname?: string | null;
+  /** `macos`, `linux`, … */
+  os?: string | null;
+  created_at: number;
+  expires_at: number;
+}
+
 /** The runners a repo's checks go to (`GET …/ci/runners`). */
 export interface RepoRunners {
   repo: string;
@@ -1962,6 +1975,14 @@ export function createCodeApi(
     ciRunners: (owner: string) => call<{ runners: CiRunner[] }>("GET", `/v1/code/owners/${enc(owner)}/ci/runners`),
     /** Those who manage the owner: register a runner; its token is answered once. */
     addCiRunner: (owner: string, name: string) => call<{ runner: CiRunner; token: string }>("POST", `/v1/code/owners/${enc(owner)}/ci/runners`, { name }),
+    /** Those who manage the owner: which machine a pending `roll ci runner login` is (404: none is
+     *  waiting with the code). */
+    ciRunnerLogin: (owner: string, userCode: string) => call<CiRunnerLogin>("GET", `/v1/code/owners/${enc(owner)}/ci/runners/login/${enc(userCode)}`),
+    /** Those who manage the owner: register the machine as one of its runners (`name` renames it). */
+    approveCiRunnerLogin: (owner: string, userCode: string, name?: string) =>
+      call<null>("POST", `/v1/code/owners/${enc(owner)}/ci/runners/login/approve`, { user_code: userCode, ...(name ? { name } : {}) }),
+    /** Those who manage the owner: the machine's login fails. */
+    denyCiRunnerLogin: (owner: string, userCode: string) => call<null>("POST", `/v1/code/owners/${enc(owner)}/ci/runners/login/deny`, { user_code: userCode }),
     /** Those who manage the owner: revoke a runner (its token, link and passes). */
     revokeCiRunner: (owner: string, runner: string) => call<null>("DELETE", `/v1/code/owners/${enc(owner)}/ci/runners/${enc(runner)}`),
     /** The repo's writers: the runners its checks go to. */
