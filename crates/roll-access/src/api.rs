@@ -511,7 +511,9 @@ impl ListFilter {
                 .collect::<crate::Result<Vec<_>>>()?,
         };
         // A pasted secret is never sent here: the caller turns it into its hint first.
-        if [&self.hint, &self.q].into_iter().flatten().any(|t| !crate::find_secrets(t).is_empty()) {
+        // A cut-off paste, or one whose checksum fails, is still most of a secret: refuse any run of 12
+        // or more key characters after a prefix (a hint is `rlt_…a1b2`, so never matches).
+        if [&self.hint, &self.q].into_iter().flatten().any(|t| !crate::find_secrets(t).is_empty() || secret_fragment(t)) {
             return Err(Error::BadRequest("send a token's hint (rlt_…a1b2), never the token".into()));
         }
         Ok(crate::store::ListQuery {
@@ -2126,6 +2128,14 @@ async fn client(State(a): S, ext: Extensions, Path(id): Path<String>) -> crate::
     Ok(Json(out))
 }
 
+/// Whether `text` holds a prefix of roll's secrets followed by 12 or more key characters: most of a
+/// secret even when it's cut off or its checksum fails, so never sent as a search.
+fn secret_fragment(text: &str) -> bool {
+    crate::SECRET_PREFIXES.iter().any(|p| {
+        text.match_indices(p).any(|(i, _)| text[i + p.len()..].chars().take_while(|c| c.is_ascii_alphanumeric()).count() >= 12)
+    })
+}
+
 #[cfg(test)]
 mod csv_tests {
     /// A spreadsheet opens it safely: a name that would be a formula is text, and commas and quotes
@@ -2165,3 +2175,4 @@ mod csv_tests {
         assert!(row2.lines().nth(1).unwrap().contains("\"x; '=HYPERLINK(1)|'@a\""), "{row2}");
     }
 }
+

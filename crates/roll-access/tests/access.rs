@@ -3836,6 +3836,8 @@ async fn the_token_list_pages_and_searches_on_the_server() {
     let hint = roll_access::store::hint(&secret);
     assert_eq!(found(&format!("hint={}", url::form_urlencoded::byte_serialize(hint.as_bytes()).collect::<String>())).await, vec![hers.id.clone()]);
     assert_eq!(d.call(OPERATOR, Method::GET, &format!("/v1/access/tokens?hint={secret}"), None).await.0, StatusCode::BAD_REQUEST, "never the token itself");
+    let cut = &secret[..secret.len() - 6];
+    assert_eq!(d.call(OPERATOR, Method::GET, &format!("/v1/access/tokens?q=ROLL_TOKEN%3D{cut}"), None).await.0, StatusCode::BAD_REQUEST, "nor most of it");
     assert_eq!(found("q=BULK-119").await.len(), 11, "bulk-119 and bulk-1190 to 1199");
     // By state: one revoked, the rest live.
     d.call(OPERATOR, Method::DELETE, &format!("/v1/access/tokens/{}", hers.id), None).await;
