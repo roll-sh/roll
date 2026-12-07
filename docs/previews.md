@@ -5615,11 +5615,30 @@ seeks the replay (#2079); and a flow's failed step or failed check as its own re
 change through the visual review unless main fails the same way, with each flow replayed once
 (#2092).
 
-1. **A twenty-seventh review**: everything since the twenty-sixth (#2035 on), and the product
-   against the same competitors.
-2. **Fonts that weren't inlined and pictures over 256 KiB in replays** still show as the page's
+Ranked again on 2026-12-07, after a twenty-seventh review of #2035, #2068, #2079 and #2092, and
+the product against the same competitors. It found no way past the copies' lockdown, the sessions
+list's access or the assertions, and no wrong "broken on main". It found four medium bugs and two
+low ones, all fixed (#2110): a flows copy left by a crash never found for Redis, NoSQL, buckets or
+search (reused dirty, or a bucket's teardown stuck); a project at its flow limits losing
+checkpoints that then read as passed; an acceptance carried onto a checkpoint whose flow now
+fails; one browser error ending the whole screenshot run; flows' given values not masked, and
+given to a fork's preview; and the sessions search unsealing a whole project per request. The
+end-to-end run's `/__roll/pass` hop, reported against a dashboard origin, was the script's own
+first page load (#2102).
+
+1. **Retrying a flaky flow before it holds**: a failure only the change's cold copy hits (its 20 s
+   were up) holds the change today. Meticulous replays recorded responses, so its runs are
+   deterministic; a retry, or a timing failure told apart from a step that can't run, would do.
+2. **More flows, checkpoints and browsers**: 5 flows and 15 checkpoints, Chromium only, the first
+   service only (Meticulous: hundreds of sessions; Chromatic and Percy: several browsers).
+3. **A session's console and its full network waterfall** (PostHog, LogRocket): today its timeline
+   holds errors and failed or slow requests, and search doesn't reach request paths.
+4. **Sessions filtered by what people did** ("clicked #pay", "visited /checkout then errored"),
+   as PostHog's event filters and LogRocket do; today by person, page and why.
+5. **A link to a session at a moment** (LogRocket, PostHog); today only a note can point at one.
+6. **Fonts that weren't inlined and pictures over 256 KiB in replays** still show as the page's
    fallback and grey boxes.
-3. **Sessions on roll apps' `pv-…` previews**: apps' hosts keep note recordings, not sessions
+7. **Sessions on roll apps' `pv-…` previews**: apps' hosts keep note recordings, not sessions
    without a note.
 
 Blocked on other threads or unowned:
