@@ -1608,7 +1608,7 @@ pub async fn start(
         // there: a URL a tenant wrote never makes the node relay anything else.
         None => (
             Arc::new(apps_control::runtime::docker::Docker::new(home.join("apps").join("scratch")).with_link_ports(link_ports(listeners)).with_networks(a.networks)),
-            Arc::new(apps_control::runtime::docker::DockerBuilder::new(a.builds.max(1))),
+            Arc::new(apps_control::runtime::docker::DockerBuilder::new(a.builds.max(1)).with_layouts(apps_control::runtime::docker::layouts_beside(&home.join("apps").join("scratch")))),
         ),
     };
     let on_docker = runtime.name() == "docker";

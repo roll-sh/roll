@@ -2936,6 +2936,26 @@ impl apps_control::integrations::SecretSource for ForApps {
         .await?
     }
 
+    /// A moved service's link keys out of its folder in a project it left, as whoever made or
+    /// offered the move (`Secrets::delete_keys_as_maker`: their rights checked now, audited as
+    /// `apps:move:<id>` acting for them), their issued credentials ending at once. Unlike a folder
+    /// write, this doesn't ask whether the project still stands for the service (after a transfer
+    /// it doesn't): it deletes only, in the maker's own project at their own rights, and only keys
+    /// roll apps listed as its links' there.
+    async fn delete_keys_as_maker(&self, maker: &str, project: &str, env: &str, service: &str, keys: Vec<String>) -> anyhow::Result<Result<usize, String>> {
+        let (secrets, _) = self.0.get().cloned().ok_or_else(|| anyhow::anyhow!("roll secrets is starting: try again in a moment"))?;
+        let (maker, project, env, service) = (maker.to_string(), project.to_string(), env.to_string(), service.to_string());
+        tokio::task::spawn_blocking(move || {
+            let folder = apps_control::model::service_folder(&service);
+            match secrets.delete_keys_as_maker(&project, &env, &folder, &keys, &maker, &format!("apps:move:{service}"), true) {
+                Ok(Ok(n)) => Ok(Ok(n)),
+                Ok(Err(kept)) => Ok(Err(format!("{}: {}", kept.name(), kept.why()))),
+                Err(e) => Err(anyhow::anyhow!("{e}")),
+            }
+        })
+        .await?
+    }
+
     /// The service's folder in each of the project's environments that has one, deleted through
     /// roll secrets' folder delete as `who`: the asker's grant (`caller_of`), or whoever deleted
     /// the service at their rights now (`Secrets::delete_folder_as_maker`, audited as the purge

@@ -2956,12 +2956,26 @@ impl Store {
                 },
             })
             .collect();
+        // A flow's checkpoint: how main's replay of the same steps went there, at the merge base,
+        // else at main's latest run (a flow edited since the change branched is replayed by main
+        // at once: whether it fails there too is what says a failure isn't the change's).
+        let latest = if at.is_some() && ours.pages.keys().any(|p| crate::flows::flow_entry(p).is_some() && unlike(p).is_some()) { self.latest_shots(base)? } else { None };
+        let flow_main = |path: &str| -> Option<Option<crate::flows::FlowFailure>> {
+            let now = report(&ours.page_reports, path)?.flow?;
+            [Some(&theirs), latest.as_ref()].into_iter().flatten().find_map(|main| {
+                let r = report(&main.page_reports, path).filter(|r| r.flow.as_deref() == Some(now.as_str()) && main.pages.contains_key(path))?;
+                Some(crate::flows::FlowFailure::of(&r))
+            })
+        };
         // Each other page's checks against main's page at the same path.
         let page_against: Vec<(String, Option<String>)> = ours
             .pages
             .keys()
             .map(|path| {
-                let against = report(&ours.page_reports, path).zip(report(&theirs.page_reports, path)).filter(|_| unlike(path).is_none()).map(|(a, b)| a.against(&b));
+                let mut against = report(&ours.page_reports, path).zip(report(&theirs.page_reports, path)).filter(|_| unlike(path).is_none()).map(|(a, b)| a.against(&b));
+                if let Some(main) = flow_main(path) {
+                    against.get_or_insert_with(Default::default).flow_main = Some(main);
+                }
                 (path.clone(), against.and_then(|a| serde_json::to_string(&a).ok()))
             })
             .collect();
@@ -3157,6 +3171,7 @@ impl Store {
                 against,
                 unstable: report.unstable,
                 step: report.step,
+                step_at: report.step_at,
                 step_ms: report.step_ms,
                 play: report.play,
                 play_error: report.play_error,
@@ -3243,7 +3258,8 @@ impl Store {
     /// After a screenshot: each page accepted at the head just before is accepted at this one when
     /// it looks exactly as it did there (Chromatic carries accepted baselines forward), so a push
     /// that changes nothing visible isn't reviewed again, and one that changes a page asks only
-    /// about that page. `true` when an acceptance moved.
+    /// about that page. A flow's checkpoint whose replay failed at this head is never carried: its
+    /// failure needs someone at this head. `true` when an acceptance moved.
     /// `threshold`: the project's `github.visual_threshold`; a page that changed less is as it was.
     pub fn carry_acceptance(&self, id: &str, threshold: f64) -> Result<bool> {
         let as_was = move |bp: Option<i64>| bp.is_some_and(|bp| bp as f64 / 100.0 <= threshold);
@@ -3258,8 +3274,14 @@ impl Store {
             if as_was(desktop) && (phone.is_none() || as_was(phone)) {
                 same.push(String::new());
             }
-            let pages: Vec<(String, Option<String>, Option<i64>)> = c.query("SELECT path, prev_head, change_bp FROM page_shots WHERE preview_id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-            same.extend(pages.into_iter().filter(|(_, h, bp)| h.as_deref() == Some(prev.as_str()) && as_was(*bp)).map(|(p, _, _)| p));
+            // (path, the head before, change, report)
+            type Page = (String, Option<String>, Option<i64>, Option<String>);
+            let pages: Vec<Page> =
+                c.query("SELECT path, prev_head, change_bp, report FROM page_shots WHERE preview_id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+            // Never onto a flow's checkpoint whose replay failed at this head: that failure is
+            // under review whatever its picture, until someone accepts it here.
+            let failed = |report: &Option<String>| report.as_deref().and_then(|r| serde_json::from_str::<crate::PageReport>(r).ok()).is_some_and(|r| crate::flows::FlowFailure::of(&r).is_some());
+            same.extend(pages.into_iter().filter(|(path, h, bp, report)| h.as_deref() == Some(prev.as_str()) && as_was(*bp) && !(crate::flows::flow_entry(path).is_some() && failed(report))).map(|(p, ..)| p));
             let mut moved = false;
             for path in same {
                 moved |= c.execute("UPDATE visual_page_accepts SET head = ? WHERE preview_id = ? AND path = ? AND head = ?", [head.as_str(), id, path.as_str(), prev.as_str()])? > 0;
@@ -3299,14 +3321,28 @@ impl Store {
                 let unstable = if path.is_empty() { first_unstable } else { pages.iter().any(|p| p.path == *path && p.unstable) };
                 // Its group, when another page under review shares it.
                 let group = sig_of(path).filter(|g| changed.iter().filter(|(q, _)| sig_of(q).as_ref() == Some(g)).count() > 1);
-                crate::PageReview { path: path.clone(), percent: *percent, by: a.as_ref().map(|(by, _)| by.clone()), at: a.map(|(_, at)| at), unstable, group, refused: refusal(path) }
+                crate::PageReview { path: path.clone(), percent: *percent, by: a.as_ref().map(|(by, _)| by.clone()), at: a.map(|(_, at)| at), unstable, group, refused: refusal(path), failed: None }
             })
             .collect();
+        // A flow that failed where main's same steps didn't: its checkpoint is under review for
+        // that, whatever its picture (a failure on main too is main's, and holds nothing).
+        let flows = crate::flows::results(pages);
+        for f in flows.iter().filter(|f| f.state == crate::flows::FlowState::Failed) {
+            let Some(path) = &f.page else { continue };
+            match reviews.iter_mut().find(|p| p.path == *path) {
+                Some(p) => p.failed = f.failed.clone(),
+                None => {
+                    let a = accepted(path);
+                    let percent = pages.iter().find(|p| p.path == *path).and_then(|p| p.base_percent).unwrap_or(0.0);
+                    reviews.push(crate::PageReview { path: path.clone(), percent, by: a.as_ref().map(|(by, _)| by.clone()), at: a.map(|(_, at)| at), unstable: false, group: None, refused: refusal(path), failed: f.failed.clone() });
+                }
+            }
+        }
         // The stories the change touched that this head's run didn't take: unseen, so under
         // review as one more entry (never carried to another head: each run leaves its own).
         if untaken > 0 {
             let a = accepted(crate::UNTAKEN_STORIES);
-            reviews.push(crate::PageReview { path: crate::UNTAKEN_STORIES.into(), percent: 0.0, by: a.as_ref().map(|(by, _)| by.clone()), at: a.map(|(_, at)| at), unstable: false, group: None, refused: refusal(crate::UNTAKEN_STORIES) });
+            reviews.push(crate::PageReview { path: crate::UNTAKEN_STORIES.into(), percent: 0.0, by: a.as_ref().map(|(by, _)| by.clone()), at: a.map(|(_, at)| at), unstable: false, group: None, refused: refusal(crate::UNTAKEN_STORIES), failed: None });
         }
         let percent = changed.iter().map(|(_, p)| *p).fold(0.0_f64, f64::max);
         // One page refused is the change's: it fails, whoever accepted the rest.
@@ -3327,7 +3363,7 @@ impl Store {
             None => (last.and_then(|p| p.by.clone()), last.and_then(|p| p.at)),
         };
         let reason = refused.map(|r| r.reason);
-        Ok(Some(crate::VisualReview { state, branch: base.branch.clone(), percent, by, at, required: rule == crate::settings::VisualReviewRule::Required, head: shot.unwrap_or_default(), pages: reviews, untaken, reason }))
+        Ok(Some(crate::VisualReview { state, branch: base.branch.clone(), percent, by, at, required: rule == crate::settings::VisualReviewRule::Required, head: shot.unwrap_or_default(), pages: reviews, untaken, reason, flows }))
     }
 
     /// Another page's screenshot (`previous`: the one before it).
@@ -4774,17 +4810,17 @@ impl Store {
     }
 
     /// A project's kept sessions that pass `f`, newest first (by time, then id), without their
-    /// recordings: every preview's, for the caller to keep those it reads. Bounded by the
-    /// sessions' own caps ([`crate::recording::PROJECT_SESSION_BYTES`] a project).
-    pub fn project_sessions(&self, project: &str, f: &SessionFilter) -> Result<Vec<ProjectSessionRow>> {
+    /// recordings, `limit` of them from `f.after` on: every preview's, for the caller to keep those
+    /// it reads.
+    pub fn project_sessions(&self, project: &str, f: &SessionFilter, limit: usize) -> Result<Vec<ProjectSessionRow>> {
         let (after_at, after_id) = f.after.clone().unwrap_or((i64::MAX, String::new()));
         let why_like = format!("%,{},%", f.why);
         Ok(self.db.read(|c| {
             c.query(
                 "SELECT preview_id, id, handle, service, path, why, ms, size, at, log FROM sessions WHERE project_id = ?1 AND at > ?2 AND at <= ?3 \
                  AND (?4 = '' OR handle = ?4) AND (?5 = '' OR path = ?5) AND (?6 = '' OR (?6 = 'sample' AND why = '') OR (',' || why || ',') LIKE ?7) \
-                 AND (at < ?8 OR (at = ?8 AND id < ?9)) ORDER BY at DESC, id DESC",
-                params![project, f.since, f.until.unwrap_or(i64::MAX), f.by, f.path, f.why, why_like, after_at, after_id],
+                 AND (at < ?8 OR (at = ?8 AND id < ?9)) ORDER BY at DESC, id DESC LIMIT ?10",
+                params![project, f.since, f.until.unwrap_or(i64::MAX), f.by, f.path, f.why, why_like, after_at, after_id, limit as i64],
                 |r| {
                     let why: String = r.get(5)?;
                     let session = crate::Session { id: r.get(1)?, by: r.get(2)?, service: r.get(3)?, path: r.get(4)?, why: why.split(',').filter(|w| !w.is_empty()).map(str::to_string).collect(), ms: r.get(6)?, size: r.get(7)?, at: r.get(8)? };

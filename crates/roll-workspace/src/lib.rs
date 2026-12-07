@@ -28,7 +28,7 @@ pub mod orgs;
 pub use events::{EventPage, EventsQuery, FeedEvent};
 pub use groups::{Counts, Group, GroupMember, GroupOp, GroupRole};
 pub use members::{Actor, HomeRow, Homed, Invite, Member, MemberEvent, People, Person, TrustBasis};
-pub use orgs::{Namespace, Org, OrgChange, OrgInvite, OrgMember, OrgOwners, OrgReach, OrgRole};
+pub use orgs::{Namespace, Org, OrgChange, OrgGroup, OrgInvite, OrgMember, OrgOwners, OrgReach, OrgRole, OrgVia};
 
 use code_sql::{Db, OptionalExtension, Target, params};
 use serde::Serialize;
@@ -337,6 +337,9 @@ impl Workspace {
         // A project's elevation policy (docs/members-v1-1.md): moves with it when it's deleted.
         db.add_column("projects", "elevation", "TEXT")?;
         db.add_column("deleted_projects", "elevation", "TEXT")?;
+        // An org member's own role apart from their linked groups' (docs/orgs.md, "Groups from an
+        // identity provider"): NULL is `role` itself, so every membership from before is theirs.
+        db.add_column("org_members", "direct", "TEXT")?;
         db.migrate("workspace-owners-copy", |c| {
             if !c.has_column("projects_v1", "id")? {
                 return Ok(());

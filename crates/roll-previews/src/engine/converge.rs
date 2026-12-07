@@ -1359,6 +1359,8 @@ impl Engine {
             Ok(Some(f)) => (f.on_copy, f.own_data.clone()),
             _ => (false, None),
         };
+        // Whether the flows' browser ran (a backend that takes no screenshot takes none of them).
+        let flows_taken = matches!(&flows_shot, Ok(Some(f)) if f.shot.is_some());
         let opts = crate::ports::ShotOptions { pages: first_paths, hide: hide.clone(), openapi, endpoints, states, flows: Vec::new(), browsers, crops, stories, modes, login, changed, stories_first, story_runs, pages_only: false };
         // The page's words are its code's: what it was given is masked before they're kept (and
         // reach the pull request's comment); a run whose masks can't be read fails as a run.
@@ -1410,10 +1412,15 @@ impl Engine {
                 // `<first>:/` is the screenshot itself (which service is first isn't the person's to know).
                 if let Some(e) = entries.iter().find(|e| crate::settings::page_entry(e) == Some((Some(first.name.as_str()), "/"))) {
                     let errors = shot.health.as_ref().map_or(0, |h| h.errors + h.failed);
-                    let report = crate::PageReport { a11y: shot.a11y.clone(), links: shot.links.clone(), text: shot.text.clone(), unstable: shot.health.as_ref().is_some_and(|h| h.unstable), step: None, step_ms: None, play: None, play_error: None, play_step: None, flow: None };
+                    let report = crate::PageReport { a11y: shot.a11y.clone(), links: shot.links.clone(), text: shot.text.clone(), unstable: shot.health.as_ref().is_some_and(|h| h.unstable), step: None, step_at: None, step_ms: None, play: None, play_error: None, play_step: None, flow: None };
                     pages.push(crate::ports::PageShot { path: e.clone(), png: shot.png.clone(), errors, report });
                 }
                 pages.extend(self.other_services_pages(r, &first.name, &entries, &hide, storybook.as_ref()).await);
+                // A flow's checkpoint its run didn't bring back is no pass: it fails its flow there
+                // (main's replay of the same steps failing the same way is main's), and holds.
+                if flows_taken {
+                    pages.extend(super::flows::untaken_checkpoints(&ran_flows, &pages));
+                }
                 // Keeping it compares PNGs (with the push before, every page): CPU work, off the
                 // runtime's workers.
                 // Another browser's page, or a flow's checkpoint, only when this run took it: a
@@ -1432,7 +1439,7 @@ impl Engine {
                 }
                 // Each checkpoint with what it shows (its flow's steps up to it, the flows before it
                 // and the data it ran on), so it's compared only with main's that started the same
-                // way; and each flow's run, what its checkpoints said and where.
+                // way; and each flow's run: whether it failed and where, what its checkpoints said.
                 for p in pages.iter_mut() {
                     if let Some((name, k)) = crate::flows::flow_entry(&p.path)
                         && let Some(i) = ran_flows.iter().position(|f| f.name == name)
@@ -1443,7 +1450,8 @@ impl Engine {
                 let at = self.store.now_ms().unwrap_or_default();
                 for f in &ran_flows {
                     let checkpoints = f.pages().into_iter().map(|page| crate::flows::CheckpointRun { step: pages.iter().find(|p| p.path == page).and_then(|p| p.report.step.clone()), page }).collect();
-                    let run = crate::flows::LastRun { preview: r.id.clone(), head: r.build().to_string(), at, checkpoints, on_copy: flows_on_copy, own_data: flows_own_data.clone() };
+                    let failed = crate::flows::LastRun::failure(&pages, f);
+                    let run = crate::flows::LastRun { preview: r.id.clone(), head: r.build().to_string(), at, failed, checkpoints, on_copy: flows_on_copy, own_data: flows_own_data.clone() };
                     if let Err(e) = self.store.set_flow_run(&r.project_id, &f.name, &run) {
                         warn!(preview = %r.id, error = %e, "previews: a flow's run");
                     }
@@ -1580,7 +1588,7 @@ impl Engine {
                     }
                     if paths.contains(&"/") {
                         let errors = shot.health.as_ref().map_or(0, |h| h.errors + h.failed);
-                        let report = crate::PageReport { a11y: shot.a11y.clone(), links: shot.links.clone(), text: shot.text.clone(), unstable: shot.health.as_ref().is_some_and(|h| h.unstable), step: None, step_ms: None, play: None, play_error: None, play_step: None, flow: None };
+                        let report = crate::PageReport { a11y: shot.a11y.clone(), links: shot.links.clone(), text: shot.text.clone(), unstable: shot.health.as_ref().is_some_and(|h| h.unstable), step: None, step_at: None, step_ms: None, play: None, play_error: None, play_step: None, flow: None };
                         out.push(crate::ports::PageShot { path: format!("{svc}:/"), png: shot.png.clone(), errors, report });
                     }
                     // A story is a story whichever service serves it (`story:<id>`).

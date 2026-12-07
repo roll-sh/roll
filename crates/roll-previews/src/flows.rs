@@ -10,13 +10,20 @@ use serde::{Deserialize, Serialize};
 pub const MAX_FLOWS: usize = 5;
 pub const MAX_FLOW_STEPS: usize = 30;
 pub const MAX_CHECKPOINTS: usize = 3;
+/// The pages a flows' run takes: every checkpoint of a project's flows at their limits, so none
+/// is ever cut (a screenshot run's other pages are 10, `settings::MAX_PAGES`).
+pub const MAX_FLOW_PAGES: usize = MAX_FLOWS * MAX_CHECKPOINTS;
 /// The furthest a `scroll` step goes, and the longest `wait`.
 const MAX_SCROLL: u32 = 100_000;
 const MAX_WAIT: u32 = 5000;
+/// The longest text a `text` assertion looks for.
+pub const MAX_ASSERT_TEXT: usize = 100;
 
 /// One step of a flow: `{"click": sel}`, `{"type": [sel, text | null]}` (`null`: the value was
-/// never kept), `{"press": [sel, key]}`, `{"scroll": y}`, `{"wait": ms}`, or `"shot"` (a
-/// checkpoint).
+/// never kept), `{"press": [sel, key]}`, `{"scroll": y}`, `{"wait": ms}`, `"shot"` (a
+/// checkpoint), or an assertion the team added: `{"text": words}` (visible on the page),
+/// `{"present": sel}`, `{"absent": sel}`, `{"path": path}` (the page's URL path is it). A failed
+/// assertion fails the flow at its step, as a step that can't run does.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FlowStep {
@@ -26,6 +33,10 @@ pub enum FlowStep {
     Scroll(u32),
     Wait(u32),
     Shot,
+    Text(String),
+    Present(String),
+    Absent(String),
+    Path(String),
 }
 
 impl FlowStep {
@@ -38,7 +49,16 @@ impl FlowStep {
             FlowStep::Scroll(y) => *y <= MAX_SCROLL,
             FlowStep::Wait(ms) => *ms <= MAX_WAIT,
             FlowStep::Shot => true,
+            // Literal words, matched as words: nothing in them is run or parsed.
+            FlowStep::Text(t) => !t.trim().is_empty() && t.chars().count() <= MAX_ASSERT_TEXT && !t.chars().any(char::is_control),
+            FlowStep::Present(sel) | FlowStep::Absent(sel) => selector_ok(sel),
+            FlowStep::Path(p) => crate::settings::page_path_ok(p) && !p.contains('?'),
         }
+    }
+
+    /// Whether it only looks (an assertion): added anywhere by the editor, never recorded.
+    pub fn asserts(&self) -> bool {
+        matches!(self, FlowStep::Text(_) | FlowStep::Present(_) | FlowStep::Absent(_) | FlowStep::Path(_))
     }
 
     /// What it does to the page, value aside: a click, typing or key on its element, or a scroll.
@@ -49,7 +69,7 @@ impl FlowStep {
             FlowStep::Type(sel, _) => Some(("type", sel, 0)),
             FlowStep::Press(sel, key) => Some(("press", sel, FLOW_KEYS.iter().position(|k| k == key).unwrap_or(0) as u32)),
             FlowStep::Scroll(y) => Some(("scroll", "", *y)),
-            FlowStep::Wait(_) | FlowStep::Shot => None,
+            FlowStep::Wait(_) | FlowStep::Shot | FlowStep::Text(_) | FlowStep::Present(_) | FlowStep::Absent(_) | FlowStep::Path(_) => None,
         }
     }
 }
@@ -70,13 +90,16 @@ pub struct FlowFrom {
     pub note: Option<String>,
 }
 
-/// A flow's last run: on which preview and head, when, what each checkpoint said, and what data
-/// it ran on (docs/previews.md, "On a copy of its data").
+/// A flow's last run: on which preview and head, when, whether it failed and where, what each
+/// checkpoint said, and what data it ran on (docs/previews.md, "On a copy of its data").
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LastRun {
     pub preview: String,
     pub head: String,
     pub at: i64,
+    /// The step it failed at, and why: none when it passed (or stopped before a value to give).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed: Option<FlowFailure>,
     pub checkpoints: Vec<CheckpointRun>,
     /// It ran on a copy of the preview's data, deleted after: what it wrote went with it.
     #[serde(default)]
@@ -87,6 +110,59 @@ pub struct LastRun {
     pub own_data: Option<String>,
 }
 
+/// Where a flow's replay failed: its `step`th step (1 on, of its steps as listed, checkpoints
+/// counted), and why (`click #pay: nothing matched`, `text "Order placed" isn't on the page`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlowFailure {
+    pub step: u32,
+    pub why: String,
+}
+
+impl FlowFailure {
+    /// "step 4: click #pay: nothing matched".
+    pub fn said(&self) -> String {
+        format!("step {}: {}", self.step, self.why)
+    }
+
+    /// The failure a checkpoint's report says, if its replay failed (not where roll stopped it
+    /// before a value to give, which says only `step`).
+    pub fn of(report: &crate::PageReport) -> Option<FlowFailure> {
+        Some(FlowFailure { step: report.step_at?, why: report.step.clone()? })
+    }
+}
+
+/// How a flow went on a change's preview, against main's replay of the same steps
+/// (`visual_review.flows`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FlowState {
+    /// Every step ran and every assertion held, to its last checkpoint.
+    Passed,
+    /// A step failed, where main's same steps didn't fail the same way (or main has no run of
+    /// them): the change's, under review.
+    Failed,
+    /// It failed at the same step, the same way, on main: not the change's, and it holds nothing.
+    BrokenOnMain,
+    /// roll stopped it before a step it can't replay (a typed value to give): nobody's fault.
+    Stopped,
+}
+
+/// A flow's result on a change's preview (`visual_review.flows[]`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FlowResult {
+    pub name: String,
+    pub state: FlowState,
+    /// Failed (or broken on main): where and why.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed: Option<FlowFailure>,
+    /// Its checkpoint the failure (or the stop) shows on: its page in the visual review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<String>,
+    /// Stopped: why.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CheckpointRun {
     /// Its page in the visual review (`flow:<name>.<n>`).
@@ -94,6 +170,14 @@ pub struct CheckpointRun {
     /// The step its replay stopped at, when one did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step: Option<String>,
+}
+
+impl LastRun {
+    /// Its failure: the first checkpoint's whose replay failed (a step it stopped at that wasn't
+    /// roll's stop).
+    pub fn failure(pages: &[crate::ports::PageShot], of: &FlowRun) -> Option<FlowFailure> {
+        of.pages().iter().find_map(|page| pages.iter().find(|p| p.path == *page).and_then(|p| FlowFailure::of(&p.report)))
+    }
 }
 
 /// A project's flow, as the API answers it.
@@ -118,6 +202,15 @@ pub struct Flow {
 }
 
 impl Flow {
+    /// The values given to its typed steps: masked wherever a preview's words are kept, as
+    /// `github.login`'s are (the app's code can print what it's sent).
+    pub fn given(&self) -> impl Iterator<Item = String> + '_ {
+        self.steps.iter().filter_map(|s| match s {
+            FlowStep::Type(_, Some(v)) => Some(v.clone()),
+            _ => None,
+        })
+    }
+
     /// Whether it runs on a preview of `repo` whose first service is `service`: the repo and
     /// service its recording came from.
     pub fn runs_on(&self, repo: &str, service: &str) -> bool {
@@ -227,11 +320,17 @@ pub fn derive(json: &str) -> Result<Derived, String> {
 
 /// An edit's steps, held to what the recording gave (`recorded`): every step bounded, 30 at
 /// most, 1 to 3 checkpoints, and each click, typing, key and scroll one of the recording's, in
-/// its order (steps may be taken out, typed values given, waits and checkpoints added).
+/// its order (steps may be taken out, typed values given, waits, checkpoints and assertions
+/// added anywhere).
 pub fn check_edit(recorded: &[FlowStep], steps: &[FlowStep]) -> Result<(), String> {
     let shots = steps.iter().filter(|s| **s == FlowStep::Shot).count();
     if steps.len() > MAX_FLOW_STEPS || !(1..=MAX_CHECKPOINTS).contains(&shots) || !steps.iter().all(FlowStep::ok) {
-        return Err(format!("steps: at most {MAX_FLOW_STEPS}, 1 to {MAX_CHECKPOINTS} of them checkpoints (\"shot\"), each a click, type, press, scroll or wait as the recording gave them"));
+        return Err(format!("steps: at most {MAX_FLOW_STEPS}, 1 to {MAX_CHECKPOINTS} of them checkpoints (\"shot\"), each a click, type, press, scroll or wait as the recording gave them, or an assertion: text (1 to {MAX_ASSERT_TEXT} characters), present or absent (a selector), path (a page path)"));
+    }
+    // The replay ends at its last checkpoint: an assertion after it would never run.
+    let last = steps.iter().rposition(|s| *s == FlowStep::Shot).unwrap_or(0);
+    if steps.iter().skip(last).any(FlowStep::asserts) {
+        return Err("steps: an assertion after the last checkpoint never runs; put a checkpoint after it".into());
     }
     let mut from = recorded.iter().filter_map(FlowStep::action);
     for step in steps {
@@ -295,19 +394,73 @@ impl FlowRun {
     }
 
     pub fn of(name: &str, page: &str, steps: &[FlowStep]) -> FlowRun {
+        FlowRun::replayed(name, page, steps, true)
+    }
+
+    /// As [`FlowRun::of`], for a preview that isn't given the flows' values (`given`: false, a
+    /// fork's: its code would get what's typed, as `github.login` signs a fork's run in with
+    /// nothing): it stops before a typed step with a value too.
+    pub fn replayed(name: &str, page: &str, steps: &[FlowStep], given: bool) -> FlowRun {
         let checkpoints = steps.iter().filter(|s| **s == FlowStep::Shot).count().min(MAX_CHECKPOINTS);
         let mut run = FlowRun { name: name.to_string(), page: page.to_string(), steps: Vec::new(), stop: None, checkpoints };
         for s in steps.iter().filter(|s| s.ok()) {
-            if let FlowStep::Type(sel, None) = s {
-                run.stop = Some(format!("type {sel}: its value wasn't kept; give one in the flow"));
+            match s {
+                FlowStep::Type(sel, None) => run.stop = Some(format!("type {sel}: its value wasn't kept; give one in the flow")),
+                FlowStep::Type(sel, Some(_)) if !given => run.stop = Some(format!("type {sel}: a fork's preview isn't given the flow's values")),
+                _ => {}
+            }
+            if run.stop.is_some() {
                 break;
             }
             run.steps.push(s.clone());
         }
         run
     }
+
+    /// Where its `k`th checkpoint is in its steps as listed (1 on, checkpoints counted): the step a
+    /// checkpoint that wasn't taken fails at.
+    pub fn checkpoint_step(&self, k: usize) -> u32 {
+        let mut shots = 0;
+        for (i, s) in self.steps.iter().enumerate() {
+            if *s == FlowStep::Shot {
+                shots += 1;
+                if shots == k {
+                    return i as u32 + 1;
+                }
+            }
+        }
+        // Past where it stops (a value to give): its stop.
+        self.steps.len() as u32 + 1
+    }
 }
 
+/// Each flow's result on a change's preview, from its checkpoints' pages (`flow:<name>.<n>`, as
+/// [`crate::store::Store::page_checks`] reads them), by name: failed at its first checkpoint whose
+/// replay failed, unless main's replay of the same steps failed there at the same step the same
+/// way (broken on main); stopped where roll stopped it; else passed.
+pub fn results(pages: &[crate::PageCheck]) -> Vec<FlowResult> {
+    let mut by: std::collections::BTreeMap<&str, Vec<(usize, &crate::PageCheck)>> = Default::default();
+    for p in pages {
+        if let Some((name, k)) = flow_entry(&p.path) {
+            by.entry(name).or_default().push((k, p));
+        }
+    }
+    by.into_iter()
+        .map(|(name, mut checkpoints)| {
+            checkpoints.sort_by_key(|(k, _)| *k);
+            let failing = checkpoints.iter().find_map(|(_, p)| Some((p, FlowFailure { step: p.step_at?, why: p.step.clone()? })));
+            let stopped = checkpoints.iter().find(|(_, p)| p.step.is_some());
+            match (failing, stopped) {
+                (Some((p, failure)), _) => {
+                    let on_main = p.against.as_ref().and_then(|a| a.flow_main.as_ref()).is_some_and(|main| main.as_ref() == Some(&failure));
+                    FlowResult { name: name.to_string(), state: if on_main { FlowState::BrokenOnMain } else { FlowState::Failed }, failed: Some(failure), page: Some(p.path.clone()), stop: None }
+                }
+                (None, Some((_, p))) => FlowResult { name: name.to_string(), state: FlowState::Stopped, failed: None, page: Some(p.path.clone()), stop: p.step.clone() },
+                (None, None) => FlowResult { name: name.to_string(), state: FlowState::Passed, failed: None, page: None, stop: None },
+            }
+        })
+        .collect()
+}
 
 #[cfg(test)]
 mod tests {
@@ -327,6 +480,20 @@ mod tests {
         let d = super::derive(&json).unwrap();
         assert_eq!(d.steps, vec![super::FlowStep::Click("#user".into()), super::FlowStep::Shot]);
         assert!(d.said.iter().any(|s| s.contains("a password field")), "{:?}", d.said);
+    }
+
+    /// The team adds assertions anywhere in a flow's steps, but each stays bounded: literal
+    /// words of 100 characters at most, a selector in the recorder's grammar, a page path.
+    #[test]
+    fn assertions_go_anywhere_and_stay_bounded() {
+        use super::FlowStep::*;
+        let recorded = vec![Click("#add".into()), Click("#pay".into()), Shot];
+        let mut steps = vec![Present("#add".into()), Click("#add".into()), Text("Added to cart".into()), Click("#pay".into()), Absent("[data-testid=\"error\"]".into()), Path("/orders".into()), Shot];
+        assert_eq!(super::check_edit(&recorded, &steps), Ok(()));
+        for bad in [Text("x".repeat(101)), Text("   ".into()), Text("line\nbreak".into()), Present("[onclick=\"alert(1)\"]".into()), Absent("div:has(script)".into()), Path("/orders?x=1".into()), Path("https://elsewhere.dev/".into())] {
+            steps[2] = bad.clone();
+            assert!(super::check_edit(&recorded, &steps).is_err(), "{bad:?}");
+        }
     }
 
     /// Whoever reads the project's previews lists its flows without the values given to their

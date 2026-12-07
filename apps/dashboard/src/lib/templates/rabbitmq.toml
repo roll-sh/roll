@@ -1,0 +1,7 @@
+# RabbitMQ 4 on a volume, reachable only on the project's network (rabbitmq.<env>.internal:5672;
+# its management UI on 15672 through `roll apps proxy -s rabbitmq --port 15672`). Its password is
+# made when it is, sealed, and never shown; link it from an app for AMQP_URL and RABBITMQ_HOST,
+# RABBITMQ_PORT, RABBITMQ_USER, RABBITMQ_PASSWORD and RABBITMQ_VHOST. It stays up, and its volume
+# is backed up daily with its definitions exported beside the files (docs/apps/README.md, "RabbitMQ").
+[apps.rabbitmq]
+template = "rabbitmq"

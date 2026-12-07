@@ -183,8 +183,9 @@ impl Apps {
     /// person's session's, each of which must allow admin on the target project's apps (what
     /// making a service there takes), not only on this service wherever it is. `who`: the same
     /// request, as roll secrets asks it: its link keys leave the old project's folders as them
-    /// ([`Apps::leave_link_keys`]), and what stays is named in `left_out`.
-    pub async fn move_service(self: &Arc<Self>, id: &str, body: Value, grants: [Option<&roll_auth::Grant>; 2], who: crate::integrations::Asker<'_>, actor: Option<String>) -> Result<Value> {
+    /// ([`Apps::leave_link_keys`]), and what stays is named in `left_out`, recorded to be tried
+    /// again as `maker` (the same request, as roll secrets records a maker).
+    pub async fn move_service(self: &Arc<Self>, id: &str, body: Value, grants: [Option<&roll_auth::Grant>; 2], who: crate::integrations::Asker<'_>, actor: Option<String>, maker: Option<String>) -> Result<Value> {
         let target = body["project"].as_str().filter(|p| !p.is_empty()).ok_or_else(|| Error::BadRequest("project is the project to move it to".into()))?.to_string();
         let sid = id.to_string();
         let svc = self.db(move |s| s.service(&sid)).await?;
@@ -221,7 +222,7 @@ impl Apps {
         let left_out = self.leave_link_keys(&svc, who).await;
         let (sid, old, new, name) = (svc.id.clone(), svc.project.clone(), target.clone(), svc.name.clone());
         let entry = Audit::service("service.moved", &svc.id, "", actor, json!({ "from": svc.project, "to": target, "left_out": left_out }));
-        self.audited([entry], move |s| s.move_service(&sid, &old, &new, &name)).await?;
+        self.audited([entry], move |s| s.move_service(&sid, &old, &new, &name, maker.as_deref())).await?;
         // Its lines go to its new project's drains from here.
         self.services_moved.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.drains_wanted().await;
@@ -237,8 +238,9 @@ impl Apps {
     /// `POST /v1/apps/services/{id}/transfer {project}`: offer it to a project of another owner,
     /// for [`TRANSFER_DAYS`]. What holds it on its own side holds it here, named: the offerer
     /// may read that. What would hold it in the target project is the accept's to check, for
-    /// someone who may read that project.
-    pub async fn offer_transfer(self: &Arc<Self>, id: &str, body: Value, actor: Option<String>) -> Result<Transfer> {
+    /// someone who may read that project. `maker`: the offerer, as roll secrets records a maker:
+    /// the service's link keys leave its old project's folders as them once it's accepted.
+    pub async fn offer_transfer(self: &Arc<Self>, id: &str, body: Value, actor: Option<String>, maker: Option<String>) -> Result<Transfer> {
         let target = body["project"].as_str().filter(|p| !p.is_empty()).ok_or_else(|| Error::BadRequest("project is the project to offer it to".into()))?.to_string();
         let sid = id.to_string();
         let svc = self.db(move |s| s.service(&sid)).await?;
@@ -263,6 +265,7 @@ impl Apps {
             from_project: svc.project.clone(),
             to_project: target,
             by: actor.clone(),
+            offered_by: maker,
             created_at: now,
             expires_at: now + TRANSFER_DAYS * 86_400_000,
             state: "pending".into(),
@@ -315,9 +318,9 @@ impl Apps {
     /// the service and pauses it ([`crate::store::Store::accept_transfer`]), and what follows is
     /// [`Apps::settle_transfers`], before the answer. One accepted whose after-steps didn't
     /// finish is finished by accepting it again, and answers what it answered; once they're
-    /// done, accepting it again is a 409 as for any transfer that isn't pending. `who`: the same
-    /// request, as roll secrets asks it: the service's link keys leave its old project's folders
-    /// as them right after the write ([`Apps::leave_moved_link_keys`]).
+    /// done, accepting it again is a 409 as for any transfer that isn't pending. The service's
+    /// link keys leave its old project's folders right after the write, as whoever offered it,
+    /// else as `who`, the same request ([`Apps::leave_moved_link_keys`]).
     pub async fn accept_transfer(self: &Arc<Self>, tid: &str, grants: [Option<&roll_auth::Grant>; 2], who: crate::integrations::Asker<'_>, actor: Option<String>) -> Result<Value> {
         let t = tid.to_string();
         let t = self.db(move |s| s.transfer(&t)).await?;
@@ -368,7 +371,7 @@ impl Apps {
         let envs = self.db(move |s| s.environments(&sid)).await?;
         let secrets: Vec<String> = self.project_secrets(&svc, &envs).await.into_iter().collect();
         let (t2, by, svc2) = (t.clone(), actor.clone(), svc.clone());
-        let mut done = self.db(move |s| s.accept_transfer(&Accept { id: &t2.id, by: by.as_deref(), service: &svc2.id, from: &svc2.project, to: &t2.to_project, name: &svc2.name, secrets: &secrets })).await?;
+        let mut done = self.db(move |s| s.accept_transfer(&Accept { id: &t2.id, by: by.as_deref(), offered_by: t2.offered_by.as_deref(), service: &svc2.id, from: &svc2.project, to: &t2.to_project, name: &svc2.name, secrets: &secrets })).await?;
         // Its link keys out of the old project's folders only now that the move is in (a write
         // refused above leaves them, and the credentials it runs on, as they were), and while that
         // project still stands for it: its home moves with its card, in the after-steps.

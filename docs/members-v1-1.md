@@ -302,6 +302,8 @@ row in roll-accounts' audit (`scim.group.create`, `scim.group.update`, `scim.gro
   connection's page. One admin in an IdP group must not stop the whole group from syncing, and a
   404 per person would let the provider probe who has an account.
 - `Bulk` stays unsupported. `ResourceTypes` and `Schemas` describe Group only while `groups` is on.
+- A SCIM group linked to an org makes its people the org's members as `member` or `admin`, changed
+  in the same write as each of these operations (docs/orgs.md, "Groups from an identity provider").
 
 ### Deprovisioning
 

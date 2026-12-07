@@ -8,6 +8,11 @@ use super::*;
 
 /// The most people a project's list of sessions names for its filter.
 pub const PEOPLE_LISTED: usize = 100;
+/// The most of a project's kept sessions one page of its list reads (and, searching, opens the
+/// sealed summary of): past it the page ends where it got to, and its `next` goes on from there.
+pub const SESSIONS_SCANNED: usize = 500;
+/// How many rows each read of them takes.
+const SCAN_BATCH: usize = 100;
 
 /// A kept session's recording as it's read ([`Engine::session_recording`]).
 pub struct SessionRecording {
@@ -96,39 +101,62 @@ impl Engine {
     /// caller reads, each asked as a preview's notes are), newest first, past the project's days,
     /// that pass `f` and whose page or errors hold `q` (any case), `limit` of them; where the next
     /// page starts (`None`: the last); and the people they're of (on those previews, at most
-    /// [`PEOPLE_LISTED`]).
+    /// [`PEOPLE_LISTED`]). A page reads at most [`SESSIONS_SCANNED`] sessions, a batch at a time,
+    /// and opens a summary only to search it or to list its session: a search that finds fewer
+    /// than `limit` in them ends the page there, with a `next` that goes on after the last read.
     pub fn project_sessions(&self, project: &str, rows: &[Row], mut f: crate::store::SessionFilter, q: &str, limit: usize) -> Result<(Vec<crate::ProjectSession>, Option<String>, Vec<String>)> {
         let days = self.store.settings(project)?.sessions.days;
         let since = self.store.now_ms()? - crate::store::days_ms(days);
         f.since = f.since.max(since);
         let readable: std::collections::HashMap<&str, &Row> = rows.iter().filter(|r| r.project_id == project && r.desired != crate::Desired::Deleted).map(|r| (r.id.as_str(), r)).collect();
         let q = q.to_lowercase();
-        let (mut out, mut more) = (Vec::new(), false);
-        for row in self.store.project_sessions(project, &f)? {
-            let Some(r) = readable.get(row.preview.as_str()) else { continue };
-            let log = self.store.session_log(&row);
-            if !q.is_empty() && !row.session.path.to_lowercase().contains(&q) && !log.errors.iter().any(|e| e.to_lowercase().contains(&q)) {
-                continue;
+        let mut out = Vec::new();
+        // Where the next page starts: after the last session listed when another follows it, or
+        // after the last one read when the scan ran out first.
+        let mut next: Option<(i64, String)> = None;
+        let mut scanned = 0;
+        'scan: loop {
+            let batch = self.store.project_sessions(project, &f, SCAN_BATCH.min(SESSIONS_SCANNED - scanned))?;
+            let ended = batch.len() < SCAN_BATCH.min(SESSIONS_SCANNED - scanned);
+            for row in batch {
+                scanned += 1;
+                f.after = Some((row.session.at, row.session.id.clone()));
+                let Some(r) = readable.get(row.preview.as_str()) else { continue };
+                let log = (!q.is_empty()).then(|| self.store.session_log(&row));
+                if let Some(log) = &log
+                    && !row.session.path.to_lowercase().contains(&q)
+                    && !log.errors.iter().any(|e| e.to_lowercase().contains(&q))
+                {
+                    continue;
+                }
+                if out.len() == limit {
+                    next = out.last().map(|s: &crate::ProjectSession| (s.session.at, s.session.id.clone()));
+                    break 'scan;
+                }
+                let log = log.unwrap_or_else(|| self.store.session_log(&row));
+                out.push(crate::ProjectSession {
+                    preview: r.id.clone(),
+                    title: r.title.clone(),
+                    change: r.change_id.clone(),
+                    branch: r.branch.clone(),
+                    number: r.number,
+                    github_pr: r.github_pr,
+                    error: log.errors.first().cloned(),
+                    errors: log.errors.len(),
+                    requests: log.requests,
+                    outside: !r.trusted,
+                    session: row.session,
+                });
             }
-            if out.len() == limit {
-                more = true;
+            if ended {
                 break;
             }
-            out.push(crate::ProjectSession {
-                preview: r.id.clone(),
-                title: r.title.clone(),
-                change: r.change_id.clone(),
-                branch: r.branch.clone(),
-                number: r.number,
-                github_pr: r.github_pr,
-                error: log.errors.first().cloned(),
-                errors: log.errors.len(),
-                requests: log.requests,
-                outside: !r.trusted,
-                session: row.session,
-            });
+            if scanned == SESSIONS_SCANNED {
+                next = f.after.clone();
+                break;
+            }
         }
-        let next = if more { out.last().map(|s| crate::notes::cursor(s.session.at, &s.session.id)) } else { None };
+        let next = next.map(|(at, id)| crate::notes::cursor(at, &id));
         let people: std::collections::BTreeSet<String> = self.store.session_people(project, since)?.into_iter().filter(|(p, _)| readable.contains_key(p.as_str())).map(|(_, h)| h).collect();
         Ok((out, next, people.into_iter().take(PEOPLE_LISTED).collect()))
     }

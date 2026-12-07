@@ -35,6 +35,7 @@ pub mod secret_refs;
 pub mod sites;
 pub mod spend;
 pub mod store;
+pub mod streams;
 pub mod suggestions;
 mod wake;
 

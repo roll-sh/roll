@@ -118,7 +118,7 @@ if [[ $docker == 1 ]]; then
     for _ in $(seq 60); do docker exec "$pg" pg_isready -U roll -h 127.0.0.1 >/dev/null 2>&1 && break; sleep 1; done
     pg_url="postgres://roll:roll@127.0.0.1:$port/roll?sslmode=disable"
     test_args() {
-      case "$1" in code-sql | roll-cluster | code-store | code-control | roll-workspace | roll-previews | roll-cli) default_args "$@" ;; *) return 1 ;; esac
+      case "$1" in code-sql | roll-cluster | code-store | code-control | roll-workspace | roll-previews | roll-access | roll-cli) default_args "$@" ;; *) return 1 ;; esac
     }
     start_dynamodb
     ROLL_CODE_TEST_DATABASE=$pg_url RUST_CLIPPY=0 rust_tests code-pg "${targets[@]}"
