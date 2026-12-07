@@ -1267,6 +1267,10 @@ pub struct PageCheck {
     /// A flow's checkpoint: the step of its flow its replay failed at (1 on), when it failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_at: Option<u32>,
+    /// A flow's checkpoint taken on its second try, after its first failed on timing: how the
+    /// first failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retried: Option<crate::flows::FlowFailure>,
     /// A page state's slowest click or typing, to the next paint (ms): Interaction to Next
     /// Paint in the lab.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1309,6 +1313,15 @@ pub struct PageReport {
     /// None where roll stopped it before a value to give (only `step` says that).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_at: Option<u32>,
+    /// That failure was timing: a wait (an element, an assertion) or the flow's 20 s ran out while
+    /// the page was still loading, as the browser saw it. Replayed once more; a step that can't
+    /// run never is (docs/previews.md, "A flow that fails only on timing is replayed once more").
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub timing: bool,
+    /// Its flow's first try failed on timing, so this checkpoint is its second try's: how the
+    /// first failed. Without `step_at`, the flow passed on its second try (flaky).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retried: Option<crate::flows::FlowFailure>,
     /// Its slowest step's time to the next paint (ms).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_ms: Option<u32>,

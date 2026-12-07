@@ -167,12 +167,24 @@ server.
      - BP frees its forward index before the writer starts, so a merge reserves the larger of the
        two, plus 16 bytes a document of doc maps that both phases hold.
 
-     A merge starts only while every running merge's reservation and its own fit in an eighth of
-     the node's memory budget, except when no shard of the node is merging (one always may); a
-     shard refused waits like one refused an own thread. Forced merges always start (their slots
-     bound them) and count. The reservations count against the node's memory budget, so its
-     unloads see them, and an unload stops them (below). Measured on a merge of 2^18 documents:
-     docs/benchmarks/search.md, "Merge threads".
+     Merges share an eighth of the node's memory budget, and an eighth of that is kept for
+     *small* merges (those reserving at most half of it: a written shard's first-tier merges),
+     so a large merge never stops the small ones that keep the segment count down:
+     - a natural merge is planned to fit the rest (`MergeBudget::largest`, seven eighths): BP is
+       left out when its phase doesn't fit (written in its merge order and counted in
+       `merges.bp_skipped`, as when BP outgrows its budget), then its spill streams keep less in
+       memory (1 MiB each at least). Only HNSW graphs and doc maps can leave it over;
+     - a large merge starts only while it fits in that share beside the large and forced merges
+       running and the small ones past their room, or alone among large merges (one always may);
+     - a small merge starts while it fits in the small merges' room, or in what the large ones
+       leave of theirs.
+
+     So natural merges hold at most the eighth, except one large merge alone past its share,
+     beside which small ones hold at most their room. A shard refused waits like one refused an
+     own thread. Forced merges always start (their slots bound them) and count against the large
+     merges' share. The reservations count against the node's memory budget, so its unloads see
+     them, and an unload stops them (below). Measured on a merge of 2^18 documents:
+     docs/benchmarks/search.md, "Merge threads"; the stall the kept room ends: "The scale runs".
    - **Unloads** stop a cluster's merges without waiting: none starts, running ones abort at
      their next write or BP check and give back their threads and memory, and nothing they
      produce is installed or left behind; the unload commits the segments as they are. A merge

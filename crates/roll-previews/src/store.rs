@@ -3196,6 +3196,7 @@ impl Store {
                 unstable: report.unstable,
                 step: report.step,
                 step_at: report.step_at,
+                retried: report.retried,
                 step_ms: report.step_ms,
                 play: report.play,
                 play_error: report.play_error,
@@ -4127,10 +4128,19 @@ impl Store {
         })?)
     }
 
-    /// A flow's latest run, by its name (one deleted meanwhile records nothing).
+    /// A flow's latest run, by its name (one deleted meanwhile records nothing), its outcome added
+    /// to the last [`crate::flows::RECENT_RUNS`] its run before kept (`recent`: how often it's flaky).
     pub fn set_flow_run(&self, project: &str, name: &str, run: &crate::flows::LastRun) -> Result<()> {
-        let json = json_of(run)?;
-        self.db.write(|c| Ok::<_, Error>(c.execute("UPDATE flows SET last_run = ? WHERE project_id = ? AND name = ?", params![json, project, name]).map(drop)?))
+        self.db.write(|c| {
+            let before: Option<String> = c.query_row("SELECT last_run FROM flows WHERE project_id = ? AND name = ?", params![project, name], |r| r.get(0)).optional()?.flatten();
+            let mut run = run.clone();
+            run.recent = before.and_then(|b| serde_json::from_str::<crate::flows::LastRun>(&b).ok()).map(|b| b.recent).unwrap_or_default();
+            run.recent.push(run.outcome());
+            let over = run.recent.len().saturating_sub(crate::flows::RECENT_RUNS);
+            run.recent.drain(..over);
+            let json = json_of(&run)?;
+            Ok::<_, Error>(c.execute("UPDATE flows SET last_run = ? WHERE project_id = ? AND name = ?", params![json, project, name]).map(drop)?)
+        })
     }
 
     // ── deploy hooks: a secret URL that rebuilds a project's previews of some branches ──

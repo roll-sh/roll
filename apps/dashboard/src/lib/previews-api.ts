@@ -3,6 +3,7 @@
  * of a workspace project per change, with a branch of every data resource. Change both together.
  */
 
+import { apiPath } from "./api-path";
 import { withSession } from "./code-token";
 import type { NoteRecording, ReplayData } from "./preview-recording";
 
@@ -882,7 +883,7 @@ export async function notePicture(id: string, note: string, n: number): Promise<
 /** A kept session's replay (`GET …/sessions/{session}`), or `null` when it's gone (past the
  * project's days, or the rule turned off). Untrusted, for the sandboxed player only. */
 export async function sessionRecording(id: string, session: string): Promise<SessionRecording | null> {
-  const res = await fetch(`${ROLL_API}${one(id)}/sessions/${encodeURIComponent(session)}`, withSession({ headers: apiHeaders(), cache: "no-store" }));
+  const res = await fetch(`${ROLL_API}${apiPath(`${one(id)}/sessions/${encodeURIComponent(session)}`)}`, withSession({ headers: apiHeaders(), cache: "no-store" }));
   onApiStatus(res.status);
   if (res.status === 404) return null;
   if (!res.ok) throw new Error(`${res.status} ${res.statusText}`.trim());
@@ -896,7 +897,7 @@ export async function sessionPicture(id: string, session: string, n: number): Pr
 }
 
 async function replayPicture(url: string): Promise<string | null> {
-  const res = await fetch(url, withSession({ headers: apiHeaders(), cache: "no-store" }));
+  const res = await fetch(`${ROLL_API}${apiPath(url.slice(ROLL_API.length))}`, withSession({ headers: apiHeaders(), cache: "no-store" }));
   onApiStatus(res.status);
   const type = (res.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
   if (!res.ok || !PICTURE_TYPES.includes(type)) return null;
@@ -1011,13 +1012,16 @@ export interface FlowFailure {
 
 /** A flow's result on a change's preview (`visual_review.flows`): `failed` where main's same
  * steps didn't fail the same way (its checkpoint then under review), `broken_on_main` where they
- * did (it holds nothing), `stopped` by roll before a value to give. */
+ * did (it holds nothing), `stopped` by roll before a value to give, `flaky` where it failed on
+ * timing and passed when replayed once more (it holds nothing). `retried`: how its first try
+ * failed, when it was replayed once more. */
 export interface FlowResult {
   name: string;
-  state: "passed" | "failed" | "broken_on_main" | "stopped";
+  state: "passed" | "failed" | "broken_on_main" | "stopped" | "flaky";
   failed?: FlowFailure | null;
   page?: string | null;
   stop?: string | null;
+  retried?: FlowFailure | null;
 }
 
 /** A project's flow (`GET …/projects/{project}/flows`): steps a team member took, from a
@@ -1039,8 +1043,20 @@ export interface PreviewFlow {
   to_give: number;
   /** `on_copy`: it ran on a copy of the preview's data, deleted after; `own_data`: why it ran on the
    * preview's own data instead, where what it wrote stays (neither on a run from before copies). */
-  /** `failed`: the step it failed at and why (none: it passed, or stopped before a value to give). */
-  last_run: { preview: string; head: string; at: number; failed?: FlowFailure | null; checkpoints: { page: string; step?: string }[]; on_copy?: boolean; own_data?: string } | null;
+  /** `failed`: the step it failed at and why (none: it passed, or stopped before a value to give).
+   * `retried`: its first try failed so on timing and it was replayed once more (without `failed`,
+   * it passed then: flaky). `recent`: its last 20 runs' outcomes, oldest first. */
+  last_run: {
+    preview: string;
+    head: string;
+    at: number;
+    failed?: FlowFailure | null;
+    checkpoints: { page: string; step?: string }[];
+    on_copy?: boolean;
+    own_data?: string;
+    retried?: FlowFailure | null;
+    recent?: ("passed" | "failed" | "stopped" | "flaky")[];
+  } | null;
 }
 
 /** A make, change or delete of a project's flow. */
