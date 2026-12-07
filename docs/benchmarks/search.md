@@ -529,7 +529,7 @@ limits (new in this change):
 - each cluster's thread pools sized for one processor, so each cluster runs one write at a time,
   as on the fleet.
 
-`scripts/bench-search-tenants.sh` gives each tenant a one-shard index of the same access log
+`scripts/bench-search-fairness.sh` gives each tenant a one-shard index of the same access log
 and runs four phases:
 
 1. **all.** Every tenant bulk-indexes as fast as the node takes it, for 90 s, with 4 clients
@@ -590,7 +590,7 @@ CAP_S=1020 MAX_DATA_GIB=30 scripts/bench-search-size.sh target/release/search-de
 # several shards: SHARDS=4; no cold starts: SKIP_COLD=1; the node's merge budget every second:
 # EXTRA="--stats-file <file>"
 # several tenants (4 clusters under rolld's node limits; results in ~/tenants/out/tenants/):
-TENANTS=4 scripts/bench-search-tenants.sh target/release/search-dev ~/tenants
+TENANTS=4 scripts/bench-search-fairness.sh target/release/search-dev ~/tenants
 ```
 
 The run writes `<work dir>/out/<RUN>/`:

@@ -1,22 +1,22 @@
 #!/usr/bin/env bash
 # Several tenants on one node (docs/benchmarks/search.md, "Several tenants"): one
 # `search-dev --tenants N` (rolld's node limits) pinned like the size ceiling's, driven by
-# scripts/bench-search-tenants.py.
+# scripts/bench-search-fairness.py.
 #
-#   scripts/bench-search-tenants.sh <search-dev binary> <work dir>
+#   scripts/bench-search-fairness.sh <search-dev binary> <work dir>
 #
 # Env: SERVER_CPUS (14-17,32-35), CLIENT_CPUS (10-13,28-31), MEM (8G), RUN (tenants: the output
 # directory under <work dir>/out), LOCKS (files to flock for the run), EXTRA (more search-dev
-# arguments), and bench-search-tenants.py's env (TENANTS, WORKERS, ALL_S, FLOOD_S, ...).
+# arguments), and bench-search-fairness.py's env (TENANTS, WORKERS, ALL_S, FLOOD_S, ...).
 # <work dir>/data is deleted at the end.
 set -uo pipefail
 BIN=$(realpath "$1")
 WORK=$(realpath "$2")
-PY="python3 -I $(realpath "$(dirname "$0")")/bench-search-tenants.py"
+PY="python3 -I $(realpath "$(dirname "$0")")/bench-search-fairness.py"
 DATA=$WORK/data
 OUT=$WORK/out/${RUN:-tenants}
 SCPU=${SERVER_CPUS:-14-17,32-35}
-UNIT=bench-search-tenants-server
+UNIT=bench-search-fairness-server
 mkdir -p "$OUT"
 exec > >(tee -a "$OUT/ctl.log") 2>&1
 fd=7
