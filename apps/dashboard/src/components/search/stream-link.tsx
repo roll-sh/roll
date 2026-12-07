@@ -1,5 +1,6 @@
 import { Waves } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useId, useState } from "react";
+import { streams, type StreamInfo } from "@/lib/roll-api";
 import { type SearchCluster, searchApi } from "@/lib/search-api";
 import { btn, input } from "../ui";
 import { errText } from "./relevance-shared";
@@ -17,6 +18,33 @@ export function StreamLink({ cluster, onCreated }: { cluster: SearchCluster; onC
   const [idFrom, setIdFrom] = useState<"offset" | "key">("offset");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // The streams this person can read, and the chosen one's topics, offered as they type (the
+  // fields still take any name or id: a stream that isn't listed here can still be linked).
+  const lists = useId();
+  const [known, setKnown] = useState<StreamInfo[]>([]);
+  const [topics, setTopics] = useState<string[]>([]);
+  useEffect(() => {
+    let live = true;
+    streams.list().then(
+      (all) => live && setKnown(all),
+      () => {},
+    );
+    return () => {
+      live = false;
+    };
+  }, []);
+  const chosen = known.find((s) => s.name === stream.trim() || s.id === stream.trim());
+  useEffect(() => {
+    if (!chosen) return setTopics([]);
+    let live = true;
+    streams.get(chosen.id).then(
+      (d) => live && setTopics(d.topic_list.map((t) => t.name)),
+      () => live && setTopics([]),
+    );
+    return () => {
+      live = false;
+    };
+  }, [chosen?.id]);
   // Elastic's managed connectors write `content-` indices only (roll's API defaults to this one).
   const indexName = index.trim() || (topic.trim() ? `content-${topic.trim().toLowerCase().replace(/[^a-z0-9_-]/g, "-")}` : "");
   const ready = stream.trim() !== "" && topic.trim() !== "" && indexName !== "";
@@ -47,8 +75,20 @@ export function StreamLink({ cluster, onCreated }: { cluster: SearchCluster; onC
         It reads while the cluster is awake and never wakes it.
       </p>
       <div className="grid gap-2 sm:grid-cols-3">
-        <input value={stream} onChange={(e) => setStream(e.target.value)} placeholder="Stream" aria-label="Stream" className={`${input} min-w-0 font-mono`} />
-        <input value={topic} onChange={(e) => setTopic(e.target.value)} placeholder="Topic" aria-label="Topic" className={`${input} min-w-0 font-mono`} />
+        <input value={stream} onChange={(e) => setStream(e.target.value)} placeholder="Stream" aria-label="Stream" list={`${lists}-streams`} autoComplete="off" className={`${input} min-w-0 font-mono`} />
+        <input value={topic} onChange={(e) => setTopic(e.target.value)} placeholder="Topic" aria-label="Topic" list={`${lists}-topics`} autoComplete="off" className={`${input} min-w-0 font-mono`} />
+        <datalist id={`${lists}-streams`}>
+          {known.map((s) => (
+            <option key={s.id} value={s.name}>
+              {s.id}
+            </option>
+          ))}
+        </datalist>
+        <datalist id={`${lists}-topics`}>
+          {topics.map((t) => (
+            <option key={t} value={t} />
+          ))}
+        </datalist>
         <input value={index} onChange={(e) => setIndex(e.target.value)} placeholder={indexName || "content-…"} aria-label="Index" className={`${input} min-w-0 font-mono`} />
       </div>
       <div className="flex flex-wrap items-center gap-2">
