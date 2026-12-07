@@ -23,7 +23,7 @@ use crate::rotate::Redeployed;
 use crate::template::{Template, sql_quoted};
 use crate::{Apps, Audit, Code, Error, Result};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;

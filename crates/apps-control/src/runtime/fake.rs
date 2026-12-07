@@ -73,6 +73,9 @@ pub struct Counts {
     pub builds: AtomicU64,
 }
 
+/// A command run with values in its environment: the container, the command, its environment.
+pub type RunWithEnv = (String, String, Vec<(String, String)>);
+
 #[derive(Default)]
 pub struct Fake {
     /// One runtime for several nodes (as Fargate is): `shares_instances`.
@@ -111,7 +114,7 @@ pub struct Fake {
     pub commands_run: Mutex<Vec<(String, String)>>,
     /// Each command run with values in its environment (`exec_output_env`): the container, the
     /// command, its environment. It answers as `exec_output` does.
-    pub commands_env: Mutex<Vec<(String, String, Vec<(String, String)>)>>,
+    pub commands_env: Mutex<Vec<RunWithEnv>>,
     /// Streamed commands' exit codes ([`Runtime::exec`]), by exec id, once they've exited.
     exits: Arc<Mutex<HashMap<String, i32>>>,
     /// Signals sent to shells and streamed commands ([`Runtime::exec_signal`]), by exec id.
