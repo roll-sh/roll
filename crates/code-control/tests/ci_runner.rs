@@ -872,7 +872,6 @@ async fn a_leaked_runner_token_is_revoked_on_sight() {
 
 /// roll secrets whose reads for one runner (`slow`) wait until the test lets them go, then fail
 /// (`fail`) or answer; any other runner's are answered at once.
-#[derive(Default)]
 struct SlowSecrets {
     slow: parking_lot::Mutex<String>,
     gate: tokio::sync::Semaphore,
@@ -913,8 +912,7 @@ async fn a_start_that_outlived_its_claim_never_ends_the_next_runners_attempt() {
     let runners = w.app.ok("GET", "/v1/code/owners/acme/ci/runners", None).await;
     let id_of = |name: &str| runners["runners"].as_array().unwrap().iter().find(|r| r["name"] == name).unwrap()["id"].as_str().unwrap().to_string();
     let (slow_id, quick_id) = (id_of("slow"), id_of("quick"));
-    let secrets = Arc::new(SlowSecrets::default());
-    *secrets.slow.lock() = slow_id;
+    let secrets = Arc::new(SlowSecrets { slow: parking_lot::Mutex::new(slow_id), gate: tokio::sync::Semaphore::new(0), fail: false.into() });
     let via = Arc::new(Via { secrets: Some(secrets.clone() as Arc<dyn code_control::SecretEnv>), ..Via::default() });
     let mut ws = link(&w, &slow_token).await;
     // Once the start fails (roll secrets didn't answer), once it succeeds: neither may end the
