@@ -305,11 +305,12 @@ impl Forge for Client {
         }
     }
 
-    /// A project or group access token's bot user, or the person's.
+    /// A project or group access token's bot user (`bot`: GitLab makes one for every such token,
+    /// and keeps it when the token is rotated), or the person's.
     async fn whoami(&self) -> Result<crate::forge::Me> {
         let me: User = self.get(self.endpoint(&["user"])?).await?;
         let name = me.username.filter(|u| !u.is_empty()).ok_or_else(|| ForgeError::Invalid("GitLab's /user has no username".into()))?;
-        Ok(crate::forge::Me { name, id: me.id.map(|id| id.to_string()), product: None })
+        Ok(crate::forge::Me { name, id: me.id.map(|id| id.to_string()), product: None, bot: me.bot })
     }
 
     /// Finds roll's hook by its URL; GitLab never returns a hook's tokens, so both are sent on

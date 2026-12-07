@@ -162,12 +162,31 @@ fn checked(kind: HostKind, e: code_forge::ForgeError) -> Error {
     }
 }
 
-/// Whether the host's account `me` is the one connection `c` was made as: by the host's id for it
-/// when both have one, else by name. `None`: the connection never learned its account.
-fn same_account(c: &Connection, me: &code_forge::Me) -> Option<bool> {
-    match (&c.account_id, &me.id) {
-        (Some(a), Some(b)) => Some(a == b),
-        _ => c.account.as_ref().map(|a| a.eq_ignore_ascii_case(me.name.chars().take(200).collect::<String>().as_str())),
+/// How the host's account `me` compares with the one connection `c` was made as.
+#[derive(Debug, PartialEq, Eq)]
+enum Same {
+    /// The same account, by the host's id for it.
+    ById,
+    /// The same name, and no id to compare: a connection that learned its account before roll
+    /// kept the host's id for it (Azure DevOps' until then), whose token was refused before it
+    /// could learn it ([`super::trust::account`]).
+    ByName,
+    /// Another account.
+    Other,
+    /// The connection never learned its account.
+    Unknown,
+}
+
+/// By the host's id for the account when both have one (a name can be changed or handed to
+/// someone else; on Azure DevOps a tenant's admin does both), else by name.
+fn same_account(c: &Connection, me: &code_forge::Me) -> Same {
+    match (&c.account_id, &me.id, &c.account) {
+        (Some(a), Some(b), _) if a == b => Same::ById,
+        (Some(_), Some(_), _) => Same::Other,
+        (_, _, Some(a)) if a.eq_ignore_ascii_case(me.name.chars().take(200).collect::<String>().as_str()) => Same::ByName,
+        (_, _, Some(_)) => Same::Other,
+        (_, _, None) if c.account_id.is_some() => Same::Other,
+        (_, _, None) => Same::Unknown,
     }
 }
 
@@ -347,12 +366,15 @@ impl Code {
     /// `PUT /v1/code/owners/{owner}/hosts/{id}` `{token, username?, scheme?}`: the connection's
     /// token replaced in place (one the host refused, or rotated), so its repositories stay
     /// connected. The host must take the new token, and it must act as the account the connection
-    /// was made as (by the host's id for it, else its name): a token of another account would
-    /// silently re-point every repository connected through it, so that is a new connection and
-    /// `PUT …/remote` repo by repo. A connection that never learned its account (its host couldn't
-    /// say) needs the new token to reach each of its repositories instead, as the same repository
-    /// by the host's id. Bitbucket's workspace and the base URL stay. Then the repositories are
-    /// woken: their next look runs now, and their mirrors retry within their backoff.
+    /// was made as, by the host's id for it: a token of another account would silently re-point
+    /// every repository connected through it, and roll would read its own earlier comments and
+    /// approvals there as a person's, so that is a new connection and `PUT …/remote` repo by repo.
+    /// A GitLab project or group access token is a new bot account every time: the refusal says to
+    /// rotate the token instead. A connection that knows only its account's name (no id yet), or
+    /// never learned its account (its host couldn't say), needs the new token to reach each of its
+    /// repositories as well, as the same repository by the host's id. Bitbucket's workspace and the
+    /// base URL stay. Then the repositories are woken: their next look runs now, and their mirrors
+    /// retry within their backoff.
     pub async fn replace_host_token(self: &std::sync::Arc<Self>, caller: &Caller, owner: &str, id: &str, input: &Value) -> Result<Connection> {
         let o = self.host_owner(caller, owner, true)?;
         let c = get(self, id)?.filter(|c| c.owner_id == o.id).ok_or_else(|| Error::NotFound(format!("host connection {id}")))?;
@@ -377,19 +399,31 @@ impl Code {
         };
         let was = c.account.as_deref().unwrap_or("the account it was made as");
         match (me.as_ref().map(|m| same_account(&c, m)), c.account.is_some() || c.account_id.is_some()) {
-            (Some(Some(true)), _) => {}
-            (Some(Some(false)), _) => {
-                let now = me.as_ref().map(|m| m.name.as_str()).unwrap_or_default();
-                return Err(Error::Conflict(format!(
-                    "this token is {now}'s on {host}, and the connection is {was}'s: replacing it would move every repository connected through it to \
-                     another account. Add it as a new connection and reconnect the repositories you mean to move through it"
-                )));
+            (Some(Same::ById), _) => {}
+            (Some(Same::Other), _) => {
+                let m = me.as_ref().expect("compared");
+                let now = m.name.as_str();
+                return Err(Error::Conflict(if m.bot && c.kind == HostKind::GitLab {
+                    format!(
+                        "this token is {now}'s on GitLab, a new bot GitLab made for this access token, and the connection is {was}'s: GitLab makes a new bot \
+                         for every project or group access token, and roll tells its own comments and approvals on GitLab by the connection's account, so \
+                         another bot's token would make roll read its own earlier ones as a person's, and leave its approvals where it can't take them back. \
+                         Rotate the connection's token on GitLab instead (Settings → Access tokens → Rotate keeps the same bot) and give roll the rotated \
+                         one, or add this token as a new connection and reconnect the repositories through it"
+                    )
+                } else {
+                    format!(
+                        "this token is {now}'s on {host}, and the connection is {was}'s: replacing it would move every repository connected through it to \
+                         another account. Add it as a new connection and reconnect the repositories you mean to move through it"
+                    )
+                }));
             }
             (None, true) => {
                 return Err(Error::Unprocessable(format!("{host} doesn't say which account this token is, so roll can't tell it's {was}'s")));
             }
-            // The connection never learned its account: the new token must reach every repository
-            // connected through it, as the same repository.
+            // The same name with no id to compare, or a connection that never learned its account:
+            // the new token must also reach every repository connected through it, as the same
+            // repository.
             _ => {
                 let repos: Vec<Remote> = remote_repos(self)?
                     .iter()

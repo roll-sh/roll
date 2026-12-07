@@ -21,6 +21,15 @@ The rules are the same for every host. They are described in
 - **Merge requests.** A merge request into the default branch is a change. A merge request from a
   fork is untrusted (`trusted: false`), so roll doesn't run its checks or start its preview until
   a writer approves its head. Merge requests into other branches are ignored.
+- **Who opened it.** A change made from a merge request is by the account that opened it, as the
+  host shows the account (GitLab's, Gitea's and Bitbucket Data Center's username, Bitbucket Cloud's
+  nickname, Azure DevOps' unique name): its `author`, and `origin.author`, which says it's an
+  account on that host. The dashboard shows it with the host's name ("ada on GitLab"). It's never
+  a roll user: a host's account name can be anyone's, and it vouches for nothing in roll (an author
+  counts as inside only when the host says they can push). A delivery that doesn't name the opener
+  (GitLab names them only when they're the one acting) makes roll read the merge request in full
+  before it makes the change. A merge request roll opened as its own account has no
+  `origin.author`.
 - **roll lands.** The mirror pushes roll's default branch to the host as one fast-forward every
   few seconds. A landed merge request is commented on and closed on the host, not merged: roll
   already put its commit on the default branch. A finished work item closes its issue.
@@ -265,12 +274,31 @@ When the host refuses a connection's token (revoked or expired), roll notes it o
 (`refused_at`) the next time a reconcile or the picker calls the host with it. Replace the token in
 place (`roll code hosts token`, `PUT …/hosts/{id}`) and the repositories stay connected: the host
 must take the new token, and it must act as the account the connection was made as, by the host's
-id for the account where it has one, else by its name. A token of another account would quietly
-move every repository connected through the connection to that account, so roll refuses it (409):
-add it as a new connection and reconnect the repositories you mean to move. A connection whose host
-never said who its token is takes a new token only when that token reaches each of its repositories
-as the same repository (by the host's id). Once it's kept, the connection's repositories look at
-the host at once, and their mirrors retry within their backoff (30 seconds at most).
+id for the account. A name isn't enough: an account can be renamed, and its old name given to
+someone else (on Azure DevOps a tenant's admin can do both to a unique name, so roll compares the
+identity's id there). A token of another account would quietly move every repository connected
+through the connection to that account, and roll would read its own earlier comments and approvals
+there as a person's, so roll refuses it (409): add it as a new connection and reconnect the
+repositories you mean to move.
+
+- **A connection that knows only its account's name.** Azure DevOps connections made before roll
+  kept the identity's id learn it on their next look at the host (any reconcile), and compare it
+  from then on. One whose token was refused before it could learn it compares the name the first
+  time its token is replaced, and the new token must also reach each of its repositories as the
+  same repository (by the host's id); it learns the id from that token.
+- **A connection whose host never said who its token is** takes a new token only when that token
+  reaches each of its repositories as the same repository.
+- **GitLab project and group access tokens.** GitLab makes a new bot account for every such token,
+  so a newly created one is never the connection's account, whatever project or group it's for,
+  and roll refuses it, saying so. Accepting a new bot would make roll read the old bot's comments
+  and approvals as a person's, and the old bot's approvals on GitLab would stay where roll's token
+  can't take them back; a bot's username names its project or group, but a username proves
+  nothing. Rotate the token instead (the project's or group's *Settings → Access tokens → Rotate*,
+  or GitLab's rotate API): GitLab keeps the same bot, and roll takes the rotated token in place.
+  Or add the new token as a new connection and reconnect the repositories through it.
+
+Once a token is kept, the connection's repositories look at the host at once, and their mirrors
+retry within their backoff (30 seconds at most).
 
 ```sh
 roll code hosts                                   # what roll connects to

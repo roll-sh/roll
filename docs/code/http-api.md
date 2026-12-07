@@ -248,7 +248,10 @@ Change  = {id, repo_id, repo /* full name */, number /* per-repo, from 1 */, tit
            state: "open" | "queued" | "landed" | "conflict" | "closed",
            base, head, revision, work_item: string | null, branch: string | null /* git branch it was pushed as */,
            github_pr: number | null, github_url: string | null /* the merge request's number and URL on any host */,
-           origin: null | {host: "github" | "gitlab" | "bitbucket" | "bitbucket-dc" | "gitea" | "azure", number, url: string | null} /* the host's merge request */,
+           origin: null | {host: "github" | "gitlab" | "bitbucket" | "bitbucket-dc" | "gitea" | "azure", number, url: string | null,
+                    author?: string /* who opened it there, as the host shows the account (Bitbucket's nickname); an account on
+                                       that host, never a roll user's, and vouching for nothing in roll; absent until the host
+                                       names them, and for a merge request roll opened as its own account */} /* the host's merge request */,
            trusted: bool /* false for a pull request from a fork: no automatic checks or preview */,
            run_approved: bool /* a writer approved running this untrusted change's current head */,
            outside: bool /* !trusted: written by someone outside the repo; MCP's lockdown withholds its text */,
@@ -1531,10 +1534,14 @@ POST   /v1/code/owners/{owner}/hosts {kind, base_url? /* default the host's publ
        400 github (roll's App) or git (a plain remote's login goes with the repo), or what the host needs is missing
 PUT    /v1/code/owners/{owner}/hosts/{id} {token, username?, scheme? /* left out: the connection's own */} → Connection
        the token replaced in place, so its repos stay connected: kept only once the host takes it and it acts as the account the
-       connection was made as (by the host's id for the account, else its name; a connection that never learned its account:
-       the token must reach each of its repos, as the same repository by the host's id). Then refused_at is null and its repos
-       are woken (a look now; mirrors retry within their backoff). 409 another account's token (add it as a new connection and
-       reconnect repos through it: PUT …/remote), 422 the host refused it or can't say whose it is, 404 another owner's
+       connection was made as, by the host's id for the account (Azure DevOps': the identity's id, not its unique name). A
+       connection that knows only its account's name (made before roll kept Azure's id, and refused before a look learned it)
+       compares the name, and one that never learned its account compares nothing: then the token must also reach each of its
+       repos, as the same repository by the host's id. Then refused_at is null and its repos are woken (a look now; mirrors
+       retry within their backoff). 409 another account's token (add it as a new connection and reconnect repos through it:
+       PUT …/remote); a new GitLab project or group access token is always another account (a new bot), and its 409 says to
+       rotate the connection's token on GitLab instead, which keeps the bot. 422 the host refused it or can't say whose it is,
+       404 another owner's
 DELETE /v1/code/owners/{owner}/hosts/{id} → 204   the token is forgotten; repos connected through it stay, disconnected
        (remote.connected false, the mirror paused) until connected again (PUT …/remote)
 GET    /v1/code/owners/{owner}/hosts/{id}/repos?search=&cursor=&limit= → {repos: [{path, id, description, private, archived,
@@ -1560,9 +1567,10 @@ POST   /v1/code/hosts/hooks/{repo id}   a host's webhook for one connected repo,
        recorded keeps only the headers the host's parsing reads, never its secret; one given up on is kept 7 days
 ```
 
-A change from a host's merge request has `origin: {host, number, url}` (and, as before, the number
-and URL in `github_pr` and `github_url`, whatever the host); a work item from a host's issue has
-`origin` and the `source` `<host>#<number>`.
+A change from a host's merge request has `origin: {host, number, url, author?}` (and, as before, the
+number and URL in `github_pr` and `github_url`, whatever the host); a work item from a host's issue
+has `origin` and the `source` `<host>#<number>`. A change made from a merge request has the
+opener's name as its `author` too; `origin.author` is what says it's an account on the host.
 
 ## GitHub
 
