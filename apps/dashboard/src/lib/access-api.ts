@@ -373,9 +373,9 @@ export interface Checkup {
   grant: { id: string; name: string; kind: Grant["kind"]; last_used_at: number | null; expires_at: number | null; created_at: number; sponsor?: string | null; suspended?: Suspension | null };
   /** Most serious first. */
   findings: {
-    kind: "suspended" | "pending" | "unapproved" | "review_due" | "everything" | "refused_identity" | "never_expires" | "secret_client" | "unused" | "narrower" | "roams" | "no_sponsor";
+    kind: "suspended" | "pending" | "unapproved" | "review_due" | "everything" | "refused_identity" | "never_expires" | "secret_client" | "unused" | "narrower" | "roams" | "over_cap" | "no_sponsor";
     why: string;
-    fix: "approve" | "tighten" | "expire" | "revoke" | "limit_addresses" | "rotate_client" | "rotate_identity" | "resume" | "confirm" | "sponsor";
+    fix: "approve" | "tighten" | "expire" | "revoke" | "limit_addresses" | "limit_rate" | "rotate_client" | "rotate_identity" | "resume" | "confirm" | "sponsor";
   }[];
 }
 
@@ -389,7 +389,7 @@ export interface CheckupAnswer {
 }
 
 /** Checkup findings, most serious first. */
-const FINDING_ORDER: Checkup["findings"][number]["kind"][] = ["suspended", "pending", "unapproved", "review_due", "everything", "refused_identity", "never_expires", "secret_client", "unused", "roams", "narrower", "no_sponsor"];
+const FINDING_ORDER: Checkup["findings"][number]["kind"][] = ["suspended", "pending", "unapproved", "review_due", "everything", "refused_identity", "never_expires", "secret_client", "unused", "roams", "narrower", "over_cap", "no_sponsor"];
 
 /** The checkup's tokens, the most serious first (by each one's worst finding, then how many). */
 export function byConcern(list: Checkup[]): Checkup[] {
@@ -404,6 +404,7 @@ export const FIX_LABEL: Record<Checkup["findings"][number]["fix"], string> = {
   expire: "Give it an expiry",
   revoke: "Revoke",
   limit_addresses: "Limit addresses",
+  limit_rate: "Limit its rate",
   rotate_client: "Rotate to a key",
   rotate_identity: "Rotate to one project's identity",
   resume: "Resume",
@@ -803,6 +804,10 @@ export interface Policy {
   require_expiry?: boolean;
   /** Tokens unused this many days stop working. */
   max_idle_days?: number | null;
+  /** The most requests a minute a token made or changed from now on may make (a consent gets it set). */
+  max_rate_per_minute?: number | null;
+  /** The most live tokens and connections one person holds (1 to 100; roll's own 100 when left out). */
+  max_tokens_per_person?: number | null;
   /** A person's token reaching any of these waits for an admin's approval (GitHub's organizations' rule). */
   approve_people?: Action[];
   /** What needs more than one approver, and whose (each rule covering a request is a gate). */
@@ -915,6 +920,8 @@ const POLICY_SETTINGS: { [K in keyof Policy]-?: { name: string; read: (v: NonNul
   max_days: { name: "Longest lifetime", read: (d) => `${d} days`, none: "no limit" },
   require_expiry: { name: "Tokens must expire", read: onOff },
   max_idle_days: { name: "Unused tokens stop", read: (d) => `after ${d} days`, none: "never" },
+  max_rate_per_minute: { name: "Requests a minute, per token", read: (r) => `at most ${r}`, none: "no cap" },
+  max_tokens_per_person: { name: "Tokens per person", read: (n) => `at most ${n}`, none: "at most 100" },
   approve_people: { name: "People's tokens need your approval", read: (a) => a },
   approval_rules: { name: "Approvals", read: (r) => r.map(describeApprovalRule) },
   agents_ask: { name: "Agents always ask before", read: (r) => r.map(describeAskRule) },

@@ -139,7 +139,9 @@ pub async fn exchange(a: Arc<Access>, headers: &HeaderMap, f: &HashMap<String, S
     let end = parent.expires_at.map_or(now + expires_in * 1000, |e| e.min(now + expires_in * 1000));
     // A product's own cap can only bring it forward; the token policy holds it as any token.
     let end = a.within_cap(&rules, Some(end)).unwrap_or(end);
-    a.meets_policy(&rules, Some(end)).map_err(|e| invalid(e.to_string()))?;
+    // The policy's rate cap brings the child's limit down, never refuses it (it's within the parent's).
+    let rate = a.within_rate(parent.rate_per_minute);
+    a.meets_policy(&rules, Some(end), rate).map_err(|e| invalid(e.to_string()))?;
     let name = match get("name") {
         Some(n) => n,
         None => format!("{} (narrowed)", parent.name.chars().take(64 - " (narrowed)".len()).collect::<String>()),
@@ -147,7 +149,7 @@ pub async fn exchange(a: Arc<Access>, headers: &HeaderMap, f: &HashMap<String, S
     if !a.sign_ins.allow(&format!("{EXCHANGED}{}", parent.id), EXCHANGES_PER_MINUTE) {
         return Err(Error::TooMany(format!("at most {EXCHANGES_PER_MINUTE} exchanges a minute for one token")));
     }
-    let new = NewGrant { name, rules, expires_at: Some(end), ask_otherwise, ..Default::default() };
+    let new = NewGrant { name, rules, expires_at: Some(end), rate_per_minute: rate, ask_otherwise, ..Default::default() };
     let audience = (mcp_only || parent.mcp_only).then_some(crate::store::AUDIENCE_MCP);
     let (a2, p2) = (a.clone(), parent.clone());
     tokio::task::spawn_blocking(move || {

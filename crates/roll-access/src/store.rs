@@ -234,6 +234,34 @@ pub const USER_MAX_GRANTS: usize = 100;
 /// exchanged child ([`Store::create_child`]) only until it ends, since it ends within the hour and
 /// nothing else would ever free its place.
 const COUNTED_GRANTS: &str = "revoked_at IS NULL AND kind <> 'workload' AND (parent IS NULL OR expires_at > ?)";
+/// Room for one more grant of `user`'s (`None`: no person's), inside the write that makes it:
+/// everyone's [`MAX_GRANTS`], and a person's [`USER_MAX_GRANTS`] or the policy's
+/// `max_tokens_per_person` when it's lower (docs/permissions.md, "Caps per person"), the policy
+/// read in the same transaction as the count.
+pub(crate) fn check_room(c: &code_sql::Conn<'_>, user: Option<&str>, now: i64) -> Result<()> {
+    // Live ones: a revoked token doesn't keep a place.
+    let count: i64 = c.query_row(&format!("SELECT COUNT(*) FROM grants WHERE {COUNTED_GRANTS}"), [now], |r| r.get(0))?;
+    if count as usize >= MAX_GRANTS {
+        return Err(Error::Conflict(format!("at most {MAX_GRANTS} tokens: revoke some first")));
+    }
+    // One person never fills everyone's room.
+    let Some(u) = user else { return Ok(()) };
+    let theirs: i64 = c.query_row(&format!("SELECT COUNT(*) FROM grants WHERE user_id = ? AND {COUNTED_GRANTS}"), params![u, now], |r| r.get(0))?;
+    let policy: Option<String> = c.query_row("SELECT value FROM settings WHERE key = 'policy'", (), |r| r.get(0)).optional()?;
+    let cap = policy.and_then(|v| serde_json::from_str::<crate::Policy>(&v).ok()).and_then(|p| p.max_tokens_per_person);
+    if let Some(cap) = cap.filter(|c| (*c as usize) < USER_MAX_GRANTS)
+        && theirs >= i64::from(cap)
+    {
+        return Err(Error::Conflict(format!(
+            "roll's policy: a person holds at most {cap} live tokens and connections, and you have {theirs}: revoke ones you don't use first (the access page, or roll token revoke <id>)"
+        )));
+    }
+    if theirs as usize >= USER_MAX_GRANTS {
+        return Err(Error::Conflict(format!("a person has at most {USER_MAX_GRANTS} live tokens and connections: revoke some first")));
+    }
+    Ok(())
+}
+
 /// A registered client's id prefix: the client itself, signed (`Store::register_client`).
 pub const CLIENT_PREFIX: &str = "rlc_";
 /// roll's own CLI (`roll login`): the one first-party client, built into every deployment and
@@ -553,16 +581,7 @@ fn insert_oauth_grant(c: &code_sql::Conn<'_>, grant_id: &str, client: &Client, n
     // Only a person consents: the operator's own connection (no `user`) has no personal anything.
     let consented = signed_in == SignedIn::ByPerson && user.is_some();
     // The same room a token takes: everyone's, and its person's.
-    let count: i64 = c.query_row(&format!("SELECT COUNT(*) FROM grants WHERE {COUNTED_GRANTS}"), [now], |r| r.get(0))?;
-    if count as usize >= MAX_GRANTS {
-        return Err(Error::Conflict(format!("at most {MAX_GRANTS} tokens: revoke some first")));
-    }
-    if let Some(u) = user {
-        let theirs: i64 = c.query_row(&format!("SELECT COUNT(*) FROM grants WHERE user_id = ? AND {COUNTED_GRANTS}"), params![u, now], |r| r.get(0))?;
-        if theirs as usize >= USER_MAX_GRANTS {
-            return Err(Error::Conflict(format!("a person has at most {USER_MAX_GRANTS} live tokens and connections: revoke some first")));
-        }
-    }
+    check_room(c, user, now)?;
     let uris = serde_json::to_string(&client.redirect_uris).unwrap_or_default();
     c.execute("INSERT INTO oauth_clients (id, name, uri, redirect_uris, created_at, facts) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING", params![client.id, client.name, client.uri, uris, now, client.facts])?;
     let rules = serde_json::to_string(&new.rules).unwrap_or_default();
@@ -1655,18 +1674,7 @@ impl Store {
         // Only a grant no person owns has a sponsor (`Grant::sponsorable`).
         let sponsor = new.sponsor.as_deref().filter(|_| user.is_none() && !new.decoy);
         self.db.write(|c| {
-            // Live ones: a revoked token doesn't keep a place.
-            let count: i64 = c.query_row(&format!("SELECT COUNT(*) FROM grants WHERE {COUNTED_GRANTS}"), [now], |r| r.get(0))?;
-            if count as usize >= MAX_GRANTS {
-                return Err(Error::Conflict(format!("at most {MAX_GRANTS} tokens: revoke some first")));
-            }
-            // One person never fills everyone's room.
-            if let Some(u) = user {
-                let theirs: i64 = c.query_row(&format!("SELECT COUNT(*) FROM grants WHERE user_id = ? AND {COUNTED_GRANTS}"), params![u, now], |r| r.get(0))?;
-                if theirs as usize >= USER_MAX_GRANTS {
-                    return Err(Error::Conflict(format!("a person has at most {USER_MAX_GRANTS} live tokens and connections: revoke some first")));
-                }
-            }
+            check_room(c, user, now)?;
             let shown = (kind == GrantKind::Token).then(|| hint(&token));
             c.execute(
                 "INSERT INTO grants (id, name, kind, rules, expires_at, ip_allow, created_by, created_at, client_id, rate_per_minute, user_id, ask_otherwise, not_before, pending, hint, decoy, consented, sponsor, reviewed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
@@ -2169,6 +2177,14 @@ impl Store {
             tracing::warn!(error = %e, "recording a token's last use");
             None
         })
+    }
+
+    /// How many tokens and connections each person holds, as the write that makes one counts them
+    /// ([`check_room`]): the checkup names who is past the policy's `max_tokens_per_person`.
+    pub fn counted_per_person(&self) -> Result<std::collections::HashMap<String, i64>> {
+        let sql = format!("SELECT user_id, COUNT(*) FROM grants WHERE user_id IS NOT NULL AND {COUNTED_GRANTS} GROUP BY user_id");
+        let rows: Vec<(String, i64)> = self.db.read(|c| c.query(&sql, [code_sql::now_ms()], |r| Ok((r.get(0)?, r.get(1)?))))?;
+        Ok(rows.into_iter().collect())
     }
 
     /// How many networks each grant has been used from.
@@ -3173,17 +3189,18 @@ impl Store {
     /// made meanwhile is never lost or approved unseen. Nothing else about it changes. Answers the
     /// connection and whether the rule was new.
     /// `ends`: the connection's end with the rule added (a product's cap may bring it forward;
-    /// never later than it is).
-    pub fn apply_step_up(&self, id: &str, grant_id: &str, ends: Option<i64>, needs_approval: &dyn Fn(&Scope, bool) -> bool) -> Result<(Grant, bool)> {
+    /// never later than it is). `rate`: its requests a minute (the policy's cap may bring it down;
+    /// never higher than it is).
+    pub fn apply_step_up(&self, id: &str, grant_id: &str, ends: Option<i64>, rate: Option<u32>, needs_approval: &dyn Fn(&Scope, bool) -> bool) -> Result<(Grant, bool)> {
         let now = code_sql::now_ms();
         let added = self.db.write(|c| {
             let rule: Option<String> = c.query_row("SELECT rule FROM oauth_step_ups WHERE id = ? AND grant_id = ? AND expires_at > ?", params![id, grant_id, now], |r| r.get(0)).optional()?;
             c.execute("DELETE FROM oauth_step_ups WHERE id = ?", [id])?;
             let rule: roll_auth::scope::Rule = rule.and_then(|r| serde_json::from_str(&r).ok()).ok_or_else(|| Error::BadRequest("that step-up is used or expired: retry the call".into()))?;
-            let (rules, revoked, expires, pending, ask): (String, Option<i64>, Option<i64>, bool, bool) = c.query_row(
-                "SELECT rules, revoked_at, expires_at, pending, ask_otherwise FROM grants WHERE id = ?",
+            let (rules, revoked, expires, pending, ask, was_rate): (String, Option<i64>, Option<i64>, bool, bool, Option<i64>) = c.query_row(
+                "SELECT rules, revoked_at, expires_at, pending, ask_otherwise, rate_per_minute FROM grants WHERE id = ?",
                 [grant_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
             )?;
             if revoked.is_some() || expires.is_some_and(|e| e <= now) {
                 return Err(Error::BadRequest("no such step-up of yours: retry the call that was refused".into()));
@@ -3201,6 +3218,10 @@ impl Store {
             c.execute("UPDATE grants SET pending = ? WHERE id = ?", params![waits, grant_id])?;
             if let Some(t) = ends.filter(|t| expires.is_none_or(|e| e > *t)) {
                 c.execute("UPDATE grants SET expires_at = ? WHERE id = ?", params![t, grant_id])?;
+            }
+            // The policy's rate cap, as `ends` is a product's lifetime cap: only ever lower.
+            if let Some(r) = rate.map(i64::from).filter(|r| was_rate.is_none_or(|w| w > *r)) {
+                c.execute("UPDATE grants SET rate_per_minute = ? WHERE id = ?", params![r, grant_id])?;
             }
             set_rules(c, grant_id, &serde_json::to_string(&scope).unwrap_or_default())?;
             Ok::<_, Error>(true)

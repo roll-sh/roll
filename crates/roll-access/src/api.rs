@@ -632,13 +632,25 @@ pub(crate) fn checkup_rows(a: &Access, who: &Who) -> crate::Result<CheckupRows> 
     let counts = a.store.network_counts()?;
     let machines: std::collections::HashMap<String, crate::store::ListedClient> = a.store.machine_clients()?.into_iter().map(|c| (c.grant_id.clone(), c)).collect();
     let (last_scan, stored) = a.store.checkup_findings()?;
+    let all = a.store.list()?;
+    // Past the policy's `max_tokens_per_person`: each such person's least recently used live
+    // tokens, as many as they're over by (never a decoy: unused is what it's for).
+    let mut over_count: std::collections::HashMap<String, (u32, i64)> = Default::default();
+    if let Some(cap) = policy.max_tokens_per_person {
+        for (user, n) in a.store.counted_per_person()?.into_iter().filter(|(_, n)| *n > i64::from(cap)) {
+            let mut theirs: Vec<_> = all.iter().filter(|g| g.user.as_deref() == Some(user.as_str()) && g.live(now) && !g.decoy).collect();
+            theirs.sort_by_key(|g| (g.last_used_at.unwrap_or(g.created_at), g.created_at));
+            let by = usize::try_from(n - i64::from(cap)).unwrap_or(0);
+            over_count.extend(theirs.into_iter().take(by).map(|g| (g.id.clone(), (cap, n))));
+        }
+    }
     let mut computed_at: Option<i64> = None;
     let mut out = Vec::new();
     // A disabled or deleted person's tokens are dead already (the gate refuses them), so nothing
     // on them needs fixing. Only a sure "gone" skips one: a lookup that failed keeps it.
     let mut gone: std::collections::HashMap<String, bool> = Default::default();
     let people = a.people.get().cloned();
-    for g in a.store.list()?.into_iter().filter(|g| g.live(now) && sees(who, g)) {
+    for g in all.into_iter().filter(|g| g.live(now) && sees(who, g)) {
         if let (Some(user), Some(people)) = (&g.user, &people)
             && *gone.entry(user.clone()).or_insert_with(|| matches!(people.person_now(user), Ok(None)))
         {
@@ -657,7 +669,11 @@ pub(crate) fn checkup_rows(a: &Access, who: &Who) -> crate::Result<CheckupRows> 
         });
         // A sponsored grant past its review's due date (the policy's `reviews`).
         let review_due = policy.reviews.as_ref().is_some_and(|r| g.sponsor.is_some() && g.sponsorable() && now >= crate::store::review_due_at(&g, r.every_ms(), r.since.unwrap_or(0)));
-        let seen = crate::checkup::Seen { networks: counts.get(&g.id).copied().unwrap_or(0), narrower, machine, review_due };
+        let over = crate::checkup::Over {
+            rate: policy.max_rate_per_minute.filter(|cap| !g.decoy && g.rate_per_minute.is_none_or(|r| r > *cap)),
+            count: over_count.get(&g.id).copied(),
+        };
+        let seen = crate::checkup::Seen { networks: counts.get(&g.id).copied().unwrap_or(0), narrower, machine, review_due, over };
         let mut findings = crate::checkup::findings(&g, &seen, now);
         // A person sees that their own waits elsewhere; deciding it isn't theirs.
         if matches!(who, Who::User(_)) {
@@ -755,6 +771,9 @@ impl Access {
         if !named {
             return Err(Error::Forbidden("create_grant needs the caller's request: these extensions name no one".into()));
         }
+        // A product's own token for its caller names no rate: the policy's cap is set on it.
+        let mut new = new;
+        new.rate_per_minute = self.within_rate(new.rate_per_minute);
         self.create_for(ext, new).await
     }
 
@@ -800,7 +819,11 @@ impl Access {
         if user.is_none() && new.sponsor.is_none() {
             new.sponsor = ext.get::<roll_auth::SignedIn>().map(|u| u.user.clone());
         }
-        self.meets_policy(&new.rules, new.expires_at)?;
+        // A decoy allows nothing, so it isn't asked for a rate: it gets the cap.
+        if new.decoy {
+            new.rate_per_minute = self.within_rate(new.rate_per_minute);
+        }
+        self.meets_policy(&new.rules, new.expires_at, new.rate_per_minute)?;
         let made = blocking(self.clone(), move |a| a.store.create(&new, GrantKind::Token, &by, None, user.as_deref())).await?;
         self.tell_added(&made.0, Added::Token, ext);
         if let Some(handle) = asker {
@@ -959,9 +982,9 @@ async fn update(State(a): S, ext: Extensions, Path(id): Path<String>, body: axum
         let ask_otherwise = change.ask_otherwise.unwrap_or(target.ask_otherwise);
         check_within(&a, &g, &Shape { rules: &rules, expires_at: expires, ip_allow: &ips, rate, ask_otherwise }).await?;
     }
-    // A token whose rules, lifetime or addresses change meets the policy as it is now.
-    if change.rules.is_some() || change.expires_at.is_some() || change.ip_allow.is_some() {
-        a.meets_policy(change.rules.as_ref().unwrap_or(&target.rules), change.expires_at.unwrap_or(target.expires_at))?;
+    // A token whose rules, lifetime, addresses or rate change meets the policy as it is now.
+    if change.rules.is_some() || change.expires_at.is_some() || change.ip_allow.is_some() || change.rate_per_minute.is_some() {
+        a.meets_policy(change.rules.as_ref().unwrap_or(&target.rules), change.expires_at.unwrap_or(target.expires_at), change.rate_per_minute.unwrap_or(target.rate_per_minute))?;
     }
     // A person widening their own token past what the policy has an admin approve: it waits again.
     let asker = match &who_handle {
@@ -1185,7 +1208,7 @@ async fn rotate(State(a): S, ext: Extensions, Path(id): Path<String>, body: axum
         may_touch(&a, &g, &target).await?;
     }
     // A new secret is a new token: it meets the policy (set an expiry first if it must expire).
-    a.meets_policy(&target.rules, target.expires_at)?;
+    a.meets_policy(&target.rules, target.expires_at, target.rate_per_minute)?;
     let keep = body.keep_old_for_s.map(|s| s * 1000);
     let (grant, token) = blocking(a, move |a| a.store.rotate(&id, keep)).await?;
     Ok(Json(json!({ "grant": grant, "token": token })))
@@ -1559,7 +1582,7 @@ async fn remembered(a: &Arc<Access>, id: &str, remember: Option<&str>) -> crate:
             // For good is a change to the token: it meets the policy as it is now, with the rules.
             let mut with = grant.rules.clone();
             with.0.extend(rules.iter().cloned());
-            a.meets_policy(&with, grant.expires_at)?;
+            a.meets_policy(&with, grant.expires_at, grant.rate_per_minute)?;
             None
         }
     };

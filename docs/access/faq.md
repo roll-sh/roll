@@ -157,6 +157,34 @@ Wait `Retry-After` seconds, or `roll token edit tok_… --rate <n>`. Rules:
 roll couldn't check the answer for what this token may see, so it didn't pass it on. Ask for less
 (a page, a filter), or use a token that may see all of it.
 
+## Making or changing a token
+
+The token policy holds every token made or changed from when it's set ([permissions.md, "Managing
+grants"](../permissions.md#managing-grants) and ["Caps per person"](../permissions.md#caps-per-person)).
+
+### `conflict` (409)
+
+> roll's policy: a person holds at most <n> live tokens and connections, and you have <m>: revoke ones you don't use first (the access page, or roll token revoke <id>)
+
+Your tokens and connections are at the policy's `max_tokens_per_person`. Revoke ones you don't use:
+the checkup names the least recently used (`roll token checkup`). Without that setting, roll's own
+cap says:
+
+> a person has at most 100 live tokens and connections: revoke some first
+
+### `bad_request` (400)
+
+> roll's policy: a token makes at most <n> requests a minute; set rate_per_minute to <n> or less
+
+The policy's `max_rate_per_minute`. Give the token a rate: `roll token create … --rate <n>`, or
+`roll token edit tok_… --rate <n>` before you change or rotate an older one.
+
+> roll's policy: a token lives at most <n> days; set expires_at
+
+> roll's policy: every token expires; set expires_at
+
+The policy's `max_days` or `require_expiry`. Give the token an expiry (`--expires 30d`).
+
 ## Approvals
 
 ### `approval_pending`

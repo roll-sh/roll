@@ -78,6 +78,8 @@ resource "roll_access_policy" "tokens" {
   approval_rules = jsonencode([{ product = "secrets", actions = ["reveal"], environments = ["production"], approvals = 2 }])
   never          = jsonencode([{ product = "postgres", actions = ["delete"], environments = ["production"] }])
   reviews_every_days = 90
+  max_rate_per_minute   = 600
+  max_tokens_per_person = 20
 }
 resource "roll_mcp_upstream" "docs" {
   name                  = "docs"
@@ -132,7 +134,7 @@ resource "roll_mcp_upstream" "docs" {
 						if reviewsOn["every_days"] != float64(90) || reviewsOn["since"] == nil {
 							return fmt.Errorf("reviews sent: %v", policy)
 						}
-						if policy["max_days"] != float64(90) || policy["require_expiry"] != true || policy["a_newer_setting"] != true || fmt.Sprint(policy["approval_rules"]) != "[map[actions:[reveal] approvals:2 environments:[production] product:secrets]]" || fmt.Sprint(policy["never"]) != "[map[actions:[delete] environments:[production] product:postgres]]" || policy["exempt_admins"] != false {
+						if policy["max_days"] != float64(90) || policy["require_expiry"] != true || policy["a_newer_setting"] != true || fmt.Sprint(policy["approval_rules"]) != "[map[actions:[reveal] approvals:2 environments:[production] product:secrets]]" || fmt.Sprint(policy["never"]) != "[map[actions:[delete] environments:[production] product:postgres]]" || policy["exempt_admins"] != false || policy["max_rate_per_minute"] != float64(600) || policy["max_tokens_per_person"] != float64(20) {
 							return fmt.Errorf("policy sent: %v", policy)
 						}
 						if fmt.Sprint(upstream["limits"]) != "map[calls_per_minute:60 per_caller_per_minute:<nil>]" || !slices.Contains(f.received, "upstream-key-1") {
@@ -219,6 +221,7 @@ func TestAccessPolicyWritesAndReadsEverySetting(t *testing.T) {
 	ctx := context.Background()
 	m := accessPolicyModel{
 		MaxDays: types.Int64Value(90), RequireExpiry: types.BoolValue(true), MaxIdleDays: types.Int64Value(30),
+		MaxRatePerMinute: types.Int64Value(600), MaxTokensPerPerson: types.Int64Value(20),
 		ApprovePeople: types.SetValueMust(types.StringType, []attr.Value{types.StringValue("reveal")}),
 		ApprovalRules: types.StringValue(`[{"product":"secrets","actions":["reveal"],"approvals":2}]`),
 		AgentsAsk:     types.StringValue(`[{"product":"apps","actions":["deploy"]}]`),
