@@ -287,7 +287,7 @@ impl Control {
                 let start = if r.start == "latest" { Start::Latest } else { Start::Earliest };
                 let cursor = Some(r.cursor.as_str()).filter(|c| !c.is_empty());
                 let found = match hub.ends(&r.maker, &r.stream, &r.topic).await {
-                    Ok(ends) if stream::has_news(cursor, start, &ends) => Some(ends_key(&ends)).filter(|k| r.woke_for.as_deref() != Some(k)),
+                    Ok(ends) if stream::has_news(cursor, start, &ends) => Some(ends_key(&ends)).filter(|k| r.woke_for.as_deref() != Some(k.as_str())),
                     Ok(_) => None,
                     Err(e) => {
                         tracing::debug!(cluster = c.name, connector = r.connector, error = e.message(), "reading a linked topic's end offsets failed");
@@ -307,7 +307,7 @@ impl Control {
             // Recorded before the load (which pauses the rows): the same ends never wake it again
             // unless its cursor moves.
             for (r, k) in &news {
-                let _ = self.store.set_stream_wake(&c.id, &r.connector, None, Some(k)).await;
+                let _ = self.store.set_stream_wake(&c.id, &r.connector, None, Some(k.as_str())).await;
             }
             if !self.wake_for_jobs(&c).await {
                 for (r, _) in &news {
