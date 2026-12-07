@@ -304,9 +304,18 @@ function SessionRow({ session: s, open, onToggle, onPath, onPreview }: { session
             {since(s.at)}
           </span>
         </div>
-        {s.error && <p className="mt-1 truncate font-mono text-[11px] text-danger">{s.error}</p>}
+        {s.error && (
+          <p title={s.error} className="mt-1 truncate font-mono text-[11px] text-danger">
+            {s.error}
+          </p>
+        )}
         <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11.5px] text-muted">
-          <span title={s.title} className="min-w-0 truncate">{s.title}</span>
+          {/* main's preview is titled by its branch: said once. */}
+          {s.title !== previewOf(s) && (
+            <span title={s.title} className="min-w-0 truncate">
+              {s.title}
+            </span>
+          )}
           <span className="shrink-0 font-mono text-[11px] text-subtle">{previewOf(s)}</span>
           {holds && <span className="shrink-0 text-subtle">{holds}</span>}
           <span className="shrink-0 font-mono text-[11px] text-subtle tabular-nums">{duration(s.ms)}</span>
