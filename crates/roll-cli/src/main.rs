@@ -901,7 +901,7 @@ async fn main() -> anyhow::Result<()> {
             }
             // Through an outage: don't wait on a hung rolld, and a workload identity's login that
             // gets no answer goes on to the fallback (whose key is ROLL_FALLBACK_KEY then).
-            let timed = Api { http: http().connect_timeout(std::time::Duration::from_secs(5)).timeout(std::time::Duration::from_secs(30)).build()?, ..api };
+            let timed = Api { http: crate::http().connect_timeout(std::time::Duration::from_secs(5)).timeout(std::time::Duration::from_secs(30)).build()?, ..api };
             let api = match secrets_api(&timed).await {
                 Ok(a) => a,
                 Err(e) if secrets::no_answer(&e) => {
