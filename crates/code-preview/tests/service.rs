@@ -1101,7 +1101,7 @@ async fn usage_is_the_runs_cost_plus_the_markup_and_what_didnt_run_is_free() {
     assert_eq!(s, 200, "{u}");
     let t = &u["totals"];
     assert_eq!((t["runs"].as_i64(), t["not_run"].as_i64(), t["free_runs"].as_i64()), (Some(1), Some(3), Some(2)), "{u}");
-    assert_eq!(t["free"], json!({ "no_rates": 1, "roll": 1, "probe": 0, "unrunnable": 0, "stopped": 0, "unrecorded": 0 }), "{u}");
+    assert_eq!(t["free"], json!({ "no_rates": 1, "roll": 1, "probe": 0, "unrunnable": 0, "stopped": 0, "own_runner": 0, "unrecorded": 0 }), "{u}");
     assert_eq!((t["cost_nanos"].as_i64(), t["price_nanos"].as_i64(), t["markup_nanos"].as_i64()), (Some(c), Some(p), Some(p - c)), "{u}");
     assert_eq!(u["markup_percent"], 20);
     let (_, r) = api(&a.code, "GET", "/v1/code/repos/acme/web/ci/usage").await;
