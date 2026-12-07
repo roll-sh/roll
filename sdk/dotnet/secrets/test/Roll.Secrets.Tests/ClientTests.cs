@@ -204,7 +204,7 @@ public class ClientTests
     [Fact]
     public async Task AWatchPollsAServerThatAnswersAtOnce()
     {
-        int digest = 1, digests = 0;
+        int digest = 1, digests = 0, broken = 0;
         using var rolld = new FakeRolld(r =>
         {
             if (r.Path == Env + "/digest")
@@ -214,8 +214,9 @@ public class ClientTests
             }
             if (r.Path == Env + "/values")
             {
-                return Volatile.Read(ref digest) == 2
-                    ? new(200, FakeRolld.Values(new(), problems: new object[] { new Dictionary<string, string> { ["key"] = "A", ["problem"] = "no such key B" } }))
+                // Once broken (a link down for a moment): the next read resolves, the digest unchanged.
+                return Interlocked.Exchange(ref broken, 0) == 1
+                    ? new(200, FakeRolld.Values(new(), problems: new object[] { new Dictionary<string, string> { ["key"] = "A", ["problem"] = "the link didn't answer" } }))
                     : new(200, FakeRolld.Values(new() { ["A"] = "v" + Volatile.Read(ref digest) }));
             }
             return FakeRolld.Error(404, "not found");
@@ -237,13 +238,14 @@ public class ClientTests
         {
             Assert.IsType<InvalidOperationException>(await Next(errors));
             Assert.Equal("v1", await Next(seen));
-            // A change that doesn't resolve keeps what's running and says why.
+            // A change that doesn't resolve keeps what's running, says why, and is read again after
+            // a backoff, though the digest doesn't move again.
+            Volatile.Write(ref broken, 1);
             Volatile.Write(ref digest, 2);
             var e = Assert.IsType<RollSecretsException>(await Next(errors));
             Assert.Equal(409, e.Status);
             Assert.Equal("unresolved", e.Code);
-            Volatile.Write(ref digest, 3);
-            Assert.Equal("v3", await Next(seen));
+            Assert.Equal("v2", await Next(seen));
             int before = Volatile.Read(ref digests);
             await Task.Delay(300);
             int asked = Volatile.Read(ref digests) - before;
@@ -497,8 +499,7 @@ public class ClientTests
 
         var v = await c.ValuesAsync("production");
         Assert.Equal(fake, v["API_KEY"]);
-        Assert.Contains("API_KEY", v.ToString());
-        Assert.DoesNotContain(fake, v.ToString());
+        Assert.Equal("Values{keys: [API_KEY], problems: 0, leases: 0}", v.ToString());
         var missing = Assert.Throws<KeyNotFoundException>(() => v["NOPE"]);
         Assert.DoesNotContain(fake, missing.Message);
         Assert.DoesNotContain("rlt_fake_token", c.ToString());

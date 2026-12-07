@@ -18,6 +18,7 @@ import java.util.Map;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.Test;
@@ -220,13 +221,15 @@ class RollSecretsTest {
     void aWatchPollsAServerThatAnswersAtOnce() throws Exception {
         AtomicInteger digest = new AtomicInteger(1);
         AtomicInteger digests = new AtomicInteger();
+        AtomicBoolean broken = new AtomicBoolean();
         try (FakeRolld rolld = new FakeRolld(r -> {
             if (r.path.equals(ENV + "/digest")) {
                 digests.incrementAndGet();
                 r.answer(200, Map.of("digest", "d" + digest.get()));
             } else if (r.path.equals(ENV + "/values")) {
-                if (digest.get() == 2) {
-                    r.answer(200, Map.of("values", Map.of(), "problems", List.of(Map.of("key", "A", "problem", "no such key B")), "leases", List.of()));
+                // Once broken (a link down for a moment): the next read resolves, the digest unchanged.
+                if (broken.getAndSet(false)) {
+                    r.answer(200, Map.of("values", Map.of(), "problems", List.of(Map.of("key", "A", "problem", "the link didn't answer")), "leases", List.of()));
                 } else {
                     r.answer(200, FakeRolld.values(Map.of("A", "v" + digest.get()), List.of()));
                 }
@@ -239,13 +242,14 @@ class RollSecretsTest {
             BlockingQueue<RuntimeException> errors = new LinkedBlockingQueue<>();
             try (Watch w = c.watch("production", WatchOptions.of(v -> seen.add(v.get("A"))).every(Duration.ofMillis(20)).onError(errors::add))) {
                 assertEquals("v1", seen.poll(5, TimeUnit.SECONDS));
-                // A change that doesn't resolve keeps what's running and says why.
+                // A change that doesn't resolve keeps what's running, says why, and is read again
+                // after a backoff, though the digest doesn't move again.
+                broken.set(true);
                 digest.set(2);
                 RollSecretsException e = (RollSecretsException) errors.poll(5, TimeUnit.SECONDS);
                 assertEquals(409, e.status());
                 assertEquals("unresolved", e.code());
-                digest.set(3);
-                assertEquals("v3", seen.poll(5, TimeUnit.SECONDS));
+                assertEquals("v2", seen.poll(5, TimeUnit.SECONDS));
                 int before = digests.get();
                 Thread.sleep(200);
                 int asked = digests.get() - before;
