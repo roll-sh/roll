@@ -2174,7 +2174,7 @@ impl Store {
                     params![id, r.connector, r.stream, r.topic, r.maker, r.cursor, r.start, r.crons, r.due_at, woke_for],
                 )?;
             }
-            Ok(())
+            Ok::<(), code_sql::Error>(())
         })?;
         Ok(())
     }
