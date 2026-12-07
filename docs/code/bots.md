@@ -1883,6 +1883,42 @@ Where the build differs from this design, both here and in `http-api.md`:
     `roll:long <steps> <ms>` (a plan, then read, search, edit, test and text steps), `roll:ask` (a
     question with two choices, halfway) and `roll:limit <seconds>` (the plan's limit at the end).
     `fake` and `echo` steer natively, so a steer reaches a running turn.
+- From the first live run (the dashboard on a real rolld, the fake provider's scripted turns):
+  - A request the provider opens on the bot's thread (an approval, a question) is a request of the
+    session, so a bot working at night is seen. `bot.report` opens its row the first pass it sees it
+    pending in the mirror (key `thread:<req_…>`, `payload.data` `{for: "thread", request, machine,
+    thread, type}`), for the turn's asker when a person asked, else any writer of the repo (a
+    question with no named person); `bot_request` events, Needs you and `waiting_for` follow as for
+    any other. Its kind is `approval` (options the provider's decisions: `accept` "Approve",
+    `accept_for_session` "Approve for this session", `decline` "Deny", `cancel` "Deny and stop") or
+    `question` (one question: its choices as `o0`, `o1`…, or words; several: listed in the body and
+    answered in words, each). `BotRequest.thread_request` is the thread request's id.
+  - Answering it through `POST …/bots/requests/{id}/answer` sends `request.respond` to the turn's
+    home, as the person who answered (the daemon's `resolved_by`), with the command id
+    `bot_answer_<brq>_<hash of who and what>`, so the same answer again runs once. The row is
+    answered only once the daemon took it; an offline home gets nothing (503 `home_offline`, the
+    request stays open and roll doesn't retry it on its own: the person answers again), a timeout
+    is 503 `not_sent`.
+  - Answered anywhere else (the canvas, the session screen, a Slack or Discord card), the next
+    `bot.report` pass (the thread's records wake it) closes the row as `answered`, with who and
+    what the daemon recorded; one cancelled on the thread is `withdrawn`, and so is one still open
+    when its turn ends. A stop or a closed session withdraws them like any other.
+  - `SessionSummary.halted` is `{state, reason, text}` of the newest turn when no turn is under
+    way and that one was refused, failed or stopped (null otherwise), so a row can say what to do.
+  - A plan is named in one place (`limits::plan_name`): "@ana's Claude plan", the provider being its
+    id capitalized, never the home's display name for the CLI ("Claude Code", "Fake fake"), which
+    named the program twice over. The busy, paced and limit texts all use it.
+  - The turn that carries on after a plan's limit has the origin `carry_on`, the ended turn's asker,
+    principal, attended and model: the same rights and plan. Its message is roll's own (never
+    fenced as data), and its prompt says why it runs; an answer to its question queues the
+    session's ask again with the origin of the newest turn that isn't a carry-on.
+  - A turn's `reason_text` is its own words, not the tracking comment's: null for a plain done (its
+    time is `ended_at − started_at`), "It needs an answer to go on." for `needs_input`, "It reported
+    that it couldn't finish." for a reported failure. The tracking comment keeps "Done in 1s. Its
+    answer is below."
+  - `Session.log` is `Session.logs`: a `WorkLog` for each of the session's latest 10 turns that ran,
+    newest first, each from its own run in the mirror (its home's), with the same limits (its last
+    50 steps, an output's last 16 KiB); members only, `[]` for anyone else.
 - `GET …/comments` has no MCP tool yet (`no-tool.txt`); `comment_change`, `comment_work`,
   `list_bots`, `bot_session`, `ask_bot`, `message_bot`, `stop_bot_session`, `report`,
   `delegate_work`, `set_work_blockers` and `update_work_plan` are tools; the plan's and the
@@ -2240,12 +2276,14 @@ export interface SessionSummary {
   id: string; bot: string; handle: string; owner: string; subject: Subject; open: boolean;
   ended: "done" | "stopped" | "failed" | "closed" | null; display: DisplayState;
   waiting_for: string | null; branch: string | null; change_id: string | null; turn_count: number;
+  held: { reason: string; text: string; resume_at: number | null } | null;
+  halted: { state: "refused" | "failed" | "stopped"; reason: string | null; text: string } | null;  // no turn under way
   started_by: string; created_at: number; updated_at: number;
 }
 export interface Session extends SessionSummary {
   tracking: string | null; thread_id: string | null; turns: Turn[]; requests: BotRequest[];
   live: SessionLive | null;   // the turn under way, from its home's mirror; null when none
-  log: WorkLog | null;        // the latest turn's work, kept after it ends; members only
+  logs: WorkLog[];            // the latest 10 turns' work, newest first, kept after they end; members only
 }
 export type TurnState =
   | "queued" | "dispatching" | "running" | "waiting" | "held" | "stopping"
@@ -2265,7 +2303,7 @@ export interface Loaded {
 export interface Turn {
   id: string; session: string; seq: number;
   origin: "mention" | "delegate" | "review" | "check" | "chat" | "palette" | "schedule"
-        | "webhook" | "slack" | "discord" | "lead" | "sweep";
+        | "webhook" | "slack" | "discord" | "lead" | "sweep" | "carry_on";
   asked_by: string | null; principal: string; attended: boolean; message: string;
   model: string | null; state: TurnState; reason: string | null; reason_text: string | null;
   resume_at: number | null; credential: TurnCredential | null; home: Home | null;
@@ -2291,9 +2329,10 @@ export interface PlanItem { text: string; status: "pending" | "in_progress" | "c
 export interface SessionLive { step: LiveStep | null; plan: PlanItem[] }
 export interface WorkLog { turn: string; plan: PlanItem[]; steps: LiveStep[]; activity_at: number | null }
 export type RequestKind =
-  | "question" | "plan" | "approve_run" | "access" | "credential" | "review_ready" | "budget" | "blocked";
+  | "question" | "approval" | "plan" | "approve_run" | "access" | "credential" | "review_ready" | "budget" | "blocked";
 export interface BotRequest {
   id: string; session: string; turn: string | null; kind: RequestKind; for_user: string | null;
+  thread_request: string | null;  // the provider's own request on the bot's thread: answering this answers it
   title: string; body: string; options: { id: string; label: string; primary: boolean }[];
   state: "open" | "answered" | "expired" | "withdrawn";
   answer: { option: string | null; text: string | null } | null; answered_by: string | null;  // option null: answered in words

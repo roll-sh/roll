@@ -25,10 +25,23 @@ pub(crate) const KEY_MONTHLY_USD: f64 = 50.0;
 /// A turn's longest run when its bot sets none (§7.4).
 pub(crate) const TURN_MINUTES: i64 = 60;
 
+/// Words with their first letter a capital: `claude` → `Claude`.
+fn capitalized(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+}
+
 /// A provider's name as people read it: `claude` → `Claude`.
 fn provider_name(id: &str) -> String {
-    let mut c = id.chars();
-    c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+    capitalized(id)
+}
+
+/// A plan's name, said once wherever it's said: "@ana's Claude plan", or "the Claude plan" when
+/// it's no one's in particular. The provider is its id, capitalized: a home's display name for the
+/// CLI ("Claude Code", "Fake fake") names the program, not the plan.
+pub(crate) fn plan_name(credential: &Value) -> String {
+    let whose = credential["plan_of"].as_str().map_or_else(|| "the".to_string(), |p| format!("@{p}'s"));
+    format!("{whose} {} plan", provider_name(credential["provider"].as_str().unwrap_or_default()))
 }
 
 fn is_plan(credential: &Value) -> bool {
@@ -71,9 +84,7 @@ pub(crate) fn plan_busy(code: &Code, t: &TurnRow, credential: &Value) -> Result<
             live.insert(session);
         }
     }
-    let whose = credential["plan_of"].as_str().unwrap_or("its");
-    let provider = provider_name(credential["provider"].as_str().unwrap_or_default());
-    Ok((live.len() >= PLAN_LIVE).then(|| format!("@{whose}'s {provider} plan already has {PLAN_LIVE} bot sessions running.")))
+    Ok((live.len() >= PLAN_LIVE).then(|| format!("{} already has {PLAN_LIVE} bot sessions running.", capitalized(&plan_name(credential)))))
 }
 
 /// §5.8: an unattended turn on a plan whose window on the home is at [`PACE_PERCENT`] or more
@@ -93,13 +104,12 @@ pub(crate) fn paced(bot: &BotRow, t: &TurnRow, credential: &Value, m: &MachineRo
         .filter(|w| w.used_percent >= PACE_PERCENT && w.resets_at.is_some_and(|r| r > now_ms))
         .max_by_key(|w| w.resets_at)?;
     let resets = (w.resets_at? / 1000) as i64;
-    let whose = credential["plan_of"].as_str().map_or_else(|| "the".to_string(), |p| format!("@{p}'s"));
     // When is `resume_at`'s, for each reader's own clock: no time in the words.
     Some((
         resets,
         format!(
-            "until the window resets: {whose} {} plan is at {:.0}% of its {} window, and work no one is waiting for stops at {PACE_PERCENT:.0}%.",
-            p.name,
+            "until the window resets: {} is at {:.0}% of its {} window, and work no one is waiting for stops at {PACE_PERCENT:.0}%.",
+            plan_name(credential),
             w.used_percent,
             w.label.to_lowercase()
         ),
@@ -134,10 +144,9 @@ pub(crate) fn limited(bot: &BotRow, credential: &Value, run: &agent_proto::Run, 
     let p = m.and_then(|m| m.info.as_ref()).and_then(|i| i.providers.iter().find(|p| p.id.0 == bot.provider));
     let now_ms = code_sql::now_ms().max(0) as u64;
     let resets = limit.resets_at.or_else(|| p.and_then(|p| p.usage_limits.as_ref()).and_then(|l| l.reset_at())).filter(|r| *r > now_ms).map(|r| (r / 1000) as i64);
-    let name = p.map_or(bot.provider.as_str(), |p| p.name.as_str());
     let what = match pool {
         true => "every account in the org's pool is limited".to_string(),
-        false => format!("I hit {} {name} plan's limit", credential["plan_of"].as_str().map_or_else(|| "the".to_string(), |p| format!("@{p}'s"))),
+        false => format!("I hit {}'s limit", plan_name(credential)),
     };
     // When is `resume_at`'s, for each reader's own clock: no time in the words.
     let (ended, waiting) = match resets {

@@ -102,12 +102,291 @@ pub(crate) fn expire_turn(c: &Conn<'_>, promised: &mut Promises, turn: &str) -> 
     Ok(kept)
 }
 
+// ── a thread's own requests ──
+//
+// A provider's own approval or question on a bot's thread (the request the daemon mirrors) is a
+// request like any other: a row opened by `bot.report` the first time it sees it pending, for the
+// turn's asker (else any writer of the repo), with `payload.data` `{for: "thread", request,
+// machine, thread, type}`. An answer here goes to the daemon as `request.respond`, as the person
+// who gave it, and the row closes only once the daemon took it. Answered or cancelled anywhere
+// else (the canvas, the session screen, a chat card), the next `bot.report` pass closes the row;
+// a turn that ends withdraws its rows.
+
+/// The key of a thread request's row.
+fn thread_key(request: &str) -> String {
+    format!("thread:{request}")
+}
+
+/// A decision's option: its id (the wire's own name) and label.
+fn decision_option(d: agent_proto::Decision) -> (&'static str, &'static str) {
+    use agent_proto::Decision::*;
+    match d {
+        Accept => ("accept", "Approve"),
+        AcceptForSession => ("accept_for_session", "Approve for this session"),
+        Decline => ("decline", "Deny"),
+        Cancel => ("cancel", "Deny and stop"),
+    }
+}
+
+/// Text in a fence no line of it can close.
+fn fenced(text: &str) -> String {
+    let mut fence = "```".to_string();
+    while text.contains(&fence) {
+        fence.push('`');
+    }
+    format!("{fence}\n{text}\n{fence}")
+}
+
+/// A thread's request as a request's kind (`approval` or `question`) and payload.
+fn thread_payload(handle: &str, machine: &str, r: &agent_proto::Request) -> (&'static str, Value) {
+    use agent_proto::RequestBody;
+    let data = |kind: &str| json!({ "for": "thread", "request": r.id.as_str(), "machine": machine, "thread": r.thread.as_str(), "type": kind });
+    match &r.body {
+        RequestBody::Approval(a) => {
+            let mut body = vec![a.title.clone()];
+            if let Some(c) = a.command.as_deref().filter(|c| !c.is_empty()) {
+                body.push(fenced(c));
+            }
+            if !a.files.is_empty() {
+                body.push(a.files.iter().take(50).map(|f| format!("- {}", f.path)).collect::<Vec<_>>().join("\n"));
+            }
+            if let Some(why) = a.reason.as_deref().filter(|w| !w.is_empty()) {
+                body.push(format!("Why: {why}"));
+            }
+            let options: Vec<Value> = a
+                .decisions
+                .iter()
+                .map(|d| {
+                    let (id, label) = decision_option(*d);
+                    json!({ "id": id, "label": label, "primary": *d == agent_proto::Decision::Accept })
+                })
+                .collect();
+            let title = format!("@{handle} asks to go ahead: {}", super::turn::first_line(&a.title, 150));
+            ("approval", json!({ "title": title, "body": body.join("\n\n"), "options": options, "data": data("approval") }))
+        }
+        RequestBody::Questions { questions } => {
+            let (body, options) = match questions.as_slice() {
+                [q] => {
+                    let options: Vec<Value> = q.options.iter().enumerate().map(|(i, o)| json!({ "id": format!("o{i}"), "label": o.label, "primary": false })).collect();
+                    (q.question.clone(), options)
+                }
+                qs => {
+                    let lines: Vec<String> = qs
+                        .iter()
+                        .enumerate()
+                        .map(|(i, q)| {
+                            let choices = q.options.iter().map(|o| o.label.as_str()).collect::<Vec<_>>().join(" / ");
+                            let choices = if choices.is_empty() { String::new() } else { format!(" ({choices})") };
+                            format!("{}. **{}**: {}{choices}", i + 1, q.header, q.question)
+                        })
+                        .collect();
+                    (lines.join("\n"), vec![])
+                }
+            };
+            ("question", json!({ "title": format!("@{handle} needs your answer"), "body": body, "options": options, "data": data("questions") }))
+        }
+    }
+}
+
+/// The answer a person gave, as the provider takes it: an approval's decision (the words a note
+/// back to the agent); a question's option or words; several questions' words, for each.
+fn thread_response(r: &agent_proto::Request, option: Option<&str>, text: Option<&str>) -> Result<agent_proto::Response> {
+    use agent_proto::{RequestBody, Response};
+    match &r.body {
+        RequestBody::Approval(a) => {
+            let Some(d) = option.and_then(|o| a.decisions.iter().find(|d| decision_option(**d).0 == o)) else {
+                let ids: Vec<&str> = a.decisions.iter().map(|d| decision_option(*d).0).collect();
+                return Err(Error::Coded(400, "bad_option", format!("Pick one of: {}.", ids.join(", "))));
+            };
+            Ok(Response::Decision { decision: *d, message: text.map(str::to_string) })
+        }
+        RequestBody::Questions { questions } => {
+            let picked = option.and_then(|o| o.strip_prefix('o')).and_then(|i| i.parse::<usize>().ok());
+            let answers = questions
+                .iter()
+                .map(|q| {
+                    let label = picked.filter(|_| questions.len() == 1).and_then(|i| q.options.get(i)).map(|o| o.label.clone());
+                    let words = match (label, text) {
+                        (Some(l), Some(t)) => format!("{l}: {t}"),
+                        (Some(l), None) => l,
+                        (None, Some(t)) => t.to_string(),
+                        (None, None) => String::new(),
+                    };
+                    (q.id.clone(), words)
+                })
+                .collect::<std::collections::BTreeMap<_, _>>();
+            if answers.values().any(String::is_empty) {
+                return Err(Error::Invalid("text is required: this request asks for words".into()));
+            }
+            Ok(Response::Answers { answers })
+        }
+    }
+}
+
+/// What a resolved thread request's answer was, as a row's `answer` (`option` when it was one).
+fn thread_answer(r: &agent_proto::Request) -> Value {
+    use agent_proto::{RequestBody, Response};
+    match (&r.body, &r.response) {
+        (_, Some(Response::Decision { decision, message })) => json!({ "option": decision_option(*decision).0, "text": message }),
+        (RequestBody::Questions { questions }, Some(Response::Answers { answers })) => {
+            let option = match questions.as_slice() {
+                [q] => answers.get(&q.id).and_then(|a| q.options.iter().position(|o| &o.label == a)).map(|i| format!("o{i}")),
+                _ => None,
+            };
+            let text = option.is_none().then(|| answers.values().cloned().collect::<Vec<_>>().join("; "));
+            json!({ "option": option, "text": text })
+        }
+        _ => json!({ "option": null, "text": null }),
+    }
+}
+
+/// The open rows of a turn's thread requests: `(id, the thread request's id)`.
+fn open_thread_rows(c: &Conn<'_>, turn: &str) -> code_sql::Result<Vec<(String, String)>> {
+    let rows: Vec<(String, String)> = c.query("SELECT id, payload FROM bot_requests WHERE turn_id = ? AND state = 'open' AND key LIKE 'thread:%'", [turn], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok(rows.into_iter().filter_map(|(id, p)| parse_json(&p, json!({}))["data"]["request"].as_str().map(|r| (id, r.to_string()))).collect())
+}
+
+/// Inside a write: a resolved thread request's row is answered (by whoever the daemon says
+/// answered it), a cancelled one's withdrawn. Nothing when it's closed already.
+fn close_thread_row(c: &Conn<'_>, promised: &mut Promises, session: &str, id: &str, r: &agent_proto::Request) -> code_sql::Result<Vec<Kept>> {
+    match r.status {
+        agent_proto::RequestStatus::Pending => Ok(vec![]),
+        agent_proto::RequestStatus::Resolved => {
+            let by = r.resolved_by.as_deref().unwrap_or(super::OPERATOR);
+            let by: String = match by {
+                "admin" | "roll" => super::OPERATOR.to_string(),
+                name => c.query_row("SELECT id FROM owners WHERE name = ?", [name], |x| x.get(0)).optional()?.unwrap_or_else(|| name.to_string()),
+            };
+            let at = r.resolved_at.map_or_else(now, |ms| (ms / 1000) as i64);
+            let n = c.execute(
+                "UPDATE bot_requests SET state = 'answered', answer = ?, answered_by = ?, answered_at = ? WHERE id = ? AND state = 'open'",
+                params![thread_answer(r).to_string(), by, at, id],
+            )?;
+            Ok(if n == 1 { super::events::request(c, promised, session, "answered", id)?.into_iter().collect() } else { vec![] })
+        }
+        agent_proto::RequestStatus::Cancelled => {
+            let kept = super::events::request(c, promised, session, "withdrawn", id)?.into_iter().collect();
+            let n = c.execute("UPDATE bot_requests SET state = 'withdrawn' WHERE id = ? AND state = 'open'", [id])?;
+            Ok(if n == 1 { kept } else { vec![] })
+        }
+    }
+}
+
+/// A turn's thread as `bot.report` sees it, for [`sync_thread`].
+pub(crate) struct OnThread<'a> {
+    pub session: &'a str,
+    pub turn: &'a str,
+    /// Who answers: the turn's asker when a person asked, else any writer of the repo (`None`).
+    pub for_user: Option<&'a str>,
+    pub handle: &'a str,
+    pub machine: &'a str,
+    pub thread: &'a str,
+    pub run: &'a str,
+}
+
+/// The thread's own requests on the turn's run, as the session's requests: each pending one
+/// opened once, those answered or cancelled since closed. Whether anything changed.
+pub(crate) fn sync_thread(code: &Code, on: &OnThread<'_>) -> Result<bool> {
+    let rows: Vec<String> =
+        code.db.sql().query("SELECT json FROM agent_entities WHERE machine_id = ? AND kind = 'request' AND thread = ?", [on.machine, on.thread], |r| r.get(0))?;
+    let mirrored: Vec<agent_proto::Request> = rows
+        .iter()
+        .filter_map(|j| match serde_json::from_str::<agent_proto::Entity>(j) {
+            Ok(agent_proto::Entity::Request(r)) if r.run.as_str() == on.run => Some(r),
+            _ => None,
+        })
+        .collect();
+    let (kept, mut promised) = code.db.sql().write(|c| -> code_sql::Result<(Vec<Kept>, Promises)> {
+        let mut promised = Promises::default();
+        let mut kept = Vec::new();
+        for r in mirrored.iter().filter(|r| r.status == agent_proto::RequestStatus::Pending) {
+            let (kind, payload) = thread_payload(on.handle, on.machine, r);
+            kept.extend(open(c, &mut promised, on.session, Some(on.turn), kind, on.for_user, &payload, None, None, &thread_key(r.id.as_str()))?);
+        }
+        for (id, request) in open_thread_rows(c, on.turn)? {
+            if let Some(r) = mirrored.iter().find(|r| r.id.as_str() == request) {
+                kept.extend(close_thread_row(c, &mut promised, on.session, &id, r)?);
+            }
+        }
+        Ok((kept, promised))
+    })?;
+    let changed = !kept.is_empty();
+    emit_comments(code, &mut promised, kept);
+    Ok(changed)
+}
+
+/// Inside a write: a turn that ended withdraws its thread requests still open (its run, and so
+/// the provider's question, is over).
+pub(crate) fn withdraw_thread(c: &Conn<'_>, promised: &mut Promises, turn: &str) -> code_sql::Result<Vec<Kept>> {
+    let ids: Vec<String> = open_thread_rows(c, turn)?.into_iter().map(|(id, _)| id).collect();
+    let kept = super::events::requests(c, promised, &ids, "withdrawn")?;
+    for id in &ids {
+        c.execute("UPDATE bot_requests SET state = 'withdrawn' WHERE id = ? AND state = 'open'", [id.as_str()])?;
+    }
+    Ok(kept)
+}
+
+/// The answer to a thread's request (`answer`'s for `data.for == "thread"`): sent to the home as
+/// `request.respond`, as the person who answered; the row is answered once the daemon took it.
+/// An offline home sends nothing and the request stays open (503 `home_offline`).
+async fn answer_thread(code: &Arc<Code>, caller: &Caller, handle: &str, r: &RequestRow, option: Option<&str>, text: Option<&str>, me: &str) -> Result<Json<Value>> {
+    let answered = || Error::Coded(409, "answered", "This request was answered already.".into());
+    if r.shown_state() != "open" {
+        return Err(answered());
+    }
+    let data = &r.payload["data"];
+    let (Some(machine), Some(request)) = (data["machine"].as_str(), data["request"].as_str()) else { return Err(Error::NotFound(format!("request {}", r.id))) };
+    let Some(m) = crate::agents::store::machine(code.db.sql(), machine)?.filter(|m| !m.revoked) else {
+        return Err(Error::Coded(409, "home_gone", format!("@{handle}'s home is gone, and its question with it.")));
+    };
+    let pending = match crate::agents::store::mirrored(code.db.sql(), machine, agent_proto::EntityKind::Request, request)? {
+        Some(agent_proto::Entity::Request(t)) if t.status == agent_proto::RequestStatus::Pending => t,
+        Some(agent_proto::Entity::Request(t)) => {
+            code.in_write(|c, p| close_thread_row(c, p, &r.session, &r.id, &t))?;
+            code.push_bot_session(&r.session);
+            return Err(answered());
+        }
+        _ => return Err(answered()),
+    };
+    let response = thread_response(&pending, option, text)?;
+    // The same answer from the same person is one command (a retry after a timeout runs once).
+    let digest = {
+        use sha2::Digest;
+        let h = sha2::Sha256::digest(json!([me, option, text]).to_string().as_bytes());
+        hex::encode(&h[..6])
+    };
+    let by = if me == super::OPERATOR { super::OPERATOR.to_string() } else { caller.identity().unwrap_or_else(|| super::OPERATOR.into()) };
+    let cmd = agent_proto::Command::RequestRespond { request: pending.id.clone(), response };
+    if let agent_proto::Reply::Error(e) = code.machine_command(&m, format!("bot_answer_{}_{digest}", r.id), by, cmd, None).await {
+        use agent_proto::ErrorCode::*;
+        return Err(match e.code {
+            MachineOffline => Error::Coded(503, "home_offline", format!("@{handle}'s home is offline, so the answer wasn't sent. The question stays open: answer it again once the home is back.")),
+            Timeout => Error::Coded(503, "not_sent", format!("@{handle}'s home didn't answer in time. If the question is still open, answer it again.")),
+            Conflict | NotFound => answered(),
+            Invalid => Error::Coded(400, "bad_option", e.message),
+            _ => Error::Coded(502, "home_refused", format!("@{handle}'s home refused the answer: {}", e.message)),
+        });
+    }
+    let at = now();
+    code.in_write(|c, p| {
+        let n = c.execute(
+            "UPDATE bot_requests SET state = 'answered', answer = ?, answered_by = ?, answered_at = ? WHERE id = ? AND state = 'open'",
+            params![json!({ "option": option, "text": text }).to_string(), me, at, r.id],
+        )?;
+        Ok(if n == 1 { super::events::request(c, p, &r.session, "answered", &r.id)?.into_iter().collect() } else { vec![] })
+    })?;
+    code.push_bot_session(&r.session);
+    let r = by_id(code, &r.id)?.ok_or_else(|| Error::NotFound(format!("request {}", r.id)))?;
+    Ok(Json(request_json(code, &r)))
+}
+
 /// `BotRequest` (§10.6).
 pub(crate) fn request_json(code: &Code, r: &RequestRow) -> Value {
     let p = &r.payload;
     let options: Vec<Value> = p["options"].as_array().cloned().unwrap_or_default().into_iter().map(|o| json!({ "id": o["id"], "label": o["label"], "primary": o["primary"].as_bool().unwrap_or(false) })).collect();
+    let thread_request = (p["data"]["for"] == "thread").then(|| p["data"]["request"].clone());
     json!({
-        "id": r.id, "session": r.session, "turn": r.turn, "kind": r.kind,
+        "id": r.id, "session": r.session, "turn": r.turn, "kind": r.kind, "thread_request": thread_request,
         "for_user": r.for_user.as_deref().map(|u| code.owner_name_of(u)),
         "title": p["title"].as_str().unwrap_or_default(), "body": p["body"].as_str().unwrap_or_default(), "options": options,
         "state": r.shown_state(), "answer": r.answer.as_ref().map(|a| json!({ "option": a["option"], "text": a["text"] })),
@@ -213,6 +492,10 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, Path((owner, id))
         _ => {}
     }
     let me = caller_id(&caller).ok_or(Error::Unauthorized)?;
+    // The provider's own question goes to the thread, not to a new turn.
+    if r.payload["data"]["for"] == "thread" {
+        return answer_thread(&code, &caller, &bot.handle, &r, option.as_deref(), text.as_deref(), &me).await;
+    }
     // A plan is approved or sent back by a person who writes the goal's repo (§8.3).
     let plan = match r.kind.as_str() {
         "plan" => {
@@ -300,7 +583,16 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, Path((owner, id))
                     && me != super::OPERATOR
                 {
                     let key = format!("answer:{}", cur.id);
-                    let origin = turn.as_ref().map_or("chat", |t| t.origin.as_str());
+                    // A carry-on's answer is the ask it carried on.
+                    let origin = match turn.as_ref().map(|t| t.origin.as_str()) {
+                        Some(super::turn::CARRY_ON_ORIGIN) => c
+                            .query_row("SELECT origin FROM bot_turns WHERE session_id = ? AND origin != ? ORDER BY seq DESC LIMIT 1", params![cur.session, super::turn::CARRY_ON_ORIGIN], |x| x.get(0))
+                            .optional()?
+                            .unwrap_or_else(|| "chat".to_string()),
+                        Some(o) => o.to_string(),
+                        None => "chat".to_string(),
+                    };
+                    let origin = origin.as_str();
                     let q = Queue { bot: &bot, kind: &kind, subject: &subject, repo: &repo, origin, asked_by: Some(&me), principal: &me, attended: true, message: &words, key: &key };
                     kept.extend(queue_turn(&code, c, &mut promised, &q)?.kept);
                 }

@@ -237,6 +237,17 @@ fn held_where(code: &Code, column: &str, id: &str) -> Result<Value> {
     Ok(held.map_or(Value::Null, |(reason, text, resume_at)| json!({ "reason": reason, "text": text.unwrap_or_default(), "resume_at": resume_at })))
 }
 
+/// Why a session isn't running (`SessionSummary.halted`): with no turn under way, its newest
+/// turn's `{state, reason, text}` when that turn was refused, failed or stopped; else null.
+fn halted(code: &Code, states: &TurnStates, session: &str) -> Result<Value> {
+    let (None, Some((state, reason))) = states else { return Ok(Value::Null) };
+    if !matches!(state.as_str(), "refused" | "failed" | "stopped") {
+        return Ok(Value::Null);
+    }
+    let text: Option<String> = code.db.sql().query_row("SELECT reason_text FROM bot_turns WHERE session_id = ? ORDER BY seq DESC LIMIT 1", [session], |r| r.get(0))?;
+    Ok(json!({ "state": state, "reason": reason, "text": text.unwrap_or_default() }))
+}
+
 pub(crate) fn bot_json(code: &Code, b: &BotRow) -> Result<Value> {
     let (home, home_online) = home_json(code, &b.home);
     let rev: i64 = code.db.sql().query_row("SELECT COALESCE(MAX(rev), 0) FROM bot_instructions WHERE bot_id = ?", [b.id.as_str()], |r| r.get(0))?;
@@ -391,7 +402,7 @@ pub(crate) fn summary_json(code: &Code, caller: &Caller, b: &BotRow, s: &Session
     Ok(Some(json!({
         "id": s.id, "bot": s.bot_id, "handle": b.handle, "owner": code.owner_name_of(&b.owner_id), "subject": subject, "open": s.open,
         "ended": s.ended, "display": display_with(&states, &live, waiting.is_some()), "waiting_for": waiting.flatten(),
-        "held": held_where(code, "s.id", &s.id)?, "branch": s.branch,
+        "held": held_where(code, "s.id", &s.id)?, "halted": halted(code, &states, &s.id)?, "branch": s.branch,
         "change_id": s.change_id, "turn_count": turns, "started_by": code.owner_name_of(&s.started_by),
         "created_at": s.created_at, "updated_at": s.updated_at,
     })))
@@ -406,7 +417,7 @@ pub(crate) fn session_json(code: &Code, caller: &Caller, b: &BotRow, s: &Session
     // A step's output, and the work log, are for the bot owner's members (§10.6).
     let members = Code::bot_member(caller, &b.owner_id);
     v["live"] = super::turn::live_of_session(code, &s.id, members);
-    v["log"] = if members { super::turn::log_of_session(code, &s.id) } else { Value::Null };
+    v["logs"] = json!(if members { super::turn::logs_of_session(code, &s.id) } else { vec![] });
     v["turns"] = json!(turns_json(code, &s.id, None)?);
     v["requests"] = json!(super::requests::of_session(code, &s.id)?.iter().map(|r| super::requests::request_json(code, r)).collect::<Vec<_>>());
     Ok(Some(v))

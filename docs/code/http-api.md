@@ -903,14 +903,19 @@ Subject        = {kind: "change" | "work" | "chat" | "test", id, repo: string | 
 SessionSummary = {id /* bss_… */, bot, handle, owner, subject: Subject, open, ended: "done" | "stopped" | "failed" | "closed" | null,
                   display: DisplayState /* needs_you while a request is open */, waiting_for: string | null /* the person an open request waits for */,
                   held: {reason, text, resume_at: number | null} | null /* its oldest held turn's, as Bot.waiting */,
+                  halted: {state: "refused" | "failed" | "stopped", reason: string | null, text} | null
+                          /* with no turn under way, its newest turn's end when that was refused, failed or stopped (`text` its reason_text) */,
                   branch: string | null, change_id: string | null,
                   turn_count, started_by, created_at, updated_at}
 Session = SessionSummary & {tracking: string | null /* its tracking comment */, thread_id: string | null, turns: Turn[], requests: BotRequest[] /* oldest first */,
-           live: SessionLive | null /* the turn under way; null when none */, log: WorkLog | null /* members only */}
-Turn    = {id /* btn_… */, session, seq, origin: "mention" | "chat" | …, asked_by: string | null, principal, attended, message,
+           live: SessionLive | null /* the turn under way; null when none */,
+           logs: WorkLog[] /* each of its latest 10 turns that ran, newest first, its own plan and steps; members only ([] for others) */}
+Turn    = {id /* btn_… */, session, seq, origin: "mention" | "chat" | "carry_on" /* the continuation after a plan's limit */ | …, asked_by: string | null, principal, attended, message,
            model: string | null, state: "queued" | "dispatching" | "running" | "waiting" | "held" | "stopping" | "done" | "failed" | "stopped" | "refused",
            reason: string | null /* no_report, needs_input, stopped, turn_minutes, home_refused, clone_failed; and the credential's and the limits' (Settings, below) */,
-           reason_text: string | null /* the words its end or hold showed (a chat has no tracking comment) */,
+           reason_text: string | null /* the words its end or hold showed (a chat has no tracking comment); null for a plain done
+                                        (its time is ended_at − started_at); never "below": "It needs an answer to go on.",
+                                        "It reported that it couldn't finish." */,
            resume_at: number | null /* a held turn's: when it looks again (`plan_paced`, `plan_limit`, `pool_limited`: the reset, seconds) */, credential: TurnCredential | null, home: Home | null,
            thread_id: string | null, run_id: string | null,
            loaded: {instructions_rev, memory: string[] /* bmm_… */, repo_files: {path, blob}[], skipped: {what /* a path or bmm_… */, why: "size" | "private"}[]},
@@ -977,8 +982,8 @@ lapses if roll stops following it. A turn past `turn_minutes` is interrupted and
 (`turn_minutes`: "Stopped after 60 minutes. Say 'continue' to go on."). A run on a plan (or the
 org's pool) that the CLI stops on the plan's limit (the run's `limit`, agents.md) ends its turn
 `failed` with reason `plan_limit` (`pool_limited` on the pool): "Stopped: I hit @ana's Claude plan's
-limit. I'll carry on when it resets."; in the same write the same ask is queued again (`origin` the
-turn's, its message telling the agent to carry on), held with the same reason and `resume_at` the
+limit. I'll carry on when it resets."; in the same write the same ask is queued again (`origin`
+`carry_on`, on the ended turn's asker, rights and plan; its message, roll's own words, telling the agent to carry on), held with the same reason and `resume_at` the
 limit's reset (the CLI's, else the home's last report of the provider's full windows, else an hour
 on: "…and it didn't say when it resets"). A held turn waits at most 8 days.
 
@@ -998,7 +1003,8 @@ BotOptions  = {homes: {home: HomeInput, label, online, providers: {id, name, aut
                  /* a sandbox home lists the CLIs its image carries (claude, codex), auth "missing" and no models
                     until its daemon says hello */,
                endpoints: {id, name, kind, keys_only}[], repos: {repo, level: "read" | "write"}[], manage}
-BotRequest  = {id /* brq_… */, session, turn: string | null, kind: "question" | "credential" | "blocked" | …, for_user: string | null,
+BotRequest  = {id /* brq_… */, session, turn: string | null, kind: "question" | "approval" | "credential" | "blocked" | …, for_user: string | null,
+               thread_request: string | null /* the provider's own request on the bot's thread (req_…) this one is: answering it answers the thread */,
                title, body, options: {id, label, primary}[] /* none: the answer is words */,
                state: "open" | "answered" | "expired" /* an open one past its deadline too */ | "withdrawn" /* its session ended */,
                answer: {option: string | null, text: string | null} | null, answered_by: string | null,
@@ -1025,6 +1031,12 @@ POST /v1/code/agents/{owner}/bots/requests/{id}/answer {option?, text?} → BotR
      410 `expired`. In one write: a `credential` request's choice goes on its waiting turn (`mine`: the person's plan,
      `asker`: the asker's, `decline`: refused `declined`), an offer runs the refused ask again on the org's key, and a
      question's (or a blocked bot's) words are the session's next turn, asked by whoever answered.
+     A thread's request (`thread_request` set: the provider's own approval or question) is answered on the thread
+     instead: `request.respond` goes to the bot's home as the person who answered (an approval's option is its decision,
+     the words a note back; a question's option or words; several questions' words answer each), and the request is
+     `answered` once the daemon took it. 503 `home_offline` (nothing sent, it stays open), 503 `not_sent` (the home
+     didn't answer in time: the same answer again is the same command, run once), 400 `bad_option` (an approval needs one
+     of its options), 409 `answered` (it was answered on the thread already), 409 `home_gone`.
 GET  /v1/code/bots/inbox → InboxItem[]                                          signed in: the open requests the caller may answer, across owners, newest first (200)
 GET  /v1/code/bots/digest?date=YYYY-MM-DD → Digest                              a signed-in person: their day (UTC; today when no date) across their own owner and their
                                                                                 orgs: each running goal they can read, and the bots' sessions that moved that day
@@ -1038,6 +1050,16 @@ POST /v1/code/agents/{owner}/bots/estop {on} → OwnerBotSettings
 A report with `needs_input` opens a `question` for whoever asked (else the session's starter). A
 teammate's ask of a member's own bot opens a `credential` request for the member with a 4-hour
 deadline; past it the turn is refused as declined.
+
+A request the provider itself opens on the bot's thread while its turn runs (an approval, a
+question: the turn reads `waiting`) is a request of the session too, opened the first time roll
+sees it pending: `kind` `approval` (its options the decisions the provider accepts: `accept`
+"Approve", `accept_for_session`, `decline` "Deny", `cancel` "Deny and stop") or `question` (one
+question's choices as options `o0`, `o1`…, words allowed; several questions listed in the body,
+answered in words), `thread_request` the thread's request id, for the turn's asker when a person
+asked, else any writer of the repo; with `bot_request` events and in Needs you like any other.
+Answered anywhere (here, the agents canvas, the session screen, a chat card), it closes as
+`answered` with who answered; cancelled on the thread, or the turn ending, it's `withdrawn`.
 
 ### The org's pool
 

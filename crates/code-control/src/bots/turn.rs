@@ -43,6 +43,9 @@ pub const REPORT: &str = "bot.report";
 const TRACK_EVERY_MS: i64 = 5_000;
 /// A stop that hasn't reached an offline home is given up on after this long (§5.9).
 const ABANDON_MS: i64 = 10 * 60 * 1000;
+/// The origin of the turn that carries on after a plan's limit (§5.8, 2): it runs on the ended
+/// turn's asker, rights and plan.
+pub(crate) const CARRY_ON_ORIGIN: &str = "carry_on";
 /// What a continuation after a plan's limit says to the agent (§5.8, 2).
 const CARRY_ON: &str = "Carry on with the work above: your last turn stopped when the plan's limit was reached, and it has reset.";
 
@@ -233,7 +236,7 @@ fn nodes_of(code: &Code, machine: &str, thread: &str, run: &str) -> Vec<agent_pr
     nodes
 }
 
-fn first_line(s: &str, max: usize) -> String {
+pub(crate) fn first_line(s: &str, max: usize) -> String {
     let line = s.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
     if line.chars().count() <= max { line.to_string() } else { format!("{}…", line.chars().take(max - 1).collect::<String>()) }
 }
@@ -394,27 +397,36 @@ pub(crate) fn live_of_session(code: &Code, session: &str, members: bool) -> Valu
     }
 }
 
-/// `Session.log` (members only): the latest turn that ran, its plan and its last
-/// [`LOG_STEPS`] steps, kept after it ends (while its home's mirror has them).
-pub(crate) fn log_of_session(code: &Code, session: &str) -> Value {
-    let found: Option<(String, Option<String>, String, String)> = code
-        .db
-        .sql()
-        .query_row(
-            "SELECT t.id, s.machine_id, t.thread_id, t.run_id FROM bot_turns t JOIN bot_sessions s ON s.id = t.session_id \
-             WHERE t.session_id = ? AND t.thread_id IS NOT NULL AND t.run_id IS NOT NULL ORDER BY t.seq DESC LIMIT 1",
-            [session],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .optional()
-        .ok()
-        .flatten();
-    let Some((turn, Some(machine), thread, run)) = found else { return Value::Null };
-    let nodes = nodes_of(code, &machine, &thread, &run);
+/// The turns a session's `logs` keep, newest first.
+const LOG_TURNS: usize = 10;
+
+/// A turn's `WorkLog` from its run's nodes: its plan and its last [`LOG_STEPS`] steps.
+fn work_log(turn: &str, nodes: &[Node]) -> Value {
     let steps: Vec<Value> = nodes.iter().filter_map(|n| step_of(n, true)).collect();
     let steps = steps[steps.len().saturating_sub(LOG_STEPS)..].to_vec();
     let activity = nodes.iter().map(|n| n.completed_at.unwrap_or(n.started_at)).max().map(|ms| (ms / 1000) as i64);
-    json!({ "turn": turn, "plan": plan_of(&nodes), "steps": steps, "activity_at": activity })
+    json!({ "turn": turn, "plan": plan_of(nodes), "steps": steps, "activity_at": activity })
+}
+
+/// `Session.logs` (members only): each of the latest [`LOG_TURNS`] turns that ran, newest first,
+/// with its own plan and steps, kept after it ends (while its home's mirror has them).
+pub(crate) fn logs_of_session(code: &Code, session: &str) -> Vec<Value> {
+    let turns: Vec<(String, Option<String>, String, String)> = code
+        .db
+        .sql()
+        .query(
+            "SELECT id, home, thread_id, run_id FROM bot_turns WHERE session_id = ? AND thread_id IS NOT NULL AND run_id IS NOT NULL ORDER BY seq DESC LIMIT ?",
+            params![session, LOG_TURNS as i64],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap_or_default();
+    turns
+        .into_iter()
+        .filter_map(|(turn, home, thread, run)| {
+            let machine = parse_json(home.as_deref()?, Value::Null)["id"].as_str()?.to_string();
+            Some(work_log(&turn, &nodes_of(code, &machine, &thread, &run)))
+        })
+        .collect()
 }
 
 /// A turn's `reply`: its report's summary once it has one, else (while it runs) what it has
@@ -465,10 +477,20 @@ pub(crate) struct End {
     pub reason: Option<String>,
     /// The tracking comment's last text.
     pub tracking: String,
+    /// The turn's own `reason_text`: the tracking comment's words where they don't point at the
+    /// comments around it ("Its answer is below."), none for a plain done.
+    pub reason_text: Option<String>,
     /// The answer, posted as the bot's comment on the subject.
     pub answer: Option<String>,
     /// A plan's limit ended it (§5.8, 2): a continuation is queued in the same write, waiting.
     pub carry_on: Option<super::limits::Limited>,
+}
+
+impl End {
+    /// An end whose words are the same on the tracking comment and the turn.
+    fn said(state: &'static str, reason: Option<String>, tracking: String) -> End {
+        End { state, reason, reason_text: Some(tracking.clone()), tracking, answer: None, carry_on: None }
+    }
 }
 
 impl Code {
@@ -512,7 +534,7 @@ impl Code {
             let at = now();
             let n = c.execute(
                 &format!("UPDATE bot_turns SET state = ?, reason = ?, reason_text = ?, resume_at = NULL, ended_at = ? WHERE id = ? AND state NOT IN ('{}')", ENDED.join("', '")),
-                params![end.state, end.reason, end.tracking, at, t.id],
+                params![end.state, end.reason, end.reason_text, at, t.id],
             )?;
             if n == 0 {
                 return Ok(None);
@@ -521,6 +543,8 @@ impl Code {
             if let Some(r) = &stopped {
                 c.execute("UPDATE bot_turns SET report = ? WHERE id = ? AND report IS NULL", params![r, t.id])?;
             }
+            // The provider's own questions end with its run.
+            kept.extend(super::requests::withdraw_thread(c, &mut promised, &t.id)?);
             // Asked from chat: the report goes back to the thread.
             crate::chatops::bots::queue_report(c, &s.id, &t.id)?;
             c.execute("UPDATE owner_tokens SET expires_at = ? WHERE turn_id = ? AND (expires_at IS NULL OR expires_at > ?)", params![at + TURN_TOKEN_GRACE_S, t.id, at + TURN_TOKEN_GRACE_S])?;
@@ -553,14 +577,15 @@ impl Code {
                 )?;
                 kept.extend(super::events::turn(c, &mut promised, &s.id, "session.ended", None)?);
             }
-            // A plan's limit (§5.8, 2): the same ask carries on once it resets, if the session is open.
+            // A plan's limit (§5.8, 2): the same ask carries on once it resets, if the session is open,
+            // in a turn of its own origin (`carry_on`) on the same asker's rights and plan.
             if let Some(l) = &end.carry_on {
                 let next = new_id("btn");
                 let n = c.execute(
                     "INSERT INTO bot_turns (id, session_id, seq, key, origin, asked_by, principal, attended, message, model, state, reason, reason_text, resume_at, created_at) \
-                     SELECT ?, ?, (SELECT MAX(seq) + 1 FROM bot_turns WHERE session_id = ?), ?, origin, asked_by, principal, attended, ?, model, 'queued', ?, ?, ?, ? \
+                     SELECT ?, ?, (SELECT MAX(seq) + 1 FROM bot_turns WHERE session_id = ?), ?, ?, asked_by, principal, attended, ?, model, 'queued', ?, ?, ?, ? \
                      FROM bot_turns WHERE id = ? AND EXISTS (SELECT 1 FROM bot_sessions WHERE id = ? AND open = 1) ON CONFLICT (key) DO NOTHING",
-                    params![next, s.id, s.id, format!("carry_on:{}", t.id), CARRY_ON, l.reason, l.waiting, l.resume_at, at, t.id, s.id],
+                    params![next, s.id, s.id, format!("carry_on:{}", t.id), CARRY_ON_ORIGIN, CARRY_ON, l.reason, l.waiting, l.resume_at, at, t.id, s.id],
                 )?;
                 if n == 1 {
                     kept.extend(super::events::turn(c, &mut promised, &s.id, "turn.queued", Some(&next))?);
@@ -731,12 +756,12 @@ const HELD_RETRY: Duration = Duration::from_secs(30);
 const BUDGET_RETRY: Duration = Duration::from_secs(600);
 
 fn refused(code: &Code, t: &TurnRow, reason: &str, text: String) -> Step<StepOutcome> {
-    code.end_turn(&t.id, End { state: "refused", reason: Some(reason.into()), tracking: format!("Can't start: {text}"), answer: None, carry_on: None }).map_err(retry)?;
+    code.end_turn(&t.id, End::said("refused", Some(reason.into()), format!("Can't start: {text}"))).map_err(retry)?;
     Ok(StepOutcome::Done(json!({ "refused": reason })))
 }
 
 fn failed(code: &Code, t: &TurnRow, reason: &str, text: String) -> Step<StepOutcome> {
-    code.end_turn(&t.id, End { state: "failed", reason: Some(reason.into()), tracking: format!("Failed: {text}"), answer: None, carry_on: None }).map_err(retry)?;
+    code.end_turn(&t.id, End::said("failed", Some(reason.into()), format!("Failed: {text}"))).map_err(retry)?;
     Ok(StepOutcome::Done(json!({ "failed": reason })))
 }
 
@@ -822,7 +847,7 @@ fn orphaned(code: &Code, turn: &str, status: RunState) {
         RunState::Succeeded => return,
         _ => "roll couldn't take it to the end (the home kept refusing it, or it ran too long)".to_string(),
     };
-    if let Err(e) = code.end_turn(turn, End { state: "failed", reason: Some("run_ended".into()), tracking: format!("Failed: {text}."), answer: None, carry_on: None }) {
+    if let Err(e) = code.end_turn(turn, End::said("failed", Some("run_ended".into()), format!("Failed: {text}."))) {
         tracing::warn!(turn, error = %e, "bots: ending an orphaned turn");
     }
 }
@@ -845,7 +870,7 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
     match t.state.as_str() {
         "dispatching" | "held" => {}
         "stopping" => {
-            code.end_turn(&t.id, End { state: "stopped", reason: Some("stopped".into()), tracking: stopped_text(code, &s, &t), answer: None, carry_on: None }).map_err(retry)?;
+            code.end_turn(&t.id, End::said("stopped", Some("stopped".into()), stopped_text(code, &s, &t))).map_err(retry)?;
             return Ok(StepOutcome::Done(json!({ "skip": true })));
         }
         _ => return Ok(StepOutcome::Done(json!({ "skip": true }))),
@@ -982,7 +1007,8 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
         branch: &branch,
         asked_by,
         message: &t.message,
-        message_untrusted: !t.attended && !scheduled,
+        // A carry-on's words are roll's own.
+        message_untrusted: !t.attended && !scheduled && t.origin != CARRY_ON_ORIGIN,
         origin: &t.origin,
     };
     let (prompt, loaded) = super::prompt::build(code, &ask).await.map_err(retry)?;
@@ -1207,6 +1233,15 @@ async fn report(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
         code.db.sql().execute("UPDATE bot_turns SET run_id = ? WHERE id = ?", params![r.id.as_str(), t.id]).map_err(retry)?;
     }
     let m = crate::agents::store::machine(code.db.sql(), &machine).map_err(retry)?;
+    // The provider's own approvals and questions are the session's requests (for the asker when a
+    // person asked, else the repo's writers), and close when they're answered anywhere.
+    if let Some(r) = &run {
+        let for_user = t.asked_by.as_deref().filter(|a| !a.starts_with("bot_") && *a != super::OPERATOR);
+        let on = super::requests::OnThread { session: &s.id, turn: &t.id, for_user, handle: &bot.handle, machine: &machine, thread: &thread, run: r.id.as_str() };
+        if super::requests::sync_thread(code, &on).map_err(retry)? {
+            code.push_bot_session(&s.id);
+        }
+    }
     // Steers, in order, each once (its index is part of its command id).
     if let Some(m) = &m
         && matches!(t.state.as_str(), "running" | "waiting" | "dispatching")
@@ -1261,9 +1296,9 @@ async fn report(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
         let since = st["stopping_since"].as_i64().unwrap_or(at_ms);
         if run_over || run.is_none() && !th.status.is_busy() || at_ms - since >= ABANDON_MS {
             let end = if st["overtime"].as_bool() == Some(true) {
-                End { state: "stopped", reason: Some("turn_minutes".into()), tracking: format!("Stopped after {minutes} minutes. Say 'continue' to go on."), answer: None, carry_on: None }
+                End::said("stopped", Some("turn_minutes".into()), format!("Stopped after {minutes} minutes. Say 'continue' to go on."))
             } else {
-                End { state: "stopped", reason: Some("stopped".into()), tracking: stopped_text(code, &s, &t), answer: None, carry_on: None }
+                End::said("stopped", Some("stopped".into()), stopped_text(code, &s, &t))
             };
             code.end_turn(&t.id, end).map_err(retry)?;
             return Ok(StepOutcome::Done(json!({ "state": "stopped" })));
@@ -1276,7 +1311,8 @@ async fn report(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
     if run_over || th.status == ThreadStatus::Error && !th.status.is_busy() {
         // The plan's limit, not the work (§5.8, 2): it carries on once the limit resets.
         if let Some(l) = run.as_ref().and_then(|r| super::limits::limited(&bot, &credential, r, m.as_ref())) {
-            let end = End { state: "failed", reason: Some(l.reason.into()), tracking: l.ended.clone(), answer: None, carry_on: Some(l) };
+            let said = End::said("failed", Some(l.reason.into()), l.ended.clone());
+            let end = End { carry_on: Some(l), ..said };
             code.end_turn(&t.id, end).map_err(retry)?;
             return Ok(StepOutcome::Done(json!({ "state": "failed" })));
         }
@@ -1289,6 +1325,7 @@ async fn report(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
                         state: "failed",
                         reason: Some("reported_failure".into()),
                         tracking: format!("Failed after {}. Its report is below.", took(started, now())),
+                        reason_text: Some("It reported that it couldn't finish.".into()),
                         answer: Some(summary),
                         carry_on: None,
                     },
@@ -1296,10 +1333,18 @@ async fn report(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
                         state: "done",
                         reason: Some("needs_input".into()),
                         tracking: format!("Needs input, after {}. Its question is below.", took(started, now())),
+                        reason_text: Some("It needs an answer to go on.".into()),
                         answer: Some(summary),
                         carry_on: None,
                     },
-                    _ => End { state: "done", reason: None, tracking: format!("Done in {}. Its answer is below.", took(started, now())), answer: Some(summary), carry_on: None },
+                    _ => End {
+                        state: "done",
+                        reason: None,
+                        tracking: format!("Done in {}. Its answer is below.", took(started, now())),
+                        reason_text: None,
+                        answer: Some(summary),
+                        carry_on: None,
+                    },
                 }
             }
             None => {
@@ -1310,7 +1355,7 @@ async fn report(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
                     .or_else(|| run.as_ref().and_then(|r| last_message(code, &machine, &thread, r.id.as_str())).map(|m| first_line(&m, 200)))
                     .unwrap_or_else(|| "nothing".into());
                 let text = format!("@{} stopped without saying what it did. Its last step was: {}.", bot.handle, step.trim_end_matches('.'));
-                End { state: "failed", reason: Some("no_report".into()), tracking: format!("Failed: {text}"), answer: None, carry_on: None }
+                End::said("failed", Some("no_report".into()), format!("Failed: {text}"))
             }
         };
         let state = end.state;

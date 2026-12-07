@@ -578,7 +578,7 @@ async fn a_mention_runs_a_turn_on_the_fake_provider_and_reports() {
     let v = w.session_until(&session, "working on cargo test", |v| v["live"]["step"]["arg"] == "cargo test retry" && v["display"] == "working").await;
     let step = &v["live"]["step"];
     assert_eq!((v["turns"][0]["state"].as_str(), step["kind"].as_str(), step["status"].as_str()), (Some("running"), Some("test"), Some("running")), "{v}");
-    assert_eq!((step["output"].as_str(), v["log"]["steps"][0]["arg"].as_str()), (Some("running 3 tests\n"), Some("cargo test retry")), "a member reads the output and the log: {v}");
+    assert_eq!((step["output"].as_str(), v["logs"][0]["steps"][0]["arg"].as_str()), (Some("running 3 tests\n"), Some("cargo test retry")), "a member reads the output and the log: {v}");
     w.tracking_until(&change, "Working: cargo test retry").await;
     // Ana again: a steer on the next step. Bo (a writer now): a turn of its own, after this one.
     let (_, c2) = w.as_person("ana", "POST", &path, Some(json!({ "body": "@rev also check the lint" }))).await;
@@ -598,7 +598,8 @@ async fn a_mention_runs_a_turn_on_the_fake_provider_and_reports() {
     w.tracking_until(&change, "Done in").await;
     let v = w.session_until(&session, "the first turn done", |v| v["turns"][0]["state"] == "done").await;
     assert_eq!((v["turns"][0]["report"]["summary"].as_str(), v["turns"][0]["reply"].as_str()), (Some("Fixed the flaky retry test."), Some("Fixed the flaky retry test.")), "{v}");
-    assert_eq!((v["live"].clone(), v["log"]["turn"].as_str(), v["log"]["steps"][0]["kind"].as_str()), (Value::Null, Some(turn.as_str()), Some("test")), "the work log stays: {v}");
+    assert_eq!((v["live"].clone(), v["logs"][0]["turn"].as_str(), v["logs"][0]["steps"][0]["kind"].as_str()), (Value::Null, Some(turn.as_str()), Some("test")), "the work log stays: {v}");
+    assert_eq!(v["turns"][0]["reason_text"], Value::Null, "a done turn's words don't point at the comments: {v}");
     assert_eq!((v["turns"][0]["steers"][0]["text"].as_str(), v["turns"][0]["steers"][0]["by"].as_str()), (Some("@rev also check the lint"), Some("ana")), "{v}");
     let (_, list) = w.as_person("ana", "GET", &path, None).await;
     assert!(list.as_array().unwrap().iter().any(|c| c["author"]["handle"] == "rev" && c["tracking"] == false && c["body"] == "Fixed the flaky retry test."), "the answer: {list}");
@@ -614,6 +615,8 @@ async fn a_mention_runs_a_turn_on_the_fake_provider_and_reports() {
     home.finish(thread, 2, "completed");
     let v = w.session_until(&session, "the second turn done", |v| v["turns"][1]["state"] == "done").await;
     assert_eq!((v["open"].as_bool(), v["display"].as_str(), v["live"].clone()), (Some(true), Some("done"), Value::Null), "{v}");
+    let logs: Vec<(&str, usize)> = v["logs"].as_array().unwrap().iter().map(|l| (l["turn"].as_str().unwrap(), l["steps"].as_array().unwrap().len())).collect();
+    assert_eq!((logs.len(), logs[1]), (2, (turn.as_str(), 1)), "each turn keeps its own log, newest first: {v}");
     // The repo's feed (and its webhooks) heard each step as a `bot` event, the state it made.
     let mut actions = Vec::new();
     while let Ok(e) = feed.try_recv() {
@@ -682,6 +685,9 @@ async fn a_run_without_its_report_fails_visibly() {
         (Some("no_report"), Some("Failed: @rev stopped without saying what it did. Its last step was: I looked around the retry loop."), Some("failed")),
         "{v}"
     );
+    // The bot's list of sessions says why, without the turns.
+    let (_, list) = w.a.req("GET", "/v1/code/agents/acme/bots/rev/sessions", None, A).await;
+    assert_eq!(list[0]["halted"], json!({ "state": "failed", "reason": "no_report", "text": v["turns"][0]["reason_text"] }), "{list}");
 }
 
 // ── slice 5: delegating, reviews, checks ──
@@ -856,6 +862,19 @@ impl World {
     }
 
     /// `who` mentions `body` on a new change in acme/web: the change and the first ack's session.
+    /// Ana's Needs you, once it holds `n` items.
+    async fn needs_you(&self, n: usize) -> Value {
+        let deadline = tokio::time::Instant::now() + PATIENCE;
+        loop {
+            let (_, v) = self.as_person("ana", "GET", "/v1/code/bots/inbox", None).await;
+            if v.as_array().is_some_and(|l| l.len() == n) {
+                return v;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "ana's inbox never held {n}: {v}");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
     async fn mention(&self, who: &str, body: &str) -> (String, String) {
         let change = self.change("acme/web").await;
         let (s, c) = self.as_person(who, "POST", &format!("/v1/code/changes/{change}/comments"), Some(json!({ "body": body }))).await;
@@ -1194,12 +1213,65 @@ async fn a_plan_limit_mid_turn_carries_on_after_the_reset() {
     let (ended, next) = (&v["turns"][0], &v["turns"][1]);
     assert_eq!((ended["state"].as_str(), ended["reason"].as_str()), (Some("failed"), Some("plan_limit")), "{v}");
     assert_eq!(ended["reason_text"].as_str(), Some("Stopped: I hit @acme's Claude plan's limit. I'll carry on when it resets."), "{v}");
-    assert_eq!((next["reason"].as_str(), next["resume_at"].as_i64(), next["origin"].as_str(), v["open"].as_bool()), (Some("plan_limit"), Some(resets / 1000), Some("mention"), Some(true)), "{v}");
+    assert_eq!((next["reason"].as_str(), next["resume_at"].as_i64(), next["origin"].as_str(), next["asked_by"].as_str(), v["open"].as_bool()), (Some("plan_limit"), Some(resets / 1000), Some("carry_on"), Some("ana"), Some(true)), "{v}");
     w.tracking_until(&change, "Waiting until the limit resets: I hit @acme's Claude plan's limit.").await;
     let (_, thread, prompt, _, _) = started(&home.nth("bot.start", 2).await);
     assert!(code_control::db::now_ms() >= resets - 1000, "not before the reset");
     assert_eq!(thread.as_deref(), Some("thr_bot1"), "the same conversation");
     assert!(prompt.contains("the plan's limit"), "{prompt}");
+}
+
+/// A request the bot's provider opens on its thread (a question, an approval) is one of the
+/// session's requests, in its asker's Needs you: an answer there reaches the thread as
+/// `request.respond` from the person who gave it, and the turn goes on; one answered anywhere else
+/// (the canvas, a chat card) closes there too, and leaves the inbox.
+#[tokio::test]
+async fn a_question_the_provider_asks_is_answered_from_needs_you() {
+    let w = world().await;
+    w.a.code.automations.set_tick(std::time::Duration::from_millis(50));
+    let url = w.a.serve().await;
+    let home = Home::start(&w, &url).await;
+    let (_, session) = w.mention("ana", "@rev pick a retry strategy").await;
+    home.nth("bot.start", 1).await;
+    let (thread, run) = ("thr_bot1", "run_thr_bot1_1");
+    let request = |id: &str, status: &str, body: Value, extra: Value| {
+        let mut r = json!({ "kind": "request", "id": id, "thread": thread, "run": run, "node": "nod_q", "status": status, "body": body, "created_at": 1 });
+        r.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        r
+    };
+    let question = json!({ "type": "questions", "questions": [{ "id": "q1", "header": "Strategy", "question": "Which backoff?", "options": [{ "label": "Linear" }, { "label": "Exponential" }] }] });
+    send(&home.out, &home.seq, vec![request("req_1", "pending", question.clone(), json!({})), thread_json(thread, "waiting", Some(run), 1)]);
+    let inbox = w.needs_you(1).await;
+    let r = &inbox[0]["request"];
+    assert_eq!((r["kind"].as_str(), r["for_user"].as_str(), r["thread_request"].as_str(), r["body"].as_str()), (Some("question"), Some("ana"), Some("req_1"), Some("Which backoff?")), "{inbox}");
+    assert_eq!(r["options"], json!([{ "id": "o0", "label": "Linear", "primary": false }, { "id": "o1", "label": "Exponential", "primary": false }]), "{inbox}");
+    let (_, bo) = w.as_person("bo", "GET", "/v1/code/bots/inbox", None).await;
+    assert_eq!(bo, json!([]), "it's the asker's");
+    let v = w.session_until(&session, "needs ana", |v| v["display"] == "needs_you" && v["waiting_for"] == "ana").await;
+    assert_eq!(v["turns"][0]["state"].as_str(), Some("waiting"), "{v}");
+    // Ana answers from Needs you: the thread gets it, as her.
+    let id = r["id"].as_str().unwrap().to_string();
+    let (s, a) = w.as_person("ana", "POST", &format!("/v1/code/agents/acme/bots/requests/{id}/answer"), Some(json!({ "option": "o1" }))).await;
+    assert_eq!((s, a["state"].as_str(), a["answered_by"].as_str()), (StatusCode::OK, Some("answered"), Some("ana")), "{a}");
+    let (_, cmd) = home.nth("request.respond", 1).await;
+    let Command::RequestRespond { request: rid, response } = cmd else { unreachable!() };
+    assert_eq!((rid.as_str(), serde_json::to_value(&response).unwrap()), ("req_1", json!({ "type": "answers", "answers": { "q1": "Exponential" } })));
+    w.needs_you(0).await;
+    // The turn goes on, and asks again: an approval, answered on the canvas this time.
+    let answered = json!({ "resolved_at": 2000, "resolved_by": "ana", "response": { "type": "answers", "answers": { "q1": "Exponential" } } });
+    send(&home.out, &home.seq, vec![request("req_1", "resolved", question, answered), thread_json(thread, "running", Some(run), 1)]);
+    w.session_until(&session, "running again", |v| v["turns"][0]["state"] == "running").await;
+    let approval = json!({ "type": "approval", "action": "command", "title": "Run `cargo test`", "command": "cargo test", "decisions": ["accept", "decline"] });
+    send(&home.out, &home.seq, vec![request("req_2", "pending", approval.clone(), json!({})), thread_json(thread, "waiting", Some(run), 1)]);
+    let inbox = w.needs_you(1).await;
+    let r = &inbox[0]["request"];
+    assert_eq!((r["kind"].as_str(), r["options"][0]["id"].as_str(), r["options"][0]["primary"].as_bool()), (Some("approval"), Some("accept"), Some(true)), "{inbox}");
+    let canvas = json!({ "resolved_at": 3000, "resolved_by": "ana", "response": { "type": "decision", "decision": "accept" } });
+    send(&home.out, &home.seq, vec![request("req_2", "resolved", approval, canvas), thread_json(thread, "running", Some(run), 1)]);
+    w.needs_you(0).await;
+    let v = w.session_until(&session, "both answered", |v| v["requests"].as_array().is_some_and(|l| l.len() == 2 && l.iter().all(|r| r["state"] == "answered"))).await;
+    assert_eq!((v["requests"][1]["answer"]["option"].as_str(), v["requests"][1]["answered_by"].as_str()), (Some("accept"), Some("ana")), "{v}");
+    assert_eq!(home.sent("request.respond").len(), 1, "the canvas answered the second");
 }
 
 /// §7.4: on a key, a turn's estimate (at least $0.50) is reserved in the write that checks the
