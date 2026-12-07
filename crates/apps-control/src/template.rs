@@ -100,7 +100,7 @@ impl Template {
             ],
             // The root user lives in `admin`, for backups and you; links get the app user, made in
             // the app's database with `readWrite` on it once a deploy is live
-            // (`Apps::mongodb_app_user`).
+            // (`Apps::template_app_user`).
             Template::Mongodb => vec![
                 ("MONGO_INITDB_ROOT_USERNAME", "root".into()),
                 ("MONGO_INITDB_ROOT_PASSWORD", crate::model::random(32)),
@@ -108,16 +108,20 @@ impl Template {
                 ("MONGO_APP_USERNAME", "app".into()),
                 ("MONGO_APP_PASSWORD", crate::model::random(32)),
             ],
-            // The server makes this user, an administrator with every permission on the vhost,
-            // on its first start (no `guest`). Its node's data is kept under its node name,
-            // which is otherwise the host name, a new one each deploy: `rabbit@localhost` keeps
-            // the volume's queues and definitions the node's. The Erlang cookie isn't one of
-            // them: the server makes it on the volume (`RABBITMQ_ERLANG_COOKIE` is deprecated).
+            // The server makes the default user, an administrator with every permission on the
+            // vhost, on its first start (no `guest`), for backups and you; links get the app user,
+            // made with no tags and every permission on the vhost once a deploy is live
+            // (`Apps::template_app_user`). Its node's data is kept under its node name, which is
+            // otherwise the host name, a new one each deploy: `rabbit@localhost` keeps the
+            // volume's queues and definitions the node's. The Erlang cookie isn't one of them:
+            // the server makes it on the volume (`RABBITMQ_ERLANG_COOKIE` is deprecated).
             Template::Rabbitmq => vec![
-                ("RABBITMQ_DEFAULT_USER", "app".into()),
+                ("RABBITMQ_DEFAULT_USER", "admin".into()),
                 ("RABBITMQ_DEFAULT_PASS", crate::model::random(32)),
                 ("RABBITMQ_DEFAULT_VHOST", "/".into()),
                 ("RABBITMQ_NODENAME", "rabbit@localhost".into()),
+                ("RABBITMQ_APP_USERNAME", "app".into()),
+                ("RABBITMQ_APP_PASSWORD", crate::model::random(32)),
             ],
         }
     }
@@ -186,8 +190,13 @@ impl Template {
                 ])
             }
             // The vhost is the URL's path, percent-encoded as the AMQP URI spec says (`/` is `%2F`).
+            // The app user; a service made before it had one links the administrator until its
+            // next deploy makes it.
             Template::Rabbitmq => {
-                let (user, password) = (get("RABBITMQ_DEFAULT_USER")?, get("RABBITMQ_DEFAULT_PASS")?);
+                let (user, password) = match (get("RABBITMQ_APP_USERNAME"), get("RABBITMQ_APP_PASSWORD")) {
+                    (Ok(u), Ok(p)) => (u, p),
+                    _ => (get("RABBITMQ_DEFAULT_USER")?, get("RABBITMQ_DEFAULT_PASS")?),
+                };
                 let vhost = own.get("RABBITMQ_DEFAULT_VHOST").filter(|v| !v.is_empty()).map_or("/", String::as_str);
                 Ok(vec![
                     ("AMQP_URL".into(), format!("amqp://{}:{}@{host}:{port}/{}", enc(user), enc(password), enc(vhost))),
@@ -240,8 +249,25 @@ impl Template {
         match self {
             Template::Mysql => ("MYSQL_USER", "MYSQL_PASSWORD"),
             Template::Mongodb => ("MONGO_APP_USERNAME", "MONGO_APP_PASSWORD"),
-            Template::Rabbitmq => ("RABBITMQ_DEFAULT_USER", "RABBITMQ_DEFAULT_PASS"),
+            Template::Rabbitmq => ("RABBITMQ_APP_USERNAME", "RABBITMQ_APP_PASSWORD"),
         }
+    }
+
+    /// The variables naming the server's administrator (MySQL's is `root`, no variable) and its
+    /// password: what the server took on its first start, for backups and you, never a link.
+    pub fn admin(self) -> (Option<&'static str>, &'static str) {
+        match self {
+            Template::Mysql => (None, "MYSQL_ROOT_PASSWORD"),
+            Template::Mongodb => (Some("MONGO_INITDB_ROOT_USERNAME"), "MONGO_INITDB_ROOT_PASSWORD"),
+            Template::Rabbitmq => (Some("RABBITMQ_DEFAULT_USER"), "RABBITMQ_DEFAULT_PASS"),
+        }
+    }
+
+    /// The name of the app user made for a service that had none: `app`, or `client` where
+    /// the administrator is `app` or `app_2` (a RabbitMQ made before links had a user of their
+    /// own), so neither it nor the user a rotation swaps it for is ever the administrator.
+    pub fn first_app_user(admin: Option<&str>) -> &'static str {
+        ["app", "client"].into_iter().find(|u| admin != Some(*u) && admin != Some(Template::next_user(u).as_str())).expect("two names")
     }
 
     /// Whether the server holds two passwords for one user (MySQL's dual passwords, 8.0.14 on):
@@ -270,7 +296,8 @@ impl Template {
     /// Run in the running instance with `ROLL_USER` and `ROLL_PASSWORD` in its environment (never
     /// on a command line): MySQL's user gets the password beside its current one; MongoDB's and
     /// RabbitMQ's user is made with it (or given it, when a try before made it), with the roles,
-    /// tags and permissions `ROLL_OLD_USER` has (none named: MongoDB's `readWrite` on `ROLL_DB`).
+    /// tags and permissions `ROLL_OLD_USER` has (none named: MongoDB's `readWrite` on `ROLL_DB`,
+    /// RabbitMQ's every permission on `ROLL_VHOST` and no tags).
     /// A MySQL password comes SQL-quoted ([`sql_quoted`]); the server's own credentials are the
     /// instance's environment's, as its dumps' are.
     pub fn grant(self) -> &'static str {
@@ -286,6 +313,7 @@ impl Template {
                 "else printf '%s' \"$ROLL_PASSWORD\" | rabbitmqctl --quiet add_user \"$ROLL_USER\" >/dev/null; fi; ",
                 "tags=$(l list_users | while IFS= read -r x; do [ \"${x%%\"$tab\"*}\" = \"$ROLL_OLD_USER\" ] || continue; t=${x#*\"$tab\"}; t=${t#[}; t=${t%]}; printf '%s' \"$t\" | tr ',' ' '; done); ",
                 "rabbitmqctl --quiet set_user_tags \"$ROLL_USER\" $tags >/dev/null; ",
+                "if [ -z \"$ROLL_OLD_USER\" ]; then rabbitmqctl --quiet set_permissions -p \"$ROLL_VHOST\" \"$ROLL_USER\" '.*' '.*' '.*' >/dev/null; exit 0; fi; ",
                 "l list_user_permissions \"$ROLL_OLD_USER\" | while IFS= read -r x; do v=${x%%\"$tab\"*}; r=${x#*\"$tab\"}; c=${r%%\"$tab\"*}; r=${r#*\"$tab\"}; w=${r%%\"$tab\"*}; r=${r#*\"$tab\"}; ",
                 "rabbitmqctl --quiet set_permissions -p \"$v\" \"$ROLL_USER\" \"$c\" \"$w\" \"$r\" >/dev/null; done",
             ),
@@ -300,6 +328,36 @@ impl Template {
             Template::Mysql => "printf \"ALTER USER '%s'@'%%' DISCARD OLD PASSWORD;\\n\" \"$ROLL_USER\" | MYSQL_PWD=\"$MYSQL_ROOT_PASSWORD\" mysql -uroot",
             Template::Mongodb => MONGODB_DROP,
             Template::Rabbitmq => "if rabbitmqctl --quiet --no-table-headers list_users | cut -f1 | grep -qxF \"$ROLL_DROP_USER\"; then rabbitmqctl --quiet delete_user \"$ROLL_DROP_USER\" >/dev/null; fi",
+        }
+    }
+
+    /// Run after its volume was restored (a backup from before a rotation, or another
+    /// environment's): the server's administrator and link user given the variables' passwords,
+    /// so the variables and the server agree again. Signs in as the administrator with
+    /// `ROLL_ROOT_PASSWORD` (the variables'), else `ROLL_SOURCE_ROOT_*` (the backup's
+    /// environment's); RabbitMQ's `rabbitmqctl` signs in with the Erlang cookie on the volume.
+    /// `ROLL_USER` (none: the administrator alone) gets `ROLL_PASSWORD`, beside the one it had
+    /// when `ROLL_KEEP_OLD` is 1 (a rotation's old password still waits: MySQL's dual
+    /// passwords). A MySQL password comes SQL-quoted ([`sql_quoted`]) in `ROLL_ROOT_QUOTED` and
+    /// `ROLL_PASSWORD`.
+    pub fn converge(self) -> &'static str {
+        match self {
+            Template::Mysql => concat!(
+                "ok() { MYSQL_PWD=\"$1\" mysql -uroot -e 'SELECT 1' >/dev/null 2>&1; }; ",
+                "if ok \"$ROLL_ROOT_PASSWORD\"; then p=$ROLL_ROOT_PASSWORD; elif [ -n \"$ROLL_SOURCE_ROOT_PASSWORD\" ] && ok \"$ROLL_SOURCE_ROOT_PASSWORD\"; then p=$ROLL_SOURCE_ROOT_PASSWORD; ",
+                "else echo \"root signs in with neither the environment's MYSQL_ROOT_PASSWORD nor the backup's environment's\" >&2; exit 1; fi; ",
+                "{ printf \"ALTER USER 'root'@'localhost' IDENTIFIED BY '%s'; ALTER USER IF EXISTS 'root'@'%%' IDENTIFIED BY '%s';\\n\" \"$ROLL_ROOT_QUOTED\" \"$ROLL_ROOT_QUOTED\"; ",
+                "if [ -z \"$ROLL_USER\" ]; then :; elif [ \"$ROLL_KEEP_OLD\" = 1 ]; then printf \"ALTER USER '%s'@'%%' IDENTIFIED BY '%s' RETAIN CURRENT PASSWORD;\\n\" \"$ROLL_USER\" \"$ROLL_PASSWORD\"; ",
+                "else printf \"ALTER USER '%s'@'%%' IDENTIFIED BY '%s'; ALTER USER '%s'@'%%' DISCARD OLD PASSWORD;\\n\" \"$ROLL_USER\" \"$ROLL_PASSWORD\" \"$ROLL_USER\"; fi; } ",
+                "| MYSQL_PWD=\"$p\" mysql -uroot",
+            ),
+            Template::Mongodb => MONGODB_CONVERGE,
+            Template::Rabbitmq => concat!(
+                "set -e; u() { if rabbitmqctl --quiet --no-table-headers list_users | cut -f1 | grep -qxF \"$1\"; then printf '%s' \"$2\" | rabbitmqctl --quiet change_password \"$1\" >/dev/null; ",
+                "else printf '%s' \"$2\" | rabbitmqctl --quiet add_user \"$1\" >/dev/null; fi; rabbitmqctl --quiet set_permissions -p \"$ROLL_VHOST\" \"$1\" '.*' '.*' '.*' >/dev/null; }; ",
+                "u \"$ROLL_ROOT_USER\" \"$ROLL_ROOT_PASSWORD\"; rabbitmqctl --quiet set_user_tags \"$ROLL_ROOT_USER\" administrator >/dev/null; ",
+                "if [ -n \"$ROLL_USER\" ] && [ \"$ROLL_USER\" != \"$ROLL_ROOT_USER\" ]; then u \"$ROLL_USER\" \"$ROLL_PASSWORD\"; rabbitmqctl --quiet set_user_tags \"$ROLL_USER\" >/dev/null; fi",
+            ),
         }
     }
 
@@ -337,6 +395,29 @@ const MONGODB_GRANT: &str = mongosh!(
 if (d.getUser(e.ROLL_USER)) d.updateUser(e.ROLL_USER, { pwd: e.ROLL_PASSWORD });
 else d.createUser({ user: e.ROLL_USER, pwd: e.ROLL_PASSWORD, roles: was ? was.roles : [{ role: \"readWrite\", db: e.ROLL_DB }] });
 "
+);
+
+/// [`Template::converge`]'s: root signed in with this environment's password, else the backup's
+/// environment's, then given this environment's; the app user as [`MONGODB_GRANT`] makes it.
+const MONGODB_CONVERGE: &str = concat!(
+    "mongosh --quiet --norc mongodb://127.0.0.1:27017/admin --eval '
+const e = process.env;
+const a = db.getSiblingDB(\"admin\");
+let ok = false;
+for (const [u, p] of [[e.ROLL_ROOT_USER, e.ROLL_ROOT_PASSWORD], [e.ROLL_SOURCE_ROOT_USER, e.ROLL_SOURCE_ROOT_PASSWORD]]) {
+  if (ok || !u || !p) continue;
+  try { const r = a.auth(u, p); ok = r === 1 || r === true || (r && r.ok === 1); } catch (x) {}
+}
+if (!ok) throw new Error(\"root signs in with neither the environment password nor the one of the backup environment\");
+if (a.getUser(e.ROLL_ROOT_USER)) a.updateUser(e.ROLL_ROOT_USER, { pwd: e.ROLL_ROOT_PASSWORD });
+else a.createUser({ user: e.ROLL_ROOT_USER, pwd: e.ROLL_ROOT_PASSWORD, roles: [{ role: \"root\", db: \"admin\" }] });
+if (e.ROLL_USER) {
+const d = db.getSiblingDB(e.ROLL_DB);
+const was = e.ROLL_OLD_USER ? d.getUser(e.ROLL_OLD_USER) : null;
+if (d.getUser(e.ROLL_USER)) d.updateUser(e.ROLL_USER, { pwd: e.ROLL_PASSWORD });
+else d.createUser({ user: e.ROLL_USER, pwd: e.ROLL_PASSWORD, roles: was ? was.roles : [{ role: \"readWrite\", db: e.ROLL_DB }] });
+}
+'"
 );
 
 const MONGODB_DROP: &str = mongosh!("if (e.ROLL_DROP_USER && d.getUser(e.ROLL_DROP_USER)) d.dropUser(e.ROLL_DROP_USER);\n");
@@ -381,5 +462,13 @@ mod tests {
         let v: BTreeMap<String, String> = Template::Rabbitmq.link_vars("mq.production.internal", 5672, &own).unwrap().into_iter().collect();
         assert_eq!(v["AMQP_URL"], "amqp://app:p%40ss%2Fw%3Ard@mq.production.internal:5672/%2F");
         assert_eq!((v["RABBITMQ_VHOST"].as_str(), v["RABBITMQ_PASSWORD"].as_str()), ("/", "p@ss/w:rd"));
+        // A new one's links get the app user, never the administrator.
+        let own: BTreeMap<String, String> = Template::Rabbitmq.variables().into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+        let v: BTreeMap<String, String> = Template::Rabbitmq.link_vars("mq.production.internal", 5672, &own).unwrap().into_iter().collect();
+        assert_eq!((v["RABBITMQ_USER"].as_str(), own["RABBITMQ_DEFAULT_USER"].as_str()), ("app", "admin"));
+        assert_eq!((Template::first_app_user(Some("admin")), Template::first_app_user(Some("app")), Template::first_app_user(Some("app_2"))), ("app", "client", "client"));
+        for t in [Template::Mysql, Template::Mongodb, Template::Rabbitmq] {
+            assert!(t.variables().iter().all(|(k, _)| t.server_held().contains(k)), "{t:?}: a rollback keeps what the server holds");
+        }
     }
 }

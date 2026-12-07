@@ -1661,10 +1661,10 @@ impl Apps {
             self.intercept_stale.lock().remove(&crate::env_key(&svc.id, &env.name));
             self.apply_intercept_pending(&network);
         }
-        // A MongoDB template's app user, as its variables say (`template_rotate.rs`).
-        if svc.template.as_deref() == Some("mongodb") {
+        // A MongoDB or RabbitMQ template's app user, as its variables say (`template_rotate.rs`).
+        if matches!(svc.template.as_deref(), Some("mongodb" | "rabbitmq")) {
             let (this, sid, e) = (self.clone(), svc.id.clone(), env.name.clone());
-            tokio::spawn(async move { this.mongodb_app_user(&sid, &e).await });
+            tokio::spawn(async move { this.template_app_user(&sid, &e).await });
         }
         Ok(())
     }

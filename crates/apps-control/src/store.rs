@@ -8128,6 +8128,11 @@ impl Store {
         Ok(self.write(|c| c.execute("DELETE FROM state WHERE key = ?", [key]))? > 0)
     }
 
+    /// `key` deleted only while its value is still `value` (a claim given back by its claimer).
+    pub fn take_state_if(&self, key: &str, value: &str) -> Result<bool> {
+        Ok(self.write(|c| c.execute("DELETE FROM state WHERE key = ? AND value = ?", [key, value]))? > 0)
+    }
+
     /// `key`'s value, set to `value` first if it has none (two nodes asking at once read the same).
     pub fn state_or(&self, key: &str, value: &str) -> Result<String> {
         self.write(|c| {

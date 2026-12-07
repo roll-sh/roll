@@ -5,7 +5,9 @@
 //! environment's own, or another environment's of the service (seeding staging from production). A backup streams from a throwaway container that mounts the volume read-only (no
 //! network), so it's what's on disk at that moment: an app mid-write may leave a file half
 //! written, as any snapshot of a running disk. A restore holds the environment asleep, empties
-//! the volume, writes the backup's files and lets the next request wake it.
+//! the volume, writes the backup's files and lets the next request wake it. A template's server
+//! (MySQL, MongoDB, RabbitMQ) is then set to the environment's variables: its users and passwords
+//! came back with its files.
 
 use crate::{Apps, Error, Result, volume_name};
 use serde::Serialize;
@@ -142,6 +144,8 @@ impl Apps {
         let Some(b) = self.stored_backups(service, &source).await?.into_iter().find(|b| b.id == id) else {
             return Err(Error::NotFound(format!("no backup {id} of {service} in {source}")));
         };
+        let sid = service.to_string();
+        let template = self.db(move |s| s.service(&sid)).await?.template.is_some();
         let (this, service, env) = (self.clone(), service.to_string(), env.to_string());
         tokio::spawn(async move {
             let key = format!("{}{}.tar", prefix(&service, &source), b.id);
@@ -163,9 +167,16 @@ impl Apps {
                         return Err(Error::Internal(format!("backing up what's there before the restore (the volume is untouched): {e}")));
                     }
                     let _held = this.live(&service, &env).hold_asleep().await;
-                    match tokio::fs::File::open(&path).await {
+                    let written = match tokio::fs::File::open(&path).await {
                         Ok(f) => this.deps.runtime.write_volume(&volume, Box::new(f)).await.map_err(|e| Error::Internal(format!("writing the volume (it's as it was): {e:#}"))),
                         Err(e) => Err(Error::Internal(e.to_string())),
+                    };
+                    // A template's server holds its users and passwords in its files: set to the
+                    // variables once it runs on the restored ones (recorded while it's held, so
+                    // whatever runs after is the restored server).
+                    match written {
+                        Ok(()) if template => this.template_restored(&service, &env, &source).await,
+                        w => w,
                     }
                 }
                 Err(e) => Err(Error::Internal(format!("reading the backup (the volume is untouched): {e:#}"))),
