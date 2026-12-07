@@ -539,9 +539,13 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Other threads' dashboard work as it lands**: CI's next fixes ("fast output lost, check URLs"),
-   the CI runner on people's own machines, previews' next flow work (on the e2e's kept rolld:
-   `pv-restart.sh`, then `review-1206/flows-real.py`; turn `github.baseline` back on first).
+1. **Other threads' dashboard work as it lands**: previews' flaky flows (#2120) put a second try's
+   first failure in the row's right-hand slot (the ragged wrap #2117 took out) and say "…were up on
+   timing" and the same reason twice when a retry failed the same way: a line of its own, and one
+   reason. apps' template password rotation (#2125): "0 redeployed" when nothing links it, and no
+   word for why Rotate is off without an active deployment. The CI runner on people's own machines
+   (#2082). On the e2e's kept rolld: `pv-restart.sh`, then `review-1206/flows-real.py` (turn
+   `github.baseline` back on first).
    Sweep, axe and drive each; CI's harness is `review-1206/ci.mjs` on a change with `roll.toml`
    checks.
 2. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
@@ -942,6 +946,18 @@ own `scripts/preview-cost.sh` kept running, people signed in through a mail outb
 - A reply to a preview's note on the change page read "Reply on the preview · `rv_n8ccm8ne32vrf1`":
   it names the note by its words now, linked to it in the timeline (the body, previews' and code's
   contract, is unchanged; the helpers are `lib/preview-replies.ts`, #2122).
+- apps' RabbitMQ template (#2108) sat in the Add list beside roll's own Queues with nothing to tell
+  them apart ("RabbitMQ-compatible vhost" against "RabbitMQ 4 message broker"): "RabbitMQ-compatible,
+  run by roll" and "Your own RabbitMQ 4 broker" now (#2124). Code hosts' merge-request authors
+  (`ChangeAuthor`, "ada on GitLab") and GitLab's rotate hint (#2111) read well.
+- The keyboard, against the e2e's kept rolld. Tabbing through 24 pages (`review-1206/focus-real.mjs`,
+  each focused control's look against its unfocused one): a preview row showed nothing focused.
+  Tailwind 4's `outline-none` sets the outline's style to none, so `focus-visible:outline-2` drew a
+  styleless outline; four places had it (preview rows, notes, sessions, automation templates), and
+  a conventions rule now fails on the pattern (#2127). Escape and focus going back
+  (`focus-return.mjs`): the ⌘K palette closes from its own Escape, and Base UI only gives focus back
+  when it closed the dialog itself, so focus fell to the page's body; every `DialogSheet` now gives
+  it back to what opened it, however it closed (#2128).
 - Read and nothing to change: roll CI's follow-up (an outside reporter's link http(s) only, why a
   log is incomplete), access's checkup saying when its scan looked (#2084), and the cut-off naming
   code tokens and machine links (#2093).
