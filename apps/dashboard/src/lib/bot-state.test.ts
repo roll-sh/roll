@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { credential, liveOf, logOf, request, step, T0, turn } from "@/test/bots";
-import { ackText, activityDays, activityStats, answersRequest, clock, decidedBy, displayState, duration, foldLine, mentions, runsOn, stepLine, wordsAnswer } from "./bot-state";
+import { ackText, activityDays, activityStats, answersRequest, approvalOf, clock, decidedBy, displayState, duration, foldLine, mentions, runsOn, stepLine, wordsAnswer } from "./bot-state";
 
 describe("a session's display state (bots.md §2.3)", () => {
   it("is decided in order: a request, a hold, a tool running, a turn under way, a refusal by its reason, a failure, done", () => {
@@ -27,7 +27,7 @@ describe("a session's display state (bots.md §2.3)", () => {
   });
 
   it("reads steps of an older turn as no activity for the active one", () => {
-    const s = { turns: [turn({ id: "btn_2", seq: 2, state: "running" })], requests: [], log: logOf([step({ status: "running" })], { turn: "btn_1" }) };
+    const s = { turns: [turn({ id: "btn_2", seq: 2, state: "running" })], requests: [], logs: [logOf([step({ status: "running" })], { turn: "btn_1" })] };
     expect(displayState(s)).toBe("thinking");
   });
 });
@@ -112,5 +112,13 @@ describe("answering a request", () => {
     expect(wordsAnswer(request({ kind: "question", options: [] }))).toBe(true);
     expect(wordsAnswer(request({ kind: "plan", options: choices }))).toBe(true);
     expect(wordsAnswer(request({ kind: "credential", options: choices }))).toBe(false);
+    // The provider's approval takes one of its decisions; words go with it as a note.
+    expect(wordsAnswer(request({ kind: "approval", thread_request: "req_1", options: choices }))).toBe(false);
+  });
+
+  it("reads what an approval asks to run, and why", () => {
+    const body = "Run `pnpm test`\n\n```\npnpm test --run\n```\n\nWhy: to check the fix";
+    expect(approvalOf(request({ kind: "approval", title: "@rev asks to go ahead: Run `pnpm test`", body }))).toEqual({ what: "Run `pnpm test`", command: "pnpm test --run", files: [], why: "to check the fix" });
+    expect(approvalOf(request({ kind: "approval", body: "Edit files\n\n- src/a.ts\n- src/b.ts" }))).toMatchObject({ command: null, files: ["src/a.ts", "src/b.ts"], why: null });
   });
 });

@@ -3,12 +3,12 @@ import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 
 import { Markdown } from "@/components/code/markdown";
 import type { MarkState } from "@roll/brand";
 import { useMarkActions, useMarkBusy } from "@/components/mark-state";
-import type { LiveStep, SessionView, Turn } from "@/lib/bots-api";
-import { activeTurn, duration, stepsOf } from "@/lib/bot-state";
-import { useThreadQuestion, type ThreadQuestion } from "@/lib/bots-live";
+import type { BotRequest, LiveStep, SessionView, Turn } from "@/lib/bots-api";
+import { activeTurn, carriesOn, carryOnLine, duration, stepsOf } from "@/lib/bot-state";
 import { BotAvatar } from "./bot-avatar";
 import { useFollowEnd } from "./follow";
-import { Busy, StepRow, ThreadAsk, TurnWhy } from "./session-parts";
+import { DenialNote, RequestChoices, RequestWords, RequestWordsBox, useAnswer } from "./request-answer";
+import { Busy, StepRow, TurnWhy } from "./session-parts";
 
 /**
  * A chat with a bot, as the bot's Chat tab and New bot's test chat show it (docs/code/bots.md
@@ -19,16 +19,16 @@ import { Busy, StepRow, ThreadAsk, TurnWhy } from "./session-parts";
 
 const GOING: ReadonlySet<Turn["state"]> = new Set(["queued", "dispatching", "running", "waiting", "stopping"]);
 
-export function ChatTranscript({ session: s, empty, owner, handle, avatar }: { session: SessionView | null; empty: ReactNode; owner: string; handle: string; avatar?: Parameters<typeof BotAvatar>[0]["avatar"] }) {
+export function ChatTranscript({ session: s, empty, owner, handle, avatar, onChanged }: { session: SessionView | null; empty: ReactNode; owner: string; handle: string; avatar?: Parameters<typeof BotAvatar>[0]["avatar"]; onChanged?: () => void }) {
   const turns = s?.turns ?? [];
   const going = !!s && !!activeTurn(s.turns) && GOING.has(activeTurn(s.turns)!.state);
   useMarkBusy(going);
   useSuccessWhenDone(going);
   const end = useRef<HTMLDivElement>(null);
   const last = turns.at(-1);
-  const asking = useThreadQuestion(owner, s?.thread_id ?? null, last?.state === "waiting" && !s?.requests.some((r) => r.state === "open"));
+  const asks = s?.requests.filter((r) => r.state === "open") ?? [];
   // The newest in view while the reader is at the end; scrolled up to read, it leaves them be.
-  useFollowEnd(end, `${s?.id}:${turns.length}:${last?.state}:${last?.reply?.length ?? 0}:${s ? stepsOf(s).length : 0}:${!!asking}`, true);
+  useFollowEnd(end, `${s?.id}:${turns.length}:${last?.state}:${last?.reply?.length ?? 0}:${s ? stepsOf(s).length : 0}:${asks.map((r) => r.id).join()}`, true);
   if (!turns.length)
     return (
       <>
@@ -40,16 +40,26 @@ export function ChatTranscript({ session: s, empty, owner, handle, avatar }: { s
     <ol className="space-y-6">
       {turns.map((t) => (
         <li key={t.id} className="space-y-3">
-          <div className="bot-arrive flex justify-end">
-            <p className="max-w-[85%] rounded-2xl rounded-br-md border border-line bg-fg/[0.045] px-3.5 py-2 text-[13.5px] leading-relaxed whitespace-pre-wrap text-fg">{t.message}</p>
-          </div>
+          {/* roll's own carry-on after a plan's limit isn't a person's words: a line, not a bubble. */}
+          {carriesOn(t) ? (
+            <p className="bot-arrive text-center text-[12px] text-subtle">{carryOnLine(t)}</p>
+          ) : (
+            <div className="bot-arrive flex justify-end">
+              <p className="max-w-[85%] rounded-2xl rounded-br-md border border-line bg-fg/[0.045] px-3.5 py-2 text-[13.5px] leading-relaxed whitespace-pre-wrap text-fg">{t.message}</p>
+            </div>
+          )}
           {/* What was said while it worked: it read each between steps. */}
           {t.steers.map((m, i) => (
             <div key={i} className="bot-arrive flex justify-end">
               <p className="max-w-[85%] rounded-2xl rounded-br-md border border-line bg-fg/[0.045] px-3.5 py-2 text-[13.5px] leading-relaxed whitespace-pre-wrap text-fg">{m.text}</p>
             </div>
           ))}
-          <BotTurn turn={t} steps={s && t === last ? stepsOf(s, t.id) : []} owner={owner} handle={handle} avatar={avatar} asking={t === last ? asking : null} />
+          <BotTurn turn={t} steps={s ? stepsOf(s, t.id) : []} owner={owner} handle={handle} avatar={avatar} asked={t === last && asks.length > 0} />
+        </li>
+      ))}
+      {asks.map((r) => (
+        <li key={r.id}>
+          <ChatAsk request={r} owner={owner} handle={handle} onChanged={onChanged} />
         </li>
       ))}
       <div ref={end} />
@@ -57,7 +67,22 @@ export function ChatTranscript({ session: s, empty, owner, handle, avatar }: { s
   );
 }
 
-function BotTurn({ turn: t, steps, owner, handle, avatar, asking }: { turn: Turn; steps: LiveStep[]; owner: string; handle: string; avatar?: Parameters<typeof BotAvatar>[0]["avatar"]; asking: ThreadQuestion | null }) {
+/** A request of the chat's session, answered in the chat with the same card as everywhere else. */
+function ChatAsk({ request: r, owner, handle, onChanged }: { request: BotRequest; owner: string; handle: string; onChanged?: () => void }) {
+  const x = useAnswer(r, owner, () => onChanged?.());
+  return (
+    <div role="group" aria-label={`@${handle} asks`} className="bot-arrive ml-9 rounded-xl border border-accent/30 bg-accent/[0.04] px-3.5 py-3">
+      <RequestWords request={r} handle={handle} size="inline" />
+      <div className="mt-3">
+        <RequestChoices answering={x} size="inline" />
+        <DenialNote request={r} />
+      </div>
+      <RequestWordsBox answering={x} handle={handle} className="mt-2.5" />
+    </div>
+  );
+}
+
+function BotTurn({ turn: t, steps, owner, handle, avatar, asked }: { turn: Turn; steps: LiveStep[]; owner: string; handle: string; avatar?: Parameters<typeof BotAvatar>[0]["avatar"]; asked: boolean }) {
   const going = GOING.has(t.state);
   // A stop's report is its line below; it isn't said twice.
   const reply = t.state === "stopped" && t.reply?.trim() === t.reason_text?.trim() ? null : (t.reply ?? null);
@@ -94,7 +119,7 @@ function BotTurn({ turn: t, steps, owner, handle, avatar, asking }: { turn: Turn
               <Markdown source={reply} className="text-fg/90" />
             </div>
           ))}
-        {t.state === "waiting" && (asking ? <ThreadAsk question={asking} handle={handle} /> : <p className="text-[13px] text-muted">Waiting for an answer</p>)}
+        {t.state === "waiting" && !asked && <p className="text-[13px] text-muted">Waiting for an answer</p>}
         {t.state === "failed" && <p className="text-[13px] leading-relaxed text-danger">{t.reason_text ? <TurnWhy turn={t} owner={owner} handle={handle} /> : "It failed."}</p>}
         {t.state === "refused" && <p className="text-[13px] leading-relaxed text-muted">{t.reason_text || t.reason ? <TurnWhy turn={t} owner={owner} handle={handle} /> : "It didn't run."}</p>}
         {t.state === "stopped" && (t.reason_text ? <p className="text-[13px] leading-relaxed text-muted"><TurnWhy turn={t} owner={owner} handle={handle} /></p> : !reply && <p className="text-[13px] text-muted">Stopped.</p>)}

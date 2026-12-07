@@ -93,6 +93,12 @@ export interface Held {
   text: string;
   resume_at: number | null;
 }
+/** `SessionSummary.halted`: why a session's newest turn didn't run or didn't finish. */
+export interface Halted {
+  state: "refused" | "failed" | "stopped";
+  reason: string | null;
+  text: string;
+}
 export interface BotCreate {
   handle: string;
   display_name: string;
@@ -191,6 +197,8 @@ export interface SessionSummary {
   waiting_for: string | null;
   /** Why its turn waits: its oldest held turn's. */
   held: Held | null;
+  /** With no turn under way, its newest turn's end when that was refused, failed or stopped (`text` is its `reason_text`). */
+  halted: Halted | null;
   branch: string | null;
   change_id: string | null;
   turn_count: number;
@@ -205,8 +213,8 @@ export interface Session extends SessionSummary {
   requests: BotRequest[];
   /** What the running turn is doing now; null when no turn runs. */
   live: SessionLive | null;
-  /** The latest turn's work log, kept after it ends (members only; null for anyone else). */
-  log: WorkLog | null;
+  /** A work log for each of its latest 10 turns that ran, newest first, kept after they end (members only; `[]` for anyone else). */
+  logs: WorkLog[];
 }
 export type TurnState = "queued" | "dispatching" | "running" | "waiting" | "held" | "stopping" | "done" | "failed" | "stopped" | "refused";
 export type DecidedBy = "owner.unattended" | "bot.teammates" | "bot.credential" | "owner.default_credential" | "pool.when_limited" | `request:${string}`;
@@ -234,7 +242,8 @@ export interface Turn {
   id: string;
   session: string;
   seq: number;
-  origin: "mention" | "delegate" | "review" | "check" | "chat" | "palette" | "schedule" | "webhook" | "slack" | "discord" | "lead" | "sweep";
+  /** `carry_on`: roll's own turn after a plan's limit reset (its message is roll's words to the bot, not a person's). */
+  origin: "mention" | "delegate" | "review" | "check" | "chat" | "palette" | "schedule" | "webhook" | "slack" | "discord" | "lead" | "sweep" | "carry_on";
   asked_by: string | null;
   principal: string;
   attended: boolean;
@@ -249,7 +258,10 @@ export interface Turn {
    * (`turnWhy` in bot-state.ts says each).
    */
   reason: string | null;
-  /** The words its end or hold showed (a chat has no tracking comment). */
+  /**
+   * The words its end or hold showed (a chat has no tracking comment). Null for a plain done (its
+   * time is `ended_at − started_at`); "It needs an answer to go on." for `needs_input`.
+   */
   reason_text: string | null;
   /** A held turn's: when it looks again (`plan_paced`, `plan_limit`, `pool_limited`: the reset). Unix seconds. */
   resume_at: number | null;
@@ -278,15 +290,19 @@ export interface Report {
 /**
  * The server opens `question`, `credential` and `blocked`; `plan` comes with leads (slice 10), and
  * `approve_run`, `access` and `review_ready` are the design's (§2.1). A turn over its budget opens
- * none: it holds (`reason: "budget"`).
+ * none: it holds (`reason: "budget"`). The provider's own request on the bot's thread is an
+ * `approval` (options `accept`, `accept_for_session`, `decline`, `cancel`) or a `question` (one:
+ * choices `o0`, `o1`… or words; several: words that answer each), with `thread_request` set.
  */
-export type RequestKind = "question" | "plan" | "approve_run" | "access" | "credential" | "review_ready" | "blocked";
+export type RequestKind = "question" | "approval" | "plan" | "approve_run" | "access" | "credential" | "review_ready" | "blocked";
 export interface BotRequest {
   id: string;
   session: string;
   turn: string | null;
   kind: RequestKind;
   for_user: string | null;
+  /** The provider's own request on the bot's thread (`req_…`) this one is: answering it answers the thread. */
+  thread_request: string | null;
   title: string;
   body: string;
   /** None: the answer is words. */
@@ -588,7 +604,7 @@ export interface SessionLive {
   plan: PlanItem[];
 }
 /**
- * `Session.log`: the latest turn's work log, the steps the work log and a finished tracking comment
+ * One of `Session.logs`: a turn's work log, the steps the work log and a finished tracking comment
  * fold, which `live` (null once the turn ends) doesn't keep. Members only.
  */
 export interface WorkLog {

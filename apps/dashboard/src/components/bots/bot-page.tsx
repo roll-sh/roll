@@ -5,7 +5,7 @@ import { confirmAction } from "@/components/confirm-dialog";
 import { Link } from "@/components/link";
 import { Switch } from "@/components/ui";
 import { botHref, newKey, subjectHref, subjectTitle, viewerBots, type BotRow, type SessionSummary, type SessionView } from "@/lib/bots-api";
-import { activeTurn, againLine, budgetOf, heldWhy, modelName } from "@/lib/bot-state";
+import { activeTurn, againLine, budgetOf, heldWhy, modelName, sessionLine } from "@/lib/bot-state";
 import { newer, usePollWhenDown, useBotStream } from "@/lib/bots-live";
 import { ago } from "@/lib/time";
 import { DotLine, errorText, Failed, FirstRun, ghost, NoBotsHere, Rows, sheet, solid, Tabs, Tag, usd, useLoad, useWho } from "./app-ui";
@@ -270,13 +270,6 @@ function Sessions({ bot: b }: { bot: BotRow }) {
   );
 }
 
-/** Why a session's turn waits, in a few words, with when it looks again in the reader's clock. */
-function heldLine(s: SessionSummary, now: number): string {
-  const why = s.held ? heldWhy(s.held, s.handle) : null;
-  if (!why) return "on hold";
-  return `on hold: ${why.text.charAt(0).toLowerCase()}${why.text.slice(1).replace(/\.$/, "")}${againLine(why, now).replace(/^ It /, ", ").replace(/\.$/, "")}`;
-}
-
 export function BudgetAlert({ spent, budget, fallback = false, handle, href }: { spent: number; budget: number; fallback?: boolean; handle: string; href?: string }) {
   const over = spent >= budget;
   const of = fallback ? `${usd(budget)} (the default on a key)` : usd(budget);
@@ -297,8 +290,8 @@ export function BudgetAlert({ spent, budget, fallback = false, handle, href }: {
 
 /** A session's row from the whole record the stream carries. */
 function summaryOf(s: SessionView): SessionSummary {
-  const { id, bot, handle, owner, subject, open, ended, display, waiting_for, held, branch, change_id, turn_count, started_by, created_at, updated_at } = s;
-  return { id, bot, handle, owner, subject, open, ended, display, waiting_for, held, branch, change_id, turn_count, started_by, created_at, updated_at };
+  const { id, bot, handle, owner, subject, open, ended, display, waiting_for, held, halted, branch, change_id, turn_count, started_by, created_at, updated_at } = s;
+  return { id, bot, handle, owner, subject, open, ended, display, waiting_for, held, halted, branch, change_id, turn_count, started_by, created_at, updated_at };
 }
 
 function SessionGroup({ title, rows, now, bot }: { title: string; rows: SessionSummary[]; now: number; bot: BotRow }) {
@@ -325,7 +318,7 @@ function SessionGroup({ title, rows, now, bot }: { title: string; rows: SessionS
                   )}
                   {/* What it waits on, or how it ended, first: on a phone the line truncates from the end.
                       The words follow the glyph (`display`): `ended` is "stopped" for a finished chat a person closed too. */}
-                  {s.waiting_for ? ` · waiting for @${s.waiting_for}` : s.held ? ` · ${heldLine(s, now)}` : s.display === "stopped" || s.display === "failed" ? ` · ${s.display}` : ""}
+                  {sessionLine(s, now) && ` · ${sessionLine(s, now)}`}
                   <span className="text-subtle">
                     {" "}
                     · asked by @{s.started_by} · {s.turn_count} {s.turn_count === 1 ? "turn" : "turns"}
@@ -410,6 +403,7 @@ function Chat({ bot: b }: { bot: BotRow }) {
           owner={b.owner}
           handle={b.handle}
           avatar={b.avatar}
+          onChanged={() => session && void viewerBots.session(b.owner, b.handle, session.id).then(setSession, () => null)}
           empty={
             <div className="flex flex-col items-center justify-center gap-3 py-16 text-center">
               <BotAvatar owner={b.owner} handle={b.handle} avatar={b.avatar} size={44} />

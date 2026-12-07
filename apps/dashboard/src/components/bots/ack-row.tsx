@@ -33,7 +33,7 @@ export function turnFor(comment: Pick<Comment, "created_at">, ack: Pick<Comment[
  */
 export function AckRow({ comment, ack, sessions, now }: { comment: Comment; ack: Comment["acks"][number]; sessions: readonly SessionView[]; now: number }) {
   const found = turnFor(comment, ack, sessions);
-  const own = found ? { turns: [found.turn], requests: found.session.requests.filter((r) => r.turn === found.turn.id || !r.turn), live: found.session.live, log: found.session.log } : null;
+  const own = found ? { turns: [found.turn], requests: found.session.requests.filter((r) => r.turn === found.turn.id || !r.turn), live: found.session.live, logs: found.session.logs } : null;
   // Not found a while after the comment: the session isn't readable here; say it was taken, no clock.
   const lost = !own && now - comment.created_at > 30;
   const state = own ? displayState(own) : lost ? "done" : "thinking";

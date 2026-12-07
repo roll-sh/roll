@@ -52,6 +52,7 @@ export const request = (over: Partial<BotRequest> = {}): BotRequest => ({
   turn: "btn_1",
   kind: "question",
   for_user: "ada",
+  thread_request: null,
   title: "Keep the old retry helper?",
   body: "Two tests still import it.",
   options: [
@@ -96,6 +97,7 @@ export const session = (over: Partial<SessionView> = {}): SessionView => ({
   display: "thinking",
   waiting_for: null,
   held: null,
+  halted: null,
   branch: null,
   change_id: null,
   turn_count: 1,
@@ -107,7 +109,7 @@ export const session = (over: Partial<SessionView> = {}): SessionView => ({
   turns: [turn()],
   requests: [],
   live: liveOf(null),
-  log: logOf([]),
+  logs: [],
   ...over,
 });
 

@@ -4,14 +4,14 @@ import { Collapse } from "@/components/agents/animated-height";
 import { Markdown } from "@/components/code/markdown";
 import { Link } from "@/components/link";
 import { botHref, newKey, viewerBots, type BotRequest, type Comment, type SessionView, type Turn } from "@/lib/bots-api";
-import { activeTurn, answersRequest, duration, foldLine, latestTurn, live, planOf, planProgress, againLine, stateWord, stepLine, stepsOf, turnWhy, wordsAnswer, wordsPlaceholder } from "@/lib/bot-state";
+import { activeTurn, answersRequest, carriesOn, duration, foldLine, latestTurn, live, planOf, planProgress, againLine, stateWord, stepLine, stepsOf, turnWhy } from "@/lib/bot-state";
 import { ago } from "@/lib/time";
 import { BotAvatar } from "./bot-avatar";
 import { BotChip } from "./bot-chip";
 import { Clock, useNow } from "./clock";
 import { RunsOn } from "./runs-on";
-import { Busy, PlanList, StepRow, ThreadAsk, TurnWhy } from "./session-parts";
-import { useThreadQuestion, type ThreadQuestion } from "@/lib/bots-live";
+import { DenialNote, RequestChoices, RequestWords, RequestWordsBox, useAnswer } from "./request-answer";
+import { Busy, PlanList, StepRow, TurnWhy } from "./session-parts";
 import { StateGlyph } from "./state-glyph";
 
 export interface ViewerSeat {
@@ -30,9 +30,6 @@ function whyLine(turn: Turn | null, handle: string): string | null {
   const again = againLine(why, now);
   return (why.text + again).replace(/`([^`]*)`/g, "$1");
 }
-
-/** A thread's question as one line: its first question's words. */
-const questionText = (q: ThreadQuestion) => (q.request.body.type === "questions" ? (q.request.body.questions[0]?.question ?? "It asks a question") : q.request.body.title);
 
 /** What the collapsed line says the bot is doing now. */
 
@@ -97,8 +94,6 @@ export function TrackingComment({
   // Open while it works for the person who asked; one click away for everyone else.
   const [open, setOpen] = useState(going && mine);
   const t = useNow(going, now);
-  // The thread's own question (the daemon's mirror), for a writer who can open the owner's agents.
-  const asking = useThreadQuestion(owner, s?.thread_id ?? null, viewer.writer && turn?.state === "waiting" && !s?.requests.some((r) => r.state === "open"));
 
   if (!s || s.turns.length === 0) {
     return (
@@ -109,7 +104,7 @@ export function TrackingComment({
     );
   }
 
-  const line = asking ? { text: questionText(asking), busy: false } : nowLine(s, turn);
+  const line = nowLine(s, turn);
   const plan = planOf(s);
   const progress = plan.length ? planProgress(plan) : null;
   const request = s.requests.find((r) => r.state === "open") ?? null;
@@ -153,12 +148,7 @@ export function TrackingComment({
         {going && viewer.writer && <StopButton session={s} onChanged={onChanged} />}
       </div>
 
-      {request && <RequestCard request={request} owner={owner} handle={handle} viewer={viewer} now={t} onChanged={onChanged} />}
-      {!request && asking && (
-        <div className="border-t border-line px-4 py-3.5">
-          <ThreadAsk question={asking} handle={handle} bare />
-        </div>
-      )}
+      {request && <RequestCard key={request.id} request={request} owner={owner} handle={handle} viewer={viewer} now={t} onChanged={onChanged} />}
 
       <Collapse open={open}>
         <div className="space-y-4 border-t border-line px-4 pt-3.5 pb-4">
@@ -232,7 +222,7 @@ function Turns({ session: s, going }: { session: SessionView; going: boolean }) 
             <li key={t.id} className="flex min-w-0 items-center gap-2 text-[12px] text-subtle">
               <span className="font-mono tabular-nums">{t.seq}</span>
               <span className="truncate">
-                {t.asked_by ? `@${t.asked_by}` : "unattended"} · {t.state === "done" ? "done" : t.state}
+                {carriesOn(t) ? "carried on after the limit" : t.asked_by ? `@${t.asked_by}` : "unattended"} · {t.state === "done" ? "done" : t.state}
                 {t.ended_at && t.started_at ? ` · ${duration(t.ended_at - t.started_at)}` : ""}
               </span>
             </li>
@@ -342,21 +332,7 @@ const until = (deadline: number, now: number) => (deadline <= now ? "now" : `in 
  * words; to everyone else, who it waits for.
  */
 function RequestCard({ request: r, owner, handle, viewer, now, onChanged }: { request: BotRequest; owner: string; handle: string; viewer: ViewerSeat; now: number; onChanged: () => void }) {
-  const [text, setText] = useState("");
-  const [busy, setBusy] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const answer = async (option: string | null) => {
-    const words = text.trim() || null;
-    setBusy(option ?? "text");
-    setError(null);
-    try {
-      await viewerBots.answer(owner, r.id, option ? { option, text: words } : { text: words });
-      onChanged();
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-      setBusy(null);
-    }
-  };
+  const x = useAnswer(r, owner, () => onChanged());
   if (!answersRequest(r, viewer)) {
     return (
       <div className="bot-arrive flex min-w-0 items-center gap-2 border-t border-line px-4 py-2.5 text-[12.5px] text-muted">
@@ -374,45 +350,15 @@ function RequestCard({ request: r, owner, handle, viewer, now, onChanged }: { re
       <div className="flex items-start gap-2">
         <StateGlyph state="needs_you" word={false} className="mt-[3px] shrink-0" />
         <div className="min-w-0 flex-1">
-          <p className="text-[13.5px] font-medium text-fg">{r.title}</p>
-          {r.body && <Markdown source={r.body} className="mt-0.5 text-[13px] text-muted" />}
+          <RequestWords request={r} handle={handle} size="inline" />
         </div>
         {r.deadline && <span className="shrink-0 font-mono text-[11.5px] text-subtle">{until(r.deadline, now)}</span>}
       </div>
-      <div className="mt-3 flex flex-wrap items-center gap-2 pl-[22px]">
-        {r.options.map((o) => (
-          <button
-            key={o.id}
-            type="button"
-            disabled={busy !== null}
-            onClick={() => answer(o.id)}
-            className={`inline-flex h-7 items-center rounded-lg px-2.5 text-[12.5px] font-medium transition outline-none focus-visible:ring-2 focus-visible:ring-accent/70 disabled:opacity-50 ${
-              o.primary ? "bg-fg text-bg hover:opacity-90" : "border border-line text-fg/85 hover:border-line-2 hover:text-fg"
-            }`}
-          >
-            {busy === o.id ? <Busy on>{o.label}…</Busy> : o.label}
-          </button>
-        ))}
+      <div className="mt-3 pl-[22px]">
+        <RequestChoices answering={x} size="inline" />
+        <DenialNote request={r} />
+        <RequestWordsBox answering={x} handle={handle} className="mt-2.5" />
       </div>
-      <form
-        className="mt-2.5 ml-[22px] flex items-center gap-1.5 rounded-lg border border-line bg-bg/40 pr-1 pl-2.5 transition-colors focus-within:border-line-2"
-        onSubmit={(e) => {
-          e.preventDefault();
-          if (text.trim() && wordsAnswer(r)) void answer(null);
-        }}
-      >
-        <input
-          value={text}
-          onChange={(e) => setText(e.target.value)}
-          aria-label={`Answer @${handle} in words`}
-          placeholder={wordsPlaceholder(r, handle)}
-          className="h-8 min-w-0 flex-1 bg-transparent text-[13px] outline-none placeholder:text-subtle"
-        />
-        <button type="submit" disabled={!text.trim() || busy !== null || !wordsAnswer(r)} aria-label="Send" className="grid size-6 max-sm:size-9 place-items-center rounded-md bg-fg text-bg transition disabled:opacity-30 outline-none focus-visible:ring-2 focus-visible:ring-accent/60">
-          <ArrowUp className="size-3.5" />
-        </button>
-      </form>
-      {error && <p className="mt-2 ml-[22px] text-[12px] text-danger">{error}</p>}
     </div>
   );
 }

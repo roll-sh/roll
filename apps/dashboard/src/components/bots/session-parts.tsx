@@ -1,11 +1,9 @@
 import { useReducedMotion } from "@roll/brand";
 import { Circle, CircleCheck, CircleDot, Eye, FileText, Globe, LoaderCircle, MessageSquare, Pencil, Search, Terminal, Upload, Dot, type LucideIcon } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { RequestCard } from "@/components/agents/request-card";
 import { Link } from "@/components/link";
 import type { LiveStep, PlanItem, StepKind, Turn } from "@/lib/bots-api";
 import { againLine, budgetHref, planProgress, stepLine, turnWhy } from "@/lib/bot-state";
-import type { ThreadQuestion } from "@/lib/bots-live";
 import { Countdown } from "./clock";
 
 const STEP_ICON: Record<StepKind, LucideIcon> = {
@@ -143,18 +141,5 @@ export function TurnWhy({ turn, owner, handle, className = "", carried = false }
         </>
       )}
     </span>
-  );
-}
-
-/**
- * The question a bot's thread asks mid-turn (the daemon's mirror, `useThreadQuestion`), answered in
- * place with the agents surface's own card: picking an option sends it straight to the bot's thread.
- */
-export function ThreadAsk({ question, handle, bare = false }: { question: ThreadQuestion; handle: string; bare?: boolean }) {
-  return (
-    <div role="group" aria-label={`@${handle} asks`} className={`bot-arrive ${bare ? "" : "rounded-xl border border-accent/30 bg-accent/[0.04] px-3.5 py-3"}`}>
-      <p className="mb-2 text-[11.5px] text-subtle">@{handle} asks · it waits for an answer</p>
-      <RequestCard request={question.request} onRespond={question.respond} />
-    </div>
   );
 }

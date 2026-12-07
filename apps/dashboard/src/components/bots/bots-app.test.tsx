@@ -54,9 +54,32 @@ describe("Needs you", () => {
   it("keeps the card, saying why, when the answer fails", async () => {
     bots.answer.mockRejectedValue(new ApiError("This request was already answered.", 409, { error: "This request was already answered.", code: "answered" }));
     const onAnswered = vi.fn();
-    render(<InboxCard item={item()} now={T0 + 60} onAnswered={onAnswered} />);
+    const { unmount } = render(<InboxCard item={item()} now={T0 + 60} onAnswered={onAnswered} />);
     await userEvent.click(screen.getByRole("button", { name: /^Keep it/ }));
     expect(await screen.findByRole("alert")).toHaveTextContent("Someone answered it already");
+    expect(onAnswered).not.toHaveBeenCalled();
+    unmount();
+
+    // The provider's own approval, approved in one press while the bot's home is offline: nothing was sent, so it stays to answer again.
+    const offline = "@rev's home is offline, so the answer wasn't sent. The question stays open: answer it again once the home is back.";
+    bots.answer.mockReset().mockRejectedValue(new ApiError(offline, 503, { error: offline, code: "home_offline" }));
+    const approval = request({
+      kind: "approval",
+      thread_request: "req_1",
+      title: "@rev asks to go ahead: Run `pnpm test`",
+      body: "Run `pnpm test`\n\n```\npnpm test\n```",
+      options: [
+        { id: "accept", label: "Approve", primary: true },
+        { id: "accept_for_session", label: "Approve for this session", primary: false },
+        { id: "decline", label: "Deny", primary: false },
+        { id: "cancel", label: "Deny and stop", primary: false },
+      ],
+    });
+    render(<InboxCard item={{ ...item(), request: approval }} now={T0 + 60} onAnswered={onAnswered} />);
+    await userEvent.click(screen.getByRole("button", { name: /^Approve$/ }));
+    expect(bots.answer).toHaveBeenCalledWith("acme", "brq_1", { option: "accept", text: null });
+    expect(await screen.findByRole("alert")).toHaveTextContent("answer it again once the home is back");
+    expect(screen.getByRole("button", { name: /^Approve$/ })).toBeEnabled();
     expect(onAnswered).not.toHaveBeenCalled();
   });
 });

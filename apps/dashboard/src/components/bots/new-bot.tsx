@@ -548,6 +548,7 @@ export function TestChat({ bot: b }: { bot: BotRow }) {
           owner={b.owner}
           handle={b.handle}
           avatar={b.avatar}
+          onChanged={() => id && void viewerBots.session(b.owner, b.handle, id).then(setSession, (e) => setError(errorText(e)))}
           empty={
             <div className="flex h-full flex-col items-center justify-center gap-3 py-10 text-center">
               <BotAvatar owner={b.owner} handle={b.handle} avatar={b.avatar} size={40} />

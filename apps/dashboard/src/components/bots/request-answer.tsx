@@ -1,0 +1,196 @@
+import { ArrowUp } from "lucide-react";
+import { useState, type KeyboardEvent, type ReactNode } from "react";
+import { Markdown } from "@/components/code/markdown";
+import { ApiError } from "@/lib/code-call";
+import { viewerBots, type BotRequest } from "@/lib/bots-api";
+import { approvalOf, wordsAnswer, wordsPlaceholder } from "@/lib/bot-state";
+import { errorText } from "./app-ui";
+import { Busy } from "./session-parts";
+
+/**
+ * A bot's request answered in place, the one way everywhere it shows (Needs you, the session, the
+ * chat, the tracking comment): its words (an approval says what the bot wants to run or change),
+ * its choices, a line for words, and why an answer didn't go. Every answer goes through the bots
+ * answer route; the provider's own question or approval (`thread_request`) is sent on to the
+ * bot's thread from there.
+ */
+
+/** An answer that didn't go, in words: someone was first, it ran out, the bot's home is away, or it isn't this person's to answer. */
+export function answerError(e: unknown): string {
+  if (e instanceof ApiError) {
+    const code = (e.body as { code?: string } | null)?.code;
+    // The server's own words say what to do: answer again once the home is back, or that it's gone.
+    if (code === "home_offline" || code === "not_sent" || code === "home_gone" || code === "bad_option") return e.message;
+    if (e.status === 409) return "Someone answered it already.";
+    if (e.status === 410) return "It expired before it was answered.";
+    if (e.status === 404) return "It isn't yours to answer any more.";
+  }
+  return errorText(e);
+}
+
+export interface Answering {
+  request: BotRequest;
+  text: string;
+  setText: (t: string) => void;
+  /** The option being sent, `"text"` for words alone, or null. */
+  busy: string | null;
+  error: string | null;
+  answer: (option: string | null, said: string) => Promise<void>;
+  /** A choice's number key on the focused card. */
+  onKey: (e: KeyboardEvent<HTMLElement>) => void;
+}
+
+/** Answering `r` as `owner`'s bot: `onAnswered` gets what was sent, in words ("Approve", "Keep it: “why”"). */
+export function useAnswer(r: BotRequest, owner: string, onAnswered: (said: string) => void, onFailed?: () => void): Answering {
+  const [text, setText] = useState("");
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const answer = async (option: string | null, said: string) => {
+    if (busy) return;
+    const words = text.trim() || null;
+    setBusy(option ?? "text");
+    setError(null);
+    try {
+      await viewerBots.answer(owner, r.id, option ? { option, text: words } : { text: words });
+      onAnswered(words && option ? `${said}: “${words}”` : said);
+    } catch (e) {
+      onFailed?.();
+      setError(answerError(e));
+      setBusy(null);
+    }
+  };
+  const onKey = (e: KeyboardEvent<HTMLElement>) => {
+    if (e.target instanceof HTMLInputElement || e.metaKey || e.ctrlKey || e.altKey) return;
+    const n = Number(e.key);
+    const o = Number.isInteger(n) && n >= 1 ? r.options[n - 1] : undefined;
+    if (!o) return;
+    e.preventDefault();
+    void answer(o.id, o.label);
+  };
+  return { request: r, text, setText, busy, error, answer, onKey };
+}
+
+/**
+ * What it asks. An approval is worded as what it is: what the bot wants to run (the command in
+ * mono) or change (its files), and why it says it needs to; anything else is its title and body.
+ */
+export function RequestWords({ request: r, handle, size = "card" }: { request: BotRequest; handle: string; size?: "card" | "inline" }) {
+  const a = approvalOf(r);
+  const head = size === "card" ? "text-[14px] leading-snug" : "text-[13.5px]";
+  if (!a)
+    return (
+      <>
+        <p className={`${head} font-medium text-pretty text-fg`}>{r.title}</p>
+        {r.body && <Markdown source={r.body} className={`mt-1 text-[13px] text-muted`} />}
+      </>
+    );
+  const asks = a.command ? `@${handle} wants to run` : a.files.length ? `@${handle} wants to change ${a.files.length === 1 ? "a file" : `${a.files.length} files`}` : `@${handle} asks to go ahead`;
+  return (
+    <>
+      <p className={`${head} font-medium text-pretty text-fg`}>{asks}</p>
+      {a.command ? (
+        <pre className="scroll-fade-x mt-2 max-h-40 overflow-auto rounded-lg border border-line bg-bg/60 px-3 py-2 font-mono text-[12px] leading-relaxed whitespace-pre text-fg/90">{a.command}</pre>
+      ) : a.files.length ? (
+        <ul className="mt-2 space-y-0.5 rounded-lg border border-line bg-bg/60 px-3 py-2 font-mono text-[12px] text-fg/90">
+          {a.files.map((f) => (
+            <li key={f} className="truncate" title={f}>
+              {f}
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <Markdown source={a.what} className="mt-1 text-[13px] text-muted" />
+      )}
+      {a.why && <p className="mt-1.5 text-[12.5px] text-muted">Why: {a.why}</p>}
+    </>
+  );
+}
+
+const DENIALS: ReadonlySet<string> = new Set(["decline", "cancel"]);
+
+/**
+ * Its choices as buttons, the primary one filled. An approval's go-aheads come first ("Approve" the
+ * one press), its denials after a gap and told apart: "Deny" lets it try another way, "Deny and
+ * stop" ends its turn (in danger). `after` sits at the row's end (links to the session or plan).
+ */
+export function RequestChoices({ answering: x, keys = false, after, size = "card" }: { answering: Answering; keys?: boolean; after?: ReactNode; size?: "card" | "inline" }) {
+  const r = x.request;
+  const h = size === "card" ? "h-8 px-3" : "h-7 px-2.5";
+  const approval = r.kind === "approval";
+  const button = (o: BotRequest["options"][number], i: number) => {
+    const stop = approval && o.id === "cancel";
+    return (
+      <button
+        key={o.id}
+        type="button"
+        disabled={x.busy !== null}
+        onClick={() => void x.answer(o.id, o.label)}
+        title={approval && o.id === "decline" ? "It doesn't run this, and tries another way" : stop ? "It doesn't run this, and its turn ends" : undefined}
+        className={`inline-flex ${h} items-center gap-2 rounded-lg text-[12.5px] font-medium transition outline-none focus-visible:ring-2 focus-visible:ring-accent/70 disabled:opacity-50 max-sm:min-h-9 ${
+          o.primary ? "bg-fg text-bg hover:opacity-90" : stop ? "border border-danger/40 text-danger hover:border-danger/70" : "border border-line text-fg/85 hover:border-line-2 hover:text-fg"
+        }`}
+      >
+        {x.busy === o.id ? <Busy on>{o.label}…</Busy> : o.label}
+        {keys && r.options.length > 1 && i < 9 && (
+          <kbd aria-hidden className={`hidden font-mono text-[10.5px] font-normal opacity-0 transition-opacity duration-150 group-focus-within/card:opacity-60 sm:inline ${o.primary ? "text-bg" : "text-subtle"}`}>
+            {i + 1}
+          </kbd>
+        )}
+      </button>
+    );
+  };
+  const go = r.options.map((o, i) => [o, i] as const).filter(([o]) => !approval || !DENIALS.has(o.id));
+  const no = approval ? r.options.map((o, i) => [o, i] as const).filter(([o]) => DENIALS.has(o.id)) : [];
+  return (
+    <div className="flex flex-wrap items-center gap-2">
+      {go.map(([o, i]) => button(o, i))}
+      {no.length > 0 && (
+        <span role="group" aria-label="Deny" className="flex flex-wrap items-center gap-2 sm:ml-2 sm:border-l sm:border-line sm:pl-4">
+          {no.map(([o, i]) => button(o, i))}
+        </span>
+      )}
+      {after}
+    </div>
+  );
+}
+
+/** What the two denials do, said once under them when both are offered. */
+export function DenialNote({ request: r }: { request: BotRequest }) {
+  if (r.kind !== "approval" || !r.options.some((o) => o.id === "decline") || !r.options.some((o) => o.id === "cancel")) return null;
+  return <p className="mt-2 text-[11.5px] text-subtle">Deny: it tries another way. Deny and stop: its turn ends.</p>;
+}
+
+/** The line for words: an answer on its own, or a note with a choice (an approval's or whose plan pays). */
+export function RequestWordsBox({ answering: x, handle, className = "" }: { answering: Answering; handle: string; className?: string }) {
+  const r = x.request;
+  return (
+    <>
+      <form
+        className={`flex items-center gap-1.5 rounded-lg border border-line bg-bg/40 pr-1 pl-2.5 transition-colors focus-within:border-line-2 ${className}`}
+        onSubmit={(e) => {
+          e.preventDefault();
+          const words = x.text.trim();
+          if (words && wordsAnswer(r)) void x.answer(null, `“${words}”`);
+        }}
+      >
+        <input
+          value={x.text}
+          onChange={(e) => x.setText(e.target.value)}
+          aria-label={`Answer @${handle} in words`}
+          placeholder={wordsPlaceholder(r, handle)}
+          className="h-8 min-w-0 flex-1 bg-transparent text-[13px] outline-none placeholder:text-subtle max-sm:h-9"
+        />
+        {wordsAnswer(r) && (
+          <button type="submit" disabled={!x.text.trim() || x.busy !== null} aria-label="Send" className="grid size-6 place-items-center rounded-md bg-fg text-bg transition outline-none focus-visible:ring-2 focus-visible:ring-accent/60 disabled:opacity-30 max-sm:size-9">
+            {x.busy === "text" ? <span className="size-1.5 animate-pulse rounded-full bg-bg motion-reduce:animate-none" /> : <ArrowUp className="size-3.5" />}
+          </button>
+        )}
+      </form>
+      {x.error && (
+        <p role="alert" className="mt-2 text-[12px] text-danger">
+          {x.error}
+        </p>
+      )}
+    </>
+  );
+}

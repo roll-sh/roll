@@ -6,18 +6,18 @@ import { Markdown } from "@/components/code/markdown";
 import { Link } from "@/components/link";
 import { useMarkBusy } from "@/components/mark-state";
 import { newKey, subjectHref, subjectTitle, viewerBots, type BotRow, type InboxItem, type LiveStep, type PublicBot, type SessionView, type Turn } from "@/lib/bots-api";
-import { activeTurn, foldLine, planOf, planProgress, stateWord, stepsOf } from "@/lib/bot-state";
+import { activeTurn, carriesOn, carryOnLine, foldLine, planOf, planProgress, sessionSteps, stateWord, stepsOf } from "@/lib/bot-state";
 import { changedFiles, foldSteps, keptLine, type LogEntry } from "@/lib/bot-worklog";
 import { ago, formatDateTime } from "@/lib/time";
 import { errorText, Failed, Rows, sheet, Tag, useLoad, useWho } from "./app-ui";
-import { newer, useBotStream, useThreadQuestion } from "@/lib/bots-live";
+import { newer, useBotStream } from "@/lib/bots-live";
 import { BotAvatar } from "./bot-avatar";
 import { botAppHref } from "./bots-list";
 import { Composer, useSuccessWhenDone } from "./chat";
 import { Clock, useNow } from "./clock";
 import { InboxCard } from "./needs-you";
 import { RunsOn } from "./runs-on";
-import { Busy, PlanList, StepRow, ThreadAsk, TurnWhy } from "./session-parts";
+import { Busy, PlanList, StepRow, TurnWhy } from "./session-parts";
 import { StateGlyph } from "./state-glyph";
 import { useFollowEnd } from "./follow";
 
@@ -40,13 +40,11 @@ const ORIGIN: Record<Turn["origin"], [person: string, none: string]> = {
   discord: ["asked in Discord", "A Discord message started it"],
   lead: ["asked through its lead", "Its lead gave it this"],
   sweep: ["asked through its lead's sweep", "Its lead's sweep gave it this"],
+  carry_on: ["", ""],
 };
 
-/** The turn roll starts after a plan's limit resets (its words are the server's own; no origin of its own yet). */
-const carriesOn = (t: Turn, prev: Turn | undefined) => !!prev && prev.state === "failed" && (prev.reason === "plan_limit" || prev.reason === "pool_limited") && t.message.startsWith("Carry on with the work above");
-
-const originLine = (t: Turn, prev?: Turn) => {
-  if (carriesOn(t, prev)) return t.started_at == null ? "It carries on once the limit resets" : "It carried on once the limit reset";
+const originLine = (t: Turn) => {
+  if (carriesOn(t)) return carryOnLine(t);
   const [person, none] = ORIGIN[t.origin];
   if (!t.asked_by) return none;
   return person.startsWith("'") ? `@${t.asked_by}${person}` : `@${t.asked_by} ${person}`;
@@ -148,6 +146,8 @@ function Screen({ session: s, bot, going, onChanged }: { session: SessionView; b
   const turns = useMemo(() => [...s.turns].sort((a, b) => a.seq - b.seq), [s.turns]);
   const last = turns.at(-1) ?? null;
   const steps = last ? stepsOf(s, last.id) : [];
+  // What it changed, ran and tested, across every turn that has a log.
+  const all = useMemo(() => sessionSteps(s), [s]);
   const plan = planOf(s);
   const [stopping, setStopping] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -179,14 +179,13 @@ function Screen({ session: s, bot, going, onChanged }: { session: SessionView; b
     await viewerBots.message(s.owner, s.handle, s.id, { message, key: newKey() });
     onChanged();
   };
-  // The thread's own question (the mirror's), when its turn waits on it and no bot request says so.
-  const asking = useThreadQuestion(s.owner, s.thread_id, active(turns)?.state === "waiting" && !s.requests.some((r) => r.state === "open"));
+  const asks = s.requests.filter((r) => r.state === "open");
   const moving = active(turns)?.state === "running" || active(turns)?.state === "dispatching";
   const end = useRef<HTMLDivElement>(null);
-  useFollowEnd(end, `${turns.length}:${last?.state}:${steps.length}:${steps.at(-1)?.status}:${last?.reply?.length ?? 0}:${last?.steers.length ?? 0}:${!!asking}`);
-  const files = changedFiles(steps);
-  const outputs = steps.filter((x) => x.output && (x.kind === "command" || x.kind === "test" || x.kind === "push"));
-  const checks = steps.filter((x) => x.kind === "test");
+  useFollowEnd(end, `${turns.length}:${last?.state}:${steps.length}:${steps.at(-1)?.status}:${last?.reply?.length ?? 0}:${last?.steers.length ?? 0}:${asks.map((r) => r.id).join()}`);
+  const files = changedFiles(all);
+  const outputs = all.filter((x) => x.output && (x.kind === "command" || x.kind === "test" || x.kind === "push"));
+  const checks = all.filter((x) => x.kind === "test");
 
   return (
     <div className="space-y-5">
@@ -274,15 +273,12 @@ function Screen({ session: s, bot, going, onChanged }: { session: SessionView; b
           )}
           <ol className="space-y-5">
             {turns.map((t, i) => (
-              <TurnBlock key={t.id} turn={t} prev={turns[i - 1]} carried={turns[i + 1]?.started_at != null} branch={s.branch} steps={t === last ? steps : []} latest={t === last} asked={t === last && !!asking} now={now} handle={s.handle} owner={s.owner} avatar={bot?.avatar} />
+              <TurnBlock key={t.id} turn={t} carried={!!turns[i + 1] && carriesOn(turns[i + 1]) && turns[i + 1].started_at != null} branch={s.branch} steps={stepsOf(s, t.id)} latest={t === last} asked={t === last && asks.length > 0} now={now} handle={s.handle} owner={s.owner} avatar={bot?.avatar} />
             ))}
           </ol>
-          {asking && <ThreadAsk question={asking} handle={s.handle} />}
-          {s.requests
-            .filter((r) => r.state === "open")
-            .map((r) => {
+          {asks.map((r) => {
               const item: InboxItem | null = bot ? { owner: s.owner, bot: asPublic(bot), request: r, subject: s.subject } : null;
-              return item ? <InboxCard key={r.id} item={item} now={now} onAnswered={() => onChanged()} /> : null;
+              return item ? <InboxCard key={r.id} item={item} now={now} here onAnswered={() => onChanged()} /> : null;
             })}
           <div ref={end} aria-hidden />
           {writable && (
@@ -352,13 +348,15 @@ function Screen({ session: s, bot, going, onChanged }: { session: SessionView; b
 
 const active = (turns: Turn[]) => activeTurn(turns) ?? turns.at(-1) ?? null;
 
-function TurnBlock({ turn: t, prev, carried, branch, steps, latest, asked, now, handle, owner, avatar }: { turn: Turn; prev?: Turn; carried: boolean; branch: string | null; steps: LiveStep[]; latest: boolean; asked: boolean; now: number; handle: string; owner: string; avatar?: BotRow["avatar"] }) {
+function TurnBlock({ turn: t, carried, branch, steps, latest, asked, now, handle, owner, avatar }: { turn: Turn; carried: boolean; branch: string | null; steps: LiveStep[]; latest: boolean; asked: boolean; now: number; handle: string; owner: string; avatar?: BotRow["avatar"] }) {
   const going = GOING.has(t.state);
   // A plan's limit isn't the bot failing: it carries on by itself after the reset, so it's said still, not in red.
   const limited = t.state === "failed" && (t.reason === "plan_limit" || t.reason === "pool_limited");
   const failed = t.state === "failed" && !limited;
   const entries = useMemo(() => foldSteps(steps), [steps]);
-  const [open, setOpen] = useState(latest);
+  // The latest turn's log is open; an older one folds once a newer turn starts, unless the reader opened it.
+  const [opened, setOpen] = useState<boolean | null>(null);
+  const open = opened ?? latest;
   const [all, setAll] = useState(false);
   const hidden = all ? 0 : Math.max(0, entries.length - RECENT);
   return (
@@ -366,15 +364,18 @@ function TurnBlock({ turn: t, prev, carried, branch, steps, latest, asked, now, 
       <div className="flex items-start gap-3">
         <span className="mt-0.5 grid size-6 shrink-0 place-items-center rounded-full border border-line-2 font-mono text-[10.5px] text-subtle">{t.seq}</span>
         <div className="min-w-0 flex-1">
-          <p className="text-[12px] text-subtle">
-            {originLine(t, prev)} ·{" "}
+          <p className={`text-[12px] text-subtle ${carriesOn(t) ? "mt-[3px]" : ""}`}>
+            {originLine(t)} ·{" "}
             <time dateTime={new Date(t.created_at * 1000).toISOString()} title={formatDateTime(t.created_at)}>
               {ago(t.created_at, now)}
             </time>
           </p>
-          <div className="mt-1 rounded-xl border border-line bg-fg/[0.03] px-3.5 py-2.5 text-[13.5px] leading-relaxed">
-            <Markdown source={t.message} />
-          </div>
+          {/* roll's own words to the bot when it carries on aren't a person's message: the line above says it. */}
+          {!carriesOn(t) && (
+            <div className="mt-1 rounded-xl border border-line bg-fg/[0.03] px-3.5 py-2.5 text-[13.5px] leading-relaxed">
+              <Markdown source={t.message} />
+            </div>
+          )}
         </div>
       </div>
       <div className="flex gap-3">
@@ -383,13 +384,13 @@ function TurnBlock({ turn: t, prev, carried, branch, steps, latest, asked, now, 
         </span>
         <div className="min-w-0 flex-1 space-y-2">
           {entries.length > 0 && !latest && (
-            <button type="button" onClick={() => setOpen((o) => !o)} aria-expanded={open} className="inline-flex items-center gap-1 text-[12.5px] text-muted hover:text-fg pointer-coarse:min-h-9">
+            <button type="button" onClick={() => setOpen(!open)} aria-expanded={open} className="inline-flex items-center gap-1 text-[12.5px] text-muted hover:text-fg pointer-coarse:min-h-9">
               <ChevronRight className={`size-3.5 transition-transform duration-200 ${open ? "rotate-90" : ""}`} />
               {foldLine(t, steps.length)}
             </button>
           )}
           {latest && !going && entries.length > 0 && (
-            <button type="button" onClick={() => setOpen((o) => !o)} aria-expanded={open} className="inline-flex items-center gap-1 text-[12.5px] text-muted hover:text-fg pointer-coarse:min-h-9">
+            <button type="button" onClick={() => setOpen(!open)} aria-expanded={open} className="inline-flex items-center gap-1 text-[12.5px] text-muted hover:text-fg pointer-coarse:min-h-9">
               <ChevronRight className={`size-3.5 transition-transform duration-200 ${open ? "rotate-90" : ""}`} />
               {foldLine(t, steps.length)}
             </button>
@@ -520,7 +521,7 @@ function Entry({ entry: e }: { entry: LogEntry }) {
   if (!x.output && !x.lines) return <StepRow step={x} />;
   return (
     <li className="bot-arrive">
-      <button type="button" onClick={() => setOpen((o) => !o)} aria-expanded={open} aria-label={`${open ? "Hide" : "Show"} the output of ${x.arg}`} className="group/out -ml-4 flex w-[calc(100%+1rem)] min-w-0 items-center gap-0.5 text-left">
+      <button type="button" onClick={() => setOpen(!open)} aria-expanded={open} aria-label={`${open ? "Hide" : "Show"} the output of ${x.arg}`} className="group/out -ml-4 flex w-[calc(100%+1rem)] min-w-0 items-center gap-0.5 text-left">
         <ChevronRight className={`size-3.5 shrink-0 text-subtle opacity-60 transition-[rotate,opacity] duration-200 group-hover/out:opacity-100 ${open ? "rotate-90" : ""}`} />
         <ol className="min-w-0 flex-1">
           <StepRow step={x} />

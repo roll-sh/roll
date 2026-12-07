@@ -1,26 +1,25 @@
-import { ArrowUp, ArrowUpRight, Check } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { ArrowUpRight, Check } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatedHeight } from "@/components/agents/animated-height";
 import { AppShell } from "@/components/app-shell";
-import { Markdown } from "@/components/code/markdown";
 import { Link } from "@/components/link";
-import { ApiError } from "@/lib/code-call";
 import { subjectHref, subjectTitle, viewerBots, type InboxItem, type RequestKind } from "@/lib/bots-api";
 import { sessionHref } from "@/lib/bots-palette";
 import { dropInboxItem, refreshInbox, restoreInboxItem, useInbox } from "@/lib/bots-inbox";
 import { useBotStream } from "@/lib/bots-live";
 import { useOrgs } from "@/lib/org-scope";
-import { duration, wordsAnswer, wordsPlaceholder } from "@/lib/bot-state";
+import { duration, sessionLine } from "@/lib/bot-state";
 import { ago, formatDateTime } from "@/lib/time";
-import { errorText, Failed, FirstRun, ghost, H1, LEAD, NoBotsHere, Rows, sheet, Tag, usd, useLoad, useWho } from "./app-ui";
+import { Failed, FirstRun, ghost, H1, LEAD, NoBotsHere, Rows, sheet, Tag, usd, useLoad, useWho } from "./app-ui";
 import { StateGlyph } from "./state-glyph";
 import { BotAvatar } from "./bot-avatar";
 import { botAppHref } from "./bots-list";
 import { useNow } from "./clock";
-import { Busy } from "./session-parts";
+import { DenialNote, RequestChoices, RequestWords, RequestWordsBox, useAnswer } from "./request-answer";
 
 const KIND: Record<RequestKind, string> = {
   question: "Question",
+  approval: "Approval",
   plan: "Plan to approve",
   approve_run: "Run outside code",
   access: "Access",
@@ -36,16 +35,6 @@ const deadlineWord = (r: InboxItem["request"]) => {
   if (o) return `, it goes with “${o.label}”.`;
   return ", it stops waiting and the bot goes on without an answer.";
 };
-
-/** An answer that didn't go, in words: someone was first, it ran out, or it isn't this person's to answer. */
-function answerError(e: unknown): string {
-  if (e instanceof ApiError) {
-    if (e.status === 409) return "Someone answered it already.";
-    if (e.status === 410) return "It expired before it was answered.";
-    if (e.status === 404) return "It isn't yours to answer any more.";
-  }
-  return errorText(e);
-}
 
 /** How long an answered card stays to say what was sent, before it folds away. */
 const SAID_MS = 1400;
@@ -180,7 +169,10 @@ function Today({ now }: { now: number }) {
           <Link key={x.id} href={sessionHref(x.owner, x.handle, x.id)} className="flex min-w-0 items-center gap-2.5 px-4 py-2.5 text-[13px] transition-colors duration-150 hover:bg-fg/[0.025]">
             <StateGlyph state={x.display} word={false} />
             <span className="shrink-0 font-medium">@{x.handle}</span>
-            <span className="min-w-0 flex-1 truncate text-muted">{subjectTitle(x.subject)}</span>
+            <span className="min-w-0 flex-1 truncate text-muted" title={sessionLine(x, now) ?? undefined}>
+              {subjectTitle(x.subject)}
+              {sessionLine(x, now) && <span className="text-subtle"> · {sessionLine(x, now)}</span>}
+            </span>
             <span className="shrink-0 text-[12px] text-subtle tabular-nums">{ago(x.updated_at, now)}</span>
           </Link>
         ))}
@@ -204,40 +196,17 @@ function Said({ item, said }: { item: InboxItem; said: string }) {
 }
 
 /** One request, answered in place: a choice (or its number key), or words. */
-export function InboxCard({ item, now, onAnswered }: { item: InboxItem; now: number; onAnswered: (item: InboxItem, said: string) => void }) {
+/** `here`: shown on its own session's page, so it doesn't name or link the session. */
+export function InboxCard({ item, now, onAnswered, here = false }: { item: InboxItem; now: number; onAnswered: (item: InboxItem, said: string) => void; here?: boolean }) {
   const r = item.request;
-  const [text, setText] = useState("");
-  const [busy, setBusy] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const x = useAnswer(r, item.owner, (said) => onAnswered(item, said), () => restoreInboxItem(item));
   const subject = subjectHref(item.subject);
   const session = `${botAppHref(item.owner, item.bot.handle)}/sessions/${encodeURIComponent(r.session)}`;
-  const answer = async (option: string | null, said: string) => {
-    if (busy) return;
-    const words = text.trim() || null;
-    setBusy(option ?? "text");
-    setError(null);
-    try {
-      await viewerBots.answer(item.owner, r.id, option ? { option, text: words } : { text: words });
-      onAnswered(item, words && option ? `${said}: “${words}”` : said);
-    } catch (e) {
-      restoreInboxItem(item);
-      setError(answerError(e));
-      setBusy(null);
-    }
-  };
-  const onKey = (e: KeyboardEvent<HTMLElement>) => {
-    if (e.target instanceof HTMLInputElement || e.metaKey || e.ctrlKey || e.altKey) return;
-    const n = Number(e.key);
-    const o = Number.isInteger(n) && n >= 1 ? r.options[n - 1] : undefined;
-    if (!o) return;
-    e.preventDefault();
-    void answer(o.id, o.label);
-  };
   const subjectWord = item.subject.kind === "change" ? "Pull request" : item.subject.kind === "work" ? "Issue" : item.subject.kind === "chat" ? "A chat" : "A test chat";
   return (
     <article
       tabIndex={0}
-      onKeyDown={onKey}
+      onKeyDown={x.onKey}
       aria-label={`@${item.bot.handle}: ${r.title}`}
       className={`${sheet} group/card bot-arrive overflow-hidden outline-none focus-visible:ring-2 focus-visible:ring-accent/50`}
     >
@@ -263,69 +232,38 @@ export function InboxCard({ item, now, onAnswered }: { item: InboxItem; now: num
         </time>
       </header>
       <div className="px-4 pt-3.5 pb-4">
-        <p className="text-[14px] leading-snug font-medium text-pretty">{r.title}</p>
-        {r.body && <Markdown source={r.body} className="mt-1 text-[13px] text-muted" />}
-        {item.subject.title && subject && <p className="mt-2 truncate text-[12px] text-subtle">On “{item.subject.title}”</p>}
+        <RequestWords request={r} handle={item.bot.handle} />
+        {!here && item.subject.title && subject && <p className="mt-2 truncate text-[12px] text-subtle">On “{item.subject.title}”</p>}
         {r.deadline && (
           <p className="mt-2 text-[12px] text-subtle">
             {r.deadline > now ? `If no one answers in ${duration(r.deadline - now)}` : "Its deadline has passed"}
             {deadlineWord(r)}
           </p>
         )}
-        <div className="mt-3.5 flex flex-wrap items-center gap-2">
-          {r.options.map((o, i) => (
-            <button
-              key={o.id}
-              type="button"
-              disabled={busy !== null}
-              onClick={() => void answer(o.id, o.label)}
-              className={`inline-flex h-8 items-center gap-2 rounded-lg px-3 text-[12.5px] font-medium transition outline-none focus-visible:ring-2 focus-visible:ring-accent/70 disabled:opacity-50 ${
-                o.primary ? "bg-fg text-bg hover:opacity-90" : "border border-line text-fg/85 hover:border-line-2 hover:text-fg"
-              }`}
-            >
-              {busy === o.id ? <Busy on>{o.label}…</Busy> : o.label}
-              {r.options.length > 1 && i < 9 && (
-                <kbd aria-hidden className={`hidden font-mono text-[10.5px] font-normal opacity-0 transition-opacity duration-150 group-focus-within/card:opacity-60 sm:inline ${o.primary ? "text-bg" : "text-subtle"}`}>
-                  {i + 1}
-                </kbd>
-              )}
-            </button>
-          ))}
-          {item.subject.kind === "work" && r.kind === "plan" && (
-            <Link href={`${botAppHref(item.owner, item.bot.handle)}/goals/${encodeURIComponent(item.subject.id)}`} className="inline-flex h-8 items-center gap-1 rounded-lg px-2 text-[12.5px] text-muted hover:text-fg">
-              Read the plan
-              <ArrowUpRight className="size-3.5" />
-            </Link>
-          )}
-          <Link href={session} className="ml-auto inline-flex h-8 items-center gap-1 rounded-lg px-2 text-[12.5px] text-muted hover:text-fg">
-            Session
-            <ArrowUpRight className="size-3.5" />
-          </Link>
-        </div>
-        <form
-          className="mt-3 flex items-center gap-1.5 rounded-lg border border-line bg-bg/40 pr-1 pl-2.5 transition-colors focus-within:border-line-2"
-          onSubmit={(e) => {
-            e.preventDefault();
-            const words = text.trim();
-            if (words && wordsAnswer(r)) void answer(null, `“${words}”`);
-          }}
-        >
-          <input
-            value={text}
-            onChange={(e) => setText(e.target.value)}
-            aria-label={`Answer @${item.bot.handle} in words`}
-            placeholder={wordsPlaceholder(r, item.bot.handle)}
-            className="h-8 min-w-0 flex-1 bg-transparent text-[13px] outline-none placeholder:text-subtle"
+        <div className="mt-3.5">
+          <RequestChoices
+            answering={x}
+            keys
+            after={
+              <>
+                {item.subject.kind === "work" && r.kind === "plan" && (
+                  <Link href={`${botAppHref(item.owner, item.bot.handle)}/goals/${encodeURIComponent(item.subject.id)}`} className="inline-flex h-8 items-center gap-1 rounded-lg px-2 text-[12.5px] text-muted hover:text-fg">
+                    Read the plan
+                    <ArrowUpRight className="size-3.5" />
+                  </Link>
+                )}
+                {!here && (
+                  <Link href={session} className="ml-auto inline-flex h-8 items-center gap-1 rounded-lg px-2 text-[12.5px] text-muted hover:text-fg max-sm:min-h-9">
+                    Session
+                    <ArrowUpRight className="size-3.5" />
+                  </Link>
+                )}
+              </>
+            }
           />
-          <button type="submit" disabled={!text.trim() || busy !== null || !wordsAnswer(r)} aria-label="Send" className="grid size-6 max-sm:size-9 place-items-center rounded-md bg-fg text-bg transition disabled:opacity-30 outline-none focus-visible:ring-2 focus-visible:ring-accent/60">
-            {busy === "text" ? <span className="size-1.5 animate-pulse rounded-full bg-bg motion-reduce:animate-none" /> : <ArrowUp className="size-3.5" />}
-          </button>
-        </form>
-        {error && (
-          <p role="alert" className="mt-2 text-[12px] text-danger">
-            {error}
-          </p>
-        )}
+          <DenialNote request={r} />
+        </div>
+        <RequestWordsBox answering={x} handle={item.bot.handle} className="mt-3" />
       </div>
     </article>
   );
