@@ -2003,8 +2003,10 @@ on the watchdog's machine, are folded in):
 - region, uptime and a status page (gap 12: mostly not code; a region field is M);
 - single sign-on's next slices: OIDC (the browser flow, for Kibana and Dashboards) and SAML;
 - item 16 (cold start at size): the lazy-sections build rerun under one load before deciding;
-- the fleet front's HTTP/2 limits (#1514's LOW-1) and the audit follow-ups in item 36: #1656,
-  on `fix/search-h2-limits-audit`, waits for the user's OK to finish it with a new agent;
+- the fleet front's HTTP/2 limits (#1514's LOW-1) and the audit follow-ups in item 36: #1656 is
+  closed and parked (2026-12-07), its branch `fix/search-h2-limits-audit` kept: finishing it
+  needs a new agent, which waits for the user's OK; reopen it then (its head is from 12-03 and
+  needs a fresh merge of main);
 - what cost that follows use (#1604) leaves: the price and any free tier (the user's call),
   whether merge CPU is billed (the user's call), a cap per person across their clusters;
 - what the actions (#1619) leave: health alerts' PagerDuty and email targets, `roll://`
