@@ -124,6 +124,11 @@ impl Brancher for Postgres {
         }
     }
 
+    /// A copy is a branch of the project (its `parent_id` the preview's branch), named once in it.
+    async fn find_snapshot(&self, parent: &str, _from: &str, name: &str) -> anyhow::Result<Option<String>> {
+        Brancher::find(self, parent, name).await
+    }
+
     /// `Mode::Schema`: branched, then every user table emptied (`schema_only`). Either way the
     /// branch gets a role of its own for the preview's code (pg-control's `app_role`).
     async fn branch(&self, parent: &str, name: &str, mode: Mode) -> anyhow::Result<Branched> {
@@ -1650,8 +1655,13 @@ impl Brancher for Search {
     /// As the preview's branch goes: its data key revoked, its password changed, then deleted;
     /// its parent is the branch it was copied from (`parent_id` stays when that's gone; a reset
     /// from it keeps the branch's id, so the copy is still its child).
+    /// A copy found again after a crash comes with no `kept`: its data keys are found by their
+    /// name and revoked too, or a restore of the deleted copy would bring them back.
     async fn delete_snapshot(&self, _parent: &str, from: &str, snapshot: &str, kept: Option<&str>, name: &str) -> anyhow::Result<()> {
         self.retire(from, snapshot, kept).await?;
+        if kept.is_none() {
+            self.revoke_data_keys_named(snapshot, name).await?;
+        }
         self.delete(from, snapshot, name).await
     }
 
