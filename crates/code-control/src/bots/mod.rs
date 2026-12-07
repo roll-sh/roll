@@ -343,6 +343,8 @@ pub(crate) const COLUMNS: &[(&str, &str, &str)] = &[
     ("bots", "reports_to", "TEXT"),
     // What a goal's person was last told of each issue (§5.11): `{work_id: "done" | "stuck"}`.
     ("bot_goals", "told", "TEXT NOT NULL DEFAULT '{}'"),
+    // The agents a turn's run started, as they were when it ended (§5.13): `[{thread, title, state}]`.
+    ("bot_turns", "agents", "TEXT"),
 ];
 
 /// The longest instructions are (16 KiB).

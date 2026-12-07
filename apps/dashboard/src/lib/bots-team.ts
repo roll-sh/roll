@@ -11,7 +11,7 @@
  */
 
 import { useEffect, useSyncExternalStore } from "react";
-import type { BotRow, Chat, ChatSummary, DisplayState, InboxItem, SessionView, Turn } from "./bots-api";
+import type { BotRow, Chat, ChatLast, ChatSummary, DisplayState, InboxItem, ManageRequest, SessionView, Turn } from "./bots-api";
 import type { BotLiveEvent } from "./bots-events";
 import { activeTurn, live, planOf, stepLine } from "./bot-state";
 import { activityOf, type Activity } from "./bot-activity";
@@ -200,6 +200,20 @@ export function dropTeamBot(id: string) {
   if (state.bots.some((x) => x.id === id)) set({ bots: state.bots.filter((x) => x.id !== id) });
 }
 
+/**
+ * A bot's change to bots the viewer just approved (§4.4): no event says so, so the roster follows
+ * at once (a deleted bot goes; a bot with new access or a lead's role is read again).
+ */
+export async function afterManage(owner: string, m: ManageRequest) {
+  const b = m.bot ? teamBot(state, owner, m.bot) : null;
+  if (!b) return;
+  if (m.action === "delete") return dropTeamBot(b.id);
+  try {
+    const { viewerBots } = await import("./bots-api");
+    putTeamBot(await viewerBots.appBot(owner, b.handle));
+  } catch {}
+}
+
 /** Put a session in at once (it was read or answered), as an event would. */
 export function putTeamSession(s: SessionView) {
   applyTeamEvent({ type: "bot_session", session: s });
@@ -335,8 +349,8 @@ export interface RosterLine {
   /** `doing`: what it's doing now (the row's own line); `why`: why it can't run; `last`: the chat's last line; `about`: what it does. */
   kind: "doing" | "why" | "last" | "about";
   text: string;
-  /** Who said the last line: "You: …" for the viewer's own words. */
-  from?: "bot" | "me" | "roll";
+  /** Who said the last line: "You: …" for the viewer's own words, "@rev asked: …" for another bot's. */
+  from?: ChatLast["from"];
 }
 
 /**
@@ -344,12 +358,19 @@ export interface RosterLine {
  * doing now; one that can't run, why; else the last line of the viewer's chat with it ("You: …" for
  * their own words), or, never written to, what it does.
  */
+/** A chat's last line as the roster says it: whose words, then the words. */
+export function lastLine(last: ChatLast): string {
+  if (last.from === "me") return `You: ${last.text}`;
+  if ((last.from === "asked" || last.from === "answered") && last.by) return `@${last.by} ${last.from}: ${last.text}`;
+  return last.text;
+}
+
 export function rosterLine(r: TeamRow): RosterLine | null {
   if (r.kind !== "idle" && r.kind !== "off" && r.line) return { kind: "doing", text: r.arg ? `${r.line} ${r.arg}` : r.line };
   const why = blockerOf(r.bot, { ownerStopped: r.kind === "off" && !r.bot.estop && r.bot.state === "active", homes: null, decision: null, pauses: false, admin: false });
   if (why) return { kind: "why", text: why.text.replace(/\. It takes no work.*$/, ".") };
   const last = r.chat?.last;
-  if (last) return { kind: "last", text: last.from === "me" ? `You: ${last.text}` : last.text, from: last.from };
+  if (last) return { kind: "last", text: lastLine(last), from: last.from };
   return r.bot.role ? { kind: "about", text: r.bot.role } : null;
 }
 

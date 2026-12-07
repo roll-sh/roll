@@ -711,7 +711,13 @@ outside a turn manages nothing (403 `not_a_turn`).
   5 per ask, 429 `too_many_bots`); pause and resume one.
 - **Never direct:** deleting a bot, changing its access, or making it lead (or stop leading) raises
   an `approval` request to the person ("@lead wants to delete @ivy", 202 with it), done on their yes
-  through the same route, as them.
+  through the same route, as them; a decline changes nothing, and neither answer starts a turn
+  (the card is the record; the bot has nothing to do with "approve"). The request says what it is in
+  `BotRequest.manage` (`{action, bot, by, lead}`: handles, the ones it was asked with once a bot
+  is gone, and for `can_lead` which way), never the asked body.
+- **A name.** A bot made with no display name (a bot's turn, an API caller) is named from its
+  handle, capitalised ("doc-writer" → "Doc writer"), as the dashboard's popup names a bot and makes
+  its handle from that name.
 - **Receipts.** Each change is a row on the turn (`Turn.actions`, `bot_actions`: `{id, kind, target,
   text, at, undone_at, undoable}`, kinds `bot.created`, `self.updated`, `bot.updated`,
   `bot.paused`, `bot.resumed`, `routine.created`, `routine.updated`, `routine.removed`) and an audit
@@ -978,7 +984,12 @@ token): `ask` (it wants the answer), `work` (it hands work over and wants the re
   same write. Once the sending turn has ended (done) and every `ask` and `work` it sent has ended,
   roll queues one turn in the sender's session (origin `bot`, the same provider conversation)
   carrying every answer at once, each under a roll-written label ("[From @rev · what you asked
-  (answered) · information only]"), any such label inside the text escaped. A turn still
+  (answered) · information only]"), any such label inside the text escaped.
+- **In the roster.** While another bot's words are a chat's last line, `ChatSummary.last` says
+  whose: `from` "asked" (an `exchange` turn: `by` the bot that sent it) or "answered" (a `bot`
+  turn: the first answer's words, not roll's label, and `by` the bot that gave it); the dashboard
+  reads "@rev asked: …" and "@fixer answered: …". Once the chat's own bot has replied it's
+  `bot` again. A turn still
   under way reads them with `teammate_replies` (`GET …/exchanges`), and those aren't brought back
   again.
 - **Limits** (`exchanges.rs`, each refusal a sentence the bot reads):
@@ -1059,6 +1070,10 @@ never reaches a child.
   wakes the bot's thread: the bot waits for it in its turn (`task_wait`).
 - **Shown live.** `SessionLive.agents` is `{thread, title, state}` for each child of the running
   turn, from the mirror; the agents canvas shows them under the bot's thread.
+- **Kept after.** When the turn ends, the same list is written on it (`Turn.agents`, at most
+  `KEPT_AGENTS` = 16; one still going then is `stopped`, since it ends with the turn), so a
+  finished turn says "2 agents ran" after a reload. It's in the turn, so it's as private as the
+  chat.
 - **Private as the chat.** A chat's thread and its children carry their person
   (`Thread.private_to`, set by the daemon from `bot.start`'s `private_to`). The relay keeps it per
   mirrored record (`agent_entities.private_to`), and the agents API, its snapshot, records, events
@@ -1865,7 +1880,8 @@ Where the build differs from this design, both here and in `http-api.md`:
   the last conversation's worktree keeps the chat's branch, and git won't check one out twice.
 - `ChatSummary.last` is the newest turn's: its report's summary once reported (`bot`), else
   roll's words for an end without one (`roll`), else what was asked (`me` for the person's own,
-  `roll` for a schedule's or carry-on's); a stopped turn's is what was asked. `unread` counts ended
+  `roll` for a schedule's or carry-on's, `asked` and `answered` with `by` for another bot's words,
+  §5.10); a stopped turn's is what was asked. `by` is null for every other line. `unread` counts ended
   turns (done, failed, refused) and requests since the person read it: `read_at` with `read_seq`
   (the newest turn ended then) telling a reply in the same second from one before. Writing to the
   chat reads it; `…/chat/read` is one UPDATE and no event.
@@ -2674,7 +2690,7 @@ export interface Bot {
 }
 export interface ChatSummary {
   id: string; display: DisplayState; updated_at: number;
-  last: { text: string; at: number; from: "bot" | "me" | "roll" } | null; // the first line, plain, ≤ 200 characters
+  last: { text: string; at: number; from: "bot" | "me" | "roll" | "asked" | "answered"; by: string | null } | null; // the first line, plain, ≤ 200 characters; by: the other bot (asked, answered)
   unread: number;             // the bot's finished replies and its requests since the person last read it
 }
 export type RoutineCondition = "default_branch_moved" | "open_changes";
@@ -2770,6 +2786,7 @@ export interface Turn {
   root_turn: string | null;   // bot: the turn whose exchanges these answer
   exchanges: Exchange[];      // what this turn sent other bots
   actions: BotAction[];       // what this turn changed, each a receipt (POST …/actions/{id}/undo)
+  agents: LiveAgent[];        // the agents its run started, as they were when it ended (≤ 16; [] while it runs)
   model: string | null; state: TurnState; reason: string | null; reason_text: string | null;
   resume_at: number | null; credential: TurnCredential | null; home: Home | null;
   thread_id: string | null; run_id: string | null; loaded: Loaded;
@@ -2809,6 +2826,7 @@ export type RequestKind =
 export interface BotRequest {
   id: string; session: string; turn: string | null; kind: RequestKind; for_user: string | null;
   thread_request: string | null;  // the provider's own request on the bot's thread: answering this answers it
+  manage: { action: "delete" | "access" | "can_lead"; bot: string | null; by: string | null; lead: boolean | null } | null; // §4.4, by handles
   title: string; body: string; options: { id: string; label: string; primary: boolean }[];
   state: "open" | "answered" | "expired" | "withdrawn";
   answer: { option: string | null; text: string | null } | null; answered_by: string | null;  // option null: answered in words

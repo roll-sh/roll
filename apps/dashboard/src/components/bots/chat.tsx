@@ -6,7 +6,7 @@ import { useMarkActions, useMarkBusy } from "@/components/mark-state";
 import type { Avatar, BotRequest, Chat, LiveStep, PlanItem, Turn } from "@/lib/bots-api";
 import { activeTurn, carriesOn, carryOnLine, duration, hitLimit, stepsOf } from "@/lib/bot-state";
 import { activityOf } from "@/lib/bot-activity";
-import { agentsRan, turnStart } from "@/lib/bot-together";
+import { manageOutcome, turnStart } from "@/lib/bot-together";
 import { BotAvatar } from "./bot-avatar";
 import { AgentsRan, AgentsStrip, AnswersBack, Exchanges, FromBot, ProgressCard, Receipts } from "./chat-together";
 import { useFollowEnd } from "./follow";
@@ -186,6 +186,8 @@ function TurnLines({ turn: t, ctx, asked }: { turn: Turn; ctx: ChatContext; aske
         <Mine key={i}>{m.text}</Mine>
       ))}
       <BotTurn turn={t} ctx={ctx} steps={stepsOf(ctx.chat, t.id)} plan={ctx.plan.turn === t.id ? ctx.plan.items : []} asked={asked} />
+      {/* A yes or a no to its change to bots: no turn follows, so the line is the record. */}
+      {ctx.chat.requests.map((r) => (r.turn === t.id ? manageOutcome(r) : null)).map((line, i) => line && <Quiet key={i}>{line}</Quiet>)}
     </div>
   );
 }
@@ -208,9 +210,9 @@ function ChatAsk({ request: r, owner, handle, onChanged }: { request: BotRequest
 function BotTurn({ turn: t, ctx, steps, plan, asked }: { turn: Turn; ctx: ChatContext; steps: LiveStep[]; plan: PlanItem[]; asked: boolean }) {
   const { owner, handle, avatar } = ctx;
   const going = GOING.has(t.state);
-  // The agents it started: live while it runs, what its log kept after.
+  // The agents it started: live while it runs, what the turn kept after.
   const agents = going && ctx.plan.turn === t.id ? (ctx.chat.live?.agents ?? []) : [];
-  const ran = going ? [] : agentsRan(ctx.chat.logs.find((l) => l.turn === t.id));
+  const ran = going ? [] : (t.agents ?? []).map((a) => a.thread);
   const watching = agents.some((a) => a.state === "running");
   // A stop's report is its line below; it isn't said twice.
   const reply = t.state === "stopped" && t.reply?.trim() === t.reason_text?.trim() ? null : (t.reply ?? null);
@@ -240,11 +242,13 @@ function BotTurn({ turn: t, ctx, steps, plan, asked }: { turn: Turn; ctx: ChatCo
             ))}
           </ul>
         )}
-        {!going && steps.length > 0 && t.started_at && (
+        {!going && (steps.length > 0 || ran.length > 0) && t.started_at && (
           <p className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] text-subtle">
-            <span>
-              {steps.length} {steps.length === 1 ? "step" : "steps"} · {duration((t.ended_at ?? t.started_at) - t.started_at)}
-            </span>
+            {steps.length > 0 && (
+              <span>
+                {steps.length} {steps.length === 1 ? "step" : "steps"} · {duration((t.ended_at ?? t.started_at) - t.started_at)}
+              </span>
+            )}
             <AgentsRan threads={ran} />
           </p>
         )}

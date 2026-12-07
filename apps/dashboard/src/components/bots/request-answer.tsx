@@ -9,6 +9,7 @@ import { TeammateHead } from "./chat-together";
 import { errorText } from "./app-ui";
 import { Busy } from "./session-parts";
 import { dropInboxItem } from "@/lib/bots-inbox";
+import { afterManage } from "@/lib/bots-team";
 
 /**
  * A bot's request answered in place, the one way everywhere it shows (Needs you, the session, the
@@ -57,6 +58,7 @@ export function useAnswer(r: BotRequest, owner: string, onAnswered: (said: strin
       await viewerBots.answer(owner, r.id, option ? { option, text: words } : { text: words });
       // Answered wherever it was (the panel, a session, a pull request): out of Needs you and the sidebar's count at once.
       dropInboxItem(r.id);
+      if (r.manage && option === "approve") void afterManage(owner, r.manage);
       onAnswered(words && option ? `${said}: “${words}”` : said);
     } catch (e) {
       onFailed?.();

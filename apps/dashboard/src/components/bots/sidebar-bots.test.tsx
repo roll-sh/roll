@@ -1,7 +1,7 @@
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { BotRequest, BotRow, InboxItem } from "@/lib/bots-api";
+import type { BotRequest, BotRow, ChatLast, InboxItem } from "@/lib/bots-api";
 import { liveOf, publicBot, request, session, step, T0, turn } from "@/test/bots";
 
 const bots = vi.hoisted(() => ({ inbox: vi.fn(), answer: vi.fn() }));
@@ -57,18 +57,27 @@ describe("the sidebar's bots", () => {
   });
 
   it("reads like a messenger: each chat's last line, newest first, its unread count until it's read, what it's doing while it works", async () => {
-    const chat = (text: string, from: "bot" | "me", at: number, unread: number) => ({ id: "bss_c", display: "done" as const, updated_at: at, last: { text, at, from }, unread });
+    const chat = (text: string, from: ChatLast["from"], at: number, unread: number, by: string | null = null) => ({ id: "bss_c", display: "done" as const, updated_at: at, last: { text, at, from, by }, unread });
     resetTeam({
       status: "ready",
       owners: ["acme"],
-      bots: [bot("rev", { chat: chat("why does clsx(0) drop the zero?", "me", T0 + 1, 0) }), bot("fixer", { chat: chat("Fixed the retry and opened PR #40.", "bot", T0 + 3, 2) }), bot("scribe", { role: "Writes the docs." } as Partial<BotRow>)],
+      bots: [
+        bot("rev", { chat: chat("why does clsx(0) drop the zero?", "me", T0 + 1, 0) }),
+        bot("fixer", { chat: chat("Fixed the retry and opened PR #40.", "bot", T0 + 3, 2) }),
+        bot("scribe", { role: "Writes the docs." } as Partial<BotRow>),
+        bot("docs", { chat: chat("is the retry fix in?", "asked", T0 - 5, 0, "rev") }),
+        bot("lead", { chat: chat("Yes, it landed in #40.", "answered", T0 - 9, 0, "fixer") }),
+      ],
       sessions: {},
     });
     render(<SidebarBots />);
     const link = (name: string) => within(rowOf(name)).getAllByRole("link")[0];
-    await waitFor(() => expect(order()).toEqual(["Fixer", "Rev", "Scribe"]));
+    await waitFor(() => expect(order()).toEqual(["Fixer", "Rev", "Docs", "Lead", "Scribe"]));
     expect(link("Fixer")).toHaveAccessibleName("Fixer, 2 unread: Fixed the retry and opened PR #40.");
     expect(link("Rev")).toHaveAccessibleName("Rev: You: why does clsx(0) drop the zero?");
+    // Another bot's words name it.
+    expect(link("Docs")).toHaveAccessibleName("Docs: @rev asked: is the retry fix in?");
+    expect(link("Lead")).toHaveAccessibleName("Lead: @fixer answered: Yes, it landed in #40.");
     // Never written to: what it's for.
     expect(link("Scribe")).toHaveAccessibleName("Scribe: Writes the docs.");
 

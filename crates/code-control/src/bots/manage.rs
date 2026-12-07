@@ -174,7 +174,7 @@ pub(crate) fn approval(code: &Code, a: &Acting, target: &BotRow, action: &str, t
         "title": title,
         "body": format!("@{} asks for this in your chat with it. Nothing changes unless you approve.", a.bot.handle),
         "options": [{ "id": "approve", "label": "Approve" }, { "id": "decline", "label": "Decline" }],
-        "data": { "for": "manage", "action": action, "bot": target.id, "body": body, "by": a.bot.id },
+        "data": { "for": "manage", "action": action, "bot": target.id, "body": body, "by": a.bot.id, "handles": { "bot": target.handle, "by": a.bot.handle } },
     });
     let key = format!("manage:{}:{action}:{}:{}", a.turn.id, target.id, super::exchanges::hash_of(&body.to_string()));
     let (kept, mut promised) = code.db.sql().write(|c| -> code_sql::Result<(Vec<Kept>, Promises)> {
@@ -200,6 +200,23 @@ pub(crate) async fn approved(code: &Arc<Code>, caller: &Caller, data: &Value) ->
         Some("can_lead") => super::api::edit(State(code.clone()), caller.clone(), path, crate::api::Body(data["body"].clone())).await.map(|_| ()),
         _ => Ok(()),
     }
+}
+
+/// `BotRequest.manage`: what a manage approval asks for, by handles (the handles it was asked with
+/// when a bot is gone), and for `can_lead` whether to lead. Never its body (an access list): the
+/// request's readers need only what and whom.
+pub(crate) fn manage_json(code: &Code, data: &Value) -> Value {
+    if data["for"] != "manage" {
+        return Value::Null;
+    }
+    let handle = |id: &str, kept: &Value| bot_by_id(code.db.sql(), id).ok().flatten().map(|b| b.handle).or_else(|| kept.as_str().map(str::to_string));
+    json!({
+        "action": data["action"],
+        "bot": handle(data["bot"].as_str().unwrap_or_default(), &data["handles"]["bot"]),
+        "by": handle(data["by"].as_str().unwrap_or_default(), &data["handles"]["by"]),
+        // Leading or no longer: the one thing of the body a reader needs.
+        "lead": (data["action"] == "can_lead").then(|| data["body"]["can_lead"] == true),
+    })
 }
 
 // ── receipts and undo ──

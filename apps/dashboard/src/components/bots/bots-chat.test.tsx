@@ -13,7 +13,7 @@ const { ChatTranscript } = await import("./chat");
 const { MarkStateProvider } = await import("../mark-state");
 
 const rev = { id: "bot_rev", owner: "acme", handle: "rev", display_name: "Rev", avatar: { kind: "generated" }, chat: null } as unknown as BotRow;
-const summary = { id: "bss_c", display: "done" as const, updated_at: T0 + 60, last: { text: "Fixed.", at: T0 + 60, from: "bot" as const }, unread: 1 };
+const summary = { id: "bss_c", display: "done" as const, updated_at: T0 + 60, last: { text: "Fixed.", at: T0 + 60, from: "bot" as const, by: null }, unread: 1 };
 const chat = (): Chat =>
   ({
     ...session({ id: "bss_c", subject: { kind: "chat", id: null, title: "Chat", repo: null, number: null }, open: true, display: "done", updated_at: T0 + 60 }),

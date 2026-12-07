@@ -1,16 +1,22 @@
 import { describe, expect, it } from "vitest";
 import { request } from "@/test/bots";
-import { manageOf } from "./bot-together";
+import type { ManageRequest } from "./bots-api";
+import { manageOf, manageOutcome } from "./bot-together";
 
 describe("a bot's change that waits for the person", () => {
-  const manage = (title: string) => request({ kind: "approval", title, body: "", options: [{ id: "approve", label: "Approve", primary: true }, { id: "decline", label: "Decline", primary: false }] });
+  const manage = (m: ManageRequest, title = "") => request({ kind: "approval", title, body: "", manage: m, options: [{ id: "approve", label: "Approve", primary: true }, { id: "decline", label: "Decline", primary: false }] });
 
-  it("is told apart from a provider's approval by roll's own words, and says what will change", () => {
-    expect(manageOf(manage("@lead wants to delete @ivy"))).toMatchObject({ by: "lead", target: "ivy", action: "delete" });
-    expect(manageOf(manage("@lead wants @docwriter to lead goals"))).toMatchObject({ target: "docwriter", action: "lead" });
-    expect(manageOf(manage("@lead wants to change what @fixer may touch"))?.change).toMatch(/repositories @fixer/);
-    // A provider's own approval (it has a thread request) is never one, whatever it says.
-    expect(manageOf({ ...manage("@lead wants to delete @ivy"), thread_request: "req_1" })).toBeNull();
-    expect(manageOf(request({ kind: "approval", title: "Run the migrations?" }))).toBeNull();
+  it("is told apart from a provider's approval by its manage field, and says what will change", () => {
+    expect(manageOf(manage({ action: "delete", bot: "ivy", by: "lead", lead: null }))).toMatchObject({ by: "lead", target: "ivy", action: "delete" });
+    expect(manageOf(manage({ action: "can_lead", bot: "docwriter", by: "lead", lead: true }))).toMatchObject({ target: "docwriter", action: "lead" });
+    expect(manageOf(manage({ action: "can_lead", bot: "docwriter", by: "lead", lead: false }))).toMatchObject({ action: "unlead" });
+    expect(manageOf(manage({ action: "access", bot: "fixer", by: "lead", lead: null }))?.change).toMatch(/repositories @fixer/);
+    // Answered, it leaves a line saying what became of it.
+    const del = manage({ action: "delete", bot: "ivy", by: "lead", lead: null });
+    expect(manageOutcome({ ...del, state: "answered", answer: { option: "approve", text: null } })).toBe("Approved: @ivy was deleted.");
+    expect(manageOutcome({ ...del, state: "answered", answer: { option: "decline", text: null } })).toBe("Declined: @ivy stays.");
+    expect(manageOutcome(del)).toBeNull();
+    // An approval with roll's words but no manage field (a provider's own) is never one.
+    expect(manageOf(request({ kind: "approval", title: "@lead wants to delete @ivy" }))).toBeNull();
   });
 });

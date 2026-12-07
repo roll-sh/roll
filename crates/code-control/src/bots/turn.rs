@@ -370,6 +370,23 @@ fn live_of_run(code: &Code, machine: &str, thread: &str, run: &str, members: boo
     json!({ "step": step, "plan": plan_of(&nodes), "agents": agents_of(code, machine, &nodes) })
 }
 
+/// The most agents a finished turn keeps (`Turn.agents`).
+pub const KEPT_AGENTS: usize = 16;
+
+/// `Turn.agents` as a turn ends: the agents its run started as the mirror last had them (one
+/// still going ends with the turn: `stopped`), at most [`KEPT_AGENTS`]; None when it started none.
+fn kept_agents(code: &Code, s: &SessionRow, t: &TurnRow) -> Option<String> {
+    let (Some(m), Some(thread), Some(run)) = (s.machine_id.as_deref(), t.thread_id.as_deref(), t.run_id.as_deref()) else { return None };
+    let Value::Array(mut agents) = agents_of(code, m, &nodes_of(code, m, thread, run)) else { return None };
+    agents.truncate(KEPT_AGENTS);
+    for a in &mut agents {
+        if matches!(a["state"].as_str(), Some("running" | "waiting")) {
+            a["state"] = json!("stopped");
+        }
+    }
+    (!agents.is_empty()).then(|| Value::Array(agents).to_string())
+}
+
 /// The agents a run started (docs/code/bots.md, "Agents a bot starts"): each one's thread on the
 /// home, its title and how it's going (`running`, `waiting`, `done`, `failed`, `stopped`).
 fn agents_of(code: &Code, machine: &str, nodes: &[Node]) -> Value {
@@ -573,6 +590,8 @@ impl Code {
         let Some((t, s, bot)) = load(self, turn)? else { return Ok(()) };
         // A stopped turn says what it kept, as a report's `changed` (§5.9), unless it reported.
         let stopped = (end.state == "stopped").then(|| json!({ "status": "failed", "summary": end.tracking, "changed": kept_changed(self, &s, &bot.id), "left": [] }).to_string());
+        // The agents it started outlive it in its record (§5.13), as private as the turn.
+        let agents = kept_agents(self, &s, &t);
         // (comments, promises, the sessions that moved)
         type Ended = Option<(Vec<Kept>, Promises, Vec<String>)>;
         let done = self.db.sql().write(|c| -> code_sql::Result<Ended> {
@@ -588,6 +607,9 @@ impl Code {
             let mut kept: Vec<Kept> = super::events::turn(c, &mut promised, &s.id, "turn.finished", Some(&t.id))?.into_iter().collect();
             if let Some(r) = &stopped {
                 c.execute("UPDATE bot_turns SET report = ? WHERE id = ? AND report IS NULL", params![r, t.id])?;
+            }
+            if let Some(a) = &agents {
+                c.execute("UPDATE bot_turns SET agents = ? WHERE id = ?", params![a, t.id])?;
             }
             // The provider's own questions end with its run.
             kept.extend(super::requests::withdraw_thread(c, &mut promised, &t.id)?);

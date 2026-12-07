@@ -386,7 +386,7 @@ pub(crate) fn request_json(code: &Code, r: &RequestRow) -> Value {
     let options: Vec<Value> = p["options"].as_array().cloned().unwrap_or_default().into_iter().map(|o| json!({ "id": o["id"], "label": o["label"], "primary": o["primary"].as_bool().unwrap_or(false) })).collect();
     let thread_request = (p["data"]["for"] == "thread").then(|| p["data"]["request"].clone());
     json!({
-        "id": r.id, "session": r.session, "turn": r.turn, "kind": r.kind, "thread_request": thread_request,
+        "id": r.id, "session": r.session, "turn": r.turn, "kind": r.kind, "thread_request": thread_request, "manage": super::manage::manage_json(code, &p["data"]),
         "for_user": r.for_user.as_deref().map(|u| code.owner_name_of(u)),
         "title": p["title"].as_str().unwrap_or_default(), "body": p["body"].as_str().unwrap_or_default(), "options": options,
         "state": r.shown_state(), "answer": r.answer.as_ref().map(|a| json!({ "option": a["option"], "text": a["text"] })),
@@ -590,6 +590,9 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, Path((owner, id))
                     kept.extend(super::goals::revise_on(&code, c, &mut promised, repo, work, &bot, rev, &me, text.as_deref(), &key)?.into_iter().flat_map(|q| q.kept));
                 }
             }
+            // A bot's change to bots (§4.4): made after this write on a yes, and no turn either way:
+            // the card says what happened, and the bot has nothing to do with "approve".
+            ("approval", "manage") => {}
             // A question, or a bot that's stuck: the answer's words are the session's next turn.
             _ => {
                 let words = text.clone().or(option.clone()).unwrap_or_default();

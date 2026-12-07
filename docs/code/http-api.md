@@ -817,13 +817,16 @@ Bot = {id /* bot_… */, owner, handle, display_name, role, avatar: Avatar,
                                    can't chat: an org's token); absent in a `bot` event that isn't the caller's own */,
        reports_to: string | null /* the lead it reports to (a handle; bots.md §5.11) */, team: string[] /* the bots that report to it, by handle */}
 ChatSummary = {id /* bss_…: the chat */, display: DisplayState, updated_at,
-               last: {text /* the first line, plain, ≤ 200 characters */, at, from: "bot" | "me" | "roll"} | null
-                     /* the newest turn's: the bot's answer once it reported; else roll's words for an end without one (a
+               last: {text /* the first line, plain, ≤ 200 characters */, at, from: "bot" | "me" | "roll" | "asked" | "answered",
+                      by: string | null /* the other bot whose words the line is (a handle): set for "asked" and "answered" only */} | null
+                     /* the newest turn's: the bot's answer once it reported ("bot"); else roll's words for an end without one (a
                         failure, a refusal); else what was asked: "me" for the person's own words, "roll" for a schedule's
-                        or a carry-on's. A stopped turn's last word is what was asked. */,
+                        or a carry-on's, "asked" for another bot's message to this one (origin `exchange`: `by` sent it),
+                        "answered" for the answers coming back to what this one sent (origin `bot`: the first answer's words,
+                        never roll's label around them, and `by` the bot that gave it). A stopped turn's last word is what was asked. */,
                unread /* the bot's finished replies (done, failed, refused) and the requests it raised since the person
                          last read the chat (`…/chat/read`, or writing to it) */}
-BotCreate = {handle, display_name, avatar?: Avatar /* null: a generated face with no seed */, role?, visibility? /* "public" */, can_lead?, provider, model?, effort?, credential?,
+BotCreate = {handle, display_name? /* left out or empty: the handle in words, capitalised ("doc-writer" → "Doc writer") */, avatar?: Avatar /* null: a generated face with no seed */, role?, visibility? /* "public" */, can_lead?, provider, model?, effort?, credential?,
              endpoint_id?, teammates?, home: HomeInput, instructions /* at most 64 KiB */, access: BotAccess[], budget?,
              reports_to?: string | null /* a lead of the owner; a lead's turn making a bot: that lead unless said */}
 BotPatch  = any of BotCreate's fields but instructions and access, plus allow?: string[] /* bots that may summon it: ids or "owner/handle" */, fix_checks?
@@ -987,6 +990,9 @@ Turn    = {id /* btn_… */, session, seq, origin: "mention" | "chat" | "schedul
            lead, written by roll with no model: done at once, its message and report's summary the line */ | …, asked_by: string | null, principal, attended, message,
            relayed_by: string | null /* the bot that sent it (a handle) */, root_turn: string | null /* the person's turn its chain started from */,
            exchanges: Exchange[] /* what it sent other bots */, actions: BotAction[] /* what it changed of bots and routines */,
+           agents: {thread, title, state}[] /* the agents its run started (bots.md §5.13), as the mirror had them when it ended (one
+                                               still going then is "stopped"; at most 16); [] while it runs (`live.agents` has them)
+                                               and for a turn that started none. As private as the turn */,
            model: string | null, state: "queued" | "dispatching" | "running" | "waiting" | "held" | "stopping" | "done" | "failed" | "stopped" | "refused",
            reason: string | null /* no_report, needs_input, stopped, turn_minutes, home_refused, clone_failed; and the credential's and the limits' (Settings, below) */,
            reason_text: string | null /* the words its end or hold showed (a chat has no tracking comment); null for a plain done
@@ -1083,6 +1089,12 @@ BotOptions  = {homes: {home: HomeInput, label, online, providers: {id, name, aut
                endpoints: {id, name, kind, keys_only}[], repos: {repo, level: "read" | "write"}[], manage}
 BotRequest  = {id /* brq_… */, session, turn: string | null, kind: "question" | "approval" | "credential" | "blocked" | …, for_user: string | null,
                thread_request: string | null /* the provider's own request on the bot's thread (req_…) this one is: answering it answers the thread */,
+               manage: {action: "delete" | "access" | "can_lead", bot: string | null /* the bot it would change: its handle (the one it
+                        was asked with, once that bot is gone) */, by: string | null /* the bot that asks */,
+                        lead: boolean | null /* can_lead: true to lead goals, false to stop; null otherwise */} | null
+                       /* a bot's change to bots that waits for the person's yes (bots.md §4.4); null for every other request.
+                          Never the asked body (an access list): the request's readers need only what and whom. Answering
+                          one starts no turn: a yes makes the change as the person who answered, a no changes nothing */,
                title, body, options: {id, label, primary}[] /* none: the answer is words */,
                state: "open" | "answered" | "expired" /* an open one past its deadline too */ | "withdrawn" /* its session ended */,
                answer: {option: string | null, text: string | null} | null, answered_by: string | null,

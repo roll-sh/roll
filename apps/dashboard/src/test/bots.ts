@@ -30,6 +30,7 @@ export const turn = (over: Partial<Turn> = {}): Turn => ({
   root_turn: null,
   exchanges: [],
   actions: [],
+  agents: [],
   model: null,
   state: "running",
   reason: null,
@@ -57,6 +58,7 @@ export const request = (over: Partial<BotRequest> = {}): BotRequest => ({
   kind: "question",
   for_user: "ada",
   thread_request: null,
+  manage: null,
   title: "Keep the old retry helper?",
   body: "Two tests still import it.",
   options: [

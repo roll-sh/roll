@@ -2190,6 +2190,8 @@ async fn a_bot_asks_another_and_gets_its_answer_once() {
     let rev_chat = v["id"].as_str().unwrap().to_string();
     let t = &v["turns"][0];
     assert_eq!((t["origin"].as_str(), t["relayed_by"].as_str(), t["asked_by"].as_str(), t["principal"].as_str(), t["attended"].as_bool()), (Some("exchange"), Some("fix"), Some("ana"), Some("ana"), Some(true)), "{t}");
+    let last = &v["summary"]["last"];
+    assert_eq!((last["from"].as_str(), last["by"].as_str(), last["text"].as_str()), (Some("asked"), Some("fix"), Some("Is the retry loop safe? [From @ana · approved]")), "the roster names who asked: {v}");
     // fix ends its turn first: nothing comes back until rev answers.
     w.report_as("fix", &fix_chat, &token, "Asked @rev; I'll go on once it answers.").await;
     home.finish(&fix_thread, 1, "completed");
@@ -2203,6 +2205,8 @@ async fn a_bot_asks_another_and_gets_its_answer_once() {
     let v = w.chat_with_until("ana", "fix", "the answer's turn", |v| v["turns"].as_array().is_some_and(|l| l.len() == 2)).await;
     assert_eq!((v["turns"][1]["origin"].as_str(), v["turns"][0]["exchanges"][0]["state"].as_str()), (Some("bot"), Some("answered")), "{v}");
     assert_eq!(v["turns"][0]["exchanges"][0]["reply"].as_str(), Some("It's safe: it backs off and gives up after 5 tries."), "{v}");
+    let last = &v["summary"]["last"];
+    assert_eq!((last["from"].as_str(), last["by"].as_str(), last["text"].as_str()), (Some("answered"), Some("rev"), Some("It's safe: it backs off and gives up after 5 tries.")), "and who answered: {v}");
     let (_, rev) = w.as_person("ana", "GET", "/v1/code/agents/acme/bots/rev", None).await;
     assert_eq!(rev["chat"]["last"]["from"].as_str(), Some("bot"), "{rev}");
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -2248,8 +2252,9 @@ async fn a_chain_stops_at_three_bots_and_a_stop_cascades() {
 /// §4.4: a bot's turn changes bots within its person's rights. With an admin waiting on it, it
 /// changes its own look at once, makes a bot (its choices defaulted on the server, its access at
 /// most its own within hers) and gets a receipt for each, which she undoes exactly; it never
-/// touches its own budget or who pays; deleting a bot is her yes, done through the delete route.
-/// A member's turn changes nothing.
+/// touches its own budget or who pays; widening a bot's access, making it lead and deleting it are
+/// her yes (a declined one changes nothing), done through their routes as her. A member's turn
+/// changes nothing.
 #[tokio::test]
 async fn a_bot_changes_bots_within_its_persons_rights() {
     let w = world().await;
@@ -2290,14 +2295,37 @@ async fn a_bot_changes_bots_within_its_persons_rights() {
     assert_eq!(w.as_person("ana", "POST", &undo(&acts[2]), None).await.1["code"].as_str(), Some("undone"));
     w.as_person("ana", "POST", &undo(&acts[0]), None).await;
     assert_eq!(w.a.req("GET", "/v1/code/agents/acme/bots/rev", None, A).await.1["avatar"], was, "its look as it was");
-    // Deleting ivy is Ana's yes, then done as her.
+    // Widening ivy's access, making it a lead and deleting it are Ana's yes: marked as such for
+    // whoever reads the request (handles, never the asked body), done as her only on her yes.
+    let answer = |id: &str, option: &str| {
+        let (w, path, option) = (&w, format!("/v1/code/agents/acme/bots/requests/{id}/answer"), option.to_string());
+        async move {
+            let (s, v) = w.as_person("ana", "POST", &path, Some(json!({ "option": option }))).await;
+            assert_eq!(s, StatusCode::OK, "{v}");
+        }
+    };
+    let wider = json!([{ "repo": "acme/infra", "level": "write" }, { "repo": "acme/web", "level": "write" }]);
+    let (s, r) = w.a.req("PUT", "/v1/code/agents/acme/bots/ivy/access", Some(wider), tk).await;
+    assert_eq!((s, r["approval"]["manage"].clone()), (StatusCode::ACCEPTED, json!({ "action": "access", "bot": "ivy", "by": "rev", "lead": null })), "{r}");
+    assert!(r["approval"].get("data").is_none() && !r.to_string().contains("acme/infra"), "{r}");
+    answer(r["approval"]["id"].as_str().unwrap(), "decline").await;
+    assert_eq!(w.a.req("GET", "/v1/code/agents/acme/bots/ivy/access", None, A).await.1, access, "declined: nothing changes");
+    let (s, r) = w.a.req("PATCH", "/v1/code/agents/acme/bots/ivy", Some(json!({ "can_lead": true })), tk).await;
+    assert_eq!((s, r["approval"]["manage"]["action"].as_str(), r["approval"]["manage"]["lead"].as_bool()), (StatusCode::ACCEPTED, Some("can_lead"), Some(true)), "{r}");
+    assert_eq!(w.a.req("GET", "/v1/code/agents/acme/bots/ivy", None, A).await.1["can_lead"], false, "nothing yet");
+    answer(r["approval"]["id"].as_str().unwrap(), "approve").await;
+    assert_eq!(w.a.req("GET", "/v1/code/agents/acme/bots/ivy", None, A).await.1["can_lead"], true, "approved: done as Ana");
     let (s, r) = w.a.req("DELETE", "/v1/code/agents/acme/bots/ivy", None, tk).await;
-    assert_eq!((s, r["approval"]["request"]["title"].as_str().or(r["approval"]["title"].as_str())), (StatusCode::ACCEPTED, Some("@rev wants to delete @ivy")), "{r}");
+    assert_eq!((s, r["approval"]["title"].as_str(), r["approval"]["manage"]["action"].as_str()), (StatusCode::ACCEPTED, Some("@rev wants to delete @ivy"), Some("delete")), "{r}");
     assert_eq!(w.a.req("GET", "/v1/code/agents/acme/bots/ivy", None, A).await.0, StatusCode::OK, "nothing yet");
-    let id = r["approval"]["id"].as_str().unwrap();
-    let (s, v) = w.as_person("ana", "POST", &format!("/v1/code/agents/acme/bots/requests/{id}/answer"), Some(json!({ "option": "approve" }))).await;
-    assert_eq!(s, StatusCode::OK, "{v}");
+    let id = r["approval"]["id"].as_str().unwrap().to_string();
+    answer(&id, "approve").await;
     assert_eq!(w.a.req("GET", "/v1/code/agents/acme/bots/ivy", None, A).await.0, StatusCode::NOT_FOUND);
+    let v = w.chat_with_until("ana", "rev", "the request, ivy gone", |v| v["requests"].as_array().is_some_and(|rs| rs.iter().any(|r| r["id"] == id.as_str()))).await;
+    let kept = v["requests"].as_array().unwrap().iter().find(|r| r["id"] == id.as_str()).unwrap()["manage"].clone();
+    assert_eq!(kept, json!({ "action": "delete", "bot": "ivy", "by": "rev", "lead": null }), "the handle it was asked with, once ivy is gone");
+    let answered: i64 = w.a.code.db.sql().query_row("SELECT COUNT(*) FROM bot_turns WHERE key LIKE 'answer:%'", code_sql::params![], |r| r.get(0)).unwrap();
+    assert_eq!(answered, 0, "a yes or a no to a bot's change starts no turn");
     // Bo, a member, can't have rev change anything.
     w.set("bo", RepoPermission::Write);
     w.as_person("bo", "POST", "/v1/code/agents/acme/bots/rev/chat", Some(json!({ "message": "turn yourself red", "key": "b1" }))).await;
@@ -2381,7 +2409,7 @@ async fn a_bot_makes_routines_for_its_person() {
 /// when unset; a lead none), and a person's chat with a bot and the agents it starts are theirs
 /// alone: the relay shows them, their records and their live agents only to that person (and the
 /// operator), not even to the owner's other admins, and refuses anyone else's command or share on
-/// them as if they weren't there.
+/// them as if they weren't there. A finished turn keeps the agents it started.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_chats_agents_are_its_persons_alone() {
     let w = world().await;
@@ -2428,6 +2456,10 @@ async fn a_chats_agents_are_its_persons_alone() {
     assert_eq!(s, StatusCode::NOT_FOUND, "{e}");
     assert_eq!(w.as_person("bo", "POST", "/v1/code/agents/acme/threads/thr_bot1/shares", Some(json!({}))).await.0, StatusCode::NOT_FOUND);
     assert!(home.sent("run.interrupt").is_empty(), "nothing reached the home");
+    // The turn ends: its record keeps the agent it started, still going then, so stopped with it.
+    home.finish("thr_bot1", 1, "completed");
+    let v = w.chat_with_until("ana", "rev", "its agents kept", |v| v["live"].is_null() && v["turns"][0]["agents"].as_array().is_some_and(|a| !a.is_empty())).await;
+    assert_eq!(v["turns"][0]["agents"], json!([{ "thread": "thr_kid1", "title": "Part 1", "state": "stopped" }]), "{v}");
 }
 
 /// §5.11: a manager and its team. An admin puts Rev under the lead (only a lead has a team, and
@@ -2457,7 +2489,7 @@ async fn a_manager_runs_its_team_from_its_chat() {
     // A bot it makes while Ana (an admin) waits reports to it.
     w.admin("ana", true);
     let (s, v) = w.a.req("POST", "/v1/code/agents/acme/bots", Some(json!({ "handle": "ivy" })), t).await;
-    assert_eq!((s, v["reports_to"].as_str()), (StatusCode::CREATED, Some("lead")), "{v}");
+    assert_eq!((s, v["reports_to"].as_str(), v["display_name"].as_str()), (StatusCode::CREATED, Some("lead"), Some("Ivy")), "named from its handle: {v}");
     let (s, v) = w.a.req("POST", "/v1/code/repos/acme/web/work", Some(json!({ "title": "Ship SSO" })), t).await;
     assert_eq!(s, StatusCode::CREATED, "{v}");
     let (goal, n) = (v["id"].as_str().unwrap().to_string(), v["number"].as_u64().unwrap());
@@ -2502,4 +2534,30 @@ async fn a_manager_runs_its_team_from_its_chat() {
     assert!(line.starts_with(&format!("Goal #{n} Ship SSO: 0 of 1 done")) && line.contains("IdP config: @rev is on it. Quiet for 30m."), "{line}");
     w.a.code.bots_sweep("acme").await.unwrap();
     assert_eq!(lines(&w.as_person("ana", "GET", "/v1/code/agents/acme/bots/lead/chat", None).await.1).len(), 2, "told once");
+    // The last piece lands through the queue, reviewed by a bot other than its worker: Ana hears
+    // every issue is done, once, unread.
+    assert_eq!(w.as_person("ana", "POST", "/v1/code/agents/acme/bots/lead/chat/read", None).await.0, StatusCode::NO_CONTENT);
+    w.a.code.set_runner(Arc::new(NoChecks));
+    assert_eq!(w.a.req("PATCH", "/v1/code/repos/acme/web", Some(json!({ "land_policy": "queue" })), A).await.0, StatusCode::OK);
+    let (s, c) = w.a.req("POST", "/v1/code/repos/acme/web/changes", Some(json!({ "title": "IdP", "message": "IdP", "files": { "idp.txt": { "content": "x\n" } }, "work_item": kid })), A).await;
+    assert_eq!(s, StatusCode::CREATED, "{c}");
+    let change = c["id"].as_str().unwrap().to_string();
+    let ivy = w.token("acme", "agent:ivy").await;
+    let (s, v) = w.a.req("POST", &format!("/v1/code/changes/{change}/reviews"), Some(json!({ "verdict": "comment", "body": "Reads right." })), Some(&ivy)).await;
+    assert!(s.is_success(), "{v}");
+    assert_eq!(w.a.req("POST", &format!("/v1/code/changes/{change}/enqueue"), Some(json!({ "lane": "normal" })), A).await.0, StatusCode::ACCEPTED);
+    w.a.code.start_queues().unwrap();
+    let deadline = tokio::time::Instant::now() + PATIENCE;
+    while w.a.req("GET", &format!("/v1/code/changes/{change}"), None, A).await.1["state"] != "landed" {
+        assert!(tokio::time::Instant::now() < deadline, "never landed");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    w.a.code.bots_sweep("acme").await.unwrap();
+    w.a.code.bots_sweep("acme").await.unwrap();
+    let v = w.chat_with_until("ana", "lead", "the done line", |v| lines(v).len() == 3).await;
+    let line = &lines(&v)[2];
+    assert!(line.starts_with(&format!("Every issue of goal #{n} Ship SSO is done: I'm writing the report.")) && line.contains("IdP config"), "{line}");
+    assert_eq!((v["summary"]["last"]["from"].as_str(), v["summary"]["unread"].as_i64()), (Some("bot"), Some(1)), "{v}");
+    w.a.code.bots_sweep("acme").await.unwrap();
+    assert_eq!(lines(&w.as_person("ana", "GET", "/v1/code/agents/acme/bots/lead/chat", None).await.1).len(), 3, "told once");
 }

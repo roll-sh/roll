@@ -37,6 +37,11 @@
 //! - [`COLOUR`] `<colour>` (`roll:colour teal`): `change_bot` on itself, its avatar's colour.
 //! - [`ROUTINE`] `<text>` (`roll:routine Look at the open changes`): `make_routine`, Mondays at
 //!   9 (UTC), only when there are open changes.
+//! - [`DELETE_BOT`] `<handle>` (`roll:delete-bot docwriter`): `delete_bot`, which asks the person.
+//! - [`ACCESS`] `<handle> <owner/repo> <level>` (`roll:access docwriter acme/web write`):
+//!   `set_bot_access` to that one repo at that level, which asks the person.
+//! - [`MAKE_LEAD`] `<handle>` (`roll:make-lead docwriter`): `change_bot` with `can_lead`, which
+//!   asks the person.
 
 use super::{Item, McpServer, Provider, ProviderConfig, ProviderEvent, RollbackStyle, Session, SessionConfig, TurnEnd, TurnInput};
 use agent_proto::{
@@ -107,6 +112,12 @@ pub const COLOUR: &str = "roll:colour";
 pub const ROUTINE: &str = "roll:routine";
 /// In what a person asked a bot: `roll:take <owner/repo#N>`, a lead takes that issue as a goal.
 pub const TAKE: &str = "roll:take";
+/// In what a person asked a bot: `roll:delete-bot <handle>`, ask to delete a bot.
+pub const DELETE_BOT: &str = "roll:delete-bot";
+/// In what a person asked a bot: `roll:access <handle> <owner/repo> <level>`, ask to set a bot's access.
+pub const ACCESS: &str = "roll:access";
+/// In what a person asked a bot: `roll:make-lead <handle>`, ask for a bot to lead goals.
+pub const MAKE_LEAD: &str = "roll:make-lead";
 /// The choices [`ASK`] offers; the second reports at once.
 pub const ASK_CHOICES: [&str; 2] = ["Keep going", "Stop here"];
 /// The most steps and the longest pause a [`LONG`] turn takes.
@@ -782,13 +793,15 @@ impl FakeSession {
     }
 
     /// What a bot's words ask it to do beyond its own work ([`AGENTS`], [`MESSAGE`], [`MAKE_BOT`],
-    /// [`COLOUR`], [`ROUTINE`], [`TAKE`]), through its MCP servers: one line for each.
+    /// [`COLOUR`], [`ROUTINE`], [`TAKE`], [`DELETE_BOT`], [`ACCESS`], [`MAKE_LEAD`]), through its
+    /// MCP servers: one line for each.
     async fn act(&self, roll: &Mcp, asked: &str, owner: &str, me: &str, generation: u32) -> Vec<String> {
         let text = |key: &str| -> Option<String> {
             let rest = asked.split(key).nth(1)?;
             Some(rest.split(" roll:").next().unwrap_or_default().trim().to_string())
         };
         let outcome = |what: &str, r: anyhow::Result<(Value, bool)>| match r {
+            Ok((v, false)) if v["approval"].is_object() => format!("{what}: asked you first ({})", v["approval"]["id"].as_str().unwrap_or("?")),
             Ok((v, false)) => format!("{what}: done ({})", v["id"].as_str().or(v["handle"].as_str()).or(v["state"].as_str()).unwrap_or("ok")),
             Ok((v, true)) => format!("{what}: refused ({})", v["code"].as_str().or(v["error"]["code"].as_str()).unwrap_or("?")),
             Err(e) => format!("{what}: failed ({e:#})"),
@@ -818,6 +831,22 @@ impl FakeSession {
         if let Some(w) = text(TAKE).and_then(|t| t.split_whitespace().next().map(str::to_string)) {
             let r = self.tool(roll, "delegate_work", json!({ "work": w, "bot": me })).await;
             lines.push(outcome(&format!("Took {w} as a goal"), r));
+        }
+        if let Some(h) = text(DELETE_BOT).and_then(|t| t.split_whitespace().next().map(|h| h.trim_start_matches('@').to_string())) {
+            let r = self.tool(roll, "delete_bot", json!({ "owner": owner, "bot": h })).await;
+            lines.push(outcome(&format!("Deleting @{h}"), r));
+        }
+        if let Some(t) = text(ACCESS) {
+            let w: Vec<&str> = t.split_whitespace().collect();
+            if let [h, repo, level, ..] = w[..] {
+                let h = h.trim_start_matches('@');
+                let r = self.tool(roll, "set_bot_access", json!({ "owner": owner, "bot": h, "access": [{ "repo": repo, "level": level }] })).await;
+                lines.push(outcome(&format!("{level} on {repo} for @{h}"), r));
+            }
+        }
+        if let Some(h) = text(MAKE_LEAD).and_then(|t| t.split_whitespace().next().map(|h| h.trim_start_matches('@').to_string())) {
+            let r = self.tool(roll, "change_bot", json!({ "owner": owner, "bot": h, "can_lead": true })).await;
+            lines.push(outcome(&format!("@{h} to lead"), r));
         }
         lines
     }

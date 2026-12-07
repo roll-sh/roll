@@ -562,31 +562,42 @@ fn plain_line(text: &str) -> String {
 /// `ChatSummary` (a bot's row in its person's list): the chat's last line, who said it, how many
 /// of the bot's replies and requests came since its person last read it, and when it moved.
 pub(crate) fn chat_summary(code: &Code, s: &SessionRow) -> Result<Value> {
-    // (origin, asked_by, message, state, report, reason_text, created_at, ended_at)
-    type Newest = (String, Option<String>, String, String, Option<String>, Option<String>, i64, Option<i64>);
+    // (origin, asked_by, message, state, report, reason_text, created_at, ended_at, key, relayed_by)
+    type Newest = (String, Option<String>, String, String, Option<String>, Option<String>, i64, Option<i64>, String, Option<String>);
     let sql = code.db.sql();
     let newest: Option<Newest> = sql
         .query_row(
-            "SELECT origin, asked_by, message, state, report, reason_text, created_at, ended_at FROM bot_turns WHERE session_id = ? ORDER BY seq DESC LIMIT 1",
+            "SELECT origin, asked_by, message, state, report, reason_text, created_at, ended_at, key, relayed_by FROM bot_turns WHERE session_id = ? ORDER BY seq DESC LIMIT 1",
             [s.id.as_str()],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?)),
         )
         .optional()?;
-    let last = newest.map(|(origin, asked_by, message, state, report, reason_text, created_at, ended_at)| {
+    let handle = |id: &str| super::bot_by_id(sql, id).ok().flatten().map_or_else(|| "deleted".to_string(), |b| b.handle);
+    let last = newest.map(|(origin, asked_by, message, state, report, reason_text, created_at, ended_at, key, relayed_by)| {
         let summary = report.as_deref().map(|r| parse_json(r, Value::Null)).and_then(|r| r["summary"].as_str().map(str::to_string)).filter(|t| !t.trim().is_empty());
-        let asked = || {
-            let from = match asked_by.as_deref() {
-                // Another bot's message, and the answers back, aren't the person's words (§5.10).
-                Some(a) if a == s.subject_id && !matches!(origin.as_str(), super::turn::CARRY_ON_ORIGIN | super::exchanges::EXCHANGE_ORIGIN | super::exchanges::REPLIES_ORIGIN) => "me",
-                _ => "roll",
-            };
-            json!({ "text": plain_line(&message), "at": created_at, "from": from })
+        let asked = || match origin.as_str() {
+            // Another bot's message to this one (§5.10): its words, and who sent them.
+            super::exchanges::EXCHANGE_ORIGIN => json!({ "text": plain_line(&message), "at": created_at, "from": "asked", "by": relayed_by.as_deref().map(handle) }),
+            // A teammate's answer coming back: the first one's words, not roll's label around them.
+            super::exchanges::REPLIES_ORIGIN => {
+                let from_turn = key.strip_prefix("replies:").unwrap_or_default();
+                let first = super::exchanges::sent_by(sql, from_turn).ok().and_then(|xs| xs.into_iter().find(|x| x.mode != "tell"));
+                let (text, by) = first.map_or((String::new(), None), |x| (x.reply.as_deref().map(plain_line).filter(|t| !t.is_empty()).unwrap_or_else(|| format!("({})", x.state)), Some(handle(&x.to_bot))));
+                json!({ "text": text, "at": created_at, "from": "answered", "by": by })
+            }
+            _ => {
+                let from = match asked_by.as_deref() {
+                    Some(a) if a == s.subject_id && origin != super::turn::CARRY_ON_ORIGIN => "me",
+                    _ => "roll",
+                };
+                json!({ "text": plain_line(&message), "at": created_at, "from": from, "by": null })
+            }
         };
         match (state.as_str(), summary, reason_text, ended_at) {
             // A stop is the person's own: the chat's last word is still what they asked.
             ("stopped", _, _, _) => asked(),
-            (_, Some(t), _, Some(at)) => json!({ "text": plain_line(&t), "at": at, "from": "bot" }),
-            ("done" | "failed" | "refused", None, Some(t), Some(at)) => json!({ "text": plain_line(&t), "at": at, "from": "roll" }),
+            (_, Some(t), _, Some(at)) => json!({ "text": plain_line(&t), "at": at, "from": "bot", "by": null }),
+            ("done" | "failed" | "refused", None, Some(t), Some(at)) => json!({ "text": plain_line(&t), "at": at, "from": "roll", "by": null }),
             _ => asked(),
         }
     });
@@ -654,7 +665,7 @@ pub(crate) fn turns_json(code: &Code, session_id: &str, only: Option<&str>) -> R
 fn turns_query(code: &Code, session_id: &str, only: Option<&str>, page: Page) -> Result<Vec<Value>> {
     let mut rows: Vec<Value> = code.db.sql().query(
         "SELECT id, session_id, seq, origin, asked_by, principal, attended, message, model, state, reason, resume_at, credential, home, thread_id, run_id, loaded, usage, \
-         created_at, started_at, ended_at, report, steers, reason_text, relayed_by, root_turn FROM bot_turns WHERE session_id = ? AND (? IS NULL OR id = ?) AND seq < ? ORDER BY seq DESC LIMIT ?",
+         created_at, started_at, ended_at, report, steers, reason_text, relayed_by, root_turn, agents FROM bot_turns WHERE session_id = ? AND (? IS NULL OR id = ?) AND seq < ? ORDER BY seq DESC LIMIT ?",
         params![session_id, only, only, page.before, page.limit],
         |r| {
             Ok(json!({
@@ -669,6 +680,7 @@ fn turns_query(code: &Code, session_id: &str, only: Option<&str>, page: Page) ->
                 "report": r.get::<_, Option<String>>(21)?.map(|c| parse_json(&c, Value::Null)),
                 "steers": r.get::<_, Option<String>>(22)?.map_or_else(|| json!([]), |s| parse_json(&s, json!([]))),
                 "relayed_by": r.get::<_, Option<String>>(24)?, "root_turn": r.get::<_, Option<String>>(25)?,
+                "agents": r.get::<_, Option<String>>(26)?.map_or_else(|| json!([]), |a| parse_json(&a, json!([]))),
             }))
         },
     )?;
@@ -1012,6 +1024,14 @@ fn fill_defaults(code: &Code, caller: &Caller, o: &Owner, mut b: Value) -> Resul
     Ok(b)
 }
 
+/// A new bot's name when none is given: its handle in words, capitalised ("doc-writer" → "Doc
+/// writer"), as a name typed in the dashboard's popup reads beside the handle made from it.
+pub(crate) fn name_from_handle(handle: &str) -> String {
+    let words = handle.split(['-', '_']).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
+    let mut chars = words.chars();
+    chars.next().map_or_else(|| handle.to_string(), |c| c.to_uppercase().chain(chars).collect())
+}
+
 async fn create(State(code): S, caller: Caller, Path(owner): Path<String>, Body(b): Body) -> Result<(StatusCode, Json<Value>)> {
     let (o, acting) = super::manage::gate(&code, &caller, &owner, super::manage::Change::Create)?;
     if let Some(a) = &acting {
@@ -1020,7 +1040,7 @@ async fn create(State(code): S, caller: Caller, Path(owner): Path<String>, Body(
     let b = fill_defaults(&code, &caller, &o, b)?;
     let handle = b["handle"].as_str().unwrap_or_default().trim().to_string();
     check_handle(&code, &o, &handle)?;
-    let display_name = one_line(b.get("display_name"), "display_name", 64)?.filter(|d| !d.is_empty()).unwrap_or_else(|| handle.clone());
+    let display_name = one_line(b.get("display_name"), "display_name", 64)?.filter(|d| !d.is_empty()).unwrap_or_else(|| name_from_handle(&handle));
     let role = one_line(b.get("role"), "role", 120)?.unwrap_or_default();
     let visibility = one_of(b.get("visibility"), "visibility", &["public", "members"])?.unwrap_or_else(|| "public".into());
     let can_lead = flag(b.get("can_lead"), "can_lead")?.unwrap_or(false);

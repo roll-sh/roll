@@ -107,11 +107,19 @@ export interface ChatSummary {
   /**
    * The newest turn's last word (its first line, plain, at most 200 characters): the bot's answer,
    * roll's words for an end without one, else what was asked (`me`; `roll` for a schedule's or a
-   * carry-on's).
+   * carry-on's). Another bot's words (§5.10) are `asked` (its message to this bot) and `answered`
+   * (its answer to what this bot asked), with `by` that bot's handle.
    */
-  last: { text: string; at: number; from: "bot" | "me" | "roll" } | null;
+  last: ChatLast | null;
   /** The bot's finished replies and requests since the person last read the chat. */
   unread: number;
+}
+export interface ChatLast {
+  text: string;
+  at: number;
+  from: "bot" | "me" | "roll" | "asked" | "answered";
+  /** The other bot whose words the line is (`asked`, `answered`); null otherwise. */
+  by: string | null;
 }
 /** A held turn's reason, its words and when it looks again (Unix seconds): `Bot.waiting`, `SessionSummary.held`. */
 export interface Held {
@@ -343,6 +351,8 @@ export interface Turn {
   exchanges: Exchange[];
   /** What it changed of bots and routines: its receipts. */
   actions: BotAction[];
+  /** The agents its run started (§5.13), as they were when it ended (one still going then is `stopped`); `[]` while it runs (`SessionLive.agents` has them) and for one that started none. At most 16. */
+  agents: LiveAgent[];
   model: string | null;
   state: TurnState;
   /**
@@ -398,6 +408,8 @@ export interface BotRequest {
   for_user: string | null;
   /** The provider's own request on the bot's thread (`req_…`) this one is: answering it answers the thread. */
   thread_request: string | null;
+  /** A bot's change to bots that waits for the person's yes (§4.4); null for every other request. */
+  manage: ManageRequest | null;
   title: string;
   body: string;
   /** None: the answer is words. */
@@ -411,6 +423,16 @@ export interface BotRequest {
   on_deadline: string | null;
   created_at: number;
   answered_at: number | null;
+}
+/** `BotRequest.manage`: what a bot asks the person to let it do, by handles. */
+export interface ManageRequest {
+  action: "delete" | "access" | "can_lead";
+  /** The bot it would change (its handle when it was asked, once it's gone). */
+  bot: string | null;
+  /** The bot that asks. */
+  by: string | null;
+  /** `can_lead`: true to make it lead goals, false to stop; null for the others. */
+  lead: boolean | null;
 }
 /** One of its options, or words alone (a request with options takes words too). */
 export interface RequestAnswer {

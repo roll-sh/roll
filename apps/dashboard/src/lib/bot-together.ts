@@ -6,7 +6,7 @@
  * roster. Pure: the components draw what these say.
  */
 
-import type { BotRequest, Exchange, ScheduledAsk, Turn, WorkLog } from "./bots-api";
+import type { BotRequest, Exchange, ScheduledAsk, Turn } from "./bots-api";
 import { cronText } from "./automations-ui";
 
 // ── who started a turn ──
@@ -71,48 +71,32 @@ export interface ManageAsk {
   change: string;
 }
 
-/**
- * A bot's change to bots that needs the person's yes (§4.4: delete a bot, change its access, make
- * it lead or stop leading), from the approval roll writes for it: options `approve` and `decline`,
- * no thread of the provider's, and its title ("@lead wants to delete @ivy"). The request's JSON
- * doesn't carry `payload.data` (`for: "manage"`), so the title is what says it.
- */
-export function manageOf(r: Pick<BotRequest, "kind" | "title" | "options" | "thread_request">): ManageAsk | null {
-  if (r.kind !== "approval" || r.thread_request) return null;
-  const ids = r.options.map((o) => o.id);
-  if (!ids.includes("approve") || !ids.includes("decline")) return null;
-  const h = "([a-z0-9][a-z0-9-]*)";
-  let m = new RegExp(`^@${h} wants to delete @${h}$`, "i").exec(r.title);
-  if (m) return { by: m[1], target: m[2], action: "delete", change: `@${m[2]} and its chats and memory go. What it pushed stays.` };
-  m = new RegExp(`^@${h} wants to change what @${h} may touch$`, "i").exec(r.title);
-  if (m) return { by: m[1], target: m[2], action: "access", change: `The repositories @${m[2]} may read and write change.` };
-  m = new RegExp(`^@${h} wants @${h} to (lead goals|stop leading goals)$`, "i").exec(r.title);
-  if (m) {
-    const lead = m[3].toLowerCase() === "lead goals";
-    return { by: m[1], target: m[2], action: lead ? "lead" : "unlead", change: lead ? `@${m[2]} becomes a manager: it plans goals and hands their parts to other bots.` : `@${m[2]} stops leading: its team reports to no one.` };
-  }
-  return null;
+/** A bot's change to bots that needs the person's yes (§4.4: delete a bot, change its access, make it lead or stop leading), from the request's `manage`. */
+export function manageOf(r: Pick<BotRequest, "kind" | "manage">): ManageAsk | null {
+  const m = r.manage;
+  if (r.kind !== "approval" || !m) return null;
+  const [by, target] = [m.by ?? "a bot", m.bot ?? "a bot"];
+  if (m.action === "delete") return { by, target, action: "delete", change: `@${target} and its chats and memory go. What it pushed stays.` };
+  if (m.action === "access") return { by, target, action: "access", change: `The repositories @${target} may read and write change.` };
+  const lead = m.lead !== false;
+  return { by, target, action: lead ? "lead" : "unlead", change: lead ? `@${target} becomes a manager: it plans goals and hands their parts to other bots.` : `@${target} stops leading: its team reports to no one.` };
+}
+
+/** What became of an answered manage approval, for a quiet line under its turn; null while it's open or for anything else. */
+export function manageOutcome(r: Pick<BotRequest, "kind" | "manage" | "state" | "answer">): string | null {
+  const a = manageOf(r);
+  if (!a || r.state !== "answered") return null;
+  const yes = r.answer?.option === "approve";
+  const t = `@${a.target}`;
+  if (a.action === "delete") return yes ? `Approved: ${t} was deleted.` : `Declined: ${t} stays.`;
+  if (a.action === "access") return yes ? `Approved: what ${t} may touch changed.` : `Declined: what ${t} may touch stays as it was.`;
+  if (a.action === "lead") return yes ? `Approved: ${t} leads goals now.` : `Declined: ${t} doesn't lead.`;
+  return yes ? `Approved: ${t} stopped leading.` : `Declined: ${t} still leads.`;
 }
 
 /** A manage approval's words: "@lead wants to delete @ivy". */
 export const manageTitle = (a: ManageAsk) =>
   a.action === "delete" ? `@${a.by} wants to delete @${a.target}` : a.action === "access" ? `@${a.by} wants to change what @${a.target} may touch` : a.action === "lead" ? `@${a.by} wants @${a.target} to lead goals` : `@${a.by} wants @${a.target} to stop leading`;
-
-// ── agents a turn ran ──
-
-/**
- * The agents a finished turn started, from its work log: each `delegate_task` step that came back
- * with a thread. `Turn` doesn't keep `live.agents` once it ends, so the log is what's left.
- */
-export function agentsRan(log: Pick<WorkLog, "steps"> | null | undefined): string[] {
-  const out: string[] = [];
-  for (const s of log?.steps ?? []) {
-    if (!/(^|__)delegate_task$/.test(s.arg)) continue;
-    const thread = /"child_thread_id"\s*:\s*"(thr_[\w-]+)"/.exec(s.output ?? "")?.[1];
-    if (thread && !out.includes(thread)) out.push(thread);
-  }
-  return out;
-}
 
 // ── roll's lines about a goal ──
 
