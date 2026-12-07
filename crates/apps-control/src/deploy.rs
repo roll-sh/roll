@@ -429,16 +429,30 @@ impl Apps {
             return Err(Error::Refused(Code::ImageGone, format!("{dep} is older than what's kept to roll back to and its image was cleaned up; deploy its revision again")));
         }
         let did = old.id.clone();
+        // A template's server holds its users and passwords in its data, not in what it's
+        // deployed with: those variables stay as they are now, and a rotation still revoking an
+        // old password is let finish first.
+        let sid = service.to_string();
+        let template = self.db(move |s| s.service(&sid)).await?.template.as_deref().and_then(|t| crate::template::Template::parse(t).ok());
+        if !keep_variables && template.is_some() {
+            self.refuse_rotating(service, env).await?;
+        }
+        let held: &[&str] = template.map_or(&[], |t| t.server_held());
         if !keep_variables && let Some(then) = self.db(move |s| s.snapshot(&did)).await? {
             let (sid, e) = (service.to_string(), env.to_string());
             let now = self.db(move |s| s.variables(&sid, &e)).await?;
-            let set: std::collections::BTreeMap<String, String> = then.vars.iter().filter(|(k, v)| now.get(*k) != Some(*v)).map(|(k, v)| (k.clone(), v.clone())).collect();
-            let unset: Vec<String> = now.keys().filter(|k| !then.vars.contains_key(*k)).cloned().collect();
+            let set: std::collections::BTreeMap<String, String> = then.vars.iter().filter(|(k, v)| now.get(*k) != Some(*v) && !held.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
+            let unset: Vec<String> = now.keys().filter(|k| !then.vars.contains_key(*k) && !held.contains(&k.as_str())).cloned().collect();
+            let kept: Vec<&str> = held.iter().copied().filter(|k| then.vars.get(*k) != now.get(*k)).collect();
             if !set.is_empty() || !unset.is_empty() {
                 let makers = self.restored_makers(service, env, &set, &then, who).await?;
                 // Sealed as they were then (and what's sealed since stays so).
                 let (sid, e, s2, u2, sealed) = (service.to_string(), env.to_string(), set.clone(), unset.clone(), then.sealed);
-                let entry = crate::Audit::service("variables.restored", service, env, actor.clone(), json!({ "from": old.id, "set": set.keys().collect::<Vec<_>>(), "unset": unset }));
+                let mut data = json!({ "from": old.id, "set": set.keys().collect::<Vec<_>>(), "unset": unset });
+                if !kept.is_empty() {
+                    data["kept"] = json!(kept);
+                }
+                let entry = crate::Audit::service("variables.restored", service, env, actor.clone(), data);
                 self.audited([entry], move |s| s.change_variables_made(&sid, &e, &s2, &u2, &sealed, &makers)).await?;
                 self.settings_changed();
             }

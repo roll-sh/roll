@@ -122,6 +122,18 @@ impl Template {
         }
     }
 
+    /// The variables the server took on its first start, or that name a user it holds since (its
+    /// users and passwords live in its data directory, not in what it's deployed with): a
+    /// rollback of the service keeps them as they are now (finding 1 of review 19), so links never
+    /// get back a password the server no longer takes.
+    pub fn server_held(self) -> &'static [&'static str] {
+        match self {
+            Template::Mysql => &["MYSQL_ROOT_PASSWORD", "MYSQL_DATABASE", "MYSQL_USER", "MYSQL_PASSWORD"],
+            Template::Mongodb => &["MONGO_INITDB_ROOT_USERNAME", "MONGO_INITDB_ROOT_PASSWORD", "MONGO_INITDB_DATABASE", "MONGO_APP_USERNAME", "MONGO_APP_PASSWORD"],
+            Template::Rabbitmq => &["RABBITMQ_DEFAULT_USER", "RABBITMQ_DEFAULT_PASS", "RABBITMQ_DEFAULT_VHOST", "RABBITMQ_NODENAME", "RABBITMQ_APP_USERNAME", "RABBITMQ_APP_PASSWORD"],
+        }
+    }
+
     /// Whether `run` is one this template's service may have: never public (a TCP service's
     /// public port is on the internet).
     pub fn check_run(self, name: &str, run: &crate::model::Run) -> Result<()> {
