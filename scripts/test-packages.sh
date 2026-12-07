@@ -85,7 +85,7 @@ if [[ $docker == 1 ]]; then
     fi
     # A fresh database each run: every test makes its own schema, and nothing is left behind.
     pg=roll-packages-test-pg-$$
-    trap 'docker rm -f "$pg" >/dev/null 2>&1 || true' EXIT
+    trap 'docker rm -fv "$pg" >/dev/null 2>&1 || true' EXIT
     docker run -d --rm --name "$pg" --shm-size=1g -p 127.0.0.1::5432 -e POSTGRES_USER=roll -e POSTGRES_PASSWORD=roll -e POSTGRES_DB=roll \
       "$POSTGRES_IMAGE" -c max_connections=1000 -c fsync=off -c synchronous_commit=off -c full_page_writes=off >/dev/null
     port=$(docker port "$pg" 5432/tcp | head -1 | sed 's/.*://')
