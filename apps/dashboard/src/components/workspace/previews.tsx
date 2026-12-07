@@ -445,7 +445,7 @@ function Row({ preview: p, open, onOpen }: { preview: Preview; open: boolean; on
   const what = previewOf(p);
   return (
     <li className={`relative border-t border-line first:border-t-0 transition-colors ${open ? "bg-fg/[0.06] [&_.text-subtle]:text-muted" : "hover:bg-fg/[0.03]"}`}>
-      <button onClick={onOpen} aria-label={`${p.title}: ${STATE_LABEL[p.state]}`} className="absolute inset-0 outline-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent" />
+      <button onClick={onOpen} aria-label={`${p.title}: ${STATE_LABEL[p.state]}`} className="absolute inset-0 outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-accent" />
       <div className="pointer-events-none relative px-3 py-2.5">
         <div className="flex items-center gap-2 text-[13px]">
           <StateDot state={p.state} />

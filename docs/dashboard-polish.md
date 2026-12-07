@@ -544,18 +544,12 @@ Ranked by what a person notices first. The top item is in progress.
    `pv-restart.sh`, then `review-1206/flows-real.py`; turn `github.baseline` back on first).
    Sweep, axe and drive each; CI's harness is `review-1206/ci.mjs` on a change with `roll.toml`
    checks.
-2. **Axe over real data**: the 2026-12-07 flows run found two contrast failures that fixtures
-   never rendered (dimmed stale reviews, an opened row). Run `review-1203/a11y.mjs` against the
-   e2e's kept rolld, which has every kind of resource, a change with reviews, notes and checks.
-3. **A preview note's reply on the change page** reads "Reply on the preview · `rv_n8ccm8ne32vrf1`":
-   it names the note by its raw id where the note's first words, linked to it, would do (the body
-   is previews' text; agree the shape with the previews thread first).
-4. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
+2. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
    groups and dialogs show at first render; the secrets thread's UI, mid-review); storage's pages
    borrowing tasks' `ui.tsx` (Drawer, `iconBtn`, `LoadMore`, `Spinner`) and with it `tasks-api`
    (6 KiB) on a bucket; ⌘K putting a service ahead of the Services page for "services" (it ranks
    the same way for every kind).
-5. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
+3. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
    far: Base UI 194 KiB and the motion library 126 beyond Home, which its design calls for
    (docs/code/agents-design.md; the agents thread's); `agents-api` on every page (21 KiB, mostly the
    stream decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
@@ -942,6 +936,12 @@ own `scripts/preview-cost.sh` kept running, people signed in through a mail outb
   under 4.5:1 that fixtures never showed: the change page dimmed stale and dismissed reviews to
   2.9:1 (their chip says it; no dimming) and an opened preview row's subtle text was 4.24:1
   (muted there) (#2117).
+- axe over real data (`review-1206/a11y-real.mjs`: 26 pages against the e2e's kept rolld, both
+  schemes): the Databases page's SQL box had no name, and secrets' "+2 previews" header note,
+  shown only when a project has preview environments, was 2.07:1 (#2119). Every page is clean after.
+- A reply to a preview's note on the change page read "Reply on the preview · `rv_n8ccm8ne32vrf1`":
+  it names the note by its words now, linked to it in the timeline (the body, previews' and code's
+  contract, is unchanged; the helpers are `lib/preview-replies.ts`, #2122).
 - Read and nothing to change: roll CI's follow-up (an outside reporter's link http(s) only, why a
   log is incomplete), access's checkup saying when its scan looked (#2084), and the cut-off naming
   code tokens and machine links (#2093).
