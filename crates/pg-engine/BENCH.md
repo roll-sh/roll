@@ -3588,6 +3588,75 @@ within 0.2%.
 | `ScanNode::fetch_dense_ref` | 8.8% |
 | libc `__memmove_evex_unaligned_erms` (from the executor, a little from `fill_batch_rows`) | ~3% |
 
+## A number cast to a wider type: the plain dist pair (2026-12-07, agent 361)
+
+HANDOFF "A number cast to a wider type is made without the walk through the casts" has what changed. Plain
+dist builds (`tools/dist.sh`): **b26** = origin `375cda5c05`, **n27** = `20cf9828c7` (cand/a361-17's code on
+it). The machine was under other threads' load for the whole measurement (2.9 to 8 foreign cores on the
+lanes): every figure here is user instructions; nothing counts for throughput.
+
+### Agent 362's join (lane A; M user instructions a run, the median of 8 runs with their range)
+
+`SELECT count(*), sum(y.a::bigint) FROM bulk x JOIN bulk y ON x.id = y.id WHERE x.c > 1` on the 1M-row `bulk`
+table (`bulk1m.tsv`, no primary key), a fresh server an arm on a copy of the data, one warm-up run a setting,
+then 4 runs each inside a `perf stat` window of the server's cgroup; both arm orders (b26 n27, n27 b26). The
+result is `992000 | 49598768000` in every run (`bench/joinlane.sh`).
+
+| setting | b26 | n27 | change |
+|---|---|---|---|
+| serial, work_mem 4 MB | 8719.0 (8718.2 to 8726.1) | 8573.2 (8572.4 to 8580.3) | -1.67% |
+| 2 workers per Gather, 4 MB | 7443.4 (7442.8 to 7444.4) | 7298.2 (7296.6 to 7299.9) | -1.95% |
+| 2 workers per Gather, 1 MB | 7637.4 (7636.0 to 7639.1) | 7492.1 (7491.2 to 7493.0) | -1.90% |
+
+146 M less in each setting: 147 instructions for each of the 992,000 rows the join returns.
+
+### TPC-H SF1, the 22 (lane C, two passes each, b26 / n27 / n27 / b26; hashes equal in every pass)
+
+EXPLAIN of the 22 with costs shown, b26 against n27 on one copy of the data: all 582 lines the same.
+
+| | b26 -> n27, G user instructions | passes |
+|---|---|---|
+| q01 | 6.0599 -> 6.0598 (-0.00%) | 2 / 2 |
+| q02 | 1.5335 -> 1.5342 (+0.05%) | 2 / 2 |
+| q03 | 3.2294 -> 3.2295 (+0.00%) | 2 / 2 |
+| q04 | 0.9215 -> 0.9216 (+0.01%) | 2 / 2 |
+| q05 | 1.7824 -> 1.7824 (-0.00%) | 2 / 2 |
+| q06 | 2.6921 -> 2.6920 (-0.00%) | 2 / 2 |
+| q07 | 2.2112 -> 2.2119 (+0.03%) | 2 / 2 |
+| q08 | 1.0088 -> 1.0087 (-0.01%) | 2 / 2 |
+| q09 | 6.8858 -> 6.8858 (-0.00%) | 2 / 2 |
+| q10 | 4.2462 -> 4.2446 (-0.04%) | 2 / 2 |
+| q11 | 0.4791 -> 0.4787 (-0.08%) | 2 / 2 |
+| q12 | 5.7083 -> 5.7076 (-0.01%) | 2 / 2 |
+| q13 | 3.5212 -> 3.5060 (-0.43%) | 2 / 2 |
+| q14 | 0.9688 -> 0.9681 (-0.07%) | 2 / 2 |
+| q15 | 1.0573 -> 1.0572 (-0.01%) | 2 / 2 |
+| q16 | 1.9597 -> 1.9593 (-0.02%) | 2 / 2 |
+| q17 | 1.3208 -> 1.3194 (-0.11%) | 2 / 2 |
+| q18 | 13.8877 -> 13.8944 (+0.05%) | 2 / 2 |
+| q19 | 0.3622 -> 0.3620 (-0.05%) | 2 / 2 |
+| q20 | 0.5385 -> 0.5383 (-0.03%) | 2 / 2 |
+| q21 | 4.6973 -> 4.6953 (-0.04%) | 2 / 2 |
+| q22 | 0.4455 -> 0.4455 (-0.01%) | 2 / 2 |
+| sum | 65.517 -> 65.502 (-0.02%) | |
+hashes: equal in every pass
+
+### Point select (lane A; user instructions a statement)
+
+`pgbench` with 50 primary-key selects of a 2,000-row table in one pipeline (`\startpipeline`), so the server
+never waits for the client between statements and the count doesn't move with the machine's load (5
+instructions of spread in 25,800 at load 40 to 50, where a statement a round trip gave +-3%); 5 runs an arm,
+100,000 statements a run with `-M prepared`, 50,000 with `-M extended` (`bench/ptpipe.sh`, `ptpipe-ext.sh`).
+
+| | b26 | n27 | change |
+|---|---|---|---|
+| `-M prepared` (Bind / Execute of a cached plan) | 25,808 25,811 25,808 25,808 25,809 | 25,820 25,822 25,820 25,821 25,822 | +12 (+0.05%) |
+| `-M extended` (parsed and planned each time) | 43,271 43,267 43,270 43,272 43,272 | 43,266 43,262 43,261 43,263 43,265 | -8 (-0.02%) |
+
+The same method on cand/a361-16's pair (b22 = origin `90f1ed55ee`, n23 = that candidate on it), the reading
+owed for it: prepared 25,803 -> 25,802 (level), extended 43,442 -> 43,140 (-0.70%: the lone scan's early-out
+in `paths.rs`).
+
 ## A subquery with window functions is a query level of its own: the plain dist pair (2026-12-07, agent 361)
 
 HANDOFF "A subquery with window functions is a query level of its own; a dropped subquery scan's charge" has

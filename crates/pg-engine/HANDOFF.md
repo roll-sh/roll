@@ -26355,6 +26355,62 @@ expectation's relpartbound) and the three sqlbody goldens above; fixed as descri
 - New suites: Knex 3.3.0 (523, identical) and TypeORM 1.1.2 (3,078: 12 differ, all pgvector
   tests that fail on the reference image, which lacks the extension) are in `compat.sh`'s list.
 
+## A number cast to a wider type is made without the walk through the casts (agent 361)
+
+Agent 360's item from agent 362's multi-batch join (`SELECT count(*), sum(y.a::bigint) FROM bulk x JOIN bulk y ON
+x.id = y.id WHERE x.c > 1`, the 1M-row table, work_mem 4 MB), as corrected: the 3.6% of that join's samples under
+`cast_value` are not the filter's constant (`c > 1` is folded to `c > '1'::double precision` once, as EXPLAIN
+shows it) but the aggregate's argument, `y.a::bigint`, cast for every row the join returns. cand/a361-17.
+
+**What changed** (`types/cast.rs`). `cast_value` walked every cast through `cast_value_here`: the same-type
+test (two oid lookups), the made-base-type and polymorphic tests, then a match on the value and the target
+that for an integer goes through `as_i64`, an i128 and a checked conversion back. For a number cast to a wider
+type that holds every value of its own there is nothing to check, no typmod, nothing of the session read:
+smallint to integer and bigint, integer to bigint, smallint to real and double precision, integer to double
+precision, real to double precision (PostgreSQL's i2toi4, int28, int48, i2tof, i2tod, i4tod, ftod).
+`cast_value` takes those seven first (`widened`, inlined into its callers: `eval`'s Cast arm, the kernels'
+`K::Cast`), by the value and the type cast from (a made base type over one of them still converts through
+text), and leaves every other cast to the walk as it was (`cast_value_any`). The lossy ones beside them
+(integer to real, bigint to real and double precision) and the narrowing ones are not taken.
+
+**Measured.** Plain dist builds, **b26** = origin `375cda5c05`, **n27** = `20cf9828c7` (this
+candidate on it); the tables and the method are in BENCH "A number cast to a wider type: the plain dist pair". The
+machine was under other threads' load (2.9 to 8 foreign cores on the lanes), so user instructions only.
+
+| | b26 | n27 | change |
+|---|---|---|---|
+| agent 362's join, serial, work_mem 4 MB (M a run) | 8,719.0 | 8,573.2 | -1.67% |
+| the same with 2 workers per Gather, 4 MB | 7,443.3 | 7,297.9 | -1.95% |
+| the same with 2 workers per Gather, 1 MB | 7,637.4 | 7,492.1 | -1.90% |
+| TPC-H SF1, the 22 (G; hashes equal in every pass) | 65.517 | 65.502 | -0.02% |
+| prepared point select (instructions a statement) | 25,809 | 25,821 | +12 (+0.05%) |
+| point select parsed and planned each time | 43,271 | 43,263 | -8 (-0.02%) |
+
+The join returns 992,000 rows: 147 instructions a row less, the same in the three settings (the cast is made
+after the join, in the leader, whatever runs below). In the 22, q13 -0.43% is the one query
+that moves (which of its expressions is cast a row was not looked up); none is above +0.05% (q02, q18: inside
+the passes' spread). EXPLAIN of
+the 22 with costs: all 582 lines the same.
+
+**Tests.** `tests/sql/a361_widen.sql`, recorded from PostgreSQL 18.6: each of the seven pairs at its type's
+limits, zero and NULL, and for real its NaN, infinities, -0, smallest and largest values; one cast over
+another; as an aggregate's argument, a grouping key, a filter, a sort key and a join key; with parallel
+workers; a statement's parameters; PL/pgSQL assignments; domains over the types (a domain's value widens as
+its base type's, a value cast to a domain is checked); and the casts beside them: integer to real and bigint
+to double precision round, narrowing reports `smallint out of range`, `integer out of range`, `value out of
+range: overflow`, `bigint out of range`.
+
+**Gates.** quick-check with `QC_CHECKED=1` on `20cf9828c7` itself (the pushed code commit, on origin
+`375cda5c05`): all ok (376 tests in 4 binaries, the same on the checked build, regress 51148/51150 with 0
+newly differing, isolation 1647/1648, pg_dump 14609; clippy with nothing new in the changed files). The plain
+dist pair above. `crash-binary` on n27: ok (seed 1679957810, 7 rounds of kills, 61 s).
+
+**Left.**
+
+- The cast is still made a row in the leader, after the join: the aggregate's argument is not computed in
+  the processes that run the join's probes (agents 360 / 362's executor work, as the coordinator routed it).
+- The lossy numeric casts and the casts to numeric go through the walk; none showed in a profile.
+
 ## A subquery with window functions is a query level of its own; a dropped subquery scan's charge (agent 361)
 
 The coordinator's third item after "A plain run finds the tree EXPLAIN shows without an EXPLAIN build of its
