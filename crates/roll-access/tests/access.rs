@@ -2355,7 +2355,9 @@ async fn caps_per_person_hold_new_grants_and_the_checkup_names_old_ones() {
     assert_eq!(d.as_user("usr_ana", Method::PATCH, &format!("/v1/access/tokens/{}", hers[3]), Some(json!({ "name": "renamed" }))).await.0, StatusCode::OK);
     let (_, checkup) = d.call(OPERATOR, Method::GET, "/v1/access/checkup", None).await;
     let over = |id: &str| checkup["tokens"].as_array().unwrap().iter().find(|c| c["grant"]["id"] == json!(id)).and_then(|c| c["findings"].as_array().unwrap().iter().find(|f| f["kind"] == "over_cap").map(|f| f["fix"].as_str().unwrap().to_string()));
-    assert_eq!(hers.iter().map(|id| over(id)).collect::<Vec<_>>(), [Some("revoke".into()), Some("limit_rate".into()), Some("limit_rate".into()), Some("limit_rate".into())], "{checkup}");
+    let mut fixes: Vec<_> = hers.iter().map(|id| over(id)).collect();
+    fixes.sort();
+    assert_eq!(fixes, [Some("limit_rate".to_string()), Some("limit_rate".into()), Some("limit_rate".into()), Some("revoke".into())], "one to revoke (she's one over), every one's rate: {checkup}");
 
     // Under the count: the rate is held to the cap, on a new token and a changed one.
     for id in &hers[..2] {

@@ -639,7 +639,7 @@ pub(crate) fn checkup_rows(a: &Access, who: &Who) -> crate::Result<CheckupRows> 
     if let Some(cap) = policy.max_tokens_per_person {
         for (user, n) in a.store.counted_per_person()?.into_iter().filter(|(_, n)| *n > i64::from(cap)) {
             let mut theirs: Vec<_> = all.iter().filter(|g| g.user.as_deref() == Some(user.as_str()) && g.live(now) && !g.decoy).collect();
-            theirs.sort_by_key(|g| (g.last_used_at.unwrap_or(g.created_at), g.created_at));
+            theirs.sort_by_key(|g| (g.last_used_at.unwrap_or(g.created_at), g.created_at, g.id.as_str()));
             let by = usize::try_from(n - i64::from(cap)).unwrap_or(0);
             over_count.extend(theirs.into_iter().take(by).map(|g| (g.id.clone(), (cap, n))));
         }

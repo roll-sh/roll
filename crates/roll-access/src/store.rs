@@ -249,7 +249,7 @@ pub(crate) fn check_room(c: &code_sql::Conn<'_>, user: Option<&str>, now: i64) -
     let theirs: i64 = c.query_row(&format!("SELECT COUNT(*) FROM grants WHERE user_id = ? AND {COUNTED_GRANTS}"), params![u, now], |r| r.get(0))?;
     let policy: Option<String> = c.query_row("SELECT value FROM settings WHERE key = 'policy'", (), |r| r.get(0)).optional()?;
     let cap = policy.and_then(|v| serde_json::from_str::<crate::Policy>(&v).ok()).and_then(|p| p.max_tokens_per_person);
-    if let Some(cap) = cap.filter(|c| (*c as usize) < USER_MAX_GRANTS)
+    if let Some(cap) = cap.filter(|n| (*n as usize) < USER_MAX_GRANTS)
         && theirs >= i64::from(cap)
     {
         return Err(Error::Conflict(format!(
