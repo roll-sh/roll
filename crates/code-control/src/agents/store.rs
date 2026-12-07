@@ -451,18 +451,27 @@ pub enum Taken<T> {
     Expired,
 }
 
+/// A device login's row, as [`take_login`] reads it.
+struct LoginRow {
+    status: String,
+    name: String,
+    owner_id: Option<String>,
+    expires_at: i64,
+    decided_by: Option<String>,
+}
+
 /// A login of `kind` by its device code, in one write: still pending, or (decided) gone after
 /// this, so its token is minted once. `mint` makes what an approved one signs in, in that same
 /// write (it only touches the database; `Err` with a reason when it can't, which ends the login).
 pub fn take_login<T>(db: &code_sql::Db, device_hash: &str, kind: LoginKind, mint: impl Fn(&Conn<'_>, &Approved) -> code_sql::Result<Result<T, &'static str>>) -> code_sql::Result<Taken<T>> {
     let now = code_sql::now_ms();
     db.write(|c| {
-        let found: Option<(String, String, Option<String>, i64, Option<String>)> = c
+        let found = c
             .query_row("SELECT status, name, owner_id, expires_at, decided_by FROM agent_logins WHERE device_hash = ? AND kind = ?", params![device_hash, kind.as_str()], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                Ok(LoginRow { status: r.get(0)?, name: r.get(1)?, owner_id: r.get(2)?, expires_at: r.get(3)?, decided_by: r.get(4)? })
             })
             .optional()?;
-        let Some((status, name, owner_id, expires_at, decided_by)) = found else { return Ok(Taken::Expired) };
+        let Some(LoginRow { status, name, owner_id, expires_at, decided_by }) = found else { return Ok(Taken::Expired) };
         match status.as_str() {
             "approved" => {
                 let owner_id = owner_id.unwrap_or_default();

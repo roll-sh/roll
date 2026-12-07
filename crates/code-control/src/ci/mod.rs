@@ -544,6 +544,11 @@ impl Code {
         let class = if job.stage == Stage::Change { crate::Stage::Change } else { crate::Stage::Landing };
         let tree = crate::Tree { code: self, repo, cs: job.cs, stage: class, trusted: job.trusted };
         let plan = runner.plan(job.repo, &tree).await?;
+        // roll stopped the head while it planned: nothing is recorded or run, and what was planned
+        // is answered as it is (queued: the caller says it never ran).
+        if stop.is_some_and(|s| s.borrow().is_some()) {
+            return Ok(plan.into_iter().filter(|k| job.only.is_none_or(|o| o.contains(&k.name))).collect());
+        }
         let mut out = Vec::new();
         let mut runs = Vec::new();
         let mut settled = Vec::new();

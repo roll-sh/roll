@@ -148,3 +148,8 @@ GET /v1/code/review-apps/{id}/deliveries                                        
 POST /v1/code/review-apps/{id}/deliveries/{did}/redeliver                       an admin's: review apps hold an rla_ token
 POST /v1/code/review-apps/{id}/rotate                                           a credential: the new token is answered once
 GET /v1/code/threads/{id}                                                       get_change answers a change's threads in full
+POST /v1/code/ci/runners/login                                                  device login: `roll ci runner login` asks, a person who manages the owner approves in their browser
+POST /v1/code/ci/runners/login/poll                                             device login: `roll ci runner login` asks, a person who manages the owner approves in their browser
+GET /v1/code/owners/{owner}/ci/runners/login/{user_code}                        a person's: which machine asks to become a runner, shown before they approve it
+POST /v1/code/owners/{owner}/ci/runners/login/approve                           a person's: registering a machine that runs the owner's code and receives secret values
+POST /v1/code/owners/{owner}/ci/runners/login/deny                              a person's: deciding a runner's device login

@@ -1356,11 +1356,14 @@ impl Code {
         // read to the stop and its log saying why it ends there. A plan that won't end is dropped
         // after that grace (its runs, if any, recorded as stopped).
         let (stop, stopping) = tokio::sync::watch::channel(None::<String>);
+        let at_stop: Mutex<Vec<String>> = Mutex::new(Vec::new());
         let checking = self.ci_check_until(&job, &*runner, &|| true, &report, Some(&stopping));
         tokio::pin!(checking);
         let got = match tokio::time::timeout(timeout, &mut checking).await {
             Ok(r) => Ok(r),
             Err(_) => {
+                // What had begun by then ran out; anything else never ran.
+                *at_stop.lock() = running.lock().iter().map(|k| k.name.clone()).collect();
                 stop.send_replace(Some(format!("{ran_out}: roll stopped the job")));
                 Err(tokio::time::timeout(crate::ci::STOP_GRACE + Duration::from_secs(10), &mut checking).await.ok().and_then(Result::ok))
             }
@@ -1376,9 +1379,10 @@ impl Code {
                 incomplete = true;
                 let mut all = drained.unwrap_or_else(|| running.lock().clone());
                 all.retain(|k| !absent.iter().any(|a| a.name == k.name));
+                let begun = at_stop.lock().clone();
                 for k in all.iter_mut().filter(|k| !k.status.finished() || k.status == CheckStatus::Cancelled) {
                     k.status = CheckStatus::Failure;
-                    k.summary = Some(ran_out.clone());
+                    k.summary = Some(if begun.contains(&k.name) { ran_out.clone() } else { format!("{ran_out} before it ran") });
                     k.finished_at = Some(now());
                     // It never finished: not a run (`ran()` false by construction).
                     k.decision = None;
